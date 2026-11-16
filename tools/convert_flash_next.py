@@ -72,8 +72,9 @@ P = FAM.P
 NE, H, I = FAM.NE, FAM.H, FAM.I
 GPTQ_DENSE = FAM.GPTQ_DENSE
 
-# QSA q/k/v/o stay BF16 (engine: INT8 at load): RTN INT4 of them lengthened reasoning ~2.9x in a community
-# W4A16 (community report); MTP stays BF16 (fp8 MTP halved acceptance, HF #47)
+# Legacy W4A16 route: QSA q/k/v/o stay BF16 (engine quantizes them at load); native QFN INT8
+# checkpoints load packed codes instead (`tools/quant_int8.py`). RTN INT4 of these lengthened reasoning
+# ~2.9x in a community W4A16 report; MTP stays BF16 (fp8 MTP halved acceptance, HF #47).
 RTN_BF16 = FAM.RTN_BF16
 QSA_PROJS = ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj")
 PLE_PROJS = ("ple.key_proj", "ple.value_proj")  # Qwen4-35B: --keep-bf16 keeps them BF16 (engine: INT8 g128 at load)

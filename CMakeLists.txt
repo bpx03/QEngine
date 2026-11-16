@@ -197,6 +197,12 @@ foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_ord
   endif()
 endforeach()
 
+option(QE_BUILD_FLASH_INT8_TESTS "Build Flash INT8 unit tests" OFF)
+if(QE_BUILD_FLASH_INT8_TESTS)
+  add_executable(flash_checkpoint_unit tests/flash_checkpoint_unit.cpp src/safetensors.cpp)
+  target_include_directories(flash_checkpoint_unit PRIVATE src)
+endif()
+
 # [dyn-slots-r3fix] (dyn_slots_r3_review L9) qe_vmm::Range on a real card (src/vmm_lazy.h); exit 77 = skipped without a CUDA card.
 # Not on Windows (the 2.1 Windows build stays as it was; lazy slot memory is off there)
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/vmm_range_unit.cpp AND NOT WIN32)
