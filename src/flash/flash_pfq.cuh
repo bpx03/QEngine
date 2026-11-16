@@ -533,9 +533,11 @@ __global__ void __launch_bounds__(256) k_act_to_q(__half* __restrict__ act, int 
     *reinterpret_cast<uint4*>(row + 16 * i) = make_uint4(o4[0], o4[1], o4[2], o4[3]);
     if (i == 0) { const float sxv = sc * kXhScale; *reinterpret_cast<float2*>(row + GRP) = make_float2(sxv, -kQMagic * sxv); }
 }
-template <int NTT, int TT, bool PK = true>  // TT: 16-row output tiles per warp (block: 4 x TT tiles); PK: half2 slot stores
+template <int Bits, int NTT, int TT, bool PK = true>  // TT: 16-row output tiles per warp (block: 4 x TT tiles); PK: half2 slot stores
 __device__ __forceinline__ void dn_q_job(const PfJob* __restrict__ jobs, int job, int ngj, const __half* __restrict__ act,
                                          SlotBuf slots) {
+    static_assert(Bits == 4 || Bits == 8, "Bits");
+    constexpr int NW = Bits / 2;
     const int pn = jobs[job].n, poff = jobs[job].off;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
     const int rb = (blockIdx.x * 4 + warp) * TT;
@@ -547,7 +549,7 @@ __device__ __forceinline__ void dn_q_job(const PfJob* __restrict__ jobs, int job
         for (int j = 0; j < NTT; j++) acc[a][j][0] = acc[a][j][1] = acc[a][j][2] = acc[a][j][3] = 0.f;
     for (int k = 0; k < ngj; k++) {
         const PfJob pj = jobs[job + k];
-        uint4 w[TT][2];
+        uint4 w[TT][NW];
         float s0[TT], s8[TT];
 #pragma unroll
         for (int a = 0; a < TT; a++) {
@@ -652,7 +654,7 @@ __device__ __forceinline__ void dn_q_job(const PfJob* __restrict__ jobs, int job
         }
     }
 }
-template <int TT = 2, bool PK = true, int MINB = 1>  // grid (H / 16 / 4 / TT, jobs)
+template <int Bits, int TT = 2, bool PK = true, int MINB = 1>  // grid (H / 16 / 4 / TT, jobs)
 __global__ void __launch_bounds__(128, MINB) k_moe_dn_q(const PfJob* __restrict__ jobs, const int* __restrict__ njobs,
                                                   const __half* __restrict__ act, SlotBuf slots) {
     const int job = blockIdx.y;
@@ -666,14 +668,14 @@ __global__ void __launch_bounds__(128, MINB) k_moe_dn_q(const PfJob* __restrict_
         sb.lo = lo;
     }
     switch ((jobs[job].n + 7) >> 3) {
-        case 1: dn_q_job<1, TT, PK>(jobs, job, ngj, act, sb); break;
-        case 2: dn_q_job<2, TT, PK>(jobs, job, ngj, act, sb); break;
-        case 3: dn_q_job<3, TT, PK>(jobs, job, ngj, act, sb); break;
-        case 4: dn_q_job<4, TT, PK>(jobs, job, ngj, act, sb); break;
-        case 5: dn_q_job<5, TT, PK>(jobs, job, ngj, act, sb); break;
-        case 6: dn_q_job<6, TT, PK>(jobs, job, ngj, act, sb); break;
-        case 7: dn_q_job<7, TT, PK>(jobs, job, ngj, act, sb); break;
-        default: dn_q_job<8, TT, PK>(jobs, job, ngj, act, sb); break;
+        case 1: dn_q_job<Bits, 1, TT, PK>(jobs, job, ngj, act, sb); break;
+        case 2: dn_q_job<Bits, 2, TT, PK>(jobs, job, ngj, act, sb); break;
+        case 3: dn_q_job<Bits, 3, TT, PK>(jobs, job, ngj, act, sb); break;
+        case 4: dn_q_job<Bits, 4, TT, PK>(jobs, job, ngj, act, sb); break;
+        case 5: dn_q_job<Bits, 5, TT, PK>(jobs, job, ngj, act, sb); break;
+        case 6: dn_q_job<Bits, 6, TT, PK>(jobs, job, ngj, act, sb); break;
+        case 7: dn_q_job<Bits, 7, TT, PK>(jobs, job, ngj, act, sb); break;
+        default: dn_q_job<Bits, 8, TT, PK>(jobs, job, ngj, act, sb); break;
     }
 }
 

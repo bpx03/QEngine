@@ -429,9 +429,9 @@ constexpr int MAXJOB = 896;              // job lists: at least this (3 cards: >
                                          // a card with more local groups (2 cards: ~1283) sizes them by plan_groups
 constexpr int PF_SHJ = 64;               // prefill: rows per shared-expert job (the shared expert sees every row)
 constexpr int MAXJOB_PF = 3072;  // prefill jobs: (expert, 64-row chunk, local group) <= 896 + 2 x rows x 11 / 64 (4096 rows)
-struct MoeJob {            // device descriptor of one local expert group
-    const uint4* gq; const __half* gs;
-    const uint4* dq; const __half* ds;
+struct MoeJob {            // device descriptor of one local expert group (scales: __half for INT4, bf16 for W8)
+    const uint4* gq; const void* gs;
+    const uint4* dq; const void* ds;
 };
 // Dynamic expert cache (cold groups, see Worker::ec_*): the kernels resolve a cold local group ci (gmap index >= ndev)
 // through a device pointer table, entry = device slot address, or host-mapped address | 1 (served zero-copy over
@@ -448,8 +448,9 @@ struct ColdTab {
     __host__ __device__ ColdTab(const uintptr_t* p, unsigned char* t) : ptr(p), touch(t) {}
 };
 #ifdef __CUDACC__
+template<int Bits>
 __device__ __forceinline__ const char* grp_ptr(const char* groups, int li, int ndev, const ColdTab& ct, unsigned* coldcnt) {
-    if (li < ndev) return groups + (size_t)li * GRP_BYTES;
+    if (li < ndev) return groups + (size_t)li * ExpertLayout<Bits>::bytes;
     const int ci = li - ndev;
     const uintptr_t p = ct.ptr[ci];
     ct.touch[ci] = 1;
@@ -547,6 +548,7 @@ struct Layer {
     W8 router8;            // the same INT8 g128 (default: KL at the BF16 floor)
     char* groups = nullptr;   // local expert groups, stride GRP_BYTES (device: indices < ndev)
     char* hgroups = nullptr;  // cold groups in mapped pinned host memory (indices >= ndev): the full host copy
+    W8 ple_key8, ple_val8;
     char* hgroups_h = nullptr;  // the same, host address
     // shared expert views (mode A stage, Worker::set_views): the cold groups have no own host copy; csrc[j] is cold
     // group j's address for the kernels (host-mapped, or a peer card's VRAM), csrc_h[j] the copy source (the same under
@@ -680,7 +682,7 @@ struct HostTables {        // shared by the workers (host memory)
 
 class Worker {
 public:
-    Worker(const Plan& p, int device, const Comm& comm, int max_ctx);
+    Worker(const Plan& p, int device, const Comm& comm, int max_ctx, WeightFormat format);
     void load(const SafeTensors& st, const HostTables& ht, const SafeTensors* mtp = nullptr);
     void alloc_state();             // KV pool for max_ctx, DeltaNet states, buffers
     size_t free_bytes() const;
@@ -871,6 +873,12 @@ public:
     // rows of a prefill batch whose buffers never take memory from the expert cache (the rest of pf_batch() is
     // borrowed from it for the batch, prefill-r3)
     int pf_batch_base() const { return pfbn_base_; }
+    // a prefill batch takes the expert cache's lent tails (bt_want_, reclaimed by the following ec_tick): rows past
+    // the base buffer always do; an INT8 batch staged by the copy engine also does while the ring extension lives in
+    // cache slots, so the staging gets the whole ring (pfs_full_) instead of running capped through pfs_cap0_
+    static bool prefill_borrow_tails(WeightFormat format, int n, int base, bool staged, bool extension_lent) {
+        return n > base || (format == WeightFormat::Int8 && staged && extension_lent);
+    }
     // rows of the next prefill batch with r rows left and batches of up to B rows: nominal B - PFM (a tail of <= PFM
     // rows joins the last one); with big batches (B > pf_batch_base()) the last two are balanced when the plain split
     // would leave a tail of <= pf_batch_base() rows and both halves can be big: a small
@@ -907,7 +915,7 @@ public:
     long long cold_bytes() const {
         long long n = 0;
         for (const Layer& L : L_) n += L.ncold;
-        return n * (long long)GRP_BYTES;
+        return n * (long long)group_bytes_;
     }
     void prefill_multi(const PfSeg* sg, int nseg, const int* tokens, const bf16* ple_rows, const int* mtp_toks, int* out,
                        int* draft);
@@ -1786,8 +1794,8 @@ private:
     int pfs_capn() const { return pfs_full_ ? pfs_cap_ : pfs_cap0_; }
     int pfs_min_rows() const;  // [qfn-p1-stage] rows from which a batch stages (FLASH_PF_STAGE_MIN, else by ring fit)
     char* pfs_addr(int half, int p) const {
-        return p < pfs_cap0_ ? pfs_ring_ + ((size_t)half * pfs_cap0_ + p) * GRP_BYTES
-                             : pfs_ext_ + ((size_t)half * (pfs_cap_ - pfs_cap0_) + (p - pfs_cap0_)) * GRP_BYTES;
+        return p < pfs_cap0_ ? pfs_ring_ + ((size_t)half * pfs_cap0_ + p) * group_bytes_
+                             : pfs_ext_ + ((size_t)half * (pfs_cap_ - pfs_cap0_) + (p - pfs_cap0_)) * group_bytes_;
     }
     long long pfs_resv_ = 0;            // bytes kept free for the ring by the expert budget
     uintptr_t* pfs_tab_d_ = nullptr;    // per cold group: its ring address (or host address | 1 past pfs_cap_)
@@ -2156,6 +2164,8 @@ private:
     Plan p_;
     bool dev_first_ = true;  // the first worker on its card (per-card registrations, see the constructor)
     int card_workers_ = 1;
+    WeightFormat format_ = WeightFormat::Int4;
+    size_t group_bytes_ = GRP_BYTES;
     double card_share_ = 1.0;  // the part of the card's free memory this worker's expert cache takes (several stages on a card)
   public:
     void set_card_share(double f) { card_share_ = std::clamp(f, 0.05, 1.0); }

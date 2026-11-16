@@ -135,12 +135,13 @@ public:
         { std::lock_guard<std::mutex> l(mu_); stop_ = true; }
         cv_.notify_all();
         if (th_.joinable()) th_.join();
+        std::lock_guard<std::mutex> l(mu_);
+        if (pending_) ::free(pending_);
     }
-    // pins slabs in the background while less than `headroom` pinned bytes are free (on demand: a full budget of
-    // 2 MB pages takes minutes to fault in next to a large page cache), up to `budget`, and only while the host
+    // pins slabs only when the coordinating thread has drained all GPU work
+    // while less than `headroom` pinned bytes are free, up to `budget`, and only while the host
     // keeps its margin (host_mem.h: MemAvailable - margin >= two slabs; else it waits and retries)
     void start(size_t budget, size_t slab, size_t headroom) {
-        if (!budget || !slab) return;
         th_ = std::thread([this, budget, slab, headroom] {
             double secs = 0;
             bool held = false;
@@ -150,6 +151,7 @@ public:
                     std::unique_lock<std::mutex> l(mu_);
                     cv_.wait(l, [&] { return stop_ || (pinned_ < budget && pinned_ < used_ + headroom); });
                     if (stop_) return;
+                    sz = std::min(slab, budget - pinned_);
                 }
                 const size_t sz = std::min(slab, budget - pinned_);
                 // the host is short of memory: not now. Issue #32 field data: with MemAvailable low (< ~16 GB at an 8 GB margin)
@@ -163,13 +165,14 @@ public:
                     held = true;
                     std::unique_lock<std::mutex> l(mu_);
                     cv_.wait_for(l, std::chrono::seconds(2), [&] { return stop_.load(); });
+                    if (stop_) return;
                     continue;
                 }
-                if (held) fprintf(stderr, "[qflash] archive pool: pinning resumed at %.1f GB\n", pinned_ / 1e9);
+                if (held) fprintf(stderr, "[qflash] archive pool: pinning resumed at %.1f GB\n", pinned() / 1e9);
                 held = false;
                 const auto t0 = std::chrono::steady_clock::now();
                 void* p = nullptr;
-                if (posix_memalign(&p, 1 << 21, sz) != 0 || !p) break;
+                if (posix_memalign(&p, 1 << 21, sz) != 0 || !p) return;
                 static const bool thp = env_int("FLASH_ARCHIVE_THP", 1);
                 if (thp) madvise(p, sz, MADV_HUGEPAGE);
                 memset(p, 0, sz);  // fault the pages in without the driver
@@ -215,6 +218,7 @@ public:
 #endif
                     std::unique_lock<std::mutex> l(mu_);
                     cv_.wait_for(l, std::chrono::seconds(10), [&] { return stop_.load(); });
+                    if (stop_) return;
                     continue;
                 }
                 secs += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -362,6 +366,9 @@ private:
     std::thread th_;
     std::atomic<bool> stop_{false};
     size_t pinned_ = 0, used_ = 0, pused_ = 0;
+    void* pending_ = nullptr;
+    size_t pending_size_ = 0;
+    cudaError_t pending_result_ = cudaSuccess;
 };
 
 // one host buffer per GPU: a KV segment or a recurrent state
@@ -1005,6 +1012,15 @@ struct FE {
     };
     void run(const char* tag = "job") {
         flash::tl_serving = true;
+        hpool.register_pending([this] {
+            int original;
+            CUDA_CHECK(cudaGetDevice(&original));
+            for (int r = 0; r < ng; r++) {
+                CUDA_CHECK(cudaSetDevice(devs[r]));
+                CUDA_CHECK(cudaDeviceSynchronize());
+            }
+            CUDA_CHECK(cudaSetDevice(original));
+        });
         run_tag.store(tag);
         qe_diag::job_tag().store(tag);
         if (ppb) {  // the stage threads (one per card); the bound slot first (the prefill flow re-binds between micro-batches)
@@ -3309,6 +3325,7 @@ static void ra_make(FE* e) {
 }  // namespace
 
 extern "C" {
+int qe_set_steering_ex(void* p, int vec, float scale, int mode, int lo, int hi);
 
 // [q4cp-tp] FLASH_PP_CP: the pp_prefill flavour on 2 cards: 1 = D3 (two full-layer C workers, context-parallel), 0 = mode A
 // (layer pipeline). Qwen4 default 1 (user 12-04), QFN default 0
@@ -3566,7 +3583,7 @@ static bool pp_hybrid_init(FE* e, const std::string& model, const std::vector<in
     }
     // the stages hold one sequence (slot 0); FLASH_MAX_SEQS sizes the TP ranks' slots
     std::vector<const Worker*> views(e->W.begin(), e->W.end());
-    h->S = pp_make_stages(e->devs, bounds, e->ctx, e->st, e->ht, &e->mst, cold, prior, draft_ids, e->ngd, views, 1);
+    h->S = pp_make_stages(e->devs, bounds, e->ctx, e->st, e->ht, &e->mst, cold, prior, draft_ids, e->ngd, e->checkpoint.format, views, 1);
     int maxb = 0;
     for (Worker* w : h->S) maxb = std::max(maxb, w->pf_batch());
     h->pp = new PpEngine(h->S, std::max(maxb, MAXP));
@@ -4588,7 +4605,16 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         }
     }
     FE* e = new FE();
+    if (!model_dir) return nullptr;
     const std::string model = model_dir;
+    e->kmax=env_int("FLASH_MTP_K",3);
+    try {
+        e->checkpoint.open(model,e->kmax>0,env_str("QE_MTP_FILE")?env_str("QE_MTP_FILE"):"");
+    } catch (const std::exception& ex) {
+        fprintf(stderr, "qflash: %s\n", ex.what());
+        delete e; return nullptr;
+    }
+    const SafeTensors& ngram_tensors=e->checkpoint.ngram_tensors();
     for (auto& x : split(devices && *devices ? devices : "0,1,2", ',')) e->devs.push_back(std::stoi(x));
     e->ng = e->devs.size();
     std::vector<std::vector<int>> groups;  // PP x TP: the stages' cards
@@ -4855,6 +4881,8 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     e->ht.ngrb = ngram_row_bytes(ngf);
     {
         const TensorInfo& emb = e->st.get("model.language_model.embed_tokens.weight");
+        if(emb.dtype!="BF16" || emb.shape!=std::vector<long long>{VOCAB,H} || emb.nbytes!=(size_t)VOCAB*H*2)
+            throw std::runtime_error("model.language_model.embed_tokens.weight: expected BF16 [248320,2560]");
         e->ht.embed = (const bf16*)pin_host(emb.data, emb.nbytes);
         const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
         for (int i = 0; i < 128; i++) {
@@ -5040,7 +5068,8 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     size_t ng_bytes = 0;
     std::promise<void> ng_prom;
     std::shared_future<void> ng_done = ng_prom.get_future().share();
-    std::thread ng_th([&] {
+    auto ng_th=std::async(std::launch::async,[&] {
+        try {
         const double a = secs();
         uintptr_t lo = ~(uintptr_t)0, hi = 0;
         auto tens = [&](int i) -> const TensorInfo& {
@@ -5052,8 +5081,8 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             lo = std::min(lo, (uintptr_t)t.data);
             hi = std::max(hi, (uintptr_t)t.data + t.nbytes);
         }
-        size_t foff = 0;
-        const std::string fpath = e->st.file_of((const void*)lo, &foff);
+        const size_t foff=ngram_span.offset;
+        const std::string& fpath=ngram_span.file;
         // FLASH_NGRAM_PIN=0: the table stays in the file mapping (pageable, read from the page cache / disk on demand):
         // the GPU gathers read it through HMM (pageable memory access, open kernel modules), no host RAM is pinned
         // (the plan decided on the machine's size; at pinning time the host must really have the room, next to the larger of
@@ -5114,6 +5143,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         ng_bytes = hi - lo;
         ng_secs = secs() - a;
         ng_prom.set_value();
+        } catch(...) { ng_prom.set_exception(std::current_exception()); throw; }
     });
     // (4 cards: for TP4 asked for, and for auto where the driver reports peer access: the pick reads the data check. Without
     // that, forced mode B on 4 and mode B on more cards: the stages make their own 1-card comms; PP x TP: the groups theirs)
@@ -5505,7 +5535,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
                     adv);
             fflush(stderr);
             qe_load_oom_fallback();  // (FLASH_PAR=auto on 4 cards picked tp: restart in pp)
-            ng_th.join();  // (the n-gram table pinning thread runs since above)
+            ng_th.get();  // (the n-gram table preparation runs since above)
             delete e;
             return nullptr;
         }
@@ -5659,12 +5689,12 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         std::vector<int> tps;
         if (pptp) {  // PP x TP: every rank of every stage (the server's workers W, ng = all of them)
             for (auto& g : groups) tps.push_back((int)g.size());
-            e->W = pp_make_groups(groups, e->ppb_bounds, e->ctx, e->st, e->ht, &e->mst, cold, prior, draft_ids, e->ngd);
+            e->W = pp_make_groups(groups, e->ppb_bounds, e->ctx, e->st, e->ht, &e->mst, cold, prior, draft_ids, e->ngd, e->checkpoint.format);
             e->ng = (int)e->W.size();
             e->devs.clear();
             for (Worker* w : e->W) e->devs.push_back(w->device());
         } else {
-            e->W = pp_make_stages(e->devs, e->ppb_bounds, e->ctx, e->st, e->ht, &e->mst, cold, prior, draft_ids, e->ngd);
+            e->W = pp_make_stages(e->devs, e->ppb_bounds, e->ctx, e->st, e->ht, &e->mst, cold, prior, draft_ids, e->ngd, e->checkpoint.format);
         }
         e->plans = make_stage_plans(e->ppb_bounds, tps);
         int maxb = 0;
@@ -5803,7 +5833,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     } else {
         e->steer_json = steer_info_json(e->steer, e->steer_def);  // no vector: still lists the dropped ones
     }
-    ng_th.join();
+    ng_th.get();
     for (int i = 0; i < 128; i++) {
         if (ng8) e->ht.ngram8[i] = (const uint8_t*)ng_host[i];
         else e->ht.ngram[i] = (const bf16*)ng_host[i];

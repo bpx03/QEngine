@@ -407,6 +407,28 @@ char* pin_host(const void* src, size_t n, int threads, bool chunked, const std::
         else if (nt_ == 3) KERNEL<3><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                       \
         else KERNEL<4><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                                     \
     } while (0)
+// the same with the weight format as the first template parameter (INT4 / W8 expert kernels): every launch picks the
+// instantiation the worker was loaded with
+#define BITS_LAUNCH(KERNEL, GRID, BLOCK, ...)                                                     \
+    do {                                                                                          \
+        if (format_ == WeightFormat::Int8) KERNEL<8><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);        \
+        else KERNEL<4><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                                     \
+    } while (0)
+#define NT_LAUNCH_B(m, KERNEL, GRID, BLOCK, ...)                                                  \
+    do {                                                                                          \
+        const int nt_ = ((m) + 7) / 8;                                                            \
+        if (format_ == WeightFormat::Int8) {                                                      \
+            if (nt_ == 1) KERNEL<8, 1><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                     \
+            else if (nt_ == 2) KERNEL<8, 2><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                \
+            else if (nt_ == 3) KERNEL<8, 3><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                \
+            else KERNEL<8, 4><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                              \
+        } else {                                                                                  \
+            if (nt_ == 1) KERNEL<4, 1><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                     \
+            else if (nt_ == 2) KERNEL<4, 2><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                \
+            else if (nt_ == 3) KERNEL<4, 3><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                \
+            else KERNEL<4, 4><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                              \
+        }                                                                                         \
+    } while (0)
 // decode attention: key tiles per used split (FLASH_ATTN_DMIN; 0: always all dec_split_ splits). Only for launches of
 // more than one wave (NKV x rows x splits blocks > 2 per SM: batched steps, lookup steps): there the unused splits of
 // short key lists are overhead; a one-wave launch (c=1 MTP, 64 blocks) keeps every split (measured: DMIN on c=1 at
@@ -1533,6 +1555,65 @@ W8 load_w8i(int n, int k, const std::vector<I8Block>& blocks, Worker* w, void* (
     CUDA_CHECK(cudaStreamSynchronize(s));
     return out;
 }
+struct Int8Block { std::string base; int r0, rows, c0, cols, dr, dc; };
+W8 load_w8_packed(const SafeTensors& tensors, int n, int k, const std::vector<Int8Block>& blocks,
+                  Worker* w, void* (Worker::*alloc)(size_t), cudaStream_t stream) {
+    if (n <= 0 || k <= 0 || k % 128) throw std::runtime_error("packed W8: invalid destination shape");
+    const int padded = (n + 15) / 16 * 16;
+    struct Source { const TensorInfo *q, *s; int k; };
+    std::vector<Source> sources;
+    for (const auto& b : blocks) {
+        const auto& q = tensors.get(b.base + ".weight_packed");
+        if (q.shape.size() != 2) throw std::runtime_error(b.base + ": expected rank-2 packed projection");
+        std::vector<long long> logical = {q.shape[0], q.shape[1] * 4};
+        checkpoint_detail::validate_int8_tensor(tensors, b.base, logical);
+        if (b.r0 < 0 || b.rows <= 0 || b.r0 + b.rows > logical[0] || b.c0 < 0 || b.cols <= 0
+            || b.c0 % 128 || b.cols % 128 || b.dc % 128 || b.c0 + b.cols > logical[1]
+            || b.dr < 0 || b.dc < 0 || b.dr + b.rows > n || b.dc + b.cols > k)
+            throw std::runtime_error(b.base + ": packed W8 slice outside source/destination or not g128 aligned");
+        sources.push_back({&q, &tensors.get(b.base + ".weight_scale"), (int)logical[1]});
+    }
+    W8 out;
+    out.n = padded; out.k = k;
+    out.q = (uint4*)(w->*alloc)(w8_qbytes(padded, k));
+    out.s = (bf16*)(w->*alloc)((size_t)padded * (k / 128) * 2);
+    constexpr int BR = 256;
+    const size_t qb = (size_t)BR * k, sb = (size_t)BR * (k / 128) * 2, slot_bytes = qb + sb;
+    char* host = g_hs.get(2 * slot_bytes);
+    char* device = (char*)g_s1.get(2 * slot_bytes);
+    cudaEvent_t ev[2];
+    for (auto& x : ev) CUDA_CHECK(cudaEventCreateWithFlags(&x, cudaEventDisableTiming));
+    bool rec[2] = {false, false};
+    for (int tile = 0, bi = 0; tile < padded; tile += BR, bi ^= 1) {
+        const int rows = std::min(BR, padded - tile);
+        if (rec[bi]) CUDA_CHECK(cudaEventSynchronize(ev[bi]));
+        char* hb = host + (size_t)bi * slot_bytes;
+        char* db = device + (size_t)bi * slot_bytes;
+        const size_t qn = (size_t)rows * k, sn = (size_t)rows * (k / 128) * 2;
+        memset(hb, 128, qn);
+        auto* scales = (bf16*)(hb + qb);
+        std::fill(scales, scales + (size_t)rows * (k / 128), __float2bfloat16(1.f));
+        for (size_t si = 0; si < blocks.size(); ++si) {
+            const auto& b = blocks[si]; const auto& src = sources[si];
+            for (int row = std::max(tile, b.dr); row < std::min(tile + rows, b.dr + b.rows); ++row) {
+                const size_t sr = (size_t)(b.r0 + row - b.dr);
+                memcpy(hb + (size_t)(row - tile) * k + b.dc, src.q->data + sr * src.k + b.c0, b.cols);
+                memcpy(scales + (size_t)(row - tile) * (k / 128) + b.dc / 128,
+                       src.s->data + (sr * (src.k / 128) + b.c0 / 128) * 2, (size_t)(b.cols / 128) * 2);
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(db, hb, qn, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(db + qb, hb + qb, sn, cudaMemcpyHostToDevice, stream));
+        repack_w8((const int32_t*)db, (const bf16*)(db + qb), rows, k,
+                  const_cast<uint4*>(out.q) + (size_t)tile*k/16,
+                  const_cast<bf16*>(out.s) + (size_t)tile*(k/128), stream);
+        CUDA_CHECK(cudaEventRecord(ev[bi], stream));
+        rec[bi] = true;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    for (auto& x : ev) CUDA_CHECK(cudaEventDestroy(x));
+    return out;
+}
 W16 load_w16(int n, int k, const std::vector<Bf16Block>& blocks, Worker* w, void* (Worker::*alloc)(size_t), cudaStream_t s) {
     std::vector<bf16> h((size_t)n * k, __float2bfloat16(0.f));
     for (auto& b : blocks)
@@ -1667,7 +1748,13 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
                 CHECK(chk(d + "in_proj_z", NZ, H) == in_i8, "flash: %s in_proj_qkv / in_proj_z: mixed BF16 / INT8", d.c_str());
             }
             if (out8) out_i8 = chk(d + "out_proj", H, NZ);
-            if (in8 && in_i8) {
+            if (format_ == WeightFormat::Int8) {
+                L.dn_in8 = load_w8_packed(st, 2*kl*DK+2*vl*DV, H, {
+                    {d+"in_proj_qkv", p_.k0*DK, kl*DK, 0, H, 0, 0},
+                    {d+"in_proj_qkv", LNK*DK+p_.k0*DK, kl*DK, 0, H, kl*DK, 0},
+                    {d+"in_proj_qkv", 2*LNK*DK+p_.v0*DV, vl*DV, 0, H, 2*kl*DK, 0},
+                    {d+"in_proj_z", p_.v0*DV, vl*DV, 0, H, 2*kl*DK+vl*DV, 0}}, this, A, st_);
+            } else if (in8 && in_i8) {
                 const int8_t* qkv = (const int8_t*)T(st, d + "in_proj_qkv.weight").data;
                 const int8_t* z = (const int8_t*)T(st, d + "in_proj_z.weight").data;
                 const bf16* sq = B(st, d + "in_proj_qkv.weight_scale");
@@ -1698,7 +1785,9 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
                               0, -1, false, this, A, st_);
             }
             static_assert(DV % 128 == 0, "out_proj column slices must start on a 128 group");
-            if (out8 && out_i8)  // columns v0*DV .. v1*DV of [H, LNV*DV]: the scale columns start at v0*DV/128
+            if (format_ == WeightFormat::Int8)
+                L.dn_out8 = load_w8_packed(st, H, vl*DV, {{d+"out_proj", 0, H, p_.v0*DV, vl*DV, 0, 0}}, this, A, st_);
+            else if (out8 && out_i8)  // columns v0*DV .. v1*DV of [H, LNV*DV]: the scale columns start at v0*DV/128
                 L.dn_out8 = load_w8i(H, vl * DV, {{(const int8_t*)T(st, d + "out_proj.weight").data + (size_t)p_.v0 * DV,
                                                    B(st, d + "out_proj.weight_scale") + (size_t)p_.v0 * DV / 128, LNV * DV, H, vl * DV, 0, 0}},
                                      this, A, st_);
@@ -1859,14 +1948,19 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
         const SafeTensors& ms = *mst;
         load_layer(ms, mtp_, "mtp.layers.0.", -1);
         mtp_mixer_ = hc_from(ms, "mtp.hyper_connection_mixer.", false);
-        mtp_fce_ = load_w8(H, H, {{B(ms, "mtp.fc_embedding.weight"), H, H, H, 0, 0}}, this, A, st_);
-        mtp_fch_ = load_w8(H, H, {{B(ms, "mtp.fc_hidden.weight"), H, H, H, 0, 0}}, this, A, st_);
+        if (format_ == WeightFormat::Int8) {
+            mtp_fce_ = load_w8_packed(ms, H, H, {{"mtp.fc_embedding", 0, H, 0, H, 0, 0}}, this, A, st_);
+            mtp_fch_ = load_w8_packed(ms, H, H, {{"mtp.fc_hidden", 0, H, 0, H, 0, 0}}, this, A, st_);
+        } else {
+            mtp_fce_ = load_w8(H, H, {{B(ms, "mtp.fc_embedding.weight"), H, H, H, 0, 0}}, this, A, st_);
+            mtp_fch_ = load_w8(H, H, {{B(ms, "mtp.fc_hidden.weight"), H, H, H, 0, 0}}, this, A, st_);
+        }
         mtp_pre_e_ = bf_dev(B(ms, "mtp.pre_fc_norm_embedding.weight"), H);
         mtp_pre_h_ = bf_dev(B(ms, "mtp.pre_fc_norm_hidden.weight"), RW);
         has_mtp_ = true;
     }
     if (p_.last()) {  // (pipeline: the head lives on the last stage only)
-        const bf16* lm = B(st, "lm_head.weight");
+        const bf16* lm = B(st, "lm_head.weight");  // QFN conversion preserves the shared head in BF16.
         const int nv = p_.voc1 - p_.voc0;
         // rows permuted: the draft vocabulary of this slice first (its first ndraft_ rows are the draft head), map_ =
         // local row -> token id
@@ -2104,8 +2198,8 @@ void Worker::view_groups(Layer& L, int li, const SafeTensors& st, const std::str
         for (auto& [x, k] : cold) {
             const int j = x - T.ndev;
             g[k] = O.ndev + nc++;
-            L.csrc.push_back(T.csrc.empty() ? T.hgroups + (size_t)j * GRP_BYTES : T.csrc[j]);
-            L.csrc_h.push_back(T.csrc_h.empty() ? T.hgroups_h + (size_t)j * GRP_BYTES : T.csrc_h[j]);
+            L.csrc.push_back(T.csrc.empty() ? T.hgroups + (size_t)j * group_bytes_ : T.csrc[j]);
+            L.csrc_h.push_back(T.csrc_h.empty() ? T.hgroups_h + (size_t)j * group_bytes_ : T.csrc_h[j]);
             L.cdev.push_back(0);
             L.cexp.push_back(k / NGRP);
         }
@@ -2123,7 +2217,7 @@ void Worker::view_groups(Layer& L, int li, const SafeTensors& st, const std::str
             std::lock_guard<std::mutex> lk(hmu);
             char*& h = hcopy[T.groups];
             if (!h) {
-                const size_t b = (size_t)T.ndev * GRP_BYTES;
+                const size_t b = (size_t)T.ndev * group_bytes_;
                 // (no peer access: these copies are new pinned host memory, ~2/3 of the TP experts on 3 cards; never past
                 // the host's margin: the archive and the page cache need the rest)
                 if (qe_hostmem::headroom(true) < b + ((size_t)4 << 30)) {  // (a clear stop, no abort)
@@ -2313,6 +2407,7 @@ char* Worker::load_sh8(const SafeTensors& st, const std::string& pre, int g) {
 }
 #endif
 void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre, const std::vector<char>& isc) {
+    const bool int8 = format_ == WeightFormat::Int8;
     prefetch_experts(st, pre, true);
 #ifdef QE_Q35
     bool sh8 = false;  // [q35-nf4] the shared expert as INT8 records (its group slots stay unused)
@@ -2360,10 +2455,10 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
     L.ndev = nl;
     if (nh && !dt) {
         char* hp;
-        hp = pin_host(nullptr, (size_t)nh * GRP_BYTES, 4, false, {gpu_numa_node(dev_)});  // the card's NUMA node
+        hp = pin_host(nullptr, (size_t)nh * group_bytes_, 4, false, {gpu_numa_node(dev_)});  // the card's NUMA node
         CUDA_CHECK(cudaHostGetDevicePointer((void**)&L.hgroups, hp, 0));
         L.hgroups_h = hp;
-        host_bytes_ += (size_t)nh * GRP_BYTES;
+        host_bytes_ += (size_t)nh * group_bytes_;
     }
     L.gmap = (int*)dalloc(kGmapBytes);
     CUDA_CHECK(cudaMemset(L.gmap, 0, kGmapBytes));
@@ -2429,7 +2524,7 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
     const int dt_li = (int)(&L - L_.data());
     char* hbuf = g_hs.get(2 * CH * SG);
     char* dbuf = (char*)g_s1.get(2 * CH * SG);
-    char* tmp = (char*)g_s2.get(gqw * 4 + gsw * 2);
+    char* tmp = int8 ? nullptr : (char*)g_s2.get(gqw * 4 + gsw * 2);
     cudaEvent_t ev[2];
     for (auto& x : ev) CUDA_CHECK(cudaEventCreateWithFlags(&x, cudaEventDisableTiming));
     bool rec[2] = {false, false};
@@ -2439,18 +2534,24 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
         int32_t* hdq = (int32_t*)(hgs + gsw);
         uint16_t* hds = (uint16_t*)(hdq + dqw);
         const int e = k / NGRP, g = k % NGRP, sh = e == NE, ee = sh ? 0 : e;
-        const char* gq = q[sh][0]->data + (size_t)ee * 2 * INTER * (H / 8) * 4;
+        const char* gq = q[sh][0]->data + (size_t)ee * 2 * INTER * (H / pack) * 4;
         const char* gs = q[sh][1]->data + (size_t)ee * 2 * INTER * (H / 128) * 2;
-        for (int half = 0; half < 2; half++)  // gate rows, then up rows
+        for (int half = 0; half < 2; half++) {
+            const bool separate = int8 && sh && half;
+            const char* gsrc = separate ? upq->data : gq;
+            const char* ssrc = separate ? ups->data : gs;
+            const int row0 = (int8 && sh ? 0 : half * INTER) + g * GRP;
             for (int i = 0; i < GRP; i++) {
-                const int row = half * INTER + g * GRP + i;
-                memcpy(&hgq[(size_t)(half * GRP + i) * (H / 8)], gq + (size_t)row * (H / 8) * 4, H / 2);
-                memcpy(&hgs[(size_t)(half * GRP + i) * (H / 128)], gs + (size_t)row * (H / 128) * 2, H / 128 * 2);
+                const int row = row0 + i;
+                const int dest = int8 ? (i / 8) * 16 + half * 8 + i % 8 : half * GRP + i;
+                memcpy(&hgq[(size_t)dest * (H / pack)], gsrc + (size_t)row * (H / pack) * 4, (size_t)(H / pack) * 4);
+                memcpy(&hgs[(size_t)dest * (H / 128)], ssrc + (size_t)row * (H / 128) * 2, (size_t)(H / 128) * 2);
             }
-        const char* dq = q[sh][2]->data + (size_t)ee * H * (INTER / 8) * 4;
+        }
+        const char* dq = q[sh][2]->data + (size_t)ee * H * (INTER / pack) * 4;
         const char* ds = q[sh][3]->data + (size_t)ee * H * (INTER / 128) * 2;
         for (int row = 0; row < H; row++) {
-            memcpy(&hdq[(size_t)row * (GRP / 8)], dq + ((size_t)row * (INTER / 8) + g * (GRP / 8)) * 4, GRP / 2);
+            memcpy(&hdq[(size_t)row * (GRP / pack)], dq + ((size_t)row * (INTER / pack) + g * (GRP / pack)) * 4, (size_t)(GRP / pack) * 4);
             hds[row] = *(const uint16_t*)(ds + ((size_t)row * (INTER / 128) + g) * 2);
         }
 #ifdef QE_Q35
@@ -2527,6 +2628,11 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
             uint16_t* dgs = (uint16_t*)(dgq + gqw);
             int32_t* ddq = (int32_t*)(dgs + gsw);
             uint16_t* dds = (uint16_t*)(ddq + dqw);
+            if (int8) {
+                repack_w8(dgq, (const bf16*)dgs, 2*GRP, H, (uint4*)dst, (bf16*)(dst+ExpertLayout<8>::gs), st_);
+                repack_w8(ddq, (const bf16*)dds, H, GRP, (uint4*)(dst+ExpertLayout<8>::dq), (bf16*)(dst+ExpertLayout<8>::ds), st_);
+                if (host_group) CUDA_CHECK(cudaMemcpyAsync(L.hgroups_h + (size_t)(gm[k] - L.ndev) * group_bytes_, dst, group_bytes_, cudaMemcpyDeviceToHost, st_));
+            } else {
             glu_interleave_rows(dgq, (const bf16*)dgs, 2 * GRP, H, (int32_t*)tmp, (bf16*)(tmp + gqw * 4), st_);
             repack_w4((const int32_t*)tmp, (const bf16*)(tmp + gqw * 4), 2 * GRP, H, (uint4*)dst, (bf16*)(dst + GG_Q), st_);
             repack_w4(ddq, (const bf16*)dds, H, GRP, (uint4*)(dst + GG_Q + GG_S), (bf16*)(dst + GG_Q + GG_S + GD_Q), st_);
@@ -2544,6 +2650,7 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
                 k_i6_hi<<<(unsigned)((H * GRP / 32 + 255) / 256), 256, 0, st_>>>(dgh + ghw, H, GRP, (uint2*)(dst + GRP_BYTES4 + GG_H));
             }
 #endif
+        }
         }
         CUDA_CHECK(cudaEventRecord(ev[bi], st_));
         rec[bi] = true;
@@ -2574,6 +2681,10 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
     CUDA_CHECK(cudaStreamSynchronize(st_));
     for (auto& x : ev) CUDA_CHECK(cudaEventDestroy(x));
     g_s1.release();
+    if (int8) {
+        g_s3.release();
+        fprintf(stderr, "[flash] GPU%d %s native W8 experts: %d device + %d host groups, stride %zu; BF16 scales preserved\n", dev_, pre.c_str(), nl, nh, group_bytes_);
+    }
     g_s2.release();
 }
 
@@ -4028,7 +4139,7 @@ char* Worker::vmm_groups(size_t bytes, const std::vector<double>& hot) {
         CUmemGenericAllocationHandle h;
         if (cuMemCreate(&h, sz, &pr, 0) != CUDA_SUCCESS) return undo();
         if (cuMemMap(va + off, sz, 0, h, 0) != CUDA_SUCCESS) { cuMemRelease(h); return undo(); }
-        const size_t g0 = off / GRP_BYTES, g1 = std::min(hot.size(), (off + sz + GRP_BYTES - 1) / GRP_BYTES);
+        const size_t g0 = off / group_bytes_, g1 = std::min(hot.size(), (off + sz + group_bytes_ - 1) / group_bytes_);
         double hs = 0;
         for (size_t i = g0; i < g1; i++) hs = std::max(hs, hot[i]);  // a chunk is as hot as its hottest group
         made.push_back({(char*)(uintptr_t)(va + off), sz, (unsigned long long)h, 0, hs, false});
@@ -4660,7 +4771,7 @@ int Worker::view_resident(long long keep_b, bool own) {
 void Worker::pfs_alloc_fit(int cap, int cap0, long long keep_b) {
     const int want = cap, want0 = cap0;
     cap0 = std::min(cap0, cap);
-    const long long gb = (long long)GRP_BYTES;
+    const long long gb = (long long)group_bytes_;
     auto room = [&] { return std::max(0LL, (long long)free_bytes() - keep_b - (2LL << 20)) / (2 * gb); };  // groups per half
     pfs_ring_ = pfs_ext_ = nullptr;
     // the ring proper: what fits (keep_b 0: the budget reserved it, so the first try fits), then a few smaller tries
@@ -4671,10 +4782,10 @@ void Worker::pfs_alloc_fit(int cap, int cap0, long long keep_b) {
     if (cap > cap0) {  // the extension: a bt region (expert-cache slots outside big batches)
         int nx = cap - cap0;
         if (keep_b > 0) nx = (int)std::min<long long>(nx, room());
-        while (nx > 0 && !(pfs_ext_ = (char*)dalloc_try((size_t)2 * nx * GRP_BYTES))) nx = std::min<long long>(nx * 7 / 8, room());
+        while (nx > 0 && !(pfs_ext_ = (char*)dalloc_try((size_t)2 * nx * group_bytes_))) nx = std::min<long long>(nx * 7 / 8, room());
         cap = cap0 + nx;
         if (pfs_ext_) {
-            const size_t xb = (size_t)2 * nx * GRP_BYTES;
+            const size_t xb = (size_t)2 * nx * group_bytes_;
             bt_regs_.push_back({pfs_ext_, xb});
             lend_own_.push_back({(uintptr_t)pfs_ext_, 0});
         }
@@ -4788,9 +4899,9 @@ void Worker::load_deferred_groups() {
         else if (env_int("FLASH_PP_VIEW_RES", 1) && mx > 0 && vown)
             mx = view_resident((long long)(load_margin().total_mb * 1048576.0), true);
         if (pfs_mb > 0 && mx > 0) {
-            const long long cap_b = std::max<long long>((long long)pfs_mb, (long long)pfs_xmb) * 1048576 / GRP_BYTES;
+            const long long cap_b = std::max<long long>((long long)pfs_mb, (long long)pfs_xmb) * 1048576 / group_bytes_;
             const long long ring = std::min<long long>(2LL * mx, cap_b);
-            const long long ring0 = std::min<long long>(ring, (long long)pfs_mb * 1048576 / GRP_BYTES);
+            const long long ring0 = std::min<long long>(ring, (long long)pfs_mb * 1048576 / group_bytes_);
             // no expert budget here, so nothing reserved the ring: it takes what is free above the card's margin
             // (a stage next to a TP rank on its card: the rank's margin stays free), smaller when it does not fit
             pfs_alloc_fit((int)(ring / 2), (int)(ring0 / 2), (long long)(load_margin().total_mb * 1048576.0));
@@ -4962,6 +5073,7 @@ void Worker::load_deferred_groups() {
         load_groups(*d.st, L_[d.li], d.pre, isc[d.li]);
         g_load_drop.done(d.st, d.pre);  // (load_groups read the mapping synchronously)
     }
+    g_s3.release();
     ec_defer_l_.clear();
     g_hs.release();
     // (the budget above kept the ring's bytes free: it fits unless the estimate was off; then smaller, never an abort)
@@ -5034,14 +5146,14 @@ void Worker::pfs_init() {
     if (pfs_ext_) {
         pfs_ext_lent_ = false;
         for (const auto& sl : ec_slots_)
-            if (sl.bt && sl.addr >= pfs_ext_ && sl.addr < pfs_ext_ + (size_t)2 * (pfs_cap_ - pfs_cap0_) * GRP_BYTES) { pfs_ext_lent_ = true; break; }
+            if (sl.bt && sl.addr >= pfs_ext_ && sl.addr < pfs_ext_ + (size_t)2 * (pfs_cap_ - pfs_cap0_) * group_bytes_) { pfs_ext_lent_ = true; break; }
     }
     for (int h = 0; h < 2; h++) {
         pfs_runs_[h].clear();
         for (int p = 0; p < pfs_cap_; p++) {
             char* a = ring[(size_t)h * pfs_cap_ + p];
             auto& rs = pfs_runs_[h];
-            if (!rs.empty() && rs.back().addr + (size_t)rs.back().n * GRP_BYTES == a) rs.back().n++;
+            if (!rs.empty() && rs.back().addr + (size_t)rs.back().n * group_bytes_ == a) rs.back().n++;
             else rs.push_back({p, 1, a});
         }
     }
@@ -5077,7 +5189,7 @@ void Worker::pfs_init() {
     }
     if (p_.rank == 0 || env_str("FLASH_PF_STAGE_LOG"))
         fprintf(stderr, "[flash] GPU%d prefill staging ring: 2 x %d groups (%.0f MB, %s, %zu + %zu copies per layer pair; %d of them per half %s)\n", dev_,
-                pfs_cap_, 2.0 * pfs_cap_ * GRP_BYTES / 1e6, "own memory",
+                pfs_cap_, 2.0 * pfs_cap_ * group_bytes_ / 1e6, "own memory",
                 pfs_runs_[0].size(), pfs_runs_[1].size(), pfs_cap_ - pfs_cap0_,
                 pfs_ext_lent_ ? "in the extension, cache slots outside big batches" : "in the extension (own memory)");
 }
@@ -5132,7 +5244,7 @@ bool Worker::pfs_plan() {
                 if (h < bh) { bh = h; best = (int)k; }
             }
             if (best < 0) break;  // (more segments than runs allowed: cannot happen with 1-2 segments per half)
-            pfs_cp_extra_ += (long long)bh * GRP_BYTES;
+            pfs_cp_extra_ += (long long)bh * group_bytes_;
             pl[best - 1].n = pl[best].a + pl[best].n - pl[best - 1].a;
             pl.erase(pl.begin() + best);
             seg_start.erase(seg_start.begin() + best);
@@ -5198,7 +5310,7 @@ void Worker::pfs_log() {
         }
         fprintf(stderr, "[pfpass] GPU%d %s: host-backed groups %lld (%.2f GB), %lld in cache slots; touched %lld (%.2f GB, %lld of "
                 "them in cache slots); staged %.2f GB in %lld copies (%.2f GB of it cached, merged holes), %.2f GB read from cache slots instead%s%s\n", dev_,
-                staged ? "staged" : "zero-copy", ncold, ncold * (double)GRP_BYTES / 1e9, res, touched, touched * (double)GRP_BYTES / 1e9,
+                staged ? "staged" : "zero-copy", ncold, ncold * (double)group_bytes_ / 1e9, res, touched, touched * (double)group_bytes_ / 1e9,
                 tres, pfs_cp_bytes_ / 1e9, pfs_cp_n_, pfs_cp_extra_ / 1e9, pfs_cp_skip_ / 1e9, lg >= 2 ? "; per layer touched/cold:" : "", per.c_str());
         if (staged) CUDA_CHECK(cudaMemset(pfs_touch_d_, 0, ec_n_));
     }
@@ -5327,7 +5439,7 @@ void Worker::pfs_copy(int li) {
         const auto& pl = pfs_plan_[li];
         auto addr = [&](int pos) -> char* {  // ring address of position pos (contiguous within a run)
             for (const PfsRun& r : pfs_runs_[li & 1])
-                if (pos >= r.p0 && pos < r.p0 + r.n) return r.addr + (size_t)(pos - r.p0) * GRP_BYTES;
+                if (pos >= r.p0 && pos < r.p0 + r.n) return r.addr + (size_t)(pos - r.p0) * group_bytes_;
             return nullptr;
         };
         for (const PfsCp& c : pl) {
@@ -5345,7 +5457,7 @@ void Worker::pfs_copy(int li) {
         const int k = std::min(r.n, n - r.p0);
         if (k <= 0) break;
         if (L.csrc_h.empty()) {
-            pfs_cp_bytes_ += (long long)k * GRP_BYTES;
+            pfs_cp_bytes_ += (long long)k * group_bytes_;
             pfs_cp_n_++;
             cp(r.addr, (size_t)r.p0 * GRP_BYTES, (size_t)k * GRP_BYTES);
             if (link_host_emul()) pp_link_emul((size_t)k * GRP_BYTES, dst_);
@@ -5355,9 +5467,9 @@ void Worker::pfs_copy(int li) {
         // shared expert views: one copy per run of contiguous sources (host copies of a TP rank, a peer's resident groups)
         for (int a = 0; a < k;) {
             int e = a + 1;
-            while (e < k && L.csrc_h[r.p0 + e] == L.csrc_h[r.p0 + e - 1] + GRP_BYTES && L.cdev[r.p0 + e] == L.cdev[r.p0 + a]) e++;
-            CUDA_CHECK(cudaMemcpyAsync(r.addr + (size_t)a * GRP_BYTES, L.csrc_h[r.p0 + a], (size_t)(e - a) * GRP_BYTES, cudaMemcpyDefault, dst_));
-            if (link_host_emul()) pp_link_emul((size_t)(e - a) * GRP_BYTES, dst_);
+            while (e < k && L.csrc_h[r.p0 + e] == L.csrc_h[r.p0 + e - 1] + group_bytes_ && L.cdev[r.p0 + e] == L.cdev[r.p0 + a]) e++;
+            CUDA_CHECK(cudaMemcpyAsync(r.addr + (size_t)a * group_bytes_, L.csrc_h[r.p0 + a], (size_t)(e - a) * group_bytes_, cudaMemcpyDefault, dst_));
+            if (link_host_emul()) pp_link_emul((size_t)(e - a) * group_bytes_, dst_);
             a = e;
         }
     }
@@ -5452,17 +5564,17 @@ void Worker::ec_init() {
         std::vector<Layer*> kvl = ls;
         if (has_mtp_) kvl.push_back(&mtp_);
         const size_t asz = (size_t)srows_ * NKV * kv_hb();
-        const int per = (int)(asz / GRP_BYTES);
+        const int per = (int)(asz / group_bytes_);
         for (Layer* L : kvl) {
             if (!L->full || !L->kc || cpdyn_) continue;  // ([q4cp-tp] dynamic band: the K / V address space is not mapped)
             for (uint8_t* base : {L->kc, L->vc})
                 for (int s2 = 0; s2 < per; s2++) {
                     EcSlot sl;
-                    sl.off = asz - (size_t)(s2 + 1) * GRP_BYTES;
+                    sl.off = asz - (size_t)(s2 + 1) * group_bytes_;
                     sl.addr = (char*)base + sl.off;
                     sl.ci = -1;
                     sl.live = true;
-                    sl.al = al_arr_ && !kvs_ && sl.off + GRP_BYTES > al_off_;  // also big-batch rows (al_*)
+                    sl.al = al_arr_ && !kvs_ && sl.off + group_bytes_ > al_off_;  // also big-batch rows (al_*)
                     CUDA_CHECK(cudaEventCreateWithFlags(&sl.ev, cudaEventDisableTiming));
                     ec_slots_.push_back(sl);
                 }
@@ -5473,9 +5585,9 @@ void Worker::ec_init() {
         if (kvs_)
             for (Layer* L : kvl) {
                 if (!L->full || !L->ikb) continue;
-                for (int s2 = 0; s2 < (int)(iasz / GRP_BYTES); s2++) {
+                for (int s2 = 0; s2 < (int)(iasz / group_bytes_); s2++) {
                     EcSlot sl;
-                    sl.off = iasz - (size_t)(s2 + 1) * GRP_BYTES;
+                    sl.off = iasz - (size_t)(s2 + 1) * group_bytes_;
                     sl.addr = (char*)L->ikb + sl.off;
                     sl.ci = -1;
                     sl.live = true;
@@ -5497,7 +5609,7 @@ void Worker::ec_init() {
         for (auto& [base, len] : bt_regs_) {
             if (!bt_on) break;
             const size_t a0 = ((size_t)base + 255) & ~(size_t)255, end = (size_t)base + len;
-            for (size_t a = a0; a + GRP_BYTES <= end; a += GRP_BYTES) {
+            for (size_t a = a0; a + group_bytes_ <= end; a += group_bytes_) {
                 EcSlot sl;
                 sl.off = 0;
                 sl.addr = (char*)a;
@@ -5567,7 +5679,7 @@ void Worker::ec_init() {
         CUDA_CHECK(cudaEventSynchronize(b));
         float ms = 0;
         CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));
-        if (ns && ms > 0) ec_st_.seed_gbs = (double)ns * GRP_BYTES / (ms * 1e6);
+        if (ns && ms > 0) ec_st_.seed_gbs = (double)ns * group_bytes_ / (ms * 1e6);
         CUDA_CHECK(cudaEventDestroy(a));
         CUDA_CHECK(cudaEventDestroy(b));
         ec_st_.slots = ec_slots_.size();
@@ -6610,20 +6722,20 @@ int Worker::ec_verify(const char* where) {
     if (!ec_vsum_d_) ec_vsum_d_ = (unsigned long long*)dalloc((ec_slots_.size() + 2 * (size_t)std::max(1, pfs_cap_)) * 8);
     CUDA_CHECK(cudaMemsetAsync(ec_vsum_d_, 0, it.size() * 8, st_));  // (all on st_: a non-blocking stream)
     for (size_t k = 0; k < it.size(); k++)
-        k_csum<<<64, 256, 0, st_>>>(reinterpret_cast<const uint32_t*>(it[k].dev), GRP_BYTES / 4, ec_vsum_d_ + k);
+        k_csum<<<64, 256, 0, st_>>>(reinterpret_cast<const uint32_t*>(it[k].dev), group_bytes_ / 4, ec_vsum_d_ + k);
     std::vector<unsigned long long> d(it.size());
     CUDA_CHECK(cudaMemcpyAsync(d.data(), ec_vsum_d_, it.size() * 8, cudaMemcpyDeviceToHost, st_));
     CUDA_CHECK(cudaStreamSynchronize(st_));
     int bad = 0, bad_ring = 0, bad_cache = 0;
     for (size_t k = 0; k < it.size(); k++) {
         unsigned long long h;
-        if (it[k].ci >= 0) { if (!ec_hsum_[it[k].ci]) ec_hsum_[it[k].ci] = host_csum(it[k].host, GRP_BYTES); h = ec_hsum_[it[k].ci]; }
-        else h = host_csum(it[k].host, GRP_BYTES);
+        if (it[k].ci >= 0) { if (!ec_hsum_[it[k].ci]) ec_hsum_[it[k].ci] = host_csum(it[k].host, group_bytes_); h = ec_hsum_[it[k].ci]; }
+        else h = host_csum(it[k].host, group_bytes_);
         if (h != d[k]) {
             if (it[k].ci < 0) bad_ring++; else bad_cache++;
             if (bad == 0) {  // details of the first mismatch: zero words and the first differing word
-                std::vector<uint32_t> dv(GRP_BYTES / 4);
-                CUDA_CHECK(cudaMemcpy(dv.data(), it[k].dev, GRP_BYTES, cudaMemcpyDeviceToHost));
+                std::vector<uint32_t> dv(group_bytes_ / 4);
+                CUDA_CHECK(cudaMemcpy(dv.data(), it[k].dev, group_bytes_, cudaMemcpyDeviceToHost));
                 const uint32_t* hv = reinterpret_cast<const uint32_t*>(it[k].host);
                 size_t zd = 0, zh = 0, first = (size_t)-1, ndiff = 0;
                 for (size_t w = 0; w < dv.size(); w++) {
@@ -6645,7 +6757,7 @@ int Worker::ec_verify(const char* where) {
 __global__ void k_gsum(const uint32_t* __restrict__ g, unsigned long long* __restrict__ out) { QE_IDLE_PROBE_SITE;
     const uint32_t* p = g + (size_t)blockIdx.x * (GRP_BYTES / 4);
     unsigned long long s = 0;
-    for (size_t i = threadIdx.x; i < GRP_BYTES / 4; i += blockDim.x) s += (unsigned long long)p[i] * (1 + (i & 255));
+    for (size_t i = threadIdx.x; i < group_bytes / 4; i += blockDim.x) s += (unsigned long long)p[i] * (1 + (i & 255));
     __shared__ unsigned long long sh[256];
     sh[threadIdx.x] = s;
     __syncthreads();
@@ -6693,7 +6805,7 @@ void Worker::gsum(int nw, unsigned long long* experts, unsigned long long* other
         if (maxdev) {
             unsigned long long* d;
             CUDA_CHECK(cudaMalloc(&d, (size_t)maxdev * 8));
-            k_gsum<<<maxdev, 256, 0, st_>>>(reinterpret_cast<const uint32_t*>(L.groups), d);
+            k_gsum<<<maxdev, 256, 0, st_>>>(reinterpret_cast<const uint32_t*>(L.groups), d, group_bytes_);
             CUDA_CHECK(cudaMemcpyAsync(dsum.data(), d, (size_t)maxdev * 8, cudaMemcpyDeviceToHost, st_));
             CUDA_CHECK(cudaStreamSynchronize(st_));
             CUDA_CHECK(cudaFree(d));
@@ -8051,7 +8163,7 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
             const bool cstg = xstage_ && xout_ && mr > 8;
             const Xchg xcs = cstg ? xchg_outbox(1, xc, cpar, xper(p_)) : xc;
             if (!pf_ && !cdh && !cstg && p_.ngpu > 1) comm_test_spin(st_);  // test (QE_DECODE_TEST_STORE_US)
-            xb_add(XB_PART, (size_t)mr * (x16o ? (size_t)QPC(p_) * XP16 * 4 : (size_t)xper(p_) * 4) * (p_.ngpu - 1));
+            xb_add(XB_PART, (size_t)mr * (size_t)xper(p_) * 4 * (p_.ngpu - 1));
             if (qsa_split_ && !dh && qsa_defers(m, sel_on_)) {  // pipelined: the combine + o_proj in qsa_back
                 // (qsa_defers(m) = x16o && (!cstg || xcs_) && mr == m: the pipelined loop asks it before the chunk)
                 // CE (FLASH_QSA_PIPE_CE): the outbox of this parity is free once its previous side copies finished; the
@@ -8603,7 +8715,8 @@ void Worker::moe(Layer& L, int m) {
 #endif
                 const size_t rows = pfact_bytes_ / (GRP * 2);
                 CUDA_CHECK(cudaMemcpyAsync(actsnap_, pfact_, pfact_bytes_, cudaMemcpyDeviceToDevice, st_));
-                k_moe_gu_q<64, 1><<<2 * mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
+                if (format_ == WeightFormat::Int8) k_moe_gu_q<8, 64, 1><<<2 * mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
+                else k_moe_gu_q<4, 64, 1><<<2 * mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
                 k_cmp_rows<<<(unsigned)rows, 64, 0, st_>>>(reinterpret_cast<const unsigned*>(pfact_), reinterpret_cast<const unsigned*>(actsnap_), (int)rows, GRP / 2, xqrec_, li_dbg, 2);
             }
             if (xqchk && xqsnap_) {
@@ -8737,7 +8850,7 @@ void Worker::moe(Layer& L, int m) {
                                       grouped ? jrow_ : nullptr);
         KCHK("k_jobs");
     } else {
-        k_route2<<<1, NE, 0, st_>>>(rlog_, m, L.gmap, L.groups, jobs_, jw_, njobs_, RS, L.stats, ctab(L), L.ndev, coldcnt_);
+        BITS_LAUNCH(k_route2, 1, NE, rlog_, m, L.gmap, L.groups, jobs_, jw_, njobs_, RS, L.stats, ctab(L), L.ndev, coldcnt_);
     }
     }
     if (rt_ring_ && m <= kRtRows && sel_ok) rtrace(L, m);  // [disk-tier-r1]
@@ -8792,14 +8905,19 @@ void Worker::moe(Layer& L, int m) {
 #endif
     if (grouped) {
         static const int gy = env_int("FLASH_MOE_GY", 320);  // job blocks (loop past it)
-        k_moe_gu_g<<<dim3(2 * GRP / 16, std::min(maxj, gy > 0 ? gy : maxj)), 128, 0, st_>>>(jobs_, njobs_, jrow_, jw_, xh_, acth_);
+        BITS_LAUNCH(k_moe_gu_g, dim3(2 * GRP / 16, std::min(maxj, gy > 0 ? gy : maxj)), 128, jobs_, njobs_, jrow_, jw_, xh_, acth_);
         KCHK("k_moe_gu_g");
-        if (dn_fx_) k_moe_dn_g<true><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
-        else k_moe_dn_g<false><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
+        if (format_ == WeightFormat::Int8) {
+            if (dn_fx_) k_moe_dn_g<8, true><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
+            else k_moe_dn_g<8, false><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
+        } else {
+            if (dn_fx_) k_moe_dn_g<4, true><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
+            else k_moe_dn_g<4, false><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
+        }
         KCHK("k_moe_dn_g");
         return;
     }
-    NT_LAUNCH(m, k_moe_gu, dim3(2 * GRP / 16, maxj), 128, jobs_, njobs_, jw_, xh_, acth_, m);
+    NT_LAUNCH_B(m, k_moe_gu, dim3(2 * GRP / 16, maxj), 128, jobs_, njobs_, jw_, xh_, acth_, m);
     KCHK("k_moe_gu");
     if (dn_fx_) {  // full batch invariance (FLASH_ATTN_CHUNK=1): fixed-point sums
         const int nt = (m + 7) / 8;
@@ -9922,7 +10040,7 @@ Xchg Worker::xchg_outbox(int e, const Xchg& x, int par, size_t per) const {
     Xchg o = x;
     const ptrdiff_t slot = (ptrdiff_t)((size_t)par * p_.ngpu + p_.rank) * XROWS * per;
     float* const ob = e == 0 ? xout_ : e == 1 ? xoutc_ + (size_t)par * p_.ngpu * XROWS * xper(p_) : xouti_;
-    for (int g = 0; g < 4; g++) {
+    for (int g = 0; g < p_.ngpu; g++) {
         o.recv[g] = (float*)((uintptr_t)(ob + (size_t)g * XROWS * xper(p_)) - (uintptr_t)(slot * 4));
         o.flags[g] = xdummy_;
     }
@@ -10298,7 +10416,7 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
         // only when the whole batch's slots fit the ordered slot path ([qfn-boot-det]: 3 cards 1,900 rows, whole batch
         // over slot windows 0.252 s / float atomics 0.244 s vs per-unit parts 0.237 s, same tokens)
         const bool fits = (size_t)ub[nu] * (TOPK + 1) <= (size_t)moe_slot_rows_ + (bt_taken_ ? moe_slot_rows2_ : 0);
-        if (nmp > 1 && fits && (double)zc * GRP_BYTES > zc_mb * 1048576.0) { pb = mb1; return 1; }
+        if (nmp > 1 && fits && (double)zc * group_bytes_ > zc_mb * 1048576.0) { pb = mb1; return 1; }
         pb = mb;
         return nmp;
     };
@@ -11925,7 +12043,7 @@ void Worker::lend_audit() {
         if (sl.fx && !sl.live) continue;  // ([q4-i59] its piece given back: no memory)
         (sl.bt ? nbt : sl.fx ? nfx : sl.ik ? nik : nkv)++;
         lend_slots_.push_back({(uintptr_t)sl.addr, (int)i});
-        const uintptr_t a = (uintptr_t)sl.addr, b = a + GRP_BYTES;
+        const uintptr_t a = (uintptr_t)sl.addr, b = a + group_bytes_;
         for (const Reg& r : regs)
             if (a < r.a + r.n && b > r.a && bad++ < 12)
                 fprintf(stderr, "[lendcheck] rank %d OVERLAP: %s slot %zu [%p, +%zu) with %s [%p, +%zu)\n", p_.rank,
@@ -11946,11 +12064,11 @@ void Worker::lend_use(const void* p, size_t bytes, const char* what) {
     if (!g_lchk || lend_slots_.empty() || !bytes) return;
     static thread_local int nrep = 0;
     const uintptr_t a = (uintptr_t)p, b = a + bytes;
-    auto it = std::lower_bound(lend_slots_.begin(), lend_slots_.end(), std::make_pair(a >= GRP_BYTES ? a - GRP_BYTES + 1 : 0, -1));
+    auto it = std::lower_bound(lend_slots_.begin(), lend_slots_.end(), std::make_pair(a >= group_bytes_ ? a - group_bytes_ + 1 : 0, -1));
     for (; it != lend_slots_.end() && it->first < b; ++it) {
         const EcSlot& sl = ec_slots_[it->second];
         if (sl.ci < 0 || (sl.bt && bt_taken_)) continue;  // empty, or taken back for this big batch
-        if (it->first + GRP_BYTES > a && nrep++ < 12)
+        if (it->first + group_bytes_ > a && nrep++ < 12)
             fprintf(stderr, "[lendcheck] rank %d WRITE into a lent slot: %s [%p, +%zu) hits %s slot %d (group %d) at %p\n", p_.rank, what,
                     p, bytes, sl.bt ? "bt" : sl.ss >= 0 ? "slot-state" : sl.fx ? "freed-VRAM" : sl.ik ? "indexer-key" : "KV-tail", it->second, sl.ci, (void*)it->first);
     }
