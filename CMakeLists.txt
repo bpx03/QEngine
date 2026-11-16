@@ -179,12 +179,12 @@ endforeach()
 enable_testing()
 foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_order_unit pool_order_unit slot_policy_unit kv_disk_unit disk_eager_unit qfn_pp_plan_unit load_drop_unit host_pressure_unit w4_layout_unit
           env_unit graph_oom_unit guard_rule_unit host_budget_unit kv_evict_unit q8_layout_unit disk_tier_plan_unit disk_tier_ram_unit
-          ngram_rowcache_unit)
+          ngram_rowcache_unit flash_checkpoint_unit)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.cpp)  # the Docker build stage has no tests/
     add_executable(${t} tests/${t}.cpp)
     target_include_directories(${t} PRIVATE src)
     add_test(NAME ${t} COMMAND ${t})
-    if(t STREQUAL load_drop_unit OR t STREQUAL w4_layout_unit)
+    if(t STREQUAL load_drop_unit OR t STREQUAL w4_layout_unit OR t STREQUAL flash_checkpoint_unit)
       target_sources(${t} PRIVATE src/safetensors.cpp)
     endif()
     # ([disk-tier-r45fix] review N7: the disk-tier units start std::threads too)
@@ -196,12 +196,6 @@ foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_ord
     endif()
   endif()
 endforeach()
-
-option(QE_BUILD_FLASH_INT8_TESTS "Build Flash INT8 unit tests" OFF)
-if(QE_BUILD_FLASH_INT8_TESTS)
-  add_executable(flash_checkpoint_unit tests/flash_checkpoint_unit.cpp src/safetensors.cpp)
-  target_include_directories(flash_checkpoint_unit PRIVATE src)
-endif()
 
 # [dyn-slots-r3fix] (dyn_slots_r3_review L9) qe_vmm::Range on a real card (src/vmm_lazy.h); exit 77 = skipped without a CUDA card.
 # Not on Windows (the 2.1 Windows build stays as it was; lazy slot memory is off there)
