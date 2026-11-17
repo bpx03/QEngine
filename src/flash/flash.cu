@@ -418,15 +418,15 @@ char* pin_host(const void* src, size_t n, int threads, bool chunked, const std::
     do {                                                                                          \
         const int nt_ = ((m) + 7) / 8;                                                            \
         if (format_ == WeightFormat::Int8) {                                                      \
-            if (nt_ == 1) KERNEL<8, 1><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                     \
-            else if (nt_ == 2) KERNEL<8, 2><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                \
-            else if (nt_ == 3) KERNEL<8, 3><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                \
-            else KERNEL<8, 4><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                              \
+            if (nt_ == 1) KERNEL##_w8<8, 1><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                     \
+            else if (nt_ == 2) KERNEL##_w8<8, 2><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                \
+            else if (nt_ == 3) KERNEL##_w8<8, 3><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                \
+            else KERNEL##_w8<8, 4><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                              \
         } else {                                                                                  \
-            if (nt_ == 1) KERNEL<4, 1><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                     \
-            else if (nt_ == 2) KERNEL<4, 2><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                \
-            else if (nt_ == 3) KERNEL<4, 3><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                \
-            else KERNEL<4, 4><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                              \
+            if (nt_ == 1) KERNEL<1><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                     \
+            else if (nt_ == 2) KERNEL<2><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                \
+            else if (nt_ == 3) KERNEL<3><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                \
+            else KERNEL<4><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                              \
         }                                                                                         \
     } while (0)
 // decode attention: key tiles per used split (FLASH_ATTN_DMIN; 0: always all dec_split_ splits). Only for launches of
@@ -1949,6 +1949,10 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
         load_layer(ms, mtp_, "mtp.layers.0.", -1);
         mtp_mixer_ = hc_from(ms, "mtp.hyper_connection_mixer.", false);
         if (format_ == WeightFormat::Int8) {
+            // mtp.fc_embedding is stored [H, 2H] = [token_embedding | hidden] -> hidden (the format spec in
+            // checkpoint.h): the step applies it to the token-embedding vector alone (fc_hidden carries the hidden
+            // half, see the R = fc_embedding(en) + fc_hidden(hn) prefill kernel), so the W8 load deliberately packs
+            // the first H columns - the token-embedding half - and [H, H] matrices take the same block unchanged
             mtp_fce_ = load_w8_packed(ms, H, H, {{"mtp.fc_embedding", 0, H, 0, H, 0, 0}}, this, A, st_);
             mtp_fch_ = load_w8_packed(ms, H, H, {{"mtp.fc_hidden", 0, H, 0, H, 0, 0}}, this, A, st_);
         } else {
@@ -5062,6 +5066,12 @@ void Worker::load_deferred_groups() {
                                                                                  (long long)GRP_BYTES / 2));
         pfs_resv_ = ring * (long long)GRP_BYTES;
     }
+    // the W8 staging scratch (three thread-local load buffers, at most 64 groups each): live only across the group
+    // loop below and released before the ring is allocated, so it costs the resident cache only what the ring's
+    // reservation (free over the same window) does not already cover - nothing on the defaults, and never held
+    // past the load
+    if (format_ == WeightFormat::Int8)
+        nres = std::max(0LL, nres - std::max(0LL, 3LL * 64 * (long long)group_bytes_ - (long long)pfs_resv_) / (long long)group_bytes_);
     const size_t ncold = gs.size() - nres;
     std::map<int, std::vector<char>> isc;
     for (auto& d : ec_defer_l_) isc[d.li].assign((NE + 1) * NGRP, 0);
@@ -5073,6 +5083,8 @@ void Worker::load_deferred_groups() {
         load_groups(*d.st, L_[d.li], d.pre, isc[d.li]);
         g_load_drop.done(d.st, d.pre);  // (load_groups read the mapping synchronously)
     }
+    g_s1.release();
+    g_s2.release();
     g_s3.release();
     ec_defer_l_.clear();
     g_hs.release();
@@ -6805,7 +6817,10 @@ void Worker::gsum(int nw, unsigned long long* experts, unsigned long long* other
         if (maxdev) {
             unsigned long long* d;
             CUDA_CHECK(cudaMalloc(&d, (size_t)maxdev * 8));
-            k_gsum<<<maxdev, 256, 0, st_>>>(reinterpret_cast<const uint32_t*>(L.groups), d, group_bytes_);
+            if (group_bytes_ != GRP_BYTES)
+                k_gsum_w8<<<maxdev, 256, 0, st_>>>(reinterpret_cast<const uint32_t*>(L.groups), d, group_bytes_);
+            else
+                k_gsum<<<maxdev, 256, 0, st_>>>(reinterpret_cast<const uint32_t*>(L.groups), d);
             CUDA_CHECK(cudaMemcpyAsync(dsum.data(), d, (size_t)maxdev * 8, cudaMemcpyDeviceToHost, st_));
             CUDA_CHECK(cudaStreamSynchronize(st_));
             CUDA_CHECK(cudaFree(d));
@@ -8715,8 +8730,8 @@ void Worker::moe(Layer& L, int m) {
 #endif
                 const size_t rows = pfact_bytes_ / (GRP * 2);
                 CUDA_CHECK(cudaMemcpyAsync(actsnap_, pfact_, pfact_bytes_, cudaMemcpyDeviceToDevice, st_));
-                if (format_ == WeightFormat::Int8) k_moe_gu_q<8, 64, 1><<<2 * mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
-                else k_moe_gu_q<4, 64, 1><<<2 * mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
+                if (format_ == WeightFormat::Int8) k_moe_gu_q_w8<8,64, 1><<<2 * mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
+                else k_moe_gu_q<64, 1><<<2 * mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
                 k_cmp_rows<<<(unsigned)rows, 64, 0, st_>>>(reinterpret_cast<const unsigned*>(pfact_), reinterpret_cast<const unsigned*>(actsnap_), (int)rows, GRP / 2, xqrec_, li_dbg, 2);
             }
             if (xqchk && xqsnap_) {
@@ -8905,14 +8920,15 @@ void Worker::moe(Layer& L, int m) {
 #endif
     if (grouped) {
         static const int gy = env_int("FLASH_MOE_GY", 320);  // job blocks (loop past it)
-        BITS_LAUNCH(k_moe_gu_g, dim3(2 * GRP / 16, std::min(maxj, gy > 0 ? gy : maxj)), 128, jobs_, njobs_, jrow_, jw_, xh_, acth_);
+        if (format_ == WeightFormat::Int8) k_moe_gu_g_w8<8><<<dim3(2 * GRP / 16, std::min(maxj, gy > 0 ? gy : maxj)), 128, 0, st_>>>(jobs_, njobs_, jrow_, jw_, xh_, acth_);
+        else k_moe_gu_g<<<dim3(2 * GRP / 16, std::min(maxj, gy > 0 ? gy : maxj)), 128, 0, st_>>>(jobs_, njobs_, jrow_, jw_, xh_, acth_);
         KCHK("k_moe_gu_g");
         if (format_ == WeightFormat::Int8) {
-            if (dn_fx_) k_moe_dn_g<8, true><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
-            else k_moe_dn_g<8, false><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
+            if (dn_fx_) k_moe_dn_g_w8<8,true><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
+            else k_moe_dn_g_w8<8,false><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
         } else {
-            if (dn_fx_) k_moe_dn_g<4, true><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
-            else k_moe_dn_g<4, false><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
+            if (dn_fx_) k_moe_dn_g<true><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
+            else k_moe_dn_g<false><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
         }
         KCHK("k_moe_dn_g");
         return;

@@ -5,7 +5,6 @@
 *
 !CMakeLists.txt
 !src/
-!tests/
 !server/
 !vectors/
 !tools/flash_kl_ref.py

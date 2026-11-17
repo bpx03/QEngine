@@ -430,8 +430,8 @@ constexpr int MAXJOB = 896;              // job lists: at least this (3 cards: >
 constexpr int PF_SHJ = 64;               // prefill: rows per shared-expert job (the shared expert sees every row)
 constexpr int MAXJOB_PF = 3072;  // prefill jobs: (expert, 64-row chunk, local group) <= 896 + 2 x rows x 11 / 64 (4096 rows)
 struct MoeJob {            // device descriptor of one local expert group (scales: __half for INT4, bf16 for W8)
-    const uint4* gq; const void* gs;
-    const uint4* dq; const void* ds;
+    const uint4* gq; const __half* gs;
+    const uint4* dq; const __half* ds;
 };
 // Dynamic expert cache (cold groups, see Worker::ec_*): the kernels resolve a cold local group ci (gmap index >= ndev)
 // through a device pointer table, entry = device slot address, or host-mapped address | 1 (served zero-copy over

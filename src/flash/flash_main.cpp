@@ -24,6 +24,7 @@
 #include <thread>
 #include <atomic>
 #include <functional>
+#include <optional>
 #include <vector>
 
 #include "../gpu_guard.h"
@@ -122,7 +123,8 @@ int main(int argc, char** argv) try {
     }
     const bool use_mtp = kdraft > 0;
     Checkpoint checkpoint;
-    checkpoint.open(model,use_mtp,env_str("QE_MTP_FILE") ? env_str("QE_MTP_FILE") : "");
+    // FLASH_MTP_FILE: the QFN-named override (QE_MTP_FILE belongs to the QEngine 27B engine)
+    checkpoint.open(model,use_mtp,env_str("FLASH_MTP_FILE") ? env_str("FLASH_MTP_FILE") : "");
     const SafeTensors& st=checkpoint.body;
     const SafeTensors& mst=checkpoint.mtp;
     const SafeTensors& ngram_tensors=checkpoint.ngram_tensors();
@@ -400,8 +402,10 @@ int main(int argc, char** argv) try {
         }
         // file-backed mappings cannot be registered: copied into page-locked THP memory (pin_host)
         const size_t b = lo, e = hi;
-        const size_t foff = ngram_span.offset;
-        const std::string& fpath = ngram_span.file;
+        size_t foff = 0;
+        std::string fpath;
+        if (ngram_span) { foff = ngram_span->offset; fpath = ngram_span->file; }
+        else fpath = ngram_tensors.file_of((const void*)b, &foff);  // (manifest-less route: the released loader's scan)
         const bool pinned = env_int("FLASH_NGRAM_PIN", 1);  // 0: file mapping (HMM)
         if (!pinned && (env_int("FLASH_NGRAM_RANDOM", 1)))  // random rows: no read-around
             madvise((void*)(b & ~(uintptr_t)4095), e - (b & ~(uintptr_t)4095), MADV_RANDOM);
@@ -503,7 +507,7 @@ int main(int argc, char** argv) try {
     // stage fixed size + its KV for the context + 2 GB of experts) stays free while the TP workers take their budget
     std::vector<void*> holds;
     if (pps.par == flash_pp::Par::PP_PREFILL) {
-        const flash_pp::ModelBytes mb;
+        const flash_pp::ModelBytes mb((double)flash::group_bytes(checkpoint.format));
         for (int r = 0; r < ng; r++) {
             // [q4pp-res] views with resident copies: no ring, the other ranks' groups of the stage's layers instead
             const bool res = pps.views && env_int("FLASH_PP_VIEW_RES", 1) != 0;
