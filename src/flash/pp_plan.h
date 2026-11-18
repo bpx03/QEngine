@@ -1,6 +1,6 @@
 #pragma once
-// Pipeline-parallel (PP) planning for the Flash-Next engine: pure host logic, no CUDA, so tests/qfn_pp_plan_unit.cpp
-// checks it with a plain C++ compiler.
+// Pipeline-parallel (PP) planning for the Flash-Next engine: pure host logic, no CUDA, so a plain C++
+// compiler can check it (no device headers reach this file).
 //
 // FLASH_PAR selects how the cards split the model:
 //   tp          tensor-parallel (today's default): every card holds a slice of every layer, all cards work on every
