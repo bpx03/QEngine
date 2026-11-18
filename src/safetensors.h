@@ -50,7 +50,7 @@ class SafeTensors {
 public:
     // only != nullptr: register just these names (an index that maps a name to this file); shadow: this file's tensors
     // replace earlier ones of the same name on purpose (GLM_MTP_FILE: tuned weights), no duplicate check
-    void open(const std::string& path, const std::set<std::string>* only = nullptr, bool shadow = false);
+    Json open(const std::string& path, const std::set<std::string>* only = nullptr, bool shadow = false);
     static bool usable(const std::string& path, std::string* why);
     // open() if usable(), else the warning on stderr (tag: the log prefix); false when skipped
     bool open_scanned(const std::string& path, const char* tag);
