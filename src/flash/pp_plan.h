@@ -1099,4 +1099,23 @@ inline bool pptp_image_refused(int img_cnt, bool pipeline, int nstage, int ranks
     return img_cnt > 0 && pipeline && nstage != ranks && !img_opt_in;
 }
 
+// The prefix-reuse clamp the QE_PPTP_IMG opt-in carries (qe_start_begin, flash_capi.cpp): with the switch on and
+// a pipeline of multi-rank stages, a cached prefix is reused for an image prompt only when the resume point is
+// past every image row of the prompt (last_img_row < reuse_L). A reuse point at or before the last image row
+// resumes prefill at i0 = reuse_L > 0 and re-embeds image rows at a non-zero start position: that stage-0
+// micro-batch shape (image rows embedding from i0 > 0) had never run on a RESUMED start — a fresh start ran the
+// identical (6259, 1933) launch at 08:42:45 and survived (review-clamp-h1.md K1/K2: the fatal configuration is
+// the intersection resume-from-just-restored-prefix x image-rows-at-i0>0, not the geometry) — and the first
+// resumed prompt that reached it died there (2026-11-20 incident: an image prompt resumed from the resident
+// conversation's checkpoint at 6259 (kv_move D2D + state xfer) — the pin branch never fired, no "starts from the
+// pinned system prefix" line exists — image block [6259, 12620) re-encoded to a new length, first micro-batch
+// (pos, rows) = (6259, 1933); stage-0 async launch failure at that first post-restore image micro-batch,
+// mechanism unpinned by static reading (review K1(c)/(d) refute the out-of-range candidates); the sticky
+// cudaErrorLaunchFailure surfaced at flash_capi.cpp:1307 when the driver ended it 99 s later).
+// With the clamp such prompts prefill from position 0, the shape of every healthy image launch. Pure host
+// predicate so tests/qfn_pp_plan_unit.cpp covers the rule without an engine.
+inline bool pptp_img_reuse_refused(int img_cnt, bool pipeline, int nstage, int ranks, bool img_opt_in, int reuse_L, int last_img_row) {
+    return img_cnt > 0 && pipeline && nstage != ranks && img_opt_in && reuse_L > 0 && last_img_row >= reuse_L;
+}
+
 }  // namespace flash_pp

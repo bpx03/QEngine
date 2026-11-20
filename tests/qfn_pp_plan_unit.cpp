@@ -628,6 +628,31 @@ int main(int argc, char** argv) {
         unsetenv("QE_PPTP_IMG");
     }
 
+    // ---- prefix-reuse clamp for image prompts under QE_PPTP_IMG (flash_pp::pptp_img_reuse_refused, applied by
+    // qe_start_begin right after e->best(): the 2026-11-20 crash invariant). The dying prompt: 167362 rows,
+    // image block [6259, 12620) (5 images, re-encoded -> the match against the resident conversation's
+    // checkpoints stopped at 6259; checkpoint branch: kv_move D2D + state xfer, the pin branch never fired),
+    // reuse L = 6259 -> its first micro-batch embedded image rows from i0 = 6259 > 0 on a just-restored slot
+    // and died there with a stage-0 async launch failure (mechanism unpinned by static reading; the identical
+    // launch on a FRESH start had run minutes earlier and survived — review-clamp-h1.md). The clamp
+    // forces prefill from 0 whenever any image row would be re-embedded at a non-zero start.
+    {
+        const int ranks = 6, stages = 3, li = 12619;  // TP2xPP3 plan; li: the prompt's last image row
+        EXPECT(!pptp_img_reuse_refused(0, true, stages, ranks, true, 6259, -1));       // text-only: never clamped
+        EXPECT(!pptp_img_reuse_refused(6361, true, stages, ranks, true, 0, li));       // no reuse: prefill from 0 anyway
+        EXPECT(!pptp_img_reuse_refused(6361, true, stages, ranks, true, 166708, li));  // images below L: KV-bytes reuse
+                                                                                       // only (the healthy soak shape)
+        EXPECT(pptp_img_reuse_refused(6361, true, stages, ranks, true, 6259, li));     // the crash: L == first image row
+        EXPECT(pptp_img_reuse_refused(6361, true, stages, ranks, true, 9000, li));     // L inside the image block
+        EXPECT(pptp_img_reuse_refused(6361, true, stages, ranks, true, 12619, li));    // L == last image row (re-embeds it)
+        EXPECT(!pptp_img_reuse_refused(6361, true, stages, ranks, true, 12620, li));   // L just past it: text tail only
+        // outside the lifted-pptp scope the clamp never fires: default behavior bit-identical
+        EXPECT(!pptp_img_reuse_refused(6361, true, stages, ranks, false, 6259, li));   // QE_PPTP_IMG off: the start
+                                                                                       // itself is refused upstream
+        EXPECT(!pptp_img_reuse_refused(6361, true, ranks, ranks, true, 6259, li));     // plain pp: unchanged reuse
+        EXPECT(!pptp_img_reuse_refused(6361, false, 0, ranks, true, 6259, li));        // FLASH_PAR=tp: unchanged
+    }
+
     if (fails) {
         fprintf(stderr, "QFN-PP-PLAN-UNIT: FAIL (%d checks failed)\n", fails);
         return 1;
