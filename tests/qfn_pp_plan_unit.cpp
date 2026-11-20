@@ -3,8 +3,10 @@
 // budgets and the partitions of (TP, mode A, mode B for 2..8 cards).
 //   g++ -std=c++20 -O2 -Isrc tests/qfn_pp_plan_unit.cpp -o /tmp/pp_unit && /tmp/pp_unit [--table]
 #include "flash/pp_plan.h"
+#include "env.h"  // env_int: the same reader qe_start_begin uses for the QE_PPTP_IMG switch
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <regex>
 #include <string>
@@ -600,6 +602,30 @@ int main(int argc, char** argv) {
         EXPECT(near_(worst * kv_layer_bytes() / 2, 2600.0));  // the one charge every rank's cap is computed from
         EXPECT(near_(stage_nq(0, 3, b[0], b[1]) * kv_layer_bytes() / 2, 2080.0));  // stage 0 pins less than charged
         EXPECT(near_(stage_nq(2, 3, b[2], b[3]) * kv_layer_bytes() / 2, 2600.0));  // the last stage pins all of it
+    }
+
+    // ---- image eligibility under this plan shape (flash_pp::pptp_image_refused = the guard of qe_start_begin,
+    // the refusal of Q1): the truth table it applies over the six-rank boot above (3 stages, 6 ranks), both
+    // sides of the QE_PPTP_IMG switch. The engine's own state (e->ppb, e->ng) is what the guard feeds in; the
+    // predicate is pure, so this unit covers the rule without booting an engine.
+    {
+        const int ranks = 6, stages = 3;  // the TP2xPP3 plan this unit just built (groups.size() == 3, 6 ranks)
+        EXPECT(!pptp_image_refused(0, true, stages, ranks, false));    // text-only prompt: never refused
+        EXPECT(!pptp_image_refused(7, false, 0, ranks, false));        // no pipeline (FLASH_PAR=tp): allowed
+        EXPECT(!pptp_image_refused(7, true, ranks, ranks, false));     // plain pp (one rank per stage): allowed
+        EXPECT(pptp_image_refused(7, true, stages, ranks, false));     // pptp, QE_PPTP_IMG off: refused (today)
+        EXPECT(!pptp_image_refused(7, true, stages, ranks, true));     // pptp, QE_PPTP_IMG=1: the opt-in allows
+
+        // the switch itself, read the way flash_capi.cpp reads it (env.h env_int): unset/empty/0 keep today's
+        // refusal, 1 opts in (the pairing with the caps block of server/engine.py is checked by the import sanity)
+        unsetenv("QE_PPTP_IMG");
+        EXPECT(env_int("QE_PPTP_IMG", 0) == 0);  // unset: default off, behavior bit-identical to today
+        setenv("QE_PPTP_IMG", "", 1);
+        EXPECT(env_int("QE_PPTP_IMG", 0) == 0);  // compose pass-through empty: unset, not 0 (env.h contract)
+        setenv("QE_PPTP_IMG", "1", 1);
+        EXPECT(env_int("QE_PPTP_IMG", 0) != 0);
+        EXPECT(!pptp_image_refused(7, true, stages, ranks, env_int("QE_PPTP_IMG", 0) != 0));  // =1: allowed
+        unsetenv("QE_PPTP_IMG");
     }
 
     if (fails) {

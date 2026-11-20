@@ -1091,4 +1091,12 @@ inline PickOut pick_par(const PickIn& in) {
     return o;
 }
 
+// The image-prompt guard of qe_start_begin (flash_capi.cpp): image rows are refused while the pipeline has
+// stages of several ranks (PP x TP: nstage != ranks) unless QE_PPTP_IMG=1 opts in. Pure host predicate so
+// the boot-plan unit (tests/qfn_pp_plan_unit.cpp) can cover it without an engine; the env switch pairs with
+// the vision caps of server/engine.py (flip together).
+inline bool pptp_image_refused(int img_cnt, bool pipeline, int nstage, int ranks, bool img_opt_in) {
+    return img_cnt > 0 && pipeline && nstage != ranks && !img_opt_in;
+}
+
 }  // namespace flash_pp

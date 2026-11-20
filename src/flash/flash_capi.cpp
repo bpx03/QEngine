@@ -6579,8 +6579,9 @@ static int start_begin(void* p, const int* ids, int n, int k, unsigned long long
     }
     int img_cnt = 0;
     for (int i = 0; i < n; i++) img_cnt += ids[i] >= kImgToken;
-    if (img_cnt && e->ppb && e->ppb->nstage() != e->ng) {
-        fprintf(stderr, "[qflash] start: image prompts are not supported with FLASH_PAR=pptp; run with FLASH_PAR=tp or pp\n");
+    static const bool pptp_img = env_int("QE_PPTP_IMG", 0) != 0;  // (pairs with the vision caps of server/engine.py: both flip together)
+    if (flash_pp::pptp_image_refused(img_cnt, e->ppb != nullptr, e->ppb ? e->ppb->nstage() : 0, e->ng, pptp_img)) {
+        fprintf(stderr, "[qflash] start: image prompts are not supported with FLASH_PAR=pptp; run with FLASH_PAR=tp or pp (or QE_PPTP_IMG=1)\n");
         return QE_START_BAD_INPUT;
     }
     if (img_cnt != img_rows || (img_cnt && (!img || !rope3))) {
