@@ -6624,21 +6624,14 @@ __global__ void __launch_bounds__(256) k_moe_dn_g(const MoeJob* __restrict__ job
 
 // ------------------------------------------------------------------ device-side speculative step
 // n-gram embedding rows of the verify rows (hash as HF Qwen4ExpTextNGramEmbedding, table in mapped host memory)
-__device__ __forceinline__ void ngram_gather_q8(const uint8_t* q, int sub, bf16* __restrict__ dst) {
-    __half_raw hr;
-    hr.x = (unsigned short)(q[PLE_DIM] | (q[PLE_DIM + 1] << 8));
-    const float sc = __half2float(__half(hr));
-#pragma unroll
-    for (int e = 0; e < PLE_DIM / 16; e++) dst[sub * (PLE_DIM / 16) + e] = __float2bfloat16((float)(int8_t)q[sub * (PLE_DIM / 16) + e] * sc);
+// ngram_dec (one quantized row, 16 threads x 10 values): ngram_fmt.h
+// a staged row (FLASH_NGRAM_PIN=0 / disk mode): slots of NGRAM_Q8_ROW bytes, one row of the table's format each
+__device__ __forceinline__ void ngram_gather_q8(const NgramDev& ng, const uint8_t* q, int sub, bf16* __restrict__ dst) {
+    ngram_dec(q, ng.fmt, sub, dst);
 }
 __device__ __forceinline__ void ngram_gather(const NgramDev& ng, long long row, int sub, bf16* __restrict__ dst) {
-    if (ng.is8) {  // INT8 table: 160 int8 + fp16 scale per row
-        const uint8_t* q = ng.q8[row / NGRAM_ROWS] + (size_t)(row % NGRAM_ROWS) * NGRAM_Q8_ROW;
-        __half_raw hr;
-        hr.x = (unsigned short)(q[PLE_DIM] | (q[PLE_DIM + 1] << 8));
-        const float sc = __half2float(__half(hr));
-#pragma unroll
-        for (int e = 0; e < PLE_DIM / 16; e++) dst[sub * (PLE_DIM / 16) + e] = __float2bfloat16((float)(int8_t)q[sub * (PLE_DIM / 16) + e] * sc);
+    if (ng.is8) {  // quantized table: byte rows of ngram_row_bytes(fmt)
+        ngram_dec(ng.q8[row / NGRAM_ROWS] + (size_t)(row % NGRAM_ROWS) * ngram_row_bytes(ng.fmt), ng.fmt, sub, dst);
         return;
     }
     const bf16* src = ng.shard[row / NGRAM_ROWS] + (size_t)(row % NGRAM_ROWS) * PLE_DIM;
@@ -6660,7 +6653,7 @@ __global__ void k_ngram(const int* __restrict__ vtok, const int* __restrict__ hi
     if (r < 0) r += ng.vsz[hd];
     const long long row = r + ng.voff[hd];
     if (ng.phase == 1) { if (sub == 0) ng.req[j * PLE_HEADS + hd] = row; return; }
-    if (ng.phase == 2) { ngram_gather_q8(ng.stage + (size_t)(j * PLE_HEADS + hd) * NGRAM_Q8_ROW, sub, out + (size_t)j * H + hd * PLE_DIM); return; }
+    if (ng.phase == 2) { ngram_gather_q8(ng, ng.stage + (size_t)(j * PLE_HEADS + hd) * NGRAM_Q8_ROW, sub, out + (size_t)j * H + hd * PLE_DIM); return; }
     ngram_gather(ng, row, sub, out + (size_t)j * H + hd * PLE_DIM);
 }
 // staged n-gram rows: after the row-id pass, announce n rows to the host thread and wait until it has copied them
