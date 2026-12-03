@@ -274,7 +274,7 @@ message naming the shortfall, before it pins anything.
 | part | host RAM |
 |---|---|
 | host-resident experts (what VRAM cannot hold) | about 12 GB (3 cards), about 31 GB (2 cards) |
-| n-gram embedding table (INT8, pinned) | 51.8 GB |
+| n-gram embedding table (INT8, pinned) | 51.8 GB (39.0 GB with `FLASH_NGRAM=q6`) |
 | conversation archive (`FLASH_KV_ARCHIVE_GB`) | 48 GB, filled as conversations leave VRAM |
 | pinned system prompts (`FLASH_PREFIX_GB`) | 8 GB, as agent kinds appear |
 | server process (Python, vision encoder, CUDA) | about 5 GB |
