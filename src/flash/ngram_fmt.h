@@ -11,6 +11,7 @@
 // are bit-identical: float(q) * scale, rounded to bf16 (tests/ngram_fmt_test.py).
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <string>
 #include "../common.h"
 
@@ -22,10 +23,24 @@ constexpr int ngram_row_bytes(int f) {
 inline const char* ngram_fmt_name(int f) {
     return f == NG_Q8 ? "q8" : f == NG_Q6 ? "q6" : f == NG_Q5 ? "q5" : f == NG_Q4G32 ? "q4g32" : "bf16";
 }
-// FLASH_NGRAM (bf16 | int8 | q8 | q6 | q5 | q4g32) -> NgramFmt, -1 unknown. Unset: q8 when the model directory has the
-// INT8 table (has_q8), else bf16
-inline int ngram_fmt_env(const char* v, bool has_q8) {
-    if (!v || !*v) return has_q8 ? NG_Q8 : NG_BF16;
+// file a converter writes for a format (ngram_int8.safetensors holds the q8 tensors)
+inline const char* ngram_fmt_file(int f) {
+    return f == NG_Q8 ? "ngram_int8.safetensors (tools/convert_ngram_int8.py)"
+         : f == NG_Q6 ? "ngram_q6.safetensors (tools/convert_ngram_lowbit.py --format q6)"
+         : f == NG_Q5 ? "ngram_q5.safetensors (tools/convert_ngram_lowbit.py --format q5)"
+         : f == NG_Q4G32 ? "ngram_q4g32.safetensors (tools/convert_ngram_lowbit.py --format q4g32)"
+         : "BF16 n-gram shard (model-00016-of-00017.safetensors of the AutoRound download)";
+}
+// FLASH_NGRAM (bf16 | int8 | q8 | q6 | q5 | q4g32) -> NgramFmt, -1 unknown. Unset: the first table the model directory
+// has (has(fmt) true) of int8, q6, q5, q4g32, else bf16; so INT8 stays the default when present, and a directory that
+// holds only a low-bit copy uses it
+template <class Has>
+inline int ngram_fmt_env(const char* v, Has&& has) {
+    if (!v || !*v) {
+        for (int f : {NG_Q8, NG_Q6, NG_Q5, NG_Q4G32})
+            if (has(f)) return f;
+        return NG_BF16;
+    }
     if (!strcmp(v, "bf16")) return NG_BF16;
     if (!strcmp(v, "int8") || !strcmp(v, "q8")) return NG_Q8;
     if (!strcmp(v, "q6")) return NG_Q6;

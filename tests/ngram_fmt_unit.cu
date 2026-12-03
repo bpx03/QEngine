@@ -21,7 +21,7 @@ __global__ void k_dec(const uint8_t* rows, int rb, int fmt, bf16* out) {
 
 int main(int argc, char** argv) {
     if (argc != 6) { fprintf(stderr, "usage: ngu FMT FILE|- N SEED OUT\n"); return 2; }
-    const int fmt = ngram_fmt_env(argv[1], false);
+    const int fmt = ngram_fmt_env(argv[1], [](int) { return false; });
     if (fmt <= NG_BF16) { fprintf(stderr, "FMT: int8, q6, q5 or q4g32\n"); return 2; }
     const int rb = ngram_row_bytes(fmt), n = atoi(argv[3]);
     std::mt19937_64 rng(strtoull(argv[4], nullptr, 10));

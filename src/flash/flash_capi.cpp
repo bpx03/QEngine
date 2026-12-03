@@ -3564,11 +3564,13 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     // see the README); FLASH_NGRAM=bf16 keeps the BF16 table, FLASH_NGRAM=int8 requires the INT8 one, and
     // FLASH_NGRAM=q6 / q5 / q4g32 a low-bit copy (tools/convert_ngram_lowbit.py: 39.0 / 32.6 / 28.8 GB; flash.h NgramFmt)
     const char* ngv = env_str("FLASH_NGRAM");
-    const int ngf = ngram_fmt_env(ngv, e->st.has("model.language_model.layers.1.ple.ple_embedding.ngram_q8.shard_0"));
+    // (unset: the INT8 table when present, else a low-bit copy when that is the only one, else BF16)
+    const int ngf = ngram_fmt_env(ngv, [&](int f) {
+        return e->st.has("model.language_model.layers.1.ple.ple_embedding." + ngram_tensor(f, 0));
+    });
     CHECK(ngf >= 0, "FLASH_NGRAM=%s: use bf16, int8, q6, q5 or q4g32", ngv ? ngv : "");
     CHECK(e->st.has("model.language_model.layers.1.ple.ple_embedding." + ngram_tensor(ngf, 0)),
-          "FLASH_NGRAM=%s: the model directory has no ngram_%s.safetensors (tools/convert_ngram_%s.py)", ngv ? ngv : "",
-          ngram_fmt_name(ngf), ngf == NG_Q8 ? "int8" : "lowbit");
+          "FLASH_NGRAM=%s: the model directory has no %s", ngv ? ngv : "", ngram_fmt_file(ngf));
     const bool ng8 = ngf != NG_BF16;  // (a quantized table: byte rows)
     e->ht.ngfmt = ngf;
     e->ht.ngrb = ngram_row_bytes(ngf);
