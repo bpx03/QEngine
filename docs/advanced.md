@@ -286,7 +286,8 @@ The pinned table and disk mode (`FLASH_NGRAM_PIN=0`) both take the format.
 | `q4g32`: 4-bit, fp16 scale per 32 values | 90 | 28.8 GB | 9.07 / 10.89 % |
 
 Next-token KL against BF16 on the reference set in [Quality](benchmarks.md#quality) (21 cases, 3× RTX 3090, 1.6.0),
-each format compared with INT8 case by case (two INT8 runs were bit-identical), bootstrap 95 % interval over the cases:
+each format compared with INT8 case by case (two INT8 runs were bit-identical), bootstrap 95 % interval over the cases
+(`tools/flash_kl_compare.py` on the runs' `--work` directories):
 
 | table | mean KL | change vs INT8 [95 % CI] | WikiText-2 KL (10 cases) |
 |---|---:|---|---:|
@@ -1308,7 +1309,7 @@ server/           app.py (OpenAI + Anthropic API, tool calls, grammars, scheduli
                   model_profile.py (per-model defaults), think_budget.py, vision.py, steering.py,
                   dashboard + qetop.py (monitoring), templates/ (chat template), run.sh
 tests/            regression tests (engines, server, kernels)
-tools/            model conversion (convert_flash_next.py, convert_ngram_int8.py, convert_ngram_lowbit.py, convert_ngram_fp8.py), reference dumps, draft vocabulary,
+tools/            model conversion (convert_flash_next.py, convert_ngram_int8.py, convert_ngram_lowbit.py, convert_ngram_fp8.py), KL against BF16 (flash_kl_ref.py, flash_kl_compare.py), reference dumps, draft vocabulary,
                   GLM-5.3-Flash data files (tools/glm/)
 bench/            serving_suite.py and the benchmark harness
 docs/             advanced.md: common settings, more settings, measurements, steering, troubleshooting;
