@@ -4,12 +4,13 @@
 // writing them over PCIe into pinned host memory: pcie = 1), so the effect of the resident blocks /
 // their traffic on a concurrent persistent GEMM can be measured on one GPU.
 #include <cuda_runtime.h>
+#include "../idle_probe.cuh"  // [q35-idle] QE_IDLE_PROBE_SITE (empty unless QE_IDLE_PROBE)
 #include <cstdint>
 
 #include "../common.h"
 
 namespace {
-__global__ void spin_kernel(long long ns, float* buf, size_t n4, int pcie) {
+__global__ void spin_kernel(long long ns, float* buf, size_t n4, int pcie) { QE_IDLE_PROBE_SITE;
     const long long t0 = clock64();
     const long long cyc = ns * 17 / 10;  // ~1.7 GHz
     float4* b4 = reinterpret_cast<float4*>(buf);

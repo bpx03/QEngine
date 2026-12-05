@@ -14,6 +14,7 @@
 //      logits (-inf, grammar) never become candidates (review H1: the masks are applied before the selection)
 // The rescore sums are done in a fixed order per candidate; the final pick is (exact value desc, id asc).
 #include <cfloat>
+#include "../idle_probe.cuh"  // [q35-idle] QE_IDLE_PROBE_SITE (empty unless QE_IDLE_PROBE)
 #include <algorithm>
 #include <cstdint>
 
@@ -32,7 +33,7 @@ __device__ __forceinline__ unsigned okey(float f) {
 // level L: hist[row][L][256] of byte 3 - L of the key among the keys whose higher bytes equal the prefix found so far
 // (levels 2 / 3 only on rows whose 16-bit threshold took more than the cap)
 template <int LVL>
-__global__ void __launch_bounds__(256) h4_hist_kernel(const float* __restrict__ logits, int v, H4Ws ws) {
+__global__ void __launch_bounds__(256) h4_hist_kernel(const float* __restrict__ logits, int v, H4Ws ws) { QE_IDLE_PROBE_SITE;
     const int r = blockIdx.x, c = blockIdx.y;
     if (LVL >= 2 && !ws.ovf[r]) return;
     __shared__ unsigned h[256];
@@ -54,7 +55,7 @@ __global__ void __launch_bounds__(256) h4_hist_kernel(const float* __restrict__ 
 // one warp per row: the bin holding the R-th largest key (counting from the top), the count above it. Lane l owns
 // bins 255 - 8 l .. 248 - 8 l; a suffix scan over the lanes finds the lane, then that lane walks its 8 bins
 template <int LVL>
-__global__ void h4_find_kernel(H4Ws ws, int R, int cap) {
+__global__ void h4_find_kernel(H4Ws ws, int R, int cap) { QE_IDLE_PROBE_SITE;
     const int r = blockIdx.x, lane = threadIdx.x;
     if (LVL >= 2 && !ws.ovf[r]) return;
     const unsigned* h = ws.hist + (r * 4 + LVL) * 256;
@@ -95,7 +96,7 @@ __global__ void h4_find_kernel(H4Ws ws, int R, int cap) {
     }
 }
 
-__global__ void __launch_bounds__(256) h4_collect_kernel(const float* __restrict__ logits, int v, H4Ws ws, int cap) {
+__global__ void __launch_bounds__(256) h4_collect_kernel(const float* __restrict__ logits, int v, H4Ws ws, int cap) { QE_IDLE_PROBE_SITE;
     const int r = blockIdx.x, c = blockIdx.y;
     const float* row = logits + (size_t)r * v;
     const bool ovf = ws.ovf[r] != 0;
@@ -112,7 +113,7 @@ __global__ void __launch_bounds__(256) h4_collect_kernel(const float* __restrict
 }
 
 // overflow rows only: the keys == T in id order (block-ordered scan) until the row has R candidates
-__global__ void __launch_bounds__(256) h4_equal_kernel(const float* __restrict__ logits, int v, H4Ws ws, int R, int cap) {
+__global__ void __launch_bounds__(256) h4_equal_kernel(const float* __restrict__ logits, int v, H4Ws ws, int R, int cap) { QE_IDLE_PROBE_SITE;
     const int r = blockIdx.x, t = threadIdx.x, warp = t >> 5, lane = t & 31;
     if (!ws.ovf[r]) return;
     const float* row = logits + (size_t)r * v;
@@ -146,7 +147,7 @@ __global__ void __launch_bounds__(256) h4_equal_kernel(const float* __restrict__
 }
 
 // one block per row: bitonic sort of the candidates by (value desc, id asc) in shared memory, the first R ids out
-__global__ void __launch_bounds__(kH4Cap) h4_sort_kernel(H4Ws ws, int cap, int R, int* __restrict__ cand) {
+__global__ void __launch_bounds__(kH4Cap) h4_sort_kernel(H4Ws ws, int cap, int R, int* __restrict__ cand) { QE_IDLE_PROBE_SITE;
     const int r = blockIdx.x, t = threadIdx.x;
     __shared__ float sv[kH4Cap];
     __shared__ int si[kH4Cap];
@@ -177,7 +178,7 @@ __global__ void __launch_bounds__(kH4Cap) h4_sort_kernel(H4Ws ws, int cap, int R
 // exact rescore, one warp per (row, candidate); bf16 rows (host mapped or device), x bf16 [m][H]
 __global__ void __launch_bounds__(256) h4_rescore_bf16_kernel(const bf16* __restrict__ w, const bf16* __restrict__ x, int H,
                                                               const int* __restrict__ cand, int m, int R, float* __restrict__ ex,
-                                                              unsigned long long full, int rmin) {
+                                                              unsigned long long full, int rmin) { QE_IDLE_PROBE_SITE;
     const int gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
     if (gw >= m * R) return;
     const int r = gw / R, j = gw - r * R;
@@ -209,7 +210,7 @@ __global__ void __launch_bounds__(256) h4_rescore_bf16_kernel(const bf16* __rest
 // holds the id, in the per-lane order of h4_rescore_bf16_kernel (bit-identical values)
 __global__ void __launch_bounds__(1024) h4_dedup_sort_kernel(const int* __restrict__ cand, int m, int R, unsigned long long full,
                                                              int rmin, int P, unsigned long long* __restrict__ keys,
-                                                             float* __restrict__ ex) {
+                                                             float* __restrict__ ex) { QE_IDLE_PROBE_SITE;
     extern __shared__ unsigned long long sk[];
     const int t = threadIdx.x;
     for (int k = t; k < P; k += blockDim.x) {
@@ -239,7 +240,7 @@ __global__ void __launch_bounds__(1024) h4_dedup_sort_kernel(const int* __restri
 template <int NC>
 __global__ void __launch_bounds__(256) h4_dedup_rescore_kernel(const bf16* __restrict__ w, const bf16* __restrict__ x, int H,
                                                                const unsigned long long* __restrict__ keys, int P, int R,
-                                                               float* __restrict__ ex) {
+                                                               float* __restrict__ ex) { QE_IDLE_PROBE_SITE;
     const int gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
     if (gw >= P) return;
     const unsigned long long key = keys[gw];
@@ -278,7 +279,7 @@ __global__ void __launch_bounds__(256) h4_dedup_rescore_kernel(const bf16* __res
 // added. No finite exact value (NaN rows): the best INT4 candidate at -FLT_MAX; no candidate at all (a shard the mask
 // empties): -inf, so any other card's pair wins (review M4 / L8: never a silent id 0 with a real value)
 __global__ void h4_pick_kernel(const float* __restrict__ ex, const int* __restrict__ cand, int m, int R, int use, int off,
-                               float* __restrict__ pairs) {
+                               float* __restrict__ pairs) { QE_IDLE_PROBE_SITE;
     const int r = threadIdx.x;
     if (r >= m) return;
     float best = -FLT_MAX;
@@ -300,7 +301,7 @@ __global__ void h4_pick_kernel(const float* __restrict__ ex, const int* __restri
 // sampling candidates straight from the exact values ([q27-head4r], review L2): per row its first `rr` candidates
 // sorted by (exact value desc, id asc) -> kTopK (value, id + off) pairs, -FLT_MAX past them (topk_local's format)
 __global__ void __launch_bounds__(64) h4_topk_kernel(const float* __restrict__ ex, const int* __restrict__ cand, int R,
-                                                     unsigned long long full, int rmin, int off, float* __restrict__ pairs) {
+                                                     unsigned long long full, int rmin, int off, float* __restrict__ pairs) { QE_IDLE_PROBE_SITE;
     const int r = blockIdx.x, t = threadIdx.x;
     __shared__ float sv[64];
     __shared__ int si[64];
@@ -329,7 +330,7 @@ __global__ void __launch_bounds__(64) h4_topk_kernel(const float* __restrict__ e
 }
 // exact values (back = false) or the INT4 ones (back = true) written over the logits at the candidates
 __global__ void h4_scatter_kernel(const float* __restrict__ ex, const float* __restrict__ cq, const int* __restrict__ cand, int R,
-                                  unsigned long long full, int rmin, bool back, float* __restrict__ logits, int v) {
+                                  unsigned long long full, int rmin, bool back, float* __restrict__ logits, int v) { QE_IDLE_PROBE_SITE;
     const int r = blockIdx.x;
     const int rr = (full >> r & 1ull) ? R : rmin;
     for (int j = threadIdx.x; j < rr; j += blockDim.x) {

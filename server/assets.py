@@ -57,6 +57,28 @@ def _refuse_format(what):
             "weight_scale bf16 [N][K/128]. tools/quant_int8.py builds an INT8 one from the BF16 weights.")
 
 
+def _entry(h, name):
+    """(entry, None) for a well-formed safetensors header entry of `name` ((None, None): no such tensor), else
+    (None, reason): an entry the checks below cannot read must refuse, not skip the check (issue #35 follow-up)."""
+    t = h.get(name)
+    if t is None and name not in h:
+        return None, None
+    if not isinstance(t, dict):
+        return None, f"{name}: header entry is {json.dumps(t)}, not a tensor"
+    for key in ("dtype", "shape", "data_offsets"):
+        if key not in t:
+            return None, f"{name}: header entry has no {key}"
+    dt, sh, o = t["dtype"], t["shape"], t["data_offsets"]
+    if not isinstance(dt, str):
+        return None, f"{name}: dtype is {json.dumps(dt)}"
+    if not isinstance(sh, list) or not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in sh):
+        return None, f"{name}: shape is {json.dumps(sh)}"
+    if (not isinstance(o, list) or len(o) != 2 or not all(isinstance(x, int) and not isinstance(x, bool) for x in o)
+            or not 0 <= o[0] <= o[1]):
+        return None, f"{name}: data_offsets is {json.dumps(o)}"
+    return t, None
+
+
 def check_27b_format(model_dir, env=None):
     """Header check of a 27B checkpoint before the engine maps it: what the loader would misread stops the start here.
     Returns the reason (None: fine). A checkpoint without FP8 KV scales runs with a bf16 KV cache: the position split of
@@ -73,7 +95,12 @@ def check_27b_format(model_dir, env=None):
             n = int.from_bytes(f.read(8), "little")
             if n > os.path.getsize(path) - 8:
                 return None  # (not a safetensors file: the engine says so)
-            h = json.loads(f.read(n))
+            try:
+                h = json.loads(f.read(n))
+            except ValueError as ex:  # (UnicodeDecodeError is a ValueError too)
+                return _refuse_format(f"{path}: the safetensors header is not valid JSON ({ex})")
+            if not isinstance(h, dict):
+                return _refuse_format(f"{path}: the safetensors header is {type(h).__name__}, not an object")
             data = 8 + n
             q8 = None
             for k, p in h.items():
@@ -82,13 +109,30 @@ def check_27b_format(model_dir, env=None):
                 b = k[: -len(".weight_packed")]
                 if b + ".weight_zero_point" in h:
                     return _refuse_format(f"{b}: asymmetric weights (weight_zero_point)")
-                s, sh = h.get(b + ".weight_scale"), h.get(b + ".weight_shape")
+                p, bad = _entry(h, k)
+                if bad:
+                    return _refuse_format(bad)
+                s, bad = _entry(h, b + ".weight_scale")
+                if bad:
+                    return _refuse_format(bad)
+                sh, bad = _entry(h, b + ".weight_shape")
+                if bad:
+                    return _refuse_format(bad)
                 if p["dtype"] != "I32" or len(p["shape"]) != 2:
                     return _refuse_format(f"{b}: weight_packed is {p['dtype']} {p['shape']}")
                 if not s or s["dtype"] != "BF16" or len(s["shape"]) != 2:
                     return _refuse_format(f"{b}: weight_scale is {s and (s['dtype'], s['shape'])}")
+                # [gh35-w4-dtype] the rows and byte ranges the loader copies (src/w4_layout.h checks the same)
+                if p["shape"][0] != s["shape"][0]:
+                    return _refuse_format(f"{b}: weight_packed {p['shape']} and weight_scale {s['shape']} have different "
+                                          "row counts")
+                for t, e in ((p, 4), (s, 2)):
+                    o = t["data_offsets"]
+                    if o[1] - o[0] != t["shape"][0] * t["shape"][1] * e:
+                        return _refuse_format(f"{b}: {t['dtype']} {t['shape']} holds {o[1] - o[0]} bytes, the shape "
+                                              f"needs {t['shape'][0] * t['shape'][1] * e}")
                 K = s["shape"][1] * 128
-                if sh and sh["dtype"] == "I64":
+                if sh and sh["dtype"] == "I64" and sh["shape"] == [2]:
                     f.seek(data + sh["data_offsets"][0])
                     Kt = int.from_bytes(f.read(16)[8:], "little")
                     if Kt != K:
@@ -102,9 +146,11 @@ def check_27b_format(model_dir, env=None):
                 u = f.read(65536)
                 if sum(64 <= c < 192 for c in u) * 2 < len(u):
                     return _refuse_format("INT8 weights are not stored as w + 128 (signed bytes?)")
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as ex:
+    except OSError as ex:  # the file cannot be read: the engine's own load error says so (a mock / test directory)
         _log(f"format check skipped: {ex}")
         return None
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError) as ex:  # a header the checks cannot read: refuse
+        return _refuse_format(f"{path}: malformed safetensors header ({type(ex).__name__}: {ex})")
     if (not any(k.endswith("k_scale") for k in h) and not (env.get("QE_KV_SCALES") or "").strip()
             and not (env.get("QE_KV_FP8") or "").strip()):
         env["QE_KV_FP8"] = "0"
@@ -173,6 +219,16 @@ def _warn(missing, model_dir, why):
          f"(or {DEFAULT_DIR})")
 
 
+def _import_record(model_dir):
+    """use_release_assets of an imported checkpoint's qengine_import.json ({"mtp_ft": bool, "token_rank": bool}), or None"""
+    try:
+        with open(os.path.join(model_dir, "qengine_import.json")) as f:
+            r = json.load(f).get("use_release_assets")
+        return r if isinstance(r, dict) else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def ensure(model_dir, env=None, cache=None, base=None, timeout=TIMEOUT):
     """Find or fetch the missing 27B assets; sets QE_MTP_FILE / QE_TOKEN_RANK_FILE in `env` (default os.environ)
     for the ones taken from the cache. Returns {file: path used} for the cached / downloaded ones."""
@@ -187,6 +243,18 @@ def ensure(model_dir, env=None, cache=None, base=None, timeout=TIMEOUT):
         want.append((MTP_FT, "QE_MTP_FILE"))
     if not os.path.exists(os.path.join(model_dir, TOKEN_RANK)) and not (env.get("QE_TOKEN_RANK_FILE") or "").strip():
         want.append((TOKEN_RANK, "QE_TOKEN_RANK_FILE"))
+    # [qformats] an imported checkpoint (tools/import_checkpoint.py) records which release extras fit its shapes: one
+    # it ruled out is not fetched for it either (QE_MTP_FILE / QE_TOKEN_RANK_FILE still set one explicitly)
+    rec = _import_record(model_dir)
+    if rec is not None:
+        keep = []
+        for name, var in want:
+            key = "mtp_ft" if name == MTP_FT else "token_rank"
+            if rec.get(key, True):
+                keep.append((name, var))
+            else:
+                _log(f"{name}: not fetched: qengine_import.json says it does not fit this imported checkpoint")
+        want = keep
     if not want:
         return {}
     cache = os.path.expanduser(cache or env_str("QE_ASSETS_DIR") or DEFAULT_DIR)

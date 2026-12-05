@@ -1,5 +1,7 @@
 #include "../env.h"
+#include "../idle_probe.cuh"  // [q35-idle] QE_IDLE_PROBE_SITE (empty unless QE_IDLE_PROBE)
 #include "gemv.cuh"
+#include "fzar.cuh"
 #include "gemv_h16.cuh"
 #include "q8_layout.h"
 #include "ar_fused.cuh"
@@ -135,7 +137,7 @@ __device__ __forceinline__ void reduce_store_nt(float (&acc)[NT][4], int nwarps,
 template <int NT>
 __global__ void gemv_w4_kernel(const uint4* __restrict__ q, const bf16* __restrict__ s, int K,
                                const bf16* __restrict__ x, int ldx, float* __restrict__ y, int ldy,
-                               int m, bool glu) {
+                               int m, bool glu) { QE_IDLE_PROBE_SITE;
     const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int nwarps = blockDim.x >> 5;
     const int g = lane >> 2, t = lane & 3;
@@ -209,7 +211,7 @@ __device__ __forceinline__ uint32_t bf2_to_h2(uint32_t v) {
 }
 
 __global__ void xpack_kernel(const bf16* __restrict__ x, int ldx, int K, int m, int nt_total,
-                             uint4* __restrict__ xp, bool f16) {
+                             uint4* __restrict__ xp, bool f16) { QE_IDLE_PROBE_SITE;
     const int kps = K >> 5;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;  // over nt_total * kps * 32
     if (i >= nt_total * kps * 32) return;
@@ -229,7 +231,7 @@ __global__ void xpack_kernel(const bf16* __restrict__ x, int ldx, int K, int m, 
 template <int NT, int RT>
 __global__ void gemv_w4p_kernel(const uint4* __restrict__ q, const bf16* __restrict__ s, int K,
                                 const uint4* __restrict__ xp, float* __restrict__ y, int ldy, int m,
-                                bool glu) {
+                                bool glu) { QE_IDLE_PROBE_SITE;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int nwarps = blockDim.x >> 5;
     const int g = lane >> 2;
@@ -295,7 +297,7 @@ __global__ void gemv_w4p_kernel(const uint4* __restrict__ q, const bf16* __restr
 template <int NT>
 __global__ void __launch_bounds__(256, 4) gemv_w4h_kernel(const uint4* __restrict__ q, const bf16* __restrict__ s, int K,
                 const __half* __restrict__ xh, int ldx, float* __restrict__ y, int ldy, int m, bool glu,
-                __half* __restrict__ yh, int ldyh, int pack = 1, int ntiles = 0) {
+                __half* __restrict__ yh, int ldyh, int pack = 1, int ntiles = 0) { QE_IDLE_PROBE_SITE;
     // pack > 1 ([q27-gemv-pack]): `pack` tiles per block, each warp one whole tile (the nw = 1 arithmetic, bit-identical):
     // more resident warps where 16 blocks / SM cap a one-warp-per-block grid
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -457,7 +459,7 @@ __device__ __forceinline__ void w4hw_body(const uint4* __restrict__ q, const bf1
 #define QE_W4HW_KERNEL(NAME_, NT_, ATTR_)                                                                        \
     __global__ void ATTR_ gemv_w4hw##NAME_(const uint4* __restrict__ q, const bf16* __restrict__ s, int K,   \
                                          const __half* __restrict__ xh, int ldx, float* __restrict__ y,     \
-                                         int ldy, int m, bool glu, __half* __restrict__ yh, int ldyh) {      \
+                                         int ldy, int m, bool glu, __half* __restrict__ yh, int ldyh) { QE_IDLE_PROBE_SITE;      \
         w4hw_body<NT_>(q, s, K, xh, ldx, y, ldy, m, glu, yh, ldyh);                                          \
     }
 QE_W4HW_KERNEL(2, 2, QE_W4HW_ATTR2)
@@ -468,7 +470,7 @@ QE_W4HW_KERNEL(3w, 3, )  // NT = 3 without the cap, for matrices with more tiles
 
 // XH packing of a bf16 activation matrix (fallback for inputs whose producer does not write XH)
 __global__ void xh_pack_kernel(const bf16* __restrict__ x, int ldx, int K, int m, __half* __restrict__ xh,
-                               int ldxh) {
+                               int ldxh) { QE_IDLE_PROBE_SITE;
     const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     if (i >= (size_t)m * K) return;
     const int tok = i / K, k = i % K;
@@ -478,7 +480,7 @@ __global__ void xh_pack_kernel(const bf16* __restrict__ x, int ldx, int K, int m
 uint4* g_xpack[16] = {};
 template <int NT>
 __global__ void gemv_w16_kernel(const uint4* __restrict__ w, int K, const bf16* __restrict__ x,
-                                int ldx, float* __restrict__ y, int ldy, int m, size_t ystride) {
+                                int ldx, float* __restrict__ y, int ldy, int m, size_t ystride) { QE_IDLE_PROBE_SITE;
     const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int nwarps = blockDim.x >> 5;
     const int g = lane >> 2, t = lane & 3;
@@ -517,7 +519,7 @@ __device__ __forceinline__ uint32_t src_nib(const int32_t* q, int K, int row, in
 }
 
 __global__ void repack_w4_kernel(const int32_t* __restrict__ src, int N, int K,
-                                 uint32_t* __restrict__ dst) {
+                                 uint32_t* __restrict__ dst) { QE_IDLE_PROBE_SITE;
     const size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     const size_t total = (size_t)N * K / 8;
     if (idx >= total) return;
@@ -538,7 +540,7 @@ __global__ void repack_w4_kernel(const int32_t* __restrict__ src, int N, int K,
 }
 
 __global__ void repack_scales_kernel(const bf16* __restrict__ src, int N, int K,
-                                     bf16* __restrict__ dst) {
+                                     bf16* __restrict__ dst) { QE_IDLE_PROBE_SITE;
     const size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     const int groups = K >> 7;
     if (idx >= (size_t)N * groups) return;
@@ -549,7 +551,7 @@ __global__ void repack_scales_kernel(const bf16* __restrict__ src, int N, int K,
 }
 
 __global__ void repack_w16_kernel(const bf16* __restrict__ src, int N, int K,
-                                  uint32_t* __restrict__ dst) {
+                                  uint32_t* __restrict__ dst) { QE_IDLE_PROBE_SITE;
     const size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     const size_t total = (size_t)N * K / 2;
     if (idx >= total) return;
@@ -578,7 +580,7 @@ __device__ __forceinline__ void mma_f16(float c[4], const uint32_t a[4], uint32_
 // Same warp / split structure as gemv_w16_kernel.
 template <int NT>
 __global__ void gemv_w16h_kernel(const uint4* __restrict__ w, int K, const __half* __restrict__ xh,
-                                 int ldx, float* __restrict__ y, int ldy, int m, size_t ystride) {
+                                 int ldx, float* __restrict__ y, int ldy, int m, size_t ystride) { QE_IDLE_PROBE_SITE;
     const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int nwarps = blockDim.x >> 5;
     const int g = lane >> 2, t = lane & 3;
@@ -616,7 +618,7 @@ __global__ void gemv_w16h_kernel(const uint4* __restrict__ w, int K, const __hal
     else reduce_store_nt<NT>(acc, nwarps, y, ldy, m, r * 16, false);
 }
 
-__global__ void w16_to_h_kernel(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst, size_t n) {
+__global__ void w16_to_h_kernel(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst, size_t n) { QE_IDLE_PROBE_SITE;
     const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     if (i >= n) return;
     const uint32_t v = src[i];
@@ -643,7 +645,7 @@ __device__ __forceinline__ uint32_t load_x2_f16(const bf16* p, bool ok) {
 // INT8 GEMV (lm_head): fp16 tensor-core math on exact integer weights, per-group fp32 scaling.
 __global__ void gemv_w8_kernel(const uint4* __restrict__ q, const bf16* __restrict__ s, int K,
                                const bf16* __restrict__ x, int ldx, float* __restrict__ y, int ldy,
-                               int m) {
+                               int m) { QE_IDLE_PROBE_SITE;
     const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int nwarps = blockDim.x >> 5;
     const int g = lane >> 2, t = lane & 3;
@@ -730,17 +732,265 @@ __global__ void gemv_w8_kernel(const uint4* __restrict__ q, const bf16* __restri
     reduce_store(acc, nwarps, y, ldy, m, r * 16);
 }
 
-// INT8 GEMV for 9..8*NT tokens with fp16-packed activations (xpack layout).
-template <int NT>
-__global__ void gemv_w8p_kernel(const uint4* __restrict__ q, const bf16* __restrict__ s, int K,
-                                const uint4* __restrict__ xp, float* __restrict__ y, int ldy, int m) {
+// [q35-w8hoist] gemv_w8_kernel with the loads hoisted (waste audit D1): every group's scales and the next group's
+// activations are loaded one group ahead, with its weights, instead of after the previous group's MMAs; the short
+// path (<= 5 groups) loads all scales up front. Same MMAs in the same order, same flush: bit-identical.
+__device__ __forceinline__ uint32_t x2_raw(const bf16* p, bool ok) { return ok ? *reinterpret_cast<const uint32_t*>(p) : 0u; }
+__device__ __forceinline__ uint32_t raw_to_f16x2(uint32_t v, bool ok) {
+    if (!ok) return 0u;
+    const float2 f = __bfloat1622float2(*reinterpret_cast<const bf162*>(&v));
+    __half2 h = __floats2half2_rn(f.x, f.y);
+    return *reinterpret_cast<uint32_t*>(&h);
+}
+__global__ void gemv_w8h_kernel(const uint4* __restrict__ q, const bf16* __restrict__ s, int K,
+                                const bf16* __restrict__ x, int ldx, float* __restrict__ y, int ldy,
+                                int m) { QE_IDLE_PROBE_SITE;
     const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int nwarps = blockDim.x >> 5;
-    const int g = lane >> 2;
-    const int groups = K >> 7, kps = K >> 5;
+    const int g = lane >> 2, t = lane & 3;
+    const int groups = K >> 7;
     const int gb = warp * groups / nwarps, ge = (warp + 1) * groups / nwarps;
     const uint4* qp = q + (size_t)r * (K >> 5) * 32 + lane;
     const bf16* sp = s + (size_t)r * groups * 16;
+    const bool act = g < m;
+    const bf16* xr = x + (size_t)(act ? g : 0) * ldx + 2 * t;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    if (ge - gb <= 5) {
+        uint4 wa[5][4];
+        float sa[5], sa8[5];
+#pragma unroll
+        for (int xg = 0; xg < 5; xg++)
+            if (gb + xg < ge) {
+#pragma unroll
+                for (int i = 0; i < 4; i++) wa[xg][i] = ldg_stream(qp + (size_t)((gb + xg) * 4 + i) * 32);
+                sa[xg] = __bfloat162float(sp[(gb + xg) * 16 + g]);
+                sa8[xg] = __bfloat162float(sp[(gb + xg) * 16 + g + 8]);
+            }
+        uint32_t xn[16];
+#pragma unroll
+        for (int u = 0; u < 16; u++) xn[u] = x2_raw(xr + gb * 128 + (u >> 1) * 16 + (u & 1) * 8, act);
+#pragma unroll
+        for (int xg = 0; xg < 5; xg++) {
+            const int gi = gb + xg;
+            if (gi >= ge) break;
+            uint32_t xc[16];
+#pragma unroll
+            for (int u = 0; u < 16; u++) xc[u] = xn[u];
+            if (gi + 1 < ge)
+#pragma unroll
+                for (int u = 0; u < 16; u++) xn[u] = x2_raw(xr + (gi + 1) * 128 + (u >> 1) * 16 + (u & 1) * 8, act);
+            float c[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                const uint32_t ws[4] = {wa[xg][i].x, wa[xg][i].y, wa[xg][i].z, wa[xg][i].w};
+#pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    const int u = (i * 2 + h) * 2;
+                    const uint32_t lo = ws[h * 2], hi = ws[h * 2 + 1];
+                    uint32_t a[4];
+                    a[0] = s8x2_to_f16x2(__byte_perm(lo, 0, 0x4140));
+                    a[1] = s8x2_to_f16x2(__byte_perm(lo, 0, 0x4342));
+                    a[2] = s8x2_to_f16x2(__byte_perm(hi, 0, 0x4140));
+                    a[3] = s8x2_to_f16x2(__byte_perm(hi, 0, 0x4342));
+                    mma_f16(c, a, raw_to_f16x2(xc[u], act), raw_to_f16x2(xc[u + 1], act));
+                }
+            }
+            acc[0] += c[0] * sa[xg];
+            acc[1] += c[1] * sa[xg];
+            acc[2] += c[2] * sa8[xg];
+            acc[3] += c[3] * sa8[xg];
+        }
+        reduce_store(acc, nwarps, y, ldy, m, r * 16);
+        return;
+    }
+    uint4 wn[4];
+    float sn = 0.f, sn8 = 0.f;
+    uint32_t xn[16];
+    if (gb < ge) {
+#pragma unroll
+        for (int i = 0; i < 4; i++) wn[i] = ldg_stream(qp + (size_t)(gb * 4 + i) * 32);
+        sn = __bfloat162float(sp[gb * 16 + g]);
+        sn8 = __bfloat162float(sp[gb * 16 + g + 8]);
+#pragma unroll
+        for (int u = 0; u < 16; u++) xn[u] = x2_raw(xr + gb * 128 + (u >> 1) * 16 + (u & 1) * 8, act);
+    }
+    for (int gi = gb; gi < ge; gi++) {
+        uint4 w[4];
+        uint32_t xc[16];
+#pragma unroll
+        for (int i = 0; i < 4; i++) w[i] = wn[i];
+#pragma unroll
+        for (int u = 0; u < 16; u++) xc[u] = xn[u];
+        const float sg = sn, sg8 = sn8;
+        if (gi + 1 < ge) {
+#pragma unroll
+            for (int i = 0; i < 4; i++) wn[i] = ldg_stream(qp + (size_t)((gi + 1) * 4 + i) * 32);
+            sn = __bfloat162float(sp[(gi + 1) * 16 + g]);
+            sn8 = __bfloat162float(sp[(gi + 1) * 16 + g + 8]);
+#pragma unroll
+            for (int u = 0; u < 16; u++) xn[u] = x2_raw(xr + (gi + 1) * 128 + (u >> 1) * 16 + (u & 1) * 8, act);
+        }
+        float c[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const uint32_t ws[4] = {w[i].x, w[i].y, w[i].z, w[i].w};
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                const int u = (i * 2 + h) * 2;
+                const uint32_t lo = ws[h * 2], hi = ws[h * 2 + 1];
+                uint32_t a[4];
+                a[0] = s8x2_to_f16x2(__byte_perm(lo, 0, 0x4140));
+                a[1] = s8x2_to_f16x2(__byte_perm(lo, 0, 0x4342));
+                a[2] = s8x2_to_f16x2(__byte_perm(hi, 0, 0x4140));
+                a[3] = s8x2_to_f16x2(__byte_perm(hi, 0, 0x4342));
+                mma_f16(c, a, raw_to_f16x2(xc[u], act), raw_to_f16x2(xc[u + 1], act));
+            }
+        }
+        acc[0] += c[0] * sg;
+        acc[1] += c[1] * sg;
+        acc[2] += c[2] * sg8;
+        acc[3] += c[3] * sg8;
+    }
+    reduce_store(acc, nwarps, y, ldy, m, r * 16);
+}
+
+// [q35-w8v] gemv_w8_kernel's K split on fewer physical warps: the block keeps nv virtual warps (the same group ranges
+// warp * groups / nv, the same per-group arithmetic and per-virtual-warp sums); physical warp p runs the virtual warps
+// [p * nv / npw, (p + 1) * nv / npw) over their contiguous groups with D groups of weights in flight, keeps each virtual
+// partial apart, and warp 0 sums them in the virtual order as reduce_store does: bit-identical to gemv_w8_kernel at nv.
+// CONV ([q35-dnconvf], decode m <= 8): tiles below cv.ch also run the DeltaNet causal conv of their 16 channels over the m
+// rows (k_dn_conv_d's per-channel code: deferred commit of the pending rows, history, pending raw inputs, silu output)
+// PUSH ([q35-fzar]): the finished tile is also pushed to the peers' fused all-reduce words (fz_push_tile)
+template <int D, bool CONV = false, bool PUSH = false>
+__global__ void gemv_w8v_kernel(const uint4* __restrict__ q, const bf16* __restrict__ s, int K,
+                                const bf16* __restrict__ x, int ldx, float* __restrict__ y, int ldy, int m, int nv,
+                                W8ConvArgs cv = W8ConvArgs(), const FzAr fz = FzAr()) {
+    __shared__ float red[kMaxWarps][32][4];
+    const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int npw = blockDim.x >> 5;
+    const int g = lane >> 2, t = lane & 3;
+    const int groups = K >> 7;
+    const int v0 = warp * nv / npw, v1 = (warp + 1) * nv / npw;
+    const int gb = v0 * groups / nv, gend = v1 * groups / nv;
+    int v = v0, vend = (v0 + 1) * groups / nv;
+    const uint4* qp = q + (size_t)r * (K >> 5) * 32 + lane;
+    const bf16* sp = s + (size_t)r * groups * 16;
+    const bool act = g < m;
+    const bf16* xr = x + (size_t)(act ? g : 0) * ldx + 2 * t;
+    uint4 wq[D][4];
+#pragma unroll
+    for (int j = 0; j < D; j++)
+        if (gb + j < gend)
+#pragma unroll
+            for (int i = 0; i < 4; i++) wq[j][i] = ldg_stream(qp + (size_t)((gb + j) * 4 + i) * 32);
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int gi = gb; gi < gend; gi++) {
+        uint4 w[4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) w[i] = wq[0][i];
+#pragma unroll
+        for (int j = 0; j + 1 < D; j++)
+#pragma unroll
+            for (int i = 0; i < 4; i++) wq[j][i] = wq[j + 1][i];
+        if (gi + D < gend)
+#pragma unroll
+            for (int i = 0; i < 4; i++) wq[D - 1][i] = ldg_stream(qp + (size_t)((gi + D) * 4 + i) * 32);
+        const float sg = __bfloat162float(sp[gi * 16 + g]);
+        const float sg8 = __bfloat162float(sp[gi * 16 + g + 8]);
+        float c[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const uint32_t ws[4] = {w[i].x, w[i].y, w[i].z, w[i].w};
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                const int k0 = gi * 128 + (i * 2 + h) * 16;
+                const uint32_t lo = ws[h * 2], hi = ws[h * 2 + 1];
+                uint32_t a[4];
+                a[0] = s8x2_to_f16x2(__byte_perm(lo, 0, 0x4140));
+                a[1] = s8x2_to_f16x2(__byte_perm(lo, 0, 0x4342));
+                a[2] = s8x2_to_f16x2(__byte_perm(hi, 0, 0x4140));
+                a[3] = s8x2_to_f16x2(__byte_perm(hi, 0, 0x4342));
+                mma_f16(c, a, load_x2_f16(xr + k0, act), load_x2_f16(xr + k0 + 8, act));
+            }
+        }
+        acc[0] += c[0] * sg;
+        acc[1] += c[1] * sg;
+        acc[2] += c[2] * sg8;
+        acc[3] += c[3] * sg8;
+        if (gi + 1 == vend) {  // this virtual warp's groups are done: park its partial
+#pragma unroll
+            for (int i = 0; i < 4; i++) { red[v][lane][i] = acc[i]; acc[i] = 0.f; }
+            v++;
+            vend = (v + 1) * groups / nv;
+        }
+    }
+    __syncthreads();
+    if (warp != 0) {
+        if constexpr (PUSH) { if (fz.tail) fz_tail(fz, m); else if (fz.sig) fz_signal(fz); }  // [q35-arl] / [q35-ear]
+        return;
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++) acc[i] = red[0][lane][i];
+    for (int w = 1; w < nv; w++)
+#pragma unroll
+        for (int i = 0; i < 4; i++) acc[i] += red[w][lane][i];
+    const int n0 = 2 * t, n1 = 2 * t + 1, row0 = r * 16;
+    if (n0 < m) {
+        y[(size_t)n0 * ldy + row0 + g] = acc[0];
+        y[(size_t)n0 * ldy + row0 + g + 8] = acc[2];
+    }
+    if (n1 < m) {
+        y[(size_t)n1 * ldy + row0 + g] = acc[1];
+        y[(size_t)n1 * ldy + row0 + g + 8] = acc[3];
+    }
+    if constexpr (PUSH) {
+        if (fz.tail) fz_tail(fz, m);  // [q35-arl] (the block's stores are done)
+        else if (fz.sig) fz_signal(fz);  // [q35-ear]
+        else fz_push_tile(fz, r, m, acc[0], acc[1], acc[2], acc[3]);
+    }
+    if constexpr (CONV) {
+        if (row0 >= cv.ch) return;
+        __shared__ float tile[16][9];
+        if (n0 < m) { tile[g][n0] = acc[0]; tile[g + 8][n0] = acc[2]; }
+        if (n1 < m) { tile[g][n1] = acc[1]; tile[g + 8][n1] = acc[3]; }
+        __syncwarp();
+        if (lane >= 16) return;
+        const int c = row0 + lane, ch = cv.ch;
+        float* hist = cv.hist;
+        float* pend = cv.pend;
+        float h0 = hist[c], h1 = hist[ch + c], h2 = hist[2 * ch + c];
+        const int n = *cv.pn;
+        for (int r2 = 0; r2 < n; r2++) {
+            const float xv = pend[(size_t)r2 * ch + c];
+            h0 = h1; h1 = h2; h2 = xv;
+        }
+        hist[c] = h0; hist[ch + c] = h1; hist[2 * ch + c] = h2;
+        const float w0 = __bfloat162float(cv.cw[c * 4]), w1 = __bfloat162float(cv.cw[c * 4 + 1]);
+        const float w2 = __bfloat162float(cv.cw[c * 4 + 2]), w3 = __bfloat162float(cv.cw[c * 4 + 3]);
+        for (int tk = 0; tk < m; tk++) {
+            const float xv = tile[lane][tk];
+            pend[(size_t)tk * ch + c] = xv;
+            cv.out[(size_t)tk * ch + c] = silu_f(w0 * h0 + w1 * h1 + w2 * h2 + w3 * xv);
+            h0 = h1; h1 = h2; h2 = xv;
+        }
+    }
+}
+
+// INT8 GEMV for 9..8*NT tokens with fp16-packed activations (xpack layout).
+// ystride > 0 ([qfn-bdec-rks] K split over gridDim.y blocks): block y sums the y-th slice of the groups and writes its
+// partial at y + blockIdx.y * ystride (the caller sums the slices); gridDim.y == 1: the former kernel exactly
+template <int NT>
+__global__ void gemv_w8p_kernel(const uint4* __restrict__ q, const bf16* __restrict__ s, int K,
+                                const uint4* __restrict__ xp, float* __restrict__ y, int ldy, int m, size_t ystride = 0) { QE_IDLE_PROBE_SITE;
+    const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int nwarps = blockDim.x >> 5;
+    const int g = lane >> 2;
+    const int groups_all = K >> 7, kps = K >> 5;
+    const int sg0 = blockIdx.y * groups_all / gridDim.y, groups = (blockIdx.y + 1) * groups_all / gridDim.y - sg0;
+    y += blockIdx.y * ystride;
+    const int gb = sg0 + warp * groups / nwarps, ge = sg0 + (warp + 1) * groups / nwarps;
+    const uint4* qp = q + (size_t)r * (K >> 5) * 32 + lane;
+    const bf16* sp = s + (size_t)r * groups_all * 16;
     const uint4* xl = xp + lane;
     float acc[NT][4];
 #pragma unroll
@@ -866,13 +1116,13 @@ __device__ __forceinline__ void q8h_body(const uint4* __restrict__ q, const bf16
 }
 __global__ void __launch_bounds__(256, 4) gemv_q8h_kernel1(const uint4* __restrict__ q, const bf16* __restrict__ s, int K,
         const __half* __restrict__ xh, int ldx, float* __restrict__ y, int ldy, int m, bool glu, __half* __restrict__ yh,
-        int ldyh) {
+        int ldyh) { QE_IDLE_PROBE_SITE;
     q8h_body<1, kMaxWarps, true>(q, s, K, xh, ldx, y, ldy, m, glu, yh, ldyh);
 }
 #define QE_Q8H_KERNEL(NT_, ATTR_)                                                                                    \
     __global__ void ATTR_ gemv_q8h_kernel##NT_(const uint4* __restrict__ q, const bf16* __restrict__ s, int K,      \
                                               const __half* __restrict__ xh, int ldx, float* __restrict__ y,      \
-                                              int ldy, int m, bool glu, __half* __restrict__ yh, int ldyh) {      \
+                                              int ldy, int m, bool glu, __half* __restrict__ yh, int ldyh) { QE_IDLE_PROBE_SITE;      \
         q8h_body<NT_, kW4hwMaxWarps, false>(q, s, K, xh, ldx, y, ldy, m, glu, yh, ldyh);                           \
     }
 QE_Q8H_KERNEL(2, )
@@ -890,7 +1140,7 @@ __device__ __forceinline__ uint32_t q8_i2(uint32_t wx, uint32_t sel) {
 }
 template <int NT>
 __global__ void gemv_q8_kernel(const uint4* __restrict__ q, const bf16* __restrict__ s, int K,
-                               const bf16* __restrict__ x, int ldx, float* __restrict__ y, int ldy, int m, bool glu) {
+                               const bf16* __restrict__ x, int ldx, float* __restrict__ y, int ldy, int m, bool glu) { QE_IDLE_PROBE_SITE;
     const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int nwarps = blockDim.x >> 5;
     const int g = lane >> 2, t = lane & 3;
@@ -937,7 +1187,7 @@ __global__ void gemv_q8_kernel(const uint4* __restrict__ q, const bf16* __restri
 }
 
 // compressed-tensors 8-bit (int32 [N][K/4], u = w + 128 LSB-first) -> Q8; one thread per destination word
-__global__ void repack_q8_kernel(const int32_t* __restrict__ src, int N, int K, uint32_t* __restrict__ dst) {
+__global__ void repack_q8_kernel(const int32_t* __restrict__ src, int N, int K, uint32_t* __restrict__ dst) { QE_IDLE_PROBE_SITE;
     const size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     if (idx >= (size_t)N * K / 4) return;
     const int word = idx & 3, lane = (idx >> 2) & 31;
@@ -968,7 +1218,7 @@ __device__ __forceinline__ void cp_async16_g(unsigned smem, const void* gmem) {
 template <int NT, int WB, int TW, int S>
 __global__ void __launch_bounds__(WB * 32) gemv_w8s_kernel(const uint4* __restrict__ q, const bf16* __restrict__ s,
                                                            int K, const uint4* __restrict__ xp,
-                                                           float* __restrict__ y, int ldy, int m, int tiles) {
+                                                           float* __restrict__ y, int ldy, int m, int tiles) { QE_IDLE_PROBE_SITE;
     constexpr int kStage = NT * 128;                 // uint4 per stage (NT x 4 k-pairs x 32 lanes)
     __shared__ uint4 xs[S][kStage];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -1083,7 +1333,7 @@ __global__ void __launch_bounds__(WB * 32) gemv_w8s_kernel(const uint4* __restri
 // one warp per (row, group of 128): RTN int8 with scale absmax / 127, written in W8 layout.
 // Lane L handles 4 consecutive k values of the group.
 __global__ void quantize_w8_kernel(const bf16* __restrict__ src, int N, int K,
-                                   uint8_t* __restrict__ q, bf16* __restrict__ s) {
+                                   uint8_t* __restrict__ q, bf16* __restrict__ s) { QE_IDLE_PROBE_SITE;
     const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
     const int groups = K >> 7;
     if (warp >= N * groups) return;
@@ -1117,7 +1367,7 @@ __global__ void quantize_w8_kernel(const bf16* __restrict__ src, int N, int K,
 
 // one warp per (row, group of 128): lane holds 4 consecutive values
 __global__ void quantize_rtn_kernel(const bf16* __restrict__ src, int N, int K,
-                                    int32_t* __restrict__ q, bf16* __restrict__ s) {
+                                    int32_t* __restrict__ q, bf16* __restrict__ s) { QE_IDLE_PROBE_SITE;
     const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
     const int groups = K >> 7;
     if (warp >= N * groups) return;
@@ -1151,7 +1401,7 @@ __global__ void quantize_rtn_kernel(const bf16* __restrict__ src, int N, int K,
 // one block per destination row
 // (wpr: int32 words per row, K / 8 for INT4, K / 4 for INT8)
 __global__ void glu_rows_kernel(const int32_t* __restrict__ sq, const bf16* __restrict__ ss, int N,
-                                int K, int32_t* __restrict__ dq, bf16* __restrict__ ds, int wpr) {
+                                int K, int32_t* __restrict__ dq, bf16* __restrict__ ds, int wpr) { QE_IDLE_PROBE_SITE;
     const int dr = blockIdx.x, I = N / 2;
     const int tile = dr / 16, j = dr % 16;
     const int sr = j < 8 ? tile * 8 + j : I + tile * 8 + (j - 8);
@@ -1159,7 +1409,7 @@ __global__ void glu_rows_kernel(const int32_t* __restrict__ sq, const bf16* __re
     for (int i = threadIdx.x; i < K / 128; i += blockDim.x) ds[(size_t)dr * (K / 128) + i] = ss[(size_t)sr * (K / 128) + i];
 }
 
-__global__ void prefetch_l2_kernel(const char* __restrict__ p, size_t bytes) {
+__global__ void prefetch_l2_kernel(const char* __restrict__ p, size_t bytes) { QE_IDLE_PROBE_SITE;
     for (size_t off = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 128; off < bytes;
          off += (size_t)gridDim.x * blockDim.x * 128)
         asm volatile("prefetch.global.L2::evict_last [%0];" ::"l"(p + off));
@@ -1183,7 +1433,7 @@ template <int D, int S, bool XCG>
 __global__ void __launch_bounds__(256, 4) gemv_w4h_early_kernel(const uint4* __restrict__ q, const bf16* __restrict__ s, int K,
                 const __half* xh, int ldx, float* __restrict__ y, int ldy, int m,
                 const unsigned* flag, const unsigned* epoch, int idx, bool glu, __half* __restrict__ yh, int ldyh,
-                const FusedAR far, bool fused) {
+                const FusedAR far, bool fused) { QE_IDLE_PROBE_SITE;
     extern __shared__ uint4 stage[];  // [warp][S][2][32]: groups gb + D .. gb + D + S - 1
     const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int nwarps = blockDim.x >> 5;
@@ -1284,7 +1534,7 @@ __global__ void __launch_bounds__(256, 4) gemv_w4h_early_kernel(const uint4* __r
 
 // AR stand-in for the co-residency test: `blocks` blocks of `threads` threads (LL16: m x 768) spin for
 // ns, then the last block to finish sets the flag
-__global__ void flag_kernel(unsigned* flag, unsigned v, unsigned long long ns, const uint4* src, uint4* dst, int n16) {
+__global__ void flag_kernel(unsigned* flag, unsigned v, unsigned long long ns, const uint4* src, uint4* dst, int n16) { QE_IDLE_PROBE_SITE;
     __shared__ int last;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += gridDim.x * blockDim.x) dst[i] = src[i];
     __syncthreads();
@@ -1405,6 +1655,43 @@ void prefetch_l2(const void* p, size_t bytes, cudaStream_t st) {
     prefetch_l2_kernel<<<16, 256, 0, st>>>((const char*)p, bytes);
 }
 
+// [qfn-bdec-rks] 9..32 rows (the engine uses it from FLASH_KS_MIN_ROWS = 17), K split over ks blocks per tile (the slices' partials at y + i * ystride, summed by the
+// caller: another sum order than gemv_w8), the warps gemv_w8 picks (at most one per 128-group of a slice)
+void gemv_w8_ks(const W8& w, const bf16* x, int ldx, float* y, int ldy, int m, cudaStream_t st, int ks, size_t ystride) {
+    CHECK(w.n % 16 == 0 && w.k % 128 == 0 && m > 8 && m <= 32 && ks >= 1 && ks <= w.k / 128, "gemv_w8_ks");
+    int dev;
+    CUDA_CHECK(cudaGetDevice(&dev));
+    uint4* xp = g_xpack[dev];
+    CHECK(xp && w.k <= kXpackMaxK, "gemv workspace (k=%d)", w.k);
+    const int tiles = w.n / 16, ntiles = m <= 16 ? 2 : (m + 7) / 8;
+    const int nw = std::min(pick_warps(tiles, w.k / 128, true, true), std::max(1, w.k / 128 / ks));
+    const int items = ntiles * (w.k / 32) * 32;
+    xpack_kernel<<<(items + 255) / 256, 256, 0, st>>>(x, ldx, w.k, m, ntiles, xp, true);
+    const dim3 g(tiles, ks);
+    if (ntiles == 2) gemv_w8p_kernel<2><<<g, nw * 32, 0, st>>>(w.q, w.s, w.k, xp, y, ldy, m, ystride);
+    else if (ntiles == 3) gemv_w8p_kernel<3><<<g, nw * 32, 0, st>>>(w.q, w.s, w.k, xp, y, ldy, m, ystride);
+    else gemv_w8p_kernel<4><<<g, nw * 32, 0, st>>>(w.q, w.s, w.k, xp, y, ldy, m, ystride);
+}
+
+static struct { int pw = 0, d = 1, tmin = 0, tmax = 1 << 30; } g_w8v;
+void gemv_w8_push(const W8& w, const bf16* x, int ldx, float* y, int ldy, int m, cudaStream_t st, const FzAr& fz) {
+    CHECK(w.n % 16 == 0 && w.k % 128 == 0 && m >= 1 && m <= 8 && fz.ngpu > 1 && w.n / 16 * kFzWords <= fz.hwp, "gemv_w8_push");
+    static const int vpw = env_int("QE_W8V_PW", g_w8v.pw);
+    static const int vmin = env_int("QE_W8V_MIN_TILES", g_w8v.tmin), vmax = env_int("QE_W8V_MAX_TILES", g_w8v.tmax);
+    const int tiles = w.n / 16, nw = pick_warps(tiles, w.k / 128, true, true);
+    const int pw = vpw > 0 && vpw < nw && tiles >= vmin && tiles <= vmax ? vpw : nw;
+    gemv_w8v_kernel<1, false, true><<<tiles, pw * 32, 0, st>>>(w.q, w.s, w.k, x, ldx, y, ldy, m, nw, W8ConvArgs(), fz);
+}
+void gemv_w8_conv(const W8& w, const bf16* x, int ldx, float* y, int ldy, int m, cudaStream_t st, const W8ConvArgs& cv) {
+    CHECK(w.n % 16 == 0 && w.k % 128 == 0 && m >= 1 && m <= 8 && cv.ch % 16 == 0 && cv.ch <= w.n, "gemv_w8_conv");
+    static const int vpw = env_int("QE_W8V_PW", g_w8v.pw);
+    static const int vmin = env_int("QE_W8V_MIN_TILES", g_w8v.tmin), vmax = env_int("QE_W8V_MAX_TILES", g_w8v.tmax);
+    const int tiles = w.n / 16, nw = pick_warps(tiles, w.k / 128, true, true);
+    const int pw = vpw > 0 && vpw < nw && tiles >= vmin && tiles <= vmax ? vpw : nw;  // pw = nw: gemv_w8_kernel's warps
+    gemv_w8v_kernel<1, true><<<tiles, pw * 32, 0, st>>>(w.q, w.s, w.k, x, ldx, y, ldy, m, nw, cv);
+}
+void gemv_w8v_set(int pw, int d, int tmin, int tmax) { g_w8v.pw = pw; g_w8v.d = d; g_w8v.tmin = tmin; g_w8v.tmax = tmax; }
+
 void gemv_w8(const W8& w, const bf16* x, int ldx, float* y, int ldy, int m, cudaStream_t st) {
     CHECK(w.n % 16 == 0 && w.k % 128 == 0 && m >= 1 && m <= kMaxBatchRows, "gemv_w8");
     static const bool s_on = env_int("QE_W8S", 1);
@@ -1416,7 +1703,19 @@ void gemv_w8(const W8& w, const bf16* x, int ldx, float* y, int ldy, int m, cuda
     const int tiles = w.n / 16;
     const int nw = pick_warps(tiles, w.k / 128, true, true);
     if (m <= 8) {
-        gemv_w8_kernel<<<tiles, nw * 32, 0, st>>>(w.q, w.s, w.k, x, ldx, y, ldy, m);
+        // [q35-w8v] QE_W8V_PW = physical warps per tile (0: gemv_w8_kernel), QE_W8V_D = weight groups in flight (1..3)
+        // (defaults from gemv_w8v_set, the caller's measured choice; the env overrides it)
+        static const int vpw = env_int("QE_W8V_PW", g_w8v.pw), vd = env_int("QE_W8V_D", g_w8v.d);
+        static const int vmin = env_int("QE_W8V_MIN_TILES", g_w8v.tmin), vmax = env_int("QE_W8V_MAX_TILES", g_w8v.tmax);
+        if (vpw > 0 && vpw < nw && tiles >= vmin && tiles <= vmax) {
+            if (vd <= 1) gemv_w8v_kernel<1><<<tiles, vpw * 32, 0, st>>>(w.q, w.s, w.k, x, ldx, y, ldy, m, nw);
+            else if (vd == 2) gemv_w8v_kernel<2><<<tiles, vpw * 32, 0, st>>>(w.q, w.s, w.k, x, ldx, y, ldy, m, nw);
+            else gemv_w8v_kernel<3><<<tiles, vpw * 32, 0, st>>>(w.q, w.s, w.k, x, ldx, y, ldy, m, nw);
+            return;
+        }
+        static const int hoist = env_int("QE_W8_HOIST", 0);  // [q35-w8hoist] loads one group ahead (bit-identical)
+        if (hoist) gemv_w8h_kernel<<<tiles, nw * 32, 0, st>>>(w.q, w.s, w.k, x, ldx, y, ldy, m);
+        else gemv_w8_kernel<<<tiles, nw * 32, 0, st>>>(w.q, w.s, w.k, x, ldx, y, ldy, m);
         return;
     }
     int dev;
@@ -1462,7 +1761,7 @@ void gemv_w8(const W8& w, const bf16* x, int ldx, float* y, int ldy, int m, cuda
 // pre-quantized INT8 (row-major int8 [N][K], bf16 scales [N][K/128], as quantize_w8 computes them) -> the W8 layout;
 // the same fragment index math as quantize_w8_kernel, so a checkpoint storing quantize_w8's values loads bit-identical
 __global__ void tile_w8_kernel(const int8_t* __restrict__ src, const bf16* __restrict__ ssrc, int N, int K,
-                               uint8_t* __restrict__ q, bf16* __restrict__ s) {
+                               uint8_t* __restrict__ q, bf16* __restrict__ s) { QE_IDLE_PROBE_SITE;
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)N * K) return;
     const int row = (int)(i / K), k = (int)(i % K);
@@ -1474,6 +1773,46 @@ __global__ void tile_w8_kernel(const int8_t* __restrict__ src, const bf16* __res
     const size_t base = (((size_t)rt * (K >> 5) + (ks >> 1)) * 32 + ln) * 16 + (ks & 1) * 8;
     q[base + ai] = (uint8_t)src[i];
     if ((k & 127) == 0) s[((size_t)rt * (K >> 7) + (k >> 7)) * 16 + rr] = ssrc[(size_t)row * (K >> 7) + (k >> 7)];
+}
+
+// [q35-i4a-pf8] the INT4 W4 layout (repack_w4) -> the W8 layout (tile_w8) with the same codes (q in [-8, 7] as int8)
+// and the same group scales: exact. The scale layouts of W4 and W8 coincide ([16-row tile][group][16]), so the W8
+// matrix reuses w.s. One thread per W4 word (8 nibbles).
+__global__ void w4_to_w8_kernel(const uint32_t* __restrict__ src, int N, int K, uint8_t* __restrict__ q) {
+    const size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (idx >= (size_t)N * K / 8) return;
+    const int j = idx & 3, lane = (idx >> 2) & 31;
+    const size_t chunk_id = idx >> 7;
+    const int chunks = K >> 6;
+    const int r = chunk_id / chunks, c = chunk_id % chunks;
+    const int g = lane >> 2, t = lane & 3;
+    const int k0 = c * 64 + j * 16 + 2 * t;
+    const int row0 = r * 16 + g;
+    const uint32_t v = src[idx];
+    // nibble order of repack_w4_kernel: a0 (row, k0) a2 (row+8, k0) a4 (row, k0+8) a6 (row+8, k0+8) a1 (row, k0+1)
+    // a3 (row+8, k0+1) a5 (row, k0+9) a7 (row+8, k0+9)
+    const int dr[8] = {0, 8, 0, 8, 0, 8, 0, 8}, dk[8] = {0, 0, 8, 8, 1, 1, 9, 9};
+#pragma unroll
+    for (int n = 0; n < 8; n++) {
+        const int row = row0 + dr[n], kk = k0 + dk[n];
+        const int rt = row >> 4, rr = row & 15;
+        const int ks = kk >> 4, col = kk & 15;
+        const int tq = (col & 7) >> 1, half = col >> 3, odd = col & 1;
+        const int ln = (rr & 7) * 4 + tq;
+        const int ai = (half * 2 + (rr >> 3)) * 2 + odd;
+        const size_t base = (((size_t)rt * (K >> 5) + (ks >> 1)) * 32 + ln) * 16 + (ks & 1) * 8;
+        q[base + ai] = (uint8_t)(int8_t)((int)((v >> (4 * n)) & 15u) - 8);
+    }
+}
+
+W8 w4_to_w8(const W4& w, uint4* dst_q, cudaStream_t st) {
+    CHECK(w.bits == 4 && !w.glu && w.n % 16 == 0 && w.k % 128 == 0, "w4_to_w8 %d %d", w.n, w.k);
+    const size_t words = (size_t)w.n * w.k / 8;
+    w4_to_w8_kernel<<<(unsigned)((words + 255) / 256), 256, 0, st>>>(reinterpret_cast<const uint32_t*>(w.q), w.n, w.k,
+                                                                     reinterpret_cast<uint8_t*>(dst_q));
+    W8 o;
+    o.q = dst_q; o.s = w.s; o.n = w.n; o.k = w.k;
+    return o;
 }
 
 void tile_w8(const int8_t* src, const bf16* ssrc, int n, int k, uint4* dst_q, bf16* dst_s, cudaStream_t st) {

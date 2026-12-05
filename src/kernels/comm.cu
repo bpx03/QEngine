@@ -1,4 +1,5 @@
 #include "../env.h"
+#include "../idle_probe.cuh"  // [q35-idle] QE_IDLE_PROBE_SITE (empty unless QE_IDLE_PROBE)
 #include <type_traits>
 #include <algorithm>
 
@@ -113,7 +114,7 @@ __device__ __forceinline__ void bump_seq(const CommCounters& ctr, unsigned s) {
 __global__ void allreduce_kernel(float* __restrict__ resid, const float* __restrict__ partial,
                                  int m, int h, Comm c, int rank, CommCounters ctr,
                                  const bf16* __restrict__ norm_w, float eps,
-                                 bf16* __restrict__ xn, __half* __restrict__ xh, bool rsum) {
+                                 bf16* __restrict__ xn, __half* __restrict__ xh, bool rsum) { QE_IDLE_PROBE_SITE;
     __shared__ unsigned s_seq;
     __shared__ float s_ss[kMaxBatchRows];
     if (threadIdx.x == 0) s_seq = *ctr.seq + 1;
@@ -217,7 +218,7 @@ __global__ void allreduce_kernel(float* __restrict__ resid, const float* __restr
 __global__ void allreduce_rows_kernel(float* __restrict__ resid, const float* __restrict__ partial,
                                       int m, int h, Comm c, int rank, CommCounters ctr,
                                       const bf16* __restrict__ norm_w, float eps,
-                                      bf16* __restrict__ xn) {
+                                      bf16* __restrict__ xn) { QE_IDLE_PROBE_SITE;
     __shared__ unsigned s_seq;
     __shared__ float s_w[32];
     if (threadIdx.x == 0) s_seq = *ctr.seq + 1;
@@ -290,7 +291,7 @@ __global__ void allreduce_rs_rows_kernel(float* __restrict__ resid, const float*
                                          const bf16* __restrict__ norm_w, float eps,
                                          bf16* __restrict__ xn, int rs_off, bool finish, bool wxn = false,
                                          bool v2 = false, int dbg = 0, const float* __restrict__ hc_inj = nullptr,
-                                         bool hc_own = false) {
+                                         bool hc_own = false) { QE_IDLE_PROBE_SITE;
     // HCW (Flash-Next hyper-connections): resid is the 4-stream residual R [m][4][h] and the tail adds
     // hc_inj[r][i] * sum to every stream i (= allreduce into y + k_hc_write, same arithmetic)
     // dbg (QE_DBG_AR, timing ablations only, results wrong): 1 = no phase-1 row transfers, 2 = no
@@ -584,7 +585,7 @@ __global__ void __launch_bounds__(512) ar_finish_kernel(float* __restrict__ resi
                                                         int h, const bf16* __restrict__ norm_w, float eps,
                                                         bf16* __restrict__ xn, int8_t* __restrict__ xq,
                                                         float* __restrict__ xsc, int* __restrict__ ctr, bool wxn,
-                                                        const __grid_constant__ SteerArg sa) {
+                                                        const __grid_constant__ SteerArg sa) { QE_IDLE_PROBE_SITE;
     __shared__ float s_w[16];  // 512 threads as the fused tail: identical summation order
     const int r = blockIdx.x, h4 = h >> 2;
     // stream-K work counter of the W4A8 GEMM that consumes these rows next on this stream (replaces a
@@ -753,13 +754,13 @@ __device__ __forceinline__ uint2 ld_ll(const uint2* p) {
 constexpr int kLLThreads = 1024, kLLMaxWords = 4;  // hidden <= 3 * 1024 * 4; 1024 threads keep
                                                     // enough PCIe reads in flight per row
 
-__global__ void bump_epoch_kernel(unsigned* epoch) { *epoch += 1; }
+__global__ void bump_epoch_kernel(unsigned* epoch) { QE_IDLE_PROBE_SITE; *epoch += 1; }
 __device__ __forceinline__ unsigned long long gtimer_ns() {
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
 }
-__global__ void test_spin_kernel(unsigned long long ns) {
+__global__ void test_spin_kernel(unsigned long long ns) { QE_IDLE_PROBE_SITE;
     const unsigned long long t0 = gtimer_ns();
     while (gtimer_ns() - t0 < ns) {}
 }
@@ -782,7 +783,7 @@ __device__ __forceinline__ float round_bf16(float v) { return bits_bf16(bf16_bit
 __global__ void __launch_bounds__(kLLThreads) allreduce_ll_kernel(
     float* __restrict__ resid, const float* __restrict__ partial, int h, Comm c, int rank,
     CommCounters ctr, int idx, const bf16* __restrict__ norm_w, float eps,
-    bf16* __restrict__ xn, __half* __restrict__ xh, bool rsum) {
+    bf16* __restrict__ xn, __half* __restrict__ xh, bool rsum) { QE_IDLE_PROBE_SITE;
     __shared__ float s_w[kLLThreads / 32];
     const int row = blockIdx.x, tid = threadIdx.x;
     const unsigned ep = *ctr.epoch;
@@ -943,7 +944,7 @@ __global__ void __launch_bounds__(kAr1Threads) ar1_norm_kernel(float* __restrict
                                                                bool coal, const unsigned* __restrict__ epoch, int idx,
                                                                unsigned long long* __restrict__ wsb,
                                                                const bf16* __restrict__ norm_w, float eps, bf16* __restrict__ xn,
-                                                               __half* __restrict__ xh) {
+                                                               __half* __restrict__ xh) { QE_IDLE_PROBE_SITE;
     __shared__ float s_w[kLL16Threads / 32];
     const int row = blockIdx.x, tid = threadIdx.x, w = blockIdx.y * kAr1Threads + tid;
     const unsigned ep = *epoch;
@@ -1013,11 +1014,17 @@ __global__ void __launch_bounds__(kAr1Threads) ar1_norm_kernel(float* __restrict
 // NT < kLL16Threads (QE_AR_SPLIT): a row's words over gridDim.y blocks of NT threads (w = blockIdx.y NT + tid), for
 // all-reduces without the fused norm and steering (the QFN decode adds into y): more SMs issue the P2P stores and
 // polls; the per-word arithmetic is the same (bit-identical).
-template <int MODE, int NT = kLL16Threads>
+// TM ([q35-tp2s] timing probe only, QE_AR_PROBE; wrong results): 1 = no poll (one load of the peer word, no wait),
+// 2 = local only (no P2P stores, no peer loads: the own partial alone); 4 = the normal kernel (same results) with
+// %globaltimer stamps per block (entry, after the own stores, after the peer words): sums printed every 8192 launches
+__device__ unsigned long long g_art[4];  // launches, sum send ns, sum wait ns, sum total ns (block 0 of each launch)
+__device__ __forceinline__ unsigned long long art_now() { unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
+template <int MODE, int NT = kLL16Threads, int TM = 0>
 __global__ void __launch_bounds__(NT) allreduce_ll16_kernel(
     float* __restrict__ resid, const float* __restrict__ partial, int h, const __grid_constant__ Comm c, int rank,
     CommCounters ctr, int idx, const bf16* __restrict__ norm_w, float eps,
-    bf16* __restrict__ xn, __half* __restrict__ xh, const __grid_constant__ SteerArg sa) {
+    bf16* __restrict__ xn, __half* __restrict__ xh, const __grid_constant__ SteerArg sa,
+    unsigned* __restrict__ ecnt = nullptr, int enb = 0) { QE_IDLE_PROBE_SITE;
     constexpr bool kFull = NT == kLL16Threads;
     __shared__ float s_w[NT / 32];
     const int row = blockIdx.x, tid = threadIdx.x;
@@ -1051,41 +1058,69 @@ __global__ void __launch_bounds__(NT) allreduce_ll16_kernel(
         rv[e] = ok ? rr[i] : 0.f;
         nwv[e] = ok && norm_w ? __bfloat162float(norm_w[i]) : 0.f;
     }
+    unsigned long long t_in = 0, t_snd = 0;
+    if (TM == 4) t_in = art_now();
+    if (TM == 5) {  // [q35-ear] launched beside the producer: wait for its enb blocks (ecnt[0]), then the normal AR
+        if (tid == 0) {
+            unsigned v;
+            do { asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(ecnt) : "memory"); } while (v < (unsigned)enb);
+            // the last AR block to see it resets both words (the next producer starts after this AR, stream order)
+            __threadfence();
+            if (atomicAdd(ecnt + 1, 1u) == gridDim.x * gridDim.y - 1) { ecnt[1] = 0u; atomicExch(ecnt, 0u); }
+        }
+        __syncthreads();
+    }
     uint4 mine = make_uint4(0, 0, 0, 0);
     if (on) {
         uint32_t b[7];
 #pragma unroll
-        for (int e = 0; e < 7; e++) b[e] = cidx(e) < h ? bf16_bits(pr[cidx(e)]) : 0u;
+        for (int e = 0; e < 7; e++) b[e] = cidx(e) < h ? bf16_bits(TM == 5 ? __ldcg(pr + cidx(e)) : pr[cidx(e)]) : 0u;
         mine = make_uint4(b[0] | (b[1] << 16), b[2] | (b[3] << 16), b[4] | (b[5] << 16), b[6] | tag);
         if (MODE == 2) {
             const int own = w / ((hw + c.ngpu - 1) / c.ngpu);
             if (own != rank) st_ll16(pregion(own, rank) + w, mine);
         } else if (c.p2p) {
+            if (TM != 2)
             for (int g = 0; g < c.ngpu; g++)
                 if (g != rank) st_ll16(pregion(g, rank) + w, mine);
         } else if (c.ngpu > 1) {  // (one card: no reader; the words went to pinned host memory, ~94 KB per 8-row call)
             st_ll16(region(rank) + w, mine);
         }
     }
+    if (TM == 4) t_snd = art_now();
     float acc[7] = {};
     const int own = MODE == 2 ? w / ((hw + c.ngpu - 1) / c.ngpu) : rank;
     if (MODE != 2 || own == rank)
         for (int g = 0; g < c.ngpu; g++) {  // fixed order -> identical residual on every GPU
             if (!on) continue;
             uint4 u = mine;
-            if (g != rank) {
+            if (g != rank && TM != 2) {
                 const uint4* src = c.p2p ? pregion(rank, g) + w : region(g) + w;
                 u = ld_ll16(src);
 #ifndef QE_LL16_NOWAIT
+                if (TM == 0 || TM == 4 || TM == 5)
                 for (unsigned ws = 0; (u.w & 0xFFFF0000u) != tag;) { u = ld_ll16(src); QE_WD_POLL(ws, kWdLL16, g, tag, u.w); }
 #endif
-                if (c.p2p && c.clear) ll16_consume(src);
+                if (c.p2p && c.clear && (TM == 0 || TM == 4 || TM == 5)) ll16_consume(src);
             }
             acc[0] += bits_bf16(u.x & 0xFFFFu); acc[1] += bits_bf16(u.x >> 16);
             acc[2] += bits_bf16(u.y & 0xFFFFu); acc[3] += bits_bf16(u.y >> 16);
             acc[4] += bits_bf16(u.z & 0xFFFFu); acc[5] += bits_bf16(u.z >> 16);
             acc[6] += bits_bf16(u.w & 0xFFFFu);
         }
+    if (TM == 4) {  // block-wide: the last thread's arrival
+        __syncthreads();
+        if (threadIdx.x == 0 && blockIdx.x == 0 && blockIdx.y == 0) {
+            const unsigned long long t_w = art_now();
+            const unsigned long long n = atomicAdd(&g_art[0], 1ull);
+            atomicAdd(&g_art[1], t_snd - t_in);
+            atomicAdd(&g_art[2], t_w - t_snd);
+            atomicAdd(&g_art[3], t_w - t_in);
+            if ((n + 1) % 8192 == 0)
+                printf("[ar-times] rank %d: %llu launches, per launch send %.2f us, wait %.2f us, total %.2f us\n", rank, n + 1,
+                       g_art[1] / 1e3 / (n + 1), g_art[2] / 1e3 / (n + 1), g_art[3] / 1e3 / (n + 1));
+        }
+    }
     if (MODE >= 1 && on) {
         if (MODE == 1 || own == rank) {
             uint32_t b[7];
@@ -1203,7 +1238,7 @@ __device__ __forceinline__ void dec9(uint4 a, uint32_t (&b)[kCE]) {
 __global__ void __launch_bounds__(kLL16Threads) allreduce_llc_kernel(
     float* __restrict__ resid, const float* __restrict__ partial, int h, Comm c, int rank,
     CommCounters ctr, int idx, const bf16* __restrict__ norm_w, float eps,
-    bf16* __restrict__ xn, __half* __restrict__ xh, const __grid_constant__ SteerArg sa) {
+    bf16* __restrict__ xn, __half* __restrict__ xh, const __grid_constant__ SteerArg sa) { QE_IDLE_PROBE_SITE;
     extern __shared__ float s_sum[];  // [h]
     __shared__ float s_w[kLL16Threads / 32];
     const int row = blockIdx.x, tid = threadIdx.x;
@@ -1366,7 +1401,7 @@ template <bool RS, bool AGQ>
 __global__ void __launch_bounds__(kLL16Threads) allreduce_llq_kernel(
     float* __restrict__ resid, const float* __restrict__ partial, int h, Comm c, int rank,
     CommCounters ctr, int idx, const bf16* __restrict__ norm_w, float eps,
-    bf16* __restrict__ xn, __half* __restrict__ xh) {
+    bf16* __restrict__ xn, __half* __restrict__ xh) { QE_IDLE_PROBE_SITE;
     __shared__ float s_w[kLL16Threads / 32];
     const int row = blockIdx.x, tid = threadIdx.x;
     const unsigned ep = *ctr.epoch;
@@ -1500,7 +1535,7 @@ __global__ void __launch_bounds__(kLL16Threads) allreduce_llq_kernel(
 }
 
 __global__ void allgather_kernel(const float* __restrict__ src, int n, float* __restrict__ out,
-                                 Comm c, int rank, CommCounters ctr) {
+                                 Comm c, int rank, CommCounters ctr) { QE_IDLE_PROBE_SITE;
     __shared__ unsigned s_seq;
     if (threadIdx.x == 0) s_seq = *ctr.seq + 1;
     __syncthreads();
@@ -1521,7 +1556,7 @@ __global__ void allgather_kernel(const float* __restrict__ src, int n, float* __
 // is the call's sequence number (the same on every rank, never 0, increasing: no clearing needed); the receiver polls
 // its own memory. 2 slots (s & 1): a peer reaches call s + 2 only after this rank sent s + 1, i.e. finished reading s.
 __global__ void allgather_ll_kernel(const float* __restrict__ src, int n, float* __restrict__ out, const __grid_constant__ Comm c, int rank,
-                                    CommCounters ctr) {
+                                    CommCounters ctr) { QE_IDLE_PROBE_SITE;
     __shared__ unsigned s_seq;
     if (threadIdx.x == 0) s_seq = *ctr.seq + 1;
     __syncthreads();
@@ -1551,7 +1586,7 @@ __global__ void allgather_ll_kernel(const float* __restrict__ src, int n, float*
 // its own rows of out (rows [m * rank / ngpu, m * (rank + 1) / ngpu)); nothing is published. The second exchange keeps
 // the next call's phase-1 writes off the receive rows until they are read (as the HC own-rows path).
 __global__ void __launch_bounds__(512) rs_own_kernel(float* __restrict__ out, const float* __restrict__ partial, int m,
-                                                     int h, Comm c, int rank, CommCounters ctr) {
+                                                     int h, Comm c, int rank, CommCounters ctr) { QE_IDLE_PROBE_SITE;
     __shared__ unsigned s_seq;
     if (threadIdx.x == 0) s_seq = *ctr.seq + 1;
     __syncthreads();
@@ -1688,7 +1723,7 @@ void comm_free_p2p(Comm& c, const int* devices) {
     c.dcal = false;
 }
 
-__global__ void bump_epoch2_kernel(unsigned* a, unsigned* b) { *a += 1, *b += 1; }
+__global__ void bump_epoch2_kernel(unsigned* a, unsigned* b) { QE_IDLE_PROBE_SITE; *a += 1, *b += 1; }
 void comm_begin_unit(const CommCounters& ctr, cudaStream_t st);
 // (27B KV split: the host decode candidate binds the LL scrub, which the host words need: their readers do not clear)
 void comm_begin_unit2(const CommCounters& ctr, unsigned* xep, cudaStream_t st) {
@@ -1698,7 +1733,7 @@ void comm_begin_unit2(const CommCounters& ctr, unsigned* xep, cudaStream_t st) {
 }
 // The epoch bump of a unit on the host path (comm_bind_ll_scrub). Every kLLScrubUnits units all ranks meet here, so every
 // collective of the earlier units has ended on every rank, and each rank clears its own words before it writes new ones.
-__global__ void __launch_bounds__(kLL16Threads) bump_epoch_scrub_kernel(unsigned* epoch, uint2* ll, int ngpu, int rank, int hidden) {
+__global__ void __launch_bounds__(kLL16Threads) bump_epoch_scrub_kernel(unsigned* epoch, uint2* ll, int ngpu, int rank, int hidden) { QE_IDLE_PROBE_SITE;
     const unsigned e = *epoch + 1;
     __syncthreads();  // (every thread has read the old value)
     if (threadIdx.x == 0) *epoch = e;
@@ -1781,6 +1816,10 @@ static int ar_rs_min() {  // min rows of the decode reduce-scatter + all-gather 
     return v;
 }
 
+// [q35-ear] the next decode allreduce_add of this thread waits on the producer's block counter (cnt[0] reaching
+// nblk; cnt[1] = the AR blocks' arrivals), so it can be launched on a side stream beside the producer
+static thread_local struct { unsigned* cnt = nullptr; int nblk = 0; } g_ear;
+void allreduce_set_early(unsigned* cnt, int nblk) { g_ear.cnt = cnt; g_ear.nblk = nblk; }
 void allreduce_add(float* resid, const float* partial, int m, int h, const Comm& c, int rank,
                    const CommCounters& ctr, cudaStream_t st, const bf16* norm_w, float eps,
                    bf16* xn, int ll_idx, bool overlapped, __half* xh, bool defer, int rs_off, bool part_bf16,
@@ -1832,8 +1871,21 @@ void allreduce_add(float* resid, const float* partial, int m, int h, const Comm&
             // threads (bench/ll16_floor.cu replica m=4 5.50 -> 4.87 us); 0: one 768-thread block per row
             else if (mode >= 1 && ar_split() && !norm_w && !xn && !xh && S.li < 0) {
                 const dim3 g(m, ((h + 6) / 7 + 127) / 128);
+                static const int probe = env_int("QE_AR_PROBE", 0);  // [q35-tp2s] timing probe only (wrong results)
+                if (g_ear.cnt && mode == 1) {  // [q35-ear] early launch beside the producer (allreduce_set_early)
+                    allreduce_ll16_kernel<1, 128, 5><<<g, 128, 0, st>>>(resid, partial, h, c, rank, ctr, ll_idx, norm_w, eps, xn, xh, S,
+                                                                        g_ear.cnt, g_ear.nblk);
+                    g_ear.cnt = nullptr;
+                } else
                 if (mode == 2)
                     allreduce_ll16_kernel<2, 128><<<g, 128, 0, st>>>(resid, partial, h, c, rank, ctr, ll_idx, norm_w, eps, xn, xh, S);
+                else if (probe == 1)
+                    allreduce_ll16_kernel<1, 128, 1><<<g, 128, 0, st>>>(resid, partial, h, c, rank, ctr, ll_idx, norm_w, eps, xn, xh, S);
+                else if (probe == 2)
+                    allreduce_ll16_kernel<1, 128, 2><<<g, 128, 0, st>>>(resid, partial, h, c, rank, ctr, ll_idx, norm_w, eps, xn, xh, S);
+                else if (probe == 3) {}  // no all-reduce kernel at all
+                else if (probe == 4)
+                    allreduce_ll16_kernel<1, 128, 4><<<g, 128, 0, st>>>(resid, partial, h, c, rank, ctr, ll_idx, norm_w, eps, xn, xh, S);
                 else
                     allreduce_ll16_kernel<1, 128><<<g, 128, 0, st>>>(resid, partial, h, c, rank, ctr, ll_idx, norm_w, eps, xn, xh, S);
                 fused = true;
@@ -1910,7 +1962,7 @@ static void allreduce_hc_staged(float* R, const float* inj, const float* partial
 __device__ __forceinline__ bool pull_pair(const Comm& c, int reader, int owner) { return (c.pullm >> (4 * reader + owner)) & 1u; }
 __global__ void __launch_bounds__(512) allreduce_hc_pull_kernel(float* __restrict__ R, const float* __restrict__ partial,
                                                                  int m, int h, Comm c, int rank, CommCounters ctr,
-                                                                 const float* __restrict__ inj, bool own_rows, bool flat) {
+                                                                 const float* __restrict__ inj, bool own_rows, bool flat) { QE_IDLE_PROBE_SITE;
     __shared__ unsigned s_seq;
     if (threadIdx.x == 0) s_seq = *ctr.seq + 1;
     __syncthreads();
@@ -2079,7 +2131,7 @@ bool allreduce_hc_ok(const Comm& c, int m, int h) {
 
 // ---------------------------------------------------------------- copy-engine prefill all-reduce
 __global__ void __launch_bounds__(512) ce_pack_kernel(const float* __restrict__ partial, int m, int h4,
-                                                      uint2* __restrict__ stage) {
+                                                      uint2* __restrict__ stage) { QE_IDLE_PROBE_SITE;
     for (int r = blockIdx.x; r < m; r += gridDim.x)
         for (int i = threadIdx.x; i < h4; i += blockDim.x)
             stage[(size_t)r * h4 + i] = pack_bf16x4(reinterpret_cast<const float4*>(partial)[(size_t)r * h4 + i]);
@@ -2095,7 +2147,7 @@ __device__ __forceinline__ void ce_wait_flags(const unsigned* fl, int ngpu, int 
     __threadfence_system();  // acquire: the rows the flags cover are read after this
 }
 __global__ void __launch_bounds__(512) ce_sum_kernel(const float* __restrict__ partial, bool pb, int m, int h,
-                                                     Comm c, int rank, int rs_off, unsigned seq) {
+                                                     Comm c, int rank, int rs_off, unsigned seq) { QE_IDLE_PROBE_SITE;
     const int h4 = h >> 2;  // (the RS rows of the peers landed: ce_wait(kind 0) before this kernel)
     auto owner_begin = [&](int g) { return (int)((long)m * g / c.ngpu); };
     const int ob = owner_begin(rank), oe = owner_begin(rank + 1);
@@ -2114,10 +2166,10 @@ __global__ void __launch_bounds__(512) ce_sum_kernel(const float* __restrict__ p
         }
 }
 // one warp spins (it fits next to a GEMM block on an SM: no SM is taken from the GEMM's grid)
-__global__ void ce_wait_kernel(Comm c, int rank, unsigned seq, int kind) {
+__global__ void ce_wait_kernel(Comm c, int rank, unsigned seq, int kind) { QE_IDLE_PROBE_SITE;
     if (threadIdx.x == 0) ce_wait_flags(c.cfl[rank] + kind * c.ngpu * kCeSlots, c.ngpu, rank, seq);
 }
-__global__ void ce_flag_kernel(unsigned* p, unsigned v) {
+__global__ void ce_flag_kernel(unsigned* p, unsigned v) { QE_IDLE_PROBE_SITE;
     __threadfence_system();
     st_release_sys(p, v);
 }
@@ -2129,7 +2181,7 @@ __global__ void ce_flag_kernel(unsigned* p, unsigned v) {
 template <bool PB, int GG>
 __global__ void __launch_bounds__(512) ce_finish_kernel(float* __restrict__ resid, const float* __restrict__ partial,
                                                         int m, int h, Comm c, int rank, const bf16* __restrict__ norm_w,
-                                                        float eps, int rs_off, bool wxn) {
+                                                        float eps, int rs_off, bool wxn) { QE_IDLE_PROBE_SITE;
     const int h4 = h >> 2;
     const float4* p4 = reinterpret_cast<const float4*>(partial);
     const uint2* pb4 = reinterpret_cast<const uint2*>(partial);
@@ -2306,15 +2358,15 @@ CeCopy ce_ag_copy(const Comm& c, int rank, int peer, int m, int h, int rs_off, u
 //   tail (full): R += inj * sums of every row. The AG flags are also the barrier that keeps the next call off rows a
 //   peer is still copying (own-rows mode: the flag only).
 namespace {
-__global__ void xs_seqw_kernel(unsigned* w, const unsigned* cnt) { *w = *cnt + 1; }  // CE: the call's flag value
-__global__ void xs_flag_kernel(Comm c, int rank, int kind) {
+__global__ void xs_seqw_kernel(unsigned* w, const unsigned* cnt) { QE_IDLE_PROBE_SITE; *w = *cnt + 1; }  // CE: the call's flag value
+__global__ void xs_flag_kernel(Comm c, int rank, int kind) { QE_IDLE_PROBE_SITE;
     if (threadIdx.x != 0) return;
     const unsigned s = *c.xcnt[rank] + 1;
     __threadfence_system();
     for (int g = 0; g < c.ngpu; g++)
         if (g != rank) st_release_sys(c.xfl[g] + kind * c.ngpu + rank, s);
 }
-__global__ void xs_wait_kernel(Comm c, int rank, int kind, bool bump) {
+__global__ void xs_wait_kernel(Comm c, int rank, int kind, bool bump) { QE_IDLE_PROBE_SITE;
     if (threadIdx.x != 0) return;
     const unsigned s = *c.xcnt[rank] + 1;
     for (int g = 0; g < c.ngpu; g++)
@@ -2332,7 +2384,7 @@ __global__ void xs_wait_kernel(Comm c, int rank, int kind, bool bump) {
 // bf16 sums into the local prs2 rows
 __global__ void __launch_bounds__(512) xs_sum_kernel(float* __restrict__ R, const float* __restrict__ inj,
                                                      const float* __restrict__ partial, int m, int h, Comm c, int rank,
-                                                     bool own_rows) {
+                                                     bool own_rows) { QE_IDLE_PROBE_SITE;
     const int h4 = h >> 2;
     auto owner_begin = [&](int g) { return (int)((long)m * g / c.ngpu); };
     const int ob = owner_begin(rank), oe = owner_begin(rank + 1);
@@ -2365,7 +2417,7 @@ __global__ void __launch_bounds__(512) xs_sum_kernel(float* __restrict__ R, cons
     }
 }
 __global__ void __launch_bounds__(512) xs_tail_kernel(float* __restrict__ R, const float* __restrict__ inj, int m, int h,
-                                                      const uint2* __restrict__ sums) {
+                                                      const uint2* __restrict__ sums) { QE_IDLE_PROBE_SITE;
     const int h4 = h >> 2;
     float4* r4 = reinterpret_cast<float4*>(R);
     for (int r = blockIdx.x; r < m; r += gridDim.x) {
@@ -2385,7 +2437,7 @@ __global__ void __launch_bounds__(512) xs_tail_kernel(float* __restrict__ R, con
 }
 }  // namespace
 
-__global__ void k_link_emul(unsigned long long* busy, unsigned long long bytes, float emu, float real) {
+__global__ void k_link_emul(unsigned long long* busy, unsigned long long bytes, float emu, float real) { QE_IDLE_PROBE_SITE;
     unsigned long long now;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
     const unsigned long long d = (unsigned long long)((double)bytes * emu), r = (unsigned long long)((double)bytes * real);
@@ -2488,7 +2540,7 @@ bool allreduce_ownfin_ok(const Comm& c, int h) {
     return c.p2p && c.pxq[0] && h == c.ll_hidden && (h >> 2) <= 4 * 512 && (h >> 2) % 32 == 0 && h % 128 == 0;
 }
 
-__global__ void zero_int_kernel(int* p) { *p = 0; }
+__global__ void zero_int_kernel(int* p) { QE_IDLE_PROBE_SITE; *p = 0; }
 void zero_int(int* p, cudaStream_t st) { zero_int_kernel<<<1, 1, 0, st>>>(p); }
 
 void allgather_small(const float* src, int n, float* out, const Comm& c, int rank,

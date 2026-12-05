@@ -1406,6 +1406,40 @@ __global__ void k_add(const float* a, const float* b, float* o, size_t n) {
     if (i < n) o[i] = a[i] + b[i];
 }
 
+// [ink-steer] activation steering of one residual write (grid T rows, 256 threads, 9 channels each). The fused kernels
+// leave y = base + o (o: the write, base: the residual it is added to, still in its own buffer; nullptr: y = o, a block
+// boundary); project (mode 1): y -= s ((y - base) . w) w = base + o - s (o . w) w (w = sqrt(alpha) d; fixed-order block
+// sum: deterministic, the same on every card); add (mode 0, the MoE write blk 1 only): y += s w (w = alpha v). The
+// selection of the row's slot (rt: the row table of a row step, else `slot`) is read from sel[8 x slot] = (vec, mode,
+// lo, hi, scale bits): one graph serves every selection; off (vec -1) or the visit outside lo..hi: nothing written.
+__global__ void __launch_bounds__(256) k_steer(float* __restrict__ y, const float* __restrict__ base, const float* __restrict__ stw,
+                                               const int* __restrict__ sel, const int* __restrict__ rt, int slot, int vis, int blk) {
+    const int row = blockIdx.x;
+    const int* q = sel + 8 * (rt ? rt[RT_SLOT + row] : slot);
+    const int vec = q[0], mode = q[1];
+    if (vec < 0 || vis < q[2] || vis > q[3] || (mode == 0 && blk != 1)) return;
+    const float sc = __int_as_float(q[4]);
+    const float* w = stw + (((size_t)vec * 2 + mode) * NAPP + vis) * H;
+    float* yr = y + (size_t)row * H;
+    const float* br = base ? base + (size_t)row * H : nullptr;
+    __shared__ float red[33];
+    float x[9], wv[9], d[1] = {0.f};
+#pragma unroll
+    for (int i = 0; i < 9; i++) {
+        const int c = threadIdx.x + 256 * i;
+        x[i] = yr[c];
+        wv[i] = w[c];
+        if (mode == 1) d[0] += (br ? x[i] - br[c] : x[i]) * wv[i];
+    }
+    float c = sc;
+    if (mode == 1) {
+        block_sum<1>(d, red);
+        c = -sc * d[0];
+    }
+#pragma unroll
+    for (int i = 0; i < 9; i++) yr[threadIdx.x + 256 * i] = x[i] + c * wv[i];
+}
+
 // attention, split over the keys: grid (T, NQ, NS), 4 warps per block, a warp per key; online softmax per split.
 // rel bias = R[t][h] . proj[:, d] for d = q - k < 1024 (0 beyond). Partials: pm / pl [T][NQ][NS], pa [..][HD].
 struct A_attn_part {
@@ -4731,6 +4765,38 @@ struct Engine::Impl {
     int* hpos = nullptr;   // pinned: position of the first token of the next forward
     cudaGraphExec_t gstep = nullptr;
     bool cap_filt = false;   // [ink-samp-dev] the step graph holds the filter kernels
+    // [ink-steer] activation steering: d_stw = the loaded vectors' folded w [n][2][NAPP][H] (null: none loaded, nothing
+    // launched), d_stsel = each slot's selection [S][8] ints (vec, mode, lo, hi, scale bits; vec -1 off) read by k_steer at
+    // run time; st_on = the slots steered (host). stv: the body being issued launches the steering kernels (set by body()
+    // from its rows' slots; the step graph / row graphs are keyed by it, so unsteered steps replay the plain graphs)
+    float* d_stw = nullptr;
+    int* d_stsel = nullptr;
+    std::vector<unsigned char> st_on;
+    bool stv = false, cap_stv = false;
+    bool steer_rows(int k) const {   // any of the k rows of the row table HRT on a steered slot
+        if (!d_stsel) return false;
+        for (int j = 0; j < k; j++)
+            if (st_on[HRT[RT_SLOT + j]]) return true;
+        return false;
+    }
+    bool steer_now(int T) const { return d_stsel && (vR ? steer_rows(vR) : (T > 0 && st_on[cur])); }
+    void steer_go(float* y, const float* base, int T, int vis, int blk) {   // (inside layer_: the write of this call's rows)
+        k_steer<<<T, 256, 0, st>>>(y, base, d_stw, d_stsel, vR ? DRT : nullptr, cur, vis, blk);
+    }
+    void set_steering(int sl, int vec, int mode, int lo, int hi, float scale) {
+        ICHECK(sl >= 0 && sl < S, "set_steering: slot %d of %d", sl, S);
+        if (!d_stsel) {
+            ICHECK(vec < 0, "set_steering: no steering vectors loaded");
+            return;
+        }
+        ICHECK(vec < 0 || (vec < o.steer_n && mode >= 0 && mode <= 1 && lo >= 0 && hi < NAPP && lo <= hi && std::isfinite(scale)),
+               "set_steering: vector %d mode %d visits %d..%d", vec, mode, lo, hi);
+        int b[8] = {vec < 0 ? -1 : vec, mode, lo, hi, 0, 0, 0, 0};
+        memcpy(&b[4], &scale, 4);
+        CU(cudaMemcpyAsync(d_stsel + 8 * sl, b, sizeof b, cudaMemcpyHostToDevice, st));   // (ordered after the queued steps)
+        CU(cudaStreamSynchronize(st));
+        st_on[sl] = vec >= 0;
+    }
     int cap_C[2] = {0, 0};   // [ink-attn-tb] chunk keys the step graph was captured with
     cudaEvent_t ev_stage;
     // [ink-tp-pf2] TP prefill in two half-chunks on two streams: half A runs body() on st, half B on st2 with every
@@ -7617,6 +7683,9 @@ struct Engine::Impl {
             k_conv<<<nb, 256, 0, st>>>(ATT, T, H, s.ast, y.aw, bnd ? nullptr : hin, Rr);
             k_cstate<<<(H + 255) / 256, 256, 0, st>>>(ATT, H, T, H, s.ast);
         }
+        // [ink-steer] the attention write (Rr = (boundary ? 0 : hin) + o) before the MLP input reads Rr (sequence-parallel
+        // stages: where this rank's rows were written, SP_C1)
+        if (stv && (!sp || (spm & SP_C1))) steer_go(Rr, bnd ? nullptr : hin, T, visit(l, p), 0);
         // MLP input -> (message gate) -> norm -> fp32 XMF + router scores SC (folded into the residual kernel)
         if (spm & SP_MIN) {
             bool mgor = false;   // [ink-audit-mgor] the router ran in the gate-out kernels
@@ -7920,6 +7989,8 @@ struct Engine::Impl {
             k_conv<<<nb, 256, 0, st>>>(MO, T, H, s.mst, y.mw, Rr, hout);
             k_cstate<<<(H + 255) / 256, 256, 0, st>>>(MO, H, T, H, s.mst);
         }
+        // [ink-steer] the MoE write (hout = Rr + o) before the next application reads hout (sequence-parallel: SP_C2)
+        if (stv && (!sp || (spm & SP_C2))) steer_go(hout, Rr, T, visit(l, p), 1);
         CU(cudaGetLastError());
         if (dumping) {
             std::vector<float> h((size_t)T * H);
@@ -8214,6 +8285,7 @@ struct Engine::Impl {
             // [ink-audit-rowgraph] key = row count, segments, launch shapes; the per-row chunk keys / tiles are data. Steps
             // with rows of the k_attn_tc form (or A/B 125) keep the per-row key.
             std::vector<int> key = {k, nseg_h, rows_batch, filt_rows(k)};   // [ink-samp-dev] filter kernels in the head
+            key.push_back(steer_rows(k));   // [ink-steer] the steered variant (the steering kernels in the body)
             for (int g = 0; g < 2; g++) {
                 key.push_back(tbs[g].ny);
                 key.push_back(tbs[g].one);
@@ -8552,6 +8624,7 @@ struct Engine::Impl {
     // [ink-tp-pf2] dq non-null: the work is not launched but appended as one step per application (+ a first and a last
     // step), with the buffer pointers of the current view bound at build time; the caller interleaves two halves' steps
     void body(int T, std::vector<std::function<void()>>* dq = nullptr) {
+        stv = steer_now(T);   // [ink-steer] (the deferred closures of this body read it; the next body sets it again)
         auto R = [&](auto&& f) {
             if (dq) dq->emplace_back(f);
             else f();
@@ -8738,7 +8811,7 @@ struct Engine::Impl {
             return argmax_last(1);
         }
         if (gstep && (cap_ns[0] != attn_splits(1, true) || cap_ns[1] != attn_splits(1, false) || cap_C[0] != tbK(pos, true) ||
-                      cap_C[1] != tbK(pos, false) || cap_filt != filt_rows(1))) {
+                      cap_C[1] != tbK(pos, false) || cap_filt != filt_rows(1) || cap_stv != steer_now(1))) {   // [ink-steer] steered variant
             CU(cudaGraphExecDestroy(gstep));   // a depth bucket changed: recapture
             gstep = nullptr;
         }
@@ -8748,6 +8821,7 @@ struct Engine::Impl {
             cap_C[0] = tbK(pos, true);
             cap_C[1] = tbK(pos, false);
             cap_filt = filt_rows(1);
+            cap_stv = steer_now(1);
             cudaGraph_t g;
             capturing = true;
             CU(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
@@ -9422,6 +9496,16 @@ static void impl_init(Engine::Impl* p_, const Opts& o, int dev) {
     if (const char* e = getenv("INK_KPS")) p_->kps = atoi(e);
     if (const char* e = getenv("INK_AB")) p_->ab = atoi(e);   // development: run a variant everywhere
     p_->S = std::max(1, o.slots);
+    if (o.steer_n > 0) {   // [ink-steer] the vectors + every slot's selection (off), before the load's memory fit
+        ICHECK(o.steer_w.size() == (size_t)o.steer_n * 2 * NAPP * H, "steering: %zu floats for %d vectors", o.steer_w.size(), o.steer_n);
+        p_->d_stw = (float*)dmalloc(o.steer_w.size() * 4, &p_->dev_bytes);
+        CU(cudaMemcpy(p_->d_stw, o.steer_w.data(), o.steer_w.size() * 4, cudaMemcpyHostToDevice));
+        p_->d_stsel = (int*)dmalloc((size_t)p_->S * 8 * 4, &p_->dev_bytes);
+        std::vector<int> off((size_t)p_->S * 8, 0);
+        for (int k = 0; k < p_->S; k++) off[(size_t)k * 8] = -1;
+        CU(cudaMemcpy(p_->d_stsel, off.data(), off.size() * 4, cudaMemcpyHostToDevice));
+        p_->st_on.assign(p_->S, 0);
+    }
     p_->load();
     p_->alloc_state();
     for (int a = 0; a < NAPP; a++) p_->A[a] = p_->view(a, 0);
@@ -9857,6 +9941,10 @@ void Engine::set_sampling(int slot, float temperature, unsigned long long seed) 
     Impl& q = *p_;
     q.sT.at(slot) = temperature > 0.f ? 1.f / temperature : 0.f;
     q.sS.at(slot) = (unsigned)(seed ^ (seed >> 32));
+}
+void Engine::set_steering(int slot, int vec, int mode, int lo, int hi, float scale) {   // [ink-steer]
+    if (TP_OUTER) return tp_all_v(p_->tpc, [=](Engine& e, int) { e.set_steering(slot, vec, mode, lo, hi, scale); });
+    p_->set_steering(slot, vec, mode, lo, hi, scale);
 }
 void Engine::set_filter(int slot, int top_k, float top_p, float min_p) {
     if (TP_OUTER) return tp_all_v(p_->tpc, [=](Engine& e, int) { e.set_filter(slot, top_k, top_p, min_p); });

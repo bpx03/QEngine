@@ -111,7 +111,11 @@ static void ngram_rows(const HostTables& ht, const std::vector<int>& h, int t0, 
 // falls back to pageable memory (slower copies, same result).
 class HostPool {
 public:
-    ~HostPool() {
+    ~HostPool() { stop(); }
+    // [q35-exit-race] stops the background pinning and waits for it (signal -> join): qe_destroy calls it, since the
+    // engine object is never deleted and the thread otherwise kept registering slabs (cudaHostRegister) while the
+    // process exited and the CUDA runtime was torn down (SIGSEGV seen once after Engine.close())
+    void stop() {
         { std::lock_guard<std::mutex> l(mu_); stop_ = true; }
         cv_.notify_all();
         if (th_.joinable()) th_.join();
@@ -185,10 +189,10 @@ public:
                     continue;
                 }
                 secs += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-                if (reg_ms > 1000) {  // a slow registration (host memory pressure): pause pinning, 30 s doubling to 8 min
+                if (reg_ms > std::max(100.0, 1000.0 * sz / (1u << 30))) {  // ([q35-rev-l5]: at least 100 ms)  // a slow registration (> 1 s per GB: host memory pressure): pause pinning, 30 s doubling to 8 min
                     const int pause_s = 30 << std::min(slow_n++, 4);
-                    fprintf(stderr, "[qflash] archive pool: a slab registration took %.1f s (host memory pressure; MemAvailable %.1f GB): "
-                            "pinning paused for %d s, new archive copies use pageable memory meanwhile\n", reg_ms / 1e3,
+                    fprintf(stderr, "[qflash] archive pool: a %zu MB slab registration took %.2f s (host memory pressure; MemAvailable %.1f GB): "
+                            "pinning paused for %d s, new archive copies use pageable memory meanwhile\n", sz >> 20, reg_ms / 1e3,
                             qe_hostmem::available() / 1e9, pause_s);
                     {
                         std::lock_guard<std::mutex> l(mu_);
@@ -392,6 +396,11 @@ struct Slot {
     std::vector<int> ppb_out; // mode B: tokens of steps the persistent pipeline made, filed at a settle, not yet returned
     bool pen = false;         // presence / frequency penalty on (qe_set_penalty): host-known tokens go to its counts
     bool nolk = false;        // lookup drafts off for this reply (qe_set_no_lookup: the server's loop guard)
+    // [q35-lookup] long lookup drafts the devices found for its next batched step (valid while the devices' batched
+    // history is in step with hist: bhist == hist.size() + 1)
+    int blk = 0;
+    int blk_last = 0;         // drafts of its last batched step when that step verified long lookup drafts (else 0)
+    bool blk_full = false;    // ... and all of them were accepted
     bool fault = false;       // the NaN guard failed this reply (FE::fault): its conversation is dropped, qe_release frees it
     unsigned long long used = 0;
     double idle_ms = 0;       // when its last reply ended (qe_release; 0: never released)
@@ -428,6 +437,9 @@ struct PpHy {
     PpEngine::PfOut res;
     long long n_pp = 0, tok_pp = 0;
     double ms_pp = 0;
+    // [q4cp-tp] FLASH_PP_CP=1 (with FLASH_PAR=pp_prefill, 2 cards): the "stages" are two full-layer C workers (views of
+    // their TP rank's expert half), the prompt prefills context-parallel (cp_prefill), the hand-over is cp_handover
+    bool cp = false;
 };
 
 struct FE {
@@ -517,7 +529,10 @@ struct FE {
         pph->xf = nullptr;
         pph->st = 0;
         pph->slot = -1;
+        if (pph->cp) for (size_t r = 0; r < pph->S.size() && r < W.size(); r++) pph->S[r]->cp_release(W[r]);
         Worker::pp_hold_end();
+        np_cap = 0;  // [q4pp-lend] the bands back to the pool
+        refresh_np();
     }
     // persistent workers
     std::function<void(int)> job;
@@ -545,6 +560,7 @@ struct FE {
     // sequence slots; cs = the slot the single-sequence path (prefill, speculative steps) is bound to
     std::vector<Slot> sl;
     int cs = 0, np = 0, period = 1536, reserve = 1024;
+    int np_cap = 0;  // [q4pp-lend] while the stages hold the TP ranks' bands: the pool ends below them (periods)
     // grammar tier host buffers per slot (pinned; the caller keeps views of them): outside Slot, which evictions and
     // qe_reset replace (a new buffer then would not be the one the caller fills)
     std::vector<unsigned*> mask_host;
@@ -577,11 +593,38 @@ struct FE {
     // lookahead (qe_set_lookahead): a step launched ahead, not yet returned
     bool lookahead = true, no_ahead = false, inflight = false, ahead_lk = false;
     int ahead_ks = 0;
+    // [qfn-bdec4-ahead] a batched step launched ahead by the previous qe_step_batch (FLASH_BLOOKAHEAD): the caller's slot
+    // list it was launched for (the next call with the same list takes it), the segments and their accept limits
+    bool bin = false;
+    int bin_kb = 0;
+    std::vector<int> bin_slots, bin_lims, bin_rows;
+    void bdrop() {  // the launched-ahead batch is not wanted: dropped, its slots' speculative rows back to the host's view
+        bin = false;
+        job = [this](int r) { W[r]->batch_discard(); };
+        run("drain");
+        const unsigned bad = take_nf();
+        static const bool reuse_dirty = env_int("FLASH_REUSE_DIRTY", 1);
+        for (size_t j = 0, r0 = 0; j < bin_slots.size(); r0 += bin_rows[j], j++) {
+            const int s = bin_slots[j];
+            Slot& q = sl[s];
+            // (only the slots whose rows had non-finite values, as bapply maps them: review L1)
+            const unsigned rows = (bin_lims[j] + 1 >= 32 ? ~0u : ((1u << (bin_lims[j] + 1)) - 1)) << r0;
+            if (bad && r0 < 32 && (bad & rows)) fault(s, "dropped batch step", (int)q.hist.size());
+            q.rb_pos = -1;  // the dropped step committed the rows of the step before it: no undo
+            q.dirty = !reuse_dirty;
+            q.bhist = -1;   // the devices appended the dropped step's tokens to the lookup history: sent again
+            q.lk_stale = true; q.ck = -1;
+            // the rows saved before the launch back (the drafts the dropped step verified), nothing pending to commit
+            job = [&](int r) { W[r]->slot_spec_restore(s); };
+            run("drain");
+        }
+    }
     bool batch_api = true;   // FLASH_BATCH: the server sees every slot and steps several together (qe_step_batch)
     // drop a step launched ahead (any call that changes the sequence or reads the device). Its rows are never
     // committed; the slot's end state is not reused afterwards (dirty), its KV and checkpoints are.
     void drain() {
         ppb_settle();
+        if (bin) bdrop();
         if (!inflight) return;
         job = [this](int r) { W[r]->spec_discard(); };
         run("drain");
@@ -935,6 +978,7 @@ struct FE {
         int v = W[0]->periods();
         for (int r = 0; r < ng; r++) v = std::min(v, W[r]->kv_ram_periods());
         np = std::max(top, v);
+        if (np_cap > 0) np = std::max(top, std::min(np, np_cap));
     }
     void update_top() {
         int top = 0;
@@ -1071,6 +1115,19 @@ struct FE {
     }
     // region of slot s holds `tokens` positions (+ reserve): grows in place, moves to a gap, packs the others or
     // evicts idle slots (not `protect`); the slot bound to the single-sequence path is re-bound after any move
+    // [q35-lookup] slot s's region holds `tokens` positions (+ reserve), growing only in place into free periods above
+    // it: no other region moves and nothing is evicted for drafts
+    bool fits_now(int s, int tokens) {
+        refresh_np();
+        if (tokens > np * period) return false;
+        Slot& q = sl[s];
+        const int need = std::min(np, periods_for(tokens + reserve));
+        if (q.cap >= need) return true;
+        if (!q.cap || q.base + need > np) return false;
+        for (int i = 0; i < (int)sl.size(); i++)
+            if (i != s && sl[i].cap && sl[i].base < q.base + need && sl[i].base + sl[i].cap > q.base + q.cap) return false;
+        return ensure_region(s, tokens);  // (the in-place branch: free_above)
+    }
     bool ensure_region(int s, int tokens, const std::vector<int>& protect = {}) {
         refresh_np();
         Slot& q = sl[s];
@@ -1292,6 +1349,7 @@ struct FE {
         }
         n_slot_evict++;
         q = Slot{};
+        for (Worker* w : W) w->ss_release(s);  // [qfn-bdec-lend] its state block to the expert cache until it is used again
     }
     // ---- KV in VRAM: the expert cache lives in the pool above the highest region (update_top), so an idle
     // conversation's region takes expert-cache slots from the sequences decoding next to it (2 GPUs, c=8 after 4 x 90K
@@ -1698,7 +1756,8 @@ struct FE {
         int dev = 0;
         cudaGetDevice(&dev);
         each(sw, "ngram_unpin");
-        if (pph) pph->pp->all([&](int, Worker* w) { sw(w); });
+        if (pph && pph->pp) pph->pp->all([&](int, Worker* w) { sw(w); });
+        else if (pph) for (Worker* w : pph->S) sw(w);
         cudaSetDevice(dev);  // (the scheduler thread's device as before: in TP `each` runs on this thread; review L4)
         if (!ok) {
             ng_unpin_failed = true;
@@ -1944,7 +2003,7 @@ struct FE {
             size_t need = 0;
             auto add = [&](const std::vector<size_t>& v) { for (size_t x : v) need += (x + 4095) / 4096 * 4096; };
             if (t1 > t0p) add(sizes_of(pc));
-            if (t1 == hn && end && !q.dirty) add(sizes_of([&](int r, std::vector<Worker::Piece>& ps) { W[r]->state_pieces_of(s, true, ps); }));
+            if (t1 == hn && end && !q.dirty) add(sizes_of([&](int r, std::vector<Worker::Piece>& ps) { W[r]->state_sizes_of(s, true, ps); }));
             if (need && !make_room(need, c, mode)) return false;
         }
         if (t1 > t0p) {
@@ -2449,13 +2508,13 @@ struct FE {
         char y[48];
         snprintf(y, sizeof y, "|yarn %.17g", yarn_factor());
         fp << y;
-        for (const char* v : {"FLASH_NGRAM", "FLASH_ROUTE", "FLASH_ROUTER8"})
+        for (const char* v : {"FLASH_NGRAM", "FLASH_ROUTE", "FLASH_ROUTER8", "FLASH_MTP_FT"})
             if (const char* x = env_str(v)) fp << "|" << v << "=" << x;
         for (int r = 0; r < ng; r++) {
             std::vector<Worker::Piece> a, b, c;
             W[r]->kv_pieces_at(0, 0, period, a);
-            W[r]->state_pieces_of(0, false, b);
-            W[r]->state_pieces_of(0, true, c);
+            W[r]->state_sizes_of(0, false, b);  // (sizes only: slot 0's block stays lent, review L1)
+            W[r]->state_sizes_of(0, true, c);
             fp << "|" << bytes_of(a) << "," << bytes_of(b) << "," << bytes_of(c);
         }
         return fp.str();
@@ -2467,7 +2526,7 @@ struct FE {
             for (int r = 0; r < ng; r++) {
                 std::vector<Worker::Piece> ps;
                 if (b.kind == kvd::KV_SEG) W[r]->kv_pieces_at(0, b.a, b.b, ps);
-                else W[r]->state_pieces_of(0, b.pend != 0, ps);
+                else W[r]->state_sizes_of(0, b.pend != 0, ps);
                 if (bytes_of(ps) != b.size[r]) return false;
             }
         return true;
@@ -2605,6 +2664,7 @@ struct FE {
         const int hn0 = q.hist.size();
         ppb_settle();
         if (v == cs) drain();
+        if (bin) bdrop();  // [qfn-bdec4-ahead] a batched step launched ahead may write this slot's region (review H1)
         const int hn = q.hist.size();
         if (!sync(v, hn, false) || q.conv->kv_n < hn) {
             if (log) fprintf(stderr, "[qflash] pool: slot %d (%d tokens) cannot be paused: no archive room\n", v, hn);
@@ -2701,6 +2761,30 @@ static void ra_make(FE* e) {
 
 extern "C" {
 
+// [q4cp-tp] FLASH_PP_CP: the pp_prefill flavour on 2 cards: 1 = D3 (two full-layer C workers, context-parallel), 0 = mode A
+// (layer pipeline). Qwen4 default 1 (user 12-04), QFN default 0
+// [q4int2-review H1] D3's C workers push into the peer card's memory directly (no staged fallback): only with peer access
+// both ways and the engine's P2P mode on (QE_P2P=0: off). Set once in qe_create before any use
+static bool g_cp_peer = false;
+static bool cp_peer_ok(const std::vector<std::string>& devs) {
+    if (devs.size() != 2 || !env_int("QE_P2P", 1)) return false;
+    int a = 0, b = 0;
+    const int d0 = std::stoi(devs[0]), d1 = std::stoi(devs[1]);
+    if (d0 == d1) return false;
+    if (cudaDeviceCanAccessPeer(&a, d0, d1) != cudaSuccess || cudaDeviceCanAccessPeer(&b, d1, d0) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return a && b;
+}
+static bool pp_cp_on() {
+#ifdef QE_Q35
+    static const bool on = env_int("FLASH_PP_CP", 1) != 0;
+#else
+    static const bool on = env_int("FLASH_PP_CP", 0) != 0;
+#endif
+    return on && g_cp_peer;
+}
 // ---------------------------------------------------------------- FLASH_PAR=pp_prefill: per-request hybrid (PpHy)
 // copy rate into card `dst` from pinned host memory (src < 0) or from card src (peer copy), bytes / s; 0 on failure
 static double pp_probe_gbs(int dst, int src) {
@@ -2738,6 +2822,38 @@ static void pp_hybrid_init(FE* e, const std::string& model, const std::vector<in
     (void)model;
     PpHy* h = new PpHy;
     h->bounds = bounds;
+    if (e->ng == 2 && pp_cp_on()) {  // [q4cp-tp] two full-layer C workers with views of the TP ranks
+        h->cp = true;
+        std::vector<const Worker*> vw(e->W.begin(), e->W.end());
+        Plan pl = make_plan(1, std::vector<double>(1, 1.0))[0];
+        pl.max_seqs = 1;
+        for (int r = 0; r < 2; r++) {
+            CUDA_CHECK(cudaSetDevice(e->devs[r]));
+            Comm c1 = comm_create(1, ARU_MAX * H, H);
+            c1.dev[0] = e->devs[r];
+            Worker* c = new Worker(pl, e->devs[r], c1, e->ctx);
+            c->set_cold(cold);
+            c->set_expert_prior(prior);
+            c->set_draft_vocab(draft_ids);
+            c->set_views(vw, r);
+            c->set_arena(e->W[r]);
+            c->load(e->st, e->ht, &e->mst);
+            c->alloc_state();
+            c->set_ngram(e->ngd);
+            c->use_slot(0, 0);
+            c->reset();
+            h->S.push_back(c);
+        }
+        h->S[0]->cp_link(h->S[1]);
+        h->S[1]->cp_link(h->S[0]);
+        for (int r = 0; r < 2; r++) h->S[r]->cp_band_init(e->W[r]);
+        static const long long thr = std::max<long long>(env_ll("FLASH_CP_MIN_TOKENS", 7168), 2 * PFM + 1);  // (review M5; 7168: crossover between the 6K tie and the 8K win, coordinator 12-04)
+        h->thr = thr;
+        fprintf(stderr, "[qflash] CP hybrid: context-parallel prefill on GPU%d + GPU%d (C workers %.2f / %.2f GB), prompts with >= %lld "
+                "uncached tokens (FLASH_CP_MIN_TOKENS)\n", e->devs[0], e->devs[1], h->S[0]->weight_gb(), h->S[1]->weight_gb(), h->thr);
+        e->pph = h;
+        return;
+    }
     // the stages hold one sequence (slot 0); FLASH_MAX_SEQS sizes the TP ranks' slots
     std::vector<const Worker*> views(e->W.begin(), e->W.end());
     h->S = pp_make_stages(e->devs, bounds, e->ctx, e->st, e->ht, &e->mst, cold, prior, draft_ids, e->ngd, views, 1);
@@ -2802,6 +2918,35 @@ static void pp_start(FE* e, FE::Pf& pf) {
     h.mtp = e->k > 0;
     // checkpoints inside the pipelined range are not taken (the TP slot has no state there); the prompt end - 1 is
     while (!pf.cks.empty() && pf.cks.front() < t1) pf.cks.erase(pf.cks.begin());
+    if (h.cp) {  // [q4cp-tp] the reused prefix [0, i) from the TP slot into both C workers, then the driver
+        const int base = e->sl[pf.slot].base;
+        for (Worker* w : h.S) { w->use_slot(0, 0); w->reset(); w->kv_claim(n); }
+        e->job = [&](int r) { e->W[r]->kv_claim(n); };  // the TP slot's rows [0, n) out of the expert cache
+        e->run("cp_start");
+        for (Worker* t : e->W) t->sync();  // (review M3: the slot's workspace copies landed before the gather reads them)
+        if (i > 0) for (Worker* w : h.S) w->cp_gather(e->W, i, base);
+        h.toks = pf.ids;
+        h.slot = pf.slot;
+        h.t0 = i;
+        h.t1 = t1;
+        h.mb = 0;
+        h.t_start = FE::now_ms();
+        h.st = 1;
+        e->pp_idle_polls = 0;
+        if (h.drv.joinable()) h.drv.join();
+        h.drv = std::thread([e, &h] {
+            const CpOut co = cp_prefill(h.S[0], h.S[1], h.toks.data(), (int)h.toks.size(), h.t0, h.t1, h.mtp, false,
+                                        [e, &h](int t0, int m, bf16* o) { ngram_rows(e->ht, h.toks, t0, m, o); }, (long long)h.toks.size() + 8);
+            h.res.batches = co.batches;
+            {
+                std::lock_guard<std::mutex> lk(h.mu);
+                h.st = 2;
+            }
+            h.cv.notify_all();
+        });
+        if (e->log) fprintf(stderr, "[qflash] CP: slot %d prompt rows [%d, %d) context-parallel (%d reused)\n", pf.slot, i, t1, i);
+        return;
+    }
     h.pp->all([&](int, Worker* w) { w->use_slot(0, 0); w->reset(); w->kv_claim(n); });
     pp_xfer_prepare(h.S, e->W, n);  // the TP slot's rows [0, n) out of the expert cache, states in the workspaces
     h.xf = new PpXfer(h.S, e->W);
@@ -2848,11 +2993,18 @@ static void pp_finish(FE* e, FE::Pf& pf) {
     e->pp_quiesce();
     for (Worker* w : h.S) w->sync();
     for (Worker* t : e->W) t->sync();
+    size_t mv = 0;
+    if (h.cp) {  // [q4cp-tp] the slot's rows [t0, t1) + the state at t1 into the TP ranks (S[0] ran the last batch)
+        const int base = e->sl[pf.slot].base;
+        for (int r = 0; r < e->ng; r++) e->W[r]->cp_handover(h.S[0], h.t1, base, h.t0);
+        for (int r = 0; r < e->ng; r++) h.S[r]->cp_release(e->W[r]);
+    } else {
     h.xf->state(h.mtp, 0);
     h.xf->wait();
-    const size_t mv = h.xf->moved();
+    mv = h.xf->moved();
     delete h.xf;
     h.xf = nullptr;
+    }
     for (int r = 0; r < e->ng; r++) e->W[r]->set_slot_prev_m(pf.slot, 0);
     auto& hist = e->sl[pf.slot].hist;
     for (int j = h.t0; j < h.t1; j++) hist.push_back(pf.ids[j]);
@@ -2866,6 +3018,8 @@ static void pp_finish(FE* e, FE::Pf& pf) {
     h.st = 0;
     Worker::pp_hold_end();
     h.slot = -1;
+    e->np_cap = 0;  // [q4pp-lend] the bands back to the pool
+    e->refresh_np();
     if (!pf.cks.empty() && pf.cks.front() == pf.i) {
         take_ck(e, pf, pf.i);
         pf.cks.erase(pf.cks.begin());
@@ -2890,6 +3044,22 @@ static int pp_step(FE* e, FE::Pf& pf) {
     const Slot& q = e->sl[pf.slot];
     if (!pf.dev.empty() || pf.img_n || q.con || (q.conv && q.conv->steer >= 0) || e->W[0]->rope_shift(pf.slot)) return -1;
     if (e->W[0]->slot_prev_m(pf.slot) != 0) return -1;  // pending rows of a step: the TP path commits them first
+    {  // [q4pp-lend] the stages' bands: every TP rank's rows in use (all regions, this prompt's included) below them, else TP
+        for (int r = 0; r < e->ng; r++)
+            if (!(h.cp ? h.S[r]->cp_take(e->W[r], n, (long long)q.base * e->period + n)
+                       : h.S[r]->stage_take(e->W[r], (long long)q.base * e->period + n))) {
+                if (h.cp) for (int r2 = 0; r2 < r; r2++) h.S[r2]->cp_release(e->W[r2]);
+                static int said = 0;
+                if (said++ < 8) fprintf(stderr, "[qflash] PP: slot %d prefills TP-wise: the KV pool's rows in use reach into GPU%d's stage band\n", pf.slot, e->devs[r]);
+                return -1;
+            }
+        long long line = 1LL << 60;
+        for (int r = 0; r < e->ng; r++) line = std::min(line, e->W[r]->lend_line_pos());
+        if (line < (1LL << 60)) {
+            e->np_cap = (int)(line / e->period);
+            e->refresh_np();
+        }
+    }
     for (int c : pf.cks)  // the system-end checkpoint (pinned prefixes) a short way ahead: TP gets there first
         if (c == pf.hint && c > i && c < n - 1 && c - i < h.thr) return -1;
     pp_start(e, pf);
@@ -3155,6 +3325,36 @@ static double wait_free_vram(const std::vector<int>& devs, double need, int* dmi
 void qe_log_drain() { qe_log::drain(); }
 // [qfn-stress2-lazy] the vision encoder's launches between engine jobs (1: take the driver gate, waits for the running
 // job; 0: give it back; drv_gate.h qe_drv::hold): its lazy module loads never meet a step's spinning collectives
+// [q35-vision] room for the vision encoder on CUDA device dev (an ordinal of this process): when less than `bytes` is
+// free there, the coldest resident expert groups of that card's worker(s) move to host memory until it is (bounded by
+// what is movable); they come back by themselves once the encoder has given its memory back (vram_tick's regrow). Call
+// with the driver gate held (qe_drv_gate(1)): no engine job runs meanwhile. Returns the bytes free afterwards.
+long long qe_vram_lend(void* p, int dev, long long bytes) {
+    FE* e = (FE*)p;
+    int cur = 0;
+    CUDA_CHECK(cudaGetDevice(&cur));
+    CUDA_CHECK(cudaSetDevice(dev));
+    size_t fr = 0, tot = 0;
+    CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
+    const size_t low = (size_t)env_int("FLASH_VRAM_LOW_MB", 128) << 20;  // (the engine's own low mark stays free too)
+    // [q4int2-review M1] one move is capped (FLASH_VRAM_STEP_MB): passes until the room is there or a pass moves nothing.
+    // [q4int2-review M2] mode B (FLASH_PAR=pp): the stage threads move groups on their own: no lend (the caller sees the
+    // free bytes and degrades)
+    for (int pass = 0; !e->ppb && bytes > 0 && fr < (size_t)bytes + low && pass < 256; pass++) {
+        size_t want = (size_t)bytes + low - fr, moved = 0;
+        for (Worker* w : e->W)
+            if (w && w->device() == dev && want > 0) {
+                const size_t m = w->vram_lend(want, "vision encoder");
+                moved += m;
+                want = m >= want ? 0 : want - m;
+            }
+        CUDA_CHECK(cudaSetDevice(dev));
+        CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
+        if (!moved) break;
+    }
+    CUDA_CHECK(cudaSetDevice(cur));
+    return (long long)fr;
+}
 int qe_drv_gate(int on) {
     qe_drv::hold(on != 0);
     return 1;
@@ -3170,6 +3370,19 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
        // decode TP; refused below FLASH_PP_A_MIN_GB per card)
         std::string err;
         if (!flash_pp::parse_par(env_str("FLASH_PAR"), &par, &err, true)) { fprintf(stderr, "qflash: %s\n", err.c_str()); return nullptr; }
+        g_cp_peer = cp_peer_ok(split(devices && *devices ? devices : "0,1,2", ','));  // [q4int2-review H1]
+#ifdef QE_Q35
+        // [q4cp-tp] Qwen4-35B-A3B on 2 cards: D3 is the default (user 12-04): TP2 decode, prompts with >= FLASH_CP_MIN_TOKENS
+        // (7168) uncached tokens prefill context-parallel in two C workers and hand over into the TP2 slot; shorter prompts
+        // and anything D3 cannot take run TP2. Off: FLASH_PAR=tp (plain TP2); FLASH_PP_CP=0 (mode A pipeline instead of D3)
+        if (par == flash_pp::Par::AUTO && !kv_ram_mode() && split(devices && *devices ? devices : "0,1,2", ',').size() == 2 && !g_cp_peer)
+            fprintf(stderr, "[qflash] Qwen4 on 2 cards without peer access (or QE_P2P=0): plain TP2 (D3 needs P2P)\n");
+        if (par == flash_pp::Par::AUTO && !kv_ram_mode() && split(devices && *devices ? devices : "0,1,2", ',').size() == 2 && g_cp_peer) {
+            par = flash_pp::Par::PP_PREFILL;
+            par_note = "Qwen4 2-card default: D3 (FLASH_PAR=tp: plain TP2)";
+            fprintf(stderr, "[qflash] Qwen4 on 2 cards: TP2 decode + context-parallel prefill of long prompts (D3; FLASH_PAR=tp: plain TP2)\n");
+        }
+#endif
         // more than 3 cards: TP (TP4) only when FLASH_PAR=tp asks for it; a fallback that would land there refuses the
         // start instead (review pp M1: TP4 is opt-in and unverified)
         const int ndev = (int)split(devices && *devices ? devices : "0,1,2", ',').size();
@@ -3199,7 +3412,13 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             // the stages share the cards with the TP ranks: on cards below FLASH_PP_A_MIN_GB (58) their memory comes out of
             // the TP ranks' resident experts and every stage moves the rest of its layers' experts per pass (3 x 3090:
             // 90K prefill 18-37 s vs TP 13 s, decode step ~15.6 vs ~11 ms)
+#ifdef QE_Q35
+            // [q4pp] Qwen4-35B-A3B: a stage's layers (8.3 GB of experts, half of them the TP rank's own) fit next to TP2 on
+            // 24 GB cards (the other half resident: FLASH_PP_VIEW_RES)
+            const double min_gb = env_double("FLASH_PP_A_MIN_GB", 20.0);
+#else
             const double min_gb = env_double("FLASH_PP_A_MIN_GB", 58.0);
+#endif
             for (auto& x : split(devices && *devices ? devices : "0,1,2", ',')) {
                 cudaDeviceProp pr;
                 if (cudaGetDeviceProperties(&pr, std::stoi(x)) != cudaSuccess) { (void)cudaGetLastError(); continue; }
@@ -3243,8 +3462,13 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     // TP runs on 2 to 4 cards (4 under auto: only with verified peer access, pick_par #12); mode A's TP decode on 2 or 3
     if (!forced && e->ng > kMaxTp) par = flash_pp::Par::PP;
     const int tp_max = par == flash_pp::Par::PP_PREFILL ? 3 : kMaxTp;
-    if ((par == flash_pp::Par::PP && (e->ng < 2 || e->ng > 16)) || (par != flash_pp::Par::PP && (e->ng < 2 || e->ng > tp_max))) {
-        fprintf(stderr, "qflash: %s GPUs required (%d given)\n", par == flash_pp::Par::PP ? "2 to 16" : tp_max == 3 ? "2 or 3" : "2 to 4", e->ng);
+#ifdef QE_Q35
+    const int tp_min = par == flash_pp::Par::TP || !forced ? 1 : 2;  // [qwen4-35b] the model fits one card: a 1-rank TP plan
+#else
+    const int tp_min = 2;
+#endif
+    if ((par == flash_pp::Par::PP && (e->ng < 2 || e->ng > 16)) || (par != flash_pp::Par::PP && (e->ng < tp_min || e->ng > tp_max))) {
+        fprintf(stderr, "qflash: %s GPUs required (%d given)\n", par == flash_pp::Par::PP ? "2 to 16" : tp_max == 3 ? (tp_min == 1 ? "1 to 3" : "2 or 3") : (tp_min == 1 ? "1 to 4" : "2 to 4"), e->ng);
         delete e;
         return nullptr;
     }
@@ -3327,8 +3551,14 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         }
         closedir(d);
     }
+    if (const std::string bad = ckpt_dims_mismatch(e->st); !bad.empty()) {
+        fprintf(stderr, "qflash: %s\n", bad.c_str());
+        delete e;
+        return nullptr;
+    }
     e->mst.open(model + "/mtp.safetensors");
     e->mst.open(model + "/mtp-int4.safetensors");
+    open_mtp_ft(e->mst, model);
     // the INT8 n-gram table (ngram_int8.safetensors, tools/convert_ngram_int8.py) is pinned instead of the BF16 one when
     // the model directory has it (51.8 instead of 102.4 GB of host memory; KL vs BF16 below the run-to-run noise,
     // see the README); FLASH_NGRAM=bf16 keeps the BF16 table, FLASH_NGRAM=int8 requires the INT8 one
@@ -3363,6 +3593,10 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         if (env_double("QE_HOST_RESERVE_GB", -1.0) >= 0) in.reserve = env_double("QE_HOST_RESERVE_GB", -1.0) * 1e9;
         in.base = std::max(0.0, env_double("QE_HOST_BASE_GB", 6.0)) * 1e9;
         in.fixed = (double)e->st.get("model.language_model.embed_tokens.weight").nbytes;
+#ifdef QE_Q35
+        // [q35-rev-m4] the two-stage head's pinned bf16 rows (one copy of the vocabulary rows per engine, ~1 GB)
+        if (env_int("FLASH_HEAD4R", 16) > 0) in.fixed += (double)VOCAB * H * 2;
+#endif
         std::vector<int> ud;
         for (int d : e->devs) if (std::find(ud.begin(), ud.end(), d) == ud.end()) ud.push_back(d);
         std::vector<double> fr;
@@ -3394,6 +3628,24 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         if (env_set("FLASH_PREFIX_GB")) in.pref_user = std::max(0.0, env_double("FLASH_PREFIX_GB", 8.0)) * 1e9;
         in.arch_env = "FLASH_KV_ARCHIVE_GB";
         in.pref_env = "FLASH_PREFIX_GB";
+        // [qwen4-replica] QE_REPLICA_SHARE=N (set by the router for each of its N workers): this engine plans 1/N of the
+        // machine (the reserve and the shared n-gram table counted once) and 1/N of the archive / prefix budgets, the
+        // defaults and a user's FLASH_KV_ARCHIVE_GB / FLASH_PREFIX_GB alike (review M14: N full plans over-committed)
+        if (const int share = env_int("QE_REPLICA_SHARE", 1); share > 1) {
+            const double tot = hb::eff_total(in), res = in.reserve >= 0 ? in.reserve : hb::default_reserve(tot);
+            const double shared = env_int("FLASH_NGRAM_FD", -1) >= 0 ? in.ngram : 0.0;
+            in.reserve = res;
+            in.total = res + shared + std::max(0.0, tot - res - shared) / share;
+            in.avail = shared + std::max(0.0, hb::eff_avail(in) - shared) / share;  // (the cgroup's room folded in first)
+            in.cg_limit = 0;
+            in.arch_def /= share;
+            in.pref_def /= share;
+            if (in.arch_user >= 0) in.arch_user /= share;
+            if (in.pref_user >= 0) in.pref_user /= share;
+            fprintf(stderr, "[qflash] replica r%d of %d: host RAM plan over %.1f GB of %.1f GB (reserve%s once), archive / "
+                    "prefix budgets / %d\n", env_int("QE_REPLICA_ID", 0), share, in.total / 1e9, tot / 1e9,
+                    shared > 0 ? " and the shared n-gram table" : "", share);
+        }
         set_kv_ram_plan(-1);  // (a second engine in the process starts from the request again, review L6)
         if (kv_ram_mode()) {  // the KV pool in host RAM, pinned at start (club-3090 #1966: it was not in the plan)
             const double w = (double)e->ctx, seats = (double)std::clamp(env_int("FLASH_MAX_SEQS", 16), 1, kMaxSlots);
@@ -3457,9 +3709,17 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         // the margin and the experts still to pin: else the mapped mode, instead of the OOM killer or the pins' guard stopping
         // a load that can run)
         bool pinned = e->ng_pinned;
+        // [qwen4-replica] FLASH_NGRAM_FD=<fd> (set by the replica router): the pinned table is the router's memfd, one copy
+        // for every replica process; it needs no new host RAM here
+        int ng_fd = (ng8 && !fpath.empty()) ? env_int("FLASH_NGRAM_FD", -1) : -1;
+        if (ng_fd >= 0 && !pinned) {  // (the host plan chose the page cache: the replicas read the same file pages anyway)
+            fprintf(stderr, "[qflash] FLASH_NGRAM_FD: the host RAM plan keeps the n-gram table in the page cache; not shared\n");
+            ng_fd = -1;
+        }
+        const bool shm_have = ng_fd >= 0;
         // (FLASH_KV=ram: + the pool's floor, one window; it is pinned after the table, and shrinks before the table goes)
         const size_t ng_next = std::max<size_t>(qe_hostmem::margin(), (size_t)e->hb_in.experts) + (size_t)std::max(0.0, e->hb_in.kv_one);
-        if (pinned && qe_hostmem::available(true) < (hi - lo) + ng_next + ((size_t)2 << 30) && e->hb_in.ngram_can_map) {
+        if (pinned && !shm_have && qe_hostmem::available(true) < (hi - lo) + ng_next + ((size_t)2 << 30) && e->hb_in.ngram_can_map) {
             fprintf(stderr, "[qflash] host RAM: MemAvailable %.1f GB at pinning time is short for the %.1f GB n-gram table "
                     "(+ %.1f GB for the experts or the margin, and a KV pool in RAM of one window): read from the page cache instead\n", qe_hostmem::available() / 1e9,
                     (hi - lo) / 1e9, ng_next / 1e9);
@@ -3477,12 +3737,16 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             if (env_int("FLASH_NGRAM_RANDOM", 1))
                 madvise((void*)(lo & ~(uintptr_t)4095), hi - (lo & ~(uintptr_t)4095), MADV_RANDOM);
         }
-        char* pin = !pinned ? (char*)lo
+        if (!pinned) ng_fd = -1;
+        char* pin = (pinned && ng_fd >= 0) ? pin_host_memfd(ng_fd, fpath, foff, hi - lo) : nullptr;
+        const bool ng_shared = pin != nullptr;
+        if (!pin)
+            pin = !pinned ? (char*)lo
                   : fpath.empty() ? pin_host((const void*)lo, hi - lo, 32, true, ng_nodes)
                                   : pin_host_file(fpath, foff, hi - lo, (const void*)lo, 32, ng_nodes);
         e->ng_map.assign(128, nullptr);
         for (int i = 0; i < 128; i++) e->ng_map[i] = (const char*)tens(i).data;  // (the file mapping: stage 5's page-cache path)
-        if (pinned && ng8) {
+        if (pinned && ng8 && !ng_shared) {  // (a shared table is never given back: the other replicas read it)
             e->ng_pin = pin;
             e->ng_pin_bytes = hi - lo;
         }
@@ -3731,7 +3995,11 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         const std::string pf = env_str("FLASH_EC_PRIOR") ? env_str("FLASH_EC_PRIOR") : model + "/expert_prior.bin";
         if (FILE* f = fopen(pf.c_str(), "rb")) {
             prior.resize((size_t)LAYERS * NE);
-            if (fread(prior.data(), 4, prior.size(), f) != prior.size()) prior.clear();
+            // [q35-rev-l3] the file must hold exactly LAYERS x NE floats (another model's prior: refused, with a note)
+            if (fread(prior.data(), 4, prior.size(), f) != prior.size() || fgetc(f) != EOF) {
+                fprintf(stderr, "[flash] %s: not %d x %d floats (another model's file?): no expert prior\n", pf.c_str(), LAYERS, NE);
+                prior.clear();
+            }
             fclose(f);
         }
     }
@@ -3783,6 +4051,29 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     // stage also the MTP experts and lm_head) is kept free while the TP ranks take their expert budget
     std::vector<int> pp_bounds_v;
     std::vector<void*> pp_holds;
+    const bool cp_mode = par == flash_pp::Par::PP_PREFILL && e->ng == 2 && pp_cp_on();  // [q4cp-tp]
+    {  // [q4cp-prio] D3: the TP ranks' main streams (decode graphs) at the highest priority, the C workers' at the default
+       // (lowest): free SMs go to decode blocks first while a C prefill fills the rest (scheduling only, exact).
+       // FLASH_CP_PRIO=0: all main streams at the default priority (off-switch)
+        static const int on = env_int("FLASH_CP_PRIO", 1);  // (default on: user 12-04, the ~5 % TTFT cost accepted)
+        int lo = 0, hi = 0;
+        if (cp_mode && on && cudaDeviceGetStreamPriorityRange(&lo, &hi) == cudaSuccess) Worker::set_tp_stream_prio(hi);
+        else (void)cudaGetLastError();
+    }
+    if (cp_mode) {  // the C workers: their band (K / V, batch rows, ring) in the TP KV arrays, their own part held
+        for (int r = 0; r < e->ng; r++) {
+            Worker::set_pp_lend(e->devs[r], Worker::stage_arena_bytes(0, LAYERS, true, true, e->ctx, e->ng, env_int("FLASH_CP_BAND_ROWS", 4096)));
+            const double want = env_double("FLASH_CP_HOLD_GB", 4.5) * 1e9;
+            void* h = nullptr;
+            CUDA_CHECK(cudaSetDevice(e->devs[r]));
+            if (cudaMalloc(&h, (size_t)want) != cudaSuccess) { (void)cudaGetLastError(); h = nullptr; }
+            fprintf(stderr, "[qflash] CP hybrid: GPU%d keeps %.2f GB for its context-parallel worker while the TP rank loads%s\n",
+                    e->devs[r], want / 1e9, h ? "" : " (failed: no room)");
+            pp_holds.push_back(h);
+        }
+        pp_bounds_v = {0, LAYERS, LAYERS};
+        gemm_reserve_multi(true);
+    } else
     if (par == flash_pp::Par::PP_PREFILL) {
         std::string err;
         pp_bounds_v = pp_bounds(e->ng, 65536, false, &err);
@@ -3791,9 +4082,19 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         const double xmb = env_double("FLASH_PF_STAGE_XMB", 2048) * 1048576.0;
         for (int r = 0; r < e->ng; r++) {
             const bool last = r == e->ng - 1;
-            const flash_pp::StageMem m = flash_pp::stage_mem(mb, flash_pp::Card{}, pp_bounds_v[r], pp_bounds_v[r + 1], last, true, 8704, 0, 1.04e9);
-            const double want = env_set("FLASH_PP_STAGE_MB") ? env_double("FLASH_PP_STAGE_MB", 0) * 1048576.0
-                                : m.fixed + (double)e->ctx * m.kv_tok + (last ? mb.mtp_experts : 0.0) + std::max(0.0, xmb - 1.04e9) + 0.75e9;
+            // [q4pp-res] resident copies of the other ranks' groups instead of the staging ring (FLASH_PP_VIEW_RES)
+            const bool res = env_int("FLASH_PP_VIEW_RES", 1) != 0;
+            const flash_pp::StageMem m = flash_pp::stage_mem(mb, flash_pp::Card{}, pp_bounds_v[r], pp_bounds_v[r + 1], last, true, 8704, 0, res ? 0.0 : 1.04e9);
+            double want = env_set("FLASH_PP_STAGE_MB") ? env_double("FLASH_PP_STAGE_MB", 0) * 1048576.0
+                                : m.fixed + (double)e->ctx * m.kv_tok + (last ? mb.mtp_experts : 0.0) +
+                                  (res ? flash_pp::view_res_bytes(mb, pp_bounds_v[r], pp_bounds_v[r + 1], e->ng) + 0.5e9
+                                       : std::max(0.0, xmb - 1.04e9) + 0.75e9);
+            // [q4pp-lend] the stage's big buffers in the TP rank's band (FLASH_PP_LEND, default on): only the rest kept here
+            if (res && env_int("FLASH_PP_LEND", 1)) {
+                Worker::set_pp_lend(e->devs[r], Worker::stage_arena_bytes(pp_bounds_v[r], pp_bounds_v[r + 1], last, true, e->ctx, e->ng));
+                const flash_pp::StageMem m0 = flash_pp::stage_mem(mb, flash_pp::Card{}, pp_bounds_v[r], pp_bounds_v[r + 1], last, true, 0, 0, 0.0);
+                if (!env_set("FLASH_PP_STAGE_MB")) want = m0.fixed - mb.ctx_overhead + (last ? mb.mtp_experts : 0.0) + 0.6e9;
+            }
             void* h = nullptr;
             CUDA_CHECK(cudaSetDevice(e->devs[r]));
             if (cudaMalloc(&h, (size_t)want) != cudaSuccess) { (void)cudaGetLastError(); h = nullptr; }
@@ -4071,7 +4372,11 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         // a registration takes 0.2-0.3 s/GB; pinned while serving under memory pressure, 6-16 s per GB). The pinner still
         // waits for idle gaps and for host headroom (HostPool::start); FLASH_ARCHIVE_HEADROOM_GB=n: only n GB ahead of use
         const double head = env_double("FLASH_ARCHIVE_HEADROOM_GB", (e->budget + e->pin_budget) / 1e9);
-        if (e->budget && pin) e->hpool.start(e->budget + e->pin_budget, (size_t)1 << 30, (size_t)(head * 1e9));
+        // [q35-pinstall] slabs of FLASH_ARCHIVE_SLAB_MB (default 128, was 1024): an engine job that arrives while a
+        // background registration runs waits for it (drv_gate.h); a 1 GB slab took 1.9 s under host memory pressure and
+        // held a live-slot copy that long. Archive pieces are per layer (tens of MB), so 128 MB slabs carve them
+        if (e->budget && pin)
+            e->hpool.start(e->budget + e->pin_budget, (size_t)std::max(16, env_int("FLASH_ARCHIVE_SLAB_MB", 128)) << 20, (size_t)(head * 1e9));
         fprintf(stderr, "[qflash] %zu sequence slots over a pool of %d periods; archive: %.1f GB host budget%s, checkpoints every %d tokens, "
                 "pinned system prefixes %.1f GB\n", e->sl.size(), e->np, e->budget / 1e9, pin ? " (pinning in the background)" : " (pageable)",
                 e->ckpt_every, e->pin_budget / 1e9);
@@ -4154,6 +4459,8 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
 void qe_destroy(void* p) {
     FE* e = (FE*)p;
     if (!e) return;
+    if (e->bin) e->bdrop();  // [qfn-bdec4-ahead] (a batched step launched ahead: waited for, kept nothing)
+    e->hpool.stop();  // [q35-exit-race] the archive pool's pinning thread ends before anything is torn down
     if (e->dk_load) {  // (its blobs and fd belong to the read thread until it ends)
         e->dk_load->th.join();
         e->dk_load.reset();
@@ -4170,6 +4477,7 @@ void qe_destroy(void* p) {
     for (auto& t : e->pool) t.join();
     if (e->mon.joinable()) e->mon.join();
     if (e->ppb) qe_drv::async_steps().fetch_sub(1);  // (review N2: a later TP engine in this process is gated again)
+    for (Worker* w : e->W) if (w) w->free_head_host();  // [q35-rev-m4] the two-stage head's pinned rows (~1 GB)
     // GPU memory is released at process exit
 }
 
@@ -5215,6 +5523,7 @@ static int ppb_con_step(FE* e, int slot, int* out) {
 int qe_spec_step(void* p, int* out) {
     FE* e = (FE*)p;
     e->pp_idle_polls = 0;
+    if (e->bin) e->drain();  // [qfn-bdec4-ahead] a batched step launched ahead: dropped before a single step
     if (e->S().fault) return 0;
     // idle conversations out of VRAM for the expert cache on the single-sequence path too (club-3090 #1928: after a
     // soak, c=1 decode at 8 slots ran with 2,158 of 9,022 cache slots, -21 %; only the batched step reclaimed)
@@ -5513,9 +5822,157 @@ void qe_resume(void* p, int slot) {
     if (e->cs != slot) e->bind(slot);
 }
 // one speculative step of n active slots together: out[i * 64 ..] gets cnt[i] tokens of slots[i]
+// FLASH_PROF_STEPS=a,b: cudaProfilerStart before batched step a, Stop before step b (nsys capture range); every batched
+// launch counts, also one launched ahead ([qfn-bdec4-ahead] review L4)
+static void prof_steps_tick() {
+    static long long bstep = 0, pa = -1, pb = -1;
+    static bool init = false;
+    if (!init) { init = true; if (const char* v = env_str("FLASH_PROF_STEPS")) sscanf(v, "%lld,%lld", &pa, &pb); }
+    if (bstep == pa || bstep == pb) {
+        if (bstep == pa) cudaProfilerStart(); else cudaProfilerStop();
+    }
+    bstep++;
+}
+// the tokens of one finished batched launch (nr segments) into the slots' histories and the caller's arrays
+static void bapply(FE* e, const int* grun, const int* glim, const int* gidx, int nr, const std::vector<int>& o,
+                   const std::vector<int>& c, int* out, int* cnt) {
+    if (const unsigned bad = e->take_nf()) {  // rows with non-finite values: their sequences fail, the others go on
+        for (int j = 0; j < nr; j++) {
+            const int r0 = e->W[0]->batch_row0(j);
+            const unsigned rows = (glim[j] + 1 >= 32 ? ~0u : ((1u << (glim[j] + 1)) - 1)) << r0;
+            if (r0 < 32 && (bad & rows)) e->fault(grun[j], "batch step", (int)e->sl[grun[j]].hist.size());
+        }
+    }
+    const int kb = e->W[0]->batch_rps() - 1;
+    for (int j = 0; j < nr; j++) {
+        Slot& q = e->sl[grun[j]];
+        const int i = gidx[j], m = c[j];
+        if (q.fault) { cnt[i] = 0; continue; }
+        q.rb_pos = (int)q.hist.size();
+        q.rb_rows = m;
+        q.hist.push_back(q.pending);
+        for (int t = 0; t + 1 < m; t++) q.hist.push_back(o[(size_t)j * 64 + t]);
+        q.pending = o[(size_t)j * 64 + m - 1];
+        q.synced = false;
+        q.lk_stale = true; q.ck = -1;
+        // the devices appended the emitted tokens (lookup on and k > 0); [q4int2-review M6] at k = 0 they do not (F3):
+        // the next k > 0 step uploads the history again
+        q.bhist = (kb > 0 && e->W[0]->batch_lookup() && q.bhist >= 0) ? q.bhist + m : -1;
+        if (q.remain >= 0) q.remain = std::max(0, q.remain - m);
+        for (int t = 0; t < m; t++) out[i * 64 + t] = o[(size_t)j * 64 + t];
+        cnt[i] = m;
+        // [q35-lookup] a segment with more rows than k + 1 verified long lookup drafts (counted as lookup)
+        const bool lkrows = e->W[0]->batch_row0(j + 1) - e->W[0]->batch_row0(j) > kb + 1;
+        q.count_step(lkrows, glim[j], m);
+        q.blk = e->W[0]->batch_lk(j);
+        q.blk_last = lkrows ? glim[j] : 0;
+        q.blk_full = lkrows && m - 1 >= glim[j];
+    }
+}
+// [q35-lookup] rows of a slot's next batched segment: 1 + kb, or 1 + its long lookup drafts (FLASH_BLK_HI > 0) while the
+// devices' batched history is current; lim: its accept limit
+static int brows(FE* e, const Slot& q, int kb, int& lim) {
+    lim = q.remain > 0 ? std::min(kb, q.remain - 1) : kb;
+    if (e->W[0]->blk_hi() <= 0 || q.blk <= kb || q.nolk || q.bhist != (int)q.hist.size() + 1) return kb + 1;
+    // FLASH_BLK_L0 > 0: the first long-lookup step of a run verifies L0 drafts, each fully accepted one doubles it (up
+    // to what the match found): a copy that breaks off early costs few rows (every row pulls experts for the batch)
+    static const int l0 = env_int("FLASH_BLK_L0", 0);
+    int L = q.blk;
+    if (l0 > 0) L = std::min(L, q.blk_full ? std::max(l0, 2 * q.blk_last) : l0);
+    if (q.remain > 0) L = std::min(L, q.remain - 1);
+    L = std::min(L, e->ctx - (int)q.hist.size() - 2);  // (near the context end: fewer drafts, never an early end)
+    // (review M1) draft counts in steps of 4: few total-row shapes, so few cached batch graphs (the copy continues
+    // past the cut almost always; the next step takes the rest)
+    static const int lq = std::max(1, env_int("FLASH_BLK_Q", 4));  // (1: any count)
+    L = L / lq * lq;
+    if (L <= kb) return kb + 1;
+    lim = L;
+    return 1 + std::max(kb, L);
+}
+// the rows of all segments within MAXM: the longest lookup segments shrink first (down to kb + 1)
+static void brows_fit(std::vector<int>& rows, std::vector<int>& lims, int kb) {
+    int m = 0;
+    for (int r : rows) m += r;
+    while (m > MAXM) {
+        const size_t j = std::max_element(rows.begin(), rows.end()) - rows.begin();
+        if (rows[j] <= kb + 1) break;
+        const int cut = std::min(rows[j] - (kb + 1), m - MAXM);
+        rows[j] -= cut;
+        lims[j] = std::min(lims[j], rows[j] - 1);
+        m -= cut;
+    }
+}
+// [qfn-bdec4-ahead] after a batched step of every listed slot in one launch: queue the next one now, so the GPU runs it
+// while the caller handles these tokens (the c=1 lookahead of spec_step_impl for batched steps). Not after an end token,
+// at a reply's limit, near a stop string (qe_set_no_ahead / qe_watch_stops), with a prompt being prefilled, without room
+// for the next rows, or after a fault. The next qe_step_batch with the same slot list takes it; anything else drops it
+// (drain). FLASH_BLOOKAHEAD=0: off
+static void bahead(FE* e, const int* slots, int n, int kb, const int* out, const int* cnt) {
+    static const bool on = env_int("FLASH_BLOOKAHEAD", 1) != 0;
+    // (the per-slot stop-string flag only: the engine-wide no_ahead belongs to the single-sequence path, review L3)
+    if (!on || !e->lookahead || e->ppb || kb <= 0 || !e->pfs.empty() || n > MAXM / (kb + 1)) return;
+    // every decoding slot is in this list: another slot's single step would drop the launched batch each round (review M2)
+    for (size_t s = 0; s < e->sl.size(); s++) {
+        const Slot& q = e->sl[s];
+        if (q.active && q.pending >= 0 && !q.paused && !e->prefilling((int)s) && std::find(slots, slots + n, (int)s) == slots + n) return;
+    }
+    std::vector<int> lims(n), rows(n);
+    for (int i = 0; i < n; i++) {
+        const Slot& q = e->sl.at(slots[i]);
+        if (cnt[i] <= 0 || q.fault || q.con || q.paused || q.noahead || q.want_drafts || q.pending < 0 || q.remain == 0) return;
+        for (int t = 0; t < cnt[i]; t++) if (out[i * 64 + t] == EOS || out[i * 64 + t] == EOS + 2) return;
+        if (e->W[0]->batch_lookup() && q.bhist != (int)q.hist.size() + 1) return;
+        rows[i] = brows(e, q, kb, lims[i]);
+        if (rows[i] > kb + 1 && !e->fits_now(slots[i], (int)q.hist.size() + rows[i] + 1)) {  // (review L2: k + 1 rows instead)
+            rows[i] = kb + 1;
+            lims[i] = q.remain > 0 ? std::min(kb, q.remain - 1) : kb;
+        }
+    }
+    brows_fit(rows, lims, kb);
+    e->reclaim_idle();  // (as the next call would, before its launch)
+    const std::vector<int> all(slots, slots + n);
+    for (int i = 0; i < n; i++) {
+        const Slot& q = e->sl[slots[i]];
+        const int hn = q.hist.size();
+        if (hn + rows[i] + 1 > e->ctx || !e->ensure_region(slots[i], hn + rows[i] + 1, all)) return;
+    }
+    std::vector<int> bases(e->sl.size());
+    for (size_t s = 0; s < e->sl.size(); s++) bases[s] = e->sl[s].base;
+    e->job = [&](int r) { e->W[r]->batch_launch_ahead(slots, bases.data(), lims.data(), n, kb, rows.data()); };
+    e->run("qe_step_batch");
+    e->bin = true;
+    e->bin_kb = kb;
+    e->bin_slots = all;
+    e->bin_lims = lims;
+    e->bin_rows = rows;
+}
+
 void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
     FE* e = (FE*)p;
     e->pp_idle_polls = 0;
+    bool take = e->bin && !e->ppb && n == (int)e->bin_slots.size() && std::equal(slots, slots + n, e->bin_slots.begin());
+    for (int i = 0; take && i < n; i++) {  // (a slot constrained, paused, faulted or near a stop since the launch: dropped, review M1)
+        const Slot& q = e->sl.at(slots[i]);
+        take = !q.con && !q.paused && !q.fault && !q.noahead && !q.want_drafts;
+    }
+    if (take) {
+        prof_steps_tick();
+        // [qfn-bdec4-ahead] the step launched ahead for this slot list: its tokens, then maybe the next one ahead
+        e->bin = false;
+        const int nr = n, kb = e->bin_kb;
+        const std::vector<int> lims = e->bin_lims;
+        std::vector<int> o((size_t)nr * 64), c(nr), idx(nr);
+        for (int i = 0; i < nr; i++) idx[i] = i;
+        e->job = [&](int r) {
+            std::vector<int> oo((size_t)nr * 64), cc(nr);
+            e->W[r]->batch_finish(oo.data(), cc.data());
+            if (r == 0) { o = oo; c = cc; }
+        };
+        e->run("qe_step_batch");
+        bapply(e, slots, lims.data(), idx.data(), nr, o, c, out, cnt);
+        bahead(e, slots, n, kb, out, cnt);
+        return;
+    }
     if (!e->ppb) e->drain();  // (mode B: the persistent pipeline goes on; whatever needs the stages settles it)
     CHECK(n >= 1 && n <= MAXM, "flash step_batch: %d slots", n);
     {  // a slot listed twice: it steps once (its tokens at its first entry, the repeats get none) instead of reaching
@@ -5546,7 +6003,15 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
     static const int kcap = env_int("FLASH_BATCH_K", 64);
     const int ngrp = e->k > 0 && !e->ppb && n > MAXM / 2 ? (n + MAXM / 2 - 1) / (MAXM / 2) : 1;
     const int gmax = (n + ngrp - 1) / ngrp;
-    const int kb = e->k > 0 ? std::max(0, std::min({e->k, MAXM / gmax - 1, kcap})) : 0;
+#ifdef QE_Q35
+    // [q35-bk1] Qwen4-35B on 1 card: one draft per sequence from 4 decoding sequences (n=4 k=1 +3.2 %, n=8 +1.6 %,
+    // n=2 k=2 better; the step's expert bytes grow with the rows). FLASH_BATCH_K1_N=0: off
+    static const int k1n = env_int("FLASH_BATCH_K1_N", 4);
+#else
+    static const int k1n = env_int("FLASH_BATCH_K1_N", 0);
+#endif
+    const int kc1 = k1n > 0 && n >= k1n ? 1 : kcap;
+    const int kb = e->k > 0 ? std::max(0, std::min({e->k, MAXM / gmax - 1, kc1})) : 0;
     std::vector<int> run, lims, idx;
     for (int i = 0; i < n; i++)  // grammar-constrained slots step alone (their masks / drafts are per step)
         if (e->sl.at(slots[i]).con && e->sl[slots[i]].pending >= 0) {
@@ -5584,7 +6049,13 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
         }
         if (q.pending < 0 || q.paused) continue;
         const int hn = q.hist.size();
-        if (hn + kb + 2 > e->ctx || !e->room_or_pause(slots[i], hn + kb + 2, std::vector<int>(slots, slots + n))) {
+        // [q35-lookup] a long lookup segment's rows only where its region already holds them (nothing grows, moves or
+        // is evicted for drafts; else k + 1 rows)
+        int lim0;
+        const int r0 = brows(e, q, kb, lim0);
+        if (r0 > kb + 1 && !e->fits_now(slots[i], hn + r0 + 1)) q.blk = 0;
+        const int need = hn + (q.blk ? r0 : kb + 1) + 1;
+        if (need > e->ctx || !e->room_or_pause(slots[i], need, std::vector<int>(slots, slots + n))) {
             if (q.paused) continue;  // paused for a sequence worth more: no tokens until it resumes
             // the room is held by prompts being prefilled (never paused): wait for them (no tokens yet)
             if (!e->pfs.empty() && hn + kb + 2 <= e->ctx && hn + kb + 2 <= e->np * e->period) continue;  // fits the pool alone (ensure_region caps the reserve)
@@ -5593,15 +6064,26 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
             continue;
         }
     }
+    std::vector<int> rows;
     for (int i = 0; i < n; i++) {  // (a later slot may have paused an earlier one)
         Slot& q = e->sl.at(slots[i]);
         if (q.con || q.pending < 0 || q.paused || cnt[i]) continue;
         run.push_back(slots[i]);
-        lims.push_back(q.remain > 0 ? std::min(kb, q.remain - 1) : kb);
+        int lim;
+        rows.push_back(brows(e, q, kb, lim));
+        lims.push_back(lim);
         idx.push_back(i);
     }
     if (run.empty()) return;
-    if (e->W[0]->batch_lookup())  // batched lookup: the histories of slots whose tokens changed outside batched steps
+    // [q35-lookup] uneven rows only in one launch (several groups: every segment k + 1 rows, as before)
+    if ((int)run.size() > std::max(1, MAXM / (kb + 1)) || e->ppb)
+        for (size_t j = 0; j < run.size(); j++) {
+            rows[j] = kb + 1;
+            const Slot& q = e->sl[run[j]];
+            lims[j] = q.remain > 0 ? std::min(kb, q.remain - 1) : kb;
+        }
+    else brows_fit(rows, lims, kb);
+    if (kb > 0 && e->W[0]->batch_lookup())  // batched lookup: the histories of slots whose tokens changed outside batched steps ([k0-batch-bug] F3: not at k = 0)
         for (int s : run) {
             Slot& q = e->sl[s];
             const int want = (int)q.hist.size() + 1;
@@ -5612,7 +6094,12 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
             e->run("qe_step_batch");
             q.bhist = want;
         }
-    if (!e->ppb && kb == 0) {
+    // [k0-batch-bug] no drafts (--mtp-k 0): the single path is host-driven (forward), so nothing kept the slots' stash rows
+    // (token, position, commit rows, n-gram pair) current and the batched k = 0 step started from stale / zero rows
+    // (eb357d34b worked around it with one plain step per slot). Every k = 0 batched step now starts from the host's view.
+    // FLASH_K0_SINGLE=1: the old per-slot path (temporary, for the A/B)
+    static const bool k0_single = env_int("FLASH_K0_SINGLE", 0) != 0;
+    if (!e->ppb && kb == 0 && k0_single) {
         // no drafts (--mtp-k 0): one plain step per slot on the single-sequence path. The batched step with k = 0 lost
         // replies next to another sequence (master: a 300-token greedy reply alone vs 131 tokens next to another)
         for (size_t j = 0; j < run.size(); j++) {
@@ -5622,6 +6109,17 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
             cnt[idx[j]] = c;
         }
         return;
+    }
+    if (!e->ppb && kb == 0 && e->k == 0) {  // (FLASH_BATCH_K=0 with MTP on: the spec single path keeps the rows current)
+        // [q4int2-review M7] one upload + one scatter kernel per card for all slots (no sync per slot)
+        std::vector<int> rr;
+        for (int s : run) {
+            const Slot& q = e->sl[s];
+            const int hn = (int)q.hist.size();
+            rr.insert(rr.end(), {s, q.pending, hn, hn >= 1 ? q.hist[hn - 1] : EOS, hn >= 2 ? q.hist[hn - 2] : EOS});
+        }
+        e->job = [&](int r) { e->W[r]->slots_spec_reset_k0(rr.data(), (int)run.size()); };
+        e->run("qe_step_batch");
     }
     if (e->ppb) {
         // tokens a settle filed for a slot (steps the persistent pipeline made before something else used the stages)
@@ -5640,15 +6138,7 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
     }
     std::vector<int> bases(e->sl.size());
     for (size_t s = 0; s < e->sl.size(); s++) bases[s] = e->sl[s].base;
-    {  // FLASH_PROF_STEPS=a,b: cudaProfilerStart before batched step a, Stop before step b (nsys capture range)
-        static long long bstep = 0, pa = -1, pb = -1;
-        static bool init = false;
-        if (!init) { init = true; if (const char* v = env_str("FLASH_PROF_STEPS")) sscanf(v, "%lld,%lld", &pa, &pb); }
-        if (bstep == pa || bstep == pb) {
-            if (bstep == pa) cudaProfilerStart(); else cudaProfilerStop();
-        }
-        bstep++;
-    }
+    prof_steps_tick();
     // one launch of at most MAXM / (kb + 1) sequences ([qfn-ttft-seats32]: more run as groups of near-equal size, in order)
     const int per = std::max(1, MAXM / (kb + 1));
     const int nall = run.size(), ng2 = (nall + per - 1) / per;
@@ -5659,37 +6149,15 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
         std::vector<int> o((size_t)nr * 64), c(nr);
         e->job = [&](int r) {
             std::vector<int> oo((size_t)nr * 64), cc(nr);
-            e->W[r]->batch_launch(grun, bases.data(), glim, nr, kb);
+            e->W[r]->batch_launch(grun, bases.data(), glim, nr, kb, rows.data() + j0);
             e->W[r]->batch_finish(oo.data(), cc.data());
             if (r == 0) { o = oo; c = cc; }
         };
         e->run("qe_step_batch");
-        if (const unsigned bad = e->take_nf()) {  // rows with non-finite values: their sequences fail, the others go on
-            const int rps = e->W[0]->batch_rps();
-            for (int j = 0; j < nr; j++) {
-                const unsigned rows = (glim[j] + 1 >= 32 ? ~0u : ((1u << (glim[j] + 1)) - 1)) << (j * rps);
-                if (j * rps < 32 && (bad & rows)) e->fault(grun[j], "batch step", (int)e->sl[grun[j]].hist.size());
-            }
-        }
-        for (int j = 0; j < nr; j++) {
-            Slot& q = e->sl[grun[j]];
-            const int i = idx[j0 + j], m = c[j];
-            if (q.fault) { cnt[i] = 0; continue; }
-            q.rb_pos = (int)q.hist.size();
-            q.rb_rows = m;
-            q.hist.push_back(q.pending);
-            for (int t = 0; t + 1 < m; t++) q.hist.push_back(o[(size_t)j * 64 + t]);
-            q.pending = o[(size_t)j * 64 + m - 1];
-            q.synced = false;
-            q.lk_stale = true; q.ck = -1;
-            if (q.bhist >= 0) q.bhist += m;  // the devices appended the emitted tokens
-            if (q.remain >= 0) q.remain = std::max(0, q.remain - m);
-            for (int t = 0; t < m; t++) out[i * 64 + t] = o[(size_t)j * 64 + t];
-            cnt[i] = m;
-            q.count_step(false, glim[j], m);
-        }
+        bapply(e, grun, glim, idx.data() + j0, nr, o, c, out, cnt);
         j0 += nr;
     }
+    if (ng2 == 1 && nall == n) bahead(e, slots, n, kb, out, cnt);  // (every listed slot stepped in this one launch)
 }
 
 // draft statistics of a slot since it was created: {steps, MTP drafted, MTP accepted, lookup drafted, lookup accepted}
@@ -5724,6 +6192,10 @@ int qe_last_slot(void* p) { FE* e = (FE*)p; return e->batch_api ? e->last_pf_slo
 void qe_release(void* p, int slot) {
     FE* e = (FE*)p;
     e->drain();
+    // FLASH_EC_VERIFY=2 (debug): every live expert-cache slot (the lent slot-state blocks too) against its host group at
+    // every reply end
+    static const int ecv2 = env_int("FLASH_EC_VERIFY", 0);
+    if (ecv2 >= 2 && !e->ppb) e->each([&](Worker* w) { w->ec_verify("reply end"); }, "ec_verify");
     Slot& q = e->sl.at(e->batch_api ? slot : e->cs);
     const int sid = e->batch_api ? slot : e->cs;
     if (e->pph && e->pph->st && e->pph->slot == sid) e->pp_drop();  // its pipelined prefill (waits for the driver)
@@ -5847,7 +6319,7 @@ int qe_park(void* p, int slot) {
     size_t sb = 0;
     for (int r = 0; r < e->ng; r++) {
         std::vector<Worker::Piece> ps;
-        e->W[r]->state_pieces_of(slot, true, ps);
+        e->W[r]->state_sizes_of(slot, true, ps);
         for (auto& x : ps) sb += x.n;
     }
     const Conv& cv = *q.conv;
@@ -6031,7 +6503,7 @@ void qe_constrain(void* p, int slot, int on) {
     FE* e = (FE*)p;
     // mode B: the constrained slot steps alone as a batch of one through the stages, its mask rows applied by the last
     // stage's head and its planned drafts in its speculative row on every stage (ppb_con_step)
-    if (slot == e->cs || e->ppb) e->drain();  // nothing of this slot may be queued ahead
+    if (slot == e->cs || e->ppb || e->bin) e->drain();  // nothing of this slot may be queued ahead (batched too: review M1)
     Slot& q = e->sl.at(slot);
     q.con = on != 0;
     if (q.con) {
@@ -6068,7 +6540,7 @@ void qe_ban_tokens(void* p, int slot, const int* ids, int n) {
 // token i was chosen from; prompt end: row 0) in token order; returns the vocabulary size, 0: bad row
 void qe_logits_capture(void* p, int slot, int on) {
     FE* e = (FE*)p;
-    if (slot == e->cs || e->ppb) e->drain();
+    if (slot == e->cs || e->ppb || e->bin) e->drain();  // ([qfn-bdec4-ahead] review M1)
     e->job = [&](int r) { e->W[r]->set_lp(slot, on != 0); };
     e->run("qe_logits_capture");
 }
@@ -6109,6 +6581,7 @@ int qe_trim(void* p, int slot, int pos) {
     if (pos >= hn) return 1;  // nothing processed past pos (the last token is pending)
     if (q.rb_pos < 0 || pos < q.rb_pos || pos >= q.rb_pos + q.rb_rows) return 0;
     if (slot == e->cs && e->inflight) return 0;  // a step launched after it committed its rows
+    if (e->bin && std::find(e->bin_slots.begin(), e->bin_slots.end(), slot) != e->bin_slots.end()) return 0;  // (batched, as above)
     if (e->cs != slot) e->bind(slot);
     const int r = pos - q.rb_pos;  // rows of the last step that stay (their commit is still deferred)
     q.pending = q.hist[pos];
@@ -6218,6 +6691,7 @@ void qe_reset(void* p) {
         e->job = [&](int r) { e->W[r]->reset_slot(s); };
         e->run("qe_reset");
         e->sl[s] = Slot{};
+        for (Worker* w : e->W) w->ss_release(s);  // [qfn-bdec-lend] (free again: e.g. after the decode calibration)
     }
     e->convs.clear();
     e->pins.clear();
@@ -6574,7 +7048,10 @@ static void decode_calibrate(FE* e, const char* model_dir, const std::string& ex
         struct Lk {
             FE* e;
             std::vector<int>& s;
-            ~Lk() { for (int sl : s) qe_set_no_lookup(e, sl, 0); }
+            ~Lk() {
+                for (int sl : s) qe_set_no_lookup(e, sl, 0);
+                e->each([](Worker* w) { w->lk_forget_k(); }, "lookup k reset");  // [q35-lkcal]
+            }
         } lk{e, slots};
         for (int i = 0; i < (batched ? nb : 1); i++) {
             std::vector<int> q = ids;

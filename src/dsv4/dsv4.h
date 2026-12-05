@@ -337,6 +337,12 @@ void set_qrb(Engine* E, int on);
 // [dsv4-rel-sample]: sampling for prefill's first token, decode and decode_spec (exact speculative acceptance for the
 // drafts); temperature <= 0 = greedy (the default; bit-identical to before). top_k 0 = 64 (the sampler's candidates)
 void set_sampling(Engine* E, float temperature, float top_p, int top_k, float min_p, unsigned long long seed);   // R15: bf16 qr for wq_b / X1 (in-process A/B)
+// [dsv4-steer] activation steering (vectors loaded by the caller with src/steer.h): set_steer_vectors copies the folded
+// directions w [nvec][2 modes][NL][D] (qsteer::steer_pack) to every card ("" = done, else the reason it is refused);
+// set_steer sets the active sequence's selection (vec -1 = off; mode 0 add / 1 project, layers lo..hi, scale); every
+// later pass uses it. A change cancels a step graph captured ahead. The caller keys its cached sequences by it.
+std::string set_steer_vectors(Engine* E, const float* w, int nvec);
+void set_steer(Engine* E, int vec, int mode, int lo, int hi, float scale);
 void destroy(Engine* E);
 void print_memory(Engine* E);
 

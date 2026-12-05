@@ -1,4 +1,5 @@
 #include <algorithm>
+#include "../idle_probe.cuh"  // [q35-idle] QE_IDLE_PROBE_SITE (empty unless QE_IDLE_PROBE)
 #include <cfloat>
 
 #include "../common.h"
@@ -16,7 +17,7 @@ constexpr int kCand = kPerThread * kSelThreads;
 // grid m, block 1024: per-thread top-4 over a strided slice, then bitonic sort of the 4096
 // candidates in shared memory and the best kTopK written out.
 __global__ void __launch_bounds__(kSelThreads) topk_kernel(const float* __restrict__ logits, int v,
-                                                           int off, float* __restrict__ pairs) {
+                                                           int off, float* __restrict__ pairs) { QE_IDLE_PROBE_SITE;
     __shared__ float sv[kCand];
     __shared__ int si[kCand];
     const int mi = blockIdx.x, tid = threadIdx.x;
@@ -167,7 +168,7 @@ __device__ int draw(const float* prob, const int* tok, int n, float u, int skip,
 // (ext[j] = the row j + 1 input): where a row's token is used, every earlier row was accepted, so ext[j] equals the token
 // row j sampled (the serial kernels' input). The slot counters advance after the rows (sample_counters_kernel).
 __global__ void sample_rows_par_kernel(const float* gathered, int ngpu, int m, const SampleParams* pp, const int* ext,
-                                       int* tokens) {
+                                       int* tokens) { QE_IDLE_PROBE_SITE;
     if (threadIdx.x != 0) return;
     const int mi = blockIdx.x;
     const SampleParams p = *pp;
@@ -176,11 +177,11 @@ __global__ void sample_rows_par_kernel(const float* gathered, int ngpu, int m, c
     const int n = row_probs(gathered, ngpu, m, mi, p, prob, tok, ext, mi);
     tokens[mi] = draw(prob, tok, n, uniform(p, mi, 0), -1, 0.f);
 }
-__global__ void sample_counter_kernel(SampleParams* pp) {
+__global__ void sample_counter_kernel(SampleParams* pp) { QE_IDLE_PROBE_SITE;
     if (threadIdx.x == 0) pp->counter += 1;
 }
 __global__ void sample_rows_slots_par_kernel(const float* gathered, int ngpu, int m, const SampleParams* base,
-                                             const int* rowslot, const int* on, const int* ext, int* tokens) {
+                                             const int* rowslot, const int* on, const int* ext, int* tokens) { QE_IDLE_PROBE_SITE;
     if (threadIdx.x != 0) return;
     const int mi = blockIdx.x, s = rowslot[mi];
     const SampleParams p = base[s];
@@ -199,7 +200,7 @@ __global__ void sample_rows_slots_par_kernel(const float* gathered, int ngpu, in
 }
 // slot ids < 64 (a 64-bit mask, as sample_rows_slots_kernel): the only caller, Flash-Next, has at most 16 slots
 // (flash_seq.cu clamps FLASH_MAX_SEQS to 1..16; pen_par review L2)
-__global__ void sample_slots_counter_kernel(int m, SampleParams* base, const int* rowslot, const int* on) {
+__global__ void sample_slots_counter_kernel(int m, SampleParams* base, const int* rowslot, const int* on) { QE_IDLE_PROBE_SITE;
     if (threadIdx.x != 0) return;
     unsigned long long touched = 0ull;
     for (int mi = 0; mi < m; mi++)
@@ -209,7 +210,7 @@ __global__ void sample_slots_counter_kernel(int m, SampleParams* base, const int
 }
 
 __global__ void sample_rows_kernel(const float* gathered, int ngpu, int m, SampleParams* pp,
-                                   int* tokens, int chain) {
+                                   int* tokens, int chain) { QE_IDLE_PROBE_SITE;
     if (threadIdx.x != 0) return;
     const SampleParams p = *pp;
     for (int mi = 0; mi < m; mi++) {
@@ -224,7 +225,7 @@ __global__ void sample_rows_kernel(const float* gathered, int ngpu, int m, Sampl
 // rows of several sequences, row mi with base[rowslot[mi]] (on[slot] == 0: greedy, the top candidate); every
 // sampling slot's counter advances once
 __global__ void sample_rows_slots_kernel(const float* gathered, int ngpu, int m, SampleParams* base,
-                                         const int* rowslot, const int* on, int* tokens) {
+                                         const int* rowslot, const int* on, int* tokens) { QE_IDLE_PROBE_SITE;
     if (threadIdx.x != 0) return;
     unsigned long long touched = 0ull;
     for (int mi = 0; mi < m; mi++) {
@@ -306,7 +307,7 @@ __device__ void accept_sampled_dev(const float* gathered, int ngpu, int k, Sampl
 }
 
 __global__ void accept_sampled_kernel(const float* gathered, int ngpu, int k, SampleParams* pp,
-                                      SpecState s, int m, int r0) {
+                                      SpecState s, int m, int r0) { QE_IDLE_PROBE_SITE;
     if (threadIdx.x != 0) return;
     accept_sampled_dev(gathered, ngpu, k, pp, s, m, r0);
 }
@@ -485,7 +486,7 @@ __device__ void accept_sampled_rows(int k, SampleParams* pp, const SampleParams&
     if (pen_active(p)) pen_commit_dev(p.pen, s.out, a + 1, *s.pos + 1);
 }
 __global__ void __launch_bounds__(kAccThreads) accept_sampled_par_kernel(const float* gathered, int ngpu, int k,
-                                                                         SampleParams* pp, SpecState s, int m, int r0) {
+                                                                         SampleParams* pp, SpecState s, int m, int r0) { QE_IDLE_PROBE_SITE;
     __shared__ AccRows sh;
     __shared__ AccWarp aw[kAccThreads / 32];
     if (k + 1 > kAccRows) return;  // (the host wrapper takes the serial kernel then; a direct launch must not overrun sh: review L6)
@@ -509,14 +510,14 @@ __device__ void accept_greedy_dev(const SpecState& s, int k) {
 }
 
 // every sequence of a batched step in one launch: block z = sequence z (each one sequential, as alone)
-__global__ void accept_batch_kernel(const float* gathered, int ngpu, AcceptBatch b) {
+__global__ void accept_batch_kernel(const float* gathered, int ngpu, AcceptBatch b) { QE_IDLE_PROBE_SITE;
     if (threadIdx.x != 0) return;
     const int z = blockIdx.x;
     if (b.p[z]) accept_sampled_dev(gathered, ngpu, b.k[z], b.p[z], b.s[z], b.m, b.r0[z]);
     else accept_greedy_dev(b.s[z], b.k[z]);
 }
 
-__global__ void __launch_bounds__(kAccThreads) accept_batch_par_kernel(const float* gathered, int ngpu, AcceptBatch b) {
+__global__ void __launch_bounds__(kAccThreads) accept_batch_par_kernel(const float* gathered, int ngpu, AcceptBatch b) { QE_IDLE_PROBE_SITE;
     __shared__ AccRows sh;
     __shared__ AccWarp aw[kAccThreads / 32];
     const int z = blockIdx.x;
@@ -535,7 +536,7 @@ __global__ void __launch_bounds__(kAccThreads) accept_batch_par_kernel(const flo
 // has no bit in the row's mask become -inf (bits: one uint32 per 32 token ids of the whole
 // vocabulary; row j uses bits + j * stride, stride 0: one mask for every row)
 __global__ void mask_logits_kernel(float* __restrict__ logits, int v, int off,
-                                   const unsigned* __restrict__ bits, int r0, size_t stride) {
+                                   const unsigned* __restrict__ bits, int r0, size_t stride) { QE_IDLE_PROBE_SITE;
     float* row = logits + (size_t)(r0 + blockIdx.y) * v;
     bits += blockIdx.y * stride;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < v; i += gridDim.x * blockDim.x) {
@@ -544,13 +545,13 @@ __global__ void mask_logits_kernel(float* __restrict__ logits, int v, int off,
     }
 }
 
-__global__ void pen_commit_kernel(const SampleParams* p, const int* toks, const int* end_pos) {
+__global__ void pen_commit_kernel(const SampleParams* p, const int* toks, const int* end_pos) { QE_IDLE_PROBE_SITE;
     if (threadIdx.x != 0 || !pen_active(*p)) return;
     const int n = toks[0];
     pen_commit_dev(p->pen, toks + 1, n, *end_pos - n + 1);
 }
 __global__ void pen_commit_b_kernel(const SampleParams* base, const int* segs, int nseg, const int* toks, int stride,
-                                    const int* svp) {
+                                    const int* svp) { QE_IDLE_PROBE_SITE;
     const int s = threadIdx.x;
     if (s >= nseg) return;
     const int slot = segs[s];
@@ -561,11 +562,11 @@ __global__ void pen_commit_b_kernel(const SampleParams* base, const int* segs, i
 struct HostToks {
     int t[16];
 };
-__global__ void pen_commit_host_kernel(const SampleParams* p, HostToks t, int n, int pos) {
+__global__ void pen_commit_host_kernel(const SampleParams* p, HostToks t, int n, int pos) { QE_IDLE_PROBE_SITE;
     if (threadIdx.x != 0 || !pen_active(*p)) return;
     pen_commit_dev(p->pen, t.t, n, pos);
 }
-__global__ void pen_seed_kernel(PenState* q, const int* seed, int n, int vocab) {
+__global__ void pen_seed_kernel(PenState* q, const int* seed, int n, int vocab) { QE_IDLE_PROBE_SITE;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
         if (seed[i] >= 0 && seed[i] < vocab) q->cnt[seed[i]] = 1;
 }

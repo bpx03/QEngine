@@ -14,8 +14,10 @@
 #include <unistd.h>
 
 #include "dsv4.h"
+#include "../steer.h"
 
 using namespace dsv4;
+using qsteer::SteerSel;
 
 namespace {
 struct H {
@@ -40,6 +42,7 @@ struct H {
         int rid = 0;       // [dsv4-rel4-p2] the engine's parked id (its compressed K/V: VRAM pool or engine host copy)
         int live = 0;      // [dsv4-rel6-sched] a request still in service (its id): never a reuse source, never superseded
         int pfx = 0;       // [dsv4-rel6-xprefix] a shared prompt prefix: copied on use (stays), never superseded
+        SteerSel sel;      // [dsv4-steer] the steering its K/V was computed with: reused / resumed only with an equal one
     };
     std::list<Entry> arch;
     size_t arch_bytes = 0;
@@ -53,6 +56,14 @@ struct H {
     long n_saved = 0, n_loaded = 0, n_dropped = 0, n_skipped = 0;
     int nocache = 0;
     long steps = 0;            // the next start reuses nothing (one shot; cache_prompt false)
+    // [dsv4-steer] activation steering (src/steer.h; QE_STEER / QE_STEER_DIR / QE_STEER_DEFAULT read at dsv4_create):
+    // the loaded vectors, the server default, their info JSON; sel = the next start's selection (qe_set_steering_ex),
+    // hsel = the held sequence's (its K/V, its prompt-end snapshot). Every reuse (held, snapshot, archive, shared
+    // prefix, resume, probe) needs hsel / the entry's sel == sel; the engine runs with hsel (apply)
+    std::vector<qsteer::SteerSpec> sv;
+    int sdef = -1;
+    std::string sinfo = "{\"default\": null, \"vectors\": [], \"dropped\": []}";
+    SteerSel sel, hsel;
     // [dsv4-rel6-sched] DSV4_STATS=1 (benches): decode pass statistics summed over dsv4_step calls (as dsv4_run's spec
     // job reports them); off by default (the step then passes no timer struct, as before)
     bool stats = getenv("DSV4_STATS") && atoi(getenv("DSV4_STATS")) == 1;
@@ -196,7 +207,8 @@ void arch_save_active(H* h, int skip_rid = 0) {
         return;
     }
     for (auto it = h->arch.begin(); it != h->arch.end();) {   // superseded: its tokens are a prefix of this one
-        if (!it->live && !it->pfx && it->toks.size() <= seq.size() && std::equal(it->toks.begin(), it->toks.end(), seq.begin()) &&
+        // ([dsv4-steer] only an entry of the same steering: another one's K/V is not this conversation's)
+        if (!it->live && !it->pfx && it->sel == h->hsel && it->toks.size() <= seq.size() && std::equal(it->toks.begin(), it->toks.end(), seq.begin()) &&
             (it->next < 0 || it->toks.size() == seq.size() || seq[it->toks.size()] == it->next)) {
             h->arch_bytes -= it->blob.size();
             if (it->rid) seq_res_free(h->e, it->rid);
@@ -219,6 +231,7 @@ void arch_save_active(H* h, int skip_rid = 0) {
     }
     e.toks.swap(seq);
     e.next = h->next;
+    e.sel = h->hsel;    // [dsv4-steer]
     e.live = h->live;   // [dsv4-rel6-sched]
     h->live = 0;
     e.snap = h->snap;
@@ -242,6 +255,8 @@ void arch_prune(H* h) {
             ++it;
         }
 }
+// [dsv4-steer] the engine's passes run with this selection (no-op when unchanged)
+void apply(H* h, const SteerSel& s) { set_steer(h->e, s.vec, s.mode, s.lo, s.hi, s.scale); }
 }  // namespace
 
 extern "C" {
@@ -289,7 +304,27 @@ void* dsv4_create(const char* args) {
             if (a == "--tier-reset" && (is >> v)) h->tier_reset = atoi(v.c_str());
             else if (a == "--archive-gib" && (is >> v)) h->arch_cap_gib = std::max(0.0, atof(v.c_str()));
     }
+    try {   // [dsv4-steer] vectors first (a refused QE_STEER / QE_STEER_DEFAULT fails before the long load)
+        h->sv = qsteer::steer_load_env(D, NL, h->o.gguf_model, &h->sdef);
+        h->sinfo = qsteer::steer_info_json(h->sv, h->sdef);
+        for (auto& v : h->sv) fprintf(stderr, "[dsv4] %s\n", v.log_line().c_str());
+        if (qsteer::steer_select(h->sv, h->sdef, -2, 1.f, -1, -1, -1, &h->sel) != 0) h->sel = SteerSel();
+    } catch (const std::exception& ex) {
+        fprintf(stderr, "dsv4_create: %s\n", ex.what());
+        delete h;
+        return nullptr;
+    }
     h->e = create(h->o);
+    if (h->e && !h->sv.empty()) {
+        const std::vector<float> w = qsteer::steer_pack(h->sv);
+        const std::string why = set_steer_vectors(h->e, w.data(), (int)h->sv.size());
+        if (!why.empty()) {
+            fprintf(stderr, "dsv4_create: steering: %s\n", why.c_str());
+            destroy(h->e);
+            delete h;
+            return nullptr;
+        }
+    }
     if (h->e) h->o.maxctx = engine_max_ctx(h->e);   // [dsv4-rel8-ctxcap] a load that could not map it all capped it
     if (h->e) set_lz_seed(h->e, h->tier_reset != 0);   // [dsv4-rel8-giveback] review rel8 M1
     if (h->e) seq_res_floor(h->e, arch_floor_gib());   // review rel4 M1: evictions keep host copies above the archive's floor
@@ -333,7 +368,7 @@ static int start_impl(H* h, const int* ids, int n, int* reuse_out, bool part) {
     const int follow = part && !noxcall ? h->pf_follow : 0;
     h->pf_follow = 0;
     if (n < 1 || n + 16 > h->o.maxctx) return -1;   // (before anything moves: the held sequence stays)
-    if (part && h->next < 0 && (int)h->toks.size() == n && std::equal(h->toks.begin(), h->toks.end(), ids)) {
+    if (part && h->next < 0 && h->hsel == h->sel && (int)h->toks.size() == n && std::equal(h->toks.begin(), h->toks.end(), ids)) {
         if (reuse_out) *reuse_out = n;   // [dsv4-rel6-sched] this part is held already
         h->nocache = 0;   // (review rel6 L2)
         return 0;
@@ -349,9 +384,9 @@ static int start_impl(H* h, const int* ids, int n, int* reuse_out, bool part) {
     bool shared_seen = false;
     if (hint >= 1024 && hint < n && h->arch_cap_gib > 0 && !h->nocache) {
         // (review rel6x M1: requests in service count too: only their tokens are compared)
-        shared_seen = lcp(h->toks) >= hint;
+        shared_seen = h->hsel == h->sel && lcp(h->toks) >= hint;   // [dsv4-steer] same steering only
         for (auto& e : h->arch)
-            if (!shared_seen && !e.pfx && lcp(e.toks) >= hint) shared_seen = true;
+            if (!shared_seen && !e.pfx && e.sel == h->sel && lcp(e.toks) >= hint) shared_seen = true;
         // review rel6x M2 / L6: split only when an entry of about this size can be kept (after LRU evictions of idle
         // conversations): ~3.3 KB per token of compressed K/V + index keys and ~24 MB of window rings
         const double av = meminfo_gib("MemAvailable");
@@ -370,13 +405,14 @@ static int start_impl(H* h, const int* ids, int n, int* reuse_out, bool part) {
         int mode = 0;
         // [dsv4-rel6-sched] review rel6 H1: a conversation of a request still in service is never reused by another
         // prompt (it would be rewound or extended under that request): it goes to the archive, the prompt starts fresh
-        const int ka = h->live ? 0 : reusable(h->toks, h->next, h->snap, !h->snap.empty() && snap_pos(h->e) == (int)h->snap.size(), ids,
+        // [dsv4-steer] the held one (and its snapshot) only with the same steering
+        const int ka = h->live || h->hsel != h->sel ? 0 : reusable(h->toks, h->next, h->snap, !h->snap.empty() && snap_pos(h->e) == (int)h->snap.size(), ids,
                                 n, &mode);
         arch_prune(h);   // review rel4 M2: K/V dropped under memory pressure
         auto best = h->arch.end();
         int kb = ka;
         for (auto it = h->arch.begin(); it != h->arch.end(); ++it) {
-            if (it->live) continue;
+            if (it->live || it->sel != h->sel) continue;   // [dsv4-steer]
             int m2 = 0;
             const int k2 = reusable(it->toks, it->next, it->snap, it->snap_ok, ids, n, &m2);
             if (k2 > kb) kb = k2, best = it;
@@ -386,9 +422,11 @@ static int start_impl(H* h, const int* ids, int n, int* reuse_out, bool part) {
             keep.splice(keep.end(), h->arch, best);
             arch_save_active(h);
             H::Entry& pe = keep.front();
+            apply(h, pe.sel);   // [dsv4-steer] (= sel)
             const int lr = seq_load(h->e, pe.blob);
             if (lr == (int)pe.toks.size()) {
                 h->toks = pe.toks;
+                h->hsel = pe.sel;
                 h->next = -1;
                 h->snap.clear();
                 h->live = 0;
@@ -417,10 +455,12 @@ static int start_impl(H* h, const int* ids, int n, int* reuse_out, bool part) {
             h->arch_bytes -= e.blob.size();
             h->arch.erase(best);
             arch_save_active(h, e.rid);
+            apply(h, e.sel);   // [dsv4-steer] (= sel)
             // [dsv4-rel4-p2] (seq_unpark drops the id when it fails)
             const int lr = e.rid ? seq_unpark(h->e, e.blob, e.rid) : seq_load(h->e, e.blob);
             if (lr == (int)e.toks.size()) {
                 h->toks.swap(e.toks);
+                h->hsel = e.sel;
                 h->next = e.next;
                 h->snap.swap(e.snap);
                 if (!e.snap_ok) h->snap.clear();
@@ -446,13 +486,17 @@ static int start_impl(H* h, const int* ids, int n, int* reuse_out, bool part) {
             arch_save_active(h);   // another conversation: the held one is kept before the reset below
         }
     }
-    if (h->live) {   // review rel6 H1: a request in service whose save was skipped: never reused by this prompt
+    if (h->live || (h->hsel != h->sel && (!h->toks.empty() || !h->snap.empty()))) {   // review rel6 H1: a request in
+        // service whose save was skipped: never reused by this prompt; [dsv4-steer] a held one of another steering (its
+        // save skipped or the archive off) neither, nor its prompt-end snapshot (kept after a failed trim; review H1)
         reset(h->e);
         h->toks.clear();
         h->next = -1;
         h->snap.clear();
         h->live = 0;
     }
+    h->hsel = h->sel;   // [dsv4-steer] what the engine holds from here on is computed with this request's steering
+    apply(h, h->sel);
     int k = dsv4_common_prefix(h, ids, n);
     if (h->next >= 0 && k == (int)h->toks.size() && k < n) {
         // the held sequence ends with an emitted token not fed yet: it must equal the prompt's next token
@@ -502,6 +546,7 @@ static int start_impl(H* h, const int* ids, int n, int* reuse_out, bool part) {
             if (need <= room() && seq_save(h->e, pe.blob) > 0) {
                 pe.toks = h->toks;
                 pe.pfx = 1;
+                pe.sel = h->sel;   // [dsv4-steer]
                 h->arch_bytes += pe.blob.size();
                 h->arch.push_back(std::move(pe));
                 h->n_pfx_made++;
@@ -592,18 +637,20 @@ int dsv4_resume(void* p, const int* ids, int n) {
         return nx >= 0 && (int)t.size() + 1 == n && ids[n - 1] == nx && std::equal(t.begin(), t.end(), ids);
     };
     if (n < 1) return 0;
-    if (same(h->toks, h->next)) return 1;
+    if (h->hsel == h->sel && same(h->toks, h->next)) return 1;   // [dsv4-steer] the same steering only
     if (h->arch_cap_gib <= 0) return 0;
     arch_prune(h);
     for (auto it = h->arch.begin(); it != h->arch.end(); ++it) {
-        if (!same(it->toks, it->next)) continue;
+        if (it->sel != h->sel || !same(it->toks, it->next)) continue;
         H::Entry e = std::move(*it);
         h->arch_bytes -= e.blob.size();
         h->arch.erase(it);
         arch_save_active(h, e.rid);
+        apply(h, e.sel);   // [dsv4-steer]
         const int lr = e.rid ? seq_unpark(h->e, e.blob, e.rid) : seq_load(h->e, e.blob);
         if (lr == (int)e.toks.size()) {
             h->toks.swap(e.toks);
+            h->hsel = e.sel;
             h->next = e.next;
             h->snap.swap(e.snap);
             if (!e.snap_ok) h->snap.clear();
@@ -664,6 +711,7 @@ int dsv4_step(void* p, int* out, int cap) {
     if (cap <= 0) return 0;   // (review dec3 L2: nothing fed, toks stays in step with the engine)
     if (++h->steps % 32 == 0) arch_pressure(h);   // review rel1 M2: also during a long reply (before the expert guard)
     if (h->next < 0 || (int)h->toks.size() + 16 > h->o.maxctx) return 0;
+    apply(h, h->hsel);   // [dsv4-steer] the held sequence's steering (a probe may have changed sel)
     std::vector<int> got;
     try {   // [kb-dsv4-ctxgrow] -2: the context K/V cannot grow (thrown before the pass moved anything: the hold stays)
         if (h->stats) {
@@ -694,6 +742,7 @@ int dsv4_step_logits(void* p, float* out) {
     h->wait();
     if (++h->steps % 32 == 0) arch_pressure(h);
     if (h->next < 0 || (int)h->toks.size() + 16 > h->o.maxctx) return 0;
+    apply(h, h->hsel);   // [dsv4-steer]
     try {
         decode_logits_plain(h->e, h->next, out);
     } catch (const CtxNoRoom& ex) {   // [kb-dsv4-ctxgrow] as dsv4_step: -2, nothing fed
@@ -806,10 +855,10 @@ int dsv4_reusable(void* p, const int* ids, int n) {
     H* h = (H*)p;
     h->wait();
     if (n < 1) return 0;
-    int m = 0, k = h->live ? 0 : reusable(h->toks, h->next, h->snap, !h->snap.empty() && snap_pos(h->e) == (int)h->snap.size(), ids, n, &m);
-    if (h->arch_cap_gib > 0)
+    int m = 0, k = h->live || h->hsel != h->sel ? 0 : reusable(h->toks, h->next, h->snap, !h->snap.empty() && snap_pos(h->e) == (int)h->snap.size(), ids, n, &m);
+    if (h->arch_cap_gib > 0)   // [dsv4-steer] entries of the next start's steering only
         for (auto& e : h->arch)
-            if (!e.live && (!e.rid || seq_res_alive(h->e, e.rid))) k = std::max(k, reusable(e.toks, e.next, e.snap, e.snap_ok, ids, n, &m));
+            if (!e.live && e.sel == h->sel && (!e.rid || seq_res_alive(h->e, e.rid))) k = std::max(k, reusable(e.toks, e.next, e.snap, e.snap_ok, ids, n, &m));
     return k;
 }
 // [dsv4-rel6-xprefix] the next dsv4_start / dsv4_prefill_part: its first `n` tokens are a part other prompts may share
@@ -819,6 +868,15 @@ void dsv4_prefix_info(void* p, long* made, long* used) {
     if (made) *made = ((H*)p)->n_pfx_made;
     if (used) *used = ((H*)p)->n_pfx_used;
 }
+// [dsv4-steer] activation steering, the server's tier-10 calls (server/steering.py SteeringMixin): the next start's
+// vector (index in qe_steer_info, -1 off, -2 the server default with its defaults), scale, mode (-1 default / 0 add /
+// 1 project), layers lo..hi (-1 -1: the mode's default). 0 = set, -1 = refused (unchanged)
+int qe_set_steering_ex(void* p, int vec, float scale, int mode, int lo, int hi) {
+    H* h = (H*)p;
+    return qsteer::steer_select(h->sv, h->sdef, vec, scale, mode, lo, hi, &h->sel);
+}
+int qe_set_steering(void* p, int vec, float scale) { return qe_set_steering_ex(p, vec, scale, -1, -1, -1); }
+const char* qe_steer_info(void* p) { return ((H*)p)->sinfo.c_str(); }
 // [dsv4-rel6-sched] DSV4_STATS=1: out7 = passes, tokens, pass ms, CPU lane ms, route wait ms, host GB read, lane GB
 // (sums since the start); 0 = statistics off
 int dsv4_stats(void* p, double* out7) {

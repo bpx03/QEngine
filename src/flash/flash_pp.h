@@ -365,4 +365,11 @@ std::vector<std::vector<int>> pptp_groups(const std::vector<int>& devs, std::str
 int pp_microbatch(const std::vector<Worker*>& S, const std::vector<int>& b, long long np, double* wall_ms = nullptr, long long ctx0 = 0,
                   double ux = 1.0, int lo = 0);  // lo: the smallest rows considered (0: FLASH_PP_MB_MIN, 2048)
 
+// [q4cp] context-parallel prefill on two one-card workers (cp_link'ed): positions [t0, t1) of toks (the state before t0
+// is on both workers), batches alternate between the workers, the last one on A (whose state is complete afterwards);
+// mtp: MTP K / V (+ the draft of the prompt's last row when last_end); ngram(t0, m, out): the PLE rows. even: an even
+// number of equal batches. Returns the last row's next token / draft (-1 when not last_end) and the batch count.
+struct CpOut { int next = -1, draft = -1, batches = 0; std::vector<double> done_ms; std::vector<int> cuts; };
+CpOut cp_prefill(Worker* A, Worker* B, const int* toks, int ntoks, int t0, int t1, bool mtp, bool last_end,
+                 const std::function<void(int, int, bf16*)>& ngram, long long ctx_end);
 }  // namespace flash

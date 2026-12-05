@@ -4,7 +4,7 @@ app.py: the engine calls (qe_capi.h tier 10) as a mixin, and the request field "
 Vectors are loaded by the engine at start (QE_STEER=<file.gguf>[:scale], QE_STEER_DIR=<dir>,
 QE_STEER_DEFAULT=<name>). A request picks one with
     "steering": false | "<name>" | {"vector": name, "scale": s, "mode": "add"|"project", "layers": [lo, hi]}
-(absent or true: the server default). GET /v1/steering lists the loaded vectors and their defaults.
+(absent or true: the server default; "ablate": true / false is an alias of true / false). GET /v1/steering lists the loaded vectors and their defaults.
 """
 import ctypes
 import json
@@ -85,6 +85,11 @@ def resolve_steering(info, body):
     "layers": [lo, hi]}: that vector; the scale multiplies the mode's sidecar scale, mode and layers default to the
     sidecar's (the layers to the chosen mode's default range) and the layers must lie in the vector's file. info: the
     engine's steer_info(). Raises ValueError (HTTP 400) for an unknown name or a bad value."""
+    if "steering" not in body and isinstance(body.get("ablate"), bool) and info.get("vectors"):
+        # "ablate": true / false (the per-request switch of directional-ablation servers): an alias of "steering":
+        # true / false (the server default vector / off); "steering" wins when both are given; a server without
+        # vectors ignores it (review M2: no new HTTP 400 there)
+        body = dict(body, steering=body["ablate"])
     if "steering" not in body:
         return DEFAULT
     if body["steering"] is True:

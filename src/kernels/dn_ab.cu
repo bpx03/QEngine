@@ -4,6 +4,7 @@
 // here a block of 8 warps owns 16 tokens and all 32 rows, the warps split K, and the partial
 // sums are reduced in shared memory in a fixed warp order (one ab slice, no split-K buffer).
 #include "gemv.cuh"
+#include "../idle_probe.cuh"  // [q35-idle] QE_IDLE_PROBE_SITE (empty unless QE_IDLE_PROBE)
 #include "ops.cuh"
 
 namespace {
@@ -20,7 +21,7 @@ constexpr int kAbWarps = 8, kAbRT = 2, kAbNT = 2;  // 32 rows, 16 tokens per blo
 
 __global__ void __launch_bounds__(kAbWarps * 32) dn_ab_kernel(const uint4* __restrict__ w, int K,
                                                               const bf16* __restrict__ x, int ldx, int m,
-                                                              float* __restrict__ out, int ldo) {
+                                                              float* __restrict__ out, int ldo) { QE_IDLE_PROBE_SITE;
     __shared__ float red[kAbWarps][kAbRT * 16][kAbNT * 8 + 1];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const int tok0 = blockIdx.x * kAbNT * 8;

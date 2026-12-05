@@ -29,17 +29,22 @@ class VisionEncoder:
         cfg = json.load(open(os.path.join(model_dir, "config.json")))
         v = cfg["vision_config"]
         self.cfg = cfg
+        mt = cfg.get("model_type", "")
+        # [q35-vision] Qwen4-35B-A3B (qwen4_moe): the same tower shape as Flash-Next's (27 x 1152, out 2048); the Flash-Next
+        # precision defaults (fp32 residual, fp16 GEMMs) apply, checked against an HF fp32 forward
+        flashlike = mt.startswith("qwen4_exp") or mt.startswith("qwen4_moe")
+        self.q35 = mt.startswith("qwen4_moe")
         # fp32 residual stream (GEMMs stay bf16): Qwen3.8-Flash-Next's tower is more sensitive to the bf16 residual
         # than the 27B one (vs HF fp32, test_screen.png: cos min 0.81 -> 0.88, mean 0.9981 -> 0.9992; 27B: already
         # 0.992 / 0.9997 in bf16, unchanged). Default: on for Flash-Next only (QE_VISION_RES32=0/1 overrides).
         if res32 is None:
-            res32 = bool(env_int("QE_VISION_RES32", int(cfg.get("model_type", "").startswith("qwen4_exp"))))
+            res32 = bool(env_int("QE_VISION_RES32", int(flashlike)))
         self.res32 = res32
         # GEMM dtype: fp16 for Flash-Next (vs HF fp32 on test_screen.png: cos min 0.998 / mean 0.99998 / rel err 0.008,
         # bf16 0.88 / 0.9992 / 0.050 at the same speed; the largest GEMM output, MLP fc2, stays ~10.6K < 65504 on
         # screenshots, photos, flat / noise images up to 4 MPix; a non-finite output falls back to bf16), bf16 for
         # the 27B (unchanged). QE_VISION_DTYPE=bf16|fp16 overrides.
-        dt_def = "fp16" if cfg.get("model_type", "").startswith("qwen4_exp") else "bf16"
+        dt_def = "fp16" if flashlike else "bf16"
         dt = env_str("QE_VISION_DTYPE", dt_def).strip().lower()
         if dt not in ("fp16", "bf16"):
             print(f"[env] warning: QE_VISION_DTYPE={dt!r} is not fp16 or bf16, using the default", flush=True)
@@ -51,7 +56,9 @@ class VisionEncoder:
         self.side = int(v["num_position_embeddings"] ** 0.5)
         self.image_token = cfg["image_token_id"]
         self.vstart, self.vend = cfg["vision_start_token_id"], cfg["vision_end_token_id"]
-        pp = json.load(open(os.path.join(model_dir, "processor_config.json")))["image_processor"]
+        pp = json.load(open(os.path.join(model_dir, "processor_config.json"))).get("image_processor")
+        if pp is None:  # [q35-vision] Qwen4: the image processor settings live in preprocessor_config.json
+            pp = json.load(open(os.path.join(model_dir, "preprocessor_config.json")))
         self.mean = np.array(pp["image_mean"], np.float32)
         self.std = np.array(pp["image_std"], np.float32)
         self.min_pixels = pp["size"]["shortest_edge"]
@@ -66,7 +73,14 @@ class VisionEncoder:
         # block (one block ahead, on a side stream) during each encode: less resident VRAM next to the Flash-Next
         # expert cache, ~30 MB copied per block
         self.stream = self.dev.type == "cuda" and bool(
-            env_int("QE_VISION_STREAM", int(cfg.get("model_type", "").startswith("qwen4_exp"))))
+            env_int("QE_VISION_STREAM", int(flashlike)))
+        # [q35-vision] QE_VISION_ONDEMAND=1 (Qwen4 default): no resident VRAM at all. Every weight (the blocks and the
+        # small rest: patch embedding, position table, merger) stays in pinned host memory; an encode allocates its
+        # device buffers, streams the weights in and gives everything back to the driver afterwards (torch's cached
+        # pool emptied). Before an encode the server may make room on the card (self.reserve(bytes), the engine's
+        # VRAM lending); a text-only request never touches the encoder.
+        self.ondemand = self.stream and bool(env_int("QE_VISION_ONDEMAND", int(self.q35)))
+        self.reserve = None  # callable(bytes): the server's VRAM lending hook (ondemand)
         self.hw = None
         ip = os.path.join(model_dir, "model.safetensors.index.json")
         if os.path.exists(ip):
@@ -81,15 +95,19 @@ class VisionEncoder:
                 for k in names:
                     if idx[k] == f:
                         kk = k[len("model.visual."):]
-                        host = self.stream and kk.startswith("blocks.")
+                        host = self.stream and (kk.startswith("blocks.") or self.ondemand)
                         w[kk] = st.get_tensor(k).to("cpu" if host else self.dev, self.dt)
         if self.stream:  # blocks: pinned host copies (moved off the GPU before anything else is allocated)
             self.hw = [{k: w.pop(k).pin_memory() for k in [k for k in w if k.startswith(f"blocks.{i}.")]}
                        for i in range(self.depth)]
             self.copy_stream = torch.cuda.Stream(self.dev)
-            # two fixed device buffers (block i in buffer i % 2): no allocator churn across streams
-            self.wbuf = [{k: torch.empty_like(t, device=self.dev) for k, t in self.hw[0].items()} for _ in range(2)]
             self.wfree = [None, None]  # event: the compute stream is done with the buffer
+            if self.ondemand:  # the rest pinned too; device buffers per encode (_dev_alloc)
+                w = {k: t.pin_memory() for k, t in w.items()}
+                self.wbuf = None
+            else:  # two fixed device buffers (block i in buffer i % 2): no allocator churn across streams
+                self.wbuf = [{k: torch.empty_like(t, device=self.dev) for k, t in self.hw[0].items()} for _ in range(2)]
+        self.whost = w if self.ondemand else None
         self.w = w
         self.pe_w = w["patch_embed.proj.weight"].reshape(self.dim, -1)
         self.cache = {}  # image digest -> (embeddings on CPU, (t, h, w))
@@ -101,10 +119,39 @@ class VisionEncoder:
         self.cache_bytes, self.cache_limit = 0, env_int("QE_VISION_CACHE_MB", 2048) << 20
         # largest image once: PyTorch's pool then already holds the encoder's peak memory, so a
         # KV cache planned afterwards (engine start) leaves room for it
-        side = int(math.sqrt(self.max_pixels))
-        self.encode(*self.preprocess(Image.new("RGB", (side, side))))
-        if self.dev.type == "cuda":
-            torch.cuda.synchronize(self.dev)
+        if not self.ondemand:
+            side = int(math.sqrt(self.max_pixels))
+            self.encode(*self.preprocess(Image.new("RGB", (side, side))))
+            if self.dev.type == "cuda":
+                torch.cuda.synchronize(self.dev)
+
+    # ------------------------------------------------------------------ on-demand device memory ([q35-vision])
+    def need_bytes(self, n):
+        """device bytes an encode of n patches takes (ondemand): the small weights + two block buffers + the peak of the
+        activations (measured; a margin on top)"""
+        wb = sum(t.numel() for t in self.whost.values()) * 2 + 2 * sum(t.numel() for t in self.hw[0].values()) * 2
+        return int(wb + n * self.act_bytes_per_patch + (128 << 20))
+
+    # activations: measured peaks (fp16, fp32 residual, Qwen4 tower) 292 / 371 / 512 MiB at 3.9K / 7.8K / 15.6K patches =
+    # ~220 MiB + 19.6 KB per patch (weights included): 26 KB per patch + 128 MiB over the weights bounds them
+    act_bytes_per_patch = 26 * 1024
+
+    def _dev_alloc(self):
+        self.w = {k: t.to(self.dev, non_blocking=True) for k, t in self.whost.items()}
+        self.wbuf = [{k: torch.empty_like(t, device=self.dev) for k, t in self.hw[0].items()} for _ in range(2)]
+        self.wfree = [None, None]
+        self.pe_w = self.w["patch_embed.proj.weight"].reshape(self.dim, -1)
+
+    def _dev_free(self):
+        torch.cuda.current_stream(self.dev).synchronize()
+        self.copy_stream.synchronize()
+        self.w, self.wbuf, self.wfree = self.whost, None, [None, None]
+        self.pe_w = self.w["patch_embed.proj.weight"].reshape(self.dim, -1)
+        try:  # cuBLAS keeps a workspace per stream in torch's pool: released too
+            torch._C._cuda_clearCublasWorkspaces()
+        except Exception:
+            pass
+        torch.cuda.empty_cache()  # the pool back to the driver: the engine takes the memory back (its VRAM regrow)
 
     # ------------------------------------------------------------------ preprocessing
     def smart_resize(self, h, w):
@@ -156,8 +203,19 @@ class VisionEncoder:
             e += tab[ind[:, j]].float() * wgt[:, j, None]
         return e.to(self.dt), row, col
 
-    @torch.no_grad()
     def encode(self, patches, grid):
+        if not self.ondemand:
+            return self._encode(patches, grid)
+        if self.reserve is not None:
+            self.reserve(self.need_bytes(patches.shape[0]))
+        self._dev_alloc()
+        try:
+            return self._encode(patches, grid).cpu()
+        finally:
+            self._dev_free()
+
+    @torch.no_grad()
+    def _encode(self, patches, grid):
         _, gh, gw = grid
         w = self.w
         x = torch.from_numpy(patches).to(self.dev, self.dt)
@@ -243,6 +301,20 @@ class VisionEncoder:
             fin = torch.isfinite(e).all() if self.dt == torch.float16 else None
         if fin is not None and not bool(fin):  # fp16 overflow: this image again in bf16
             print("vision: non-finite fp16 encoder output, image re-encoded in bf16", flush=True)
+            if self.ondemand:  # [q35-vision] bf16 pinned copies for this encode only
+                dt, wh0, hw0 = self.dt, self.whost, self.hw
+                try:
+                    with self.gate():
+                        self.dt = torch.bfloat16
+                        self.whost = {k: v.to(torch.bfloat16).pin_memory() for k, v in wh0.items()}
+                        self.hw = [{k: v.to(torch.bfloat16).pin_memory() for k, v in d.items()} for d in hw0]
+                        e = self.encode(patches, grid)
+                finally:
+                    self.dt, self.whost, self.hw = dt, wh0, hw0
+                    self.w = wh0
+                    self.pe_w = wh0["patch_embed.proj.weight"].reshape(self.dim, -1)
+                fin = None
+        if fin is not None and not bool(fin):
             dt, w0, hw0 = self.dt, self.w, self.hw
             wb0 = getattr(self, "wbuf", None)
             try:

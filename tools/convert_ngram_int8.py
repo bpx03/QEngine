@@ -21,7 +21,6 @@ ap.add_argument("--out", default=None)
 ap.add_argument("--workers", type=int, default=16)
 ap.add_argument("--verify", type=int, default=0)
 a = ap.parse_args()
-ROWS, DIM, RB = 2500012, 160, 162
 PRE = "model.language_model.layers.1.ple.ple_embedding."
 
 
@@ -31,25 +30,34 @@ def header(path):
         return json.loads(f.read(n)), 8 + n
 
 
-def find_source(model):
+def find_shards(model):
+    """shard i -> (file, data base, tensor entry): one file (Flash-Next) or several (Qwen4-35B-A3B)"""
+    got = {}
     for name in sorted(os.listdir(model)):
         if not name.endswith(".safetensors"):
             continue
         p = os.path.join(model, name)
-        h, _ = header(p)
-        if PRE + "ngram_embedding.shard_0.weight" in h:
-            return p
-    raise SystemExit("no n-gram shard in " + model)
+        h, base = header(p)
+        for i in range(128):
+            k = PRE + f"ngram_embedding.shard_{i}.weight"
+            if k in h:
+                got[i] = (p, base, h[k])
+    if len(got) != 128:
+        raise SystemExit(f"{len(got)} of 128 n-gram shards in {model}")
+    return got
 
 
-SRC = find_source(a.model)
+SHARDS = find_shards(a.model)
+SRC = SHARDS[0][0]
 OUT = a.out or os.path.join(a.model, "ngram_int8.safetensors")
-SH, SBASE = header(SRC)
+# rows / dims from the source (Flash-Next 2,500,012 x 160, Qwen4-35B-A3B 1,250,028 x 128); a row: DIM int8 + fp16 scale
+ROWS, DIM = SHARDS[0][2]["shape"]
+RB = DIM + 2
 
 
 def out_layout():
     hdr = {"__metadata__": {"format": "pt", "source": os.path.basename(os.path.realpath(SRC)),
-                            "layout": "per row: 160 x int8 then fp16 scale (x = q * scale)"}}
+                            "layout": f"per row: {DIM} x int8 then fp16 scale (x = q * scale)"}}
     off = 0
     for i in range(128):
         hdr[PRE + f"ngram_q8.shard_{i}"] = {"dtype": "U8", "shape": [ROWS, RB], "data_offsets": [off, off + ROWS * RB]}
@@ -74,9 +82,9 @@ def quant(x):  # x float32 [n][160] -> uint8 [n][162]
 
 
 def shard(i):
-    t = SH[PRE + f"ngram_embedding.shard_{i}.weight"]
+    f, base, t = SHARDS[i]
     assert t["dtype"] == "BF16" and t["shape"] == [ROWS, DIM]
-    src = np.memmap(SRC, dtype=np.uint16, mode="r", offset=SBASE + t["data_offsets"][0], shape=(ROWS, DIM))
+    src = np.memmap(f, dtype=np.uint16, mode="r", offset=base + t["data_offsets"][0], shape=(ROWS, DIM))
     dst = np.memmap(OUT, dtype=np.uint8, mode="r+", offset=OBASE + i * ROWS * RB, shape=(ROWS, RB))
     C = 250000
     for r0 in range(0, ROWS, C):
@@ -88,8 +96,8 @@ def shard(i):
 
 
 def verify(i, n=a.verify):
-    t = SH[PRE + f"ngram_embedding.shard_{i}.weight"]
-    src = np.memmap(SRC, dtype=np.uint16, mode="r", offset=SBASE + t["data_offsets"][0], shape=(ROWS, DIM))
+    f, base, t = SHARDS[i]
+    src = np.memmap(f, dtype=np.uint16, mode="r", offset=base + t["data_offsets"][0], shape=(ROWS, DIM))
     dst = np.memmap(OUT, dtype=np.uint8, mode="r", offset=OBASE + i * ROWS * RB, shape=(ROWS, RB))
     idx = np.sort(np.random.default_rng(i).choice(ROWS, n, replace=False))
     x = (np.asarray(src[idx]).astype(np.uint32) << 16).view(np.float32)

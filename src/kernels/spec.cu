@@ -1,4 +1,5 @@
 #include <cstdio>
+#include "../idle_probe.cuh"  // [q35-idle] QE_IDLE_PROBE_SITE (empty unless QE_IDLE_PROBE)
 #include "spec.cuh"
 #include "ops.cuh"
 // bounds checks of the lookup kernels (build with -DQE_LKB_ASSERT: printf + trap; off by default)
@@ -37,7 +38,7 @@ __device__ const bf16* g_img_table_spec = nullptr;  // see set_image_table
 __global__ void __launch_bounds__(kPrepThreads) mtp_prep_kernel(
     const bf16* __restrict__ table, const int* __restrict__ tok, const bf16* __restrict__ h,
     const int* __restrict__ hrow, const bf16* __restrict__ we, const bf16* __restrict__ wh,
-    float eps, int hidden, bf16* __restrict__ out) {
+    float eps, int hidden, bf16* __restrict__ out) { QE_IDLE_PROBE_SITE;
     const int mi = blockIdx.x, half = blockIdx.y;
     const int tk = half == 0 ? tok[mi] : 0;
     const bf16* src = half == 0 ? (tk >= kImgToken ? g_img_table_spec + (size_t)(tk - kImgToken) * hidden
@@ -91,7 +92,7 @@ __global__ void __launch_bounds__(kPrepThreads) mtp_prep_kernel(
     }
 }
 
-__global__ void accept_kernel(SpecState s, int k) {
+__global__ void accept_kernel(SpecState s, int k) { QE_IDLE_PROBE_SITE;
     const int n = *s.pos;
     int a = 0;
     while (a < k && s.tokens[a + 1] == s.out[a] && s.out[a] != s.eos0 && s.out[a] != s.eos1) a++;
@@ -103,7 +104,7 @@ __global__ void accept_kernel(SpecState s, int k) {
     *s.hrow = 0;
 }
 
-__global__ void select_kernel(SpecState s) {
+__global__ void select_kernel(SpecState s) { QE_IDLE_PROBE_SITE;
     const int a = *s.acc;
     s.drafts[0] = s.mtp_out[a];
     s.mtp_tok[0] = s.mtp_out[a];
@@ -111,21 +112,21 @@ __global__ void select_kernel(SpecState s) {
     *s.mtp_pos = *s.pos + a + 1;
 }
 
-__global__ void append_kernel(SpecState s, int r) {
+__global__ void append_kernel(SpecState s, int r) { QE_IDLE_PROBE_SITE;
     s.drafts[r] = s.mtp_out[0];
     s.mtp_tok[0] = s.mtp_out[0];
     *s.hrow = 0;
     *s.mtp_pos += 1;
 }
 
-__global__ void finish_kernel(SpecState s, int k) {
+__global__ void finish_kernel(SpecState s, int k) { QE_IDLE_PROBE_SITE;
     const int a = *s.acc;
     s.tokens[0] = s.out[a];
     for (int j = 0; j < k; j++) s.tokens[1 + j] = s.drafts[j];
     *s.pos += a + 1;
 }
 
-__global__ void select_batch_kernel(SpecBatch b) {
+__global__ void select_batch_kernel(SpecBatch b) { QE_IDLE_PROBE_SITE;
     const int z = threadIdx.x;
     if (z >= b.n) return;
     const SpecState& s = b.s[z];
@@ -136,7 +137,7 @@ __global__ void select_batch_kernel(SpecBatch b) {
     *s.mtp_pos = *s.pos + a + 1;
 }
 
-__global__ void finish_batch_kernel(SpecBatch b, int k) {
+__global__ void finish_batch_kernel(SpecBatch b, int k) { QE_IDLE_PROBE_SITE;
     const int z = threadIdx.x;
     if (z >= b.n) return;
     const SpecState& s = b.s[z];
@@ -146,7 +147,7 @@ __global__ void finish_batch_kernel(SpecBatch b, int k) {
     *s.pos += a + 1;
 }
 
-__global__ void prefill_select_kernel(SpecState s, int m, int n) {
+__global__ void prefill_select_kernel(SpecState s, int m, int n) { QE_IDLE_PROBE_SITE;
     s.drafts[0] = s.mtp_out[m - 1];
     s.mtp_tok[0] = s.mtp_out[m - 1];
     s.tokens[0] = s.out[m - 1];
@@ -154,9 +155,9 @@ __global__ void prefill_select_kernel(SpecState s, int m, int n) {
     *s.mtp_pos = n;
 }
 
-__global__ void copy_last_kernel(SpecState s, int m) { s.mtp_tok[m - 1] = s.out[m - 1]; }
+__global__ void copy_last_kernel(SpecState s, int m) { QE_IDLE_PROBE_SITE; s.mtp_tok[m - 1] = s.out[m - 1]; }
 
-__global__ void finish_prefill_kernel(SpecState s, int k) {
+__global__ void finish_prefill_kernel(SpecState s, int k) { QE_IDLE_PROBE_SITE;
     for (int j = 0; j < k; j++) s.tokens[1 + j] = s.drafts[j];
 }
 
@@ -177,7 +178,7 @@ void spec_accept(const SpecState& s, int k, cudaStream_t st) { accept_kernel<<<1
 // a (< 3) the leaf at position a (row 5 + a, the selector's runner-up) is accepted when it is the target's token out[a];
 // its row's output out[5 + a] then follows as the bonus (moved to out[a + 1]; sib_fix moves the row's buffers).
 // sib[1] = the hit leaf or -1. Not a tree step: as accept_kernel.
-__global__ void accept_tree_kernel(SpecState s, int k, int* sib) {
+__global__ void accept_tree_kernel(SpecState s, int k, int* sib) { QE_IDLE_PROBE_SITE;
     const int n = *s.pos;
     int a = 0;
     if (!sib[0]) {
@@ -217,7 +218,7 @@ void spec_finish_prefill(const SpecState& s, int k, cudaStream_t st) {
 
 // ---- lookup drafts on the GPU
 namespace {
-__global__ void lk_append_kernel(LookupDev d, const int* __restrict__ emit) {
+__global__ void lk_append_kernel(LookupDev d, const int* __restrict__ emit) { QE_IDLE_PROBE_SITE;
     if (threadIdx.x != 0) return;
     const int n = *d.hn, c = emit[0];
     for (int i = 0; i < c && n + i < d.cap; i++) d.hd[n + i] = emit[1 + i];
@@ -247,7 +248,7 @@ __device__ void lk_scan_dev(const LookupDev& d, int b0, int nb) {  // grid-strid
         if (b) atomicMax(d.best, b);
     }
 }
-__global__ void lk_scan_kernel(LookupDev d) { lk_scan_dev(d, blockIdx.x, gridDim.x); }
+__global__ void lk_scan_kernel(LookupDev d) { QE_IDLE_PROBE_SITE; lk_scan_dev(d, blockIdx.x, gridDim.x); }
 __device__ void lk_emit_dev(const LookupDev& d, int* __restrict__ out) {
     const unsigned long long b = *d.best;
     *d.best = 0ull;
@@ -263,14 +264,14 @@ __device__ void lk_emit_dev(const LookupDev& d, int* __restrict__ out) {
         d.lk[1 + i] = d.hd[j + 1 + i];
     }
 }
-__global__ void lk_emit_kernel(LookupDev d, int* __restrict__ out) {
+__global__ void lk_emit_kernel(LookupDev d, int* __restrict__ out) { QE_IDLE_PROBE_SITE;
     if (threadIdx.x == 0) lk_emit_dev(d, out);
 }
-__global__ void lk_tokens_kernel(LookupDev d, int* __restrict__ tokens, int L) {
+__global__ void lk_tokens_kernel(LookupDev d, int* __restrict__ tokens, int L) { QE_IDLE_PROBE_SITE;
     const int i = threadIdx.x;
     if (i < L) tokens[1 + i] = d.lk[1 + i];
 }
-__global__ void lk_cond_kernel(LookupDev d, cudaGraphConditionalHandle h) {
+__global__ void lk_cond_kernel(LookupDev d, cudaGraphConditionalHandle h) { QE_IDLE_PROBE_SITE;
     if (threadIdx.x == 0) cudaGraphSetConditional(h, d.lk[0] == 0 ? 1u : 0u);
 }
 }  // namespace
@@ -282,13 +283,13 @@ void lookup_scan_emit(const LookupDev& d, cudaStream_t st, int* out) {
 void lookup_to_tokens(const LookupDev& d, int* tokens, int L, cudaStream_t st) { lk_tokens_kernel<<<1, 32, 0, st>>>(d, tokens, L); }
 void lookup_cond(const LookupDev& d, cudaGraphConditionalHandle h, cudaStream_t st) { lk_cond_kernel<<<1, 32, 0, st>>>(d, h); }
 namespace {
-__global__ void add_pos_kernel(int* dst, const int* src, int d) { *dst = *src + d; }
+__global__ void add_pos_kernel(int* dst, const int* src, int d) { QE_IDLE_PROBE_SITE; *dst = *src + d; }
 }
 void spec_add_pos(int* dst, const int* src, int d, cudaStream_t st) { add_pos_kernel<<<1, 1, 0, st>>>(dst, src, d); }
 
 // ---- lookup drafts in batched steps (one history per slot)
 namespace {
-__global__ void lkb_fill_kernel(LkBatch b) {
+__global__ void lkb_fill_kernel(LkBatch b) { QE_IDLE_PROBE_SITE;
     const int z = blockIdx.x;
     if (threadIdx.x != 0 || b.rows[z] <= 0) return;
     const LookupDev& d = b.d[z];
@@ -305,7 +306,7 @@ __global__ void lkb_fill_kernel(LkBatch b) {
     }
     if (b.pos8[z]) *b.pos8[z] = *b.pos[z] + 8;
 }
-__global__ void lkb_append_kernel(LkBatch b) {
+__global__ void lkb_append_kernel(LkBatch b) { QE_IDLE_PROBE_SITE;
     const int z = blockIdx.x;
     if (threadIdx.x != 0) return;
     const LookupDev& d = b.d[z];
@@ -315,16 +316,16 @@ __global__ void lkb_append_kernel(LkBatch b) {
     for (int i = 0; i < c && n + i < d.cap; i++) d.hd[n + i] = emit[1 + i];
     *d.hn = min(n + c, d.cap);
 }
-__global__ void lkb_scan_kernel(LkBatch b) { lk_scan_dev(b.d[blockIdx.y], blockIdx.x, gridDim.x); }
-__global__ void lkb_emit_kernel(LkBatch b) {
+__global__ void lkb_scan_kernel(LkBatch b) { QE_IDLE_PROBE_SITE; lk_scan_dev(b.d[blockIdx.y], blockIdx.x, gridDim.x); }
+__global__ void lkb_emit_kernel(LkBatch b) { QE_IDLE_PROBE_SITE;
     if (threadIdx.x == 0) lk_emit_dev(b.d[blockIdx.x], b.emit[blockIdx.x] ? b.emit[blockIdx.x] + 31 : nullptr);
 }
-__global__ void lkb_pos8_kernel(LkBatch b) {
+__global__ void lkb_pos8_kernel(LkBatch b) { QE_IDLE_PROBE_SITE;
     const int z = blockIdx.x;
     LKB_ASSERT(b.n <= 32);
     if (threadIdx.x == 0 && b.pos8[z]) *b.pos8[z] = *b.pos[z] + 8;
 }
-__global__ void lk_setlen_kernel(LookupDev d, int n) {
+__global__ void lk_setlen_kernel(LookupDev d, int n) { QE_IDLE_PROBE_SITE;
     *d.hn = n;
     *d.best = 0ull;
 }
@@ -348,7 +349,7 @@ void lookup_set_len_scan(const LookupDev& d, int n, cudaStream_t st) {
 // the accepted ones (0..acc), so the ring grows by acc + 1 and the next step's rows follow at the next position
 __global__ void mkv_append_kernel(bf16* __restrict__ rh, int* __restrict__ rt, int* ctr, const bf16* __restrict__ xn,
                                   const int* __restrict__ mtp_tok, const int* __restrict__ mtp_pos, const int* __restrict__ acc,
-                                  int m, int hidden, int cap) {
+                                  int m, int hidden, int cap) { QE_IDLE_PROBE_SITE;
     const int head = ctr[0];
     // guards (review L1): never past the ring, rows must continue the positions of the ring (else flag, drop the rows)
     if (head + m > cap || (head > 0 && *mtp_pos != ctr[1] + head)) {
@@ -367,11 +368,11 @@ __global__ void mkv_append_kernel(bf16* __restrict__ rh, int* __restrict__ rt, i
         __threadfence();
     }
 }
-__global__ void mkv_advance_kernel(int* ctr, const int* __restrict__ acc) {
+__global__ void mkv_advance_kernel(int* ctr, const int* __restrict__ acc) { QE_IDLE_PROBE_SITE;
     if (!ctr[3]) ctr[0] += *acc + 1;  // (after a dropped append the count stays: catch-up reports and empties)
 }
 // after a fill of the oldest m rows: the rest moves to the front (at most kMkvCap - m rows), positions follow
-__global__ void mkv_compact_kernel(bf16* __restrict__ rh, int* __restrict__ rt, int* ctr, int m, int hidden) {
+__global__ void mkv_compact_kernel(bf16* __restrict__ rh, int* __restrict__ rt, int* ctr, int m, int hidden) { QE_IDLE_PROBE_SITE;
     const int rest = max(0, ctr[0] - m);
     for (int j = 0; j < rest; j++) {  // in order: row j + m -> j (one block; the rows overlap only forwards)
         const uint4* s = reinterpret_cast<const uint4*>(rh + (size_t)(j + m) * hidden);

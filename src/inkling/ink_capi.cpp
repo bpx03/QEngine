@@ -27,12 +27,12 @@ using namespace ink;
 
 namespace ink {
 
-static int env_int(const char* k, int d) {
+static int ink_env_int(const char* k, int d) {
     const char* v = getenv(k);
     return v && *v ? atoi(v) : d;
 }
 static bool cache_log() {
-    static const bool on = env_int("INK_CACHE_LOG", 0) != 0;
+    static const bool on = ink_env_int("INK_CACHE_LOG", 0) != 0;
     return on;
 }
 
@@ -108,7 +108,7 @@ static void move_rows(Handle& h, int src, int dst, int n) {
 
 bool srv_room(Handle& h, int i, int need) {
     Slot& me = h.s[i];
-    const int P = h.pool, grow = std::max(64, env_int("INK_SLOT_GROW", 2048));
+    const int P = h.pool, grow = std::max(64, ink_env_int("INK_SLOT_GROW", 2048));
     if (need > P || need - SLACK > h.seq_max) return false;
     if (me.cap >= need) return true;
     bool compacted = false;
@@ -220,7 +220,7 @@ static std::atomic<void (*)(const char*)> g_exit_hook{nullptr};
 }
 static void check_broken(const char* what) {
     const cudaError_t e = cudaDeviceSynchronize();
-    if (e != cudaSuccess && env_int("INK_BROKEN_EXIT", 1)) {
+    if (e != cudaSuccess && ink_env_int("INK_BROKEN_EXIT", 1)) {
         std::string m = std::string(what ? what : "") + " (" + cudaGetErrorString(e) + ")";
         exit_broken(m.c_str());
     }
@@ -351,7 +351,7 @@ namespace {
 
 // [ink-srv-gap] INK_PROF=1: one stderr line per prefill call and per qe_step_batch (host ms of each phase)
 bool prof_on() {
-    static const bool on = env_int("INK_PROF", 0) != 0;
+    static const bool on = ink_env_int("INK_PROF", 0) != 0;
     return on;
 }
 double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -362,9 +362,9 @@ void pen_count(Slot& s, int t) {
 
 // rows of ids[0, n) slot s can keep itself: its held sequence (the prompt extends it) or its prompt-end snapshot;
 // live: the reuse is the held sequence (the slot's state is at its end)
-int own_reuse(const Slot& s, const int* ids, int n, bool* live) {
+int own_reuse(const Slot& s, const int* ids, int n, bool* live, const qsteer::SteerSel& q) {
     *live = false;
-    if (s.cap == 0) return 0;
+    if (s.cap == 0 || s.sel != q) return 0;   // [ink-steer] rows / state of another steering: nothing reusable
     const int held = s.held();
     if (held >= 1 && held <= n - 1 && std::equal(s.toks.begin(), s.toks.end(), ids)) {
         *live = true;
@@ -380,11 +380,12 @@ int own_reuse(const Slot& s, const int* ids, int n, bool* live) {
 int pick_slot(Handle& h, const int* ids, int n, int* reuse, bool* live) {
     int best = -1, br = -1;
     bool bl = false;
+    const qsteer::SteerSel q = srv_next_sel(h);   // [ink-steer]
     for (size_t i = 0; i < h.s.size(); i++) {
         const Slot& s = h.s[i];
         if (!s.idle()) continue;
         bool lv = false;
-        const int r = own_reuse(s, ids, n, &lv);
+        const int r = own_reuse(s, ids, n, &lv, q);
         // more rows reused wins; at 0: a slot without rows, else the least recently used
         const bool better = best < 0 || r > br ||
                             (r == br && r == 0 && ((s.cap == 0) > (h.s[best].cap == 0) ||
@@ -401,7 +402,7 @@ int pick_slot(Handle& h, const int* ids, int n, int* reuse, bool* live) {
 }
 
 int snap_min() {
-    static const int v = std::max(1, env_int("INK_SNAP_MIN", 16));
+    static const int v = std::max(1, ink_env_int("INK_SNAP_MIN", 16));
     return v;
 }
 
@@ -440,7 +441,7 @@ bool prefill_some(Handle& h, int i, int budget) {
         if (prof_on()) t3 = now_ms();
         // the prompt-end snapshot: the next turn of the conversation starts here when its history is re-rendered
         // (the reply's reasoning is usually not sent back, so the held sequence diverges right after the prompt)
-        if (n >= snap_min() && env_int("INK_SNAP", 1)) {
+        if (n >= snap_min() && ink_env_int("INK_SNAP", 1)) {
             h.e->ring_save_async(s.snap);   // [ink-srv-gap] the window rows copy beside the first step (out of the TTFT)
             s.snap_toks = s.pf;
         } else {
@@ -516,6 +517,7 @@ void park_save(Handle& h, int i, Park& pk, bool move_snap) {
     }
     pk.orig = i;
     pk.admit = s.admit;
+    pk.sel = s.sel;   // [ink-steer]
     std::copy(s.st, s.st + 5, pk.st);
 }
 // pk -> slot i (its interval already holds room for held + VR + SLACK rows): rows, state, the reply; generating
@@ -528,6 +530,7 @@ void park_load(Handle& h, int i, Park& pk) {
     s.prov_cut(0);
     srv_bind(h, i);
     h.e->ring_load(pk.ring, n);
+    srv_steer_slot(h, i, pk.sel);   // [ink-steer] the reply goes on with its own steering
     s.next = pk.next;
     s.pen_from = pk.pen_from;
     s.sp = pk.sp;
@@ -547,6 +550,7 @@ void park_load(Handle& h, int i, Park& pk) {
 void park_store(Handle& h, Park& pk) {
     if (pk.toks.empty() || !pk.rows) return;
     Entry e;   // (everything moved out of pk: the store fit must not count it twice, srv_host_extra)
+    e.sel = pk.sel;   // [ink-steer]
     const int n = (int)pk.toks.size();
     e.toks = std::move(pk.toks);
     pk.toks.clear();
@@ -615,7 +619,7 @@ int resume_mode() {
     return mode;
 }
 long resume_room(const Handle& h) {
-    static const long reply = std::max(0, env_int("INK_ADMIT_REPLY_ROWS", 2048));
+    static const long reply = std::max(0, ink_env_int("INK_ADMIT_REPLY_ROWS", 2048));
     return resume_mode() == 1 ? std::min<long>(reply, (long)h.pool / 16) : 0;
 }
 // rows a sequence keeps through a compaction (srv_room step 3; resume_review2 L-d)
@@ -640,7 +644,7 @@ long paused_rows(const Handle& h, const Slot& s) {
 // its room) nor a reply at its max_tokens. false: no room (the reply then ends with length), or k paused itself.
 // INK_PREEMPT=0: off (the reply ends with length at once, as before)
 bool room_or_pause(Handle& h, int k, int need) {
-    static const bool on = env_int("INK_PREEMPT", 1) != 0;
+    static const bool on = ink_env_int("INK_PREEMPT", 1) != 0;
     if (srv_room(h, k, need)) return true;
     // (resume_review M1: at its context or past the pool nothing makes room: it ends before anyone is paused)
     if (!on || !pool_fits_ever(need, h.pool, h.seq_max)) return false;
@@ -767,16 +771,16 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     try {
         Opts o;
         if (model_dir && *model_dir) o.model_dir = model_dir;
-        o.drafter = env_int("INK_DRAFTER", 1) != 0;
+        o.drafter = ink_env_int("INK_DRAFTER", 1) != 0;
         // the context of one conversation: what the caller asks for (INK_MAX_CTX caps it; the model's own limit 1M)
-        const int cap = std::min(1 << 20, env_int("INK_MAX_CTX", 1 << 20));
+        const int cap = std::min(1 << 20, ink_env_int("INK_MAX_CTX", 1 << 20));
         const int seq = std::max(1024, max_t > 0 && max_t < cap ? max_t : cap);
         o.max_ctx = seq;
         // slots (INK_SLOTS, 1..16; default qe_ink_default_slots: 8 on 2+ cards, 2 on one card; halved by the engine while the pool would be below INK_POOL_MIN rows,
         // default 32768); the pool: every row that fits with the drafter (INK_POOL=N pins N rows)
         o.slots = qe_ink_slots(devices, getenv("INK_SLOTS"));   // [ink-pf8-1c2]
-        o.pool = std::max(0, env_int("INK_POOL", 0));
-        o.pool_auto = getenv("INK_SLOTS") && *getenv("INK_SLOTS") ? 1024 : std::max(1024, env_int("INK_POOL_MIN", 32768));
+        o.pool = std::max(0, ink_env_int("INK_POOL", 0));
+        o.pool_auto = getenv("INK_SLOTS") && *getenv("INK_SLOTS") ? 1024 : std::max(1024, ink_env_int("INK_POOL_MIN", 32768));
         // [ink-tp-srv] several cards: tensor parallelism (every engine call dispatched to the ranks). [ink-ctx-dev] the
         // cards are the server's `devices` (indices within CUDA_VISIBLE_DEVICES, as every other engine takes them;
         // server/run.sh maps QE_DEVICES to CUDA_VISIBLE_DEVICES + --devices); the engine's QE_DEVICES env (ink_run) only
@@ -793,6 +797,17 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             }
         }
         h = new Handle;
+        {   // [ink-steer] activation steering vectors (layer index = layer visit 0..47), before the load (a refused QE_STEER /
+            // QE_STEER_DEFAULT fails the start at once: the exception below)
+            h->sv = qsteer::steer_load_env(H, NAPP, o.model_dir, &h->sdef);
+            for (auto& v : h->sv) fprintf(stderr, "inkling: %s\n", v.log_line().c_str());
+            h->sinfo = qsteer::steer_info_json(h->sv, h->sdef);
+            if (qsteer::steer_select(h->sv, h->sdef, -2, 1.f, -1, -1, -1, &h->dsel) != 0) h->dsel = qsteer::SteerSel();
+            if (!h->sv.empty()) {
+                o.steer_w = qsteer::steer_pack(h->sv);
+                o.steer_n = (int)h->sv.size();
+            }
+        }
         h->e = new Engine(o);
         h->pool = h->e->pool();
         h->e->prepare_host_copies((size_t)512 << 20);   // [ink-srv-gap] (the first prompt-end snapshot paid a 130 ms pin)
@@ -828,7 +843,9 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     } catch (const std::exception& e) {
         size_t fr = 0, tot = 0;
         cudaMemGetInfo(&fr, &tot);
-        if (strstr(e.what(), "peer access") || strstr(e.what(), "devices '"))   // review H1: the cause, not a memory hint
+        if (strncmp(e.what(), "steering:", 9) == 0)   // [ink-steer] review L5: a refused QE_STEER / QE_STEER_DEFAULT, not memory
+            fprintf(stderr, "%s\ninkling: qe_create failed (steering)\n", e.what());
+        else if (strstr(e.what(), "peer access") || strstr(e.what(), "devices '"))   // review H1: the cause, not a memory hint
             fprintf(stderr, "%s\ninkling: qe_create failed: %s\n", e.what(),
                     strstr(e.what(), "peer access") ? "tensor parallelism needs GPU peer access (P2P) between the cards; "
                                                       "without it start on one card (--devices 0)" : "bad device list");
@@ -868,7 +885,7 @@ void qe_set_sampling(void* p, float temperature, float top_p, int top_k, float m
     sp.min_p = min_p > 0 && min_p < 1 ? min_p : 0.f;
     sp.seed = seed;
     sp.rng.seed(seed);
-    static const bool devf_on = env_int("INK_SAMP_DEV", 1) != 0;   // [ink-samp-dev] INK_SAMP_DEV=0: filters on the host
+    static const bool devf_on = ink_env_int("INK_SAMP_DEV", 1) != 0;   // [ink-samp-dev] INK_SAMP_DEV=0: filters on the host
     sp.devf = devf_on && h->e->filter_ready() && filter_on_device(sp.top_k, sp.top_p, sp.min_p);
     sp.pres = sp.freq = 0.f;
     sp.cnt.clear();
@@ -899,7 +916,7 @@ int qe_can_admit(void* p, int n) {
     Handle* h = (Handle*)p;
     bool free_slot = false;
     for (const Slot& s : h->s) free_slot = free_slot || s.idle();
-    static const int reply = std::max(0, env_int("INK_ADMIT_REPLY_ROWS", 2048));
+    static const int reply = std::max(0, ink_env_int("INK_ADMIT_REPLY_ROWS", 2048));
     long busy = srv_busy_rows(*h);
     // [ink-resume] resume_review M3 / review2 L-b: while a reply is paused, every sequence counts as resume_paused counts
     // it (a paused one its resume rows), so new requests cannot keep taking the rows it waits for
@@ -968,7 +985,7 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         }
         s.prov_cut(reuse);
         // INK_TEST_ROOM_FAIL=K (tests): the room check of the K-th start (counted from 1) fails (the server's retry path)
-        static const int room_fail = env_int("INK_TEST_ROOM_FAIL", 0);
+        static const int room_fail = ink_env_int("INK_TEST_ROOM_FAIL", 0);
         static int nstarts = 0;
         if (++nstarts == room_fail || !srv_room(*h, i, n + SLACK)) {
             // [ink-srv-review-fix] H1: the tokens are cut to the snapshot point, the engine state is still at the old held
@@ -983,6 +1000,7 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         const auto t2 = std::chrono::steady_clock::now();
         const Source src = srv_source(*h, i, live, ids, n);
         srv_apply(*h, i, src, ids);
+        srv_steer_slot(*h, i, srv_next_sel(*h));   // [ink-steer] (the source was one of this selection: the slot's rows are)
         if (cache_log())
             fprintf(stderr, "[ink cache] slot %d prompt %d: own %d%s, archive %.1f ms, room %.1f ms, source c %d (state %s, rows %s) %.1f ms\n", i, n,
                     reuse, live ? " live" : "", ms(t0, t1), ms(t1, t2), src.c,
@@ -992,7 +1010,7 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         if (src.blob && src.blob == &s.snap) h->snap_used++;
         reuse = src.c;
         s.archived = false;
-        static const int hint_min = std::max(1, env_int("INK_HINT_MIN", 256));
+        static const int hint_min = std::max(1, ink_env_int("INK_HINT_MIN", 256));
         s.pf_hint = hint >= hint_min && hint > reuse && hint < n ? hint : 0;
         s.next = -1;
         s.pf.assign(ids, ids + n);
@@ -1071,7 +1089,7 @@ int qe_start3(void* p, const int* ids, int n, int k, unsigned long long affinity
 // slot alone.
 void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) try {
     Handle* h = (Handle*)p;
-    static const bool batch_on = env_int("INK_BATCH", 1) != 0;
+    static const bool batch_on = ink_env_int("INK_BATCH", 1) != 0;
     for (int i = 0; i < n; i++) cnt[i] = 0;
     const double tb0 = prof_on() ? now_ms() : 0;
     double eng_ms = 0;
@@ -1236,7 +1254,7 @@ int qe_pause_for(void* p, int n, int prio) try {
     bool free_slot = false;
     for (const Slot& s : h->s) free_slot = free_slot || s.idle();
     if (!free_slot) return 0;   // pausing frees no slot
-    static const int reply = std::max(0, env_int("INK_ADMIT_REPLY_ROWS", 2048));
+    static const int reply = std::max(0, ink_env_int("INK_ADMIT_REPLY_ROWS", 2048));
     long busy = 0;
     std::vector<int> vs;
     for (size_t i = 0; i < h->s.size(); i++) {
@@ -1341,7 +1359,7 @@ int qe_unpark(void* p, int hd, int k, int* extra) try {
     int i = -1;
     if (pk.orig >= 0 && pk.orig < (int)h->s.size()) {
         const Slot& o = h->s[pk.orig];
-        if (o.idle() && o.cap > 0 && o.toks == pk.toks) i = pk.orig;
+        if (o.idle() && o.cap > 0 && o.toks == pk.toks && o.sel == pk.sel) i = pk.orig;   // [ink-steer]
     }
     try {
         if (i >= 0) {
@@ -1456,6 +1474,8 @@ void qe_reset(void* p) try {
     Handle* h = (Handle*)p;
     h->e->ring_finalize();
     for (Slot& s : h->s) s = Slot{};
+    for (size_t i = 0; i < h->s.size() && !h->sv.empty(); i++) srv_steer_slot(*h, (int)i, qsteer::SteerSel());   // [ink-steer]
+    h->nsel_set = false;   // (review nit: the next start takes the default again, as on a fresh handle)
     h->cur = h->newest = -1;
     h->parked.clear();
     h->store.clear();
@@ -1464,6 +1484,21 @@ void qe_reset(void* p) try {
     h->arch_slot = -1;
     h->ring_est = 0;   // [ink-archfix]
 } QE_CATCH(-1)
+
+// ---- [ink-steer] activation steering, the server's tier-10 calls (server/steering.py SteeringMixin): the next start's
+// vector (index in qe_steer_info, -1 off, -2 the server default with its defaults), scale, mode (-1 default / 0 add /
+// 1 project), layers lo..hi (layer visits; -1 -1: the mode's default). The slot keeps it; its cached states are keyed by
+// it. 0 = set, -1 = refused (unchanged)
+int qe_set_steering_ex(void* p, int vec, float scale, int mode, int lo, int hi) try {
+    Handle* h = (Handle*)p;
+    qsteer::SteerSel q;
+    if (qsteer::steer_select(h->sv, h->sdef, vec, scale, mode, lo, hi, &q) != 0) return -1;
+    h->nsel = q;
+    h->nsel_set = true;
+    return 0;
+} QE_CATCH(-1, -1)
+int qe_set_steering(void* p, int vec, float scale) { return qe_set_steering_ex(p, vec, scale, -1, -1, -1); }
+const char* qe_steer_info(void* p) { return ((Handle*)p)->sinfo.c_str(); }
 
 // start-up warm-up (nothing cached yet): a short dummy prompt on each slot, then row steps of 1, 2, 4, 8 slots
 // (drafter blocks + verify) greedy and / or sampled, a host-sampled row; every slot is empty afterwards. Returns seconds.

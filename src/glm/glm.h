@@ -26,6 +26,7 @@
 
 #include "../common.h"
 #include "../kernels/comm.cuh"
+#include "../steer.h"
 
 namespace glm {
 
@@ -343,6 +344,7 @@ struct SeqBank {
     float *hfin = nullptr, *mx_ = nullptr, *mh = nullptr, *mhn = nullptr;
     float **d_kS = nullptr, **d_ksnap = nullptr, **d_khist = nullptr, **d_krows = nullptr;
     cudaGraphExec_t gstep[MR] = {}, gstep_s[MR] = {}, gcommit = nullptr, gmtp[MR] = {};
+    cudaGraphExec_t gstep_v[MR] = {}, gstep_vs[MR] = {};  // [glm-steer] the steered step variants
 };
 
 // per-card worker (one host thread each)
@@ -455,6 +457,7 @@ struct Worker : Acts {
     void bind(int s);
     void alloc_seq();          // a second sequence's state (KDA, MLA caches, MTP rows, positions)
     cudaGraphExec_t gpair[MR + 1][MR + 1] = {};
+    cudaGraphExec_t gpair_v[MR + 1][MR + 1] = {};  // [glm-steer] the pair step with the steering kernels
     int* d_am2 = nullptr;      // argmax of the rows of a pair step
     void pair_body(int ma, int mb);
     void pair_step(int ma, int mb);
@@ -498,6 +501,16 @@ struct Worker : Acts {
     int ar_idx = -1;           // fp32 P2P all-reduce index within a step (-1: off)
     P2pAr par;
     cudaGraphExec_t gstep[MR] = {}, gcommit = nullptr, gstep_s[MR] = {};  // gstep_s: sampling variant
+    // [glm-steer] activation steering (src/steer.h): d_stw = the loaded vectors' folded w [nvec][2 modes][NL][H] (null:
+    // none loaded), d_stsel = each sequence's selection [2][8] ints (vec, mode, lo, hi, scale bits; vec -1 off), read by
+    // the kernels at run time (a selection change needs no capture). stv: the body being issued launches the steering
+    // kernels (host flag; the unsteered step graphs and every pass of a server without vectors launch none). gstep_v /
+    // gstep_vs: the steered step variants (the same body with the steering kernels)
+    float* d_stw = nullptr;
+    int* d_stsel = nullptr;
+    bool stv = false;
+    cudaGraphExec_t gstep_v[MR] = {}, gstep_vs[MR] = {};
+    void steer_w(int l, int blk, int T, int seq);  // project / add the write in sum (T rows) of block blk of layer l
     void* cbws = nullptr;      // cuBLAS workspace (graph capture)
     int nkda = 0;              // KDA layers and their commit tables (device pointer arrays)
     float **d_kS = nullptr, **d_ksnap = nullptr, **d_khist = nullptr, **d_krows = nullptr;
@@ -634,6 +647,7 @@ struct Worker : Acts {
 };
 
 struct EngSeq {  // host-side speculative state of one sequence (c > 1)
+    qsteer::SteerSel ssel;   // [glm-steer] its steering (Engine::ssel while bound)
     int pos = 0, sp_t = -1, sp_k = 0, sp_kcur = 0, sp_reused = 0, last_tok = -1;
     int sp_d[MR] = {};
     float sp_c[MR] = {};
@@ -1037,6 +1051,7 @@ struct Engine {
         std::vector<int> toks;         // tokens [0, q) (review r19 L1: compared, not only hashed)
         bool pin = false;              // [glm-rel-slice] kind 4: a parked reply's state (never evicted, never a resume point)
         unsigned long long tag = 0;    // its park id (entries may move in the vector)
+        qsteer::SteerSel sel;          // [glm-steer] the steering its rows / state were computed with (reused only with it)
     };
     // [glm-conv-arc] (round 19): which forward / decode turn wrote the live cache rows. Every write range gets a new
     // generation; a snapshot records the ranges of its rows [0, q). Rows another conversation is about to overwrite are
@@ -1113,6 +1128,7 @@ struct Engine {
         int mla_rows = 0;
         bool dirty = false, lend_canon = false;
         std::vector<std::vector<char>> mtp_row;  // per card: MTP cache row pos - 1 (latent) + the pool key of its pool
+        qsteer::SteerSel sel;          // [glm-steer] the reply's steering (put back by conv_resume)
     };
     bool conv_park(ConvPark& p);       // false: not possible now (nothing changed, the reply stays bound)
     int conv_resume(ConvPark& p);      // 1: resumed exactly; 0: its rows were lost (nothing changed; the caller re-prefills)
@@ -1135,6 +1151,23 @@ struct Engine {
     void verify2(const int* ra, int ma, const int* rb, int mb, int* oa, int* ob);
     void spec_step2(int* oa, int* na, int* ob, int* nb);
     int generate2(const int* pa, int ta, const int* pb, int tb, int n, int k, int* outa, int* outb, int* got);
+    // [glm-steer] activation steering. Project mode = directional ablation of every residual write of the main layers
+    // lo..hi: each sub-block output (attention, dense MLP, MoE = shared + routed experts + the CPU lane's rows, summed by
+    // the all-reduce) becomes y - s (y . w) w before the mHC post / merge writes it into the 4 streams, on every path
+    // (decode, verify, the pair step's rows by their own sequence, prefill windows / parts / owner rows, every card).
+    // Add mode: y += s v on the MLP / MoE write (the layer's output write). The embedding is not projected, the MTP
+    // draft head is not steered (the main layers verify every draft). ssel = the bound sequence's selection (its live
+    // rows, KDA state and hidden were computed with it); nsel = the next spec_start's (the C API sets it per slot).
+    // Every reuse (live continuation, prefix / prompt-end / answer-end snapshots, a parked reply, the second
+    // sequence's prefix) needs an equal selection. sv / sdef / sinfo: the loaded vectors (qe_create / glm_create).
+    std::vector<qsteer::SteerSpec> sv;
+    int sdef = -1;
+    std::string sinfo = "{\"default\": null, \"vectors\": [], \"dropped\": []}";
+    int st_nvec = 0;
+    qsteer::SteerSel ssel, nsel;
+    qsteer::SteerSel dsel;  // the server default (vec -2), for starts before any qe_set_steering_ex (review L3)
+    bool steer_on() const { return st_nvec > 0 && ssel.on(); }
+    void steer_bind(const qsteer::SteerSel& s);  // ssel = s (every card's d_stsel row of the bound sequence)
 };
 
 }  // namespace glm

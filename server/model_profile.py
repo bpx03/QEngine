@@ -120,6 +120,13 @@ FAMILIES = {
 }
 
 
+# [qwen4-35b] overrides of the Flash family for Qwen4-35B-A3B: one card by default (the model fits one 24 GB card),
+# equal expert groups on 2 cards, the model's own template
+Q35_DEFAULTS = dict(served_name="qwen4-35b-a3b-qengine", lib="build/libqflash_q35.so", split="", own_template=True,
+                    vision=True,  # [q35-vision] the Qwen ViT on demand (server/vision.py)
+                    mtp_k=2)  # [q35-conf] 1 card: k=2 with the trunk-hidden chain beats k=3 and the confidence chain
+
+
 class Profile:
     def __init__(self, model_dir):
         self.model_dir = model_dir
@@ -147,6 +154,12 @@ class Profile:
                        "glm53-flash" if self.model_type.startswith("glm5_next") else
                        "gptoss" if self.model_type == "gpt_oss" else
                        "inkling" if self.model_type.startswith("inkling2") else "qwen38-27b")
+        # [qwen4-35b] Qwen4-35B-A3B (qwen4_moe): the Flash-Next engine compiled with its dims (libqflash_q35.so); the
+        # Flash family's server behaviour, its own library, name, card split and chat template (reasoning efforts
+        # xhigh / high / low / off, a system line per effort)
+        self.q35 = self.model_type.startswith("qwen4_moe")
+        if self.q35:
+            self.family = "qwen38-flash-next"
         self.vocab_size = text.get("vocab_size")
         # (Inkling: model_max_length, 1,048,576; the server default context of that family, [ink-ctx-cap])
         self.max_position = text.get("max_position_embeddings") or text.get("model_max_length")
@@ -155,6 +168,12 @@ class Profile:
         eos = self.gen.get("eos_token_id", text.get("eos_token_id"))
         self.eos_ids = sorted(set(eos if isinstance(eos, list) else [eos] if eos is not None else []))
         self.defaults = dict(FAMILIES[self.family])
+        if self.q35:
+            self.defaults.update(Q35_DEFAULTS)
+            # [q4int2-merge] checkpoint B (GPTQ dense trunk INT4) is served under its own name next to checkpoint A
+            qq = cfg.get("qengine_quant") or {}
+            if qq.get("dense_gptq_int4_trunk") or qq.get("dense_rtn_int4_trunk"):  # ([q4int2-review L9] RTN too)
+                self.defaults["served_name"] = Q35_DEFAULTS["served_name"] + "-int4"
 
     @property
     def is_glm(self):
@@ -441,8 +460,8 @@ ENV = {
     "QE_KV_ARCHIVE_GB": Knob({Q27, GPTOSS, GLM, INK}, note=_ARCH),
     "QE_COMM": Knob({Q27}, note="Flash-Next: FLASH_COMM"),
     "QE_P2P": Knob({Q27, QFN, GLM}),
-    "QE_STEER": Knob(QWEN, note="activation steering is for the Qwen3.8 models"),
-    "QE_STEER_DIR": Knob(QWEN), "QE_STEER_DEFAULT": Knob(QWEN),
+    "QE_STEER": Knob(QWEN | {DSV4, GLM, INK}, note="activation steering is for Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash and Inkling-2-Mini"),
+    "QE_STEER_DIR": Knob(QWEN | {DSV4, GLM, INK}), "QE_STEER_DEFAULT": Knob(QWEN | {DSV4, GLM, INK}),
     "QE_DISK_CACHE": Knob(QWEN, note="no disk cache on this engine"),
     "QE_GLM_MODEL": Knob({GLM}),
     # server defaults that need an engine capability
@@ -587,6 +606,7 @@ PARAMS = (
     ("thinking budget", Knob(cap="force"), _budget, "ignored (no forced close of the reasoning)"),
     ("steering", Knob(cap="steering"), lambda b: b.get("steering") not in (None, False),
      "HTTP 400 for a named vector, ignored otherwise (no activation steering)"),
+    ("ablate", Knob(cap="steering"), lambda b: b.get("ablate") is True, "ignored (no activation steering)"),
     ("images", Knob(cap="vision"), _images, "replaced by a text note (no image input on this server)"),
     ("thinking off", Knob(ALL - {GPTOSS}), _think_off, "gpt-oss always reasons: rendered at reasoning effort low"),
     ("n", Knob(frozenset()), lambda b: b.get("n") not in (None, 1), "ignored: one choice per request"),

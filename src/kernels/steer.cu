@@ -1,6 +1,7 @@
 // Activation steering: the separate kernel after all-reduce variants without the fused hook, and the activation
 // capture of steering/make_vector.py (qe_capture). See steer.cuh.
 #include "steer.cuh"
+#include "../idle_probe.cuh"  // [q35-idle] QE_IDLE_PROBE_SITE (empty unless QE_IDLE_PROBE)
 #include "gemv_h16.cuh"
 
 namespace {
@@ -9,7 +10,7 @@ constexpr int kFixT = 512;
 
 __global__ void __launch_bounds__(kFixT) steer_fix_kernel(float* __restrict__ resid, int h, const __grid_constant__ SteerArg a,
                                                           const bf16* __restrict__ norm_w, float eps,
-                                                          bf16* __restrict__ xn, __half* __restrict__ xh) {
+                                                          bf16* __restrict__ xn, __half* __restrict__ xh) { QE_IDLE_PROBE_SITE;
     const int row = blockIdx.x, h4 = h >> 2;
     float sc = 0.f;
     int mode = 0;
@@ -52,7 +53,7 @@ __global__ void __launch_bounds__(kFixT) steer_fix_kernel(float* __restrict__ re
     }
 }
 
-__global__ void steer_capture_kernel(const float* __restrict__ resid, int m, int skip, int h, float* __restrict__ acc) {
+__global__ void steer_capture_kernel(const float* __restrict__ resid, int m, int skip, int h, float* __restrict__ acc) { QE_IDLE_PROBE_SITE;
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= h) return;
     float s = 0.f;
@@ -60,7 +61,7 @@ __global__ void steer_capture_kernel(const float* __restrict__ resid, int m, int
     acc[d] += s;
 }
 
-__global__ void steer_set_slot_kernel(int* sl, float* sc, int4 v, float scale) {
+__global__ void steer_set_slot_kernel(int* sl, float* sc, int4 v, float scale) { QE_IDLE_PROBE_SITE;
     *reinterpret_cast<int4*>(sl) = v;
     *sc = scale;
 }

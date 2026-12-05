@@ -12,6 +12,7 @@
 // per-chunk fp16 mma chain and xh_flush, slices added in the same order as reduce_store_nt -> bit-identical
 // to gemv_w4h / gemv_w4hw / skinny_w4h for every m (batch == alone).
 #include "gemv.cuh"
+#include "../idle_probe.cuh"  // [q35-idle] QE_IDLE_PROBE_SITE (empty unless QE_IDLE_PROBE)
 #include "gemv_h16.cuh"
 
 namespace {
@@ -38,7 +39,7 @@ template <int NT, int S, int ABL = 0>  // ABL (microbench ablation): 1 no mma, 2
 __global__ void __launch_bounds__(512) gemv_w4hx_kernel(
     const uint4* __restrict__ q, const bf16* __restrict__ s, int K, const __half* __restrict__ xh, int ldx,
     float* __restrict__ y, int ldy, int m, bool glu, __half* __restrict__ yh, int ldyh, int tiles, int nw,
-    float* __restrict__ red, unsigned* __restrict__ ctr) {
+    float* __restrict__ red, unsigned* __restrict__ ctr) { QE_IDLE_PROBE_SITE;
     extern __shared__ __align__(16) unsigned char smem[];
     __shared__ int s_last;
     const unsigned smem_u = (unsigned)__cvta_generic_to_shared(smem);
@@ -194,7 +195,7 @@ __global__ void __launch_bounds__(512) gemv_w4hx_kernel(
 template <int NT, int S, int R>
 __global__ void __launch_bounds__(256) gemv_w4hs_kernel(
     const uint4* __restrict__ q, const bf16* __restrict__ s, int K, const __half* __restrict__ xh, int ldx,
-    float* __restrict__ y, int ldy, int m, bool glu, __half* __restrict__ yh, int ldyh, int tiles, int nw) {
+    float* __restrict__ y, int ldy, int m, bool glu, __half* __restrict__ yh, int ldyh, int tiles, int nw) { QE_IDLE_PROBE_SITE;
     extern __shared__ __align__(16) unsigned char smem[];
     const unsigned smem_u = (unsigned)__cvta_generic_to_shared(smem);
     const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
@@ -322,7 +323,7 @@ template <int NT>
 __global__ void __launch_bounds__(160, 4) gemv_w4hz_kernel(const uint4* __restrict__ q, const bf16* __restrict__ s,
                                                            int K, const __half* __restrict__ xh, int ldx,
                                                            float* __restrict__ y, int ldy, int m, bool glu,
-                                                           __half* __restrict__ yh, int ldyh) {
+                                                           __half* __restrict__ yh, int ldyh) { QE_IDLE_PROBE_SITE;
     const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int nwarps = blockDim.x >> 5;
     const int g = lane >> 2, t = lane & 3;
@@ -411,7 +412,7 @@ template <int NT>
 __global__ void __launch_bounds__(160, NT > 4 ? 2 : NT >= 4 ? 3 : 4) gemv_w4hp_kernel(const uint4* __restrict__ q, const bf16* __restrict__ s,
                                                            int K, const __half* __restrict__ xh, int ldx,
                                                            float* __restrict__ y, int ldy, int m, bool glu,
-                                                           __half* __restrict__ yh, int ldyh, int tiles, int halves) {
+                                                           __half* __restrict__ yh, int ldyh, int tiles, int halves) { QE_IDLE_PROBE_SITE;
     const int pair = blockIdx.x / halves, half = blockIdx.x - pair * halves;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int nwarps = blockDim.x >> 5;
@@ -527,7 +528,7 @@ __global__ void __launch_bounds__(640, 1) gemv_w4hk_kernel(const uint4* __restri
                                                            int K, const __half* __restrict__ xh, int ldx,
                                                            float* __restrict__ y, int ldy, int m, bool glu,
                                                            __half* __restrict__ yh, int ldyh, int tiles, int TPB,
-                                                           int nw) {
+                                                           int nw) { QE_IDLE_PROBE_SITE;
     extern __shared__ __align__(16) unsigned char smem[];
     const unsigned smem_u = (unsigned)__cvta_generic_to_shared(smem);
     const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
@@ -659,7 +660,7 @@ __global__ void __launch_bounds__(512, 1) gemv_w4hm_kernel(const uint4* __restri
                                                            int K, const __half* __restrict__ xh, int ldx,
                                                            float* __restrict__ y, int ldy, int m, bool glu,
                                                            __half* __restrict__ yh, int ldyh, int tiles, int TT,
-                                                           int nw) {
+                                                           int nw) { QE_IDLE_PROBE_SITE;
     constexpr int NT = 4;
     extern __shared__ __align__(16) unsigned char smem[];
     const unsigned smem_u = (unsigned)__cvta_generic_to_shared(smem);

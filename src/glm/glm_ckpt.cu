@@ -258,7 +258,7 @@ int Engine::ck_take(int q, int kind) {
         if (c.q <= 0) return false;
         for (size_t j = 0; j < ck.size(); j++) {
             const Ckpt& d = ck[j];
-            if ((int)j == i || d.pin || (d.kind != 1 && d.kind != 2) || d.q <= c.q || (int)d.toks.size() < c.q ||
+            if ((int)j == i || d.pin || (d.kind != 1 && d.kind != 2) || d.q <= c.q || (int)d.toks.size() < c.q || d.sel != c.sel ||
                 (int)c.toks.size() != c.q || d.toks[c.q - 1] != c.toks[c.q - 1] || d.toks[0] != c.toks[0])
                 continue;  // (review R3-L6: two cheap token checks before the full compare)
             if (!memcmp(d.toks.data(), c.toks.data(), (size_t)c.q * 4)) return true;
@@ -559,6 +559,7 @@ int Engine::ck_best(const int* ids, int n, int lcp) {
     for (size_t i = 0; i < ck.size(); i++) {
         const Ckpt& c = ck[i];
         if (c.q <= 0 || c.pin || c.q > n || (bi >= 0 && c.q <= ck[bi].q)) continue;
+        if (c.sel != nsel) continue;  // [glm-steer] computed with another steering: not this request's rows
         if (c.q == n && (c.kind != 2 || c.logits.empty())) continue;  // nothing left to prefill: needs the logits
         if (c.hash != tok_hash(ids, c.q)) continue;
         if ((int)c.toks.size() != c.q || memcmp(c.toks.data(), ids, (size_t)c.q * 4)) continue;  // review r19 L1
@@ -626,12 +627,14 @@ int Engine::ck_prefill(const int* ids, int n, float* lout) {
     // round 25 (review r25 M3): the previous reply's answer-end snapshot is taken only now, when this prompt does not
     // continue it live (another conversation is about to overwrite its rows); a continued conversation pays nothing
     const bool ans_was = ck_ans_due;  // [glm-rel3-cancel] (back if a cancel puts this conversation back live)
+    // [glm-steer] the live rows continue only under the steering they were computed with
+    const bool live = pos > 0 && (int)sp_hist.size() == pos && n > pos && lcp == pos && nsel == ssel;
     if (ck_ans_due) {
         ck_ans_due = false;
-        if (!(pos > 0 && (int)sp_hist.size() == pos && n > pos && lcp == pos)) ck_answer_end();
+        if (!live) ck_answer_end();  // (with the live rows' own steering, ssel)
     }
     const int bi = ck_on ? ck_best(ids, n, lcp) : -1;
-    if (pos > 0 && (int)sp_hist.size() == pos && n > pos && lcp == pos && !(bi >= 0 && ck[bi].q > pos)) {
+    if (live && !(bi >= 0 && ck[bi].q > pos)) {
         r = pos;
         det_restore();  // round 17: a continued conversation also starts from the seeded cache (no-op after seq_end)
     } else if (bi >= 0 && ck_restore(bi)) {  // (archives the live rows other snapshots need before they are overwritten)
@@ -646,6 +649,7 @@ int Engine::ck_prefill(const int* ids, int n, float* lout) {
         sp_hist.clear();
     }
     CHECK(n - r + pos <= ctx, "prompt of %d tokens does not fit the context (%d)", n, ctx);
+    if (nsel != ssel) steer_bind(nsel);  // [glm-steer] the rows from here on (and the replies' steps) use this request's
     if (r == n) {  // identical prompt: its prompt-end snapshot holds the last row's logits and hidden (mh)
         mla_set(pos);  // round 26: exactly the pages of the rows kept
         const Ckpt& c = ck[ri];
@@ -715,6 +719,7 @@ int Engine::ck_prefill(const int* ids, int n, float* lout) {
             c.segs = lv;
             lv_clip(c.segs, c.q);
             c.last_tok = c.kind == 2 ? last_tok : -1;
+            c.sel = ssel;  // [glm-steer]
             if (c.kind == 2 && lo) c.logits.assign(lo, lo + VOCAB);
             else c.logits.clear();
             st_ck_save++;
@@ -747,7 +752,8 @@ void Engine::ck_answer_end() {
     if (!ck_inited || !ck_on || !mtp || sp_last_a <= 0 || pos <= 0 || (int)sp_hist.size() != pos || ver_pending) return;
     if (env_int("GLM_CK_ANS", 1) == 0) return;
     for (auto& c : ck)  // already saved (a repeated release)
-        if (c.q == pos && (int)c.toks.size() == pos && !memcmp(c.toks.data(), sp_hist.data(), (size_t)pos * 4)) return;
+        if (c.q == pos && c.sel == ssel && (int)c.toks.size() == pos && !memcmp(c.toks.data(), sp_hist.data(), (size_t)pos * 4))
+            return;
     const auto t0 = std::chrono::steady_clock::now();
     if (lv_end() > pos) lv_cut(pos);
     if (lv_end() < pos) lv_push(lv_end(), pos);  // the reply's rows: live rows of their own writer
@@ -764,6 +770,7 @@ void Engine::ck_answer_end() {
     c.kind = 3;
     c.hash = tok_hash(sp_hist.data(), pos);
     c.toks = sp_hist;
+    c.sel = ssel;  // [glm-steer] the reply's steering
     c.used = ++ck_tick;
     c.segs = lv;
     lv_clip(c.segs, c.q);
@@ -840,6 +847,7 @@ bool Engine::conv_park(ConvPark& p) {
     c.q = pos;
     c.kind = 4;
     c.pin = true;
+    c.sel = p.sel = ssel;  // [glm-steer]
     c.tag = p.tag = ++park_tag;
     c.hash = 0;
     c.toks = sp_hist;
@@ -1000,6 +1008,7 @@ int Engine::conv_resume(ConvPark& p) {
     sp_lout.swap(p.sp_lout);
     sp_undo = false;
     commit_in_mtp = false;
+    if (p.sel != ssel) steer_bind(p.sel);  // [glm-steer] its next steps run with its own steering
     conv_drop(p);
     st_sw_res++;
     st_sw_slots += sk.size();

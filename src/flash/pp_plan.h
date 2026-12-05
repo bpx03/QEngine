@@ -45,10 +45,19 @@ inline bool parse_par(const char* s, Par* out, std::string* err = nullptr, bool 
 }
 
 // ---------------------------------------------------------------- model shape (mirrors flash.h; static_asserts there)
+#ifdef QE_Q35
+constexpr int kLayers = 40;    // [qwen4-35b] (the cost model's per-layer numbers stay QFN's: planning only)
+#else
 constexpr int kLayers = 48;
+#endif
 constexpr int kQsaEvery = 4;   // layers 3, 7, ..., 47 are QSA (full attention), the others DeltaNet
 constexpr int kPleLayer = 1;   // the n-gram embedding (PLE) block sits in layer 1
-constexpr int kRW = 4 * 2560;  // the hyper-connection residual row (4 streams x 2560) crossing a stage boundary
+// the hyper-connection residual row (4 streams x hidden) crossing a stage boundary
+#ifdef QE_Q35
+constexpr int kRW = 4 * 2048;
+#else
+constexpr int kRW = 4 * 2560;
+#endif
 constexpr double kHopBytesPerRow = (double)kRW * 4;  // fp32: 40,960 B per token per boundary
 inline bool is_qsa(int li) { return li % kQsaEvery == kQsaEvery - 1; }
 
@@ -59,6 +68,23 @@ inline bool is_qsa(int li) { return li % kQsaEvery == kQsaEvery - 1; }
 // when it resolves the KV format (flash.cu kv4_mode), before any plan (the unit tests keep FP8)
 inline double& kv_layer_bytes() { static double b = 1040.0; return b; }
 struct ModelBytes {
+#ifdef QE_Q35
+    // [q4pp] Qwen4-35B-A3B (config dims; stage memory measured on GPU0 + GPU2)
+    double expert_layer = 1028.0 * 405504.0;  // 0.417 GB: 256 x 4 routed + 4 shared groups
+    double gdn_dense = 34.0e6;                // INT8 in (12,288 x 2048) / out (2048 x 4096), a / b, conv, norms
+    double qsa_dense = 29.0e6;                // q + gate, k / v, o, indexer
+    double hc_layer = 9.0e6;
+    double router_layer = 0.6e6;
+    double ple = 5.0e6;
+    double lm_head = 0.26e9;                  // INT4 screen of the two-stage head (one rank: the whole vocabulary)
+    double draft_head = 0.134e9;
+    double mtp_dense = 0.05e9;
+    double mtp_experts = 1028.0 * 405504.0;
+    double kv_tok_layer = kv_layer_bytes() + 64.0;
+    double dn_state_layer = 32.0 * 128 * 128 * 4 + 3.0 * (2 * 16 * 128 + 32 * 128) * 4;
+    double row_buf = 72.0 * 1024 * 2048 / 2560;
+    double ctx_overhead = 0.9e9;
+#else
     double expert_layer = 2565.0 * 506880.0;  // 1.300 GB: all expert groups of one layer (routed + shared)
     double gdn_dense = 30.5e6;                // DeltaNet in / out projections, a / b, conv, norms (one whole layer)
     double qsa_dense = 38.3e6;                // QSA q / k / v / gate / o, indexer projection, norms
@@ -73,6 +99,7 @@ struct ModelBytes {
     double dn_state_layer = 48.0 * 128 * 128 * 4 + 3.0 * (2 * 16 * 128 + 48 * 128) * 4;  // DeltaNet S + conv history, one sequence
     double row_buf = 72.0 * 1024;             // prefill batch buffers per row (R, HC sums, x / xh, part, y, router, n-gram rows, MoE slots)
     double ctx_overhead = 0.9e9;              // CUDA context, cuBLAS / graph workspaces, small tables per card
+#endif
 };
 
 // Prefill cost per layer, ms per 1K prompt tokens of ONE card doing the whole layer (TP measurements x 2 cards:
@@ -332,6 +359,12 @@ inline StageMem stage_mem(const ModelBytes& mb, const Card& c, int l0, int l1, b
     m.host = m.experts - m.resident;
     m.kv_tokens = m.kv_tok > 0 ? (kv_reserve + std::max(0.0, room - m.experts)) / m.kv_tok : 0;
     return m;
+}
+
+// [q4pp-res] mode A stage with shared expert views and resident copies (FLASH_PP_VIEW_RES): the expert groups of its
+// layers that its card's TP rank does not hold (the other ng - 1 ranks' share), copied once into the stage's VRAM
+inline double view_res_bytes(const ModelBytes& mb, int l0, int l1, int ng) {
+    return ng > 1 ? (double)(l1 - l0) * mb.expert_layer * (ng - 1) / ng : 0.0;
 }
 
 // expert bytes of a stage that do not fit next to its fixed part in free_bytes (host-backed, staged per micro-batch)

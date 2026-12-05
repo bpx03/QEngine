@@ -231,6 +231,7 @@ constexpr int KVPG = 256;   // [dsv4-rel4-p2] rows per page of the compressed K/
 constexpr int NST = 3;
 struct Card {
     int dev = 0, l0 = 0, l1 = 0;
+    float* d_stw = nullptr;   // [dsv4-steer] the loaded steering vectors' w [nvec][2 modes][NL][D] (null: none loaded)
     cudaStream_t st = nullptr, cp = nullptr, st2 = nullptr;   // st2: decode expert predictor (beside the attention)
     cudaStream_t cpd = nullptr;                              // R13 swap tier: slot -> host copies (beside cp's H2D)
     cudaStream_t cpe = nullptr;                              // dsv4-fut: early admissions (high priority, beside cp)
@@ -953,6 +954,11 @@ public:
     std::atomic<bool> dyn_bnd{false};    // R11 (review r10 M1): eager one-row step applies the tier at its boundary, as the graph
     int cseq = 0;                        // seq of the step being captured
     long nfwd = 0;
+    // [dsv4-steer] activation steering: loaded vectors (their w on every card, Card::d_stw) and the active sequence's
+    // selection (st_vec -1 = off), set by the C API from the held sequence's key (set_steer)
+    int st_nvec = 0;
+    int st_vec = -1, st_mode = 0, st_lo = 0, st_hi = -1;
+    float st_sc = 1.f;
     long g_upd = 0, g_inst = 0;          // graph updates / instantiations (log at exit)
     long g_ahead = 0, g_cancel = 0;      // R19: speculative captures in draft_block / captures cancelled
     int* h_tok = nullptr;                // pinned: the step's argmax (graph D2H)
@@ -10217,6 +10223,31 @@ static void ds_capture(Engine* E, Card& c, int l, int s, int n) {
         E->mh_n = m + tl_row0;
     }
 }
+// [dsv4-steer] activation steering of the active sequence (set_steer; src/steer.h), layers lo..hi (default: all).
+// Project mode = directional ablation of every residual WRITE: the attention output and the FFN output (shared +
+// routed experts + the CPU lane's rows, summed) become y - s (y . w) w before they enter the 4 mHC streams through the
+// post, on every main-model path (decode, verify, prefill chunks, pipelined halves, every card). The attention output
+// is projected before its post (the fused post + mixes kernel stays); the FFN output after its post, whichever kernel
+// did it (k_hc_post, the fused MoE combine): h_k -= post_k s (y . w) w, = the post of the projected y. The embedding
+// and the Engram adds are not writes of a sub-block and stay. Add mode: h += s v on the 4 streams after the FFN post
+// (the layer output, as 27B / Flash-Next). The DSpark drafter is not steered (the main layers verify every draft).
+// Nothing is launched where the sequence is not steered.
+enum SteerAt { ST_AO, ST_FO };
+static inline const float* steer_at(const Engine* E, const Card& c, int l, SteerAt at) {
+    if (E->st_vec < 0 || !c.d_stw || l < E->st_lo || l > E->st_hi) return nullptr;
+    if (E->st_mode == 0 && at != ST_FO) return nullptr;
+    return c.d_stw + (((size_t)E->st_vec * 2 + E->st_mode) * NL + l) * D;
+}
+static inline void steer_ao(const Engine* E, const Card& c, int l, float* ao, int n, cudaStream_t st) {
+    const float* w = steer_at(E, c, l, ST_AO);
+    if (w && n > 0) k_steer<<<dim3(n, 1), 256, 0, st>>>(ao, 1, w, E->st_sc, 1);
+}
+static inline void steer_fo(const Engine* E, const Card& c, int l, int n, cudaStream_t st) {
+    const float* w = steer_at(E, c, l, ST_FO);
+    if (!w || n <= 0) return;
+    if (E->st_mode == 1) k_steer_post<<<n, 256, 0, st>>>(c.h, c.ao, c.fpost, w, E->st_sc);
+    else k_steer<<<dim3(n, HC), 256, 0, st>>>(c.h, HC, w, E->st_sc, 0);
+}
 static void layer_fwd(Engine* E, int l, int s, int n, int* selk) {
     tl_rec_s = s;
     Layer& W = E->L[l];   // (mutable: the dynamic tier's state)
@@ -10313,6 +10344,7 @@ static void layer_fwd(Engine* E, int l, int s, int n, int* selk) {
         DCK(cudaEventRecord(c.ev_p1, s2));
     }
     attention(E, c, W, l, s, n, selk);
+    steer_ao(E, c, l, c.ao, n, st);   // [dsv4-steer] the attention output before its post
     if (pfx) pfx_schedule(E, l, n);
     if (pred) DCK(cudaStreamWaitEvent(st, plate ? c.ev_p2 : c.ev_p1, 0));
     if (hcf)   // R10: post + grid barrier + mixes + Sinkhorn + pre_rms in one launch
@@ -10356,6 +10388,7 @@ static void layer_fwd(Engine* E, int l, int s, int n, int* selk) {
     if (plate) DCK(cudaStreamWaitEvent(st, c.ev_p1, 0));   // [dsv4-dec1-plate] side stream joined (captures, buffer reuse)
     if (!(E->ra_on && n <= MAXR && !E_hcf_off))   // (R10: fused into the run-ahead combine)
         k_hc_post<<<cdiv((size_t)n * D, 256), 256, 0, st>>>(c.h, c.ao, c.fpost, c.fcomb, n);
+    steer_fo(E, c, l, n, st);   // [dsv4-steer] the FFN output, after its post (any path above)
     if (n <= MAXR) PP(l, 10, st);
     if (pf) pf_rec(E, W.card, 0, st, l, PK_POST);
     if (tl_cap && g_htrace != -1) {
@@ -10384,6 +10417,7 @@ static void layer_fwd2(Engine* E, int l, int n) {
                                                                    c.ao);
         k_hc_post<<<cdiv((size_t)n * D, 256), 256, 0, st>>>(c.h, c.ao, c.fpost, c.fcomb, n);
     }
+    steer_fo(E, c, l, n, st);   // [dsv4-steer] as at layer_fwd's end
     std::swap(c.pre, c.fpre);
     dump(E, c, l, c.h, n);
 }
@@ -13137,6 +13171,39 @@ static void opt_changed(Engine* E) {
     cap_wait(E);
     E->nfwd++;
 }
+// [dsv4-steer]
+std::string set_steer_vectors(Engine* E, const float* w, int nvec) {
+    if (nvec <= 0) return "";
+    if (g_defer) return "DSV4_DEFER=1 (the deferred CPU-lane rows, a KL emulation) is not supported with steering";
+    const size_t bytes = (size_t)nvec * 2 * NL * D * 4;
+    for (auto& c : E->cards) {
+        DevGuard dg(c.dev);
+        if (cudaMalloc((void**)&c.d_stw, bytes) != cudaSuccess) {
+            cudaGetLastError();
+            for (auto& k : E->cards)
+                if (k.d_stw) { DevGuard dk(k.dev); cudaFree(k.d_stw); k.d_stw = nullptr; }
+            return "no VRAM for the steering vectors (" + std::to_string(bytes >> 20) + " MiB per card)";
+        }
+        DCK(cudaMemcpy(c.d_stw, w, bytes, cudaMemcpyHostToDevice));
+    }
+    E->st_nvec = nvec;
+    return "";
+}
+void set_steer(Engine* E, int vec, int mode, int lo, int hi, float scale) {
+    if (vec < 0 || vec >= E->st_nvec) vec = -1;
+    if (vec < 0) { mode = 0; lo = 0; hi = -1; scale = 1.f; }
+    if (vec == E->st_vec && mode == E->st_mode && lo == E->st_lo && hi == E->st_hi && memcmp(&scale, &E->st_sc, 4) == 0) return;
+    // a step graph captured ahead baked the old selection: cancel it, and invalidate the held ones (nfwd)
+    E->cap_cancel.store(true, std::memory_order_release);
+    cap_wait(E);
+    E->cap_spec = false;
+    E->nfwd++;
+    E->st_vec = vec;
+    E->st_mode = mode;
+    E->st_lo = std::max(0, lo);
+    E->st_hi = std::min(NL - 1, hi);
+    E->st_sc = scale;
+}
 void set_prefetch(Engine* E, int n) { opt_changed(E); E->o.prefetch = n; }
 void set_prefetch_mr(Engine* E, int on) { opt_changed(E); E->o.prefetch_mr = on; }
 void set_pf_early(Engine* E, int n) { opt_changed(E); E->o.pf_early = n; }   // R12: in-process A/B (frozen tier)
@@ -13155,6 +13222,8 @@ void set_runahead(Engine* E, int on) { opt_changed(E); E->runahead = on != 0; }
 
 void destroy(Engine* E) {
     cap_wait(E);
+    for (auto& c : E->cards)   // [dsv4-steer] (review L6)
+        if (c.d_stw) { DevGuard dg(c.dev); cudaFree(c.d_stw); c.d_stw = nullptr; }
     gm_profile_save(E);   // [dsv4-rel-gguf]
     dacc_score(E);
     rec_dump();

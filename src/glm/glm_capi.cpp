@@ -6,11 +6,44 @@
 #include "glm_cpu.h"
 
 using glm::Engine;
+using qsteer::SteerSel;
+// [glm-steer] activation steering vectors (QE_STEER / QE_STEER_DIR / QE_STEER_DEFAULT, src/steer.h) read before the long
+// load (a refused QE_STEER / QE_STEER_DEFAULT fails the start at once; the cards allocate them at load). GLM_LANE_DEFER
+// (the lossy deferral of the CPU lane's rows straight into the streams, opt-in) would bypass the projection: it is
+// turned off (a warning) while vectors are loaded (review M1). false: refused (reason printed)
+static bool steer_setup(Engine* e, const char* dir) {
+    try {
+        e->sv = qsteer::steer_load_env(glm::H, glm::NL, dir ? dir : "", &e->sdef);
+    } catch (const std::exception& ex) {
+        fprintf(stderr, "[glm] %s\n", ex.what());
+        return false;
+    }
+    for (auto& v : e->sv) fprintf(stderr, "[glm] %s\n", v.log_line().c_str());
+    e->sinfo = qsteer::steer_info_json(e->sv, e->sdef);
+    if (qsteer::steer_select(e->sv, e->sdef, -2, 1.f, -1, -1, -1, &e->dsel) != 0) e->dsel = SteerSel();
+    e->nsel = e->dsel;
+    return true;
+}
 extern "C" {
 void* glm_create(const char* dir, int ctx) {
     Engine* e = new Engine();
+    if (!steer_setup(e, dir)) { delete e; return nullptr; }
     e->load(dir, ctx);
+    e->st_nvec = (int)e->sv.size();
+    if (e->dsel.on()) e->steer_bind(e->dsel);  // (review L4) the check tool's forward / decode / generate alike
     return e;
+}
+// [glm-steer] check tool: the steering of the next passes (vec -1 off, -2 the default; scale, mode -1 / 0 / 1, layers
+// -1 -1 = the mode's default), for the following forward / decode / spec_start alike. 0 = set, -1 refused. The live
+// rows are not continued after a change (sp_hist dropped; review L4); the caller resets before a forward
+int glm_set_steer(void* h, int vec, float scale, int mode, int lo, int hi) {
+    Engine* e = (Engine*)h;
+    SteerSel q;
+    if (qsteer::steer_select(e->sv, e->sdef, vec, scale, mode, lo, hi, &q) != 0) return -1;
+    if (q != e->ssel) e->sp_hist.clear();
+    e->nsel = q;
+    e->steer_bind(q);
+    return 0;
 }
 // T tokens at the current position. am (T ints, optional): argmax per row. nl rows (lrows) of full logits into lout
 // [nl][VOCAB]; nl = -1: logits of the last row into lout.
@@ -134,9 +167,11 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     const int ctx = std::max(1024, std::min(max_t, cap));
     if (ctx != max_t) fprintf(stderr, "[glm] context %d (asked %d; GLM_MAX_CTX / the 262,144 cap)\n", ctx, max_t);
     Engine* e = new Engine();
+    if (!steer_setup(e, model_dir)) { delete e; return nullptr; }  // [glm-steer]
     e->want_devs = int_list(devices);
     e->want_ecols = int_list(split);
     e->load(model_dir, ctx);
+    e->st_nvec = (int)e->sv.size();
     // round 25: one dummy prefill at load, so the first request does not pay the first-use loads of the cuBLAS / CUDA
     // modules of the prefill kernels (lazy loading: 32K first 8.65 s vs 8.29 s for a second one; CUDA_MODULE_LOADING=EAGER
     // costs ~0.8 GB per card = -4.5 % slots). GLM_WARM = rows (0 = off); the cache goes back to the seed after it
@@ -185,11 +220,14 @@ struct SlotS {
     int pend_tok = -1;
     bool dead = false;
     double t_bound = 0, t_run = 0;
+    SteerSel sel;  // [glm-steer] the request's steering (qe_set_steering_ex before qe_start_begin / qe_start3)
 };
 constexpr int MASK_WORDS = (glm::VOCAB + 31) / 32;
 struct Slots {
     std::vector<SlotS> s;
     SlotS next;  // sampling of the next start (qe_set_sampling before qe_start3)
+    SteerSel nsel;          // [glm-steer] steering of the next start (qe_set_steering_ex; until the first call: the default)
+    bool nsel_set = false;
     int cur = 0, last = 0, newest = -1;
     unsigned long long clock = 0;
     bool virt = false;   // [glm-rel-slice] GLM_CONVS virtual slots time-sliced on one engine sequence
@@ -223,7 +261,12 @@ double now_ms() {
 void take(SlotS& d, const SlotS& src) {
     d.T = src.T; d.top_p = src.top_p; d.top_k = src.top_k; d.min_p = src.min_p; d.rng = src.rng;
 }
+SteerSel next_sel(Engine* e) {   // [glm-steer]
+    Slots& X = SL(e);
+    return X.nsel_set ? X.nsel : e->dsel;
+}
 void apply(Engine* e, const SlotS& q) {
+    e->nsel = q.sel;  // [glm-steer] the slot's steering for its start / re-prefill (a resume puts back its own)
     e->set_sampling(q.T, q.top_p, q.top_k, q.min_p, 1);
     e->srng = q.rng;
     e->sp_watch = q.watch;
@@ -340,8 +383,9 @@ int pick(Engine* e, const int* ids, int n) {
         if (X.s[s].active || X.s[s].pending) continue;
         const std::vector<int>& h = s == e->cur_seq ? e->sp_hist : e->eseq[s].sp_hist;
         const int pos = s == e->cur_seq ? e->pos : e->eseq[s].pos;
+        const SteerSel& ss = s == e->cur_seq ? e->ssel : e->eseq[s].ssel;   // [glm-steer] its rows' steering
         int l = 0;
-        if (pos > 0 && (int)h.size() == pos && n > pos && std::equal(h.begin(), h.end(), ids)) l = pos;
+        if (pos > 0 && ss == next_sel(e) && (int)h.size() == pos && n > pos && std::equal(h.begin(), h.end(), ids)) l = pos;
         if (l > bl || (l == bl && best >= 0 && X.s[s].use < X.s[best].use)) { bl = l; best = s; }
     }
     return best;
@@ -565,6 +609,7 @@ int qe_start3(void* h, const int* ids, int n, int k, unsigned long long affinity
     const int s = pick(e, ids, n);
     if (s < 0) return -1;
     take(X.s[s], X.next);  // sampling set before start3 applies to the new sequence
+    X.s[s].sel = next_sel(e);  // [glm-steer]
     if (X.virt) {
         if (!act(e, s)) return -1;
     } else {
@@ -700,6 +745,7 @@ int qe_start_begin(void* h, const int* ids, int n, int k, unsigned long long aff
     q.constrained = q.capture = q.watch = false;  // (qe_constrain / qe_watch_stops per request, after start_begin)
     q.lg_rows = 0;
     take(q, X.next);
+    q.sel = next_sel(e);  // [glm-steer]
     q.use = ++X.clock;
     X.newest = s;
     return s;
@@ -830,6 +876,22 @@ void qe_step_batch(void* h, const int* slots, int n, int* out, int* cnt) {
     }
 }
 int qe_vocab(void* h) { (void)h; return glm::VOCAB; }
+
+// ---- [glm-steer] activation steering, the server's tier-10 calls (server/steering.py SteeringMixin): the next start's
+// vector (index in qe_steer_info, -1 off, -2 the server default with its defaults), scale, mode (-1 default / 0 add /
+// 1 project), layers lo..hi (-1 -1: the mode's default). The slot keeps it; its cached states are keyed by it. 0 = set,
+// -1 = refused (unchanged)
+int qe_set_steering_ex(void* h, int vec, float scale, int mode, int lo, int hi) {
+    Engine* e = (Engine*)h;
+    Slots& X = SL(e);
+    SteerSel q;
+    if (qsteer::steer_select(e->sv, e->sdef, vec, scale, mode, lo, hi, &q) != 0) return -1;
+    X.nsel = q;
+    X.nsel_set = true;
+    return 0;
+}
+int qe_set_steering(void* h, int vec, float scale) { return qe_set_steering_ex(h, vec, scale, -1, -1, -1); }
+const char* qe_steer_info(void* h) { return ((Engine*)h)->sinfo.c_str(); }
 
 // ---- release track [glm-rel-mask]: grammar group (engine.py "grammar") and logprobs
 unsigned* qe_mask_buffer(void* h, int slot) {

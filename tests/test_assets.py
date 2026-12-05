@@ -177,7 +177,33 @@ def main():
                           ("signed", m8(q=bytes(N * K)), "w + 128"), ("byte", m8(pdt="I8", pshape=[N, K]), "weight_packed is I8")]:
         why = assets.check_27b_format(ckpt(t, name), {})
         assert why and want in why, (name, why)
+    # [gh35-w4-dtype] issue #35: an NVFP4 pack (U8 packed, F8_E4M3 per-16 scales), rows that differ, a short byte range
+    nv = {"a.weight_packed": ("U8", [N, K // 2], bytes(N * K // 2)), "a.weight_scale": ("F8_E4M3", [N, K // 16], bytes(N * K // 16))}
+    why = assets.check_27b_format(ckpt(nv, "nvfp4"), {})
+    assert why and "weight_packed is U8 [16, 1024]" in why, why
+    for name, t, want in [("rows", m8(extra={"a.weight_scale": ("BF16", [N // 2, K // 128], bytes(N * K // 128))}), "different row counts"),
+                          ("short", m8(q=centred[: N * K // 2]), "holds 16384 bytes")]:
+        why = assets.check_27b_format(ckpt(t, name), {})
+        assert why and want in why, (name, why)
     assert "sharded" in assets.check_27b_format(ckpt({}, "shards", shards=True), {})
+    # issue #35 follow-up: a header entry the checks cannot read refuses (it used to log "format check skipped" and start)
+    def broken(name, edit):
+        d = ckpt(m8(), name)
+        fp = os.path.join(d, "model.safetensors")
+        raw = open(fp, "rb").read()
+        n = struct.unpack("<Q", raw[:8])[0]
+        hdr = json.loads(raw[8:8 + n])
+        edit(hdr)
+        h = json.dumps(hdr).encode()
+        with open(fp, "wb") as f:
+            f.write(struct.pack("<Q", len(h)) + h + raw[8 + n:])
+        return d
+    for name, edit, want in [("nodtype", lambda h: h["a.weight_packed"].pop("dtype"), "a.weight_packed: header entry has no dtype"),
+                             ("noshape", lambda h: h["a.weight_scale"].update(shape=None), "a.weight_scale: shape is null"),
+                             ("nullent", lambda h: h.update({"a.weight_packed": None}), "a.weight_packed: header entry is null"),
+                             ("wsoff", lambda h: h["a.weight_shape"].pop("data_offsets"), "a.weight_shape: header entry has no data_offsets")]:
+        why = assets.check_27b_format(broken(name, edit), {})
+        assert why and want in why and "format check skipped" not in why, (name, why)
     env = {}
     assert assets.check_27b_format(ckpt(m8(kv=False), "nokv"), env) is None and env == {"QE_KV_FP8": "0"}, env
     env = {"QE_KV_SCALES": "x"}
@@ -217,6 +243,17 @@ def main():
     assert dflash_fetch.fetch_open is qe_env.fetch_open and lsa_map.fetch_open is qe_env.fetch_open
     assert dflash_fetch.set_env is qe_env.set_env
     print("environment writes vs fetch connections (ENV_LOCK): pass")
+
+    # [qformats] an imported checkpoint whose qengine_import.json rules an extra out: that one is not fetched
+    imp = os.path.join(tmp, "imported")
+    os.makedirs(imp)
+    with open(os.path.join(imp, "qengine_import.json"), "w") as f:
+        f.write('{"use_release_assets": {"mtp_ft": false, "token_rank": true}}')
+    serve(FILES)
+    used, env, log = run(imp, os.path.join(tmp, "cache_imp"), base)
+    assert set(used) == {"token_rank.bin"} and "QE_MTP_FILE" not in env, (used, env, log)
+    assert "model_mtp_ft.safetensors: not fetched" in log and "model_mtp_ft.safetensors" not in Handler.hits, log
+    print("imported checkpoint extras decision: pass")
     srv.shutdown()
     print("ALL PASS")
 

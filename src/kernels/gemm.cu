@@ -3316,7 +3316,17 @@ static size_t tl_alloc(void** p, size_t bytes, const char* what) {
     }
     thread_local int calls = 0;
     const bool fake = inj > 0 && ++calls == inj;
-    cudaError_t r = fake ? cudaErrorMemoryAllocation : cudaMalloc(p, bytes);
+    // [q4int2-cpws] a growth can come inside a graph capture on this thread (D3 server: a C worker's / TP rank's first
+    // larger prefill batch): cudaMalloc is not a stream operation, so it runs with this thread's capture mode relaxed
+    // for the call (the block is never freed, tl_retire keeps it: graphs that use it stay valid)
+    auto malloc_relaxed = [](void** q, size_t b) {
+        cudaStreamCaptureMode m = cudaStreamCaptureModeRelaxed;
+        (void)cudaThreadExchangeStreamCaptureMode(&m);
+        const cudaError_t e = cudaMalloc(q, b);
+        (void)cudaThreadExchangeStreamCaptureMode(&m);
+        return e;
+    };
+    cudaError_t r = fake ? cudaErrorMemoryAllocation : malloc_relaxed(p, bytes);
     // the engine frees memory (Flash-Next: resident expert groups to host memory, then its cached graphs) and the
     // growth is retried while the hook still frees something (VRAM taken by another process can need several rounds)
     for (int t = 0; t < 8 && r == cudaErrorMemoryAllocation && dev >= 0 && dev < kTlDevs && g_oom_hook[dev]; t++) {
@@ -3326,9 +3336,11 @@ static size_t tl_alloc(void** p, size_t bytes, const char* what) {
                 n > 0 ? "memory freed by the engine" : n == 0 ? "nothing left to free" : "inside a graph capture, nothing freed",
                 fake ? " (QE_TEST_TL_OOM)" : "");
         fflush(stderr);
-        r = cudaMalloc(p, bytes);
+        r = malloc_relaxed(p, bytes);
         if (n <= 0) break;
     }
+    if (r != cudaSuccess)
+        fprintf(stderr, "[gemm] GPU%d %s: growing to %.1f MB failed (%s)\n", dev, what, bytes / 1048576.0, cudaGetErrorString(r));
     CUDA_CHECK(r);
     return bytes;
 }

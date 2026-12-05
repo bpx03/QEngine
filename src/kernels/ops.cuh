@@ -324,6 +324,17 @@ struct DnConvIn {
     const float* ab = nullptr;
     const float* A = nullptr;
     const float* dt_bias = nullptr;
+    // [q4dnf] fp32 conv history [3][ch] plus *pn pending raw rows pend [n][ch] of a previous forward (the Flash /
+    // Qwen4 engine, k_dn_conv_par's inputs): prep variant whose q / k norms keep k_dn_qk's block_sum order (bitwise)
+    const float* hist32 = nullptr;
+    const float* pend = nullptr;
+    const int* pn = nullptr;
+    // [q4dnf-2b] prep variant with hist32 (the caller's QE_DNF_PREP2): 3 = 2-block prep with K2 / V2 on chip, 1 = 2-block
+    // prep parking K2 / V2 in the output slots, 0 = the 1-block F32 prep (review2 M2: the caller picks the default)
+    int prep2 = 0;
+    // [q4dnf-s64] scan auto-pick (review2 M3): true = 64-column scan when the 32-column grid needs a second wave (the
+    // Qwen4 caller); false = the old default (32-column scan with prefetch) unless QE_DN_SCAN2 forces one
+    bool scan_auto = false;
 };
 // Chunked delta rule (dn_chunk.cu) for prompts of at least dn_chunk_min() tokens (0 = off)
 int dn_chunk_min();

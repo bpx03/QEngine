@@ -13,6 +13,7 @@
 #include "../env.h"
 #include "flash.h"
 #include "../kernels/watchdog.cuh"
+#include "../idle_probe.cuh"
 #include <map>
 #include <cmath>
 #include <algorithm>
@@ -67,7 +68,14 @@ Worker::SlotState Worker::ws_state() const {
 }
 
 void Worker::state_pieces_of(int s, bool pend, std::vector<Piece>& out) {
+    ss_claim(s);  // [qfn-bdec-lend] (a lent block back first)
     // the bound slot's live state is in the workspace, the others' in their storage
+    if (s == cur_slot_ && ws_live_) { pieces_of(ws_state(), pend, out); return; }
+    pieces_of(slots_.at(s), pend, out);
+}
+
+void Worker::state_sizes_of(int s, bool pend, std::vector<Piece>& out) const {
+    // (the same layout as state_pieces_of; the addresses are not to be used)
     if (s == cur_slot_ && ws_live_) { pieces_of(ws_state(), pend, out); return; }
     pieces_of(slots_.at(s), pend, out);
 }
@@ -172,24 +180,35 @@ void Worker::alloc_slots() {
     }
     for (auto& q : slots_)
         for (auto* v : {&q.S, &q.conv_hist, &q.conv_pend, &q.rec_pend, &q.ple_hist, &q.ple_pend, &q.ik_tail}) v->assign(LAYERS + 1, nullptr);
+    // [qfn-bdec-lend] one block per slot (its pieces carved at 256-byte alignment): a slot without a conversation lends
+    // the block to the expert cache (ec_init / ss_release), taken back zeroed on its first touch (ss_claim)
+    ss_regs_.assign(ns, {nullptr, 0});
     for (int s = 0; s < ns; s++) {
         SlotState& q = slots_[s];
-        for (int li = 0; li <= LAYERS; li++) {
-            Layer& L = li < LAYERS ? L_[li] : mtp_;
-            if (li == LAYERS && !has_mtp_) break;
-            auto get = [&](float* p0, size_t bytes) -> float* {
-                if (!p0) return nullptr;
-                float* p = (float*)dalloc(bytes);
-                CUDA_CHECK(cudaMemset(p, 0, bytes));
-                return p;
-            };
-            q.S[li] = get(L.S, (size_t)vl * DK * DV * 4);
-            q.conv_hist[li] = get(L.conv_hist, (size_t)3 * ch * 4);
-            q.conv_pend[li] = get(L.conv_pend, (size_t)MAXP * ch * 4);
-            q.rec_pend[li] = get(L.rec_pend, (size_t)2 * MAXP * vl * DREC_BYTES);
-            q.ple_hist[li] = get(L.ple_hist, (size_t)9 * RW * 4);
-            q.ple_pend[li] = get(L.ple_pend, (size_t)MAXP * RW * 4);
-            q.ik_tail[li] = get(L.ik_tail, (size_t)IDX_TAIL * IDX_HD * 4);
+        for (int pass = 0; pass < 2; pass++) {
+            size_t off = 0;
+            char* const blk = ss_regs_[s].first;
+            for (int li = 0; li <= LAYERS; li++) {
+                Layer& L = li < LAYERS ? L_[li] : mtp_;
+                if (li == LAYERS && !has_mtp_) break;
+                auto get = [&](float* p0, size_t bytes) -> float* {
+                    if (!p0) return nullptr;
+                    float* p = pass ? (float*)(blk + off) : nullptr;
+                    off += (bytes + 255) & ~(size_t)255;
+                    return p;
+                };
+                q.S[li] = get(L.S, (size_t)vl * DK * DV * 4);
+                q.conv_hist[li] = get(L.conv_hist, (size_t)3 * ch * 4);
+                q.conv_pend[li] = get(L.conv_pend, (size_t)MAXP * ch * 4);
+                q.rec_pend[li] = get(L.rec_pend, (size_t)2 * MAXP * vl * DREC_BYTES);
+                q.ple_hist[li] = get(L.ple_hist, (size_t)9 * RW * 4);
+                q.ple_pend[li] = get(L.ple_pend, (size_t)MAXP * RW * 4);
+                q.ik_tail[li] = get(L.ik_tail, (size_t)IDX_TAIL * IDX_HD * 4);
+            }
+            if (!pass && off) {
+                ss_regs_[s] = {(char*)dalloc(off), off};  // (dalloc zeroes it)
+                lend_own_.push_back({(uintptr_t)ss_regs_[s].first, 0});
+            }
         }
     }
     kvb_.clear();
@@ -241,11 +260,14 @@ void Worker::alloc_slots() {
     CUDA_CHECK(cudaMemset(svh_, 0, (size_t)ns * 2 * 4));
     svpos_.assign(ns, 0);
     kvrb_d_ = (int*)dalloc((size_t)ns * 4);
-    bseg_d_ = (int*)dalloc((size_t)2 * MAXM * 4);
+    bseg_d_ = (int*)dalloc((size_t)kBsegWords * 4);
     CUDA_CHECK(cudaHostAlloc((void**)&kvrb_h_, (size_t)ns * 4, cudaHostAllocDefault));
-    CUDA_CHECK(cudaHostAlloc((void**)&bseg_h_, (size_t)2 * MAXM * 4, cudaHostAllocDefault));
+    CUDA_CHECK(cudaHostAlloc((void**)&bseg_h_, (size_t)kBsegWords * 4, cudaHostAllocDefault));
     memset(kvrb_h_, 0, (size_t)ns * 4);
-    memset(bseg_h_, 0, (size_t)2 * MAXM * 4);
+    memset(bseg_h_, 0, (size_t)kBsegWords * 4);
+    bsrow_h_ = bseg_h_ + 2 * MAXM;
+    for (int i = 0; i <= MAXM; i++) bseg_h_[kBsegId + i] = i;  // one row per segment (chain passes)
+    rjb_ = (int*)dalloc((size_t)MAXM * 4);
     for (int** q : {&rpos_, &rbase_, &rslot_, &bvt_, &bpn_, &chpos_, &chbase_, &bacc_}) *q = (int*)dalloc((size_t)MAXM * 4);
     bdr_ = (int*)dalloc((size_t)MAXM * MAXM * 4);
     CUDA_CHECK(cudaMemset(bdr_, 0, (size_t)MAXM * MAXM * 4));
@@ -256,6 +278,17 @@ void Worker::alloc_slots() {
     CUDA_CHECK(cudaHostGetDevicePointer((void**)&bem_, bem_h_, 0));
     blk_ = env_int("FLASH_BATCH_LOOKUP", 1) && !p_.pp();  // (pipeline stages: lookup drafts not wired yet)
     blk_min_ = env_int("FLASH_BATCH_LK_MIN", blk_min_);
+    // [q35-lookup] a match of >= FLASH_BLK_HI tokens gives the segment up to FLASH_BLK_LMAX lookup drafts (more rows than
+    // the others) in its next batched step; 0: off (every segment k + 1 rows, as before)
+#ifdef QE_Q35
+    // Qwen4-35B, 1 card, 4 x 64K edit-shaped follow-ups: off 507.8 tok/s, hi 12 / lmax 8 660.6, hi 12 / lmax 16 614.4,
+    // hi 24 / lmax 16 568.9, hi 8 520.7; c4 agent 563.7 -> 606.7; explain-shaped 4 x 64K 480.0 -> 472.6 (round noise)
+    blk_hi_ = env_int("FLASH_BLK_HI", 12);
+    blk_lmax_ = std::clamp(env_int("FLASH_BLK_LMAX", 8), 0, MAXP - 1);
+#else
+    blk_hi_ = env_int("FLASH_BLK_HI", 0);
+    blk_lmax_ = std::clamp(env_int("FLASH_BLK_LMAX", 16), 0, MAXP - 1);
+#endif
     if (blk_ && ns > 1) {
         hdb_ = (int*)dalloc((size_t)ns * ((size_t)max_ctx_ + 64) * 4);
         hnb_ = (int*)dalloc((size_t)ns * 4);
@@ -268,8 +301,8 @@ void Worker::alloc_slots() {
         blk_ = false;
     }
     if (ns > 1 && p_.rank == 0)
-        fprintf(stderr, "[flash] %d sequence slots: %.0f MB of recurrent state per extra slot and card\n", ns,
-                (36.0 * vl * DK * DV * 4 + 36.0 * (3 + MAXP) * ch * 4 + 36.0 * 2 * MAXP * vl * DREC_BYTES + 10.0 * RW * 4 + 17.0 * RW * 4) / 1e6);
+        fprintf(stderr, "[flash] %d sequence slots: %.0f MB of recurrent state per extra slot and card (lent to the expert cache while "
+                "the slot holds no conversation%s)\n", ns, ss_regs_[0].second / 1e6, env_int("FLASH_SS_LEND", 1) ? "" : ": off, FLASH_SS_LEND=0");
 }
 
 void Worker::bind_slot(int s, int base) {
@@ -287,6 +320,9 @@ void Worker::bind_slot(int s, int base) {
 
 // workspace <-> slot storage (D2D, ~70 MB per card)
 void Worker::ws_copy(int s, bool to_storage) {
+    // (loading claims the block; a write-back goes to the bound slot, which is never lent: no claim, so a slot released
+    // while bound is lent once it is unbound: review L2)
+    if (!to_storage) ss_claim(s);
     std::vector<Piece> w, q;
     pieces_of(ws_state(), true, w);
     pieces_of(slots_.at(s), true, q);
@@ -311,6 +347,7 @@ void Worker::ws_ensure() {
 // back to its storage), its KV region start into rbcur_. Graphs do not change.
 void Worker::use_slot(int s, int base) {
     CHECK(s >= 0 && s < (int)slots_.size(), "flash: slot %d of %zu", s, slots_.size());
+    ss_claim(s);  // [qfn-bdec-lend] the slot to bind (its storage is read below)
     if (s == cur_slot_ && base == cur_base_) return;
     CUDA_CHECK(cudaSetDevice(dev_));
     CUDA_CHECK(cudaStreamSynchronize(st_));
@@ -701,6 +738,7 @@ done:
 
 void Worker::reset_slot(int s) {
     CUDA_CHECK(cudaSetDevice(dev_));
+    ss_claim(s);
     std::vector<Piece> ps;
     pieces_of(slots_.at(s), true, ps);
     if (s == cur_slot_ && ws_live_) pieces_of(ws_state(), true, ps);
@@ -746,12 +784,61 @@ void Worker::kv_move(int from, int to, int ntok) {
 }
 
 
+#ifdef QE_IDLE_PROBE
+// [q35-idle] SM-occupancy window: graph launches FLASH_IDLE_L0 .. FLASH_IDLE_L0 + FLASH_IDLE_N - 1 of this card record
+// every instrumented block (idle_probe.cuh); the records go to FLASH_IDLE_OUT.<dev>.bin (header: magic, count, SMs).
+static void idle_probe_tick(int dev) {
+    static const int l0 = env_int("FLASH_IDLE_L0", 0), nl = env_int("FLASH_IDLE_N", 12);
+    static const unsigned cap = (unsigned)env_int("FLASH_IDLE_CAP", 4 << 20);
+    struct St { int calls = 0; IdleCtl c{}; };
+    static St st[16];
+    if (l0 <= 0 || dev < 0 || dev >= 16) return;
+    St& s = st[dev];
+    ++s.calls;
+    if (s.calls == l0) {
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMalloc(&s.c.buf, (size_t)cap * sizeof(IdleRec)));
+        CUDA_CHECK(cudaMalloc(&s.c.cnt, 4));
+        CUDA_CHECK(cudaMemset(s.c.cnt, 0, 4));
+        s.c.cap = cap;
+        idle_probe_set(s.c);
+        CUDA_CHECK(cudaDeviceSynchronize());
+    } else if (s.calls == l0 + nl) {
+        CUDA_CHECK(cudaDeviceSynchronize());
+        IdleCtl off{};
+        idle_probe_set(off);
+        unsigned n = 0;
+        CUDA_CHECK(cudaMemcpy(&n, s.c.cnt, 4, cudaMemcpyDeviceToHost));
+        const unsigned k = n < cap ? n : cap;
+        std::vector<IdleRec> h(k);
+        CUDA_CHECK(cudaMemcpy(h.data(), s.c.buf, (size_t)k * sizeof(IdleRec), cudaMemcpyDeviceToHost));
+        int sms = 0;
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        const char* o = env_str("FLASH_IDLE_OUT") ? env_str("FLASH_IDLE_OUT") : "idle";
+        char path[512];
+        snprintf(path, sizeof(path), "%s.%d.bin", o, dev);
+        if (FILE* f = fopen(path, "wb")) {
+            const unsigned hdr[4] = {0x31454449u, k, (unsigned)sms, n};
+            fwrite(hdr, 4, 4, f);
+            fwrite(h.data(), sizeof(IdleRec), k, f);
+            fclose(f);
+        }
+        fprintf(stderr, "[q35-idle] GPU%d: %u block records (%u issued) -> %s\n", dev, k, n, path);
+        CUDA_CHECK(cudaFree(s.c.buf));
+        CUDA_CHECK(cudaFree(s.c.cnt));
+    }
+}
+#endif
+
 // graph launch with little free memory: a launch that fails as out of memory (nothing was enqueued) drops every
 // cached graph of the card (e included) and returns false; the caller then runs the same kernels eagerly. Never aborts.
 // Test hook FLASH_TEST_GRAPH_LAUNCH_OOM=n: the n-th graph launch of each card (1-based) fails as out of memory.
 bool Worker::launch_graph(cudaGraphExec_t& e) {
     static const int inj = env_int("FLASH_TEST_GRAPH_LAUNCH_OOM", 0);
     const bool fake = inj > 0 && ++glaunch_calls_ == inj;
+#ifdef QE_IDLE_PROBE
+    idle_probe_tick(dev_);
+#endif
     cudaError_t r = fake ? cudaErrorMemoryAllocation : cudaGraphLaunch(e, st_);
     if (r == cudaErrorMemoryAllocation && oom_reserve_free()) {  // the emergency reserve first (nothing was enqueued)
         (void)cudaGetLastError();

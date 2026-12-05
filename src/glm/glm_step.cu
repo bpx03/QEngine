@@ -382,7 +382,62 @@ __global__ void k_wait_add(const MoeOut* out, const unsigned* seq, float* part, 
     }
 }
 
+// [glm-steer] activation steering of one sub-block write y = a[row] (T rows, grid T, 256 threads, 4 float4 per thread),
+// block blk of layer l, by the selection sel = (vec, mode, lo, hi, scale bits) of the rows' sequence (device memory:
+// read at run time, so a step graph serves every selection): project (mode 1) y -= s (y . w) w (w = sqrt(alpha) d;
+// the block sum in a fixed order: deterministic, the same on every card), add (mode 0, the MLP / MoE write only)
+// y += s w (w = alpha v). Off (vec -1) or l outside lo..hi: nothing written.
+__global__ void __launch_bounds__(256) k_steer_w(float* a, const float* __restrict__ stw, const int* __restrict__ sel, int l,
+                                                 int blk) {
+    const int vec = sel[0], mode = sel[1];
+    if (vec < 0 || l < sel[2] || l > sel[3] || (mode == 0 && blk != 1)) return;
+    const float sc = __int_as_float(sel[4]);
+    constexpr int NK = H / 4 / 256;
+    static_assert(H % 1024 == 0, "k_steer_w: whole float4 per thread");
+    __shared__ float red[8];
+    const int tid = threadIdx.x;
+    float4* v4 = reinterpret_cast<float4*>(a + (size_t)blockIdx.x * H);
+    const float4* w4 = reinterpret_cast<const float4*>(stw + (((size_t)vec * 2 + mode) * NL + l) * H);
+    float4 x[NK], w[NK];
+#pragma unroll
+    for (int k = 0; k < NK; k++) { x[k] = v4[tid + 256 * k]; w[k] = w4[tid + 256 * k]; }
+    float c = sc;
+    if (mode == 1) {
+        float d = 0.f;
+#pragma unroll
+        for (int k = 0; k < NK; k++) d += x[k].x * w[k].x + x[k].y * w[k].y + x[k].z * w[k].z + x[k].w * w[k].w;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+        if ((tid & 31) == 0) red[tid >> 5] = d;
+        __syncthreads();
+        float t = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; i++) t += red[i];
+        c = -sc * t;
+    }
+#pragma unroll
+    for (int k = 0; k < NK; k++) {
+        x[k].x += c * w[k].x; x[k].y += c * w[k].y; x[k].z += c * w[k].z; x[k].w += c * w[k].w;
+        v4[tid + 256 * k] = x[k];
+    }
+}
+
 // ---------------------------------------------------------------- worker side
+void Worker::steer_w(int l, int blk, int T, int seq) {
+    if (!stv || !d_stw || T <= 0 || l < 0 || l >= NL) return;
+    k_steer_w<<<T, 256, 0, st>>>(sum, d_stw, d_stsel + 8 * seq, l, blk);
+}
+void Engine::steer_bind(const qsteer::SteerSel& s) {
+    ssel = s;
+    if (!st_nvec) return;
+    float sc = s.scale;
+    int b[8] = {s.on() ? s.vec : -1, s.mode, s.lo, s.hi, 0, 0, 0, 0};
+    memcpy(&b[4], &sc, 4);
+    run_all([&](Worker& w) {   // (between engine calls: the cards are idle, the copy is ordered before the next pass)
+        CUDA_CHECK(cudaMemcpyAsync(w.d_stsel + 8 * cur_seq, b, sizeof b, cudaMemcpyHostToDevice, w.st));
+        CUDA_CHECK(cudaStreamSynchronize(w.st));
+    });
+}
 
 static long long rt_ns() {
     timespec t;
@@ -573,6 +628,7 @@ __global__ void k_set_posb(int* pb, const int* p, int a) { *pb = *p + a; }
 // c > 1: one step over the rows of two sequences (ma rows of sequence 0 at rows [0, ma), mb of sequence 1 after them)
 void Worker::pair_body(int ma, int mb) {
     const int m = ma + mb, s0 = cur_seq;
+    // [glm-steer] stv (pair_step): each sequence's rows by its own selection (read on the device)
     k_seq_inc<<<1, 1, 0, st>>>(d_seq);
     ar_idx = E->p2p && env_int("GLM_AR_P2P", 1) ? 0 : -1;
     CUDA_CHECK(cudaMemcpyAsync(d_tok, E->h_tok, (size_t)m * 4, cudaMemcpyHostToDevice, st));
@@ -597,7 +653,11 @@ void Worker::pair_body(int ma, int mb) {
     CUDA_CHECK(cudaMemcpyAsync(E->h_am2 + (size_t)p.rank * 4 * MR, d_am2, (size_t)m * 8, cudaMemcpyDeviceToHost, st));
 }
 void Worker::pair_step(int ma, int mb) {
-    run_graph(gpair[ma][mb], st, [&] { pair_body(ma, mb); }, E->use_graph);
+    // [glm-steer] (review L2) the steered variant only while either sequence is steered
+    const bool v = E->st_nvec > 0 && (E->ssel.on() || E->eseq[1 - E->cur_seq].ssel.on());
+    stv = v;
+    run_graph((v ? gpair_v : gpair)[ma][mb], st, [&] { pair_body(ma, mb); }, E->use_graph);
+    stv = false;  // [glm-steer]
     CUDA_CHECK(cudaStreamSynchronize(st));
 }
 
@@ -620,6 +680,7 @@ void Worker::wave_body(int m, int wa, bool pair) {
         if (Y.mla) mla_dec(l, T, pair || !g ? d_pos : d_posb);
         else kda(l, T, 0, true, pair ? 0 : r0);
         allreduce(T);
+        steer_w(l, 0, T, pair ? g : cur_seq);  // [glm-steer]
         glm::merge(R, post, comb, sum, T, st);
     };
     auto pre = [&](int l, int g) {
@@ -637,6 +698,7 @@ void Worker::wave_body(int m, int wa, bool pair) {
         view(r0);
         moe_post(l, T);
         allreduce(T);
+        steer_w(l, 1, T, pair ? g : cur_seq);  // [glm-steer]
         glm::merge(R, post, comb, sum, T, st);
     };
     int l0 = 0;
@@ -656,6 +718,7 @@ void Worker::wave_body(int m, int wa, bool pair) {
                         else kda(l0, T, 0, true, 0);
                     } else mlp(l0, T);
                     allreduce(T);
+                    steer_w(l0, blk, T, g);  // [glm-steer]
                     glm::merge(R, post, comb, sum, T, st);
                 }
             }
@@ -672,6 +735,7 @@ void Worker::wave_body(int m, int wa, bool pair) {
                 else kda(l0, m, 0, true);
             } else mlp(l0, m);
             allreduce(m);
+            steer_w(l0, blk, m, cur_seq);  // [glm-steer] (pair: the dense layers run per sequence above)
             glm::merge(R, post, comb, sum, m, st);
         }
     }
@@ -814,6 +878,7 @@ void Worker::step_body(int m, bool samp) {
             }
             stampl(l, blk ? 8 : 7);
             if (!blk) stamp(9);
+            steer_w(l, blk, m, cur_seq);  // [glm-steer] the sub-block's write (lane rows included) before the merge
             const float* fnn = blk == 0 ? Y.hc_fn[1] : l + 1 < E->nl ? L[l + 1].hc_fn[0] : nullptr;
             if (E->fuse_bnd && fnn) {  // merge + the next block's mHC in one kernel
                 Layer& Z = blk == 0 ? Y : L[l + 1];
@@ -1050,8 +1115,10 @@ void Worker::commit_body() {
 }
 
 void Worker::step(int m) {
-    if (E->samp_T > 0) run_graph(gstep_s[m - 1], st, [&] { step_body(m, true); }, E->use_graph);
-    else run_graph(gstep[m - 1], st, [&] { step_body(m); }, E->use_graph);
+    stv = E->steer_on();  // [glm-steer] the steered variants carry the steering kernels; the plain ones stay as they were
+    if (E->samp_T > 0) run_graph((stv ? gstep_vs : gstep_s)[m - 1], st, [&] { step_body(m, true); }, E->use_graph);
+    else run_graph((stv ? gstep_v : gstep)[m - 1], st, [&] { step_body(m); }, E->use_graph);
+    stv = false;
     CUDA_CHECK(cudaStreamSynchronize(st));
 }
 void Worker::commit() {
@@ -1062,6 +1129,8 @@ void Worker::commit() {
 void Engine::bind_seq(int s) {
     if (s == cur_seq) return;
     EngSeq& o = eseq[cur_seq];
+    o.ssel = ssel;  // [glm-steer] (each sequence's device row stays: d_stsel[s] was written while s was bound)
+    ssel = eseq[s].ssel;
     o.pos = pos; o.sp_t = sp_t; o.sp_k = sp_k; o.sp_kcur = sp_kcur; o.sp_reused = sp_reused; o.last_tok = last_tok;
     for (int i = 0; i < MR; i++) { o.sp_d[i] = sp_d[i]; o.sp_c[i] = sp_c[i]; }
     o.sp_hist.swap(sp_hist);
@@ -2403,6 +2472,10 @@ void Engine::coord_start() {
     }
     if (lane_defer && ar_early) {  // review r16 L1: the GLM_AR_EARLY body adds only the lane's first output
         fprintf(stderr, "[glm] GLM_LANE_DEFER=%d is not supported with GLM_AR_EARLY=1: deferral off\n", lane_defer);
+        lane_defer = 0;
+    }
+    if (lane_defer && st_nvec > 0) {  // [glm-steer] (review M1) the deferred lane rows would bypass the steering projection
+        fprintf(stderr, "[glm] GLM_LANE_DEFER=%d is not supported with steering vectors loaded: deferral off\n", lane_defer);
         lane_defer = 0;
     }
     defer_w = (float)env_double("GLM_DEFER_W", 0.0);

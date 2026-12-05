@@ -113,6 +113,7 @@ keep-alive and the log file are under [Failure handling](#failure-handling-and-h
 | `QE_ARCHIVE_THP` | `1` | The 27B's host archive pool (idle conversations kept in RAM) asks for 2 MB pages on its slabs before they are registered with the driver. With 4 KB pages the registration covers millions of pages and every decode step got about 1.5 ms slower. `0` uses 4 KB pages. Unlike `FLASH_PIN_THP`, the default is on: the archive is filled in the background after start, so a fragmented host costs load time there, not decode speed. | Rarely; only to compare page sizes. |
 | `FLASH_ARCHIVE_THP` | `1` | The same for Flash-Next's host archive pool (`FLASH_KV_ARCHIVE_GB`). `0` uses 4 KB pages. | Rarely; only to compare page sizes. |
 | `FLASH_CE_PREWAIT` | `1` | With `FLASH_COMM=ce`: one GPU block waits for the other cards' attention data before the kernel that uses it, only where a kernel runs next to the transfers; `2` = always. | `0` only for debugging. |
+| `FLASH_QPF_CE` | `1` | With `FLASH_COMM=ce` (or `auto` picking the copy engine): prompt rows with block selection use the same attention kernel as on the P2P and host-staged paths, so the choice of transport does not change the output; same prefill speed. `0` restores the per-row kernel of earlier releases, which gives other values for long prompts over the copy engine. | `0` only for debugging. |
 | `QE_AR_SPLIT` | `1` | Decode all-reduces without a fused norm (Flash-Next) spread each row over several 128-thread blocks, so more SMs send and poll; same results. | `0` restores one block per row (only for debugging). |
 | `QE_AG_LL` | `1` | With peer access (both models): the small all-gathers of each decode step (argmax, top-k, lookup agreement) go GPU to GPU as tagged words instead of through host memory; same results. | `0` restores the host-memory path (only for debugging). |
 | `QE_SAMPLE_PAR` | `1` | Sampled replies (both models): the verify rows of a speculative step are sampled in parallel, one GPU block per row (27B acceptance: one warp per row), instead of one after another; the emitted tokens are the same. With a presence or frequency penalty (the non-thinking default is presence 1.5) Flash-Next decodes about 13 % faster at 8 concurrent replies, and the 27B's per-step acceptance drops from about 0.28 ms to 0.01 ms. | `0` restores the serial sampling (only for debugging). |
@@ -130,6 +131,14 @@ keep-alive and the log file are under [Failure handling](#failure-handling-and-h
 | `FLASH_MTPB_KV` | `1` | With MTP drafts on, prefill batches that do not end the prompt fill only the draft layer's attention cache instead of running the whole draft layer; the output is the same. `0`: the whole draft layer in every batch. | `0` only to rule the feature out while debugging. |
 | `FLASH_MTP_1ROW` | `1` | With MTP drafts on, the batch that ends a prompt longer than 512 tokens fills the draft layer's attention cache for all its rows but runs the rest of the draft layer only for the last row, the one that makes the first draft (about 3 % faster time to first token at 4K); the output is the same. `0`: the whole draft layer for every row. | `0` only to rule the feature out while debugging. |
 | `FLASH_EC_SCAN_FULL` | `0` | Expert cache: before each decode step the engine picks the groups to copy into VRAM and their victims in one pass over the cache slots (same choice as before, less host time between steps). `1`: the older full lists. | `1` only to rule the feature out while debugging. |
+| `FLASH_SS_LEND` | `1` | Expert cache: a conversation slot that holds no conversation (of the `FLASH_MAX_SEQS` slots) lends its recurrent-state memory (about 69 MB per slot and card on 3 cards) to the expert cache; the slot takes it back, zeroed, when a conversation starts in it. Fewer expert groups are read from host RAM while fewer conversations run than there are slots (measured, 3 cards, short context: 8 concurrent sequences 25.6 -> 23.9 ms per decode step, 4 sequences 17.5 -> 16.5 ms, one 9.49 -> 9.31 ms), with the same output. Off in `FLASH_PAR=pp` / `pptp`. | `0` turns the lending off (only for debugging). |
+| `FLASH_ROUTER_KS`, `FLASH_DNAB_KS` | `2`, `4` | Flash-Next batched decode steps of 17 to 32 rows with at least two conversations: the router and the DeltaNet a/b projections split their inner dimension over 2 / 4 blocks per output tile, so more SMs work on these small matrices (8 concurrent sequences: 24.3 -> 23.6 ms per decode step). The sums run in another order; next-token KL against BF16 stayed level (0.113 vs 0.114). Off in the `FLASH_ATTN_CHUNK=1` mode. | `1` turns a split off. |
+| `FLASH_JOBS_NB` | `16` | Flash-Next batched decode steps (more than 8 rows): the per-layer list of expert jobs is built on this many thread blocks instead of one. The list is the same, so results are bit-identical; the job builder takes 8.1 -> 5.9 us per layer at 8 concurrent sequences. | `1`: the one-block builder. |
+| `FLASH_BLOOKAHEAD` | `1` | Flash-Next batched decode: after a step of every decoding conversation, the next step for the same conversations is queued before the tokens go back to the server, so the GPUs run it while the server handles the tokens (as the single-conversation lookahead does). Not after an end token, at a reply's token limit, near a stop string, while a prompt is being prefilled, or with a grammar-constrained reply. Output is the same. | `0`: no batched lookahead. |
+| `FLASH_QX16_B` | `1` | Flash-Next batched decode: the attention query rows go to the other cards as fp16 (the values the attention converts them to anyway), half the bytes of fp32. Results are bit-identical. | `0`: fp32 query rows. |
+| `FLASH_QX_SIDE_B` | `1` | Flash-Next batched decode: the attention query exchange runs on a side stream beside the block-selection kernels instead of before them. Results are bit-identical. | `0`: on the main stream. |
+| `FLASH_EC_LATE` | `1` | Flash-Next batched decode: the expert-cache admissions (which host-resident expert groups to copy to the GPU) are decided after the step is launched, so the GPUs do not wait for that host work. Only what is cached changes, not the results. | `0`: decided before the launch. |
+| `FLASH_HCL2B` | `1` | Flash-Next batched decode (more than 8 rows): the next hyper-connection read's weights are prefetched into L2 while the all-reduce runs. Results are bit-identical. | `0`: no prefetch in batched steps. |
 | `FLASH_PF_TAIL_MERGE` | `1` | Prefill: when a batch's last 512-row chunk is very small (32 rows or fewer), its rows are grouped with the chunk before for the cross-card collectives, so the batch keeps the fast sequence-parallel path (a 4,097-token prompt about 35 % faster, same output). The same rule applies to batches shared by several prompts, which no longer fall back to one batch per prompt when the last piece is tiny (2 cards: about 11 % faster on such bursts). `0`: the older grouping. | `0` only to rule the feature out while debugging. |
 | `FLASH_PF_AHEAD` | `1` | Prefill: the next batch's n-gram input rows are built on a helper thread while the current batch runs on the GPUs, in pinned memory the cards copy from directly; the GPUs no longer wait about 8 ms for the host between batches (time to first token 1-2 % lower at 8K-90K, same output). `0`: rows built between batches as before. | `0` only to rule the feature out while debugging. |
 | `FLASH_MTP_CONF` | `1` | One conversation decoding alone: the number of MTP drafts per step follows the draft head's confidence: at least `FLASH_MTP_CONF_KMIN` (`3`), more while the product of its top-1 probabilities stays at or above `FLASH_MTP_TAU` (`0.60`), at most `FLASH_MTP_CONF_KMAX` (`5`). Faster single-stream replies; batched steps are unchanged. Greedy text can differ at near-ties, because the verify width changes. Off in `FLASH_PAR=pp`, and off by itself (one log line) when the tensor-parallel cards differ in compute capability. With it on, an `FLASH_MTP_K` above 5 is capped at 5 after the first step, and one below 3 turns it off. | `0`: a fixed number of drafts per step, as in 1.3.5.9. |
@@ -508,7 +517,7 @@ the block mode, which uses the same index map without the paper's training for b
 | `QE_LOOKUP` | `1` | Lookup drafts from the token history (`0` = off). |
 | `QE_HOST_CE` | `2` | Without P2P: the prefill all-reduce copies its rows through pinned host memory by DMA (3 cards). `1` uses the driver's peer copies, `0` the pre-1.3.4 path. |
 | `QE_KV_SPLIT` | auto | Position split of the KV heads 1 and 2 (3 cards with P2P only); `0` = the old layout. |
-| `QE_STEER`, `QE_STEER_DIR`, `QE_STEER_DEFAULT` | - | Activation steering (both models), see [Activation steering](#activation-steering). |
+| `QE_STEER`, `QE_STEER_DIR`, `QE_STEER_DEFAULT` | - | Activation steering (Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Inkling-2-Mini), see [Activation steering](#activation-steering). |
 
 **One or two cards (27B).** Every slot holds its DeltaNet state (on one card about 0.3 GB, the KV pool of about 9K
 tokens). On one card the default `QE_MAX_SEQS=16` starts, but the slots leave each conversation only a small part of
@@ -1029,13 +1038,14 @@ GPU in `CUDA_VISIBLE_DEVICES`).
 
 ## Activation steering
 
-Both engines can steer the model with control vectors: a direction per layer that is added to the residual stream at
-a layer's output (`add`), or whose component is removed from it (`project`). A vector changes one documented trait of
+Qwen3.8-27B, Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash and Inkling-2-Mini can steer the model with control vectors: a direction per
+layer (or one direction for all layers) that is added to the residual stream at a layer's output (`add`), or whose
+component is removed from it (`project`). A vector changes one documented trait of
 the replies (for example the answer language or the tone) without changing the prompt.
 
 ### Loading vectors
 
-Vectors are loaded when the server starts; a vector that fails a check stops the start with the reason. Without these
+Vectors are loaded when the server starts; a vector that fails a check is not loaded (see below), and one asked for explicitly stops the start with the reason. Without these
 variables nothing is loaded and the engine runs exactly as without the feature.
 
 | variable | meaning |
@@ -1050,21 +1060,45 @@ The log shows one line per vector (`steering: <file>, mode=…, layers lo..hi �
 
 - **`<name>.gguf`**: a llama.cpp control-vector file: GGUF version 3, `general.architecture = "controlvector"`,
   `controlvector.layer_count`, and one F32 tensor `direction.<L>` of shape `[hidden_size]` per layer `L` (a contiguous
-  range; 27B: hidden size 5120, layers 0..63; Flash-Next: 2560, layers 0..47). `direction.L` acts at the output of
-  layer `L`.
+  range; 27B: hidden size 5120, layers 0..63; Flash-Next: 2560, layers 0..47; DeepSeek-V4.1-Flash: 5120, layers
+  0..39; GLM-5.3-Flash: 4096, layers 0..44; Inkling-2-Mini: 2304, layers 0..47 = the 48 layer visits, see below). `direction.L` acts at layer `L`. With the sidecar's `"dir": "shared"` the file holds exactly one tensor
+  (`controlvector.layer_count` 1, any index) and that one direction applies at every layer (a directional-ablation
+  vector fitted at one layer); layer ranges then cover all layers of the model.
 - **`<name>.json`** (the sidecar), required: `direction` (how the vector was measured), `effects.intended` (the
   behaviour change it is meant to cause), `mode` (`"add"` or `"project"`, the default mode). Optional: `name`,
   `description`, `scale` (default 1), `layer_range` `[lo, hi]`, `per_layer_strength` `{"L": alpha}`, `modes`
   (`{"<other mode>": {"layer_range", "scale", "per_layer_strength"}}`), `hidden_size`, `compatibility.model`
   (one checkpoint or a list: matched against the checkpoint's `qengine_checkpoint` in its `config.json`, e.g.
   `bpx03/Qwen3.8-Flash-Next-QEngine@1.3.4.1`; checkpoints without that field are matched by directory name),
-  `vector_file_sha256` (checked when present), `dir` (only `"per-layer"`).
+  `vector_file_sha256` (checked when present), `dir` (`"per-layer"`, the default, or `"shared"`). For a GGUF model
+  directory without `config.json` (DeepSeek-V4.1-Flash) `compatibility.model` is matched against the directory name
+  (e.g. `Maya-S`).
 
 Per row and per layer `L` in the selected range, with `h` the residual after layer `L`:
 
 - `add`: `h ← h + scale · alpha_L · v_L`;
 - `project`: `h ← h − scale · alpha_L · (h · v̂_L) v̂_L` with `v̂_L` the unit direction (`scale` 1 removes the
   component completely).
+
+DeepSeek-V4.1-Flash keeps 4 hyper-connection streams per token instead of one residual. There `project` removes the
+direction from every write into them: the attention output and the MoE output (shared and routed experts, including the
+CPU-computed ones) of every steered layer become `y − scale · alpha_L · (y · v̂_L) v̂_L` before they enter the streams,
+on every path (decode, draft verification, prompt chunks, all cards). `add` adds `scale · alpha_L · v_L` to each of the
+4 streams at the layer's output. The DSpark draft head is not steered.
+
+GLM-5.3-Flash has 4 such streams too and is steered the same way: `project` removes the direction from every
+attention, dense MLP and MoE output (shared and routed experts, including the rows the CPU lane computes) of every
+steered layer before it enters the streams, on every path (decode, draft verification, prompt windows and parts, all
+cards; with `GLM_SEQS=2` each sequence's rows by their own request). `add` adds `scale · alpha_L · v_L` to the layer's
+MLP / MoE output. The MTP draft head is not steered. `GLM_LANE_DEFER` (opt-in) would add the CPU lane's rows past the
+projection: while vectors are loaded it is turned off (one warning).
+
+Inkling-2-Mini runs its 24 layers as 48 layer visits (layers 6-17 three times), and its steering layers are those
+visits: 0-5 = layers 0-5, 6-17 / 18-29 / 30-41 = layers 6-17 in passes 1 / 2 / 3, 42-47 = layers 18-23. `project`
+removes the direction from both writes of every steered visit (the attention output and the MoE output, each after its
+short convolution, before the residual and the block states take it), on every path (decode, draft verification,
+batched rows of several conversations, each by its own request, prompt chunks, one or two cards). `add` adds
+`scale · alpha_L · v_L` to the visit's MoE output. The embedding is not projected, the DSpark draft head is not steered.
 
 The engine refuses a file with another architecture or GGUF version, a wrong shape or dtype, non-finite values,
 missing or repeated layers, a missing sidecar or one without `direction` / `effects.intended`, an unknown mode, a
@@ -1087,15 +1121,20 @@ Every OpenAI and Anthropic request may carry a `steering` field; at most one vec
 "steering": false
 ```
 
-- Without the field (or `true`) the server default applies; `false` turns steering off.
+- Without the field (or `true`) the server default applies; `false` turns steering off. `"ablate": true` / `false` is
+  accepted as an alias of `"steering": true` / `false` (`steering` wins when both are given).
 - `scale` multiplies the chosen mode's default scale. `mode` overrides the default mode; without `layers` the chosen
   mode's default range applies. `layers` (`[lo, hi]`, inclusive) must lie within the file's layers.
 - An unknown vector (the reply lists the loaded ones), a bad mode, a bad layer range or an unknown field gets HTTP 400.
 - `GET /v1/steering` lists the loaded vectors with their defaults, file layers and per-mode defaults.
 
 Requests with different steering are batched together; a request without steering gives the same tokens as on a
-server without vectors. The MTP draft head is not steered (drafts are verified by the steered model). Not available in
-Flash-Next's `pp` mode.
+server without vectors. The draft head (MTP / DSpark) is not steered (drafts are verified by the steered model). Not available in
+Flash-Next's `pp` mode. Cached prompts, kept conversations and shared system-prompt starts are keyed by the steering
+selection: a request never reuses a state computed with other steering (DeepSeek-V4.1-Flash: the held conversation, its
+prompt-end restore point, the host-RAM archive and the shared prefixes alike; GLM-5.3-Flash: the live conversation,
+every prefix / prompt-end / answer-end snapshot, the parked replies of time slicing and the archive behind them;
+Inkling-2-Mini: the slots, the prefix store and the parked replies).
 
 ### Included vector (Flash-Next)
 
@@ -1117,7 +1156,7 @@ refusal direction out of the residual stream, so the model declines far fewer re
 With any value but `0`, the included vectors and your own are all loaded, so a request can pick any of them or send
 `"steering": false`. Your own vectors: mount a directory at `/vectors` (read-only) with each `*.gguf` and its sidecar;
 a mounted vector with the same name as an included one replaces it. A `<name>` that is not loaded stops the container
-at start with the list of available names. On the 27B the included vector is not loaded (it is for Flash-Next).
+at start with the list of available names. On every model but Flash-Next the included vector is not loaded (it is for Flash-Next), and `QE_STEERING=1` loads only your own vectors with no default.
 Compose: `QE_STEERING=1 docker compose up -d`; for your own vectors uncomment the `/vectors` volume line and set
 `QE_VECTORS_DIR`.
 

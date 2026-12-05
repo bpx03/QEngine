@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <chrono>
 #include "model.h"
+#include "w4_layout.h"
 #include "kernels/ar_fused.cuh"
 #include "kernels/watchdog.cuh"
 
@@ -1024,18 +1025,21 @@ W4 Worker::load_w4(const SafeTensors& st, const std::vector<RowSpec>& rows, int 
                    bool glu) {
     // bits per weight from the packed width and the group-128 scales (compressed-tensors pack-quantized: int32 words
     // of 8 nibbles or 4 bytes): 4 = the INT4 layout, 8 = Q8 (an INT8 checkpoint)
-    const TensorInfo& t0 = st.get(rows[0].name + ".weight_packed");
-    const int K = (int)st.get(rows[0].name + ".weight_scale").shape[1] * 128;
-    const int bits = (int)(32 * t0.shape[1] / K);
-    CHECK((bits == 4 || bits == 8) && t0.shape[1] * 32 == (int64_t)K * bits, "%s: packed width %d for K %d",
-          rows[0].name.c_str(), (int)t0.shape[1], K);
+    // [gh35-w4-dtype] dtype, shape and size of both tensors of every source before any copy (w4_layout.h): an NVFP4
+    // pack (U8 / F8_E4M3 under the same names) is refused by tensor name, dtype and shape instead of being misread
+    int K = 0, bits = 0;
+    {
+        const std::string e = w4_layout_error(rows[0].name, st.get(rows[0].name + ".weight_packed"),
+                                              st.get(rows[0].name + ".weight_scale"), rows[0].r1, &K, &bits);
+        CHECK(e.empty(), "%s", e.c_str());
+    }
     const int wpr = K * bits / 32, bpk = bits / 4;  // int32 words per source row, nibble slots per k (bytes = k * bpk / 2)
     if (c0 < 0) { c0 = 0; c1 = K; }
     const int kl = c1 - c0;
     int n = 0;
     for (auto& r : rows) n += r.r1 - r.r0;
-    CHECK(n % 16 == 0 && kl % 128 == 0 && c0 % 128 == 0, "w%d %s n=%d k=%d", bits, rows[0].name.c_str(),
-          n, kl);
+    CHECK(n % 16 == 0 && kl > 0 && kl % 128 == 0 && c0 % 128 == 0 && c0 >= 0 && c1 <= K, "w%d %s n=%d k=%d (columns %d..%d of %d)",
+          bits, rows[0].name.c_str(), n, kl, c0, c1, K);
     const size_t rowb = (size_t)kl * bpk / 2, srow = (size_t)K * bpk / 2;  // bytes per row: slice / source
     int32_t* tq = (int32_t*)g_scratch_q.get((size_t)n * rowb);
     bf16* ts = (bf16*)g_scratch_s.get((size_t)n * (kl / 128) * 2);
@@ -1043,7 +1047,10 @@ W4 Worker::load_w4(const SafeTensors& st, const std::vector<RowSpec>& rows, int 
     for (auto& r : rows) {
         const TensorInfo& q = st.get(r.name + ".weight_packed");
         const TensorInfo& s = st.get(r.name + ".weight_scale");
-        CHECK(q.shape[1] == wpr && s.shape[1] * 128 == K, "K / bits mismatch in %s", r.name.c_str());
+        int Kr = 0, br = 0;
+        const std::string e = w4_layout_error(r.name, q, s, r.r1, &Kr, &br);
+        CHECK(e.empty(), "%s", e.c_str());
+        CHECK(r.r0 >= 0 && r.r0 <= r.r1 && q.shape[1] == wpr && Kr == K && br == bits, "K / bits mismatch in %s", r.name.c_str());
         const int h = r.r1 - r.r0;
         // H2D on the stream of the repack (as the Flash-Next loaders, qfn_prefill_r4): a plain cudaMemcpy2D from the
         // pageable (mmapped) file runs on the legacy stream and may return before its DMA lands, and `stream` is

@@ -37,49 +37,84 @@ Environment:
                        shards are not linked. Needed for a non-BF16 (e.g. FP8) n-gram source.
   QE_CONV_THREADS=N    torch threads per layer worker (default 6)
 """
-import argparse, glob, json, os, re, shutil, struct, sys, time
+import argparse, glob, json, os, re, shutil, sys, time
+import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 
+import numpy as np
 import torch
-from safetensors import safe_open
-from safetensors.torch import save_file
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from qformats import families, sources, st as qst  # noqa: E402  (the quantization-format layer: readers, writer, Flash-Next adapter)
+from qformats.targets import qengine_int4  # noqa: E402
 
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "Qwen3.8-Flash-Next-W4A16-AutoRound")
 DST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "Qwen3.8-Flash-Next-QE-INT4")
-P = "model.language_model."
-NE, H, I = 512, 2560, 640
-GPTQ_DENSE = {"linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.out_proj",
-              "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj"}
+def _src_arg():
+    """--src of the command line (before argparse: the family's dims are module constants the workers inherit)"""
+    for i, x in enumerate(sys.argv):
+        if x == "--src" and i + 1 < len(sys.argv):
+            return sys.argv[i + 1]
+        if x.startswith("--src="):
+            return x[len("--src="):]
+    return SRC
+
+
+# [qwen4-35b] the family by the source's model_type: qwen4_moe -> Qwen4-35B-A3B dims, else Flash-Next (as before)
+FAM = families.flash_family(_src_arg()) if __name__ == "__main__" else families.QwenFlashNext()
+P = FAM.P
+NE, H, I = FAM.NE, FAM.H, FAM.I
+GPTQ_DENSE = FAM.GPTQ_DENSE
 
 # QSA q/k/v/o stay BF16 (engine: INT8 at load): RTN INT4 of them lengthened reasoning ~2.9x in a community
 # W4A16 (community report); MTP stays BF16 (fp8 MTP halved acceptance, HF #47)
-RTN_BF16 = ("linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.out_proj",
-            "ple.key_proj", "ple.value_proj")
+RTN_BF16 = FAM.RTN_BF16
 
 
 def header(path):
-    with open(path, "rb") as f:
-        n = struct.unpack("<Q", f.read(8))[0]
-        h = json.loads(f.read(n))
-    h.pop("__metadata__", None)
+    h, _, _ = qst.read_header(path)
     return h
 
 
+_TORCH = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32, "I32": torch.int32, "I64": torch.int64,
+          "I8": torch.int8, "U8": torch.uint8, "I16": torch.int16, "F64": torch.float64, "BOOL": torch.bool,
+          "F8_E4M3": torch.float8_e4m3fn, "F8_E5M2": torch.float8_e5m2}
+
+
+def to_torch(a, d):
+    """a numpy tensor of the layer (raw bits for BF16 / F8) -> torch tensor of safetensors dtype d"""
+    if d == "BF16":
+        return torch.from_numpy(a.view(np.int16)).view(torch.bfloat16)
+    if d.startswith("F8_"):
+        return torch.from_numpy(a).view(_TORCH[d])
+    return torch.from_numpy(a)
+
+
+def to_np(t):
+    """torch tensor -> (numpy array, safetensors dtype) for the layer's writer"""
+    t = t.contiguous()
+    if t.dtype == torch.bfloat16:
+        return t.view(torch.int16).numpy().view(np.uint16), "BF16"
+    if t.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+        return t.view(torch.uint8).numpy(), "F8_E4M3" if t.dtype == torch.float8_e4m3fn else "F8_E5M2"
+    return qst._dt(t.numpy())
+
+
+def save_file(out, path):
+    """safetensors.torch.save_file's byte layout through the layer's writer"""
+    qst.save_file({k: to_np(v) for k, v in out.items()}, path)
+
+
 class Src:
-    """tensor name -> file, lazily opened safe_open handles"""
+    """tensor name -> file over every *.safetensors of the directory (the layer's checked, memory-mapped reader);
+    get() returns torch tensors, q() the layer's view for its readers"""
     def __init__(self, d):
         self.d = d
-        self.where = {}
-        for f in sorted(glob.glob(os.path.join(d, "*.safetensors"))):
-            for k in header(f):
-                self.where[k] = f
-        self.h = {}
+        self.q = qst.Source(d, files=sorted(os.path.basename(f) for f in glob.glob(os.path.join(d, "*.safetensors"))))
+        self.where = {k: os.path.join(d, f) for k, f in self.q.where.items()}
 
     def get(self, k):
-        f = self.where[k]
-        if f not in self.h:
-            self.h[f] = safe_open(f, "pt", device="cpu")
-        return self.h[f].get_tensor(k)
+        return to_torch(self.q.get(k), self.q.dtype(k))
 
     def keys(self, prefix):
         return [k for k in self.where if k.startswith(prefix)]
@@ -112,35 +147,28 @@ def dequant_ours(q, s):
     return u * sc
 
 
-def gptq_group(qweight, qzeros, scales):
-    """4-bit auto_gptq shapes (qweight [K/8, N], qzeros [K/gs, N/8], scales [K/gs, N]) -> (K, group size)"""
-    Kp, N = qweight.shape
-    K, G = Kp * 8, scales.shape[0]
-    assert qweight.dtype == torch.int32 and qzeros.dtype == torch.int32 and K % G == 0 and (K // G) % 8 == 0 \
-        and tuple(scales.shape) == (G, N) and tuple(qzeros.shape) == (G, N // 8), \
-        f"not 4-bit auto_gptq shapes: qweight {tuple(qweight.shape)} qzeros {tuple(qzeros.shape)} scales {tuple(scales.shape)}"
-    return K, K // G
+def gptq_group(S, base):
+    """4-bit auto_gptq shapes of S's base.qweight / qzeros / scales -> (K, group size) (any group; the layer's reader)"""
+    try:
+        g = sources.read_gptq_v1(S.q, base, None, dequant_only=True)
+    except sources.Refused as ex:
+        raise SystemExit(str(ex))
+    return g.K, g.group
 
 
 def check_gidx(S, base, K, gs):
     """refuse act-order (desc_act) exports: a .g_idx that is not k // gs (the dequant / repack assume it)"""
-    if base + ".g_idx" in S.where and not torch.equal(S.get(base + ".g_idx").to(torch.int64), torch.arange(K) // gs):
+    if base + ".g_idx" in S.where and not np.array_equal(S.q.get(base + ".g_idx").astype(np.int64), np.arange(K) // gs):
         raise SystemExit(f"{base}.g_idx: act-order (desc_act) GPTQ is not supported; export without desc_act / "
                          "with static groups, or convert from the BF16 checkpoint")
 
 
-def dequant_gptq(qweight, qzeros, scales):
+def dequant_gptq(S, base):
     """auto_gptq v1 (zero stored minus 1) -> fp32 [N, K] (nn.Linear orientation); group size from the shapes"""
-    Kp, N = qweight.shape
-    _, gs = gptq_group(qweight, qzeros, scales)
-    q = qweight.to(torch.int64) & 0xFFFFFFFF
-    sh = torch.arange(8, dtype=torch.int64) * 4
-    u = ((q.unsqueeze(1) >> sh.view(1, 8, 1)) & 15).reshape(Kp * 8, N)  # [K, N], k = 8r + j
-    z = qzeros.to(torch.int64) & 0xFFFFFFFF
-    zu = ((z.unsqueeze(-1) >> sh) & 15).reshape(z.shape[0], z.shape[1] * 8) + 1  # [K/gs, N]
-    zz = zu.repeat_interleave(gs, dim=0)
-    sc = scales.float().repeat_interleave(gs, dim=0)
-    return ((u - zz).float() * sc).t().contiguous()
+    try:
+        return torch.from_numpy(sources.read_gptq_v1(S.q, base, None, dequant_only=True).source_dequant())
+    except sources.Refused as ex:
+        raise SystemExit(str(ex))
 
 
 def gptq_v1_format(qc, names):
@@ -164,13 +192,18 @@ def gptq_v1_format(qc, names):
         raise SystemExit(f"dense .qweight tensors with bits {sorted(map(str, bits))} in quantization_config: only 4-bit")
 
 
-def repack_gptq_sym(qweight, qzeros, scales):
+def repack_gptq_sym(S, base):
     """sym g128 auto_gptq v1 -> our layout on the source grid (qweight.T, bf16 scales: the engine's GDN scales are bf16),
-    or None when the source is not sym g128"""
-    K, gs = gptq_group(qweight, qzeros, scales)
-    if gs != 128 or not bool((qzeros == 0x77777777).all()):
+    or None when the source is not sym g128 (the layer's reader + INT4 target)"""
+    try:  # structural refusals (group, zero points, g_idx): not sym g128, the caller dequantises
+        ql = sources.read_gptq_v1(S.q, base, None)
+    except sources.Refused:
         return None
-    return qweight.t().contiguous(), scales.t().to(torch.bfloat16).contiguous()
+    try:  # a scale that does not fit bf16 stops the conversion (master: rounded to inf by .to(torch.bfloat16))
+        t, _ = qengine_int4(ql, "BF16", shape=False)
+    except sources.Refused as ex:
+        raise SystemExit(str(ex))
+    return to_torch(t[".weight_packed"][0], "I32"), to_torch(t[".weight_scale"][0], "BF16")
 
 
 def assert_no_gptq(out, fn):
@@ -233,8 +266,10 @@ def load_gptq(d, fn):
     """precomputed calibrated tensors (tools/qfn_quant/qfn_gptq.py) or {}"""
     if not d or not os.path.exists(os.path.join(d, fn)):
         return {}
-    with safe_open(os.path.join(d, fn), "pt", device="cpu") as f:
-        return {k: f.get_tensor(k) for k in f.keys()}
+    Q = qst.Source(os.path.join(d, fn))
+    out = {k: to_torch(Q.get(k), Q.dtype(k)) for k in sorted(Q.where)}  # sorted, as safe_open().keys() lists them
+    Q.close()
+    return out
 
 
 def conv_layer(args):
@@ -268,17 +303,20 @@ def conv_layer(args):
     gu_s = torch.empty(NE, 2 * I, H // 128, dtype=torch.float16)
     dn_q = torch.empty(NE, H, I // 8, dtype=torch.int32)
     dn_s = torch.empty(NE, H, I // 128, dtype=torch.float16)
-    for e in range(NE):
+    for e in range(NE if not expg else 0):  # (linked expert files: nothing to repack; a BF16 source has no .qweight)
         b = f"{pre}mlp.experts.{e}."
         for nm, (qd, sd, r0) in (("gate_proj", (gu_q, gu_s, 0)), ("up_proj", (gu_q, gu_s, I)), ("down_proj", (dn_q, dn_s, 0))):
-            qw, qz, sc = S.get(b + nm + ".qweight"), S.get(b + nm + ".qzeros"), S.get(b + nm + ".scales")
-            assert sc.dtype == torch.float16
-            assert bool((qz == 0x77777777).all()), f"non-symmetric zero point in {b}{nm}"
-            if b + nm + ".g_idx" in S.where:
-                check_gidx(S, b + nm, *gptq_group(qw, qz, sc))
-            n = qw.shape[1]
-            qd[e, r0:r0 + n] = qw.t()
-            sd[e, r0:r0 + n] = sc.t()
+            # the layer's GPTQ v1 reader (Flash-Next adapter): 4-bit sym g128, g_idx k // 128; refuses by name a 16-bit
+            # routed expert, asymmetric zero points, act-order, another group size
+            try:
+                ql = FAM.expert(S.q, L, e, nm)
+            except sources.Refused as ex:
+                raise SystemExit(str(ex))
+            if ql.scale_dtype != "F16":
+                raise SystemExit(f"{b}{nm}.scales: {ql.scale_dtype}, the expert repack keeps fp16 scales as they are")
+            n = ql.N
+            qd[e, r0:r0 + n] = torch.from_numpy(ql.words())  # qweight.T: the same int32 words
+            sd[e, r0:r0 + n] = torch.from_numpy(ql.scales)  # scales.T, fp16 as stored
     if not expg:
         out[pre + "mlp.experts.gate_up_proj.weight_packed"] = gu_q
         out[pre + "mlp.experts.gate_up_proj.weight_scale"] = gu_s
@@ -287,10 +325,10 @@ def conv_layer(args):
     # bit-exactness check on sample experts (dequantized repack == dequantized original, fp32 exact)
     g = torch.Generator().manual_seed(L)
     ver = []
-    for e in torch.randperm(NE, generator=g)[:nverify].tolist():
+    for e in (torch.randperm(NE, generator=g)[:nverify].tolist() if not expg else []):
         b = f"{pre}mlp.experts.{e}."
         for nm, qd, sd, r0 in (("gate_proj", gu_q, gu_s, 0), ("up_proj", gu_q, gu_s, I), ("down_proj", dn_q, dn_s, 0)):
-            ref = dequant_gptq(S.get(b + nm + ".qweight"), S.get(b + nm + ".qzeros"), S.get(b + nm + ".scales"))
+            ref = dequant_gptq(S, b + nm)
             n = ref.shape[0]
             mine = dequant_ours(qd[e, r0:r0 + n], sd[e, r0:r0 + n])
             ver.append(bool(torch.equal(ref, mine)))
@@ -337,20 +375,19 @@ def conv_layer(args):
             # W4A16 exports (ukisai etc.): some dense projections arrive already INT4 (auto_gptq .qweight). Dequantise
             # to BF16 and take the same path as a BF16 source (INT8 g128 via the engine kernel, or BF16 kept).
             base = rest[:-len(".qweight")]
-            qw, qz, sc = S.get(k), S.get(pre + base + ".qzeros"), S.get(pre + base + ".scales")
-            check_gidx(S, pre + base, *gptq_group(qw, qz, sc))
+            check_gidx(S, pre + base, *gptq_group(S, pre + base))
             k = pre + base + ".weight"
             if base in RTN_BF16 and base not in keep:
                 if pre + base + ".weight_packed" in dense:
                     continue  # calibrated GPTQ tensors replace it
-                rp = repack_gptq_sym(qw, qz, sc)
+                rp = repack_gptq_sym(S, pre + base)
                 if rp is not None:  # sym g128: the source INT4 grid as is (only the scales round to bf16)
                     out[pre + base + ".weight_packed"], out[pre + base + ".weight_scale"] = rp
                     stats[base] = "int4 repack of the source grid (bf16 scales)"
                     continue
                 print(f"warning: {pre}{base}: source INT4 is not sym g128, RTN-requantising the dequantised weights "
                       "(a second rounding); --int8 in_proj_qkv,in_proj_z,out_proj avoids it", flush=True)
-            w = dequant_gptq(qw, qz, sc).to(torch.bfloat16)
+            w = dequant_gptq(S, pre + base).to(torch.bfloat16)
         elif base is None and (rest.endswith(".qzeros") or rest.endswith(".scales") or rest.endswith(".g_idx")) \
                 and rest.rsplit(".", 1)[0] in GPTQ_DENSE:
             continue  # consumed with the .qweight above
@@ -578,6 +615,9 @@ def main():
     ap.add_argument("--index-from", default="", help="checkpoint dir whose index entries for the files not written here "
                     "(base, vision, MTP, n-gram; with --skip-base / --skip-mtp) are merged into this index (server/vision.py "
                     "resolves tensors through it)")
+    ap.add_argument("--token-rank", default="", help="token_rank.bin to copy (the MTP draft vocabulary, first 65,536 "
+                    "rows of the rank-permuted lm_head); Qwen4-35B default: the Flash-Next checkpoint's (identical "
+                    "tokenizer). Without one the engine drafts with the full 248,320-row head ([q35-draftv]: -21 %% speed)")
     ap.add_argument("--experts-gptq", default="", help="dir of experts_L<l>.safetensors (qfn_gptq.py experts): calibrated "
                     "GPTQ INT4 routed experts from the BF16 checkpoint instead of the AutoRound repack")
     a = ap.parse_args()
@@ -602,7 +642,7 @@ def main():
                      and k.split(".", 4)[-1][:-len(".qweight")] in GPTQ_DENSE)
     if dense_q:
         gptq_v1_format(json.load(open(os.path.join(a.src, "config.json"))).get("quantization_config") or {}, dense_q)
-    layers = [int(x) for x in a.layers.split(",")] if a.layers else list(range(48))
+    layers = [int(x) for x in a.layers.split(",")] if a.layers else list(range(FAM.LAYERS))
     rep_path = os.path.join(a.dst, "convert_report.json")
     report = json.load(open(rep_path)) if os.path.exists(rep_path) else {"layers": {}}
     wmap = {}
@@ -617,10 +657,10 @@ def main():
         if not os.path.exists(ng):
             raise SystemExit(f"QE_NGRAM_EXTERNAL=1: {ng} missing (tools/convert_ngram_fp8.py --out {ng})")
         h = header(ng)
-        bad = [i for i in range(128) if h.get(f"{NG_PRE}ngram_q8.shard_{i}", {}).get("shape") != [2500012, 162]
+        bad = [i for i in range(128) if h.get(f"{NG_PRE}ngram_q8.shard_{i}", {}).get("shape") != [FAM.NGRAM_ROWS, FAM.PLE_DIM + 2]
                or h[f"{NG_PRE}ngram_q8.shard_{i}"]["dtype"] != "U8"]
         if bad:
-            raise SystemExit(f"{ng}: expected 128 tensors {NG_PRE}ngram_q8.shard_<i> U8 [2500012, 162]; wrong / missing "
+            raise SystemExit(f"{ng}: expected 128 tensors {NG_PRE}ngram_q8.shard_<i> U8 [{FAM.NGRAM_ROWS}, {FAM.PLE_DIM + 2}]; wrong / missing "
                              f"shards {bad[:8]}")
         for k in [k for k in wmap if "ngram_embedding" in k]:  # a rerun into a DST of a linked-shard conversion
             f = os.path.join(a.dst, wmap.pop(k))
@@ -639,12 +679,17 @@ def main():
                "tokenizer_config.json", "preprocessor_config.json", "processor_config.json"):
         if os.path.exists(os.path.join(a.src, fn)):
             shutil.copy(os.path.join(a.src, fn), os.path.join(a.dst, fn))
+        elif os.path.exists(os.path.join(a.src, "tokenizer-compat", fn)):  # [qwen4-35b] HF tokenizer files live there
+            shutil.copy(os.path.join(a.src, "tokenizer-compat", fn), os.path.join(a.dst, fn))
     # the AutoRound repo ships the 27B tokenizer.json (pre-tokenizer \p{L}+ instead of Flash-Next's [\p{L}\p{M}]+):
     # use the official one when it is in the HF cache
     off = os.path.expanduser("~/.cache/qengine/hf/Qwen3.8-Flash-Next/tokenizer.json")
-    if os.path.exists(off):
+    if os.path.exists(off) and FAM.name == "qwen38-flash-next":
         shutil.copy(os.path.join(a.src, "tokenizer.json"), os.path.join(a.dst, "tokenizer.autoround.json"))
         shutil.copy(off, os.path.join(a.dst, "tokenizer.json"))
+    tr = a.token_rank or (os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "flash-next", "token_rank.bin") if FAM.name == "qwen4-35b" else "")
+    if tr and os.path.exists(tr) and not os.path.exists(os.path.join(a.dst, "token_rank.bin")):
+        shutil.copy(tr, os.path.join(a.dst, "token_rank.bin"))
     cfg = qengine_config(json.load(open(os.path.join(a.src, "config.json"))), a, keep16, int8)
     if a.config_only:
         json.dump(cfg, open(os.path.join(a.dst, "config.json"), "w"), indent=1)
@@ -653,7 +698,8 @@ def main():
     json.dump(cfg, open(os.path.join(a.dst, "config.json"), "w"), indent=1)
 
     t0 = time.time()
-    with ProcessPoolExecutor(a.workers) as ex:
+    # [q35-rev-l4] fork: the workers inherit FAM (a spawn / forkserver start would re-import with the Flash-Next default)
+    with ProcessPoolExecutor(a.workers, mp_context=multiprocessing.get_context("fork")) as ex:
         futs = [ex.submit(conv_layer, (L, a.src, a.dst, a.verify, a.dense_gptq, a.experts_gptq, keep16, int8)) for L in layers]
         fb = None if a.skip_base else ex.submit(conv_base, (a.src, a.dst))
         fm = None if a.skip_mtp else ex.submit(conv_mtp if a.mtp_int4 else conv_mtp_bf16, (a.src, a.dst))

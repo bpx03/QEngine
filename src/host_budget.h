@@ -100,7 +100,11 @@ inline std::string fmt(const char* f, double a = 0, double b = 0, double c = 0) 
 // 4.6 GB + 10.44 GB / cards (dense split over the TP ranks, KV pool, buffers, margins), fitted to the 1.3.4 boots:
 // 2 cards 15.5 GB resident / card (31.2 GB host), 3 cards 17.3 GB (11.9 GB host).
 inline double qfn_expert_host_est(int cards, const std::vector<double>& free_bytes) {
+#ifdef QE_Q35
+    const double routed = 40.0 * 256 * 4 * 405504.0;  // [qwen4-35b] 40 layers x 256 experts x 4 groups (16.6 GB)
+#else
     const double routed = 48.0 * 512 * 5 * 506880.0;
+#endif
     double res = 0;
     for (double f : free_bytes) res += std::max(0.0, f - 4.6 * GB - 10.44 * GB / std::max(1, cards));
     return std::max(0.0, routed - res);

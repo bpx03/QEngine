@@ -1,3 +1,5 @@
+#include <condition_variable>
+#include <mutex>
 #include "../env.h"
 #include "ngram_ahead.h"
 #include <sys/mman.h>
@@ -173,6 +175,17 @@ int main(int argc, char** argv) {
     const bool box = box_report_wanted(devs, pps.pptp);
     if (box) fputs(box_report(devs).c_str(), stderr);
     int ng = ncards;  // tensor-parallel ranks
+    // [q4cp] FLASH_CP=1 on 2 cards: two one-card workers (full model each), the prompt's batches alternate between them,
+    // decode on the first card (which runs the prompt's last batch)
+    // FLASH_CP=2 ([q4cp-tp], D3): TP2 ranks as usual + on each card a one-card C worker with views of its TP rank's expert
+    // half (the peer half staged per batch from the peer rank's VRAM); FLASH_CP_HOLD_GB kept free for it during the TP load
+    const int cpmode = ncards == 2 && pps.par == flash_pp::Par::TP ? env_int("FLASH_CP", 0) : 0;
+    const bool cpm = cpmode == 1;
+    if (cpm) { ng = 1; wts = default_group_weights(1); }
+    Worker* Wc = nullptr;
+    Worker* Ca = nullptr;  // the context-parallel pair (mode 1: W[0] + Wc; mode 2: the C workers on GPU0 / GPU2)
+    Worker* Cb = nullptr;
+    std::vector<void*> cp_holds;
     if (pps.par != flash_pp::Par::TP) {
         if (ncards < 2) { fprintf(stderr, "flash_run: FLASH_PAR=%s needs at least 2 cards\n", flash_pp::par_name(pps.par)); return 1; }
         if (!prompts_all.empty() && prompts_all.size() > 1) { fprintf(stderr, "flash_run: FLASH_PAR=pp / pp_prefill: --ids-file is not supported\n"); return 1; }
@@ -219,11 +232,13 @@ int main(int argc, char** argv) {
         }
         closedir(d);
     }
+    if (const std::string bad = ckpt_dims_mismatch(st); !bad.empty()) { fprintf(stderr, "flash: %s\n", bad.c_str()); return 1; }
     SafeTensors mst;  // MTP: BF16 dense parts + the INT4 experts
     bool use_mtp = kdraft > 0;
     if (use_mtp) {
         mst.open(model + "/mtp.safetensors");
         mst.open(model + "/mtp-int4.safetensors");
+        open_mtp_ft(mst, model);
     }
     HostTables ht;
     // INT8 n-gram table when the model directory has it (FLASH_NGRAM=bf16 / int8 forces one)
@@ -325,7 +340,11 @@ int main(int argc, char** argv) {
         const std::string pf = env_str("FLASH_EC_PRIOR") ? env_str("FLASH_EC_PRIOR") : model + "/expert_prior.bin";
         if (FILE* f = fopen(pf.c_str(), "rb")) {
             prior.resize((size_t)LAYERS * NE);
-            if (fread(prior.data(), 4, prior.size(), f) != prior.size()) prior.clear();
+            // [q35-rev-l3] the file must hold exactly LAYERS x NE floats (another model's prior: refused, with a note)
+            if (fread(prior.data(), 4, prior.size(), f) != prior.size() || fgetc(f) != EOF) {
+                fprintf(stderr, "[flash] %s: not %d x %d floats (another model's file?): no expert prior\n", pf.c_str(), LAYERS, NE);
+                prior.clear();
+            }
             fclose(f);
         }
     }
@@ -352,17 +371,44 @@ int main(int argc, char** argv) {
     if (pps.par == flash_pp::Par::PP_PREFILL) {
         const flash_pp::ModelBytes mb;
         for (int r = 0; r < ng; r++) {
-            const flash_pp::StageMem m = flash_pp::stage_mem(mb, flash_pp::Card{}, pps.bounds[r], pps.bounds[r + 1], r == ncards - 1, use_mtp, 8704, 0, 1.04e9);
+            // [q4pp-res] views with resident copies: no ring, the other ranks' groups of the stage's layers instead
+            const bool res = pps.views && env_int("FLASH_PP_VIEW_RES", 1) != 0;
+            const flash_pp::StageMem m = flash_pp::stage_mem(mb, flash_pp::Card{}, pps.bounds[r], pps.bounds[r + 1], r == ncards - 1, use_mtp, 8704, 0, res ? 0.0 : 1.04e9);
             // views: the dense part, buffers, KV and ring (m.fixed with a 2 GB ring) + the MTP block's own experts on the
             // last stage; else + 2 GB of the stage's own experts
             const double xmb = env_double("FLASH_PF_STAGE_XMB", 2048) * 1048576.0;  // the stage's staging ring (views: up to this)
-            const double ex = pps.views ? (r == ncards - 1 && use_mtp ? mb.mtp_experts : 0.0) + std::max(0.0, xmb - 1.04e9) + 0.75e9 : 2e9;
-            const double want = env_set("FLASH_PP_STAGE_MB") ? env_double("FLASH_PP_STAGE_MB", 0) * 1048576.0 : m.fixed + (double)ctx * m.kv_tok + ex;
+            const double ex = res ? (r == ncards - 1 && use_mtp ? mb.mtp_experts : 0.0) + flash_pp::view_res_bytes(mb, pps.bounds[r], pps.bounds[r + 1], ng) + 0.5e9
+                              : pps.views ? (r == ncards - 1 && use_mtp ? mb.mtp_experts : 0.0) + std::max(0.0, xmb - 1.04e9) + 0.75e9 : 2e9;
+            double want = env_set("FLASH_PP_STAGE_MB") ? env_double("FLASH_PP_STAGE_MB", 0) * 1048576.0 : m.fixed + (double)ctx * m.kv_tok + ex;
+            // [q4pp-lend] the stage's big buffers (K / V, batch rows, resident copies) live in the TP rank's band: only the
+            // rest is kept free here
+            if (res && env_int("FLASH_PP_LEND", 1)) {
+                const bool lst = r == ncards - 1;
+                Worker::set_pp_lend(devs[r], Worker::stage_arena_bytes(pps.bounds[r], pps.bounds[r + 1], lst, use_mtp, ctx, ng));
+                const flash_pp::StageMem m0 = flash_pp::stage_mem(mb, flash_pp::Card{}, pps.bounds[r], pps.bounds[r + 1], lst, use_mtp, 0, 0, 0.0);
+                // (the CUDA context is the TP rank's: not counted; + the stage's small buffers, state, workspaces)
+                if (!env_set("FLASH_PP_STAGE_MB")) want = m0.fixed - mb.ctx_overhead + (lst && use_mtp ? mb.mtp_experts : 0.0) + 0.6e9;
+            }
             void* h = nullptr;
             CUDA_CHECK(cudaSetDevice(devs[r]));
             if (cudaMalloc(&h, (size_t)want) != cudaSuccess) { (void)cudaGetLastError(); h = nullptr; }
             printf("  GPU%d: %.2f GB kept for the prefill stage while the TP worker loads%s\n", devs[r], want / 1e9, h ? "" : " (failed: no room)");
             holds.push_back(h);
+        }
+    }
+    // [q4cp-tp] FLASH_CP_LEND=1 (default): the C worker's K / V, batch rows, staging ring (and resident copies with
+    // FLASH_PP_LEND_RES=1) live in a band of the TP rank's KV arrays ([q4pp-lend]); only its permanent part is held
+    const bool cp_lend = cpmode == 2 && env_int("FLASH_CP_LEND", 1) != 0;
+    if (cpmode == 2) {
+        if (cp_lend)
+            for (int r = 0; r < 2; r++) Worker::set_pp_lend(devs[r], Worker::stage_arena_bytes(0, LAYERS, true, use_mtp, ctx, ng, env_int("FLASH_CP_BAND_ROWS", 4096)));
+        const double hb = env_double("FLASH_CP_HOLD_GB", cp_lend ? 4.5 : 9.0) * 1e9;
+        for (int r = 0; r < 2; r++) {
+            void* h = nullptr;
+            CUDA_CHECK(cudaSetDevice(devs[r]));
+            if (cudaMalloc(&h, (size_t)hb) != cudaSuccess) { (void)cudaGetLastError(); h = nullptr; }
+            printf("  GPU%d: %.2f GB kept for the context-parallel worker while the TP rank loads%s\n", devs[r], hb / 1e9, h ? "" : " (failed)");
+            cp_holds.push_back(h);
         }
     }
     {
@@ -392,6 +438,48 @@ int main(int argc, char** argv) {
     }
     for (size_t r = 0; r < holds.size(); r++)
         if (holds[r]) { CUDA_CHECK(cudaSetDevice(devs[r])); CUDA_CHECK(cudaFree(holds[r])); }
+    if (cpmode == 2) {  // [q4cp-tp] the C workers: views of the TP ranks' groups
+        for (size_t r = 0; r < cp_holds.size(); r++) if (cp_holds[r]) { CUDA_CHECK(cudaSetDevice(devs[r])); CUDA_CHECK(cudaFree(cp_holds[r])); }
+        std::vector<const Worker*> vw(W.begin(), W.end());
+        Plan pl = make_plan(1, std::vector<double>(1, 1.0))[0];
+        pl.max_seqs = 1;  // (a C worker never holds a conversation: one slot of state)
+        Worker* C[2] = {nullptr, nullptr};
+        for (int r = 0; r < 2; r++) {
+            CUDA_CHECK(cudaSetDevice(devs[r]));
+            Comm c1 = comm_create(1, ARU_MAX * H, H);
+            c1.dev[0] = devs[r];
+            C[r] = new Worker(pl, devs[r], c1, ctx);
+            C[r]->set_expert_prior(prior);
+            C[r]->set_draft_vocab(draft_ids);
+            C[r]->set_views(vw, r);
+            if (cp_lend) C[r]->set_arena(W[r]);
+            C[r]->load(st, ht, use_mtp ? &mst : nullptr);
+            C[r]->alloc_state();
+            printf("  C worker GPU%d: allocated %.2f GB, free %.2f GiB\n", devs[r], C[r]->weight_gb(), C[r]->free_bytes() / 1073741824.0);
+        }
+        C[0]->cp_link(C[1]);
+        C[1]->cp_link(C[0]);
+        for (int r = 0; r < 2; r++) C[r]->cp_band_init(W[r]);
+        Ca = C[0];
+        Cb = C[1];
+        printf("context-parallel prefill on the TP2 residency (FLASH_CP=2): C workers GPU%d + GPU%d (decode: TP2 after the hand-over)\n", devs[0], devs[1]);
+    }
+    if (cpm) {  // [q4cp] the second one-card worker
+        CUDA_CHECK(cudaSetDevice(devs[1]));
+        Comm c1 = comm_create(1, ARU_MAX * H, H);
+        c1.dev[0] = devs[1];
+        Wc = new Worker(plans[0], devs[1], c1, ctx);
+        Wc->set_cold(cold);
+        Wc->set_expert_prior(prior);
+        Wc->set_draft_vocab(draft_ids);
+        Wc->load(st, ht, use_mtp ? &mst : nullptr);
+        Wc->alloc_state();
+        W[0]->cp_link(Wc);
+        Wc->cp_link(W[0]);
+        Ca = W[0];
+        Cb = Wc;
+        printf("context-parallel prefill: GPU%d + GPU%d, one-card workers, batches alternate (decode on GPU%d)\n", devs[0], devs[1], devs[0]);
+    }
     if (pps.par != flash_pp::Par::TP) {
         // stage slots: each holds full-head DeltaNet state of the stage's layers (~3x a TP card's per slot); sized to the
         // run (mode B: FLASH_PP_SEQS sequences, mode A: one) unless FLASH_MAX_SEQS is set
@@ -425,6 +513,8 @@ int main(int argc, char** argv) {
             W[r]->set_agpeer(g, W[g]);
         }
         W[r]->set_ngram(ngd);
+        if (Wc) Wc->set_ngram(ngd);
+        if (cpmode == 2 && r == 0) { Ca->set_ngram(ngd); Cb->set_ngram(ngd); }
         if (kdraft > 0 && !env_int("FLASH_NGRAM_PIN", 1) && !(env_int("FLASH_NGRAM_HMM", 0)))
             W[r]->start_ngram_stage(&ht);
     }
@@ -807,9 +897,15 @@ int main(int argc, char** argv) {
         // optionally "N:" in front = rows to evaluate, default FLASH_TF_N or 64): the first n - N tokens are prefilled
         // (rows committed at once), the last N run as decode forwards of <= 16 rows (deferred commit) and every row's
         // full-vocabulary log-softmax (fp32, vocabulary order) goes to FLASH_TF_OUT, sequence after sequence
+        // [q35-mtpft] MTP training data: FLASH_TF_HID = file of the trunk residual rows (bf16 [row][RW], the MTP's hidden
+        // input), FLASH_TF_TOP = file of the trunk's argmax per row (int32); FLASH_TF_OUT is optional with either
         FILE* in = fopen(env_str("FLASH_TF"), "r");
-        FILE* fo = fopen(env_str("FLASH_TF_OUT"), "wb");
-        CHECK(in && fo, "FLASH_TF / FLASH_TF_OUT");
+        FILE* fhid = env_str("FLASH_TF_HID") ? fopen(env_str("FLASH_TF_HID"), "wb") : nullptr;
+        FILE* ftop = env_str("FLASH_TF_TOP") ? fopen(env_str("FLASH_TF_TOP"), "wb") : nullptr;
+        FILE* fo = env_str("FLASH_TF_OUT") ? fopen(env_str("FLASH_TF_OUT"), "wb") : nullptr;
+        CHECK(in && (fo || fhid || ftop), "FLASH_TF / FLASH_TF_OUT (or FLASH_TF_HID / FLASH_TF_TOP)");
+        std::vector<float> hrow((size_t)16 * RW);
+        std::vector<bf16> hrow16((size_t)16 * RW);
         const int defN = env_int("FLASH_TF_N", 64);
         std::vector<std::vector<int>> maps(ng);
         std::vector<std::vector<float>> lg(ng);
@@ -838,7 +934,8 @@ int main(int argc, char** argv) {
             hist.clear();
             const int np0 = n - N;
             static const int tfb = env_int("FLASH_TF_BATCH", 0);  // prefill_batch of up to tfb rows
-            const bool tfa = pps.par == flash_pp::Par::PP_PREFILL && np0 > 0;  // mode A: pipelined prefill + hand-over
+            bool tfa = pps.par == flash_pp::Par::PP_PREFILL && np0 > 0;  // mode A: pipelined prefill + hand-over
+            for (int s = 0; tfa && s < ng; s++) tfa = pps.S[s]->stage_take(W[s], n + 8);  // [q4pp-lend] the band free
             if (tfa) {
                 pps.pp->all([](int, Worker* w) { w->reset(); });
                 pps.pp->prefill(ids.data(), np0, pps.mb, [&](int t0, int m, bf16* o) { ngram_rows(ht, ids, t0, m, o); }, false);
@@ -872,6 +969,17 @@ int main(int argc, char** argv) {
                 const int m = std::min(tfm, n - i);
                 std::vector<int> ch(ids.begin() + i, ids.begin() + i + m);
                 step2(ch, i, false, true, -1);
+                if (ftop) {
+                    fwrite(outs.data(), 4, m, ftop);
+                    if (!fo) nrows += m;
+                }
+                if (fhid) {
+                    W[ng - 1]->copy_rsave(hrow.data(), m);
+                    for (size_t q = 0; q < (size_t)m * RW; q++) hrow16[q] = __float2bfloat16(hrow[q]);
+                    fwrite(hrow16.data(), 2, (size_t)m * RW, fhid);
+                    if (!fo && !ftop) nrows += m;
+                }
+                if (!fo) continue;
                 for (int r = 0; r < ng; r++) W[r]->copy_logits(lg[r].data(), m);
                 for (int j = 0; j < m; j++) {
                     for (int r = 0; r < ng; r++) {
@@ -889,7 +997,9 @@ int main(int argc, char** argv) {
             }
             nseq++;
         }
-        fclose(fo);
+        if (fo) fclose(fo);
+        if (fhid) fclose(fhid);
+        if (ftop) fclose(ftop);
         fclose(in);
         printf("teacher-forced: %d sequences, %lld rows in %.1f s\n", nseq, nrows, secs() - t0);
         fflush(stdout);
@@ -960,6 +1070,8 @@ int main(int argc, char** argv) {
     hist.resize(hist0);
     drafts.clear();
     for (int r = 0; r < ng; r++) W[r]->reset();
+    if (Wc) Wc->reset();
+    if (cpmode == 2) { Ca->reset(); Cb->reset(); }
     if (env_str("FLASH_DUMP")) {  // residual after every layer of the first prompt chunk (rank 0)
         dumpbuf.resize((size_t)LAYERS * MAXM * RW);
         W[0]->dump_ = dumpbuf.data();
@@ -968,7 +1080,12 @@ int main(int argc, char** argv) {
     tp = secs();
     const bool pfp = env_int("FLASH_PF", 1) || pps.par == flash_pp::Par::PP_PREFILL;
     const bool pfb = pfp && !(env_int("FLASH_PFB", 1) == 0);
-    if (pps.par == flash_pp::Par::PP_PREFILL) {  // mode A: pipelined prefill on the stages, then KV + state to the TP ranks
+    bool pp_take = pps.par == flash_pp::Par::PP_PREFILL;
+    if (pp_take) {  // [q4pp-lend] the stages' bands free (the TP ranks' KV rows of the prompt below them)?
+        for (int s = 0; s < ng && pp_take; s++) pp_take = pps.S[s]->stage_take(W[s], np + gen + 8);
+        if (!pp_take) printf("  pipeline: a TP rank's KV rows reach into the stage band: TP prefill\n");
+    }
+    if (pp_take) {  // mode A: pipelined prefill on the stages, then KV + state to the TP ranks
         pps.pp->all([](int, Worker* w) { w->reset(); });
         for (int j = 0; j < np; j++) hist.push_back(prompt[j]);
         // FLASH_PP_HOV (default 1): each micro-batch's KV goes to the TP ranks right after the stage ran it (overlapped
@@ -1005,6 +1122,42 @@ int main(int argc, char** argv) {
                pps.mb, pf.fill_ms, pf.wall_ms, mv / 1e6, (secs() - th) * 1e3);
         nxt = pf.next;
         if (use_mtp) drafts = {pf.draft};
+        last_commit = 0;
+    } else if (pfb && Ca) {  // [q4cp] context-parallel: batches alternate between Ca / Cb (the last on Ca), flash_pp.cpp cp_prefill
+        for (int j = 0; j < np; j++) hist.push_back(prompt[j]);
+        if (cpmode == 2) {  // [q4cp-tp] the band free (the TP ranks' rows in use below it)
+            const bool tk = Ca->cp_take(W[0], np + gen + 8, np + gen + 8) && Cb->cp_take(W[1], np + gen + 8, np + gen + 8);
+            CHECK(tk, "flash_run: FLASH_CP=2: the TP ranks' band is in use (prompt too long for the band)");
+        }
+        // test (FLASH_CP=2): FLASH_CP_SPLIT=i: [0, i) first, handed to TP, gathered back into reset C workers (the server's
+        // reused-prefix path), then [i, np)
+        static const int split = cpmode == 2 ? env_int("FLASH_CP_SPLIT", 0) : 0;
+        auto ngf = [&](int t0, int m, bf16* o) { ngram_rows(ht, hist, t0, m, o); };
+        if (split > 0 && split < np) {
+            cp_prefill(Ca, Cb, prompt.data(), np, 0, split, use_mtp, false, ngf, (long long)np + gen + 8);
+            for (int r = 0; r < ng; r++) W[r]->cp_handover(Ca, split);
+            Ca->reset();
+            Cb->reset();
+            const double tg = secs();
+            Ca->cp_gather(W, split, 0);
+            Cb->cp_gather(W, split, 0);
+            if (env_str("FLASH_PFT")) printf("  gather of [0, %d) from TP2: %.1f ms\n", split, (secs() - tg) * 1e3);
+        }
+        const int c0 = split > 0 && split < np ? split : 0;
+        const CpOut co = cp_prefill(Ca, Cb, prompt.data(), np, c0, np, use_mtp, true, ngf, (long long)np + gen + 8);
+        if (cpmode == 2) {  // [q4cp-tp] the prompt's state into the TP ranks (Ca ran the last batch)
+            const double th = secs();
+            for (int r = 0; r < ng; r++) W[r]->cp_handover(Ca, np, 0, c0);
+            Ca->cp_release(W[0]);
+            Cb->cp_release(W[1]);
+            if (env_str("FLASH_PFT")) printf("  hand-over to TP2: %.1f ms\n", (secs() - th) * 1e3);
+        }
+        CHECK(!use_mtp || co.draft != -2, "flash_run: FLASH_CP: the last batch did not run the MTP block (prompt too short)");
+        if (use_mtp) drafts = {co.draft};
+        nxt = co.next;
+        if (env_str("FLASH_PFT"))
+            for (int j = 0; j < co.batches; j++)
+                printf("  batch at %d (%d rows) on %s: done at %.1f ms\n", co.cuts[j], co.cuts[j + 1] - co.cuts[j], (co.batches - 1 - j) % 2 ? "card 2" : "card 1", co.done_ms[j]);
         last_commit = 0;
     } else if (pfb) {  // batched prefill: n <= pf_batch() rows per call (MoE half over the whole batch), then the MTP fill
         const int B = W[0]->pf_batch((long long)np + gen + 8);  // (rows past pfbn_mid_ only while the KV stays below the alias)
@@ -1271,16 +1424,27 @@ int main(int argc, char** argv) {
         }
         std::vector<int> em(MAXM + 1);
         const double t0s = secs();
-        while ((int)gen_toks.size() < gen) {
+        bool ahead_pend = false;  // [q35-ahead] a step launched ahead and not finished yet
+        while ((int)gen_toks.size() < gen || ahead_pend) {
+            if ((int)gen_toks.size() >= gen) {  // the last launched-ahead step: its tokens are not used
+                job = [&](int r) { W[r]->spec_discard(); };
+                pool_run();
+                ahead_pend = false;
+                break;
+            }
             const double a0 = secs();
             const bool lk = Lnext > 0;
             const int ks = lk ? Lnext : W[0]->conf_next(kdraft);  // after a lookup step the chain ran on the device when needed
             static const bool xrank = env_int("FLASH_XRANK", 0);  // debug: per-rank emitted tokens
             static const int ecv = env_int("FLASH_EC_VERIFY", 0);
             std::vector<std::vector<int>> per(ng);
+            // [q35-ahead] FLASH_AHEAD: the next step is enqueued before this one is synced (same k, no lookup / conf)
+            const bool la = !lk && (int)gen_toks.size() + 2 * (kdraft + 1) < gen && W[0]->spec_ahead_ok(ks);
             job = [&](int r) {
                 std::vector<int> e(MAXM + 1);
-                const int n = W[r]->spec_step(ks, e.data(), lk);
+                if (!ahead_pend) W[r]->spec_launch(ks, lk);
+                if (la) W[r]->spec_launch(ks, false);
+                const int n = W[r]->spec_finish(e.data());
                 e[MAXM] = n;
                 per[r].assign(e.begin(), e.begin() + n);
                 per[r].push_back(n);
@@ -1298,6 +1462,7 @@ int main(int argc, char** argv) {
                         printf("\n");
                         fflush(stdout);
                     }
+            ahead_pend = la;
             for (int i = 0; i < em[MAXM]; i++) gen_toks.push_back(em[i]);
             dt.push_back(secs() - a0);
             steps++;

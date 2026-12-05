@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "dsv4.h"
+#include "../steer.h"
 
 using clk = std::chrono::steady_clock;
 static double since(clk::time_point t) { return std::chrono::duration<double>(clk::now() - t).count(); }
@@ -179,8 +180,37 @@ int main(int argc, char** argv) {
         fprintf(stderr, "no prompt ids\n");
         return 2;
     }
+    // [dsv4-steer] QE_STEER / QE_STEER_DIR / QE_STEER_DEFAULT as the server (dsv4_capi.cpp); the default vector (if any)
+    // steers every job; jobs "set steer_vec V" (-1 off, -2 the default), "set steer_mode M" (-1 / 0 add / 1 project),
+    // "set steer_lo L" / "set steer_hi L" (-1 -1: the mode's default range), "set steer_scale100 S" change it
+    std::vector<qsteer::SteerSpec> sv;
+    int sdef = -1;
+    try {
+        sv = qsteer::steer_load_env(dsv4::D, dsv4::NL, o.gguf_model, &sdef);
+    } catch (const std::exception& ex) {
+        fprintf(stderr, "%s\n", ex.what());
+        return 2;
+    }
     dsv4::Engine* E = dsv4::create(o);
     dsv4::print_memory(E);
+    int st_v = -2, st_m = -1, st_lo = -1, st_hi = -1, st_s100 = 100;
+    auto steer_apply = [&] {
+        qsteer::SteerSel q;
+        if (qsteer::steer_select(sv, sdef, st_v, st_s100 / 100.f, st_m, st_lo, st_hi, &q) != 0) {
+            fprintf(stderr, "steering selection refused (vec %d mode %d layers %d..%d): off\n", st_v, st_m, st_lo, st_hi);
+            q = qsteer::SteerSel();
+        }
+        dsv4::set_steer(E, q.vec, q.mode, q.lo, q.hi, q.scale);
+        fprintf(stderr, "steering: %s\n", q.on() ? (sv[q.vec].name + (q.mode ? " project" : " add") + " layers " + std::to_string(q.lo) +
+                                                    ".." + std::to_string(q.hi) + " scale " + std::to_string(q.scale)).c_str() : "off");
+    };
+    if (!sv.empty()) {
+        for (auto& v : sv) fprintf(stderr, "%s\n", v.log_line().c_str());
+        const std::vector<float> w = qsteer::steer_pack(sv);
+        const std::string why = dsv4::set_steer_vectors(E, w.data(), (int)sv.size());
+        if (!why.empty()) { fprintf(stderr, "steering: %s\n", why.c_str()); return 2; }
+        steer_apply();
+    }
     if (!jobs_file.empty()) {
         // one load, several jobs: lines "ppl IDS" | "gen IDS N OUT" (greedy, timings) | "prefill IDS REPEAT"
         std::ifstream jf(jobs_file);
@@ -207,6 +237,14 @@ int main(int argc, char** argv) {
                 if (fn == "dspark_tau100") dsv4::set_dspark(E, -1, v / 100.f);
                 if (fn == "lookup") dsv4::set_lookup(E, v);
                 if (fn == "gg_fp32") dsv4::set_gg_fp32(E, v);   // R21: GGUF pool kernel per job (1 = R16 fp32, 0 = dp4a)
+                if (fn.rfind("steer_", 0) == 0) {   // [dsv4-steer]
+                    if (fn == "steer_vec") st_v = v;
+                    else if (fn == "steer_mode") st_m = v;
+                    else if (fn == "steer_lo") st_lo = v;
+                    else if (fn == "steer_hi") st_hi = v;
+                    else if (fn == "steer_scale100") st_s100 = v;
+                    if (!sv.empty()) steer_apply();
+                }
                 if (fn == "sleep_s") {   // R24: idle between jobs (an observer reads /proc, e.g. pagemap)
                     fprintf(stderr, "JOB sleep %d s\n", v);
                     std::this_thread::sleep_for(std::chrono::seconds(v));

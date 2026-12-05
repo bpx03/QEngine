@@ -8,6 +8,10 @@ namespace ink {
 constexpr int H = 2304, NQ = 24, NKV = 8, HD = 128, QD = NQ * HD, KVD = NKV * HD, DREL = 16, REL = 1024, WIN = 1024;
 constexpr int NE = 128, TOPK = 8, I = 1152, NL = 24, LOOP0 = 6, LOOP1 = 18, NPASS = 3, GR = 64, BLOCK = 6;
 constexpr int NAPP = NL + (NPASS - 1) * (LOOP1 - LOOP0);   // 48 layer applications per token
+// [ink-steer] the visit index of layer l in loop pass p (the order the model runs them: layers 0-5, the loop layers 6-17
+// in passes 1, 2, 3, layers 18-23 = visits 0..47; steering vectors' layer indices are visits). The engine's own
+// application index (cache / state arrays) orders the passes differently (2-3 after the 24 layers).
+constexpr int visit(int l, int p) { return l < LOOP0 ? l : l < LOOP1 ? LOOP0 + (p - 1) * (LOOP1 - LOOP0) + (l - LOOP0) : l + (NPASS - 1) * (LOOP1 - LOOP0); }
 constexpr int V = 200058, VPAD = 201024;
 constexpr float QK_CLIP = 22.627416997969522f, REL_CLIP = 8.f, ROUTE_SCALE = 8.f, LOGIT_CAP = 30.f;
 // fused projection row offsets (rows fed by the query input)
@@ -37,6 +41,10 @@ struct Opts {
     // tp_w: relative card speeds for the planner (empty: QE_TP_W, else equal).
     std::vector<int> devices;
     std::vector<double> tp_w;
+    // [ink-steer] activation steering vectors (src/steer.h steer_pack: [steer_n][2 modes][NAPP visits][H], folded w);
+    // none: nothing allocated, no steering kernel anywhere (every graph as without steering)
+    std::vector<float> steer_w;
+    int steer_n = 0;
 };
 
 // [ink-samp-dev] filters the head settles on the device: top_k 2..64 (with any top_p / min_p); without top_k: min_p
@@ -66,6 +74,12 @@ public:
     // to the most likely token, then the smallest top_p prefix), drafts verify against it; else the filter is ignored
     // here (the caller samples on the host). filter_ready(): the device path is built (INK_SAMP_DEV != 0, two-stage head)
     void set_filter(int slot, int top_k, float top_p, float min_p);
+    // [ink-steer] steering of a slot (Opts::steer_n > 0): vec -1 off, else the vector index with mode (0 add, 1 project),
+    // visits lo..hi and scale. Project: both residual writes of every visit in lo..hi (the attention output after its
+    // post conv, the MoE output after its post conv) become y - s (y . w) w before they enter the residual / block
+    // states; add: the MoE write += s w. The slot's steps / prefills read it from the device (one graph serves every
+    // selection; steered rows run steered graph variants, unsteered slots the plain graphs). The caller keys its caches.
+    void set_steering(int slot, int vec, int mode, int lo, int hi, float scale);
     bool filter_ready() const;
     long long filter_fallbacks() const;
     std::string filter_stats() const;

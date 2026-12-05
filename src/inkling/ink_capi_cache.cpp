@@ -87,6 +87,7 @@ static size_t unheld_bytes(const Handle& h, const Entry& e) {
 int srv_arch_kept(const Handle& h, int j) {
     if (h.arch_slot != j || h.arch.rows.empty()) return 0;
     const Slot& s = h.s[j];
+    if (h.arch.sel != s.sel) return 0;   // [ink-steer] rows of another steering
     const int L = lcp(h.arch.toks, s.toks.data(), (int)s.toks.size());
     int k = 0;
     for (const RowPart& r : h.arch.rows) {
@@ -125,7 +126,7 @@ static void drop_partial(Handle& h) {
 // may_drop false: no stored entry is dropped for it (the idle background archive: its slot still holds the rows, while a
 // stored entry may be the only copy of another conversation; seen on gpt-oss in its H1 repro)
 static bool is_prot(const Handle& h, const Entry& e) {
-    return h.protect_on && e.hint == h.protect_hint && e.toks == h.protect_toks;
+    return h.protect_on && e.hint == h.protect_hint && e.toks == h.protect_toks && e.sel == h.protect_sel;   // [ink-steer]
 }
 // the store bytes of the protected entry (its blobs once): what dropping every other entry cannot free
 static size_t prot_bytes(const Handle& h) {
@@ -183,8 +184,10 @@ void srv_protect_begin(Handle& h, const int* ids, int n, int own, bool fallback)
     if (e < 0 && n >= 2 && evictable) {
         const int lim = n - 1;
         int best = 0;
+        const qsteer::SteerSel q = srv_next_sel(h);
         for (size_t i = 0; i < h.store.size(); i++) {   // (srv_source's store candidates)
             const Entry& o = h.store[i];
+            if (o.sel != q) continue;   // [ink-steer]
             const int L = (int)o.toks.size();
             int k = L >= 1 && L <= lim && !o.ring.empty() && prefix_of(o.toks, ids, n) ? L : 0;
             const int P = (int)o.snap_toks.size();
@@ -200,6 +203,7 @@ void srv_protect_begin(Handle& h, const int* ids, int n, int own, bool fallback)
     h.protect_on = true;
     h.protect_hint = h.store[e].hint;
     h.protect_toks = h.store[e].toks;
+    h.protect_sel = h.store[e].sel;   // [ink-steer]
 }
 void srv_protect_end(Handle& h) {
     h.protect_on = false;
@@ -214,8 +218,9 @@ static bool store_put(Handle& h, Entry&& e, bool may_drop) {
     // an archived conversation supersedes the archived ones it extends (an older turn of it); snapshots stay
     for (size_t i = 0; i < h.store.size();) {
         const Entry& o = h.store[i];
-        const bool same = o.hint == e.hint && o.toks == e.toks;
-        const bool older = !o.hint && !e.hint && prefix_of(o.toks, e.toks.data(), (int)e.toks.size()) &&
+        // [ink-steer] only entries of the same steering (an unsteered and a steered copy of one conversation both stay)
+        const bool same = o.hint == e.hint && o.toks == e.toks && o.sel == e.sel;
+        const bool older = !o.hint && !e.hint && o.sel == e.sel && prefix_of(o.toks, e.toks.data(), (int)e.toks.size()) &&
                            (o.snap_toks.empty() || o.snap_toks == e.snap_toks) &&
                            !is_prot(h, o);   // ([ink-archprot] kept for the start: a branch at an older turn)
         if (same || older)
@@ -233,9 +238,11 @@ Source srv_source(const Handle& h, int me, bool me_live, const int* ids, int n) 
     Source b;
     const int lim = n - 1;   // at least one prompt token is prefilled (its row gives the first token)
     if (lim < 1) return b;
+    // [ink-steer] only states / rows computed with the start's steering (rows and states of other selections differ)
+    const qsteer::SteerSel q = srv_next_sel(h);
     std::vector<int> lc(h.s.size(), 0);
     for (size_t k = 0; k < h.s.size(); k++)
-        if (h.s[k].cap > 0) lc[k] = std::min(lcp(h.s[k].toks, ids, n), lim);
+        if (h.s[k].cap > 0 && h.s[k].sel == q) lc[k] = std::min(lcp(h.s[k].toks, ids, n), lim);
     auto rank = [&](const Source& x) {   // more rows first; then no copy, a copy inside VRAM, an upload
         return (long long)x.c * 4 + (x.rows_slot == me && me >= 0 ? 3 : x.rows_slot >= 0 ? 2 : 1);
     };
@@ -260,7 +267,7 @@ Source srv_source(const Handle& h, int me, bool me_live, const int* ids, int n) 
     };
     for (size_t k = 0; k < h.s.size(); k++) {
         const Slot& s = h.s[k];
-        if (s.cap == 0) continue;
+        if (s.cap == 0 || s.sel != q) continue;
         const int held = s.held();
         // its live state at the held end (a slot mid-prefill too: its rows below pf_done are final)
         if (held >= 1 && held <= lim && lc[k] == held && ((int)k != me || me_live)) {
@@ -280,6 +287,7 @@ Source srv_source(const Handle& h, int me, bool me_live, const int* ids, int n) 
     }
     for (size_t i = 0; i < h.store.size(); i++) {
         const Entry& e = h.store[i];
+        if (e.sel != q) continue;   // [ink-steer]
         const int L = (int)e.toks.size();
         if (L >= 1 && L <= lim && !e.ring.empty() && prefix_of(e.toks, ids, n)) {
             Source x;
@@ -349,7 +357,7 @@ int srv_archive_slot(Handle& h, int j, long max_rows, bool take_snap) {
     Slot& s = h.s[j];
     if (s.archived || s.cap == 0 || s.toks.empty()) return 1;
     const int n = s.held();
-    if (h.arch_slot != j || h.arch.toks != s.toks) {   // (a partial copy of another slot or an older state: start over)
+    if (h.arch_slot != j || h.arch.toks != s.toks || h.arch.sel != s.sel) {   // (a partial copy of another slot or an older state: start over)
         // [ink-archfix] M2: from the rows the store holds already (shared, not copied) or the rows of this slot's own
         // partial copy below the common prefix (a next turn arrived during it), whichever covers more
         const int kept = srv_arch_kept(h, j), pn = std::min(s.prov_n, n), have = std::max(kept, pn);
@@ -362,6 +370,7 @@ int srv_archive_slot(Handle& h, int j, long max_rows, bool take_snap) {
             }
         h.arch = Entry{};
         h.arch.toks = s.toks;
+        h.arch.sel = s.sel;   // [ink-steer]
         h.arch_slot = j;
         h.arch.rows = std::move(rows);
         // M1: room for the rows still to copy (+ state, snapshot, its token list: review2 L2), not for the shared or kept
@@ -415,9 +424,10 @@ void srv_hint_save(Handle& h, int i) {
     s.pf_hint = 0;
     if (H < 1 || s.held() != H) return;
     for (const Entry& o : h.store)   // (the same system part is stored already)
-        if (o.hint && o.toks == s.toks) return;
+        if (o.hint && o.toks == s.toks && o.sel == s.sel) return;
     Entry e;
     e.hint = true;
+    e.sel = s.sel;   // [ink-steer]
     e.toks = s.toks;
     h.e->ring_save(e.ring);   // (the engine is bound to slot i at H)
     const bool shared = s.prov_n >= H;

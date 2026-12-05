@@ -1,4 +1,5 @@
 #include <atomic>
+#include "../idle_probe.cuh"  // [q35-idle] QE_IDLE_PROBE_SITE (empty unless QE_IDLE_PROBE)
 #include <climits>
 #include "../env.h"
 #include <algorithm>
@@ -44,7 +45,7 @@ __device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + __expf(-
 __device__ const bf16* g_img_table = nullptr;
 
 __global__ void embed_kernel(const bf16* __restrict__ table, const int* __restrict__ tokens,
-                             int hidden, float* __restrict__ resid) {
+                             int hidden, float* __restrict__ resid) { QE_IDLE_PROBE_SITE;
     const int mi = blockIdx.x, tok = tokens[mi];
     const bf16* src = tok >= kImgToken ? g_img_table + (size_t)(tok - kImgToken) * hidden
                                        : table + (size_t)tok * hidden;
@@ -61,7 +62,7 @@ __global__ void embed_kernel(const bf16* __restrict__ table, const int* __restri
 }
 
 __global__ void rmsnorm_kernel(const float* __restrict__ x, const bf16* __restrict__ w, int n,
-                               float eps, bf16* __restrict__ out, __half* __restrict__ xh) {
+                               float eps, bf16* __restrict__ out, __half* __restrict__ xh) { QE_IDLE_PROBE_SITE;
     const float* xr = x + (size_t)blockIdx.x * n;
     float ss = 0.f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) ss += xr[i] * xr[i];
@@ -98,12 +99,12 @@ __device__ __forceinline__ void rope_table_dev(const SeqView& v, const int* __re
 }
 
 __global__ void rope_table_kernel(const AttnShape s, const int* __restrict__ pos, const float* __restrict__ inv_freq,
-                                  double2* __restrict__ tab) {
+                                  double2* __restrict__ tab) { QE_IDLE_PROBE_SITE;
     rope_table_dev(seq_view(s), pos, s.xrow0, inv_freq, tab);
 }
 
 __global__ void rope_table_seg_kernel(const AttnSegs g, const float* __restrict__ inv_freq,
-                                      double2* __restrict__ tab) {
+                                      double2* __restrict__ tab) { QE_IDLE_PROBE_SITE;
     const AttnSeg& c = g.c[blockIdx.y];
     if ((int)blockIdx.x >= c.m) return;
     rope_table_dev(seq_view(c), c.pos, seg_row0(g, blockIdx.y), inv_freq, tab);
@@ -332,13 +333,13 @@ __global__ void attn_prep_kernel(const float* __restrict__ proj, int ld, const A
                                  const bf16* __restrict__ qn_w, const bf16* __restrict__ kn_w,
                                  float eps, const float* __restrict__ inv_freq,
                                  const int* __restrict__ pos, bf16* __restrict__ q_out,
-                                 void* __restrict__ kc, void* __restrict__ vc) {
+                                 void* __restrict__ kc, void* __restrict__ vc) { QE_IDLE_PROBE_SITE;
     attn_prep_dev(proj, ld, s, seq_view(s), qn_w, kn_w, eps, inv_freq, pos, q_out, kc, vc, s.xrow0);
 }
 
 __global__ void attn_prep_seg_kernel(const AttnSegs g, int ld, const AttnShape s, const bf16* __restrict__ qn_w,
                                      const bf16* __restrict__ kn_w, float eps,
-                                     const float* __restrict__ inv_freq) {
+                                     const float* __restrict__ inv_freq) { QE_IDLE_PROBE_SITE;
     const AttnSeg& c = g.c[blockIdx.z];
     if ((int)blockIdx.x >= c.m) return;
     attn_prep_dev(c.proj, ld, s, seq_view(c), qn_w, kn_w, eps, inv_freq, c.pos, c.q, c.kc, c.vc, seg_row0(g, blockIdx.z));
@@ -354,7 +355,7 @@ constexpr int kKPad = 264;  // padded K row (bf16) in shared memory
 template <int MAXG>
 __global__ void __launch_bounds__(256) attn_split_kernel(
     const bf16* __restrict__ q, const bf16* __restrict__ kc, const bf16* __restrict__ vc,
-    AttnShape s, const int* __restrict__ pos, int m, float* __restrict__ work) {
+    AttnShape s, const int* __restrict__ pos, int m, float* __restrict__ work) { QE_IDLE_PROBE_SITE;
     extern __shared__ __align__(16) unsigned char smem[];
     bf16* qs = reinterpret_cast<bf16*>(smem);                  // [G][256]
     bf16* ks = qs + kMaxGroup * 256;                           // [kTile][kKPad]
@@ -582,11 +583,11 @@ static int stats_blocks(const AttnShape& s, int rows) {
 }
 
 __global__ void attn_stats_kernel(const float* __restrict__ work, const AttnShape s, const int* __restrict__ pos,
-                                  int m, bool dec8) {
+                                  int m, bool dec8) { QE_IDLE_PROBE_SITE;
     attn_stats_dev(work, s, pos, m, s.xrow0, dec8);
 }
 
-__global__ void attn_stats_seg_kernel(const AttnSegs g, const AttnShape s, bool dec8) {
+__global__ void attn_stats_seg_kernel(const AttnSegs g, const AttnShape s, bool dec8) { QE_IDLE_PROBE_SITE;
     const AttnSeg& c = g.c[blockIdx.z];
     attn_stats_dev(c.work, s, c.pos, c.m, seg_row0(g, blockIdx.z), dec8);
 }
@@ -656,11 +657,11 @@ __device__ __forceinline__ void attn_combine_dev(const float* __restrict__ work,
 __global__ void attn_combine_kernel(const float* __restrict__ work, const AttnShape s,
                                     const float* __restrict__ proj, int ld, int m,
                                     bf16* __restrict__ out, const int* __restrict__ pos, bool dec8,
-                                    __half* __restrict__ xh) {
+                                    __half* __restrict__ xh) { QE_IDLE_PROBE_SITE;
     attn_combine_dev(work, s, proj, ld, m, out, pos, dec8, xh, s.xrow0);
 }
 
-__global__ void attn_combine_seg_kernel(const AttnSegs g, const AttnShape s, int ld, bool dec8) {
+__global__ void attn_combine_seg_kernel(const AttnSegs g, const AttnShape s, int ld, bool dec8) { QE_IDLE_PROBE_SITE;
     const AttnSeg& c = g.c[blockIdx.z];
     if ((int)blockIdx.x >= c.m) return;
     attn_combine_dev(c.work, s, c.proj, ld, c.m, c.out, c.pos, dec8, c.xh, seg_row0(g, blockIdx.z));
@@ -696,7 +697,7 @@ __device__ __forceinline__ void dn_conv_dev(const float* __restrict__ proj, int 
 
 __global__ void dn_conv_kernel(const float* __restrict__ proj, int ld, int ch,
                                const bf16* __restrict__ w, bf16* __restrict__ hist,
-                               const int* __restrict__ pos, int m, float* __restrict__ out) {
+                               const int* __restrict__ pos, int m, float* __restrict__ out) { QE_IDLE_PROBE_SITE;
     dn_conv_dev(proj, ld, ch, w, hist, pos, m, out);
 }
 
@@ -774,7 +775,7 @@ __global__ void __launch_bounds__(256) dn_convqk_kernel(
     const float* __restrict__ proj, int ld, int ch, const bf16* __restrict__ w,
     bf16* __restrict__ hist, const int* __restrict__ pos, float* __restrict__ cv,
     DeltaShape s, const float* __restrict__ ab, const float* __restrict__ A,
-    const float* __restrict__ dt_bias, float* __restrict__ qk, float* __restrict__ gb, const int* __restrict__ sib) {
+    const float* __restrict__ dt_bias, float* __restrict__ qk, float* __restrict__ gb, const int* __restrict__ sib) { QE_IDLE_PROBE_SITE;
     dn_convqk_dev(proj, ld, ch, w, hist, pos, blockIdx.y, 0, cv, s, ab, A, dt_bias, qk, gb, sib);
 }
 
@@ -782,7 +783,7 @@ __global__ void __launch_bounds__(256) dn_convqk_seg_kernel(
     DnSegs g, const float* __restrict__ proj, int ld, int ch, const bf16* __restrict__ w,
     float* __restrict__ cv, DeltaShape s, const float* __restrict__ ab,
     const float* __restrict__ A, const float* __restrict__ dt_bias, float* __restrict__ qk,
-    float* __restrict__ gb) {
+    float* __restrict__ gb) { QE_IDLE_PROBE_SITE;
     const int z = blockIdx.z;
     if ((int)blockIdx.y >= g.m[z]) return;
     dn_convqk_dev(proj, ld, ch, w, g.hist[z], g.pos[z], blockIdx.y, g.r0[z], cv, s, ab, A, dt_bias, qk, gb);
@@ -790,7 +791,7 @@ __global__ void __launch_bounds__(256) dn_convqk_seg_kernel(
 
 // several sequences (batched decode): segment blockIdx.y
 __global__ void dn_conv_seg_kernel(DnSegs g, const float* __restrict__ proj, int ld, int ch,
-                                   const bf16* __restrict__ w, float* __restrict__ out) {
+                                   const bf16* __restrict__ w, float* __restrict__ out) { QE_IDLE_PROBE_SITE;
     const int z = blockIdx.y;
     dn_conv_dev(proj + (size_t)g.r0[z] * ld, ld, ch, w, g.hist[z], g.pos[z], g.m[z],
                 out + (size_t)g.r0[z] * ch);
@@ -800,7 +801,7 @@ __global__ void dn_conv_seg_kernel(DnSegs g, const float* __restrict__ proj, int
 // history ring, which dn_conv_hist_kernel then updates (same arithmetic as dn_conv_kernel).
 __global__ void dn_conv_par_kernel(const float* __restrict__ proj, int ld, int ch,
                                    const bf16* __restrict__ w, const bf16* __restrict__ hist,
-                                   const int* __restrict__ pos, int m, float* __restrict__ out) {
+                                   const int* __restrict__ pos, int m, float* __restrict__ out) { QE_IDLE_PROBE_SITE;
     const int c = blockIdx.x * blockDim.x + threadIdx.x, mi = blockIdx.y;
     if (c >= ch) return;
     const int p0 = pos[0], p = p0 + mi;
@@ -824,7 +825,7 @@ __global__ void __launch_bounds__(128) dn_convqk_par_kernel(
     const float* __restrict__ proj, int ld, int ch, const bf16* __restrict__ w,
     const bf16* __restrict__ hist, const int* __restrict__ pos, float* __restrict__ cv, DeltaShape s,
     const float* __restrict__ ab, const float* __restrict__ A, const float* __restrict__ dt_bias,
-    float* __restrict__ qk, float* __restrict__ gb) {
+    float* __restrict__ qk, float* __restrict__ gb) { QE_IDLE_PROBE_SITE;
     const int mi = blockIdx.x, j = blockIdx.y, t = threadIdx.x;
     if (j == 2 * s.nk + s.nv) {
         const int ldab = 2 * s.ab_pad;
@@ -870,7 +871,7 @@ __global__ void __launch_bounds__(128) dn_convqk_win_kernel(
     const float* __restrict__ proj, int ld, int ch, const bf16* __restrict__ w,
     const bf16* __restrict__ hist, const int* __restrict__ pos, int m, float* __restrict__ cv, DeltaShape s,
     const float* __restrict__ ab, const float* __restrict__ A, const float* __restrict__ dt_bias,
-    float* __restrict__ qk, float* __restrict__ gb) {
+    float* __restrict__ qk, float* __restrict__ gb) { QE_IDLE_PROBE_SITE;
     const int j = blockIdx.y, t = threadIdx.x;
     const int i0 = blockIdx.x * kConvTW, i1 = min(m, i0 + kConvTW);
     if (j == 2 * s.nk + s.nv) {
@@ -921,7 +922,7 @@ __global__ void __launch_bounds__(128) dn_convqk_win_kernel(
 }
 
 __global__ void dn_conv_hist_kernel(const float* __restrict__ proj, int ld, int ch,
-                                    bf16* __restrict__ hist, const int* __restrict__ pos, int m) {
+                                    bf16* __restrict__ hist, const int* __restrict__ pos, int m) { QE_IDLE_PROBE_SITE;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= ch) return;
     const int p0 = pos[0];
@@ -936,7 +937,7 @@ __global__ void dn_conv_hist_kernel(const float* __restrict__ proj, int ld, int 
 __global__ void dn_qk_kernel(const float* __restrict__ cv, int ch, DeltaShape s,
                              const float* __restrict__ ab, const float* __restrict__ A,
                              const float* __restrict__ dt_bias, float* __restrict__ qk,
-                             float* __restrict__ gb) {
+                             float* __restrict__ gb) { QE_IDLE_PROBE_SITE;
     const int mi = blockIdx.x, kh = blockIdx.y, t = threadIdx.x;
     if (kh == s.nk) {
         const int ldab = 2 * s.ab_pad;
@@ -1084,7 +1085,7 @@ __global__ void __launch_bounds__(128) dn_core_kernel(const float* __restrict__ 
                                                       const int* __restrict__ curp, int m,
                                                       bool write_all, float* __restrict__ o,
                                                       int slot_off, const int* __restrict__ pendp,
-                                                      const float* __restrict__ pend) {
+                                                      const float* __restrict__ pend) { QE_IDLE_PROBE_SITE;
     dn_core_dev(cv, ch, s, qk, gb, S, slot_floats, curp, m, write_all, o, slot_off, pendp, pend);
 }
 
@@ -1093,7 +1094,7 @@ __global__ void __launch_bounds__(128) dn_core_seg_kernel(DnSegs g, const float*
                                                           int ch, DeltaShape s,
                                                           const float* __restrict__ qk,
                                                           const float* __restrict__ gb,
-                                                          size_t slot_floats, float* __restrict__ o) {
+                                                          size_t slot_floats, float* __restrict__ o) { QE_IDLE_PROBE_SITE;
     const int z = blockIdx.z, r0 = g.r0[z];
     dn_core_dev(cv + (size_t)r0 * ch, ch, s, qk + (size_t)r0 * 2 * s.nk * 128,
                 gb + (size_t)r0 * 2 * s.nv, g.S[z], slot_floats, g.cur[z], g.m[z], !g.fin[z],
@@ -1103,7 +1104,7 @@ __global__ void __launch_bounds__(128) dn_core_seg_kernel(DnSegs g, const float*
 // Deferred commit, end of a verification step: the accepted rows (k | v | decay | beta) of every
 // layer go to the sequence's stash, cur flips when the step committed the previous rows.
 // grid (layers, nseg), block 256
-__global__ void dn_stash_seg_kernel(DnStashSegs r, int ch, DeltaShape s) {
+__global__ void dn_stash_seg_kernel(DnStashSegs r, int ch, DeltaShape s) { QE_IDLE_PROBE_SITE;
     const int layer = blockIdx.x, z = blockIdx.y;
     if (r.fin[z]) {  // the pass wrote the state after its only row (pending ones included)
         if (layer == 0 && threadIdx.x == 0) {
@@ -1138,7 +1139,7 @@ __global__ void dn_stash_seg_kernel(DnStashSegs r, int ch, DeltaShape s) {
 
 // Deferred commit of one sequence before anything else reads its state: S[cur] + pending rows ->
 // S[cur ^ 1] (dn_pend_commit then flips cur). grid (layers, nv, 8), block 128
-__global__ void __launch_bounds__(128) dn_flush_kernel(DnFlush r, DeltaShape s, size_t slot_floats) {
+__global__ void __launch_bounds__(128) dn_flush_kernel(DnFlush r, DeltaShape s, size_t slot_floats) { QE_IDLE_PROBE_SITE;
     const int np = *r.pn;
     if (np <= 0) return;
     const int layer = blockIdx.x, h = blockIdx.y, vb = blockIdx.z, t = threadIdx.x;
@@ -1188,7 +1189,7 @@ __global__ void __launch_bounds__(128) dn_flush_kernel(DnFlush r, DeltaShape s, 
         *reinterpret_cast<float4*>(dp + i) = make_float4(st[i], st[i + 1], st[i + 2], st[i + 3]);
 }
 
-__global__ void dn_pend_commit_kernel(int* cur, int* pn) {
+__global__ void dn_pend_commit_kernel(int* cur, int* pn) { QE_IDLE_PROBE_SITE;
     if (*pn > 0) *cur ^= 1;
     *pn = 0;
 }
@@ -1197,7 +1198,7 @@ __global__ void dn_pend_commit_kernel(int* cur, int* pn) {
 __global__ void __launch_bounds__(128) dn_replay_kernel(DnReplay r, int ch, DeltaShape s,
                                                         size_t slot_floats,
                                                         const int* __restrict__ curp,
-                                                        const int* __restrict__ accp) {
+                                                        const int* __restrict__ accp) { QE_IDLE_PROBE_SITE;
     const int layer = blockIdx.x, h = blockIdx.y, vb = blockIdx.z, t = threadIdx.x;
     const int vi = t >> 3, kq = t & 7;
     const int vcol = vb * 16 + vi;
@@ -1244,7 +1245,7 @@ __global__ void __launch_bounds__(128) dn_replay_kernel(DnReplay r, int ch, Delt
 
 // replay for several sequences: grid (layers, nv, 8 * nseg)
 __global__ void __launch_bounds__(128) dn_replay_seg_kernel(DnReplaySegs r, int ch, DeltaShape s,
-                                                            size_t slot_floats) {
+                                                            size_t slot_floats) { QE_IDLE_PROBE_SITE;
     const int layer = blockIdx.x, h = blockIdx.y, z = blockIdx.z / 8, vb = blockIdx.z % 8;
     const int t = threadIdx.x, vi = t >> 3, kq = t & 7;
     const int vcol = vb * 16 + vi;
@@ -1290,19 +1291,19 @@ __global__ void __launch_bounds__(128) dn_replay_seg_kernel(DnReplaySegs r, int 
         *reinterpret_cast<float4*>(dp + i) = make_float4(st[i], st[i + 1], st[i + 2], st[i + 3]);
 }
 
-__global__ void dn_commit_seg_kernel(DnReplaySegs r) {  // cur = (cur + 1) % 2 per sequence
+__global__ void dn_commit_seg_kernel(DnReplaySegs r) { QE_IDLE_PROBE_SITE;  // cur = (cur + 1) % 2 per sequence
     const int z = threadIdx.x;
     if (z < r.n) *(int*)r.cur[z] = (*r.cur[z] + 1) % kStateSlots;
 }
 
-__global__ void dn_commit_kernel(int* cur, const int* adv, int adv_const) {
+__global__ void dn_commit_kernel(int* cur, const int* adv, int adv_const) { QE_IDLE_PROBE_SITE;
     *cur = (*cur + (adv ? *adv + 1 : adv_const)) % kStateSlots;
 }
 
 // grid (m, nv), block 128
 __global__ void dn_out_kernel(const float* __restrict__ o, const float* __restrict__ z, int ldz,
                               const bf16* __restrict__ w, int nv, float eps,
-                              bf16* __restrict__ out, __half* __restrict__ xh) {
+                              bf16* __restrict__ out, __half* __restrict__ xh) { QE_IDLE_PROBE_SITE;
     const int mi = blockIdx.x, h = blockIdx.y, t = threadIdx.x;
     const size_t idx = ((size_t)mi * nv + h) * 128 + t;
     const float x = o[idx];
@@ -1314,7 +1315,7 @@ __global__ void dn_out_kernel(const float* __restrict__ o, const float* __restri
 }
 
 __global__ void silu_mul_kernel(const float* __restrict__ gu, int ld, int inter, int m,
-                                bf16* __restrict__ out, __half* __restrict__ xh) {
+                                bf16* __restrict__ out, __half* __restrict__ xh) { QE_IDLE_PROBE_SITE;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= inter * m) return;
     const int mi = i / inter, j = i % inter;
@@ -1325,7 +1326,7 @@ __global__ void silu_mul_kernel(const float* __restrict__ gu, int ld, int inter,
 }
 
 __global__ void argmax_local_kernel(const float* __restrict__ logits, int v, int off,
-                                    float* __restrict__ out, const int* __restrict__ map) {
+                                    float* __restrict__ out, const int* __restrict__ map) { QE_IDLE_PROBE_SITE;
     __shared__ float bv[32];
     __shared__ int bi[32];
     const int mi = blockIdx.x;
@@ -1352,7 +1353,7 @@ __global__ void argmax_local_kernel(const float* __restrict__ logits, int v, int
 }
 
 __global__ void argmax_final_kernel(const float* __restrict__ pairs, int ngpu, int m,
-                                    int* __restrict__ tokens) {
+                                    int* __restrict__ tokens) { QE_IDLE_PROBE_SITE;
     const int mi = threadIdx.x;
     if (mi >= m) return;
     float best = -FLT_MAX;
@@ -1660,7 +1661,7 @@ __global__ void __launch_bounds__(128) dn_core2_kernel(const float* __restrict__
                                                        float* __restrict__ S, size_t slot_floats,
                                                        const int* __restrict__ curp, int m, bool write_all,
                                                        float* __restrict__ o, int slot_off,
-                                                       const int* __restrict__ pendp, const float* __restrict__ pend) {
+                                                       const int* __restrict__ pendp, const float* __restrict__ pend) { QE_IDLE_PROBE_SITE;
     dn_core2_dev<L>(cv, ch, s, qk, gb, S, slot_floats, curp, m, write_all, o, slot_off, pendp, pend);
 }
 
@@ -1668,7 +1669,7 @@ template <int L>
 __global__ void __launch_bounds__(128) dn_core2_seg_kernel(DnSegs g, const float* __restrict__ cv, int ch,
                                                            DeltaShape s, const float* __restrict__ qk,
                                                            const float* __restrict__ gb, size_t slot_floats,
-                                                           float* __restrict__ o) {
+                                                           float* __restrict__ o) { QE_IDLE_PROBE_SITE;
     const int z = blockIdx.z, r0 = g.r0[z];
     dn_core2_dev<L>(cv + (size_t)r0 * ch, ch, s, qk + (size_t)r0 * 2 * s.nk * 128, gb + (size_t)r0 * 2 * s.nv,
                     g.S[z], slot_floats, g.cur[z], g.m[z], !g.fin[z], o + (size_t)r0 * s.nv * 128, 0,
@@ -1763,7 +1764,7 @@ template <int KS>
 __global__ void __launch_bounds__(128) dn_core3_kernel(DnSegs g, const float* __restrict__ cv, int ch,
                                                        DeltaShape s, const float* __restrict__ qk,
                                                        const float* __restrict__ gb, size_t slot_floats,
-                                                       float* __restrict__ o, int mx, int ntiles) {
+                                                       float* __restrict__ o, int mx, int ntiles) { QE_IDLE_PROBE_SITE;
     using C3 = DnCore3<KS>;
     extern __shared__ float dsm[];
     const int bf = C3::buf_floats(mx, dn_pcap(s));
@@ -1935,7 +1936,7 @@ template <int CPT, int KS = 16, bool TREE = false>
 __global__ void __launch_bounds__(128) dn_core4_seg_kernel(DnSegs g, const float* __restrict__ cv0, int ch,
                                                            DeltaShape s, const float* __restrict__ qk0,
                                                            const float* __restrict__ gb0, size_t slot_floats,
-                                                           float* __restrict__ o0) {
+                                                           float* __restrict__ o0) { QE_IDLE_PROBE_SITE;
     using C = DnCore4<CPT, KS>;
     constexpr int COLS = C::COLS;
     extern __shared__ float dsm[];
@@ -2206,12 +2207,12 @@ void dn_core(const float* conv_out, int ch, const DeltaShape& s, const float* ab
                                                   write_all, o, slot_off, pn, pend);
 }
 
-__global__ void add_int_kernel(int* dst, const int* src, int off) { *dst = *src + off; }
+__global__ void add_int_kernel(int* dst, const int* src, int off) { QE_IDLE_PROBE_SITE; *dst = *src + off; }
 void add_int(int* dst, const int* src, int off, cudaStream_t st) {
     add_int_kernel<<<1, 1, 0, st>>>(dst, src, off);
 }
 
-__global__ void copy_int_kernel(int* dst, const int* src) { *dst = *src; }
+__global__ void copy_int_kernel(int* dst, const int* src) { QE_IDLE_PROBE_SITE; *dst = *src; }
 void copy_int(int* dst, const int* src, cudaStream_t st) { copy_int_kernel<<<1, 1, 0, st>>>(dst, src); }
 
 void dn_replay(const DnReplay& r, int ch, const DeltaShape& s, size_t slot_floats, const int* cur,
@@ -2350,14 +2351,14 @@ void dn_core_only(const float* conv_out, int ch, const DeltaShape& s, float* S, 
                                                   write_all, o, 0, pn, pend);
 }
 
-__global__ void dn_single_begin_kernel(int* cur, int* save, int* pn) {
+__global__ void dn_single_begin_kernel(int* cur, int* save, int* pn) { QE_IDLE_PROBE_SITE;
     *save = *cur;
     pn[1] = 0;
 }
 void dn_single_begin(int* cur, int* save, int* pn, cudaStream_t st) {
     dn_single_begin_kernel<<<1, 1, 0, st>>>(cur, save, pn);
 }
-__global__ void dn_trim_kernel(int* cur, const int* save, int* pn, int r) {
+__global__ void dn_trim_kernel(int* cur, const int* save, int* pn, int r) { QE_IDLE_PROBE_SITE;
     if (r == 0) {
         *cur = *save;
         pn[0] = pn[1];
@@ -2420,7 +2421,7 @@ int gemm_i8_variant();  // gemm.cu
 template <int G>
 __global__ void __launch_bounds__(128) dn_out_i8_kernel(const float* __restrict__ o, const float* __restrict__ z,
                                                         int ldz, const bf16* __restrict__ w, int nv, float eps,
-                                                        int8_t* __restrict__ xq, float* __restrict__ xsc, bool v2) {
+                                                        int8_t* __restrict__ xq, float* __restrict__ xsc, bool v2) { QE_IDLE_PROBE_SITE;
     __shared__ float sh[128];
     const int mi = blockIdx.x, h = blockIdx.y, t = threadIdx.x;
     const size_t idx = ((size_t)mi * nv + h) * 128 + t;
@@ -2503,7 +2504,7 @@ bool sib_kernels_ok(const DeltaShape& s) {
     return !cc && attention_dec8_enabled() && attention_dec8d_fused() && (cpt == 3 || cpt == 5) && !g_dn_core2_forced() &&
            DnCore4<4, 20>::smem(8, dn_pcap(s)) <= 48 * 1024;
 }
-__global__ void sib_check_kernel(int* __restrict__ sib, const int* __restrict__ tokens, const int* __restrict__ pos) {
+__global__ void sib_check_kernel(int* __restrict__ sib, const int* __restrict__ tokens, const int* __restrict__ pos) { QE_IDLE_PROBE_SITE;
     bool ok = sib[2] != 0 && sib[3] == *pos;
     for (int i = 0; i < 8 && ok; i++) ok = sib[4 + i] == tokens[i];
     sib[0] = ok ? 1 : 0;
@@ -2515,7 +2516,7 @@ void sib_check(int* sib, const int* tokens, const int* pos, cudaStream_t st) {
 
 // one block per job: 0 the final-norm row, 1 the drafter tap row, 2.. each DeltaNet layer (conv out / q k / gates rows,
 // the conv input ring slot), then each full-attention layer (K / V rows of every kv head)
-__global__ void __launch_bounds__(256) sib_fix_kernel(const SibFix f) {
+__global__ void __launch_bounds__(256) sib_fix_kernel(const SibFix f) { QE_IDLE_PROBE_SITE;
     const int j = f.sib[1];
     if (j < 0) return;
     const int src = 5 + j, dst = j + 1, t = threadIdx.x, b = blockIdx.x, p0 = *f.pos;
@@ -2546,7 +2547,7 @@ void sib_fix(const SibFix& f, cudaStream_t st) {
 }
 
 // kv4_27b L7 unit test: one 256-dim row through kv4_store (K or V layout) -> kKv4Row bytes
-__global__ void kv4_row_test_kernel(const float* __restrict__ x, int krow, uint8_t* __restrict__ out) {
+__global__ void kv4_row_test_kernel(const float* __restrict__ x, int krow, uint8_t* __restrict__ out) { QE_IDLE_PROBE_SITE;
     kv4_store(x[threadIdx.x], threadIdx.x, out, krow != 0);
 }
 void kv4_row_test(const float* x, int krow, uint8_t* out) {

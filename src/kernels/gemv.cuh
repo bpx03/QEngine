@@ -39,16 +39,31 @@ struct W8 {
     int n = 0, k = 0;
 };
 void gemv_w8(const W8& w, const bf16* x, int ldx, float* y, int ldy, int m, cudaStream_t st);
+void gemv_w8_ks(const W8& w, const bf16* x, int ldx, float* y, int ldy, int m, cudaStream_t st, int ks, size_t ystride);
 // RTN INT8 (group 128) quantization of a row-major bf16 matrix straight into the W8 layout.
 void quantize_w8(const bf16* src, int n, int k, uint4* dst_q, bf16* dst_s, cudaStream_t st);
 // pre-quantized INT8 (row-major int8 [n][k] + bf16 group-128 scales [n][k/128]) into the same W8 layout
 void tile_w8(const int8_t* src, const bf16* ssrc, int n, int k, uint4* dst_q, bf16* dst_s, cudaStream_t st);
+// [q35-i4a-pf8] INT4 (W4 layout) -> W8 layout, same codes and scales (exact; the result's s = w.s): prefill row GEMMs
+W8 w4_to_w8(const W4& w, uint4* dst_q, cudaStream_t st);
 inline size_t w8_qbytes(int n, int k) { return (size_t)n * k; }
 
 // y[m][n] = sum_k x[m][k] * W[n][k]   (fp32 out, row stride ldy; x bf16 with row stride ldx)
 // For a GLU matrix y is a bf16 activation buffer [m][ldy] (ldy >= n / 2).
 // per-device scratch for the wide (> 8 token) INT4 GEMV; call once per device before use
 void gemv_workspace_init();
+// [q35-w8v] m <= 8 INT8 GEMVs with tiles in [tmin, tmax]: the K split of gemv_w8_kernel on pw physical warps per tile with d
+// weight groups in flight (bit-identical); pw 0 = off (default). Call before the first gemv_w8 (read once).
+void gemv_w8v_set(int pw, int d, int tmin, int tmax);
+// [q35-dnconvf] decode (m <= 8) DeltaNet in-projection + causal conv in one launch: gemv_w8's result (bit-identical, the
+// gemv_w8v split) and, for the first ch output channels, k_dn_conv_d's deferred-commit conv (hist [3][ch], pend [m][ch]
+// raw inputs, *pn rows of the previous forward committed first, silu output out [m][ch])
+struct W8ConvArgs { const bf16* cw = nullptr; float* hist = nullptr; float* pend = nullptr; const int* pn = nullptr; float* out = nullptr; int ch = 0; };
+void gemv_w8_conv(const W8& w, const bf16* x, int ldx, float* y, int ldy, int m, cudaStream_t st, const W8ConvArgs& cv);
+// [q35-fzar] gemv_w8 (m <= 8, the gemv_w8v split: bit-identical) that also pushes each finished tile to the peers'
+// fused all-reduce words (kernels/fzar.cuh)
+struct FzAr;
+void gemv_w8_push(const W8& w, const bf16* x, int ldx, float* y, int ldy, int m, cudaStream_t st, const FzAr& fz);
 void gemv_occupancy_report(int threads);  // debug
 void gemv_set_carveout(int pct, int which);  // smem carveout of the decode GEMV kernels (gemv.cu)
 void gemv_w4(const W4& w, const bf16* x, int ldx, float* y, int ldy, int m, cudaStream_t st);

@@ -89,8 +89,9 @@ own `chat_template.jinja`. Loading takes about 60 s with the files in the page c
 - Constrained replies (structured output, forced tool calls) and logprobs are slower: each step reads the full logits
   on the host.
 - The default checkpoint is a lossy INT4 quant (routed experts and KDA layers).
-- Text only (no image input), no presence / frequency penalties (accepted and ignored), no activation steering, no disk
-  cache, no smaller K/V formats.
+- Text only (no image input), no presence / frequency penalties (accepted and ignored), no disk cache, no smaller K/V
+  formats. Activation steering works with your own vectors (`QE_STEER` / `QE_STEER_DIR`, hidden size 4096, layers
+  0..44; see [Activation steering](../advanced.md#activation-steering)); no vector is included for this model.
 
 ## Docker
 
@@ -103,7 +104,7 @@ own `chat_template.jinja`. Loading takes about 60 s with the files in the page c
 
 The [common settings](../advanced.md#common-settings) apply (`--max-ctx`, `--devices` / `QE_DEVICES`, `--reasoning-effort`, `--thinking-budget`,
 `--temperature`, `--top-p`, `--served-name`, `--host`, `--port`, `--metrics-port`); presence / frequency penalties,
-`--vision`, `--disk-cache` and steering do not. The engine's own switches are environment variables; a few more are in
+`--vision` and `--disk-cache` do not; activation steering (`QE_STEER*`) does. The engine's own switches are environment variables; a few more are in
 [docs/advanced.md](../advanced.md#glm-53-flash-preview).
 
 | setting | default | what it does |

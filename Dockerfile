@@ -89,6 +89,8 @@ COPY server ./server
 COPY --from=build /src/build/libqengine.so ./build/libqengine.so
 # Qwen3.8-Flash-Next engine: picked by the server when QE_MODEL points to a Flash-Next directory
 COPY --from=build /src/build/libqflash.so ./build/libqflash.so
+# Qwen4-35B-A3B engine (the Flash-Next sources compiled with its dims): picked when QE_MODEL points to a Qwen4 directory
+COPY --from=build /src/build/libqflash_q35.so ./build/libqflash_q35.so
 # next-token KL against the BF16 reference set (`docker run ... qengine kl --ref /ref --work /work`, README "Quality")
 COPY --from=build /src/build/flash_run ./build/flash_run
 COPY tools/flash_kl_ref.py ./tools/flash_kl_ref.py

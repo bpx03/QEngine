@@ -9,7 +9,17 @@
 //
 // Where the vector acts (each engine): at the output of layer L (llama.cpp's "l_out" / "l_last": the residual after
 // the layer's last update, before the next norm): add h += alpha v, project h -= alpha (h . v) v (Flash-Next: on each
-// of its 4 hyper-connection streams).
+// of its 4 hyper-connection streams; DSV4, src/dsv4: project removes v from every residual write of layers lo..hi, the
+// attention and the FFN outputs before they enter the 4 mHC streams (the embedding and Engram adds are not projected);
+// add on the 4 streams at the layer output; GLM-5.3-Flash, src/glm: project as DSV4 (attention, dense MLP and MoE
+// outputs before the merge into its 4 mHC streams), add on the MLP / MoE write, so each stream gets post_k * s * v;
+// Inkling-2-Mini, src/inkling: "layers" are the 48 layer visits (24 layers, 6-17 run 3 passes), project removes v from
+// both residual writes of every visit (attention / MoE output after its post conv, before the residual and the block
+// states take it; the embedding is not projected), add on the MoE write).
+//
+// Two file forms: per-layer (sidecar "dir": "per-layer" or absent; tensors direction.<L> for contiguous layers) and
+// shared ("dir": "shared": exactly one tensor, whatever its index, controlvector.layer_count 1; the one direction
+// applies at every layer 0 .. layers-1, as a directional-ablation vector fitted at one layer).
 #include "env.h"
 #include <cctype>
 #include <cmath>
@@ -42,7 +52,8 @@ struct SteerModeDef {
 struct SteerSpec {
     std::string file, meta, name, hint, description, intended;
     int mode = 0;            // default mode: 0 add, 1 project
-    int flo = 0, fhi = -1;   // layers present in the file
+    int flo = 0, fhi = -1;   // layers present in the file (shared form: 0 .. layers-1)
+    bool shared = false;     // sidecar "dir": "shared": one direction for every layer
     SteerModeDef md[2];      // per-mode defaults
     int lo = 0, hi = -1;     // the default mode's layer range (= md[mode])
     float scale = 1.f;       // the default mode's scale (= md[mode])
@@ -51,9 +62,9 @@ struct SteerSpec {
     std::vector<float> w;
     std::string log_line() const {
         char b[1024];
-        snprintf(b, sizeof b, "steering: %s, mode=%s, layers %d..%d (%d steered), scale %g, name %s; file layers %d..%d, "
+        snprintf(b, sizeof b, "steering: %s, mode=%s, layers %d..%d (%d steered), scale %g, name %s; file layers %d..%d%s, "
                  "other mode %s layers %d..%d", file.c_str(), mode ? "project" : "add", lo, hi, hi - lo + 1, scale, name.c_str(),
-                 flo, fhi, mode ? "add" : "project", md[1 - mode].lo, md[1 - mode].hi);
+                 flo, fhi, shared ? " (one shared direction)" : "", mode ? "add" : "project", md[1 - mode].lo, md[1 - mode].hi);
         return b;
     }
 };
@@ -69,6 +80,39 @@ inline std::string steer_resolve(const SteerSpec& v, int& mode, int& lo, int& hi
         return "steering layers [" + std::to_string(lo) + ", " + std::to_string(hi) + "] not within the layers of vector '" + v.name +
                "' (" + std::to_string(v.flo) + ".." + std::to_string(v.fhi) + ")";
     return "";
+}
+
+// A request's resolved selection (engines that key their cached states by it; DSV4 C API, and the next engines):
+// vector index (-1 off), mode, layers, request scale. Equal selections = interchangeable cached states.
+struct SteerSel {
+    int vec = -1, mode = 0, lo = 0, hi = -1;
+    float scale = 1.f;
+    bool on() const { return vec >= 0; }
+    bool operator==(const SteerSel& o) const {
+        if (vec < 0 || o.vec < 0) return vec < 0 && o.vec < 0;   // every "off" is the same
+        return vec == o.vec && mode == o.mode && lo == o.lo && hi == o.hi && memcmp(&scale, &o.scale, 4) == 0;
+    }
+    bool operator!=(const SteerSel& o) const { return !(*this == o); }
+};
+// the C API tier-10 selection (qe_set_steering_ex): vec -2 = the server default (def) with its defaults, -1 off,
+// else a vector index with scale (multiplies the mode's sidecar scale), mode (-1 default / 0 add / 1 project) and
+// lo / hi (-1 -1 = the mode's default range). Returns 0 with *out set, -1 refused (out unchanged).
+inline int steer_select(const std::vector<SteerSpec>& v, int def, int vec, float scale, int mode, int lo, int hi, SteerSel* out) {
+    if (vec == -2) { vec = def; scale = 1.f; mode = -1; lo = hi = -1; }
+    if (vec < -1 || vec >= (int)v.size() || !std::isfinite(scale)) return -1;
+    SteerSel s;
+    if (vec >= 0) {
+        if (!steer_resolve(v[vec], mode, lo, hi).empty()) return -1;
+        s.vec = vec; s.mode = mode; s.lo = lo; s.hi = hi; s.scale = scale;
+    }
+    *out = s;
+    return 0;
+}
+// every vector's folded w in one buffer [vectors][2 modes][layers][hidden] (the device layout of the engines)
+inline std::vector<float> steer_pack(const std::vector<SteerSpec>& v) {
+    std::vector<float> o;
+    for (auto& x : v) o.insert(o.end(), x.w.begin(), x.w.end());
+    return o;
 }
 
 namespace steer_detail {
@@ -289,9 +333,10 @@ inline SteerSpec steer_load(const std::string& spec_in, const std::string& meta_
             throw std::runtime_error("steering: sidecar " + meta + ": 'mode' must be \"project\" or \"add\"");
         r.mode = m->str == "project" ? 1 : 0;
         const Json* d = get(j, "dir");
-        if (d && (d->type != Json::Str || d->str != "per-layer"))
+        if (d && (d->type != Json::Str || (d->str != "per-layer" && d->str != "shared")))
             throw std::runtime_error("steering: sidecar " + meta + ": dir '" + (d->type == Json::Str ? d->str : std::string("?")) +
-                                     "' is not supported (v1: only per-layer directions; --cvec-dir shared is refused)");
+                                     "' is not supported (\"per-layer\" or \"shared\": one direction for every layer)");
+        r.shared = d && d->str == "shared";
     }
     // checkpoint identity: hidden size, layer count, model name
     auto mismatch = [&](const std::string& what) {
@@ -302,7 +347,9 @@ inline SteerSpec steer_load(const std::string& spec_in, const std::string& meta_
         if (hs && hs->type == Json::Num && hs->i() != 0 && hs->i() != hidden)
             mismatch("hidden_size " + std::to_string(hs->i()) + ", this checkpoint " + std::to_string(hidden));
     if (!model_dir.empty()) {
-        try {
+        // a checkpoint without config.json (a GGUF model directory, DSV4): no hidden-size cross-check, the name check below
+        if (FILE* cf = fopen((model_dir + "/config.json").c_str(), "rb"); cf) try {
+            fclose(cf);
             Json cfg = Json::parse(read_file(model_dir + "/config.json"));
             const Json& tc = cfg.has("text_config") ? cfg["text_config"] : cfg;
             if (tc.has("hidden_size") && tc["hidden_size"].i() != hidden)
@@ -367,6 +414,15 @@ inline SteerSpec steer_load(const std::string& spec_in, const std::string& meta_
         dirs[(int)L] = &t;
     }
     if (dirs.empty()) throw std::runtime_error("steering: " + spec + ": no direction tensors");
+    if (!g.num.count("controlvector.layer_count")) throw std::runtime_error("steering: " + spec + ": controlvector.layer_count missing");
+    if (r.shared) {   // one direction for every layer: its tensor index is not a layer of this checkpoint
+        if (dirs.size() != 1 || g.num["controlvector.layer_count"] != 1)
+            throw std::runtime_error("steering: " + spec + ": dir \"shared\" needs exactly one direction (layer_count 1), the file has " +
+                                     std::to_string(dirs.size()) + " (layer_count " + std::to_string(g.num["controlvector.layer_count"]) + ")");
+        const Gguf::T* one = dirs.begin()->second;
+        dirs.clear();
+        for (int L = 0; L < layers; L++) dirs[L] = one;
+    }
     // the file's layers: contiguous, within the checkpoint, layer_count = their number
     r.flo = dirs.begin()->first;
     r.fhi = dirs.rbegin()->first;
@@ -374,8 +430,7 @@ inline SteerSpec steer_load(const std::string& spec_in, const std::string& meta_
     for (int L = r.flo; L <= r.fhi; L++)
         if (!dirs.count(L)) throw std::runtime_error("steering: " + spec + ": layers not contiguous (direction." + std::to_string(L) +
                                                      " missing in " + std::to_string(r.flo) + ".." + std::to_string(r.fhi) + ")");
-    if (!g.num.count("controlvector.layer_count")) throw std::runtime_error("steering: " + spec + ": controlvector.layer_count missing");
-    if (g.num["controlvector.layer_count"] != r.fhi - r.flo + 1)
+    if (!r.shared && g.num["controlvector.layer_count"] != r.fhi - r.flo + 1)
         throw std::runtime_error("steering: " + spec + ": controlvector.layer_count " + std::to_string(g.num["controlvector.layer_count"]) +
                                  " != the " + std::to_string(r.fhi - r.flo + 1) + " directions of the file");
     // integrity

@@ -24,6 +24,7 @@
 
 #include "ink.h"
 #include "../pool_order.h"
+#include "../steer.h"
 
 namespace ink {
 
@@ -81,6 +82,7 @@ struct Park {
     std::vector<unsigned char> snap;
     long long st[5] = {};
     unsigned long long admit = 0;   // [ink-resume] the reply's admission tick (the pause order), kept across a park
+    qsteer::SteerSel sel;           // [ink-steer] the steering its rows / state were computed with
 };
 
 struct Slot {
@@ -114,6 +116,9 @@ struct Slot {
     long pause_ord = 0;
     unsigned long long admit = 0;   // [ink-resume] tick of the reply's start (qe_start_begin): the pause order
     Park pk;
+    // [ink-steer] the steering its held rows, live state and prompt-end snapshot were computed with (a start reuses them
+    // only with the same selection; the engine's selection of this slot = sel from the start on)
+    qsteer::SteerSel sel;
     void prov_cut(int n) { prov_n = std::min(prov_n, std::max(0, n)); if (prov_n == 0) prov.clear(); }
     int held() const { return (int)toks.size(); }
     bool idle() const { return !gen && pf_done < 0; }
@@ -128,6 +133,7 @@ struct Entry {
     std::vector<unsigned char> snap;
     bool hint = false;
     long use = 0;
+    qsteer::SteerSel sel;               // [ink-steer] the steering its rows / states were computed with
 };
 // where a start's reused rows come from: c rows; the state at c from a slot's live state (state_slot: its held end),
 // a blob (a snapshot or an entry's ring); the rows from a slot (rows_slot) or a store entry (rows_entry)
@@ -165,7 +171,31 @@ struct Handle {
     bool protect_on = false, protect_hint = false;
     std::vector<int> protect_toks;
     std::vector<int> protect_next;   // archprot_review M1: qe_protect_ids, the waiting request's prompt for the next qe_pause_for
+    qsteer::SteerSel protect_sel;    // [ink-steer] the protected entry's steering
+    // [ink-steer] activation steering (QE_STEER / QE_STEER_DIR / QE_STEER_DEFAULT, read by qe_create): the loaded vectors,
+    // the server default (dsel: vec -1 when none), the next start's selection (qe_set_steering_ex; until the first call
+    // the default). Every reuse (own held rows / snapshot, another slot's state or rows, store entries, parked replies)
+    // needs the start's selection
+    std::vector<qsteer::SteerSpec> sv;
+    int sdef = -1;
+    std::string sinfo = "{\"default\": null, \"vectors\": [], \"dropped\": []}";
+    qsteer::SteerSel dsel, nsel;
+    bool nsel_set = false;
+    std::vector<qsteer::SteerSel> esel;   // the engine's selection per slot (review L2: set only on a change)
 };
+// [ink-steer] the next start's steering (srv_source / pick_slot / qe_probe_cached match against it)
+inline qsteer::SteerSel srv_next_sel(const Handle& h) { return h.nsel_set ? h.nsel : h.dsel; }
+// [ink-steer] slot i computes with sel from now on (the slot's key + the engine's per-slot selection)
+inline void srv_steer_slot(Handle& h, int i, const qsteer::SteerSel& q) {
+    if (!h.sv.empty()) {
+        if (h.esel.size() != h.s.size()) h.esel.assign(h.s.size(), qsteer::SteerSel());   // (the engine starts with every slot off)
+        if (h.esel[i] != q) {
+            h.e->set_steering(i, q.on() ? q.vec : -1, q.mode, q.lo, q.hi, q.scale);
+            h.esel[i] = q;
+        }
+    }
+    h.s[i].sel = q;   // (review L3: the key only once the engine took it)
+}
 
 // [ink-resume] pool rules for paused replies (pure; tests/inkling_cache_cpu.cpp checks them without a GPU)
 // rows a sequence holding `held` tokens keeps free for its growth next to others (INK_RESUME_ROOM mode: 1 reply =

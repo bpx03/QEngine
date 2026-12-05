@@ -4,6 +4,10 @@
 #include "../env.h"
 
 #include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <cmath>
 #include <algorithm>
 #include <chrono>
@@ -1621,7 +1625,10 @@ std::vector<Worker*> pp_make_stages(const std::vector<int>& devs, const std::vec
                 S[s]->set_draft_vocab(draft_ids);
                 S[s]->set_pp_rx(rx[s]);
                 if (mine.size() > 1) { S[s]->set_card_share(1.0 / (double)(mine.size() - j)); S[s]->set_card_workers((int)mine.size()); }
-                if (s < (int)views.size()) S[s]->set_views(views, s);  // the TP rank on this card
+                if (s < (int)views.size()) {
+                    S[s]->set_views(views, s);  // the TP rank on this card
+                    S[s]->set_arena(views[s]);  // [q4pp-lend] its band (if it has one)
+                }
                 S[s]->load(st, ht, s == n - 1 ? mst : nullptr);
                 S[s]->alloc_state();
             }
@@ -1847,6 +1854,97 @@ int pp_microbatch(const std::vector<Worker*>& Wall, const std::vector<int>& b, l
         fprintf(stderr, "[qflash] PP micro-batch model: %lld rows at %lld, hi %d -> %d;%s\n", np, ctx0, hi, mb, o.c_str());
     }
     return mb;
+}
+
+namespace {
+// the second card's batches on one long-lived thread (thread-local GEMM workspaces must exist before a graph capture)
+struct CpThread {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::function<void()> job;
+    bool done = false, quit = false;
+    std::thread th;
+    CpThread() : th([this] {
+        for (;;) {
+            std::function<void()> j;
+            { std::unique_lock<std::mutex> l(mu); cv.wait(l, [this] { return quit || job; }); if (quit) return; j = std::move(job); job = nullptr; }
+            j();
+            { std::lock_guard<std::mutex> l(mu); done = true; }
+            cv.notify_all();
+        }
+    }) {}
+    ~CpThread() { { std::lock_guard<std::mutex> l(mu); quit = true; } cv.notify_all(); th.join(); }
+    void start(std::function<void()> f) { std::lock_guard<std::mutex> l(mu); done = false; job = std::move(f); cv.notify_all(); }
+    void wait() { std::unique_lock<std::mutex> l(mu); cv.wait(l, [this] { return done; }); }
+};
+}  // namespace
+
+CpOut cp_prefill(Worker* A, Worker* Bw, const int* toks, int ntoks, int t0, int t1, bool mtp, bool last_end,
+                 const std::function<void(int, int, bf16*)>& ngram, long long ctx_end) {
+    CpOut out;
+    const int np = t1 - t0;
+    const int B = std::min(A->pf_batch(ctx_end), Bw->pf_batch(ctx_end));  // (review M2: the smaller card's limit)
+    std::vector<int> b0;
+    // FLASH_CP_EVEN=1: an even number of equal batches (multiples of 64 rows), so both cards get the same rows
+    static const bool even = env_int("FLASH_CP_EVEN", 1) != 0;
+    int nb0 = 0;
+    for (int i = 0, m = 0; i < np; i += m) { m = A->pf_batch_rows(np - i, B); nb0++; }
+    // (one batch's worth of rows: two half batches, one per card, when each keeps more than one chunk: 6K / 8K prompts
+    // ran as one batch on one card, 0.525 / 0.721 s vs TP2 0.367 / 0.484)
+    if (even && (nb0 > 1 || np > 2 * PFM)) {
+        const int nb1 = std::max(nb0, 2);
+        const int nbe = nb1 + nb1 % 2, sz = (np + nbe - 1) / nbe;
+        const int szr = (sz + 63) / 64 * 64;
+        for (int i = 0; i < np; i += szr) b0.push_back(t0 + i);
+        CHECK(szr <= B && szr > PFM, "flash: context-parallel batch of %d rows (limit %d)", szr, B);
+    } else
+        for (int i = 0, m = 0; i < np; i += m) { m = A->pf_batch_rows(np - i, B); b0.push_back(t0 + i); }
+    b0.push_back(t1);
+    // [q4int2-review M3] a last batch of <= PFM rows (the even split rounds the cuts up to 64 rows: np in [2 PFM + 1,
+    // 2 PFM + 126] left <= PFM): joined to the one before when both fit one batch, else the two re-cut in halves
+    if (b0.size() >= 3 && b0[b0.size() - 1] - b0[b0.size() - 2] <= PFM) {
+        const size_t k = b0.size() - 2;
+        const int tot = b0[k + 1] - b0[k - 1];
+        if (tot <= B) b0.erase(b0.begin() + k);
+        else b0[k] = b0[k - 1] + tot / 2 / 64 * 64;
+    }
+    const int nb = (int)b0.size() - 1;
+    // (review M5: a batch of <= PFM rows runs no MTP block inside the batch: its MTP K / V would be missing)
+    if (mtp) for (int j = 0; j < nb; j++) CHECK(b0[j + 1] - b0[j] > PFM, "flash: context-parallel batch of %d rows (MTP needs > %d)", b0[j + 1] - b0[j], PFM);
+    A->cp_begin(ctx_end);
+    Bw->cp_begin(ctx_end);
+    const unsigned s0 = A->cp_step();
+    const auto tstart = std::chrono::steady_clock::now();
+    out.done_ms.assign(nb, 0.0);
+    auto run = [&](Worker* w, int par) {
+        for (int j = 0; j < nb; j++) {
+            if ((nb - 1 - j) % 2 != par) continue;
+            const int i = b0[j], m = b0[j + 1] - i;
+            std::vector<bf16> rows((size_t)m * H);
+            ngram(i, m, rows.data());
+            std::vector<int> mt;
+            if (mtp) for (int k = 0; k < m; k++) mt.push_back(i + k + 1 < ntoks ? toks[i + k + 1] : -1);
+            const bool last = j == nb - 1;
+            // (the first batch waits for nothing: the state before t0 is already on both workers)
+            w->cp_next(j, last ? 0 : j + 1, i, m, s0 + (unsigned)j);
+            int oo = 0, dd = -2;
+            w->prefill_batch(toks + i, i, m, rows.data(), &oo, mtp ? mt.data() : nullptr, last && last_end, &dd, false);
+            out.done_ms[j] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tstart).count();
+            if (last) { out.next = oo; out.draft = dd; }
+        }
+    };
+    // [q4cp-dyncrash] both cards on long-lived threads: the server calls this on a fresh driver thread per prompt, and
+    // card A's thread-local GEMM / DeltaNet workspaces (freed at thread exit, ~TlBuf) were baked into its cached
+    // prefill-batch graphs (captured at a key's 2nd use, replayed from the 3rd): a use-after-free at cudaGraphLaunch
+    static CpThread cpt, cpa;
+    cpt.start([&] { tl_cp_thread = true; run(Bw, 1); });  // ([q4int2-review M8] tl_cp_thread)
+    cpa.start([&] { tl_cp_thread = true; run(A, 0); });
+    cpa.wait();
+    cpt.wait();
+    CHECK(A->cp_clipped() == 0 && Bw->cp_clipped() == 0, "flash: context-parallel push past a buffer end (layout bug)");
+    out.batches = nb;
+    out.cuts = b0;
+    return out;
 }
 
 }  // namespace flash

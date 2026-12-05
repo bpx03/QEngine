@@ -18,6 +18,7 @@
 #include "../json.h"
 #include "ink.h"
 #include "ink_tp.h"
+#include "../steer.h"
 
 using clk = std::chrono::steady_clock;
 static double secs(clk::time_point a) { return std::chrono::duration<double>(clk::now() - a).count(); }
@@ -92,7 +93,26 @@ int main(int argc, char** argv) {
         }
         auto t0 = clk::now();
         if (mode == "dtest" || mode == "spec" || mode == "vbench" || mode == "bspec") o.drafter = true;
+        // [ink-steer] checks: QE_STEER / QE_STEER_DIR load the vectors (as the server does); INK_STEER_SCALE=s steers every
+        // slot with the default vector (QE_STEER_DEFAULT, or a lone QE_STEER) at scale s; without it the slots run off
+        std::vector<qsteer::SteerSpec> sv;
+        int sdef = -1;
+        if ((getenv("QE_STEER") && *getenv("QE_STEER")) || (getenv("QE_STEER_DIR") && *getenv("QE_STEER_DIR"))) {
+            sv = qsteer::steer_load_env(ink::H, ink::NAPP, o.model_dir, &sdef);
+            for (auto& v : sv) fprintf(stderr, "[ink] %s\n", v.log_line().c_str());
+            if (!sv.empty()) {
+                o.steer_w = qsteer::steer_pack(sv);
+                o.steer_n = (int)sv.size();
+            }
+        }
         ink::Engine e(o);
+        if (const char* ss = getenv("INK_STEER_SCALE"); ss && *ss) {
+            qsteer::SteerSel q;
+            if (sdef < 0 || qsteer::steer_select(sv, sdef, sdef, (float)atof(ss), -1, -1, -1, &q) != 0)
+                throw std::runtime_error("INK_STEER_SCALE: no default steering vector");
+            for (int k = 0; k < e.slots(); k++) e.set_steering(k, q.vec, q.mode, q.lo, q.hi, q.scale);
+            fprintf(stderr, "[ink] steering: every slot, vector %s, mode %d, visits %d..%d, scale %g\n", sv[q.vec].name.c_str(), q.mode, q.lo, q.hi, q.scale);
+        }
         fprintf(stderr, "[ink] loaded in %.1f s\n", secs(t0));
         if (o.drafter && !e.drafter_on())   // review r4 M2: the memory fit turned the drafter off
             fprintf(stderr, "[ink] NOTE: drafter off after the memory fit (max_ctx %d): spec numbers below are plain decoding\n", e.max_ctx());

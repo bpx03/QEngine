@@ -1249,6 +1249,7 @@ class Admission:
             ps = e.pause_state() if hasattr(e, "pause_state") else None
             if ps is not None and ps[1] == 0 and now - j.t_enq >= self.pause_wait:
                 if hasattr(e, "protect_ids"):  # [ink-archprot] its archived conversation stays while the copies make room
+                    e.set_steering(*j.p.get("steering_sel", STEER_DEFAULT))  # [ink-steer] review L1: its source is keyed by it
                     e.protect_ids(j.ids, j)
                 ok = e.pause_for(need, j.prio)  # (any request, by the pool order: the most recently admitted first)
                 ps2 = e.pause_state()  # (also after a False: pause_slot may have failed after pausing some)
@@ -1364,6 +1365,18 @@ class Generator:
             self.vision = None
         if self.vision is not None and hasattr(self.engine, "driver_gate"):  # [qfn-stress2-lazy] (no-op without qe_drv_gate)
             self.vision.gate = self.engine.driver_gate  # the encoder's launches between engine jobs (vision.py embed)
+        if self.vision is not None and getattr(self.vision, "ondemand", False):  # [q35-vision] no resident encoder VRAM
+            vdev = self.vision.dev.index or 0
+            eng = self.engine
+
+            def lend(nbytes, vdev=vdev, eng=eng):
+                free = eng.vram_lend(vdev, nbytes)
+                if free is not None and free < nbytes:
+                    print(f"vision: {nbytes / 2**20:.0f} MiB wanted on cuda:{vdev}, {free / 2**20:.0f} MiB free after the "
+                          "engine's lending", flush=True)
+            self.vision.reserve = lend
+            print(f"vision encoder: on demand (weights in pinned host memory, device memory only during an encode, the "
+                  f"engine lends it; QE_VISION_ONDEMAND=0: resident)", flush=True)
         if self.engine.has("grammar"):
             self.grammars = Grammars(tok_json, self.engine.vocab(), sorted(self.eos))
             self.grammars.prepare()
@@ -1655,6 +1668,16 @@ class Generator:
                 else:
                     kw["enable_thinking"] = think
                     text += "" if think else "</think>"
+            elif getattr(self.profile, "q35", False):
+                # [qwen4-35b] the Qwen4 template: efforts xhigh / high / low / off; thinking off must not carry an
+                # effort (the template refuses enable_thinking=false with one); medium -> high, minimal -> low
+                kw = dict(kw)
+                eff = kw.get("reasoning_effort")
+                if kw.get("enable_thinking") is False:
+                    kw.pop("reasoning_effort", None)
+                elif eff is not None:
+                    kw["reasoning_effort"] = {"medium": "high", "minimal": "low", "max": "xhigh"}.get(str(eff), eff)
+                text = self.tmpl.render(r_msgs, r_tools, **kw)
             elif getattr(self.profile, "is_gptoss", False):
                 # gpt-oss always reasons: thinking off = the lowest effort (the template has no off switch)
                 kw = dict(kw)
@@ -2613,6 +2636,7 @@ class Generator:
                                 if self.queue and hasattr(e, "protect_ids"):  # [ink-archprot] review2 L4: the queue head's source stays
                                     try:  # (review3 nit: never a failed start of cur)
                                         q0 = self.queue[0]
+                                        e.set_steering(*q0.p.get("steering_sel", STEER_DEFAULT))  # [ink-steer] review L1
                                         e.protect_ids(q0.ids, q0)
                                     except Exception:
                                         pass
@@ -4485,6 +4509,7 @@ def build_app(gen: Generator, args):
         stop = body.get("stop_sequences")
         params = {"temperature": body.get("temperature"), "top_p": body.get("top_p"),
                   "top_k": body.get("top_k"), "max_tokens": body.get("max_tokens"),
+                  "ignore_eos": bool(body.get("ignore_eos")),  # benchmarks (as /v1/chat/completions)
                   "stop": [stop] if isinstance(stop, str) else stop, "grammar": grammar, "tool_choice": tchoice,
                   "steering_sel": steer, "think_budget": budget,
                   "think_budget_src": budget_src,
@@ -4940,7 +4965,8 @@ def parse_args(argv=None):
                          "(default per model: Flash-Next 1, 27B 0; qwen38_syssafe.jinja merges them anyway)")
     ap.add_argument("--vision", type=int, default=0,
                     help="1: load the vision encoder (images in prompts; 27B: ~1.3 GB on one GPU, less KV cache; "
-                         "Flash-Next: ~0.6 GB, weights streamed from host RAM)")
+                         "Flash-Next: ~0.6 GB, weights streamed from host RAM; Qwen4-35B-A3B: weights in pinned host "
+                         "RAM, ~0.9 GB, device memory only while an image is encoded, lent by the engine)")
     ap.add_argument("--vision-device", default="", help="torch device of the encoder (default: last GPU)")
     ap.add_argument("--max-image-pixels", type=int, default=4 * 1024 * 1024,
                     help="larger images are downscaled (1 token per 32x32 pixels)")
@@ -5044,6 +5070,13 @@ def parse_args(argv=None):
     ap.add_argument("--metrics-host", default="127.0.0.1")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
+    # [qwen4-replica] one engine replica per card behind a router (server/replica.py)
+    ap.add_argument("--replicas", default=env_str("QE_REPLICAS", "0"),
+                    help="Qwen4-35B-A3B on 2+ cards: one whole engine per card (N independent replicas behind one "
+                         "port; every conversation runs on one card, sticky for its prefix cache). 0 = off (tensor "
+                         "parallel over the cards, as before); N = N replicas on the first N cards of --devices; "
+                         "auto = one per card. Env QE_REPLICAS")
+    ap.add_argument("--uds", default="", help=argparse.SUPPRESS)  # (replica workers: serve on this Unix socket)
     ap.add_argument("--disk-cache", default="",
                     help="directory of a persistent prompt cache surviving restarts (default off: "
                          "conversations live in GPU slots and host memory only)")
@@ -5158,6 +5191,26 @@ def parse_args(argv=None):
     return args
 
 
+def replica_count(args):
+    """[qwen4-replica] --replicas / QE_REPLICAS -> number of engine replicas (0 / 1: the single engine as before)."""
+    v = str(args.replicas or "0").strip().lower()
+    if v in ("", "0", "1", "off", "no") or args.uds:
+        return 0
+    devs = [d for d in (args.devices or "").split(",") if d.strip()]
+    if not getattr(args.profile, "q35", False):
+        print(f"[server] --replicas {v} ignored: replica mode is for Qwen4-35B-A3B (a model that fits one card)", flush=True)
+        return 0
+    try:
+        n = len(devs) if v == "auto" else int(v)
+    except ValueError:
+        sys.exit(f"--replicas / QE_REPLICAS {v!r}: a number of replicas, auto, or 0 (off)")
+    if n > len(devs):
+        sys.exit(f"--replicas {n}: only {len(devs)} device(s) in --devices {args.devices}")
+    if len(set(devs[:n])) < n:
+        sys.exit(f"--replicas {n}: --devices {args.devices} repeats a card")
+    return n if n >= 2 else 0
+
+
 def start_log(args):
     """The persistent log (server/logtee.py), before the engine loads; a header with the build and settings."""
     lf = args.log_file
@@ -5195,6 +5248,15 @@ def main():
             import dsv4_app
             return dsv4_app.main(sys.argv[1:], version_info)   # (version + build for qetop's header: [dsv4-qetop])
     args = parse_args()
+    if args.uds:  # [qwen4-replica] a worker ends with its router (no orphaned engine on a card)
+        import replica
+        replica._pdeathsig()
+    nrep = replica_count(args)
+    if nrep >= 2:  # [qwen4-replica] the router process: no engine here, N worker processes (server/replica.py)
+        import replica
+        start_log(args)
+        print("QEngine %s (build %s)" % version_info(args.engine_lib or env_str("QE_LIB")), flush=True)
+        return replica.main(args, nrep)
     start_log(args)
     print("QEngine %s (build %s)" % version_info(args.engine_lib or env_str("QE_LIB")), flush=True)
     if not env_str("FLASH_PAR_FALLBACK"):  # (the pp restart: the first start logged them)
@@ -5251,7 +5313,10 @@ def main():
     # a signal during the save below ends the process at once (a second docker stop / Ctrl-C).
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *a: None)
-    Server(uvicorn.Config(build_app(gen, args), host=args.host, port=args.port, log_level="warning")).run()
+    if args.uds:  # [qwen4-replica] a replica worker behind the router
+        Server(uvicorn.Config(build_app(gen, args), uds=args.uds, log_level="warning")).run()
+    else:
+        Server(uvicorn.Config(build_app(gen, args), host=args.host, port=args.port, log_level="warning")).run()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda n, f: hard_exit(128 + n))
     gen.metrics.save()

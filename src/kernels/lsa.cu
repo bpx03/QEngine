@@ -2,6 +2,7 @@
 // of arXiv 2610.42147 (Apache-2.0 reference: github.com/Prefrontal-AI/latent-sparse-attention, ideas only).
 // Step 2b: simple, correct kernels for the end-to-end gate; the fast prefill / decode kernels come in step 3.
 #include <cfloat>
+#include "../idle_probe.cuh"  // [q35-idle] QE_IDLE_PROBE_SITE (empty unless QE_IDLE_PROBE)
 #include <cuda_fp8.h>
 #include "lsa.cuh"
 #include "watchdog.cuh"
@@ -34,7 +35,7 @@ __device__ __forceinline__ void map_product(const float* s, const bf16* __restri
 
 // grid m, block 256: the 6 q heads of each kv group summed over dims 64..255 (fp32), bf16, times the map
 __global__ void __launch_bounds__(256) lsa_iq_partial_kernel(const bf16* __restrict__ q, int nq, const LsaRoles r,
-                                                              const bf16* __restrict__ wq, float* __restrict__ out) {
+                                                              const bf16* __restrict__ wq, float* __restrict__ out) { QE_IDLE_PROBE_SITE;
     __shared__ float s[kLsaIn];
     __shared__ float red[256];
     const int i = blockIdx.x, t = threadIdx.x;
@@ -53,7 +54,7 @@ __global__ void __launch_bounds__(256) lsa_iq_partial_kernel(const bf16* __restr
 // (fp8 x scale), bf16, times the map
 __global__ void __launch_bounds__(256) lsa_ik_partial_kernel(const unsigned char* __restrict__ kc, const AttnShape s,
                                                               float ks, int k0, const LsaRoles r,
-                                                              const bf16* __restrict__ wk, float* __restrict__ out) {
+                                                              const bf16* __restrict__ wk, float* __restrict__ out) { QE_IDLE_PROBE_SITE;
     __shared__ float sm[kLsaIn];
     __shared__ float red[256];
     const int key = k0 + blockIdx.x, t = threadIdx.x;
@@ -70,11 +71,11 @@ __global__ void __launch_bounds__(256) lsa_ik_partial_kernel(const unsigned char
     map_product(sm, wk, red, out + (size_t)blockIdx.x * kLsaDim);
 }
 
-__global__ void lsa_seq_kernel(unsigned* seq) { *seq += 1; }
+__global__ void lsa_seq_kernel(unsigned* seq) { QE_IDLE_PROBE_SITE; *seq += 1; }
 
 // grid ceil(n / 16), block 256 (16 rows x 16 float4): this card's partial rows into every card's receive slot (own
 // memory or P2P), then the flags
-__global__ void lsa_send_kernel(const LsaXchg x, const float* __restrict__ part, int n, unsigned* done) {
+__global__ void lsa_send_kernel(const LsaXchg x, const float* __restrict__ part, int n, unsigned* done) { QE_IDLE_PROBE_SITE;
     const unsigned seq = *x.seq;
     const int slot = seq & 1, row = blockIdx.x * 16 + (threadIdx.x >> 4), c4 = threadIdx.x & 15;
     if (row < n) {
@@ -95,7 +96,7 @@ __global__ void lsa_send_kernel(const LsaXchg x, const float* __restrict__ part,
 }
 
 // one block: wait for the peers' flags of this exchange
-__global__ void lsa_wait_kernel(const LsaXchg x) {
+__global__ void lsa_wait_kernel(const LsaXchg x) { QE_IDLE_PROBE_SITE;
     const unsigned seq = *x.seq;
     const int slot = seq & 1, g = threadIdx.x;
     if (g >= x.ngpu || g == x.rank) return;
@@ -107,7 +108,7 @@ __global__ void lsa_wait_kernel(const LsaXchg x) {
 }
 
 // grid n, block 64: sum in rank order, L2 normalise, bf16
-__global__ void lsa_sum_kernel(const LsaXchg x, bf16* __restrict__ out) {
+__global__ void lsa_sum_kernel(const LsaXchg x, bf16* __restrict__ out) { QE_IDLE_PROBE_SITE;
     __shared__ float red[2];
     const unsigned seq = *x.seq;
     const int slot = seq & 1, row = blockIdx.x, t = threadIdx.x;
@@ -126,7 +127,7 @@ __global__ void lsa_sum_kernel(const LsaXchg x, bf16* __restrict__ out) {
 // allowed by the cap (|a| + |b| - |a + b|, ties to the lower index), mutual pairs merge into the lower pool, the last
 // round only the cheapest pairs, until 64 buckets.
 constexpr int kWardSmem = (kLsaPools * kLsaDim + kLsaPools * kLsaPools) * 4;
-__global__ void __launch_bounds__(512) lsa_ward_kernel(const bf16* __restrict__ ik, int b0, LsaLayer L) {
+__global__ void __launch_bounds__(512) lsa_ward_kernel(const bf16* __restrict__ ik, int b0, LsaLayer L) { QE_IDLE_PROBE_SITE;
     constexpr int P = kLsaPools;
     extern __shared__ float wsm[];
     float* S = wsm;              // [P][64]
@@ -273,7 +274,7 @@ __device__ __forceinline__ int lsa_ws(int p, int closed) { return min(max(0, p +
 // pos[0] + r0 + i. grid (ceil(V / 64), ceil(rows / 32)), block 256
 __global__ void __launch_bounds__(256) lsa_score_kernel(const bf16* __restrict__ iq, int r0, int rows, const int* pos,
                                                          const int* closed, const bf16* __restrict__ cent, int V,
-                                                         float* __restrict__ S) {
+                                                         float* __restrict__ S) { QE_IDLE_PROBE_SITE;
     __shared__ float qs[32][kLsaDim + 1];
     __shared__ float cs[64][kLsaDim + 1];
     const int t = threadIdx.x, b0 = blockIdx.x * 64, i0 = blockIdx.y * 32;
@@ -356,7 +357,7 @@ __device__ void lsa_topp_row(const float* __restrict__ row, int V, int p, int cl
                              int* __restrict__ nselrow);
 __global__ void __launch_bounds__(1024) lsa_topp_kernel(const float* __restrict__ S, int V, int r0, const int* pos,
                                                          const int* closed, unsigned* __restrict__ sel,
-                                                         int* __restrict__ nsel) {
+                                                         int* __restrict__ nsel) { QE_IDLE_PROBE_SITE;
     const int i = blockIdx.x;
     lsa_topp_row(S + (size_t)i * V, V, pos[0] + r0 + i, *closed, sel + (size_t)i * kLsaP, nsel + i);
 }
@@ -462,7 +463,7 @@ __device__ __forceinline__ float dot64(const bf16* __restrict__ a, const bf16* _
 // sample order keys of row i (rows with > 4,096 visible buckets), grid (m, 16), block 256: samp[i][e] for the
 // same strided sample as lsa_thresh_kernel (decode: 16 blocks per row instead of one)
 __global__ void __launch_bounds__(256) lsa_sample_kernel(const bf16* __restrict__ iq, const int* pos, const int* closed,
-                                                          const bf16* __restrict__ cent, unsigned* __restrict__ samp) {
+                                                          const bf16* __restrict__ cent, unsigned* __restrict__ samp) { QE_IDLE_PROBE_SITE;
     const int i = blockIdx.x, p = pos[0] + i, vis = lsa_vis(p, *closed);
     if (vis <= kLsaExact) return;
     const int stride = max(kLsaSampleStride, (vis + 2 * kLsaExact - 1) / (2 * kLsaExact)) | 1;  // odd: coprime with the buckets per block
@@ -476,7 +477,7 @@ __global__ void __launch_bounds__(256) lsa_sample_kernel(const bf16* __restrict_
 __global__ void __launch_bounds__(512) lsa_thresh_kernel(const bf16* __restrict__ iq, const int* pos, const int* closed,
                                                           const bf16* __restrict__ cent, float* __restrict__ theta,
                                                           unsigned long long* __restrict__ lists,
-                                                          int* __restrict__ lcount, const unsigned* __restrict__ samp) {
+                                                          int* __restrict__ lcount, const unsigned* __restrict__ samp) { QE_IDLE_PROBE_SITE;
     __shared__ unsigned long long a[kLsaExact];
     __shared__ __align__(16) bf16 qs[kLsaDim];
     const int i = blockIdx.x, t = threadIdx.x;
@@ -543,7 +544,7 @@ __global__ void __launch_bounds__(512) lsa_thresh_kernel(const bf16* __restrict_
 __global__ void __launch_bounds__(128) lsa_scan_kernel(const bf16* __restrict__ iq, int m, const int* pos,
                                                         const int* closed, const bf16* __restrict__ cent, int span_tiles,
                                                         const float* __restrict__ theta,
-                                                        unsigned long long* __restrict__ lists, int* __restrict__ lcount) {
+                                                        unsigned long long* __restrict__ lists, int* __restrict__ lcount) { QE_IDLE_PROBE_SITE;
     __shared__ __align__(16) bf16 cs[64][kLsaDim + 8];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
     const int r0 = blockIdx.x * 64 + warp * 16;
@@ -731,7 +732,7 @@ __device__ void lsa_cut_row(int i, const unsigned long long* __restrict__ lists,
 __global__ void __launch_bounds__(1024) lsa_cut_kernel(const unsigned long long* __restrict__ lists,
                                                         const int* __restrict__ lcount, const int* pos, const int* closed,
                                                         LsaLayer L, int* __restrict__ fail, unsigned* __restrict__ list,
-                                                        int* __restrict__ nlist, unsigned* __restrict__ stats, int force) {
+                                                        int* __restrict__ nlist, unsigned* __restrict__ stats, int force) { QE_IDLE_PROBE_SITE;
     lsa_cut_row(blockIdx.x, lists, lcount, pos, closed, L, fail, list, nlist, stats, force);
 }
 
@@ -743,7 +744,7 @@ __device__ void lsa_fail_list_row(const float* row, int V, int i, const int* pos
 // per bucket, scan, cut at k keys (the last bucket in position order); pools with their key masks -> list
 __global__ void __launch_bounds__(1024) lsa_expand_kernel(const unsigned* __restrict__ sel, const int* __restrict__ nsel,
                                                            const int* pos, const int* closed, LsaLayer L,
-                                                           unsigned* __restrict__ list, int* __restrict__ nlist) {
+                                                           unsigned* __restrict__ list, int* __restrict__ nlist) { QE_IDLE_PROBE_SITE;
     __shared__ int sk[1024], sp[1024];
     const int i = blockIdx.x, t = threadIdx.x;
     const int p = pos[0] + i, ws = lsa_ws(p, *closed);
@@ -816,7 +817,7 @@ __global__ void __launch_bounds__(128) lsa_attn_kernel(const bf16* __restrict__ 
                                                         const float* __restrict__ proj, int ld, int m, const int* pos,
                                                         const int* closed, const unsigned* __restrict__ list,
                                                         const int* __restrict__ nlist, bf16* __restrict__ out,
-                                                        float* __restrict__ work) {
+                                                        float* __restrict__ work) { QE_IDLE_PROBE_SITE;
     __shared__ float wm[4][kLsaMaxH], wl[4][kLsaMaxH];
     __shared__ float wacc[4][kLsaMaxH][256];
     const int qi = blockIdx.x, j = blockIdx.y, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -914,7 +915,7 @@ template <int NT>
 __global__ void __launch_bounds__(NT) lsa_union_kernel(const unsigned* __restrict__ list, const int* __restrict__ nlist,
                                                         int m, const int* pos, const int* closed, const AttnShape s,
                                                         unsigned* __restrict__ upool, unsigned* __restrict__ umask,
-                                                        int* __restrict__ ucount) {
+                                                        int* __restrict__ ucount) { QE_IDLE_PROBE_SITE;
     extern __shared__ unsigned usm[];
     __shared__ int s_off[NT + 1];
     const int tile = blockIdx.x, j = blockIdx.y, t = threadIdx.x;
@@ -1061,7 +1062,7 @@ __global__ void __launch_bounds__(96) lsa_attn_tc_kernel(const bf16* __restrict_
                                                           const unsigned* __restrict__ upool,
                                                           const unsigned* __restrict__ umask,
                                                           const int* __restrict__ ucount, int m, int S,
-                                                          float* __restrict__ work) {
+                                                          float* __restrict__ work) { QE_IDLE_PROBE_SITE;
     extern __shared__ __align__(16) unsigned char tsm[];
     unsigned char* ks8 = tsm;                               // [2][kTK][256] swizzled
     unsigned char* vs8 = ks8 + 2 * kTK * 256;               // [2][kTK][256]
@@ -1333,7 +1334,7 @@ __global__ void __launch_bounds__(1024) lsa_fallback_kernel(const bf16* __restri
                                                              const int* __restrict__ fail, float* __restrict__ S,
                                                              unsigned long long* __restrict__ lists,
                                                              int* __restrict__ lcount, unsigned* __restrict__ list,
-                                                             int* __restrict__ nlist) {
+                                                             int* __restrict__ nlist) { QE_IDLE_PROBE_SITE;
     const int nf = min(fail[0], kLsaFailCap);
     float* row = S + (size_t)blockIdx.x * V;
     for (int fi = blockIdx.x; fi < nf; fi += gridDim.x) {
@@ -1357,7 +1358,7 @@ __global__ void __launch_bounds__(1024) lsa_fallback_split_kernel(int nsp, const
                                                                    float* __restrict__ S,
                                                                    unsigned long long* __restrict__ lists,
                                                                    int* __restrict__ lcount, unsigned* __restrict__ list,
-                                                                   int* __restrict__ nlist) {
+                                                                   int* __restrict__ nlist) { QE_IDLE_PROBE_SITE;
     __shared__ int s_last;
     const int fi = blockIdx.x / nsp, sl = blockIdx.x % nsp;
     if (fi >= min(fail[0], kLsaFailCap)) return;  // (block-uniform)
@@ -1533,5 +1534,5 @@ void lsa_attend(const bf16* q, const void* kc, const void* vc, const AttnShape& 
     attention_prefill_combine(s, proj, ld, pos, m, out, st, work, S);  // S >= 2: every head merged, gated
 }
 
-__global__ void lsa_set_kernel(int* p, int v) { *p = v; }
+__global__ void lsa_set_kernel(int* p, int v) { QE_IDLE_PROBE_SITE; *p = v; }
 void lsa_set_int(int* p, int v, cudaStream_t st) { lsa_set_kernel<<<1, 1, 0, st>>>(p, v); }

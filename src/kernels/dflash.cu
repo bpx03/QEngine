@@ -1,4 +1,5 @@
 #include "../env.h"
+#include "../idle_probe.cuh"  // [q35-idle] QE_IDLE_PROBE_SITE (empty unless QE_IDLE_PROBE)
 // DFlash2 block drafter kernels (dflash.cuh)
 #include <cfloat>
 #include <climits>
@@ -19,7 +20,7 @@ __device__ __forceinline__ float block_sum256(float v, float* sh) {
     return t;
 }
 
-__global__ void tap_kernel(const float* __restrict__ resid, int j, bf16* __restrict__ tap, int row0) {
+__global__ void tap_kernel(const float* __restrict__ resid, int j, bf16* __restrict__ tap, int row0) { QE_IDLE_PROBE_SITE;
     const int r = blockIdx.x;
     const float* x = resid + (size_t)r * kDflHid;
     bf16* o = tap + ((size_t)(row0 + r) * kDflTaps + j) * kDflHid;
@@ -33,7 +34,7 @@ __global__ void tap_kernel(const float* __restrict__ resid, int j, bf16* __restr
 
 constexpr int kRmsThreads = kDflHid / 16;  // 320: 4 float4 per thread
 __global__ void __launch_bounds__(kRmsThreads) rms_kernel(const float* __restrict__ x, int ldx, const bf16* __restrict__ w,
-                                                         float eps, bf16* __restrict__ out) {
+                                                         float eps, bf16* __restrict__ out) { QE_IDLE_PROBE_SITE;
     __shared__ float sh[32];
     const float4* xr = reinterpret_cast<const float4*>(x + (size_t)blockIdx.x * ldx);
     float4 v[4];
@@ -63,7 +64,7 @@ __global__ void __launch_bounds__(kRmsThreads) rms_kernel(const float* __restric
 }
 
 __global__ void conv_kernel(const float* __restrict__ xf, const bf16* __restrict__ xb, const float* __restrict__ dyn, int c,
-                            const bf16* __restrict__ base, bf16* __restrict__ out, float* __restrict__ add) {
+                            const bf16* __restrict__ base, bf16* __restrict__ out, float* __restrict__ add) { QE_IDLE_PROBE_SITE;
     const int t = blockIdx.x;
     const float* d = dyn + (size_t)t * kDflKp + c * 2 * kDflG;
     {
@@ -110,7 +111,7 @@ __device__ __forceinline__ float head_norm_rope(float x, const bf16* w, const fl
 __global__ void __launch_bounds__(128) qkv_block_kernel(const float* __restrict__ proj, const bf16* __restrict__ qn,
                                                         const bf16* __restrict__ kn, const float* __restrict__ inv,
                                                         const int* __restrict__ pos, float eps, bf16* __restrict__ q,
-                                                        bf16* __restrict__ k, bf16* __restrict__ v) {
+                                                        bf16* __restrict__ k, bf16* __restrict__ v) { QE_IDLE_PROBE_SITE;
     __shared__ float sh[4 + kDflHd];
     const int t = blockIdx.x, hh = blockIdx.y, d = threadIdx.x;
     const float* pr = proj + (size_t)t * (kDflNq + 2 * kDflNkv) * kDflHd;
@@ -130,7 +131,7 @@ __global__ void __launch_bounds__(128) qkv_block_kernel(const float* __restrict_
 
 __global__ void __launch_bounds__(128) kv_ctx_kernel(const float* __restrict__ kv, const bf16* __restrict__ kn,
                                                      const float* __restrict__ inv, const int* __restrict__ pos, int row0,
-                                                     float eps, const DflRing* __restrict__ ring, int l, int tags) {
+                                                     float eps, const DflRing* __restrict__ ring, int l, int tags) { QE_IDLE_PROBE_SITE;
     __shared__ float sh[4 + kDflHd];
     const int t = blockIdx.x, hh = blockIdx.y, d = threadIdx.x;
     const int p = *pos + row0 + t, row = p % kDflRing;
@@ -155,7 +156,7 @@ static_assert(kRingPer <= 256, "attn_kernel lists a split's rows in one pass of 
 constexpr int kQpk = kDflNq / kDflNkv;
 __global__ void __launch_bounds__(256) attn_kernel(const bf16* __restrict__ q, const bf16* __restrict__ kb,
                                                    const bf16* __restrict__ vb, const DflRing* __restrict__ ring, int l,
-                                                   const int* __restrict__ pos, float* __restrict__ work) {
+                                                   const int* __restrict__ pos, float* __restrict__ work) { QE_IDLE_PROBE_SITE;
     __shared__ __align__(16) bf16 Ks[kRingPer][kDflHd];
     __shared__ __align__(16) bf16 Vs[kRingPer][kDflHd];
     __shared__ int Ps[kRingPer];
@@ -274,7 +275,7 @@ __device__ __forceinline__ void am_mma(float c[4], const uint32_t a[4], uint32_t
 }
 __global__ void __launch_bounds__(256) attn_mma_kernel(const bf16* __restrict__ q, const bf16* __restrict__ kb,
                                                        const bf16* __restrict__ vb, const DflRing* __restrict__ ring, int l,
-                                                       const int* __restrict__ pos, float* __restrict__ work) {
+                                                       const int* __restrict__ pos, float* __restrict__ work) { QE_IDLE_PROBE_SITE;
     extern __shared__ __align__(16) unsigned char am_sm[];
     bf16* Ks = reinterpret_cast<bf16*>(am_sm);                       // [kAmK][kAmKs]
     bf16* Vt = Ks + kAmK * kAmKs;                                   // [kDflHd][kAmVt] (V transposed)
@@ -433,7 +434,7 @@ __global__ void __launch_bounds__(256) attn_mma_kernel(const bf16* __restrict__ 
     }
 }
 
-__global__ void __launch_bounds__(128) attn_combine_kernel(const float* __restrict__ work, bf16* __restrict__ out) {
+__global__ void __launch_bounds__(128) attn_combine_kernel(const float* __restrict__ work, bf16* __restrict__ out) { QE_IDLE_PROBE_SITE;
     const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
     float M = -INFINITY;
     for (int s = 0; s <= kDflSplits; s++) {
@@ -451,7 +452,7 @@ __global__ void __launch_bounds__(128) attn_combine_kernel(const float* __restri
     out[(size_t)t * kDflNq * kDflHd + h * kDflHd + d] = __float2bfloat16(a / l);
 }
 
-__global__ void ring_inval_kernel(const DflRing* __restrict__ ring, const int* __restrict__ from, int from_host) {
+__global__ void ring_inval_kernel(const DflRing* __restrict__ ring, const int* __restrict__ from, int from_host) { QE_IDLE_PROBE_SITE;
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= kDflRing) return;
     const int f = from_host >= 0 ? from_host : *from;
@@ -499,7 +500,7 @@ constexpr int kTkChunk = 2048, kTkE = kTkChunk / 256;
 
 // stage 1: grid (rows, chunks) -> chunk [row][chunk][16][2]
 __global__ void __launch_bounds__(256) topk_chunk_kernel(const float* __restrict__ logits, int v, const int* __restrict__ map,
-                                                         int off, float* __restrict__ chunk) {
+                                                         int off, float* __restrict__ chunk) { QE_IDLE_PROBE_SITE;
     const int r = blockIdx.x, c = blockIdx.y;
     float val[kTkE];
     int id[kTkE];
@@ -524,7 +525,7 @@ __global__ void __launch_bounds__(256) topk_chunk_kernel(const float* __restrict
 template <int E>
 __global__ void __launch_bounds__(256) topk_merge_kernel(const float* __restrict__ src, int groups, int rstride, int gstride,
                                                          float* __restrict__ pairs, float* __restrict__ unary,
-                                                         int* __restrict__ cand) {
+                                                         int* __restrict__ cand) { QE_IDLE_PROBE_SITE;
     const int r = blockIdx.x;
     float val[E];
     int id[E];
@@ -556,7 +557,7 @@ __global__ void __launch_bounds__(256) topk_merge_kernel(const float* __restrict
 // [q27-dfl-unary] the selector's unary scores from the exact bf16 rows of the head (mapped host rows, one card) instead
 // of the INT4 draft head's values: one warp per (row, candidate), fp32 dot in a fixed order
 __global__ void __launch_bounds__(256) unary_exact_kernel(const bf16* __restrict__ w, const bf16* __restrict__ hid, int m, int V,
-                                                          const int* __restrict__ cand, float* __restrict__ unary) {
+                                                          const int* __restrict__ cand, float* __restrict__ unary) { QE_IDLE_PROBE_SITE;
     const int gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
     if (gw >= m * kDflTopK) return;
     const int r = gw / kDflTopK, id = cand[gw];
@@ -584,7 +585,7 @@ __global__ void __launch_bounds__(256) unary_exact_kernel(const bf16* __restrict
 }
 
 __global__ void cb_fetch_kernel(const bf16* __restrict__ pred_cb, const bf16* __restrict__ succ_cb, const int* __restrict__ anchor,
-                                const int* __restrict__ cand, int nc, bf16* __restrict__ pc, bf16* __restrict__ sc, int V) {
+                                const int* __restrict__ cand, int nc, bf16* __restrict__ pc, bf16* __restrict__ sc, int V) { QE_IDLE_PROBE_SITE;
     const int b = blockIdx.x;
     auto cl = [V](int t) { return t >= 0 && t < V ? t : 0; };  // (a padded / NaN row's INT_MAX id: review L3)
     const uint4* src;
@@ -604,7 +605,7 @@ __global__ void cb_fetch_kernel(const bf16* __restrict__ pred_cb, const bf16* __
 __global__ void __launch_bounds__(256) select_kernel(const float* __restrict__ unary, const int* __restrict__ cand,
                                                      const float* __restrict__ hp, const bf16* __restrict__ pc,
                                                      const bf16* __restrict__ sc, int m, int* __restrict__ tokens, int V,
-                                                     int* __restrict__ sib, const int* __restrict__ pos, float tw) {
+                                                     int* __restrict__ sib, const int* __restrict__ pos, float tw) { QE_IDLE_PROBE_SITE;
     __shared__ float part[8][kDflTopK];
     __shared__ int best;
     __shared__ float conf;   // [q27-sib] product of the top-1 probabilities at draft positions 0..2
@@ -663,7 +664,7 @@ __global__ void __launch_bounds__(256) select_kernel(const float* __restrict__ u
     }
 }
 
-__global__ void set_tok_kernel(int* tok, const int* src) {
+__global__ void set_tok_kernel(int* tok, const int* src) { QE_IDLE_PROBE_SITE;
     const int i = threadIdx.x;
     if (i < kDflBlock) tok[i] = i == 0 ? *src : kDflMask;
 }
@@ -725,7 +726,7 @@ void dfl_select(const float* unary, const int* cand, const float* hp, const bf16
     select_kernel<<<1, 256, 0, st>>>(unary, cand, hp, pc, sc, m, tokens, V, sib, pos, tw);
 }
 // rank 0's drafts on every card (gathered [ngpu][8] int bits): tokens[1..7] = row 0 (review L1)
-__global__ void take_row0_kernel(const float* __restrict__ g, int* __restrict__ tokens) {
+__global__ void take_row0_kernel(const float* __restrict__ g, int* __restrict__ tokens) { QE_IDLE_PROBE_SITE;
     const int i = threadIdx.x;
     if (i >= 1 && i < kDflBlock) tokens[i] = __float_as_int(g[i]);
 }

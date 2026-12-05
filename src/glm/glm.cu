@@ -311,6 +311,17 @@ void Worker::init(Engine* e, const Plan& pl, int device) {
     lw = dalloc<float>((size_t)MR * TOPK);
     d_lids = dalloc<int>((size_t)MR * TOPK);
     for (int j = 0; j < 2; j++) CUDA_CHECK(cudaEventCreateWithFlags(&ev_late[j], cudaEventDisableTiming));
+    {   // [glm-steer] both sequences' selections off; the loaded vectors (qe_create / glm_create read them before the load)
+        // (nothing without vectors: the allocations stay those of master; review L5)
+        if (!E->sv.empty()) {
+            d_stsel = dalloc<int>(16);
+            const int off[16] = {-1, 0, 0, -1, 0, 0, 0, 0, -1, 0, 0, -1, 0, 0, 0, 0};
+            CUDA_CHECK(cudaMemcpy(d_stsel, off, sizeof off, cudaMemcpyHostToDevice));
+            const std::vector<float> w = qsteer::steer_pack(E->sv);
+            d_stw = dalloc<float>(w.size());
+            CUDA_CHECK(cudaMemcpy(d_stw, w.data(), w.size() * 4, cudaMemcpyHostToDevice));
+        }
+    }
     mla_scr = dalloc<float>(mla_split_scratch(p.nh(), MR) + 64);
     if (env_int("GLM_MLA_UBF", 1)) wu32 = dalloc<float>((size_t)p.nh() * (DN + DV) * KVLR + 64);  // prefill: fp32 wuk / wuv of one layer
     L.resize(E->mtp ? MTP_L + 1 : E->nl);
@@ -763,6 +774,7 @@ void Worker::save_bank(SeqBank& b) {
     b.d_pos = d_pos; b.d_acc = d_acc; b.d_mpos = d_mpos; b.hfin = hfin; b.mx_ = mx_; b.mh = mh; b.mhn = mhn;
     b.d_kS = d_kS; b.d_ksnap = d_ksnap; b.d_khist = d_khist; b.d_krows = d_krows;
     for (int i = 0; i < MR; i++) { b.gstep[i] = gstep[i]; b.gstep_s[i] = gstep_s[i]; b.gmtp[i] = gmtp[i]; }
+    for (int i = 0; i < MR; i++) { b.gstep_v[i] = gstep_v[i]; b.gstep_vs[i] = gstep_vs[i]; }  // [glm-steer]
     b.gcommit = gcommit;
 }
 void Worker::load_bank(const SeqBank& b) {
@@ -775,6 +787,7 @@ void Worker::load_bank(const SeqBank& b) {
     d_pos = b.d_pos; d_acc = b.d_acc; d_mpos = b.d_mpos; hfin = b.hfin; mx_ = b.mx_; mh = b.mh; mhn = b.mhn;
     d_kS = b.d_kS; d_ksnap = b.d_ksnap; d_khist = b.d_khist; d_krows = b.d_krows;
     for (int i = 0; i < MR; i++) { gstep[i] = b.gstep[i]; gstep_s[i] = b.gstep_s[i]; gmtp[i] = b.gmtp[i]; }
+    for (int i = 0; i < MR; i++) { gstep_v[i] = b.gstep_v[i]; gstep_vs[i] = b.gstep_vs[i]; }  // [glm-steer]
     gcommit = b.gcommit;
 }
 void Worker::bind(int s) {
@@ -945,6 +958,9 @@ void Worker::mhc_pre(int l, int blk, int T, bool have_mix) {
                  E->pf_ss && (l > 0 || blk == 1) ? ssp : nullptr);
 }
 bool Worker::pmerge(int l, int blk, int T) {
+    // [glm-steer] the write merged here: block 1's input = layer l's attention output, block 0's = layer l - 1's MLP
+    if (blk) steer_w(l, 0, T, cur_seq);
+    else steer_w(l - 1, 1, T, cur_seq);
     if (E->pf_mm && l < E->nl && T > MR && E->dump_dir.empty()) {
         merge_mix_pf(R, post, comb, sum, L[l].hc_fn[blk], mixp, T, st);
         return true;
@@ -2149,6 +2165,7 @@ void Worker::ov_finish() {
     const Acts base = *this;
     CUDA_CHECK(cudaStreamWaitEvent(st, ev_c[3], 0));
     view_from(*this, base, ov_ha);
+    steer_w(E->nl - 1, 1, ov_T - ov_ha, cur_seq);  // [glm-steer] the last layer's MLP write
     glm::merge(R, post, comb, sum, ov_T - ov_ha, st, ssp);
     static_cast<Acts&>(*this) = base;
     ov_pend = false;
@@ -2331,6 +2348,7 @@ void Worker::pn_finish() {
             CUDA_CHECK(cudaStreamWaitEvent(st, ev_pm[i], 0));
             for (auto& o : own_ranges(n)) {
                 view_from(*this, cur, o.first);
+                steer_w(E->nl - 1, 1, o.second, cur_seq);  // [glm-steer] the last layer's MoE write (own rows)
                 glm::merge(R, post, comb, sum, o.second, st, ssp);
                 glm::final_norm(R, this->final_norm, xb, sum, o.second, st);
             }
@@ -2348,6 +2366,7 @@ void Worker::pn_finish() {
     for (int i = 0; i < pn_n; i++) {
         view_from(*this, base, pn_b[i]);
         CUDA_CHECK(cudaStreamWaitEvent(st, ev_pm[i], 0));
+        steer_w(E->nl - 1, 1, pn_b[i + 1] - pn_b[i], cur_seq);  // [glm-steer] the last layer's MoE write
         glm::merge(R, post, comb, sum, pn_b[i + 1] - pn_b[i], st, ssp);
     }
     static_cast<Acts&>(*this) = base;
@@ -2983,6 +3002,7 @@ void Engine::forward(const int* tok, int T, float* lout, std::vector<int>* am, c
     run_all([&](Worker& w) {
         const int r = w.p.rank;
         const int nv = w.p.v1 - w.p.v0;
+        w.stv = steer_on();  // [glm-steer] this sequence's selection (prefill passes run eagerly)
         // round 18: a forward resuming at a cut / restored snapshot also writes the MTP cache row n0 - 1 (its hidden in
         // mh, the next token tok[0]): a split prefill never writes that row otherwise
         if (mtp && mtp_prev && n0 > 0) w.mtp_prev_row(tok[0], n0 - 1);
@@ -3087,6 +3107,7 @@ void Engine::forward(const int* tok, int T, float* lout, std::vector<int>* am, c
             if (cke >= 0) w.ck_io(ck[cke].buf[r], n0 + c0 + nt, true);
         }
         CUDA_CHECK(cudaStreamSynchronize(w.st));
+        w.stv = false;  // [glm-steer] (review L7)
     });
     pf_stop_rows = stop_at[0];
     for (int r = 1; r < ngpu; r++) CHECK(stop_at[r] == stop_at[0], "gated prefill: cards stopped at different windows");

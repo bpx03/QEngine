@@ -126,7 +126,9 @@ prompt that needs its room does not wait for the copy.
 
 The [common settings](../advanced.md#common-settings) apply (`--max-ctx`, `--reasoning-effort`, `--temperature`, `--top-p`, `--served-name`,
 `--host`, `--port`, `--metrics-port`, `--presence-penalty`, `--frequency-penalty`, `--park`); `--vision`,
-`--disk-cache`, `--thinking-budget` and steering do not. The engine's other switches are in
+`--disk-cache` and `--thinking-budget` do not; activation steering (`QE_STEER*`, hidden size 2304, layers 0..47 = layer
+visits; see [Activation steering](../advanced.md#activation-steering)) does, with your own vectors (none is included for
+this model). The engine's other switches are in
 [docs/advanced.md](../advanced.md#inkling-2-mini-preview).
 
 | setting | default | what it does |

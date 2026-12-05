@@ -307,7 +307,7 @@ class _Seq:
     """One virtual slot: a request in service."""
     __slots__ = ("ids", "jid", "hint", "fed", "reuse", "first", "out", "samp", "sw", "limit", "done", "served",
                  "cache", "mask", "sio", "constrained", "ban", "pf_s", "trim_ok", "rng", "banmask", "trim_lost", "check",
-                 "gbuf", "abort")
+                 "gbuf", "abort", "steer")
 
     def __init__(self, ids, jid, hint, limit):
         self.ids, self.jid, self.hint = list(ids), jid, hint
@@ -320,6 +320,7 @@ class _Seq:
         self.trim_lost = False   # [dsv4-rel8-hang] a banned-token redo's trim failed once (its hold may go again)
         self.abort = None        # [srv-disconnect] the request's cancel flag (ctypes.c_int; set_abort_flag)
         self.check, self.gbuf = None, None   # [dsv4-rel8-optgram] the grammar checker; its mask scratch
+        self.steer = None        # [dsv4-steer] the request's steering selection (set_steering before start_begin)
 
 
 class Dsv4Engine(SteeringMixin):
@@ -336,7 +337,7 @@ class Dsv4Engine(SteeringMixin):
                   "experts without a host copy from the GGUF files (slow below ~100 GiB)", flush=True)
         t0 = time.time()
         self.c = c = CLib(a.engine_lib, engine_args(a))
-        self.lib, self.h = c.L, c.h   # (SteeringMixin: the library has no steering calls: none, default only)
+        self.lib, self.h = c.L, c.h   # (SteeringMixin: the library's tier-10 calls; an older one: default / off only)
         print(f"[dsv4] engine ready in {time.time() - t0:.0f} s; context {c.max_ctx}", flush=True)
         if getattr(a, "ctx_static", 0) and a.ctx_static == a.max_ctx:   # one default for both reservations (user 11-19)
             print(f"[dsv4] max context {c.max_ctx} (default without --max-ctx: {a.max_ctx} with either context reservation; "
@@ -365,7 +366,9 @@ class Dsv4Engine(SteeringMixin):
         self.eos = c.L.dsv4_eos() if hasattr(c.L, "dsv4_eos") else 1
         self.par = {"mode": "dsv4", "why": "one active sequence; requests time-sliced" if self.sched else "one request at a time"}
         self.refused = {}
-        self.fns = set()
+        # [dsv4-steer] activation steering (QE_STEER / QE_STEER_DIR / QE_STEER_DEFAULT, read by dsv4_create)
+        self.fns = {"qe_set_steering"} if hasattr(c.L, "qe_set_steering_ex") else set()
+        self._sel = self._c_sel = None   # the next start's selection; the one the C API holds now
         self.caps = {"chunked": True, "batch": True, "cache": True, "archive": True, "monitor": True, "stops": True,
                      "grammar": c.has_logits, "logprobs": False, "vision": False,
                      "qe_ban_tokens": c.has_logits}   # tool_choice none: DSpark steps, a banned token redone masked
@@ -508,6 +511,19 @@ class Dsv4Engine(SteeringMixin):
         return self.c.reusable(list(ids)) if ids and self.c.has_sched else 0
 
     # ------------------------------------------------------------------ prefill
+    def set_steering(self, vec=-2, scale=1.0, mode=-1, lo=-1, hi=-1):
+        """[dsv4-steer] the next start's steering (app.py: before start_begin and before probe_cached); the C API keys
+        the held / snapshot / archived / shared-prefix states by it, a slot re-sets its own before each engine call"""
+        sel = (int(vec), float(scale), int(mode), int(lo), int(hi))
+        SteeringMixin.set_steering(self, *sel)
+        self._sel = self._c_sel = sel
+
+    def _use(self, s):
+        """[dsv4-steer] the slot's steering as the C API's selection before a start / part / resume of its conversation"""
+        if s.steer is not None and s.steer != self._c_sel and "qe_set_steering" in self.fns:
+            SteeringMixin.set_steering(self, *s.steer)
+            self._c_sel = s.steer
+
     def start_begin(self, ids, k=3, affinity=0, hint=0, mm=None):
         if mm is not None:
             raise RuntimeError("this engine has no image input")
@@ -519,6 +535,7 @@ class Dsv4Engine(SteeringMixin):
             raise StartRefused(StartRefused.NO_ROOM)
         self.jid += 1
         self.seqs[slot] = _Seq(ids, self.jid, int(hint or 0), self.max_t)
+        self.seqs[slot].steer = self._sel
         self.bound = slot
         return slot
 
@@ -608,6 +625,7 @@ class Dsv4Engine(SteeringMixin):
             return True
         c, ids = self.c, s.ids
         s.served = True
+        self._use(s)   # [dsv4-steer]
         if self.held != slot:
             self._apply_sampling(s, False)
         others = any(i != slot for i in self.seqs)
@@ -686,6 +704,7 @@ class Dsv4Engine(SteeringMixin):
         if self.held == slot:
             return None
         s, c = self.seqs[slot], self.c
+        self._use(s)   # [dsv4-steer]
         self._apply_sampling(s, True)
         self.counters["switches"] += 1
         self.held = slot
@@ -942,6 +961,7 @@ class Dsv4Engine(SteeringMixin):
             return
         tp = time.time()
         s.trim_lost = True
+        self._use(s)   # [dsv4-steer]
         r = self.c.prefill_part(seq[:n - 1])   # (the trim could not move back exactly: the hold was dropped)
         self.c.set_next(seq[n - 1])
         self.counters["reprefills"] += 1

@@ -156,11 +156,68 @@ The 8-pack has not run on INT8, so whether the lower KL gives better answers in 
 
 **Your own checkpoint** goes in through `--model`. The engine reads one `model.safetensors` (not shards),
 compressed-tensors pack-quantized, symmetric, group 128: `weight_packed` int32 `[N][K/4]` with bytes LSB-first and the
-stored value `w + 128`, `weight_scale` bf16 `[N][K/128]`, tensor names as in the 27B INT4 checkpoint. A format it would
-misread stops the start with the reason. Without FP8 KV scales it runs a bf16 KV cache with half the pool and no position
+stored value `w + 128`, `weight_scale` bf16 `[N][K/128]`, tensor names as in the 27B INT4 checkpoint. INT4 is `weight_packed` int32
+`[N][K/8]`. Before anything is copied the start checks the dtype, shape and byte size of every `weight_packed` /
+`weight_scale` and stops with the tensor's name, dtype and shape when they do not match (for example an NVFP4 pack:
+U8 / F8_E4M3). Without FP8 KV scales it runs a bf16 KV cache with half the pool and no position
 split (`QE_KV_SCALES=<a 27B INT4 model.safetensors>` borrows the scales; this fallback has not run on cards). INT8
 checkpoints use their own `model_mtp.safetensors`, not the fine-tuned head (`QE_INT8_MTP_FT=1` uses it). Not tried:
 `lued/Qwen3.8-27B-INT8-W8A16-MTP`; it is sharded, so the start refuses it as it is.
+
+### Importing AutoRound / GPTQ / compressed-tensors checkpoints (27B)
+
+Many fine-tunes and quantizations of Qwen3.8-27B ship as W4A16 exports. `tools/import_checkpoint.py` converts one into
+the layout the engine reads, exactly: the 4-bit (or 8-bit) integer values are kept word for word and nothing is
+re-quantized. The only rounding is the scale format the engine reads (bf16): AutoRound and GPTQ exports store fp16
+scales, so each scale moves by at most half a bf16 step (0.39 %). numpy only, CPU, no calibration data; the safetensors
+and json files of the download are all it reads.
+
+```bash
+hf download <repo> --include '*.safetensors' --include '*.json' --local-dir models/<name>
+python3 tools/import_checkpoint.py --src models/<name> --out models/<name>-QE --kv-from models/Qwen3.8-27B-INT4
+server/run.sh 8080 --model models/<name>-QE
+```
+
+What it reads: GPTQ v1 packing (AutoRound `auto_round:auto_gptq` / `auto_round:gptq`, plain GPTQ) and compressed-tensors
+`pack-quantized`, 4-bit (8-bit for compressed-tensors), symmetric, group 128, without act-order, single file or sharded.
+Everything else is refused by name with the reason before anything is written: AWQ packing, GPTQ v2, act-order,
+asymmetric weights, group sizes other than 128, 2 / 3-bit, FP8, NVFP4, MXFP4 / MXFP8, ModelOpt.
+
+Rules:
+
+- A layer projection the engine runs in 4 bits (q / k / v / o, the DeltaNet in_proj_qkv / in_proj_z / out_proj,
+  gate / up / down) that the source left in 16 bits is refused by name. The importer never quantizes it itself.
+- A module the source quantized but the engine reads in 16 bits (lm_head, embeddings, the MTP layer, vision,
+  in_proj_a / in_proj_b) is dequantized and rounded once to bf16.
+- FP8 KV scales come from the source when it has them, else from `--kv-from` (a 27B INT4 checkpoint; the K / V ranges
+  don't depend on the weight format). Without them the server runs a bf16 KV cache with half the pool.
+- Tokenizer, chat template and generation config come from `--kv-from` (the files the server is tested with).
+  `--tokenizer-from src` takes the source's, and the log says when the two differ.
+- The tuned extras are picked by shape, not by the model card's `base_model`: the fine-tuned MTP head and
+  `token_rank.bin` from `--extras-from` (default `--kv-from`) are copied when their shapes and vocabulary match this
+  checkpoint; a source without an MTP layer gets the reference's stock head when the trunk dimensions match. The DFlash2
+  drafter and the LSA map are checked against the checkpoint's shape and fetched by the server as usual. Drafting stays
+  lossless, so an extra that fits but was tuned on another model only costs acceptance.
+
+`qengine_import.json` in the output records the source (directory, revision when `hf download` left one, format), the
+scale conversion, every module that was dequantized to bf16, where the KV scales and tokenizer files came from, and
+which extras were used. `--verify N` checks N matrices bit for bit while writing (`-1`: all), and
+`python3 tools/import_checkpoint.py --check models/<name>-QE --src models/<name>` re-reads an output against its source.
+
+AutoRound stores negative scales (the sign is folded into the scale, about half of them), so the engine's kernels were
+checked with negative and mixed-sign scales on every decode and prefill path (`tests/test_neg_scales.py`).
+
+Two published packs as a check (November 29, 2 cards; teacher-forced against BF16 reference dumps, 320 positions;
+acceptance on 8 chat prompts, greedy; one run each):
+
+| | INT4 (RedHat + tuned MTP head) | Frozenlock/Qwen3.8-27B-int4-AutoRound | avyukth/Qwen3.8-27B-AWQ-INT4 |
+|---|---:|---:|---:|
+| format | compressed-tensors | AutoRound (GPTQ packing) | compressed-tensors |
+| conversion | - | codes exact, scales fp16 -> bf16 | bit-exact |
+| KL vs BF16, mean | 1.55e-2 | 2.19e-2 | 3.05e-2 |
+| top-1 match with BF16 | 95.3 % | 96.2 % | 95.3 % |
+| DFlash2 drafts, tokens per step | 3.44 | 3.53 | 3.57 |
+| MTP drafts (tuned head picked by shape), tokens per step | 2.95 | 3.06 | 2.91 |
 
 ### Long documents (27B, opt-in)
 

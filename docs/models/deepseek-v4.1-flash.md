@@ -99,8 +99,9 @@ is ready about 41 s after start with the files in the page cache.
 
 **Known limits (preview)**
 
-- Text only: no images. No logprobs, no presence / frequency penalty (the DSV4 sampler has none), no activation
-  steering (a request that asks for it gets HTTP 400: the server has no steering vector).
+- Text only: no images. No logprobs, no presence / frequency penalty (the DSV4 sampler has none). Activation
+  steering works with your own vectors (`QE_STEER` / `QE_STEER_DIR`: hidden size 5120, layers 0..39, or one shared
+  direction; see [Activation steering](../advanced.md#activation-steering)); no vector is included for this model.
 - **Constrained replies**: structured output and `tool_choice` `required` / a named tool decode greedy replies
   (temperature 0) on DSpark passes, each pass checked against the grammar (the same text as one masked step per
   token, about 1.6x faster); sampled constrained replies decode one token per step without drafts, so they are slower.
@@ -132,8 +133,8 @@ is ready about 41 s after start with the files in the page cache.
 ## Settings
 
 The [common settings](../advanced.md#common-settings) apply (`--max-ctx`, `--think`, `--reasoning-effort`, `--thinking-budget`, `--temperature`,
-`--top-p`, `--served-name`, `--host`, `--port`, `--metrics-port`); presence / frequency penalties, `--vision` and
-steering do not. The full list is in [docs/advanced.md](../advanced.md#deepseek-v41-flash-preview).
+`--top-p`, `--served-name`, `--host`, `--port`, `--metrics-port`); presence / frequency penalties and `--vision` do
+not; activation steering (`QE_STEER*`) does. The full list is in [docs/advanced.md](../advanced.md#deepseek-v41-flash-preview).
 
 | setting | default | what it does |
 |---|---|---|
