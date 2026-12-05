@@ -632,6 +632,17 @@ class DsmlParser(Parser):
         return super().feed("", final, promote)
 
 
+class Hy4Parser(Parser):
+    """[hy4-p3c] Hy4-flash: <think:opensource>...</think:opensource> and <tool_calls:opensource><tool_call:opensource>..."""
+    THINK = mark("<think:opensource>")
+    END_THINK = mark("</think:opensource>")
+    CALL = mark("<tool_calls:opensource>")
+    END_CALL = mark("</tool_calls:opensource>")
+    CALL_BODY = mark("<tool_call:opensource>")
+    TAGS = (THINK, END_THINK, CALL)
+    HOLD = 24
+
+
 PARSER = Parser  # the reply parser of the model's format (resolve_model_args)
 
 
@@ -827,6 +838,9 @@ def parse_tool_calls(text, tools):
     if TOOL_FORMAT == "harmony":  # [srv-gptoss]
         import harmony
         return harmony.parse_calls(text, tools)
+    if TOOL_FORMAT == "hy4":  # [hy4-p3c]
+        import hy4_engine
+        return hy4_engine.parse_tool_calls(text, tools)
     if TOOL_FORMAT == "inkling":  # [ink-srv-capi] <|content_invoke_tool_json|>{"name", "args"}<|end_message|>
         import inkling
         return inkling.parse_calls(text, tools)
@@ -1287,7 +1301,10 @@ class Generator:
         if TOOL_FORMAT == "harmony":  # [srv-gptoss] the harmony control tokens come out marked (only real ones count)
             import harmony
             self.marks.out.update(harmony.marks(self.tok))
-        if TOOL_FORMAT == "inkling":  # [ink-srv-capi] Inkling's message / content tokens likewise
+        elif TOOL_FORMAT == "hy4":  # [hy4-p3c] Hy4 thinking / tool-call special tokens
+            import hy4_engine
+            self.marks.out.update(hy4_engine.marks(self.tok))
+        elif TOOL_FORMAT == "inkling":  # [ink-srv-capi] Inkling's message / content tokens likewise
             import inkling
             self.marks.out.update(inkling.marks(self.tok))
         self.im_start_user = self.tok.encode("<|im_start|>user", add_special_tokens=False).ids
@@ -1296,17 +1313,20 @@ class Generator:
         self.turns = collections.OrderedDict()  # affinity -> recent (prompt, generated) (see check_reuse)
         self.gen_turns = collections.OrderedDict()  # see remember_turn
         self.gen_turn_tokens = 0
-        self.im_start = self.tok.token_to_id("<|im_start|>")
+        self.im_start = (self.tok.token_to_id("<｜hy_start:opensource｜>") if getattr(prof, "is_hy4", False)
+                         else self.tok.token_to_id("<|im_start|>"))
         # image rows in the grammar lookup history (grammar.TokenLookup): the pad, as in the engines' own lookup;
         # a tokenizer without it has no image prompts, eos is then only a valid placeholder
-        self.image_pad = self.tok.token_to_id("<|image_pad|>")
+        self.image_pad = (self.tok.token_to_id("<｜hy_image▁pad:opensource｜>") if getattr(prof, "is_hy4", False)
+                          else self.tok.token_to_id("<|image_pad|>"))
         if self.image_pad is None:
             self.image_pad = min(prof.eos_ids) if prof.eos_ids else 0
         self.im_end_nl = self.tok.encode("<|im_end|>\n", add_special_tokens=False).ids
         # loop guard (server/loop_guard.py): the repeated reply's tokens seed the penalty, without special tokens
         # (ids from <|endoftext|> on) and whitespace-only pieces
         self.asst_ids = self.tok.encode("assistant\n", add_special_tokens=False).ids
-        self.im_end = self.tok.token_to_id("<|im_end|>")
+        self.im_end = (self.tok.token_to_id("<｜hy_end:opensource｜>") if getattr(prof, "is_hy4", False)
+                       else self.tok.token_to_id("<|im_end|>"))
         self.special_min = self.tok.token_to_id("<|endoftext|>") or 1 << 30
         wsch = set("ĠĊĉčĀ \t\n")  # byte-level BPE spellings of whitespace
         self.ws_ids = {i for t, i in self.tok.get_vocab().items() if i < self.special_min and t and set(t) <= wsch}
@@ -1387,8 +1407,13 @@ class Generator:
             from harmony import HarmonyThinkIds
             from think_budget import WRAP
             self.think_ids = HarmonyThinkIds(self.tok, env_str("QE_THINK_WRAP", WRAP))
+        elif TOOL_FORMAT == "hy4":  # [hy4-p3c] <think:opensource> / </think:opensource>
+            from hy4_engine import Hy4ThinkIds
+            self.think_ids = Hy4ThinkIds(self.tok, self.profile.defaults.get("think_close", ""))
         self.tool_tier_call = self.tok.token_to_id("<tool_call>")
-        if TOOL_FORMAT == "inkling":  # (tool_choice none without masks: the reply ends at the call's body token)
+        if TOOL_FORMAT == "hy4":
+            self.tool_tier_call = self.tok.token_to_id("<tool_calls:opensource>")
+        elif TOOL_FORMAT == "inkling":  # (tool_choice none without masks: the reply ends at the call's body token)
             self.tool_tier_call = self.tok.token_to_id("<|content_invoke_tool_json|>")
         self.can_force = self.engine.has("grammar") and self.think_ids.ok
         self.think = {"requests_with_budget": 0, "forced_budget": 0, "forced_max_tokens": 0, "forced_failed": 0,
@@ -1405,6 +1430,8 @@ class Generator:
             from harmony import HarmonyTier as tier
         elif TOOL_FORMAT == "glm":  # [glm-rel-tools] GLM: <tool_call>NAME<arg_key>..
             from tool_choice import GlmTier as tier
+        elif TOOL_FORMAT == "hy4":  # [hy4-p3c] Hy4-flash: <tool_calls:opensource><tool_call:opensource>NAME
+            from hy4_engine import Hy4ToolTier as tier
         self.tool_tier = tier(self.tok, self.think_ids, self.eos, self.im_start) \
             if self.engine.has("grammar") else None
         if self.tool_tier is not None and not self.tool_tier.ok:
@@ -1434,10 +1461,14 @@ class Generator:
             print("thinking budget: not enforced (the engine has no grammar C API or the tokenizer no <think> "
                   "tokens): budgets are ignored and max_tokens may end inside <think>", flush=True)
         # how the template renders reasoning_effort (the key of a per-effort budget map; issue #4)
-        probe = [{"role": "user", "content": "probe"}]
-        self.effort_rules = probe_rules(
-            lambda e: self.tmpl.render([dict(m) for m in probe], None, enable_thinking=True, reasoning_effort=e),
-            log=lambda m: print(m, flush=True))
+        if getattr(prof, "is_hy4", False):
+            from hy4_engine import HY4_EFFORT_RULES
+            self.effort_rules = HY4_EFFORT_RULES
+        else:
+            probe = [{"role": "user", "content": "probe"}]
+            self.effort_rules = probe_rules(
+                lambda e: self.tmpl.render([dict(m) for m in probe], None, enable_thinking=True, reasoning_effort=e),
+                log=lambda m: print(m, flush=True))
         self.budget_map = BudgetMap.parse(getattr(args, "thinking_budget", 0))
         if self.can_force:
             for line in budget_banner(self.budget_map, self.effort_rules):
@@ -1684,6 +1715,23 @@ class Generator:
                 if kw.pop("enable_thinking", True) is False and kw.get("reasoning_effort") is None:
                     kw["reasoning_effort"] = self.profile.defaults.get("no_effort", "low")
                 text = self.tmpl.render(r_msgs, r_tools, **kw)
+            elif getattr(self.profile, "is_hy4", False):
+                # [hy4-p3c] Hy4-flash chat_template.jinja strictly accepts reasoning_effort in ('no_think', 'high')
+                kw_in, kw = kw, dict(kw)
+                think = kw.pop("enable_thinking", True) is not False
+                eff = kw.get("reasoning_effort")
+                if not think or str(eff or "").strip().lower() in ("no_think", "none", "off"):
+                    kw["reasoning_effort"] = "no_think"
+                    kw["enable_thinking"] = kw_in["enable_thinking"] = False
+                else:
+                    kw["reasoning_effort"] = "high"
+                    kw["enable_thinking"] = kw_in["enable_thinking"] = True
+                text = self.tmpl.render(r_msgs, r_tools, **kw)
+                if not kw["enable_thinking"] and guard and guard_think and getattr(self.args, "loop_guard_think", 0) > 0 \
+                        and self.can_force and text.endswith("<think:opensource></think:opensource>"):
+                    text = text[:-len("</think:opensource>")]
+                    kw["enable_thinking"] = kw_in["enable_thinking"] = True
+                    guard["think"] = self.args.loop_guard_think
             elif getattr(self.profile, "is_inkling", False):
                 # [ink-srv-capi] Inkling 2: thinking is the template's reasoning_effort (none / minimal / low / medium /
                 # high / xhigh / max or a number in [0, 0.99]); thinking off = none (0); no effort = its default 0.9
@@ -1738,6 +1786,16 @@ class Generator:
         def finish(ids, label):  # the GLM system-part hint, the labels, the image tokens
             if getattr(self.profile, "is_gptoss", False) and (self.args.tier_reset or self.args.no_prefix_share):
                 ids.hint = 0  # [srv-gptoss-cache] no shared system-part snapshot
+            if getattr(self.profile, "is_hy4", False):
+                ids.hint = 0
+                if not (self.args.tier_reset or self.args.no_prefix_share) and self.im_start is not None:
+                    # System block sits between the first and second <｜hy_start:opensource｜>
+                    try:
+                        j = ids.index(self.im_start, 1)
+                        if j >= 1024:
+                            ids.hint = j
+                    except ValueError:
+                        pass
             if getattr(self.profile, "is_inkling", False):  # [ink-srv-capi] the system part (tools, system, effort)
                 u = self.tok.token_to_id("<|message_user|>")
                 ids.hint = ids.index(u) if u is not None and u in ids else 0
@@ -3264,8 +3322,9 @@ class Job:
         if TOOL_FORMAT == "inkling":  # [ink-srv-capi] the content messages; a call = a parsed invoke body
             import inkling
             return inkling.answer_of(ans)
-        if mark("</think>") in ans:
-            ans = ans.split(mark("</think>"), 1)[1]
+        end_tag = getattr(PARSER, "END_THINK", mark("</think>"))
+        if end_tag in ans:
+            ans = ans.split(end_tag, 1)[1]
         if TOOL_FORMAT == "dsml":
             g = self.gen
             p = DsmlParser(bool(g.think_ids.ok and g.think_ids.open_at_end(self.ids, g.im_start)))
@@ -3281,6 +3340,10 @@ class Job:
                 except Exception:
                     call = False
             return (ans.split(DsmlParser.CALL, 1)[0] if call else ans), call
+        if TOOL_FORMAT == "hy4":
+            has_call = Hy4Parser.CALL in self.text_mk or Hy4Parser.CALL_BODY in self.text_mk
+            cut_tag = Hy4Parser.CALL if Hy4Parser.CALL in ans else Hy4Parser.CALL_BODY
+            return ans.split(cut_tag, 1)[0], has_call
         return ans.split(mark("<tool_call>"), 1)[0], mark("<tool_call>") in self.text_mk
 
     def stop_from(self):
@@ -3291,12 +3354,14 @@ class Job:
         complete (thinking, header and arguments: a stop such as "\n" or "\n\n" would cut its arguments, and the client
         would run a call with truncated values), then from the end of its real </tool_call> on."""
         if self.tool_hold:
-            i = self.text_mk.find(mark("<tool_call>")) if self.grammar is None else -1  # (the first real one: forced)
-            j = self.text_mk.find(mark("</tool_call>"), i) if i >= 0 else -1
+            c0 = Hy4Parser.CALL_BODY if TOOL_FORMAT == "hy4" else mark("<tool_call>")
+            c1 = mark("</tool_call:opensource>") if TOOL_FORMAT == "hy4" else mark("</tool_call>")
+            i = self.text_mk.find(c0) if self.grammar is None else -1  # (the first real one: forced)
+            j = self.text_mk.find(c1, i) if i >= 0 else -1
             if j < 0:
                 return None
             self.tool_hold = False
-            self.answer_at = j + len("</tool_call>")
+            self.answer_at = j + len(c1)
         if self.answer_at is None and getattr(getattr(self.gen, "profile", None), "is_inkling", False):
             import inkling
             self.answer_at = inkling.answer_start(self.text_mk)   # [ink-srv-capi] the body of the latest content message
@@ -3308,7 +3373,7 @@ class Job:
                 self.answer_at = j + len("<|message|>")
             return self.answer_at
         if self.answer_at is None and not self.tc.open:
-            tag = mark("</think>")
+            tag = getattr(PARSER, "END_THINK", mark("</think>"))
             i = self.text_mk.rfind(tag)
             rest = self.text_all[i + len(tag):]
             if i >= 0 and rest.strip():
@@ -4754,6 +4819,15 @@ def resolve_model_args(args):
             args.engine_lib = os.environ.get("QE_DSV4_LIB") or os.path.join(ROOT, d["lib"])
         if args.stats_file == STATS_DEFAULT:
             args.stats_file = d["stats_file"]
+    elif prof.family == "hy4":  # [hy4-p3c] Hy4-flash defaults: context, chunk, library, stats
+        if not getattr(args, "max_ctx_given", True):
+            args.max_ctx = d["max_ctx"]
+        if args.prefill_chunk is None:
+            args.prefill_chunk = d["prefill_chunk"]
+        if not args.engine_lib:
+            args.engine_lib = os.environ.get("QE_HY4_LIB") or os.path.join(ROOT, d["lib"])
+        if args.stats_file == STATS_DEFAULT:
+            args.stats_file = d["stats_file"]
     args.ink_lines = []
     if d.get("max_ctx") == "model":  # [ink-ctx-cap] Inkling: the model's limit (capped at the KV pool)
         mx = model_ctx_limit(prof.max_position)
@@ -4815,6 +4889,8 @@ def resolve_model_args(args):
     if TOOL_FORMAT == "harmony":
         from harmony import HarmonyParser
         PARSER = HarmonyParser
+    elif TOOL_FORMAT == "hy4":
+        PARSER = Hy4Parser
     elif TOOL_FORMAT == "inkling":
         from inkling import InklingParser
         PARSER = InklingParser
@@ -4880,9 +4956,32 @@ def given_flags(ap, argv=None):
     return {k: v for k, v in vars(ns).items() if k != "help"}
 
 
+def hy4_flags(ap):
+    """[hy4-p3c] / [hy4-p4] Hy4-flash engine flags; other models ignore them"""
+    def tok_arg(v):
+        m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([kKmM]?)\s*", str(v))
+        if not m:
+            raise argparse.ArgumentTypeError("a token count (e.g. 1M, 4M, 4194304)")
+        return int(float(m.group(1)) * {"": 1, "k": 1024, "m": 1024 * 1024}[m.group(2).lower()])
+    g = ap.add_argument_group("HY4 (Tencent Hy4-flash W8A16)")
+    g.add_argument("--engram-ram", type=int, choices=(0, 1), default=0,
+                   help="HY4: 0 = Engram tables stay on disk/NVMe (default); 1 = preload INT8/BF16 Engram into host RAM")
+    g.add_argument("--no-dfly", action="store_true",
+                   help="HY4 off-switch: plain decode without the DFly2 5-layer speculative drafter")
+    g.add_argument("--dfly-tau", type=float, default=0.45,
+                   help="HY4: DFly2 confidence-head survival threshold (0 = always verify 5 drafts; default 0.45)")
+    g.add_argument("--kv-ram", choices=("auto", "ram", "vram", "0", "1"), default="auto",
+                   help="HY4: active DSA KV cache placement (auto = host RAM when --max-ctx > 65536 or HY4_KV=ram; "
+                        "ram/1 = portable pinned mapped host RAM; vram/0 = GPU VRAM)")
+    g.add_argument("--kv-ram-tokens", type=tok_arg, default=4194304,
+                   help="HY4: total host-RAM KV token capacity across active + archived conversations "
+                        "(default 4M = 4194304; also HY4_KV_RAM_TOKENS)")
+
+
 def parse_args(argv=None):
     ap = argparse.ArgumentParser()
     dsv4_flags(ap)
+    hy4_flags(ap)
     ap.add_argument("--model", default=os.path.join(ROOT, "models/Qwen3.8-27B-INT4"))
     default_tmpl = os.path.join(ROOT, "server/templates/qwen38_syssafe.jinja")
     ap.add_argument("--template", default=default_tmpl if os.path.exists(default_tmpl) else None,
@@ -5185,6 +5284,9 @@ def parse_args(argv=None):
         os.environ["FLASH_DISK_CACHE_GB"] = str(args.disk_cache_gb)
         if args.disk_eager:
             os.environ["FLASH_DISK_EAGER"] = "1"
+    elif args.disk_cache and args.profile.is_hy4:
+        os.environ["HY4_DISK_CACHE"] = args.disk_cache
+        os.environ["HY4_DISK_CACHE_GB"] = str(args.disk_cache_gb)
     if args.disk_eager and not args.disk_cache:
         print("[settings] --disk-eager has no effect without --disk-cache DIR", flush=True)
     elif args.disk_eager and not args.bg_archive:  # (review L3: the copy after a reply is the idle archiver's)
@@ -5222,7 +5324,7 @@ def start_log(args):
     path = logtee.default_path(args.served_name or "qengine") if lf == "auto" else os.path.expanduser(lf)
     version, build = version_info(args.engine_lib or env_str("QE_LIB"))
     env = " ".join(f"{k}={v}" for k, v in sorted(os.environ.items())
-                   if k.startswith(("QE_", "FLASH_", "CUDA_VISIBLE", "CUDA_MODULE")))
+                   if k.startswith(("QE_", "FLASH_", "HY4_", "CUDA_VISIBLE", "CUDA_MODULE")))
     header = (f"==== qengine server start: QEngine {version}, pid {os.getpid()}, build {build} ({os.path.realpath(ROOT)}), log {path}\n"
               f"argv: {' '.join(sys.argv)}\nenv: {env}")
     try:
@@ -5266,7 +5368,7 @@ def main():
     if args.profile.is_glm:  # GLM (round 18 fix of the master merge): only the assets step it had on its branch; the
         import assets          # 27B checkpoint-format check refused GLM's sharded checkpoint, DFlash2 / LSA are 27B-only
         assets.ensure(args.model)
-    elif getattr(args.profile, "is_dsv4", False):  # DSV4: GGUF weights, no assets
+    elif getattr(args.profile, "is_dsv4", False) or getattr(args.profile, "is_hy4", False):  # DSV4 / HY4: no 27B assets
         pass
     elif getattr(args.profile, "is_inkling", False):  # [ink-srv-capi] Inkling 2: its own checkpoint (+ mtp.safetensors), no assets
         pass
@@ -5328,7 +5430,7 @@ def main():
         # Flash-Next queues its files: wait for them (bounded: a hung disk must not hold the exit), then what a full archive
         # could not take before those writes let go of their memory
         flushed = gen.engine.disk_flush(DISK_FLUSH_S)
-        if flushed and "qe_disk_flush" in gen.engine.fns:
+        if flushed and ("qe_disk_flush" in gen.engine.fns or "hy4_disk_flush" in gen.engine.fns):
             gen.run_on_engine(gen.engine.persist)
             flushed = gen.engine.disk_flush(DISK_FLUSH_S)
         if not flushed:
