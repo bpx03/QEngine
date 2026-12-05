@@ -1007,9 +1007,9 @@ Worker::Worker(const Plan& p, int device, const Comm& comm, int max_ctx) : p_(p)
         const YarnTab yt = yarn_table(yf);
         CUDA_CHECK(cudaMemcpyToSymbol(g_yarn, &yt, sizeof yt));
         if (p_.rank == 0)
-            fprintf(stderr, "[flash] YaRN RoPE: factor %.3f (original 262144), attention factor %.4f, context %d\n", yf, yt.m, max_ctx_);
+            fprintf(stderr, "[flash] YaRN RoPE: factor %.3f (original %d), attention factor %.4f, context %d\n", yf, NATIVE_CTX, yt.m, max_ctx_);
     }
-    CHECK(max_ctx_ <= NATIVE_CTX || kv_ram_mode(), "flash: a context of %d (> 262144) needs FLASH_KV=ram", max_ctx_);
+    CHECK(max_ctx_ <= VRAM_CTX || kv_ram_mode(), "flash: a context of %d (> 262144) needs FLASH_KV=ram", max_ctx_);
     if (const int em = env_int("FLASH_KV4_EMU", 0)) {  // quality gate only ([qfn-kv4-gate]; builds with -DQE_KV4_EMU=1)
 #if QE_KV4_EMU
         CUDA_CHECK(cudaMemcpyToSymbol(g_kv4emu, &em, sizeof em));

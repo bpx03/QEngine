@@ -4898,7 +4898,8 @@ def parse_args(argv=None):
         return int(float(m.group(1)) * {"": 1, "k": 1024, "m": 1024 * 1024}[m.group(2).lower()])
     ap.add_argument("--max-ctx", type=ctx_arg, default=262144,
                     help="context per conversation (default 262144; Inkling-2-Mini: the model's 1,048,576); above 262144 (up to 1M) turns on YaRN RoPE "
-                         "scaling, factor context / 262144 (27B: QE_YARN, Flash-Next: FLASH_YARN, and needs FLASH_KV=ram). "
+                         "scaling, factor context / 262144 (27B: QE_YARN, Flash-Next: FLASH_YARN, and needs FLASH_KV=ram; Qwen4-35B: "
+                         "native RoPE up to 1,048,576, FLASH_KV=ram above 262144). "
                          "Never above the KV pool: a smaller pool lowers it and the server starts anyway (start-up line "
                          "'context: requested ..., KV pool ..., served ...')")
     ap.add_argument("--dense-weights", choices=("int8", "g15"), default=None,

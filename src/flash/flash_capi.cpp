@@ -3506,20 +3506,20 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             fprintf(stderr, "[qflash] warning: CUDA module loading is LAZY and the engine's kernels could not be listed "
                     "(no symbol table): they load at their first launch; set CUDA_MODULE_LOADING=EAGER to avoid it\n");
     }
-    // above the native 262,144 only as the YaRN opt-in with the KV pool in host RAM (FLASH_KV=ram): up to
-    // 262,144 x the YaRN factor (FLASH_YARN, else context / 262,144), at most 4M
-    if (max_t > NATIVE_CTX) {
-        if (!kv_ram_mode()) {
-            fprintf(stderr, "qflash: context %d > 262144 (YaRN) needs FLASH_KV=ram: context 262144 used\n", max_t);
-            max_t = NATIVE_CTX;
-        } else {
-            max_t = std::min(max_t, 4 * 1024 * 1024);
-            if (!env_set("FLASH_YARN")) set_yarn_factor((double)max_t / NATIVE_CTX);
-            if (yarn_factor() > 0) max_t = std::min<long long>(max_t, (long long)(yarn_factor() * NATIVE_CTX));
-            else fprintf(stderr, "qflash: context %d with FLASH_YARN off: positions above 262144 are outside the trained range\n", max_t);
-        }
+    // above 262,144 (VRAM_CTX) only with the KV pool in host RAM (FLASH_KV=ram); above the trained context (NATIVE_CTX:
+    // Flash-Next 262,144, Qwen4-35B 1,048,576) as the YaRN opt-in: up to NATIVE_CTX x the YaRN factor (FLASH_YARN, else
+    // context / NATIVE_CTX), at most 4M
+    if (max_t > VRAM_CTX && !kv_ram_mode()) {
+        fprintf(stderr, "qflash: context %d > 262144 needs FLASH_KV=ram: context 262144 used\n", max_t);
+        max_t = VRAM_CTX;
     }
-    e->ctx = max_t > 0 ? max_t : NATIVE_CTX;
+    if (max_t > NATIVE_CTX) {
+        max_t = std::min(max_t, 4 * 1024 * 1024);
+        if (!env_set("FLASH_YARN")) set_yarn_factor((double)max_t / NATIVE_CTX);
+        if (yarn_factor() > 0) max_t = std::min<long long>(max_t, (long long)(yarn_factor() * NATIVE_CTX));
+        else fprintf(stderr, "qflash: context %d with FLASH_YARN off: positions above %d are outside the trained range\n", max_t, NATIVE_CTX);
+    }
+    e->ctx = max_t > 0 ? max_t : VRAM_CTX;
     e->kmax = env_int("FLASH_MTP_K", 3);
     // QE_STEER / QE_STEER_DIR (flash_steer.h): checked first, a refused vector stops the start
     try {
