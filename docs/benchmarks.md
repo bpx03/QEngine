@@ -64,6 +64,9 @@ docker run --rm --gpus all -e QE_GPUS=0,1,2 -e QE_MODEL=/app/models/Qwen3.8-Flas
 `--cases en_prose_129,python_code_513` scores only those cases (a quick check, not the numbers above); the result
 is printed and written to `/work/summary.json`.
 
+To compare two settings (say two n-gram tables), run each into its own `--work` directory and pass them to
+`tools/flash_kl_compare.py BASE OTHER...`: the per-case KL differences against the first, with a bootstrap 95 % interval.
+
 club-3090 8-pack (benchlocal, 150 scenarios, 4,096-token answer budget per scenario), QEngine 1.5.0 (November 19-20,
 2026), one full run per model on 3 cards (Inkling-2-Mini on 2 cards, below), each on a fresh server with its defaults (the two Qwen models with vision on
 and the club's launch settings, reasoning effort low). Scenarios passed, thinking off / on (gpt-oss-120B always

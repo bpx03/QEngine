@@ -1772,7 +1772,7 @@ struct FE {
         {
             uintptr_t lo = ~(uintptr_t)0, hi = 0;
             for (const char* m : ng_map) { lo = std::min(lo, (uintptr_t)m); hi = std::max(hi, (uintptr_t)m); }
-            hi += (size_t)NGRAM_ROWS * NGRAM_Q8_ROW;
+            hi += (size_t)NGRAM_ROWS * ht.ngrb;
             if (env_int("FLASH_NGRAM_RANDOM", 1)) madvise((void*)(lo & ~(uintptr_t)4095), hi - (lo & ~(uintptr_t)4095), MADV_RANDOM);
         }
         ng_pinned = false;
@@ -3561,16 +3561,29 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     open_mtp_ft(e->mst, model);
     // the INT8 n-gram table (ngram_int8.safetensors, tools/convert_ngram_int8.py) is pinned instead of the BF16 one when
     // the model directory has it (51.8 instead of 102.4 GB of host memory; KL vs BF16 below the run-to-run noise,
-    // see the README); FLASH_NGRAM=bf16 keeps the BF16 table, FLASH_NGRAM=int8 requires the INT8 one
+    // see the README); FLASH_NGRAM=bf16 keeps the BF16 table, FLASH_NGRAM=int8 requires the INT8 one, and
+    // FLASH_NGRAM=q6 / q5 / q4g32 a low-bit copy (tools/convert_ngram_lowbit.py: 39.0 / 32.6 / 28.8 GB; flash.h NgramFmt)
     const char* ngv = env_str("FLASH_NGRAM");
-    const bool ng8 = ngv ? !strcmp(ngv, "int8") : e->st.has("model.language_model.layers.1.ple.ple_embedding.ngram_q8.shard_0");
+    // (unset: the INT8 table when present, else a low-bit copy when that is the only one, else BF16)
+    const int ngf = ngram_fmt_env(ngv, [&](int f) {
+        return e->st.has("model.language_model.layers.1.ple.ple_embedding." + ngram_tensor(f, 0));
+    });
+    CHECK(ngf >= 0, "FLASH_NGRAM=%s: use bf16, int8, q6, q5 or q4g32", ngv ? ngv : "");
+    CHECK(e->st.has("model.language_model.layers.1.ple.ple_embedding." + ngram_tensor(ngf, 0)),
+          "FLASH_NGRAM=%s: the model directory has no %s", ngv ? ngv : "", ngram_fmt_file(ngf));
+    const bool ng8 = ngf != NG_BF16;  // (a quantized table: byte rows)
+    e->ht.ngfmt = ngf;
+    e->ht.ngrb = ngram_row_bytes(ngf);
     {
         const TensorInfo& emb = e->st.get("model.language_model.embed_tokens.weight");
         e->ht.embed = (const bf16*)pin_host(emb.data, emb.nbytes);
         const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
         for (int i = 0; i < 128; i++) {
-            if (ng8) e->ht.ngram8.push_back((const uint8_t*)e->st.get(pe + "ngram_q8.shard_" + std::to_string(i)).data);
-            else e->ht.ngram.push_back((const bf16*)e->st.get(pe + "ngram_embedding.shard_" + std::to_string(i) + ".weight").data);
+            const TensorInfo& t = e->st.get(pe + ngram_tensor(ngf, i));
+            CHECK(ngf == NG_BF16 || (t.shape.size() == 2 && t.shape[0] == NGRAM_ROWS && t.shape[1] == ngram_row_bytes(ngf)),
+                  "%s: not [%d][%d]", (pe + ngram_tensor(ngf, i)).c_str(), NGRAM_ROWS, ngram_row_bytes(ngf));
+            if (ng8) e->ht.ngram8.push_back((const uint8_t*)t.data);
+            else e->ht.ngram.push_back((const bf16*)t.data);
         }
         memcpy(e->ht.mult, e->st.get(pe + "layer_multipliers").data, 24);
         memcpy(e->ht.vsz, e->st.get(pe + "ngram_heads_vocab_sizes").data, 8 * PLE_HEADS);
@@ -3614,14 +3627,13 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         uintptr_t lo = ~(uintptr_t)0, hi = 0;
         const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
         for (int i = 0; i < 128; i++) {
-            const TensorInfo& t = ng8 ? e->st.get(pe + "ngram_q8.shard_" + std::to_string(i))
-                                      : e->st.get(pe + "ngram_embedding.shard_" + std::to_string(i) + ".weight");
+            const TensorInfo& t = e->st.get(pe + ngram_tensor(ngf, i));
             lo = std::min(lo, (uintptr_t)t.data);
             hi = std::max(hi, (uintptr_t)t.data + t.nbytes);
         }
         in.ngram = (double)(hi - lo);
         in.ngram_user = env_set("FLASH_NGRAM_PIN") ? (env_int("FLASH_NGRAM_PIN", 1) ? 1 : 0) : -1;
-        in.ngram_can_map = ng8 || env_int("FLASH_NGRAM_HMM", 0);  // (staged rows need the INT8 table; BF16 only through HMM)
+        in.ngram_can_map = ng8 || env_int("FLASH_NGRAM_HMM", 0);  // (staged rows need a quantized table; BF16 only through HMM)
         in.arch_def = 48e9;
         in.pref_def = 8e9;
         if (env_set("FLASH_KV_ARCHIVE_GB")) in.arch_user = std::max(0.0, env_double("FLASH_KV_ARCHIVE_GB", 48.0)) * 1e9;
@@ -3693,8 +3705,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         uintptr_t lo = ~(uintptr_t)0, hi = 0;
         auto tens = [&](int i) -> const TensorInfo& {
             const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
-            return ng8 ? e->st.get(pe + "ngram_q8.shard_" + std::to_string(i))
-                       : e->st.get(pe + "ngram_embedding.shard_" + std::to_string(i) + ".weight");
+            return e->st.get(pe + ngram_tensor(ngf, i));
         };
         for (int i = 0; i < 128; i++) {
             const TensorInfo& t = tens(i);
@@ -3759,6 +3770,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             ng_host[i] = h;
         }
         e->ngd.is8 = ng8;
+        e->ngd.fmt = ngf;
         ng_bytes = hi - lo;
         ng_secs = secs() - a;
         ng_prom.set_value();
@@ -4212,7 +4224,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     memcpy(e->ngd.vsz, e->ht.vsz, sizeof(e->ngd.vsz));
     memcpy(e->ngd.voff, e->ht.voff, sizeof(e->ngd.voff));
     fprintf(stderr, "[qflash %.0fs] n-gram table %s %s (%.1f GB, %.1f s, overlapped with the weight load)\n", secs(),
-            ng8 ? "INT8" : "BF16", !e->ng_pinned ? "mapped, not pinned (page cache)" : "pinned",
+            ngf == NG_Q8 ? "INT8" : ngf == NG_BF16 ? "BF16" : ngram_fmt_name(ngf), !e->ng_pinned ? "mapped, not pinned (page cache)" : "pinned",
             ng_bytes / 1e9, ng_secs);
     for (int r = 0; r < e->ng; r++) {
         for (int g = 0; g < e->ng && !e->ppb; g++) {

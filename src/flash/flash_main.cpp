@@ -241,16 +241,25 @@ int main(int argc, char** argv) {
         open_mtp_ft(mst, model);
     }
     HostTables ht;
-    // INT8 n-gram table when the model directory has it (FLASH_NGRAM=bf16 / int8 forces one)
+    // INT8 n-gram table when the model directory has it, else a low-bit copy when that is the only one
+    // (FLASH_NGRAM=bf16 / int8 / q6 / q5 / q4g32 forces one)
     const char* ngv = env_str("FLASH_NGRAM");
-    const bool ng8 = ngv ? !strcmp(ngv, "int8") : st.has("model.language_model.layers.1.ple.ple_embedding.ngram_q8.shard_0");
+    const int ngf = ngram_fmt_env(ngv, [&](int f) {
+        return st.has("model.language_model.layers.1.ple.ple_embedding." + ngram_tensor(f, 0));
+    });
+    CHECK(ngf >= 0, "FLASH_NGRAM=%s: use bf16, int8, q6, q5 or q4g32", ngv ? ngv : "");
+    CHECK(st.has("model.language_model.layers.1.ple.ple_embedding." + ngram_tensor(ngf, 0)),
+          "FLASH_NGRAM=%s: the model directory has no %s", ngv ? ngv : "", ngram_fmt_file(ngf));
+    const bool ng8 = ngf != NG_BF16;
+    ht.ngfmt = ngf;
+    ht.ngrb = ngram_row_bytes(ngf);
     {
         const TensorInfo& emb = st.get("model.language_model.embed_tokens.weight");
         ht.embed = (const bf16*)pin_host(emb.data, emb.nbytes);
         const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
         for (int i = 0; i < 128; i++) {
-            if (ng8) ht.ngram8.push_back((const uint8_t*)st.get(pe + "ngram_q8.shard_" + std::to_string(i)).data);
-            else ht.ngram.push_back((const bf16*)st.get(pe + "ngram_embedding.shard_" + std::to_string(i) + ".weight").data);
+            if (ng8) ht.ngram8.push_back((const uint8_t*)st.get(pe + ngram_tensor(ngf, i)).data);
+            else ht.ngram.push_back((const bf16*)st.get(pe + ngram_tensor(ngf, i)).data);
         }
         memcpy(ht.mult, st.get(pe + "layer_multipliers").data, 24);
         memcpy(ht.vsz, st.get(pe + "ngram_heads_vocab_sizes").data, 8 * PLE_HEADS);
@@ -262,7 +271,7 @@ int main(int argc, char** argv) {
         uintptr_t lo = ~(uintptr_t)0, hi = 0;
         auto tens = [&](int i) -> const TensorInfo& {
             const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
-            return ng8 ? st.get(pe + "ngram_q8.shard_" + std::to_string(i)) : st.get(pe + "ngram_embedding.shard_" + std::to_string(i) + ".weight");
+            return st.get(pe + ngram_tensor(ngf, i));
         };
         for (int i = 0; i < 128; i++) {
             const TensorInfo& t = tens(i);
@@ -286,6 +295,7 @@ int main(int argc, char** argv) {
             else { ngd.shard[i] = (const bf16*)dp; ht.ngram[i] = (const bf16*)h; }
         }
         ngd.is8 = ng8;
+        ngd.fmt = ngf;
         memcpy(ngd.mult, ht.mult, sizeof(ngd.mult));
         memcpy(ngd.vsz, ht.vsz, sizeof(ngd.vsz));
         memcpy(ngd.voff, ht.voff, sizeof(ngd.voff));

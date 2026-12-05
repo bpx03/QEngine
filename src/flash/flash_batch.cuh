@@ -55,7 +55,7 @@ __global__ void k_ngram_b(const int* __restrict__ vtok, const int* __restrict__ 
     if (r < 0) r += ng.vsz[hd];
     const long long row = r + ng.voff[hd];
     if (ng.phase == 1) { if (sub == 0) ng.req[t * PLE_HEADS + hd] = row; return; }
-    if (ng.phase == 2) { ngram_gather_q8(ng.stage + (size_t)(t * PLE_HEADS + hd) * NGRAM_Q8_ROW, sub, out + (size_t)t * H + hd * PLE_DIM); return; }
+    if (ng.phase == 2) { ngram_gather_q8(ng, ng.stage + (size_t)(t * PLE_HEADS + hd) * NGRAM_Q8_ROW, sub, out + (size_t)t * H + hd * PLE_DIM); return; }
     ngram_gather(ng, row, sub, out + (size_t)t * H + hd * PLE_DIM);
 }
 // k_ple_conv per segment (grid (RW / 256, nseg)): history / pending rows of the segment's slot
