@@ -442,6 +442,7 @@ int main(int argc, char** argv) {
                 }
             });
         for (auto& t : th) t.join();
+        Worker::dfl_agree(W.data(), ng);  // [q35-dflash-build] / [q35-dfl-rev H1] (as qe_create)
     }
     for (size_t r = 0; r < holds.size(); r++)
         if (holds[r]) { CUDA_CHECK(cudaSetDevice(devs[r])); CUDA_CHECK(cudaFree(holds[r])); }
@@ -471,10 +472,13 @@ int main(int argc, char** argv) {
         C[0]->cp_link(C[1]);
         C[1]->cp_link(C[0]);
         for (int r = 0; r < 2; r++) C[r]->cp_band_init(W[r]);
+        Worker::dfl_cp_setup(W.data(), C);  // [q35-dfl-ctx] (FLASH_DFLASH_D3TAP=0: no capture)
+        for (int r = 0; r < 2; r++) { W[r]->card_peer_add(C[r]); C[r]->card_peer_add(W[r]); }  // [q4-vram-cw] (as qe_create)
         Ca = C[0];
         Cb = C[1];
         printf("context-parallel prefill on the TP2 residency (FLASH_CP=2): C workers GPU%d + GPU%d (decode: TP2 after the hand-over)\n", devs[0], devs[1]);
     }
+    for (int r = 0; r < ng; r++) W[r]->dfl_d3_unused();  // [q35-dfl-rev2 L4] (as qe_create)
     if (cpm) {  // [q4cp] the second one-card worker
         CUDA_CHECK(cudaSetDevice(devs[1]));
         Comm c1 = comm_create(1, ARU_MAX * H, H);
@@ -483,6 +487,7 @@ int main(int argc, char** argv) {
         Wc->set_cold(cold);
         Wc->set_expert_prior(prior);
         Wc->set_draft_vocab(draft_ids);
+        Wc->dfl_no_load();  // [q35-dfl-rev L8] (it only prefills; W[0] decodes with the drafter)
         Wc->load(st, ht, use_mtp ? &mst : nullptr);
         Wc->alloc_state();
         W[0]->cp_link(Wc);
@@ -1147,6 +1152,7 @@ int main(int argc, char** argv) {
         if (split > 0 && split < np) {
             cp_prefill(Ca, Cb, prompt.data(), np, 0, split, use_mtp, false, ngf, (long long)np + gen + 8);
             for (int r = 0; r < ng; r++) W[r]->cp_handover(Ca, split);
+            for (int r = 0; r < ng; r++) W[r]->dfl_ext_end(0, split, true);  // [q35-dfl-rev L8] the first part's rows too
             Ca->reset();
             Cb->reset();
             const double tg = secs();
@@ -1161,6 +1167,7 @@ int main(int argc, char** argv) {
             for (int r = 0; r < ng; r++) W[r]->cp_handover(Ca, np, 0, c0);
             Ca->cp_release(W[0]);
             Cb->cp_release(W[1]);
+            for (int r = 0; r < ng; r++) W[r]->dfl_ext_end(c0, np, true);  // [q35-dfl-ctx] the drafter's context
             if (env_str("FLASH_PFT")) printf("  hand-over to TP2: %.1f ms\n", (secs() - th) * 1e3);
         }
         CHECK(!use_mtp || co.draft != -2, "flash_run: FLASH_CP: the last batch did not run the MTP block (prompt too short)");
@@ -1400,12 +1407,50 @@ int main(int argc, char** argv) {
     for (int r = 0; r < ng; r++) W[r]->ec_reset_stats();
     std::vector<int> gen_toks = {nxt};
     std::vector<double> dt;
-    if (env_set("FLASH_TEMP"))  // sampling (temperature, top-p 0.8, top-k 20 as the serving benchmark)
-        for (int r = 0; r < ng; r++) W[r]->set_sampling(env_double("FLASH_TEMP", 0.0), 0.8f, 20, 0.f, 1234);
+    if (env_set("FLASH_TEMP"))  // sampling (temperature, top-p 0.8, top-k 20 as the serving benchmark; FLASH_TOP_P / FLASH_TOP_K / FLASH_SEED)
+        for (int r = 0; r < ng; r++) W[r]->set_sampling(env_double("FLASH_TEMP", 0.0), (float)env_double("FLASH_TOP_P", 0.8), env_int("FLASH_TOP_K", 20), 0.f, env_int("FLASH_SEED", 1234));
+    int dfl_first_k = -1;  // [q35-dflash-build] drafts of the first step when they come from the block
+    // [q35-dflash-build] the first step verifies the prefill's MTP drafts (as the server; a conversation starts with MTP
+    // steps, dfl_account); FLASH_DFLASH_FIRSTBLOCK=1: the block's drafts instead (also runs FLASH_DFLASH_BENCH)
+    if (use_mtp && W[0]->dfl_on() && !env_int("FLASH_DFLASH_FIRSTBLOCK", 0) && !env_int("FLASH_DFLASH_BENCH", 0)) for (int r = 0; r < ng; r++) W[r]->dfl_set_mtp_k(kdraft);
+    else if (use_mtp && W[0]->dfl_on()) {  // DFlash2 block drafts: b - 1 drafts per step, the first block now
+        if (const int bi = env_int("FLASH_DFLASH_BENCH", 0)) {  // drafter pass microbench (graph replays, full ring window)
+            std::vector<double> bm(ng), cm(ng);
+            job = [&](int r) { bm[r] = W[r]->dfl_bench(bi, &cm[r]); };
+            pool_run();
+            for (int r = 0; r < ng; r++) printf("dflash bench rank %d: drafter pass %.3f ms, 8-row context pass %.3f ms (%d replays)\n", r, bm[r], cm[r], bi);
+        }
+        const int kb = W[0]->dfl_b() - 1;
+        for (int r = 0; r < ng; r++) W[r]->dfl_set_mtp_k(kdraft);
+        std::vector<std::vector<int>> dd(ng, std::vector<int>(8));
+        job = [&](int r) { W[r]->dfl_first(nxt, np, dd[r].data()); };
+        pool_run();
+        dfl_first_k = kb;
+        drafts.assign(dd[0].begin(), dd[0].begin() + kb);
+        printf("dflash: block %d (%d drafts per step, MTP k=%d when picked), first drafts", kb + 1, kb, kdraft);
+        for (int t : drafts) printf(" %d", t);
+        printf("\n");
+    }
+    if (use_mtp && env_str("FLASH_DFLASH_REF")) {  // [q35-dflash-build] debug: fixed-text acceptance (ids file: prompt + answer)
+        std::vector<int> ref;
+        if (FILE* f = fopen(env_str("FLASH_DFLASH_REF"), "r")) {
+            int c, v = 0, have = 0;
+            while ((c = fgetc(f)) != EOF) {
+                if (c >= '0' && c <= '9') { v = v * 10 + (c - '0'); have = 1; }
+                else if (have) { ref.push_back(v); v = 0; have = 0; }
+            }
+            if (have) ref.push_back(v);
+            fclose(f);
+        }
+        CHECK((int)ref.size() > np && std::equal(prompt.begin(), prompt.begin() + np, ref.begin()), "FLASH_DFLASH_REF: not this prompt");
+        if (nxt != ref[np]) printf("dflash ref: first token %d differs from the reference %d (the reference wins from step 1)\n", nxt, ref[np]);
+        for (int r = 0; r < ng; r++) W[r]->dfl_set_ref(ref);
+        gen = std::min(gen, (int)ref.size() - np - 8);
+    }
     if (use_mtp && !env_str("FLASH_HOSTSPEC")) {  // device-side speculative steps (one graph per step)
         const int last_chunk = np - (np - 1) / MAXP * MAXP;
         for (int r = 0; r < ng; r++)
-            W[r]->spec_init(nxt, drafts.data(), kdraft, np, last_commit >= 0 ? last_commit : last_chunk, prompt[np - 1], np >= 2 ? prompt[np - 2] : EOS);
+            W[r]->spec_init(nxt, drafts.data(), dfl_first_k >= 0 ? dfl_first_k : kdraft, np, last_commit >= 0 ? last_commit : last_chunk, prompt[np - 1], np >= 2 ? prompt[np - 2] : EOS);
         int steps = 0, lk_steps = 0, lk_rows = 0, lk_tok = 0, Lnext = 0;
         bool prev_lk = false;
         if (W[0]->lookup_on()) {  // device lookup drafts: history = prompt + the pending token
@@ -1445,7 +1490,13 @@ int main(int argc, char** argv) {
             }
             const double a0 = secs();
             const bool lk = Lnext > 0;
-            const int ks = lk ? Lnext : W[0]->conf_next(kdraft);  // after a lookup step the chain ran on the device when needed
+            // after a lookup step the chain ran on the device when needed; [q35-dflash-build] DFlash2: the worker's drafts,
+            // [q35-dfl-rev L8] capped at the context end as the server's next_step does (an MTP-picked step's chain: kdraft rows past them)
+            int ks = lk ? Lnext : W[0]->dfl_on() ? std::max(1, W[0]->dfl_kv()) : W[0]->conf_next(kdraft);
+            if (!lk && W[0]->dfl_on()) {
+                const int hn = np + (int)gen_toks.size();
+                while (ks > 1 && hn + ks + std::max({2, ks, kdraft}) > ctx) ks--;
+            }
             static const bool xrank = env_int("FLASH_XRANK", 0);  // debug: per-rank emitted tokens
             static const int ecv = env_int("FLASH_EC_VERIFY", 0);
             std::vector<std::vector<int>> per(ng);
@@ -1499,6 +1550,11 @@ int main(int argc, char** argv) {
             if (!g.empty())
                 printf("GPU step time (rank 0 graph): mean %.2f ms, median %.2f, p90 %.2f -> %.1f tok/s at GPU time\n", sm / g.size(),
                        g[g.size() / 2], g[g.size() * 9 / 10], (gen_toks.size() - 1) / (sm / 1e3));
+        }
+        if (W[0]->dfl_on()) {
+            const long long s1 = W[0]->dfl_steps(1), s0 = W[0]->dfl_steps(0);
+            printf("dflash steps: %lld DFlash2 block %d, %lld MTP k=%d (tokens/step DFlash2 %.2f, MTP %.2f)\n", s1, W[0]->dfl_b(), s0, kdraft,
+                   s1 ? (double)W[0]->dfl_toks(1) / s1 : 0.0, s0 ? (double)W[0]->dfl_toks(0) / s0 : 0.0);
         }
         printf("MTP k=%d (device loop): %d steps, %.2f tokens/step, %.1f tok/s; cold group hits %.2f/step (all cards, incl. prompt)\n",
                kdraft, steps, (double)(gen_toks.size() - 1) / steps, (gen_toks.size() - 1) / el, (double)ch / steps);

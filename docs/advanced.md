@@ -477,6 +477,11 @@ row below or the [model page](models/qwen4-35b-a3b.md) says otherwise.
 | `FLASH_CP_AUTO_CTX` | 786432 | a `--max-ctx` above this runs plain TP2 instead of D3 on 2 cards (D3 costs ~4.5 GB per card of KV pool); `FLASH_PAR=pp_prefill` forces D3 |
 | `FLASH_IDX_SEG_GM` | 1 | long contexts (above ~360K positions per card): the indexer's merge reads from L2 instead of one block per row (+11 % decode at 1M); 0 = off |
 | `FLASH_ROPE_ACC` | 1 | above a 262,144 context: RoPE frequencies and sin / cos in double precision; 0 = off |
+| `FLASH_DFLASH` | 1 | DFlash2 block drafter for single-conversation decode when its checkpoint is found (see the [model page](models/qwen4-35b-a3b.md#dflash2-drafter)); each conversation switches between DFlash2 and the MTP head by measured acceptance; batched steps use MTP. 0 = MTP only |
+| `FLASH_DFLASH_MODEL` | unset | path of the drafter's `model.safetensors`; unset = `<model dir>/dflash2/model.safetensors`, then `<models>/Qwen4-35B-A3B-DFlash2/model.safetensors`; none found = MTP (one log line) |
+| `FLASH_DFLASH_STORE` | 1 | keeps each conversation's drafter context in host RAM (~11 MB per slot and card) so it comes back after another conversation ran; 0 = off (weaker drafts after a switch, output unchanged) |
+| `FLASH_CP_LEND_TAILS` | 1 | with the drafter loaded on 2 cards: when D3's band fits only without the big prefill batches' tail space, D3 wins; 0 = keep the big batches and drop D3 |
+| `FLASH_VRAM_LOG` | 0 | 1 = one log line per VRAM-pressure check (own vs other processes' memory per card), to diagnose expert moves to host RAM |
 | `--vision 1` | 0 | image input; the vision weights stay in host RAM until an image comes |
 | `--replicas N\|auto` | 0 | one model copy per card instead of TP2 |
 

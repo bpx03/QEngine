@@ -468,6 +468,7 @@ struct FE {
     // host-RAM plan at boot (host_budget.h; qe_host_mem_info, /api/stats): the n-gram table pinned or read from the page
     // cache, the archive and pinned-prefix budgets
     qe_hostbudget::In hb_in;
+    double hb_dfl = 0;  // [q35-dfl-rev2 L5] the DFlash2 drafter's pinned bytes counted in hb_in.fixed (0: none)
     qe_hostbudget::Out hb;
     bool ng_pinned = true;
     std::string hb_json = "{}";
@@ -2877,6 +2878,8 @@ static bool pp_hybrid_init(FE* e, const std::string& model, const std::vector<in
         h->S[0]->cp_link(h->S[1]);
         h->S[1]->cp_link(h->S[0]);
         for (int r = 0; r < 2; r++) h->S[r]->cp_band_init(e->W[r]);
+        // [q35-dfl-ctx] the prompt's last block-input rows from the context-parallel workers into both TP ranks' drafters
+        Worker::dfl_cp_setup(e->W.data(), h->S.data());
         // [q35-d3-ckpt] checkpoints inside a D3 prefill: each C worker keeps a device copy of its recurrent state
         // (taken at the batch ends that are checkpoints). FLASH_CP_CKPT=0: none (such prompts keep only the prompt end)
         if (env_int("FLASH_CP_CKPT", 1)) {
@@ -3208,12 +3211,14 @@ static void pp_finish(FE* e, FE::Pf& pf) {
         const int base = e->sl[pf.slot].base;
         for (int r = 0; r < e->ng; r++) e->W[r]->cp_handover(h.S[0], h.t1, base, h.t0);
         for (int r = 0; r < e->ng; r++) h.S[r]->cp_release(e->W[r]);
+        for (int r = 0; r < e->ng; r++) e->W[r]->dfl_ext_end(h.t0, h.t1, true);  // [q35-dfl-ctx] the drafter's context
     } else {
     h.xf->state(h.mtp, 0);
     h.xf->wait();
     mv = h.xf->moved();
     delete h.xf;
     h.xf = nullptr;
+    for (int r = 0; r < e->ng; r++) e->W[r]->dfl_ext_end(h.t0, h.t1, false);  // [q35-dfl-rev L6] (no rows: holes, the slot bound)
     }
     for (int r = 0; r < e->ng; r++) e->W[r]->set_slot_prev_m(pf.slot, 0);
     auto& hist = e->sl[pf.slot].hist;
@@ -3835,6 +3840,14 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
 #ifdef QE_Q35
         // [q35-rev-m4] the two-stage head's pinned bf16 rows (one copy of the vocabulary rows per engine, ~1 GB)
         if (env_int("FLASH_HEAD4R", 16) > 0) in.fixed += (double)VOCAB * H * 2;
+        // [q35-dfl-rev L3] the DFlash2 drafter's pinned codebooks and per-slot ring stores (every TP rank)
+        // [q35-dfl-rev2 L5] only when it can load: the layout has no pipeline stages (dfl_load refuses those); given
+        // back after the load when the drafter did not load (no file, soft failure, rank disagreement)
+        if (env_int("FLASH_DFLASH", 1) && !pptp && par != flash_pp::Par::PP) {
+            e->hb_dfl = Worker::dfl_host_bytes(env_int("FLASH_DFLASH_STORE", 1) ? std::clamp(env_int("FLASH_MAX_SEQS", 16), 1, kMaxSlots) : 0,
+                                               (int)e->devs.size());
+            in.fixed += e->hb_dfl;
+        }
 #endif
         std::vector<int> ud;
         for (int d : e->devs) if (std::find(ud.begin(), ud.end(), d) == ud.end()) ud.push_back(d);
@@ -4418,6 +4431,9 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
                 }
             });
         for (auto& t : th) t.join();
+        // [q35-dflash-build] / [q35-dfl-rev H1] the drafter and its D3 tap buffer on every rank or on none; QE_Q35: big
+        // prefill batches on every rank or on none
+        Worker::dfl_agree(e->W.data(), e->ng);
         if (g_load_drop.on())
             fprintf(stderr, "[qflash %.0fs] model files: page cache of each layer dropped once loaded (%.1f GB of file ranges; QE_LOAD_DROP=0 keeps it)\n",
                     secs(), g_load_drop.dropped() / 1e9);
@@ -4516,6 +4532,10 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             namespace hb = qe_hostbudget;
             double xb = 0;
             for (Worker* w : e->W) xb += w->host_gb() * 1e9;
+            if (e->hb_dfl > 0 && !e->W[0]->dfl_on()) {  // [q35-dfl-rev2 L5] the drafter did not load: its pinned bytes back
+                e->hb_in.fixed -= e->hb_dfl;
+                e->hb_dfl = 0;
+            }
             hb::In in = e->hb_in;
             in.experts = xb;
             in.ngram_user = e->ng_pinned ? 1 : 0;  // (decided before the load)
@@ -4661,6 +4681,14 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
                 e->par_json.replace(at, k.size(), "\"mode\": \"tp\", \"pp_prefill\": \"off: no room for the stages\"");
         }
     }
+    // [q35-dfl-rev2 L4] the DFlash2 D3 tap buffers only while D3 captures into them (none: no C workers on this layout, D3
+    // off, or no capture): else their VRAM goes back
+    for (Worker* w : e->W) w->dfl_d3_unused();
+    // [q4-vram-cw] the pipeline / context-parallel workers on a TP rank's card are this process's memory there (vram_tick)
+    if (e->pph)
+        for (Worker* s : e->pph->S)
+            for (Worker* w : e->W)
+                if (w->device() == s->device()) { w->card_peer_add(s); s->card_peer_add(w); }
     {  // issue #6: after the load nothing reads the model files' mappings except the n-gram table in disk mode (host-
         // backed expert groups, the embedding and MTP are pinned copies), yet their page cache is the newest, so the
         // kernel would evict the table's pages first (disk mode: FLASH_NGRAM_PIN=0 or the host-RAM plan). Page the
@@ -4867,6 +4895,7 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
     e->no_ahead = false;
     const long long sk = e->steer_key();  // qe_set_steering before the start (the server sets it for every request)
     e->k = std::max(0, std::min(k, std::min(e->kmax, MAXP - 1)));  // (a verify step holds <= MAXP rows: re-review R3)
+    if (e->k > 0) for (int r = 0; r < e->ng; r++) e->W[r]->dfl_set_mtp_k(e->k);  // [q35-dflash-build] (host-side value)
     FE::Pf pf;
     pf.t_begin = FE::now_ms();
     FE::Src s = e->best(ids, n, false);
@@ -4934,7 +4963,7 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         } else {
             const int fb = e->sl[x].base, tb = e->sl[y].base;
             e->bind(y);
-            e->job = [&](int r) { e->W[r]->kv_claim(L); e->W[r]->kv_move(fb, tb, L); };
+            e->job = [&](int r) { e->W[r]->kv_claim(L); e->W[r]->kv_move(fb, tb, L); e->W[r]->dfl_copy(x, y); };  // ([q35-dfl-ctx] + the drafter ring)
             e->run("acquire_slot");
         }
         const bool pend = s.st->pend;
@@ -4964,7 +4993,7 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         std::vector<Seg*> use;
         for (auto& g : s.c->segs)
             if (g->t0 < L) use.push_back(g.get());
-        e->job = [&](int r) { e->W[r]->kv_claim(L); };
+        e->job = [&](int r) { e->W[r]->kv_claim(L); e->W[r]->dfl_forget(y); };  // ([q35-dfl-ctx] no drafter rows from the archive)
         e->run("acquire_slot");
         const int b = e->sl[y].base;
         // only the positions < L: a segment can reach far past them (a conversation archived at 138K, a 25K prompt
@@ -5011,7 +5040,7 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         src = "pinned prefix";
         l_ck = true;
         e->bind(y);
-        e->job = [&](int r) { e->W[r]->kv_claim(L); };
+        e->job = [&](int r) { e->W[r]->kv_claim(L); e->W[r]->dfl_forget(y); };  // ([q35-dfl-ctx])
         e->run("acquire_slot");
         e->xfer_part(*pn.kv, e->sl[y].base, 0, L, L);
         e->xfer(*pn.st, [&](int r, std::vector<Worker::Piece>& ps) { e->W[r]->state_pieces_of(y, false, ps); }, false);
@@ -5033,12 +5062,16 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         y = acquire_slot(e, n, {});
         if (y < 0) return e->hold = nullptr, -1;
         e->bind(y);
-        e->job = [&](int r) { e->W[r]->reset_slot(y); };
+        e->job = [&](int r) { e->W[r]->reset_slot(y); e->W[r]->dfl_forget(y); };  // ([q35-dfl-ctx])
         e->run("acquire_slot");
         e->sl[y].hist.clear();
         target = new_conv(nullptr);
     }
     e->hold = nullptr;
+    // [q35-dfl-rev M4] the drafter choice (DFlash2 / MTP picker) belongs to the conversation: kept only for the live end of
+    // the slot's own conversation, reset for every other start (a new conversation from a pinned prefix / checkpoint /
+    // another slot's rows, or a conversation read back into a slot another one held); every rank at the same point
+    if (!(s.c && s.live) && e->W[0]->dfl_on()) e->each([&](Worker* w) { w->dfl_new_conv(y); }, "dfl_new_conv");
     const double ts_src = FE::now_ms();
     Slot& q = e->sl[y];
     if (q.conv != target) q.synced = false;
@@ -5682,7 +5715,9 @@ static bool next_step(FE* e, int& ks, bool& lk, bool ahead = false) {
     lk = e->k > 0 && e->lk_next > 0 && !e->S().nolk;
     // after a lookup step the chain ran on the device when needed; [qfn-mtp-conf] after an MTP step: the drafts its
     // confidence-limited chain kept
-    const int kd = e->S().ck > 0 ? e->S().ck : e->k;
+    const Worker* wd = e->W[0];
+    // [q35-dflash-build] DFlash2: the drafts the worker holds (block or MTP chain), capped below like the MTP count
+    const int kd = wd->dfl_on() ? std::max(1, wd->dfl_kv()) : e->S().ck > 0 ? e->S().ck : e->k;
     ks = lk ? e->lk_next : kd;
     const int hn = e->S().hist.size();
     if (lk && hn + ks + 2 > e->ctx) { lk = false; ks = kd; }
@@ -5696,6 +5731,7 @@ static bool next_step(FE* e, int& ks, bool& lk, bool ahead = false) {
     auto need = [&](int s) {
         if (lk) return hn + s + 2;
         const bool cf = w0->conf_on() && s >= w0->conf_kmin();
+        if (w0->dfl_on()) return hn + s + std::max({2, s, e->k});  // (an MTP-picked step's chain: e->k rows past them)
         return hn + s + std::max(2, cf ? std::max(s, w0->conf_kmax()) : s);
     };
     // near the context limit an MTP step that does not fit verifies fewer drafts (below kmin: no confidence chain)

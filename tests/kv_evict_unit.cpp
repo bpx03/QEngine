@@ -231,6 +231,25 @@ static void fixed_cases() {
             EXPECT(has_pos(p, 101) && lte_pos(p) == 101 && (int)p.ck.size() <= keep);
         }
     }
+    {  // [q4-reuse-chain] a long prompt resumed from another conversation's state, diverging from it early: its highest
+        // periodic state survives next to n - 1 and n (the divergence state, lowest, goes first); before, the divergence
+        // state stayed and every periodic one went (the next prompt on this prefix resumed at the divergence point)
+        Conv f;
+        kve::add_ck(f, mk(53312, 5), 3);  // the parent's state it resumed from (a D3 batch end, moved periodic)
+        std::vector<std::pair<int, int>> cks = {{57344, 3}, {60194, 5}};
+        for (int q = 65536; q < 238658; q += 8192) cks.push_back({q, 3});
+        cks.push_back({238658, 2});
+        cks.push_back({238659, 7});
+        for (auto& [pos, kind] : cks) kve::add_ck(f, mk(pos, kind), 3);
+        EXPECT(f.ck.size() == 3 && has_pos(f, 237568) && has_pos(f, 238658) && has_pos(f, 238659));
+        // a divergence state above every periodic one stays (it is the highest resume point below the prompt end)
+        Conv g;
+        kve::add_ck(g, mk(8192, 3), 3);
+        kve::add_ck(g, mk(16384, 3), 3);
+        kve::add_ck(g, mk(20000, 5), 3);
+        kve::add_ck(g, mk(30000, 2), 3);
+        EXPECT(g.ck.size() == 3 && has_pos(g, 20000) && has_pos(g, 16384) && has_pos(g, 30000));
+    }
     // the order: least recently used, nothing else (no main tier, user decision 2026-11-12)
     using kve::goes_first;
     using kve::Rank;

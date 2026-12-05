@@ -1948,6 +1948,8 @@ CpOut cp_prefill(Worker* A, Worker* Bw, const int* toks, int ntoks, int t0, int 
     CHECK(!ck || ck->snap.empty() || (int)ck->snap.size() == nb, "flash: context-parallel checkpoints: %zu flags for %d batches", ck->snap.size(), nb);
     A->cp_begin(ctx_end);
     Bw->cp_begin(ctx_end);
+    if (A->cp_tap_on()) A->cp_tap_win(t1);  // [q35-dfl-ctx] the window of the prompt's last positions
+    if (Bw->cp_tap_on()) Bw->cp_tap_win(t1);
     const unsigned s0 = A->cp_step();
     const auto tstart = std::chrono::steady_clock::now();
     out.done_ms.assign(nb, 0.0);

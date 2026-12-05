@@ -8,6 +8,7 @@
 #include <vector>
 #include <array>
 #include <map>
+#include <deque>
 #include <set>
 #include <unordered_map>
 #include <thread>
@@ -576,6 +577,10 @@ public:
     // the MoE half over all n rows at once (each expert group read once per batch); argmax/sample of the last row
     // ctx_end: the absolute context end of the coming batches (0: the sequence regions, kv_top_); rows past
     // pfbn_mid_ live in the tails of the KV arrays (al_*), usable while the KV rows in use stay below them
+    // [q35-dfl-ctx] big prefill batches (rows past pfbn_mid_ on the KV tails): every TP rank must agree (the callers size
+    // batches from W[0]); a rank that dropped its tails (pool too small) turns them off on the others
+    bool pf_big_on() const { return pfbn_ > pfbn_mid_; }
+    void pf_big_off() { pfbn_ = pfbn_mid_; }
     int pf_batch(long long ctx_end = 0) const {
         if (pfbn_ > pfbn_mid_ && !al_room(ctx_end)) {
             if (!al_said_) {  // (once per worker: the big batches are off while the KV rows reach the tails)
@@ -638,6 +643,67 @@ public:
     // out[i] = draft token predicted by row i.
     void forward_mtp(const int* tokens, int pos, int m, bool chain, int* out);
     bool has_mtp() const { return has_mtp_; }
+    // [q35-dflash-build] DFlash2 block drafter (QE_Q35 only, default on, FLASH_DFLASH=0: MTP; INT4 layers by default,
+    // FLASH_DFLASH_W4=0: INT8; flash_dfl.cuh): 5 layers H 2048 on
+    // the block input of target layers 20/24/28/32/36, context ring of 2048 positions, top-16 selector on the draft head.
+    // dfl_on(): loaded (the single-sequence steps draft with it instead of the MTP chain); dfl_b(): block rows (drafts + 1)
+    bool dfl_on() const { return dfl_ != nullptr; }
+    int dfl_b() const { return dfl_b_; }
+    long long dfl_steps(int mode) const { return dfl_steps_[mode]; }
+    long long dfl_toks(int mode) const { return dfl_toks_[mode]; }  // tokens emitted by steps of that mode
+    int dfl_kv() const { return dfl_kv_; }        // drafts the next step can verify (spec_launch's k caps it)
+    void dfl_set_mtp_k(int k) { dfl_mtpk_ = k; }  // the MTP chain length of steps that pick MTP
+    // debug (FLASH_DFLASH_REF): fixed-text acceptance: the verify rows' tokens are replaced by this sequence's (prompt +
+    // reference answer), so drafts are scored on the same text whatever the drafter (any mode, MTP too)
+    void dfl_set_ref(const std::vector<int>& ids);
+    int* dfl_ref_ = nullptr;
+    int dfl_nref_ = 0;
+    void dfl_ref_rows(int m);
+    void dfl_catchup();
+    void dfl_tr_step(int m);     // [q35-dfl-rev M6] a single-sequence step writes tap-ring rows [spos_, spos_ + m) of cur_slot_
+    void dfl_store_sync();       // [q35-dfl-rev M6] the stream-ordered store copies are done (before host access)
+    void dfl_dirty();            // [q35-dfl-rev M6] the live ring is written (its slot's stored copy is old)
+    std::map<int, int> dfl_svk_;  // [q35-dfl-rev L5] per slot: drafts in its stash row (sv_stash / batched steps / set_slot_drafts)
+    cudaEvent_t dfl_ev_[2] = {nullptr, nullptr};  // [q35-dfl-rev L9] the DFlash2 steps' own timing events (not the ahead ring)
+    // [q35-dfl-rev L3] pinned host bytes of the drafter per engine (codebooks + the ring stores of `slots` slots x ranks)
+    static double dfl_host_bytes(int slots, int ranks);
+    // [q35-dfl-rev2 L1] the drafter is meant to load on this worker (FLASH_DFLASH on, a draft-capable TP rank, the file
+    // exists): the same on every TP rank, unlike dfl_ (a per-rank allocation can fail); the band rule reads this
+    bool dfl_want_ = false;
+    void dfl_no_load() { dfl_skip_ = true; }  // [q35-dfl-rev L8] this worker loads no drafter (flash_run FLASH_CP=1 peer)
+    bool dfl_skip_ = false;
+    void dfl_first(int tok, int pos, int* drafts);  // drafts of the block anchored at tok / pos (after a prefill), eager
+    void dfl_reset(int from);                         // ring rows of positions >= from forgotten (new prompt / slot)
+    double dfl_bench(int iters, double* ctx_ms);      // drafter pass (graph) ms; *ctx_ms: an 8-row context pass
+    void dfl_drop();                                  // free it (another rank has none: all ranks must agree)
+    // [q35-dfl-ctx] context of prompts the TP ranks did not prefill themselves. D3: each context-parallel worker writes
+    // the block-input rows of the prompt's last tapcap positions into both TP ranks' D3 tap buffers (cp_tap_set once,
+    // cp_tap_win per prompt), the TP ranks turn them into ring rows after the hand-over (dfl_d3_end)
+    bf16* dfl_d3buf() const;
+    int dfl_tapcap() const;
+    void cp_tap_set(bf16* dst0, bf16* dst1, int cap);
+    bool cp_tap_on() const { return cpt_cap_ > 0; }
+    void cp_tap_win(int t1) { cpt_lo_ = t1 - cpt_cap_; }
+    // after a prompt [t0, t1) prefilled outside the TP ranks (d3: a D3 hand-over, else the pipeline's state hand-over):
+    // every TP rank binds the slot and resets the picker of a new conversation; the captured rows only when d3 and the
+    // capture is on (all ranks or none)
+    void dfl_ext_end(int t0, int t1, bool d3);
+    void dfl_d3_cap(bool on);
+    void dfl_d3_free(const char* why = "another card has no D3 tap buffer");
+    // [q35-dfl-rev2 L4] end of start-up: a D3 tap buffer no D3 setup turned on (no C workers, or no capture) is freed
+    void dfl_d3_unused() { if (dfl_d3buf() && !dfl_d3_capon()) dfl_d3_free("no D3 context-parallel workers / capture on this layout"); }
+    bool dfl_d3_capon() const;
+    // [q35-dfl-rev H1] start-up agreement of the TP ranks W[0..ng) (after load + alloc_state): the drafter on every rank
+    // or none, the D3 tap buffer on every rank or none, big prefill batches on every rank or none ([q35-dfl-rev2 M1]: every build)
+    static void dfl_agree(Worker* const* W, int ng);
+    // [q35-dfl-rev H1] the D3 capture of the context-parallel workers C[0..1] into the TP ranks W[0..1]: both C workers
+    // or neither (the TP ranks read the rows only when both write them)
+    static void dfl_cp_setup(Worker* const* W, Worker* const* C);
+    // [q35-dfl-ctx] a conversation start that took slot y's rows below its start from elsewhere: from slot x's
+    // (dfl_copy: x's ring becomes y's stored one) or from host memory / nothing (dfl_forget: y has no ring rows)
+    void dfl_copy(int x, int y);
+    void dfl_forget(int y);
+    void dfl_new_conv(int y) { dfl_sel_.erase(y); }  // [q35-dfl-rev M4] slot y starts another conversation: its picker starts over
     // device-side speculative decoding (one graph per step): spec_init with the state after the prompt (last
     // emitted token, k drafts, its position, rows of the last forward to commit, the two committed tokens before it)
     void spec_init(int last_tok, const int* drafts, int k, int pos, int commit, int h1, int h0);
@@ -1104,7 +1170,16 @@ private:
     std::atomic<std::thread::id> vtid_{};  // the serving thread of this worker (the only one that moves its chunks)
     double vback_ = 0;                   // no staging before this time (mode A: the pipeline held the moves)
     bool vhost_short_logged_ = false;
+    std::vector<const Worker*> card_peers_;  // [q4-vram-cw] (card_peer_add)
+    long long card_peer_bytes(long long* slack) const;
 public:
+    // [q4-vram-cw] another worker of this process on this card (a D3 context-parallel worker, a pipeline stage): its
+    // device bytes and captured graphs are this process's, never "other processes'" growth in vram_tick (container
+    // NVML without per-process usage judged them as pressure: expert groups to host that never came back)
+    void card_peer_add(const Worker* w) {
+        if (w && w != this && w->dev_ == dev_ && std::find(card_peers_.begin(), card_peers_.end(), w) == card_peers_.end())
+            card_peers_.push_back(w);
+    }
     bool vram_owner_here() const { return vtid_.load() == std::this_thread::get_id(); }
     // the expert cache's live / total slots, published by this worker's own thread (ec_tick, every 64 launches): read
     // from other threads (the pressure-driven idle reclaim) without touching the cache's state
@@ -1624,6 +1699,58 @@ private:  // block unions of the prefill attention row groups (flash_pfq.cuh k_q
     float* mtp_fe_ = nullptr; // fc_embedding out [MAXM][2560]
     float* mtp_fh_ = nullptr; // fc_hidden out [MAXM * 4][2560]
     float* Rsave_ = nullptr;  // trunk residual of the last verify forward (MTP input rows)
+    // [q35-dflash-build] drafter state (flash_dfl.cuh)
+    struct Dfl;
+    Dfl* dfl_ = nullptr;
+    int dfl_b_ = 0;
+    int dfl_slot_ = -1;  // slot whose prompt the ring holds
+    void* dfl_alloc(size_t bytes);  // non-fatal load allocation (throws on out of memory)
+    void dfl_load(const SafeTensors& st);
+    void dfl_tap(int li, int mc, int off, int n);     // trunk hook: x_ rows [0, mc) = batch rows off.. of n
+    void dfl_ctx(int rows, const int* pos, int row0); // ring rows from tap rows [0, rows) at positions *pos + row0 + r
+    void dfl_block(const int* anchor, const int* acc, const int* pos);  // block of anchor[acc ? *acc : 0] at *pos -> drafts in tok[1..7]
+    void dfl_next(int kv, int kd);                    // spec step: ring rows of the kv + 1 verify rows, the block, next verify rows
+    void dfl_mtpkv(int m);                            // MTP layer K / V of the verify rows only (DFlash steps keep the MTP cache)
+    // per-step drafter choice of single-sequence steps (dfl_pick): tokens per GPU ms of each mode (EMA over steps whose
+    // drafts and drafting came from the same mode), the better one runs, the other is re-probed now and then
+    struct DflSel {
+        int mode = 0;          // 1: DFlash2 block, 0: MTP chain (a conversation starts with MTP: dfl_account)
+        double rate[2] = {0, 0};
+        double tok[2] = {0, 0}, ms[2] = {0, 0};  // EMAs per step
+        int have[2] = {0, 0};  // samples of each mode
+        int run = 0;           // steps since the last switch
+        int since = 0;         // steps since the other mode was last measured
+        int probe = 0;         // steps left in a probe of the other mode
+        int every = 0;         // (unused)
+        double q = -1;         // DFlash2 / MTP tokens per step seen in this conversation (-1: none yet)
+        double mq = 0;         // MTP tokens per step when q was seen
+        bool tryx = false;     // the running DFlash2 period is such a try
+        int nexp = 0;          // [q35-dfl-samp] MTP steps before the next try (0: FLASH_DFLASH_EXPLORE)
+        double psum = 0;       // [q35-dfl-samp] tokens and steps of the running DFlash2 period (its mean sets q)
+        int pn = 0;
+    };
+    std::map<int, DflSel> dfl_sel_;  // per slot
+    int dfl_mode_ = -1;      // mode of the step being captured / run (-1: not a drafter-managed step)
+    int dfl_kv_ = 0;         // drafts in vtok_ (the next step verifies them)
+    int dfl_mtpk_ = 2;       // MTP drafts of an MTP-picked step
+    int dfl_prev_mode_ = -1; // mode that drafted vtok_
+    std::deque<std::pair<int, int>> dfl_launch_;  // launched, unfinished steps: (mode, mode of the drafts it verifies)
+    int dfl_pick();
+    void dfl_account(int n);
+    long long dfl_steps_[2] = {0, 0};
+    long long dfl_toks_[2] = {0, 0};
+    void dfl_prefill_end(int pos, int n);             // after a prefill batch of n rows at pos: its last rows into the ring
+    // [q35-dfl-ctx] the ring holds one conversation; the others' rings wait in pinned host memory (FLASH_DFLASH_STORE=0:
+    // none, a switch starts empty as before). dfl_bind: the live ring becomes slot's (positions >= keep forgotten)
+    void dfl_bind(int slot, int keep);
+    void dfl_ctx_src(int rows, const int* pos, const bf16* src);  // dfl_ctx from other tap rows
+    std::vector<int> dfl_mq_;                // multi-prompt batch: rows kept per segment (dfl_multi_plan)
+    void dfl_multi_plan(const PfSeg* sg, int nseg, int n);
+    void dfl_multi_end(const PfSeg* sg, int nseg);
+    bf16* cpt_dst_[2] = {nullptr, nullptr};  // (context-parallel worker) the TP ranks' D3 tap buffers
+    int cpt_cap_ = 0, cpt_lo_ = 0;
+    int* cpt_rel_d_ = nullptr;               // this batch's first position - cpt_lo_ (device)
+    const bf16* ctx_src_ = nullptr;          // dfl_ctx's tap rows (nullptr: dfl_->tap)
     W8 lm_;
     // [q35-head4r] verify head, greedy rows without masks / bans: INT4 RTN g128 screen of lm_'s rows + exact bf16 rescore
     // of the top h4r_ from mapped pinned host rows (same permuted row order as lm_), FLASH_HEAD4R=R (0: the INT8 head)
@@ -1737,6 +1864,7 @@ private:
     cudaGraphExec_t mgraph_[2][2][MAXM + 1] = {};
     cudaGraphExec_t sgraph_[2][2][2][MAXM] = {};
     bool lk_on_ = false;
+    bool lk_avail_ = false;  // [q35-dfl-rev M1] lookup buffers allocated (FLASH_LOOKUP, not PP); lk_on_ = lk_avail_ && no DFlash2 drafter
     int lk_mmin_ = 6, lk_llo_ = 8, lk_hi_ = 24, lk_lmax_ = 16, lk_kfull_ = -1;
     cudaStream_t lkst_ = nullptr;
     bool hcs_ = true;

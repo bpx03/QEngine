@@ -6,7 +6,8 @@ QEngine runs it on one 24 GB card, or on two cards with or without GPU P2P.
 
 ## How it runs
 
-- **One card:** the whole model in VRAM, INT4 experts, MTP drafts (2 per step) plus prompt lookup.
+- **One card:** the whole model in VRAM, INT4 experts, drafts from the DFlash2 block drafter or the MTP head (below)
+  plus prompt lookup.
 - **Two cards (default when two are visible):** tensor parallel decode (TP2). Long prompts are prefilled with
   **D3** (below) and then handed over to TP2 decode.
 - **Replicas (`--replicas 2`, opt-in):** one full copy per card, conversations spread across them. Better for many
@@ -58,6 +59,34 @@ load; if not, it starts in plain TP2 and says so in the log (`FLASH_CP_FIT=0` sk
 Turn it off: `FLASH_PP_CP=0` (TP2 prefill for every prompt) or `FLASH_PAR=tp`. Threshold: `FLASH_CP_MIN_TOKENS`
 (default 7168). Stream priorities off: `FLASH_CP_PRIO=0`. Reserved SMs: `FLASH_CP_SMRES=0` off, a higher value gives the others faster decode and the long prompt a slower prefill.
 
+## DFlash2 drafter
+
+With the DFlash2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
+0.23 GB per card in VRAM) a decode step can draft up to 7 tokens instead of the MTP head's 2. It is used by default when
+its file is found; without it the engine uses the MTP head as before (one log line at start says which). Download it
+into the model directory, which also works when Docker mounts only that directory:
+
+```bash
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir <model dir>/dflash2
+```
+
+- **When it helps:** code, math and text that repeats its context. Each conversation measures how many drafted tokens
+  are accepted and switches between DFlash2 and the MTP head on its own, so prose (where DFlash2 drafts are accepted
+  less often) stays on the MTP head. Several conversations decoding together use the MTP head.
+- **Output:** verification is unchanged (greedy and sampled), so the drafter changes speed, not the output
+  distribution.
+- **Settings:** `FLASH_DFLASH=0` turns it off; `FLASH_DFLASH_MODEL=<file>` points to the drafter file.
+
+Same server session, 2 × RTX 3090, checkpoint A, club-3090 benchmark tools (sampled), December 5, 2026:
+
+| single-stream decode | MTP head only (`FLASH_DFLASH=0`) | DFlash2 (default) |
+|---|---:|---:|
+| code, tok/s | 474.7 | 607.7 (+28 %) |
+| narrative, tok/s | 403.6 | 405.3 |
+
+In other languages than English the drafter is accepted less often, so those conversations mostly stay on the MTP
+head (about level with it; Polish prose measured up to 5 % slower on 2 cards).
+
 ## Context up to 1M tokens
 
 Qwen4-35B-A3B is trained for 1,048,576 positions, so `--max-ctx 1M` needs no RoPE scaling and keeps the KV cache in
@@ -89,16 +118,19 @@ host RAM and are moved to the card only while an image is encoded, so text-only 
 | `FLASH_CP_MIN_TOKENS` | 7168 | uncached tokens from which D3 is used |
 | `FLASH_CP_PRIO` | 1 | decode streams high priority during D3 prefill |
 | `FLASH_PAR` | `pp_prefill` on 2 cards | `tp` = plain TP2 |
+| `FLASH_DFLASH` | 1 | DFlash2 drafter when its file is found; 0 = MTP head only |
+| `FLASH_DFLASH_MODEL` | `<model dir>/dflash2/model.safetensors` | drafter file |
 
 ## Benchmarks
 
-2× / 1× RTX 3090, PCIe 4.0, QEngine 1.7.0 pre-release build, server defaults, club-3090 benchmark tools,
-seed 1234, December 4, 2026. Two-card prefill: D3 (the default) for A; B's two-card prefill rows are plain TP2.
+2× / 1× RTX 3090, PCIe 4.0, server defaults, club-3090 benchmark tools, seed 1234. The two single-stream decode rows:
+QEngine 1.7.2 with the DFlash2 drafter, December 5, 2026; every other row: the 1.7.0 pre-release build, December 4, 2026
+(those rows use the MTP head either way: no drafts, or several conversations at once). Two-card prefill: D3 (the default) for A; B's two-card prefill rows are plain TP2.
 
 | metric | 1 card A | 1 card B | 2 cards A | 2 cards B |
 |---|---:|---:|---:|---:|
-| single-stream decode, narrative tok/s | 301.2 | 338.5 | 405.1 | 435.2 |
-| single-stream decode, code tok/s | 355.2 | 394.8 | 490.9 | 519.0 |
+| single-stream decode, narrative tok/s | 304.6 | 339.2 | 400.2 | 441.8 |
+| single-stream decode, code tok/s | 452.4 | 509.9 | 592.9 | 659.0 |
 | prefill 10K, time to first token | 0.95 s | 0.96 s | 0.54-0.62 s | 0.70 s |
 | prefill 90K, time to first token | 9.33 s | 9.60 s | 4.71-5.20 s | 6.07 s |
 | single-stream decode without drafts, narrative / code tok/s | 195.6 / 195.3 | 228.6 / 228.0 | 246.3 / 245.9 | 273.9 / 270.6 |

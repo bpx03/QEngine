@@ -418,6 +418,7 @@ void Worker::sv_stash() {  // the bound slot's speculative state -> its stash ro
     CUDA_CHECK(cudaMemcpyAsync(svp_ + 2 * s, posd_, 8, cudaMemcpyDeviceToDevice, st_));
     CUDA_CHECK(cudaMemcpyAsync(svh_ + 2 * s, hist2_, 8, cudaMemcpyDeviceToDevice, st_));
     svpos_[s] = spos_;
+    if (dfl_) dfl_svk_[s] = dfl_kv_;  // [q35-dfl-rev L5] the drafts its row holds
     sv_live_ = false;
 }
 
@@ -440,6 +441,13 @@ void Worker::sv_load() {  // the bound slot's stash row -> the single-sequence s
     CUDA_CHECK(cudaMemcpyAsync(hist2_, svh_ + 2 * s, 8, cudaMemcpyDeviceToDevice, st_));
     spos_ = svpos_[s];
     sv_live_ = true;
+    if (dfl_) {  // [q35-dflash-build] [q35-dfl-rev L5] the row's draft count (batched steps: their k); the tap ring's run
+        // breaks at the jump (dfl_tr_step), the catch-up then forgets the ring rows from its ctx_pos on (L1)
+        const auto it = dfl_svk_.find(s);
+        dfl_kv_ = it != dfl_svk_.end() ? it->second : dfl_mtpk_;
+        dfl_prev_mode_ = -1;
+        dfl_launch_.clear();
+    }
 }
 
 void Worker::ple_b(Layer& L, int li, int m, const int* srow, int nsg) {
@@ -757,6 +765,7 @@ void Worker::batch_launch(const int* slots, const int* bases, const int* lims, i
         for (int j = i + 1; j < nseg; j++) CHECK(slots[i] != slots[j], "flash batch: slot %d in two segments", slots[i]);
     for (int i = 0; i < nseg; i++) ss_claim(slots[i]);  // [qfn-bdec-lend] (no-op for slots with a conversation)
     sv_stash();
+    if (dfl_) for (int i = 0; i < nseg; i++) dfl_svk_[slots[i]] = k;  // [q35-dfl-rev L5] (the batched MTP chain's drafts)
     if (bsave_) {  // [qfn-bdec4-ahead] launched ahead: every slot's speculative rows saved (restored if it is dropped)
         const size_t ns = slots_.size();
         if (!svt_bk_) {
@@ -877,6 +886,7 @@ void Worker::spec_state_set(const int* slots, int n, const int* buf) {
         CUDA_CHECK(cudaMemcpyAsync(svh_ + 2 * s, r + MAXM + 3, 8, cudaMemcpyHostToDevice, st_));
         svpos_[s] = r[MAXM + 5];
         set_slot_prev_m(s, r[MAXM + 6]);
+        if (dfl_) dfl_svk_.erase(s);  // ([q35-dfl-rev L5] count unknown: the MTP k)
     }
     CUDA_CHECK(cudaStreamSynchronize(st_));  // (pageable sources: the copies are done before buf is reused)
 }
@@ -885,6 +895,7 @@ void Worker::set_slot_drafts(int slot, const int* d, int n) {
     CUDA_CHECK(cudaSetDevice(dev_));
     sv_stash();
     n = std::max(0, std::min(n, MAXM));
+    if (dfl_) dfl_svk_[slot] = n;  // [q35-dfl-rev L5]
     if (n > 0) CUDA_CHECK(cudaMemcpyAsync(svt_ + (size_t)slot * (MAXM + 1) + 1, d, (size_t)n * 4, cudaMemcpyHostToDevice, st_));
     CUDA_CHECK(cudaStreamSynchronize(st_));  // (the caller's buffer)
 }

@@ -224,8 +224,8 @@ template <class C>
 void drop_kind(C& c, int kind) {
     c.ck.erase(std::remove_if(c.ck.begin(), c.ck.end(), [&](const auto& x) { return x->kind == kind; }), c.ck.end());
 }
-// a new state of c, at most `keep` of them: drop the oldest periodic (3), divergence (5), turn-end (4), prompt-end - 1 (2),
-// then system-end (1) state; a prompt end (7) only as the last resort. c's latest turn end (last_turn_end: the turn-end state
+// a new state of c, at most `keep` of them: drop the lowest periodic (3) or divergence (5) state ([q4-reuse-chain]), then
+// the oldest turn-end (4), prompt-end - 1 (2), then system-end (1) state; a prompt end (7) only as the last resort. c's latest turn end (last_turn_end: the turn-end state
 // at the highest position) goes last, for every conversation alike (user decision 2026-11-12): without that each turn's
 // prompt-end state would push out the one turn end left (4 goes before 2), and the ram-mode spare drop keeps exactly that
 // state. It is protected here, not marked on the state: a fork shares its parent's State objects, so a mark would let one
@@ -269,7 +269,15 @@ void add_ck(C& c, P s, int keep, int keep8 = 0) {
     while (others() > keep) {
         const void* k = last_turn_end(c);
         int drop = -1;
-        for (int want : {3, 5, 4, 2, 1}) {
+        // [q4-reuse-chain] periodic (3) and divergence (5) states as one class, the lowest position first: a long prompt
+        // that diverged from a known sequence early kept its divergence state and lost every periodic one (with 2 and 7
+        // that made 3), so the next prompt on its prefix (another last message) resumed at the divergence point (238K
+        // conversation: 60,194 of ~238.6K tokens reused, TTFT 14.3 s instead of ~0.2 s). The divergence state also
+        // serves the other branch, whose own states cover it to within a period
+        for (int i = 0; i < (int)v.size() - 1; i++)
+            if (v[i].get() != k && (v[i]->kind == 3 || v[i]->kind == 5) && (drop < 0 || v[i]->pos < v[drop]->pos)) drop = i;
+        for (int want : {4, 2, 1}) {
+            if (drop >= 0) break;
             for (int i = 0; i < (int)v.size() - 1; i++)
                 if (v[i].get() != k && (v[i]->kind == want || (want == 4 && v[i]->kind == 6))) { drop = i; break; }
             if (drop >= 0) break;

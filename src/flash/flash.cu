@@ -854,6 +854,14 @@ struct Scratch {  // device scratch for loading (freed after load)
         p = nullptr;
         n = 0;
     }
+    // [q35-dfl-rev M2] at least b bytes without the fatal check (false: no memory; later get(<= n) never allocates)
+    bool reserve(size_t b) {
+        if (b <= n) return true;
+        release();
+        if (cudaMalloc(&p, b) != cudaSuccess) { (void)cudaGetLastError(); p = nullptr; return false; }
+        n = b;
+        return true;
+    }
 };
 thread_local Scratch g_s1, g_s2, g_s3;
 struct HostScratch {  // pinned host staging for loading (freed after load)
@@ -1719,6 +1727,51 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
             CUDA_CHECK(cudaMemcpy(dmap_, mine.data(), (size_t)nd * 4, cudaMemcpyHostToDevice));
         }
     }
+    // [q35-dflash-build] FLASH_DFLASH=1: the DFlash2 block drafter, loaded before the expert budget (start-up fit).
+    // [q35-dfl-path] lookup: FLASH_DFLASH_MODEL, else <model dir>/dflash2/model.safetensors (Docker mounts only the model
+    // dir), else the sibling <models>/Qwen4-35B-A3B-DFlash2/model.safetensors, else none (MTP drafts)
+#ifdef QE_Q35
+    const int dfl_def = 1;  // user decision 2026-12-05: DFlash2 is the Qwen4 drafter (MTP: FLASH_DFLASH=0 / fallback)
+#else
+    const int dfl_def = 0;
+#endif
+    // ([q35-dfl-ctx] not in a D3 context-parallel worker (views of a TP rank's groups): it only prefills; its block-input
+    // rows go to the TP ranks' drafters, cp_tap_set)
+    if (env_int("FLASH_DFLASH", dfl_def) && p_.last() && mst && !views() && !dfl_skip_) {
+        std::string f = env_str("FLASH_DFLASH_MODEL") ? env_str("FLASH_DFLASH_MODEL") : "";
+        std::string md;  // <model dir>
+        const bool env_set = !f.empty();
+        if (!env_set) {
+            size_t off = 0;
+            md = st.file_of(st.get("lm_head.weight").data, &off);  // <model dir>/<file>
+            const size_t s1 = md.rfind('/');
+            md = s1 == std::string::npos ? std::string(".") : md.substr(0, s1);
+            const size_t s2 = md.rfind('/');
+            const std::string par = s2 == std::string::npos ? std::string(".") : md.substr(0, s2);
+            for (const std::string& c : {md + "/dflash2/model.safetensors", par + "/Qwen4-35B-A3B-DFlash2/model.safetensors"})
+                if (access(c.c_str(), R_OK) == 0) { f = c; break; }
+        }
+        if (FILE* t = f.empty() ? nullptr : fopen(f.c_str(), "rb")) {
+            fclose(t);
+            dfl_want_ = true;  // [q35-dfl-rev2 L1]
+            if (p_.rank == 0) fprintf(stderr, "[flash] DFlash2 drafter: %s\n", f.c_str());
+            // [q35-dfl-rev M2] a truncated / foreign file: a log line, MTP (dfl_load catches its own errors)
+            try {
+                SafeTensors dst;
+                dst.open(f);
+                dfl_load(dst);
+            } catch (const std::exception& e) {
+                fprintf(stderr, "[flash] GPU%d: DFlash2 drafter: %s: %s: MTP drafts\n", dev_, f.c_str(), e.what());
+            }
+        } else if (p_.rank == 0) {
+            if (env_set)
+                fprintf(stderr, "[flash] DFlash2 drafter: %s (FLASH_DFLASH_MODEL) not found: MTP drafts\n", f.c_str());
+            else
+                fprintf(stderr, "[flash] DFlash2 drafter: none found (%s/dflash2/model.safetensors, sibling "
+                        "Qwen4-35B-A3B-DFlash2): MTP drafts; download RadixArk/Qwen4-35B-A3B-Dflash2 into %s/dflash2\n",
+                        md.c_str(), md.c_str());
+        }
+    }
     // every load-time copy and conversion done before the scratch goes and inference starts (plain cudaMemcpy from
     // pageable memory may return before its DMA lands; the work streams are non-blocking)
     if (!(env_int("FLASH_LOAD_RACE", 0))) CUDA_CHECK(cudaDeviceSynchronize());
@@ -2395,6 +2448,22 @@ void Worker::alloc_state() {
         if (want && narr) {
             const size_t g = al_gran_, asz = (size_t)rows_ * NKV * kv_hb(), vasz = (asz + g - 1) / g * g;
             const size_t per = ((want + narr - 1) / narr + g - 1) / g * g;
+            // [q35-dfl-ctx] the band fits only without the big-batch tails (a pool a little smaller than the one the
+            // band was sized for, e.g. the DFlash2 drafter's 0.23 GB per card: 850K instead of 891K tokens, 178 + 16 MB
+            // per array of 208 MB): the band wins (long prompts take D3 then; big TP batches only served prompts the
+            // band now takes, or ran while D3 was busy) and the batches stay at pfbn_mid_ rows (FLASH_CP_LEND_TAILS=0: as before)
+            // [q35-dfl-rev M3] Qwen4 builds with the drafter loaded only (FLASH_DFLASH=0 and the other models: the old rule)
+#ifdef QE_Q35
+            static const bool lend_first = env_int("FLASH_CP_LEND_TAILS", 1) != 0;
+            // [q35-dfl-rev2 L1] dfl_want_ (the same on every rank), not dfl_: a drafter that failed to allocate on one
+            // rank (dropped on all by dfl_agree) must not leave the ranks with different band / tails choices
+            if (lend_first && dfl_want_ && al_arr_ && per + al_arr_ > vasz * 9 / 10 && per <= vasz * 9 / 10) {
+                fprintf(stderr, "[flash] GPU%d KV pool: the prefill-stage band (%.0f MB per array of %.0f MB) replaces the big-batch "
+                        "tails (%.0f MB): prefill batches of %d rows\n", dev_, per / 1048576.0, vasz / 1048576.0, al_arr_ / 1048576.0, pfbn_mid_);
+                al_arr_ = 0;
+                pfbn_ = pfbn_mid_;
+            }
+#endif
             if (per + al_arr_ <= vasz * 9 / 10) {
                 lend_arr_ = per;
                 lend_off_ = vasz - al_arr_ - per;
@@ -2706,7 +2775,8 @@ void Worker::alloc_state() {
     hist2_ = (int*)dalloc(8);
     CUDA_CHECK(cudaHostAlloc((void**)&em_h_, (MAXM + 2 + 32) * 4, cudaHostAllocMapped | cudaHostAllocPortable));
     memset(em_h_, 0, (MAXM + 2 + 32) * 4);
-    lk_on_ = env_int("FLASH_LOOKUP", 1) && !g_lookup_off.load();  // device lookup drafts (0: off)
+    lk_avail_ = env_int("FLASH_LOOKUP", 1) && !g_lookup_off.load();  // device lookup drafts (0: off)
+    lk_on_ = lk_avail_ && !dfl_;  // [q35-dfl-rev M1] the DFlash2 drafter: no lookup steps (its buffers stay for an MTP fallback)
     // [qfn-mtp-conf] defaults from the c=1 server-path sweep (wide 30-prompt set and an agent / code-edit set, graphs
     // warm): kmin 3 / tau 0.60 / kmax 5 wide 351.8 -> 368.6 tok/s, agent 478.3 -> 485.4; kmax 6-7 lose on the agent
     // set (wide verify rows and chain passes cost more at 4K depth). FLASH_MTP_CONF=0: fixed k as before
@@ -2755,7 +2825,7 @@ void Worker::alloc_state() {
     conf_tau_ = (float)env_double("FLASH_MTP_TAU", 0.60);
     conf_kmax_ = std::max(1, std::min(env_int("FLASH_MTP_CONF_KMAX", 5), MAXP - 1));  // (the kept drafts are the next verify rows: <= MAXP, review H1)
     conf_kmin_ = std::max(1, std::min(env_int("FLASH_MTP_CONF_KMIN", 3), conf_kmax_));
-    if (conf_on_ && !lk_on_) mkstream(&lkst_, cudaStreamNonBlocking, 0);  // (conditional chain bodies; with lookup: below)
+    if (conf_on_ && !lk_avail_) mkstream(&lkst_, cudaStreamNonBlocking, 0);  // (conditional chain bodies; with lookup: below)
     if (env_int("FLASH_DETERMINISTIC", 0)) {  // fixed-order / exact float sums
         detpart_ = (unsigned long long*)dalloc((size_t)pfbn_ * std::max(H, HC * HCD_ROWS + HC) * 8);  // MoE partial / HC down sums
     }
@@ -2804,7 +2874,7 @@ void Worker::alloc_state() {
 #endif
     lk_lmax_ = env_set("FLASH_LK_LMAX") ? std::min(MAXP - 1, env_int("FLASH_LK_LMAX", 16)) : 16;
     lk_llo_ = std::min(lk_llo_, lk_lmax_);
-    if (lk_on_) {
+    if (lk_avail_) {
         hd_ = (int*)dalloc((size_t)(max_ctx_ + 64) * 4);
         hn_d_ = (int*)dalloc(4);
         lkbest_ = (unsigned long long*)dalloc(8);
@@ -3288,6 +3358,20 @@ size_t Worker::vram_regrow(size_t max_bytes) {
     return m;
 }
 
+// [q4-vram-cw] the card peers' tracked device bytes (own memory, not the band / views they map) + their graphs' estimate;
+// *slack: their untracked growth allowance (workspaces). Read from this worker's thread while the peers run on theirs:
+// relaxed word reads (a value one allocation old is fine for a 200 ms check)
+long long Worker::card_peer_bytes(long long* slack) const {
+    long long b = 0, sl = 0;
+    for (const Worker* w : card_peers_) {
+        b += (long long)__atomic_load_n(&w->wbytes_, __ATOMIC_RELAXED) - (long long)__atomic_load_n(&w->vhost_bytes_, __ATOMIC_RELAXED) +
+             (long long)w->gbytes_.load(std::memory_order_relaxed);
+        sl += (long long)w->gbudget_ + (64LL << 20);
+    }
+    if (slack) *slack = sl;
+    return b;
+}
+
 void Worker::vram_tick() {
     if (!vadapt_) return;
     // ownership of the expert-group moves: taken by a thread that drives the workers (tl_serving), or when nobody owns
@@ -3304,9 +3388,18 @@ void Worker::vram_tick() {
     const size_t fr = free_bytes();
     // what other processes took (their growth since the start): only that is given back, and it comes back as soon as
     // they give it up again (review H1: the engine's own graph / workspace growth used to move experts for good)
-    const long long own = (long long)wbytes_ - (long long)vhost_bytes_;
+    // [q4-vram-cw] + the other workers of this process on this card (D3 C workers, stages): their bytes and graphs are own
+    long long peer_slack = 0;
+    const long long own = (long long)wbytes_ - (long long)vhost_bytes_ + card_peer_bytes(&peer_slack);
     // (NVML on demand below the low mark; while groups are host-backed every 2 s for the way back, else every 10 s)
-    const long long og = vwatch_.growth_lazy(fr < low, vhost_bytes_ > 0 ? 2.0 : 10.0, vnow, dev_, fr, own, (long long)gbudget_ + (128LL << 20), "[flash]");
+    const double tl0 = vwatch_.t_last;
+    const long long og = vwatch_.growth_lazy(fr < low, vhost_bytes_ > 0 ? 2.0 : 10.0, vnow, dev_, fr, own,
+                                             (long long)gbudget_ + (128LL << 20) + peer_slack, "[flash]");
+    static const bool vlog = env_int("FLASH_VRAM_LOG", 0) != 0;  // (diagnostic: one line per sample)
+    if (vlog && vwatch_.t_last != tl0)
+        fprintf(stderr, "[flash] GPU%d VRAM check: free %.0f MB, own %.0f MB (other workers on this card %.0f MB), others' growth "
+                "%.0f MB (judged by mode %d), host-backed %.0f MB\n", dev_, fr / 1048576.0, own / 1048576.0,
+                card_peer_bytes(nullptr) / 1048576.0, og / 1048576.0, vwatch_.mode, vhost_bytes_ / 1048576.0);
     const long long host = (long long)vhost_bytes_;
     if (fr < low && og > (128LL << 20)) {  // short of memory, and others caused it: what they took, at most (review N-M3)
         const long long want = std::min<long long>((long long)(target - fr), og + (64LL << 20) - host);
@@ -6489,6 +6582,7 @@ void Worker::trunk(int m, const int* toks) {
         tail_pf(L.full ? L.qkv : L.dn_in8, m);  // [qfn-tailpf] the mixer's first dense weights, from k_hcu's tail
         hc_read(L.hca, m, true);
         tpf_p_ = nullptr; tpf_b_ = 0;  // (consumed by k_hcu, or unused on the other HC paths)
+        if (dfl_) dfl_tap(li, m, 0, m);  // [q35-dflash-build] the block input of a tap layer
         fz_mod_ = true;  // [q35-fzar] next read: L.hcm (a trunk read)
         if (L.full) qsa(L, li, 0, m);
         else gdn(L, li, 0, m);
@@ -7157,6 +7251,7 @@ void Worker::prefill(const int* tokens, int pos, int m, const bf16* ple_rows, in
         for (int gi = 0; gi < 5; gi++) fprintf(stderr, " R%d x%.2f", 2 << gi, h[3 * gi] ? (double)(2 << gi) * h[3 * gi + 1] / h[3 * gi] : 0.0);
         fprintf(stderr, "\n");
     }
+    if (dfl_ && !p_.pp()) dfl_prefill_end(pos, m);  // [q35-dflash-build]
     *out = pfh_out_[0];
     if (draft) *draft = pfh_out_[1];
     pf_ = false;
@@ -7719,6 +7814,7 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
             hc_read(L.hca, mc, true);
             tp3("hc_read");
         }
+        if ((dfl_ || cpt_cap_) && li >= 0) dfl_tap(li, mc, off, n);  // [q35-dflash-build] (x_ = the chunk's rows here; [q35-dfl-ctx] multi-prompt batches too)
         if (L.full) qsa(L, li, 0, mc);
         else gdn(L, li, 0, mc);
         tp3(L.full ? "qsa" : "gdn");
@@ -8170,6 +8266,7 @@ void Worker::trunk_batch(int n, unsigned selmask) {
                 ypend_ = false;
                 if (li == PLE_LAYER) ple(L, 0, mc, nullptr);
                 hc_read(L.hca, mc, true);
+                if (dfl_ || cpt_cap_) dfl_tap(li, mc, off, n);  // [q35-dflash-build]
                 if (L.full) qsa(L, li, 0, mc);
                 else gdn(L, li, 0, mc);
                 CUDA_CHECK(cudaEventRecord(evp_[c], st_));
@@ -8280,6 +8377,7 @@ void Worker::trunk_batch(int n, unsigned selmask) {
             pler_ = plerb + (size_t)off * H;
             if (li == PLE_LAYER) ple(L, 0, mc, nullptr);
             hc_read(L.hca, mc, true);
+            if (dfl_ || cpt_cap_) dfl_tap(li, mc, off, n);  // [q35-dflash-build]
             if (L.full) qsa(L, li, 0, mc);
             else gdn(L, li, 0, mc);
             hc_write(mc);
@@ -8417,6 +8515,7 @@ void Worker::trunk_batch_1r(int n, unsigned selmask) {
             whole();
         }
         hc_read_pf1(L.hca, n, pend);
+        if (dfl_ || cpt_cap_) dfl_tap(li, n, 0, n);  // [q35-dflash-build] (x_ = the whole batch here)
         for (int c = 0; c < nch; c++) {
             chunk(c);
             const int mc = std::min(PFM, n - c * PFM);
@@ -9093,6 +9192,10 @@ void Worker::prefill_batch(const int* tokens, int pos, int n, const bf16* ple_ro
     if (layer_here(PLE_LAYER)) CUDA_CHECK(cudaMemcpyAsync(pler_, ple_src, (size_t)n * H * 2, cudaMemcpyHostToDevice, st_));
     if (cp_peer_) {  // [q4cp] this batch's wait / push numbers and the one-card step count (outside the graph)
         CHECK(cp_set_ && pf1r_ok(n), "flash: context-parallel batch without cp_next / not on the one-rank trunk (n %d)", n);
+        if (cpt_cap_) {  // [q35-dfl-ctx] where this batch's rows land in the TP ranks' D3 tap buffers
+            const int rel = pos - cpt_lo_;
+            CUDA_CHECK(cudaMemcpyAsync(cpt_rel_d_, &rel, 4, cudaMemcpyHostToDevice, st_));
+        }
         CUDA_CHECK(cudaMemcpyAsync(cpdv_, cpdh_, 6 * 4, cudaMemcpyHostToDevice, st_));  // ([5]: the state copy, q35-d3-ckpt)
         CUDA_CHECK(cudaMemcpyAsync(stepc_, cpdh_ + 4, 4, cudaMemcpyHostToDevice, st_));
         cp_set_ = false;
@@ -9144,6 +9247,7 @@ void Worker::prefill_batch(const int* tokens, int pos, int n, const bf16* ple_ro
         for (int gi = 0; gi < 5; gi++) fprintf(stderr, " R%d x%.2f", 2 << gi, h[3 * gi] ? (double)(2 << gi) * h[3 * gi + 1] / h[3 * gi] : 0.0);
         fprintf(stderr, "\n");
     }
+    if (dfl_ && !p_.pp()) dfl_prefill_end(pos, n);  // [q35-dflash-build] the batch's last rows into the drafter's ring
     *out = pfh_out_[0];
     if (draft) *draft = mtpb_ ? pfh_out_[1] : -1;
     const bool done_mtp = mtpb_;
@@ -9400,6 +9504,7 @@ void Worker::prefill_multi(const PfSeg* sg, int nseg, const int* tokens, const b
     (void)fresh;
     const long long key = it->second;
     const int nch = pf_nch_;
+    if (dfl_) dfl_multi_plan(sg, nseg, n);  // [q35-dfl-ctx] which rows of which prompt the tap hook keeps (outside the graph)
     run_cached(pmgraphs_, key, [&] {
         CUDA_CHECK(cudaMemcpyAsync(cposd_, cposh_, (size_t)2 * nch * 4, cudaMemcpyHostToDevice, st_));
         CUDA_CHECK(cudaMemcpyAsync(toks_, pfh_tok_, (size_t)n * 4, cudaMemcpyHostToDevice, st_));
@@ -9428,6 +9533,7 @@ void Worker::prefill_multi(const PfSeg* sg, int nseg, const int* tokens, const b
         out[j] = pfmo_h_[j];
         draft[j] = mtpb_ ? pfmo_h_[PFSEG_MAX + j] : -1;
     }
+    if (dfl_) dfl_multi_end(sg, nseg);  // [q35-dfl-ctx] each prompt's kept rows into its ring
     // back to the bound slot: its parameters (sampling counter), RoPE shift, state in the workspace; nothing pending
     pfm_ = false;
     con_ = con0;
@@ -9545,11 +9651,17 @@ void Worker::spec_body(int k, bool lookup, int kd) {
     trunk(m, vtok_);
     vchain_ = false;
     if (ahead_) CUDA_CHECK(cudaStreamWaitEvent(st_, acke_[1], 0));
+    if (dfl_ref_) dfl_ref_rows(k + 1);  // [q35-dflash-build] debug: fixed-text acceptance
     k_accept<<<1, 32, 0, st_>>>(vtok_, otok_, k, posd_, mposd_, acc_, hist2_, em_);  // otok_: argmax or sampled rows
     KCHK("k_accept");
     if (sampling_) pen_commit(sp_, em_, posd_, st_);  // the emitted tokens end at the new position
     // [qfn-mtp-conf] MTP steps: the chain runs while the running product of the draft head's p(top-1) stays >= tau,
     // up to conf_kmax_ drafts (the count -> em_[MAXM + 1], the next launch's verify rows)
+    if (dfl_mode_ == 1) {  // [q35-dflash-build] drafts from the DFlash2 block (MTP layer: K / V only)
+        dfl_mtpkv(m);
+        dfl_next(k, kd);
+        return;
+    }
     const bool conf = conf_last_ && !lookup && kd < 0;  // (conf_last_: set by spec_launch for this launch)
     conf_head_ = conf;
     mtp_core(m, false, otok_, motok_, acc_);
@@ -9828,6 +9940,9 @@ void Worker::corpus_add(const int* ids, int n) {
 
 void Worker::spec_init(int last_tok, const int* drafts, int k, int pos, int commit, int h1, int h0) {
     CUDA_CHECK(cudaSetDevice(dev_));
+    dfl_kv_ = k;  // [q35-dflash-build] (the drafts' producer is not known here: the first step is no rate sample)
+    dfl_prev_mode_ = -1;
+    dfl_launch_.clear();
     std::vector<int> v = {last_tok};
     v.insert(v.end(), drafts, drafts + k);
     CUDA_CHECK(cudaMemcpy(vtok_, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
@@ -9842,7 +9957,7 @@ void Worker::spec_init(int last_tok, const int* drafts, int k, int pos, int comm
 // graphs, no confidence chain, no lookup, and when the graph choice does not depend on the in-flight step's outcome
 bool Worker::spec_ahead_ok(int k) const {
     static const bool graphs = env_int("FLASH_GRAPH", 1);
-    if (!ahead_ || !graphs || conf_on_ || lk_on_ || sampling_ || evr_n_ >= kEvRing - 1) return false;
+    if (!ahead_ || !graphs || conf_on_ || lk_on_ || sampling_ || evr_n_ >= kEvRing - 1 || dfl_) return false;
     const int lo = spos_ + 1 + 2 * k + 2, hi = spos_ + k + 1 + 2 * k + 2;
     return (lo > IDX_BUDGET + IDX_R - 1) == (hi > IDX_BUDGET + IDX_R - 1);
 }
@@ -9856,6 +9971,7 @@ int Worker::spec_step(int k, int* emitted, bool lookup) {
 // of the step before it (deferred commit), so nothing is pending afterwards; its own rows are never committed.
 void Worker::spec_discard() {
     CUDA_CHECK(cudaSetDevice(dev_));
+    dfl_launch_.clear();  // [q35-dflash-build] (spec_init comes before the next step)
     if (ahead_ && evr_n_ > 0) {  // [q35-ahead] its k_ack_wait needs the ack of the step before it
         *(volatile unsigned*)ackh_ = ++acks_;
         evr_n_ = 0;
@@ -9869,6 +9985,55 @@ void Worker::spec_discard() {
 }
 
 void Worker::spec_launch(int k, bool lookup) {
+    if (dfl_ && !lookup) {  // [q35-dflash-build] verify the drafts in vtok_, draft with the picked mode
+        tp_stamp();
+        dpath_use(0);
+        CUDA_CHECK(cudaSetDevice(dev_));
+        const int mode = dfl_pick();
+        // k caps the verified drafts (reply limit / context end; fewer than the drafts present is always valid)
+        const int kv = std::max(0, std::min(dfl_kv_, k)), kd = mode ? dfl_b_ - 1 : dfl_mtpk_;
+        dfl_tr_step(kv + 1);  // ([q35-dfl-rev M6] the verify rows go to the tap ring in either mode)
+        if (mode == 1) {
+            // [q35-dfl-rev M6] the ring is bound only for a DFlash2 step (an MTP step never reads it: no store copies)
+            if (cur_slot_ != dfl_slot_) dfl_bind(cur_slot_, spos_);  // (the ring held another conversation; [q35-dfl-ctx] this one's back)
+            dfl_catchup();  // rows of MTP-drafted steps into the drafter's ring
+            dfl_dirty();    // (the step's ring pass writes rows inside its graph)
+        }
+        conf_last_ = false;
+        ec_tick(spos_ + kv + kd + 2, 0);
+        sel_on_ = spos_ + kv + kd + 2 > IDX_BUDGET + IDX_R - 1;
+        static const bool graphs = env_int("FLASH_GRAPH", 1);
+        dfl_mode_ = mode;
+        if (!graphs) {
+            spec_body(kv, false, kd);
+        } else {
+            const long long key = (1LL << 40) | ((long long)sampling_ << 20) | ((long long)sel_on_ << 16) | ((long long)mode << 24) |
+                                  ((long long)kv << 8) | kd;
+            cudaGraphExec_t& ge = cgraph_[key];
+            if (!ge && !graph_skip() && !graph_refused(&ge)) {
+                cudaGraph_t g;
+                CUDA_CHECK(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
+                spec_body(kv, false, kd);
+                CUDA_CHECK(cudaStreamEndCapture(st_, &g));
+                inst_graph(&ge, g, "spec-dfl");
+                CUDA_CHECK(cudaGraphDestroy(g));
+            }
+            // [q35-dfl-rev L9] own events when the ahead ring may have left ev0_ / ev1_ pointing into it
+            if (!ev0_ || ahead_) {
+                if (!dfl_ev_[0]) { CUDA_CHECK(cudaEventCreate(&dfl_ev_[0])); CUDA_CHECK(cudaEventCreate(&dfl_ev_[1])); }
+                ev0_ = dfl_ev_[0];
+                ev1_ = dfl_ev_[1];
+            }
+            CUDA_CHECK(cudaEventRecord(ev0_, st_));
+            if (!(ge && launch_graph(ge))) spec_body(kv, false, kd);
+            CUDA_CHECK(cudaEventRecord(ev1_, st_));
+        }
+        dfl_mode_ = -1;
+        dfl_launch_.push_back({mode, dfl_prev_mode_});
+        dfl_prev_mode_ = mode;
+        dfl_kv_ = kd;
+        return;
+    }
     tp_stamp();  // [q4cp-smres] (review M2: graph or eager)
     mtpconf_mark("S", k);
     dpath_use(0);  // (single-sequence decode path; no-op inside a batched step)
@@ -9990,6 +10155,7 @@ int Worker::spec_finish(int* emitted) {
     }
     nf_check("spec step", spos_);
     spos_ += n;
+    if (dfl_ && !dfl_launch_.empty()) dfl_account(n);
     mtpconf_mark("A", n);
     if (ht_on() && p_.rank == 0) ht_fin_ = ht_now();
     return n;
@@ -10433,6 +10599,8 @@ void Worker::selwin_report() {
                 c[5] / ca, c[6] / ca, c[7] / ca, c[8] / ca, c[9] / ca, c[10] / ca, c[14] / ca, c[11] / ca);
     }
 }
+
+#include "flash_dfl.cuh"  // [q35-dflash-build] DFlash2 block drafter (Worker::dfl_*)
 
 }  // namespace flash
 
