@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <thread>
 #include <atomic>
+#include <chrono>
 #include <algorithm>
 #include <functional>
 #include <cstdio>
@@ -52,6 +53,18 @@ inline thread_local bool tl_serving = false;
 // [q4int2-review M8] set on the context-parallel (D3) prefill threads: a GEMM workspace OOM there drops only the C
 // workers' graphs, one on a TP serving thread only the TP ranks' (the two sides launch concurrently under D3)
 inline thread_local bool tl_cp_thread = false;
+// [q4cp-smres] D3: SMs per card kept free of the C workers' prefill kernels while TP ranks decode (FLASH_CP_SMRES;
+// 0 = off: the C workers use every SM). Default 16 (stall test 91K, 2 decoders: others' median gap 23.5 -> 15.8 ms,
+// worst 128 -> 87 ms, TTFT 5.68 -> 6.4-6.55 s; 8: 19.3 ms / 6.03 s, 24: 13.2 ms / 7.58 s)
+#ifdef QE_Q35
+inline int cp_smres() { static const int k = env_int("FLASH_CP_SMRES", 16); return k; }
+#else
+inline int cp_smres() { static const int k = env_int("FLASH_CP_SMRES", 0); return k; }  // (QFN D3 is opt-in and unmeasured: off unless set)
+#endif
+// [q4cp-smres] time (steady clock, ms) of the last decode step / prefill batch a TP rank enqueued (graph or eager): the
+// C workers keep the SMs free while it is recent. Stamped only once a C worker holds a partition (g_cp_part_live).
+inline std::atomic<long long> g_tp_launch_ms{0};
+inline std::atomic<bool> g_cp_part_live{false};
 struct Xchg;  // flash_kernels.cuh: a QSA exchange (receive buffers, flags, counters)
 // block unions of the QSA prefill attention's row groups (flash_pfq.cuh k_qpf_union): U[g], ublk[g][QP_UMAX], um[g][QP_UMAX]
 struct QpUnion {
@@ -185,6 +198,18 @@ long long kv_ram_plan();
 // FLASH_YARN=<factor> (0 / 1: off), else the factor the caller set for a context above the native one (context /
 // 262,144; set_yarn_factor before the Workers are made). Contexts above 262,144 need FLASH_KV=ram.
 constexpr int NATIVE_CTX = 262144;
+// [q35-ctx-1m] positions the model is trained for without scaling: Qwen4-35B-A3B is native to 1,048,576
+// (max_position_embeddings, rope_type default, model card "1,048,576 natively"): contexts up to it need neither YaRN nor
+// FLASH_KV=ram (the 2-card KV pool in VRAM holds them); Flash-Next: 262,144 (above: the YaRN opt-in)
+#ifdef QE_Q35
+constexpr int MODEL_CTX = 1048576;
+#else
+constexpr int MODEL_CTX = NATIVE_CTX;
+#endif
+// [q35-ctx-1m] the D3 C workers' context (FLASH_CP_MAX_CTX, default 262,144, at least 8192, at most the server's): their
+// band in the TP KV arrays holds K / V for that many positions (262,144: 4.1 GB per card; 524,288 needed 7.1 GB, more
+// than the 5.4 GB arrays of 24 GB cards: the load ran out of memory). Longer prompts prefill TP2 (flash_run: refused)
+long long cp_ctx_of(long long ctx);
 void set_yarn_factor(double f);
 // host memory the engine will register after load (the archive + pinned-prefix budget, issue #3): its GPU mappings
 // cost FLASH_PIN_VRAM_MB_PER_GB (2.0, measured: 4 KB GPU pages, THP or not) per GB on every card, charged to the
@@ -437,7 +462,18 @@ public:
     // other card right after its mixer (P2P stores on a side stream). Exact: every batch sees the one-card state.
     void cp_link(Worker* peer);                 // both directions: flags, tables, peer access
     void cp_begin(long long ctx_end);           // per prompt: flags 0, KV rows up to ctx_end owned (no expert slots)
-    void cp_next(int want, int mine, int pos, int n, unsigned step);  // the next prefill_batch: wait for seq want (0: none), push as mine (0: none)
+    void cp_next(int want, int mine, int pos, int n, unsigned step, bool snap = false);  // the next prefill_batch: wait for seq want (0: none), push as mine (0: none)
+    // [q35-d3-ckpt] checkpoints inside a context-parallel prefill: cp_snap_init (after cp_link) gives the worker a device
+    // copy of its committed recurrent state (DeltaNet state + conv history, PLE history, indexer key tails); a batch
+    // whose cp_next asked for it (snap) copies each layer's state there right after the layer's mixer, before its push
+    // (the peer's next push overwrites the live state). cp_ck_out: that copy -> host dst in the layout of TP rank t's
+    // state_pieces_of(.., false) (its heads' slices), on a side stream; cp_ck_sync waits for those copies
+    bool cp_snap_init();
+    void cp_snap_free();
+    bool cp_snap_on() const { return snap_ != nullptr; }
+    size_t cp_snap_bytes() const { return snap_ ? snap_n_ : 0; }
+    size_t cp_ck_out(const Worker* t, char* dst, size_t cap);
+    void cp_ck_sync();
     bool cp_on() const { return cp_peer_ != nullptr; }
     // [q4cp-tp] dynamic band: map this C worker's K / V scratch for n positions from the highest free band chunks of the
     // TP rank tp (its rows in use, tp_ctx_abs positions, must stay below them), then stage_take; false: prefill TP-wise.
@@ -481,11 +517,28 @@ public:
     // below it (lend_fits); a pipelined prefill takes it (stage_take: resident copies again and scratch zeroed when the
     // TP rank wrote into the band since the last take), else the prompt prefills TP-wise.
     static void set_pp_lend(int dev, size_t bytes);
+    // [q4-hogfix] while on (this thread): a load-time out-of-memory in dalloc throws std::bad_alloc instead of the clean
+    // exit, so the D3 C workers' load can fall back to plain TP2 (pp_hybrid_init)
+    static void set_load_oom_throw(bool on);
     static size_t stage_arena_bytes(int l0, int l1, bool last, bool mtp, int ctx, int ng, int brows = 4096);
     void set_arena(const Worker* tp);
     bool lend_fits(long long ctx_abs) const;           // TP rank: the KV rows of positions < ctx_abs (and all regions) below the band
     static int s_tp_st_prio;  // [q4cp-prio] stream priority of the TP ranks' main stream (D3 with FLASH_CP_PRIO=1: highest)
     static void set_tp_stream_prio(int p) { s_tp_st_prio = p; }
+    // [q4cp-smres] D3: SMs kept free of the C workers' kernels: a C worker made while this is > 0 gets a green context of
+    // the card's other SMs (set around the C workers' construction; FLASH_CP_SMRES). cp_part(true) moves its main
+    // stream there (event hand-off; its batches then run without graphs: a graph binds to the context it was captured
+    // in), cp_part(false) back to its own primary-context stream
+    static int s_cp_res;
+    static void set_cp_reserve(int k) { s_cp_res = k; }
+    void cp_part_init();
+    void cp_part(bool on);
+    bool cp_part_on() const { return part_on_; }
+    void tp_stamp() const {  // [q4cp-smres] a TP rank enqueues a step / batch
+        if (p_.ngpu > 1 && g_cp_part_live.load(std::memory_order_relaxed))
+            g_tp_launch_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
+                                 std::memory_order_relaxed);
+    }
     bool stage_take(Worker* tp, long long tp_ctx_abs);  // stage: false = the band is in use (prefill TP-wise)
     size_t lend_bytes() const { return lend_pool_.size() * al_gran_; }
     // positions (all regions together, absolute) that fit below the band (no band: unlimited)
@@ -974,6 +1027,15 @@ private:
     bool cp_set_ = false;          // cp_next called for the coming batch
     void cp_wait(int li);
     void cp_push(int li);
+    // [q35-d3-ckpt] the state copy (cp_snap_init): device buffer, its CpEnt table (kind 0 entries), entry ranges per layer
+    // (LAYERS: the MTP layer), per-layer offsets of S / conv history / PLE history / key tail in it (-1: none)
+    char* snap_ = nullptr;
+    void* snaptab_ = nullptr;
+    size_t snap_n_ = 0, snaptab_n_ = 0;
+    std::vector<int> snapoff_;
+    std::vector<long long> so_s_, so_c_, so_p_, so_i_;
+    cudaStream_t ckst_ = nullptr;
+    void cp_snap(int li);
     // multimodal RoPE (MmPos, flash_kernels.cuh): {bound slot, its shift}, shift per slot, chunk table (+ host copies)
     int *mmcur_ = nullptr, *mmdel_ = nullptr, *mmtab_ = nullptr;
     int mmtab_rows_ = 0, mmtab_slot_ = -1;
@@ -1678,6 +1740,8 @@ private:
     int lk_mmin_ = 6, lk_llo_ = 8, lk_hi_ = 24, lk_lmax_ = 16, lk_kfull_ = -1;
     cudaStream_t lkst_ = nullptr;
     bool hcs_ = true;
+    bool idx_seg_gm_ = false;  // [q35-ctx-1m] the segment merge reads from global memory (S beyond the smem opt-in)
+    int idx_seg_smem() const;  // k_idx_local_seg1's dynamic shared memory (flash.cu)
     unsigned* icand_ = nullptr;  // [q35-idxseg] decode indexer segment candidates [MAXM][idx_seg_s_][IDX_TOPB]
     int isel_cap_ = 0;  // [q35-rev-m3] blocks of k_idx_select_seg resident at once on this card
     int lbc_ = 0;  // indexer local blocks of one context (score / select row stride; [q35-rev-m1])
@@ -1875,6 +1939,10 @@ private:
     long long vres_n_ = 0;
     int vres_x_ = 0;
     void* gctx_ = nullptr;  // CUgreenCtx: green context (TP ranks sharing a card), streams made in it
+    void* gpart_ = nullptr;  // [q4cp-smres] CUgreenCtx of the D3 C worker's partition (null: none)
+    cudaStream_t st_main_ = nullptr, st_part_ = nullptr, cpst_main_ = nullptr, cpst_part_ = nullptr;
+    cudaEvent_t part_ev_ = nullptr;
+    bool part_on_ = false;
     int gsms_ = 0;
     int wdid_ = 0;  // watchdog / breadcrumb identity (TP rank, or the pipeline worker index)
     void mkstream(cudaStream_t* s, unsigned flags, int prio);

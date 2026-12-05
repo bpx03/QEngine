@@ -1,8 +1,8 @@
-# Qwen4-35B-A3B (preview)
+# Qwen4-35B-A3B
 
 Qwen4-35B-A3B is a mixture-of-experts model: 35B parameters, about 3B active per token (256 experts, 8 per token),
 40 layers, hidden size 2048, Gated DeltaNet layers plus sparse-attention (QSA) layers, one MTP head and a vision tower.
-QEngine runs it on one 24 GB card, or on two cards with or without GPU P2P. It is a preview in 1.7: the model came out on December 4, 2026, and it was checked with the gates listed on this page, not with the full release suites of the other models.
+QEngine runs it on one 24 GB card, or on two cards with or without GPU P2P.
 
 ## How it runs
 
@@ -11,7 +11,7 @@ QEngine runs it on one 24 GB card, or on two cards with or without GPU P2P. It i
   **D3** (below) and then handed over to TP2 decode.
 - **Replicas (`--replicas 2`, opt-in):** one full copy per card, conversations spread across them. Better for many
   parallel conversations (agent swarms); TP2 is faster for one main conversation.
-- **Max context:** 262,144 tokens by default (the model's positions go to 1M; beyond 262K is untested).
+- **Max context:** 262,144 tokens by default; up to 1M with `--max-ctx 1M` (see below).
 
 ## Checkpoints
 
@@ -44,11 +44,35 @@ The costs:
   about 900K tokens per card, still far above the 262K context.
 - **Other conversations during a long prefill:** the prefill competes with their decode. Decode streams run at high
   CUDA priority (`FLASH_CP_PRIO`, on by default): during a ~91K-token prefill their median gap per token is
-  about 30 ms (76 ms without the priorities) and the worst 105 ms (TP2 alone: 232 ms); the long prompt's first token
-  comes about 7 % later for it.
+  about 23-30 ms (76 ms without the priorities) and the worst about 105-130 ms (TP2 alone: 232 ms). The
+  prefill also keeps 16 SMs per card free while others decode (`FLASH_CP_SMRES`): their median gap drops to about
+  16 ms and the worst to about 90-105 ms, and the long prompt's prefill takes about 13 % longer, only while they decode.
+
+Prefix reuse works with D3 too: D3 saves checkpoints at message starts, the end of the system prompt and along the
+prompt, so a second question about the same long document starts from the cache (105K-token document: 0.68 s instead
+of 5.7 s; as the system prompt: 0.06 s). `FLASH_CP_CKPT=0` turns the D3 checkpoints off.
+
+When other processes hold GPU memory at start, the server checks whether D3's prefill workers still fit after the TP2
+load; if not, it starts in plain TP2 and says so in the log (`FLASH_CP_FIT=0` skips the check).
 
 Turn it off: `FLASH_PP_CP=0` (TP2 prefill for every prompt) or `FLASH_PAR=tp`. Threshold: `FLASH_CP_MIN_TOKENS`
-(default 7168). Stream priorities off: `FLASH_CP_PRIO=0`.
+(default 7168). Stream priorities off: `FLASH_CP_PRIO=0`. Reserved SMs: `FLASH_CP_SMRES=0` off, a higher value gives the others faster decode and the long prompt a slower prefill.
+
+## Context up to 1M tokens
+
+Qwen4-35B-A3B is trained for 1,048,576 positions, so `--max-ctx 1M` needs no RoPE scaling and keeps the KV cache in
+GPU memory (FP8, 6.4 GB per card for one 1M conversation on 2 cards). On 2 cards the engine picks the mode from the
+context: up to 786,432 it keeps D3 (prompts of up to 262,144 tokens prefill on both cards at once, longer ones with
+TP2); above that it runs plain TP2, because D3's prefill workers take about 4.5 GB per card of the KV pool (1.63M ->
+0.89M tokens on 24 GB cards). One card serves what its memory fits (about 512K with 16 slots; the start-up line says
+so). Above 262,144 the RoPE angles are computed in double precision (`FLASH_ROPE_ACC=0` turns that off).
+
+Measured on 2 × RTX 3090 (GPU P2P), checkpoint A, a needle in public source-code text:
+
+| context | prompt | needle found | prompt time | decode at that depth |
+|---|---:|---|---:|---:|
+| `--max-ctx 512K` | 504,708 tokens | yes | 45 s | 308 tok/s |
+| `--max-ctx 1M` | 1,040,380 tokens | yes | 123 s | 236 tok/s |
 
 ## Images
 
@@ -85,5 +109,4 @@ seed 1234, December 4, 2026. Two-card prefill: D3 (the default) for A; B's two-c
 
 ## Limits
 
-- Context above 262K is untested.
 - The MTP head ships as in the original model (a fine-tuned head is not part of this release).

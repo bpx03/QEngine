@@ -22,6 +22,7 @@ empty value as set, and a malformed `QE_GEN_TURNS_TOKENS` stops the start. In Do
   - [Disk mode for the n-gram table](#disk-mode-for-the-n-gram-table)
   - [Image input](#image-input)
   - [Context up to 1M tokens (YaRN, opt-in)](#context-up-to-1m-tokens-yarn-opt-in)
+  - [Qwen4-35B-A3B](#qwen4-35b-a3b)
   - [Qwen3.8-27B](#qwen38-27b)
   - [DeepSeek-V4.1-Flash](#deepseek-v41-flash)
   - [GLM-5.3-Flash](#glm-53-flash)
@@ -146,6 +147,11 @@ keep-alive and the log file are under [Failure handling](#failure-handling-and-h
 | `FLASH_QD_KV1_DEC` | `1` | With `FLASH_QD_KV1`: batched decode / verify launches of more than 16 rows use the same layout (same results, faster at depth); `0` = prompt rows only, `2` = every decode launch. | `0` only to rule the feature out while debugging. |
 | `FLASH_TAILPF` | `1` | Single-stream decode: the kernel before a dense projection prefetches the start of its weights into L2 (same results, faster steps). Off by itself when two ranks share a card. | `0` only to rule the feature out while debugging. |
 | `FLASH_TAILPF_MB` | `3` | With `FLASH_TAILPF`: MB of each weight matrix prefetched from its start; `0` = the whole matrix. | Only for kernel measurements. |
+| `FLASH_DNCONVF` | `1` | Single-stream decode: the DeltaNet causal convolution runs inside the in-projection kernel (one launch less per DeltaNet layer). Results are bit-identical. | `0`: two kernels. |
+| `FLASH_XLL` | `1` | Decode steps of up to 8 rows: the attention exchanges between the cards carry their sequence number inside each 16-byte data word, so the receiver reads the data without a separate flag round. Needs peer access (P2P); without it the flag protocol is used. Results are bit-identical. | `0`: flag protocol. |
+| `FLASH_XLLQ3` | `1` | With `FLASH_XLL` on 3 or 4 cards (an even split of the 24 query heads): the query exchange uses the tagged words too, and the query / partial-result sends are done by the kernels that produce them. Results are bit-identical. | `0`: on 3 or 4 cards the query exchange keeps the flag protocol and the sends run as separate kernels. |
+| `FLASH_DNF` | `1` | Prefill: the DeltaNet front end (convolution, q / k norms, decay) is computed inside the chunk preparation instead of separate passes. Results are bit-identical. | `0`: separate kernels. |
+| `FLASH_RQ_MB` | `1` | Prefill: the INT8 row GEMMs (DeltaNet and attention projections) use a pipelined block (per-stage barriers instead of block-wide ones). Results are bit-identical. | `0`: the previous block. |
 | `FLASH_MOE_DN_FX` | follows `FLASH_ATTN_CHUNK` | Decode expert sums in exact fixed point, part of what `FLASH_ATTN_CHUNK=1` does. | Rarely on its own. |
 | `FLASH_GRAPH_PRIO` | `0` | Opt-in: CUDA graph replays keep their stream priorities. `1`: prefill batches of at least `FLASH_GRAPH_PRIO_MIN` rows (`4096`); `2`: every graph. Off by default: long prefills get faster, but in the server the decode after them stayed about 20 % slower. | Only when you serve long prompts one at a time and decode speed does not matter. |
 | `FLASH_LOAD_THREADS` | `8` | Threads that gather the expert rows from the model files at load. | Rarely; a slow or fast disk may prefer another count. |
@@ -453,6 +459,26 @@ the block mode, which uses the same index map without the paper's training for b
   uses the full attention.
 
 <a id="qwen38-27b-1"></a>
+
+### Qwen4-35B-A3B
+
+The Flash-Next engine compiled with Qwen4's dimensions, so the Flash-Next settings above apply too, except where a
+row below or the [model page](models/qwen4-35b-a3b.md) says otherwise.
+
+| setting | default | meaning |
+|---|---|---|
+| `FLASH_PAR` | `pp_prefill` on 2 cards | `tp` = plain TP2 for every prompt (no D3) |
+| `FLASH_PP_CP` | 1 on 2 cards with GPU P2P | D3: prompts with many uncached tokens are prefilled by both cards at once, then decoded with TP2; 0 = off. Without peer access the server starts in plain TP2 |
+| `FLASH_CP_MIN_TOKENS` | 7168 | uncached tokens from which a prompt takes D3 |
+| `FLASH_CP_PRIO` | 1 | decode streams get high CUDA priority while D3 prefills; 0 = off |
+| `FLASH_CP_SMRES` | 16 | SMs per card kept free of the D3 prefill while other conversations decode (only then); higher = faster decode for the others, slower long prompt; 0 = off |
+| `FLASH_CP_FIT` | 1 | at start, D3 is used only if its two prefill workers fit in the memory left after the TP2 load (other processes on the cards can take it); otherwise the server starts in plain TP2 and logs why. 0 = skip the check (a worker that still does not fit falls back to TP2) |
+| `FLASH_CP_MAX_CTX` | 262144 | longest prompt D3 prefills on both cards; longer prompts prefill TP2 |
+| `FLASH_CP_AUTO_CTX` | 786432 | a `--max-ctx` above this runs plain TP2 instead of D3 on 2 cards (D3 costs ~4.5 GB per card of KV pool); `FLASH_PAR=pp_prefill` forces D3 |
+| `FLASH_IDX_SEG_GM` | 1 | long contexts (above ~360K positions per card): the indexer's merge reads from L2 instead of one block per row (+11 % decode at 1M); 0 = off |
+| `FLASH_ROPE_ACC` | 1 | above a 262,144 context: RoPE frequencies and sin / cos in double precision; 0 = off |
+| `--vision 1` | 0 | image input; the vision weights stay in host RAM until an image comes |
+| `--replicas N\|auto` | 0 | one model copy per card instead of TP2 |
 
 ### Qwen3.8-27B
 

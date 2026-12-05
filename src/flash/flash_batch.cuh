@@ -536,7 +536,8 @@ void Worker::qsa_b(Layer& L, int li, int m, const int* rp, const int* rb, const 
     // [q35-idxseg] batched rows (one rank, no KV streaming): the segmented top-512 and selection, per-row positions rp
     const int iseg = (icand_ && iscnt_ && p_.ngpu == 1 && !kvs_ && m <= MAXM) ? std::max(1, (lbmax + IDX_SEG - 1) / IDX_SEG) : 0;
     const bool seg = iseg > 0 && iseg <= idx_seg_s_;
-    if (seg) k_idx_local_seg1<<<dim3(iseg, m), 512, (size_t)std::max(iseg * IDX_TOPB, IDX_SMALL) * 4, st_>>>(iscore_, posd_, p_, lbmax, iseg, icand_, ictr_, iloc_, rp);
+    if (seg) k_idx_local_seg1<<<dim3(iseg, m), 512, idx_seg_gm_ ? idx_seg_smem() : (size_t)std::max(iseg * IDX_TOPB, IDX_SMALL) * 4, st_>>>(
+                 iscore_, posd_, p_, lbmax, iseg, icand_, ictr_, iloc_, rp, idx_seg_gm_);
     else if (idx_gk_) k_idx_local<true><<<m, ilt, 0, st_>>>(iscore_, posd_, p_, lbmax, iloc_, rp);
     else k_idx_local<<<m, ilt, (size_t)lbmax * 4, st_>>>(iscore_, posd_, p_, lbmax, iloc_, rp);
     if (p_.ngpu > 1) k_idx_send<<<p_.ngpu - 1, 256, 0, st_>>>(iloc_, m, xi, p_);
@@ -732,6 +733,7 @@ void Worker::set_bhist(int slot, const int* ids, int n) {
 
 static double bgap_now() { return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 void Worker::batch_launch(const int* slots, const int* bases, const int* lims, int nseg, int k, const int* rows) {
+    tp_stamp();  // [q4cp-smres] (review M2: graph or eager)
     bgap_tl0_ = bgap_now();
     dpath_use(1);  // the batched steps' decode path (calibration), kept by the inner forwards
     struct InBatch { bool& f; explicit InBatch(bool& x) : f(x) { f = true; } ~InBatch() { f = false; } } in_batch(in_batch_);

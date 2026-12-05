@@ -6,6 +6,8 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <system_error>
+#include <future>
 #include <mutex>
 #include <thread>
 #include <cmath>
@@ -1879,12 +1881,30 @@ struct CpThread {
 };
 }  // namespace
 
-CpOut cp_prefill(Worker* A, Worker* Bw, const int* toks, int ntoks, int t0, int t1, bool mtp, bool last_end,
-                 const std::function<void(int, int, bf16*)>& ngram, long long ctx_end) {
-    CpOut out;
-    const int np = t1 - t0;
+// the batch cuts of [t0, t1) (b0: t0, ..., t1): the rows between two stops cut as before (no stops: one range, the same
+// cuts as without them); a stop that would leave a range of <= PFM rows is not taken
+static bool cp_cuts_range(Worker* A, int B, int t0, int t1, bool mtp, std::vector<int>& b0, bool soft);
+std::vector<int> cp_cuts(Worker* A, Worker* Bw, int t0, int t1, bool mtp, long long ctx_end, const std::vector<int>& stops, bool* ok) {
     const int B = std::min(A->pf_batch(ctx_end), Bw->pf_batch(ctx_end));  // (review M2: the smaller card's limit)
+    std::vector<int> st;
+    int prev = t0;
+    for (int c : stops)
+        if (c - prev > PFM && t1 - c > PFM) { st.push_back(c); prev = c; }
+    st.push_back(t1);
     std::vector<int> b0;
+    int a = t0;
+    for (int c : st) {
+        std::vector<int> r;
+        if (!cp_cuts_range(A, B, a, c, mtp, r, ok != nullptr)) { *ok = false; return {}; }
+        b0.insert(b0.end(), r.begin(), r.end() - 1);
+        a = c;
+    }
+    b0.push_back(t1);
+    return b0;
+}
+// soft: a cut the batch rules refuse returns false instead of the CHECK (review N6)
+static bool cp_cuts_range(Worker* A, int B, int t0, int t1, bool mtp, std::vector<int>& b0, bool soft) {
+    const int np = t1 - t0;
     // FLASH_CP_EVEN=1: an even number of equal batches (multiples of 64 rows), so both cards get the same rows
     static const bool even = env_int("FLASH_CP_EVEN", 1) != 0;
     int nb0 = 0;
@@ -1896,6 +1916,7 @@ CpOut cp_prefill(Worker* A, Worker* Bw, const int* toks, int ntoks, int t0, int 
         const int nbe = nb1 + nb1 % 2, sz = (np + nbe - 1) / nbe;
         const int szr = (sz + 63) / 64 * 64;
         for (int i = 0; i < np; i += szr) b0.push_back(t0 + i);
+        if (soft && !(szr <= B && szr > PFM)) return false;
         CHECK(szr <= B && szr > PFM, "flash: context-parallel batch of %d rows (limit %d)", szr, B);
     } else
         for (int i = 0, m = 0; i < np; i += m) { m = A->pf_batch_rows(np - i, B); b0.push_back(t0 + i); }
@@ -1908,15 +1929,44 @@ CpOut cp_prefill(Worker* A, Worker* Bw, const int* toks, int ntoks, int t0, int 
         if (tot <= B) b0.erase(b0.begin() + k);
         else b0[k] = b0[k - 1] + tot / 2 / 64 * 64;
     }
-    const int nb = (int)b0.size() - 1;
     // (review M5: a batch of <= PFM rows runs no MTP block inside the batch: its MTP K / V would be missing)
-    if (mtp) for (int j = 0; j < nb; j++) CHECK(b0[j + 1] - b0[j] > PFM, "flash: context-parallel batch of %d rows (MTP needs > %d)", b0[j + 1] - b0[j], PFM);
+    const int nb = (int)b0.size() - 1;
+    for (int j = 0; j < nb; j++) {
+        const int m = b0[j + 1] - b0[j];
+        if (soft && ((mtp && m <= PFM) || m > B || m <= 0)) return false;
+        if (mtp) CHECK(m > PFM, "flash: context-parallel batch of %d rows (MTP needs > %d)", m, PFM);
+    }
+    return true;
+}
+
+CpOut cp_prefill(Worker* A, Worker* Bw, const int* toks, int ntoks, int t0, int t1, bool mtp, bool last_end,
+                 const std::function<void(int, int, bf16*)>& ngram, long long ctx_end, const CpCk* ck) {
+    CpOut out;
+    const std::vector<int> b0 = ck && !ck->cuts.empty() ? ck->cuts : cp_cuts(A, Bw, t0, t1, mtp, ctx_end, {});
+    CHECK(b0.size() >= 2 && b0.front() == t0 && b0.back() == t1, "flash: context-parallel cuts do not cover [%d, %d)", t0, t1);
+    const int nb = (int)b0.size() - 1;
+    CHECK(!ck || ck->snap.empty() || (int)ck->snap.size() == nb, "flash: context-parallel checkpoints: %zu flags for %d batches", ck->snap.size(), nb);
     A->cp_begin(ctx_end);
     Bw->cp_begin(ctx_end);
     const unsigned s0 = A->cp_step();
     const auto tstart = std::chrono::steady_clock::now();
     out.done_ms.assign(nb, 0.0);
+    std::atomic<int> nparts{0};  // [q4cp-smres] batches run in the green partition
     auto run = [&](Worker* w, int par) {
+        struct PartBack { Worker* w; ~PartBack() { w->cp_part(false); } } part_back{w};  // [q4cp-smres] (review L4: main stream again on any exit)
+        // FLASH_CP_SMRES_LOG=1 (debug): the card's free memory before / after this worker's batches (partition module cost)
+        static const bool slog = env_int("FLASH_CP_SMRES_LOG", 0) != 0;
+        size_t fr0 = 0, fr1 = 0, tot = 0;
+        if (slog) { CUDA_CHECK(cudaSetDevice(w->device())); CUDA_CHECK(cudaDeviceSynchronize()); CUDA_CHECK(cudaMemGetInfo(&fr0, &tot)); }
+        struct FreeLog { Worker* w; size_t& a; size_t& b; size_t& t; ~FreeLog() {
+            if (!slog) return;
+            cudaSetDevice(w->device()); cudaDeviceSynchronize(); cudaMemGetInfo(&b, &t);
+            fprintf(stderr, "[flash] D3 GPU%d: free %.1f -> %.1f MB over the prompt (partition %s)\n", w->device(), a / 1048576.0, b / 1048576.0, w->cp_part_on() ? "on" : "off"); } };
+        FreeLog free_log{w, fr0, fr1, tot};
+        // [q35-d3-ckpt] a checkpoint's copies into host memory on a helper thread (a copy into pageable memory blocks the
+        // caller: ~10 ms per checkpoint on this thread's batches, 90K +0.7 %); the next checkpoint batch and the end wait
+        std::future<void> ck_pend;
+        struct CkSync { Worker* w; std::future<void>& f; ~CkSync() { if (f.valid()) f.wait(); w->cp_ck_sync(); } } ck_sync{w, ck_pend};
         for (int j = 0; j < nb; j++) {
             if ((nb - 1 - j) % 2 != par) continue;
             const int i = b0[j], m = b0[j + 1] - i;
@@ -1926,9 +1976,30 @@ CpOut cp_prefill(Worker* A, Worker* Bw, const int* toks, int ntoks, int t0, int 
             if (mtp) for (int k = 0; k < m; k++) mt.push_back(i + k + 1 < ntoks ? toks[i + k + 1] : -1);
             const bool last = j == nb - 1;
             // (the first batch waits for nothing: the state before t0 is already on both workers)
-            w->cp_next(j, last ? 0 : j + 1, i, m, s0 + (unsigned)j);
+            // [q4cp-smres] while TP ranks step (a graph launch within FLASH_CP_SMRES_MS, default 100 ms), this batch runs
+            // in the worker's green partition, the reserved SMs left to the decode kernels (FLASH_CP_SMRES_FORCE=1:
+            // always, a test of the partition path)
+            if (cp_smres() > 0) {
+                static const bool force = env_int("FLASH_CP_SMRES_FORCE", 0) != 0;
+                static const long long win = env_ll("FLASH_CP_SMRES_MS", 100);
+                const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                const bool part = force || now - g_tp_launch_ms.load(std::memory_order_relaxed) < win;
+                w->cp_part(part);
+                if (w->cp_part_on()) nparts++;  // (review L7: only batches that really moved)
+            }
+            const bool snap = ck && !ck->snap.empty() && ck->snap[j];  // [q35-d3-ckpt] the state at b0[j + 1] saved
+            if (snap && ck_pend.valid()) ck_pend.wait();  // (the state copy is free again)
+            w->cp_next(j, last ? 0 : j + 1, i, m, s0 + (unsigned)j, snap);
             int oo = 0, dd = -2;
             w->prefill_batch(toks + i, i, m, rows.data(), &oo, mtp ? mt.data() : nullptr, last && last_end, &dd, false);
+            if (snap) {  // (prefill_batch synchronized: the copy is complete)
+                try {
+                    ck_pend = std::async(std::launch::async, [ck, j, w] { ck->out(j, w); w->cp_ck_sync(); });
+                } catch (const std::system_error&) {  // (review L5: no thread: the copies on this thread, ~10 ms)
+                    ck->out(j, w);
+                    w->cp_ck_sync();
+                }
+            }
             out.done_ms[j] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tstart).count();
             if (last) { out.next = oo; out.draft = dd; }
         }
@@ -1944,6 +2015,7 @@ CpOut cp_prefill(Worker* A, Worker* Bw, const int* toks, int ntoks, int t0, int 
     CHECK(A->cp_clipped() == 0 && Bw->cp_clipped() == 0, "flash: context-parallel push past a buffer end (layout bug)");
     out.batches = nb;
     out.cuts = b0;
+    out.part_batches = nparts.load();
     return out;
 }
 

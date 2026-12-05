@@ -1,3 +1,4 @@
+#include <optional>
 #include <condition_variable>
 #include <mutex>
 #include "../env.h"
@@ -349,7 +350,7 @@ int main(int argc, char** argv) {
         }
     }
     // a context above the native 262,144: YaRN with factor context / 262,144 (FLASH_YARN overrides)
-    if (ctx > NATIVE_CTX) set_yarn_factor((double)ctx / NATIVE_CTX);
+    if (ctx > MODEL_CTX) set_yarn_factor((double)ctx / MODEL_CTX);  // ([q35-ctx-1m] Qwen4: native to 1M)
     if (pps.par != flash_pp::Par::TP) {
         if (env_int("FLASH_CARD_CAL", 1)) printf("cards: %s\n", pp_calibrate(devs).c_str());  // (heterogeneous split)
         {
@@ -399,9 +400,15 @@ int main(int argc, char** argv) {
     // [q4cp-tp] FLASH_CP_LEND=1 (default): the C worker's K / V, batch rows, staging ring (and resident copies with
     // FLASH_PP_LEND_RES=1) live in a band of the TP rank's KV arrays ([q4pp-lend]); only its permanent part is held
     const bool cp_lend = cpmode == 2 && env_int("FLASH_CP_LEND", 1) != 0;
+    const int cpc = (int)cp_ctx_of(ctx);  // [q35-ctx-1m] review L1: the C workers' context (FLASH_CP_MAX_CTX)
+    if (cpmode == 2 && (long long)prompt.size() + gen + 8 > cpc) {
+        fprintf(stderr, "flash_run: FLASH_CP=2: prompt + reply %lld > the C workers' context %d (FLASH_CP_MAX_CTX)\n",
+                (long long)prompt.size() + gen + 8, cpc);
+        return 1;
+    }
     if (cpmode == 2) {
         if (cp_lend)
-            for (int r = 0; r < 2; r++) Worker::set_pp_lend(devs[r], Worker::stage_arena_bytes(0, LAYERS, true, use_mtp, ctx, ng, env_int("FLASH_CP_BAND_ROWS", 4096)));
+            for (int r = 0; r < 2; r++) Worker::set_pp_lend(devs[r], Worker::stage_arena_bytes(0, LAYERS, true, use_mtp, cpc, ng, env_int("FLASH_CP_BAND_ROWS", 4096)));
         const double hb = env_double("FLASH_CP_HOLD_GB", cp_lend ? 4.5 : 9.0) * 1e9;
         for (int r = 0; r < 2; r++) {
             void* h = nullptr;
@@ -444,11 +451,14 @@ int main(int argc, char** argv) {
         Plan pl = make_plan(1, std::vector<double>(1, 1.0))[0];
         pl.max_seqs = 1;  // (a C worker never holds a conversation: one slot of state)
         Worker* C[2] = {nullptr, nullptr};
+        struct CpResGuard { CpResGuard() { Worker::set_cp_reserve(cp_smres()); } ~CpResGuard() { Worker::set_cp_reserve(0); } };
+        std::optional<CpResGuard> cp_res_guard;  // [q4cp-smres] (review L5: reset on any exit)
+        cp_res_guard.emplace();
         for (int r = 0; r < 2; r++) {
             CUDA_CHECK(cudaSetDevice(devs[r]));
             Comm c1 = comm_create(1, ARU_MAX * H, H);
             c1.dev[0] = devs[r];
-            C[r] = new Worker(pl, devs[r], c1, ctx);
+            C[r] = new Worker(pl, devs[r], c1, cpc);
             C[r]->set_expert_prior(prior);
             C[r]->set_draft_vocab(draft_ids);
             C[r]->set_views(vw, r);
@@ -457,6 +467,7 @@ int main(int argc, char** argv) {
             C[r]->alloc_state();
             printf("  C worker GPU%d: allocated %.2f GB, free %.2f GiB\n", devs[r], C[r]->weight_gb(), C[r]->free_bytes() / 1073741824.0);
         }
+        cp_res_guard.reset();
         C[0]->cp_link(C[1]);
         C[1]->cp_link(C[0]);
         for (int r = 0; r < 2; r++) C[r]->cp_band_init(W[r]);

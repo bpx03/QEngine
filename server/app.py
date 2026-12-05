@@ -4897,7 +4897,8 @@ def parse_args(argv=None):
             raise argparse.ArgumentTypeError("a token count (262144, 512K, 1M)")
         return int(float(m.group(1)) * {"": 1, "k": 1024, "m": 1024 * 1024}[m.group(2).lower()])
     ap.add_argument("--max-ctx", type=ctx_arg, default=262144,
-                    help="context per conversation (default 262144; Inkling-2-Mini: the model's 1,048,576); above 262144 (up to 1M) turns on YaRN RoPE "
+                    help="context per conversation (default 262144; Inkling-2-Mini: the model's 1,048,576); Qwen4-35B-A3B: native up to 1M "
+                         "(no YaRN; 2 cards: above 786432 plain TP2 instead of D3); the Qwen3.8 models: above 262144 (up to 1M) turns on YaRN RoPE "
                          "scaling, factor context / 262144 (27B: QE_YARN, Flash-Next: FLASH_YARN, and needs FLASH_KV=ram). "
                          "Never above the KV pool: a smaller pool lowers it and the server starts anyway (start-up line "
                          "'context: requested ..., KV pool ..., served ...')")

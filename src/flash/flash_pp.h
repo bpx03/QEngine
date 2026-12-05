@@ -93,7 +93,7 @@ class PpEngine {
     // ngram(t0, m, out) writes the n-gram rows of positions [t0, t0 + m) (PLE input; called once per batch, on the
     // first stage's thread). mtp: the last stage also fills the MTP KV and returns the first draft.
     struct PfOut {
-        int next = -1, draft = -1, batches = 0;
+        int next = -1, draft = -1, batches = 0, part = -1;  // part (-1: not a D3 run): D3 batches in the C workers' green partition ([q4cp-smres])
         double wall_ms = 0, fill_ms = 0;   // fill: until the last stage started its first batch (the pipeline bubble)
     };
     PfOut prefill(const int* prompt, int np, int b, const std::function<void(int, int, bf16*)>& ngram, bool mtp);
@@ -369,7 +369,12 @@ int pp_microbatch(const std::vector<Worker*>& S, const std::vector<int>& b, long
 // is on both workers), batches alternate between the workers, the last one on A (whose state is complete afterwards);
 // mtp: MTP K / V (+ the draft of the prompt's last row when last_end); ngram(t0, m, out): the PLE rows. even: an even
 // number of equal batches. Returns the last row's next token / draft (-1 when not last_end) and the batch count.
-struct CpOut { int next = -1, draft = -1, batches = 0; std::vector<double> done_ms; std::vector<int> cuts; };
+struct CpOut { int next = -1, draft = -1, batches = 0; int part_batches = 0; std::vector<double> done_ms; std::vector<int> cuts; };
+// [q35-d3-ckpt] checkpoints inside the prefill: cuts (empty: cp_cuts without stops), snap[j]: batch j saves the state at
+// cuts[j + 1] (Worker::cp_next snap); out(j, w) runs on w's thread right after w ran batch j (cp_ck_out into a blob)
+struct CpCk { std::vector<int> cuts; std::vector<char> snap; std::function<void(int, Worker*)> out; };
+// ok: non-null = a range the batch rules refuse returns {} with *ok = false (else a CHECK)
+std::vector<int> cp_cuts(Worker* A, Worker* B, int t0, int t1, bool mtp, long long ctx_end, const std::vector<int>& stops, bool* ok = nullptr);
 CpOut cp_prefill(Worker* A, Worker* B, const int* toks, int ntoks, int t0, int t1, bool mtp, bool last_end,
-                 const std::function<void(int, int, bf16*)>& ngram, long long ctx_end);
+                 const std::function<void(int, int, bf16*)>& ngram, long long ctx_end, const CpCk* ck = nullptr);
 }  // namespace flash

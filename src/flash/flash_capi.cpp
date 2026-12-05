@@ -12,6 +12,7 @@
 #include "ngram_ahead.h"
 #include "../pool_order.h"
 #include "../kernels/watchdog.cuh"
+#include <optional>
 #include <dirent.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -440,6 +441,9 @@ struct PpHy {
     // [q4cp-tp] FLASH_PP_CP=1 (with FLASH_PAR=pp_prefill, 2 cards): the "stages" are two full-layer C workers (views of
     // their TP rank's expert half), the prompt prefills context-parallel (cp_prefill), the hand-over is cp_handover
     bool cp = false;
+    long long cp_ctx = 0;     // [q35-ctx-1m] the C workers' context: longer prompts prefill TP-wise
+    CpCk ck;                  // [q35-d3-ckpt] the running prompt's cuts / checkpoint batches (read by the driver)
+    std::shared_ptr<State> ck_check;  // FLASH_CP_CK_CHECK=1 (test): the C workers' state at t1, compared with the TP slot's
 };
 
 struct FE {
@@ -528,6 +532,11 @@ struct FE {
         delete pph->xf;
         pph->xf = nullptr;
         pph->st = 0;
+        if (pph->cp) {  // [q35-d3-ckpt] review M2: the abandoned prompt's checkpoint plan and blobs go (the driver is joined)
+            pph->ck = CpCk{};
+            pph->ck_check.reset();
+            if (Pf* q = pf_of(pph->slot)) { q->ckst.clear(); q->ckpos.clear(); q->ckk.clear(); }
+        }
         pph->slot = -1;
         if (pph->cp) for (size_t r = 0; r < pph->S.size() && r < W.size(); r++) pph->S[r]->cp_release(W[r]);
         Worker::pp_hold_end();
@@ -560,6 +569,7 @@ struct FE {
     // sequence slots; cs = the slot the single-sequence path (prefill, speculative steps) is bound to
     std::vector<Slot> sl;
     int cs = 0, np = 0, period = 1536, reserve = 1024;
+    long long cp_ctx = 0;  // [q35-ctx-1m] review L5: the D3 C workers' context, fixed when their band is sized
     int np_cap = 0;  // [q4pp-lend] while the stages hold the TP ranks' bands: the pool ends below them (periods)
     // grammar tier host buffers per slot (pinned; the caller keeps views of them): outside Slot, which evictions and
     // qe_reset replace (a new buffer then would not be the one the caller fills)
@@ -779,6 +789,7 @@ struct FE {
         std::shared_ptr<PpEngine::SrvJob> job;
         std::vector<std::shared_ptr<State>> ckst;
         std::vector<int> ckpos;
+        std::vector<int> ckk;     // [q35-d3-ckpt] their kinds (D3: periodic ones moved to a batch end stay periodic)
         bool pp_nf = false;       // its last row had non-finite values (the pipeline's guard of the prompt)
     };
     // prompts in flight (FLASH_MAX_PREFILLS, default 2): each on its own slot, prefilled chunk by chunk in any order
@@ -2817,7 +2828,8 @@ static double pp_probe_gbs(int dst, int src) {
     return gbs;
 }
 
-static void pp_hybrid_init(FE* e, const std::string& model, const std::vector<int>& bounds, const std::vector<std::vector<int>>& cold,
+// false: the D3 C workers ran out of device memory while loading ([q4-hogfix]); the caller serves plain TP2
+static bool pp_hybrid_init(FE* e, const std::string& model, const std::vector<int>& bounds, const std::vector<std::vector<int>>& cold,
                            const std::vector<float>& prior, const std::vector<int>& draft_ids) {
     (void)model;
     PpHy* h = new PpHy;
@@ -2827,32 +2839,65 @@ static void pp_hybrid_init(FE* e, const std::string& model, const std::vector<in
         std::vector<const Worker*> vw(e->W.begin(), e->W.end());
         Plan pl = make_plan(1, std::vector<double>(1, 1.0))[0];
         pl.max_seqs = 1;
-        for (int r = 0; r < 2; r++) {
-            CUDA_CHECK(cudaSetDevice(e->devs[r]));
-            Comm c1 = comm_create(1, ARU_MAX * H, H);
-            c1.dev[0] = e->devs[r];
-            Worker* c = new Worker(pl, e->devs[r], c1, e->ctx);
-            c->set_cold(cold);
-            c->set_expert_prior(prior);
-            c->set_draft_vocab(draft_ids);
-            c->set_views(vw, r);
-            c->set_arena(e->W[r]);
-            c->load(e->st, e->ht, &e->mst);
-            c->alloc_state();
-            c->set_ngram(e->ngd);
-            c->use_slot(0, 0);
-            c->reset();
-            h->S.push_back(c);
+        struct CpResGuard { CpResGuard() { Worker::set_cp_reserve(cp_smres()); } ~CpResGuard() { Worker::set_cp_reserve(0); } };
+        std::optional<CpResGuard> cp_res_guard;  // [q4cp-smres] (review L5: reset on any exit)
+        cp_res_guard.emplace();
+        // [q4-hogfix] a load-time out-of-memory in a C worker (VRAM taken by other processes after the fit check) throws
+        // here instead of ending the process: the TP ranks are loaded, so the engine serves plain TP2. The partial C
+        // workers' device memory stays allocated (no teardown path for a half-loaded worker; the fit check in qe_create
+        // makes this the rare case)
+        struct OomThrow { OomThrow() { Worker::set_load_oom_throw(true); } ~OomThrow() { Worker::set_load_oom_throw(false); } };
+        try {
+            OomThrow ot;
+            for (int r = 0; r < 2; r++) {
+                CUDA_CHECK(cudaSetDevice(e->devs[r]));
+                Comm c1 = comm_create(1, ARU_MAX * H, H);
+                c1.dev[0] = e->devs[r];
+                Worker* c = new Worker(pl, e->devs[r], c1, (int)e->cp_ctx);
+                h->S.push_back(c);
+                c->set_cold(cold);
+                c->set_expert_prior(prior);
+                c->set_draft_vocab(draft_ids);
+                c->set_views(vw, r);
+                c->set_arena(e->W[r]);
+                c->load(e->st, e->ht, &e->mst);
+                c->alloc_state();
+                c->set_ngram(e->ngd);
+                c->use_slot(0, 0);
+                c->reset();
+            }
+        } catch (const std::bad_alloc&) {
+            (void)cudaGetLastError();
+            fprintf(stderr, "[qflash] CP hybrid: the context-parallel workers ran out of device memory while loading (GPU%d): D3 off, "
+                    "every prompt prefills in plain TP2 (their partial allocations stay held)\n", h->S.empty() ? e->devs[0] : h->S.back()->device());
+            delete h;  // (the partial workers are not freed: see above)
+            return false;
         }
+        cp_res_guard.reset();
         h->S[0]->cp_link(h->S[1]);
         h->S[1]->cp_link(h->S[0]);
         for (int r = 0; r < 2; r++) h->S[r]->cp_band_init(e->W[r]);
+        // [q35-d3-ckpt] checkpoints inside a D3 prefill: each C worker keeps a device copy of its recurrent state
+        // (taken at the batch ends that are checkpoints). FLASH_CP_CKPT=0: none (such prompts keep only the prompt end)
+        if (env_int("FLASH_CP_CKPT", 1)) {
+            bool ok = true;
+            for (int r = 0; r < 2; r++) ok = h->S[r]->cp_snap_init() && ok;
+            if (!ok) for (int r = 0; r < 2; r++) h->S[r]->cp_snap_free();
+            fprintf(stderr, "[qflash] CP hybrid: D3 checkpoints %s (FLASH_CP_CKPT; state copy %.0f MB per card, in the C worker's memory)\n",
+                    ok ? "on" : "off: no room for the state copy", h->S[0]->cp_snap_bytes() / 1048576.0);
+        }
         static const long long thr = std::max<long long>(env_ll("FLASH_CP_MIN_TOKENS", 7168), 2 * PFM + 1);  // (review M5; 7168: crossover between the 6K tie and the 8K win, coordinator 12-04)
         h->thr = thr;
+        h->cp_ctx = e->cp_ctx;
         fprintf(stderr, "[qflash] CP hybrid: context-parallel prefill on GPU%d + GPU%d (C workers %.2f / %.2f GB), prompts with >= %lld "
                 "uncached tokens (FLASH_CP_MIN_TOKENS)\n", e->devs[0], e->devs[1], h->S[0]->weight_gb(), h->S[1]->weight_gb(), h->thr);
+        if (h->cp_ctx <= h->thr)
+            fprintf(stderr, "[qflash] CP hybrid: FLASH_CP_MAX_CTX %lld <= FLASH_CP_MIN_TOKENS %lld: no prompt takes D3\n", h->cp_ctx, h->thr);
+        if (h->cp_ctx < e->ctx)
+            fprintf(stderr, "[qflash] CP hybrid: prompts of up to %lld tokens (FLASH_CP_MAX_CTX); longer ones prefill TP2 (context %d)\n",
+                    h->cp_ctx, e->ctx);
         e->pph = h;
-        return;
+        return true;
     }
     // the stages hold one sequence (slot 0); FLASH_MAX_SEQS sizes the TP ranks' slots
     std::vector<const Worker*> views(e->W.begin(), e->W.end());
@@ -2899,6 +2944,7 @@ static void pp_hybrid_init(FE* e, const std::string& model, const std::vector<in
     for (size_t s2 = 0; s2 < h->S.size(); s2++)
         fprintf(stderr, "[qflash] PP stage %zu GPU%d: %.2f GB, %.2f GiB free\n", s2, e->devs[s2], h->S[s2]->weight_gb(), h->S[s2]->free_bytes() / 1073741824.0);
     e->pph = h;
+    return true;
 }
 
 static void take_ck(FE* e, const FE::Pf& pf, int pos);
@@ -2910,14 +2956,174 @@ static int ck_kind(const FE* e, const FE::Pf& pf, int pos) {
     if (std::find(pf.marks.begin(), pf.marks.end(), pos) != pf.marks.end()) return 8;
     return pos == pf.n - 1 ? 2 : e->ckpt_every > 0 && pos % e->ckpt_every == 0 ? 3 : 5;  // (#41: FLASH_CKPT=0)
 }
+// [q35-d3-ckpt] the checkpoints of a D3 prefill of [t0, t1): `inner` = the planned positions inside (qe_start_begin: every
+// ckpt_every, the system end, the divergence point, the last message starts). The system end, the divergence point and
+// the message starts cut the batches there (cp_cuts; one that would leave <= PFM rows on a side is not a cut); the
+// periodic ones move back to the batch end at or before them (as mode B's snap, ppb_submit), and only the last ckpt_keep
+// of them (add_ck keeps no more: the older periodic states go first). The state at a checkpoint batch end is copied by
+// the C worker that ran the batch (cp_snap) into a host blob in the TP ranks' layout (cp_ck_out), so a later prompt
+// restores it as any TP checkpoint, whichever path then prefills its rest. FLASH_CP_CK_CHECK=1 (test): the last batch
+// too, compared byte for byte with the TP slot's state after the hand-over (cp_ck_finish)
+static void cp_ck_plan(FE* e, FE::Pf& pf, const std::vector<int>& inner, int t0, int t1) {
+    PpHy& h = *e->pph;
+    h.ck = CpCk{};
+    h.ck_check.reset();
+    pf.ckst.clear();
+    pf.ckpos.clear();
+    pf.ckk.clear();
+    static const bool chk = env_int("FLASH_CP_CK_CHECK", 0) != 0;
+    Conv* conv = e->sl[pf.slot].conv;
+    if (!h.S[0]->cp_snap_on() || !h.S[1]->cp_snap_on() || !e->budget || !conv || (inner.empty() && !chk)) return;
+    // (review M1 / M3) priority of a kind: the system end, then a message start, then the divergence point, periodic last
+    auto pr = [](int k) { return k == 1 ? 0 : k == 8 ? 1 : k == 5 ? 2 : 3; };
+    std::vector<int> stops;
+    {  // the cuts by priority: a stop keeps > PFM rows to the range ends and to every stop taken before it
+        std::vector<std::pair<int, int>> cand;  // (priority, position)
+        for (int c : inner) if (ck_kind(e, pf, c) != 3) cand.push_back({pr(ck_kind(e, pf, c)), c});
+        std::sort(cand.begin(), cand.end());
+        for (auto& [q, c] : cand) {
+            bool ok = c - t0 > PFM && t1 - c > PFM;
+            for (int a : stops) ok = ok && std::abs(c - a) > PFM;
+            if (ok) stops.push_back(c);
+        }
+        std::sort(stops.begin(), stops.end());
+    }
+    bool cuts_ok = true;
+    std::vector<int> cuts = cp_cuts(h.S[0], h.S[1], t0, t1, h.mtp, (long long)pf.n + 8, stops, &cuts_ok);
+    if (!cuts_ok) {  // (review N6) a range the batch rules cannot cut: no stops (the cuts as without checkpoints), moved states only
+        stops.clear();
+        cuts = cp_cuts(h.S[0], h.S[1], t0, t1, h.mtp, (long long)pf.n + 8, stops);
+    }
+    struct Want { int pos, kind; bool moved; };
+    std::vector<Want> want;
+    int moved_ex = 0;  // system ends / message starts / divergence points not cut exactly (review L3: logged)
+    for (int c : inner) {
+        const int k = ck_kind(e, pf, c);
+        if (std::find(cuts.begin(), cuts.end(), c) != cuts.end()) { want.push_back({c, k, false}); continue; }
+        moved_ex += k != 3;
+        int best = -1;
+        for (int x : cuts) if (x <= c && x > t0 && x < t1) best = x;
+        // moved: a system end is no longer one (5, not pinned); a message start stays in its own quota (8)
+        if (best >= e->ckpt_min) want.push_back({best, k == 1 ? 5 : k, true});
+    }
+    // one state per position: an exact one before a moved one, then by priority; at most ckpt_keep periodic ones (the last)
+    std::sort(want.begin(), want.end(), [&](const Want& a, const Want& b) {
+        return a.pos != b.pos ? a.pos < b.pos : a.moved != b.moved ? !a.moved : pr(a.kind) < pr(b.kind);
+    });
+    {
+        std::vector<Want> w2;
+        for (auto& x : want)
+            if (w2.empty() || w2.back().pos != x.pos) w2.push_back(x);
+        int np3 = 0;
+        for (auto& x : w2) np3 += x.kind == 3;
+        want.clear();
+        for (auto& x : w2) {
+            if (x.kind == 3 && np3-- > e->ckpt_keep) continue;
+            want.push_back(x);
+        }
+    }
+    if (moved_ex) {
+        static int said = 0;
+        if (said++ < 16)
+            fprintf(stderr, "[qflash] CP: slot %d: %d system-end / message-start / divergence checkpoints moved to a batch end "
+                    "(within %d rows of another or of the range end)\n", pf.slot, moved_ex, PFM);
+    }
+    std::vector<size_t> sizes(e->ng);
+    e->job = [&](int r) {
+        std::vector<Worker::Piece> ps;
+        e->W[r]->state_sizes_of(pf.slot, false, ps);
+        sizes[r] = FE::bytes_of(ps);
+    };
+    e->run("cp_ck_sizes");
+    const int nb = (int)cuts.size() - 1;
+    std::vector<int> idx(nb, -1);
+    for (auto& x : want) {
+        const int j = (int)(std::find(cuts.begin(), cuts.end(), x.pos) - cuts.begin()) - 1;  // the batch that ends there
+        if (j < 0 || j >= nb - 1) continue;
+        if (auto st = e->new_blob<State>(sizes, conv)) {
+            idx[j] = (int)pf.ckst.size();
+            pf.ckst.push_back(st);
+            pf.ckpos.push_back(x.pos);
+            pf.ckk.push_back(x.kind);
+        }
+    }
+    // (review N5) the test blob goes last in `blobs` below, at index pf.ckst.size()
+    if (chk)
+        if (auto st = e->new_blob<State>(sizes, nullptr)) { idx[nb - 1] = (int)pf.ckst.size(); h.ck_check = st; }
+    h.ck.cuts = cuts;
+    h.ck.snap.assign(nb, 0);
+    for (int j = 0; j < nb; j++) h.ck.snap[j] = idx[j] >= 0;
+    std::vector<std::shared_ptr<State>> blobs = pf.ckst;
+    if (h.ck_check) blobs.push_back(h.ck_check);
+    std::vector<Worker*> W = e->W;
+    h.ck.out = [blobs, idx, W](int j, Worker* w) {
+        State& st = *blobs[idx[j]];
+        for (size_t r = 0; r < W.size(); r++) {
+            const size_t o = w->cp_ck_out(W[r], st.p[r], st.n[r]);
+            CHECK(o == st.n[r], "flash: D3 checkpoint of rank %zu: %zu of %zu bytes (layout)", r, o, st.n[r]);
+        }
+    };
+}
+// after the hand-over (the slot's hist covers [0, t1)): the D3 checkpoints into the conversation (as ppb_finish)
+static void cp_ck_finish(FE* e, FE::Pf& pf) {
+    PpHy& h = *e->pph;
+    {  // ([ckpt-tail] review L1 / this branch's review L4: the oldest message starts go for the new ones, once these exist)
+        int m = 0;
+        for (int k : pf.ckk) m += k == 8;
+        if (m && e->sl[pf.slot].conv) kve::drop_oldest_kind(*e->sl[pf.slot].conv, 8, e->ckpt_tail - m);
+    }
+    for (size_t k = 0; k < pf.ckpos.size(); k++) {
+        auto& st = pf.ckst[k];
+        st->pos = pf.ckpos[k];
+        st->pend = false;
+        st->prev_m = 0;
+        st->kind = pf.ckk[k];
+        e->add_ck(e->sl[pf.slot].conv, st);
+        if (st->kind == 1) e->pin_prefix(pf.slot, st->pos, st);
+    }
+    if (h.ck_check) {
+        auto tp = e->save_state(pf.slot, false, 2, FE::ROOM_NONE);
+        size_t diff = 0, tot = 0;
+        if (tp)
+            for (int r = 0; r < e->ng; r++) {
+                CHECK(tp->n[r] == h.ck_check->n[r], "flash: FLASH_CP_CK_CHECK sizes");
+                for (size_t b = 0; b < tp->n[r]; b++) diff += tp->p[r][b] != h.ck_check->p[r][b];
+                tot += tp->n[r];
+            }
+        fprintf(stderr, "[qflash] D3 checkpoint check at %d: %s (%zu of %zu bytes differ)\n", h.t1, !tp ? "no room" : diff ? "MISMATCH" : "equal", diff, tot);
+        h.ck_check.reset();
+    }
+    if (e->log && !pf.ckpos.empty()) {
+        fprintf(stderr, "[qflash] CP: slot %d checkpoints at", pf.slot);
+        for (size_t k = 0; k < pf.ckpos.size(); k++) fprintf(stderr, " %d (kind %d)", pf.ckpos[k], pf.ckk[k]);
+        fprintf(stderr, "\n");
+    }
+    pf.ckst.clear();
+    pf.ckpos.clear();
+    pf.ckk.clear();
+    h.ck = CpCk{};
+}
 // the driver: the prompt's rows [t0, t1) through the stages; each stage's KV rows leave for the TP slot batch by batch
 static void pp_start(FE* e, FE::Pf& pf) {
     PpHy& h = *e->pph;
     Worker::pp_hold_begin();  // (no expert-group chunk moves while the stages run: they read the TP ranks' groups)
-    const int n = pf.n, i = pf.i, t1 = n - 1;
+    const int n = pf.n, i = pf.i;
+    int t1 = n - 1;
     h.mtp = e->k > 0;
+    // [q35-d3-ckpt] D3: a system end / message start / divergence point within PFM rows of the prompt end cannot be a
+    // batch cut (a batch keeps > PFM rows); the context-parallel range ends there instead and the TP path, which runs
+    // the rest, saves it exactly as on TP (an agent's long system prompt + a short question: the system end)
+    // (review L1 / L2: only where the D3 checkpoints are saved, and never leaving D3 fewer than FLASH_CP_MIN_TOKENS rows)
+    if (h.cp && h.S[0]->cp_snap_on() && e->budget && e->sl[pf.slot].conv)
+        for (int c : pf.cks)
+            if (c > i + 2 * PFM && c - i >= h.thr && c < t1 && t1 - c <= PFM && ck_kind(e, pf, c) != 3) { t1 = c; break; }
     // checkpoints inside the pipelined range are not taken (the TP slot has no state there); the prompt end - 1 is
-    while (!pf.cks.empty() && pf.cks.front() < t1) pf.cks.erase(pf.cks.begin());
+    // ([q35-d3-ckpt] D3: the C workers save them, see cp_ck_plan)
+    std::vector<int> inner;
+    while (!pf.cks.empty() && pf.cks.front() < t1) {
+        if (pf.cks.front() > i) inner.push_back(pf.cks.front());
+        pf.cks.erase(pf.cks.begin());
+    }
     if (h.cp) {  // [q4cp-tp] the reused prefix [0, i) from the TP slot into both C workers, then the driver
         const int base = e->sl[pf.slot].base;
         for (Worker* w : h.S) { w->use_slot(0, 0); w->reset(); w->kv_claim(n); }
@@ -2926,6 +3132,7 @@ static void pp_start(FE* e, FE::Pf& pf) {
         for (Worker* t : e->W) t->sync();  // (review M3: the slot's workspace copies landed before the gather reads them)
         if (i > 0) for (Worker* w : h.S) w->cp_gather(e->W, i, base);
         h.toks = pf.ids;
+        cp_ck_plan(e, pf, inner, i, t1);
         h.slot = pf.slot;
         h.t0 = i;
         h.t1 = t1;
@@ -2936,15 +3143,18 @@ static void pp_start(FE* e, FE::Pf& pf) {
         if (h.drv.joinable()) h.drv.join();
         h.drv = std::thread([e, &h] {
             const CpOut co = cp_prefill(h.S[0], h.S[1], h.toks.data(), (int)h.toks.size(), h.t0, h.t1, h.mtp, false,
-                                        [e, &h](int t0, int m, bf16* o) { ngram_rows(e->ht, h.toks, t0, m, o); }, (long long)h.toks.size() + 8);
+                                        [e, &h](int t0, int m, bf16* o) { ngram_rows(e->ht, h.toks, t0, m, o); }, (long long)h.toks.size() + 8,
+                                        h.ck.cuts.empty() ? nullptr : &h.ck);
             h.res.batches = co.batches;
+            h.res.part = co.part_batches;
             {
                 std::lock_guard<std::mutex> lk(h.mu);
                 h.st = 2;
             }
             h.cv.notify_all();
         });
-        if (e->log) fprintf(stderr, "[qflash] CP: slot %d prompt rows [%d, %d) context-parallel (%d reused)\n", pf.slot, i, t1, i);
+        if (e->log) fprintf(stderr, "[qflash] CP: slot %d prompt rows [%d, %d) context-parallel (%d reused), %zu batches, %zu checkpoints\n",
+                            pf.slot, i, t1, i, h.ck.cuts.empty() ? (size_t)0 : h.ck.cuts.size() - 1, pf.ckpos.size());
         return;
     }
     h.pp->all([&](int, Worker* w) { w->use_slot(0, 0); w->reset(); w->kv_claim(n); });
@@ -3009,12 +3219,15 @@ static void pp_finish(FE* e, FE::Pf& pf) {
     auto& hist = e->sl[pf.slot].hist;
     for (int j = h.t0; j < h.t1; j++) hist.push_back(pf.ids[j]);
     pf.i = h.t1;
+    if (h.cp) cp_ck_finish(e, pf);  // [q35-d3-ckpt] the C workers' checkpoints into the conversation
     const double ms = FE::now_ms() - h.t_start;
     h.n_pp++;
     h.tok_pp += h.t1 - h.t0;
     h.ms_pp += ms;
     fprintf(stderr, "[qflash] PP: slot %d %d prompt tokens in the pipeline: %.0f ms (%.0f tok/s; %d batches of <= %d rows, fill %.0f ms), "
-            "%.0f MB handed over\n", pf.slot, h.t1 - h.t0, ms, (h.t1 - h.t0) / std::max(ms, 1.0) * 1e3, h.res.batches, h.mb, h.res.fill_ms, mv / 1e6);
+            "%.0f MB handed over%s\n", pf.slot, h.t1 - h.t0, ms, (h.t1 - h.t0) / std::max(ms, 1.0) * 1e3, h.res.batches, h.mb, h.res.fill_ms, mv / 1e6,
+            h.cp && cp_smres() > 0 && h.res.part >= 0 ? (" (" + std::to_string(h.res.part) + " C batch-halves with SMs kept for decode)").c_str() : "");
+    h.res.part = -1;  // [q4cp-smres] (review L7: printed only for the D3 run that set it)
     h.st = 0;
     Worker::pp_hold_end();
     h.slot = -1;
@@ -3041,6 +3254,7 @@ static int pp_step(FE* e, FE::Pf& pf) {
     if (h.st != 0 || h.thr < 0) return -1;
     const int n = pf.n, i = pf.i;
     if (n - 1 - i < h.thr || n - 1 - i < PFM) return -1;
+    if (h.cp && n > h.cp_ctx) return -1;  // [q35-ctx-1m] beyond the C workers' context: TP
     const Slot& q = e->sl[pf.slot];
     if (!pf.dev.empty() || pf.img_n || q.con || (q.conv && q.conv->steer >= 0) || e->W[0]->rope_shift(pf.slot)) return -1;
     if (e->W[0]->slot_prev_m(pf.slot) != 0) return -1;  // pending rows of a step: the TP path commits them first
@@ -3377,6 +3591,24 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         // and anything D3 cannot take run TP2. Off: FLASH_PAR=tp (plain TP2); FLASH_PP_CP=0 (mode A pipeline instead of D3)
         if (par == flash_pp::Par::AUTO && !kv_ram_mode() && split(devices && *devices ? devices : "0,1,2", ',').size() == 2 && !g_cp_peer)
             fprintf(stderr, "[qflash] Qwen4 on 2 cards without peer access (or QE_P2P=0): plain TP2 (D3 needs P2P)\n");
+        // [q35-ctx-1m] long contexts on 2 cards: plain TP2 when the context (after the clamp to the model's positions;
+        // review L4: the memory fit comes later) is above FLASH_CP_AUTO_CTX (786,432; D3's C workers take ~4.5 GB per card of
+        // the KV pool: 24 GB cards 1.63M -> 0.89M tokens, which cannot hold one 1M conversation), or above 262,144 with
+        // FLASH_PP_CP=0 (review M2: mode A's stages hold K / V of the whole context; above 262K that overflows the band).
+        // FLASH_PAR=pp_prefill forces the pipeline anyway
+        const bool ndev2 = split(devices && *devices ? devices : "0,1,2", ',').size() == 2;
+        const long long cp_auto = env_ll("FLASH_CP_AUTO_CTX", 786432), ctx_c = std::min<long long>(max_t, MODEL_CTX);
+        const bool mode_a = env_int("FLASH_PP_CP", 1) == 0;
+        if (par == flash_pp::Par::AUTO && !kv_ram_mode() && ndev2 && g_cp_peer && (ctx_c > cp_auto || (mode_a && ctx_c > NATIVE_CTX))) {
+            par = flash_pp::Par::TP;
+            par_note = "Qwen4 2-card default above a " + std::to_string(mode_a ? (long long)NATIVE_CTX : cp_auto) + "-token context: plain TP2";
+            if (mode_a)
+                fprintf(stderr, "[qflash] Qwen4 on 2 cards, context %lld > 262144 with FLASH_PP_CP=0: plain TP2 (the pipeline stages "
+                        "would hold K / V of the whole context; FLASH_PAR=pp_prefill forces them)\n", ctx_c);
+            else
+                fprintf(stderr, "[qflash] Qwen4 on 2 cards, context %lld > %lld (FLASH_CP_AUTO_CTX): plain TP2 (D3 would cost the KV pool "
+                        "~4.5 GB per card; FLASH_PAR=pp_prefill forces D3)\n", ctx_c, cp_auto);
+        }
         if (par == flash_pp::Par::AUTO && !kv_ram_mode() && split(devices && *devices ? devices : "0,1,2", ',').size() == 2 && g_cp_peer) {
             par = flash_pp::Par::PP_PREFILL;
             par_note = "Qwen4 2-card default: D3 (FLASH_PAR=tp: plain TP2)";
@@ -3506,9 +3738,16 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             fprintf(stderr, "[qflash] warning: CUDA module loading is LAZY and the engine's kernels could not be listed "
                     "(no symbol table): they load at their first launch; set CUDA_MODULE_LOADING=EAGER to avoid it\n");
     }
-    // above the native 262,144 only as the YaRN opt-in with the KV pool in host RAM (FLASH_KV=ram): up to
+    // Flash-Next: above the native 262,144 only as the YaRN opt-in with the KV pool in host RAM (FLASH_KV=ram): up to
     // 262,144 x the YaRN factor (FLASH_YARN, else context / 262,144), at most 4M
-    if (max_t > NATIVE_CTX) {
+    if (MODEL_CTX > NATIVE_CTX && env_set("FLASH_YARN") && yarn_factor() > 0)  // [q35-ctx-1m] review L2
+        fprintf(stderr, "qflash: FLASH_YARN=%g: YaRN on top of the native 1,048,576 positions (original context 1,048,576); "
+                "Qwen4 needs none up to 1M\n", yarn_factor());
+    if (MODEL_CTX > NATIVE_CTX && max_t > MODEL_CTX) {  // [q35-ctx-1m] Qwen4: native up to 1M, KV in VRAM; no YaRN above it
+        fprintf(stderr, "qflash: context %d > %d (the model's positions): context %d used\n", max_t, MODEL_CTX, MODEL_CTX);
+        max_t = MODEL_CTX;
+    }
+    if (max_t > MODEL_CTX) {  // (Flash-Next only: the Qwen4 build is clamped just above)
         if (!kv_ram_mode()) {
             fprintf(stderr, "qflash: context %d > 262144 (YaRN) needs FLASH_KV=ram: context 262144 used\n", max_t);
             max_t = NATIVE_CTX;
@@ -4062,7 +4301,8 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     }
     if (cp_mode) {  // the C workers: their band (K / V, batch rows, ring) in the TP KV arrays, their own part held
         for (int r = 0; r < e->ng; r++) {
-            Worker::set_pp_lend(e->devs[r], Worker::stage_arena_bytes(0, LAYERS, true, true, e->ctx, e->ng, env_int("FLASH_CP_BAND_ROWS", 4096)));
+            if (r == 0) e->cp_ctx = cp_ctx_of(e->ctx);
+            Worker::set_pp_lend(e->devs[r], Worker::stage_arena_bytes(0, LAYERS, true, true, (int)e->cp_ctx, e->ng, env_int("FLASH_CP_BAND_ROWS", 4096)));
             const double want = env_double("FLASH_CP_HOLD_GB", 4.5) * 1e9;
             void* h = nullptr;
             CUDA_CHECK(cudaSetDevice(e->devs[r]));
@@ -4387,11 +4627,35 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             if (pp_holds[r]) { CUDA_CHECK(cudaSetDevice(e->devs[r])); CUDA_CHECK(cudaFree(pp_holds[r])); }
             else if (nohold < 0) nohold = e->devs[r];
         }
-        if (nohold < 0) {
-            pp_hybrid_init(e, model, pp_bounds_v, cold, prior, draft_ids);
-        } else {  // the stage would not fit next to the TP rank (its load would abort): degrade to tp, never abort
-            fprintf(stderr, "[qflash] PP hybrid: no room for the prefill stage on GPU%d (its memory could not be kept free while "
-                    "the TP rank loaded): the pipeline is off, every prompt prefills in tp\n", nohold);
+        // [q4-hogfix] D3 is part of the fit: after the TP load each card must have the C worker's hold free, plus its band
+        // when the TP rank's KV pool could not lend it (a pool shrunk to the context by VRAM other processes hold: the C
+        // worker then allocates its K / V and batch rows itself and its load ran out of memory, 1.7.1 gate). Else plain
+        // TP2, like a hold that failed. FLASH_CP_FIT=0: no check (the load's own fallback still applies)
+        int nofit = -1;
+        if (nohold < 0 && cp_mode && env_int("FLASH_CP_FIT", 1)) {
+            for (int r = 0; r < e->ng && nofit < 0; r++) {
+                size_t fr = 0, tot = 0;
+                CUDA_CHECK(cudaSetDevice(e->devs[r]));
+                if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { (void)cudaGetLastError(); continue; }
+                const bool band = e->W[r]->lend_line_frac() < 1.0;
+                const double need = env_double("FLASH_CP_HOLD_GB", 4.5) * 1e9 +
+                    (band ? 0.0 : (double)Worker::stage_arena_bytes(0, LAYERS, true, true, (int)e->cp_ctx, e->ng, env_int("FLASH_CP_BAND_ROWS", 4096)));
+                if ((double)fr < need) {
+                    nofit = e->devs[r];
+                    fprintf(stderr, "[qflash] CP hybrid: GPU%d has %.2f GB free after the TP rank's load, the context-parallel worker needs "
+                            "%.2f GB (%s): D3 off, every prompt prefills in plain TP2 (FLASH_CP_FIT=0 tries anyway)\n", nofit, fr / 1e9,
+                            need / 1e9, band ? "its band is in the KV pool" : "the KV pool is too small to lend its band");
+                } else {
+                    fprintf(stderr, "[qflash] CP hybrid: GPU%d fit: %.2f GB free after the TP rank's load, %.2f GB needed (band %s)\n",
+                            e->devs[r], fr / 1e9, need / 1e9, band ? "in the KV pool" : "own");
+                }
+            }
+        }
+        if (nohold >= 0 || nofit >= 0 || !pp_hybrid_init(e, model, pp_bounds_v, cold, prior, draft_ids)) {
+            // the stage would not fit next to the TP rank (its load would abort): degrade to tp, never abort
+            if (nohold >= 0)
+                fprintf(stderr, "[qflash] PP hybrid: no room for the prefill stage on GPU%d (its memory could not be kept free while "
+                        "the TP rank loaded): the pipeline is off, every prompt prefills in tp\n", nohold);
             const std::string k = "\"mode\": \"pp_prefill\"";
             if (const size_t at = e->par_json.find(k); at != std::string::npos)
                 e->par_json.replace(at, k.size(), "\"mode\": \"tp\", \"pp_prefill\": \"off: no room for the stages\"");
@@ -5169,7 +5433,8 @@ int qe_prefill_multi_caps(void* p, const int* slots, int nslots, int budget, int
     if (e->pph)  // a prompt the pipeline has or would take: one by one (qe_prefill_more_slot picks)
         for (int i = 0; i < nslots; i++)
             if (FE::Pf* pf = e->pf_of(slots[i]))
-                if ((e->pph->st && e->pph->slot == pf->slot) || (e->pph->thr >= 0 && pf->n - 1 - pf->i >= e->pph->thr)) return 0;
+                if ((e->pph->st && e->pph->slot == pf->slot) || (e->pph->thr >= 0 && pf->n - 1 - pf->i >= e->pph->thr &&
+                                                                     (!e->pph->cp || pf->n <= e->pph->cp_ctx))) return 0;
     Worker& w0 = *e->W[0];
     const int B = budget > w0.pf_batch_base() - PFM ? w0.pf_batch() : w0.pf_batch_base();
     const int T = std::min(budget, B - PFM);  // nominal rows; a prompt that ends within B may take its tail too

@@ -18,8 +18,8 @@ structured output, scheduling and caching.
 
 | model | cards | weights | single-stream decode, narrative / code (tok/s) | prefill, 10K / 90K-token prompt (tok/s) | quality against a reference |
 |---|---|---|---:|---:|---|
-| [Qwen3.8-Flash-Next](docs/models/qwen3.8-flash-next.md) | 2 or more (tuned for 3 and 2) | [bpx03/Qwen3.8-Flash-Next-QEngine](https://huggingface.co/bpx03/Qwen3.8-Flash-Next-QEngine) | 310 / 452 | 8,254 / 8,390 | next-token KL 0.114 against BF16, top-1 agreement 89.6 % |
-| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) (preview) | 1 × 24 GB, or 2 (P2P not needed) | A (dense INT8, default): [bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine); B (dense INT4, faster): [bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine) | 2 cards: 405 / 491 (B: 435 / 519); 1 card: 301 / 355 (B: 339 / 395) | 2 cards (D3): ~17,000 / ~18,300 (time to first token 0.54-0.62 / 4.71-5.20 s); 1 card: 10,890 / 9,774 | next-token KL 0.088 against BF16, top-1 agreement 88.9 % (B: 0.131, 85.4 %) |
+| [Qwen3.8-Flash-Next](docs/models/qwen3.8-flash-next.md) | 2 or more (tuned for 3 and 2) | [bpx03/Qwen3.8-Flash-Next-QEngine](https://huggingface.co/bpx03/Qwen3.8-Flash-Next-QEngine) | 320 / 454 | 8,254 / 8,390 | next-token KL 0.114 against BF16, top-1 agreement 89.6 % |
+| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1 × 24 GB, or 2 (P2P not needed) | A (dense INT8, default): [bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine); B (dense INT4, faster): [bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine) | 2 cards: 405 / 491 (B: 435 / 519); 1 card: 301 / 355 (B: 339 / 395) | 2 cards (D3): ~17,000 / ~18,300 (time to first token 0.54-0.62 / 4.71-5.20 s); 1 card: 10,890 / 9,774 | next-token KL 0.088 against BF16, top-1 agreement 88.9 % (B: 0.131, 85.4 %) |
 | [Qwen3.8-27B](docs/models/qwen3.8-27b.md) | 3 (tuned), 2, 1 as an experiment | [RedHatAI/Qwen3.8-27B-INT4](https://huggingface.co/RedHatAI/Qwen3.8-27B-INT4) plus its MTP head; INT8 opt-in: [bpx03/Qwen3.8-27B-INT8-QEngine](https://huggingface.co/bpx03/Qwen3.8-27B-INT8-QEngine) | 275 / 524 | 6,188 / 4,994 | next-token KL 0.0154 against BF16, top-1 agreement 95.3 % |
 | [DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md) | 3 × 24 GB plus about 170 GB of host RAM; RTX 3000 / 4000 series only | [peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF) (third-party Maya-S GGUF files, as they are) | 88 / 120 | 4,217 / 4,895 | negative log-likelihood 1.635 on my test texts (no full-precision reference fits on this machine) |
 | [GLM-5.3-Flash](docs/models/glm-5.3-flash.md) | 3 × 24 GB plus about 192 GB of host RAM | [bpx03/GLM-5.3-Flash-INT4-QEngine](https://huggingface.co/bpx03/GLM-5.3-Flash-INT4-QEngine) (my INT4 quant) | 110 / 92 | 2,920 / 3,572 | next-token KL 0.59 against the official FP8 model (three prompts: 0.45-0.77) |
@@ -27,13 +27,13 @@ structured output, scheduling and caching.
 | [Inkling-2-Mini](docs/models/inkling-2-mini.md) | 1 × 24 GB, or 2 with GPU P2P; compute capability 8.6 only | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) plus two small files: [bpx03/Inkling-2-Mini-QEngine](https://huggingface.co/bpx03/Inkling-2-Mini-QEngine) | 2 cards: 230 / 330; 1 card: 162 / 223 | 2 cards: 9,430 / 8,860; 1 card: 6,186 / 4,945 | next-token KL 0.00539 against an fp32 reference of the model, top-1 agreement 97.6 % (the official bf16 forward: 0.00592) |
 
 Measured on my machine (3× RTX 3090, 24 GB, PCIe 4.0 x16, GPU P2P on), the QEngine 1.5.0 release-candidate builds
-with their default settings and the club-3090 benchmark tools (November 19, 2026); Qwen4-35B-A3B with the 1.7.0 pre-release build (December 4, 2026); Inkling-2-Mini with the 1.6.0
+with their default settings and the club-3090 benchmark tools (November 19, 2026); Qwen4-35B-A3B with the 1.7.0 pre-release build (December 4, 2026); Flash-Next decode with the 1.7.1 code (December 5, 2026); Inkling-2-Mini with the 1.6.0
 release build (November 26, 2026; its KL: a development build, November 25, 2026).
 How they were measured: [Benchmarks](docs/benchmarks.md#headline-numbers); task results of every model (8-pack):
 [Quality](docs/benchmarks.md#quality). Each model page has what it needs, its model files, what works, its limits,
 its settings and more numbers.
 
-The current release is 1.7.0 (`latest`). What changed in it and in every earlier release:
+The current release is 1.7.1 (`latest`). What changed in it and in every earlier release:
 [releases page](https://github.com/bpx03/QEngine/releases).
 
 ## Documentation
@@ -96,7 +96,7 @@ docker run -d --name qengine --restart unless-stopped --gpus all --ipc=host --ul
   `-p 8080:8080` (all interfaces) and put a firewall or an authenticating proxy in front: the server has no API keys.
 - `--restart unless-stopped` matters: after a stalled GPU the server exits with code 75 and relies on a restart (see
   [Failure handling](docs/api.md#serving-behaviour)).
-- Images: `latest` / `1.7.0` (text only) and `vision` / `1.7.0-vision` (with the image encoder). Earlier: `1.6.2`, `1.6.2-vision`, `1.6.1`, `1.6.1-vision`, `1.6.0`, `1.6.0-vision`, `1.5.1`, `1.5.1-vision`, `1.5.0`, `1.5.0-vision`, `1.3.6`, `1.3.6-vision`, `1.3.5.9`, `1.3.5.9-vision`, `1.3.5.8`, `1.3.5.8-vision`, `1.3.5.7`, `1.3.5.7-vision`, `1.3.5.6`, `1.3.5.6-vision`, `1.3.5` and `1.3.5-vision`; experimental `1.3.5.5`, `1.3.5.5-vision`, `1.3.5.4`, `1.3.5.4-vision`, `1.3.5.3`, `1.3.5.3-vision`, `1.3.5.2`, `1.3.5.2-vision`, `1.3.5.1`, `1.3.5.1-vision`.
+- Images: `latest` / `1.7.1` (text only) and `vision` / `1.7.1-vision` (with the image encoder). Earlier: `1.7.0`, `1.7.0-vision`, `1.6.2`, `1.6.2-vision`, `1.6.1`, `1.6.1-vision`, `1.6.0`, `1.6.0-vision`, `1.5.1`, `1.5.1-vision`, `1.5.0`, `1.5.0-vision`, `1.3.6`, `1.3.6-vision`, `1.3.5.9`, `1.3.5.9-vision`, `1.3.5.8`, `1.3.5.8-vision`, `1.3.5.7`, `1.3.5.7-vision`, `1.3.5.6`, `1.3.5.6-vision`, `1.3.5` and `1.3.5-vision`; experimental `1.3.5.5`, `1.3.5.5-vision`, `1.3.5.4`, `1.3.5.4-vision`, `1.3.5.3`, `1.3.5.3-vision`, `1.3.5.2`, `1.3.5.2-vision`, `1.3.5.1`, `1.3.5.1-vision`.
   Earlier releases stay available under their version tags.
 - `QE_GPUS=0,2` picks the GPUs (host ids with `--gpus all`; default: every GPU in the container, Inkling-2-Mini one;
   `QE_DEVICES`, if set, wins over `QE_GPUS`). Settings are environment variables
@@ -260,7 +260,7 @@ The seven engines don't all do the same things. This table is what each one supp
 | KV cache in host RAM (`FLASH_KV=ram`) | ❌ | 🟡 untested | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Smaller K/V formats (opt-in) | ✅ 4-bit | ❌ | ✅ 4-bit | ❌ | ❌ | ✅ FP8, 12-bit K | ❌ |
 | Dense weight form choice (`--dense-weights`) | ❌ | 🟡 by checkpoint (A INT8 / B INT4) | ❌ | ❌ | ❌ | ❌ | ✅ `int8` (GPTQ) / `g15` (original weights, lossless) |
-| Max context (default) | 256K, 1M with YaRN | 262K (positions to 1M, untested) | 256K, 1M with YaRN + KV in RAM | 256K | 256K | 128K | 1M, served up to the KV pool (~565K on 2 cards with INT8 dense weights, ~544K lossless; ~126K on one card, ~117K lossless) |
+| Max context (default) | 256K, 1M with YaRN | 262K, up to 1M with `--max-ctx 1M` (2 cards) | 256K, 1M with YaRN + KV in RAM | 256K | 256K | 128K | 1M, served up to the KV pool (~565K on 2 cards with INT8 dense weights, ~544K lossless; ~126K on one card, ~117K lossless) |
 | Parked replies beyond the seats (`--park`) | ✅ | ❌ (needs 3+ cards) | ✅ (3+ cards) | ❌ | ❌ | ❌ | ✅ opt-in (`--park 1`) |
 | Drafts | MTP, DFlash2, lookup | MTP, lookup | MTP, lookup | DSpark | MTP | prompt lookup | DSpark |
 | Sparse attention for long prompts | ✅ LSA (opt-in) | built in | built in | built in | built in | ❌ | ❌ (sliding window on most layers) |
@@ -323,7 +323,7 @@ More symptoms and log lines: [docs/advanced.md](docs/advanced.md#troubleshooting
 
 Each model has its own page now; these headings keep older links working.
 
-### Qwen4-35B-A3B (preview)
+### Qwen4-35B-A3B
 
 [docs/models/qwen4-35b-a3b.md](docs/models/qwen4-35b-a3b.md): how it runs on one or two cards, the two checkpoints, D3 prefill for long prompts, images, settings, benchmarks, limits.
 

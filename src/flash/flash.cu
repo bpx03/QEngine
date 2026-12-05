@@ -9,6 +9,7 @@
 #include <cudaTypedefs.h>
 #include <cerrno>
 #include <atomic>
+#include <new>
 #include <cstring>
 #include "flash_kernels.cuh"
 #include "flash_pfq.cuh"
@@ -499,11 +500,12 @@ void Worker::rows8(const W8& w, const bf16* x, int ldx, float* y, int ldy, int m
     }
     const dim3 grid(tb, (w.n + 32 * ta - 1) / (32 * ta));
     // [q4g-rqmb] the 128 x 128 block on the mbarrier ring (bit-identical to k_rows_qt<4>); FLASH_RQ_MB=0 off. Default
-    // on in the Qwen4 build only (measured there); QFN keeps k_rows_qt<4> unless FLASH_RQ_MB=1 (review2 M1)
+    // on in both builds (QFN since [qfn4-pfq], measured TP3 10K / 90K)
 #ifdef QE_Q35
     static const bool rq_mb = env_int("FLASH_RQ_MB", 1) != 0;
 #else
-    static const bool rq_mb = env_int("FLASH_RQ_MB", 0) != 0;
+    // [qfn4-pfq] QFN TP3 10K -0.5 %, 90K -0.3 %, bit-identical
+    static const bool rq_mb = env_int("FLASH_RQ_MB", 1) != 0;
 #endif
     if (ta == 4 && rq_mb && !rm_off_) {
         if (!rm_attr_) {  // (review2 L1) the opt-in refused: fall back to k_rows_qt<4> (bit-identical), not a fatal error
@@ -623,12 +625,89 @@ static CUgreenCtx green_ctx_for(int dev, int* sms) {
     return v[g_green_next[dev]++ % k];
 }
 int Worker::s_tp_st_prio = 0;
+int Worker::s_cp_res = 0;
+// [q4cp-smres] a green context of the card's SMs minus `reserve` (rounded to whole TPCs) for the D3 C workers: their
+// kernels never occupy the reserved SMs, so the TP ranks' decode kernels (highest stream priority, primary context, all
+// SMs) always find free SMs while a long prompt prefills. Kernel tile picks keep the device's SM count (gsms_ unset):
+// the same launches as without it, bitwise the same results (one-wave grids sized for 82 SMs get a second-wave tail
+// inside the partition: part of the TTFT cost). Null (with a log line) when green contexts are missing or fail.
+static CUgreenCtx cp_green_ctx(int dev, int reserve) {
+    std::lock_guard<std::mutex> lk(g_green_mu);
+    static std::map<std::pair<int, int>, CUgreenCtx> made;
+    if (auto it = made.find({dev, reserve}); it != made.end()) return it->second;
+    CUgreenCtx c = nullptr;
+    const GreenApi& api = green_api();
+    if (!api.err.empty()) {
+        fprintf(stderr, "[flash] D3: FLASH_CP_SMRES=%d ignored on GPU%d: %s\n", reserve, dev, api.err.c_str());
+    } else {
+        try {
+            CUdevice cd;
+            CU_GREEN(cuDeviceGet(&cd, dev));
+            CUdevResource in{};
+            CU_GREEN(api.dev_res(cd, &in, CU_DEV_RESOURCE_TYPE_SM));
+            const unsigned want = (in.sm.smCount - std::min<unsigned>((unsigned)reserve, in.sm.smCount / 2)) & ~1u;
+            CUdevResource res{}, rem{};
+            unsigned ng = 1;
+            CU_GREEN(api.split(&res, &ng, &in, &rem, 0, want));
+            if (ng != 1) throw std::runtime_error("SM split gave " + std::to_string(ng) + " groups");  // (review L1: fall back, never abort)
+            CUdevResourceDesc desc;
+            CU_GREEN(api.desc(&desc, &res, 1));
+            CU_GREEN(api.create(&c, desc, cd, CU_GREEN_CTX_DEFAULT_STREAM));
+            fprintf(stderr, "[flash] D3: the C worker on GPU%d runs on %u of %u SMs while TP ranks decode, %u kept for them (FLASH_CP_SMRES=%d)\n", dev,
+                    res.sm.smCount, in.sm.smCount, in.sm.smCount - res.sm.smCount, reserve);
+        } catch (const std::exception& e) {
+            fprintf(stderr, "[flash] D3: FLASH_CP_SMRES=%d ignored on GPU%d: %s\n", reserve, dev, e.what());
+            c = nullptr;
+        }
+    }
+    made[{dev, reserve}] = c;
+    return c;
+}
 void Worker::mkstream(cudaStream_t* s, unsigned flags, int prio) {
     if (gctx_) {
         CUstream cs;
         CU_GREEN(green_api().stream(&cs, static_cast<CUgreenCtx>(gctx_), flags, prio));
         *s = cs;
     } else CUDA_CHECK(cudaStreamCreateWithPriority(s, flags, prio));
+}
+// [q4cp-smres] the partition's streams (main + push) and the hand-off event, made with the worker (review M1: nothing
+// lazy while serving); any failure leaves the worker without a partition (log line), never aborts
+void Worker::cp_part_init() {
+    if (!gpart_) return;
+    CUstream a = nullptr, b = nullptr;
+    cudaEvent_t ev = nullptr;
+    const GreenApi& api = green_api();
+    const bool ok = api.stream(&a, static_cast<CUgreenCtx>(gpart_), CU_STREAM_NON_BLOCKING, 0) == CUDA_SUCCESS &&
+                    api.stream(&b, static_cast<CUgreenCtx>(gpart_), CU_STREAM_NON_BLOCKING, 0) == CUDA_SUCCESS &&
+                    cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess;
+    if (!ok) {
+        (void)cudaGetLastError();
+        fprintf(stderr, "[flash] D3: GPU%d: the partition's streams could not be made: the C worker keeps every SM (FLASH_CP_SMRES ignored)\n", dev_);
+        gpart_ = nullptr;  // (the streams made, if any, stay unused)
+        return;
+    }
+    st_part_ = a;
+    cpst_part_ = b;
+    part_ev_ = ev;
+    st_main_ = st_;
+    g_cp_part_live.store(true, std::memory_order_relaxed);
+}
+// moves the main stream (and the push stream) into / out of the partition. The event hand-off is a safety net
+// (prefill_batch ends with a sync of st_ today); nothing here can throw: a failing call keeps the current streams.
+void Worker::cp_part(bool on) {  // [q4cp-smres]
+    on = on && gpart_ && st_part_;
+    if (on == part_on_) return;
+    if (cudaSetDevice(dev_) != cudaSuccess) { (void)cudaGetLastError(); return; }
+    cudaStream_t to = on ? st_part_ : st_main_;
+    if (cudaEventRecord(part_ev_, st_) != cudaSuccess || cudaStreamWaitEvent(to, part_ev_, 0) != cudaSuccess) { (void)cudaGetLastError(); return; }
+    if (cpst_) {  // (review L6) k_cp_push into the partition too; ordered behind the old push stream's work
+        if (!cpst_main_) cpst_main_ = cpst_;
+        cudaStream_t pto = on ? cpst_part_ : cpst_main_;
+        if (cudaEventRecord(part_ev_, cpst_) == cudaSuccess && cudaStreamWaitEvent(pto, part_ev_, 0) == cudaSuccess) cpst_ = pto;
+        else (void)cudaGetLastError();
+    }
+    st_ = to;
+    part_on_ = on;
 }
 
 // FLASH_NF_LAYERS=1: flag a layer whose residual rows hold a non-finite value (debug; one tiny kernel per layer)
@@ -824,6 +903,9 @@ void* Worker::dalloc_try(size_t bytes) {
     return p;
 }
 
+static thread_local bool g_load_oom_throw = false;  // [q4-hogfix] (set_load_oom_throw)
+void Worker::set_load_oom_throw(bool on) { g_load_oom_throw = on; }
+
 void* Worker::dalloc(size_t bytes) {
     void* p = dalloc_try(bytes);
     // (FLASH_TEST_TP_LOAD_OOM=<GB>, test only: the armed auto fallback, #9, with that much on this card already)
@@ -845,6 +927,7 @@ void* Worker::dalloc(size_t bytes) {
                 num_slots() ? num_slots() : std::clamp(env_int("FLASH_MAX_SEQS", 16), 1, kMaxSlots));
         if (!vready_) {  // at load: a clear stop (no abort, no core dump); the context fit before the load makes it rare
             fflush(stderr);
+            if (g_load_oom_throw) throw std::bad_alloc();  // [q4-hogfix] a D3 C worker: the caller falls back to plain TP2
             qe_load_oom_fallback();  // (FLASH_PAR=auto on 4 cards picked tp: restart in pp, #9)
             qe_log::drain();
             _exit(3);
@@ -934,6 +1017,7 @@ unsigned long long Worker::checksum(int first, int last) {
     return h;
 }
 
+long long cp_ctx_of(long long ctx) { return std::min(ctx, std::max<long long>(8192, env_ll("FLASH_CP_MAX_CTX", 262144))); }
 static double g_yarn_req = 0;
 void set_yarn_factor(double f) { g_yarn_req = f; }
 static double g_host_reg_plan = 0;
@@ -978,12 +1062,13 @@ double yarn_factor() {
     const double f = env_set("FLASH_YARN") ? env_double("FLASH_YARN", 0) : g_yarn_req;
     return f > 1 ? f : 0;
 }
-// YaRN inverse frequencies of the 32 rotary pairs (rotary dim 64 = 256 x 0.25, theta 1e7, original context 262,144,
-// beta_fast 32 / beta_slow 1, the defaults of the family's YaRN) and the attention factor 0.1 ln(factor) + 1
+// YaRN inverse frequencies of the 32 rotary pairs (rotary dim 64 = 256 x 0.25, theta 1e7, original context MODEL_CTX:
+// 262,144 Flash-Next, 1,048,576 Qwen4 ([q35-ctx-1m] review L2), beta_fast 32 / beta_slow 1, the defaults of the family's
+// YaRN) and the attention factor 0.1 ln(factor) + 1
 static YarnTab yarn_table(double factor) {
     YarnTab t;
     if (factor <= 1) return t;
-    const double dim = ROT, base = THETA, orig = NATIVE_CTX;
+    const double dim = ROT, base = THETA, orig = MODEL_CTX;
     auto corr = [&](double nrot) { return dim * std::log(orig / (nrot * 2 * M_PI)) / (2 * std::log(base)); };
     double lo = std::max(0.0, std::floor(corr(32))), hi = std::min(dim - 1, std::ceil(corr(1)));
     if (lo == hi) hi += 0.001;
@@ -1002,14 +1087,27 @@ static YarnTab yarn_table(double factor) {
 Worker::Worker(const Plan& p, int device, const Comm& comm, int max_ctx) : p_(p), dev_(device), max_ctx_(max_ctx), comm_(comm) {
     CUDA_CHECK(cudaSetDevice(dev_));
     gctx_ = green_ctx_for(dev_, &gsms_);  // (TP ranks sharing this card: its SM share; else null)
+    if (!gctx_ && s_cp_res > 0) gpart_ = cp_green_ctx(dev_, s_cp_res);  // [q4cp-smres] (D3 C workers; gsms_ stays 0)
     mkstream(&st_, cudaStreamNonBlocking, p_.ngpu > 1 ? s_tp_st_prio : 0);  // [q4cp-prio] (TP ranks only; 0 unless D3 sets it)
+    cp_part_init();  // [q4cp-smres]
     if (const double yf = yarn_factor(); yf > 0) {
         const YarnTab yt = yarn_table(yf);
         CUDA_CHECK(cudaMemcpyToSymbol(g_yarn, &yt, sizeof yt));
         if (p_.rank == 0)
-            fprintf(stderr, "[flash] YaRN RoPE: factor %.3f (original 262144), attention factor %.4f, context %d\n", yf, yt.m, max_ctx_);
+            fprintf(stderr, "[flash] YaRN RoPE: factor %.3f (original %d), attention factor %.4f, context %d\n", yf, MODEL_CTX, yt.m, max_ctx_);
+    } else if (max_ctx_ > NATIVE_CTX && env_int("FLASH_ROPE_ACC", 1)) {
+        // [q35-ctx-1m] review M1: a native context above 262,144 (Qwen4, up to 1M): the RoPE inverse frequencies from a
+        // double table and the angle's sin / cos reduced in double (the YaRN path with factor 1): the fast-math
+        // powf / sincosf lose phase at these positions. Contexts <= 262,144 keep the plain path (bit-identical).
+        // FLASH_ROPE_ACC=0: the plain path at every context
+        YarnTab t;
+        for (int i = 0; i < ROT / 2; i++) t.inv[i] = (float)std::pow((double)THETA, -2.0 * i / ROT);
+        t.m = 1.f;
+        t.on = 1;
+        CUDA_CHECK(cudaMemcpyToSymbol(g_yarn, &t, sizeof t));
+        if (p_.rank == 0) fprintf(stderr, "[flash] RoPE: context %d > 262144: frequencies and sin / cos in double (FLASH_ROPE_ACC=0: off)\n", max_ctx_);
     }
-    CHECK(max_ctx_ <= NATIVE_CTX || kv_ram_mode(), "flash: a context of %d (> 262144) needs FLASH_KV=ram", max_ctx_);
+    CHECK(max_ctx_ <= MODEL_CTX || kv_ram_mode(), "flash: a context of %d (> %d) needs FLASH_KV=ram", max_ctx_, MODEL_CTX);
     if (const int em = env_int("FLASH_KV4_EMU", 0)) {  // quality gate only ([qfn-kv4-gate]; builds with -DQE_KV4_EMU=1)
 #if QE_KV4_EMU
         CUDA_CHECK(cudaMemcpyToSymbol(g_kv4emu, &em, sizeof em));
@@ -2126,6 +2224,7 @@ void Worker::use(const Bufs& b) {
     brows_ = b.rows;
 }
 
+int Worker::idx_seg_smem() const { return (int)((idx_seg_gm_ ? IDX_SMALL : std::max(idx_seg_s_ * IDX_TOPB, IDX_SMALL)) * 4); }
 void Worker::alloc_state() {
     const double mem_w0 = wbytes_ / 1e9;  // [q4cp] memory split (FLASH_MEM_SPLIT=1)
     CUDA_CHECK(cudaSetDevice(dev_));
@@ -2856,24 +2955,32 @@ void Worker::alloc_state() {
         idx_seg_s_ = (lbc_ + IDX_SEG - 1) / IDX_SEG;
         // the merge keeps S x IDX_TOPB keys in dynamic shared memory next to the kernel's static shared memory, within the
         // card's opt-in limit ([q35-rev-h4]: the static 9 KB was not counted, S 45..48 aborted at start-up; S <= 44 on a
-        // 3090, ~360K tokens per card); larger contexts keep k_idx_local / k_idx_select (never an abort)
+        // 3090, ~360K tokens per card); larger contexts merge from L2 ([q35-ctx-1m]), or with FLASH_IDX_SEG_GM=0 keep
+        // k_idx_local / k_idx_select (never an abort)
         {
             int optin = 0;
             CUDA_CHECK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev_));
             cudaFuncAttributes fa{};
             CUDA_CHECK(cudaFuncGetAttributes(&fa, k_idx_local_seg1));
-            if ((size_t)std::max(idx_seg_s_ * IDX_TOPB, IDX_SMALL) * 4 + fa.sharedSizeBytes > (size_t)optin) {
+            idx_seg_gm_ = false;
+            if ((size_t)std::max(idx_seg_s_ * IDX_TOPB, IDX_SMALL) * 4 + fa.sharedSizeBytes > (size_t)optin &&
+                env_int("FLASH_IDX_SEG_GM", 1) && (size_t)IDX_SMALL * 4 + fa.sharedSizeBytes <= (size_t)optin) {
+                // [q35-ctx-1m] the merge from global memory (L2) instead of the one-block-per-row fallback
+                idx_seg_gm_ = true;
+                if (p_.rank == 0)
+                    fprintf(stderr, "[flash] decode indexer: %d segments exceed the shared-memory merge (%d B opt-in): the merge reads "
+                            "its candidates from L2 (FLASH_IDX_SEG_GM=0: one block per row)\n", idx_seg_s_, optin);
+            } else if ((size_t)std::max(idx_seg_s_ * IDX_TOPB, IDX_SMALL) * 4 + fa.sharedSizeBytes > (size_t)optin) {
                 if (p_.rank == 0)
                     fprintf(stderr, "[flash] decode indexer: %d segments exceed the shared-memory merge (%d B opt-in, %zu B static): "
-                            "one block per row (k_idx_local / k_idx_select); a two-level merge is the 1M item\n", idx_seg_s_, optin,
+                            "one block per row (k_idx_local / k_idx_select)\n", idx_seg_s_, optin,
                             (size_t)fa.sharedSizeBytes);
                 idx_seg_s_ = 0;
             }
         }
         if (idx_seg_s_ > 0)
-            CUDA_CHECK(cudaFuncSetAttribute(k_idx_local_seg1, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                            (int)(std::max(idx_seg_s_ * IDX_TOPB, IDX_SMALL) * 4)));
-        if (idx_seg_s_ > 0 && cudaFuncSetAttribute(k_idx_local_merge, cudaFuncAttributeMaxDynamicSharedMemorySize,
+            CUDA_CHECK(cudaFuncSetAttribute(k_idx_local_seg1, cudaFuncAttributeMaxDynamicSharedMemorySize, idx_seg_smem()));
+        if (idx_seg_s_ > 0 && !idx_seg_gm_ && cudaFuncSetAttribute(k_idx_local_merge, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                    idx_seg_s_ * IDX_TOPB * 4) != cudaSuccess)
             cudaGetLastError();  // [q35-rev-l1] (debug path FLASH_IDX_SEG1=0: beyond the limit its launch reports the error)
         if (idx_seg_s_ > 0) {
@@ -4987,9 +5094,27 @@ static bool xll_on() {
 #ifdef QE_Q35
     static const bool on = env_int("FLASH_XLL", 1) != 0;
 #else
-    static const bool on = env_int("FLASH_XLL", 0) != 0;
+    // [qfn4-xll] QFN c=1 code: TP3 GPU step 7.78 -> 7.68 ms, TP2 11.24 -> 11.00, bit-identical; batched n = 4 / 8 neutral
+    // (rows > 8 keep the flag path); P2P only (comm_.p2p checked at each site)
+    static const bool on = env_int("FLASH_XLL", 1) != 0;
 #endif
     return on;
+}
+// [qfn4-xllq3] FLASH_XLLQ3=0: on more than 2 ranks the q exchange keeps the flag protocol and both sends stay unfused
+// (k_qxsend16 / k_xsend_ll; the partial exchange stays tagged, which FLASH_XLL controls)
+static bool xllq3_on() {
+    static const bool on = env_int("FLASH_XLLQ3", 1) != 0;
+    return on;
+}
+// the rank counts of the tagged q exchange and of the fused q / partial sends: one rule for the senders and the
+// consumer (a mismatch would leave a flag waiter next to tagged words). 2 ranks as before; QFN also 3 / 4 ranks with an
+// even head split; the Qwen4 build keeps 2 ranks only (its TP4 was never run: review M1); 1 rank: nothing to send (L1)
+static bool xll_ranks_ok(const Plan& p) {
+#ifdef QE_Q35
+    return p.ngpu == 2;
+#else
+    return p.ngpu == 2 || (p.ngpu > 2 && p.ngpu <= 4 && NQ % p.ngpu == 0 && xllq3_on());
+#endif
 }
 static int xs_blocks(int mr) {
 #ifdef QE_Q35
@@ -5258,12 +5383,13 @@ void Worker::gdn(Layer& L, int li, int pos, int m) {
         static const int cmin = env_int("FLASH_DN_CHUNK", 64);  // 0: sequential
         // [q4dnf] FLASH_DNF (default 1; 0 off): the chunk prep computes conv + SiLU, q / k norms and decay / beta from
         // the in_proj rows itself (no cv / qk / gb round trip), bitwise the separate kernels; the history after it
-        // (default on in the Qwen4 build only, where it was measured; QFN: FLASH_DNF=1 opts in, review2 M2)
+        // (default on in both builds; QFN since [qfn4-pfq] with the F32 prep, QE_DNF_CHECK=1 compares it with the plain one)
 #ifdef QE_Q35
         static const bool dnf = env_int("FLASH_DNF", 1) != 0;
         static const int dnf_prep2 = env_int("QE_DNF_PREP2", 3);
 #else
-        static const bool dnf = env_int("FLASH_DNF", 0) != 0;
+        // [qfn4-pfq] QFN TP3 10K -1.2 %, 90K -1.0 %, bit-identical
+        static const bool dnf = env_int("FLASH_DNF", 1) != 0;
         static const int dnf_prep2 = env_int("QE_DNF_PREP2", 0);
 #endif
         static const bool dnf_chk = env_int("QE_DNF_CHECK", 0) != 0;
@@ -5385,11 +5511,12 @@ void Worker::gdn(Layer& L, int li, int pos, int m) {
         CUDA_CHECK(cudaEventRecord(pfe1_, pfs_));
     }
     float* cv = qbuf_;
-#ifdef QE_Q35
     // [q35-dnconvf] in-projection + causal conv in one launch (bit-identical; FLASH_DNCONVF=0: two kernels)
+#ifdef QE_Q35
     static const bool convf = env_int("FLASH_DNCONVF", 1) != 0;
 #else
-    static const bool convf = false;
+    // [qfn4-dnconvf] QFN c=1 code 384 k 3: TP3 GPU step 7.93 -> 7.80 ms, TP2 11.42 -> 11.24 ms, bit-identical
+    static const bool convf = env_int("FLASH_DNCONVF", 1) != 0;
 #endif
     const bool cf = convf && L.dn_in8.q && m <= 8 && !(g_rows_min > 0 && m >= g_rows_min) && ch % 16 == 0;
     if (cf) {
@@ -5522,11 +5649,12 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
     const int nqp = qsa_a_ ? NQ : ql, qh0 = qsa_a_ ? 0 : p_.q0;
     // [q35-xll] the q send fused into k_qsa_prep (2 ranks, decode, the tagged-word path of the q exchange below)
     static const bool qx16_dec0 = env_int("FLASH_QX16_DEC", 1), qxprep = env_int("FLASH_QXPREP", 1);
-    qsendf_ = qxprep && xll_on() && comm_.p2p && dec_k_ && p_.ngpu == 2 && m <= 8 && !pf_ && !qsa_a_ && !dhx_ && qx16_dec0 &&
+    qsendf_ = qxprep && xll_on() && comm_.p2p && dec_k_ && xll_ranks_ok(p_) && m <= 8 && !pf_ && !qsa_a_ && !dhx_ && qx16_dec0 &&
               !(pf_ && env_str("FLASH_DEC_NOPF"));
     QllSend qsend;
     if (qsendf_) {
-        qsend.xdst = xqpr_[1 - p_.rank];
+        for (int g = 0; g < p_.ngpu; g++) if (g != p_.rank) qsend.xd[g] = xqpr_[g];  // [qfn4-xllf3] every peer
+        qsend.rw = QPC(p_) * kQllHW;
         qsend.xseq = xqseq_;
         qsend.slot_floats = (size_t)p_.ngpu * XROWS * qper(p_);
         qsend.rank_off = (size_t)p_.rank * XROWS * qper(p_);
@@ -5629,7 +5757,8 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
             } else {
             xb_add(XB_Q, (size_t)mr * qper(p_) * (q16 ? 2 : 4) * (p_.ngpu - 1));
             if (p_.ngpu < 2) {}  // pipeline stage (1 rank): every head is local, nothing to send
-            else if (q16 && (qll_cur_ = xll_on() && comm_.p2p && dec_k_ && p_.ngpu == 2 && mr <= 8 && !pf_ && !qstg && !qside && !qdh && !qsa_a_)) {  // [q35-xll]
+            // [qfn4-xllq3] ranks by xll_ranks_ok (QFN TP3: 8 q heads per card)
+            else if (q16 && (qll_cur_ = xll_on() && comm_.p2p && dec_k_ && xll_ranks_ok(p_) && mr <= 8 && !pf_ && !qstg && !qside && !qdh && !qsa_a_)) {  // [q35-xll]
                 CHECK(!qsendf_ || (t0 == 0 && mr == m), "fused q send: one decode chunk");
                 if (!qsendf_) k_qxsend16_ll<<<dim3(p_.ngpu - 1, xs_blocks(mr)), 256, 0, qs>>>(qb, mr, xqs, p_);
             } else if (q16) {
@@ -5681,7 +5810,9 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
                 const int iseg = (!pf_ && icand_ && mr <= MAXM) ? std::max(1, (lbmax + IDX_SEG - 1) / IDX_SEG) : 0;  // [q35-idxseg]
                 if (iseg > 0 && iseg <= idx_seg_s_) {
                     static const bool one = env_int("FLASH_IDX_SEG1", 1);  // one launch (last block merges); 0: two kernels
-                    if (one) k_idx_local_seg1<<<dim3(iseg, mr), 512, (size_t)std::max(iseg * IDX_TOPB, IDX_SMALL) * 4, st_>>>(iscore_, pp, p_, lbmax, iseg, icand_, ictr_, iloc_);
+                    if (one || idx_seg_gm_)
+                        k_idx_local_seg1<<<dim3(iseg, mr), 512, idx_seg_gm_ ? idx_seg_smem() : (size_t)std::max(iseg * IDX_TOPB, IDX_SMALL) * 4, st_>>>(
+                            iscore_, pp, p_, lbmax, iseg, icand_, ictr_, iloc_, nullptr, idx_seg_gm_);
                     else {
                     k_idx_local_seg<<<dim3(iseg, mr), 512, 0, st_>>>(iscore_, pp, p_, lbmax, iseg, icand_);
                     k_idx_local_merge<<<mr, 1024, (size_t)iseg * IDX_TOPB * 4, st_>>>(icand_, pp, p_, iseg, iloc_);
@@ -5873,16 +6004,14 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
                 }
                 // [q35-xll] the partial send fused into the merge (the tagged-word partial exchange of this decode chunk)
                 static const bool xmerge = env_int("FLASH_XMERGE", 1);
-                psendf_ = xmerge && S > 1 && xll_on() && comm_.p2p && p_.ngpu == 2 && mr <= 8 && !pf_ && dec_k_ && !dhx_ && !qsa_a_;
+                psendf_ = xmerge && S > 1 && xll_on() && comm_.p2p && xll_ranks_ok(p_) && mr <= 8 && !pf_ && dec_k_ && !dhx_ && !qsa_a_;
                 PllSend ps;
                 if (psendf_) {
-                    const int peer = 1 - p_.rank;
-                    ps.xdst = xpr_[peer];
+                    for (int g = 0; g < p_.ngpu; g++) if (g != p_.rank) ps.xd[g] = xpr_[g];  // [qfn4-xllf3] every owner
                     ps.xseq = xseq_;
                     ps.slot_floats = (size_t)p_.ngpu * XROWS * xper(p_);
                     ps.rank_off = (size_t)p_.rank * XROWS * xper(p_);
                     ps.slot_mask = XSLOT - 1;
-                    ps.h0 = qbeg(p_, peer);
                     ps.nh = QPC(p_);
                 }
 #ifdef QE_Q35
@@ -6892,6 +7021,7 @@ void Worker::run_cached(std::map<long long, cudaGraphExec_t>& cache, long long k
     // nodes per layer set before each replay, cudaGraphExecMemcpyNodeSetParams1D: ~110 us per node, 1,536 per pass =
     // +170 ms of launch, 4096-row pass 535-545 -> 577-583 ms)
     if (pfs_skip_) { fn(); xb_keep(false); return; }
+    if (part_on_) { fn(); xb_keep(false); return; }  // [q4cp-smres] (C worker in its green partition: no graphs there)
     if (lp_on()) { fn(); xb_keep(false); return; }  // logprobs: the prompt of such a slot runs eagerly (its buffer is per slot)
     // a key whose graph is larger than the whole graph budget (inst_graph, review F2) is not captured again
     if (graphs && !gbig_keys_.empty() && gbig_keys_.count(xk)) { fn(); xb_keep(false); return; }
@@ -6988,6 +7118,7 @@ void Worker::run_cached(std::map<long long, cudaGraphExec_t>& cache, long long k
 
 
 void Worker::prefill(const int* tokens, int pos, int m, const bf16* ple_rows, int* out, const int* mtp_toks, int* draft) {
+    tp_stamp();  // [q4cp-smres] (a TP prefill batch counts as TP work)
     qe_wd_crumb(wdid_, dev_, "prefill chunk (pos, rows)", pos, m);
     CUDA_CHECK(cudaSetDevice(dev_));
     CHECK(m >= 1 && m <= PFM, "flash prefill m=%d", m);
@@ -8293,6 +8424,7 @@ void Worker::trunk_batch_1r(int n, unsigned selmask) {
             else gdn(L, li, 0, mc);
         }
         whole();
+        cp_snap(li);  // [q35-d3-ckpt] this layer's state at the batch end (checkpoint batches only), before the push
         cp_push(li);  // [q4cp] this layer's state / K / V -> the other card
         hc_read_pf1(L.hcm, n, true);  // + the mixer's update
         if (pfs_use_) CUDA_CHECK(cudaStreamWaitEvent(st_, pfs_cp_[li & 1], 0));
@@ -8307,6 +8439,7 @@ void Worker::trunk_batch_1r(int n, unsigned selmask) {
     if (pend) k_hc_write<<<n, 512, 0, st_>>>(Rb, injb, partb);
     KCHK("pf1 trunk");
     ypend_ = false;
+    if (!mtpb_) cp_snap(LAYERS);  // [q35-d3-ckpt] no MTP block in this batch: its key tail as it is
     if (!p_.last()) return;  // pipeline stage before the last: Rb holds the rows for the next stage (pp_out_rows)
     R_ = Rb + (size_t)(n - 1) * RW;  // trunk head of the last row (as the overlapped path)
     hc_read(mixer_, 1, false);
@@ -8347,6 +8480,7 @@ void Worker::trunk_batch_1r(int n, unsigned selmask) {
         k_hc_write<<<mc, 512, 0, st_>>>(Rc, inj_, part_);
     }
     whole();
+    if (!one) cp_snap(LAYERS);  // [q35-d3-ckpt] (before the push: the peer's next one overwrites the key tail)
     cp_push(LAYERS);  // [q4cp]
     if (one) {  // the last row: the whole MTP layer for it alone (its trunk residual row is untouched above)
         ypend_ = false;
@@ -8362,6 +8496,7 @@ void Worker::trunk_batch_1r(int n, unsigned selmask) {
         Rsave_ = rs0;
         whole();
         ypend_ = false;
+        cp_snap(LAYERS);  // [q35-d3-ckpt] the prompt's last batch: nobody pushes into it afterwards
         return;
     }
     if (kvo) {
@@ -8424,6 +8559,15 @@ __global__ void __launch_bounds__(512) k_cp_push(const CpEnt* __restrict__ e, in
             __threadfence_system();
             qe_st_release_sys(peer_flag, (unsigned)mine);
         }
+    }
+}
+// [q35-d3-ckpt] the layer's committed state -> this worker's state copy, when the batch asked for it (dv[5])
+__global__ void __launch_bounds__(512) k_cp_snap(const CpEnt* __restrict__ e, int ne, const int* __restrict__ dv) {
+    if (!dv[5]) return;
+    for (int k = 0; k < ne; k++) {
+        const uint4* s4 = reinterpret_cast<const uint4*>(e[k].src);
+        uint4* d4 = reinterpret_cast<uint4*>(e[k].dst);
+        for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < e[k].unit / 16; i += (long long)gridDim.x * blockDim.x) d4[i] = s4[i];
     }
 }
 __global__ void k_cp_wait(const unsigned* flag, const int* __restrict__ dv) {
@@ -8606,11 +8750,133 @@ void Worker::cp_handover(const Worker* c, int np, int base, int from) {
     CUDA_CHECK(cudaStreamSynchronize(st_));
 }
 
-void Worker::cp_next(int want, int mine, int pos, int n, unsigned step) {
+bool Worker::cp_snap_init() {
+    if (snap_) return true;
+    CHECK(cp_peer_ && p_.ngpu == 1, "flash: cp_snap_init on a worker without cp_link");
+    CUDA_CHECK(cudaSetDevice(dev_));
+    const int chc = 2 * LNK * DK + LNV * DV;
+    so_s_.assign(LAYERS + 1, -1); so_c_.assign(LAYERS + 1, -1); so_p_.assign(LAYERS + 1, -1); so_i_.assign(LAYERS + 1, -1);
+    struct Ent { long long off, n; const void* src; };
+    std::vector<Ent> ents;
+    std::vector<int> off(LAYERS + 2, 0);
+    long long tot = 0;
+    auto add = [&](std::vector<long long>& so, int li, const void* src, long long n) { so[li] = tot; ents.push_back({tot, n, src}); tot += (n + 255) / 256 * 256; };
+    for (int li = 0; li <= LAYERS; li++) {  // (ws_state / pieces_of order and conditions)
+        off[li] = (int)ents.size();
+        if (li == LAYERS && !has_mtp_) continue;
+        const Layer& L = li < LAYERS ? L_[li] : mtp_;
+        if (L.S) {
+            add(so_s_, li, L.S, (long long)LNV * DK * DV * 4);
+            add(so_c_, li, L.conv_hist, (long long)3 * chc * 4);
+        }
+        if (L.ple_hist) add(so_p_, li, L.ple_hist, (long long)9 * RW * 4);
+        if (L.ik_tail) add(so_i_, li, L.ik_tail, (long long)IDX_TAIL * IDX_HD * 4);
+    }
+    off[LAYERS + 1] = (int)ents.size();
+    // (review L6: through dalloc_try, so the copy counts in the worker's memory / allocation tracking)
+    void* buf = dalloc_try((size_t)tot);
+    if (!buf) return false;
+    std::vector<CpEnt> t;
+    for (const Ent& x : ents) {
+        CHECK(x.src && x.n % 16 == 0, "flash: state copy entry");
+        t.push_back({(const char*)x.src, (char*)buf + x.off, x.n, 0, x.n});
+    }
+    const size_t tabn = std::max<size_t>(1, t.size()) * sizeof(CpEnt);
+    void* tab = dalloc_try(tabn);
+    snap_ = (char*)buf;
+    snap_n_ = (size_t)tot;
+    if (!tab) { cp_snap_free(); return false; }
+    CUDA_CHECK(cudaMemcpy(tab, t.data(), t.size() * sizeof(CpEnt), cudaMemcpyHostToDevice));
+    if (!ckst_) CUDA_CHECK(cudaStreamCreateWithFlags(&ckst_, cudaStreamNonBlocking));
+    snapoff_ = off;
+    snaptab_ = tab;
+    snaptab_n_ = tabn;
+    return true;
+}
+
+void Worker::cp_snap_free() {
+    if (!snap_) return;
+    CUDA_CHECK(cudaSetDevice(dev_));
+    cp_ck_sync();
+    auto fr = [&](void* p, size_t n) {  // (a dalloc_try buffer: out of the tracking too)
+        if (!p) return;
+        CUDA_CHECK(cudaFree(p));
+        for (size_t i = 0; i < allocs_.size(); i++)
+            if (allocs_[i].first == p) { allocs_.erase(allocs_.begin() + i); wbytes_ -= n; break; }
+    };
+    fr(snap_, snap_n_);
+    fr(snaptab_, snaptab_n_);
+    snap_ = nullptr;
+    snaptab_ = nullptr;
+    snap_n_ = snaptab_n_ = 0;
+    if (ckst_) { CUDA_CHECK(cudaStreamDestroy(ckst_)); ckst_ = nullptr; }  // (review N3)
+}
+
+// one early-exit node per layer in every C batch graph (also in batches without a checkpoint: the copy has to come before
+// each layer's push, so one kernel per batch cannot do it; review N1)
+void Worker::cp_snap(int li) {
+    if (!snap_ || !cp_peer_) return;
+    const int e0 = snapoff_[li], e1 = snapoff_[li + 1];
+    if (e1 <= e0) return;
+    k_cp_snap<<<48, 512, 0, st_>>>(reinterpret_cast<const CpEnt*>(snaptab_) + e0, e1 - e0, cpdv_);
+    KCHK("k_cp_snap");
+}
+
+size_t Worker::cp_ck_out(const Worker* t, char* dst, size_t cap) {
+    CHECK(snap_, "flash: cp_ck_out without a state copy");
+    CUDA_CHECK(cudaSetDevice(dev_));
+    const Plan& q = t->p_;
+    const int vl = q.v1 - q.v0, kl = q.k1 - q.k0, ch = 2 * kl * DK + vl * DV, chc = 2 * LNK * DK + LNV * DV;
+    size_t o = 0;
+    auto cp = [&](const char* src, size_t n) {
+        CHECK(o + n <= cap, "flash: D3 checkpoint past its blob (%zu + %zu > %zu)", o, n, cap);
+        CUDA_CHECK(cudaMemcpyAsync(dst + o, src, n, cudaMemcpyDeviceToHost, ckst_));
+        o += n;
+    };
+    for (int li = 0; li <= LAYERS; li++) {  // (TP rank t's pieces_of order, pend = false)
+        if (li == LAYERS && !t->has_mtp_) break;
+        const Layer& T = li < LAYERS ? t->L_[li] : t->mtp_;
+        if (T.S) {
+            CHECK(so_s_[li] >= 0, "flash: D3 checkpoint: layer %d has no DeltaNet state copy", li);
+            cp(snap_ + so_s_[li] + (size_t)q.v0 * DK * DV * 4, (size_t)vl * DK * DV * 4);
+            CHECK(o + (size_t)3 * ch * 4 <= cap, "flash: D3 checkpoint past its blob");
+            const char* c = snap_ + so_c_[li];
+            auto c2 = [&](size_t doff, size_t soff, size_t w) {
+                CUDA_CHECK(cudaMemcpy2DAsync(dst + o + doff, (size_t)ch * 4, c + soff, (size_t)chc * 4, w, 3, cudaMemcpyDeviceToHost, ckst_));
+            };
+            c2(0, (size_t)q.k0 * DK * 4, (size_t)kl * DK * 4);
+            c2((size_t)kl * DK * 4, (size_t)(LNK * DK + q.k0 * DK) * 4, (size_t)kl * DK * 4);
+            c2((size_t)2 * kl * DK * 4, (size_t)(2 * LNK * DK + q.v0 * DV) * 4, (size_t)vl * DV * 4);
+            o += (size_t)3 * ch * 4;
+        }
+        if (T.ple_hist) {
+            CHECK(so_p_[li] >= 0, "flash: D3 checkpoint: layer %d has no PLE history copy", li);
+            cp(snap_ + so_p_[li], (size_t)9 * RW * 4);
+        }
+        if (T.ik_tail) {
+            CHECK(so_i_[li] >= 0, "flash: D3 checkpoint: layer %d has no key tail copy", li);
+            cp(snap_ + so_i_[li], (size_t)IDX_TAIL * IDX_HD * 4);
+        }
+    }
+    return o;
+}
+
+void Worker::cp_ck_sync() {
+    if (!ckst_) return;
+    CUDA_CHECK(cudaSetDevice(dev_));
+    CUDA_CHECK(cudaStreamSynchronize(ckst_));
+}
+
+void Worker::cp_next(int want, int mine, int pos, int n, unsigned step, bool snap) {
     CHECK(cp_peer_ && (long long)pos + n <= std::min(rows_, cp_peer_->rows_),
           "flash: context-parallel batch [%d, %d) past the KV rows (%d / %d)", pos, pos + n, rows_, cp_peer_ ? cp_peer_->rows_ : 0);
     cpdh_[0] = want; cpdh_[1] = mine; cpdh_[2] = pos; cpdh_[3] = n;
     cpdh_[4] = (int)step;
+    if (snap) {
+        CHECK(snap_, "flash: a context-parallel checkpoint batch without a state copy");
+        cp_ck_sync();  // (the previous checkpoint's copies out of the state copy first)
+    }
+    cpdh_[5] = snap ? 1 : 0;
     cp_set_ = true;
 }
 
@@ -8750,6 +9016,7 @@ long long Worker::pfsel_max() {
 
 void Worker::prefill_batch(const int* tokens, int pos, int n, const bf16* ple_rows, int* out, const int* mtp_toks, bool last,
                            int* draft, bool ple_pinned) {
+    tp_stamp();  // [q4cp-smres] (a TP prefill batch counts as TP work)
     qe_wd_crumb(wdid_, dev_, "prefill batch (pos, rows)", pos, n);
     CUDA_CHECK(cudaSetDevice(dev_));
     PfCachePref pcp(dev_, p_.pp() || card_workers_ > 1);
@@ -8826,7 +9093,7 @@ void Worker::prefill_batch(const int* tokens, int pos, int n, const bf16* ple_ro
     if (layer_here(PLE_LAYER)) CUDA_CHECK(cudaMemcpyAsync(pler_, ple_src, (size_t)n * H * 2, cudaMemcpyHostToDevice, st_));
     if (cp_peer_) {  // [q4cp] this batch's wait / push numbers and the one-card step count (outside the graph)
         CHECK(cp_set_ && pf1r_ok(n), "flash: context-parallel batch without cp_next / not on the one-rank trunk (n %d)", n);
-        CUDA_CHECK(cudaMemcpyAsync(cpdv_, cpdh_, 4 * 4, cudaMemcpyHostToDevice, st_));
+        CUDA_CHECK(cudaMemcpyAsync(cpdv_, cpdh_, 6 * 4, cudaMemcpyHostToDevice, st_));  // ([5]: the state copy, q35-d3-ckpt)
         CUDA_CHECK(cudaMemcpyAsync(stepc_, cpdh_ + 4, 4, cudaMemcpyHostToDevice, st_));
         cp_set_ = false;
     }
@@ -9048,6 +9315,7 @@ void Worker::rmin_load(int slot) {
 
 void Worker::prefill_multi(const PfSeg* sg, int nseg, const int* tokens, const bf16* ple_rows, const int* mtp_toks, int* out,
                            int* draft) {
+    tp_stamp();  // [q4cp-smres] (a TP prefill batch counts as TP work)
     CHECK(!p_.pp(), "flash: pipeline stages (FLASH_PAR=pp / pp_prefill) do not support %s yet", "several prompts in one prefill batch");
     CUDA_CHECK(cudaSetDevice(dev_));
     PfCachePref pcp(dev_, p_.pp() || card_workers_ > 1);
@@ -9601,6 +9869,7 @@ void Worker::spec_discard() {
 }
 
 void Worker::spec_launch(int k, bool lookup) {
+    tp_stamp();  // [q4cp-smres] (review M2: graph or eager)
     mtpconf_mark("S", k);
     dpath_use(0);  // (single-sequence decode path; no-op inside a batched step)
     CHECK(!p_.pp(), "flash: pipeline stages run batched steps (batch_launch) only, not %s", "the single-sequence device loop");
@@ -9645,6 +9914,7 @@ void Worker::spec_launch(int k, bool lookup) {
 }
 
 void Worker::spec_launch_con(int kv, int kd) {
+    tp_stamp();  // [q4cp-smres] (review M2: graph or eager)
     conf_last_ = false;
     dpath_use(0);  // (single-sequence decode path; no-op inside a batched step)
     CUDA_CHECK(cudaSetDevice(dev_));
@@ -9787,6 +10057,7 @@ unsigned Worker::nf_check(const char* what, int pos) {
 }
 
 void Worker::forward_mtp(const int* tokens, int pos, int m, bool chain, int* out) {
+    tp_stamp();  // [q4cp-smres] (review M2: graph or eager)
     dpath_use(0);  // (single-sequence decode path; no-op inside a batched step)
     qe_wd_crumb(wdid_, dev_, "mtp (pos, rows)", pos, m);
     CUDA_CHECK(cudaSetDevice(dev_));
@@ -9817,6 +10088,7 @@ void Worker::forward_mtp(const int* tokens, int pos, int m, bool chain, int* out
 }
 
 void Worker::forward(const int* tokens, int pos, int m, const bf16* ple_rows, int* out, float* logits_host, int commit) {
+    tp_stamp();  // [q4cp-smres] (review M2: graph or eager)
     dpath_use(0);  // (single-sequence decode path; no-op inside a batched step)
     qe_wd_crumb(wdid_, dev_, "forward (pos, rows)", pos, m);
     CUDA_CHECK(cudaSetDevice(dev_));
