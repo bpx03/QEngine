@@ -1,8 +1,8 @@
-# gpt-oss-120B (preview)
+# gpt-oss-120B
 
 Back to the [README](../../README.md). Settings for every model: [common settings](../advanced.md#common-settings).
 
-**gpt-oss-120B** (preview), run from OpenAI's official checkpoint as it is,
+**gpt-oss-120B**, run from OpenAI's official checkpoint as it is,
 [openai/gpt-oss-120b](https://huggingface.co/openai/gpt-oss-120b) (MXFP4 experts): a sparse
 mixture-of-experts model (128 experts per layer, 4 active) on three 24 GB cards, all in VRAM, 128K context, up to 8
 conversations decoded together. Tuned and tested on RTX 3090-class cards (compute capability 8.6); RTX 4000 cards (8.9) run it untested.
@@ -13,7 +13,7 @@ conversations decoded together. Tuned and tested on RTX 3090-class cards (comput
 
 OpenAI's gpt-oss-120B: 36 layers, 128 experts per layer (4 active per token), MXFP4 expert weights, grouped attention
 with every second layer on a 128-token window, and the harmony chat format. QEngine runs it on three 24 GB cards, all of
-it in VRAM, with its own engine (`src/gptoss`). It is a preview in 1.6: it runs in the same server and API as the other
+it in VRAM, with its own engine (`src/gptoss`). It runs in the same server and API as the other
 models, with the limits listed below.
 
 **Model files.** The official checkpoint as OpenAI publishes it, read as it is: the MXFP4 experts and the bf16 dense
@@ -82,7 +82,7 @@ about 11 s after start with the files in the page cache.
 - **A device fault ends the process** (exit code 75) after the open requests get an error, so llama-swap or Docker
   restarts it instead of a server that answers `/health` and fails every request.
 
-**Known limits (preview)**
+**Known limits**
 
 - Text only: an image part is answered with `[image omitted: this server runs without vision]` in its place. No
   logprobs (HTTP 400). No activation
@@ -100,7 +100,7 @@ about 11 s after start with the files in the page cache.
 
 ## Docker
 
-- gpt-oss-120B (preview): mount the `openai/gpt-oss-120b` directory, e.g.
+- gpt-oss-120B: mount the `openai/gpt-oss-120b` directory, e.g.
   `-v /path/to/gpt-oss-120b:/app/models/gpt-oss-120b:ro -e QE_MODEL=/app/models/gpt-oss-120b`. Engine settings go in
   with `-e` (`-e GPTOSS_SLOTS=4`). The image carries the gpt-oss engine for sm_86 only.
 
@@ -109,7 +109,7 @@ about 11 s after start with the files in the page cache.
 The [common settings](../advanced.md#common-settings) apply (`--max-ctx`, `--reasoning-effort`, `--thinking-budget`, `--temperature`, `--top-p`,
 `--served-name`, `--host`, `--port`, `--metrics-port`, `--presence-penalty`, `--frequency-penalty`); `--vision`,
 `--disk-cache` and steering do not. The engine's own switches are environment variables; the full list is in
-[docs/advanced.md](../advanced.md#gpt-oss-120b-preview).
+[docs/advanced.md](../advanced.md#gpt-oss-120b).
 
 | setting | default | what it does |
 |---|---|---|

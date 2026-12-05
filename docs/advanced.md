@@ -10,7 +10,7 @@ Environment variables are read when the server starts. For most of them an empty
 pass-through `FLASH_X: "${FLASH_X:-}"`) counts as unset and uses the default (one exception: an empty `QE_DIAG_LOG` turns the diagnostics file off); a value that does not parse logs one warning line
 and uses the default too. Some are read without that check and give no warning: an empty or malformed
 `QE_LOG_ASYNC` turns the async log off, `QE_EXIT_HOOK_S` (gpt-oss-120B, Inkling-2-Mini) and most engine variables of
-the previews (`DSV4_*`, `GLM_*`, `GPTOSS_*`, `INK_*`) take it as `0`, the switches described below as "set" (`DSV4_NOCPUPF`, ...) count an
+the other engines (`DSV4_*`, `GLM_*`, `GPTOSS_*`, `INK_*`) take it as `0`, the switches described below as "set" (`DSV4_NOCPUPF`, ...) count an
 empty value as set, and a malformed `QE_GEN_TURNS_TOKENS` stops the start. In Docker pass them with `-e`.
 
 - [Common settings](#common-settings)
@@ -23,14 +23,14 @@ empty value as set, and a malformed `QE_GEN_TURNS_TOKENS` stops the start. In Do
   - [Image input](#image-input)
   - [Context up to 1M tokens (YaRN, opt-in)](#context-up-to-1m-tokens-yarn-opt-in)
   - [Qwen3.8-27B](#qwen38-27b)
-  - [DeepSeek-V4.1-Flash (preview)](#deepseek-v41-flash-preview)
-  - [GLM-5.3-Flash (preview)](#glm-53-flash-preview)
-  - [gpt-oss-120B (preview)](#gpt-oss-120b-preview)
+  - [DeepSeek-V4.1-Flash](#deepseek-v41-flash)
+  - [GLM-5.3-Flash](#glm-53-flash)
+  - [gpt-oss-120B](#gpt-oss-120b)
   - [Server: scheduling, thinking, logs](#server-scheduling-thinking-logs)
   - [Failure handling and host memory](#failure-handling-and-host-memory)
   - [Disk cache](#disk-cache)
   - [How `FLASH_COMM=auto` / `QE_COMM=auto` choose a path](#how-flash_commauto--qe_commauto-choose-a-path)
-  - [Inkling-2-Mini (preview)](#inkling-2-mini-preview)
+  - [Inkling-2-Mini](#inkling-2-mini)
 - [Build the Flash-Next model directory yourself](#build-the-flash-next-model-directory-yourself)
 - [Activation steering](#activation-steering)
 - [Measurements](#measurements)
@@ -528,7 +528,7 @@ conversations on one card use `QE_MAX_SEQS` between 1 and 4, leave `--vision` of
 three-card-only optimizations (KV position split, copy-engine all-reduce) switch off by themselves on other counts.
 Pick cards that do not drive a desktop: a display takes 1-2 GB of VRAM and the KV pool shrinks accordingly.
 
-### DeepSeek-V4.1-Flash (preview)
+### DeepSeek-V4.1-Flash
 
 Server flags (the [common settings](#common-settings) apply too; the main ones are on the
 [model page](models/deepseek-v4.1-flash.md#settings)):
@@ -596,7 +596,7 @@ Make the Engram mirrors next to the originals:
     for n in 5 6; do f=$(ls *-0000$n-of-00006.gguf); cp --reflink=always "$f" "$f.egmirror"; done
     DSV4_EGMIRROR=$PWD/$(ls *00005*.egmirror),$PWD/$(ls *00006*.egmirror) server/run.sh 8080 --model $PWD
 
-### GLM-5.3-Flash (preview)
+### GLM-5.3-Flash
 
 The [model page's settings table](models/glm-5.3-flash.md#settings) has the switches most people need (`--split`, `GLM_PF_SLICE_MS`, `GLM_CPU_ISA`, ...). The
 ones below are **off-switches or experiments**: the defaults are the measured best.
@@ -623,7 +623,7 @@ ones below are **off-switches or experiments**: the defaults are the measured be
 The engine reads more `GLM_*` variables: kernel, prefill and scheduling variants kept as off-switches and
 experiments, and trace switches. The defaults are the measured best.
 
-### gpt-oss-120B (preview)
+### gpt-oss-120B
 
 The [model page's settings table](models/gpt-oss-120b.md#settings) has the switches most people need (`GPTOSS_SLOTS`, `GPTOSS_POOL_ROWS`, `GPTOSS_KV`, ...).
 The engine's other switches are below. Each one is an **off-switch or an experiment**: the defaults are the measured
@@ -946,7 +946,7 @@ changing them run once with `QE_COMM_CACHE=refresh`.
 For the 27B the prefill all-reduce runs on the copy engine already; `QE_COMM=p2p` selects the SM-store
 all-reduce and `QE_COMM=host` turns peer access off.
 
-### Inkling-2-Mini (preview)
+### Inkling-2-Mini
 
 The [model page's settings table](models/inkling-2-mini.md#settings) has the switches most people need (`--dense-weights`, `INK_SLOTS`, `INK_DRAFTER`, ...).
 The engine's other switches are below. Each one is an **off-switch or an experiment**: the defaults are the measured

@@ -1,8 +1,8 @@
-# GLM-5.3-Flash (preview)
+# GLM-5.3-Flash
 
 Back to the [README](../../README.md). Settings for every model: [common settings](../advanced.md#common-settings).
 
-**GLM-5.3-Flash** (preview), run from my INT4 quant [bpx03/GLM-5.3-Flash-INT4-QEngine](https://huggingface.co/bpx03/GLM-5.3-Flash-INT4-QEngine)
+**GLM-5.3-Flash**, run from my INT4 quant [bpx03/GLM-5.3-Flash-INT4-QEngine](https://huggingface.co/bpx03/GLM-5.3-Flash-INT4-QEngine)
 (routed experts and KDA layers): a sparse mixture-of-experts
 model (288 routed experts per layer, 8 active) on three 24 GB cards plus about 192 GB of host RAM, with the experts in
 host RAM and a CPU expert lane next to the cards, MTP drafts, 262K context.
@@ -14,8 +14,8 @@ host RAM and a CPU expert lane next to the cards, MTP drafts, 262K context.
 Z.ai's GLM-5.3-Flash: 45 layers, 288 routed experts per layer (8 active per token) plus a shared expert, attention
 layers with a sparse indexer for long prompts next to KDA linear-attention layers, and one MTP layer. QEngine runs it
 on three 24 GB cards plus host RAM, with its own engine (`src/glm`): the experts used most often sit in VRAM, the full
-set in pinned host RAM, and the rest of a step's experts run on the CPU next to the cards. It is a preview in 1.6: it
-runs in the same server and API as the other models, with the limits listed below.
+set in pinned host RAM, and the rest of a step's experts run on the CPU next to the cards. It runs in the same
+server and API as the other models, with the limits listed below.
 
 **Model files.** My INT4 quant of GLM-5.3-Flash,
 [bpx03/GLM-5.3-Flash-INT4-QEngine](https://huggingface.co/bpx03/GLM-5.3-Flash-INT4-QEngine)
@@ -75,7 +75,7 @@ own `chat_template.jinja`. Loading takes about 60 s with the files in the page c
   reporting progress; a cancel (or a client that disconnects) stops the prompt at the next layer, within about half a
   second, and the cache goes back exactly to the start of the interrupted prefill window.
 
-**Known limits (preview)**
+**Known limits**
 
 - **One reply decodes at a time**: several conversations share the GPUs in turns (see above), not in one batch, so the
   total output speed does not grow with the number of conversations; a switch between two long replies costs ~0.3 s
@@ -95,7 +95,7 @@ own `chat_template.jinja`. Loading takes about 60 s with the files in the page c
 
 ## Docker
 
-- GLM-5.3-Flash (preview): mount the `bpx03/GLM-5.3-Flash-INT4-QEngine` directory, e.g.
+- GLM-5.3-Flash: mount the `bpx03/GLM-5.3-Flash-INT4-QEngine` directory, e.g.
   `-v /path/to/GLM-5.3-Flash-INT4-QEngine:/app/models/glm:ro -e QE_MODEL=/app/models/glm`. The experts are pinned in
   host RAM (about 157 GB), so `--ipc=host --ulimit memlock=-1` matter here. Engine settings go in with `-e`
   (`-e GLM_CPU_ISA=avx2`), server flags in `QE_EXTRA_ARGS` (`--split 704,704,640`).
@@ -105,7 +105,7 @@ own `chat_template.jinja`. Loading takes about 60 s with the files in the page c
 The [common settings](../advanced.md#common-settings) apply (`--max-ctx`, `--devices` / `QE_DEVICES`, `--reasoning-effort`, `--thinking-budget`,
 `--temperature`, `--top-p`, `--served-name`, `--host`, `--port`, `--metrics-port`); presence / frequency penalties,
 `--vision` and `--disk-cache` do not; activation steering (`QE_STEER*`) does. The engine's own switches are environment variables; a few more are in
-[docs/advanced.md](../advanced.md#glm-53-flash-preview).
+[docs/advanced.md](../advanced.md#glm-53-flash).
 
 | setting | default | what it does |
 |---|---|---|

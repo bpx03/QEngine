@@ -1,8 +1,8 @@
-# DeepSeek-V4.1-Flash (preview)
+# DeepSeek-V4.1-Flash
 
 Back to the [README](../../README.md). Settings for every model: [common settings](../advanced.md#common-settings).
 
-**DeepSeek-V4.1-Flash** (preview), run from the third-party Maya-S GGUF files as they are
+**DeepSeek-V4.1-Flash**, run from the third-party Maya-S GGUF files as they are
 ([peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF)): a large sparse
 mixture-of-experts model (384 routed experts per layer, Engram n-gram memory, compressed sparse attention) on three
 24 GB cards plus about 170 GB of host RAM, with a DSpark draft model, 262K context. RTX 3000 / 4000 series only.
@@ -13,7 +13,7 @@ mixture-of-experts model (384 routed experts per layer, Engram n-gram memory, co
 
 DeepSeek-V4.1-Flash-1017: 40 layers, 384 routed experts per layer plus a shared expert, Engram n-gram memory tables and
 compressed sparse attention. QEngine runs it on three 24 GB cards plus host RAM, with the DSpark draft model for
-speculative decoding. It is a preview in 1.6: it runs in the same server and API as the other models, with the
+speculative decoding. It runs in the same server and API as the other models, with the
 limits listed below.
 
 **Model files.** I do not ship weights for this model. QEngine runs from the **Maya-S GGUF files** on Hugging Face
@@ -97,7 +97,7 @@ is ready about 41 s after start with the files in the page cache.
   archive, K/V pool, prefix entries, passes). A conversation that has to be computed again because it left the archive
   shows up as a refill, counted with the prefill.
 
-**Known limits (preview)**
+**Known limits**
 
 - Text only: no images. No logprobs, no presence / frequency penalty (the DSV4 sampler has none). Activation
   steering works with your own vectors (`QE_STEER` / `QE_STEER_DIR`: hidden size 5120, layers 0..39, or one shared
@@ -124,7 +124,7 @@ is ready about 41 s after start with the files in the page cache.
 
 ## Docker
 
-- DeepSeek-V4.1-Flash (preview): mount the folder that holds both `Maya-S/` and `dspark/` and point `QE_MODEL` at
+- DeepSeek-V4.1-Flash: mount the folder that holds both `Maya-S/` and `dspark/` and point `QE_MODEL` at
   `Maya-S`, e.g. `-v /path/to/DeepSeek-V4.1-Flash-1017-GGUF:/app/models/dsv4:ro -e QE_MODEL=/app/models/dsv4/Maya-S`.
   Symbolic links inside the mount must resolve inside the container (mount their targets at the same paths). The
   image carries the DSV4 engine built for sm_86 only (it runs on sm_89 cards as is). Engine settings go in with `-e`
@@ -134,7 +134,7 @@ is ready about 41 s after start with the files in the page cache.
 
 The [common settings](../advanced.md#common-settings) apply (`--max-ctx`, `--think`, `--reasoning-effort`, `--thinking-budget`, `--temperature`,
 `--top-p`, `--served-name`, `--host`, `--port`, `--metrics-port`); presence / frequency penalties and `--vision` do
-not; activation steering (`QE_STEER*`) does. The full list is in [docs/advanced.md](../advanced.md#deepseek-v41-flash-preview).
+not; activation steering (`QE_STEER*`) does. The full list is in [docs/advanced.md](../advanced.md#deepseek-v41-flash).
 
 | setting | default | what it does |
 |---|---|---|
@@ -147,7 +147,7 @@ not; activation steering (`QE_STEER*`) does. The full list is in [docs/advanced.
 | `--no-prefix-share` | off | off-switch: no shared copies of system prompts |
 | `--no-dspark` | off | off-switch: decode without the draft model (much slower) |
 | `--engine-args "<flags>"` | – | engine flags, e.g. `--cpu-threads N` (default 24), `--reserve-gb X` (VRAM left free per card, default 0.6) |
-| `DSV4_EGMIRROR` | off | faster long prompts on btrfs / XFS through reflink copies of the two Engram shards ([docs](../advanced.md#deepseek-v41-flash-preview)) |
+| `DSV4_EGMIRROR` | off | faster long prompts on btrfs / XFS through reflink copies of the two Engram shards ([docs](../advanced.md#deepseek-v41-flash)) |
 
 ## Benchmarks
 

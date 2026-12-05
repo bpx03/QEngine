@@ -1,10 +1,8 @@
-# Qwen4-35B-A3B
-
-<!-- DRAFT for 1.7.0: numbers marked TBD come from the final pre-release table; HF repo names are proposals until upload. -->
+# Qwen4-35B-A3B (preview)
 
 Qwen4-35B-A3B is a mixture-of-experts model: 35B parameters, about 3B active per token (256 experts, 8 per token),
 40 layers, hidden size 2048, Gated DeltaNet layers plus sparse-attention (QSA) layers, one MTP head and a vision tower.
-QEngine runs it on one 24 GB card, or on two cards with or without GPU P2P.
+QEngine runs it on one 24 GB card, or on two cards with or without GPU P2P. It is a preview in 1.7: the model came out on December 4, 2026, and it was checked with the gates listed on this page, not with the full release suites of the other models.
 
 ## How it runs
 

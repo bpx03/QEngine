@@ -1,8 +1,8 @@
-# Inkling-2-Mini (preview)
+# Inkling-2-Mini
 
 Back to the [README](../../README.md). Settings for every model: [common settings](../advanced.md#common-settings).
 
-**Inkling-2-Mini** (preview), run from Thinking Machines' official checkpoint
+**Inkling-2-Mini**, run from Thinking Machines' official checkpoint
 [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (NVFP4 / MXFP8 experts as
 shipped) plus two small files of mine ([bpx03/Inkling-2-Mini-QEngine](https://huggingface.co/bpx03/Inkling-2-Mini-QEngine):
 INT8 dense attention weights and a trained DSpark drafter): a looped sparse mixture-of-experts model (26.4B
@@ -17,7 +17,7 @@ Thinking Machines' Inkling 2 Mini: 24 layers of which layers 6-17 run three time
 sparse mixture of experts (26.4B parameters, 3.4B active per token) with NVFP4 experts in layers 0-19 and MXFP8 in
 20-23, sliding-window attention (1,024 tokens) on 40 of the 48 applications and full attention on 8, and its own chat
 format. QEngine runs the text part with its own engine (`src/inkling`): on one 24 GB card, or split over two cards
-with tensor parallelism. It is a preview in 1.6: same server and API as the other models, with the limits below.
+with tensor parallelism. Same server and API as the other models, with the limits below.
 
 **Model files.** The official checkpoint, read as it is (I tested revision `b85c3cfa`, about 19 GB), plus two files of
 mine next to it in the same directory (about 1.3 GB):
@@ -78,7 +78,7 @@ server is ready about 9 s (one card) or 15 s (2 cards) after start with the file
   and presence / frequency penalties are picked on the CPU without drafts. `INK_SAMP_DEV=0` puts all filters on the
   CPU.
 
-**Known limits (preview)**
+**Known limits**
 
 - Text only: an image part is answered with `[image omitted: this server runs without vision]` in its place.
 - No structured output and no logprobs (HTTP 400); `tool_choice` `required` / named are not supported (`none` works:
@@ -116,7 +116,7 @@ prompt that needs its room does not wait for the copy.
 
 ## Docker
 
-- Inkling-2-Mini (preview): mount the model directory with `dense8.safetensors` and `mtp_qe.safetensors` in it, e.g.
+- Inkling-2-Mini: mount the model directory with `dense8.safetensors` and `mtp_qe.safetensors` in it, e.g.
   `-v /path/to/Inkling-2-Mini:/app/models/inkling:ro -e QE_MODEL=/app/models/inkling`. It runs on one card (the first
   of `--gpus`) unless `QE_GPUS` / `QE_DEVICES` name the cards (`-e QE_GPUS=0,1`: two cards, needs GPU P2P; compose
   passes both from your shell and leaves them empty otherwise, so it also runs on one card). The image
@@ -129,7 +129,7 @@ The [common settings](../advanced.md#common-settings) apply (`--max-ctx`, `--rea
 `--disk-cache` and `--thinking-budget` do not; activation steering (`QE_STEER*`, hidden size 2304, layers 0..47 = layer
 visits; see [Activation steering](../advanced.md#activation-steering)) does, with your own vectors (none is included for
 this model). The engine's other switches are in
-[docs/advanced.md](../advanced.md#inkling-2-mini-preview).
+[docs/advanced.md](../advanced.md#inkling-2-mini).
 
 | setting | default | what it does |
 |---|---|---|

@@ -19,12 +19,12 @@ structured output, scheduling and caching.
 | model | cards | weights | single-stream decode, narrative / code (tok/s) | prefill, 10K / 90K-token prompt (tok/s) | quality against a reference |
 |---|---|---|---:|---:|---|
 | [Qwen3.8-Flash-Next](docs/models/qwen3.8-flash-next.md) | 2 or more (tuned for 3 and 2) | [bpx03/Qwen3.8-Flash-Next-QEngine](https://huggingface.co/bpx03/Qwen3.8-Flash-Next-QEngine) | 310 / 452 | 8,254 / 8,390 | next-token KL 0.114 against BF16, top-1 agreement 89.6 % |
-| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1 × 24 GB, or 2 (P2P not needed) | A (dense INT8, default): [bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine); B (dense INT4, faster): [bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine) | 2 cards: 405 / 491 (B: 435 / 519); 1 card: 301 / 355 (B: 339 / 395) | 2 cards (D3): ~17,000 / ~18,300 (time to first token 0.54-0.62 / 4.71-5.20 s); 1 card: 10,890 / 9,774 | next-token KL 0.088 against BF16, top-1 agreement 88.9 % (B: 0.131, 85.4 %) |
+| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) (preview) | 1 × 24 GB, or 2 (P2P not needed) | A (dense INT8, default): [bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine); B (dense INT4, faster): [bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine) | 2 cards: 405 / 491 (B: 435 / 519); 1 card: 301 / 355 (B: 339 / 395) | 2 cards (D3): ~17,000 / ~18,300 (time to first token 0.54-0.62 / 4.71-5.20 s); 1 card: 10,890 / 9,774 | next-token KL 0.088 against BF16, top-1 agreement 88.9 % (B: 0.131, 85.4 %) |
 | [Qwen3.8-27B](docs/models/qwen3.8-27b.md) | 3 (tuned), 2, 1 as an experiment | [RedHatAI/Qwen3.8-27B-INT4](https://huggingface.co/RedHatAI/Qwen3.8-27B-INT4) plus its MTP head; INT8 opt-in: [bpx03/Qwen3.8-27B-INT8-QEngine](https://huggingface.co/bpx03/Qwen3.8-27B-INT8-QEngine) | 275 / 524 | 6,188 / 4,994 | next-token KL 0.0154 against BF16, top-1 agreement 95.3 % |
-| [DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md) (preview) | 3 × 24 GB plus about 170 GB of host RAM; RTX 3000 / 4000 series only | [peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF) (third-party Maya-S GGUF files, as they are) | 88 / 120 | 4,217 / 4,895 | negative log-likelihood 1.635 on my test texts (no full-precision reference fits on this machine) |
-| [GLM-5.3-Flash](docs/models/glm-5.3-flash.md) (preview) | 3 × 24 GB plus about 192 GB of host RAM | [bpx03/GLM-5.3-Flash-INT4-QEngine](https://huggingface.co/bpx03/GLM-5.3-Flash-INT4-QEngine) (my INT4 quant) | 110 / 92 | 2,920 / 3,572 | next-token KL 0.59 against the official FP8 model (three prompts: 0.45-0.77) |
-| [gpt-oss-120B](docs/models/gpt-oss-120b.md) (preview) | 3 × 24 GB, all in VRAM; compute capability 8.6 (8.9 runs, untested) | [openai/gpt-oss-120b](https://huggingface.co/openai/gpt-oss-120b) (OpenAI's checkpoint as it is) | 301 / 301 | 13,280 / 5,055 | next-token KL 0.118 against an fp32 reference of the model, top-1 agreement 86.9 % |
-| [Inkling-2-Mini](docs/models/inkling-2-mini.md) (preview) | 1 × 24 GB, or 2 with GPU P2P; compute capability 8.6 only | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) plus two small files: [bpx03/Inkling-2-Mini-QEngine](https://huggingface.co/bpx03/Inkling-2-Mini-QEngine) | 2 cards: 230 / 330; 1 card: 162 / 223 | 2 cards: 9,430 / 8,860; 1 card: 6,186 / 4,945 | next-token KL 0.00539 against an fp32 reference of the model, top-1 agreement 97.6 % (the official bf16 forward: 0.00592) |
+| [DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md) | 3 × 24 GB plus about 170 GB of host RAM; RTX 3000 / 4000 series only | [peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF) (third-party Maya-S GGUF files, as they are) | 88 / 120 | 4,217 / 4,895 | negative log-likelihood 1.635 on my test texts (no full-precision reference fits on this machine) |
+| [GLM-5.3-Flash](docs/models/glm-5.3-flash.md) | 3 × 24 GB plus about 192 GB of host RAM | [bpx03/GLM-5.3-Flash-INT4-QEngine](https://huggingface.co/bpx03/GLM-5.3-Flash-INT4-QEngine) (my INT4 quant) | 110 / 92 | 2,920 / 3,572 | next-token KL 0.59 against the official FP8 model (three prompts: 0.45-0.77) |
+| [gpt-oss-120B](docs/models/gpt-oss-120b.md) | 3 × 24 GB, all in VRAM; compute capability 8.6 (8.9 runs, untested) | [openai/gpt-oss-120b](https://huggingface.co/openai/gpt-oss-120b) (OpenAI's checkpoint as it is) | 301 / 301 | 13,280 / 5,055 | next-token KL 0.118 against an fp32 reference of the model, top-1 agreement 86.9 % |
+| [Inkling-2-Mini](docs/models/inkling-2-mini.md) | 1 × 24 GB, or 2 with GPU P2P; compute capability 8.6 only | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) plus two small files: [bpx03/Inkling-2-Mini-QEngine](https://huggingface.co/bpx03/Inkling-2-Mini-QEngine) | 2 cards: 230 / 330; 1 card: 162 / 223 | 2 cards: 9,430 / 8,860; 1 card: 6,186 / 4,945 | next-token KL 0.00539 against an fp32 reference of the model, top-1 agreement 97.6 % (the official bf16 forward: 0.00592) |
 
 Measured on my machine (3× RTX 3090, 24 GB, PCIe 4.0 x16, GPU P2P on), the QEngine 1.5.0 release-candidate builds
 with their default settings and the club-3090 benchmark tools (November 19, 2026); Qwen4-35B-A3B with the 1.7.0 pre-release build (December 4, 2026); Inkling-2-Mini with the 1.6.0
@@ -114,7 +114,7 @@ docker run -d --name qengine --restart unless-stopped --gpus all --ipc=host --ul
   (`QE_METRICS_HOST_PORT`, 9393). The server has no API keys, so anyone who can reach that port can use it: set
   `QE_HOST_PORT=127.0.0.1:8080` to keep it on this machine, or put it behind a firewall or an authenticating proxy.
   `QE_VISION_BUILD=0` builds the text-only image, `QE_REVISION` sets the build hash.
-- DeepSeek-V4.1-Flash, GLM-5.3-Flash, gpt-oss-120B and Inkling-2-Mini (previews): the mount and the settings are under
+- DeepSeek-V4.1-Flash, GLM-5.3-Flash, gpt-oss-120B and Inkling-2-Mini: the mount and the settings are under
   "Docker" on each model page. The DSV4, GLM, gpt-oss and Inkling engines add cuBLAS to the image.
 - Build it yourself: `docker build -t qengine .` (with vision), `--build-arg VISION=0` (text only),
   `--build-arg CUDA_ARCHS=86` (RTX 3090 code only, faster build), `--build-arg REVISION=$(git rev-parse HEAD)` (the
@@ -168,7 +168,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 }'
 ```
 
-The served names are `qwen3.8-flash-next-qengine` and `qwen3.8-27b-qengine` (the previews: `deepseek-v4.1-flash-qengine`, `glm-5.3-flash-qengine`, `gpt-oss-120b-qengine`, `inkling-2-mini-qengine`; `--served-name` changes it).
+The served names are `qwen3.8-flash-next-qengine`, `qwen3.8-27b-qengine`, `qwen4-35b-a3b-qengine` (checkpoint B: `qwen4-35b-a3b-qengine-int4`) (and `deepseek-v4.1-flash-qengine`, `glm-5.3-flash-qengine`, `gpt-oss-120b-qengine`, `inkling-2-mini-qengine`; `--served-name` changes it).
 For **Claude Code**, set `ANTHROPIC_BASE_URL=http://127.0.0.1:8080` and `CLAUDE_CODE_ATTRIBUTION_HEADER=0`.
 
 ### 5. Behind llama-swap (or another model switcher)
@@ -323,6 +323,10 @@ More symptoms and log lines: [docs/advanced.md](docs/advanced.md#troubleshooting
 
 Each model has its own page now; these headings keep older links working.
 
+### Qwen4-35B-A3B (preview)
+
+[docs/models/qwen4-35b-a3b.md](docs/models/qwen4-35b-a3b.md): how it runs on one or two cards, the two checkpoints, D3 prefill for long prompts, images, settings, benchmarks, limits.
+
 ### Qwen3.8-Flash-Next
 
 [docs/models/qwen3.8-flash-next.md](docs/models/qwen3.8-flash-next.md): how it runs, model files, precision, context up to 1M, KV cache in host RAM, settings, benchmarks.
@@ -331,19 +335,19 @@ Each model has its own page now; these headings keep older links working.
 
 [docs/models/qwen3.8-27b.md](docs/models/qwen3.8-27b.md): verify head, release files, <a id="dflash2-block-drafter-27b-on-when-it-fits"></a>[DFlash2 block drafter](docs/models/qwen3.8-27b.md#dflash2-block-drafter-27b-on-when-it-fits), <a id="int8-weights-27b-opt-in-experimental"></a>[INT8 weights](docs/models/qwen3.8-27b.md#int8-weights-27b-opt-in-experimental), <a id="long-documents-27b-opt-in"></a>[long documents](docs/models/qwen3.8-27b.md#long-documents-27b-opt-in), settings, benchmarks. <a id="both-models-context-and-the-kv-archive"></a>Context and the KV archive of both Qwen models: [docs/api.md](docs/api.md#both-models-context-and-the-kv-archive).
 
-### DeepSeek-V4.1-Flash (preview)
+### DeepSeek-V4.1-Flash
 
 [docs/models/deepseek-v4.1-flash.md](docs/models/deepseek-v4.1-flash.md)
 
-### GLM-5.3-Flash (preview)
+### GLM-5.3-Flash
 
 [docs/models/glm-5.3-flash.md](docs/models/glm-5.3-flash.md)
 
-### gpt-oss-120B (preview)
+### gpt-oss-120B
 
 [docs/models/gpt-oss-120b.md](docs/models/gpt-oss-120b.md)
 
-### Inkling-2-Mini (preview)
+### Inkling-2-Mini
 
 [docs/models/inkling-2-mini.md](docs/models/inkling-2-mini.md)
 
@@ -359,11 +363,11 @@ turn end, template markers, failure handling, logs, monitoring.
 
 ## Settings
 
-<a id="both-models"></a>Common settings: [docs/advanced.md](docs/advanced.md#common-settings). Per model: <a id="qwen38-flash-next-1"></a>[Qwen3.8-Flash-Next](docs/models/qwen3.8-flash-next.md#settings), <a id="qwen38-27b-1"></a>[Qwen3.8-27B](docs/models/qwen3.8-27b.md#settings), <a id="deepseek-v41-flash-preview-1"></a>[DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md#settings), <a id="glm-53-flash-preview-1"></a>[GLM-5.3-Flash](docs/models/glm-5.3-flash.md#settings), <a id="gpt-oss-120b-preview-1"></a>[gpt-oss-120B](docs/models/gpt-oss-120b.md#settings), <a id="inkling-2-mini-preview-1"></a>[Inkling-2-Mini](docs/models/inkling-2-mini.md#settings).
+<a id="both-models"></a>Common settings: [docs/advanced.md](docs/advanced.md#common-settings). Per model: [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md#settings), <a id="qwen38-flash-next-1"></a>[Qwen3.8-Flash-Next](docs/models/qwen3.8-flash-next.md#settings), <a id="qwen38-27b-1"></a>[Qwen3.8-27B](docs/models/qwen3.8-27b.md#settings), <a id="deepseek-v41-flash-1"></a>[DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md#settings), <a id="glm-53-flash-1"></a>[GLM-5.3-Flash](docs/models/glm-5.3-flash.md#settings), <a id="gpt-oss-120b-1"></a>[gpt-oss-120B](docs/models/gpt-oss-120b.md#settings), <a id="inkling-2-mini-1"></a>[Inkling-2-Mini](docs/models/inkling-2-mini.md#settings).
 
 ## Benchmarks
 
-[docs/benchmarks.md](docs/benchmarks.md): the method. Per model: <a id="qwen38-flash-next-2"></a>[Qwen3.8-Flash-Next](docs/models/qwen3.8-flash-next.md#benchmarks), <a id="qwen38-27b-2"></a>[Qwen3.8-27B](docs/models/qwen3.8-27b.md#benchmarks), <a id="deepseek-v41-flash-preview-2"></a>[DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md#benchmarks), <a id="glm-53-flash-preview-2"></a>[GLM-5.3-Flash](docs/models/glm-5.3-flash.md#benchmarks), <a id="gpt-oss-120b-preview-2"></a>[gpt-oss-120B](docs/models/gpt-oss-120b.md#benchmarks), <a id="inkling-2-mini-preview-2"></a>[Inkling-2-Mini](docs/models/inkling-2-mini.md#benchmarks).
+[docs/benchmarks.md](docs/benchmarks.md): the method. Per model: [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md#benchmarks), <a id="qwen38-flash-next-2"></a>[Qwen3.8-Flash-Next](docs/models/qwen3.8-flash-next.md#benchmarks), <a id="qwen38-27b-2"></a>[Qwen3.8-27B](docs/models/qwen3.8-27b.md#benchmarks), <a id="deepseek-v41-flash-2"></a>[DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md#benchmarks), <a id="glm-53-flash-2"></a>[GLM-5.3-Flash](docs/models/glm-5.3-flash.md#benchmarks), <a id="gpt-oss-120b-2"></a>[gpt-oss-120B](docs/models/gpt-oss-120b.md#benchmarks), <a id="inkling-2-mini-2"></a>[Inkling-2-Mini](docs/models/inkling-2-mini.md#benchmarks).
 
 ### Quality
 
