@@ -26,6 +26,7 @@
 #include "../kernels/comm.cuh"
 #include "../kernels/gemv.cuh"
 #include "../kernels/ops.cuh"
+#include "ngram_fmt.h"
 #include "../kernels/sample.cuh"
 #include "../kernels/head4r.cuh"
 #include "../safetensors.h"
@@ -110,6 +111,7 @@ constexpr int PLE_LAYER = 1, PLE_HEADS = 16, PLE_DIM = 128, PLE_CONV = 4, PLE_DI
 constexpr int PLE_LAYER = 1, PLE_HEADS = 16, PLE_DIM = 160, PLE_CONV = 4, PLE_DIL = 3, NGRAM_ROWS = 2500012;
 #endif
 static_assert(PLE_HEADS * PLE_DIM == H, "PLE: ple_embed_dim = hidden_size");
+static_assert(PLE_DIM == NGRAM_DIM, "ngram_fmt.h");
 #if defined(QE_Q35) && defined(QE_PFM)
 constexpr int PFM = QE_PFM;            // (-DQE_PFM=n: another chunk size, experiments)
 #elif defined(QE_Q35)
@@ -373,12 +375,15 @@ struct Layer {
 };
 
 
+// n-gram table formats (FLASH_NGRAM=bf16 | int8 | q6 | q5 | q4g32): ngram_fmt.h
 struct NgramDev {          // n-gram table for the device-side gather (pinned + mapped host memory)
     const bf16* shard[128];
-    const uint8_t* q8[128];  // INT8 table (FLASH_NGRAM=int8): rows of 160 int8 + fp16 scale (NGRAM_Q8_ROW bytes)
-    int is8 = 0;
+    const uint8_t* q8[128];  // quantized table (fmt != NG_BF16): byte rows of ngram_row_bytes(fmt)
+    int is8 = 0;             // a quantized table (any fmt but NG_BF16)
+    int fmt = NG_BF16;       // NgramFmt
     // FLASH_NGRAM_STAGE=1 (table not pinned): the step's row ids go to the host (req, mapped), a host thread copies the
-    // rows into the mapped staging buffer (stage, [MAXM * 16][NGRAM_Q8_ROW]) and the kernels read them from there
+    // rows into the mapped staging buffer (stage, [MAXM * 16][NGRAM_Q8_ROW]: one row of any quantized format per slot)
+    // and the kernels read them from there
     long long* req = nullptr;
     const uint8_t* stage = nullptr;
     unsigned* flags = nullptr;  // [0] request seq (GPU), [1] done seq (host), [2] rows requested
@@ -428,21 +433,19 @@ inline std::string ckpt_dims_mismatch(const SafeTensors& st) {
              H, LAYERS);
     return b;
 }
-constexpr int NGRAM_Q8_ROW = PLE_DIM + 2;  // INT8 n-gram row: 160 int8, then the fp16 scale (x = q * scale)
+constexpr int NGRAM_Q8_ROW = PLE_DIM + 2;  // INT8 n-gram row: 160 int8, then the fp16 scale (x = q * scale); the
+                                           // largest quantized row, so also the staging slot size
 struct HostTables {        // shared by the workers (host memory)
     const bf16* embed = nullptr;     // mapped pinned [vocab][2560]
     std::vector<const bf16*> ngram;  // 128 shards [2500012][160] (mmap)
-    std::vector<const uint8_t*> ngram8;  // FLASH_NGRAM=int8: 128 shards [2500012][162] (tools/convert_ngram_int8.py)
+    std::vector<const uint8_t*> ngram8;  // quantized table (FLASH_NGRAM=int8|q6|q5|q4g32): 128 shards of byte rows
+    int ngfmt = NG_BF16, ngrb = PLE_DIM * 2;  // its NgramFmt and row bytes (ngram_row_bytes)
     long long mult[3] = {0, 0, 0};
     long long vsz[PLE_HEADS] = {}, voff[PLE_HEADS] = {};
-    // one table row -> out[160] (bf16), from the INT8 table when it is loaded
+    // one table row -> out[160] (bf16), from the quantized table when it is loaded
     void row(long long r, bf16* out) const {
         if (!ngram8.empty()) {
-            const uint8_t* q = ngram8[r / NGRAM_ROWS] + (size_t)(r % NGRAM_ROWS) * NGRAM_Q8_ROW;
-            __half_raw hr;
-            hr.x = (unsigned short)(q[PLE_DIM] | (q[PLE_DIM + 1] << 8));
-            const float sc = __half2float(__half(hr));
-            for (int i = 0; i < PLE_DIM; i++) out[i] = __float2bfloat16((float)(int8_t)q[i] * sc);
+            ngram_row_dec(ngram8[r / NGRAM_ROWS] + (size_t)(r % NGRAM_ROWS) * ngrb, ngfmt, out);
         } else {
             memcpy(out, ngram[r / NGRAM_ROWS] + (size_t)(r % NGRAM_ROWS) * PLE_DIM, PLE_DIM * 2);
         }

@@ -20,6 +20,7 @@ empty value as set, and a malformed `QE_GEN_TURNS_TOKENS` stops the start. In Do
   - [Large prefill batches: `FLASH_PFB_BIG`](#large-prefill-batches-flash_pfb_big)
   - [KV cache in host RAM (Flash-Next)](#kv-cache-in-host-ram-flash-next)
   - [Disk mode for the n-gram table](#disk-mode-for-the-n-gram-table)
+  - [Low-bit n-gram table](#low-bit-n-gram-table)
   - [Image input](#image-input)
   - [Context up to 1M tokens (YaRN, opt-in)](#context-up-to-1m-tokens-yarn-opt-in)
   - [Qwen4-35B-A3B](#qwen4-35b-a3b)
@@ -88,8 +89,8 @@ keep-alive and the log file are under [Failure handling](#failure-handling-and-h
 | `FLASH_PF_STAGE_SKIP` | `1` | A large prefill batch copies only the host-backed expert groups that have no live copy in the expert cache; the others are read from their cache slot (same weights: identical results). Such batches run without a CUDA graph. With the KV cache in RAM at 1M on 3 cards a 4096-row pass staged 5.6 instead of 11.2 GB: 620 -> 530 ms, a 31K prompt 5.3 -> 4.2 s; KV in VRAM 31K 4.6 -> 4.0 s. | `0` stages every host-backed group again (graph replays). |
 | `FLASH_PF_STAGE_XMB` | `1024` (`2048` on `FLASH_PAR=pp` stages) | Size cap (MB per card) of the ring that stages host-backed expert groups for large prefill batches. The part above 512 MB is lent to the expert cache between large prefill batches and taken back for each one. It matters on 2 cards, where about half of the expert groups live in host RAM; on 3 cards 512 MB already hold a layer. | `0` restores the fixed 512 MB ring (to rule it out while debugging); otherwise leave it. |
 | `FLASH_PF_STAGE_MIN` | `1024` with peer access when the staging ring holds a whole layer's host-backed expert groups (3 cards), else `2048` | Prefill batches of at least this many rows (and at least two 512-row chunks) copy their host-backed expert groups into the staging ring beside the compute; shorter ones read them straight from host RAM inside the MoE kernels. On 3 cards with peer access, appends of 1,024-2,047 tokens to a long conversation (the agent case) now stage: a 1,024-token turn on a 90K conversation 193-229 -> 179-181 ms to the first token, on 16K about 3 % faster, same output. Without peer access, or on 2 cards where the ring does not hold a layer, staging these batches is slower, so they keep `2048`. | `2048` restores the earlier threshold. |
-| `FLASH_NGRAM` | auto | n-gram embedding table: `int8` when `ngram_int8.safetensors` exists in the model directory, else `bf16`. | Set `bf16` to force the BF16 table (needs the original shard and 102 GB of pinned RAM). |
-| `FLASH_NGRAM_PIN` | set by the host-RAM plan (`1` when the table fits) | `0`: disk mode, the INT8 n-gram table is read through the file mapping instead of being pinned; `1`: pinned even if the plan says it does not fit (see [Host memory](hardware.md#host-memory-flash-next); measurements under [Disk mode](#disk-mode-for-the-n-gram-table)). | Leave unset: the start-up picks it from the RAM. |
+| `FLASH_NGRAM` | auto | n-gram embedding table: `int8` when `ngram_int8.safetensors` exists in the model directory, else a low-bit copy (`q6`, `q5`, `q4g32`) when one is the only table there, else `bf16`. | `q6` uses the 6-bit copy (39.0 GB pinned instead of 51.8 GB, same quality within noise; see [Low-bit n-gram table](#low-bit-n-gram-table)). `bf16` forces the BF16 table (needs the original shard and 102 GB of pinned RAM). |
+| `FLASH_NGRAM_PIN` | set by the host-RAM plan (`1` when the table fits) | `0`: disk mode, the quantized n-gram table (INT8 or a low-bit copy) is read through the file mapping instead of being pinned; `1`: pinned even if the plan says it does not fit (see [Host memory](hardware.md#host-memory-flash-next); measurements under [Disk mode](#disk-mode-for-the-n-gram-table)). | Leave unset: the start-up picks it from the RAM. |
 | `QE_NUMA` | unset | Machines with several NUMA nodes (both models): the nodes of the pinned host buffers (n-gram table, host-backed experts, staging buffers), e.g. `0,1,2,3`; several nodes interleave the pages, one prefers it. Unset: each card's node from sysfs, and when sysfs does not know it (`numa_node` -1, `GPU NUMA ID: N/A` in `nvidia-smi topo -m`, seen on Threadripper Pro boards set to several nodes) the pages are interleaved over all nodes, logged once at start. No effect on a single-node machine. | Set it to keep the buffers on chosen nodes. |
 | `FLASH_WEIGHTS_COLD` | `1` | After the load, the engine drops the page cache of the model files it no longer reads: every weight file, and the n-gram table file too when the table is pinned. In disk mode the table's file is kept, so the weights' page cache (about 70 GB, read last) no longer pushes the table out. The mappings stay valid; nothing reads them during serving. | `0` keeps the page cache (only to rule it out); it also turns off the load-time drop (`QE_LOAD_DROP`). |
 | `FLASH_TP_SPIN_US` | `5000` | Tensor parallel: µs a helper thread (one per card after the first) spins after its last job before it sleeps until the next one. The jobs of a decode step and consecutive steps come within this window, so serving speed is unchanged, and an idle server uses no CPU (1.3.4.2 and earlier: one core per helper). | `-1` spins all the time (the old behaviour). |
@@ -250,7 +251,7 @@ takes up to 886 MB per card, only while long contexts run (`FLASH_KV_CACHE_BLOCK
 
 ### Disk mode for the n-gram table
 
-`FLASH_NGRAM_PIN=0` (INT8 table only): the 52 GB n-gram table is not pinned. It stays in the file mapping, and each
+`FLASH_NGRAM_PIN=0` (a quantized table only: INT8 or a low-bit copy): the 52 GB (q6: 39 GB) n-gram table is not pinned. It stays in the file mapping, and each
 step a host thread copies the rows it needs (from the page cache, or from disk on a miss) into a small pinned buffer.
 Since 1.3.4 the start-up also picks this mode by itself when the table does not fit the machine's RAM (the host-RAM
 plan, see [Host memory](hardware.md#host-memory-flash-next)); it no longer needs the NVIDIA open kernel modules
@@ -267,6 +268,45 @@ Cold, every n-gram row that is not in the page cache is a random 4 KB disk read 
 the cold run, 0.22 s pinned). With more free RAM the page cache keeps more of the table and the numbers move toward
 the warm row. Since 1.3.4.3 the engine drops the weight files' page cache after the load (`FLASH_WEIGHTS_COLD`), so the table is
 the only model file that competes for the page cache.
+
+### Low-bit n-gram table
+
+The INT8 table is the largest single use of host RAM. `tools/convert_ngram_lowbit.py` makes smaller copies of it
+(from `ngram_int8.safetensors`, 30-45 min with 6 workers; `--verify N` re-checks sampled rows byte for byte):
+
+```bash
+python3 tools/convert_ngram_lowbit.py --format q6 --verify 64   # -> ngram_q6.safetensors (39.0 GB)
+```
+
+Start with `FLASH_NGRAM=q6`. The file must be in the model directory: the engine finds the table by tensor name among
+the directory's `.safetensors` files. With Docker, copy it into the model directory on the host: a bind mount of the
+file alone into the read-only model mount fails at container start. Once `ngram_int8.safetensors` is deleted, the q6
+copy is used without the setting.
+The pinned table and disk mode (`FLASH_NGRAM_PIN=0`) both take the format.
+
+| format | bytes / row | table | row error vs the INT8 rows (mean / p99) |
+|---|---:|---:|---|
+| `int8` | 162 | 51.8 GB | (0.66 % vs BF16) |
+| `q6`: 6-bit, fp16 scale per row | 122 | 39.0 GB | 2.66 / 3.61 % |
+| `q5`: 5-bit, fp16 scale per row | 102 | 32.6 GB | 5.30 / 7.20 % |
+| `q4g32`: 4-bit, fp16 scale per 32 values | 90 | 28.8 GB | 9.07 / 10.89 % |
+
+Next-token KL against BF16 on the reference set in [Quality](benchmarks.md#quality) (21 cases, 3× RTX 3090, 1.6.0),
+each format compared with INT8 case by case (two INT8 runs were bit-identical), bootstrap 95 % interval over the cases
+(`tools/flash_kl_compare.py` on the runs' `--work` directories):
+
+| table | mean KL | change vs INT8 [95 % CI] | WikiText-2 KL (10 cases) |
+|---|---:|---|---:|
+| `int8` | 0.1142 | | 0.1246 |
+| `q6` | 0.1152 | +0.0010 [-0.0038, +0.0075] | 0.1242 |
+| `q5` | 0.1158 | +0.0016 [-0.0048, +0.0073] | 0.1353 (+8.7 %, 8 of 10 cases worse) |
+| `q4g32` | 0.1268 | +0.0127 [+0.0034, +0.0238] | 0.1534 (+23 %) |
+
+`q6` is the one to use: within noise overall and flat on WikiText. `q5` loses on WikiText; `q4g32` is clearly worse.
+Speed is unchanged: on 3× RTX 3090, `q5` (the same decode work as `q6`) against INT8 was within the run-to-run spread
+of INT8 for decode, 10K / 90K prefill and a 4 × 50K agent test; on 4× RTX 5080 with 4-bit KV, `q6` against INT8 the
+same for prefill up to 270K and the agent test. On the 5080 box the 12.8 GB
+went to the archive (19.2 -> 30.2 GB) and pinned prefixes (3.2 -> 5.0 GB).
 
 ### Image input
 
@@ -1026,6 +1066,8 @@ cmake --build build --target qe_w8q
 python3 tools/convert_flash_next.py --mtp-int4 --int8 in_proj_qkv,in_proj_z,out_proj
 # 3. INT8 n-gram table -> models/Qwen3.8-Flash-Next-QE-INT4/ngram_int8.safetensors (51.8 GB)
 python3 tools/convert_ngram_int8.py
+#    optional: a 6-bit copy, 12.8 GB less pinned RAM (see "Low-bit n-gram table")
+#    python3 tools/convert_ngram_lowbit.py --format q6
 # 4. the three small files (shipped in data/flash-next/)
 cp data/flash-next/token_rank.bin data/flash-next/expert_prior.bin data/flash-next/cold_experts.json \
    models/Qwen3.8-Flash-Next-QE-INT4/
@@ -1298,7 +1340,7 @@ server/           app.py (OpenAI + Anthropic API, tool calls, grammars, scheduli
                   model_profile.py (per-model defaults), think_budget.py, vision.py, steering.py,
                   dashboard + qetop.py (monitoring), templates/ (chat template), run.sh
 tests/            regression tests (engines, server, kernels)
-tools/            model conversion (convert_flash_next.py, convert_ngram_int8.py, convert_ngram_fp8.py), reference dumps, draft vocabulary,
+tools/            model conversion (convert_flash_next.py, convert_ngram_int8.py, convert_ngram_lowbit.py, convert_ngram_fp8.py), KL against BF16 (flash_kl_ref.py, flash_kl_compare.py), reference dumps, draft vocabulary,
                   GLM-5.3-Flash data files (tools/glm/)
 bench/            serving_suite.py and the benchmark harness
 docs/             advanced.md: common settings, more settings, measurements, steering, troubleshooting;

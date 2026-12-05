@@ -6813,7 +6813,7 @@ void Worker::head_sample_b(int m, int* dst, const int* rs, const int* ext) {  //
 
 bool Worker::start_ngram_stage(const HostTables* ht, bool soft) {
     CUDA_CHECK(cudaSetDevice(dev_));
-    CHECK(!ht->ngram8.empty(), "FLASH_NGRAM_PIN=0 needs the INT8 n-gram table");
+    CHECK(!ht->ngram8.empty(), "FLASH_NGRAM_PIN=0 needs a quantized n-gram table (int8, q6, q5, q4g32)");
     if (ngp_.flags) return true;  // (already staged)
     const size_t rows = (size_t)MAXM * PLE_HEADS;
     long long* req = nullptr;
@@ -6886,8 +6886,8 @@ bool Worker::start_ngram_stage(const HostTables* ht, bool soft) {
             const int n = *(volatile int*)&flags[2];
             for (int i = 0; i < n; i++) {
                 const long long r = ((volatile long long*)req)[i];
-                memcpy(stage + (size_t)i * NGRAM_Q8_ROW, ht->ngram8[r / NGRAM_ROWS] + (size_t)(r % NGRAM_ROWS) * NGRAM_Q8_ROW,
-                       NGRAM_Q8_ROW);
+                memcpy(stage + (size_t)i * NGRAM_Q8_ROW, ht->ngram8[r / NGRAM_ROWS] + (size_t)(r % NGRAM_ROWS) * ht->ngrb,
+                       ht->ngrb);  // (slots of NGRAM_Q8_ROW, the largest quantized row)
             }
             __sync_synchronize();
             *(volatile unsigned*)&flags[1] = s2;
