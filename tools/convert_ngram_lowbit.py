@@ -16,6 +16,8 @@ U8 [2500012][row bytes]. Row layouts (value i = 0..159; the gather's 16 threads 
   x = (u - off) * scale.
 Scales: fp16(absmax * c / qmax) per row (q5, q6) or per 32 values (q4g32), with c the one of 19 values in
 [0.55, 1] that gives the smallest squared error (clip search; --no-clip: c = 1).
+Qwen4-35B-A3B: the INT8 table is [1250028][130] (128 values, the gather's 16 threads read 8 each); the same layouts
+scaled to 128 values: q6 98 B, q5 82 B, q4g32 72 B (sizes from the INT8 table).
 Row error vs the INT8 rows on 160K sampled rows (~/logs/ng4/ng4_err.py, 2026-11-29): q6 2.7 %, q5 5.5 %,
 q4g32 + clip 9.1 % mean relative (L2) error.
 
@@ -40,28 +42,9 @@ ap.add_argument("--no-clip", action="store_true")
 ap.add_argument("--verify", type=int, default=0)
 a = ap.parse_args()
 
-ROWS, DIM, NSH, SRB = 2500012, 160, 128, 162
+NSH = 128
 PRE = "model.language_model.layers.1.ple.ple_embedding."
-FMT = {  # bits, group, row bytes
-    "q6": (6, DIM, 122),
-    "q5": (5, DIM, 102),
-    "q4g32": (4, 32, 90),
-}
-BITS, G, RB = FMT[a.format]
-QMAX, OFF, NG = (1 << (BITS - 1)) - 1, 1 << (BITS - 1), DIM // G
-CLIP = [1.0] if a.no_clip else list(np.linspace(0.55, 1.0, 19))
 SRC = a.src or os.path.join(a.model, "ngram_int8.safetensors")
-OUT = a.out or os.path.join(a.model, f"ngram_{a.format}.safetensors")
-SHARDS = [int(s) for s in a.shards.split(",")] if a.shards else list(range(NSH))
-CH = 50000  # rows per chunk: ~200 MB of temporaries per worker
-LAYOUT = {
-    "q6": "per row: 80 B low nibbles (value i: byte i/2, low nibble for even i), 40 B high 2-bit plane (value i: byte "
-          "i/4, bits 2*(i%4)), fp16 scale; x = (u - 32) * scale",
-    "q5": "per row: 80 B low nibbles (value i: byte i/2, low nibble for even i), 20 B high-bit plane (value i: byte i/8, "
-          "bit i%8), fp16 scale; x = (u - 16) * scale",
-    "q4g32": "per row: 80 B nibbles (value i: byte i/2, low nibble for even i), 5 fp16 scales (value i: scale i/32); "
-             "x = (u - 8) * scale",
-}[a.format]
 
 
 def header(path):
@@ -71,6 +54,30 @@ def header(path):
 
 
 SH, SBASE = header(SRC)
+# rows and values per row from the INT8 table: Flash-Next [2500012][162] (160 values), Qwen4-35B [1250028][130] (128)
+ROWS, SRB = SH[PRE + "ngram_q8.shard_0"]["shape"]
+DIM = SRB - 2
+NIB = DIM // 2  # nibble plane bytes
+assert DIM % 32 == 0 and (DIM // 16) % 2 == 0, f"{SRC}: {DIM} values per row (the gather needs a multiple of 32)"
+FMT = {  # bits, group, row bytes (Flash-Next 122 / 102 / 90, Qwen4-35B 98 / 82 / 72)
+    "q6": (6, DIM, NIB + DIM // 4 + 2),
+    "q5": (5, DIM, NIB + DIM // 8 + 2),
+    "q4g32": (4, 32, NIB + DIM // 32 * 2),
+}
+BITS, G, RB = FMT[a.format]
+QMAX, OFF, NG = (1 << (BITS - 1)) - 1, 1 << (BITS - 1), DIM // G
+CLIP = [1.0] if a.no_clip else list(np.linspace(0.55, 1.0, 19))
+OUT = a.out or os.path.join(a.model, f"ngram_{a.format}.safetensors")
+SHARDS = [int(s) for s in a.shards.split(",")] if a.shards else list(range(NSH))
+CH = 50000  # rows per chunk: ~200 MB of temporaries per worker
+LAYOUT = {
+    "q6": f"per row: {NIB} B low nibbles (value i: byte i/2, low nibble for even i), {DIM // 4} B high 2-bit plane (value "
+          "i: byte i/4, bits 2*(i%4)), fp16 scale; x = (u - 32) * scale",
+    "q5": f"per row: {NIB} B low nibbles (value i: byte i/2, low nibble for even i), {DIM // 8} B high-bit plane (value i: "
+          "byte i/8, bit i%8), fp16 scale; x = (u - 16) * scale",
+    "q4g32": f"per row: {NIB} B nibbles (value i: byte i/2, low nibble for even i), {DIM // 32} fp16 scales (value i: "
+             "scale i/32); x = (u - 8) * scale",
+}[a.format]
 
 
 def src_offset(i):
@@ -104,7 +111,7 @@ def read_src(fd, i, r0, n):
     return d[:, :DIM].view(np.int8).astype(np.float32) * d[:, DIM:].copy().view(np.float16).astype(np.float32)
 
 
-def quant(x):  # float32 [n][160] -> uint8 [n][RB]
+def quant(x):  # float32 [n][DIM] -> uint8 [n][RB]
     n = x.shape[0]
     xr = x.reshape(n, NG, G)
     am = np.abs(xr).max(2, keepdims=True)
@@ -123,12 +130,12 @@ def quant(x):  # float32 [n][160] -> uint8 [n][RB]
     u = (bq.reshape(n, DIM) + OFF).astype(np.uint8)
     o = np.empty((n, RB), np.uint8)
     lo = u & 15
-    o[:, :80] = lo[:, 0::2] | (lo[:, 1::2] << 4)
+    o[:, :NIB] = lo[:, 0::2] | (lo[:, 1::2] << 4)
     if BITS == 5:
-        o[:, 80:100] = np.packbits((u >> 4) & 1, axis=1, bitorder="little")
+        o[:, NIB:NIB + DIM // 8] = np.packbits((u >> 4) & 1, axis=1, bitorder="little")
     elif BITS == 6:
         h = (u >> 4) & 3
-        o[:, 80:120] = h[:, 0::4] | (h[:, 1::4] << 2) | (h[:, 2::4] << 4) | (h[:, 3::4] << 6)
+        o[:, NIB:NIB + DIM // 4] = h[:, 0::4] | (h[:, 1::4] << 2) | (h[:, 2::4] << 4) | (h[:, 3::4] << 6)
     o[:, RB - 2 * NG:] = np.ascontiguousarray(bs.reshape(n, NG)).view(np.uint8)
     return o
 
@@ -137,11 +144,11 @@ def decode(d):  # independent of quant(): reads the row as a little-endian bit s
     n = d.shape[0]
     bits = np.unpackbits(d, axis=1, bitorder="little").astype(np.int32)  # [n][RB*8]
     w = 1 << np.arange(4)
-    u = (bits[:, :640].reshape(n, DIM, 4) * w).sum(2)  # nibble of value i = bits 4i..4i+3
+    u = (bits[:, :4 * DIM].reshape(n, DIM, 4) * w).sum(2)  # nibble of value i = bits 4i..4i+3
     if BITS == 5:
-        u += bits[:, 640:800] << 4  # high bit of value i = plane bit i
+        u += bits[:, 4 * DIM:5 * DIM] << 4  # high bit of value i = plane bit i
     elif BITS == 6:
-        u += (bits[:, 640:960].reshape(n, DIM, 2) * np.array([1, 2])).sum(2) << 4  # 2 bits of value i = plane bits 2i, 2i+1
+        u += (bits[:, 4 * DIM:6 * DIM].reshape(n, DIM, 2) * np.array([1, 2])).sum(2) << 4  # 2 bits of value i = plane bits 2i, 2i+1
     s = d[:, RB - 2 * NG:].copy().view(np.float16).astype(np.float32)  # [n][NG]
     return (u - OFF).astype(np.float32) * np.repeat(s, G, axis=1)
 
