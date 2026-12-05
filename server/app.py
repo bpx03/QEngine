@@ -1333,6 +1333,7 @@ class Generator:
         self.guards = {"triggers": 0, "recent": []}  # /api/stats loop_guard
         self.guard_seen = collections.OrderedDict()  # loop guard: stretch -> (total, repeats) for guard_total
         self.seg_lock = threading.Lock()
+        self.prompt_meta_lock = threading.Lock()
         # end of turn: generation_config.json eos_token_id ([<|im_end|>, <|endoftext|>] for both
         # models) plus those two tokens by name
         self.eos = set(prof.eos_ids) | {self.tok.token_to_id(t) for t in ("<|im_end|>", "<|endoftext|>")
@@ -1346,10 +1347,13 @@ class Generator:
                   flush=True)
         self.vision = None
         if args.vision:  # before the engine, so that its KV cache planning sees the memory used
-            from vision import VisionEncoder
-            dev = args.vision_device or f"cuda:{len(args.devices.split(',')) - 1}"
+            if getattr(prof, "is_hy4", False):
+                from hy4_vision import Hy4VisionEncoder as _VisEnc
+            else:
+                from vision import VisionEncoder as _VisEnc
+            dev = args.vision_device or ("cpu" if getattr(prof, "is_hy4", False) else f"cuda:{len(args.devices.split(',')) - 1}")
             t0 = time.time()
-            self.vision = VisionEncoder(args.model, dev, args.max_image_pixels)
+            self.vision = _VisEnc(args.model, dev, args.max_image_pixels)
             self.vision_lock = threading.Lock()
             print(f"vision encoder on {dev} in {time.time() - t0:.1f}s "
                   f"(max {args.max_image_pixels / 1e6:.1f} MPix per image)", flush=True)
@@ -1647,15 +1651,16 @@ class Generator:
         turn may be generated with reasoning on (kw["enable_thinking"] is then set True: the caller's parser follows
         it; False for structured output, constrained from the first token)."""
         info = None
-        if track:
-            sys0 = "".join(str(m.get("content")) for m in messages[:1] if m.get("role") == "system")
-            aff0 = int.from_bytes(hashlib.blake2b(sys0.encode(), digest_size=8).digest(), "little")
-            try:
-                info = self.agents.observe(messages, tools, meta, aff0)
-            except Exception as ex:  # monitoring / priority only: never fail a request for it
-                print(f"agents: {ex!r}", flush=True)
-        # (before the images are rewritten: without vision they become one fixed text, not a repeated result)
-        guard = self.loop_check(messages, info) if track and guard_on else None
+        with self.prompt_meta_lock:
+            if track:
+                sys0 = "".join(str(m.get("content")) for m in messages[:1] if m.get("role") == "system")
+                aff0 = int.from_bytes(hashlib.blake2b(sys0.encode(), digest_size=8).digest(), "little")
+                try:
+                    info = self.agents.observe(messages, tools, meta, aff0)
+                except Exception as ex:  # monitoring / priority only: never fail a request for it
+                    print(f"agents: {ex!r}", flush=True)
+            # (before the images are rewritten: without vision they become one fixed text, not a repeated result)
+            guard = self.loop_check(messages, info) if track and guard_on else None
         images = []
         for m in messages:  # image parts in prompt order -> placeholders (+ their sources)
             c = m.get("content")
@@ -1965,7 +1970,8 @@ class Generator:
                     key = ("root", hashlib.blake2b(root.encode(), digest_size=8).hexdigest())
                     who = f"conversation {key[1][:8]}"
                 sess = (getattr(getattr(info, "session", None), "key", "") or "")[2:10]
-                prev = self.drop_log.note(key, n)
+                with self.prompt_meta_lock:
+                    prev = self.drop_log.note(key, n)
                 if prev is not None:
                     print(f"history: {who}{f' (session {sess})' if sess else ''}: the client's history has {n} "
                           f"assistant turn(s) with reasoning only{f' (was {prev})' if prev else ''}; left out of "
@@ -4337,8 +4343,9 @@ def build_app(gen: Generator, args):
                                            "param": "steering"}}, status_code=400)
         t_pr0 = time.time()
         try:
-            ids, aff = gen.prompt(openai_messages(body["messages"]), tools, kw, body.get("metadata"), track=True,
-                                  guard_on=body.get("loop_guard") is not False, guard_think=grammar is None)
+            ids, aff = await asyncio.to_thread(
+                gen.prompt, openai_messages(body["messages"]), tools, kw, body.get("metadata"),
+                track=True, guard_on=body.get("loop_guard") is not False, guard_think=grammar is None)
         except InputError as ex:
             return JSONResponse({"error": {"message": str(ex), "type": "invalid_request_error", "param": "messages"}},
                                 status_code=400)
@@ -4513,7 +4520,7 @@ def build_app(gen: Generator, args):
             kw = gen.effort_rules.client_effort(template_kwargs(body, args.think, args.reasoning_effort,
                                                                 anthropic=True))
             request_budget(body, kw)  # (budget 0: rendered without thinking, as the request would be)
-            ids, _ = gen.prompt(anthropic_to_messages(body), anthropic_tools(body.get("tools")), kw)
+            ids, _ = await asyncio.to_thread(gen.prompt, anthropic_to_messages(body), anthropic_tools(body.get("tools")), kw)
         except (InputError, BudgetError) as ex:
             return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(ex)}},
                                 status_code=400)
@@ -4560,8 +4567,9 @@ def build_app(gen: Generator, args):
         try:
             msgs = anthropic_to_messages(body)
             prev = dict(msgs[-1]) if msgs else None  # before prompt() rewrites image parts
-            ids, aff = gen.prompt(msgs, tools, kw, body.get("metadata"), track=True,
-                                  guard_on=body.get("loop_guard") is not False, guard_think=grammar is None)
+            ids, aff = await asyncio.to_thread(
+                gen.prompt, msgs, tools, kw, body.get("metadata"),
+                track=True, guard_on=body.get("loop_guard") is not False, guard_think=grammar is None)
         except InputError as ex:
             return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(ex)}},
                                 status_code=400)
@@ -5067,7 +5075,9 @@ def parse_args(argv=None):
                     help="1: load the vision encoder (images in prompts; 27B: ~1.3 GB on one GPU, less KV cache; "
                          "Flash-Next: ~0.6 GB, weights streamed from host RAM; Qwen4-35B-A3B: weights in pinned host "
                          "RAM, ~0.9 GB, device memory only while an image is encoded, lent by the engine)")
-    ap.add_argument("--vision-device", default="", help="torch device of the encoder (default: last GPU)")
+    ap.add_argument("--vision-device", default="",
+                    help="torch device of the vision encoder (default: cpu for Hy4-flash, last GPU for Qwen; "
+                         "pass cuda:0 to run Hy4 vision on GPU)")
     ap.add_argument("--max-image-pixels", type=int, default=4 * 1024 * 1024,
                     help="larger images are downscaled (1 token per 32x32 pixels)")
     ap.add_argument("--prefill-chunk", type=int, default=None,
