@@ -3,6 +3,7 @@
 #include "../idle_probe.cuh"  // [q35-idle] QE_IDLE_PROBE_SITE (empty unless QE_IDLE_PROBE)
 #include "../qe_log.h"
 #include "../drv_gate.h"
+#define QE_FLASH_DEV_TU  // [q35-int6-rev L4] the one TU whose c_grp_bytes is set (flash.h)
 #include "flash.h"
 #include "pp_plan.h"
 #include <cuda.h>
@@ -669,6 +670,7 @@ void Worker::mkstream(cudaStream_t* s, unsigned flags, int prio) {
         CU_GREEN(green_api().stream(&cs, static_cast<CUgreenCtx>(gctx_), flags, prio));
         *s = cs;
     } else CUDA_CHECK(cudaStreamCreateWithPriority(s, flags, prio));
+    mk_streams_.push_back(*s);  // [q4-i59] (release_failed_load)
 }
 // [q4cp-smres] the partition's streams (main + push) and the hand-off event, made with the worker (review M1: nothing
 // lazy while serving); any failure leaves the worker without a partition (log line), never aborts
@@ -835,6 +837,7 @@ int plan_groups(const Plan& p) {
     return n;
 }
 
+static thread_local bool g_load_oom_throw = false;  // [q4-hogfix] (set_load_oom_throw)
 namespace {
 const std::string P = "model.language_model.";
 
@@ -844,7 +847,15 @@ struct Scratch {  // device scratch for loading (freed after load)
     void* get(size_t b) {
         if (b > n) {
             if (p) CUDA_CHECK(cudaFree(p));
-            CUDA_CHECK(cudaMalloc(&p, b));
+            p = nullptr;
+            n = 0;
+            if (const cudaError_t r = cudaMalloc(&p, b); r == cudaErrorMemoryAllocation && g_load_oom_throw) {  // [q4-i59 M2] a D3 C worker: TP2 fallback
+                (void)cudaGetLastError();
+                p = nullptr;
+                throw std::bad_alloc();
+            } else {
+                CUDA_CHECK(r);
+            }
             n = b;
         }
         return p;
@@ -911,14 +922,25 @@ void* Worker::dalloc_try(size_t bytes) {
     return p;
 }
 
-static thread_local bool g_load_oom_throw = false;  // [q4-hogfix] (set_load_oom_throw)
-void Worker::set_load_oom_throw(bool on) { g_load_oom_throw = on; }
+void Worker::set_load_oom_throw(bool on) {
+    g_load_oom_throw = on;
+    qe_ws_oom_throw(on);  // [q4-i59 M2] the GEMM / DeltaNet workspace reservations of the same load (gemm.cu tl_reserve)
+}
 
 void* Worker::dalloc(size_t bytes) {
     void* p = dalloc_try(bytes);
     // (FLASH_TEST_TP_LOAD_OOM=<GB>, test only: the armed auto fallback, #9, with that much on this card already)
     static const int test_oom_gb = env_int("FLASH_TEST_TP_LOAD_OOM", 0);
     if (test_oom_gb && !vready_ && wbytes_ >= test_oom_gb * 1e9 && qe_load_oom_fallback_armed()) { if (p) cudaFree(p); p = nullptr; }
+    // [q4-i59] (FLASH_TEST_CP_LOAD_OOM=<MB>, test only: a D3 C worker runs out of memory at load once it holds that many MB,
+    // the 2 x 16 GB case of issue #59 on larger cards)
+    static const long long test_cp_oom_mb = env_ll("FLASH_TEST_CP_LOAD_OOM", 0);
+    if (test_cp_oom_mb > 0 && g_load_oom_throw && p && (long long)wbytes_ >= (test_cp_oom_mb << 20)) {
+        allocs_.pop_back();  // (review L4: undone as a real failure leaves it: not in allocs_, not counted)
+        wbytes_ -= bytes;
+        cudaFree(p);
+        p = nullptr;
+    }
     // serving (lazily sized buffers): the cached graphs first, then resident expert groups to host memory (in steps) until
     // the buffer fits or nothing more moves
     if (!p && vready_ && drop_all_graphs(nullptr) > 0) p = dalloc_try(bytes);
@@ -990,6 +1012,12 @@ char* Worker::vmm_map(size_t own_bytes, size_t al_chunks, bool to_pool) {
     CUDA_CHECK(cudaStreamSynchronize(st_));
     wbytes_ += head + (to_pool ? al_chunks * g : 0);
     allocs_.push_back({p, total});
+    {  // [q4-i59] its mappings (head, then the chunks)
+        std::vector<size_t> segs;
+        if (head) segs.push_back(head);
+        segs.insert(segs.end(), al_chunks, g);
+        vmm_ranges_.push_back({(uintptr_t)va, segs});
+    }
     return (char*)p;
 }
 
@@ -997,7 +1025,10 @@ char* Worker::vmm_map(size_t own_bytes, size_t al_chunks, bool to_pool) {
 size_t Worker::kv_bound_rows(long long ctx_abs) const {
     static const int margin = env_int("FLASH_EC_MARGIN", 256);  // rows
     static const long long reserve = env_ll("FLASH_EC_RESERVE", 0);
-    const long long c = std::min<long long>((long long)max_ctx_, std::max<long long>(ctx_abs, reserve));
+    // [q4-d3-nan] no max_ctx_ clamp: ctx_abs is a pool position (region offset + context, or kv_top_), and the pool can hold
+    // more than one context ([q35-kvauto], 2+ cards); clamped, a region above max_ctx_ rows was not counted, so the big-batch
+    // tails (al_room) and the expert cache took rows that hold its KV (issues #60 / #62). srows_ bounds it.
+    const long long c = std::max<long long>(ctx_abs, reserve);
     return (size_t)std::min<long long>(srows_, (c + p_.period - 1) / p_.period * p_.own + margin);
 }
 bool Worker::al_room(long long ctx_end) const {
@@ -1150,6 +1181,10 @@ Worker::Worker(const Plan& p, int device, const Comm& comm, int max_ctx) : p_(p)
     }
     // collective watchdog (budget QE_COLL_TIMEOUT_MS; uninitialized it trips on long waits)
     wdid_ = p_.pp() ? (p_.wid >= 0 ? p_.wid : p_.stage) : p_.rank;  // (pipelines: the worker index)
+    // (known, pre-existing, [q4-i59] review L1: a D3 C worker is not p_.pp() and has rank 0, so the C worker on the second
+    // card re-runs qe_wd_init(0, card 2): g_wd_dev[0] then names card 2 and that card's device-side watchdog rank is 0
+    // while TP rank 1 runs there: a timeout on card 2 is recorded and reported as rank 0 (the waits and the abort itself
+    // still work). Crash reports only; left for a separate change)
     if (!p_.pp() || dev_first_) qe_wd_init(wdid_, dev_);
     qe_wd_stream(wdid_, dev_, (void*)st_);
     gemv_workspace_init();
@@ -1594,7 +1629,7 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
         if (views() && li >= 0) {
             // mode A shared expert views: no trunk expert weights of its own (the MTP block keeps its own groups: the
             // expert-cache table covers the trunk layers only)
-            view_groups(L, li);
+            view_groups(L, li, st, pre);
         } else if (li >= 0 && ec_defer_) {
             // trunk expert groups are loaded last (Worker::load_deferred_groups, from alloc_state): the groups that fit
             // the memory left after every other allocation stay on the device, the rest is host-backed
@@ -1607,8 +1642,21 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
         }
         if (li == PLE_LAYER) {
             const std::string pl = pre + "ple.";
+#ifdef QE_Q35
+            if (st.has(pl + "key_proj.weight")) {  // [q35-nf4] BF16 key / value (A-NF4): INT8 g128 at load (quantize_w8)
+                for (auto [n, r] : {std::pair<const char*, int>{"key_proj.weight", RW}, {"value_proj.weight", H}}) {  // [q35-nf4 L7]
+                    const TensorInfo& t = st.get(pl + n);
+                    CHECK(t.dtype == "BF16" && t.shape.size() == 2 && t.shape[0] == r && t.shape[1] == H,
+                          "flash: %s%s: BF16 [%d x %d] expected", pl.c_str(), n, r, H);
+                }
+                L.ple_key8 = load_w8(RW, H, {{B(st, pl + "key_proj.weight"), H, RW, H, 0, 0}}, this, A, st_);
+                L.ple_val8 = load_w8(H, H, {{B(st, pl + "value_proj.weight"), H, H, H, 0, 0}}, this, A, st_);
+            } else
+#endif
+            {
             L.ple_key = load_w4(st, {{pl + "key_proj", 0, RW}}, 0, -1, false, this, A, st_);
             L.ple_val = load_w4(st, {{pl + "value_proj", 0, H}}, 0, -1, false, this, A, st_);
+            }
             L.ple_nk = bf_dev(B(st, pl + "norm_key.weight"), RW);
             L.ple_nq = bf_dev(B(st, pl + "norm_query.weight"), RW);
             L.ple_nc = bf_dev(B(st, pl + "norm_conv.weight"), RW);
@@ -1679,13 +1727,30 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
                 for (int i = 0; i < nv; i++) memcpy(h4host_ + (size_t)i * H, lm + (size_t)rows[i] * H, (size_t)H * 2);
                 int32_t* tq = nullptr;
                 bf16* ts = nullptr;
-                CUDA_CHECK(cudaMalloc(&tq, w4_qbytes(nv, H)));
-                CUDA_CHECK(cudaMalloc(&ts, w4_sbytes(nv, H)));
+                {  // [q4-i59 M2] a D3 C worker's load: out of memory here falls back to plain TP2 like dalloc (nothing kept)
+                    cudaError_t r = cudaMalloc(&tq, w4_qbytes(nv, H));
+                    if (r == cudaSuccess) {
+                        r = cudaMalloc(&ts, w4_sbytes(nv, H));
+                        if (r != cudaSuccess) { cudaFree(tq); tq = nullptr; }
+                    }
+                    if (r == cudaErrorMemoryAllocation && g_load_oom_throw) {
+                        (void)cudaGetLastError();
+                        throw std::bad_alloc();
+                    }
+                    CUDA_CHECK(r);
+                }
                 quantize_w4_rtn(h4host_, nv, H, tq, ts, st_);  // (reads the mapped pinned rows over the bus, once)
                 lm4_.n = nv;
                 lm4_.k = H;
-                lm4_.q = (const uint4*)dalloc(w4_qbytes(nv, H));
-                lm4_.s = (const bf16*)dalloc(w4_sbytes(nv, H));
+                try {
+                    lm4_.q = (const uint4*)dalloc(w4_qbytes(nv, H));
+                    lm4_.s = (const bf16*)dalloc(w4_sbytes(nv, H));
+                } catch (const std::bad_alloc&) {  // [q4-i59 M2] (the temporaries back first)
+                    (void)cudaStreamSynchronize(st_);
+                    cudaFree(tq);
+                    cudaFree(ts);
+                    throw;
+                }
                 repack_w4(tq, ts, nv, H, (uint4*)lm4_.q, (bf16*)lm4_.s, st_);
                 CUDA_CHECK(cudaStreamSynchronize(st_));
                 CUDA_CHECK(cudaFree(tq));
@@ -1789,7 +1854,8 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
 // the per-group row gather alone reads the file in strided 4 KB pieces, ~1.4 GB/s when it is not cached)
 static void prefetch_experts(const SafeTensors& st, const std::string& pre, bool sync) {
     for (const char* n : {"mlp.experts.gate_up_proj.weight_packed", "mlp.experts.gate_up_proj.weight_scale",
-                          "mlp.experts.down_proj.weight_packed", "mlp.experts.down_proj.weight_scale"}) {
+                          "mlp.experts.down_proj.weight_packed", "mlp.experts.down_proj.weight_scale",
+                          "mlp.experts.gate_up_proj.weight_hi", "mlp.experts.down_proj.weight_hi"}) {  // ([q35-int6-rev L2] INT6 high bits)
         if (!st.has(pre + n)) continue;
         const TensorInfo& t = st.get(pre + n);
         const uintptr_t a = (uintptr_t)t.data & ~(uintptr_t)4095, e = (uintptr_t)t.data + t.nbytes;
@@ -1802,7 +1868,10 @@ static void prefetch_experts(const SafeTensors& st, const std::string& pre, bool
 // as a cold group of the stage: the TP ranks' cold groups from their pinned host copies (in each rank's cold order:
 // contiguous sources, few large ring copies), then the other ranks' resident groups (in their order) from peer VRAM when
 // this card has peer access to theirs, else from one pinned host copy per (rank, layer) shared by every stage.
-void Worker::view_groups(Layer& L, int li) {
+#ifdef QE_Q35
+static void set_grp_bytes_dev();
+#endif
+void Worker::view_groups(Layer& L, int li, const SafeTensors& st, const std::string& pre) {
     const int LI = li < 0 ? LAYERS : li, nt = (int)vtp_.size(), own = vown_;
     CHECK(own >= 0 && own < nt && vtp_[own]->device() == dev_, "flash: shared expert views: TP rank %d is not on GPU%d", own, dev_);
     std::vector<std::vector<int>> gm(nt, std::vector<int>((NE + 1) * NGRP, -1));
@@ -1814,9 +1883,24 @@ void Worker::view_groups(Layer& L, int li) {
     const Layer& O = *vtp_[own]->layer_ptr(LI);
     L.groups = O.groups;
     L.ndev = O.ndev;
+#ifdef QE_Q35
+    L.wf = O.wf;  // [q35-nf4] (the INT8 shared-expert records: below)
+    L.shr = O.shr;
+    set_grp_bytes_dev();  // [q35-int6]
+#else
+    (void)st; (void)pre;
+#endif
+#ifdef QE_Q35
+    // [q35-nf4 M1 / L1] INT8 shared expert: every shared group is local by its record (below), with no slot and no cold
+    // entry: the other ranks' shared groups are not staged, cached or touched
+    auto shrec = [&](int k) { return O.shr && k >= NE * NGRP; };
+#else
+    auto shrec = [](int) { return false; };
+#endif
     std::vector<int> g((NE + 1) * NGRP, -1);
     for (int k = 0; k < (NE + 1) * NGRP; k++)
-        if (gm[own][k] >= 0 && gm[own][k] < O.ndev) g[k] = gm[own][k];
+        if (shrec(k)) g[k] = 0;
+        else if (gm[own][k] >= 0 && gm[own][k] < O.ndev) g[k] = gm[own][k];
     L.csrc.clear();
     L.csrc_h.clear();
     L.cdev.clear();
@@ -1834,7 +1918,7 @@ void Worker::view_groups(Layer& L, int li) {
         std::vector<std::pair<int, int>> cold, res;  // (rank's local index, group)
         for (int k = 0; k < (NE + 1) * NGRP; k++) {
             const int x = gm[r][k];
-            if (x < 0) continue;
+            if (x < 0 || shrec(k)) continue;
             if (x >= T.ndev) cold.push_back({x, k});
             else if (r != own) res.push_back({x, k});
         }
@@ -1892,28 +1976,185 @@ void Worker::view_groups(Layer& L, int li) {
     for (int k = 0; k < (NE + 1) * NGRP; k++)
         CHECK(g[k] >= 0, "flash: shared expert views: group %d of layer %d is on no TP rank", k, LI);
     L.ncold = nc;
-    L.gmap = (int*)dalloc(g.size() * 4);
+    L.gmap = (int*)dalloc(kGmapBytes);
+    CUDA_CHECK(cudaMemset(L.gmap, 0, kGmapBytes));
     CUDA_CHECK(cudaMemcpy(L.gmap, g.data(), g.size() * 4, cudaMemcpyHostToDevice));
+#ifdef QE_Q35
+    if (O.shr) {  // [q35-nf4] INT8 shared-expert records: the same-card TP rank's own, else a copy of this stage's
+        const char* ptr[NGRP] = {};
+        for (int gi = 0; gi < NGRP; gi++) {
+            ptr[gi] = O.sh8[gi];
+            if (!ptr[gi]) ptr[gi] = L.sh8[gi] = load_sh8(st, pre, gi);
+        }
+        CUDA_CHECK(cudaMemcpy(L.gmap + kSh8Off, ptr, sizeof ptr, cudaMemcpyHostToDevice));
+    }
+#endif
 }
 
+#ifdef QE_Q35
+// [q35-nf4] INT4-order expert words (repack_w4: nibble j = fragment slot j / j + 4) -> the NF4 order of the WF 1 kernels
+// (byte j = slot j | slot j + 4 << 4: one byte per fragment register; gemv_h16.cuh xh_dequant_nf4, flash_pfq.cuh
+// q_dequant_nf4)
+__global__ void k_nf4_order(uint32_t* __restrict__ w, size_t n) {
+    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+        const uint32_t v = w[i];
+        uint32_t o = 0;
+#pragma unroll
+        for (int j = 0; j < 4; j++) o |= (((v >> (4 * j)) & 15u) | (((v >> (4 * j + 16)) & 15u) << 4)) << (8 * j);
+        w[i] = o;
+    }
+}
+// [q35-kf] the 16 kf levels x 8 in code order (fp16 bits) from the decode kernels' own byte-plane constants
+// (gemv_h16.cuh kKf*): the tag of a kf layer must equal them bit for bit
+static void kf_levels16(uint16_t out[16]) {
+    const uint32_t lo[2] = {kKfLo0, kKfLo1}, hi[2] = {kKfHi0, kKfHi1};
+    for (int m = 0; m < 8; m++) {
+        const uint16_t h = (uint16_t)(((lo[m / 4] >> (8 * (m % 4))) & 0xFFu) | (((hi[m / 4] >> (8 * (m % 4))) & 0xFFu) << 8));
+        out[8 + m] = h;
+        out[7 - m] = (uint16_t)(h | 0x8000u);
+    }
+}
+// [q35-int6] the group size on this worker's card (device code reads c_grp_bytes)
+static void set_grp_bytes_dev() { CUDA_CHECK(cudaMemcpyToSymbol(c_grp_bytes, &g_grp_bytes, sizeof(size_t))); }
+// [q35-nf4] the layer's routed-expert format from its tag tensor (tools/q35_nf4_build.py): 1 = NF4 (the stored levels
+// must equal the kernels' table bit for bit), 0 = INT4 (no tag); and whether its shared expert comes as BF16 tensors
+// (INT8 g128 at load). The WF 1 kernels read every non-INT8 group as NF4: an NF4 layer's shared expert is either BF16
+// (INT8 records, A-NF4) or NF4 codes in A's INT4 container ([q35-nf4-lite], groups in slots like A's); INT4 layers
+// need the INT4 shared expert. [q35-kf] 5 = kf (tag mlp.experts.kf_levels, tools/q35_nf4_build.py --kf): the WF 5 kernels,
+// BF16 shared expert required (no kf-lite build exists; review L2)
+// [q35-int6] 4 = INT6 (tag: the high-bit tensors `weight_hi`, tools/q35_int6_build.py; needs the INT6 group size,
+// ckpt_format_init). One expert format per checkpoint for the group size: INT6 layers need an INT6 checkpoint (layer 0),
+// NF4 / kf layers an INT4-size one (INT4 layers of an INT6 checkpoint load as INT6 codes)
+static int nf4_layer_format(const SafeTensors& st, const std::string& pre, bool& sh8) {
+    const std::string tag = pre + "mlp.experts.nf4_levels", tkf = pre + "mlp.experts.kf_levels", sp = pre + "mlp.shared_expert.";
+    sh8 = !st.has(sp + "gate_up_proj.weight_packed") && st.has(sp + "gate_proj.weight");
+    int wf = 0;
+    const bool i6 = st.has(pre + "mlp.experts.gate_up_proj.weight_hi") || st.has(pre + "mlp.experts.down_proj.weight_hi");
+    CHECK(!(st.has(tag) && st.has(tkf)), "flash: %smlp.experts: both nf4_levels and kf_levels tags", pre.c_str());
+    CHECK(!(i6 && (st.has(tag) || st.has(tkf))), "flash: %s: both NF4 / kf levels and INT6 high bits", pre.c_str());
+    if (i6) {
+        CHECK(g_grp_bytes == GRP_BYTES6, "flash: %s: INT6 experts, but the checkpoint's layer 0 is not INT6 (one expert format "
+              "per checkpoint)", pre.c_str());
+        wf = 4;
+        const std::string ep = pre + "mlp.experts.";
+        for (int i = 0; i < 6; i++) {  // packed low nibbles, high bits, fp16 scales: gate_up [NE, 2 INTER, H / 8 | 16 | 128], down
+            const bool gu = i < 3;
+            const int kind = i % 3;    // 0 packed, 1 hi, 2 scale
+            const std::string n = ep + (gu ? "gate_up_proj" : "down_proj") + (kind == 0 ? ".weight_packed" : kind == 1 ? ".weight_hi" : ".weight_scale");
+            const long long r = gu ? 2 * INTER : H, c = (gu ? H : INTER) / (kind == 0 ? 8 : kind == 1 ? 16 : 128);
+            const char* dt = kind == 2 ? "F16" : "I32";
+            const TensorInfo& x = st.get(n);
+            CHECK(x.dtype == dt && x.shape.size() == 3 && x.shape[0] == NE && x.shape[1] == r && x.shape[2] == c,
+                  "flash: %s: %s [%d x %lld x %lld] expected", n.c_str(), dt, NE, r, c);
+        }
+    } else if (st.has(tag) || st.has(tkf)) {
+        CHECK(g_grp_bytes == GRP_BYTES4, "flash: %s: %s experts in an INT6 checkpoint (one expert format per checkpoint)",
+              pre.c_str(), st.has(tag) ? "NF4" : "kf");
+        static const uint16_t want[16] = {0xc800, 0xc592, 0xc433, 0xc252, 0xc08d, 0xbdea, 0xb9d4, 0x0000,
+                                          0x3918, 0x3d26, 0x3fe0, 0x4168, 0x430d, 0x4480, 0x45c9, 0x4800};
+        if (st.has(tag)) {
+            const TensorInfo& t = st.get(tag);
+            CHECK(t.dtype == "F16" && t.nbytes == 32 && memcmp(t.data, want, 32) == 0,
+                  "flash: %s: NF4 level table differs from this build's (F16 [16] = 8 x the NF4 levels expected)", tag.c_str());
+            wf = 1;
+        } else {
+            uint16_t wkf[16];
+            kf_levels16(wkf);
+            const TensorInfo& t = st.get(tkf);
+            CHECK(t.dtype == "F16" && t.nbytes == 32 && memcmp(t.data, wkf, 32) == 0,
+                  "flash: %s: kf level table differs from this build's (F16 [16] = 8 x the kf levels, ascending, expected)", tkf.c_str());
+            wf = 5;
+        }
+        // [q35-nf4 L5] the expert tensors' dtype and shape (a transposed or regrouped tensor of the same bytes would load
+        // as garbage): gate_up [NE, 2 INTER, H / 8 | H / 128], down [NE, H, INTER / 8 | INTER / 128]
+        const std::string ep = pre + "mlp.experts.";
+        for (int i = 0; i < 4; i++) {
+            const bool gu = i < 2, pk = (i & 1) == 0;
+            const std::string n = ep + (gu ? "gate_up_proj" : "down_proj") + (pk ? ".weight_packed" : ".weight_scale");
+            const long long r = gu ? 2 * INTER : H, c = (gu ? H : INTER) / (pk ? 8 : 128);
+            const TensorInfo& x = st.get(n);
+            CHECK(x.dtype == (pk ? "I32" : "F16") && x.shape.size() == 3 && x.shape[0] == NE && x.shape[1] == r && x.shape[2] == c,
+                  "flash: %s: %s [%d x %lld x %lld] expected", n.c_str(), pk ? "I32" : "F16", NE, r, c);
+        }
+    }
+    CHECK(wf != 0 || !sh8, "flash: %s: a BF16 shared expert (INT8 at load) needs this layer's experts as NF4 / kf / INT6 "
+          "(they are INT4; [q35-int6-rev L8] also in an INT6 checkpoint)", pre.c_str());
+    // [q35-kf-rev L2] no converter makes kf-coded shared experts: a packed (INT4) shared expert next to kf experts would be
+    // decoded through the kf table (silent quality loss), so a kf layer needs the BF16 shared expert
+    CHECK(wf != 5 || sh8, "flash: %s: kf experts need the BF16 shared expert (%sgate_proj.weight; a packed shared expert would be "
+          "read as kf codes)", pre.c_str(), sp.c_str());
+    CHECK(sh8 || st.has(sp + "gate_up_proj.weight_packed"), "flash: %s: no shared expert (%sgate_up_proj.weight_packed or "
+          "gate_proj.weight)", pre.c_str(), sp.c_str());
+    if (sh8)
+        for (const char* n : {"gate_proj.weight", "up_proj.weight", "down_proj.weight"}) {
+            const TensorInfo& t = st.get(sp + n);
+            const long long r = n[0] == 'd' ? H : INTER, c = n[0] == 'd' ? INTER : H;  // ([q35-nf4 L7] shape, not only bytes)
+            CHECK(t.dtype == "BF16" && t.shape.size() == 2 && t.shape[0] == r && t.shape[1] == c, "flash: %s%s: BF16 [%lld x %lld] expected",
+                  sp.c_str(), n, r, c);
+        }
+    return wf;
+}
+// [q35-nf4] one INT8 shared-expert record (flash.h SH8_*) of group g from the layer's BF16 tensors: gate rows / up rows
+// [128 g, 128 g + 128) GLU-interleaved per 16-row tile (8 gate, then the 8 matching up rows), down columns [128 g, +128);
+// quantize_w8 (RTN g128, bf16 scale absmax / 127) into the W8 layout
+char* Worker::load_sh8(const SafeTensors& st, const std::string& pre, int g) {
+    const std::string sp = pre + "mlp.shared_expert.";
+    const bf16* gp = B(st, sp + "gate_proj.weight");
+    const bf16* up = B(st, sp + "up_proj.weight");
+    const bf16* dp = B(st, sp + "down_proj.weight");
+    std::vector<bf16> hg((size_t)2 * GRP * H), hd((size_t)H * GRP);
+    for (int t = 0; t < 2 * GRP / 16; t++)
+        for (int i = 0; i < 8; i++) {
+            memcpy(&hg[(size_t)(16 * t + i) * H], gp + (size_t)(g * GRP + 8 * t + i) * H, (size_t)H * 2);
+            memcpy(&hg[(size_t)(16 * t + 8 + i) * H], up + (size_t)(g * GRP + 8 * t + i) * H, (size_t)H * 2);
+        }
+    for (int r = 0; r < H; r++) memcpy(&hd[(size_t)r * GRP], dp + (size_t)r * INTER + g * GRP, (size_t)GRP * 2);
+    char* rec = (char*)dalloc(SH8_BYTES);
+    bf16* d = (bf16*)g_s1.get(hg.size() * 2 + hd.size() * 2);
+    CUDA_CHECK(cudaMemcpyAsync(d, hg.data(), hg.size() * 2, cudaMemcpyHostToDevice, st_));
+    CUDA_CHECK(cudaMemcpyAsync(d + hg.size(), hd.data(), hd.size() * 2, cudaMemcpyHostToDevice, st_));
+    quantize_w8(d, 2 * GRP, H, (uint4*)rec, (bf16*)(rec + SH8_GQ), st_);
+    quantize_w8(d + hg.size(), H, GRP, (uint4*)(rec + SH8_GQ + SH8_GS), (bf16*)(rec + SH8_GQ + SH8_GS + SH8_DQ), st_);
+    CUDA_CHECK(cudaStreamSynchronize(st_));
+    return rec;
+}
+#endif
 void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre, const std::vector<char>& isc) {
     prefetch_experts(st, pre, true);
+#ifdef QE_Q35
+    bool sh8 = false;  // [q35-nf4] the shared expert as INT8 records (its group slots stay unused)
+    L.wf = nf4_layer_format(st, pre, sh8);
+    L.shr = sh8;
+    set_grp_bytes_dev();
+    // [q35-int6] INT6 groups in this process: an INT4 layer (the MTP block) or INT4 shared expert is stored as INT6 codes
+    // c = w + 32 (lossless codes; prefill products are the INT4 kernel's exactly, decode's fp16 MMA partial sums are 4x
+    // smaller, so they match the INT4 kernel's except where those partials fall into the fp16 subnormal range)
+    const bool i6 = g_grp_bytes == GRP_BYTES6;
+    CHECK(!i6 || L.wf == 0 || L.wf == 4, "flash: %s: NF4 / kf experts in an INT6 checkpoint", pre.c_str());
+    if (i6) L.wf = 4;
+#else
+    constexpr bool sh8 = false;
+    constexpr bool i6 = false;
+#endif
     // local expert groups: gate rows [128g, 128g + 128) + up rows [640 + 128g, ...) GLU-interleaved, down
     // columns [128g, 128g + 128); the shared expert (512) from its own tensors (same layout, 1 expert)
     // cold experts (routing statistics, --cold): their groups in pinned host memory, read over PCIe
+    // [q35-nf4 M1] an INT8 shared expert: its local groups get no slot (no INT4 bytes, not cold, not in the VMM chunks);
+    // their gmap entry 0 only marks them local, the job builders take the record (flash.h grp_job)
     std::vector<int> gm((NE + 1) * NGRP, -1);
     int nl = 0, nh = 0;
     for (int k = 0; k < (NE + 1) * NGRP; k++)
-        if (p_.gcard[k] == p_.rank && !isc[k]) gm[k] = nl++;
+        if (p_.gcard[k] == p_.rank && sh8 && k >= NE * NGRP) gm[k] = 0;
+        else if (p_.gcard[k] == p_.rank && !isc[k]) gm[k] = nl++;
     L.cexp.clear();
     for (int k = 0; k < (NE + 1) * NGRP; k++)
-        if (p_.gcard[k] == p_.rank && isc[k]) { gm[k] = nl + nh++; L.cexp.push_back(k / NGRP); }
+        if (p_.gcard[k] == p_.rank && isc[k] && !(sh8 && k >= NE * NGRP)) { gm[k] = nl + nh++; L.cexp.push_back(k / NGRP); }
     L.ncold = nh;
     {  // the resident groups in VMM chunks (VRAM pressure while serving: vram_reclaim); hotness: the router prior
         const int li = &L == &mtp_ ? LAYERS : (int)(&L - L_.data());
         std::vector<double> hot;
         for (int k = 0; k < (NE + 1) * NGRP; k++)
-            if (gm[k] >= 0 && gm[k] < nl) {
+            if (gm[k] >= 0 && gm[k] < nl && !(sh8 && k >= NE * NGRP)) {
                 const int e = k / NGRP;
                 hot.push_back(e == NE ? 1e30 : li < LAYERS && (int)ec_prior_.size() == LAYERS * NE ? ec_prior_[(size_t)li * NE + e] : 1.0);
             }
@@ -1928,25 +2169,56 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
         L.hgroups_h = hp;
         host_bytes_ += (size_t)nh * GRP_BYTES;
     }
-    L.gmap = (int*)dalloc(gm.size() * 4);
+    L.gmap = (int*)dalloc(kGmapBytes);
+    CUDA_CHECK(cudaMemset(L.gmap, 0, kGmapBytes));
     CUDA_CHECK(cudaMemcpy(L.gmap, gm.data(), gm.size() * 4, cudaMemcpyHostToDevice));
+#ifdef QE_Q35
+    if (sh8) {  // [q35-nf4] this card's shared-expert groups as INT8 records; their pointers after the map
+        // (load_sh8 stages in g_s1: sized here for the group staging below too, so it is allocated once per layer)
+        const size_t SG8 = ((size_t)2 * GRP * (H / 8) * 4 + (size_t)2 * GRP * (H / 128) * 2 + (size_t)H * (GRP / 8) * 4 + (size_t)H * 2 +
+                            (i6 ? (size_t)2 * GRP * (H / 16) * 4 + (size_t)H * (GRP / 16) * 4 : 0) + 255) / 256 * 256;
+        g_s1.get(2 * 64 * SG8);
+        const char* ptr[NGRP] = {};
+        for (int g = 0; g < NGRP; g++)
+            if (gm[NE * NGRP + g] >= 0) ptr[g] = L.sh8[g] = load_sh8(st, pre, g);
+        CUDA_CHECK(cudaMemcpy(L.gmap + kSh8Off, ptr, sizeof ptr, cudaMemcpyHostToDevice));
+    }
+#endif
     const std::string ep = pre + "mlp.experts.", sp = pre + "mlp.shared_expert.";
     const TensorInfo* q[2][4] = {{&T(st, ep + "gate_up_proj.weight_packed"), &T(st, ep + "gate_up_proj.weight_scale"),
                                   &T(st, ep + "down_proj.weight_packed"), &T(st, ep + "down_proj.weight_scale")},
-                                 {&T(st, sp + "gate_up_proj.weight_packed"), &T(st, sp + "gate_up_proj.weight_scale"),
-                                  &T(st, sp + "down_proj.weight_packed"), &T(st, sp + "down_proj.weight_scale")}};
+                                 {sh8 ? nullptr : &T(st, sp + "gate_up_proj.weight_packed"), sh8 ? nullptr : &T(st, sp + "gate_up_proj.weight_scale"),
+                                  sh8 ? nullptr : &T(st, sp + "down_proj.weight_packed"), sh8 ? nullptr : &T(st, sp + "down_proj.weight_scale")}};
     // staging of CH groups per batch, one record per group: gate_up rows [256][320] int32 + [256][20] f16, down
     // [2560][16] int32 + [2560][1] f16. Two pinned host + device buffers: the gather of batch j + 1 (FLASH_LOAD_THREADS
     // threads, the small row copies out of the mapped file are the cost) overlaps the copy and repack of batch j
     constexpr int CH = 64;
     const size_t gqw = (size_t)2 * GRP * (H / 8), gsw = (size_t)2 * GRP * (H / 128);
     const size_t dqw = (size_t)H * (GRP / 8), dsw = (size_t)H;
-    const size_t SG = (gqw * 4 + gsw * 2 + dqw * 4 + dsw * 2 + 255) / 256 * 256;
+    // [q35-int6] + the high bits (2-bit fields, 16 per int32 in column order; gate_up rows already GLU-interleaved)
+    const size_t ghw = i6 ? (size_t)2 * GRP * (H / 16) : 0, dhw = i6 ? (size_t)H * (GRP / 16) : 0;
+    const size_t SG = (gqw * 4 + gsw * 2 + dqw * 4 + dsw * 2 + ghw * 4 + dhw * 4 + 255) / 256 * 256;
+    // ([q35-int6-rev L7] 2 x CH x SG device: 52 MB INT4, 77 MB INT6, freed at the end of each layer; in the deferred load it
+    // sits in the still unallocated staging-ring room (pfs_resv_) or the load margin, >= 256 MB by default)
+#ifdef QE_Q35
+    const TensorInfo* qh[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};  // [routed / shared][gate_up / down] weight_hi
+    if (i6)
+        for (int sh = 0; sh < 2; sh++) {
+            if (sh && sh8) continue;
+            const std::string b = sh ? sp : ep;
+            if (st.has(b + "gate_up_proj.weight_hi")) {
+                qh[sh][0] = &T(st, b + "gate_up_proj.weight_hi");
+                qh[sh][1] = &T(st, b + "down_proj.weight_hi");
+                CHECK(!sh || (qh[1][0]->nbytes == (size_t)2 * INTER * (H / 16) * 4 && qh[1][1]->nbytes == (size_t)H * (INTER / 16) * 4),
+                      "flash: %s: INT6 shared expert high bits: I32 [2 x %d x %d] / [%d x %d] expected", b.c_str(), INTER, H / 16, H, INTER / 16);
+            }
+        }
+#endif
     static const int nth = env_set("FLASH_LOAD_THREADS") ? std::max(1, env_int("FLASH_LOAD_THREADS", 8)) : 8;
     std::vector<int> ks;
     for (int k = 0; k < (NE + 1) * NGRP; k++)
-        if (gm[k] >= 0) ks.push_back(k);
-    if (ks.empty()) return;
+        if (gm[k] >= 0 && !(sh8 && k >= NE * NGRP)) ks.push_back(k);  // ([q35-nf4] INT8 shared expert: records above)
+    if (ks.empty()) { g_s1.release(); return; }
     char* hbuf = g_hs.get(2 * CH * SG);
     char* dbuf = (char*)g_s1.get(2 * CH * SG);
     char* tmp = (char*)g_s2.get(gqw * 4 + gsw * 2);
@@ -1973,6 +2245,45 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
             memcpy(&hdq[(size_t)row * (GRP / 8)], dq + ((size_t)row * (INTER / 8) + g * (GRP / 8)) * 4, GRP / 2);
             hds[row] = *(const uint16_t*)(ds + ((size_t)row * (INTER / 128) + g) * 2);
         }
+#ifdef QE_Q35
+        if (!i6) return;
+        // [q35-int6] high bits: gate_up rows in the GLU-interleaved order of glu_interleave_rows (16-row tile t: gate rows
+        // 8t.., then up rows 8t..), down columns [128 g, +128); an INT4 source (no weight_hi): codes w + 32 = u + 24, its
+        // low nibbles rewritten in place
+        uint32_t* hgh = (uint32_t*)(hds + dsw);
+        uint32_t* hdh = hgh + ghw;
+        if (qh[sh][0]) {
+            const char* gh = qh[sh][0]->data + (size_t)ee * 2 * INTER * (H / 16) * 4;
+            for (int dr = 0; dr < 2 * GRP; dr++) {
+                const int t = dr / 16, j = dr % 16;
+                const int row = (j < 8 ? 0 : INTER) + g * GRP + 8 * t + (j & 7);
+                memcpy(&hgh[(size_t)dr * (H / 16)], gh + (size_t)row * (H / 16) * 4, H / 4);
+            }
+            const char* dh = qh[sh][1]->data + (size_t)ee * H * (INTER / 16) * 4;
+            for (int row = 0; row < H; row++)
+                memcpy(&hdh[(size_t)row * (GRP / 16)], dh + ((size_t)row * (INTER / 16) + g * (GRP / 16)) * 4, GRP / 4);
+        } else {
+            auto cvt = [](uint32_t* lo, uint32_t* hi, size_t nw) {  // nw low words (8 nibbles) -> nw / 2 high words
+                for (size_t w = 0; w < nw; w++) {
+                    uint32_t l = 0, h = 0;
+                    for (int j = 0; j < 8; j++) {
+                        const uint32_t c = ((lo[w] >> (4 * j)) & 15u) + 24u;
+                        l |= (c & 15u) << (4 * j);
+                        h |= (c >> 4) << (2 * (8 * (w & 1) + j));
+                    }
+                    lo[w] = l;
+                    if (w & 1) hi[w / 2] |= h;
+                    else hi[w / 2] = h;
+                }
+            };
+            for (int dr = 0; dr < 2 * GRP; dr++) {  // (the low rows are in source order: GLU-interleave the high rows here)
+                const int t = dr / 16, j = dr % 16;
+                const int sr = (j < 8 ? 0 : GRP) + 8 * t + (j & 7);
+                cvt((uint32_t*)&hgq[(size_t)sr * (H / 8)], &hgh[(size_t)dr * (H / 16)], H / 8);
+            }
+            for (int row = 0; row < H; row++) cvt((uint32_t*)&hdq[(size_t)row * (GRP / 8)], &hdh[(size_t)row * (GRP / 16)], GRP / 8);
+        }
+#endif
     };
     for (size_t j0 = 0, bi = 0; j0 < ks.size(); j0 += CH, bi ^= 1) {
         const int n = (int)std::min<size_t>(CH, ks.size() - j0);
@@ -2002,6 +2313,20 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
             glu_interleave_rows(dgq, (const bf16*)dgs, 2 * GRP, H, (int32_t*)tmp, (bf16*)(tmp + gqw * 4), st_);
             repack_w4((const int32_t*)tmp, (const bf16*)(tmp + gqw * 4), 2 * GRP, H, (uint4*)dst, (bf16*)(dst + GG_Q), st_);
             repack_w4(ddq, (const bf16*)dds, H, GRP, (uint4*)(dst + GG_Q + GG_S), (bf16*)(dst + GG_Q + GG_S + GD_Q), st_);
+#ifdef QE_Q35
+            if (L.wf == 1) {  // [q35-nf4] the codes in the NF4 kernels' order
+                k_nf4_order<<<64, 256, 0, st_>>>((uint32_t*)dst, GG_Q / 4);
+                k_nf4_order<<<64, 256, 0, st_>>>((uint32_t*)(dst + GG_Q + GG_S), GD_Q / 4);
+            } else if (L.wf == 5) {  // [q35-kf] the kf word layout
+                k_kf_order<<<64, 256, 0, st_>>>((uint32_t*)dst, GG_Q / 4);
+                k_kf_order<<<64, 256, 0, st_>>>((uint32_t*)(dst + GG_Q + GG_S), GD_Q / 4);
+            }
+            if (i6) {  // [q35-int6] the high-bit planes behind the INT4 group bytes
+                const uint32_t* dgh = (const uint32_t*)(dds + dsw);
+                k_i6_hi<<<(unsigned)((2 * GRP * H / 32 + 255) / 256), 256, 0, st_>>>(dgh, 2 * GRP, H, (uint2*)(dst + I6_GH_OFF));
+                k_i6_hi<<<(unsigned)((H * GRP / 32 + 255) / 256), 256, 0, st_>>>(dgh + ghw, H, GRP, (uint2*)(dst + GRP_BYTES4 + GG_H));
+            }
+#endif
         }
         CUDA_CHECK(cudaEventRecord(ev[bi], st_));
         rec[bi] = true;
@@ -3180,6 +3505,11 @@ char* Worker::vmm_groups(size_t bytes, const std::vector<double>& hot) {
     CUDA_CHECK(cudaStreamSynchronize(st_));
     wbytes_ += total;
     allocs_.push_back({(void*)(uintptr_t)va, total});
+    {  // [q4-i59] its mappings (the chunks; their handles stay in vch_)
+        std::vector<size_t> segs;
+        for (auto& c : made) segs.push_back(c.bytes);
+        vmm_ranges_.push_back({(uintptr_t)va, segs});
+    }
     vch_.insert(vch_.end(), made.begin(), made.end());
     return (char*)(uintptr_t)va;
 }
@@ -3346,9 +3676,10 @@ size_t Worker::vram_lend(size_t need, const char* why) {
 
 // (owner only: vram_tick takes ownership only on a serving thread or when nobody owns the moves, review R6-L2)
 size_t Worker::vram_regrow(size_t max_bytes) {
-    if (!vadapt_ || !vhost_bytes_) return 0;
+    if (!vadapt_ || (!vhost_bytes_ && !fx_off_bytes_)) return 0;
     if (vtid_.load() != std::thread::id{} && !vram_owner_here()) return 0;
     CUDA_CHECK(cudaSetDevice(dev_));
+    if (!vhost_bytes_) return ec_fx_regrow(max_bytes);  // [q4-i59 M3a] the hot resident chunks first, then the fx pieces
     if (!vst_) mkstream(&vst_, cudaStreamNonBlocking, 0);
     const double t0 = vnow();
     const size_t m = vram_move(false, max_bytes);
@@ -3400,10 +3731,15 @@ void Worker::vram_tick() {
         fprintf(stderr, "[flash] GPU%d VRAM check: free %.0f MB, own %.0f MB (other workers on this card %.0f MB), others' growth "
                 "%.0f MB (judged by mode %d), host-backed %.0f MB\n", dev_, fr / 1048576.0, own / 1048576.0,
                 card_peer_bytes(nullptr) / 1048576.0, og / 1048576.0, vwatch_.mode, vhost_bytes_ / 1048576.0);
-    const long long host = (long long)vhost_bytes_;
+    // ([q4-i59 M3a] the fx pieces given back count like host-backed chunks: what this card gave the others)
+    const long long host = (long long)vhost_bytes_ + (long long)fx_off_bytes_;
     if (fr < low && og > (128LL << 20)) {  // short of memory, and others caused it: what they took, at most (review N-M3)
         const long long want = std::min<long long>((long long)(target - fr), og + (64LL << 20) - host);
-        if (want > 0) vram_reclaim((size_t)want, nullptr);
+        // [q4-i59 M3a] the dedicated expert-cache slots (colder groups, no copy) first, then the resident chunks
+        if (want > 0) {
+            const size_t m = ec_fx_shed((size_t)want);
+            if ((long long)m < want) vram_reclaim((size_t)(want - (long long)m), nullptr);
+        }
         return;
     }
     // back: what is host-backed beyond what the others still hold (all of it once they are down to 64 MB), as far as
@@ -3517,6 +3853,12 @@ char* Worker::vmm_map3(size_t head_bytes, size_t lend_chunks, size_t al_chunks) 
     CUDA_CHECK(cudaStreamSynchronize(st_));
     wbytes_ += total;
     allocs_.push_back({p, total});
+    {  // [q4-i59] its mappings (head, then the band / tail chunks; their handles stay in lend_pool_ / al_pool_)
+        std::vector<size_t> segs;
+        if (head_bytes) segs.push_back(head_bytes);
+        segs.insert(segs.end(), lend_chunks + al_chunks, g);
+        vmm_ranges_.push_back({(uintptr_t)va, segs});
+    }
     return (char*)p;
 }
 void Worker::set_arena(const Worker* tp) {
@@ -3572,6 +3914,7 @@ char* Worker::arena_map(size_t bytes, bool clear) {
     char* p = (char*)(uintptr_t)va;
     if (clear) arena_clear_.push_back({p, bytes});
     allocs_.push_back({p, n * g});
+    vmm_ranges_.push_back({(uintptr_t)va, std::vector<size_t>(n, g)});  // [q4-i59] (the TP rank's chunks: unmapped only)
     return p;
 }
 static long long lend_rows_of(long long pos, int period, int own) { return (pos + period - 1) / period * own + 256; }
@@ -3801,6 +4144,7 @@ void Worker::load_deferred_groups() {
             bool any = false;
             for (Worker* k : *static_cast<std::vector<Worker*>*>(c)) {
                 if (k->cp_on() != tl_cp_thread) continue;  // [q4int2-review M8] (D3: the other side's thread launches them)
+                if (!k->st_) continue;  // [q4-i59 L2] a released D3 C worker (release_failed_load): nothing of it is left
                 cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
                 if (cudaStreamIsCapturing(k->st_, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) continue;
                 n += k->drop_all_graphs(nullptr);
@@ -3823,7 +4167,7 @@ void Worker::load_deferred_groups() {
                     }
             }
             for (Worker* k : *static_cast<std::vector<Worker*>*>(c)) {
-                if (!k->vram_owner_here()) continue;
+                if (!k->st_ || !k->vram_owner_here()) continue;
                 cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
                 if (cudaStreamIsCapturing(k->st_, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) { (void)cudaGetLastError(); continue; }
                 if (k->vram_reclaim((size_t)256 << 20, "GEMM workspace out of memory")) return 1;
@@ -3865,7 +4209,8 @@ void Worker::load_deferred_groups() {
         // copies in the band too, a larger band)
         // [q4cp-tp] FLASH_CP_VRES_OWN=1 (default): a band worker without FLASH_PP_LEND_RES keeps as many peer copies
         // resident as its own free memory holds (the band then carries only K / V, batch rows and the ring)
-        static const bool vown = env_int("FLASH_CP_VRES_OWN", 1) != 0 && p_.first() && p_.last();
+        static const bool vown_env = env_int("FLASH_CP_VRES_OWN", 1) != 0;  // (pf2c review L1: only the env part static)
+        const bool vown = vown_env && p_.first() && p_.last();
         if (env_int("FLASH_PP_VIEW_RES", 1) && mx > 0 && (arena_.empty() || pp_lend_res()))
             mx = view_resident((long long)(load_margin().total_mb * 1048576.0));
         else if (env_int("FLASH_PP_VIEW_RES", 1) && mx > 0 && vown)
@@ -3897,15 +4242,23 @@ void Worker::load_deferred_groups() {
         for (int e : cold_[li]) incold[(size_t)li * NE + e] = 1;
     struct G { double hot; int li, k; };
     std::vector<G> gs;
-    int nshared = 0;
-    for (auto& d : ec_defer_l_)
+    long long shbytes = 0;  // the local shared-expert groups' device bytes (slots, or [q35-nf4 M1] INT8 records)
+    for (auto& d : ec_defer_l_) {
+#ifdef QE_Q35
+        bool sh8 = false;
+        (void)nf4_layer_format(*d.st, d.pre, sh8);
+        const long long shb = sh8 ? (long long)SH8_BYTES : (long long)GRP_BYTES;
+#else
+        const long long shb = GRP_BYTES;
+#endif
         for (int k = 0; k < (NE + 1) * NGRP; k++) {
             if (p_.gcard[k] != p_.rank) continue;
             const int e = k / NGRP;
-            if (e == NE) { nshared++; continue; }
+            if (e == NE) { shbytes += shb; continue; }
             const double pr = (int)ec_prior_.size() == LAYERS * NE ? ec_prior_[(size_t)d.li * NE + e] : 0.0;
             gs.push_back({(incold[(size_t)d.li * NE + e] ? -1.0 : 0.0) + pr, d.li, k});
         }
+    }
     std::stable_sort(gs.begin(), gs.end(), [](const G& a, const G& b) { return a.hot < b.hot; });
     const LoadMargin lm = load_margin();
     const long long fr = (long long)free_bytes();
@@ -3918,7 +4271,7 @@ void Worker::load_deferred_groups() {
                 "top of FLASH_EC_MARGIN_MB\n", lm.graph_mb, lm.graph_add_mb);
     const double margin_mb = lm.total_mb;
     // + per layer: gmap, allocation rounding (2 MiB), the cache table (8 B per group)
-    const long long other = (long long)nshared * GRP_BYTES + (long long)ec_defer_l_.size() * (2 << 20) + (long long)gs.size() * 8;
+    const long long other = shbytes + (long long)ec_defer_l_.size() * (2 << 20) + (long long)gs.size() * 8;
     long long nres = (long long)((fr - (long long)(margin_mb * 1048576.0) - other) * card_share_) / (long long)GRP_BYTES;
     nres = std::max(0LL, std::min<long long>(nres, gs.size()));
     // prefill staging ring (2 x the most cold groups of a layer, capped by FLASH_PF_STAGE_MB): its groups come out of the
@@ -3965,6 +4318,17 @@ void Worker::load_deferred_groups() {
     fprintf(stderr, "[flash] GPU%d group load: gather %.1f s, buffer wait %.1f s, copy + repack launches %.1f s\n", dev_, g_tg, g_tw, g_tl);
     fprintf(stderr, "[flash] GPU%d expert budget: %.2f GiB free -> %lld of %zu routed groups on the device, %zu host-backed (%.2f GB)\n",
             dev_, fr / 1073741824.0, nres, gs.size(), ncold, ncold * (double)GRP_BYTES / 1e9);
+#ifdef QE_Q35
+    if (g_grp_bytes == GRP_BYTES6 && ncold > 0) {  // [q35-int6] serves, but the host-backed groups cross PCIe on every miss
+        if (p_.ngpu == 1 && !p_.pp())
+            fprintf(stderr, "[flash] warning: INT6 experts (A-INT6) are sized for 2 cards: %.2f GB of them stay host-backed on GPU%d "
+                    "and are read over PCIe when used (decode much slower). Run it on 2 cards (TP2), or use checkpoint A / A-NF4 "
+                    "on one card\n", ncold * (double)GRP_BYTES / 1e9, dev_);
+        else
+            fprintf(stderr, "[flash] note: INT6 experts: %.2f GB of them host-backed on GPU%d (VRAM short; a smaller --max-ctx keeps "
+                    "them all on the device)\n", ncold * (double)GRP_BYTES / 1e9, dev_);
+    }
+#endif
     if (!vch_.empty()) {  // coldest chunks move first; the shared expert's last
         std::stable_sort(vch_.begin(), vch_.end(), [](const VChunk& a, const VChunk& b) { return a.hot < b.hot; });
         vadapt_ = true;  // (several workers on a card, mode A: moves only between pipelined prompts, vmove_begin)
@@ -4236,6 +4600,14 @@ void Worker::ec_init() {
     ec_n_ = n;
     ec_st_.ncold = n;
     ec_on_ = n > 0 && !(env_int("FLASH_EC", 1) == 0) && !(views() && vres_ && vres_x_ == 0);  // (all resident: nothing to cache)
+    // [q4-d3-nan-rev Q] the expert-cache slots cover the K / V arrays from the top down and know the big-batch tails, not the
+    // prefill-stage band [lend_off_, al_off_): cache copies and the stage's band rows could overwrite each other. Bands are
+    // made only when every expert group is resident (no cold groups), so this should never fire; if it does, the cold
+    // groups are read from host memory without the cache (correct, slower) instead of sharing rows with the band
+    if (ec_on_ && lend_arr_) {
+        ec_on_ = false;
+        fprintf(stderr, "[flash] GPU%d: %d cold expert groups next to the prefill-stage band: dynamic expert cache off (host reads)\n", dev_, n);
+    }
     if (!n) return;
     ec_tab_d_ = (uintptr_t*)dalloc((size_t)n * sizeof(uintptr_t));
     CUDA_CHECK(cudaHostAlloc((void**)&ec_tab_h_, (size_t)n * sizeof(uintptr_t), cudaHostAllocDefault));
@@ -4380,6 +4752,202 @@ void Worker::ec_init() {
     CUDA_CHECK(cudaMemcpy(ec_tab_d_, ec_tab_h_, (size_t)n * sizeof(uintptr_t), cudaMemcpyHostToDevice));
 }
 
+// [q4-i59] issue #59: a D3 C worker whose load ran out of memory used to keep its partial allocations (2 x 16 GB cards:
+// the TP ranks then served with that VRAM idle). Everything it made on the device goes back here
+size_t Worker::release_failed_load() {
+    CUDA_CHECK(cudaSetDevice(dev_));
+    (void)cudaDeviceSynchronize();  // (load time: no work in flight on this card that is not this worker's or finished)
+    (void)cudaGetLastError();
+    const size_t had = wbytes_;
+    drop_all_graphs(nullptr);
+    oom_reserve_free();  // (review L3: its graph-instantiate reserve, if alloc_state ran; outside allocs_)
+    free_head_host();    // (review L3: the two-stage head's pinned rows, if its load got that far)
+    for (auto& [p, n] : allocs_) {
+        const uintptr_t a = (uintptr_t)p;
+        auto it = std::find_if(vmm_ranges_.begin(), vmm_ranges_.end(), [&](const auto& r) { return r.first == a; });
+        if (it == vmm_ranges_.end()) { cudaFree(p); continue; }
+        size_t off = 0;
+        for (size_t sz : it->second) { cuMemUnmap((CUdeviceptr)(a + off), sz); off += sz; }  // (handles released below / owned by the TP rank)
+        cuMemAddressFree((CUdeviceptr)a, n);
+    }
+    allocs_.clear();
+    vmm_ranges_.clear();
+    for (unsigned long long h : al_pool_) cuMemRelease((CUmemGenericAllocationHandle)h);
+    for (unsigned long long h : lend_pool_) cuMemRelease((CUmemGenericAllocationHandle)h);
+    al_pool_.clear();
+    lend_pool_.clear();
+    for (auto& c : vch_) cuMemRelease((CUmemGenericAllocationHandle)(c.host ? c.hhost : c.hdev));
+    vch_.clear();
+    for (size_t k = 0; k < cp_kvva_.size(); k++) {  // [q4cp-tp] dynamic K / V: VA only (mapped per prompt, TP rank's chunks)
+        if (k < cp_kvmap_.size() && cp_kvmap_[k]) cuMemUnmap((CUdeviceptr)cp_kvva_[k], cp_kvmap_[k]);
+        cuMemAddressFree((CUdeviceptr)cp_kvva_[k], cp_kvres_);
+    }
+    cp_kvva_.clear();
+    cp_kvmap_.clear();
+    arena_.clear();
+    // (review L1: every stream it made out of the watchdog first: st_ and cst_ are registered, the slot is TP rank 0's too)
+    for (cudaStream_t q : mk_streams_) qe_wd_unstream(wdid_, (void*)q);
+    for (cudaStream_t q : mk_streams_) cudaStreamDestroy(q);
+    mk_streams_.clear();
+    st_ = nullptr;
+    if (st_part_) cudaStreamDestroy(st_part_);  // (review L3: the SM partition's streams and hand-off event, cp_part_init)
+    if (cpst_part_) cudaStreamDestroy(cpst_part_);
+    if (part_ev_) cudaEventDestroy(part_ev_);
+    st_part_ = cpst_part_ = nullptr;
+    part_ev_ = nullptr;
+    gpart_ = nullptr;
+    for (void* q : {(void*)comm_.ll, (void*)comm_.data, (void*)comm_.flags}) if (q) cudaFreeHost(q);  // (its own 1-card comm: host buffers only)
+    comm_.ll = nullptr;
+    comm_.data = nullptr;
+    comm_.flags = nullptr;
+    g_s1.release();  // (this thread's load scratch: the load threw before its own release)
+    g_s2.release();
+    g_s3.release();
+    g_hs.release();
+    (void)cudaGetLastError();
+    wbytes_ = 0;
+    return had;
+}
+
+int Worker::ec_add_free(const char* why) {
+    if (!ec_on_ || !ec_n_ || p_.pp()) return 0;
+    CUDA_CHECK(cudaSetDevice(dev_));
+    int unc = 0;  // cold groups without a device copy now
+    for (int ci = 0; ci < ec_n_; ci++) unc += ec_slot_of_[ci] < 0 && !ec_pend_[ci];
+    const long long fr = (long long)free_bytes(), margin = (long long)(load_margin().total_mb * 1048576.0);
+    const long long avail = (long long)((double)(fr - margin) * card_share_);
+    // (review M3b: capped by every cold group, not by those uncached now: the KV-tail slots a growing context takes back
+    // hand their groups to the empty fx slots through the admissions, so this VRAM is not idle in a long conversation)
+    const long long want = std::min<long long>(avail > 0 ? avail / (long long)GRP_BYTES : 0, ec_n_);
+    std::vector<char*> addrs;
+    const long long piece = std::max<long long>(1, (256LL << 20) / (long long)GRP_BYTES);  // (pieces: no single huge block needed)
+    while ((long long)addrs.size() < want) {
+        const long long n = std::min<long long>(piece, want - (long long)addrs.size());
+        char* q = (char*)dalloc_try((size_t)n * GRP_BYTES);
+        if (!q) break;
+        fx_pieces_.push_back({q, (int)n, (int)(ec_slots_.size() + addrs.size()), true});
+        lend_own_.push_back({(uintptr_t)q, 0});  // (review L6, FLASH_LEND_CHECK: the whole block is lent to the cache)
+        for (long long i = 0; i < n; i++) addrs.push_back(q + (size_t)i * GRP_BYTES);
+    }
+    std::vector<int> cand;
+    for (int ci = 0; ci < ec_n_; ci++)
+        if (ec_slot_of_[ci] < 0 && !ec_pend_[ci]) cand.push_back(ci);
+    const size_t k = std::min(cand.size(), addrs.size());
+    std::partial_sort(cand.begin(), cand.begin() + k, cand.end(), [&](int a2, int b2) { return ec_ls_[a2] > ec_ls_[b2]; });
+    for (size_t i = 0; i < addrs.size(); i++) {
+        EcSlot sl;
+        sl.addr = addrs[i];
+        sl.off = (size_t)-1 >> 1;  // (never under KV rows: the frozen-calibration and KV-bound checks skip it)
+        sl.ci = -1;
+        sl.live = true;
+        sl.fx = true;
+        CUDA_CHECK(cudaEventCreateWithFlags(&sl.ev, cudaEventDisableTiming));
+        if (i < k) {
+            sl.ci = cand[i];
+            ec_slot_of_[sl.ci] = (int)ec_slots_.size();
+            CUDA_CHECK(cudaMemcpyAsync(sl.addr, ec_src_[sl.ci], GRP_BYTES, cold_kind(), ec_cs_));
+            ec_tab_h_[sl.ci] = (uintptr_t)sl.addr;
+        }
+        ec_slots_.push_back(sl);
+    }
+    if (!addrs.empty()) {
+        CUDA_CHECK(cudaStreamSynchronize(ec_cs_));
+        CUDA_CHECK(cudaMemcpy(ec_tab_d_, ec_tab_h_, (size_t)ec_n_ * sizeof(uintptr_t), cudaMemcpyHostToDevice));
+        ec_st_.slots = ec_slots_.size();
+        // (review M3a: the VRAM-pressure check runs for the fx pieces even without resident chunks; FLASH_VRAM_ADAPT=0: off)
+        if (env_int("FLASH_VRAM_ADAPT", 1)) vadapt_ = true;
+    }
+    fprintf(stderr, "[flash] GPU%d %s: %.2f GB free above the %.0f MB load margin -> %zu dedicated expert-cache slots (%.2f GB, "
+            "%zu filled now, the rest as the cache admits; given back first under VRAM pressure), %d of %d cold groups still "
+            "read from host memory\n", dev_, why, std::max(0LL, fr - margin) / 1e9, margin / 1048576.0, addrs.size(),
+            addrs.size() * (double)GRP_BYTES / 1e9, k, unc - (int)k, ec_n_);
+    return (int)addrs.size();
+}
+
+// [q4-i59 M3a] VRAM pressure: the fx pieces go back before any resident chunk moves (they hold colder groups, and freeing
+// them costs no copy). Their groups are read from the host copy again (table entry | 1, as an evicted slot), the table
+// update is ordered on the work stream and every stream of this worker drains before the memory is freed (kernels in
+// flight may read a slot). Called from vram_tick only, i.e. at ec_tick's start between launches (no launch is being
+// assembled with slot addresses), never inside a capture. The newest pieces first; returns the bytes freed
+size_t Worker::ec_fx_shed(size_t need) {
+    if (need == 0 || fx_pieces_.empty() || !st_) return 0;
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st_, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) { (void)cudaGetLastError(); return 0; }
+    std::vector<size_t> pick;
+    size_t tot = 0;
+    for (size_t i = fx_pieces_.size(); i-- > 0 && tot < need;)
+        if (fx_pieces_[i].held) { pick.push_back(i); tot += (size_t)fx_pieces_[i].n * GRP_BYTES; }
+    if (pick.empty() || !vmove_begin()) return 0;  // (mode A: a prompt in the pipeline: later)
+    CUDA_CHECK(cudaSetDevice(dev_));
+    int out = 0;
+    for (size_t i : pick)
+        for (int s2 = fx_pieces_[i].s0; s2 < fx_pieces_[i].s0 + fx_pieces_[i].n; s2++) {
+            EcSlot& sl = ec_slots_[s2];
+            if (sl.ci >= 0) {
+                ec_pend_[sl.ci] = 0;  // (a copy in flight into it: drained below before the free)
+                ec_tab_h_[sl.ci] = ec_host_[sl.ci] | 1;
+                ec_slot_of_[sl.ci] = -1;
+                sl.ci = -1;
+                out++;
+            }
+            sl.live = false;
+        }
+    CUDA_CHECK(cudaMemcpyAsync(ec_tab_d_, ec_tab_h_, (size_t)ec_n_ * sizeof(uintptr_t), cudaMemcpyHostToDevice, st_));
+    ec_dirty_ = false;
+    vram_quiesce();
+    const double f0 = free_bytes() / 1048576.0;
+    size_t freed = 0;
+    for (size_t i : pick) {
+        FxPiece& pc = fx_pieces_[i];
+        const size_t b = (size_t)pc.n * GRP_BYTES;
+        CUDA_CHECK(cudaFree(pc.base));
+        for (size_t j = 0; j < allocs_.size(); j++)
+            if (allocs_[j].first == pc.base) { allocs_.erase(allocs_.begin() + j); break; }
+        for (size_t j = 0; j < lend_own_.size(); j++)
+            if (lend_own_[j].first == (uintptr_t)pc.base) { lend_own_.erase(lend_own_.begin() + j); break; }
+        wbytes_ -= b;
+        fx_off_bytes_ += b;
+        pc.held = false;
+        pc.base = nullptr;
+        freed += b;
+    }
+    vmove_end();
+    fprintf(stderr, "[flash] GPU%d VRAM pressure: %.0f MB free, %.0f MB of dedicated expert-cache slots given back first (%d groups "
+            "read from host memory again; %.0f MB of them given back now), %.0f MB free after\n", dev_, f0, freed / 1048576.0, out,
+            fx_off_bytes_ / 1048576.0, free_bytes() / 1048576.0);
+    return freed;
+}
+
+// [q4-i59 M3a] the way back (vram_regrow, after every resident chunk is back): the oldest given-back piece allocated again
+// if it fits in max_bytes; its slots come back empty and live, the admissions refill them
+size_t Worker::ec_fx_regrow(size_t max_bytes) {
+    if (!fx_off_bytes_ || !st_) return 0;
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st_, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone) { (void)cudaGetLastError(); return 0; }
+    for (FxPiece& pc : fx_pieces_) {
+        if (pc.held) continue;
+        const size_t b = (size_t)pc.n * GRP_BYTES;
+        if (b > max_bytes) return 0;
+        CUDA_CHECK(cudaSetDevice(dev_));
+        char* q = (char*)dalloc_try(b);
+        if (!q) return 0;
+        pc.base = q;
+        pc.held = true;
+        lend_own_.push_back({(uintptr_t)q, 0});
+        for (int i = 0; i < pc.n; i++) {
+            EcSlot& sl = ec_slots_[pc.s0 + i];
+            sl.addr = q + (size_t)i * GRP_BYTES;
+            sl.ci = -1;
+            sl.live = true;
+        }
+        fx_off_bytes_ -= b;
+        fprintf(stderr, "[flash] GPU%d VRAM free again: %.0f MB of dedicated expert-cache slots back (empty, refilled as the cache "
+                "admits; %.0f MB still given back), %.0f MB free\n", dev_, b / 1048576.0, fx_off_bytes_ / 1048576.0, free_bytes() / 1048576.0);
+        return b;
+    }
+    return 0;
+}
+
 // touches of the last launch -> statistics, access counts, copy candidates are collected by ec_tick
 void Worker::ec_freeze(bool on) {
     CUDA_CHECK(cudaSetDevice(dev_));
@@ -4484,7 +5052,7 @@ void Worker::ec_tick(int ctx_end, int kind, bool adm) {
     if (kind == 0) ec_now_++;  // the clock of the decayed counts: decode launches
     if ((++ec_pub_n_ & 63) == 1) {  // (published for the idle reclaim on another thread)
         int live = 0, nss = 0;
-        for (auto& sl : ec_slots_) { live += sl.live; nss += sl.ss >= 0 && !sl.live; }
+        for (auto& sl : ec_slots_) { live += sl.live; nss += (sl.ss >= 0 || sl.fx) && !sl.live; }  // ([q4-i59] given-back fx too)
         ec_live_pub_.store(live);
         // (cold groups fewer than slots, larger cards: what can ever be live is the demand, else "short" was false pressure, review Low 3)
         // ([qfn-bdec-lend] review M1: the state blocks of slots that hold a conversation can never be live: not counted)
@@ -4503,7 +5071,7 @@ void Worker::ec_tick(int ctx_end, int kind, bool adm) {
     // FLASH_EC_RESERVE=n: keep the slots of an n-token context reserved (measurement: the cache capacity of a long
     // context with a short prompt)
     static const long long reserve = env_ll("FLASH_EC_RESERVE", 0);
-    const long long c = kvs_ ? std::max<long long>(ctx_end, reserve) : std::min<long long>((long long)max_ctx_, std::max<long long>(ctx_end, reserve));
+    const long long c = std::max<long long>(ctx_end, reserve);  // [q4-d3-nan] no max_ctx_ clamp (pool positions; see kv_bound_rows)
     long long rws = std::min<long long>(kvs_ ? rows_ : srows_, (c + p_.period - 1) / p_.period * p_.own + margin);
     size_t ibound = 0;
     if (kvs_) {  // streaming: the block cache grows with the contexts up to its P blocks, the expert cache keeps the rest
@@ -4529,6 +5097,7 @@ void Worker::ec_tick(int ctx_end, int kind, bool adm) {
         CHECK(!al_want_ || bound <= al_off_, "flash: big batch on the KV tails with the KV rows in use past them (%zu > %zu)", bound, al_off_);
         for (int s2 = 0; s2 < (int)ec_slots_.size(); s2++) {
             EcSlot& sl = ec_slots_[s2];
+            if (sl.fx) continue;  // [q4-i59] (no KV under it: live unless its piece was given back, ec_fx_shed / ec_fx_regrow)
             const bool kvlive = sl.off >= (sl.ik ? ibound : bound);
             const bool live = sl.ss >= 0 ? ((ssw >> sl.ss) & 1) != 0 : sl.bt ? !bt_want_ : kvlive && !(sl.al && al_want_);
             // lent to a big batch (bt, or a KV tail the KV does not use): no zeroing, its group comes back after it
@@ -4832,6 +5401,20 @@ __global__ void k_jobchk(const int* njobs, int bound, int cap, int tag, int m, u
     // the largest count so far (per tag): flag[1 + tag] = max njobs, flag[4 + tag] = the bound of that call
     if (n > (int)flag[1 + tag]) { flag[1 + tag] = (unsigned)n; flag[4 + tag] = (unsigned)bound; }
 }
+// FLASH_JOBCHK [q35-kf-rev L1]: k_moe_dn WF 1 / 5 finds the INT8 shared-expert records by a backward scan from the list
+// end; a record before a routed job would be decoded as 4-bit codes (silent garbage): count such lists in flag[7]
+__global__ void k_jobtail(const MoeJob* jobs, const int* njobs, int m, int wf, unsigned* flag) { QE_IDLE_PROBE_SITE;
+    const int n = *njobs;
+    bool rec = false;
+    for (int j = 0; j < n; j++) {
+        const bool r = (reinterpret_cast<uintptr_t>(jobs[j].gq) & 1) != 0;
+        if (rec && !r) {
+            if (atomicAdd(flag + 7, 1u) < 8) printf("[jobchk] wf %d m %d: INT8 record before routed job %d of %d (records must be the list tail)\n", wf, m, j, n);
+            return;
+        }
+        rec |= r;
+    }
+}
 // FLASH_EC_VERIFY: slot / ring contents vs their host groups (k_csum formula on both sides)
 static unsigned long long host_csum(const char* p, size_t bytes) {
     const uint32_t* w = reinterpret_cast<const uint32_t*>(p);
@@ -4927,8 +5510,24 @@ void Worker::gsum(int nw, unsigned long long* experts, unsigned long long* other
         std::vector<int> gm((NE + 1) * NGRP);
         CUDA_CHECK(cudaMemcpy(gm.data(), L.gmap, gm.size() * 4, cudaMemcpyDeviceToHost));
         const int nd = std::min(L.ndev, 1 << 20);
+        // [q35-nf4 L4] shared groups with an INT8 record (no slot): the record's bytes, not a slot
+        std::vector<unsigned long long> rsum(NGRP, 0);
+        std::vector<char> isrec(gm.size(), 0);
+#ifdef QE_Q35
+        {
+            const char* rp[NGRP] = {};
+            CUDA_CHECK(cudaMemcpy(rp, L.gmap + kSh8Off, sizeof rp, cudaMemcpyDeviceToHost));
+            std::vector<char> hb(SH8_BYTES);
+            for (int g = 0; g < NGRP; g++)
+                if (rp[g] && gm[NE * NGRP + g] >= 0) {
+                    CUDA_CHECK(cudaMemcpy(hb.data(), rp[g], SH8_BYTES, cudaMemcpyDeviceToHost));
+                    rsum[g] = host_csum(hb.data(), SH8_BYTES);
+                    isrec[NE * NGRP + g] = 1;
+                }
+        }
+#endif
         int maxdev = 0;
-        for (int v : gm) if (v >= 0 && v < nd) maxdev = std::max(maxdev, v + 1);
+        for (size_t i = 0; i < gm.size(); i++) if (!isrec[i] && gm[i] >= 0 && gm[i] < nd) maxdev = std::max(maxdev, gm[i] + 1);
         std::vector<unsigned long long> dsum(maxdev);
         if (maxdev) {
             unsigned long long* d;
@@ -4940,7 +5539,7 @@ void Worker::gsum(int nw, unsigned long long* experts, unsigned long long* other
             gbase.push_back(L.groups);
         }
         std::vector<int> cold;
-        for (int i = 0; i < (int)gm.size(); i++) if (gm[i] >= nd) cold.push_back(i);
+        for (int i = 0; i < (int)gm.size(); i++) if (!isrec[i] && gm[i] >= nd) cold.push_back(i);
         std::vector<unsigned long long> hs(cold.size());
         std::vector<std::thread> th;
         for (int t = 0; t < 8; t++)
@@ -4952,7 +5551,7 @@ void Worker::gsum(int nw, unsigned long long* experts, unsigned long long* other
         size_t ci = 0;
         for (int i = 0; i < (int)gm.size(); i++) {
             if (gm[i] < 0) continue;
-            const unsigned long long h = gm[i] < nd ? dsum[gm[i]] : hs[ci++];
+            const unsigned long long h = isrec[i] ? rsum[i - NE * NGRP] : gm[i] < nd ? dsum[gm[i]] : hs[ci++];
             ex += gmix(h, ((unsigned long long)k << 20) | (unsigned)i);
         }
     }
@@ -6381,11 +6980,26 @@ void Worker::moe(Layer& L, int m) {
                 CUDA_CHECK(cudaMemcpyAsync((char*)xqsnap_ + (size_t)pfbn_ * H * 2, pftl_, (size_t)m * (TOPK + 1) * 4, cudaMemcpyDeviceToDevice, st_));
             }
             lend_use(pfact_, (size_t)m * (TOPK + 1) * NGRP * GRP * 2, "MoE activations (pfact_)");
+#ifdef QE_Q35
+            auto gu_wf = [&]<int WF>() {  // [q35-nf4] NF4 routed experts + INT8 shared-expert records; [q35-int6] INT6 (WF 4); [q35-kf] kf (WF 5)
+                if (g128) k_moe_gu_q<128, 1, false, kGuL128, WF><<<2 * mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
+                else if (gu_wt2) k_moe_gu_q<64, 2, false, kGuL128, WF><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
+                else k_moe_gu_q<64, 1, false, kGuL128, WF><<<2 * mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
+            };
+            if (L.wf == 1) gu_wf.template operator()<1>();
+            else if (L.wf == 4) gu_wf.template operator()<4>();
+            else if (L.wf == 5) gu_wf.template operator()<5>();  // [q35-kf] kf routed experts + INT8 shared-expert records
+            else
+#endif
             if (g128) k_moe_gu_q<128, 1><<<2 * mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
             else if (gu_wt2) k_moe_gu_q<64, 2><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
             else k_moe_gu_q<64, 1><<<2 * mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
             static const bool gu2x = env_int("FLASH_DBG_GU2X", 0);  // debug: gate_up twice
+#ifdef QE_Q35
+            if (gu2x && actsnap_ && L.wf == 0) {  // ([q35-nf4] INT4 layers only: the rerun is the INT4 kernel)
+#else
             if (gu2x && actsnap_) {
+#endif
                 const size_t rows = pfact_bytes_ / (GRP * 2);
                 CUDA_CHECK(cudaMemcpyAsync(actsnap_, pfact_, pfact_bytes_, cudaMemcpyDeviceToDevice, st_));
                 k_moe_gu_q<64, 1><<<2 * mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
@@ -6436,6 +7050,18 @@ void Worker::moe(Layer& L, int m) {
 #else
             static const bool dn2 = env_int("FLASH_MOE_DN2", 0) != 0;
 #endif
+#ifdef QE_Q35
+            if (L.wf != 0) {  // [q35-nf4] down v2 only (the other W4A8 down kernels have no NF4 / kf / INT6 / INT8-record path)
+                static bool said = false;
+                if (!said && (dtt == 1 || !dpk || !dn2)) {
+                    said = true;
+                    fprintf(stderr, "[flash] %s checkpoint: FLASH_MOE_DQT / FLASH_MOE_DN_PK / FLASH_MOE_DN2 ignored (MoE down v2)\n", L.wf == 4 ? "INT6" : L.wf == 5 ? "kf" : "NF4");
+                }
+                if (L.wf == 4) k_moe_dn_q2<2, 4><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
+                else if (L.wf == 5) k_moe_dn_q2<2, 5><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);  // [q35-kf]
+                else k_moe_dn_q2<2, 1><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
+            } else
+#endif
             if (dtt == 1 && dpk) k_moe_dn_q<1><<<dim3(H / 16 / 4, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
             else if (dtt == 1) k_moe_dn_q<1, false><<<dim3(H / 16 / 4, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
             else if (dpk && dn2) k_moe_dn_q2<2><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
@@ -6445,6 +7071,12 @@ void Worker::moe(Layer& L, int m) {
             else k_moe_sum<<<m, H / 8, 0, st_>>>(sb, pfinv_, m * TOPK, L.gmap, part_);
             }
         } else {
+#ifdef QE_Q35
+            if (L.wf == 1) k_moe_dn_pf<2, 1><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pftl_, pfact_, part_, detpart_);
+            else if (L.wf == 4) k_moe_dn_pf<2, 4><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pftl_, pfact_, part_, detpart_);
+            else if (L.wf == 5) k_moe_dn_pf<2, 5><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pftl_, pfact_, part_, detpart_);  // [q35-kf]
+            else
+#endif
             k_moe_dn_pf<2><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pftl_, pfact_, part_, detpart_);
         }
         KCHK("k_moe_dn_pf");
@@ -6507,6 +7139,44 @@ void Worker::moe(Layer& L, int m) {
     static const bool jobchk_d = env_int("FLASH_JOBCHK", 0);
     if (jobchk_d) { if (!jobchk_) { CUDA_CHECK(cudaHostAlloc((void**)&jobchk_, 32, cudaHostAllocMapped)); memset(jobchk_, 0, 32); }
                     k_jobchk<<<1, 1, 0, st_>>>(njobs_, maxj, maxjob_, 2, m, jobchk_); }
+#ifdef QE_Q35
+    // [q35-nf4] NF4 routed experts + INT8 shared-expert records (WF 1 kernels); [q35-int6] INT6 groups (WF 4); [q35-kf] kf (WF 5)
+    if (L.wf != 0 && jobchk_d) k_jobtail<<<1, 1, 0, st_>>>(jobs_, njobs_, m, L.wf, jobchk_);  // [q35-kf-rev L1]
+    auto moe_wf = [&]<int WF>() {
+        if (grouped) {
+            static const int gy1 = env_int("FLASH_MOE_GY", 320);
+            k_moe_gu_g<WF><<<dim3(2 * GRP / 16, std::min(maxj, gy1 > 0 ? gy1 : maxj)), 128, 0, st_>>>(jobs_, njobs_, jrow_, jw_, xh_, acth_);
+            KCHK("k_moe_gu_g");
+            if (dn_fx_) k_moe_dn_g<true, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
+            else k_moe_dn_g<false, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
+            KCHK("k_moe_dn_g");
+            return;
+        }
+        const int nt = (m + 7) / 8;
+        if (nt == 1) k_moe_gu<1, WF><<<dim3(2 * GRP / 16, maxj), 128, 0, st_>>>(jobs_, njobs_, jw_, xh_, acth_, m);
+        else if (nt == 2) k_moe_gu<2, WF><<<dim3(2 * GRP / 16, maxj), 128, 0, st_>>>(jobs_, njobs_, jw_, xh_, acth_, m);
+        else if (nt == 3) k_moe_gu<3, WF><<<dim3(2 * GRP / 16, maxj), 128, 0, st_>>>(jobs_, njobs_, jw_, xh_, acth_, m);
+        else k_moe_gu<4, WF><<<dim3(2 * GRP / 16, maxj), 128, 0, st_>>>(jobs_, njobs_, jw_, xh_, acth_, m);
+        KCHK("k_moe_gu");
+        if (dn_fx_) {
+            if (nt == 1) k_moe_dn<1, true, false, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_, m);
+            else if (nt == 2) k_moe_dn<2, true, false, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_, m);
+            else if (nt == 3) k_moe_dn<3, true, false, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_, m);
+            else k_moe_dn<4, true, false, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_, m);
+        } else if (m <= 8 && fz_take(m, H / 16)) {
+            k_moe_dn<1, false, true, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_, m, fz_);
+        } else {
+            if (nt == 1) k_moe_dn<1, false, false, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_, m);
+            else if (nt == 2) k_moe_dn<2, false, false, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_, m);
+            else if (nt == 3) k_moe_dn<3, false, false, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_, m);
+            else k_moe_dn<4, false, false, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_, m);
+        }
+        KCHK("k_moe_dn");
+    };
+    if (L.wf == 1) { moe_wf.template operator()<1>(); return; }
+    if (L.wf == 4) { moe_wf.template operator()<4>(); return; }
+    if (L.wf == 5) { moe_wf.template operator()<5>(); return; }
+#endif
     if (grouped) {
         static const int gy = env_int("FLASH_MOE_GY", 320);  // job blocks (loop past it)
         k_moe_gu_g<<<dim3(2 * GRP / 16, std::min(maxj, gy > 0 ? gy : maxj)), 128, 0, st_>>>(jobs_, njobs_, jrow_, jw_, xh_, acth_);
@@ -6536,6 +7206,17 @@ void Worker::ple(Layer& L, int pos, int m, const bf16* rows) {
     flush_y(m);
     float* key = gates_;
     float* val = proj_;
+#ifdef QE_Q35
+    if (L.ple_key8.q) {  // [q35-nf4] INT8 key / value
+        if (pf_) {
+            rows8(L.ple_key8, pler_, H, key, RW, m, st_);
+            rows8(L.ple_val8, pler_, H, val, H, m, st_);
+        } else {
+            gemv_w8(L.ple_key8, pler_, H, key, RW, m, st_);
+            gemv_w8(L.ple_val8, pler_, H, val, H, m, st_);
+        }
+    } else
+#endif
     if (pf_) {
         gemm_w4(L.ple_key, pler_, H, key, RW, m, st_);
         gemm_w4(L.ple_val, pler_, H, val, H, m, st_);
@@ -8420,6 +9101,21 @@ void Worker::trunk_batch(int n, unsigned selmask) {
 // (k_hcd_pf1<true>), hu / ss cleared by k_hc_mid_pf1. Same per-row arithmetic in the same order: bit-identical to
 // the overlapped path. Default on in the Qwen4-35B build (QFN: FLASH_PF1R=1 to opt in; its pipeline stages run the
 // old path). FLASH_PF1R=0: off
+const char* Worker::pf1r_env_off() {
+#ifdef QE_Q35
+    if (env_int("FLASH_PF1R", 1) == 0) return "FLASH_PF1R=0";
+#else
+    if (env_int("FLASH_PF1R", 0) == 0) return "FLASH_PF1R unset (off outside the Qwen4 build)";
+#endif
+    if (env_int("FLASH_HCPF", 2) != 2) return "FLASH_HCPF";
+    if (env_int("FLASH_HCD_KS", 2) == 4) return "FLASH_HCD_KS=4";
+    if (g_kchk) return "FLASH_KCHK";
+    if (env_int("FLASH_DETERMINISTIC", 0)) return "FLASH_DETERMINISTIC";  // (detpart_)
+    if (env_int("FLASH_DBGHASH", 0)) return "FLASH_DBGHASH";              // (dbgh_)
+    if (env_int("FLASH_NF_LAYERS", 0)) return "FLASH_NF_LAYERS";          // (nfl_d_)
+    return nullptr;
+}
+
 bool Worker::pf1r_ok(int n) const {
 #ifdef QE_Q35
     static const bool on = env_int("FLASH_PF1R", 1) != 0;
@@ -8743,14 +9439,17 @@ void Worker::cp_begin(long long ctx_end) {
     // same size, i.e. the same layers / buffers)
     if (!cptab_) { CUDA_CHECK(cudaMalloc(&cptab_, t.size() * sizeof(CpEnt))); cptab_n_ = t.size(); }
     CHECK(t.size() == cptab_n_, "flash: context-parallel table changed size (%zu vs %zu)", t.size(), cptab_n_);
-    CUDA_CHECK(cudaMemcpy(cptab_, t.data(), t.size() * sizeof(CpEnt), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemset(cpflag_, 0, (LAYERS + 1) * 4));
-    CUDA_CHECK(cudaMemset(cpctr_, 0, (LAYERS + 2) * 4));
+    // (pf2c review L5: on this worker's streams, not the legacy stream / a device-wide sync: a TP rank's decode step queued
+    // on the same card is not waited for)
+    CUDA_CHECK(cudaStreamSynchronize(cpst_));
+    if (ckst_) CUDA_CHECK(cudaStreamSynchronize(ckst_));
+    CUDA_CHECK(cudaMemcpyAsync(cptab_, t.data(), t.size() * sizeof(CpEnt), cudaMemcpyHostToDevice, st_));
+    CUDA_CHECK(cudaMemsetAsync(cpflag_, 0, (LAYERS + 1) * 4, st_));
+    CUDA_CHECK(cudaMemsetAsync(cpctr_, 0, (LAYERS + 2) * 4, st_));
     // the KV rows of the whole prompt belong to the KV from now on (the peer writes rows this card has not reached)
     set_kv_top((int)((ctx_end + p_.period - 1) / p_.period));
     ec_tick((int)ctx_end, 1);
-    CUDA_CHECK(cudaStreamSynchronize(st_));
-    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaStreamSynchronize(st_));  // (t is host memory of this call: the copy has landed before it goes)
 }
 
 void Worker::cp_gather(const std::vector<Worker*>& tp, int n, int base) {
@@ -8763,6 +9462,8 @@ void Worker::cp_gather(const std::vector<Worker*>& tp, int n, int base) {
     for (const Worker* t : tp) {
         const Plan& q = t->p_;
         const int per = q.period, own = q.own, own0 = q.own0, nper = (n + per - 1) / per;
+        CHECK(!t->kvs_ && per % IDX_R == 0 && own0 % IDX_R == 0 && own % IDX_R == 0,  // (pf2c review L3: the ikb row math)
+              "flash: cp_gather: TP layout not on index-block bounds / KV in RAM (period %d own0 %d own %d)", per, own0, own);
         const size_t rbase = (size_t)base * own;
         auto kv = [&](Layer& C, const Layer& T) {
             const size_t rk = (size_t)NKV * kv_hb(), rs = (size_t)NKV * 4 * kv_sf(), rb = (size_t)IDX_HD * 2;
@@ -8811,6 +9512,8 @@ void Worker::cp_handover(const Worker* c, int np, int base, int from) {
     CUDA_CHECK(cudaSetDevice(dev_));
     CHECK(c && c->p_.ngpu == 1 && !kvs_ && !c->kvs_, "flash: hand-over from a context-parallel worker");
     const int per = p_.period, own = p_.own, own0 = p_.own0;
+    CHECK(per % IDX_R == 0 && own0 % IDX_R == 0 && own % IDX_R == 0,  // (pf2c review L3: the ikb row math)
+          "flash: cp_handover: TP layout not on index-block bounds (period %d own0 %d own %d)", per, own0, own);
     // periods [p0, p1) cover the rows [from, np) (whole periods: the rows past np are rewritten later anyway)
     const int p0 = from / per, nper = (np + per - 1) / per - p0;
     const size_t rbase = (size_t)base * own + (size_t)p0 * own;  // the slot region's first row + the skipped periods
@@ -9025,16 +9728,17 @@ void Worker::lend_audit() {
     }
     for (auto& [a, n, w] : lend_sub_) regs.push_back({a, n, w});
     lend_slots_.clear();
-    long long nbt = 0, nkv = 0, nik = 0, bad = 0;
+    long long nbt = 0, nkv = 0, nik = 0, nfx = 0, bad = 0;
     for (size_t i = 0; i < ec_slots_.size(); i++) {
         const EcSlot& sl = ec_slots_[i];
-        (sl.bt ? nbt : sl.ik ? nik : nkv)++;
+        if (sl.fx && !sl.live) continue;  // ([q4-i59] its piece given back: no memory)
+        (sl.bt ? nbt : sl.fx ? nfx : sl.ik ? nik : nkv)++;
         lend_slots_.push_back({(uintptr_t)sl.addr, (int)i});
         const uintptr_t a = (uintptr_t)sl.addr, b = a + GRP_BYTES;
         for (const Reg& r : regs)
             if (a < r.a + r.n && b > r.a && bad++ < 12)
                 fprintf(stderr, "[lendcheck] rank %d OVERLAP: %s slot %zu [%p, +%zu) with %s [%p, +%zu)\n", p_.rank,
-                        sl.bt ? "bt" : sl.ss >= 0 ? "slot-state" : sl.ik ? "indexer-key" : "KV-tail", i, (void*)a, (size_t)GRP_BYTES, r.what.c_str(), (void*)r.a, r.n);
+                        sl.bt ? "bt" : sl.ss >= 0 ? "slot-state" : sl.fx ? "freed-VRAM" : sl.ik ? "indexer-key" : "KV-tail", i, (void*)a, (size_t)GRP_BYTES, r.what.c_str(), (void*)r.a, r.n);
     }
     // the bt regions themselves must not overlap own regions (slots are 256-aligned inside them)
     for (auto& [base, len] : bt_regs_)
@@ -9043,8 +9747,8 @@ void Worker::lend_audit() {
                 fprintf(stderr, "[lendcheck] rank %d OVERLAP: bt region [%p, +%zu) with %s [%p, +%zu)\n", p_.rank, (void*)base, len,
                         r.what.c_str(), (void*)r.a, r.n);
     std::sort(lend_slots_.begin(), lend_slots_.end());
-    fprintf(stderr, "[lendcheck] rank %d: %zu slots (bt %lld, KV tail %lld, indexer keys %lld), %zu own regions, %zu sub-buffers: %lld overlaps\n",
-            p_.rank, ec_slots_.size(), nbt, nkv, nik, regs.size(), lend_sub_.size(), bad);
+    fprintf(stderr, "[lendcheck] rank %d: %zu slots (bt %lld, KV tail %lld, indexer keys %lld, freed VRAM %lld), %zu own regions, %zu sub-buffers: %lld overlaps\n",
+            p_.rank, ec_slots_.size(), nbt, nkv, nik, nfx, regs.size(), lend_sub_.size(), bad);
 }
 
 void Worker::lend_use(const void* p, size_t bytes, const char* what) {
@@ -9057,7 +9761,7 @@ void Worker::lend_use(const void* p, size_t bytes, const char* what) {
         if (sl.ci < 0 || (sl.bt && bt_taken_)) continue;  // empty, or taken back for this big batch
         if (it->first + GRP_BYTES > a && nrep++ < 12)
             fprintf(stderr, "[lendcheck] rank %d WRITE into a lent slot: %s [%p, +%zu) hits %s slot %d (group %d) at %p\n", p_.rank, what,
-                    p, bytes, sl.bt ? "bt" : sl.ss >= 0 ? "slot-state" : sl.ik ? "indexer-key" : "KV-tail", it->second, sl.ci, (void*)it->first);
+                    p, bytes, sl.bt ? "bt" : sl.ss >= 0 ? "slot-state" : sl.fx ? "freed-VRAM" : sl.ik ? "indexer-key" : "KV-tail", it->second, sl.ci, (void*)it->first);
     }
 }
 

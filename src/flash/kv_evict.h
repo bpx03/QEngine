@@ -290,6 +290,46 @@ void add_ck(C& c, P s, int keep, int keep8 = 0) {
         v.erase(v.begin() + drop);
     }
 }
+// [q4-archive-nan] a prompt whose prefill faulted (NaN guard) resumed from state st and the KV segments segs: every holder lets
+// go of them (a fork shares its parent's blobs: dropping only the faulted conversation left the source to every retry). An
+// archived conversation holding one of the segments goes whole (its rows are the suspect bytes); one holding only the state
+// loses that state (and goes when nothing reachable is left); a resident one (resident(c)) keeps its slot and loses its archive
+// copy (copy_dropped(c): its slot is no longer in sync); keep(c): left alone (a paused slot's or a parked reply's rows live
+// only in its copy). Returns {conversations gone, resident copies dropped, states dropped, kept}.
+struct DropCount { int gone = 0, copies = 0, states = 0, kept = 0; };
+template <class L, class S, class G, class Resident, class Keep, class CopyDropped>
+DropCount drop_source(L& convs, const S& st, const std::vector<G>& segs, Resident resident, Keep keep, CopyDropped copy_dropped) {
+    DropCount n;
+    if (!st && segs.empty()) return n;
+    for (auto it = convs.begin(); it != convs.end();) {
+        auto& c = *it;
+        bool seg = false;
+        for (const auto& g : c.segs)
+            for (const auto& x : segs) seg |= g == x;
+        const bool sth = st && (c.end == st || std::find(c.ck.begin(), c.ck.end(), st) != c.ck.end());
+        if (!seg && !sth) { ++it; continue; }
+        if (keep(c)) { n.kept++; ++it; continue; }
+        if (seg && !resident(c)) { it = convs.erase(it); n.gone++; continue; }
+        if (seg) {
+            drop_copy(c);
+            copy_dropped(c);
+            n.copies++;
+        } else {
+            if (c.end == st) c.end = nullptr;
+            c.ck.erase(std::remove(c.ck.begin(), c.ck.end(), st), c.ck.end());
+            n.states++;
+            if (resident(c)) {
+                copy_dropped(c);
+            } else if (!(!c.toks.empty() && (c.end || !c.ck.empty()))) {  // (reachable(), defined below)
+                it = convs.erase(it);
+                n.gone++;
+                continue;
+            }
+        }
+        ++it;
+    }
+    return n;
+}
 // can a later turn resume from it once it left VRAM? Not with no tokens to compare a prompt with: toks is empty until the first
 // complete sync (review Low 1: a refused first write kept its bytes and logged a resume that could not happen)
 template <class C>

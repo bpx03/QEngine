@@ -454,9 +454,17 @@ void Worker::ple_b(Layer& L, int li, int m, const int* srow, int nsg) {
     flush_y(m);
     float* key = gates_;
     float* val = proj_;
+#ifdef QE_Q35
+    if (L.ple_key8.q) {  // [q35-nf4] INT8 key / value
+        gemv_w8(L.ple_key8, pler_, H, key, RW, m, st_);
+        gemv_w8(L.ple_val8, pler_, H, val, H, m, st_);
+    } else
+#endif
+    {
     xh_pack(pler_, H, H, m, pleh_, H, st_);
     gemv_w4h(L.ple_key, pleh_, H, key, RW, m, st_);
     gemv_w4h(L.ple_val, pleh_, H, val, H, m, st_);
+    }
     float* gv = proj2_;
     float* gvn = yd_;
     k_ple_gate<<<dim3(HC, m), 256, 0, st_>>>(key, val, R_, L.ple_nk, L.ple_nq, L.ple_nc, gv, gvn);

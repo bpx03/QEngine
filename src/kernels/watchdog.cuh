@@ -76,6 +76,7 @@ struct QeWdSlow {                                    // scope of a slow driver c
 // and each stream's state (idle / busy / error) next to the device-side waits
 void qe_wd_crumb(int id, int device, const char* what, long long a, long long b);
 void qe_wd_stream(int id, int device, void* stream);  // (cudaStream_t)
+void qe_wd_unstream(int id, void* stream);            // [q4-i59] forget a stream registered by qe_wd_stream
 void qe_wd_crumbs_print();
 
 #ifdef __CUDACC__

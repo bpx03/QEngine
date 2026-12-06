@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstring>
 #include <map>
+#include <new>
 #include <mutex>
 #include <string>
 #include <tuple>
@@ -3344,9 +3345,15 @@ static size_t tl_alloc(void** p, size_t bytes, const char* what) {
     CUDA_CHECK(r);
     return bytes;
 }
+static thread_local bool g_tl_res_throw = false;  // [q4-i59 M2] (qe_ws_oom_throw)
 static void tl_reserve(const char* what, size_t bytes) {
     void* p = nullptr;
-    CUDA_CHECK(cudaMalloc(&p, bytes));
+    if (const cudaError_t r = cudaMalloc(&p, bytes); r == cudaErrorMemoryAllocation && g_tl_res_throw) {
+        (void)cudaGetLastError();
+        throw std::bad_alloc();
+    } else {
+        CUDA_CHECK(r);
+    }
     std::lock_guard<std::mutex> g(g_tl_res_mu);
     auto& slot = g_tl_res[{tl_dev(), what}];
     if (slot.first && g_tl_res_multi) { g_tl_res_more[{tl_dev(), what}].push_back({p, bytes}); return; }
@@ -4315,6 +4322,18 @@ void gemm_reserve_ws(int t_max, int k_max, size_t skws_bytes) { tl_reserve_ws(t_
 void gemm_reserve_multi(bool on) { tl_reserve_multi(on); }  // (was defined inside the anonymous namespace: libqflash.so did not load)
 size_t qe_ws_alloc(void** p, size_t bytes, const char* what) { return tl_alloc(p, bytes, what); }
 void qe_ws_reserve(const char* what, size_t bytes) { tl_reserve(what, bytes); }
+void qe_ws_oom_throw(bool on) { g_tl_res_throw = on; }
+size_t qe_ws_release_more(int dev) {
+    std::lock_guard<std::mutex> g(g_tl_res_mu);
+    size_t b = 0;
+    for (auto it = g_tl_res_more.begin(); it != g_tl_res_more.end();) {
+        if (it->first.first != dev) { ++it; continue; }
+        for (auto& [p, n] : it->second) { cudaFree(p); b += n; }
+        it = g_tl_res_more.erase(it);
+    }
+    (void)cudaGetLastError();
+    return b;
+}
 
 void gemm_tune_set_model(const std::string& model) {
     TuneStore& s = tune_store();

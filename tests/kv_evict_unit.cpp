@@ -1002,6 +1002,59 @@ static void test_drop_rows() {
 }
 }  // namespace guard
 
+
+// [q4-archive-nan] a faulted restore's source: every holder lets go of it (forks share the blobs)
+static void test_drop_source() {
+    auto g1 = std::make_shared<Seg>(), g2 = std::make_shared<Seg>(), g3 = std::make_shared<Seg>();
+    g1->t1 = 100; g2->t0 = 100; g2->t1 = 200; g3->t1 = 50;
+    auto s1 = std::make_shared<State>(), s2 = std::make_shared<State>(), s3 = std::make_shared<State>();
+    s1->pos = 150; s2->pos = 80; s3->pos = 40;
+    std::list<Conv> convs;
+    auto mk = [&](std::vector<std::shared_ptr<Seg>> sg, std::vector<std::shared_ptr<State>> ck, bool res) {
+        Conv c;
+        c.toks.assign(200, 1);
+        c.segs = sg;
+        c.kv_n = 200;
+        c.ck = ck;
+        c.res = res;
+        convs.push_back(c);
+        return &convs.back();
+    };
+    Conv* a = mk({g1, g2}, {s1, s2}, false);   // the source: archived
+    mk({g1}, {s1}, false);                      // its fork (shares g1 and s1)
+    Conv* r = mk({g1, g2}, {s2}, true);         // resident, holds g1
+    Conv* c = mk({g3}, {s3}, false);            // unrelated
+    Conv* k = mk({g1}, {s2}, false);            // kept (paused / parked)
+    k->prio = 99;
+    int dropped = 0;
+    const kve::DropCount d = kve::drop_source(convs, s1, std::vector<std::shared_ptr<Seg>>{g1},
+        [](const Conv& x) { return x.res; }, [](const Conv& x) { return x.prio == 99; }, [&](const Conv&) { dropped++; });
+    EXPECT(d.gone == 2 && d.copies == 1 && d.kept == 1 && d.states == 0 && dropped == 1);
+    EXPECT(convs.size() == 3);
+    EXPECT(r->segs.empty() && r->ck.empty() && r->kv_n == 0);
+    EXPECT(c->segs.size() == 1 && c->ck.size() == 1);
+    EXPECT(k->segs.size() == 1);
+    for (auto& x : convs) EXPECT(&x != a);
+    // a state alone (another slot's checkpoint, no archived rows read): only that state goes; a holder left with nothing goes
+    std::list<Conv> v2;
+    auto t1 = std::make_shared<State>(), t2 = std::make_shared<State>();
+    Conv e;
+    e.toks.assign(10, 1);
+    e.ck = {t1, t2};
+    v2.push_back(e);
+    Conv f;
+    f.toks.assign(10, 1);
+    f.end = t1;
+    v2.push_back(f);
+    const kve::DropCount d2 = kve::drop_source(v2, t1, std::vector<std::shared_ptr<Seg>>{},
+        [](const Conv& x) { return x.res; }, [](const Conv&) { return false; }, [](const Conv&) {});
+    EXPECT(d2.states == 2 && d2.gone == 1 && v2.size() == 1 && v2.front().ck.size() == 1 && v2.front().ck[0] == t2);
+    // nothing to drop: nothing changes
+    const kve::DropCount d3 = kve::drop_source(v2, std::shared_ptr<State>{}, std::vector<std::shared_ptr<Seg>>{},
+        [](const Conv& x) { return x.res; }, [](const Conv&) { return false; }, [](const Conv&) {});
+    EXPECT(d3.gone == 0 && d3.states == 0 && v2.size() == 1);
+}
+
 int main() {
     fixed_cases();
     std::mt19937 rng(12345);
@@ -1129,6 +1182,7 @@ int main() {
     guard::test_give_back();
     guard::test_slabset();
     guard::test_drop_rows();
+    test_drop_source();
     fprintf(stderr, "%lld ops, %lld restores (%lld through a segment reaching past kv_n), %lld forks, %lld whole drops, %lld cuts, "
             "%lld refused writes\n", ops, restores, partial_seg, forks, drops, cuts, refused);
     EXPECT(restores > 1000 && forks > 100 && drops > 100 && cuts > 100 && partial_seg > 0);

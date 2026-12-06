@@ -61,25 +61,42 @@ constexpr int kRW = 4 * 2560;
 constexpr double kHopBytesPerRow = (double)kRW * 4;  // fp32: 40,960 B per token per boundary
 inline bool is_qsa(int li) { return li % kQsaEvery == kQsaEvery - 1; }
 
-// Bytes of the INT4 checkpoint as the engine lays it out (sizes from the loader: GRP_BYTES = 506,880 per 128-wide
-// expert group, 513 experts x 5 groups per layer; dense parts from the per-card numbers of the PP=2 gate,
+// Bytes of the INT4 checkpoint as the engine lays it out (sizes from the loader: Flash-Next GRP_BYTES = 506,880 per
+// 128-wide expert group, 513 experts x 5 groups per layer (QE_Q35: ckpt_grp_bytes below); dense parts from the per-card numbers of the PP=2 gate,
 // scaled to the whole layer).
 // bytes of one QSA layer's K / V + scales per token: 1,040 (FP8) or 576 (4-bit, FLASH_KV_BITS=4); the engine sets it
 // when it resolves the KV format (flash.cu kv4_mode), before any plan (the unit tests keep FP8)
 inline double& kv_layer_bytes() { static double b = 1040.0; return b; }
+// [q35-nf4 L3] the checkpoint is A-NF4 (layer 0 carries mlp.experts.nf4_levels; [q35-kf] or kf_levels, same bytes): the shared expert as 4 INT8 records of
+// 798,720 B per layer instead of 4 INT4 groups, PLE key / value INT8; set by the callers once the files are open
+// ([q35-nf4-lite]: NF4 shared expert in slots + INT4 PLE = A's bytes, false)
+inline bool& ckpt_nf4() { static bool b = false; return b; }
+// [q35-kf-rev L3] any layer (not only layer 0) with an NF4 / kf tag and the BF16 shared expert plans A-NF4 bytes (a mixed
+// checkpoint over-plans its INT4 layers instead of under-planning the INT8 ones)
+template <class ST> bool ckpt_nf4_of(const ST& st) {
+    for (int l = 0; l < 256; l++) {
+        const std::string p = "model.language_model.layers." + std::to_string(l) + ".mlp.";
+        if ((st.has(p + "experts.nf4_levels") || st.has(p + "experts.kf_levels")) && st.has(p + "shared_expert.gate_proj.weight")) return true;
+    }
+    return false;
+}
+// [q35-int6] bytes of one expert group (QE_Q35: INT4 / NF4 405,504, INT6 602,112 = flash.h GRP_BYTES6); A-INT6 also has
+// the INT8 shared-expert records and PLE (ckpt_nf4 true); set by the callers with ckpt_nf4
+inline double& ckpt_grp_bytes() { static double b = 405504.0; return b; }
 struct ModelBytes {
 #ifdef QE_Q35
     // [q4pp] Qwen4-35B-A3B (config dims; stage memory measured on GPU0 + GPU2)
-    double expert_layer = 1028.0 * 405504.0;  // 0.417 GB: 256 x 4 routed + 4 shared groups
+    double expert_layer = ckpt_nf4() ? 1024.0 * ckpt_grp_bytes() + 4.0 * 798720.0  // A-NF4: 0.418 GB (A-INT6 0.620 GB)
+                                     : 1028.0 * ckpt_grp_bytes();  // 0.417 GB: 256 x 4 routed + 4 shared groups
     double gdn_dense = 34.0e6;                // INT8 in (12,288 x 2048) / out (2048 x 4096), a / b, conv, norms
     double qsa_dense = 29.0e6;                // q + gate, k / v, o, indexer
     double hc_layer = 9.0e6;
     double router_layer = 0.6e6;
-    double ple = 5.0e6;
+    double ple = ckpt_nf4() ? 5.0e6 + 10.6e6 : 5.0e6;  // (A-NF4: key 8192 x 2048 / value 2048 x 2048 INT8 instead of INT4)
     double lm_head = 0.26e9;                  // INT4 screen of the two-stage head (one rank: the whole vocabulary)
     double draft_head = 0.134e9;
     double mtp_dense = 0.05e9;
-    double mtp_experts = 1028.0 * 405504.0;
+    double mtp_experts = 1028.0 * ckpt_grp_bytes();  // ([q35-int6] stored as INT6 codes in an INT6 checkpoint)
     double kv_tok_layer = kv_layer_bytes() + 64.0;
     double dn_state_layer = 32.0 * 128 * 128 * 4 + 3.0 * (2 * 16 * 128 + 32 * 128) * 4;
     double row_buf = 72.0 * 1024 * 2048 / 2560;
@@ -593,6 +610,25 @@ inline DecTab pp_dec_tab(int n) {
 inline double tp_ctx_tok_bytes() { return 24.8e3 - 13.0 * (1040.0 - kv_layer_bytes()); }
 inline double tp_fixed_need(int n, int S, long long c) {
     return 1.58e9 + 5.46e9 / n + (S - 1) * 0.206e9 / n + tp_ctx_tok_bytes() * (double)c / n + 0.9e9;
+}
+// [q4-i59 M1] for the context-fit line's FLASH_CTX_FIT=0 lever only (the fit itself stays tp_fixed_need, user 12-06):
+// what a load of the whole context really needs per card besides the routed experts, margins included, and the routed
+// expert bytes per card. Qwen4: fitted to the measured loads of 2026-12-06 (1 card 262K,
+// 2 cards 696K / 1M with 1 and 16 slots on 16 GB-emulated cards; the margins the expert budget keeps free, ~0.5 GB,
+// included); QFN: tp_fixed_need itself (it is QFN's fit).
+inline double tp_fixed_real(int n, int S, long long c) {
+#ifdef QE_Q35
+    return 3.9e9 + 2.2e9 / n + (S - 1) * 0.117e9 / n + 1.1 * (kLayers / kQsaEvery) * (kv_layer_bytes() + 64.0) * (double)c / n + 0.5e9;
+#else
+    return tp_fixed_need(n, S, c);
+#endif
+}
+inline double tp_routed_expert_bytes(int n) {
+#ifdef QE_Q35
+    return (double)kLayers * 1024.0 * ckpt_grp_bytes() / n;
+#else
+    return (double)kLayers * 2560.0 * 506880.0 / n;
+#endif
 }
 // The wiring around the pick (flash_capi.cpp), as pure functions for the unit test.
 // The card-wide comm: up to 3 cards as ever; 4 for tp asked for, and for auto where the driver reports peer access on all

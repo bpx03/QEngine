@@ -125,7 +125,7 @@ keep-alive and the log file are under [Failure handling](#failure-handling-and-h
 | `FLASH_IDX_TC` | `1` | Prefill block scores of the attention index on tensor cores. `0`: the older fp32 kernel, which is slower. | `0` only to rule the feature out while debugging. |
 | `FLASH_RQ_TA` | `0` | Weight-block width of the DeltaNet projection kernel: `0` picks one per shape; `2`, `3` or `4` forces it. Results are bit-identical for every width. | Only for kernel measurements. |
 | `FLASH_MOE_WIN` | `1` | Large prefill batches sum the expert outputs in order, in windows. `0`: the older unordered sums, whose output can differ from run to run. | `0` only to rule the feature out while debugging. |
-| `FLASH_HCD_KS` | `2` | Key split of the prefill's hyper-connection down step. `2` keeps greedy output the same across server restarts; `4` is the older split, whose output can differ from run to run. | `4` only to rule the feature out while debugging. |
+| `FLASH_HCD_KS` | `2` | Key split of the prefill's hyper-connection down step. `2` keeps greedy output the same across server restarts; `4` is the older split, whose output can differ from run to run. On a 2-card Qwen4-35B-A3B server, `4` also turns D3 off (plain TP2 prefill; a startup line says so). | `4` only to rule the feature out while debugging. |
 | `FLASH_MOE_DN_PK` | `1` | Prefill expert down kernel with paired stores and three blocks per SM, bit-identical to the older kernel and about 10 % faster. `0`: the older kernel. | `0` only to rule the feature out while debugging. |
 | `FLASH_PF_CACHEPREF` | `1` | Prefill passes ask the GPU for the shared-memory-heavy L1 configuration, so the compute and communication kernels of a pass share one SM configuration (about 1.5 % faster prefill); decode keeps the driver default. Skipped on pipeline stage workers and when several workers share a card. `0`: off. | `0` only to rule the feature out while debugging. |
 | `FLASH_PF_CARVE` | `100` | Shared-memory carveout (percent) on every kernel of the prefill CUDA graphs, for the same reason. `-1`: off. | `-1` only to rule the feature out while debugging. |
@@ -468,11 +468,15 @@ row below or the [model page](models/qwen4-35b-a3b.md) says otherwise.
 | setting | default | meaning |
 |---|---|---|
 | `FLASH_PAR` | `pp_prefill` on 2 cards | `tp` = plain TP2 for every prompt (no D3) |
-| `FLASH_PP_CP` | 1 on 2 cards with GPU P2P | D3: prompts with many uncached tokens are prefilled by both cards at once, then decoded with TP2; 0 = off. Without peer access the server starts in plain TP2 |
-| `FLASH_CP_MIN_TOKENS` | 7168 | uncached tokens from which a prompt takes D3 |
+| `FLASH_PP_CP` | 1 on 2 cards with GPU P2P | D3: prompts with many uncached tokens are prefilled by both cards at once, then decoded with TP2; 0 = off. Without peer access, or with a debug switch that disables the one-card prefill path D3 runs (`FLASH_PF1R=0`, `FLASH_HCD_KS=4`, `FLASH_DETERMINISTIC=1`, ...), the server starts in plain TP2 and logs why |
+| `FLASH_CP_MIN_TOKENS` | 6144 | uncached tokens from which a prompt takes D3 on an otherwise idle server |
+| `FLASH_CP_MIN_TOKENS_BUSY` | 4097 | the same while another conversation is decoding (D3 then wins from its minimum, 4097; a value above `FLASH_CP_MIN_TOKENS` sends fewer prompts to D3 while others decode); 0 = use `FLASH_CP_MIN_TOKENS` in both cases |
 | `FLASH_CP_PRIO` | 1 | decode streams get high CUDA priority while D3 prefills; 0 = off |
 | `FLASH_CP_SMRES` | 16 | SMs per card kept free of the D3 prefill while other conversations decode (only then); higher = faster decode for the others, slower long prompt; 0 = off |
-| `FLASH_CP_FIT` | 1 | at start, D3 is used only if its two prefill workers fit in the memory left after the TP2 load (other processes on the cards can take it); otherwise the server starts in plain TP2 and logs why. 0 = skip the check (a worker that still does not fit falls back to TP2) |
+| `FLASH_CP_FIT` | 1 | at start, D3 is used only if its two prefill workers fit in the memory left after the TP2 load (other processes on the cards can take it); otherwise the server starts in plain TP2, logs what D3 would need, and gives that memory to the expert cache (that part of the cache is the first to go back when other processes need the VRAM, and it returns when they free it). 0 = skip the check (a worker that still does not fit is freed again and the server falls back to TP2 the same way) |
+| `FLASH_PP_A_MIN_GB` | 20 | cards with less memory start in plain TP2 without trying D3 (it cannot fit next to the TP2 load there; the log line says what it would need); `FLASH_PP_A_FORCE=1` skips this check (the `FLASH_CP_FIT` check after the load still applies) |
+| `FLASH_CP_CKPT` | 1 | D3 saves checkpoints inside its prefill (message starts, end of the system prompt, along the prompt; about 64 MB per card), so a later prompt that shares the start of a long D3-prefilled prompt is served from the cache; 0 = off (only the prompt end is kept) |
+| `FLASH_CTX_FIT` | 1 | the start-up fit lowers `--max-ctx` to what fits with every expert on the cards and prints the options (fewer slots with `FLASH_MAX_SEQS`, then this switch); 0 = keep the requested context and read the expert groups that do not fit from host RAM (slower decode); Qwen4: only when the part without experts (KV, slot state, dense weights) fits, otherwise the fit still applies and the log says why |
 | `FLASH_CP_MAX_CTX` | 262144 | longest prompt D3 prefills on both cards; longer prompts prefill TP2 |
 | `FLASH_CP_AUTO_CTX` | 786432 | a `--max-ctx` above this runs plain TP2 instead of D3 on 2 cards (D3 costs ~4.5 GB per card of KV pool); `FLASH_PAR=pp_prefill` forces D3 |
 | `FLASH_IDX_SEG_GM` | 1 | long contexts (above ~360K positions per card): the indexer's merge reads from L2 instead of one block per row (+11 % decode at 1M); 0 = off |
@@ -482,6 +486,8 @@ row below or the [model page](models/qwen4-35b-a3b.md) says otherwise.
 | `FLASH_DFLASH_STORE` | 1 | keeps each conversation's drafter context in host RAM (~11 MB per slot and card) so it comes back after another conversation ran; 0 = off (weaker drafts after a switch, output unchanged) |
 | `FLASH_CP_LEND_TAILS` | 1 | with the drafter loaded on 2 cards: when D3's band fits only without the big prefill batches' tail space, D3 wins; 0 = keep the big batches and drop D3 |
 | `FLASH_VRAM_LOG` | 0 | 1 = one log line per VRAM-pressure check (own vs other processes' memory per card), to diagnose expert moves to host RAM |
+| `FLASH_PF_PACK` | 1 | before a prompt's first big prefill batch, idle conversations are moved down the KV pool when the pool top reaches the big-batch scratch area, so big batches stay available; 0 = off |
+| `FLASH_ARCHIVE_CHECK` | 0 | debug: checksum every archived conversation at save and check it at restore, and scan it for non-finite values; for diagnosing a FAULT after an archive restore |
 | `--vision 1` | 0 | image input; the vision weights stay in host RAM until an image comes |
 | `--replicas N\|auto` | 0 | one model copy per card instead of TP2 |
 

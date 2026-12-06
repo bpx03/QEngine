@@ -289,6 +289,13 @@ void qe_wd_stream(int id, int device, void* stream) {
         if (s.compare_exchange_strong(e, stream)) return;
     }
 }
+void qe_wd_unstream(int id, void* stream) {  // [q4-i59] a stream about to be destroyed (a failed D3 C-worker load)
+    if (id < 0 || id >= 16 || !stream) return;
+    for (auto& s : g_crumb[id].st) {
+        void* e = stream;
+        s.compare_exchange_strong(e, nullptr);
+    }
+}
 void qe_wd_crumbs_print() { crumbs_print(false); }
 namespace {
 void crumbs_print(bool query_streams) {

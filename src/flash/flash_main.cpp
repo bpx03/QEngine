@@ -181,6 +181,11 @@ int main(int argc, char** argv) {
     // FLASH_CP=2 ([q4cp-tp], D3): TP2 ranks as usual + on each card a one-card C worker with views of its TP rank's expert
     // half (the peer half staged per batch from the peer rank's VRAM); FLASH_CP_HOLD_GB kept free for it during the TP load
     const int cpmode = ncards == 2 && pps.par == flash_pp::Par::TP ? env_int("FLASH_CP", 0) : 0;
+    // (pf2c review L4, pf2c2 review M2: the C workers need the one-rank trunk; both builds)
+    if (cpmode) {
+        const char* off = Worker::pf1r_env_off();
+        CHECK(!off, "flash_run: FLASH_CP=%d needs the one-rank prefill trunk, which %s disables", cpmode, off ? off : "");
+    }
     const bool cpm = cpmode == 1;
     if (cpm) { ng = 1; wts = default_group_weights(1); }
     Worker* Wc = nullptr;
@@ -234,6 +239,11 @@ int main(int argc, char** argv) {
         closedir(d);
     }
     if (const std::string bad = ckpt_dims_mismatch(st); !bad.empty()) { fprintf(stderr, "flash: %s\n", bad.c_str()); return 1; }
+    ckpt_format_init(st);  // [q35-int6] the group size (INT6 checkpoint) before anything is sized
+    flash_pp::ckpt_nf4() = flash_pp::ckpt_nf4_of(st) || (ckpt_int6(st) && st.has("model.language_model.layers.0.mlp.shared_expert.gate_proj.weight"));  // [q35-nf4 L3] plan bytes (NF4 / kf tag on any layer, INT6)
+#ifdef QE_Q35
+    flash_pp::ckpt_grp_bytes() = (double)g_grp_bytes;  // [q35-int6-rev L5] one source (flash.h GRP_BYTES4 / GRP_BYTES6)
+#endif
     SafeTensors mst;  // MTP: BF16 dense parts + the INT4 experts
     bool use_mtp = kdraft > 0;
     if (use_mtp) {
@@ -958,8 +968,11 @@ int main(int argc, char** argv) {
                 pp_handover(pps.S, W, np0, false);
                 for (int j = 0; j < np0; j++) hist.push_back(ids[j]);
             }
-            for (int i = 0; !tfa && tfb > 0 && i < np0; i += tfb) {
-                const int m = std::min(tfb, np0 - i);
+            int tfb_ok = tfb;  // [q4-d3-nan-rev L2] no more rows than every rank's pf_batch() (the KV tails): no CHECK abort
+            for (Worker* w : W) tfb_ok = std::min(tfb_ok, w->pf_batch((long long)n + 8) - PFM);
+            tfb_ok = std::max(tfb_ok, PFM);
+            for (int i = 0; !tfa && tfb > 0 && i < np0; i += tfb_ok) {
+                const int m = std::min(tfb_ok, np0 - i);
                 std::vector<int> ch(ids.begin() + i, ids.begin() + i + m);
                 std::vector<bf16> rows((size_t)m * H);
                 for (int j = 0; j < m; j++) {
@@ -1178,7 +1191,8 @@ int main(int argc, char** argv) {
                 printf("  batch at %d (%d rows) on %s: done at %.1f ms\n", co.cuts[j], co.cuts[j + 1] - co.cuts[j], (co.batches - 1 - j) % 2 ? "card 2" : "card 1", co.done_ms[j]);
         last_commit = 0;
     } else if (pfb) {  // batched prefill: n <= pf_batch() rows per call (MoE half over the whole batch), then the MTP fill
-        const int B = W[0]->pf_batch((long long)np + gen + 8);  // (rows past pfbn_mid_ only while the KV stays below the alias)
+        int B = INT_MAX;  // [q4-d3-nan] every rank's limit (rows past pfbn_mid_ only while the KV stays below the alias)
+        for (Worker* w : W) B = std::min(B, w->pf_batch((long long)np + gen + 8));
         std::vector<int> cuts;  // FLASH_RUN_CUTS=p,q,...: a batch also ends at these positions (the server's checkpoints)
         if (const char* c = env_str("FLASH_RUN_CUTS")) for (auto& x : split(c, ',')) if (!x.empty()) cuts.push_back(std::stoi(x));
         for (int i = 0, m = 0; i < np; i += m) {

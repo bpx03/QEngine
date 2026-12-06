@@ -16,18 +16,37 @@ QEngine runs it on one 24 GB card, or on two cards with or without GPU P2P.
 
 ## Checkpoints
 
-Two checkpoints, same engine, pick by need:
+Four checkpoints, same engine. They differ in how the routed experts are stored; pick by cards and by what matters more,
+quality or speed:
 
-| checkpoint | dense layers | quality: next-token KL vs BF16 / top-1 agreement | speed |
-|---|---|---:|---|
-| **A** (default) `bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine` | INT8 | 0.088 / 88.9 % | reference |
-| **B** `bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine` | INT4 | 0.131 / 85.4 % | decode +6-12 % (c=1), up to +24 % with 4 conversations; prefill level |
+| checkpoint | routed experts | shared expert, PLE k/v | dense layers | next-token KL vs BF16 / top-1 | decode speed vs A | cards | QEngine |
+|---|---|---|---|---:|---|---|---|
+| **A-KF** (recommended) `bpx03/Qwen4-35B-A3B-KF4-DenseINT8-QEngine` | 4-bit "kf" grid | INT8 | INT8 | 0.072 / 90.0 % | about the same (decode step +1-2 %) | 1 or 2 | 1.7.3+ |
+| **A-INT6** (highest quality) `bpx03/Qwen4-35B-A3B-INT6-DenseINT8-QEngine` | INT6 | INT8 | INT8 | 0.041 / 92 % | 2 cards: -8 to -10 % for one conversation, about -25 % with 4 at once; no D3 | 2 | 1.7.3+ |
+| **A** `bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine` | INT4 | INT4 | INT8 | 0.088 / 88.9 % | reference | 1 or 2 | 1.7.0+ |
+| **B** (fastest) `bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine` | INT4 | INT4 | INT4 | 0.131 / 85.4 % | decode +6-12 % (c=1), up to +24 % with 4 conversations | 1 or 2 | 1.7.0+ |
 
-Both use GPTQ-calibrated INT4 experts (group size 128). In the usual naming, B is a plain W4A16 quantization (every linear layer INT4, activations 16-bit); A is W4A16 for the experts and W8A16 for the dense layers. The files use QEngine's own layout, not compressed-tensors. B is served as `qwen4-35b-a3b-qengine-int4`, A as `qwen4-35b-a3b-qengine`.
+- **A-KF** stores each expert weight in 4 bits like A, but the 16 levels are not evenly spaced: a sign bit plus 8
+  magnitudes placed for normally distributed weights (no zero level), with an fp16 scale per group of 128. Same bytes
+  as A, so the same memory and almost the same speed; the error is about 20 % lower than A's. On held-out text
+  (35 documents, 71.6K tokens) the NLL of the true tokens is 0.020 lower than A's.
+- **A-INT6** keeps 6 bits per expert weight: about half of A's error (held-out NLL 0.026 lower than A's, lower in 32
+  of 35 documents). The experts are 1.5x larger, which costs decode speed (more bytes per token, most at several
+  conversations at once) and leaves no room for D3 on 24 GB cards, so a 2-card server prefills long prompts with plain
+  TP2 (10K / 90K prompt 0.76 / 6.3 s instead of about 0.61 / 5.1 s) and gives the memory to the KV pool (about 900K
+  tokens per card). `--max-ctx 1M` works. On one card it runs with part of the experts in host RAM, about 40 % slower;
+  use A-KF there.
+- **A and B** use INT4 experts (GPTQ, group size 128). In the usual naming, B is a plain W4A16 quantization (every
+  linear layer INT4, activations 16-bit); A is W4A16 for the experts and W8A16 for the dense layers.
+- All four use GPTQ-calibrated experts and QEngine's own file layout (not compressed-tensors). B is served as
+  `qwen4-35b-a3b-qengine-int4`, the others as `qwen4-35b-a3b-qengine`. Releases before 1.7.3 refuse A-KF and A-INT6
+  at load.
+- The KV cache is FP8 for all of them; this model is sensitive to small changes (they flip which experts run), so even
+  with BF16 experts and the rest in INT8 / FP8 the top-1 agreement with BF16 stays about 92 %.
 
 ## D3: two-card prefill for long prompts
 
-On two cards, a prompt with at least **7,168 uncached tokens** is prefilled by both cards at once: they take
+On two cards, a prompt with at least **6,144 uncached tokens** (4,097 while another conversation is decoding) is prefilled by both cards at once: they take
 alternate batches of the prompt, each card waiting only for the other card's state from the previous batch. The
 result is exact (same as one card). When the prefill ends, the state is handed to the normal TP2 decode. Shorter
 prompts, and any prompt D3 can't take (for example when memory is short), are prefilled by TP2 as before.
@@ -57,7 +76,7 @@ When other processes hold GPU memory at start, the server checks whether D3's pr
 load; if not, it starts in plain TP2 and says so in the log (`FLASH_CP_FIT=0` skips the check).
 
 Turn it off: `FLASH_PP_CP=0` (TP2 prefill for every prompt) or `FLASH_PAR=tp`. Threshold: `FLASH_CP_MIN_TOKENS`
-(default 7168). Stream priorities off: `FLASH_CP_PRIO=0`. Reserved SMs: `FLASH_CP_SMRES=0` off, a higher value gives the others faster decode and the long prompt a slower prefill.
+(default 6144), and `FLASH_CP_MIN_TOKENS_BUSY` while others decode (default 4097; 0 = the same threshold in both cases). With two conversations decoding, a 5K-token prompt starts after 0.50 s instead of 0.76 s with TP2 prefill (their tokens come about every 16 ms instead of 7 ms during that half second). Stream priorities off: `FLASH_CP_PRIO=0`. Reserved SMs: `FLASH_CP_SMRES=0` off, a higher value gives the others faster decode and the long prompt a slower prefill.
 
 ## DFlash2 drafter
 
@@ -103,6 +122,26 @@ Measured on 2 × RTX 3090 (GPU P2P), checkpoint A, a needle in public source-cod
 | `--max-ctx 512K` | 504,708 tokens | yes | 45 s | 308 tok/s |
 | `--max-ctx 1M` | 1,040,380 tokens | yes | 123 s | 236 tok/s |
 
+On cards with less memory the KV cache decides it. One 1M conversation takes about 6.4 GB per card of FP8 KV on 2 cards,
+on top of about 14 GB per card of weights and state. By default the server keeps every expert on the cards and lowers
+the context to what fits (2 x 16 GB: 696,320 tokens). Its start-up line shows the memory the fit plans for (about 20 GB
+per card at 1M with 16 slots; the fit is cautious for this model) and lists the options to try, in this order:
+
+- `FLASH_MAX_SEQS=1` (one conversation at a time): more room, so a longer context (2 x 16 GB: 802,816 tokens).
+- `FLASH_CTX_FIT=0`: keeps `--max-ctx 1M`, and the expert groups that do not fit are read from host RAM. The line
+  estimates how much: on 2 x 16 GB about 5.6 of the 8.3 GB of expert groups per card with 16 slots, 4.7 GB with
+  `FLASH_MAX_SEQS=1` (measured: 5.6 / 4.6 GB). When even the part without experts (KV, slot state, dense weights) does
+  not fit, the line says this option does not help. If you set it anyway, the server ignores it, logs why, and serves
+  the fitted context instead of running out of memory (2 x 16 GB with 4 GB more held by other programs: about 12.7 GB
+  per card needed for 1M, 11 GB free, served about 300K).
+
+The server does not pick the second option on its own: experts read from host RAM slow decode down (see below), so
+that trade is left to you.
+
+Reported on 2 x RTX 5080 16 GB with `--max-ctx 1M FLASH_MAX_SEQS=1 FLASH_CTX_FIT=0`, checkpoint A: a
+1,040,343-token prompt took 120 s and decode ran at about 168 tok/s, with about 3.5 GB per card of expert groups in host RAM.
+D3 does not fit next to TP2 on 16 GB cards, so those cards always run plain TP2.
+
 ## Images
 
 `--vision 1` turns on image input (off by default, like every model). The vision weights (0.93 GB) stay in pinned
@@ -115,7 +154,8 @@ host RAM and are moved to the card only while an image is encoded, so text-only 
 | `--vision 1` | 0 | image input |
 | `--replicas N\|auto` | 0 (TP2) | one model copy per card |
 | `FLASH_PP_CP` | 1 on 2 cards | D3 prefill for long prompts; 0 = off |
-| `FLASH_CP_MIN_TOKENS` | 7168 | uncached tokens from which D3 is used |
+| `FLASH_CP_MIN_TOKENS` | 6144 | uncached tokens from which D3 is used |
+| `FLASH_CP_MIN_TOKENS_BUSY` | 4097 | the same while another conversation decodes; 0 = off |
 | `FLASH_CP_PRIO` | 1 | decode streams high priority during D3 prefill |
 | `FLASH_PAR` | `pp_prefill` on 2 cards | `tp` = plain TP2 |
 | `FLASH_DFLASH` | 1 | DFlash2 drafter when its file is found; 0 = MTP head only |

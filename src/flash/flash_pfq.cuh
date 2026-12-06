@@ -52,6 +52,57 @@ __device__ __forceinline__ void q_dequant16(uint32_t q0, uint32_t q1, uint32_t a
     a[2] = ((q1 << 4) ^ 0x80808080u) & 0xF0F0F0F0u;
     a[3] = (q1 ^ 0x80808080u) & 0xF0F0F0F0u;
 }
+// [q35-nf4] NF4 expert words (gemv_h16.cuh layout: byte j = codes of n_j | n_{j+4}) -> the s8 A fragment of one k32
+// step with the levels round(127 x NF4) (weight = level x scale x 8 / 127, kNf4Pf; the decode kernels use the exact
+// fp16 levels x 8): per word a PRMT lookup per half-word (bit 3 by a sign-replicate mask), then rows g / g + 8 by two PRMTs
+constexpr uint32_t kNf4S0 = 0xcebda881u, kNf4S1 = 0x00f4e9dcu, kNf4S2 = 0x2b1f140au, kNf4S3 = 0x7f5c4738u;
+constexpr float kNf4Pf = 8.f / 127.f;
+__device__ __forceinline__ void q_nf4_word(uint32_t w, uint32_t& rg, uint32_t& rg8) {
+    const uint32_t i0 = w & 0x77777777u, i1 = i0 >> 16, w4 = w << 4;
+    const uint32_t m0 = qe_prmt(w4, w, 0xD9C8u), m1 = qe_prmt(w4, w, 0xFBEAu);
+    const uint32_t r0 = (qe_prmt(kNf4S0, kNf4S1, i0) & ~m0) | (qe_prmt(kNf4S2, kNf4S3, i0) & m0);  // n0 n4 n1 n5
+    const uint32_t r1 = (qe_prmt(kNf4S0, kNf4S1, i1) & ~m1) | (qe_prmt(kNf4S2, kNf4S3, i1) & m1);  // n2 n6 n3 n7
+    rg = qe_prmt(r0, r1, 0x5140u);   // row g: n0 n2 n4 n6 (k 2t, 2t + 8, 2t + 1, 2t + 9)
+    rg8 = qe_prmt(r0, r1, 0x7362u);  // row g + 8: n1 n3 n5 n7
+}
+__device__ __forceinline__ void q_dequant_nf4(uint32_t q0, uint32_t q1, uint32_t a[4]) {
+    q_nf4_word(q0, a[0], a[1]);
+    q_nf4_word(q1, a[2], a[3]);
+}
+// [q35-kf] kf expert words (gemv_h16.cuh xh_dequant_kf layout: nibble p = a 3-bit magnitude index + the sign bit of
+// another weight; group 0 = n0 n4 n1 n5, group 1 = n2 n6 n3 n7) -> the s8 A fragment with the levels +-round(127 x kf)
+// (weight = level x scale x 8 / 127, kNf4Pf, as NF4): per group one PRMT on the 8 magnitudes, the signs negate exactly per
+// byte ((m ^ 0xFF) + 1, m in 1..127: no carry across bytes), then rows g / g + 8 by two PRMTs (as q_nf4_word)
+constexpr uint32_t kKfS0 = 0x2b1e1206u, kKfS1 = 0x7f604b3au;  // 6 18 30 43 | 58 75 96 127
+__device__ __forceinline__ void q_kf_word(uint32_t w, uint32_t& rg, uint32_t& rg8) {
+    const uint32_t s0 = (w >> 7) & 0x01010101u, s1 = (w >> 3) & 0x01010101u;  // 1 per negative byte (signs at 8k+7 / 8k+3)
+    const uint32_t r0 = (qe_prmt(kKfS0, kKfS1, w & 0x7777u) ^ (s0 * 255u)) + s0;          // n0 n4 n1 n5
+    const uint32_t r1 = (qe_prmt(kKfS0, kKfS1, (w >> 16) & 0x7777u) ^ (s1 * 255u)) + s1;  // n2 n6 n3 n7
+    rg = qe_prmt(r0, r1, 0x5140u);   // row g: n0 n2 n4 n6
+    rg8 = qe_prmt(r0, r1, 0x7362u);  // row g + 8: n1 n3 n5 n7
+}
+__device__ __forceinline__ void q_dequant_kf(uint32_t q0, uint32_t q1, uint32_t a[4]) {
+    q_kf_word(q0, a[0], a[1]);
+    q_kf_word(q1, a[2], a[3]);
+}
+// [q35-nf4] the INT8 shared-expert record (W8 layout): one uint4 = k-steps 2s (x lo, y hi) and 2s + 1 (z, w) -> the s8 A
+// fragment of k32 step s (bytes in the XQ order k 2t, 2t + 8, 2t + 1, 2t + 9)
+__device__ __forceinline__ void q_dequant_w8(const uint4& u, uint32_t a[4]) {
+    a[0] = qe_prmt(u.x, u.y, 0x5140u);
+    a[1] = qe_prmt(u.x, u.y, 0x7362u);
+    a[2] = qe_prmt(u.z, u.w, 0x5140u);
+    a[3] = qe_prmt(u.z, u.w, 0x7362u);
+}
+// [q35-int6] INT6 words (low nibbles in the INT4 layout + the uint4's high-bit word h, A = q0 / B = q1 as gemv_h16.cuh
+// xh_dequant_i6) -> the s8 A fragment of one k32 step, s8 = 4 (c - 32) = (c << 2) ^ 0x80 (callers take the weight scale
+// / 4: kI6Pf); byte b of a[0] / a[2] = slot 2b, of a[1] / a[3] = slot 2b + 1 (q_dequant16's order)
+constexpr float kI6Pf = 0.25f;
+__device__ __forceinline__ void q_dequant_i6(uint32_t q0, uint32_t q1, uint32_t h, uint32_t a[4]) {
+    a[0] = (((q0 << 2) & 0x3C3C3C3Cu) | ((h << 2) & 0x00C000C0u) | ((h << 6) & 0xC000C000u)) ^ 0x80808080u;
+    a[1] = (((q0 >> 2) & 0x3C3C3C3Cu) | (h & 0x00C000C0u) | ((h << 4) & 0xC000C000u)) ^ 0x80808080u;
+    a[2] = (((q1 << 2) & 0x3C3C3C3Cu) | ((h << 6) & 0x00C000C0u) | ((h << 2) & 0xC000C000u)) ^ 0x80808080u;
+    a[3] = (((q1 >> 2) & 0x3C3C3C3Cu) | ((h << 4) & 0x00C000C0u) | (h & 0xC000C000u)) ^ 0x80808080u;
+}
 #if defined(QE_Q35) && !defined(QE_NO_W16)
 constexpr bool kQW16 = true;  // Qwen4 build: gate_up / down v2 use q_dequant16 (QE_NO_W16 at build time: the old unpack)
 #else
@@ -164,7 +215,10 @@ constexpr bool kGuL128 = true;
 #else
 constexpr bool kGuL128 = false;
 #endif
-template <int G, int NTT, int WT, bool MB = false, bool L128 = kGuL128>  // WT: 16-row tiles per warp (2: the whole group in one block, 1: half, rh)
+// WJ ([q35-nf4]): the job's weights: 0 INT4 (u = w + 8), 1 NF4 (q_dequant_nf4, scale x 8 / 127), 2 the INT8 shared-expert
+// record (W8 layout, bf16 scales; 4 uint4 per lane and 128-k step), 3 ([q35-kf]) kf (q_dequant_kf, scale x 8 / 127),
+// 4 INT6 ([q35-int6]: q_dequant_i6, + a high-bit uint2 per uint4, scale / 4)
+template <int G, int NTT, int WT, bool MB = false, bool L128 = kGuL128, int WJ = 0>  // WT: 16-row tiles per warp (2: the whole group in one block, 1: half, rh)
 __device__ __forceinline__ void gu_q_job(const PfJob& pj, int rh, const int* __restrict__ tl, const float* __restrict__ wl,
                                          const int8_t* __restrict__ xq, const float2* __restrict__ xqs,
                                          __half* __restrict__ act, int8_t (*xs)[GQ_TT][GQ_KS],
@@ -214,10 +268,15 @@ __device__ __forceinline__ void gu_q_job(const PfJob& pj, int rh, const int* __r
     }
     const int tw0 = WT == 2 ? 2 * warp : 8 * rh + warp;  // first 16-row tile of the warp
     const uint4* qp[WT];
+    const uint2* hp[WT];  // [q35-int6] WJ 4: the high-bit words (same index as qp)
     const __half* sp[WT];
+    constexpr int NW = WJ == 2 ? 4 : 2;  // uint4 per lane and 128-k step
 #pragma unroll
     for (int a = 0; a < WT; a++) {
-        qp[a] = pj.w.gq + (size_t)(tw0 + a) * chunks * 32 + lane;
+        if constexpr (WJ == 2) qp[a] = job_untag(pj.w.gq) + (size_t)(tw0 + a) * (H / 32) * 32 + lane;
+        else qp[a] = pj.w.gq + (size_t)(tw0 + a) * chunks * 32 + lane;
+        if constexpr (WJ == 4) hp[a] = reinterpret_cast<const uint2*>(reinterpret_cast<const char*>(pj.w.gq) + I6_GH_OFF) + (size_t)(tw0 + a) * chunks * 32 + lane;
+        else hp[a] = nullptr;
         sp[a] = pj.w.gs + (size_t)(tw0 + a) * groups * 16;
     }
     float acc[WT][NTT][4];
@@ -227,27 +286,51 @@ __device__ __forceinline__ void gu_q_job(const PfJob& pj, int rh, const int* __r
         for (int j = 0; j < NTT; j++) acc[a][j][0] = acc[a][j][1] = acc[a][j][2] = acc[a][j][3] = 0.f;
 #pragma unroll
     for (int s = 0; s < NST - 1; s++) stage(s);
-    uint4 wn[WT][2], wn2[WT][2];  // weights of the next two steps
+    uint4 wn[WT][NW], wn2[WT][NW];  // weights of the next two steps
+    uint2 hn[WT][2], hn2[WT][2];    // [q35-int6] WJ 4: their high-bit words
     __half sn[WT][2], sn2[WT][2];  // weight scales (rows g, g + 8) of the next two steps
 #pragma unroll
     for (int a = 0; a < WT; a++) {
-        wn[a][0] = __ldg(qp[a]); wn[a][1] = __ldg(qp[a] + 32);
-        wn2[a][0] = __ldg(qp[a] + 64); wn2[a][1] = __ldg(qp[a] + 96);
+#pragma unroll
+        for (int i = 0; i < NW; i++) { wn[a][i] = __ldg(qp[a] + (size_t)i * 32); wn2[a][i] = __ldg(qp[a] + (size_t)(NW + i) * 32); }
+        if constexpr (WJ == 4) {
+#pragma unroll
+            for (int i = 0; i < 2; i++) { hn[a][i] = __ldg(hp[a] + (size_t)i * 32); hn2[a][i] = __ldg(hp[a] + (size_t)(2 + i) * 32); }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 2; i++) hn[a][i] = hn2[a][i] = make_uint2(0u, 0u);
+        }
         sn[a][0] = sp[a][g]; sn[a][1] = sp[a][g + 8];
         sn2[a][0] = sp[a][16 + g]; sn2[a][1] = sp[a][24 + g];
     }
     for (int ks = 0; ks < NKS; ks++) {
         const int b = ks % NST;
-        uint4 w[WT][2];
+        uint4 w[WT][NW];
+        uint2 hw[WT][2];
         float sw0[WT], sw8[WT];
 #pragma unroll
         for (int a = 0; a < WT; a++) {
-            w[a][0] = wn[a][0]; w[a][1] = wn[a][1]; wn[a][0] = wn2[a][0]; wn[a][1] = wn2[a][1];
-            sw0[a] = __half2float(sn[a][0]); sw8[a] = __half2float(sn[a][1]);
-            if constexpr (kQW16) { sw0[a] *= 0.0625f; sw8[a] *= 0.0625f; }
+#pragma unroll
+            for (int i = 0; i < NW; i++) { w[a][i] = wn[a][i]; wn[a][i] = wn2[a][i]; }
+#pragma unroll
+            for (int i = 0; i < 2; i++) { hw[a][i] = hn[a][i]; hn[a][i] = hn2[a][i]; }
+            if constexpr (WJ == 2) {
+                sw0[a] = __bfloat162float(__ushort_as_bfloat16(__half_as_ushort(sn[a][0])));
+                sw8[a] = __bfloat162float(__ushort_as_bfloat16(__half_as_ushort(sn[a][1])));
+            } else {
+                sw0[a] = __half2float(sn[a][0]); sw8[a] = __half2float(sn[a][1]);
+            }
+            if constexpr (WJ == 1 || WJ == 3) { sw0[a] *= kNf4Pf; sw8[a] *= kNf4Pf; }
+            else if constexpr (WJ == 4) { sw0[a] *= kI6Pf; sw8[a] *= kI6Pf; }
+            else if constexpr (kQW16 && WJ == 0) { sw0[a] *= 0.0625f; sw8[a] *= 0.0625f; }
             sn[a][0] = sn2[a][0]; sn[a][1] = sn2[a][1];
             if (ks + 2 < NKS) {
-                wn2[a][0] = __ldg(qp[a] + (size_t)(2 * ks + 4) * 32); wn2[a][1] = __ldg(qp[a] + (size_t)(2 * ks + 5) * 32);
+#pragma unroll
+                for (int i = 0; i < NW; i++) wn2[a][i] = __ldg(qp[a] + (size_t)(NW * (ks + 2) + i) * 32);
+                if constexpr (WJ == 4) {
+#pragma unroll
+                    for (int i = 0; i < 2; i++) hn2[a][i] = __ldg(hp[a] + (size_t)(2 * (ks + 2) + i) * 32);
+                }
                 sn2[a][0] = sp[a][(ks + 2) * 16 + g]; sn2[a][1] = sp[a][(ks + 2) * 16 + g + 8];
             }
         }
@@ -264,7 +347,19 @@ __device__ __forceinline__ void gu_q_job(const PfJob& pj, int rh, const int* __r
             uint32_t A[WT][2][4];      // [tile][k32 step][fragment]
 #pragma unroll
             for (int a = 0; a < WT; a++) {
-                if constexpr (kQW16) {
+                if constexpr (WJ == 2) {
+                    q_dequant_w8(w[a][2 * c], A[a][0]);
+                    q_dequant_w8(w[a][2 * c + 1], A[a][1]);
+                } else if constexpr (WJ == 1) {
+                    q_dequant_nf4(w[a][c].x, w[a][c].y, A[a][0]);
+                    q_dequant_nf4(w[a][c].z, w[a][c].w, A[a][1]);
+                } else if constexpr (WJ == 3) {
+                    q_dequant_kf(w[a][c].x, w[a][c].y, A[a][0]);
+                    q_dequant_kf(w[a][c].z, w[a][c].w, A[a][1]);
+                } else if constexpr (WJ == 4) {
+                    q_dequant_i6(w[a][c].x, w[a][c].y, hw[a][c].x, A[a][0]);
+                    q_dequant_i6(w[a][c].z, w[a][c].w, hw[a][c].y, A[a][1]);
+                } else if constexpr (kQW16) {
                     q_dequant16(w[a][c].x, w[a][c].y, A[a][0]);
                     q_dequant16(w[a][c].z, w[a][c].w, A[a][1]);
                 } else {
@@ -347,7 +442,25 @@ __device__ __forceinline__ void gu_q_job(const PfJob& pj, int rh, const int* __r
         }
     }
 }
-template <int G, int WT = 2, bool MB = false, bool L128 = kGuL128>  // WT = 1: two blocks per job (row halves), ~half the registers (2 blocks / SM)
+// one job's body per token-tile count
+template <int G, int WT, bool MB, bool L128, int WJ>
+__device__ __forceinline__ void gu_q_any(const PfJob& pj, int rh, const int* __restrict__ tl, const float* __restrict__ wl,
+                                         const int8_t* __restrict__ xq, const float2* __restrict__ xqs, __half* __restrict__ act,
+                                         int8_t (*xs)[GQ_TT][GQ_KS], float2 (*ss)[GQ_TT][GQ_KS / G], unsigned bar) {
+    switch ((pj.n + 7) >> 3) {
+        case 1: gu_q_job<G, 1, WT, MB, L128, WJ>(pj, rh, tl, wl, xq, xqs, act, xs, ss, bar); break;
+        case 2: gu_q_job<G, 2, WT, MB, L128, WJ>(pj, rh, tl, wl, xq, xqs, act, xs, ss, bar); break;
+        case 3: gu_q_job<G, 3, WT, MB, L128, WJ>(pj, rh, tl, wl, xq, xqs, act, xs, ss, bar); break;
+        case 4: gu_q_job<G, 4, WT, MB, L128, WJ>(pj, rh, tl, wl, xq, xqs, act, xs, ss, bar); break;
+        case 5: gu_q_job<G, 5, WT, MB, L128, WJ>(pj, rh, tl, wl, xq, xqs, act, xs, ss, bar); break;
+        case 6: gu_q_job<G, 6, WT, MB, L128, WJ>(pj, rh, tl, wl, xq, xqs, act, xs, ss, bar); break;
+        case 7: gu_q_job<G, 7, WT, MB, L128, WJ>(pj, rh, tl, wl, xq, xqs, act, xs, ss, bar); break;
+        default: gu_q_job<G, 8, WT, MB, L128, WJ>(pj, rh, tl, wl, xq, xqs, act, xs, ss, bar); break;
+    }
+}
+// WF ([q35-nf4]): 1 = NF4 routed jobs, INT8 shared-expert records (always the half-group body, both halves when WT = 2);
+// 4 = INT6 routed jobs ([q35-int6], WJ 4), 5 = kf routed jobs ([q35-kf], WJ 3), the same records
+template <int G, int WT = 2, bool MB = false, bool L128 = kGuL128, int WF = 0>  // WT = 1: two blocks per job (row halves), ~half the registers (2 blocks / SM)
 __global__ void __launch_bounds__(256, WT == 2 ? 1 : 2) k_moe_gu_q(const PfJob* __restrict__ jobs, const int* __restrict__ njobs,
                                                      const int* __restrict__ tl, const float* __restrict__ wl,
                                                      const int8_t* __restrict__ xq, const float2* __restrict__ xqs,
@@ -361,6 +474,14 @@ __global__ void __launch_bounds__(256, WT == 2 ? 1 : 2) k_moe_gu_q(const PfJob* 
     for (int jb = (int)blockIdx.x; jb < nj * (3 - WT); jb += gridDim.x) {
         const int job = nj - 1 - jb / (3 - WT), rh = jb % (3 - WT);
         const PfJob pj = jobs[job];
+        if constexpr (wf_has_rec(WF)) {
+            if (job_s8<WF>(pj.w.gq)) {
+                for (int h = WT == 2 ? 0 : rh; h < (WT == 2 ? 2 : rh + 1); h++) gu_q_any<G, 1, MB, L128, 2>(pj, h, tl, wl, xq, xqs, act, xs, ss, bar);
+            } else {
+                gu_q_any<G, WT, MB, L128, WF == 5 ? 3 : WF == 4 ? 4 : 1>(pj, rh, tl, wl, xq, xqs, act, xs, ss, bar);
+            }
+            continue;
+        }
         switch ((pj.n + 7) >> 3) {
             case 1: gu_q_job<G, 1, WT, MB, L128>(pj, rh, tl, wl, xq, xqs, act, xs, ss, bar); break;
             case 2: gu_q_job<G, 2, WT, MB, L128>(pj, rh, tl, wl, xq, xqs, act, xs, ss, bar); break;
@@ -552,7 +673,7 @@ __global__ void __launch_bounds__(128, MINB) k_moe_dn_q(const PfJob* __restrict_
 // with the weights + scales of the next (tile, group) step already in registers. Per output the same MMAs, flush and
 // group order as k_moe_dn_q<1 or 2, PK = true>: bit-identical slot rows.
 constexpr int DN2_TT = 64;  // tokens per job (<= 64)
-template <int NTT>
+template <int NTT, int WJ = 0>  // WJ: as gu_q_job ([q35-nf4])
 __device__ __forceinline__ void dn2_job(const PfJob* __restrict__ jobs, int job, int ngj, const __half* __restrict__ act,
                                         const SlotBuf& slots, unsigned char* xs, float4* xsc, const PfJob* pjs) {
     const int pn = jobs[job].n, poff = jobs[job].off;
@@ -577,25 +698,44 @@ __device__ __forceinline__ void dn2_job(const PfJob* __restrict__ jobs, int job,
     // first step's weights while the activations land
     constexpr int NT = H / 16, TPW = NT / 8;  // tiles, tiles per warp
     const int nst = TPW * ngj;
-    auto ldw = [&](int it, uint4& w0, uint4& w1, float& s0, float& s8) {
+    uint4 wx2 = make_uint4(0, 0, 0, 0), wx3 = wx2, wn2 = wx2, wn3 = wx2;  // [q35-nf4] INT8 records: chunk 1's two uint4
+    uint2 hx0 = make_uint2(0u, 0u), hx1 = hx0, hm0 = hx0, hm1 = hx0;  // [q35-int6] WJ 4: high-bit words of w0 / w1 (current, next)
+    auto ldw = [&](int it, uint4& w0, uint4& w1, uint4& w2, uint4& w3, float& s0, float& s8) {
         const int tile = warp + 8 * (it / ngj), k = it % ngj;
-        const uint4* qp = pjs[k].w.dq + (size_t)tile * 2 * 32 + lane;
-        w0 = __ldg(qp); w1 = __ldg(qp + 32);
-        s0 = __half2float(pjs[k].w.ds[tile * 16 + g]);
-        s8 = __half2float(pjs[k].w.ds[tile * 16 + g + 8]);
-        if constexpr (kQW16) { s0 *= 0.0625f; s8 *= 0.0625f; }
+        if constexpr (WJ == 2) {
+            const uint4* qp = pjs[k].w.dq + (size_t)tile * 4 * 32 + lane;
+            w0 = __ldg(qp); w1 = __ldg(qp + 32); w2 = __ldg(qp + 64); w3 = __ldg(qp + 96);
+            const bf16* sb = reinterpret_cast<const bf16*>(pjs[k].w.ds);
+            s0 = __bfloat162float(sb[tile * 16 + g]);
+            s8 = __bfloat162float(sb[tile * 16 + g + 8]);
+        } else {
+            (void)w2; (void)w3;
+            const uint4* qp = pjs[k].w.dq + (size_t)tile * 2 * 32 + lane;
+            w0 = __ldg(qp); w1 = __ldg(qp + 32);
+            s0 = __half2float(pjs[k].w.ds[tile * 16 + g]);
+            s8 = __half2float(pjs[k].w.ds[tile * 16 + g + 8]);
+            if constexpr (WJ == 1 || WJ == 3) { s0 *= kNf4Pf; s8 *= kNf4Pf; }
+            else if constexpr (WJ == 4) {
+                s0 *= kI6Pf; s8 *= kI6Pf;
+                const uint2* hq = reinterpret_cast<const uint2*>(reinterpret_cast<const char*>(pjs[k].w.dq) + I6_DH_OFF) + (size_t)tile * 2 * 32 + lane;
+                hm0 = __ldg(hq); hm1 = __ldg(hq + 32);
+            }
+            else if constexpr (kQW16) { s0 *= 0.0625f; s8 *= 0.0625f; }
+        }
     };
     uint4 wn0, wn1;
     float sn0, sn8;
-    ldw(0, wn0, wn1, sn0, sn8);
+    ldw(0, wn0, wn1, wn2, wn3, sn0, sn8);
     asm volatile("cp.async.wait_group 0;");
     __syncthreads();
     float acc[NTT][4];
     for (int it = 0; it < nst; it++) {
         const int k = it % ngj;
         const uint4 w0 = wn0, w1 = wn1;
+        if constexpr (WJ == 2) { wx2 = wn2; wx3 = wn3; }
+        if constexpr (WJ == 4) { hx0 = hm0; hx1 = hm1; }
         const float s0 = sn0, s8 = sn8;
-        if (it + 1 < nst) ldw(it + 1, wn0, wn1, sn0, sn8);
+        if (it + 1 < nst) ldw(it + 1, wn0, wn1, wn2, wn3, sn0, sn8);
         if (k == 0)
 #pragma unroll
             for (int j = 0; j < NTT; j++) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
@@ -604,7 +744,19 @@ __device__ __forceinline__ void dn2_job(const PfJob* __restrict__ jobs, int job,
 #pragma unroll
         for (int c = 0; c < 2; c++) {
             uint32_t A[2][4];
-            if constexpr (kQW16) {
+            if constexpr (WJ == 2) {
+                q_dequant_w8(c ? wx2 : w0, A[0]);
+                q_dequant_w8(c ? wx3 : w1, A[1]);
+            } else if constexpr (WJ == 1) {
+                q_dequant_nf4(c ? w1.x : w0.x, c ? w1.y : w0.y, A[0]);
+                q_dequant_nf4(c ? w1.z : w0.z, c ? w1.w : w0.w, A[1]);
+            } else if constexpr (WJ == 3) {
+                q_dequant_kf(c ? w1.x : w0.x, c ? w1.y : w0.y, A[0]);
+                q_dequant_kf(c ? w1.z : w0.z, c ? w1.w : w0.w, A[1]);
+            } else if constexpr (WJ == 4) {
+                q_dequant_i6(c ? w1.x : w0.x, c ? w1.y : w0.y, c ? hx1.x : hx0.x, A[0]);
+                q_dequant_i6(c ? w1.z : w0.z, c ? w1.w : w0.w, c ? hx1.y : hx0.y, A[1]);
+            } else if constexpr (kQW16) {
                 q_dequant16(c ? w1.x : w0.x, c ? w1.y : w0.y, A[0]);
                 q_dequant16(c ? w1.z : w0.z, c ? w1.w : w0.w, A[1]);
             } else {
@@ -653,7 +805,7 @@ __device__ __forceinline__ void dn2_job(const PfJob* __restrict__ jobs, int job,
         }
     }
 }
-template <int MINB = 2>  // grid (jobs)
+template <int MINB = 2, int WF = 0>  // grid (jobs); WF ([q35-nf4]) 1: NF4 routed jobs, INT8 shared-expert records; 4 ([q35-int6]) INT6, 5 ([q35-kf]) kf
 __global__ void __launch_bounds__(256, MINB) k_moe_dn_q2(const PfJob* __restrict__ jobs, const int* __restrict__ njobs,
                                                      const __half* __restrict__ act, SlotBuf slots) {
     __shared__ __align__(16) unsigned char xs[NGRP * DN2_TT * 128];
@@ -671,6 +823,17 @@ __global__ void __launch_bounds__(256, MINB) k_moe_dn_q2(const PfJob* __restrict
     }
     if (threadIdx.x < ngj) pjs[threadIdx.x] = jobs[job + threadIdx.x];
     __syncthreads();
+    if constexpr (wf_has_rec(WF)) {  // NF4 (WJ 1), [q35-int6] INT6 (WF 4, WJ 4), [q35-kf] kf (WF 5, WJ 3)
+        const bool q8 = job_s8<WF>(pjs[0].w.gq);  // (an expert's groups share the format)
+        constexpr int WJ = WF == 5 ? 3 : WF == 4 ? 4 : 1;
+#define QE_DN2_CASE(n) case n: if (q8) dn2_job<n, 2>(jobs, job, ngj, act, sb, xs, xsc, pjs); else dn2_job<n, WJ>(jobs, job, ngj, act, sb, xs, xsc, pjs); break;
+        switch ((jobs[job].n + 7) >> 3) {
+            QE_DN2_CASE(1) QE_DN2_CASE(2) QE_DN2_CASE(3) QE_DN2_CASE(4) QE_DN2_CASE(5) QE_DN2_CASE(6) QE_DN2_CASE(7)
+            default: if (q8) dn2_job<8, 2>(jobs, job, ngj, act, sb, xs, xsc, pjs); else dn2_job<8, WJ>(jobs, job, ngj, act, sb, xs, xsc, pjs); break;
+        }
+#undef QE_DN2_CASE
+        return;
+    }
     switch ((jobs[job].n + 7) >> 3) {
         case 1: dn2_job<1>(jobs, job, ngj, act, sb, xs, xsc, pjs); break;
         case 2: dn2_job<2>(jobs, job, ngj, act, sb, xs, xsc, pjs); break;

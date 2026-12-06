@@ -305,6 +305,8 @@ struct HBlob {
     std::vector<size_t> n;
     std::vector<char> pinned;
     size_t bytes = 0;
+    uint64_t sum = 0;         // [q4-archive-nan] FLASH_ARCHIVE_CHECK=1: checksum of its bytes when they were written (sealed)
+    bool sealed = false;
     HBlob() = default;
     HBlob(const HBlob&) = delete;
     ~HBlob() {
@@ -325,6 +327,31 @@ struct HBlob {
     }
 };
 struct Seg : HBlob { int t0 = 0, t1 = 0; };          // KV of the positions [t0, t1)
+// [q4-archive-nan] FLASH_ARCHIVE_CHECK=1 (debug, off by default): every archive blob gets a checksum when its bytes reach host
+// memory and is checked when it is read back (a mismatch: the host bytes changed while archived: overlap / use after free);
+// non-finite values are counted at both points (a state: fp32 throughout; a KV segment: fp8 e4m3 K / V, fp32 scales, bf16
+// pooled indexer keys, 5 pieces per layer)
+static bool arch_check_on() { static const bool on = env_int("FLASH_ARCHIVE_CHECK", 0) != 0; return on; }
+static uint64_t arch_sum(const HBlob& b) {
+    uint64_t h = 0x9e3779b97f4a7c15ull;
+    for (size_t r = 0; r < b.p.size(); r++) {
+        const char* p = b.p[r];
+        if (!p) continue;
+        const size_t n = b.n[r], nw = n / 8;
+        const uint64_t* w = (const uint64_t*)p;
+        for (size_t i = 0; i < nw; i++) h = (h ^ w[i]) * 0x100000001b3ull + (h >> 29);
+        for (size_t i = nw * 8; i < n; i++) h = (h ^ (unsigned char)p[i]) * 0x100000001b3ull;
+        h ^= (uint64_t)r << 56;
+    }
+    return h;
+}
+// non-finite fp32 words of rank r's buffer (a state; its trailing step counter is a small int: finite)
+static size_t arch_nf_f32(const HBlob& b, int r) {
+    size_t c = 0;
+    const uint32_t* w = (const uint32_t*)b.p[r];
+    for (size_t i = 0, n = b.n[r] / 4; i < n; i++) c += (w[i] & 0x7f800000u) == 0x7f800000u;
+    return c;
+}
 struct State : HBlob {                               // recurrent state after the positions [0, pos)
     int pos = 0, prev_m = 0;
     bool pend = false;                               // with the deferred-commit rows of the last step (end state)
@@ -403,6 +430,10 @@ struct Slot {
     int blk_last = 0;         // drafts of its last batched step when that step verified long lookup drafts (else 0)
     bool blk_full = false;    // ... and all of them were accepted
     bool fault = false;       // the NaN guard failed this reply (FE::fault): its conversation is dropped, qe_release frees it
+    // [q4-archive-nan] a prompt that faulted after resuming from a state / archived or pinned KV: what it read, dropped on its
+    // release (FE::drop_source) so a retry does not resume from the same bytes again
+    std::shared_ptr<State> f_st;
+    std::vector<std::shared_ptr<Seg>> f_segs;
     unsigned long long used = 0;
     double idle_ms = 0;       // when its last reply ended (qe_release; 0: never released)
     // draft statistics since the slot was created (qe_draft_stats): steps, MTP drafted / accepted, lookup drafted / accepted
@@ -426,6 +457,8 @@ struct PpHy {
     std::vector<Worker*> S;
     PpEngine* pp = nullptr;
     long long thr = -1;
+    long long thr_busy = -1;  // [q35-pf2c2-xo] D3 only: the threshold while another slot decodes (-1: thr as when idle)
+    long long thr_now = -1;   // the threshold the running / last started prompt was judged by
     std::thread drv;
     std::mutex mu;
     std::condition_variable cv;
@@ -792,6 +825,13 @@ struct FE {
         std::vector<int> ckpos;
         std::vector<int> ckk;     // [q35-d3-ckpt] their kinds (D3: periodic ones moved to a batch end stay periodic)
         bool pp_nf = false;       // its last row had non-finite values (the pipeline's guard of the prompt)
+        // [q4-archive-nan] where the start resumed: the state and archived / pinned KV segments it read, the source
+        // conversation (-1: none) and kind (slow-start names); a prefill fault drops them (FE::drop_source)
+        std::shared_ptr<State> src_st;
+        std::vector<std::shared_ptr<Seg>> src_segs;
+        int src_conv = -1;
+        const char* src_kind = "new";
+        bool pack_tried = false;  // [q4-d3-nan-rev M1] pack_for_big ran for this prompt
     };
     // prompts in flight (FLASH_MAX_PREFILLS, default 2): each on its own slot, prefilled chunk by chunk in any order
     // (a short prompt may run between the chunks of a long one); the slot's committed state lives in its storage
@@ -1068,6 +1108,43 @@ struct FE {
             at = sl[i].base + sl[i].cap;
         }
     }
+    // [q4-d3-nan-rev M1] the pool top reaches the big-batch tails of the KV arrays (TP prefill batches drop to
+    // pf_batch_mid rows: 8192 -> 4096 on 2 cards), but the regions packed from the bottom would end below them: pack them
+    // down before prompt s's first batch. Without the expert cache (the Qwen4 auto-sized pool: every group resident)
+    // reclaim_idle never runs, so an idle conversation above the line kept the batches small until demand evicted it.
+    // Only with no other prompt in flight, no pipeline / stage prompt and no D3 band lent (np_cap); D2D moves of the
+    // regions below the top (idle ones and the starting prompt's own, kv_len rows each). FLASH_PF_PACK=0: off
+    long long n_pack = 0;
+    bool pack_for_big(int s) {
+        static const bool on = env_int("FLASH_PF_PACK", 1) != 0;
+        if (!on || ppb || np_cap > 0 || (pph && pph->st) || W[0]->kv_stream()) return false;
+        for (auto& x : pfs)
+            if (x.slot != s) return false;
+        int top = 0, caps = 0;
+        for (auto& q : sl)
+            if (q.cap) { top = std::max(top, q.base + q.cap); caps += q.cap; }
+        if (caps >= top) return false;  // packed already
+        bool off = false, fits = true;
+        for (Worker* w : W) {
+            if (!w->pf_big_on()) return false;
+            off |= !w->al_room_below((long long)top * period);
+            fits &= w->al_room_below((long long)caps * period);
+        }
+        if (!off || !fits) return false;
+        const double t = now_ms();
+        drain();
+        if (bin) bdrop();  // (a batched step launched ahead may write a region that moves)
+        const int nm0 = (int)n_move;
+        compact(-1);
+        update_top();
+        rebind();
+        n_pack++;
+        int top1 = 0;
+        for (auto& q : sl) if (q.cap) top1 = std::max(top1, q.base + q.cap);
+        fprintf(stderr, "[qflash] pool: regions packed down for the big prefill batches (%d moves), pool top %d -> %d of %d periods (%.1f ms)\n",
+                (int)n_move - nm0, top, top1, np, now_ms() - t);
+        return true;
+    }
     // s grows in place to `need` periods by moving the idle regions in its way (not generating, not `protect`) to the
     // lowest gaps outside [s.base, s.base + need) and outside every current region, when that leaves the pool top no
     // higher than moving s to the first gap that fits. KV in VRAM: the expert cache only uses the pool above the top, and a growing main moved to the first gap
@@ -1323,6 +1400,33 @@ struct FE {
         if ((int)fault_msg.size() < (int)sl.size()) fault_msg.resize(sl.size());
         fault_msg[s] = b;
     }
+    // [q4-archive-nan] a prompt whose prefill faulted resumed from st (a checkpoint / end state) and the KV segments segs: every
+    // holder lets go of them (a fork shares its parent's blobs, so dropping only the faulted conversation left the source to
+    // every retry: 9 identical faults in the field). An archived conversation holding one of the segments goes whole (its rows
+    // are the suspect bytes), one holding only the state loses that state; a resident one keeps its slot (its live rows are its
+    // own) and loses its archive copy; a pinned prefix holding either goes. The retry then resumes from an unrelated source or
+    // prefills from scratch; a fault that repeats on that is not about the reused bytes.
+    void drop_source(const std::shared_ptr<State>& st, const std::vector<std::shared_ptr<Seg>>& segs) {
+        if (!st && segs.empty()) return;
+        const kve::DropCount d = kve::drop_source(convs, st, segs, [](const Conv& c) { return c.slot >= 0; },
+            [&](const Conv& c) { return (c.slot >= 0 && sl[c.slot].paused) || c.parked > 0; },
+            [&](const Conv& c) { sl[c.slot].synced = false; });
+        int npins = 0;
+        for (auto it = pins.begin(); it != pins.end();) {
+            bool hit = it->st == st;
+            for (auto& x : segs) hit |= it->kv == x;
+            if (hit && &*it != hold_pin) {
+                pin_used -= it->bytes;
+                it = pins.erase(it);
+                n_pin_drop++;
+                npins++;
+            } else {
+                ++it;
+            }
+        }
+        fprintf(stderr, "[qflash] FAULT: the reused prefix is dropped (%d archived conversations, %d archive copies of resident ones, "
+                        "%d checkpoints, %d pinned prefixes; %d paused / parked kept): a retry does not resume from it\n", d.gone, d.copies, d.states, npins, d.kept);
+    }
     // slot s becomes free: its conversation stays in the archive (synced first; required: this may evict others) or is
     // lost when the archive cannot take it (logged). write = false: the caller's own write was refused, no further try, so
     // it evicts nothing for this one
@@ -1491,7 +1595,50 @@ struct FE {
             CHECK(off == b.n[r], "flash archive: blob size mismatch (%zu vs %zu)", off, b.n[r]);
             CUDA_CHECK(cudaStreamSynchronize(s));
         };
+        if (arch_check_on() && !to_host) arch_verify(b, "state restore", -1);
         run("xfer");
+        if (arch_check_on() && to_host) { b.sum = arch_sum(b); b.sealed = true; }
+    }
+    // [q4-archive-nan] FLASH_ARCHIVE_CHECK=1: a blob read back: its checksum (if sealed) and its non-finite values; seg_b >= 0: a
+    // KV segment (region base for the piece sizes, any), else a state
+    long long n_arch_bad = 0;
+    void arch_report(const char* what, const HBlob& b, const char* why, size_t nf) {
+        n_arch_bad++;
+        static int said = 0;
+        if (said++ < 400)
+            fprintf(stderr, "[qflash] ARCHIVE CHECK: %s: blob %p (%.1f MB) %s%s%zu non-finite\n", what, (const void*)&b, b.bytes / 1e6,
+                    why, *why ? ", " : "", nf);
+    }
+    size_t seg_nf(const HBlob& g, int a, int z) {
+        size_t c = 0;
+        const bool f8 = !kv4_mode();
+        for (int r = 0; r < ng && r < (int)g.p.size(); r++) {
+            if (!g.p[r]) continue;
+            std::vector<Worker::Piece> ps;
+            W[r]->kv_pieces_at(0, a, z, ps);
+            size_t off = 0;
+            for (size_t i = 0; i < ps.size() && off + ps[i].n <= g.n[r]; off += ps[i].n, i++) {
+                const unsigned char* q = (const unsigned char*)g.p[r] + off;
+                const int t = (int)(i % 5);
+                if (t < 2) {
+                    if (f8) for (size_t j = 0; j < ps[i].n; j++) c += (q[j] & 0x7f) == 0x7f;
+                } else if (t < 4) {
+                    const uint32_t* w = (const uint32_t*)q;
+                    for (size_t j = 0; j < ps[i].n / 4; j++) c += (w[j] & 0x7f800000u) == 0x7f800000u;
+                } else {
+                    const uint16_t* w = (const uint16_t*)q;
+                    for (size_t j = 0; j < ps[i].n / 2; j++) c += (w[j] & 0x7f80u) == 0x7f80u;
+                }
+            }
+        }
+        return c;
+    }
+    void arch_verify(const HBlob& b, const char* what, int seg_a, int seg_z = 0) {
+        const bool bad_sum = b.sealed && arch_sum(b) != b.sum;
+        size_t nf = 0;
+        if (seg_a >= 0) nf = seg_nf(b, seg_a, seg_z);
+        else for (int r = 0; r < (int)b.p.size(); r++) if (b.p[r]) nf += arch_nf_f32(b, r);
+        if (bad_sum || nf) arch_report(what, b, bad_sum ? "CHECKSUM MISMATCH (host bytes changed while archived)" : "", nf);
     }
     // H2D of archived KV segment g (positions [a, z), region base b) limited to the positions < upto: the device pieces
     // of [a, min(z, upto)) are prefixes of those of [a, z) (same rows from r0, fewer rows / index blocks)
@@ -1517,6 +1664,7 @@ struct FE {
             CHECK(off == g.n[r] || part.empty(), "flash archive: blob size mismatch (%zu vs %zu)", off, g.n[r]);
             CUDA_CHECK(cudaStreamSynchronize(s));
         };
+        if (arch_check_on()) arch_verify(g, "segment restore", a, z);
         run("xfer_part");
     }
     std::vector<size_t> sizes_of(const std::function<void(int, std::vector<Worker::Piece>&)>& pieces) {
@@ -1988,6 +2136,15 @@ struct FE {
         auto st = new_blob<State>(sizes_of(pc), sl[s].conv, mode);
         if (!st) return nullptr;
         xfer(*st, pc, true);
+        if (arch_check_on()) {
+            size_t nf = 0;
+            for (int r = 0; r < (int)st->p.size(); r++) if (st->p[r]) nf += arch_nf_f32(*st, r);
+            if (nf) {
+                char w[96];
+                snprintf(w, sizeof w, "state save (slot %d, pos %zu, kind %d)", s, sl[s].hist.size(), kind);
+                arch_report(w, *st, "", nf);
+            }
+        }
         st->pos = sl[s].hist.size();
         st->pend = pend;
         st->prev_m = 0;
@@ -2022,6 +2179,12 @@ struct FE {
             auto sg = new_blob<Seg>(sizes_of(pc), c, mode);
             if (!sg) return false;
             xfer(*sg, pc, true);
+            if (arch_check_on())
+                if (const size_t nf = seg_nf(*sg, t0p, t1)) {
+                    char w[96];
+                    snprintf(w, sizeof w, "segment save (slot %d, conversation %d, [%d, %d))", s, c->id, t0p, t1);
+                    arch_report(w, *sg, "", nf);
+                }
             sg->t0 = t0p;
             sg->t1 = t1;
             c->segs.push_back(sg);
@@ -2761,6 +2924,18 @@ struct FE {
         return -1;
     }
 };
+// [q4-d3-nan] the prefill batch every TP rank can take: the ranks' KV pools differ by a few periods ([q35-kvauto]), so
+// their big-batch tails start at different rows and al_room() may say yes on one rank and no on another; batches are
+// sized once for all ranks, so the smallest limit (pf_batch() of rank 0 alone let the other rank's CHECK abort)
+// ctx_end ([q4-d3-nan-rev L4]): the absolute end of the coming batches when known (the prompt's region offset + its
+// length, as prefill_batch's CHECK counts it); 0: the pool top (kv_top_), which bounds every region (ensure_region ->
+// update_top runs before a prompt's first batch, and nothing in the prefill loops raises it)
+static int pf_batch_all(const std::vector<Worker*>& W, long long ctx_end = 0) {
+    int b = INT_MAX;
+    for (Worker* w : W) b = std::min(b, w->pf_batch(ctx_end));
+    return b;
+}
+
 
 // [qfn-pf-bgap] the engine's n-gram rows helper (next batch's rows during the current batch)
 static void ra_make(FE* e) {
@@ -2791,11 +2966,26 @@ static bool cp_peer_ok(const std::vector<std::string>& devs) {
 }
 static bool pp_cp_on() {
 #ifdef QE_Q35
-    static const bool on = env_int("FLASH_PP_CP", 1) != 0;
+    static const int dflt = 1;
 #else
-    static const bool on = env_int("FLASH_PP_CP", 0) != 0;
+    static const int dflt = 0;
 #endif
+    // (pf2c review L4, pf2c2 review M2: the C workers run the one-rank trunk only; a switch that keeps it off turns D3 off
+    // here, in both builds: TP2 prefill instead of the trunk CHECK in a C worker at the first D3 prompt)
+    static const bool on = env_int("FLASH_PP_CP", dflt) != 0 && [] {
+        const char* off = Worker::pf1r_env_off();
+        if (!off) return true;
+        fprintf(stderr, "[qflash] context-parallel prefill (D3) off: %s disables the one-rank prefill trunk the C workers run\n", off);
+        return false;
+    }();
     return on && g_cp_peer;
+}
+// [q4-i59] what each card's D3 C worker needs beside its TP rank, the one set of numbers every D3 memory decision and log
+// line uses: the part kept free while the TP rank loads (FLASH_CP_HOLD_GB) and its band (K / V, batch rows, ring), which
+// lives in the TP rank's KV pool when the pool has room to lend it and is the worker's own memory otherwise
+static double cp_hold_bytes() { return env_double("FLASH_CP_HOLD_GB", 4.5) * 1e9; }
+static double cp_band_bytes(long long cp_ctx, int ng) {
+    return (double)Worker::stage_arena_bytes(0, LAYERS, true, true, (int)cp_ctx, ng, env_int("FLASH_CP_BAND_ROWS", 4096));
 }
 // ---------------------------------------------------------------- FLASH_PAR=pp_prefill: per-request hybrid (PpHy)
 // copy rate into card `dst` from pinned host memory (src < 0) or from card src (peer copy), bytes / s; 0 on failure
@@ -2843,10 +3033,10 @@ static bool pp_hybrid_init(FE* e, const std::string& model, const std::vector<in
         struct CpResGuard { CpResGuard() { Worker::set_cp_reserve(cp_smres()); } ~CpResGuard() { Worker::set_cp_reserve(0); } };
         std::optional<CpResGuard> cp_res_guard;  // [q4cp-smres] (review L5: reset on any exit)
         cp_res_guard.emplace();
-        // [q4-hogfix] a load-time out-of-memory in a C worker (VRAM taken by other processes after the fit check) throws
-        // here instead of ending the process: the TP ranks are loaded, so the engine serves plain TP2. The partial C
-        // workers' device memory stays allocated (no teardown path for a half-loaded worker; the fit check in qe_create
-        // makes this the rare case)
+        // [q4-hogfix] a load-time out-of-memory in a C worker (VRAM taken by other processes after the fit check, or
+        // FLASH_CP_FIT=0 on cards too small for D3) throws here instead of ending the process: the TP ranks are loaded, so
+        // the engine serves plain TP2. [q4-i59] the half-loaded C workers free everything they allocated
+        // (release_failed_load); qe_create then gives the free VRAM to the TP ranks' expert caches (ec_add_free)
         struct OomThrow { OomThrow() { Worker::set_load_oom_throw(true); } ~OomThrow() { Worker::set_load_oom_throw(false); } };
         try {
             OomThrow ot;
@@ -2869,9 +3059,14 @@ static bool pp_hybrid_init(FE* e, const std::string& model, const std::vector<in
             }
         } catch (const std::bad_alloc&) {
             (void)cudaGetLastError();
-            fprintf(stderr, "[qflash] CP hybrid: the context-parallel workers ran out of device memory while loading (GPU%d): D3 off, "
-                    "every prompt prefills in plain TP2 (their partial allocations stay held)\n", h->S.empty() ? e->devs[0] : h->S.back()->device());
-            delete h;  // (the partial workers are not freed: see above)
+            const int dv = h->S.empty() ? e->devs[0] : h->S.back()->device();
+            size_t freed = 0;
+            for (Worker* c : h->S) freed += c->release_failed_load();  // [q4-i59] (the objects stay: no destructor, nothing points at them)
+            for (int r = 0; r < 2; r++) freed += qe_ws_release_more(e->devs[r]);  // (review L3: their workspace reservations)
+            g_cp_part_live.store(false, std::memory_order_relaxed);  // (review L7c: no C worker holds a partition)
+            fprintf(stderr, "[qflash] D3 off: the context-parallel workers ran out of device memory while loading (GPU%d); their "
+                    "%.2f GB freed, every prompt prefills in plain TP2\n", dv, freed / 1e9);
+            delete h;
             return false;
         }
         cp_res_guard.reset();
@@ -2889,13 +3084,31 @@ static bool pp_hybrid_init(FE* e, const std::string& model, const std::vector<in
             fprintf(stderr, "[qflash] CP hybrid: D3 checkpoints %s (FLASH_CP_CKPT; state copy %.0f MB per card, in the C worker's memory)\n",
                     ok ? "on" : "off: no room for the state copy", h->S[0]->cp_snap_bytes() / 1048576.0);
         }
-        static const long long thr = std::max<long long>(env_ll("FLASH_CP_MIN_TOKENS", 7168), 2 * PFM + 1);  // (review M5; 7168: crossover between the 6K tie and the 8K win, coordinator 12-04)
+        static const long long thr = std::max<long long>(env_ll("FLASH_CP_MIN_TOKENS", 6144), 2 * PFM + 1);  // (review M5; [q35-pf2c2-xo] 1.7.2 server, empty: TP2 / D3 5.6K 423-436 / 456, 6.1K 433-516 / 459, 6.7K 471-512 / 465 ms)
         h->thr = thr;
+        // [q35-pf2c2-xo] another slot decoding: D3 from the floor (2 PFM + 1). Plain TP2 interleaves the prompt's chunks with
+        // the others' steps (they keep ~6.7 ms gaps) and gets a much longer TTFT; D3 runs beside them (1.7.2 server, 2 decoders:
+        // 5K 757 -> 498 ms, 7K 1137 -> 526 ms; the decoders' gaps ~16.5 ms during the prefill). Empty server: thr.
+        // FLASH_CP_MIN_TOKENS_BUSY=n another threshold under load (also above thr: fewer D3 prompts beside decoders);
+        // 0: off (thr in both cases)
+        {
+            static const long long tb = env_ll("FLASH_CP_MIN_TOKENS_BUSY", 2 * PFM + 1);
+            h->thr_busy = tb > 0 ? std::max<long long>(tb, 2 * PFM + 1) : -1;
+        }
         h->cp_ctx = e->cp_ctx;
         fprintf(stderr, "[qflash] CP hybrid: context-parallel prefill on GPU%d + GPU%d (C workers %.2f / %.2f GB), prompts with >= %lld "
-                "uncached tokens (FLASH_CP_MIN_TOKENS)\n", e->devs[0], e->devs[1], h->S[0]->weight_gb(), h->S[1]->weight_gb(), h->thr);
-        if (h->cp_ctx <= h->thr)
-            fprintf(stderr, "[qflash] CP hybrid: FLASH_CP_MAX_CTX %lld <= FLASH_CP_MIN_TOKENS %lld: no prompt takes D3\n", h->cp_ctx, h->thr);
+                "uncached tokens (FLASH_CP_MIN_TOKENS), >= %lld while another conversation decodes (FLASH_CP_MIN_TOKENS_BUSY)\n",
+                e->devs[0], e->devs[1], h->S[0]->weight_gb(), h->S[1]->weight_gb(), h->thr, h->thr_busy >= 0 ? h->thr_busy : h->thr);
+        {  // (pf2c2 review L2: both thresholds)
+            const long long tb = h->thr_busy >= 0 ? h->thr_busy : h->thr;
+            if (h->cp_ctx <= std::min(h->thr, tb))
+                fprintf(stderr, "[qflash] CP hybrid: FLASH_CP_MAX_CTX %lld <= the D3 thresholds (%lld idle, %lld busy): no prompt takes D3\n",
+                        h->cp_ctx, h->thr, tb);
+            else if (h->cp_ctx <= std::max(h->thr, tb))
+                fprintf(stderr, "[qflash] CP hybrid: FLASH_CP_MAX_CTX %lld <= FLASH_CP_MIN_TOKENS%s %lld: D3 only %s\n", h->cp_ctx,
+                        tb > h->thr ? "_BUSY" : "", std::max(h->thr, tb),
+                        tb > h->thr ? "on an otherwise idle server" : "while another conversation decodes");
+        }
         if (h->cp_ctx < e->ctx)
             fprintf(stderr, "[qflash] CP hybrid: prompts of up to %lld tokens (FLASH_CP_MAX_CTX); longer ones prefill TP2 (context %d)\n",
                     h->cp_ctx, e->ctx);
@@ -2925,7 +3138,7 @@ static bool pp_hybrid_init(FE* e, const std::string& model, const std::vector<in
     tm.xlink = xlink;
     tm.host = 0;
     for (Worker* w : e->W) tm.host = std::max(tm.host, (double)w->cold_bytes());
-    tm.B = e->W[0]->pf_batch() - PFM;
+    tm.B = pf_batch_all(e->W) - PFM;
     tm.u = env_double("FLASH_PP_TP_U", e->ng == 2 ? 0.157 : 0.145);  // ms per row and pass (fit: 90K, real link)
     tm.xb = e->ng == 2 ? 555e3 : 555e3 * 2.0 / 3.0;
     const double cx = env_double("FLASH_PP_COST_X", 0.68);  // planner -> measured (mode B 3 cards 90K: 9.3 s vs 13.8 s model)
@@ -3081,6 +3294,7 @@ static void cp_ck_finish(FE* e, FE::Pf& pf) {
         st->pend = false;
         st->prev_m = 0;
         st->kind = pf.ckk[k];
+        if (arch_check_on()) { st->sum = arch_sum(*st); st->sealed = true; e->arch_verify(*st, "async checkpoint", -1); }
         e->add_ck(e->sl[pf.slot].conv, st);
         if (st->kind == 1) e->pin_prefix(pf.slot, st->pos, st);
     }
@@ -3107,6 +3321,21 @@ static void cp_ck_finish(FE* e, FE::Pf& pf) {
     h.ck = CpCk{};
 }
 // the driver: the prompt's rows [t0, t1) through the stages; each stage's KV rows leave for the TP slot batch by batch
+// [q35-pf2c2-xo] the pipeline / D3 threshold for a prompt on `slot`: D3's lower one while another slot decodes (active, not
+// paused, no prompt in flight). One host thread decides for all ranks
+static long long pp_thr(FE* e, int slot) {
+    const PpHy& h = *e->pph;
+    if (!h.cp || h.thr < 0 || h.thr_busy < 0 || h.thr_busy == h.thr) return h.thr;  // (pf2c2 review L1: a higher one counts too)
+    for (int s = 0; s < (int)e->sl.size(); s++) {
+        const Slot& q = e->sl[s];
+        if (s == slot || !q.active || q.paused) continue;
+        bool pf = false;
+        for (const FE::Pf& x : e->pfs) pf |= x.slot == s;
+        if (!pf) return h.thr_busy;
+    }
+    return h.thr;
+}
+
 static void pp_start(FE* e, FE::Pf& pf) {
     PpHy& h = *e->pph;
     Worker::pp_hold_begin();  // (no expert-group chunk moves while the stages run: they read the TP ranks' groups)
@@ -3119,7 +3348,7 @@ static void pp_start(FE* e, FE::Pf& pf) {
     // (review L1 / L2: only where the D3 checkpoints are saved, and never leaving D3 fewer than FLASH_CP_MIN_TOKENS rows)
     if (h.cp && h.S[0]->cp_snap_on() && e->budget && e->sl[pf.slot].conv)
         for (int c : pf.cks)
-            if (c > i + 2 * PFM && c - i >= h.thr && c < t1 && t1 - c <= PFM && ck_kind(e, pf, c) != 3) { t1 = c; break; }
+            if (c > i + 2 * PFM && c - i >= h.thr_now && c < t1 && t1 - c <= PFM && ck_kind(e, pf, c) != 3) { t1 = c; break; }
     // checkpoints inside the pipelined range are not taken (the TP slot has no state there); the prompt end - 1 is
     // ([q35-d3-ckpt] D3: the C workers save them, see cp_ck_plan)
     std::vector<int> inner;
@@ -3229,6 +3458,11 @@ static void pp_finish(FE* e, FE::Pf& pf) {
     h.n_pp++;
     h.tok_pp += h.t1 - h.t0;
     h.ms_pp += ms;
+    if (h.cp)  // (pf2c review L7: D3 has no micro-batch size / pipeline fill: its batch count and the threshold it was judged by)
+        fprintf(stderr, "[qflash] PP: slot %d %d prompt tokens context-parallel (D3): %.0f ms (%.0f tok/s; %d batches, threshold %lld)%s\n",
+                pf.slot, h.t1 - h.t0, ms, (h.t1 - h.t0) / std::max(ms, 1.0) * 1e3, h.res.batches, h.thr_now,  // (pf2c2 review L5: no hand-over size, it is counted on the mode-A path only)
+                cp_smres() > 0 && h.res.part >= 0 ? (" (" + std::to_string(h.res.part) + " C batch-halves with SMs kept for decode)").c_str() : "");
+    else
     fprintf(stderr, "[qflash] PP: slot %d %d prompt tokens in the pipeline: %.0f ms (%.0f tok/s; %d batches of <= %d rows, fill %.0f ms), "
             "%.0f MB handed over%s\n", pf.slot, h.t1 - h.t0, ms, (h.t1 - h.t0) / std::max(ms, 1.0) * 1e3, h.res.batches, h.mb, h.res.fill_ms, mv / 1e6,
             h.cp && cp_smres() > 0 && h.res.part >= 0 ? (" (" + std::to_string(h.res.part) + " C batch-halves with SMs kept for decode)").c_str() : "");
@@ -3243,6 +3477,26 @@ static void pp_finish(FE* e, FE::Pf& pf) {
         pf.cks.erase(pf.cks.begin());
     }
 }
+// (pf2c2 review M1 / L3 / L4) whether the pipeline / D3 would take pf now, by the checks without side effects (all but the
+// band take); *thr: the threshold it was judged by. pp_step and qe_prefill_multi_caps decide with it
+static bool pp_may_take(FE* e, const FE::Pf& pf, long long* thr_out) {
+    const PpHy& h = *e->pph;
+    if (h.st != 0 || h.thr < 0) return false;
+    const int n = pf.n, i = pf.i;
+    const long long thr = pp_thr(e, pf.slot);
+    if (n - 1 - i < thr || n - 1 - i < PFM) return false;
+    if (h.cp && n > h.cp_ctx) return false;  // [q35-ctx-1m] beyond the C workers' context: TP
+    const Slot& q = e->sl[pf.slot];
+    if (!pf.dev.empty() || pf.img_n || q.con || (q.conv && q.conv->steer >= 0) || e->W[0]->rope_shift(pf.slot)) return false;
+    if (e->W[0]->slot_prev_m(pf.slot) != 0) return false;  // pending rows of a step: the TP path commits them first
+    // the system-end checkpoint (pinned prefixes) a short way ahead: TP gets there first; (L4) without the D3 checkpoints
+    // (FLASH_CP_CKPT=0 / no room for the state copy) D3 cannot save it at all: TP up to it wherever it lies
+    const bool ck_lost = h.cp && !h.S[0]->cp_snap_on();
+    for (int c : pf.cks)
+        if (c == pf.hint && c > i && c < n - 1 && (c - i < thr || ck_lost)) return false;
+    *thr_out = thr;
+    return true;
+}
 // qe_prefill_more_slot's pipeline part: 0 (the pipeline has the prompt, not done), or -1 (the TP path runs this call)
 static int pp_step(FE* e, FE::Pf& pf) {
     PpHy& h = *e->pph;
@@ -3256,13 +3510,10 @@ static int pp_step(FE* e, FE::Pf& pf) {
         pp_finish(e, pf);
         return -1;
     }
-    if (h.st != 0 || h.thr < 0) return -1;
-    const int n = pf.n, i = pf.i;
-    if (n - 1 - i < h.thr || n - 1 - i < PFM) return -1;
-    if (h.cp && n > h.cp_ctx) return -1;  // [q35-ctx-1m] beyond the C workers' context: TP
+    long long thr = -1;
+    if (!pp_may_take(e, pf, &thr)) return -1;  // (pf2c2 review M1: every -1 check before the band take below)
+    const int n = pf.n;
     const Slot& q = e->sl[pf.slot];
-    if (!pf.dev.empty() || pf.img_n || q.con || (q.conv && q.conv->steer >= 0) || e->W[0]->rope_shift(pf.slot)) return -1;
-    if (e->W[0]->slot_prev_m(pf.slot) != 0) return -1;  // pending rows of a step: the TP path commits them first
     {  // [q4pp-lend] the stages' bands: every TP rank's rows in use (all regions, this prompt's included) below them, else TP
         for (int r = 0; r < e->ng; r++)
             if (!(h.cp ? h.S[r]->cp_take(e->W[r], n, (long long)q.base * e->period + n)
@@ -3279,8 +3530,7 @@ static int pp_step(FE* e, FE::Pf& pf) {
             e->refresh_np();
         }
     }
-    for (int c : pf.cks)  // the system-end checkpoint (pinned prefixes) a short way ahead: TP gets there first
-        if (c == pf.hint && c > i && c < n - 1 && c - i < h.thr) return -1;
+    h.thr_now = thr;
     pp_start(e, pf);
     return 0;
 }
@@ -3433,6 +3683,7 @@ static void ppb_finish(FE* e, FE::Pf& pf) {
         st->pend = false;
         st->prev_m = 0;
         st->kind = ck_kind(e, pf, pos);
+        if (arch_check_on()) { st->sum = arch_sum(*st); st->sealed = true; e->arch_verify(*st, "async checkpoint", -1); }
         e->add_ck(e->sl[pf.slot].conv, st);
         if (st->kind == 1) e->pin_prefix(pf.slot, pos, st);
     }
@@ -3614,6 +3865,29 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
                 fprintf(stderr, "[qflash] Qwen4 on 2 cards, context %lld > %lld (FLASH_CP_AUTO_CTX): plain TP2 (D3 would cost the KV pool "
                         "~4.5 GB per card; FLASH_PAR=pp_prefill forces D3)\n", ctx_c, cp_auto);
         }
+        // [q35-int6] INT6 experts (A-INT6, 12.4 GB per card on 2 cards): the C worker's hold (4.5 GB) + its band do not fit
+        // next to them (measured: 5.7 GB free after the TP load, 8.8 GB needed), so D3 would end off after the load with its
+        // hold's VRAM idle; plain TP2 from the start gives that VRAM to the KV pool. FLASH_PAR=pp_prefill forces D3
+        if (par == flash_pp::Par::AUTO && !kv_ram_mode() && ndev2 && g_cp_peer && model_dir) {
+            SafeTensors pst;
+            // ([q35-int6-rev L6] layer 0's experts file holds the tag: only its header; other layouts: every file as the
+            // main listing below)
+            const std::string e0 = std::string(model_dir) + "/experts-00.safetensors";
+            if (access(e0.c_str(), R_OK) == 0) pst.open(e0);
+            else if (DIR* d = opendir(model_dir)) {
+                for (dirent* de; (de = readdir(d));) {
+                    const std::string n = de->d_name;
+                    if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors" && n.rfind("mtp", 0) != 0) pst.open(std::string(model_dir) + "/" + n);
+                }
+                closedir(d);
+            }
+            if (ckpt_int6(pst)) {
+                par = flash_pp::Par::TP;
+                par_note = "Qwen4 2-card default with INT6 experts: plain TP2";
+                fprintf(stderr, "[qflash] Qwen4 on 2 cards with INT6 experts: plain TP2 (D3's context-parallel workers do not fit next "
+                        "to the INT6 experts; their VRAM goes to the KV pool; FLASH_PAR=pp_prefill forces D3)\n");
+            }
+        }
         if (par == flash_pp::Par::AUTO && !kv_ram_mode() && split(devices && *devices ? devices : "0,1,2", ',').size() == 2 && g_cp_peer) {
             par = flash_pp::Par::PP_PREFILL;
             par_note = "Qwen4 2-card default: D3 (FLASH_PAR=tp: plain TP2)";
@@ -3656,9 +3930,30 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
 #else
             const double min_gb = env_double("FLASH_PP_A_MIN_GB", 58.0);
 #endif
+            // [q4-i59] D3 (2 cards, Qwen4): the card-size check is the fast path of the D3 fit check after the load, in its
+            // terms: D3 needs the TP rank with every expert resident (~12 GB and up per card) + the C worker's hold + its band
+            // (4.5 + ~4.1 GB at 262K), so a card below 20 GB never passes that check either (no contradiction); the line
+            // says what D3 would need
+#ifdef QE_Q35
+            const bool d3 = ndev == 2 && pp_cp_on();
+#else
+            const bool d3 = false;
+#endif
             for (auto& x : split(devices && *devices ? devices : "0,1,2", ',')) {
                 cudaDeviceProp pr;
                 if (cudaGetDeviceProperties(&pr, std::stoi(x)) != cudaSuccess) { (void)cudaGetLastError(); continue; }
+                if (pr.totalGlobalMem / 1e9 < min_gb && d3) {
+                    // (review L7a: the context as qe_create resolves it, max_t <= 0 = the native one)
+                    const long long cc = cp_ctx_of(std::min<long long>(max_t > 0 ? max_t : NATIVE_CTX, MODEL_CTX));
+                    fprintf(stderr, "[qflash] D3 off: GPU%s has %.1f GB, below the %.0f GB per card D3 needs (FLASH_PP_A_MIN_GB): next to "
+                            "the TP rank with every expert resident, each card's context-parallel worker needs %.2f GB + a %.2f GB band "
+                            "(in the KV pool when the pool can lend it, else its own). "
+                            "Plain TP2 (FLASH_PP_A_FORCE=1 skips this check; the fit check after the load still applies)\n",
+                            x.c_str(), pr.totalGlobalMem / 1e9, min_gb, cp_hold_bytes() / 1e9, cp_band_bytes(cc, ndev) / 1e9);
+                    par = flash_pp::Par::TP;
+                    par_note = "D3 off: cards below FLASH_PP_A_MIN_GB";
+                    break;
+                }
                 if (pr.totalGlobalMem / 1e9 < min_gb) {
                     if (ndev > 3) {
                         refuse4("FLASH_PAR=pp_prefill needs more memory per card (FLASH_PP_A_MIN_GB)");
@@ -3800,6 +4095,11 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         delete e;
         return nullptr;
     }
+    ckpt_format_init(e->st);  // [q35-int6] the group size (INT6 checkpoint) before anything is sized
+    flash_pp::ckpt_nf4() = flash_pp::ckpt_nf4_of(e->st) || (ckpt_int6(e->st) && e->st.has("model.language_model.layers.0.mlp.shared_expert.gate_proj.weight"));  // [q35-nf4 L3] plan bytes (NF4 / kf tag on any layer, INT6)
+#ifdef QE_Q35
+    flash_pp::ckpt_grp_bytes() = (double)g_grp_bytes;  // [q35-int6-rev L5] one source (flash.h GRP_BYTES4 / GRP_BYTES6)
+#endif
     e->mst.open(model + "/mtp.safetensors");
     e->mst.open(model + "/mtp-int4.safetensors");
     open_mtp_ft(e->mst, model);
@@ -3862,7 +4162,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         }
         CUDA_CHECK(cudaSetDevice(cur));  // (the current device as before)
         in.cards = (int)ud.size();
-        in.experts = hb::qfn_expert_host_est(in.cards, fr);
+        in.experts = hb::qfn_expert_host_est(in.cards, fr, (double)GRP_BYTES);  // [q35-int6-rev L1] the checkpoint's group size
         uintptr_t lo = ~(uintptr_t)0, hi = 0;
         const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
         for (int i = 0; i < 128; i++) {
@@ -4267,7 +4567,25 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     // too small for the requested one gets the largest that fits instead of a load abort; below the smallest: a clear
     // refusal (flash_pp::tp_fixed_need). FLASH_CTX_FIT=0: off (the request as given)
     // (mode A too: its TP ranks hold the same fixed part; mode B's stages are planned by pp_plan.h)
-    if (par != flash_pp::Par::PP && !kv_ram_mode() && env_int("FLASH_CTX_FIT", 1)) {
+    bool ctx_fit = env_int("FLASH_CTX_FIT", 1) != 0;
+#ifdef QE_Q35
+    // [q4-i59] FLASH_CTX_FIT=0 keeps the request only when its part without experts fits (tp_fixed_real, Qwen4-calibrated):
+    // else that load would end in an out-of-memory exit, so the fit runs anyway (less VRAM degrades, never crashes).
+    // (QFN: its fit tp_fixed_need is that estimate already, so FLASH_CTX_FIT=0 stays a plain off-switch there)
+    if (!ctx_fit && par != flash_pp::Par::PP && !kv_ram_mode()) {
+        const int n = std::max(1, e->ng), S = std::clamp(env_int("FLASH_MAX_SEQS", 16), 1, kMaxSlots);
+        const double real = flash_pp::tp_fixed_real(n, S, e->ctx);
+        int dm = e->devs[0];
+        const double fr = wait_free_vram(e->devs, real, &dm);
+        if (real > fr) {
+            fprintf(stderr, "[qflash] FLASH_CTX_FIT=0 ignored: the whole %d-token context needs about %.1f GB per card even with every "
+                    "expert group in host RAM (KV, slot state, dense weights), GPU%d has %.1f GB free: the context is fitted instead "
+                    "(next line)\n", e->ctx, real / 1e9, dm, fr / 1e9);
+            ctx_fit = true;
+        }
+    }
+#endif
+    if (par != flash_pp::Par::PP && !kv_ram_mode() && ctx_fit) {
         const int n = std::max(1, e->ng), S = std::clamp(env_int("FLASH_MAX_SEQS", 16), 1, kMaxSlots);
         auto need = [&](long long c) { return flash_pp::tp_fixed_need(n, S, c); };
         int dmin = e->devs[0];
@@ -4290,10 +4608,37 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             return nullptr;
         }
         if (c < e->ctx) {
-            fprintf(stderr, "[qflash] context %lld -> %lld tokens to fit the cards' memory (GPU%d %.1f GB free; about %.1f GB per card "
-                    "needed at %lld with %d slots, %.1f GB at %lld); --max-ctx sets it, FLASH_MAX_SEQS fewer slots leave room for "
-                    "more, FLASH_CTX_FIT=0 keeps the request\n", (long long)e->ctx, c, dmin, fmin / 1e9, need(e->ctx) / 1e9,
-                    (long long)e->ctx, S, need(c) / 1e9, c);
+            // [q4-i59] issue #59: the levers in the order to try them: fewer slots first (same speed, more context), then
+            // FLASH_CTX_FIT=0 (the whole request; the expert groups that no longer fit are read from host RAM: slower decode).
+            // [q4-i59 M1] the second lever from what that load really needs (tp_fixed_real: the fit's tp_fixed_need is
+            // QFN's and already counts every expert as host-backed): the expert bytes that would be read from host RAM, or,
+            // when even the part without experts does not fit, no such advice (that load would fail)
+            std::string lev;
+            char t[400];
+            if (S > 1) {
+                auto need1 = [&](long long x) { return flash_pp::tp_fixed_need(n, 1, x); };
+                long long c1 = e->ctx;
+                while (c1 > cmin && need1(c1) > fmin) c1 = std::max<long long>(cmin, (c1 - std::max<long long>(c1 / 8, 8192)) / 8192 * 8192);
+                if (c1 >= e->ctx) snprintf(t, sizeof t, "1) FLASH_MAX_SEQS=1 (one conversation at a time) fits the whole %lld; ", (long long)e->ctx);
+                else snprintf(t, sizeof t, "1) fewer slots: FLASH_MAX_SEQS=1 (one conversation at a time) fits %lld; ", c1);
+                lev = t;
+            }
+            const double real = flash_pp::tp_fixed_real(n, S, e->ctx), ex = flash_pp::tp_routed_expert_bytes(n);
+            if (real < fmin) {
+                const double host = std::clamp(ex - (fmin - real), 0.0, ex);
+                snprintf(t, sizeof t, "%sFLASH_CTX_FIT=0 serves the whole %lld with about %.1f of the %.1f GB of expert groups per card "
+                         "read from host RAM instead (estimate; slower decode, more host RAM)", S > 1 ? "2) " : "", (long long)e->ctx,
+                         host / 1e9, ex / 1e9);
+            } else {
+                snprintf(t, sizeof t, "%sFLASH_CTX_FIT=0 does not help here: the whole %lld needs about %.1f GB per card even with every "
+                         "expert group in host RAM (KV, slot state, dense weights), more than the %.1f GB free: that load would run out "
+                         "of memory", S > 1 ? "(" : "", (long long)e->ctx, real / 1e9, fmin / 1e9);
+                if (S > 1) strncat(t, ")", sizeof t - strlen(t) - 1);
+            }
+            lev += t;
+            fprintf(stderr, "[qflash] context %lld -> %lld tokens to fit the cards' memory (GPU%d %.1f GB free; the fit plans about %.1f GB "
+                    "per card at %lld with %d slots, %.1f GB at %lld). For more context: %s; --max-ctx sets a context directly\n",
+                    (long long)e->ctx, c, dmin, fmin / 1e9, need(e->ctx) / 1e9, (long long)e->ctx, S, need(c) / 1e9, c, lev.c_str());
             e->ctx = (int)c;
         }
     }
@@ -4315,8 +4660,8 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     if (cp_mode) {  // the C workers: their band (K / V, batch rows, ring) in the TP KV arrays, their own part held
         for (int r = 0; r < e->ng; r++) {
             if (r == 0) e->cp_ctx = cp_ctx_of(e->ctx);
-            Worker::set_pp_lend(e->devs[r], Worker::stage_arena_bytes(0, LAYERS, true, true, (int)e->cp_ctx, e->ng, env_int("FLASH_CP_BAND_ROWS", 4096)));
-            const double want = env_double("FLASH_CP_HOLD_GB", 4.5) * 1e9;
+            Worker::set_pp_lend(e->devs[r], (size_t)cp_band_bytes(e->cp_ctx, e->ng));
+            const double want = cp_hold_bytes();
             void* h = nullptr;
             CUDA_CHECK(cudaSetDevice(e->devs[r]));
             if (cudaMalloc(&h, (size_t)want) != cudaSuccess) { (void)cudaGetLastError(); h = nullptr; }
@@ -4641,6 +4986,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
                 "pinned system prefixes %.1f GB\n", e->sl.size(), e->np, e->budget / 1e9, pin ? " (pinning in the background)" : " (pageable)",
                 e->ckpt_every, e->pin_budget / 1e9);
     }
+    bool d3_off = false;  // [q4-i59] D3 ended off after the TP load: its memory becomes expert-cache slots below
     if (par == flash_pp::Par::PP_PREFILL) {
         int nohold = -1;
         for (size_t r = 0; r < pp_holds.size(); r++) {
@@ -4658,13 +5004,14 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
                 CUDA_CHECK(cudaSetDevice(e->devs[r]));
                 if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { (void)cudaGetLastError(); continue; }
                 const bool band = e->W[r]->lend_line_frac() < 1.0;
-                const double need = env_double("FLASH_CP_HOLD_GB", 4.5) * 1e9 +
-                    (band ? 0.0 : (double)Worker::stage_arena_bytes(0, LAYERS, true, true, (int)e->cp_ctx, e->ng, env_int("FLASH_CP_BAND_ROWS", 4096)));
+                const double bb = cp_band_bytes(e->cp_ctx, e->ng), need = cp_hold_bytes() + (band ? 0.0 : bb);
                 if ((double)fr < need) {
                     nofit = e->devs[r];
-                    fprintf(stderr, "[qflash] CP hybrid: GPU%d has %.2f GB free after the TP rank's load, the context-parallel worker needs "
-                            "%.2f GB (%s): D3 off, every prompt prefills in plain TP2 (FLASH_CP_FIT=0 tries anyway)\n", nofit, fr / 1e9,
-                            need / 1e9, band ? "its band is in the KV pool" : "the KV pool is too small to lend its band");
+                    char why[160];
+                    if (band) snprintf(why, sizeof why, "%.2f GB; its band is in the KV pool", cp_hold_bytes() / 1e9);
+                    else snprintf(why, sizeof why, "%.2f GB + its %.2f GB band: the KV pool is too small to lend it", cp_hold_bytes() / 1e9, bb / 1e9);
+                    fprintf(stderr, "[qflash] D3 off: GPU%d has %.2f GB free after the TP rank's load, its context-parallel worker needs "
+                            "%.2f GB (%s). Plain TP2 (FLASH_CP_FIT=0 tries anyway)\n", nofit, fr / 1e9, need / 1e9, why);
                 } else {
                     fprintf(stderr, "[qflash] CP hybrid: GPU%d fit: %.2f GB free after the TP rank's load, %.2f GB needed (band %s)\n",
                             e->devs[r], fr / 1e9, need / 1e9, band ? "in the KV pool" : "own");
@@ -4673,9 +5020,16 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         }
         if (nohold >= 0 || nofit >= 0 || !pp_hybrid_init(e, model, pp_bounds_v, cold, prior, draft_ids)) {
             // the stage would not fit next to the TP rank (its load would abort): degrade to tp, never abort
-            if (nohold >= 0)
+            if (nohold >= 0 && cp_mode)
+                fprintf(stderr, "[qflash] D3 off: GPU%d could not keep the context-parallel worker's %.2f GB free while the TP rank "
+                        "loaded. Plain TP2\n", nohold, cp_hold_bytes() / 1e9);
+            else if (nohold >= 0)
                 fprintf(stderr, "[qflash] PP hybrid: no room for the prefill stage on GPU%d (its memory could not be kept free while "
                         "the TP rank loaded): the pipeline is off, every prompt prefills in tp\n", nohold);
+            // [q4-i59] issue #59: the TP ranks took their expert budget with the C-worker memory held; that memory (and
+            // whatever a failed C-worker load freed) is free now: it becomes expert-cache slots instead of idle VRAM, after
+            // the DFlash2 D3 tap buffers are freed too (below; review L7b). D3 only (review L5: QFN's mode-A fallback unchanged)
+            d3_off = cp_mode;
             const std::string k = "\"mode\": \"pp_prefill\"";
             if (const size_t at = e->par_json.find(k); at != std::string::npos)
                 e->par_json.replace(at, k.size(), "\"mode\": \"tp\", \"pp_prefill\": \"off: no room for the stages\"");
@@ -4684,6 +5038,8 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     // [q35-dfl-rev2 L4] the DFlash2 D3 tap buffers only while D3 captures into them (none: no C workers on this layout, D3
     // off, or no capture): else their VRAM goes back
     for (Worker* w : e->W) w->dfl_d3_unused();
+    if (d3_off)
+        for (Worker* w : e->W) w->ec_add_free("D3 off");
     // [q4-vram-cw] the pipeline / context-parallel workers on a TP rank's card are this process's memory there (vram_tick)
     if (e->pph)
         for (Worker* s : e->pph->S)
@@ -5097,6 +5453,14 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         ms_pin = FE::now_ms() - tq;
     }
     e->last_reused = L;
+    pf.src_kind = src;
+    pf.src_conv = s.c ? s.c->id : -1;
+    pf.src_st = s.live ? nullptr : s.st;
+    if (!strcmp(src, "archive")) {  // (the archived segments it read; target may be s.c itself: its own copy)
+        for (auto& g : s.c->segs) if (g->t0 < L) pf.src_segs.push_back(g);
+    } else if (s.pin) {
+        pf.src_segs.push_back(s.pin->kv);
+    }
     pf.reused = L;
     pf.copied = e->last_copied;
     pf.from_archive = e->last_from_archive;
@@ -5301,7 +5665,13 @@ int qe_prefill_more_slot(void* p, int slot, int budget) {
     static const bool pfb = !(env_int("FLASH_PFB", 1) == 0);
     // big batches (past pf_batch_base(), buffers borrowed from the expert cache) only when the chunk budget asks for
     // them: the server's 2048-token chunks keep the base batch
-    const int B = pfb ? (budget > e->W[0]->pf_batch_base() - PFM ? e->W[0]->pf_batch() : e->W[0]->pf_batch_base()) : 0;
+    const bool big = pfb && budget > e->W[0]->pf_batch_base() - PFM;
+    if (big && !pf.pack_tried) {  // [q4-d3-nan-rev M1] once per prompt: pack the regions down if that frees the KV tails
+        pf.pack_tried = true;
+        if (e->pack_for_big(pslot) && e->cs != pslot) e->bind(pslot);
+    }
+    // [q4-d3-nan-rev L4] bounded by the prompt's own end too (prefill_batch's CHECK counts the same position)
+    const int B = pfb ? (big ? pf_batch_all(e->W, (long long)e->sl[pslot].base * e->period + n) : e->W[0]->pf_batch_base()) : 0;
     int done_tok = 0;
     while (pf.i < n && done_tok < budget) {
         const int i = pf.i;
@@ -5464,12 +5834,13 @@ int qe_prefill_multi_caps(void* p, const int* slots, int nslots, int budget, int
     static const bool pfb = !(env_int("FLASH_PFB", 1) == 0);
     if (!on || !pfb || !e->batch_api || nslots < 2) return 0;
     if (e->pph)  // a prompt the pipeline has or would take: one by one (qe_prefill_more_slot picks)
-        for (int i = 0; i < nslots; i++)
-            if (FE::Pf* pf = e->pf_of(slots[i]))
-                if ((e->pph->st && e->pph->slot == pf->slot) || (e->pph->thr >= 0 && pf->n - 1 - pf->i >= e->pph->thr &&
-                                                                     (!e->pph->cp || pf->n <= e->pph->cp_ctx))) return 0;
+        for (int i = 0; i < nslots; i++)  // (pf2c2 review L3: "would take" by pp_step's own checks, the band take aside)
+            if (FE::Pf* pf = e->pf_of(slots[i])) {
+                long long thr;
+                if ((e->pph->st && e->pph->slot == pf->slot) || pp_may_take(e, *pf, &thr)) return 0;
+            }
     Worker& w0 = *e->W[0];
-    const int B = budget > w0.pf_batch_base() - PFM ? w0.pf_batch() : w0.pf_batch_base();
+    const int B = budget > w0.pf_batch_base() - PFM ? pf_batch_all(e->W) : w0.pf_batch_base();
     const int T = std::min(budget, B - PFM);  // nominal rows; a prompt that ends within B may take its tail too
     static const bool bound = qe_prefill_pass_bound(p) != 0;
     struct Pick { FE::Pf* pf; int idx, m; };
@@ -5638,8 +6009,26 @@ int qe_start_finish_slot(void* p, int slot) {
         e->each([&](Worker* w) { w->nf_check("prefill", n); }, "nf_check");
         nf = e->take_nf() != 0;
     }
+    {  // [q4-archive-nan] test only, off: FLASH_ARCHIVE_FAULT_TEST=n fails the n-th prompt resumed from the archive as if
+       // its forward were non-finite (the fault path and the source drop without a real NaN)
+        static const int inj = env_int("FLASH_ARCHIVE_FAULT_TEST", 0);
+        static int seen = 0;
+        if (inj > 0 && !strcmp(pf.src_kind, "archive") && ++seen == inj) {
+            fprintf(stderr, "[qflash] FLASH_ARCHIVE_FAULT_TEST: prompt %d of the archive-resumed ones fails as non-finite\n", inj);
+            nf = true;
+        }
+    }
     if (nf) {  // the prompt's forward is garbage: this request fails (qe_slot_fault), the slot is freed on release
+        fprintf(stderr, "[qflash] FAULT source: the prompt resumed at %d of %d tokens (%s, conversation %d, state %s pos %d kind %d%s, "
+                "%zu segments)\n", pf.reused, n, pf.src_kind, pf.src_conv, pf.src_st ? "at" : "none", pf.src_st ? pf.src_st->pos : -1,
+                pf.src_st ? pf.src_st->kind : -1, pf.src_st && pf.src_st->pend ? " pend" : "", pf.src_segs.size());
+        if (arch_check_on()) {
+            if (pf.src_st) e->arch_verify(*pf.src_st, "fault source state", -1);
+            for (auto& g : pf.src_segs) e->arch_verify(*g, "fault source segment", g->t0, g->t1);
+        }
         e->fault(pf.slot, "prefill", n);
+        e->sl[pf.slot].f_st = pf.src_st;
+        e->sl[pf.slot].f_segs = pf.src_segs;
         e->last_pf_slot = pf.slot;
         for (auto it = e->pfs.begin(); it != e->pfs.end(); ++it)
             if (&*it == pp) { e->pfs.erase(it); break; }
@@ -6554,6 +6943,11 @@ void qe_release(void* p, int slot) {
             e->run("qe_release");
         }
         if (q.conv) e->forget(q.conv);  // never a source again (the next turn recomputes it)
+        {
+            auto st = std::move(q.f_st);
+            auto segs = std::move(q.f_segs);
+            e->drop_source(st, segs);  // [q4-archive-nan] nor what it resumed from
+        }
         e->evict_slot(sid, true, "fault (NaN guard)");
         e->update_top();
         e->rebind();

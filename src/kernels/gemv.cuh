@@ -125,6 +125,13 @@ void gemm_reserve_multi(bool on);  // keep several reservations per (card, buffe
 // hook + one retry). Returns the bytes of the block (>= bytes)
 size_t qe_ws_alloc(void** p, size_t bytes, const char* what);
 void qe_ws_reserve(const char* what, size_t bytes);
+// [q4-i59 M2] while on (this thread): an out-of-memory qe_ws_reserve / gemm_reserve_ws throws std::bad_alloc instead of
+// the fatal check (a D3 C worker's load falls back to plain TP2)
+void qe_ws_oom_throw(bool on);
+// [q4-i59 L3] the side-by-side reservations of device dev (gemm_reserve_multi: a failed D3 C worker's) freed; each
+// (card, buffer) keeps its first block (the TP rank's; a growth past it allocates as usual). Returns the bytes freed.
+// Load time only
+size_t qe_ws_release_more(int dev);
 void gemm_set_sk_maxparts(int n);  // (bench) cap of the stream-K split count, 0 = default
 // Persisted GEMM tuning table (gemm.cu TuneStore): model = fingerprint of the weights; enables it
 // (QE_TUNE_FILE=path / off). defer on: this thread's new choices are saved once, when it is turned off.
