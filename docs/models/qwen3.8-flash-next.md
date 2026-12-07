@@ -101,7 +101,7 @@ Details: [docs/advanced.md](../advanced.md#kv-cache-in-host-ram-flash-next).
 
 ## Benchmarks
 
-**1.7.4** (December 7, 2026; 3 cards, P2P, defaults, the club-3090 concurrency probe: greedy, 256-token prompts and
+**1.7.4** (December 7, 2026; 3 cards, P2P, defaults, default checkpoint revision, the club-3090 concurrency probe: greedy, 256-token prompts and
 replies, thinking on): 8 conversations at once 882 tok/s total (1.7.3: 744). The forced close at the thinking budget
 now runs inside the batched step.
 
