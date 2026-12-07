@@ -103,8 +103,10 @@ def _kernel_lines(pid, since):
 
 
 def main(path, max_mb, keep, pid):
-    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(s, signal.SIG_IGN)
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):  # [win] no SIGHUP on Windows
+        s = getattr(signal, name, None)
+        if s is not None:
+            signal.signal(s, signal.SIG_IGN)
     cap = max(1, int(float(max_mb) * (1 << 20)))
     keep = max(0, int(keep))
     pid = int(pid)

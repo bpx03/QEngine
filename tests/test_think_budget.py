@@ -156,6 +156,14 @@ def effort_units():
     assert ce(Q, "max") == "xhigh" and ce(Q, "minimal") == "low" and ce(Q, "none") == "none" and ce(Q, "MAX") == "MAX"
     assert ce(G, "max") == "max" and ce(G, "minimal") == "low" and ce(G, "xhigh") == "xhigh"
     assert Q.client_effort({}) == {} and ce(Q, 3) == 3
+    # [q4-effort-rules] Qwen4 template (xhigh / high / low / off, unset = high, others raise)
+    Q4 = tb.QWEN4_RULES
+    assert Q4.level(None) == "high" and ce(Q4, "medium") == "high" and ce(Q4, "max") == "xhigh"
+    assert Q4.client_effort({"reasoning_effort": "off", "enable_thinking": True}) == {"enable_thinking": False}
+    assert Q4.client_effort({"reasoning_effort": " Off "}) == {"enable_thinking": False}  # (review q4-fix174 L2: any case)
+    q4t = {None: "H", "high": "H", "low": "L", "xhigh": "X"}  # what the template renders (others raise)
+    assert tb.probe_rules(lambda e: q4t[e]) is Q4
+    assert tb.budget_source({}, {}, BM.parse("high:30,xhigh:60"), Q4) == (30, "effort:high")
     # probe errors: logged once (template errors only when nothing fits, other errors always)
     logs = []
     assert tb.probe_rules(lambda e: (_ for _ in ()).throw(RuntimeError("boom")), logs.append) is tb.RAW_RULES

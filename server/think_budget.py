@@ -46,6 +46,12 @@ MIN_ANSWER = 16  # room below this after the full wrap-up: only the bare close `
 # due point, so no step (MTP / DFlash2 / lookup drafts) runs past it and the close lands at the exact count; above the
 # most tokens one step emits (27B lookup 13, Flash-Next lookup 17) and below near()'s margin (64: no step queued ahead)
 APPROACH = 32
+# [forced-batch] QE_FORCED_CLOSE_BATCH (default 1, all platforms): the forced close goes to the engine as a fixed token
+# sequence (qe_force) where it has the call: batched steps keep the slot in the batch (all-accepted drafts, CUDA graphs,
+# steps launched ahead) instead of a constrained single step per call; a single step of the slot is the same constrained
+# step as before. 0: the close is always planned here with masks and drafts (qe_constrain), as before. Not with a
+# tool_choice constraint or logprobs on the reply (those keep the constrained path)
+FORCE_ENGINE = env_int("QE_FORCED_CLOSE_BATCH", 1) != 0
 
 
 def _tail_cfg():
@@ -99,13 +105,20 @@ class EffortRules:
     client meant instead of the template's fallback. `other`: the level the server sends instead of any other string
     (for a template that renders every value literally, e.g. gpt-oss's "Reasoning: <effort>")."""
 
-    def __init__(self, name, levels, unset, fallback, alias=None, client=None, other=None):
+    def __init__(self, name, levels, unset, fallback, alias=None, client=None, other=None, off=(), refuses=False):
         self.name, self.levels, self.unset, self.fallback = name, tuple(levels), unset, fallback
         self.alias, self.client, self.other = dict(alias or {}), dict(client or {}), other
+        # off: template efforts that mean thinking off (sent as enable_thinking=false without an effort); refuses: the
+        # template raises on any other value (describe() says so instead of "as sent")
+        self.off, self.refuses = tuple(off), refuses
 
     def client_effort(self, kw):
         """Rewrites kw["reasoning_effort"] by the client aliases (before the prompt is rendered)."""
         e = kw.get("reasoning_effort")
+        if isinstance(e, str) and e.strip().lower() in self.off:  # [q4-effort-rules] (any case: review L2) Qwen4 'off' = thinking off (the template refuses
+            kw.pop("reasoning_effort", None)      # it with enable_thinking=true, the server default)
+            kw["enable_thinking"] = False
+            return kw
         if self.other is not None and isinstance(e, str):   # (review rel1 L16: "High" is high, not medium)
             e = kw["reasoning_effort"] = e.strip().lower()
         if isinstance(e, str) and e in self.client:
@@ -125,7 +138,8 @@ class EffortRules:
 
     def describe(self):
         al = "".join(f", {k} = {v}" for k, v in {**self.client, **self.alias}.items())
-        oth = self.other or self.fallback or "as sent"
+        al += "".join(f", {k} = thinking off" for k in self.off)
+        oth = self.other or self.fallback or ("refused by the template" if self.refuses else "as sent")
         return f"{self.name}: {' / '.join(self.levels)}{al}, unset = {self.unset}, others = {oth}"
 
 
@@ -141,7 +155,12 @@ GLM_RULES = EffortRules("glm-5.3", ("low", "high", "max"), "max", "max", client=
 # medium before rendering, so the prompt only ever carries the three levels the model was trained on
 HARMONY_RULES = EffortRules("harmony (gpt-oss)", ("low", "medium", "high"), "medium", None,
                             client={"max": "high", "xhigh": "high", "minimal": "low", "none": "low"}, other="medium")
-# a template whose rendering fits neither: the effort as sent; a request with no effort uses the xhigh entry (the
+# [q4-effort-rules] Qwen4-35B-A3B chat_template.jinja: efforts xhigh / high / low / off, unset = high, any other value
+# raises; the server maps the other APIs' names (medium -> high, max -> xhigh, minimal -> low; app.py's q35 render does
+# the same) and off to enable_thinking=false before rendering
+QWEN4_RULES = EffortRules("qwen4", ("low", "high", "xhigh"), "high", None,
+                          client={"medium": "high", "max": "xhigh", "minimal": "low"}, off=("off",), refuses=True)
+# a template whose rendering fits none: the effort as sent; a request with no effort uses the xhigh entry (the
 # Qwen3.8 default), so a map with an xhigh entry still bounds clients that send none
 RAW_RULES = EffortRules("not recognised (efforts as sent)", EFFORT_NAMES, "xhigh", None)
 PROBE_EFFORTS = (None, "low", "medium", "high", "xhigh", "max", "minimal", "none", "__qe_probe__")
@@ -169,7 +188,7 @@ def probe_rules(render, log=None):
 
 
 def _fit(out):
-    for rules in (QWEN_RULES, GLM_RULES, HARMONY_RULES):
+    for rules in (QWEN_RULES, GLM_RULES, HARMONY_RULES, QWEN4_RULES):
         seen, ok = {}, True
         for e, text in out.items():
             if rules is HARMONY_RULES and e is not None and e not in rules.levels:
@@ -271,7 +290,7 @@ def budget_banner(bm, rules):
            f"wins)"]
     if rules is RAW_RULES:
         out.append("[server] warning: thinking budget map: the chat template's reasoning efforts were not recognised "
-                   "(neither Qwen3.8 nor GLM-5.3 rendering); efforts are matched as sent and a request with no effort "
+                   "(no Qwen3.8, Qwen4, GLM-5.3 or gpt-oss rendering); efforts are matched as sent and a request with no effort "
                    "uses the xhigh entry")
     dead = bm.unreachable(rules)
     if dead:
@@ -376,6 +395,7 @@ class ThinkControl:
         self.n_forced = 0       # forced tokens emitted
         self.capped = False     # the engine limit is held at the due point (APPROACH); restored for the close / after
         self.failed = None      # the engine emitted something else than a forced token (should not happen)
+        self.eng = False        # [forced-batch] the close in flight was handed to the engine (qe_force)
         # ignore_eos (benchmarks: exactly max_tokens of raw continuation): no answer tail and no hold near it (review
         # server F3); an explicit thinking budget still applies
         self.tail = 0 if getattr(job, "p", {}).get("ignore_eos") else answer_tail(job.max_new)
@@ -421,6 +441,11 @@ class ThinkControl:
                     break
             if self.failed or self.fi >= len(self.fz):
                 self.fz = None
+                if self.eng:  # the engine ends the sequence by itself; a failed one is dropped there
+                    self.eng = False
+                    if self.failed:
+                        e.force(j.slot, [])
+                    return
                 if getattr(j, "grammar", None) is not None:
                     # a tool_choice constraint (server/tool_choice.py) under the close: it stays, and its masks /
                     # drafts for the next step are the ones Job.feed planned just before this call; DSV4: its
@@ -430,11 +455,14 @@ class ThinkControl:
                     return
                 if j.lp is None:
                     e.constrain(j.slot, False)
-                else:  # logprobs: stays constrained for its logits, every token allowed again
+                elif not (getattr(j, "lpb", False) and j.lpb_switch()):
+                    # logprobs: stays constrained for its logits, every token allowed again ([q4-logprobs-batch]: a reply
+                    # the engine took in the batched launch goes back there)
                     e.mask_buffer(j.slot).fill(0xFFFFFFFF)
                     e.constrain(j.slot, True)
                 return
-            self._plan()
+            if not self.eng:  # (the engine has the rest of the sequence)
+                self._plan()
             return
         room = j.max_new - j.n
         if not self.open or not self.can_force or self.failed:
@@ -459,6 +487,10 @@ class ThinkControl:
         if room < len(seq) + 1:  # not even the bare close and one answer token fit: max_tokens ends the reply
             return
         self.forced, self.fz, self.fi = why, list(seq), 0
+        if (FORCE_ENGINE and getattr(j, "grammar", None) is None and j.lp is None and hasattr(e, "force")
+                and e.has("qe_force") and e.force(j.slot, self.fz)):
+            self.eng = True
+            return
         # masks / drafts first (QFN uploads row 0 inside qe_constrain), then constrain (it clears spec_io and undoes
         # a step of this slot queued ahead), then the drafts again
         self._fill()

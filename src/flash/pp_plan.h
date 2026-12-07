@@ -641,12 +641,14 @@ inline bool restart_armed(int n, bool forced, bool kv_ram, Par picked) {
     return !forced && n == 4 && !kv_ram && picked == Par::TP;
 }
 // The same command in pp: the environment without FLASH_PAR, then FLASH_PAR=pp and the note for the log.
-inline std::vector<std::string> restart_env(const std::vector<std::string>& env) {
+// the environment of a restart in another parallel mode: FLASH_PAR=<par>, FLASH_PAR_FALLBACK=<tag> (the server reattaches
+// its log when set; qe_create names the reason: 1 = tp could not start, restarted in pp; d3off = [q4-d3off-kvgrow])
+inline std::vector<std::string> restart_env(const std::vector<std::string>& env, const char* par = "pp", const char* tag = "1") {
     std::vector<std::string> out;
     for (const std::string& v : env)
         if (v.rfind("FLASH_PAR=", 0) != 0 && v.rfind("FLASH_PAR_FALLBACK=", 0) != 0) out.push_back(v);
-    out.push_back("FLASH_PAR=pp");
-    out.push_back("FLASH_PAR_FALLBACK=1");
+    out.push_back(std::string("FLASH_PAR=") + par);
+    out.push_back(std::string("FLASH_PAR_FALLBACK=") + tag);
     return out;
 }
 // /proc/self/cmdline: NUL-terminated arguments

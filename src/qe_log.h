@@ -1,4 +1,13 @@
 #pragma once
+#ifdef _WIN32
+// [win] Windows: no fopencookie and no assignable stdout / stderr in the UCRT: the plain streams (as QE_LOG_ASYNC=0)
+#include <cstdio>
+namespace qe_log {
+inline void drain() { fflush(stdout); fflush(stderr); }
+inline void resume() {}
+inline void install() {}
+}  // namespace qe_log
+#else
 // Non-blocking stdout / stderr for the engine threads (issue #32). The server's fd 1 / fd 2 are a pipe to
 // server/logtee.py (or llama-swap / journald); a slow reader (a tee swapped out under host-memory pressure, a
 // rate-limited journal) fills the 64 KB pipe, and the next fprintf blocks the thread that prints. Inside a step that
@@ -243,3 +252,4 @@ inline void install() {
 }
 
 }  // namespace qe_log
+#endif  // _WIN32

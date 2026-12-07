@@ -21,6 +21,14 @@ run ahead, with its drafts), its text the same as through the mask. A `none` rep
 without the ban, is constrained by the mask for the whole reply (a constrained slot is never queued ahead and uses no
 lookup drafts, so it decodes on that slower path); `required` / named ones only until the call header.
 
+[q4-tc-batch] `required` / named replies that open inside <think> on an engine with the ban, qe_cut_after and qe_force
+(the Qwen4 / Flash-Next flash engine): the think state's mask is static too, so the thinking runs under the ban of
+`blocked_think` on the normal path (batched, run ahead, with drafts); the engine cuts the step at the model's own
+`</think>` (the rows past it are undone), the job then lifts the ban and hands the trie's unique path (the whole header
+for one tool or a named one) to qe_force, so the header is written inside the batched step; a header that still branches
+(several tools sharing a start) continues on the constrained path for the name (app.Job.tcb_after). Greedy thinking is
+then the unconstrained path's text (the same as under `auto`), not the constrained path's, whose kernels differ.
+
 `none` masks the `<tool_call>` token only. A call the model spells in ordinary tokens (`<function=...` as plain text) is
 text: the parsers react to the real token only, so it reaches the client as content, never as a call (as vLLM, which
 parses no tools under none). Model output that does not parse as a call is returned as content too (app.

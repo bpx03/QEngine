@@ -43,6 +43,19 @@ def render(t, body, default_effort, think=True):
     return t.render([dict(m) for m in MSGS], None, **template_kwargs(body, think, default_effort))
 
 
+def test_template_kwargs_off():
+    # (review q4-fix174 L1) a template's own thinking-off effort (Qwen4 off) is handled as none: the server default off
+    # only sets the default, a request that turns thinking on itself thinks; a request's off wins over its own switch
+    from think_budget import QWEN4_RULES as Q4
+    tk = lambda b, d: Q4.client_effort(template_kwargs(b, True, d, off=Q4.off))  # noqa: E731
+    assert tk({}, "off") == {"enable_thinking": False}
+    assert tk({"chat_template_kwargs": {"enable_thinking": True}}, "off") == {"enable_thinking": True}
+    assert tk({"thinking": {"type": "enabled"}}, "off") == {"enable_thinking": True}
+    assert tk({"reasoning_effort": "low"}, "off") == {"enable_thinking": True, "reasoning_effort": "low"}
+    assert tk({"reasoning_effort": "OFF", "enable_thinking": True}, None) == {"enable_thinking": False}
+    assert app.effort_warning("off", Q4) is None and "refuses" in app.effort_warning("bogus", Q4)
+
+
 def test_template_kwargs():
     assert "reasoning_effort" not in template_kwargs({}, True)
     assert template_kwargs({}, True, "low")["reasoning_effort"] == "low"
@@ -219,7 +232,9 @@ def test_args():
     assert parse([], "low")[0] == "low"
     assert parse(["--reasoning-effort", "Medium"], "low")[0] == "medium"  # the flag wins, lower-cased
     eff, log = parse(["--reasoning-effort", "bogus"])
-    assert eff == "bogus" and "renders it as medium" in log
+    # (the warning comes from the probed template rules at start-up: effort_warning; review q4-fix174 L1)
+    from think_budget import QWEN_RULES
+    assert eff == "bogus" and "warning" not in log and "renders it as medium" in app.effort_warning(eff, QWEN_RULES)
     for alias in ("minimal", "max"):  # rewritten by the server (minimal = low, max = xhigh): no warning
         eff, log = parse(["--reasoning-effort", alias])
         assert eff == alias and "warning" not in log, log
@@ -231,6 +246,7 @@ def test_args():
 
 def main():
     test_template_kwargs()
+    test_template_kwargs_off()
     test_render(SAFE, True)
     n = 1
     for d in (FLASH, B27):

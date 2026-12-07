@@ -28,6 +28,7 @@ enum QeWdSite : unsigned {
     kWdPkp,             // attn_pkp_kernel work-queue dependency (same GPU)
     kWdQsaX,            // Flash-Next QSA exchanges (q / partials / indexer keys) and the n-gram stage handoff
     kWdRowAg,           // Flash-Next prefill row all-gather (HC-SP) flags / acks
+    kWdCpX,             // D3 C worker: the peer C worker's per-layer push flag (k_cp_wait)
     kWdSites
 };
 
@@ -61,6 +62,7 @@ constexpr unsigned kWdDefaultTicks = (unsigned)(20000000000ull >> 20);  // 20 s 
 // host (watchdog.cu)
 void qe_wd_register(void (*set)(const QeWdDev&));  // each TU with device waits registers its symbol
 void qe_wd_init(int rank, int device);              // current device: install the record, budget, rank
+void qe_wd_cp_alias(int device);                    // [wd-cp-id] a D3 C worker on this card: report its waits as rank 2 + the card's rank
 int qe_wd_budget_ms();                              // 0 = off
 bool qe_fault_skip(int rank, const char* kind);      // fault injection (QE_FAULT_SKIP_AR_RANK), off by default
 [[noreturn]] void qe_wd_host_timeout(const char* what);  // a host-side wait ran past the budget
@@ -78,6 +80,8 @@ void qe_wd_crumb(int id, int device, const char* what, long long a, long long b)
 void qe_wd_stream(int id, int device, void* stream);  // (cudaStream_t)
 void qe_wd_unstream(int id, void* stream);            // [q4-i59] forget a stream registered by qe_wd_stream
 void qe_wd_crumbs_print();
+void qe_wd_streams_dump();  // [cp-stall] breadcrumbs + cudaStreamQuery of every registered stream, while running
+constexpr int kWdCrumbCp = 8;  // breadcrumb slots 8 + card index: D3 C workers (the TP ranks / stages use 0..7)
 
 #ifdef __CUDACC__
 namespace {
@@ -94,7 +98,9 @@ __device__ __noinline__ void qe_wd_trip(bool aborted, unsigned site, int peer, u
                                         unsigned waited) {
     QeWdHost* h = qe_wd_dev.wd;
     if (!h) return;
-    volatile QeWdRec* r = &h->rec[qe_wd_dev.rank & 7];
+    // [wd-cp-id] a D3 C worker's wait (k_cp_wait) is recorded as rank 2 + the card's TP rank, not over the TP rank's record
+    const unsigned rk = site == kWdCpX ? 2u + ((unsigned)qe_wd_dev.rank & 1u) : (unsigned)qe_wd_dev.rank & 7u;
+    volatile QeWdRec* r = &h->rec[rk];
     if (atomicCAS(&qe_wd_dev.claim, 0u, 1u) != 0u) {
         // another thread of this GPU writes the record: trapping now would kill its kernel first
         for (int i = 0; i < 100000 && r->kind == 0u; i++) __nanosleep(100);
@@ -109,7 +115,7 @@ __device__ __noinline__ void qe_wd_trip(bool aborted, unsigned site, int peer, u
     r->thread = threadIdx.x;
     __threadfence_system();
     r->kind = aborted ? 2u : 1u;
-    if (!aborted) h->abort = 1u + (unsigned)qe_wd_dev.rank;
+    if (!aborted) h->abort = 1u + rk;
     __threadfence_system();
     // the trap discards stores still in flight: read back until they reached host memory (a read
     // over PCIe does not pass earlier posted writes)

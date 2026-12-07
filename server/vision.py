@@ -124,6 +124,10 @@ class VisionEncoder:
             self.encode(*self.preprocess(Image.new("RGB", (side, side))))
             if self.dev.type == "cuda":
                 torch.cuda.synchronize(self.dev)
+        else:  # [i71-vision-lend] one small encode before the engine plans: what torch keeps after its first encode (cuBLAS
+            # handles, lazily loaded kernels, ~60 MB) is then part of the plan instead of taking that much of the experts
+            # back from every later lend (host-backed for good, slower decode), and the first image is not slower
+            self.encode(*self.preprocess(Image.new("RGB", (1344, 768))))
 
     # ------------------------------------------------------------------ on-demand device memory ([q35-vision])
     def need_bytes(self, n):

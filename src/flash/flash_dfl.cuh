@@ -691,6 +691,7 @@ struct Worker::Dfl {
     bf16* tring;  // [TR][5][DH] decode tap rows by position
     int* lpos;    // catch-up start (device)
     bf16* d3tap = nullptr;  // [q35-dfl-ctx] [tapcap][5][DH]: the D3 prompt's last rows, written by the context-parallel workers
+    bf16* d3host = nullptr;  // [cp-host] D3 without peer access: the tap rows of both C workers, pinned mapped host memory
     bool d3cap = false;     // [q35-dfl-rev H1] both context-parallel workers capture into the D3 tap buffers (every TP rank the same)
     int* tmap = nullptr;    // [q35-dfl-ctx] [MAPN] multi-prompt batch row -> tap row
     // [q35-dfl-ctx] per slot: its ring (K / V of the NL layers + tags) in pinned host memory. [q35-dfl-rev L2 / L3] with
@@ -1507,6 +1508,8 @@ void Worker::dfl_ext_end(int t0, int t1, bool d3) {
     dfl_bind(cur_slot_, cap && rows >= dfq::WIN ? 0 : t0);  // (the capture covers the window: the old rows need not come back; [q35-dfl-rev2 L2] WIN, rows <= tapcap)
     if (cap) {
         CUDA_CHECK(cudaMemcpyAsync(d.cpos, &p0, 4, cudaMemcpyHostToDevice, st_));
+        if (d.d3host)  // [cp-host] both C workers' rows, from host memory
+            CUDA_CHECK(cudaMemcpyAsync(d.d3tap, d.d3host, (size_t)d.tapcap * dfq::NT * dfq::DH * 2, cudaMemcpyHostToDevice, st_));
         dfl_ctx_src(rows, d.cpos, d.d3tap + (size_t)(p0 - lo) * dfq::NT * dfq::DH);
     }
     d.ctx_pos = t1;
@@ -1551,7 +1554,15 @@ void Worker::dfl_agree(Worker* const* W, int ng) {
 }
 void Worker::dfl_cp_setup(Worker* const* W, Worker* const* C) {
     const bool bufs = W[0]->dfl_d3buf() && W[1]->dfl_d3buf();
-    if (bufs) for (int r = 0; r < 2; r++) C[r]->cp_tap_set(W[r]->dfl_d3buf(), W[1 - r]->dfl_d3buf(), W[0]->dfl_tapcap());
+    // [cp-host] without peer access the C workers cannot store into the other card's drafter: both write their rows into
+    // one pinned mapped host buffer (beside their own card's), and each TP rank copies it in at the hand-over (dfl_ext_end)
+    if (bufs && (C[0]->cph_ || C[1]->cph_)) {
+        const size_t hb = (size_t)W[0]->dfl_tapcap() * dfq::NT * dfq::DH * 2;
+        bf16* h = nullptr;
+        if (cudaHostAlloc((void**)&h, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) { (void)cudaGetLastError(); h = nullptr; }
+        for (int r = 0; r < 2; r++) C[r]->cp_tap_set(h ? W[r]->dfl_d3buf() : nullptr, h, h ? W[0]->dfl_tapcap() : 0);
+        for (int r = 0; r < 2; r++) if (W[r]->dfl_) W[r]->dfl_->d3host = h;
+    } else if (bufs) for (int r = 0; r < 2; r++) C[r]->cp_tap_set(W[r]->dfl_d3buf(), W[1 - r]->dfl_d3buf(), W[0]->dfl_tapcap());
     const bool on = bufs && C[0]->cp_tap_on() && C[1]->cp_tap_on();
     if (bufs && !on) for (int r = 0; r < 2; r++) C[r]->cp_tap_set(nullptr, nullptr, 0);
     for (int r = 0; r < 2; r++) W[r]->dfl_d3_cap(on);

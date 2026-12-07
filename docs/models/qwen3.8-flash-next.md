@@ -101,6 +101,10 @@ Details: [docs/advanced.md](../advanced.md#kv-cache-in-host-ram-flash-next).
 
 ## Benchmarks
 
+**1.7.4** (December 7, 2026; 3 cards, P2P, defaults, the club-3090 concurrency probe: greedy, 256-token prompts and
+replies, thinking on): 8 conversations at once 882 tok/s total (1.7.3: 744). The forced close at the thinking budget
+now runs inside the batched step.
+
 **1.7.0** (its Flash-Next batched-decode changes, measured on November 29, 2026 with an earlier build of the same Flash-Next code; 3 cards, P2P, defaults, engine benchmark: greedy, MTP k=3, short prompts): decode of 1 / 4 /
 8 sequences at once 9.25 / 16.25 / 22.75 ms per step (401 / 761 / 1,104 tok/s total).
 

@@ -252,6 +252,11 @@ inline std::atomic<int>& g_stage() {
     return s;
 }
 inline bool holding() { return g_stage().load(std::memory_order_relaxed) >= HOLD; }
+// [q4-pinpause] the archive pinners' back-off: a slow slab registration means host memory pressure only when the host is
+// short: the pressure stage holds growth, or MemAvailable is within twice the margin (issue #32 field data: 6-16 s per GB
+// with MemAvailable < ~16 GB at the 8 GB margin). On a host with room a slow one is start-up / driver contention (0.28-0.34 s
+// for 128 MB with > 180 GB available finding 4): pausing then only made the archive pageable
+inline bool slow_pin_is_pressure() { return holding() || qe_hostmem::headroom(true) < qe_hostmem::margin(); }
 
 // ---- the monitor: one background thread per process, sampling the sources
 class Monitor {

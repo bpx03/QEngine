@@ -27,7 +27,10 @@ Routing (one decision per request, the event loop's thread, no locks):
 import asyncio
 import collections
 import ctypes
-import fcntl
+import sys
+IS_WIN = sys.platform == "win32"  # [win] workers on localhost TCP ports, no memfd / fcntl / prctl
+if not IS_WIN:
+    import fcntl
 import hashlib
 import json
 import os
@@ -128,6 +131,8 @@ def _exiting(pid):
 def ngram_memfd(model):
     """(fd, path, size) of a memfd for a byte copy of the model's INT8 n-gram file, its pages reserved now
     (posix_fallocate); None when there is no such file or no room (then each worker pins its own copy, as before)."""
+    if IS_WIN:  # [win] no memfd: each worker pins its own copy (2 x 20.8 GB is fine on a large host)
+        return None
     path = os.path.join(model, "ngram_int8.safetensors")
     try:
         size = os.stat(path).st_size
@@ -208,12 +213,21 @@ class Router:
         if len(set(self.cards)) < n:
             sys.exit(f"--replicas {n}: two replicas would share a card ({', '.join(self.cards)})")
         # (review L16: a private directory; an existing one must be ours and not open to others)
-        self.rundir = os.path.join(env_str("XDG_RUNTIME_DIR") or "/tmp", f"qengine-replicas-{os.getpid()}")
-        os.makedirs(self.rundir, mode=0o700, exist_ok=True)
-        st = os.lstat(self.rundir)
-        if st.st_uid != os.getuid() or (st.st_mode & 0o077) or not os.path.isdir(self.rundir) or os.path.islink(self.rundir):
-            sys.exit(f"--replicas: {self.rundir} exists and is not a private directory of this user")
-        self.socks = [os.path.join(self.rundir, f"r{i}.sock") for i in range(n)]
+        if IS_WIN:  # [win] each worker serves on a free localhost TCP port ("tcp:<port>" in --uds)
+            import socket
+            self.rundir = None
+            self.socks = []
+            for _ in range(n):
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as so:
+                    so.bind(("127.0.0.1", 0))
+                    self.socks.append(f"tcp:{so.getsockname()[1]}")
+        else:
+            self.rundir = os.path.join(env_str("XDG_RUNTIME_DIR") or "/tmp", f"qengine-replicas-{os.getpid()}")
+            os.makedirs(self.rundir, mode=0o700, exist_ok=True)
+            st = os.lstat(self.rundir)
+            if st.st_uid != os.getuid() or (st.st_mode & 0o077) or not os.path.isdir(self.rundir) or os.path.islink(self.rundir):
+                sys.exit(f"--replicas: {self.rundir} exists and is not a private directory of this user")
+            self.socks = [os.path.join(self.rundir, f"r{i}.sock") for i in range(n)]
         self.ngfd = None
         self.procs = [None] * n
         self.up = [False] * n
@@ -250,18 +264,19 @@ class Router:
         env.pop("FLASH_NGRAM_FD", None)
         if self.ngfd is not None:
             env["FLASH_NGRAM_FD"] = str(self.ngfd)
-        # review M14: each worker plans 1/N of the host (reserve and the shared table once) and 1/N of the archive /
-        # prefix budgets, defaults and user values alike (flash_capi.cpp QE_REPLICA_SHARE)
+        # review M14: each worker plans 1/N of the host (reserve and the shared table once) and 1/N of the default archive /
+        # prefix budgets; a user's FLASH_KV_ARCHIVE_GB / FLASH_PREFIX_GB is per replica (issue #72; flash_capi.cpp QE_REPLICA_SHARE)
         env["QE_REPLICA_SHARE"] = str(self.n)
         if env_str("QE_SCHED_TRACE"):
             env["QE_SCHED_TRACE"] = env_str("QE_SCHED_TRACE") + f".r{i}"
         try:
-            os.unlink(self.socks[i])
+            if not IS_WIN:
+                os.unlink(self.socks[i])
         except OSError:
             pass
         cmd = [sys.executable, os.path.join(ROOT, "server", "app.py")] + worker_argv(sys.argv[1:], i, self.socks[i], self.args, self.n)
-        p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=ROOT,
-                             pass_fds=(self.ngfd,) if self.ngfd is not None else ())
+        kw = {} if IS_WIN else {"pass_fds": (self.ngfd,) if self.ngfd is not None else ()}  # [win] (no pass_fds)
+        p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=ROOT, **kw)
         self.misses[i] = 0
         self.procs[i] = p
         threading.Thread(target=self._pipe, args=(i, p), daemon=True).start()
@@ -338,7 +353,10 @@ class Router:
             if p is not None and p.poll() is None and p.pid not in self.signaled:
                 self.signaled.add(p.pid)
                 try:
-                    p.send_signal(signal.SIGTERM)
+                    if IS_WIN:  # [win] no SIGTERM delivery: TerminateProcess (the worker holds no state worth saving)
+                        p.terminate()
+                    else:
+                        p.send_signal(signal.SIGTERM)
                 except OSError:
                     pass
 
@@ -358,13 +376,14 @@ class Router:
             if p.returncode:
                 rc = p.returncode
                 self.exit_code = self.exit_code or (128 - rc if rc < 0 else rc)
-        for s in self.socks:
+        for s in ([] if IS_WIN else self.socks):
             try:
                 os.unlink(s)
             except OSError:
                 pass
         try:
-            os.rmdir(self.rundir)
+            if self.rundir:
+                os.rmdir(self.rundir)
         except OSError:
             pass
 
@@ -374,8 +393,10 @@ class Router:
         its own hang monitor (its HTTP loop is stuck): out of the routing, SIGKILL, restarted (review M13)."""
         t0 = time.time()
         for i in range(self.n):
-            self.clients[i] = httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=self.socks[i]),
-                                                base_url="http://replica", timeout=httpx.Timeout(None, connect=30.0),
+            tcp = self.socks[i].startswith("tcp:")  # [win] localhost TCP
+            self.clients[i] = httpx.AsyncClient(transport=httpx.AsyncHTTPTransport() if tcp else httpx.AsyncHTTPTransport(uds=self.socks[i]),
+                                                base_url=f"http://127.0.0.1:{self.socks[i][4:]}" if tcp else "http://replica",
+                                                timeout=httpx.Timeout(None, connect=30.0),
                                                 limits=httpx.Limits(max_connections=None, max_keepalive_connections=64))
         probe_s, max_miss = env_float("QE_REPLICA_PROBE_S", 5.0), env_int("QE_REPLICA_PROBE_MISSES", 3)
         last = [0.0] * self.n
@@ -611,6 +632,19 @@ def build_router_app(rt: Router):
 
 def _pdeathsig():
     """In a worker: end with SIGTERM when the router dies (no orphaned engine holding a card)."""
+    if IS_WIN:  # [win] a thread waits on the router's process handle and ends this worker with it
+        par = env_str("QE_REPLICA_PARENT")
+        if not par:
+            return
+        k32 = ctypes.windll.kernel32
+        h = k32.OpenProcess(0x00100000, False, int(par))  # SYNCHRONIZE
+        if not h:
+            os._exit(1)
+        def wait():
+            k32.WaitForSingleObject(ctypes.c_void_p(h), 0xFFFFFFFF)
+            os._exit(1)
+        threading.Thread(target=wait, daemon=True).start()
+        return
     try:
         ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
     except Exception:

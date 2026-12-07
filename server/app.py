@@ -55,6 +55,17 @@ from model_profile import DroppedTurnLog, ParamNotes, Profile, drop_empty_turns,
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 
+if sys.platform == "win32":
+    # [win] timed waits (threading Condition.wait(timeout), the scheduler's --burst-wait, lock timeouts) run on the
+    # system timer, 15.6 ms by default: a 5 ms burst wait took ~20 ms of every first token. QE_WIN_TIMER_MS (default 1;
+    # 0 = the system default) asks for a finer timer for the server's lifetime.
+    _win_timer_ms = env_int("QE_WIN_TIMER_MS", 1)
+    if _win_timer_ms > 0:
+        try:
+            ctypes.WinDLL("winmm").timeBeginPeriod(_win_timer_ms)
+        except OSError:
+            pass
+
 
 def _hash7(h):
     """a git hash cut to 7 characters, a "-dirty" suffix kept"""
@@ -376,6 +387,27 @@ def logprob_entry(tok, logits, t, top):
         ids = np.argpartition(-x, top - 1)[:top]
         tops = [one(i) for i in ids[np.argsort(-x[ids], kind="stable")]]
     return dict(one(t), top_logprobs=tops)
+
+
+def logprob_entry_top(tok, top_rows, t, top):
+    """[q4-logprobs-batch] logprob_entry from a batched step's device reduction of the same raw logits: the merged top
+    candidates (ids, vals, descending) and lse = log sum exp over the whole vocabulary (logprob = value - lse, as the
+    log-softmax above). The emitted token is always among them (greedy and sampled rows pick from the top 64)."""
+    import numpy as np
+    ids, vals, lse = top_rows
+
+    def one(i, v):
+        b = token_bytes(tok, i)
+        return {"token": b.decode("utf-8", "replace"), "logprob": max(float(float(v) - lse), -9999.0), "bytes": list(b)}
+
+    hit = np.nonzero(ids == t)[0] if len(ids) else []
+    if len(hit):
+        e = one(int(t), vals[hit[0]])
+    else:  # (not expected: a token outside the 64 best of every card)
+        print(f"WARNING logprobs: token {t} not among the step's top candidates: logprob -9999", flush=True)
+        e = one(int(t), -np.inf)
+    e["top_logprobs"] = [one(int(ids[i]), vals[i]) for i in range(min(top, len(ids)))] if top > 0 else []
+    return e
 
 
 def logprob_params(body):
@@ -1273,7 +1305,9 @@ class Generator:
         self.args = args
         self.profile = prof = getattr(args, "profile", None) or Profile(args.model)
         self.tok, tok_json, tok_note = prof.tokenizer(getattr(args, "tokenizer", None))
-        print(f"model {prof.family} ({prof.model_type or 'no model_type'}), tokenizer {tok_note}", flush=True)
+        # (Qwen4-35B-A3B runs the Flash engine family's server behaviour: its own name first, the family after)
+        fam = f"qwen4-35b-a3b, engine family {prof.family}" if getattr(prof, "q35", False) else prof.family
+        print(f"model {fam} ({prof.model_type or 'no model_type'}), tokenizer {tok_note}", flush=True)
         # [shared-srv] a family with its own prompt format renders through its renderer (DSV4: dsv4_chat.encode)
         if prof.defaults.get("renderer") == "dsv4":
             from dsv4_engine import Dsv4Template
@@ -1319,6 +1353,14 @@ class Generator:
                                         if self.tok.token_to_id(t) is not None}
         self.sampling_defaults = {t: prof.sampling(t, args.temperature, args.top_p, args.top_k, args.min_p, args.presence_penalty)
                                   for t in (True, False)}
+        # per-mode defaults (opt-in): QE_SAMPLING_THINKING / QE_SAMPLING_NON_THINKING = "temperature=0.6,top_p=0.95,top_k=20"
+        # (one server serving both modes, e.g. thinking chosen per request / per model alias, with each mode's own values)
+        for t, var in ((True, "QE_SAMPLING_THINKING"), (False, "QE_SAMPLING_NON_THINKING")):
+            for item in (env_str(var) or "").split(","):
+                k, _, v = item.partition("=")
+                k = k.strip()
+                if k in ("temperature", "top_p", "top_k", "min_p", "presence_penalty") and v.strip():
+                    self.sampling_defaults[t][k] = int(v) if k == "top_k" else float(v)
         for t, name in ((True, "thinking"), (False, "non-thinking")):
             sd = self.sampling_defaults[t]
             print("sampling defaults, %s (when the request has none): temperature %.2f, top_p %.2f, top_k %d, min_p %.2f, "
@@ -1413,6 +1455,13 @@ class Generator:
         # [tool-choice-ban] tool_choice none through the engine's static token ban (no constrained path); QE_TOOL_BAN=0:
         # the mask path as before (off-switch)
         self.tool_ban = self.tool_tier is not None and self.engine.has("qe_ban_tokens") and env_int("QE_TOOL_BAN", 1) != 0
+        # [q4-tc-batch] tool_choice required / named replies that open inside <think>: the thinking under the static ban
+        # (the think state's blocked tokens) instead of a constrained slot, the engine cuts a step at the model's own
+        # </think> (qe_cut_after), then the call header goes to qe_force; the slot stays in the batched step with its
+        # drafts and launch-ahead. QE_TOOL_THINK_BAN=0: the constrained path for the whole forced part, as before
+        self.tool_think_ban = (self.tool_ban and type(self.tool_tier) is tool_choice.Tier and self.think_ids.ok
+                               and self.engine.has("qe_cut_after") and self.engine.has("qe_force")
+                               and len(self.tool_tier.blocked_think - {None}) <= 7 and env_int("QE_TOOL_THINK_BAN", 1) != 0)
         if self.tool_tier is None:
             print("tool_choice: not enforced through masks (the engine has no grammar C API"
                   f"{': ' + self.engine.refused['grammar'] if getattr(self.engine, 'refused', {}).get('grammar') else ''}"
@@ -1439,6 +1488,9 @@ class Generator:
             lambda e: self.tmpl.render([dict(m) for m in probe], None, enable_thinking=True, reasoning_effort=e),
             log=lambda m: print(m, flush=True))
         self.budget_map = BudgetMap.parse(getattr(args, "thinking_budget", 0))
+        w = effort_warning(getattr(args, "reasoning_effort", None), self.effort_rules)
+        if w:
+            print(w, flush=True)
         if self.can_force:
             for line in budget_banner(self.budget_map, self.effort_rules):
                 print(line, flush=True)
@@ -2048,6 +2100,13 @@ class Generator:
             d = self.think.setdefault("budget_from", {})
             d[src] = d.get(src, 0) + 1
 
+    def forced_close_time(self, dt):
+        """[forced-batch] step calls made while a reply's forced close of <think> was in flight: count and wall time
+        (/api/stats thinking.forced_close_calls / forced_close_ms)"""
+        with self.think_mu:
+            self.think["forced_close_calls"] = self.think.get("forced_close_calls", 0) + 1
+            self.think["forced_close_ms"] = round(self.think.get("forced_close_ms", 0) + dt * 1e3, 1)
+
     def think_add(self, key, n=1):
         with self.think_mu:
             self.think[key] = self.think.get(key, 0) + int(n)
@@ -2177,11 +2236,18 @@ class Generator:
         self.faults(active)  # (all of them: a settle in pp can file another slot's fault)
         if j.finished:
             return 0
-        for i, t in enumerate(toks):
-            j.lp_row = i
-            j.feed([t])
+        self.feed_lp(j, toks)
         self.no_progress(j, len(toks))
         return len(toks)
+
+    @staticmethod
+    def feed_lp(j, toks):
+        """A logprobs reply's step, one token at a time: token i reads row i of the step."""
+        for i, t in enumerate(toks):
+            j.lp_row = i
+            j.lp_more = i + 1 < len(toks)
+            j.feed([t])
+        j.lp_more = False
 
     def no_progress(self, j, n):
         """A sequence that gets no token for NOPROG_STEPS steps and NOPROG_S seconds while it is not paused fails
@@ -2559,8 +2625,11 @@ class Generator:
                     self.cancel_note(j, f"its prompt was prefilled ({max(0, pos)}/{len(j.ids)} rows done)")
             if not self.queue and not active and not prefills:
                 continue
-            # no step queued ahead of a prefill chunk, nor next to a logprobs reply's own steps (it would be undone each time)
-            e.set_lookahead(not prefills and not any(j.lp is not None for j in active))
+            # no step queued ahead of a prefill chunk, nor next to a logprobs reply's own steps (it would be undone each time);
+            # [q4-d3poll] a prompt the engine's pipeline runs (Qwen4 D3) has no chunk for the decode ranks: steps go ahead
+            piped = getattr(e, "prefill_piped", None)
+            e.set_lookahead(not any(piped is None or not piped(j.slot) for j in prefills)
+                            and not any(j.lp is not None and not j.lpb for j in active))
             if prefills:
                 lp.ok = False
                 # prompt chunks interleaved with decode steps of the running sequences: small
@@ -2697,23 +2766,25 @@ class Generator:
                     if j.finished:
                         continue
                     stop = bool(j.stops and STOP_ROLLBACK) and j.stop_risk()
-                    near = j.tc is not None and j.tc.near()  # a forced close may come: nothing decoded ahead of it
+                    near = j.tc is not None and not AHEAD_NEAR and j.tc.near()  # a forced close may come: nothing decoded ahead of it
                     if (j.stops and STOP_ROLLBACK) or j.tc is not None:
                         e.set_no_ahead(j.slot, stop or near)
                 lp.mark("noahead")
                 others = active
-                if any(j.lp is not None for j in active):  # logprobs replies step alone, the others as usual
-                    others = [j for j in active if j.lp is None]
+                # logprobs replies on the constrained path step alone, the others as usual ([q4-logprobs-batch]: those the
+                # engine takes in the batched launch step with the others, also when they are the only one)
+                if any(j.lp is not None and not j.lpb for j in active):
+                    others = [j for j in active if j.lp is None or j.lpb]
                     got = 0
                     for j in active:
-                        if j.lp is not None and not j.finished:
+                        if j.lp is not None and not j.lpb and not j.finished:
                             got += self.step_logprobs(j, active, tr)
                     others = [j for j in others if not j.finished]
                     if not others and not got and not prefills:  # paused / waiting: no hot spin (N-L7)
                         time.sleep(0.02)
                 if not others:
                     pass
-                elif len(others) == 1:
+                elif len(others) == 1 and not others[0].lpb:
                     j = others[0]
                     if self.cur_slot != j.slot:
                         e.resume(j.slot)
@@ -2723,8 +2794,11 @@ class Generator:
                     if STEP_PROF:
                         p0 = _pc()
                     lp.mark("pre")
+                    fc = j.tc is not None and j.tc.active()  # [forced-batch] time of the calls with a forced close in flight
                     toks = e.step()
                     lp.mark("call")
+                    if fc:
+                        self.forced_close_time(time.time() - ts)
                     lp.n = (len(toks), 1)
                     if not toks:  # no token (paused, refused by the engine's slot check ...): resume explicitly next time
                         self.cur_slot = -1
@@ -2754,8 +2828,11 @@ class Generator:
                     ts = time.time()
                     self.beat("batch step", self.call_limit("step", [j.slot for j in others]))
                     lp.mark("pre")
+                    fc = any(j.tc is not None and j.tc.active() for j in others)
                     res = e.step_batch([j.slot for j in others])
                     lp.mark("call")
+                    if fc:
+                        self.forced_close_time(time.time() - ts)
                     lp.n = (sum(len(r) for r in res), len(others))
                     tr("batch", ts, len(others), sum(len(r) for r in res))
                     self.metrics.step(others, [len(r) for r in res], time.time() - ts)
@@ -2765,7 +2842,10 @@ class Generator:
                     self.faults(others)
                     for j, toks in zip(others, res):
                         if not j.finished:
-                            j.feed(toks)
+                            if j.lpb:  # (one token at a time: each reads its own row)
+                                self.feed_lp(j, toks)
+                            else:
+                                j.feed(toks)
                             self.no_progress(j, len(toks))
                     lp.mark("feed")
                     tr("feed", tf, len(others))
@@ -2801,6 +2881,15 @@ def repetition_period(ids, max_period=200, min_span=600, min_reps=5):
 
 
 STOP_ROLLBACK = env_int("QE_STOP_ROLLBACK", 2)
+# (debug) [q4-logprobs-batch] batched entries vs the full rows: FLASH_LP_CHECK=1 turns on both the engine's full-row copy and
+# this check (review L5: one name)
+LP_CHECK = env_int("FLASH_LP_CHECK", 0) != 0
+LP_CHECK_STATS = [0, 0.0, 0]
+# [win] QE_AHEAD_NEAR (Windows default 1; elsewhere 0): steps keep launching ahead while a thinking forced close may come
+# (ThinkControl.near). Under WDDM a step that is not launched ahead waits ~1.3 ms for its graph to start (c=4, 256-token
+# replies: a third of the steps); when the close comes, the engine drops the step launched ahead (bdrop / spec_discard,
+# its tokens never reach the server), so the replies stay the same.
+AHEAD_NEAR = env_int("QE_AHEAD_NEAR", 1 if sys.platform == "win32" else 0) != 0
 QA_SHARE_MIN = 0.10  # --prefill-share-min default for the 27B (the decoders' floor share; 0.15 measured slower at 16 in flight)
 QA_SHARE_MIN_MULTI = 0.10  # Flash-Next (shared prefill batches): fixed 0.10 / 0.15 equal at 4 / 16 in flight (0.10 mean 0.43 vs 0.50 s), 0.25 slower
 PARK_RESERVE = 2  # --park-reserve default: seats kept for prompts while replies wait parked ([q27-park-c])
@@ -2838,8 +2927,14 @@ class Job:
         self.gen, self.ids, self.p, self.on_text, self.cancelled = gen, ids, p, on_text, cancelled
         self.affinity = affinity
         self.lp = p.get("logprobs")
+        self.lp_more = False  # step_logprobs: more tokens of the same step follow the one being fed
+        self.limit_due = False  # (review L2) the engine limit after </think>, due after the step's last token
+        self.lpb = False  # [q4-logprobs-batch] its logprobs come from batched steps (Job.lpb_switch)
         self.grammar, self.grammar_s, self.gsteps = None, 0.0, 0  # structured output (begin_start)
         self.glk = None  # TokenLookup of a constrained reply (grammar.py)
+        # [q4-tc-batch] tool_choice required / named under the think ban: the automaton tracked on the host (Constraint
+        # over a ToolMatcher, never handed to the engine), the forced header's tokens still to come (None: none in flight)
+        self.tcb, self.tcb_left = None, None
         self.done = threading.Event()
         self.error, self.stats, self.slot = None, None, -1
         self.penalty, self.guarded = None, 0  # (presence, frequency) in force; loop guard: repeated turns before
@@ -2919,6 +3014,7 @@ class Job:
         self.grammar = self.p.get("grammar")
         tcs = self.p.get("tool_choice")
         self.tool_banned = False
+        self.tcb, self.tcb_left = None, None
         if self.grammar is None and tcs and not tcs.get("cut") and g.tool_tier is not None:
             if tcs["mode"] == tool_choice.NONE and g.tool_ban and self.lp is None:
                 # tool_choice none: the engine never picks <tool_call> for this reply (static ban, set per start after
@@ -2930,7 +3026,16 @@ class Job:
                 # automaton per start, through the grammar path; it knows from the prompt whether the reply opens
                 # inside <think>
                 opens = g.think_ids.ok and g.think_ids.open_at_end(self.ids, g.im_start)
-                self.grammar = Constraint(g.tool_tier.matcher(tcs, opens), sorted(g.eos))
+                m = g.tool_tier.matcher(tcs, opens)
+                if (tcs["mode"] == tool_choice.REQUIRED and m.state == tool_choice.S_THINK and g.tool_think_ban
+                        and self.lp is None and e.cut_after(self.slot, g.think_ids.end)):
+                    # [q4-tc-batch] the thinking under the static ban (the think state's mask is static), the step cut at
+                    # the model's own </think>; the header is forced from there (tcb_after)
+                    e.ban_tokens(self.slot, sorted(g.tool_tier.blocked_think - {None}))
+                    self.tool_banned = True
+                    self.tcb, self.tcb_left = Constraint(m, sorted(g.eos)), None
+                else:
+                    self.grammar = Constraint(m, sorted(g.eos))
         self.grammar_s = 0.0
         if self.grammar is not None:  # constrained from the first token on (prompt's last chunk)
             tg = time.perf_counter()
@@ -2959,8 +3064,7 @@ class Job:
             self.lp_hs.feed([t])
             if not self.lp_hs.last_final:
                 return None
-            x = g.engine.logits_row(self.slot, self.lp_row)
-            return logprob_entry(g.tok, x, t, self.lp) if x is not None else None
+            return self.lp_entry(t, warn=False)
         if self.lp_mode == "tool":
             return None
         if self.lp_mode == "reasoning":
@@ -2979,11 +3083,49 @@ class Job:
         self.lp_lead = False
         if text.strip():
             self.lp_fresh = False
+        return self.lp_entry(t)
+
+    def lp_entry(self, t, warn=True):
+        """The logprobs entry of emitted token t from row lp_row of the slot's last step: a batched step's device
+        reduction ([q4-logprobs-batch]) or the constrained step's full row."""
+        g = self.gen
+        if self.lpb:
+            r = g.engine.logits_top(self.slot, self.lp_row)
+            if r is False:
+                print(f"WARNING logprobs: no batched row {self.lp_row} for token {t}: no entry", flush=True)
+                return None
+            if r is not None:
+                ent = logprob_entry_top(g.tok, r, t, self.lp)
+                if LP_CHECK:  # (debug, engine FLASH_LP_CHECK=1: the same row in full through the log-softmax above)
+                    x = g.engine.logits_row(self.slot, self.lp_row) if self.lp_row < 8 else None
+                    if x is not None:
+                        ref = logprob_entry(g.tok, x, t, self.lp)
+                        d = max([abs(ent["logprob"] - ref["logprob"])] +
+                                [abs(a["logprob"] - b["logprob"]) for a, b in zip(ent["top_logprobs"], ref["top_logprobs"])])
+                        same = [a["token"] for a in ent["top_logprobs"]] == [b["token"] for b in ref["top_logprobs"]]
+                        st = LP_CHECK_STATS
+                        st[0] += 1; st[1] = max(st[1], d); st[2] += 0 if same else 1
+                        if st[0] % 50 == 0 or not same:
+                            print(f"[lp-check] {st[0]} entries: max |logprob diff| {st[1]:.3g}, top lists differing {st[2]}", flush=True)
+                return ent
         x = g.engine.logits_row(self.slot, self.lp_row)
         if x is None:
-            print(f"WARNING logprobs: no row {self.lp_row} for token {t}: no entry", flush=True)
+            if warn:
+                print(f"WARNING logprobs: no row {self.lp_row} for token {t}: no entry", flush=True)
             return None
         return logprob_entry(g.tok, x, t, self.lp)
+
+    def lpb_switch(self):
+        """[q4-logprobs-batch] a logprobs reply (no grammar, no forced tokens in flight) leaves the constrained single
+        path: it steps in the batched launch with the others and the engine reduces its rows' logits on the device
+        (qe_logits_batched). False: the engine keeps it constrained (old path: stepped alone)."""
+        if (self.lp is None or self.finished or self.grammar is not None or self.tcb is not None
+                or (self.tc is not None and self.tc.fz is not None)):
+            self.lpb = False  # (review L6: the caller constrains it again)
+            return False
+        f = getattr(self.gen.engine, "logits_batched", None)
+        self.lpb = bool(f is not None and f(self.slot))
+        return self.lpb
 
     def lp_attach(self, s, entry):
         """Entries go with the text that reached the client: an entry whose token ends past a stop's cut, or in text held
@@ -3067,9 +3209,11 @@ class Job:
         # tool_choice required / named (review L2): a client stop ("\n\n", "\n") must not cut the thinking or the forced
         # call header (the reply would end with no call); stops match from the end of the header on (stop_from)
         # (DSV4: never; its calls are text, dsml_spans keeps stops out of the block, review rel8 L8)
-        self.tool_hold = bool(self.stops) and isinstance(getattr(self.grammar, "m", None), tool_choice.ToolMatcher) \
+        self.tool_hold = bool(self.stops) and isinstance(getattr(self.grammar or self.tcb, "m", None), tool_choice.ToolMatcher) \
             and (self.p.get("tool_choice") or {}).get("mode") == tool_choice.REQUIRED and TOOL_FORMAT != "dsml"
         self.feed([first])
+        if self.lp is not None:  # (the first token's entry came from the prompt end's full row)
+            self.lpb_switch()
 
     def feed(self, pending):
         if self.finished:
@@ -3078,6 +3222,8 @@ class Job:
         stop_now = False
         pending = pending[:max(0, self.max_new - self.n)]  # a step may overshoot max_tokens
         gdone = False
+        if self.tcb is not None and pending:  # [q4-tc-batch] the host-tracked tool_choice automaton
+            pending, gdone = self.tcb_feed(pending)
         if self.grammar is not None and pending:  # advance the grammar, then the next step's mask
             tg = time.perf_counter()
             c, ok = self.grammar, []
@@ -3168,8 +3314,12 @@ class Job:
                 self.max_new = min(self.max_new, self.tc.n + 1 + self.answer_max)
                 self.answer_max = None
                 # the engine's limit follows (review 2 L5): a reply that ends by length leaves no verified drafts past
-                # its end in the slot, so the next turn resumes from the live end
-                g.engine.set_limit(self.slot, max(0, self.max_new - self.n))
+                # its end in the slot, so the next turn resumes from the live end. ([q4-logprobs-batch] review L2) a
+                # logprobs reply fed one token at a time: after the step's last token (the engine counted the whole step)
+                if getattr(self, "lp_more", False):
+                    self.limit_due = True
+                else:
+                    g.engine.set_limit(self.slot, max(0, self.max_new - self.n))
         if STEP_PROF:
             q0 = _pc()
         s = self.det.push(pending) if pending else ""  # (parser tags marked: server/content_markers.py)
@@ -3204,7 +3354,7 @@ class Job:
                 self.prof_emit += _pc() - q0
         if gdone and not stop_now:
             self.finish, stop_now = "stop", True
-        c = self.grammar
+        c = self.grammar if self.grammar is not None else self.tcb
         if stop_now and c is not None and not self.cut and (c.error is not None or not (
                 c.done() or (self.finish == "stop" and c.accepting()))):
             # structured output ended before its grammar was complete (loop guard, rejected token):
@@ -3218,8 +3368,73 @@ class Job:
         if (stop_now or self.n >= self.max_new or
                 len(self.ids) + self.n + 8 >= g.engine.slots[self.slot]):
             self.finished = True
-        elif self.tc is not None:
-            self.tc.after(pending)  # a forced close of <think> in flight, or one due now (budget / answer tail)
+        if getattr(self, "limit_due", False) and not self.finished and not getattr(self, "lp_more", False):  # (review L2)
+            self.limit_due = False
+            g.engine.set_limit(self.slot, max(0, self.max_new - self.n))
+        if not self.finished and self.tc is not None and not (getattr(self, "lp_more", False) and self.tc.fz is None):
+            # a forced close of <think> in flight, or one due now (budget / answer tail). A logprobs reply is fed one token
+            # at a time (step_logprobs): a close is started only after the step's last token, never between tokens the
+            # same step already emitted (they would be checked against the close: "failed after 0 of N tokens")
+            self.tc.after(pending)
+        if self.tcb is not None and not self.finished:
+            self.tcb_after(len(pending))
+
+    def tcb_feed(self, pending):
+        """[q4-tc-batch] Advance the host-tracked tool_choice automaton by a step's tokens: (tokens kept, ended). The
+        engine never emits a refused one (the ban in <think>, forced header tokens after it); the header complete: the
+        automaton is dropped and the rest of the step is free text (as release_grammar)."""
+        c, ok = self.tcb, []
+        for i, t in enumerate(pending):
+            if not c.consume(t):
+                print(f"tool_choice: token {t} refused (automaton state {c.m.state}): {c.error}", flush=True)
+                return ok, True
+            ok.append(t)
+            if c.released():
+                ok.extend(pending[i + 1:])
+                self.tcb_done()
+                break
+        return ok, False
+
+    def tcb_done(self):
+        e = self.gen.engine
+        if self.tcb_left is None:  # (never forced: the ban / cut are still on)
+            e.ban_tokens(self.slot, [])
+            e.cut_after(self.slot, -1)
+        self.tcb, self.tcb_left = None, None
+        self.tool_banned = False
+
+    def tcb_after(self, n):
+        """[q4-tc-batch] After a step: once the thinking is closed (the model's own </think>, the step cut there; or a
+        forced close, after its last token) the ban and cut go and the header's forced tokens go to the engine (qe_force);
+        a header that still branches after them (several tools) or a refused force continues on the constrained path."""
+        g, e, c = self.gen, self.gen.engine, self.tcb
+        m = c.m
+        if m.state == tool_choice.S_THINK:
+            return
+        if self.tcb_left is None:
+            if self.tc is not None and self.tc.fz is not None:
+                return  # the forced close of <think> is still in flight (its own qe_force)
+            e.ban_tokens(self.slot, [])  # (the forced header holds <tool_call>, which the ban removes)
+            e.cut_after(self.slot, -1)
+            self.tool_banned = False
+            ff = m.compute_ff_tokens()
+            ff = ff[:max(0, self.max_new - self.n)]
+            if ff and e.force(self.slot, ff):
+                self.tcb_left = len(ff)
+                return
+            self.tcb_left = 0
+        else:
+            self.tcb_left = max(0, self.tcb_left - n)
+            if self.tcb_left:
+                return
+        # the forced tokens are in and the header still open (a name branch): the constrained path from here
+        self.tcb, self.tcb_left = None, None
+        self.grammar = c
+        if self.glk is None:
+            self.glk = TokenLookup(list(self.ids) + list(self.det.ids), g.image_pad)
+        c.fill(e.mask_buffer(self.slot)[0])
+        e.constrain(self.slot, True)
+        c.plan(e.spec_io(self.slot), e.mask_buffer(self.slot), g.args.mtp_k, self.glk)
 
     def release_grammar(self):
         """Drop a tool_choice constraint whose forced part is done (Constraint.released): the slot decodes freely again;
@@ -3228,7 +3443,7 @@ class Job:
         self.grammar = None
         if self.lp is None:
             e.constrain(self.slot, False)
-        else:
+        elif not self.lpb_switch():  # [q4-logprobs-batch] (else: batched from here)
             e.mask_buffer(self.slot).fill(0xFFFFFFFF)
             e.constrain(self.slot, True)
 
@@ -3291,7 +3506,7 @@ class Job:
         complete (thinking, header and arguments: a stop such as "\n" or "\n\n" would cut its arguments, and the client
         would run a call with truncated values), then from the end of its real </tool_call> on."""
         if self.tool_hold:
-            i = self.text_mk.find(mark("<tool_call>")) if self.grammar is None else -1  # (the first real one: forced)
+            i = self.text_mk.find(mark("<tool_call>")) if self.grammar is None and self.tcb is None else -1  # (the first real one: forced)
             j = self.text_mk.find(mark("</tool_call>"), i) if i >= 0 else -1
             if j < 0:
                 return None
@@ -3409,7 +3624,8 @@ class Job:
         """[q27-park-c] A reply the engine can park and resume bit-identically: no grammar / logprobs / token ban / images,
         not finished (the engine refuses steering, LSA and the rest itself)."""
         return (not self.finished and self.grammar is None and self.lp is None and not self.tool_banned and
-                not getattr(self.ids, "mm", None))
+                self.tcb is None and
+                not getattr(self.ids, "mm", None) and not (getattr(self, "tc", None) is not None and self.tc.active()))  # (forced close in flight)
 
     def check_done(self):
         """Release the slot and wake the caller once finished (or cancelled)."""
@@ -3792,9 +4008,28 @@ CLIENT_EFFORTS = ("max", "minimal")
 NO_EFFORT = "none"
 
 
-def is_no_effort(e):
-    """The effort means "no reasoning" (OpenAI `none`; case and surrounding blanks ignored)."""
-    return isinstance(e, str) and e.strip().lower() == NO_EFFORT
+def is_no_effort(e, off=()):
+    """The effort means "no reasoning" (OpenAI `none`, or a template's own thinking-off effort in `off`, e.g. Qwen4's
+    `off`: EffortRules.off; case and surrounding blanks ignored)."""
+    return isinstance(e, str) and (e.strip().lower() == NO_EFFORT or e.strip().lower() in off)
+
+
+def effort_warning(effort, rules):
+    """The start-up warning for a --reasoning-effort the served template does not know (None: known, or unset). Read
+    from the template's probed EffortRules (review q4-fix174 L1: Qwen4 does not render unknown efforts as medium)."""
+    if effort is None or is_no_effort(effort, rules.off):
+        return None
+    if effort in rules.levels or effort in rules.alias or effort in rules.client:
+        return None
+    if rules.other is not None:
+        how = f"the server sends {rules.other} instead"
+    elif rules.fallback is not None:
+        how = f"the template renders it as {rules.fallback}"
+    elif rules.refuses:
+        how = "the template refuses it: every request without its own effort fails"
+    else:
+        how = "the template gets it as sent"
+    return f"[server] warning: --reasoning-effort {effort!r} is not an effort of this chat template ({rules.describe()}): {how}"
 
 
 EMPTY_THINK = "<think>\n\n</think>\n\n"  # the template's generation prompt with enable_thinking=false
@@ -3809,7 +4044,23 @@ def guard_budget(ids, budget, src):
     return (g["think"] if budget is None else min(budget, g["think"])), "loop_guard"
 
 
-def template_kwargs(body, default_think, default_effort=None, anthropic=False):
+def model_effort(name):
+    """QE_EFFORT_BY_MODEL="<model>=<effort>,..." (opt-in): requests that name such a model (llama-swap aliases of one
+    server, e.g. qe-off=none, qe-low=low) think at that effort whatever they send; other names keep their own."""
+    global _MODEL_EFFORT
+    if _MODEL_EFFORT is None:
+        _MODEL_EFFORT = {}
+        for item in (env_str("QE_EFFORT_BY_MODEL") or "").split(","):
+            k, _, v = item.partition("=")
+            if k.strip() and v.strip():
+                _MODEL_EFFORT[k.strip()] = v.strip().lower()
+    return _MODEL_EFFORT.get(name) if isinstance(name, str) else None
+
+
+_MODEL_EFFORT = None
+
+
+def template_kwargs(body, default_think, default_effort=None, anthropic=False, off=()):
     """Template variables of a request. Effort: the request's chat_template_kwargs.reasoning_effort, else its
     top-level reasoning_effort (OpenAI field, also read on the Anthropic path), else reasoning.effort (OpenAI
     Responses / OpenRouter object, both paths), else (anthropic: /v1/messages) output_config.effort, else
@@ -3822,12 +4073,17 @@ def template_kwargs(body, default_think, default_effort=None, anthropic=False):
     sends (any of the fields above) wins over its own enable_thinking: true, as enable_thinking: false wins over an
     effort (any "off" wins). The server default `none` (--reasoning-effort) only sets the default: a request that
     turns thinking on itself (chat_template_kwargs.enable_thinking: true, thinking.type enabled / adaptive) thinks with
-    the template's own default effort, one that names an effort thinks at that effort.
+    the template's own default effort, one that names an effort thinks at that effort. `off`: the template's own
+    thinking-off efforts (EffortRules.off, Qwen4 `off`), handled exactly as `none` (review q4-fix174 L1: a server
+    default `off` no longer overrides a request that turns thinking on).
 
     reasoning.enabled (OpenRouter; true / false only) has the lowest precedence. false (= effort none) applies only when
     the request sends none of the fields above (no effort, no enable_thinking, no thinking.type); true turns thinking on
     over the server default (--think 0, --reasoning-effort none) unless the request turns it off itself, at the effort
     the request names, else the server's, else the template's own default."""
+    me = model_effort(body.get("model"))
+    if me is not None:  # (the model alias's effort wins: the template variable, the highest precedence below)
+        body = dict(body, chat_template_kwargs=dict(body.get("chat_template_kwargs") or {}, reasoning_effort=me))
     kw = dict(body.get("chat_template_kwargs") or {})
     if kw.get("enable_thinking") is None:  # [kb-server] a null counts as not sent (server-small N2: it kept the default off)
         kw.pop("enable_thinking", None)
@@ -3846,7 +4102,7 @@ def template_kwargs(body, default_think, default_effort=None, anthropic=False):
     if anthropic and isinstance(oc, dict):
         efforts.append(oc.get("effort"))
     sent = kw.get("enable_thinking") is not None or th_type is not None or any(x is not None for x in efforts)
-    asked_off = kw.get("enable_thinking") is False or th_type == "disabled" or any(is_no_effort(x) for x in efforts)
+    asked_off = kw.get("enable_thinking") is False or th_type == "disabled" or any(is_no_effort(x, off) for x in efforts)
     en = en if isinstance(en, bool) and not (sent if en is False else asked_off) else None
     if th_type == "disabled":
         kw.setdefault("enable_thinking", False)
@@ -3862,7 +4118,7 @@ def template_kwargs(body, default_think, default_effort=None, anthropic=False):
             eff, from_request = default_effort, False
         if eff is not None:
             kw["reasoning_effort"] = eff
-    if is_no_effort(kw.get("reasoning_effort")):
+    if is_no_effort(kw.get("reasoning_effort"), off):
         del kw["reasoning_effort"]
         # (only a real bool is a switch: the template tests `is true` / `is false`, so 0 or "false" still think)
         asked_on = kw.get("enable_thinking") is True or th_type in ("enabled", "adaptive")
@@ -3874,6 +4130,10 @@ def template_kwargs(body, default_think, default_effort=None, anthropic=False):
     elif en is True:  # on even under --think 0 / --reasoning-effort none (then at the template's own default effort)
         kw["enable_thinking"] = True
     kw.setdefault("enable_thinking", default_think)
+    if env_str("QE_LOG_EFFORT"):  # (opt-in: which thinking setting each request resolved to)
+        oc = body.get("output_config") if isinstance(body.get("output_config"), dict) else {}
+        print(f"[effort] model {body.get('model')!r}: thinking {kw.get('enable_thinking')}, effort {kw.get('reasoning_effort')!r} "
+              f"(request: output_config.effort {oc.get('effort')!r}, thinking {body.get('thinking')!r})", flush=True)
     return kw
 
 
@@ -4248,7 +4508,8 @@ def build_app(gen: Generator, args):
             return JSONResponse({"error": {"message": msg, "type": "invalid_request_error", "param": "top_logprobs"
                                            if "top_logprobs" in msg else "logprobs"}}, status_code=400)
         tools = body.get("tools")
-        kw = gen.effort_rules.client_effort(template_kwargs(body, args.think, args.reasoning_effort))
+        kw = gen.effort_rules.client_effort(template_kwargs(body, args.think, args.reasoning_effort,
+                                                                     off=gen.effort_rules.off))
         try:
             budget, budget_src = budget_source(body, kw, gen.budget_map, gen.effort_rules)
         except BudgetError as ex:
@@ -4446,7 +4707,7 @@ def build_app(gen: Generator, args):
                                 status_code=400)
         try:
             kw = gen.effort_rules.client_effort(template_kwargs(body, args.think, args.reasoning_effort,
-                                                                anthropic=True))
+                                                                anthropic=True, off=gen.effort_rules.off))
             request_budget(body, kw)  # (budget 0: rendered without thinking, as the request would be)
             ids, _ = gen.prompt(anthropic_to_messages(body), anthropic_tools(body.get("tools")), kw)
         except (InputError, BudgetError) as ex:
@@ -4470,7 +4731,8 @@ def build_app(gen: Generator, args):
             with open(os.path.join(env_str("QE_DUMP_PROMPTS"), f"{time.time():.3f}.json"), "w") as f:
                 json.dump(body, f, ensure_ascii=False, indent=1)
         tools = anthropic_tools(body.get("tools"))
-        kw = gen.effort_rules.client_effort(template_kwargs(body, args.think, args.reasoning_effort, anthropic=True))
+        kw = gen.effort_rules.client_effort(template_kwargs(body, args.think, args.reasoning_effort, anthropic=True,
+                                                                     off=gen.effort_rules.off))
         try:
             budget, budget_src = budget_source(body, kw, gen.budget_map, gen.effort_rules)
         except BudgetError as ex:
@@ -5126,10 +5388,7 @@ def parse_args(argv=None):
         ap.error(f"--thinking-budget / QE_THINKING_BUDGET: {ex}")
     if args.reasoning_effort is not None:
         args.reasoning_effort = args.reasoning_effort.strip().lower() or None  # '' = unset, like the env var
-    if args.reasoning_effort is not None and args.reasoning_effort not in KNOWN_EFFORTS + CLIENT_EFFORTS + (NO_EFFORT,):
-        print(f"[server] warning: --reasoning-effort {args.reasoning_effort!r} is not one of "
-              f"{', '.join(KNOWN_EFFORTS + CLIENT_EFFORTS + (NO_EFFORT,))}: the template renders it as medium",
-              flush=True)
+    # (an unknown --reasoning-effort is reported once the chat template's effort rules are probed: effort_warning)
     # the MTP head fine-tuned on the engine's own answers: +8% accepted drafts
     ft = os.path.join(args.model, "model_mtp_ft.safetensors")
     # --lsa wins over $QE_LSA (the engine reads $QE_LSA as the map path); auto / a .pt resolve in main() (lsa_map.py)
@@ -5315,7 +5574,10 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *a: None)
     if args.uds:  # [qwen4-replica] a replica worker behind the router
-        Server(uvicorn.Config(build_app(gen, args), uds=args.uds, log_level="warning")).run()
+        if args.uds.startswith("tcp:"):  # [win] replica worker on a localhost TCP port (no Unix sockets on Windows)
+            Server(uvicorn.Config(build_app(gen, args), host="127.0.0.1", port=int(args.uds[4:]), log_level="warning")).run()
+        else:
+            Server(uvicorn.Config(build_app(gen, args), uds=args.uds, log_level="warning")).run()
     else:
         Server(uvicorn.Config(build_app(gen, args), host=args.host, port=args.port, log_level="warning")).run()
     for sig in (signal.SIGTERM, signal.SIGINT):

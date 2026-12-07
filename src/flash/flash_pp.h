@@ -377,4 +377,10 @@ struct CpCk { std::vector<int> cuts; std::vector<char> snap; std::function<void(
 std::vector<int> cp_cuts(Worker* A, Worker* B, int t0, int t1, bool mtp, long long ctx_end, const std::vector<int>& stops, bool* ok = nullptr);
 CpOut cp_prefill(Worker* A, Worker* B, const int* toks, int ntoks, int t0, int t1, bool mtp, bool last_end,
                  const std::function<void(int, int, bf16*)>& ngram, long long ctx_end, const CpCk* ck = nullptr);
+// [win-d3-yield] D3 over host memory (no peer access): TP work between the C workers' batches. acquire: once the running
+// prompt has completed min_batches batches since the last release (0: wait for its end), both C workers stop at their next
+// batch start, their cards idle; then the caller's TP work runs alone. release: after that work finished on the devices,
+// the C workers go on. Without a running cp_prefill both return at once. Never used with peer access
+void cp_gate_acquire(int min_batches);
+void cp_gate_release();
 }  // namespace flash

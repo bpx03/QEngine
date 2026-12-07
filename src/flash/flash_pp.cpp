@@ -2,6 +2,7 @@
 #include "flash_pp.h"
 #include "card_probe.h"
 #include "../env.h"
+#include "../kernels/watchdog.cuh"
 
 #include <atomic>
 #include <condition_variable>
@@ -1939,9 +1940,42 @@ static bool cp_cuts_range(Worker* A, int B, int t0, int t1, bool mtp, std::vecto
     return true;
 }
 
+// [win-d3-yield] the gate between a running cp_prefill's batches and TP work (cp_gate_acquire / cp_gate_release)
+namespace {
+struct CpGate {
+    std::mutex mu;
+    std::condition_variable cv;
+    int req = 0;          // TP callers waiting for / holding the gate
+    int active = 0;       // C-worker threads inside the batch loop
+    int parked = 0;       // of them stopped at a batch start (their card synchronized)
+    long long prog = 0;   // batches completed by this prompt
+    long long last = 0;   // prog at the last release
+};
+CpGate& cp_gate() { static CpGate g; return g; }
+}  // namespace
+void cp_gate_acquire(int min_batches) {
+    CpGate& g = cp_gate();
+    std::unique_lock<std::mutex> lk(g.mu);
+    // the prompt's own progress first (no starvation by back-to-back steps), then both workers parked
+    g.cv.wait(lk, [&] { return g.active == 0 || (min_batches > 0 && g.prog >= g.last + min_batches); });
+    g.req++;
+    g.cv.notify_all();
+    g.cv.wait(lk, [&] { return g.parked >= g.active; });
+}
+void cp_gate_release() {
+    CpGate& g = cp_gate();
+    {
+        std::lock_guard<std::mutex> lk(g.mu);
+        if (g.req > 0) g.req--;
+        g.last = g.prog;
+    }
+    g.cv.notify_all();
+}
+
 CpOut cp_prefill(Worker* A, Worker* Bw, const int* toks, int ntoks, int t0, int t1, bool mtp, bool last_end,
                  const std::function<void(int, int, bf16*)>& ngram, long long ctx_end, const CpCk* ck) {
     CpOut out;
+    CpGate& gate = cp_gate();
     const std::vector<int> b0 = ck && !ck->cuts.empty() ? ck->cuts : cp_cuts(A, Bw, t0, t1, mtp, ctx_end, {});
     CHECK(b0.size() >= 2 && b0.front() == t0 && b0.back() == t1, "flash: context-parallel cuts do not cover [%d, %d)", t0, t1);
     const int nb = (int)b0.size() - 1;
@@ -1969,8 +2003,22 @@ CpOut cp_prefill(Worker* A, Worker* Bw, const int* toks, int ntoks, int t0, int 
         // caller: ~10 ms per checkpoint on this thread's batches, 90K +0.7 %); the next checkpoint batch and the end wait
         std::future<void> ck_pend;
         struct CkSync { Worker* w; std::future<void>& f; ~CkSync() { if (f.valid()) f.wait(); w->cp_ck_sync(); } } ck_sync{w, ck_pend};
+        struct GateOut { CpGate& g; ~GateOut() { { std::lock_guard<std::mutex> lk(g.mu); g.active--; } g.cv.notify_all(); } } gate_out{gate};
         for (int j = 0; j < nb; j++) {
             if ((nb - 1 - j) % 2 != par) continue;
+            {  // [win-d3-yield] TP work asked for the cards (host mode only): stop here with this card idle until it is done
+                std::unique_lock<std::mutex> lk(gate.mu);
+                if (gate.req > 0) {
+                    lk.unlock();
+                    CUDA_CHECK(cudaSetDevice(w->device()));
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    lk.lock();
+                    gate.parked++;
+                    gate.cv.notify_all();
+                    gate.cv.wait(lk, [&] { return gate.req == 0; });
+                    gate.parked--;
+                }
+            }
             const int i = b0[j], m = b0[j + 1] - i;
             std::vector<bf16> rows((size_t)m * H);
             ngram(i, m, rows.data());
@@ -2002,6 +2050,11 @@ CpOut cp_prefill(Worker* A, Worker* Bw, const int* toks, int ntoks, int t0, int 
                     w->cp_ck_sync();
                 }
             }
+            {
+                std::lock_guard<std::mutex> lk(gate.mu);
+                gate.prog++;
+            }
+            gate.cv.notify_all();
             out.done_ms[j] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tstart).count();
             if (last) { out.next = oo; out.draft = dd; }
         }
@@ -2009,11 +2062,43 @@ CpOut cp_prefill(Worker* A, Worker* Bw, const int* toks, int ntoks, int t0, int 
     // [q4cp-dyncrash] both cards on long-lived threads: the server calls this on a fresh driver thread per prompt, and
     // card A's thread-local GEMM / DeltaNet workspaces (freed at thread exit, ~TlBuf) were baked into its cached
     // prefill-batch graphs (captured at a key's 2nd use, replayed from the 3rd): a use-after-free at cudaGraphLaunch
+    {
+        std::lock_guard<std::mutex> lk(gate.mu);
+        gate.active = 2;
+        gate.prog = gate.last = 0;
+    }
     static CpThread cpt, cpa;
     cpt.start([&] { tl_cp_thread = true; run(Bw, 1); });  // ([q4int2-review M8] tl_cp_thread)
     cpa.start([&] { tl_cp_thread = true; run(A, 0); });
-    cpa.wait();
-    cpt.wait();
+    {  // [cp-stall] FLASH_CP_STALL_MS=n (diagnostics, default 0 = off): no batch finished for n ms -> once per prompt both C
+       // workers' per-layer push flags (host memory) and every registered stream's state (C workers and TP ranks)
+        static const int stall_ms = env_int("FLASH_CP_STALL_MS", 0);
+        std::atomic<bool> fin{false};
+        std::thread mon;
+        if (stall_ms > 0) mon = std::thread([&] {
+            long long seen = -1;
+            auto t = std::chrono::steady_clock::now();
+            bool said = false;
+            while (!fin.load()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                long long p;
+                { std::lock_guard<std::mutex> lk(gate.mu); p = gate.prog + 1000000LL * gate.parked; }
+                const auto now = std::chrono::steady_clock::now();
+                if (p != seen) { seen = p; t = now; continue; }
+                if (said || std::chrono::duration<double, std::milli>(now - t).count() < stall_ms) continue;
+                said = true;
+                fprintf(stderr, "[cp-stall] no D3 batch finished for %d ms (%lld done of %d, %d parked):\n", stall_ms, seen % 1000000LL, nb, (int)(seen / 1000000LL));
+                A->cp_stall_dump("C worker A");
+                Bw->cp_stall_dump("C worker B");
+                qe_wd_streams_dump();
+                fflush(stderr);
+            }
+        });
+        cpa.wait();
+        cpt.wait();
+        fin.store(true);
+        if (mon.joinable()) mon.join();
+    }
     CHECK(A->cp_clipped() == 0 && Bw->cp_clipped() == 0, "flash: context-parallel push past a buffer end (layout bug)");
     out.batches = nb;
     out.cuts = b0;

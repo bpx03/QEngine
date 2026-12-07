@@ -82,6 +82,7 @@ int qe_prefill_more_slot(void* e, int slot, int budget);
 int qe_start_finish_slot(void* e, int slot);
 int qe_num_prefills(void* e);
 int qe_prefill_pos(void* e, int slot);  // prompt rows prefilled so far, -1 if none in flight
+int qe_prefill_piped(void* e, int slot);  // optional: 1 while a pipeline (D3) runs the slot's prompt with no TP work: steps may run ahead beside it
 // several prompts in flight in one batch (batched prefill; Flash-Next): rows of the prompts on slots[] (priority order)
 // up to budget rows; done[i] = 1: prompt i complete (start_finish_slot next). Returns the prompts that got rows, 0: no
 // shared batch (the caller prefills them one by one)
@@ -127,8 +128,13 @@ int qe_trim(void* e, int slot, int pos);         // end the slot's tokens at pos
 // ======================================================= TIER 8 "grammar": structured output (all or none + qe_vocab)
 unsigned* qe_mask_buffer(void* e, int slot);  // pinned [8][(vocab + 31) / 32] allowed-token bitmasks
 int* qe_spec_io(void* e, int slot);           // pinned int[32]: [0] model drafts n, [1..] drafts; [16] n to verify, [17..]
-void qe_constrain(void* e, int slot, int on);
-int qe_constrained(void* e, int slot);
+void qe_constrain(void* e, int slot, int on);   // flash engine ([q4-grammar-batch]): a constrained slot steps inside
+int qe_constrained(void* e, int slot);          // the batched launch (per-row masks), never queued ahead
+// Optional ([forced-batch], Qwen4 flash engine): the slot's next n tokens are ids whatever the model says (the thinking
+// budget's forced close). Batched steps keep the slot in the batch (all-accepted drafts, graphs, steps launched ahead);
+// its single steps are the constrained step with one-token masks. Ends by itself after the last token; n = 0 drops the
+// rest. 1 = taken, 0 = refused (the caller constrains the slot itself).
+int qe_force(void* e, int slot, const int* ids, int n);
 // Optional (both Qwen engines; [tool-choice-ban], the server's tool_choice none): a static token ban of a slot, called
 // after qe_start_begin. ids[0, n) are never chosen for the slot's reply by the target head (greedy argmax, sampling with
 // the banned tokens' probability 0 and the rest renormalised, draft acceptance: a draft with a banned token is rejected
@@ -136,6 +142,11 @@ int qe_constrained(void* e, int slot);
 // constrained slot). n = 0 clears it; the next qe_start_begin and qe_release clear it too. Without any ban the engines
 // run exactly as without this function. At most 7 ids (Flash-Next keeps 7 per card; more are refused with a log line).
 void qe_ban_tokens(void* e, int slot, const int* ids, int n);
+// Optional ([q4-tc-batch], Qwen4 / Flash-Next flash engine; the server's tool_choice required / named in <think>): a decode
+// step of the slot ends its tokens at tok (rows verified past it are undone as by qe_trim; no step is launched ahead
+// after such a step); forced tokens (qe_force) are never cut. tok < 0 turns it off; qe_start_begin / qe_release clear
+// it. 1 = taken, 0 = refused (mode B, no drafts): the caller keeps the constrained path.
+int qe_cut_after(void* e, int slot, int tok);
 
 // ======================================================= TIER "logprobs" (both, + the grammar tier): OpenAI logprobs
 // A constrained slot (qe_constrain first; off with it) keeps the target head's raw logits, before the mask, in a per-slot
@@ -143,6 +154,12 @@ void qe_ban_tokens(void* e, int slot, const int* ids, int n);
 // after a start: row 0, the prompt end); returns the vocabulary size, 0: bad row.
 void qe_logits_capture(void* e, int slot, int on);
 int qe_logits_read(void* e, int slot, int row, float* out);
+// Optional ([q4-logprobs-batch], Qwen4 / Flash-Next flash engine): the captured slot (every token allowed) steps
+// unconstrained in the batched launch; its rows' raw logits are reduced on the device. qe_logits_top: row of its last
+// step as the merged top candidates (ids / vals, n <= 64, descending) and lse = log sum exp over the vocabulary
+// (logprob = val - lse); 0 = not a batched row (use qe_logits_read), -1 = no such row. qe_logits_batched: 1 = taken.
+int qe_logits_batched(void* e, int slot);
+int qe_logits_top(void* e, int slot, int row, int* ids, float* vals, double* lse);
 
 // ======================================================= TIER 9 "vision" (+ qe_start_begin)
 int qe_start_mm(void* e, const int* ids, int n, int k, unsigned long long affinity, int hint,

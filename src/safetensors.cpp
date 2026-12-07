@@ -97,6 +97,9 @@ static long long cached_bytes(int fd, void* base, size_t n) {
 }
 
 long long meminfo_cached() {
+#ifdef _WIN32  // [win] no /proc: the system file cache from GetPerformanceInfo
+    return (long long)qe_win_meminfo_kb("Cached") * 1024;
+#endif
     FILE* f = fopen("/proc/meminfo", "r");
     if (!f) return -1;
     char line[256];

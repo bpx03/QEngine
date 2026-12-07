@@ -161,6 +161,23 @@ void Worker::alloc_slots() {
     lp_slot_.assign(ns, 0);
     lp_host_.assign(ns, nullptr);
     mask_d_ = (unsigned*)dalloc((size_t)MASK_ROWS * MASK_WORDS * 4);
+    // [q4-grammar-batch] (review M1) the mask rows of constrained segments in a batched step, at start-up (counted, never
+    // a cudaMalloc while serving): the last stage's head applies them (TP: every rank)
+    if (p_.last()) mpool_d_ = (unsigned*)dalloc((size_t)MAXM * MASK_WORDS * 4);
+    if (p_.last()) {  // [q4-stop-ahead] / [q4-logprobs-batch] (small: ~37 KB pinned, ~20 KB device per card)
+        CUDA_CHECK(cudaHostAlloc((void**)&drh_, (size_t)ns * (MAXM + 1) * 4, cudaHostAllocPortable));
+        lpc_d_ = (float*)dalloc((size_t)MAXM * LP_K * 2 * 4);
+        lps_d_ = (double*)dalloc((size_t)MAXM * LP_PARTS * 2 * 8);
+        CUDA_CHECK(cudaHostAlloc((void**)&lpc_h_, (size_t)MAXM * LP_K * 2 * 4, cudaHostAllocPortable));
+        CUDA_CHECK(cudaHostAlloc((void**)&lps_h_, (size_t)MAXM * LP_PARTS * 2 * 8, cudaHostAllocPortable));
+        lpx_d_ = (float*)dalloc((size_t)MAXM * LP_K * 4);
+        CUDA_CHECK(cudaHostAlloc((void**)&lpx_h_, (size_t)MAXM * LP_K * 4, cudaHostAllocPortable));
+        if (env_int("FLASH_LP_CHECK", 0)) lpdbg_d_ = (float*)dalloc((size_t)MAXM * (p_.voc1 - p_.voc0) * 4);
+    }
+    lpst_c_.assign(ns, {});
+    lpst_s_.assign(ns, {});
+    lpst_x_.assign(ns, {});
+    lpst_n_.assign(ns, 0);
     ban_d_ = (int*)dalloc((size_t)ns * BAN_W * 4);
     CUDA_CHECK(cudaMemset(ban_d_, 0, (size_t)ns * BAN_W * 4));
     bcur_d_ = (int*)dalloc(4);

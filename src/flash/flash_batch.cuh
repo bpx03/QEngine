@@ -12,7 +12,8 @@ static_assert(XROWS == PFM, "rbcur_ is sized PFM rows (flash_seq.cu)");
 // per-row metadata of a verify step: row t of segment s (srow[s] <= t < srow[s + 1]), draft j = t - srow[s]
 __global__ void k_bmeta(const int* __restrict__ segs, int nseg, const int* __restrict__ srow, const int* __restrict__ svp,
                         const int* __restrict__ svt, const int* __restrict__ kvrb, int* __restrict__ rpos, int* __restrict__ rbase,
-                        int* __restrict__ rslot, int* __restrict__ bvt, int* __restrict__ bpn, int* __restrict__ rj) { QE_IDLE_PROBE_SITE;
+                        int* __restrict__ rslot, int* __restrict__ bvt, int* __restrict__ bpn, int* __restrict__ rj,
+                        const int* __restrict__ fo) { QE_IDLE_PROBE_SITE;
     const int t = threadIdx.x;
     if (t < nseg) bpn[t] = svp[segs[t] * 2 + 1];
     if (t >= srow[nseg]) return;
@@ -23,7 +24,8 @@ __global__ void k_bmeta(const int* __restrict__ segs, int nseg, const int* __res
     rpos[t] = svp[slot * 2] + j;
     rbase[t] = kvrb[slot];
     rslot[t] = slot;
-    bvt[t] = svt[slot * (MAXM + 1) + j];
+    // [forced-batch] a forced segment's draft rows: the forced tokens (row j's input = row j - 1's forced output)
+    bvt[t] = j >= 1 && fo[t - 1] >= 0 ? fo[t - 1] : svt[slot * (MAXM + 1) + j];
 }
 // chain rows of draft j (one per segment): position of the slot's next verify row + j - 1
 __global__ void k_bmeta_chain(const int* __restrict__ segs, int nseg, const int* __restrict__ svp, const int* __restrict__ kvrb,
@@ -311,13 +313,20 @@ __global__ void k_idx_prep_b(const float* __restrict__ ip, int ld, const bf16* _
 }
 // acceptance per segment (thread s): emitted tokens -> em[s][0 .. a + 1] (count first), the slot's position / commit
 // rows / committed-token pair advance; bacc[s] = global row of the last accepted row. lim[s]: max drafts accepted.
-__global__ void k_accept_b(const int* __restrict__ vtok, const int* __restrict__ otok, const int* __restrict__ srow, int nseg,
+// [forced-batch] fo[r0] >= 0: a forced segment (qe_force): every draft up to the limit is accepted and its rows emit the
+// forced tokens (written over the head's tokens, so the MTP chain, the penalties and the lookup history see them, as the
+// one-token masks of a constrained step would make the head pick them)
+__global__ void k_accept_b(const int* __restrict__ vtok, int* __restrict__ otok, const int* __restrict__ srow, int nseg,
                            const int* __restrict__ segs, const int* __restrict__ lim, int* __restrict__ svp, int* __restrict__ svh,
-                           int* __restrict__ bacc, int* __restrict__ em) { QE_IDLE_PROBE_SITE;
+                           int* __restrict__ bacc, int* __restrict__ em, const int* __restrict__ fo) { QE_IDLE_PROBE_SITE;
     const int s = threadIdx.x;
     if (s >= nseg) return;
     const int r0 = srow[s], slot = segs[s], kl = min(srow[s + 1] - r0 - 1, lim[s]);
     int a = 0;
+    if (fo[r0] >= 0) {
+        a = kl;
+        for (int i = 0; i <= a; i++) otok[r0 + i] = fo[r0 + i];
+    } else
     while (a < kl && vtok[r0 + a + 1] == otok[r0 + a] && otok[r0 + a] != EOS && otok[r0 + a] != EOS + 2) a++;
     int* e = em + s * (MAXM + 2);
     e[0] = a + 1;
@@ -626,17 +635,24 @@ void Worker::trunk_b(int m, const int* toks, int nseg, const int* srow) {
     else CUDA_CHECK(cudaMemcpyAsync(R_, pp_din_, (size_t)m * RW * 4, cudaMemcpyDeviceToDevice, st_));  // previous stage's rows
     for (int li = p_.l0; li < p_.l1; li++) {
         Layer& L = L_[li];
-        if (li == PLE_LAYER) ple_b(L, li, m, srow, nseg);
+        nfs_li_ = li;  // [i73-sm120] FLASH_NF_SITES
+        if (li == PLE_LAYER) { ple_b(L, li, m, srow, nseg); if (nfs_d_) { flush_y(m); nfs(R_, (size_t)m * RW, 0, 3); } }
         hc_read(L.hca, m, true);
+        nfs(x_, (size_t)m * H, 1, 4);
         if (L.full) qsa_b(L, li, m, rpos_, rbase_, rslot_, srow, nseg);
         else gdn_b(L, li, m, srow, nseg);
+        nfs(part_, (size_t)m * H, 0, 5);
         next_hc_ = m > 8 ? &L.hcm : nullptr;  // (FLASH_HCL2B: its down weights into L2 during the all-reduce; review L2)
         hc_write(m);
+        if (nfs_d_) { flush_y(m); nfs(R_, (size_t)m * RW, 0, 6); }
         bdump(li, 0, m, rps);
         hc_read(L.hcm, m, true);
+        nfs(x_, (size_t)m * H, 1, 7);
         moe(L, m);
+        nfs(part_, (size_t)m * H, 0, 9);
         next_hc_ = m <= 8 ? nullptr : li + 1 < p_.l1 ? &L_[li + 1].hca : p_.last() ? &mixer_ : nullptr;
         hc_write(m);
+        if (nfs_d_) { flush_y(m); nfs(R_, (size_t)m * RW, 0, 10); }
         steer_mark(li, rslot_);  // the layer output; per row its slot's vector
         if (nfl_d_) { flush_y(m); nf_layer(li, m); }
         bdump(li, 1, m, rps);
@@ -648,12 +664,14 @@ void Worker::trunk_b(int m, const int* toks, int nseg, const int* srow) {
     }
     CUDA_CHECK(cudaMemcpyAsync(Rsave_, R_, (size_t)m * RW * 4, cudaMemcpyDeviceToDevice, st_));
     hc_read(mixer_, m, false);
+    mrows_ = bmask_ ? bseg_d_ + kBsegMr : nullptr;  // [q4-grammar-batch] constrained segments' mask rows
     if (bsamp_) head_sample_b(m, otok_, nullptr, bvt_ + 1);  // ([pen-par] rows in parallel: row j + 1's input = the draft row j verifies)
     else {
         ban_rows_ = rslot_;  // [tool-choice-ban] (every row its slot's ban)
         head(m, otok_);
         ban_rows_ = nullptr;
     }
+    mrows_ = nullptr;
 }
 
 // MTP block over m rows (verify rows: chain = false, rows of the trunk; chain: one row per segment from Rminb_)
@@ -693,7 +711,7 @@ void Worker::batch_body(int nseg, int k, int m) {
     const int* srow = bseg_d_ + 2 * MAXM;
     CUDA_CHECK(cudaMemcpyAsync(kvrb_d_, kvrb_h_, slots_.size() * 4, cudaMemcpyHostToDevice, st_));
     comm_begin_unit(ctr_, st_);
-    k_bmeta<<<1, 32, 0, st_>>>(bseg_d_, nseg, srow, svp_, svt_, kvrb_d_, rpos_, rbase_, rslot_, bvt_, bpn_, rjb_);
+    k_bmeta<<<1, 32, 0, st_>>>(bseg_d_, nseg, srow, svp_, svt_, kvrb_d_, rpos_, rbase_, rslot_, bvt_, bpn_, rjb_, bseg_d_ + kBsegFo);
     if (!layer_here(PLE_LAYER)) {
         // pipeline stage without the n-gram embedding layer: no rows needed
     } else if (ngp_.flags) {  // staged rows (table not pinned): ids -> host -> rows
@@ -710,7 +728,7 @@ void Worker::batch_body(int nseg, int k, int m) {
     // pipeline stages before the last: their layers only; the last stage accepts, drafts and advances the per-slot
     // speculative state, which the driver copies to the other stages before their next step (spec_state_get / _set)
     if (!p_.last()) { KCHK("batch step (stage)"); return; }
-    k_accept_b<<<1, 32, 0, st_>>>(bvt_, otok_, srow, nseg, bseg_d_, bseg_d_ + MAXM, svp_, svh_, bacc_, bem_);
+    k_accept_b<<<1, 32, 0, st_>>>(bvt_, otok_, srow, nseg, bseg_d_, bseg_d_ + MAXM, svp_, svh_, bacc_, bem_, bseg_d_ + kBsegFo);
     if (bsamp_) pen_commit_b(spslot_, bseg_d_, nseg, bem_, MAXM + 2, svp_, st_);
     if (has_mtp_ && k > 0) {  // ([k0-batch-bug] F2: no drafts, no MTP block; k_next_b takes 0 drafts either way)
         mtp_core_b(m, false, otok_, motok_, rpos_, rbase_, rslot_, srow, nseg);
@@ -748,7 +766,7 @@ void Worker::set_bhist(int slot, const int* ids, int n) {
 }
 
 static double bgap_now() { return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
-void Worker::batch_launch(const int* slots, const int* bases, const int* lims, int nseg, int k, const int* rows) {
+void Worker::batch_launch(const int* slots, const int* bases, const int* lims, int nseg, int k, const int* rows, const int* fo) {
     tp_stamp();  // [q4cp-smres] (review M2: graph or eager)
     bgap_tl0_ = bgap_now();
     dpath_use(1);  // the batched steps' decode path (calibration), kept by the inner forwards
@@ -766,6 +784,7 @@ void Worker::batch_launch(const int* slots, const int* bases, const int* lims, i
         m += r;
     }
     bsrow_h_[nseg] = m;
+    for (int t = 0; t < m; t++) bseg_h_[kBsegFo + t] = fo ? fo[t] : -1;  // [forced-batch]
     CHECK(nseg >= 1 && m <= MAXM && !qsa_a_ && dec_k_ && dec_split_ <= 8, "flash batch: %d segments, %d rows", nseg, m);
     // one segment per slot (k_bmeta / k_accept_b / the stash rows and the parallel sampler's counters assume it: pen_par
     // review L3)
@@ -788,6 +807,23 @@ void Worker::batch_launch(const int* slots, const int* bases, const int* lims, i
     ws_save();  // the bound slot's recurrent state back to its storage (the batch reads every slot's storage)
     for (int s = 0; s < (int)slots_.size(); s++) kvrb_h_[s] = bases[s] * p_.own;
     for (int i = 0; i < nseg; i++) { bseg_h_[i] = slots[i]; bseg_h_[MAXM + i] = lims ? lims[i] : k; }
+    // [q4-grammar-batch] constrained segments: their planned drafts into their speculative rows (after sv_stash above,
+    // which would overwrite them) and their mask rows into the pool at their head rows, before the step (stream order;
+    // the caller's pinned buffers stay untouched until the step returned: constrained slots are never launched ahead)
+    bmask_ = false;
+    if (!bcon_.empty()) {
+        for (int t = 0; t < m; t++) bseg_h_[kBsegMr + t] = 0;
+        for (const BCon& c : bcon_) {
+            CHECK(c.r0 >= 0 && c.nm >= 1 && c.r0 + c.nm <= m && c.nd >= 0 && c.nd <= MAXM && c.nm <= MASK_ROWS,
+                  "flash batch: constrained segment rows %d + %d of %d", c.r0, c.nm, m);
+            if (c.nd > 0) CUDA_CHECK(cudaMemcpyAsync(svt_ + (size_t)c.slot * (MAXM + 1) + 1, c.dr, (size_t)c.nd * 4, cudaMemcpyHostToDevice, st_));
+            if (!p_.last()) continue;
+            CUDA_CHECK(cudaMemcpyAsync(mpool_d_ + (size_t)c.r0 * MASK_WORDS, c.mh, (size_t)c.nm * MASK_WORDS * 4, cudaMemcpyHostToDevice, st_));
+            for (int t = 0; t < c.nm; t++) bseg_h_[kBsegMr + c.r0 + t] = 1;
+            bmask_ = true;
+        }
+        bcon_.clear();
+    }
     bgap_te0_ = bgap_now();
     // [qfn-bdec5-admit] FLASH_EC_LATE (default 1; 0: in ec_tick): the expert-cache admissions (candidate scan, victims,
     // the copies) after the graph launch; the landed copies' table switch stays before it. The admitted groups' copies
@@ -802,17 +838,21 @@ void Worker::batch_launch(const int* slots, const int* bases, const int* lims, i
     // of the segment) in the head of the last stage (mode B: pipeline stages run batched steps only). Otherwise the
     // bound slot's mask belongs to its single steps.
     const bool con0 = con_;
-    con_ = nseg == 1 && p_.last() && slots[0] < (int)con_slot_.size() && con_slot_[slots[0]] != 0;
+    con_ = !bmask_ && nseg == 1 && p_.last() && slots[0] < (int)con_slot_.size() && con_slot_[slots[0]] != 0;
     CHECK(!con_ || m <= MASK_ROWS, "flash batch: a constrained step of %d rows (mask rows %d)", m, MASK_ROWS);
     float* const lp0 = lp_h_;
     lp_h_ = con_ ? lp_of(slots[0]) : nullptr;
+    // [q4-logprobs-batch] a logprobs slot in the batch (captured, not constrained): every row reduced on the device
+    lpb_ = false;
+    if (p_.last() && lpc_d_)
+        for (int i = 0; i < nseg; i++) lpb_ |= lp_slot_.at(slots[i]) && !con_slot_.at(slots[i]);
     // per-slot sampling: the bound slot's live parameters (counter) back to its row first, reloaded after the step
     bsamp_ = false;
     for (int i = 0; i < nseg; i++) bsamp_ |= sson_.at(slots[i]) != 0;
     if (bsamp_) CUDA_CHECK(cudaMemcpyAsync(spslot_ + cur_slot_, sp_, sizeof(SampleParams), cudaMemcpyDeviceToDevice, st_));
     // (the rows' layout is read from device tables: one graph per total row count; m = nseg * (k + 1) is the old key)
-    const long long key = ((long long)con_ << 40) | ((long long)(ragged ? m : 0) << 24) | ((long long)nseg << 16) | ((long long)k << 1) |
-                          (bsamp_ ? 1 : 0);
+    const long long key = ((long long)lpb_ << 43) | ((long long)bmask_ << 42) | ((long long)con_ << 40) | ((long long)(ragged ? m : 0) << 24) | ((long long)nseg << 16) |
+                          ((long long)k << 1) | (bsamp_ ? 1 : 0);
     if (!ev0_) { CUDA_CHECK(cudaEventCreate(&ev0_)); CUDA_CHECK(cudaEventCreate(&ev1_)); }
     CUDA_CHECK(cudaEventRecord(ev0_, st_));
     bgap_tg_ = bgap_now();
@@ -848,6 +888,19 @@ void Worker::batch_launch(const int* slots, const int* bases, const int* lims, i
         if (!ran && !(it->second && launch_graph(it->second))) batch_body(nseg, k, m);
     }
     bgap_tla_ = bgap_now();
+    // [q4-stop-ahead] the speculative rows after this step (the next step's verify drafts) to the host, in stream order
+    // (outside the graph; read after batch_finish's sync, before anything is launched ahead)
+    bwatch_last_ = bwatch_ && p_.last() && drh_;
+    if (bwatch_last_) CUDA_CHECK(cudaMemcpyAsync(drh_, svt_, slots_.size() * (MAXM + 1) * 4, cudaMemcpyDeviceToHost, st_));
+    bwatch_ = false;
+    // [q4-logprobs-batch] the rows' reduction (small) to the host the same way
+    lpb_last_ = lpb_;
+    if (lpb_) {
+        CUDA_CHECK(cudaMemcpyAsync(lpc_h_, lpc_d_, (size_t)m * LP_K * 2 * 4, cudaMemcpyDeviceToHost, st_));
+        CUDA_CHECK(cudaMemcpyAsync(lps_h_, lps_d_, (size_t)m * LP_PARTS * 2 * 8, cudaMemcpyDeviceToHost, st_));
+        CUDA_CHECK(cudaMemcpyAsync(lpx_h_, lpx_d_, (size_t)m * LP_K * 4, cudaMemcpyDeviceToHost, st_));
+    }
+    lpb_ = false;
     if (ec_late) ec_admit_late();
     pp_out_rows(pp_dout_, m);  // pipeline stage before the last: this stage's rows for the next one
     pp_hin_ = nullptr;
@@ -856,6 +909,7 @@ void Worker::batch_launch(const int* slots, const int* bases, const int* lims, i
     pp_skip_out_ = false;
     if (bsamp_) CUDA_CHECK(cudaMemcpyAsync(sp_, spslot_ + cur_slot_, sizeof(SampleParams), cudaMemcpyDeviceToDevice, st_));
     con_ = con0;
+    bmask_ = false;
     lp_h_ = lp0;
     CUDA_CHECK(cudaEventRecord(ev1_, st_));
 }
@@ -1016,7 +1070,20 @@ void Worker::batch_finish(int* out, int* cnt) {
         for (int j = 0; j < e[0]; j++) out[i * 64 + j] = e[1 + j];
         svpos_[bslots_[i]] += e[0];
         set_slot_prev_m(bslots_[i], e[0]);
+        // [q4-logprobs-batch] a logprobs slot's rows (emitted token j: row j of its segment) kept for lp_top
+        const int s = bslots_[i];
+        if (lpb_last_ && lp_slot_[s] && !con_slot_[s]) {
+            const int r0 = bsrow_h_[i], nr = std::min(e[0], bsrow_h_[i + 1] - r0);
+            lpst_c_[s].assign(lpc_h_ + (size_t)r0 * LP_K * 2, lpc_h_ + (size_t)(r0 + nr) * LP_K * 2);
+            lpst_s_[s].assign(lps_h_ + (size_t)r0 * LP_PARTS * 2, lps_h_ + (size_t)(r0 + nr) * LP_PARTS * 2);
+            lpst_x_[s].assign(lpx_h_ + (size_t)r0 * LP_K, lpx_h_ + (size_t)(r0 + nr) * LP_K);
+            lpst_n_[s] = nr;
+            if (lpdbg_d_ && lp_host_[s])  // (FLASH_LP_CHECK: the same rows in full, debug)
+                CUDA_CHECK(cudaMemcpy(lp_host_[s], lpdbg_d_ + (size_t)r0 * (p_.voc1 - p_.voc0),
+                                      (size_t)std::min(nr, (int)MASK_ROWS) * (p_.voc1 - p_.voc0) * 4, cudaMemcpyDeviceToHost));
+        }
     }
+    lpb_last_ = false;
     nf_check("batch step", 0);
     static const bool js = env_int("FLASH_JOBSTAT", 0);
     if (js && bgpu_ms_.size() % 50 == 0) {  // mean expert-group jobs per MoE call on this card, by row count

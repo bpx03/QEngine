@@ -342,6 +342,11 @@ a conversation that leaves its slot is prefilled again on its next turn. This ho
 in host RAM holds only the conversations in the slots, it does not replace the archive. `QE_HOST_BASE_GB` (6) changes the share counted for the
 server process.
 
+**Replicas (Qwen4 `--replicas N`).** Each replica plans 1/N of the machine (the reserve and the shared n-gram table
+counted once) and gets 1/N of the default archive and pinned prompts: 24 + 4 GB each with two replicas. A
+`FLASH_KV_ARCHIVE_GB` / `FLASH_PREFIX_GB` you set applies to each replica as typed (`FLASH_KV_ARCHIVE_GB=24` with two
+replicas takes 48 GB in total).
+
 **Keeping RAM free for other programs: two settings, used at different times.**
 
 | setting | when it acts | what it does | raise it when |

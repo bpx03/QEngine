@@ -26,6 +26,7 @@ std::mutex g_wd_mu;
 QeWdHost* g_wd = nullptr;           // host pointer
 int g_wd_dev[8] = {-1, -1, -1, -1, -1, -1, -1, -1};  // rank -> CUDA device
 int g_wd_ngpu = 0;
+int g_wd_cp_base = 8;  // [wd-cp-id] first rank that names a D3 C worker (8: none)
 
 int budget_ms_env() {
     static const int v = [] {
@@ -50,14 +51,15 @@ const char* site_name(unsigned s) {
                                       "kv-split decode softmax stats flag",
                                       "kv-split prefill softmax stats flag",
                                       "attn_pkp work queue (same GPU)",
-                                      "Flash-Next QSA exchange flags (q / partials / indexer, n-gram stage)",
-                                      "Flash-Next row all-gather flags / acks"};
+                                      "Flash engine QSA exchange flags (q / partials / indexer, n-gram stage)",
+                                      "Flash engine row all-gather flags / acks",
+                                      "D3 C-worker exchange flag (k_cp_wait: the peer C worker's push of a layer)"};
     return s < kWdSites ? n[s] : "?";
 }
 
 int dev_of(int rank) { return rank >= 0 && rank < 8 && g_wd_dev[rank] >= 0 ? g_wd_dev[rank] : rank; }
 
-void crumbs_print(bool query_streams);
+void crumbs_print(bool query_streams, bool once = true);
 // Prints the records; true when a GPU timed out (the error is the watchdog's).
 bool wd_report_host() {
     if (!g_wd) return false;
@@ -108,7 +110,7 @@ bool wd_report_host() {
         const volatile QeWdRec& x = g_wd->rec[r];
         if (x.kind && x.peer >= 0 && x.peer < g_wd_ngpu) votes[x.peer]++;
         if (r == first) continue;
-        if (x.kind == 0) silent.push_back(r);
+        if (x.kind == 0 && r < g_wd_cp_base) silent.push_back(r);  // (an idle C worker records nothing)
         else if (x.peer >= 0)
             fprintf(stderr, "qengine:   GPU%d (rank %d) %s in %s (for GPU%d), expected 0x%x\n", dev_of(r), r,
                     x.kind == 1 ? "timed out" : "was waiting, stopped by the abort,", site_name(x.site), dev_of(x.peer), x.want);
@@ -221,6 +223,17 @@ void qe_wd_init(int rank, int device) {
         fprintf(stderr, "[watchdog] rank %d device %d: %zu modules, budget %u ticks\n", rank, device, wd_setters().size(), d.budget);
 }
 
+void qe_wd_cp_alias(int device) {
+    std::lock_guard<std::mutex> lk(g_wd_mu);
+    for (int r = 0; r < 2; r++)
+        if (g_wd_dev[r] == device) {
+            g_wd_dev[2 + r] = device;
+            g_wd_ngpu = std::max(g_wd_ngpu, 3 + r);
+            g_wd_cp_base = 2;
+            if (env_str("QE_WD_DEBUG")) fprintf(stderr, "[watchdog] D3 C worker on device %d: rank %d\n", device, 2 + r);
+        }
+}
+
 void qe_fatal_begin() {
     if (g_wd && !g_wd->abort) g_wd->abort = 0xFFu;  // peers' waits trap at their next check
 }
@@ -297,10 +310,11 @@ void qe_wd_unstream(int id, void* stream) {  // [q4-i59] a stream about to be de
     }
 }
 void qe_wd_crumbs_print() { crumbs_print(false); }
+void qe_wd_streams_dump() { crumbs_print(true, false); }  // [cp-stall] (any number of times; queries the streams)
 namespace {
-void crumbs_print(bool query_streams) {
+void crumbs_print(bool query_streams, bool only_once) {
     static std::atomic<int> once{0};
-    if (once.exchange(1)) return;
+    if (only_once && once.exchange(1)) return;
     const long long now = now_ns_wd();
     // stream states: -1 = not queried / no answer before the deadline, 0 idle, 1 busy, 2 error. Shared with a detached
     // thread that may outlive the deadline (it then writes into a block nobody reads any more: leaked on purpose).
@@ -340,7 +354,8 @@ void crumbs_print(bool query_streams) {
             const int v = q->st[i][j].load();
             ss += v == 0 ? " idle" : v == 1 ? " busy" : v == 2 ? " error" : " ?";
         }
-        fprintf(stderr, "qengine:   worker %d GPU%d host: last launch '%s' (%lld, %lld), %lld launches, %.1f s ago; streams:%s\n", i,
+        const char* kind = i >= kWdCrumbCp ? "D3 C worker on card" : "worker";
+        fprintf(stderr, "qengine:   %s %d GPU%d host: last launch '%s' (%lld, %lld), %lld launches, %.1f s ago; streams:%s\n", kind, i >= kWdCrumbCp ? i - kWdCrumbCp : i,
                 c.dev.load(), w ? w : "-", c.a.load(), c.b.load(), c.n.load(), w ? (now - c.t_ns.load()) / 1e9 : 0.0,
                 ss.empty() ? " -" : ss.c_str());
     }

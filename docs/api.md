@@ -33,8 +33,10 @@ tool-call token is masked, so the model answers in text), `required` (Anthropic 
 `{"type": "function", "function": {"name": ...}}`, Anthropic `{"type": "tool", "name": ...}`): the answer starts with
 that call after any thinking. Enforced in the engine: `none` bans the tool-call token in the normal decode path, so
 such a reply keeps its batching and speculative drafts and runs as fast as `auto` (with `logprobs` it is masked on the
-constrained path instead). A forced call runs through its thinking and the call header on the same masks as structured
-output (on Flash-Next such a reply steps outside the batch until then). Calls to other tools than a named one are
+constrained path instead). A forced call on Qwen4 and Flash-Next thinks under the same token ban (the tool-call token,
+the end tokens), so its thinking also keeps batching and drafts, and the call header is then written as forced tokens
+inside the batched step; only where several tool names share a start does the name take a few masked steps. With
+`logprobs` (and on the 27B) the thinking and the header run on the same masks as structured output. Calls to other tools than a named one are
 dropped. Client stop sequences do not cut a forced reply before its call is complete; they
 apply after it. Under `none` a call the model writes out as plain text is text and arrives in `content`. An
 unknown name, or a forcing choice without tools or together with `response_format`, is a 400.
@@ -60,8 +62,14 @@ tool calls has not been measured here.
 are the target model's own next-token distribution: raw logits through log-softmax over the full vocabulary, before
 temperature, top-p, top-k, min-p and penalties, never a draft head's. Steering, when used, is included. `content` covers
 only the tokens of `content`, not reasoning or tool-call tokens; with `logprobs` the non-streamed `content` is not stripped,
-so the entries join to it. Such a request decodes one token per step without draft speedup, about 3x slower, and while it
-runs a normal reply beside it drops to about 0.4-0.45 of its speed alone. In `pp` the numbers carry the mode's own
+so the entries join to it. On Qwen4 and Flash-Next (`tp`) such a request decodes inside the batched step with the other
+conversations, with its speculative drafts, at the speed of a normal reply, and the others keep theirs; the GPU reduces
+each of its rows to the top 64 tokens per card and the log-sum-exp over the vocabulary (the same numbers as a log-softmax
+over the full row). On Qwen4 the tokens its INT4-screen head rescores (the screen's best candidates, among them the
+greedy pick) carry their exact BF16 logits, as on the 27B, so a greedy reply's top entry is the emitted token. Like a greedy reply's text the values follow the batched step's kernels, so they can change in
+the low digits with the other conversations in the batch (`FLASH_LP_BATCH=0`: the old path). With structured output or a
+`tool_choice` constraint, in `pp`, and on the 27B, such a request decodes one token per step without draft speedup,
+about 3x slower, and while it runs a normal reply beside it drops to about 0.4-0.45 of its speed alone. In `pp` the numbers carry the mode's own
 rounding, so use `tp` for KL-grade measurements. On the 27B the top 64 values of each row are exact BF16 logits; the
 normaliser also sums the INT4 screen's values for the rest of the vocabulary (log-prob error about 0.01 at most).
 Prompt logprobs and `/v1/completions` are not available.
@@ -127,8 +135,10 @@ itself). Before 1.3.6 the end token was never counted.
 
 **Cost of the forced tokens.** They are verified like drafts, up to 4 per step on Flash-Next and up to 8 on the 27B,
 together with MTP and lookup drafts. On the 27B a constrained request stays in the batched step with the others. On
-Flash-Next a constrained step (a forced close, and structured output in general) runs as a step of its own, so with
-several conversations decoding at once it adds steps the others wait for. A request without a budget that never
+Qwen4 and Flash-Next the forced close is a sequence of forced tokens in the batched step, and a structured-output reply
+also decodes inside the batched step (its masks apply to its own rows); while such a reply decodes, the batch is not
+queued ahead of the server, so the other conversations run a few percent slower than without it (`logprobs` replies
+with structured output still step alone). A request without a budget that never
 reaches the tail decodes exactly as before.
 
 ### Empty replies are sampled again

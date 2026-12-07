@@ -90,6 +90,20 @@ add_custom_target(qe_build_id ALL
 string(REPLACE ";" "," QE_ARCH_STR "${CMAKE_CUDA_ARCHITECTURES}")
 add_compile_definitions(QE_CUDA_ARCHS="${QE_ARCH_STR}")
 find_package(CUDAToolkit REQUIRED)
+# [win] native Windows build (MSVC + nvcc), Qwen4 engine only (flash_run_q35 / qflash_q35): the POSIX shims of
+# src/compat/win come first on the include path, qe_win_compat.h is included first in every translation unit, and
+# qe_posix_win.cpp implements them. Nothing changes for the Linux build.
+if(WIN32)
+  include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/src/compat/win)
+  set(QE_WIN_COMPAT_H ${CMAKE_CURRENT_SOURCE_DIR}/src/compat/win/qe_win_compat.h)
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/FI${QE_WIN_COMPAT_H}> $<$<COMPILE_LANGUAGE:CXX>:/bigobj>
+                      $<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus> $<$<COMPILE_LANGUAGE:CXX>:/Zc:preprocessor>
+                      $<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+  set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --pre-include ${QE_WIN_COMPAT_H} -Xcompiler=/bigobj,/Zc:__cplusplus,/Zc:preprocessor,/utf-8")
+  set(QE_WIN_SRC ${CMAKE_CURRENT_SOURCE_DIR}/src/compat/win/qe_posix_win.cpp)
+else()
+  set(QE_WIN_SRC)
+endif()
 
 file(GLOB KERNELS CONFIGURE_DEPENDS src/kernels/*.cu)
 add_library(qengine SHARED ${KERNELS} src/capi.cpp src/config.cpp src/safetensors.cpp src/model.cpp src/dflash.cpp src/engine.cpp src/build_id.cpp)
@@ -100,7 +114,7 @@ add_dependencies(qengine qe_build_id)  # qe_build.txt next to the library is cur
 
 # Qwen3.8-Flash-Next engine (preview)
 # kernels + safetensors without the 27B engine / C API (libqflash must not export libqengine's qe_* symbols)
-add_library(qkernels OBJECT ${KERNELS} src/safetensors.cpp)
+add_library(qkernels OBJECT ${KERNELS} src/safetensors.cpp ${QE_WIN_SRC})
 target_include_directories(qkernels PUBLIC src)
 add_executable(qe_w8q src/tools/qe_w8q.cu src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
 add_dependencies(qe_w8q qe_build_id)
@@ -126,6 +140,10 @@ foreach(t flash_run_q35 qflash_q35)
   target_include_directories(${t} PRIVATE src ${CMAKE_BINARY_DIR}/gen)
   target_link_libraries(${t} PRIVATE CUDA::cudart CUDA::cuda_driver)
   add_dependencies(${t} qe_build_id)
+  if(WIN32)  # [win] the C API of the DLL (a shared object exports everything on Linux)
+    set_target_properties(${t} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+    target_link_libraries(${t} PRIVATE psapi)
+  endif()
 endforeach()
 
 # CPU unit tests of the comm rules and the exchange flag protocol (no GPU): ctest

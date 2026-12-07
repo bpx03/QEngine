@@ -239,7 +239,7 @@ class Profile:
                                                 or tj.get("decoder") != FLASH_DECODER):
             tj["pre_tokenizer"] = FLASH_PRETOKENIZER
             tj["decoder"] = FLASH_DECODER
-            notes.append("pre-tokenizer patched to Qwen3.8-Flash-Next")
+            notes.append("pre-tokenizer patched")
         if not notes:
             return text, path
         return json.dumps(tj, ensure_ascii=False), path + " (" + ", ".join(notes) + ")"

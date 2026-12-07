@@ -37,6 +37,9 @@ inline std::atomic<long long>& charged() {
 }
 
 inline size_t meminfo_kb(const char* key) {
+#ifdef _WIN32  // [win] no /proc: the same keys from the Win32 memory status
+    return (size_t)qe_win_meminfo_kb(key);
+#endif
     FILE* f = fopen("/proc/meminfo", "r");
     if (!f) return 0;
     char line[256];

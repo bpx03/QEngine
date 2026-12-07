@@ -73,7 +73,8 @@ prompt, so a second question about the same long document starts from the cache 
 of 5.7 s; as the system prompt: 0.06 s). `FLASH_CP_CKPT=0` turns the D3 checkpoints off.
 
 When other processes hold GPU memory at start, the server checks whether D3's prefill workers still fit after the TP2
-load; if not, it starts in plain TP2 and says so in the log (`FLASH_CP_FIT=0` skips the check).
+load; if not, it starts in plain TP2, gives that memory to the KV pool and the expert cache, and says so in the log
+(`FLASH_CP_FIT=0` skips the check).
 
 Turn it off: `FLASH_PP_CP=0` (TP2 prefill for every prompt) or `FLASH_PAR=tp`. Threshold: `FLASH_CP_MIN_TOKENS`
 (default 6144), and `FLASH_CP_MIN_TOKENS_BUSY` while others decode (default 4097; 0 = the same threshold in both cases). With two conversations decoding, a 5K-token prompt starts after 0.50 s instead of 0.76 s with TP2 prefill (their tokens come about every 16 ms instead of 7 ms during that half second). Stream priorities off: `FLASH_CP_PRIO=0`. Reserved SMs: `FLASH_CP_SMRES=0` off, a higher value gives the others faster decode and the long prompt a slower prefill.
@@ -178,6 +179,14 @@ QEngine 1.7.2 with the DFlash2 drafter, December 5, 2026; every other row: the 1
 | 8 conversations, tok/s | 783.1 | 857.0 | 1,098.7 | 1,229.6 |
 | 16 conversations, tok/s | - | - | 1,560.0 | 1,603.0 |
 | 4 × 64K conversations, tok/s | 503.6 | 558.5 | 841.6 | 898.7 |
+
+Several conversations at once with 1.7.4 (thinking closes inside the batched step, structured output / logprobs / stop sequences stay in it): checkpoint A-KF, the same concurrency probe (greedy, 256-token prompts and replies, thinking on), the 1.7.4 release build, December 7, 2026:
+
+| conversations | 1 card A-KF, tok/s | 2 cards A-KF, tok/s |
+|---|---:|---:|
+| 4 | 650.8 | 875.2 |
+| 8 | 872.4 | 1,295.2 |
+| 16 | - | 1,680.9 |
 
 ## Limits
 

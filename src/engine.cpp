@@ -2116,8 +2116,15 @@ void Engine::HostPool::start(size_t budget, size_t slab) {
             }
             // a slow registration (host memory pressure: issue #32 field data 6-16 s per GB instead of ~0.1 s): the next
             // one would hold the jobs back as long, so pinning pauses 30 s, doubling to 8 min (as Flash-Next's pinner;
-            // the limit: 1 s per GB of slab, at least 1 s)
-            if (reg_ms > std::max(1000.0, sz / 1e6)) {
+            // the limit: 1 s per GB of slab, at least 1 s), only on a host that is short of memory ([q4-pinpause],
+            // host_pressure.h slow_pin_is_pressure): on a host with room a slow one is contention, pinning goes on
+            const bool slow = reg_ms > std::max(1000.0, sz / 1e6);
+            if (slow && !qe_memp::slow_pin_is_pressure()) {
+                printf("archive pool: a slab registration took %.1f s (MemAvailable %.1f GB, no host memory pressure): pinning "
+                       "goes on\n", reg_ms / 1e3, qe_hostmem::available() / 1e9), fflush(stdout);
+                slow_n = 0;
+                cur = slab;
+            } else if (slow) {
                 const int pause_s = 30 << std::min(slow_n++, 4);
                 cur = std::min(slab, (size_t)1 << 30);
                 printf("archive pool: a slab registration took %.1f s (host memory pressure; MemAvailable %.1f GB): pinning "

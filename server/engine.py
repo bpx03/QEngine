@@ -62,6 +62,7 @@ SIGS = {
     "qe_start_finish_slot": (c_int, [c_void_p, c_int]),
     "qe_num_prefills": (c_int, [c_void_p]),
     "qe_prefill_pos": (c_int, [c_void_p, c_int]),
+    "qe_prefill_piped": (c_int, [c_void_p, c_int]),
     "qe_set_lookahead": (None, [c_void_p, c_int]),
     "qe_set_concurrent": (None, [c_void_p, c_int]),
     "qe_resume": (None, [c_void_p, c_int]),
@@ -88,9 +89,13 @@ SIGS = {
     "qe_spec_io": (ctypes.POINTER(ctypes.c_int32), [c_void_p, c_int]),
     "qe_constrain": (None, [c_void_p, c_int, c_int]),
     "qe_constrained": (c_int, [c_void_p, c_int]),
+    "qe_force": (c_int, [c_void_p, c_int, P_int, c_int]),
     "qe_ban_tokens": (None, [c_void_p, c_int, P_int, c_int]),
+    "qe_cut_after": (c_int, [c_void_p, c_int, c_int]),
     "qe_logits_capture": (None, [c_void_p, c_int, c_int]),
     "qe_logits_read": (c_int, [c_void_p, c_int, c_int, ctypes.POINTER(c_float)]),
+    "qe_logits_batched": (c_int, [c_void_p, c_int]),
+    "qe_logits_top": (c_int, [c_void_p, c_int, c_int, P_int, ctypes.POINTER(c_float), P_double]),
     "qe_start_mm": (c_int, [c_void_p, P_int, c_int, c_int, c_u64, c_int, c_void_p, c_int, P_int, c_int]),
     "qe_lookup_corpus": (None, [c_void_p, P_int, c_int]),
     "qe_set_steering": (c_int, [c_void_p, c_int, c_float]),
@@ -150,7 +155,8 @@ GROUPS = {
     "vision": ("qe_start_mm", "qe_start_begin"),
 }
 SINGLE = ("qe_par_info", "qe_host_mem_info", "qe_graph_info", "qe_set_exit_hook", "qe_vocab", "qe_num_slots", "qe_pool_tokens", "qe_kv_in_ram", "qe_can_admit", "qe_pause_for", "qe_set_limit", "qe_warmup",
-          "qe_reset", "qe_set_lookahead", "qe_ban_tokens")
+          "qe_reset", "qe_set_lookahead", "qe_ban_tokens", "qe_force", "qe_cut_after",
+          "qe_logits_batched", "qe_logits_top")
 
 
 def bind(lib):
@@ -464,6 +470,11 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
             return 0 if slot in self._pending else -1
         return self.lib.qe_prefill_pos(self.h, int(slot))
 
+    def prefill_piped(self, slot):
+        """[q4-d3poll] True while the engine's pipeline (Qwen4 D3) runs the slot's prompt with no TP work for it: decode
+        steps may be launched ahead beside it."""
+        return "qe_prefill_piped" in self.fns and bool(self.lib.qe_prefill_piped(self.h, int(slot)))
+
     def step(self):
         """One decoding step; returns 1..k+1 new tokens."""
         n = self.lib.qe_spec_step(self.h, self._buf)
@@ -766,6 +777,11 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
     def constrained(self, slot):
         return bool(self.lib.qe_constrained(self.h, int(slot)))
 
+    def force(self, slot, ids):
+        """[forced-batch] the slot's next tokens are ids (qe_force; [] drops the rest): True when the engine took them."""
+        a = (ctypes.c_int * max(1, len(ids)))(*[int(t) for t in ids])
+        return bool(self.lib.qe_force(self.h, int(slot), a, len(ids)))
+
     def ban_tokens(self, slot, ids):
         """[tool-choice-ban] tokens the slot's reply never gets (qe_ban_tokens: after start_begin; the slot stays on the
         normal decode path: batched, run ahead, with its drafts); [] clears it (the next start does too)."""
@@ -773,10 +789,42 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         a = (ctypes.c_int * max(1, len(ids)))(*[int(t) for t in ids])
         self.lib.qe_ban_tokens(self.h, int(slot), a, len(ids))
 
+    def cut_after(self, slot, tok):
+        """[q4-tc-batch] a step of the slot ends its tokens at tok (qe_cut_after; the rows past it are undone, nothing is
+        launched ahead after it); tok < 0 turns it off. True when the engine took it."""
+        if "qe_cut_after" not in self.fns:
+            return False
+        return bool(self.lib.qe_cut_after(self.h, int(slot), int(tok)))
+
     def capture_logits(self, slot):
         """OpenAI logprobs: the slot decodes constrained with every token allowed (one token per step unless drafts are
         planned, never ahead) and keeps the target head's raw logits; ends with the constraint."""
         self.lib.qe_logits_capture(self.h, int(slot), 1)
+
+    def logits_batched(self, slot):
+        """[q4-logprobs-batch] the captured logprobs slot steps unconstrained in the batched launch (qe_logits_batched; its
+        rows reduced on the device, read with logits_top); True when the engine took it."""
+        if "qe_logits_batched" not in self.fns:
+            return False
+        return bool(self.lib.qe_logits_batched(self.h, int(slot)))
+
+    def logits_top(self, slot, row):
+        """Row `row` of a batched logprobs slot's last step: (ids, vals, lse) with the merged top candidates (descending)
+        and the log-sum-exp over the vocabulary (logprob = val - lse); None: not a batched row (use logits_row);
+        False: no such row."""
+        import numpy as np
+        if "qe_logits_top" not in self.fns:
+            return None
+        if getattr(self, "_lpt", None) is None:
+            self._lpt = (np.empty(64, dtype=np.int32), np.empty(64, dtype=np.float32), ctypes.c_double())
+        ids, vals, lse = self._lpt
+        n = self.lib.qe_logits_top(self.h, int(slot), int(row), ids.ctypes.data_as(P_int),
+                                   vals.ctypes.data_as(ctypes.POINTER(c_float)), ctypes.byref(lse))
+        if n == 0:
+            return None
+        if n < 0:
+            return False
+        return ids[:n].copy(), vals[:n].copy(), lse.value
 
     def logits_row(self, slot, row):
         """Raw logits (float32, token order) that emitted token `row` of the slot's last step was chosen from; None: no such row."""

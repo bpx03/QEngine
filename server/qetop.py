@@ -7,8 +7,12 @@ import argparse
 import json
 import select
 import sys
-import termios
-import tty
+if sys.platform == "win32":  # [win] no termios / tty: keys from the console with msvcrt
+    import msvcrt
+    termios = tty = None
+else:
+    import termios
+    import tty
 import time
 import urllib.error
 import urllib.request
@@ -291,8 +295,9 @@ def main():
     # keys: l = language, Ctrl+R = reset session stats, q = quit (stdin in cbreak mode when it is a terminal:
     # ICANON off, so ^R (0x12) is not taken by the line discipline's REPRINT and arrives as a byte)
     fd = sys.stdin.fileno() if sys.stdin.isatty() else None
-    old = termios.tcgetattr(fd) if fd is not None else None
-    if fd is not None:
+    win = termios is None  # [win] (a console reads single keys without a mode change)
+    old = termios.tcgetattr(fd) if fd is not None and not win else None
+    if fd is not None and not win:
         tty.setcbreak(fd)
     note, note_until = None, 0.0
     try:
@@ -309,16 +314,23 @@ def main():
                     if fd is None:
                         time.sleep(end - time.time())
                         break
-                    if select.select([sys.stdin], [], [], max(end - time.time(), 0))[0]:
+                    if win:  # [win] poll the console every 50 ms
+                        if not msvcrt.kbhit():
+                            time.sleep(min(0.05, max(end - time.time(), 0)))
+                            continue
+                        k = msvcrt.getwch().lower()
+                    elif select.select([sys.stdin], [], [], max(end - time.time(), 0))[0]:
                         k = sys.stdin.read(1).lower()
-                        if k == "q":
-                            return
-                        if k == "\x12":  # Ctrl+R
-                            note, note_until = reset_stats(a.url), time.time() + 2.0
-                            break
-                        if k == "l":
-                            LANG = "en" if LANG == "pl" else "pl"
-                            break
+                    else:
+                        continue
+                    if k == "q":
+                        return
+                    if k == "\x12":  # Ctrl+R
+                        note, note_until = reset_stats(a.url), time.time() + 2.0
+                        break
+                    if k == "l":
+                        LANG = "en" if LANG == "pl" else "pl"
+                        break
     finally:
         if old is not None:
             termios.tcsetattr(fd, termios.TCSADRAIN, old)

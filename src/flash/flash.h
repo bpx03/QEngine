@@ -57,7 +57,12 @@ inline thread_local bool tl_cp_thread = false;
 // [q4cp-smres] D3: SMs per card kept free of the C workers' prefill kernels while TP ranks decode (FLASH_CP_SMRES;
 // 0 = off: the C workers use every SM). Default 16 (stall test 91K, 2 decoders: others' median gap 23.5 -> 15.8 ms,
 // worst 128 -> 87 ms, TTFT 5.68 -> 6.4-6.55 s; 8: 19.3 ms / 6.03 s, 24: 13.2 ms / 7.58 s)
-#ifdef QE_Q35
+#if defined(QE_Q35) && defined(_WIN32)
+// [win] WDDM: a C worker in a green-context partition next to the TP ranks' decode (collectives spinning on host flags)
+// stalled the decode past the watchdog (2 decoders + a 72K D3 prompt, run 2 of 3); without the partition 3 of 3 ran
+// (others' median gap ~57 ms): off by default on Windows
+inline int cp_smres() { static const int k = env_int("FLASH_CP_SMRES", 0); return k; }
+#elif defined(QE_Q35)
 inline int cp_smres() { static const int k = env_int("FLASH_CP_SMRES", 16); return k; }
 #else
 inline int cp_smres() { static const int k = env_int("FLASH_CP_SMRES", 0); return k; }  // (QFN D3 is opt-in and unmeasured: off unless set)
@@ -66,7 +71,10 @@ inline int cp_smres() { static const int k = env_int("FLASH_CP_SMRES", 0); retur
 // C workers keep the SMs free while it is recent. Stamped only once a C worker holds a partition (g_cp_part_live).
 inline std::atomic<long long> g_tp_launch_ms{0};
 inline std::atomic<bool> g_cp_part_live{false};
+// [cp-pace] D3 over host memory, this prompt's batches host-paced per layer (eager; TP work runs beside them, no gate)
+inline std::atomic<bool> g_cp_pace{false};
 struct Xchg;  // flash_kernels.cuh: a QSA exchange (receive buffers, flags, counters)
+struct CpEnt;  // flash.cu: one buffer of the context-parallel push table
 // block unions of the QSA prefill attention's row groups (flash_pfq.cuh k_qpf_union): U[g], ublk[g][QP_UMAX], um[g][QP_UMAX]
 struct QpUnion {
     int* U = nullptr;
@@ -581,6 +589,8 @@ public:
     void cp_band_init(Worker* tp);             // after alloc_state: the fixed part's line, the TP pool's idle limit
     unsigned cp_step();                         // the step counter now (the one-card count before the next batch)
     unsigned cp_clipped();                      // pushes clipped at a buffer end since cp_begin (0: none)
+    void cp_stall_dump(const char* tag);        // [cp-stall] host mode: this worker's per-layer push flags + batch args (no device call)
+    void cp_pace_wait(int li, unsigned want);   // [cp-pace] host waits for the peer's push of layer li
     // [q4cp-tp] TP rank: the prompt's state from the C worker c that ran the last batch (any card): this rank's owned
     // K / V / scale rows, indexer blocks and key ring of every QSA layer (+ MTP), its heads' DeltaNet state and conv
     // history, the PLE history, the step counter and the MTP chain row (2-D copies, peer copies for the other card)
@@ -615,6 +625,11 @@ public:
     // below it (lend_fits); a pipelined prefill takes it (stage_take: resident copies again and scratch zeroed when the
     // TP rank wrote into the band since the last take), else the prompt prefills TP-wise.
     static void set_pp_lend(int dev, size_t bytes);
+    // [q4-d3off-kvgrow] D3 starts: alloc_state calls gate(ctx, dev, fit) once per rank after the band decision (fit: the
+    // band fits the KV pool, or the pool is not VRAM-sized); true = D3 off (the gate freed this card's hold): the pool is
+    // sized again. All ranks call it (a barrier). nullptr: no gate
+    using D3Gate = bool (*)(void* ctx, int dev, bool fit);
+    static void set_d3_gate(D3Gate g, void* ctx) { s_d3_gate_ = g; s_d3_ctx_ = ctx; }
     // [q4-hogfix] while on (this thread): a load-time out-of-memory in dalloc throws std::bad_alloc instead of the clean
     // exit, so the D3 C workers' load can fall back to plain TP2 (pp_hybrid_init)
     static void set_load_oom_throw(bool on);
@@ -630,6 +645,11 @@ public:
     // fx pieces go back first (ec_fx_shed, before any resident chunk moves) and come back when the others give the
     // memory up (vram_regrow, after the chunks)
     int ec_add_free(const char* why);
+    // [q4-d3off-kvgrow] after ec_add_free: the VRAM free above the load margin (this worker's share of the card), the cold
+    // groups still without a device copy, and whether the KV pool was sized from the VRAM left ([q35-kvauto])
+    size_t idle_bytes() const;
+    int ec_uncached() const;
+    bool kv_auto() const { return kv_auto_; }
     static size_t stage_arena_bytes(int l0, int l1, bool last, bool mtp, int ctx, int ng, int brows = 4096);
     void set_arena(const Worker* tp);
     bool lend_fits(long long ctx_abs) const;           // TP rank: the KV rows of positions < ctx_abs (and all regions) below the band
@@ -842,6 +862,26 @@ public:
     void lp_read(int slot, int row, float* out);
     bool constrained() const { return con_; }
     void upload_mask(const unsigned* host, int rows);
+    // [q4-grammar-batch] grammar-constrained segments of the next batch_launch (the slot steps in the batch instead of
+    // alone): its first row in the launch, mask rows (nm, from the caller's pinned [rows][MASK_WORDS] buffer) and its
+    // planned drafts (nd, pinned; written into the slot's speculative row, so the segment verifies them). Consumed by
+    // the next batch_launch (never by a launch ahead: constrained slots are never launched ahead)
+    struct BCon { int slot, r0, nm, nd; const unsigned* mh; const int* dr; };
+    void set_bcon(const BCon* v, int n) { bcon_.assign(v, v + n); }
+    // [q4-stop-ahead] the next batch_launch copies every slot's speculative row (its next step's verify drafts) to a
+    // pinned host buffer after its step (stream order, no sync): read with fin_row after its batch_finish
+    void set_bwatch(bool on) { bwatch_ = on; }
+    bool fin_rows() const { return bwatch_last_; }
+    const int* fin_row(int slot) const { return drh_ + (size_t)slot * (MAXM + 1); }
+    // [q4-logprobs-batch] a logprobs slot leaves the constrained single path and steps in the batched launch: its slot
+    // stays captured (lp_slot_), unconstrained. A batched step with such a slot reduces every row's raw target logits on
+    // the device (before masks / bans / the exact rescore): this card's top kTopK (value, token) and LP_PARTS partial
+    // (max, sum of exp(x - max)); lp_top: row `row` of the slot's last batched step (0: none)
+    static constexpr int LP_PARTS = 8, LP_K = 64;  // (LP_K = kTopK)
+    void set_lp_batched(int slot);
+    // exact[LP_K]: per candidate, its exact BF16 value when the INT4-screen head rescored it for the row, else NaN
+    // (review L1: the emitted greedy token is the best rescored one)
+    int lp_top(int slot, int row, float* cand, double* part, float* exact) const;
     // [tool-choice-ban] static token ban of a slot (tool_choice none): ids[0, n) get -inf on every target-head row of the
     // slot (single / batched / prefill heads, greedy and sampled, so drafts with them are rejected like any mismatch);
     // n = 0 clears it. The first ban of the process drops every cached graph once (the heads then hold the ban kernel,
@@ -1055,7 +1095,10 @@ public:
     // batched speculative steps over several slots (flash_batch.cuh): segment i = slot slots[i] (KV region at period
     // bases[slot] for every slot), k drafts each, at most lims[i] of them accepted; out[i * 64 ..] / cnt[i] per segment
     // [q35-lookup] rows (optional): rows of each segment (1 + its drafts, <= MAXP; default k + 1), <= MAXM in all
-    void batch_launch(const int* slots, const int* bases, const int* lims, int nseg, int k, const int* rows = nullptr);
+    // [forced-batch] fo (optional): per row of the step, the token that row emits whatever the head says (-1: none; the
+    // rows of a forced segment: its forced tokens, every draft accepted up to its limit; qe_force)
+    void batch_launch(const int* slots, const int* bases, const int* lims, int nseg, int k, const int* rows = nullptr,
+                      const int* fo = nullptr);
     void batch_finish(int* out, int* cnt);
     // [qfn-bdec4-ahead] a batched step launched ahead and not wanted: wait for it, keep nothing (it committed the rows of
     // the step before it); slot_spec_reset: the slot's speculative rows from the host's view (as spec_init does for the
@@ -1071,9 +1114,10 @@ public:
     // the launch ahead saves every slot's speculative rows first; a drop restores the dropped slots' rows from that copy
     // (the same drafts verified next, so the next step's rows are those the dropped one had: output unchanged), with
     // nothing pending to commit (the dropped step committed it)
-    void batch_launch_ahead(const int* slots, const int* bases, const int* lims, int nseg, int k, const int* rows = nullptr) {
+    void batch_launch_ahead(const int* slots, const int* bases, const int* lims, int nseg, int k, const int* rows = nullptr,
+                            const int* fo = nullptr) {
         bsave_ = true;
-        batch_launch(slots, bases, lims, nseg, k, rows);
+        batch_launch(slots, bases, lims, nseg, k, rows, fo);
         bsave_ = false;
     }
     void slot_spec_restore(int s);
@@ -1168,6 +1212,11 @@ private:
     std::vector<int> ban_inv_;         // token -> this card's local row (-1: not on this card), built at the first ban
     void ban_apply(int m, int n, const int* rows);  // ban_any_: the m head rows' banned tokens (logits_ width n) -> -inf
     bool con_ = false;                 // the bound slot is grammar-constrained
+    std::vector<BCon> bcon_;           // [q4-grammar-batch] constrained segments of the next batch_launch (set_bcon)
+    bool bmask_ = false;               // the batch being launched has mask rows (graph key bit)
+    const int* mrows_ = nullptr;       // device mask flag per head row (bseg_d_ + kBsegMr) while such a batch's head runs
+    unsigned* mpool_d_ = nullptr;      // [MAXM][MASK_WORDS] mask rows of a batch (row r: head row r), allocated at start-up
+    void mask_rows_apply(int m, int n, const int* map);  // mrows_: rows with a flag keep only their mask's tokens
     std::vector<char> con_slot_;
     std::vector<float*> lp_host_;      // logprobs: per slot, pinned [MASK_ROWS][vocab slice]; kept once allocated
     std::vector<char> lp_slot_;
@@ -1179,6 +1228,25 @@ private:
                                               cudaMemcpyDeviceToHost, st_));
     }
     bool lp_on() const { return con_ && lp_h_; }
+    // [q4-stop-ahead] pinned [slots][MAXM + 1] speculative rows after a watched batched step (set_bwatch)
+    int* drh_ = nullptr;
+    bool bwatch_ = false, bwatch_last_ = false;
+    // [q4-logprobs-batch] device reduction of a batched step's rows (lpb_: during a launch with a batched logprobs slot)
+    float* lpc_d_ = nullptr;           // [MAXM][kTopK][2] (value, token as int bits), sorted descending
+    double* lps_d_ = nullptr;          // [MAXM][LP_PARTS][2] (max, sum exp(x - max))
+    float* lpx_d_ = nullptr;           // [MAXM][kTopK] exact (rescored) values of the list entries, NaN: screen only
+    float* lpc_h_ = nullptr;           // pinned copies of all three, written after the step (outside its graph)
+    double* lps_h_ = nullptr;
+    float* lpx_h_ = nullptr;
+    bool lpb_ = false, lpb_last_ = false;
+    std::vector<std::vector<float>> lpst_c_;   // per slot: its rows of the last batched step with the reduction
+    std::vector<std::vector<double>> lpst_s_;
+    std::vector<std::vector<float>> lpst_x_;
+    std::vector<int> lpst_n_;
+    void lp_reduce(int m, int n);  // (in the target head, right after its gemv: raw logits; local ids)
+    // after the head's exact rescore (ws: the INT4-screen candidates, else none): the entries' exact values, ids -> tokens
+    void lp_done(int m, int n, const int* map, const H4Ws* ws, int R);
+    float* lpdbg_d_ = nullptr;         // FLASH_LP_CHECK=1 (debug): the raw rows too, for qe_logits_read (full-row check)
     std::map<long long, cudaGraphExec_t> cgraph_;  // constrained step graphs (sampling, selection, kv, kd)
     SampleParams* spslot_ = nullptr;  // per slot (device): the bound slot's live copy is sp_
     std::vector<char> sson_;          // per slot: sampling on (temperature > 0)
@@ -1212,10 +1280,25 @@ private:
     size_t cptab_n_ = 0;
     std::vector<int> cpoff_;       // [LAYERS + 2] entry ranges per layer (LAYERS: the MTP layer)
     cudaStream_t cpst_ = nullptr;
+    std::atomic<int> cp_hw_{-1}, cp_hp_{-1};  // [cp-stall] last layer whose wait / push the host thread has enqueued (this batch)
     cudaEvent_t cpev_ = nullptr, cpjn_ = nullptr;
     bool cp_set_ = false;          // cp_next called for the coming batch
     void cp_wait(int li);
     void cp_push(int li);
+    // [cp-host] D3 without peer access (WDDM / no P2P): each push goes into this worker's pinned, mapped host staging
+    // (one slot per table entry, sized for a whole batch), the batch's rows into cph_hdr_ and the layer's seq into
+    // cph_flag_ (host memory both cards map); the peer waits on that flag and copies the slots into its own buffers
+    // (k_cp_pull, from cp_wait). Off (P2P stores into the peer, as before) whenever the cards have peer access.
+    bool cph_ = false;
+    char* cph_stage_ = nullptr;          // pinned mapped staging of this worker's pushes
+    size_t cph_bytes_ = 0;
+    unsigned* cph_flag_ = nullptr;       // [LAYERS + 1] pinned mapped: the seq of each layer's pushed state
+    long long* cph_hdr_ = nullptr;       // [LAYERS + 1][2] pinned mapped: (first row, rows) of each layer's push
+    std::vector<long long> cph_slot_;    // [entries] staging offset of each table entry (+1: the end)
+    int cph_rows_ = 0;                   // rows of the largest batch a slot holds
+    void* cptab_pull_ = nullptr;         // device CpEnt table: the peer's slots -> this worker's buffers
+    void cp_host_stage();                // (cp_link, host mode) the staging for this worker's pushes
+    void cp_table(std::vector<CpEnt>& t, std::vector<int>& off) const;  // the push table: this worker's buffers -> the peer's
     // [q35-d3-ckpt] the state copy (cp_snap_init): device buffer, its CpEnt table (kind 0 entries), entry ranges per layer
     // (LAYERS: the MTP layer), per-layer offsets of S / conv history / PLE history / key tail in it (-1: none)
     char* snap_ = nullptr;
@@ -1244,8 +1327,9 @@ private:
     bool sv_live_ = false;           // vtok_ / posd_ / hist2_ hold the bound slot's state (else its stash row does)
     int *kvrb_d_ = nullptr, *kvrb_h_ = nullptr;  // [slots] KV region start row
     // [kBsegWords]: segment slots [MAXM], accept limits [MAXM], row starts [MAXM + 1] ([q35-lookup]), identity row starts
-    // (one row per segment: the MTP chain passes) [MAXM + 1]
-    static constexpr int kBsegId = 3 * MAXM + 1, kBsegWords = 4 * MAXM + 2;
+    // (one row per segment: the MTP chain passes) [MAXM + 1], [forced-batch] forced output token per row [MAXM] (-1: none)
+    // [q4-grammar-batch] mask flag per row [MAXM] (1: the row's mask is row r of mpool_d_)
+    static constexpr int kBsegId = 3 * MAXM + 1, kBsegFo = 4 * MAXM + 2, kBsegMr = 5 * MAXM + 2, kBsegWords = 6 * MAXM + 2;
     int *bseg_d_ = nullptr, *bseg_h_ = nullptr;
     int* bsrow_h_ = nullptr;         // bseg_h_ + 2 * MAXM (host view of the row starts)
     int* rjb_ = nullptr;             // [MAXM] draft index of each row (k_bmeta)
@@ -1293,6 +1377,13 @@ private:
     std::atomic<std::thread::id> vtid_{};  // the serving thread of this worker (the only one that moves its chunks)
     double vback_ = 0;                   // no staging before this time (mode A: the pipeline held the moves)
     bool vhost_short_logged_ = false;
+    // [i71-vision-lend] free bytes before the first lend of an episode (vram_lend while nothing was host-backed; -1: none
+    // pending): the way back may fill the card down to that level (below the low mark when the card ran there before),
+    // else the groups the encoder borrowed stayed host-backed (read zero-copy every step) until a restart. vlend_sum_:
+    // free + own device bytes then; untracked growth during the episode (lazily made engine workspaces / graphs, what
+    // torch keeps) lowers that level by as much (as it lowers the free memory without a lend) instead of keeping as many
+    // lent groups host-backed
+    long long vlend_free_ = -1, vlend_sum_ = 0;
     std::vector<const Worker*> card_peers_;  // [q4-vram-cw] (card_peer_add)
     long long card_peer_bytes(long long* slack) const;
 public:
@@ -1358,6 +1449,15 @@ private:
     unsigned* nfl_h_ = nullptr;
     unsigned* nfl_d_ = nullptr;
     void nf_layer(int li, int m);
+    // [i73-sm120] FLASH_NF_SITES=1 (debug, testers): the first (layer, site) whose buffer holds a non-finite value, checked
+    // after every projection / mixer / MoE / PLE / MTP stage of the decode forward (one tiny kernel per site); printed
+    // once when it first appears (any launch, guard or not). [0] first code, [1] hits, [2] launches with a hit
+    unsigned* nfs_h_ = nullptr;
+    unsigned* nfs_d_ = nullptr;
+    unsigned nfs_seen_ = 0;
+    int nfs_li_ = 0;
+    void nfs(const void* p, size_t n, int kind, int site);  // kind 0 f32, 1 bf16, 2 f16
+    void nfs_report(const char* what, int pos);
     unsigned take_nf() { const unsigned m = nf_pending_; nf_pending_ = 0; return m; }
     void put_nf(unsigned m) { nf_pending_ |= m; }  // (flags taken out by take_nf back; pipeline prefill flow)
     int batch_rps() const { return brps_; }
@@ -1759,6 +1859,9 @@ private:  // block unions of the prefill attention row groups (flash_pfq.cuh k_q
     void set_card_share(double f) { card_share_ = std::clamp(f, 0.05, 1.0); }
     void set_card_workers(int n) { card_workers_ = std::max(1, n); }  // workers on this card (the graph budget is split)
   private:
+    static D3Gate s_d3_gate_;
+    static void* s_d3_ctx_;
+    bool kv_auto_ = false;  // [q4-d3off-kvgrow] the KV pool sizing from the VRAM left ran (alloc_state, [q35-kvauto])
     int dev_, max_ctx_, rows_ = 0;  // owned KV rows per card (the pool: logical rows when streaming)
     // KV streaming (FLASH_KV_STREAM): rows_ = logical pool rows (FLASH_KV_STREAM_CTX positions, host memory), srows_ =
     // rows of one sequence of max_ctx (selection buffers, device K / V arrays: block cache + expert-cache tail),
