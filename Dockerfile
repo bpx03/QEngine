@@ -37,6 +37,12 @@ RUN mkdir -p /src/dsv4out \
          CXX=g++ OUT=/src/build_dsv4 bash src/dsv4/build.sh \
          && cp /src/build_dsv4/libqdsv4.so /src/dsv4out/; \
        fi
+# Hy4-flash engine (libqhy4.so; src/hy4/build.sh, distro GCC 13, sm_86 code): built when the source tree has it
+RUN mkdir -p /src/hy4out \
+    && if [ -f src/hy4/build.sh ]; then \
+         CXX=g++ OUT=/src/build_hy4 bash src/hy4/build.sh \
+         && cp /src/build_hy4/libqhy4.so /src/build_hy4/hy4_run /src/hy4out/; \
+       fi
 # gpt-oss-120B engine (libqgptoss.so; src/gptoss/build.sh with the distro GCC 13, sm_86 code only): built when the
 # source tree has it; the library lands in /src/gptossout (empty otherwise)
 RUN mkdir -p /src/gptossout \
@@ -102,6 +108,8 @@ COPY --from=build /src/build/qe_build.txt ./build/qe_build.txt
 # base image lacks: the matching libcublas package is installed only when one of the libraries below was built
 COPY --from=build /src/dsv4out/ ./build_dsv4/
 COPY --from=build /src/dsv4data/ ./data/
+# Hy4-flash engine (server default path build_hy4/libqhy4.so); it links cuBLAS / cuBLASLt too
+COPY --from=build /src/hy4out/ ./build_hy4/
 # gpt-oss-120B engine (server default path build_gptoss/libqgptoss.so); it links cuBLAS too
 COPY --from=build /src/gptossout/ ./build_gptoss/
 # GLM-5.3-Flash engine (server default path build/libqglm.so) and its data files (tools/glm/); it links cuBLAS too
@@ -109,10 +117,10 @@ COPY --from=build /src/glmout/ ./
 # Inkling-2-Mini engine (server default path build_srv/libqinkling.so); it links cuBLAS too
 COPY --from=build /src/inklingout/ ./build_srv/
 # the build hash next to every engine library (server/app.py reads qe_build.txt beside the loaded library; without it
-# the DSV4 / gpt-oss / Inkling start-up line and /api/stats said 'build unknown')
-RUN for d in build_dsv4 build_gptoss build_srv; do [ -d "$d" ] && cp build/qe_build.txt "$d/"; done; true
-RUN if [ -f build_dsv4/libqdsv4.so ] || [ -f build_gptoss/libqgptoss.so ] || [ -f build/libqglm.so ] \
-       || [ -f build_srv/libqinkling.so ]; then \
+# the DSV4 / Hy4 / gpt-oss / Inkling start-up line and /api/stats said 'build unknown')
+RUN for d in build_dsv4 build_hy4 build_gptoss build_srv; do [ -d "$d" ] && cp build/qe_build.txt "$d/"; done; true
+RUN if [ -f build_dsv4/libqdsv4.so ] || [ -f build_hy4/libqhy4.so ] || [ -f build_gptoss/libqgptoss.so ] \
+       || [ -f build/libqglm.so ] || [ -f build_srv/libqinkling.so ]; then \
       apt-get update && apt-get install -y --no-install-recommends \
         "libcublas-$(echo "$CUDA_VERSION" | cut -d. -f1-2 | tr . -)" \
       && rm -rf /var/lib/apt/lists/*; \
