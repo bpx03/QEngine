@@ -234,7 +234,7 @@ int main(int argc, char** argv) {
         DIR* d = opendir(model.c_str());
         for (dirent* e; (e = readdir(d));) {
             std::string n = e->d_name;
-            if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors" && n.rfind("mtp", 0) != 0) st.open(model + "/" + n);
+            if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors" && n.rfind("mtp", 0) != 0) st.open_scanned(model + "/" + n, "flash_run: ");
         }
         closedir(d);
     }
@@ -244,6 +244,34 @@ int main(int argc, char** argv) {
 #ifdef QE_Q35
     flash_pp::ckpt_grp_bytes() = (double)g_grp_bytes;  // [q35-int6-rev L5] one source (flash.h GRP_BYTES4 / GRP_BYTES6)
 #endif
+    {  // [small-vram] the decision of qe_create (flash_pp::small_vram_pick, review L6); flash_run keeps --ctx as given
+#ifdef QE_Q35
+        const bool q4 = true;
+#else
+        const bool q4 = false;
+#endif
+        g_small_card() = false;
+        g_slots_pick() = 0;
+        if (test_vram_gb() > 0) printf("FLASH_TEST_VRAM_GB=%g: test emulation of a %g GiB card (not for real use)\n", test_vram_gb(), test_vram_gb());
+        cudaDeviceProp pr{};
+        size_t f = 0, t = 0;
+        int cur = 0;
+        const bool okp = cudaGetDeviceProperties(&pr, devs[0]) == cudaSuccess;
+        if (cudaGetDevice(&cur) == cudaSuccess && cudaSetDevice(devs[0]) == cudaSuccess && cudaMemGetInfo(&f, &t) == cudaSuccess) (void)cudaSetDevice(cur);
+        (void)cudaGetLastError();
+        const double tot = vram_total_for_mode(okp ? (double)pr.totalGlobalMem : 0.0);
+        const flash_pp::SmallPick sp = flash_pp::small_vram_pick(q4, env_int("FLASH_SMALL_VRAM", 1) != 0, (int)devs.size(), kv_ram_mode(), tot,
+                                                                 (double)f, ctx, env_set("FLASH_MAX_SEQS") ? env_int("FLASH_MAX_SEQS", 16) : 0);
+        if (sp.on) {
+            g_small_card() = true;
+            g_slots_pick() = sp.slots;
+            printf("small-VRAM mode: GPU%d %.1f GiB (%.1f GiB free), %d sequence slots, %s, expert cache decay %g / %d copies\n", devs[0],
+                   tot / 1073741824.0, f / 1073741824.0, std::clamp(max_seqs_env(), 1, kMaxSlots),
+                   env_int("FLASH_DFLASH", 0) ? "DFlash2 on (FLASH_DFLASH=1)" : "MTP drafts", env_double("FLASH_EC_DECAY", 0.99), env_int("FLASH_EC_COPIES", 64));
+        } else if (env_set("FLASH_SMALL_VRAM") || test_vram_gb() > 0) {
+            printf("small-VRAM mode off: %s; FLASH_SMALL_VRAM / FLASH_TEST_VRAM_GB have no effect\n", sp.why);
+        }
+    }
     SafeTensors mst;  // MTP: BF16 dense parts + the INT4 experts
     bool use_mtp = kdraft > 0;
     if (use_mtp) {

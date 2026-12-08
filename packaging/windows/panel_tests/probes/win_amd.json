@@ -1,0 +1,30 @@
+{
+ "os": "windows",
+ "adapters": [
+  {
+   "name": "AMD Radeon RX 7900 XTX",
+   "maker": "Advanced Micro Devices, Inc.",
+   "pnp": "",
+   "vramGB": null
+  }
+ ],
+ "nvidia": {
+  "smi": false,
+  "gpus": []
+ },
+ "hags": 2,
+ "ramGB": 64.0,
+ "drives": [
+  {
+   "path": "C:\\",
+   "freeGB": 180.0,
+   "totalGB": 1000.0
+  },
+  {
+   "path": "D:\\",
+   "freeGB": 1650.0,
+   "totalGB": 4000.0
+  }
+ ],
+ "modelsDiskFreeGB": 1650.0
+}

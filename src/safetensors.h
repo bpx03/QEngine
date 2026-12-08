@@ -37,6 +37,15 @@ public:
     // only != nullptr: register just these names (an index that maps a name to this file); shadow: this file's tensors
     // replace earlier ones of the same name on purpose (GLM_MTP_FILE: tuned weights), no duplicate check
     void open(const std::string& path, const std::set<std::string>* only = nullptr, bool shadow = false);
+    // [st-skip] the directory scans (Flash-Next / Qwen4: every *.safetensors but mtp*): a name that cannot be a shard (a
+    // dangling symlink, e.g. the conversion's BF16 n-gram shards model-00016-of-00017.safetensors left as a link to the
+    // converting host; not a regular file; on Windows a link file: reparse point, or a small file without a safetensors
+    // header) is skipped with a warning naming it. A tensor the model needs from it then fails by name. A regular file
+    // that is damaged (cannot open, bad header, truncated) still fails the start, naming the file (ws3_review #3).
+    // Returns false and the reason in *why
+    static bool usable(const std::string& path, std::string* why);
+    // open() if usable(), else the warning on stderr (tag: the log prefix); false when skipped
+    bool open_scanned(const std::string& path, const char* tag);
     ~SafeTensors();
     bool has(const std::string& name) const { return tensors_.count(name) != 0; }
     const TensorInfo& get(const std::string& name) const;

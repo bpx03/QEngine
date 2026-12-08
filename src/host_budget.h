@@ -34,6 +34,7 @@
 // No CUDA dependency: tests/host_budget_unit.cpp builds this header with a plain C++ compiler.
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstdio>
 #include <string>
 #include <chrono>
@@ -67,6 +68,13 @@ struct In {
     // Flash-Next FLASH_KV=ram: the pool in host RAM (bytes; 0: KV in VRAM). want: the pool asked for (FLASH_KV_RAM_TOKENS,
     // at least one window); seats: FLASH_MAX_SEQS x the window; one: one window (the floor). tok: bytes per token
     double kv_want = 0, kv_seats = 0, kv_one = 0, kv_tok = 13520;
+    // [win-pin-cap] host memory the GPUs may map, per card (bytes; 0: no such limit, Linux). Under WDDM every pinned +
+    // mapped (portable) buffer is mapped into each card of the process, and the cards' mappings together stop at about the
+    // adapters' non-local (system memory) budget: past it cudaHostRegister / the next driver call fail with out of memory
+    // (2 cards: the archive pool stopped at 22.4 GB next to 85.5 GB pinned at start, then cudaMemGetInfo failed). What is
+    // pinned (experts, the pinned n-gram table, the KV pool in RAM, the engine's buffers, the archive + prefixes) must fit
+    // it; the RAM margin does not apply to it (it is not host RAM).
+    double pin_cap = 0;
 };
 
 struct Out {
@@ -132,7 +140,14 @@ inline Out plan(const In& in) {
     o.room_now = avail - mnow;
     // the machine's size decides; what is free right now only warns (review M1: a process alive at boot must not fix the
     // budgets low until a restart, the runtime guard holds the archive back while memory is short)
-    const double r = o.room - in.experts, rn = o.room_now - in.experts;
+    const double r_ram = o.room - in.experts, rn = o.room_now - in.experts;
+    // [win-pin-cap] what may still be pinned after the experts (infinite without a cap: the plan is the RAM plan, exactly)
+    const double rc = in.pin_cap > 0 ? in.pin_cap - in.fixed - in.experts : std::numeric_limits<double>::infinity();
+    const double r = std::min(r_ram, rc);
+    if (rc < 0)
+        o.warn.push_back(fmt("the host-backed experts (%.1f GB) and the engine's buffers (%.1f GB) alone exceed the host memory a "
+                             "card may map (%.1f GB, WDDM): the load may fail; add cards or VRAM", in.experts / GB, in.fixed / GB,
+                             in.pin_cap / GB));
     // pinned at load and never reduced. The size is an estimate: no refusal here, a warning. If the model can load it runs;
     // the guard of the pins (host_mem.h pin_fits, real sizes) stops the load only when the memory is really not there
     o.experts_short = in.experts > 0 && rn < 0;
@@ -164,8 +179,9 @@ inline Out plan(const In& in) {
             o.why.push_back(fmt("n-gram table not pinned: %.1f GB + a %.1f GB KV pool of one window > %.1f GB", in.ngram / GB, k1 / GB,
                                 std::max(0.0, fb) / GB) +
                             " free after the experts (room and MemAvailable - margin); read from the page cache instead (staged rows)");
-            // the pool as large as fits again, next to the page cache's share for the table's hot rows (12 GB)
-            kv = std::clamp(std::floor((fb - 12 * GB) / in.kv_tok) * in.kv_tok, k1, kw);
+            // the pool as large as fits again, next to the page cache's share for the table's hot rows (12 GB); that share is
+            // host RAM, not pinned: it does not come out of what the cards may map (ws3_review #4; no cap: fb - 12 GB)
+            kv = std::clamp(std::floor(std::min(std::min(r_ram, rn) - 12 * GB, rc) / in.kv_tok) * in.kv_tok, k1, kw);
         }
         if (kv < kw) {
             o.reduced = true;
@@ -199,8 +215,10 @@ inline Out plan(const In& in) {
             o.ngram_pinned = false;
         } else {
             // room for a minimal archive next to the pinned table (8 GB), else the page cache serves the table
+            // [win-pin-cap] under the cap the archive floor applies to host RAM only: within what the cards may map the
+            // pinned table comes first, the archive + prefixes get what is left (they are optional, the table serves every step)
             const double floor_ = arch_on ? std::min(8 * GB, in.arch_def + in.pref_def) : 0.0;
-            o.ngram_pinned = in.ngram + floor_ <= r;
+            o.ngram_pinned = in.ngram + floor_ <= r_ram && in.ngram <= rc;
             if (o.ngram_pinned && in.ngram > rn)
                 o.warn.push_back(fmt("MemAvailable is short right now (%.1f GB free above the margin after the experts) for "
                                      "the pinned n-gram table (%.1f GB): pinned if it fits when it is read, else read from the "
@@ -212,18 +230,27 @@ inline Out plan(const In& in) {
                                      in.ngram / GB, fit / GB));
             } else if (!o.ngram_pinned) {
                 o.reduced = true;
+                if (in.ngram > rc)  // [win-pin-cap]
+                    o.why.push_back(fmt("n-gram table not pinned: %.1f GB > %.1f GB the cards may still map after the experts "
+                                        "and the engine's buffers (WDDM); read from the page cache instead (staged rows)",
+                                        in.ngram / GB, rc / GB));
+                else
                 o.why.push_back(fmt("n-gram table not pinned: %.1f GB + a %.0f GB archive floor > %.1f GB of room after the "
                                     "experts; read from the page cache instead (staged rows, as FLASH_NGRAM_PIN=0)",
                                     in.ngram / GB, floor_ / GB, r / GB));
             }
         }
     }
+    if (o.ngram_pinned && in.ngram > rc)  // [win-pin-cap] (ws3_review #4) pinned anyway (no other way to serve it, or set)
+        o.warn.push_back(fmt("the pinned n-gram table (%.1f GB) exceeds the %.1f GB the cards may still map after the experts "
+                             "and the engine's buffers (WDDM cap %.1f GB): its registration may fail; add cards or VRAM",
+                             in.ngram / GB, std::max(0.0, rc) / GB, in.pin_cap / GB));
     o.avail_short = o.experts_short || (o.ngram_pinned && in.ngram > rn) ||
                     (kvr && std::min((in.ngram_user != 0 ? in.ngram : 0.0) + in.kv_want, r) > rn);  // (plan_wait: a previous
                     // server exiting; only when the machine's room would hold more than what is free now, review L4)
     o.kv = kv;
     o.pinned = in.experts + (o.ngram_pinned ? in.ngram : 0.0) + kv;
-    double left = r - (o.ngram_pinned ? in.ngram : 0.0) - kv;
+    double left = r_ram - (o.ngram_pinned ? in.ngram : 0.0) - kv;
     if (in.ngram > 0 && !o.ngram_pinned) {  // the mapped table's hot rows: half of what is left, at most 12 GB
         o.ngram_cache = floor01(std::min(12 * GB, std::max(0.0, left) / 2));
         left -= o.ngram_cache;
@@ -232,6 +259,8 @@ inline Out plan(const In& in) {
     // planned to the reserve alone reached ~110 GB RSS with the pinned n-gram table, the archive and the prefixes, and
     // swapped; all ranks stalled 51.6 s in a launch)
     left = std::max(0.0, left - mnow);
+    // [win-pin-cap] and they are pinned: within what the cards may still map (the page cache share is not pinned)
+    left = std::max(0.0, std::min(left, rc - (o.ngram_pinned ? in.ngram : 0.0) - kv));
     // 3. archive + pinned prefixes
     const bool au = in.arch_user >= 0, pu = in.pref_user >= 0;
     double a = au ? in.arch_user : in.arch_def, p = pu ? in.pref_user : in.pref_def;
@@ -309,6 +338,7 @@ inline std::string line(const In& in, const Out& o) {
     if (in.cg_limit > 0) s += fmt(", cgroup limit %.1f GB (%.1f GB anonymous in it)", in.cg_limit / GB, in.cg_anon / GB);
     s += fmt(", reserve %.1f GB (OS + desktop)", o.reserve / GB);
     s += fmt(", server base %.1f GB", in.base / GB);
+    if (in.pin_cap > 0) s += fmt(", host memory the cards may map %.1f GB per card (WDDM)", in.pin_cap / GB);
     if (in.fixed > 0) s += fmt(", engine buffers %.1f GB", in.fixed / GB);
     if (in.qfn) {
         s += fmt("; experts in host memory %.1f GB (estimate)", in.experts / GB);

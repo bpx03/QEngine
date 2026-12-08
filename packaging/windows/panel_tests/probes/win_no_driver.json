@@ -1,0 +1,36 @@
+{
+ "os": "windows",
+ "adapters": [
+  {
+   "name": "NVIDIA GeForce RTX 3080",
+   "maker": "NVIDIA",
+   "pnp": "",
+   "vramGB": null
+  },
+  {
+   "name": "Microsoft Basic Display Adapter",
+   "maker": "Microsoft",
+   "pnp": "",
+   "vramGB": null
+  }
+ ],
+ "nvidia": {
+  "smi": false,
+  "gpus": []
+ },
+ "hags": null,
+ "ramGB": 64.0,
+ "drives": [
+  {
+   "path": "C:\\",
+   "freeGB": 180.0,
+   "totalGB": 1000.0
+  },
+  {
+   "path": "D:\\",
+   "freeGB": 1650.0,
+   "totalGB": 4000.0
+  }
+ ],
+ "modelsDiskFreeGB": 1650.0
+}

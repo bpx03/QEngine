@@ -132,6 +132,8 @@ void qe_ws_oom_throw(bool on);
 // (card, buffer) keeps its first block (the TP rank's; a growth past it allocates as usual). Returns the bytes freed.
 // Load time only
 size_t qe_ws_release_more(int dev);
+// [small-fix] (review L5) every reservation of the card (load time, a failed small-VRAM load: nothing has taken one yet)
+size_t qe_ws_release_dev(int dev);
 void gemm_set_sk_maxparts(int n);  // (bench) cap of the stream-K split count, 0 = default
 // Persisted GEMM tuning table (gemm.cu TuneStore): model = fingerprint of the weights; enables it
 // (QE_TUNE_FILE=path / off). defer on: this thread's new choices are saved once, when it is turned off.

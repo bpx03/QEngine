@@ -1,0 +1,701 @@
+"""Linux / any-OS test of the QEngine panel (no GPU): starts the real panel process with stubbed hardware facts and
+checks its API, pages, a real small Hugging Face download with pause / resume / crash-resume / update / delete,
+the engine update check + installer download against a stand-in GitHub API, and the server start / chat
+streaming / stop through a real llama-swap with a stand-in model server.
+
+Usage: python3 test_panel.py --python PY [--llama-swap PATH] [--only NAME,...] [--work DIR]
+  --python      the interpreter that runs the panel (needs huggingface_hub)
+  --llama-swap  a llama-swap binary for this OS (the server / chat part is skipped without it)
+Prints PASS / FAIL per check and 'N of M passed'; exit 1 on any failure.
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PANEL = os.path.join(HERE, "..", "payload", "panel", "qengine_panel.py")
+PROBES = os.path.join(HERE, "probes")
+TINY = "hf-internal-testing/tiny-random-gpt2"     # public, about 12.5 MB in 9 files
+results = []
+
+
+def check(cond, what):
+    results.append((bool(cond), what))
+    print(("  PASS  " if cond else "  FAIL  ") + what, flush=True)
+    return bool(cond)
+
+
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def req(port, path, body=None, header=True, timeout=30, raw=False, host=None):
+    data = None if body is None else json.dumps(body).encode()
+    h = {"Content-Type": "application/json"}
+    if header and body is not None:
+        h["X-QEngine-Panel"] = "1"
+    if host:
+        h["Host"] = host
+    r = urllib.request.Request("http://127.0.0.1:%d%s" % (port, path), data=data, headers=h,
+                               method="POST" if body is not None else "GET")
+    try:
+        with urllib.request.urlopen(r, timeout=timeout) as resp:
+            b = resp.read()
+            return resp.status, (b if raw else json.loads(b or b"{}"))
+    except urllib.error.HTTPError as e:
+        b = e.read()
+        try:
+            return e.code, json.loads(b)
+        except ValueError:
+            return e.code, b
+
+
+class Panel:
+    def __init__(self, py, work, name, probe=None, env=None):
+        self.port = free_port()
+        self.data = os.path.join(work, "data-" + name)
+        os.makedirs(self.data, exist_ok=True)
+        self.env = dict(os.environ, QE_PANEL_DATA=self.data, QE_PANEL_ROOT=os.path.join(work, "root"),
+                        HF_HUB_DISABLE_TELEMETRY="1")
+        self.env.pop("QE_PANEL_PROBE", None)
+        if probe:
+            self.env["QE_PANEL_PROBE"] = os.path.join(PROBES, probe + ".json")
+        self.env.update(env or {})
+        self.py = py
+        self.p = None
+
+    def start(self, settings=None):
+        if settings is not None:
+            # never the default port 9292: a real llama-swap may run there on a development machine
+            settings.setdefault("listen", "127.0.0.1:%d" % free_port())
+            settings.setdefault("metricsPort", free_port())
+            with open(os.path.join(self.data, "settings.json"), "w") as f:
+                json.dump(settings, f)
+        self.log = open(os.path.join(self.data, "panel-test.log"), "ab")
+        self.p = subprocess.Popen([self.py, PANEL, "--no-browser", "--port", str(self.port)], env=self.env,
+                                  stdout=self.log, stderr=subprocess.STDOUT)
+        t0 = time.time()
+        while time.time() - t0 < 20:
+            try:
+                with open(os.path.join(self.data, "panel.port")) as f:
+                    self.port = int(f.read())
+                if req(self.port, "/api/ping", timeout=2)[1].get("app") == "qengine-panel":
+                    return True
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.2)
+        return False
+
+    def stop(self, kill=False):
+        if self.p and self.p.poll() is None:
+            if kill:
+                self.p.kill()
+            else:
+                self.p.send_signal(signal.SIGTERM)
+            try:
+                self.p.wait(10)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+                self.p.wait(5)
+        try:
+            os.remove(os.path.join(self.data, "panel.port"))
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- scenarios: hardware probes
+SCEN = {
+    # probe: (gpu check status, {model id: runnable}, recommended, text that must be in some reason)
+    "win_3x3090": ("ok", {"qwen4-akf": True, "qwen3.8-27b": True, "qwen3.8-flash-next": True, "glm-5.3-flash": False},
+                   "qwen4-akf", "Not in the Windows package"),
+    "win_amd": ("fail", {"qwen4-akf": False, "qwen3.8-27b": False}, None, "AMD Radeon RX 7900 XTX"),
+    "win_laptop_igpu": ("ok", {"qwen4-akf": True, "qwen3.8-27b": False}, "qwen4-akf", "Too little VRAM: needs 24 GB per card, this computer has 8 GB"),
+    "win_8gb": ("ok", {"qwen4-akf": True, "qwen3.8-27b": False}, "qwen4-akf", "Too little VRAM"),
+    "win_16gb": ("ok", {"qwen4-akf": True, "qwen3.8-flash-next": False}, "qwen4-akf", "Needs 2 NVIDIA cards"),
+    "win_old_driver": ("ok", {"qwen4-akf": False}, None, "NVIDIA driver too old (supports CUDA 12.3, needs 13.1)"),
+    "win_low_disk": ("ok", {"qwen4-akf": False, "qwen3.8-27b": True}, "qwen3.8-27b", "Not enough disk space"),
+    "win_gtx1080": ("fail", {"qwen4-akf": False}, None, "GTX 1080 is older than the RTX 30 series"),
+    "win_no_driver": ("fail", {"qwen4-akf": False}, None, "The NVIDIA driver is not installed"),
+    "win_1x3090_display": ("ok", {"qwen4-akf": True, "qwen3.8-flash-next": False}, "qwen4-akf", "Needs 2 NVIDIA cards"),
+}
+
+
+def test_scenarios(py, work):
+    print("== hardware scenarios (stubbed probes)")
+    for probe, (gstat, runnable, rec, text) in SCEN.items():
+        p = Panel(py, work, probe, probe=probe)
+        if not check(p.start({"modelsDir": os.path.join(work, "models-" + probe)}), "%s: panel starts" % probe):
+            continue
+        try:
+            _, s = req(p.port, "/api/system")
+            g = next((c for c in s["checks"] if c["id"] == "gpu"), {})
+            check(g.get("status") == gstat, "%s: card check is '%s' (%s)" % (probe, gstat, g.get("title")))
+            _, m = req(p.port, "/api/models")
+            by = {e["id"]: e for e in m["models"]}
+            bad = [k for k, v in runnable.items() if by[k]["runnable"] != v]
+            check(not bad, "%s: runnable as expected%s" % (probe, (" (differs: %s)" % bad) if bad else ""))
+            r = [e["id"] for e in m["models"] if e["recommended"]]
+            check(r == ([rec] if rec else []), "%s: recommended %s (got %s)" % (probe, rec, r))
+            texts = " | ".join([e["reason"] + " " + (e.get("comingSoon") or "") for e in m["models"]] +
+                               [c["detail"] for c in s["checks"]])
+            check(text in texts, "%s: plain reason contains %r" % (probe, text))
+            greyed = [e for e in m["models"] if not e["runnable"]]
+            check(all(e["reason"] for e in greyed), "%s: every greyed-out model says why (%d of %d)" %
+                  (probe, sum(1 for e in greyed if e["reason"]), len(greyed)))
+            shown = [su for e in m["models"] if e["runnable"] for su in [e["setup"]] + e["otherSetups"]]
+            check(all("P2P on" not in (su.get("speedSource") or "") for su in shown) and
+                  all(not su.get("speedText") or su.get("speedSource") for su in shown),
+                  "%s: no GPU-P2P numbers shown, every speed names its source" % probe)
+            if probe in ("win_1x3090_display", "win_3x3090"):
+                want = 1 if probe == "win_1x3090_display" else 2
+                check(by["qwen4-akf"]["setup"]["cards"] == want and by["qwen3.8-27b"]["setup"]["cards"] == want,
+                      "%s: the %d-card setup is shown first (Qwen4, 27B)" % (probe, want))
+            if probe in ("win_8gb", "win_16gb", "win_1x3090_display"):  # [small-fix] the small-VRAM setup picked by itself
+                su = by["qwen4-akf"]["setup"]
+                want = {"win_8gb": "1 card with 8 GB (small-VRAM mode, automatic)",
+                        "win_16gb": "1 card with 16 GB (small-VRAM mode, automatic)", "win_1x3090_display": "1 card, 262K context"}[probe]
+                check(su["label"] == want and su["profile"] == "qe-q4-262k" and
+                      not any(x["profile"] == "qe-q4-262k" for x in by["qwen4-akf"]["otherSetups"]),
+                      "%s: Qwen4 setup '%s' (profile qe-q4-262k, no same-profile alternatives)" % (probe, su["label"]))
+                if probe != "win_1x3090_display":
+                    check("memory limited to" in su["speedSource"] and "Linux" in su["speedSource"] and su["speedNote"],
+                          "%s: speed labelled '%s' with the server note" % (probe, su["speedSource"]))
+            if probe == "win_laptop_igpu":
+                check(any(c["id"] == "gpu-other" and "Intel" in c["detail"] for c in s["checks"]),
+                      "laptop: the Intel iGPU is named as not used")
+        finally:
+            p.stop()
+
+
+# ---------------------------------------------------------------- pages + security
+def test_pages(py, work):
+    print("== static pages, API endpoints, request guards")
+    p = Panel(py, work, "pages", probe="win_3x3090")
+    check(p.start({"modelsDir": os.path.join(work, "models-pages")}), "panel starts")
+    try:
+        for path, needle in (("/", b"<title>QEngine</title>"), ("/app.js", b"pageChat"), ("/md.js", b"QEMarkdown"),
+                             ("/app.css", b".chat"), ("/icon.svg", b"<svg")):
+            code, b = req(p.port, path, raw=True)
+            check(code == 200 and needle in b, "GET %s" % path)
+        for path in ("/api/ping", "/api/system", "/api/models", "/api/server", "/api/server/logs", "/api/chat/models",
+                     "/api/connect", "/api/updates", "/api/settings"):
+            code, j = req(p.port, path)
+            check(code == 200 and isinstance(j, dict) and "error" not in j, "GET %s" % path)
+        code, _ = req(p.port, "/../qepanel/app.py", raw=True)
+        check(code == 404, "no files outside static/ (path traversal -> %d)" % code)
+        code, _ = req(p.port, "/api/settings", body={"updateChecks": False}, header=False)
+        check(code == 403, "POST without the panel header refused (%d)" % code)
+        code, _ = req(p.port, "/api/ping", host="evil.example:%d" % p.port)
+        check(code == 403, "foreign Host header refused (DNS rebinding) (%d)" % code)
+        code, j = req(p.port, "/api/settings", body={"port": 80})
+        check(code == 200 and not j["ok"], "settings: port 80 refused with a message")
+        code, j = req(p.port, "/api/settings", body={"modelsDir": "relative/path"})
+        check(not j["ok"], "settings: relative models folder refused")
+        code, j = req(p.port, "/api/settings", body={"gpus": "0,7"})
+        check(not j["ok"] and "no card 7" in " ".join(j["errors"]), "settings: card 7 refused (3 cards)")
+        newdir = os.path.join(work, "models-new")
+        code, j = req(p.port, "/api/settings", body={"modelsDir": newdir, "port": 19555, "updateChecks": False, "gpus": "0,2"})
+        st = json.load(open(os.path.join(p.data, "settings.json")))
+        check(j["ok"] and st["modelsDir"] == newdir and st["listen"] == "127.0.0.1:19555" and st["gpus"] == "0,2" and
+              st["updateChecks"] is False and os.path.isdir(newdir), "settings saved in the launcher's settings.json keys")
+        code, j = req(p.port, "/api/settings", body={"startWithWindows": True})
+        check(not j["ok"] and "only available on Windows" in " ".join(j["errors"]), "start with Windows: refused off Windows")
+        code, j = req(p.port, "/api/connect")
+        check(j["baseUrl"] == "http://127.0.0.1:19555/v1", "connect page shows the base URL of the set port")
+    finally:
+        p.stop()
+
+
+# ---------------------------------------------------------------- downloads
+def _catalog(work, size_gb=0.0125):
+    cat = json.load(open(os.path.join(HERE, "..", "payload", "panel", "models.json")))
+    cat["models"].insert(0, {"id": "tiny", "name": "Tiny test model", "variant": "test", "summary": "test",
+                             "hfRepo": TINY, "folder": "tiny-random-gpt2", "launcherKey": "MODEL_TINY", "sizeGB": size_gb,
+                             "windows": True, "rank": 0, "docs": "https://huggingface.co/" + TINY,
+                             "setups": [{"cards": 1, "minVramGB": 8, "minRamGB": 8, "profile": "stub-262k",
+                                         "label": "1 card", "decode": [10, 20], "prefill10k": None, "speedSource": "stub"}]})
+    path = os.path.join(work, "catalog-%s.json" % size_gb)
+    json.dump(cat, open(path, "w"))
+    return path
+
+
+def _wait_state(p, mid, states, timeout=120):
+    t0 = time.time()
+    e = {}
+    while time.time() - t0 < timeout:
+        _, m = req(p.port, "/api/models")
+        e = next(x for x in m["models"] if x["id"] == mid)
+        if (e.get("download") or {}).get("state") in states:
+            return e
+        time.sleep(0.3)
+    return e
+
+
+def _verify_files(folder):
+    from_api = json.load(open(os.path.join(folder, "..", "..", "manifest.json")))
+    bad = []
+    for name, meta in from_api.items():
+        f = os.path.join(folder, name)
+        if not os.path.isfile(f):
+            bad.append(name + " missing")
+            continue
+        data = open(f, "rb").read()
+        if meta.get("sha256"):
+            ok = hashlib.sha256(data).hexdigest() == meta["sha256"]
+        else:
+            ok = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest() == meta["blob"]
+        if not ok:
+            bad.append(name + " hash")
+    return bad
+
+
+def test_downloads(py, work):
+    print("== real Hugging Face download (%s): progress, pause, resume, crash-resume, update, delete" % TINY)
+    models = os.path.join(work, "dl", "models")
+    os.makedirs(models, exist_ok=True)
+    # reference manifest straight from the hub (the panel computes its own)
+    out = subprocess.run([py, "-c", "import json,sys; sys.path.insert(0, sys.argv[1]); from qepanel import downloads; "
+                          "r, f = downloads.remote_manifest(sys.argv[2]); print(json.dumps(f))",
+                          os.path.join(HERE, "..", "payload", "panel"), TINY], capture_output=True, text=True)
+    json.dump(json.loads(out.stdout), open(os.path.join(work, "dl", "manifest.json"), "w"))
+    env = {"QE_PANEL_CATALOG": _catalog(work), "QE_PANEL_DL_THROTTLE_KBPS": "1500"}
+    p = Panel(py, work, "dl", probe="win_1x3090_display", env=env)
+    check(p.start({"modelsDir": models, "updateChecks": False}), "panel starts")
+    folder = os.path.join(models, "tiny-random-gpt2")
+    try:
+        _, r = req(p.port, "/api/models/tiny/download", body={})
+        check(r.get("ok"), "download starts")
+        e = _wait_state(p, "tiny", ("running",), 10)
+        time.sleep(2.5)
+        _, m = req(p.port, "/api/models")
+        d = next(x for x in m["models"] if x["id"] == "tiny")["download"]
+        check(d.get("state") == "running" and 0 < d.get("doneBytes", 0) < d.get("totalBytes", 1) and d.get("speedMBs", 0) > 0,
+              "progress shown (%.1f of %.1f MB, %s MB/s)" % (d.get("doneBytes", 0) / 1e6, d.get("totalBytes", 0) / 1e6, d.get("speedMBs")))
+        _, r = req(p.port, "/api/models/tiny/pause", body={})
+        e = _wait_state(p, "tiny", ("paused",), 15)
+        parts = [f for f in os.listdir(folder) if f.endswith(".part")]
+        done_at_pause = e["download"].get("doneBytes", 0)
+        check(e["download"].get("state") == "paused" and parts, "pause keeps a partial file (%s)" % parts)
+        # resume, then kill the panel mid-download (power loss / crash), start it again and resume
+        _, r = req(p.port, "/api/models/tiny/download", body={})
+        check(r.get("ok"), "resume starts")
+        time.sleep(2.0)
+        _, m = req(p.port, "/api/models")
+        d = next(x for x in m["models"] if x["id"] == "tiny")["download"]
+        check(d.get("doneBytes", 0) > done_at_pause, "resume continues from the partial file (%d > %d bytes)" %
+              (d.get("doneBytes", 0), done_at_pause))
+        p.stop(kill=True)
+        check(p.start(), "panel restarts after a kill during the download")
+        _, m = req(p.port, "/api/models")
+        d = next(x for x in m["models"] if x["id"] == "tiny")["download"]
+        check(d.get("state") == "paused", "after the crash the download shows as paused (%s)" % d.get("state"))
+        _, r = req(p.port, "/api/models/tiny/download", body={})
+        e = _wait_state(p, "tiny", ("done", "error"), 120)
+        check(e["download"].get("state") == "done" and e["ready"], "download completes after crash + resume (%s)" %
+              (e["download"].get("error") or "ok"))
+        bad = _verify_files(folder)
+        check(not bad, "every file matches the hub's SHA-256 / blob hash (9 files)%s" % (": %s" % bad if bad else ""))
+        check(not [f for f in os.listdir(folder) if f.endswith(".part")], "no partial files left")
+        check(e["active"], "the downloaded model is the one in use for its launcher slot")
+        _, r = req(p.port, "/api/models/tiny/download", body={})
+        check(not r.get("ok") and "already downloaded" in r.get("error", ""), "second download refused: already there")
+        # model update: pretend the saved revision is older and one file changed on the hub
+        dl = json.load(open(os.path.join(p.data, "downloads.json")))
+        dl["tiny"]["revision"] = "0" * 40
+        dl["tiny"]["files"]["config.json"]["blob"] = "0" * 40
+        json.dump(dl, open(os.path.join(p.data, "downloads.json"), "w"))
+        out = subprocess.run([py, "-c", "import sys,json; sys.path.insert(0, sys.argv[1]); from qepanel import downloads; "
+                              "print(json.dumps(downloads.check_update('tiny')))", os.path.join(HERE, "..", "payload", "panel")],
+                             capture_output=True, text=True, env=dict(os.environ, QE_PANEL_DATA=p.data))
+        rev, size = json.loads(out.stdout)
+        check(rev and rev != "0" * 40 and size == 807, "update check: newer revision found, download size = the changed file "
+              "(%s bytes)" % size)
+        mtime_big = os.path.getmtime(os.path.join(folder, "tf_model.h5"))
+        _, r = req(p.port, "/api/models/tiny/update", body={})
+        e = _wait_state(p, "tiny", ("done", "error"), 60)
+        dl = json.load(open(os.path.join(p.data, "downloads.json")))
+        check(e["download"].get("state") == "done" and dl["tiny"]["revision"] == rev and
+              os.path.getmtime(os.path.join(folder, "tf_model.h5")) == mtime_big,
+              "model update: only the changed file fetched, revision saved")
+        # cancel + discard of a fresh download removes its files
+        _, r = req(p.port, "/api/models/tiny/delete", body={})
+        check(r.get("ok") and not os.path.exists(folder), "delete removes the model folder")
+        _, r = req(p.port, "/api/models/tiny/download", body={})
+        time.sleep(1.5)
+        _, r = req(p.port, "/api/models/tiny/cancel", body={})
+        time.sleep(0.5)
+        _, m = req(p.port, "/api/models")
+        e = next(x for x in m["models"] if x["id"] == "tiny")
+        check(r.get("ok") and not e["download"] and not os.path.exists(folder), "cancel discards the partial download")
+    finally:
+        p.stop()
+    # disk-space check before the start
+    env2 = {"QE_PANEL_CATALOG": _catalog(work, size_gb=500.0)}
+    p = Panel(py, work, "dl-disk", probe="win_low_disk", env=env2)
+    p.start({"modelsDir": models, "updateChecks": False})
+    try:
+        _, m = req(p.port, "/api/models")
+        e = next(x for x in m["models"] if x["id"] == "tiny")
+        check(not e["runnable"] and "Not enough disk space" in e["reason"], "low disk: the model is greyed out with the "
+              "space it needs (%s)" % e["reason"][:80])
+        _, r = req(p.port, "/api/models/tiny/download", body={})
+        check(not r.get("ok") and "disk" in r.get("error", ""), "low disk: download refused before it starts")
+    finally:
+        p.stop()
+
+
+# ---------------------------------------------------------------- updates
+def test_updates(py, work):
+    print("== engine update check + installer download against a stand-in GitHub API")
+    gh = os.path.join(work, "gh")
+    os.makedirs(gh, exist_ok=True)
+    port = free_port()
+    blob = os.urandom(300000)
+    name = "QEngine-9.9.9-win-x64-setup.exe"
+    open(os.path.join(gh, name), "wb").write(blob)
+    open(os.path.join(gh, "QEngine-9.9.9-win-x64.sha256"), "w").write(
+        "%s  QEngine-9.9.9-win-x64.zip\n%s  %s\n" % ("a" * 64, hashlib.sha256(blob).hexdigest(), name))
+    base = "http://127.0.0.1:%d" % port
+
+    def rel(tag, assets):
+        json.dump({"tag_name": tag, "html_url": "https://example.invalid/r", "body": "## Changes\n- faster\n- **new** panel",
+                   "assets": [{"name": a, "size": 300000, "browser_download_url": base + "/files/" + a} for a in assets]},
+                  open(os.path.join(gh, "latest.json"), "w"))
+    rel("v9.9.9", [name, "QEngine-9.9.9-win-x64.sha256", "QEngine-9.9.9-win-x64.zip"])
+    stub = subprocess.Popen([sys.executable, os.path.join(HERE, "stub_openai.py"), "--port", str(port), "--github", gh])
+    p = Panel(py, work, "upd", probe="win_3x3090", env={"QE_PANEL_GITHUB_API": base, "QE_PANEL_NO_RUN_INSTALLER": "1"})
+    try:
+        time.sleep(0.5)
+        check(p.start({"modelsDir": os.path.join(work, "models-upd")}), "panel starts")
+        _, u = req(p.port, "/api/updates/check", body={})
+        e = u.get("engine", {})
+        check(e.get("newer") and e.get("latest") == "9.9.9" and e.get("current") == "1.7.4" and "faster" in e.get("notes", ""),
+              "newer release found with notes (9.9.9 > 1.7.4)")
+        _, r = req(p.port, "/api/updates/install", body={})
+        t0 = time.time()
+        while time.time() - t0 < 20:
+            _, u = req(p.port, "/api/updates")
+            if u["installer"]["state"] in ("verified", "error"):
+                break
+            time.sleep(0.3)
+        check(u["installer"]["state"] == "verified", "installer downloaded and its SHA-256 verified (%s)" % u["installer"].get("error"))
+        # a tampered installer is refused
+        open(os.path.join(gh, name), "wb").write(blob[:-1] + b"x")
+        _, r = req(p.port, "/api/updates/install", body={})
+        t0 = time.time()
+        while time.time() - t0 < 20:
+            _, u = req(p.port, "/api/updates")
+            if u["installer"]["state"] in ("verified", "error"):
+                break
+            time.sleep(0.3)
+        check(u["installer"]["state"] == "error" and "SHA-256" in u["installer"]["error"], "tampered installer refused")
+        rel("v1.7.4", [])
+        _, u = req(p.port, "/api/updates/check", body={})
+        check(not u["engine"]["newer"], "same version: no update banner")
+        rel("v9.9.10", ["QEngine-9.9.10-win-x64.zip"])
+        _, u = req(p.port, "/api/updates/check", body={})
+        check(not u["engine"]["newer"], "release without a Windows installer: no banner")
+        # pre-release tags: a stable install never sees a preview; a preview install sees later previews and the
+        # stable release it leads to (latest = the newest stable, the list includes previews)
+        def entry(tag, pre, win=True):
+            v = tag.lstrip("v")
+            names = ["QEngine-%s-win-x64-setup.exe" % v, "QEngine-%s-win-x64.sha256" % v] if win else []
+            return {"tag_name": tag, "prerelease": pre, "draft": False, "html_url": "https://example.invalid/" + tag,
+                    "body": "notes " + tag, "assets": [{"name": a, "size": 1000, "browser_download_url": base + "/files/" + a}
+                                                       for a in names]}
+        relfile, verfile = os.path.join(gh, "releases.json"), os.path.join(work, "root", "VERSION")
+
+        def releases(rs):
+            json.dump(rs, open(relfile, "w"))
+        json.dump(entry("v1.7.4", False, win=False), open(os.path.join(gh, "latest.json"), "w"))
+        releases([entry("v2.0-preview.1", True), entry("v1.7.4", False, win=False)])
+        _, u = req(p.port, "/api/updates/check", body={})
+        check(not u["engine"]["newer"], "stable 1.7.4 install: a 2.0 preview is not offered (latest = 1.7.4)")
+        try:
+            open(verfile, "w").write("2.0-preview.1\n")
+            _, u = req(p.port, "/api/updates/check", body={})
+            check(not u["engine"]["newer"] and u["engine"]["current"] == "2.0-preview.1",
+                  "2.0-preview.1 install, newest = itself: no banner")
+            releases([entry("v2.0-preview.2", True), entry("v2.0-preview.1", True), entry("v1.7.4", False, win=False)])
+            _, u = req(p.port, "/api/updates/check", body={})
+            check(u["engine"]["newer"] and u["engine"]["latest"] == "2.0-preview.2", "2.0-preview.1 install: 2.0-preview.2 offered")
+            releases([entry("v2.0-preview.10", True, win=False), entry("v2.0-preview.2", True), entry("v2.0", False),
+                      entry("v2.0-preview.1", True)])
+            json.dump(entry("v2.0", False), open(os.path.join(gh, "latest.json"), "w"))
+            _, u = req(p.port, "/api/updates/check", body={})
+            check(u["engine"]["newer"] and u["engine"]["latest"] == "2.0" and not u["engine"]["prerelease"],
+                  "2.0-preview.1 install: stable 2.0 offered over the previews (got %s)" % u["engine"].get("latest"))
+            open(verfile, "w").write("2.0\n")
+            releases([entry("v2.1-preview.1", True), entry("v2.0", False)])
+            _, u = req(p.port, "/api/updates/check", body={})
+            check(not u["engine"]["newer"], "stable 2.0 install: a 2.1 preview is not offered")
+        finally:
+            open(verfile, "w").write("1.7.4\n")
+            os.remove(relfile)
+    finally:
+        p.stop()
+        stub.terminate()
+        stub.wait(5)
+
+
+# ---------------------------------------------------------------- server + chat through llama-swap
+def test_server_chat(py, work, llama_swap):
+    print("== server start / status / chat streaming / stop / logs through llama-swap + a stand-in model server")
+    swap_port = free_port()
+    metrics_port = free_port()
+    state = os.path.join(work, "stub-state")
+    os.makedirs(state, exist_ok=True)
+    cfg = os.path.join(work, "swap.yaml")
+    stub = os.path.join(HERE, "stub_openai.py")
+    with open(cfg, "w") as f:
+        f.write("healthCheckTimeout: 60\nmodels:\n")
+        for prof in ("stub-262k",):
+            f.write("  %s:\n    cmd: %s %s --port ${PORT} --served-name %s --delay 0.05 --state-dir %s --metrics-port %d\n"
+                    "    aliases: [stub-low-262k, stub-xhigh-262k, stub-off-262k]\n    checkEndpoint: /health\n"
+                    % (prof, sys.executable, stub, prof, state, metrics_port))
+        oom = os.path.join(work, "oom_server.py")     # a model server that does not fit the card
+        open(oom, "w").write("import sys\nprint('qflash: not enough GPU memory: GPU0 has 1.0 GB free', flush=True)\nsys.exit(1)\n")
+        f.write("  stub-oom-262k:\n    cmd: %s %s --port ${PORT}\n    checkEndpoint: /health\n" % (sys.executable, oom))
+    env = {"QE_PANEL_CATALOG": _catalog(work), "QE_PANEL_START_CMD": "%s -config %s -listen 127.0.0.1:%d" %
+           (llama_swap, cfg, swap_port)}
+    models = os.path.join(work, "chat", "models")
+    tiny = os.path.join(models, "tiny-random-gpt2")
+    os.makedirs(tiny, exist_ok=True)
+    open(os.path.join(tiny, "config.json"), "w").write("{}")      # a model 'downloaded by hand'
+    open(os.path.join(tiny, "model.safetensors"), "w").write("")  # (its weights: a folder counts by its files)
+    p = Panel(py, work, "chat", probe="win_1x3090_display", env=env)
+    check(p.start({"modelsDir": models, "updateChecks": False, "listen": "127.0.0.1:%d" % swap_port,
+                   "metricsPort": metrics_port}), "panel starts")
+    try:
+        _, s = req(p.port, "/api/server")
+        check(not s["up"] and s["text"] == "Stopped.", "status: Stopped.")
+        _, mo = req(p.port, "/api/monitor")
+        code, page = req(p.port, "/monitor-dash/", raw=True)
+        check(mo["stats"] is None and not mo["serverUp"] and code == 502 and b"Server not running" in page,
+              "monitor while stopped: 'Server not running' (HTTP %d)" % code)
+        _, r = req(p.port, "/api/server/start", body={})
+        t0 = time.time()
+        while time.time() - t0 < 40:
+            _, s = req(p.port, "/api/server")
+            if s["up"] and not s["busy"]:
+                break
+            time.sleep(0.3)
+        check(s["up"] and "No model loaded yet" in s["text"], "start: running (%s)" % s["text"])
+        _, cm = req(p.port, "/api/chat/models")
+        check([m["id"] for m in cm["models"]] == ["stub-262k"], "chat model list = the ready model's profile")
+        _, c = req(p.port, "/api/connect")
+        check(c["models"] and c["models"][0]["aliases"].get("low") == "stub-low-262k", "connect: model names + thinking aliases")
+        # load before the chat sends (the chat's auto-load): loading -> ready; a model that does not fit: plain error
+        _, r = req(p.port, "/api/server/load", body={"model": "stub-262k"})
+        t0 = time.time()
+        while time.time() - t0 < 40:
+            _, s = req(p.port, "/api/server")
+            if s["load"]["state"] != "loading":
+                break
+            time.sleep(0.3)
+        check(r["ok"] and s["load"]["state"] == "ready" and any(x["model"] == "stub-262k" and x["state"] == "ready"
+                                                               for x in s["running"]), "load: ready (%s)" % s["load"])
+        _, r = req(p.port, "/api/server/load", body={"model": "stub-oom-262k"})
+        t0 = time.time()
+        while time.time() - t0 < 40:
+            _, s = req(p.port, "/api/server")
+            if s["load"]["state"] != "loading":
+                break
+            time.sleep(0.3)
+        check(s["load"]["state"] == "error" and "memory" in s["load"]["explain"] and s["up"],
+              "load of a model that does not fit: plain error (%s)" % s["load"]["explain"])
+        # streaming chat through the panel's /v1 pass-through
+        body = json.dumps({"model": "stub-262k", "messages": [{"role": "user", "content": "hi"}], "stream": True}).encode()
+        rq = urllib.request.Request("http://127.0.0.1:%d/v1/chat/completions" % p.port, data=body,
+                                    headers={"Content-Type": "application/json", "X-QEngine-Panel": "1"})
+        t0 = time.time()
+        first, chunks, text, think, usage = None, 0, "", "", None
+        with urllib.request.urlopen(rq, timeout=120) as resp:
+            for line in resp:
+                line = line.decode().strip()
+                if not line.startswith("data:") or line.endswith("[DONE]"):
+                    continue
+                j = json.loads(line[5:])
+                usage = j.get("usage") or usage
+                if not j["choices"]:
+                    continue
+                d = j["choices"][0]["delta"]
+                if first is None:
+                    first = time.time() - t0
+                chunks += 1
+                text += d.get("content") or ""
+                think += d.get("reasoning_content") or ""
+        total = time.time() - t0
+        check(chunks > 20 and "```python" in text and think and first < total * 0.8,
+              "chat streams (%d chunks, first after %.2f s of %.2f s, code block + thinking)" % (chunks, first, total))
+        check(usage and usage["completion_tokens"] > 0, "usage chunk at the end of the stream passes through (%s)" % usage)
+        _, s = req(p.port, "/api/server")
+        check(any(r["model"] == "stub-262k" and r["state"] == "ready" for r in s["running"]) and "Model ready" in s["text"],
+              "status names the loaded model (%s)" % s["text"])
+        # monitor: the model server's own dashboard + stats through the panel, live line in the status
+        _, mo = req(p.port, "/api/monitor")
+        st = mo.get("stats") or {}
+        check(st.get("session", {}).get("gen_tokens", 0) > 0 and st["session"]["requests"] >= 1 and "rate" in st and
+              "engine" in st and st["gpus"], "monitor: stats of the loaded model (%s generated tokens)" %
+              st.get("session", {}).get("gen_tokens"))
+        code, page = req(p.port, "/monitor-dash/?lang=en", raw=True)
+        check(code == 200 and b'<html lang="en">' in page and b"connecting" in page and b"api/stream" in page and
+              b'id="lang"' not in page, "monitor: the server's dashboard.html passes through, English only")
+        code, j = req(p.port, "/monitor-dash/api/stats")
+        check(code == 200 and "jobs" in j, "monitor: dashboard api/stats through the panel")
+        code, _ = req(p.port, "/monitor-dash/metrics", raw=True)
+        check(code == 404, "monitor: only the dashboard paths are passed through (%d)" % code)
+        live_rq = urllib.request.Request("http://127.0.0.1:%d/v1/chat/completions" % p.port, data=json.dumps(
+            {"model": "stub-262k", "messages": [{"role": "user", "content": "long"}], "stream": True}).encode(),
+            headers={"Content-Type": "application/json", "X-QEngine-Panel": "1"})
+        lr = urllib.request.urlopen(live_rq, timeout=60)
+        for _ in range(30):
+            lr.readline()
+        _, s = req(p.port, "/api/server")
+        _, mo = req(p.port, "/api/monitor")
+        check((s.get("live") or {}).get("active") == 1 and len(mo["stats"]["jobs"]) == 1 and mo["stats"]["engine"]["slots"],
+              "live line while writing: %s" % s.get("live"))
+        lr.close()
+        r1 = urllib.request.Request("http://127.0.0.1:%d/monitor-dash/api/reset" % p.port, data=b"", method="POST")
+        try:
+            urllib.request.urlopen(r1, timeout=5)
+            code = 200
+        except urllib.error.HTTPError as e:
+            code = e.code
+        r2 = urllib.request.Request("http://127.0.0.1:%d/monitor-dash/api/reset" % p.port, data=b"", method="POST",
+                                    headers={"Origin": "http://evil.example"})
+        try:
+            urllib.request.urlopen(r2, timeout=5)
+            code2 = 200
+        except urllib.error.HTTPError as e:
+            code2 = e.code
+        r3 = urllib.request.Request("http://127.0.0.1:%d/monitor-dash/api/reset" % p.port, data=b"", method="POST",
+                                    headers={"Origin": "http://127.0.0.1:%d" % p.port})
+        with urllib.request.urlopen(r3, timeout=5) as resp:
+            code3 = resp.status
+        _, mo = req(p.port, "/api/monitor")
+        check(code == 403 and code2 == 403 and code3 == 200 and os.path.exists(os.path.join(state, "reset")) and
+              mo["stats"]["session"]["requests"] == 0,
+              "dashboard reset: only from the panel's own page (no Origin %d, foreign %d, own %d), counters cleared" %
+              (code, code2, code3))
+        # Stop: the client closes the stream; the model server sees the disconnect
+        body = json.dumps({"model": "stub-262k", "messages": [{"role": "user", "content": "long"}], "stream": True}).encode()
+        rq = urllib.request.Request("http://127.0.0.1:%d/v1/chat/completions" % p.port, data=body,
+                                    headers={"Content-Type": "application/json", "X-QEngine-Panel": "1"})
+        resp = urllib.request.urlopen(rq, timeout=60)
+        for _ in range(5):
+            resp.readline()
+        resp.close()
+        time.sleep(3)
+        check(os.path.exists(os.path.join(state, "aborted")), "stop: the model server sees the closed stream")
+        _, lg = req(p.port, "/api/server/logs")
+        check(lg["parts"] and any(x["text"] for x in lg["parts"]), "logs: %d part(s) (%s)" %
+              (len(lg["parts"]), ", ".join(os.path.basename(x["name"]) for x in lg["parts"])))
+        _, r = req(p.port, "/api/models/tiny/delete", body={})
+        check(not r.get("ok") and "Stop the server" in r.get("error", ""), "delete refused while the model is loaded")
+        _, r = req(p.port, "/api/server/stop", body={})
+        t0 = time.time()
+        while time.time() - t0 < 20:
+            _, s = req(p.port, "/api/server")
+            if not s["up"] and not s["busy"]:
+                break
+            time.sleep(0.3)
+        check(not s["up"], "stop: stopped")
+        code, j = req(p.port, "/v1/chat/completions", body={"model": "stub-262k", "messages": []})
+        check(code == 502 and "not running" in json.dumps(j), "chat while stopped: plain message (HTTP %d)" % code)
+        # a port taken by another program: plain explanation
+        blocker = socket.socket()
+        blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        blocker.bind(("127.0.0.1", swap_port))
+        blocker.listen(1)
+        _, r = req(p.port, "/api/server/start", body={})
+        t0 = time.time()
+        while time.time() - t0 < 40:
+            _, s = req(p.port, "/api/server")
+            if not s["busy"]:
+                break
+            time.sleep(0.3)
+        blocker.close()
+        check(not s["last"]["ok"] and "port" in s["last"]["explain"].lower(),
+              "port in use: start fails with a plain explanation (%s)" % s["last"]["explain"])
+    finally:
+        req(p.port, "/api/server/stop", body={})
+        time.sleep(1)
+        p.stop()
+
+
+def test_aliases(py, work):
+    """A model already on disk under another name (the HF repo name or a docs --local-dir name) is found by its files and
+    used; a folder with only config.json (no weights) is not taken for the model; downloads keep the primary name."""
+    print("== model folders under other names (aliases)")
+    mdir = os.path.join(work, "models-alias")
+    fn = os.path.join(mdir, "Qwen3.8-Flash-Next-QEngine")          # the HF repo name (a real Windows box)
+    os.makedirs(fn)
+    for n in ("config.json", "model.safetensors.index.json"):
+        open(os.path.join(fn, n), "w").write("{}")
+    q4 = os.path.join(mdir, "Qwen4-35B-A3B-KF4-DenseINT8-QEngine")  # half a model: config only
+    os.makedirs(q4)
+    open(os.path.join(q4, "config.json"), "w").write("{}")
+    p = Panel(py, work, "alias", probe="win_3x3090")
+    check(p.start({"modelsDir": mdir}), "panel starts")
+    try:
+        _, m = req(p.port, "/api/models")
+        by = {e["id"]: e for e in m["models"]}
+        f = by["qwen3.8-flash-next"]
+        check(f["download"].get("state") == "present" and os.path.normpath(f["path"]) == os.path.normpath(fn),
+              "Flash-Next found under the HF repo name %s (state %s)" % (os.path.basename(fn), f["download"].get("state")))
+        check(by["qwen4-akf"]["download"].get("state") != "present", "config.json without weights is not a model")
+        got = (json.load(open(os.path.join(p.data, "settings.json"))).get("models") or {}).get("MODEL_FN", "")
+        check(os.path.normpath(got) == os.path.normpath(fn), "the launcher slot MODEL_FN points at that folder (%s)" % got)
+    finally:
+        p.stop()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--python", default=sys.executable)
+    ap.add_argument("--llama-swap", default="")
+    ap.add_argument("--only", default="")
+    ap.add_argument("--work", default="")
+    a = ap.parse_args()
+    work = a.work or os.path.join(os.environ.get("TMPDIR", "/tmp"), "qe-panel-test")
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(os.path.join(work, "root"))
+    open(os.path.join(work, "root", "VERSION"), "w").write("1.7.4\n")
+    only = set(filter(None, a.only.split(",")))
+    run = lambda n: not only or n in only     # noqa: E731
+    if run("scenarios"):
+        test_scenarios(a.python, work)
+    if run("pages"):
+        test_pages(a.python, work)
+    if run("aliases"):
+        test_aliases(a.python, work)
+    if run("downloads"):
+        test_downloads(a.python, work)
+    if run("updates"):
+        test_updates(a.python, work)
+    if run("chat"):
+        if a.llama_swap:
+            test_server_chat(a.python, work, a.llama_swap)
+        else:
+            print("== server / chat: SKIP (no --llama-swap)")
+    n_ok = sum(1 for ok, _ in results if ok)
+    print("%d of %d passed" % (n_ok, len(results)))
+    return 0 if n_ok == len(results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

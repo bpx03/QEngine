@@ -1636,7 +1636,7 @@ void Worker::dfl_multi_end(const PfSeg* sg, int nseg) {
 }
 
 // another rank has no drafter (it did not fit there): every rank must take the same steps, so this one drops its own
-void Worker::dfl_drop() {
+void Worker::dfl_drop(bool failed_load) {
     if (!dfl_) return;
     CUDA_CHECK(cudaSetDevice(dev_));
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -1658,5 +1658,5 @@ void Worker::dfl_drop() {
         dfl_cb_unref_locked();
     }
     lk_on_ = lk_avail_;  // (review M1: the FLASH_DFLASH=0 setup)
-    fprintf(stderr, "[flash] GPU%d: DFlash2 drafter dropped (another card has none): MTP drafts\n", dev_);
+    if (!failed_load) fprintf(stderr, "[flash] GPU%d: DFlash2 drafter dropped (another card has none): MTP drafts\n", dev_);
 }

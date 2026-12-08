@@ -3,10 +3,15 @@
 #ifdef _WIN32
 #include "qe_win_compat.h"
 #undef free
+#undef open
+#undef fopen
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <psapi.h>
+#include <dxgi1_4.h>
+#pragma comment(lib, "dxgi.lib")  // [win-pin-cap] qe_win_gpu_sysmem_budget
 #include <io.h>
+#include <stdarg.h>
 #include <sys/utime.h>
 #include <map>
 #include <mutex>
@@ -54,6 +59,261 @@ void qe_free(void* p) {
     (free)(p);
 }
 int malloc_trim(size_t) { _heapmin(); return 0; }
+
+// ---- open / fopen with FILE_SHARE_DELETE (ws3_review #1). The CRT's _open / fopen share read + write only: while any
+// such handle is open the name can be neither replaced (rename) nor removed (unlink). The engine's files are opened here
+// with read + write + delete sharing (CreateFileA + _open_osfhandle), so a reader no longer blocks a writer's
+// tmp -> final rename (the disk checkpoints, kv_disk, the comm cache). Flags this does not know: the CRT as before.
+int qe_open(const char* path, int flags, ...) {
+    int pmode = 0;
+    if (flags & _O_CREAT) {
+        va_list ap;
+        va_start(ap, flags);
+        pmode = va_arg(ap, int);
+        va_end(ap);
+    }
+    const int known = _O_RDONLY | _O_WRONLY | _O_RDWR | _O_APPEND | _O_CREAT | _O_TRUNC | _O_EXCL | _O_BINARY | _O_TEXT |
+                      _O_NOINHERIT | _O_SEQUENTIAL | _O_RANDOM;
+    if ((flags & ~known) || (flags & 3) == 3) return _open(path, flags, pmode);
+    const int acc = flags & 3;
+    const DWORD access = acc == _O_RDONLY ? GENERIC_READ : acc == _O_WRONLY ? GENERIC_WRITE : GENERIC_READ | GENERIC_WRITE;
+    DWORD disp = OPEN_EXISTING;
+    if (flags & _O_CREAT)
+        disp = (flags & _O_EXCL) ? CREATE_NEW : (flags & _O_TRUNC) ? CREATE_ALWAYS : OPEN_ALWAYS;
+    else if (flags & _O_TRUNC)
+        disp = TRUNCATE_EXISTING;
+    DWORD attr = FILE_ATTRIBUTE_NORMAL;
+    if ((flags & _O_CREAT) && !(pmode & _S_IWRITE)) attr = FILE_ATTRIBUTE_READONLY;  // (as _open)
+    if (flags & _O_SEQUENTIAL) attr |= FILE_FLAG_SEQUENTIAL_SCAN;
+    if (flags & _O_RANDOM) attr |= FILE_FLAG_RANDOM_ACCESS;
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, (flags & _O_NOINHERIT) ? FALSE : TRUE};
+    HANDLE h = CreateFileA(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &sa, disp, attr, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD e = GetLastError();
+        // (a directory: _open fails with EACCES too; CREATE_NEW on an existing name: EEXIST)
+        errno = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND || e == ERROR_INVALID_NAME || e == ERROR_BAD_PATHNAME ||
+                        e == ERROR_INVALID_DRIVE ? ENOENT
+              : e == ERROR_FILE_EXISTS || e == ERROR_ALREADY_EXISTS ? EEXIST
+              : e == ERROR_TOO_MANY_OPEN_FILES ? EMFILE
+              : e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION ? EACCES : EINVAL;
+        return -1;
+    }
+    // text mode unless binary was asked for (the CRT's default _fmode), as _open
+    const int crt = (flags & _O_APPEND) | (flags & _O_NOINHERIT) | ((flags & _O_BINARY) ? 0 : _O_TEXT) |
+                    (acc == _O_RDONLY ? _O_RDONLY : 0);
+    const int fd = _open_osfhandle((intptr_t)h, crt);
+    if (fd < 0) {
+        CloseHandle(h);
+        errno = EMFILE;
+        return -1;
+    }
+    return fd;
+}
+FILE* qe_fopen(const char* path, const char* mode) {
+    if (!path || !mode) { errno = EINVAL; return nullptr; }
+    int flags = 0;
+    bool plus = false, bin = false, excl = false;
+    const char m0 = mode[0];
+    for (const char* c = mode + 1; *c; c++) {
+        if (*c == '+') plus = true;
+        else if (*c == 'b') bin = true;
+        else if (*c == 'x') excl = true;
+        else if (*c != 't') return (fopen)(path, mode);  // (ccs=, N, S, R, T, D, c, n: the CRT as before)
+    }
+    if (m0 == 'r') flags = plus ? _O_RDWR : _O_RDONLY;
+    else if (m0 == 'w') flags = (plus ? _O_RDWR : _O_WRONLY) | _O_CREAT | _O_TRUNC | (excl ? _O_EXCL : 0);
+    else if (m0 == 'a') flags = (plus ? _O_RDWR : _O_WRONLY) | _O_CREAT | _O_APPEND;
+    else return (fopen)(path, mode);
+    if (excl && m0 != 'w') return (fopen)(path, mode);
+    if (bin) flags |= _O_BINARY;
+    const int fd = qe_open(path, flags, _S_IREAD | _S_IWRITE);
+    if (fd < 0) return nullptr;
+    // (_fdopen: the CRT's mode letters without 'x')
+    char m[8];
+    size_t k = 0;
+    m[k++] = m0;
+    if (plus) m[k++] = '+';
+    m[k++] = bin ? 'b' : 't';
+    m[k] = 0;
+    FILE* f = _fdopen(fd, m);
+    if (!f) _close(fd);
+    return f;
+}
+
+// ---- rename / unlink with POSIX semantics. The CRT's rename fails when the target exists (POSIX replaces it
+// atomically: the disk checkpoints' and kv_disk's .tmp -> final), and its unlink fails while another handle has the file
+// open (POSIX removes the name at once). (ws3_review #1 / #2 / #7) First the POSIX forms of the NTFS calls (Windows 10
+// 1709+): rename = SetFileInformationByHandle(FileRenameInfoEx, REPLACE_IF_EXISTS | POSIX_SEMANTICS), which replaces a
+// target other handles hold open; unlink = FileDispositionInfoEx(DELETE | POSIX_SEMANTICS), the name goes at once and
+// the open handles keep the data. Both need the other handles to share delete (qe_open above). Where they fail (FAT /
+// exFAT, older Windows, a handle without delete sharing): the old ways, MoveFileEx with short retries, and an unlink of a
+// file still open elsewhere remembered (full path + file ID) and deleted later, at an unlink / rename or at exit.
+// (own names and values: the SDK declares FileRenameInfoEx / FILE_RENAME_FLAG_* only for new _WIN32_WINNT targets)
+static const FILE_INFO_BY_HANDLE_CLASS kFileDispositionInfoEx = (FILE_INFO_BY_HANDLE_CLASS)21;
+static const FILE_INFO_BY_HANDLE_CLASS kFileRenameInfoEx = (FILE_INFO_BY_HANDLE_CLASS)22;
+static const DWORD kRenameReplace = 0x1, kRenamePosix = 0x2;  // FILE_RENAME_FLAG_REPLACE_IF_EXISTS / _POSIX_SEMANTICS
+static const DWORD kDispDelete = 0x1, kDispPosix = 0x2;       // FILE_DISPOSITION_FLAG_DELETE / _POSIX_SEMANTICS
+struct QeRenameInfo {  // = FILE_RENAME_INFO with its Flags union member
+    DWORD Flags;
+    HANDLE RootDirectory;
+    DWORD FileNameLength;
+    WCHAR FileName[1];
+};
+static const DWORD kShareAll = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+static bool rename_posix(const char* from, const char* to) {
+    const int wn = MultiByteToWideChar(CP_ACP, 0, to, -1, nullptr, 0);
+    if (wn <= 0) return false;
+    std::vector<WCHAR> wto(wn);
+    MultiByteToWideChar(CP_ACP, 0, to, -1, wto.data(), wn);
+    const DWORD fn = GetFullPathNameW(wto.data(), 0, nullptr, nullptr);  // (the target as a full path: RootDirectory null)
+    if (fn == 0) return false;
+    std::vector<WCHAR> full(fn);
+    const DWORD len = GetFullPathNameW(wto.data(), fn, full.data(), nullptr);
+    if (len == 0 || len >= fn) return false;
+    HANDLE h = CreateFileA(from, DELETE | SYNCHRONIZE, kShareAll, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    std::vector<char> buf(sizeof(QeRenameInfo) + (size_t)len * sizeof(WCHAR));
+    QeRenameInfo* ri = (QeRenameInfo*)buf.data();
+    ri->Flags = kRenameReplace | kRenamePosix;
+    ri->RootDirectory = nullptr;
+    ri->FileNameLength = len * sizeof(WCHAR);
+    memcpy(ri->FileName, full.data(), (size_t)len * sizeof(WCHAR));
+    const bool ok = SetFileInformationByHandle(h, kFileRenameInfoEx, ri, (DWORD)buf.size()) != 0;
+    const DWORD e = GetLastError();
+    CloseHandle(h);
+    SetLastError(e);
+    return ok;
+}
+static bool unlink_posix(const char* path) {
+    HANDLE h = CreateFileA(path, DELETE, kShareAll, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD fl = kDispDelete | kDispPosix;
+    const bool ok = SetFileInformationByHandle(h, kFileDispositionInfoEx, &fl, sizeof fl) != 0;
+    const DWORD e = GetLastError();
+    CloseHandle(h);
+    SetLastError(e);
+    return ok;
+}
+
+// a remembered (deferred) unlink: the full path and the file's identity at the time, so a later file under the same name
+// is never deleted for it (ws3_review #2)
+struct DelRec {
+    std::string full;
+    DWORD vol = 0, hi = 0, lo = 0;
+};
+static std::string full_path(const char* p) {
+    const DWORD n = GetFullPathNameA(p, 0, nullptr, nullptr);
+    if (n == 0) return p;
+    std::string s(n, '\0');
+    const DWORD k = GetFullPathNameA(p, n, &s[0], nullptr);
+    if (k == 0 || k >= n) return p;
+    s.resize(k);
+    return s;
+}
+static bool file_id(HANDLE h, DelRec& r) {
+    BY_HANDLE_FILE_INFORMATION fi;
+    if (!GetFileInformationByHandle(h, &fi)) return false;
+    r.vol = fi.dwVolumeSerialNumber;
+    r.hi = fi.nFileIndexHigh;
+    r.lo = fi.nFileIndexLow;
+    return true;
+}
+static bool file_id_of(const char* path, DelRec& r) {  // (attribute access: never a sharing violation)
+    HANDLE h = CreateFileA(path, FILE_READ_ATTRIBUTES, kShareAll, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    const bool ok = file_id(h, r);
+    CloseHandle(h);
+    return ok;
+}
+static bool same_file(const DelRec& a, const DelRec& b) { return a.vol == b.vol && a.hi == b.hi && a.lo == b.lo; }
+static std::mutex& del_mu() { static std::mutex m; return m; }
+static std::vector<DelRec>& del_list() { static std::vector<DelRec> v; return v; }
+static void del_retry_locked() {
+    auto& v = del_list();
+    for (size_t i = 0; i < v.size();) {
+        HANDLE h = CreateFileA(v[i].full.c_str(), DELETE | FILE_READ_ATTRIBUTES, kShareAll, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            const DWORD e = GetLastError();
+            if (e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND) v.erase(v.begin() + i);  // gone
+            else i++;                                                                             // still held
+            continue;
+        }
+        DelRec now;
+        bool drop = !file_id(h, now) || !same_file(now, v[i]);  // another file under that name now: not ours to delete
+        if (!drop) {
+            FILE_DISPOSITION_INFO d{TRUE};
+            drop = SetFileInformationByHandle(h, FileDispositionInfo, &d, sizeof d) != 0;
+        }
+        CloseHandle(h);
+        if (drop) v.erase(v.begin() + i);
+        else i++;
+    }
+}
+// the remembered entry of this name that is still the same file (-1: none)
+static int del_find_locked(const char* path) {
+    auto& v = del_list();
+    if (v.empty()) return -1;
+    const std::string f = full_path(path);
+    DelRec now;
+    const bool have = file_id_of(path, now);
+    for (size_t i = 0; i < v.size(); i++)
+        if (!_stricmp(v[i].full.c_str(), f.c_str()) && have && same_file(now, v[i])) return (int)i;
+    return -1;
+}
+static void del_at_exit() { std::lock_guard<std::mutex> l(del_mu()); del_retry_locked(); }
+static void set_errno_from(DWORD e) {
+    errno = e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND ? ENOENT
+          : e == ERROR_ACCESS_DENIED || e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION ? EACCES
+          : e == ERROR_ALREADY_EXISTS || e == ERROR_FILE_EXISTS ? EEXIST : EIO;
+}
+int qe_unlink(const char* path) {
+    std::lock_guard<std::mutex> l(del_mu());
+    del_retry_locked();
+    if (del_find_locked(path) >= 0) { errno = ENOENT; return -1; }  // (already unlinked, deletion pending)
+    if (unlink_posix(path) || DeleteFileA(path)) return 0;
+    const DWORD e = GetLastError();
+    if (e == ERROR_SHARING_VIOLATION || e == ERROR_ACCESS_DENIED) {
+        const DWORD a = GetFileAttributesA(path);
+        DelRec r;
+        if (a != INVALID_FILE_ATTRIBUTES && !(a & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) && file_id_of(path, r)) {
+            static bool reg = (atexit(del_at_exit), true);
+            (void)reg;
+            r.full = full_path(path);
+            del_list().push_back(r);  // still open somewhere without delete sharing: deleted once it is closed
+            return 0;
+        }
+    }
+    set_errno_from(e);
+    return -1;
+}
+int qe_rename(const char* from, const char* to) {
+    {
+        std::lock_guard<std::mutex> l(del_mu());
+        del_retry_locked();
+        // (ws3_review #7) a name already unlinked (deletion pending) is gone for POSIX: ENOENT, the file does not come back
+        if (del_find_locked(from) >= 0) { errno = ENOENT; return -1; }
+    }
+    if (rename_posix(from, to)) return 0;
+    // the old way: a target still held open by a reader without delete sharing, a few short retries (MoveFileEx cannot
+    // replace an open file)
+    for (int i = 0;; i++) {
+        if (MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return 0;
+        const DWORD e = GetLastError();
+        if ((e != ERROR_SHARING_VIOLATION && e != ERROR_ACCESS_DENIED) || i >= 20) {
+            set_errno_from(e);
+            return -1;
+        }
+        Sleep(10);
+    }
+}
+
+int qe_win_is_link_file(const char* path) {
+    const DWORD a = GetFileAttributesA(path);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT) ? 1 : 0;
+}
 
 // ---- positioned I/O on CRT fds
 ssize_t pread(int fd, void* buf, size_t n, off_t off) {
@@ -376,5 +636,85 @@ int statvfs(const char* path, struct statvfs* st) {
     return 0;
 }
 
+double qe_win_gpu_sysmem_budget(const char luid[8]) {
+    IDXGIFactory4* f = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), (void**)&f)) || !f) return 0;
+    LUID want;
+    memcpy(&want, luid, sizeof want);
+    double b = 0;
+    IDXGIAdapter1* a1 = nullptr;
+    for (UINT i = 0; b == 0 && f->EnumAdapters1(i, &a1) != DXGI_ERROR_NOT_FOUND; i++) {
+        DXGI_ADAPTER_DESC1 d;
+        IDXGIAdapter3* a3 = nullptr;
+        if (SUCCEEDED(a1->GetDesc1(&d)) && d.AdapterLuid.LowPart == want.LowPart && d.AdapterLuid.HighPart == want.HighPart &&
+            SUCCEEDED(a1->QueryInterface(__uuidof(IDXGIAdapter3), (void**)&a3)) && a3) {
+            DXGI_QUERY_VIDEO_MEMORY_INFO n{};
+            if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &n))) b = (double)n.Budget;
+            a3->Release();
+        }
+        a1->Release();
+    }
+    f->Release();
+    return b;
+}
+
+void qe_win_mem_diag(char* buf, size_t n) {
+    const DWORD le = GetLastError();
+    PROCESS_MEMORY_COUNTERS_EX pm = {};
+    pm.cb = sizeof pm;
+    GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof pm);
+    SIZE_T wmin = 0, wmax = 0;
+    DWORD fl = 0;
+    GetProcessWorkingSetSizeEx(GetCurrentProcess(), &wmin, &wmax, &fl);
+    MEMORYSTATUSEX ms = {};
+    ms.dwLength = sizeof ms;
+    GlobalMemoryStatusEx(&ms);
+    PERFORMANCE_INFORMATION pi = {};
+    pi.cb = sizeof pi;
+    GetPerformanceInfo(&pi, sizeof pi);
+    const double G = 1e9, pg = (double)pi.PageSize;
+    snprintf(buf, n,
+             "working set %.1f GB (peak %.1f), min / max quota %.1f / %.1f GB (flags 0x%lx), private commit %.1f GB; system "
+             "commit %.1f of %.1f GB, available %.1f GB, kernel nonpaged %.2f GB; GetLastError %lu",
+             pm.WorkingSetSize / G, pm.PeakWorkingSetSize / G, wmin / G, wmax / G, (unsigned long)fl, pm.PrivateUsage / G,
+             pi.CommitTotal * pg / G, pi.CommitLimit * pg / G, ms.ullAvailPhys / G, pi.KernelNonpaged * pg / G,
+             (unsigned long)le);
+}
+
 }  // extern "C"
+
+// ---- an uncaught C++ exception: libstdc++ prints "terminate called after throwing ... what(): ..." before the abort;
+// the MSVC runtime fails fast (0xC0000409) and prints nothing. Print the message the same way.
+#include <exception>
+#include <typeinfo>
+#include <cstdio>
+#include <cstdlib>
+#include <csignal>
+#include <atomic>
+namespace {
+std::atomic<bool> qe_win_said{false};
+void qe_win_say_exception(const char* none = "terminate called without an active exception") {
+    if (qe_win_said.exchange(true)) return;
+    if (std::exception_ptr e = std::current_exception()) {
+        try {
+            std::rethrow_exception(e);
+        } catch (const std::exception& x) {
+            fprintf(stderr, "terminate called after throwing an instance of '%s'\n  what():  %s\n", typeid(x).name(), x.what());
+        } catch (...) {
+            fprintf(stderr, "terminate called after throwing a non-std exception\n");
+        }
+    } else {
+        fprintf(stderr, "%s\n", none);
+    }
+    fflush(stderr);
+}
+[[noreturn]] void qe_win_terminate() {
+    qe_win_say_exception();
+    abort();
+}
+// set_terminate is per thread in the MSVC runtime (an exception escaping a worker thread still aborts silently); the
+// SIGABRT handler is per process and runs on the aborting thread, inside std::terminate, where the exception is current
+void qe_win_sigabrt(int) { qe_win_say_exception("abort() called"); }
+const bool qe_win_terminate_set = (std::set_terminate(qe_win_terminate), std::signal(SIGABRT, qe_win_sigabrt), true);
+}  // namespace
 #endif  // _WIN32

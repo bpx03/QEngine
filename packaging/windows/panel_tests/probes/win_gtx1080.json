@@ -1,0 +1,42 @@
+{
+ "os": "windows",
+ "adapters": [
+  {
+   "name": "NVIDIA GeForce GTX 1080",
+   "maker": "NVIDIA",
+   "pnp": "",
+   "vramGB": null
+  }
+ ],
+ "nvidia": {
+  "smi": true,
+  "driver": "581.57",
+  "cuda": "13.0",
+  "gpus": [
+   {
+    "id": 0,
+    "bus": "00000000:41:00.0",
+    "name": "NVIDIA GeForce GTX 1080",
+    "vramGB": 8.0,
+    "display": true,
+    "driver": "581.57",
+    "cc": "6.1"
+   }
+  ]
+ },
+ "hags": 2,
+ "ramGB": 32.0,
+ "drives": [
+  {
+   "path": "C:\\",
+   "freeGB": 180.0,
+   "totalGB": 1000.0
+  },
+  {
+   "path": "D:\\",
+   "freeGB": 1650.0,
+   "totalGB": 4000.0
+  }
+ ],
+ "modelsDiskFreeGB": 1650.0
+}

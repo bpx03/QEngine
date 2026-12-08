@@ -287,10 +287,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:9393")
     ap.add_argument("--interval", type=float, default=0.5)
-    ap.add_argument("--lang", choices=("pl", "en"), default=None, help="interface language (default: en)")
+    ap.add_argument("--lang", choices=("pl", "en"), default="en", help="interface language (default: en; pl: Polish)")
     a = ap.parse_args()
     global LANG
-    LANG = a.lang or "en"
+    LANG = a.lang  # (English by default, user 2026-12-08: Polish only with --lang pl or the l key)
     waiting = Panel(Text(f"{_('qengine nie działa — czekam na')} {a.url} …", style="grey62"), box=box.ROUNDED)
     # keys: l = language, Ctrl+R = reset session stats, q = quit (stdin in cbreak mode when it is a terminal:
     # ICANON off, so ^R (0x12) is not taken by the line discipline's REPRINT and arrives as a byte)

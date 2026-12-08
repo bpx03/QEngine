@@ -137,7 +137,7 @@ void Worker::park_restore(int s, bool pen, const std::vector<char>& in) {
 // FLASH_MAX_SEQS slots (default 16, at most kMaxSlots; a pipeline stage: Plan::max_seqs when set), each with its own state storage; the
 // workspace (alloc_state) holds the bound one
 void Worker::alloc_slots() {
-    int ns = p_.max_seqs > 0 ? p_.max_seqs : env_int("FLASH_MAX_SEQS", 16);
+    int ns = p_.max_seqs > 0 ? p_.max_seqs : max_seqs_env();
     if (ns > kMaxSlots || ns < 1) {  // (a batched step holds at most MAXM segments: a larger value used to be cut silently)
         static std::atomic<bool> said{false};
         if (!said.exchange(true))

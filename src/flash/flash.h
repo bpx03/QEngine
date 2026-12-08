@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <functional>
 #include <cstdio>
+#include <cmath>
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
@@ -142,6 +143,19 @@ constexpr int MAXM = 32;
 // [qfn-ttft-seats32] sequence slots at most (FLASH_MAX_SEQS): a batched step holds <= MAXM segments; qe_step_batch runs more
 // than MAXM / 2 sequences as groups of <= MAXM / 2 so that every sequence keeps a draft row
 constexpr int kMaxSlots = MAXM;
+// [small-vram] the sequence-slot default: FLASH_MAX_SEQS when set, else the small-card pick (flash_pp::small_card_slots,
+// set once at start before any slot is sized), else 16
+inline int& g_slots_pick() { static int s = 0; return s; }
+// [small-vram] one small card picked at start (flash_pp::small_card): the expert-cache constants of a miss-bound step
+inline bool& g_small_card() { static bool b = false; return b; }
+inline int max_seqs_env() { return env_set("FLASH_MAX_SEQS") || g_slots_pick() <= 0 ? env_int("FLASH_MAX_SEQS", 16) : g_slots_pick(); }
+// [small-vram] the card size the small-card rule sees: the device's own, or FLASH_TEST_VRAM_GB (test only: a hog-emulated
+// small card on a 24 GB one, bench/vram_hog.py). (review L1) only a finite value > 0 counts, and the caller logs it
+inline double test_vram_gb() {
+    const double g = env_double("FLASH_TEST_VRAM_GB", 0.0);
+    return std::isfinite(g) && g > 0 ? g : 0.0;
+}
+inline double vram_total_for_mode(double dev_total) { return test_vram_gb() > 0 ? test_vram_gb() * 1073741824.0 : dev_total; }
 constexpr int kSlotCutMax = 64;
 // lone prompt batches from this many rows take the sequence-parallel trunk with P2P exchanges (FLASH_PF_SP_MIN,
 // Worker::pf_sp_min; [qfn-boot-det]: 3 cards 64 tokens 36.3 vs 34.7 ms plain, 96 39.8 vs 40.9, 200 56.9 vs 64.3)
@@ -633,11 +647,15 @@ public:
     // [q4-hogfix] while on (this thread): a load-time out-of-memory in dalloc throws std::bad_alloc instead of the clean
     // exit, so the D3 C workers' load can fall back to plain TP2 (pp_hybrid_init)
     static void set_load_oom_throw(bool on);
+    static bool load_oom_throw_on();  // [small-fix] (this thread)
     // [q4-i59] a D3 C worker whose load threw (set_load_oom_throw): frees every device allocation it made (its cudaMalloc
     // buffers, its VMM ranges and the physical chunks it created; the TP rank's band chunks it only mapped are unmapped),
     // its cached graphs and its own streams, and this thread's load scratch; returns the device bytes it had. The object
-    // itself is not deleted (nothing else points at it; no destructor). Called at load only, every worker idle
-    size_t release_failed_load();
+    // itself is not deleted (nothing else points at it; no destructor). Called at load only, every worker idle.
+    // [small-fix] tp_rank: a small-VRAM TP rank (one card) whose load threw, loaded again in the same process with the fit
+    // one step lower: also its pinned host buffers (host-backed expert groups, the KV-in-RAM pool, staging rows) and the
+    // card's first-worker mark; not the engine's comm (shared, the next worker uses it)
+    size_t release_failed_load(bool tp_rank = false);
     // [q4-i59] D3 ended off after the TP rank's load (fit check, C-worker OOM, hold failed): the VRAM free above the load
     // margin (the C workers' hold, their freed memory) becomes dedicated expert-cache slots (fx), at most one per cold
     // group (review M3b: KV-tail slots a growing context takes back move their groups here), the uncached ones seeded
@@ -818,7 +836,7 @@ public:
     void dfl_first(int tok, int pos, int* drafts);  // drafts of the block anchored at tok / pos (after a prefill), eager
     void dfl_reset(int from);                         // ring rows of positions >= from forgotten (new prompt / slot)
     double dfl_bench(int iters, double* ctx_ms);      // drafter pass (graph) ms; *ctx_ms: an 8-row context pass
-    void dfl_drop();                                  // free it (another rank has none: all ranks must agree)
+    void dfl_drop(bool failed_load = false);                                  // free it (another rank has none: all ranks must agree)
     // [q35-dfl-ctx] context of prompts the TP ranks did not prefill themselves. D3: each context-parallel worker writes
     // the block-input rows of the prompt's last tapcap positions into both TP ranks' D3 tap buffers (cp_tap_set once,
     // cp_tap_win per prompt), the TP ranks turn them into ring rows after the hand-over (dfl_d3_end)
@@ -1489,7 +1507,7 @@ private:
     void ec_tick(int ctx_end, int kind, bool adm = true);  // before every launch: kind 0 decode step, 1 prefill / other
     // [qfn-bdec5-admit] the admissions of ec_tick (candidates into free / victim slots, their copies); adm = false in
     // ec_tick leaves them to ec_admit_late, run after the batched graph launch
-    void ec_admissions(std::vector<std::pair<int, int>>& copies, size_t nrest);
+    void ec_admissions(std::vector<std::pair<int, int>>& copies, size_t nrest, int cap = -1);
     void ec_issue(const std::vector<int>& killed, const std::vector<std::pair<int, int>>& copies);
     void ec_admit_late();
     void ec_collect();
@@ -1528,6 +1546,11 @@ private:
     unsigned* hxf_p_[4] = {};
     unsigned* xdummy_ = nullptr;        // flag words the send kernels of a staged exchange raise (the copies follow)
     bool xstage_ = false;               // inside a prefill batch (counters aligned by k_xpar_align)
+    // [win] host staging without the copy engine (FLASH_XZC, _WIN32 only): bit 2 the row all-gather, bits 4 / 8 / 16
+    // the QSA exchanges q / partials / indexer keys (xzc_qx_ bit e) move their rows by SM stores / loads of host-mapped
+    // (cudaHostAlloc, identity-mapped) staging rows
+    bool xzc_ag_ = false;
+    int xzc_qx_ = 0;
     int xq_k_ = 0, xc_k_ = 0;           // QSA exchanges of the batch so far
     void alloc_staging();
     void xchg_send(int e, Xchg& x, int par, int mr, size_t rowb, size_t per, cudaStream_t sx = nullptr,
@@ -1639,7 +1662,7 @@ private:
     cudaStream_t ec_cs_ = nullptr;
     cudaEvent_t ec_evt_ = nullptr;
     bool ec_on_ = false, ec_dirty_ = false, ec_frozen_ = false;
-    int ec_n_ = 0, ec_kind_ = -1, ec_maxcopy_ = 16;
+    int ec_n_ = 0, ec_kind_ = -1, ec_maxcopy_ = 16, ec_maxcopy_b_ = 16;
     std::vector<int> ec_fr_, ec_vic_;  // ec_tick admission scratch (reused)
     std::vector<std::pair<double, int>> ec_vh_;
     long long ec_now_ = 0;
@@ -2116,6 +2139,7 @@ private:
     unsigned* ictr_ = nullptr;   // [q35-idxseg] per-row arrival counters of k_idx_local_seg1
     unsigned* dnctr_ = nullptr;  // [q35-dnfuse] per value head arrival counters of k_dn_rec_d<true>
     unsigned *iscnt_ = nullptr, *isdone_ = nullptr;  // [q35-idxsel] segment counts [MAXM][S], row arrivals [MAXM]
+    unsigned* ithr_ = nullptr;  // [e-idxsel-tp] TP ranks: the rows' global thresholds (k_idx_thr -> k_idx_select_seg) [MAXM]
     float* hcp_ = nullptr;  // decode HC down group partials [MAXM][HC][20][HCD_ROWS]
     unsigned long long* detpart_ = nullptr;  // FLASH_DETERMINISTIC: fixed-point MoE partial accumulator [pfbn_][H]
   public:

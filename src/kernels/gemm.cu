@@ -3350,7 +3350,7 @@ static void tl_reserve(const char* what, size_t bytes) {
     void* p = nullptr;
     if (const cudaError_t r = cudaMalloc(&p, bytes); r == cudaErrorMemoryAllocation && g_tl_res_throw) {
         (void)cudaGetLastError();
-        throw std::bad_alloc();
+        throw QeDevOom();
     } else {
         CUDA_CHECK(r);
     }
@@ -4323,6 +4323,18 @@ void gemm_reserve_multi(bool on) { tl_reserve_multi(on); }  // (was defined insi
 size_t qe_ws_alloc(void** p, size_t bytes, const char* what) { return tl_alloc(p, bytes, what); }
 void qe_ws_reserve(const char* what, size_t bytes) { tl_reserve(what, bytes); }
 void qe_ws_oom_throw(bool on) { g_tl_res_throw = on; }
+size_t qe_ws_release_dev(int dev) {
+    size_t b = qe_ws_release_more(dev);
+    std::lock_guard<std::mutex> g(g_tl_res_mu);
+    for (auto it = g_tl_res.begin(); it != g_tl_res.end();) {
+        if (it->first.first != dev) { ++it; continue; }
+        cudaFree(it->second.first);
+        b += it->second.second;
+        it = g_tl_res.erase(it);
+    }
+    (void)cudaGetLastError();
+    return b;
+}
 size_t qe_ws_release_more(int dev) {
     std::lock_guard<std::mutex> g(g_tl_res_mu);
     size_t b = 0;

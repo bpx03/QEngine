@@ -108,6 +108,16 @@ static void ngram_rows(const HostTables& ht, const std::vector<int>& h, int t0, 
 }
 
 // ---------------------------------------------------------------- host memory of the KV archive
+#ifdef _WIN32
+// [win-arch-early] WDDM + FLASH_KV=ram: the archive's slabs are pinned synchronously BEFORE the model load
+// (FLASH_ARCHIVE_EARLY, default 1 there, 0 elsewhere). Registered in the background after the load, they failed in
+// 5 of 8 cold starts (2 cards, 1M context) part way, at 16.9 - 32.1 GB, with 79 - 94 GB mapped per card, with
+// cudaErrorMemoryAllocation, and the next driver call failed too, so the engine ended the process. Not the mapping
+// ceiling (pinned before the load the cards mapped 112 GB each, 3 of 3 starts clean), not the free VRAM (1 GB more
+// margin, the pool charged to the registration reserve: still failed), not the process's working-set quota or commit
+// (minimum working set 160 GB: failed; commit 152 of 291 GB at the failure). Stage 3 part D, logs\stage3\d_2x / d_6x
+static bool archive_early() { return env_int("FLASH_ARCHIVE_EARLY", kv_ram_mode() ? 1 : 0) != 0; }
+#endif
 // Pinned slabs (THP 2 MB pages: 4 KB pages slow every driver call), pinned in the background after
 // startup up to the archive budget and carved first-fit with coalescing; an allocation that finds no pinned range
 // falls back to pageable memory (slower copies, same result).
@@ -165,6 +175,7 @@ public:
                 // registration, minutes long at boot, would keep the device watchdog from catching a real hang; reviews
                 // Flash-Next M6 / 27B L5)
                 bool reg_ok = false;
+                cudaError_t reg_err = cudaSuccess;
                 double reg_ms = 0, wait_ms = 0;
                 if (!stop_) {
                     // only in an idle gap of the scheduler (20 ms without an engine job), never by holding a step back:
@@ -177,7 +188,8 @@ public:
                         break;
                     }
                     const auto tr = std::chrono::steady_clock::now();
-                    reg_ok = cudaHostRegister(p, sz, cudaHostRegisterPortable) == cudaSuccess;
+                    reg_err = cudaHostRegister(p, sz, cudaHostRegisterPortable);
+                    reg_ok = reg_err == cudaSuccess;
                     // (test: FLASH_ARCHIVE_REG_DELAY_TEST_MS makes the first registration that long, the slow start-up case)
                     static int delay_ms = env_int("FLASH_ARCHIVE_REG_DELAY_TEST_MS", 0);
                     if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(std::exchange(delay_ms, 0)));
@@ -188,7 +200,15 @@ public:
                     cudaGetLastError();
                     ::free(p);
                     if (stop_) break;
-                    fprintf(stderr, "[qflash] archive pool: cudaHostRegister failed at %.1f GB pinned, retrying in 10 s\n", pinned_ / 1e9);
+                    fprintf(stderr, "[qflash] archive pool: cudaHostRegister failed at %.1f GB pinned (%s), retrying in 10 s\n",
+                            pinned_ / 1e9, cudaGetErrorString(reg_err));
+#ifdef _WIN32
+                    {  // [win-reg-diag] the process's memory limits at the failure (stage 3 part D)
+                        char d[512];
+                        qe_win_mem_diag(d, sizeof d);
+                        fprintf(stderr, "[qflash] archive pool: at the failure: %s\n", d);
+                    }
+#endif
                     std::unique_lock<std::mutex> l(mu_);
                     cv_.wait_for(l, std::chrono::seconds(10), [&] { return stop_.load(); });
                     continue;
@@ -230,6 +250,35 @@ public:
             }
         });
     }
+#ifdef _WIN32
+    // [win-arch-early] test (stage 3 part D, FLASH_ARCHIVE_EARLY=1): `bytes` of slabs registered now, synchronously,
+    // before the model load (start() later pins only what is still missing). Returns the bytes pinned
+    size_t preload(size_t bytes, size_t slab) {
+        size_t got = 0;
+        while (got < bytes) {
+            const size_t sz = std::min(slab, bytes - got);
+            void* p = nullptr;
+            if (posix_memalign(&p, 1 << 21, sz) != 0 || !p) break;
+            memset(p, 0, sz);
+            const cudaError_t er = cudaHostRegister(p, sz, cudaHostRegisterPortable);
+            if (er != cudaSuccess) {
+                cudaGetLastError();
+                ::free(p);
+                char d[512];
+                qe_win_mem_diag(d, sizeof d);
+                fprintf(stderr, "[qflash] archive pool (early): cudaHostRegister failed at %.1f GB (%s): %s\n", got / 1e9,
+                        cudaGetErrorString(er), d);
+                break;
+            }
+            std::lock_guard<std::mutex> l(mu_);
+            slabs_.add((char*)p, sz);
+            pinned_ += sz;
+            qe_hostmem::charged() += sz;
+            got += sz;
+        }
+        return got;
+    }
+#endif
     char* alloc(size_t bytes, bool& pinned) {
         bytes = kve::SlabSet::round(bytes);
         {
@@ -510,6 +559,9 @@ struct PpHy {
 struct FE {
     std::vector<int> devs;
     int ng = 3, ctx = 0, kmax = 3;
+    bool small = false;  // [small-vram] one small card (flash_pp::small_card): calibrated fit, slots before the context
+    int small_retry = 0;  // [small-vram] (review M2) loads after a load-time out of memory ([small-fix] in this process)
+    long long small_pool = 0;  // [small-fix] FLASH_KV=ram in small mode: the pool asked for (tokens; the fit caps it)
     SafeTensors st, mst;
     HostTables ht;
     // [qfn-pf-bgap] the next prefill batch's n-gram rows, built while the current batch runs (qe_prefill_more_slot)
@@ -3917,6 +3969,41 @@ static void restart_self(const char* par, const char* tag, const char* msg) {
     qe_log::resume();  // (still this image: the buffered streams again, re-review 3 N7)
     fprintf(stderr, "[qflash] the restart in %s failed: %s\n", par, strerror(err));
 }
+// [small-fix] a load-time out of memory in small mode (one card, one rank; qe_create's load thread caught it): the
+// half-loaded worker frees what it holds (VRAM, VMM chunks, streams, pinned host buffers: release_failed_load(true)),
+// and the fit goes one step lower: the context by 1/8 (at least 8,192 tokens, down to 8,192), from the second retry
+// one slot (unless FLASH_MAX_SEQS is set); KV in host RAM: the pool to the slots' contexts. At most 8 retries; with no
+// lower step left: the clean exit 3 of a refused start. The caller loads a new worker
+static void small_load_retry(FE* e, int r, bool drop_on) {
+    (void)cudaGetLastError();
+    const size_t freed = e->W[r] ? e->W[r]->release_failed_load(true) : 0;
+    (void)qe_ws_release_dev(e->devs[r]);  // ((review L5) the card's workspace reservations too: the next load reserves anew)
+    e->W[r] = nullptr;  // (the object stays: no destructor; nothing points at it, its card entries are gone)
+    const long long c0 = e->ctx, cmin = std::min<long long>(8192, c0);
+    const int s0 = std::clamp(max_seqs_env(), 1, kMaxSlots);
+    const bool slots_fixed = env_set("FLASH_MAX_SEQS");
+    const long long c1 = c0 > cmin ? std::max<long long>(cmin, (c0 - std::max<long long>(c0 / 8, 8192)) / 8192 * 8192) : c0;
+    const int s1 = !slots_fixed && (e->small_retry + 1 >= 2 || c1 == c0) ? 1 : s0;
+    if (e->small_retry >= 8 || (c1 == c0 && s1 == s0)) {
+        fprintf(stderr, "[qflash] small-VRAM mode: out of device memory at load with context %lld and %d sequence slot%s, %s: the "
+                "start is refused\n", c0, s0, s0 > 1 ? "s" : "", e->small_retry >= 8 ? "8 retries done" : "no lower step left");
+        fflush(stderr);
+        qe_load_oom_exit("out of device memory at load");
+    }
+    e->small_retry++;
+    e->ctx = (int)c1;
+    g_slots_pick() = s1;
+    if (kv_ram_mode() && e->small_pool > 0) {  // (KV in host RAM: the pool's VRAM keys follow the slots' contexts)
+        e->small_pool = std::min(e->small_pool, flash_pp::small_kv_pool(s1, c1, e->small_pool));
+        set_kv_ram_plan(e->small_pool);
+    }
+    g_load_drop.begin(e->ng, drop_on, {"ple_embedding"});  // (the layer files are read again)
+    fprintf(stderr, "[qflash] small-VRAM mode: out of device memory at load (%.2f GB of VRAM given back); loading again in this process "
+            "with the fit one step lower (retry %d of at most 8): context %lld -> %lld, %d -> %d sequence slot%s%s\n", freed / 1e9,
+            e->small_retry, c0, c1, s0, s1, s1 > 1 ? "s" : "",
+            kv_ram_mode() && e->small_pool > 0 ? (", KV pool in host RAM " + std::to_string(e->small_pool) + " tokens").c_str() : "");
+    fflush(stderr);
+}
 // The free VRAM of the smallest card, after waiting for a previous server still exiting (it holds VRAM: up to 10 s while the
 // free memory rises and `need` is short, L8; a holder alive on our cards, >= 1 GB, keeps it waiting, review N-L2).
 static double wait_free_vram(const std::vector<int>& devs, double need, int* dmin) {
@@ -4044,7 +4131,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             else if (DIR* d = opendir(model_dir)) {
                 for (dirent* de; (de = readdir(d));) {
                     const std::string n = de->d_name;
-                    if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors" && n.rfind("mtp", 0) != 0) pst.open(std::string(model_dir) + "/" + n);
+                    if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors" && n.rfind("mtp", 0) != 0) pst.open_scanned(std::string(model_dir) + "/" + n, "qflash: ");
                 }
                 closedir(d);
             }
@@ -4227,6 +4314,49 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     }
     e->ctx = max_t > 0 ? max_t : NATIVE_CTX;
     e->kmax = env_int("FLASH_MTP_K", 3);
+    // [small-vram] one card below 18 GiB (8 / 12 / 16 GB, flash_pp::small_vram_pick): the slot
+    // count first (the most of 4 / 2 / 1 whose part without experts fits at min(context, 32K); KV in host RAM: without the
+    // KV term), the context after it (the fit below plans that part with the calibrated tp_fixed_real). FLASH_MAX_SEQS
+    // set: that slot count. FLASH_SMALL_VRAM=0: off (the 24 GB rules). (review L2) per engine: reset first
+    g_small_card() = false;
+    g_slots_pick() = 0;
+    {
+#ifdef QE_Q35
+        const bool q4 = true;
+#else
+        const bool q4 = false;
+#endif
+        if (test_vram_gb() > 0)
+            fprintf(stderr, "[qflash] FLASH_TEST_VRAM_GB=%g: test emulation of a %g GiB card for the small-VRAM rule (not for real use)\n",
+                    test_vram_gb(), test_vram_gb());
+        cudaDeviceProp pr{};
+        const bool okp = cudaGetDeviceProperties(&pr, e->devs[0]) == cudaSuccess;
+        (void)cudaGetLastError();
+        const double tot = vram_total_for_mode(okp ? (double)pr.totalGlobalMem : 0.0);
+        e->small_retry = 0;
+        double fr = 0;
+        if (q4 && e->ng == 1 && flash_pp::small_card(1, tot)) {
+            int dm = e->devs[0];
+            fr = wait_free_vram(e->devs, flash_pp::small_fixed(1, std::min<long long>(e->ctx, 32768)), &dm);
+        }
+        const flash_pp::SmallPick sp = flash_pp::small_vram_pick(q4, env_int("FLASH_SMALL_VRAM", 1) != 0, e->ng, kv_ram_mode(), tot, fr,
+                                                                 e->ctx, env_set("FLASH_MAX_SEQS") ? env_int("FLASH_MAX_SEQS", 16) : 0);
+        if (sp.on) {
+            e->small = true;
+            g_small_card() = true;
+            g_slots_pick() = sp.slots;
+            const int S = std::clamp(max_seqs_env(), 1, kMaxSlots);
+            fprintf(stderr, "[qflash] small-VRAM mode: GPU%d has %.1f GiB (%.1f GiB free): routed experts in pinned host RAM, the hot "
+                    "ones cached on the card (slower decode than a 24 GB card); %d sequence slot%s%s, %s, %s, expert cache decay %g / "
+                    "%d copies per launch%s (FLASH_SMALL_VRAM=0: off)\n", e->devs[0], tot / 1073741824.0, fr / 1073741824.0, S,
+                    S > 1 ? "s" : "", env_set("FLASH_MAX_SEQS") ? " (FLASH_MAX_SEQS)" : "",
+                    kv_ram_mode() ? "KV in host RAM (FLASH_KV=ram), the context and the pool's VRAM keys fitted next" : "the context fitted next",
+                    env_int("FLASH_DFLASH", 0) ? "DFlash2 drafter on (FLASH_DFLASH=1)" : "MTP drafts (DFlash2 off)",
+                    env_double("FLASH_EC_DECAY", 0.99), env_int("FLASH_EC_COPIES", 64), "");
+        } else if (env_set("FLASH_SMALL_VRAM") || test_vram_gb() > 0) {  // (review L4) the flags have no effect here: say why
+            fprintf(stderr, "[qflash] small-VRAM mode off: %s; FLASH_SMALL_VRAM / FLASH_TEST_VRAM_GB have no effect\n", sp.why);
+        }
+    }
     // QE_STEER / QE_STEER_DIR (flash_steer.h): checked first, a refused vector stops the start
     try {
         e->steer = steer_load_env(H, LAYERS, model, &e->steer_def);
@@ -4253,7 +4383,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         if (!d) { fprintf(stderr, "qflash: cannot open %s\n", model_dir); delete e; return nullptr; }
         for (dirent* de; (de = readdir(d));) {
             std::string n = de->d_name;
-            if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors" && n.rfind("mtp", 0) != 0) e->st.open(model + "/" + n);
+            if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors" && n.rfind("mtp", 0) != 0) e->st.open_scanned(model + "/" + n, "qflash: ");
         }
         closedir(d);
     }
@@ -4310,8 +4440,8 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         // [q35-dfl-rev L3] the DFlash2 drafter's pinned codebooks and per-slot ring stores (every TP rank)
         // [q35-dfl-rev2 L5] only when it can load: the layout has no pipeline stages (dfl_load refuses those); given
         // back after the load when the drafter did not load (no file, soft failure, rank disagreement)
-        if (env_int("FLASH_DFLASH", 1) && !pptp && par != flash_pp::Par::PP) {
-            e->hb_dfl = Worker::dfl_host_bytes(env_int("FLASH_DFLASH_STORE", 1) ? std::clamp(env_int("FLASH_MAX_SEQS", 16), 1, kMaxSlots) : 0,
+        if (env_int("FLASH_DFLASH", e->small ? 0 : 1) && !pptp && par != flash_pp::Par::PP) {  // ([small-vram] off on a small card)
+            e->hb_dfl = Worker::dfl_host_bytes(env_int("FLASH_DFLASH_STORE", 1) ? std::clamp(max_seqs_env(), 1, kMaxSlots) : 0,
                                                (int)e->devs.size());
             in.fixed += e->hb_dfl;
         }
@@ -4330,6 +4460,23 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         CUDA_CHECK(cudaSetDevice(cur));  // (the current device as before)
         in.cards = (int)ud.size();
         in.experts = hb::qfn_expert_host_est(in.cards, fr, (double)GRP_BYTES);  // [q35-int6-rev L1] the checkpoint's group size
+#ifdef _WIN32
+        {  // [win-pin-cap] WDDM: what the cards may map of host memory, together about the adapters' non-local budget (DXGI);
+           // every portable buffer is mapped into each card, so per card 90 % of the smallest budget / cards
+           // (QE_WIN_PIN_CAP_GB: per card, 0 = no cap)
+            double bmin = 0;
+            for (int d : ud) {
+                cudaDeviceProp pr;
+                if (cudaGetDeviceProperties(&pr, d) != cudaSuccess) { cudaGetLastError(); continue; }
+                const double b = qe_win_gpu_sysmem_budget(pr.luid);
+                if (b > 0 && (bmin == 0 || b < bmin)) bmin = b;
+            }
+            const double user = env_set("QE_WIN_PIN_CAP_GB") ? std::max(0.0, env_double("QE_WIN_PIN_CAP_GB", 0.0)) * 1e9 : -1;
+            in.pin_cap = user >= 0 ? user : 0.9 * bmin / std::max(1, in.cards);
+            fprintf(stderr, "[qflash] WDDM: host memory the cards may map: %.1f GB per card (%s; non-local budget %.1f GB, %d cards)\n",
+                    in.pin_cap / 1e9, user >= 0 ? "QE_WIN_PIN_CAP_GB" : "90 % of the budget / cards", bmin / 1e9, in.cards);
+        }
+#endif
         uintptr_t lo = ~(uintptr_t)0, hi = 0;
         const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
         for (int i = 0; i < 128; i++) {
@@ -4365,7 +4512,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         }
         set_kv_ram_plan(-1);  // (a second engine in the process starts from the request again, review L6)
         if (kv_ram_mode()) {  // the KV pool in host RAM, pinned at start (club-3090 #1966: it was not in the plan)
-            const double w = (double)e->ctx, seats = (double)std::clamp(env_int("FLASH_MAX_SEQS", 16), 1, kMaxSlots);
+            const double w = (double)e->ctx, seats = (double)std::clamp(max_seqs_env(), 1, kMaxSlots);
             in.kv_tok = kv_ram_tok_bytes();
             in.kv_want = std::max(w, (double)kv_ram_tokens()) * kv_ram_tok_bytes();
             in.kv_seats = seats * w * kv_ram_tok_bytes();
@@ -4562,7 +4709,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             if (const char* v = env_str("FLASH_PAR_AUTO_C"))
                 for (const char* q = v; *q;) { const int c = atoi(q); if (c > 0) cs.push_back(c); while (*q && *q != ',') q++; if (*q) q++; }
             if (cs.empty()) cs = {1, 4, 8};
-            const int ms = std::clamp(env_int("FLASH_MAX_SEQS", 16), 1, kMaxSlots);  // (the slots: Worker::num_slots, created later, at most kMaxSlots)
+            const int ms = std::clamp(max_seqs_env(), 1, kMaxSlots);  // (the slots: Worker::num_slots, created later, at most kMaxSlots)
             for (int& c : cs) c = std::min(c, ms);
             std::sort(cs.begin(), cs.end());
             cs.erase(std::unique(cs.begin(), cs.end()), cs.end());
@@ -4571,7 +4718,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         if (!forced && e->ng == kMaxTp) {
             in.verified = !comm_built || e->comm.p2p_verified;  // (no comm: no peer access, pick_par says that first)
             if (!kv_ram_mode() && comm_built) {  // (the requested context: the fit below would shrink it, mode B keeps it)
-                const double need = flash_pp::tp_fixed_need(e->ng, std::clamp(env_int("FLASH_MAX_SEQS", 16), 1, kMaxSlots), e->ctx);
+                const double need = flash_pp::tp_fixed_need(e->ng, std::clamp(max_seqs_env(), 1, kMaxSlots), e->ctx);
                 int dm = 0;
                 in.tp_fits = need <= wait_free_vram(e->devs, need, &dm);
             }
@@ -4730,6 +4877,15 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         // at most what the host can pin now (MemAvailable above the host margin)
         plan = std::min(plan, std::max(0.0, (double)qe_hostmem::available(true) - (double)qe_hostmem::margin()));
         flash::set_host_reg_plan(plan);
+#ifdef _WIN32
+        if (plan > 0 && archive_early()) {  // [win-arch-early] the archive pinned before the load (sized by the plan before
+                                            // the load; what the plan after it does not keep is given back there)
+            const double t0 = secs();
+            const size_t got = e->hpool.preload((size_t)plan, (size_t)std::max(16, env_int("FLASH_ARCHIVE_SLAB_MB", 128)) << 20);
+            fprintf(stderr, "[qflash] archive pool (early, FLASH_ARCHIVE_EARLY): %.1f of %.1f GB pinned before the load (%.1f s)\n",
+                    got / 1e9, plan / 1e9, secs() - t0);
+        }
+#endif
     }
     // the context the cards hold (TP, KV in VRAM): the fixed part per card (dense weights, recurrent state of the slots,
     // the KV pool for the context, buffers; experts can all be host-backed) grows with the context, so a card that is
@@ -4742,7 +4898,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     // else that load would end in an out-of-memory exit, so the fit runs anyway (less VRAM degrades, never crashes).
     // (QFN: its fit tp_fixed_need is that estimate already, so FLASH_CTX_FIT=0 stays a plain off-switch there)
     if (!ctx_fit && par != flash_pp::Par::PP && !kv_ram_mode()) {
-        const int n = std::max(1, e->ng), S = std::clamp(env_int("FLASH_MAX_SEQS", 16), 1, kMaxSlots);
+        const int n = std::max(1, e->ng), S = std::clamp(max_seqs_env(), 1, kMaxSlots);
         const double real = flash_pp::tp_fixed_real(n, S, e->ctx);
         int dm = e->devs[0];
         const double fr = wait_free_vram(e->devs, real, &dm);
@@ -4754,9 +4910,24 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         }
     }
 #endif
-    if (par != flash_pp::Par::PP && !kv_ram_mode() && ctx_fit) {
-        const int n = std::max(1, e->ng), S = std::clamp(env_int("FLASH_MAX_SEQS", 16), 1, kMaxSlots);
-        auto need = [&](long long c) { return flash_pp::tp_fixed_need(n, S, c); };
+    // ([small-fix] KV in host RAM on a small card: fitted too; the device K / V arrays of one context are its VRAM part as
+    // in VRAM mode, plus the pool's indexer keys past it, flash_pp::small_need; the pool is capped to what fits, below)
+    const bool small_kvr = e->small && kv_ram_mode();
+    if (small_kvr) {
+        const long long asked = std::max<long long>(e->ctx, kv_ram_tokens()), plan = kv_ram_plan();
+        e->small_pool = plan >= 0 ? std::max<long long>(e->ctx, std::min(asked, plan)) : asked;
+    }
+    if (par != flash_pp::Par::PP && (!kv_ram_mode() || small_kvr) && ctx_fit) {
+        const int n = std::max(1, e->ng), S = std::clamp(max_seqs_env(), 1, kMaxSlots);
+        // ([small-vram] one small card: the calibrated part without experts, tp_fixed_real)
+        // ((review M2) + the platform margin, flash_pp::small_os_margin; FLASH_TEST_SMALL_UNDER_GB, test only: plans that much
+        // less, to exercise the load-time retry)
+        const double under = e->small ? std::max(0.0, env_double("FLASH_TEST_SMALL_UNDER_GB", 0.0)) * 1e9 : 0.0;
+        if (under > 0) fprintf(stderr, "[qflash] FLASH_TEST_SMALL_UNDER_GB: the small-VRAM fit plans %.1f GB less (test only)\n", under / 1e9);
+        auto need = [&](long long c) {
+            return e->small ? flash_pp::small_need(S, c, small_kvr ? flash_pp::small_kv_pool(S, c, e->small_pool) : 0) - under
+                            : flash_pp::tp_fixed_need(n, S, c);
+        };
         int dmin = e->devs[0];
         // (FLASH_TEST_TP_CTX_STOP=1, test only: the refusal below with the auto fallback armed)
         const double fmin = env_int("FLASH_TEST_TP_CTX_STOP", 0) && qe_load_oom_fallback_armed() ? 1e6 : wait_free_vram(e->devs, need(e->ctx), &dmin);
@@ -4765,11 +4936,15 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         // (steps of 1/8: a small shortfall costs a little context, not half, L8)
         while (c > cmin && need(c) > fmin) c = std::max<long long>(cmin, (c - std::max<long long>(c / 8, 8192)) / 8192 * 8192);
         if (need(c) > fmin) {
+            char adv[128] = "";  // ((review L7) the slot advice only when there is more than one slot)
+            if (S > 1)
+                snprintf(adv, sizeof adv, ", fewer slots (FLASH_MAX_SEQS=1 needs about %.1f GB)",
+                         (e->small ? flash_pp::small_fixed(1, cmin) : 1.58e9 + 5.46e9 / n + flash_pp::tp_ctx_tok_bytes() * (double)cmin / n + 0.9e9) / 1e9);
             fprintf(stderr, "qflash: not enough GPU memory: GPU%d has %.1f GB free; %s on %d card%s with %d sequence slots needs "
                     "about %.1f GB per card even at a %lld-token context (dense weights, slot state, KV, buffers; the experts can all stay "
-                    "in host memory). Use more cards, fewer slots (FLASH_MAX_SEQS=1 needs about %.1f GB), or cards with more memory\n",
+                    "in host memory). Use more cards%s, or cards with more memory\n",
                     dmin, fmin / 1e9, "the model", n, n > 1 ? "s" : "", S, need(c) / 1e9, cmin,
-                    (1.58e9 + 5.46e9 / n + flash_pp::tp_ctx_tok_bytes() * (double)cmin / n + 0.9e9) / 1e9);
+                    adv);
             fflush(stderr);
             qe_load_oom_fallback();  // (FLASH_PAR=auto on 4 cards picked tp: restart in pp)
             ng_th.join();  // (the n-gram table pinning thread runs since above)
@@ -4785,7 +4960,10 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             std::string lev;
             char t[400];
             if (S > 1) {
-                auto need1 = [&](long long x) { return flash_pp::tp_fixed_need(n, 1, x); };
+                auto need1 = [&](long long x) {
+                    return e->small ? flash_pp::small_need(1, x, small_kvr ? flash_pp::small_kv_pool(1, x, e->small_pool) : 0) - under
+                                    : flash_pp::tp_fixed_need(n, 1, x);
+                };
                 long long c1 = e->ctx;
                 while (c1 > cmin && need1(c1) > fmin) c1 = std::max<long long>(cmin, (c1 - std::max<long long>(c1 / 8, 8192)) / 8192 * 8192);
                 if (c1 >= e->ctx) snprintf(t, sizeof t, "1) FLASH_MAX_SEQS=1 (one conversation at a time) fits the whole %lld; ", (long long)e->ctx);
@@ -4810,7 +4988,36 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
                     (long long)e->ctx, c, dmin, fmin / 1e9, need(e->ctx) / 1e9, (long long)e->ctx, S, need(c) / 1e9, c, lev.c_str());
             e->ctx = (int)c;
         }
+        if (small_kvr) {  // [small-fix] the pool: what the VRAM left at this context holds of its keys, at most the pool asked for
+            const double left = std::max(0.0, fmin - need(e->ctx));
+            const long long p0 = flash_pp::small_kv_pool(S, e->ctx, e->small_pool);
+            const long long p = std::min<long long>(e->small_pool, p0 + (long long)(left / flash_pp::kv_ram_idx_tok()));
+            if (p < e->small_pool) {
+                fprintf(stderr, "[qflash] small-VRAM mode, KV in host RAM: pool %lld -> %lld tokens (all conversations together; its "
+                        "indexer keys stay in VRAM, %.0f B per token: %.2f GB)\n", e->small_pool, p, flash_pp::kv_ram_idx_tok(),
+                        p * flash_pp::kv_ram_idx_tok() / 1e9);
+                e->small_pool = p;
+                set_kv_ram_plan(p);
+            }
+        }
     }
+#ifdef QE_Q35
+    // [small-fix] (was a re-exec of the process, Linux only) a load-time out of memory in small mode: the load thread's
+    // allocations throw (Worker::set_load_oom_throw, below) and the worker loads again one fit step lower in this process;
+    // an out-of-memory CUDA_CHECK on that thread throws the same way (this fallback); on any other thread it is the clean
+    // exit 3 of a refused start (no abort)
+    if (e->small && !qe_load_oom_fallback_armed())
+        qe_set_load_oom_fallback([] {
+            // ((review L6) an out-of-memory CUDA_CHECK does not say whether it was a device or a pinned-host allocation: under
+            // 1 GiB of the card free it is the card's (a lower fit helps); with more free, host memory (reloading would not))
+            size_t f = 0, t = 0;
+            const bool dev = cudaMemGetInfo(&f, &t) != cudaSuccess || f < ((size_t)1 << 30);
+            (void)cudaGetLastError();
+            if (Worker::load_oom_throw_on() && dev) throw QeDevOom();
+            if (!dev) fprintf(stderr, "[qflash] out of pinned host memory at load (%.1f GB of the card free): the start is refused\n", f / 1e9);
+            qe_load_oom_exit(dev ? "out of device memory at load" : "out of pinned host memory at load");
+        });
+#endif
     e->W.resize(e->ng);
     e->layout = 1;
     // FLASH_PAR=pp_prefill: the stages' memory (dense part, KV for the context, staging ring, batch buffers; the last
@@ -4925,7 +5132,8 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         // instead of the whole files filling the page cache next to the pins until the page-out after the load
         // (the n-gram table's tensors, under layer 1's prefix, keep their pages: the table is pinned from the file in
         // parallel, or read from the mapping while serving in disk mode; the page-out after the load decides for it)
-        g_load_drop.begin(e->ng, env_int("QE_LOAD_DROP", 1) != 0 && env_int("FLASH_WEIGHTS_COLD", 1) != 0, {"ple_embedding"});
+        const bool drop_on = env_int("QE_LOAD_DROP", 1) != 0 && env_int("FLASH_WEIGHTS_COLD", 1) != 0;
+        g_load_drop.begin(e->ng, drop_on, {"ple_embedding"});
         // one thread per card; ranks sharing a card (a TP4 test on 3 cards: devices 0,1,2,2) load one after the other,
         // each sizing its expert cache to its share of what is free then
         std::vector<std::thread> th;
@@ -4937,21 +5145,45 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
                 for (int r = 0; r < e->ng; r++) if (e->devs[r] == d) mine.push_back(r);
                 for (size_t j = 0; j < mine.size(); j++) {
                     const int r = mine[j];
-                    CUDA_CHECK(cudaSetDevice(d));
-                    e->W[r] = new Worker(e->plans[r], e->devs[r], e->comm, e->ctx);
-                    e->W[r]->set_cold(cold);
-                    e->W[r]->set_expert_prior(prior);
-                    e->W[r]->set_draft_vocab(draft_ids);
-                    if (mine.size() > 1) { e->W[r]->set_card_share(1.0 / (double)(mine.size() - j)); e->W[r]->set_card_workers((int)mine.size()); }
-                    const double a = secs();
-                    e->W[r]->load(e->st, e->ht, &e->mst);
-                    const double b = secs();
-                    // the expert budget (alloc_state) reads the free device memory: after the host registrations
-                    ng_done.wait();
-                    const double c = secs();
-                    e->W[r]->alloc_state();
-                    fprintf(stderr, "[qflash %.0fs] GPU%d: weights %.1f s, wait for the n-gram table %.1f s, state + expert groups %.1f s\n",
-                            secs(), e->devs[r], b - a, c - b, secs() - c);
+                    // [small-fix] small mode (one card, one rank): a load-time out of memory throws on this thread (dalloc, load
+                    // scratch, workspace reservations, an out-of-memory CUDA_CHECK through the fallback armed above); the
+                    // half-loaded worker gives back its VRAM, host pins and streams, and the worker loads again with the fit
+                    // one step lower, in this process (the same code on Linux and Windows; was a Linux-only re-exec)
+                    struct SmallThrow {
+                        bool on;
+                        explicit SmallThrow(bool o) : on(o) { if (on) Worker::set_load_oom_throw(true); }
+                        ~SmallThrow() { if (on) Worker::set_load_oom_throw(false); }
+                    };
+                    for (;;) {
+                        CUDA_CHECK(cudaSetDevice(d));
+                        // (made outside the throwing part: its few KB of counters cannot fail where the weights fit, and a
+                        // constructor that threw would leave no object to release)
+                        e->W[r] = new Worker(e->plans[r], e->devs[r], e->comm, e->ctx);
+                        try {
+                            SmallThrow guard(e->small);
+                            e->W[r]->set_cold(cold);
+                            e->W[r]->set_expert_prior(prior);
+                            e->W[r]->set_draft_vocab(draft_ids);
+                            if (mine.size() > 1) { e->W[r]->set_card_share(1.0 / (double)(mine.size() - j)); e->W[r]->set_card_workers((int)mine.size()); }
+                            const double a = secs();
+                            e->W[r]->load(e->st, e->ht, &e->mst);
+                            const double b = secs();
+                            // the expert budget (alloc_state) reads the free device memory: after the host registrations
+                            ng_done.wait();
+                            const double c = secs();
+                            e->W[r]->alloc_state();
+                            fprintf(stderr, "[qflash %.0fs] GPU%d: weights %.1f s, wait for the n-gram table %.1f s, state + expert groups %.1f s\n",
+                                    secs(), e->devs[r], b - a, c - b, secs() - c);
+                            break;
+                        } catch (const QeDevOom&) {
+                            if (!e->small) throw;  // (only small mode throws here)
+                            small_load_retry(e, r, drop_on);  // (returns only when a lower step is left)
+                        } catch (const std::bad_alloc&) {  // ((review L6) host heap: a lower VRAM fit does not help)
+                            if (!e->small) throw;
+                            fprintf(stderr, "[qflash] out of host memory at load: the start is refused\n");
+                            qe_load_oom_exit("out of host memory at load");
+                        }
+                    }
                 }
             });
         for (auto& t : th) t.join();
@@ -5160,7 +5392,20 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         // [q35-pinstall] slabs of FLASH_ARCHIVE_SLAB_MB (default 128, was 1024): an engine job that arrives while a
         // background registration runs waits for it (drv_gate.h); a 1 GB slab took 1.9 s under host memory pressure and
         // held a live-slot copy that long. Archive pieces are per layer (tens of MB), so 128 MB slabs carve them
+#ifdef _WIN32
+        // [win-arch-early] slabs pinned before the load: what the plan after the load does not keep goes back now, and
+        // no background pinning follows (its registrations are what failed; a short early pool stays short)
+        const bool early = archive_early() && e->hpool.pinned() > 0;
+        if (early) {
+            const size_t want = e->budget && pin ? e->budget + e->pin_budget : 0, have = e->hpool.pinned();
+            if (have > want) e->hpool.release(have - want);
+            fprintf(stderr, "[qflash] archive pool (early): %.1f GB pinned before the load, %.1f GB kept (the plan after the load)\n",
+                    have / 1e9, e->hpool.pinned() / 1e9);
+        }
+        if (e->budget && pin && !early)
+#else
         if (e->budget && pin)
+#endif
             e->hpool.start(e->budget + e->pin_budget, (size_t)std::max(16, env_int("FLASH_ARCHIVE_SLAB_MB", 128)) << 20, (size_t)(head * 1e9));
         fprintf(stderr, "[qflash] %zu sequence slots over a pool of %d periods; archive: %.1f GB host budget%s, checkpoints every %d tokens, "
                 "pinned system prefixes %.1f GB\n", e->sl.size(), e->np, e->budget / 1e9, pin ? " (pinning in the background)" : " (pageable)",

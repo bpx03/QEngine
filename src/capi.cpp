@@ -132,7 +132,7 @@ void qe_gemv_workspace_init() { gemv_workspace_init(); }
 void qe_occ(int threads) { gemv_occupancy_report(threads); }
 // dn_in + ab-projection co-scheduling microbench: mode 0 dn_in only, 1 ab only,
 // 2 engine pattern (fork: ab on st2 beside dn_in on st1, join), 3 ab then dn_in on st1, 4 dn_in then ab on st1
-extern int g_w4hw3_mode;
+extern "C++" int g_w4hw3_mode;  // (defined in gemv.cu with C++ linkage: MSVC mangles variable names, GCC does not)
 void qe_set_w4hw3_mode(int v) { g_w4hw3_mode = v; }
 
 void qe_set_carveout(int pct, int which) { gemv_set_carveout(pct, which); }

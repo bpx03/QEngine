@@ -234,6 +234,17 @@ void qe_wd_cp_alias(int device) {
         }
 }
 
+// [small-vram] (review L7) a refused load (out of device memory before serving): the exit reason for the exit hook,
+// the hook, the buffered log lines, exit code 3 ("start refused"; no abort, no core dump)
+[[noreturn]] void qe_load_oom_exit(const char* reason) {
+    set_reason("%s", reason);
+    fflush(stderr);
+    run_exit_hook();
+    fflush(stdout);
+    qe_log::drain();
+    _exit(3);
+}
+
 void qe_fatal_begin() {
     if (g_wd && !g_wd->abort) g_wd->abort = 0xFFu;  // peers' waits trap at their next check
 }

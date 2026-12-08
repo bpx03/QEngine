@@ -44,6 +44,8 @@ replies, thinking off; prefill of an 11.5K-token prompt; a 53K-token needle; the
   3 cards and about 8 GB on 2 cards at a 65K context (about 10 GB at 262K); when the requested context does not fit,
   it starts with the largest that does and says so (`--max-ctx` sets it, `FLASH_MAX_SEQS` fewer slots leave room for
   more). Below the minimum it stops with a message naming what to change.
+- Qwen4-35B-A3B runs on one 8, 12 or 16 GB card in small-VRAM mode (automatic; dense part, state and KV on the card,
+  routed experts in host RAM with the hot ones cached): see the [model page](models/qwen4-35b-a3b.md#small-vram-mode-one-8-12-or-16-gb-card).
 - 27B needs its weights on the cards: about 5 GB per card on 3 cards and 7.2 GB on 2, plus buffers, the conversation
   slots' state (110 MB per slot and card on 3 cards, about 200 MB on 2) and the KV cache. On a small card it starts
   with fewer slots and a smaller VRAM reserve (logged; `QE_MAX_SEQS`, `QE_RESERVE_GB` set them) so the KV cache holds
@@ -377,5 +379,7 @@ kernel's OOM killer gets, and it would end the server.
 
 ## Operating system
 
-Linux only (developed on Fedora 44). **Windows, including Docker Desktop / WSL2, is untested**: WSL2 has no GPU P2P
-and limits pinned host memory, which the archive and Flash-Next's host-resident parts rely on.
+Linux (developed on Fedora 44) and 64-bit Windows. On Windows the installer ([Windows](windows.md)) covers
+Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B; DeepSeek-V4.1-Flash, GLM-5.3-Flash, gpt-oss-120B and
+Inkling-2-Mini are Linux only. **Docker Desktop / WSL2 is untested**: WSL2 has no GPU P2P and limits pinned host
+memory, which the archive and Flash-Next's host-resident parts rely on.

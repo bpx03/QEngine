@@ -6,6 +6,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <new>
+
+// [small-fix] (review L6) a load-time out of DEVICE memory where the load throws (set_load_oom_throw / qe_ws_oom_throw):
+// a std::bad_alloc (the D3 fallbacks catch it as before); a plain std::bad_alloc is host memory
+struct QeDevOom : std::bad_alloc {
+    const char* what() const noexcept override { return "out of device memory"; }
+};
 
 // Fatal errors (kernels/watchdog.cu): the shared abort word is raised first, so the peers' waits on
 // this GPU trap within milliseconds instead of spinning while the process ends; a collective timeout
@@ -18,6 +25,7 @@ bool qe_load_oom_fallback_armed();
 void qe_load_oom_fallback();
 [[noreturn]] void qe_fatal_check();
 void qe_fatal_begin();
+[[noreturn]] void qe_load_oom_exit(const char* reason);  // refused load: reason, exit hook, log drain, exit 3
 
 #define CUDA_CHECK(x)                                                \
     do {                                                             \

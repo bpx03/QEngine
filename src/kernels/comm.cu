@@ -2382,6 +2382,9 @@ __global__ void xs_wait_kernel(Comm c, int rank, int kind, bool bump) { QE_IDLE_
 }
 // owner rows: sum of every GPU's bf16 rows (own term from the fp32 partial); own_rows: R += inj * bf16(sum), else the
 // bf16 sums into the local prs2 rows
+// ZC (Comm::hzc, FLASH_XZC bit 1): the peers' rows straight from their host-mapped send rows (SM loads, the same
+// values the H2D copies brought into prs1), and in full mode the sums also into this card's host-mapped sum rows
+template <bool ZC>
 __global__ void __launch_bounds__(512) xs_sum_kernel(float* __restrict__ R, const float* __restrict__ inj,
                                                      const float* __restrict__ partial, int m, int h, Comm c, int rank,
                                                      bool own_rows) { QE_IDLE_PROBE_SITE;
@@ -2398,11 +2401,13 @@ __global__ void __launch_bounds__(512) xs_sum_kernel(float* __restrict__ R, cons
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
             for (int g = 0; g < c.ngpu; g++) {
                 const float4 x = g == rank ? unpack_bf16x4(pack_bf16x4(p4[idx]))
+                                 : ZC      ? unpack_bf16x4(__ldcv(c.hrs[g] + idx))
                                            : unpack_bf16x4(__ldcv(c.prs1[rank] + ((size_t)g * c.rs_own + (r - ob)) * h4 + i));
                 v.x += x.x; v.y += x.y; v.z += x.z; v.w += x.w;
             }
             if (!own_rows) {
                 c.prs2[rank][idx] = pack_bf16x4(v);
+                if (ZC) c.hag[rank][idx] = pack_bf16x4(v);
                 continue;
             }
             const float4 vb = unpack_bf16x4(pack_bf16x4(v));
@@ -2415,12 +2420,48 @@ __global__ void __launch_bounds__(512) xs_sum_kernel(float* __restrict__ R, cons
             }
         }
     }
+    if (ZC && !own_rows) __threadfence_system();  // the host-mapped sums before the AG flag kernel after this
 }
 __global__ void __launch_bounds__(512) xs_tail_kernel(float* __restrict__ R, const float* __restrict__ inj, int m, int h,
                                                       const uint2* __restrict__ sums) { QE_IDLE_PROBE_SITE;
     const int h4 = h >> 2;
     float4* r4 = reinterpret_cast<float4*>(R);
     for (int r = blockIdx.x; r < m; r += gridDim.x) {
+        const float j0 = inj[r * 4], j1 = inj[r * 4 + 1], j2 = inj[r * 4 + 2], j3 = inj[r * 4 + 3];
+        const float jj[4] = {j0, j1, j2, j3};
+        for (int i = threadIdx.x; i < h4; i += blockDim.x) {
+            const float4 v = unpack_bf16x4(__ldcv(sums + (size_t)r * h4 + i));
+            float4* rr = r4 + (size_t)r * 4 * h4 + i;
+#pragma unroll
+            for (int s4 = 0; s4 < 4; s4++) {
+                float4 x = rr[s4 * h4];
+                x.x += jj[s4] * v.x; x.y += jj[s4] * v.y; x.z += jj[s4] * v.z; x.w += jj[s4] * v.w;
+                rr[s4 * h4] = x;
+            }
+        }
+    }
+}
+// ZC: the partial rows the peers own, fp32 -> bf16 straight into this card's host-mapped send rows (SM stores; the
+// staging pack + D2H copies otherwise), then a system fence before the flag kernel after it
+__global__ void __launch_bounds__(512) xz_pack_kernel(const float* __restrict__ partial, int m, int h4, int o0, int o1,
+                                                      uint2* __restrict__ hrows) { QE_IDLE_PROBE_SITE;
+    const int nr = m - (o1 - o0);
+    for (int k = blockIdx.x; k < nr; k += gridDim.x) {
+        const int r = k < o0 ? k : k + (o1 - o0);
+        for (int i = threadIdx.x; i < h4; i += blockDim.x)
+            hrows[(size_t)r * h4 + i] = pack_bf16x4(reinterpret_cast<const float4*>(partial)[(size_t)r * h4 + i]);
+    }
+    __threadfence_system();
+}
+// ZC full mode: R += inj * sums, own rows from the local prs2, the others from their owner's host-mapped sum rows
+__global__ void __launch_bounds__(512) xz_tail_kernel(float* __restrict__ R, const float* __restrict__ inj, int m, int h,
+                                                      Comm c, int rank) { QE_IDLE_PROBE_SITE;
+    const int h4 = h >> 2;
+    float4* r4 = reinterpret_cast<float4*>(R);
+    for (int r = blockIdx.x; r < m; r += gridDim.x) {
+        int g = 0;
+        while (g + 1 < c.ngpu && r >= (int)((long)m * (g + 1) / c.ngpu)) g++;
+        const uint2* __restrict__ sums = g == rank ? c.prs2[rank] : c.hag[g];
         const float j0 = inj[r * 4], j1 = inj[r * 4 + 1], j2 = inj[r * 4 + 2], j3 = inj[r * 4 + 3];
         const float jj[4] = {j0, j1, j2, j3};
         for (int i = threadIdx.x; i < h4; i += blockDim.x) {
@@ -2475,6 +2516,22 @@ static void allreduce_hc_staged(float* R, const float* inj, const float* partial
     auto ob = [&](int g) { return (int)((long)m * g / ng); };
     const int o0 = ob(rank), o1 = ob(rank + 1);
     const bool host = c.xfer == kXferHost;
+    // [win] ZC (Comm::hzc: the send rows identity-mapped on every card, _WIN32 only; FLASH_XZC bit 1): the rows by SM
+    // stores / loads of the host-mapped send rows, no copies: under WDDM every copy of a card waits in one queue, both
+    // directions and every stream (an exchange copy queued behind expert / QSA copies, D2H and H2D never at once).
+    // Same values in the same order: bit-identical. Flags, waits and the AG barrier as below
+    static const int zc_b = env_int("FLASH_XZC_B", 0);  // blocks of the ZC pack / sum / tail kernels (0: `blocks`)
+    if (host && c.hzc) {
+        const int zb = zc_b > 0 ? zc_b : blocks;
+        if (m > o1 - o0) xz_pack_kernel<<<std::max(1, std::min(m - (o1 - o0), zb)), 512, 0, st>>>(partial, m, h4, o0, o1, c.hrs[rank]);
+        xs_flag_kernel<<<1, 32, 0, st>>>(c, rank, 0);
+        xs_wait_kernel<<<1, 32, 0, st>>>(c, rank, 0, false);
+        if (o1 > o0) xs_sum_kernel<true><<<std::max(1, std::min(o1 - o0, zb)), 512, 0, st>>>(R, inj, partial, m, h, c, rank, own_rows);
+        xs_flag_kernel<<<1, 32, 0, st>>>(c, rank, 1);
+        xs_wait_kernel<<<1, 32, 0, st>>>(c, rank, 1, true);
+        if (!own_rows) xz_tail_kernel<<<std::max(1, std::min(m, zb)), 512, 0, st>>>(R, inj, m, h, c, rank);
+        return;
+    }
     uint2* stage = c.pstage[rank];
     ce_pack_kernel<<<std::max(1, std::min(m, blocks)), 512, 0, st>>>(partial, m, h4, stage);
     auto ce_flags = [&](int kind) {  // the call's sequence number -> every peer's flag word [kind][rank]
@@ -2509,7 +2566,7 @@ static void allreduce_hc_staged(float* R, const float* inj, const float* partial
             if (g != rank)
                 CUDA_CHECK(cudaMemcpyAsync(c.prs1[rank] + (size_t)g * c.rs_own * h4, c.hrs[g] + (size_t)o0 * h4,
                                            (size_t)(o1 - o0) * row, cudaMemcpyHostToDevice, st));
-    if (o1 > o0) xs_sum_kernel<<<std::max(1, std::min(o1 - o0, blocks)), 512, 0, st>>>(R, inj, partial, m, h, c, rank, own_rows);
+    if (o1 > o0) xs_sum_kernel<false><<<std::max(1, std::min(o1 - o0, blocks)), 512, 0, st>>>(R, inj, partial, m, h, c, rank, own_rows);
     // AG flag: the sums are ready (full mode) and this card is done with its receive rows (both modes: the barrier that
     // keeps the next call's rows off receive rows a peer is still reading / copying)
     if (host) {

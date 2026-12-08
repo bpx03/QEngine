@@ -45,6 +45,7 @@ typedef long long off_t;
 #ifdef __cplusplus
 #include <atomic>
 #include <type_traits>
+#include <fstream>  // (before the open() macro below: basic_filebuf::open and the streams keep their names)
 #endif
 
 typedef long long ssize_t;
@@ -100,6 +101,7 @@ template <class T, class U> inline std::remove_cv_t<T> qe_atomic_add_fetch(T* p,
 #define O_NOFOLLOW 0
 #define O_NONBLOCK 0
 #define O_DSYNC 0
+#define O_DIRECTORY 0  // (open() of a directory fails on Windows: the 27B's fsync of the checkpoint folder is skipped)
 #ifndef F_OK
 #define F_OK 0
 #define W_OK 2
@@ -199,11 +201,33 @@ unsigned int sleep(unsigned int s);
 int usleep(unsigned long long us);
 int gettid_qe(void);
 int malloc_trim(size_t pad);
+int qe_rename(const char* from, const char* to);  // POSIX rename: replaces an existing target, also one held open
+int qe_unlink(const char* path);  // POSIX unlink: the name goes at once (a handle without delete sharing: deferred)
+// open() / fopen() with FILE_SHARE_DELETE (CreateFileA + _open_osfhandle): an open reader no longer blocks the rename
+// or unlink of its file (ws3_review #1); flags / modes it does not know go to the CRT as before
+int qe_open(const char* path, int flags, ...);
+FILE* qe_fopen(const char* path, const char* mode);
+int qe_win_is_link_file(const char* path);  // a reparse point (symlink, WSL link): the safetensors scan skips it
+// [win-pin-cap] DXGI non-local (system memory) budget of the adapter with this LUID (cudaDeviceProp::luid), bytes; 0 unknown
+double qe_win_gpu_sysmem_budget(const char luid[8]);
+// [win-reg-diag] one line: the process's working set and its min / max quota, commit (private bytes), the system's
+// commit and available memory, GetLastError (for a failed host registration)
+void qe_win_mem_diag(char* buf, size_t n);
 #ifdef __cplusplus
 }
 #endif
 #define ftruncate ftruncate_qe
 #define gettid gettid_qe
+// (function-like, after <stdio.h> / <io.h>: their declarations stay; <filesystem> would clash, no Windows TU uses it)
+#define rename(a, b) qe_rename(a, b)
+#define unlink(p) qe_unlink(p)
+// (variadic: open(path, flags) and open(path, flags, mode); a member named open() (SafeTensors) is renamed consistently
+// in every translation unit, the standard streams were declared above)
+#define open(...) qe_open(__VA_ARGS__)
+#define fopen(...) qe_fopen(__VA_ARGS__)
+#ifdef __cplusplus
+namespace std { using ::qe_fopen; }
+#endif
 #define POSIX_FADV_NORMAL 0
 #define POSIX_FADV_RANDOM 1
 #define POSIX_FADV_SEQUENTIAL 2

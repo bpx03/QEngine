@@ -3217,7 +3217,7 @@ void Worker::forward_prefill(int m, bool logits) {
     for (int b = 0; b < 2; b++) defer_ok[b] = allreduce_deferrable(comm_, mbs[b], H, r0s[b]);
     // no peer access (3 cards): the copy-engine all-reduce below is the deferred path (its sums land in the local prs2
     // rows, allreduce_finish reads them); only when both micro-batches take it, else the old host path, not deferred
-    if (!comm_.p2p && env_int("QE_AR_CE", 1) && env_int("QE_HOST_CE", 2) && comm_.xfer == kXferHost && ngpu_ == 3 && ce_ar_ok(comm_, mbs[0], H, r0s[0]) &&
+    if (!comm_.p2p && env_int("QE_AR_CE", 1) && env_int("QE_HOST_CE", 2) && comm_.xfer == kXferHost && ce_host_ngpu_ok(ngpu_) && ce_ar_ok(comm_, mbs[0], H, r0s[0]) &&
         ce_ar_ok(comm_, mbs[1], H, r0s[1]))
         defer_ok[0] = defer_ok[1] = true;
     bool pb[2];  // partial rows of b in bf16 (GEMM output mode, see part_bf16_on)
@@ -3229,7 +3229,8 @@ void Worker::forward_prefill(int m, bool logits) {
     const int g_gu = gemm_i8_prequant_group(H, true), g_in = gemm_i8_prequant_group(H, false);
     const bool of_v2 = gemm_i8_variant() >= 2;
     // copy-engine all-reduce (QE_AR_CE): both micro-batches deferred, 3 GPUs (two peers per GPU)
-    const bool ce_on = env_int("QE_AR_CE", 1) && comm_.xfer != kXferP2P && ngpu_ == 3 && ce_ar_ok(comm_, mbs[0], H, r0s[0]) &&
+    const bool ce_on = env_int("QE_AR_CE", 1) && comm_.xfer != kXferP2P &&
+                       (ngpu_ == 3 || (ngpu_ == 2 && !comm_.p2p && ce_host_ngpu_ok(2))) && ce_ar_ok(comm_, mbs[0], H, r0s[0]) &&
                        ce_ar_ok(comm_, mbs[1], H, r0s[1]) && defer_ok[0] && defer_ok[1];
     // owner finish on the SM all-reduce (QE_AR_OWNFIN, off: slower) or on the copy-engine one (QE_AR_CEOF)
     // (merge prefill-night-combo: the CE finish kernel writes only the gemm_i8t record layout (variant 1); the SM

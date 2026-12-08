@@ -965,7 +965,7 @@ int comm_select_path(Comm& c, const int* devices, const char* env, bool staged) 
     // rows in device memory. Before, 27B without P2P ran every prefill all-reduce as SM loads / stores on host-mapped
     // memory (allreduce_rs_rows_kernel over c.data). QE_HOST_CE=0: the old path
     // QE_HOST_CE: 2 (default) explicit host staging (model.cpp), 1 driver-staged peer copies, 0 the old SM path
-    const bool nop2p_ce = !c.p2p && !staged && ng == 3 && x == kXferHost && env_int("QE_HOST_CE", 2) && env_int("QE_AR_CE", 1);
+    const bool nop2p_ce = !c.p2p && !staged && ce_host_ngpu_ok(ng) && x == kXferHost && env_int("QE_HOST_CE", 2) && env_int("QE_AR_CE", 1);
     if (nop2p_ce) {
         c.rs_rows = c.max_elems / c.ll_hidden;
         c.rs_own = (c.rs_rows + c.ngpu - 1) / c.ngpu;
@@ -1001,6 +1001,30 @@ int comm_select_path(Comm& c, const int* devices, const char* env, bool staged) 
                 memset(h, 0, fb);
                 CUDA_CHECK(cudaHostGetDevicePointer((void**)&c.xfl[i], h, 0));
                 const size_t rb = (size_t)c.rs_rows * c.ll_hidden * 2, pg = 2u << 20, cap = (rb + pg - 1) / pg * pg;
+#ifdef _WIN32
+                // [win] WDDM puts every copy of a card (both directions, every stream) in one queue: the rows of the
+                // HC all-reduce go by SM loads / stores instead (allreduce_hc_staged), which needs them identity-mapped
+                // on every card: cudaHostAlloc (mapped, portable); registered memory has other device addresses here.
+                // FLASH_XZC=0: the copies (registered rows as on Linux)
+                static const bool zc_alloc = (env_int("FLASH_XZC", 3) & 1) != 0;
+                if (i == 0) c.hzc = zc_alloc;
+                if (zc_alloc)
+                    for (uint2** q : {&c.hrs[i], &c.hag[i]}) {
+                        void* p = nullptr;
+                        CUDA_CHECK(cudaHostAlloc(&p, cap, cudaHostAllocMapped | cudaHostAllocPortable));
+                        memset(p, 0, cap);
+                        // (ws3_review #5) every card's kernels read these rows: identity-mapped on each, else the copies
+                        for (int j = 0; j < ng; j++) {
+                            CUDA_CHECK(cudaSetDevice(devices[j]));
+                            void* d = nullptr;
+                            CUDA_CHECK(cudaHostGetDevicePointer(&d, p, 0));
+                            if (d != p) c.hzc = false;
+                        }
+                        CUDA_CHECK(cudaSetDevice(devices[i]));
+                        *q = (uint2*)p;
+                    }
+                else
+#endif
                 for (uint2** q : {&c.hrs[i], &c.hag[i]}) {
                     void* p = nullptr;
                     CHECK(posix_memalign(&p, pg, cap) == 0 && p, "comm: host staging buffers");

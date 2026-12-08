@@ -75,6 +75,10 @@ struct Comm {
     unsigned* xsw[4] = {nullptr, nullptr, nullptr, nullptr};
     uint2* hrs[4] = {nullptr, nullptr, nullptr, nullptr};
     uint2* hag[4] = {nullptr, nullptr, nullptr, nullptr};
+    // hrs / hag are identity-mapped on every card (cudaHostAlloc mapped + portable: the host pointers are device pointers
+    // in every context), so the host-staged HC all-reduce may move its rows by SM loads / stores instead of copies
+    // (allreduce_hc_staged, FLASH_XZC bit 1). Set only by comm_select_path's staged host branch under _WIN32
+    bool hzc = false;
     // test only (FLASH_TEST_LINK_GBPS, CE path): slow-link emulation. Every staged peer copy is followed on its stream by
     // a spin until the card's egress "link" (one busy-until time per rank, shared by all its streams and peers) has
     // carried the copy's bytes at lemu ns per byte; the flag copy after it lands then. lreal: ns per byte of the real copy
@@ -217,6 +221,13 @@ void allreduce_rs_own(float* out, const float* partial, int m, int h, const Comm
 //   rows) | [copy thread: own sum rows -> peers' prs2, flag AG] | ce_wait (AG flags) -> rows of prs2
 //   complete, allreduce_finish as for the deferred SM all-reduce (bit-identical sums).
 bool ce_ar_ok(const Comm& c, int m, int h, int rs_off);
+// 27B without peer access: card counts that take the host-staged copy-engine prefill all-reduce (QE_HOST_CE).
+// 3 cards always; 2 cards with QE_HOST_CE_2C (default 1; the SM path's loads / stores on mapped host memory are the
+// slowest part of prefill: Linux 2 cards no P2P 10K +15 %, 90K +12 %, decode flat, +63 MB per card;
+// QE_HOST_CE_2C=0: the old SM path)
+inline bool ce_host_ngpu_ok(int ng) {
+    return ng == 3 || (ng == 2 && env_int("QE_HOST_CE_2C", 1) != 0);
+}
 void ce_pack(const float* partial, int m, int h, const Comm& c, int rank, int rs_off, cudaStream_t st, int blocks);  // 0: m blocks
 void ce_sum(const float* partial, bool part_bf16, int m, int h, const Comm& c, int rank, int rs_off,
             unsigned seq, cudaStream_t st);

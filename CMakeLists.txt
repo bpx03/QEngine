@@ -111,6 +111,11 @@ target_include_directories(qengine PUBLIC src)
 target_include_directories(qengine PRIVATE ${CMAKE_BINARY_DIR}/gen)
 target_link_libraries(qengine PUBLIC CUDA::cudart CUDA::cuda_driver)
 add_dependencies(qengine qe_build_id)  # qe_build.txt next to the library is current when it is linked
+if(WIN32)  # [win] 27B engine DLL: the POSIX shims linked in, the C API exported, psapi (as the Flash-Next / Qwen4 targets)
+  target_sources(qengine PRIVATE ${QE_WIN_SRC})
+  set_target_properties(qengine PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+  target_link_libraries(qengine PRIVATE psapi)
+endif()
 
 # Qwen3.8-Flash-Next engine (preview)
 # kernels + safetensors without the 27B engine / C API (libqflash must not export libqengine's qe_* symbols)
@@ -132,6 +137,12 @@ target_include_directories(qflash PRIVATE src)
 target_link_libraries(qflash PRIVATE CUDA::cudart CUDA::cuda_driver)
 target_include_directories(qflash PRIVATE ${CMAKE_BINARY_DIR}/gen)
 add_dependencies(qflash qe_build_id)
+if(WIN32)  # [win] Flash-Next targets: the C API of the DLL exported, psapi as for the Qwen4 targets below
+  foreach(t flash_run qflash)
+    set_target_properties(${t} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+    target_link_libraries(${t} PRIVATE psapi)
+  endforeach()
+endif()
 # [qwen4-35b] Qwen4-35B-A3B: the same engine sources compiled with its dims (QE_Q35, src/flash/flash.h)
 add_executable(flash_run_q35 src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_main.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
 add_library(qflash_q35 SHARED src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_capi.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
@@ -164,7 +175,8 @@ foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_ord
 endforeach()
 
 # GLM-5.3-Flash engine; only where src/glm is present
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/glm/glm.cu)
+# [win] not on Windows: GCC-only flags (-mtune), cuBLAS not in the Windows toolkit set, no Windows GLM target
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/glm/glm.cu AND NOT WIN32)
   find_package(CUDAToolkit REQUIRED COMPONENTS cublas)
   # [glm-rel-isa] portable CPU lane: no -march anywhere (plain x86-64); the lane kernels (glm_cpu_isa.cpp) are built
   # twice, AVX-512 (the Zen 4 set) and AVX2 (x86-64-v3), picked at lane start from cpuid (GLM_CPU_ISA=avx2 forces AVX2);

@@ -623,6 +623,70 @@ inline double tp_fixed_real(int n, int S, long long c) {
     return tp_fixed_need(n, S, c);
 #endif
 }
+// [small-vram] one small card: Qwen4 in plain TP on ONE card whose memory is below
+// kSmallVramBytes (8 / 12 / 16 GB). The routed experts live in pinned host RAM, the hot ones in VRAM (resident groups,
+// the expert cache in the KV-pool tail and in idle slots), so the start plans only the part without experts, with the
+// calibrated tp_fixed_real (the QFN fit tp_fixed_need over-plans Qwen4 by ~1.3 GB plus 89 MB per slot and refused an
+// 8 GB card that fits). The slots come before the context: the most of 4 / 2 / 1 whose part without experts fits at
+// min(request, 32K) (KV in host RAM: no KV term); then the largest context that fits. 24 GB cards and several cards:
+// unchanged (user 12-06). (review L5) 18 GiB, not 20: 20 GB-class cards (RTX 4000 Ada, A4500, 3080 20 GB) keep the
+// 24 GB rules; they hold the dense part with room and nothing measured covers them in this mode.
+constexpr double kSmallVramBytes = 18.0 * 1073741824.0;
+inline bool small_card(int n, double vram_total) {
+#ifdef QE_Q35
+    return n == 1 && vram_total > 0 && vram_total < kSmallVramBytes;
+#else
+    (void)n, (void)vram_total;
+    return false;
+#endif
+}
+// (review M2) what the small-mode plan keeps free on top of tp_fixed_real: WDDM (allocation granularity, the desktop's
+// usage moving between the free-memory read and the load) 0.4 GB; Linux 0 (the calibration's own 0.5 GB margin)
+inline double small_os_margin() {
+#ifdef _WIN32
+    return 0.4e9;
+#else
+    return 0.0;
+#endif
+}
+inline double small_fixed(int S, long long c) { return tp_fixed_real(1, S, c) + small_os_margin(); }
+// [small-fix] FLASH_KV=ram: the KV pool's indexer keys stay in VRAM, 64 B per token and KV layer (IDX_HD 128 x 2 B / IDX_R
+// 4; KV layers = the QSA layers + MTP: Qwen4 11 -> 704 B). The device K / V arrays of one conversation's context (block
+// cache + expert-cache tail) are the KV term of tp_fixed_real, as in VRAM mode; the pool's keys past that context are extra
+inline constexpr double kv_ram_idx_tok() { return (kLayers / kQsaEvery + 1) * 64.0; }
+// the small-mode plan of S slots at context c; kv_pool > 0 (KV in host RAM): that pool's keys beyond c on top
+inline double small_need(int S, long long c, long long kv_pool = 0) {
+    return small_fixed(S, c) + (kv_pool > c ? kv_ram_idx_tok() * (double)(kv_pool - c) : 0.0);
+}
+// KV in host RAM, small mode: the pool the fit plans at context c with S slots: at least the slots' contexts (S x c, so
+// the keys of every slot's context are planned), at most the pool asked for
+inline long long small_kv_pool(int S, long long c, long long asked) { return std::max<long long>(c, std::min<long long>(asked, (long long)S * c)); }
+inline int small_card_slots(double free, long long ctx, bool kv_ram = false) {
+    const long long c = std::min<long long>(ctx, 32768);
+    for (int s : {4, 2})
+        if (small_need(s, c, kv_ram ? (long long)s * c : 0) <= free) return s;
+    return 1;
+}
+// (review L6) the one decision of qe_create and flash_run: on (and the slot pick, 0 = FLASH_MAX_SEQS decides) or off
+// with the reason for the log. kv_ram: the KV pool in host RAM (slot pick without the KV term, review M1); slots_env:
+// FLASH_MAX_SEQS when set (else 0). ([small-fix] review L11: the retry steps live in qe_create's small_load_retry)
+struct SmallPick {
+    bool on = false;
+    int slots = 0;
+    const char* why = "";
+};
+inline SmallPick small_vram_pick(bool qwen4, bool env_on, int ng, bool kv_ram, double total, double free, long long ctx,
+                                 int slots_env) {
+    SmallPick p;
+    if (!qwen4) { p.why = "Flash-Next build (the mode is Qwen4-only)"; return p; }
+    if (!env_on) { p.why = "FLASH_SMALL_VRAM=0"; return p; }
+    if (ng != 1) { p.why = "more than one card"; return p; }
+    if (!small_card(1, total)) { p.why = "the card has 18 GiB or more"; return p; }
+    p.on = true;
+    // ([small-fix] KV in host RAM: the same fit as KV in VRAM plus the pool's indexer keys, small_need)
+    if (slots_env <= 0) p.slots = small_card_slots(free, ctx, kv_ram);
+    return p;
+}
 inline double tp_routed_expert_bytes(int n) {
 #ifdef QE_Q35
     return (double)kLayers * 1024.0 * ckpt_grp_bytes() / n;

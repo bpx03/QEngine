@@ -234,6 +234,23 @@ Engine::Engine(const std::string& model_dir, const std::vector<int>& devices, in
         }
         CUDA_CHECK(e);
     }
+#ifdef _WIN32
+    {   // [win] the zero-copy paths (embeddings, the no-P2P all-reduce words in comm.cu, the drafter's buffers) pass
+        // cudaHostAlloc'ed (Mapped | Portable) host pointers to kernels: valid only while each card maps them at the same
+        // address. Registered memory does not under WDDM (CanUseHostPointerForRegisteredMem 0); checked once here.
+        int cur = 0;
+        CUDA_CHECK(cudaGetDevice(&cur));
+        for (int d : devices) {
+            CUDA_CHECK(cudaSetDevice(d));
+            void* dp = nullptr;
+            CUDA_CHECK(cudaHostGetDevicePointer(&dp, embed_, 0));
+            CHECK(dp == embed_, "cudaHostAlloc'ed memory is not identity-mapped on device %d (host %p, device %p): "
+                                "the zero-copy paths cannot run", d, embed_, dp);
+        }
+        CUDA_CHECK(cudaSetDevice(cur));
+        printf("[win] cudaHostAlloc (mapped, portable) identity-mapped on %zu card(s): ok\n", devices.size()), fflush(stdout);
+    }
+#endif
     memcpy(embed_, emb.data, emb.nbytes);
     emb_bytes_ = emb.nbytes;
 
@@ -516,6 +533,26 @@ Engine::Engine(const std::string& model_dir, const std::vector<int>& devices, in
         in.arch_env = "QE_KV_ARCHIVE_GB";
         in.pref_env = "QE_PREFIX_GB";
         in.prefix_needs_archive = false;  // (27B: the pinned prefixes have their own budget)
+#ifdef _WIN32
+        {  // [win-pin-cap] WDDM: what the cards may map of host memory, together about the adapters' non-local budget (DXGI);
+           // every portable buffer is mapped into each card, so per card 85 % of the smallest budget / cards
+           // (QE_WIN_PIN_CAP_GB: per card, 0 = no cap). As flash_capi.cpp (90 % there); 85 % here because the plan does
+           // not see all of the 27B's mapped memory (comm staging rows, snapshot entries pinned later as the store
+           // fills): 3 cards at 90 % measured 66.7 GB mapped per card at start (200 GB, the ceiling's low edge).
+           // The archive + prefixes get what is left
+            double bmin = 0;
+            for (auto& w : workers_) {
+                cudaDeviceProp pr;
+                if (cudaGetDeviceProperties(&pr, w->device) != cudaSuccess) { cudaGetLastError(); continue; }
+                const double b = qe_win_gpu_sysmem_budget(pr.luid);
+                if (b > 0 && (bmin == 0 || b < bmin)) bmin = b;
+            }
+            const double user = env_set("QE_WIN_PIN_CAP_GB") ? std::max(0.0, env_double("QE_WIN_PIN_CAP_GB", 0.0)) * 1e9 : -1;
+            in.pin_cap = user >= 0 ? user : 0.85 * bmin / std::max(1, in.cards);
+            printf("[win] WDDM: host memory the cards may map: %.1f GB per card (%s; non-local budget %.1f GB, %d cards)\n",
+                   in.pin_cap / 1e9, user >= 0 ? "QE_WIN_PIN_CAP_GB" : "85 % of the budget / cards", bmin / 1e9, in.cards);
+        }
+#endif
         double waited = 0;
         static std::vector<int> hb_devs;  // (busy(): a previous server alive on our cards, review N-L2)
         hb_devs = devs_;
@@ -1279,7 +1316,7 @@ bool Engine::pause_slot(int v) {
     // the rows are gone: nothing may copy them (q.seq / q.pos describe the region's contents).
     // The slot's device tokens, drafts and lookup history live outside the pool and stay: it
     // resumes with the same step it would have taken (greedy replies equal an undisturbed run)
-    paused_[v] = Paused{arch, q.pos, std::move(q.seq), n_release_ + n_room_, ++tick_};
+    paused_[v] = Paused{arch, q.pos, std::move(q.seq), (long long)(n_release_ + n_room_), ++tick_};  // (MSVC: no narrowing in {})
     q.seq.clear();
     q.pos = 0;
     place(v, q.off, 0);

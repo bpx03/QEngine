@@ -13,6 +13,7 @@ QEngine runs it on one 24 GB card, or on two cards with or without GPU P2P.
 - **Replicas (`--replicas 2`, opt-in):** one full copy per card, conversations spread across them. Better for many
   parallel conversations (agent swarms); TP2 is faster for one main conversation.
 - **Max context:** 262,144 tokens by default; up to 1M with `--max-ctx 1M` (see below).
+- **One small card (8, 12 or 16 GB): small-VRAM mode**, picked automatically (below).
 
 ## Checkpoints
 
@@ -143,6 +144,39 @@ Reported on 2 x RTX 5080 16 GB with `--max-ctx 1M FLASH_MAX_SEQS=1 FLASH_CTX_FIT
 1,040,343-token prompt took 120 s and decode ran at about 168 tok/s, with about 3.5 GB per card of expert groups in host RAM.
 D3 does not fit next to TP2 on 16 GB cards, so those cards always run plain TP2.
 
+## Small-VRAM mode (one 8, 12 or 16 GB card)
+
+On one card with less than 18 GiB the server switches to small-VRAM mode by itself; no flag is needed. The dense
+weights, the conversation state and the KV cache stay on the card. The routed experts live in pinned host RAM, and the
+ones in use are cached on the card. Every cache miss crosses PCIe, so decode is slower than on a 24 GB card. What it
+changes:
+- **Slots and context:** up to 4 conversation slots, picked before the context. The context is fitted to the part of
+  the model without experts.
+- **Drafts:** the MTP head instead of DFlash2. DFlash2's larger verify blocks touch more experts, which costs more
+  than it gains here.
+- **Expert cache:** follows recent use faster.
+
+The start-up log line shows the card size, the slots and these settings. If the load still runs out of memory, the
+engine frees what it loaded and loads again with a smaller context (and then one slot) instead of stopping; this
+happens inside the running server, the same way on Linux and Windows. `FLASH_KV=ram` also works in this mode: the
+context and the KV pool are fitted so that it starts on the first try (the pool's index keys stay in VRAM). `FLASH_SMALL_VRAM=0` turns the mode off. Cards of 18 GiB and more, and two or more cards, keep the normal
+rules.
+
+Measured on one RTX 3090 (PCIe 4.0 x16) with the rest of its memory taken by another process before the start
+(December 8, 2026; checkpoint A-KF, server defaults; decode = greedy, c=1, thinking off; prefill = a 7,238-token code
+prompt). A real 8-16 GB card has less memory bandwidth than a 3090, so expect lower decode; an x8 slot halves the
+host-link speed:
+
+| card | context at start | slots | decode c=1, short reply (tok/s) | decode at 7K context (tok/s) | prefill (tok/s) |
+|---|---:|---:|---:|---:|---:|
+| 8 GB | 40,960 | 4 | 75 | 54 | 5,580 |
+| 12 GB | 262,144 | 4 | 145 | 98 | 7,180 |
+| 16 GB | 262,144 | 4 | 207 | 184 | 10,210 |
+
+On 8 GB, checkpoint B (dense INT4) leaves more room for experts: 83 tok/s short, 66 at 7K. Every greedy test output
+matched the full-card output token for token, and a needle at 8K was found. Host RAM: the experts not on the card
+(up to 16.6 GB) plus the 20.8 GB n-gram table, so 64 GB of RAM holds everything.
+
 ## Images
 
 `--vision 1` turns on image input (off by default, like every model). The vision weights (0.93 GB) stay in pinned
@@ -159,7 +193,8 @@ host RAM and are moved to the card only while an image is encoded, so text-only 
 | `FLASH_CP_MIN_TOKENS_BUSY` | 4097 | the same while another conversation decodes; 0 = off |
 | `FLASH_CP_PRIO` | 1 | decode streams high priority during D3 prefill |
 | `FLASH_PAR` | `pp_prefill` on 2 cards | `tp` = plain TP2 |
-| `FLASH_DFLASH` | 1 | DFlash2 drafter when its file is found; 0 = MTP head only |
+| `FLASH_DFLASH` | 1 (0 in small-VRAM mode) | DFlash2 drafter when its file is found; 0 = MTP head only |
+| `FLASH_SMALL_VRAM` | 1 | small-VRAM mode on one card below 18 GiB; 0 = off (the 24 GB rules) |
 | `FLASH_DFLASH_MODEL` | `<model dir>/dflash2/model.safetensors` | drafter file |
 
 ## Benchmarks

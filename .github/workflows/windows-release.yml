@@ -1,0 +1,173 @@
+# Windows x64 package of QEngine: engine DLLs built on a Windows runner (MSVC + CUDA 13.1 redist), the package
+# assembled on Linux (embeddable CPython, server, llama-swap, launcher; zip + NSIS installer), smoke-tested on a
+# Windows runner without a GPU, then attached to the GitHub release of the tag.
+# Pins (CUDA, Python, llama-swap, archs): packaging/windows/pins.env.
+name: windows-release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "tag, branch or commit to build (default: the selected ref)"
+        required: false
+        default: ""
+      cuda_archs:
+        description: "CUDA SASS targets (default from pins.env, e.g. 86;89;120; 86 alone builds faster)"
+        required: false
+        default: ""
+      vcvars_ver:
+        description: "MSVC toolset for vcvars64 (-vcvars_ver), empty = the newest installed"
+        required: false
+        default: ""
+      allow_unsupported_compiler:
+        description: "pass -allow-unsupported-compiler to nvcc (only if the runner's MSVC is newer than CUDA 13.1 knows)"
+        type: boolean
+        default: false
+      upload:
+        description: "attach the files to the GitHub release named by ref (the release must exist)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release-${{ github.event.inputs.ref || github.ref }}
+  cancel-in-progress: false
+
+env:
+  REF: ${{ github.event.inputs.ref || github.ref }}
+
+jobs:
+  engine:
+    name: engine DLLs (MSVC + CUDA)
+    # windows-2022: VS 2022 (MSVC 14.4x); windows-2025 ships VS 18 (MSVC 14.5x), which nvcc 13.1 refuses
+    runs-on: windows-2022
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REF }}
+
+      - uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/cuda-dl
+          key: cuda-redist-${{ hashFiles('packaging/windows/pins.env') }}
+
+      - name: CUDA toolkit (NVIDIA redist zips, SHA-256 checked)
+        shell: pwsh
+        run: packaging/windows/fetch_cuda.ps1 -Dest "$env:RUNNER_TEMP\cuda" -Cache "$env:RUNNER_TEMP\cuda-dl"
+
+      - name: Build qflash.dll, qflash_q35.dll, qengine.dll
+        shell: pwsh
+        env:
+          ARCHS: ${{ github.event.inputs.cuda_archs }}
+          VCVARS_VER: ${{ github.event.inputs.vcvars_ver }}
+          ALLOW_UNSUPPORTED: ${{ github.event.inputs.allow_unsupported_compiler }}
+        run: |
+          $a = @{ Cuda = "$env:RUNNER_TEMP\cuda"; Out = "$env:RUNNER_TEMP\engine"; Build = "$env:RUNNER_TEMP\build-win" }
+          if ($env:ARCHS) { $a.Archs = $env:ARCHS }
+          if ($env:VCVARS_VER) { $a.VcvarsVer = $env:VCVARS_VER }
+          if ($env:ALLOW_UNSUPPORTED -eq "true") { $a.AllowUnsupportedCompiler = $true }
+          packaging/windows/build_engines.ps1 @a
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: engine-win-x64
+          path: ${{ runner.temp }}/engine
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    name: package (zip + NSIS installer)
+    needs: engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REF }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: engine-win-x64
+          path: ${{ runner.temp }}/engine
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: NSIS
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq nsis
+
+      - name: Assemble
+        run: >-
+          packaging/windows/build_package.sh --engine "$RUNNER_TEMP/engine" --out "$RUNNER_TEMP/dist"
+          --cache "$RUNNER_TEMP/pkg-cache"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: qengine-win-x64
+          path: |
+            ${{ runner.temp }}/dist/*.zip
+            ${{ runner.temp }}/dist/*-setup.exe
+            ${{ runner.temp }}/dist/*.sha256
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  smoke:
+    name: smoke test on Windows (no GPU)
+    needs: package
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REF }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: qengine-win-x64
+          path: ${{ runner.temp }}/dist
+
+      - name: Smoke test (imports, --help, launcher config, llama-swap start, panel API + pages, silent install / uninstall)
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem "$env:RUNNER_TEMP\dist\*.zip" | Select-Object -First 1
+          $setup = Get-ChildItem "$env:RUNNER_TEMP\dist\*-setup.exe" | Select-Object -First 1
+          packaging/windows/smoke_test.ps1 -Zip $zip.FullName -Setup $setup.FullName -Work "$env:RUNNER_TEMP\smoke"
+
+  release:
+    name: attach to the GitHub release
+    needs: smoke
+    if: github.event_name == 'push' || github.event.inputs.upload == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: qengine-win-x64
+          path: dist
+
+      - name: Upload the files to the release (only if the release exists)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.ref || github.ref_name }}
+        run: |
+          TAG="${TAG#refs/tags/}"
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::warning::no GitHub release '$TAG' yet: the files stay as the workflow artifact qengine-win-x64;" \
+                 "create the release, then rerun this workflow with upload=true and ref=$TAG"
+            exit 0
+          fi
+          # a tag push never replaces files already attached (they may be the verified ones); upload=true does
+          if [ "${{ github.event_name }}" = push ] && grep -q -- '-win-x64-setup\.exe$' \
+               <<< "$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name')"; then
+            echo "::notice::release '$TAG' already has a Windows installer: kept (rerun with upload=true to replace it)"
+            exit 0
+          fi
+          gh release upload "$TAG" dist/*.zip dist/*-setup.exe dist/*.sha256 --clobber -R "$GITHUB_REPOSITORY"

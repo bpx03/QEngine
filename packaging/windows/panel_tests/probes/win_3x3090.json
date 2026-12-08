@@ -1,0 +1,72 @@
+{
+ "os": "windows",
+ "adapters": [
+  {
+   "name": "NVIDIA GeForce RTX 3090",
+   "maker": "NVIDIA",
+   "pnp": "",
+   "vramGB": null
+  },
+  {
+   "name": "NVIDIA GeForce RTX 3090",
+   "maker": "NVIDIA",
+   "pnp": "",
+   "vramGB": null
+  },
+  {
+   "name": "NVIDIA GeForce RTX 3090",
+   "maker": "NVIDIA",
+   "pnp": "",
+   "vramGB": null
+  }
+ ],
+ "nvidia": {
+  "smi": true,
+  "driver": "591.86",
+  "cuda": "13.1",
+  "gpus": [
+   {
+    "id": 0,
+    "bus": "00000000:41:00.0",
+    "name": "NVIDIA GeForce RTX 3090",
+    "vramGB": 24.0,
+    "display": false,
+    "driver": "591.86",
+    "cc": "8.6"
+   },
+   {
+    "id": 1,
+    "bus": "00000000:61:00.0",
+    "name": "NVIDIA GeForce RTX 3090",
+    "vramGB": 24.0,
+    "display": true,
+    "driver": "591.86",
+    "cc": "8.6"
+   },
+   {
+    "id": 2,
+    "bus": "00000000:81:00.0",
+    "name": "NVIDIA GeForce RTX 3090",
+    "vramGB": 24.0,
+    "display": false,
+    "driver": "591.86",
+    "cc": "8.6"
+   }
+  ]
+ },
+ "hags": 2,
+ "ramGB": 127.8,
+ "drives": [
+  {
+   "path": "C:\\",
+   "freeGB": 180.0,
+   "totalGB": 1000.0
+  },
+  {
+   "path": "D:\\",
+   "freeGB": 1650.0,
+   "totalGB": 4000.0
+  }
+ ],
+ "modelsDiskFreeGB": 1650.0
+}

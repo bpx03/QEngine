@@ -481,7 +481,7 @@ inline std::string comm_cache_hw_key_(const int* devices, int ng, bool p2p) {
     cudaGetLastError();
     // collectives' knobs (a changed one may change the answer)
     for (const char* v : {"QE_P2P", "QE_LL16", "QE_AR_SPLIT", "QE_AR_RSUM", "QE_AR_RS_MIN", "QE_AR_LOSSLESS", "QE_AG_LL",
-                          "QE_EARLY_GEMV", "QE_EARLY_FUSED", "FLASH_XP2P", "FLASH_QX16_DEC", "QE_COMM_PROBE_MB",
+                          "QE_EARLY_GEMV", "QE_EARLY_FUSED", "FLASH_QX16_DEC", "QE_COMM_PROBE_MB",
                           "QE_COMM_CORUN_RUNS", "QE_COMM_CORUN_MS", "QE_COMM_TEST_TAX", "QE_DECODE_TEST_STORE_US"})
         if (const char* e = env_str(v)) k << "|" << v << "=" << e;
     return k.str();

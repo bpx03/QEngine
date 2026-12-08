@@ -38,6 +38,8 @@ def env_write_problems(src):
         for name in names:
             path = os.path.join(root, name)
             rel = os.path.relpath(path, src)
+            if rel.startswith("compat" + os.sep + "win" + os.sep):  # (the Windows shim defines setenv / unsetenv: no write)
+                continue
             with open(path, encoding="utf-8", errors="replace") as f:
                 text = f.read()
             if rel == "flash/flash.cu":  # (the constructor counts, the rest of the file has no write at all)

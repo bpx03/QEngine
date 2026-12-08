@@ -125,6 +125,7 @@ keep-alive and the log file are under [Failure handling](#failure-handling-and-h
 | `FLASH_VRAM_CHUNK_MB` | `32` | Resident expert groups are held in chunks of this size, so they can move to host memory and back at the same address when another program takes VRAM. | Rarely. |
 | `FLASH_VRAM_STEP_MB` | `256` | The most memory one such move handles at a time, which bounds the host time per step. | Rarely. |
 | `FLASH_IDX_TC` | `1` | Prefill block scores of the attention index on tensor cores. `0`: the older fp32 kernel, which is slower. | `0` only to rule the feature out while debugging. |
+| `FLASH_IDX_TILE_DEC` | `1` | Decode and verify steps (2-8 rows of one conversation) score the attention index in one tile kernel that reads the index keys once per step instead of once per row; same scores. Also Qwen4-35B-A3B. | `0` only to rule the feature out while debugging. |
 | `FLASH_RQ_TA` | `0` | Weight-block width of the DeltaNet projection kernel: `0` picks one per shape; `2`, `3` or `4` forces it. Results are bit-identical for every width. | Only for kernel measurements. |
 | `FLASH_MOE_WIN` | `1` | Large prefill batches sum the expert outputs in order, in windows. `0`: the older unordered sums, whose output can differ from run to run. | `0` only to rule the feature out while debugging. |
 | `FLASH_HCD_KS` | `2` | Key split of the prefill's hyper-connection down step. `2` keeps greedy output the same across server restarts; `4` is the older split, whose output can differ from run to run. On a 2-card Qwen4-35B-A3B server, `4` also turns D3 off (plain TP2 prefill; a startup line says so). | `4` only to rule the feature out while debugging. |
@@ -200,19 +201,22 @@ prompt can recompute up to one batch.
 ### Large prefill batches: `FLASH_PFB_BIG`
 
 `FLASH_PFB_BIG` is the number of rows of a large prefill batch, used for a prompt when no other request is decoding.
-The default is `8192` on 2 cards and in `pp`, `4096` on 3 cards, and `16384` on a slow host link. A larger batch means fewer batches for a long prompt, so on
-2 cards the host-backed expert groups are copied to the GPUs less often.
+The default is `10240` on 2 cards, `8192` in `pp` (and for Qwen4-35B-A3B on 2 cards), `4096` on 3 cards, and `16384` on
+a slow host link. A larger batch means fewer batches for a long prompt, so on 2 cards the host-backed expert groups are
+copied to the GPUs less often; with `10240` a prompt of about 10K tokens fits in one batch.
 
 The batch buffers above the always-present 2048 rows are lent to the expert cache outside prefill. On 2 cards the rows
 past 4096 are mapped onto the end of the KV cache arrays, the part that holds expert-cache slots while the
 conversations are shorter than the pool. So the large batch takes no memory from the experts that stay on the GPU,
-and decode is as fast as with `4096`. A batch uses those rows only while the KV cache in use ends below them (the
-first 75 % of the pool, about 196K tokens on 2 cards with the default 256K context); past that, batches of 4096 rows
-are used. `FLASH_PFB_ALIAS=0` turns the mapping off; then `8192` costs about 880 resident expert groups per card
-(agent throughput at 8 concurrent requests about 1 % lower). The mapping needs the KV cache in VRAM; with
-`FLASH_KV=ram` the default stays `4096`.
+and decode is as fast as with `4096` (`10240` costs 4 resident expert groups per card). A batch uses those rows only
+while the KV cache in use ends below them (with `10240` the first 62 % of the pool, about 162K tokens on 2 cards with
+the default 256K context; with `8192` the first 75 %); past that, batches of 4096 rows are used. When the KV pool is
+too small for the large batches' share of it (a small `--max-ctx`), the start logs it and keeps 4096-row batches.
+`FLASH_PFB_ALIAS=0` turns the mapping off; then `8192` costs about 880 resident expert groups per card (agent
+throughput at 8 concurrent requests about 1 % lower). The mapping needs the KV cache in VRAM; with `FLASH_KV=ram` the
+default stays `4096`.
 
-Measured on 2× RTX 3090 (PCIe 4.0 x16), October 30, 2026, `8192` (default) against `4096`:
+Measured on 2× RTX 3090 (PCIe 4.0 x16), October 30, 2026, `8192` (the 2-card default then) against `4096`:
 
 | measurement | 4096 | 8192 |
 |---|---|---|
@@ -484,8 +488,10 @@ row below or the [model page](models/qwen4-35b-a3b.md) says otherwise.
 | `FLASH_PP_A_MIN_GB` | 20 | cards with less memory start in plain TP2 without trying D3 (it cannot fit next to the TP2 load there; the log line says what it would need); `FLASH_PP_A_FORCE=1` skips this check (the `FLASH_CP_FIT` check after the load still applies) |
 | `FLASH_CP_CKPT` | 1 | D3 saves checkpoints inside its prefill (message starts, end of the system prompt, along the prompt; about 64 MB per card), so a later prompt that shares the start of a long D3-prefilled prompt is served from the cache; 0 = off (only the prompt end is kept) |
 | `FLASH_CTX_FIT` | 1 | the start-up fit lowers `--max-ctx` to what fits with every expert on the cards and prints the options (fewer slots with `FLASH_MAX_SEQS`, then this switch); 0 = keep the requested context and read the expert groups that do not fit from host RAM (slower decode); Qwen4: only when the part without experts (KV, slot state, dense weights) fits, otherwise the fit still applies and the log says why |
+| `FLASH_SMALL_VRAM` | 1 | Qwen4 on one card below 18 GiB (8 / 12 / 16 GB): small-VRAM mode (up to 4 slots picked before the context, the context fitted without the experts, MTP drafts instead of DFlash2, expert cache decay 0.99 and 64 copies per step; a load-time out of memory loads again in the same process with a smaller context, then one slot; `FLASH_KV=ram`: the context and the pool's VRAM index keys are fitted too); 0 = off. The start-up line shows the values in use; `FLASH_MAX_SEQS`, `FLASH_DFLASH`, `FLASH_EC_DECAY` / `FLASH_EC_COPIES` override single parts |
 | `FLASH_CP_MAX_CTX` | 262144 | longest prompt D3 prefills on both cards; longer prompts prefill TP2 |
 | `FLASH_CP_AUTO_CTX` | 786432 | a `--max-ctx` above this runs plain TP2 instead of D3 on 2 cards (D3 costs ~4.5 GB per card of KV pool); `FLASH_PAR=pp_prefill` forces D3 |
+| `FLASH_IDX_TILE_DEC` / `FLASH_IDX_SELSEG_TP` | 1 / 1 | decode steps: the indexer scores all rows of a step in one tile kernel (the keys read once per step), and on 2 cards the block selection runs over segments instead of one block per row; same output, faster decode at long contexts; 0 = off |
 | `FLASH_IDX_SEG_GM` | 1 | long contexts (above ~360K positions per card): the indexer's merge reads from L2 instead of one block per row (+11 % decode at 1M); 0 = off |
 | `FLASH_ROPE_ACC` | 1 | above a 262,144 context: RoPE frequencies and sin / cos in double precision; 0 = off |
 | `FLASH_DFLASH` | 1 | DFlash2 block drafter for single-conversation decode when its checkpoint is found (see the [model page](models/qwen4-35b-a3b.md#dflash2-drafter)); each conversation switches between DFlash2 and the MTP head by measured acceptance; batched steps use MTP. 0 = MTP only |
@@ -559,7 +565,8 @@ row below or the [model page](models/qwen4-35b-a3b.md) says otherwise.
 | `QE_DN_CORE3_PAD` | `1` | Padded rows in the older batched DeltaNet core (used when `QE_DN_CPT=0` or the segmented core does not fit); bit-identical. `0` only for debugging. |
 | `QE_DEC_GEMM` | `33` | Batched decode passes of at least this many rows use the W4A8 GEMM instead of the GEMV (`0` = off). |
 | `QE_LOOKUP` | `1` | Lookup drafts from the token history (`0` = off). |
-| `QE_HOST_CE` | `2` | Without P2P: the prefill all-reduce copies its rows through pinned host memory by DMA (3 cards). `1` uses the driver's peer copies, `0` the pre-1.3.4 path. |
+| `QE_HOST_CE` | `2` | Without P2P: the prefill all-reduce copies its rows through pinned host memory by DMA (3 cards, and 2 cards unless `QE_HOST_CE_2C=0`). `1` uses the driver's peer copies, `0` the pre-1.3.4 path. |
+| `QE_HOST_CE_2C` | `1` | 2 cards without P2P: the prefill all-reduce takes the host-staged copy-engine path of `QE_HOST_CE` (faster prefill, decode unchanged, about 63 MB more VRAM per card). `0` = the older path (SM loads and stores on mapped host memory). |
 | `QE_KV_SPLIT` | auto | Position split of the KV heads 1 and 2 (3 cards with P2P only); `0` = the old layout. |
 | `QE_STEER`, `QE_STEER_DIR`, `QE_STEER_DEFAULT` | - | Activation steering (Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Inkling-2-Mini), see [Activation steering](#activation-steering). |
 
@@ -569,7 +576,8 @@ the context, and when they would leave the pool under a 32K context the start lo
 from 1 to 32 is accepted on any card count and lowered the same way. For long
 conversations on one card use `QE_MAX_SEQS` between 1 and 4, leave `--vision` off, and lower `QE_RESERVE_GB` (e.g.
 `1.0`) only if you need a bit more context. The
-three-card-only optimizations (KV position split, copy-engine all-reduce) switch off by themselves on other counts.
+three-card-only optimizations (KV position split, copy-engine all-reduce with P2P) switch off by themselves on other
+counts; 2 cards without P2P use the host-staged copy-engine all-reduce (`QE_HOST_CE_2C`).
 Pick cards that do not drive a desktop: a display takes 1-2 GB of VRAM and the KV pool shrinks accordingly.
 
 ### DeepSeek-V4.1-Flash
@@ -906,6 +914,27 @@ one server per directory (a second one runs without the cache and says so).
 | `FLASH_DISK_MIN_S` | `60` | at most one file per conversation per this many seconds when it leaves VRAM |
 | `FLASH_DISK_LOAD_S` | `30` | how long a prompt waits for its file before it prefills |
 | `FLASH_DISK_RESERVE_GB` | `1` | free room left on the disk |
+
+### Windows and setups without GPU P2P
+
+Windows has no GPU P2P, so every multi-card Windows setup takes the paths without peer access; on Linux the same
+switches apply to cards without P2P. Defaults are the measured best; the switches are off-switches and tuning knobs.
+
+| setting | default | what it does |
+|---|---|---|
+| `FLASH_XZC` | `3` | Qwen4 / Flash-Next without P2P: exchanges through mapped host memory (zero copy) instead of staged copies; bit mask: 1 decode all-reduce, 2 row all-gather, 4 / 8 / 16 sparse-attention queries / partials / indexer keys. `0` = staged copies |
+| `FLASH_XZC_CB` | `8` | blocks of 256 threads of the zero-copy kernel (16 and 32 were slower) |
+| `FLASH_XZC_B` | `0` | blocks of the zero-copy pack / sum kernels; `0` = the kernel's own count |
+| `FLASH_PFS_SMCOPY` | `8` | without P2P: prefill exchange copies by 8 blocks of SM threads; `0` = the copy engine |
+| `FLASH_EC_COPIES_B` | Linux: as `FLASH_EC_COPIES`; Windows and small-VRAM mode: 128 | expert-cache admissions per batched step (the single-conversation cap is `FLASH_EC_COPIES`; Windows also uses expert-cache decay 0.99 per launch instead of 0.999) |
+| `QE_AR_CE` | `1` | 27B, 3 cards without P2P: the decode all-reduce goes through the host-staged copy-engine path of `QE_HOST_CE`; `0` = the older host path |
+| `QE_EARLY_GEMV` / `QE_EARLY_FUSED` | `0` / `1` | 27B: early all-reduce consumers (bit mask: 1 = all sites, 2 attention qkv, 4 DeltaNet input; off by default) / their fused form (only with P2P) |
+| `QE_COMM_PROBE_MB` | `16` | size of the start-up link probe transfer, in MB |
+| `FLASH_ARCHIVE_SLAB_MB` | `128` | size of one pinned slab of the conversation archive in host RAM (larger slabs register faster but hold the archive longer under memory pressure) |
+| `FLASH_ARCHIVE_EARLY` | Windows: `1` with `FLASH_KV=ram`, else `0` | Windows: pin the archive pool before the model load (a late registration of a large pool failed under WDDM) |
+| `FLASH_WIN_PF_EAGER` | `1` | Windows, Flash-Next without P2P: multi-chunk prefill passes run eagerly instead of as CUDA graphs (a replayed graph could stall at its first exchange under WDDM); `0` = graphs |
+| `FLASH_WIN_SHARED_CARD` | `0` | Windows: two TP ranks on one card are refused at start (they stall in the first prefill under WDDM); `1` allows it |
+| `QE_WIN_PIN_CAP_GB` | 85 % of the driver's shared-memory budget per card | Windows: cap of pinned host memory per card (WDDM limits what a card can map) |
 
 ### How `FLASH_COMM=auto` / `QE_COMM=auto` choose a path
 

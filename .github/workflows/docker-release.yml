@@ -1,0 +1,170 @@
+# Docker images of QEngine, built on a GitHub-hosted runner from the release tag and pushed to the GitHub Container
+# Registry: <image>:<version> (text only, VISION=0) and <image>:<version>-vision (with the image encoder), from the
+# repository's Dockerfile with CUDA_ARCHS (default 86;89;120), VERSION and REVISION (the tagged commit) as build args.
+# `latest` and `vision` move only for a stable tag (a version without '-'); a pre-release tag (v2.1-preview.1, v2.0-rc1)
+# never moves them. Manual runs (workflow_dispatch) build and smoke-test; they push only with push=true.
+name: docker-release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "tag, branch or commit to build (default: the selected ref)"
+        required: false
+        default: ""
+      cuda_archs:
+        description: "CUDA SASS targets (default 86;89;120 as the Dockerfile)"
+        required: false
+        default: ""
+      image:
+        description: "image name (default ghcr.io/<repository owner>/qengine)"
+        required: false
+        default: ""
+      push:
+        description: "push the images (latest / vision move only when ref is the stable tag v<VERSION>)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-release-${{ github.event.inputs.ref || github.ref }}
+  cancel-in-progress: false
+
+env:
+  REF: ${{ github.event.inputs.ref || github.ref }}
+
+jobs:
+  images:
+    name: images (text + vision)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Free disk space (preinstalled SDKs the build does not use)
+        run: |
+          df -h / /mnt || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache \
+                      /usr/local/share/boost /usr/share/swift /usr/local/share/powershell /usr/local/lib/node_modules \
+                      /opt/microsoft /opt/google /usr/lib/jvm || true
+          docker system prune -af >/dev/null || true
+          # extra swap on /mnt: nvcc for three GPU targets needs more memory per job than the runner has
+          if [ -d /mnt ] && [ "$(df --output=avail -k /mnt | tail -1)" -gt 30000000 ]; then
+            sudo fallocate -l 16G /mnt/qe-swap && sudo chmod 600 /mnt/qe-swap && sudo mkswap /mnt/qe-swap >/dev/null \
+              && sudo swapon /mnt/qe-swap || true
+          fi
+          df -h / /mnt || true; free -g; nproc
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.REF }}
+
+      - name: Version, tags
+        id: meta
+        env:
+          EVENT: ${{ github.event_name }}
+          IN_ARCHS: ${{ github.event.inputs.cuda_archs }}
+          IN_IMAGE: ${{ github.event.inputs.image }}
+          IN_PUSH: ${{ github.event.inputs.push }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          V="$(tr -d '[:space:]' < VERSION)"
+          REV="$(git rev-parse HEAD)"
+          ARCHS="${IN_ARCHS:-86;89;120}"
+          IMG="${IN_IMAGE:-ghcr.io/$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')/qengine}"
+          TAG=""
+          if [ "$EVENT" = push ]; then
+            TAG="${GITHUB_REF_NAME}"
+            [ "$TAG" = "v$V" ] || { echo "::error::tag $TAG does not match VERSION $V"; exit 1; }
+            PUSH=true
+          else
+            PUSH="${IN_PUSH:-false}"
+            [ "$(git describe --exact-match --tags HEAD 2>/dev/null || true)" = "v$V" ] && TAG="v$V" || true
+          fi
+          MOVE=false
+          # latest / vision: only a stable release tag (no '-' in the version) that names this commit
+          if [ "$PUSH" = true ] && [ -n "$TAG" ] && [[ "$V" != *-* ]]; then MOVE=true; fi
+          {
+            echo "version=$V"; echo "revision=$REV"; echo "archs=$ARCHS"; echo "image=$IMG"
+            echo "push=$PUSH"; echo "move=$MOVE"
+          } >> "$GITHUB_OUTPUT"
+          echo "version $V, revision $REV, archs $ARCHS, image $IMG, push $PUSH, move latest/vision $MOVE"
+
+      - name: Build the text-only image (VISION=0)
+        env:
+          V: ${{ steps.meta.outputs.version }}
+          REV: ${{ steps.meta.outputs.revision }}
+          ARCHS: ${{ steps.meta.outputs.archs }}
+          IMG: ${{ steps.meta.outputs.image }}
+        run: |
+          DOCKER_BUILDKIT=1 docker build --progress=plain -t "$IMG:$V" \
+            --build-arg VISION=0 --build-arg "CUDA_ARCHS=$ARCHS" --build-arg "VERSION=$V" --build-arg "REVISION=$REV" .
+          df -h /
+
+      - name: Build the vision image (VISION=1; reuses the build stage)
+        env:
+          V: ${{ steps.meta.outputs.version }}
+          REV: ${{ steps.meta.outputs.revision }}
+          ARCHS: ${{ steps.meta.outputs.archs }}
+          IMG: ${{ steps.meta.outputs.image }}
+        run: |
+          DOCKER_BUILDKIT=1 docker build --progress=plain -t "$IMG:$V-vision" \
+            --build-arg VISION=1 --build-arg "CUDA_ARCHS=$ARCHS" --build-arg "VERSION=$V" --build-arg "REVISION=$REV" .
+          docker builder prune -af >/dev/null || true
+          docker images; df -h /
+
+      - name: Smoke test (no GPU) - version, build hash, libraries resolve, server --help
+        env:
+          V: ${{ steps.meta.outputs.version }}
+          REV: ${{ steps.meta.outputs.revision }}
+          IMG: ${{ steps.meta.outputs.image }}
+        run: |
+          set -euo pipefail
+          for t in "$V" "$V-vision"; do
+            echo "=== $IMG:$t"
+            got="$(docker run --rm --entrypoint cat "$IMG:$t" /app/VERSION | tr -d '[:space:]')"
+            [ "$got" = "$V" ] || { echo "::error::$t: VERSION $got, expected $V"; exit 1; }
+            b="$(docker run --rm --entrypoint cat "$IMG:$t" /app/build/qe_build.txt | tr -d '[:space:]')"
+            case "$REV" in "$b"*) ;; *) echo "::error::$t: build hash $b is not $REV"; exit 1 ;; esac
+            docker inspect -f '{{ index .Config.Labels "org.opencontainers.image.version" }} {{ index .Config.Labels "org.opencontainers.image.revision" }}' "$IMG:$t"
+            # every engine library links; libcuda.so.1 comes from the host driver at run time
+            docker run --rm --entrypoint bash "$IMG:$t" -c '
+              set -e; n=0
+              for f in build/libqengine.so build/libqflash.so build/libqflash_q35.so build/libqglm.so \
+                       build_dsv4/libqdsv4.so build_gptoss/libqgptoss.so build_srv/libqinkling.so; do
+                [ -f "$f" ] || { echo "missing $f"; exit 1; }
+                m=$(ldd "$f" | grep "not found" | grep -v -E "libcuda\.so\.1|libnvidia-ml" || true)
+                [ -z "$m" ] || { echo "$f: $m"; exit 1; }; n=$((n+1))
+              done; echo "$n engine libraries link"'
+            docker run --rm --entrypoint python3 "$IMG:$t" server/app.py --help > help.txt
+            head -3 help.txt; grep -q -- '--model' help.txt
+          done
+          docker run --rm --entrypoint python3 "$IMG:$V-vision" -c 'import torch, PIL, safetensors; print("torch", torch.__version__)'
+
+      - name: Push
+        if: steps.meta.outputs.push == 'true'
+        env:
+          V: ${{ steps.meta.outputs.version }}
+          IMG: ${{ steps.meta.outputs.image }}
+          MOVE: ${{ steps.meta.outputs.move }}
+          GH_ACTOR: ${{ github.actor }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          echo "$TOKEN" | docker login ghcr.io -u "$GH_ACTOR" --password-stdin
+          docker push "$IMG:$V"
+          docker push "$IMG:$V-vision"
+          if [ "$MOVE" = true ]; then
+            docker tag "$IMG:$V" "$IMG:latest" && docker push "$IMG:latest"
+            docker tag "$IMG:$V-vision" "$IMG:vision" && docker push "$IMG:vision"
+          else
+            echo "latest / vision not moved (pre-release, or not a release tag)"
+          fi
+          for t in "$V" "$V-vision" $([ "$MOVE" = true ] && echo latest vision); do
+            echo "$IMG:$t $(docker buildx imagetools inspect "$IMG:$t" --format '{{ .Manifest.Digest }}')"
+          done
+          docker logout ghcr.io

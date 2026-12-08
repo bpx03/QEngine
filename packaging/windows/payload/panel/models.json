@@ -1,0 +1,439 @@
+{
+  "schema": 1,
+  "updated": "2026-12-08",
+  "_doc": [
+    "Model list of the QEngine panel. Update it per release (the panel reads it at start).",
+    "Each model: hfRepo + folder (the folder name inside the models folder; for the three Windows engines it must match",
+    "the names launcher/qengine.ps1 uses: MODEL_Q4 / MODEL_FN / MODEL_27), launcherKey (which launcher model slot the",
+    "folder fills; models sharing a key are variants, the user picks one), windows (false: not in the Windows package).",
+    "setups: in order of preference; the first one this machine meets is the one shown. cards = number of NVIDIA cards,",
+    "minVramGB = per card (a card that drives a display counts 1.5 GB less), minRamGB = refuse below, recRamGB = warn",
+    "below. profile = the llama-swap profile of the generated config. decode = [narrative, code] single-stream tok/s and",
+    "prefill10k = tok/s on a 10K-token prompt, as measured (speedSource says where); null = no measured number.",
+    "mode 'small-vram': Qwen4 on one 8-16 GB card; the engine turns the mode on by itself (one card below 18 GiB) in the",
+    "normal 1-card profile, so these setups use that profile; enabled false would show a setup as 'coming soon'. note: an",
+    "extra line under the speed. rank: lower = recommended first.",
+    "Speeds: Windows users have no GPU P2P, so only numbers measured on Windows (or, where none exist, on Linux without P2P) go here, never P2P numbers; speedSource names the machine honestly. Windows numbers: the Windows agent's REPORT.md / REPORT_STAGE3.md (club-3090 bench.sh c=1 narrative / code, 10K prefill), 2026-12-06..08.",
+    "The panel shows first the setup that uses as many cards as this machine has, the others under 'Also'.",
+    "aliases: other folder names the model may already have (the docs' --local-dir names); the repo's own name is always",
+    "accepted too. A folder counts as the model by its files (config.json + safetensors, or GGUF); downloads go to folder."
+  ],
+  "minCuda": "13.1",
+  "driverUrl": "https://www.nvidia.com/en-us/drivers/",
+  "docsUrl": "https://github.com/bpx03/QEngine",
+  "hardwareUrl": "https://github.com/bpx03/QEngine/blob/main/docs/hardware.md#gpus",
+  "displayCardReserveGB": 1.5,
+  "models": [
+    {
+      "id": "qwen4-akf",
+      "name": "Qwen4-35B-A3B",
+      "variant": "A-KF (recommended checkpoint)",
+      "summary": "Fast all-round model with thinking, tools and long context. Runs on one 24 GB card, or on one 8-16 GB card in small-VRAM mode (slower).",
+      "hfRepo": "bpx03/Qwen4-35B-A3B-KF4-DenseINT8-QEngine",
+      "folder": "Qwen4-35B-A3B-KF4-DenseINT8-QEngine",
+      "launcherKey": "MODEL_Q4",
+      "sizeGB": 46.2,
+      "windows": true,
+      "rank": 1,
+      "docs": "https://github.com/bpx03/QEngine/blob/main/docs/models/qwen4-35b-a3b.md",
+      "setups": [
+        {
+          "cards": 2,
+          "minVramGB": 22,
+          "minRamGB": 48,
+          "recRamGB": 64,
+          "profile": "qe-q4-2c-768k",
+          "label": "2 cards, 768K context",
+          "decode": [
+            349,
+            544
+          ],
+          "prefill10k": 15000,
+          "speedSource": "RTX 3090, Windows"
+        },
+        {
+          "cards": 1,
+          "minVramGB": 22,
+          "minRamGB": 32,
+          "recRamGB": 64,
+          "profile": "qe-q4-262k",
+          "label": "1 card, 262K context",
+          "decode": [
+            297,
+            452
+          ],
+          "prefill10k": 9500,
+          "speedSource": "RTX 3090, Windows"
+        },
+        {
+          "cards": 1,
+          "minVramGB": 14,
+          "minRamGB": 32,
+          "recRamGB": 64,
+          "profile": "qe-q4-262k",
+          "mode": "small-vram",
+          "label": "1 card with 16 GB (small-VRAM mode, automatic)",
+          "decode": [
+            240,
+            257
+          ],
+          "prefill10k": null,
+          "speedSource": "RTX 3090 with memory limited to 16 GB, Linux",
+          "note": "Server, one conversation, short answer: about 208 tok/s; a 7K-token prompt reads at about 10,215 tok/s. Context 262K. Real 16 GB cards have less memory bandwidth than an RTX 3090, so expect lower numbers."
+        },
+        {
+          "cards": 1,
+          "minVramGB": 10,
+          "minRamGB": 32,
+          "recRamGB": 64,
+          "profile": "qe-q4-262k",
+          "mode": "small-vram",
+          "label": "1 card with 12 GB (small-VRAM mode, automatic)",
+          "decode": [
+            136,
+            153
+          ],
+          "prefill10k": null,
+          "speedSource": "RTX 3090 with memory limited to 12 GB, Linux",
+          "note": "Server, one conversation, short answer: about 145 tok/s; a 7K-token prompt reads at about 7,185 tok/s. Context 262K. Real 12 GB cards have less memory bandwidth than an RTX 3090, so expect lower numbers."
+        },
+        {
+          "cards": 1,
+          "minVramGB": 6,
+          "minRamGB": 32,
+          "recRamGB": 64,
+          "profile": "qe-q4-262k",
+          "mode": "small-vram",
+          "label": "1 card with 8 GB (small-VRAM mode, automatic)",
+          "decode": [
+            79,
+            93
+          ],
+          "prefill10k": null,
+          "speedSource": "RTX 3090 with memory limited to 8 GB, Linux",
+          "note": "Server, one conversation, short answer: about 75 tok/s; a 7K-token prompt reads at about 5,580 tok/s. Context about 40K (4 conversations). Real 8 GB cards have less memory bandwidth than an RTX 3090, so expect lower numbers."
+        }
+      ]
+    },
+    {
+      "id": "qwen3.8-27b",
+      "name": "Qwen3.8-27B",
+      "variant": "INT4",
+      "summary": "Dense 27B model with drafts for fast decode. Best on 2 or 3 cards; one 24 GB card works as an experiment.",
+      "hfRepo": "RedHatAI/Qwen3.8-27B-INT4",
+      "folder": "Qwen3.8-27B-INT4",
+      "launcherKey": "MODEL_27",
+      "sizeGB": 19.5,
+      "windows": true,
+      "rank": 2,
+      "docs": "https://github.com/bpx03/QEngine/blob/main/docs/models/qwen3.8-27b.md",
+      "setups": [
+        {
+          "cards": 3,
+          "minVramGB": 22,
+          "minRamGB": 32,
+          "recRamGB": 64,
+          "profile": "qe-27b-3c-262k",
+          "label": "3 cards, 262K context",
+          "decode": [
+            266,
+            484
+          ],
+          "prefill10k": 5939,
+          "speedSource": "RTX 3090, Windows"
+        },
+        {
+          "cards": 2,
+          "minVramGB": 22,
+          "minRamGB": 32,
+          "recRamGB": 64,
+          "profile": "qe-27b-2c-262k",
+          "label": "2 cards, 262K context",
+          "decode": [
+            216,
+            419
+          ],
+          "prefill10k": 4411,
+          "speedSource": "RTX 3090, Windows"
+        },
+        {
+          "cards": 3,
+          "minVramGB": 7.5,
+          "minRamGB": 32,
+          "recRamGB": 64,
+          "profile": "qe-27b-3c-262k",
+          "label": "3 smaller cards (8 GB or more)",
+          "decode": null,
+          "prefill10k": null,
+          "speedSource": null
+        },
+        {
+          "cards": 2,
+          "minVramGB": 11.5,
+          "minRamGB": 32,
+          "recRamGB": 64,
+          "profile": "qe-27b-2c-262k",
+          "label": "2 smaller cards (12 GB or more), shorter context",
+          "decode": null,
+          "prefill10k": null,
+          "speedSource": null
+        },
+        {
+          "cards": 1,
+          "minVramGB": 22,
+          "minRamGB": 32,
+          "recRamGB": 64,
+          "profile": "qe-27b-120k",
+          "label": "1 card (experimental), 120K context",
+          "decode": [
+            138,
+            257
+          ],
+          "prefill10k": 2518,
+          "speedSource": "RTX 3090, Windows"
+        }
+      ]
+    },
+    {
+      "id": "qwen3.8-flash-next",
+      "name": "Qwen3.8-Flash-Next",
+      "variant": "QEngine checkpoint",
+      "summary": "The largest model here (80B mixture of experts). Needs 2 or 3 cards and a lot of RAM.",
+      "hfRepo": "bpx03/Qwen3.8-Flash-Next-QEngine",
+      "folder": "Qwen3.8-Flash-Next-QE-INT4",
+      "aliases": ["Qwen3.8-Flash-Next-QEngine"],
+      "launcherKey": "MODEL_FN",
+      "sizeGB": 129.1,
+      "windows": true,
+      "rank": 3,
+      "docs": "https://github.com/bpx03/QEngine/blob/main/docs/models/qwen3.8-flash-next.md",
+      "setups": [
+        {
+          "cards": 3,
+          "minVramGB": 22,
+          "minRamGB": 64,
+          "recRamGB": 128,
+          "profile": "qe-fn-3c-262k",
+          "label": "3 cards, 262K context",
+          "decode": [
+            282,
+            415
+          ],
+          "prefill10k": 6318,
+          "speedSource": "RTX 3090, Windows"
+        },
+        {
+          "cards": 2,
+          "minVramGB": 22,
+          "minRamGB": 96,
+          "recRamGB": 128,
+          "profile": "qe-fn-2c-262k",
+          "label": "2 cards, 262K context",
+          "decode": [
+            207,
+            215
+          ],
+          "prefill10k": 4111,
+          "speedSource": "RTX 3090, Windows"
+        },
+        {
+          "cards": 3,
+          "minVramGB": 11.5,
+          "minRamGB": 64,
+          "recRamGB": 128,
+          "profile": "qe-fn-3c-262k",
+          "label": "3 smaller cards (12 GB or more)",
+          "decode": null,
+          "prefill10k": null,
+          "speedSource": null
+        },
+        {
+          "cards": 2,
+          "minVramGB": 11.5,
+          "minRamGB": 96,
+          "recRamGB": 128,
+          "profile": "qe-fn-2c-262k",
+          "label": "2 smaller cards (12 GB or more)",
+          "decode": null,
+          "prefill10k": null,
+          "speedSource": null
+        },
+        {
+          "cards": 3,
+          "minVramGB": 7.5,
+          "minRamGB": 64,
+          "recRamGB": 128,
+          "profile": "qe-fn-3c-262k",
+          "label": "3 small cards (8 GB or more)",
+          "decode": null,
+          "prefill10k": null,
+          "speedSource": null
+        }
+      ]
+    },
+    {
+      "id": "qwen4-b",
+      "name": "Qwen4-35B-A3B",
+      "variant": "B (fastest, lower quality)",
+      "summary": "All-INT4 checkpoint of Qwen4: the fastest, with a little less quality than A-KF.",
+      "hfRepo": "bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine",
+      "folder": "Qwen4-35B-A3B-INT4-DenseINT4-QEngine",
+      "launcherKey": "MODEL_Q4",
+      "sizeGB": 44.0,
+      "windows": true,
+      "rank": 4,
+      "docs": "https://github.com/bpx03/QEngine/blob/main/docs/models/qwen4-35b-a3b.md#checkpoints",
+      "setups": [
+        {
+          "cards": 2,
+          "minVramGB": 22,
+          "minRamGB": 48,
+          "recRamGB": 64,
+          "profile": "qe-q4-2c-768k",
+          "label": "2 cards, 768K context",
+          "decode": null,
+          "prefill10k": null,
+          "speedSource": null
+        },
+        {
+          "cards": 1,
+          "minVramGB": 22,
+          "minRamGB": 32,
+          "recRamGB": 64,
+          "profile": "qe-q4-262k",
+          "label": "1 card, 262K context",
+          "decode": null,
+          "prefill10k": null,
+          "speedSource": null
+        }
+      ]
+    },
+    {
+      "id": "qwen4-aint6",
+      "name": "Qwen4-35B-A3B",
+      "variant": "A-INT6 (highest quality, 2 cards)",
+      "summary": "6-bit experts: the highest quality of the Qwen4 checkpoints. Needs 2 cards.",
+      "hfRepo": "bpx03/Qwen4-35B-A3B-INT6-DenseINT8-QEngine",
+      "folder": "Qwen4-35B-A3B-INT6-DenseINT8-QEngine",
+      "launcherKey": "MODEL_Q4",
+      "sizeGB": 54.2,
+      "windows": true,
+      "rank": 5,
+      "docs": "https://github.com/bpx03/QEngine/blob/main/docs/models/qwen4-35b-a3b.md#checkpoints",
+      "setups": [
+        {
+          "cards": 2,
+          "minVramGB": 22,
+          "minRamGB": 48,
+          "recRamGB": 64,
+          "profile": "qe-q4-2c-768k",
+          "label": "2 cards, 768K context",
+          "decode": null,
+          "prefill10k": null,
+          "speedSource": null
+        }
+      ]
+    },
+    {
+      "id": "deepseek-v4.1-flash",
+      "name": "DeepSeek-V4.1-Flash",
+      "variant": "Maya-S GGUF",
+      "summary": "Needs 3 x 24 GB cards and about 170 GB of RAM.",
+      "hfRepo": "peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF",
+      "folder": "DeepSeek-V4.1-Flash",
+      "aliases": ["DeepSeek-V4.1-Flash-1017-GGUF", "DeepSeek-V4.1-Flash-1017-Maya-GGUF"],
+      "launcherKey": null,
+      "sizeGB": null,
+      "windows": false,
+      "rank": 10,
+      "docs": "https://github.com/bpx03/QEngine/blob/main/docs/models/deepseek-v4.1-flash.md",
+      "setups": [
+        {
+          "cards": 3,
+          "minVramGB": 22,
+          "minRamGB": 170,
+          "profile": null,
+          "label": "3 cards",
+          "decode": null,
+          "prefill10k": null,
+          "speedSource": null
+        }
+      ]
+    },
+    {
+      "id": "glm-5.3-flash",
+      "name": "GLM-5.3-Flash",
+      "variant": "INT4",
+      "summary": "Needs 3 x 24 GB cards and about 192 GB of RAM.",
+      "hfRepo": "bpx03/GLM-5.3-Flash-INT4-QEngine",
+      "folder": "GLM-5.3-Flash-INT4-QEngine",
+      "launcherKey": null,
+      "sizeGB": 186.0,
+      "windows": false,
+      "rank": 11,
+      "docs": "https://github.com/bpx03/QEngine/blob/main/docs/models/glm-5.3-flash.md",
+      "setups": [
+        {
+          "cards": 3,
+          "minVramGB": 22,
+          "minRamGB": 192,
+          "profile": null,
+          "label": "3 cards",
+          "decode": null,
+          "prefill10k": null,
+          "speedSource": null
+        }
+      ]
+    },
+    {
+      "id": "gpt-oss-120b",
+      "name": "gpt-oss-120B",
+      "variant": "original checkpoint",
+      "summary": "Needs 3 x 24 GB cards (all in VRAM).",
+      "hfRepo": "openai/gpt-oss-120b",
+      "folder": "gpt-oss-120b",
+      "launcherKey": null,
+      "sizeGB": 195.8,
+      "windows": false,
+      "rank": 12,
+      "docs": "https://github.com/bpx03/QEngine/blob/main/docs/models/gpt-oss-120b.md",
+      "setups": [
+        {
+          "cards": 3,
+          "minVramGB": 22,
+          "minRamGB": 64,
+          "profile": null,
+          "label": "3 cards",
+          "decode": null,
+          "prefill10k": null,
+          "speedSource": null
+        }
+      ]
+    },
+    {
+      "id": "inkling-2-mini",
+      "name": "Inkling-2-Mini",
+      "variant": "original checkpoint",
+      "summary": "Runs on one 24 GB card (RTX 30 series only).",
+      "hfRepo": "thinkingmachines/Inkling-2-Mini",
+      "folder": "Inkling-2-Mini",
+      "launcherKey": null,
+      "sizeGB": 20.2,
+      "windows": false,
+      "rank": 13,
+      "docs": "https://github.com/bpx03/QEngine/blob/main/docs/models/inkling-2-mini.md",
+      "setups": [
+        {
+          "cards": 1,
+          "minVramGB": 22,
+          "minRamGB": 32,
+          "profile": null,
+          "label": "1 card",
+          "decode": null,
+          "prefill10k": null,
+          "speedSource": null
+        }
+      ]
+    }
+  ]
+}

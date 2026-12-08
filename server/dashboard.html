@@ -23,9 +23,9 @@ header h1 { font-size: 18px; margin: 0; font-weight: 650; }
 header .ver { font-size: 14px; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; }
 header .sub { color: var(--muted); }
 #status { margin-left: auto; font-weight: 600; }
-#lang, #theme { font: inherit; font-size: 12px; font-weight: 700; color: var(--ink); background: var(--panel);
+#theme { font: inherit; font-size: 12px; font-weight: 700; color: var(--ink); background: var(--panel);
         border: 1px solid var(--line); border-radius: 6px; padding: 3px 9px; cursor: pointer; }
-#lang:hover, #theme:hover { border-color: var(--muted); }
+#theme:hover { border-color: var(--muted); }
 .legend b { font-weight: inherit; }
 .tog { font: inherit; font-size: 12px; color: var(--muted); background: none; border: 1px solid transparent;
        border-radius: 6px; padding: 2px 7px; cursor: pointer; }
@@ -83,8 +83,7 @@ td.num, th.num { text-align: right; }
   <h1>QEngine <span class="ver" id="ver"></span></h1><span class="sub" id="sub">—</span>
   <span id="status" class="off" data-i18n="connecting">connecting…</span>
   <button id="reset" data-i18n="reset">reset session</button>
-  <button id="lang" title="language / język">PL</button>
-  <button id="theme" title="motyw: systemowy / jasny / ciemny — theme: system / light / dark">◐</button>
+  <button id="theme" title="theme: system / light / dark">◐</button>
 </header>
 <main>
   <section class="kpis">
@@ -146,26 +145,6 @@ td.num, th.num { text-align: right; }
 <script>
 const $ = id => document.getElementById(id);
 const T = {
-  pl: {connecting: "łączenie…", live: "na żywo", offline: "serwer nie działa — ponawiam…",
-    k_tps: "tok/s dekodowanie (10 s)", k_tps1: "tok/s teraz (1 s)", k_pre: "prefill tok/s (ostatni)",
-    k_act: "agentów aktywnych", k_q: "w kolejce", k_tpstep: "tokenów / krok (MTP)", k_step: "ms / krok (mediana)",
-    k_pow: "moc GPU (W)", h_chart: "Przepustowość — ostatnie 5 minut", lg_dec: "dekodowanie tok/s",
-    lg_act: "agenci (prawa oś)", h_gpus: "Karty", no_nvml: "brak danych NVML", h_agents: "Agenci i kolejka",
-    c_agent: "agent", c_state: "stan", c_ctx: "kontekst", c_cached: "z cache", c_gen: "wygen.", c_avg: "śr.", c_pre: "przeliczone", c_time: "czas",
-    no_jobs: "nikt teraz nie pracuje", h_pool: "Pula KV", h_stats: "Statystyki", h_recent: "Ostatnio zakończone",
-    running: "działa", run_no: "start nr", now: "teraz", decode: "dekoduje", prefill: "prefill", queued: "czeka", ended: "zakończony",
-    pool: "pula", reserved: "zarezerwowane", in_use: "w użyciu", max_ctx: "maks. kontekst",
-    archive: "Archiwum", in_ram: "w RAM", on_disk: "na dysku", events: "zdarzenia puli",
-    grow: "wzrosty", move: "przesunięcia", evict: "wysiedlenia", paused: "wstrzymane", pause: "wstrzymania", resume: "wznowienia", since: "od startu", total: "łącznie",
-    uptime: "czas pracy", requests: "zapytania (błędy)", gen: "wygenerowane tokeny", prompt: "tokeny promptów",
-    hit: "trafienia cache promptu", pre_tok: "prefill policzony", pre_tps: "śr. prefill tok/s",
-    avg: "śr. tok/s przy pracy", images: "obrazy (tokeny)", energy: "energia GPU", tpj: "tokenów na dżul",
-    records: "rekordy", peak: "szczyt", agents_at_once: "agentów naraz", longest: "najdłuższy kontekst",
-    nothing: "jeszcze nic", slot: "slot", active: "aktywny", lg_hint: "kliknij, aby ukryć / pokazać",
-    rec_peak: "szczyt tok/s (10 s)", rec_agents: "najwięcej agentów naraz",
-    reset: "reset sesji", reset_sure: "na pewno? kliknij ponownie", reset_done: "sesja wyzerowana",
-    agents_axis: "agenci",
-    conv: n => n === 1 ? "rozmowa" : (n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20)) ? "rozmowy" : "rozmów"},
   en: {connecting: "connecting…", live: "live", offline: "server down — retrying…",
     k_tps: "decode tok/s (10 s)", k_tps1: "tok/s now (1 s)", k_pre: "prefill tok/s (last)",
     k_act: "active agents", k_q: "queued", k_tpstep: "tokens / step (MTP)", k_step: "ms / step (median)",
@@ -189,14 +168,11 @@ const T = {
 };
 let VIS = {dec: true, pre: true, active: true};
 try { Object.assign(VIS, JSON.parse(localStorage.getItem("qe_vis") || "{}")); } catch (e) {}
-let LANG = "en";
-try { LANG = localStorage.getItem("qe_lang") || "en"; } catch (e) {}
-const t = k => T[LANG][k] ?? T.en[k] ?? k;
-const LOC = () => LANG === "pl" ? "pl-PL" : "en-US";
+const LANG = "en";
+const t = k => T.en[k] ?? k;
+const LOC = () => "en-US";
 function applyLang() {
-  document.documentElement.lang = LANG;
   document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.dataset.i18n); });
-  $("lang").textContent = LANG === "pl" ? "EN" : "PL";
 }
 const fmt = (n, d = 0) => n == null ? "–" : Number(n).toLocaleString(LOC(), {maximumFractionDigits: d, minimumFractionDigits: d});
 const big = n => n >= 1e9 ? fmt(n / 1e9, 2) + " G" : n >= 1e6 ? fmt(n / 1e6, 2) + " M" : n >= 1e4 ? fmt(n / 1e3, 1) + " k" : fmt(n);
@@ -350,13 +326,6 @@ $("theme").onclick = () => {
   THEME = THEMES[(THEMES.indexOf(THEME) + 1) % THEMES.length];
   try { localStorage.setItem("qe_theme", THEME); } catch (e) {}
   applyTheme();
-  if (last) render(last);
-};
-$("lang").onclick = () => {
-  LANG = LANG === "pl" ? "en" : "pl";
-  try { localStorage.setItem("qe_lang", LANG); } catch (e) {}
-  applyLang();
-  $("status").textContent = t(online ? "live" : "connecting");
   if (last) render(last);
 };
 document.querySelectorAll(".tog").forEach(b => {

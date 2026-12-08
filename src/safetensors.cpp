@@ -7,11 +7,66 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+
+bool SafeTensors::usable(const std::string& path, std::string* why) {
+    // (ws3_review #3) only what cannot be a shard is skipped: a dangling symlink, a name that is not a regular file and, on
+    // Windows, a link file (a reparse point, or a WSL / git link left as a small plain file without a safetensors header).
+    // A regular file that fails to open or has a bad header fails the start in open(), naming the file
+#ifdef _WIN32
+    if (qe_win_is_link_file(path.c_str())) {
+        if (why) *why = "a link (reparse point)";
+        return false;
+    }
+#endif
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0) {
+#ifndef _WIN32
+        struct stat ls;
+        if (errno == ENOENT && lstat(path.c_str(), &ls) == 0 && S_ISLNK(ls.st_mode)) {
+            if (why) *why = "dangling symlink";
+            return false;
+        }
+#endif
+        return true;  // (open() reports it)
+    }
+    if (!S_ISREG(st.st_mode)) {
+        if (why) *why = "not a regular file";
+        return false;
+    }
+#ifdef _WIN32
+    if (st.st_size < 1024) {
+        unsigned char h[9] = {0};
+        bool got = false;
+        if (FILE* f = fopen(path.c_str(), "rb")) {
+            got = fread(h, 1, 9, f) == 9;
+            fclose(f);
+        }
+        uint64_t hlen = 0;
+        memcpy(&hlen, h, 8);
+        if (!got || st.st_size < 10 || hlen > (uint64_t)st.st_size - 8 || h[8] != '{') {
+            if (why) *why = "a link file (" + std::to_string((long long)st.st_size) + " bytes, no safetensors header)";
+            return false;
+        }
+    }
+#endif
+    return true;
+}
+
+bool SafeTensors::open_scanned(const std::string& path, const char* tag) {
+    std::string why;
+    if (!usable(path, &why)) {
+        fprintf(stderr, "%sskipped %s: %s\n", tag, path.c_str(), why.c_str());
+        return false;
+    }
+    open(path);
+    return true;
+}
 
 void SafeTensors::open(const std::string& path, const std::set<std::string>* only, bool shadow) {
     int fd = ::open(path.c_str(), O_RDONLY);

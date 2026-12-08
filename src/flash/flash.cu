@@ -64,6 +64,7 @@ static const int qe_process_env_init = (qe_process_env(), 0);
 namespace flash {
 
 std::atomic<bool> g_lookup_off{false};
+static thread_local bool g_load_oom_throw = false;  // [q4-hogfix] (set_load_oom_throw)
 
 // cudaHostRegister of the startup tables (embeddings, n-gram table, host experts): out of memory is retried for up
 // to FLASH_PIN_WAIT_S (60) seconds, logged, before it is fatal: a restart right after a crash finds the previous
@@ -176,9 +177,9 @@ char* pin_host_file(const std::string& path, size_t off, size_t n, const void* s
                 "other load threads), %.1f GB available. Free host RAM, add RAM, or use more cards (they keep more experts in "
                 "VRAM). Largest processes: %s\n", cap / 1e9, charge.others() / 1e9, av / 1e9, qe_hostmem::top_rss(4).c_str());
         fflush(stderr);
-        qe_load_oom_fallback();  // (FLASH_PAR=auto on 4 cards picked tp: restart in pp)
-        qe_log::drain();
-        _exit(3);
+        // ([small-fix] not where a device out-of-memory throws: a host-RAM stop is no case for a lower VRAM fit)
+        if (!g_load_oom_throw) qe_load_oom_fallback();  // (FLASH_PAR=auto on 4 cards picked tp: restart in pp)
+        qe_load_oom_exit("not enough host RAM at load");  // ([small-fix] review L7: reason + exit hook, exit 3)
     }
     CHECK(posix_memalign((void**)&p, PG, cap) == 0 && p, "pin_host_file: out of host memory (%.1f GB)", cap / 1e9);
     // 4 KB pages by default (as cudaHostAlloc gives): 2 MB pages (FLASH_PIN_THP=1) fault with direct compaction
@@ -327,9 +328,9 @@ char* pin_host(const void* src, size_t n, int threads, bool chunked, const std::
                 "other load threads), %.1f GB available. Free host RAM, add RAM, or use more cards (they keep more experts in "
                 "VRAM). Largest processes: %s\n", cap / 1e9, charge.others() / 1e9, av / 1e9, qe_hostmem::top_rss(4).c_str());
         fflush(stderr);
-        qe_load_oom_fallback();  // (FLASH_PAR=auto on 4 cards picked tp: restart in pp)
-        qe_log::drain();
-        _exit(3);
+        // ([small-fix] not where a device out-of-memory throws: a host-RAM stop is no case for a lower VRAM fit)
+        if (!g_load_oom_throw) qe_load_oom_fallback();  // (FLASH_PAR=auto on 4 cards picked tp: restart in pp)
+        qe_load_oom_exit("not enough host RAM at load");  // ([small-fix] review L7: reason + exit hook, exit 3)
     }
     CHECK(posix_memalign((void**)&p, PG, cap) == 0 && p, "pin_host: out of host memory (%.1f GB)", cap / 1e9);
     chunked = chunked && host_ptr_is_dev_ptr();  // [wddm-pin]
@@ -620,6 +621,13 @@ void set_card_ranks(const std::vector<int>& devs) {
 static CUgreenCtx green_ctx_for(int dev, int* sms) {
     std::lock_guard<std::mutex> lk(g_green_mu);
     const int k = g_green_k.count(dev) ? g_green_k[dev] : 1;
+#ifdef _WIN32  // [win-green] WDDM: TP ranks sharing a card stall in the first prefill, with green contexts and without
+               // (FLASH_GREEN_SPLIT=0): the watchdog traps it after 20 s (unspecified launch failure). Refused up front.
+    if (k >= 2 && !env_int("FLASH_WIN_SHARED_CARD", 0))
+        throw std::runtime_error("flash: GPU" + std::to_string(dev) + " holds " + std::to_string(k) +
+                                 " TP ranks (a card listed twice): on Windows (WDDM) such ranks stall in their first step, with "
+                                 "green contexts or without. List each card once (FLASH_WIN_SHARED_CARD=1 tries it anyway)");
+#endif
     if (k < 2 || !env_int("FLASH_GREEN_SPLIT", 1)) return nullptr;
     const GreenApi& api = green_api();
     if (!api.err.empty())
@@ -875,7 +883,6 @@ int plan_groups(const Plan& p) {
     return n;
 }
 
-static thread_local bool g_load_oom_throw = false;  // [q4-hogfix] (set_load_oom_throw)
 namespace {
 const std::string P = "model.language_model.";
 
@@ -890,7 +897,18 @@ struct Scratch {  // device scratch for loading (freed after load)
             if (const cudaError_t r = cudaMalloc(&p, b); r == cudaErrorMemoryAllocation && g_load_oom_throw) {  // [q4-i59 M2] a D3 C worker: TP2 fallback
                 (void)cudaGetLastError();
                 p = nullptr;
-                throw std::bad_alloc();
+                throw QeDevOom();
+            } else if (r == cudaErrorMemoryAllocation) {  // [small-vram] a clear stop at load, as dalloc (was a CUDA_CHECK abort + core dump)
+                (void)cudaGetLastError();
+                size_t f = 0, t = 0;
+                (void)cudaMemGetInfo(&f, &t);
+                const int ns = std::clamp(max_seqs_env(), 1, kMaxSlots);
+                fprintf(stderr, "[flash] out of device memory at load: %.1f MB of load scratch requested, %.1f MB free. The settings need "
+                        "more VRAM than this card has: %sthe context (--max-ctx)%s\n",
+                        b / 1048576.0, f / 1048576.0, ns > 1 ? "lower FLASH_MAX_SEQS, " : "", kv_ram_mode() ? "" : ", or use FLASH_KV=ram (KV in host RAM)");
+                fflush(stderr);
+                qe_load_oom_fallback();  // ([small-vram] small mode: restart one fit step lower, review M2)
+                qe_load_oom_exit("out of device memory at load (load scratch)");
             } else {
                 CUDA_CHECK(r);
             }
@@ -919,6 +937,8 @@ struct HostScratch {  // pinned host staging for loading (freed after load)
     char* get(size_t b) {
         if (b > n) {
             if (p) CUDA_CHECK(cudaFreeHost(p));
+            p = nullptr;  // ([small-fix] review L1: a failed alloc below must not leave the freed pointer to release())
+            n = 0;
             CUDA_CHECK(cudaHostAlloc((void**)&p, b, cudaHostAllocPortable));
             n = b;
         }
@@ -944,6 +964,7 @@ struct RowSel {
 LoadDrop g_load_drop;  // load-time page cache of the layer files (flash.h)
 
 void* Worker::dalloc_try(size_t bytes) {
+    if (!bytes) return nullptr;  // ([small-vram] review L9: a zero-size buffer is no allocation, never an out-of-memory stop)
     void* p;
     if (const cudaError_t r = cudaMalloc(&p, bytes); r == cudaErrorMemoryAllocation) {
         (void)cudaGetLastError();
@@ -964,8 +985,10 @@ void Worker::set_load_oom_throw(bool on) {
     g_load_oom_throw = on;
     qe_ws_oom_throw(on);  // [q4-i59 M2] the GEMM / DeltaNet workspace reservations of the same load (gemm.cu tl_reserve)
 }
+bool Worker::load_oom_throw_on() { return g_load_oom_throw; }
 
 void* Worker::dalloc(size_t bytes) {
+    if (!bytes) return nullptr;  // ([small-vram] review L9; readers of such buffers are count-gated)
     void* p = dalloc_try(bytes);
     // (FLASH_TEST_TP_LOAD_OOM=<GB>, test only: the armed auto fallback, #9, with that much on this card already)
     static const int test_oom_gb = env_int("FLASH_TEST_TP_LOAD_OOM", 0);
@@ -988,17 +1011,18 @@ void* Worker::dalloc(size_t bytes) {
     }
     if (!p) {
         // load time (weights, state, slots, KV pool, rings): the settings ask for more than the card holds
+        const int ns = num_slots() ? num_slots() : std::clamp(max_seqs_env(), 1, kMaxSlots);
+        char sl[160] = "";  // ([small-vram] review L7: the slot advice only with more than one slot)
+        if (ns > 1) snprintf(sl, sizeof sl, "lower FLASH_MAX_SEQS (%d slots, ~103 MB of state per slot and card on 2 GPUs), ", ns);
         fprintf(stderr, "[flash] GPU%d: out of device memory %s: %.1f MB requested, %.1f MB free, %.2f GB loaded so far. "
-                "The settings need more VRAM than this card has: lower FLASH_MAX_SEQS (%d slots, ~103 MB of state per slot "
-                "and card on 2 GPUs), the context (--max-ctx), or use FLASH_KV=ram; FLASH_EC_MARGIN_MB applies only to the "
-                "expert cache\n", dev_, vready_ ? "while serving" : "at load", bytes / 1048576.0, free_bytes() / 1048576.0, wbytes_ / 1e9,
-                num_slots() ? num_slots() : std::clamp(env_int("FLASH_MAX_SEQS", 16), 1, kMaxSlots));
+                "The settings need more VRAM than this card has: %sthe context (--max-ctx)%s; "
+                "FLASH_EC_MARGIN_MB applies only to the expert cache\n", dev_, vready_ ? "while serving" : "at load", bytes / 1048576.0,
+                free_bytes() / 1048576.0, wbytes_ / 1e9, sl, kv_ram_mode() ? "" : ", or use FLASH_KV=ram (KV in host RAM)");
         if (!vready_) {  // at load: a clear stop (no abort, no core dump); the context fit before the load makes it rare
             fflush(stderr);
-            if (g_load_oom_throw) throw std::bad_alloc();  // [q4-hogfix] a D3 C worker: the caller falls back to plain TP2
-            qe_load_oom_fallback();  // (FLASH_PAR=auto on 4 cards picked tp: restart in pp, #9)
-            qe_log::drain();
-            _exit(3);
+            if (g_load_oom_throw) throw QeDevOom();  // [q4-hogfix] a D3 C worker: the caller falls back to plain TP2
+            qe_load_oom_fallback();  // (FLASH_PAR=auto on 4 cards picked tp: restart in pp, #9; [small-vram] one fit step lower)
+            qe_load_oom_exit("out of device memory at load");
         }
         CHECK(false, "flash: out of device memory at load (see above)");
     }
@@ -1161,6 +1185,14 @@ static YarnTab yarn_table(double factor) {
     return t;
 }
 
+// the cards of the workers made so far, one entry per worker (the first on a card owns its per-card registrations);
+// [small-fix] a released small-VRAM TP rank takes its entry back (release_failed_load(true)), so the next one is first
+static std::mutex& card_workers_mu() { static std::mutex* m = new std::mutex; return *m; }
+static std::vector<int>& card_workers() { static auto* v = new std::vector<int>; return *v; }
+// the workers of each card in the GEMM out-of-memory hook's list (load_deferred_groups); [small-fix] (review L9) a released
+// small-VRAM TP rank leaves it
+static std::mutex& gemm_hook_mu() { static std::mutex* m = new std::mutex; return *m; }
+static std::map<int, std::vector<Worker*>>& gemm_hook_card() { static auto* v = new std::map<int, std::vector<Worker*>>; return *v; }
 Worker::Worker(const Plan& p, int device, const Comm& comm, int max_ctx) : p_(p), dev_(device), max_ctx_(max_ctx), comm_(comm) {
     CUDA_CHECK(cudaSetDevice(dev_));
     gctx_ = green_ctx_for(dev_, &gsms_);  // (TP ranks sharing this card: its SM share; else null)
@@ -1183,6 +1215,12 @@ Worker::Worker(const Plan& p, int device, const Comm& comm, int max_ctx) : p_(p)
         t.on = 1;
         CUDA_CHECK(cudaMemcpyToSymbol(g_yarn, &t, sizeof t));
         if (p_.rank == 0) fprintf(stderr, "[flash] RoPE: context %d > 262144: frequencies and sin / cos in double (FLASH_ROPE_ACC=0: off)\n", max_ctx_);
+    } else if (g_small_card()) {  // [small-fix] (review L8) the plain path: the table of an earlier worker of this process (a
+        // small-VRAM retry from a larger context) must not stay on. Small mode only (one card, one worker): elsewhere a D3 C
+        // worker with a shorter context shares the TP rank's card and must keep its table
+        YarnTab t{};
+        t.on = 0;
+        CUDA_CHECK(cudaMemcpyToSymbol(g_yarn, &t, sizeof t));
     }
     CHECK(max_ctx_ <= MODEL_CTX || kv_ram_mode(), "flash: a context of %d (> %d) needs FLASH_KV=ram", max_ctx_, MODEL_CTX);
     if (const int em = env_int("FLASH_KV4_EMU", 0)) {  // quality gate only ([qfn-kv4-gate]; builds with -DQE_KV4_EMU=1)
@@ -1211,9 +1249,8 @@ Worker::Worker(const Plan& p, int device, const Comm& comm, int max_ctx) : p_(p)
     {  // per-card registrations (collective watchdog identity, the GEMM out-of-memory hook in load_deferred_groups) belong
        // to the first worker on the card: a pipeline stage next to a TP rank (FLASH_PAR=pp_prefill) leaves them to it;
        // stages register with their stage index as the rank (distinct cards in FLASH_PAR=pp)
-        static std::mutex mu;
-        static std::vector<int> devs;
-        std::lock_guard<std::mutex> lk(mu);
+        std::lock_guard<std::mutex> lk(card_workers_mu());
+        std::vector<int>& devs = card_workers();
         dev_first_ = std::find(devs.begin(), devs.end(), dev_) == devs.end();
         devs.push_back(dev_);
     }
@@ -1776,7 +1813,7 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
                     }
                     if (r == cudaErrorMemoryAllocation && g_load_oom_throw) {
                         (void)cudaGetLastError();
-                        throw std::bad_alloc();
+                        throw QeDevOom();
                     }
                     CUDA_CHECK(r);
                 }
@@ -1837,7 +1874,10 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
     // [q35-dfl-path] lookup: FLASH_DFLASH_MODEL, else <model dir>/dflash2/model.safetensors (Docker mounts only the model
     // dir), else the sibling <models>/Qwen4-35B-A3B-DFlash2/model.safetensors, else none (MTP drafts)
 #ifdef QE_Q35
-    const int dfl_def = 1;  // user decision 2026-12-05: DFlash2 is the Qwen4 drafter (MTP: FLASH_DFLASH=0 / fallback)
+    // ([small-vram] one small card: off, FLASH_DFLASH=1 keeps it. Its 6-row verify blocks touch more experts than MTP's
+    // 3 rows and every miss crosses PCIe: MTP only, c=1 code / narrative A-KF 12 GB 157.3 / 121.9 -> 153.2 / 136.0 tok/s,
+    // 8 GB 92.5 / 70.3 -> 93.2 / 78.5, B 8 GB 95.4 / 81.0 -> 102.3 / 83.8)
+    const int dfl_def = g_small_card() ? 0 : 1;  // user decision 2026-12-05: DFlash2 is the Qwen4 drafter (MTP: FLASH_DFLASH=0 / fallback)
 #else
     const int dfl_def = 0;
 #endif
@@ -2000,7 +2040,8 @@ void Worker::view_groups(Layer& L, int li, const SafeTensors& st, const std::str
                     _exit(3);
                 }
                 h = pin_host(nullptr, b, 4, false, {gpu_numa_node(rd)});
-#ifdef _WIN32  // [win] WDDM: a device-to-host copy of another card's memory must run on that card (invalid argument)
+                // [win] [d3-nop2p-fix] a device-to-host copy of another card's memory runs on that card: without peer
+                // access the copy from the C worker's card fails with invalid argument (WDDM, and Linux without P2P)
                 {
                     int cur = 0;
                     CUDA_CHECK(cudaGetDevice(&cur));
@@ -2008,9 +2049,6 @@ void Worker::view_groups(Layer& L, int li, const SafeTensors& st, const std::str
                     CUDA_CHECK(cudaMemcpy(h, T.groups, b, cudaMemcpyDeviceToHost));
                     CUDA_CHECK(cudaSetDevice(cur));
                 }
-#else
-                CUDA_CHECK(cudaMemcpy(h, T.groups, b, cudaMemcpyDeviceToHost));
-#endif
                 host_bytes_ += b;
             }
             hbase = h;
@@ -2218,7 +2256,10 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
                 hot.push_back(e == NE ? 1e30 : li < LAYERS && (int)ec_prior_.size() == LAYERS * NE ? ec_prior_[(size_t)li * NE + e] : 1.0);
             }
         L.groups = nl ? vmm_groups((size_t)nl * GRP_BYTES, hot) : nullptr;
-        if (!L.groups) L.groups = (char*)dalloc((size_t)nl * GRP_BYTES);
+        // [small-vram] nl = 0 (one small card, INT8 shared-expert records: no routed group of this layer resident) is no
+        // allocation: cudaMalloc(0) gives a null pointer, which dalloc took for out of memory (A-KF on an 8 GB card: exit 3
+        // at load with 2 GB free). No kernel reads L.groups without a resident group (gm < ndev = 0)
+        if (!L.groups && nl) L.groups = (char*)dalloc((size_t)nl * GRP_BYTES);
     }
     L.ndev = nl;
     if (nh) {
@@ -2789,8 +2830,9 @@ void Worker::alloc_state() {
         // batches. Their rows up to 4096 (pfbn_mid_) are own memory that is expert-cache slots between big batches
         // (bt_regs_, taken by a big batch and refilled with the same groups after it); the rows past it share the
         // physical memory of the KV arrays' tails (FLASH_PFB_ALIAS, KV in VRAM; see flash.h al_*), so neither costs
-        // static expert residency. Default 8192 on 2 cards with the alias (2-GPU prefill is bound by the ring copies of
-        // host-backed groups: fewer, bigger batches; 10K -21 %, 90K -7 %), 4096 otherwise (3 cards: the 512 MB ring
+        // static expert residency. Default on 2 cards with the alias 8192 (Qwen4) / 10240 (Flash-Next, [ws3-pfb10k] below)
+        // (2-GPU prefill is bound by the ring copies of host-backed groups: fewer, bigger batches; 10K -21 %, 90K -7 %
+        // for 8192), 4096 otherwise (3 cards: the 512 MB ring
         // holds a layer's cold groups, no gain from 8192). FLASH_PFB_ALIAS=0: the old own-memory tails (8192 on 2 cards
         // then cost ~880 static groups per card, agent c=8 -1.2 %)
         const int v = env_int("FLASH_PFB", 2048);
@@ -2819,7 +2861,17 @@ void Worker::alloc_state() {
         // [q4cp-tp] a context-parallel worker on the band (full layers): 8192-row batches (the peer half is staged once
         // per batch: 10K as 2 x 5184 rows 0.515 vs 4 x 2624 0.680 s, dev)
         const bool cpw = !arena_.empty() && p_.first() && p_.last() && p_.ngpu == 1;
-        int vb = env_int("FLASH_PFB_BIG", slow_link ? 16384 : cpw ? 8192 : !arena_.empty() ? 4096 : (p_.ngpu == 2 || p_.pp()) && al ? 8192 : 4096);
+        // [ws3-pfb10k] Flash-Next build, 2 TP cards (not pipeline stages): 10240 (10K prefill +22 % without P2P, +11 % with
+        // P2P, 90K flat; 4 fewer device expert groups per card). Not bit-exact: another prefill split (md5
+        // equal on the gate prompts, differs on a 10,296-token flash_run prompt; 2-card KL in the release tests).
+        // Qwen4 (QE_Q35) keeps 8192
+#ifdef QE_Q35
+        constexpr int big2 = 8192;
+#else
+        constexpr int big2 = 10240;
+#endif
+        int vb = env_int("FLASH_PFB_BIG", slow_link ? 16384 : cpw ? 8192 : !arena_.empty() ? 4096 :
+                                          p_.ngpu == 2 && !p_.pp() && al ? big2 : (p_.ngpu == 2 || p_.pp()) && al ? 8192 : 4096);
         // [q4cp-tp-bug1] a context-parallel worker (views, full layers) whose TP rank could not lend it a band runs the
         // big batches on its own KV tails: with 8192-row batches that faulted (illegal address in its second batch, the
         // peer pushing into it). Clamped to the base batch, with a log line
@@ -3188,7 +3240,9 @@ void Worker::alloc_state() {
     CUDA_CHECK(cudaFuncSetAttribute(k_qsa_dec<false, 0, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)QD_SMEM));
     CUDA_CHECK(cudaFuncSetAttribute(k_qsa_dec<true, 0, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)QD_SMEM1));
     CUDA_CHECK(cudaFuncSetAttribute(k_qsa_dec<true, 0, true>, cudaFuncAttributePreferredSharedMemoryCarveout, (int)cudaSharedmemCarveoutMaxShared));
-    CUDA_CHECK(cudaFuncSetAttribute(k_idx_score_t, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)IS_SMEM));
+    CUDA_CHECK(cudaFuncSetAttribute(k_idx_score_t<>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)IS_SMEM));
+    CUDA_CHECK(cudaFuncSetAttribute(k_idx_score_t<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)IS_SMEM));  // [e-idxtile]
+    CUDA_CHECK(cudaFuncSetAttribute(k_idx_score_t<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)IS_SMEM));
     CUDA_CHECK(cudaFuncSetAttribute(k_idx_score_mma, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)IT_SMEM));
     if (attn_split_ > 1) attn_spl_ = (float*)dalloc((size_t)(attn_split_ - 1) * XROWS * NQ * (HD + 2) * 4);
     mtok_ = (int*)dalloc(pfbn_ * 4);
@@ -3521,6 +3575,7 @@ void Worker::alloc_state() {
                 isel_cap_ = nb * nsm;
             }
             isdone_ = (unsigned*)dalloc((size_t)MAXM * 4);
+            if (p_.ngpu > 1) ithr_ = (unsigned*)dalloc((size_t)MAXM * 4);  // [e-idxsel-tp]
             CUDA_CHECK(cudaMemset(iscnt_, 0, (size_t)MAXM * idx_seg_s_ * 4));
             CUDA_CHECK(cudaMemset(isdone_, 0, (size_t)MAXM * 4));
         }
@@ -3646,9 +3701,14 @@ char* Worker::vmm_groups(size_t bytes, const std::vector<double>& hot) {
 
 void Worker::set_serving() {
     vready_ = true;
-    if (vch_.empty() && p_.rank == 0 && !views())
+    bool anyres = false;  // ([small-vram] review L8: no resident routed group at all, e.g. an 8 GB card: nothing to move)
+    for (const Layer& L : L_) anyres |= L.ndev > 0;
+    if (vch_.empty() && p_.rank == 0 && !views() && anyres)
         fprintf(stderr, "[flash] VRAM pressure: resident expert groups are not movable on this start (FLASH_VRAM_ADAPT=0, no VMM, or "
                 "no deferred group load): VRAM taken by other processes is met by dropping graphs only\n");
+    else if (vch_.empty() && p_.rank == 0 && !views())
+        fprintf(stderr, "[flash] VRAM pressure: no routed expert group is resident on this card (all in host memory): VRAM taken by "
+                "other processes is met by dropping graphs and the expert cache\n");
 }
 
 void Worker::vram_quiesce() {
@@ -4278,14 +4338,13 @@ void Worker::load_deferred_groups() {
     // every worker of the card in one list (mode A: a TP rank and a pipeline stage share a card): a growth that runs out
     // of memory drops the cached graphs of all of them that are not capturing (the memory may be any worker's)
     {
-        static std::mutex mu;
-        static std::map<int, std::vector<Worker*>> card;
-        std::lock_guard<std::mutex> lk(mu);
+        std::lock_guard<std::mutex> lk(gemm_hook_mu());
+        std::map<int, std::vector<Worker*>>& card = gemm_hook_card();
         card[dev_].push_back(this);
         // (flash_run drives a card's workers one phase at a time: mode A's stage workers prefill, then the TP ranks
         // decode, so a hook never drops graphs another thread is launching; the server refuses PP modes)
         gemm_set_oom_hook([](void* c) -> int {
-            std::lock_guard<std::mutex> lk(mu);
+            std::lock_guard<std::mutex> lk(gemm_hook_mu());
             int n = 0;
             bool any = false;
             for (Worker* k : *static_cast<std::vector<Worker*>*>(c)) {
@@ -4694,10 +4753,108 @@ int Worker::pfs_min_rows() const {
     return kPfStageMin;
 }
 
+#ifdef _WIN32
+// [win] staging copies by SM loads from the mapped host groups (FLASH_PFS_SMCOPY): under WDDM every copy of a card, both
+// directions and every stream, goes through one queue, so a layer pair's staging burst (~2-3 ms) held up the prefill
+// exchange copies queued after it (nsys, 3 cards 10K). Same bytes into the same ring slots: bit-identical. 10K prefill
+// 2 cards 3,512 -> 3,897 tok/s, 3 cards 5,472 -> 5,658 (8 blocks; 48: no gain, 128: slower, it takes SMs from the pass)
+struct PfsSmCp {
+    int n;
+    char* d[32];
+    const char* s[32];
+    unsigned long long b[32];
+};
+__global__ void k_pfs_smcopy(const __grid_constant__ PfsSmCp a) {
+    for (int r = 0; r < a.n; r++) {
+        int4* __restrict__ d = (int4*)a.d[r];
+        const int4* __restrict__ s = (const int4*)a.s[r];
+        const size_t n = a.b[r] / 16, stride = (size_t)gridDim.x * blockDim.x * 4;
+        size_t i = (size_t)blockIdx.x * blockDim.x * 4 + threadIdx.x;
+        for (; i + 3 * blockDim.x < n; i += stride) {
+            const int4 v0 = __ldcs(s + i), v1 = __ldcs(s + i + blockDim.x), v2 = __ldcs(s + i + 2 * blockDim.x), v3 = __ldcs(s + i + 3 * blockDim.x);
+            d[i] = v0; d[i + blockDim.x] = v1; d[i + 2 * blockDim.x] = v2; d[i + 3 * blockDim.x] = v3;
+        }
+        for (; i < n; i += blockDim.x) d[i] = __ldcs(s + i);
+    }
+}
+// [win] the prefill exchanges without the copy engine (FLASH_XZC): up to 16 runs (device <-> host-mapped) by SM loads
+// and stores; loads bypass the caches (host rows a peer rewrote), a system fence after the stores (the flag kernel
+// after this raises the peers' flags)
+struct ZcCp {
+    int n;
+    char* d[16];
+    const char* s[16];
+    unsigned b[16];
+};
+__global__ void k_zc_copy(const __grid_constant__ ZcCp a) {
+    const size_t t0 = (size_t)blockIdx.x * blockDim.x + threadIdx.x, nt = (size_t)gridDim.x * blockDim.x;
+    for (int r = 0; r < a.n; r++) {
+        if ((((uintptr_t)a.d[r] | (uintptr_t)a.s[r] | a.b[r]) & 15) == 0) {
+            int4* __restrict__ d = (int4*)a.d[r];
+            const int4* __restrict__ s = (const int4*)a.s[r];
+            const size_t n = a.b[r] / 16;
+            size_t i = t0;
+            for (; i + 3 * nt < n; i += 4 * nt) {
+                const int4 v0 = __ldcv(s + i), v1 = __ldcv(s + i + nt), v2 = __ldcv(s + i + 2 * nt), v3 = __ldcv(s + i + 3 * nt);
+                d[i] = v0; d[i + nt] = v1; d[i + 2 * nt] = v2; d[i + 3 * nt] = v3;
+            }
+            for (; i < n; i += nt) d[i] = __ldcv(s + i);
+        } else {  // (4-byte rows: the QSA exchanges' rows are QPC * 1032 bytes)
+            unsigned* __restrict__ d = (unsigned*)a.d[r];
+            const unsigned* __restrict__ s = (const unsigned*)a.s[r];
+            for (size_t i = t0; i < a.b[r] / 4; i += nt) d[i] = __ldcv(s + i);
+        }
+    }
+    __threadfence_system();
+}
+static int xzc_bits() {  // FLASH_XZC: 1 HC all-reduce (comm), 2 row all-gather, 4 / 8 / 16 QSA q / partials / indexer keys; 0 = copies
+    static const int b = env_int("FLASH_XZC", 3);
+    return b;
+}
+static int xzc_blocks() {  // blocks of 256 threads of k_zc_copy (FLASH_XZC_CB, default 8: 16 and 32 slower)
+    static const int b = std::max(1, env_int("FLASH_XZC_CB", 8));
+    return b;
+}
+// runs of one k_zc_copy launch (a full batch launches and starts the next)
+struct ZcBatch {
+    ZcCp a{};
+    cudaStream_t s;
+    explicit ZcBatch(cudaStream_t st) : s(st) {}
+    void add(void* d, const void* src, size_t bytes) {
+        if (!bytes) return;
+        a.d[a.n] = (char*)d; a.s[a.n] = (const char*)src; a.b[a.n] = (unsigned)bytes;
+        if (++a.n == 16) go();
+    }
+    void go() {
+        if (!a.n) return;
+        k_zc_copy<<<xzc_blocks(), 256, 0, s>>>(a);
+        CUDA_CHECK(cudaGetLastError());
+        a.n = 0;
+    }
+};
+static int pfs_smcopy_blocks() {  // blocks of 256 threads (default 8, without peer access); 0 = the copy engine
+    static const int b = env_int("FLASH_PFS_SMCOPY", 8);
+    return b;
+}
+#endif
+
 // copy engine: layer li's host-backed groups (up to pfs_cap_) into ring half li & 1 (on dst_)
 void Worker::pfs_copy(int li) {
     const Layer& L = L_[li];
     const int n = std::min(L.ncold, pfs_capn());
+#ifdef _WIN32
+    PfsSmCp sm{};
+    const int smb = !comm_.p2p && !link_host_emul() && L.hgroups ? pfs_smcopy_blocks() : 0;
+    auto cp = [&](char* d, size_t off, size_t bytes) {  // one run: SM copy (batched per launch) or the copy engine
+        if (smb <= 0) { CUDA_CHECK(cudaMemcpyAsync(d, L.hgroups_h + off, bytes, cudaMemcpyHostToDevice, dst_)); return; }
+        sm.d[sm.n] = d; sm.s[sm.n] = L.hgroups + off; sm.b[sm.n] = bytes;
+        if (++sm.n == 32) { k_pfs_smcopy<<<smb, 256, 0, dst_>>>(sm); CUDA_CHECK(cudaGetLastError()); sm.n = 0; }
+    };
+    auto cp_flush = [&]() { if (sm.n) { k_pfs_smcopy<<<smb, 256, 0, dst_>>>(sm); CUDA_CHECK(cudaGetLastError()); sm.n = 0; } };
+#else
+    auto cp = [&](char* d, size_t off, size_t bytes) { CUDA_CHECK(cudaMemcpyAsync(d, L.hgroups_h + off, bytes, cudaMemcpyHostToDevice, dst_)); };
+    auto cp_flush = [&]() {};
+#endif
     if (pfs_skip_ && L.csrc_h.empty()) {  // only the groups not read from their cache slot (pfs_plan's runs)
         const auto& pl = pfs_plan_[li];
         auto addr = [&](int pos) -> char* {  // ring address of position pos (contiguous within a run)
@@ -4706,12 +4863,12 @@ void Worker::pfs_copy(int li) {
             return nullptr;
         };
         for (const PfsCp& c : pl) {
-            CUDA_CHECK(cudaMemcpyAsync(addr(c.a), L.hgroups_h + (size_t)c.a * GRP_BYTES, (size_t)c.n * GRP_BYTES,
-                                       cudaMemcpyHostToDevice, dst_));
+            cp(addr(c.a), (size_t)c.a * GRP_BYTES, (size_t)c.n * GRP_BYTES);
             if (link_host_emul()) pp_link_emul((size_t)c.n * GRP_BYTES, dst_);
             pfs_cp_bytes_ += (long long)c.n * GRP_BYTES;
             pfs_cp_n_++;
         }
+        cp_flush();
         for (int j = 0; j < n; j++) pfs_cp_skip_ += pfs_res_[L.coff + j] ? GRP_BYTES : 0;
         CUDA_CHECK(cudaEventRecord(pfs_cp_[li & 1], dst_));
         return;
@@ -4722,10 +4879,11 @@ void Worker::pfs_copy(int li) {
         if (L.csrc_h.empty()) {
             pfs_cp_bytes_ += (long long)k * GRP_BYTES;
             pfs_cp_n_++;
-            CUDA_CHECK(cudaMemcpyAsync(r.addr, L.hgroups_h + (size_t)r.p0 * GRP_BYTES, (size_t)k * GRP_BYTES, cudaMemcpyHostToDevice, dst_));
+            cp(r.addr, (size_t)r.p0 * GRP_BYTES, (size_t)k * GRP_BYTES);
             if (link_host_emul()) pp_link_emul((size_t)k * GRP_BYTES, dst_);
             continue;
         }
+        cp_flush();
         // shared expert views: one copy per run of contiguous sources (host copies of a TP rank, a peer's resident groups)
         for (int a = 0; a < k;) {
             int e = a + 1;
@@ -4735,6 +4893,7 @@ void Worker::pfs_copy(int li) {
             a = e;
         }
     }
+    cp_flush();
     CUDA_CHECK(cudaEventRecord(pfs_cp_[li & 1], dst_));
 }
 
@@ -4763,10 +4922,34 @@ void Worker::ec_init() {
     ec_host_.resize(n);
     ec_src_.resize(n);
     std::vector<double> prior(n, 0.0);
-    const double decay = env_double("FLASH_EC_DECAY", 0.999);  // per launch
+    // [win] expert-cache admissions (Linux candidate): with many host-backed groups (2 cards: 16.7 GB per card, batched
+    // steps of 16-32 rows miss ~1,100 groups per card and step) the slow decay (0.999 per launch) kept old residents
+    // "hotter" than new misses, so admissions stopped at the hysteresis long before the copy cap. 0.99 per launch makes
+    // the cache follow the recent routing; batched steps admit up to 128 groups per launch (ec_admit_late), single-
+    // sequence launches keep 16 (128 there: 2 cards narrative 210 -> 196 tok/s, the copies compete with the step's own
+    // host reads). 2 cards: decode hit rate 60 -> 70 %, c=4 252 -> 266-286 tok/s, c=8 344 -> 344-365, c=1 code
+    // 225 -> 251, narrative within noise; 3 cards unchanged. Only where groups are read from changes: bit-identical.
+    // FLASH_EC_DECAY / FLASH_EC_COPIES (both) / FLASH_EC_COPIES_B (batched) override.
+#ifdef _WIN32
+    constexpr double kEcDecay0 = 0.99;
+    constexpr int kEcCopiesB0 = 128;
+#else
+    constexpr double kEcDecay0 = 0.999;
+    const int kEcCopiesB0 = ec_maxcopy_;
+#endif
+    // [small-vram] one small card (8 / 12 / 16 GB, g_small_card): the cache holds 0-45 % of the experts and every step is
+    // miss-bound, so it follows the recent routing (0.99 per launch) and admits up to 64 groups per single-sequence launch
+    // (128 batched): A-KF c=1 code / narrative 12 GB 135.2 / 102.5 -> 157.1 / 121.7 tok/s, 8 GB 75.7 / 52.0 -> 92.5 / 70.2,
+    // 16 GB 252.4 / 206.2 -> 286.8 / 230.0; md5 unchanged. 24 GB cards and several cards: as before
+    const bool small = g_small_card();
+    const double kEcDecay = small ? 0.99 : kEcDecay0;
+    const int kEcCopiesB = small ? 128 : kEcCopiesB0;
+    if (small && !env_set("FLASH_EC_COPIES")) ec_maxcopy_ = 64;
+    const double decay = env_double("FLASH_EC_DECAY", kEcDecay);  // per launch
     ec_logd_ = std::log(decay);
     ec_hyst_ = env_double("FLASH_EC_HYST", ec_hyst_);
     ec_maxcopy_ = env_int("FLASH_EC_COPIES", ec_maxcopy_);
+    ec_maxcopy_b_ = env_int("FLASH_EC_COPIES_B", env_set("FLASH_EC_COPIES") ? ec_maxcopy_ : kEcCopiesB);
     for (int li = 0; li < LAYERS; li++) {
         const Layer& L = L_[li];
         for (int j = 0; j < L.ncold; j++) {
@@ -4900,8 +5083,9 @@ void Worker::ec_init() {
 
 // [q4-i59] issue #59: a D3 C worker whose load ran out of memory used to keep its partial allocations (2 x 16 GB cards:
 // the TP ranks then served with that VRAM idle). Everything it made on the device goes back here
-size_t Worker::release_failed_load() {
+size_t Worker::release_failed_load(bool tp_rank) {
     CUDA_CHECK(cudaSetDevice(dev_));
+    if (tp_rank && dfl_) dfl_drop(true);  // [small-fix] (review L3) the drafter (FLASH_DFLASH=1): its stores, codebook reference
     (void)cudaDeviceSynchronize();  // (load time: no work in flight on this card that is not this worker's or finished)
     (void)cudaGetLastError();
     const size_t had = wbytes_;
@@ -4942,10 +5126,69 @@ size_t Worker::release_failed_load() {
     st_part_ = cpst_part_ = nullptr;
     part_ev_ = nullptr;
     gpart_ = nullptr;
-    for (void* q : {(void*)comm_.ll, (void*)comm_.data, (void*)comm_.flags}) if (q) cudaFreeHost(q);  // (its own 1-card comm: host buffers only)
+    if (!tp_rank)  // ([small-fix] a TP rank's comm is the engine's, kept for the next worker)
+        for (void* q : {(void*)comm_.ll, (void*)comm_.data, (void*)comm_.flags}) if (q) cudaFreeHost(q);  // (its own 1-card comm: host buffers only)
     comm_.ll = nullptr;
     comm_.data = nullptr;
     comm_.flags = nullptr;
+    if (tp_rank) {  // [small-fix] its pinned host memory: the next worker pins its own (no double host RAM)
+        size_t hb = 0;
+        if (kvh_lazy_) {  // (review L2) lazy KV in RAM: every slab registered so far (whole slabs from row 0), then the mappings
+            for (const HArr& a : kvh_arr_) {
+                for (int a0 = 0; a0 < rows_; a0 += std::max(1, kvh_slab_))
+                    if (cudaHostUnregister(a.p + (size_t)a0 * a.row) != cudaSuccess) { (void)cudaGetLastError(); break; }
+                munmap(a.p, (size_t)rows_ * a.row);
+            }
+            kvh_arr_.clear();
+            kvh_pinned_ = 0;
+        }
+        auto mapped_free = [](void* d) {  // (a mapped buffer known by its device address: the host pointer frees it)
+            if (!d) return;
+            cudaPointerAttributes a{};
+            if (cudaPointerGetAttributes(&a, d) == cudaSuccess && a.hostPointer && cudaFreeHost(a.hostPointer) == cudaSuccess) return;
+            (void)cudaGetLastError();
+        };
+        auto layer_host = [&](Layer& L) {
+            if (L.hgroups_h) {  // host-backed expert groups (pin_host)
+                size_t n = 0;
+                if (unpin_host(L.hgroups_h, nullptr, &n)) hb += n;
+                L.hgroups_h = nullptr;
+                L.hgroups = nullptr;
+            }
+            // KV in host RAM (cudaHostAlloc at a mapped device address; lazy pinning: reserved address space, kept)
+            if (!kvh_lazy_)
+                for (void* d : {(void*)L.kvp.m.hk, (void*)L.kvp.m.hv, (void*)L.kvp.m.hks, (void*)L.kvp.m.hvs}) mapped_free(d);
+            L.kvp.m.hk = L.kvp.m.hv = nullptr;
+            L.kvp.m.hks = L.kvp.m.hvs = nullptr;
+        };
+        for (Layer& L : L_) layer_host(L);
+        layer_host(mtp_);
+        hb += kvs_host_;
+        kvs_host_ = 0;
+        // the staging rows and step buffers in pinned host memory (cudaHostAlloc)
+        for (void** q : {(void**)&ackh_, (void**)&cposh_, (void**)&rbch_h_, (void**)&segslot_h_, (void**)&rsl_h_, (void**)&hsl_h_,
+                         (void**)&pfmo_h_, (void**)&tok_h_, (void**)&pos_h_, (void**)&out_h_, (void**)&ple_h_, (void**)&pfh_tok_,
+                         (void**)&pfh_mt_, (void**)&pfh_pos_, (void**)&pfh_out_, (void**)&pfh_ple_, (void**)&em_h_, (void**)&drh_,
+                         (void**)&lpc_h_, (void**)&lps_h_, (void**)&lpx_h_, (void**)&kvrb_h_, (void**)&bseg_h_, (void**)&bem_h_,
+                         (void**)&nf_h_, (void**)&nfr_h_, (void**)&pfs_tabv_h_, (void**)&ec_tab_h_, (void**)&ec_touch_h_})  // (review L4)
+            if (*q) { cudaFreeHost(*q); *q = nullptr; }
+        mapped_free(hagf_);  // (review L4: mapped, known by the device address)
+        mapped_free(hxf_);
+        hagf_ = hxf_ = nullptr;
+        {  // (review L9) out of the card's GEMM-hook list (the object itself stays: no destructor runs on a half-loaded worker;
+           // what it keeps is its host-side bookkeeping, a few MB per retry, at most 8)
+            std::lock_guard<std::mutex> lk(gemm_hook_mu());
+            auto& v = gemm_hook_card()[dev_];
+            v.erase(std::remove(v.begin(), v.end(), this), v.end());
+        }
+        host_bytes_ = 0;
+        if (dev_first_) {  // (the next worker on this card is its first again: watchdog identity, GEMM hook)
+            std::lock_guard<std::mutex> lk(card_workers_mu());
+            std::vector<int>& v = card_workers();
+            if (auto it = std::find(v.begin(), v.end(), dev_); it != v.end()) v.erase(it);
+        }
+        if (hb && p_.rank == 0) fprintf(stderr, "[flash] GPU%d: %.2f GB of pinned host memory of the failed load given back\n", dev_, hb / 1e9);
+    }
     g_s1.release();  // (this thread's load scratch: the load threw before its own release)
     g_s2.release();
     g_s3.release();
@@ -5322,9 +5565,10 @@ void Worker::ec_tick(int ctx_end, int kind, bool adm) {
     if (ht) ht_en_++;
 }
 
-void Worker::ec_admissions(std::vector<std::pair<int, int>>& copies, size_t nrest) {
+void Worker::ec_admissions(std::vector<std::pair<int, int>>& copies, size_t nrest, int cap) {
+    const int maxcopy = cap >= 0 ? cap : ec_maxcopy_;
     // admissions: candidates by decayed count (desc), into free live slots, then over the coldest residents
-    if (!ec_cand_.empty() && ec_maxcopy_ > 0) {
+    if (!ec_cand_.empty() && maxcopy > 0) {
         std::sort(ec_cand_.begin(), ec_cand_.end(), [&](int a, int b) { return ec_ls_[a] > ec_ls_[b]; });
         std::vector<int>& fr = ec_fr_;
         std::vector<int>& vic = ec_vic_;
@@ -5337,7 +5581,7 @@ void Worker::ec_admissions(std::vector<std::pair<int, int>>& copies, size_t nres
         // then ascending), instead of every slot in two lists + a partial sort (35 us of the c=1 host turnaround).
         // FLASH_EC_SCAN_FULL=1: the old full lists
         static const bool full = env_int("FLASH_EC_SCAN_FULL", 0);
-        const size_t need = std::min<size_t>(ec_cand_.size(), (size_t)ec_maxcopy_);
+        const size_t need = std::min<size_t>(ec_cand_.size(), (size_t)maxcopy);
         bool vsorted = false;
         if (full || lowfirst) {
             for (int s2 = 0; s2 < (int)ec_slots_.size(); s2++) {
@@ -5374,14 +5618,14 @@ void Worker::ec_admissions(std::vector<std::pair<int, int>>& copies, size_t nres
         }
         size_t fi = 0, vi = 0;
         for (int ci : ec_cand_) {
-            if ((int)(copies.size() - nrest) >= ec_maxcopy_) break;
+            if ((int)(copies.size() - nrest) >= maxcopy) break;
             if (ec_slot_of_[ci] >= 0 || ec_pend_[ci]) continue;  // (review M2: revived this tick, or a copy in flight)
             int s2 = -1;
             if (fi < fr.size()) {
                 s2 = fr[fi++];
             } else {
                 if (!vsorted) {
-                    const size_t k = std::min<size_t>(vic.size(), ec_maxcopy_);
+                    const size_t k = std::min<size_t>(vic.size(), maxcopy);
                     std::partial_sort(vic.begin(), vic.begin() + k, vic.end(),
                                       [&](int a, int b) { return ec_ls_[ec_slots_[a].ci] < ec_ls_[ec_slots_[b].ci]; });
                     vsorted = true;
@@ -5429,7 +5673,7 @@ void Worker::ec_issue(const std::vector<int>& killed, const std::vector<std::pai
 void Worker::ec_admit_late() {
     if (!ec_n_ || ec_frozen_ || !ec_on_) return;  // (as ec_tick: no admissions then)
     std::vector<std::pair<int, int>> copies;
-    ec_admissions(copies, 0);
+    ec_admissions(copies, 0, ec_maxcopy_b_);  // (batched steps: their own copy cap)
     ec_issue({}, copies);
 }
 
@@ -6476,6 +6720,22 @@ void Worker::qsa_kv(Layer& L, int m) {
     KCHK("k_idx_prep (kv only)");
 }
 
+// [e-idxtile] decode / verify rows (2..8 of one sequence): the indexer scores by the rows x blocks tile kernel
+// (k_idx_score_t: the index keys read once per step (tiles of 4 / 8 rows) instead of once per row; the same fp32 arithmetic per score, so
+// the same scores and blocks). At 504K on 2 cards k_idx_score read the keys once per row: 1.35 of a 9.9 ms step.
+// FLASH_IDX_TILE_DEC: default 1 (=0 off; Linux Qwen4 TP2 decode 500K +11 %, 1M +18 %, 32K flat, bit-exact)
+static bool idx_tile_dec() {
+    static const bool on = env_int("FLASH_IDX_TILE_DEC", 1) != 0;
+    return on;
+}
+// [e-idxsel-tp] decode rows on 2+ TP ranks: the block selection's compaction over segments (k_idx_thr + k_idx_select_seg)
+// instead of one k_idx_select block per row; the same threshold and list. FLASH_IDX_SELSEG_TP: default 1 (=0 off; needs
+// the decode indexer segments, FLASH_IDX_SEG: on in the Qwen4 build, off in the Flash-Next build, so a no-op there)
+static bool idx_selseg_tp() {
+    static const bool on = env_int("FLASH_IDX_SELSEG_TP", 1) != 0;
+    return on;
+}
+
 void Worker::qsa(Layer& L, int li, int pos, int m) {
     (void)li; (void)pos;
     float* const proj0 = proj_;
@@ -6538,7 +6798,12 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
         k_idx_prep<<<1, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, curpos_, gates_, L.ik_tail, L.ikb, p_, m, rbcur_);
     KCHK("k_idx_prep");
     if (m > MAXM) k_possub<<<1, 32, 0, st_>>>(possub_, curpos_, (m + MAXM - 1) / MAXM);
-    static const bool p2p = env_int("FLASH_XP2P", 1);
+    // [xp2p-ignore] FLASH_XP2P=0 (an old internal A/B switch, never supported) took an unmaintained exchange path that
+    // writes to a wrong address (illegal address in the first prefill, #74): ignored, the exchange path follows the cards
+    static const bool p2p = [] {
+        if (env_str("FLASH_XP2P")) fprintf(stderr, "[flash] warning: FLASH_XP2P is an internal test switch, not supported: ignored\n");
+        return true;
+    }();
     const int lbmax = lbc_;
     // attention over the chunk at once; with block selection in sub-chunks of MAXM rows (its buffers are MAXM rows)
     static const bool selsub = env_int("FLASH_SEL_SUB", 0);  // old: selection per 32 rows
@@ -6651,6 +6916,8 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
                     k_idx_score_mma<<<dim3((lbmax + IT_BLK - 1) / IT_BLK, (mr + IT_ROWS - 1) / IT_ROWS), 256, IT_SMEM, st_>>>(L.ikb, iq, pp, p_, lbmax, mr, iscore_, rbcur_);
                 else if (ist && mr > 8)  // rows x blocks tiles: keys read once per 16 rows
                     k_idx_score_t<<<dim3((lbmax + IS_BLK - 1) / IS_BLK, (mr + IS_ROWS - 1) / IS_ROWS), 256, IS_SMEM, st_>>>(L.ikb, iq, pp, p_, lbmax, mr, iscore_, rbcur_);
+                else if (ist && mr >= 2 && idx_tile_dec())  // [e-idxtile] decode rows: tiles of 4 / 8 rows, keys read once
+                    (mr <= 4 ? k_idx_score_t<4> : k_idx_score_t<8>)<<<dim3((lbmax + IS_BLK - 1) / IS_BLK, 1), 256, IS_SMEM, st_>>>(L.ikb, iq, pp, p_, lbmax, mr, iscore_, rbcur_);
                 else
                 k_idx_score<<<dim3((lbmax + 255) / 256, mr), 256, 0, st_>>>(L.ikb, iq, pp, p_, lbmax, iscore_, nullptr, rbcur_);
                 KCHK("k_idx_score");
@@ -6708,9 +6975,15 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
                 // (KV streaming: the rows' keys made resident by the same blocks, kv_need below skipped)
                 if (!istg) xpull(xi, 2, mr, 0, IDX_TOPB);  // (no peer access: the flags into device memory)
                 static const bool isel_seg = env_int("FLASH_IDX_SELSEG", 1);  // [q35-idxsel] 0: k_idx_select
-                if (isel_seg && iseg > 0 && iseg <= idx_seg_s_ && p_.ngpu == 1 && !kvs_ && iscnt_ && iseg * mr <= isel_cap_)
+                const bool selseg_ok = isel_seg && iseg > 0 && iseg <= idx_seg_s_ && !kvs_ && iscnt_ && iseg * mr <= isel_cap_;
+                if (selseg_ok && p_.ngpu == 1)
                     k_idx_select_seg<<<dim3(iseg, mr), 512, 0, st_>>>(iscore_, iloc_, pp, p_, lbmax, iseg, xi, isel_, insel_, iscnt_, isdone_);
-                else
+                else if (selseg_ok && ithr_ && !istg && idx_selseg_tp()) {  // [e-idxsel-tp] TP ranks: threshold, then segments
+                    k_idx_thr<<<mr, 1024, 0, st_>>>(iloc_, pp, p_, xi, ithr_);
+                    KCHK("k_idx_thr");
+                    k_idx_select_seg<<<dim3(iseg, mr), 512, 0, st_>>>(iscore_, iloc_, pp, p_, lbmax, iseg, xi, isel_, insel_, iscnt_, isdone_,
+                                                                      nullptr, ithr_);
+                } else
                 k_idx_select<<<mr, 1024, 0, st_>>>(iscore_, iloc_, pp, p_, lbmax, xi, isel_, insel_, nullptr, idx_gk_ && !(iseg > 0 && iseg <= idx_seg_s_),
                                                    kvs_ ? L.kvp : KvPool(), rbcur_, mr <= MAXM ? psel_ : nullptr);
                 KCHK("k_idx_select");
@@ -7041,7 +7314,7 @@ void Worker::xpull(Xchg& x, int kind, int mr, size_t rowb, size_t per) {
 bool Worker::qsa_defers(int m, bool sel) const {
     static const bool x16_on = env_int("FLASH_X16", 1);
     static const bool selsub = env_int("FLASH_SEL_SUB", 0);
-    static const bool p2p = env_int("FLASH_XP2P", 1);
+    const bool p2p = true;  // [xp2p-ignore] FLASH_XP2P is ignored (see qsa)
     const int sub = sel && selsub ? MAXM : XROWS;  // qsa() runs the chunk in sub-chunks of this many rows
     const bool cstg = xstage_ && xout_ && m > 8;
     return p2p && x16_on && !qsa_a_ && m > 8 && m <= sub && (!cstg || xcs_);
@@ -8088,6 +8361,20 @@ void Worker::run_cached(std::map<long long, cudaGraphExec_t>& cache, long long k
     // nodes per layer set before each replay, cudaGraphExecMemcpyNodeSetParams1D: ~110 us per node, 1,536 per pass =
     // +170 ms of launch, 4096-row pass 535-545 -> 577-583 ms)
     if (pfs_skip_) { fn(); xb_keep(false); return; }
+#if defined(_WIN32) && !defined(QE_Q35)
+    // [e-fnhang] Flash-Next on Windows without peer access (host-staged prefill exchanges): prefill batches run eagerly.
+    // The pipelined partials exchange runs on xcs_ (D2H -> k_xs_flag -> k_xs_wait -> H2D -> k_xs_local) and the
+    // consumer on st_ (k_qpf_qwait) depends on it only through a flag. Eagerly the D2H is submitted first; the first
+    // replay of a captured multi-chunk batch (the 2nd prompt of the same length with an unstaged tail pass) hung on
+    // both cards at the first partials exchange (WDDM: a copy behind one that waits on a spin never starts).
+    // Same kernels in the same order as the eager runs. FLASH_WIN_PF_EAGER=0: graphs as before. Qwen4 keeps its graphs.
+    if (static const bool we = env_int("FLASH_WIN_PF_EAGER", 1) != 0;
+        we && comm_.xfer == kXferHost && p_.ngpu > 1 && (&cache == &pbgraphs_ || &cache == &pmgraphs_ || &cache == &pgraphs_)) {
+        fn();
+        xb_keep(false);
+        return;
+    }
+#endif
     if (cph_ && cp_peer_ && g_cp_pace.load(std::memory_order_relaxed)) { fn(); xb_keep(false); return; }  // [cp-pace] (host-paced layers)
     if (part_on_) { fn(); xb_keep(false); return; }  // [q4cp-smres] (C worker in its green partition: no graphs there)
     if (lp_on()) { fn(); xb_keep(false); return; }  // logprobs: the prompt of such a slot runs eagerly (its buffer is per slot)
@@ -8329,6 +8616,32 @@ void Worker::alloc_staging() {
     hagf_ = mapped(2 * 2 * 4 * 4);
     hxf_ = mapped(3 * 4 * 4);  // (3 kinds: the indexer exchange's words are hxf_ + 8)
     if (comm_.xfer != kXferHost) return;
+#ifdef _WIN32
+    // [win] FLASH_XZC bits 2 / 4: the row all-gather's / QSA exchanges' staging rows identity-mapped (cudaHostAlloc
+    // mapped + portable: the host pointer is the device pointer on every card), moved by SM loads / stores
+    xzc_ag_ = !comm_.p2p && (xzc_bits() & 2);
+    xzc_qx_ = !comm_.p2p ? (xzc_bits() >> 2) & 7 : 0;
+    auto mapped_rows = [&](size_t b) {
+        void* q = nullptr;
+        CUDA_CHECK(cudaHostAlloc(&q, b, cudaHostAllocMapped | cudaHostAllocPortable));
+        memset(q, 0, b);
+        // (ws3_review #5) the peers dereference these rows too: identity-mapped on every card of the group
+        for (int g = 0; g < p_.ngpu; g++) {
+            CUDA_CHECK(cudaSetDevice(comm_.dev[g]));
+            void* d = nullptr;
+            CUDA_CHECK(cudaHostGetDevicePointer(&d, q, 0));
+            CHECK(d == q, "flash: FLASH_XZC: host-mapped staging rows are not identity-mapped on device %d (%p -> %p); set "
+                          "FLASH_XZC=0", comm_.dev[g], q, d);
+        }
+        CUDA_CHECK(cudaSetDevice(dev_));
+        return (char*)q;
+    };
+    if (p_.rank == 0 && (xzc_ag_ || xzc_qx_ || (!comm_.p2p && comm_.hzc)))
+        fprintf(stderr, "[flash] prefill exchanges without the copy engine (FLASH_XZC=%d): HC all-reduce %s, row all-gather %s, "
+                        "QSA exchanges (q, partials, indexer keys) %s%s%s (SM loads / stores of host-mapped rows, %d blocks)\n", xzc_bits(),
+                comm_.hzc ? "SM" : "copies", xzc_ag_ ? "SM" : "copies",
+                xzc_qx_ & 1 ? "SM" : "copies", xzc_qx_ & 2 ? " / SM" : " / copies", xzc_qx_ & 4 ? " / SM" : " / copies", xzc_blocks());
+#endif
     auto pinned = [&](size_t b) {
         constexpr size_t PG = (size_t)2 << 20;
         const size_t cap = (b + PG - 1) / PG * PG;
@@ -8339,8 +8652,15 @@ void Worker::alloc_staging() {
         CUDA_CHECK(cudaHostRegister(q, cap, cudaHostRegisterPortable));
         return (char*)q;
     };
-    hag_h_ = pinned((size_t)2 * AG_CAP * (H * 2 + H * 2 + RW * 4));  // [2 channels]
-    hx_ = (float*)pinned((size_t)3 * XSLOT * p_.ngpu * XROWS * xper(p_) * 4);
+    const size_t agb = (size_t)2 * AG_CAP * (H * 2 + H * 2 + RW * 4);  // [2 channels]
+    const size_t hxb = (size_t)3 * XSLOT * p_.ngpu * XROWS * xper(p_) * 4;
+#ifdef _WIN32
+    hag_h_ = xzc_ag_ ? mapped_rows(agb) : pinned(agb);
+    hx_ = (float*)(xzc_qx_ ? mapped_rows(hxb) : pinned(hxb));
+#else
+    hag_h_ = pinned(agb);
+    hx_ = (float*)pinned(hxb);
+#endif
 }
 
 // The send kernel's view of a staged exchange: receive buffer g -> outbox region g (the kernel adds the slot offset of
@@ -8391,6 +8711,17 @@ void Worker::xchg_send(int e, Xchg& x, int par, int mr, size_t rowb, size_t per,
     // without P2P, the 32K token flips of v6 / v7)
     const size_t hreg = ((size_t)e * XSLOT + par) * ng * XROWS * xper(p_);
     float* const hb = hx_ + hreg;
+#ifdef _WIN32
+    // [win] FLASH_XZC bit 4: the rows by SM stores / loads of the host-mapped staging rows (the copies otherwise wait in
+    // the card's one WDDM copy queue, and a copy behind this stream's spin below held every later copy of the card)
+    const bool zc = (xzc_qx_ >> e) & 1;
+    if (zc) {
+        ZcBatch zb(st);
+        for (int g = 0; g < ng; g++)
+            if (g != R) zb.add(hb + (size_t)g * XROWS * xper(p_), ob + (size_t)g * XROWS * xper(p_), bytes);
+        zb.go();
+    } else
+#endif
     for (int g = 0; g < ng; g++)
         if (g != R)
             CUDA_CHECK(cudaMemcpyAsync(hb + (size_t)g * XROWS * xper(p_), ob + (size_t)g * XROWS * xper(p_), bytes, cudaMemcpyDeviceToHost, st));
@@ -8409,6 +8740,14 @@ void Worker::xchg_send(int e, Xchg& x, int par, int mr, size_t rowb, size_t per,
         (void)cudaGetLastError();
         CHECK(dev, "flash: staged exchange %d without peer access into host memory (receive slot %p): device slots required", e, (void*)x.recv[R]);
     }
+#ifdef _WIN32  // (ZcBatch exists only there)
+    if (zc) {
+        ZcBatch zb(st);
+        for (int g = 0; g < ng; g++)
+            if (g != R) zb.add(x.recv[R] + ((size_t)par * ng + g) * XROWS * per, hx_p_[g] + hreg + (size_t)R * XROWS * xper(p_), bytes);
+        zb.go();
+    } else
+#endif
     for (int g = 0; g < ng; g++)
         if (g != R) {
             const float* src = hx_p_[g] + hreg + (size_t)R * XROWS * xper(p_);
@@ -8474,6 +8813,33 @@ void Worker::row_ag(unsigned amask, int r0, int r1, cudaStream_t s, int ch, cons
             ack.w[g] = hagf_p_[g] ? hagf_p_[g] + ch * 8 + 4 : nullptr;
         }
         k_rag_ackwait<<<1, 32, 0, s>>>(hagf_ + ch * 8 + 4, a.seq, p_.rank, p_.ngpu);
+#ifdef _WIN32
+        // [win] FLASH_XZC bit 2: own rows into the host-mapped staging rows and the peers' rows out of theirs by SM
+        // stores / loads (k_zc_copy), no copy-engine copies; same bytes, same flags and acks
+        if (xzc_ag_) {
+            ZcBatch put(s);
+            for (int k = 0; k < 3; k++)
+                if (((amask >> k) & 1) && r1 > r0) {
+                    CHECK(r1 - r0 <= AG_CAP, "row_ag: %d rows", r1 - r0);
+                    put.add(hag_h_ + koff[k], a.dst[k][p_.rank] + (size_t)r0 * a.rowb[k], (size_t)(r1 - r0) * a.rowb[k]);
+                }
+            put.go();
+            k_row_ag_flag<<<1, 32, 0, s>>>(ah, p_.rank, p_.ngpu);
+            k_row_ag_wait<<<1, 32, 0, s>>>(ah, p_.rank, p_.ngpu);
+            ZcBatch get(s);
+            for (int g = 0; g < p_.ngpu; g++) {
+                const int g0 = rr[2 * g], g1 = rr[2 * g + 1];
+                if (g == p_.rank || g1 <= g0) continue;
+                for (int k = 0; k < 3; k++)
+                    if ((amask >> k) & 1)
+                        get.add(a.dst[k][p_.rank] + (size_t)g0 * a.rowb[k], hag_p_[g] + koff[k], (size_t)(g1 - g0) * a.rowb[k]);
+            }
+            get.go();
+            k_rag_ack<<<1, 32, 0, s>>>(ack, a.seq, p_.rank, p_.ngpu);
+            KCHK("row_ag host zc");
+            return;
+        }
+#endif
         for (int k = 0; k < 3; k++)
             if (((amask >> k) & 1) && r1 > r0) {
                 CHECK(r1 - r0 <= AG_CAP, "row_ag: %d rows", r1 - r0);

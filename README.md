@@ -6,10 +6,15 @@
   <a href="https://buymeacoffee.com/bpx03"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy me a coffee" height="60"></a>
   <br>
   <sub>Built and tested on one home machine. If QEngine helps you, a coffee keeps it going.</sub>
+  <br><br>
+  <sub><b>🏆 Hall of Fame</b>: thank you to everyone who supports QEngine<br>
+  Hazelhof, Predictor Andrzej (also known as Jensen Huang and Sam Altman), HenryK, paul, voidwalker, eddietheengineer, Jun, L2892, shaxs, florett</sub>
 </p>
 
-QEngine is an open-source (MIT) inference engine for six models on NVIDIA RTX 3000, 4000 and 5000 series cards, with
-nothing extra to install or set for any of them (tuned on the RTX 3090). One server serves any of them through an
+QEngine is an open-source (MIT) inference engine for seven models on NVIDIA RTX 3000, 4000 and 5000 series cards, with
+nothing extra to install or set for any of them (tuned on the RTX 3090). It runs on **Linux and Windows**: on Windows a
+simple installer sets up Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B with a local chat and control panel, and
+needs only the NVIDIA driver ([Windows](docs/windows.md)); the other models are Linux only for now. One server serves any of them through an
 **OpenAI-compatible** and an **Anthropic-compatible** API (it works with agent clients such as Claude Code). The
 C++/CUDA engines are built as shared libraries; the Python server loads them and handles the API, tool calls,
 structured output, scheduling and caching.
@@ -19,7 +24,7 @@ structured output, scheduling and caching.
 | model | cards | weights | single-stream decode, narrative / code (tok/s) | prefill, 10K / 90K-token prompt (tok/s) | quality against a reference |
 |---|---|---|---:|---:|---|
 | [Qwen3.8-Flash-Next](docs/models/qwen3.8-flash-next.md) | 2 or more (tuned for 3 and 2) | [bpx03/Qwen3.8-Flash-Next-QEngine](https://huggingface.co/bpx03/Qwen3.8-Flash-Next-QEngine) | 320 / 454 | 8,254 / 8,390 | next-token KL 0.114 against BF16, top-1 agreement 89.6 % |
-| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1 × 24 GB, or 2 (P2P not needed) | A-KF (recommended, 1.7.3+): [bpx03/Qwen4-35B-A3B-KF4-DenseINT8-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-KF4-DenseINT8-QEngine); A-INT6 (highest quality, 2 cards): [bpx03/Qwen4-35B-A3B-INT6-DenseINT8-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT6-DenseINT8-QEngine); A: [bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine); B (fastest): [bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine); [which one](docs/models/qwen4-35b-a3b.md#checkpoints) | A-KF: 2 cards 391 / ~600, 1 card 293 / 452 (A-INT6, 2 cards: 368 / 563; B: 442 / 659) | 2 cards (D3): ~17,000 / ~18,300 (time to first token 0.54-0.62 / 4.71-5.20 s); 1 card: 10,890 / 9,774 | next-token KL against BF16: A-KF 0.072, A-INT6 0.041, A 0.088, B 0.131 |
+| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1 × 24 GB, or 2 (P2P not needed); one 8-16 GB card in small-VRAM mode (slower) | A-KF (recommended, 1.7.3+): [bpx03/Qwen4-35B-A3B-KF4-DenseINT8-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-KF4-DenseINT8-QEngine); A-INT6 (highest quality, 2 cards): [bpx03/Qwen4-35B-A3B-INT6-DenseINT8-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT6-DenseINT8-QEngine); A: [bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine); B (fastest): [bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine); [which one](docs/models/qwen4-35b-a3b.md#checkpoints) | A-KF: 2 cards 391 / ~600, 1 card 293 / 452 (A-INT6, 2 cards: 368 / 563; B: 442 / 659) | 2 cards (D3): ~17,000 / ~18,300 (time to first token 0.54-0.62 / 4.71-5.20 s); 1 card: 10,890 / 9,774 | next-token KL against BF16: A-KF 0.072, A-INT6 0.041, A 0.088, B 0.131 |
 | [Qwen3.8-27B](docs/models/qwen3.8-27b.md) | 3 (tuned), 2, 1 as an experiment | [RedHatAI/Qwen3.8-27B-INT4](https://huggingface.co/RedHatAI/Qwen3.8-27B-INT4) plus its MTP head; INT8 opt-in: [bpx03/Qwen3.8-27B-INT8-QEngine](https://huggingface.co/bpx03/Qwen3.8-27B-INT8-QEngine) | 275 / 524 | 6,188 / 4,994 | next-token KL 0.0154 against BF16, top-1 agreement 95.3 % |
 | [DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md) | 3 × 24 GB plus about 170 GB of host RAM; RTX 3000 / 4000 series only | [peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF) (third-party Maya-S GGUF files, as they are) | 88 / 120 | 4,217 / 4,895 | negative log-likelihood 1.635 on my test texts (no full-precision reference fits on this machine) |
 | [GLM-5.3-Flash](docs/models/glm-5.3-flash.md) | 3 × 24 GB plus about 192 GB of host RAM | [bpx03/GLM-5.3-Flash-INT4-QEngine](https://huggingface.co/bpx03/GLM-5.3-Flash-INT4-QEngine) (my INT4 quant) | 110 / 92 | 2,920 / 3,572 | next-token KL 0.59 against the official FP8 model (three prompts: 0.45-0.77) |
@@ -33,8 +38,10 @@ How they were measured: [Benchmarks](docs/benchmarks.md#headline-numbers); task 
 [Quality](docs/benchmarks.md#quality). Each model page has what it needs, its model files, what works, its limits,
 its settings and more numbers.
 
-The current release is 1.7.4 (`latest`). What changed in it and in every earlier release:
-[releases page](https://github.com/bpx03/QEngine/releases).
+The current release is **QEngine 2.0.0** (`latest`): Windows support with an installer, a
+local chat and a control panel ([Windows](docs/windows.md)), Qwen4-35B-A3B on one 8-16 GB card
+([small-VRAM mode](docs/models/qwen4-35b-a3b.md#small-vram-mode-one-8-12-or-16-gb-card)), and faster defaults for
+long-context decode and 2-card prefill. What changed in every release: [releases page](https://github.com/bpx03/QEngine/releases).
 
 ## Documentation
 
@@ -52,7 +59,7 @@ The current release is 1.7.4 (`latest`). What changed in it and in every earlier
 
 ## Quick start
 
-You need Linux, RTX 3000, 4000 or 5000 series cards (how many depends on the model: the cards column of the
+On Windows, use the installer instead: [Windows](docs/windows.md). On Linux you need RTX 3000, 4000 or 5000 series cards (how many depends on the model: the cards column of the
 [model table](#models); see [Hardware](#hardware-and-interconnect)), an NVIDIA driver with CUDA 13.1
 support, and enough host RAM (Flash-Next: about 140 GB for the full defaults; with less, the start-up sizes its host
 memory to the machine, and it starts with about 28 GB free; see [Host memory](docs/hardware.md#host-memory-flash-next)).
@@ -96,7 +103,7 @@ docker run -d --name qengine --restart unless-stopped --gpus all --ipc=host --ul
   `-p 8080:8080` (all interfaces) and put a firewall or an authenticating proxy in front: the server has no API keys.
 - `--restart unless-stopped` matters: after a stalled GPU the server exits with code 75 and relies on a restart (see
   [Failure handling](docs/api.md#serving-behaviour)).
-- Images: `latest` / `1.7.4` (text only) and `vision` / `1.7.4-vision` (with the image encoder). Earlier: `1.7.3`, `1.7.3-vision`, `1.7.2`, `1.7.2-vision`, `1.7.1`, `1.7.1-vision`, `1.7.0`, `1.7.0-vision`, `1.6.2`, `1.6.2-vision`, `1.6.1`, `1.6.1-vision`, `1.6.0`, `1.6.0-vision`, `1.5.1`, `1.5.1-vision`, `1.5.0`, `1.5.0-vision`, `1.3.6`, `1.3.6-vision`, `1.3.5.9`, `1.3.5.9-vision`, `1.3.5.8`, `1.3.5.8-vision`, `1.3.5.7`, `1.3.5.7-vision`, `1.3.5.6`, `1.3.5.6-vision`, `1.3.5` and `1.3.5-vision`; experimental `1.3.5.5`, `1.3.5.5-vision`, `1.3.5.4`, `1.3.5.4-vision`, `1.3.5.3`, `1.3.5.3-vision`, `1.3.5.2`, `1.3.5.2-vision`, `1.3.5.1`, `1.3.5.1-vision`.
+- Images: `latest` / `2.0.0` (text only) and `vision` / `2.0.0-vision` (with the image encoder). Earlier: `1.7.4`, `1.7.4-vision`, `1.7.3`, `1.7.3-vision`, `1.7.2`, `1.7.2-vision`, `1.7.1`, `1.7.1-vision`, `1.7.0`, `1.7.0-vision`, `1.6.2`, `1.6.2-vision`, `1.6.1`, `1.6.1-vision`, `1.6.0`, `1.6.0-vision`, `1.5.1`, `1.5.1-vision`, `1.5.0`, `1.5.0-vision`, `1.3.6`, `1.3.6-vision`, `1.3.5.9`, `1.3.5.9-vision`, `1.3.5.8`, `1.3.5.8-vision`, `1.3.5.7`, `1.3.5.7-vision`, `1.3.5.6`, `1.3.5.6-vision`, `1.3.5` and `1.3.5-vision`; experimental `1.3.5.5`, `1.3.5.5-vision`, `1.3.5.4`, `1.3.5.4-vision`, `1.3.5.3`, `1.3.5.3-vision`, `1.3.5.2`, `1.3.5.2-vision`, `1.3.5.1`, `1.3.5.1-vision`.
   Earlier releases stay available under their version tags.
 - `QE_GPUS=0,2` picks the GPUs (host ids with `--gpus all`; default: every GPU in the container, Inkling-2-Mini one;
   `QE_DEVICES`, if set, wins over `QE_GPUS`). Settings are environment variables
@@ -222,7 +229,7 @@ from that:
   ([Host memory](docs/hardware.md#host-memory-flash-next));
 - **mixed or uneven cards**: a per-card calibration and a layer split by speed;
 - **4 or more cards**: see [4 or more cards](docs/hardware.md#4-or-more-cards); `FLASH_PAR=pptp` is experimental;
-- **small cards** (8-16 GB): see [Smaller cards](docs/hardware.md#gpus);
+- **small cards** (8-16 GB): Qwen4-35B-A3B runs on one such card in an automatic small-VRAM mode ([model page](docs/models/qwen4-35b-a3b.md#small-vram-mode-one-8-12-or-16-gb-card)); the others: [Smaller cards](docs/hardware.md#gpus);
 - **RTX 3000, 4000 and 5000 series**: built in, nothing to set ([what has run where](docs/hardware.md#gpus)).
 
 If a setup like this is still slow or misbehaves, please open an issue with the start-up log, started with
@@ -313,7 +320,7 @@ it is still exiting after a crash; check `dmesg` for Xid lines.
 **The server restarted with exit code 75.** The engine stalled (`collective timeout`) or the watchdog saw no progress
 (`[hang]`). The open requests got an error first. Please report the log, which holds the diagnostics.
 
-**Does it run on Windows / WSL2?** Untested. WSL2 has no GPU P2P and limits pinned host memory.
+**Does it run on Windows?** Yes, with the installer: Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B ([Windows](docs/windows.md)). The other models are Linux only. WSL2 / Docker Desktop is untested: WSL2 has no GPU P2P and limits pinned host memory.
 
 **Is greedy output reproducible?** Per engine, and the settings for it: [docs/advanced.md](docs/advanced.md#is-greedy-output-reproducible).
 

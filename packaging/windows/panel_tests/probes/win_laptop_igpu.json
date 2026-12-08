@@ -1,0 +1,43 @@
+{
+ "os": "windows",
+ "adapters": [
+  {
+   "name": "Intel(R) UHD Graphics",
+   "maker": "Intel Corporation",
+   "pnp": "",
+   "vramGB": null
+  },
+  {
+   "name": "NVIDIA GeForce RTX 4070 Laptop GPU",
+   "maker": "NVIDIA",
+   "pnp": "",
+   "vramGB": null
+  }
+ ],
+ "nvidia": {
+  "smi": true,
+  "driver": "591.86",
+  "cuda": "13.1",
+  "gpus": [
+   {
+    "id": 0,
+    "bus": "00000000:41:00.0",
+    "name": "NVIDIA GeForce RTX 4070 Laptop GPU",
+    "vramGB": 8.0,
+    "display": false,
+    "driver": "591.86",
+    "cc": "8.9"
+   }
+  ]
+ },
+ "hags": 1,
+ "ramGB": 31.7,
+ "drives": [
+  {
+   "path": "C:\\",
+   "freeGB": 180.0,
+   "totalGB": 1000.0
+  }
+ ],
+ "modelsDiskFreeGB": 1650.0
+}

@@ -2629,49 +2629,53 @@ __global__ void k_idx_score(const bf16* __restrict__ ikb, const float* __restric
 // 256 threads, dynamic smem IS_SMEM. Same arithmetic per score as k_idx_score (fp32, heads summed in order).
 constexpr int IS_ROWS = 16, IS_BLK = 64;
 constexpr size_t IS_SMEM = (size_t)(IS_ROWS * IDX_NH * IDX_HD + IDX_HD * (IS_BLK + 1)) * 4;
+// [e-idxtile] R rows per tile (16, or 8 / 4 for decode rows: 256 / R threads per row, IS_BLK * R / 256 blocks each);
+// every R gives each score the same chain (k ascending, fp32 FMA per head, heads summed in order)
+template <int R = IS_ROWS>
 __global__ void __launch_bounds__(256) k_idx_score_t(const bf16* __restrict__ ikb, const float* __restrict__ iq,
                                                      const int* __restrict__ pos0, Plan p, int lbmax, int m,
                                                      float* __restrict__ scores, const int* __restrict__ kvb0 = nullptr) { QE_IDLE_PROBE_SITE;
     extern __shared__ float is_sm[];
     if (kvb0) ikb += (size_t)(*kvb0 / IDX_R) * IDX_HD;  // slot region (rows, uniform)
-    float* qs = is_sm;                                // [16 rows][4 heads][128]
-    float* ks = is_sm + IS_ROWS * IDX_NH * IDX_HD;    // [128][65] (transposed, padded)
-    const int r0 = blockIdx.y * IS_ROWS, b0 = blockIdx.x * IS_BLK, tid = threadIdx.x;
+    constexpr int TPR = 256 / R, JB = IS_BLK / TPR;  // threads per row, blocks per thread (R 16: 16, 4)
+    float* qs = is_sm;                                // [R rows][4 heads][128]
+    float* ks = is_sm + R * IDX_NH * IDX_HD;          // [128][65] (transposed, padded)
+    const int r0 = blockIdx.y * R, b0 = blockIdx.x * IS_BLK, tid = threadIdx.x;
     // the tile's largest block count (its last valid row)
-    const int rl = min(m, r0 + IS_ROWS) - 1;
+    const int rl = min(m, r0 + R) - 1;
     const int posl = *pos0 + rl, nbgl = (posl + 1) / IDX_R;
     const int nlbl = nbgl > IDX_TOPB ? owned_upto(p, IDX_R * nbgl - 1) / IDX_R : 0;
     if (b0 >= nlbl) return;
-    for (int i = tid; i < IS_ROWS * IDX_NH * IDX_HD; i += 256) {
+    for (int i = tid; i < R * IDX_NH * IDX_HD; i += 256) {
         const int r = i / (IDX_NH * IDX_HD);
         qs[i] = r0 + r < m ? iq[(size_t)(r0 + r) * IDX_NH * IDX_HD + i % (IDX_NH * IDX_HD)] : 0.f;
     }
     for (int i = tid; i < IS_BLK * IDX_HD / 8; i += 256) {
         const int b = i / (IDX_HD / 8), c = i % (IDX_HD / 8);
         uint4 v = make_uint4(0u, 0u, 0u, 0u);
-        if (b0 + b < lbmax) v = *reinterpret_cast<const uint4*>(ikb + (size_t)(b0 + b) * IDX_HD + c * 8);
+        if (b0 + b < nlbl) v = *reinterpret_cast<const uint4*>(ikb + (size_t)(b0 + b) * IDX_HD + c * 8);  // (visible blocks only: past them a slot region near the top of the pool ends; [e-idxtile] fix)
         const bf16* kb = reinterpret_cast<const bf16*>(&v);
 #pragma unroll
         for (int e = 0; e < 8; e++) ks[(c * 8 + e) * (IS_BLK + 1) + b] = __bfloat162float(kb[e]);
     }
     __syncthreads();
-    const int r = tid / 16, bq = tid % 16;  // row r, blocks bq + 16 j
-    float acc[4][IDX_NH];
+    const int r = tid / TPR, bq = tid % TPR;  // row r, blocks bq + TPR j
+    float acc[JB][IDX_NH];
 #pragma unroll
-    for (int j = 0; j < 4; j++)
+    for (int j = 0; j < JB; j++)
 #pragma unroll
         for (int h = 0; h < IDX_NH; h++) acc[j][h] = 0.f;
     const float* qr = qs + r * IDX_NH * IDX_HD;
 #pragma unroll 4
     for (int k = 0; k < IDX_HD; k++) {
-        float kk[4];
+        float kk[JB];
 #pragma unroll
-        for (int j = 0; j < 4; j++) kk[j] = ks[k * (IS_BLK + 1) + bq + 16 * j];
+        for (int j = 0; j < JB; j++) kk[j] = ks[k * (IS_BLK + 1) + bq + TPR * j];
 #pragma unroll
         for (int h = 0; h < IDX_NH; h++) {
             const float qv = qr[h * IDX_HD + k];
 #pragma unroll
-            for (int j = 0; j < 4; j++) acc[j][h] += qv * kk[j];
+            for (int j = 0; j < JB; j++) acc[j][h] += qv * kk[j];
         }
     }
     const int t = r0 + r;
@@ -2680,8 +2684,8 @@ __global__ void __launch_bounds__(256) k_idx_score_t(const bf16* __restrict__ ik
     if (nbg <= IDX_TOPB) return;
     const int nlb = owned_upto(p, IDX_R * nbg - 1) / IDX_R;
 #pragma unroll
-    for (int j = 0; j < 4; j++) {
-        const int lb = b0 + bq + 16 * j;
+    for (int j = 0; j < JB; j++) {
+        const int lb = b0 + bq + TPR * j;
         if (lb >= nlb) continue;
         float sc = 0.f;
 #pragma unroll
@@ -3189,7 +3193,8 @@ __global__ void __launch_bounds__(512) k_idx_select_seg(const float* __restrict_
                                                         const int* __restrict__ pos0, Plan p, int lbmax, int S,
                                                         const __grid_constant__ Xchg xc, int* __restrict__ sel,
                                                         int* __restrict__ nsel, unsigned* __restrict__ cnt,
-                                                        unsigned* __restrict__ rowdone, const int* __restrict__ rpos = nullptr) { QE_IDLE_PROBE_SITE;
+                                                        unsigned* __restrict__ rowdone, const int* __restrict__ rpos = nullptr,
+                                                        const unsigned* __restrict__ thr_in = nullptr) { QE_IDLE_PROBE_SITE;
     __shared__ unsigned keys[IDX_TOPB];
     __shared__ unsigned hist[256];
     __shared__ int wcnt[16];
@@ -3201,9 +3206,13 @@ __global__ void __launch_bounds__(512) k_idx_select_seg(const float* __restrict_
     const int nlb = on ? owned_upto(p, IDX_R * nbg - 1) / IDX_R : 0;
     const int sr = on ? max(1, min(S, (nlb + IDX_SEG - 1) / IDX_SEG)) : 1;
     if (s < sr && on) {
+        unsigned thr;
+        if (thr_in) thr = thr_in[t];  // [e-idxsel-tp] TP ranks: the global threshold of k_idx_thr
+        else {
         for (int i = threadIdx.x; i < IDX_TOPB; i += blockDim.x) keys[i] = loc[(size_t)t * IDX_TOPB + i];
         __syncthreads();
-        const unsigned thr = radix_kth(keys, IDX_TOPB, IDX_TOPB, hist);
+        thr = radix_kth(keys, IDX_TOPB, IDX_TOPB, hist);
+        }
         const int lo = s * IDX_SEG, hi = min(nlb, lo + IDX_SEG);
         // pass 1: count
         int c = 0;
@@ -3270,6 +3279,35 @@ __global__ void __launch_bounds__(512) k_idx_select_seg(const float* __restrict_
             __threadfence();
         }
     }
+}
+// [e-idxsel-tp] TP ranks, decode rows: the head of k_idx_select alone (wait for the peers' keys, the global threshold =
+// IDX_TOPB-th largest of the ngpu x IDX_TOPB gathered keys) -> thr[t]; k_idx_select_seg(thr_in) then compacts the
+// selected blocks over segments (k_idx_select did it in one block per row: 62 us per call at 504K). Same threshold,
+// same ascending list. Does not bump the exchange (k_idx_select_seg does). One block per row, 1024 threads
+__global__ void k_idx_thr(const unsigned* __restrict__ loc, const int* __restrict__ pos0, Plan p,
+                          const __grid_constant__ Xchg xc, unsigned* __restrict__ thr) { QE_IDLE_PROBE_SITE;
+    __shared__ unsigned keys[kMaxTp * IDX_TOPB];
+    __shared__ unsigned hist[256];
+    __shared__ unsigned s_s;
+    const int t = blockIdx.x;
+    if (threadIdx.x == 0) {
+        const unsigned s = *xc.seq + 1;
+        for (int g = 0; g < p.ngpu; g++)
+            if (g != p.rank)
+                for (unsigned ws_ = 0; (int)(qe_ld_acquire_sys(xc.flags[p.rank] + g) - s) < 0;) { qe_wsleep(20); QE_WD_POLL(ws_, kWdQsaX, g, s, qe_ld_acquire_sys(xc.flags[p.rank] + g)); }
+        s_s = s;
+    }
+    __syncthreads();
+    const int pos = *pos0 + t, nbg = (pos + 1) / IDX_R;
+    if (nbg <= IDX_TOPB) return;
+    const unsigned* rb = reinterpret_cast<const unsigned*>(xc.recv[p.rank]) + (size_t)(s_s & (XSLOT - 1)) * p.ngpu * XROWS * IDX_TOPB;
+    for (int i = threadIdx.x; i < p.ngpu * IDX_TOPB; i += blockDim.x) {
+        const int g = i / IDX_TOPB, j = i % IDX_TOPB;
+        keys[i] = g == p.rank ? loc[(size_t)t * IDX_TOPB + j] : __ldcg(rb + ((size_t)g * XROWS + t) * IDX_TOPB + j);
+    }
+    __syncthreads();
+    const unsigned th = radix_kth(keys, p.ngpu * IDX_TOPB, IDX_TOPB, hist);
+    if (threadIdx.x == 0) thr[t] = th;
 }
 // [q4pf-idxsel1] one rank (every block of the context on this card): k_idx_local + k_idx_select in one kernel. The
 // threshold of k_idx_select is the IDX_TOPB-th largest of the local top keys = the IDX_TOPB-th largest key of the row
