@@ -3,10 +3,10 @@
 Windows support is new in **QEngine 2.0.0**. It runs Qwen4-35B-A3B (also on one
 8-16 GB card, in small-VRAM mode), Qwen3.8-Flash-Next and Qwen3.8-27B; the other models are Linux only for now.
 
-**Download:** [QEngine 2.0.0](https://github.com/bpx03/QEngine/releases/tag/v2.0.0):
-[`QEngine-2.0.0-win-x64-setup.exe`](https://github.com/bpx03/QEngine/releases/download/v2.0.0/QEngine-2.0.0-win-x64-setup.exe)
+**Download:** [QEngine 2.1.0](https://github.com/bpx03/QEngine/releases/tag/v2.1.0):
+[`QEngine-2.1.0-win-x64-setup.exe`](https://github.com/bpx03/QEngine/releases/download/v2.1.0/QEngine-2.1.0-win-x64-setup.exe)
 (installer) and
-[`QEngine-2.0.0-win-x64.sha256`](https://github.com/bpx03/QEngine/releases/download/v2.0.0/QEngine-2.0.0-win-x64.sha256)
+[`QEngine-2.1.0-win-x64.sha256`](https://github.com/bpx03/QEngine/releases/download/v2.1.0/QEngine-2.1.0-win-x64.sha256)
 (checksums). Later versions: the [releases page](https://github.com/bpx03/QEngine/releases); each release with Windows
 support lists `QEngine-<version>-win-x64-setup.exe` and `QEngine-<version>-win-x64.sha256` under its assets. It needs
 an NVIDIA RTX 30, 40 or 50 series card and a current NVIDIA driver (CUDA 13.1 or newer); nothing else to install:
@@ -22,8 +22,8 @@ not supported. Laptops with built-in graphics plus an NVIDIA RTX card work; QEng
    installer. In PowerShell:
 
    ```powershell
-   Get-FileHash .\QEngine-2.0.0-win-x64-setup.exe
-   Get-Content .\QEngine-2.0.0-win-x64.sha256
+   Get-FileHash .\QEngine-2.1.0-win-x64-setup.exe
+   Get-Content .\QEngine-2.1.0-win-x64.sha256
    ```
 
    The `Hash` it prints must equal the setup.exe line of the `.sha256` file (case does not matter). If it does not, delete the file and
@@ -51,11 +51,19 @@ offline, except for model downloads and update checks.
 there under their Hugging Face repository name or the folder name the model pages use (`--local-dir`), so they are not
 downloaded again.
 
-**Max conversations at once.** Each conversation that can run at the same time keeps memory on the graphics card for
-itself. On smaller cards that memory would otherwise hold parts of the model, so fewer conversations give faster
-replies and more give more parallel work: 1 = just you chatting (fastest), 2-4 = a chat plus a coding agent, 8-16 =
-several agents or a small team. "Automatic" (recommended) lets QEngine pick for your card. Set it in the installer or
-later in Settings (the server restarts with the new value).
+**Max conversations at once.** The most conversations that run at the same time: 1 = just you chatting, 2-4 = a
+chat plus a coding agent, 8-16 = several agents or a small team. "Automatic" (recommended) lets QEngine pick for your
+card. Set it in the installer or later in Settings (the server restarts with the new value).
+
+- Qwen4-35B-A3B and Qwen3.8-Flash-Next (since 2.1): it is only a max. The server starts with one conversation slot,
+  adds slots as conversations need them, up to the max, and an idle conversation gives its slot back: it waits in RAM
+  and continues where it stopped on its next message. A slot without a conversation lends its memory to the model, so
+  a high max costs little speed. On Windows each slot's memory is still set aside when the model loads (Linux can
+  skip that on 8 GB cards), so on an 8 GB card a higher max leaves less room for context; "Automatic" picks at most 4 there.
+- Qwen3.8-27B: on Windows each conversation that can run at the same time keeps memory on the graphics card for itself
+  (as in 2.0; on Linux since 2.1 a slot takes that memory only while it is used). On smaller cards that memory would
+  otherwise hold the conversations' context, so fewer conversations leave room for a longer context, and more give more
+  parallel work.
 
 **Updates.** The panel checks GitHub (new QEngine versions) and Hugging Face (new versions of your downloaded models)
 at start and once a day, and offers a one-click update; your settings and models are kept. The update download is
@@ -73,6 +81,11 @@ told about later previews.
   the speed measured for each setup without P2P, or says that none is measured yet.
 - Speeds on one 8-16 GB card (small-VRAM mode) were measured on an RTX 3090 with its memory limited; real cards of
   that size have less memory bandwidth.
+- Lazy slot memory (2.1: a conversation slot takes graphics memory only while it is used) is Linux only; it needs a
+  CUDA virtual-memory feature that Windows drivers do not offer. On Windows every slot's memory is set aside when the
+  model loads, as in 2.0: Qwen4-35B-A3B on an 8 GB card keeps the 2.0 context (40,960 tokens at 4 conversations; Linux
+  57,344), and Qwen3.8-27B keeps its 2.0 slot memory. The rest of dynamic slots (idle conversations give their slot
+  back, the expert cache gets the memory of unused slots) works on Windows too.
 
 ## Files
 

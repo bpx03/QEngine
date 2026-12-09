@@ -22,8 +22,10 @@ opt-in, with optional sparse attention for long prompts) and image input. Tuned 
   when its memory fits; MTP with 1 to 7 drafts per step, chosen from the measured acceptance, for everything else.
   Lookup drafts on the GPU.
 - Up to 32 conversations (`QE_MAX_SEQS`, default 16; more open requests are parked, see
-  [Serving behaviour](../api.md#serving-behaviour)); KV cache in FP8 in one pool per card (1,232,896 tokens on 3 cards with P2P
-  and 16 slots, 1,075,200 with 32; `QE_KV_BITS=4` stores it in 4 bits for small cards, see [GPUs](../hardware.md#gpus)); 262,144
+  [Serving behaviour](../api.md#serving-behaviour)). Since 2.1 the slots are dynamic: only the first slot's recurrent state
+  (110 MB per card on 3 cards, 164 MB on 2) is allocated at start; another slot takes its state from the top of the KV pool
+  when it is first needed and gives it back when the pool needs room (`QE_SLOT_LAZY=0` = all at start, as 2.0). KV cache in
+  FP8 in one pool per card (1,374,208 tokens on 3 cards with P2P at start, 1,229,824 with every slot allocated as in 2.0; `QE_KV_BITS=4` stores it in 4 bits for small cards, see [GPUs](../hardware.md#gpus)); 262,144
   tokens per conversation.
 - Prompt-cache states (snapshots of the recurrent state, about 150 MB of pinned host RAM each, split over the cards):
   up to 8 per sequence slot while they take at most 8 % of the host's RAM (or of a container's memory limit), at least
@@ -93,25 +95,31 @@ are faster.
 | 2 | 0.82 GB | 675,840 → 623,616 tokens | 262,144, unchanged |
 | 3 | 0.70 GB | 1,298,432 → 1,232,896 tokens | 262,144, unchanged |
 
-On 2 and 3 cards the default context still fits. **On one card it does not**, which is why a single card stays on MTP
-by default.
+On 2 and 3 cards the default context still fits. **On one card it does not**, so since 2.1 a single card started without
+`--max-ctx` serves the largest context that fits next to DFlash2 (166,912 tokens on a 24 GB RTX 3090) instead of
+MTP at 204,800 (see below).
 
 **When it is on (`QE_DRAFTER`):**
 
-- `auto` (default): at start the server loads DFlash2 only when the requested context (`--max-ctx`) and slots still
-  fit with it, and prints one line saying which drafter it loaded and why (memory needed against memory free). The
-  context is never lowered to make room for it. On 2 and 3 cards it is on with the defaults. **On one card the
-  default `--max-ctx 262144` does not fit, so a single card stays on MTP**, and the start-up line tells you what this
-  machine needs, e.g. `For DFlash2: --max-ctx <= 165K or QE_DRAFTER=dflash2` (the number is computed from your free
-  VRAM). Either ask for that context or force it:
+- `auto` (default): at start the server loads DFlash2 when the requested context (`--max-ctx`) and slots still fit with
+  it, and prints one line saying which drafter it loaded and why (memory needed against memory free). On 2 and 3 cards
+  it is on with the defaults. **One card, since 2.1: DFlash2 is the default.** Started without `--max-ctx`, a single
+  card loads DFlash2 and serves the largest context that fits next to it (166,912 tokens on a 24 GB RTX 3090; below a
+  32K context it keeps MTP). An explicit `--max-ctx` is kept as asked: above what fits with DFlash2 the card runs MTP
+  with the larger context, and the start-up line says so and how to get DFlash2 back, e.g. `For DFlash2: --max-ctx <=
+  164K (or no --max-ctx: the one-card default) or QE_DRAFTER=dflash2` (the number is computed from your free VRAM):
   ```bash
-  # one card: room for DFlash2 by asking for less context (use the number from your start-up line)
-  QE_DEVICES=0 QE_MAX_SEQS=1 server/run.sh 8080 --model <dir> --max-ctx 150K
-  # or force it: the context becomes whatever still fits (logged)
-  QE_DEVICES=0 QE_MAX_SEQS=1 QE_DRAFTER=dflash2 server/run.sh 8080 --model <dir>
+  # one card, default: DFlash2, the context is what fits next to it (logged)
+  QE_DEVICES=0 server/run.sh 8080 --model <dir>
+  # one card, the whole pool for one conversation (204,800 tokens on a 24 GB card), MTP drafts
+  QE_DEVICES=0 server/run.sh 8080 --model <dir> --max-ctx 204800
   ```
-  With the default 16 slots one card has about 43K tokens per conversation and stays on MTP; DFlash2 on one card is
-  meant for `QE_MAX_SEQS` 1 to 4.
+  Since 2.1 a slot's state is taken from the KV pool only while it is used (dynamic slots), and the drafter check counts
+  only the one slot the start backs, so `QE_MAX_SEQS` no longer has to be lowered for DFlash2. Measured on one RTX 3090
+  (December 9, 2026, default 16 slots, `--max-ctx 131072`, DFlash2 against MTP): one conversation decodes code at 273.3
+  instead of 223.5 tok/s (+22 %) and prose at 133.4 instead of 110.1 tok/s (+21 %); four at once run at 351 instead of
+  354 tok/s in total (−0.9 %). The context per conversation is 166,912 tokens with DFlash2 and 204,800 with MTP
+  (`--max-ctx 204800` or `QE_DRAFTER=mtp`).
 - `dflash2`: always load it; the served context shrinks to what fits, with a start-up line.
 - `mtp`: never load it (and nothing is downloaded); the previous behaviour, full context.
 
@@ -237,14 +245,16 @@ request of that server, short ones too, so run a separate server for long docume
 
 | setting | default | what it does |
 |---|---|---|
-| `QE_MAX_SEQS` | `16` | conversations kept in the KV pool, 1 to 32 on any card count; a start whose cards cannot hold that many lowers it (logged). For long conversations on one card use 1 to 4. More open requests than slots are parked beyond the seats (`--park`). `32` seats 32 at once, but leaves a smaller KV pool (2 cards: 417,792 against 623,616 tokens; one 262,144-token conversation still fits, two very long ones at once do not) |
+| `QE_MAX_SEQS` | `16` | conversations kept in the KV pool, 1 to 32 on any card count. With dynamic slots (default) a slot's state is taken from the KV pool only while it is used, so the max costs no context (one card: 204,800 tokens per conversation at 16 instead of 57,344); with `QE_SLOT_LAZY=0` a start whose cards cannot hold that many lowers it (logged). For long conversations on one card use 1 to 4. More open requests than slots are parked beyond the seats (`--park`). `32` seats 32 at once, but leaves a smaller KV pool (2 cards: 417,792 against 623,616 tokens; one 262,144-token conversation still fits, two very long ones at once do not) |
+| `QE_SLOT_LAZY` | `1` | dynamic slots: slots beyond the first get their recurrent state from the KV pool's top on first use and give it back when the pool needs room and they hold nothing; `0` = every slot's state at start (2.0; `QE_DYN_SLOTS=0` / `FLASH_DYN_SLOTS=0` too). Needs the VMM pool (`QE_VRAM_ADAPT`); off on Windows |
+| `QE_DYN_WARM_S`, `QE_DYN_WARM_TOKENS` | `10`, `4096` | dynamic slots: how long an idle conversation with two or more requests (or this many tokens) counts as likely to come back; a new conversation then gets a fresh slot instead of overwriting it |
 | `QE_ADMIT_BY_LIMIT` | `1` | a running conversation is counted at admission with at most its reply's `max_tokens` + 1,024 tokens of growth (else 8,192); `0` = always 8,192 |
 | `QE_ARCH_REPLY` | `1` | a conversation's next turn that leaves its cached tokens only inside its last reply (a client that sends another assistant text or drops the reasoning) no longer copies the whole conversation to the host archive first; `0` = copy it, as before |
 | `QE_ARCH_SUBS` | `2` | 27B: recurrent-state checkpoints an archived conversation keeps besides its end state (1 to 4; each is about 151 MB of host RAM). With many agents at once, `1` lets the host archive hold about a third more conversations; the second one is what an edited or retried last turn resumes from |
 | `QE_ARCH_DEMOTE` | `1` | 27B: an archived conversation whose next turn replaced its last reply (a client that sends another assistant text) goes first when the archive needs room, instead of being kept as recently used; `0` = keep it as before |
 | `QE_SNAP_DEMOTE` | `1` | 27B: when a prompt-end state is saved, the same slot's older prompt-end states of that conversation (its earlier turns) go first when the state store needs room, instead of aging like the live ones; with many conversations per slot count a waiting turn no longer loses its own state. The resume point of a repeated prompt and of a fork is kept. `0` = plain least-recently-used order, as before |
 | `QE_DF_BATCH` | `2` on one card, `0` on more | batched steps of up to this many conversations draft with [DFlash2](#dflash2-block-drafter-27b-on-when-it-fits) (one context ring each, 43 MB per card); `0`: batched steps draft with MTP |
-| `QE_DRAFTER` | `auto` | drafter of a conversation that decodes alone: `auto` loads [DFlash2](#dflash2-block-drafter-27b-on-when-it-fits) when the requested context and slots fit with it (logged, with the `--max-ctx` that would fit; one card with the default `--max-ctx` stays on MTP), `dflash2` always (context shrinks to fit), `mtp` never (no download) |
+| `QE_DRAFTER` | `auto` | drafter of a conversation that decodes alone: `auto` loads [DFlash2](#dflash2-block-drafter-27b-on-when-it-fits) when the requested context and slots fit with it (logged, with the `--max-ctx` that would fit); since 2.1 one card started without `--max-ctx` loads it and serves the largest context that fits next to it (166,912 tokens on 24 GB; an explicit `--max-ctx` above that runs MTP with the larger context, e.g. `--max-ctx 204800`), `dflash2` always (context shrinks to fit), `mtp` never (no download) |
 | `QE_DFLASH` | – | path to a local DFlash2 checkpoint (directory or file) instead of the download |
 | `QE_KV_BITS` | `8` | `4`: 4-bit KV cache (opt-in, not lossless against FP8): about 1.5x the context on small cards; `--lsa` is then off (logged); see [Smaller cards](../hardware.md#gpus) |
 | `QE_HEAD4R` | `16` | 27B verify head: INT4 screen + exact BF16 rescore of the top N per row (pinned host RAM); `0` = INT8 head |

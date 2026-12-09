@@ -14,9 +14,11 @@ OUT=${OUT:-../../build_inkling}
 mkdir -p $OUT
 CXX=${CXX:-$(command -v g++-15 || command -v g++)}
 NV="nvcc -O3 -std=c++20 -arch=sm_86 -ccbin $CXX ${EXTRA:-}"
+# [dyn-slots-r4] the driver API (cuMem*: src/vmm_lazy.h); the toolkit's stub libcuda lets a driverless build stage link
+CUSTUB="-L$(dirname "$(command -v nvcc)")/../lib64/stubs"
 $NV -lineinfo -Xcompiler -O3 -c ink.cu -o $OUT/ink.o
 $NV -c ink_main.cpp -o $OUT/ink_main.o
-$NV $OUT/ink.o $OUT/ink_main.o -lcublas -o $OUT/ink_run
+$NV $OUT/ink.o $OUT/ink_main.o -lcublas $CUSTUB -lcuda -o $OUT/ink_run
 echo built $OUT/ink_run
 # [f52_review L3] k_q8tc runs at __launch_bounds__(256, 4) = at most 64 registers: a spill (compiler update, INK_Q8PF = 3)
 # would cost speed silently, so the build says so. [ink-1c8] review L2: the same for every k_q8w form (256, 2: <= 128
@@ -37,6 +39,6 @@ if [ "${LIB:-1}" != 0 ]; then
   $NV -lineinfo -Xcompiler -O3,-fPIC -c ink.cu -o $OUT/ink_pic.o
   $NV -Xcompiler -O3,-fPIC -c ink_capi.cpp -o $OUT/ink_capi.o
   $NV -Xcompiler -O3,-fPIC -c ink_capi_cache.cpp -o $OUT/ink_capi_cache.o
-  $NV -shared $OUT/ink_pic.o $OUT/ink_capi.o $OUT/ink_capi_cache.o -lcublas -o $OUT/libqinkling.so
+  $NV -shared $OUT/ink_pic.o $OUT/ink_capi.o $OUT/ink_capi_cache.o -lcublas $CUSTUB -lcuda -o $OUT/libqinkling.so
   echo built $OUT/libqinkling.so
 fi

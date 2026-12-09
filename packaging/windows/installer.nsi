@@ -217,7 +217,7 @@ Function SlotsPageCreate
   Pop $0
   ${NSD_CreateLabel} 0 66u 100% 12u "8-16: several agents or a small team."
   Pop $0
-  ${NSD_CreateLabel} 0 84u 100% 30u "Each extra conversation reserves memory up front; on cards under 24 GB that means slower replies. 16 is the most the normal setups serve at once."
+  ${NSD_CreateLabel} 0 84u 100% 40u "This is the most conversations served at once. Idle conversations wait in memory and don't slow anything down. Each conversation still sets some graphics card memory aside, so on smaller cards a high number leaves less room for long chats. 16 is the most the normal setups serve at once."
   Pop $0
   ${If} $Slots == "auto"
   ${OrIf} $Slots == ""

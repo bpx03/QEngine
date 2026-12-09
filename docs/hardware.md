@@ -193,7 +193,11 @@ confirmed Flash-Next's long-context recall there: needles found up to 240,664 to
 on 1.3.5.7 and 813,180 on 1.3.5.9 (one ladder rung lower), the same level as on 3 cards. More reports from 4-card machines are welcome.
 
 **Since 1.3.5.4 (experimental):** on exactly 4 equal cards, `auto` picks `tp` when peer access between all of them passes the data check
-at start and `tp` fits the free VRAM; otherwise it picks `pp`. With 5 or more cards it is always `pp`. If `tp` can't start
+at start and `tp` fits the free VRAM; otherwise it picks `pp`. With 5 or more cards it is always `pp`. Tensor parallel stops at 4
+ranks by design, not for lack of test hardware: the attention and DeltaNet head counts split evenly over 2, 3 or 4 cards
+(not over 5 to 7), the exchange buffers and the indexer's key selection hold 4 ranks, and every extra rank adds a peer
+to each per-layer exchange. For 5 or more cards use `FLASH_PAR=pp` (the default there) or, where the cards pair up on
+P2P, `FLASH_PAR=pptp` with TP groups of 2 or 3. If `tp` can't start
 (out of device or host memory during the load, or a CUDA error or a stall in the check), the server restarts itself in
 `pp` and says so in the log, at the cost of the partial load. On a card whose free VRAM is badly fragmented, a `tp` that did
 load can still stop later on a request: use `FLASH_PAR=pp` there. This rule rests on one user's measurements on one rig

@@ -150,8 +150,11 @@ On one card with less than 18 GiB the server switches to small-VRAM mode by itse
 weights, the conversation state and the KV cache stay on the card. The routed experts live in pinned host RAM, and the
 ones in use are cached on the card. Every cache miss crosses PCIe, so decode is slower than on a 24 GB card. What it
 changes:
-- **Slots and context:** up to 4 conversation slots, picked before the context. The context is fitted to the part of
-  the model without experts.
+- **Slots and context:** up to 4 conversations at once by default (`FLASH_MAX_SEQS` sets the max), picked before the
+  context. The context is fitted to the part of the model without experts. Since 2.1 the slots are dynamic (one at
+  start, more as needed; see [dynamic slots](../api.md#serving-behaviour)), and on Linux, where the context would be
+  short (8 GB), the fit counts one slot's state: the other slots get their memory from the expert cache when they are
+  first used (`FLASH_SLOT_LAZY`), so a higher max no longer costs context.
 - **Drafts:** the MTP head instead of DFlash2. DFlash2's larger verify blocks touch more experts, which costs more
   than it gains here.
 - **Expert cache:** follows recent use faster.
@@ -169,9 +172,19 @@ host-link speed:
 
 | card | context at start | slots | decode c=1, short reply (tok/s) | decode at 7K context (tok/s) | prefill (tok/s) |
 |---|---:|---:|---:|---:|---:|
-| 8 GB | 40,960 | 4 | 75 | 54 | 5,580 |
+| 8 GB | 40,960 (2.1 on Linux: 57,344) | 4 | 75 | 54 | 5,580 |
 | 12 GB | 262,144 | 4 | 145 | 98 | 7,180 |
 | 16 GB | 262,144 | 4 | 207 | 184 | 10,210 |
+
+**8 GB since 2.1 (Linux).** The context at start is 57,344 tokens at a max of 4 and also at a max of 16 (2.0:
+40,960 at 4, and 16 did not start), measured December 9, 2026; a needle at 8K is found at 57,344. The larger KV cache
+leaves less room for experts, so one conversation decodes slightly slower: 76.4 instead of 78.6 tok/s on a narrative
+reply (the same build with `FLASH_SLOT_LAZY=0`), while 4 conversations at once are faster, 113.6 instead of
+106.9 tok/s in total. The short-reply probe of the table gave 76.6 tok/s with the 2.1 build. `FLASH_SLOT_LAZY=0`
+brings back the 2.0 fit (40,960 tokens, the faster single conversation). Windows keeps the 2.0 fit, because lazy
+slot memory is off there (it needs a Linux driver feature): 40,960 tokens at the automatic max of 4, and a higher max
+lowers the context or does not start on 8 GB. 12 and 16 GB already reach 262,144 tokens with every slot, so nothing
+changes there.
 
 On 8 GB, checkpoint B (dense INT4) leaves more room for experts: 83 tok/s short, 66 at 7K. Every greedy test output
 matched the full-card output token for token, and a needle at 8K was found. Host RAM: the experts not on the card
@@ -195,6 +208,8 @@ host RAM and are moved to the card only while an image is encoded, so text-only 
 | `FLASH_PAR` | `pp_prefill` on 2 cards | `tp` = plain TP2 |
 | `FLASH_DFLASH` | 1 (0 in small-VRAM mode) | DFlash2 drafter when its file is found; 0 = MTP head only |
 | `FLASH_SMALL_VRAM` | 1 | small-VRAM mode on one card below 18 GiB; 0 = off (the 24 GB rules) |
+| `FLASH_SLOT_LAZY` | 1 | Linux, small-VRAM mode where it buys context (8 GB): slots beyond the first get their memory on first use, the fit counts one; 0 = every slot at start (the 2.0 fit); off on Windows |
+| `FLASH_MAX_SEQS` | 16; small-VRAM mode 4 (2 or 1 when 4 do not fit) | the most conversations at once (1 to 32); slots are dynamic since 2.1 (`FLASH_DYN_SLOTS=0`: 2.0's order) |
 | `FLASH_DFLASH_MODEL` | `<model dir>/dflash2/model.safetensors` | drafter file |
 
 ## Benchmarks

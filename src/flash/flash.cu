@@ -7,6 +7,7 @@
 #define QE_FLASH_DEV_TU  // [q35-int6-rev L4] the one TU whose c_grp_bytes is set (flash.h)
 #include "flash.h"
 #include "pp_plan.h"
+#include "../slot_policy.h"
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cerrno>
@@ -628,6 +629,36 @@ static CUgreenCtx green_ctx_for(int dev, int* sms) {
                                  " TP ranks (a card listed twice): on Windows (WDDM) such ranks stall in their first step, with "
                                  "green contexts or without. List each card once (FLASH_WIN_SHARED_CARD=1 tries it anyway)");
 #endif
+    // [fix201-arcap] test only: FLASH_TEST_GREEN_SMS=N runs a card's only rank in a green context of N SMs (a smaller card's
+    // SM count, issue #93: 36); the kernel tile picks then see N SMs too (gsms_)
+    static const int test_sms = env_int("FLASH_TEST_GREEN_SMS", 0);
+    if (k < 2 && test_sms > 0) {
+        static std::map<int, CUgreenCtx> made;
+        if (auto it = made.find(dev); it != made.end()) {
+            CUdevResource r{};
+            CU_GREEN(green_api().ctx_res(it->second, &r, CU_DEV_RESOURCE_TYPE_SM));
+            if (sms) *sms = (int)r.sm.smCount;
+            return it->second;
+        }
+        const GreenApi& api = green_api();
+        if (!api.err.empty()) throw std::runtime_error("flash: FLASH_TEST_GREEN_SMS needs green contexts: " + api.err);
+        CUdevice cd;
+        CU_GREEN(cuDeviceGet(&cd, dev));
+        CUdevResource in{}, res{}, rem{};
+        CU_GREEN(api.dev_res(cd, &in, CU_DEV_RESOURCE_TYPE_SM));
+        unsigned ng = 1;
+        CU_GREEN(api.split(&res, &ng, &in, &rem, 0, (unsigned)test_sms));
+        CHECK(ng == 1, "flash: FLASH_TEST_GREEN_SMS: %u partitions on GPU%d", ng, dev);
+        CUdevResourceDesc desc;
+        CU_GREEN(api.desc(&desc, &res, 1));
+        CUgreenCtx c;
+        CU_GREEN(api.create(&c, desc, cd, CU_GREEN_CTX_DEFAULT_STREAM));
+        made[dev] = c;
+        if (sms) *sms = (int)res.sm.smCount;
+        fprintf(stderr, "[flash] test: GPU%d runs in a green context of %u of %u SMs (FLASH_TEST_GREEN_SMS=%d)\n", dev, res.sm.smCount,
+                in.sm.smCount, test_sms);
+        return c;
+    }
     if (k < 2 || !env_int("FLASH_GREEN_SPLIT", 1)) return nullptr;
     const GreenApi& api = green_api();
     if (!api.err.empty())
@@ -706,6 +737,7 @@ void Worker::mkstream(cudaStream_t* s, unsigned flags, int prio) {
         CUstream cs;
         CU_GREEN(green_api().stream(&cs, static_cast<CUgreenCtx>(gctx_), flags, prio));
         *s = cs;
+        comm_stream_sms(cs, gsms_);  // [fix201-arcap] (review L1: the all-reduce grid cap sees the partition)
     } else CUDA_CHECK(cudaStreamCreateWithPriority(s, flags, prio));
     mk_streams_.push_back(*s);  // [q4-i59] (release_failed_load)
 }
@@ -727,6 +759,10 @@ void Worker::cp_part_init() {
     }
     st_part_ = a;
     cpst_part_ = b;
+    if (CUdevResource r{}; api.ctx_res(static_cast<CUgreenCtx>(gpart_), &r, CU_DEV_RESOURCE_TYPE_SM) == CUDA_SUCCESS) {
+        comm_stream_sms(a, (int)r.sm.smCount);  // [fix201-arcap] (review L1)
+        comm_stream_sms(b, (int)r.sm.smCount);
+    }
     part_ev_ = ev;
     st_main_ = st_;
     g_cp_part_live.store(true, std::memory_order_relaxed);
@@ -776,8 +812,9 @@ std::vector<Plan> make_plan(int ngpu, const std::vector<double>& wts) {
     static_assert(NQ % 6 == 0 && LNV % 6 == 0 && LNV % LNK == 0, "head splits over 2 and 3 cards");
 #endif
     static_assert(NQ % 4 == 0 && LNV % 4 == 0 && (LNV / 4) % (LNV / LNK) == 0, "head splits over 4 cards (whole key heads per card)");
-    // expert groups (e * 5 + g, e = 0..512 with 512 the shared expert) spread by a largest-deficit interleave in
-    // proportion to the weights: consecutive groups of one expert land on different cards (per-token balance)
+    // expert groups (e * NGRP + g, e = 0..NE with NE the shared expert; Flash-Next 5 groups / NE 512, QE_Q35 4 / 256)
+    // spread by a largest-deficit interleave in proportion to the weights: consecutive groups of one expert land on
+    // different cards (per-token balance)
     const int ng = (NE + 1) * NGRP;
     double tot = 0;
     for (double w : wts) tot += w;
@@ -1927,7 +1964,7 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
     g_hs.release();
 }
 
-// one layer's local expert groups; isc[e * 5 + g]: host-backed (cold) group
+// one layer's local expert groups; isc[e * NGRP + g]: host-backed (cold) group
 #ifndef MADV_POPULATE_READ
 #define MADV_POPULATE_READ 22
 #endif
@@ -5034,6 +5071,12 @@ void Worker::ec_init() {
         // slot holds no conversation). Not on pipeline stages (their slots follow the driver's batches).
         ss_on_ = env_int("FLASH_SS_LEND", 1) && !p_.pp() && ss_regs_.size() > 1 && ss_regs_.size() <= 64;
         if (ss_on_) ss_want_ = (ss_regs_.size() >= 64 ? ~0ull : (1ull << ss_regs_.size()) - 1) & ~(1ull << cur_slot_);  // (no conversations yet)
+        // [dyn-slots-r3] the lent blocks (backed, not the bound slot) are live from the start and seeded with the other slots
+        // below: they started empty and filled at the copy rate during the first request (12 GB, 16 slots: first request
+        // -9 %). FLASH_SS_SEED=0: off (lent from the first tick, empty)
+        static const bool ss_seed = env_int("FLASH_SS_SEED", 1) != 0;
+        const unsigned long long lent0 = slotp::seed_lent0(ss_on_, ss_seed, ss_want_.load(), ss_mapped_.load(), cur_slot_);
+        ss_taken_ = lent0;
         for (int s = 0; ss_on_ && s < (int)ss_regs_.size(); s++) {
             const size_t a0 = ((size_t)ss_regs_[s].first + 255) & ~(size_t)255, end = (size_t)ss_regs_[s].first + ss_regs_[s].second;
             for (size_t a = a0; a + GRP_BYTES <= end; a += GRP_BYTES) {
@@ -5041,7 +5084,7 @@ void Worker::ec_init() {
                 sl.off = (size_t)-1 >> 1;  // (never under KV rows: the frozen-calibration and KV-bound checks skip it)
                 sl.addr = (char*)a;
                 sl.ci = -1;
-                sl.live = false;  // (lent from the first tick after ss_release)
+                sl.live = ((lent0 >> s) & 1ull) != 0;  // (else lent from the first tick after ss_release)
                 sl.ss = s;
                 CUDA_CHECK(cudaEventCreateWithFlags(&sl.ev, cudaEventDisableTiming));
                 ec_slots_.push_back(sl);
@@ -5054,15 +5097,20 @@ void Worker::ec_init() {
         for (int i = 0; i < n; i++) ord[i] = i;
         std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return prior[a] > prior[b]; });
         static const int seed_max = env_int("FLASH_EC_SEED", 1 << 30);
-        int nlive0 = 0;  // (the state-block slots are not live yet: they come last in ec_slots_)
-        for (auto& sl : ec_slots_) nlive0 += sl.ss < 0;
-        const int ns = std::min<int>({n, nlive0, seed_max});
+        // (the state-block slots come last in ec_slots_; [dyn-slots-r3] those lent from the start (lent0) are seeded too, never
+        // the bound slot's or an unbacked block's: the seed walks the seedable slots, not the first indices)
+        std::vector<int> ss_of(ec_slots_.size());
+        std::vector<char> live(ec_slots_.size());
+        for (size_t i = 0; i < ec_slots_.size(); i++) ss_of[i] = ec_slots_[i].ss, live[i] = ec_slots_[i].live;
+        const std::vector<int> seedable = slotp::seedable_slots(ss_of, live);  // ([dyn-slots-r3fix] review L9: unit-tested)
+        const int ns = std::min<int>({n, (int)seedable.size(), seed_max});
         cudaEvent_t a, b;
         CUDA_CHECK(cudaEventCreate(&a));
         CUDA_CHECK(cudaEventCreate(&b));
         CUDA_CHECK(cudaEventRecord(a, ec_cs_));
-        for (int i = 0; i < ns; i++) {
-            const int ci = ord[i];
+        for (int k = 0; k < ns; k++) {
+            const int i = seedable[k];
+            const int ci = ord[k];
             CUDA_CHECK(cudaMemcpyAsync(ec_slots_[i].addr, ec_src_[ci], GRP_BYTES, cold_kind(), ec_cs_));
             ec_slots_[i].ci = ci;
             ec_slot_of_[ci] = i;
@@ -5090,6 +5138,11 @@ size_t Worker::release_failed_load(bool tp_rank) {
     (void)cudaGetLastError();
     const size_t had = wbytes_;
     drop_all_graphs(nullptr);
+    // [dyn-slots-r3fix] (review L3) the lazy slot blocks: chunks released, address ranges freed (small_load_retry loads again)
+    for (auto& r : ss_vr_) r.free_all();
+    ss_vr_.clear();
+    ss_mapped_ = ~0ull;
+    ss_host_ = 0;
     oom_reserve_free();  // (review L3: its graph-instantiate reserve, if alloc_state ran; outside allocs_)
     free_head_host();    // (review L3: the two-stage head's pinned rows, if its load got that far)
     for (auto& [p, n] : allocs_) {
@@ -5458,6 +5511,23 @@ void Worker::ec_tick(int ctx_end, int kind, bool adm) {
         // (cold groups fewer than slots, larger cards: what can ever be live is the demand, else "short" was false pressure, review Low 3)
         // ([qfn-bdec-lend] review M1: the state blocks of slots that hold a conversation can never be live: not counted)
         ec_cap_pub_.store((int)std::min<long long>((long long)ec_slots_.size() - nss, cold_bytes() / (long long)GRP_BYTES));
+        // [i86-vision-decode] what the cache lacks with every state block lent (given-back fx pieces do not count), and one
+        // sequence slot's share of the state-block slots: the idle reclaim weighs idle conversations' blocks with them
+        int nfx = 0, nssb = 0, nkv = 0;
+        // ([dyn-slots-r1fix] review L3: nkv = cache slots that live KV rows cover now, never live while the context holds them;
+        // [dyn-slots-r2fix] review L1: not the big-batch tails (bt) or KV tails (al while al_taken_: all of them lie above the
+        // KV rows then) lent to a prefill: they come back when it ends)
+        int nun = 0;  // ([dyn-slots-r3] cache slots in unbacked lazy blocks: not lendable until their slot is first used)
+        for (auto& sl : ec_slots_) { nfx += sl.fx && !sl.live; nssb += sl.ss >= 0; nkv += !sl.live && sl.ss < 0 && !sl.fx && !sl.bt && !(sl.al && al_taken_); nun += sl.ss >= 0 && !ss_backed(sl.ss); }
+        ec_short_pub_.store((int)std::max<long long>(0, cold_bytes() / (long long)GRP_BYTES - ((long long)ec_slots_.size() - nfx - nun)));
+        ec_ss_per_pub_.store(ss_on_ && !ss_regs_.empty() ? (nssb + (int)ss_regs_.size() - 1) / (int)ss_regs_.size() : 0);  // ([fix201-ssreclaim] review L3: rounded up)
+        ec_spare_pub_.store(((long long)ec_slots_.size() - nfx - nkv - nun) - cold_bytes() / (long long)GRP_BYTES);  // [dyn-slots-r0]
+        if (ss_on_) {
+            int res[64] = {};
+            for (auto& sl : ec_slots_)
+                if (sl.ss >= 0 && sl.ss < 64 && sl.live && sl.ci >= 0) res[sl.ss]++;
+            for (int s = 0; s < 64 && s < (int)ss_regs_.size(); s++) ss_res_pub_[s].store(res[s], std::memory_order_relaxed);
+        }
     }
     // copies that landed: switch the table entries to the device slots
     for (auto& sl : ec_slots_)
@@ -5490,7 +5560,9 @@ void Worker::ec_tick(int ctx_end, int kind, bool adm) {
     std::vector<int> killed;
     std::vector<std::pair<int, int>> copies;  // (slot, group)
     // (the bound slot's storage is written back by ws_save: never lent while bound)
-    const unsigned long long ssw = ss_on_ ? ss_want_.load() & ~(1ull << cur_slot_) : 0ull;
+    // ([dyn-slots-r3] an unbacked lazy block is never lent: no memory behind its cache slots)
+    // ([dyn-slots-r3fix] nor a block in host memory, ss_map_host: cache slots there would be slower than the host copy's zero-copy)
+    const unsigned long long ssw = ss_on_ ? ss_want_.load() & ~(1ull << cur_slot_) & ss_mapped_.load() & ~ss_host_ : 0ull;
     static const bool reseed_on = env_int("FLASH_EC_RESEED", 1) != 0;
     const bool reseed = reseed_on && lend_rows_ > 0;  // (Qwen4 one-rank chunk-buffer lending only)
     std::vector<int> seed_slots;
@@ -5688,11 +5760,24 @@ void Worker::ss_release(int s) {
 // synchronously and before any access: the cache slots out of the table (pending copies waited for), the table update
 // and the zeroing of the whole block on the work stream, then a sync (callers write the state on other streams too)
 void Worker::ss_claim(int s) {
+    // [dyn-slots-r3] a lazy block is backed before its slot's first touch (the driver maps it on every rank in acquire_slot and
+    // falls back to a reuse or a queue when it cannot); this is the last line for any other path
+    // [dyn-slots-r3fix] (review L4) such a path is logged (it should not exist) and degrades: VRAM as in acquire_slot, else the
+    // block in host memory (slower, never a fault). Only with neither device nor pinned host memory left does the process stop
+    // (touching the unbacked range would fault)
+    if (!ss_backed(s) && s < (int)ss_vr_.size()) {
+        fprintf(stderr, "[flash] GPU%d: slot %d used before its lazy state block was backed (a path outside acquire_slot): backing it "
+                "now\n", dev_, s);
+        if (!ss_map(s) && !ss_map_host(s))
+            CHECK(false, "flash: GPU%d: slot %d's state block could not be backed (no VRAM and no pinned host memory)", dev_, s);
+    }
     if (!ss_on_ || s < 0 || s >= (int)ss_regs_.size()) return;
     const unsigned long long b = 1ull << s;
     ss_want_ &= ~b;
     if (!(ss_taken_ & b)) return;
     CUDA_CHECK(cudaSetDevice(dev_));
+    const auto tc0 = std::chrono::steady_clock::now();  // [dyn-slots-r0] (the claim's cost: qe_slot_counters)
+    const long long ev0 = ss_evicted_;
     // (launches still queued on st_ read the old table / slot bytes: the table update and the zeroing are queued after them)
     for (auto& sl : ec_slots_) {
         if (sl.ss != s || !sl.live) continue;
@@ -5711,6 +5796,108 @@ void Worker::ss_claim(int s) {
     CUDA_CHECK(cudaMemsetAsync(ss_regs_[s].first, 0, ss_regs_[s].second, st_));
     CUDA_CHECK(cudaStreamSynchronize(st_));
     ss_claims_++;
+    const long long us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tc0).count();
+    ss_claim_n_.fetch_add(1, std::memory_order_relaxed);
+    ss_claim_us_.fetch_add(us, std::memory_order_relaxed);
+    if (us > ss_claim_max_us_.load(std::memory_order_relaxed)) ss_claim_max_us_.store(us, std::memory_order_relaxed);
+    ss_claim_drop_.fetch_add(ss_evicted_ - ev0, std::memory_order_relaxed);
+}
+
+// [dyn-slots-r3] back slot s's lazy block: room from resident expert chunks first when the card has less free than the block plus
+// the VRAM low mark (vram_reclaim: chunks to host; never dalloc, which would drop every cached graph), then its chunk mapped and
+// zeroed on the work stream. false: no VRAM for it (nothing kept; the driver unmaps the ranks that did map, then reuses or queues).
+// The driver asks every rank ss_can_back first (review M2), so a rank moves groups only when every rank can back the block.
+// [dyn-slots-r3fix] (review M3) refused when the moves leave less free than the block plus half the low mark (else the map
+// pushes the out-of-memory to the next graph / workspace allocation). Only the owning card maps it (review L1).
+// FLASH_TEST_SLOT_MAP_FAIL=<rank> (test only): that rank's ss_can_back says no (before any move; review L8: the TP path where
+// the other ranks would have moved groups). FLASH_TEST_SLOT_MAP_FAIL_LATE=<rank>: that rank refuses here, after its moves
+bool Worker::ss_map(int s) {
+    if (s < 0 || s >= (int)ss_vr_.size() || ss_backed(s) || ss_vr_[s].empty()) return true;
+    CUDA_CHECK(cudaSetDevice(dev_));
+    const auto t0 = std::chrono::steady_clock::now();
+    qe_vmm::Range& r = ss_vr_[s];
+    static const size_t low = (size_t)env_int("FLASH_VRAM_LOW_MB", 128) << 20;
+    static const int test_late = env_int("FLASH_TEST_SLOT_MAP_FAIL_LATE", -1);
+    size_t moved = 0;
+    for (int i = 0; i < 4; i++) {  // (vram_reclaim moves in bounded steps)
+        const size_t fr = free_bytes();
+        if (fr >= r.total + low) break;
+        const size_t m = vram_reclaim(r.total + low - fr, i ? nullptr : "a conversation slot's state block is backed");
+        if (!m) break;
+        moved += m;
+    }
+    ss_map_moved_.fetch_add((long long)moved, std::memory_order_relaxed);  // (counted refused or not: the moves happened)
+    size_t add = 0;
+    const size_t fr = free_bytes();
+    const bool room = fr >= r.total + low / 2 && test_late != p_.rank;
+    if (!room || !r.map_upto(r.total, st_, &add, false)) {
+        r.release_above(0);
+        (void)cudaGetLastError();
+        fprintf(stderr, "[flash] GPU%d: slot %d's state block (%.0f MB) not backed: %.0f MB free after moving %.0f MB of expert groups%s\n", dev_, s,
+                r.total / 1048576.0, free_bytes() / 1048576.0, moved / 1048576.0,
+                test_late == p_.rank ? " (FLASH_TEST_SLOT_MAP_FAIL_LATE)" : !room ? " (below the block plus half the low mark)" : "");
+        return false;
+    }
+    wbytes_ += add;
+    ss_mapped_ |= 1ull << s;
+    const long long us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    ss_map_n_.fetch_add(1, std::memory_order_relaxed);
+    ss_map_us_.fetch_add(us, std::memory_order_relaxed);
+    return true;
+}
+// [dyn-slots-r3fix] (review M2) what vram_reclaim could move to host now: the device-resident chunks, as far as the host margin
+// allows (vram_move keeps 2 GB of headroom), at most ss_map's 4 passes of FLASH_VRAM_STEP_MB; 0 where it would move nothing
+size_t Worker::vram_movable() {
+    if (!vadapt_ || g_vstate.load() != 0) return 0;
+    if (vtid_.load() != std::thread::id{} && !vram_owner_here()) return 0;
+    static const size_t step = std::max<size_t>(1, env_int("FLASH_VRAM_STEP_MB", 256)) << 20;
+    size_t dev = 0;
+    for (const auto& c : vch_) dev += c.host ? 0 : c.bytes;
+    const size_t hr = qe_hostmem::headroom(true), keep = (size_t)2 << 30;
+    return std::min({dev, hr > keep ? hr - keep : (size_t)0, 4 * step});
+}
+bool Worker::ss_can_back(int s) {
+    if (s < 0 || s >= (int)ss_vr_.size() || ss_backed(s) || ss_vr_[s].empty()) return true;
+    static const int test_fail = env_int("FLASH_TEST_SLOT_MAP_FAIL", -1);
+    if (test_fail == p_.rank) return false;
+    static const size_t low = (size_t)env_int("FLASH_VRAM_LOW_MB", 128) << 20;
+    const size_t need = ss_vr_[s].total + low, fr = free_bytes();
+    return fr >= need || fr + vram_movable() >= need;
+}
+// [dyn-slots-r3fix] (review L4) the block in pinned host memory on the card's NUMA node (the expert chunks' host side), mapped for
+// this card only; false: the host has no room for it either (the host margin and 2 GB stay free, as vram_move)
+bool Worker::ss_map_host(int s) {
+    if (s < 0 || s >= (int)ss_vr_.size() || ss_backed(s) || ss_vr_[s].empty()) return true;
+    CUDA_CHECK(cudaSetDevice(dev_));
+    qe_vmm::Range& r = ss_vr_[s];
+    if (qe_hostmem::headroom(true) < r.total + ((size_t)2 << 30)) return false;
+    CUdevice cd;
+    int numa = -1;
+    if (cuDeviceGet(&cd, dev_) == CUDA_SUCCESS) cuDeviceGetAttribute(&numa, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, cd);
+    if (!r.map_upto(r.total, st_, nullptr, false, numa < 0 ? 0 : numa)) {
+        r.release_above(0);
+        (void)cudaGetLastError();
+        return false;
+    }
+    ss_mapped_ |= 1ull << s;
+    ss_host_ |= 1ull << s;
+    fprintf(stderr, "[flash] GPU%d: slot %d's state block (%.0f MB) is in host memory (no VRAM for it): that slot decodes slower\n", dev_, s,
+            r.total / 1048576.0);
+    return true;
+}
+// undo a map of a slot that was never used (another rank refused): out of the cache first if it was lent meanwhile
+void Worker::ss_unmap(int s) {
+    if (s < 0 || s >= (int)ss_vr_.size() || !ss_backed(s) || ss_vr_[s].empty()) return;
+    CUDA_CHECK(cudaSetDevice(dev_));
+    const unsigned long long b = 1ull << s;
+    const bool want = (ss_want_.load() & b) != 0;
+    if (ss_taken_ & b) ss_claim(s);  // (cache slots out of the table, pending copies waited for)
+    if (want) ss_want_ |= b;
+    CUDA_CHECK(cudaStreamSynchronize(st_));
+    ss_mapped_ &= ~b;
+    const size_t freed = ss_vr_[s].release_above(0);
+    if (!(ss_host_ & b)) wbytes_ -= std::min(wbytes_, freed);  // (a host block was never counted)
+    ss_host_ &= ~b;
 }
 
 const Worker::EcStats& Worker::ec_stats() {
@@ -12230,6 +12417,7 @@ void Worker::selwin_report() {
 #include "flash_batch.cuh"  // batched steps over several sequence slots
 
 // FLASH_XBYTES=1: the bytes this card sent to its peers in the prefill forwards so far, per exchange kind, per prompt
+// (prefill only: xb_add counts while pf_; decode's allreduce_ll16 / batched steps are not counted, issue #80)
 // token and per token and layer of that kind (QSA kinds: per QSA layer)
 void flash::Worker::xb_report(size_t ntok) const {
     static const char* kn[8] = {"mixer RS (bf16 partials)", "MoE-input AG (xh fp16)", "MoE RS (bf16 partials)",
@@ -12239,7 +12427,7 @@ void flash::Worker::xb_report(size_t ntok) const {
     for (const Layer& L : L_) nq += L.full;
     double tot = 0, trunk_pl = 0;
     for (int k = 0; k < XB_N; k++) tot += xb_[k];
-    fprintf(stderr, "[xbytes] rank %d: %.1f MB sent to peers for %zu prompt tokens = %.1f KB/token (%d layers, %d QSA)\n", p_.rank,
+    fprintf(stderr, "[xbytes] rank %d (prefill only; decode exchanges are not counted): %.1f MB sent to peers for %zu prompt tokens = %.1f KB/token (%d layers, %d QSA)\n", p_.rank,
             tot / 1e6, ntok, ntok ? tot / ntok / 1e3 : 0.0, LAYERS, nq);
     for (int k = 0; k < XB_N; k++) {
         if (!xb_[k]) continue;

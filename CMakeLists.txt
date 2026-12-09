@@ -157,9 +157,11 @@ foreach(t flash_run_q35 qflash_q35)
   endif()
 endforeach()
 
-# CPU unit tests of the comm rules and the exchange flag protocol (no GPU): ctest
+# CPU unit tests (no GPU): ctest. (issue #92) Not here: page_out_unit (needs a path on a real disk file system and
+# src/safetensors.cpp: run by hand), gptoss_capi_unit (links the gpt-oss C API, built by src/gptoss/build.sh, not CMake)
 enable_testing()
-foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_order_unit pool_order_unit kv_disk_unit disk_eager_unit qfn_pp_plan_unit load_drop_unit host_pressure_unit w4_layout_unit)
+foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_order_unit pool_order_unit slot_policy_unit kv_disk_unit disk_eager_unit qfn_pp_plan_unit load_drop_unit host_pressure_unit w4_layout_unit
+          env_unit graph_oom_unit guard_rule_unit host_budget_unit kv_evict_unit q8_layout_unit)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.cpp)  # the Docker build stage has no tests/
     add_executable(${t} tests/${t}.cpp)
     target_include_directories(${t} PRIVATE src)
@@ -173,6 +175,16 @@ foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_ord
     endif()
   endif()
 endforeach()
+
+# [dyn-slots-r3fix] (dyn_slots_r3_review L9) qe_vmm::Range on a real card (src/vmm_lazy.h); exit 77 = skipped without a CUDA card.
+# Not on Windows (the 2.1 Windows build stays as it was; lazy slot memory is off there)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/vmm_range_unit.cpp AND NOT WIN32)
+  add_executable(vmm_range_unit tests/vmm_range_unit.cpp)
+  target_include_directories(vmm_range_unit PRIVATE src)
+  target_link_libraries(vmm_range_unit PRIVATE CUDA::cudart CUDA::cuda_driver)
+  add_test(NAME vmm_range_unit COMMAND vmm_range_unit)
+  set_tests_properties(vmm_range_unit PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 
 # GLM-5.3-Flash engine; only where src/glm is present
 # [win] not on Windows: GCC-only flags (-mtune), cuBLAS not in the Windows toolkit set, no Windows GLM target

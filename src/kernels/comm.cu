@@ -2,6 +2,9 @@
 #include "../idle_probe.cuh"  // [q35-idle] QE_IDLE_PROBE_SITE (empty unless QE_IDLE_PROBE)
 #include <type_traits>
 #include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <unordered_map>
 
 #include "comm.cuh"
 #include "watchdog.cuh"
@@ -1768,6 +1771,69 @@ void comm_begin_unit(const CommCounters& ctr, cudaStream_t st) {
     else bump_epoch_kernel<<<1, 1, 0, st>>>(ctr.epoch);
 }
 
+// [i93-nop2p] the prefill row all-reduces (allreduce_rows / rs_rows / hc_pull / rs_own kernels) end phase 1 with a
+// grid-wide spin barrier (exchange: every block waits for the GPU's last block), so the whole grid must be resident at
+// once. Up to 64 blocks of 512 threads do not fit on a small card (issue #93: RTX 5060 Ti, 36 SMs; rs_rows at 64+
+// registers holds 1-2 blocks per SM): the resident blocks spin forever and the watchdog aborts. One block per SM is
+// always resident on an otherwise idle SM (512 threads x <= 128 registers), and the kernels stride their rows over the
+// grid, so the block count is capped below the SM count. [fix201-arcap] (review M1) 1/5 of the SMs stay spare, so a
+// 1-block-per-SM variant (sm_86 OwnFin: 128 registers) still becomes resident when a few SMs are held by a kernel on
+// another stream (a single-warp wait, a decode kernel): 82 SMs -> 66 (a 3090 keeps its 64 blocks), 36 -> 29. An
+// occupancy-based cap (resident blocks per SM x SMs) is never lower for a kernel that launches at all, so it is not used.
+// (review L1) A stream made in a green context (TP ranks sharing a card, the D3 C worker's partition) has only that
+// partition's SMs: comm_stream_sms() records them, and the cap uses them. MPS active-thread limits are not seen.
+// (review M2) The first capped launch on a card logs the kernel's registers and blocks per SM (diagnostic only).
+// QE_AR_GRID_CAP (test only): 0 no cap (2.0.0 launches), 2 the SM count without spare SMs (the first #93 fix)
+static std::mutex& st_sms_mu() { static std::mutex* m = new std::mutex; return *m; }
+static std::unordered_map<cudaStream_t, int>& st_sms_map() { static auto* m = new std::unordered_map<cudaStream_t, int>; return *m; }
+static std::atomic<bool> g_st_sms_any{false};
+void comm_stream_sms(cudaStream_t st, int sms) {
+    if (!st || sms <= 0) return;
+    std::lock_guard<std::mutex> lk(st_sms_mu());
+    st_sms_map()[st] = sms;
+    g_st_sms_any.store(true);
+}
+static int stream_sms(cudaStream_t st) {
+    if (!g_st_sms_any.load(std::memory_order_relaxed)) return 0;
+    std::lock_guard<std::mutex> lk(st_sms_mu());
+    auto it = st_sms_map().find(st);
+    return it == st_sms_map().end() ? 0 : it->second;
+}
+static int ar_grid_cap(int nb, const void* fn, cudaStream_t st) {
+    static const int mode = env_int("QE_AR_GRID_CAP", 1);
+    if (mode == 0) return nb;
+    static std::atomic<int> sms[16];
+    int d = 0;
+    if (cudaGetDevice(&d) != cudaSuccess) { (void)cudaGetLastError(); return nb; }
+    int v = d >= 0 && d < 16 ? sms[d].load(std::memory_order_relaxed) : 0;
+    if (v <= 0) {
+        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d) != cudaSuccess || v <= 0) {
+            (void)cudaGetLastError();
+            return nb;
+        }
+        if (d >= 0 && d < 16) sms[d].store(v, std::memory_order_relaxed);
+    }
+    const int part = stream_sms(st);
+    const int sm = part > 0 && part < v ? part : v;
+    const int cap = mode == 2 ? sm : std::max(1, sm - sm / 5);
+    if (nb > cap && d >= 0 && d < 16) {
+        static std::atomic<bool> said[16];
+        if (!said[d].exchange(true)) {
+            cudaFuncAttributes fa{};
+            int per = -1;
+            if (cudaFuncGetAttributes(&fa, fn) != cudaSuccess) { (void)cudaGetLastError(); fa.numRegs = -1; }
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, fn, 512, 0) != cudaSuccess) { (void)cudaGetLastError(); per = -1; }
+            char ps[48] = "";
+            if (part > 0 && part < v) snprintf(ps, sizeof ps, " (this stream's partition: %d)", part);
+            fprintf(stderr, "[comm] GPU%d has %d SMs%s: the prefill all-reduce grids (grid-wide barrier) are capped at %d blocks "
+                            "(%d asked, %d SMs kept spare); first capped kernel: %d registers, %d blocks of 512 threads per SM, "
+                            "%d resident blocks\n",
+                    d, v, ps, cap, nb, sm - cap, fa.numRegs, per, per > 0 ? per * sm : -1);
+        }
+    }
+    return std::max(1, std::min(nb, cap));
+}
+
 static bool rs_rows_p2p(const Comm& c, int m, int h) {
     static const bool rs = env_set("QE_AR_RS_ROWS") ? env_int("QE_AR_RS_ROWS", true) != 0 : true;
     return rs && c.ngpu > 1 && m >= 3 * c.ngpu && m > kMaxGemvW4Tokens && c.p2p && c.prs1[0] != nullptr &&
@@ -1913,11 +1979,12 @@ void allreduce_add(float* resid, const float* partial, int m, int h, const Comm&
         const int ovb = env_int("QE_AR_OV_BLOCKS", 4);  // (read per call: in-process A/B)
         static const bool rs = env_set("QE_AR_RS_ROWS") ? env_int("QE_AR_RS_ROWS", true) != 0 : true;
         static const int allb = env_int("QE_AR_BLOCKS_ALL", 0);  // experiments
-        const int nb = std::min(m, allb ? allb : overlapped ? ovb : 64);
+        const int nb0 = std::min(m, allb ? allb : overlapped ? ovb : 64);
         if (of) {
             auto go = [&](auto pbt, auto gt) {
                 constexpr bool P = decltype(pbt)::value;
                 constexpr int GG = decltype(gt)::value;
+                const int nb = ar_grid_cap(nb0, (const void*)allreduce_rs_rows_kernel<P, GG>, st);
                 allreduce_rs_rows_kernel<P, GG><<<nb, 512, 0, st>>>(resid, partial, m, h, c, rank, ctr, norm_w,
                                                                     eps, xn, rs_off, false, of->wxn, of->v2);
             };
@@ -1933,13 +2000,13 @@ void allreduce_add(float* resid, const float* partial, int m, int h, const Comm&
             if (part_bf16) gsel(T{});
             else gsel(F{});
         } else if (rs && c.ngpu > 1 && m >= 3 * c.ngpu && part_bf16)
-            allreduce_rs_rows_kernel<true><<<nb, 512, 0, st>>>(resid, partial, m, h, c, rank, ctr, norm_w,
+            allreduce_rs_rows_kernel<true><<<ar_grid_cap(nb0, (const void*)allreduce_rs_rows_kernel<true>, st), 512, 0, st>>>(resid, partial, m, h, c, rank, ctr, norm_w,
                                                                eps, xn, rs_off, !defer, false, false, defer ? (env_int("QE_DBG_AR", 0) | (env_int("QE_AR_W16", 0) ? 16 : 0) | (env_int("QE_AR_PACE", 0) ? 32 : 0)) : 0);
         else if (rs && c.ngpu > 1 && m >= 3 * c.ngpu)
-            allreduce_rs_rows_kernel<<<nb, 512, 0, st>>>(resid, partial, m, h, c, rank, ctr, norm_w,
+            allreduce_rs_rows_kernel<<<ar_grid_cap(nb0, (const void*)allreduce_rs_rows_kernel<>, st), 512, 0, st>>>(resid, partial, m, h, c, rank, ctr, norm_w,
                                                          eps, xn, rs_off, !defer, false, false, defer ? (env_int("QE_DBG_AR", 0) | (env_int("QE_AR_W16", 0) ? 16 : 0) | (env_int("QE_AR_PACE", 0) ? 32 : 0)) : 0);
         else
-            allreduce_rows_kernel<<<nb, 512, 0, st>>>(resid, partial, m, h, c, rank, ctr, norm_w,
+            allreduce_rows_kernel<<<ar_grid_cap(nb0, (const void*)allreduce_rows_kernel, st), 512, 0, st>>>(resid, partial, m, h, c, rank, ctr, norm_w,
                                                       eps, xn);
     }
     if (!fused && S.li >= 0) steer_fix(resid, m, h, S, norm_w, eps, xn, xh, st);
@@ -2097,10 +2164,10 @@ bool allreduce_add_hc(float* R, const float* inj, const float* partial, int m, i
     for (int g = 0; g < c.ngpu; g++) stg = stg && c.pstage[g] && c.prs2[g];
     if (stg) {
         static const bool flat = env_int("FLASH_AR_FLAT", 1);  // perf F.3 (0: one row per block in the pull phase)
-        allreduce_hc_pull_kernel<<<std::min(m, blocks), 512, 0, st>>>(R, partial, m, h, c, rank, ctr, inj, own_rows, flat);
+        allreduce_hc_pull_kernel<<<ar_grid_cap(std::min(m, blocks), (const void*)allreduce_hc_pull_kernel, st), 512, 0, st>>>(R, partial, m, h, c, rank, ctr, inj, own_rows, flat);
         return true;
     }
-    const int nb = std::min(m, blocks);
+    const int nb = ar_grid_cap(std::min(m, blocks), (const void*)allreduce_rs_rows_kernel<false, -1, true>, st);
     static const int w16 = env_int("FLASH_AR_W16", 0) ? 16 : 0;  // 16-byte P2P stores in phase 1 (and the sums)
     allreduce_rs_rows_kernel<false, -1, true><<<nb, 512, 0, st>>>(R, partial, m, h, c, rank, ctr, nullptr, 0.f, nullptr, 0,
                                                                   true, false, false, w16, inj, own_rows);
@@ -2118,7 +2185,7 @@ void allreduce_rs_own(float* out, const float* partial, int m, int h, const Comm
                       cudaStream_t st, bool overlapped) {
     CHECK(rs_own_ok(c, m, h) && (h / 4) % kCommBlocks == 0, "allreduce_rs_own %dx%d", m, h);
     if (qe_fault_skip(rank, "ar")) return;  // test only (QE_FAULT_SKIP_AR_RANK): this rank skips the collective
-    const int nb = std::min(m, overlapped ? env_int("QE_AR_OV_BLOCKS", 4) : 64);
+    const int nb = ar_grid_cap(std::min(m, overlapped ? env_int("QE_AR_OV_BLOCKS", 4) : 64), (const void*)rs_own_kernel, st);
     rs_own_kernel<<<nb, 512, 0, st>>>(out, partial, m, h, c, rank, ctr);
 }
 

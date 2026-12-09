@@ -15,6 +15,7 @@
 
 #include "dsv4.h"
 #include "../steer.h"
+#include "../gpu_diag.h"
 
 using namespace dsv4;
 using qsteer::SteerSel;
@@ -262,6 +263,7 @@ void apply(H* h, const SteerSel& s) { set_steer(h->e, s.vec, s.mode, s.lo, s.hi,
 extern "C" {
 // args: "--gguf DIR [--ctx N] [--dspark 0|1] ..."; null on a bad argument (message on stderr)
 void* dsv4_create(const char* args) {
+    qe_diag::install_fatal_handler();  // a native backtrace on SIGSEGV & co. (issue #3, #83), then Python's faulthandler
     H* h = new H();
     h->o.dspark = 1;
     h->o.dspark_tau = 0.5f;    // measured best (R16-R23 duel config)

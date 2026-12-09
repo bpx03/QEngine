@@ -194,6 +194,9 @@ void comm_begin_unit2(const CommCounters& ctr, unsigned* xep, cudaStream_t st);
 // [q35-ear] the next decode allreduce_add (LL16 MODE 1 split kernel) of this host thread waits for the producer's
 // nblk blocks on cnt[0] (cnt[1]: AR block arrivals; both reset by the AR): launch it beside the producer
 void allreduce_set_early(unsigned* cnt, int nblk);
+// [fix201-arcap] (review L1) a stream made in a green context: its SM count, so the grid-barrier all-reduce cap uses the
+// partition, not the whole card
+void comm_stream_sms(cudaStream_t st, int sms);
 void allreduce_add(float* resid, const float* partial, int m, int h, const Comm& c, int rank,
                    const CommCounters& ctr, cudaStream_t st, const bf16* norm_w = nullptr,
                    float eps = 0.f, bf16* xn = nullptr, int ll_idx = -1, bool overlapped = false,

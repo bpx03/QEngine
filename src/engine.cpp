@@ -12,6 +12,7 @@
 #include "snap_policy.h"
 #include "disk_eager.h"
 #include "pool_order.h"
+#include "slot_policy.h"
 #include "kernels/comm_cache.h"
 
 #include <array>
@@ -712,11 +713,19 @@ void Engine::plan_slots(int main_cap) {
     if (env_int("QE_SNAP_ASYNC", 1) != 0) pool_->run([&](int r) { workers_[r]->snap_init(); });
     std::vector<size_t> c0(workers_.size()), f0(workers_.size());
     for (size_t r = 0; r < workers_.size(); r++) c0[r] = workers_[r]->cache_bytes, f0[r] = workers_[r]->free_bytes();
-    pool_->run([&](int r) { workers_[r]->add_slot(); });
+    // [dyn-slots-r5] lazy slot state: slots 1..n-1 cost nothing at load (no slot-count fit); their state comes from the pool's
+    // top on first use. Needs the VMM pool (QE_VRAM_ADAPT); QE_SLOT_LAZY=0 / QE_DYN_SLOTS=0 (or FLASH_DYN_SLOTS=0): 2.0
+    // [dyn-slots-r45fix] (review H1) slot 0 is a lazy range too, mapped now: give_back may return it when it is empty and not
+    // selected (a conversation in another slot then reaches the one-slot context)
+    lazy_slots_ = lazy_slots_want(nslots);
+    pool_->run([&](int r) {
+        workers_[r]->add_slot(lazy_slots_);
+        if (lazy_slots_) CHECK(workers_[r]->slot_map(0), "slot 0's state: out of memory");  // (as 2.0's allocation at load)
+    });
     seqs_.push_back(Seq{});
     size_t slot_each = 0;
+    int fit_n = nslots;
     {
-        int fit_n = nslots;
         for (size_t r = 0; r < workers_.size(); r++) {
             // (the device's cost: the free memory a slot takes, allocation rounding of its small buffers included)
             const size_t fr = workers_[r]->free_bytes();
@@ -732,15 +741,40 @@ void Engine::plan_slots(int main_cap) {
                 printf("slot fit GPU%d: %.2f GB free after one slot, %.2f GB kept (reserve + 32K pool at %zu B/token), %.0f MB per slot -> %d\n",
                        workers_[r]->device, fr / 1e9, keep / 1e9, workers_[r]->slot_token_bytes(), per / 1048576.0, fit_n);
         }
-        if (fit_n < nslots && vram_adapt_) {
+        if (fit_n < nslots && vram_adapt_ && !lazy_slots_) {
             printf("sequence slots: %d -> %d to fit the cards' memory (%.0f MB of state per slot and card; QE_MAX_SEQS sets it)\n",
                    nslots, std::max(1, fit_n), slot_each / 1048576.0);
             nslots = std::max(1, fit_n);
         }
     }
     for (int i = 1; i < nslots; i++) {
-        pool_->run([&](int r) { workers_[r]->add_slot(); });
+        pool_->run([&](int r) { workers_[r]->add_slot(lazy_slots_); });
         seqs_.push_back(Seq{});
+    }
+    if (lazy_slots_) {  // (a card without a reserve allocated them: every slot backed now, as 2.0)
+        bool all = true;
+        for (auto& w : workers_) all = all && w->slot_lazy_bytes() > 0;
+        if (!all) {
+            // [dyn-slots-r45fix] (review L8a) as 2.0's fit: the slots that fit (fit_n) and map; the first refusal ends the count
+            int n = 1;
+            for (int i = 1; i < std::min(nslots, std::max(1, fit_n)); i++, n++) {
+                std::vector<char> ok(workers_.size(), 0);
+                pool_->run([&](int r) { ok[r] = workers_[r]->slot_map(i); });
+                if (std::find(ok.begin(), ok.end(), 0) != ok.end()) {
+                    pool_->run([&](int r) { workers_[r]->slot_unmap(i); });
+                    break;
+                }
+            }
+            if (n < nslots) {
+                printf("sequence slots: %d -> %d to fit the cards' memory (a card has no VMM reserve for the slot state; QE_MAX_SEQS "
+                       "sets it)\n", nslots, n);
+                nslots = n;
+                seqs_.resize(nslots);
+            }
+            lazy_slots_ = false;
+        } else
+            printf("dynamic slots: %d slots, slot 0's state allocated, the others (%.0f MB per card each) backed from the KV pool's "
+                   "top on first use (QE_SLOT_LAZY=0: all at load)\n", nslots, workers_[0]->slot_lazy_bytes() / 1048576.0);
     }
     // VRAM left outside the KV pool, per card in worker order: "1.5" for every card or a list
     // "1.5,3,1.5" (more room on the card driving the desktop); a short list repeats its last value
@@ -989,6 +1023,36 @@ void Engine::plan_slots(int main_cap) {
                "serves the requested context\n", max_ctx_, dfl_req_);
     pool_->run([&](int r) { workers_[r]->alloc_pool(pool_tokens_); });
     pool_tokens0_ = pool_tokens_;
+    if (lazy_slots_) {  // [dyn-slots-r5] the budget: the pool as mapped now (with one slot backed)
+        pool_start_tokens_ = pool_tokens_;
+        pool_start_end_.assign(workers_.size(), 0);
+        bool vmm = true;
+        for (size_t r = 0; r < workers_.size(); r++) {
+            pool_start_end_[r] = workers_[r]->pool_vr_.mapped_bytes();
+            vmm = vmm && workers_[r]->pool_vmm();
+        }
+        if (!vmm) {
+            // [dyn-slots-r45fix] (review L8b) no grow can shrink a plain pool: lazy off; the slots that still map while every card
+            // keeps its reserve are backed now, the count is cut there (the server sees the real count, as 2.0's fit)
+            lazy_slots_ = false;
+            int n = 1;
+            for (; n < nslots; n++) {
+                bool room = true;
+                for (size_t r = 0; r < workers_.size(); r++)
+                    room = room && workers_[r]->free_bytes() >= workers_[r]->slot_lazy_bytes() + reserve[r];
+                std::vector<char> ok(workers_.size(), 0);
+                if (room) pool_->run([&](int r) { ok[r] = workers_[r]->slot_map(n); });
+                if (!room || std::find(ok.begin(), ok.end(), 0) != ok.end()) {
+                    pool_->run([&](int r) { workers_[r]->slot_unmap(n); });
+                    break;
+                }
+            }
+            printf("dynamic slots off: the KV pool is one plain allocation (no VMM chunks to give back): %d of %d sequence slots backed "
+                   "from the memory left\n", n, nslots);
+            if (n < nslots) seqs_.resize(nslots = n);
+        } else
+            printf("dynamic slots: KV pool %zu tokens with 1 slot backed, %zu with all %d\n", pool_tokens_, ceiling_for(nslots), nslots);
+    }
     if (vram_adapt_) {
         // out of memory on a worker thread (a GEMM workspace, a buffer, a graph) while the engine thread waits for the step:
         // the cached graphs of that card first, then the KV pool's chunks past every region (VRAM taken by others)
@@ -1222,6 +1286,7 @@ bool Engine::ensure_cap(int s, int need, const std::vector<int>& protect, Room m
     while (true) {
         if (try_grow(s, want) || try_grow(s, floor)) return true;
         if (drop_lru_prefix()) continue;
+        if (give_back(s)) continue;  // [dyn-slots-r5] empty slots' state back to the pool first
         if (!evict_one(s, protect)) break;
     }
     // nothing left to evict: the active slots give back their floor too, and s takes the most
@@ -1757,9 +1822,19 @@ bool Engine::can_admit(int n) {
     }
     for (auto& p : pres_) used += units(p.n);
     const size_t need = used + units(std::min<size_t>((size_t)n + ah, max_ctx_));
+    if (slot && n <= max_ctx_ && need > pool_tokens_) give_back(-1);  // [dyn-slots-r5] (lazy: empty slots' state back first)
     if (slot && n <= max_ctx_ && need > pool_tokens_ && pool_tokens_ < pool_tokens0_)
         pool_regrow_now(need);  // (a pool shrunk under VRAM pressure: back first, as far as the memory is free again)
-    return slot && n <= max_ctx_ && need <= pool_tokens_;
+    // [dyn-slots-r45fix] (review H1) lazy: idle conversations are evictable (left out of used), and so is their slot state: the
+    // start evicts them and give_back returns their state, so the pool can reach the ceiling with only the active slots and
+    // the new one backed (VRAM taken by others stays subtracted: admit_pool)
+    size_t room = pool_tokens_;
+    if (lazy_slots_ && slot && n <= max_ctx_ && need > room) {
+        int na = 0;
+        for (size_t i = 0; i < seqs_.size(); i++) na += seqs_[i].active || pf_of(i) || (int)i == bg_.slot;
+        room = slotp::admit_pool(pool_tokens_, pool_tokens0_, ceiling_for(na + 1));
+    }
+    return slot && n <= max_ctx_ && need <= room;
 }
 
 unsigned* Engine::mask_buffer(int slot) {
@@ -1841,6 +1916,17 @@ bool Engine::logits_read(int slot, int row, float* out) {
 }
 
 void Engine::use_slot(int i) {
+    if (lazy_slots_ && !workers_[0]->slot_backed(i)) {  // [dyn-slots-r5] never expected: every path picks a backed slot
+        fprintf(stderr, "[qengine] BUG: slot %d selected without its state: backing it now\n", i);
+        if (!back_slot(i, "selected without its state")) {
+            // [dyn-slots-r45fix] (review M1) degrade, never abort: the selected slot (always backed) stays selected. The callers
+            // that reach this restore an earlier selection of a slot that was empty when its state went back (nothing runs
+            // there); every slot that holds or runs a conversation is backed
+            CHECK(cur_ >= 0, "slot %d selected without its state, no memory to back it", i);  // (only before the first select)
+            fprintf(stderr, "[qengine] slot %d has no state and no memory to back it: slot %d stays selected\n", i, cur_);
+            return;
+        }
+    }
     if (mkv_slot_ >= 0 && i != mkv_slot_) mkv_catch_up();  // [q27-mtpkv-defer] (while its slot is still bound)
     lk_slot_ = -1;  // the device lookup history is the current sequence's
     cur_ = i;
@@ -3756,8 +3842,12 @@ void Engine::snap_host_wait() {
 // (3) the slot that last served the same conversation key, (4) an empty slot (largest first),
 // else the slot with the least cached context (prefixes held by other slots are copied over). Slots must have room for the prompt plus a reasonable answer.
 int Engine::pick_slot(const int* ids, int n, int k, unsigned long long affinity) {
-    // any idle slot fits: regions grow on demand (the pool decides what is evicted)
-    auto fits = [&](const Seq& q, int) { return !q.active && n + k + 1 <= max_ctx_; };
+    // any idle slot fits: regions grow on demand (the pool decides what is evicted). [dyn-slots-r5] lazy: a backed slot only
+    // (an unbacked one is taken only by dyn_pick's grow)
+    auto fits = [&](const Seq& q, int) {
+        return !q.active && n + k + 1 <= max_ctx_ && (!lazy_slots_ || workers_[0]->slot_backed((int)(&q - seqs_.data())));
+    };
+    pick_own_ = true;  // (steps 1-3: the conversation's own slot)
     const long long sk = steer_key();  // cached states of another steering key are not reusable
     int best = -1;
     for (int i = 0; i < (int)seqs_.size(); i++) {
@@ -3781,6 +3871,16 @@ int Engine::pick_slot(const int* ids, int n, int k, unsigned long long affinity)
             }
     }
     if (best >= 0) return best;
+    if (lazy_slots_) {  // [dyn-slots-r5] its key's last slot as below, else the dynamic-slot rule, else the overwrite order below
+        if (affinity)
+            for (int i = 0; i < (int)seqs_.size(); i++)
+                if (seqs_[i].affinity == affinity && fits(seqs_[i], 0) && (best < 0 || seqs_[i].used > seqs_[best].used)) best = i;
+        if (best >= 0) return best;
+        pick_own_ = false;
+        const int d = dyn_pick(n, k);
+        if (d >= 0) return d;
+    }
+    pick_own_ = false;
     for (int extra : {4096, 0}) {
         if (affinity)
             for (int i = 0; i < (int)seqs_.size(); i++)
@@ -3805,6 +3905,7 @@ int Engine::pick_slot(const int* ids, int n, int k, unsigned long long affinity)
         }
         if (best >= 0) return best;
     }
+    if (lazy_slots_) return -1;  // [dyn-slots-r5] every backed slot runs and no slot could be backed: the request waits
     CHECK(false, "prompt of %d tokens does not fit any slot", n);
     return 0;
 }
@@ -3979,6 +4080,11 @@ int Engine::start_begin(const int* ids, int n, int k, unsigned long long affinit
     const auto t0 = now();
     const long long sk = steer_key();  // this request's steering (set_steering): its cached states only
     const int slot = pick_slot(ids, n, k, affinity);
+    if (slot < 0) {  // [dyn-slots-r5] (lazy slots: none free and none could be backed) the server retries
+        if (!concurrent_)
+            for (size_t i = 0; i < seqs_.size(); i++) seqs_[i].active = was_active[i];
+        return -1;
+    }
     if (pf_of(slot)) {  // never expected (release drops an abandoned prompt): its stale prompt must not serve this one
         fprintf(stderr, "[qengine] BUG: slot %d still had a prompt in flight at a new start: dropped\n", slot);
         pfs_.erase(pfs_.begin() + (pf_of(slot) - pfs_.data()));
@@ -4023,6 +4129,7 @@ int Engine::start_begin(const int* ids, int n, int k, unsigned long long affinit
     const unsigned long long prev_aff = q.affinity;
     q.hint = hint;
     q.plen = n;
+    q.turns = pick_own_ && victim > 0 ? std::max(1, q.turns) + 1 : 1;  // [dyn-slots-r5] (its own slot again: it came back)
     q.used = ++tick_;
     q.last_s = mono_s();
     q.affinity = affinity;
@@ -4226,9 +4333,13 @@ int Engine::start_begin(const int* ids, int n, int k, unsigned long long affinit
         if (!concurrent_)  // the running sequences go on (non-concurrent callers step their single sequence)
             for (size_t i = 0; i < seqs_.size(); i++)
                 if ((int)i != slot) seqs_[i].active = was_active[i];
-        if (prev_cur >= 0 && prev_cur != slot) {
-            use_slot(prev_cur);
-            resync(seqs_[prev_cur], prev_cur);
+        // [dyn-slots-r45fix] (review M1) ensure_cap's give_back may have returned prev_cur's state (it was empty): then slot 0
+        // when backed, else this start's slot stays selected (restore_pick); never a slot without its state
+        const int back = slotp::restore_pick(prev_cur, slot, !lazy_slots_ || workers_[0]->slot_backed(prev_cur),
+                                             !lazy_slots_ || workers_[0]->slot_backed(0));
+        if (back != slot) {
+            use_slot(back);
+            if (back == prev_cur) resync(seqs_[prev_cur], prev_cur);
         }
         return -1;
     }
@@ -5515,9 +5626,13 @@ bool Engine::pool_shrink(size_t ceil_tokens) {
     size_t freed = 0;
     for (auto& w : workers_) freed = std::max(freed, w->pool_release_above(nc * w->slot_token_bytes()));
     pool_tokens_ = nc;
-    fprintf(stderr, "[qengine] VRAM pressure: KV pool %zu -> %zu tokens (%.0f MB per card freed, %d idle conversation%s archived, "
-            "%.0f ms); grows back once the memory is free\n", p0, nc, freed / 1048576.0, evicted, evicted == 1 ? "" : "s",
-            (vnow_s() - t0) * 1e3);
+    if (shrink_why_)  // [dyn-slots-r5] a slot's state takes the room
+        fprintf(stderr, "[qengine] slots: KV pool %zu -> %zu tokens for %s (%.0f MB per card freed, %d idle conversation%s archived, "
+                "%.0f ms)\n", p0, nc, shrink_why_, freed / 1048576.0, evicted, evicted == 1 ? "" : "s", (vnow_s() - t0) * 1e3);
+    else
+        fprintf(stderr, "[qengine] VRAM pressure: KV pool %zu -> %zu tokens (%.0f MB per card freed, %d idle conversation%s archived, "
+                "%.0f ms); grows back once the memory is free\n", p0, nc, freed / 1048576.0, evicted, evicted == 1 ? "" : "s",
+                (vnow_s() - t0) * 1e3);
     return true;
 }
 
@@ -5570,6 +5685,207 @@ bool Engine::pool_regrow_now(size_t need_tokens) {
     vregrow_t_ = vnow_s();
     vregrow_og_ = vog_last_;  // (review R4-L5: the hysteresis compares against the growth at this regrow)
     return true;
+}
+
+// ---------------------------------------------------------------- [dyn-slots-r5] dynamic slots (lazy slot state)
+// [dyn-slots-r45fix] (review M2) the decision in one place: plan_slots makes it, dfl_init's memory check charges one slot by it
+bool Engine::lazy_slots_want(int nslots) const {
+#ifdef _WIN32
+    const bool win = true;   // (device VMM under WDDM untested for the slot state: as the Qwen4 lazy blocks)
+#else
+    const bool win = false;
+#endif
+    bool vmm = true;
+    for (auto& w : workers_) vmm = vmm && qe_vmm::supported(w->device);
+    return nslots > 1 && vram_adapt_ && vmm && !win && env_int("QE_SLOT_LAZY", 1) != 0 &&
+           env_int("QE_DYN_SLOTS", env_int("FLASH_DYN_SLOTS", 1)) != 0;
+}
+size_t Engine::ceiling_for(int nb) const {
+    if (!lazy_slots_) return pool_tokens0_;
+    size_t c = pool_start_tokens_;
+    for (size_t r = 0; r < workers_.size(); r++) {  // (whole chunks of the start's mapping, minus nb - 1 slots' state)
+        const Worker& w = *workers_[r];
+        c = std::min(c, slotp::pool_ceiling_card(pool_start_end_[r], nb, w.slot_lazy_bytes(), w.pool_chunk(), w.slot_token_bytes()));
+    }
+    return c / 1024 * 1024;
+}
+int Engine::slots_backed() const {
+    int n = 0;
+    for (size_t i = 0; i < seqs_.size(); i++) n += workers_[0]->slot_backed((int)i);
+    return n;
+}
+bool Engine::back_slot(int s, const char* why) {
+    if (!lazy_slots_ || workers_[0]->slot_backed(s)) return true;
+    auto refuse = [&](const char* what) {
+        n_dmap_refused_++;
+        if (vnow_s() - dmap_refused_log_t_ >= 60) {
+            fprintf(stderr, "[qengine] slots: grow refused for slot %d (%s): an idle slot is reused, else the request waits (%lld refusals so "
+                    "far)\n", s, what, n_dmap_refused_);
+            dmap_refused_log_t_ = vnow_s();
+        }
+        return false;
+    };
+    if (!workers_[0]->pool_vmm()) return refuse("the KV pool is one allocation");
+    const int nb = slots_backed();
+    const size_t c = ceiling_for(nb + 1), floor = std::min(pool_start_tokens_, (size_t)32768 + slack_);
+    if (c < floor) return refuse("the pool would drop below 32K tokens");
+    const double t0 = vnow_s();
+    const size_t p0 = pool_tokens_;
+    finish();
+    std::vector<char> ok(workers_.size(), 0);
+    static const int fail_n = env_int("QE_TEST_SLOT_MAP_FAIL", 0);  // (tests: every fail_n-th grow refused after the pool shrank)
+    static int tries = 0;
+    // [dyn-slots-r45fix] (review L10) when every card already has the slot's state free next to its reserve, the map goes
+    // first: a refused map then costs no compaction or eviction (and no regrow that could fail); the shrink follows
+    bool map_first = pool_tokens_ > c && fail_n == 0;
+    for (size_t r = 0; r < workers_.size() && map_first; r++)
+        map_first = workers_[r]->free_mem() >= workers_[r]->slot_lazy_bytes() + reserve_min_;
+    if (map_first) {
+        pool_->run([&](int r) { ok[r] = workers_[r]->slot_map(s); });
+        if (std::find(ok.begin(), ok.end(), 0) != ok.end()) {  // all cards or none (the pool is untouched)
+            pool_->run([&](int r) { workers_[r]->slot_unmap(s); });
+            return refuse("no card memory for its state");
+        }
+    }
+    if (pool_tokens_ > c) {
+        shrink_why_ = "a slot's state";
+        const bool sh = pool_shrink(c);
+        shrink_why_ = nullptr;
+        if (!sh || pool_tokens_ > c) {
+            if (map_first) pool_->run([&](int r) { workers_[r]->slot_unmap(s); });
+            if (pool_tokens_ < p0) pool_regrow((p0 - pool_tokens_) * workers_[0]->slot_token_bytes() * 2);
+            return refuse("the pool's top holds running conversations");
+        }
+    }
+    const bool test_fail = !map_first && fail_n > 0 && ++tries % fail_n == 0;
+    if (!map_first && !test_fail) pool_->run([&](int r) { ok[r] = workers_[r]->slot_map(s); });
+    if (!map_first && (test_fail || std::find(ok.begin(), ok.end(), 0) != ok.end())) {  // all cards or none
+        pool_->run([&](int r) { workers_[r]->slot_unmap(s); });
+        if (pool_tokens_ < p0) pool_regrow((p0 - pool_tokens_) * workers_[0]->slot_token_bytes() * 2);
+        return refuse(test_fail ? "test hook" : "no card memory for its state");
+    }
+    pool_tokens0_ = c;  // (VRAM pressure regrows up to here: the slot's state keeps its memory)
+    const long long us = (long long)((vnow_s() - t0) * 1e6);
+    n_dgrow_++;
+    n_dmaps_++;
+    dmap_us_ += us;
+    dmap_max_us_ = std::max(dmap_max_us_, us);
+    dmap_pool_mb_ += (long long)((p0 > pool_tokens_ ? p0 - pool_tokens_ : 0) * workers_[0]->slot_token_bytes() >> 20);
+    dpeak_ = std::max(dpeak_, nb + 1);
+    fprintf(stderr, "[qengine] slots: grow to %d of %zu (slot %d; %s; KV pool %zu -> %zu tokens, %.1f ms)\n", nb + 1, seqs_.size(), s, why, p0,
+            pool_tokens_, us / 1e3);
+    return true;
+}
+bool Engine::give_back(int keep) {
+    if (!lazy_slots_) return false;
+    int nb = slots_backed(), given = 0;
+    const size_t p0 = pool_tokens_;
+    std::string list;
+    // [dyn-slots-r45fix] (review H1) slot 0 goes back too when it is empty and not selected (a lazy range since the fix; the
+    // warm-up graphs use its fixed addresses, slot_map re-initialises it); never the selected slot or `keep`
+    auto may = [&](int j) {
+        const Seq& x = seqs_[j];
+        bool rel = true;
+        for (auto& w : workers_) rel = rel && w->slot_releasable(j);
+        return slotp::give_back_may(j == keep, j == cur_, workers_[0]->slot_backed(j), rel,
+                                    x.active || x.paused || x.pos > 0 || !x.seq.empty() || pf_of(j) || bg_.slot == j);
+    };
+    {   // (review L7) nothing in flight touches a slot whose state goes back (a batch it was dropped from included)
+        bool any = false;
+        for (int j = 0; j < (int)seqs_.size() && !any && nb > 1; j++) any = may(j);
+        if (!any) return false;
+        finish();
+    }
+    for (int j = (int)seqs_.size() - 1; j >= 0 && nb > 1; j--) {
+        Seq& x = seqs_[j];
+        if (!may(j)) continue;
+        if (x.max_t > 0 || x.pre >= 0) {  // (an empty slot's region holds nothing)
+            detach(j);
+            place(j, x.off, 0);
+        }
+        pool_->run([&](int r) { workers_[r]->slot_unmap(j); });
+        nb--, given++;
+        n_dshrink_++;
+        list += (list.empty() ? "" : ", ") + std::to_string(j);
+    }
+    if (!given) return false;
+    pool_tokens0_ = ceiling_for(nb);
+    if (pool_tokens_ < pool_tokens0_) pool_regrow((pool_tokens0_ - pool_tokens_) * workers_[0]->slot_token_bytes() * 2);
+    fprintf(stderr, "[qengine] slots: back to %d of %zu (empty slot%s %s: state to the KV pool; pool %zu -> %zu tokens)\n", slots_backed(),
+            seqs_.size(), given > 1 ? "s" : "", list.c_str(), p0, pool_tokens_);
+    return pool_tokens_ > p0;
+}
+// a conversation that reuses nothing of its own (pick_slot after its own-state steps): src/slot_policy.h steps 1-6. A backed
+// slot without a conversation is taken; a grow while the pool keeps every resident conversation (or every idle one is busy /
+// warm / would be lost); else -1: 2.0's overwrite order among the backed slots (the cheapest context first)
+int Engine::dyn_pick(int n, int k) {
+    static const double warm_s = env_double("QE_DYN_WARM_S", 10.0);
+    static const long long warm_tok = env_ll("QE_DYN_WARM_TOKENS", 4096);
+    const int S = (int)seqs_.size(), nb = slots_backed();
+    const double t = mono_s();
+    std::vector<slotp::SlotView> v(S);
+    size_t held = 0;
+    for (int j = 0; j < S; j++) {
+        const Seq& q = seqs_[j];
+        slotp::SlotView& x = v[j];
+        x.conv = q.pos > 0;
+        x.active = q.active || pf_of(j);
+        x.claimed = x.backed = workers_[0]->slot_backed(j);
+        x.idle_s = q.last_s > 0 ? t - q.last_s : 1e9;
+        x.turns = q.turns;
+        x.tokens = q.pos;
+        x.used = q.used;
+        if (q.max_t > 0) held += units_of(q);
+    }
+    size_t held_keep = held;  // (review M3) what a grow's pool shrink cannot drop: prefixes nobody reads go first
+    for (auto& p : pres_) {
+        held += units(p.n);
+        if (p.refs > 0) held_keep += units(p.n);
+    }
+    const slotp::Scan sc = slotp::scan(v, warm_s, warm_tok);
+    const size_t want = units(std::min<size_t>((size_t)n + k + 4096, max_ctx_)), ceil1 = ceiling_for(nb + 1);
+    slotp::In in;
+    in.claimed = nb;
+    in.max = S;
+    in.claimed_free = sc.cfree >= 0;
+    in.lent_free = sc.lfree >= 0;
+    in.grow_free = sc.lfree >= 0 && slotp::grow_keeps_all(held, want, ceil1);
+    in.idle_any = sc.v_any >= 0;
+    in.idle_cold = sc.v_cold >= 0;
+    if (sc.v_cold >= 0 && nb < S) {
+        in.no_reuse = slotp::no_reuse_for(archive_budget_ > 0, false, true, false);
+        // [dyn-slots-r45fix] (review L9) below the max the cold one leaves only when its copy survives in the archive (as R4 /
+        // Flash: copy_fits); else the new conversation grows
+        if (in.no_reuse == slotp::Why::NONE) {
+            const Seq& q = seqs_[sc.v_cold];
+            size_t need = 0;
+            for (auto& w : workers_) need += w->archive_bytes(q.split, q.pos);
+            if (!slotp::copy_fits(archive_used_, 0, need, 0, ram_budget())) in.no_reuse = slotp::Why::ARCHIVE_TIGHT;
+        }
+    }
+    const slotp::Out d = slotp::decide(in);
+    if (d.pick == slotp::Pick::TAKE_FREE) {
+        n_dfree_++;
+        return sc.cfree;
+    }
+    // [dyn-slots-r45fix] (review M3) every grow reason: only when the pool's ceiling with one more slot keeps every resident
+    // conversation and the new one; else the grow's shrink would evict one (lost with the archive off): reuse / 2.0's order
+    if (d.pick == slotp::Pick::GROW && slotp::grow_keeps_all(held_keep, want, ceil1)) {
+        const char* why = d.why == slotp::Why::NOT_SHORT ? "the KV pool keeps every resident conversation" : slotp::why_text(d.why);
+        if (back_slot(sc.lfree, why)) return sc.lfree;
+    }
+    if (d.pick == slotp::Pick::QUEUE) n_dqueue_++;
+    else n_dreuse_++;
+    return -1;
+}
+int Engine::slot_counters(long long* out, int n) const {
+    const int nb = slots_backed();
+    const long long v[] = {(long long)seqs_.size(), nb, std::max(dpeak_, nb), n_dgrow_, n_dreuse_, n_dfree_, n_dqueue_, n_dshrink_,
+                           lazy_slots_ ? 1 : 0, n_dmaps_, dmap_us_, dmap_max_us_, 0, 0, 0, 0, n_dmaps_, dmap_us_, n_dmap_refused_,
+                           dmap_pool_mb_};
+    const int m = std::min<int>(n, (int)(sizeof v / sizeof v[0]));
+    for (int i = 0; i < m; i++) out[i] = v[i];
+    return m;
 }
 
 // a worker's out-of-memory while the engine thread waits for the step (no region moves now): the chunks past every
@@ -5784,6 +6100,10 @@ void Engine::decode_calibrate() {
     comm_.dxfer = pick[0];
     set_concurrent(conc0);
     reset();
+    if (lazy_slots_) {  // [dyn-slots-r5] the calibration's batched slots give their state back (slot 0 selected again first)
+        use_slot(0);
+        give_back(-1);
+    }
     if (ok) {
         // not cached (measured again at the next start): rounds that disagree, or another compute process on the cards
         // (review M2)
@@ -5878,6 +6198,8 @@ void Engine::dfl_init(const std::string& model_dir, int req_ctx) {
         nslots = (int)std::count(v.begin(), v.end(), ',') + 1;
     }
     nslots = std::max(1, nslots);
+    // [dyn-slots-r45fix] (review M2) lazy slot state: the load backs one slot (plan_slots' fit charges one), so does this check
+    const int nfixed = lazy_slots_want(nslots) ? 1 : nslots;
     std::vector<double> res(workers_.size(), 1.5);
     if (const char* e = env_str("QE_RESERVE_GB")) {
         std::stringstream ss(e);
@@ -5887,6 +6209,12 @@ void Engine::dfl_init(const std::string& model_dir, int req_ctx) {
         for (; r < res.size(); r++) res[r] = last;
     }
     const long long req = std::min<long long>(req_ctx > 0 ? req_ctx : cfg_.max_pos, cfg_.max_pos);
+    // [dyn-slots-r45fix] (user 2026-12-09) one card, auto, no --max-ctx (the server sets QE_CTX_AUTO=1): DFlash2 by default,
+    // the context is the largest that fits next to it (as dflash2, with a 32K floor: below it MTP keeps the context); an
+    // explicit --max-ctx above that fit serves MTP and the larger context (the line below says how to get DFlash2 back)
+    const bool ctx_auto = drafter_ == 2 && workers_.size() == 1 && env_int("QE_CTX_AUTO", 0) != 0;
+    const int dm = ctx_auto ? 1 : drafter_;  // (the memory check's mode)
+    const long long dfloor = ctx_auto ? 32768 : 16384;
     const bool yarn = req > cfg_.native_ctx;
     long long fit_ctx = LLONG_MAX;  // the context that would fit next to the drafter at these slots (every card)
     int bad = -1;
@@ -5907,8 +6235,8 @@ void Engine::dfl_init(const std::string& model_dir, int req_ctx) {
         const size_t per = w.slot_token_bytes() + (yarn ? w.ctx_bytes_per_pos((int)req) : w.kv4_stage_bytes_per_key()) +
                            (has_mtp() ? 4 * (size_t)(nslots + 1) : 0);
         const size_t base = (size_t)(res[r] * 1e9) +
-                            (drafter_ == 1 ? 0 : (size_t)(nslots * (double)w.slot_fixed_bytes() * 1.05) + (yarn ? w.ctx_fixed_bytes((int)req) : 0));
-        const size_t keep = base + (size_t)((drafter_ == 1 ? 16384 : req + 1024) + slack) * per;
+                            (dm == 1 ? 0 : (size_t)(nfixed * (double)w.slot_fixed_bytes() * 1.05) + (yarn ? w.ctx_fixed_bytes((int)req) : 0));
+        const size_t keep = base + (size_t)((dm == 1 ? dfloor : req + 1024) + slack) * per;
         const long long room = fr > need + base ? (long long)((fr - need - base) / per) - 1024 - (long long)slack : 0;
         fit_ctx = std::min(fit_ctx, room);
         if (fr < need + keep && bad < 0) bad = (int)r, bad_fr = fr, bad_keep = keep;
@@ -5921,18 +6249,25 @@ void Engine::dfl_init(const std::string& model_dir, int req_ctx) {
     if (bad >= 0) {
         const long long k = std::max(0LL, fit_ctx) / 1024;
         char how[160];
-        if (drafter_ != 1 && k >= 8) snprintf(how, sizeof how, "--max-ctx <= %lldK or QE_DRAFTER=dflash2", k);
-        else snprintf(how, sizeof how, "fewer slots (QE_MAX_SEQS) or QE_DRAFTER=dflash2");
+        if (dm != 1 && k >= 8)
+            snprintf(how, sizeof how, "--max-ctx <= %lldK%s or QE_DRAFTER=dflash2", k,
+                     workers_.size() == 1 ? " (or no --max-ctx: the one-card default)" : "");
+        else snprintf(how, sizeof how, nfixed < nslots ? "more free GPU memory or QE_DRAFTER=dflash2"  // (lazy: slots cost nothing at load)
+                                                       : "fewer slots (QE_MAX_SEQS) or QE_DRAFTER=dflash2");
         printf("DFlash2 drafter not loaded (QE_DRAFTER=%s): GPU%d has %.2f GB free after the weights; the drafter needs %.2f GB and "
-               "%s %.2f GB (%d slots, %lld-token context, %.1f GB reserve): MTP drafts. For DFlash2: %s\n",
+               "%s %.2f GB (%d slot state%s at load, %lld-token context, %.1f GB reserve): MTP drafts. For DFlash2: %s\n",
                drafter_ == 1 ? "dflash2" : "auto", workers_[bad]->device, bad_fr / 1e9, need / 1e9,
-               drafter_ == 1 ? "a 16K-token pool" : "the requested context and slots", bad_keep / 1e9, drafter_ == 1 ? 1 : nslots,
-               drafter_ == 1 ? 16384LL : req, res[bad], drafter_ == 1 ? "more free GPU memory" : how);
+               dm == 1 ? (ctx_auto ? "a 32K-token pool" : "a 16K-token pool") : "the requested context and slots", bad_keep / 1e9,
+               dm == 1 ? 1 : nfixed, dm == 1 || nfixed == 1 ? "" : "s", dm == 1 ? dfloor : req, res[bad],
+               dm == 1 ? "more free GPU memory" : how);
         fflush(stdout);
         dfl_st_.reset();
         return;
     }
-    dfl_req_ = drafter_ == 2 ? (int)req : 0;
+    dfl_req_ = dm == 2 ? (int)req : 0;
+    if (ctx_auto)
+        printf("DFlash2 drafter on (one card, no --max-ctx): the context is the largest that fits next to it (logged below); "
+               "--max-ctx above that serves MTP with the larger context (up to the full pool), QE_DRAFTER=mtp too\n");
     const TensorInfo& pc = dfl_st_->get("candidate_selector.predecessor_codebook");
     const TensorInfo& sc = dfl_st_->get("candidate_selector.successor_codebook");
     dfl_cb_rows_ = (int)pc.shape[0];

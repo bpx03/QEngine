@@ -5,6 +5,8 @@
 // stops group (trim only at an exact saved point), faults and the slot pool. See ink_capi.h; the prompt cache and the
 // host-RAM archive are in ink_capi_cache.cpp.
 #include "ink_capi.h"
+#include "../gpu_diag.h"
+#include "../slot_policy.h"
 
 #include <cuda_runtime.h>
 
@@ -106,13 +108,194 @@ static void move_rows(Handle& h, int src, int dst, int n) {
     h.moves++;
 }
 
+// rows slot j keeps when the pool is packed (compaction): an idle one (and `me`) its rows, a busy one the room of its next
+// step / prompt
+static int keep_rows(const Handle& h, int j, int me) {
+    const Slot& o = h.s[j];
+    const int r = o.held();
+    if (j == me || o.idle()) return r;
+    const int want = std::max(r + VR + SLACK, o.pf_done >= 0 ? (int)o.pf.size() + SLACK : 0);
+    return std::max(r, std::min(o.cap, want));
+}
+// every slot's rows to the pool's start in order, idle intervals (and me's) cut to their rows, busy ones keep the room of
+// their next step / prompt; only when they all fit below `top` with `extra` rows to spare (false: nothing moved)
+static bool compact_below(Handle& h, int me, long top, long extra) {
+    std::vector<int> ord;
+    for (size_t j = 0; j < h.s.size(); j++)
+        if (h.s[j].cap > 0) ord.push_back((int)j);
+    std::sort(ord.begin(), ord.end(), [&](int x, int y) { return h.s[x].base < h.s[y].base; });
+    long total = 0;
+    for (int j : ord) total += keep_rows(h, j, me);
+    if (total + extra > top) return false;
+    int to = 0;
+    for (int j : ord) {
+        Slot& o = h.s[j];
+        const int k = keep_rows(h, j, me), r = o.held();
+        if (k == 0) {
+            o.cap = 0;
+            continue;
+        }
+        move_rows(h, o.base, to, r);
+        o.base = to;
+        o.cap = k;
+        to += k;
+    }
+    h.compactions++;
+    return true;
+}
+
+// ---- [dyn-slots-r4] dynamic slots (lazy ring sets: Engine::back_slot / unback_slot)
+static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+bool dyn_env_on() {
+    const char* d = getenv("INK_DYN_SLOTS");
+    const char* f = getenv("FLASH_DYN_SLOTS");
+    return !((d && *d && atoi(d) == 0) || (f && *f && atoi(f) == 0));
+}
+// empty slots' ring sets back to the pool (not `me`, never the last backed one), then the pool maps back what the backed
+// ring sets leave (after a map refused under memory pressure); true when the pool grew
+static bool dyn_shrink(Handle& h, int me) {
+    if (!h.e->slot_lazy()) return false;
+    const int p0 = h.pool, b0 = h.e->slots_backed();
+    for (int j = (int)h.s.size() - 1; j >= 0; j--) {
+        const Slot& o = h.s[j];
+        if (j == me || !h.e->slot_backed(j) || !o.idle() || o.paused || o.cap > 0 || !o.toks.empty()) continue;
+        if (h.e->unback_slot(j)) h.n_shrink++;
+    }
+    h.e->pool_regrow();
+    h.pool = h.e->pool_live();
+    if (h.e->slots_backed() < b0)
+        fprintf(stderr, "inkling: slots: back to %d of %d (empty ring sets to the pool under room pressure; pool %d -> %d rows)\n",
+                h.e->slots_backed(), (int)h.s.size(), p0, h.pool);
+    return h.pool > p0;
+}
+// the grow reason in Inkling's terms (slot_policy.h's texts speak of the Qwen4 expert cache)
+static const char* grow_why(slotp::Why w) {
+    switch (w) {
+        case slotp::Why::NOT_SHORT: return "the pool keeps every resident conversation";
+        case slotp::Why::ALL_BUSY: return "every resident conversation is busy";
+        case slotp::Why::WARM: return "every idle conversation is warm";
+        default: return slotp::why_text(w);
+    }
+}
+// slot sl's ring set backed after the slot intervals are packed below the rows it leaves (with `need` rows to spare for the
+// new sequence); false: they do not fit (nothing changed) or no card memory (the pool keeps what it could map back)
+static bool dyn_grow(Handle& h, int sl, int need, const char* why) {
+    const int nb = h.e->slots_backed(), top = h.e->pool_rows_at(nb + 1), p0 = h.pool;
+    if (top < need || !compact_below(h, -1, top, need)) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!h.e->back_slot(sl)) {
+        h.pool = h.e->pool_live();
+        const double t = now_s();
+        long long c[6];
+        h.e->lazy_counters(c);
+        if (h.refused_logged == 0 || t - h.refused_log_t >= 60) {
+            fprintf(stderr, "inkling: slots: grow refused (no card memory for slot %d's ring set; pool %d -> %d rows): an idle slot is "
+                            "reused, else the request waits (%lld refusals so far)\n", sl, p0, h.pool, c[4]);
+            h.refused_log_t = t;
+            h.refused_logged = c[4];
+        }
+        return false;
+    }
+    h.pool = h.e->pool_live();
+    h.n_grow++;
+    h.peak_backed = std::max(h.peak_backed, h.e->slots_backed());
+    fprintf(stderr, "inkling: slots: grow to %d of %d (slot %d; %s; pool %d -> %d rows, %.1f ms)\n", h.e->slots_backed(), (int)h.s.size(),
+            sl, why, p0, h.pool, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    return true;
+}
+// the slot a new sequence (need rows) takes when it reuses nothing of its own: src/slot_policy.h steps 1-6 (a backed free
+// slot; grow while the pool keeps every resident row and the new one, or every idle conversation is busy / warm, or the
+// cold one would not survive whole; else reuse the least recently used cold idle conversation's slot; at the max the
+// least recently used idle one, as 2.0). A refused grow reuses an idle slot (a whole one first, then one that survives,
+// then the least recently used, whose rows 2.0's room search would have evicted for the free slot), else -1 (wait).
+// *reuse_slot: the slot's idle conversation leaves for it (archived first by the caller)
+int dyn_pick(Handle& h, int need, bool* reuse_slot) {
+    static const double warm_s = [] { const char* v = getenv("INK_DYN_WARM_S"); return v && *v ? atof(v) : 10.0; }();
+    static const long long warm_tok = [] { const char* v = getenv("INK_DYN_WARM_TOKENS"); return v && *v ? atoll(v) : 4096LL; }();
+    *reuse_slot = false;
+    const int S = (int)h.s.size(), nb = h.e->slots_backed();
+    const double t = now_s();
+    std::vector<slotp::SlotView> v(S);
+    long kept = 0;
+    for (int j = 0; j < S; j++) {
+        const Slot& o = h.s[j];
+        slotp::SlotView& q = v[j];
+        q.conv = o.cap > 0 || !o.toks.empty();
+        q.active = !o.idle();
+        q.claimed = q.backed = h.e->slot_backed(j);
+        q.idle_s = o.t_last > 0 ? t - o.t_last : 1e9;
+        q.turns = o.turns;
+        q.tokens = o.held();
+        q.used = (unsigned long long)o.use;
+        if (o.cap > 0) kept += keep_rows(h, j, -1);
+    }
+    const slotp::Scan sc = slotp::scan(v, warm_s, warm_tok);
+    slotp::In x;
+    x.claimed = nb;
+    x.max = S;
+    x.claimed_free = sc.cfree >= 0;
+    x.lent_free = sc.lfree >= 0;
+    x.grow_free = sc.lfree >= 0 && kept + need <= h.e->pool_rows_at(nb + 1);
+    x.idle_any = sc.v_any >= 0;
+    x.idle_cold = sc.v_cold >= 0;
+    if (sc.v_cold >= 0 && nb < S) {
+        x.no_reuse = slotp::no_reuse_for(srv_archive_on(), false, true, false);
+        if (x.no_reuse == slotp::Why::NONE && !srv_reuse_fits(h, sc.v_cold)) x.no_reuse = slotp::Why::ARCHIVE_TIGHT;
+    }
+    const slotp::Out d = slotp::decide(x);
+    switch (d.pick) {
+        case slotp::Pick::TAKE_FREE:
+            h.n_free++;
+            return sc.cfree;
+        case slotp::Pick::GROW: {
+            if (dyn_grow(h, sc.lfree, need, grow_why(d.why))) return sc.lfree;
+            std::vector<int> lru;   // the idle conversations, least recently used first
+            for (int j = 0; j < S; j++)
+                if (v[j].conv && !v[j].active && v[j].backed) lru.push_back(j);
+            std::sort(lru.begin(), lru.end(), [&](int a, int b) { return v[a].used < v[b].used; });
+            std::vector<slotp::FbCand> c;
+            for (int j : lru) c.push_back({j, h.s[j].archived, srv_reuse_fits(h, j)});
+            // [dyn-slots-r45fix] (review L5) none whole or surviving: the request waits while a busy slot can free room; with
+            // nothing running the least recently used one goes (2.0's room search would have evicted it)
+            bool busy = false;
+            for (int j = 0; j < S; j++) busy = busy || v[j].active;
+            const int k = slotp::ink_refused_pick(c, srv_archive_on(), busy);
+            if (k < 0) {
+                h.n_queue++;
+                return -1;
+            }
+            h.n_reuse++;
+            *reuse_slot = true;
+            return k;
+        }
+        case slotp::Pick::REUSE:
+            h.n_reuse++;
+            *reuse_slot = true;
+            return d.reuse_cold_only ? sc.v_cold : sc.v_any;
+        case slotp::Pick::QUEUE:
+            break;
+    }
+    h.n_queue++;
+    return -1;
+}
+// pool rows this many busy slots could have (every other ring set given back; the whole pool when not lazy)
+static int pool_for_busy(const Handle& h, int nbusy) {
+    if (!h.e->slot_lazy()) return h.pool;
+    return slotp::pool_for_busy(h.pool, h.e->pool_rows_at(std::max(1, nbusy)));
+}
+
 bool srv_room(Handle& h, int i, int need) {
     Slot& me = h.s[i];
-    const int P = h.pool, grow = std::max(64, ink_env_int("INK_SLOT_GROW", 2048));
-    if (need > P || need - SLACK > h.seq_max) return false;
+    const int grow = std::max(64, ink_env_int("INK_SLOT_GROW", 2048));
+    {   // [dyn-slots-r4] the pool this sequence could ever see next to the busy ones (empty / idle slots' ring sets go back)
+        int nbusy = 0;
+        for (size_t j = 0; j < h.s.size(); j++) nbusy += (int)j == i || !h.s[j].idle();
+        if (need > pool_for_busy(h, nbusy) || need - SLACK > h.seq_max) return false;
+    }
     if (me.cap >= need) return true;
     bool compacted = false;
     for (;;) {
+        const int P = h.pool;
         std::vector<std::pair<int, int>> iv;   // [base, end) of the others
         for (size_t j = 0; j < h.s.size(); j++)
             if ((int)j != i && h.s[j].cap > 0) iv.push_back({h.s[j].base, h.s[j].base + h.s[j].cap});
@@ -154,35 +337,12 @@ bool srv_room(Handle& h, int i, int need) {
         // rows, busy ones keep the room of their next step / prompt
         if (!compacted) {
             compacted = true;
-            std::vector<int> ord;
-            for (size_t j = 0; j < h.s.size(); j++)
-                if (h.s[j].cap > 0) ord.push_back((int)j);
-            std::sort(ord.begin(), ord.end(), [&](int x, int y) { return h.s[x].base < h.s[y].base; });
-            auto keep = [&](int j) {
-                const Slot& o = h.s[j];
-                const int r = o.held();
-                if (j == i || o.idle()) return r;
-                const int want = std::max(r + VR + SLACK, o.pf_done >= 0 ? (int)o.pf.size() + SLACK : 0);
-                return std::max(r, std::min(o.cap, want));
-            };
-            long total = 0;
-            for (int j : ord) total += keep(j);
-            if (total <= P) {
-                int to = 0;
-                for (int j : ord) {
-                    Slot& o = h.s[j];
-                    const int k = keep(j), r = o.held();
-                    if (k == 0) {
-                        o.cap = 0;
-                        continue;
-                    }
-                    move_rows(h, o.base, to, r);
-                    o.base = to;
-                    o.cap = k;
-                    to += k;
-                }
-                h.compactions++;
-            }
+            compact_below(h, i, P, 0);
+            continue;
+        }
+        // 3b. [dyn-slots-r4] empty slots' ring sets back to the pool (rows at its top), then try again
+        if (dyn_shrink(h, i)) {
+            compacted = false;
             continue;
         }
         // 4. evict the least recently used idle slot with rows, then try again
@@ -399,6 +559,15 @@ int pick_slot(Handle& h, const int* ids, int n, int* reuse, bool* live) {
     *reuse = br;
     *live = bl;
     return best;
+}
+// [dyn-slots-r4] a start's slot: its own reuse (held rows / snapshot) as 2.0; one that reuses nothing of its own through the
+// dynamic-slot rule (dyn_pick). INK_DYN_SLOTS=0: 2.0's pick (a slot without rows, else the least recently used idle one)
+int pick_slot_dyn(Handle& h, const int* ids, int n, int* reuse, bool* live, bool* reuse_slot) {
+    *reuse_slot = false;
+    const int best = pick_slot(h, ids, n, reuse, live);
+    if (!h.dyn || best < 0 || *reuse > 0) return best;
+    *live = false;
+    return dyn_pick(h, n + SLACK, reuse_slot);
 }
 
 int snap_min() {
@@ -749,7 +918,14 @@ extern "C" int qe_ink_default_slots(const char* devices) {
         while (*c >= '0' && *c <= '9') v = std::min(10 * v + (*c++ - '0'), 1L << 20);
         if (std::find(ids.begin(), ids.end(), v) == ids.end()) ids.push_back(v);
     }
-    return ids.size() > 1 ? 8 : 2;
+    // [dyn-slots-r4] one card with dynamic slots: 8 too (a slot's ring set is backed only while it is used, so the max costs no
+    // context: the pool fit charges one ring set); INK_DYN_SLOTS=0 / FLASH_DYN_SLOTS=0 (and Windows): 2, as 2.0
+#ifdef _WIN32
+    const bool dyn1 = false;
+#else
+    const bool dyn1 = dyn_env_on();
+#endif
+    return ids.size() > 1 || dyn1 ? 8 : 2;
 }
 // the slot count qe_create asks the engine for: INK_SLOTS (non-empty; atoi, clamped to 1..16) wins over the default
 extern "C" int qe_ink_slots(const char* devices, const char* ink_slots) {
@@ -766,6 +942,7 @@ extern "C" int qe_ink_slot_note(const char* ink_slots, int served, char* buf, in
     return k < 0 ? 0 : std::min(k, n - 1);
 }
 void* qe_create(const char* model_dir, const char* devices, int max_t, const char* split) {
+    qe_diag::install_fatal_handler();  // a native backtrace on SIGSEGV & co. (issue #3, #83), then Python's faulthandler
     (void)split;
     Handle* h = nullptr;
     try {
@@ -809,7 +986,10 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             }
         }
         h->e = new Engine(o);
-        h->pool = h->e->pool();
+        h->pool = h->e->pool_live();   // [dyn-slots-r4] (== pool() unless lazy ring sets left rows unmapped at load)
+        // [dyn-slots-r45fix] (review L6) the dynamic pick only with lazy ring sets (one card): two cards (every ring set at load)
+        // and a card where they all fit run 2.0's pick exactly (the new pick changes nothing there but small orders)
+        h->dyn = dyn_env_on() && h->e->slot_lazy();
         h->e->prepare_host_copies((size_t)512 << 20);   // [ink-srv-gap] (the first prompt-end snapshot paid a 130 ms pin)
         h->seq_max = std::min(seq, std::min(h->e->max_ctx(), h->pool - SLACK));
         h->s.resize(h->e->slots());
@@ -828,6 +1008,15 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         fprintf(stderr, "inkling: K/V pool %d rows for %d slots (%s), context per conversation %d tokens, drafter %s, %.1f KB per row\n",
                 h->pool, (int)h->s.size(), o.pool ? "INK_POOL" : "every row that fits", h->seq_max, h->e->drafter_on() ? "on" : "off",
                 h->row_bytes / 1024.0);
+        if (!dyn_env_on())
+            fprintf(stderr, "inkling: dynamic slots off (INK_DYN_SLOTS=0 / FLASH_DYN_SLOTS=0): %d fixed slots, as 2.0\n", (int)h->s.size());
+        else if (h->dyn)
+            fprintf(stderr, "inkling: dynamic slots: max %d, 1 ring set at load, the others backed on use from the pool's top rows "
+                            "(pool %d rows with 1 backed, %d with all %d; INK_DYN_SLOTS=0: 2.0's fixed slots)\n", (int)h->s.size(),
+                    h->e->pool_rows_at(1), h->e->pool_rows_at((int)h->s.size()), (int)h->s.size());
+        else
+            fprintf(stderr, "inkling: dynamic slots: %d slots, every ring set allocated at load (%s): 2.0's fixed slots and pick\n",
+                    (int)h->s.size(), h->e->cards() > 1 ? "tensor parallel" : "no lazy ring sets on this card");
         {   // [ink-pf8] the dense attention weights' form, the served context and how to switch (any card count)
             const int df = h->e->dense_form(), nc = h->e->cards();
             const char* form = df == 8 ? "int8 (GPTQ INT8 g128 from dense8.safetensors: faster, small quality loss)"
@@ -868,6 +1057,21 @@ void qe_destroy(void* p) try {
 int qe_max_context(void* p) { return ((Handle*)p)->seq_max; }
 long long qe_pool_tokens(void* p) { return ((Handle*)p)->pool; }
 int qe_num_slots(void* p) { return (int)((Handle*)p)->s.size(); }
+// [dyn-slots-r4] the dynamic-slot counters in the layout of the Qwen4 / Flash-Next library (server/engine.py pool_info, /props
+// slots_active): max, slots backed now (ring sets mapped), peak, grows, reuses, free slots taken, queued, shrinks (ring sets
+// given back), dynamic on, maps, map us sum, map us max, 0, 0, reuse archive write us sum / max, lazy maps, map us sum,
+// refused maps, pool MB given back to ring sets
+int qe_slot_counters(void* p, long long* out, int n) {
+    const Handle* h = (const Handle*)p;
+    long long c[6];
+    h->e->lazy_counters(c);
+    const int nb = h->e->slots_backed();
+    const long long v[] = {(long long)h->s.size(), nb, std::max(h->peak_backed, nb), h->n_grow, h->n_reuse, h->n_free, h->n_queue,
+                           h->n_shrink, h->dyn ? 1 : 0, c[0], c[2], c[3], 0, 0, h->n_wr_us, h->n_wr_max_us, c[0], c[2], c[4], c[5]};
+    const int k = std::min<int>(n, (int)(sizeof v / sizeof v[0]));
+    for (int i = 0; i < k; i++) out[i] = v[i];
+    return k;
+}
 int qe_vocab(void* p) { (void)p; return V; }
 
 // temperature <= 0: greedy; plain temperature: the engine's exact Gumbel-max (drafts on); [ink-samp-dev] top_k 2..64
@@ -927,9 +1131,13 @@ int qe_can_admit(void* p, int n) {
         for (const Slot& s : h->s)
             if (!s.idle()) busy += s.paused ? paused_rows(*h, s) : run_rows(*h, s);
     }
-    const long room = std::min<long>({(long)reply, (long)h->pool / 16, (long)std::max(0, h->seq_max - n - 1)});
+    // [dyn-slots-r4] lazy ring sets: the pool the busy slots and this one could have (the others' ring sets go back)
+    int nbusy = 1;
+    for (const Slot& s : h->s) nbusy += !s.idle();
+    const long pool = pool_for_busy(*h, nbusy);
+    const long room = std::min<long>({(long)reply, pool / 16, (long)std::max(0, h->seq_max - n - 1)});
     const long want = (long)n + SLACK + (busy > 0 ? room : 0);
-    return free_slot && n < h->seq_max && busy + want <= h->pool;
+    return free_slot && n < h->seq_max && busy + want <= pool;
 }
 
 // chunked group. Codes: -1 no free slot / no room (retried), -2 bad input or an engine error, -3 too long, -4 two
@@ -960,8 +1168,8 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         }
     if (num_prefills(*h) >= 2) return -4;
     int reuse = 0;
-    bool live = false;
-    const int i = pick_slot(*h, ids, n, &reuse, &live);
+    bool live = false, reuse_slot = false;
+    const int i = pick_slot_dyn(*h, ids, n, &reuse, &live, &reuse_slot);
     if (i < 0) return -1;
     Slot& s = h->s[i];
     // archprot_review2 L2 / M1: again with the slot known (an ended paused reply is in the store now; the fallback only
@@ -972,8 +1180,14 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         const auto t0 = std::chrono::steady_clock::now();
         // the slot's old conversation goes to the store first when this prompt gives most of it up
         // (a start that keeps nothing of it gives its prompt-end snapshot up: moved into the entry)
-        if (s.held() - reuse > 64 && !s.archived && archive_cheap(*h, i)) srv_archive_slot(*h, i, 0, reuse == 0);
+        // ([dyn-slots-r4] a conversation leaving for the dynamic-slot rule goes whatever its length: 2.0 kept it in its slot)
+        if (s.held() - reuse > (reuse_slot ? 0 : 64) && !s.archived && archive_cheap(*h, i)) srv_archive_slot(*h, i, 0, reuse == 0);
         const auto t1 = std::chrono::steady_clock::now();
+        if (reuse_slot) {
+            const long long us = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+            h->n_wr_us += us;
+            h->n_wr_max_us = std::max(h->n_wr_max_us, us);
+        }
         // only the reused rows stay held (no truncate: the state is valid only at the held end or at the snapshot)
         if (s.held() > reuse) {
             s.toks.resize(reuse);
@@ -1008,6 +1222,11 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
                     src.rows_slot == i ? "own" : src.rows_slot >= 0 ? "slot" : src.rows_entry >= 0 ? "store" : "-",
                     ms(t2, std::chrono::steady_clock::now()));
         if (src.blob && src.blob == &s.snap) h->snap_used++;
+        // [dyn-slots-r4] its requests: one more when it continues this slot's own conversation, 2 when it comes back from the
+        // store (a conversation, not a shared system part), else 1
+        s.turns = live || (src.c > 0 && src.state_slot == i) ? std::max(1, s.turns) + 1
+                                                             : (src.entry >= 0 && !h->store[src.entry].hint ? 2 : 1);
+        s.t_last = now_s();
         reuse = src.c;
         s.archived = false;
         static const int hint_min = std::max(1, ink_env_int("INK_HINT_MIN", 256));
@@ -1219,6 +1438,7 @@ void qe_release(void* p, int slot) try {
         if (h->newest == slot) h->newest = -1;
     }
     s.use = ++h->tick;
+    s.t_last = now_s();   // [dyn-slots-r4]
 } QE_CATCH(slot)
 void qe_prefill_cancel(void* p, int slot) { qe_release(p, slot); }
 
@@ -1344,6 +1564,7 @@ int qe_park(void* p, int slot) try {
     h->parked.emplace(id, std::move(pk));
     s.gen = false;   // (an idle conversation now: reusable, evictable)
     s.use = ++h->tick;
+    s.t_last = now_s();   // [dyn-slots-r4]
     if (h->cur == slot) h->cur = -1;
     return (int)id;
 } QE_CATCH(slot, -1)
@@ -1374,11 +1595,15 @@ int qe_unpark(void* p, int hd, int k, int* extra) try {
             s.fault.clear();
             s.use = s.emit = ++h->tick;
         } else {
-            for (size_t j = 0; j < h->s.size(); j++) {   // a free slot: one without rows, else the least recently used idle one
-                const Slot& o = h->s[j];
-                if (!o.idle()) continue;
-                if (i < 0 || (o.cap == 0) > (h->s[i].cap == 0) || ((o.cap == 0) == (h->s[i].cap == 0) && o.use < h->s[i].use)) i = (int)j;
-            }
+            if (h->dyn) {   // [dyn-slots-r4] the dynamic-slot rule (a backed free slot, a grow, else an idle one's slot)
+                bool rs = false;
+                i = dyn_pick(*h, n + VR + SLACK, &rs);
+            } else
+                for (size_t j = 0; j < h->s.size(); j++) {   // a free slot: one without rows, else the least recently used idle one
+                    const Slot& o = h->s[j];
+                    if (!o.idle()) continue;
+                    if (i < 0 || (o.cap == 0) > (h->s[i].cap == 0) || ((o.cap == 0) == (h->s[i].cap == 0) && o.use < h->s[i].use)) i = (int)j;
+                }
             if (i < 0) return -1;
             Slot& s = h->s[i];
             if (s.cap > 0) evict(*h, i);   // (its conversation to the store first)
@@ -1508,7 +1733,34 @@ double qe_warmup(void* p, int modes) try {
     for (const Slot& s : h->s)
         if (s.cap > 0 || !s.idle()) return 0.0;
     const auto t0 = std::chrono::steady_clock::now();
-    const int S = (int)h->s.size(), L = 48, iv = L + 2 * 4 * VR + 2 + 64 + SLACK;
+    // [dyn-slots-r4] lazy ring sets: every slot backed for the warm-up (its graphs: row steps of up to 8 slots), given back after;
+    // a ring set the card cannot hold ends the warm-up's slots there (the later row steps capture on first use)
+    int S = (int)h->s.size();
+    const int L = 48, iv = L + 2 * 4 * VR + 2 + 64 + SLACK;
+    const bool lz = h->e->slot_lazy();
+    if (lz) {
+        for (int k = 0; k < S; k++)
+            if (!h->e->slot_backed(k) && !h->e->back_slot(k)) {
+                S = k;
+                break;
+            }
+        h->pool = h->e->pool_live();
+    }
+    struct Unback {   // (also when the warm-up throws)
+        Handle* h;
+        bool on;
+        ~Unback() {
+            if (!on) return;
+            try {
+                h->e->select(0);
+                for (int k = (int)h->s.size() - 1; k >= 1; k--) h->e->unback_slot(k);
+                h->e->pool_regrow();
+                h->pool = h->e->pool_live();
+            } catch (const std::exception& ex) {
+                fprintf(stderr, "inkling: warm-up: %s\n", ex.what());
+            }
+        }
+    } unback{h, lz};
     if ((long)S * iv > h->pool) return 0.0;
     try {
         std::vector<int> ids(L);

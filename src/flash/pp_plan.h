@@ -687,6 +687,23 @@ inline SmallPick small_vram_pick(bool qwen4, bool env_on, int ng, bool kv_ram, d
     if (slots_env <= 0) p.slots = small_card_slots(free, ctx, kv_ram);
     return p;
 }
+// [dyn-slots-r3fix] (dyn_slots_r3_review M1 / L9) the context fit of qe_create, pure: the largest context <= ctx (steps of 1/8,
+// at least 8,192 tokens, down to min(8192, ctx)) whose need(c) fits fmin. qe_create waits for the free VRAM against the FULL
+// plan (every slot's block) first, then fits both plans on that one free value (M1: waiting on the one-block need ended a
+// llama-swap start early while the old process was still giving memory back)
+template <class Need>
+inline long long ctx_fit(long long ctx, double fmin, Need need) {
+    const long long cmin = std::min<long long>(8192, ctx);
+    long long x = ctx;
+    while (x > cmin && need(x) > fmin) x = std::max<long long>(cmin, (x - std::max<long long>(x / 8, 8192)) / 8192 * 8192);
+    return x;
+}
+// lazy slot memory at load: ok = slot_lazy_planned (VMM with host chunks, 2..64 slots, not pp / pptp, Linux); mode =
+// FLASH_SLOT_LAZY (0 never, 1 only where one charged block buys context and only in small mode, 2 always where ok)
+inline bool slot_lazy_pick(bool ok, int slots, long long c_full, long long c_lazy, bool small, int mode) {
+    if (!ok || slots < 2 || mode == 0) return false;
+    return mode == 2 || (small && c_lazy > c_full);
+}
 inline double tp_routed_expert_bytes(int n) {
 #ifdef QE_Q35
     return (double)kLayers * 1024.0 * ckpt_grp_bytes() / n;

@@ -4,6 +4,7 @@
 // token position across the cards (each card owns `own` of every `period` positions), hyper-connection
 // residual 4 x 2560 replicated in fp32.
 #include "../gpu_others.h"
+#include "../vmm_lazy.h"
 #include <string>
 #include <vector>
 #include <array>
@@ -143,6 +144,27 @@ constexpr int MAXM = 32;
 // [qfn-ttft-seats32] sequence slots at most (FLASH_MAX_SEQS): a batched step holds <= MAXM segments; qe_step_batch runs more
 // than MAXM / 2 sequences as groups of <= MAXM / 2 so that every sequence keeps a draft row
 constexpr int kMaxSlots = MAXM;
+// [dyn-slots-r3] lazy slot memory planned for these cards (the load fit then charges one slot's state block): FLASH_SLOT_LAZY
+// (default 1), the VRAM moves on (FLASH_VRAM_ADAPT, they make room for a block), no pipeline stages, 2..64 slots, VMM with
+// host chunks on every card. Worker::alloc_slots decides the same per card (a failed reserve there: that block is allocated)
+// the load fit's decision (qe_create): lazy only where one charged block buys context; false: every block at load (flash_run too)
+inline std::atomic<bool>& slot_lazy_flag() {
+    static std::atomic<bool> f{false};
+    return f;
+}
+// [dyn-slots-r3fix] Windows: never (the expert chunks' host side needs host-NUMA VMM chunks, a Linux driver feature; qe_create logs
+// it once where lazy would have been considered)
+inline bool slot_lazy_planned(const std::vector<int>& devs, bool pp, int slots) {
+#ifdef _WIN32
+    (void)devs, (void)pp, (void)slots;
+    return false;
+#else
+    if (env_int("FLASH_SLOT_LAZY", 1) == 0 || env_int("FLASH_VRAM_ADAPT", 1) == 0 || pp || slots < 2 || slots > 64) return false;
+    for (int d : devs)
+        if (!qe_vmm::supported_host(d)) return false;
+    return true;
+#endif
+}
 // [small-vram] the sequence-slot default: FLASH_MAX_SEQS when set, else the small-card pick (flash_pp::small_card_slots,
 // set once at start before any slot is sized), else 16
 inline int& g_slots_pick() { static int s = 0; return s; }
@@ -269,7 +291,7 @@ struct Plan {
     bool first() const { return l0 == 0; }
     bool last() const { return l1 == LAYERS; }
     bool pp() const { return nstage > 1; }
-    std::vector<int> gcard;  // expert group (e * 5 + g, e = 512 shared) -> card
+    std::vector<int> gcard;  // expert group (e * NGRP + g, e = NE the shared expert) -> card
     int v0 = 0, v1 = 0;     // DeltaNet value heads
     int k0 = 0, k1 = 0;     // DeltaNet key heads used by them
     int q0 = 0, q1 = 0;     // QSA q heads whose gate / o_proj live here (the q part of all 24 heads is everywhere)
@@ -298,9 +320,10 @@ struct HcW {     // one hyper-connection read: Wd (+ inject rows) and Wu, INT8 g
     bf16* norm = nullptr;   // hc_norm weight [10240] (applied as 1 + w)
     bool inject = true;
 };
-// Experts are split TP-wise in 128-wide groups of the intermediate dimension (5 per expert, the shared expert is
-// expert 512): a group is gate_up rows [gate 128g.. | up 128g..] (256 rows, GLU-interleaved per 16-row tile, K =
-// 2560) + down columns [2560 x 128]. Groups are spread over the cards by a placement table (balanced load; the
+// Experts are split TP-wise in 128-wide groups of the intermediate dimension (NGRP = INTER / 128 per expert, the shared
+// expert is expert NE: Flash-Next 5 groups, shared expert 512; QE_Q35 (Qwen4-35B-A3B) 4 groups, shared expert 256): a
+// group is gate_up rows [gate 128g.. | up 128g..] (256 rows, GLU-interleaved per 16-row tile, K = H) + down columns
+// [H x 128]. Groups are spread over the cards by a placement table (balanced load; the
 // desktop card gets fewer), partial sums go into the layer's all-reduce.
 constexpr int GRP = 128, NGRP = INTER / GRP;
 // router / job kernels: one thread per expert, NWE warps (QFN 16); k_route2 merges NWE x TOPK warp candidates, RL2 per lane
@@ -1042,7 +1065,9 @@ public:
     void set_kv_active(long long pos) { kv_act_ = pos; }
     // KV in RAM: periods the pool may use now (pinned + what the host can still pin, at most periods())
     int kv_ram_periods() const;
-    void reset_slot(int s);  // zero the recurrent state of slot s
+    // zero the recurrent state of slot s; keep_lent ([dyn-slots-r3fix] review L7, qe_reset only): a block lent to the expert cache
+    // now (released, its cache slots live) stays lent (its first use claims and zeroes it): the seeded groups survive the reset
+    void reset_slot(int s, bool keep_lent = false);
     // instantiate (graph_oom.h): on OOM drop every cached graph and retry; false = no graph, the caller runs the
     // captured work eagerly (it never ran)
     // kind: the cache it goes to (FLASH_GRAPH_LOG=1 prints nodes and the free-memory drop of every instantiate)
@@ -1201,6 +1226,26 @@ public:
     bool kv_stream() const { return kvs_; }
     long long kv_pool_positions() const { return kvs_ ? (long long)rows_ / p_.own * p_.period : 0; }  // FLASH_KV=ram: the pool
     bool ec_enabled() const { return ec_on_; }  // dynamic expert cache on (cold groups exist, FLASH_EC != 0)
+    // [dyn-slots-r0] the slot-block view for the driver's slot pick (slot_policy.h): lending on, slot s's block lent (no
+    // conversation: released and not claimed since; ss_want_ is atomic: released on the driver thread, claimed on either)
+    bool ss_lending() const { return ss_on_; }
+    bool ss_lent(int s) const { return ss_on_ && s >= 0 && s < 64 && ((ss_want_.load() >> s) & 1ull); }
+    // [dyn-slots-r3] lazy slot memory (FLASH_SLOT_LAZY, default on with VMM): the state blocks of slots 1..M-1 are reserved
+    // address space at load; ss_map backs slot s's block (physical chunks; the room from resident expert chunks moved to host,
+    // vram_reclaim, never dalloc); false: no VRAM for it (nothing kept). ss_unmap undoes a map whose slot was never used (the
+    // other ranks refused). A backed block stays backed (lent to the expert cache while its slot holds no conversation)
+    bool ss_backed(int s) const { return s < 0 || s >= 64 || ((ss_mapped_.load() >> s) & 1ull); }
+    bool ss_lazy() const { return ss_lazy_; }
+    bool ss_map(int s);
+    void ss_unmap(int s);
+    // [dyn-slots-r3fix] (review M2) could this rank back slot s's block now (free + movable resident bytes >= block + low mark)?
+    // No side effects: the driver maps only when every rank says yes. (review L4) ss_map_host: the block in host memory, the
+    // last resort of a touch outside acquire_slot (slower, never a fault)
+    bool ss_can_back(int s);
+    bool ss_map_host(int s);
+    size_t vram_movable();  // resident expert bytes vram_reclaim could move to host now (bounded as ss_map's passes)
+    unsigned long long ss_mapped_mask() const { return ss_mapped_.load(); }
+    std::atomic<long long> ss_map_n_{0}, ss_map_us_{0}, ss_map_moved_{0};  // maps done, their time, resident bytes moved for them
     // the expert cache learns nothing while frozen (decode calibration: its dummy steps must not change which groups are
     // resident, the later steps' outputs depend on it): touches dropped, no scores, no admissions; unfreeze clears them
     void ec_freeze(bool on);
@@ -1416,6 +1461,16 @@ public:
     // the expert cache's live / total slots, published by this worker's own thread (ec_tick, every 64 launches): read
     // from other threads (the pressure-driven idle reclaim) without touching the cache's state
     std::atomic<int> ec_live_pub_{0}, ec_cap_pub_{0};
+    // [i86-vision-decode] for the idle reclaim too: cold groups without a slot even with every lendable state block lent
+    // (0: the cache is not short) and the cache slots one sequence slot's state block holds ([qfn-bdec-lend])
+    std::atomic<int> ec_short_pub_{0}, ec_ss_per_pub_{0};
+    // [dyn-slots-r0] cache slots with every lendable block lent minus the cold groups (negative: short by that much; a
+    // grow is free while spare >= (claimed blocks + 1) x per), and per slot the resident cache groups its lent block holds
+    // (the grow pick takes the block that drops the fewest)
+    std::atomic<long long> ec_spare_pub_{0};
+    std::atomic<int> ss_res_pub_[64] = {};
+    // [dyn-slots-r0] claims that took a lent block back: count, time (us, sum / max), cached groups they dropped
+    std::atomic<long long> ss_claim_n_{0}, ss_claim_us_{0}, ss_claim_max_us_{0}, ss_claim_drop_{0};
     unsigned long long ec_pub_n_ = 0;
     // the load is done (qe_create's end): the VRAM-pressure check runs, a serving-time dalloc reclaims instead of the
     // load-time stop; logs once when the resident groups cannot move (no VMM chunks)
@@ -1707,6 +1762,10 @@ private:
     std::atomic<unsigned long long> ss_want_{0};  // (set by the driver thread: ss_release)
     unsigned long long ss_taken_ = 0;
     bool ss_on_ = false;
+    bool ss_lazy_ = false;                                // [dyn-slots-r3] blocks 1..M-1 reserved, backed on first use
+    std::vector<qe_vmm::Range> ss_vr_;                    // their ranges (empty Range: dalloc'ed block)
+    std::atomic<unsigned long long> ss_mapped_{~0ull};    // blocks with physical memory (the ec liveness mask)
+    unsigned long long ss_host_ = 0;                      // [dyn-slots-r3fix] of those, blocks in host memory (ss_map_host)
     long long ss_claims_ = 0, ss_evicted_ = 0;  // blocks taken back, cached groups they dropped (FLASH_JOBSTAT line)
   public:
     std::vector<long long> ec_lmiss_;  // debug FLASH_JOBSTAT: expert-cache misses per layer (decode launches)

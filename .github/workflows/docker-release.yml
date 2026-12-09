@@ -3,11 +3,22 @@
 # repository's Dockerfile with CUDA_ARCHS (default 86;89;120), VERSION and REVISION (the tagged commit) as build args.
 # `latest` and `vision` move only for a stable tag (a version without '-'); a pre-release tag (v2.1-preview.1, v2.0-rc1)
 # never moves them. Manual runs (workflow_dispatch) build and smoke-test; they push only with push=true.
+# Compiler cache: the Dockerfile compiles through ccache in a BuildKit cache mount; this workflow restores that cache
+# from the Actions cache before the build and saves it after, so a build recompiles only the translation units whose
+# input changed. A run can restore only caches of its own ref or of the default branch, so a tag run cannot reuse the
+# cache of an earlier tag: a push to the default branch that touches the engine sources runs a cache-only build (build
+# stage, no images, no push) whose cache every later tag run restores. GitHub drops a cache entry not used for 7 days,
+# so a scheduled cache-only run (twice a week, all hits) keeps it alive between releases.
 name: docker-release
 
 on:
   push:
     tags: ["v*"]
+    # cache-only build; path filters apply to branch pushes only (a tag push always runs)
+    branches: [main]
+    paths: [src/**, CMakeLists.txt, Dockerfile, .dockerignore, .github/workflows/docker-release.yml]
+  schedule:
+    - cron: "23 4 * * 1,4"   # cache-only build, keeps the default-branch compiler cache from expiring
   workflow_dispatch:
     inputs:
       ref:
@@ -37,6 +48,8 @@ concurrency:
 
 env:
   REF: ${{ github.event.inputs.ref || github.ref }}
+  # ccache directory moved between the Actions cache and the BuildKit cache mount (id qe-ccache in the Dockerfile)
+  CCACHE_HOST: /tmp/qe-ccache
 
 jobs:
   images:
@@ -44,13 +57,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
-      - name: Free disk space (preinstalled SDKs the build does not use)
+      - name: Free disk space (preinstalled SDKs the build does not use), extra swap
         run: |
           df -h / /mnt || true
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache \
-                      /usr/local/share/boost /usr/share/swift /usr/local/share/powershell /usr/local/lib/node_modules \
-                      /opt/microsoft /opt/google /usr/lib/jvm || true
-          docker system prune -af >/dev/null || true
+          # both images + build need about 25 GB on /; delete the preinstalled SDKs only when less than 50 GB is free
+          # (the deletion alone takes minutes; a 4-core runner has about 88 GB free)
+          if [ "$(df --output=avail -k / | tail -1)" -lt 50000000 ]; then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache \
+                        /usr/local/share/boost /usr/share/swift /usr/local/share/powershell /usr/local/lib/node_modules \
+                        /opt/microsoft /opt/google /usr/lib/jvm || true
+            docker system prune -af >/dev/null || true
+          fi
           # extra swap on /mnt: nvcc for three GPU targets needs more memory per job than the runner has
           if [ -d /mnt ] && [ "$(df --output=avail -k /mnt | tail -1)" -gt 30000000 ]; then
             sudo fallocate -l 16G /mnt/qe-swap && sudo chmod 600 /mnt/qe-swap && sudo mkswap /mnt/qe-swap >/dev/null \
@@ -77,7 +94,10 @@ jobs:
           ARCHS="${IN_ARCHS:-86;89;120}"
           IMG="${IN_IMAGE:-ghcr.io/$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')/qengine}"
           TAG=""
-          if [ "$EVENT" = push ]; then
+          CACHE_ONLY=false
+          if [ "$EVENT" = schedule ] || { [ "$EVENT" = push ] && [ "$GITHUB_REF_TYPE" = branch ]; }; then
+            CACHE_ONLY=true; PUSH=false   # default-branch push or schedule: compiler cache only
+          elif [ "$EVENT" = push ]; then
             TAG="${GITHUB_REF_NAME}"
             [ "$TAG" = "v$V" ] || { echo "::error::tag $TAG does not match VERSION $V"; exit 1; }
             PUSH=true
@@ -90,11 +110,36 @@ jobs:
           if [ "$PUSH" = true ] && [ -n "$TAG" ] && [[ "$V" != *-* ]]; then MOVE=true; fi
           {
             echo "version=$V"; echo "revision=$REV"; echo "archs=$ARCHS"; echo "image=$IMG"
-            echo "push=$PUSH"; echo "move=$MOVE"
+            echo "push=$PUSH"; echo "move=$MOVE"; echo "cache_only=$CACHE_ONLY"
+            echo "cache_key=qe-ccache-v1-$(echo "$ARCHS" | tr -c '0-9a-zA-Z\n' '-')"
           } >> "$GITHUB_OUTPUT"
-          echo "version $V, revision $REV, archs $ARCHS, image $IMG, push $PUSH, move latest/vision $MOVE"
+          echo "version $V, revision $REV, archs $ARCHS, image $IMG, push $PUSH, move latest/vision $MOVE, cache only $CACHE_ONLY"
+
+      - name: Restore the compiler cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.CCACHE_HOST }}
+          key: ${{ steps.meta.outputs.cache_key }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ${{ steps.meta.outputs.cache_key }}-
+
+      - name: Compiler cache into the BuildKit cache mount
+        run: |
+          mkdir -p "$CCACHE_HOST"; du -sh "$CCACHE_HOST"
+          printf 'FROM busybox:1.37\nARG BUST\nRUN --mount=type=cache,id=qe-ccache,target=/root/.ccache --mount=type=bind,target=/in cp -a /in/. /root/.ccache/ && du -sh /root/.ccache\n' \
+            | DOCKER_BUILDKIT=1 docker build --progress=plain --build-arg "BUST=$GITHUB_RUN_ID-$(date +%s)" -f - "$CCACHE_HOST"
+
+      - name: Build stage only (compiler cache)
+        if: steps.meta.outputs.cache_only == 'true'
+        env:
+          V: ${{ steps.meta.outputs.version }}
+          REV: ${{ steps.meta.outputs.revision }}
+          ARCHS: ${{ steps.meta.outputs.archs }}
+        run: |
+          DOCKER_BUILDKIT=1 docker build --progress=plain --target build \
+            --build-arg "CUDA_ARCHS=$ARCHS" --build-arg "VERSION=$V" --build-arg "REVISION=$REV" .
 
       - name: Build the text-only image (VISION=0)
+        if: steps.meta.outputs.cache_only != 'true'
         env:
           V: ${{ steps.meta.outputs.version }}
           REV: ${{ steps.meta.outputs.revision }}
@@ -106,6 +151,7 @@ jobs:
           df -h /
 
       - name: Build the vision image (VISION=1; reuses the build stage)
+        if: steps.meta.outputs.cache_only != 'true'
         env:
           V: ${{ steps.meta.outputs.version }}
           REV: ${{ steps.meta.outputs.revision }}
@@ -114,10 +160,28 @@ jobs:
         run: |
           DOCKER_BUILDKIT=1 docker build --progress=plain -t "$IMG:$V-vision" \
             --build-arg VISION=1 --build-arg "CUDA_ARCHS=$ARCHS" --build-arg "VERSION=$V" --build-arg "REVISION=$REV" .
-          docker builder prune -af >/dev/null || true
           docker images; df -h /
 
+      - name: Compiler cache out of the BuildKit cache mount
+        id: ccache_out
+        run: |
+          rm -rf "$CCACHE_HOST.new"; mkdir -p "$CCACHE_HOST.new" "$RUNNER_TEMP/empty"
+          printf 'FROM busybox:1.37 AS c\nARG BUST\nRUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir /out && cp -a /root/.ccache/. /out/\nFROM scratch\nCOPY --from=c /out /\n' \
+            | DOCKER_BUILDKIT=1 docker build --progress=plain --build-arg "BUST=$GITHUB_RUN_ID-$(date +%s)" -f - \
+                -o "type=local,dest=$CCACHE_HOST.new" "$RUNNER_TEMP/empty"
+          rm -rf "$CCACHE_HOST"; mv "$CCACHE_HOST.new" "$CCACHE_HOST"; du -sh "$CCACHE_HOST"
+          docker builder prune -af >/dev/null || true
+          df -h /
+
+      - name: Save the compiler cache
+        if: always() && steps.ccache_out.outcome == 'success'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.CCACHE_HOST }}
+          key: ${{ steps.meta.outputs.cache_key }}-${{ github.run_id }}-${{ github.run_attempt }}
+
       - name: Smoke test (no GPU) - version, build hash, libraries resolve, server --help
+        if: steps.meta.outputs.cache_only != 'true'
         env:
           V: ${{ steps.meta.outputs.version }}
           REV: ${{ steps.meta.outputs.revision }}

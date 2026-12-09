@@ -200,6 +200,12 @@ void Worker::alloc_slots() {
     // [qfn-bdec-lend] one block per slot (its pieces carved at 256-byte alignment): a slot without a conversation lends
     // the block to the expert cache (ec_init / ss_release), taken back zeroed on its first touch (ss_claim)
     ss_regs_.assign(ns, {nullptr, 0});
+    // [dyn-slots-r3] lazy slot memory (flash::slot_lazy_planned): blocks 1..M-1 are reserved address space (one chunk each, the
+    // block rounded up to the VMM granularity) and backed on their slot's first use (ss_map); slot 0 is allocated as before
+    ss_vr_.clear();  // ([dyn-slots-r3fix] review L3: Range is move-only)
+    ss_vr_.resize(ns);
+    ss_lazy_ = flash::slot_lazy_flag().load() && flash::slot_lazy_planned({dev_}, p_.pp(), ns);
+    ss_mapped_ = ~0ull;
     for (int s = 0; s < ns; s++) {
         SlotState& q = slots_[s];
         for (int pass = 0; pass < 2; pass++) {
@@ -223,8 +229,13 @@ void Worker::alloc_slots() {
                 q.ik_tail[li] = get(L.ik_tail, (size_t)IDX_TAIL * IDX_HD * 4);
             }
             if (!pass && off) {
-                ss_regs_[s] = {(char*)dalloc(off), off};  // (dalloc zeroes it)
-                lend_own_.push_back({(uintptr_t)ss_regs_[s].first, 0});
+                if (ss_lazy_ && s > 0 && ss_vr_[s].reserve(dev_, off, off + ((size_t)2 << 20), "slot state block")) {
+                    ss_regs_[s] = {ss_vr_[s].base, off};  // (no memory yet: ss_map zeroes it when it maps)
+                    ss_mapped_ &= ~(1ull << s);
+                } else {
+                    ss_regs_[s] = {(char*)dalloc(off), off};  // (dalloc zeroes it)
+                    lend_own_.push_back({(uintptr_t)ss_regs_[s].first, 0});
+                }
             }
         }
     }
@@ -317,9 +328,12 @@ void Worker::alloc_slots() {
     } else {
         blk_ = false;
     }
+    int nlazy = 0;
+    for (int s = 0; s < ns; s++) nlazy += !ss_backed(s);
     if (ns > 1 && p_.rank == 0)
         fprintf(stderr, "[flash] %d sequence slots: %.0f MB of recurrent state per extra slot and card (lent to the expert cache while "
-                "the slot holds no conversation%s)\n", ns, ss_regs_[0].second / 1e6, env_int("FLASH_SS_LEND", 1) ? "" : ": off, FLASH_SS_LEND=0");
+                "the slot holds no conversation%s)%s\n", ns, ss_regs_[0].second / 1e6, env_int("FLASH_SS_LEND", 1) ? "" : ": off, FLASH_SS_LEND=0",
+                nlazy ? "; lazy: only reserved until a slot is first used (FLASH_SLOT_LAZY=0: all allocated now)" : "");
 }
 
 void Worker::bind_slot(int s, int base) {
@@ -753,8 +767,20 @@ done:
     return true;
 }
 
-void Worker::reset_slot(int s) {
+void Worker::reset_slot(int s, bool keep_lent) {
     CUDA_CHECK(cudaSetDevice(dev_));
+    // [dyn-slots-r3] an unbacked lazy block holds no state (ss_map zeroes it when its slot is first used): nothing to reset, and
+    // backing it here (qe_reset walks every slot) would take VRAM for a slot nobody uses, or stop the process when none is left
+    if (!ss_backed(s) && s < (int)ss_vr_.size()) {
+        if (s != cur_slot_) sprev_[s] = 0;
+        return;
+    }
+    // [dyn-slots-r3fix] (review L7) qe_reset: a block lent now (released and its cache slots live: every piece of the slot's state
+    // is in it, and its first use claims and zeroes it, ss_claim) keeps its cached groups, the seeded ones included
+    if (keep_lent && ss_on_ && s != cur_slot_ && s < 64 && ((ss_want_.load() & ss_taken_) >> s & 1ull)) {
+        sprev_[s] = 0;
+        return;
+    }
     ss_claim(s);
     std::vector<Piece> ps;
     pieces_of(slots_.at(s), true, ps);

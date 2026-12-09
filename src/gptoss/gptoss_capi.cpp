@@ -5,6 +5,7 @@
 //   prefills from row 0. The slot chosen is the one that reuses most, else a free one, else the least recently used idle one.
 #include "gptoss.h"
 #include "capi_srv.h"
+#include "../gpu_diag.h"
 
 #include <algorithm>
 #include <chrono>
@@ -98,6 +99,7 @@ extern "C" {
 
 // NULL when the engine cannot start (missing / bad files, no memory for the weights plus 256 context rows, CUDA error)
 void* qe_create(const char* model_dir, const char* devices, int max_t, const char* split) {
+    qe_diag::install_fatal_handler();  // a native backtrace on SIGSEGV & co. (issue #3, #83), then Python's faulthandler
     (void)split;
     Handle* h = nullptr;
     try {

@@ -173,6 +173,20 @@ static bool store_fit(Handle& h, size_t extra, const Entry* adding, bool keep_pa
 }
 bool srv_store_fit(Handle& h, size_t extra) { return store_fit(h, extra, nullptr); }
 
+// [dyn-slots-r4] (the r1fix / r2fix rule of src/slot_policy.h: below the max an idle conversation gives up its slot only when it
+// survives whole) archived as it is, or the store holds what it still has to write (rows past the shared / kept ones, its
+// state, its snapshot) and one more copy of its size, without dropping any entry for it
+bool srv_archive_on() { return env_gb("QE_KV_ARCHIVE_GB", 128.0) > 0; }
+bool srv_reuse_fits(Handle& h, int j) {
+    const Slot& s = h.s[j];
+    if (s.archived || s.cap == 0 || s.toks.empty()) return true;
+    if (!srv_archive_on()) return false;
+    const int n = s.held(), have = std::min(std::max(srv_arch_kept(h, j), std::min(s.prov_n, n)), n);
+    const size_t need = h.row_bytes * (size_t)(n - have) + std::max(h.ring_est, s.snap.size()) + s.snap.size() + 4 * s.snap_toks.size();
+    const size_t whole = h.row_bytes * (size_t)n + std::max(h.ring_est, s.snap.size());
+    return store_fit(h, need + whole, nullptr, true, false);
+}
+
 void srv_protect_begin(Handle& h, const int* ids, int n, int own, bool fallback) {
     srv_protect_end(h);
     const Source b = srv_source(h, -1, true, ids, n);

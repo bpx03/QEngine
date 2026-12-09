@@ -20,37 +20,66 @@ FROM nvidia/cuda:${CUDA_VERSION}-devel-${UBUNTU} AS build
 ARG CUDA_ARCHS="86;89;120"
 # the build's git hash for the start-up log (the build context has no .git): --build-arg REVISION=$(git rev-parse HEAD)
 ARG REVISION=unknown
-RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build g++ \
+RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build g++ ccache \
     && rm -rf /var/lib/apt/lists/*
+# compiler cache (ccache) in a BuildKit cache mount, never in a layer: a rebuild by the same builder (or a CI run that
+# restored the cache, .github/workflows/docker-release.yml) recompiles only the translation units whose input changed.
+# CMake builds use it as the compiler launcher; the engines built by their build.sh scripts call `nvcc` from PATH, so
+# those RUN lines put /opt/ccache/bin (an nvcc that runs ccache with the real nvcc) first. ccache 4.9 leaves a separate
+# `-Xcompiler X` argument out of its hash (`-Xcompiler -O3,-fPIC` hit the entry of `-Xcompiler -O3`: a non-PIC object
+# in a shared library), so the wrapper passes the joined form `-Xcompiler=X`, which ccache hashes (CMake uses it already)
+# time_macros: src/kernels/gemm.cu stamps __DATE__ / __TIME__ into the GEMM tune-table header so that a rebuilt gemm.cu
+# retunes; without the sloppiness ccache never caches it (its two copies were 10 of 15 warm minutes on a 2-core
+# runner). With it, the cached object keeps the stamp of the build that compiled it, so the tune table is kept while
+# gemm.cu, its headers and flags are unchanged and retuned when any of them changes
+ENV CCACHE_DIR=/root/.ccache CCACHE_MAXSIZE=8G CCACHE_SLOPPINESS=time_macros
+COPY <<'EOF' /opt/ccache/bin/nvcc
+#!/bin/bash
+a=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -Xcompiler|--compiler-options) if [ $# -ge 2 ]; then a+=("$1=$2"); shift 2; else a+=("$1"); shift; fi ;;
+    *) a+=("$1"); shift ;;
+  esac
+done
+exec ccache /usr/local/cuda/bin/nvcc "${a[@]}"
+EOF
+RUN chmod +x /opt/ccache/bin/nvcc
 WORKDIR /src
 COPY CMakeLists.txt ./
 COPY src ./src
 # same flags as CMakeLists (Release) plus the GPU list above; g++-15 is not in Ubuntu 24.04, so the distro
 # GCC 13 (supported by nvcc 13.1) is used
-RUN cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHS}" \
-      "-DQE_GIT_HASH=${REVISION}" \
-    && cmake --build build
+# only the targets the image ships (the engine libraries, flash_run for `qengine kl`; GLM when the tree has it)
+RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache \
+    ccache -z \
+    && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHS}" \
+      "-DQE_GIT_HASH=${REVISION}" -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+    && T="qengine qflash flash_run qflash_q35" && if [ -f src/glm/glm.cu ]; then T="$T qglm"; fi \
+    && cmake --build build --target $T \
+    && ccache -s
 # DeepSeek-V4.1-Flash engine (libqdsv4.so; src/dsv4/build.sh, distro GCC 13, sm_86 code): built when the source tree
 # has it; the library lands in /src/dsv4out (empty otherwise) so the runtime stage can copy the directory either way
-RUN mkdir -p /src/dsv4out \
+RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir -p /src/dsv4out \
     && if [ -f src/dsv4/build.sh ]; then \
-         CXX=g++ OUT=/src/build_dsv4 bash src/dsv4/build.sh \
+         PATH=/opt/ccache/bin:$PATH CU=/usr/local/cuda CXX=g++ OUT=/src/build_dsv4 bash src/dsv4/build.sh \
          && cp /src/build_dsv4/libqdsv4.so /src/dsv4out/; \
        fi
 # gpt-oss-120B engine (libqgptoss.so; src/gptoss/build.sh with the distro GCC 13, sm_86 code only): built when the
 # source tree has it; the library lands in /src/gptossout (empty otherwise)
-RUN mkdir -p /src/gptossout \
+RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir -p /src/gptossout \
     && if [ -f src/gptoss/build.sh ]; then \
-         CXX=g++ OUT=/src/build_gptoss bash src/gptoss/build.sh \
+         PATH=/opt/ccache/bin:$PATH CU=/usr/local/cuda CXX=g++ OUT=/src/build_gptoss bash src/gptoss/build.sh \
          && cp /src/build_gptoss/libqgptoss.so /src/gptossout/; \
        fi
 # Inkling-2-Mini engine (libqinkling.so; src/inkling/build.sh with the distro GCC 13, sm_86 code only): built when the
 # source tree has it; the library lands in /src/inklingout (empty otherwise)
-RUN mkdir -p /src/inklingout \
+RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir -p /src/inklingout \
     && if [ -f src/inkling/build.sh ]; then \
-         CXX=g++ OUT=/src/build_inkling bash src/inkling/build.sh \
+         PATH=/opt/ccache/bin:$PATH CU=/usr/local/cuda CXX=g++ OUT=/src/build_inkling bash src/inkling/build.sh \
          && cp /src/build_inkling/libqinkling.so /src/inklingout/; \
-       fi
+       fi \
+    && ccache -s
 # GLM-5.3-Flash engine (libqglm.so): the CMake build above makes it when the source tree has src/glm (portable CPU
 # lane, no -march: AVX-512 and AVX2 kernels picked at start); the library lands in /src/glmout (empty otherwise), with
 # the two data files it reads from <lib root>/tools/glm (/app/build/libqglm.so -> /app/tools/glm) next to it

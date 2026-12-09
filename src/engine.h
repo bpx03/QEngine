@@ -198,6 +198,11 @@ public:
     void vram_tick();
     bool pool_shrink(size_t ceil_tokens);
     bool pool_regrow(size_t max_add_bytes);
+    // [dyn-slots-r5] dynamic slots ( round 5): with lazy slot state (QE_SLOT_LAZY, VMM pool)
+    // only slot 0's recurrent state is allocated at load; another slot's state is backed on its first use from the pool's top
+    // (the pool's ceiling drops by its bytes on every card) and given back when the pool needs room and the slot holds
+    // nothing. slot_counters: the layout of the Qwen4 / Flash-Next library (server/engine.py pool_info)
+    int slot_counters(long long* out, int n) const;
     // a new sequence of n tokens can start now: a free slot, and the pool holds it next to the
     // running ones (each counted with 16K of room to grow; idle ones can be evicted)
     bool can_admit(int n);  // (a pool shrunk under VRAM pressure grows back first when the request needs it)
@@ -272,6 +277,22 @@ private:
     // KV pool (see plan_slots)
     size_t pool_tokens_ = 0;
     size_t pool_tokens0_ = 0;  // the start size (vram_tick grows back to it)
+    // [dyn-slots-r5] lazy slot state (see slot_counters)
+    bool lazy_slots_ = false;
+    size_t pool_start_tokens_ = 0;           // the pool at start (one slot backed): the budget the slots trade with
+    std::vector<size_t> pool_start_end_;     // per card: the pool's mapped bytes at start
+    long long n_dgrow_ = 0, n_dreuse_ = 0, n_dfree_ = 0, n_dqueue_ = 0, n_dshrink_ = 0, n_dmap_refused_ = 0;
+    long long n_dmaps_ = 0, dmap_us_ = 0, dmap_max_us_ = 0, dmap_pool_mb_ = 0;
+    int dpeak_ = 1;
+    bool pick_own_ = false;                  // pick_slot took the conversation's own slot (live state / snapshot / affinity)
+    const char* shrink_why_ = nullptr;       // pool_shrink's log reason (null: VRAM pressure)
+    double dmap_refused_log_t_ = -1e18;
+    size_t ceiling_for(int nb) const;        // the pool's ceiling with nb slots backed (lazy), else pool_tokens0_
+    int slots_backed() const;
+    bool back_slot(int s, const char* why);  // false: the pool cannot give the room or no card memory (nothing changed)
+    bool give_back(int keep);                // empty slots' state back to the pool (not keep); true when the pool grew
+    int dyn_pick(int n, int k);              // the slot rule for a conversation that reuses nothing of its own (-1: 2.0's order)
+    bool lazy_slots_want(int nslots) const;  // [dyn-slots-r45fix] (review M2) the lazy-slot decision (plan_slots and dfl_init)
     size_t reserve_min_ = (size_t)1.5e9;  // the smallest card reserve (vram_tick's marks scale with it)
     double vlast_ = 0, vhigh_since_ = 0;
     std::vector<qe_gpu_others::Watch> vwatch_;  // other processes' VRAM per card (gpu_others.h)
@@ -397,6 +418,7 @@ private:
         long long sk = -1;          // steering key of its KV / state (set_steering): never served to another key
         // draft statistics (draft_stats): steps, MTP drafted / accepted, lookup drafted / accepted
         long long ds[5] = {0, 0, 0, 0, 0};
+        int turns = 0;              // [dyn-slots-r5] requests of its conversation (2+: it came back: warm while idle briefly)
         double last_s = 0;          // last start / release, mono_s() (the archive's LRU order)
         void count_step(bool lookup, int drafted, int emitted) {
             const int acc = emitted > 1 ? emitted - 1 : 0;

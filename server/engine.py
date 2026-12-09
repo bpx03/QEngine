@@ -81,6 +81,7 @@ SIGS = {
     "qe_archive_info": (None, [c_void_p, P_double]),
     "qe_conv_list": (c_int, [c_void_p, P_i64, c_int]),
     "qe_pool_counters": (None, [c_void_p, P_i64]),
+    "qe_slot_counters": (c_int, [c_void_p, P_i64, c_int]),  # optional (Qwen4 / Flash-Next): dynamic slots
     "qe_watch_stops": (None, [c_void_p, c_int, c_int]),
     "qe_set_no_ahead": (None, [c_void_p, c_int, c_int]),
     "qe_drafts": (c_int, [c_void_p, c_int, P_int]),
@@ -710,6 +711,15 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         c = (ctypes.c_longlong * 6)()  # grow, move, evict, pause, resume, paused now
         if "qe_pool_counters" in self.fns:
             L.qe_pool_counters(h, c)
+        # [dyn-slots-r1] dynamic slots (Qwen4 / Flash-Next): slots claimed now of the max, peak, picks; kept for /props
+        if "qe_slot_counters" in self.fns:
+            d = (ctypes.c_longlong * 20)()
+            k = L.qe_slot_counters(h, d, 20)
+            names = ("max", "active", "peak", "grows", "reuses", "free_taken", "queued", "reclaims", "dynamic",
+                     "claims", "claim_us_sum", "claim_us_max", "claim_groups_dropped", "prearchived",
+                     "reuse_write_us_sum", "reuse_write_us_max", "lazy_maps", "lazy_map_us_sum", "lazy_map_refused",
+                     "lazy_map_moved_mb")  # ([dyn-slots-r2fix] review L3: on-path archive writes)
+            self.slot_dyn = {nm: (bool(d[i]) if nm == "dynamic" else int(d[i])) for i, nm in enumerate(names[:k])}
         cl = []
         if convs and "qe_conv_list" in self.fns:  # least recently used first: the next to leave VRAM / the archive
             m = 256
@@ -722,7 +732,7 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
                 "archives": {"ram": int(a[0]), "ram_bytes": a[1], "disk": int(a[2]), "disk_bytes": a[3],
                              "pinned_bytes": a[4], "pinned_used": a[5]},
                 "events": {"grow": c[0], "move": c[1], "evict": c[2], "pause": c[3], "resume": c[4]},
-                "paused": c[5]}
+                "paused": c[5], "slots_dynamic": getattr(self, "slot_dyn", None)}
 
     # ------------------------------------------------------------------ stop sequences
     def watch_stops(self, slot, on=True):

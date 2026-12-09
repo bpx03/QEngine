@@ -4,6 +4,7 @@
 
 #include "glm.h"
 #include "glm_cpu.h"
+#include "../gpu_diag.h"
 
 using glm::Engine;
 using qsteer::SteerSel;
@@ -26,6 +27,7 @@ static bool steer_setup(Engine* e, const char* dir) {
 }
 extern "C" {
 void* glm_create(const char* dir, int ctx) {
+    qe_diag::install_fatal_handler();  // a native backtrace on SIGSEGV & co. (issue #3, #83), then Python's faulthandler
     Engine* e = new Engine();
     if (!steer_setup(e, dir)) { delete e; return nullptr; }
     e->load(dir, ctx);
@@ -160,6 +162,7 @@ static std::vector<int> int_list(const char* s) {
     return v;
 }
 void* qe_create(const char* model_dir, const char* devices, int max_t, const char* split) {
+    qe_diag::install_fatal_handler();  // a native backtrace on SIGSEGV & co. (issue #3, #83), then Python's faulthandler
     // [glm-rel-host] the server's context (default 262,144; GLM_MAX_CTX caps it), cards and split; the engine lowers the
     // context only when its MLA cache does not fit (logged)
     int cap = 262144;

@@ -1380,6 +1380,9 @@ class Generator:
             mod, cls = prof.defaults["adapter"].split(":")
             self.engine = getattr(importlib.import_module(mod), cls)(args, vocab=prof.vocab_size)
         else:
+            # [dyn-slots-r45fix] (user 2026-12-09) 27B one card: without --max-ctx the engine loads DFlash2 and serves the
+            # largest context that fits next to it; an explicit --max-ctx keeps the asked context (MTP when DFlash2 does not fit)
+            os.environ["QE_CTX_AUTO"] = "0" if getattr(args, "max_ctx_given", True) else "1"
             self.engine = Engine(args.model, args.devices, args.max_ctx, getattr(args, "split", "") or "",
                                  lib_path=getattr(args, "engine_lib", None) or None,
                                  vocab=prof.vocab_size)
@@ -4482,7 +4485,12 @@ def build_app(gen: Generator, args):
     @app.get("/props")
     async def props():  # llama.cpp-style server properties (slot count and context for tools that read /props)
         lim = limits()
-        return {"model_alias": model_name, "total_slots": lim["max_num_seqs"],
+        sd = getattr(gen.engine, "slot_dyn", None)  # [dyn-slots-r1] the engine thread's last snapshot (pool_info)
+        # slots_active: slots whose state block is claimed now (holding a conversation or ready for one), not the
+        # conversations running; slots_peak: its highest value. ([dyn-slots-r1fix] review L6: .get, an older library may
+        # return fewer counters)
+        dyn = {"slots_active": sd.get("active"), "slots_peak": sd.get("peak")} if sd else {}
+        return {"model_alias": model_name, "total_slots": lim["max_num_seqs"], **dyn,
                 "default_generation_settings": {"n_ctx": lim["max_model_len"]},
                 "modalities": {"vision": gen.vision is not None},
                 "metrics_port": args.metrics_port, **lim}   # live monitoring port (/api/stats), 0 = off

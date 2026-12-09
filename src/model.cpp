@@ -146,37 +146,32 @@ void Worker::snap_init() {  // [q27-snapasync] (before the slots and the KV pool
     CUDA_CHECK(cudaEventCreateWithFlags(&snap_ev_, cudaEventDisableTiming));
 }
 
-void Worker::add_slot() {
-    CUDA_CHECK(cudaSetDevice(device));
-    SeqSlot sl;  // KV region: set_region (KV pool)
+// [dyn-slots-r5] the slot's state buffers from A (pointers only, nothing written): A = dalloc for a slot allocated at load, or
+// a carve of the slot's reserved VMM range (lazy)
+void Worker::slot_carve(SeqSlot& sl, const std::function<void*(size_t)>& A) {
     for (auto& L : layers_) {
         if (L.full) {
             sl.kc.push_back(nullptr);
             sl.vc.push_back(nullptr);
         } else {
-            sl.S.push_back((float*)dalloc(kStateSlots * dn_slot_floats_ * 4, false));
-            sl.hist.push_back((bf16*)dalloc((size_t)kConvRing * dn_ch_ * 2, false));
+            sl.S.push_back((float*)A(kStateSlots * dn_slot_floats_ * 4));
+            sl.hist.push_back((bf16*)A((size_t)kConvRing * dn_ch_ * 2));
         }
     }
-    sl.rdelta = (int*)dalloc(4, false);
-    CUDA_CHECK(cudaMemset(sl.rdelta, 0, 4));
-    sl.dn_cur = (int*)dalloc(4, false);
-    sl.dn_save = (int*)dalloc(4, false);
+    sl.rdelta = (int*)A(4);
+    sl.dn_cur = (int*)A(4);
+    sl.dn_save = (int*)A(4);
     if (dn_defer_on()) {
-        sl.dn_pn = (int*)dalloc(8, false);
-        CUDA_CHECK(cudaMemset(sl.dn_pn, 0, 8));
-        const size_t pb = (size_t)c_.n_lin() * dn_pend_layer_floats() * 4;
-        sl.dn_pend = (float*)dalloc(pb, false);
-        CUDA_CHECK(cudaMemset(sl.dn_pend, 0, pb));
+        sl.dn_pn = (int*)A(8);
+        sl.dn_pend = (float*)A((size_t)c_.n_lin() * dn_pend_layer_floats() * 4);
     }
     {  // speculative-decoding state of this sequence
-        int* sp = (int*)dalloc(128 * 4, false);
-        CUDA_CHECK(cudaMemset(sp, 0, 128 * 4));
+        int* sp = (int*)A(128 * 4);
         SpecState& ss = sl.spec;
-        ss.tokens = (int*)dalloc(kChunk * 4, false);
-        ss.out = (int*)dalloc(kChunk * 4, false);
-        ss.mtp_tok = (int*)dalloc(kChunk * 4, false);
-        ss.mtp_out = (int*)dalloc(kChunk * 4, false);
+        ss.tokens = (int*)A(kChunk * 4);
+        ss.out = (int*)A(kChunk * 4);
+        ss.mtp_tok = (int*)A(kChunk * 4);
+        ss.mtp_out = (int*)A(kChunk * 4);
         ss.pos = sp;
         ss.emit = sp + 64;         // [32]: count + up to 1 + kMaxLookupK tokens
         ss.acc = sp + 32;
@@ -184,29 +179,94 @@ void Worker::add_slot() {
         ss.hrow = sp + 34;
         ss.drafts = sp + 40;       // [8]
         sl.pos8 = sp + 36;
-        sl.sib = sp + 96;          // [32] (zeroed above)
+        sl.sib = sp + 96;          // [32] (zeroed in slot_init)
         sl.mpos8 = sp + 37;
         ss.eos0 = c_.eos;
         ss.eos1 = c_.eos2;
-        sl.sp = (SampleParams*)dalloc(sizeof(SampleParams), false);
-        sl.pen = (PenState*)dalloc(pen_state_bytes(c_.vocab), false);
-        pen_reset(sl.pen, c_.vocab, nullptr, 0, nullptr);
-        CUDA_CHECK(cudaDeviceSynchronize());
-        SampleParams d{1.f, 1.f, kTopK, 0.f, 0, 0};
-        d.pen = sl.pen;
-        CUDA_CHECK(cudaMemcpy(sl.sp, &d, sizeof(d), cudaMemcpyHostToDevice));
-        const size_t mw = mask_words() * (kMaxSpecK + 1);
-        sl.mask = (unsigned*)dalloc(mw * 4, false);
-        CUDA_CHECK(cudaMemset(sl.mask, 0xff, mw * 4));
-        sl.ban = (unsigned*)dalloc(mask_words() * 4, false);
-        CUDA_CHECK(cudaMemset(sl.ban, 0xff, mask_words() * 4));
+        sl.sp = (SampleParams*)A(sizeof(SampleParams));
+        sl.pen = (PenState*)A(pen_state_bytes(c_.vocab));
+        sl.mask = (unsigned*)A(mask_words() * (kMaxSpecK + 1) * 4);
+        sl.ban = (unsigned*)A(mask_words() * 4);
     }
-    if (lkb_cap_ > 0) lkb_alloc(sl);
-    slots_.push_back(sl);
+}
+
+// the slot's buffers to their start values, then its recurrent state reset (as a new slot)
+void Worker::slot_init(int i) {
+    SeqSlot& sl = slots_.at(i);
+    CUDA_CHECK(cudaMemset(sl.rdelta, 0, 4));
+    if (sl.dn_pn) {
+        CUDA_CHECK(cudaMemset(sl.dn_pn, 0, 8));
+        CUDA_CHECK(cudaMemset(sl.dn_pend, 0, (size_t)c_.n_lin() * dn_pend_layer_floats() * 4));
+    }
+    CUDA_CHECK(cudaMemset(sl.spec.pos, 0, 128 * 4));
+    pen_reset(sl.pen, c_.vocab, nullptr, 0, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    SampleParams d{1.f, 1.f, kTopK, 0.f, 0, 0};
+    d.pen = sl.pen;
+    CUDA_CHECK(cudaMemcpy(sl.sp, &d, sizeof(d), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(sl.mask, 0xff, mask_words() * (kMaxSpecK + 1) * 4));
+    CUDA_CHECK(cudaMemset(sl.ban, 0xff, mask_words() * 4));
+    sl.sampling = sl.constrained = sl.banned = false;
     const int prev = cur_slot_;
-    select_slot(slots_.size() - 1);
+    select_slot(i);
     reset();
     if (prev >= 0) select_slot(prev);
+}
+
+void Worker::add_slot(bool lazy) {
+    CUDA_CHECK(cudaSetDevice(device));
+    SeqSlot sl;  // KV region: set_region (KV pool)
+    qe_vmm::Range vr;
+    if (lazy) {  // [dyn-slots-r5] the layout first (offsets from 0), then the reserve and the same carve at its base
+        size_t off = 0;
+        char* base = nullptr;
+        auto carve = [&](size_t b) -> void* {
+            off = (off + 255) / 256 * 256;
+            void* p = base + off;
+            off += b;
+            return p;
+        };
+        SeqSlot probe;
+        slot_carve(probe, carve);
+        const size_t total = off;
+        if (!vr.reserve(device, total, (size_t)2 << 20, "slot state")) lazy = false;  // (no VMM: allocated now, as before)
+        else {
+            base = vr.base;
+            off = 0;
+            slot_carve(sl, carve);
+            slot_lazy_b_ = vr.total;
+        }
+    }
+    if (!lazy) slot_carve(sl, [&](size_t b) { return dalloc(b, false); });
+    if (lkb_cap_ > 0) lkb_alloc(sl);
+    slots_.push_back(sl);
+    slot_vr_.push_back(std::move(vr));
+    slot_back_.push_back(lazy ? 0 : 1);
+    if (!lazy) slot_init((int)slots_.size() - 1);
+}
+
+bool Worker::slot_map(int i) {
+    if (slot_backed(i)) return true;
+    CUDA_CHECK(cudaSetDevice(device));
+    qe_vmm::Range& vr = slot_vr_.at(i);
+    size_t added = 0;
+    if (!vr.map_upto(vr.total, stream, &added, false)) {
+        vr.release_above(0);
+        return false;
+    }
+    cache_bytes += added;
+    slot_back_[i] = 1;
+    slot_init(i);
+    return true;
+}
+
+void Worker::slot_unmap(int i) {
+    if (!slot_backed(i) || slot_vr_.at(i).empty()) return;
+    CUDA_CHECK(cudaSetDevice(device));
+    snap_join();
+    CUDA_CHECK(cudaDeviceSynchronize());
+    cache_bytes -= std::min(cache_bytes, slot_vr_[i].release_above(0));
+    slot_back_[i] = 0;
 }
 
 // ---------------------------------------------------------------- KV pool
@@ -217,28 +277,14 @@ void Worker::add_slot() {
 void Worker::alloc_pool(size_t tokens) {
     CUDA_CHECK(cudaSetDevice(device));
     const size_t bytes = tokens * slot_token_bytes();
-    CUdevice cd;
-    int vmm = 0;
-    if (env_int("QE_VRAM_ADAPT", 1) && cuDeviceGet(&cd, device) == CUDA_SUCCESS)
-        cuDeviceGetAttribute(&vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cd);
-    if (vmm) {
-        CUmemAllocationProp pr = {};
-        pr.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-        pr.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        pr.location.id = cd;
-        size_t g = 0;
-        cuMemGetAllocationGranularity(&g, &pr, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
-        const size_t ch = g ? ((size_t)env_int("QE_VRAM_CHUNK_MB", 64) << 20) / g * g : 0;
-        CUdeviceptr va = 0;
-        const size_t total = ch ? (bytes + ch - 1) / ch * ch : 0;
-        if (ch && cuMemAddressReserve(&va, total, g, 0, 0) == CUDA_SUCCESS) {
-            pool_ = (char*)(uintptr_t)va;
-            pool_chunk_ = ch;
-            pool_ch_.assign(total / ch, 0);
+    // [dyn-slots-r3] the chunk code lives in src/vmm_lazy.h now (shared with the Qwen4 / Flash-Next slot state blocks)
+    // ([dyn-slots-r3fix] review M4.5: the error clear only on the VMM path, as before the move)
+    if (env_int("QE_VRAM_ADAPT", 1) && qe_vmm::supported(device)) {
+        if (pool_vr_.reserve(device, bytes, (size_t)env_int("QE_VRAM_CHUNK_MB", 64) << 20, "KV pool")) {
+            pool_ = pool_vr_.base;
             if (pool_map_upto(bytes)) return;  // (pool_map_upto zeroes and counts the mapped chunks; review N-L8)
             pool_release_above(0);
-            cuMemAddressFree(va, total);
-            pool_ch_.clear();
+            pool_vr_.free_all();
             pool_ = nullptr;
         }
         (void)cudaGetLastError();
@@ -254,63 +300,20 @@ size_t Worker::free_mem() const {
 }
 
 size_t Worker::pool_release_above(size_t bytes) {
-    if (pool_ch_.empty()) return 0;
+    if (pool_vr_.empty()) return 0;
     CUDA_CHECK(cudaSetDevice(device));
-    size_t freed = 0;
-    for (size_t i = (bytes + pool_chunk_ - 1) / pool_chunk_; i < pool_ch_.size(); i++) {
-        if (!pool_ch_[i]) continue;
-        CUdeviceptr va = (CUdeviceptr)(uintptr_t)pool_ + i * pool_chunk_;
-        CHECK(cuMemUnmap(va, pool_chunk_) == CUDA_SUCCESS, "KV pool: unmap failed");
-        cuMemRelease((CUmemGenericAllocationHandle)pool_ch_[i]);
-        pool_ch_[i] = 0;
-        freed += pool_chunk_;
-    }
+    const size_t freed = pool_vr_.release_above(bytes);
     cache_bytes -= std::min(cache_bytes, freed);
     return freed;
 }
 
 bool Worker::pool_map_upto(size_t bytes) {
-    if (pool_ch_.empty()) return true;
+    if (pool_vr_.empty()) return true;
     CUDA_CHECK(cudaSetDevice(device));
-    CUdevice cd;
-    cuDeviceGet(&cd, device);
-    CUmemAllocationProp pr = {};
-    pr.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-    pr.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    pr.location.id = cd;
-    std::vector<CUmemAccessDesc> ad;  // this card and the cards with peer access to it
-    int nd = 0;
-    cudaGetDeviceCount(&nd);
-    for (int d = 0; d < nd; d++) {
-        int can = d == device;
-        if (!can) cudaDeviceCanAccessPeer(&can, d, device);
-        if (!can) continue;
-        CUmemAccessDesc x = {};
-        x.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        x.location.id = d;
-        x.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        ad.push_back(x);
-    }
-    const size_t n = std::min(pool_ch_.size(), (bytes + pool_chunk_ - 1) / pool_chunk_);
-    for (size_t i = 0; i < n; i++) {
-        if (pool_ch_[i]) continue;
-        CUmemGenericAllocationHandle h;
-        CUdeviceptr va = (CUdeviceptr)(uintptr_t)pool_ + i * pool_chunk_;
-        if (cuMemCreate(&h, pool_chunk_, &pr, 0) != CUDA_SUCCESS) { (void)cudaGetLastError(); CUDA_CHECK(cudaStreamSynchronize(stream)); return false; }
-        if (cuMemMap(va, pool_chunk_, 0, h, 0) != CUDA_SUCCESS || cuMemSetAccess(va, pool_chunk_, ad.data(), ad.size()) != CUDA_SUCCESS) {
-            cuMemUnmap(va, pool_chunk_);
-            cuMemRelease(h);
-            (void)cudaGetLastError();
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            return false;
-        }
-        pool_ch_[i] = (unsigned long long)h;
-        cache_bytes += pool_chunk_;
-        // (fresh memory: zeroed on this worker's stream, ordered before every region write there; waited for below)
-        CUDA_CHECK(cudaMemsetAsync((void*)(uintptr_t)va, 0, pool_chunk_, stream));
-    }
-    CUDA_CHECK(cudaStreamSynchronize(stream));  // (review N-M1: the legacy-stream memset was not ordered with it)
-    return true;
+    size_t added = 0;
+    const bool ok = pool_vr_.map_upto(bytes, stream, &added);  // (zeroed on this worker's stream, synchronized: review N-M1)
+    cache_bytes += added;
+    return ok;
 }
 
 void Worker::region_arrays(size_t off, int cap, std::vector<std::pair<char*, size_t>>& out) const {

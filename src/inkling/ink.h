@@ -140,6 +140,20 @@ public:
     // its pool rows at pos() (sliding windows, conv states, drafter rings + last feature): ring_load(blob, n) makes the
     // slot hold its first n rows when the blob was saved at n and the pool rows [base, base + n) hold that prefix.
     int pool() const;
+    // ---- [dyn-slots-r4] lazy ring sets (one card, the server's pool fit; INK_DYN_SLOTS / INK_SLOT_LAZY): only backed slots
+    // have a ring set. back_slot maps one after the pool gave back its rows above pool_rows_at(backed + 1) (the caller
+    // keeps every slot interval below them first); false: no memory (nothing changed but the pool may hold fewer rows:
+    // pool_live). unback_slot gives a slot's ring set back to the pool (never the last backed one). Not lazy: every slot
+    // backed, pool_live() == pool(), back_slot true, unback_slot false.
+    bool slot_lazy() const;
+    bool slot_backed(int slot) const;
+    int slots_backed() const;
+    int pool_live() const;
+    int pool_rows_at(int nbacked) const;
+    bool back_slot(int slot);
+    bool unback_slot(int slot);
+    int pool_regrow();
+    void lazy_counters(long long* out) const;   // [6]: maps, unmaps, map us sum, map us max, refused maps, pool MB given back
     int dense_form() const;   // [ink-pf8] dense attention weights: 8 INT8 GPTQ (dense8.safetensors), 9 INT8 RTN, 15 G15 lossless
     int cards() const;        // ranks (1: one card)
     void bind(int slot, int base, int pos, int lim);

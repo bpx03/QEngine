@@ -379,7 +379,8 @@ function slotChoices(cur) {
     "<li><b>1</b>: just you chatting. Fastest replies: all memory goes to the model.</li>" +
     "<li><b>2-4</b>: a chat plus a coding agent.</li>" +
     "<li><b>8-16</b>: several agents or a small team.</li></ul>" +
-    '<div class="hint">Each extra conversation reserves memory up front; on cards under 24 GB that means slower replies. ' +
+    '<div class="hint">This is the most conversations served at once. Idle conversations wait in memory and don\'t slow anything down. ' +
+    "Each conversation still sets some graphics card memory aside, so on smaller cards a high number leaves less room for long chats. " +
     "16 is the most the normal setups serve at once. Changing it restarts the model server (a reply in progress stops).</div>";
 }
 async function pageSettings() {

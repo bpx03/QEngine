@@ -119,6 +119,10 @@ struct Slot {
     // [ink-steer] the steering its held rows, live state and prompt-end snapshot were computed with (a start reuses them
     // only with the same selection; the engine's selection of this slot = sel from the start on)
     qsteer::SteerSel sel;
+    // [dyn-slots-r4] requests of its conversation (2+: it came back; a warm idle conversation keeps its slot below the max)
+    // and when it was last used (s, steady clock)
+    int turns = 0;
+    double t_last = 0;
     void prov_cut(int n) { prov_n = std::min(prov_n, std::max(0, n)); if (prov_n == 0) prov.clear(); }
     int held() const { return (int)toks.size(); }
     bool idle() const { return !gen && pf_done < 0; }
@@ -182,6 +186,16 @@ struct Handle {
     qsteer::SteerSel dsel, nsel;
     bool nsel_set = false;
     std::vector<qsteer::SteerSel> esel;   // the engine's selection per slot (review L2: set only on a change)
+    // [dyn-slots-r4] dynamic slots ( section 7, round 4): a new conversation's slot through
+    // src/slot_policy.h; with lazy ring sets (Engine::slot_lazy) a grow backs a slot's ring set from the pool's top rows and
+    // an empty slot's ring set goes back to the pool under room pressure. dyn false (INK_DYN_SLOTS=0 / FLASH_DYN_SLOTS=0):
+    // 2.0's pick (and no lazy ring sets: the engine reads the same switches)
+    bool dyn = true;
+    long long n_grow = 0, n_reuse = 0, n_free = 0, n_queue = 0, n_shrink = 0;
+    long long n_wr_us = 0, n_wr_max_us = 0;   // reuse archive writes on a start's path
+    int peak_backed = 1;
+    double refused_log_t = -1e18;
+    long long refused_logged = 0;
 };
 // [ink-steer] the next start's steering (srv_source / pick_slot / qe_probe_cached match against it)
 inline qsteer::SteerSel srv_next_sel(const Handle& h) { return h.nsel_set ? h.nsel : h.dsel; }
@@ -258,6 +272,10 @@ size_t srv_host_extra(const Handle& h);
 int srv_arch_kept(const Handle& h, int j);
 size_t srv_park_bytes(const Park& pk);
 bool srv_store_put(Handle& h, Entry&& e);   // false: no room (nothing dropped for it)
+// [dyn-slots-r4] may idle slot j's conversation leave VRAM for a new one below the max and survive whole? (archived as it is,
+// or its write is cheap and the store keeps room for it and one more copy of its size without dropping anything)
+bool srv_reuse_fits(Handle& h, int j);
+bool srv_archive_on();   // QE_KV_ARCHIVE_GB > 0
 
 // [ink-srv-review-fix] M3: no C++ exception may leave an extern "C" entry point (through ctypes that is std::terminate):
 // every qe_* body that can throw is a function-try-block ending in QE_CATCH(slot, return value); the handler logs and

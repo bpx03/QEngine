@@ -45,6 +45,17 @@
 #include "../json.h"
 #include "ink_prefill.cuh"   // prefill kernels ([ink-pf-*])
 #include "ink_tp.h"         // [ink-tp-plan] TP-N planner + SPMD runtime
+// [dyn-slots-r4] P2 (src/vmm_lazy.h): reserved ranges whose chunks are mapped on demand (the lazy ring sets and the pool
+// rows they trade with). Its CUDA_CHECK / CHECK land here: an exception as every Inkling CUDA error (the C API then ends
+// the process with code 75 on a sticky error). Hidden: never bound by another engine's library in the same process.
+#include "../vmm_lazy.h"
+#include "../slot_policy.h"
+__attribute__((visibility("hidden"))) void qe_fatal_cuda(int err, const char* file, int line) {
+    char b[512];
+    snprintf(b, sizeof b, "inkling: CUDA error: %s (%s:%d)", cudaGetErrorString((cudaError_t)err), file, line);
+    throw std::runtime_error(b);
+}
+__attribute__((visibility("hidden"))) void qe_fatal_check() { throw std::runtime_error("inkling: VMM range check failed"); }
 
 namespace ink {
 static std::chrono::steady_clock::time_point g_hts[8];   // [ink-n4-hosthop] INK_BSDBG host timestamps (rank 0)
@@ -4614,6 +4625,174 @@ struct Engine::Impl {
     int POOL = 0;
     std::vector<int> sbase, slim;
     int *SKO_R = nullptr, *SKO_G = nullptr, *SKO_DR = nullptr;
+    // [dyn-slots-r4] lazy ring sets (dynamic slots; one card, the server's pool fit, INK_DYN_SLOTS / INK_SLOT_LAZY): every
+    // sliding application's K / V ring buffer [slot][KV head][RING][HD] and every full application's pool [KV head][POOL][HD]
+    // is a reserved VMM range (src/vmm_lazy.h). Slot sl's ring set (its piece of every ring buffer) is mapped only while
+    // the slot is backed; pool rows [0, lz_live) are mapped in every KV-head region (POOL = the reserve, a multiple of
+    // lz_pg rows, so each head region is whole chunks). The load maps one ring set + every pool row (= what the fit
+    // charged: lz_budget); a grow maps a ring set after giving back pool rows from the top (rows_at), a shrink the other
+    // way round. Addresses never change, so graphs and the slot offset tables stay valid; the caller (C API) keeps every
+    // slot interval below the rows it asks to give back. The drafter's global-layer pool and the per-slot drafter rings
+    // stay allocated (small).
+    bool lazy = false;
+    int lz_pg = 0;                  // pool rows per chunk of one KV-head region
+    size_t lz_gran = 0;             // VMM chunk (allocation granularity)
+    size_t lz_piece = 0;            // one slot's piece of one ring buffer
+    size_t lz_ringb = 0;            // one slot's ring set (every ring buffer)
+    size_t lz_stepb = 0;            // lz_pg pool rows in every full buffer and KV head
+    size_t lz_budget = 0;           // bytes mapped at load: one ring set + POOL rows (what grows trade between them)
+    int lz_live = 0;                // pool rows mapped now
+    long long lz_fit_rows = 0;      // the rows the fit charged (before the round-down to whole chunks): the budget's pool part
+    std::vector<char> lz_back;      // per slot: its ring set mapped
+    std::vector<qe_vmm::Range> lzR, lzP;   // ring buffers (K, V per sliding application), pool buffers (K, V per full one)
+    long long lz_maps = 0, lz_unmaps = 0, lz_map_us = 0, lz_map_max_us = 0, lz_refused = 0, lz_pool_mb_out = 0;
+    int lz_nback() const {
+        int n = 0;
+        for (char c : lz_back) n += c != 0;
+        return lazy ? n : S;
+    }
+    // pool rows mapped with nb ring sets backed (all of POOL when not lazy)
+    int rows_at(int nb) const { return lazy ? slotp::pool_rows_at(lz_budget, nb, lz_ringb, lz_stepb, lz_pg, POOL) : POOL; }
+    // the possibility of lazy ring sets on this card (the fit asks before it charges one ring set)
+    bool lazy_possible() {
+        if (tps || (S <= 1 && !lazy_forced())) return false;
+#ifdef _WIN32
+        return false;   // (as the Qwen4 lazy blocks: device VMM under WDDM untested)
+#else
+        const char* d = getenv("INK_DYN_SLOTS");
+        const char* f = getenv("FLASH_DYN_SLOTS");
+        const char* z = getenv("INK_SLOT_LAZY");
+        if ((d && *d && atoi(d) == 0) || (f && *f && atoi(f) == 0) || (z && *z && atoi(z) == 0)) return false;
+        if (!qe_vmm::supported(dev)) return false;
+        CUdevice cd;
+        if (cuDeviceGet(&cd, dev) != CUDA_SUCCESS) return false;
+        CUmemAllocationProp pr = {};
+        pr.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        pr.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        pr.location.id = cd;
+        size_t g = 0;
+        if (cuMemGetAllocationGranularity(&g, &pr, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || !g) return false;
+        const size_t piece = (size_t)nkvA() * RING * HD * 2;
+        if (piece % g || g % ((size_t)HD * 2)) return false;
+        lz_gran = g;
+        lz_pg = (int)(g / ((size_t)HD * 2));
+        lz_piece = piece;
+        int nring = 0, nfull = 0;
+        for (int a = 0; a < NAPP; a++) (L[a < NL ? a : LOOP0 + (a - NL) % (LOOP1 - LOOP0)].full ? nfull : nring)++;
+        lz_ringb = (size_t)nring * 2 * piece;
+        lz_stepb = (size_t)nfull * 2 * nkvA() * g;
+        return true;
+#endif
+    }
+    bool lazy_forced() const {
+        const char* z = getenv("INK_SLOT_LAZY");
+        return z && *z && atoi(z) == 2;
+    }
+    void lz_sync() {   // nothing in flight reads what a map change gives back (the async snapshot copies included)
+        ring_finalize();
+        CU(cudaDeviceSynchronize());
+    }
+    // pool rows [0, rows) mapped in every head region (rows a multiple of lz_pg, <= POOL); stops at the first failure:
+    // lz_live = the rows mapped in every region (a step mapped in some regions only is given back)
+    void pool_map_to(int rows) {
+        rows = std::min(rows, POOL) / lz_pg * lz_pg;
+        const size_t cpr = (size_t)POOL / lz_pg;   // chunks per head region
+        for (int r0 = lz_live; r0 < rows; r0 += lz_pg) {
+            bool ok = true;
+            for (auto& R : lzP)
+                for (int h = 0; ok && h < nkvA(); h++) {
+                    size_t add = 0;
+                    const size_t c = slotp::head_chunk(h, cpr, r0, lz_pg);   // ([dyn-slots-r45fix] unit-tested)
+                    ok = R.map_chunks(c, c + 1, st, &add, false);
+                    dev_bytes += add;
+                }
+            if (!ok) {
+                for (auto& R : lzP)
+                    for (int h = 0; h < nkvA(); h++) {
+                        const size_t c = slotp::head_chunk(h, cpr, r0, lz_pg);
+                        dev_bytes -= R.release_chunks(c, c + 1);
+                    }
+                break;
+            }
+            lz_live = r0 + lz_pg;
+        }
+    }
+    void pool_unmap_above(int rows) {   // (after lz_sync)
+        rows = (rows + lz_pg - 1) / lz_pg * lz_pg;
+        if (rows >= lz_live) return;
+        const size_t cpr = (size_t)POOL / lz_pg;
+        size_t fr = 0;
+        for (auto& R : lzP)
+            for (int h = 0; h < nkvA(); h++) fr += R.release_chunks(slotp::head_chunk(h, cpr, rows, lz_pg), slotp::head_chunk(h, cpr, lz_live, lz_pg));
+        dev_bytes -= fr;
+        lz_pool_mb_out += (long long)(fr >> 20);
+        lz_live = rows;
+    }
+    bool ring_map(int sl) {
+        const size_t pc = lz_piece / lz_gran;
+        for (auto& R : lzR) {
+            size_t add = 0;
+            const bool ok = R.map_chunks(sl * pc, (sl + 1) * pc, st, &add, false);
+            dev_bytes += add;
+            if (!ok) return false;
+        }
+        return true;
+    }
+    void ring_unmap(int sl) {   // (after lz_sync)
+        const size_t pc = lz_piece / lz_gran;
+        for (auto& R : lzR) dev_bytes -= R.release_chunks(sl * pc, (sl + 1) * pc);
+    }
+    // slot sl's ring set mapped (the pool first gives back its rows above rows_at(backed + 1): the caller moved every slot
+    // interval below them). false: no memory (the ring set's chunks are given back, the pool maps back what it can)
+    bool back_slot(int sl) {
+        ICHECK(sl >= 0 && sl < S, "back_slot %d of %d", sl, S);
+        if (!lazy || lz_back[sl]) return true;
+        const auto t0 = std::chrono::steady_clock::now();
+        const int nb = lz_nback();
+        lz_sync();
+        pool_unmap_above(rows_at(nb + 1));
+        static const int fail_n = [] { const char* v = getenv("INK_TEST_SLOT_MAP_FAIL"); return v && *v ? atoi(v) : 0; }();
+        static int tries = 0;
+        const bool test_fail = fail_n > 0 && ++tries % fail_n == 0;   // (tests: every fail_n-th grow is refused after the pool gave back)
+        if (test_fail || !ring_map(sl)) {
+            ring_unmap(sl);
+            pool_map_to(rows_at(nb));
+            lz_refused++;
+            return false;
+        }
+        lz_back[sl] = 1;
+        const long long us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+        lz_maps++;
+        lz_map_us += us;
+        lz_map_max_us = std::max(lz_map_max_us, us);
+        return true;
+    }
+    // slot sl's ring set given back to the pool (its rows mapped again up to rows_at(backed)); never the last backed one
+    bool unback_slot(int sl) {
+        ICHECK(sl >= 0 && sl < S, "unback_slot %d of %d", sl, S);
+        if (!lazy || !lz_back[sl] || lz_nback() <= 1) return false;
+        if (sl == cur)
+            for (int k = 0; k < S; k++)
+                if (k != sl && lz_back[k]) {
+                    select(k);
+                    break;
+                }
+        lz_sync();
+        ring_unmap(sl);
+        lz_back[sl] = 0;
+        lz_unmaps++;
+        pool_map_to(rows_at(lz_nback()));
+        return true;
+    }
+    // the pool maps back the rows the backed ring sets leave (after a refused map under memory pressure); its rows now
+    int pool_regrow() {
+        if (lazy && lz_live < rows_at(lz_nback())) pool_map_to(rows_at(lz_nback()));
+        return lazy ? lz_live : POOL;
+    }
+    void lz_need(const int* sl, int n) const {
+        if (!lazy) return;
+        for (int i = 0; i < n; i++) ICHECK(sl[i] >= 0 && sl[i] < S && lz_back[sl[i]], "slot %d has no ring set (not backed)", sl[i]);
+    }
     // [ink-srv-samp] per-slot sampling (1 / temperature, 0 = greedy; seed) and the per-row copy of a step: pinned HSAMP
     // = [MROW] 1 / T, [MROW] seeds, [4] a position; DSAMP the device copy (in the step's graph, like the row table)
     std::vector<float> sT;
@@ -6165,11 +6344,65 @@ struct Engine::Impl {
         if (o.pool_auto > 0 && o.pool <= 0) {
             // [ink-srv-hog] no fit with the drafter even at 1 slot: the same without the drafter (warned)
             const int S0 = S;
+            // [dyn-slots-r4] lazy ring sets: when every slot's ring set at load would cost rows (the pool below
+            // slots x max_ctx), the fit charges one ring set and keeps every slot (no halving); the others are backed on
+            // use from the pool's top rows (back_slot). INK_SLOT_LAZY=2: always; 0 / INK_DYN_SLOTS=0: 2.0's fit below
+            if (lazy_possible()) {
+                const int want = (int)std::min<long long>((long long)S0 * o.max_ctx, 1 << 30);
+                // [dyn-slots-r45fix] (review L2) the conv states of the slots without a ring set are allocated at load too
+                const size_t conv_b = (size_t)NAPP * 6 * (KVD + H) * 4;
+                auto rows = [&](bool dr, int nring) -> long long {
+                    const size_t fx = fixed_bytes(dr) + extra(dr) + (size_t)nring * ring_b + slotp::ink_unringed_conv(S0, nring, conv_b);
+                    return fr > fx ? (long long)((fr - fx) / ctx_tok_bytes(dr)) : 0;
+                };
+                static const int dmin_l = [] {
+                    const char* v = getenv("INK_DRAFT_MIN_CTX");
+                    return std::max(1024, v && *v ? atoi(v) : 16384);
+                }();
+                if (slotp::lazy_fit(rows(dr_on, S0 - 1), want, lazy_forced())) {
+                    bool floor_hit = false;
+                    for (int pass = dr_on ? 0 : 1; pass < 2; pass++) {
+                        const bool dr = pass == 0;
+                        const long long c0 = std::min<long long>(rows(dr, 0), want), c = c0 / lz_pg * lz_pg;
+                        if (dr && c >= 1024 && c < std::min(dmin_l, want)) {
+                            fprintf(stderr, "[ink] WARNING: %.2f GB free after the weights: with the drafter the pool would be %lld rows (< %d): "
+                                            "drafter OFF (plain decoding) to keep the context\n", fr / 1e9, c, std::min(dmin_l, want));
+                            floor_hit = true;
+                            continue;
+                        }
+                        if (c >= std::max(1024, lz_pg)) {
+                            if (dr_on && !dr && !floor_hit)
+                                fprintf(stderr, "[ink] WARNING: %.2f GB free after the weights: no room for the drafter, drafter OFF (plain decoding)\n", fr / 1e9);
+                            lazy = true;
+                            lz_fit_rows = c0;
+                            dr_on = dr;
+                            POOL = (int)c;
+                            o.max_ctx = std::min(o.max_ctx, POOL);
+                            const long long r20 = rows(dr, S0 - 1);
+                            fprintf(stderr, "[ink] server pool: %d slots (dynamic: one ring set at load, the others backed on use from the pool's "
+                                            "top rows, %.2f GB each), %d rows (%.2f GB free after the weights; drafter %s; every ring set at load: "
+                                            "%lld rows)\n", S, ring_b / 1e9, POOL, fr / 1e9, dr ? "on" : "off", r20);
+                            return;
+                        }
+                    }
+                }
+            }
+            // [dyn-slots-r45fix] (review L4) one card, no lazy ring sets, no INK_SLOTS: 2.0's one-card default (2 slots) unless every
+            // slot fits at load with the whole context (dynamic slots' 8 would otherwise stop the halving with a smaller pool)
+            int S1 = S0;
+            {
+                const char* ev = getenv("INK_SLOTS");
+                const size_t fx = fixed_bytes(dr_on) + extra(dr_on) + (size_t)(S0 - 1) * ring_b;
+                const long long m = fr > fx ? (long long)((fr - fx) / ctx_tok_bytes(dr_on)) : 0;
+                S1 = slotp::ink_fit_start(S0, !tps, ev && *ev, lazy, m >= (long long)S0 * o.max_ctx);
+                if (S1 != S0) fprintf(stderr, "[ink] server pool: no lazy ring sets on this card: the fit starts at %d slots (2.0's one-card "
+                                              "default; INK_SLOTS sets it)\n", S1);
+            }
             bool floor_hit = false;
             for (int pass = dr_on ? 0 : 1; pass < 2; pass++) {
                 const bool dr = pass == 0;
                 int c = 0;
-                for (S = S0;;) {
+                for (S = S1;;) {
                     const int want = (int)std::min<long long>((long long)S * o.max_ctx, 1 << 30);
                     const size_t fx = fixed_bytes(dr) + extra(dr) + (size_t)(S - 1) * ring_b;
                     const size_t m = fr > fx ? (fr - fx) / ctx_tok_bytes(dr) : 0;
@@ -6236,6 +6469,12 @@ struct Engine::Impl {
     // application index of layer l in pass p (1-based): the HF cache layer index
     static int app(int l, int p) { return (l >= LOOP0 && l < LOOP1 && p > 1) ? NL + (p - 2) * (LOOP1 - LOOP0) + (l - LOOP0) : l; }
     void alloc_state() {
+        // [dyn-slots-r4] INK_SLOT_LAZY=2 outside the server's fit (ink_run tests): the same VMM ranges, every slot backed
+        // (the reserve rounded up to whole chunks per KV-head region)
+        if (!lazy && o.pool_auto <= 0 && lazy_forced() && lazy_possible()) {
+            lazy = true;
+            POOL = (POOL + lz_pg - 1) / lz_pg * lz_pg;
+        }
         // review2 L6: k_pattn<false> forms the global K / V element index (kv head x cap + key) x HD in int
         ICHECK((size_t)NKV * POOL * HD < (size_t)INT_MAX, "pool %d too large for the int K / V index", POOL);
         sbase.resize(S);
@@ -6277,11 +6516,20 @@ struct Engine::Impl {
             s.cap = s.ring ? RING : POOL;
             // rings [slot][KV head][RING][HD]; full layers one pool [KV head][POOL][HD] ([ink-srv-pool])
             const size_t kvb = std::max<size_t>((s.ring ? (size_t)S : 1) * nkvA() * s.cap * HD * 2, 256);
-            s.K0 = (bf16*)dmalloc(kvb, &dev_bytes);
-            s.V0 = (bf16*)dmalloc(kvb, &dev_bytes);
+            if (lazy) {   // [dyn-slots-r4] reserved only; mapped below (chunks are zeroed when mapped)
+                for (int kv = 0; kv < 2; kv++) {
+                    qe_vmm::Range R;
+                    ICHECK(R.reserve(dev, kvb, lz_gran, s.ring ? "inkling ring buffer" : "inkling pool"), "VMM reserve of %zu bytes failed", kvb);
+                    (kv ? s.V0 : s.K0) = (bf16*)R.base;
+                    (s.ring ? lzR : lzP).push_back(std::move(R));
+                }
+            } else {
+                s.K0 = (bf16*)dmalloc(kvb, &dev_bytes);
+                s.V0 = (bf16*)dmalloc(kvb, &dev_bytes);
+                CU(cudaMemset(s.K0, 0, kvb));   // defined contents (bench fake depth reads them)
+                CU(cudaMemset(s.V0, 0, kvb));
+            }
             s.kvb = kvb;
-            CU(cudaMemset(s.K0, 0, kvb));   // defined contents (bench fake depth reads them)
-            CU(cudaMemset(s.V0, 0, kvb));
             // [ink-tp-dec1] a rank holds KV heads [kv0, kv0 + nkv): the kernels index head h at (h x cap + key) x HD
             s.K = s.K0 - (ptrdiff_t)kv0A() * s.cap * HD;
             s.V = s.V0 - (ptrdiff_t)kv0A() * s.cap * HD;
@@ -6294,6 +6542,21 @@ struct Engine::Impl {
             s.ah = (float*)dmalloc((size_t)MROW * H * 4, &dev_bytes);
             s.mh = (float*)dmalloc((size_t)MROW * H * 4, &dev_bytes);
             A0[a] = s;
+            if (lazy && a == NAPP - 1) {   // [dyn-slots-r4] slot 0's ring set (every slot outside the server's fit), then every pool row
+                lz_back.assign(S, 0);
+                for (int sl = 0; sl < (o.pool_auto > 0 ? 1 : S); sl++) {
+                    ICHECK(ring_map(sl), "not enough device memory for slot %d's ring set", sl);
+                    lz_back[sl] = 1;
+                }
+                pool_map_to(POOL);
+                ICHECK(lz_live >= lz_pg, "not enough device memory for the K / V pool");
+                // (the rows the fit charged when the whole reserve mapped: the < one chunk of rows below them is room for later trades)
+                const long long br = lz_live == POOL ? std::max<long long>(lz_live, lz_fit_rows) : lz_live;
+                lz_budget = (size_t)lz_nback() * lz_ringb + (size_t)br * (lz_stepb / lz_pg);
+                fprintf(stderr, "[ink] dynamic slots: ring sets of %d slot%s mapped at load (%.2f GB each), pool %d of %d rows mapped; "
+                                "%d slots: pool %d rows with every ring set backed\n", lz_nback(), lz_nback() > 1 ? "s" : "", lz_ringb / 1e9,
+                        lz_live, POOL, S, rows_at(S));
+            }
             for (int sl = 0; sl < S; sl++) {   // every slot starts empty
                 const AppState v = view(a, sl);
                 CU(cudaMemset(v.kst, 0, 3 * KVD * 4));
@@ -8854,6 +9117,7 @@ struct Engine::Impl {
     // ---- slots
     void select(int sl) {
         ICHECK(sl >= 0 && sl < S, "slot %d of %d", sl, S);
+        ICHECK(!lazy || lz_back[sl], "select: slot %d has no ring set (not backed)", sl);   // [dyn-slots-r4]
         if (sl == cur) return;
         spos[cur] = pos;
         shist[cur].swap(hist);
@@ -8881,6 +9145,8 @@ struct Engine::Impl {
     void bind(int sl, int base, int p, int lim) {
         ICHECK(sl >= 0 && sl < S && base >= 0 && lim >= 0 && (long long)base + lim <= POOL && p >= 0 && p <= lim,
                "bind slot %d base %d pos %d lim %d (pool %d)", sl, base, p, lim, POOL);
+        // [dyn-slots-r45fix] (review L1) lazy: an interval in rows that are not mapped would fault on its first read
+        ICHECK(!lazy || (long long)base + lim <= lz_live, "bind slot %d base %d lim %d past the mapped pool rows %d", sl, base, lim, lz_live);
         const bool moved = sbase[sl] != base;
         sbase[sl] = base;
         slim[sl] = lim;
@@ -8890,6 +9156,15 @@ struct Engine::Impl {
             sko_upload();
             if (sl == cur) views_changed();
         }
+    }
+    // [dyn-slots-r4] a strided copy over the pool parts: with lazy ring sets the head regions' unmapped tails lie between the
+    // rows (a 2-D copy's extent spans them: invalid argument), so one 1-D copy per head row block
+    void cp2d(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, cudaMemcpyKind k) {
+        if (!lazy) {
+            CU(cudaMemcpy2DAsync(d, dp, s, sp, w, h, k, st));
+            return;
+        }
+        for (size_t i = 0; i < h; i++) CU(cudaMemcpyAsync((char*)d + i * dp, (const char*)s + i * sp, w, k, st));
     }
     // the full layers' K / V (8 applications) + the drafter's global layer of pool rows: copy / save / load
     template <class F>
@@ -8919,7 +9194,7 @@ struct Engine::Impl {
                "copy_rows %d -> %d x %d (pool %d)", src, dst, n, POOL);
         if (n == 0 || src == dst) return;
         pool_parts([&](uint8_t* b, size_t rb, size_t pitch, int nh) {
-            CU(cudaMemcpy2DAsync(b + dst * rb, pitch, b + src * rb, pitch, n * rb, nh, cudaMemcpyDeviceToDevice, st));
+            cp2d(b + dst * rb, pitch, b + src * rb, pitch, n * rb, nh, cudaMemcpyDeviceToDevice);
         });
         CU(cudaStreamSynchronize(st));
     }
@@ -8960,7 +9235,7 @@ struct Engine::Impl {
         if (!sg) {
             size_t o = 0;
             pool_parts([&](uint8_t* b, size_t rb, size_t pitch, int nh) {
-                CU(cudaMemcpy2DAsync(outp + o, n * rb, b + src * rb, pitch, n * rb, nh, cudaMemcpyDeviceToHost, st));
+                cp2d(outp + o, n * rb, b + src * rb, pitch, n * rb, nh, cudaMemcpyDeviceToHost);
                 o += n * rb * nh;
             });
             CU(cudaStreamSynchronize(st));
@@ -8971,7 +9246,7 @@ struct Engine::Impl {
             size_t o = 0, oo = 0;   // o: offset in the piece, oo: offset of this part in the blob
             std::vector<std::tuple<size_t, size_t, size_t, int>> cp;   // (piece offset, blob offset, row bytes, heads)
             pool_parts([&](uint8_t* b, size_t rb, size_t pitch, int nh) {
-                CU(cudaMemcpy2DAsync(sg + o, k * rb, b + (src + r0) * rb, pitch, k * rb, nh, cudaMemcpyDeviceToHost, st));
+                cp2d(sg + o, k * rb, b + (src + r0) * rb, pitch, k * rb, nh, cudaMemcpyDeviceToHost);
                 cp.emplace_back(o, oo, rb, nh);
                 o += k * rb * nh;
                 oo += (size_t)n * rb * nh;
@@ -8996,7 +9271,7 @@ struct Engine::Impl {
         if (!sg) {
             size_t o = 0;
             pool_parts([&](uint8_t* b, size_t rb, size_t pitch, int nh) {
-                CU(cudaMemcpy2DAsync(b + dst * rb, pitch, inp + o, m * rb, n * rb, nh, cudaMemcpyHostToDevice, st));
+                cp2d(b + dst * rb, pitch, inp + o, m * rb, n * rb, nh, cudaMemcpyHostToDevice);
                 o += m * rb * nh;
             });
             CU(cudaStreamSynchronize(st));
@@ -9012,7 +9287,7 @@ struct Engine::Impl {
             });
             o = 0;
             pool_parts([&](uint8_t* b, size_t rb, size_t pitch, int nh) {
-                CU(cudaMemcpy2DAsync(b + (dst + r0) * rb, pitch, sg + o, k * rb, k * rb, nh, cudaMemcpyHostToDevice, st));
+                cp2d(b + (dst + r0) * rb, pitch, sg + o, k * rb, k * rb, nh, cudaMemcpyHostToDevice);
                 o += k * rb * nh;
             });
             CU(cudaStreamSynchronize(st));
@@ -9173,6 +9448,7 @@ struct Engine::Impl {
     // nr[i] rows for slot sl[i]: toks (flattened) = anchor + nr[i] - 1 draft tokens per slot; arg (flattened) = the
     // greedy token after each row; acc[i] = accepted drafts (emitted: arg[f_i .. f_i + acc[i]])
     void step_rows_k(const int* sl, const int* nr, const int* toks, int n, int* arg, int* acc) {
+        lz_need(sl, n);   // [dyn-slots-r4]
         ICHECK(n >= 1 && n <= MROW, "step_rows: %d slots", n);
         spos[cur] = pos;
         int R = 0;
@@ -9221,6 +9497,7 @@ struct Engine::Impl {
         if (bs_dbg && (!tps || sh.rank == 0)) hts(1);
     }
     void step_rows(const int* sl, const int* toks, int n, int* out) {
+        lz_need(sl, n);   // [dyn-slots-r4]
         std::vector<int> one(n, 1), acc(n);
         step_rows_k(sl, one.data(), toks, n, out, acc.data());
     }
@@ -9304,6 +9581,7 @@ struct Engine::Impl {
     static constexpr float FB_NODRAFT = 0.15f;
     std::vector<int> last_k;   // [ink-srv-capi] drafts per slot of the last spec_rows call (rows = 1 + k)
     void spec_rows(const int* sl, const int* anch, int n, int* out, int* nout, const unsigned char* nodraft = nullptr) {
+        lz_need(sl, n);   // [dyn-slots-r4]
         const auto tq0 = std::chrono::steady_clock::now();
         bs_te = tq0;
         if (bs_dbg && (!tps || sh.rank == 0)) {
@@ -10186,6 +10464,20 @@ void Engine::set_ab(int v) {
 namespace ink {
 int Engine::max_ctx() const { return p_->o.max_ctx; }
 int Engine::pool() const { return p_->POOL; }
+// [dyn-slots-r4] (TP engines are never lazy: every slot backed, the whole pool mapped)
+bool Engine::slot_lazy() const { return p_->lazy; }
+bool Engine::slot_backed(int slot) const { return !p_->lazy || (slot >= 0 && slot < p_->S && p_->lz_back[slot]); }
+int Engine::slots_backed() const { return p_->lz_nback(); }
+int Engine::pool_live() const { return p_->lazy ? p_->lz_live : p_->POOL; }
+int Engine::pool_rows_at(int nbacked) const { return p_->rows_at(nbacked); }
+bool Engine::back_slot(int slot) { return p_->back_slot(slot); }
+bool Engine::unback_slot(int slot) { return p_->unback_slot(slot); }
+int Engine::pool_regrow() { return p_->pool_regrow(); }
+void Engine::lazy_counters(long long* out) const {
+    const Impl& q = *p_;
+    const long long v[6] = {q.lz_maps, q.lz_unmaps, q.lz_map_us, q.lz_map_max_us, q.lz_refused, q.lz_pool_mb_out};
+    for (int i = 0; i < 6; i++) out[i] = v[i];
+}
 // review tp H1: the pool / ring methods walk all NKV heads and change one rank's slot state: not in TP yet (a server
 // step will dispatch them per rank over the rank's heads [kv0, kv0 + nkv))
 // [ink-tp-srv] TP: every rank the same call on its own heads (pool rows / rings of its K / V heads; conv states and the

@@ -38,10 +38,12 @@ How they were measured: [Benchmarks](docs/benchmarks.md#headline-numbers); task 
 [Quality](docs/benchmarks.md#quality). Each model page has what it needs, its model files, what works, its limits,
 its settings and more numbers.
 
-The current release is **QEngine 2.0.0** (`latest`): Windows support with an installer, a
-local chat and a control panel ([Windows](docs/windows.md)), Qwen4-35B-A3B on one 8-16 GB card
-([small-VRAM mode](docs/models/qwen4-35b-a3b.md#small-vram-mode-one-8-12-or-16-gb-card)), and faster defaults for
-long-context decode and 2-card prefill. What changed in every release: [releases page](https://github.com/bpx03/QEngine/releases).
+The current release is **QEngine 2.1.0** (`latest`): [dynamic conversation slots](#conversations-at-once-dynamic-slots)
+(set only a max; idle conversations give their memory back) for Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and
+Inkling-2-Mini, Qwen3.8-27B on one card with the DFlash2 drafter by default, and bug fixes (among them a hang of the first
+long prompt on two cards without GPU P2P). 2.0.0 brought Windows support with an installer, a local chat and a control
+panel ([Windows](docs/windows.md)) and Qwen4-35B-A3B on one 8-16 GB card
+([small-VRAM mode](docs/models/qwen4-35b-a3b.md#small-vram-mode-one-8-12-or-16-gb-card)). What changed in every release: [releases page](https://github.com/bpx03/QEngine/releases).
 
 ## Documentation
 
@@ -103,7 +105,7 @@ docker run -d --name qengine --restart unless-stopped --gpus all --ipc=host --ul
   `-p 8080:8080` (all interfaces) and put a firewall or an authenticating proxy in front: the server has no API keys.
 - `--restart unless-stopped` matters: after a stalled GPU the server exits with code 75 and relies on a restart (see
   [Failure handling](docs/api.md#serving-behaviour)).
-- Images: `latest` / `2.0.0` (text only) and `vision` / `2.0.0-vision` (with the image encoder). Earlier: `1.7.4`, `1.7.4-vision`, `1.7.3`, `1.7.3-vision`, `1.7.2`, `1.7.2-vision`, `1.7.1`, `1.7.1-vision`, `1.7.0`, `1.7.0-vision`, `1.6.2`, `1.6.2-vision`, `1.6.1`, `1.6.1-vision`, `1.6.0`, `1.6.0-vision`, `1.5.1`, `1.5.1-vision`, `1.5.0`, `1.5.0-vision`, `1.3.6`, `1.3.6-vision`, `1.3.5.9`, `1.3.5.9-vision`, `1.3.5.8`, `1.3.5.8-vision`, `1.3.5.7`, `1.3.5.7-vision`, `1.3.5.6`, `1.3.5.6-vision`, `1.3.5` and `1.3.5-vision`; experimental `1.3.5.5`, `1.3.5.5-vision`, `1.3.5.4`, `1.3.5.4-vision`, `1.3.5.3`, `1.3.5.3-vision`, `1.3.5.2`, `1.3.5.2-vision`, `1.3.5.1`, `1.3.5.1-vision`.
+- Images: `latest` / `2.1.0` (text only) and `vision` / `2.1.0-vision` (with the image encoder). Earlier: `2.0.0`, `2.0.0-vision`, `1.7.4`, `1.7.4-vision`, `1.7.3`, `1.7.3-vision`, `1.7.2`, `1.7.2-vision`, `1.7.1`, `1.7.1-vision`, `1.7.0`, `1.7.0-vision`, `1.6.2`, `1.6.2-vision`, `1.6.1`, `1.6.1-vision`, `1.6.0`, `1.6.0-vision`, `1.5.1`, `1.5.1-vision`, `1.5.0`, `1.5.0-vision`, `1.3.6`, `1.3.6-vision`, `1.3.5.9`, `1.3.5.9-vision`, `1.3.5.8`, `1.3.5.8-vision`, `1.3.5.7`, `1.3.5.7-vision`, `1.3.5.6`, `1.3.5.6-vision`, `1.3.5` and `1.3.5-vision`; experimental `1.3.5.5`, `1.3.5.5-vision`, `1.3.5.4`, `1.3.5.4-vision`, `1.3.5.3`, `1.3.5.3-vision`, `1.3.5.2`, `1.3.5.2-vision`, `1.3.5.1`, `1.3.5.1-vision`.
   Earlier releases stay available under their version tags.
 - `QE_GPUS=0,2` picks the GPUs (host ids with `--gpus all`; default: every GPU in the container, Inkling-2-Mini one;
   `QE_DEVICES`, if set, wins over `QE_GPUS`). Settings are environment variables
@@ -125,7 +127,8 @@ docker run -d --name qengine --restart unless-stopped --gpus all --ipc=host --ul
   "Docker" on each model page. The DSV4, GLM, gpt-oss and Inkling engines add cuBLAS to the image.
 - Build it yourself: `docker build -t qengine .` (with vision), `--build-arg VISION=0` (text only),
   `--build-arg CUDA_ARCHS=86` (RTX 3090 code only, faster build), `--build-arg REVISION=$(git rev-parse HEAD)` (the
-  build hash the monitoring headers show; without it they say `build unknown`).
+  build hash the monitoring headers show; without it they say `build unknown`). A rebuild on the same machine
+  recompiles only the changed engine files (compiler cache in a BuildKit cache mount; `docker builder prune` clears it).
 
 ### 2b. Or build from source
 
@@ -155,7 +158,7 @@ python3 server/app.py --help                                   # all command-lin
 |---|---|---|
 | 3 cards (tuned) | `server/run.sh 8080 --model <dir>` | the default: every GPU present (`nvidia-smi -L`); on a machine with more cards, `QE_DEVICES=0,1,2` picks three |
 | 2 cards | `QE_DEVICES=0,2 server/run.sh 8080 --model <dir>` | Flash-Next keeps about half of its experts in host RAM; the 27B serves 16 slots, as on 3 cards (`QE_MAX_SEQS=32` for 32) |
-| 1 card (27B only, experimental) | `QE_DEVICES=0 QE_MAX_SEQS=1 server/run.sh 8080` | one conversation, 206,848 tokens of context; `QE_MAX_SEQS` takes 1 to 32 (default 16, lowered at start to what fits), 1 to 4 keeps long context; MTP drafts unless you lower `--max-ctx` to what the start-up line says (`--max-ctx 165K` on my 24 GB card) or set `QE_DRAFTER=dflash2` ([DFlash2](docs/models/qwen3.8-27b.md#dflash2-block-drafter-27b-on-when-it-fits)) |
+| 1 card (27B only, experimental) | `QE_DEVICES=0 server/run.sh 8080` | since 2.1 the [DFlash2](docs/models/qwen3.8-27b.md#dflash2-block-drafter-27b-on-when-it-fits) drafter with the largest context that fits next to it (166,912 tokens on my 24 GB card); `--max-ctx 204800` gives the whole 204,800 tokens with MTP drafts (`QE_DRAFTER=mtp` too); `QE_MAX_SEQS` takes 1 to 32 (default 16; a slot's state is taken from the KV pool only while it is used, so the max costs no context) |
 | a card also drives a desktop | Flash-Next `FLASH_EC_MARGIN_MB=256,2048,256`; 27B `QE_RESERVE_GB=1.5,3,1.5` | more free VRAM on that card (values in GPU order) |
 | 4 or more cards (Flash-Next) | `QE_DEVICES=0,1,2,3 server/run.sh 8080 --model <dir>` | exactly 4 equal cards with verified P2P: `tp`, otherwise a pipeline (`pp`); see [4 or more cards](docs/hardware.md#4-or-more-cards) |
 | long documents, short answers (Flash-Next) | `FLASH_PAR=pp` | pipeline mode: faster long prompts, slower single-stream decode |
@@ -216,6 +219,38 @@ The Docker form (the switcher stops the container by name):
   use. So the switcher must stop one QEngine model before it starts another on the same GPUs (llama-swap does that by default: one model at a time).
   Two models side by side need separate cards (`QE_DEVICES`, Docker `QE_GPUS`).
 
+## Conversations at once (dynamic slots)
+
+Since 2.1, Qwen4-35B-A3B and Qwen3.8-Flash-Next use dynamic conversation slots. You set only the most conversations
+that run at once (`FLASH_MAX_SEQS`, on Windows the panel's "Max conversations at once"); the rest is automatic:
+
+- The server starts with one active slot. A new conversation gets another slot only when it needs one: when every
+  other conversation is busy, when an idle one is likely to come back soon (an agent between tool calls), or when the
+  expert cache has memory to spare. Otherwise it takes over the slot of an idle conversation.
+- A slot without a conversation gives its memory to the model's expert cache, so a high max costs little speed.
+  On one 8 GB card (Linux) the slots beyond the first don't even take memory until they are first used, so the max no
+  longer costs context.
+- An idle conversation that gives up its slot moves to the host-RAM archive, and its next turn is restored from there.
+  It is never lost for this: when its copy would not fit in the archive (or the archive is off), it keeps its slot and
+  the new conversation gets a fresh one instead.
+- Beyond the max, new requests wait in the queue, as before.
+- Inkling-2-Mini on one card works the same way with `INK_SLOTS` as the max (8 by default now): a slot's fixed state
+  (~0.34 GB) is taken from the KV pool only while the slot is used, so one conversation keeps 122,848 tokens of context
+  at the max of 8 instead of 62,432 (`INK_DYN_SLOTS=0`: the fixed slots of 2.0).
+- Qwen3.8-27B works the same way with `QE_MAX_SEQS` as the max: a slot's recurrent state is taken from the KV pool's top
+  only while the slot is used, so the KV pool at the default max of 16 holds 1,374,208 tokens on 3 cards (2.0: 1,229,824),
+  815,104 on 2 (623,616), and one card serves 204,800 tokens per conversation instead of 57,344 (`QE_SLOT_LAZY=0`: 2.0). On one card the
+  default since 2.1 is the DFlash2 drafter with the context that fits next to it (166,912 tokens; one conversation
+  +21-22 % faster); `--max-ctx 204800` gives the whole 204,800 with MTP.
+
+What it gave on my machine (one RTX 3090 limited to 16 or 8 GB, December 8-9, 2026, against the 2.0 behaviour):
+after 16 one-shot conversations on 16 GB, the expert cache keeps 11,327 slots instead of 9,618 (decode about 3 %
+faster), and 15,040 instead of 10,650 with the KV cache in host RAM (`FLASH_KV=ram`, decode 9-11 % faster); one 8 GB
+card with `FLASH_KV=ram` decodes one conversation at 86.4-86.6 instead of 76.4 tok/s; on 8 GB (Linux) the context at
+start is 57,344 tokens instead of 40,960, also with the max at 16, which did not start before. The switches are under
+[Advanced settings](docs/advanced.md#qwen38-flash-next) (`FLASH_DYN_SLOTS`, `FLASH_SLOT_LAZY`); details in
+[Serving behaviour](docs/api.md#serving-behaviour).
+
 ## Hardware and interconnect
 
 QEngine is tuned on 3× RTX 3090 with GPU P2P and plenty of host RAM, but it adapts by itself to machines that differ
@@ -262,18 +297,23 @@ The seven engines don't all do the same things. This table is what each one supp
 | Activation steering | ✅ | 🟡 path present, no vector shipped (untested) | ✅ | ✅ | ✅ | ❌ | ✅ |
 | Prefix cache, shared system prompt | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Idle conversations in host RAM | ✅ | ✅ | ✅ | ✅ | ✅ (8 at once, one decodes at a time) | ✅ | ✅ |
+| [Dynamic conversation slots](#conversations-at-once-dynamic-slots) (set only a max, since 2.1) | ✅ (with the VMM KV pool, `QE_VRAM_ADAPT`) | ✅ (not with `FLASH_PAR=pp`) | ✅ (not with `FLASH_PAR=pp` / `pptp`) | not needed (virtual slots, almost no VRAM each) | not needed (virtual slots, almost no VRAM each) | ❌ fixed slot count | ✅ one card (on 2-3 cards every slot is reserved; a slot costs little there) |
 | Disk cache (`--disk-cache`) | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Write after every reply (`--disk-eager`, opt-in) | ✅ | 🟡 untested | ✅ | ❌ | ❌ | ❌ | ❌ |
-| KV cache in host RAM (`FLASH_KV=ram`) | ❌ | 🟡 untested | ✅ | ❌ | ❌ | ❌ | ❌ |
+| KV cache in host RAM (`FLASH_KV=ram`) | ❌ | 🟡 tested in small-VRAM mode (one 8 GB card); not with `FLASH_PAR=pp` | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Smaller K/V formats (opt-in) | ✅ 4-bit | ❌ | ✅ 4-bit | ❌ | ❌ | ✅ FP8, 12-bit K | ❌ |
 | Dense weight form choice (`--dense-weights`) | ❌ | 🟡 by checkpoint (A INT8 / B INT4) | ❌ | ❌ | ❌ | ❌ | ✅ `int8` (GPTQ) / `g15` (original weights, lossless) |
 | Max context (default) | 256K, 1M with YaRN | 262K, up to 1M with `--max-ctx 1M` (2 cards) | 256K, 1M with YaRN + KV in RAM | 256K | 256K | 128K | 1M, served up to the KV pool (~565K on 2 cards with INT8 dense weights, ~544K lossless; ~126K on one card, ~117K lossless) |
 | Parked replies beyond the seats (`--park`) | ✅ | ❌ (needs 3+ cards) | ✅ (3+ cards) | ❌ | ❌ | ❌ | ✅ opt-in (`--park 1`) |
 | Drafts | MTP, DFlash2, lookup | DFlash2 (auto, with its file) + MTP, lookup | MTP, lookup | DSpark | MTP | prompt lookup | DSpark |
 | Sparse attention for long prompts | ✅ LSA (opt-in) | built in | built in | built in | built in | ❌ | ❌ (sliding window on most layers) |
-| Cards | 3 (tuned), 2, 1 (experimental); 4 accepted, untested | 1, or 2 (TP2 + D3 prefill; `--replicas 2`) | 2-4 TP, more in PP | 3 | 3 (2 with fewer expert slots) | 3 (2-4 accepted, untested) | 1 by default, 2-3 TP with `QE_DEVICES` (needs P2P) |
+| Cards | 3 (tuned), 2, 1 (experimental); 4 accepted, untested | 1, or 2 (TP2 + D3 prefill; `--replicas 2`); one 8-16 GB card in small-VRAM mode | 2-4 TP, more in PP | 3 | 3 (2 with fewer expert slots) | 3 (2-4 accepted, untested) | 1 by default, 2-3 TP with `QE_DEVICES` (needs P2P) |
 | Without GPU P2P | ✅ | ✅ (plain TP2; D3 prefill needs P2P) | ✅ | ✅ | ✅ | ✅ | 🟡 one card only |
+| One 8-16 GB card | ❌ | ✅ small-VRAM mode (automatic, slower) | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Windows (installer, [docs/windows.md](docs/windows.md)) | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Docker image | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+
+<!-- TODO (dynamic slots R4 / R5): Inkling-2-Mini and Qwen3.8-27B cells of the dynamic-slots row once their rounds are merged. -->
 
 `n > 1`, `logit_bias` and `parallel_tool_calls: false` are ignored on every model.
 

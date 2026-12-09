@@ -11,6 +11,7 @@
 #include "../drv_gate.h"
 #include "ngram_ahead.h"
 #include "../pool_order.h"
+#include "../slot_policy.h"
 #include "../kernels/watchdog.cuh"
 #include <optional>
 #include <dirent.h>
@@ -44,6 +45,7 @@
 #include <string>
 #include <thread>
 #include <future>
+#include <unordered_set>
 #include <vector>
 
 #include "../json.h"
@@ -441,6 +443,7 @@ struct Conv {
     uint64_t dk_sig = 0;
     double dk_ms = -1e18;
     bool dk_no = false;
+    int turns = 0;                            // [dyn-slots-r1] starts of it (requests; a fork starts at 0): a warm idle one (slot_policy.h)
 };
 
 // A pinned prefix (FLASH_PREFIX_GB): the KV rows [0, n) and the committed state at n of a system end (the server's
@@ -1571,7 +1574,12 @@ struct FE {
     void reclaim_idle() {
         static const bool fixed = env_set("FLASH_EC_RECLAIM_S");
         static const double Tfix = env_double("FLASH_EC_RECLAIM_S", 30.0), Tfast = env_double("FLASH_EC_RECLAIM_FAST_S", 2.0);
-        if ((fixed && Tfix <= 0) || !budget || !batch_api || !pfs.empty() || W[0]->kv_stream() || !W[0]->ec_enabled()) return;
+        // [dyn-slots-r2] KV in RAM: the rows live in the host pool, so an idle conversation costs the expert cache only its state
+        // block; only the state-block rule below runs there (one per pass, ROOM_NONE, the archive keeps room for one more copy
+        // of its size, else it stays). FLASH_DYN_KVRAM=0: 2.0 (nothing leaves below the max with KV in RAM)
+        static const bool kvram = env_int("FLASH_DYN_KVRAM", 1) != 0 && env_int("FLASH_DYN_SLOTS", 1) != 0;
+        const bool ram = W[0]->kv_stream();
+        if ((fixed && Tfix <= 0) || !budget || !batch_api || !pfs.empty() || (ram && !kvram) || !W[0]->ec_enabled()) return;
         const double t = now_ms();
         if (t - reclaim_last < 1000.0) return;
         reclaim_last = t;
@@ -1586,8 +1594,33 @@ struct FE {
             if (!idle_slot(q)) keep_p += q.cap;
             decoding |= q.active && !q.paused;
         }
-        const bool pressure = cap > 0 && live * 10 < cap * 9 && decoding && (top0 - keep_p) * 16 >= np;
-        const double T = fixed ? Tfix : pressure ? Tfast : 30.0;
+        // [i86-vision-decode] the cache is short (cold groups read from host memory even with every state block lent) and an
+        // idle conversation's state block ([qfn-bdec-lend], ~117 MB Qwen4) is what it could have. Each new conversation takes a
+        // never-used slot and claims its block; without this the blocks came back only after 30 s idle, so c=1 traffic held
+        // up to every slot's block (16-slot 1 card: live slots 10,994 -> 7,177, -4 % decode, issue #86). cap counts no
+        // claimed block (review M1 above), so the live / cap test cannot see them. FLASH_EC_RECLAIM_SS=0: off.
+        // [fix201-ssreclaim] (review M3-M5) this rule only shortens the idle wait, to FLASH_EC_RECLAIM_SS_S (default 10 s:
+        // an agent's 3-10 s tool pause keeps its conversation in VRAM); it is not "pressure": no older archived copy is
+        // evicted for the write (ROOM_NONE), a refused write keeps the conversation in VRAM, no 0.5 s at-once leave; and a
+        // pass moves out at most one conversation for it, besides those idle for the plain 30 s (short counts every block as
+        // lent, so it does not fall after an eviction: ceil(short / per) would bound nothing on a 16 GB card; the pass
+        // repeats every second)
+        static const bool ss_rule = env_int("FLASH_EC_RECLAIM_SS", 1) != 0;
+        static const double Tss = env_double("FLASH_EC_RECLAIM_SS_S", 10.0);
+        bool ss_press = false;
+        if (ss_rule && decoding && std::any_of(sl.begin(), sl.end(), idle_slot))
+            for (Worker* w : W) {
+                const int per = w->ec_ss_per_pub_.load();
+                if (per > 0 && w->ec_short_pub_.load() >= per) { ss_press = true; break; }
+            }
+        const bool pressure = !ram && cap > 0 && live * 10 < cap * 9 && decoding && (top0 - keep_p) * 16 >= np;
+        const bool ss_only = ss_press && !pressure && !fixed && Tss >= 0 && Tss < 30.0;
+        if (ram && !ss_only) return;  // ([dyn-slots-r2] KV in RAM: the state-block rule only)
+        // [dyn-slots-r2fix] (review L2) KV in RAM: the pool is pinned at start, so the copy is net extra host RAM: not while the
+        // host-memory guard is giving memory back (as pre_archive / qe_archive_more)
+        const bool host_press = ram && (qe_hostmem::deficit() || qe_memp::holding());
+        if (host_press) return;
+        const double T = fixed ? Tfix : pressure ? Tfast : ss_only ? Tss : 30.0;
         // under pressure an idle conversation above every generating one leaves before T (kve::at_once): its rows keep
         // the pool top, and with it the expert cache, above the sequences decoding now (a finished subagent above the main,
         //). FLASH_EC_RECLAIM_ABOVE_S: its wait (default 0.5, < 0: off), FLASH_EC_RECLAIM_ABOVE_MIN=1: only
@@ -1602,15 +1635,24 @@ struct FE {
         std::vector<kve::IdleSlot> idle;
         for (int i = 0; i < (int)sl.size(); i++)
             if (idle_slot(sl[i])) {
-                kve::IdleSlot x{i, sl[i].cap, (t - sl[i].idle_ms) / 1000.0, rank_of(*sl[i].conv), !fixed && sl[i].base >= act_hi};
+                kve::IdleSlot x{i, sl[i].cap, (t - sl[i].idle_ms) / 1000.0, rank_of(*sl[i].conv), !fixed && !ram && sl[i].base >= act_hi};
                 now1[i] = x.idle_s < T && kve::at_once(x, pressure, Tabove, above_min, np);
                 idle.push_back(x);
             }
         const std::vector<int> ord = kve::reclaim_order(idle, pressure, T, np, fixed ? -1.0 : Tabove, above_min);
-        int n = 0, toks = 0, at_once = 0;
+        int n = 0, toks = 0, at_once = 0, n_ss = 0;
         kve::RefusedWrite refused;
         for (int i : ord) {  // each one leaves right after its write: a later writer may then evict it as older, not the other way round
             Slot& q = sl[i];
+            const bool by_ss = ss_only && (ram || (t - q.idle_ms) / 1000.0 < 30.0);  // leaves only for the state-block rule (bounded)
+            if (by_ss && n_ss >= 1) continue;
+            if (ram) {  // [dyn-slots-r2fix] (review M2 / M1) checked before the write: the copy survives (room for one more of its
+                // size), and a write above the request-path cap is left to pre_archive's chunks (it leaves on a later pass, synced)
+                size_t need = 0, need_card = 0;
+                write_need(i, need, need_card);
+                const bool fits = slotp::copy_fits(aused(), copy_have(*q.conv), q.synced ? 0 : need, 0, eff_budget());
+                if (!slotp::ram_reclaim_may(by_ss, n_ss, host_press, fits, q.synced, (long long)need_card, write_cap())) continue;
+            }
             bool written = q.synced || sync(i, 1 << 30, true, pressure ? ROOM_OLDER : ROOM_NONE);
             if (!q.conv) continue;
             if (!written && now1[i]) continue;  // taken before its wait: it leaves only with its archive copy (review M1)
@@ -1623,12 +1665,19 @@ struct FE {
             if (!n) drain();  // (the single-step path may have a step launched ahead: the compaction below can move its region)
             toks += (int)q.hist.size();
             at_once += now1[i];
-            evict_slot(i, written, "reclaim: the expert cache wanted its VRAM");
+            n_ss += by_ss;
+            evict_slot(i, written, by_ss ? "reclaim: the expert cache wanted its state block" : "reclaim: the expert cache wanted its VRAM");
             n++;
         }
         if (!n) return;
-        compact(-1);
-        update_top();
+        // [dyn-slots-r2fix] (review H1) KV in RAM: no packing. The pool top holds no expert cache there (displace_above /
+        // pack_for_big skip it too), and compact(-1) memmoved every region above the freed one on the host, generating ones
+        // included, inside their decode (prot side 86-117 ms per reclaim at 25K). The eviction alone gives the state block
+        // back; the evicted slot was idle, so the active positions (set_kv_active) do not change
+        if (!ram) {
+            compact(-1);
+            update_top();
+        }
         rebind();
         n_reclaim += n;
         int top1 = 0;
@@ -3011,6 +3060,206 @@ struct FE {
             if (!sl[i].conv && !sl[i].active) return i;
         return -1;
     }
+    // ---- [dyn-slots-r0/r1] dynamic slots (src/slot_policy.h): the user's max is sl.size; a slot
+    // is claimed while its state block is not lent to the expert cache ([qfn-bdec-lend]); lending off (PP, 1 slot,
+    // FLASH_SS_LEND=0, no expert cache): every slot counts as claimed, so the pick is 2.0's
+    // [dyn-slots-r1fix] (review L1) the bound slot is claimed too: ss_release sets its bit, but ec_tick never lends it while bound
+    bool slot_claimed(int i) const { return W.empty() || i == cs || !W[0]->ss_lent(i); }
+    int claimed_n() const {
+        int a = 0;
+        for (int i = 0; i < (int)sl.size(); i++) a += slot_claimed(i);
+        return a;
+    }
+    // a claim costs the expert cache nothing on every rank (published every 64 launches by each worker: a heuristic)
+    bool grow_free() const {
+        const int a = claimed_n();
+        for (Worker* w : W)
+            if (w->ec_enabled() && w->ss_lending() && !slotp::grow_free_rank(w->ec_spare_pub_.load(), w->ec_ss_per_pub_.load(), a))
+                return false;
+        return true;
+    }
+    long long n_dgrow = 0, n_dreuse = 0, n_dqueue = 0, n_dfree = 0;  // slot picks by kind (qe_slot_counters)
+    long long n_dwrite_us = 0, n_dwrite_max_us = 0;  // [dyn-slots-r2fix] (review L3) reuse archive writes on a request's path
+    long long n_map_refused = 0;  // [dyn-slots-r3] lazy blocks no card could back (the start reused an idle slot or queued)
+    // [dyn-slots-r3] slot y's lazy state block backed on every rank, or on none. true: backed (or not lazy)
+    // [dyn-slots-r3fix] (review M2) two phases: every rank first says whether it could back the block (ss_can_back: free +
+    // movable resident groups >= block + low mark, no side effects); only when all say yes do the ranks move groups and map. A
+    // map that still fails (the estimate was off) is undone on every rank (slotp::back_all_or_none). (review L6) the refusal
+    // line: the first one, then at most one per minute with the count since
+    std::vector<double> map_refused_t;  // per slot: when its block was last refused (a retry waits FLASH_SLOT_MAP_RETRY_S, 2 s)
+    double map_refused_log_t = -1e18;
+    long long map_refused_logged = 0;
+    bool back_slot(int y) {
+        bool all = true;
+        for (Worker* w : W) all = all && w->ss_backed(y);
+        if (all) return true;
+        static const double retry_ms = env_double("FLASH_SLOT_MAP_RETRY_S", 2.0) * 1e3;
+        if ((int)map_refused_t.size() < (int)sl.size()) map_refused_t.assign(sl.size(), -1e18);
+        if (now_ms() - map_refused_t[y] < retry_ms) return false;  // (refused a moment ago: no new check per start)
+        const double t0 = now_ms();
+        const long long mv0 = W[0]->ss_map_moved_.load();
+        int phase = 0;
+        const int bad = slotp::back_all_or_none(
+            ng,
+            [&](std::vector<char>& ok) { job = [&](int r) { ok[r] = W[r]->ss_can_back(y); }; run("back_slot"); },
+            [&](std::vector<char>& ok) { job = [&](int r) { ok[r] = W[r]->ss_map(y); }; run("back_slot"); },
+            [&] { job = [&](int r) { W[r]->ss_unmap(y); }; run("back_slot"); }, &phase);
+        if (bad < 0) {  // (one line per block, at most once per slot and process)
+            fprintf(stderr, "[qflash] slots: slot %d's state block backed on %d card%s (%.1f ms, %.0f MB of expert groups moved to host on GPU%d)\n", y,
+                    ng, ng > 1 ? "s" : "", now_ms() - t0, (W[0]->ss_map_moved_.load() - mv0) / 1048576.0, W[0]->device());
+            return true;
+        }
+        n_map_refused++;
+        map_refused_t[y] = now_ms();
+        if (map_refused_logged == 0 || now_ms() - map_refused_log_t >= 60e3) {
+            char since[96] = "";
+            if (map_refused_logged > 0) snprintf(since, sizeof since, "; %lld refusals since the last line", n_map_refused - map_refused_logged);
+            fprintf(stderr, "[qflash] slots: grow refused on GPU%d (%s for slot %d's state block): an idle slot is reused, else the request "
+                            "waits%s\n", W[bad]->device(), phase == 1 ? "no movable VRAM" : "the map failed after the moves, undone on every card", y, since);
+            map_refused_log_t = now_ms();
+            map_refused_logged = n_map_refused;
+        }
+        return false;
+    }
+    int a_peak = 1;
+    bool dyn_serving = false;  // the load is done: the start-up calibration's starts are neither logged nor counted
+    bool pick_scratch = false;  // [dyn-slots-r1fix] (review L2) acquire_slot for a steering capture's scratch run: not counted
+    // [dyn-slots-r1fix] (review L2) requests refused NO_ROOM (the server queues and retries them): counted once per request
+    std::unordered_set<uint64_t> q_keys;
+    // acquire_slot's view of the slots (slot_policy.h scan): conversation, taken, claimed, protected, parked, idle, turns,
+    // tokens, LRU tick, resident cache groups in a lent block
+    std::vector<slotp::SlotView> slot_views(const std::vector<int>& protect, double now_s) const {
+        std::vector<slotp::SlotView> v(sl.size());
+        for (int i = 0; i < (int)sl.size(); i++) {
+            const Slot& q = sl[i];
+            slotp::SlotView& x = v[i];
+            x.conv = q.conv != nullptr;
+            x.active = q.active;
+            x.claimed = slot_claimed(i);
+            x.protect = std::find(protect.begin(), protect.end(), i) != protect.end();
+            if (!x.claimed)
+                for (Worker* w : W) x.res += i < 64 ? w->ss_res_pub_[i].load(std::memory_order_relaxed) : 0;
+            for (Worker* w : W) x.backed = x.backed && w->ss_backed(i);  // [dyn-slots-r3]
+            if (!q.conv) continue;
+            x.parked = q.conv->parked;
+            x.idle_s = q.idle_ms > 0 ? now_s - q.idle_ms / 1e3 : now_s - q.conv->t_used;
+            x.turns = q.conv->turns;
+            x.tokens = (long long)q.hist.size();
+            x.used = rank_of(*q.conv).used;
+        }
+        return v;
+    }
+    // [dyn-slots-r2fix] (review M2) the bytes slot s's archive write still needs: rows [kv_n, hist) and its end state, page-
+    // rounded as new_blob rounds them; in all and on the busiest card (the cards write in parallel)
+    void write_need(int s, size_t& all, size_t& card) {
+        all = card = 0;
+        const Slot& q = sl[s];
+        if (!q.conv) return;
+        const int hn = (int)q.hist.size(), t0 = std::min(q.conv->kv_n, hn), b = q.base;
+        std::vector<size_t> per(ng, 0);
+        auto add = [&](const std::vector<size_t>& v) { for (int r = 0; r < ng; r++) per[r] += (v[r] + 4095) / 4096 * 4096; };
+        if (hn > t0) add(sizes_of([&](int r, std::vector<Worker::Piece>& ps) { W[r]->kv_pieces_at(b, t0, hn, ps); }));
+        if (!q.dirty) add(sizes_of([&](int r, std::vector<Worker::Piece>& ps) { W[r]->state_sizes_of(s, true, ps); }));
+        for (size_t x : per) { all += x; card = std::max(card, x); }
+    }
+    // the bytes c's archive copy holds now (rows, end state, checkpoints: copy_bytes without the KV-in-RAM spare rule)
+    static size_t copy_have(const Conv& c) {
+        size_t n = 0;
+        for (auto& g : c.segs) n += blob_bytes(*g);
+        if (c.end) n += blob_bytes(*c.end);
+        for (auto& x : c.ck) n += blob_bytes(*x);
+        return n;
+    }
+    // (review M3) what a new prompt of n tokens writes into the archive with ROOM_REQUIRED soon after its start: its checkpoint
+    // states (slotp::incoming_states) and, with KV in VRAM, its rows
+    size_t incoming_bytes(int n) {
+        size_t st = 0, rows = 0;
+        for (size_t x : sizes_of([&](int r, std::vector<Worker::Piece>& ps) { W[r]->state_sizes_of(0, true, ps); })) st += (x + 4095) / 4096 * 4096;
+        if (!W[0]->kv_stream() && n > 0)
+            for (size_t x : sizes_of([&](int r, std::vector<Worker::Piece>& ps) { W[r]->kv_pieces_at(0, 0, n, ps); })) rows += (x + 4095) / 4096 * 4096;
+        return (size_t)slotp::incoming_states(n, ckpt_every, ckpt_keep, end_cut, ckpt_tail) * st + rows;
+    }
+    // (review M1) the largest archive write a new request's path takes for a reuse, per card: FLASH_DYN_WRITE_MB (default 256,
+    // ~20K tokens with KV in RAM on Qwen4; < 0: no cap); a larger one grows instead and leaves later through pre_archive's chunks
+    static long long write_cap() {
+        static const long long c = env_int("FLASH_DYN_WRITE_MB", 256) < 0 ? -1 : (long long)env_int("FLASH_DYN_WRITE_MB", 256) << 20;
+        return c;
+    }
+    // [dyn-slots-r1fix] (review M3) the idle-time archive of the idle conversation the next new one would reuse: while the
+    // expert cache is short (a grow is not free), the LRU candidate without a whole archive copy is written (ROOM_NONE: nothing
+    // else is evicted, a refused write leaves it as it is) and stays resident; acquire_slot / the reclaim then find it synced
+    // and skip the write. The server's idle archiver (qe_archive_more) covers a fully idle server; this covers the gaps while
+    // other sequences decode. FLASH_DYN_PREARCHIVE=0: off
+    // [dyn-slots-r2fix] (review M1 / M2) in chunks, as qe_archive_more: FLASH_DYN_PREARCHIVE_MB per card (default 32) at most
+    // every FLASH_DYN_PREARCHIVE_MS (default 30 ms), so a decode step or a request arriving meanwhile waits for one chunk (a few
+    // ms), not the whole write (161 ms at 60K before). Candidates (slotp::prearch_pick): cold ones, and long ones (>= the warm
+    // tokens) from half the warm time on, so a long conversation is synced before it turns cold. A new candidate is picked at
+    // most once a second, and only when its copy survives (slotp::copy_fits: room for one more of its size, checked before)
+    double pre_last = 0, pre_chunk_t = 0;
+    int pre_slot = -1, pre_conv = -1;
+    long long n_prearch = 0;
+    void pre_archive() {
+        static const bool dyn = env_int("FLASH_DYN_SLOTS", 1) != 0, on = env_int("FLASH_DYN_PREARCHIVE", 1) != 0;
+        static const bool kvram = env_int("FLASH_DYN_KVRAM", 1) != 0;  // [dyn-slots-r2]
+        static const double chunk_ms = env_double("FLASH_DYN_PREARCHIVE_MS", 30.0);
+        static const long long chunk_b = (long long)std::max(1, env_int("FLASH_DYN_PREARCHIVE_MB", 32)) << 20;
+        if (!dyn || !on || !dyn_serving || !budget || ppb || !pfs.empty() || W.empty() || (W[0]->kv_stream() && !kvram) || !W[0]->ec_enabled() ||
+            !W[0]->ss_lending())
+            return;
+        const double t = now_ms();
+        int s = pre_slot;
+        if (s >= 0 && (s >= (int)sl.size() || !sl[s].conv || sl[s].conv->id != pre_conv || sl[s].synced || sl[s].active || sl[s].paused ||
+                       sl[s].idle_ms <= 0))
+            s = pre_slot = -1;  // (taken, finished or gone meanwhile)
+        if (s >= 0 && t - pre_chunk_t < chunk_ms) return;
+        if (s < 0 && t - pre_last < 1000.0) return;
+        if (qe_hostmem::deficit() || qe_memp::holding()) return;  // (as qe_archive_more: no optional copies under host pressure)
+        if (s < 0) {
+            pre_last = t;
+            int lent = 0;
+            for (int i = 0; i < (int)sl.size(); i++) lent += !slot_claimed(i) && !sl[i].conv && !sl[i].active;
+            if (!lent || grow_free()) return;  // a new conversation would grow: nothing to prepare
+            static const double t_warm = env_double("FLASH_DYN_WARM_S", env_double("FLASH_EC_RECLAIM_SS_S", 10.0));
+            static const long long warm_tok = env_int("FLASH_DYN_WARM_TOKENS", 4096);
+            std::vector<slotp::SlotView> v = slot_views({}, t / 1e3);
+            for (int i = 0; i < (int)sl.size(); i++)  // (whole copies and paused / un-released slots are not candidates)
+                if (sl[i].synced || sl[i].paused || sl[i].idle_ms <= 0) v[i].active = true;
+            s = slotp::prearch_pick(v, t_warm, warm_tok);
+            if (s < 0) return;
+            size_t need = 0, need_card = 0;
+            write_need(s, need, need_card);
+            if (!slotp::copy_fits(aused(), copy_have(*sl[s].conv), need, 0, eff_budget())) return;  // (it would not survive: no write)
+            pre_slot = s;
+            pre_conv = sl[s].conv->id;
+        }
+        pre_chunk_t = t;
+        Slot& q = sl[s];
+        if (s == cs) drain();
+        const int hn = (int)q.hist.size(), id = q.conv->id;
+        bool ok = true, done = false;
+        if (q.conv->kv_n < hn) {  // rows: one chunk of whole periods (as qe_archive_more)
+            size_t per = 0;
+            for (int r = 0; r < ng; r++) {
+                std::vector<Worker::Piece> ps;
+                W[r]->kv_pieces_at(0, 0, period, ps);
+                per = std::max(per, bytes_of(ps));
+            }
+            const long long np2 = std::max<long long>(1, chunk_b / (long long)std::max<size_t>(per, 1));
+            const int upto = (int)std::min<long long>(hn, ((long long)q.conv->kv_n / period + np2) * period);
+            ok = sync(s, upto, false, ROOM_NONE);
+        } else {  // the end state: the copy is whole
+            ok = sync(s, 1 << 30, true, ROOM_NONE);
+            done = ok;
+        }
+        if (!ok) pre_slot = -1;
+        if (done) {
+            pre_slot = -1;
+            n_prearch++;
+        }
+        if ((log && done) || !ok)
+            fprintf(stderr, "[qflash] slots: idle conversation %d (slot %d, %d tokens) %s in idle time\n", id, s, hn,
+                    ok ? "archived" : "not archived (the archive cannot take it without evicting)");
+    }
 };
 // [q4-d3-nan] the prefill batch every TP rank can take: the ranks' KV pools differ by a few periods ([q35-kvauto]), so
 // their big-batch tails start at different rows and al_room() may say yes on one rank and no on another; batches are
@@ -4303,13 +4552,22 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     }
     if (max_t > MODEL_CTX) {  // (Flash-Next only: the Qwen4 build is clamped just above)
         if (!kv_ram_mode()) {
-            fprintf(stderr, "qflash: context %d > 262144 (YaRN) needs FLASH_KV=ram: context 262144 used\n", max_t);
+            // (issue #89: with the room it saw: the smallest card's free VRAM and the fit's per-card estimate, tp_fixed_need)
+            int dm = e->devs[0];
+            const double fr = wait_free_vram(e->devs, 0.0, &dm);  // (need 0: no wait)
+            const int n = std::max(1, e->ng), S = std::clamp(max_seqs_env(), 1, kMaxSlots);
+            fprintf(stderr, "qflash: context %d > %d (YaRN) needs FLASH_KV=ram (the KV pool in host RAM): context %d used. "
+                    "Smallest card GPU%d: %.1f GB free; with the KV in VRAM on %d card%s with %d sequence slots the %d-token "
+                    "context needs about %.1f GB per card (dense weights, slot state, KV, buffers; experts can stay in host RAM); "
+                    "the context fit (FLASH_CTX_FIT, on by default) lowers it further when that does not fit\n",
+                    max_t, NATIVE_CTX, NATIVE_CTX, dm, fr / 1e9, n, n > 1 ? "s" : "", S, NATIVE_CTX,
+                    flash_pp::tp_fixed_need(n, S, NATIVE_CTX) / 1e9);
             max_t = NATIVE_CTX;
         } else {
             max_t = std::min(max_t, 4 * 1024 * 1024);
             if (!env_set("FLASH_YARN")) set_yarn_factor((double)max_t / NATIVE_CTX);
             if (yarn_factor() > 0) max_t = std::min<long long>(max_t, (long long)(yarn_factor() * NATIVE_CTX));
-            else fprintf(stderr, "qflash: context %d with FLASH_YARN off: positions above 262144 are outside the trained range\n", max_t);
+            else fprintf(stderr, "qflash: context %d with FLASH_YARN off: positions above %d are outside the trained range\n", max_t, NATIVE_CTX);
         }
     }
     e->ctx = max_t > 0 ? max_t : NATIVE_CTX;
@@ -4913,31 +5171,62 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     // ([small-fix] KV in host RAM on a small card: fitted too; the device K / V arrays of one context are its VRAM part as
     // in VRAM mode, plus the pool's indexer keys past it, flash_pp::small_need; the pool is capped to what fits, below)
     const bool small_kvr = e->small && kv_ram_mode();
+    flash::slot_lazy_flag().store(false);  // ([dyn-slots-r3fix] review L2: set only by the fit below; pp / pptp / KV in RAM: never)
     if (small_kvr) {
         const long long asked = std::max<long long>(e->ctx, kv_ram_tokens()), plan = kv_ram_plan();
         e->small_pool = plan >= 0 ? std::max<long long>(e->ctx, std::min(asked, plan)) : asked;
     }
     if (par != flash_pp::Par::PP && (!kv_ram_mode() || small_kvr) && ctx_fit) {
         const int n = std::max(1, e->ng), S = std::clamp(max_seqs_env(), 1, kMaxSlots);
+        // [dyn-slots-r3] lazy slot memory: slots 2..S get their state block only on first use, from resident expert chunks, and
+        // the fit charges one slot's block. Only where that buys context (the fit with every block falls short of what one block
+        // allows: small cards): elsewhere every block is allocated at load as before, since lent blocks are expert-cache slots
+        // that adapt, and the same bytes as static resident groups decode slower (12 GB, 16 slots: 2nd / 3rd request 163 / 155
+        // vs 179 / 175 tok/s). FLASH_SLOT_LAZY=0: never, 2: always (where VMM allows)
+        // ([dyn-slots-r3fix] review L2: the pipeline modes never go lazy, pptp included: it runs as pp from the parse on, and the
+        // workers check their stage count too)
+        const bool lazy_ok = flash::slot_lazy_planned(e->devs, par == flash_pp::Par::PP || pptp, S);
+#ifdef _WIN32
+        // ([dyn-slots-r3fix] Windows: lazy needs host-NUMA VMM chunks, a Linux driver feature: every block at load, as 2.0)
+        if (S > 1 && env_int("FLASH_SLOT_LAZY", 1) != 0 && (e->small || env_int("FLASH_SLOT_LAZY", 1) == 2))
+            fprintf(stderr, "[qflash] dynamic slots: lazy slot memory is off on Windows (it needs host-NUMA VMM memory, Linux only): every "
+                            "slot's state block is allocated at load\n");
+#endif
+        // ([dyn-slots-r3fix] review M1: the start-up wait is against the full plan, every slot's block; both fits below use that
+        // one free value)
+        int Sf = S;
         // ([small-vram] one small card: the calibrated part without experts, tp_fixed_real)
         // ((review M2) + the platform margin, flash_pp::small_os_margin; FLASH_TEST_SMALL_UNDER_GB, test only: plans that much
         // less, to exercise the load-time retry)
         const double under = e->small ? std::max(0.0, env_double("FLASH_TEST_SMALL_UNDER_GB", 0.0)) * 1e9 : 0.0;
         if (under > 0) fprintf(stderr, "[qflash] FLASH_TEST_SMALL_UNDER_GB: the small-VRAM fit plans %.1f GB less (test only)\n", under / 1e9);
         auto need = [&](long long c) {
-            return e->small ? flash_pp::small_need(S, c, small_kvr ? flash_pp::small_kv_pool(S, c, e->small_pool) : 0) - under
-                            : flash_pp::tp_fixed_need(n, S, c);
+            return e->small ? flash_pp::small_need(Sf, c, small_kvr ? flash_pp::small_kv_pool(S, c, e->small_pool) : 0) - under
+                            : flash_pp::tp_fixed_need(n, Sf, c);
         };
         int dmin = e->devs[0];
         // (FLASH_TEST_TP_CTX_STOP=1, test only: the refusal below with the auto fallback armed)
         const double fmin = env_int("FLASH_TEST_TP_CTX_STOP", 0) && qe_load_oom_fallback_armed() ? 1e6 : wait_free_vram(e->devs, need(e->ctx), &dmin);
-        long long c = e->ctx;
         const long long cmin = std::min<long long>(8192, e->ctx);
         // (steps of 1/8: a small shortfall costs a little context, not half, L8)
-        while (c > cmin && need(c) > fmin) c = std::max<long long>(cmin, (c - std::max<long long>(c / 8, 8192)) / 8192 * 8192);
+        auto fit = [&](int sl) {
+            Sf = sl;
+            return flash_pp::ctx_fit(e->ctx, fmin, need);
+        };
+        const long long c_full = fit(S), c_lazy = lazy_ok && S > 1 ? fit(1) : c_full;
+        // (small mode only: on a 16 GB card in normal mode it also bought context, 196,608 -> 262,144, but the blocks' bytes then
+        // went to context instead of lent cache slots: #86 live cache slots 11,327 -> 8,690, decode -2.4 %, agent p90 0.86 -> 1.0 s;
+        // small mode reaches 262,144 with every block on 12 / 16 GB, so only the 8 GB class changes there)
+        const bool lazy = flash_pp::slot_lazy_pick(lazy_ok, S, c_full, c_lazy, e->small, env_int("FLASH_SLOT_LAZY", 1));  // (2: always, where it can)
+        Sf = lazy ? 1 : S;
+        flash::slot_lazy_flag().store(lazy);
+        long long c = lazy ? c_lazy : c_full;
+        if (lazy)
+            fprintf(stderr, "[qflash] dynamic slots: lazy slot memory: context %lld instead of %lld (the fit charges 1 of %d slots' state; the "
+                            "others are backed on first use; FLASH_SLOT_LAZY=0: all at load)\n", c_lazy, c_full, S);
         if (need(c) > fmin) {
             char adv[128] = "";  // ((review L7) the slot advice only when there is more than one slot)
-            if (S > 1)
+            if (S > 1 && !lazy)  // ([dyn-slots-r3] lazy: the fit charges one slot already)
                 snprintf(adv, sizeof adv, ", fewer slots (FLASH_MAX_SEQS=1 needs about %.1f GB)",
                          (e->small ? flash_pp::small_fixed(1, cmin) : 1.58e9 + 5.46e9 / n + flash_pp::tp_ctx_tok_bytes() * (double)cmin / n + 0.9e9) / 1e9);
             fprintf(stderr, "qflash: not enough GPU memory: GPU%d has %.1f GB free; %s on %d card%s with %d sequence slots needs "
@@ -4959,7 +5248,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             // when even the part without experts does not fit, no such advice (that load would fail)
             std::string lev;
             char t[400];
-            if (S > 1) {
+            if (S > 1 && !lazy) {  // ([dyn-slots-r3] lazy: fewer slots buy no context)
                 auto need1 = [&](long long x) {
                     return e->small ? flash_pp::small_need(1, x, small_kvr ? flash_pp::small_kv_pool(1, x, e->small_pool) : 0) - under
                                     : flash_pp::tp_fixed_need(n, 1, x);
@@ -5410,6 +5699,12 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         fprintf(stderr, "[qflash] %zu sequence slots over a pool of %d periods; archive: %.1f GB host budget%s, checkpoints every %d tokens, "
                 "pinned system prefixes %.1f GB\n", e->sl.size(), e->np, e->budget / 1e9, pin ? " (pinning in the background)" : " (pageable)",
                 e->ckpt_every, e->pin_budget / 1e9);
+        if (e->batch_api && e->sl.size() > 1)  // [dyn-slots-r1]
+            fprintf(stderr, "[qflash] dynamic slots: max %zu, %d claimed at start%s\n", e->sl.size(), e->claimed_n(),
+                    env_int("FLASH_DYN_SLOTS", 1) == 0 ? " (FLASH_DYN_SLOTS=0: a new conversation takes a fresh slot first, as 2.0)"
+                    : !e->W[0]->ss_lending() ? " (no state-block lending here: every slot stays claimed, as 2.0)"
+                    : "; a new conversation grows into a lent slot only while the expert cache is not short, every resident one is "
+                      "busy or the idle ones are warm, else it reuses an idle one's slot");
     }
     bool d3_off = false;  // [q4-i59] D3 ended off after the TP load: its memory becomes expert-cache slots below
     bool d3_oom = false;  // D3 ended off because a C worker's load ran out of memory (the only case for the restart below)
@@ -5566,7 +5861,14 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         e->ra->reserve(e->W[0]->pf_batch_base());
     }
     qe_memp::Monitor::get().start();  // (runtime host-memory pressure: sampled from now on, host_pressure.h)
-    fprintf(stderr, "[qflash %.0fs] ready, context %d\n", secs(), e->ctx);
+    // (issue #90: the seats and the KV placement too, as /v1/models max_num_seqs / kv_cache (qe_num_slots, qe_kv_in_ram); with
+    // dynamic slots the seat count is the most that run at once. Scripts match the "ready, context N" prefix: keep it first)
+    fprintf(stderr, "[qflash %.0fs] ready, context %d, max seats %d, kv %s\n", secs(), e->ctx,
+            e->batch_api ? (int)e->sl.size() : 1, e->W[0]->kv_stream() ? "ram" : "vram");
+    e->n_dgrow = e->n_dreuse = e->n_dqueue = e->n_dfree = 0;  // [dyn-slots-r1] (the decode calibration's starts are not counted)
+    for (Worker* w : e->W) w->ss_claim_n_ = 0, w->ss_claim_us_ = 0, w->ss_claim_max_us_ = 0, w->ss_claim_drop_ = 0;  // ([dyn-slots-r1fix] review L2: nor its claims)
+    e->a_peak = e->claimed_n();
+    e->dyn_serving = true;
     for (Worker* w : e->W) w->set_serving();  // (the whole load done: the VRAM-pressure check and serving-time reclaims start)
     if (e->pph)
         for (Worker* w : e->pph->S) w->set_serving();
@@ -5675,15 +5977,162 @@ static int acquire_slot(FE* e, int n, const std::vector<int>& protect) {
                 fixed += e->sl[i].cap;
         if (fixed + std::min(e->np, e->periods_for(n + e->reserve)) > e->np) return -1;
     }
-    int y = e->free_slot();
-    if (y < 0) {
-        y = e->idle_victim(-1, protect, true);
-        if (y < 0) return -1;
-        e->evict_slot(y, true, "a new conversation needed the slot");
+    int y = -1;
+    static const bool dyn = env_int("FLASH_DYN_SLOTS", 1) != 0;
+    // [dyn-slots-r1fix] (review L2) counters and the grow line only for a conversation pick while serving (not the start-up
+    // calibration, not a steering capture's scratch run), and only once ensure_region succeeded; queued requests are counted
+    // once per request by qe_start_begin
+    const bool count = e->dyn_serving && !e->pick_scratch;
+    long long* ctr = nullptr;
+    char gline[320] = "";
+    if (!dyn) {  // 2.0: the lowest slot without a conversation (lent or not), else the LRU idle one
+        y = e->free_slot();
+        if (y < 0) {
+            y = e->idle_victim(-1, protect, true);
+            if (y < 0) return -1;
+            e->evict_slot(y, true, "a new conversation needed the slot");
+            ctr = &e->n_dreuse;
+        } else {
+            ctr = e->slot_claimed(y) ? &e->n_dfree : &e->n_dgrow;
+        }
+    } else {
+        // [dyn-slots-r1] grow / reuse / queue (slot_policy.h): a claimed free slot, else grow while the cache is not short or
+        // no idle conversation is cold, else reuse the LRU cold idle one (no claim: the cache keeps its blocks)
+        // FLASH_DYN_WARM_S: how long a returning or long idle conversation is warm (default: the state-block reclaim's wait,
+        // FLASH_EC_RECLAIM_SS_S 10 s, so a grow for it lasts no longer than that); FLASH_DYN_WARM_TOKENS: long from (4096)
+        static const double t_warm = env_double("FLASH_DYN_WARM_S", env_double("FLASH_EC_RECLAIM_SS_S", 10.0));
+        static const long long warm_tok = env_int("FLASH_DYN_WARM_TOKENS", 4096);
+        const int M = (int)e->sl.size();
+        const double now_s = FE::now_ms() / 1e3;
+        const std::vector<slotp::SlotView> sv = e->slot_views(protect, now_s);
+        const slotp::Scan c = slotp::scan(sv, t_warm, warm_tok);
+        slotp::In in;
+        in.claimed = e->claimed_n();
+        in.max = M;
+        in.claimed_free = c.cfree >= 0;
+        in.lent_free = c.lfree >= 0;
+        in.idle_any = c.v_any >= 0;
+        in.idle_cold = c.v_cold >= 0;
+        in.grow_free = c.lfree >= 0 && in.claimed < M && e->grow_free();
+        // [dyn-slots-r1fix] (review H1 / L4 / L2) below the max a cold idle conversation leaves only whole: archive on, KV in
+        // VRAM, not for a scratch run, and its archive write evicts nothing (below)
+        // [dyn-slots-r2] KV in RAM reuses too (measured: #86 burst 5.4 ms writes, live cache slots 10,650 -> 15,040); FLASH_DYN_KVRAM=0:
+        // 2.0's keep-below-the-max there
+        static const bool kvram = env_int("FLASH_DYN_KVRAM", 1) != 0;
+        in.no_reuse = slotp::no_reuse_for(e->budget != 0, e->W[0]->kv_stream(), kvram, e->pick_scratch);
+        slotp::Out o = slotp::decide(in);
+        double ms_write = -1;  // the reuse's archive write on this request's path (-1: none, the copy was made in idle time)
+        if (o.pick == slotp::Pick::REUSE && o.reuse_cold_only) {
+            Slot& q = e->sl[c.v_cold];
+            auto whole = [&] { return q.synced && q.conv && q.conv->end && q.conv->toks.size() == q.hist.size(); };
+            // ... and the copy must not be the archive's next victim: below the max 2.0 kept the conversation in VRAM, so the
+            // archive keeps room for one more copy of its size after it (a tiny archive: the next conversation's own
+            // checkpoints pushed every copy out, 14 of 14 lost at FLASH_KV_ARCHIVE_GB=0.25)
+            // [dyn-slots-r2fix] (review M2 / M3 / M1) all of it checked BEFORE the write: the write it still needs (estimated as
+            // sync writes it), room for one more copy of its size or for the incoming prompt's own checkpoints (and rows with KV
+            // in VRAM), whichever is larger, and a write above FLASH_DYN_WRITE_MB per card is not taken on this request's path:
+            // the new conversation grows, the idle one leaves later through pre_archive's chunks / the reclaim
+            size_t need = 0, need_card = 0;
+            if (!whole()) e->write_need(c.v_cold, need, need_card);
+            const bool fits = slotp::copy_fits(e->aused(), q.conv ? FE::copy_have(*q.conv) : 0, need, e->incoming_bytes(n), e->eff_budget());
+            const slotp::Why pre = slotp::reuse_precheck(fits, whole() ? 0 : (long long)need_card, e->write_cap());
+            if (pre != slotp::Why::NONE) {
+                in.no_reuse = pre;
+                o = slotp::decide(in);
+            } else if (!whole()) {
+                const double t0 = FE::now_ms();
+                if (c.v_cold == e->cs) e->drain();
+                e->sync(c.v_cold, 1 << 30, true, FE::ROOM_NONE);  // (rows written before a refused state stay archived)
+                ms_write = FE::now_ms() - t0;
+                if (!whole()) {
+                    in.no_reuse = slotp::Why::WRITE_REFUSED;
+                    o = slotp::decide(in);
+                }
+            }
+            if (ms_write >= 0 && count) {  // (review L3) the on-path write time
+                const long long us = (long long)(ms_write * 1e3);
+                e->n_dwrite_us += us;
+                e->n_dwrite_max_us = std::max(e->n_dwrite_max_us, us);
+            }
+        }
+        switch (o.pick) {
+            case slotp::Pick::TAKE_FREE: y = c.cfree; ctr = &e->n_dfree; break;
+            case slotp::Pick::GROW: {
+                y = c.lfree;
+                ctr = &e->n_dgrow;
+                char wb[96] = "";
+                const int v = o.why == slotp::Why::WARM ? c.v_any : o.why == slotp::Why::WRITE_REFUSED || o.why == slotp::Why::ARCHIVE_OFF || o.why == slotp::Why::ARCHIVE_TIGHT ||
+                              o.why == slotp::Why::KV_RAM || o.why == slotp::Why::WRITE_ON_PATH ? c.v_cold : -1;
+                if (v >= 0) {
+                    const Slot& q = e->sl[v];
+                    snprintf(wb, sizeof wb, ": conversation %d idle %.1f s, %d turns, %zu tokens", q.conv->id, sv[v].idle_s, q.conv->turns,
+                             q.hist.size());
+                }
+                if (count)
+                    snprintf(gline, sizeof gline, "[qflash] slots: grow to %d of %d (slot %d, %d cache groups in its block; %s%s)\n", in.claimed + 1, M, y,
+                             c.lres, slotp::why_text(o.why), wb);
+                break;
+            }
+            case slotp::Pick::REUSE: {
+                y = o.reuse_cold_only ? c.v_cold : c.v_any;
+                char why[160] = "a new conversation needed the slot";
+                if (o.reuse_cold_only) {
+                    if (ms_write >= 0) snprintf(why, sizeof why, "dynamic slots: a new conversation reuses the slot, the expert cache is short; archive write %.1f ms on its path", ms_write);
+                    else snprintf(why, sizeof why, "dynamic slots: a new conversation reuses the slot, the expert cache is short; archived in idle time");
+                }
+                e->evict_slot(y, true, why);
+                ctr = &e->n_dreuse;
+                break;
+            }
+            case slotp::Pick::QUEUE: return -1;
+        }
     }
+    // [dyn-slots-r3] a lazy block is backed now on every card or on none; none: the least recently used idle conversation's
+    // slot (backed: it held one) is taken as at the max, else the request queues (refused like a full engine). Never an abort
+    // [dyn-slots-r3fix] (review L5) the R2 safeguards hold here too: a whole (archived) idle conversation first, then one whose reuse
+    // passes reuse_precheck (copy_fits + the request-path write cap), least recently used first; with the archive off the LRU one
+    // as at the max; else the request queues (slotp::lazy_fallback_pick)
+    if (!e->back_slot(y)) {
+        std::vector<int> cand;  // (idle_victim also returns slots without a conversation: here only idle conversations' backed slots)
+        for (int i = 0; i < (int)e->sl.size(); i++) {
+            const Slot& q = e->sl[i];
+            if (i == y || !q.conv || q.active || q.paused || std::find(protect.begin(), protect.end(), i) != protect.end()) continue;
+            bool backed = true;
+            for (Worker* w : e->W) backed = backed && w->ss_backed(i);
+            if (backed) cand.push_back(i);
+        }
+        std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return kve::goes_first(FE::rank_of(*e->sl[a].conv), FE::rank_of(*e->sl[b].conv)); });
+        std::vector<slotp::FbCand> fc;
+        for (int i : cand) {
+            const Slot& q = e->sl[i];
+            slotp::FbCand f;
+            f.slot = i;
+            f.whole = e->budget != 0 && q.synced && q.conv->end && q.conv->toks.size() == q.hist.size();
+            if (e->budget != 0 && !f.whole) {
+                size_t need = 0, need_card = 0;
+                e->write_need(i, need, need_card);
+                const bool fits = slotp::copy_fits(e->aused(), FE::copy_have(*q.conv), need, e->incoming_bytes(n), e->eff_budget());
+                f.precheck = slotp::reuse_precheck(fits, (long long)need_card, e->write_cap()) == slotp::Why::NONE;
+            }
+            fc.push_back(f);
+        }
+        const int v = slotp::lazy_fallback_pick(fc, e->budget != 0);
+        if (v < 0) return -1;
+        if (v == e->cs) e->drain();
+        e->evict_slot(v, true, "a lazy slot could not be backed (no VRAM): a new conversation needed the slot");
+        y = v;
+        ctr = &e->n_dreuse;
+        gline[0] = 0;
+    }
+    const bool grow = !e->slot_claimed(y);
     std::vector<int> pr = protect;
     pr.push_back(y);
     if (!e->ensure_region(y, n, pr)) return -1;
+    if (count) {
+        if (ctr) (*ctr)++;
+        if (gline[0]) fputs(gline, stderr);
+        e->a_peak = std::max(e->a_peak, e->claimed_n() + (grow ? 1 : 0));
+    }
     return y;
 }
 
@@ -5692,8 +6141,29 @@ static int acquire_slot(FE* e, int n, const std::vector<int>& protect) {
 // the prefill of the rest. Returns the slot (0 with one exposed slot) or a refusal code (QE_START_*: no room, bad
 // input, too long, prompts in flight; the server requeues only no room / in flight). The refusals before drain() leave
 // the engine exactly as it was.
+static int start_begin(void* p, const int* ids, int n, int k, unsigned long long affinity, int hint, const void* img,
+                       int img_rows, const int* rope3, int delta);
+// [dyn-slots-r1fix] (review L2) a request refused NO_ROOM is queued by the server and retried until room appears: the
+// queued counter counts it once (keyed by its tokens' hash, its length and its affinity), whatever refused it
 int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long affinity, int hint, const void* img,
                    int img_rows, const int* rope3, int delta) {
+    FE* e = (FE*)p;
+    const int y = start_begin(p, ids, n, k, affinity, hint, img, img_rows, rope3, delta);
+    // [dyn-slots-r2fix] (review L3) distinct prompts (same tokens, length and affinity count once: two clients sending one
+    // prompt at once are one entry); a parked reply's resume (qe_unpark) is not a queued request
+    if (!e->dyn_serving || e->resume_mode || (y != QE_START_NO_ROOM && y < 0)) return y;
+    uint64_t key = 1469598103934665603ull ^ (uint64_t)n * 0x9E3779B97F4A7C15ull ^ affinity;
+    for (int i = 0; i < n && i < 4096; i++) key = (key ^ (uint32_t)ids[i]) * 1099511628211ull;
+    if (y >= 0) {
+        e->q_keys.erase(key);
+    } else if (e->q_keys.insert(key).second) {
+        e->n_dqueue++;
+        if (e->q_keys.size() > 4096) e->q_keys.clear();  // (keys of requests that were cancelled while queued)
+    }
+    return y;
+}
+static int start_begin(void* p, const int* ids, int n, int k, unsigned long long affinity, int hint, const void* img,
+                       int img_rows, const int* rope3, int delta) {
     FE* e = (FE*)p;
     if ((int)e->pfs.size() >= e->max_pf) return QE_START_BUSY;  // prompts in flight
     if (n <= 0) return QE_START_BAD_INPUT;
@@ -5739,6 +6209,13 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         d.steer = sk;
         if (from) {
             kve::fork_from(d, *from->c, ids, from->L);
+            // [dyn-slots-r1fix] (review M2) the turn count follows the lineage (a client that edits history forks every turn);
+            // [dyn-slots-r2fix] (review M4) only its own lineage: a fork past the system end (hint) that keeps at least half of
+            // the source's conversation part. A one-shot sharing another conversation's system prompt starts at 0 (else a burst
+            // of them all looked warm and grew); the affinity cannot tell them apart (it is the system prompt's hash)
+            const Conv& fc = *from->c;
+            const long long src_tok = fc.slot >= 0 ? (long long)e->sl[fc.slot].hist.size() : (long long)fc.toks.size();
+            d.turns = slotp::inherit_turns(from->L, hint, src_tok, fc.turns);
         }
         e->convs.push_back(std::move(d));
         return &e->convs.back();
@@ -5908,6 +6385,7 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
     q.used = target->used = ++e->tick;
     e->last_idle_s = target->t_used > 0 ? FE::now_ms() / 1e3 - target->t_used : -1;
     target->t_used = FE::now_ms() / 1e3;
+    if (!e->resume_mode) target->turns++;  // [dyn-slots-r1]
     target->affinity = affinity;
     if (!e->budget) {  // archive off: forget the conversations without a slot
         for (auto it = e->convs.begin(); it != e->convs.end();)
@@ -6099,15 +6577,24 @@ struct PfPassMark {
         return r;
     }
     double t0 = 0;
+    const FE* e;
     int rows, nprompts;
-    PfPassMark(int r, int np) : rows(r), nprompts(np) {
+    PfPassMark(const FE* fe, int r, int np) : e(fe), rows(r), nprompts(np) {
         ++count();
-        if (count() == range().first) cudaProfilerStart();
+        if (count() == range().first) { sync_all(); cudaProfilerStart(); }
         if (log_on()) t0 = now_s();
     }
     ~PfPassMark() {
         if (log_on()) fprintf(stderr, "[pfpass] %lld: %d rows, %d prompts, %.1f ms\n", count(), rows, nprompts, (now_s() - t0) * 1e3);
-        if (count() == range().second) cudaProfilerStop();
+        if (count() == range().second) { sync_all(); cudaProfilerStop(); }
+    }
+    // issue #79: a pass's work is still queued when its job returns; Start / Stop after every card finished (as
+    // flash_main.cpp FLASH_PROF_BATCHES), else the capture ends at the launch frontier (a fixed head of the pass)
+    void sync_all() const {
+        int cur = -1;
+        cudaGetDevice(&cur);
+        for (int d : e->devs) { cudaSetDevice(d); cudaDeviceSynchronize(); }
+        if (cur >= 0) cudaSetDevice(cur);
     }
     static bool log_on() { static const bool l = env_int("FLASH_PF_PASS_LOG", 0) != 0; return l; }
     static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -6194,7 +6681,7 @@ int qe_prefill_more_slot(void* p, int slot, int budget) {
                 if (r == 0) { o = oo; d = dd; }
             };
             {
-                PfPassMark pm(m, 1);
+                PfPassMark pm(e, m, 1);
                 e->run("qe_prefill_more_slot");
             }
             if (e->k > 0) {
@@ -6227,7 +6714,7 @@ int qe_prefill_more_slot(void* p, int slot, int budget) {
                 if (r == 0) { o = oo; d = dd; }
             };
             {
-                PfPassMark pm(m, 1);
+                PfPassMark pm(e, m, 1);
                 e->run("qe_prefill_more_slot");
             }
             if (e->k > 0) {
@@ -6427,7 +6914,7 @@ int qe_prefill_multi_caps(void* p, const int* slots, int nslots, int budget, int
         if (r == 0) { outs = o; drs = d; }
     };
     {
-        PfPassMark pm(n, ns);
+        PfPassMark pm(e, n, ns);
         e->run("qe_prefill_multi");
     }
     int k = 0;
@@ -6712,6 +7199,7 @@ int qe_spec_step(void* p, int* out) {
     // idle conversations out of VRAM for the expert cache on the single-sequence path too (club-3090 #1928: after a
     // soak, c=1 decode at 8 slots ran with 2,158 of 9,022 cache slots, -21 %; only the batched step reclaimed)
     if (!e->ppb && !e->prefilling(e->cs)) e->reclaim_idle();
+    if (!e->ppb && !e->prefilling(e->cs)) e->pre_archive();  // [dyn-slots-r1fix] (review M3)
     // the bound slot must belong to a running reply: not released, its prompt not still being prefilled (a step there
     // would continue another conversation and hand its tokens to the caller's request)
     if (e->prefilling(e->cs) || !e->S().active) {
@@ -7371,6 +7859,7 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
         }
     e->resume_paused(slots, n);
     e->reclaim_idle();  // idle conversations out of VRAM for the expert cache (KV in VRAM, archive on)
+    e->pre_archive();  // [dyn-slots-r1fix] (review M3) the next reuse's archive write in idle time
     for (int i = 0; i < n; i++) {
         Slot& q = e->sl.at(slots[i]);
         if (q.con && !conb(q)) continue;
@@ -8183,7 +8672,9 @@ int qe_capture(void* p, const int* ids, int n, int r0, float* out) {
         return -1;
     }
     e->drain();
+    e->pick_scratch = true;  // ([dyn-slots-r1fix] review L2: a scratch run, not a conversation pick)
     const int y = acquire_slot(e, n, {});
+    e->pick_scratch = false;
     if (y < 0) return -1;
     e->bind(y);
     e->job = [&](int r) { e->W[r]->reset_slot(y); e->W[r]->set_steer_slot(y, -1, 0, 0, -1, 1.f); e->W[r]->cap_begin(); };
@@ -8215,7 +8706,7 @@ void qe_reset(void* p) {
     e->pp_drop();
     for (auto& x : e->pfs) e->ppb_quiesce(x.slot, true);
     for (int s = 0; s < (int)e->sl.size(); s++) {
-        e->job = [&](int r) { e->W[r]->reset_slot(s); };
+        e->job = [&](int r) { e->W[r]->reset_slot(s, true); };  // ([dyn-slots-r3fix] review L7: a lent block keeps its groups)
         e->run("qe_reset");
         e->sl[s] = Slot{};
         for (Worker* w : e->W) w->ss_release(s);  // [qfn-bdec-lend] (free again: e.g. after the decode calibration)
@@ -8321,6 +8812,7 @@ void qe_mem_guard(void* p) {  // (also the idle reclaim: the next request decode
     e->mem_guard();
     e->mem_pressure();
     if (!e->ppb) e->reclaim_idle();
+    if (!e->ppb) e->pre_archive();  // [dyn-slots-r1fix] (review M3)
     if (e->dk) e->dk_reap();
 }
 // [disk-eager review M2] the host-memory part of qe_mem_guard alone: no idle reclaim (idle conversations stay in VRAM until
@@ -8428,6 +8920,29 @@ void qe_archive_info(void* p, double* out) {
     out[3] = (double)e->dk_b.load();
     out[4] = (double)e->hpool.pinned();
     out[5] = (double)std::min(e->hpool.used(), e->hpool.pinned());
+}
+// [dyn-slots-r0] dynamic slots, up to n values: [0] max slots M, [1] claimed now A, [2] A peak,
+// [3] grows (a lent block claimed for a new conversation), [4] reuses (an idle conversation archived for it), [5] free
+// claimed slots taken, [6] refused (queued) picks, [7] idle reclaims (conversations that left VRAM for the cache), [8] dynamic
+// rule on, [9] block claims (rank 0), [10] claim us sum, [11] claim us max, [12] cache groups the claims dropped (rank 0),
+// [13] idle conversations archived in idle time for the next reuse (pre_archive), [14] reuse archive writes on a new
+// request's path: us sum, [15] us max ([dyn-slots-r2fix] review L3). [6] counts distinct prompts refused NO_ROOM (a parked
+// reply's resume is not counted); [7] counts both the KV-in-VRAM reclaims and the KV-in-RAM state-block reclaims.
+// [dyn-slots-r3] [16] lazy blocks backed (rank 0), [17] their map us sum, [18] maps refused (no card could back one), [19] MB of
+// expert groups moved to host for them (rank 0).
+// Engine thread (engine.py pool_info runs there): the plain counters are written by the engine thread, the worker ones are atomics
+int qe_slot_counters(void* p, long long* out, int n) {
+    FE* e = (FE*)p;
+    static const bool dyn = env_int("FLASH_DYN_SLOTS", 1) != 0;
+    const Worker* w = e->W.empty() ? nullptr : e->W[0];
+    const long long v[] = {(long long)e->sl.size(), e->claimed_n(), std::max(e->a_peak, e->claimed_n()), e->n_dgrow, e->n_dreuse,
+                           e->n_dfree, e->n_dqueue, e->n_reclaim, dyn ? 1 : 0, w ? w->ss_claim_n_.load() : 0,
+                           w ? w->ss_claim_us_.load() : 0, w ? w->ss_claim_max_us_.load() : 0, w ? w->ss_claim_drop_.load() : 0, e->n_prearch,
+                           e->n_dwrite_us, e->n_dwrite_max_us, w ? w->ss_map_n_.load() : 0, w ? w->ss_map_us_.load() : 0, e->n_map_refused,
+                           w ? w->ss_map_moved_.load() >> 20 : 0};
+    const int k = std::min<int>(n, (int)(sizeof v / sizeof v[0]));
+    for (int i = 0; i < k; i++) out[i] = v[i];
+    return k;
 }
 void qe_pool_counters(void* p, long long* out) {
     FE* e = (FE*)p;
@@ -8562,6 +9077,9 @@ static void decode_calibrate(FE* e, const char* model_dir, const std::string& ex
     CommBusyWatch bwatch(e->devs.data(), e->ng);  // (other processes' GPU use, polled after every leg: comm_cache.h)
     bwatch.start(comm_now_us());
     bool ok = true;
+    // [dyn-slots-r3fix] (review L7) the lazy blocks backed before the legs: those the batched legs back are given back after them
+    std::vector<unsigned long long> lazy_pre(e->ng);
+    for (int r = 0; r < e->ng; r++) lazy_pre[r] = e->W[r]->ss_mapped_mask();
     // the dummy steps leave no trace in the expert cache (which groups are resident changes later outputs)
     e->each([&](Worker* w) { w->ec_freeze(true); }, "decode calibration");
     // ms per step of one leg on path x (0 single, 1 batched); < 0: the leg could not run
@@ -8658,6 +9176,18 @@ static void decode_calibrate(FE* e, const char* model_dir, const std::string& ex
     e->comm.dxfer = pick[0];
     e->dc_path[0] = pick[0], e->dc_path[1] = pick[1];
     qe_reset(e);
+    // ([dyn-slots-r3fix] review L7: no slot holds a conversation now; a block backed only for the legs goes back to reserved
+    // address space, its moved expert groups come back through vram_tick. A leg refused for lack of VRAM made ok false or noisy:
+    // never cached, below)
+    bool cs_added = false;  // (the bound slot's block among them: slot 0, always backed, is bound first)
+    for (int r = 0; r < e->ng && e->cs < 64; r++) cs_added |= ((e->W[r]->ss_mapped_mask() & ~lazy_pre[r]) >> e->cs) & 1ull;
+    if (cs_added) e->bind(0);
+    e->job = [&](int r) {
+        const unsigned long long add = e->W[r]->ss_mapped_mask() & ~lazy_pre[r];
+        for (int s2 = 0; s2 < 64; s2++)
+            if ((add >> s2) & 1ull) e->W[r]->ss_unmap(s2);
+    };
+    e->run("decode calibration: lazy blocks back");
     if (ok) {
         // not cached (measured again at the next start): rounds that disagree, or another compute process on the cards
         // (review M2)

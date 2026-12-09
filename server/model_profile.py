@@ -426,7 +426,8 @@ FLAGS = {
 # environment variables of an engine's own namespace: set for another model, they have no effect
 ENV_OWNERS = (("QE_DSV4_", DSV4), ("FLASH_", QFN), ("GLM_", GLM), ("GPTOSS_", GPTOSS), ("DSV4_", DSV4), ("INK_", INK))
 # read by the server itself or by more than one engine (never warned by the prefix rule)
-ENV_SERVER = frozenset({"FLASH_PAR_FALLBACK", "FLASH_DISK_CACHE", "FLASH_DISK_CACHE_GB", "QE_DSV4_LEGACY"})
+# (FLASH_FATAL_BT: the fatal-signal handler of src/gpu_diag.h, installed by every engine's C API since issue #83)
+ENV_SERVER = frozenset({"FLASH_PAR_FALLBACK", "FLASH_DISK_CACHE", "FLASH_DISK_CACHE_GB", "QE_DSV4_LEGACY", "FLASH_FATAL_BT"})
 
 _SEATS = ("seats: Qwen3.8-27B QE_MAX_SEQS, Flash-Next FLASH_MAX_SEQS, gpt-oss GPTOSS_SLOTS, GLM GLM_CONVS, DSV4 --max-active, "
           "Inkling INK_SLOTS")

@@ -118,6 +118,7 @@ int qe_disk_flush(void* e, double seconds);  // optional (Flash-Next): wait for 
 void qe_slot_info(void* e, int i, long long* out);  // {offset, capacity, cached tokens, active, last use, prio}
 void qe_archive_info(void* e, double* out);         // {ram n, ram bytes, disk n, disk bytes, pinned bytes, pinned used}
 void qe_pool_counters(void* e, long long* out);     // {grow, move, evict}
+int qe_slot_counters(void* e, long long* out, int n);  // optional (Qwen4 / Flash-Next, dynamic slots): {max, active, peak, grows, reuses, free taken, queued, reclaims, dyn on, claims, claim us sum, max, groups dropped}; returns the count written
 
 // ======================================================= TIER 7 "stops": exact stop-sequence cut (all or none)
 void qe_watch_stops(void* e, int slot, int on);  // keep next-step drafts (qe_drafts) and the undo of the last step

@@ -11,7 +11,10 @@ Back to the [README](../README.md). What each model supports: [Feature matrix](.
 `/v1/models` and `/props` report what a client needs to size its requests: `max_model_len` (prompt + reply tokens of
 one conversation), `max_num_seqs` (conversations served at once), `max_prompt_tokens`, `max_output_tokens` (`null`:
 no cap beyond the context), `kv_pool_tokens` and `kv_cache` (`vram` / `ram`); `/v1/models` adds `input_modalities`,
-`/props` adds `modalities.vision`, `total_slots` and `default_generation_settings.n_ctx`.
+`/props` adds `modalities.vision`, `total_slots` and `default_generation_settings.n_ctx`. With dynamic slots (Qwen4-35B-A3B,
+Flash-Next, since 2.1) `max_num_seqs` and `total_slots` are the max, and `/props` also reports `slots_active` (slots
+whose memory is claimed now: holding a conversation or ready for one, not the conversations generating) and
+`slots_peak` (its highest value since the start).
 
 **Too-long prompts** get HTTP 400 before any streaming starts. The Anthropic path says
 `prompt is too long: N tokens > M maximum` (Claude Code compacts the conversation on it). The OpenAI path uses
@@ -208,6 +211,25 @@ On Flash-Next every slot release, archive drop and restore from the archive prin
 seconds idle, where it went and why), and `/api/stats` (`engine.conversations`, also in `qetop`) lists the known
 conversations least recently used first, in a slot or in the archive, so the next one to leave is the first.
 
+**Dynamic slots** (Qwen4-35B-A3B and Flash-Next, since 2.1; not in the pipeline modes `FLASH_PAR=pp` / `pptp`).
+`FLASH_MAX_SEQS` is the most conversations held in VRAM at once; the engine starts with one active slot. A slot that
+holds no conversation lends its recurrent-state memory to the expert cache. A new conversation takes a fresh slot
+while the expert cache has memory to spare, while every resident conversation is busy (generating, prefilling,
+paused or parked), or while an idle one is likely to come back soon: it had two or more requests or holds 4,096
+tokens or more, and has been idle less than 10 s (`FLASH_DYN_WARM_S`, `FLASH_DYN_WARM_TOKENS`), which keeps agents in
+VRAM through their tool calls. Otherwise it takes the slot of the least recently used idle conversation, which moves
+to the host-RAM archive; that copy is usually made in idle time beforehand, so the new request does not wait for it.
+A conversation gives up its slot only when its copy fits in the archive without pushing anything else out and the
+archive keeps room after it; with the archive off or nearly full, or a copy larger than 256 MB per card
+(`FLASH_DYN_WRITE_MB`), the new conversation takes a fresh slot instead. Idle conversations also give their slot's
+memory back after 10 s while the expert cache is short and another conversation decodes (`FLASH_EC_RECLAIM_SS_S`).
+At the max with nothing idle, requests wait in the queue. Each grow and each reuse prints one log line with the
+reason; `/props` shows `slots_active` and `slots_peak`, `/api/stats` the counters (`engine.slots_dynamic`). On one
+small card in small-VRAM mode on Linux the slots beyond the first are only reserved at start and get their memory,
+from the expert cache, the first time they are used, so the context fit counts one slot (one 8 GB card: 57,344
+tokens instead of 40,960; `FLASH_SLOT_LAZY`). `FLASH_DYN_SLOTS=0` restores 2.0's order (a never-used slot first).
+All switches: [Advanced settings](advanced.md#qwen38-flash-next).
+
 **Speculative decoding.** MTP drafts plus lookup drafts (when recent tokens repeat an earlier part of the
 conversation, as in file edits); on the 27B the [DFlash2 block drafter](models/qwen3.8-27b.md#dflash2-block-drafter-27b-on-when-it-fits)
 for a conversation that decodes alone. Greedy and sampled outputs keep the model's distribution.
@@ -280,6 +302,10 @@ without such strings in their content are tokenized exactly as before.
 - The whole output (engine messages and tracebacks too) is appended to `~/.cache/qengine/logs/<served-name>.log` with
   timestamps, survives crashes and restarts, and ends with the exit status and the kernel's lines about it (OOM kill,
   GPU Xid). Rotated at 64 MB (`--log-mb`); `--log-file` moves it, `--log-file ''` turns it off.
+- Qwen4-35B-A3B and Flash-Next end their start-up with `[qflash Ns] ready, context N, max seats S, kv vram` (or
+  `kv ram` with `FLASH_KV=ram`): the context per conversation, the most conversations at once (the dynamic-slot max,
+  the same as `max_num_seqs` in `/v1/models`) and where the KV cache lives. Before 2.1 the line ended after the
+  context.
 - After every request: one line in vLLM's `SpecDecoding metrics` format and llama.cpp's `prompt eval time` /
   `eval time` format (`QE_STATS_LOG=0` turns them off).
 - `WARNING empty reply`: a generated turn with no text and no tool call, with the slot, conversation, finish reason,

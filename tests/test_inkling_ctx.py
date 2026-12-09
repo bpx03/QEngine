@@ -183,7 +183,8 @@ def dense8_lines():
 
 
 def slots_default():
-    """[ink-pf8-1c2] the C API's slot rules (qe_create calls these): default 2 on one card / 8 on 2+ distinct cards,
+    """[ink-pf8-1c2] the C API's slot rules (qe_create calls these): default 8 ([dyn-slots-r4]; INK_DYN_SLOTS=0: 2 on one
+    card / 8 on 2+ distinct cards),
     INK_SLOTS wins (clamped 1..16), and the start-up line for an explicit count that does not run as asked"""
     import ctypes
     lib = os.path.join(HERE, "..", "build_srv", "libqinkling.so")
@@ -197,15 +198,24 @@ def slots_default():
     g.argtypes, g.restype = [ctypes.c_char_p, ctypes.c_char_p], ctypes.c_int
     note.argtypes, note.restype = [ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int], ctypes.c_int
     saved = os.environ.pop("QE_DEVICES", None)
+    saved_dyn = {k: os.environ.pop(k, None) for k in ("INK_DYN_SLOTS", "FLASH_DYN_SLOTS")}
     try:
+        # [dyn-slots-r4] dynamic slots (default): 8 on one card too (a slot's ring set is backed only while used)
         got = [f(b"0"), f(b"1"), f(b"0,1"), f(b"0,1,2"), f(b"10,11"), f(b""), f(None), f(b"0,0")]
-        check("slot default: one card 2, TP 8, none given = one card, virtual TP 0,0 = one card",
+        check("slot default with dynamic slots: 8 everywhere", got == [8] * 8, got)
+        os.environ["INK_DYN_SLOTS"] = "0"   # (read on every call: 2.0's rule)
+        got = [f(b"0"), f(b"1"), f(b"0,1"), f(b"0,1,2"), f(b"10,11"), f(b""), f(None), f(b"0,0")]
+        check("slot default, INK_DYN_SLOTS=0: one card 2, TP 8, none given = one card, virtual TP 0,0 = one card",
               got == [2, 2, 8, 8, 8, 2, 2, 2], got)
         os.environ["QE_DEVICES"] = "0,1"
         check("slot default: no list, QE_DEVICES=0,1 -> 8; a list wins", (f(b""), f(b"0")) == (8, 2), (f(b""), f(b"0")))
         os.environ.pop("QE_DEVICES")
         got = [g(b"0", None), g(b"0", b""), g(b"0", b"8"), g(b"0,1", b"3"), g(b"0", b"32"), g(b"0", b"0")]
         check("INK_SLOTS wins over the default (clamped 1..16; empty = unset)", got == [2, 2, 8, 3, 16, 1], got)
+        os.environ.pop("INK_DYN_SLOTS")
+        os.environ["FLASH_DYN_SLOTS"] = "0"
+        check("FLASH_DYN_SLOTS=0 is an off-switch too", f(b"0") == 2, f(b"0"))
+        os.environ.pop("FLASH_DYN_SLOTS")
 
         def msg(raw, served):
             b = ctypes.create_string_buffer(200)
@@ -219,6 +229,10 @@ def slots_default():
         os.environ.pop("QE_DEVICES", None)
         if saved is not None:
             os.environ["QE_DEVICES"] = saved
+        for k, v in saved_dyn.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
 
 
 if __name__ == "__main__":

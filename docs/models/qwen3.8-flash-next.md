@@ -22,7 +22,9 @@ context (up to 1M opt-in) and image input. Runs on 2 or more cards (tuned for 3 
   tokens; 262,144 tokens of context per conversation;
 - MTP drafts plus lookup drafts (one conversation decoding alone: 3 to 5 drafts per step, picked from the draft head's
   confidence; batched steps: up to 3), steps launched ahead, CUDA graphs;
-- 16 conversations at once by default (`FLASH_MAX_SEQS`, 1 to 32) with batched decoding; prompts that arrive together share prefill batches (the
+- up to 16 conversations at once by default (`FLASH_MAX_SEQS`, 1 to 32) with batched decoding; since 2.1 the slots are
+  dynamic: the server starts with one, takes more as conversations need them and gives idle ones' memory back to the
+  expert cache ([dynamic slots](../api.md#serving-behaviour)); prompts that arrive together share prefill batches (the
   expert weights are read once for all of them);
 - prefix reuse, checkpoints and a host-RAM archive of conversations; image input (`--vision 1`); structured output.
 
@@ -76,7 +78,7 @@ Details: [docs/advanced.md](../advanced.md#kv-cache-in-host-ram-flash-next).
 | `FLASH_COMM` | `auto` | prefill transfer path: `auto`, `p2p`, `ce`, `host` (also `pull` / `push`) |
 | `QE_DECODE_COMM` | `auto` | decode collectives: `auto` (timed on real decode steps at start-up, cached; keeps P2P or the host path per mode), `remeasure`, `p2p` (SM stores into the peers), `host` (the no-peer host path, the `QE_P2P=0` kernels, with peer access kept for prefill); also for the 27B |
 | `QE_COMM_CACHE` | `1` | start-up cache of the link probe and decode calibration: `0` off, `refresh` measure again |
-| `FLASH_MAX_SEQS` | `16` | conversations served at once (1 to 32; pipeline mode `pp` at most 16); a slot without a conversation lends its state memory to the expert cache (`FLASH_SS_LEND`), and fewer slots leave more VRAM for it. More than 16 step in groups of 16 and page more conversations through the host archive: on 3 cards 32 gave less total output than 16 with parking (`--park`) |
+| `FLASH_MAX_SEQS` | `16` | the most conversations served at once (1 to 32; pipeline mode `pp` at most 16); a slot without a conversation lends its state memory to the expert cache (`FLASH_SS_LEND`), and since 2.1 a new conversation takes a fresh slot only when it needs one, otherwise an idle conversation's slot (`FLASH_DYN_SLOTS`, see [dynamic slots](../api.md#serving-behaviour)), so a high max no longer holds that memory. The start-up fit still counts every slot's state, so fewer slots leave room for a longer context. More than 16 step in groups of 16 and page more conversations through the host archive: on 3 cards 32 gave less total output than 16 with parking (`--park`) |
 | `FLASH_EC_MARGIN_MB` | `256` | VRAM per card left free next to the expert cache; e.g. `256,2048,256` when GPU1 drives a desktop |
 | `FLASH_GRAPH_MB` | `256` | VRAM per card for cached CUDA graphs: 128 MB of it (at most half of `FLASH_EC_MARGIN_MB`) comes out of that margin, the rest is kept on top; `0` = graphs share the margin (1.3.4) |
 | `FLASH_PFGRAPH_WINDOW` | `64` | a prompt-shaped graph is captured only when its shape was used within the last N prompt steps, and never evicts a decode graph; `0` = off |

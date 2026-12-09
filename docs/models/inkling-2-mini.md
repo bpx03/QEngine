@@ -6,7 +6,7 @@ Back to the [README](../../README.md). Settings for every model: [common setting
 [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (NVFP4 / MXFP8 experts as
 shipped) plus two small files of mine ([bpx03/Inkling-2-Mini-QEngine](https://huggingface.co/bpx03/Inkling-2-Mini-QEngine):
 INT8 dense attention weights and a trained DSpark drafter): a looped sparse mixture-of-experts model (26.4B
-parameters, 3.4B active) on one 24 GB card (about 126K tokens of context) or two with GPU P2P (about 565K), with
+parameters, 3.4B active) on one 24 GB card (about 131K tokens of context) or two with GPU P2P (about 565K), with
 exact DSpark drafts and up to 8 conversations decoded together. RTX 3090-class cards (compute capability 8.6) only.
 
 **Weights**: the official checkpoint's NVFP4 / MXFP8 experts as they are; dense attention weights GPTQ INT8, one scale per 128 inputs (`--dense-weights g15`: the original bf16 weights, lossless). Headline speed and quality: the [model table](../../README.md#models).
@@ -60,9 +60,11 @@ server is ready about 9 s (one card) or 15 s (2 cards) after start with the file
 - **Tool calls** in the OpenAI and Anthropic formats (the model's `content_invoke_tool_json` messages).
 - **DSpark drafts** for greedy and plain-temperature replies: the drafter proposes up to 7 tokens, one multi-row step
   checks them, and the text is exactly the text without drafts.
-- **Several conversations at once**: 8 slots on 2 cards, 2 on one card (`INK_SLOTS`, 1-16; when they don't fit the
-  server serves fewer and says so). They share one K/V pool, and one conversation may use all of it: per conversation
-  about 565K tokens on 2 cards and 126K on one card with the default weights. Replies decode together in one step,
+- **Several conversations at once**: up to 8 (`INK_SLOTS`, 1-16; when they don't fit the server serves fewer and says
+  so). On one card the slots are dynamic (since 2.1): a slot's fixed state (~0.34 GB) is taken from the K/V pool only
+  while the slot is used and goes back when the pool needs the room, so the max costs no context. They share one K/V
+  pool, and one conversation may use all of it: per conversation about 565K tokens on 2 cards and 131K on one card
+  with the default weights. Replies decode together in one step,
   and a reply's tokens are the same as when it runs alone.
 - **Prompt cache**: a follow-up turn reuses its conversation's K/V; idle conversations move to host RAM
   (`QE_KV_ARCHIVE_GB`, default 128 GiB, never closer than `QE_KV_ARCHIVE_MARGIN_GB` = 8 GiB to `MemAvailable`) and
@@ -84,6 +86,10 @@ server is ready about 9 s (one card) or 15 s (2 cards) after start with the file
 - No structured output and no logprobs (HTTP 400); `tool_choice` `required` / named are not supported (`none` works:
   the reply ends at its first call); the thinking budget is ignored.
 - Without GPU P2P only one card.
+- One card at the default max of 8 conversations: 122,848 tokens per conversation, a little below 2.0's one-card
+  default of 2 fixed slots (125,920); `INK_DYN_SLOTS=0` gives 2.0's fixed slots back. With all 8 slots in use at once
+  the shared pool holds 57,344 tokens (2.0 at 8 slots: 62,464). Dynamic slots are one card only: on two cards every
+  slot is reserved at start, as in 2.0.
 
 ## Thinking off, dense weights and slots
 
@@ -105,9 +111,19 @@ KL 0.00589), and the server says so at start. A start-up line names the active f
 switch, e.g. `inkling: dense attention weights int8 (...) on 2 cards, context per conversation 565216 tokens; switch:
 --dense-weights g15 (INK_DENSE8=0) = original weights, lossless`.
 
-Inkling-2-Mini serves 8 conversation slots on 2+ cards and 2 on one card. On one card each slot's fixed state
-(~0.36 GB) comes out of the K/V pool, so 2 slots leave ~126K tokens per conversation (8 slots: ~62K; with the
-lossless `g15` weights ~117K, 8 slots ~53K, 1 slot ~137K). `INK_SLOTS=N` (1-16) sets the count. When the requested slots don't fit, the server serves fewer
+Inkling-2-Mini serves up to 8 conversation slots. On one card each slot's fixed state (~0.34 GB) comes out of the K/V
+pool, so since 2.1 the slots are dynamic there: the start reserves one slot's state, and a new conversation backs
+another slot from the pool's top rows only when the pool keeps every resident conversation (or every idle one is busy
+or likely to come back); otherwise it takes the slot of an idle conversation, which moves to the host-RAM archive. An
+empty slot's state goes back to the pool when a longer prompt needs the room. Measured on one RTX 3090 (December 9,
+2026): 122,848 tokens per conversation at the max of 8 with the drafter on (2.0: 62,432 at 8 slots, 125,920 at its
+one-card default of 2); a 118K-token prompt right after 8 parallel chats ran; with all 8 slots in use the shared pool
+holds 57,344 tokens (2.0 at 8 slots: 62,464). The pool moves in steps of 8,192 tokens, so the context per conversation
+can be up to 8,191 tokens below what the free memory would hold. `INK_DYN_SLOTS=0` gives 2.0's fixed slots (2 on one
+card). On two cards, and on a card where the slots' state cannot be taken from the pool on use (no VMM support or
+`INK_SLOT_LAZY=0`), Inkling-2-Mini runs 2.0's fixed slots and slot choice exactly (one card then starts from 2 slots
+unless `INK_SLOTS` is set).
+`INK_SLOTS=N` (1-16) sets the count. When the requested slots don't fit, the server serves fewer
 and says so in a start-up line (`requested 16 slots, serving 8`).
 
 After every finished reply Inkling-2-Mini copies the idle conversation to host RAM in the background (`INK_BG_REARM=0`
@@ -137,7 +153,8 @@ this model). The engine's other switches are in
 | `QE_DEVICES` / `--devices` | `0` (one card) | the cards; two (`0,1`) split the model with tensor parallelism (needs GPU P2P). Docker: `QE_GPUS` / `QE_DEVICES`, else one card |
 | `--max-ctx` | the model's 1,048,576 | context per conversation, served up to what the K/V pool holds (one start-up `context` line) |
 | `--dense-weights` / `INK_DENSE8` | `int8` when `dense8.safetensors` is there, else `g15` | `g15` (`INK_DENSE8=0`) = the original weights, lossless; `int8` (`INK_DENSE8=1`) without the file = RTN INT8 at load (lower quality, logged); the flag wins |
-| `INK_SLOTS` | `8` on 2+ cards, `2` on one card | conversations decoded at once (1-16) |
+| `INK_SLOTS` | `8` | conversations decoded at once (1-16) |
+| `INK_DYN_SLOTS` | `1` | one card: dynamic slots (a slot's state is taken from the K/V pool only while it is used); `0` = 2.0's fixed slots, 2 on one card by default (`FLASH_DYN_SLOTS=0` also turns it off) |
 | `INK_DRAFTER` | `1` | `0`: no drafter (plain decoding, about 1 GB more K/V room) |
 | `INK_DRAFTER_FILE` | `mtp_qe.safetensors` when present, else `mtp.safetensors` | drafter weights: a file name in the model directory or a path |
 | `QE_KV_ARCHIVE_GB` / `QE_KV_ARCHIVE_MARGIN_GB` | `128` / `8` | host RAM for idle conversations / what it leaves free below `MemAvailable` |
@@ -155,7 +172,7 @@ drafter; engine tool, greedy):
 | plain decode step at 512 tokens of context, no drafts (ms; tok/s) | 4.99; 200 | 7.10; 141 |
 | single-stream decode with drafts, mix of 9 prompt types (prose, code, JSON, tables, edits, math; 128 tokens each, harmonic mean, tok/s) | 320 | 214 |
 | prefill, 2K / 8K / 120K-token prompt, engine tool (tok/s) | 10,804 / 12,369 / 9,202 | – |
-| context per conversation, default slots (tokens) | 565,216 (8 slots) | 125,920 (2 slots) |
+| context per conversation, default slots (tokens) | 565,216 (8 slots) | 122,848 (max 8, dynamic slots; December 9, 2026) |
 | ready after start, server, files in the page cache (s; release candidate, November 26) | 15 | 9 |
 
 Club-3090 tools (1.6.0 release build, November 26, 2026, server defaults; the club sampler `top_p` 0.95 / `top_k`
