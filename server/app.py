@@ -778,13 +778,72 @@ def canonical_tools(tools):
 TOOL_FORMAT = "qwen"  # set from the model profile at startup ("glm": <arg_key> / <arg_value> pairs)
 
 
-def parse_tool_calls_glm(text, tools):
-    """GLM-5.3: <tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value>...</tool_call>"""
+def _tool_props(tools):
+    """name -> properties of the tool's parameter schema (None: the schema lists none)"""
     schemas = {}
     for t in tools or []:
         f = t.get("function", t)
         props = (f.get("parameters") or {}).get("properties")
         schemas[f.get("name")] = props if isinstance(props, dict) and props else None
+    return schemas
+
+
+def _schema_types(sch):
+    """The JSON types a parameter schema allows: its "type" (a name or a list), plus those of anyOf / oneOf branches"""
+    if not isinstance(sch, dict):
+        return set()
+    out = set()
+    for s in [sch] + [b for k in ("anyOf", "oneOf") if isinstance(sch.get(k), list) for b in sch[k]]:
+        t = s.get("type") if isinstance(s, dict) else None
+        out.update(x for x in (t if isinstance(t, list) else [t]) if isinstance(x, str))
+    return out
+
+
+_PY_TRUE, _PY_FALSE, _PY_NONE = {"true"}, {"false"}, {"none", "null"}
+
+
+def coerce_tool_arg(val, sch):
+    """[i100-toolbool] The value of one non-string tool parameter, written as text by the model, as the type its schema
+    declares (issue #100). JSON first, so whatever parsed before is unchanged. Text that is not JSON: models (Qwen4)
+    often write Python literals (True / False / None / [True, False] / {'a': 1}); those become the declared type only
+    when the schema allows it: true / false (any case) -> bool for boolean, None / null -> None for null or no declared
+    type, a Python list / dict literal (ast.literal_eval, never eval) -> list / dict for array / object. Anything else,
+    and every value of a parameter that allows string, stays text. Declared string parameters are never touched."""
+    if not isinstance(val, str):
+        return val
+    types = _schema_types(sch)
+    if types == {"string"}:
+        return val
+    try:
+        return json.loads(val)
+    except Exception:   # (ValueError; RecursionError on deep nesting)
+        pass
+    if "string" in types:   # text is a valid value: no guessing
+        return val
+    v = val.strip()
+    low = v.lower()
+    if "boolean" in types and (low in _PY_TRUE or low in _PY_FALSE):
+        return low in _PY_TRUE
+    if low in _PY_NONE and ("null" in types or not types):
+        return None
+    want = (list if "array" in types and v.startswith("[") else
+            dict if "object" in types and v.startswith("{") else None)
+    if want is not None:
+        import ast
+        try:
+            x = ast.literal_eval(v)
+            if isinstance(x, (list, tuple, dict)):  # a JSON round trip: tuples -> lists; bytes / sets / NaN -> text
+                x = json.loads(json.dumps(x, allow_nan=False))
+                if isinstance(x, want):
+                    return x
+        except Exception:   # (SyntaxError, ValueError, TypeError, RecursionError, MemoryError ...)
+            pass
+    return val
+
+
+def parse_tool_calls_glm(text, tools):
+    """GLM-5.3: <tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value>...</tool_call>"""
+    schemas = _tool_props(tools)
     calls = []
     if OUT_MARK in text:  # from Parser (master 99bce1ac): only the real <tool_call> / </tool_call> tokens delimit a call
         blocks = [unmark(b) for b in re.findall(re.escape(mark("<tool_call>")) + "(.*?)(?:" +
@@ -801,13 +860,7 @@ def parse_tool_calls_glm(text, tools):
         args = {}
         for key, val in re.findall(r"<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)(?:</arg_value>|$)", block, re.S):
             key = key.strip()
-            ptype = ((props or {}).get(key) or {}).get("type")
-            if ptype != "string":
-                try:
-                    val = json.loads(val)
-                except Exception:
-                    pass
-            args[key] = val
+            args[key] = coerce_tool_arg(val, (props or {}).get(key))
         calls.append({"name": name, "arguments": args})
     return calls
 
@@ -834,6 +887,7 @@ def parse_tool_calls_dsml(text, tools):
     """[shared-srv] DSV4: "\n\n<｜DSML｜ calls>" blocks (dsv4_chat.parse_completion); arguments as a dict"""
     import dsv4_chat
     calls = []
+    schemas = _tool_props(tools)
     t = unmark(text)
     t = t if t.startswith("\n\n") else "\n\n" + t.lstrip()  # (the parser's tool text starts at the block's tag)
     for c in dsv4_chat.parse_calls(t):  # per parameter: a value that is not JSON stays its raw string (review M4)
@@ -842,11 +896,10 @@ def parse_tool_calls_dsml(text, tools):
             if is_s:
                 args[k] = v
                 continue
-            try:
-                args[k] = json.loads(v)
-            except ValueError:
+            sch = (schemas.get(c["name"]) or {}).get(k)
+            args[k] = coerce_tool_arg(v, sch)
+            if args[k] is v and _schema_types(sch) != {"string"}:
                 diag("TOOL_ARG_RAW", f"{c['name']}.{k}: not JSON, kept as text ({v[:120]!r})")
-                args[k] = v
         calls.append({"name": c["name"], "arguments": args})
     return calls
 
@@ -862,11 +915,7 @@ def parse_tool_calls(text, tools):
     if TOOL_FORMAT == "inkling":  # [ink-srv-capi] <|content_invoke_tool_json|>{"name", "args"}<|end_message|>
         import inkling
         return inkling.parse_calls(text, tools)
-    schemas = {}  # name -> properties of its parameter schema (None: the schema lists none)
-    for t in tools or []:
-        f = t.get("function", t)
-        props = (f.get("parameters") or {}).get("properties")
-        schemas[f.get("name")] = props if isinstance(props, dict) and props else None
+    schemas = _tool_props(tools)  # name -> properties of its parameter schema (None: the schema lists none)
     calls = []
     if OUT_MARK in text:  # from Parser: only the real <tool_call> / </tool_call> tokens delimit a call
         blocks = [unmark(b) for b in re.findall(re.escape(mark("<tool_call>")) + "(.*?)(?:" +
@@ -905,13 +954,7 @@ def parse_tool_calls(text, tools):
             if props is not None and key not in props:  # the client rejects unknown parameters
                 diag("TOOL_PARAM_DROPPED", f"{name}.{key} not in schema ({len(val)} chars)")
                 continue
-            ptype = ((props or {}).get(key) or {}).get("type")
-            if ptype != "string":
-                try:
-                    val = json.loads(val)
-                except Exception:
-                    pass
-            args[key] = val
+            args[key] = coerce_tool_arg(val, (props or {}).get(key))
         calls.append({"name": name, "arguments": args})
         params = next((t.get("function", t).get("parameters") or {} for t in tools or []
                        if t.get("function", t).get("name") == name), None)
@@ -935,8 +978,86 @@ WS = re.compile(r"\s+")
 GEN_TURNS_TOKENS = int(os.environ.get("QE_GEN_TURNS_TOKENS", 8_000_000))
 
 
+_TC_BLOCK = re.compile(r"(<tool_call>)(.*?)(</tool_call>)", re.S)
+_TC_XML = re.compile(r"\s*<function=([^>\n]+)>(.*)</function>\s*", re.S)
+_TC_XML_P = re.compile(r"\s*<parameter=([^>\n]+)>(.*?)</parameter>", re.S)
+_TC_GLM_P = re.compile(r"\s*<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>", re.S)
+
+
+def _canon_value(v):
+    """A parameter value as rendered text: a JSON object / array with its keys sorted (the client re-serialized it),
+    anything else (strings, numbers, true / True, text that is not JSON) exactly as written"""
+    try:
+        x = json.loads(v)
+    except Exception:
+        return v
+    return json.dumps(_canon_json(x), ensure_ascii=False) if isinstance(x, (dict, list)) else v
+
+
+def _canon_params(pairs, body, pat):
+    """[(key, value)] sorted by key (stable), or None when the pairs do not cover the whole body (not a clean parse)"""
+    if "".join(m.group(0) for m in pat.finditer(body)).strip() != body.strip():
+        return None
+    return sorted(((k.strip(), _canon_value(v)) for k, v in pairs), key=lambda kv: kv[0])
+
+
+def _canon_call(body):
+    """One <tool_call> body with its argument keys in a canonical order (issue #101), None when it does not parse.
+    Forms: JSON ({"name", "arguments"}), Qwen XML (<function=..><parameter=..>), GLM (name<arg_key>..<arg_value>..)."""
+    b = body.strip()
+    if b.startswith("{"):
+        try:
+            x = json.loads(b)
+        except Exception:
+            return None
+        if isinstance(x, dict) and isinstance(x.get("arguments"), str):
+            try:
+                x = dict(x, arguments=json.loads(x["arguments"]))
+            except Exception:
+                return None
+        return json.dumps(_canon_json(x), ensure_ascii=False)
+    m = _TC_XML.fullmatch(body)
+    if m:
+        ps = _canon_params(_TC_XML_P.findall(m.group(2)), m.group(2), _TC_XML_P)
+        return None if ps is None else (f"<function={m.group(1).strip()}>" +
+                                        "".join(f"<parameter={k}>{v}</parameter>" for k, v in ps) + "</function>")
+    name, sep, rest = body.partition("<arg_key>")
+    if sep and "<" not in name:
+        rest = sep + rest
+        ps = _canon_params(_TC_GLM_P.findall(rest), rest, _TC_GLM_P)
+        return None if ps is None else (name.strip() +
+                                        "".join(f"<arg_key>{k}</arg_key><arg_value>{v}</arg_value>" for k, v in ps))
+    return None
+
+
+def canon_turn(text):
+    """[i101-turnkey] An assistant turn's text with each tool call's arguments in a canonical order: a client that
+    re-serializes `arguments` with its keys in another order sends back the same turn. Values are kept as written
+    (a changed value, or "True" vs true, still differs). The text unchanged when any call does not parse."""
+    if "<tool_call>" not in text:
+        return text
+    out, bad = [], False
+
+    def sub(m):
+        nonlocal bad
+        c = _canon_call(m.group(2))
+        if c is None:
+            bad = True
+            return m.group(0)
+        return m.group(1) + c + m.group(3)
+    out = _TC_BLOCK.sub(sub, text)
+    return text if bad else out
+
+
 def turn_key(text):
+    """The key of an assistant turn's generated ids (Generator.remember_turn / encode): the turn's text without
+    whitespace, tool-call arguments in a canonical key order (canon_turn; QE_TURN_KEY_CANON=0: the text as sent)"""
+    if TURN_KEY_CANON:
+        text = canon_turn(text)
     return hashlib.blake2b(WS.sub("", text).encode(), digest_size=16).digest()
+
+
+TURN_KEY_CANON = os.environ.get("QE_TURN_KEY_CANON", "1") != "0"
 
 
 class Ids(list):
@@ -2038,7 +2159,13 @@ class Generator:
             if l == len(ids):
                 return  # a retry / shorter continuation
             dec = lambda t: self.tok.decode(list(t), skip_special_tokens=False)
-            diag("REPLY_CHANGED", f"slot {job.slot} prompt {len(ids)} cached {job.reused}: reply of {no} tok "
+            # [i101-turnkey] the same turn with its tool-call arguments in another key order (a re-prefill cost, not a
+            # changed reply): REPLY_REORDERED; anything else REPLY_CHANGED
+            e = next((i for i in range(np_, len(ids)) if ids[i] == self.im_end), len(ids))
+            gen, sent = dec(po[np_:np_ + no]).split("<|im_end|>")[0], dec(ids[np_:e])
+            same = WS.sub("", canon_turn(gen)) == WS.sub("", canon_turn(sent))
+            diag("REPLY_REORDERED" if same else "REPLY_CHANGED",
+                 f"slot {job.slot} prompt {len(ids)} cached {job.reused}: reply of {no} tok "
                  f"differs at +{l - np_} after {dec(po[max(np_, l - 12):l])!r}: generated "
                  f"{dec(po[l:l + 24])!r} sent back {dec(ids[l:l + 24])!r}")
         elif job.reused < np_ + no - 2:

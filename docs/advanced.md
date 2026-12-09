@@ -785,6 +785,7 @@ for its drafter).
 | `--loop-guard-penalty` / `QE_LOOP_GUARD_PENALTY` | `1.5` | presence penalty of a guarded turn (2.0 from twice the turn count) |
 | `--loop-guard-note` / `QE_LOOP_GUARD_NOTE` | `1` | append a short server note to the latest tool result of a guarded turn; `0` = off |
 | `QE_GEN_TURNS_TOKENS` | `8000000` | token ids of recent generated turns kept (about 32 MB), so an old turn that holds a real control token tokenizes the same when the client resends it, instead of being prefilled again |
+| `QE_TURN_KEY_CANON` | `1` | a resent assistant turn finds its generated tokens even when the client re-serialized its tool-call `arguments` with the keys in another order (values must be unchanged), so the reply is not prefilled again; the diag log calls such a turn `REPLY_REORDERED` (`REPLY_CHANGED` when the text really differs). `0`: the turn must come back in the generated key order |
 | `QE_THINK_WRAP` | the default sentence | the wrap-up sentence before a forced `</think>` |
 | `QE_STATS_LOG` | `1` | per-request statistics lines; `0` = off |
 | `QE_DIAG_LOG` | `~/.local/state/qengine/diag.log` | file of anomalies worth a look (the server's own reply prefilled again, a reply sent back different from what was generated, tool calls without their required arguments), also printed to the log; full texts go to `raw/` next to it; an empty value (`QE_DIAG_LOG=`) turns the file off, the lines still go to the log |

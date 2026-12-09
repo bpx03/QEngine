@@ -29,7 +29,9 @@ system messages). `--template` replaces it. A reply starts as reasoning only if 
 `<think>`: with a custom template that does not, a model reasoning without writing the tag shows that text in `content`,
 followed by a literal `</think>`. Since 1.3.6 a `<tool_call>` that does not parse as a call (prose inside the tag,
 broken markup), or a call that `tool_choice` filters out, reaches the client as plain text in `content`, streamed or
-not, on both APIs, instead of an empty reply.
+not, on both APIs, instead of an empty reply. Since 2.1.0 a non-string argument the model writes as a Python literal
+(`True` / `False`, `None`, `[True, False]`, `{'a': 1}`) is returned as the type the parameter's schema declares (boolean,
+null, array, object); JSON values parse as before, and parameters declared `string` are never converted.
 
 **`tool_choice`** on both APIs: `auto` (default), `none` (Anthropic `{"type": "none"}`: the tools stay in the prompt, the
 tool-call token is masked, so the model answers in text), `required` (Anthropic `any`) and a named function (OpenAI
