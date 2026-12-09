@@ -28,12 +28,18 @@ Other W4A16 exports (auto_gptq v1 packing, 4 bit, no act-order g_idx; checked, a
   (bf16 scales), otherwise dequantised and RTN-requantised (warning: prefer --int8); with --int8 / --keep-bf16 and for
   QSA q/k/v/o they are dequantised to BF16 and take the BF16 path.
 * fused MTP experts (mtp.layers.0.mlp.experts.gate_up_proj [NE, 2I, H] / down_proj [NE, H, I]) are split per expert.
+* quantized per-expert MTP experts (mtp.layers.0.mlp.experts.<e>.<gate|up|down>_proj.qweight, auto_gptq v1 sym g128,
+  fp16 scales) are repacked losslessly into mtp-int4.safetensors, the only file the Qwen4 server reads MTP experts from
+  (--mtp-int4 is implied); quantized MTP q/k/v/o are dequantized to BF16 into mtp.safetensors (INT8 at load). Every
+  other quantized MTP tensor (shared expert, fused experts, fc_*) is refused by name before anything is written, as are
+  GPTQ tensors without their .qweight and quantized MTP matrices of the wrong shape.
 * an FP8 n-gram table: convert it first with tools/convert_ngram_fp8.py --out DST/ngram_int8.safetensors, then run
   this converter with QE_NGRAM_EXTERNAL=1 (see the environment variables below).
 
 Environment:
   QE_NGRAM_EXTERNAL=1  the n-gram table is DST/ngram_int8.safetensors (written beforehand by tools/convert_ngram_fp8.py
-                       or tools/convert_ngram_int8.py; checked: 128 shards U8 [2500012, 162]); it is indexed, the source
+                       or tools/convert_ngram_int8.py; checked: 128 shards U8 [2500012, 162], Qwen4-35B-A3B
+                       [1250028, 130]); it is indexed, the source
                        shards are not linked. Needed for a non-BF16 (e.g. FP8) n-gram source.
   QE_CONV_THREADS=N    torch threads per layer worker (default 6)
 """
@@ -208,6 +214,155 @@ def repack_gptq_sym(S, base):
     return to_torch(t[".weight_packed"][0], "I32"), to_torch(t[".weight_scale"][0], "BF16")
 
 
+QAUX = (".qzeros", ".scales", ".g_idx")  # GPTQ tensors that belong to a .qweight
+MTP_PRE = "mtp.layers.0."
+MTP_FC = ("mtp.fc_embedding", "mtp.fc_hidden")
+
+
+def src_nk(S, base):
+    """(N, K) of a source matrix from its header: base.weight [N, K] or auto_gptq base.qweight [K/8, N]"""
+    if base + ".weight" in S.where:
+        n, k = S.q.shape(base + ".weight")[-2:]
+        return int(n), int(k)
+    kp, n = S.q.shape(base + ".qweight")
+    return int(n), int(kp) * 8
+
+
+def orphans(S, keys):
+    """GPTQ tensors among keys whose base has no .qweight: refused by name (they would be dropped or copied blindly)"""
+    for k in keys:
+        if k.endswith(QAUX) and k.rsplit(".", 1)[0] + ".qweight" not in S.where:
+            raise SystemExit(f"{k}: a GPTQ tensor without its .qweight, not handled by this converter")
+
+
+def plan_mtp(S):
+    """every mtp.* tensor of the source, checked before anything is written -> {"experts": "gptq" / "fused" / "bf16" /
+    None, "attn_q": the quantized q/k/v/o bases (dequantized to BF16 into mtp.safetensors)}. Refused by name: a
+    quantized shared expert, fused quantized experts, quantized fc_* (no known export ships them), any other quantized
+    MTP tensor, GPTQ tensors without their .qweight, incomplete or mixed quantized experts, and quantized matrices whose
+    shapes do not match (experts: the family's [I, H] / [H, I]; q/k/v/o: the trunk's full-attention projections)."""
+    keys = sorted(k for k in S.where if k.startswith("mtp."))
+    orphans(S, keys)
+    qb = sorted(k[:-len(".qweight")] for k in keys if k.endswith(".qweight"))
+    exp_re = re.compile(re.escape(MTP_PRE) + r"mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)")
+    want = {"gate_proj": (I, H), "up_proj": (I, H), "down_proj": (H, I)}
+    ref = {}  # the trunk's q/k/v/o shapes
+    for k in S.where:
+        if k.startswith(P + "layers.") and k.endswith((".weight", ".qweight")):
+            b = k.rsplit(".", 1)[0]
+            m = b.split(".", 4)[-1] if b.count(".") >= 4 else ""
+            if m in QSA_PROJS and m not in ref:
+                ref[m] = src_nk(S, b)
+    plan, nq = {"experts": None, "attn_q": []}, 0
+    for b in qb:
+        rest = b[len(MTP_PRE):] if b.startswith(MTP_PRE) else ""
+        m = exp_re.fullmatch(b)
+        if m:
+            e, nm = int(m.group(1)), m.group(2)
+            if e >= NE:
+                raise SystemExit(f"{b}: expert {e}, the family has {NE}")
+            try:
+                ql = sources.read_gptq_v1(S.q, b, 4)
+            except sources.Refused as ex:
+                raise SystemExit(str(ex))
+            if (ql.N, ql.K) != want[nm]:
+                raise SystemExit(f"{b}: [N, K] = [{ql.N}, {ql.K}], the MTP experts' {nm} is [{want[nm][0]}, {want[nm][1]}]")
+            if ql.scale_dtype != "F16":
+                raise SystemExit(f"{b}.scales: {ql.scale_dtype}, the expert kernels read fp16 scales")
+            nq += 1
+        elif rest in QSA_PROJS:
+            nk = src_nk(S, b)
+            if rest not in ref:
+                raise SystemExit(f"{b}: quantized, and the trunk has no {rest} to check its shape against")
+            if nk != ref[rest]:
+                raise SystemExit(f"{b}: [N, K] = [{nk[0]}, {nk[1]}], the trunk's {rest} is [{ref[rest][0]}, {ref[rest][1]}]")
+            check_gidx(S, b, *gptq_group(S, b))
+            plan["attn_q"].append(b)
+        elif rest.startswith("mlp.shared_expert."):
+            raise SystemExit(f"{b}: a quantized MTP shared expert is not handled by this converter (it RTN-quantizes the "
+                             "BF16 one)")
+        elif rest.startswith("mlp.experts."):
+            raise SystemExit(f"{b}: fused quantized MTP experts are not handled by this converter (per-expert .qweight, "
+                             "or fused BF16)")
+        elif b in MTP_FC:
+            raise SystemExit(f"{b}: a quantized MTP {b[len('mtp.'):]} is not handled by this converter (no known export "
+                             "ships one)")
+        else:
+            raise SystemExit(f"{b}: a quantized MTP tensor this converter does not handle")
+    if nq:
+        need = [f"{MTP_PRE}mlp.experts.{e}.{nm}" for e in range(NE) for nm in want]
+        miss = [b for b in need if b + ".qweight" not in S.where]
+        if miss:
+            raise SystemExit(f"quantized MTP experts incomplete: {len(miss)} of {len(need)} matrices missing, e.g. {miss[:3]}")
+        mixed = [k for k in keys if k.endswith(".weight") and exp_re.fullmatch(k[:-len(".weight")])]
+        if mixed or MTP_PRE + "mlp.experts.gate_up_proj" in S.where:
+            raise SystemExit(f"MTP experts both quantized and 16-bit in the source (e.g. {(mixed or [MTP_PRE + 'mlp.experts.gate_up_proj'])[0]})")
+        plan["experts"] = "gptq"
+    elif MTP_PRE + "mlp.experts.gate_up_proj" in S.where:
+        for nm, shp in (("gate_up_proj", [NE, 2 * I, H]), ("down_proj", [NE, H, I])):
+            k = MTP_PRE + "mlp.experts." + nm
+            if k not in S.where or list(S.q.shape(k)) != shp:
+                raise SystemExit(f"{k}: {list(S.q.shape(k)) if k in S.where else 'missing'}, fused MTP experts need {shp}")
+        plan["experts"] = "fused"
+    elif any(k.startswith(MTP_PRE + "mlp.experts.") for k in keys):
+        plan["experts"] = "bf16"
+    if keys:
+        for nm in ("gate_proj", "up_proj", "down_proj"):
+            if f"{MTP_PRE}mlp.shared_expert.{nm}.weight" not in S.where:
+                raise SystemExit(f"{MTP_PRE}mlp.shared_expert.{nm}.weight: missing (the MTP shared expert is RTN-quantized "
+                                 "from BF16)")
+    return plan
+
+
+def plan_dense(S, keep16, int8, dense_gptq):
+    """what happens to each dense trunk class (config.json's description; conv_layer decides the same way per layer):
+    class -> sorted list of treatments (more than one when the layers differ)"""
+    keep = {c if "." in c else "linear_attn." + c for c in keep16} | {"linear_attn." + c for c in int8}
+    bases = {}
+    for k in S.where:
+        if k.startswith(P + "layers.") and k.endswith((".weight", ".qweight")):
+            b = k.rsplit(".", 1)[0]
+            m = b.split(".", 4)[-1] if b.count(".") >= 4 else ""
+            if m in set(RTN_BF16) | set(GPTQ_DENSE):
+                bases.setdefault(m, set()).add(b)
+    out = {}
+    for m, bs in sorted(bases.items()):
+        kinds = set()
+        for b in sorted(bs):
+            q = b + ".qweight" in S.where
+            src = "the source INT4, dequantized" if q else "16-bit"
+            if m in keep and m.split(".")[-1] in int8:
+                kinds.add(f"INT8 g128 (the engine's quantize_w8) from {src}")
+            elif m in keep:
+                kinds.add("BF16 " + ("dequantized from the source INT4" if q else "passed through") + " (INT8 at load)")
+            elif m in RTN_BF16 and dense_gptq:
+                kinds.add("calibrated GPTQ INT4 (--dense-gptq) where its files carry it, else RTN INT4 from " + src)
+            elif m in RTN_BF16 and q:
+                try:
+                    sources.read_gptq_v1(S.q, b, None)
+                    kinds.add("INT4: the source grid repacked (bf16 scales)")
+                except sources.Refused:
+                    kinds.add("INT4: RTN of the dequantized source INT4 (not sym g128)")
+            elif m in RTN_BF16:
+                kinds.add("INT4: RTN from 16-bit")
+            else:
+                kinds.add("BF16 " + ("dequantized from the source INT4" if q else "passed through") + " (INT8 at load)")
+        out[m] = sorted(kinds)
+    return out
+
+
+def check_lists(keep16, int8, fam):
+    """--keep-bf16 / --int8: refused by name when the engine cannot load the result (PLE k / v BF16: Qwen4-35B only)"""
+    ple_ok = set(PLE_PROJS) if fam.name == "qwen4-35b" else set()  # the Qwen4 engine loads BF16 PLE k / v as INT8
+    for lst, nm, extra in ((keep16, "--keep-bf16", ple_ok), (int8, "--int8", set())):
+        if not (set(lst) <= {"out_proj", "in_proj_qkv", "in_proj_z"} | extra and (("in_proj_qkv" in lst) == ("in_proj_z" in lst))
+                and (("ple.key_proj" in lst) == ("ple.value_proj" in lst))):
+            raise SystemExit(f"{nm} {','.join(lst)}: allowed on {fam.name}: out_proj, in_proj_qkv + in_proj_z (together)" +
+                             (", ple.key_proj + ple.value_proj (together)" if extra else ""))
+    if set(keep16) & set(int8):
+        raise SystemExit("a tensor in both --keep-bf16 and --int8")
+
+
 def assert_no_gptq(out, fn):
     left = [k for k in out if k.endswith((".qweight", ".qzeros", ".g_idx"))]
     if left:
@@ -335,7 +490,8 @@ def conv_layer(args):
             mine = dequant_ours(qd[e, r0:r0 + n], sd[e, r0:r0 + n])
             ver.append(bool(torch.equal(ref, mine)))
     stats["experts_verified"] = len(ver) if not expg else 0
-    stats["experts_bitexact"] = all(ver) if not expg else None  # the AutoRound repack is not used with linked experts
+    # (the AutoRound repack is not used with linked experts; --verify 0: nothing compared, not "true over 0 matrices")
+    stats["experts_bitexact"] = None if expg else all(ver) if ver else "not checked"
     # shared expert: RTN (or calibrated GPTQ), fp16 scales (runs in the expert kernel); gate_up stacked like the experts
     sh = {}
     for nm in ("gate_proj", "up_proj", "down_proj"):
@@ -390,9 +546,10 @@ def conv_layer(args):
                 print(f"warning: {pre}{base}: source INT4 is not sym g128, RTN-requantising the dequantised weights "
                       "(a second rounding); --int8 in_proj_qkv,in_proj_z,out_proj avoids it", flush=True)
             w = dequant_gptq(S, pre + base).to(torch.bfloat16)
-        elif base is None and (rest.endswith(".qzeros") or rest.endswith(".scales") or rest.endswith(".g_idx")) \
-                and rest.rsplit(".", 1)[0] in GPTQ_DENSE:
-            continue  # consumed with the .qweight above
+        elif base is None and rest.endswith(QAUX):
+            if rest.rsplit(".", 1)[0] in GPTQ_DENSE and pre + rest.rsplit(".", 1)[0] + ".qweight" in S.where:
+                continue  # consumed with the .qweight above
+            raise SystemExit(f"{k}: a GPTQ tensor without a .qweight this converter handles")
         if base is None:  # A_log, dt_bias, norms, ...
             out[k] = S.get(k).contiguous()
             continue
@@ -432,16 +589,18 @@ def conv_mtp_bf16(args):
     for k in S.keys("mtp."):
         if k.startswith(pre + "mlp.experts.") and k.endswith((".qweight", ".qzeros", ".scales", ".g_idx")):
             continue  # quantized MTP experts go to mtp-int4.safetensors (conv_mtp); the engine reads them only there
-        if k.endswith(".qweight"):  # other quantized MTP tensors: the engine reads q/k/v/o and fc_* here as BF16
+        if k.endswith(".qweight"):  # quantized q/k/v/o (plan_mtp checked them): the engine reads these BF16 copies
             base = k[:-len(".qweight")]
-            if base[len(pre):] in QSA_PROJS or base in ("mtp.fc_embedding", "mtp.fc_hidden"):
+            if base[len(pre):] in QSA_PROJS:
                 check_gidx(S, base, *gptq_group(S, base))
                 out[base + ".weight"] = dequant_gptq(S, base).to(torch.bfloat16)
                 stats[base] = "dequantized to bf16 (INT8 at load)"
                 continue
             raise SystemExit(f"mtp.safetensors: quantized {base} is not handled by this converter")
-        if k.endswith((".qzeros", ".scales", ".g_idx")):
-            continue  # consumed with the .qweight above
+        if k.endswith(QAUX):
+            if k.rsplit(".", 1)[0] + ".qweight" in S.where:
+                continue  # consumed with the .qweight above
+            raise SystemExit(f"{k}: a GPTQ tensor without its .qweight, not handled by this converter")
         if k == pre + "mlp.experts.gate_up_proj":     # fuse -> per-expert (QEngine reads per-expert)
             gu = S.get(k)
             assert tuple(gu.shape) == (NE, 2 * I, H), (k, tuple(gu.shape), "expected [NE, 2I, H]")
@@ -494,7 +653,7 @@ def conv_mtp(args):
                 ref = dequant_gptq(S, b + nm)
                 ver.append(bool(torch.equal(ref, dequant_ours(qd[e, r0:r0 + ref.shape[0]], sd[e, r0:r0 + ref.shape[0]]))))
         stats["mtp.experts_source"] = "auto_gptq v1 lossless repack"
-        stats["mtp.experts_verified"], stats["mtp.experts_bitexact"] = len(ver), all(ver)
+        stats["mtp.experts_verified"], stats["mtp.experts_bitexact"] = len(ver), all(ver) if ver else "not checked"
     elif fused:   # fused MTP experts (W4A16 exports): [NE,2I,H] / [NE,H,I] bf16, RTN per expert on slices
         gu, dn = S.get(pre + "mlp.experts.gate_up_proj"), S.get(pre + "mlp.experts.down_proj")
         assert tuple(gu.shape) == (NE, 2 * I, H) and tuple(dn.shape) == (NE, H, I), \
@@ -532,19 +691,16 @@ def conv_mtp(args):
     for k in S.keys("mtp."):
         if ".mlp.experts." in k or ".mlp.shared_expert." in k:
             continue
-        if k.endswith(".qweight"):  # quantized q/k/v/o / fc_*: the source grid as is (sym g128), never RTN on top
-            base = k[:-len(".qweight")]
-            if base[len(pre):] in rtn or base in ("mtp.fc_embedding", "mtp.fc_hidden"):
-                check_gidx(S, base, *gptq_group(S, base))
-                rp = repack_gptq_sym(S, base)
-                if rp is None:
-                    raise SystemExit(f"{base}: source INT4 is not sym g128, not handled by this converter")
-                out[base + ".weight_packed"], out[base + ".weight_scale"] = rp
-                stats[base] = "int4 repack of the source grid (bf16 scales)"
+        if k.endswith(".qweight"):  # quantized q/k/v/o: no INT4 copy here (the engine runs the BF16 ones conv_mtp_bf16
+            base = k[:-len(".qweight")]  # dequantizes into mtp.safetensors); plan_mtp refused every other one
+            if base[len(pre):] in rtn:
+                stats[base] = "dequantized to bf16 in mtp.safetensors (no INT4 copy)"
                 continue
             raise SystemExit(f"mtp-int4.safetensors: quantized {base} is not handled by this converter")
-        if k.endswith((".qzeros", ".scales", ".g_idx")):
-            continue  # consumed with the .qweight above
+        if k.endswith(QAUX):
+            if k.rsplit(".", 1)[0] + ".qweight" in S.where:
+                continue  # consumed with the .qweight above
+            raise SystemExit(f"{k}: a GPTQ tensor without its .qweight, not handled by this converter")
         nm = k[len(pre):-len(".weight")] if k.startswith(pre) and k.endswith(".weight") else None
         top = k[len("mtp."):-len(".weight")] if k.endswith(".weight") else None
         if nm in rtn or top in ("fc_embedding", "fc_hidden"):
@@ -574,10 +730,11 @@ def conv_base(args):
     return "base.safetensors", list(out.keys()), time.time() - t0
 
 
-def qengine_config(cfg, a, keep16, int8):
+def qengine_config(cfg, a, keep16, int8, dplan, mplan):
     """the source config.json with AutoRound's quantization_config replaced by a description of these files.
     quant_method "qengine": descriptive only (no loader should claim it; QEngine itself reads the formats from the
-    tensors), every quantised tensor class with its storage, scale dtype and layout"""
+    tensors). qengine_quant names, per tensor class, what this run did to it: the source grid repacked, dequantized,
+    RTN from 16-bit, or passed through (dplan / mplan: the source checks main() ran before writing)"""
     cfg.pop("quantization_config", None)
     old_id = None
     try:
@@ -591,43 +748,65 @@ def qengine_config(cfg, a, keep16, int8):
         print(f"keeping qengine_checkpoint {old_id} of the existing config.json (--checkpoint-id sets another)")
     cfg["qengine_quant_calibrated"] = {"dense_gptq": bool(a.dense_gptq), "experts_gptq": bool(a.experts_gptq),
                                        "bf16_int8_at_load": a.keep_bf16}
-    gdn = [c for c in ("in_proj_qkv", "in_proj_z", "out_proj")]
-    dense4 = [c for c in ("linear_attn." + g for g in gdn) if c.split(".")[-1] not in keep16 + int8]
-    ple4 = [c for c in PLE_PROJS if c not in keep16]
-    cfg["qengine_quant"] = {
-        "experts": ("linked per-layer files from " + os.path.basename(os.path.normpath(a.experts_gptq))) if a.experts_gptq
-                   else "Intel AutoRound INT4, lossless repack" if FAM.name == "qwen38-flash-next"
-                   else "AutoRound / GPTQ v1 INT4, lossless repack",
-        ("dense_gptq_int4" if a.dense_gptq else "dense_rtn_int4"): dense4 + ple4 + ["mlp.shared_expert"],
-        "int8_g128": ["linear_attn." + c for c in int8],
-        "bf16_in_files_int8_at_load": [c if "." in c else "linear_attn." + c for c in keep16] +
-                                      ["self_attn.q/k/v/o_proj", "lm_head", "mlp.gate (router)", "hyper_connection mix matrices",
-                                       "mtp self_attn / fc (BF16 copies in mtp.safetensors)"],
-        "bf16": "embed_tokens, norms, gates, linear_attn in_proj_a/b / conv1d / A_log / dt_bias, indexer, vision",
-        "ngram_table": f"ngram_int8.safetensors: per row {FAM.PLE_DIM} x int8 then an fp16 scale (x = q * scale)",
-    }
-    if "mtp.layers.0.mlp.experts.0.gate_proj.qweight" in Src(a.src).where:
-        cfg["qengine_quant"]["mtp_experts"] = "AutoRound / GPTQ v1 INT4, lossless repack (mtp-int4.safetensors)"
+    int4 = lambda kinds: any(x.startswith(("INT4", "calibrated")) for x in kinds)
+    dense4 = [c for c, kinds in dplan.items() if int4(kinds) and not c.startswith("self_attn.")]
+    t = {"experts": ("linked per-layer files from " + os.path.basename(os.path.normpath(a.experts_gptq))) if a.experts_gptq
+                    else "INT4: the source grid repacked losslessly (fp16 scales)",
+         "mlp.shared_expert": "calibrated GPTQ INT4 (--dense-gptq) where its files carry it, else RTN INT4 from 16-bit"
+                              if a.dense_gptq else "INT4: RTN from 16-bit (fp16 scales)"}
+    for c, kinds in dplan.items():
+        t[c] = kinds[0] if len(kinds) == 1 else kinds
+    mtp_rtn = []  # BF16-source MTP attention / fc_* that get an (unread) RTN INT4 copy in mtp-int4.safetensors
+    if mplan is not None:
+        ex = mplan["experts"]
+        if ex:
+            t["mtp.experts"] = ({"gptq": "INT4: the source grid repacked losslessly", "fused": "INT4: RTN from 16-bit (the "
+                                 "fused source split per expert)", "bf16": "INT4: RTN from 16-bit"}[ex] +
+                                " (mtp-int4.safetensors, fp16 scales)") if a.mtp_int4 else "BF16 passed through (mtp.safetensors)"
+        t["mtp.shared_expert"] = "BF16 passed through (mtp.safetensors)" + \
+            ("; INT4: RTN from 16-bit in mtp-int4.safetensors (fp16 scales)" if a.mtp_int4 else "")
+        aq = {b[len(MTP_PRE):] for b in mplan["attn_q"]}
+        for m in QSA_PROJS + ("fc_embedding", "fc_hidden"):
+            nm = ("mtp." + m) if m.startswith("fc_") else ("mtp." + m)
+            if m in aq:
+                t[nm] = "BF16 dequantized from the source INT4 (mtp.safetensors; INT8 at load), no INT4 copy"
+            else:
+                t[nm] = "BF16 passed through (mtp.safetensors; INT8 at load)" + \
+                    ("; an RTN INT4 copy in mtp-int4.safetensors that the engine does not read" if a.mtp_int4 else "")
+                if a.mtp_int4:
+                    mtp_rtn.append(m)
+    t["passed through, INT8 at load"] = "lm_head, mlp.gate (router), hyper_connection mix matrices"
+    t["passed through"] = "embed_tokens, norms, gates, linear_attn in_proj_a/b / conv1d / A_log / dt_bias, indexer, vision"
+    t["ngram_table"] = f"ngram_int8.safetensors: per row {FAM.PLE_DIM} x int8 then an fp16 scale (x = q * scale)"
+    cfg["qengine_quant"] = t
     g = lambda bits, sdt: {"num_bits": bits, "type": "int", "symmetric": True, "strategy": "group", "group_size": 128,
                            "dynamic": False, "scale_dtype": sdt}
+    mtp4 = a.mtp_int4 and mplan is not None and mplan["experts"] is not None
     groups = {
-        "int4_experts": {"targets": ["re:model\\.language_model\\.layers\\.\\d+\\.mlp\\.experts\\.(gate_up|down)_proj$"],
+        "int4_experts": {"targets": ["re:model\\.language_model\\.layers\\.\\d+\\.mlp\\.experts\\.(gate_up|down)_proj$"] +
+                                    (["re:mtp\\.layers\\.0\\.mlp\\.experts\\.(gate_up|down)_proj$"] if mtp4 else []),
                          "weights": g(4, "float16"),
                          "layout": f"{FAM.NE} experts stacked per layer: int32 [{FAM.NE}, N, K/8] (u = q + 8, LSB first) + "
                                    f"fp16 scales [{FAM.NE}, N, K/128]; gate_up = gate rows then up rows"},
-        "int4_shared_expert": {"targets": ["re:.*\\.mlp\\.shared_expert\\.(gate_up|down)_proj$"], "weights": g(4, "float16"),
-                               "layout": "int32 [N, K/8] + fp16 scales [N, K/128]; gate_up = gate rows then up rows "
-                                         "(trunk and MTP block)"},
-        "int4_dense": {"targets": ["re:model\\.language_model\\.layers\\.\\d+\\.(" + "|".join(c.replace(".", "\\.") for c in dense4 + ple4) + ")$"],
+        "int4_shared_expert": {"targets": ["re:model\\.language_model\\.layers\\.\\d+\\.mlp\\.shared_expert\\.(gate_up|down)_proj$"] +
+                                          (["re:mtp\\.layers\\.0\\.mlp\\.shared_expert\\.(gate_up|down)_proj$"] if a.mtp_int4 and mplan is not None else []),
+                               "weights": g(4, "float16"),
+                               "layout": "int32 [N, K/8] + fp16 scales [N, K/128]; gate_up = gate rows then up rows"},
+        "int4_dense": {"targets": ["re:model\\.language_model\\.layers\\.\\d+\\.(" + "|".join(c.replace(".", "\\.") for c in dense4) + ")$"],
                        "weights": g(4, "bfloat16"), "layout": "int32 [N, K/8] (u = q + 8, LSB first) + bf16 scales [N, K/128]"},
-        "int4_mtp": {"targets": ["re:mtp\\.(layers\\.0\\.self_attn\\.(q|k|v|o)_proj|fc_embedding|fc_hidden)$"], "weights": g(4, "bfloat16"),
-                     "layout": "mtp-int4.safetensors, int32 [N, K/8] + bf16 scales [N, K/128] (QEngine runs the BF16 copies "
-                               "of these from mtp.safetensors as INT8)"},
         "int8_ngram": {"targets": ["re:.*\\.ple_embedding\\.ngram_q8\\.shard_\\d+$"],
                        "weights": {"num_bits": 8, "type": "int", "symmetric": True, "strategy": "channel", "dynamic": False,
                                    "scale_dtype": "float16"},
                        "layout": f"uint8 rows of {FAM.PLE_DIM + 2} bytes: {FAM.PLE_DIM} x int8 then the row's fp16 scale"},
     }
+    if not dense4:
+        del groups["int4_dense"]
+    if mtp_rtn:  # RTN copies of BF16-source MTP attention / fc_* (QEngine runs the BF16 ones from mtp.safetensors as INT8)
+        groups["int4_mtp"] = {"targets": ["re:mtp\\.(" + "|".join(("layers\\.0\\." + m.replace(".", "\\.")) if not m.startswith("fc_") else m
+                                                                   for m in mtp_rtn) + ")$"],
+                              "weights": g(4, "bfloat16"),
+                              "layout": "mtp-int4.safetensors, int32 [N, K/8] + bf16 scales [N, K/128]; not read by QEngine "
+                                        "(it runs the BF16 copies from mtp.safetensors as INT8)"}
     if int8:
         groups["int8_gdn"] = {"targets": ["re:.*\\.linear_attn\\.(" + "|".join(int8) + ")$"], "weights": g(8, "bfloat16"),
                               "layout": "int8 [N, K] (levels -127..127) + bf16 scales [N, K/128]"}
@@ -651,8 +830,10 @@ def main():
     ap.add_argument("--layers", default="")
     ap.add_argument("--verify", type=int, default=4, help="sample experts per layer checked bit-exact")
     ap.add_argument("--skip-mtp", action="store_true")
-    ap.add_argument("--mtp-int4", action="store_true", help="also write mtp-int4.safetensors: RTN INT4 MTP experts/shared (fp16 "
-                    "scales, stacked like the trunk) + attention/fc (default: only the BF16 passthrough mtp.safetensors)")
+    ap.add_argument("--mtp-int4", action="store_true", help="also write mtp-int4.safetensors: the MTP experts in INT4 (a "
+                    "quantized source's lossless repack, else RTN from BF16; fp16 scales, stacked like the trunk), the MTP shared "
+                    "expert RTN INT4, and RTN INT4 copies of BF16 MTP attention / fc_* (the engine runs those from mtp.safetensors). "
+                    "Implied when the source's MTP experts are quantized: the Qwen4 server reads them only from this file")
     ap.add_argument("--skip-base", action="store_true")
     ap.add_argument("--dense-gptq", default="", help="dir of dense_L<l>.safetensors (tools/qfn_quant/qfn_gptq.py dense): "
                     "calibrated GPTQ INT4 GDN in/out, shared expert, PLE k/v instead of RTN")
@@ -677,14 +858,7 @@ def main():
     a = ap.parse_args()
     keep16 = tuple(c for c in a.keep_bf16.split(",") if c)
     int8 = tuple(c for c in a.int8.split(",") if c)
-    ple_ok = set(PLE_PROJS) if FAM.name == "qwen4-35b" else set()  # the Qwen4 engine loads BF16 PLE k / v as INT8
-    for lst, nm, extra in ((keep16, "--keep-bf16", ple_ok), (int8, "--int8", set())):
-        assert set(lst) <= {"out_proj", "in_proj_qkv", "in_proj_z"} | extra and (("in_proj_qkv" in lst) == ("in_proj_z" in lst)) \
-            and (("ple.key_proj" in lst) == ("ple.value_proj" in lst)), \
-            f"{nm} {','.join(lst)}: allowed: out_proj, in_proj_qkv + in_proj_z (together)" + \
-            (", ple.key_proj + ple.value_proj (together)" if extra else "")
-    assert not set(keep16) & set(int8), "a tensor in both --keep-bf16 and --int8"
-    os.makedirs(a.dst, exist_ok=True)
+    check_lists(keep16, int8, FAM)
     S = Src(a.src)
     ngram_files = sorted({f for k, f in S.where.items() if "ngram_embedding" in k})
     ng_ext = os.environ.get("QE_NGRAM_EXTERNAL") == "1"
@@ -700,9 +874,21 @@ def main():
     mtp_q = sorted(k[:-len(".qweight")] for k in S.where if k.startswith("mtp.") and k.endswith(".qweight"))
     if dense_q or mtp_q:
         gptq_v1_format(sources.load_qconfig(a.src), dense_q + mtp_q)
-    if mtp_q and any(".mlp.experts." in k for k in mtp_q) and not (a.skip_mtp or a.mtp_int4 or a.config_only):
-        raise SystemExit("the source's MTP experts are quantized (.qweight): pass --mtp-int4 (the engine reads them from "
-                         "mtp-int4.safetensors) or --skip-mtp")
+    # every source check before the first write (nothing below this block refuses a source)
+    orphans(S, [k for k in S.where if k.startswith(P + "layers.")])
+    exp_re = re.compile(r"mlp\.experts\.\d+\.(gate_proj|up_proj|down_proj)")
+    for k in sorted(S.where):
+        if k.startswith(P + "layers.") and k.endswith(".qweight"):
+            m = k[:-len(".qweight")].split(".", 4)[-1]
+            if m not in GPTQ_DENSE and not exp_re.fullmatch(m):
+                raise SystemExit(f"{k[:-len('.qweight')]}: quantized in the source, not handled by this converter")
+    mplan = None if a.skip_mtp else plan_mtp(S)
+    if mplan and mplan["experts"] == "gptq" and not a.mtp_int4:
+        a.mtp_int4 = True
+        print("the source's MTP experts are quantized: writing mtp-int4.safetensors with their lossless repack (the Qwen4 "
+              "server reads MTP experts only from it; --mtp-int4 implied)", flush=True)
+    dplan = plan_dense(S, keep16, int8, a.dense_gptq)
+    os.makedirs(a.dst, exist_ok=True)
     layers = [int(x) for x in a.layers.split(",")] if a.layers else list(range(FAM.LAYERS))
     rep_path = os.path.join(a.dst, "convert_report.json")
     report = json.load(open(rep_path)) if os.path.exists(rep_path) else {"layers": {}}
@@ -751,7 +937,7 @@ def main():
     tr = a.token_rank or (os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "flash-next", "token_rank.bin") if FAM.name == "qwen4-35b" else "")
     if tr and os.path.exists(tr) and not os.path.exists(os.path.join(a.dst, "token_rank.bin")):
         shutil.copy(tr, os.path.join(a.dst, "token_rank.bin"))
-    cfg = qengine_config(json.load(open(os.path.join(a.src, "config.json"))), a, keep16, int8)
+    cfg = qengine_config(json.load(open(os.path.join(a.src, "config.json"))), a, keep16, int8, dplan, mplan)
     if a.config_only:
         json.dump(cfg, open(os.path.join(a.dst, "config.json"), "w"), indent=1)
         print("config.json rewritten")
