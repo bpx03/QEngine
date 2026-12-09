@@ -19,7 +19,6 @@ import argparse, json, os, struct, sys, time
 import multiprocessing as mp
 import numpy as np
 
-ROWS, DIM, RB = 2500012, 160, 162
 PRE = "model.language_model.layers.1.ple.ple_embedding."
 NSHARD = 128
 CHUNK = 250000
