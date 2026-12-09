@@ -220,12 +220,17 @@ MTP_FC = ("mtp.fc_embedding", "mtp.fc_hidden")
 
 
 def src_nk(S, base):
-    """(N, K) of a source matrix from its header: base.weight [N, K] or auto_gptq base.qweight [K/8, N]"""
-    if base + ".weight" in S.where:
-        n, k = S.q.shape(base + ".weight")[-2:]
-        return int(n), int(k)
-    kp, n = S.q.shape(base + ".qweight")
-    return int(n), int(kp) * 8
+    """(N, K) of a source matrix: auto_gptq base.qweight (its reader's shape checks) or base.weight [N, K]"""
+    if base + ".qweight" in S.where:
+        try:
+            g = sources.read_gptq_v1(S.q, base, None, dequant_only=True)
+        except sources.Refused as ex:
+            raise SystemExit(str(ex))
+        return g.N, g.K
+    shp = list(S.q.shape(base + ".weight"))
+    if len(shp) != 2:
+        raise SystemExit(f"{base}.weight: shape {shp}, a matrix [N, K] expected")
+    return int(shp[0]), int(shp[1])
 
 
 def orphans(S, keys):
@@ -237,14 +242,18 @@ def orphans(S, keys):
 
 def plan_mtp(S):
     """every mtp.* tensor of the source, checked before anything is written -> {"experts": "gptq" / "fused" / "bf16" /
-    None, "attn_q": the quantized q/k/v/o bases (dequantized to BF16 into mtp.safetensors)}. Refused by name: a
+    None, "attn_q": the quantized q/k/v/o bases (dequantized to BF16 into mtp.safetensors)}, or None when the source has
+    no mtp.* tensor. Refused by name: a
     quantized shared expert, fused quantized experts, quantized fc_* (no known export ships them), any other quantized
     MTP tensor, GPTQ tensors without their .qweight, incomplete or mixed quantized experts, and quantized matrices whose
     shapes do not match (experts: the family's [I, H] / [H, I]; q/k/v/o: the trunk's full-attention projections)."""
     keys = sorted(k for k in S.where if k.startswith("mtp."))
+    if not keys:
+        return None  # no MTP block in the source
     orphans(S, keys)
     qb = sorted(k[:-len(".qweight")] for k in keys if k.endswith(".qweight"))
     exp_re = re.compile(re.escape(MTP_PRE) + r"mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)")
+    fused = [MTP_PRE + "mlp.experts." + nm for nm in ("gate_up_proj", "down_proj") if MTP_PRE + "mlp.experts." + nm in S.where]
     want = {"gate_proj": (I, H), "up_proj": (I, H), "down_proj": (H, I)}
     ref = {}  # the trunk's q/k/v/o shapes
     for k in S.where:
@@ -259,8 +268,8 @@ def plan_mtp(S):
         m = exp_re.fullmatch(b)
         if m:
             e, nm = int(m.group(1)), m.group(2)
-            if e >= NE:
-                raise SystemExit(f"{b}: expert {e}, the family has {NE}")
+            if e >= NE or m.group(1) != str(e):
+                raise SystemExit(f"{b}: expert {m.group(1)}, the family has experts 0..{NE - 1}")
             try:
                 ql = sources.read_gptq_v1(S.q, b, 4)
             except sources.Refused as ex:
@@ -271,9 +280,9 @@ def plan_mtp(S):
                 raise SystemExit(f"{b}.scales: {ql.scale_dtype}, the expert kernels read fp16 scales")
             nq += 1
         elif rest in QSA_PROJS:
-            nk = src_nk(S, b)
             if rest not in ref:
                 raise SystemExit(f"{b}: quantized, and the trunk has no {rest} to check its shape against")
+            nk = src_nk(S, b)
             if nk != ref[rest]:
                 raise SystemExit(f"{b}: [N, K] = [{nk[0]}, {nk[1]}], the trunk's {rest} is [{ref[rest][0]}, {ref[rest][1]}]")
             check_gidx(S, b, *gptq_group(S, b))
@@ -294,11 +303,11 @@ def plan_mtp(S):
         miss = [b for b in need if b + ".qweight" not in S.where]
         if miss:
             raise SystemExit(f"quantized MTP experts incomplete: {len(miss)} of {len(need)} matrices missing, e.g. {miss[:3]}")
-        mixed = [k for k in keys if k.endswith(".weight") and exp_re.fullmatch(k[:-len(".weight")])]
-        if mixed or MTP_PRE + "mlp.experts.gate_up_proj" in S.where:
-            raise SystemExit(f"MTP experts both quantized and 16-bit in the source (e.g. {(mixed or [MTP_PRE + 'mlp.experts.gate_up_proj'])[0]})")
+        mixed = [k for k in keys if k.endswith(".weight") and exp_re.fullmatch(k[:-len(".weight")])] + fused
+        if mixed:
+            raise SystemExit(f"MTP experts both quantized and 16-bit in the source (e.g. {mixed[0]})")
         plan["experts"] = "gptq"
-    elif MTP_PRE + "mlp.experts.gate_up_proj" in S.where:
+    elif fused:
         for nm, shp in (("gate_up_proj", [NE, 2 * I, H]), ("down_proj", [NE, H, I])):
             k = MTP_PRE + "mlp.experts." + nm
             if k not in S.where or list(S.q.shape(k)) != shp:
@@ -306,11 +315,10 @@ def plan_mtp(S):
         plan["experts"] = "fused"
     elif any(k.startswith(MTP_PRE + "mlp.experts.") for k in keys):
         plan["experts"] = "bf16"
-    if keys:
-        for nm in ("gate_proj", "up_proj", "down_proj"):
-            if f"{MTP_PRE}mlp.shared_expert.{nm}.weight" not in S.where:
-                raise SystemExit(f"{MTP_PRE}mlp.shared_expert.{nm}.weight: missing (the MTP shared expert is RTN-quantized "
-                                 "from BF16)")
+    for nm in ("gate_proj", "up_proj", "down_proj"):
+        if f"{MTP_PRE}mlp.shared_expert.{nm}.weight" not in S.where:
+            raise SystemExit(f"{MTP_PRE}mlp.shared_expert.{nm}.weight: missing (the MTP shared expert is RTN-quantized "
+                             "from BF16)")
     return plan
 
 
@@ -335,16 +343,15 @@ def plan_dense(S, keep16, int8, dense_gptq):
                 kinds.add(f"INT8 g128 (the engine's quantize_w8) from {src}")
             elif m in keep:
                 kinds.add("BF16 " + ("dequantized from the source INT4" if q else "passed through") + " (INT8 at load)")
-            elif m in RTN_BF16 and dense_gptq:
-                kinds.add("calibrated GPTQ INT4 (--dense-gptq) where its files carry it, else RTN INT4 from " + src)
-            elif m in RTN_BF16 and q:
-                try:
-                    sources.read_gptq_v1(S.q, b, None)
-                    kinds.add("INT4: the source grid repacked (bf16 scales)")
-                except sources.Refused:
-                    kinds.add("INT4: RTN of the dequantized source INT4 (not sym g128)")
             elif m in RTN_BF16:
-                kinds.add("INT4: RTN from 16-bit")
+                how = "INT4: RTN from 16-bit"
+                if q:
+                    try:
+                        sources.read_gptq_v1(S.q, b, None)
+                        how = "INT4: the source grid repacked (bf16 scales)"
+                    except sources.Refused:
+                        how = "INT4: RTN of the dequantized source INT4 (not sym g128)"
+                kinds.add("calibrated GPTQ INT4 (--dense-gptq) where its files carry it, else " + how if dense_gptq else how)
             else:
                 kinds.add("BF16 " + ("dequantized from the source INT4" if q else "passed through") + " (INT8 at load)")
         out[m] = sorted(kinds)
@@ -364,7 +371,7 @@ def check_lists(keep16, int8, fam):
 
 
 def assert_no_gptq(out, fn):
-    left = [k for k in out if k.endswith((".qweight", ".qzeros", ".g_idx"))]
+    left = [k for k in out if k.endswith((".qweight",) + QAUX)]
     if left:
         raise SystemExit(f"{fn}: W4A16 tensors this converter does not handle: {left[:8]}{' ...' if len(left) > 8 else ''}")
 
@@ -591,7 +598,7 @@ def conv_mtp_bf16(args):
             continue  # quantized MTP experts go to mtp-int4.safetensors (conv_mtp); the engine reads them only there
         if k.endswith(".qweight"):  # quantized q/k/v/o (plan_mtp checked them): the engine reads these BF16 copies
             base = k[:-len(".qweight")]
-            if base[len(pre):] in QSA_PROJS:
+            if base.startswith(pre) and base[len(pre):] in QSA_PROJS:
                 check_gidx(S, base, *gptq_group(S, base))
                 out[base + ".weight"] = dequant_gptq(S, base).to(torch.bfloat16)
                 stats[base] = "dequantized to bf16 (INT8 at load)"
@@ -693,7 +700,7 @@ def conv_mtp(args):
             continue
         if k.endswith(".qweight"):  # quantized q/k/v/o: no INT4 copy here (the engine runs the BF16 ones conv_mtp_bf16
             base = k[:-len(".qweight")]  # dequantizes into mtp.safetensors); plan_mtp refused every other one
-            if base[len(pre):] in rtn:
+            if base.startswith(pre) and base[len(pre):] in rtn:
                 stats[base] = "dequantized to bf16 in mtp.safetensors (no INT4 copy)"
                 continue
             raise SystemExit(f"mtp-int4.safetensors: quantized {base} is not handled by this converter")
@@ -762,12 +769,14 @@ def qengine_config(cfg, a, keep16, int8, dplan, mplan):
         if ex:
             t["mtp.experts"] = ({"gptq": "INT4: the source grid repacked losslessly", "fused": "INT4: RTN from 16-bit (the "
                                  "fused source split per expert)", "bf16": "INT4: RTN from 16-bit"}[ex] +
-                                " (mtp-int4.safetensors, fp16 scales)") if a.mtp_int4 else "BF16 passed through (mtp.safetensors)"
+                                " (mtp-int4.safetensors, fp16 scales)" + ("" if ex == "gptq" else "; the BF16 experts also in "
+                                                                          "mtp.safetensors")) \
+                if a.mtp_int4 else "BF16 " + ("split per expert" if ex == "fused" else "passed through") + " (mtp.safetensors)"
         t["mtp.shared_expert"] = "BF16 passed through (mtp.safetensors)" + \
             ("; INT4: RTN from 16-bit in mtp-int4.safetensors (fp16 scales)" if a.mtp_int4 else "")
         aq = {b[len(MTP_PRE):] for b in mplan["attn_q"]}
         for m in QSA_PROJS + ("fc_embedding", "fc_hidden"):
-            nm = ("mtp." + m) if m.startswith("fc_") else ("mtp." + m)
+            nm = "mtp." + m
             if m in aq:
                 t[nm] = "BF16 dequantized from the source INT4 (mtp.safetensors; INT8 at load), no INT4 copy"
             else:
@@ -777,7 +786,8 @@ def qengine_config(cfg, a, keep16, int8, dplan, mplan):
                     mtp_rtn.append(m)
     t["passed through, INT8 at load"] = "lm_head, mlp.gate (router), hyper_connection mix matrices"
     t["passed through"] = "embed_tokens, norms, gates, linear_attn in_proj_a/b / conv1d / A_log / dt_bias, indexer, vision"
-    t["ngram_table"] = f"ngram_int8.safetensors: per row {FAM.PLE_DIM} x int8 then an fp16 scale (x = q * scale)"
+    t["ngram_table"] = (f"ngram_int8.safetensors: per row {FAM.PLE_DIM} x int8 then an fp16 scale (x = q * scale)"
+                        if os.environ.get("QE_NGRAM_EXTERNAL") == "1" else "the source's BF16 shards, linked")
     cfg["qengine_quant"] = t
     g = lambda bits, sdt: {"num_bits": bits, "type": "int", "symmetric": True, "strategy": "group", "group_size": 128,
                            "dynamic": False, "scale_dtype": sdt}
@@ -871,18 +881,34 @@ def main():
                              "QE_NGRAM_EXTERNAL=1")
     dense_q = sorted(k[:-len(".qweight")] for k in S.where if k.startswith(P + "layers.") and k.endswith(".qweight")
                      and k.split(".", 4)[-1][:-len(".qweight")] in GPTQ_DENSE)
-    mtp_q = sorted(k[:-len(".qweight")] for k in S.where if k.startswith("mtp.") and k.endswith(".qweight"))
+    mtp_q = [] if a.skip_mtp else sorted(k[:-len(".qweight")] for k in S.where if k.startswith("mtp.") and k.endswith(".qweight"))
     if dense_q or mtp_q:
         gptq_v1_format(sources.load_qconfig(a.src), dense_q + mtp_q)
-    # every source check before the first write (nothing below this block refuses a source)
-    orphans(S, [k for k in S.where if k.startswith(P + "layers.")])
-    exp_re = re.compile(r"mlp\.experts\.\d+\.(gate_proj|up_proj|down_proj)")
+    # the source checks before the first write (the routed experts' formats are checked per layer in conv_layer, as before)
+    orphans(S, sorted(k for k in S.where if not k.startswith("mtp.")))  # plan_mtp checks the MTP block
+    both = sorted(k[:-len(".qweight")] for k in S.where if k.endswith(".qweight") and k[:-len("qweight")] + "weight" in S.where
+                  and not (a.skip_mtp and k.startswith("mtp.")))
+    if both:
+        raise SystemExit(f"{both[0]}: both .weight and .qweight in the source ({len(both)} such matrices)")
+    exp_re = re.compile(r"mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)")
     for k in sorted(S.where):
-        if k.startswith(P + "layers.") and k.endswith(".qweight"):
-            m = k[:-len(".qweight")].split(".", 4)[-1]
-            if m not in GPTQ_DENSE and not exp_re.fullmatch(m):
-                raise SystemExit(f"{k[:-len('.qweight')]}: quantized in the source, not handled by this converter")
+        if k.endswith(".qweight") and not k.startswith("mtp."):
+            b = k[:-len(".qweight")]
+            if not b.startswith(P + "layers."):
+                raise SystemExit(f"{b}: quantized in the source, not handled by this converter (only decoder layers and the "
+                                 "MTP block)")
+            m = b.split(".", 4)[-1]
+            e = exp_re.fullmatch(m)
+            if e and (int(e.group(1)) >= NE or e.group(1) != str(int(e.group(1)))):
+                raise SystemExit(f"{b}: expert {e.group(1)}, the family has experts 0..{NE - 1}")
+            if m not in GPTQ_DENSE and not e:
+                raise SystemExit(f"{b}: quantized in the source, not handled by this converter")
+    for b in dense_q:  # what conv_layer reads first: group shapes, zero-point packing, act-order
+        check_gidx(S, b, *gptq_group(S, b))
     mplan = None if a.skip_mtp else plan_mtp(S)
+    if a.mtp_int4 and not a.skip_mtp and (mplan is None or mplan["experts"] is None):
+        raise SystemExit("--mtp-int4: the source has no MTP experts" + (" (no mtp.* tensors)" if mplan is None else "") +
+                         "; --skip-mtp converts it without an MTP block")
     if mplan and mplan["experts"] == "gptq" and not a.mtp_int4:
         a.mtp_int4 = True
         print("the source's MTP experts are quantized: writing mtp-int4.safetensors with their lossless repack (the Qwen4 "
