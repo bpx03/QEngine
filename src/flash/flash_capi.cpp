@@ -719,6 +719,7 @@ struct FE {
     Slot& S() { return sl[cs]; }
     // the single-sequence decode of slot cs
     int k = 0;               // drafts of the running sequence (0: plain decoding)
+    bool mtp_k_logged = false;  // [qfn-mtp-k] the cap line: printed once, on the first request the cap shortens
     int lk_next = 0;         // device lookup drafts for the next step (FLASH_LOOKUP=1; 0: MTP step)
     bool prev_lk = false;    // the last step was a lookup step (only the fill's MTP draft exists)
     // lookahead (qe_set_lookahead): a step launched ahead, not yet returned
@@ -4572,6 +4573,8 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     }
     e->ctx = max_t > 0 ? max_t : NATIVE_CTX;
     e->kmax = env_int("FLASH_MTP_K", 3);
+    if (env_set("FLASH_MTP_K"))  // [qfn-mtp-k] it caps the k a request asks for; it does not set the count
+        fprintf(stderr, "[qflash] MTP drafts: FLASH_MTP_K=%d caps the k a request asks for (the model profile or --mtp-k sets that k)\n", e->kmax);
     // [small-vram] one card below 18 GiB (8 / 12 / 16 GB, flash_pp::small_vram_pick): the slot
     // count first (the most of 4 / 2 / 1 whose part without experts fits at min(context, 32K); KV in host RAM: without the
     // KV term), the context after it (the fit below plans that part with the calibrated tp_fixed_real). FLASH_MAX_SEQS
@@ -6189,7 +6192,12 @@ static int start_begin(void* p, const int* ids, int n, int k, unsigned long long
     const double ts_drain = FE::now_ms();
     e->no_ahead = false;
     const long long sk = e->steer_key();  // qe_set_steering before the start (the server sets it for every request)
-    e->k = std::max(0, std::min(k, std::min(e->kmax, MAXP - 1)));  // (a verify step holds <= MAXP rows: re-review R3)
+    // [qfn-mtp-k] the request asks for k, FLASH_MTP_K caps it, a verify step holds <= MAXP rows (re-review R3)
+    e->k = flash::mtp_k_eff(k, std::min(e->kmax, MAXP - 1));
+    if (k > 0 && e->k < k && !e->mtp_k_logged) {  // say it once when the env is quietly costing drafts
+        e->mtp_k_logged = true;
+        fprintf(stderr, "[qflash] MTP drafts: k=%d requested, %d a step (FLASH_MTP_K caps the request at %d)\n", k, e->k, e->kmax);
+    }
     if (e->k > 0) for (int r = 0; r < e->ng; r++) e->W[r]->dfl_set_mtp_k(e->k);  // [q35-dflash-build] (host-side value)
     FE::Pf pf;
     pf.t_begin = FE::now_ms();

@@ -32,6 +32,7 @@
 #include "../kernels/head4r.cuh"
 #include "../safetensors.h"
 #include "graph_oom.h"
+#include "mtp_k.h"  // [qfn-mtp-k] the draft-count cap, in a CUDA-free header a unit test can read
 #include <sys/stat.h>
 
 // [q35-mtpft] tuned MTP weights over the checkpoint's (same tensor names, BF16; tools/q35_mtp_train.py): opened last
