@@ -780,10 +780,10 @@ void Worker::dfl_load(const SafeTensors& st) {
         std::vector<bf16> h((size_t)n * k, __float2bfloat16(0.f));
         for (auto& b : bl)
             for (int i = 0; i < b.rows; i++) memcpy(&h[(size_t)(b.dr + i) * k + b.dc], b.src + (size_t)i * b.ld, b.cols * 2);
-        bf16* dsrc = (bf16*)g_s1.get(h.size() * 2);
+        bf16* dsrc = (bf16*)g_s1.get(dev_, h.size() * 2);
         CUDA_CHECK(cudaMemcpyAsync(dsrc, h.data(), h.size() * 2, cudaMemcpyHostToDevice, st_));
-        int32_t* tq = (int32_t*)g_s2.get(w4_qbytes(n, k));
-        bf16* ts = (bf16*)g_s3.get(w4_sbytes(n, k));
+        int32_t* tq = (int32_t*)g_s2.get(dev_, w4_qbytes(n, k));
+        bf16* ts = (bf16*)g_s3.get(dev_, w4_sbytes(n, k));
         quantize_w4_rtn(dsrc, n, k, tq, ts, st_);
         r.w4.n = n;
         r.w4.k = k;
@@ -799,9 +799,9 @@ void Worker::dfl_load(const SafeTensors& st) {
         {  // [q35-dfl-rev M2] the load scratch at its largest size first, without the fatal CUDA_CHECK of Scratch::get
             const size_t s1 = std::max((size_t)2 * DINTER * DH, (size_t)DH * NT * DH) * 2;
             const size_t s2 = w4_qbytes(2 * DINTER, DH), s3 = std::max(w4_sbytes(2 * DINTER, DH), w4_sbytes(DH, DINTER));
-            if (!g_s1.reserve(s1)) throw DflNoMem{s1};
-            if (!g_s2.reserve(s2)) throw DflNoMem{s2};  // [q35-dfl-rev2 N3] the size that failed
-            if (!g_s3.reserve(s3)) throw DflNoMem{s3};
+            if (!g_s1.reserve(dev_, s1)) throw DflNoMem{s1};
+            if (!g_s2.reserve(dev_, s2)) throw DflNoMem{s2};  // [q35-dfl-rev2 N3] the size that failed
+            if (!g_s3.reserve(dev_, s3)) throw DflNoMem{s3};
         }
         shape("fc.weight", DH, NT * DH);
         d->fc = load_w8(DH, NT * DH, {{B("fc.weight"), NT * DH, DH, NT * DH, 0, 0}}, this, A, st_);

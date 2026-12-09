@@ -725,6 +725,8 @@ public:
     double lend_line_frac() const { return lend_arr_ ? (double)lend_off_ / (double)(lend_off_ + lend_arr_ + al_arr_) : 1.0; }
     bool views() const { return !vtp_.empty(); }
     const Layer* layer_ptr(int li) const { return li == LAYERS ? &mtp_ : &L_[li]; }
+    // mode A / D3 shared expert views: grant peer access to a VMM-backed L.groups range on demand (false: fall back to host copy)
+    bool grant_group_peer(int peer_dev, const char* groups_ptr) const;
     void set_pp_rx(bool on) { pp_rx_want_ = on; }  // before alloc_state: P2P receive buffers (2 x the batch rows)
     void* pp_rx(int par) const { return pp_rx_[par & 1]; }
     int pp_rx_rows() const { return pp_rx_rows_; }
@@ -1424,14 +1426,25 @@ private:
     void batch_body(int nseg, int k, int m);
     void* dalloc(size_t bytes);
     void* dalloc_try(size_t bytes);  // as dalloc, but nullptr when the card is out of memory (an optional buffer)
+    // opt-in local-only allocations (never read by another GPU via default copy or peer kernel, or L.groups which grants
+    // peer access lazily via grant_group_peer): may fall back to owner-only VMM when cudaMalloc hits peer-aperture OOM
+    void* dalloc_local(size_t bytes);
+    void* dalloc_try_local(size_t bytes);
+    void* dalloc_impl(size_t bytes, bool allow_local_vmm);
+    void* dalloc_try_impl(size_t bytes, bool allow_local_vmm);
+    void dfree_buf(void* p);  // free one buffer returned by dalloc* (cudaFree or VMM fallback range)
     // VRAM taken by other processes while serving (vram_*, flash.cu; club-3090 #1918): the resident expert groups
     // (L.groups) live in VMM chunks that move to host-pinned VMM memory at the same address when the card's free memory
     // falls below FLASH_VRAM_LOW_MB (kernels, gmap tables and captured graphs keep their addresses and read those
     // groups zero-copy, as cold groups) and come back when it stays above the target. FLASH_VRAM_ADAPT=0: off
-    struct VChunk { char* va; size_t bytes; unsigned long long hdev, hhost; double hot; bool host; };
+    struct VChunk { char* va; size_t bytes; unsigned long long hdev, hhost; double hot; bool host; uintptr_t base; };
+    // serializes vmm_ranges_, vch_ mutations/remaps, and vmm_group_peers_ between load, grant_group_peer, and vram_move
+    mutable std::mutex vmm_peer_mu_;
+    mutable std::map<uintptr_t, uint64_t> vmm_group_peers_;  // VMM L.groups base -> peer device bitmask granted via grant_group_peer
     std::vector<VChunk> vch_;            // every layer's chunks; coldest first once the load is done
     bool vadapt_ = false;                // chunks exist and the moves are allowed (one worker per card)
     bool vready_ = false;                // serving: the check runs, a failed serving-time dalloc reclaims and retries
+    bool vmm_fb_logged_ = false;         // logged once when the local VMM fallback actually triggers on this worker
     unsigned long long vtmp_ = 0;        // a VA range for staging the moves (vtmp_bytes_)
     size_t vtmp_bytes_ = 0, vhost_bytes_ = 0;
     double vlast_ = 0, vhigh_since_ = 0, vlog_ = 0;
