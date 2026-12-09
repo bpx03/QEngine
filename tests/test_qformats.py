@@ -458,7 +458,15 @@ def converter_case(fn):
     if cfn is None:
         print(f"skip {fn.__name__} (no torch)")
         return fn
-    return case(fn)
+
+    def run():  # the converter refuses with SystemExit: a failed case, not the end of the run
+        try:
+            fn()
+        except SystemExit as ex:
+            raise AssertionError(f"SystemExit: {ex}") from None
+    run.__name__ = fn.__name__
+    case(run)
+    return fn
 
 
 class TinyQwen4(families.Qwen4_35B):
@@ -520,10 +528,19 @@ def mtp_src(d, qkvo=(), edit=None):
     return ref
 
 
+class NoPool:
+    """stands in for main()'s worker pool: every run_main call expects a refusal or --config-only, so reaching the pool
+    fails the case at once (a forked worker of this torch process could hang instead)"""
+    def __init__(self, *a, **k):
+        raise AssertionError("main() reached the worker pool: a refusal or --config-only was expected")
+
+
 def run_main(src, dst, *extra):
-    """convert_flash_next.main() on src -> dst: (SystemExit message or None, stdout)"""
-    argv, out = sys.argv, io.StringIO()
+    """convert_flash_next.main() on src -> dst: (SystemExit message or None, stdout). QE_NGRAM_EXTERNAL from the shell is
+    set aside (the fixtures have no n-gram table)"""
+    argv, out, ng, pool = sys.argv, io.StringIO(), os.environ.pop("QE_NGRAM_EXTERNAL", None), cfn.ProcessPoolExecutor
     sys.argv = ["convert_flash_next.py", "--src", src, "--dst", dst, "--workers", "1", "--layers", "0", *extra]
+    cfn.ProcessPoolExecutor = NoPool
     try:
         with contextlib.redirect_stdout(out):
             cfn.main()
@@ -531,7 +548,9 @@ def run_main(src, dst, *extra):
     except SystemExit as ex:
         return str(ex), out.getvalue()
     finally:
-        sys.argv = argv
+        sys.argv, cfn.ProcessPoolExecutor = argv, pool
+        if ng is not None:
+            os.environ["QE_NGRAM_EXTERNAL"] = ng
 
 
 def gptq_ref_dequant(q, s):
@@ -624,17 +643,81 @@ def converter_refuses_before_writing():
         for x in ("qweight", "qzeros", "scales"):
             del ts[f"{P_MTP}mlp.experts.3.down_proj.{x}"]
 
+    def other_q(ts):  # a quantized MTP router
+        del ts[P_MTP + "mlp.gate.weight"]
+        ts.update({f"{P_MTP}mlp.gate.{x}": v for x, v in gptq_tensors(128, 256)[0].items()})
+
+    def mixed_fused(ts):  # quantized per-expert experts and a fused BF16 down_proj
+        ts[P_MTP + "mlp.experts.down_proj"] = bf16_rand(TinyQwen4.NE, TinyQwen4.H, TinyQwen4.I)
+
+    def fused_half(ts):  # fused BF16 experts: down_proj without gate_up_proj
+        for k in [k for k in ts if k.startswith(P_MTP + "mlp.experts.")]:
+            del ts[k]
+        ts[P_MTP + "mlp.experts.down_proj"] = bf16_rand(TinyQwen4.NE, TinyQwen4.H, TinyQwen4.I)
+
+    def both(ts):  # q_proj as .weight and as .qweight
+        ts.update({f"{P_MTP}self_attn.q_proj.{x}": v for x, v in gptq_tensors(512, 256)[0].items()})
+
+    def expert_name(ts):  # experts.01 next to experts.1
+        ts.update({f"{P_MTP}mlp.experts.01.gate_proj.{x}": v for x, v in gptq_tensors(128, 256)[0].items()})
+
+    def attn_rank(ts):  # a 3-D k_proj.qweight
+        del ts[P_MTP + "self_attn.k_proj.weight"]
+        t = gptq_tensors(128, 256)[0]
+        t["qweight"] = t["qweight"][None]
+        ts.update({f"{P_MTP}self_attn.k_proj.{x}": v for x, v in t.items()})
+
+    def expert_ne(ts):  # experts.4 with NE 4
+        ts.update({f"{P_MTP}mlp.experts.4.gate_proj.{x}": v for x, v in gptq_tensors(128, 256)[0].items()})
+
+    def f32_scales(ts):
+        ts.update({f"{P_MTP}mlp.experts.2.up_proj.{x}": v for x, v in gptq_tensors(128, 256, scale_dtype=np.float32)[0].items()})
+
+    def no_trunk_ref(ts):  # a quantized MTP q_proj, and no trunk q_proj to compare it with
+        del ts[TinyQwen4.P + "layers.0.self_attn.q_proj.weight"], ts[P_MTP + "self_attn.q_proj.weight"]
+        ts.update({f"{P_MTP}self_attn.q_proj.{x}": v for x, v in gptq_tensors(512, 256)[0].items()})
+
+    def fused_shape(ts):  # fused BF16 experts, gate_up_proj [NE, I, H] instead of [NE, 2I, H]
+        for k in [k for k in ts if k.startswith(P_MTP + "mlp.experts.")]:
+            del ts[k]
+        ts[P_MTP + "mlp.experts.gate_up_proj"] = bf16_rand(TinyQwen4.NE, TinyQwen4.I, TinyQwen4.H)
+        ts[P_MTP + "mlp.experts.down_proj"] = bf16_rand(TinyQwen4.NE, TinyQwen4.H, TinyQwen4.I)
+
+    def no_shared(ts):
+        del ts[P_MTP + "mlp.shared_expert.down_proj.weight"]
+
     with tiny_converter(), tempfile.TemporaryDirectory() as td:
-        for name, edit, needle in (("shared", shared_q, "quantized MTP shared expert"), ("fused", fused_q, "fused quantized"),
-                                   ("fc", fc_q, "fc_embedding"), ("orphan", orphan, "without its .qweight"),
-                                   ("expert shape", expert_shape, "experts.1.gate_proj: [N, K] = [128, 128]"),
-                                   ("attn shape", attn_shape, "the trunk's self_attn.q_proj is [512, 256]"),
-                                   ("incomplete", incomplete, "incomplete")):
-            src, dst = os.path.join(td, "s_" + name[:6]), os.path.join(td, "d_" + name[:6])
+        for i, (name, edit, needle) in enumerate((
+                ("expert ne", expert_ne, "experts.4.gate_proj: expert 4, the family has experts 0..3"),
+                ("f32 scales", f32_scales, "experts.2.up_proj.scales: F32, the expert kernels read fp16 scales"),
+                ("no trunk ref", no_trunk_ref, "the trunk has no self_attn.q_proj to check its shape against"),
+                ("fused shape", fused_shape, "experts.gate_up_proj: [4, 128, 256], fused MTP experts need [4, 256, 256]"),
+                ("no shared", no_shared, "shared_expert.down_proj.weight: missing"),
+                ("shared", shared_q, "quantized MTP shared expert"), ("fused", fused_q, "fused quantized"),
+                ("fc", fc_q, "fc_embedding"), ("orphan", orphan, "without its .qweight"),
+                ("expert shape", expert_shape, "experts.1.gate_proj: [N, K] = [128, 128]"),
+                ("attn shape", attn_shape, "the trunk's self_attn.q_proj is [512, 256]"),
+                ("incomplete", incomplete, "incomplete"),
+                ("other", other_q, "mlp.gate: a quantized MTP tensor this converter does not handle"),
+                ("mixed fused", mixed_fused, "both quantized and 16-bit in the source (e.g. mtp.layers.0.mlp.experts.down_proj)"),
+                ("fused half", fused_half, "experts.gate_up_proj: missing, fused MTP experts need"),
+                ("both", both, "self_attn.q_proj: both .weight and .qweight"),
+                ("expert name", expert_name, "experts.01.gate_proj: expert 01, the family has experts 0..3"),
+                ("attn rank", attn_rank, "not GPTQ int32 packing"))):
+            src, dst = os.path.join(td, f"s{i}"), os.path.join(td, f"d{i}")
             mtp_src(src, edit=edit)
             msg, _ = run_main(src, dst)
             assert msg and needle in msg, (name, msg)
             assert not os.path.exists(dst), (name, "files written before the refusal")
+        # --mtp-int4 on an MTP block without experts; --skip-mtp leaves the MTP block out of the checks
+        src, dst = os.path.join(td, "s_nx"), os.path.join(td, "d_nx")
+        mtp_src(src, edit=lambda ts: [ts.pop(k) for k in [k for k in ts if k.startswith(P_MTP + "mlp.experts.")]])
+        msg, _ = run_main(src, dst, "--mtp-int4")
+        assert msg and "--mtp-int4: the source has no MTP experts;" in msg and not os.path.exists(dst), msg
+        src, dst = os.path.join(td, "s_sk"), os.path.join(td, "d_sk")
+        mtp_src(src, edit=both)
+        msg, _ = run_main(src, dst, "--skip-mtp", "--config-only")
+        assert msg is None, msg
         # quantized MTP experts without --mtp-int4: implied (the only output the Qwen4 server can load), with a log line
         src, dst = os.path.join(td, "s_ok"), os.path.join(td, "d_ok")
         mtp_src(src, qkvo=("q_proj",))
@@ -644,6 +727,20 @@ def converter_refuses_before_writing():
         assert qq["mtp.experts"].startswith("INT4: the source grid repacked losslessly"), qq
         assert qq["mtp.self_attn.q_proj"].startswith("BF16 dequantized from the source INT4"), qq
         assert qq["mtp.self_attn.k_proj"].startswith("BF16 passed through"), qq
+
+        def fused_bf16(ts):  # BF16 fused MTP experts (no quantized ones)
+            for k in [k for k in ts if k.startswith(P_MTP + "mlp.experts.")]:
+                del ts[k]
+            ts[P_MTP + "mlp.experts.gate_up_proj"] = bf16_rand(TinyQwen4.NE, 2 * TinyQwen4.I, TinyQwen4.H)
+            ts[P_MTP + "mlp.experts.down_proj"] = bf16_rand(TinyQwen4.NE, TinyQwen4.H, TinyQwen4.I)
+        src = os.path.join(td, "s_bf")
+        mtp_src(src, edit=fused_bf16)
+        for extra, want in ((("--mtp-int4",), "INT4: RTN from 16-bit (the fused source split per expert) (mtp-int4.safetensors, "
+                             "fp16 scales); the BF16 experts also in mtp.safetensors"), ((), "BF16 split per expert (mtp.safetensors)")):
+            dst = os.path.join(td, "d_bf" + str(len(extra)))
+            msg, out = run_main(src, dst, "--config-only", *extra)
+            qq = json.load(open(os.path.join(dst, "config.json")))["qengine_quant"]
+            assert msg is None and "implied" not in out and qq["mtp.experts"] == want, (extra, msg, qq.get("mtp.experts"))
 
 
 def trunk_src(d, edit=None):
@@ -672,17 +769,58 @@ def trunk_verify0_and_orphans():
             os.makedirs(dst)
             _, _, _, stats, _ = cfn.conv_layer((0, src, dst, nv, "", "", (), ()))
             assert stats["experts_bitexact"] == want and stats["experts_verified"] == 3 * nv, (nv, stats)
-        for name, edit, needle in (
-                ("orphan", lambda ts: ts.__setitem__(f"{f.P}layers.0.linear_attn.out_proj.scales", np.zeros((2, 256), np.float16)),
+        gdn = f"{f.P}layers.0.linear_attn.out_proj"
+
+        def shared_q(ts):  # a quantized trunk shared expert
+            del ts[f"{f.P}layers.0.mlp.shared_expert.up_proj.weight"]
+            ts.update({f"{f.P}layers.0.mlp.shared_expert.up_proj.{x}": v for x, v in gptq_tensors(128, 256)[0].items()})
+
+        def act_order(ts):  # a quantized GDN out_proj with a reversed g_idx
+            ts.update({f"{gdn}.{x}": v for x, v in gptq_tensors(256, 256)[0].items()})
+            ts[gdn + ".g_idx"] = (np.arange(256) // 128)[::-1].astype(np.int32)
+
+        for i, (name, edit, needle) in enumerate((
+                ("orphan", lambda ts: ts.__setitem__(gdn + ".scales", np.zeros((2, 256), np.float16)),
                  "out_proj.scales: a GPTQ tensor without its .qweight"),
-                ("shared q", lambda ts: ts.update({f"{f.P}layers.0.mlp.shared_expert.up_proj.{x}": v
+                ("shared q", shared_q, "shared_expert.up_proj: quantized in the source"),
+                ("base q", lambda ts: ts.update({f"lm_head.{x}": v for x, v in gptq_tensors(128, 256)[0].items()}),
+                 "lm_head: quantized in the source, not handled by this converter (only decoder layers"),
+                ("base orphan", lambda ts: ts.__setitem__("lm_head.scales", np.zeros((2, 256), np.float16)),
+                 "lm_head.scales: a GPTQ tensor without its .qweight"),
+                ("expert 4", lambda ts: ts.update({f"{f.P}layers.0.mlp.experts.4.gate_proj.{x}": v
                                                    for x, v in gptq_tensors(128, 256)[0].items()}),
-                 "shared_expert.up_proj: quantized in the source")):
-            s2, d2 = os.path.join(td, "s_" + name[:5]), os.path.join(td, "d_" + name[:5])
+                 "experts.4.gate_proj: expert 4, the family has experts 0..3"),
+                ("act order", act_order, "out_proj.g_idx: act-order"),
+                ("v2 zeros", lambda ts: ts.update({f"{gdn}.{x}": v for x, v in gptq_tensors(256, 256, zero=9)[0].items()}),
+                 "out_proj: qzeros 0x88888888 (zero 8 stored as is): GPTQ v2 packing"))):
+            s2, d2 = os.path.join(td, f"s_r{i}"), os.path.join(td, f"d_r{i}")
             trunk_src(s2, edit=edit)
             msg, _ = run_main(s2, d2, "--skip-mtp")
             assert msg and needle in msg, (name, msg)
             assert not os.path.exists(d2), (name, "files written before the refusal")
+        try:  # the last check on each written file also knows .scales
+            cfn.assert_no_gptq({"lm_head.scales": None}, "base.safetensors")
+        except SystemExit as ex:
+            assert "lm_head.scales" in str(ex), ex
+        else:
+            raise AssertionError("assert_no_gptq passed lm_head.scales")
+        # a source without an MTP block: --mtp-int4 refused, no MTP entries in config.json otherwise
+        msg, _ = run_main(src, os.path.join(td, "d_m4"), "--mtp-int4")
+        assert msg and "--mtp-int4: the source has no MTP experts (no mtp.* tensors)" in msg and not os.path.exists(os.path.join(td, "d_m4")), msg
+        msg, _ = run_main(src, os.path.join(td, "d_nm"), "--config-only")
+        qq = json.load(open(os.path.join(td, "d_nm", "config.json")))["qengine_quant"]
+        assert msg is None and not any(k.startswith("mtp.") for k in qq), (msg, qq)
+        assert qq["ngram_table"] == "the source's BF16 shards, linked", qq["ngram_table"]
+        # config.json names what conv_layer does to a sym g128 GDN projection, with and without --dense-gptq
+        s3 = os.path.join(td, "s_gdn")
+        trunk_src(s3, edit=lambda ts: ts.update({f"{gdn}.{x}": v for x, v in gptq_tensors(256, 256)[0].items()}))
+        for extra, want in (((), "INT4: the source grid repacked (bf16 scales)"),
+                            (("--dense-gptq", os.path.join(td, "none")), "calibrated GPTQ INT4 (--dense-gptq) where its files "
+                             "carry it, else INT4: the source grid repacked (bf16 scales)")):
+            d3 = os.path.join(td, "d_gdn" + str(len(extra)))
+            msg, _ = run_main(s3, d3, "--skip-mtp", "--config-only", *extra)
+            qq = json.load(open(os.path.join(d3, "config.json")))["qengine_quant"]
+            assert msg is None and qq["linear_attn.out_proj"] == want, (extra, msg, qq.get("linear_attn.out_proj"))
 
 
 @converter_case
@@ -696,6 +834,14 @@ def keep_bf16_ple_qwen4_only():
             assert "--keep-bf16" in str(ex), ex
             continue
         raise AssertionError(f"--keep-bf16 {keep} accepted on {fam.name}")
+    with tiny_converter(), tempfile.TemporaryDirectory() as td:  # the same through main(), before anything is written
+        src = os.path.join(td, "src")
+        trunk_src(src)
+        msg, _ = run_main(src, os.path.join(td, "d4"), "--skip-mtp", "--config-only", "--keep-bf16", ",".join(ple))
+        assert msg is None, msg
+        cfn.FAM = families.QwenFlashNext()  # tiny_converter() puts the Qwen4 family back
+        msg, _ = run_main(src, os.path.join(td, "dfn"), "--skip-mtp", "--config-only", "--keep-bf16", ",".join(ple))
+        assert msg and "--keep-bf16" in msg and not os.path.exists(os.path.join(td, "dfn")), msg
 
 
 @converter_case
