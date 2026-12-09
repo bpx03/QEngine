@@ -923,15 +923,109 @@ int plan_groups(const Plan& p) {
 namespace {
 const std::string P = "model.language_model.";
 
-struct Scratch {  // device scratch for loading (freed after load)
+// Chunked owner-only device VMM fallback for explicitly local allocations when cudaMalloc hits P2P/BAR1 peer-mapping
+// aperture limits (cards whose physical VRAM exceeds their peer-mapping aperture) or heap fragmentation while physical
+// VRAM is still free. Mapped read/write for `dev` only; physical handles are released right after cuMemMap (the mapping
+// holds the reference, as in Worker::vmm_map).
+static void qe_vmm_free_segs(void* ptr, const std::vector<size_t>& segs, size_t total) {
+    if (!ptr) return;
+    const uintptr_t a = (uintptr_t)ptr;
+    size_t off = 0;
+    for (size_t sz : segs) { (void)cuMemUnmap((CUdeviceptr)(a + off), sz); off += sz; }
+    (void)cuMemAddressFree((CUdeviceptr)a, total);
+}
+
+static bool qe_vmm_fallback_on() {
+    static const bool on = env_int("FLASH_VMM_FALLBACK", 1) != 0;
+    return on;
+}
+
+static bool qe_vmm_fallback_force() {
+    static const bool force = env_int("FLASH_TEST_VMM_FALLBACK", 0) != 0;
+    return force;
+}
+
+static void* qe_vmm_alloc_local(int dev, size_t bytes, std::vector<size_t>& segs, size_t& out_total) {
+    segs.clear();
+    out_total = 0;
+    if (!qe_vmm_fallback_on() || !bytes) return nullptr;
+    CUdevice cd;
+    if (cuDeviceGet(&cd, dev) != CUDA_SUCCESS) return nullptr;
+    int vmm_ok = 0;
+    if (cuDeviceGetAttribute(&vmm_ok, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, cd) != CUDA_SUCCESS || !vmm_ok)
+        return nullptr;
+    CUmemAllocationProp prop = {};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = cd;
+    size_t gran = 0;
+    if (cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || !gran) return nullptr;
+    const size_t total = (bytes + gran - 1) / gran * gran;
+    const size_t chunk = (((size_t)32 << 20) + gran - 1) / gran * gran;
+    CUdeviceptr va = 0;
+    if (cuMemAddressReserve(&va, total, gran, 0, 0) != CUDA_SUCCESS) { (void)cudaGetLastError(); return nullptr; }
+    for (size_t off = 0; off < total;) {
+        const size_t sz = std::min(chunk, total - off);
+        CUmemGenericAllocationHandle h = {};
+        if (cuMemCreate(&h, sz, &prop, 0) != CUDA_SUCCESS) {
+            qe_vmm_free_segs((void*)(uintptr_t)va, segs, total);
+            segs.clear();
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+        if (cuMemMap(va + off, sz, 0, h, 0) != CUDA_SUCCESS) {
+            (void)cuMemRelease(h);
+            qe_vmm_free_segs((void*)(uintptr_t)va, segs, total);
+            segs.clear();
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+        (void)cuMemRelease(h);
+        segs.push_back(sz);
+        off += sz;
+    }
+    CUmemAccessDesc self_acc = {};
+    self_acc.location = prop.location;
+    self_acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (cuMemSetAccess(va, total, &self_acc, 1) != CUDA_SUCCESS) {
+        qe_vmm_free_segs((void*)(uintptr_t)va, segs, total);
+        segs.clear();
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    out_total = total;
+    return (void*)(uintptr_t)va;
+}
+
+struct Scratch {  // device scratch for loading (freed after load; strictly thread-local on `dev`)
     void* p = nullptr;
     size_t n = 0;
-    void* get(size_t b) {
+    bool is_vmm = false;
+    std::vector<size_t> vmm_segs;
+    size_t vmm_total = 0;
+    void* get(int dev, size_t b) {
         if (b > n) {
-            if (p) CUDA_CHECK(cudaFree(p));
-            p = nullptr;
-            n = 0;
-            if (const cudaError_t r = cudaMalloc(&p, b); r == cudaErrorMemoryAllocation && g_load_oom_throw) {  // [q4-i59 M2] a D3 C worker: TP2 fallback
+            release();
+            cudaError_t r = cudaErrorMemoryAllocation;
+            if (qe_vmm_fallback_force()) {
+                if (void* q = qe_vmm_alloc_local(dev, b, vmm_segs, vmm_total)) {
+                    p = q;
+                    is_vmm = true;
+                    r = cudaSuccess;
+                }
+            }
+            if (!p) {
+                r = cudaMalloc(&p, b);
+                if (r == cudaErrorMemoryAllocation) {
+                    (void)cudaGetLastError();
+                    if (void* q = qe_vmm_alloc_local(dev, b, vmm_segs, vmm_total)) {
+                        p = q;
+                        is_vmm = true;
+                        r = cudaSuccess;
+                    }
+                }
+            }
+            if (r == cudaErrorMemoryAllocation && g_load_oom_throw) {  // [q4-i59 M2] a D3 C worker: TP2 fallback
                 (void)cudaGetLastError();
                 p = nullptr;
                 throw QeDevOom();
@@ -954,15 +1048,39 @@ struct Scratch {  // device scratch for loading (freed after load)
         return p;
     }
     void release() {
-        if (p) CUDA_CHECK(cudaFree(p));
+        if (p) {
+            if (is_vmm) qe_vmm_free_segs(p, vmm_segs, vmm_total);
+            else CUDA_CHECK(cudaFree(p));
+        }
         p = nullptr;
         n = 0;
+        is_vmm = false;
+        vmm_segs.clear();
+        vmm_total = 0;
     }
     // [q35-dfl-rev M2] at least b bytes without the fatal check (false: no memory; later get(<= n) never allocates)
-    bool reserve(size_t b) {
+    bool reserve(int dev, size_t b) {
         if (b <= n) return true;
         release();
-        if (cudaMalloc(&p, b) != cudaSuccess) { (void)cudaGetLastError(); p = nullptr; return false; }
+        if (qe_vmm_fallback_force()) {
+            if (void* q = qe_vmm_alloc_local(dev, b, vmm_segs, vmm_total)) {
+                p = q;
+                is_vmm = true;
+                n = b;
+                return true;
+            }
+        }
+        if (cudaMalloc(&p, b) != cudaSuccess) {
+            (void)cudaGetLastError();
+            if (void* q = qe_vmm_alloc_local(dev, b, vmm_segs, vmm_total)) {
+                p = q;
+                is_vmm = true;
+                n = b;
+                return true;
+            }
+            p = nullptr;
+            return false;
+        }
         n = b;
         return true;
     }
@@ -1000,21 +1118,86 @@ struct RowSel {
 }  // namespace
 LoadDrop g_load_drop;  // load-time page cache of the layer files (flash.h)
 
-void* Worker::dalloc_try(size_t bytes) {
+void Worker::dfree_buf(void* p) {
+    if (!p) return;
+    const uintptr_t a = (uintptr_t)p;
+    std::vector<size_t> segs;
+    bool is_vmm = false;
+    {
+        std::lock_guard<std::mutex> lk(vmm_peer_mu_);
+        auto it = std::find_if(vmm_ranges_.begin(), vmm_ranges_.end(), [&](const auto& r) { return r.first == a; });
+        if (it != vmm_ranges_.end()) {
+            segs = std::move(it->second);
+            vmm_ranges_.erase(it);
+            vmm_group_peers_.erase(a);
+            is_vmm = true;
+        }
+    }
+    if (is_vmm) {
+        size_t total = 0;
+        for (size_t sz : segs) total += sz;
+        qe_vmm_free_segs(p, segs, total);
+        return;
+    }
+    CUDA_CHECK(cudaFree(p));
+}
+
+void* Worker::dalloc_try(size_t bytes) { return dalloc_try_impl(bytes, false); }
+void* Worker::dalloc_try_local(size_t bytes) { return dalloc_try_impl(bytes, true); }
+
+void* Worker::dalloc_try_impl(size_t bytes, bool allow_local_vmm) {
     if (!bytes) return nullptr;  // ([small-vram] review L9: a zero-size buffer is no allocation, never an out-of-memory stop)
-    void* p;
-    if (const cudaError_t r = cudaMalloc(&p, bytes); r == cudaErrorMemoryAllocation) {
-        (void)cudaGetLastError();
-        return nullptr;
-    } else {
-        CUDA_CHECK(r);
+    // Ensure cudaMalloc / cudaMemsetAsync(st_) execute on dev_ without clobbering a caller's active device
+    int prev_dev = dev_;
+    CUDA_CHECK(cudaGetDevice(&prev_dev));
+    if (prev_dev != dev_) CUDA_CHECK(cudaSetDevice(dev_));
+    struct DevRestore {
+        int prev, cur;
+        ~DevRestore() { if (prev != cur) (void)cudaSetDevice(prev); }
+    } dev_guard{prev_dev, dev_};
+    void* p = nullptr;
+    bool used_vmm = false;
+    std::vector<size_t> segs;
+    size_t vtot = 0;
+    if (allow_local_vmm && qe_vmm_fallback_force()) {
+        if (void* q = qe_vmm_alloc_local(dev_, bytes, segs, vtot)) {
+            p = q;
+            used_vmm = true;
+        }
+    }
+    if (!p) {
+        if (const cudaError_t r = cudaMalloc(&p, bytes); r == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            if (allow_local_vmm) {
+                if (void* q = qe_vmm_alloc_local(dev_, bytes, segs, vtot)) {
+                    p = q;
+                    used_vmm = true;
+                }
+            }
+            if (!p) return nullptr;
+        } else {
+            CUDA_CHECK(r);
+        }
     }
     // on the work stream + wait: a legacy-stream cudaMemset is asynchronous and does not order with the
-    // non-blocking stream, so it could land after the repack kernels that fill the buffer
-    CUDA_CHECK(cudaMemsetAsync(p, 0, bytes, st_));
+    // non-blocking stream, so it could land after the repack kernels that fill the buffer.
+    // Zero the full mapped VMM range (`vtot`, not just `bytes`) so weight checksums over allocs_ never read uninitialized tail bytes.
+    const size_t nbytes = used_vmm ? vtot : bytes;
+    CUDA_CHECK(cudaMemsetAsync(p, 0, nbytes, st_));
     CUDA_CHECK(cudaStreamSynchronize(st_));
-    wbytes_ += bytes;
-    allocs_.push_back({p, bytes});
+    wbytes_ += nbytes;
+    allocs_.push_back({p, nbytes});
+    if (used_vmm) {
+        {
+            std::lock_guard<std::mutex> lk(vmm_peer_mu_);
+            vmm_ranges_.push_back({(uintptr_t)p, std::move(segs)});
+        }
+        if (!vmm_fb_logged_) {
+            vmm_fb_logged_ = true;
+            fprintf(stderr, "[flash] GPU%d: owner-only VMM fallback active for local allocations%s\n",
+                    dev_, qe_vmm_fallback_force() ? " (forced via FLASH_TEST_VMM_FALLBACK=1)" : "");
+        }
+    }
     return p;
 }
 
@@ -1024,27 +1207,35 @@ void Worker::set_load_oom_throw(bool on) {
 }
 bool Worker::load_oom_throw_on() { return g_load_oom_throw; }
 
-void* Worker::dalloc(size_t bytes) {
+void* Worker::dalloc(size_t bytes) { return dalloc_impl(bytes, false); }
+void* Worker::dalloc_local(size_t bytes) { return dalloc_impl(bytes, true); }
+
+void* Worker::dalloc_impl(size_t bytes, bool allow_local_vmm) {
     if (!bytes) return nullptr;  // ([small-vram] review L9; readers of such buffers are count-gated)
-    void* p = dalloc_try(bytes);
+    void* p = dalloc_try_impl(bytes, allow_local_vmm);
     // (FLASH_TEST_TP_LOAD_OOM=<GB>, test only: the armed auto fallback, #9, with that much on this card already)
     static const int test_oom_gb = env_int("FLASH_TEST_TP_LOAD_OOM", 0);
-    if (test_oom_gb && !vready_ && wbytes_ >= test_oom_gb * 1e9 && qe_load_oom_fallback_armed()) { if (p) cudaFree(p); p = nullptr; }
+    if (test_oom_gb && !vready_ && p && wbytes_ >= test_oom_gb * 1e9 && qe_load_oom_fallback_armed()) {
+        wbytes_ -= allocs_.back().second;
+        allocs_.pop_back();
+        dfree_buf(p);
+        p = nullptr;
+    }
     // [q4-i59] (FLASH_TEST_CP_LOAD_OOM=<MB>, test only: a D3 C worker runs out of memory at load once it holds that many MB,
     // the 2 x 16 GB case of issue #59 on larger cards)
     static const long long test_cp_oom_mb = env_ll("FLASH_TEST_CP_LOAD_OOM", 0);
     if (test_cp_oom_mb > 0 && g_load_oom_throw && p && (long long)wbytes_ >= (test_cp_oom_mb << 20)) {
-        allocs_.pop_back();  // (review L4: undone as a real failure leaves it: not in allocs_, not counted)
-        wbytes_ -= bytes;
-        cudaFree(p);
+        wbytes_ -= allocs_.back().second;  // (review L4: undone as a real failure leaves it: not in allocs_, not counted)
+        allocs_.pop_back();
+        dfree_buf(p);
         p = nullptr;
     }
     // serving (lazily sized buffers): the cached graphs first, then resident expert groups to host memory (in steps) until
     // the buffer fits or nothing more moves
-    if (!p && vready_ && drop_all_graphs(nullptr) > 0) p = dalloc_try(bytes);
+    if (!p && vready_ && drop_all_graphs(nullptr) > 0) p = dalloc_try_impl(bytes, allow_local_vmm);
     for (int i = 0; !p && vready_ && i < 64; i++) {
         if (!vram_reclaim(bytes + ((size_t)64 << 20), "a buffer allocated while serving")) break;
-        if (free_bytes() >= bytes) p = dalloc_try(bytes);
+        if (free_bytes() >= bytes) p = dalloc_try_impl(bytes, allow_local_vmm);
     }
     if (!p) {
         // load time (weights, state, slots, KV pool, rings): the settings ask for more than the card holds
@@ -1115,7 +1306,8 @@ char* Worker::vmm_map(size_t own_bytes, size_t al_chunks, bool to_pool) {
         std::vector<size_t> segs;
         if (head) segs.push_back(head);
         segs.insert(segs.end(), al_chunks, g);
-        vmm_ranges_.push_back({(uintptr_t)va, segs});
+        std::lock_guard<std::mutex> lk(vmm_peer_mu_);
+        vmm_ranges_.push_back({(uintptr_t)va, std::move(segs)});
     }
     return (char*)p;
 }
@@ -1392,8 +1584,8 @@ W4 load_w4(const SafeTensors& st, const std::vector<RowSel>& rows, int c0, int c
             memcpy(&hs[(size_t)off * kl / 128], sc.data + ((size_t)i * (K / 128) + c0 / 128) * 2, kl / 128 * 2);
         }
     }
-    int32_t* dq0 = (int32_t*)g_s1.get(hq.size() * 4);
-    bf16* ds0 = (bf16*)g_s2.get(hs.size() * 2);
+    int32_t* dq0 = (int32_t*)g_s1.get(w->device(), hq.size() * 4);
+    bf16* ds0 = (bf16*)g_s2.get(w->device(), hs.size() * 2);
     // H2D on the stream of the repack below (qfn_prefill_r4): a plain cudaMemcpy from pageable memory runs on the legacy
     // stream and may return before its DMA lands, and st_ is non-blocking (not ordered after the legacy stream): the
     // repack could read the reused scratch while it still held the previous tensor (weights loaded wrong at random)
@@ -1412,7 +1604,7 @@ W4 load_w4(const SafeTensors& st, const std::vector<RowSel>& rows, int c0, int c
     uint4* dq = (uint4*)(w->*alloc)(w4_qbytes(n, kl));
     bf16* ds = (bf16*)(w->*alloc)(w4_sbytes(n, kl));
     if (glu) {
-        int32_t* gq = (int32_t*)g_s3.get(hq.size() * 4 + hs.size() * 2);
+        int32_t* gq = (int32_t*)g_s3.get(w->device(), hq.size() * 4 + hs.size() * 2);
         bf16* gs = (bf16*)((char*)gq + hq.size() * 4);
         glu_interleave_rows(dq0, ds0, n, kl, gq, gs, s);
         repack_w4(gq, gs, n, kl, dq, ds, s);
@@ -1434,7 +1626,7 @@ W8 load_w8(int n, int k, const std::vector<Bf16Block>& blocks, Worker* w, void* 
     std::vector<bf16> h((size_t)n * k, __float2bfloat16(0.f));
     for (auto& b : blocks)
         for (int i = 0; i < b.rows; i++) memcpy(&h[(size_t)(b.dr + i) * k + b.dc], b.src + (size_t)i * b.ld, b.cols * 2);
-    bf16* d = (bf16*)g_s1.get(h.size() * 2);
+    bf16* d = (bf16*)g_s1.get(w->device(), h.size() * 2);
     // H2D ordered with the conversion kernel on s (see load_w4: a plain cudaMemcpy raced the kernel on the non-blocking st_)
     static const bool lrace = env_int("FLASH_LOAD_RACE", 0);  // debug: the old racy copy
     if (lrace) CUDA_CHECK(cudaMemcpy(d, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
@@ -1465,8 +1657,8 @@ W8 load_w8i(int n, int k, const std::vector<I8Block>& blocks, Worker* w, void* (
             memcpy(&hs[(size_t)(b.dr + i) * (k / 128) + b.dc / 128], b.s + (size_t)i * (b.ld / 128), b.cols / 128 * 2);
         }
     }
-    int8_t* dq = (int8_t*)g_s1.get(hq.size());
-    bf16* ds = (bf16*)g_s2.get(hs.size() * 2);
+    int8_t* dq = (int8_t*)g_s1.get(w->device(), hq.size());
+    bf16* ds = (bf16*)g_s2.get(w->device(), hs.size() * 2);
     CUDA_CHECK(cudaMemcpyAsync(dq, hq.data(), hq.size(), cudaMemcpyHostToDevice, s));
     CUDA_CHECK(cudaMemcpyAsync(ds, hs.data(), hs.size() * 2, cudaMemcpyHostToDevice, s));
     W8 out;
@@ -1482,7 +1674,7 @@ W16 load_w16(int n, int k, const std::vector<Bf16Block>& blocks, Worker* w, void
     std::vector<bf16> h((size_t)n * k, __float2bfloat16(0.f));
     for (auto& b : blocks)
         for (int i = 0; i < b.rows; i++) memcpy(&h[(size_t)(b.dr + i) * k + b.dc], b.src + (size_t)i * b.ld, b.cols * 2);
-    bf16* d = (bf16*)g_s1.get(h.size() * 2);
+    bf16* d = (bf16*)g_s1.get(w->device(), h.size() * 2);
     // H2D ordered with the conversion kernel on s (see load_w4: a plain cudaMemcpy raced the kernel on the non-blocking st_)
     static const bool lrace = env_int("FLASH_LOAD_RACE", 0);  // debug: the old racy copy
     if (lrace) CUDA_CHECK(cudaMemcpy(d, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
@@ -1502,7 +1694,7 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
     // dynamic expert budget (default with the expert cache): device-resident groups = what fits after everything else
     ec_defer_ = !(env_int("FLASH_EC", 1) == 0) && !(env_int("FLASH_EC_BUDGET", 1) == 0);
     CUDA_CHECK(cudaSetDevice(dev_));
-    auto A = &Worker::dalloc;
+    auto A = &Worker::dalloc_local;
     embed_ = nullptr;
     CUDA_CHECK(cudaHostGetDevicePointer((void**)&embed_, (void*)ht.embed, 0));
     auto bf_dev = [&](const bf16* src, size_t n) {
@@ -1564,8 +1756,8 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
                         }
                     }
                 }
-            w.uq = (uint4*)dalloc(qb.size());
-            w.us = (__half*)dalloc(sb.size() * 2);
+            w.uq = (uint4*)dalloc_local(qb.size());
+            w.us = (__half*)dalloc_local(sb.size() * 2);
             CUDA_CHECK(cudaMemcpy(w.uq, qb.data(), qb.size(), cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(w.us, sb.data(), sb.size() * 2, cudaMemcpyHostToDevice));
             return w;
@@ -1795,7 +1987,7 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
             for (const W4* w : {&L.dn_in, &L.dn_out, &L.qkv4, &L.o4, &L.qx4})
                 if (w->q && !w->glu && w->bits == 4) mx = std::max(mx, w8_qbytes(w->n, w->k));
         if (on && mx) {
-            w48_ = (uint4*)dalloc(mx);
+            w48_ = (uint4*)dalloc_local(mx);
             if (p_.rank == 0) fprintf(stderr, "[flash] dense INT4: prefill expands each matrix to INT8 (%.1f MB scratch; FLASH_W4PF8=0: INT4 GEMM)\n", mx / 1e6);
         }
     }
@@ -1858,8 +2050,8 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
                 lm4_.n = nv;
                 lm4_.k = H;
                 try {
-                    lm4_.q = (const uint4*)dalloc(w4_qbytes(nv, H));
-                    lm4_.s = (const bf16*)dalloc(w4_sbytes(nv, H));
+                    lm4_.q = (const uint4*)dalloc_local(w4_qbytes(nv, H));
+                    lm4_.s = (const bf16*)dalloc_local(w4_sbytes(nv, H));
                 } catch (const std::bad_alloc&) {  // [q4-i59 M2] (the temporaries back first)
                     (void)cudaStreamSynchronize(st_);
                     cudaFree(tq);
@@ -2059,6 +2251,7 @@ void Worker::view_groups(Layer& L, int li, const SafeTensors& st, const std::str
             peer = e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled;
             (void)cudaGetLastError();
         }
+        if (peer) peer = vtp_[r]->grant_group_peer(dev_, T.groups);
         const char* hbase = nullptr;
         if (!peer) {
             std::lock_guard<std::mutex> lk(hmu);
@@ -2243,8 +2436,8 @@ char* Worker::load_sh8(const SafeTensors& st, const std::string& pre, int g) {
             memcpy(&hg[(size_t)(16 * t + 8 + i) * H], up + (size_t)(g * GRP + 8 * t + i) * H, (size_t)H * 2);
         }
     for (int r = 0; r < H; r++) memcpy(&hd[(size_t)r * GRP], dp + (size_t)r * INTER + g * GRP, (size_t)GRP * 2);
-    char* rec = (char*)dalloc(SH8_BYTES);
-    bf16* d = (bf16*)g_s1.get(hg.size() * 2 + hd.size() * 2);
+    char* rec = (char*)dalloc_local(SH8_BYTES);
+    bf16* d = (bf16*)g_s1.get(dev_, hg.size() * 2 + hd.size() * 2);
     CUDA_CHECK(cudaMemcpyAsync(d, hg.data(), hg.size() * 2, cudaMemcpyHostToDevice, st_));
     CUDA_CHECK(cudaMemcpyAsync(d + hg.size(), hd.data(), hd.size() * 2, cudaMemcpyHostToDevice, st_));
     quantize_w8(d, 2 * GRP, H, (uint4*)rec, (bf16*)(rec + SH8_GQ), st_);
@@ -2296,7 +2489,7 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
         // [small-vram] nl = 0 (one small card, INT8 shared-expert records: no routed group of this layer resident) is no
         // allocation: cudaMalloc(0) gives a null pointer, which dalloc took for out of memory (A-KF on an 8 GB card: exit 3
         // at load with 2 GB free). No kernel reads L.groups without a resident group (gm < ndev = 0)
-        if (!L.groups && nl) L.groups = (char*)dalloc((size_t)nl * GRP_BYTES);
+        if (!L.groups && nl) L.groups = (char*)dalloc_local((size_t)nl * GRP_BYTES);
     }
     L.ndev = nl;
     if (nh) {
@@ -2314,7 +2507,7 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
         // (load_sh8 stages in g_s1: sized here for the group staging below too, so it is allocated once per layer)
         const size_t SG8 = ((size_t)2 * GRP * (H / 8) * 4 + (size_t)2 * GRP * (H / 128) * 2 + (size_t)H * (GRP / 8) * 4 + (size_t)H * 2 +
                             (i6 ? (size_t)2 * GRP * (H / 16) * 4 + (size_t)H * (GRP / 16) * 4 : 0) + 255) / 256 * 256;
-        g_s1.get(2 * 64 * SG8);
+        g_s1.get(dev_, 2 * 64 * SG8);
         const char* ptr[NGRP] = {};
         for (int g = 0; g < NGRP; g++)
             if (gm[NE * NGRP + g] >= 0) ptr[g] = L.sh8[g] = load_sh8(st, pre, g);
@@ -2357,8 +2550,8 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
         if (gm[k] >= 0 && !(sh8 && k >= NE * NGRP)) ks.push_back(k);  // ([q35-nf4] INT8 shared expert: records above)
     if (ks.empty()) { g_s1.release(); return; }
     char* hbuf = g_hs.get(2 * CH * SG);
-    char* dbuf = (char*)g_s1.get(2 * CH * SG);
-    char* tmp = (char*)g_s2.get(gqw * 4 + gsw * 2);
+    char* dbuf = (char*)g_s1.get(dev_, 2 * CH * SG);
+    char* tmp = (char*)g_s2.get(dev_, gqw * 4 + gsw * 2);
     cudaEvent_t ev[2];
     for (auto& x : ev) CUDA_CHECK(cudaEventCreateWithFlags(&x, cudaEventDisableTiming));
     bool rec[2] = {false, false};
@@ -3705,24 +3898,15 @@ char* Worker::vmm_groups(size_t bytes, const std::vector<double>& hot) {
         const size_t g0 = off / GRP_BYTES, g1 = std::min(hot.size(), (off + sz + GRP_BYTES - 1) / GRP_BYTES);
         double hs = 0;
         for (size_t i = g0; i < g1; i++) hs = std::max(hs, hot[i]);  // a chunk is as hot as its hottest group
-        made.push_back({(char*)(uintptr_t)(va + off), sz, (unsigned long long)h, 0, hs, false});
+        made.push_back({(char*)(uintptr_t)(va + off), sz, (unsigned long long)h, 0, hs, false, (uintptr_t)va});
     }
-    // read by this card; in mode A also by the stages of the other cards (shared expert views)
-    std::vector<CUmemAccessDesc> ad;
-    int nd = 0;
-    cudaGetDeviceCount(&nd);
-    for (int d = 0; d < nd; d++) {
-        int can = d == dev_;
-        if (!can) cudaDeviceCanAccessPeer(&can, d, dev_);
-        if (!can) continue;
-        if (!vmm_host_ok(d)) return undo();  // (a moved chunk is host memory every reader maps: all must support it, L5)
-        CUmemAccessDesc x = {};
-        x.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        x.location.id = d;
-        x.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        ad.push_back(x);
-    }
-    if (cuMemSetAccess(va, total, ad.data(), ad.size()) != CUDA_SUCCESS) return undo();
+    // read by this card; mode A / D3 stages grant peer access on demand in view_groups() (grant_group_peer) so plain
+    // TP / PP / PPTP do not exhaust peer-mapping BAR1 / P2P apertures on cards whose physical VRAM exceeds the aperture
+    CUmemAccessDesc self_acc = {};
+    self_acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    self_acc.location.id = cd;
+    self_acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (cuMemSetAccess(va, total, &self_acc, 1) != CUDA_SUCCESS) return undo();
     CUDA_CHECK(cudaMemsetAsync((void*)(uintptr_t)va, 0, total, st_));
     CUDA_CHECK(cudaStreamSynchronize(st_));
     wbytes_ += total;
@@ -3730,10 +3914,40 @@ char* Worker::vmm_groups(size_t bytes, const std::vector<double>& hot) {
     {  // [q4-i59] its mappings (the chunks; their handles stay in vch_)
         std::vector<size_t> segs;
         for (auto& c : made) segs.push_back(c.bytes);
-        vmm_ranges_.push_back({(uintptr_t)va, segs});
+        std::lock_guard<std::mutex> lk(vmm_peer_mu_);
+        vmm_ranges_.push_back({(uintptr_t)va, std::move(segs)});
+        vch_.insert(vch_.end(), made.begin(), made.end());
     }
-    vch_.insert(vch_.end(), made.begin(), made.end());
     return (char*)(uintptr_t)va;
+}
+
+bool Worker::grant_group_peer(int peer_dev, const char* groups_ptr) const {
+    if (!groups_ptr || peer_dev == dev_) return true;
+    const uintptr_t a = (uintptr_t)groups_ptr;
+    // Serialized with vmm_ranges_ / vch_ writers and vram_move()'s remap section under vmm_peer_mu_ so a peer grant can
+    // never observe an unmapped chunk mid-move or be dropped by a concurrent remap (view_groups also runs before set_serving).
+    std::lock_guard<std::mutex> lk(vmm_peer_mu_);
+    auto it = std::find_if(vmm_ranges_.begin(), vmm_ranges_.end(), [&](const auto& r) { return r.first == a; });
+    if (it == vmm_ranges_.end()) return true;  // cudaMalloc buffer: peer-accessible whenever P2P is enabled
+    if (peer_dev < 0 || peer_dev >= 64) return false;
+    if (vmm_group_peers_[a] & (1ULL << peer_dev)) return true;
+    // Movable chunks may remap to host-NUMA VMM memory later: every peer reader must support host-NUMA VMM (L5)
+    for (const auto& c : vch_)
+        if (c.base == a) { if (!vmm_host_ok(peer_dev)) return false; break; }
+    size_t total = 0;
+    for (size_t sz : it->second) total += sz;
+    CUdevice pcd;
+    if (cuDeviceGet(&pcd, peer_dev) != CUDA_SUCCESS) return false;
+    CUmemAccessDesc peer_acc = {};
+    peer_acc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    peer_acc.location.id = pcd;
+    peer_acc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (cuMemSetAccess((CUdeviceptr)a, total, &peer_acc, 1) != CUDA_SUCCESS) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    vmm_group_peers_[a] |= (1ULL << peer_dev);
+    return true;
 }
 
 void Worker::set_serving() {
@@ -3812,16 +4026,6 @@ size_t Worker::vram_move(bool to_host, size_t want) {
     me.location.id = cd;
     me.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     std::vector<CUmemAccessDesc> all;
-    int nd = 0;
-    cudaGetDeviceCount(&nd);
-    for (int d = 0; d < nd; d++) {
-        int can = d == dev;
-        if (!can) cudaDeviceCanAccessPeer(&can, d, dev);
-        if (!can) continue;
-        CUmemAccessDesc x = me;
-        x.location.id = d;
-        all.push_back(x);
-    }
     QeWdSlow slow;  // (driver calls that may take a while: the peers' watchdogs wait instead of trapping)
     std::vector<unsigned long long> nh;
     size_t off = 0;
@@ -3851,19 +4055,35 @@ size_t Worker::vram_move(bool to_host, size_t want) {
     vram_quiesce();
     size_t moved = 0;
     off = 0;
-    for (size_t j = 0; j < nh.size(); j++) {
-        auto& c = vch[pick[j]];
-        const CUdeviceptr va = (CUdeviceptr)(uintptr_t)c.va;
-        CHECK(cuMemUnmap(va, c.bytes) == CUDA_SUCCESS, "flash: VRAM move: unmap failed");
-        CHECK(cuMemMap(va, c.bytes, 0, (CUmemGenericAllocationHandle)nh[j], 0) == CUDA_SUCCESS, "flash: VRAM move: map failed");
-        CHECK(cuMemSetAccess(va, c.bytes, all.data(), all.size()) == CUDA_SUCCESS, "flash: VRAM move: access failed");
-        CHECK(cuMemUnmap((CUdeviceptr)vtmp + off, c.bytes) == CUDA_SUCCESS, "flash: VRAM move: unmap of the staging VA failed");
-        cuMemRelease(to_host ? c.hdev : c.hhost);  // the old memory: freed (VRAM back to the driver / host memory unpinned)
-        if (to_host) { c.hhost = nh[j]; c.hdev = 0; host_bytes += c.bytes; }
-        else { c.hdev = nh[j]; c.hhost = 0; host_bytes -= c.bytes; }
-        c.host = to_host;
-        moved += c.bytes;
-        off += c.bytes;
+    {
+        std::lock_guard<std::mutex> lk(vmm_peer_mu_);
+        for (size_t j = 0; j < nh.size(); j++) {
+            auto& c = vch[pick[j]];
+            const CUdeviceptr va = (CUdeviceptr)(uintptr_t)c.va;
+            CHECK(cuMemUnmap(va, c.bytes) == CUDA_SUCCESS, "flash: VRAM move: unmap failed");
+            CHECK(cuMemMap(va, c.bytes, 0, (CUmemGenericAllocationHandle)nh[j], 0) == CUDA_SUCCESS, "flash: VRAM move: map failed");
+            all.clear();
+            all.push_back(me);
+            auto it = vmm_group_peers_.find(c.base);
+            const uint64_t pm = it != vmm_group_peers_.end() ? it->second : 0;
+            for (int d = 0; d < 64 && pm; d++) {
+                if (!(pm & (1ULL << d)) || d == dev) continue;
+                CUdevice pcd;
+                if (cuDeviceGet(&pcd, d) == CUDA_SUCCESS) {
+                    CUmemAccessDesc x = me;
+                    x.location.id = pcd;
+                    all.push_back(x);
+                }
+            }
+            CHECK(cuMemSetAccess(va, c.bytes, all.data(), all.size()) == CUDA_SUCCESS, "flash: VRAM move: access failed");
+            CHECK(cuMemUnmap((CUdeviceptr)vtmp + off, c.bytes) == CUDA_SUCCESS, "flash: VRAM move: unmap of the staging VA failed");
+            cuMemRelease(to_host ? c.hdev : c.hhost);  // the old memory: freed (VRAM back to the driver / host memory unpinned)
+            if (to_host) { c.hhost = nh[j]; c.hdev = 0; host_bytes += c.bytes; }
+            else { c.hdev = nh[j]; c.hhost = 0; host_bytes -= c.bytes; }
+            c.host = to_host;
+            moved += c.bytes;
+            off += c.bytes;
+        }
     }
     vmove_end();
     return moved;
@@ -4100,7 +4320,8 @@ char* Worker::vmm_map3(size_t head_bytes, size_t lend_chunks, size_t al_chunks) 
         std::vector<size_t> segs;
         if (head_bytes) segs.push_back(head_bytes);
         segs.insert(segs.end(), lend_chunks + al_chunks, g);
-        vmm_ranges_.push_back({(uintptr_t)va, segs});
+        std::lock_guard<std::mutex> lk(vmm_peer_mu_);
+        vmm_ranges_.push_back({(uintptr_t)va, std::move(segs)});
     }
     return (char*)p;
 }
@@ -4157,7 +4378,10 @@ char* Worker::arena_map(size_t bytes, bool clear) {
     char* p = (char*)(uintptr_t)va;
     if (clear) arena_clear_.push_back({p, bytes});
     allocs_.push_back({p, n * g});
-    vmm_ranges_.push_back({(uintptr_t)va, std::vector<size_t>(n, g)});  // [q4-i59] (the TP rank's chunks: unmapped only)
+    {
+        std::lock_guard<std::mutex> lk(vmm_peer_mu_);
+        vmm_ranges_.push_back({(uintptr_t)va, std::vector<size_t>(n, g)});  // [q4-i59] (the TP rank's chunks: unmapped only)
+    }
     return p;
 }
 static long long lend_rows_of(long long pos, int period, int own) { return (pos + period - 1) / period * own + 256; }
@@ -4294,7 +4518,7 @@ int Worker::view_resident(long long keep_b, bool own) {
         vres_ = arena_map((size_t)n * GRP_BYTES, false);
     } else
         for (;;) {
-            if ((vres_ = (char*)dalloc_try((size_t)n * GRP_BYTES))) break;
+            if ((vres_ = (char*)dalloc_try_local((size_t)n * GRP_BYTES))) break;
             if (++x >= mx) return mx;
             n = need(x) - 2LL * x;
         }
@@ -4337,12 +4561,12 @@ void Worker::pfs_alloc_fit(int cap, int cap0, long long keep_b) {
     // the ring proper: what fits (keep_b 0: the budget reserved it, so the first try fits), then a few smaller tries
     if (keep_b > 0 && arena_.empty()) cap0 = (int)std::min<long long>(cap0, room());
     if (!arena_.empty() && cap0 > 0) pfs_ring_ = arena_map((size_t)2 * cap0 * GRP_BYTES, false);  // [q4pp-lend] in the band
-    while (cap0 > 0 && !pfs_ring_ && !(pfs_ring_ = (char*)dalloc_try((size_t)2 * cap0 * GRP_BYTES))) cap0 = std::min<long long>(cap0 * 7 / 8, room());
+    while (cap0 > 0 && !pfs_ring_ && !(pfs_ring_ = (char*)dalloc_try_local((size_t)2 * cap0 * GRP_BYTES))) cap0 = std::min<long long>(cap0 * 7 / 8, room());
     if (cap0 < want0) cap = cap0;  // (the extension continues the ring's positions: no extension past a shorter ring)
     if (cap > cap0) {  // the extension: a bt region (expert-cache slots outside big batches)
         int nx = cap - cap0;
         if (keep_b > 0) nx = (int)std::min<long long>(nx, room());
-        while (nx > 0 && !(pfs_ext_ = (char*)dalloc_try((size_t)2 * nx * GRP_BYTES))) nx = std::min<long long>(nx * 7 / 8, room());
+        while (nx > 0 && !(pfs_ext_ = (char*)dalloc_try_local((size_t)2 * nx * GRP_BYTES))) nx = std::min<long long>(nx * 7 / 8, room());
         cap = cap0 + nx;
         if (pfs_ext_) {
             const size_t xb = (size_t)2 * nx * GRP_BYTES;
@@ -4572,7 +4796,10 @@ void Worker::load_deferred_groups() {
     }
 #endif
     if (!vch_.empty()) {  // coldest chunks move first; the shared expert's last
-        std::stable_sort(vch_.begin(), vch_.end(), [](const VChunk& a, const VChunk& b) { return a.hot < b.hot; });
+        {
+            std::lock_guard<std::mutex> lk(vmm_peer_mu_);
+            std::stable_sort(vch_.begin(), vch_.end(), [](const VChunk& a, const VChunk& b) { return a.hot < b.hot; });
+        }
         vadapt_ = true;  // (several workers on a card, mode A: moves only between pipelined prompts, vmove_begin)
         // (vready_: set by qe_create once the whole load is done, set_serving; a load-time dalloc still stops cleanly)
         if (p_.rank == 0)
@@ -5145,22 +5372,28 @@ size_t Worker::release_failed_load(bool tp_rank) {
     ss_host_ = 0;
     oom_reserve_free();  // (review L3: its graph-instantiate reserve, if alloc_state ran; outside allocs_)
     free_head_host();    // (review L3: the two-stage head's pinned rows, if its load got that far)
+    std::vector<std::pair<uintptr_t, std::vector<size_t>>> ranges_snap;
+    std::vector<VChunk> vch_snap;
+    {
+        std::lock_guard<std::mutex> lk(vmm_peer_mu_);
+        ranges_snap.swap(vmm_ranges_);
+        vmm_group_peers_.clear();
+        vch_snap.swap(vch_);
+    }
     for (auto& [p, n] : allocs_) {
         const uintptr_t a = (uintptr_t)p;
-        auto it = std::find_if(vmm_ranges_.begin(), vmm_ranges_.end(), [&](const auto& r) { return r.first == a; });
-        if (it == vmm_ranges_.end()) { cudaFree(p); continue; }
+        auto it = std::find_if(ranges_snap.begin(), ranges_snap.end(), [&](const auto& r) { return r.first == a; });
+        if (it == ranges_snap.end()) { cudaFree(p); continue; }
         size_t off = 0;
         for (size_t sz : it->second) { cuMemUnmap((CUdeviceptr)(a + off), sz); off += sz; }  // (handles released below / owned by the TP rank)
         cuMemAddressFree((CUdeviceptr)a, n);
     }
     allocs_.clear();
-    vmm_ranges_.clear();
     for (unsigned long long h : al_pool_) cuMemRelease((CUmemGenericAllocationHandle)h);
     for (unsigned long long h : lend_pool_) cuMemRelease((CUmemGenericAllocationHandle)h);
     al_pool_.clear();
     lend_pool_.clear();
-    for (auto& c : vch_) cuMemRelease((CUmemGenericAllocationHandle)(c.host ? c.hhost : c.hdev));
-    vch_.clear();
+    for (auto& c : vch_snap) cuMemRelease((CUmemGenericAllocationHandle)(c.host ? c.hhost : c.hdev));
     for (size_t k = 0; k < cp_kvva_.size(); k++) {  // [q4cp-tp] dynamic K / V: VA only (mapped per prompt, TP rank's chunks)
         if (k < cp_kvmap_.size() && cp_kvmap_[k]) cuMemUnmap((CUdeviceptr)cp_kvva_[k], cp_kvmap_[k]);
         cuMemAddressFree((CUdeviceptr)cp_kvva_[k], cp_kvres_);
@@ -5265,7 +5498,7 @@ int Worker::ec_add_free(const char* why) {
     const long long piece = std::max<long long>(1, (256LL << 20) / (long long)GRP_BYTES);  // (pieces: no single huge block needed)
     while ((long long)addrs.size() < want) {
         const long long n = std::min<long long>(piece, want - (long long)addrs.size());
-        char* q = (char*)dalloc_try((size_t)n * GRP_BYTES);
+        char* q = (char*)dalloc_try_local((size_t)n * GRP_BYTES);
         if (!q) break;
         fx_pieces_.push_back({q, (int)n, (int)(ec_slots_.size() + addrs.size()), true});
         lend_own_.push_back({(uintptr_t)q, 0});  // (review L6, FLASH_LEND_CHECK: the whole block is lent to the cache)
@@ -5354,12 +5587,13 @@ size_t Worker::ec_fx_shed(size_t need) {
     for (size_t i : pick) {
         FxPiece& pc = fx_pieces_[i];
         const size_t b = (size_t)pc.n * GRP_BYTES;
-        CUDA_CHECK(cudaFree(pc.base));
+        size_t ab = b;
         for (size_t j = 0; j < allocs_.size(); j++)
-            if (allocs_[j].first == pc.base) { allocs_.erase(allocs_.begin() + j); break; }
+            if (allocs_[j].first == pc.base) { ab = allocs_[j].second; allocs_.erase(allocs_.begin() + j); break; }
+        dfree_buf(pc.base);
         for (size_t j = 0; j < lend_own_.size(); j++)
             if (lend_own_[j].first == (uintptr_t)pc.base) { lend_own_.erase(lend_own_.begin() + j); break; }
-        wbytes_ -= b;
+        wbytes_ -= ab;
         fx_off_bytes_ += b;
         pc.held = false;
         pc.base = nullptr;
@@ -5383,7 +5617,7 @@ size_t Worker::ec_fx_regrow(size_t max_bytes) {
         const size_t b = (size_t)pc.n * GRP_BYTES;
         if (b > max_bytes) return 0;
         CUDA_CHECK(cudaSetDevice(dev_));
-        char* q = (char*)dalloc_try(b);
+        char* q = (char*)dalloc_try_local(b);
         if (!q) return 0;
         pc.base = q;
         pc.held = true;
