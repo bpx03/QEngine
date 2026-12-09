@@ -161,7 +161,7 @@ endforeach()
 # src/safetensors.cpp: run by hand), gptoss_capi_unit (links the gpt-oss C API, built by src/gptoss/build.sh, not CMake)
 enable_testing()
 foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_order_unit pool_order_unit slot_policy_unit kv_disk_unit disk_eager_unit qfn_pp_plan_unit load_drop_unit host_pressure_unit w4_layout_unit
-          env_unit graph_oom_unit guard_rule_unit host_budget_unit kv_evict_unit q8_layout_unit)
+          env_unit graph_oom_unit guard_rule_unit host_budget_unit kv_evict_unit q8_layout_unit mtp_k_unit)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.cpp)  # the Docker build stage has no tests/
     add_executable(${t} tests/${t}.cpp)
     target_include_directories(${t} PRIVATE src)
