@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """FP8 (E4M3 + global scale) n-gram table -> QEngine INT8 row layout.
 
-vcerny/ThinkingCap-...-FP8NGram (Flash-Next) stores the PLE table as (Qwen4-35B-A3B FP8 exports: [1250028, 128] shards and a
-BF16 scale; the shape and the scale dtype are read from the file)
+vcerny/ThinkingCap-...-FP8NGram (Flash-Next) stores the PLE table as
   model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_<i>.weight  F8_E4M3 [2500012,160]
   model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale     F32 [1]   (global)
-QEngine wants ngram_int8.safetensors with per-row symmetric INT8:
-  ...ngram_q8.shard_<i>  U8 [2500012,162]   160 x int8 then the row's fp16 scale  (x = q * scale)
+Qwen4-35B-A3B FP8 exports (Qwen/Qwen4-35B-A3B-FP8): shards F8_E4M3 [1250028, 128] and a BF16 global scale. The shard shape
+and the scale dtype are read from the file.
+QEngine wants ngram_int8.safetensors with per-row symmetric INT8 (DIM x int8 then the row's fp16 scale, x = q * scale):
+  ...ngram_q8.shard_<i>  U8 [2500012, 162] (Flash-Next) / U8 [1250028, 130] (Qwen4-35B-A3B)
 
 Usage: convert_ngram_fp8.py --model DIR --out FILE [--workers N]
   --out is required: write it into the converter's output directory (DST/ngram_int8.safetensors; create DST first),
