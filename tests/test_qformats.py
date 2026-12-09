@@ -686,6 +686,19 @@ def converter_refuses_before_writing():
     def no_shared(ts):
         del ts[P_MTP + "mlp.shared_expert.down_proj.weight"]
 
+    def mtp_f16(ts):  # an F16 MTP norm: the engine would read it as BF16
+        ts[P_MTP + "input_layernorm.weight"] = np.ones(256, np.float16)
+
+    def mtp_f32(ts):
+        ts["mtp.fc_embedding.weight"] = (RNG.standard_normal((256, 256)) * 0.02).astype(np.float32)
+
+    def trunk_e16(ts):  # a BF16 routed expert in the trunk: no RTN route for routed experts
+        ts[TinyQwen4.P + "layers.0.mlp.experts.0.gate_proj.weight"] = bf16_rand(TinyQwen4.I, TinyQwen4.H)
+
+    def trunk_fused(ts):  # fused BF16 trunk experts
+        ts[TinyQwen4.P + "layers.0.mlp.experts.gate_up_proj"] = bf16_rand(TinyQwen4.NE, 2 * TinyQwen4.I, TinyQwen4.H)
+        ts[TinyQwen4.P + "layers.0.mlp.experts.down_proj"] = bf16_rand(TinyQwen4.NE, TinyQwen4.H, TinyQwen4.I)
+
     with tiny_converter(), tempfile.TemporaryDirectory() as td:
         for i, (name, edit, needle) in enumerate((
                 ("expert ne", expert_ne, "experts.4.gate_proj: expert 4, the family has experts 0..3"),
@@ -703,7 +716,11 @@ def converter_refuses_before_writing():
                 ("fused half", fused_half, "experts.gate_up_proj: missing, fused MTP experts need"),
                 ("both", both, "self_attn.q_proj: both .weight and .qweight"),
                 ("expert name", expert_name, "experts.01.gate_proj: expert 01, the family has experts 0..3"),
-                ("attn rank", attn_rank, "not GPTQ int32 packing"))):
+                ("attn rank", attn_rank, "not GPTQ int32 packing"),
+                ("mtp f16", mtp_f16, "mtp.layers.0.input_layernorm.weight: F16 in the source, the engine reads MTP tensors as BF16"),
+                ("mtp f32", mtp_f32, "mtp.fc_embedding.weight: F32 in the source, the engine reads MTP tensors as BF16"),
+                ("trunk e16", trunk_e16, "layers.0.mlp.experts.0.gate_proj.weight: 16-bit routed experts in the source (1 tensors)"),
+                ("trunk fused", trunk_fused, "layers.0.mlp.experts.down_proj: 16-bit routed experts in the source (2 tensors)"))):
             src, dst = os.path.join(td, f"s{i}"), os.path.join(td, f"d{i}")
             mtp_src(src, edit=edit)
             msg, _ = run_main(src, dst)
@@ -718,6 +735,13 @@ def converter_refuses_before_writing():
         mtp_src(src, edit=both)
         msg, _ = run_main(src, dst, "--skip-mtp", "--config-only")
         assert msg is None, msg
+        # 16-bit routed experts with --experts-gptq: the calibrated files replace them, nothing refused
+        src, dst = os.path.join(td, "s_eg"), os.path.join(td, "d_eg")
+        mtp_src(src, edit=trunk_fused)
+        msg, _ = run_main(src, dst, "--experts-gptq", os.path.join(td, "experts_calib"), "--config-only")
+        assert msg is None, msg
+        qq = json.load(open(os.path.join(dst, "config.json")))["qengine_quant"]
+        assert qq["experts"] == "linked per-layer files from experts_calib", qq["experts"]
         # quantized MTP experts without --mtp-int4: implied (the only output the Qwen4 server can load), with a log line
         src, dst = os.path.join(td, "s_ok"), os.path.join(td, "d_ok")
         mtp_src(src, qkvo=("q_proj",))
@@ -844,6 +868,32 @@ def keep_bf16_ple_qwen4_only():
         assert msg and "--keep-bf16" in msg and not os.path.exists(os.path.join(td, "dfn")), msg
 
 
+def run_ngram_tool(model, out, layout=None):
+    """tools/convert_ngram_fp8.py --model model --out out in a subprocess; layout (rows, dim) is added to its known
+    layouts first (the real tables are 26-52 GB). python -c, not the script: its spawn workers re-import the main module"""
+    tools = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools")
+    code = ("import sys; sys.path.insert(0, %r); import convert_ngram_fp8 as m; " % tools +
+            ("m.LAYOUTS[%r] = 'test'; " % (layout,) if layout else "") + "m.main()")
+    return subprocess.run([sys.executable, "-c", code, "--model", model, "--out", out, "--workers", "2"],
+                          capture_output=True, text=True)
+
+
+def ngram_model(d, rows, dim, scale):
+    """an FP8 n-gram table of 128 random [rows, dim] shards (no NaN codes) and a BF16 global scale; returns the shards"""
+    pre = "model.language_model.layers.1.ple.ple_embedding."
+    raw = []
+    for i in range(128):
+        b = RNG.integers(0, 256, size=(rows, dim), dtype=np.uint8)
+        b[(b & 0x7F) == 0x7F] = 0x3C  # no NaN codes (S.1111.111)
+        raw.append(b)
+    ts = {f"{pre}ngram_embedding.shard_{i}.weight": (raw[i], "F8_E4M3") for i in range(128)}
+    ts[f"{pre}ngram_embedding.weight_scale"] = (st.f32_to_bf16(np.array([scale], np.float32)), "BF16")
+    os.makedirs(d)
+    st.save_file(ts, os.path.join(d, "ng.safetensors"))
+    json.dump({"weight_map": {k: "ng.safetensors" for k in ts}}, open(os.path.join(d, "model.safetensors.index.json"), "w"))
+    return raw
+
+
 @converter_case
 def ngram_fp8_matches_numpy():
     rows, dim, pre = 24, 16, "model.language_model.layers.1.ple.ple_embedding."
@@ -862,8 +912,7 @@ def ngram_fp8_matches_numpy():
         os.makedirs(model)
         st.save_file(ts, os.path.join(model, "ng.safetensors"))
         json.dump({"weight_map": {k: "ng.safetensors" for k in ts}}, open(os.path.join(model, "model.safetensors.index.json"), "w"))
-        tool = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools", "convert_ngram_fp8.py")
-        r = subprocess.run([sys.executable, tool, "--model", model, "--out", out, "--workers", "2"], capture_output=True, text=True)
+        r = run_ngram_tool(model, out, (rows, dim))
         assert r.returncode == 0, r.stderr[-800:]
         O = st.Source(out)
         gs = (g.astype(np.uint32) << 16).view(np.float32)[0]
@@ -877,6 +926,23 @@ def ngram_fp8_matches_numpy():
             assert np.array_equal(o[:, :dim].view(np.int8), q), i
             assert np.array_equal(o[:, dim:].copy().view(np.float16).reshape(-1), sf.astype(np.float16)), i
 
+
+
+@converter_case
+def ngram_fp8_refuses_before_writing():
+    """an unknown table shape and a global scale that is not finite and > 0 are refused before the output exists"""
+    with tempfile.TemporaryDirectory() as td:
+        for i, (layout, scale, needle) in enumerate((
+                (None, 0.37, "[24, 16], not a known n-gram table (Flash-Next [2500012, 160], Qwen4-35B-A3B [1250028, 128])"),
+                ((24, 16), 0.0, "the global FP8 scale must be finite and > 0"),
+                ((24, 16), -0.37, "the global FP8 scale must be finite and > 0"),
+                ((24, 16), float("inf"), "the global FP8 scale must be finite and > 0"),
+                ((24, 16), float("nan"), "the global FP8 scale must be finite and > 0"))):
+            model, out = os.path.join(td, f"m{i}"), os.path.join(td, f"o{i}.safetensors")
+            ngram_model(model, 24, 16, scale)
+            r = run_ngram_tool(model, out, layout)
+            assert r.returncode != 0 and needle in r.stderr, (layout, scale, r.returncode, r.stderr[-400:])
+            assert not os.path.exists(out), (layout, scale, "output written before the refusal")
 
 # pytest entry points (the cases above already ran at import; these report their outcome)
 def test_all_cases():
