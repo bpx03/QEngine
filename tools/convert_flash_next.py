@@ -245,12 +245,19 @@ def plan_mtp(S):
     None, "attn_q": the quantized q/k/v/o bases (dequantized to BF16 into mtp.safetensors)}, or None when the source has
     no mtp.* tensor. Refused by name: a
     quantized shared expert, fused quantized experts, quantized fc_* (no known export ships them), any other quantized
-    MTP tensor, GPTQ tensors without their .qweight, incomplete or mixed quantized experts, and quantized matrices whose
-    shapes do not match (experts: the family's [I, H] / [H, I]; q/k/v/o: the trunk's full-attention projections)."""
+    MTP tensor, GPTQ tensors without their .qweight, incomplete or mixed quantized experts, quantized matrices whose
+    shapes do not match (experts: the family's [I, H] / [H, I]; q/k/v/o: the trunk's full-attention projections), and
+    a tensor other than BF16 among those the MTP files take from the source."""
     keys = sorted(k for k in S.where if k.startswith("mtp."))
     if not keys:
         return None  # no MTP block in the source
     orphans(S, keys)
+    # every tensor but the GPTQ ones goes into the MTP files in its source dtype, and the engine reads MTP tensors as
+    # BF16 without checking: an F16 / F32 one would load and only lose the drafts
+    for k in keys:
+        if not k.endswith((".qweight",) + QAUX) and S.q.dtype(k) != "BF16":
+            raise SystemExit(f"{k}: {S.q.dtype(k)} in the source, the engine reads MTP tensors as BF16 (an F16 / F32 MTP "
+                             "tensor would load and lose the drafts)")
     qb = sorted(k[:-len(".qweight")] for k in keys if k.endswith(".qweight"))
     exp_re = re.compile(re.escape(MTP_PRE) + r"mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)")
     fused = [MTP_PRE + "mlp.experts." + nm for nm in ("gate_up_proj", "down_proj") if MTP_PRE + "mlp.experts." + nm in S.where]
@@ -884,7 +891,8 @@ def main():
     mtp_q = [] if a.skip_mtp else sorted(k[:-len(".qweight")] for k in S.where if k.startswith("mtp.") and k.endswith(".qweight"))
     if dense_q or mtp_q:
         gptq_v1_format(sources.load_qconfig(a.src), dense_q + mtp_q)
-    # the source checks before the first write (the routed experts' formats are checked per layer in conv_layer, as before)
+    # the source checks before the first write (16-bit routed experts are refused below; the quantized ones' formats are
+    # checked per layer in conv_layer, as before)
     orphans(S, sorted(k for k in S.where if not k.startswith("mtp.")))  # plan_mtp checks the MTP block
     both = sorted(k[:-len(".qweight")] for k in S.where if k.endswith(".qweight") and k[:-len("qweight")] + "weight" in S.where
                   and not (a.skip_mtp and k.startswith("mtp.")))
@@ -903,6 +911,13 @@ def main():
                 raise SystemExit(f"{b}: expert {e.group(1)}, the family has experts 0..{NE - 1}")
             if m not in GPTQ_DENSE and not e:
                 raise SystemExit(f"{b}: quantized in the source, not handled by this converter")
+    if not a.experts_gptq:  # conv_layer repacks quantized routed experts and refuses 16-bit ones by name (no RTN)
+        e16 = sorted(k for k in S.where if k.startswith(P + "layers.") and ".mlp.experts." in k
+                     and not k.endswith((".qweight",) + QAUX))
+        if e16:
+            raise SystemExit(f"{e16[0]}: 16-bit routed experts in the source ({len(e16)} tensors), and the engine runs "
+                             "routed experts in INT4 only: this converter repacks quantized ones and has no RTN for them "
+                             "(give an AutoRound / GPTQ export, or --experts-gptq)")
     for b in dense_q:  # what conv_layer reads first: group shapes, zero-point packing, act-order
         check_gidx(S, b, *gptq_group(S, b))
     mplan = None if a.skip_mtp else plan_mtp(S)
