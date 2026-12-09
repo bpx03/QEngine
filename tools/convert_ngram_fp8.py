@@ -5,7 +5,8 @@ vcerny/ThinkingCap-...-FP8NGram (Flash-Next) stores the PLE table as
   model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_<i>.weight  F8_E4M3 [2500012,160]
   model.language_model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale     F32 [1]   (global)
 Qwen4-35B-A3B FP8 exports (Qwen/Qwen4-35B-A3B-FP8): shards F8_E4M3 [1250028, 128] and a BF16 global scale. The shard shape
-and the scale dtype are read from the file.
+and the scale dtype are read from the file; the shape must be one of the two above and the scale finite and > 0,
+checked before anything is written.
 QEngine wants ngram_int8.safetensors with per-row symmetric INT8 (DIM x int8 then the row's fp16 scale, x = q * scale):
   ...ngram_q8.shard_<i>  U8 [2500012, 162] (Flash-Next) / U8 [1250028, 130] (Qwen4-35B-A3B)
 
@@ -15,13 +16,14 @@ Usage: convert_ngram_fp8.py --model DIR --out FILE [--workers N]
   checks the file). Not into the source DIR: the converter reads every *.safetensors there.
 The source shards are memory-mapped and converted in chunks of 250K rows (numpy only, spawn workers).
 """
-import argparse, json, os, struct, sys, time
+import argparse, json, math, os, struct, sys, time
 import multiprocessing as mp
 import numpy as np
 
 PRE = "model.language_model.layers.1.ple.ple_embedding."
 NSHARD = 128
 CHUNK = 250000
+LAYOUTS = {(2500012, 160): "Flash-Next", (1250028, 128): "Qwen4-35B-A3B"}  # (rows, dim) of the FP8 shards
 
 
 def header(path):
@@ -76,11 +78,16 @@ def main():  # everything with side effects stays here: the spawn workers re-imp
         gscale = float(np.fromfile(sp, dtype=np.float32, count=1, offset=base + t["data_offsets"][0])[0])
     else:  # a BF16 global scale (Qwen/Qwen4-35B-A3B-FP8)
         gscale = float((np.fromfile(sp, dtype=np.uint16, count=1, offset=base + t["data_offsets"][0]).astype(np.uint32) << 16).view(np.float32)[0])
+    if not (math.isfinite(gscale) and gscale > 0):
+        raise SystemExit(f"{sk}: {gscale}, the global FP8 scale must be finite and > 0")
     print("global FP8 scale:", gscale, flush=True)
 
     jobs, srcs = [], {os.path.realpath(sp)}
     s0 = os.path.join(a.model, idx[f"{PRE}ngram_embedding.shard_0.weight"])  # shape from the file (Flash-Next [2500012, 160], Qwen4-35B [1250028, 128])
     ROWS_, DIM_ = header(s0)[0][f"{PRE}ngram_embedding.shard_0.weight"]["shape"]
+    if (ROWS_, DIM_) not in LAYOUTS:
+        raise SystemExit(f"{PRE}ngram_embedding.shard_0.weight: [{ROWS_}, {DIM_}], not a known n-gram table (" +
+                         ", ".join(f"{n} [{r}, {d}]" for (r, d), n in LAYOUTS.items()) + ")")
     RB_ = DIM_ + 2
     hb_cache = {}
     for i in range(NSHARD):
