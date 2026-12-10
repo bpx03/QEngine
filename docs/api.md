@@ -16,6 +16,13 @@ Flash-Next, since 2.1) `max_num_seqs` and `total_slots` are the max, and `/props
 whose memory is claimed now: holding a conversation or ready for one, not the conversations generating) and
 `slots_peak` (its highest value since the start).
 
+**Reply statistics.** Every reply carries llama.cpp's `timings` object: `prompt_n` (the tokens prefilled; the cached
+ones in `cache_n`), `prompt_ms`, `prompt_per_second`, `predicted_n`, `predicted_ms`, `predicted_per_second` (and
+`prompt_per_token_ms`, `predicted_per_token_ms`, `ttft_s` = queue wait + prefill, `tok_s`) — the same counts as the
+server's `[chat]` log line. `/v1/chat/completions` puts it on the non-streamed reply and on the last stream chunk (the
+one with `usage`), `/v1/messages` on the reply and on the `message_delta` event. `QE_TIMINGS=0`: DeepSeek-V4 only,
+as before.
+
 **Too-long prompts** get HTTP 400 before any streaming starts. The Anthropic path says
 `prompt is too long: N tokens > M maximum` (Claude Code compacts the conversation on it). The OpenAI path uses
 OpenAI's wording, `This model's maximum context length is M tokens. However, your messages resulted in N tokens ...`

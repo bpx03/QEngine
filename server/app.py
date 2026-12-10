@@ -4096,8 +4096,12 @@ def think_note(st):
     return f" | think {th['tokens']}{b}{f}{' FAILED' if th.get('failed') else ''}"
 
 
+TIMINGS = env_int("QE_TIMINGS", 1) != 0  # [timings-all] the timings object on every profile's reply (until 2.1: DSV4 only)
+
+
 def timings(st):
-    """[dsv4-rel8-timings] llama.cpp's `timings` object of a response (DSV4 only, as dsv4_app returned one; review L9):
+    """[dsv4-rel8-timings] llama.cpp's `timings` object of a response (every profile with QE_TIMINGS, DSV4 always; until
+    2.1 DSV4 only, as dsv4_app returned one — review L9 / L10):
     prompt_n = the tokens prefilled (the cached ones in cache_n), prompt_ms its wall time (prompt chunks beside other
     requests' decode included), predicted_* the reply; ttft_s (queue wait + prefill) and tok_s as dsv4_app had them."""
     pn = max(0, st["prompt_tokens"] - st["cached_tokens"])
@@ -4707,7 +4711,7 @@ def build_app(gen: Generator, args):
                      "function": {"name": c["name"], "arguments": json.dumps(c["arguments"], ensure_ascii=False)}}
                     for i, c in enumerate(calls)]
 
-        dsv4 = getattr(getattr(gen, "profile", None), "is_dsv4", False)  # [dsv4-rel8-timings]
+        timings_on = getattr(getattr(gen, "profile", None), "is_dsv4", False) or TIMINGS  # [dsv4-rel8-timings] [timings-all]
 
         def usage(st):
             u = {"prompt_tokens": st["prompt_tokens"], "completion_tokens": st["completion_tokens"],
@@ -4773,7 +4777,7 @@ def build_app(gen: Generator, args):
                         # usage in its own chunk with empty choices (OpenAI stream_options.include_usage)
                         last = {"id": rid, "object": "chat.completion.chunk", "created": created,
                                 "model": model_name, "choices": [], "usage": usage(st)}
-                        if dsv4:
+                        if timings_on:
                             last["timings"] = timings(st)
                         yield "data: " + json.dumps(last) + "\n\n"
                         yield "data: [DONE]\n\n"
@@ -4828,7 +4832,7 @@ def build_app(gen: Generator, args):
             choice["logprobs"] = {"content": parts["logprobs"]}
         out = {"id": rid, "object": "chat.completion", "created": created, "model": model_name,
                "choices": [choice], "usage": usage(st)}
-        if dsv4:
+        if timings_on:
             out["timings"] = timings(st)
         return out
 
@@ -4991,7 +4995,7 @@ def build_app(gen: Generator, args):
                         reason = "tool_use" if calls else stop_map.get(st["finish"], "end_turn")
                         md = {"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": None},
                               "usage": usage(st)}
-                        if getattr(getattr(gen, "profile", None), "is_dsv4", False):  # [dsv4-rel8-timings] (review L10)
+                        if getattr(getattr(gen, "profile", None), "is_dsv4", False) or TIMINGS:  # [dsv4-rel8-timings] (review L10) [timings-all]
                             md["timings"] = timings(st)
                         yield ev("message_delta", md)
                         yield ev("message_stop", {"type": "message_stop"})
@@ -5027,7 +5031,7 @@ def build_app(gen: Generator, args):
         out = {"id": mid, "type": "message", "role": "assistant", "model": model_name, "content": content,
                "stop_reason": "tool_use" if calls else stop_map.get(st["finish"], "end_turn"),
                "stop_sequence": None, "usage": usage(st)}
-        if getattr(getattr(gen, "profile", None), "is_dsv4", False):  # [dsv4-rel8-timings] (review L10)
+        if getattr(getattr(gen, "profile", None), "is_dsv4", False) or TIMINGS:  # [dsv4-rel8-timings] (review L10) [timings-all]
             out["timings"] = timings(st)
         return out
 
