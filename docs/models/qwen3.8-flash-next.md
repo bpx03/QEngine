@@ -69,12 +69,22 @@ from 455 to 580 tok/s on 3 cards and from 233 to 332 tok/s on 2 cards (October 3
 because short-request throughput is about 12 % lower (the indexer keys and block cache take VRAM from the experts).
 Details: [docs/advanced.md](../advanced.md#kv-cache-in-host-ram-flash-next).
 
+**Draft count on another card class.** Flash-Next has no drafter cost table to calibrate: the number of MTP drafts per
+step follows the draft head's confidence — `FLASH_MTP_CONF_KMIN` (`3`), `FLASH_MTP_TAU` (`0.60`),
+`FLASH_MTP_CONF_KMAX` (`5`) — and that trio is the thing to sweep when a verify row costs differently on your cards.
+Keep the prompt set fixed, sweep the three (or set `FLASH_MTP_CONF=0` and sweep the fixed count with `--mtp-k`;
+`FLASH_MTP_K` only caps what a request asks for), and keep the
+best; greedy text can move at near-ties because the verify width changes. `FLASH_CARD_CAL` is not a drafter table: it
+measures each card's speed at start-up (the `cards:` line) and feeds the pipeline split and the `FLASH_PAR=auto` pick,
+which is what heterogeneous cards need.
+
 ## Settings
 
 | setting | default | what it does |
 |---|---|---|
 | `FLASH_PAR` | `auto` | `auto`, `tp`, `pp`, `pptp` (experimental), `pp_prefill` (pipelined prefill, `tp` decode; 58 GB or more per card); see [Parallel mode](../hardware.md#parallel-mode-flash-next-flash_par) |
 | `FLASH_PAR_AUTO_P` | `8192` | prompt length `auto` weighs; `32768` favours long-prompt work |
+| `FLASH_CARD_CAL` | `1` | per-card speed calibration at start-up (the `cards:` line): feeds the pipeline split and the `FLASH_PAR=auto` pick on heterogeneous cards; `0` off |
 | `FLASH_COMM` | `auto` | prefill transfer path: `auto`, `p2p`, `ce`, `host` (also `pull` / `push`) |
 | `QE_DECODE_COMM` | `auto` | decode collectives: `auto` (timed on real decode steps at start-up, cached; keeps P2P or the host path per mode), `remeasure`, `p2p` (SM stores into the peers), `host` (the no-peer host path, the `QE_P2P=0` kernels, with peer access kept for prefill); also for the 27B |
 | `QE_COMM_CACHE` | `1` | start-up cache of the link probe and decode calibration: `0` off, `refresh` measure again |
