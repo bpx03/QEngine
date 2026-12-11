@@ -1407,6 +1407,8 @@ private:
     int blk_min_ = 8;                // shortest match used (FLASH_BATCH_LK_MIN)
     int *hdb_ = nullptr, *hnb_ = nullptr, *blkcnt_ = nullptr;  // per-slot histories [slots][max_ctx + 64], lengths
     unsigned long long* lkbb_ = nullptr;  // [MAXM] best match per segment
+    unsigned long long* lkc_ = nullptr;
+    unsigned long long* blkccnt_ = nullptr;
     int bnseg_ = 0;
     std::vector<int> bslots_;
     float* const* tab(int kind, int li) const;
@@ -1534,8 +1536,12 @@ private:
     unsigned take_nf() { const unsigned m = nf_pending_; nf_pending_ = 0; return m; }
     void put_nf(unsigned m) { nf_pending_ |= m; }  // (flags taken out by take_nf back; pipeline prefill flow)
     int batch_rps() const { return brps_; }
+    int corpus_head();
+    int corpus_scan_ = 1 << 21;
     int batch_row0(int i) const { return bsrow_h_[i]; }  // [q35-lookup] first row of segment i of the last batched step
     int batch_lk(int i) const { return blk_got_[i]; }    // long lookup drafts the last step found for segment i (0: none)
+    unsigned long long batch_corpus_picks();
+    int batch_picks();
     int blk_hi() const { return blk_hi_; }
     int blk_lmax() const { return blk_lmax_; }
     void dump_ikb(const char* path, int nb);
