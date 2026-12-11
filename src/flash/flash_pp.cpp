@@ -838,7 +838,8 @@ bool PpEngine::relay_row(int slot, std::vector<int>& row) const {
     return true;
 }
 void PpEngine::srv_decode(const std::vector<int>& slots, const std::vector<int>& bases, std::vector<int> lims, int k, int rounds,
-                          const std::function<bool(int, const int*, int, int*)>& cont, const SrvCon* con, std::vector<char>* bad) {
+                          const std::function<bool(int, const int*, int, int*)>& cont, const SrvCon* con, std::vector<char>* bad,
+                          const std::vector<int>* rs, std::vector<int>* lkm) {
     CHECK(!con || (slots.size() == 1 && rounds == 1), "flash pipeline: a constrained step is one slot, one round");
     touch();
     const int N = nstage(), c = (int)slots.size();
@@ -893,6 +894,8 @@ void PpEngine::srv_decode(const std::vector<int>& slots, const std::vector<int>&
             const int n = (int)g.idx.size();
             std::vector<int> sl(n), lm(n);
             for (int i = 0; i < n; i++) { sl[i] = slots[g.idx[i]]; lm[i] = lims[g.idx[i]]; }
+            std::vector<int> rr(n);
+            for (int i = 0; i < n; i++) rr[i] = (rs && (*rs)[g.idx[i]] > 0) ? (*rs)[g.idx[i]] : k + 1;
             std::vector<int> ss, rows;
             if (s + 1 < N)  // the state rows the last stage left (none after a host-side spec_init: every stage has it)
                 for (int x : sl)
@@ -911,15 +914,19 @@ void PpEngine::srv_decode(const std::vector<int>& slots, const std::vector<int>&
                 }
                 io(s, r, x, false, gi);
                 std::vector<int> o1((size_t)n * 64), c1(n);
-                x->batch_launch(sl.data(), bases.data(), lm.data(), n, k);
+                x->batch_launch(sl.data(), bases.data(), lm.data(), n, k, rs ? rr.data() : nullptr);
                 x->batch_finish(r ? o1.data() : g.out.data(), r ? c1.data() : g.cnt.data());
-                if (s + 1 == N) nfa.fetch_or(x->take_nf());
+                if (s + 1 == N) {
+                    nfa.fetch_or(x->take_nf());
+                    if (lkm && r == 0) for (int i = 0; i < n; i++) (*lkm)[g.idx[i]] = x->batch_lk(i);
+                }
             });
             if (s + 1 < N) { run(s + 1, gi); return; }
             if (const unsigned nf = nfa.load(); nf && bad)  // rows with non-finite values -> their slots
-                for (int i = 0; i < n && i * (k + 1) < 32; i++) {
+                for (int i = 0, off = 0; i < n && off < 32; i++) {
                     const unsigned rm = lm[i] + 1 >= 32 ? ~0u : ((1u << (lm[i] + 1)) - 1);
-                    if (nf & (rm << (i * (k + 1)))) (*bad)[g.idx[i]] = 1;
+                    if (nf & (rm << off)) (*bad)[g.idx[i]] = 1;
+                    off += rr[i];
                 }
             {
                 std::vector<int> rows((size_t)n * Worker::SPEC_ROW);
@@ -1000,6 +1007,7 @@ bool PpEngine::bg_run(const std::vector<BgReq>& req, int k, const std::vector<in
             b.group = best;
         }
         b.ahead = std::max(1, r.ahead);
+        b.rows = std::max(0, r.rows);
         b.room = std::max(b.room, r.room);
         if (!b.inflight && b.toks.empty()) {  // nothing ahead of the caller: its view of the slot is current
             b.rem = r.rem;
@@ -1008,8 +1016,8 @@ bool PpEngine::bg_run(const std::vector<BgReq>& req, int k, const std::vector<in
             b.room = r.room;
             b.stop = b.bad = false;
         }
-        if (b.stop && !b.bad && b.room_stop && b.pos + k + 3 <= b.room) b.stop = b.room_stop = false;  // more room now
-        b.park = (int)b.steps.size() >= b.ahead || (int)b.toks.size() + k + 1 > 64;
+        if (b.stop && !b.bad && b.room_stop && b.pos + std::max(k + 1, b.rows) + 2 <= b.room) b.stop = b.room_stop = false;  // more room now
+        b.park = (int)b.steps.size() >= b.ahead || (int)b.toks.size() + std::max(k + 1, b.rows) > 64;
     }
     for (int gi = 0; gi <= N; gi++) {
         BgGroup& g = bg_[gi];
@@ -1032,6 +1040,7 @@ PpEngine::BgTake PpEngine::bg_take(int slot, bool hold) {
     t.toks.swap(b.toks);
     t.steps.swap(b.steps);
     t.lims.swap(b.lims);
+    t.blks.swap(b.blks);
     t.bad = b.bad;
     t.stopped = b.stop;
     if (!b.member) return t;
@@ -1046,6 +1055,14 @@ PpEngine::BgTake PpEngine::bg_take(int slot, bool hold) {
 int PpEngine::bg_pos(int slot) const {
     std::lock_guard<std::mutex> lk(bmu_);
     return slot >= 0 && slot < (int)bs_.size() && bs_[slot].member ? bs_[slot].pos : -1;
+}
+bool PpEngine::bg_at_host(int slot) const {
+    std::lock_guard<std::mutex> lk(bmu_);
+    if (slot < 0 || slot >= (int)bs_.size()) return true;
+    const BgSlot& b = bs_[slot];
+    if (!b.member) return true;
+    if (b.inflight || !b.steps.empty() || !b.toks.empty()) return false;
+    return b.group < 0 || !bg_[b.group].running;
 }
 bool PpEngine::bg_active() const {
     std::lock_guard<std::mutex> lk(bmu_);
@@ -1089,6 +1106,7 @@ void PpEngine::bg_stop(const std::function<void(int, BgTake&)>& fn) {
             t.toks.swap(b.toks);
             t.steps.swap(b.steps);
             t.lims.swap(b.lims);
+            t.blks.swap(b.blks);
             t.bad = b.bad;
             t.stopped = b.stop;
             out.emplace_back(x, std::move(t));
@@ -1110,14 +1128,29 @@ void PpEngine::bg_task(int s, int gi) {
         }
         g.cur.clear();
         g.curlim.clear();
+        g.currows.clear();
         if (!bstop_)
             for (int x : g.mem) {
                 BgSlot& b = bs_[x];
                 if (b.park || b.stop) continue;
                 g.cur.push_back(x);
                 g.curlim.push_back(b.lim);
+                const int r0 = b.rows > 0 ? b.rows : bk_ + 1;
+                g.currows.push_back(std::max(std::min(r0, std::min(MAXP, b.lim + 1)), bk_ + 1));
                 b.inflight = true;
             }
+        {
+            int m = 0;
+            for (int r : g.currows) m += r;
+            while (m > MAXM) {
+                const size_t j = (size_t)(std::max_element(g.currows.begin(), g.currows.end()) - g.currows.begin());
+                if (g.currows[j] <= bk_ + 1) break;
+                const int cut = std::min(g.currows[j] - (bk_ + 1), m - MAXM);
+                g.currows[j] -= cut;
+                g.curlim[j] = std::min(g.curlim[j], g.currows[j] - 1);
+                m -= cut;
+            }
+        }
         if (g.cur.empty()) {
             g.running = false;
             bcv_.notify_all();
@@ -1139,13 +1172,18 @@ void PpEngine::bg_task(int s, int gi) {
     g.out.assign((size_t)n * 64, 0);
     g.cnt.assign(n, 0);
     std::atomic<unsigned> nfa{0};
+    std::vector<int> blks(n, 0);
     each(s, [&](int r, Worker* x) {
         if (!ss.empty()) x->spec_state_set(ss.data(), (int)ss.size(), srows.data());
         io(s, r, x, false, gi);
         std::vector<int> o1((size_t)n * 64), c1(n);
-        x->batch_launch(sl.data(), bbases_.data(), g.curlim.data(), n, bk_);
+        x->batch_launch(sl.data(), bbases_.data(), g.curlim.data(), n, bk_, g.currows.data());
         x->batch_finish(r ? o1.data() : g.out.data(), r ? c1.data() : g.cnt.data());
-        if (s + 1 == N) nfa.fetch_or(x->take_nf());
+        if (s + 1 == N) {
+            nfa.fetch_or(x->take_nf());
+            if (r == 0)
+                for (int i = 0; i < n; i++) blks[i] = x->batch_lk(i);
+        }
     });
     if (prof) {
         std::lock_guard<std::mutex> lk(bmu_);
@@ -1173,17 +1211,20 @@ void PpEngine::bg_task(int s, int gi) {
     {
         std::lock_guard<std::mutex> lk(bmu_);
         bst_.steps++;
-        for (int i = 0; i < n; i++) {
+        for (int i = 0, off = 0; i < n; i++) {
             BgSlot& b = bs_[sl[i]];
             const int c = g.cnt[i];
             const int* t = g.out.data() + (size_t)i * 64;
             b.toks.insert(b.toks.end(), t, t + c);
             b.steps.push_back(c);
             b.lims.push_back(g.curlim[i]);
+            b.blks.push_back(blks[i]);
             b.pos += c;
             b.inflight = false;
             const unsigned rmask = (g.curlim[i] + 1 >= 32 ? ~0u : ((1u << (g.curlim[i] + 1)) - 1));
-            const bool bad = i * rps < 32 && (nf & (rmask << (i * rps)));
+            const bool bad = off < 32 && (nf & (rmask << off));
+            off += g.currows[i];
+            const int nr = std::max(rps, std::min(b.rows > 0 ? b.rows : rps, MAXP));
             bool eos = false;
             for (int j = 0; j < c; j++) eos |= t[j] == EOS || t[j] == EOS + 2;
             if (b.rem >= 0) b.rem = std::max(0, b.rem - c);
@@ -1192,11 +1233,11 @@ void PpEngine::bg_task(int s, int gi) {
                 b.stop = true;
                 b.bad |= bad;
                 bst_.stops++;
-            } else if (b.pos + rps + 2 > b.room) {
+            } else if (b.pos + nr + 2 > b.room) {
                 b.stop = b.room_stop = true;
                 bst_.stops++;
             }
-            if ((int)b.steps.size() >= b.ahead || (int)b.toks.size() + rps > 64) {
+            if ((int)b.steps.size() >= b.ahead || (int)b.toks.size() + nr > 64) {
                 b.park = true;
                 bst_.parks++;
             }

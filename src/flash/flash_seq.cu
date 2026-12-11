@@ -22,6 +22,32 @@ namespace flash {
 
 constexpr size_t DREC_BYTES = (2 * 128 + 2) * 4;  // a recurrence input row (k, v, beta, decay): DREC floats, flash_kernels.cuh
 
+int Worker::corpus_head() {
+    if (!cn_d_ || ccap_ <= 0) return 0;
+    CUDA_CHECK(cudaSetDevice(dev_));
+    int v = 0;
+    if (cudaMemcpy(&v, cn_d_, sizeof v, cudaMemcpyDeviceToHost) != cudaSuccess) { cudaGetLastError(); return 0; }
+    return v < 0 ? 0 : (v > ccap_ ? ccap_ : v);
+}
+
+unsigned long long Worker::batch_corpus_picks() {
+    if (!blkccnt_) return 0ull;
+    CUDA_CHECK(cudaSetDevice(dev_));
+    unsigned long long v = 0ull;
+    CUDA_CHECK(cudaMemcpyAsync(&v, blkccnt_, sizeof v, cudaMemcpyDeviceToHost, st_));
+    if (cudaStreamSynchronize(st_) != cudaSuccess) { cudaGetLastError(); return 0ull; }
+    return v;
+}
+
+int Worker::batch_picks() {
+    if (!blkcnt_) return 0;
+    CUDA_CHECK(cudaSetDevice(dev_));
+    int v = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&v, blkcnt_, sizeof v, cudaMemcpyDeviceToHost, st_));
+    if (cudaStreamSynchronize(st_) != cudaSuccess) { cudaGetLastError(); return 0; }
+    return v;
+}
+
 int Worker::kv_rows(int ntok) const {
     if (ntok <= 0) return 0;
     const int full = ntok / p_.period, rem = ntok % p_.period - p_.own0;
@@ -304,7 +330,7 @@ void Worker::alloc_slots() {
     CUDA_CHECK(cudaHostAlloc((void**)&bem_h_, (size_t)MAXM * (MAXM + 2) * 4, cudaHostAllocMapped | cudaHostAllocPortable));
     memset(bem_h_, 0, (size_t)MAXM * (MAXM + 2) * 4);
     CUDA_CHECK(cudaHostGetDevicePointer((void**)&bem_, bem_h_, 0));
-    blk_ = env_int("FLASH_BATCH_LOOKUP", 1) && !p_.pp();  // (pipeline stages: lookup drafts not wired yet)
+    blk_ = env_int("FLASH_BATCH_LOOKUP", 1) && (!p_.pp() || env_int("FLASH_PP_LOOKUP", 0));
     blk_min_ = env_int("FLASH_BATCH_LK_MIN", blk_min_);
     // [q35-lookup] a match of >= FLASH_BLK_HI tokens gives the segment up to FLASH_BLK_LMAX lookup drafts (more rows than
     // the others) in its next batched step; 0: off (every segment k + 1 rows, as before)
@@ -317,7 +343,7 @@ void Worker::alloc_slots() {
     blk_hi_ = env_int("FLASH_BLK_HI", 0);
     blk_lmax_ = std::clamp(env_int("FLASH_BLK_LMAX", 16), 0, MAXP - 1);
 #endif
-    if (blk_ && ns > 1) {
+    if (blk_ && (ns > 1 || p_.pp())) {
         hdb_ = (int*)dalloc((size_t)ns * ((size_t)max_ctx_ + 64) * 4);
         hnb_ = (int*)dalloc((size_t)ns * 4);
         CUDA_CHECK(cudaMemset(hnb_, 0, (size_t)ns * 4));

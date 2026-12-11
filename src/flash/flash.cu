@@ -3316,7 +3316,7 @@ void Worker::alloc_state() {
     hist2_ = (int*)dalloc(8);
     CUDA_CHECK(cudaHostAlloc((void**)&em_h_, (MAXM + 2 + 32) * 4, cudaHostAllocMapped | cudaHostAllocPortable));
     memset(em_h_, 0, (MAXM + 2 + 32) * 4);
-    lk_avail_ = env_int("FLASH_LOOKUP", 1) && !g_lookup_off.load();  // device lookup drafts (0: off)
+    lk_avail_ = env_int("FLASH_LOOKUP", 1) && !g_lookup_off.load() && !p_.pp();  // device lookup drafts (0: off)
     lk_on_ = lk_avail_ && !dfl_;  // [q35-dfl-rev M1] the DFlash2 drafter: no lookup steps (its buffers stay for an MTP fallback)
     // [qfn-mtp-conf] defaults from the c=1 server-path sweep (wide 30-prompt set and an agent / code-edit set, graphs
     // warm): kmin 3 / tau 0.60 / kmax 5 wide 351.8 -> 368.6 tok/s, agent 478.3 -> 485.4; kmax 6-7 lose on the agent
@@ -3415,7 +3415,7 @@ void Worker::alloc_state() {
 #endif
     lk_lmax_ = env_set("FLASH_LK_LMAX") ? std::min(MAXP - 1, env_int("FLASH_LK_LMAX", 16)) : 16;
     lk_llo_ = std::min(lk_llo_, lk_lmax_);
-    if (lk_avail_) {
+    if (lk_avail_ || (p_.pp() && env_int("FLASH_CORPUS", 0) > 0)) {
         hd_ = (int*)dalloc((size_t)(max_ctx_ + 64) * 4);
         hn_d_ = (int*)dalloc(4);
         lkbest_ = (unsigned long long*)dalloc(8);
@@ -3439,8 +3439,15 @@ void Worker::alloc_state() {
             CUDA_CHECK(cudaMemset(cd_, 0xff, (size_t)(ccap_ + 64) * 4));  // -1: separator / empty
             cn_d_ = (int*)dalloc(4);
             CUDA_CHECK(cudaMemset(cn_d_, 0, 4));
+            corpus_scan_ = env_int("FLASH_CORPUS_SCAN", 1 << 21);
+            fprintf(stderr, "[flash] lookup corpus: %d tokens (%.1f MB VRAM), accumulates the finished replies%s\n",
+                    ccap_, (double)(ccap_ + 64) * 4 / 1048576.0, lk_avail_ ? "" : " (drafts off: pp stages)");
             lkbestc_ = (unsigned long long*)dalloc(8);
             CUDA_CHECK(cudaMemset(lkbestc_, 0, 8));
+            lkc_ = (unsigned long long*)dalloc((size_t)MAXM * 8);
+            CUDA_CHECK(cudaMemset(lkc_, 0, (size_t)MAXM * 8));
+            blkccnt_ = (unsigned long long*)dalloc(8);
+            CUDA_CHECK(cudaMemset(blkccnt_, 0, 8));
         }
     }
     CUDA_CHECK(cudaHostGetDevicePointer((void**)&em_, em_h_, 0));
@@ -11623,7 +11630,7 @@ void Worker::set_rope_chunk(int s, int i0, int m, const int* r3) {
 }
 
 void Worker::set_history(const int* ids, int n, int kfull) {
-    CHECK(!p_.pp(), "flash: pipeline stages (FLASH_PAR=pp / pp_prefill) do not support %s yet", "device lookup drafts (FLASH_LOOKUP)");
+    if (p_.pp()) return;
     CUDA_CHECK(cudaSetDevice(dev_));
     if (!lk_on_) return;
     CHECK(lk_kfull_ < 0 || lk_kfull_ == kfull, "flash lookup: MTP k changed (%d -> %d)", lk_kfull_, kfull);

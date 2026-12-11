@@ -191,7 +191,9 @@ class PpEngine {
     struct SrvCon { const int* drafts = nullptr; int nd = 0; const unsigned* mask = nullptr; int mrows = 1; };
     void srv_decode(const std::vector<int>& slots, const std::vector<int>& bases, std::vector<int> lims, int k, int rounds,
                     const std::function<bool(int, const int*, int, int*)>& cont, const SrvCon* con = nullptr,
-                    std::vector<char>* bad = nullptr);  // bad[i]: slot i's rows had non-finite values
+                    std::vector<char>* bad = nullptr,
+                    const std::vector<int>* rs = nullptr,
+                    std::vector<int>* lkm = nullptr);
     void relay_drop(int slot);
     // the last stage's speculative row of slot after its last step (relay cache; false: none since a host-side init)
     bool relay_row(int slot, std::vector<int>& row) const;
@@ -204,8 +206,8 @@ class PpEngine {
     // longer steps leaves after its step in flight. Every other use of the stages (all(), forward, srv_decode,
     // srv_submit, mtp_chain) stops the groups first through on_touch (the server's settle: buffered steps into the
     // slots' histories).
-    struct BgReq { int slot = 0, lim = 0, rem = -1, ahead = 1, room = 0, pos = 0; };
-    struct BgTake { std::vector<int> toks, steps, lims; bool bad = false, stopped = false; };
+    struct BgReq { int slot = 0, lim = 0, rows = 0, rem = -1, ahead = 1, room = 0, pos = 0; };
+    struct BgTake { std::vector<int> toks, steps, lims, blks; bool bad = false, stopped = false; };
     // start / update the members (the caller's slots of this call), launch idle groups; k: drafts per step (a change of k
     // or of a member's base needs bg_stop first); false: refused (k or bases differ while members exist)
     bool bg_run(const std::vector<BgReq>& req, int k, const std::vector<int>& bases);
@@ -213,6 +215,7 @@ class PpEngine {
     // waits for the next bg_run (a stop string may be near: the caller checks first), else it goes on at once
     BgTake bg_take(int slot, bool hold);
     int bg_pos(int slot) const;      // the slot's position on the devices (-1: not a member)
+    bool bg_at_host(int slot) const;
     bool bg_active() const;          // members exist
     // stop every group (steps in flight finish) and hand every member's buffer to fn; members cleared
     void bg_stop(const std::function<void(int, BgTake&)>& fn);
@@ -234,9 +237,10 @@ class PpEngine {
     struct BgSlot {
         bool member = false, park = false, leave = false, stop = false, inflight = false, bad = false, room_stop = false;
         int lim = 0, rem = -1, ahead = 1, room = 0, pos = 0, group = -1;
-        std::vector<int> toks, steps, lims;
+        int rows = 0;
+        std::vector<int> toks, steps, lims, blks;
     };
-    struct BgGroup { std::vector<int> mem, cur, curlim; bool running = false; std::vector<int> out, cnt; };
+    struct BgGroup { std::vector<int> mem, cur, curlim, currows; bool running = false; std::vector<int> out, cnt; };
     mutable std::mutex bmu_;
     std::condition_variable bcv_;
     std::vector<BgSlot> bs_;
