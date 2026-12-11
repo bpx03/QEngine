@@ -385,6 +385,12 @@ long sysconf(int name) {
 int getpagesize(void) { return (int)sysconf(_SC_PAGESIZE); }
 unsigned int sleep(unsigned int s) { Sleep(s * 1000u); return 0; }
 int usleep(unsigned long long us) { std::this_thread::sleep_for(std::chrono::microseconds(us)); return 0; }
+int nanosleep(const struct timespec* req, struct timespec* rem) {
+    if (rem) { rem->tv_sec = 0; rem->tv_nsec = 0; }
+    if (!req || req->tv_nsec < 0 || req->tv_nsec >= 1000000000L || req->tv_sec < 0) { errno = EINVAL; return -1; }
+    std::this_thread::sleep_for(std::chrono::seconds(req->tv_sec) + std::chrono::nanoseconds(req->tv_nsec));
+    return 0;
+}
 int gettid_qe(void) { return (int)GetCurrentThreadId(); }
 long readlink(const char*, char*, size_t) { errno = ENOSYS; return -1; }
 

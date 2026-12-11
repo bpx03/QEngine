@@ -168,6 +168,15 @@ def make_server(argv):
     got = {}
     fake_uv = types.ModuleType("uvicorn")
     fake_uv.run = lambda app, **k: got.update(app=app)
+    fake_uv.Config = lambda app, **k: types.SimpleNamespace(app=app)
+
+    class FakeUvServer:  # dsv4_app.main subclasses uvicorn.Server for its ready line: run() captures the app
+        def __init__(self, config):
+            self.config = config
+
+        def run(self):
+            got.update(app=self.config.app)
+    fake_uv.Server = FakeUvServer
     sys.modules["uvicorn"] = fake_uv
     orig = dsv4_app.Server
 

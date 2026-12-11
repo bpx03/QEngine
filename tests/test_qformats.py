@@ -937,8 +937,15 @@ def _plan_tiny_fn(src, target="qfn:int4", opts=None):
         qconv.FAMILY_OF_TYPE = old
 
 
+def _need_flash_backend():
+    """the Flash-family exact backend: absent in the Docker image (CPU modes only), where plan refuses it by design"""
+    if not os.path.exists(os.path.join(ROOT, "tools", "convert_flash_next.py")):
+        raise Skip("tools/convert_flash_next.py not in this tree (the Docker image ships the CPU modes only)", "flash")
+
+
 @case
 def plan_flash_exact_and_refusals():
+    _need_flash_backend()
     with tempfile.TemporaryDirectory() as td:
         ok = os.path.join(td, "ok")
         tiny_flash_autoround(ok)
@@ -1008,6 +1015,7 @@ def import_27b_golden_sha256():
 
 @case
 def flash_plan_review_refusals():
+    _need_flash_backend()
     with tempfile.TemporaryDirectory() as td:
         P_ = "model.language_model.layers."
         cases = (  # (extra tensors, needle)

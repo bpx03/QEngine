@@ -146,6 +146,14 @@ static inline int sigaction(int, const struct sigaction*, struct sigaction* old)
     if (old) memset(old, 0, sizeof *old);
     return 0;
 }
+// pthread_sigmask: only the fatal handler (gpu_diag.h, never installed here) calls it: a no-op
+#define SIG_BLOCK 0
+#define SIG_UNBLOCK 1
+#define SIG_SETMASK 2
+static inline int pthread_sigmask(int, const sigset_t*, sigset_t* old) {
+    if (old) old->bits = 0;
+    return 0;
+}
 
 // fcntl: only the memfd seals of the replica n-gram table use it (no memfd on Windows: that path is never taken)
 #define F_GET_SEALS 1034
@@ -199,6 +207,7 @@ int unsetenv(const char* name);
 long sysconf(int name);
 unsigned int sleep(unsigned int s);
 int usleep(unsigned long long us);
+int nanosleep(const struct timespec* req, struct timespec* rem);
 int gettid_qe(void);
 int malloc_trim(size_t pad);
 int qe_rename(const char* from, const char* to);  // POSIX rename: replaces an existing target, also one held open
