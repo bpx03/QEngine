@@ -26,9 +26,11 @@ struct Rank {
     // 0: not spare (an archived conversation; a resident with only its last turn end left). An archived conversation is a whole
     // re-prefill when it returns, a resident's checkpoint only when it branches (repro: protecting the states lost 12 archived ones)
     int spare = 0;
+    double back = 0;
 };
 inline bool goes_first(const Rank& a, const Rank& b) {
     if (a.spare != b.spare) return a.spare > b.spare;
+    if (a.back != b.back) return a.back > b.back;
     return a.used < b.used;
 }
 

@@ -444,6 +444,7 @@ struct Conv {
     double dk_ms = -1e18;
     bool dk_no = false;
     int turns = 0;                            // [dyn-slots-r1] starts of it (requests; a fork starts at 0): a warm idle one (slot_policy.h)
+    double t_back = 0;
 };
 
 // A pinned prefix (FLASH_PREFIX_GB): the KV rows [0, n) and the committed state at n of a system end (the server's
@@ -1420,11 +1421,26 @@ struct FE {
     }
     int prio_of(int s) const { return sl[s].conv ? sl[s].conv->prio : 0; }
     // ---- the one eviction order (kv_evict.h): least recently used, every conversation alike (user decision 2026-11-12)
-    static kve::Rank rank_of(const Conv& c) { return kve::Rank{c.used}; }
-    // the idle slot that leaves VRAM next (a generating one never does; not s, not `protect`); -1: none
+    static double back_key(const Conv& c) {
+        static const bool on = env_int("FLASH_RETURN_ORDER", 0) != 0;
+        static const double dflt = env_double("FLASH_RETURN_DEFAULT_S", 30.0);
+        if (!on) return 0;
+        const double now = now_ms() / 1e3, b = c.t_back > 0 ? c.t_back : c.t_used + dflt;
+        return b >= now ? b : now + (now - b);
+    }
+    static kve::Rank rank_of(const Conv& c) {
+        kve::Rank r{c.used};
+        r.back = back_key(c);
+        return r;
+    }
     int idle_victim(int s, const std::vector<int>& protect, bool any_region = false) const {
         int v = -1;
-        auto rank = [&](int i) { return sl[i].conv ? rank_of(*sl[i].conv) : kve::Rank{0}; };
+        auto rank = [&](int i) {
+            if (sl[i].conv) return rank_of(*sl[i].conv);
+            kve::Rank r{0};
+            r.back = 1e300;
+            return r;
+        };
         for (int i = 0; i < (int)sl.size(); i++) {
             if (i == s || (!any_region && !sl[i].cap) || sl[i].active || std::find(protect.begin(), protect.end(), i) != protect.end()) continue;
             if (v < 0 || kve::goes_first(rank(i), rank(v))) v = i;
@@ -1631,11 +1647,16 @@ struct FE {
         for (auto& q : sl)
             if (q.cap && q.active && !q.paused) act_hi = std::max(act_hi, q.base + q.cap);
         if (act_hi < 0) act_hi = np + 1;
-        std::vector<char> now1(sl.size(), 0);
+        std::vector<char> now1(sl.size(), 0), away(sl.size(), 0);
         std::vector<kve::IdleSlot> idle;
+        static const double Taway = env_double("FLASH_EC_RECLAIM_AWAY_S", 300.0);
         for (int i = 0; i < (int)sl.size(); i++)
             if (idle_slot(sl[i])) {
                 kve::IdleSlot x{i, sl[i].cap, (t - sl[i].idle_ms) / 1000.0, rank_of(*sl[i].conv), !fixed && !ram && sl[i].base >= act_hi};
+                if (Taway > 0 && !ram && sl[i].conv->t_back > 0 && sl[i].conv->t_back - t / 1000.0 > Taway && x.idle_s < T) {
+                    x.idle_s = T;
+                    away[i] = 1;
+                }
                 now1[i] = x.idle_s < T && kve::at_once(x, pressure, Tabove, above_min, np);
                 idle.push_back(x);
             }
@@ -1655,7 +1676,7 @@ struct FE {
             }
             bool written = q.synced || sync(i, 1 << 30, true, pressure ? ROOM_OLDER : ROOM_NONE);
             if (!q.conv) continue;
-            if (!written && now1[i]) continue;  // taken before its wait: it leaves only with its archive copy (review M1)
+            if (!written && (now1[i] || away[i])) continue;  // taken before its wait: it leaves only with its archive copy (review M1)
             if (!written && q.conv->parked > 0) continue;  // a parked reply leaves only with its copy (qfn_park_review M1)
             if (!written) {  // it does not fit: it stays in VRAM, or it is the first refused one and leaves anyway (any conversation)
                 if (!refused.leaves(pressure)) continue;
@@ -1841,6 +1862,7 @@ struct FE {
     // copies took up to the whole archive the host left next to the 4M pool, and older archived conversations went
     kve::Rank copy_rank(const Conv& c) const {
         kve::Rank r{c.used};
+        r.back = back_key(c);
         if (c.slot >= 0 && W[0]->kv_stream()) r.spare = !c.segs.empty() ? 2 : kve::spare_states(c) ? 1 : 0;
         return r;
     }
@@ -3146,6 +3168,7 @@ struct FE {
             x.turns = q.conv->turns;
             x.tokens = (long long)q.hist.size();
             x.used = rank_of(*q.conv).used;
+            x.back = rank_of(*q.conv).back;
         }
         return v;
     }
@@ -6101,7 +6124,9 @@ static int acquire_slot(FE* e, int n, const std::vector<int>& protect) {
             for (Worker* w : e->W) backed = backed && w->ss_backed(i);
             if (backed) cand.push_back(i);
         }
-        std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return kve::goes_first(FE::rank_of(*e->sl[a].conv), FE::rank_of(*e->sl[b].conv)); });
+        std::vector<kve::Rank> crank(e->sl.size());
+        for (int i : cand) crank[i] = FE::rank_of(*e->sl[i].conv);
+        std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return kve::goes_first(crank[a], crank[b]); });
         std::vector<slotp::FbCand> fc;
         for (int i : cand) {
             const Slot& q = e->sl[i];
@@ -6385,6 +6410,7 @@ static int start_begin(void* p, const int* ids, int n, int k, unsigned long long
     q.used = target->used = ++e->tick;
     e->last_idle_s = target->t_used > 0 ? FE::now_ms() / 1e3 - target->t_used : -1;
     target->t_used = FE::now_ms() / 1e3;
+    target->t_back = 0;
     if (!e->resume_mode) target->turns++;  // [dyn-slots-r1]
     target->affinity = affinity;
     if (!e->budget) {  // archive off: forget the conversations without a slot
@@ -8786,6 +8812,11 @@ int qe_probe_cached(void* p, const int* ids, int n) {
     FE::Src s = e->best(ids, n, false);
     if (!e->budget && s.c && !s.live) return 0;
     return s.L;
+}
+void qe_set_return(void* p, int slot, double seconds) {
+    FE* e = (FE*)p;
+    Slot& q = e->sl.at(e->batch_api ? slot : e->cs);
+    if (q.conv) q.conv->t_back = seconds > 0 ? FE::now_ms() / 1e3 + seconds : 0;
 }
 void qe_set_prio(void* p, int slot, int prio) {
     FE* e = (FE*)p;
