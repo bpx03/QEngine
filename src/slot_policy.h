@@ -87,6 +87,7 @@ struct SlotView {
     int turns = 0;            // requests of its conversation (fork lineage included)
     long long tokens = 0;     // tokens resident
     unsigned long long used = 0;  // last use tick: the one eviction order (kv_evict.h goes_first, LRU)
+    double back = 0;
     int res = 0;              // lent block: resident expert-cache groups in it (the grow pick)
     bool backed = true;       // [dyn-slots-r3] its block has memory (a lazy block is backed on its slot's first use)
 };
@@ -97,6 +98,10 @@ struct Scan {
     int v_any = -1;           // the LRU idle conversation's slot (any)
     int v_cold = -1;          // the LRU idle conversation's slot among the cold ones (not warm, not parked)
 };
+inline bool sv_first(const SlotView& a, const SlotView& b) {
+    if (a.back != b.back) return a.back > b.back;
+    return a.used < b.used;
+}
 inline Scan scan(const std::vector<SlotView>& v, double t_warm_s, long long warm_tokens) {
     Scan r;
     for (int i = 0; i < (int)v.size(); i++) {
@@ -110,8 +115,8 @@ inline Scan scan(const std::vector<SlotView>& v, double t_warm_s, long long warm
             continue;
         }
         if (!q.conv || q.active || q.protect) continue;
-        if (r.v_any < 0 || q.used < v[r.v_any].used) r.v_any = i;
-        if (q.parked <= 0 && !warm(q.idle_s, q.turns, q.tokens, t_warm_s, warm_tokens) && (r.v_cold < 0 || q.used < v[r.v_cold].used))
+        if (r.v_any < 0 || sv_first(q, v[r.v_any])) r.v_any = i;
+        if (q.parked <= 0 && !warm(q.idle_s, q.turns, q.tokens, t_warm_s, warm_tokens) && (r.v_cold < 0 || sv_first(q, v[r.v_cold])))
             r.v_cold = i;
     }
     return r;
@@ -203,7 +208,7 @@ inline int prearch_pick(const std::vector<SlotView>& v, double t_warm_s, long lo
         if (!q.conv || q.active || q.protect || q.parked > 0) continue;
         const bool cold = !warm(q.idle_s, q.turns, q.tokens, t_warm_s, warm_tokens);
         const bool early = q.tokens >= warm_tokens && q.idle_s >= t_warm_s / 2;
-        if ((cold || early) && (r < 0 || q.used < v[r].used)) r = i;
+        if ((cold || early) && (r < 0 || sv_first(q, v[r]))) r = i;
     }
     return r;
 }

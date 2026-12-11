@@ -1055,8 +1055,28 @@ static void test_drop_source() {
     EXPECT(d3.gone == 0 && d3.states == 0 && v2.size() == 1);
 }
 
+static void return_order_cases() {
+    kve::Rank soon{5}, away{9}, unknown{1};
+    soon.back = 100, away.back = 900;
+    EXPECT(kve::goes_first(away, soon));
+    EXPECT(!kve::goes_first(soon, away));
+    kve::Rank a{3}, b{7};
+    EXPECT(kve::goes_first(a, b));
+    kve::Rank sp{9};
+    sp.spare = 1;
+    EXPECT(kve::goes_first(sp, away));
+    std::vector<kve::IdleSlot> v(3);
+    v[0].slot = 0, v[0].idle_s = 40, v[0].rank = soon;
+    v[1].slot = 1, v[1].idle_s = 40, v[1].rank = away;
+    v[2].slot = 2, v[2].idle_s = 40, v[2].rank = unknown;
+    v[2].rank.back = 400;
+    const auto ord = kve::reclaim_order(v, false, 30.0, 256);
+    EXPECT(ord.size() == 3 && ord[0] == 1 && ord[1] == 2 && ord[2] == 0);
+}
+
 int main() {
     fixed_cases();
+    return_order_cases();
     std::mt19937 rng(12345);
     auto R = [&](int n) { return (int)(rng() % (unsigned)n); };
     long long ops = 0, drops = 0, forks = 0, cuts = 0, refused = 0;
