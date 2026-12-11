@@ -69,6 +69,7 @@ SIGS = {
     "qe_step_batch": (None, [c_void_p, P_int, c_int, P_int, P_int]),
     "qe_probe_cached": (c_int, [c_void_p, P_int, c_int]),
     "qe_set_prio": (None, [c_void_p, c_int, c_int]),
+    "qe_set_return": (None, [c_void_p, c_int, c_double]),
     "qe_num_pinned": (c_int, [c_void_p]),
     "qe_archive_more": (c_int, [c_void_p, c_i64]),
     "qe_persist": (None, [c_void_p]),
@@ -680,6 +681,10 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         """Eviction value of the slot's conversation: 0 finished, 1 normal, 2 main thread."""
         if "qe_set_prio" in self.fns:
             self.lib.qe_set_prio(self.h, int(slot), int(prio))
+
+    def set_return(self, slot, seconds):
+        if "qe_set_return" in self.fns:
+            self.lib.qe_set_return(self.h, int(slot), float(seconds))
 
     def probe_cached(self, ids):
         """Prompt tokens a start() of ids would resume from now (no side effects)."""
