@@ -803,7 +803,8 @@ struct FE {
         if (!t.steps.empty()) {
             q.synced = false;
             q.lk_stale = true; q.ck = -1;
-            q.bhist = -1;
+            q.bhist = q.bhist >= 0 ? q.bhist + (int)t.toks.size() : -1;
+            q.blk = t.blks.empty() ? 0 : t.blks.back();
         }
         if (out) {
             for (size_t i = 0; i < t.toks.size(); i++) out[i] = t.toks[i];
@@ -5089,7 +5090,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             pp_set_no_p2p();  // (QE_P2P=0: the stages' hop through pinned host memory too)
         if (par == flash_pp::Par::PP)  // (the micro-batch planner's host link)
             pp_set_h2d_probe(in.h2d / 1e9);
-        if (par == flash_pp::Par::PP && env_int("FLASH_LOOKUP", 1) && !g_lookup_off.load()) {
+        if (par == flash_pp::Par::PP && !env_int("FLASH_PP_LOOKUP", 0) && env_int("FLASH_LOOKUP", 1) && !g_lookup_off.load()) {
             g_lookup_off.store(true);  // (device lookup drafts: not on the stages)
             fprintf(stderr, "[qflash] FLASH_PAR=pp: lookup drafts off (not supported by the pipeline stages)\n");
         }
@@ -7419,9 +7420,59 @@ static int spec_step_impl(void* p, int* out) {
 // FLASH_PPB_ROUNDS1, default 2) steps per call while no prompt is being prefilled, so the pipeline fills and drains once
 // per call instead of once per step. A slot stops early at an end token, its limit (qe_set_limit), a stop risk
 // (qe_set_no_ahead: one step, the last is undoable as in TP), 64 tokens, or when its region has no room for more rows.
+static int brows(FE* e, const Slot& q, int kb, int& lim);
+static void brows_fit(std::vector<int>& rows, std::vector<int>& lims, int kb);
+
+namespace {
+struct LkStats {
+    unsigned long long steps = 0, lookup_steps = 0, drafts_offered = 0, drafts_accepted = 0;
+    unsigned long long rows = 0, match_sum = 0, match_max = 0, uploads = 0, upload_bytes = 0;
+};
+LkStats g_lkst;
+void lkstats_maybe_log(FE* e) {
+    static const int every = env_int("FLASH_LK_STATS_EVERY", 256);
+    static const bool on = env_int("FLASH_LK_STATS", 0) != 0;
+    static unsigned long long last_print = 0;
+    if (!on || every <= 0 || g_lkst.steps < last_print + (unsigned long long)every) return;
+    last_print = g_lkst.steps;
+    static LkStats prev;
+    LkStats w;
+    w.steps = g_lkst.steps - prev.steps;
+    w.lookup_steps = g_lkst.lookup_steps - prev.lookup_steps;
+    w.drafts_offered = g_lkst.drafts_offered - prev.drafts_offered;
+    w.drafts_accepted = g_lkst.drafts_accepted - prev.drafts_accepted;
+    w.rows = g_lkst.rows - prev.rows;
+    w.match_sum = g_lkst.match_sum - prev.match_sum;
+    w.uploads = g_lkst.uploads - prev.uploads;
+    w.upload_bytes = g_lkst.upload_bytes - prev.upload_bytes;
+    prev = g_lkst;
+    const double share = w.steps ? (double)w.lookup_steps / w.steps : 0.0;
+    const double acc = w.drafts_offered ? (double)w.drafts_accepted / w.drafts_offered : 0.0;
+    const double rows_per_step = w.steps ? (double)w.rows / w.steps : 0.0;
+    const double match_mean = w.lookup_steps ? (double)w.match_sum / w.lookup_steps : 0.0;
+    const int ch = e ? e->W[0]->corpus_head() : 0;
+    unsigned long long cpk = 0;
+    long long pk = 0;
+    int chh = 0;
+    if (e)
+        for (int r = 0; r < e->ng; r++) {
+            cpk += e->W[r]->batch_corpus_picks();
+            pk += e->W[r]->batch_picks();
+            if (r + 1 == e->ng) chh = e->W[r]->corpus_head();
+        }
+    static unsigned long long last_cpk = 0;
+    const unsigned long long wcpk = cpk - last_cpk;
+    last_cpk = cpk;
+    fprintf(stderr, "[lkstats] corpus=%d corpusf=%d picks=%lld corpus_picks=%llu steps=%llu lookup_share=%.3f offered=%llu accepted=%llu accept_rate=%.3f "
+                    "rows/step=%.2f match_mean=%.1f match_max=%llu uploads=%llu upload_mb=%.1f\n",
+            ch, chh, pk, wcpk, w.steps, share, w.drafts_offered, w.drafts_accepted, acc,
+            rows_per_step, match_mean, g_lkst.match_max, w.uploads, w.upload_bytes / 1048576.0);
+}
+}
 static void ppb_step(FE* e, const std::vector<int>& run, std::vector<int> lims, const std::vector<int>& idx, int kb, const int* slots, int n,
                      int* out, int* cnt) {
     const int nr = run.size();
+    static const bool pplk = env_int("FLASH_PP_LOOKUP", 0) != 0;
     if (kb == 0) {  // no drafts (k = 0): host-driven forwards through the stages, one slot at a time
         for (int j = 0; j < nr; j++) {
             Slot& q = e->sl[run[j]];
@@ -7457,17 +7508,39 @@ static void ppb_step(FE* e, const std::vector<int>& run, std::vector<int> lims, 
             hold[j] = q.noahead || q.want_drafts;  // stop strings: one step per call (the server checks the drafts first)
             const int ah = hold[j] ? 1 : ahmax;
             const int dp = std::max((int)q.hist.size(), e->ppb->bg_pos(run[j]));
-            const int need = std::min(e->ctx, dp + (ah + 1) * (kb + 1) + 2);
+            const int rw = pplk ? std::max(kb + 1, e->W[0]->blk_lmax() + 1) : kb + 1;
+            const int need = std::min(e->ctx, dp + (ah + 1) * rw + 2);
             e->ensure_region(run[j], need, prot);
         }
         std::vector<int> bases(e->sl.size());
         for (size_t s = 0; s < e->sl.size(); s++) bases[s] = e->sl[s].base;
+        std::vector<int> rows(nr, kb + 1);
+        if (pplk && kb > 0 && e->W[0]->batch_lookup()) {
+            static const int lkctx0 = env_int("FLASH_PP_LK_CTX", 0);
+            for (int j = 0; j < nr; j++) {
+                const int s = run[j];
+                Slot& q = e->sl[s];
+                if (q.bhist == (int)q.hist.size() + 1 || !e->ppb->bg_at_host(s)) continue;
+                std::vector<int> h = q.hist;
+                h.push_back(q.pending);
+                if (lkctx0 > 0 && (int)h.size() > lkctx0) h.erase(h.begin(), h.end() - lkctx0);
+                e->job = [&](int r) { e->W[r]->set_bhist(s, h.data(), (int)h.size()); };
+                e->run("ppb_step");
+                q.bhist = (int)q.hist.size() + 1;
+                q.blk = 0;
+                g_lkst.uploads++;
+                g_lkst.upload_bytes += (unsigned long long)h.size() * sizeof(int) * (unsigned long long)e->ng;
+            }
+            for (int j = 0; j < nr; j++) rows[j] = brows(e, e->sl[run[j]], kb, lims[j]);
+            brows_fit(rows, lims, kb);
+        }
         for (int j = 0; j < nr; j++) {
             Slot& q = e->sl[run[j]];
             PpEngine::BgReq& r = req[j];
             r.slot = run[j];
             r.rem = q.remain;
             r.lim = lims[j];
+            r.rows = rows[j];
             r.ahead = hold[j] ? 1 : ahmax;
             r.pos = (int)q.hist.size();
             r.room = std::min(e->ctx, q.cap * e->period - e->reserve);
@@ -7477,6 +7550,7 @@ static void ppb_step(FE* e, const std::vector<int>& run, std::vector<int> lims, 
             for (int j = 0; j < nr; j++) req[j].pos = (int)e->sl[run[j]].hist.size(), req[j].rem = e->sl[run[j]].remain;
             CHECK(e->ppb->bg_run(req, kb, bases), "flash pipeline: persistent decode refused after a settle");
         }
+        std::vector<int> em(nr, 0);
         for (int j = 0; j < nr; j++) {
             Slot& q = e->sl[run[j]];
             const int i = idx[j];
@@ -7493,6 +7567,24 @@ static void ppb_step(FE* e, const std::vector<int>& run, std::vector<int> lims, 
             }
             e->ppb_apply(run[j], t, out + i * 64, &cnt[i]);
             if (q.fault) cnt[i] = 0;
+            em[j] = cnt[i];
+        }
+        if (pplk) {
+            for (int j = 0; j < nr; j++) {
+                const Slot& q = e->sl[run[j]];
+                if (q.fault) continue;
+                const int l = std::max(0, q.blk);
+                g_lkst.steps++;
+                g_lkst.rows += (unsigned long long)rows[j];
+                g_lkst.match_sum += (unsigned long long)l;
+                if ((unsigned long long)l > g_lkst.match_max) g_lkst.match_max = (unsigned long long)l;
+                if (rows[j] > kb + 1) {
+                    g_lkst.lookup_steps++;
+                    g_lkst.drafts_offered += (unsigned long long)(rows[j] - 1);
+                    g_lkst.drafts_accepted += (unsigned long long)std::max(0, std::min(rows[j] - 1, em[j] - 1));
+                }
+            }
+            lkstats_maybe_log(e);
         }
         return;
     }
@@ -7520,13 +7612,35 @@ static void ppb_step(FE* e, const std::vector<int>& run, std::vector<int> lims, 
         return !eos && rem[j] != 0 && (int)steps[j].size() < rmax[j] && (int)toks[j].size() + kb + 1 <= 64;
     };
     std::vector<char> bad(nr, 0);
-    e->ppb->srv_decode(run, bases, lims, kb, R, cont, nullptr, &bad);
+    std::vector<int> rows(nr, kb + 1), lkm(nr, 0);
+    static const int lkctx = env_int("FLASH_PP_LK_CTX", 0);
+    if (pplk && kb > 0 && e->W[0]->batch_lookup()) {
+        for (int s : run) {
+            Slot& q = e->sl[s];
+            const int want = (int)q.hist.size() + 1;
+            if (q.bhist == want) continue;
+            std::vector<int> h = q.hist;
+            h.push_back(q.pending);
+            if (lkctx > 0 && (int)h.size() > lkctx) h.erase(h.begin(), h.end() - lkctx);
+            e->job = [&](int r) { e->W[r]->set_bhist(s, h.data(), (int)h.size()); };
+            e->run("ppb_step");
+            q.bhist = want;
+            q.blk = 0;
+            g_lkst.uploads++;
+            g_lkst.upload_bytes += (unsigned long long)h.size() * sizeof(int) * (unsigned long long)e->ng;
+        }
+        for (int j = 0; j < nr; j++) rows[j] = brows(e, e->sl[run[j]], kb, lims[j]);
+        brows_fit(rows, lims, kb);
+    }
+    e->ppb->srv_decode(run, bases, lims, kb, R, cont, nullptr, &bad, pplk ? &rows : nullptr, pplk ? &lkm : nullptr);
     for (int j = 0; j < nr; j++)  // non-finite rows: only their slots fail
         if (bad[j]) e->fault(run[j], "batch step (pipeline)", (int)e->sl[run[j]].hist.size());
+    if (pplk) lkstats_maybe_log(e);
     for (int j = 0; j < nr; j++) {
         Slot& q = e->sl[run[j]];
         const int i = idx[j];
         if (q.fault) { cnt[i] = 0; continue; }
+        const bool lkrows = pplk && kb > 0 && lkm[j] > kb;
         size_t at = 0;
         for (int m : steps[j]) {
             q.rb_pos = (int)q.hist.size();
@@ -7534,13 +7648,33 @@ static void ppb_step(FE* e, const std::vector<int>& run, std::vector<int> lims, 
             q.hist.push_back(q.pending);
             for (int t = 0; t + 1 < m; t++) q.hist.push_back(toks[j][at + t]);
             q.pending = toks[j][at + m - 1];
-            q.count_step(false, lims[j], m);
+            q.count_step(lkrows, lims[j], m);
+            if (lkrows) {
+                q.blk_last = lims[j];
+                q.blk_full = m - 1 >= lims[j];
+            }
             at += m;
         }
         q.synced = false;
         q.lk_stale = true; q.ck = -1;
-        q.bhist = -1;
+        q.bhist = (pplk && kb > 0 && e->W[0]->batch_lookup() && q.bhist >= 0) ? q.bhist + (int)toks[j].size() : -1;
+        q.blk = pplk ? lkm[j] : 0;
         q.remain = rem[j];
+        if (pplk) {
+            g_lkst.steps++;
+            g_lkst.rows += (unsigned long long)rows[j];
+            g_lkst.match_sum += (unsigned long long)lkm[j];
+            if ((unsigned long long)lkm[j] > g_lkst.match_max) g_lkst.match_max = (unsigned long long)lkm[j];
+            if (lkrows) {
+                g_lkst.lookup_steps++;
+                g_lkst.drafts_offered += (unsigned long long)(rows[j] - 1);
+                {
+                    const unsigned long long off = (unsigned long long)(rows[j] - 1);
+                    const unsigned long long em  = (unsigned long long)(toks[j].size() - 1);
+                    g_lkst.drafts_accepted += em < off ? em : off;
+                }
+            }
+        }
         for (size_t t = 0; t < toks[j].size(); t++) out[i * 64 + t] = toks[j][t];
         cnt[i] = (int)toks[j].size();
     }
@@ -7670,6 +7804,11 @@ static int brows(FE* e, const Slot& q, int kb, int& lim) {
     // to what the match found): a copy that breaks off early costs few rows (every row pulls experts for the batch)
     static const int l0 = env_int("FLASH_BLK_L0", 0);
     int L = q.blk;
+    if (e->ppb) {
+        const int nseg = std::max(1, (int)e->sl.size());
+        const int cap = std::max(kb, MAXM / nseg - 1);
+        if (L > cap) L = cap;
+    }
     if (l0 > 0) L = std::min(L, q.blk_full ? std::max(l0, 2 * q.blk_last) : l0);
     if (q.remain > 0) L = std::min(L, q.remain - 1);
     L = std::min(L, e->ctx - (int)q.hist.size() - 2);  // (near the context end: fewer drafts, never an early end)
@@ -7918,6 +8057,7 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
             e->job = [&](int r) { e->W[r]->set_bhist(s, h.data(), (int)h.size()); };
             e->run("qe_step_batch");
             q.bhist = want;
+            q.blk = 0;
         }
     // [k0-batch-bug] no drafts (--mtp-k 0): the single path is host-driven (forward), so nothing kept the slots' stash rows
     // (token, position, commit rows, n-gram pair) current and the batched k = 0 step started from stale / zero rows
