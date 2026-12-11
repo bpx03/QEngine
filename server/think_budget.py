@@ -565,10 +565,14 @@ def empty_reply(job, tail_tokens=8):
         return None
     # the real tag tokens (marked in job.text_mk, server/content_markers.py), not the same strings quoted as text
     text = getattr(job, "text_mk", "") or ""
-    call, end_tag = OUT_MARK + "tool_call>", OUT_MARK + "/think>"
+    is_hy4 = getattr(getattr(getattr(job, "gen", None), "profile", None), "is_hy4", False)
+    call = OUT_MARK + ("tool_call:opensource>" if is_hy4 else "tool_call>")
+    end_tag = OUT_MARK + ("/think:opensource>" if is_hy4 else "/think>")
     if not text and job.text_all:  # a job without the marked text (tests): the plain tags
-        text, call, end_tag = job.text_all, "<tool_call>", THINK_END
-    if call in text:
+        text = job.text_all
+        call = "<tool_call:opensource>" if is_hy4 else "<tool_call>"
+        end_tag = "</think:opensource>" if is_hy4 else THINK_END
+    if call in text or (is_hy4 and (OUT_MARK + "tool_calls:opensource>" in text or "<tool_calls:opensource>" in text)):
         return None
     tc = job.tc
     hs = getattr(tc, "hs", None)
