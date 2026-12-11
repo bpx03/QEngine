@@ -6,6 +6,7 @@ usage:
 One engine, one request at a time (requests queue up); prompt caching is automatic: every
 request is a full prompt and the engine reuses the longest cached prefix.
 """
+import atexit
 import os
 
 # First, before anything imports numpy: its OpenBLAS pool (one thread per CPU, the server does no BLAS work) would be alive
@@ -43,6 +44,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from agents import Tracker
 from qe_env import env_float, env_int, env_str, set_env
 import loop_guard
+from corpus_file import CorpusFile
 from content_markers import OUT_MARK, SENT, Markers, escape_out, mark, out_marks, unmark
 from engine import Engine, EngineRefused, SequenceFault, StartRefused, drain_logs
 import engine_stats
@@ -1508,6 +1510,16 @@ class Generator:
                                  lib_path=getattr(args, "engine_lib", None) or None,
                                  vocab=prof.vocab_size)
         self.dstats = engine_stats.DraftStats(self.engine)  # per-slot draft counters (qe_draft_stats)
+        self.corpus_file = CorpusFile.from_env()
+        if self.corpus_file is not None:
+            try:
+                n, bad = self.corpus_file.load(self.engine.add_corpus)
+            except Exception as ex:
+                n, bad = 0, 0
+                print(f"[corpus-file] load failed: {ex!r}", flush=True)
+            print(f"[corpus-file] loaded {n} replies from {self.corpus_file.path} ({bad} bad lines skipped)", flush=True)
+            self.corpus_file.start()
+            atexit.register(self.corpus_file.flush)
         asked = args.max_ctx  # review rel8 L5: the DSV4 default served at its static value is no "lowered" request
         if getattr(args, "max_ctx_model", False):  # [ink-ctx-cap] review L1: the model's limit, not a request
             asked = min(asked, self.engine.max_t)
@@ -2172,6 +2184,11 @@ class Generator:
             diag("REPLY_REPREFILLED", f"slot {job.slot} prompt {len(ids)} cached {job.reused} "
                  f"(src {job.src or 'live/snapshot'}): previous prompt {np_} + reply {no} matched "
                  f"but was computed again")
+    def corpus_add(self, ids):
+        self.engine.add_corpus(ids)
+        if self.corpus_file is not None:
+            self.corpus_file.append(ids)
+
     def remember_turn(self, prompt, out):
         """The engine's live state holds the tokens the model generated; re-tokenizing the reply
         when the client sends it back often gives other ids (merged whitespace, trimmed reasoning,
@@ -3845,8 +3862,14 @@ class Job:
             self.gen.engine.release(self.slot)
             if getattr(self, "client_gone", False):
                 self.gen.cancel_note(self, f"it generated ({getattr(self, 'n', 0)} tokens out)")
-            if keep_out is not None:
-                self.gen.engine.add_corpus(keep_out)
+            corpus_ids = keep_out
+            if corpus_ids is None and not self.cancelled() and not getattr(self.ids, "mm", None) and getattr(self, "text_all", ""):
+                try:
+                    corpus_ids = self.gen.tok.encode(self.text_all, add_special_tokens=False).ids
+                except Exception as ex:
+                    print(f"corpus: {ex!r}", flush=True)
+            if corpus_ids is not None:
+                self.gen.corpus_add(corpus_ids)
         return True
 
     def fail(self, ex):
@@ -5700,6 +5723,8 @@ def main():
         def handle_exit(self, sig, frame):
             if not gen.stopping:
                 gen.stop_requests()
+            if gen.corpus_file is not None:
+                gen.corpus_file.flush()
             super().handle_exit(sig, frame)
 
     # uvicorn (>= 0.29) re-raises the SIGTERM / SIGINT it caught once its run() ends, against the handlers that were
@@ -5718,6 +5743,8 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda n, f: hard_exit(128 + n))
     gen.metrics.save()
+    if gen.corpus_file is not None:
+        gen.corpus_file.flush()
     # uvicorn returns after SIGTERM / SIGINT: save the live conversations before exiting
     if args.disk_cache:
         t0 = time.time()

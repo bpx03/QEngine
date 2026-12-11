@@ -65,6 +65,7 @@ keep-alive and the log file are under [Failure handling](#failure-handling-and-h
 | `--served-name` | per model | the model id in the API |
 | `--host`, `--port`, `--metrics-port` | `127.0.0.1`, `8080`, `9393` | where the API and the monitoring listen (`--metrics-port 0` = off) |
 | `QE_PORT`, `QE_METRICS_PORT` (Docker) | `8080`, `9393` | the ports the API and the monitoring listen on inside the container (publish them with `-p`) |
+| `QE_CORPUS_FILE` | unset | A file that keeps the finished replies of the lookup corpus across restarts: one reply per line, appended every `QE_CORPUS_FLUSH_S` seconds (default 60) and at shutdown. At start the newest `QE_CORPUS_LOAD` replies (default 8192) go back into the engine. A torn last line is skipped; a file past four times `QE_CORPUS_LOAD` lines is rewritten at start with the newest ones. The engine keeps the replies only with `FLASH_CORPUS` above 0. The file holds token ids of replies, so it is created readable by its owner only. |
 | `QE_STEERING` (Docker) | `0` | `1`: the included steering vector is the default; `<name>`: that vector |
 
 ## Tuning
