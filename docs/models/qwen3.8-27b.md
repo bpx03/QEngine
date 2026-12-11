@@ -276,6 +276,13 @@ effort low, vision on): single-stream decode narrative / code 275 / 524 tok/s, p
 (first token 1.60 / 18.0 s); concurrency probe (greedy, 256-token prompts and replies): 312 / 575 / 848 / 999 tok/s
 total at 1 / 4 / 8 / 16 streams.
 
+**Single-stream numbers vary by setup.** The 27B tunes its GEMM tiles once, at the first start, and keeps the choices
+(since 2.2 also across upgrades that leave the GEMM code unchanged). A fresh tune can settle a few near-equal choices
+differently: the step time is the same, but the greedy text can differ slightly, and with it how often the drafts are
+accepted. On my 3 cards the one-stream concurrency probe gave about 315 or 370 tok/s with two tables that differ in one
+of 144 choices, at the same step time (December 11, 2026). Batched and prefill numbers are not affected beyond the
+usual run-to-run spread.
+
 **1.3.6** (November 15, 2026; 3 cards, P2P, defaults, DFlash2 loaded): single-stream decode narrative / code 278.7 /
 515.5 tok/s, prefill 10K / 90K 6,309 / 5,113 tok/s (5,769 / 4,784 right after other runs), 8 agents at
 once 1,129 tok/s (1,210 with `QE_PRESENCE_PENALTY=0`). With the club-3090 `bench.sh` settings: 281.2 / 507.0 tok/s,

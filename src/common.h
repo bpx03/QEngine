@@ -13,6 +13,11 @@
 struct QeDevOom : std::bad_alloc {
     const char* what() const noexcept override { return "out of device memory"; }
 };
+// [q4-two-small-r2fix] (review L1) two small cards: this rank's load stopped because the other rank ran out (g_small_abort);
+// a QeDevOom, so every catch and release path stays the same
+struct QeLoadAbort : QeDevOom {
+    const char* what() const noexcept override { return "load stopped: the other card ran out of device memory"; }
+};
 
 // Fatal errors (kernels/watchdog.cu): the shared abort word is raised first, so the peers' waits on
 // this GPU trap within milliseconds instead of spinning while the process ends; a collective timeout

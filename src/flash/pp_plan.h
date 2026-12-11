@@ -15,11 +15,13 @@
 // Nothing here assumes 2 or 3 cards: partitions, schedules and budgets take any N in [2, kLayers].
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -631,10 +633,109 @@ inline double tp_fixed_real(int n, int S, long long c) {
 // min(request, 32K) (KV in host RAM: no KV term); then the largest context that fits. 24 GB cards and several cards:
 // unchanged (user 12-06). (review L5) 18 GiB, not 20: 20 GB-class cards (RTX 4000 Ada, A4500, 3080 20 GB) keep the
 // 24 GB rules; they hold the dense part with room and nothing measured covers them in this mode.
+// [q4-two-small-r1] two cards (plain TP2): the same mode per rank when the smaller card is below 14 GiB (2 x 8 / 2 x 12 GB;
+// question 1): the calibrated fit with n = 2, lazy slots, the small cache policy, D3 off. 2 x 16 GB
+// keeps the 24 GB TP2 rules (every expert resident at 262K, 16 slots, DFlash2; user 12-06). vram_total: the smaller card's
+// total memory (small_card's argument; the reduction over the cards is smaller_card below)
 constexpr double kSmallVramBytes = 18.0 * 1073741824.0;
+constexpr double kSmallVram2Bytes = 14.0 * 1073741824.0;
+// [q4-two-small-r1fix] (review L3) the drafter from the memory the cards have, not their size: DFlash2 while the smaller
+// free memory is >= 9.4 GiB. Measured A-KF c=1, time for the code + narrative replies, DFlash2 vs MTP: 11.0 GiB free (2 x 12)
+// -5.3 %, 10.3 GiB free (11.6 GiB cards with a desktop) -4.5 %, 9.5 GiB free (9.8 GiB cards) -1.6 %; 7.0 GiB free (2 x 8)
+// MTP (R1: +13 % over master's DFlash2 with 16 slots). So a 12 GB card with a desktop keeps DFlash2, a 10 GB pair about
+// at the line, 8 GB pairs MTP ( "R1 review fixes")
+constexpr double kSmallDflFree = 9.4 * 1073741824.0;
+// [q4-small-drafter] one card: the same rule with its own line. One card holds every routed group (a TP rank half), so the
+// same free memory caches a smaller share and DFlash2's 6-row verify blocks miss more. Measured A-KF c=1 (code EN / PL,
+// math, 2 narratives, time-weighted, DFlash2 vs MTP): 7.0 GiB free (8 GB) -8.4 %, 11.0 GiB free
+// (12 GB) -6.6 %, 15.0 GiB free (16 GB) -0.8 % (code + math +2.4 %, prose -5.0 %). No one-card size wins, so the line
+// sits above the measured break-even: 16 GiB free, which no 16 GB card reaches (MTP on every small card, as before; cards
+// of 18 GiB or more leave the mode and keep DFlash2)
+constexpr double kSmallDflFree1 = 16.0 * 1073741824.0;
+inline double small_dfl_line(int ng) { return ng == 1 ? kSmallDflFree1 : kSmallDflFree; }
+inline bool small_dfl(int ng, double total, double free) {
+    return (ng == 1 || ng == 2) && std::min(total, free) >= small_dfl_line(ng);
+}
+// [q4-small-drafter] (issue #121) the start line's hint where FLASH_DFLASH=1 can pay on code: one card with 14 GiB free or
+// more (16 GB class: English code +11.7 %, math +7.9 %; Polish code -11.3 %, prose -4 to -6 %)
+inline bool small_dfl_code_hint(int ng, double free) { return ng == 1 && free >= 14.0 * 1073741824.0 && free < kSmallDflFree1; }
+// [q4-two-small-r1fix] (review L6) the card whose total decides small mode: the index of the smallest total (the first of
+// equal ones); a mixed pair gives the small card in either order
+inline int smaller_card(const std::vector<double>& totals) {
+    int k = 0;
+    for (int i = 1; i < (int)totals.size(); i++)
+        if (totals[i] < totals[k]) k = i;
+    return k;
+}
+// (review L6) the parallel modes that two small cards can run in small mode: plain TP2, or auto (the pick then stays on TP2,
+// small_par_override: PP2 has no Qwen4 decode path); PP x TP, pp and D3 (pp_prefill) do not
+inline bool small_plain_tp(Par par, bool pptp) { return (par == Par::TP || par == Par::AUTO) && !pptp; }
+inline Par small_par_override(Par picked, bool small) { return picked == Par::PP && small ? Par::TP : picked; }
+// (review L6) the drafter default: small mode takes MTP unless the pair keeps DFlash2 (small_dfl); else DFlash2
+inline int dfl_default_of(bool small, bool small_dfl_on) { return small && !small_dfl_on ? 0 : 1; }
+// [q4-two-small-r1fix] (review M2) a mixed pair (totals more than 1 GiB apart) in small mode without a user split: the expert
+// groups go to the cards in proportion to the room each has after the part without experts (free - fixed), clamped to
+// 30-70 % and rounded to 5 %, so both ranks hold about the same share of their groups (the TP step waits for the slower
+// rank; an even split left the small card's rank miss-bound and the big card's VRAM mostly idle). Equal cards: even (as
+// before; also the reduction order of the reference outputs). Returns the weights, empty = the default split
+// [q4-two-small-r2fix] (review L4) cards of one size (totals within 1 GiB) keep the even split even when their free memory
+// differs (a desktop on one card): measured with 1 GiB more free on GPU0, a split by room (65 / 35) lost on 2 x 8 GB (code /
+// narrative 193.7 / 174.0 vs 254.9 / 210.9 tok/s even) and was mixed on 2 x 12 GB (642.1 / 407.1 vs 657.3 / 379.9)
+// ( "R2 review fixes"); only mixed pairs split by room
+inline bool small_split_mixed(const std::vector<double>& totals) {
+    return totals.size() == 2 && std::fabs(totals[0] - totals[1]) > 1073741824.0;
+}
+inline std::vector<double> small_split(const std::vector<double>& totals, const std::vector<double>& free, double fixed) {
+    if (totals.size() != 2 || free.size() != 2) return {};
+    if (!small_split_mixed(totals)) return {};
+    const double r0 = std::max(0.0, free[0] - fixed), r1 = std::max(0.0, free[1] - fixed);
+    if (r0 + r1 <= 0) return {};
+    const double w0 = std::clamp(std::round(r0 / (r0 + r1) * 20.0) / 20.0, 0.3, 0.7);
+    if (std::fabs(w0 - 0.5) < 1e-9) return {};
+    return {w0, 1.0 - w0};
+}
+// [q4-two-small-r2fix] (review L6) FLASH_TEST_VRAM_GB (test only): card sizes in GiB, comma-separated, one per card in the
+// engine's device order (the last one for the cards past the list). An entry must be a finite number > 0 and nothing else
+// (spaces around it allowed); any other entry ("x", "8;16", "8 16", "0", "-1") is ignored (that card keeps its own size: 0
+// here) and listed in bad (1-based) for the start's log line. Was: a malformed entry silently took the one before it, and a
+// first entry of 0 hid the emulation of the cards after it from the log
+struct VramList {
+    std::vector<double> gb;
+    std::vector<int> bad;
+};
+inline VramList parse_vram_list(const char* s) {
+    VramList r;
+    if (!s || !*s) return r;
+    const std::string str(s);
+    size_t i = 0;
+    for (int k = 1;; k++) {
+        const size_t j = str.find(',', i);
+        std::string t = str.substr(i, j == std::string::npos ? std::string::npos : j - i);
+        while (!t.empty() && (t.back() == ' ' || t.back() == '\t')) t.pop_back();
+        size_t a = 0;
+        while (a < t.size() && (t[a] == ' ' || t[a] == '\t')) a++;
+        t = t.substr(a);
+        char* end = nullptr;
+        const double v = t.empty() ? 0.0 : strtod(t.c_str(), &end);
+        const bool ok = !t.empty() && end && *end == 0 && std::isfinite(v) && v > 0;
+        r.gb.push_back(ok ? v : 0.0);
+        if (!ok) r.bad.push_back(k);
+        if (j == std::string::npos) break;
+        i = j + 1;
+    }
+    return r;
+}
+inline double vram_list_at(const VramList& l, int idx) {
+    return l.gb.empty() ? 0.0 : l.gb[(size_t)std::clamp(idx, 0, (int)l.gb.size() - 1)];
+}
+inline bool vram_list_any(const VramList& l) {
+    for (double g : l.gb)
+        if (g > 0) return true;
+    return false;
+}
 inline bool small_card(int n, double vram_total) {
 #ifdef QE_Q35
-    return n == 1 && vram_total > 0 && vram_total < kSmallVramBytes;
+    return vram_total > 0 && ((n == 1 && vram_total < kSmallVramBytes) || (n == 2 && vram_total < kSmallVram2Bytes));
 #else
     (void)n, (void)vram_total;
     return false;
@@ -649,42 +750,171 @@ inline double small_os_margin() {
     return 0.0;
 #endif
 }
-inline double small_fixed(int S, long long c) { return tp_fixed_real(1, S, c) + small_os_margin(); }
+// (n: the TP ranks, one per card; [q4-two-small-r1] n = 2 plans each card's share, tp_fixed_real's 2-card calibration)
+inline double small_fixed(int S, long long c, int n = 1) { return tp_fixed_real(n, S, c) + small_os_margin(); }
 // [small-fix] FLASH_KV=ram: the KV pool's indexer keys stay in VRAM, 64 B per token and KV layer (IDX_HD 128 x 2 B / IDX_R
 // 4; KV layers = the QSA layers + MTP: Qwen4 11 -> 704 B). The device K / V arrays of one conversation's context (block
 // cache + expert-cache tail) are the KV term of tp_fixed_real, as in VRAM mode; the pool's keys past that context are extra
 inline constexpr double kv_ram_idx_tok() { return (kLayers / kQsaEvery + 1) * 64.0; }
 // the small-mode plan of S slots at context c; kv_pool > 0 (KV in host RAM): that pool's keys beyond c on top
-inline double small_need(int S, long long c, long long kv_pool = 0) {
-    return small_fixed(S, c) + (kv_pool > c ? kv_ram_idx_tok() * (double)(kv_pool - c) : 0.0);
+// ([q4-two-small-r2] n cards: each card's share, 1 / n: a TP rank owns `own` = period / n rows of every period, so its
+// pool rows and their indexer keys are the pool's 1 / n (Worker::alloc_state: rows_ = ceil(pool / period) x own); the
+// rounding to whole periods is at most one period's keys, 0.36 MB per card. Was: the keys whole per card, an upper bound)
+// ([q4-two-small-r2fix] review N4: that rounding is charged too: a rank's 512 rows of one more period, kKvRamOwnRows)
+constexpr double kKvRamOwnRows = 512.0;
+inline double small_need(int S, long long c, long long kv_pool = 0, int n = 1) {
+    return small_fixed(S, c, n) + (kv_pool > c ? kv_ram_idx_tok() * ((double)(kv_pool - c) / std::max(1, n) + kKvRamOwnRows) : 0.0);
 }
+// [q4-two-small-r2] the retry's context after a load-time out of memory in small mode (qe_create small_step): one step of 1/8
+// (at least 8,192 tokens, multiples of 8,192, down to min(8192, c0)) as before, or, when the load told how many bytes per card it
+// was short (g_small_short: the expert budget found less than its margin free), at least that much less context at the fit's
+// per-token bytes per card (tok_b, the KV slope of tp_fixed_real; the real slope is larger, ~7.0 vs 6.1 KB per token per card on
+// two cards, so the step lands a little lower than needed rather than one try short)
+inline double small_tok_bytes(int n) { return tp_fixed_real(std::max(1, n), 1, 1LL << 20) / (double)(1LL << 20) - tp_fixed_real(std::max(1, n), 1, 0) / (double)(1LL << 20); }
+// [q4-two-small-r2fix] (review L3) the same with the fit's own need(c) per card (bytes): the largest context (a multiple of
+// 8,192, at least min(8192, c0)) whose need is at least short_b below need(c0). KV in host RAM the VRAM freed per token is not
+// the KV slope of VRAM mode (the pool's indexer keys follow the slots' contexts), so the step uses that mode's need
+template <class Need>
+inline long long small_retry_ctx_need(long long c0, double short_b, Need need) {
+    const long long cmin = std::min<long long>(8192, c0);
+    long long c1 = c0 > cmin ? std::max<long long>(cmin, (c0 - std::max<long long>(c0 / 8, 8192)) / 8192 * 8192) : c0;
+    if (short_b > 0 && c0 > cmin) {
+        const double n0 = need(c0);
+        long long c = (c0 - 1) / 8192 * 8192;
+        while (c > cmin && n0 - need(c) < short_b) c -= 8192;
+        c1 = std::min(c1, std::max(c, cmin));
+    }
+    return c1;
+}
+inline long long small_retry_ctx(long long c0, double short_b, double tok_b) {
+    if (!(tok_b > 0)) short_b = 0;
+    return small_retry_ctx_need(c0, short_b, [tok_b](long long c) { return tok_b * (double)c; });
+}
+// [q4-two-small-r2fix] (review L3) a retry after a measured shortfall aims this much above it (per card), so the next load keeps
+// some room for resident groups and the prefill staging ring instead of landing at zero groups and no ring
+constexpr double kSmallRetryRoomB = 256.0 * 1048576.0;
+// [q4-two-small-r2fix] (review L7) qe_create's retry step (small_step), pure: the next context and slot count after a load-time
+// out of memory in small mode, or stop (the clean exit 3). c0 / s0: this attempt's; retry: the retries done before this one;
+// short_b: the bytes per card the load was short (0: unknown, an out of memory somewhere in the load); need(c): the fit's bytes
+// per card at context c with s0 slots. A measured shortfall lowers the context by it + kSmallRetryRoomB and keeps the slots;
+// with no lower context (the floor) the slots go down (one card: 1; two cards: half); an unknown shortfall takes 1/8 and from the
+// second retry fewer slots. FLASH_MAX_SEQS (slots_fixed): the slots never change
+struct SmallRetry { long long ctx; int slots; bool stop; };
+template <class Need>
+inline SmallRetry small_retry_step(long long c0, int s0, int retry, double short_b, bool slots_fixed, int ng, Need need) {
+    const long long c1 = small_retry_ctx_need(c0, short_b > 0 ? short_b + kSmallRetryRoomB : 0.0, need);
+    const int s_low = ng == 2 ? std::max(1, s0 / 2) : 1;
+    const int s1 = !slots_fixed && (c1 == c0 || (short_b <= 0 && retry + 1 >= 2)) ? s_low : s0;
+    return {c1, s1, retry >= 8 || (c1 == c0 && s1 == s0)};
+}
+// [q4-two-small-r1fix] (review H1) the two-rank load gate of qe_create (two small cards, one load thread per card): every rank
+// arrives once per attempt; the last to arrive runs f(any rank ran out, bytes freed so far) while the others wait, then all go
+// on with that answer. A generation counter guards against spurious wake-ups. ([q4-two-small-r2fix] review L7: moved here from
+// qe_create, unit-tested with threads)
+struct RankGate {
+    std::mutex m;
+    std::condition_variable cv;
+    int n = 0, arrived = 0;
+    unsigned gen = 0;
+    bool any = false, res = false;
+    size_t freed = 0;
+    template <class F>
+    bool sync(bool oom, size_t fr, F&& f) {
+        std::unique_lock<std::mutex> lk(m);
+        any = any || oom;
+        freed += fr;
+        const unsigned g = gen;
+        if (++arrived == n) {
+            res = any;
+            f(res, freed);
+            arrived = 0;
+            any = false;
+            if (!res) freed = 0;
+            gen++;
+            cv.notify_all();
+            return res;
+        }
+        cv.wait(lk, [&] { return gen != g; });
+        return res;
+    }
+};
+// [q4-two-small-r2fix] (review L2 / L7 / N1) the expert budget's decision in small mode with the retry armed
+// (Worker::load_deferred_groups): avail_b = the free memory at the budget minus the margin and the per-layer tables (bytes;
+// below 0: not even zero resident groups keep the margin free). Short: stop the load with the bytes short (the retry goes
+// lower); Floor: go on below the margin (nothing lower to try). At the lowest context (max_ctx <= 8,192) fewer slots are the
+// lower step while the slots are more than one, not FLASH_MAX_SEQS and not lazy (lazy blocks cost no VRAM at load)
+enum class SmallBudget { Ok, Short, Floor };
+inline SmallBudget small_budget_check(double avail_b, long long max_ctx, int slots, bool slots_fixed, bool lazy) {
+    if (avail_b >= 0) return SmallBudget::Ok;
+    if (max_ctx > 8192) return SmallBudget::Short;
+    if (slots > 1 && !slots_fixed && !lazy) return SmallBudget::Short;
+    return SmallBudget::Floor;
+}
+// [q4-two-small-r2fix] (review M3) the bytes the prefill staging ring leaves free (it takes only what is free above them) in small
+// mode where the budget could not hold the ring's bytes (fewer resident groups than the ring): the whole margin where the memory
+// was short (squeezed: the check above found less than the margin + tables) and in the disk tier (R5b's ring, measured with R2's
+// rule); else only what FLASH_EC_MARGIN_MB asks above its default 256 (user_extra_b: room for a desktop), so a normal start
+// takes the ring as before R2 (R2's full margin cut one 8 GB card's ring 2 x 1,024 -> 2 x 869 groups: 32K first token 5.0 -> 6.9 s)
+inline long long small_ring_keep(bool small, bool ring_on, bool disk, bool squeezed, long long nres0, long long ring, long long margin_b,
+                                 long long user_extra_b) {
+    if (!small || !ring_on || nres0 >= ring) return 0;
+    return disk || squeezed ? margin_b : std::max(0LL, user_extra_b);
+}
+// [q4-two-small-r2fix] (review M2) the load margin the small-mode fit holds without planning it: the calibrated part without
+// experts (tp_fixed_real) leaves more free at the expert budget than the load's default margin (496 MB: FLASH_EC_MARGIN_MB 256 +
+// 112 MB for the GPU mappings of a 56 GB archive plan + 128 MB of graph room) needs. Measured on the tightest start, one 8 GB card
+// fitted to 57,344 tokens: 757 resident groups + a 2 x 1,024-group staging ring (1,085 MiB) above that margin; and
+// FLASH_EC_MARGIN_MB=1024 (1,264 MB in all) there loads without a retry (0 resident groups, the ring cut to keep the margin).
+// A margin up to 1,264 MB therefore comes out of the resident groups and the ring, as before; above it the fit plans the
+// difference before the load, so the load does not stop at its budget for a retry (FLASH_EC_MARGIN_MB=2048 for a desktop card).
+// (Charging every MB above 496 cost 2 x 8 GB 90,112 tokens of context at FLASH_EC_MARGIN_MB=256,1024 and refused one 8 GB card)
+constexpr double kSmallFitMarginMb = 1264.0;
+inline double small_margin_extra(double margin_mb) { return std::max(0.0, margin_mb - kSmallFitMarginMb) * 1048576.0; }
 // KV in host RAM, small mode: the pool the fit plans at context c with S slots: at least the slots' contexts (S x c, so
 // the keys of every slot's context are planned), at most the pool asked for
 inline long long small_kv_pool(int S, long long c, long long asked) { return std::max<long long>(c, std::min<long long>(asked, (long long)S * c)); }
-inline int small_card_slots(double free, long long ctx, bool kv_ram = false) {
+// [q4-two-small-r2fix] (review L7) the KV=ram pool after the fit: what the VRAM left at the context holds of its keys (left
+// bytes per card; each of n cards holds 1 / n of the keys), at most the pool asked for
+inline long long small_kv_pool_cap(long long asked, long long p0, double left, int n) {
+    return std::min<long long>(asked, p0 + (long long)(std::max(0.0, left) * std::max(1, n) / kv_ram_idx_tok()));
+}
+// [q4-two-small-r1fix] (review M1) two cards, KV in VRAM: 16 / 8 slots when every slot's block fits at the whole requested
+// context with 2 GB left for the expert cache (2 x 12 GB: 16 at 262,144, as the TP2 rules gave it), so a server with more
+// than 4 conversations does not queue; else (2 x 8 GB: 8 slots would leave nothing) the one-card rule. The idle slots'
+// blocks are lent to the expert cache (measured in "R1 review fixes")
+constexpr double kSmall2SlotRoom = 2e9;
+inline int small_card_slots(double free, long long ctx, bool kv_ram = false, int n = 1) {
+    if (n == 2 && !kv_ram)
+        for (int s : {16, 8})
+            if (small_need(s, ctx, 0, n) + kSmall2SlotRoom <= free) return s;
     const long long c = std::min<long long>(ctx, 32768);
     for (int s : {4, 2})
-        if (small_need(s, c, kv_ram ? (long long)s * c : 0) <= free) return s;
+        if (small_need(s, c, kv_ram ? (long long)s * c : 0, n) <= free) return s;
     return 1;
 }
 // (review L6) the one decision of qe_create and flash_run: on (and the slot pick, 0 = FLASH_MAX_SEQS decides) or off
 // with the reason for the log. kv_ram: the KV pool in host RAM (slot pick without the KV term, review M1); slots_env:
 // FLASH_MAX_SEQS when set (else 0). ([small-fix] review L11: the retry steps live in qe_create's small_load_retry)
+// ([q4-two-small-r1] ng: the TP ranks (cards); total / free: the smaller card's; plain_tp: the parallel mode is plain TP
+// (two cards: not D3 / pp / pptp))
 struct SmallPick {
     bool on = false;
     int slots = 0;
+    bool dflash = false;  // [q4-two-small-r1] the DFlash2 drafter stays the default (two cards, small_dfl)
     const char* why = "";
 };
 inline SmallPick small_vram_pick(bool qwen4, bool env_on, int ng, bool kv_ram, double total, double free, long long ctx,
-                                 int slots_env) {
+                                 int slots_env, bool plain_tp = true) {
     SmallPick p;
     if (!qwen4) { p.why = "Flash-Next build (the mode is Qwen4-only)"; return p; }
     if (!env_on) { p.why = "FLASH_SMALL_VRAM=0"; return p; }
-    if (ng != 1) { p.why = "more than one card"; return p; }
-    if (!small_card(1, total)) { p.why = "the card has 18 GiB or more"; return p; }
+    if (ng > 2) { p.why = "more than two cards"; return p; }
+    if (ng == 2 && !plain_tp) { p.why = "two cards not in plain TP2"; return p; }
+    if (!small_card(ng, total)) { p.why = ng == 2 ? "the smaller card has 14 GiB or more" : "the card has 18 GiB or more"; return p; }
     p.on = true;
+    p.dflash = small_dfl(ng, total, free);
     // ([small-fix] KV in host RAM: the same fit as KV in VRAM plus the pool's indexer keys, small_need)
-    if (slots_env <= 0) p.slots = small_card_slots(free, ctx, kv_ram);
+    if (slots_env <= 0) p.slots = small_card_slots(free, ctx, kv_ram, ng);
     return p;
 }
 // [dyn-slots-r3fix] (dyn_slots_r3_review M1 / L9) the context fit of qe_create, pure: the largest context <= ctx (steps of 1/8,

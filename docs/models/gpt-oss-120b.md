@@ -97,6 +97,10 @@ about 11 s after start with the files in the page cache.
   differently. The text is equally valid either way; requests that start from the same server state give the same
   reply.
 - Context per conversation: 131,072 tokens (the model's own limit, `--max-ctx`); the pool is shared by all slots.
+- The weights take nearly all of each 24 GB card, and the engine does not start with a smaller pool when a card has
+  less free memory: it stops with `only 0 context rows fit in the free VRAM`. A desktop on one of the cards that uses
+  about 1.6 GB still fit on my machine; about 2.7 GB did not (`--chunk` / `GPTOSS_CHUNK` lower does not help then). Close
+  the programs on that card, or run the desktop on another card.
 
 ## Docker
 

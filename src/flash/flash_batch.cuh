@@ -1039,7 +1039,8 @@ void Worker::batch_finish(int* out, int* cnt) {
     {
         float ms;
         CUDA_CHECK(cudaEventElapsedTime(&ms, ev0_, ev1_));
-        bgpu_ms_.push_back(ms);
+        bgpu_last_ = ms;
+        bsteps_++;
         static const bool bgap = env_int("FLASH_BGAP", 0);  // (diagnostic) GPU idle between consecutive batched steps
         if (bgap) {
             if (!ev1p_) CUDA_CHECK(cudaEventCreate(&ev1p_));
@@ -1086,7 +1087,7 @@ void Worker::batch_finish(int* out, int* cnt) {
     lpb_last_ = false;
     nf_check("batch step", 0);
     static const bool js = env_int("FLASH_JOBSTAT", 0);
-    if (js && bgpu_ms_.size() % 50 == 0) {  // mean expert-group jobs per MoE call on this card, by row count
+    if (js && bsteps_ % 50 == 0) {  // mean expert-group jobs per MoE call on this card, by row count
         unsigned long long st[MAXM + 1][2];
         CUDA_CHECK(cudaMemcpyFromSymbol(st, g_jobstat, sizeof st));
         std::string o;

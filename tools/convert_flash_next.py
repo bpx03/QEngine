@@ -37,7 +37,7 @@ Environment:
                        shards are not linked. Needed for a non-BF16 (e.g. FP8) n-gram source.
   QE_CONV_THREADS=N    torch threads per layer worker (default 6)
 """
-import argparse, glob, json, os, re, shutil, sys, time
+import argparse, json, os, re, shutil, sys, time
 import multiprocessing
 from concurrent.futures import ProcessPoolExecutor
 
@@ -110,7 +110,7 @@ class Src:
     get() returns torch tensors, q() the layer's view for its readers"""
     def __init__(self, d):
         self.d = d
-        self.q = qst.Source(d, files=sorted(os.path.basename(f) for f in glob.glob(os.path.join(d, "*.safetensors"))))
+        self.q = qst.Source(d, files=qst.tensor_files(d))  # (converter assets qengine_*.safetensors left out)
         self.where = {k: os.path.join(d, f) for k, f in self.q.where.items()}
 
     def get(self, k):
@@ -732,7 +732,17 @@ def main():
         for k, f in json.load(open(os.path.join(a.index_from, "model.safetensors.index.json")))["weight_map"].items():
             if k not in wmap and not f.startswith("layer-"):
                 wmap[k] = f
-    json.dump({"metadata": {}, "weight_map": wmap}, open(idx_path, "w"), indent=1)
+    # the index lists what the files hold (qformats/index.py: linked calibrated expert files and the n-gram shards were
+    # missing, entries no file holds stayed); an entry whose file is not in DST points nowhere and is dropped (review
+    # L6 of R6: e.g. --index-from entries with --skip-base): rebuild the index once those files are in place
+    from qformats import index as qindex
+    full, _ = qindex.rebuild(a.dst, wmap)
+    gone = sorted({f for k, f in wmap.items() if k not in full and not os.path.exists(os.path.join(a.dst, f))})
+    if gone:
+        print(f"index: entries for {len(gone)} files not in {a.dst} left out ({', '.join(gone[:4])}"
+              f"{' ...' if len(gone) > 4 else ''}); after adding them: qengine_convert.py index {a.dst} --write",
+              flush=True)
+    qindex.write(idx_path, full)
     json.dump(report, open(rep_path, "w"), indent=1)
     print(f"done in {time.time() - t0:.0f}s")
 

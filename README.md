@@ -19,12 +19,16 @@ needs only the NVIDIA driver ([Windows](docs/windows.md)); the other models are 
 C++/CUDA engines are built as shared libraries; the Python server loads them and handles the API, tool calls,
 structured output, scheduling and caching.
 
+**Community benchmarks:** results from people running QEngine on their own cards (RTX 3090, RTX 4090, 16 GB RTX 5080, CMP 170HX,
+4- and 6-card setups and more) are in [Discussions → Benchmarks](https://github.com/bpx03/QEngine/discussions/categories/benchmarks).
+Post yours there too: cards, setup, model, numbers.
+
 ## Models
 
 | model | cards | weights | single-stream decode, narrative / code (tok/s) | prefill, 10K / 90K-token prompt (tok/s) | quality against a reference |
 |---|---|---|---:|---:|---|
 | [Qwen3.8-Flash-Next](docs/models/qwen3.8-flash-next.md) | 2 or more (tuned for 3 and 2) | [bpx03/Qwen3.8-Flash-Next-QEngine](https://huggingface.co/bpx03/Qwen3.8-Flash-Next-QEngine) | 320 / 454 | 8,254 / 8,390 | next-token KL 0.114 against BF16, top-1 agreement 89.6 % |
-| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1 × 24 GB, or 2 (P2P not needed); one 8-16 GB card in small-VRAM mode (slower) | A-KF (recommended, 1.7.3+): [bpx03/Qwen4-35B-A3B-KF4-DenseINT8-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-KF4-DenseINT8-QEngine); A-INT6 (highest quality, 2 cards): [bpx03/Qwen4-35B-A3B-INT6-DenseINT8-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT6-DenseINT8-QEngine); A: [bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine); B (fastest): [bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine); [which one](docs/models/qwen4-35b-a3b.md#checkpoints) | A-KF: 2 cards 391 / ~600, 1 card 293 / 452 (A-INT6, 2 cards: 368 / 563; B: 442 / 659) | 2 cards (D3): ~17,000 / ~18,300 (time to first token 0.54-0.62 / 4.71-5.20 s); 1 card: 10,890 / 9,774 | next-token KL against BF16: A-KF 0.072, A-INT6 0.041, A 0.088, B 0.131 |
+| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1 × 24 GB, or 2 (P2P not needed); one 8-16 GB card or two cards whose smaller one has 8-12 GB in small-VRAM mode (slower) | A-KF (recommended, 1.7.3+): [bpx03/Qwen4-35B-A3B-KF4-DenseINT8-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-KF4-DenseINT8-QEngine); A-INT6 (highest quality, 2 cards): [bpx03/Qwen4-35B-A3B-INT6-DenseINT8-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT6-DenseINT8-QEngine); A: [bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine); B (fastest): [bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine); [which one](docs/models/qwen4-35b-a3b.md#checkpoints) | A-KF: 2 cards 394 / 588, 1 card 292 / 450 (A-INT6, 2 cards: 368 / 563; B: 442 / 659) | A, 2 cards (D3): ~17,000 / ~18,300 (time to first token 0.54-0.62 / 4.71-5.20 s); A, 1 card: 10,890 / 9,774; A-KF, 2 cards (D3): time to first token 0.59-0.62 / 5.06-5.19 s | next-token KL against BF16: A-KF 0.072, A-INT6 0.041, A 0.088, B 0.131 |
 | [Qwen3.8-27B](docs/models/qwen3.8-27b.md) | 3 (tuned), 2, 1 as an experiment | [RedHatAI/Qwen3.8-27B-INT4](https://huggingface.co/RedHatAI/Qwen3.8-27B-INT4) plus its MTP head; INT8 opt-in: [bpx03/Qwen3.8-27B-INT8-QEngine](https://huggingface.co/bpx03/Qwen3.8-27B-INT8-QEngine) | 275 / 524 | 6,188 / 4,994 | next-token KL 0.0154 against BF16, top-1 agreement 95.3 % |
 | [DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md) | 3 × 24 GB plus about 170 GB of host RAM; RTX 3000 / 4000 series only | [peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF) (third-party Maya-S GGUF files, as they are) | 88 / 120 | 4,217 / 4,895 | negative log-likelihood 1.635 on my test texts (no full-precision reference fits on this machine) |
 | [GLM-5.3-Flash](docs/models/glm-5.3-flash.md) | 3 × 24 GB plus about 192 GB of host RAM | [bpx03/GLM-5.3-Flash-INT4-QEngine](https://huggingface.co/bpx03/GLM-5.3-Flash-INT4-QEngine) (my INT4 quant) | 110 / 92 | 2,920 / 3,572 | next-token KL 0.59 against the official FP8 model (three prompts: 0.45-0.77) |
@@ -32,17 +36,21 @@ structured output, scheduling and caching.
 | [Inkling-2-Mini](docs/models/inkling-2-mini.md) | 1 × 24 GB, or 2 with GPU P2P; compute capability 8.6 only | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) plus two small files: [bpx03/Inkling-2-Mini-QEngine](https://huggingface.co/bpx03/Inkling-2-Mini-QEngine) | 2 cards: 230 / 330; 1 card: 162 / 223 | 2 cards: 9,430 / 8,860; 1 card: 6,186 / 4,945 | next-token KL 0.00539 against an fp32 reference of the model, top-1 agreement 97.6 % (the official bf16 forward: 0.00592) |
 
 Measured on my machine (3× RTX 3090, 24 GB, PCIe 4.0 x16, GPU P2P on), the QEngine 1.5.0 release-candidate builds
-with their default settings and the club-3090 benchmark tools (November 19, 2026); Qwen4-35B-A3B decode with the 1.7.2 build and its DFlash2 drafter, prefill with the 1.7.0 pre-release build (December 4-5, 2026); Flash-Next decode with the 1.7.1 code (December 5, 2026); Inkling-2-Mini with the 1.6.0
+with their default settings and the club-3090 benchmark tools (November 19, 2026); Qwen4-35B-A3B: A-KF decode with the 2.1.0 release build and its DFlash2 drafter (December 9, 2026), A-INT6 decode with the 1.7.3 build (December 6, 2026), B decode with the 1.7.2 build (December 5, 2026), A prefill with the 1.7.0 pre-release build (December 4, 2026), A-KF prefill with the 1.7.3 candidate build (December 6, 2026); Flash-Next decode with the 1.7.1 code (December 5, 2026); Inkling-2-Mini with the 1.6.0
 release build (November 26, 2026; its KL: a development build, November 25, 2026).
 How they were measured: [Benchmarks](docs/benchmarks.md#headline-numbers); task results of every model (8-pack):
 [Quality](docs/benchmarks.md#quality). Each model page has what it needs, its model files, what works, its limits,
 its settings and more numbers.
 
-The current release is **QEngine 2.1.0** (`latest`): [dynamic conversation slots](#conversations-at-once-dynamic-slots)
-(set only a max; idle conversations give their memory back) for Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and
-Inkling-2-Mini, Qwen3.8-27B on one card with the DFlash2 drafter by default, and bug fixes (among them a hang of the first
-long prompt on two cards without GPU P2P). 2.0.0 brought Windows support with an installer, a local chat and a control
-panel ([Windows](docs/windows.md)) and Qwen4-35B-A3B on one 8-16 GB card
+The current release is **QEngine 2.2.0** (`latest`): Qwen4-35B-A3B with only 16-24 GB of host RAM (the experts are
+read from an NVMe drive, [small host RAM](docs/models/qwen4-35b-a3b.md#small-vram-mode-one-8-12-or-16-gb-card)) and on
+two small cards (2 x 8 or 12 GB, or mixed pairs such as 8 + 16 GB), [bring your own model](#bring-your-own-model)
+(`tools/qengine_convert.py`: a Qwen4-35B-A3B fine-tune or LoRA adapter in the layout of an official checkpoint, with a
+quality report), a thinking loop guard (on by default), per-request `timings` in every response, GLM-5.3-Flash on four
+cards, a 27B GEMM tuning table that survives upgrades, and bug fixes. 2.1.0 brought
+[dynamic conversation slots](#conversations-at-once-dynamic-slots) (set only a max; idle conversations give their
+memory back) and Qwen3.8-27B on one card with the DFlash2 drafter by default. 2.0.0 brought Windows support with an
+installer, a local chat and a control panel ([Windows](docs/windows.md)) and Qwen4-35B-A3B on one 8-16 GB card
 ([small-VRAM mode](docs/models/qwen4-35b-a3b.md#small-vram-mode-one-8-12-or-16-gb-card)). What changed in every release: [releases page](https://github.com/bpx03/QEngine/releases).
 
 ## Documentation
@@ -52,11 +60,15 @@ panel ([Windows](docs/windows.md)) and Qwen4-35B-A3B on one 8-16 GB card
 - Models: [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md), [Qwen3.8-Flash-Next](docs/models/qwen3.8-flash-next.md), [Qwen3.8-27B](docs/models/qwen3.8-27b.md), [DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md), [GLM-5.3-Flash](docs/models/glm-5.3-flash.md), [gpt-oss-120B](docs/models/gpt-oss-120b.md), [Inkling-2-Mini](docs/models/inkling-2-mini.md)
 - [Hardware and interconnect](docs/hardware.md): GPUs and smaller cards, GPU P2P, parallel modes, the link probe, host
   memory, operating system
-- [API and serving behaviour](docs/api.md): endpoints, tool calls, sampling, thinking budget, empty replies, images,
+- [API and serving behaviour](docs/api.md): endpoints, tool calls, sampling, thinking budget, empty replies, timings, images,
   steering, scheduling, agents, failure handling, logs
 - [Benchmarks](docs/benchmarks.md): method, quality (KL, 8-pack), measuring your own setup
 - [Advanced settings](docs/advanced.md): common settings, tuning, failure handling, disk cache, the
   Flash-Next model build, activation steering, measurements, the troubleshooting table, repository layout and tests
+- [Bring your own model](docs/convert.md): `tools/qengine_convert.py` converts a fine-tune, a LoRA adapter or a
+  W4A16 export into a checkpoint QEngine serves at the official speed, and measures it (quality report)
+- [Checkpoint formats](docs/formats.md): the file layouts of the 27B, Flash-Next and Qwen4 checkpoints (INT4, INT8, NF4,
+  kf, INT6, the n-gram table, side files) and `tools/qengine_convert.py verify`, which checks a directory against them
 - [Changelog](#changelog)
 
 ## Quick start
@@ -105,7 +117,10 @@ docker run -d --name qengine --restart unless-stopped --gpus all --ipc=host --ul
   `-p 8080:8080` (all interfaces) and put a firewall or an authenticating proxy in front: the server has no API keys.
 - `--restart unless-stopped` matters: after a stalled GPU the server exits with code 75 and relies on a restart (see
   [Failure handling](docs/api.md#serving-behaviour)).
-- Images: `latest` / `2.1.0` (text only) and `vision` / `2.1.0-vision` (with the image encoder). Earlier: `2.0.0`, `2.0.0-vision`, `1.7.4`, `1.7.4-vision`, `1.7.3`, `1.7.3-vision`, `1.7.2`, `1.7.2-vision`, `1.7.1`, `1.7.1-vision`, `1.7.0`, `1.7.0-vision`, `1.6.2`, `1.6.2-vision`, `1.6.1`, `1.6.1-vision`, `1.6.0`, `1.6.0-vision`, `1.5.1`, `1.5.1-vision`, `1.5.0`, `1.5.0-vision`, `1.3.6`, `1.3.6-vision`, `1.3.5.9`, `1.3.5.9-vision`, `1.3.5.8`, `1.3.5.8-vision`, `1.3.5.7`, `1.3.5.7-vision`, `1.3.5.6`, `1.3.5.6-vision`, `1.3.5` and `1.3.5-vision`; experimental `1.3.5.5`, `1.3.5.5-vision`, `1.3.5.4`, `1.3.5.4-vision`, `1.3.5.3`, `1.3.5.3-vision`, `1.3.5.2`, `1.3.5.2-vision`, `1.3.5.1`, `1.3.5.1-vision`.
+- The image has its own init (tini), so the server is not PID 1: `docker stop` ends it cleanly, its exit code is the
+  container's (an abort is 134), and `-e QE_CORE_DUMP=1` keeps a core dump of a crash. `--init` is not needed (it
+  does no harm).
+- Images: `latest` / `2.2.0` (text only) and `vision` / `2.2.0-vision` (with the image encoder). Earlier: `2.1.0`, `2.1.0-vision`, `2.0.0`, `2.0.0-vision`, `1.7.4`, `1.7.4-vision`, `1.7.3`, `1.7.3-vision`, `1.7.2`, `1.7.2-vision`, `1.7.1`, `1.7.1-vision`, `1.7.0`, `1.7.0-vision`, `1.6.2`, `1.6.2-vision`, `1.6.1`, `1.6.1-vision`, `1.6.0`, `1.6.0-vision`, `1.5.1`, `1.5.1-vision`, `1.5.0`, `1.5.0-vision`, `1.3.6`, `1.3.6-vision`, `1.3.5.9`, `1.3.5.9-vision`, `1.3.5.8`, `1.3.5.8-vision`, `1.3.5.7`, `1.3.5.7-vision`, `1.3.5.6`, `1.3.5.6-vision`, `1.3.5` and `1.3.5-vision`; experimental `1.3.5.5`, `1.3.5.5-vision`, `1.3.5.4`, `1.3.5.4-vision`, `1.3.5.3`, `1.3.5.3-vision`, `1.3.5.2`, `1.3.5.2-vision`, `1.3.5.1`, `1.3.5.1-vision`.
   Earlier releases stay available under their version tags.
 - `QE_GPUS=0,2` picks the GPUs (host ids with `--gpus all`; default: every GPU in the container, Inkling-2-Mini one;
   `QE_DEVICES`, if set, wins over `QE_GPUS`). Settings are environment variables
@@ -210,6 +225,8 @@ The Docker form (the switcher stops the container by name):
 
 - `exec` matters: it makes the server the process the switcher stops, so a stop ends the engine and frees the cards.
 - `GET /health` answers only once the model is loaded and the API is up, so it is the readiness check.
+- Every response carries llama.cpp-style `timings` (prompt and decode rates, cached tokens, draft counters), so
+  llama-swap's activity page shows each request's speed ([per-request timings](docs/api.md#per-request-timings)).
 - A start takes longer the first time on a machine: the GEMMs are tuned for the card count, the 27B downloads its
   tuned MTP head and draft ranking and the DFlash2 drafter (about 1.28 GB), and with `--lsa` the index map. All of it
   is cached in `~/.cache/qengine` (Docker: keep the `qengine-cache` volume), so later starts skip it.
@@ -251,6 +268,31 @@ start is 57,344 tokens instead of 40,960, also with the max at 16, which did not
 [Advanced settings](docs/advanced.md#qwen38-flash-next) (`FLASH_DYN_SLOTS`, `FLASH_SLOT_LAZY`); details in
 [Serving behaviour](docs/api.md#serving-behaviour).
 
+## Bring your own model
+
+`tools/qengine_convert.py` ([guide](docs/convert.md)) converts your own Qwen4-35B-A3B fine-tune, or a PEFT LoRA adapter
+on the base, into the layout of an official checkpoint (A-KF by default; A, A-INT6, B), so it runs with the same kernels
+at the same speed:
+
+- **fast** (CPU, numpy): tensors your fine-tune left unchanged keep my calibrated codes; only the changed ones are
+  quantized again. Enough for LoRAs and abliterations.
+- **quality** (`--mode quality`, reference venv, CPU or one GPU): the changed experts get GPTQ codes with the official
+  recipe, from the layer-mean Hessians published in each official checkpoint's `qengine-assets/` folder (`--hessians`,
+  no forward of your model) or from a calibration forward of your model on a public calibration set (`--calib`). For
+  full fine-tunes.
+- **report**: KL against your BF16 model (+ LoRA), how much of your edit survived next to the official checkpoint, a
+  real server start, drafter acceptance and c=1 speed, and a verdict (PASS / WARN / FAIL).
+
+It also imports Qwen3.8-27B W4A16 exports (GPTQ, AutoRound, compressed-tensors) and Qwen3.8-Flash-Next AutoRound
+exports exactly (the integer codes kept word for word). Everything is checked and refused before a byte is written; the
+output carries a record of what was done (`qengine_convert.json`). The formats are documented in
+[Checkpoint formats](docs/formats.md).
+
+```bash
+python3 tools/qengine_convert.py convert --src models/Qwen4-35B-A3B --lora my-lora \
+    --base models/Qwen4-A-KF --out models/my-model    # models/Qwen4-A-KF: the official A-KF download (guide)
+```
+
 ## Hardware and interconnect
 
 QEngine is tuned on 3× RTX 3090 with GPU P2P and plenty of host RAM, but it adapts by itself to machines that differ
@@ -264,7 +306,7 @@ from that:
   ([Host memory](docs/hardware.md#host-memory-flash-next));
 - **mixed or uneven cards**: a per-card calibration and a layer split by speed;
 - **4 or more cards**: see [4 or more cards](docs/hardware.md#4-or-more-cards); `FLASH_PAR=pptp` is experimental;
-- **small cards** (8-16 GB): Qwen4-35B-A3B runs on one such card in an automatic small-VRAM mode ([model page](docs/models/qwen4-35b-a3b.md#small-vram-mode-one-8-12-or-16-gb-card)); the others: [Smaller cards](docs/hardware.md#gpus);
+- **small cards** (8-16 GB): Qwen4-35B-A3B runs on one such card, or on two cards whose smaller one has 8-12 GB (mixed pairs too), in an automatic small-VRAM mode ([model page](docs/models/qwen4-35b-a3b.md#small-vram-mode-one-8-12-or-16-gb-card)); since 2.2 also with only 16-24 GB of host RAM, with the experts read from an NVMe drive; the others: [Smaller cards](docs/hardware.md#gpus);
 - **RTX 3000, 4000 and 5000 series**: built in, nothing to set ([what has run where](docs/hardware.md#gpus)).
 
 If a setup like this is still slow or misbehaves, please open an issue with the start-up log, started with
@@ -295,9 +337,11 @@ The seven engines don't all do the same things. This table is what each one supp
 | Thinking off | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 always reasons (effort low) | 🟡 effort `none`: a short thought remains |
 | Images (`--vision 1`) | ✅ | ✅ (weights in host RAM until an image comes) | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Activation steering | ✅ | 🟡 path present, no vector shipped (untested) | ✅ | ✅ | ✅ | ❌ | ✅ |
+| Per-request `timings` in responses ([API](docs/api.md#per-request-timings), since 2.2) | ✅ + draft counters | ✅ + draft counters | ✅ + draft counters | ✅ | ✅ | ✅ | ✅ + draft counters |
+| Thinking loop guard (a short token cycle inside the thinking gets the thinking closed; [API](docs/api.md#serving-behaviour), since 2.2) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ (no thinking budget) |
 | Prefix cache, shared system prompt | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Idle conversations in host RAM | ✅ | ✅ | ✅ | ✅ | ✅ (8 at once, one decodes at a time) | ✅ | ✅ |
-| [Dynamic conversation slots](#conversations-at-once-dynamic-slots) (set only a max, since 2.1) | ✅ (with the VMM KV pool, `QE_VRAM_ADAPT`) | ✅ (not with `FLASH_PAR=pp`) | ✅ (not with `FLASH_PAR=pp` / `pptp`) | not needed (virtual slots, almost no VRAM each) | not needed (virtual slots, almost no VRAM each) | ❌ fixed slot count | ✅ one card (on 2-3 cards every slot is reserved; a slot costs little there) |
+| [Dynamic conversation slots](#conversations-at-once-dynamic-slots) (set only a max, since 2.1) | ✅ (with the VMM KV pool, `QE_VRAM_ADAPT`; Linux only, Windows keeps fixed slots) | ✅ (not with `FLASH_PAR=pp`) | ✅ (not with `FLASH_PAR=pp` / `pptp`) | not needed (virtual slots, almost no VRAM each) | not needed (virtual slots, almost no VRAM each) | ❌ fixed slot count | ✅ one card (on 2-3 cards every slot is reserved; a slot costs little there) |
 | Disk cache (`--disk-cache`) | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Write after every reply (`--disk-eager`, opt-in) | ✅ | 🟡 untested | ✅ | ❌ | ❌ | ❌ | ❌ |
 | KV cache in host RAM (`FLASH_KV=ram`) | ❌ | 🟡 tested in small-VRAM mode (one 8 GB card); not with `FLASH_PAR=pp` | ✅ | ❌ | ❌ | ❌ | ❌ |
@@ -307,13 +351,13 @@ The seven engines don't all do the same things. This table is what each one supp
 | Parked replies beyond the seats (`--park`) | ✅ | ❌ (needs 3+ cards) | ✅ (3+ cards) | ❌ | ❌ | ❌ | ✅ opt-in (`--park 1`) |
 | Drafts | MTP, DFlash2, lookup | DFlash2 (auto, with its file) + MTP, lookup | MTP, lookup | DSpark | MTP | prompt lookup | DSpark |
 | Sparse attention for long prompts | ✅ LSA (opt-in) | built in | built in | built in | built in | ❌ | ❌ (sliding window on most layers) |
-| Cards | 3 (tuned), 2, 1 (experimental); 4 accepted, untested | 1, or 2 (TP2 + D3 prefill; `--replicas 2`); one 8-16 GB card in small-VRAM mode | 2-4 TP, more in PP | 3 | 3 (2 with fewer expert slots) | 3 (2-4 accepted, untested) | 1 by default, 2-3 TP with `QE_DEVICES` (needs P2P) |
+| Cards | 3 (tuned), 2, 1 (experimental); 4 accepted, untested | 1, or 2 (TP2 + D3 prefill; `--replicas 2`); one 8-16 GB card or two cards whose smaller one has 8-12 GB (TP2) in small-VRAM mode | 2-4 TP, more in PP | 3 | 3 (2 with fewer expert slots; 4 since 2.2, untested) | 3 (2-4 accepted, untested) | 1 by default, 2-3 TP with `QE_DEVICES` (needs P2P) |
 | Without GPU P2P | ✅ | ✅ (plain TP2; D3 prefill needs P2P) | ✅ | ✅ | ✅ | ✅ | 🟡 one card only |
 | One 8-16 GB card | ❌ | ✅ small-VRAM mode (automatic, slower) | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Experts from disk when host RAM is short (since 2.2) | ❌ | ✅ small-VRAM mode, 1 or 2 cards (automatic; NVMe recommended; tested on Linux) | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Windows (installer, [docs/windows.md](docs/windows.md)) | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
 | Docker image | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-
-<!-- TODO (dynamic slots R4 / R5): Inkling-2-Mini and Qwen3.8-27B cells of the dynamic-slots row once their rounds are merged. -->
+| [Bring your own model](docs/convert.md) (`qengine_convert.py`) | 🟡 W4A16 imports (exact) | ✅ BF16 fine-tunes + LoRA adapters (fast / quality), quality report | 🟡 AutoRound W4A16 imports (exact) | ❌ | ❌ | ❌ | ❌ |
 
 `n > 1`, `logit_bias` and `parallel_tool_calls: false` are ignored on every model.
 
@@ -401,7 +445,7 @@ Each model has its own page now; these headings keep older links working.
 ## API
 
 [docs/api.md](docs/api.md#api): endpoints, tool calls, `tool_choice`, structured output, sampling, `logprobs`, thinking
-and reasoning effort, <a id="thinking-budget-and-the-answer-tail"></a>[thinking budget and the answer tail](docs/api.md#thinking-budget-and-the-answer-tail), <a id="empty-replies-are-sampled-again"></a>[empty replies](docs/api.md#empty-replies-are-sampled-again), <a id="images"></a>[images](docs/api.md#images), <a id="activation-steering"></a>[activation steering](docs/api.md#activation-steering).
+and reasoning effort, <a id="thinking-budget-and-the-answer-tail"></a>[thinking budget and the answer tail](docs/api.md#thinking-budget-and-the-answer-tail), <a id="empty-replies-are-sampled-again"></a>[empty replies](docs/api.md#empty-replies-are-sampled-again), <a id="per-request-timings"></a>[per-request timings](docs/api.md#per-request-timings), <a id="images"></a>[images](docs/api.md#images), <a id="activation-steering"></a>[activation steering](docs/api.md#activation-steering).
 
 ## Serving behaviour
 

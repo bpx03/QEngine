@@ -960,7 +960,7 @@ void Worker::dfl_load(const SafeTensors& st) {
         CUDA_CHECK(cudaDeviceSynchronize());
         for (size_t i = a0; i < allocs_.size(); i++) cudaFree(allocs_[i].first);
         allocs_.resize(a0);
-        fprintf(stderr, "[flash] GPU%d: DFlash2 drafter %s: MTP drafts\n", dev_, why.c_str());
+        fprintf(stderr, "[flash] WARNING: GPU%d: DFlash2 drafter %s: MTP drafts only\n", dev_, why.c_str());
         wbytes_ = w0;
         delete d;
         std::lock_guard<std::mutex> lk(g_dfl_cb_mu);
@@ -1261,10 +1261,10 @@ void Worker::dfl_account(int n) {
     if (lm.first == 1 && dfl_slot_ == cur_slot_) dfl_->ctx_pos = spos_;
     if (lm.first != lm.second) return;
     const int md = lm.first;
-    const double ms = gpu_ms_.empty() ? 0.0 : gpu_ms_.back();  // (log only)
+    // (no GPU-time EMA: per-rank times made TP ranks pick different drafters, 48dad985e; f1_f8_review N4 removed the
+    // EMA that stayed behind unread)
     const double ae = std::max(md == 1 ? ad : a, 1.0 / (s.have[md] + 1));
     s.tok[md] = (1 - ae) * s.tok[md] + ae * n;
-    s.ms[md] = (1 - ae) * s.ms[md] + ae * ms;
     s.have[md]++;
     s.run++;
     if (md == 1) { s.psum += n; s.pn++; }
@@ -1549,6 +1549,19 @@ void Worker::dfl_agree(Worker* const* W, int ng) {
         if (bany && !ball) {
             for (int r = 0; r < ng; r++) W[r]->pf_big_off();
             fprintf(stderr, "[flash] big prefill batches off on every card (a card's KV pool has no room for their tails)\n");
+        }
+        // [q4-two-small-r3fix] (review M3) the rows themselves on every rank: a rank whose big batch is in own memory (the disk tier's,
+        // pf_big_on() false) next to one whose big batch is in its KV tails (dropped above to its middle rows) kept 8,192 rows while
+        // the other ran 4,096, and batches sized from rank 0 could write past the other's tails' room. Every rank takes the smallest
+        if (ng > 1) {
+            std::vector<std::pair<int, int>> rows;
+            for (int r = 0; r < ng; r++) rows.push_back(W[r]->pf_rows());
+            const int was = rows[0].first;
+            if (qe_disktier::agree_rows(rows)) {
+                for (int r = 0; r < ng; r++) W[r]->pf_rows_set(rows[r].first, rows[r].second);
+                fprintf(stderr, "[flash] prefill batches of %d rows on every card (the cards' big batches differed; rank 0 had %d)\n",
+                        rows[0].first, was);
+            }
         }
     }
 }

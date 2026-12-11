@@ -41,7 +41,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from agents import Tracker
-from qe_env import env_float, env_int, env_str, set_env
+from qe_env import env_float, env_int, env_str, ready_line, set_env
 import loop_guard
 from content_markers import OUT_MARK, SENT, Markers, escape_out, mark, out_marks, unmark
 from engine import Engine, EngineRefused, SequenceFault, StartRefused, drain_logs
@@ -904,6 +904,33 @@ def parse_tool_calls_dsml(text, tools):
     return calls
 
 
+_TC_PARAM = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>(?=\s*(?:<parameter=|$))", re.S)
+# [tc-param-repair] an opening parameter tag without its '>' ("<parameter=usd\n6000\n</parameter>"), at a parameter
+# boundary only: the start of the function body or right after a </parameter> (a value's text never starts there)
+_TC_PARAM_NOGT = re.compile(r"(\A\s*|</parameter>\s*)<parameter=([^<>=\s]+)\n")
+_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _repair_param_tags(body, props, have):
+    """(body with each '<parameter=NAME' + newline at a parameter boundary read as '<parameter=NAME>', [NAME]) or None
+    when nothing is repaired. NAME must be a parameter the tool declares (props), or, when the schema lists none, a plain
+    identifier; and not a key the call already set (a value that quotes such a tag after a </parameter> of its own text
+    keeps its parse). Well-formed calls never match (the pattern needs the newline where '>' belongs)."""
+    if "<parameter=" not in body:
+        return None
+    keys = []
+
+    def sub(m):
+        key = m.group(2)
+        ok = key in props if props is not None else bool(_IDENT.fullmatch(key))
+        if not ok or key in have or key in keys:
+            return m.group(0)
+        keys.append(key)
+        return f"{m.group(1)}<parameter={key}>\n"
+    out = _TC_PARAM_NOGT.sub(sub, body)
+    return (out, keys) if keys else None
+
+
 def parse_tool_calls(text, tools):
     if TOOL_FORMAT == "glm":
         return parse_tool_calls_glm(text, tools)
@@ -934,8 +961,14 @@ def parse_tool_calls(text, tools):
         body = body[:k] if k >= 0 else body
         props = schemas.get(name)
         args = {}
-        ms = list(re.finditer(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>(?=\s*(?:<parameter=|$))", body, re.S))
+        ms = list(_TC_PARAM.finditer(body))
         found = [(pm.group(1).strip(), pm.group(2)) for pm in ms]
+        fixed = _repair_param_tags(body, props, {k for k, _ in found})
+        if fixed is not None:
+            body, keys = fixed
+            diag("TOOL_PARAM_REPAIRED", f"{name}.{','.join(keys)}: '<parameter=NAME' + newline read as '<parameter=NAME>'")
+            ms = list(_TC_PARAM.finditer(body))
+            found = [(pm.group(1).strip(), pm.group(2)) for pm in ms]
         end = ms[-1].end() if ms else 0
         # the last parameter left open (the model went straight to </function>): its value runs
         # to the end of the function body, as in Qwen's own tool parser -- but only for a parameter
@@ -1557,9 +1590,9 @@ class Generator:
         if TOOL_FORMAT == "inkling":  # (tool_choice none without masks: the reply ends at the call's body token)
             self.tool_tier_call = self.tok.token_to_id("<|content_invoke_tool_json|>")
         self.can_force = self.engine.has("grammar") and self.think_ids.ok
-        self.think = {"requests_with_budget": 0, "forced_budget": 0, "forced_max_tokens": 0, "forced_failed": 0,
-                      "empty_replies": 0, "empty_stop": 0, "empty_length": 0, "empty_after_forced_close": 0,
-                      "empty_retried": 0, "empty_retry_recovered": 0, "empty_retry_exhausted": 0,
+        self.think = {"requests_with_budget": 0, "forced_budget": 0, "forced_max_tokens": 0, "forced_loop": 0,
+                      "forced_failed": 0, "empty_replies": 0, "empty_stop": 0, "empty_length": 0,
+                      "empty_after_forced_close": 0, "empty_retried": 0, "empty_retry_recovered": 0, "empty_retry_exhausted": 0,
                       "budget_from": {}}
         self.think_mu = threading.Lock()  # (counted from the scheduler thread and the event loop: review server F9)
         self.drop_log = DroppedTurnLog()  # --drop-empty-turns (HF #50): logged once per conversation
@@ -4028,7 +4061,7 @@ async def complete(gen, ids, params, aff, thinking, tools, tchoice=None, req=Non
     if (params.get("grammar") is not None or temp <= 0 or params.get("seed") is not None or params.get("ignore_eos")
             or params.get("stop")):
         tries = 0
-    spent, spent_s, first = 0, 0.0, None
+    spent, spent_s, first, spent_ds = 0, 0.0, None, None
     for attempt in range(tries + 1):
         parser = PARSER(thinking)
         parts = {"reasoning": "", "content": "", "logprobs": []}
@@ -4069,6 +4102,8 @@ async def complete(gen, ids, params, aff, thinking, tools, tchoice=None, req=Non
             break
         spent += st["completion_tokens"]
         spent_s += st.get("decode_s", 0.0)
+        if st.get("drafts"):  # [api-timings] the draft counters over all tries, like the tokens
+            spent_ds = [a + b for a, b in zip(spent_ds or [0] * 5, st["drafts"])]
         gen.think_add("empty_retried")
         if parser.tool_text:  # the empty-reply WARNING skips replies with <tool_call>: this is the line for it
             raw = diag_dump("tool", unmark(parser.tool_text))
@@ -4081,6 +4116,8 @@ async def complete(gen, ids, params, aff, thinking, tools, tchoice=None, req=Non
         # retries come from the cache), tokens and decode time the sum, so the logged tok/s stays true
         st = dict(st, completion_tokens=st["completion_tokens"] + spent, empty_retries=attempt,
                   decode_s=st.get("decode_s", 0.0) + spent_s)
+        if spent_ds:
+            st["drafts"] = [a + b for a, b in zip(spent_ds, st.get("drafts") or [0] * 5)]
         for k in ("cached_tokens", "prefill_s", "cache_src"):
             if k in first:
                 st[k] = first[k]
@@ -4097,18 +4134,25 @@ def think_note(st):
 
 
 def timings(st):
-    """[dsv4-rel8-timings] llama.cpp's `timings` object of a response (DSV4 only, as dsv4_app returned one; review L9):
+    """[api-timings] llama.cpp's `timings` object of a response, every model (#82; first DSV4 only, [dsv4-rel8-timings]):
     prompt_n = the tokens prefilled (the cached ones in cache_n), prompt_ms its wall time (prompt chunks beside other
-    requests' decode included), predicted_* the reply; ttft_s (queue wait + prefill) and tok_s as dsv4_app had them."""
+    requests' decode included), predicted_* the reply; ttft_s (queue wait + prefill) and tok_s as dsv4_app had them.
+    The same counters as the [chat] / [stats] log lines (no extra measuring). draft_n / draft_n_accepted (llama.cpp's
+    names): the request's speculative drafts (MTP + lookup) from the engine's qe_draft_stats; left out when the engine
+    has no draft counters or drafted nothing in this request."""
     pn = max(0, st["prompt_tokens"] - st["cached_tokens"])
     pms, dms, dn = 1000.0 * st["prefill_s"], 1000.0 * st["decode_s"], st["completion_tokens"]
-    return {"cache_n": st["cached_tokens"], "prompt_n": pn, "prompt_ms": round(pms, 3),
-            "prompt_per_token_ms": round(pms / pn, 3) if pn else 0.0,
-            "prompt_per_second": round(1000.0 * pn / pms, 2) if pms > 0 else 0.0,
-            "predicted_n": dn, "predicted_ms": round(dms, 3), "predicted_per_token_ms": round(dms / dn, 3) if dn else 0.0,
-            "predicted_per_second": round(1000.0 * dn / dms, 2) if dms > 0 else 0.0,
-            "ttft_s": round(st.get("queue_s", 0.0) + st["prefill_s"], 3),
-            "tok_s": round(1000.0 * dn / dms, 2) if dms > 0 else 0.0}
+    t = {"cache_n": st["cached_tokens"], "prompt_n": pn, "prompt_ms": round(pms, 3),
+         "prompt_per_token_ms": round(pms / pn, 3) if pn else 0.0,
+         "prompt_per_second": round(1000.0 * pn / pms, 2) if pms > 0 else 0.0,
+         "predicted_n": dn, "predicted_ms": round(dms, 3), "predicted_per_token_ms": round(dms / dn, 3) if dn else 0.0,
+         "predicted_per_second": round(1000.0 * dn / dms, 2) if dms > 0 else 0.0,
+         "ttft_s": round(st.get("queue_s", 0.0) + st["prefill_s"], 3),
+         "tok_s": round(1000.0 * dn / dms, 2) if dms > 0 else 0.0}
+    dc = engine_stats.draft_counts(st.get("drafts"))
+    if dc:
+        t["draft_n"], t["draft_n_accepted"] = dc[1], dc[2]
+    return t
 
 
 def log_stats(kind, st):
@@ -4699,6 +4743,7 @@ def build_app(gen: Generator, args):
         if logprobs is not None:
             params["logprobs"] = logprobs
         rid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
+        params["rid"] = rid  # (log lines of the reply, e.g. the thinking loop guard)
         parser = PARSER(reply_thinking(gen, ids, kw))
         hide_rs = reasoning_excluded(body)  # reasoning.exclude: generated, not returned
 
@@ -4706,8 +4751,6 @@ def build_app(gen: Generator, args):
             return [{"index": i, "id": "call_" + uuid.uuid4().hex[:24], "type": "function",
                      "function": {"name": c["name"], "arguments": json.dumps(c["arguments"], ensure_ascii=False)}}
                     for i, c in enumerate(calls)]
-
-        dsv4 = getattr(getattr(gen, "profile", None), "is_dsv4", False)  # [dsv4-rel8-timings]
 
         def usage(st):
             u = {"prompt_tokens": st["prompt_tokens"], "completion_tokens": st["completion_tokens"],
@@ -4772,9 +4815,7 @@ def build_app(gen: Generator, args):
                         yield chunk({}, finish)
                         # usage in its own chunk with empty choices (OpenAI stream_options.include_usage)
                         last = {"id": rid, "object": "chat.completion.chunk", "created": created,
-                                "model": model_name, "choices": [], "usage": usage(st)}
-                        if dsv4:
-                            last["timings"] = timings(st)
+                                "model": model_name, "choices": [], "usage": usage(st), "timings": timings(st)}
                         yield "data: " + json.dumps(last) + "\n\n"
                         yield "data: [DONE]\n\n"
                         log_stats("chat", st)
@@ -4827,9 +4868,7 @@ def build_app(gen: Generator, args):
         if logprobs is not None:
             choice["logprobs"] = {"content": parts["logprobs"]}
         out = {"id": rid, "object": "chat.completion", "created": created, "model": model_name,
-               "choices": [choice], "usage": usage(st)}
-        if dsv4:
-            out["timings"] = timings(st)
+               "choices": [choice], "usage": usage(st), "timings": timings(st)}
         return out
 
     # ---------------- Anthropic messages ----------------
@@ -4915,6 +4954,7 @@ def build_app(gen: Generator, args):
                   # [kb-server] as /v1/chat/completions (shared_server review L9; has_tools: DSV4's stop trim with tools)
                   "cache_prompt": body.get("cache_prompt", True) is not False, "has_tools": bool(body.get("tools"))}
         mid = "msg_" + uuid.uuid4().hex[:24]
+        params["rid"] = mid
         parser = PARSER(reply_thinking(gen, ids, kw))
         stop_map = {"stop": "end_turn", "length": "max_tokens"}
 
@@ -4990,9 +5030,7 @@ def build_app(gen: Generator, args):
                             yield ev("content_block_stop", {"type": "content_block_stop", "index": state["idx"]})
                         reason = "tool_use" if calls else stop_map.get(st["finish"], "end_turn")
                         md = {"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": None},
-                              "usage": usage(st)}
-                        if getattr(getattr(gen, "profile", None), "is_dsv4", False):  # [dsv4-rel8-timings] (review L10)
-                            md["timings"] = timings(st)
+                              "usage": usage(st), "timings": timings(st)}  # [api-timings] (unknown key: clients skip it)
                         yield ev("message_delta", md)
                         yield ev("message_stop", {"type": "message_stop"})
                         log_stats("messages", st)
@@ -5026,9 +5064,7 @@ def build_app(gen: Generator, args):
         log_stats("messages", st)
         out = {"id": mid, "type": "message", "role": "assistant", "model": model_name, "content": content,
                "stop_reason": "tool_use" if calls else stop_map.get(st["finish"], "end_turn"),
-               "stop_sequence": None, "usage": usage(st)}
-        if getattr(getattr(gen, "profile", None), "is_dsv4", False):  # [dsv4-rel8-timings] (review L10)
-            out["timings"] = timings(st)
+               "stop_sequence": None, "usage": usage(st), "timings": timings(st)}
         return out
 
     return app
@@ -5606,6 +5642,12 @@ def replica_count(args):
     return n if n >= 2 else 0
 
 
+def ready_line_of(gen, args):
+    """[ready-line] the uniform ready line (qe_env.ready_line) from what /v1/models reports (limits() in build_app)."""
+    e = gen.engine
+    return ready_line(args.served_name, e.max_t, len(e.slots), bool(getattr(e, "kv_in_ram", False)), args.host, args.port)
+
+
 def start_log(args):
     """The persistent log (server/logtee.py), before the engine loads; a header with the build and settings."""
     lf = args.log_file
@@ -5701,6 +5743,13 @@ def main():
             if not gen.stopping:
                 gen.stop_requests()
             super().handle_exit(sig, frame)
+
+        async def startup(self, sockets=None):
+            # [ready-line] once the port listens (uvicorn sets started only after a successful bind); a replica worker
+            # behind the router (--uds) stays quiet: the router prints the server's line when every replica serves
+            await super().startup(sockets=sockets)
+            if self.started and not self.should_exit and not args.uds:
+                print(ready_line_of(gen, args), flush=True)
 
     # uvicorn (>= 0.29) re-raises the SIGTERM / SIGINT it caught once its run() ends, against the handlers that were
     # in place before it: with the default ones the process died right there, so the conversations were never saved

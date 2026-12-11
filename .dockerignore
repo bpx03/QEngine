@@ -1,5 +1,6 @@
 # only what the image needs: CMakeLists.txt, src/, server/, vectors/, tools/flash_kl_ref.py, requirements.txt, LICENSE, VERSION, data/dsv4/,
-# tools/glm/draft_vocab_49k.i32, tools/glm/expert_prior_gen.f32
+# tools/glm/draft_vocab_49k.i32, tools/glm/expert_prior_gen.f32; tests/, tools/qformats/ and requirements-dev.txt for the test
+# stage only (docker build --target test .)
 *
 !CMakeLists.txt
 !src/
@@ -7,6 +8,9 @@
 !vectors/
 !tools/flash_kl_ref.py
 !requirements.txt
+!requirements-dev.txt
+!tests/
+!tools/qformats/
 !LICENSE
 !VERSION
 !data/dsv4/

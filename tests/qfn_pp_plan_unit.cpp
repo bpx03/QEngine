@@ -6,7 +6,9 @@
 
 #include <cstdio>
 #include <cstring>
+#include <regex>
 #include <string>
+#include <thread>
 
 using namespace flash_pp;
 
@@ -126,6 +128,180 @@ static void table() {
         double umax = 0, hmax = 0;
         for (auto& p : st) { umax = std::max(umax, p.u); hmax = std::max(hmax, p.host); }
         printf("| %s | %.0f | %.1f | %d | %.1f | %.0f |\n", su.name, umax, hmax / 1e9, b, w, P / w);
+    }
+}
+
+// [q4-two-small-r2fix] the small-mode control logic: the retry step, the budget decision, the
+// staging ring rule, the margin extra, the KV=ram pool cap (Qwen4 numbers: QE_Q35 rows)
+static void r2fix_rows() {
+#ifdef QE_Q35
+    const double tok2 = small_tok_bytes(2);
+    auto lin = [tok2](long long c) { return tok2 * (double)c; };
+    // the need-based step equals the slope-based one on a linear need
+    for (long long c0 : {262144LL, 229376LL, 131072LL, 40960LL, 16384LL, 8192LL, 4096LL})
+        for (double sh : {0.0, 1e6, 100e6, 527e6, 2e9}) EXPECT(small_retry_ctx_need(c0, sh, lin) == small_retry_ctx(c0, sh, tok2));
+    {  // retry step: unknown shortfall 1/8, slots from the 2nd retry (two cards: half)
+        const SmallRetry a = small_retry_step(262144, 4, 0, 0, false, 2, lin);
+        EXPECT(a.ctx == 229376 && a.slots == 4 && !a.stop);
+        const SmallRetry b = small_retry_step(229376, 4, 1, 0, false, 2, lin);
+        EXPECT(b.ctx == 196608 && b.slots == 2 && !b.stop);
+        const SmallRetry b1 = small_retry_step(229376, 4, 1, 0, false, 1, lin);  // one card: 1 slot
+        EXPECT(b1.slots == 1);
+        const SmallRetry bf = small_retry_step(229376, 4, 1, 0, true, 2, lin);  // FLASH_MAX_SEQS: slots stay
+        EXPECT(bf.slots == 4 && !bf.stop);
+    }
+    {  // (review L3) a measured shortfall: lower by it + 256 MB of room, slots stay
+        const SmallRetry c = small_retry_step(229376, 4, 1, 527e6, false, 2, lin);
+        EXPECT(c.slots == 4 && !c.stop && c.ctx % 8192 == 0);
+        EXPECT(lin(229376) - lin(c.ctx) >= 527e6 + kSmallRetryRoomB && lin(229376) - lin(c.ctx + 8192) < 527e6 + kSmallRetryRoomB);
+        EXPECT(c.ctx < small_retry_ctx(229376, 527e6, tok2));  // (R2's step without the room: 139,264)
+    }
+    {  // (review L2) at the floor: fewer slots, then stop; FLASH_MAX_SEQS: stop; 8 retries: stop
+        const SmallRetry f = small_retry_step(8192, 2, 1, 266e6, false, 1, lin);
+        EXPECT(f.ctx == 8192 && f.slots == 1 && !f.stop);
+        EXPECT(small_retry_step(8192, 1, 2, 266e6, false, 1, lin).stop);
+        EXPECT(small_retry_step(8192, 4, 2, 266e6, true, 2, lin).stop);
+        const SmallRetry f2 = small_retry_step(8192, 4, 2, 266e6, false, 2, lin);
+        EXPECT(f2.slots == 2 && !f2.stop);
+        EXPECT(small_retry_step(229376, 4, 8, 0, false, 2, lin).stop);
+        EXPECT(!small_retry_step(229376, 4, 7, 0, false, 2, lin).stop);
+    }
+    {  // (review L3) KV in host RAM: the step uses that mode's need (pool keys follow the slots' contexts)
+        const long long pool = 1000448;
+        auto kvr = [pool](long long c) { return small_need(4, c, small_kv_pool(4, c, pool), 2); };
+        const long long c1 = small_retry_ctx_need(262144, 500e6, kvr);
+        EXPECT(kvr(262144) - kvr(c1) >= 500e6 && kvr(262144) - kvr(c1 + 8192) < 500e6);
+        // (the slope differs from VRAM mode's: above 250,112 the pool stays the one asked, below it follows 4 x the context)
+        EXPECT(c1 != small_retry_ctx(262144, 500e6, tok2));
+    }
+    {  // (review M2) the margin above the calibrated one: default host 0; FLASH_EC_MARGIN_MB=1024 768 MiB; a larger archive plan
+        EXPECT(small_margin_extra(496) == 0 && small_margin_extra(448) == 0);
+        EXPECT(small_margin_extra(1024 + 112 + 128) == 0 && small_margin_extra(256 + 200 + 128) == 0);  // within the fit's slack
+        EXPECT(std::fabs(small_margin_extra(2048 + 112 + 128) - 1024.0 * 1048576.0) < 1.0);  // FLASH_EC_MARGIN_MB=2048: planned
+    }
+    {  // (review L7) the KV=ram pool after the fit: what the VRAM left holds of its keys (1 / n per card), at most the pool asked
+        EXPECT(small_kv_pool_cap(1000448, 163840, 1e12, 2) == 1000448);
+        EXPECT(small_kv_pool_cap(1000448, 163840, 0.0, 2) == 163840 && small_kv_pool_cap(1000448, 163840, -5.0, 2) == 163840);
+        const long long p1 = small_kv_pool_cap(1000001, 65536, 100e6, 1), p2 = small_kv_pool_cap(1000001, 65536, 100e6, 2);
+        EXPECT(p2 - 65536 == 2 * (p1 - 65536) || p2 - 65536 == 2 * (p1 - 65536) + 1);  // odd pool asked: two cards hold twice the keys
+    }
+#endif
+}
+// (both builds) the budget decision, the ring rule, the FLASH_TEST_VRAM_GB list, the two-rank gate and the release list
+static std::string read_file(const std::string& f) {
+    std::string s;
+    if (FILE* h = fopen(f.c_str(), "rb")) {
+        char b[65536];
+        for (size_t n; (n = fread(b, 1, sizeof b, h)) > 0;) s.append(b, n);
+        fclose(h);
+    }
+    return s;
+}
+static void r2fix_common_rows() {
+    // (review L2 / N1) the expert budget's decision
+    EXPECT(small_budget_check(0, 262144, 4, false, false) == SmallBudget::Ok && small_budget_check(1e6, 8192, 4, false, false) == SmallBudget::Ok);
+    EXPECT(small_budget_check(-1, 16384, 1, true, true) == SmallBudget::Short);  // a lower context exists
+    EXPECT(small_budget_check(-1, 8192, 4, false, false) == SmallBudget::Short);  // the floor: fewer slots
+    EXPECT(small_budget_check(-1, 8192, 4, false, true) == SmallBudget::Floor);   // lazy blocks: fewer slots buy nothing
+    EXPECT(small_budget_check(-1, 8192, 4, true, false) == SmallBudget::Floor);   // FLASH_MAX_SEQS
+    EXPECT(small_budget_check(-1, 8192, 1, false, false) == SmallBudget::Floor);
+    EXPECT(small_budget_check(-1, 4096, 2, false, false) == SmallBudget::Short);
+    // (review M3) the staging ring keeps the whole margin only where the memory was short or in the disk tier; a normal start
+    // keeps only a user margin above the default
+    const long long M = 496LL << 20, U = 768LL << 20;
+    EXPECT(small_ring_keep(true, true, false, false, 100, 2000, M, 0) == 0);    // normal 8 GB start: the ring as before R2
+    EXPECT(small_ring_keep(true, true, false, false, 100, 2000, M, U) == U);    // FLASH_EC_MARGIN_MB=1024: that room stays
+    EXPECT(small_ring_keep(true, true, false, true, 0, 2000, M, 0) == M);       // squeezed
+    EXPECT(small_ring_keep(true, true, false, true, 3000, 2000, M, U) == 0);     // the ring fits the budget (keep 0, as R2)
+    EXPECT(small_ring_keep(true, true, true, false, 100, 2000, M, 0) == M && small_ring_keep(true, true, true, false, 3000, 2000, M, 0) == 0);
+    EXPECT(small_ring_keep(false, true, false, true, 0, 2000, M, 0) == 0 && small_ring_keep(true, false, false, true, 0, 2000, M, 0) == 0);
+    EXPECT(small_ring_keep(true, true, false, false, 100, 2000, M, -(128LL << 20)) == 0);  // a margin below the default: nothing kept
+    // (review L6) FLASH_TEST_VRAM_GB
+    {
+        const VramList a = parse_vram_list("8");
+        EXPECT(a.gb.size() == 1 && a.gb[0] == 8 && a.bad.empty() && vram_list_at(a, 0) == 8 && vram_list_at(a, 3) == 8 && vram_list_any(a));
+        const VramList b = parse_vram_list("8,16");
+        EXPECT(b.bad.empty() && vram_list_at(b, 0) == 8 && vram_list_at(b, 1) == 16 && vram_list_at(b, 2) == 16);
+        const VramList c = parse_vram_list(" 8 , 12.5 ");
+        EXPECT(c.bad.empty() && vram_list_at(c, 0) == 8 && vram_list_at(c, 1) == 12.5);
+        const VramList d = parse_vram_list("8,x");  // was: card 1 silently 8
+        EXPECT(vram_list_at(d, 0) == 8 && vram_list_at(d, 1) == 0 && d.bad.size() == 1 && d.bad[0] == 2);
+        const VramList e = parse_vram_list("8;16");
+        EXPECT(vram_list_at(e, 0) == 0 && e.bad.size() == 1 && !vram_list_any(e));
+        const VramList f = parse_vram_list("8 16");
+        EXPECT(vram_list_at(f, 0) == 0 && f.bad.size() == 1);
+        const VramList g = parse_vram_list("0,8");  // was: the emulation of card 1 hidden from the logs
+        EXPECT(vram_list_at(g, 0) == 0 && vram_list_at(g, 1) == 8 && vram_list_any(g) && g.bad.size() == 1 && g.bad[0] == 1);
+        const VramList h = parse_vram_list("-1,8,inf,nan,8x,,");
+        EXPECT(vram_list_at(h, 1) == 8 && h.bad.size() == 6 && h.gb.size() == 7);
+        EXPECT(parse_vram_list(nullptr).gb.empty() && parse_vram_list("").gb.empty() && vram_list_at(parse_vram_list(""), 0) == 0);
+    }
+    // (review L7) the two-rank gate: oom / no-oom permutations; the step runs once, on the last rank in, before both go on
+    for (int pat = 0; pat < 4; pat++) {
+        RankGate gt;
+        gt.n = 2;
+        int steps = 0;
+        bool r[2] = {};
+        std::vector<std::thread> th;
+        for (int k = 0; k < 2; k++)
+            th.emplace_back([&, k] {
+                const bool oom = (pat >> k) & 1;
+                r[k] = gt.sync(oom, oom ? 100 : 0, [](bool, size_t) {});
+                const int nb = (pat & 1) + ((pat >> 1) & 1);  // ranks that ran out (they freed 100 at the first sync, the others 50 after)
+                if (r[k]) gt.sync(false, oom ? 0 : 50, [&](bool, size_t all) { steps++; EXPECT(all == (size_t)(100 * nb + 50 * (2 - nb))); });
+            });
+        for (auto& t : th) t.join();
+        EXPECT(r[0] == (pat != 0) && r[1] == (pat != 0) && steps == (pat != 0 ? 1 : 0));
+    }
+    {  // the retry loop: one rank runs out on every attempt, the step stops at retry 8; both ranks leave together
+        RankGate gt;
+        gt.n = 2;
+        int retry = 0, attempts[2] = {};
+        bool stopped = false;
+        std::vector<std::thread> th;
+        for (int k = 0; k < 2; k++)
+            th.emplace_back([&, k] {
+                for (;;) {
+                    attempts[k]++;
+                    if (!gt.sync(k == 1, 0, [](bool, size_t) {})) break;
+                    bool stop = false;
+                    gt.sync(false, 0, [&](bool, size_t) {
+                        if (retry >= 8) stopped = true;
+                        else retry++;
+                    });
+                    stop = stopped;
+                    if (stop) break;
+                }
+            });
+        for (auto& t : th) t.join();
+        EXPECT(stopped && retry == 8 && attempts[0] == 9 && attempts[1] == 9);
+    }
+    // (review M1 / L7) the release list: every host staging buffer alloc_staging makes (pinned / mapped rows) is given back by
+    // release_failed_load. Reads src/flash/flash.cu next to this file (skipped when the source is not there)
+    {
+        std::string self = __FILE__;
+        const size_t at = self.rfind("tests/");
+        const std::string src = read_file((at == std::string::npos ? std::string() : self.substr(0, at)) + "src/flash/flash.cu");
+        if (src.empty()) {
+            printf("release list check: src/flash/flash.cu not found next to %s, skipped\n", __FILE__);
+        } else {
+            auto body = [&](const std::string& head) {
+                const size_t a = src.find(head);
+                if (a == std::string::npos) return std::string();
+                const size_t b = src.find("\n}\n", a);
+                return src.substr(a, b == std::string::npos ? std::string::npos : b - a);
+            };
+            const std::string st = body("void Worker::alloc_staging() {"), rel = body("size_t Worker::release_failed_load(bool tp_rank) {");
+            EXPECT(!st.empty() && !rel.empty());
+            const std::regex as("(\\w+_)\\s*=\\s*[^;]*\\b(pinned|mapped_rows|mapped)\\(");
+            int n = 0;
+            for (std::sregex_iterator it(st.begin(), st.end(), as), end; it != end; ++it) {
+                const std::string v = (*it)[1];
+                n++;
+                if (rel.find(v) == std::string::npos) { fprintf(stderr, "FAIL release list: %s (alloc_staging) not in release_failed_load\n", v.c_str()); fails++; }
+            }
+            EXPECT(n >= 4);  // hagf_, hxf_, hag_h_, hx_
+        }
     }
 }
 
@@ -555,7 +731,7 @@ int main(int argc, char** argv) {
             p = small_vram_pick(true, true, 1, false, 8 * GiB, f4, 262144, 3);  // FLASH_MAX_SEQS decides
             EXPECT(p.on && p.slots == 0);
             EXPECT(!small_vram_pick(true, false, 1, false, 8 * GiB, f4, 262144, 0).on);
-            EXPECT(!small_vram_pick(true, true, 2, false, 8 * GiB, f4, 262144, 0).on);
+            EXPECT(!small_vram_pick(true, true, 3, false, 8 * GiB, f4, 262144, 0).on);  // [q4-two-small-r1] three cards: off
             EXPECT(!small_vram_pick(false, true, 1, false, 8 * GiB, f4, 262144, 0).on);
             EXPECT(!small_vram_pick(true, true, 1, false, 24 * GiB, 23e9, 262144, 0).on);
         }
@@ -569,9 +745,97 @@ int main(int argc, char** argv) {
         EXPECT(kv_ram_idx_tok() == 704.0);
         EXPECT(small_need(1, 65536, 1000448) > small_need(1, 65536) + 0.65e9 && small_need(1, 65536, 1000448) < small_need(1, 65536) + 0.66e9);
         EXPECT(small_kv_pool(4, 40960, 1000448) == 163840 && small_kv_pool(1, 65536, 1000448) == 65536 && small_kv_pool(4, 40960, 100000) == 100000);
+        {  // [q4-two-small-r1] two cards in plain TP2: the smaller card below 14 GiB (2 x 8 / 2 x 12), the fit with n = 2
+            EXPECT(small_card(2, 8 * GiB) && small_card(2, 12 * GiB) && !small_card(2, 14 * GiB) && !small_card(2, 16 * GiB) && !small_card(3, 8 * GiB));
+            EXPECT(small_fixed(1, 32768, 2) < small_fixed(1, 32768));  // each card holds half the dense part and the KV
+            const double f2c = small_need(4, 32768, 0, 2) + 0.01e9;
+            SmallPick p = small_vram_pick(true, true, 2, false, 8 * GiB, f2c, 262144, 0);
+            EXPECT(p.on && p.slots == 4 && !p.dflash);  // 2 x 8 GB: MTP
+            EXPECT(small_vram_pick(true, true, 2, false, 12 * GiB, 11.0 * GiB, 262144, 0).dflash);  // 2 x 12 GB: DFlash2 (R1 A/B, 11.0 GiB free)
+            EXPECT(!small_vram_pick(true, true, 1, false, 12 * GiB, small_need(4, 32768) + 0.01e9, 262144, 0).dflash);  // one card: MTP
+            EXPECT(!small_vram_pick(true, true, 2, false, 16 * GiB, 15e9, 262144, 0).on);  // 2 x 16 GB: the TP2 rules (user 12-06)
+            EXPECT(!small_vram_pick(true, true, 2, false, 8 * GiB, f2c, 262144, 0, false).on);  // D3 / pp: not plain TP2
+            // 2 x 8 GB (7.4 GiB free per card, measured R0): the calibrated fit holds 262,144 with one charged slot (lazy)
+            EXPECT(ctx_fit(262144, 7.4 * GiB, [](long long c) { return small_need(1, c, 0, 2); }) == 262144);
+            // [q4-two-small-r1fix] (review L6) real card sizes (totalGlobalMem) and the boundaries
+            EXPECT(small_card(2, 7.6 * GiB) && small_card(2, 10.75 * GiB) && small_card(2, 11.6 * GiB) && small_card(2, 13.99 * GiB));
+            EXPECT(!small_card(2, 15.6 * GiB) && small_card(1, 15.6 * GiB));  // a 16 GB card: one card small, a pair not
+            // (review L3) the drafter from the free memory (DFlash2 from 9.4 GiB, measured): a 3060 pair with or without a desktop
+            // keeps DFlash2 (11.2 / 10.3 GiB free), a 9.8 GiB pair at 9.5 GiB free too, 2 x 8 GB (7.0 GiB free) MTP; one card MTP
+            EXPECT(small_dfl(2, 11.6 * GiB, 11.2 * GiB) && small_dfl(2, 11.6 * GiB, 10.3 * GiB) && small_dfl(2, 9.8 * GiB, 9.5 * GiB));
+            EXPECT(!small_dfl(2, 8 * GiB, 7.0 * GiB) && small_dfl(2, 10.75 * GiB, 10.5 * GiB) && !small_dfl(1, 12 * GiB, 11.5 * GiB));
+            EXPECT(small_dfl(2, 9.4 * GiB, 9.4 * GiB) && !small_dfl(2, 12 * GiB, 9.39 * GiB) && !small_dfl(2, 9.39 * GiB, 12 * GiB));
+            EXPECT(small_vram_pick(true, true, 2, false, 11.6 * GiB, 10.3 * GiB, 262144, 0).dflash);
+            EXPECT(!small_vram_pick(true, true, 2, false, 8 * GiB, 7.0 * GiB, 262144, 0).dflash);
+            // [q4-small-drafter] one card: the same rule, line 16 GiB free (measured: 7.0 / 11.0 / 15.0 GiB free all MTP);
+            // a real 16 GB card (15.5 GiB, 15.2 GiB free: issue #121) and the emulated 8 / 12 / 16 GB: MTP; three cards: never
+            EXPECT(!small_dfl(1, 8 * GiB, 7.0 * GiB) && !small_dfl(1, 12 * GiB, 11.0 * GiB) && !small_dfl(1, 16 * GiB, 15.0 * GiB));
+            EXPECT(!small_dfl(1, 15.5 * GiB, 15.2 * GiB) && !small_dfl(1, 17.9 * GiB, 15.99 * GiB) && small_dfl(1, 17.9 * GiB, 16.0 * GiB));
+            EXPECT(!small_dfl(3, 17 * GiB, 17 * GiB) && small_dfl_line(1) > small_dfl_line(2));
+            EXPECT(!small_vram_pick(true, true, 1, false, 15.5 * GiB, 15.2 * GiB, 262144, 0).dflash);
+            // the start line's FLASH_DFLASH=1 hint: one card, 14-16 GiB free (16 GB class); not 12 GB, not two cards
+            EXPECT(small_dfl_code_hint(1, 15.2 * GiB) && small_dfl_code_hint(1, 15.0 * GiB) && !small_dfl_code_hint(1, 11.0 * GiB));
+            EXPECT(!small_dfl_code_hint(2, 15.0 * GiB) && !small_dfl_code_hint(1, 16.0 * GiB));
+            // (review M1) the slots: 16 where every block fits at the whole context with 2 GB of cache left (2 x 12 GB),
+            // else the one-card rule (2 x 8 GB: 4); KV in host RAM keeps the one-card rule
+            const double f16 = small_need(16, 262144, 0, 2) + kSmall2SlotRoom + 0.01e9, f8 = small_need(8, 262144, 0, 2) + kSmall2SlotRoom + 0.01e9;
+            EXPECT(small_card_slots(f16, 262144, false, 2) == 16 && small_card_slots(f8, 262144, false, 2) == 8);
+            EXPECT(small_card_slots(f8 - 0.02e9, 262144, false, 2) == 4 && small_card_slots(f16, 262144, true, 2) == 4);
+            EXPECT(small_card_slots(f16, 262144) == 4);  // one card: at most 4
+            EXPECT(small_vram_pick(true, true, 2, false, 8 * GiB, 7.0 * GiB, 262144, 0).slots == 4);  // 2 x 8 GB (R1 log: 7.0 GiB free)
+            EXPECT(small_vram_pick(true, true, 2, false, 12 * GiB, 11.0 * GiB, 262144, 0).slots == 16);  // 2 x 12 GB (R1 log: 11.0 GiB free)
+            // 2 x 12 GB: the fit holds 262,144 with every one of 16 blocks (no lazy slots needed)
+            EXPECT(ctx_fit(262144, 11.0 * GiB, [](long long c) { return small_need(16, c, 0, 2); }) == 262144);
+            // (review L1) KV in host RAM on two cards: on, the slot pick with the pool's keys
+            {
+                const SmallPick k = small_vram_pick(true, true, 2, true, 8 * GiB, small_need(4, 32768, 4 * 32768, 2) + 0.01e9, 262144, 0);
+                EXPECT(k.on && k.slots == 4 && !k.dflash);
+                // [q4-two-small-r2] each card holds half the pool's keys (a rank owns half of every period's rows): 0.33 GB per
+                // card for the 934,912 tokens past the context (was the whole 0.66 GB per card, an upper bound)
+                const double k2 = small_need(1, 65536, 1000448, 2) - small_need(1, 65536, 0, 2);
+                EXPECT(k2 > 0.325e9 && k2 < 0.33e9);
+                // = one card's / 2, each with one period's rows of rounding ([q4-two-small-r2fix] review N4: 512 rows, 0.36 MB)
+                EXPECT(std::fabs(2.0 * k2 - (small_need(1, 65536, 1000448) - small_need(1, 65536)) - kv_ram_idx_tok() * kKvRamOwnRows) < 1e3);
+                EXPECT(std::fabs(kv_ram_idx_tok() * kKvRamOwnRows - 0.36e6) < 0.01e6);
+            }
+            {  // [q4-two-small-r2] the retry's context: 1/8 steps, or lower by the bytes the load was short (at the fit's KV slope)
+                EXPECT(std::fabs(2.0 * small_tok_bytes(2) - small_tok_bytes(1)) < 1.0 && small_tok_bytes(2) > 5e3 && small_tok_bytes(2) < 8e3);
+                EXPECT(small_retry_ctx(262144, 0, small_tok_bytes(2)) == 229376 && small_retry_ctx(16384, 0, 6072) == 8192);
+                EXPECT(small_retry_ctx(262144, 1e6, 6072) == 229376);  // a small shortfall: the 1/8 step is larger
+                EXPECT(small_retry_ctx(229376, 527e6, 6072) == 139264);  // 2 x 8 GB, 1.7 GiB taken: 86,793 tokens less, rounded down
+                EXPECT(small_retry_ctx(40960, 690e6, 12144) == 8192);  // one 8 GB card: past the floor -> 8,192
+                EXPECT(small_retry_ctx(8192, 1e9, 6072) == 8192 && small_retry_ctx(4096, 1e9, 6072) == 4096);  // nothing lower
+            }
+            r2fix_rows();
+        }
 #else
         EXPECT(!small_card(1, 8 * GiB));  // Flash-Next: no small-card mode
+        EXPECT(!small_card(2, 8 * GiB) && !small_vram_pick(false, true, 2, false, 8 * GiB, 7 * GiB, 262144, 0).on);  // (review L6)
 #endif
+        {  // [q4-two-small-r1fix] (review L6) the caller logic as pure helpers (both builds)
+            EXPECT(smaller_card({8 * GiB, 16 * GiB}) == 0 && smaller_card({16 * GiB, 8 * GiB}) == 1 && smaller_card({12 * GiB, 12 * GiB}) == 0);
+            EXPECT(smaller_card({24 * GiB}) == 0);
+            EXPECT(small_plain_tp(Par::TP, false) && small_plain_tp(Par::AUTO, false) && !small_plain_tp(Par::PP_PREFILL, false));
+            EXPECT(!small_plain_tp(Par::PP, false) && !small_plain_tp(Par::TP, true));
+            EXPECT(small_par_override(Par::PP, true) == Par::TP && small_par_override(Par::PP, false) == Par::PP);
+            EXPECT(small_par_override(Par::TP, true) == Par::TP && small_par_override(Par::PP_PREFILL, true) == Par::PP_PREFILL);
+            EXPECT(dfl_default_of(false, false) == 1 && dfl_default_of(true, false) == 0 && dfl_default_of(true, true) == 1);
+            // (review M2) the mixed pair's expert split: by the room after the part without experts, 30-70 %, 5 % steps
+            EXPECT(small_split({8 * GiB, 8 * GiB}, {7.0 * GiB, 6.5 * GiB}, 6e9).empty());  // equal cards: even
+            // ([q4-two-small-r2fix] review L4, measured: a desktop on one of two equal cards keeps the even split)
+            EXPECT(small_split({8 * GiB, 8 * GiB}, {7.0 * GiB, 6.0 * GiB}, 6e9).empty());
+            EXPECT(small_split({12 * GiB, 12 * GiB}, {10.3 * GiB, 11.4 * GiB}, 6e9).empty());
+            EXPECT(!small_split_mixed({12 * GiB, 12 * GiB}) && small_split_mixed({8 * GiB, 16 * GiB}));
+            EXPECT(small_split({8 * GiB, 8.9 * GiB}, {7.0 * GiB, 8.5 * GiB}, 6e9).empty());  // within 1 GiB: even
+            const std::vector<double> w816 = small_split({8 * GiB, 16 * GiB}, {7.0 * GiB, 15.2 * GiB}, 6e9);
+            EXPECT(w816.size() == 2 && std::fabs(w816[0] - 0.3) < 1e-9 && std::fabs(w816[1] - 0.7) < 1e-9);
+            const std::vector<double> w168 = small_split({16 * GiB, 8 * GiB}, {15.2 * GiB, 7.0 * GiB}, 6e9);
+            EXPECT(w168.size() == 2 && std::fabs(w168[0] - 0.7) < 1e-9);
+            const std::vector<double> w1216 = small_split({12 * GiB, 16 * GiB}, {11.0 * GiB, 15.2 * GiB}, 5.9e9);
+            EXPECT(w1216.size() == 2 && std::fabs(w1216[0] - 0.35) < 1e-9);
+            EXPECT(small_split({8 * GiB, 16 * GiB}, {5 * GiB, 5 * GiB}, 6e9).empty());  // no room on either card: even
+            EXPECT(small_split({8 * GiB}, {7 * GiB}, 6e9).empty());
+        }
     }
     {  // [dyn-slots-r3fix] (dyn_slots_r3_review M1 / L9) the context fit and the lazy decision of qe_create
         const double GB = 1e9;
@@ -596,6 +860,7 @@ int main(int argc, char** argv) {
         EXPECT(!slot_lazy_pick(false, 4, 40960, 57344, true, 2));            // no VMM host chunks / Windows / pp
         EXPECT(!slot_lazy_pick(true, 1, 40960, 57344, true, 2));             // one slot: nothing to defer
     }
+    r2fix_common_rows();
     if (fails) { fprintf(stderr, "%d failures\n", fails); return 1; }
     printf("qfn_pp_plan_unit: all passed\n");
     return 0;

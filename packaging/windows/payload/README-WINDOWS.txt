@@ -51,17 +51,19 @@ Console use (instead of the panel)
   qengine stop                            (stops llama-swap and the model server)
 
 Requirements and checks (qengine check)
-  - NVIDIA driver with CUDA 13.1 or newer (nvidia-smi shows "CUDA Version").
+  - NVIDIA driver with CUDA 13.1 or newer (nvidia-smi shows "CUDA Version", newer drivers "CUDA UMD Version").
   - Hardware-accelerated GPU scheduling (HAGS) on: Settings > System > Display > Graphics. Without it long-prompt
     prefill on 2 cards is about 35 % slower. The launcher only reports it; it changes no system setting.
   - Cards: the card that drives a display is left out by default. 3-card profiles may use it after
     "qengine config -AllowDisplayCard" (it then keeps extra VRAM free for the desktop). Pick cards by hand with
-    "qengine config -Gpus 0,2" (ids in PCI bus order, as "qengine check" lists them).
+    "qengine config -Gpus 0,2" (ids in PCI bus order, as "qengine check" lists them; the first id is the card of
+    the 1-card profiles).
   - RAM: the engines pin host memory (Flash-Next on 2 cards about 85 GB at start); Windows lets one process map
     about 200 GB of pinned memory over all its cards, and the engines stay below that by themselves.
 
 Files the launcher and the panel write: %LOCALAPPDATA%\QEngine (settings.json, config.yaml, downloads.json,
-logs\). Your own llama-swap config
+logs\). The model server keeps its own log in %USERPROFILE%\.cache\qengine\logs\<profile>.log (the panel's
+Server > Show logs shows it). Your own llama-swap config
 instead of the generated one: %LOCALAPPDATA%\QEngine\config.user.yaml.
 
 Vision (--vision 1) needs PyTorch and Pillow, which are not in this package:

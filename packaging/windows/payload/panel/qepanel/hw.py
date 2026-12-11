@@ -70,9 +70,15 @@ def _nvidia(smi):
     out["gpus"] = rows
     out["driver"] = rows[0]["driver"] if rows else None
     rc, text = _run([smi])
-    m = re.search(r"CUDA Version:\s*([0-9]+\.[0-9]+)", text or "")
-    out["cuda"] = m.group(1) if m else None
+    out["cuda"] = cuda_from_header(text)
     return out
+
+
+def cuda_from_header(text):
+    """The highest CUDA version the driver supports, from nvidia-smi's header: "CUDA Version: 13.1" (older drivers) or
+    "CUDA UMD Version: 13.5" (newer drivers, next to "KMD Version"). None when neither is there."""
+    m = re.search(r"CUDA(?:\s+UMD)?\s+Version:\s*([0-9]+\.[0-9]+)", text or "")
+    return m.group(1) if m else None
 
 
 def _adapters_windows():

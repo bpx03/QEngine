@@ -112,6 +112,21 @@ inline struct sigaction* old_actions() {
     return a;
 }
 inline void on_fatal(int sig, siginfo_t* si, void*) {
+    // one report per process (issue #117): a fatal signal after the first one's report (a fault while printing) exits at
+    // once with the first signal's status (128 + signal, as the shell reports a signal death) in the reporting thread;
+    // another thread waits (bounded) for the reporting thread to end the process
+    static std::atomic<int> first{0};
+    static std::atomic<long> owner{0};
+    int was = 0;
+    if (!first.compare_exchange_strong(was, sig)) {
+        if (owner.load() != (long)gettid())
+            for (int i = 0; i < 500; i++) {
+                struct timespec ts{0, 10000000};
+                nanosleep(&ts, nullptr);
+            }
+        _exit(128 + was);
+    }
+    owner.store((long)gettid());
     char b[320];
     const char* tag = job_tag().load();
     const int n = snprintf(b, sizeof b,
@@ -124,9 +139,19 @@ inline void on_fatal(int sig, siginfo_t* si, void*) {
     const int k = backtrace(bt, 64);
     backtrace_symbols_fd(bt, k, 2);
     // the previous handler (faulthandler: Python stacks, then the default action) gets the signal next: a fault
-    // re-executes and faults again, a raise()d signal is pending until this handler returns
+    // re-executes and faults again after this handler returns
     sigaction(sig, &old_actions()[sig], nullptr);
-    if (sig == SIGABRT) raise(sig);
+    if (sig != SIGABRT) return;
+    // SIGABRT (abort): the previous handler runs now, inside this one (SIGABRT unblocked here), and its default action
+    // ends the process. (#117) A container's PID 1 ignores a signal it sends itself while the action is the default, so
+    // there it returns: exit with the abort status (134) instead of returning into abort(), whose last resort is a
+    // fault (a SIGSEGV report and exit 139)
+    sigset_t m;
+    sigemptyset(&m);
+    sigaddset(&m, SIGABRT);
+    pthread_sigmask(SIG_UNBLOCK, &m, nullptr);
+    raise(sig);
+    _exit(128 + sig);
 }
 // once per process; FLASH_FATAL_BT=0: off
 inline void install_fatal_handler() {

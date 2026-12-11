@@ -52,7 +52,8 @@ if ($smi) {
         $cards += [pscustomobject]@{ name = $f[0].Trim(); gb = [math]::Round([double]$f[1] / 1024); cc = $cc; ok = (Test-Cc $cc) }
     }
     $hdr = (& $smi) -join "`n"
-    if ($hdr -match 'CUDA Version:\s*([0-9]+\.[0-9]+)') { $cuda = [version]$Matches[1] }
+    # "CUDA Version: 13.1" (older drivers) or "CUDA UMD Version: 13.5" (newer drivers)
+    if ($hdr -match 'CUDA(?:\s+UMD)?\s+Version:\s*([0-9]+\.[0-9]+)') { $cuda = [version]$Matches[1] }
 }
 
 $otherNote = if ($others.Count) { " Other graphics ($($others -join ', ')) are not used; that is fine." } else { "" }

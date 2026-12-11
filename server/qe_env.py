@@ -79,3 +79,12 @@ def env_float(name, default):
     except ValueError:
         _warn(name, v, "a number")
         return default
+
+
+def ready_line(model, context, seats, kv_ram, host, port):
+    """[ready-line] The one line every server path prints once its HTTP port listens and requests are served (2.2; issue
+    #99: the 27B printed no ready line, so a running server looked stalled). Same format for every engine; scripts can
+    wait for the "[server] ready:" prefix instead of polling /health. host may be "unix:<path>" (port then None)."""
+    where = host if port is None else f"{host}:{port}"
+    return (f"[server] ready: model {model}, context {context}, max seats {seats}, kv {'ram' if kv_ram else 'vram'}, "
+            f"listening on {where}")

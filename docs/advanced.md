@@ -32,6 +32,7 @@ empty value as set, and a malformed `QE_GEN_TURNS_TOKENS` stops the start. In Do
   - [Disk cache](#disk-cache)
   - [How `FLASH_COMM=auto` / `QE_COMM=auto` choose a path](#how-flash_commauto--qe_commauto-choose-a-path)
   - [Inkling-2-Mini](#inkling-2-mini)
+- [Converter settings](#converter-settings-toolsqengine_convertpy) ([Bring your own model](convert.md))
 - [Build the Flash-Next model directory yourself](#build-the-flash-next-model-directory-yourself)
 - [Activation steering](#activation-steering)
 - [Measurements](#measurements)
@@ -57,6 +58,7 @@ keep-alive and the log file are under [Failure handling](#failure-handling-and-h
 | `--reasoning-effort` / `QE_REASONING_EFFORT` | the template's (`xhigh`) | default effort: `xhigh`, `high` / `max` (= `xhigh`), `medium`, `low`, `minimal` (= `low`), `none` (thinking off). Qwen4-35B-A3B: its template's levels `xhigh`, `high` (its default), `low` and `off` (thinking off); `medium` = `high`, `max` = `xhigh`, `minimal` = `low` |
 | `--thinking-budget` / `QE_THINKING_BUDGET` | `0` (off) | default thinking budget in tokens, or one per effort (`low:4096,medium:16384,xhigh:32768[,default:N]`) |
 | `QE_THINK_TAIL` | `auto` | room kept for the answer: 1/8 of `max_tokens`, 64 to 2048 tokens; a number; `0` = off |
+| `QE_THINK_LOOP_GUARD` | `1` | inside the thinking, a cycle of 2 or 3 tokens repeated 4 times in a row, or one token repeated 8 times in a row, where every token holds a letter and the cycle holds at least 2 letters (any script), gets the same close as a thinking budget (with its own wrap-up sentence), and the model goes on to its answer; a run whose text also stands in the request's prompt (a quoted hash, key or sequence) is not counted while the prompt holds as many copies; one log line per close (`[think] loop guard: request ...`); `0` = off |
 | `--empty-retry` / `QE_EMPTY_RETRY` | `2` | resample a non-streamed empty reply up to N times; `0` = off |
 | `--vision` | `0` | `1`: image input (Docker: the `vision` image) |
 | `--temperature`, `--top-p`, `--top-k`, `--min-p` | model card, per mode: `1.0`, `0.95`, `20`, `0` thinking; `0.7`, `0.80`, `20`, `0` non-thinking | sampling defaults for requests that send none; a set value applies to both modes. `0` is a value: `--top-k 0` = no top-k cut, `--top-p 0` = greedy ([sampling](api.md#api)) |
@@ -487,13 +489,13 @@ row below or the [model page](models/qwen4-35b-a3b.md) says otherwise.
 | setting | default | meaning |
 |---|---|---|
 | `FLASH_PAR` | `pp_prefill` on 2 cards | `tp` = plain TP2 for every prompt (no D3) |
-| `FLASH_PP_CP` | 1 on 2 cards with GPU P2P | D3: prompts with many uncached tokens are prefilled by both cards at once, then decoded with TP2; 0 = off. Without peer access, or with a debug switch that disables the one-card prefill path D3 runs (`FLASH_PF1R=0`, `FLASH_HCD_KS=4`, `FLASH_DETERMINISTIC=1`, ...), the server starts in plain TP2 and logs why |
+| `FLASH_PP_CP` | 1 on 2 cards with GPU P2P | D3: prompts with many uncached tokens are prefilled by both cards at once, then decoded with TP2; 0 = off. Without peer access (unless `FLASH_CP_HOST` is on, the Windows default), or with a debug switch that disables the one-card prefill path D3 runs (`FLASH_PF1R=0`, `FLASH_HCD_KS=4`, `FLASH_DETERMINISTIC=1`, ...), the server starts in plain TP2 and logs why |
 | `FLASH_CP_MIN_TOKENS` | 6144 | uncached tokens from which a prompt takes D3 on an otherwise idle server |
 | `FLASH_CP_MIN_TOKENS_BUSY` | 4097 | the same while another conversation is decoding (D3 then wins from its minimum, 4097; a value above `FLASH_CP_MIN_TOKENS` sends fewer prompts to D3 while others decode); 0 = use `FLASH_CP_MIN_TOKENS` in both cases |
 | `FLASH_CP_PRIO` | 1 | decode streams get high CUDA priority while D3 prefills; 0 = off |
-| `FLASH_CP_SMRES` | 16 | SMs per card kept free of the D3 prefill while other conversations decode (only then); higher = faster decode for the others, slower long prompt; 0 = off |
+| `FLASH_CP_SMRES` | 16 (Windows: 0) | SMs per card kept free of the D3 prefill while other conversations decode (only then); higher = faster decode for the others, slower long prompt; 0 = off. Off by default on Windows, where the reserved-SM partition next to the decode stalled it in a test |
 | `FLASH_D3_AHEAD` | 1 | while a long prompt prefills through D3, the other conversations keep queueing their next decode step ahead (as when no prompt is in flight); 0 = off |
-| `FLASH_CP_HOST` | 0 | Qwen4 on 2 cards without peer access: 1 = run D3 anyway, with its exchanges through pinned host memory (same output as with P2P; experimental on Linux, not measured against plain TP2 on a no-P2P board yet); 0 = plain TP2 as before |
+| `FLASH_CP_HOST` | 0 on Linux, 1 on Windows | Qwen4 on 2 cards without peer access: 1 = run D3 anyway, with its exchanges through pinned host memory (same output as with P2P; on Linux experimental, not measured against plain TP2 on a no-P2P board yet); 0 = plain TP2 |
 | `FLASH_CP_POOL_BORROW_MB` | 1024 | with `FLASH_CP_HOST=1`: at most this much of the KV pool's reserve may be borrowed for D3's host-staged buffers; 0 = off |
 | `FLASH_CP_HOST_EXCL` / `FLASH_CP_YIELD_BATCHES` | 1 / 1 | with `FLASH_CP_HOST=1`: D3's host copies and the decode copies take turns (decode first, one prefill batch at a time); 0 = let them overlap (only for debugging) |
 | `FLASH_CP_FIT` | 1 | at start, D3 is used only if its two prefill workers fit in the memory left after the TP2 load (other processes on the cards can take it); otherwise the server starts in plain TP2, logs what D3 would need, and gives that memory to the expert cache (that part of the cache is the first to go back when other processes need the VRAM, and it returns when they free it). When the workers' memory cannot fit next to a full KV pool, the server decides this before the KV pool is sized, so that memory goes straight to the KV pool and the expert cache. 0 = skip the check (a worker that still does not fit is freed again and the server falls back to TP2 the same way) |
@@ -501,15 +503,33 @@ row below or the [model page](models/qwen4-35b-a3b.md) says otherwise.
 | `FLASH_PP_A_MIN_GB` | 20 | cards with less memory start in plain TP2 without trying D3 (it cannot fit next to the TP2 load there; the log line says what it would need); `FLASH_PP_A_FORCE=1` skips this check (the `FLASH_CP_FIT` check after the load still applies) |
 | `FLASH_CP_CKPT` | 1 | D3 saves checkpoints inside its prefill (message starts, end of the system prompt, along the prompt; about 64 MB per card), so a later prompt that shares the start of a long D3-prefilled prompt is served from the cache; 0 = off (only the prompt end is kept) |
 | `FLASH_CTX_FIT` | 1 | the start-up fit lowers `--max-ctx` to what fits with every expert on the cards and prints the options (fewer slots with `FLASH_MAX_SEQS`, then this switch); 0 = keep the requested context and read the expert groups that do not fit from host RAM (slower decode); Qwen4: only when the part without experts (KV, slot state, dense weights) fits, otherwise the fit still applies and the log says why |
-| `FLASH_SMALL_VRAM` | 1 | Qwen4 on one card below 18 GiB (8 / 12 / 16 GB): small-VRAM mode (up to 4 slots picked before the context, the context fitted without the experts; on Linux, where the context is short (8 GB), the fit counts one slot's state and the other slots get theirs on first use, see `FLASH_SLOT_LAZY`; MTP drafts instead of DFlash2, expert cache decay 0.99 and 64 copies per step; a load-time out of memory loads again in the same process with a smaller context, then one slot; `FLASH_KV=ram`: the context and the pool's VRAM index keys are fitted too); 0 = off. The start-up line shows the values in use; `FLASH_MAX_SEQS`, `FLASH_DFLASH`, `FLASH_EC_DECAY` / `FLASH_EC_COPIES` override single parts |
+| `FLASH_SMALL_VRAM` | 1 | Qwen4 on one card below 18 GiB (8 / 12 / 16 GB), or on two cards in plain TP2 whose smaller one is below 14 GiB (two cards: 16 slots where they all fit at the whole context with 2 GB of expert cache left, else up to 4; DFlash2 kept while each card has >= 9.4 GiB free; mixed pairs split the expert groups by free memory, see `FLASH_SMALL_SPLIT`; a load-time out of memory reloads both cards at one smaller context): small-VRAM mode (up to 4 slots picked before the context, the context fitted without the experts; on Linux, where the context is short (8 GB), the fit counts one slot's state and the other slots get theirs on first use, see `FLASH_SLOT_LAZY`; MTP drafts instead of DFlash2, expert cache decay 0.99 and 64 copies per step; a load-time out of memory loads again in the same process with a smaller context, then one slot; `FLASH_KV=ram`: the context and the pool's VRAM index keys are fitted too); 0 = off. The start-up line shows the values in use; `FLASH_MAX_SEQS`, `FLASH_DFLASH`, `FLASH_EC_DECAY` / `FLASH_EC_COPIES` override single parts |
+| `FLASH_SMALL_SPLIT` | 1 | Qwen4, two cards of different sizes in small-VRAM mode (totals more than 1 GiB apart) without `--split`: the expert groups go to the cards by the memory each has left after the rest of the model (30-70 %, 5 % steps; the start-up line shows it), so both cards hold the same share of their groups. 0 = even split |
+| `FLASH_DISK_TIER` | auto | small-VRAM mode (one card, or two cards in plain TP2) when the host plan cannot pin every expert that is not on the cards: every routed expert lives in one group file on disk and the most used ones in a pinned RAM tier that shrinks when other programs need memory and grows back after ~30 s of free RAM ([model page](models/qwen4-35b-a3b.md#small-vram-mode-one-8-12-or-16-gb-card)). 1 = on even where everything fits; 0 = off (a host too small for the pinned experts then refuses to start, as in 2.1) |
+| `FLASH_DISK_DIR` | unset | folder of the group file; unset = the model folder when it is writable, else `QE_CACHE_DIR` / `~/.cache/qengine/<id>/` (`%LOCALAPPDATA%\qengine` on Windows). The file (16.7 GB for A-KF) is written at the first start that needs it and reused after a check against the checkpoint |
+| `FLASH_DISK_RAM_GB` | the host plan | caps the RAM tier (GB); it never goes below a floor of a few hundred experts |
+| `FLASH_DISK_CHECK` / `FLASH_DISK_VERIFY` | 1 / 0 | each expert's first read since start is checked against the file's checksum (a mismatch is read again, then the file is marked bad and rewritten at the next start); `FLASH_DISK_CHECK=0` skips it. `FLASH_DISK_VERIFY=1` checks every read, 2 compares every group the load made with the file (debug) |
+| `FLASH_DISK_PFB` | 8192 | with the disk tier on: prefill batches of this many rows in their own memory, so a prompt of up to this size reads each layer's experts once; capped to what fits; 0 = the usual batch |
+| `FLASH_DISK_PF_AHEAD` / `FLASH_DISK_XSTAGE` | 1 / 1 | prefill: the next layer's experts are read while this layer computes; the experts a batch touches are copied once into the staging ring. 0 = off |
+| `FLASH_DISK_THREADS` | 8 | reader threads per card (`O_DIRECT` reads into the RAM tier) |
+| `FLASH_NGRAM_ROWCACHE` / `FLASH_NGRAM_ROWCACHE_MB` / `FLASH_NGRAM_READ_THREADS` | 1 / 512 / 16 | with the disk tier on and the n-gram table not pinned: rows are read from the file by parallel direct reads into a RAM cache of this size (one per process); 0 = the older single staging thread over the file mapping |
+| `FLASH_DISK_PREFETCH`, `FLASH_DISK_STAGE` | 0 | opt-in experiments: decode read-ahead from the next layer's router (most reads were wasted), predicted prefill staging (replaced by `FLASH_DISK_XSTAGE`). `FLASH_DISK_HINT_*`, `FLASH_DISK_STAGE*_*`, `FLASH_DISK_XSTAGE_*`, `FLASH_DISK_PF_*`, `FLASH_DISK_SPIN_MS`, `FLASH_RTRACE*` are their tuning and trace knobs |
 | `FLASH_CP_MAX_CTX` | 262144 | longest prompt D3 prefills on both cards; longer prompts prefill TP2 |
 | `FLASH_CP_AUTO_CTX` | 786432 | a `--max-ctx` above this runs plain TP2 instead of D3 on 2 cards (D3 costs ~4.5 GB per card of KV pool); `FLASH_PAR=pp_prefill` forces D3 |
 | `FLASH_IDX_TILE_DEC` / `FLASH_IDX_SELSEG_TP` | 1 / 1 | decode steps: the indexer scores all rows of a step in one tile kernel (the keys read once per step), and on 2 cards the block selection runs over segments instead of one block per row; same output, faster decode at long contexts; 0 = off |
 | `FLASH_IDX_SEG_GM` | 1 | long contexts (above ~360K positions per card): the indexer's merge reads from L2 instead of one block per row (+11 % decode at 1M); 0 = off |
 | `FLASH_ROPE_ACC` | 1 | above a 262,144 context: RoPE frequencies and sin / cos in double precision; 0 = off |
 | `FLASH_DFLASH` | 1 | DFlash2 block drafter for single-conversation decode when its checkpoint is found (see the [model page](models/qwen4-35b-a3b.md#dflash2-drafter)); each conversation switches between DFlash2 and the MTP head by measured acceptance; batched steps use MTP. 0 = MTP only |
-| `FLASH_DFLASH_MODEL` | unset | path of the drafter's `model.safetensors`; unset = `<model dir>/dflash2/model.safetensors`, then `<models>/Qwen4-35B-A3B-DFlash2/model.safetensors`; none found = MTP (one log line) |
+| `FLASH_DFLASH_MODEL` | unset | path of the drafter's `model.safetensors`; unset = `<model dir>/dflash2/model.safetensors`, then `<models>/Qwen4-35B-A3B-DFlash2/model.safetensors`; none found = MTP drafts with a `WARNING` start-up line that says where to put the drafter |
 | `FLASH_DFLASH_STORE` | 1 | keeps each conversation's drafter context in host RAM (~11 MB per slot and card) so it comes back after another conversation ran; 0 = off (weaker drafts after a switch, output unchanged) |
+| `FLASH_HEAD4R` | 16 (Flash-Next: 0) | output head: an INT4 copy of the head screens each row, then the top N candidates per row are rescored exactly from the BF16 head rows kept in pinned host RAM (about 1 GB). Greedy output follows the BF16 head; the INT8 head it replaces is not exact. I checked it on December 10, 2026 against the full BF16 head on 8,054 rows up to 64K tokens deep: the exact top token was always inside the screened candidates, and sampling with `top_k` 20 (the usual Qwen setting) was unchanged within 2e-5 on average. Without that much pinned host memory the engine uses the INT8 head and says so in the log. 0 = the INT8 head |
+| `FLASH_HEAD_INT8` | 0 | with `FLASH_HEAD4R` on, the INT8 head (about 0.5 GB of VRAM) is not loaded, and that memory goes to the expert cache and KV; every row, sampled ones included, then takes the two-stage head. 1 = keep the INT8 head for the rows below (the head is also kept when the draft vocabulary file is missing or `FLASH_DRAFT_BAL=0`) |
+| `FLASH_HEAD4R_SAMPLE` / `FLASH_HEAD4R_TOPK` | 1 / 20 (Flash-Next: 0 / 20) | only while the INT8 head is loaded (`FLASH_HEAD_INT8=1`): sampled rows take the two-stage head when no grammar mask or token ban applies and every sampling request in the step has a `top_k` of at most `FLASH_HEAD4R_TOPK`; others use the INT8 head. 0 = sampled rows always use the INT8 head |
+| `FLASH_QSA_ROWT` / `FLASH_QSA_ROWT_TP` | 1 / 1 | prefill: the sparse-attention rows of a long prompt run in a tensor-core form that packs the 8 query heads of each key head into one tile (`_TP`: also on 2 cards). Faster prefill; the results differ only by rounding. I checked this row, `FLASH_QSA_ROWP` and `FLASH_PFSEL_MAX` together on December 10, 2026 against a BF16 reference at 10K-64K tokens (1 and 2 cards, A-KF and A-INT6): no difference beyond the rounding noise of the exact path. 0 = the per-row kernel |
+| `FLASH_QSA_ROWP` | 1 | with `FLASH_QSA_ROWT`: two prompt rows at a time over their shared selected blocks. 0 = one row at a time |
+| `FLASH_PFSEL_MAX` | 0 (Flash-Next: 8192) | the prompt position from which prefill rows attend one row (or, with `FLASH_QSA_ROWP`, two rows) at a time, in the tile form of `FLASH_QSA_ROWT`, instead of through the block-selection prefill kernel; Qwen4 does this from the first position. 8192 = Flash-Next's split |
+| `FLASH_W4PF8` | 1 (Flash-Next: 0) | checkpoint B (dense layers INT4): prefill expands each dense INT4 matrix to INT8 when it is used (the same values) and runs the INT8 matrix path the A checkpoints use; decode keeps INT4. 0 = INT4 matrix kernels in prefill |
+| `FLASH_DN_FUSE`, `FLASH_DNO8` / `FLASH_DNO8W`, `QE_DNF_PREP2`, `FLASH_MOE_WT2`, `FLASH_MOE_DN2`, `FLASH_MOE_1WIN`, `FLASH_PFM_LEND`, `FLASH_IDX_SEG`, `FLASH_QSA_MCOMB`, `FLASH_HCU3` / `FLASH_HCU3_TP`, `FLASH_XS_BLK`, `FLASH_WAIT_SLEEP` | on (`QE_DNF_PREP2` 3, `FLASH_XS_BLK` 8, `FLASH_WAIT_SLEEP` 0) | faster kernel forms that Qwen4 uses by default (Flash-Next keeps most of them off: they did not gain there). Each gives the same output as its older form. 0 (`FLASH_WAIT_SLEEP=1`, `FLASH_XS_BLK=0`) = the older form, only to rule one out while debugging |
 | `FLASH_CP_LEND_TAILS` | 1 | with the drafter loaded on 2 cards: when D3's band fits only without the big prefill batches' tail space, D3 wins; 0 = keep the big batches and drop D3 |
 | `FLASH_VRAM_LOG` | 0 | 1 = one log line per VRAM-pressure check (own vs other processes' memory per card), to diagnose expert moves to host RAM |
 | `FLASH_PF_PACK` | 1 | before a prompt's first big prefill batch, idle conversations are moved down the KV pool when the pool top reaches the big-batch scratch area, so big batches stay available; 0 = off |
@@ -552,8 +572,9 @@ row below or the [model page](models/qwen4-35b-a3b.md) says otherwise.
 | `QE_DFLASH_DIR` | `$QE_DISK_CACHE/dflash2`, else `~/.cache/qengine/dflash2` | Where the server keeps the downloaded DFlash2 drafter. |
 | `QE_ASSETS_DIR` | `~/.cache/qengine/assets` | Where the server keeps the downloaded `model_mtp_ft.safetensors` / `token_rank.bin`. |
 | `QE_ASSETS_URL` | `https://github.com/bpx03/QEngine/releases/latest/download` | Download those files from a mirror instead (the `SHA256SUMS` check stays). |
-| `QE_TUNE_FILE` | `$XDG_CACHE_HOME/qengine`, else `~/.cache/qengine`, one file per model and setup | Both models: the GEMM tuning table written at the first start on a card count. A path uses that file; `off` or `0` = no table (tuned again at every start). |
+| `QE_TUNE_FILE` | `$XDG_CACHE_HOME/qengine`, else `~/.cache/qengine`, one file per model and setup | Both models: the GEMM tuning table written at the first start on a card count. It is keyed by the GEMM code (since 2.2; before, every new version tuned again), so an upgrade that leaves the GEMM kernels unchanged keeps the stored choices (no retune). On Windows the folder is `.cache\qengine` inside the QEngine data folder. Starts that report a different CUDA runtime (for example with images on and off) keep separate tables and tune once each; the newest 8 tables per model are kept. A path uses that file; `off` or `0` = no table (tuned again at every start). |
 | `QE_TUNE_RETUNE` | `0` | Both models: `1` tunes the GEMMs again and overwrites the table (e.g. after a hardware change the table's key does not see). |
+| `QE_GEMM_TUNE` | 27B `1`; Flash-Next and Qwen4-35B-A3B `0` | `1`: the GEMM tile of each shape is picked by timing the candidates at the first start (stored in the table above); `0`: the cost model's pick, without timing, the same in every process (as fast for the Flash-family shapes). |
 | `QE_KV_SCALES` | unset | Safetensors file with `k_scale` / `v_scale` for a checkpoint without FP8 KV scales, e.g. the `model.safetensors` of the 27B INT4 checkpoint. Without them the KV cache is bf16: half the pool, no KV position split. |
 | `QE_INT8_MTP_FT` | `0` | INT8 checkpoints: `1` uses the fine-tuned MTP head (`model_mtp_ft.safetensors`, trained on INT4 outputs) instead of the checkpoint's own. An explicit `--mtp-file` always wins. |
 | `QE_DRAFT_VOCAB` | `98304` | Draft vocabulary of the 27B draft heads: the most frequent tokens (`0` = full vocabulary). The DFlash2 drafter uses all of them (98,304 reaches the full vocabulary's acceptance; 65,536 before); MTP drafts use the first `QE_MTP_VOCAB` of them. Drafts only: outputs are unchanged. |
@@ -677,6 +698,7 @@ ones below are **off-switches or experiments**: the defaults are the measured be
 | `GLM_DRAFT_VOCAB` | `tools/glm/draft_vocab_49k.i32` | the drafter's vocabulary list (int32 token ids); `0` = the full head |
 | `GLM_PRIOR` | `tools/glm/expert_prior_gen.f32` | expert prior that fills the VRAM expert slots at start |
 | `GLM_ECOLS` | – | the same as `--split` (expert columns per card) |
+| `GLM_EGROUPS` | – | the expert columns per card in groups of 128, one value per card summing to 16 (e.g. `6,5,5`, 4 cards `4,4,4,4`); a list of the wrong length or sum is ignored with a log line |
 | `GLM_SLOTS` | as many as fit | the most expert slots per card (by default the free VRAM sets the count) |
 | `GLM_MTP_FILE` | – | a safetensors file with tuned MTP weights (same tensor names) used instead of the checkpoint's |
 | `GLM_LOOKUP` | `0` | `1`: lookup drafts (three trigram drafts) beside MTP; slower on my standard prompt set |
@@ -842,7 +864,7 @@ graphs keep the room); a fast-growing `budget_evictions` under steady traffic me
 | `QE_LOG_BUF_MB` | `64` | with `QE_LOG_ASYNC=1`: buffered log bytes per stream while the reader is behind; past this, lines are dropped and counted (`[qengine] log: N bytes dropped`) |
 | `QE_UNPARK_CHUNK` (27B) / `FLASH_UNPARK_CHUNK` (Flash-Next) | `4096` | a parked reply whose held copy is gone (rare: the copy could not be written) prefills the rest of its conversation in pieces of this many tokens, and the other requests run between the pieces |
 | `QE_PIN_WAIT_S` (27B) / `FLASH_PIN_WAIT_S` (Flash-Next) | `60` | at start, pinning host memory that finds none free (e.g. right after a crash, while the previous process's memory is still held) is retried for this many seconds, with the largest processes in the log, before it fails (`FLASH_PIN_WAIT_S` is also the old name of `QE_GPU_LOCK_WAIT_S`) |
-| `QE_CORE_DUMP` | `0` | `1` keeps core dumps of a crash (off: writing the core of a process with tens of GB of pinned memory took minutes and held the GPUs); a crash prints native and Python stacks to the log either way |
+| `QE_CORE_DUMP` | `0` | `1` keeps core dumps of a crash (off: writing the core of a process with tens of GB of pinned memory took minutes and held the GPUs); a crash prints native and Python stacks to the log either way. In the Docker image too: its init (tini) keeps the server from being PID 1. Where the core goes is the host's `kernel.core_pattern` (a file path there is a path inside the container); the container's core limit must allow it (Docker's default usually does; otherwise `--ulimit core=-1`) |
 | `FLASH_FATAL_BT` | `1` | every model (since 2.1; earlier releases: Flash-Next and Qwen4 only): on a fatal signal (SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT) the engine prints `qengine: fatal signal ...` with the faulting address, the engine job in progress and a native backtrace of the faulting thread, then Python's own handler prints the Python stacks. `0` leaves only the Python stacks |
 | `QE_MEM_MARGIN_GB` | max(8, 5 % of RAM) | while serving: free RAM (`MemAvailable`) the archives keep; below it they stop growing and give memory back. The host-RAM plan at start also leaves it free when the archive and the pinned prefixes are full, so a full archive does not push the host into swap |
 | `QE_MEMP` | `1` | both models: the runtime host-memory pressure response ([Host RAM safety](#host-ram-safety) below). A background thread watches the kernel's memory pressure (`/proc/pressure/memory`), the swap-in rate and `MemAvailable`; under pressure the engine gives memory back in stages, one log line each (`host memory pressure: stage N (...)`), and returns to normal slowly once the host stays calm. `0` = off (only the `MemAvailable` margin acts, as in 1.3.6) |
@@ -1075,6 +1097,51 @@ best.
 
 The other `INK_*` names the engine reads are kernel variants, self-tests and traces (`INK_TB*`, `INK_TCX*`, `INK_Q8*`,
 `INK_PF*`, `INK_*_CHK`, `INK_PROF`, `INK_VIRTUAL_TP` and similar); they are for engine work, not for serving.
+
+## Converter settings (`tools/qengine_convert.py`)
+
+The converter's options beyond the [guide](convert.md). Flags go to the subcommand (`convert`, `report`, ...).
+
+| setting | default | what it does |
+|---|---|---|
+| `--target FAMILY:FORMAT` | the family's recommended one (`qwen4:a-kf`, `q27:int4`, ...) | output format; `targets` lists them |
+| `--mode auto\|exact\|fast\|quality` | `auto` (exact for W4A16 sources, fast for BF16) | how changed tensors are quantized |
+| `--base DIR`, `--manifest FILE` | -, `DIR/qengine-assets/qengine_manifest.json` (else `DIR/qengine_manifest.json`) | (fast, quality) the official checkpoint and its manifest |
+| `--trust-base` | off | skip the sha256 of the base's files against the manifest (sizes, headers and the checkpoint id are still checked) |
+| `--no-delta` | off | quantize every unit the source holds again instead of reusing unchanged official codes |
+| `--lora DIR`, `--lora-id ID`, `--source-id ID` | - | a PEFT adapter merged into `--src`; identities written into the record |
+| `--hessians FILE` | - | (quality) the base's layer-mean Hessians instead of a calibration forward |
+| `--calib FILE` | - | (quality) calibration cases `[{id, token_ids}]` (`calib build`) for a forward of the source |
+| `--device cpu\|cuda:N` | `cpu` | (quality) where the forward and GPTQ run; N in PCI order; GPU steps take the `--gpu-lock` flock. `--hessians`, `--calib`, `--device`, `--work`, `--keep-work`, `--threads` and `--ref-python` are refused without `--mode quality` |
+| `--work DIR`, `--keep-work` | `<out>.work`, off | (quality) work directory (new, empty or the tool's own; resumed by content key, removed after success) |
+| `--threads N` | all | (quality) CPU threads of the forward / GPTQ (the A / B recipe uses 8 host threads on a GPU, part of its bit identity) |
+| `--ref-python PATH` | `.venv-ref/bin/python` | (quality, report) the Python with torch + transformers (requirements-ref.txt) |
+| `--gpu-lock FILE` | `<repo>/.gpu.lock` | (quality, report, assets) flock that serializes GPU jobs; a `.gpu.priority` file next to it makes them wait (`QE_IGNORE_PRIORITY=1` overrides) |
+| `--llama-swap URL` / `QE_LLAMA_SWAP_URL` | none | (quality, report, assets) wait while this llama-swap has a model loaded; report `--llama-swap-mode unload` asks it to unload instead |
+| `--workers N` | `8` | parallel writers (fast mode, the Flash-Next backend) |
+| `--kv-from DIR` | `models/Qwen3.8-27B-INT4` | (27B) checkpoint whose FP8 KV scales and tokenizer files are copied (`''` = none; in Docker give `/models/...`) |
+| `--extras-from DIR`, `--no-extras` | the `--kv-from` checkpoint, off | (27B) where the tuned extras (`model_mtp_ft.safetensors`, `token_rank.bin`) are taken from when their shapes fit; `--no-extras` copies none |
+| `--tokenizer-from auto\|ref\|src` | `auto` | (27B) tokenizer files from the reference checkpoint or the source (`auto`: the reference's when they are equal) |
+| `--dflash DIR` | `QE_DFLASH`, else a `dflash2/` next to the output or the reference, else `~/.cache/qengine/dflash2` | (27B) the DFlash2 drafter whose config is checked against the import (the server fetches the drafter; nothing is copied) |
+| `--force` | off | (27B) `--out` may hold an earlier import |
+| `--dense-gptq DIR` | - | (`qfn:*`) calibrated `dense_LXX.safetensors` for the shared expert and PLE k / v instead of RTN |
+| `--verify N` | 8 (27B), 4 (Flash-Next) | (exact) matrices checked bit for bit while writing |
+| `--checkpoint-id ID` | derived from the source id, the tool version and the recipe | `qengine_checkpoint` of the output (never the base's) |
+| `--no-verify-out` | off | skip the format check of the output after `convert` |
+| `QE_W8Q` | `build/qe_w8q` | (`qfn:d2`) the engine's INT8 kernel binary that stores the DeltaNet projections |
+| `QE_CONV_THREADS` | `6` | (Flash-Next backend) torch threads per layer worker |
+| `QE_NGRAM_EXTERNAL=1` | off | (Flash-Next backend) index an existing `ngram_int8.safetensors` instead of linking the source's BF16 shards |
+| report `--kl-cases FILE`, `--kl-ids LIST\|qwen4` | -, all cases | KL cases and the ones to use |
+| report `--ref-base DIR` | - | stored reference rows of the base for the KL cases (skips that CPU reference) |
+| report `--quick`, `--fresh`, `--merge-loss` | off | no KL part; ignore cached results; also measure the LoRA merge's bf16 rounding |
+| report `--port N`, `--dev N`, `--prompts DIR`, `--ref-threads N` | `8181`, `0`, built-in, all | server port of the start check, GPU, speed prompts (`code_en.txt` / `narr_en.txt` token ids), reference threads |
+| report `--official DIR`, `--base-src DIR`, `--name TAG` | -, `--src`, the model directory's name | the conversion's base (survived share), the BF16 the official checkpoint was made from, the file tag in the work directory |
+| report `--llama-swap-mode wait\|unload` | `wait` | wait while llama-swap has a model loaded, or ask it to unload |
+| `verify DIR --full`, `--samples N` | off, `4` | decode every quantized tensor whole; layers sampled otherwise |
+| `calib build --budget N`, `--maxlen N`, `--seed N`, `--exclude FILE` | `300000`, `2048`, `0`, - | tokens in all, longest sequence, the shuffle seed, an evaluation case file whose 12-grams the set leaves out (repeatable) |
+| `manifest --base-id ID`, `--source-id ID` | the checkpoint id or directory name, the source directory name | the ids written into a manifest (the source is identified by its index sha256) |
+| `assets --source-id ID`, `--base-id TARGET=ID`, `--made DATE`, `--work DIR`, `--threads N` | the directory name, the target's official repo, none, `<out>.work`, all | release assets: the ids, an optional date in the Hessian files, the work directory (resumed), CPU threads |
+| `index DIR --out FILE` / `--write` | print counts | rebuild `model.safetensors.index.json` from the files (a linked index is replaced, never written through); exit 0, or 2 on an unreadable directory or file header |
 
 ## Build the Flash-Next model directory yourself
 
@@ -1354,8 +1421,11 @@ includes conversations that share their beginning with one the server still hold
 example): the shared part is reused, the rest is computed in a call of another size, and where two tokens are nearly
 tied the reply can differ from the same request sent to a freshly started server. Greedy output is reproducible within
 one installation: the 27B times its GEMM kernels once and keeps the choice in `~/.cache/qengine`, so a fresh tune (a
-new version, a cleared cache, or a container without a persistent `~/.cache/qengine` volume) can change tokens where
-two are nearly tied.
+new version whose GEMM code changed, a cleared cache, or a container without a persistent `~/.cache/qengine` volume) can change tokens where
+two are nearly tied. A fresh tune can settle a few near-equal tile choices differently; the step time is the same either
+way, but the greedy text, and with it how often the drafts are accepted, can differ. So single-stream numbers with
+drafts can differ between setups: on my 3 cards the 27B concurrency probe at one stream gave about 315 or 370 tok/s
+with two tables that differ in one of 144 choices, at the same step time (December 11, 2026).
 
 ### Profiling
 
@@ -1408,6 +1478,11 @@ builds and runs them (the CUDA toolkit is needed to configure the build, a GPU i
 itself as skipped without a CUDA card). Two unit tests are left out on
 purpose: `page_out_unit` needs a path on a real disk file system as its argument, and `gptoss_capi_unit` links the
 gpt-oss C API, which `src/gptoss/build.sh` builds outside CMake (its build line is at the top of the file).
+
+**In Docker.** `docker build --target test .` runs the CPU test lane in a container: it builds on the image's build
+stage, installs `requirements-dev.txt` (without torch), runs `ctest` and the model-free Python tests, and fails the
+build if any test fails. No GPU and no model are needed (`vmm_range_unit` is left out there: the build container has
+no CUDA driver). The release workflow pushes the images only after this stage passes.
 
 **Mock engine.** `tests/mock_engine.c` is a stand-in for the engine library with scripted replies (`QE_MOCK_SCRIPT`,
 `QE_MOCK_MASK`, `QE_MOCK_LOG`; compile-time `MOCK_TIER0` / `MOCK_GRAMMAR` / `MOCK_BAN`). The server loads it like a

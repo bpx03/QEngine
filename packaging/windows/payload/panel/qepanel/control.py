@@ -293,17 +293,58 @@ def why(settings, text=""):
     return {"explain": explain_load((text or "") + "\n" + _swap_log(settings, keep=4000))}
 
 
+def _server_log_files():
+    """The model server's own log files (server/logtee.py default_path: ~/.cache/qengine/logs/<profile>.log; they keep
+    the output of earlier runs and crashes). On Windows Python's ~ is %USERPROFILE% (HOME is ignored), on Linux the
+    profiles' HOME; both places are looked at."""
+    files = {}
+    for home in (os.path.expanduser("~"), data_dir()):
+        d = os.path.join(home, ".cache", "qengine", "logs")
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for n in names:
+            p = os.path.join(d, n)
+            try:
+                if n.endswith(".log") and os.path.isfile(p):
+                    files[os.path.normcase(os.path.abspath(p))] = (os.path.getmtime(p), p)
+            except OSError:      # (rotated away meanwhile)
+                pass
+    return [p for _, p in sorted(files.values(), reverse=True)]
+
+
 def logs(settings):
-    """Recent log text: llama-swap's own buffer (includes the model server's output) or the log files."""
+    """Recent log text: llama-swap's own buffer (its proxy messages), the model server's output (llama-swap's upstream
+    stream: its kept history; llama-swap's /logs has it only with logToStdout upstream), the newest model server log
+    file, or the log files."""
     parts = []
     try:
         txt = _get(swap_base(settings) + "/logs", timeout=2, accept="text/plain").decode("utf-8", "replace")
         parts.append(("llama-swap (live)", txt[-60000:]))
     except (urllib.error.URLError, OSError):
         pass
+    live = bool(parts and parts[0][1])
+    if parts:
+        running = []
+        try:
+            running = [r.get("model") for r in json.loads(_get(swap_base(settings) + "/running")).get("running", [])
+                       if r.get("model")]
+        except (urllib.error.URLError, OSError, ValueError):
+            pass
+        txt = _swap_log(settings, running[0] if running else None, secs=1.0, keep=60000)
+        if txt.strip():
+            parts.append(("model server (live%s)" % (": " + running[0] if running else ""), txt))
+    for p in _server_log_files()[:1]:
+        try:
+            with open(p, "rb") as f:
+                f.seek(max(0, os.path.getsize(p) - 30000))
+                parts.append((p, f.read().decode("utf-8", "replace")))
+        except OSError:
+            pass
     for name in ("llama-swap.log", "llama-swap.log.err", "panel-server.log", "panel.log"):
         p = os.path.join(log_dir(), name)
-        if os.path.isfile(p) and not (parts and name.startswith("llama-swap.log") and parts[0][1]):
+        if os.path.isfile(p) and not (live and name.startswith("llama-swap.log")):
             with open(p, "rb") as f:
                 f.seek(max(0, os.path.getsize(p) - 30000))
                 parts.append((p, f.read().decode("utf-8", "replace")))

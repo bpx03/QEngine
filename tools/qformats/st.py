@@ -20,6 +20,7 @@ import math
 import mmap
 import os
 import struct
+import threading
 
 import numpy as np
 
@@ -34,6 +35,21 @@ _RANK = {d: i for i, d in enumerate(_ORDER)}
 MAX_HEADER = 100 << 20
 # files of a converted checkpoint or a drafter that a directory scan of shards leaves out
 SIDE = ("model_mtp", "dflash", "ngram_int8")
+# the converter's release assets (manifest, layer-mean Hessians) ship in this subfolder of an official checkpoint: the
+# engine and the server read top-level files only, so nothing there is mapped. A qengine_* file in the checkpoint root
+# itself (a hand-placed asset) is no checkpoint tensor file either: every tensor-file listing of the tools skips it
+ASSET_DIR = "qengine-assets"
+ASSET_PREFIX = "qengine_"
+
+
+def is_asset(fn):
+    """a converter asset file name (qengine_hessians.safetensors, qengine_manifest.json, ...), not checkpoint data"""
+    return os.path.basename(fn).startswith(ASSET_PREFIX)
+
+
+def tensor_files(d):
+    """the checkpoint tensor files of directory d: every top-level *.safetensors except converter assets (sorted)"""
+    return sorted(f for f in os.listdir(d) if f.endswith(".safetensors") and not is_asset(f))
 
 
 class FormatError(ValueError):
@@ -94,13 +110,15 @@ class Source:
                 elif os.path.exists(os.path.join(path, "model.safetensors")):
                     names = ["model.safetensors"]  # single-file layout (side files such as model_mtp*.safetensors apart)
                 elif os.path.exists(ix):
-                    wm = json.load(open(ix)).get("weight_map") or {}
+                    with open(ix, encoding="utf-8") as fh:
+                        wm = json.load(fh).get("weight_map") or {}
                     if not isinstance(wm, dict) or not all(isinstance(x, str) for x in wm.values()):
                         raise FormatError(f"{ix}: weight_map is not a name -> file map")
                     names = sorted(set(wm.values()))
                 else:  # every shard, without the side files of a converted checkpoint / drafters
-                    names = sorted(f for f in os.listdir(path) if f.endswith(".safetensors") and not f.startswith(SIDE))
+                    names = [f for f in tensor_files(path) if not f.startswith(SIDE)]
             self.info, self.where, self.base, self.meta, self._mm = {}, {}, {}, {}, {}
+            self._lock = threading.Lock()  # (review N5: concurrent first maps from hashing threads)
             for fn in names:
                 if os.path.basename(fn) != fn or fn in ("", ".", ".."):
                     raise FormatError(f"{path}: index names a file outside the directory: {fn!r}")
@@ -133,10 +151,14 @@ class Source:
         return o[1] - o[0]
 
     def _map(self, fn):
-        if fn not in self._mm:
-            with open(os.path.join(self.d, fn), "rb") as f:
-                self._mm[fn] = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-        return self._mm[fn]
+        m = self._mm.get(fn)
+        if m is None:
+            with self._lock:
+                m = self._mm.get(fn)
+                if m is None:
+                    with open(os.path.join(self.d, fn), "rb") as f:
+                        m = self._mm[fn] = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        return m
 
     def raw(self, k):
         """bytes of the tensor (memoryview into the mapped file)"""

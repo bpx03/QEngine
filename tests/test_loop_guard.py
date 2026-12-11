@@ -74,7 +74,7 @@ def test_exact_repeat_with_same_result():
 
 
 def test_same_call_new_output_is_no_loop():
-    m = SYS + sum(([call("squeue -u kris"), tool(f"JOB {i}: {'RUNNING' if i % 2 else 'PENDING'} step {chr(97 + i) * 6}")]
+    m = SYS + sum(([call("squeue -u alice"), tool(f"JOB {i}: {'RUNNING' if i % 2 else 'PENDING'} step {chr(97 + i) * 6}")]
                    for i in range(5)), [])
     assert lg.streak(m) <= 1
 

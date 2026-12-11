@@ -27,7 +27,7 @@ from .targets import convert_scales, dequant_bf16, verify_linear, write_linear
 F32_OK = (".A_log", ".dt_bias", ".k_scale", ".v_scale")
 # the files an import writes (removed first with --force; a non-empty --out is refused otherwise)
 OUT_FILES = ("model.safetensors", "model_mtp.safetensors", "model_mtp_ft.safetensors", "token_rank.bin", "config.json",
-             "qengine_import.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json",
+             "qengine_import.json", "qengine_convert.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json",
              "chat_template.jinja", "preprocessor_config.json", "processor_config.json", "video_preprocessor_config.json",
              "vocab.json", "merges.txt")
 # the DFlash2 drafter the 27B engine runs (src/dflash.cpp kTapLayers, kDflHid)
@@ -35,7 +35,7 @@ DFLASH_TAPS, DFLASH_HIDDEN = [5, 19, 33, 47, 61], 5120
 
 
 def _json(path):
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         return json.load(f)
 
 
@@ -307,7 +307,8 @@ def _hf_revision(src):
     try:
         for f in sorted(os.listdir(d)):
             if f.endswith(".metadata"):
-                return open(os.path.join(d, f)).read().split("\n")[0].strip()
+                with open(os.path.join(d, f), encoding="utf-8") as fh:
+                    return fh.read().split("\n")[0].strip()
     except OSError:
         pass
     return None
@@ -557,7 +558,7 @@ def import_27b(src, out, kv_from=None, extras_from=None, tokenizer_from="auto", 
     if kv_src:
         cfg["quantization_config"]["kv_cache_scheme"] = {"num_bits": 8, "type": "float", "symmetric": True,
                                                          "strategy": "tensor", "dynamic": False}
-    with open(os.path.join(out, "config.json"), "w") as f:
+    with open(os.path.join(out, "config.json"), "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2)
     # ---- tokenizer / template / generation config: "auto" takes the reference's files (the ones the server is tested
     # with) only when the source's tokenizer.json / tokenizer_config.json are the same or missing; a fine-tune with its own
@@ -593,7 +594,8 @@ def import_27b(src, out, kv_from=None, extras_from=None, tokenizer_from="auto", 
         log(f"extra {k}: {v}")
     rec = {
         "tool": "tools/import_checkpoint.py (tools/qformats)",
-        "source": {"dir": os.path.abspath(src), "id": source_id or _hf_revision(src), "format": P["kind"],
+        "source": {"dir": os.path.basename(os.path.normpath(os.path.abspath(src))), "id": source_id or _hf_revision(src),
+                   "format": P["kind"],
                    "packing": P["kdetail"], "quant_method": P["qc"].get("quant_method")},
         "target": f"27B {'INT4' if P['bits'] == 4 else 'INT8'} single file (weight_packed int32, {scale_dtype} scales, group 128)",
         "layer_projections": len(qls),
@@ -610,7 +612,7 @@ def import_27b(src, out, kv_from=None, extras_from=None, tokenizer_from="auto", 
                                "token_rank": extras.get("token_rank", "").startswith(("used", "fits"))},
         "seconds": round(time.time() - t0, 1),
     }
-    with open(os.path.join(out, "qengine_import.json"), "w") as f:
+    with open(os.path.join(out, "qengine_import.json"), "w", encoding="utf-8") as f:
         json.dump(rec, f, indent=1)
     S.close()
     if P["mtp_src"] is not None:

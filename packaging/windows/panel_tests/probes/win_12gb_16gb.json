@@ -1,0 +1,57 @@
+{
+ "os": "windows",
+ "adapters": [
+  {
+   "name": "NVIDIA GeForce RTX 3060",
+   "maker": "NVIDIA",
+   "pnp": "",
+   "vramGB": null
+  },
+  {
+   "name": "NVIDIA GeForce RTX 4070 Ti SUPER",
+   "maker": "NVIDIA",
+   "pnp": "",
+   "vramGB": null
+  }
+ ],
+ "nvidia": {
+  "smi": true,
+  "driver": "621.47",
+  "cuda": "13.5",
+  "gpus": [
+   {
+    "id": 0,
+    "bus": "00000000:01:00.0",
+    "name": "NVIDIA GeForce RTX 3060",
+    "vramGB": 12.0,
+    "display": false,
+    "driver": "621.47",
+    "cc": "8.6"
+   },
+   {
+    "id": 1,
+    "bus": "00000000:02:00.0",
+    "name": "NVIDIA GeForce RTX 4070 Ti SUPER",
+    "vramGB": 16.0,
+    "display": true,
+    "driver": "621.47",
+    "cc": "8.9"
+   }
+  ]
+ },
+ "hags": 2,
+ "ramGB": 127.9,
+ "drives": [
+  {
+   "path": "C:\\",
+   "freeGB": 180.0,
+   "totalGB": 1000.0
+  },
+  {
+   "path": "D:\\",
+   "freeGB": 1650.0,
+   "totalGB": 4000.0
+  }
+ ],
+ "modelsDiskFreeGB": 1650.0
+}

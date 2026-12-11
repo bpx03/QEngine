@@ -112,7 +112,7 @@ def main():
     check("no rows yet: no progress fields", "prefill_total" not in jobs["cut-in"])
     check("rows done unchanged while waiting", jobs["long agent"]["prefill_tok"] == 20000)
     narrow = render(m.snapshot(), 80)
-    check("KPI row kept at width 80 with two prefill lines", "aktywnych" in narrow and "W na GPU" in narrow and narrow.count("▶ prefill") == 2,
+    check("KPI row kept at width 80 with two prefill lines", "active" in narrow and "W on GPUs" in narrow and narrow.count("▶ prefill") == 2,
           narrow.count("▶ prefill"))
     m.finished(short)
     m.jobs[id(long_)]["t_p"] += 2.0

@@ -77,7 +77,8 @@ def cards(facts, settings):
     note = ""
     if explicit:
         ids = [int(x) for x in re.findall(r"\d+", explicit)]
-        base = [g for g in gpus if g["id"] in ids]
+        by_id = {g["id"]: g for g in gpus}
+        base = [by_id[i] for i in ids if i in by_id]     # in the order given, as the launcher (its first = 1-card GPU)
         three = base
         note = "Cards chosen in Settings: %s" % ", ".join(str(i) for i in ids)
     else:
@@ -311,7 +312,11 @@ def evaluate(facts, settings, catalog, states):
             e["setup"] = _setup_out(su, cardnames)
             # (setups of the same llama-swap profile are one server: the small-VRAM sizes of the 1-card profile are not
             # listed as alternatives of it or of each other)
-            e["otherSetups"] = [_setup_out(x, cardnames) for x in enabled[1:] if x.get("profile") != su.get("profile")]
+            seen = {su.get("profile")}
+            for x in enabled[1:]:
+                if x.get("profile") not in seen:      # one entry per profile: its first (largest) setup that fits
+                    seen.add(x.get("profile"))
+                    e["otherSetups"].append(_setup_out(x, cardnames))
         else:
             # the closest setup: one with no more cards than the machine has, fewest unmet needs, fewest cards, list order
             why = min(fails)[4] if fails else ["does not fit this computer"]

@@ -41,6 +41,9 @@ THINK_START, THINK_END = "<think>", "</think>"
 # sentence keeps the answer coherent); QE_THINK_WRAP replaces the sentence (the delimiters stay)
 WRAP = "Considering the limited time, I have to stop thinking here and give the answer directly, based on my " \
        "reasoning so far."
+# the wrap-up of a close by the loop guard (CycleGuard): the reply repeats itself, not a time limit
+LOOP_WRAP = "I notice I am repeating myself, so I will stop thinking here and give the answer directly, based on my " \
+            "reasoning so far."
 MIN_ANSWER = 16  # room below this after the full wrap-up: only the bare close `\n</think>\n\n`
 # [think-close-step] tokens before a forced close is due from which the reply's engine limit (set_limit) is held at the
 # due point, so no step (MTP / DFlash2 / lookup drafts) runs past it and the close lands at the exact count; above the
@@ -52,6 +55,96 @@ APPROACH = 32
 # step as before. 0: the close is always planned here with masks and drafts (qe_constrain), as before. Not with a
 # tool_choice constraint or logprobs on the reply (those keep the constrained path)
 FORCE_ENGINE = env_int("QE_FORCED_CLOSE_BATCH", 1) != 0
+# [think-cycle-guard] QE_THINK_LOOP_GUARD (default 1; 0 = off): a reply whose thinking falls into a short token cycle
+# (CycleGuard) gets the same forced close as a budget, so it answers instead of repeating to max_tokens
+CYCLE_GUARD = env_int("QE_THINK_LOOP_GUARD", 1) != 0
+CYCLE_MAX = 3      # longest cycle in tokens
+CYCLE_REPS = 4     # copies in a row that make a loop (cycles of 2-3 tokens)
+CYCLE_REPS1 = 8    # copies in a row that make a loop of one token (emphasis / lyrics / data runs reach 4, loops run tens)
+CYCLE_LETTERS = 2  # letters the cycle's text must hold
+
+
+class CycleGuard:
+    """A degenerate token loop inside the thinking: the newest CYCLE_REPS * p tokens (p = 1 .. CYCLE_MAX) are one cycle of
+    p tokens repeated CYCLE_REPS times in a row (CYCLE_REPS1 for p = 1), every token of the cycle holds a letter (Unicode
+    L*, any script) and the cycle's text holds at least CYCLE_LETTERS letters. Narrow on purpose: brackets, operators,
+    digits, whitespace, markdown rules (`))))`, `====`, `----`, `1111`) never hold a letter, a one-letter cycle
+    (`%s%s%s%s`, ` X X X X`) has too few letters, and ordinary reduplication stays under 4 copies (8 for one token).
+    A run whose text (its copies so far) also stands in the prompt is the model quoting the request (a hash, a masked
+    key, a sequence, lyrics the user gave): not a loop while the prompt holds as many copies. Fed only the thinking
+    tokens (ThinkControl): the answer and tool calls are never checked. A CPU replay over 3,303 stored thinking texts
+    of real replies: 0 fires."""
+
+    KEEP = 64  # newest tokens kept (the check reads the last CYCLE_MAX * CYCLE_REPS; the rest counts the copies)
+
+    def __init__(self, tok, cache, prompt=None):
+        self.tok, self.cache = tok, cache  # cache: token id -> letters in its text (shared per tokenizer)
+        self.prompt = prompt  # the request's prompt token ids (the echo check); decoded once, on the first candidate
+        self.ptext = None
+        self.last = []
+        self.hit = None  # the cycle's token ids once found
+        self.reps = 0  # copies in a row when it was found (the log line)
+        self.warm = False  # the newest tokens are two copies of a short letter cycle (a hint for ThinkControl.near)
+
+    def reset(self):
+        self.last, self.hit, self.reps, self.warm = [], None, 0, False
+
+    def _echo(self, cyc, k):
+        """The run's text (k copies of the cycle) also stands in the prompt: the model quotes the request."""
+        if not self.prompt:
+            return False
+        if self.ptext is None:
+            self.ptext = self.tok.decode(list(self.prompt), skip_special_tokens=False)
+        return self.tok.decode(cyc * k, skip_special_tokens=False).strip() in self.ptext
+
+    def _letters(self, ids):
+        s = self.tok.decode(list(ids), skip_special_tokens=False)
+        return sum(c.isalpha() for c in s)  # (str.isalpha = Unicode categories L*)
+
+    def _letter(self, t):
+        v = self.cache.get(t)
+        if v is None:
+            v = self.cache[t] = self._letters([t])
+        return v
+
+    def feed(self, t):
+        L = self.last
+        L.append(t)
+        if len(L) > 2 * self.KEEP:
+            del L[:-self.KEEP]
+        if self.hit is not None:
+            return
+        n = len(L)
+        self.warm = False
+        for p in range(1, CYCLE_MAX + 1):
+            if n < 2 * p:
+                return
+            if L[-1] != L[-1 - p]:
+                continue
+            cyc = L[n - p:]
+            if p > 1 and cyc.count(cyc[0]) == p:
+                continue  # one token repeated: judged as the 1-token cycle (' X' x 8 is not a 2-letter ' X X' cycle)
+            if (L[n - 2 * p:n - p] == cyc and all(self._letter(x) for x in cyc)
+                    and sum(map(self._letter, cyc)) >= CYCLE_LETTERS):
+                self.warm = True  # two copies of a letter cycle already: a close may come soon (ThinkControl.near)
+            k = (CYCLE_REPS1 if p == 1 else CYCLE_REPS) * p
+            if n < k:
+                continue
+            if all(L[n - 1 - i] == L[n - 1 - i - p] for i in range(k - p)):
+                if all(self._letter(x) for x in cyc) and self._letters(cyc) >= CYCLE_LETTERS:
+                    c = self._copies(cyc)
+                    if self._echo(cyc, c):
+                        return  # (checked again at the next token: a run longer than the prompt's fires)
+                    self.hit, self.reps = cyc, c
+                    return
+
+    def _copies(self, c):
+        """Copies of the cycle c in a row at the end of the kept tokens."""
+        p, L = len(c), self.last
+        k = 0
+        while (k + 1) * p <= len(L) and L[len(L) - (k + 1) * p:len(L) - k * p] == c:
+            k += 1
+        return k
 
 
 def _tail_cfg():
@@ -349,10 +442,11 @@ class ThinkIds:
         enc = lambda s: tok.encode(s, add_special_tokens=False).ids  # noqa: E731
         # keyed by the newlines put before the wrap-up: none after a paragraph break, one after a newline, else two
         self.wrap = {p: enc(p + body + "\n" + THINK_END + after) for p in ("", "\n", "\n\n")}
+        self.wrap_loop = {p: enc(p + LOOP_WRAP + "\n" + THINK_END + after) for p in ("", "\n", "\n\n")}
         self.bare = {p: enc(p + THINK_END + after) for p in ("", "\n", "\n\n")}
         k = 2 if after else 1  # the delimiter's place from the end
-        self.wrap_max = max(len(v) for v in self.wrap.values())
-        for d in (self.wrap, self.bare):
+        self.wrap_max = max(len(v) for v in self.wrap.values())  # (the budget / max_tokens close; a loop close falls back to bare)
+        for d in (self.wrap, self.wrap_loop, self.bare):
             for p, ids in d.items():  # the close must be the delimiter token itself, exactly once at the end
                 if not self.ok or ids.count(self.end) != 1 or len(ids) < k or ids[-k] != self.end:
                     self.ok = False
@@ -399,22 +493,39 @@ class ThinkControl:
         # ignore_eos (benchmarks: exactly max_tokens of raw continuation): no answer tail and no hold near it (review
         # server F3); an explicit thinking budget still applies
         self.tail = 0 if getattr(job, "p", {}).get("ignore_eos") else answer_tail(job.max_new)
+        # [think-cycle-guard] (not for raw benchmark continuations: ignore_eos asks for exactly max_tokens as generated)
+        self.cyc = None
+        if CYCLE_GUARD and can_force and not getattr(job, "p", {}).get("ignore_eos"):
+            if not hasattr(ti, "letter_cache"):
+                ti.letter_cache = {}
+            self.cyc = CycleGuard(ti.tok, ti.letter_cache, job.ids)
 
     def active(self):
         return self.fz is not None
 
     def track(self, toks):
         """Thinking state over the reply's emitted tokens (in order)."""
+        cyc = self.cyc if self.fz is None else None  # (the forced close's own tokens are not the model's)
         if self.hs is not None:
             self.n += self.hs.feed(toks)
             self.open, self.fresh = self.hs.open, self.hs.fresh
+            if cyc is not None:
+                if self.open:  # (a step that opens the analysis channel brings a few header tokens: no letter cycle)
+                    for t in toks:
+                        cyc.feed(t)
+                else:
+                    cyc.reset()
             return
         for t in toks:
             if self.open:
                 if t == self.ti.end:
                     self.open = False
+                    if cyc is not None:
+                        cyc.reset()
                 else:
                     self.n += 1
+                    if cyc is not None:
+                        cyc.feed(t)
             elif self.fresh and t == self.ti.start:  # the model re-opened a think block: it counts against the same budget
                 self.open = True
             elif self.fresh and not self.ti.is_space(t):  # the answer began: a later <think> is text (a close there would be too)
@@ -441,6 +552,8 @@ class ThinkControl:
                     break
             if self.failed or self.fi >= len(self.fz):
                 self.fz = None
+                if self.cyc is not None:
+                    self.cyc.reset()
                 if self.eng:  # the engine ends the sequence by itself; a failed one is dropped there
                     self.eng = False
                     if self.failed:
@@ -473,6 +586,8 @@ class ThinkControl:
             why = "budget"
         elif self.tail and room <= self.ti.wrap_max + self.tail:
             why = "max_tokens"
+        elif self.cyc is not None and self.cyc.hit is not None:
+            why = "loop"
         if why is None:
             self._cap(room)
             return
@@ -482,11 +597,23 @@ class ThinkControl:
                 e.set_limit(j.slot, 1)  # one token per step until the character is complete
             return
         p = "" if text.endswith("\n\n") else "\n" if text.endswith("\n") else "\n\n"  # a blank line before it
-        seq = self.ti.wrap[p] if room >= len(self.ti.wrap[p]) + MIN_ANSWER else self.ti.bare[p]
+        wrap = getattr(self.ti, "wrap_loop", self.ti.wrap) if why == "loop" else self.ti.wrap
+        seq = wrap[p] if room >= len(wrap[p]) + MIN_ANSWER else self.ti.bare[p]
         self._uncap(room)  # the close's tokens (or, without room for them, the rest of the reply) under the reply's limit
         if room < len(seq) + 1:  # not even the bare close and one answer token fit: max_tokens ends the reply
+            if why == "loop":
+                self.cyc = None  # (room only shrinks: the guard is done for this reply, near() lets decode-ahead resume)
             return
         self.forced, self.fz, self.fi = why, list(seq), 0
+        if why == "loop":
+            c = self.cyc.hit
+            rid = str(getattr(j, "p", {}).get("rid") or "-").encode("ascii", "backslashreplace").decode("ascii")
+            try:  # (ascii: a non-UTF-8 stdout must not fail the step; a log line never does)
+                print(f"[think] loop guard: request {rid}, slot {j.slot}: a {len(c)}-token cycle "
+                      f"{ascii(self.ti.tok.decode(c, skip_special_tokens=False)[:40])} repeated {self.cyc.reps} times in "
+                      f"a row after {self.n} thinking tokens; thinking closed ({len(seq)} forced tokens)", flush=True)
+            except Exception:
+                pass
         if (FORCE_ENGINE and getattr(j, "grammar", None) is None and j.lp is None and hasattr(e, "force")
                 and e.has("qe_force") and e.force(j.slot, self.fz)):
             self.eng = True
@@ -548,6 +675,8 @@ class ThinkControl:
             return False
         j = self.job
         if self.budget is not None and self.n + margin >= self.budget:
+            return True
+        if self.cyc is not None and (self.cyc.warm or self.cyc.hit is not None):
             return True
         return bool(self.tail) and j.max_new - j.n <= self.ti.wrap_max + self.tail + margin
 

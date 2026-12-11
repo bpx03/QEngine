@@ -130,6 +130,8 @@ SCEN = {
     "win_gtx1080": ("fail", {"qwen4-akf": False}, None, "GTX 1080 is older than the RTX 30 series"),
     "win_no_driver": ("fail", {"qwen4-akf": False}, None, "The NVIDIA driver is not installed"),
     "win_1x3090_display": ("ok", {"qwen4-akf": True, "qwen3.8-flash-next": False}, "qwen4-akf", "Needs 2 NVIDIA cards"),
+    # issues #112-#115: 12 GB + 16 GB display card, 127.9 GB RAM, driver 621.47 (CUDA UMD 13.5); automatic cards
+    "win_12gb_16gb": ("ok", {"qwen4-akf": True, "qwen3.8-flash-next": False}, "qwen4-akf", "one of yours drives the screen"),
 }
 
 
@@ -178,6 +180,78 @@ def test_scenarios(py, work):
                       "laptop: the Intel iGPU is named as not used")
         finally:
             p.stop()
+
+
+# ---------------------------------------------------------------- in-process checks of the panel's rules
+# nvidia-smi headers: the new layout is real output of driver 615.71.09 (Linux) and of driver 621.47 (Windows, issue
+# #114); the old one is the layout drivers printed before the KMD / UMD names
+SEP = "+-----------------------------------------------------------------------------------------+"
+SMI_HEADERS = [
+    ("old 591.86", "| NVIDIA-SMI 591.86                 Driver Version: 591.86         CUDA Version: 13.1     |", "13.1"),
+    ("old 546.33", "| NVIDIA-SMI 546.33                 Driver Version: 546.33         CUDA Version: 12.3     |", "12.3"),
+    ("UMD 615.71.09", "| NVIDIA-SMI 615.71.09              KMD Version: 615.71.09     CUDA UMD Version: 13.4     |", "13.4"),
+    ("UMD 621.47", "| NVIDIA-SMI 621.47                 KMD Version: 621.47        CUDA UMD Version: 13.5     |", "13.5"),
+    ("no version", "| NVIDIA-SMI 621.47                 KMD Version: 621.47        CUDA UMD Version: N/A      |", None),
+]
+
+
+def _pair(gb, display=(False, False), names=("NVIDIA GeForce RTX 3090", "NVIDIA GeForce RTX 3090")):
+    gpus = [{"id": i, "bus": "00000000:0%d:00.0" % (i + 1), "name": names[i], "vramGB": gb[i], "display": display[i],
+             "driver": "621.47", "cc": "8.6"} for i in range(len(gb))]
+    return {"os": "windows", "adapters": [{"name": g["name"], "maker": "NVIDIA"} for g in gpus],
+            "nvidia": {"smi": True, "driver": "621.47", "cuda": "13.5", "gpus": gpus}, "hags": 2, "ramGB": 127.9,
+            "drives": []}
+
+
+def test_units(work):
+    print("== panel rules in-process: nvidia-smi header, card order, 2-card Qwen4 on smaller cards")
+    os.environ["QE_PANEL_DATA"] = os.path.join(work, "data-units")
+    os.environ.pop("QE_PANEL_PROBE", None)
+    sys.path.insert(0, os.path.dirname(PANEL))
+    from qepanel import catalog as cat, hw     # noqa: E402
+    for name, line, want in SMI_HEADERS:
+        got = hw.cuda_from_header("\n".join(["Thu Dec 10 15:53:22 2026", SEP, line, SEP]))
+        check(got == want, "[#114] nvidia-smi header %s -> CUDA %s (got %s)" % (name, want, got))
+    catalog = cat.load_catalog()
+    mdir = os.path.join(work, "models-units")
+
+    def q4(facts, settings):
+        models, plan = cat.evaluate(facts, dict(settings, modelsDir=mdir), catalog, {})
+        e = next(m for m in models if m["id"] == "qwen4-akf")
+        return e, plan
+
+    rep = json.load(open(os.path.join(PROBES, "win_12gb_16gb.json")))
+    e, plan = q4(rep, {"gpus": "1,0"})
+    check([g["id"] for g in plan["base"]] == [1, 0], "[#113] gpus '1,0' keeps its order (%s)" % [g["id"] for g in plan["base"]])
+    check(e["setup"]["label"] == "2 cards with 12 GB (small-VRAM mode, automatic)" and
+          e["setup"]["profile"] == "qe-q4-2c-768k" and [x["label"] for x in e["otherSetups"]] ==
+          ["1 card with 16 GB (small-VRAM mode, automatic)"],
+          "[#112 #113] 12 GB + 16 GB (display), gpus '1,0': %s; also %s" % (e["setup"]["label"],
+                                                                         [x["label"] for x in e["otherSetups"]]))
+    e, plan = q4(rep, {"gpus": "0,1"})
+    check([x["label"] for x in e["otherSetups"]] == ["1 card with 12 GB (small-VRAM mode, automatic)"],
+          "[#113] gpus '0,1': the 1-card setup is the 12 GB card's (%s)" % [x["label"] for x in e["otherSetups"]])
+    e, plan = q4(rep, {})
+    check([g["id"] for g in plan["base"]] == [0] and e["setup"]["label"] == "1 card with 12 GB (small-VRAM mode, automatic)",
+          "automatic cards on that machine: the card without a display, 1 card (%s)" % e["setup"]["label"])
+    for gb, disp, want in (((24.0, 24.0), (False, False), "2 cards, 768K context"),
+                           ((16.0, 16.0), (False, False), "2 cards with 16 GB"),
+                           ((16.0, 16.0), (False, True), "2 cards with 16 GB"),
+                           ((12.0, 12.0), (False, False), "2 cards with 12 GB (small-VRAM mode, automatic)"),
+                           ((8.0, 16.0), (False, False), "2 cards with 8 GB (small-VRAM mode, automatic)"),
+                           ((8.0, 8.0), (False, False), "2 cards with 8 GB (small-VRAM mode, automatic)")):
+        e, _ = q4(_pair(gb, disp), {"gpus": "0,1"})
+        profs = [x["profile"] for x in [e["setup"]] + e["otherSetups"]]
+        check(e["runnable"] and e["setup"]["label"] == want and e["setup"]["profile"] == "qe-q4-2c-768k" and
+              len(profs) == len(set(profs)) and e["setup"]["speedText"] and "without P2P" in e["setup"]["speedSource"]
+              if gb[0] < 24 else e["setup"]["label"] == want,
+              "[#112] %s GB%s: Qwen4 '%s', one entry per profile %s" % (
+                  " + ".join("%g" % x for x in gb), " (2nd drives a display)" if disp[1] else "", e["setup"]["label"], profs))
+    checks, _ = cat.checks(_pair((12.0, 16.0)), {"modelsDir": mdir}, catalog)
+    drv = next(c for c in checks if c["id"] == "driver")
+    ram = next(c for c in checks if c["id"] == "ram")
+    check(drv["status"] == "ok" and "CUDA 13.5" in drv["detail"], "[#114] driver 621.47 / CUDA 13.5: '%s'" % drv["title"])
+    check(ram["status"] == "ok" and "every Windows model" in ram["detail"], "[#115] 127.9 GB of RAM: '%s'" % ram["detail"])
 
 
 # ---------------------------------------------------------------- pages + security
@@ -469,8 +543,10 @@ def test_server_chat(py, work, llama_swap):
         oom = os.path.join(work, "oom_server.py")     # a model server that does not fit the card
         open(oom, "w").write("import sys\nprint('qflash: not enough GPU memory: GPU0 has 1.0 GB free', flush=True)\nsys.exit(1)\n")
         f.write("  stub-oom-262k:\n    cmd: %s %s --port ${PORT}\n    checkEndpoint: /health\n" % (sys.executable, oom))
+    home = os.path.join(work, "chat-home")      # the panel's ~ (it looks for the model server's log files there)
+    os.makedirs(home, exist_ok=True)
     env = {"QE_PANEL_CATALOG": _catalog(work), "QE_PANEL_START_CMD": "%s -config %s -listen 127.0.0.1:%d" %
-           (llama_swap, cfg, swap_port)}
+           (llama_swap, cfg, swap_port), "HOME": home, "USERPROFILE": home}
     models = os.path.join(work, "chat", "models")
     tiny = os.path.join(models, "tiny-random-gpt2")
     os.makedirs(tiny, exist_ok=True)
@@ -496,6 +572,21 @@ def test_server_chat(py, work, llama_swap):
         check(s["up"] and "No model loaded yet" in s["text"], "start: running (%s)" % s["text"])
         _, cm = req(p.port, "/api/chat/models")
         check([m["id"] for m in cm["models"]] == ["stub-262k"], "chat model list = the ready model's profile")
+        # [#112] the user's own config.user.yaml (the launcher runs it instead of the generated config): every profile
+        # llama-swap lists is offered, the ones the panel does not know by their ids
+        ucfg = os.path.join(p.data, "config.user.yaml")
+        open(ucfg, "w").write("# test\n")
+        _, cm = req(p.port, "/api/chat/models")
+        _, c = req(p.port, "/api/connect")
+        os.remove(ucfg)
+        oom = next((m for m in cm["models"] if m["id"] == "stub-oom-262k"), {})
+        cs = {m["id"]: m for m in c["models"]}
+        check([m["id"] for m in cm["models"]] == ["stub-262k", "stub-oom-262k"] and
+              oom.get("label") == "stub-oom-262k (config.user.yaml)" and oom.get("efforts") is None and
+              cs.get("stub-oom-262k", {}).get("aliases") == {} and cs["stub-262k"]["aliases"].get("low") == "stub-low-262k",
+              "[#112] config.user.yaml: its other profiles are offered too (%s)" % [m["label"] for m in cm["models"]])
+        _, cm = req(p.port, "/api/chat/models")
+        check([m["id"] for m in cm["models"]] == ["stub-262k"], "without config.user.yaml: only the catalog's profiles")
         _, c = req(p.port, "/api/connect")
         check(c["models"] and c["models"][0]["aliases"].get("low") == "stub-low-262k", "connect: model names + thinking aliases")
         # load before the chat sends (the chat's auto-load): loading -> ready; a model that does not fit: plain error
@@ -601,9 +692,21 @@ def test_server_chat(py, work, llama_swap):
         resp.close()
         time.sleep(3)
         check(os.path.exists(os.path.join(state, "aborted")), "stop: the model server sees the closed stream")
+        # [#118] the model server's output: llama-swap's upstream stream and the server's own log file (logtee)
+        sdir = os.path.join(home, ".cache", "qengine", "logs")
+        os.makedirs(sdir, exist_ok=True)
+        open(os.path.join(sdir, "stub-old.log"), "w").write("old run\n")
+        time.sleep(0.05)
+        open(os.path.join(sdir, "stub-262k.log"), "w").write("2026-12-10 12:00:00.000 [qflash] persistent log line\n")
         _, lg = req(p.port, "/api/server/logs")
         check(lg["parts"] and any(x["text"] for x in lg["parts"]), "logs: %d part(s) (%s)" %
               (len(lg["parts"]), ", ".join(os.path.basename(x["name"]) for x in lg["parts"])))
+        live = next((x for x in lg["parts"] if x["name"].startswith("model server")), {})
+        check("[stub] model server stub-262k ready" in live.get("text", "") and "stub-262k" in live.get("name", ""),
+              "[#118] logs: the model server's output (%s, %d chars)" % (live.get("name"), len(live.get("text", ""))))
+        files = [x for x in lg["parts"] if x["name"].endswith(".log") and os.path.dirname(x["name"]) == sdir]
+        check(len(files) == 1 and files[0]["name"].endswith("stub-262k.log") and "persistent log line" in files[0]["text"],
+              "[#118] logs: the newest model server log file (%s)" % [os.path.basename(x["name"]) for x in files])
         _, r = req(p.port, "/api/models/tiny/delete", body={})
         check(not r.get("ok") and "Stop the server" in r.get("error", ""), "delete refused while the model is loaded")
         _, r = req(p.port, "/api/server/stop", body={})
@@ -677,6 +780,8 @@ def main():
     open(os.path.join(work, "root", "VERSION"), "w").write("1.7.4\n")
     only = set(filter(None, a.only.split(",")))
     run = lambda n: not only or n in only     # noqa: E731
+    if run("units"):
+        test_units(work)
     if run("scenarios"):
         test_scenarios(a.python, work)
     if run("pages"):

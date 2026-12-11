@@ -648,6 +648,8 @@ class HarmonyThinkIds:
         body = (wrap_body or "").strip()
         # keyed by the newlines put before the wrap-up (think_budget.ThinkControl's rule)
         self.wrap = {p: (enc(p + body) if body else []) + close for p in ("", "\n", "\n\n")}
+        from think_budget import LOOP_WRAP  # (the loop guard's close: its own wrap-up sentence)
+        self.wrap_loop = {p: enc(p + LOOP_WRAP) + close for p in ("", "\n", "\n\n")}
         self.bare = {p: list(close) for p in ("", "\n", "\n\n")}
         self.wrap_max = max(len(v) for v in self.wrap.values())
         if self.ok and (close.count(self.end) != 1 or close[0] != self.end or close[-1] != self.message):

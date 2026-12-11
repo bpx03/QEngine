@@ -57,14 +57,22 @@ def delta(a, b):
     return [y - x for x, y in zip(a, b)]
 
 
+def draft_counts(ds):
+    """(verify steps, drafted, accepted) of a draft counter delta (MTP + lookup), or None without drafts."""
+    if ds and ds[0] > 0 and (ds[1] + ds[3]) > 0:
+        return ds[0], ds[1] + ds[3], ds[2] + ds[4]
+    return None
+
+
 def lines(st, ds=None):
     """The stats lines of a finished request: st has prompt_tokens, cached_tokens, prefill_s, completion_tokens,
     decode_s; ds the draft counter delta (or None)."""
     out = []
     dec_s = max(st["decode_s"], 1e-9)
     gen = st["completion_tokens"]
-    if ds and ds[0] > 0 and (ds[1] + ds[3]) > 0:
-        steps, drafted, accepted = ds[0], ds[1] + ds[3], ds[2] + ds[4]
+    dc = draft_counts(ds)
+    if dc:
+        steps, drafted, accepted = dc
         out.append(f"[stats] SpecDecoding metrics: Mean acceptance length: {(accepted + steps) / steps:.2f}, "
                    f"Accepted throughput: {accepted / dec_s:.2f} tokens/s, "
                    f"Drafted throughput: {drafted / dec_s:.2f} tokens/s, "

@@ -256,7 +256,11 @@ class H(BaseHTTPRequestHandler):
             n_out = len(THINK.split(" ")) + (len(text) + 5) // 6     # usage in its own chunk, as the QEngine server
             u = {"id": "x", "object": "chat.completion.chunk", "model": model, "choices": [],
                  "usage": {"prompt_tokens": 17, "completion_tokens": n_out, "total_tokens": 17 + n_out,
-                           "completion_tokens_details": {"reasoning_tokens": len(THINK.split(" "))}}}
+                           "completion_tokens_details": {"reasoning_tokens": len(THINK.split(" "))}},
+                 # the server's own per-request numbers (issue #82): the panel shows these, not its own measurement
+                 "timings": {"cache_n": 0, "prompt_n": 17, "prompt_ms": 8.5, "prompt_per_second": 2000.0,
+                             "predicted_n": n_out, "predicted_ms": 1000.0 * n_out / 123.4, "predicted_per_second": 123.4,
+                             "ttft_s": 0.42, "tok_s": 123.4, "draft_n": 30, "draft_n_accepted": 20}}
             self.wfile.write(b"data: " + json.dumps(u).encode() + b"\n\n")
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
@@ -288,6 +292,9 @@ def main():
         ms.daemon_threads = True
         ms.stats, ms.state_dir = s.stats, a.state_dir
         threading.Thread(target=ms.serve_forever, daemon=True).start()
+    # a start-up line like the real server's (the panel's Show logs must include the model server's output)
+    if not a.github:
+        print("[stub] model server %s ready on port %d" % (a.served_name, a.port), flush=True)
     s.serve_forever()
 
 

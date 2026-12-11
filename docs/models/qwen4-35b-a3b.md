@@ -66,7 +66,7 @@ The costs:
 - **Other conversations during a long prefill:** the prefill competes with their decode. Decode streams run at high
   CUDA priority (`FLASH_CP_PRIO`, on by default): during a ~91K-token prefill their median gap per token is
   about 23-30 ms (76 ms without the priorities) and the worst about 105-130 ms (TP2 alone: 232 ms). The
-  prefill also keeps 16 SMs per card free while others decode (`FLASH_CP_SMRES`): their median gap drops to about
+  prefill also keeps 16 SMs per card free while others decode (`FLASH_CP_SMRES`; off by default on Windows): their median gap drops to about
   16 ms and the worst to about 90-105 ms, and the long prompt's prefill takes about 13 % longer, only while they decode.
 
 Prefix reuse works with D3 too: D3 saves checkpoints at message starts, the end of the system prompt and along the
@@ -156,14 +156,41 @@ changes:
   short (8 GB), the fit counts one slot's state: the other slots get their memory from the expert cache when they are
   first used (`FLASH_SLOT_LAZY`), so a higher max no longer costs context.
 - **Drafts:** the MTP head instead of DFlash2. DFlash2's larger verify blocks touch more experts, which costs more
-  than it gains here.
+  than it gains here. Measured on a 3090 limited to the card size (December 10, 2026; A-KF, c=1, a mix of code, math and
+  prose in English and Polish), DFlash2 against MTP: 8 GB -8.4 %, 12 GB -6.6 %, 16 GB -0.8 % over the mix. On 16 GB it
+  wins on English code (+11.7 %) and math (+7.9 %) and loses on other-language code (-11.3 %) and prose (-4 to -6 %),
+  so for mostly English code or math on a 16 GB card try `FLASH_DFLASH=1` (the start-up line on such a card says so).
 - **Expert cache:** follows recent use faster.
 
 The start-up log line shows the card size, the slots and these settings. If the load still runs out of memory, the
 engine frees what it loaded and loads again with a smaller context (and then one slot) instead of stopping; this
 happens inside the running server, the same way on Linux and Windows. `FLASH_KV=ram` also works in this mode: the
-context and the KV pool are fitted so that it starts on the first try (the pool's index keys stay in VRAM). `FLASH_SMALL_VRAM=0` turns the mode off. Cards of 18 GiB and more, and two or more cards, keep the normal
-rules.
+context and the KV pool are fitted so that it starts on the first try (the pool's index keys stay in VRAM). `FLASH_SMALL_VRAM=0` turns the mode off. Cards of 18 GiB and more, and three or more cards, keep the normal
+rules; two cards: see the next paragraph.
+
+**Two small cards.** Two cards whose smaller one has less than 14 GiB (2 x 8, 2 x 12, or a mixed pair such as 8 + 16 or
+12 + 24 GB) run plain TP2 with this mode on each card: the context is fitted per card (each card holds half of the dense
+part and of the KV cache), the expert cache settings above, and no D3 (its workers do not fit next to the model on such
+cards). Slots: 16 when every slot fits at the whole context with room left for the expert cache (2 x 12 GB), else up to
+4 (2 x 8 GB). Drafts: DFlash2 when each card has at least 9.4 GiB free, MTP below that (2 x 8 GB). In a mixed pair the
+bigger card takes more of the expert groups (30 / 70 %, by the memory each card has left after the rest of the model;
+the start-up log shows the split; `FLASH_SMALL_SPLIT=0` keeps an even split, `--split` sets your own), so the small card
+no longer holds the pair back. If the cards run out of memory while loading (for example a desktop app grows on one of
+them), the engine loads again in the same process with a smaller context; if nothing fits it stops with a clear message.
+`FLASH_KV=ram` is fitted on two cards too. 2 x 16 GB keeps the normal two-card rules (every expert on the cards at
+262,144 tokens). Measured on two RTX 3090s limited to 8 / 12 / 16 GB each (December 10, 2026; A-KF, greedy, c=1, thinking
+off; code / narrative reply, 512 tokens; GPU P2P on):
+
+| cards | context at start | slots | decode code / narrative (tok/s) | first token, 8K prompt (s) |
+|---|---:|---:|---:|---:|
+| 2 x 8 GB | 262,144 (before: 49,152) | 4 | 256 / 212 | 0.66 (1.07 without P2P) |
+| 2 x 12 GB | 262,144 | 16 | 655 / 381 | 0.63 |
+| 8 + 16 GB | 262,144 | 4 | 463 / 358 | - |
+| 12 + 24 GB | 262,144 | 16 | 665 / 395 | - |
+
+On 2 x 12 GB, 8 conversations at once give 1,272 tok/s in total (time to first token 0.30 s). Without GPU P2P, 2 x 8 GB
+decodes 237 / 194 tok/s; 4 conversations at once give 440 tok/s in total. Host RAM: about 7.6 GB of experts per card on
+2 x 8 GB plus the n-gram table.
 
 Measured on one RTX 3090 (PCIe 4.0 x16) with the rest of its memory taken by another process before the start
 (December 8, 2026; checkpoint A-KF, server defaults; decode = greedy, c=1, thinking off; prefill = a 7,238-token code
@@ -190,6 +217,38 @@ On 8 GB, checkpoint B (dense INT4) leaves more room for experts: 83 tok/s short,
 matched the full-card output token for token, and a needle at 8K was found. Host RAM: the experts not on the card
 (up to 16.6 GB) plus the 20.8 GB n-gram table, so 64 GB of RAM holds everything.
 
+**Small host RAM: experts from disk (since 2.2).** When host RAM cannot hold the experts that are not on the card(s)
+(for example 16 or 24 GB of RAM next to one 8-12 GB card or two 8 GB cards; with 16 GB, 2.1 refused to start), the engine
+keeps every routed expert in one file on disk and only the most used ones in pinned RAM; no flag is needed, the
+start-up log says `disk tier on` with the sizes. It works on one card and on two small cards.
+- **The file:** written once at the first start (16.7 GB for A-KF; the first start takes longer by the write), next to
+  the model when that folder is writable, else under `~/.cache/qengine/` (`%LOCALAPPDATA%\qengine` on Windows);
+  `FLASH_DISK_DIR` puts it elsewhere. Later starts check it against the checkpoint and reuse it; a file that does not
+  match is written again. Reads go straight to RAM (`O_DIRECT`, no page cache). An NVMe drive is recommended: on a
+  SATA SSD it runs, but slowly.
+- **RAM given back:** when another program needs memory, the engine gives RAM-tier memory back within a step or two
+  (also while idle) and keeps serving; after about 30 s with free RAM again it takes it back, step by step.
+- **Prompts:** a long prompt reads each layer's experts once per prompt (8,192-row prefill batches), so the first
+  token of an 8K prompt takes 1.5-2.3 s instead of several seconds.
+- Windows has the same code path, but I have tested the disk tier on Linux only.
+- Hosts where everything fits (32 GB and more next to an 8 GB card) never use it. `FLASH_DISK_TIER=0` turns it off
+  (then such a host refuses to start as before), `FLASH_DISK_RAM_GB` caps the RAM part.
+
+Measured on RTX 3090s limited to the card size, host RAM limited by a cgroup without swap, Gen4 NVMe (December 10,
+2026; A-KF, greedy, c=1, code reply of 512 tokens; flash_run):
+
+| card(s) | host RAM | RAM part of the experts | decode (tok/s) | first token, 8K prompt (s) |
+|---|---:|---:|---:|---:|
+| 8 GB | 16 GB | 3.5 GB | 37.5 | 2.30 |
+| 12 GB | 16 GB | 3.5 GB | 66.6 | 1.70 |
+| 8 GB | 24 GB | 10.0 GB | 68.4 | 1.46 |
+| 2 x 8 GB | 16 GB | 3.5 GB | 83.3 | 1.72 |
+| 2 x 8 GB | 24 GB | 10.1 GB | 211.5 | 0.85 |
+
+With all experts in RAM (64 GB host) the same 8 GB card decodes 93.3 tok/s. The server on one 8 GB card with 16 GB of
+RAM (December 11, 2026) decodes a short reply at 38.7 tok/s; a 7,238-token prompt gets its first token after 2.9 s and
+then decodes at 26.2 tok/s. On 2 x 8 GB with 16 GB of RAM: 99.4 tok/s for a short reply, 2.6 s for the 7K prompt. Every greedy output matched the all-in-RAM output token for token.
+
 ## Images
 
 `--vision 1` turns on image input (off by default, like every model). The vision weights (0.93 GB) stay in pinned
@@ -212,9 +271,30 @@ host RAM and are moved to the card only while an image is encoded, so text-only 
 | `FLASH_MAX_SEQS` | 16; small-VRAM mode 4 (2 or 1 when 4 do not fit) | the most conversations at once (1 to 32); slots are dynamic since 2.1 (`FLASH_DYN_SLOTS=0`: 2.0's order) |
 | `FLASH_DFLASH_MODEL` | `<model dir>/dflash2/model.safetensors` | drafter file |
 
+Qwen4 shares the Flash-Next engine, but some of its defaults differ (the two-stage output head, the prefill attention
+kernels, several faster kernel forms). Those switches and the rest are in
+[advanced settings](../advanced.md#qwen4-35b-a3b).
+
 ## Benchmarks
 
-2× / 1× RTX 3090, PCIe 4.0, server defaults, club-3090 benchmark tools, seed 1234. The two single-stream decode rows:
+**A-KF (the recommended checkpoint).** 2× / 1× RTX 3090, PCIe 4.0, server defaults (DFlash2 drafter, D3 on 2 cards),
+the 2.1.0 release build, December 9, 2026. Single-stream decode: club-3090 benchmark tools. Several conversations: the
+concurrency probe (greedy, 256-token prompts and replies, thinking on), total tokens per second. The prefill row is
+older: the 1.7.3 candidate build, December 6, 2026, three runs (the range is shown).
+
+| metric | 1 card A-KF | 2 cards A-KF |
+|---|---:|---:|
+| single-stream decode, narrative tok/s | 292.2 | 393.7 |
+| single-stream decode, code tok/s | 449.9 | 588.1 |
+| 4 conversations, tok/s | 646.8 | 877.9 |
+| 8 conversations, tok/s | 875.1 | 1,296.5 |
+| 16 conversations, tok/s | - | 1,657.9 |
+| prefill 10K / 90K, time to first token (1.7.3, December 6, 2026) | not measured | 0.59-0.62 s / 5.06-5.19 s |
+
+Several conversations decode in one batched step since 1.7.4: thinking closes inside it, and structured output,
+logprobs and stop sequences stay in it.
+
+**Checkpoints A and B (older builds).** 2× / 1× RTX 3090, PCIe 4.0, server defaults, club-3090 benchmark tools, seed 1234. The two single-stream decode rows:
 QEngine 1.7.2 with the DFlash2 drafter, December 5, 2026; every other row: the 1.7.0 pre-release build, December 4, 2026
 (those rows use the MTP head either way: no drafts, or several conversations at once). Two-card prefill: D3 (the default) for A; B's two-card prefill rows are plain TP2.
 
@@ -229,14 +309,6 @@ QEngine 1.7.2 with the DFlash2 drafter, December 5, 2026; every other row: the 1
 | 8 conversations, tok/s | 783.1 | 857.0 | 1,098.7 | 1,229.6 |
 | 16 conversations, tok/s | - | - | 1,560.0 | 1,603.0 |
 | 4 × 64K conversations, tok/s | 503.6 | 558.5 | 841.6 | 898.7 |
-
-Several conversations at once with 1.7.4 (thinking closes inside the batched step, structured output / logprobs / stop sequences stay in it): checkpoint A-KF, the same concurrency probe (greedy, 256-token prompts and replies, thinking on), the 1.7.4 release build, December 7, 2026:
-
-| conversations | 1 card A-KF, tok/s | 2 cards A-KF, tok/s |
-|---|---:|---:|
-| 4 | 650.8 | 875.2 |
-| 8 | 872.4 | 1,295.2 |
-| 16 | - | 1,680.9 |
 
 ## Limits
 

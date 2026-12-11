@@ -3,6 +3,9 @@
 # repository's Dockerfile with CUDA_ARCHS (default 86;89;120), VERSION and REVISION (the tagged commit) as build args.
 # `latest` and `vision` move only for a stable tag (a version without '-'); a pre-release tag (v2.1-preview.1, v2.0-rc1)
 # never moves them. Manual runs (workflow_dispatch) build and smoke-test; they push only with push=true.
+# Before anything is pushed, the Dockerfile's test stage (docker build --target test: ctest + the model-free Python
+# tests, no GPU) runs on the same build stage, and the init check (tini as PID 1: docker stop, exit status, core dump)
+# runs on both images; a failing test stops the job.
 # Compiler cache: the Dockerfile compiles through ccache in a BuildKit cache mount; this workflow restores that cache
 # from the Actions cache before the build and saves it after, so a build recompiles only the translation units whose
 # input changed. A run can restore only caches of its own ref or of the default branch, so a tag run cannot reuse the
@@ -150,6 +153,20 @@ jobs:
             --build-arg VISION=0 --build-arg "CUDA_ARCHS=$ARCHS" --build-arg "VERSION=$V" --build-arg "REVISION=$REV" .
           df -h /
 
+      # the Dockerfile's test stage on top of the same build stage (no GPU, no model): ctest + the model-free Python
+      # tests; a failure stops the job, so nothing is pushed
+      - name: CPU tests (docker build --target test; reuses the build stage)
+        if: steps.meta.outputs.cache_only != 'true'
+        env:
+          V: ${{ steps.meta.outputs.version }}
+          REV: ${{ steps.meta.outputs.revision }}
+          ARCHS: ${{ steps.meta.outputs.archs }}
+        run: |
+          set -o pipefail
+          DOCKER_BUILDKIT=1 docker build --progress=plain --target test \
+            --build-arg "CUDA_ARCHS=$ARCHS" --build-arg "VERSION=$V" --build-arg "REVISION=$REV" . 2>&1 | tee test.log
+          grep -E 'tests passed|python CPU tests:' test.log | sed 's/^#[0-9]* [0-9.]* //' || echo "test stage cached (passed before)"
+
       - name: Build the vision image (VISION=1; reuses the build stage)
         if: steps.meta.outputs.cache_only != 'true'
         env:
@@ -208,6 +225,98 @@ jobs:
             head -3 help.txt; grep -q -- '--model' help.txt
           done
           docker run --rm --entrypoint python3 "$IMG:$V-vision" -c 'import torch, PIL, safetensors; print("torch", torch.__version__)'
+
+      # The image's init (tini) under the image's own entry point, no GPU: the server must not be PID 1, docker stop
+      # must end it cleanly, and its exit status must come through (abort = 134, with a core under QE_CORE_DUMP=1).
+      # The whole chain runs: tini -> qengine-entrypoint -> server/run.sh -> $PYTHON server/app.py ...; a mounted
+      # stand-in for python3 (PYTHON, read by run.sh) takes the place of the server and acts as its signal paths do.
+      # "before" rows run the old chain (the entry point as PID 1) for comparison and are not checked.
+      - name: Init and signals (no GPU) - not PID 1, docker stop, exit status, core dump
+        if: steps.meta.outputs.cache_only != 'true'
+        env:
+          V: ${{ steps.meta.outputs.version }}
+          IMG: ${{ steps.meta.outputs.image }}
+        run: |
+          set -euo pipefail
+          T="$RUNNER_TEMP/initcheck"; mkdir -p "$T/m" "$T/cores"; echo '{}' > "$T/m/config.json"; chmod 777 "$T/cores"
+          cat > "$T/fakepy" <<'PY'
+          #!/usr/bin/env python3
+          # stands in for `python3 server/app.py ...` (run.sh's PYTHON); QE_TEST_MODE: term (as app.py: SIGTERM ends
+          # with exit 0) or abort (faulthandler on, as app.py, then abort())
+          import faulthandler, os, resource, signal, sys, time
+          mode = os.environ.get("QE_TEST_MODE", "term")
+          print("fake server pid %d, pid 1 = %s, args %s, core limit %s" % (os.getpid(), open("/proc/1/comm").read().strip(),
+                " ".join(sys.argv[1:2]), resource.getrlimit(resource.RLIMIT_CORE)[0]), flush=True)
+          faulthandler.enable()
+          if mode == "abort":
+              os.abort()
+          def on_term(n, f):
+              print("signal %d received" % n, flush=True)
+              os._exit(0)
+          signal.signal(signal.SIGTERM, on_term)
+          signal.signal(signal.SIGINT, on_term)
+          print("ready", flush=True)
+          while True:
+              time.sleep(1)
+          PY
+          chmod +x "$T/fakepy"
+          sudo sysctl -w kernel.core_pattern=/cores/core.%e.%p
+          n=0; fails=0
+          check() { n=$((n+1)); if [ "$2" = "$3" ]; then echo "PASS $1: $2"; else echo "::error::FAIL $1: got '$2', expected '$3'"; fails=$((fails+1)); fi; }
+          MNT=(-v "$T/m:/m:ro" -v "$T/fakepy:/fakepy:ro" -v "$T/cores:/cores" -e QE_MODEL=/m)
+          term_case() {  # <image> <label> [docker run args]: start, check PID 1, docker stop, status
+            local img="$1" lab="$2"; shift 2
+            docker rm -f qe-init >/dev/null 2>&1 || true
+            docker run -d --name qe-init "${MNT[@]}" -e PYTHON=/fakepy "$@" "$img" >/dev/null
+            for _ in $(seq 120); do grep -q '^ready' <(docker logs qe-init 2>&1) && break; sleep 0.5; done
+            docker logs qe-init 2>&1 | grep 'fake server' || true
+            p1="$(docker exec qe-init cat /proc/1/comm || echo none)"; sp="$(docker logs qe-init 2>&1 | sed -n 's/^fake server pid \([0-9]*\).*/\1/p')"
+            t0=$(date +%s%N); docker stop -t 30 qe-init >/dev/null; t1=$(date +%s%N)
+            ms=$(( (t1 - t0) / 1000000 )); rc="$(docker inspect -f '{{.State.ExitCode}}' qe-init)"
+            got="$(docker logs qe-init 2>&1 | grep -c 'signal 15 received' || true)"
+            docker rm qe-init >/dev/null
+            echo "$lab: pid 1 = $p1, server pid $sp, docker stop $ms ms, exit $rc, SIGTERM seen $got"
+            TERM_P1="$p1"; TERM_SP="$sp"; TERM_MS="$ms"; TERM_RC="$rc"; TERM_SEEN="$got"
+          }
+          abort_case() {  # <image> <label> <QE_CORE_DUMP> [docker run args]: exit status and core files
+            local img="$1" lab="$2" cd="$3"; shift 3
+            sudo rm -f "$T"/cores/core.* || true
+            rc=0; docker run --rm "${MNT[@]}" -e PYTHON=/fakepy -e QE_TEST_MODE=abort -e QE_CORE_DUMP="$cd" "$@" "$img" \
+              > "$T/abort.log" 2>&1 || rc=$?
+            grep -E 'fake server|Fatal Python error' "$T/abort.log" || true
+            cores=$(sudo find "$T/cores" -name 'core.*' | wc -l)
+            echo "$lab: exit $rc, core files $cores"
+            ABORT_RC="$rc"; ABORT_CORES="$cores"
+          }
+          for t in "$V" "$V-vision"; do
+            img="$IMG:$t"; echo "=== $img"
+            check "$t entry point" "$(docker inspect -f '{{json .Config.Entrypoint}}' "$img")" \
+              '["/usr/bin/tini","-s","--","/usr/local/bin/qengine-entrypoint"]'
+            rc=0; docker run --rm "$img" > "$T/nomodel.log" 2>&1 || rc=$?
+            check "$t no model: entry point's exit status" "$rc" 1
+            rc=0; docker run --rm "${MNT[@]}" "$img" --help > "$T/help.txt" 2>&1 || rc=$?
+            check "$t --help through tini + entry point + run.sh: exit status" "$rc" 0
+            check "$t --help text" "$(grep -q -- '--model' "$T/help.txt" && echo "has --model" || echo none)" "has --model"
+            term_case "$img" "$t tini"
+            check "$t PID 1 is tini" "$TERM_P1" tini
+            check "$t server is not PID 1" "$([ -n "$TERM_SP" ] && [ "$TERM_SP" != 1 ] && echo yes || echo no)" yes
+            check "$t docker stop: SIGTERM reached the server" "$TERM_SEEN" 1
+            check "$t docker stop: exit status" "$TERM_RC" 0
+            check "$t docker stop: within 10 s" "$([ "$TERM_MS" -lt 10000 ] && echo yes || echo "no ($TERM_MS ms)")" yes
+            abort_case "$img" "$t tini, QE_CORE_DUMP=1" 1 --ulimit core=-1
+            check "$t abort: exit status" "$ABORT_RC" 134
+            check "$t abort, QE_CORE_DUMP=1: core written" "$([ "$ABORT_CORES" -ge 1 ] && echo yes || echo no)" yes
+            abort_case "$img" "$t tini, QE_CORE_DUMP unset" 0 --ulimit core=-1
+            check "$t abort, QE_CORE_DUMP=0: exit status" "$ABORT_RC" 134
+            check "$t abort, QE_CORE_DUMP=0: no core" "$ABORT_CORES" 0
+            abort_case "$img" "$t tini, QE_CORE_DUMP=1, Docker's default core limit" 1
+            # before: the entry point as PID 1 (the image before tini); not checked
+            term_case "$img" "$t before (entry point as PID 1)" --entrypoint /usr/local/bin/qengine-entrypoint
+            abort_case "$img" "$t before (entry point as PID 1), QE_CORE_DUMP=1" 1 --ulimit core=-1 \
+              --entrypoint /usr/local/bin/qengine-entrypoint
+          done
+          echo "init checks: $((n - fails)) of $n passed"
+          [ "$fails" -eq 0 ]
 
       - name: Push
         if: steps.meta.outputs.push == 'true'

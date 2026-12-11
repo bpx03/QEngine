@@ -95,12 +95,54 @@ RUN --mount=type=bind,source=.,target=/ctx mkdir -p /src/glmout/build /src/glmou
 RUN --mount=type=bind,source=.,target=/ctx mkdir -p /src/dsv4data \
     && if [ -d /ctx/data/dsv4 ]; then cp -r /ctx/data/dsv4 /src/dsv4data/; fi
 
+# ---------------------------------------------------------------- test: the CPU test lane (no GPU, no model)
+#   docker build --target test .
+# Only built when asked for (the runtime stage below is the default target and does not depend on it). On top of the
+# build stage: adds tests/ to the same CMake build dir and builds just the unit tests (through the same compiler
+# cache), runs ctest, then the model-free Python tests of tests/ (parsers, scheduler, cache and pool policies, monitor)
+# in a venv with requirements-dev.txt. torch / torchvision are left out of it: they serve the GPU and reference tests
+# only. The server tests on the mock engine (test_server_mock and others) read a model's tokenizer and chat template,
+# so they are not in this list (QE_MOCK_MODEL, docs/advanced.md); nor are test_env (its page_out case needs a real disk
+# file system, the build container's is an overlay) and test_gptoss_cache_cpu / test_inkling_cache_cpu (they need about
+# 2 GiB of free RAM and steer by the host's MemAvailable; on a small CI runner after the build they were killed).
+# vmm_range_unit is excluded: it links libcuda, which a build container does not have (with a GPU it reports itself
+# as skipped instead). A failing test fails the build.
+FROM build AS test
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv \
+    && rm -rf /var/lib/apt/lists/*
+ENV VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 CUDA_VISIBLE_DEVICES=
+RUN python3 -m venv /opt/venv
+COPY requirements.txt requirements-dev.txt ./
+RUN grep -vE '^torch==' requirements.txt > /tmp/req-core.txt \
+    && grep -vE '^(torch|torchvision)==' requirements-dev.txt | sed 's#^-r requirements.txt#-r /tmp/req-core.txt#' \
+       > /tmp/req-dev.txt \
+    && pip install -r /tmp/req-dev.txt
+COPY tests ./tests
+RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache \
+    cmake -S . -B build \
+    && T=$(ctest --test-dir build -N | sed -n 's/^ *Test *#[0-9]*: //p' | grep -vx vmm_range_unit) \
+    && cmake --build build --target $T \
+    && ctest --test-dir build -E '^vmm_range_unit$' --output-on-failure
+COPY server ./server
+COPY tools/qformats ./tools/qformats
+RUN set -u; n=0; ok=0; failed=""; \
+    for t in test_agents test_assets test_bg_rearm test_content_markers test_dsv4_qetop \
+             test_inkling_ctx test_inkling_pool_full test_inkling_toolcall \
+             test_loop_guard test_lsa_map test_parser_chunks test_protect_ids test_qformats test_reasoning_effort \
+             test_sched test_tool_arg_coerce test_tool_order test_toolcall_parse test_turn_key; do \
+      n=$((n+1)); echo "=== $t"; \
+      if timeout 600 python3 tests/$t.py > /tmp/$t.log 2>&1; then ok=$((ok+1)); tail -1 /tmp/$t.log; \
+      else failed="$failed $t"; tail -40 /tmp/$t.log; fi; \
+    done; \
+    echo "python CPU tests: $ok of $n passed"; [ -z "$failed" ] || { echo "failed:$failed"; exit 1; }
+
 # ---------------------------------------------------------------- runtime
 # base = CUDA runtime (libcudart) only; libcuda comes from the host driver (nvidia-container-toolkit)
 FROM nvidia/cuda:${CUDA_VERSION}-base-${UBUNTU} AS runtime
 ARG VISION=1
 ARG TORCH_INDEX=https://download.pytorch.org/whl/cu130
-RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv \
+# tini: the container's init (ENTRYPOINT below), so the server is not PID 1
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv tini \
     && rm -rf /var/lib/apt/lists/*
 ENV VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
 RUN python3 -m venv /opt/venv
@@ -123,6 +165,9 @@ COPY --from=build /src/build/libqflash_q35.so ./build/libqflash_q35.so
 # next-token KL against the BF16 reference set (`docker run ... qengine kl --ref /ref --work /work`, README "Quality")
 COPY --from=build /src/build/flash_run ./build/flash_run
 COPY tools/flash_kl_ref.py ./tools/flash_kl_ref.py
+# the checkpoint converter, CPU modes (`docker run ... qengine-convert <command> ...`, docs/convert.md)
+COPY tools/qengine_convert.py tools/import_checkpoint.py ./tools/
+COPY tools/qformats ./tools/qformats
 COPY LICENSE ./
 # the release version and the engine's build hash, shown in /api/stats (qetop, web dashboard) and the start-up log
 COPY VERSION ./
@@ -158,6 +203,12 @@ COPY <<'EOF' /usr/local/bin/qengine-entrypoint
 #!/usr/bin/env bash
 set -euo pipefail
 cd /app
+# `qengine-convert`: the checkpoint converter instead of the server (CPU modes: plan, exact, fast, verify, manifest,
+# index; docs/convert.md); the other arguments go to tools/qengine_convert.py
+if [ "${1:-}" = qengine-convert ]; then
+  shift
+  exec python3 tools/qengine_convert.py "$@"
+fi
 MODEL="${QE_MODEL:-/app/models/Qwen3.8-27B-INT4}"
 # Inkling-2-Mini (config.json model_type inkling2*, as server/model_profile.py detects it): one card unless the user
 # names the cards (QE_DEVICES / QE_GPUS), as on a host start
@@ -277,7 +328,13 @@ RUN chmod +x /usr/local/bin/qengine-entrypoint
 ENV HOME=/root
 VOLUME ["/root/.cache/qengine"]
 EXPOSE 8080 9393
-ENTRYPOINT ["/usr/local/bin/qengine-entrypoint"]
+# tini is PID 1 and starts the entry point as its child, so the server is never PID 1. The kernel ignores a signal
+# whose action is the default when PID 1 sends it to itself: as PID 1, a crash's re-raised SIGABRT did not end the
+# server (issue #117), and QE_CORE_DUMP=1 gave no core of the abort (the handler has to end PID 1 with _exit(134)).
+# tini forwards every signal (docker stop's SIGTERM, Ctrl-C's SIGINT) to its child, reaps zombies, and exits with the
+# child's status (128 + the signal when a signal ended it, so an abort is 134). -s: also works below another init
+# (docker run --init) without a warning. The entry point's arguments and environment are unchanged.
+ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/usr/local/bin/qengine-entrypoint"]
 
 # OCI metadata: docker build --build-arg REVISION=$(git rev-parse HEAD) --build-arg VERSION=1.1 .
 ARG REVISION=unknown

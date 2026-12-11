@@ -106,6 +106,23 @@ else()
 endif()
 
 file(GLOB KERNELS CONFIGURE_DEPENDS src/kernels/*.cu)
+# [gemm-src-key] GEMM tuning table key: a hash of the GEMM sources (gemm.cu and its kernel headers), so builds with the
+# same GEMM code reuse one stored table (same tile choices, same greedy text across rebuilds). An edit of these files
+# re-runs configure (CMAKE_CONFIGURE_DEPENDS), which recomputes the hash.
+# Rule: any local header included by gemm.cu or gemv.cuh that holds kernel code must be listed here, or a kernel change
+# keeps the old key and reuses stale choices (env.h / common.h hold no kernel code, so they are left out).
+set(QE_GEMM_SRC_FILES src/kernels/gemm.cu src/kernels/gemv.cuh src/kernels/q8_layout.h)
+set(QE_GEMM_SRC_CAT "")
+foreach(f ${QE_GEMM_SRC_FILES})
+  file(READ ${CMAKE_CURRENT_SOURCE_DIR}/${f} c)
+  string(APPEND QE_GEMM_SRC_CAT "${f}\n${c}")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
+endforeach()
+string(SHA256 QE_GEMM_SRC_HASH "${QE_GEMM_SRC_CAT}")
+string(SUBSTRING "${QE_GEMM_SRC_HASH}" 0 16 QE_GEMM_SRC_HASH)
+set(QE_GEMM_SRC_CAT "")
+set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/gemm.cu APPEND PROPERTY COMPILE_DEFINITIONS
+             QE_GEMM_SRC_HASH="${QE_GEMM_SRC_HASH}")
 add_library(qengine SHARED ${KERNELS} src/capi.cpp src/config.cpp src/safetensors.cpp src/model.cpp src/dflash.cpp src/engine.cpp src/build_id.cpp)
 target_include_directories(qengine PUBLIC src)
 target_include_directories(qengine PRIVATE ${CMAKE_BINARY_DIR}/gen)
@@ -161,7 +178,8 @@ endforeach()
 # src/safetensors.cpp: run by hand), gptoss_capi_unit (links the gpt-oss C API, built by src/gptoss/build.sh, not CMake)
 enable_testing()
 foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_order_unit pool_order_unit slot_policy_unit kv_disk_unit disk_eager_unit qfn_pp_plan_unit load_drop_unit host_pressure_unit w4_layout_unit
-          env_unit graph_oom_unit guard_rule_unit host_budget_unit kv_evict_unit q8_layout_unit)
+          env_unit graph_oom_unit guard_rule_unit host_budget_unit kv_evict_unit q8_layout_unit disk_tier_plan_unit disk_tier_ram_unit
+          ngram_rowcache_unit)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.cpp)  # the Docker build stage has no tests/
     add_executable(${t} tests/${t}.cpp)
     target_include_directories(${t} PRIVATE src)
@@ -169,7 +187,10 @@ foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_ord
     if(t STREQUAL load_drop_unit OR t STREQUAL w4_layout_unit)
       target_sources(${t} PRIVATE src/safetensors.cpp)
     endif()
-    if(t STREQUAL kv_disk_unit OR t STREQUAL drv_gate_unit OR t STREQUAL host_pressure_unit)
+    # ([disk-tier-r45fix] review N7: the disk-tier units start std::threads too)
+    # ([q4-two-small-r2fix] qfn_pp_plan_unit: the two-rank gate rows; [q4-two-small-r3] disk_tier_plan_unit: the ranks' meeting)
+    if(t STREQUAL kv_disk_unit OR t STREQUAL drv_gate_unit OR t STREQUAL host_pressure_unit OR t STREQUAL disk_tier_ram_unit OR
+       t STREQUAL ngram_rowcache_unit OR t STREQUAL qfn_pp_plan_unit OR t STREQUAL disk_tier_plan_unit)
       find_package(Threads REQUIRED)
       target_link_libraries(${t} PRIVATE Threads::Threads)
     endif()

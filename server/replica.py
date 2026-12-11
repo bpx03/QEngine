@@ -46,7 +46,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
-from qe_env import env_float, env_int, env_str
+from qe_env import env_float, env_int, env_str, ready_line
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 STICKY_CHARS = env_int("QE_REPLICA_STICKY_CHARS", 4000)
@@ -431,7 +431,27 @@ class Router:
                 self.ready = True
                 print(f"[replica] {self.n} replicas serving (GPUs {', '.join(self.cards)}) after {time.time() - t0:.0f} s; "
                       f"n-gram table {'shared' if self.ngfd is not None else 'per replica'}", flush=True)
+                await self.print_ready()
             await asyncio.sleep(0.5)
+
+    async def print_ready(self):
+        """[ready-line] the server's uniform ready line (qe_env.ready_line), once every replica serves and the router's
+        port listens: context and KV place of the first replica, seats summed over the replicas (as /v1/models)."""
+        for _ in range(600):  # (the router binds long before the engines load; bounded wait all the same)
+            srv = getattr(self, "server", None)
+            if srv is not None and srv.started:
+                break
+            await asyncio.sleep(0.1)
+        ms = []
+        for i in range(self.n):
+            try:
+                ms.append((await self.clients[i].get("/v1/models", timeout=10.0)).json()["data"][0])
+            except Exception:
+                pass
+        if not ms:
+            return
+        print(ready_line(self.args.served_name, ms[0].get("max_model_len"), sum(m.get("max_num_seqs") or 0 for m in ms),
+                         ms[0].get("kv_cache") == "ram", self.args.host, self.args.port), flush=True)
 
     # ---- routing
     def route(self, chain):

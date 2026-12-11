@@ -142,10 +142,12 @@ def load_qconfig(src_dir):
     q = {}
     p = os.path.join(src_dir, "quantization_config.json")
     if os.path.exists(p):
-        q.update(json.load(open(p)))
+        with open(p, encoding="utf-8") as f:
+            q.update(json.load(f))
     c = os.path.join(src_dir, "config.json")
     if os.path.exists(c):
-        q.update(json.load(open(c)).get("quantization_config") or {})
+        with open(c, encoding="utf-8") as f:
+            q.update(json.load(f).get("quantization_config") or {})
     return q
 
 

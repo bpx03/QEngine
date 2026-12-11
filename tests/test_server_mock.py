@@ -109,6 +109,10 @@ def run(tier0):
                              else "vram"), m
     p = c.get("/props").json()
     assert p["total_slots"] == 1 and p["default_generation_settings"]["n_ctx"] == mt and p["max_num_seqs"] == 1, p
+    # [ready-line] the uniform line every server path prints once it listens (issue #99): the same numbers as /v1/models
+    rl = app.ready_line_of(gen, args)
+    assert rl == (f"[server] ready: model {name}, context {mt}, max seats 1, kv {m['kv_cache']}, "
+                  f"listening on {args.host}:{args.port}"), rl
 
     def prompts():
         out = []

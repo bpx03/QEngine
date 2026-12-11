@@ -11,6 +11,7 @@ services:
     image: qengine:latest
     container_name: qengine
     restart: unless-stopped
+    # no `init: true` needed: the image starts the server under its own init (tini), so the server is not PID 1
     gpus: all
     ipc: host            # pinned host buffers / shared memory for the KV archive
     ulimits:

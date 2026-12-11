@@ -31,7 +31,10 @@ followed by a literal `</think>`. Since 1.3.6 a `<tool_call>` that does not pars
 broken markup), or a call that `tool_choice` filters out, reaches the client as plain text in `content`, streamed or
 not, on both APIs, instead of an empty reply. Since 2.1.0 a non-string argument the model writes as a Python literal
 (`True` / `False`, `None`, `[True, False]`, `{'a': 1}`) is returned as the type the parameter's schema declares (boolean,
-null, array, object); JSON values parse as before, and parameters declared `string` are never converted.
+null, array, object); JSON values parse as before, and parameters declared `string` are never converted. Since 2.2.0 a
+parameter tag the model writes without its closing `>` (`<parameter=usd` followed by a newline) is read as
+`<parameter=usd>` when `usd` is a parameter the tool declares (with no declared parameters: a plain identifier), and
+the log shows `TOOL_PARAM_REPAIRED`; well-formed calls parse as before.
 
 **`tool_choice`** on both APIs: `auto` (default), `none` (Anthropic `{"type": "none"}`: the tools stay in the prompt, the
 tool-call token is masked, so the model answers in text), `required` (Anthropic `any`) and a named function (OpenAI
@@ -158,6 +161,37 @@ counts every try; `finish_reason` is the last try's. A tool call that does not p
 the last try still does not parse, its text is returned as `content` (streams: at once), so the client never gets an
 empty turn from it.
 
+### Per-request timings
+
+Every response carries a llama.cpp-style `timings` object next to `usage` (2.2; before that only DeepSeek-V4.1-Flash
+had it), for every model, on both APIs:
+
+- OpenAI `/v1/chat/completions`: a top-level `timings` field; when streaming, in the final chunk that carries `usage`
+  (empty `choices`, just before `[DONE]`).
+- Anthropic `/v1/messages`: a top-level `timings` field of the message; when streaming, in the `message_delta` event
+  next to its `usage`. The official SDKs ignore fields they do not know.
+
+```json
+"timings": {"cache_n": 0, "prompt_n": 1056, "prompt_ms": 106.35, "prompt_per_token_ms": 0.101,
+            "prompt_per_second": 9929.51, "predicted_n": 162, "predicted_ms": 525.769,
+            "predicted_per_token_ms": 3.245, "predicted_per_second": 308.12, "ttft_s": 0.112, "tok_s": 308.12,
+            "draft_n": 187, "draft_n_accepted": 87}
+```
+
+| field | meaning |
+|---|---|
+| `cache_n` | prompt tokens reused from the cache (not computed again) |
+| `prompt_n`, `prompt_ms`, `prompt_per_second` | prompt tokens actually computed, their wall time, and the rate (prompt chunks interleaved with other requests' decode included) |
+| `predicted_n`, `predicted_ms`, `predicted_per_second` | generated tokens (thinking included), decode wall time, and the rate |
+| `ttft_s` | queue wait + prefill, in seconds (the server side of time to first token) |
+| `tok_s` | the same as `predicted_per_second` (kept for older DeepSeek-V4.1-Flash clients) |
+| `draft_n`, `draft_n_accepted` | speculative drafts proposed and accepted in this request (MTP, DFlash and n-gram lookup together) |
+
+The numbers are the ones the server already logs per request (the `[chat]` / `[messages]` line and the `[stats]`
+lines); nothing extra is measured. `draft_n` / `draft_n_accepted` appear only when the engine reports draft counters
+(27B, Flash-Next, Qwen4, Inkling) and the request drafted something; GLM, gpt-oss and DeepSeek-V4.1-Flash leave them
+out. Mean tokens per decode step is not in the block; `[stats] SpecDecoding` in the log has it.
+
 ### Images
 
 `--vision 1` (both models; Docker: the `vision` image) accepts images in OpenAI (`image_url`, data URLs or http(s))
@@ -236,7 +270,14 @@ All switches: [Advanced settings](advanced.md#qwen38-flash-next).
 conversation, as in file edits); on the 27B the [DFlash2 block drafter](models/qwen3.8-27b.md#dflash2-block-drafter-27b-on-when-it-fits)
 for a conversation that decodes alone. Greedy and sampled outputs keep the model's distribution.
 
-**Loops.** A reply whose last 600 tokens are one short fragment repeated is ended (`--loop-guard-tokens`). When an
+**Loops.** Inside the thinking, a cycle of 2 or 3 tokens repeated 4 times in a row, or one token repeated 8 times in a
+row, where every token holds a letter and the cycle holds at least 2 letters (any script, e.g. one word written again
+and again) gets the forced close of the thinking (a wrap-up sentence of its own and `</think>`, as at a
+[thinking budget](#thinking-budget-and-the-answer-tail)), and the model goes on to its answer or tool call. A run whose
+text also stands in the request's prompt (a hash, a masked key or a sequence the model quotes) is not counted while the
+prompt holds as many copies. Brackets, operators, digits, rules such as `----` and one-letter repeats such as `%s%s%s%s`
+never count, the answer and tool calls are never checked, and `forced close (loop, ...)` shows in the request's log line
+(with a `[think] loop guard` line; `/api/stats` counts them as `thinking.forced_loop`; `QE_THINK_LOOP_GUARD=0` turns it off). A reply whose last 600 tokens are one short fragment repeated is ended (`--loop-guard-tokens`). When an
 agent keeps repeating earlier turns, whether one call or a short cycle of a few calls (same tool, exactly the same
 arguments apart from the `description` of a shell call), each getting exactly the same result as before, for 3 turns
 (`--loop-guard-turns`; calls that differ only in an id, such as a batch of deletes, and polls whose output changes are
@@ -304,7 +345,13 @@ without such strings in their content are tokenized exactly as before.
 - The whole output (engine messages and tracebacks too) is appended to `~/.cache/qengine/logs/<served-name>.log` with
   timestamps, survives crashes and restarts, and ends with the exit status and the kernel's lines about it (OOM kill,
   GPU Xid). Rotated at 64 MB (`--log-mb`); `--log-file` moves it, `--log-file ''` turns it off.
-- Qwen4-35B-A3B and Flash-Next end their start-up with `[qflash Ns] ready, context N, max seats S, kv vram` (or
+- Every model (since 2.2) prints `[server] ready: model <name>, context N, max seats S, kv vram|ram, listening on
+  host:port` once the HTTP port is listening and requests are served: the served model name, the context per
+  conversation, the most conversations at once (`max_num_seqs` in `/v1/models`), where the KV cache lives and the
+  address. With `--replicas N` the router prints it once every replica serves (seats summed). Scripts and supervisors
+  can wait for the `[server] ready:` prefix instead of polling `/health`. Before this line a start is still loading;
+  long loads (large models, a slow disk or a busy host) can sit on their last start-up line for a while.
+- Qwen4-35B-A3B and Flash-Next also end their engine start-up with `[qflash Ns] ready, context N, max seats S, kv vram` (or
   `kv ram` with `FLASH_KV=ram`): the context per conversation, the most conversations at once (the dynamic-slot max,
   the same as `max_num_seqs` in `/v1/models`) and where the KV cache lives. Before 2.1 the line ended after the
   context.
@@ -316,7 +363,8 @@ without such strings in their content are tokenized exactly as before.
 - `history: conversation N: the client's history has N assistant turn(s) with reasoning only; left out of the prompt`
   (Flash-Next): once per conversation and again only when the count grows. Such turns make the model end later turns
   empty, so they are left out (`--drop-empty-turns 0` keeps them). This is not an error.
-- `/api/stats` counts thinking budgets, forced closes, empty replies and retries, history drops, and shows the parallel
+- `/api/stats` counts thinking budgets, forced closes (`thinking.forced_budget`, `forced_max_tokens`, `forced_loop`),
+  cross-turn loop guards (`loop_guard`), empty replies and retries, history drops, and shows the parallel
   mode and the CUDA-graph memory per card.
 
 **Monitoring.** Live dashboard and Prometheus metrics on `http://127.0.0.1:9393/` (`--metrics-port`), terminal

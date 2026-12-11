@@ -1,4 +1,7 @@
 #include "../env.h"
+#include <atomic>
+#include <cstdint>
+#include <climits>
 #include "../idle_probe.cuh"  // [q35-idle] QE_IDLE_PROBE_SITE (empty unless QE_IDLE_PROBE)
 #include "gemv.cuh"
 #include "fzar.cuh"
@@ -1673,24 +1676,49 @@ void gemv_w8_ks(const W8& w, const bf16* x, int ldx, float* y, int ldy, int m, c
     else gemv_w8p_kernel<4><<<g, nw * 32, 0, st>>>(w.q, w.s, w.k, xp, y, ldy, m, ystride);
 }
 
-static struct { int pw = 0, d = 1, tmin = 0, tmax = 1 << 30; } g_w8v;
+// [q35-w8v] gemv_w8v_set's values are read at every call, so a setter call takes effect for the launches and graph
+// captures after it ([f8-w8v], qwen4_review F8; graphs captured before it keep the old choice). Only the env overrides
+// are cached, and a set QE_W8V_* wins over the setter (unset or invalid: the setter's value). The setter and the GEMVs
+// may run on different host threads, so the four values are published as ONE 64-bit atomic ([f18-fix], f1_f8_review
+// L1): a reader sees either the old tuple or the new one, never a mix. Layout: pw 8 bits, d 8, tmin 24, tmax 24
+// (each clamped at store; tmax = 0xFFFFFF means no upper bound). Clamping keeps the behaviour: pw <= 0 is off, d <= 1
+// is the 1-group kernel, tmin <= 0 matches every tile count, and a GEMV has far fewer than 2^24 tiles.
+struct W8vCfg { int pw, d, tmin, tmax; };
+static constexpr uint32_t kW8vTMaxNone = 0xFFFFFFu;
+static constexpr uint64_t w8v_pack(int pw, int d, int tmin, int tmax) {
+    auto cl = [](int v, uint32_t hi) { return v <= 0 ? 0ull : (uint64_t)((uint32_t)v < hi ? (uint32_t)v : hi); };
+    return cl(pw, 0xFFu) | cl(d, 0xFFu) << 8 | cl(tmin, 0xFFFFFFu) << 16 | cl(tmax, kW8vTMaxNone) << 40;
+}
+static std::atomic<uint64_t> g_w8v{w8v_pack(0, 1, 0, kW8vTMaxNone)};
+static W8vCfg w8v_cfg() {
+    static const int e_pw = env_int("QE_W8V_PW", INT_MIN), e_d = env_int("QE_W8V_D", INT_MIN);
+    static const int e_min = env_int("QE_W8V_MIN_TILES", INT_MIN), e_max = env_int("QE_W8V_MAX_TILES", INT_MIN);
+    const uint64_t v = g_w8v.load(std::memory_order_relaxed);
+    const uint32_t tm = (uint32_t)(v >> 40) & 0xFFFFFFu;
+    const int pw = (int)(v & 0xFF), d = (int)(v >> 8 & 0xFF), tmin = (int)(v >> 16 & 0xFFFFFF);
+    const int tmax = tm == kW8vTMaxNone ? (1 << 30) : (int)tm;
+    auto pick = [](int e, int g) { return e != INT_MIN ? e : g; };
+    return {pick(e_pw, pw), pick(e_d, d), pick(e_min, tmin), pick(e_max, tmax)};
+}
 void gemv_w8_push(const W8& w, const bf16* x, int ldx, float* y, int ldy, int m, cudaStream_t st, const FzAr& fz) {
     CHECK(w.n % 16 == 0 && w.k % 128 == 0 && m >= 1 && m <= 8 && fz.ngpu > 1 && w.n / 16 * kFzWords <= fz.hwp, "gemv_w8_push");
-    static const int vpw = env_int("QE_W8V_PW", g_w8v.pw);
-    static const int vmin = env_int("QE_W8V_MIN_TILES", g_w8v.tmin), vmax = env_int("QE_W8V_MAX_TILES", g_w8v.tmax);
+    const W8vCfg c = w8v_cfg();
+    const int vpw = c.pw, vmin = c.tmin, vmax = c.tmax;
     const int tiles = w.n / 16, nw = pick_warps(tiles, w.k / 128, true, true);
     const int pw = vpw > 0 && vpw < nw && tiles >= vmin && tiles <= vmax ? vpw : nw;
     gemv_w8v_kernel<1, false, true><<<tiles, pw * 32, 0, st>>>(w.q, w.s, w.k, x, ldx, y, ldy, m, nw, W8ConvArgs(), fz);
 }
 void gemv_w8_conv(const W8& w, const bf16* x, int ldx, float* y, int ldy, int m, cudaStream_t st, const W8ConvArgs& cv) {
     CHECK(w.n % 16 == 0 && w.k % 128 == 0 && m >= 1 && m <= 8 && cv.ch % 16 == 0 && cv.ch <= w.n, "gemv_w8_conv");
-    static const int vpw = env_int("QE_W8V_PW", g_w8v.pw);
-    static const int vmin = env_int("QE_W8V_MIN_TILES", g_w8v.tmin), vmax = env_int("QE_W8V_MAX_TILES", g_w8v.tmax);
+    const W8vCfg c = w8v_cfg();
+    const int vpw = c.pw, vmin = c.tmin, vmax = c.tmax;
     const int tiles = w.n / 16, nw = pick_warps(tiles, w.k / 128, true, true);
     const int pw = vpw > 0 && vpw < nw && tiles >= vmin && tiles <= vmax ? vpw : nw;  // pw = nw: gemv_w8_kernel's warps
     gemv_w8v_kernel<1, true><<<tiles, pw * 32, 0, st>>>(w.q, w.s, w.k, x, ldx, y, ldy, m, nw, cv);
 }
-void gemv_w8v_set(int pw, int d, int tmin, int tmax) { g_w8v.pw = pw; g_w8v.d = d; g_w8v.tmin = tmin; g_w8v.tmax = tmax; }
+void gemv_w8v_set(int pw, int d, int tmin, int tmax) {
+    g_w8v.store(w8v_pack(pw, d, tmin, tmax), std::memory_order_relaxed);  // one store: the tuple is never torn
+}
 
 void gemv_w8(const W8& w, const bf16* x, int ldx, float* y, int ldy, int m, cudaStream_t st) {
     CHECK(w.n % 16 == 0 && w.k % 128 == 0 && m >= 1 && m <= kMaxBatchRows, "gemv_w8");
@@ -1704,9 +1732,9 @@ void gemv_w8(const W8& w, const bf16* x, int ldx, float* y, int ldy, int m, cuda
     const int nw = pick_warps(tiles, w.k / 128, true, true);
     if (m <= 8) {
         // [q35-w8v] QE_W8V_PW = physical warps per tile (0: gemv_w8_kernel), QE_W8V_D = weight groups in flight (1..3)
-        // (defaults from gemv_w8v_set, the caller's measured choice; the env overrides it)
-        static const int vpw = env_int("QE_W8V_PW", g_w8v.pw), vd = env_int("QE_W8V_D", g_w8v.d);
-        static const int vmin = env_int("QE_W8V_MIN_TILES", g_w8v.tmin), vmax = env_int("QE_W8V_MAX_TILES", g_w8v.tmax);
+        // (defaults from gemv_w8v_set, the caller's measured choice, read at every call; the env overrides it: w8v_cfg)
+        const W8vCfg c = w8v_cfg();
+        const int vpw = c.pw, vd = c.d, vmin = c.tmin, vmax = c.tmax;
         if (vpw > 0 && vpw < nw && tiles >= vmin && tiles <= vmax) {
             if (vd <= 1) gemv_w8v_kernel<1><<<tiles, vpw * 32, 0, st>>>(w.q, w.s, w.k, x, ldx, y, ldy, m, nw);
             else if (vd == 2) gemv_w8v_kernel<2><<<tiles, vpw * 32, 0, st>>>(w.q, w.s, w.k, x, ldx, y, ldy, m, nw);

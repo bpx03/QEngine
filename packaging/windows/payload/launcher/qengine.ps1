@@ -105,9 +105,10 @@ function Get-Gpus([string]$smi) {
 }
 
 function Get-DriverCuda([string]$smi) {
-    # the highest CUDA version the installed driver supports (nvidia-smi header "CUDA Version: 13.1")
+    # the highest CUDA version the installed driver supports: nvidia-smi header "CUDA Version: 13.1" (older drivers) or
+    # "CUDA UMD Version: 13.5" (newer drivers, next to "KMD Version")
     $out = (& $smi) -join "`n"
-    if ($out -match 'CUDA Version:\s*([0-9]+\.[0-9]+)') { return [version]$Matches[1] }
+    if ($out -match 'CUDA(?:\s+UMD)?\s+Version:\s*([0-9]+\.[0-9]+)') { return [version]$Matches[1] }
     return $null
 }
 
@@ -121,6 +122,15 @@ function Get-Hags {
 
 function Get-RamGB {
     try { return [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1) } catch { return $null }
+}
+
+function Get-RamWarning([double]$ram) {
+    # Windows reports a little less than the installed RAM (memory reserved by the hardware: a 128 GB machine shows
+    # 127.9 GB): 1.5 GB of slack, as the panel's RAM_SLACK (panel/qepanel/catalog.py)
+    $slack = 1.5
+    if ($ram + $slack -lt 64) { return "less than 64 GB of RAM: only the 1-card Qwen4 / 27B profiles are likely to start" }
+    if ($ram + $slack -lt 128) { return "less than 128 GB of RAM: the Flash-Next profiles are not likely to fit" }
+    return ""
 }
 
 # ---------------------------------------------------------------- card plan
@@ -204,8 +214,8 @@ function Invoke-Checks($s) {
         Info (("RAM {0} GB. The engines pin host memory (Flash-Next on 2 cards: about 85 GB at start). Windows (WDDM) lets one " -f $ram) +
               "process map about 200 GB of pinned memory summed over its cards; the engines cap themselves at 85-90 % of " +
               "that budget per card (QE_WIN_PIN_CAP_GB overrides).")
-        if ($ram -lt 64) { Warn "less than 64 GB of RAM: only the 1-card Qwen4 / 27B profiles are likely to start" }
-        elseif ($ram -lt 128) { Warn "less than 128 GB of RAM: the Flash-Next profiles are not likely to fit" }
+        $w = Get-RamWarning $ram
+        if ($w) { Warn $w }
     }
 
     foreach ($k in $ModelDirs.Keys) {

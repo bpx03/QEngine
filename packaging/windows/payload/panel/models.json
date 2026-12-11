@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-08",
+  "updated": "2026-12-10",
   "_doc": [
     "Model list of the QEngine panel. Update it per release (the panel reads it at start).",
     "Each model: hfRepo + folder (the folder name inside the models folder; for the three Windows engines it must match",
@@ -10,8 +10,9 @@
     "minVramGB = per card (a card that drives a display counts 1.5 GB less), minRamGB = refuse below, recRamGB = warn",
     "below. profile = the llama-swap profile of the generated config. decode = [narrative, code] single-stream tok/s and",
     "prefill10k = tok/s on a 10K-token prompt, as measured (speedSource says where); null = no measured number.",
-    "mode 'small-vram': Qwen4 on one 8-16 GB card; the engine turns the mode on by itself (one card below 18 GiB) in the",
-    "normal 1-card profile, so these setups use that profile; enabled false would show a setup as 'coming soon'. note: an",
+    "mode 'small-vram': Qwen4 on one 8-16 GB card (one card below 18 GiB) or on two cards whose smaller one is below 14 GiB;",
+    "the engine turns the mode on by itself in the normal 1- / 2-card profiles, so these setups use those profiles; enabled",
+    "false would show a setup as 'coming soon'. note: an",
     "extra line under the speed. rank: lower = recommended first.",
     "Speeds: Windows users have no GPU P2P, so only numbers measured on Windows (or, where none exist, on Linux without P2P) go here, never P2P numbers; speedSource names the machine honestly. Windows numbers: the Windows agent's REPORT.md / REPORT_STAGE3.md (club-3090 bench.sh c=1 narrative / code, 10K prefill), 2026-12-06..08.",
     "The panel shows first the setup that uses as many cards as this machine has, the others under 'Also'.",
@@ -28,7 +29,7 @@
       "id": "qwen4-akf",
       "name": "Qwen4-35B-A3B",
       "variant": "A-KF (recommended checkpoint)",
-      "summary": "Fast all-round model with thinking, tools and long context. Runs on one 24 GB card, or on one 8-16 GB card in small-VRAM mode (slower).",
+      "summary": "Fast all-round model with thinking, tools and long context. Runs on one or two 24 GB cards, or on one or two 8-16 GB cards in small-VRAM mode (slower).",
       "hfRepo": "bpx03/Qwen4-35B-A3B-KF4-DenseINT8-QEngine",
       "folder": "Qwen4-35B-A3B-KF4-DenseINT8-QEngine",
       "launcherKey": "MODEL_Q4",
@@ -50,6 +51,53 @@
           ],
           "prefill10k": 15000,
           "speedSource": "RTX 3090, Windows"
+        },
+        {
+          "cards": 2,
+          "minVramGB": 14,
+          "minRamGB": 48,
+          "recRamGB": 64,
+          "profile": "qe-q4-2c-768k",
+          "label": "2 cards with 16 GB",
+          "decode": [
+            362,
+            658
+          ],
+          "prefill10k": null,
+          "speedSource": "Two RTX 3090 with memory limited to 16 GB, Linux without P2P",
+          "note": "The profile asks for a 768K context; the engine lowers it to what the cards hold. Speeds measured at a 32K context. At 262K every expert fits on the cards. Real 16 GB cards have less memory bandwidth than an RTX 3090, so expect lower numbers."
+        },
+        {
+          "cards": 2,
+          "minVramGB": 10,
+          "minRamGB": 48,
+          "recRamGB": 64,
+          "profile": "qe-q4-2c-768k",
+          "mode": "small-vram",
+          "label": "2 cards with 12 GB (small-VRAM mode, automatic)",
+          "decode": [
+            346,
+            587
+          ],
+          "prefill10k": null,
+          "speedSource": "Two RTX 3090 with memory limited to 12 GB, Linux without P2P",
+          "note": "The profile asks for a 768K context; the engine lowers it to what the cards hold. Speeds measured at a 32K context. A pair of different cards counts as its smaller card here; the engine gives the bigger card more of the work. Real 12 GB cards have less memory bandwidth than an RTX 3090, so expect lower numbers."
+        },
+        {
+          "cards": 2,
+          "minVramGB": 6,
+          "minRamGB": 48,
+          "recRamGB": 64,
+          "profile": "qe-q4-2c-768k",
+          "mode": "small-vram",
+          "label": "2 cards with 8 GB (small-VRAM mode, automatic)",
+          "decode": [
+            143,
+            220
+          ],
+          "prefill10k": null,
+          "speedSource": "Two RTX 3090 with memory limited to 8 GB, Linux without P2P, before the two-card small-VRAM mode",
+          "note": "The profile asks for a 768K context; the engine lowers it to what the cards hold. Speeds measured at a 32K context. The two-card small-VRAM mode is faster on 8 GB pairs than these numbers. Real 8 GB cards have less memory bandwidth than an RTX 3090, so expect lower numbers."
         },
         {
           "cards": 1,

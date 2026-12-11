@@ -696,8 +696,16 @@ def main(argv, version_info=None):
     a, _unknown = ap.parse_known_args(argv)
     s = Server(a, version_info)
     import uvicorn
+    from qe_env import ready_line
+
+    class Uv(uvicorn.Server):  # [ready-line] the uniform ready line once the port listens
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            if self.started and not self.should_exit:
+                print(ready_line(a.served_name, s.e.max_ctx, a.max_active if s.sched else 1, False, a.host, a.port), flush=True)
+
     try:
-        uvicorn.run(build_app(s), host=a.host, port=a.port, log_level="warning")
+        Uv(uvicorn.Config(build_app(s), host=a.host, port=a.port, log_level="warning")).run()
     finally:
         if isinstance(s.st, dsv4_stats.Stats):   # [dsv4-qetop] all-time totals
             s.st.save()

@@ -164,7 +164,19 @@ def chat_models():
             short = "%s (%s)" % (e["name"], e["variant"].split(" (")[0])
             out.append({"id": su["profile"], "label": "%s - %s" % (short, su["label"]), "name": short,
                         "speed": su.get("speedText"), "efforts": EFFORTS.get(e.get("launcherKey") or "")})
+    if listed and os.path.isfile(user_config()):
+        # the user's own llama-swap config (the launcher runs it instead of the generated one): its other profiles as
+        # llama-swap lists them, by their ids (the panel knows nothing else about them)
+        for mid in listed:
+            if not any(o["id"] == mid for o in out):
+                out.append({"id": mid, "label": "%s (config.user.yaml)" % mid, "name": mid, "speed": None,
+                            "efforts": None, "custom": True})
     return out
+
+
+def user_config():
+    """launcher/qengine.ps1 $UserConfig: used as it is instead of the generated config.yaml when it exists."""
+    return os.path.join(data_dir(), "config.user.yaml")
 
 
 def effort_aliases(profile):
@@ -179,7 +191,8 @@ def api_connect():
     st = control.status(s)
     names = []
     for c in chat_models():
-        names.append({"id": c["id"], "label": c["label"], "aliases": effort_aliases(c["id"]), "efforts": c["efforts"]})
+        names.append({"id": c["id"], "label": c["label"], "aliases": {} if c.get("custom") else effort_aliases(c["id"]),
+                      "efforts": c["efforts"]})
     return {"baseUrl": swap_base(s) + "/v1", "anthropicUrl": swap_base(s), "port": swap_port(s), "up": st["up"],
             "models": names, "listed": st["models"]}
 

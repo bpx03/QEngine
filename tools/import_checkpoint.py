@@ -27,6 +27,9 @@ Rules:
   at start either (qengine_import.json use_release_assets);
 * --out must be new or empty (--force removes the files an earlier import wrote there).
 
+This command line is kept as it was; it runs the same code as `qengine_convert.py convert --target q27:int4|q27:int8
+--mode exact` (qformats/convert.py import_exact_27b), which also writes qengine_convert.json.
+
 Output: OUT/model.safetensors (one file, the layout check_27b_format and the engine read), model_mtp.safetensors
 (BF16), config.json (quantization_config in compressed-tensors form), tokenizer files, the extras that fit,
 qengine_import.json (source, format, revision, what was dequantized / converted, extras). numpy only; CPU; large
@@ -39,7 +42,8 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from qformats.families import check_27b, import_27b  # noqa: E402
+from qformats.convert import import_exact_27b  # noqa: E402
+from qformats.families import check_27b  # noqa: E402
 from qformats.sources import Refused  # noqa: E402
 
 REF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "Qwen3.8-27B-INT4")
@@ -75,7 +79,7 @@ def main():
             return 0 if all(r[1] for r in res) else 1
         if not a.out:
             ap.error("--out or --check")
-        import_27b(a.src, a.out, kv_from=kv, extras_from=a.extras_from or kv, tokenizer_from=a.tokenizer_from,
+        import_exact_27b(a.src, a.out, kv_from=kv, extras_from=a.extras_from or kv, tokenizer_from=a.tokenizer_from,
                    verify=a.verify, source_id=a.source_id or None, dflash=a.dflash or None,
                    copy_extras=not a.no_extras, force=a.force)
     except Refused as ex:

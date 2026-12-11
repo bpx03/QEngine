@@ -4,6 +4,7 @@ torchvision==0.27.0
 transformers==4.57.6       # tests: tokenizer + its source files used as fixed prompt text (keep the version)
 jsonschema==4.26.0         # tests/test_grammar.py
 requests==2.34.2           # HTTP tests
+httpx2==2.16.2             # fastapi / starlette TestClient (server tests on the mock engine)
 psutil==7.2.2              # bench/serving_suite.py (server CPU use)
 matplotlib==3.10.9         # bench/results/compare_2026-10/charts/make_charts.py
 # bench/serving_suite.py drives `vllm bench serve` (vLLM 0.28.0 was used); install vLLM in a separate venv

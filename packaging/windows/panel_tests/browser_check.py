@@ -151,8 +151,11 @@ def run_browser(bt, name, port, out):
         page.wait_for_selector("#c-send:not(.hidden)", timeout=60000)
         page.wait_for_selector(".msg.assistant .stats", timeout=10000)
         stats = page.inner_text(".msg.assistant .stats")
-        tp.check("17 in" in stats and " out (10 thinking)" in stats and "tok/s" in stats and "first token" in stats,
-                 "%s: stats line under the reply (%s)" % (name, stats))
+        tp.check("17 in" in stats and " out (10 thinking)" in stats and "123.4 tok/s" in stats and "first token 0.42 s" in stats,
+                 "%s: stats line under the reply: speed + first token from the server's timings (%s)" % (name, stats))
+        own = page.evaluate("replyStats({prompt_tokens: 5, completion_tokens: 11}, null, {sent: 0, first: 500, last: 1500})")
+        tp.check(own == "5 in · 11 out · 10 tok/s · first token 0.50 s",
+                 "%s: stats line without the server's timings: measured in the browser (%s)" % (name, own))
         page.wait_for_function("document.querySelector('#pill-text').textContent.startsWith('Ready: Qwen4')", timeout=10000)
         tp.check("reasoning_effort" not in json.load(open(os.path.join(STATE["dir"], "last_request.json"))),
                  "%s: default thinking level: no reasoning_effort sent (%s)" % (name, page.inner_text("#pill-text")))
@@ -256,16 +259,19 @@ def run_browser(bt, name, port, out):
 
 
 def extra_shots(bt, py, work, out):
-    """Pages of machines that cannot run everything: AMD card, a 16 GB card, a laptop with an Intel iGPU."""
+    """Pages of machines that cannot run everything: AMD card, a 16 GB card, a laptop with an Intel iGPU, a 12 GB +
+    16 GB pair with the 16 GB display card first in Settings (issues #112 / #113)."""
     print("== other machines (chromium)")
     browser = bt.launch(headless=True)
     try:
-        for probe, pg, needle in (("win_amd", "computer", "AMD Radeon RX 7900 XTX"),
-                                  ("win_16gb", "models", "1 card with 16 GB (small-VRAM mode, automatic)"),
-                                  ("win_laptop_igpu", "computer", "Intel(R) UHD Graphics: not used")):
+        for probe, pg, needle, extra in (("win_amd", "computer", "AMD Radeon RX 7900 XTX", {}),
+                                         ("win_16gb", "models", "1 card with 16 GB (small-VRAM mode, automatic)", {}),
+                                         ("win_laptop_igpu", "computer", "Intel(R) UHD Graphics: not used", {}),
+                                         ("win_12gb_16gb", "models", "2 cards with 12 GB (small-VRAM mode, automatic)",
+                                          {"gpus": "1,0"})):
             p = tp.Panel(py, work, "shot-" + probe, probe=probe)
-            p.start({"modelsDir": os.path.join(work, "models-" + probe), "updateChecks": False,
-                     "listen": "127.0.0.1:%d" % tp.free_port()})
+            p.start(dict({"modelsDir": os.path.join(work, "models-" + probe), "updateChecks": False,
+                          "listen": "127.0.0.1:%d" % tp.free_port()}, **extra))
             try:
                 page = browser.new_page(viewport={"width": 1280, "height": 860})
                 page.goto("http://127.0.0.1:%d/#%s" % (p.port, pg))

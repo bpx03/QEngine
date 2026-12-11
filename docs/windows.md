@@ -3,10 +3,10 @@
 Windows support is new in **QEngine 2.0.0**. It runs Qwen4-35B-A3B (also on one
 8-16 GB card, in small-VRAM mode), Qwen3.8-Flash-Next and Qwen3.8-27B; the other models are Linux only for now.
 
-**Download:** [QEngine 2.1.0](https://github.com/bpx03/QEngine/releases/tag/v2.1.0):
-[`QEngine-2.1.0-win-x64-setup.exe`](https://github.com/bpx03/QEngine/releases/download/v2.1.0/QEngine-2.1.0-win-x64-setup.exe)
+**Download:** [QEngine 2.2.0](https://github.com/bpx03/QEngine/releases/tag/v2.2.0):
+[`QEngine-2.2.0-win-x64-setup.exe`](https://github.com/bpx03/QEngine/releases/download/v2.2.0/QEngine-2.2.0-win-x64-setup.exe)
 (installer) and
-[`QEngine-2.1.0-win-x64.sha256`](https://github.com/bpx03/QEngine/releases/download/v2.1.0/QEngine-2.1.0-win-x64.sha256)
+[`QEngine-2.2.0-win-x64.sha256`](https://github.com/bpx03/QEngine/releases/download/v2.2.0/QEngine-2.2.0-win-x64.sha256)
 (checksums). Later versions: the [releases page](https://github.com/bpx03/QEngine/releases); each release with Windows
 support lists `QEngine-<version>-win-x64-setup.exe` and `QEngine-<version>-win-x64.sha256` under its assets. It needs
 an NVIDIA RTX 30, 40 or 50 series card and a current NVIDIA driver (CUDA 13.1 or newer); nothing else to install:
@@ -22,8 +22,8 @@ not supported. Laptops with built-in graphics plus an NVIDIA RTX card work; QEng
    installer. In PowerShell:
 
    ```powershell
-   Get-FileHash .\QEngine-2.1.0-win-x64-setup.exe
-   Get-Content .\QEngine-2.1.0-win-x64.sha256
+   Get-FileHash .\QEngine-2.2.0-win-x64-setup.exe
+   Get-Content .\QEngine-2.2.0-win-x64.sha256
    ```
 
    The `Hash` it prints must equal the setup.exe line of the `.sha256` file (case does not matter). If it does not, delete the file and
@@ -86,6 +86,10 @@ told about later previews.
   model loads, as in 2.0: Qwen4-35B-A3B on an 8 GB card keeps the 2.0 context (40,960 tokens at 4 conversations; Linux
   57,344), and Qwen3.8-27B keeps its 2.0 slot memory. The rest of dynamic slots (idle conversations give their slot
   back, the expert cache gets the memory of unused slots) works on Windows too.
+
+- 2.2: Qwen4-35B-A3B with experts read from disk when host RAM is short, and on two small cards, use the same code on
+  Windows, but I have tested both on Linux only so far. The 27B GEMM tuning table is kept in `.cache\qengine` inside
+  the QEngine data folder, so later versions with unchanged GEMM code start without tuning again.
 
 ## Files
 

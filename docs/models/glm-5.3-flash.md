@@ -36,7 +36,9 @@ own `chat_template.jinja`. Loading takes about 60 s with the files in the page c
 **What it needs**
 
 - **Three NVIDIA cards with 24 GB each** (tuned and tested on RTX 3090s). Two cards also work, with fewer expert slots
-  per card (slower decode). With four or more cards the engine uses the first three.
+  per card (slower decode). Since 2.2 four cards work too (a community contribution: 16 attention heads and a quarter
+  of the expert columns per card; I have not tested it, as I have three cards); with five or more the engine uses the
+  first four.
 - **GPU P2P is optional.** Without it (the stock GeForce driver) the all-reduces go through host memory and the
   prefill indexer runs on every card instead of split across them (a 32K prompt prefills about 10 % slower than with
   P2P; 2K-8K prompts and decode are about level). A start-up line says which path runs; `GLM_P2P=0` forces the host
@@ -111,8 +113,8 @@ The [common settings](../advanced.md#common-settings) apply (`--max-ctx`, `--dev
 |---|---|---|
 | `--model <dir>` (Docker `QE_MODEL`) | – | the `bpx03/GLM-5.3-Flash-INT4-QEngine` directory |
 | `--max-ctx` / `GLM_MAX_CTX` | `262144` | context; the engine lowers it with a warning when its attention cache does not fit (`GLM_MAX_CTX` caps it). The cache of a 262K context leaves room for 32K-row prefill windows instead of 64K: if your prompts stay under 64K, `--max-ctx 65536` prefills prompts above 32K about 6 % faster |
-| `--devices` / `QE_DEVICES` | every visible card | the cards: one to three (of more, the first three; one card holds every dense weight, VRAM permitting) |
-| `--split` | `704,640,704` | routed expert columns per card, multiples of 64 summing to 2048; by default the 640 goes to the card with the least free VRAM |
+| `--devices` / `QE_DEVICES` | every visible card | the cards: one to four (of more, the first four; four since 2.2, untested by me; one card holds every dense weight, VRAM permitting) |
+| `--split` | `704,640,704` (4 cards: `512,512,512,512`) | routed expert columns per card, multiples of 64 summing to 2048, one value per card; by default the 640 goes to the card with the least free VRAM |
 | `GLM_PF_SLICE_MS` | `1000` | host slice of a prefill in ms (progress and cancel between slices); `0` = the whole prompt in one call |
 | `GLM_CONVS` | `8` | conversations served at once (time-sliced, exact); `1` = one at a time, the others wait in the queue |
 | `GLM_SLICE_MS` / `GLM_SLICE_X` | `2000` / `8` | a reply's turn while others wait: at least this many ms and this many times the measured switch cost (park + resume) |
