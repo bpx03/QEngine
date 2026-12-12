@@ -8,7 +8,7 @@
   <sub>Built and tested on one home machine. If QEngine helps you, a coffee keeps it going.</sub>
   <br><br>
   <sub><b>🏆 Hall of Fame</b>: thank you to everyone who supports QEngine<br>
-  Hazelhof, Predictor Andrzej (also known as Jensen Huang and Sam Altman), HenryK, paul, voidwalker, eddietheengineer, Jun, L2892, shaxs, florett</sub>
+  Hazelhof, bolhaskutya, Predictor Andrzej (also known as Jensen Huang and Sam Altman), HenryK, paul, voidwalker, eddietheengineer, Jun, L2892, shaxs, florett</sub>
 </p>
 
 QEngine is an open-source (MIT) inference engine for seven models on NVIDIA RTX 3000, 4000 and 5000 series cards, with
