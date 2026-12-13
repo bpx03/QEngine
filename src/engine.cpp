@@ -6173,11 +6173,35 @@ void Engine::dfl_init(const std::string& model_dir, int req_ctx) {
     int rings = std::max(1, env_int("QE_DF_RINGS", std::max(2, df_batch_ + 1)));
     size_t need = 0;
     dfl_st_.reset(new SafeTensors);
+    bool dfl_bf16 = false;
+    size_t dfl_tmp = 0;  // BF16 drafter: the extra peak while it is quantized (freed before the pool is planned)
     try {  // any checkpoint the loader does not expect: MTP, one line, never a stop (review M3)
+        // [dfl-cfg] the drafter's config.json next to its weights (issue #36): tap layers, MLP size, RoPE base, norm eps,
+        // mask token; none (the fetched W4A16 file): the 27B drafter's values; shapes our kernels do not take: refused
+        const size_t sl = file.find_last_of('/');
+        const std::string cdir = sl == std::string::npos ? "./" : file.substr(0, sl + 1);
+        bool cfg_used = false;
+        const std::string cwhy = Worker::dfl_config(cdir + "config.json", cfg_.layers, cfg_.hidden, cfg_.vocab, &dfl_cfg_, &cfg_used);
+        if (!cwhy.empty()) throw std::runtime_error("drafter config not supported (" + cwhy + ")");
+        // (review S2) the MLP split gives every card at least one 128-row group
+        if (workers_.size() > 1 && env_int("QE_DF_TP", 1) != 0 && dfl_cfg_.inter / 128 < (int)workers_.size())
+            throw std::runtime_error("intermediate_size " + std::to_string(dfl_cfg_.inter) + " is too small to split over " +
+                                     std::to_string(workers_.size()) + " cards (QE_DF_TP=0 keeps it whole)");
         dfl_st_->open(file);
-        const std::string why = Worker::dfl_schema(*dfl_st_, cfg_.vocab);
-        if (!why.empty()) throw std::runtime_error("not the W4A16 DFlash2 drafter of the 27B (" + why + ")");
-        need = Worker::dfl_weight_bytes(*dfl_st_, (int)workers_.size()) + rings * workers_[0]->dfl_ring_bytes();
+        const std::string why = Worker::dfl_schema(*dfl_st_, dfl_cfg_, cfg_.vocab);
+        if (!why.empty()) throw std::runtime_error("not a DFlash2 drafter of the 27B's shape (" + why + ")");
+        dfl_bf16 = !dfl_st_->has("fc.weight_packed");
+        for (int l = 0; l < kDflLayers && !dfl_bf16; l++)
+            for (const char* n : {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"})
+                dfl_bf16 |= !dfl_st_->has("layers." + std::to_string(l) + "." + n + ".weight_packed");
+        if (cfg_used || dfl_bf16) {
+            const auto& c = dfl_cfg_;
+            printf("DFlash2 drafter %s: %s, taps after layers %d %d %d %d %d, MLP %d, RoPE base %g, eps %g, mask token %d%s\n",
+                   file.c_str(), cfg_used ? "settings from its config.json" : "no config.json (27B drafter settings)", c.taps[0], c.taps[1],
+                   c.taps[2], c.taps[3], c.taps[4], c.inter, c.theta, c.eps, c.mask,
+                   dfl_bf16 ? ", BF16 projections quantized to INT4 at load (RTN, as the MTP head)" : "");
+        }
+        need = Worker::dfl_weight_bytes(*dfl_st_, dfl_cfg_, (int)workers_.size(), &dfl_tmp) + rings * workers_[0]->dfl_ring_bytes();
     } catch (const std::exception& e) {
         printf("DFlash2 drafter %s: %s: MTP drafts\n", file.c_str(), e.what());
         fflush(stdout);
@@ -6239,7 +6263,7 @@ void Engine::dfl_init(const std::string& model_dir, int req_ctx) {
         const size_t keep = base + (size_t)((dm == 1 ? dfloor : req + 1024) + slack) * per;
         const long long room = fr > need + base ? (long long)((fr - need - base) / per) - 1024 - (long long)slack : 0;
         fit_ctx = std::min(fit_ctx, room);
-        if (fr < need + keep && bad < 0) bad = (int)r, bad_fr = fr, bad_keep = keep;
+        if (fr < need + std::max(keep, dfl_tmp) && bad < 0) bad = (int)r, bad_fr = fr, bad_keep = keep;
     }
     if (attempt == 1 && bad < 0 && df_batch_ > 0) {
         printf("DFlash2 drafter: no room for %d context rings: 2 rings, batched steps draft with MTP (QE_DF_BATCH=0)\n", df_batch_ + 1);
@@ -6287,7 +6311,7 @@ void Engine::dfl_init(const std::string& model_dir, int req_ctx) {
     std::string head = env_str("QE_DF_HEAD") ? env_str("QE_DF_HEAD") : "";
     const bool full = head == "full";
     std::vector<char> ok(workers_.size(), 0);
-    pool_->run([&](int r) { ok[r] = workers_[r]->dfl_load(*dfl_st_, dfl_pred_, dfl_succ_, rings, full, dfl_cb_rows_); });
+    pool_->run([&](int r) { ok[r] = workers_[r]->dfl_load(*dfl_st_, dfl_cfg_, dfl_pred_, dfl_succ_, rings, full, dfl_cb_rows_); });
     dfl_st_.reset();  // weights uploaded, codebooks copied: the file mapping is not needed (review L4)
     if (std::count(ok.begin(), ok.end(), 1) != (long)ok.size()) {  // a card ran out of memory: every card drops it (review M4)
         pool_->run([&](int r) { workers_[r]->dfl_unload(); });

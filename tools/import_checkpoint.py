@@ -16,6 +16,9 @@ Rules:
   that the source left 16-bit is refused by name (no RTN);
 * a module the source quantized but the engine reads in 16 bits (lm_head, embeddings, MTP, vision, in_proj_a / b) is
   dequantized and rounded once to bf16, listed in OUT/qengine_import.json with the largest change;
+* a quantized MTP projection the engine also reads packed (4-bit symmetric group 128, the whole engine group: fc,
+  q / k / v, o, gate / up, down) is kept packed in model_mtp.safetensors (codes as stored, scales rounded to BF16), so
+  the engine does not round it a second time; other layouts are dequantized as above (--mtp-dequant: all of them);
 * FP8 KV scales: the source's, else copied from --kv-from (a 27B checkpoint: the K / V ranges do not depend on the
   weight format); without them the server runs a bf16 KV cache;
 * tokenizer files: the reference's (--kv-from, the files the server is tested with) when the source's tokenizer.json /
@@ -31,7 +34,7 @@ This command line is kept as it was; it runs the same code as `qengine_convert.p
 --mode exact` (qformats/convert.py import_exact_27b), which also writes qengine_convert.json.
 
 Output: OUT/model.safetensors (one file, the layout check_27b_format and the engine read), model_mtp.safetensors
-(BF16), config.json (quantization_config in compressed-tensors form), tokenizer files, the extras that fit,
+(BF16, plus the packed MTP projections), config.json (quantization_config in compressed-tensors form), tokenizer files, the extras that fit,
 qengine_import.json (source, format, revision, what was dequantized / converted, extras). numpy only; CPU; large
 tensors go through in row chunks (peak RAM a few GB). --verify N checks N sampled matrices (-1: all) source == intermediate == read-back while writing;
 --check re-reads an output directory against its source.
@@ -67,6 +70,8 @@ def main():
     ap.add_argument("--source-id", default="", help="source identity for qengine_import.json (default: the hf download "
                     "metadata, e.g. the revision)")
     ap.add_argument("--verify", type=int, default=8, help="matrices checked bit for bit while writing (-1: all)")
+    ap.add_argument("--mtp-dequant", action="store_true", help="write every quantized MTP projection as BF16 (the "
+                    "engine rounds it again at load) instead of keeping the compatible ones packed")
     ap.add_argument("--check", default="", help="verify an output dir against --src")
     ap.add_argument("--n", type=int, default=8, help="matrices sampled by --check (-1: all)")
     a = ap.parse_args()
@@ -81,7 +86,7 @@ def main():
             ap.error("--out or --check")
         import_exact_27b(a.src, a.out, kv_from=kv, extras_from=a.extras_from or kv, tokenizer_from=a.tokenizer_from,
                    verify=a.verify, source_id=a.source_id or None, dflash=a.dflash or None,
-                   copy_extras=not a.no_extras, force=a.force)
+                   copy_extras=not a.no_extras, force=a.force, mtp_packed=not a.mtp_dequant)
     except Refused as ex:
         print(f"refused: {ex}", file=sys.stderr)
         return 2

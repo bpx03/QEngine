@@ -8,6 +8,14 @@ Back to the [README](../README.md). What each model supports: [Feature matrix](.
 - **Anthropic**: `POST /v1/messages`, `POST /v1/messages/count_tokens`.
 - `GET /health`, `GET /props` (llama.cpp style), `GET /v1/steering`.
 
+With `--vision 1`, `/health` also reports the image encoder: `{"status": "ok", "vision": "ok"}`, or
+`{"status": "degraded", "vision": "broken", "error": ...}` (still HTTP 200, because text is still served) when the encoder
+failed on the GPU and did not recover. Image requests then get HTTP 503 (`server_error`) instead of 400. The live
+statistics (`/api/stats` on the metrics port) carry a `vision` block: encodes, CUDA errors, recoveries, refused image
+requests and the current state. With `--replicas N`, the router sends image requests only to replicas whose encoder works
+(when none does, it routes them as usual). Its `/health` then says `degraded` with `vision_down` (the replica numbers), and
+`/replicas` lists `vision_ok`.
+
 `/v1/models` and `/props` report what a client needs to size its requests: `max_model_len` (prompt + reply tokens of
 one conversation), `max_num_seqs` (conversations served at once), `max_prompt_tokens`, `max_output_tokens` (`null`:
 no cap beyond the context), `kv_pool_tokens` and `kv_cache` (`vram` / `ram`); `/v1/models` adds `input_modalities`,

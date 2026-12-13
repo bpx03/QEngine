@@ -1136,6 +1136,26 @@ W16 Worker::load_w16(const SafeTensors& st, const std::vector<RowSpec>& rows, in
 Lin Worker::load_lin(const SafeTensors& st, const std::vector<RowSpec>& rows, int pad_to,
                      bool as4, int c0, int c1) {
     Lin l;
+    // [dfl-cfg] an already-packed matrix (name.weight_packed + weight_scale, compressed-tensors 4-bit symmetric group 128,
+    // e.g. the MTP layer an AutoRound export quantized; issue #36): its codes and scales as they are (load_w4), not
+    // dequantized and rounded a second time; used whatever QE_MTP_W4 says (there is no bf16 copy to fall back to).
+    // (Also reached by the draft head's lm_head rows: a packed-only lm_head still stops at the verify head's BF16 read.)
+    {
+        const std::string& n0 = rows[0].name;
+        const std::string sfx = ".weight";
+        if (n0.size() > sfx.size() && n0.compare(n0.size() - sfx.size(), sfx.size(), sfx) == 0 && !st.has(n0)) {
+            std::vector<RowSpec> pr = rows;
+            for (auto& r : pr) {
+                r.name = r.name.substr(0, r.name.size() - sfx.size());
+                CHECK(st.has(r.name + ".weight_packed") && st.has(r.name + ".weight_scale") && !st.has(r.name + ".weight_zero_point") && !st.has(r.name + ".weight_g_idx"),
+                      "%s: neither bf16 nor a symmetric packed matrix (weight_packed + weight_scale)", r.name.c_str());
+            }
+            l.is4 = true;
+            l.q = load_w4(st, pr, c0, c1, false);
+            CHECK(l.q.bits == 4, "%s: a packed %d-bit matrix where a 4-bit or bf16 one is read", pr[0].name.c_str(), l.q.bits);
+            return l;
+        }
+    }
     l.is4 = as4;
     if (!as4) {
         l.f = load_w16(st, rows, pad_to, c0, c1);

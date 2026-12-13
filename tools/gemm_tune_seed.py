@@ -6,7 +6,8 @@
 OLD, NEW: tables in ~/.cache/qengine (gemm_tune-<model>-<hash>.txt). NEW must exist (the engine writes it after its
 first tuned key). NEW keeps its header (the current build's key); every choice of OLD is copied in, OLD wins on a key
 both hold; device sections are matched by their full line. The two headers must be equal on every line except the
-build-key lines (qengine-gemm-tune, built, build, gemm src, nvcc, archs): model, env, cands, cuda runtime / driver.
+build-key lines (qengine-gemm-tune, built, build, gemm src, nvcc, archs): model, env, cands, cuda driver. ([gemm-rt-key]
+version 2 tables carry "cuda runtime R driver D", version 3 "cuda driver D": compared as "cuda driver D".)
 --force seeds anyway (the differing lines are printed). NEW is written through a temporary file + rename (the
 engine's own way).
 
@@ -49,7 +50,15 @@ KEY_LINES = ("qengine-gemm-tune", "built ", "build ", "gemm src ", "nvcc ", "arc
 
 
 def setup_lines(hdr):
-    return [h for h in hdr if not h.startswith(KEY_LINES)]
+    out = []
+    for h in hdr:
+        if h.startswith(KEY_LINES):
+            continue
+        p = h.split()
+        if len(p) == 5 and p[:2] == ["cuda", "runtime"] and p[3] == "driver":  # (version 2: runtime not in the key since 3)
+            h = "cuda driver " + p[4]
+        out.append(h)
+    return out
 
 
 def main():

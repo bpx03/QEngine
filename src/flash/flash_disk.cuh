@@ -220,9 +220,10 @@ __global__ void __launch_bounds__(NE) k_dt_xplan(int C, const int* __restrict__ 
         *ncp = n - base;
         *tot = n;
         volatile unsigned long long* st = stat;
-        st[0] += (unsigned long long)(n - base);
-        st[1] += (unsigned long long)novr;
-        st[2] += first ? 1ull : 0ull;
+        // (explicit load + store: a compound assignment to a volatile is deprecated, same code)
+        st[0] = st[0] + (unsigned long long)(n - base);
+        st[1] = st[1] + (unsigned long long)novr;
+        st[2] = st[2] + (first ? 1ull : 0ull);
     }
 }
 // the copies of k_dt_xplan's list: one group per block at a time, 4 int4 loads in flight per thread (mapped host memory)
@@ -757,10 +758,10 @@ void Worker::dt_decide(long long ncold_groups, long long ncold_keys, const std::
     const double unit = (double)NGRP * GRP_BYTES;  // (one routed expert, all its groups: the host plan's unit)
     const double cold_b = (double)std::max(0LL, ncold_groups) * GRP_BYTES;
     double tier_b = c.plan_tier;
+#ifdef QE_Q35
     double share = 1;
     unsigned meet_gen = 0;
     bool no_cold = false;
-#ifdef QE_Q35
     if (tp) {
         // ([q4-two-small-r3fix] review L2: big cards in plain TP2 take this path on purpose: a short host degrades through the tier
         // instead of pinning every host-backed group; without a planned tier (everything fits) the ranks do not meet at all)
@@ -799,6 +800,7 @@ void Worker::dt_decide(long long ncold_groups, long long ncold_keys, const std::
     }
 #ifndef QE_Q35
     (void)wf;
+    (void)one, (void)tp;  // (used by the Qwen4 build only)
     return;
 #else
     if (!one && !tp) {

@@ -25,6 +25,10 @@ Implemented (this version):
            qfn:d2, qfn:int4     Qwen3.8-Flash-Next AutoRound exports (as tools/convert_flash_next.py with the target's
                                 recipe; qfn:d2 stores the GDN projections as INT8 with the engine's own kernel,
                                 build/qe_w8q, needs a GPU; Linux + torch)
+           qwen4:w4a16          Qwen4-35B-A3B AutoRound / GPTQ W4A16 exports, a quantized MTP layer included (the
+                                default for such a source; same backend, Linux + torch): experts and GDN keep the
+                                source grid, QSA q/k/v/o are dequantized to BF16, the shared expert is RTN INT4, PLE k/v
+                                stay BF16; an FP8 n-gram table goes through tools/convert_ngram_fp8.py first
   fast   BF16 fine-tunes of Qwen4-35B-A3B (qwen4:a-kf default, qwen4:a, qwen4:a-int6, qwen4:b) with delta reuse:
            --base = the official checkpoint of the target, with its release assets in BASE/qengine-assets/
            (qengine_manifest.json; or --manifest FILE);
@@ -75,7 +79,7 @@ def _opts(a):
     return {"source_id": a.source_id or None, "dense_gptq": a.dense_gptq or None, "qe_w8q": os.path.abspath(w8),
             "checkpoint_id": a.checkpoint_id or None, "workers": a.workers, "verify": a.verify,
             "kv_from": a.kv_from or None, "extras_from": a.extras_from or None, "tokenizer_from": a.tokenizer_from,
-            "no_extras": a.no_extras, "dflash": a.dflash or None, "force": a.force, "layers": a.layers or None,
+            "no_extras": a.no_extras, "mtp_dequant": a.mtp_dequant, "dflash": a.dflash or None, "force": a.force, "layers": a.layers or None,
             "base": a.base or None, "manifest": a.manifest or None, "no_delta": a.no_delta,
             "requant": [x.strip() for x in a.requant.split(",") if x.strip()] if a.requant else None,
             "rebuild": a.rebuild, "lora": a.lora or None, "lora_id": a.lora_id or None, "trust_base": a.trust_base,
@@ -121,6 +125,8 @@ def main(argv=None):
         p.add_argument("--extras-from", default="", help="(q27:*) directory with model_mtp_ft.safetensors / token_rank.bin")
         p.add_argument("--tokenizer-from", choices=["auto", "ref", "src"], default="auto")
         p.add_argument("--no-extras", action="store_true")
+        p.add_argument("--mtp-dequant", action="store_true", help="(q27:*) write every quantized MTP projection as BF16 "
+                       "instead of keeping the compatible ones packed")
         p.add_argument("--dflash", default="")
         p.add_argument("--workers", type=int, default=8, help="(qfn:*, fast) parallel workers")
         p.add_argument("--verify", type=int, default=None, help="matrices checked bit for bit while writing (exact)")

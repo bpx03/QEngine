@@ -621,10 +621,28 @@ __global__ void k_cb_fetch(const bf16* __restrict__ pred_cb, const bf16* __restr
     }
     dst[threadIdx.x] = src[threadIdx.x];  // 32 x 16 B = one row
 }
+// [q4-dfl-adapt] per-step draft length: the selector's own confidence in each draft (softmax of the 16 candidates'
+// scores: p of the one it took) -> acceptance estimate q = cal(p) (piecewise linear over CB bins), survival S_k = prod
+// q_1..q_k, expected tokens E_k = 1 + S_1 + .. + S_k; the step verifies the k maximizing E_k / cost[k] (cost[k]: the
+// measured step time with k + 1 verify rows; the picker compares it with the MTP step cost, so both in ms). k -> tokens[BLK] (rank 0's goes to every rank with the drafts).
+constexpr int CB = 10;
+struct Adapt {
+    float cost[BLK];      // step cost with k drafts verified, k = 0..ND
+    float cal[ND][CB + 1];  // acceptance estimate of draft j at p = i / CB (linear between)
+    int on;               // 0: fixed length (kmax)
+    int kmax;             // most drafts verified (FLASH_DFLASH_B - 1)
+    int kfix;             // test: always this many (-1: off)
+};
+__device__ __forceinline__ float ad_cal(const Adapt& a, int j, float p) {
+    const float x = fminf(fmaxf(p, 0.f), 1.f) * CB;
+    const int i = min((int)x, CB - 1);
+    return a.cal[j][i] + (a.cal[j][i + 1] - a.cal[j][i]) * (x - i);
+}
 // sequential selector: row j takes the candidate maximizing unary + sum_r P[pred][r] hp[j][r] S[c][r]; drafts -> tokens[1 + j]
 __global__ void __launch_bounds__(256) k_select(const float* __restrict__ unary, const int* __restrict__ cand,
                                                 const float* __restrict__ hp, const bf16* __restrict__ pc,
-                                                const bf16* __restrict__ sc, int m, int* __restrict__ tokens, int V) { QE_IDLE_PROBE_SITE;
+                                                const bf16* __restrict__ sc, int m, int* __restrict__ tokens, int V,
+                                                float* __restrict__ conf, const Adapt ad) { QE_IDLE_PROBE_SITE;
     __shared__ float part[8][DTOPK];
     __shared__ int best;
     const int r = threadIdx.x, lane = r & 31, wp = r >> 5;
@@ -644,24 +662,51 @@ __global__ void __launch_bounds__(256) k_select(const float* __restrict__ unary,
         __syncthreads();
         if (r == 0) {
             int bk = 0;
-            float bs = -INFINITY;
+            float bs = -INFINITY, xs[DTOPK];
             for (int k = 0; k < DTOPK; k++) {
                 float x = unary[j * DTOPK + k];
                 for (int w = 0; w < 8; w++) x += part[w][k];
+                xs[k] = x;
                 if (x > bs) bs = x, bk = k;
             }
             best = bk;
             const int c = cand[j * DTOPK + bk];
-            tokens[1 + j] = c >= 0 && c < V ? c : tokens[0];
+            const bool ok = c >= 0 && c < V;
+            tokens[1 + j] = ok ? c : tokens[0];
+            float se = 0.f;  // [q4-dfl-adapt] (the same scores: no effect on the drafts)
+            for (int k = 0; k < DTOPK; k++) se += xs[k] == -INFINITY ? 0.f : __expf(xs[k] - bs);
+            conf[j] = ok && se > 0.f && bs > -INFINITY ? 1.f / se : 0.f;  // (review N4: a replaced draft has no confidence)
         }
         __syncthreads();
         prow = 1 + j * DTOPK + best;
         __syncthreads();
     }
+    if (r == 0) {  // [q4-dfl-adapt] the step length
+        int kb = ad.kmax;
+        if (ad.kfix >= 0) kb = min(ad.kfix, ad.kmax);
+        else if (ad.on) {
+            float s = 1.f, e = 1.f, bv = 1.f / ad.cost[0];
+            kb = 0;
+            for (int j = 0; j < min(m, ad.kmax); j++) {
+                s *= ad_cal(ad, j, conf[j]);
+                e += s;
+                const float v = e / ad.cost[j + 1];
+                if (v > bv) bv = v, kb = j + 1;
+            }
+        }
+        tokens[BLK] = kb;
+    }
 }
-__global__ void k_take_row0(const float* __restrict__ g, int* __restrict__ tokens) { QE_IDLE_PROBE_SITE;
+__global__ void k_take_row0(const float* __restrict__ g, int n, int* __restrict__ tokens) { QE_IDLE_PROBE_SITE;
     const int i = threadIdx.x;
-    if (i >= 1 && i < BLK) tokens[i] = __float_as_int(g[i]);
+    if (i >= 1 && i < n) tokens[i] = __float_as_int(g[i]);  // (drafts 1..7 and [q4-dfl-adapt] the length, word BLK, when n = BLK + 1)
+}
+static_assert(BLK == 8 && EM_WORDS >= EM_DFLK + BLK, "em_ holds the length + 7 confidences; host code reads 7 of them (review N1)");
+// [q4-dfl-adapt] the step length -> em[EM_DFLK], this card's confidences -> em[EM_DFLK + 1 + j] (float bits, logging)
+__global__ void k_dfl_emit(const int* __restrict__ tokens, const float* __restrict__ conf, int* __restrict__ em) { QE_IDLE_PROBE_SITE;
+    const int i = threadIdx.x;
+    if (i == 0) em[EM_DFLK] = tokens[BLK];
+    else if (i <= ND) em[EM_DFLK + i] = __float_as_int(conf[i - 1]);
 }
 }  // namespace dfq
 
@@ -707,7 +752,8 @@ struct Worker::Dfl {
     // positions [tr_lo, tr_hi) (one unbroken run of its steps); other slots' catch-ups never read it
     int tr_slot = -1, tr_lo = 0, tr_hi = 0;
     int ctx_pos = 0;  // host: positions below it are in the ring (decode)
-    float *y, *kvp, *x, *dyn, *proj, *ov, *gu, *work, *logits, *tk, *pairs, *pairs_all, *unary, *hp, *tokg;
+    float *y, *kvp, *x, *dyn, *proj, *ov, *gu, *work, *logits, *tk, *pairs, *pairs_all, *unary, *hp, *tokg, *conf;
+    dfq::Adapt ad{};  // [q4-dfl-adapt] per-step length rule (fixed at load: the choice never depends on timing)
     bf16 *th, *h, *hc, *q, *kb, *vb, *att, *act, *hid, *pc, *sc;
     int *tok, *cand, *cpos, *bpos, *anch;
     size_t bytes = 0;
@@ -926,7 +972,8 @@ void Worker::dfl_load(const SafeTensors& st) {
         d->pairs_all = fb((size_t)p_.ngpu * ND * DTOPK * 2);
         d->unary = fb((size_t)ND * DTOPK);
         d->hp = fb((size_t)ND * RANK);
-        d->tokg = fb((size_t)p_.ngpu * BLK);
+        d->tokg = fb((size_t)p_.ngpu * (BLK + 1));
+        d->conf = fb(ND);
         d->h = bb((size_t)BLK * DH);
         d->hc = bb((size_t)BLK * DH);
         d->q = bb((size_t)BLK * DNQ * DHD);
@@ -937,7 +984,7 @@ void Worker::dfl_load(const SafeTensors& st) {
         d->hid = bb((size_t)BLK * DH);
         d->pc = bb((size_t)(1 + ND * DTOPK) * RANK);
         d->sc = bb((size_t)ND * DTOPK * RANK);
-        d->tok = (int*)dfl_alloc(BLK * 4);
+        d->tok = (int*)dfl_alloc((BLK + 1) * 4);  // (word BLK: [q4-dfl-adapt] the step length)
         d->cand = (int*)dfl_alloc(ND * DTOPK * 4);
         d->cpos = (int*)dfl_alloc(16);
         d->bpos = (int*)dfl_alloc(16);
@@ -971,14 +1018,60 @@ void Worker::dfl_load(const SafeTensors& st) {
     d->bytes = wbytes_ - w0;
     for (size_t i = a0; i < allocs_.size(); i++) d->mem.push_back(allocs_[i].first);
     dfl_ = d;
-    dfl_b_ = std::max(2, std::min(BLK, env_int("FLASH_DFLASH_B", 6)));
+    dfl_adapt_setup();
     // (no device lookup steps with the drafter: alloc_state sets lk_on_ from dfl_, review M1)
     if (p_.rank == 0)
         fprintf(stderr, "[flash] DFlash2 drafter: %.2f GB per card (%s weights, ring %d rows, %d prefill tap rows), codebooks %.2f GB "
-                "pinned host, block %d (%d drafts per step; FLASH_DFLASH_B), draft head %d rows\n", d->bytes / 1e9, w4 ? "INT4" : "INT8", RING, d->tapcap,
-                2.0 * VOCAB * RANK * 2 / 1e9, dfl_b_, dfl_b_ - 1, d->hreal);
+                "pinned host, block %d (%s%d drafts per step; FLASH_DFLASH_B%s), draft head %d rows\n", d->bytes / 1e9, w4 ? "INT4" : "INT8", RING, d->tapcap,
+                2.0 * VOCAB * RANK * 2 / 1e9, dfl_b_, d->ad.on ? "0.." : "", dfl_b_ - 1,
+                d->ad.on ? ", length per step from the drafter's confidence, FLASH_DFLASH_ADAPT=0: fixed" : "", d->hreal);
 #endif
 }
+
+#ifdef QE_Q35
+// [q4-dfl-adapt] FLASH_DFLASH_ADAPT (default 1): the block picks each step's draft count 0..FLASH_DFLASH_B - 1 (default
+// block 8); 0: every step verifies FLASH_DFLASH_B - 1 drafts (default block 6, the 2.2.0 behaviour). The cost table is
+// fixed per card count (measured step times by verified drafts; FLASH_DFLASH_COSTS=c0,..,c7 overrides), so greedy
+// output never depends on timing. Calibration: acceptance by confidence bin per draft position (measured, see
+//); FLASH_DFLASH_CAL=identity: q = p.
+void Worker::dfl_adapt_setup() {
+    using namespace dfq;
+    Adapt& a = dfl_->ad;
+    a.on = env_int("FLASH_DFLASH_ADAPT", 1) != 0;
+    dfl_b_ = std::max(2, std::min(BLK, env_int("FLASH_DFLASH_B", a.on ? BLK : 6)));
+    a.kmax = dfl_b_ - 1;
+    a.kfix = env_int("FLASH_DFLASH_KFIX", -1);  // test: every step verifies this many (cost table measurements)
+    // GPU step time (ms) by verified drafts 0..7, A-KF, short context, 2026-12-12 ( 'Cost table': 1 card
+    // mean of short code and narrative, TP2 short code); MTP k=2 steps 6.63 / 4.97 ms ([q4-dfl1c] MTP-only runs)
+    static const float c1[BLK] = {5.82f, 6.36f, 6.80f, 7.19f, 7.71f, 8.22f, 8.63f, 9.02f};
+    static const float c2[BLK] = {4.62f, 4.95f, 5.26f, 5.51f, 5.86f, 6.19f, 6.51f, 6.78f};
+    for (int k = 0; k < BLK; k++) a.cost[k] = (p_.ngpu > 1 ? c2 : c1)[k];
+    dfl_tm_ = env_double("FLASH_DFLASH_MTPCOST", p_.ngpu > 1 ? 4.97 : 6.63);
+    if (const char* s = env_str("FLASH_DFLASH_COSTS")) {
+        std::vector<float> v;
+        for (char* e = nullptr; *s; s = *e ? e + 1 : e) {
+            v.push_back(strtof(s, &e));
+            if (e == s || (*e && *e != ',') || !std::isfinite(v.back())) { v.clear(); break; }  // (review N2)
+        }
+        if (v.size() == (size_t)BLK && *std::min_element(v.begin(), v.end()) > 0) std::copy(v.begin(), v.end(), a.cost);
+        else if (p_.rank == 0) fprintf(stderr, "[flash] FLASH_DFLASH_COSTS: want %d comma-separated positive ms values, ignored\n", BLK);
+    }
+    // acceptance of draft j + 1 (drafts before it accepted) at confidence i / 10, measured with 7 drafts every step on
+    // the [q4-dfl1c] training prompts (code EN / PL, club code, math, 3 English prose, Polish prose, 27.7K agent;
+    // 2,601 steps; bins under 40 samples pooled over positions, made monotone): 'Calibration'
+    static const float cal[ND][CB + 1] = {
+        {0.050f, 0.062f, 0.098f, 0.188f, 0.290f, 0.353f, 0.445f, 0.535f, 0.625f, 0.804f, 0.919f},
+        {0.050f, 0.060f, 0.096f, 0.185f, 0.252f, 0.324f, 0.434f, 0.532f, 0.643f, 0.816f, 0.935f},
+        {0.050f, 0.060f, 0.069f, 0.075f, 0.202f, 0.367f, 0.440f, 0.497f, 0.641f, 0.853f, 0.950f},
+        {0.050f, 0.060f, 0.088f, 0.162f, 0.256f, 0.320f, 0.422f, 0.539f, 0.665f, 0.842f, 0.936f},
+        {0.050f, 0.060f, 0.088f, 0.166f, 0.260f, 0.339f, 0.441f, 0.539f, 0.641f, 0.827f, 0.953f},
+        {0.050f, 0.060f, 0.088f, 0.166f, 0.260f, 0.339f, 0.441f, 0.539f, 0.641f, 0.826f, 0.950f},
+        {0.050f, 0.060f, 0.088f, 0.166f, 0.260f, 0.339f, 0.441f, 0.539f, 0.641f, 0.828f, 0.954f}};
+    const bool ident = env_str("FLASH_DFLASH_CAL") && !strcmp(env_str("FLASH_DFLASH_CAL"), "identity");
+    for (int j = 0; j < ND; j++)
+        for (int i = 0; i <= CB; i++) a.cal[j][i] = ident ? (float)i / CB : cal[j][i];
+}
+#endif
 
 void Worker::dfl_tap(int li, int mc, int off, int n) {
     if ((!dfl_ && !cpt_cap_) || mc <= 0) return;
@@ -1023,7 +1116,7 @@ void Worker::dfl_ctx(int rows, const int* pos, int row0) {
     KCHK("dfl ctx");
 }
 
-void Worker::dfl_block(const int* anchor, const int* acc, const int* pos) {
+void Worker::dfl_block(const int* anchor, const int* acc, const int* pos, int* em) {
     using namespace dfq;
     auto dgemv = [](const Dfl::DW& w, const bf16* x, int ldx, float* y, int ldy, int m, cudaStream_t st) {
         if (w.i4) gemv_w4(w.w4, x, ldx, y, ldy, m, st);
@@ -1071,11 +1164,15 @@ void Worker::dfl_block(const int* anchor, const int* acc, const int* pos) {
     k_topk_merge<1><<<ND, 256, 0, st>>>(g, p_.ngpu, 1, ND, nullptr, d.unary, d.cand);
     gemv_w16(d.selh, d.hid, DH, d.hp, RANK, ND, st);
     k_cb_fetch<<<1 + 2 * ND * DTOPK, 32, 0, st>>>(d.pred_cb, d.succ_cb, d.tok, d.cand, ND * DTOPK, d.pc, d.sc, VOCAB);
-    k_select<<<1, 256, 0, st>>>(d.unary, d.cand, d.hp, d.pc, d.sc, ND, d.tok, VOCAB);
-    if (p_.ngpu > 1) {  // every card verifies rank 0's drafts
-        allgather_small(reinterpret_cast<const float*>(d.tok), BLK, d.tokg, comm_, p_.rank, ctr_, st);
-        k_take_row0<<<1, 32, 0, st>>>(d.tokg, d.tok);
+    k_select<<<1, 256, 0, st>>>(d.unary, d.cand, d.hp, d.pc, d.sc, ND, d.tok, VOCAB, d.conf, d.ad);
+    if (p_.ngpu > 1) {  // every card verifies rank 0's drafts ([q4-dfl-adapt] and takes its step length)
+        // ([q4-dfl-adapt] review L6: the length word only when it is used, so FLASH_DFLASH_ADAPT=0 runs the 2.2.0 kernels)
+        const int nw = d.ad.on || d.ad.kfix >= 0 ? BLK + 1 : BLK;
+        allgather_small(reinterpret_cast<const float*>(d.tok), nw, d.tokg, comm_, p_.rank, ctr_, st);
+        k_take_row0<<<1, 32, 0, st>>>(d.tokg, nw, d.tok);
     }
+    static const bool cdump = env_str("FLASH_DFLASH_CALDUMP") != nullptr;
+    if (em && (d.ad.on || d.ad.kfix >= 0 || cdump)) k_dfl_emit<<<1, 32, 0, st>>>(d.tok, d.conf, em);
     KCHK("dfl block");
 }
 
@@ -1113,8 +1210,8 @@ void Worker::dfl_first(int tok, int pos, int* drafts) {
     CUDA_CHECK(cudaMemcpyAsync(dfl_->bpos, &hv[1], 4, cudaMemcpyHostToDevice, st_));
     comm_begin_unit(ctr_, st_);
     dfl_block(dfl_->anch, nullptr, dfl_->bpos);
-    int t[dfq::BLK];
-    CUDA_CHECK(cudaMemcpyAsync(t, dfl_->tok, sizeof t, cudaMemcpyDeviceToHost, st_));
+    int t[dfq::BLK + 1];
+    CUDA_CHECK(cudaMemcpyAsync(t, dfl_->tok, dfq::BLK * 4, cudaMemcpyDeviceToHost, st_));
     CUDA_CHECK(cudaStreamSynchronize(st_));
     for (int i = 0; i < dfl_b_ - 1; i++) drafts[i] = t[1 + i];
     if (const char* fn = env_str("FLASH_DFLASH_DUMP"); fn && p_.rank == 0 && pos <= dfl_->tapcap) {
@@ -1181,7 +1278,7 @@ double Worker::dfl_bench(int iters, double* ctx_ms) {
 void Worker::dfl_next(int kv, int kd) {
     dfq::k_tap_gather<<<kv + 1, 256, 0, st_>>>(dfl_->tring, mposd_, dfl_->tap);
     dfl_ctx(kv + 1, mposd_, 0);
-    dfl_block(otok_, acc_, posd_);
+    dfl_block(otok_, acc_, posd_, em_);
     k_next<<<1, 32, 0, st_>>>(vtok_, otok_, acc_, dfl_->tok + 1, kd, em_);
     KCHK("dfl next");
 }
@@ -1216,8 +1313,62 @@ int Worker::dfl_pick() {
     static const int mode_env = env_int("FLASH_DFLASH_MODE", -1);  // test: 1 always DFlash2, 0 always MTP
     if (mode_env == 2) return dfl_steps_[0] + dfl_steps_[1] < 30 ? 1 : 0;  // test: 30 DFlash2 steps, then MTP
     if (mode_env >= 0) return mode_env;
-    const auto it = dfl_sel_.find(cur_slot_);  // (review L9: no entry made here; none: a conversation starts on MTP)
-    return it == dfl_sel_.end() ? 0 : it->second.mode;
+    // (review L9: no entry made here; none: a conversation starts on MTP, [q4-dfl-adapt] on DFlash2 with the adaptive length)
+    const auto it = dfl_sel_.find(cur_slot_);
+    return it == dfl_sel_.end() ? (dfl_->ad.on ? 1 : 0) : it->second.mode;
+}
+
+// [q4-dfl-adapt] the picker with the adaptive length: both modes judged in tokens per unit of step cost (DFlash2: the
+// cost table at the verified count, MTP: dfl_tm_), all from counts and fixed tables (every rank picks the same). DFlash2
+// leaves when its rate EMA < lo x the MTP rate (this conversation's MTP tokens per step once seen, else a prior of 2.0);
+// MTP goes back on a short try every nexp MTP steps (doubled after each failed try, up to kExploreMax), or at once when
+// the MTP rate rose 1.3x above the one it was left at.
+void Worker::dfl_account_rate(DflSel& s, int md, int n) {
+    static const double a = env_double("FLASH_DFLASH_EMA", 0.1), ad = env_double("FLASH_DFLASH_EMA_D", 0.04);
+    static const double lo = env_double("FLASH_DFLASH_RLO", 0.9), mprior = env_double("FLASH_DFLASH_MTP_PRIOR", 2.0);
+    // (review L2: own names; the old picker's FLASH_DFLASH_LO / _EXPLORE / _EXPLORE_MAX keep their meaning with ADAPT=0)
+    static const int kDwell = env_int("FLASH_DFLASH_DWELL", 12), kShort = env_int("FLASH_DFLASH_DWELL0", 6),
+                     kDwellM = env_int("FLASH_DFLASH_DWELLM", 8), kExplore = env_int("FLASH_DFLASH_REXPLORE", 48),
+                     kExploreMax = env_int("FLASH_DFLASH_REXPLORE_MAX", 384);
+    const double ae = std::max(md == 1 ? ad : a, 1.0 / (s.have[md] + 1));
+    // MTP step cost at the session's chain length (review L3): the measured k=2 step, plus the verify rows' difference
+    // from the cost table and ~0.32 ms per extra chain pass ([q35-dflash] MTP chain cost, 1 card)
+    const int mk = std::min(7, std::max(1, dfl_mtpk_));
+    const double tm = std::max(1.0, dfl_tm_ + (dfl_->ad.cost[mk] - dfl_->ad.cost[2]) + 0.32 * (mk - 2));
+    const double cst = md == 1 ? dfl_->ad.cost[std::min(7, std::max(0, dfl_lkv_))] : tm;
+    s.tok[md] = (1 - ae) * s.tok[md] + ae * n;
+    s.cst[md] = (1 - ae) * s.cst[md] + ae * cst;
+    s.have[md]++;
+    s.run++;
+    const int dwell = s.mode == 1 ? (s.tryx ? kShort : kDwell) : kDwellM;
+    if (md != s.mode || s.run < dwell) return;
+    const double mt = s.mq > 0 ? s.mq : mprior;  // MTP tokens per step of this conversation (last MTP period) or the prior
+    bool sw;
+    if (s.mode == 1) {
+        const double rd = s.tok[1] / s.cst[1], rm = mt / tm;
+        sw = rd < lo * rm;
+        if (s.tryx) {
+            s.nexp = sw ? std::min(2 * (s.nexp > 0 ? s.nexp : kExplore), kExploreMax) : 0;
+            if (!sw) s.tryx = false;
+        }
+    } else {
+        s.mq = s.tok[0];
+        const int ex = s.nexp > 0 ? s.nexp : kExplore;
+        s.tryx = s.run >= ex || (s.mq0 > 0 && s.tok[0] > 1.3 * s.mq0);
+        sw = s.tryx;
+    }
+    static const bool lg = env_int("FLASH_DFLASH_LOG", 0) != 0;
+    if (sw) {
+        if (lg && p_.rank == 0)
+            fprintf(stderr, "[dflash] slot %d pos %d: %s -> %s%s (rate DFlash2 %.3f MTP %.3f tok/ms, tok/step %.2f / %.2f)\n", cur_slot_, spos_,
+                    s.mode ? "DFlash2" : "MTP", s.mode ? "MTP" : "DFlash2", s.tryx ? " (try)" : "",
+                    s.have[1] ? s.tok[1] / s.cst[1] : 0.0, mt / tm, s.tok[1], mt);
+        if (s.mode == 1) s.tryx = false;
+        else s.mq0 = s.tok[0];
+        s.mode ^= 1;
+        s.run = 0;
+        s.have[s.mode] = 0;
+    }
 }
 
 // MTP k=2 tokens per step on the same text as a function of DFlash2 b6 tokens per step (fixed-text runs, 1 card,
@@ -1248,7 +1399,9 @@ static double dfl_breakeven(double c) {
 void Worker::dfl_account(int n) {
     const auto lm = dfl_launch_.front();
     dfl_launch_.pop_front();
-    DflSel& s = dfl_sel_[cur_slot_];
+    const auto ins = dfl_sel_.try_emplace(cur_slot_);
+    DflSel& s = ins.first->second;
+    if (ins.second && dfl_->ad.on) s.mode = 1;  // [q4-dfl-adapt] (as dfl_pick: a conversation starts on DFlash2)
     static const int kDwell = env_int("FLASH_DFLASH_DWELL", 12);
     // [q35-dfl-samp] DFlash2's tokens per step: a slower EMA (a 10-step EMA dips below break-even in one comment section
     // of a code reply); both EMAs start as running means (weight max(a, 1 / samples))
@@ -1257,10 +1410,26 @@ void Worker::dfl_account(int n) {
     static const double lo = env_double("FLASH_DFLASH_LO", 0.97), hi = env_double("FLASH_DFLASH_HI", 1.03);
     dfl_steps_[lm.first]++;
     dfl_toks_[lm.first] += n;
+    if (lm.first == 1) {  // [q4-dfl-adapt] the next step verifies the count the block picked (rank 0's on every rank)
+        dfl_kvh_[std::min(7, std::max(0, dfl_lkv_))]++;
+        static const char* cdf = env_str("FLASH_DFLASH_CALDUMP");  // per DFlash2 step verifying DFlash2 drafts: kv a p1..p7
+        if (cdf && p_.rank == 0 && lm.second == 1) {
+            static FILE* cf = fopen(cdf, "a");
+            if (cf) {
+                fprintf(cf, "%d %d", dfl_lkv_, n - 1);
+                for (int j = 0; j < 7; j++) fprintf(cf, " %.4f", dfl_pc_[j]);
+                fprintf(cf, "\n");
+                fflush(cf);  // (review N3: debug file, written per step, never closed)
+            }
+        }
+        for (int j = 0; j < 7; j++) memcpy(&dfl_pc_[j], &em_h_[EM_DFLK + 1 + j], 4);
+        if (dfl_->ad.on || dfl_->ad.kfix >= 0) dfl_kv_ = std::min(dfl_b_ - 1, std::max(0, em_h_[EM_DFLK]));
+    }
     // (its ring pass covered the accepted rows; review L9: the live ring is this slot's, spec_launch bound it)
     if (lm.first == 1 && dfl_slot_ == cur_slot_) dfl_->ctx_pos = spos_;
     if (lm.first != lm.second) return;
     const int md = lm.first;
+    if (dfl_->ad.on) { dfl_account_rate(s, md, n); return; }
     // (no GPU-time EMA: per-rank times made TP ranks pick different drafters, 48dad985e; f1_f8_review N4 removed the
     // EMA that stayed behind unread)
     const double ae = std::max(md == 1 ? ad : a, 1.0 / (s.have[md] + 1));

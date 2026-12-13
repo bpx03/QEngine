@@ -11,6 +11,8 @@ import io
 import json
 import math
 import os
+import time
+import traceback
 import urllib.request
 
 import numpy as np
@@ -24,7 +26,26 @@ from qe_env import env_int, env_str
 IMG_TOKEN = 1 << 30  # engine: ids >= this are image rows (kImgToken)
 
 
+class VisionUnavailable(RuntimeError):
+    """[i127-vision-oom] the encoder failed on the device (a CUDA error, e.g. out of memory next to a full expert cache) and
+    did not recover: a server-side failure (the server answers HTTP 503), not a bad input."""
+
+
+def cuda_failure(ex):
+    """[i127-vision-oom] an exception of the encoder's device work (CUDA error, out of memory, cuBLAS), not of the input"""
+    if isinstance(ex, torch.cuda.OutOfMemoryError) or isinstance(ex, getattr(torch, "AcceleratorError", ())):
+        return True
+    m = str(ex)
+    return isinstance(ex, RuntimeError) and ("CUDA" in m or "CUBLAS" in m or "cuDNN" in m)
+
+
 class VisionEncoder:
+    # [i127-vision-oom] (class defaults: also for encoders built without __init__, the CPU tests)
+    ondemand = False
+    reclaim = None  # callable(bytes): the server's VRAM lending hook, used to recover from a device failure (both modes)
+    broken_at = None  # time of the last failed recovery: the encoder is unavailable until a retry succeeds
+    retry_s = 60.0  # QE_VISION_RETRY_S: a broken encoder is tried again at most this often (a request or the /health probe)
+
     def __init__(self, model_dir, device="cuda:0", max_pixels=4 * 1024 * 1024, res32=None):
         cfg = json.load(open(os.path.join(model_dir, "config.json")))
         v = cfg["vision_config"]
@@ -81,6 +102,7 @@ class VisionEncoder:
         # VRAM lending); a text-only request never touches the encoder.
         self.ondemand = self.stream and bool(env_int("QE_VISION_ONDEMAND", int(self.q35)))
         self.reserve = None  # callable(bytes): the server's VRAM lending hook (ondemand)
+        self.retry_s = float(env_int("QE_VISION_RETRY_S", 60))
         self.hw = None
         ip = os.path.join(model_dir, "model.safetensors.index.json")
         if os.path.exists(ip):
@@ -133,7 +155,9 @@ class VisionEncoder:
     def need_bytes(self, n):
         """device bytes an encode of n patches takes (ondemand): the small weights + two block buffers + the peak of the
         activations (measured; a margin on top)"""
-        wb = sum(t.numel() for t in self.whost.values()) * 2 + 2 * sum(t.numel() for t in self.hw[0].values()) * 2
+        wb = 0
+        if self.ondemand:  # (resident: the weights are on the device already)
+            wb = sum(t.numel() for t in self.whost.values()) * 2 + 2 * sum(t.numel() for t in self.hw[0].values()) * 2
         return int(wb + n * self.act_bytes_per_patch + (128 << 20))
 
     # activations: measured peaks (fp16, fp32 residual, Qwen4 tower) 292 / 371 / 512 MiB at 3.9K / 7.8K / 15.6K patches =
@@ -299,6 +323,117 @@ class VisionEncoder:
             self.cache[dg] = self.cache.pop(dg)  # LRU order
             return (dg,) + hit
         patches, grid = self.preprocess(Image.open(io.BytesIO(data)))
+        e = self.encode_safe(patches, grid)
+        self.cache[dg] = (e, grid)
+        self.cache_bytes += e.numel() * 2
+        while self.cache_bytes > self.cache_limit and len(self.cache) > 1:
+            old = next(iter(self.cache))
+            self.cache_bytes -= self.cache.pop(old)[0].numel() * 2
+        return dg, e, grid
+
+    # ------------------------------------------------------------------ device failures ([i127-vision-oom])
+    def _health(self):
+        h = self.__dict__.get("health")
+        if h is None:
+            h = self.__dict__["health"] = {"encodes": 0, "cuda_errors": 0, "recovered": 0, "unavailable": 0,
+                                           "broken": False, "broken_since": None, "last_error": None}
+        return h
+
+    def retry_due(self):
+        return self.broken_at is not None and time.time() - self.broken_at >= self.retry_s
+
+    def encode_safe(self, patches, grid):
+        """encode (embeddings on the CPU) with recovery from a device failure: a CUDA error / OOM in the encoder (seen when
+        the expert cache had filled the card, issue #127) frees the encoder's device memory, has the engine lend room
+        (reclaim) and retries once. If that fails too, the encoder is marked broken (log line, /health, /api/stats) and
+        image requests get VisionUnavailable (HTTP 503) at once until a retry, at most every retry_s, succeeds."""
+        h = self._health()
+        if self.broken_at is not None and not self.retry_due():
+            h["unavailable"] += 1
+            raise VisionUnavailable(self.broken_msg())
+        first = None
+        if self.broken_at is None:
+            try:
+                e = self._encode_dev(patches, grid)
+                h["encodes"] += 1
+                return e
+            except Exception as ex:
+                if not cuda_failure(ex):
+                    raise
+                first = ex
+                h["cuda_errors"] += 1
+                h["last_error"] = str(ex).splitlines()[0][:300]
+                print(f"vision: encoder CUDA error ({h['last_error']}); freeing its device memory, lending "
+                      f"{self.need_bytes(patches.shape[0]) / 2**20:.0f} MiB from the engine and retrying\n"
+                      + "".join(traceback.format_exception(ex, limit=-4)).rstrip(), flush=True)
+        self._release()
+        try:
+            if self.reclaim is not None:
+                with self.gate():  # (the engine's lending runs under its driver gate)
+                    self.reclaim(self.need_bytes(patches.shape[0]))
+            e = self._encode_dev(patches, grid)
+        except Exception as ex:
+            if not cuda_failure(ex):
+                raise
+            self._release()
+            was = self.broken_at is not None
+            self.broken_at = time.time()
+            h["broken"] = True
+            h["broken_since"] = h["broken_since"] or self.broken_at
+            h["cuda_errors"] += 1
+            h["unavailable"] += 1
+            h["last_error"] = str(ex).splitlines()[0][:300]
+            if not was:  # (one line when it breaks; the failed retries only count)
+                print(f"vision: the encoder is UNAVAILABLE ({h['last_error']}): image requests answer 503 (text is not "
+                      f"affected); retried at most every {self.retry_s:.0f} s; /health shows vision: broken\n"
+                      + "".join(traceback.format_exception(ex, limit=-4)).rstrip(), flush=True)
+            raise VisionUnavailable(self.broken_msg()) from ex
+        if self.broken_at is not None:
+            print(f"vision: encoder recovered after {time.time() - h['broken_since']:.0f} s unavailable", flush=True)
+        elif first is not None:
+            print("vision: encoder recovered on the retry", flush=True)
+        self.broken_at = None
+        h["broken"], h["broken_since"] = False, None
+        h["recovered"] += 1
+        h["encodes"] += 1
+        return e
+
+    def broken_msg(self):
+        h = self._health()
+        return (f"the vision encoder is unavailable on this server after a device error ({h['last_error']}); "
+                f"retried at most every {self.retry_s:.0f} s")
+
+    def _release(self):
+        """after a device failure: the encoder's device memory of the failed encode back (on demand: all of it, as
+        _dev_free; resident: torch keeps its pool, the lending makes the room). The encoder's own streams only, never a
+        device-wide sync (the engine's collectives may spin on this card), inside the gate as _dev_free"""
+        with self.gate():
+            for f in (lambda: torch.cuda.current_stream(self.dev).synchronize(),
+                      lambda: self.copy_stream.synchronize() if getattr(self, "copy_stream", None) is not None else None):
+                try:
+                    f()
+                except Exception:
+                    pass
+            if self.ondemand and getattr(self, "whost", None) is not None:
+                self.w, self.wbuf, self.wfree = self.whost, None, [None, None]
+                self.pe_w = self.w["patch_embed.proj.weight"].reshape(self.dim, -1)
+                try:
+                    torch._C._cuda_clearCublasWorkspaces()
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+
+    def selftest(self):
+        """/health's probe of a broken encoder (replicas: the router sends it no images while broken): one small encode,
+        not cached. True when the encoder works again."""
+        try:
+            self.encode_safe(*self.preprocess(Image.new("RGB", (64, 64), (127, 0, 0))))
+            return True
+        except VisionUnavailable:
+            return False
+
+    def _encode_dev(self, patches, grid):
+        """the encode of one image (fp16 with the bf16 re-encode on a non-finite output): embeddings on the CPU"""
         with self.gate():  # (the launches only: the kernels then run next to the engine's steps)
             e = self.encode(patches, grid)
             # (the finiteness check's kernels launch inside the gate too, review q27_perf L4; read after it, no sync here)
@@ -334,13 +469,7 @@ class VisionEncoder:
                 if hw0:
                     self.wbuf = wb0
                 self.pe_w = w0["patch_embed.proj.weight"].reshape(self.dim, -1)
-        e = e.cpu()
-        self.cache[dg] = (e, grid)
-        self.cache_bytes += e.numel() * 2
-        while self.cache_bytes > self.cache_limit and len(self.cache) > 1:
-            old = next(iter(self.cache))
-            self.cache_bytes -= self.cache.pop(old)[0].numel() * 2
-        return dg, e, grid
+        return e.cpu()
 
     # ------------------------------------------------------------------ prompt assembly
     def expand(self, ids, images):

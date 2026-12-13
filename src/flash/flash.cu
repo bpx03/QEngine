@@ -8,6 +8,7 @@
 #include "flash.h"
 #include "pp_plan.h"
 #include "../slot_policy.h"
+#include "../lk_budget.h"
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cerrno>
@@ -2586,8 +2587,10 @@ bool kv_ram_mode() {
     if (env_set("FLASH_KV_STREAM")) return env_int("FLASH_KV_STREAM", kKvRamDefault) != 0;
     return kKvRamDefault;
 }
-// FLASH_KV_BITS=4: the 4-bit K / V cache ([qfn-kv4-real], opt-in; 8 or unset: FP8). Only the default attention kernels
-// read it (k_qsa_attn_tc2 dense prefill, k_qsa_dec decode / verify / prefill rows, k_qsa_pfsel): an environment that
+// FLASH_KV_BITS=4: the 4-bit K / V cache ([qfn-kv4-real], opt-in; 8 or unset: FP8; Qwen4 too, [q4-kv4]). Only the default
+// attention kernels read it (k_qsa_attn_tc2 dense prefill, k_qsa_dec decode / verify / prefill rows, k_qsa_pfsel; the
+// Qwen4-only prefill-row kernels k_qsa_rowt / k_qsa_rowp are FP8-only, so Qwen4 prefill rows take k_qsa_dec: 110K prompt
+// 11.2 vs 11.5 s with FP8): an environment that
 // picks another kernel keeps the FP8 cache, with a log line (never a start refusal). Resolved once per process, before
 // any plan sizes the pool (qe_create / flash_run main call it first).
 bool kv4_mode() {
@@ -2617,8 +2620,8 @@ bool kv4_mode() {
     return on;
 }
 // size of the RAM pool, all conversations together: FLASH_KV_RAM_TOKENS (10000000, 10M, 1.5M, 500k; default
-// kKvRamDefaultTokens). Host RAM per token: 13 KV layers x 1,040 B (fp8 K / V + scales) = 13,520 B for the whole
-// machine (2 or 3 cards alike: each card holds its share of the positions), ~74K tokens per GB.
+// kKvRamDefaultTokens). Host RAM per token: KV_LAYERS x 1,040 B (fp8 K / V + scales; 4-bit 576 B): Flash-Next 13 layers =
+// 13,520 B, Qwen4 11 = 11,440 B for the whole machine (2 or 3 cards alike: each card holds its share of the positions).
 constexpr long long kKvRamDefaultTokens = 1000000;
 static long long g_kv_ram_plan = -1;
 void set_kv_ram_plan(long long tokens) { g_kv_ram_plan = tokens; }
@@ -3614,9 +3617,9 @@ void Worker::alloc_state() {
     acc_ = (int*)dalloc(4);
     dr_ = (int*)dalloc(MAXM * 4);
     hist2_ = (int*)dalloc(8);
-    CUDA_CHECK(cudaHostAlloc((void**)&em_h_, (MAXM + 2 + 32) * 4, cudaHostAllocMapped | cudaHostAllocPortable));
-    memset(em_h_, 0, (MAXM + 2 + 32) * 4);
-    lk_avail_ = env_int("FLASH_LOOKUP", 1) && !g_lookup_off.load();  // device lookup drafts (0: off)
+    CUDA_CHECK(cudaHostAlloc((void**)&em_h_, EM_WORDS * 4, cudaHostAllocMapped | cudaHostAllocPortable));
+    memset(em_h_, 0, EM_WORDS * 4);
+    lk_avail_ = env_int("FLASH_LOOKUP", 1) && !g_lookup_off.load() && !p_.pp();  // device lookup drafts (0: off)
     lk_on_ = lk_avail_ && !dfl_;  // [q35-dfl-rev M1] the DFlash2 drafter: no lookup steps (its buffers stay for an MTP fallback)
     // [qfn-mtp-conf] defaults from the c=1 server-path sweep (wide 30-prompt set and an agent / code-edit set, graphs
     // warm): kmin 3 / tau 0.60 / kmax 5 wide 351.8 -> 368.6 tok/s, agent 478.3 -> 485.4; kmax 6-7 lose on the agent
@@ -3717,7 +3720,7 @@ void Worker::alloc_state() {
 #endif
     lk_lmax_ = env_set("FLASH_LK_LMAX") ? std::min(MAXP - 1, env_int("FLASH_LK_LMAX", 16)) : 16;
     lk_llo_ = std::min(lk_llo_, lk_lmax_);
-    if (lk_avail_) {
+    if (lk_avail_ || (p_.pp() && env_int("FLASH_CORPUS", 0) > 0)) {
         hd_ = (int*)dalloc((size_t)(max_ctx_ + 64) * 4);
         hn_d_ = (int*)dalloc(4);
         lkbest_ = (unsigned long long*)dalloc(8);
@@ -3739,10 +3742,20 @@ void Worker::alloc_state() {
         if (ccap_ > 0) {
             cd_ = (int*)dalloc((size_t)(ccap_ + 64) * 4);
             CUDA_CHECK(cudaMemset(cd_, 0xff, (size_t)(ccap_ + 64) * 4));  // -1: separator / empty
-            cn_d_ = (int*)dalloc(4);
-            CUDA_CHECK(cudaMemset(cn_d_, 0, 4));
+            cn_d_ = (int*)dalloc(8);
+            CUDA_CHECK(cudaMemset(cn_d_, 0, 8));
+            corpus_scan_ = env_int("FLASH_CORPUS_SCAN", 1 << 21);
+            fprintf(stderr, "[flash] lookup corpus: %d tokens (%.1f MB VRAM), accumulates the finished replies%s\n",
+                    ccap_, (double)(ccap_ + 64) * 4 / 1048576.0,
+                    lk_avail_ || !p_.pp() ? ""
+                    : env_int("FLASH_PP_LOOKUP", 0) ? " (pp stages: read by the batched lookup drafts, FLASH_PP_LOOKUP=1)"
+                                                    : " (pp stages: lookup drafts off, FLASH_PP_LOOKUP=1 turns them on)");
             lkbestc_ = (unsigned long long*)dalloc(8);
             CUDA_CHECK(cudaMemset(lkbestc_, 0, 8));
+            lkc_ = (unsigned long long*)dalloc((size_t)MAXM * 8);
+            CUDA_CHECK(cudaMemset(lkc_, 0, (size_t)MAXM * 8));
+            blkccnt_ = (unsigned long long*)dalloc(8);
+            CUDA_CHECK(cudaMemset(blkccnt_, 0, 8));
         }
     }
     CUDA_CHECK(cudaHostGetDevicePointer((void**)&em_, em_h_, 0));
@@ -5143,7 +5156,7 @@ void Worker::pfs_log() {
         if (c.size() == kvbc_last_.size())
             for (size_t k = 0; k < c.size(); k += 2) { ld += c[k] - kvbc_last_[k]; fl += c[k + 1] - kvbc_last_[k + 1]; }
         fprintf(stderr, "[pfpass] GPU%d KV block cache: %u blocks loaded from host (%.1f MB), %u claims failed\n", dev_, ld,
-                ld * (double)IDX_R * kv_ram_tok_bytes() / 13.0 / 1e6, fl);
+                ld * (double)IDX_R * kv_ram_tok_bytes() / KV_LAYERS / 1e6, fl);
     }
     if (lg && ec_n_ && ec_touch_h_) {
         const bool staged = pfs_cp_bytes_ || pfs_cp_skip_;
@@ -8802,7 +8815,7 @@ static std::weak_ptr<NgRows> g_ngrows;
 
 bool Worker::start_ngram_stage(const HostTables* ht, bool soft) {
     CUDA_CHECK(cudaSetDevice(dev_));
-    CHECK(!ht->ngram8.empty(), "FLASH_NGRAM_PIN=0 needs the INT8 n-gram table");
+    CHECK(!ht->ngram8.empty(), "FLASH_NGRAM_PIN=0 needs a quantized n-gram table (int8, q6, q5, q4g32)");
     if (ngp_.flags) return true;  // (already staged)
     const size_t rows = (size_t)MAXM * PLE_HEADS;
     long long* req = nullptr;
@@ -8866,7 +8879,7 @@ bool Worker::start_ngram_stage(const HostTables* ht, bool soft) {
         if (fd >= 0 && fstat(fd, &fs_) == 0) {  // ([disk-tier-r45fix] review M3: the file's size bounds every page read)
             const size_t cb = (size_t)std::max(0, env_int("FLASH_NGRAM_ROWCACHE_MB", 512)) << 20;
             // (review L3: the reader owns both descriptors from here on)
-            rr = std::make_shared<qe_ngram::RowReader>(fd, fdb, ht->ngram8_path, ht->ngram8_off, (long long)NGRAM_ROWS, NGRAM_Q8_ROW, cb,
+            rr = std::make_shared<qe_ngram::RowReader>(fd, fdb, ht->ngram8_path, ht->ngram8_off, (long long)NGRAM_ROWS, ht->ngrb, cb,
                                                         std::clamp(env_int("FLASH_NGRAM_READ_THREADS", 16), 1, 64), (int)rows,
                                                         (uint64_t)fs_.st_size);
             if (!rr->ok()) rr.reset();
@@ -8932,8 +8945,8 @@ bool Worker::start_ngram_stage(const HostTables* ht, bool soft) {
             } else
             for (int i = 0; i < n; i++) {
                 const long long r = ((volatile long long*)req)[i];
-                memcpy(stage + (size_t)i * NGRAM_Q8_ROW, ht->ngram8[r / NGRAM_ROWS] + (size_t)(r % NGRAM_ROWS) * NGRAM_Q8_ROW,
-                       NGRAM_Q8_ROW);
+                memcpy(stage + (size_t)i * ht->ngrb, ht->ngram8[r / NGRAM_ROWS] + (size_t)(r % NGRAM_ROWS) * ht->ngrb,
+                       ht->ngrb);  // (slots of the table's row bytes, as the row reader writes them)
             }
             __sync_synchronize();
             *(volatile unsigned*)&flags[1] = s2;
@@ -12356,7 +12369,7 @@ void Worker::set_rope_chunk(int s, int i0, int m, const int* r3) {
 }
 
 void Worker::set_history(const int* ids, int n, int kfull) {
-    CHECK(!p_.pp(), "flash: pipeline stages (FLASH_PAR=pp / pp_prefill) do not support %s yet", "device lookup drafts (FLASH_LOOKUP)");
+    if (p_.pp()) return;
     CUDA_CHECK(cudaSetDevice(dev_));
     if (!lk_on_) return;
     CHECK(lk_kfull_ < 0 || lk_kfull_ == kfull, "flash lookup: MTP k changed (%d -> %d)", lk_kfull_, kfull);
@@ -12419,19 +12432,20 @@ void Worker::corpus_add(const int* ids, int n) {
     if (!cd_ || n <= 0) return;
     CUDA_CHECK(cudaSetDevice(dev_));
     if (n > ccap_ - 1) ids += n - (ccap_ - 1), n = ccap_ - 1;
-    if (cpos_ + n + 1 > ccap_) cpos_ = 0;
+    lkb::Ring rg{ccap_, cpos_, cfill_, cwrapped_};
+    const int wpos = rg.begin(n);
     // on the work stream (decode hang seen in testing): a plain cudaMemcpy ran unordered with a step graph in flight (the
     // lookahead keeps one queued), which reads the corpus in k_lk_scan_c; the ranks saw the answer at different moments
     // and took different branches of the device-side lookup conditional. Pageable sources: the async copy returns once
     // they are staged; the step after it sees the corpus on every rank.
     std::vector<int> v(ids, ids + n);
     v.push_back(-1);
-    CUDA_CHECK(cudaMemcpyAsync(cd_ + cpos_, v.data(), v.size() * 4, cudaMemcpyHostToDevice, st_));
-    cpos_ += n + 1;
-    cfill_ = std::max(cfill_, cpos_);
-    const int fill = cfill_;
-    CUDA_CHECK(cudaMemcpyAsync(cn_d_, &fill, 4, cudaMemcpyHostToDevice, st_));
-    CUDA_CHECK(cudaStreamSynchronize(st_));  // (the size word's host source is a local)
+    CUDA_CHECK(cudaMemcpyAsync(cd_ + wpos, v.data(), v.size() * 4, cudaMemcpyHostToDevice, st_));
+    rg.end(n);
+    cpos_ = rg.pos, cfill_ = rg.fill, cwrapped_ = rg.wrapped;
+    const int cw[2] = {rg.head(), rg.size_word()};
+    CUDA_CHECK(cudaMemcpyAsync(cn_d_, cw, 8, cudaMemcpyHostToDevice, st_));
+    CUDA_CHECK(cudaStreamSynchronize(st_));  // (the size words' host source is a local)
 }
 
 void Worker::spec_init(int last_tok, const int* drafts, int k, int pos, int commit, int h1, int h0) {
@@ -12531,7 +12545,8 @@ void Worker::spec_launch(int k, bool lookup) {
         dfl_mode_ = -1;
         dfl_launch_.push_back({mode, dfl_prev_mode_});
         dfl_prev_mode_ = mode;
-        dfl_kv_ = kd;
+        dfl_lkv_ = kv;
+        dfl_kv_ = kd;  // ([q4-dfl-adapt] a DFlash2 step: the block's pick replaces it at the finish, dfl_account)
         return;
     }
     tp_stamp();  // [q4cp-smres] (review M2: graph or eager)

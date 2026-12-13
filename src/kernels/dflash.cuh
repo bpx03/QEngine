@@ -14,6 +14,17 @@ constexpr int kDflRing = kDflWin + 64;               // context ring rows (> win
 constexpr int kDflSplits = 32;                       // context splits of the drafter attention
 constexpr int kDflMask = 248070;
 
+// [dfl-cfg] the settings a drafter declares in its config.json (issue #36): the defaults are the 27B drafter's (used
+// when the checkpoint has no config.json); the shapes the kernels are built for (hidden, heads, layers, block, window,
+// conv, selector) are checked against the config, never taken from it
+struct DflCfg {
+    int taps[kDflTaps] = {5, 19, 33, 47, 61};  // target layers whose residual output the drafter reads
+    int inter = 17408;                         // MLP rows
+    float eps = 1e-6f;                         // rms_norm_eps
+    double theta = 1e7;                        // rope_theta
+    int mask = kDflMask;                       // mask_token_id
+};
+
 // one context ring (per sequence slot that runs block steps): K / V of every drafter layer for position p at row
 // p % kDflRing and the position each row holds (-1: none)
 struct DflRing {
@@ -62,4 +73,4 @@ void dfl_select(const float* unary, const int* cand, const float* hp, const bf16
 // TP: every card takes rank 0's drafts (allgather of tokens[0..7] as float bits, then row 0)
 void dfl_take_row0(const float* gathered, int* tokens, cudaStream_t st);
 // tok[0] = *src (the anchor), tok[1..7] = mask id
-void dfl_set_block_tokens(int* tok, const int* src, cudaStream_t st);
+void dfl_set_block_tokens(int* tok, const int* src, int mask, cudaStream_t st);

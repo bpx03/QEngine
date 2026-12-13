@@ -15,9 +15,9 @@ What it converts today:
 | Qwen4-35B-A3B BF16 base + a PEFT LoRA adapter (`--lora`) | the same | fast or quality |
 | Qwen3.8-27B W4A16 export (GPTQ v1, AutoRound, compressed-tensors; 4-bit symmetric, group 128) | `q27:int4`, `q27:int8` | exact |
 | Qwen3.8-Flash-Next AutoRound W4A16 export (Intel layout) | `qfn:d2`, `qfn:int4` | exact |
+| Qwen4-35B-A3B AutoRound / GPTQ W4A16 export, a quantized MTP layer included | `qwen4:w4a16` (default for such a source) | exact |
 
-Not yet: BF16 fine-tunes of Qwen3.8-27B and Qwen3.8-Flash-Next, Qwen4-35B-A3B W4A16 exports, the other engines'
-models. They are refused by name, before anything is written. `qengine_convert.py targets` lists the targets; it also
+Not yet: BF16 fine-tunes of Qwen3.8-27B and Qwen3.8-Flash-Next, the other engines' models. They are refused by name, before anything is written. `qengine_convert.py targets` lists the targets; it also
 shows `qwen4:a-nf4`, which has no official release: it needs an A-NF4 base you built yourself, with its manifest.
 
 The file formats themselves are in [Checkpoint formats](formats.md).
@@ -27,7 +27,7 @@ The file formats themselves are in [Checkpoint formats](formats.md).
 | what you run | OS | Python packages |
 |---|---|---|
 | `plan`, `convert` (exact for the 27B, fast), `verify`, `manifest`, `index`, `targets` | any (Windows: see below) | Python 3.10+ with numpy |
-| `convert` of a Flash-Next export (exact) | Linux | numpy, torch, a QEngine build (`build/qe_w8q` for `qfn:d2`) |
+| `convert` of a Flash-Next or Qwen4 W4A16 export (exact) | Linux | numpy, torch, a QEngine build (`build/qe_w8q` for `qfn:d2`) |
 | `calib fetch`, `calib build` | any | numpy, tokenizers (`calib build`) |
 | `convert --mode quality`, `report`, `assets` | Linux (Windows: WSL) | the reference venv below; `report` also a QEngine build (`build/flash_run_q35`, `server/run.sh`) and one GPU |
 | `hf download` (the examples) | any | `pip install -U "huggingface_hub[cli]"` |
@@ -152,6 +152,22 @@ A 27B AutoRound export (exact; the same as `tools/import_checkpoint.py`):
 python3 tools/qengine_convert.py convert --src models/some-27b-autoround --target q27:int4 --out models/some-27b-QE
 ```
 
+A quantized MTP layer in such an export (4-bit, symmetric, group 128) stays packed. The engine drafts with the
+export's own MTP codes instead of rounding the head again at load. `--mtp-dequant` writes it as BF16 instead (the
+earlier output).
+
+A Qwen4-35B-A3B W4A16 export (exact, `qwen4:w4a16` is picked by itself):
+
+```bash
+python3 tools/qengine_convert.py convert --src models/qwen4-35b-a3b-w4a16 --out models/qwen4-35b-a3b-w4a16-QE
+```
+
+The routed experts (MTP experts too) and the GDN projections keep the export's integer codes; the full-attention
+q / k / v / o (trunk and MTP) are dequantized to BF16 and run as INT8, as in the official checkpoints. The shared
+expert, which such exports leave in 16 bits, is rounded to INT4 (RTN), because the engine runs it in 4 bits next to
+INT4 experts; PLE key / value stay BF16 (INT8 at load). An FP8 n-gram table is converted to per-row INT8 by
+`tools/convert_ngram_fp8.py` inside the same run. The plan lists all of this per tensor class.
+
 Then serve the output like any checkpoint (`server/run.sh 8080 --model models/Qwen4-A-KF-my-lora`: the port first).
 `verify DIR` checks any directory against [the format page](formats.md); `--full` decodes every tensor.
 
@@ -260,8 +276,8 @@ docker run --rm --user "$(id -u):$(id -g)" -v /path/to/models:/models ghcr.io/bp
 ```
 
 `--user` makes the output yours (without it the files belong to root). A 27B import in the container needs
-`--kv-from /models/Qwen3.8-27B-INT4` for the FP8 KV scales (the default path is outside the mount). Flash-Next exports
-(exact), quality mode and the report need the source checkout and the reference venv and run on the host; in the
+`--kv-from /models/Qwen3.8-27B-INT4` for the FP8 KV scales (the default path is outside the mount). Flash-Next and Qwen4 W4A16
+exports (exact), quality mode and the report need the source checkout and the reference venv and run on the host; in the
 image their plan refuses them (no Flash backend, no reference venv) before anything is written.
 
 ## Release assets (maintainers)

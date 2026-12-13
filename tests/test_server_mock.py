@@ -672,7 +672,26 @@ def check_window_pool():
     print("  context larger than the KV pool: served the pool, one start-up line, 400 past it, starts anyway")
 
 
+def check_ngram_file():
+    """[pr56-ngram-q6] the replica router shares the n-gram file the engine pins (src/flash/ngram_fmt.h ngram_fmt_env)."""
+    import tempfile
+    import replica
+    with tempfile.TemporaryDirectory() as d:
+        nf = replica.ngram_file
+        assert nf(d) is None and nf(d, "q6") is None
+        for n in ("ngram_q6.safetensors", "ngram_q6.safetensors.partial", "ngram_q5.safetensors.partial"):
+            open(os.path.join(d, n), "wb").close()
+        assert nf(d) == os.path.join(d, "ngram_q6.safetensors")      # only a low-bit copy: it (a .partial never)
+        assert nf(d, "q5") is None and nf(d, "int8") is None and nf(d, "bf16") is None and nf(d, "x") is None
+        open(os.path.join(d, "ngram_int8.safetensors"), "wb").close()
+        assert nf(d) == os.path.join(d, "ngram_int8.safetensors")    # unset: INT8 first
+        assert nf(d, "") == os.path.join(d, "ngram_int8.safetensors")
+        assert nf(d, "q6") == os.path.join(d, "ngram_q6.safetensors")
+    print("  replica n-gram share: the engine's table pick (int8 > q6 > q5 > q4g32, FLASH_NGRAM forces one)")
+
+
 def main():
+    check_ngram_file()
     check_window_pool()
     check_disk_cache_flag()
     check_effort_none()

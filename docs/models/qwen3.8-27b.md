@@ -129,6 +129,14 @@ access and without the file the server starts on MTP and says so in one line; it
 `QE_FETCH_ASSETS=0` turns the download off; `QE_DFLASH_URL` points it at a mirror. A local copy: `QE_DFLASH=<dir or
 file>`, or a `dflash2/` directory inside the model directory.
 
+**Other drafters.** A DFlash2 drafter directory can also hold the BF16 release as published (for example
+[incoai/Qwen3.8-27B-DFlash2](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2), 3.85 GB): its projections are rounded
+to INT4 at load, the same way the MTP head is. Its `config.json` sets the tapped layers, MLP size, RoPE base, norm
+epsilon and mask token; without one the values of the 27B drafter apply. A drafter whose shapes the engine does not run
+(another hidden size, layer count, block size, ...) is refused with one start-up line and the server drafts with MTP.
+Measured on this hardware (greedy, one run each): the BF16 incoai drafter accepts about as many tokens per step as the
+default W4A16 build (+1.0 % on one card, −0.8 % on two).
+
 ### INT8 weights (27B, opt-in, experimental)
 
 INT4 stays the default. Pointing the server at an 8-bit checkpoint runs the INT8 layer weights: closer to the BF16 model
@@ -195,8 +203,13 @@ Rules:
 
 - A layer projection the engine runs in 4 bits (q / k / v / o, the DeltaNet in_proj_qkv / in_proj_z / out_proj,
   gate / up / down) that the source left in 16 bits is refused by name. The importer never quantizes it itself.
-- A module the source quantized but the engine reads in 16 bits (lm_head, embeddings, the MTP layer, vision,
-  in_proj_a / in_proj_b) is dequantized and rounded once to bf16.
+- A module the source quantized but the engine reads in 16 bits (lm_head, embeddings, vision, in_proj_a / in_proj_b)
+  is dequantized and rounded once to bf16.
+- A quantized MTP projection stays packed in `model_mtp.safetensors` when it is 4-bit, symmetric, group 128 and
+  quantized as a whole engine group (q / k / v together, gate / up together; fc, o and down on their own). The engine
+  then runs the export's own codes, with the scales in BF16, instead of rounding the head to INT4 a second time at
+  load. Any other MTP layout is dequantized to bf16 as above. `--mtp-dequant` dequantizes all of them (the previous
+  output).
 - FP8 KV scales come from the source when it has them, else from `--kv-from` (a 27B INT4 checkpoint; the K / V ranges
   don't depend on the weight format). Without them the server runs a bf16 KV cache with half the pool.
 - Tokenizer, chat template and generation config come from `--kv-from` (the files the server is tested with).
@@ -208,7 +221,8 @@ Rules:
   lossless, so an extra that fits but was tuned on another model only costs acceptance.
 
 `qengine_import.json` in the output records the source (directory, revision when `hf download` left one, format), the
-scale conversion, every module that was dequantized to bf16, where the KV scales and tokenizer files came from, and
+scale conversion, every module that was dequantized to bf16, the MTP projections kept packed (and why any other was
+not), where the KV scales and tokenizer files came from, and
 which extras were used. `--verify N` checks N matrices bit for bit while writing (`-1`: all), and
 `python3 tools/import_checkpoint.py --check models/<name>-QE --src models/<name>` re-reads an output against its source.
 

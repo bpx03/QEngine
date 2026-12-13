@@ -26,8 +26,8 @@ Words used here:
 | file | content |
 |---|---|
 | `model.safetensors` | the whole trunk in one file (embeddings, every layer, lm_head, vision tower); sharded checkpoints are refused at start |
-| `model_mtp.safetensors` | the MTP layer (`mtp.*`), 16-bit; optional (without it the engine drafts without MTP) |
-| `model_mtp_ft.safetensors` | an MTP head tuned on the base trunk; optional, used only when its tensor names and shapes match `model_mtp.safetensors` |
+| `model_mtp.safetensors` | the MTP layer (`mtp.*`), 16-bit; optional (without it the engine drafts without MTP). 27B: a projection may also come already packed (`weight_packed` + `weight_scale`, 4-bit symmetric, group 128, BF16 scales, no zero points or `g_idx`); it is then used as stored instead of being rounded to INT4 at load. Each group the engine loads as one matrix (q / k / v, gate / up) is either all packed or all 16-bit. The 27B import keeps an export's quantized MTP projections this way when they fit |
+| `model_mtp_ft.safetensors` | an MTP head tuned on the base trunk; optional, used only when its tensor names and shapes match `model_mtp.safetensors` (a packed projection counts by its unpacked name and shape) |
 | `token_rank.bin` | the draft vocabulary (below); optional |
 | `config.json` | the Hugging Face config; `quantization_config` in compressed-tensors `pack-quantized` form |
 

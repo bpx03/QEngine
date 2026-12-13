@@ -247,6 +247,56 @@ def test_units(work):
               if gb[0] < 24 else e["setup"]["label"] == want,
               "[#112] %s GB%s: Qwen4 '%s', one entry per profile %s" % (
                   " + ".join("%g" % x for x in gb), " (2nd drives a display)" if disp[1] else "", e["setup"]["label"], profs))
+    # [#129] checkpoint B has the same smaller-card setups as A-KF (same engine, smaller dense part)
+    for gb, want in (((12.0, 16.0), "2 cards with 12 GB (small-VRAM mode, automatic)"),
+                     ((8.0, 8.0), "2 cards with 8 GB (small-VRAM mode, automatic)"),
+                     ((16.0, 16.0), "2 cards with 16 GB"), ((24.0, 24.0), "2 cards, 768K context")):
+        models, _ = cat.evaluate(_pair(gb), {"gpus": "0,1", "modelsDir": mdir}, catalog, {})
+        e = next(m for m in models if m["id"] == "qwen4-b")
+        check(e["runnable"] and e["setup"]["label"] == want and e["setup"]["profile"] == "qe-q4-2c-768k",
+              "[#129] Qwen4 B on %s GB: '%s'" % (" + ".join("%g" % x for x in gb), e["setup"]["label"]))
+    for gb, want in (((12.0, 16.0), "2 cards with 12 GB (small-VRAM mode, automatic)"), ((16.0, 16.0), "2 cards with 16 GB"),
+                     ((8.0, 8.0), "2 cards with 8 GB (small-VRAM mode, automatic)")):
+        models, _ = cat.evaluate(_pair(gb), {"gpus": "0,1", "modelsDir": mdir}, catalog, {})
+        e = next(m for m in models if m["id"] == "qwen4-aint6")
+        check(e["runnable"] and e["setup"]["label"] == want, "[#129] Qwen4 A-INT6 on %s GB: '%s'" % (
+            " + ".join("%g" % x for x in gb), e["setup"]["label"]))
+    models, _ = cat.evaluate(_pair((16.0,)), {"modelsDir": mdir}, catalog, {})
+    check(not next(m for m in models if m["id"] == "qwen4-aint6")["runnable"], "[#129] Qwen4 A-INT6 stays 2-card only")
+    for gb, want in ((8.0, "1 card with 8 GB (small-VRAM mode, automatic)"), (12.0, "1 card with 12 GB (small-VRAM mode, "
+                     "automatic)"), (16.0, "1 card with 16 GB (small-VRAM mode, automatic)")):
+        models, _ = cat.evaluate(_pair((gb,)), {"modelsDir": mdir}, catalog, {})
+        e = next(m for m in models if m["id"] == "qwen4-b")
+        check(e["runnable"] and e["setup"]["label"] == want and e["setup"]["profile"] == "qe-q4-262k" and
+              e["setup"]["speedText"] and "memory limited to" in e["setup"]["speedSource"],
+              "[#129] Qwen4 B on one %g GB card: '%s' (%s)" % (gb, e["setup"]["label"], e["setup"].get("speedText")))
+    # [#129] config.user.yaml profiles: description and thinking levels from the file itself
+    from qepanel import app      # noqa: E402
+    ucfg = os.path.join(work, "config.user.yaml")
+    with open(ucfg, "w", newline="\r\n") as f:
+        f.write("healthCheckTimeout: 600\nmacros:\n  QE_SRV: x --model y\nmodels:\n"
+                "  # a comment above a key is not its description\n"
+                "  my-b-262k:\n    # Qwen4 B on my 16 + 12 GB pair\n"
+                '    cmd: ${QE_SRV} --model "D:/QEngine/models/Qwen4-35B-A3B-INT4-DenseINT4-QEngine" --served-name my-b-262k\n'
+                "    aliases: [my-b-low, my-b-xhigh, my-b-off]\n    env:\n"
+                '      - "QE_LIB=C:/Program Files/QEngine/build/qflash_q35.dll"\n'
+                '      - "QE_EFFORT_BY_MODEL=my-b-low=low,my-b-xhigh=xhigh,my-b-off=none"\n'
+                '  "fn-own":\n    name: "Flash-Next, my settings"  # a comment\n    description: >\n'
+                "    cmd: run --model=/m/whatever\n    env:\n      - QE_LIB=/opt/qe/build/libqflash.so\n"
+                "  other-server:\n    description: 'llama.cpp, not QEngine'\n    cmd: llama-server -m x.gguf\n"
+                "  q27:\n    cmd: ${QE_SRV} --model 'E:\\models\\Qwen3.8-27B-INT4'\n"
+                "groups:\n  g:\n    members: [x]\n")
+    up = app.user_profiles(ucfg)
+    b = up.get("my-b-262k", {})
+    check(sorted(up) == ["fn-own", "my-b-262k", "other-server", "q27"] and b.get("comment") == "Qwen4 B on my 16 + 12 GB pair"
+          and b.get("lib") == "C:/Program Files/QEngine/build/qflash_q35.dll" and b.get("aliases") == {"low": "my-b-low", "xhigh": "my-b-xhigh", "off": "my-b-off"} and
+          up["fn-own"].get("name") == "Flash-Next, my settings" and "description" not in up["fn-own"] and
+          up["other-server"].get("description") == "llama.cpp, not QEngine",
+          "[#129] config.user.yaml read line by line: %s" % up)
+    keys = {k: (app.custom_model(v)[0], (app.custom_model(v)[1] or {}).get("id")) for k, v in up.items()}
+    check(keys == {"my-b-262k": ("MODEL_Q4", "qwen4-b"), "fn-own": ("MODEL_FN", None), "other-server": (None, None),
+                   "q27": ("MODEL_27", "qwen3.8-27b")}, "[#129] model of each profile (folder, else QE_LIB): %s" % keys)
+    check(app.user_profiles(os.path.join(work, "missing.yaml")) == {}, "[#129] no config.user.yaml: no profiles, no error")
     checks, _ = cat.checks(_pair((12.0, 16.0)), {"modelsDir": mdir}, catalog)
     drv = next(c for c in checks if c["id"] == "driver")
     ram = next(c for c in checks if c["id"] == "ram")
@@ -585,6 +635,20 @@ def test_server_chat(py, work, llama_swap):
               oom.get("label") == "stub-oom-262k (config.user.yaml)" and oom.get("efforts") is None and
               cs.get("stub-oom-262k", {}).get("aliases") == {} and cs["stub-262k"]["aliases"].get("low") == "stub-low-262k",
               "[#112] config.user.yaml: its other profiles are offered too (%s)" % [m["label"] for m in cm["models"]])
+        # [#129] the same profile described in config.user.yaml: its comment line and Qwen4's thinking levels
+        open(ucfg, "w").write("models:\n  stub-oom-262k:\n    # my Qwen4 B, 2 small cards\n    cmd: x\n    env:\n"
+                              '      - "QE_LIB=C:/Program Files/QEngine/build/qflash_q35.dll"\n'
+                              '      - "QE_EFFORT_BY_MODEL=oom-low=low,oom-xhigh=xhigh,oom-off=none"\n')
+        _, cm = req(p.port, "/api/chat/models")
+        _, c = req(p.port, "/api/connect")
+        os.remove(ucfg)
+        oom = next((m for m in cm["models"] if m["id"] == "stub-oom-262k"), {})
+        cs = {m["id"]: m for m in c["models"]}
+        check(oom.get("label") == "stub-oom-262k - my Qwen4 B, 2 small cards (config.user.yaml)" and
+              (oom.get("efforts") or {}).get("default") == "high" and
+              cs.get("stub-oom-262k", {}).get("aliases") == {"low": "oom-low", "xhigh": "oom-xhigh", "off": "oom-off"},
+              "[#129] config.user.yaml profile: description + thinking levels + aliases (%s, %s)" %
+              (oom.get("label"), oom.get("efforts")))
         _, cm = req(p.port, "/api/chat/models")
         check([m["id"] for m in cm["models"]] == ["stub-262k"], "without config.user.yaml: only the catalog's profiles")
         _, c = req(p.port, "/api/connect")

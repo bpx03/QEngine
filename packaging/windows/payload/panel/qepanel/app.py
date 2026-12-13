@@ -166,12 +166,119 @@ def chat_models():
                         "speed": su.get("speedText"), "efforts": EFFORTS.get(e.get("launcherKey") or "")})
     if listed and os.path.isfile(user_config()):
         # the user's own llama-swap config (the launcher runs it instead of the generated one): its other profiles as
-        # llama-swap lists them, by their ids (the panel knows nothing else about them)
+        # llama-swap lists them, by their ids, described from the config itself ([#129]: llama-swap's name /
+        # description, else the comment line under the profile's key, else the model the profile serves) and with the
+        # thinking control when the profile runs a QEngine model whose levels the panel knows
+        prof = user_profiles(user_config())
         for mid in listed:
-            if not any(o["id"] == mid for o in out):
-                out.append({"id": mid, "label": "%s (config.user.yaml)" % mid, "name": mid, "speed": None,
-                            "efforts": None, "custom": True})
+            if any(o["id"] == mid for o in out):
+                continue
+            up = prof.get(mid, {})
+            key, model = custom_model(up)
+            desc = up.get("description") or up.get("name") or up.get("comment") or \
+                ("%s (%s)" % (model["name"], model["variant"].split(" (")[0]) if model else ENGINE_NAMES.get(key, ""))
+            out.append({"id": mid, "label": "%s - %s (config.user.yaml)" % (mid, desc) if desc and desc != mid
+                        else "%s (config.user.yaml)" % mid, "name": desc or mid, "speed": None,
+                        "efforts": EFFORTS.get(key or ""), "custom": True, "aliases": up.get("aliases") or {}})
     return out
+
+
+# QE_LIB file name (without lib / extension) -> the launcher model slot it serves (launcher/config.template.yaml)
+ENGINE_LIBS = {"qflash_q35": "MODEL_Q4", "qflash": "MODEL_FN", "qengine": "MODEL_27"}
+ENGINE_NAMES = {"MODEL_Q4": "Qwen4-35B-A3B", "MODEL_FN": "Qwen3.8-Flash-Next", "MODEL_27": "Qwen3.8-27B"}
+
+
+def _yaml_scalar(v):
+    """A one-line YAML value without its comment and quotes (enough for the fields read here)."""
+    v = v.strip()
+    if v[:1] in ("'", '"'):
+        q = v[0]
+        end = v.find(q, 1)
+        return v[1:end] if end > 0 else v[1:]
+    return re.sub(r"\s+#.*$", "", v).strip()
+
+
+def user_profiles(path):
+    """[#129] What config.user.yaml says about each profile, read line by line (no YAML library in the bundled Python):
+    {id: {name, description, comment, model (--model path), lib (QE_LIB), aliases ({low, xhigh, off} from
+    QE_EFFORT_BY_MODEL when all three are there)}}. Unreadable files and unusual layouts give fewer fields, never an
+    error."""
+    try:
+        with open(path, encoding="utf-8-sig", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return {}
+    out, cur, key_indent, in_models, models_indent = {}, None, None, False, None
+    for ln in lines:
+        if not ln.strip():
+            continue
+        ind = len(ln) - len(ln.lstrip(" "))
+        s = ln.strip()
+        if ind == 0 and not s.startswith("#"):
+            in_models = re.match(r"^models\s*:\s*(#.*)?$", s) is not None
+            cur, key_indent = None, None
+            continue
+        if not in_models:
+            continue
+        if s.startswith("#"):
+            # the first comment line right under a profile key describes it (the generated config's own layout)
+            if cur is not None and not cur["_fields"] and "comment" not in cur and ind > key_indent:
+                cur["comment"] = s.lstrip("#").strip()
+            continue
+        if models_indent is None:
+            models_indent = ind
+        if ind == models_indent:
+            m = re.match(r"""^("([^"]+)"|'([^']+)'|([^\s:#][^:#]*?))\s*:\s*(#.*)?$""", s)
+            cur = None
+            if m:
+                pid = m.group(2) or m.group(3) or m.group(4)
+                cur = out.setdefault(pid, {"_fields": 0})
+                key_indent = ind
+            continue
+        if cur is None:
+            continue
+        cur["_fields"] += 1
+        m = re.match(r"^(name|description)\s*:\s*(.+)$", s)
+        if m and m.group(1) not in cur:
+            v = _yaml_scalar(m.group(2))
+            if v and v not in ("|", ">", "|-", ">-"):
+                cur[m.group(1)] = v
+        m = re.search(r"""--model(?:\s+|=)("([^"]+)"|'([^']+)'|(\S+))""", s)
+        if m and "model" not in cur:
+            cur["model"] = m.group(2) or m.group(3) or m.group(4)
+        m = re.search(r"QE_LIB\s*[=:]\s*(.+)$", s)
+        if m:       # (paths with spaces: C:/Program Files/...; "- QE_LIB=..." items are quoted as a whole)
+            v = m.group(1).strip()
+            v = v[:-1] if v[-1:] in ("'", '"') else re.sub(r"\s+#.*$", "", v)
+            cur["lib"] = v.lstrip("'\"").strip()
+        m = re.search(r"""QE_EFFORT_BY_MODEL\s*[=:]\s*["']?([^"'\s]+)""", s)
+        if m:
+            al = {}
+            for part in m.group(1).split(","):
+                k, _, v = part.partition("=")
+                if k and v in ("low", "xhigh", "none"):
+                    al["off" if v == "none" else v] = k.strip()
+            if set(al) == {"low", "xhigh", "off"}:
+                cur["aliases"] = al
+    for v in out.values():
+        v.pop("_fields", None)
+    return out
+
+
+def custom_model(prof):
+    """(launcher model slot, catalog model or None) a config.user.yaml profile serves: the catalog model whose folder
+    names match the --model path's last folder, else only the slot from the QE_LIB file name; (None, None) when the
+    profile does not run a QEngine model the panel knows (e.g. another server)."""
+    path = (prof.get("model") or "").rstrip("/\\")
+    base = os.path.normcase(re.split(r"[\\/]", path)[-1]) if path else ""
+    if base:
+        for m in get_catalog()["models"]:
+            if base in {os.path.normcase(n) for n in folder_names(m)}:
+                return m.get("launcherKey"), m
+    lib = os.path.basename((prof.get("lib") or "").replace("\\", "/")).lower()
+    lib = re.sub(r"\.(dll|so)$", "", lib)
+    lib = lib[3:] if lib.startswith("lib") else lib
+    return ENGINE_LIBS.get(lib), None
 
 
 def user_config():
@@ -191,7 +298,8 @@ def api_connect():
     st = control.status(s)
     names = []
     for c in chat_models():
-        names.append({"id": c["id"], "label": c["label"], "aliases": {} if c.get("custom") else effort_aliases(c["id"]),
+        aliases = (c.get("aliases") or {}) if c.get("custom") else effort_aliases(c["id"])
+        names.append({"id": c["id"], "label": c["label"], "aliases": aliases,
                       "efforts": c["efforts"]})
     return {"baseUrl": swap_base(s) + "/v1", "anthropicUrl": swap_base(s), "port": swap_port(s), "up": st["up"],
             "models": names, "listed": st["models"]}

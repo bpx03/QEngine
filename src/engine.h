@@ -809,6 +809,7 @@ private:
     int drafter_ = 2;                      // 0 mtp, 1 dflash2, 2 auto
     bool dfl_on_ = false;
     std::unique_ptr<SafeTensors> dfl_st_;
+    DflCfg dfl_cfg_;                       // [dfl-cfg] the drafter's config.json settings (or the 27B defaults)
     bf16 *dfl_pred_ = nullptr, *dfl_succ_ = nullptr;  // selector codebooks (pinned, mapped; read rows per step)
     struct DRing { int owner = -1; unsigned long long used = 0; int gap = INT_MAX; int pinv = -1; };  // pinv: rows from it on to drop at the next selection
     std::vector<DRing> drings_;

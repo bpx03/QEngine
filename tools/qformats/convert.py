@@ -7,7 +7,9 @@ Modes:
 * exact (W4A16 sources, the integer grid kept word for word):
   q27:int4 / q27:int8: GPTQ v1 / AutoRound / compressed-tensors 27B exports (families.import_27b, the code behind
   tools/import_checkpoint.py; same files byte for byte);
-  qfn:d2 / qfn:int4: Intel-style AutoRound Flash-Next exports (tools/convert_flash_next.py with the target's recipe).
+  qfn:d2 / qfn:int4: Intel-style AutoRound Flash-Next exports (tools/convert_flash_next.py with the target's recipe);
+  qwen4:w4a16: AutoRound / GPTQ W4A16 Qwen4-35B-A3B exports, quantized MTP layer included (the same backend; pull
+  request #76). An FP8 n-gram table is converted first by tools/convert_ngram_fp8.py (per-row INT8).
 * fast (BF16 sources) with delta reuse (delta.py): Qwen4 targets qwen4:a-kf / a / a-int6 / b against the official
   checkpoint (--base) and its manifest; unchanged units keep the official bytes, changed quantized units are RTN'd
   in the base's own format (rtn.py), changed passthrough units take the fine-tune's bytes.
@@ -17,7 +19,7 @@ Modes:
   (routed experts; shared expert / PLE k, v where the target stores them quantized) get GPTQ codes (gptq.py) from a
   calibration forward of the fine-tune itself on a calibration set (calib.py: public data; or the user's own case
   file) instead of RTN (quality.py runs the forward and the GPTQ step in a torch Python, CPU or one GPU).
-Qwen4 W4A16 exports (pull request #76) and BF16 sources of the 27B / Flash-Next are refused by name (INPUT_PATHS).
+BF16 sources of the 27B / Flash-Next are refused by name (INPUT_PATHS).
 
 Every output is written into <out>.partial and renamed to <out> at the end, qengine_convert.json last inside it.
 """
@@ -37,6 +39,7 @@ from . import delta, lora, spec, srcview
 from .families import OUT_FILES, QwenFlashNext, Qwen38_27B, Qwen4_35B, import_27b, plan_27b
 from .sources import Refused, load_qconfig, method_of, read_gptq_v1
 from .st import FormatError, Source, read_header, tensor_files
+from .targets import convert_scales
 
 TOOL_VERSION = "r6.1"
 VOCAB_Q4 = 248320
@@ -53,6 +56,9 @@ TARGETS = {
                "desc": "Flash-Next D2: routed experts INT4 (source grid), GDN INT8 g128, shared expert + PLE k/v INT4"},
     "qfn:int4": {"family": "qwen38-flash-next", "modes": ("exact",), "int8": (),
                  "desc": "Flash-Next 1.3.4 layout: routed experts INT4 (source grid), GDN / shared expert / PLE k/v INT4"},
+    "qwen4:w4a16": {"family": "qwen4-35b", "modes": ("exact",), "int8": (), "keep16": ("ple.key_proj", "ple.value_proj"),
+                    "desc": "Qwen4 from a W4A16 export: routed experts + GDN INT4 (source grid), QSA q/k/v/o BF16 "
+                            "(dequantized, INT8 at load), shared expert RTN INT4, PLE k/v BF16 (INT8 at load)"},
     "qwen4:a-kf": {"family": "qwen4-35b", "modes": ("fast", "quality"), "recipe": "qwen4", "experts": "kf", "official": "bpx03/Qwen4-35B-A3B-KF4-DenseINT8-QEngine",
                    "desc": "Qwen4 A-KF: kf experts, BF16 dense (INT8 at load)"},
     "qwen4:a": {"family": "qwen4-35b", "modes": ("fast", "quality"), "recipe": "qwen4-int4", "experts": "int4", "official": "bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine",
@@ -65,11 +71,8 @@ TARGETS = {
                 "desc": "Qwen4 B: INT4 experts, INT4 dense trunk"},
 }
 DEFAULT_TARGET = {"qwen38-27b": "q27:int4", "qwen38-flash-next": "qfn:d2", "qwen4-35b": "qwen4:a-kf"}
+DEFAULT_TARGET_W4A16 = {"qwen4-35b": "qwen4:w4a16"}  # a W4A16 source's default where the BF16 default is fast-only
 
-PR76 = ("Qwen4-35B-A3B W4A16 AutoRound exports (quantized routed experts, a quantized MTP layer): this input path is "
-        "not implemented yet (pull request #76 is its pending implementation); use the official Qwen4 checkpoints")
-MTP_PENDING = ("a quantized MTP layer is not imported yet (pull request #76 is its pending implementation); the MTP layer "
-               "must be BF16")
 BF16_PENDING = ("a 16-bit (BF16) source of this family needs the fast / quality modes, which this version implements for "
                 "Qwen4-35B-A3B only (fast mode with delta reuse); exact mode keeps a quantized source's grid and quantizes "
                 "nothing itself")
@@ -77,7 +80,7 @@ BF16_PENDING = ("a 16-bit (BF16) source of this family needs the fast / quality 
 INPUT_PATHS = {
     ("qwen38-27b", "w4a16"): None,
     ("qwen38-flash-next", "w4a16"): None,
-    ("qwen4-35b", "w4a16"): PR76,
+    ("qwen4-35b", "w4a16"): None,
     ("qwen38-27b", "bf16"): BF16_PENDING,
     ("qwen38-flash-next", "bf16"): BF16_PENDING,
     ("qwen4-35b", "bf16"): None,
@@ -196,10 +199,12 @@ def _dangling(d):
 
 
 # ---------------------------------------------------------------- MTP classification (pr76_review M2: up front)
-def classify_mtp(names, dtype, fam, quant_mtp=False):
-    """every mtp.* tensor of a Flash-family source -> (classes {class: count}, refusals). quant_mtp: the quantized-MTP
-    import path (PR #76) is available; without it a quantized MTP tensor is refused by name here, before any write.
-    The engine reads every non-quantized MTP tensor as BF16 without a dtype check (review H1): F16 / F32 are refused"""
+def classify_mtp(names, dtype, fam):
+    """every mtp.* tensor of a Flash-family source -> (classes {class: count}, refusals), by name, before any write.
+    Quantized: per-expert routed experts (repacked into mtp-int4.safetensors) and q/k/v/o (dequantized to BF16), as
+    tools/convert_flash_next.py plan_mtp (PR #76) takes them; a quantized shared expert, fused experts, fc_* or anything
+    else is refused. The engine reads every non-quantized MTP tensor as BF16 without a dtype check (review H1): F16 /
+    F32 are refused"""
     pre = "mtp.layers.0."
     cls, ref = {}, []
     qart = (".qweight", ".qzeros", ".scales", ".g_idx")
@@ -232,9 +237,11 @@ def classify_mtp(names, dtype, fam, quant_mtp=False):
             continue  # consumed with its .qweight
         if rest is not None and rest.startswith("mlp.experts.") and rest.split(".")[2].isdigit():
             c = "mtp routed experts (W4A16 per expert)"
-        elif rest is not None and rest in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj") \
-                or base in ("mtp.fc_embedding", "mtp.fc_hidden"):
-            c = "mtp attention / fc (W4A16)"
+        elif rest is not None and rest in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj"):
+            c = "mtp attention q / k / v / o (W4A16)"
+        elif base.startswith("mtp.fc"):
+            ref.append(f"{base}: quantized MTP fc: no known export ships it; the engine reads fc_* as BF16 only")
+            continue
         elif rest is not None and rest.startswith("mlp.shared_expert."):
             ref.append(f"{base}: quantized MTP shared expert: refused by name (no exact target; the engine's shared "
                        "expert is INT4 RTN from 16 bits or BF16)")
@@ -245,25 +252,15 @@ def classify_mtp(names, dtype, fam, quant_mtp=False):
         else:
             ref.append(f"{base}: quantized MTP tensor the plan cannot place")
             continue
-        if quant_mtp:
-            put(c)
-        else:
-            ref.append(f"{base}: {c}: {MTP_PENDING}")
-    # one message per class of the pending path is enough
-    seen, out = set(), []
-    for r in ref:
-        key = r.split(": ", 1)[1] if MTP_PENDING in r else r
-        if key not in seen:
-            seen.add(key)
-            out.append(r)
-    return cls, out
+        put(c)
+    return cls, ref
 
 
 # ---------------------------------------------------------------- 27B
-def plan_q27(P, src, target, defaulted=False, kv_from=None):
+def plan_q27(P, src, target, defaulted=False, kv_from=None, mtp_packed=True):
     t = TARGETS[target]
     try:
-        p = plan_27b(src)
+        p = plan_27b(src, mtp_packed=mtp_packed)
     except Refused as ex:
         P.refuse(str(ex))
         return None
@@ -286,13 +283,20 @@ def plan_q27(P, src, target, defaulted=False, kv_from=None):
     if p["deq"]:
         P.add("quantized modules the engine reads in 16 bits", len(p["deq"]), f"{p['kind']}", "dequant-bf16", "BF16",
               "rounded once to bf16, listed in qengine_import.json")
+    if p["mtp_keep"]:  # [import-mtp-packed] the engine's packed MTP path reads them as stored (no second rounding)
+        mrel = max(convert_scales(m, q.scales, q.scale_dtype, "BF16")[1] for m, q in p["mtp_keep"].items())
+        P.add("MTP projections (quantized in the source)", len(p["mtp_keep"]), f"{p['kind']} 4-bit sym g128",
+              "repack-grid, scales->bf16" if mrel else "repack-exact", "model_mtp.safetensors I32 packed + BF16 scales",
+              f"codes kept; scales rounded to BF16, at most {mrel:.3g} relative" if mrel else
+              "codes and scales as stored (scales already BF16)", lossless=not mrel)
     conv = [n_ for n_, s in p["plain"].items() if p["S"].dtype(s) in ("F16", "F32")
             and not (p["S"].dtype(s) == "F32" and s.endswith((".A_log", ".dt_bias", ".k_scale", ".v_scale")))]
     P.add("other tensors", len(p["plain"]) - len(conv), "BF16 / F32 (A_log, dt_bias, kv scales)", "passthrough",
           "as stored", lossless=True)
     if conv:
         P.add("other tensors in F16 / F32", len(conv), "F16 / F32", "cast-bf16", "BF16", "rounded once to bf16")
-    has_mtp = any(k.startswith("mtp.") for k in p["plain"]) or p["mtp_src"] is not None
+    has_mtp = (any(k.startswith("mtp.") for k in list(p["plain"]) + list(p["deq"]) + list(p["mtp_keep"]))
+               or p["mtp_src"] is not None)
     P.add("MTP layer", 1, "16-bit", "passthrough" if has_mtp else "borrowed", "model_mtp.safetensors",
           "in the source" if has_mtp else "none in the source: the reference head when the trunk dims match",
           lossless=has_mtp)
@@ -364,8 +368,12 @@ def plan_flash(P, src, target, fam, qc, opts):
     # BF16 without a dtype check: F16 / F32 / anything else is refused by name
     i64_ok = (".ple_embedding.layer_multipliers", ".ple_embedding.ngram_heads_offsets",
               ".ple_embedding.ngram_heads_vocab_sizes")
+    ng = sorted({k for k in dt if "ngram_embedding.shard_" in k})
+    ngd = sorted({dt[k] for k in ng})
+    ng_scale = [k for k in dt if k.endswith("ngram_embedding.weight_scale")]  # the FP8 table's global scale
     wrong = [k for k in dt if not k.startswith("mtp.") and not k.endswith(QART) and "ngram_embedding.shard_" not in k
-             and dt[k] != "BF16" and not (dt[k] == "I64" and k.endswith(i64_ok))]
+             and dt[k] != "BF16" and not (dt[k] == "I64" and k.endswith(i64_ok))
+             and not (ngd == ["F8_E4M3"] and k in ng_scale)]
     for k in wrong[:6]:
         P.refuse(f"{k}: {dt[k]}: the Flash engine reads this tensor as BF16 without a dtype check (cast the source's "
                  "non-quantized tensors to BF16 first)")
@@ -422,7 +430,10 @@ def plan_flash(P, src, target, fam, qc, opts):
     for k in (f"{pre}1.ple.key_proj.weight", f"{pre}1.ple.value_proj.weight"):
         if k not in dt:
             P.refuse(f"{k}: missing (the engine reads PLE key / value on layer 1)")
-    P.add("PLE key / value proj", len(ple), "BF16", sh_m, "I32 + BF16 scales")
+    if t.get("keep16") and not dense:  # (Qwen4: the engine runs BF16 PLE k / v as INT8 g128 next to any expert format)
+        P.add("PLE key / value proj", len(ple), "BF16", "passthrough", "BF16 (INT8 at load in the engine)", lossless=True)
+    else:
+        P.add("PLE key / value proj", len(ple), "BF16", sh_m, "I32 + BF16 scales")
     # GDN projections (review M2 / M3 / N3): only the three GDN bases may arrive as .qweight; each is read now and
     # labelled by what will happen to it
     int8 = t.get("int8", ())
@@ -474,20 +485,30 @@ def plan_flash(P, src, target, fam, qc, opts):
         P.notes.append("the official D2 checkpoint's shared expert and PLE k / v come from calibrated GPTQ files "
                        "(--dense-gptq); without them they are RTN INT4 (the 1.3.4 recipe for these classes)")
     # MTP layer (every tensor classified now, not inside a worker; names and shapes too: review L1)
-    mcls, mref = classify_mtp(list(dt), lambda k: dt[k], fam, quant_mtp=False)
+    # (PR #76: quantized per-expert MTP experts and q/k/v/o are imported; the backend's plan_mtp checks their shapes,
+    # groups and scale dtype before its first write)
+    mcls, mref = classify_mtp(list(dt), lambda k: dt[k], fam)
     for r in mref:
         P.refuse(r)
     if mcls:
         mp = "mtp.layers.0.mlp."
         fused = mp + "experts.gate_up_proj" in dt
+        mq = mcls.pop("mtp routed experts (W4A16 per expert)", 0)
+        aq = mcls.pop("mtp attention q / k / v / o (W4A16)", 0)
         if fused:
             if sh.get(mp + "experts.gate_up_proj") != (fam.NE, 2 * fam.I, fam.H) or \
                     sh.get(mp + "experts.down_proj") != (fam.NE, fam.H, fam.I):
                 P.refuse(f"{mp}experts.gate_up_proj / down_proj: fused MTP experts [{fam.NE}, {2 * fam.I}, {fam.H}] / "
                          f"[{fam.NE}, {fam.H}, {fam.I}] expected")
         else:
-            miss = [f"{mp}experts.{e}.{nm}.weight" for e in range(fam.NE) for nm in ("gate_proj", "up_proj", "down_proj")
-                    if f"{mp}experts.{e}.{nm}.weight" not in dt]
+            sfx = ".qweight" if mq else ".weight"
+            both = [f"{mp}experts.{e}.{nm}" for e in range(fam.NE) for nm in ("gate_proj", "up_proj", "down_proj")
+                    if f"{mp}experts.{e}.{nm}.weight" in dt and f"{mp}experts.{e}.{nm}.qweight" in dt]
+            if mq and mcls.get("mtp routed experts (BF16)"):
+                P.refuse(f"MTP routed experts: mixed, {mq} quantized and {mcls['mtp routed experts (BF16)']} BF16 matrices"
+                         + (f" ({both[0]} has both)" if both else "") + ": all quantized or all BF16")
+            miss = [f"{mp}experts.{e}.{nm}{sfx}" for e in range(fam.NE) for nm in ("gate_proj", "up_proj", "down_proj")
+                    if f"{mp}experts.{e}.{nm}{sfx}" not in dt]
             if miss:
                 P.refuse(f"MTP routed experts: {len(miss)} of {3 * fam.NE} matrices missing, e.g. {miss[0]}")
         for nm in ("gate_proj", "up_proj", "down_proj"):
@@ -495,16 +516,33 @@ def plan_flash(P, src, target, fam, qc, opts):
                 P.refuse(f"{mp}shared_expert.{nm}.weight missing (the MTP INT4 copy quantizes it)")
         P.add("MTP layer", sum(mcls.values()), "BF16", "passthrough", "mtp.safetensors (BF16)",
               ", ".join(f"{k} {v}" for k, v in mcls.items()), lossless=True)
+        if aq:
+            P.add("MTP attention q / k / v / o (W4A16)", aq, "W4A16", "dequant-bf16", "mtp.safetensors (BF16, INT8 at "
+                  "load in the engine)", "rounded once to bf16")
+        if mq:
+            P.add("MTP routed experts (W4A16)", mq, "gptq_v1 4-bit sym g128, fp16 scales", "repack-exact",
+                  "mtp-int4.safetensors", "words and scales as stored", lossless=True)
         P.add("MTP INT4 copy", 1, "BF16", "rtn-int4 (clip search)", "mtp-int4.safetensors",
-              "routed / shared experts, attention, fc")
-    # n-gram table
-    ng = sorted({k for k in dt if "ngram_embedding.shard_" in k})
-    ngd = sorted({dt[k] for k in ng})
+              ("shared expert" if mq else "routed / shared experts") + ", attention, fc (drafts only; the engine runs "
+              "the BF16 attention / fc from mtp.safetensors)")
+    # n-gram table: BF16 shards are linked; an FP8 table (128 shards [rows, dim] + a global scale) is converted to
+    # per-row INT8 by tools/convert_ngram_fp8.py before the backend runs (flash_steps)
     if not ng:
         P.refuse("no n-gram table (ple.ple_embedding.ngram_embedding.shard_*) in the source")
+    elif ngd == ["F8_E4M3"]:
+        shp = sorted({tuple(sh[k]) for k in ng})
+        if len(ng) != 128 or shp != [(fam.NGRAM_ROWS, fam.PLE_DIM)]:
+            P.refuse(f"FP8 n-gram table: {len(ng)} shards of {[list(x) for x in shp]}; the {fam.name} engine needs 128 "
+                     f"shards [{fam.NGRAM_ROWS}, {fam.PLE_DIM}]")
+        elif len(ng_scale) != 1 or dt[ng_scale[0]] not in ("F32", "BF16") or tuple(sh[ng_scale[0]]) not in ((1,), ()):
+            P.refuse("FP8 n-gram table: one global scale ngram_embedding.weight_scale (F32 / BF16, one value) expected, "
+                     f"found {[(k, dt[k], list(sh[k])) for k in ng_scale]}")
+        else:
+            P.add("n-gram table", len(ng), "FP8 E4M3 shards + a global scale",
+                  "per-row int8 (tools/convert_ngram_fp8.py)", f"ngram_int8.safetensors U8 [rows, {fam.PLE_DIM + 2}]",
+                  "FP8 x scale -> per-row symmetric INT8 + fp16 row scale")
     elif ngd != ["BF16"]:
-        P.refuse(f"n-gram table in {'/'.join(ngd)}: convert it first with tools/convert_ngram_fp8.py --model SRC --out "
-                 "OUT/ngram_int8.safetensors (the exact path links BF16 shards only)")
+        P.refuse(f"n-gram table in {'/'.join(ngd)}: no reader (BF16 shards are linked, FP8 E4M3 ones converted)")
     else:
         P.add("n-gram table", len(ng), "BF16 shards", "linked (no copy)", "the source shard files", lossless=True)
     # anything quantized the plan has not placed (review M2: exactly the GDN bases, the routed / MTP experts)
@@ -514,7 +552,8 @@ def plan_flash(P, src, target, fam, qc, opts):
     for k in left[:4]:
         P.refuse(f"{k.rsplit('.', 1)[0]}: quantized tensor the plan cannot place (only GDN in_proj_qkv / in_proj_z / "
                  "out_proj and QSA q / k / v / o may arrive as W4A16 besides the experts)")
-    other_q = [k for k in dt if k.endswith((".weight_packed", ".weight_scale")) and not k.startswith("mtp.")]
+    other_q = [k for k in dt if k.endswith((".weight_packed", ".weight_scale")) and not k.startswith("mtp.")
+               and k not in ng_scale]
     for k in other_q[:2]:
         P.refuse(f"{k}: a compressed-tensors / QEngine-packed tensor in an AutoRound source: no exact route")
     foreign = [k for k in dt if dt[k] in ("F8_E4M3", "F8_E5M2") and "ngram" not in k]
@@ -1053,7 +1092,7 @@ def make_plan(src, target=None, mode="auto", opts=None):
                  f"{os.readlink(os.path.join(src, dl[0]))}")
         return P
     defaulted = target is None
-    target = target or DEFAULT_TARGET[fam.name]
+    target = target or (DEFAULT_TARGET_W4A16.get(fam.name) if kind == "w4a16" else None) or DEFAULT_TARGET[fam.name]
     P.target = target
     if target not in TARGETS:
         P.refuse(f"target {target!r}: one of {', '.join(TARGETS)}")
@@ -1093,7 +1132,7 @@ def make_plan(src, target=None, mode="auto", opts=None):
         return P
     try:
         if fam.name == "qwen38-27b":
-            plan_q27(P, src, target, defaulted, kv_from=opts.get("kv_from"))
+            plan_q27(P, src, target, defaulted, kv_from=opts.get("kv_from"), mtp_packed=not opts.get("mtp_dequant"))
             if not P.refusals:
                 P.backend = ("27b", {})
         elif kind == "bf16":
@@ -1119,6 +1158,8 @@ def flash_argv(src, out, target, opts):
          "--verify", str(4 if opts.get("verify") is None else opts["verify"])]
     if T.get("int8"):
         a += ["--int8", ",".join(T["int8"])]
+    if T.get("keep16") and not opts.get("dense_gptq"):
+        a += ["--keep-bf16", ",".join(T["keep16"])]
     if opts.get("dense_gptq"):
         a += ["--dense-gptq", os.path.abspath(opts["dense_gptq"])]
     if opts.get("checkpoint_id"):
@@ -1126,6 +1167,21 @@ def flash_argv(src, out, target, opts):
     if opts.get("layers"):
         a += ["--layers", opts["layers"]]
     return a
+
+
+def flash_steps(P, part, opts):
+    """the Flash backend's commands, in order: [(argv, extra env)]. An FP8 n-gram table (plan row 'n-gram table' from
+    FP8) is converted into <part>/ngram_int8.safetensors first; the converter then indexes it (QE_NGRAM_EXTERNAL=1)"""
+    steps, env = [], {}
+    if any(c["class"] == "n-gram table" and c["source"].startswith("FP8") for c in P.classes):
+        steps.append(([sys.executable, os.path.join(TOOLS, "convert_ngram_fp8.py"), "--model", os.path.abspath(P.src),
+                       "--out", os.path.join(os.path.abspath(part), "ngram_int8.safetensors"),
+                       "--workers", str(opts.get("workers") or 8)], {}))
+        env["QE_NGRAM_EXTERNAL"] = "1"
+    if opts.get("qe_w8q"):
+        env["QE_W8Q"] = opts["qe_w8q"]
+    steps.append((flash_argv(P.src, part, P.target, opts), env))
+    return steps
 
 
 def checkpoint_id(P, opts):
@@ -1334,7 +1390,8 @@ def convert(P, out, opts=None, log=print):
                                     tokenizer_from=opts.get("tokenizer_from", "auto"),
                                     verify=8 if opts.get("verify") is None else opts["verify"],
                                     source_id=opts.get("source_id"), dflash=opts.get("dflash"),
-                                    copy_extras=not opts.get("no_extras"), force=True)
+                                    copy_extras=not opts.get("no_extras"), force=True,
+                                    mtp_packed=not opts.get("mtp_dequant"))
             bname = "qengine_import.json"
             extra["scale_rel_max"] = brec.get("scale_rel_max")
             P.borrowed["kv_scales"] = brec.get("kv_scales")
@@ -1343,14 +1400,12 @@ def convert(P, out, opts=None, log=print):
             P.borrowed["extras"] = brec.get("extras")
             P.borrowed["verified_bitexact"] = len(brec.get("verified") or [])
         elif kind == "flash":
-            env = dict(os.environ)
-            if opts.get("qe_w8q"):
-                env["QE_W8Q"] = opts["qe_w8q"]
-            argv = flash_argv(P.src, part, P.target, opts)
-            log("backend: " + " ".join(argv))
-            r = subprocess.run(argv, env=env)
-            if r.returncode != 0:
-                raise Failed(f"the Flash backend (tools/convert_flash_next.py) failed with exit code {r.returncode}")
+            for argv, xenv in flash_steps(P, part, opts):
+                log("backend: " + " ".join(f"{k}={v}" for k, v in xenv.items() if k != "QE_W8Q") +
+                    (" " if xenv.keys() - {"QE_W8Q"} else "") + " ".join(argv))
+                r = subprocess.run(argv, env=dict(os.environ, **xenv))
+                if r.returncode != 0:
+                    raise Failed(f"the Flash backend ({os.path.basename(argv[1])}) failed with exit code {r.returncode}")
             bname = "convert_report.json"
             nv = 4 if opts.get("verify") is None else opts["verify"]
             extra["backend_checks"] = _report_checks(part, nv, log)
@@ -1448,5 +1503,5 @@ def build_manifest(base, src, target, out_path, source_id=None, base_id=None, wo
                                 source_id=source_id, workers=workers, log=log)
 
 
-__all__ = ["TARGETS", "INPUT_PATHS", "PR76", "Plan", "make_plan", "convert", "classify_mtp", "record", "Failed",
-           "generated_config", "flash_argv", "import_exact_27b", "family_of", "build_manifest"]
+__all__ = ["TARGETS", "INPUT_PATHS", "Plan", "make_plan", "convert", "classify_mtp", "record", "Failed",
+           "generated_config", "flash_argv", "flash_steps", "import_exact_27b", "family_of", "build_manifest"]

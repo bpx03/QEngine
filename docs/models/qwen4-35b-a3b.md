@@ -42,8 +42,9 @@ quality or speed:
 - All four use GPTQ-calibrated experts and QEngine's own file layout (not compressed-tensors). B is served as
   `qwen4-35b-a3b-qengine-int4`, the others as `qwen4-35b-a3b-qengine`. Releases before 1.7.3 refuse A-KF and A-INT6
   at load.
-- The KV cache is FP8 for all of them; this model is sensitive to small changes (they flip which experts run), so even
-  with BF16 experts and the rest in INT8 / FP8 the top-1 agreement with BF16 stays about 92 %.
+- The KV cache is FP8 for all of them by default (`FLASH_KV_BITS=4`: a 4-bit cache, [below](#smaller-kv-cache-4-bit-opt-in));
+  this model is sensitive to small changes (they flip which experts run), so even with BF16 experts and the rest in
+  INT8 / FP8 the top-1 agreement with BF16 stays about 92 %.
 
 ## D3: two-card prefill for long prompts
 
@@ -91,9 +92,11 @@ into the model directory, which also works when Docker mounts only that director
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir <model dir>/dflash2
 ```
 
-- **When it helps:** code, math and text that repeats its context. Each conversation measures how many drafted tokens
-  are accepted and switches between DFlash2 and the MTP head on its own, so prose (where DFlash2 drafts are accepted
-  less often) stays on the MTP head. Several conversations decoding together use the MTP head.
+- **When it helps:** code, math and text that repeats its context. Each step verifies 0 to 7 drafts, picked from the
+  drafter's own confidence and the measured cost of each verify width: long drafts where the drafter is sure (code),
+  short ones on prose. Each conversation also measures its speed and moves to the MTP head where that is faster
+  (mostly prose in other languages than English). Several conversations decoding together use the MTP head.
+  `FLASH_DFLASH_ADAPT=0` restores the fixed 5-draft steps of 2.2.0.
 - **Output:** verification is unchanged (greedy and sampled), so the drafter changes speed, not the output
   distribution.
 - **Settings:** `FLASH_DFLASH=0` turns it off; `FLASH_DFLASH_MODEL=<file>` points to the drafter file.
@@ -107,6 +110,17 @@ Same server session, 2 × RTX 3090, checkpoint A, club-3090 benchmark tools (sam
 
 In other languages than English the drafter is accepted less often, so those conversations mostly stay on the MTP
 head (about level with it; Polish prose measured up to 5 % slower on 2 cards).
+
+Draft length per step (next release), 1 × RTX 3090, checkpoint A-KF, greedy, single stream, same session, December 12,
+2026, tok/s:
+
+| prompt | fixed 5 drafts (2.2.0) | 0-7 drafts per step |
+|---|---:|---:|
+| short code (600 tokens) | 509.0 | 576.4 (+13 %) |
+| quicksort (800 tokens) | 452.1 | 538.2 (+19 %) |
+| B-tree (8,192 tokens) | 402.0 | 468.4 (+17 %) |
+| narrative (1,000 tokens) | 309.2 | 323.6 (+5 %) |
+| short code, 2 cards | 676.9 | 728.4 (+8 %) |
 
 ## Context up to 1M tokens
 
@@ -249,6 +263,29 @@ With all experts in RAM (64 GB host) the same 8 GB card decodes 93.3 tok/s. The 
 RAM (December 11, 2026) decodes a short reply at 38.7 tok/s; a 7,238-token prompt gets its first token after 2.9 s and
 then decodes at 26.2 tok/s. On 2 x 8 GB with 16 GB of RAM: 99.4 tok/s for a short reply, 2.6 s for the 7K prompt. Every greedy output matched the all-in-RAM output token for token.
 
+## Smaller KV cache: 4-bit (opt-in)
+
+`FLASH_KV_BITS=4` keeps the attention K/V cache in 4 bits instead of FP8 (the Flash-Next format: rows rotated by a
+Hadamard transform, groups of 32 values with an fp16 scale; the MTP layer too). A token then takes 7,040 instead of
+12,144 bytes (VRAM pool and `FLASH_KV=ram` pool alike). The default stays FP8. It works with one card, two cards (TP2
+and D3), small-VRAM mode, `FLASH_KV=ram`, DFlash2 and MTP; disk-cache files of the two formats never mix.
+
+What it buys depends on the setup:
+- **One 8 GB card:** the context at start goes from 57,344 to 106,496 tokens (90,112 with `FLASH_KV=ram`).
+- **One 12-24 GB card:** the context is 262,144 either way (one card keeps a pool of one context, shared by the
+  conversations); the saved memory holds more experts on the card (24 GB: 37,274 instead of 33,743 of 40,960 expert
+  groups; 16 GB: 18,446 instead of 15,043).
+- **Two cards:** the KV pool is sized from the memory left after the experts, so it holds 1.73x the tokens: 2 x 24 GB
+  1,451,008 instead of 840,704 tokens per card, more long conversations kept on the cards.
+
+Accuracy (A-KF, December 12, 2026, same build): next-token KL against BF16 on the standard 10-case set 0.0742
+instead of 0.0717 with FP8 (top-1 agreement 0.889 instead of 0.900); on five 64K-token windows the NLL of the text
+changes by +0.003 (+-0.003) nats. Needles at 110K, 188K and 255K tokens are found.
+
+Speed against FP8 on the same cards (A-KF, server, same session): one 24 GB card c=1 code 478.5 vs 492.1 tok/s,
+narrative 270.4 vs 258.6, 4 conversations 632.7 vs 631.1 in total, a 110K-token prompt 11.2 vs 11.5 s to the first
+token; two cards (D3) a short reply 337.7 vs 348.0 tok/s. One 8 GB card: a short reply 77.3 tok/s (FP8 76.5).
+
 ## Images
 
 `--vision 1` turns on image input (off by default, like every model). The vision weights (0.93 GB) stay in pinned
@@ -266,10 +303,12 @@ host RAM and are moved to the card only while an image is encoded, so text-only 
 | `FLASH_CP_PRIO` | 1 | decode streams high priority during D3 prefill |
 | `FLASH_PAR` | `pp_prefill` on 2 cards | `tp` = plain TP2 |
 | `FLASH_DFLASH` | 1 (0 in small-VRAM mode) | DFlash2 drafter when its file is found; 0 = MTP head only |
+| `FLASH_DFLASH_ADAPT` | 1 | 0-7 drafts per DFlash2 step from the drafter's confidence; 0 = fixed 5 drafts (2.2.0) |
 | `FLASH_SMALL_VRAM` | 1 | small-VRAM mode on one card below 18 GiB; 0 = off (the 24 GB rules) |
 | `FLASH_SLOT_LAZY` | 1 | Linux, small-VRAM mode where it buys context (8 GB): slots beyond the first get their memory on first use, the fit counts one; 0 = every slot at start (the 2.0 fit); off on Windows |
 | `FLASH_MAX_SEQS` | 16; small-VRAM mode 4 (2 or 1 when 4 do not fit) | the most conversations at once (1 to 32); slots are dynamic since 2.1 (`FLASH_DYN_SLOTS=0`: 2.0's order) |
 | `FLASH_DFLASH_MODEL` | `<model dir>/dflash2/model.safetensors` | drafter file |
+| `FLASH_KV_BITS` | 8 (FP8) | 4 = the 4-bit KV cache ([above](#smaller-kv-cache-4-bit-opt-in)): 7,040 instead of 12,144 bytes per token |
 
 Qwen4 shares the Flash-Next engine, but some of its defaults differ (the two-stage output head, the prefill attention
 kernels, several faster kernel forms). Those switches and the rest are in
@@ -278,17 +317,18 @@ kernels, several faster kernel forms). Those switches and the rest are in
 ## Benchmarks
 
 **A-KF (the recommended checkpoint).** 2× / 1× RTX 3090, PCIe 4.0, server defaults (DFlash2 drafter, D3 on 2 cards),
-the 2.1.0 release build, December 9, 2026. Single-stream decode: club-3090 benchmark tools. Several conversations: the
-concurrency probe (greedy, 256-token prompts and replies, thinking on), total tokens per second. The prefill row is
-older: the 1.7.3 candidate build, December 6, 2026, three runs (the range is shown).
+the 2.3.0 release build, December 13, 2026 (single-stream: mean of 15 runs, club-3090 benchmark tools; 4 conversations:
+the concurrency probe, greedy, 256-token prompts and replies, thinking on, total tokens per second). The 8 / 16
+conversation rows are from the 2.1.0 release build (December 9, 2026; batched steps are unchanged since). The prefill
+row is older: the 1.7.3 candidate build, December 6, 2026, three runs (the range is shown).
 
 | metric | 1 card A-KF | 2 cards A-KF |
 |---|---:|---:|
-| single-stream decode, narrative tok/s | 292.2 | 393.7 |
-| single-stream decode, code tok/s | 449.9 | 588.1 |
-| 4 conversations, tok/s | 646.8 | 877.9 |
-| 8 conversations, tok/s | 875.1 | 1,296.5 |
-| 16 conversations, tok/s | - | 1,657.9 |
+| single-stream decode, narrative tok/s | 307.6 | 407.6 |
+| single-stream decode, code tok/s | 496.6 | 665.4 |
+| 4 conversations, tok/s | 650.9 | 874.6 |
+| 8 conversations, tok/s (2.1.0) | 875.1 | 1,296.5 |
+| 16 conversations, tok/s (2.1.0) | - | 1,657.9 |
 | prefill 10K / 90K, time to first token (1.7.3, December 6, 2026) | not measured | 0.59-0.62 s / 5.06-5.19 s |
 
 Several conversations decode in one batched step since 1.7.4: thinking closes inside it, and structured output,
@@ -313,3 +353,7 @@ QEngine 1.7.2 with the DFlash2 drafter, December 5, 2026; every other row: the 1
 ## Limits
 
 - The MTP head ships as in the original model (a fine-tuned head is not part of this release).
+- Adaptive DFlash2 draft lengths (2.3) are calibrated on greedy replies of up to 512 tokens. With sampling (temperature
+  0.6) the gain is smaller (short code at the 2.2.0 level, prose +7.8 %), and long structured replies can gain less than
+  a fixed long block (checkpoint B, an 8,192-token B-tree reply: -2.4 % against 2.2.0, one card). `FLASH_DFLASH_ADAPT=0`
+  gives the 2.2.0 behaviour.

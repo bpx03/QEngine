@@ -344,16 +344,24 @@ def import_27b_tiny():
         assert O.dtype("model.language_model.norm.weight") == "BF16"
         assert "model.language_model.layers.1.self_attn.k_scale" in O
         assert len(rec["verified"]) == 13 and all(v["target_readback"].startswith("codes exact") for v in rec["verified"])
-        assert list(rec["dequantized_to_bf16"]) == ["mtp.layers.0.mlp.down_proj"]
+        # [import-mtp-packed] the quantized MTP down_proj (4-bit sym g128) stays packed: codes as stored, BF16 scales
+        assert rec["dequantized_to_bf16"] == {} and list(rec["mtp_packed"]) == ["mtp.layers.0.mlp.down_proj"]
+        assert rec["mtp_packed"]["mtp.layers.0.mlp.down_proj"]["target_readback"].startswith("codes exact")
         assert "model.language_model.norm.weight" in rec["dtype_converted_to_bf16"]
+        # (the fine-tuned head is compared by the logical name / shape: it still fits)
         assert rec["extras"]["mtp_ft"].startswith("used") and rec["extras"]["token_rank"].startswith("used")
         assert rec["extras"]["lsa_map"].startswith("not compatible")
         M = st.Source(os.path.join(out, "model_mtp.safetensors"))
-        assert M.dtype("mtp.layers.0.mlp.down_proj.weight") == "BF16"
+        assert "mtp.layers.0.mlp.down_proj.weight" not in M
+        assert M.dtype("mtp.layers.0.mlp.down_proj.weight_packed") == "I32"
+        assert M.shape("mtp.layers.0.mlp.down_proj.weight_packed") == (256, 32)
+        assert M.dtype("mtp.layers.0.mlp.down_proj.weight_scale") == "BF16"
+        assert [int(x) for x in M.get("mtp.layers.0.mlp.down_proj.weight_shape")] == [256, 256]
+        assert M.dtype("mtp.fc.weight") == "BF16"
         cfg = json.load(open(os.path.join(out, "config.json")))
         assert cfg["quantization_config"]["config_groups"]["group_0"]["weights"]["num_bits"] == 4
         res = families.check_27b(out, src, -1)
-        assert len(res) == 13 and all(r[1] for r in res)
+        assert len(res) == 14 and all(r[1] for r in res) and res[-1][0] == "mtp.layers.0.mlp.down_proj"
 
 
 @case
@@ -785,10 +793,11 @@ def plan_refusals_before_any_write():
         d = os.path.join(td, "llama")
         write_src(d, {"x": np.zeros(1, np.float32)}, {"model_type": "llama"})
         assert "no family adapter" in qconv.make_plan(d).refusals[0]
-        q4 = os.path.join(td, "q4")  # Qwen4 W4A16 export: the PR #76 slot
+        q4 = os.path.join(td, "q4")  # Qwen4 W4A16 export: PR #76 (default target qwen4:w4a16, mode exact)
         write_src(q4, {"x": np.zeros(1, np.float32)}, TINY_Q4, qcfg=GPTQ_CFG)
         P = qconv.make_plan(q4)
-        assert P.target == "qwen4:a-kf" and "pull request #76" in P.refusals[0], P.refusals
+        assert P.target == "qwen4:w4a16" and P.mode == "exact" and P.refusals, (P.target, P.refusals)
+        assert not any("pull request #76" in r for r in P.refusals), P.refusals
         q4b = os.path.join(td, "q4b")  # a BF16 Qwen4 source: fast mode needs the official checkpoint (R2)
         write_src(q4b, {"x": np.zeros(1, np.float32)}, TINY_Q4)
         P = qconv.make_plan(q4b)
@@ -826,15 +835,15 @@ def mtp_classification():
         for s in (".qweight", ".qzeros", ".scales"):
             q[f"mtp.layers.0.mlp.experts.{e}.down_proj{s}"] = "I32"
     q["mtp.layers.0.self_attn.q_proj.qweight"] = "I32"
-    cls, ref = qconv.classify_mtp(list(q), q.get, None)
-    assert len(ref) == 2 and all("pull request #76" in r for r in ref), ref  # one line per class, not per expert
-    cls, ref = qconv.classify_mtp(list(q), q.get, None, quant_mtp=True)
+    cls, ref = qconv.classify_mtp(list(q), q.get, None)  # (PR #76) quantized per-expert experts and q/k/v/o imported
     assert not ref and cls["mtp routed experts (W4A16 per expert)"] == 3, (cls, ref)
+    assert cls["mtp attention q / k / v / o (W4A16)"] == 1, cls
     bad = {"mtp.layers.0.mlp.shared_expert.up_proj.qweight": "I32", "mtp.layers.0.mlp.experts.gate_up_proj.qweight": "I32",
-           "mtp.norm.weight": "F8_E4M3"}
-    cls, ref = qconv.classify_mtp(list(bad), bad.get, None, quant_mtp=True)
+           "mtp.norm.weight": "F8_E4M3", "mtp.fc_hidden.qweight": "I32", "mtp.norm.bias": "F16"}
+    cls, ref = qconv.classify_mtp(list(bad), bad.get, None)
     txt = " | ".join(ref)
     assert "quantized MTP shared expert" in txt and "fused quantized MTP experts" in txt and "F8_E4M3" in txt, ref
+    assert "mtp.fc_hidden: quantized MTP fc" in txt and "mtp.norm.bias: F16" in txt, ref
     assert "no mtp.* tensors" in qconv.classify_mtp([], {}.get, None)[1][0]
 
 
@@ -883,7 +892,7 @@ def generated_config_never_keeps_base_id():
     assert cfg["quantization_config"]["config_groups"] == {"g": {"x": 1}} and cfg["qengine_quant"]["dense_gptq_int4_trunk"]
 
 
-def tiny_flash_autoround(d, expert16=False, shared_q=False, ngram="BF16", mtp_q=False, extra=None):
+def tiny_flash_autoround(d, expert16=False, shared_q=False, ngram="BF16", mtp_q=False, extra=None, q4=False, mtp16=True):
     P = "model.language_model."
     ts = {"lm_head.weight": _bf((16, 256)), P + "embed_tokens.weight": _bf((16, 256))}
     for L in range(2):
@@ -906,7 +915,7 @@ def tiny_flash_autoround(d, expert16=False, shared_q=False, ngram="BF16", mtp_q=
     ts["mtp.fc.weight"] = _bf((8, 8))
     for c, (N, K) in (("key_proj", (1024, 256)), ("value_proj", (256, 256))):
         ts[f"{P}layers.1.ple.{c}.weight"] = _bf((N, K))
-    for e in range(4):
+    for e in range(4 if mtp16 else 0):
         for nm, N, K in (("gate_proj", 128, 256), ("up_proj", 128, 256), ("down_proj", 256, 128)):
             ts[f"mtp.layers.0.mlp.experts.{e}.{nm}.weight"] = _bf((N, K))
     for nm, N, K in (("gate_proj", 128, 256), ("up_proj", 128, 256), ("down_proj", 256, 128)):
@@ -919,8 +928,13 @@ def tiny_flash_autoround(d, expert16=False, shared_q=False, ngram="BF16", mtp_q=
     if ngram != "BF16":
         shard = (shard, "F8_E4M3")
     ts[P + "layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"] = shard
-    write_src(d, ts, TINY_Q4 | {"model_type": "qwen4_exp", "text_config": TINY_Q4["text_config"] | {
-        "model_type": "qwen4_exp_text"}}, fn="model-00001-of-00001.safetensors", qcfg=GPTQ_CFG)
+    if ngram == "F8x128":  # a whole FP8 table (128 shards) with its F32 global scale (Qwen/Qwen4-35B-A3B-FP8 layout)
+        for i in range(1, 128):
+            ts[P + f"layers.1.ple.ple_embedding.ngram_embedding.shard_{i}.weight"] = shard
+        ts[P + "layers.1.ple.ple_embedding.ngram_embedding.weight_scale"] = np.array([0.5], np.float32)
+    cfg = TINY_Q4 if q4 else TINY_Q4 | {"model_type": "qwen4_exp", "text_config": TINY_Q4["text_config"] | {
+        "model_type": "qwen4_exp_text"}}
+    write_src(d, ts, cfg, fn="model-00001-of-00001.safetensors", qcfg=GPTQ_CFG)
 
 
 class TinyFN(families.QwenFlashNext):
@@ -960,11 +974,61 @@ def plan_flash_exact_and_refusals():
         d2 = _plan_tiny_fn(ok, "qfn:d2", {"qe_w8q": os.path.join(td, "missing")})
         assert any("qe_w8q" in r for r in d2.refusals), d2.refusals
         for kw, needle in (({"expert16": True}, "16-bit in the source"), ({"shared_q": True}, "quantized shared expert"),
-                           ({"ngram": "F8"}, "convert_ngram_fp8"), ({"mtp_q": True}, "pull request #76")):
+                           ({"ngram": "F8"}, "FP8 n-gram table: 1 shards"),
+                           ({"mtp_q": True}, "MTP routed experts: 11 of 12 matrices missing")):
             d = os.path.join(td, "x" + "".join(kw))
             tiny_flash_autoround(d, **kw)
             P = _plan_tiny_fn(d)
             assert any(needle in r for r in P.refusals), (kw, P.refusals)
+
+
+@case
+def plan_qwen4_w4a16_pr76():
+    """(PR #76 integration) a Qwen4 W4A16 export: default target qwen4:w4a16 (exact), quantized MTP experts repacked,
+    MTP q/k/v/o dequantized, PLE k/v BF16, an FP8 n-gram table converted by convert_ngram_fp8.py before the backend"""
+    _need_flash_backend()
+    with tempfile.TemporaryDirectory() as td:
+        mq = {}
+        for e in range(4):
+            for nm, N, K in (("gate_proj", 128, 256), ("up_proj", 128, 256), ("down_proj", 256, 128)):
+                t, _, _ = gptq_tensors(N, K)
+                mq.update({f"mtp.layers.0.mlp.experts.{e}.{nm}.{k}": v for k, v in t.items()})
+        t, _, _ = gptq_tensors(256, 256)
+        mq.update({f"mtp.layers.0.self_attn.q_proj.{k}": v for k, v in t.items()})
+        src = os.path.join(td, "q4")
+        tiny_flash_autoround(src, ngram="F8x128", q4=True, extra=mq, mtp16=False)
+        old = qconv.FAMILY_OF_TYPE
+        qconv.FAMILY_OF_TYPE = (("qwen4_moe", TinyQ4),)
+        try:
+            P = qconv.make_plan(src)
+        finally:
+            qconv.FAMILY_OF_TYPE = old
+        assert P.target == "qwen4:w4a16" and P.mode == "exact", (P.target, P.mode)
+        assert not P.refusals, P.refusals
+        cls = {c["class"]: c for c in P.classes}
+        assert cls["MTP routed experts (W4A16)"]["count"] == 12 and cls["MTP routed experts (W4A16)"]["lossless"]
+        assert cls["MTP attention q / k / v / o (W4A16)"]["method"] == "dequant-bf16"
+        assert cls["PLE key / value proj"]["method"] == "passthrough"
+        assert cls["n-gram table"]["method"].startswith("per-row int8") and not cls["n-gram table"]["lossless"]
+        steps = qconv.flash_steps(P, os.path.join(td, "o.partial"), {})
+        assert len(steps) == 2 and steps[0][0][1].endswith("convert_ngram_fp8.py"), steps
+        assert steps[0][0][steps[0][0].index("--out") + 1].endswith(os.path.join("o.partial", "ngram_int8.safetensors"))
+        argv, env = steps[1]
+        assert env.get("QE_NGRAM_EXTERNAL") == "1" and argv[1].endswith("convert_flash_next.py"), steps[1]
+        assert argv[argv.index("--keep-bf16") + 1] == "ple.key_proj,ple.value_proj" and "--int8" not in argv, argv
+        assert "--keep-bf16" not in qconv.flash_argv(src, "o", "qwen4:w4a16", {"dense_gptq": "/g"})
+        # BF16 MTP experts next to quantized ones (mixed), a wrong FP8 table shape and a quantized fc: refused
+        for kw, needle in (({"ngram": "F8"}, "FP8 n-gram table: 1 shards"), ({"extra": mq}, "MTP routed experts: mixed"),
+                           ({"extra": dict(mq, **{"mtp.fc_hidden.qweight": mq["mtp.layers.0.self_attn.q_proj.qweight"]})},
+                            "quantized MTP fc")):
+            d = os.path.join(td, "x" + str(len(needle)))
+            tiny_flash_autoround(d, q4=True, **kw)
+            qconv.FAMILY_OF_TYPE = (("qwen4_moe", TinyQ4),)
+            try:
+                R = qconv.make_plan(d)
+            finally:
+                qconv.FAMILY_OF_TYPE = old
+            assert any(needle in r for r in R.refusals), (kw, R.refusals)
 
 
 @case
@@ -999,18 +1063,128 @@ def _sha(p):
     return hashlib.sha256(open(p, "rb").read()).hexdigest()
 
 
+# [import-mtp-packed] the default keeps the quantized MTP down_proj packed: model.safetensors unchanged, a new
+# model_mtp.safetensors; --mtp-dequant (mtp_packed=False) gives the old bytes above
+GOLDEN_TINY_IMPORT_MTP_PACKED = "a817b8de3364fd4eb61795ce30ea0aaf2c276fb8dc19a636a42ea03abcb9c4d9"
+
+
 @case
 def import_27b_golden_sha256():
     with tempfile.TemporaryDirectory() as td:
         src, out = os.path.join(td, "src"), os.path.join(td, "out")
         tiny_src(src, rng=np.random.default_rng(1234))
-        families.import_27b(src, out, kv_from=None, verify=-1)
+        families.import_27b(src, out, kv_from=None, verify=-1, mtp_packed=False)
         for f, h in GOLDEN_TINY_IMPORT.items():
             assert _sha(os.path.join(out, f)) == h, f
-        P = qconv.make_plan(src, "q27:int4")
-        qconv.convert(P, os.path.join(td, "c"), {"verify": -1})
+        P = qconv.make_plan(src, "q27:int4", opts={"mtp_dequant": True})
+        qconv.convert(P, os.path.join(td, "c"), {"verify": -1, "mtp_dequant": True})
         for f, h in GOLDEN_TINY_IMPORT.items():
             assert _sha(os.path.join(td, "c", f)) == h, f
+        for d, kw in (("p", None), ("pc", {"verify": -1})):
+            o = os.path.join(td, d)
+            if kw is None:
+                families.import_27b(src, o, kv_from=None, verify=-1)
+            else:
+                qconv.convert(qconv.make_plan(src, "q27:int4"), o, kw)
+            assert _sha(os.path.join(o, "model.safetensors")) == GOLDEN_TINY_IMPORT["model.safetensors"], d
+            got = _sha(os.path.join(o, "model_mtp.safetensors"))
+            assert got == GOLDEN_TINY_IMPORT_MTP_PACKED, (d, got)
+
+
+MTP_SHAPES = {"mtp.fc": (256, 512), "mtp.layers.0.self_attn.q_proj": (1024, 256),
+              "mtp.layers.0.self_attn.k_proj": (256, 256), "mtp.layers.0.self_attn.v_proj": (256, 256),
+              "mtp.layers.0.self_attn.o_proj": (256, 512), "mtp.layers.0.mlp.gate_proj": (256, 256),
+              "mtp.layers.0.mlp.up_proj": (256, 256), "mtp.layers.0.mlp.down_proj": (256, 256)}
+
+
+def _mtp_src(d, quant):
+    """tiny 27B source whose MTP projections in `quant` are GPTQ 4-bit sym g128, the others BF16"""
+    tiny_src(d, mtp_q=False)
+    S = st.Source(os.path.join(d, "model.safetensors"))
+    ts = {k: ((S.get(k), "BF16") if S.dtype(k) == "BF16" else S.get(k)) for k in S.where}
+    S.close()
+    shp = MTP_SHAPES
+    for m, (N, K) in shp.items():
+        if m in quant:
+            t, _, _ = gptq_tensors(N, K)
+            ts.update({f"{m}.{k}": v for k, v in t.items()})
+        else:
+            ts[m + ".weight"] = (np.zeros((N, K), np.uint16), "BF16")
+    ts["mtp.norm.weight"] = (np.zeros(256, np.uint16), "BF16")
+    st.save_file(ts, os.path.join(d, "model.safetensors"))
+    return shp
+
+
+@case
+def import_27b_mtp_packed_groups():
+    """[import-mtp-packed] a group the engine loads as one matrix (q/k/v, gate/up) stays packed only when all of it is
+    quantized; the rest of the MTP layer is unaffected; the output passes verify and --check"""
+    A, M_ = "mtp.layers.0.self_attn.", "mtp.layers.0.mlp."
+    with tempfile.TemporaryDirectory() as td:
+        src, out = os.path.join(td, "src"), os.path.join(td, "out")
+        quant = {A + "q_proj", A + "k_proj", A + "o_proj", M_ + "gate_proj", M_ + "up_proj", M_ + "down_proj"}
+        _mtp_src(src, quant)  # v_proj 16-bit: q / k must be dequantized (one load_lin over q, k, v)
+        P = families.plan_27b(src)
+        assert set(P["mtp_keep"]) == {A + "o_proj", M_ + "gate_proj", M_ + "up_proj", M_ + "down_proj"}, P["mtp_keep"]
+        assert set(P["deq"]) == {A + "q_proj", A + "k_proj"} and "v_proj is 16-bit" in P["mtp_notes"][A + "q_proj"]
+        P["S"].close()
+        rec = families.import_27b(src, out, kv_from=None, verify=0)
+        assert sorted(rec["mtp_packed"]) == sorted({A + "o_proj", M_ + "gate_proj", M_ + "up_proj", M_ + "down_proj"})
+        assert sorted(rec["dequantized_to_bf16"]) == [A + "k_proj", A + "q_proj"]
+        M = st.Source(os.path.join(out, "model_mtp.safetensors"))
+        for m in (A + "q_proj", A + "k_proj", A + "v_proj", "mtp.fc"):
+            assert M.dtype(m + ".weight") == "BF16" and m + ".weight_packed" not in M, m
+        for m in rec["mtp_packed"]:
+            assert M.dtype(m + ".weight_packed") == "I32" and M.dtype(m + ".weight_scale") == "BF16" and m + ".weight" not in M
+        M.close()
+        assert not qverify.verify(out, log=lambda *a: None, full=True).errors
+        res = families.check_27b(out, src, -1)
+        assert len(res) == 13 + 4 and all(r[1] for r in res)
+        # the plan of qengine-convert says so
+        Pl = qconv.make_plan(src, "q27:int4")
+        row = next(c for c in Pl.classes if c["class"].startswith("MTP projections"))
+        assert row["count"] == 4 and row["method"] == "repack-grid, scales->bf16", row
+        # mtp_packed=False: every quantized MTP projection BF16, as before
+        o2 = os.path.join(td, "o2")
+        rec2 = families.import_27b(src, o2, kv_from=None, verify=0, mtp_packed=False)
+        assert rec2["mtp_packed"] == {} and len(rec2["dequantized_to_bf16"]) == 6
+        M = st.Source(os.path.join(o2, "model_mtp.safetensors"))
+        assert not any(k.endswith(".weight_packed") for k in M.where)
+        M.close()
+    with tempfile.TemporaryDirectory() as td:  # the whole head quantized: all 8 kept
+        src = os.path.join(td, "src")
+        shp = _mtp_src(src, set(MTP_SHAPES))
+        P = families.plan_27b(src)
+        assert set(P["mtp_keep"]) == set(shp) and not P["deq"] and not P["mtp_notes"]
+        P["S"].close()
+
+
+@case
+def import_27b_mtp_8bit_dequantized():
+    """[import-mtp-packed] an 8-bit (compressed-tensors) MTP projection is not what the packed MTP path reads: BF16"""
+    P_ = "model.language_model."
+    with tempfile.TemporaryDirectory() as td:
+        src, out = os.path.join(td, "src"), os.path.join(td, "out")
+        ts = {"lm_head.weight": (np.zeros((256, 256), np.uint16), "BF16"),
+              P_ + "embed_tokens.weight": (np.zeros((256, 256), np.uint16), "BF16")}
+        for L, kind in enumerate(TINY["text_config"]["layer_types"]):
+            for m, (N, K) in SHAPES.items():
+                if (m.startswith("self_attn") and kind != "full_attention") or (m.startswith("linear_attn") and kind == "full_attention"):
+                    continue
+                t, _, _ = ct_tensors(N, K, bits=8)
+                ts.update({f"{P_}layers.{L}.{m}.{k}": v for k, v in t.items()})
+        t, _, _ = ct_tensors(256, 256, bits=8)
+        ts.update({f"mtp.layers.0.mlp.down_proj.{k}": v for k, v in t.items()})
+        ts["mtp.fc.weight"] = (np.zeros((256, 512), np.uint16), "BF16")
+        c8 = json.loads(json.dumps(CT_CFG))
+        c8["config_groups"]["group_0"]["weights"]["num_bits"] = 8
+        write_src(src, ts, TINY, qcfg=c8)
+        rec = families.import_27b(src, out, kv_from=None, verify=0)
+        assert rec["mtp_packed"] == {} and list(rec["dequantized_to_bf16"]) == ["mtp.layers.0.mlp.down_proj"]
+        assert "8-bit" in rec["mtp_dequantized_why"]["mtp.layers.0.mlp.down_proj"]
+        M = st.Source(os.path.join(out, "model_mtp.safetensors"))
+        assert M.dtype("mtp.layers.0.mlp.down_proj.weight") == "BF16"
+        M.close()
 
 
 @case
@@ -4594,6 +4768,509 @@ def assets_bases_ids_and_public_excludes():
                              {"file": "the report's chat probes (built in)", "sha256": "3"}])
     assert [e["file"] for e in ex] == ["an evaluation case file (sha256 only)", "all-cases.json",
                                        "the report's chat probes (built in)"] and [e["sha256"] for e in ex] == ["1", "2", "3"]
+
+
+# ---------------------------------------------------------------- tools/convert_flash_next.py / convert_ngram_fp8.py
+# (need torch, as the converter does; skipped without it)
+try:
+    import contextlib
+    import io
+    import subprocess
+    import torch  # noqa: F401
+    import convert_flash_next as cfn
+except ImportError:
+    cfn = None
+
+
+def converter_case(fn):
+    if cfn is None:
+        print(f"skip {fn.__name__} (no torch)")
+        return fn
+
+    def run():  # the converter refuses with SystemExit: a failed case, not the end of the run
+        try:
+            fn()
+        except SystemExit as ex:
+            raise AssertionError(f"SystemExit: {ex}") from None
+    run.__name__ = fn.__name__
+    case(run)
+    return fn
+
+
+class TinyQwen4(families.Qwen4_35B):
+    """Qwen4-35B-A3B names with 4 experts, H 256, I 128 (the converter's module constants are patched to these)"""
+    NE, H, I = 4, 256, 128
+    LAYERS = 1
+
+
+@contextlib.contextmanager
+def tiny_converter():
+    f = TinyQwen4()
+    new = {"FAM": f, "NE": f.NE, "H": f.H, "I": f.I, "P": f.P, "GPTQ_DENSE": f.GPTQ_DENSE, "RTN_BF16": f.RTN_BF16}
+    old = {k: getattr(cfn, k) for k in new}
+    for k, v in new.items():
+        setattr(cfn, k, v)
+    try:
+        yield f
+    finally:
+        for k, v in old.items():
+            setattr(cfn, k, v)
+
+
+Q4_CFG = {"model_type": "qwen4_moe", "text_config": {"model_type": "qwen4_moe_text"}}
+Q4_ATTN = {"q_proj": (512, 256), "k_proj": (128, 256), "v_proj": (128, 256), "o_proj": (256, 256)}
+
+
+def bf16_rand(*shape):
+    return st.f32_to_bf16((RNG.standard_normal(shape) * 0.02).astype(np.float32)), "BF16"
+
+
+def mtp_src(d, qkvo=(), edit=None):
+    """a tiny Qwen4 source: the trunk's full-attention q/k/v/o (BF16, they fix the MTP shapes) and an MTP layer with
+    quantized per-expert experts (auto_gptq v1, negative fp16 scales), a BF16 shared expert, q/k/v/o (quantized: qkvo),
+    fc_*, router and a norm. edit(ts) changes the tensors before they are written. Returns {(e, m): (tensors, q, s)}."""
+    f = TinyQwen4
+    ts, ref = {}, {}
+    for m, (n, k) in Q4_ATTN.items():
+        ts[f"{f.P}layers.0.self_attn.{m}.weight"] = bf16_rand(n, k)
+    for e in range(f.NE):
+        for m, (n, k) in (("gate_proj", (f.I, f.H)), ("up_proj", (f.I, f.H)), ("down_proj", (f.H, f.I))):
+            t, q, s = gptq_tensors(n, k)
+            ts.update({f"mtp.layers.0.mlp.experts.{e}.{m}.{x}": v for x, v in t.items()})
+            ref[(e, m)] = (t, q, s)
+    for m, (n, k) in (("gate_proj", (f.I, f.H)), ("up_proj", (f.I, f.H)), ("down_proj", (f.H, f.I))):
+        ts[f"mtp.layers.0.mlp.shared_expert.{m}.weight"] = bf16_rand(n, k)
+    for m, (n, k) in Q4_ATTN.items():
+        if m in qkvo:
+            t, q, s = gptq_tensors(n, k)
+            ts.update({f"mtp.layers.0.self_attn.{m}.{x}": v for x, v in t.items()})
+            ref[("attn", m)] = (t, q, s)
+        else:
+            ts[f"mtp.layers.0.self_attn.{m}.weight"] = bf16_rand(n, k)
+    ts["mtp.fc_embedding.weight"], ts["mtp.fc_hidden.weight"] = bf16_rand(256, 256), bf16_rand(256, 256)
+    ts["mtp.layers.0.mlp.gate.weight"] = bf16_rand(f.NE, 256)
+    ts["mtp.layers.0.input_layernorm.weight"] = (st.f32_to_bf16(np.ones(256, np.float32)), "BF16")
+    if edit:
+        edit(ts)
+    write_src(d, ts, Q4_CFG, qcfg=GPTQ_CFG)
+    return ref
+
+
+class NoPool:
+    """stands in for main()'s worker pool: every run_main call expects a refusal or --config-only, so reaching the pool
+    fails the case at once (a forked worker of this torch process could hang instead)"""
+    def __init__(self, *a, **k):
+        raise AssertionError("main() reached the worker pool: a refusal or --config-only was expected")
+
+
+def run_main(src, dst, *extra):
+    """convert_flash_next.main() on src -> dst: (SystemExit message or None, stdout). QE_NGRAM_EXTERNAL from the shell is
+    set aside (the fixtures have no n-gram table)"""
+    argv, out, ng, pool = sys.argv, io.StringIO(), os.environ.pop("QE_NGRAM_EXTERNAL", None), cfn.ProcessPoolExecutor
+    sys.argv = ["convert_flash_next.py", "--src", src, "--dst", dst, "--workers", "1", "--layers", "0", *extra]
+    cfn.ProcessPoolExecutor = NoPool
+    try:
+        with contextlib.redirect_stdout(out):
+            cfn.main()
+        return None, out.getvalue()
+    except SystemExit as ex:
+        return str(ex), out.getvalue()
+    finally:
+        sys.argv, cfn.ProcessPoolExecutor = argv, pool
+        if ng is not None:
+            os.environ["QE_NGRAM_EXTERNAL"] = ng
+
+
+def gptq_ref_dequant(q, s):
+    """the codes q [N, K] times the group scales s [K/128, N] -> fp32 [N, K]"""
+    return (q * np.repeat(s.T, 128, axis=1)).astype(np.float32)
+
+
+@converter_case
+def mtp_quantized_repack_bitexact():
+    with tiny_converter() as f, tempfile.TemporaryDirectory() as td:
+        src, dst, d0 = (os.path.join(td, x) for x in ("src", "dst", "d0"))
+        ref = mtp_src(src)
+        os.makedirs(dst)
+        _, _, stats, _ = cfn.conv_mtp((src, dst, 2))
+        assert stats["mtp.experts_bitexact"] is True and stats["mtp.experts_verified"] == 6, stats
+        O = st.Source(os.path.join(dst, "mtp-int4.safetensors"))
+        pre = "mtp.layers.0.mlp.experts."
+        gq, gs = O.get(pre + "gate_up_proj.weight_packed"), O.get(pre + "gate_up_proj.weight_scale")
+        dq, ds = O.get(pre + "down_proj.weight_packed"), O.get(pre + "down_proj.weight_scale")
+        for e in range(f.NE):  # the source words and fp16 scales as they are (transposed), negative scales included
+            for m, qq, ss, r0 in (("gate_proj", gq, gs, 0), ("up_proj", gq, gs, f.I), ("down_proj", dq, ds, 0)):
+                t, q, s = ref[(e, m)]
+                n = q.shape[0]
+                assert np.array_equal(qq[e, r0:r0 + n], t["qweight"].T), (e, m)
+                assert np.array_equal(ss[e, r0:r0 + n].view(np.uint16), t["scales"].T.view(np.uint16)), (e, m)
+                mine = cfn.dequant_ours(torch.from_numpy(np.ascontiguousarray(qq[e, r0:r0 + n])),
+                                        torch.from_numpy(np.ascontiguousarray(ss[e, r0:r0 + n]))).numpy()
+                assert np.array_equal(mine, gptq_ref_dequant(q, s)), (e, m)
+        assert (gs.astype(np.float32) < 0).any(), "the fixture has no negative scale"
+        os.makedirs(d0)
+        _, _, st0, _ = cfn.conv_mtp((src, d0, 0))
+        assert st0["mtp.experts_bitexact"] == "not checked" and st0["mtp.experts_verified"] == 0, st0
+
+
+@converter_case
+def mtp_bf16_writes_bf16_qkvo_and_shared_names_match():
+    with tiny_converter(), tempfile.TemporaryDirectory() as td:
+        src, dst = os.path.join(td, "src"), os.path.join(td, "dst")
+        ref = mtp_src(src, qkvo=("q_proj", "k_proj", "v_proj", "o_proj"))
+        os.makedirs(dst)
+        cfn.conv_mtp_bf16((src, dst))
+        cfn.conv_mtp((src, dst, 1))
+        A = st.Source(os.path.join(dst, "mtp.safetensors"))
+        B = st.Source(os.path.join(dst, "mtp-int4.safetensors"))
+        for m in Q4_ATTN:
+            k = f"mtp.layers.0.self_attn.{m}.weight"
+            _, q, s = ref[("attn", m)]
+            assert A.dtype(k) == "BF16" and np.array_equal(A.get(k).view(np.uint16), st.f32_to_bf16(gptq_ref_dequant(q, s))), m
+            assert f"mtp.layers.0.self_attn.{m}.weight_packed" not in B, f"an INT4 copy of the quantized {m}"
+        assert not any(".mlp.experts." in k for k in A.where), "quantized MTP experts in mtp.safetensors"
+        both = sorted(set(A.where) & set(B.where))
+        assert both, "no tensor in both files"
+        for k in both:
+            assert A.dtype(k) == B.dtype(k) and A.get(k).tobytes() == B.get(k).tobytes(), k
+
+
+@converter_case
+def converter_refuses_before_writing():
+    P_MTP = "mtp.layers.0."
+
+    def shared_q(ts):
+        del ts[P_MTP + "mlp.shared_expert.gate_proj.weight"]
+        t, _, _ = gptq_tensors(128, 256)
+        ts.update({f"{P_MTP}mlp.shared_expert.gate_proj.{x}": v for x, v in t.items()})
+
+    def fused_q(ts):
+        for k in [k for k in ts if k.startswith(P_MTP + "mlp.experts.")]:
+            del ts[k]
+        t, _, _ = gptq_tensors(256, 256)
+        ts.update({f"{P_MTP}mlp.experts.gate_up_proj.{x}": v for x, v in t.items()})
+
+    def fc_q(ts):
+        del ts["mtp.fc_embedding.weight"]
+        t, _, _ = gptq_tensors(256, 256)
+        ts.update({f"mtp.fc_embedding.{x}": v for x, v in t.items()})
+
+    def orphan(ts):
+        ts[P_MTP + "self_attn.q_proj.scales"] = np.zeros((2, 512), np.float16)
+
+    def expert_shape(ts):
+        t, _, _ = gptq_tensors(128, 128)  # gate_proj with K 128 instead of H 256
+        ts.update({f"{P_MTP}mlp.experts.1.gate_proj.{x}": v for x, v in t.items()})
+
+    def attn_shape(ts):
+        del ts[P_MTP + "self_attn.q_proj.weight"]
+        t, _, _ = gptq_tensors(256, 256)  # q_proj with N 256, the trunk's is 512
+        ts.update({f"{P_MTP}self_attn.q_proj.{x}": v for x, v in t.items()})
+
+    def incomplete(ts):
+        for x in ("qweight", "qzeros", "scales"):
+            del ts[f"{P_MTP}mlp.experts.3.down_proj.{x}"]
+
+    def other_q(ts):  # a quantized MTP router
+        del ts[P_MTP + "mlp.gate.weight"]
+        ts.update({f"{P_MTP}mlp.gate.{x}": v for x, v in gptq_tensors(128, 256)[0].items()})
+
+    def mixed_fused(ts):  # quantized per-expert experts and a fused BF16 down_proj
+        ts[P_MTP + "mlp.experts.down_proj"] = bf16_rand(TinyQwen4.NE, TinyQwen4.H, TinyQwen4.I)
+
+    def fused_half(ts):  # fused BF16 experts: down_proj without gate_up_proj
+        for k in [k for k in ts if k.startswith(P_MTP + "mlp.experts.")]:
+            del ts[k]
+        ts[P_MTP + "mlp.experts.down_proj"] = bf16_rand(TinyQwen4.NE, TinyQwen4.H, TinyQwen4.I)
+
+    def both(ts):  # q_proj as .weight and as .qweight
+        ts.update({f"{P_MTP}self_attn.q_proj.{x}": v for x, v in gptq_tensors(512, 256)[0].items()})
+
+    def expert_name(ts):  # experts.01 next to experts.1
+        ts.update({f"{P_MTP}mlp.experts.01.gate_proj.{x}": v for x, v in gptq_tensors(128, 256)[0].items()})
+
+    def attn_rank(ts):  # a 3-D k_proj.qweight
+        del ts[P_MTP + "self_attn.k_proj.weight"]
+        t = gptq_tensors(128, 256)[0]
+        t["qweight"] = t["qweight"][None]
+        ts.update({f"{P_MTP}self_attn.k_proj.{x}": v for x, v in t.items()})
+
+    def expert_ne(ts):  # experts.4 with NE 4
+        ts.update({f"{P_MTP}mlp.experts.4.gate_proj.{x}": v for x, v in gptq_tensors(128, 256)[0].items()})
+
+    def f32_scales(ts):
+        ts.update({f"{P_MTP}mlp.experts.2.up_proj.{x}": v for x, v in gptq_tensors(128, 256, scale_dtype=np.float32)[0].items()})
+
+    def no_trunk_ref(ts):  # a quantized MTP q_proj, and no trunk q_proj to compare it with
+        del ts[TinyQwen4.P + "layers.0.self_attn.q_proj.weight"], ts[P_MTP + "self_attn.q_proj.weight"]
+        ts.update({f"{P_MTP}self_attn.q_proj.{x}": v for x, v in gptq_tensors(512, 256)[0].items()})
+
+    def fused_shape(ts):  # fused BF16 experts, gate_up_proj [NE, I, H] instead of [NE, 2I, H]
+        for k in [k for k in ts if k.startswith(P_MTP + "mlp.experts.")]:
+            del ts[k]
+        ts[P_MTP + "mlp.experts.gate_up_proj"] = bf16_rand(TinyQwen4.NE, TinyQwen4.I, TinyQwen4.H)
+        ts[P_MTP + "mlp.experts.down_proj"] = bf16_rand(TinyQwen4.NE, TinyQwen4.H, TinyQwen4.I)
+
+    def no_shared(ts):
+        del ts[P_MTP + "mlp.shared_expert.down_proj.weight"]
+
+    def mtp_f16(ts):  # an F16 MTP norm: the engine would read it as BF16
+        ts[P_MTP + "input_layernorm.weight"] = np.ones(256, np.float16)
+
+    def mtp_f32(ts):
+        ts["mtp.fc_embedding.weight"] = (RNG.standard_normal((256, 256)) * 0.02).astype(np.float32)
+
+    def trunk_e16(ts):  # a BF16 routed expert in the trunk: no RTN route for routed experts
+        ts[TinyQwen4.P + "layers.0.mlp.experts.0.gate_proj.weight"] = bf16_rand(TinyQwen4.I, TinyQwen4.H)
+
+    def trunk_fused(ts):  # fused BF16 trunk experts
+        ts[TinyQwen4.P + "layers.0.mlp.experts.gate_up_proj"] = bf16_rand(TinyQwen4.NE, 2 * TinyQwen4.I, TinyQwen4.H)
+        ts[TinyQwen4.P + "layers.0.mlp.experts.down_proj"] = bf16_rand(TinyQwen4.NE, TinyQwen4.H, TinyQwen4.I)
+
+    with tiny_converter(), tempfile.TemporaryDirectory() as td:
+        for i, (name, edit, needle) in enumerate((
+                ("expert ne", expert_ne, "experts.4.gate_proj: expert 4, the family has experts 0..3"),
+                ("f32 scales", f32_scales, "experts.2.up_proj.scales: F32, the expert kernels read fp16 scales"),
+                ("no trunk ref", no_trunk_ref, "the trunk has no self_attn.q_proj to check its shape against"),
+                ("fused shape", fused_shape, "experts.gate_up_proj: [4, 128, 256], fused MTP experts need [4, 256, 256]"),
+                ("no shared", no_shared, "shared_expert.down_proj.weight: missing"),
+                ("shared", shared_q, "quantized MTP shared expert"), ("fused", fused_q, "fused quantized"),
+                ("fc", fc_q, "fc_embedding"), ("orphan", orphan, "without its .qweight"),
+                ("expert shape", expert_shape, "experts.1.gate_proj: [N, K] = [128, 128]"),
+                ("attn shape", attn_shape, "the trunk's self_attn.q_proj is [512, 256]"),
+                ("incomplete", incomplete, "incomplete"),
+                ("other", other_q, "mlp.gate: a quantized MTP tensor this converter does not handle"),
+                ("mixed fused", mixed_fused, "both quantized and 16-bit in the source (e.g. mtp.layers.0.mlp.experts.down_proj)"),
+                ("fused half", fused_half, "experts.gate_up_proj: missing, fused MTP experts need"),
+                ("both", both, "self_attn.q_proj: both .weight and .qweight"),
+                ("expert name", expert_name, "experts.01.gate_proj: expert 01, the family has experts 0..3"),
+                ("attn rank", attn_rank, "not GPTQ int32 packing"),
+                ("mtp f16", mtp_f16, "mtp.layers.0.input_layernorm.weight: F16 in the source, the engine reads MTP tensors as BF16"),
+                ("mtp f32", mtp_f32, "mtp.fc_embedding.weight: F32 in the source, the engine reads MTP tensors as BF16"),
+                ("trunk e16", trunk_e16, "layers.0.mlp.experts.0.gate_proj.weight: 16-bit routed experts in the source (1 tensors)"),
+                ("trunk fused", trunk_fused, "layers.0.mlp.experts.down_proj: 16-bit routed experts in the source (2 tensors)"))):
+            src, dst = os.path.join(td, f"s{i}"), os.path.join(td, f"d{i}")
+            mtp_src(src, edit=edit)
+            msg, _ = run_main(src, dst)
+            assert msg and needle in msg, (name, msg)
+            assert not os.path.exists(dst), (name, "files written before the refusal")
+        # --mtp-int4 on an MTP block without experts; --skip-mtp leaves the MTP block out of the checks
+        src, dst = os.path.join(td, "s_nx"), os.path.join(td, "d_nx")
+        mtp_src(src, edit=lambda ts: [ts.pop(k) for k in [k for k in ts if k.startswith(P_MTP + "mlp.experts.")]])
+        msg, _ = run_main(src, dst, "--mtp-int4")
+        assert msg and "--mtp-int4: the source has no MTP experts;" in msg and not os.path.exists(dst), msg
+        src, dst = os.path.join(td, "s_sk"), os.path.join(td, "d_sk")
+        mtp_src(src, edit=both)
+        msg, _ = run_main(src, dst, "--skip-mtp", "--config-only")
+        assert msg is None, msg
+        # 16-bit routed experts with --experts-gptq: the calibrated files replace them, nothing refused
+        src, dst = os.path.join(td, "s_eg"), os.path.join(td, "d_eg")
+        mtp_src(src, edit=trunk_fused)
+        msg, _ = run_main(src, dst, "--experts-gptq", os.path.join(td, "experts_calib"), "--config-only")
+        assert msg is None, msg
+        qq = json.load(open(os.path.join(dst, "config.json")))["qengine_quant"]
+        assert qq["experts"] == "linked per-layer files from experts_calib", qq["experts"]
+        # quantized MTP experts without --mtp-int4: implied (the only output the Qwen4 server can load), with a log line
+        src, dst = os.path.join(td, "s_ok"), os.path.join(td, "d_ok")
+        mtp_src(src, qkvo=("q_proj",))
+        msg, out = run_main(src, dst, "--config-only")
+        assert msg is None and "--mtp-int4 implied" in out, (msg, out)
+        qq = json.load(open(os.path.join(dst, "config.json")))["qengine_quant"]
+        assert qq["mtp.experts"].startswith("INT4: the source grid repacked losslessly"), qq
+        assert qq["mtp.self_attn.q_proj"].startswith("BF16 dequantized from the source INT4"), qq
+        assert qq["mtp.self_attn.k_proj"].startswith("BF16 passed through"), qq
+
+        def fused_bf16(ts):  # BF16 fused MTP experts (no quantized ones)
+            for k in [k for k in ts if k.startswith(P_MTP + "mlp.experts.")]:
+                del ts[k]
+            ts[P_MTP + "mlp.experts.gate_up_proj"] = bf16_rand(TinyQwen4.NE, 2 * TinyQwen4.I, TinyQwen4.H)
+            ts[P_MTP + "mlp.experts.down_proj"] = bf16_rand(TinyQwen4.NE, TinyQwen4.H, TinyQwen4.I)
+        src = os.path.join(td, "s_bf")
+        mtp_src(src, edit=fused_bf16)
+        for extra, want in ((("--mtp-int4",), "INT4: RTN from 16-bit (the fused source split per expert) (mtp-int4.safetensors, "
+                             "fp16 scales); the BF16 experts also in mtp.safetensors"), ((), "BF16 split per expert (mtp.safetensors)")):
+            dst = os.path.join(td, "d_bf" + str(len(extra)))
+            msg, out = run_main(src, dst, "--config-only", *extra)
+            qq = json.load(open(os.path.join(dst, "config.json")))["qengine_quant"]
+            assert msg is None and "implied" not in out and qq["mtp.experts"] == want, (extra, msg, qq.get("mtp.experts"))
+
+
+def trunk_src(d, edit=None):
+    """a tiny Qwen4 trunk layer 0: quantized routed experts, a BF16 shared expert and a norm (no MTP)"""
+    f = TinyQwen4
+    ts = {}
+    for e in range(f.NE):
+        for m, (n, k) in (("gate_proj", (f.I, f.H)), ("up_proj", (f.I, f.H)), ("down_proj", (f.H, f.I))):
+            t, _, _ = gptq_tensors(n, k)
+            ts.update({f"{f.P}layers.0.mlp.experts.{e}.{m}.{x}": v for x, v in t.items()})
+    for m, (n, k) in (("gate_proj", (f.I, f.H)), ("up_proj", (f.I, f.H)), ("down_proj", (f.H, f.I))):
+        ts[f"{f.P}layers.0.mlp.shared_expert.{m}.weight"] = bf16_rand(n, k)
+    ts[f"{f.P}layers.0.input_layernorm.weight"] = (st.f32_to_bf16(np.ones(256, np.float32)), "BF16")
+    if edit:
+        edit(ts)
+    write_src(d, ts, Q4_CFG, qcfg=GPTQ_CFG)
+
+
+@converter_case
+def trunk_verify0_and_orphans():
+    with tiny_converter() as f, tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "src")
+        trunk_src(src)
+        for nv, want in ((2, True), (0, "not checked")):
+            dst = os.path.join(td, f"d{nv}")
+            os.makedirs(dst)
+            _, _, _, stats, _ = cfn.conv_layer((0, src, dst, nv, "", "", (), ()))
+            assert stats["experts_bitexact"] == want and stats["experts_verified"] == 3 * nv, (nv, stats)
+        gdn = f"{f.P}layers.0.linear_attn.out_proj"
+
+        def shared_q(ts):  # a quantized trunk shared expert
+            del ts[f"{f.P}layers.0.mlp.shared_expert.up_proj.weight"]
+            ts.update({f"{f.P}layers.0.mlp.shared_expert.up_proj.{x}": v for x, v in gptq_tensors(128, 256)[0].items()})
+
+        def act_order(ts):  # a quantized GDN out_proj with a reversed g_idx
+            ts.update({f"{gdn}.{x}": v for x, v in gptq_tensors(256, 256)[0].items()})
+            ts[gdn + ".g_idx"] = (np.arange(256) // 128)[::-1].astype(np.int32)
+
+        for i, (name, edit, needle) in enumerate((
+                ("orphan", lambda ts: ts.__setitem__(gdn + ".scales", np.zeros((2, 256), np.float16)),
+                 "out_proj.scales: a GPTQ tensor without its .qweight"),
+                ("shared q", shared_q, "shared_expert.up_proj: quantized in the source"),
+                ("base q", lambda ts: ts.update({f"lm_head.{x}": v for x, v in gptq_tensors(128, 256)[0].items()}),
+                 "lm_head: quantized in the source, not handled by this converter (only decoder layers"),
+                ("base orphan", lambda ts: ts.__setitem__("lm_head.scales", np.zeros((2, 256), np.float16)),
+                 "lm_head.scales: a GPTQ tensor without its .qweight"),
+                ("expert 4", lambda ts: ts.update({f"{f.P}layers.0.mlp.experts.4.gate_proj.{x}": v
+                                                   for x, v in gptq_tensors(128, 256)[0].items()}),
+                 "experts.4.gate_proj: expert 4, the family has experts 0..3"),
+                ("act order", act_order, "out_proj.g_idx: act-order"),
+                ("v2 zeros", lambda ts: ts.update({f"{gdn}.{x}": v for x, v in gptq_tensors(256, 256, zero=9)[0].items()}),
+                 "out_proj: qzeros 0x88888888 (zero 8 stored as is): GPTQ v2 packing"))):
+            s2, d2 = os.path.join(td, f"s_r{i}"), os.path.join(td, f"d_r{i}")
+            trunk_src(s2, edit=edit)
+            msg, _ = run_main(s2, d2, "--skip-mtp")
+            assert msg and needle in msg, (name, msg)
+            assert not os.path.exists(d2), (name, "files written before the refusal")
+        try:  # the last check on each written file also knows .scales
+            cfn.assert_no_gptq({"lm_head.scales": None}, "base.safetensors")
+        except SystemExit as ex:
+            assert "lm_head.scales" in str(ex), ex
+        else:
+            raise AssertionError("assert_no_gptq passed lm_head.scales")
+        # a source without an MTP block: --mtp-int4 refused, no MTP entries in config.json otherwise
+        msg, _ = run_main(src, os.path.join(td, "d_m4"), "--mtp-int4")
+        assert msg and "--mtp-int4: the source has no MTP experts (no mtp.* tensors)" in msg and not os.path.exists(os.path.join(td, "d_m4")), msg
+        msg, _ = run_main(src, os.path.join(td, "d_nm"), "--config-only")
+        qq = json.load(open(os.path.join(td, "d_nm", "config.json")))["qengine_quant"]
+        assert msg is None and not any(k.startswith("mtp.") for k in qq), (msg, qq)
+        assert qq["ngram_table"] == "the source's BF16 shards, linked", qq["ngram_table"]
+        # config.json names what conv_layer does to a sym g128 GDN projection, with and without --dense-gptq
+        s3 = os.path.join(td, "s_gdn")
+        trunk_src(s3, edit=lambda ts: ts.update({f"{gdn}.{x}": v for x, v in gptq_tensors(256, 256)[0].items()}))
+        for extra, want in (((), "INT4: the source grid repacked (bf16 scales)"),
+                            (("--dense-gptq", os.path.join(td, "none")), "calibrated GPTQ INT4 (--dense-gptq) where its files "
+                             "carry it, else INT4: the source grid repacked (bf16 scales)")):
+            d3 = os.path.join(td, "d_gdn" + str(len(extra)))
+            msg, _ = run_main(s3, d3, "--skip-mtp", "--config-only", *extra)
+            qq = json.load(open(os.path.join(d3, "config.json")))["qengine_quant"]
+            assert msg is None and qq["linear_attn.out_proj"] == want, (extra, msg, qq.get("linear_attn.out_proj"))
+
+
+@converter_case
+def keep_bf16_ple_qwen4_only():
+    ple = ("ple.key_proj", "ple.value_proj")
+    cfn.check_lists(ple, (), families.Qwen4_35B())
+    for keep, fam in ((ple, families.QwenFlashNext()), (("ple.key_proj",), families.Qwen4_35B())):
+        try:
+            cfn.check_lists(keep, (), fam)
+        except SystemExit as ex:
+            assert "--keep-bf16" in str(ex), ex
+            continue
+        raise AssertionError(f"--keep-bf16 {keep} accepted on {fam.name}")
+    with tiny_converter(), tempfile.TemporaryDirectory() as td:  # the same through main(), before anything is written
+        src = os.path.join(td, "src")
+        trunk_src(src)
+        msg, _ = run_main(src, os.path.join(td, "d4"), "--skip-mtp", "--config-only", "--keep-bf16", ",".join(ple))
+        assert msg is None, msg
+        cfn.FAM = families.QwenFlashNext()  # tiny_converter() puts the Qwen4 family back
+        msg, _ = run_main(src, os.path.join(td, "dfn"), "--skip-mtp", "--config-only", "--keep-bf16", ",".join(ple))
+        assert msg and "--keep-bf16" in msg and not os.path.exists(os.path.join(td, "dfn")), msg
+
+
+def run_ngram_tool(model, out, layout=None):
+    """tools/convert_ngram_fp8.py --model model --out out in a subprocess; layout (rows, dim) is added to its known
+    layouts first (the real tables are 26-52 GB). python -c, not the script: its spawn workers re-import the main module"""
+    tools = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tools")
+    code = ("import sys; sys.path.insert(0, %r); import convert_ngram_fp8 as m; " % tools +
+            ("m.LAYOUTS[%r] = 'test'; " % (layout,) if layout else "") + "m.main()")
+    return subprocess.run([sys.executable, "-c", code, "--model", model, "--out", out, "--workers", "2"],
+                          capture_output=True, text=True)
+
+
+def ngram_model(d, rows, dim, scale):
+    """an FP8 n-gram table of 128 random [rows, dim] shards (no NaN codes) and a BF16 global scale; returns the shards"""
+    pre = "model.language_model.layers.1.ple.ple_embedding."
+    raw = []
+    for i in range(128):
+        b = RNG.integers(0, 256, size=(rows, dim), dtype=np.uint8)
+        b[(b & 0x7F) == 0x7F] = 0x3C  # no NaN codes (S.1111.111)
+        raw.append(b)
+    ts = {f"{pre}ngram_embedding.shard_{i}.weight": (raw[i], "F8_E4M3") for i in range(128)}
+    ts[f"{pre}ngram_embedding.weight_scale"] = (st.f32_to_bf16(np.array([scale], np.float32)), "BF16")
+    os.makedirs(d)
+    st.save_file(ts, os.path.join(d, "ng.safetensors"))
+    json.dump({"weight_map": {k: "ng.safetensors" for k in ts}}, open(os.path.join(d, "model.safetensors.index.json"), "w"))
+    return raw
+
+
+@converter_case
+def ngram_fp8_matches_numpy():
+    rows, dim, pre = 24, 16, "model.language_model.layers.1.ple.ple_embedding."
+    with tempfile.TemporaryDirectory() as td:
+        model, out = os.path.join(td, "m"), os.path.join(td, "ngram_int8.safetensors")
+        raw = []
+        for i in range(128):
+            b = RNG.integers(0, 256, size=(rows, dim), dtype=np.uint8)
+            b[(b & 0x7F) == 0x7F] = 0x3C  # no NaN codes (S.1111.111)
+            if i == 0:
+                b[0] = 0  # an all-zero row: scale 1
+            raw.append(b)
+        g = st.f32_to_bf16(np.array([0.37], np.float32))
+        ts = {f"{pre}ngram_embedding.shard_{i}.weight": (raw[i], "F8_E4M3") for i in range(128)}
+        ts[f"{pre}ngram_embedding.weight_scale"] = (g, "BF16")
+        os.makedirs(model)
+        st.save_file(ts, os.path.join(model, "ng.safetensors"))
+        json.dump({"weight_map": {k: "ng.safetensors" for k in ts}}, open(os.path.join(model, "model.safetensors.index.json"), "w"))
+        r = run_ngram_tool(model, out, (rows, dim))
+        assert r.returncode == 0, r.stderr[-800:]
+        O = st.Source(out)
+        gs = (g.astype(np.uint32) << 16).view(np.float32)[0]
+        for i in range(128):
+            x = torch.from_numpy(raw[i]).view(torch.float8_e4m3fn).float().numpy() * np.float32(gs)  # torch's E4M3 decode
+            sf = np.abs(x).max(axis=1) / np.float32(127.0)
+            sf[sf == 0] = 1.0
+            q = np.clip(np.rint(x / sf[:, None]), -127, 127).astype(np.int8)
+            o = O.get(f"{pre}ngram_q8.shard_{i}")
+            assert o.shape == (rows, dim + 2), o.shape
+            assert np.array_equal(o[:, :dim].view(np.int8), q), i
+            assert np.array_equal(o[:, dim:].copy().view(np.float16).reshape(-1), sf.astype(np.float16)), i
+
+
+
+@converter_case
+def ngram_fp8_refuses_before_writing():
+    """an unknown table shape and a global scale that is not finite and > 0 are refused before the output exists"""
+    with tempfile.TemporaryDirectory() as td:
+        for i, (layout, scale, needle) in enumerate((
+                (None, 0.37, "[24, 16], not a known n-gram table (Flash-Next [2500012, 160], Qwen4-35B-A3B [1250028, 128])"),
+                ((24, 16), 0.0, "the global FP8 scale must be finite and > 0"),
+                ((24, 16), -0.37, "the global FP8 scale must be finite and > 0"),
+                ((24, 16), float("inf"), "the global FP8 scale must be finite and > 0"),
+                ((24, 16), float("nan"), "the global FP8 scale must be finite and > 0"))):
+            model, out = os.path.join(td, f"m{i}"), os.path.join(td, f"o{i}.safetensors")
+            ngram_model(model, 24, 16, scale)
+            r = run_ngram_tool(model, out, layout)
+            assert r.returncode != 0 and needle in r.stderr, (layout, scale, r.returncode, r.stderr[-400:])
+            assert not os.path.exists(out), (layout, scale, "output written before the refusal")
 
 
 # pytest entry points (the cases above already ran at import; these report their outcome)

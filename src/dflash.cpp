@@ -8,14 +8,31 @@
 #include <functional>
 #include <vector>
 
+#include <fstream>
+#include <sstream>
+
+#include "json.h"
 #include "model.h"
 
 namespace {
-constexpr int kTapLayers[kDflTaps] = {5, 19, 33, 47, 61};
-constexpr float kEps = 1e-6f;
 constexpr int kQkv = (kDflNq + 2 * kDflNkv) * kDflHd;  // 6144
-constexpr int kInter = 17408;
 constexpr int kCtxRows = 16;  // context rows per GEMV pass (XH scratch of mm4 holds 64 x 10240 halves)
+constexpr int kDflMaxInter = 32768;  // MLP rows the down GEMV's activation workspace takes (kXpackMaxK, gemv.cu)
+
+// [dfl-cfg] a projection of the drafter: W4A16 (name.weight_packed + name.weight_scale) or BF16 (name.weight, RTN at load)
+bool dfl_packed(const SafeTensors& st, const std::string& n) { return st.has(n + ".weight_packed"); }
+long long dfl_rows(const SafeTensors& st, const std::string& n) {
+    return dfl_packed(st, n) ? st.get(n + ".weight_packed").shape[0] : st.get(n + ".weight").shape[0];
+}
+long long dfl_cols(const SafeTensors& st, const std::string& n) {
+    return dfl_packed(st, n) ? st.get(n + ".weight_packed").shape[1] * 8 : st.get(n + ".weight").shape[1];
+}
+// bytes of the W4 copy (INT4 + bf16 group scales); a BF16 source: the same layout after RTN
+size_t dfl_w4_bytes(const SafeTensors& st, const std::string& n) {
+    if (dfl_packed(st, n)) return st.get(n + ".weight_packed").nbytes + st.get(n + ".weight_scale").nbytes;
+    const size_t e = st.get(n + ".weight").nbytes / 2;
+    return e / 2 + e / 128 * 2;
+}
 
 uint16_t f16_to_bf16(uint16_t h) {
     const uint32_t s = (h & 0x8000u) << 16, e = (h >> 10) & 31, m = h & 1023;
@@ -70,7 +87,7 @@ struct Worker::Dfl {
     int cb_rows = 0;   // candidate ids below it
     bool bcast = false;  // TP: rank 0's drafts on every card (review L1)
     float* tokg = nullptr;  // their gather [ngpu][8]
-    int ib = 0, ie = kInter;  // this card's MLP rows
+    int ib = 0, ie = 0;       // this card's MLP rows
     float* red = nullptr;     // all-reduce target [8][H]
     int head_v = 0, head_off = 0;
     const int* head_map = nullptr;
@@ -81,32 +98,153 @@ struct Worker::Dfl {
     float *x, *dyn, *proj, *ov, *work, *logits, *tk, *pairs, *pairs_all, *unary, *hp;
     bf16 *h, *hc, *q, *kb, *vb, *att, *act, *hid, *pc, *sc;
     int *tok, *cand;
+    DflCfg cfg;                  // [dfl-cfg] the drafter's settings (config.json or the 27B defaults)
     std::vector<DflRing> rings;  // host copies of the descriptors
     DflRing* ring_all = nullptr; // device [n]
     DflRing* ring_cur = nullptr; // device: the selected one (read by the kernels)
     size_t ring_bytes = 0, wbytes = 0;
 };
 
-size_t Worker::dfl_weight_bytes(const SafeTensors& st, int ngpu) {
+size_t Worker::dfl_weight_bytes(const SafeTensors& st, const DflCfg& cfg, int ngpu, size_t* load_tmp) {
     // the MLP is split over the cards (QE_DF_TP=1, dfl_load): the largest card's share (review L9)
     const bool tp = ngpu > 1 && env_int("QE_DF_TP", 1) != 0;
-    const double mlp = tp ? (double)((kInter / 128 + ngpu - 1) / ngpu) * 128 / kInter : 1.0;
-    size_t b = 0;
+    const double mlp = tp ? (double)((cfg.inter / 128 + ngpu - 1) / ngpu) * 128 / cfg.inter : 1.0;
+    size_t b = 0, tmp = 0;  // tmp: the largest BF16 load temporary (source slab + its RTN copy), 0 for a W4A16 file
+    auto proj = [&](const std::string& n, double share) {
+        b += (size_t)(share * dfl_w4_bytes(st, n));
+        if (!dfl_packed(st, n)) {
+            const size_t e = (size_t)(share * dfl_rows(st, n)) * dfl_cols(st, n);
+            tmp = std::max(tmp, e * 2 + e / 2 + e / 64);
+        }
+    };
     for (int l = 0; l < kDflLayers; l++) {
         const std::string p = "layers." + std::to_string(l) + ".";
-        for (const char* n : {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj"})
-            b += st.get(p + n + ".weight_packed").nbytes + st.get(p + n + ".weight_scale").nbytes;
-        for (const char* n : {"mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"})
-            b += (size_t)(mlp * (st.get(p + n + ".weight_packed").nbytes + st.get(p + n + ".weight_scale").nbytes));
+        for (const char* n : {"self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj"}) proj(p + n, 1.0);
+        for (const char* n : {"mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"}) proj(p + n, mlp);
         const size_t kp = st.get(p + "attention_conv.kernel_projection.weight").nbytes + st.get(p + "mlp_conv.kernel_projection.weight").nbytes;
         b += env_int("QE_DF_KP8", 1) ? kp / 2 + kp / 128 : kp;  // INT8 + group scales
     }
-    b += st.get("fc.weight_packed").nbytes + st.get("fc.weight_scale").nbytes;
+    proj("fc", 1.0);
     b += st.get("candidate_selector.hidden_projection.weight").nbytes;
+    // (review S3) the BF16 temporaries are freed before the KV pool is planned: reported apart, not as resident bytes
+    if (load_tmp) *load_tmp = tmp;
     return b + ((size_t)kChunk * kDflTaps * kDflHid * 2) + ((size_t)96 << 20);  // tap buffer + small buffers
 }
 
-std::string Worker::dfl_schema(const SafeTensors& st, int vocab) {
+std::string Worker::dfl_config(const std::string& path, int target_layers, int target_hidden, int vocab, DflCfg* cfg, bool* used) {
+    *cfg = DflCfg();
+    *used = false;
+    std::ifstream f(path);
+    if (!f) return "";  // no config.json: the 27B drafter's settings
+    std::stringstream ss;
+    ss << f.rdbuf();
+    Json root;
+    try {
+        root = Json::parse(ss.str());
+    } catch (const std::exception& e) {
+        return path + ": " + e.what();
+    }
+    if (root.type != Json::Obj) return path + ": not a JSON object";
+    bool dfl = root.has("dflash_config");
+    if (root.has("architectures") && root["architectures"].type == Json::Arr)
+        for (const Json& a : root["architectures"].arr) dfl |= a.type == Json::Str && a.str.find("DFlash") != std::string::npos;
+    if (!dfl) return "";  // some other model's config next to the file: not the drafter's, the defaults apply
+    *used = true;
+    const Json none;
+    const Json& dc = root.has("dflash_config") ? root["dflash_config"] : none;
+    // a key from dflash_config, else the top level (both spellings exist), else nullptr
+    auto key = [&](const char* k) -> const Json* {
+        if (dc.type == Json::Obj && dc.has(k)) return &dc[k];
+        if (root.has(k)) return &root[k];
+        return nullptr;
+    };
+    std::string err;
+    // a declared number (null = not declared); non-finite or huge values refused before any cast (review nit)
+    auto num = [&](const char* k, const Json* j, double* out) {
+        if (!j || j->type == Json::Null || !err.empty()) return false;
+        if (j->type != Json::Num || !std::isfinite(j->num) || std::fabs(j->num) >= 1e15) { err = std::string(k) + " is not a finite number"; return false; }
+        *out = j->num;
+        return true;
+    };
+    // shapes the kernels are built for: must match when declared
+    auto must = [&](const char* k, long long want) {
+        double v;
+        if (num(k, key(k), &v) && v != (double)want) err = std::string(k) + " " + std::to_string(v) + " (supported: " + std::to_string(want) + ")";
+    };
+    must("hidden_size", kDflHid);
+    if (err.empty() && target_hidden != kDflHid) err = "target hidden size " + std::to_string(target_hidden) + " (the drafter kernels take " + std::to_string(kDflHid) + ")";
+    must("num_hidden_layers", kDflLayers);
+    must("num_attention_heads", kDflNq);
+    must("num_key_value_heads", kDflNkv);
+    must("head_dim", kDflHd);
+    must("block_size", kDflBlock);
+    must("conv_group_size", kDflGs);
+    must("conv_kernel_size", 2);
+    must("selector_rank", kDflRank);
+    must("selector_top_k", kDflTopK);
+    must("num_target_layers", target_layers);
+    must("vocab_size", vocab);
+    if (err.empty() && root.has("use_sliding_window") && root["use_sliding_window"].type == Json::Bool && !root["use_sliding_window"].b)
+        err = "use_sliding_window false (supported: a 2048-token window)";
+    if (err.empty() && !(root.has("use_sliding_window") && root["use_sliding_window"].type == Json::Bool && !root["use_sliding_window"].b)) must("sliding_window", kDflWin);
+    if (err.empty() && root.has("hidden_act") && root["hidden_act"].type == Json::Str && root["hidden_act"].str != "silu")
+        err = "hidden_act " + root["hidden_act"].str + " (supported: silu)";
+    // (review S1) every layer windowed: the kernels attend over the last 2048 positions only
+    if (err.empty() && root.has("layer_types") && root["layer_types"].type != Json::Null) {
+        const Json& lt = root["layer_types"];
+        if (lt.type != Json::Arr || lt.arr.size() != (size_t)kDflLayers) err = "layer_types: " + std::to_string(kDflLayers) + " layers supported";
+        for (size_t j = 0; err.empty() && j < lt.arr.size(); j++)
+            if (lt.arr[j].type != Json::Str || lt.arr[j].str != "sliding_attention")
+                err = "layer_types[" + std::to_string(j) + "] " + (lt.arr[j].type == Json::Str ? lt.arr[j].str : std::string("?")) +
+                      " (supported: sliding_attention)";
+    }
+    double v;
+    if (num("intermediate_size", key("intermediate_size"), &v)) {
+        const long long n = (long long)v;
+        if (n != v || n < 128 || n > kDflMaxInter || n % 128) err = "intermediate_size " + std::to_string(n) + " (supported: a multiple of 128 up to " + std::to_string(kDflMaxInter) + ")";
+        else cfg->inter = (int)n;
+    }
+    if (num("rms_norm_eps", key("rms_norm_eps"), &v)) {
+        if (!(v > 0 && v < 1e-2)) err = "rms_norm_eps " + std::to_string(v);
+        else cfg->eps = (float)v;
+    }
+    {
+        const Json* t = key("rope_theta");
+        if (!t && root.has("rope_parameters") && root["rope_parameters"].type == Json::Obj && root["rope_parameters"].has("rope_theta"))
+            t = &root["rope_parameters"]["rope_theta"];
+        if (!t && root.has("rope_scaling") && root["rope_scaling"].type == Json::Obj && root["rope_scaling"].has("rope_theta"))
+            t = &root["rope_scaling"]["rope_theta"];
+        if (num("rope_theta", t, &v)) {
+            if (!(v > 1)) err = "rope_theta " + std::to_string(v);
+            else cfg->theta = v;
+        }
+        for (const char* rp : {"rope_parameters", "rope_scaling"})
+            for (const char* tk : {"rope_type", "type"})  // (review nit: old-style rope_scaling.type)
+                if (err.empty() && root.has(rp) && root[rp].type == Json::Obj && root[rp].has(tk) && root[rp][tk].type == Json::Str &&
+                    root[rp][tk].str != "default")
+                    err = std::string(rp) + "." + tk + " " + root[rp][tk].str + " (supported: default)";
+    }
+    if (num("mask_token_id", key("mask_token_id"), &v)) {
+        if (v < 0 || v >= vocab || v != (long long)v) err = "mask_token_id " + std::to_string((long long)v) + " outside the vocabulary";
+        else cfg->mask = (int)v;
+    }
+    if (err.empty()) {
+        if (const Json* t = key("target_layer_ids")) {
+            if (t->type != Json::Arr || t->arr.size() != (size_t)kDflTaps) err = "target_layer_ids: " + std::to_string(kDflTaps) + " layers supported";
+            for (size_t j = 0; err.empty() && j < t->arr.size(); j++) {
+                const Json& x = t->arr[j];
+                // (the last target layer is not tapped by the prefill pass, which taps layer i - 1 at layer i)
+                if (x.type != Json::Num || !(x.num >= 0 && x.num < target_layers - 1) || x.num != (double)(long long)x.num)
+                    err = "target_layer_ids[" + std::to_string(j) + "] outside the target's layers 0.." + std::to_string(target_layers - 2);
+                else cfg->taps[j] = (int)x.num;
+            }
+        }
+    }
+    if (!err.empty()) return path + ": " + err;
+    return "";
+}
+
+std::string Worker::dfl_schema(const SafeTensors& st, const DflCfg& cfg, int vocab) {
     auto chk = [&](const std::string& n, std::vector<long long> shape, std::initializer_list<const char*> dt) -> std::string {
         if (!st.has(n)) return "missing tensor " + n;
         const TensorInfo& t = st.get(n);
@@ -119,6 +257,8 @@ std::string Worker::dfl_schema(const SafeTensors& st, int vocab) {
         return "";
     };
     auto w4 = [&](const std::string& n, long long rows, long long k) {
+        if (!st.has(n + ".weight_packed") && st.has(n + ".weight")) return chk(n + ".weight", {rows, k}, {"BF16"});  // RTN at load
+        if (st.has(n + ".weight_zero_point") || st.has(n + ".weight_g_idx")) return n + ": asymmetric or act-order packing (not supported)";
         std::string e = chk(n + ".weight_packed", {rows, k / 8}, {"I32"});
         return e.empty() ? chk(n + ".weight_scale", {rows, k / 128}, {"F16", "BF16"}) : e;
     };
@@ -139,9 +279,9 @@ std::string Worker::dfl_schema(const SafeTensors& st, int vocab) {
         errs.push_back(w4(p + "self_attn.k_proj", kDflNkv * kDflHd, H));
         errs.push_back(w4(p + "self_attn.v_proj", kDflNkv * kDflHd, H));
         errs.push_back(w4(p + "self_attn.o_proj", H, kDflNq * kDflHd));
-        errs.push_back(w4(p + "mlp.gate_proj", kInter, H));
-        errs.push_back(w4(p + "mlp.up_proj", kInter, H));
-        errs.push_back(w4(p + "mlp.down_proj", H, kInter));
+        errs.push_back(w4(p + "mlp.gate_proj", cfg.inter, H));
+        errs.push_back(w4(p + "mlp.up_proj", cfg.inter, H));
+        errs.push_back(w4(p + "mlp.down_proj", H, cfg.inter));
     }
     if (st.has("layers." + std::to_string(kDflLayers) + ".input_layernorm.weight")) errs.push_back("more than 5 layers");
     for (auto& e : errs)
@@ -152,25 +292,45 @@ std::string Worker::dfl_schema(const SafeTensors& st, int vocab) {
 size_t Worker::dfl_ring_bytes() const { return (size_t)kDflLayers * 2 * kDflRing * kDflNkv * kDflHd * 2 + kDflRing * 4; }
 
 // a compressed-tensors W4A16 matrix (rows [r0, r1) of several tensors concatenated, columns [c0, c1)) with fp16 group
-// scales -> our W4 layout
+// scales -> our W4 layout. [dfl-cfg] A BF16 source (name.weight, a drafter as published) is quantized here with the
+// rule load_mtp uses for the MTP head (quantize_w4_rtn: group 128, bf16 scale amax / 7, round half to even); the column
+// slices of the MLP split start at a multiple of 128, so a card's slice gets the same codes as the whole matrix
 static W4 dfl_w4(const SafeTensors& st, const std::vector<std::string>& names, bool glu, cudaStream_t s,
                  const std::function<void*(size_t)>& alloc, int r0 = -1, int r1 = -1, int c0 = -1, int c1 = -1) {
-    const TensorInfo& t0 = st.get(names[0] + ".weight_packed");
-    const int K = (int)t0.shape[1] * 8;
+    const int K = (int)dfl_cols(st, names[0]);
     if (c0 < 0) c0 = 0, c1 = K;
     const int kl = c1 - c0;
     CHECK(c0 % 128 == 0 && kl % 128 == 0, "dflash w4 %s columns %d..%d", names[0].c_str(), c0, c1);
     int n = 0;
     for (auto& nm : names) {
-        const TensorInfo& q = st.get(nm + ".weight_packed");
-        CHECK(q.dtype == "I32" && q.shape[1] * 8 == K, "%s: packed shape", nm.c_str());
-        n += r0 < 0 ? (int)q.shape[0] : r1 - r0;
+        if (dfl_packed(st, nm)) {
+            const TensorInfo& q = st.get(nm + ".weight_packed");
+            CHECK(q.dtype == "I32" && q.shape[1] * 8 == K, "%s: packed shape", nm.c_str());
+        } else {
+            const TensorInfo& t = st.get(nm + ".weight");
+            CHECK(t.dtype == "BF16" && t.shape.size() == 2 && t.shape[1] == K, "%s: bf16 shape", nm.c_str());
+        }
+        n += r0 < 0 ? (int)dfl_rows(st, nm) : r1 - r0;
     }
     CHECK(n % 16 == 0, "dflash w4 %s n %d", names[0].c_str(), n);
     std::vector<int32_t> hq((size_t)n * kl / 8);
     std::vector<uint16_t> hs((size_t)n * (kl / 128));
     size_t row = 0;
     for (auto& nm : names) {
+        if (!dfl_packed(st, nm)) {  // BF16: rows [a, b), columns [c0, c1) to the card, RTN, the codes back into hq / hs
+            const TensorInfo& t = st.get(nm + ".weight");
+            const int a = r0 < 0 ? 0 : r0, b = r0 < 0 ? (int)t.shape[0] : r1;
+            const int h = b - a;
+            TmpBuf src((size_t)h * kl * 2), q((size_t)h * kl / 2), sc((size_t)h * (kl / 128) * 2);
+            CUDA_CHECK(cudaMemcpy2DAsync(src.p, (size_t)kl * 2, t.data + ((size_t)a * K + c0) * 2, (size_t)K * 2, (size_t)kl * 2, h,
+                                         cudaMemcpyHostToDevice, s));
+            quantize_w4_rtn((const bf16*)src.p, h, kl, (int32_t*)q.p, (bf16*)sc.p, s);
+            CUDA_CHECK(cudaMemcpyAsync(hq.data() + row * (kl / 8), q.p, (size_t)h * kl / 2, cudaMemcpyDeviceToHost, s));
+            CUDA_CHECK(cudaMemcpyAsync(hs.data() + row * (kl / 128), sc.p, (size_t)h * (kl / 128) * 2, cudaMemcpyDeviceToHost, s));
+            CUDA_CHECK(cudaStreamSynchronize(s));
+            row += h;
+            continue;
+        }
         const TensorInfo& q = st.get(nm + ".weight_packed");
         const TensorInfo& sc = st.get(nm + ".weight_scale");
         CHECK(sc.shape[1] * 128 == K && (sc.dtype == "F16" || sc.dtype == "BF16"), "%s: scales", nm.c_str());
@@ -248,9 +408,11 @@ static W8 dfl_w8(const SafeTensors& st, const std::string& name, cudaStream_t s,
     return w;
 }
 
-bool Worker::dfl_load(const SafeTensors& st, const bf16* pred_cb, const bf16* succ_cb, int rings, bool full_head, int cb_rows) {
+bool Worker::dfl_load(const SafeTensors& st, const DflCfg& cfg, const bf16* pred_cb, const bf16* succ_cb, int rings, bool full_head,
+                      int cb_rows) {
     CUDA_CHECK(cudaSetDevice(device));
     Dfl* d = new Dfl();
+    d->cfg = cfg;
     // non-fatal allocations (review M4): VRAM taken between the engine's check and here ends the load, never the server
     auto walloc = [&](size_t b) { void* p = dfl_tmp_alloc(b); d->mem.push_back(p); d->wb += b; return p; };
     auto calloc_ = [&](size_t b) { void* p = dfl_tmp_alloc(b); d->mem.push_back(p); d->cb += b; return p; };
@@ -265,8 +427,8 @@ bool Worker::dfl_load(const SafeTensors& st, const bf16* pred_cb, const bf16* su
     // MLP split over the cards (QE_DF_TP=1, default with more than one card): rows of gate / up and columns of down in
     // 128-column groups, one all-reduce per layer; the rest of the drafter is replicated
     d->tp = ngpu_ > 1 && env_int("QE_DF_TP", 1) != 0;
-    d->ib = d->tp ? (int)((long)(kInter / 128) * rank / ngpu_) * 128 : 0;
-    d->ie = d->tp ? (int)((long)(kInter / 128) * (rank + 1) / ngpu_) * 128 : kInter;
+    d->ib = d->tp ? (int)((long)(d->cfg.inter / 128) * rank / ngpu_) * 128 : 0;
+    d->ie = d->tp ? (int)((long)(d->cfg.inter / 128) * (rank + 1) / ngpu_) * 128 : d->cfg.inter;
     d->kp8 = env_int("QE_DF_KP8", 1) != 0;  // (INT8: the same drafts on the short set, -66 MB, -0.02 ms)
     d->fc = dfl_w4(st, {"fc"}, false, stream, walloc);
     CHECK(d->fc.k == kDflTaps * kDflHid && d->fc.n == kDflHid, "dflash fc %d x %d", d->fc.n, d->fc.k);
@@ -305,7 +467,7 @@ bool Worker::dfl_load(const SafeTensors& st, const bf16* pred_cb, const bf16* su
     }
     {
         std::vector<float> inv(kDflHd / 2);
-        for (int i = 0; i < kDflHd / 2; i++) inv[i] = (float)(1.0 / std::pow(1e7, (double)(2 * i) / kDflHd));
+        for (int i = 0; i < kDflHd / 2; i++) inv[i] = (float)(1.0 / std::pow(d->cfg.theta, (double)(2 * i) / kDflHd));
         d->inv = (float*)walloc(inv.size() * 4);
         CUDA_CHECK(cudaMemcpy(d->inv, inv.data(), inv.size() * 4, cudaMemcpyHostToDevice));
     }
@@ -350,7 +512,7 @@ bool Worker::dfl_load(const SafeTensors& st, const bf16* pred_cb, const bf16* su
     d->kb = bb((size_t)kDflBlock * kDflNkv * kDflHd);
     d->vb = bb((size_t)kDflBlock * kDflNkv * kDflHd);
     d->att = bb((size_t)kDflBlock * kDflNq * kDflHd);
-    d->act = bb((size_t)kDflBlock * kInter);
+    d->act = bb((size_t)kDflBlock * d->cfg.inter);
     d->hid = bb((size_t)kDflBlock * H);
     d->pc = bb((size_t)(1 + kDflBlock * kDflTopK) * kDflRank);
     d->sc = bb((size_t)kDflBlock * kDflTopK * kDflRank);
@@ -431,9 +593,16 @@ void Worker::dfl_ring_select(int ring) {
 
 void Worker::dfl_ring_inval(int from) { ::dfl_ring_inval(dfl_->ring_cur, nullptr, std::max(0, from), stream); }
 
+bool Worker::dfl_is_tap(int i) const {
+    if (!dfl_) return false;
+    for (int j = 0; j < kDflTaps; j++)
+        if (dfl_->cfg.taps[j] == i) return true;
+    return false;
+}
+
 void Worker::dfl_tap_layer(int i, int m, int r0) {
     for (int j = 0; j < kDflTaps; j++)
-        if (kTapLayers[j] == i) dfl_tap(resid_ + (size_t)r0 * c_.hidden, m, j, dfl_->tap, r0, stream);
+        if (dfl_->cfg.taps[j] == i) dfl_tap(resid_ + (size_t)r0 * c_.hidden, m, j, dfl_->tap, r0, stream);
 }
 
 void Worker::dfl_ctx_rows(int row0, int m, const int* pos, int tap0) {
@@ -444,10 +613,10 @@ void Worker::dfl_ctx_rows(int row0, int m, const int* pos, int tap0) {
     for (int r = 0; r < m; r += kCtxRows) {
         const int mb = std::min(kCtxRows, m - r);
         mm4(d.fc, d.tap + (size_t)(tap0 + r) * kDflTaps * H, kDflTaps * H, d.y, H, mb, st);
-        dfl_rms(d.y, H, d.hn, mb, kEps, d.th, st);
+        dfl_rms(d.y, H, d.hn, mb, d.cfg.eps, d.th, st);
         for (int l = 0; l < kDflLayers; l++) {
             mm4(d.L[l].kv, d.th, H, d.kvp, 2 * kDflNkv * kDflHd, mb, st);
-            dfl_kv_ctx(d.kvp, d.L[l].kn, d.inv, pos, row0 + r, mb, kEps, d.ring_cur, l, l == kDflLayers - 1, st);
+            dfl_kv_ctx(d.kvp, d.L[l].kn, d.inv, pos, row0 + r, mb, d.cfg.eps, d.ring_cur, l, l == kDflLayers - 1, st);
         }
     }
 }
@@ -458,20 +627,20 @@ void Worker::dfl_block(const SpecState* sp) {
     cudaStream_t st = stream;
     const SpecState& ss = sp ? *sp : spec_;  // (batched steps: the sequence's own tokens / position)
     if (ngpu_ > 1) begin_unit(st);  // (LL epoch of the drafter's collectives)
-    dfl_set_block_tokens(d.tok, ss.tokens, st);
+    dfl_set_block_tokens(d.tok, ss.tokens, d.cfg.mask, st);
     embed_gather(embed_, d.tok, B, H, d.x, st);
     for (int l = 0; l < kDflLayers; l++) {
         auto& L = d.L[l];
-        dfl_rms(d.x, H, L.in_ln, B, kEps, d.h, st);
+        dfl_rms(d.x, H, L.in_ln, B, d.cfg.eps, d.h, st);
         if (d.kp8) gemv_w8(L.akp8, d.h, H, d.dyn, kDflKp, B, st);
         else gemv_w16(L.akp, d.h, H, d.dyn, kDflKp, B, st);
         dfl_conv(nullptr, d.h, d.dyn, 0, L.acb, B, d.hc, nullptr, st);
         mm4(L.qkv, d.hc, H, d.proj, kQkv, B, st);
-        dfl_qkv_block(d.proj, L.qn, L.kn, d.inv, ss.pos, B, kEps, d.q, d.kb, d.vb, st);
+        dfl_qkv_block(d.proj, L.qn, L.kn, d.inv, ss.pos, B, d.cfg.eps, d.q, d.kb, d.vb, st);
         dfl_attn(d.q, d.kb, d.vb, d.ring_cur, l, ss.pos, d.work, d.att, st);
         mm4(L.o, d.att, kDflNq * kDflHd, d.ov, H, B, st);
         dfl_conv(d.ov, nullptr, d.dyn, 1, L.acb + 2 * H, B, nullptr, d.x, st);
-        dfl_rms(d.x, H, L.post_ln, B, kEps, d.h, st);
+        dfl_rms(d.x, H, L.post_ln, B, d.cfg.eps, d.h, st);
         if (d.kp8) gemv_w8(L.mkp8, d.h, H, d.dyn, kDflKp, B, st);
         else gemv_w16(L.mkp, d.h, H, d.dyn, kDflKp, B, st);
         dfl_conv(nullptr, d.h, d.dyn, 0, L.mcb, B, d.hc, nullptr, st);
@@ -486,7 +655,7 @@ void Worker::dfl_block(const SpecState* sp) {
         }
         dfl_conv(mo, nullptr, d.dyn, 1, L.mcb + 2 * H, B, nullptr, d.x, st);
     }
-    dfl_rms(d.x + H, H, d.norm, M, kEps, d.hid, st);  // rows 1..7
+    dfl_rms(d.x + H, H, d.norm, M, d.cfg.eps, d.hid, st);  // rows 1..7
     if (d.full_head && h4r_ > 0) mm4(lm_head4_, d.hid, H, d.logits, d.head_v, M, st);  // (QE_DF_HEAD=full with the INT4 head)
     else if (d.full_head) gemv(lm_head_, d.hid, H, d.logits, d.head_v, M, st);
     else mm4(draft_head_, d.hid, H, d.logits, d.head_v, M, st);

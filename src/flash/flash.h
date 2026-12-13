@@ -30,6 +30,7 @@
 #include "../kernels/comm.cuh"
 #include "../kernels/gemv.cuh"
 #include "../kernels/ops.cuh"
+#include "ngram_fmt.h"
 #include "../kernels/sample.cuh"
 #include "../kernels/head4r.cuh"
 #include "../safetensors.h"
@@ -123,6 +124,7 @@ constexpr int PLE_LAYER = 1, PLE_HEADS = 16, PLE_DIM = 128, PLE_CONV = 4, PLE_DI
 constexpr int PLE_LAYER = 1, PLE_HEADS = 16, PLE_DIM = 160, PLE_CONV = 4, PLE_DIL = 3, NGRAM_ROWS = 2500012;
 #endif
 static_assert(PLE_HEADS * PLE_DIM == H, "PLE: ple_embed_dim = hidden_size");
+static_assert(PLE_DIM == NGRAM_DIM, "ngram_fmt.h");
 #if defined(QE_Q35) && defined(QE_PFM)
 constexpr int PFM = QE_PFM;            // (-DQE_PFM=n: another chunk size, experiments)
 #elif defined(QE_Q35)
@@ -144,6 +146,9 @@ constexpr int ARU_MAX = 2 * PFM;
 // staged; no peer access: 200 -> 255 ms); bit-identical
 constexpr int kPfStageMin = 1024, kPfStageMinPart = 2048;
 constexpr int MAXM = 32;
+// em_ (host-mapped step output): [0] count, [1..] tokens, [MAXM + 1] confidence-chain drafts, [MAXM + 2 ..] lookup;
+// [q4-dfl-adapt] [EM_DFLK] the DFlash2 step length the block picked, then its 7 draft confidences (float bits)
+constexpr int EM_DFLK = MAXM + 2 + 32, EM_WORDS = EM_DFLK + 8;
 // [qfn-ttft-seats32] sequence slots at most (FLASH_MAX_SEQS): a batched step holds <= MAXM segments; qe_step_batch runs more
 // than MAXM / 2 sequences as groups of <= MAXM / 2 so that every sequence keeps a draft row
 constexpr int kMaxSlots = MAXM;
@@ -265,7 +270,7 @@ inline size_t kv_hb() { return kv4_mode() ? HD / 2 : HD; }  // K (or V) bytes of
 inline size_t kv_sf() { return kv4_mode() ? 4 : 1; }        // scale floats of one (row, kv head)
 // one KV layer, one token (both kv heads, K + V + scales): 1,040 B (FP8) / 576 B (4-bit)
 inline double kv_layer_tok_bytes() { return (double)NKV * 2 * (kv_hb() + 4 * kv_sf()); }
-// host RAM per token of the FLASH_KV=ram pool: 13 KV layers x 1,040 / 576 B, for the whole machine
+// host RAM per token of the FLASH_KV=ram pool: KV_LAYERS (Flash-Next 13, Qwen4 11) x 1,040 / 576 B, for the whole machine
 inline double kv_ram_tok_bytes() { return (double)KV_LAYERS * kv_layer_tok_bytes(); }
 // the pool the host-RAM plan gives (tokens, host_budget.h; < 0: FLASH_KV_RAM_TOKENS as asked); set before the Workers are made
 void set_kv_ram_plan(long long tokens);
@@ -547,12 +552,16 @@ struct Layer {
 };
 
 
+// n-gram table formats (FLASH_NGRAM=bf16 | int8 | q6 | q5 | q4g32): ngram_fmt.h
 struct NgramDev {          // n-gram table for the device-side gather (pinned + mapped host memory)
     const bf16* shard[128];
-    const uint8_t* q8[128];  // INT8 table (FLASH_NGRAM=int8): rows of 160 int8 + fp16 scale (NGRAM_Q8_ROW bytes)
-    int is8 = 0;
+    const uint8_t* q8[128];  // quantized table (fmt != NG_BF16): byte rows of ngram_row_bytes(fmt)
+    int is8 = 0;             // a quantized table (any fmt but NG_BF16)
+    int fmt = NG_BF16;       // NgramFmt
     // FLASH_NGRAM_STAGE=1 (table not pinned): the step's row ids go to the host (req, mapped), a host thread copies the
-    // rows into the mapped staging buffer (stage, [MAXM * 16][NGRAM_Q8_ROW]) and the kernels read them from there
+    // rows into the mapped staging buffer (stage, [MAXM * 16] rows of ngram_row_bytes(fmt) bytes; allocated for
+    // NGRAM_Q8_ROW, the largest)
+    // and the kernels read them from there
     long long* req = nullptr;
     const uint8_t* stage = nullptr;
     unsigned* flags = nullptr;  // [0] request seq (GPU), [1] done seq (host), [2] rows requested
@@ -612,11 +621,13 @@ inline void ckpt_format_init(const SafeTensors& st) {
     (void)st;
 #endif
 }
-constexpr int NGRAM_Q8_ROW = PLE_DIM + 2;  // INT8 n-gram row: 160 int8, then the fp16 scale (x = q * scale)
+constexpr int NGRAM_Q8_ROW = PLE_DIM + 2;  // INT8 n-gram row: 160 int8, then the fp16 scale (x = q * scale); the
+                                           // largest quantized row, so also the staging slot size
 struct HostTables {        // shared by the workers (host memory)
     const bf16* embed = nullptr;     // mapped pinned [vocab][2560]
     std::vector<const bf16*> ngram;  // 128 shards [2500012][160] (mmap)
-    std::vector<const uint8_t*> ngram8;  // FLASH_NGRAM=int8: 128 shards [2500012][162] (tools/convert_ngram_int8.py)
+    std::vector<const uint8_t*> ngram8;  // quantized table (FLASH_NGRAM=int8|q6|q5|q4g32): 128 shards of byte rows
+    int ngfmt = NG_BF16, ngrb = PLE_DIM * 2;  // its NgramFmt and row bytes (ngram_row_bytes)
     // [disk-tier-r4] the INT8 shards' file (one file for all, else empty) and each shard's offset in it: the disk tier's n-gram row
     // reads (ngram_rowcache.h)
     std::string ngram8_path;
@@ -634,14 +645,10 @@ struct HostTables {        // shared by the workers (host memory)
     }
     long long mult[3] = {0, 0, 0};
     long long vsz[PLE_HEADS] = {}, voff[PLE_HEADS] = {};
-    // one table row -> out[160] (bf16), from the INT8 table when it is loaded
+    // one table row -> out[160] (bf16), from the quantized table when it is loaded
     void row(long long r, bf16* out) const {
         if (!ngram8.empty()) {
-            const uint8_t* q = ngram8[r / NGRAM_ROWS] + (size_t)(r % NGRAM_ROWS) * NGRAM_Q8_ROW;
-            __half_raw hr;
-            hr.x = (unsigned short)(q[PLE_DIM] | (q[PLE_DIM + 1] << 8));
-            const float sc = __half2float(__half(hr));
-            for (int i = 0; i < PLE_DIM; i++) out[i] = __float2bfloat16((float)(int8_t)q[i] * sc);
+            ngram_row_dec(ngram8[r / NGRAM_ROWS] + (size_t)(r % NGRAM_ROWS) * ngrb, ngfmt, out);
         } else {
             memcpy(out, ngram[r / NGRAM_ROWS] + (size_t)(r % NGRAM_ROWS) * PLE_DIM, PLE_DIM * 2);
         }
@@ -896,6 +903,8 @@ public:
     int dfl_b() const { return dfl_b_; }
     long long dfl_steps(int mode) const { return dfl_steps_[mode]; }
     long long dfl_toks(int mode) const { return dfl_toks_[mode]; }  // tokens emitted by steps of that mode
+    long long dfl_kvh(int k) const { return dfl_kvh_[k]; }  // [q4-dfl-adapt] DFlash2 steps that verified k drafts
+    int dfl_lkv() const { return dfl_lkv_; }  // [q4-dfl-adapt] drafts the last launched drafter-managed step verified
     int dfl_kv() const { return dfl_kv_; }        // drafts the next step can verify (spec_launch's k caps it)
     void dfl_set_mtp_k(int k) { dfl_mtpk_ = k; }  // the MTP chain length of steps that pick MTP
     // debug (FLASH_DFLASH_REF): fixed-text acceptance: the verify rows' tokens are replaced by this sequence's (prompt +
@@ -1480,6 +1489,8 @@ private:
     int blk_min_ = 8;                // shortest match used (FLASH_BATCH_LK_MIN)
     int *hdb_ = nullptr, *hnb_ = nullptr, *blkcnt_ = nullptr;  // per-slot histories [slots][max_ctx + 64], lengths
     unsigned long long* lkbb_ = nullptr;  // [MAXM] best match per segment
+    unsigned long long* lkc_ = nullptr;
+    unsigned long long* blkccnt_ = nullptr;
     int bnseg_ = 0;
     std::vector<int> bslots_;
     float* const* tab(int kind, int li) const;
@@ -1608,8 +1619,12 @@ private:
     unsigned take_nf() { const unsigned m = nf_pending_; nf_pending_ = 0; return m; }
     void put_nf(unsigned m) { nf_pending_ |= m; }  // (flags taken out by take_nf back; pipeline prefill flow)
     int batch_rps() const { return brps_; }
+    int corpus_head();
+    int corpus_scan_ = 1 << 21;
     int batch_row0(int i) const { return bsrow_h_[i]; }  // [q35-lookup] first row of segment i of the last batched step
     int batch_lk(int i) const { return blk_got_[i]; }    // long lookup drafts the last step found for segment i (0: none)
+    unsigned long long batch_corpus_picks();
+    int batch_picks();
     int blk_hi() const { return blk_hi_; }
     int blk_lmax() const { return blk_lmax_; }
     void dump_ikb(const char* path, int nb);
@@ -2186,16 +2201,19 @@ private:
     int dfl_slot_ = -1;  // slot whose prompt the ring holds
     void* dfl_alloc(size_t bytes);  // non-fatal load allocation (throws on out of memory)
     void dfl_load(const SafeTensors& st);
+    void dfl_adapt_setup();  // [q4-dfl-adapt] block size, length rule, cost table, calibration
     void dfl_tap(int li, int mc, int off, int n);     // trunk hook: x_ rows [0, mc) = batch rows off.. of n
     void dfl_ctx(int rows, const int* pos, int row0); // ring rows from tap rows [0, rows) at positions *pos + row0 + r
-    void dfl_block(const int* anchor, const int* acc, const int* pos);  // block of anchor[acc ? *acc : 0] at *pos -> drafts in tok[1..7]
+    // block of anchor[acc ? *acc : 0] at *pos -> drafts in tok[1..7], [q4-dfl-adapt] step length in tok[8] (-> em[EM_DFLK])
+    void dfl_block(const int* anchor, const int* acc, const int* pos, int* em = nullptr);
     void dfl_next(int kv, int kd);                    // spec step: ring rows of the kv + 1 verify rows, the block, next verify rows
     void dfl_mtpkv(int m);                            // MTP layer K / V of the verify rows only (DFlash steps keep the MTP cache)
     // per-step drafter choice of single-sequence steps (dfl_pick): emitted tokens per step of each mode (EMA over steps
     // whose drafts and drafting came from the same mode) against a fixed step cost ratio (dfl_account), the better one
     // runs, the other is re-probed now and then
     struct DflSel {
-        int mode = 0;          // 1: DFlash2 block, 0: MTP chain (a conversation starts with MTP: dfl_account)
+        int mode = 0;          // 1: DFlash2 block, 0: MTP chain (a conversation starts with MTP; [q4-dfl-adapt] with
+                               // the adaptive length on DFlash2: dfl_pick / dfl_account)
         double tok[2] = {0, 0};  // EMA of the emitted tokens per step
         int have[2] = {0, 0};  // samples of each mode
         int run = 0;           // steps since the last switch
@@ -2208,13 +2226,20 @@ private:
         int nexp = 0;          // [q35-dfl-samp] MTP steps before the next try (0: FLASH_DFLASH_EXPLORE)
         double psum = 0;       // [q35-dfl-samp] tokens and steps of the running DFlash2 period (its mean sets q)
         int pn = 0;
+        double cst[2] = {0, 0};  // [q4-dfl-adapt] EMA of the step cost (cost table units)
+        double mq0 = 0;          // [q4-dfl-adapt] MTP tokens per step when MTP was last left
     };
+    void dfl_account_rate(DflSel& s, int md, int n);  // [q4-dfl-adapt] the picker with the adaptive length
+    double dfl_tm_ = 6.63;   // [q4-dfl-adapt] MTP k=2 step cost (cost table units)
     std::map<int, DflSel> dfl_sel_;  // per slot
     int dfl_mode_ = -1;      // mode of the step being captured / run (-1: not a drafter-managed step)
     int dfl_kv_ = 0;         // drafts in vtok_ (the next step verifies them)
     int dfl_mtpk_ = 2;       // MTP drafts of an MTP-picked step
     int dfl_prev_mode_ = -1; // mode that drafted vtok_
     std::deque<std::pair<int, int>> dfl_launch_;  // launched, unfinished steps: (mode, mode of the drafts it verifies)
+    int dfl_lkv_ = 0;        // [q4-dfl-adapt] drafts the last launched step verifies
+    float dfl_pc_[8] = {};   // [q4-dfl-adapt] confidences of the drafts in vtok_ (FLASH_DFLASH_CALDUMP)
+    long long dfl_kvh_[8] = {};  // [q4-dfl-adapt] DFlash2 steps per verified draft count
     int dfl_pick();
     void dfl_account(int n);
     long long dfl_steps_[2] = {0, 0};
@@ -2422,6 +2447,7 @@ private:
     int *cd_ = nullptr, *cn_d_ = nullptr;
     unsigned long long* lkbestc_ = nullptr;
     int ccap_ = 0, cpos_ = 0, cfill_ = 0;
+    bool cwrapped_ = false;
     void lk_scan_emit();
     int *lkrg_ = nullptr, *lkrp_ = nullptr;  // lookup region state (device) / region policy (nullptr: global)
     bool sel_on_ = false;     // indexer block selection in the graphs being built (context > 2051)

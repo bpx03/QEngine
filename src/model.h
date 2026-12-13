@@ -446,10 +446,15 @@ public:
     // DFlash2 block drafter (dflash.cpp): weights replicated on every card, residual taps of the
     // verification / prefill rows, context rings (one per sequence slot that runs block steps, chosen by the Engine)
     // read through a device descriptor (graphs stay valid when a slot's ring changes)
-    bool dfl_load(const SafeTensors& st, const bf16* pred_cb, const bf16* succ_cb, int rings, bool full_head, int cb_rows);
-    static size_t dfl_weight_bytes(const SafeTensors& st, int ngpu);  // VRAM of the drafter per card (estimate before loading)
-    // "" when the file holds every tensor dfl_load reads with the expected dtype / shape, else the first problem
-    static std::string dfl_schema(const SafeTensors& st, int vocab);
+    bool dfl_load(const SafeTensors& st, const DflCfg& cfg, const bf16* pred_cb, const bf16* succ_cb, int rings, bool full_head, int cb_rows);
+    // VRAM of the drafter per card (estimate before loading); *load_tmp: the extra peak while a BF16 file is quantized
+    static size_t dfl_weight_bytes(const SafeTensors& st, const DflCfg& cfg, int ngpu, size_t* load_tmp = nullptr);
+    // "" when the file holds every tensor dfl_load reads with the expected dtype / shape, else the first problem;
+    // a projection is either W4A16 (weight_packed + weight_scale) or BF16 (weight, quantized at load: RTN, as load_mtp)
+    static std::string dfl_schema(const SafeTensors& st, const DflCfg& cfg, int vocab);
+    // [dfl-cfg] the drafter's config.json (path; absent: the 27B defaults) -> cfg; "" or why the drafter cannot run on
+    // this target (shapes the kernels are not built for, tap layers outside the target); *used = a config was read
+    static std::string dfl_config(const std::string& path, int target_layers, int target_hidden, int vocab, DflCfg* cfg, bool* used);
     void dfl_unload();  // frees everything dfl_load allocated (another card's load failed)
     size_t dfl_ring_bytes() const;                          // per ring
     bool dfl_on() const { return dfl_ != nullptr; }
@@ -776,7 +781,7 @@ private:
     struct Dfl;
     Dfl* dfl_ = nullptr;
     void dfl_tap_layer(int i, int m, int r0);
-    static bool dfl_is_tap(int i) { return i == 5 || i == 19 || i == 33 || i == 47 || i == 61; }
+    bool dfl_is_tap(int i) const;  // layer i is one of the loaded drafter's tap layers (dflash.cpp)
     bool dfl_tapped_ = false;
     // INT4 matmul of a decode input: the fp16-accumulate kernel on the XH copy (packed here when xh is
     // null) when enabled and m fits, else the bf16/fp32 path

@@ -34,7 +34,7 @@ _ORDER = ["BOOL", "U8", "I8", "F8_E5M2", "F8_E4M3", "I16", "U16", "F16", "BF16",
 _RANK = {d: i for i, d in enumerate(_ORDER)}
 MAX_HEADER = 100 << 20
 # files of a converted checkpoint or a drafter that a directory scan of shards leaves out
-SIDE = ("model_mtp", "dflash", "ngram_int8")
+SIDE = ("model_mtp", "dflash", "ngram_int8", "ngram_q6", "ngram_q5", "ngram_q4g32")  # (+ the low-bit copies, convert_ngram_lowbit.py)
 # the converter's release assets (manifest, layer-mean Hessians) ship in this subfolder of an official checkpoint: the
 # engine and the server read top-level files only, so nothing there is mapped. A qengine_* file in the checkpoint root
 # itself (a hand-placed asset) is no checkpoint tensor file either: every tensor-file listing of the tools skips it

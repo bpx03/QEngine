@@ -282,6 +282,30 @@ def verify_27b(R, d, fam, t, samples, full):
     if os.path.exists(os.path.join(d, "model_mtp.safetensors")):
         M = Store(d, ["model_mtp.safetensors"], R, "model_mtp.safetensors")
         R.check(any(k.startswith("mtp.") for k in M.where), "model_mtp.safetensors holds no mtp.* tensor")
+        # [import-mtp-packed] a packed MTP projection: what load_lin's packed path reads (4-bit, BF16 group-128
+        # scales, no zero points / g_idx), and each engine group (q / k / v, gate / up) all packed or all BF16
+        packed = sorted(k[:-len(".weight_packed")] for k in M.where if k.endswith(".weight_packed"))
+        for m in packed:
+            pk, sc = m + ".weight_packed", m + ".weight_scale"
+            if not R.check(sc in M, f"{m}: weight_scale missing next to weight_packed"):
+                continue
+            ok = R.check(M.dtype(pk) == "I32" and len(M.shape(pk)) == 2 and M.dtype(sc) == "BF16"
+                         and len(M.shape(sc)) == 2 and M.shape(sc)[0] == M.shape(pk)[0]
+                         and M.shape(pk)[1] == M.shape(sc)[1] * spec.GROUP // 8,
+                         f"{m}: {M.dtype(pk)} {list(M.shape(pk))} + {M.dtype(sc)} {list(M.shape(sc))}: the packed MTP path "
+                         f"reads 4-bit I32 [N, K/8] + BF16 [N, K/{spec.GROUP}]")
+            R.check(m + ".weight_zero_point" not in M and m + ".weight_g_idx" not in M,
+                    f"{m}: zero points / g_idx: the packed MTP path reads symmetric, in-order groups only")
+            R.check(m + ".weight" not in M, f"{m}: both BF16 and packed (the engine would take the BF16 one)")
+            if ok:
+                _finite(R, m, spec.int4_g128(M.get(pk) if full else M.head(pk, 64),
+                                             M.get(sc) if full else M.head(sc, 64), "BF16"))
+        for grp in (("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"), ("mlp.gate_proj", "mlp.up_proj")):
+            got = {g: "mtp.layers.0." + g in packed for g in grp}
+            R.check(len(set(got.values())) == 1, f"MTP {' / '.join(grp)}: packed {[g for g in grp if got[g]]}, BF16 the "
+                    "rest: the engine loads them as one matrix (all packed or all BF16)")
+        if packed:
+            R.note(f"27B MTP: {len(packed)} projections packed (4-bit, codes as stored)")
         M.close()
     else:
         R.warn("model_mtp.safetensors missing: the engine drafts without MTP")

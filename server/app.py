@@ -1564,16 +1564,20 @@ class Generator:
             self.vision = None
         if self.vision is not None and hasattr(self.engine, "driver_gate"):  # [qfn-stress2-lazy] (no-op without qe_drv_gate)
             self.vision.gate = self.engine.driver_gate  # the encoder's launches between engine jobs (vision.py embed)
-        if self.vision is not None and getattr(self.vision, "ondemand", False):  # [q35-vision] no resident encoder VRAM
+        if self.vision is not None and getattr(self.vision, "dev", None) is not None and self.vision.dev.type == "cuda":
             vdev = self.vision.dev.index or 0
             eng = self.engine
 
             def lend(nbytes, vdev=vdev, eng=eng):
-                free = eng.vram_lend(vdev, nbytes)
+                fn = getattr(eng, "vram_lend", None)  # (an engine adapter without it: no lending)
+                free = fn(vdev, nbytes) if fn is not None else None
                 if free is not None and free < nbytes:
                     print(f"vision: {nbytes / 2**20:.0f} MiB wanted on cuda:{vdev}, {free / 2**20:.0f} MiB free after the "
                           "engine's lending", flush=True)
-            self.vision.reserve = lend
+            # [i127-vision-oom] a device failure of the encoder (both modes) frees its memory, lends room and retries once
+            self.vision.reclaim = lend
+        if self.vision is not None and getattr(self.vision, "ondemand", False):  # [q35-vision] no resident encoder VRAM
+            self.vision.reserve = self.vision.reclaim
             print(f"vision encoder: on demand (weights in pinned host memory, device memory only during an encode, the "
                   f"engine lends it; QE_VISION_ONDEMAND=0: resident)", flush=True)
         if self.engine.has("grammar"):
@@ -1670,7 +1674,8 @@ class Generator:
                          host_memory=host_mem() if host_mem else {},
                          graphs=graph_info() if graph_info else {},
                          thinking=self.think_snapshot(), history_drops=self.drop_log.stats(),
-                         steering=self.steer_stats(), version=version, build=build)
+                         steering=self.steer_stats(), version=version, build=build,
+                         vision=self.vision_stats())
             clash = base.keys() & extra.keys()  # a shadowed metrics key breaks the dashboards (see history_drops)
             assert not clash, f"/api/stats keys shadow metrics keys: {sorted(clash)}"
             return dict(base, **extra)
@@ -1769,6 +1774,14 @@ class Generator:
                     j.done.set()
             if k == 0:
                 time.sleep(0.2)
+
+    def vision_stats(self):
+        """[i127-vision-oom] /api/stats vision: encodes, CUDA errors, recoveries, requests refused while broken, the state"""
+        if self.vision is None:
+            return {}
+        h = dict(self.vision._health())
+        h["mode"] = "on demand" if getattr(self.vision, "ondemand", False) else "resident"
+        return h
 
     def _on_engine_exit(self, reason):
         """The engine ends the process (a stall seen by its run() monitor, a CUDA error, a failed check): the open
@@ -1962,7 +1975,7 @@ class Generator:
                         pass
             ids.label, ids.agent, ids.guard = label, info, guard
             if images:
-                from vision import load_image_bytes
+                from vision import VisionUnavailable, load_image_bytes
                 t0 = time.time()
                 try:
                     raw[:] = raw or [load_image_bytes(s) for s in images]
@@ -1970,6 +1983,8 @@ class Generator:
                         exp, emb, rope3, delta = self.vision.expand(list(ids), raw)
                 except InputError:
                     raise
+                except VisionUnavailable as ex:  # [i127-vision-oom] the encoder failed on the device and did not recover
+                    raise VisionDown(f"image input: {ex}") from ex
                 except Exception as ex:  # undecodable base64 / not an image / URL not reachable / placeholder mismatch
                     raise InputError(f"image input: {ex}") from ex
                 hint = ids.hint
@@ -4359,6 +4374,13 @@ def tool_choice_of(gen, body, tools, grammar):
 
 class InputError(ValueError):
     """A request input the server cannot use (unreadable image, unsupported content part): HTTP 400."""
+    status, etype = 400, "invalid_request_error"
+
+
+class VisionDown(InputError):
+    """[i127-vision-oom] the vision encoder failed on the device and is unavailable for now (vision.VisionUnavailable):
+    a server error, HTTP 503 (a client or gateway may retry; with --replicas the router sends images elsewhere)."""
+    status, etype = 503, "server_error"
 
 
 UNSUPPORTED_PARTS = {"video_url": "video", "video": "video", "input_video": "video", "input_audio": "audio",
@@ -4633,9 +4655,33 @@ def build_app(gen: Generator, args):
     async def steering():
         return gen.steer
 
+    vprobe = {"running": False}
+
+    def vision_probe():  # [i127-vision-oom] one small encode of a broken encoder, off the event loop
+        try:
+            if gen.vision_lock.acquire(blocking=False):  # (a request encoding now: its own retry counts)
+                try:
+                    gen.vision.selftest()
+                finally:
+                    gen.vision_lock.release()
+        except Exception as ex:
+            print(f"vision: /health probe failed: {ex!r}", flush=True)
+        finally:
+            vprobe["running"] = False
+
     @app.get("/health")
     async def health():
-        return {"status": "ok"}
+        v = gen.vision
+        if v is None:
+            return {"status": "ok"}
+        # [i127-vision-oom] a broken encoder shows here (HTTP 200: text is served; the router reads "vision") and is
+        # probed again at most every QE_VISION_RETRY_S
+        if v.retry_due() and not vprobe["running"]:
+            vprobe["running"] = True
+            asyncio.get_running_loop().run_in_executor(None, vision_probe)
+        if v.broken_at is not None:
+            return {"status": "degraded", "vision": "broken", "error": v.broken_msg()}
+        return {"status": "ok", "vision": "ok"}
 
     def limits():
         """What a client needs to size its requests (vLLM / llama.cpp field names where they exist)."""
@@ -4715,8 +4761,8 @@ def build_app(gen: Generator, args):
             ids, aff = gen.prompt(openai_messages(body["messages"]), tools, kw, body.get("metadata"), track=True,
                                   guard_on=body.get("loop_guard") is not False, guard_think=grammar is None)
         except InputError as ex:
-            return JSONResponse({"error": {"message": str(ex), "type": "invalid_request_error", "param": "messages"}},
-                                status_code=400)
+            return JSONResponse({"error": {"message": str(ex), "type": ex.etype, "param": "messages"}},
+                                status_code=ex.status)
         t_pr1 = time.time()
         if gen.too_long(ids):
             # OpenAI's wording: harnesses detect an overlong prompt by it (verifiers / AutomationBench end the rollout
@@ -4885,8 +4931,9 @@ def build_app(gen: Generator, args):
             request_budget(body, kw)  # (budget 0: rendered without thinking, as the request would be)
             ids, _ = gen.prompt(anthropic_to_messages(body), anthropic_tools(body.get("tools")), kw)
         except (InputError, BudgetError) as ex:
-            return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(ex)}},
-                                status_code=400)
+            return JSONResponse({"type": "error", "error": {"type": getattr(ex, "etype", "invalid_request_error"),
+                                                            "message": str(ex)}},
+                                status_code=getattr(ex, "status", 400))
         return {"input_tokens": len(ids)}
 
     @app.post("/v1/messages")
@@ -4934,8 +4981,9 @@ def build_app(gen: Generator, args):
             ids, aff = gen.prompt(msgs, tools, kw, body.get("metadata"), track=True,
                                   guard_on=body.get("loop_guard") is not False, guard_think=grammar is None)
         except InputError as ex:
-            return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(ex)}},
-                                status_code=400)
+            return JSONResponse({"type": "error", "error": {"type": "api_error" if ex.status == 503 else ex.etype,
+                                                            "message": str(ex)}},
+                                status_code=ex.status)
         if gen.too_long(ids):
             return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": gen.too_long(ids)}},
                                 status_code=400)

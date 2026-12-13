@@ -3,10 +3,10 @@
 Windows support is new in **QEngine 2.0.0**. It runs Qwen4-35B-A3B (also on one
 8-16 GB card, in small-VRAM mode), Qwen3.8-Flash-Next and Qwen3.8-27B; the other models are Linux only for now.
 
-**Download:** [QEngine 2.2.0](https://github.com/bpx03/QEngine/releases/tag/v2.2.0):
-[`QEngine-2.2.0-win-x64-setup.exe`](https://github.com/bpx03/QEngine/releases/download/v2.2.0/QEngine-2.2.0-win-x64-setup.exe)
+**Download:** [QEngine 2.3.0](https://github.com/bpx03/QEngine/releases/tag/v2.3.0):
+[`QEngine-2.3.0-win-x64-setup.exe`](https://github.com/bpx03/QEngine/releases/download/v2.3.0/QEngine-2.3.0-win-x64-setup.exe)
 (installer) and
-[`QEngine-2.2.0-win-x64.sha256`](https://github.com/bpx03/QEngine/releases/download/v2.2.0/QEngine-2.2.0-win-x64.sha256)
+[`QEngine-2.3.0-win-x64.sha256`](https://github.com/bpx03/QEngine/releases/download/v2.3.0/QEngine-2.3.0-win-x64.sha256)
 (checksums). Later versions: the [releases page](https://github.com/bpx03/QEngine/releases); each release with Windows
 support lists `QEngine-<version>-win-x64-setup.exe` and `QEngine-<version>-win-x64.sha256` under its assets. It needs
 an NVIDIA RTX 30, 40 or 50 series card and a current NVIDIA driver (CUDA 13.1 or newer); nothing else to install:
@@ -22,8 +22,8 @@ not supported. Laptops with built-in graphics plus an NVIDIA RTX card work; QEng
    installer. In PowerShell:
 
    ```powershell
-   Get-FileHash .\QEngine-2.2.0-win-x64-setup.exe
-   Get-Content .\QEngine-2.2.0-win-x64.sha256
+   Get-FileHash .\QEngine-2.3.0-win-x64-setup.exe
+   Get-Content .\QEngine-2.3.0-win-x64.sha256
    ```
 
    The `Hash` it prints must equal the setup.exe line of the `.sha256` file (case does not matter). If it does not, delete the file and
@@ -46,6 +46,13 @@ offline, except for model downloads and update checks.
 | Monitor | the server's live dashboard: speed, conversations running and waiting, GPUs |
 | Connect other apps | the address for OpenAI-compatible apps (`http://127.0.0.1:9292/v1`, any API key), the model names and short examples |
 | Settings | models folder, port, max conversations at once, update checks, start with Windows |
+
+**Your own llama-swap config.** If `%LOCALAPPDATA%\QEngine\config.user.yaml` exists, the launcher runs it instead of
+the generated config (it is never overwritten). The Chat, Server and Connect pages then also list its profiles. Each one
+is described by its `description` or `name` field, else by the first comment line under the profile's name, else by
+the model it serves (the `--model` folder). The thinking menu appears when the profile runs a QEngine model the panel
+knows (from the `--model` folder or the `QE_LIB` engine file); `QE_EFFORT_BY_MODEL` aliases for low / xhigh / none are
+shown on the Connect page.
 
 **Models folder.** Chosen in the installer, changeable in Settings. Models you already downloaded elsewhere are found
 there under their Hugging Face repository name or the folder name the model pages use (`--local-dir`), so they are not

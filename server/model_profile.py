@@ -431,7 +431,7 @@ ENV_SERVER = frozenset({"FLASH_PAR_FALLBACK", "FLASH_DISK_CACHE", "FLASH_DISK_CA
 
 _SEATS = ("seats: Qwen3.8-27B QE_MAX_SEQS, Flash-Next FLASH_MAX_SEQS, gpt-oss GPTOSS_SLOTS, GLM GLM_CONVS, DSV4 --max-active, "
           "Inkling INK_SLOTS")
-_KVF = "K/V format: Qwen3.8-27B QE_KV_BITS / QE_KV_FP8, Flash-Next FLASH_KV_BITS, gpt-oss GPTOSS_KV (Inkling: BF16, fixed)"
+_KVF = "K/V format: Qwen3.8-27B QE_KV_BITS / QE_KV_FP8, Flash-Next and Qwen4-35B-A3B FLASH_KV_BITS, gpt-oss GPTOSS_KV (Inkling: BF16, fixed)"
 _ARCH = ("host-RAM archive: Qwen3.8-27B / gpt-oss / Inkling QE_KV_ARCHIVE_GB, Flash-Next FLASH_KV_ARCHIVE_GB, GLM GLM_ARC_GB "
          "(else QE_KV_ARCHIVE_GB), DSV4 --archive-gib")
 ENV = {

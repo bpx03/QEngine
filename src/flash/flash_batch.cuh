@@ -5,6 +5,7 @@
 // (segments, drafts, sampling) serves every set of slots.
 #pragma once
 #include "../idle_probe.cuh"  // [q35-idle] QE_IDLE_PROBE_SITE (empty unless QE_IDLE_PROBE)
+#include "../lk_budget.h"
 
 namespace flash {
 static_assert(XROWS == PFM, "rbcur_ is sized PFM rows (flash_seq.cu)");
@@ -57,7 +58,7 @@ __global__ void k_ngram_b(const int* __restrict__ vtok, const int* __restrict__ 
     if (r < 0) r += ng.vsz[hd];
     const long long row = r + ng.voff[hd];
     if (ng.phase == 1) { if (sub == 0) ng.req[t * PLE_HEADS + hd] = row; return; }
-    if (ng.phase == 2) { ngram_gather_q8(ng.stage + (size_t)(t * PLE_HEADS + hd) * NGRAM_Q8_ROW, sub, out + (size_t)t * H + hd * PLE_DIM); return; }
+    if (ng.phase == 2) { ngram_gather_q8(ng, ng.stage + (size_t)(t * PLE_HEADS + hd) * ngram_row_bytes(ng.fmt), sub, out + (size_t)t * H + hd * PLE_DIM); return; }
     ngram_gather(ng, row, sub, out + (size_t)t * H + hd * PLE_DIM);
 }
 // k_ple_conv per segment (grid (RW / 256, nseg)): history / pending rows of the segment's slot
@@ -395,25 +396,72 @@ __global__ void k_lk_scan_b(const int* __restrict__ hdb, const int* __restrict__
         if (b) atomicMax(best + sg, b);
     }
 }
+__global__ void k_lk_scan_c_b(const int* __restrict__ cd, const int* __restrict__ cn, const int* __restrict__ hdb,
+                              const int* __restrict__ hnb, size_t hstride, const int* __restrict__ segs,
+                              unsigned long long* __restrict__ lkc, int scan_cap) { QE_IDLE_PROBE_SITE;
+    const int sg = blockIdx.y;
+    const int ring = cn[1];
+    const lkb::ScanWin win = lkb::scan_win(cn[0], ring, scan_cap);
+    if (!win.ok) return;
+    const int nc = win.nc, total = win.total;
+    const int slot = segs[sg], n = hnb[slot];
+    if (n < 1) return;
+    const int* hd = hdb + (size_t)slot * hstride;
+    const int last = hd[n - 1];
+    unsigned long long key = 0ull;
+    for (int jj = blockIdx.x * blockDim.x + threadIdx.x; jj < nc - 1; jj += gridDim.x * blockDim.x)
+        if (const int j = lkb::scan_pos(win, ring, jj); j + 1 < total && cd[j] == last && cd[j + 1] >= 0) {
+            int s = 1;
+            while (s < 32 && j - s >= 0 && n - 1 - s >= 0 && cd[j - s] == hd[n - 1 - s]) s++;
+            const unsigned long long k2 = ((unsigned long long)s << 32) | (unsigned)j;
+            key = k2 > key ? k2 : key;
+        }
+    for (int o = 16; o > 0; o >>= 1) { const unsigned long long t = __shfl_xor_sync(0xffffffffu, key, o); key = t > key ? t : key; }
+    __shared__ unsigned long long wmax[8];
+    if ((threadIdx.x & 31) == 0) wmax[threadIdx.x >> 5] = key;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned long long b = 0ull;
+        for (int w = 0; w < (int)(blockDim.x >> 5); w++) b = wmax[w] > b ? wmax[w] : b;
+        if (b) atomicMax(lkc + sg, b);
+    }
+}
 // [q35-lookup] a match of >= hi tokens (hi > 0): up to lmax drafts (> k: the segment's next step gets more rows; the
 // count goes to em[s][MAXM + 1] for the host, 0 otherwise)
 __global__ void k_lk_pick_b(const int* __restrict__ hdb, const int* __restrict__ hnb, size_t hstride, const int* __restrict__ segs,
                             int nseg, int k, int mmin, unsigned long long* __restrict__ best, int* __restrict__ svt,
-                            int* __restrict__ cnt, const int* __restrict__ nolk, int hi, int lmax, int* __restrict__ em) { QE_IDLE_PROBE_SITE;
+                            int* __restrict__ cnt, const int* __restrict__ nolk, int hi, int lmax, int* __restrict__ em,
+                            const int* __restrict__ cd = nullptr, const unsigned long long* __restrict__ lkc = nullptr,
+                            int cmin = 12, unsigned long long* __restrict__ ccnt = nullptr) { QE_IDLE_PROBE_SITE;
     const int s = threadIdx.x;
     if (s >= nseg) return;
     const unsigned long long b = best[s];
     best[s] = 0ull;
-    const int len = (int)(b >> 32), j = (int)(b & 0xffffffffu), slot = segs[s];
+    int len = (int)(b >> 32), j = (int)(b & 0xffffffffu), slot = segs[s];
     const int n = hnb[slot];
     em[s * (MAXM + 2) + MAXM + 1] = 0;
+    const int* csrc = nullptr;
+    int cavail = 0;
+    if (cd && lkc) {
+        const unsigned long long bc = lkc[s];
+        const int lc = (int)(bc >> 32);
+        if (lc > len && lc >= cmin) {
+            const int jc = (int)(bc & 0xffffffffu);
+            int run = 0;
+            while (run < 32 && cd[jc + 1 + run] >= 0) run++;
+            csrc = cd + jc + 1;
+            cavail = run;
+            len = lc;
+        }
+    }
     if (len < mmin || (nolk && nolk[slot])) return;  // nolk: the slot's lookup drafts are off (loop guard)
+    if (csrc && ccnt) atomicAdd(ccnt, 1ull);
     const int* hd = hdb + (size_t)slot * hstride;
     const bool lng = hi > 0 && len >= hi && lmax > k;
-    const int L = min(lng ? lmax : k, n - 1 - j);
+    const int L = min(lng ? lmax : k, csrc ? cavail : n - 1 - j);
     if (lng && L > k) em[s * (MAXM + 2) + MAXM + 1] = L;
     int* v = svt + slot * (MAXM + 1);
-    for (int i = 0; i < L; i++) v[1 + i] = hd[j + 1 + i];
+    for (int i = 0; i < L; i++) v[1 + i] = csrc ? csrc[i] : hd[j + 1 + i];
     if (cnt) atomicAdd(cnt, 1);
 }
 
@@ -743,7 +791,16 @@ void Worker::batch_body(int nseg, int k, int m) {
         const size_t hs = (size_t)max_ctx_ + 64;
         k_hist_add_b<<<1, 32, 0, st_>>>(hdb_, hnb_, hs, bseg_d_, nseg, bem_);
         k_lk_scan_b<<<dim3((unsigned)((hs + 255) / 256), nseg), 256, 0, st_>>>(hdb_, hnb_, hs, bseg_d_, lkbb_);
-        k_lk_pick_b<<<1, 32, 0, st_>>>(hdb_, hnb_, hs, bseg_d_, nseg, k, blk_min_, lkbb_, svt_, blkcnt_, nolk_d_, blk_hi_, blk_lmax_, bem_);
+        static const int cmin = env_int("FLASH_CORPUS_MIN", 12);
+        const bool cuse = cd_ && lkc_ && ccap_ > 0;
+        if (cuse) {
+            const int cwin = (corpus_scan_ > 0 && corpus_scan_ < ccap_) ? corpus_scan_ : ccap_;
+            const unsigned gx = (unsigned)std::max(1, std::min(1024, (cwin + 255) / 256));
+            CUDA_CHECK(cudaMemsetAsync(lkc_, 0, (size_t)MAXM * 8, st_));
+            k_lk_scan_c_b<<<dim3(gx, nseg), 256, 0, st_>>>(cd_, cn_d_, hdb_, hnb_, hs, bseg_d_, lkc_, corpus_scan_);
+        }
+        k_lk_pick_b<<<1, 32, 0, st_>>>(hdb_, hnb_, hs, bseg_d_, nseg, k, blk_min_, lkbb_, svt_, blkcnt_, nolk_d_, blk_hi_, blk_lmax_, bem_,
+                                       cuse ? cd_ : nullptr, cuse ? lkc_ : nullptr, cmin, cuse ? blkccnt_ : nullptr);
         KCHK("batch lookup");
     }
     KCHK("batch step");

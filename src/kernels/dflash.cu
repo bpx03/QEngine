@@ -664,9 +664,9 @@ __global__ void __launch_bounds__(256) select_kernel(const float* __restrict__ u
     }
 }
 
-__global__ void set_tok_kernel(int* tok, const int* src) { QE_IDLE_PROBE_SITE;
+__global__ void set_tok_kernel(int* tok, const int* src, int mask) { QE_IDLE_PROBE_SITE;
     const int i = threadIdx.x;
-    if (i < kDflBlock) tok[i] = i == 0 ? *src : kDflMask;
+    if (i < kDflBlock) tok[i] = i == 0 ? *src : mask;
 }
 
 }  // namespace
@@ -731,4 +731,4 @@ __global__ void take_row0_kernel(const float* __restrict__ g, int* __restrict__ 
     if (i >= 1 && i < kDflBlock) tokens[i] = __float_as_int(g[i]);
 }
 void dfl_take_row0(const float* gathered, int* tokens, cudaStream_t st) { take_row0_kernel<<<1, 32, 0, st>>>(gathered, tokens); }
-void dfl_set_block_tokens(int* tok, const int* src, cudaStream_t st) { set_tok_kernel<<<1, 32, 0, st>>>(tok, src); }
+void dfl_set_block_tokens(int* tok, const int* src, int mask, cudaStream_t st) { set_tok_kernel<<<1, 32, 0, st>>>(tok, src, mask); }

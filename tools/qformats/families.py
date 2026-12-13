@@ -7,6 +7,8 @@ Rules (user decisions 2026-11-29, issue #35):
   Flash-Next dense classes; its adapter only refuses 16-bit routed experts, which have no other route.)
 * A module the source quantized but the engine reads in 16 bits (lm_head, embeddings, MTP, vision, in_proj_a/b ...)
   is dequantized and rounded once to bf16; every such module is listed in qengine_import.json with the largest change.
+  Exception ([import-mtp-packed], issue #36): the 27B MTP projections the engine also reads packed (4-bit symmetric
+  group 128, whole load groups q/k/v and gate/up) keep their codes; only their scales are rounded to BF16.
 * Tuned extras (fine-tuned MTP head, token_rank.bin, the DFlash2 drafter, the LSA map) are picked by shape
   compatibility with the imported checkpoint, never by the model card's base_model; each choice is logged.
 """
@@ -149,8 +151,9 @@ class QwenFlashNext:
 
 
 class Qwen4_35B(QwenFlashNext):
-    """[qwen4-35b] Qwen4-35B-A3B (qwen4_moe): the Flash-Next layout with smaller dims; routed experts come only as
-    calibrated / bootstrap per-layer files (--experts-gptq), the BF16 source has no INT4 export to repack"""
+    """[qwen4-35b] Qwen4-35B-A3B (qwen4_moe): the Flash-Next layout with smaller dims; routed experts come as
+    calibrated / bootstrap per-layer files (--experts-gptq) for a BF16 source, or are repacked from a W4A16 export
+    (target qwen4:w4a16, PR #76)"""
     name = "qwen4-35b"
     NE, H, I = 256, 2048, 512
     LAYERS, NGRAM_ROWS, PLE_DIM = 40, 1250028, 128
@@ -314,8 +317,9 @@ def _hf_revision(src):
     return None
 
 
-def plan_27b(src, fam=None, mtp_from=None):
-    """read and check everything before any byte is written: (plan dict) or Refused"""
+def plan_27b(src, fam=None, mtp_from=None, mtp_packed=True):
+    """read and check everything before any byte is written: (plan dict) or Refused.
+    mtp_packed=False: every quantized MTP projection is dequantized to bf16 (the pre-[import-mtp-packed] output)"""
     fam = fam or Qwen38_27B()
     cfg_p = os.path.join(src, "config.json")
     if not os.path.exists(cfg_p):
@@ -383,6 +387,9 @@ def plan_27b(src, fam=None, mtp_from=None):
         deq[em] = read(S, sm, kind, R.module(sm))
         if deq[em].note:
             notes.append(deq[em].note)
+    mtp_keep, mtp_notes = _mtp_packed(deq) if mtp_packed else ({}, {})
+    for em in mtp_keep:
+        deq.pop(em)
     # every other tensor (quantization artefacts of the modules above excluded)
     plain = {}
     for n in S.where:
@@ -402,7 +409,56 @@ def plan_27b(src, fam=None, mtp_from=None):
             if quantized_modules(mtp_src) or foreign(mtp_src):
                 raise Refused(f"{p}: quantized MTP file (a 16-bit model_mtp.safetensors is expected beside the shards)")
     return {"fam": fam, "cfg": cfg, "t": t, "qc": qc, "kind": kind, "kdetail": kdetail, "S": S, "qls": qls,
-            "bits": bits.pop(), "deq": deq, "plain": plain, "mtp_src": mtp_src, "notes": notes, "scale_rel": scale_rel}
+            "bits": bits.pop(), "deq": deq, "plain": plain, "mtp_src": mtp_src, "notes": notes, "scale_rel": scale_rel,
+            "mtp_keep": mtp_keep, "mtp_notes": mtp_notes}
+
+
+# the MTP head's projections as the 27B engine loads them (src/model.cpp Worker::load_mtp): one load_lin per group, and
+# a group is either all packed (weight_packed + weight_scale: codes as stored, since [dfl-cfg]) or all BF16 (rounded
+# with the engine's RTN at load). Column slices per card are multiples of 128 (config.cpp fc_k / o_heads / inter).
+MTP_GROUPS = (("mtp.fc",),
+              ("mtp.layers.0.self_attn.q_proj", "mtp.layers.0.self_attn.k_proj", "mtp.layers.0.self_attn.v_proj"),
+              ("mtp.layers.0.self_attn.o_proj",),
+              ("mtp.layers.0.mlp.gate_proj", "mtp.layers.0.mlp.up_proj"),
+              ("mtp.layers.0.mlp.down_proj",))
+
+
+def _mtp_packed(deq):
+    """[import-mtp-packed] the quantized MTP projections kept packed: ({engine module: QLinear}, {module: why not}).
+    A group is kept when every matrix of it is quantized and is what the engine's packed MTP path reads as is: 4-bit,
+    symmetric, group 128, scales that round to BF16 within half a step (the engine reads BF16 scales only). Anything
+    else is dequantized to bf16 as before (the engine then rounds it with its RTN rule at load)."""
+    keep, why = {}, {}
+    for grp in MTP_GROUPS:
+        have = [m for m in grp if m in deq]
+        if not have:
+            continue
+        if len(have) != len(grp):
+            for m in have:
+                why[m] = (f"dequantized: the engine loads {' / '.join(g.rsplit('.', 1)[1] for g in grp)} as one matrix "
+                          f"and {', '.join(m_ for m_ in grp if m_ not in deq)} is 16-bit in the source")
+            continue
+        bad = None
+        for m in grp:
+            ql = deq[m]
+            if ql.bits != 4 or ql.group != 128 or ql.zero != 8:
+                bad = f"{m}: {ql.bits}-bit group {ql.group} (the packed MTP path reads 4-bit symmetric group 128)"
+            elif ql.K % 128 or ql.N % 16:
+                bad = f"{m}: [{ql.N}, {ql.K}] (rows % 16, columns % 128)"
+            else:
+                try:
+                    convert_scales(m, ql.scales, ql.scale_dtype, "BF16")
+                except Refused as ex:
+                    bad = str(ex)
+            if bad:
+                break
+        if bad:
+            for m in grp:
+                why[m] = f"dequantized: {bad}"
+            continue
+        for m in grp:
+            keep[m] = deq[m]
+    return keep, why
 
 
 def _bf16_chunks(name, S, conv, rows=8192):
@@ -444,15 +500,19 @@ def _prepare_out(out, force):
 
 
 def import_27b(src, out, kv_from=None, extras_from=None, tokenizer_from="auto", verify=8, source_id=None,
-               dflash=None, scale_dtype="BF16", copy_extras=True, force=False):
+               dflash=None, scale_dtype="BF16", copy_extras=True, force=False, mtp_packed=True):
     """the whole 27B import (see tools/import_checkpoint.py); returns the qengine_import.json record"""
     t0 = time.time()
-    P = plan_27b(src)
+    P = plan_27b(src, mtp_packed=mtp_packed)
     fam, S, t, qls, deq, plain = P["fam"], P["S"], P["t"], P["qls"], P["deq"], P["plain"]
+    mk = P["mtp_keep"]
     for n in P["notes"][:5]:
         log("note:", n)
     log(f"source {src}: {P['kind']} ({P['kdetail']}), {len(qls)} {P['bits']}-bit layer projections, "
-        f"{len(deq)} quantized modules the engine reads in 16 bits (dequantized to bf16)")
+        f"{len(deq)} quantized modules the engine reads in 16 bits (dequantized to bf16)"
+        + (f", {len(mk)} quantized MTP projections kept packed" if mk else ""))
+    for m, why in sorted(P["mtp_notes"].items()):
+        log(f"MTP {m}: {why}")
     _prepare_out(out, force)
     try:
         kv = Source(kv_from) if kv_from and os.path.exists(os.path.join(kv_from, "model.safetensors")) else None
@@ -464,6 +524,10 @@ def import_27b(src, out, kv_from=None, extras_from=None, tokenizer_from="auto", 
         for suf, d, shp in ((".weight_packed", "I32", (ql.N, ql.K * ql.bits // 32)), (".weight_scale", scale_dtype,
                             (ql.N, ql.K // 128)), (".weight_shape", "I64", (2,))):
             main.append((em + suf, d, shp, ("q", em, suf)))
+    for em, ql in mk.items():  # (BF16 scales whatever scale_dtype says: the engine's packed MTP path reads BF16 only)
+        for suf, d, shp in ((".weight_packed", "I32", (ql.N, ql.K // 8)), (".weight_scale", "BF16", (ql.N, ql.K // 128)),
+                            (".weight_shape", "I64", (2,))):
+            mtp.append((em + suf, d, shp, ("q", em, suf)))
     for em, ql in deq.items():
         (mtp if em.startswith("mtp.") else main).append((em + ".weight", "BF16", (ql.N, ql.K), ("d", em, None)))
     for en, sn in plain.items():
@@ -488,7 +552,7 @@ def import_27b(src, out, kv_from=None, extras_from=None, tokenizer_from="auto", 
                                          "U32", "F32", "F64", "I64", "U64"])}
     main.sort(key=lambda p: (-order[p[1]], p[0]))
     mtp.sort(key=lambda p: (-order[p[1]], p[0]))
-    rep = {"scale_rel_max": 0.0, "verified": [], "dequant_bf16": {}, "dtype_converted": {}}
+    rep = {"scale_rel_max": 0.0, "verified": [], "dequant_bf16": {}, "dtype_converted": {}, "mtp_packed": {}}
     conv = rep["dtype_converted"]
 
     def chunks(kind, a):
@@ -518,22 +582,31 @@ def import_27b(src, out, kv_from=None, extras_from=None, tokenizer_from="auto", 
         try:
             for i, (n, d, s, (kind, a, b)) in enumerate(plan):
                 if kind == "q":  # each part on its own (the dtype order puts all packs first): no module stays in RAM
-                    ql = qls[a]
+                    is_m = a in mk
+                    ql, sdt = (mk[a], "BF16") if is_m else (qls[a], scale_dtype)
                     if b == ".weight_packed":
-                        tens, r = write_linear(ql, scale_dtype)
-                        rep["scale_rel_max"] = max(rep["scale_rel_max"], r["scale_rel_max"])
-                        rep.setdefault("scales", set()).add(r["scales"].split(" (")[0])
+                        tens, r = write_linear(ql, sdt)
+                        if is_m:  # (every kept MTP matrix is checked: a handful, small)
+                            ok, det = exact_check(ql)
+                            ok2, det2 = verify_linear(ql, tens, sdt)
+                            rep["mtp_packed"][a] = {"source": f"{ql.fmt} {ql.bits}-bit g{ql.group} {ql.scale_dtype} scales",
+                                                    "scales": r["scales"], "source_vs_intermediate": det,
+                                                    "target_readback": det2}
+                            if not (ok and ok2):
+                                raise Refused(f"{a}: exactness check failed: {det} / {det2}")
+                        else:
+                            rep["scale_rel_max"] = max(rep["scale_rel_max"], r["scale_rel_max"])
+                            rep.setdefault("scales", set()).add(r["scales"].split(" (")[0])
                         if a in pick:
                             ok, det = exact_check(ql)
-                            ok2, det2 = verify_linear(ql, tens, scale_dtype)
+                            ok2, det2 = verify_linear(ql, tens, sdt)
                             rep["verified"].append({"module": a, "source_vs_intermediate": det, "target_readback": det2})
                             if not (ok and ok2):
                                 raise Refused(f"{a}: exactness check failed: {det} / {det2}")
                         w.put(n, tens[b])
                         ql.release()
                     elif b == ".weight_scale":
-                        w.put(n, (np.ascontiguousarray(convert_scales(a, ql.scales, ql.scale_dtype, scale_dtype)[0]),
-                                  scale_dtype))
+                        w.put(n, (np.ascontiguousarray(convert_scales(a, ql.scales, ql.scale_dtype, sdt)[0]), sdt))
                     else:
                         w.put(n, (np.array([ql.N, ql.K], dtype=np.int64), "I64"))
                 else:
@@ -588,7 +661,10 @@ def import_27b(src, out, kv_from=None, extras_from=None, tokenizer_from="auto", 
         log(f"note: chat_template.jinja from {copied['chat_template.jinja']} (the source ships none as a file; its "
             "tokenizer_config.json template, if any, is in the copied tokenizer_config.json)")
     # ---- extras by shape
-    mtp_shapes = {n: (d, tuple(s)) for n, d, s, _ in mtp}
+    # (a packed MTP projection is compared by its logical name and shape, name.weight [N, K], as the BF16 one was: a
+    # fine-tuned head of the same shapes fits either way, the engine reads both forms)
+    mtp_shapes = {n: (d, tuple(s)) for n, d, s, pl in mtp if pl[0] != "q"}
+    mtp_shapes.update({em + ".weight": ("BF16", (ql.N, ql.K)) for em, ql in mk.items()})
     extras = pick_extras(out, t, [d for d in (extras_from, kv_from) if d], mtp_shapes, tok_same, dflash, copy_extras)
     for k, v in extras.items():
         log(f"extra {k}: {v}")
@@ -602,6 +678,8 @@ def import_27b(src, out, kv_from=None, extras_from=None, tokenizer_from="auto", 
         "scales": sorted(rep.get("scales", ())), "scale_rel_max": rep["scale_rel_max"],
         "verified": rep["verified"],
         "dequantized_to_bf16": rep["dequant_bf16"],
+        "mtp_packed": rep["mtp_packed"],
+        "mtp_dequantized_why": P["mtp_notes"],
         "dtype_converted_to_bf16": conv,
         "kv_scales": kv_note,
         "tokenizer_files": copied,
@@ -630,11 +708,20 @@ def check_27b(out, src, n=8):
     names = sorted(P["qls"])
     if 0 < n < len(names):
         names = names[:: max(1, len(names) // n)][:n]
+    # the MTP projections an import keeps packed: all of them when the output holds them packed (an output written
+    # with mtp_packed=False holds them as BF16 and is not checked here)
+    M = None
+    mp = os.path.join(out, "model_mtp.safetensors")
+    if P["mtp_keep"] and os.path.exists(mp):
+        M = Source(mp)
+        names += sorted(m for m in P["mtp_keep"] if m + ".weight_packed" in M)
     res = []
     for em in names:
-        ql = P["qls"][em]
-        d = O.dtype(em + ".weight_scale")
-        tens = {".weight_packed": (O.get(em + ".weight_packed"), "I32"), ".weight_scale": (O.get(em + ".weight_scale"), d)}
+        ql = P["qls"].get(em) or P["mtp_keep"][em]
+        O_ = M if em in P["mtp_keep"] else O
+        d = O_.dtype(em + ".weight_scale")
+        tens = {".weight_packed": (O_.get(em + ".weight_packed"), "I32"),
+                ".weight_scale": (O_.get(em + ".weight_scale"), d)}
         ok1, d1 = exact_check(ql)
         ok2, d2 = verify_linear(ql, tens, d)
         res.append((em, ok1 and ok2, d1, d2))
@@ -642,4 +729,6 @@ def check_27b(out, src, n=8):
         ql.release()
     ks = [k for k in O.where if k.endswith("k_scale")]
     log(f"{len(res)} matrices checked, {sum(r[1] for r in res)} exact; {len(ks)} k_scale tensors")
+    if M is not None:
+        M.close()
     return res

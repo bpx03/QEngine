@@ -20,6 +20,7 @@ empty value as set, and a malformed `QE_GEN_TURNS_TOKENS` stops the start. In Do
   - [Large prefill batches: `FLASH_PFB_BIG`](#large-prefill-batches-flash_pfb_big)
   - [KV cache in host RAM (Flash-Next)](#kv-cache-in-host-ram-flash-next)
   - [Disk mode for the n-gram table](#disk-mode-for-the-n-gram-table)
+  - [Low-bit n-gram table](#low-bit-n-gram-table)
   - [Image input](#image-input)
   - [Context up to 1M tokens (YaRN, opt-in)](#context-up-to-1m-tokens-yarn-opt-in)
   - [Qwen4-35B-A3B](#qwen4-35b-a3b)
@@ -93,13 +94,19 @@ keep-alive and the log file are under [Failure handling](#failure-handling-and-h
 | `FLASH_PF_STAGE_SKIP` | `1` | A large prefill batch copies only the host-backed expert groups that have no live copy in the expert cache; the others are read from their cache slot (same weights: identical results). Such batches run without a CUDA graph. With the KV cache in RAM at 1M on 3 cards a 4096-row pass staged 5.6 instead of 11.2 GB: 620 -> 530 ms, a 31K prompt 5.3 -> 4.2 s; KV in VRAM 31K 4.6 -> 4.0 s. | `0` stages every host-backed group again (graph replays). |
 | `FLASH_PF_STAGE_XMB` | `1024` (`2048` on `FLASH_PAR=pp` stages) | Size cap (MB per card) of the ring that stages host-backed expert groups for large prefill batches. The part above 512 MB is lent to the expert cache between large prefill batches and taken back for each one. It matters on 2 cards, where about half of the expert groups live in host RAM; on 3 cards 512 MB already hold a layer. | `0` restores the fixed 512 MB ring (to rule it out while debugging); otherwise leave it. |
 | `FLASH_PF_STAGE_MIN` | `1024` with peer access when the staging ring holds a whole layer's host-backed expert groups (3 cards), else `2048` | Prefill batches of at least this many rows (and at least two 512-row chunks) copy their host-backed expert groups into the staging ring beside the compute; shorter ones read them straight from host RAM inside the MoE kernels. On 3 cards with peer access, appends of 1,024-2,047 tokens to a long conversation (the agent case) now stage: a 1,024-token turn on a 90K conversation 193-229 -> 179-181 ms to the first token, on 16K about 3 % faster, same output. Without peer access, or on 2 cards where the ring does not hold a layer, staging these batches is slower, so they keep `2048`. | `2048` restores the earlier threshold. |
-| `FLASH_NGRAM` | auto | n-gram embedding table: `int8` when `ngram_int8.safetensors` exists in the model directory, else `bf16`. | Set `bf16` to force the BF16 table (needs the original shard and 102 GB of pinned RAM). |
-| `FLASH_NGRAM_PIN` | set by the host-RAM plan (`1` when the table fits) | `0`: disk mode, the INT8 n-gram table is read through the file mapping instead of being pinned; `1`: pinned even if the plan says it does not fit (see [Host memory](hardware.md#host-memory-flash-next); measurements under [Disk mode](#disk-mode-for-the-n-gram-table)). | Leave unset: the start-up picks it from the RAM. |
+| `FLASH_NGRAM` | auto | n-gram embedding table: `int8` when `ngram_int8.safetensors` exists in the model directory, else a low-bit copy (`q6`, `q5`, `q4g32`) when one is the only table there, else `bf16`. | `q6` uses the 6-bit copy (39.0 GB pinned instead of 51.8 GB, same quality within noise; see [Low-bit n-gram table](#low-bit-n-gram-table)). `bf16` forces the BF16 table (needs the original shard and 102 GB of pinned RAM). |
+| `FLASH_NGRAM_PIN` | set by the host-RAM plan (`1` when the table fits) | `0`: disk mode, the quantized n-gram table (INT8 or a low-bit copy) is read through the file mapping instead of being pinned; `1`: pinned even if the plan says it does not fit (see [Host memory](hardware.md#host-memory-flash-next); measurements under [Disk mode](#disk-mode-for-the-n-gram-table)). | Leave unset: the start-up picks it from the RAM. |
 | `QE_NUMA` | unset | Machines with several NUMA nodes (both models): the nodes of the pinned host buffers (n-gram table, host-backed experts, staging buffers), e.g. `0,1,2,3`; several nodes interleave the pages, one prefers it. Unset: each card's node from sysfs, and when sysfs does not know it (`numa_node` -1, `GPU NUMA ID: N/A` in `nvidia-smi topo -m`, seen on Threadripper Pro boards set to several nodes) the pages are interleaved over all nodes, logged once at start. No effect on a single-node machine. | Set it to keep the buffers on chosen nodes. |
 | `FLASH_WEIGHTS_COLD` | `1` | After the load, the engine drops the page cache of the model files it no longer reads: every weight file, and the n-gram table file too when the table is pinned. In disk mode the table's file is kept, so the weights' page cache (about 70 GB, read last) no longer pushes the table out. The mappings stay valid; nothing reads them during serving. | `0` keeps the page cache (only to rule it out); it also turns off the load-time drop (`QE_LOAD_DROP`). |
 | `FLASH_TP_SPIN_US` | `5000` | Tensor parallel: µs a helper thread (one per card after the first) spins after its last job before it sleeps until the next one. The jobs of a decode step and consecutive steps come within this window, so serving speed is unchanged, and an idle server uses no CPU (1.3.4.2 and earlier: one core per helper). | `-1` spins all the time (the old behaviour). |
 | `FLASH_NGRAM_SPIN_MS` | `50` | Disk mode: ms the row-copy thread of each card spins after the last request; then it only polls, every 50 µs during the first second and every 1 ms after, so an idle server costs almost no CPU (1.3.4.2 and earlier: about a third of a core per card). The first decode step after a pause waits at most one poll. | `-1` spins all the time; `0` polls at every step (slower). |
 | `FLASH_LOOKUP` | `1` | Lookup drafts: when the recent tokens repeat an earlier part of the conversation, drafts are copied from there. | `0` turns them off (with `FLASH_DETERMINISTIC=1` for reproducible runs). |
+| `FLASH_PP_LOOKUP` | `0` | With `FLASH_PAR=pp`: `1` keeps batched lookup drafts on the pipeline stages (without it they are off, as before). The drafts ride the persistent pipeline; the per-slot histories are kept on every stage. | Rows longer than `k + 1` also need `FLASH_BLK_HI` above 0 (default 12 on Qwen4-35B, 0 elsewhere); `--mtp-k` above 0. |
+| `FLASH_CORPUS` | `0` | Tokens of the global lookup corpus, a ring on each card that accumulates the finished replies (the server feeds it). With `FLASH_PAR=pp` the ring is allocated on every stage. | The batched lookup reads it as a second source next to the slot's own history. |
+| `FLASH_CORPUS_SCAN` | `2097152` | Corpus ring positions the batched lookup scans per step (the newest ones, ending at the latest reply, also after the ring wraps); `0` scans the whole ring. | A smaller window costs less per step. |
+| `FLASH_CORPUS_MIN` | `12` | Shortest corpus match the batched lookup uses. | |
+| `FLASH_LK_STATS` | `0` | `1`: log lookup counters (share of lookup steps, accept rate, rows per step, corpus picks, history uploads) every `FLASH_LK_STATS_EVERY` steps (default 256). | Pipeline batched path. |
+| `FLASH_PP_LK_CTX` | `0` | With `FLASH_PP_LOOKUP=1`: how many trailing tokens of a slot's history the stages keep; `0` keeps all of them. | |
 | `FLASH_PREFIX_GB` | `8` | Host RAM for pinned system prompts: the KV and state at the end of each agent kind's system prompt (and tools) are kept outside the conversation archive, so a new agent of that kind starts after its system prompt even when the archive is full (a 20K-token system prompt takes about 0.4 GB). Used only as prefixes appear; the least recently used one gives way when it is full. Needs the archive (`FLASH_KV_ARCHIVE_GB` > 0). | Lower it on a machine short of RAM; `0` turns it off. |
 | `FLASH_CKPT_MIN` | `512` | A conversation gets a checkpoint where it diverges from a cached one at least this many tokens in (prefix reuse across conversations). A turn that resumes from a cached point gets no periodic checkpoint within this many tokens after it, so a short append is not split into a few-token batch plus the rest (`FLASH_CKPT_NEAR=1`: the old checkpoints). | Rarely. |
 | `FLASH_CKPT_PE` | `1` | Every prompt keeps the state at its own end (no extra prefill batch: it is the state the prefill ends with). An agent client that sends back another text for the reply, or drops its reasoning, resumes its next turn there instead of recomputing the last turn (agent replay: about a third of the prefill work before). One such state per conversation, the latest. Costs about 2 ms per prompt on 3 cards. | `0` turns it off (the old resume points). |
@@ -271,7 +278,7 @@ takes up to 886 MB per card, only while long contexts run (`FLASH_KV_CACHE_BLOCK
 
 ### Disk mode for the n-gram table
 
-`FLASH_NGRAM_PIN=0` (INT8 table only): the 52 GB n-gram table is not pinned. It stays in the file mapping, and each
+`FLASH_NGRAM_PIN=0` (a quantized table only: INT8 or a low-bit copy): the 52 GB (q6: 39 GB) n-gram table is not pinned. It stays in the file mapping, and each
 step a host thread copies the rows it needs (from the page cache, or from disk on a miss) into a small pinned buffer.
 Since 1.3.4 the start-up also picks this mode by itself when the table does not fit the machine's RAM (the host-RAM
 plan, see [Host memory](hardware.md#host-memory-flash-next)); it no longer needs the NVIDIA open kernel modules
@@ -289,6 +296,55 @@ the cold run, 0.22 s pinned). With more free RAM the page cache keeps more of th
 the warm row. Since 1.3.4.3 the engine drops the weight files' page cache after the load (`FLASH_WEIGHTS_COLD`), so the table is
 the only model file that competes for the page cache.
 
+### Low-bit n-gram table
+
+The INT8 table is the largest single use of host RAM (Flash-Next 51.8 GB, Qwen4-35B-A3B 20.8 GB).
+`tools/convert_ngram_lowbit.py` makes a smaller copy of it from the model's `ngram_int8.safetensors` (both models; the
+row width comes from the table). `--verify N` re-checks N sampled rows per shard byte for byte after the conversion.
+The table is written as `ngram_q6.safetensors.partial` and renamed only when it is complete and checked, so an
+interrupted run never leaves a file the engine would load:
+
+```bash
+python3 tools/convert_ngram_lowbit.py --format q6 --model <model dir> --verify 64   # -> ngram_q6.safetensors
+```
+
+Start with `FLASH_NGRAM=q6`. The file must be in the model directory: the engine finds the table by tensor name among
+the directory's `.safetensors` files. With Docker, copy it into the model directory on the host: a bind mount of the
+file alone into the read-only model mount fails at container start. Once `ngram_int8.safetensors` is deleted, the q6
+copy is used without the setting.
+The pinned table, disk mode (`FLASH_NGRAM_PIN=0`) and the small-card disk tier all take the format, and with
+`--replicas` (Qwen4) the shared copy is the table the replicas use. A table of another model or format is refused at
+start.
+
+| format | bytes / row (Flash-Next / Qwen4) | table (Flash-Next / Qwen4) | row error vs the INT8 rows (mean / p99) |
+|---|---:|---:|---|
+| `int8` | 162 / 130 | 51.8 / 20.8 GB | (0.66 % vs BF16) |
+| `q6`: 6-bit, fp16 scale per row | 122 / 98 | 39.0 / 15.7 GB | 2.66 / 3.61 % |
+| `q5`: 5-bit, fp16 scale per row | 102 / 82 | 32.6 / 13.1 GB | 5.30 / 7.20 % |
+| `q4g32`: 4-bit, fp16 scale per 32 values | 90 / 72 | 28.8 / 11.5 GB | 9.07 / 10.89 % |
+
+Next-token KL against BF16 on the reference set in [Quality](benchmarks.md#quality) (21 cases, 3× RTX 3090, 1.6.0),
+each format compared with INT8 case by case (two INT8 runs were bit-identical), bootstrap 95 % interval over the cases
+(`tools/flash_kl_compare.py` on the runs' `--work` directories):
+
+| table | mean KL | change vs INT8 [95 % CI] | WikiText-2 KL (10 cases) |
+|---|---:|---|---:|
+| `int8` | 0.1142 | | 0.1246 |
+| `q6` | 0.1152 | +0.0010 [-0.0038, +0.0075] | 0.1242 |
+| `q5` | 0.1158 | +0.0016 [-0.0048, +0.0073] | 0.1353 (+8.7 %, 8 of 10 cases worse) |
+| `q4g32` | 0.1268 | +0.0127 [+0.0034, +0.0238] | 0.1534 (+23 %) |
+
+A second check against the checkpoint's own BF16 n-gram table (Flash-Next, 2× RTX 3090, 4 texts × 192
+teacher-forced rows, December 12, 2026): next-token KL vs the BF16 table 0.0314 with the INT8 table and 0.0338 with
+`q6`, top-1 agreement 92.58 % for both; INT8 and `q6` give the same speed (and INT8 the same output as before this
+change).
+
+`q6` is the one to use: within noise overall and flat on WikiText. `q5` loses on WikiText; `q4g32` is clearly worse.
+Speed is unchanged: on 3× RTX 3090, `q5` (the same decode work as `q6`) against INT8 was within the run-to-run spread
+of INT8 for decode, 10K / 90K prefill and a 4 × 50K agent test; on 4× RTX 5080 with 4-bit KV, `q6` against INT8 the
+same for prefill up to 270K and the agent test. On the 5080 box the 12.8 GB
+went to the archive (19.2 -> 30.2 GB) and pinned prefixes (3.2 -> 5.0 GB).
+
 ### Image input
 
 With `--vision 1` (both models):
@@ -299,6 +355,7 @@ With `--vision 1` (both models):
 | `QE_VISION_DTYPE` | Flash-Next `fp16`, 27B `bf16` | Precision of the encoder's matrix products (`fp16` or `bf16`); on Flash-Next `bf16` is less accurate at the same speed. |
 | `QE_VISION_RES32` | Flash-Next `1`, 27B `0` | `1` keeps the encoder's residual stream in fp32. `0` only for comparison. |
 | `QE_VISION_CACHE_MB` | `2048` | Host-RAM cache of encoded images, so an image repeated in a conversation is encoded once. Raise it when conversations carry many distinct images. |
+| `QE_VISION_RETRY_S` | `60` | Seconds between retries of an encoder that failed on the GPU. A CUDA error or out-of-memory in the encoder first frees its memory, has the engine lend room and retries once (one `vision: encoder CUDA error` log line). Only if that fails too is the encoder marked unavailable: image requests get HTTP 503 while text is served as usual, `/health` says `degraded` with `vision: broken`, and the encoder is tried again at most this often. |
 
 `--vision-device` picks the GPU of the encoder (default: the last one), `--max-image-pixels` the largest image
 (default 4.2 MPix = 4,096 image tokens; larger images are downscaled).
@@ -489,6 +546,7 @@ row below or the [model page](models/qwen4-35b-a3b.md) says otherwise.
 | setting | default | meaning |
 |---|---|---|
 | `FLASH_PAR` | `pp_prefill` on 2 cards | `tp` = plain TP2 for every prompt (no D3) |
+| `FLASH_KV_BITS` | `8` | `4`: the 4-bit KV cache (the Flash-Next format, MTP layer too): 7,040 instead of 12,144 bytes per token. One 8 GB card: context 106,496 instead of 57,344; one 12-24 GB card: the same 262,144 context with more experts on the card; two cards: a 1.73x KV pool (2 x 24 GB: 1.45M instead of 0.84M tokens per card). KL against BF16 0.0742 instead of 0.0717 (A-KF, 10-case set); speed within about 3 % of FP8 (one 24 GB card: code -2.8 %, narrative +4.6 %, c=4 level, 110K prompt 2.6 % faster). `FLASH_ATTN_TC` other than `2`, `FLASH_ATTN_DEC=0`, `FLASH_DEC_NOPF` and `FLASH_QSA_A` keep FP8 (logged). See the [model page](models/qwen4-35b-a3b.md#smaller-kv-cache-4-bit-opt-in) |
 | `FLASH_PP_CP` | 1 on 2 cards with GPU P2P | D3: prompts with many uncached tokens are prefilled by both cards at once, then decoded with TP2; 0 = off. Without peer access (unless `FLASH_CP_HOST` is on, the Windows default), or with a debug switch that disables the one-card prefill path D3 runs (`FLASH_PF1R=0`, `FLASH_HCD_KS=4`, `FLASH_DETERMINISTIC=1`, ...), the server starts in plain TP2 and logs why |
 | `FLASH_CP_MIN_TOKENS` | 6144 | uncached tokens from which a prompt takes D3 on an otherwise idle server |
 | `FLASH_CP_MIN_TOKENS_BUSY` | 4097 | the same while another conversation is decoding (D3 then wins from its minimum, 4097; a value above `FLASH_CP_MIN_TOKENS` sends fewer prompts to D3 while others decode); 0 = use `FLASH_CP_MIN_TOKENS` in both cases |
@@ -519,7 +577,11 @@ row below or the [model page](models/qwen4-35b-a3b.md) says otherwise.
 | `FLASH_IDX_TILE_DEC` / `FLASH_IDX_SELSEG_TP` | 1 / 1 | decode steps: the indexer scores all rows of a step in one tile kernel (the keys read once per step), and on 2 cards the block selection runs over segments instead of one block per row; same output, faster decode at long contexts; 0 = off |
 | `FLASH_IDX_SEG_GM` | 1 | long contexts (above ~360K positions per card): the indexer's merge reads from L2 instead of one block per row (+11 % decode at 1M); 0 = off |
 | `FLASH_ROPE_ACC` | 1 | above a 262,144 context: RoPE frequencies and sin / cos in double precision; 0 = off |
-| `FLASH_DFLASH` | 1 | DFlash2 block drafter for single-conversation decode when its checkpoint is found (see the [model page](models/qwen4-35b-a3b.md#dflash2-drafter)); each conversation switches between DFlash2 and the MTP head by measured acceptance; batched steps use MTP. 0 = MTP only |
+| `FLASH_DFLASH` | 1 | DFlash2 block drafter for single-conversation decode when its checkpoint is found (see the [model page](models/qwen4-35b-a3b.md#dflash2-drafter)); each conversation starts on DFlash2 and switches to the MTP head only where that is faster (measured tokens per ms, e.g. prose in other languages than English); batched steps use MTP. 0 = MTP only |
+| `FLASH_DFLASH_ADAPT` | 1 | each DFlash2 step verifies 0 to 7 drafts, chosen from the drafter's own confidence and the measured cost of each verify width (long drafts on code, short ones on prose); 0 = every step verifies 5 drafts with the older picker (the 2.2.0 behaviour) |
+| `FLASH_DFLASH_B` | 8 (6 with `FLASH_DFLASH_ADAPT=0`) | most drafter rows per step (2 to 8): at most this minus 1 drafts are verified |
+| `FLASH_DFLASH_COSTS` / `FLASH_DFLASH_MTPCOST` | measured table (1 card 5.82 to 9.02 ms for 0 to 7 drafts; 2 cards 4.62 to 6.78) / 6.63 ms (2 cards 4.97) | with `FLASH_DFLASH_ADAPT=1`: the step cost by verified drafts (8 comma-separated ms values) and the MTP step cost the length choice and the DFlash2 / MTP picker use; only worth changing on a card much faster or slower than an RTX 3090. Fixed at load, so the output stays deterministic |
+| `FLASH_DFLASH_RLO`, `FLASH_DFLASH_MTP_PRIOR`, `FLASH_DFLASH_REXPLORE` / `FLASH_DFLASH_REXPLORE_MAX` | 0.9, 2.0, 48 / 384 | with `FLASH_DFLASH_ADAPT=1`, the picker's tuning: a conversation leaves DFlash2 when its tokens per ms fall below this share of the MTP rate; the MTP tokens per step assumed before MTP was seen; MTP steps before a short DFlash2 retry (doubled after each failed retry, up to the max). `FLASH_DFLASH_KFIX`, `FLASH_DFLASH_CAL=identity` and `FLASH_DFLASH_CALDUMP` are measurement knobs |
 | `FLASH_DFLASH_MODEL` | unset | path of the drafter's `model.safetensors`; unset = `<model dir>/dflash2/model.safetensors`, then `<models>/Qwen4-35B-A3B-DFlash2/model.safetensors`; none found = MTP drafts with a `WARNING` start-up line that says where to put the drafter |
 | `FLASH_DFLASH_STORE` | 1 | keeps each conversation's drafter context in host RAM (~11 MB per slot and card) so it comes back after another conversation ran; 0 = off (weaker drafts after a switch, output unchanged) |
 | `FLASH_HEAD4R` | 16 (Flash-Next: 0) | output head: an INT4 copy of the head screens each row, then the top N candidates per row are rescored exactly from the BF16 head rows kept in pinned host RAM (about 1 GB). Greedy output follows the BF16 head; the INT8 head it replaces is not exact. I checked it on December 10, 2026 against the full BF16 head on 8,054 rows up to 64K tokens deep: the exact top token was always inside the screened candidates, and sampling with `top_k` 20 (the usual Qwen setting) was unchanged within 2e-5 on average. Without that much pinned host memory the engine uses the INT8 head and says so in the log. 0 = the INT8 head |
@@ -572,7 +634,7 @@ row below or the [model page](models/qwen4-35b-a3b.md) says otherwise.
 | `QE_DFLASH_DIR` | `$QE_DISK_CACHE/dflash2`, else `~/.cache/qengine/dflash2` | Where the server keeps the downloaded DFlash2 drafter. |
 | `QE_ASSETS_DIR` | `~/.cache/qengine/assets` | Where the server keeps the downloaded `model_mtp_ft.safetensors` / `token_rank.bin`. |
 | `QE_ASSETS_URL` | `https://github.com/bpx03/QEngine/releases/latest/download` | Download those files from a mirror instead (the `SHA256SUMS` check stays). |
-| `QE_TUNE_FILE` | `$XDG_CACHE_HOME/qengine`, else `~/.cache/qengine`, one file per model and setup | Both models: the GEMM tuning table written at the first start on a card count. It is keyed by the GEMM code (since 2.2; before, every new version tuned again), so an upgrade that leaves the GEMM kernels unchanged keeps the stored choices (no retune). On Windows the folder is `.cache\qengine` inside the QEngine data folder. Starts that report a different CUDA runtime (for example with images on and off) keep separate tables and tune once each; the newest 8 tables per model are kept. A path uses that file; `off` or `0` = no table (tuned again at every start). |
+| `QE_TUNE_FILE` | `$XDG_CACHE_HOME/qengine`, else `~/.cache/qengine`, one file per model and setup | Both models: the GEMM tuning table written at the first start on a card count. It is keyed by the GEMM code (since 2.2; before, every new version tuned again), so an upgrade that leaves the GEMM kernels unchanged keeps the stored choices (no retune). On Windows the folder is `.cache\qengine` inside the QEngine data folder. Starts with images on and off share one table (the key has no CUDA runtime version; a table written by 2.2.0 is taken over without a retune); the newest 8 tables per model are kept. A path uses that file; `off` or `0` = no table (tuned again at every start). |
 | `QE_TUNE_RETUNE` | `0` | Both models: `1` tunes the GEMMs again and overwrites the table (e.g. after a hardware change the table's key does not see). |
 | `QE_GEMM_TUNE` | 27B `1`; Flash-Next and Qwen4-35B-A3B `0` | `1`: the GEMM tile of each shape is picked by timing the candidates at the first start (stored in the table above); `0`: the cost model's pick, without timing, the same in every process (as fast for the Flash-family shapes). |
 | `QE_KV_SCALES` | unset | Safetensors file with `k_scale` / `v_scale` for a checkpoint without FP8 KV scales, e.g. the `model.safetensors` of the 27B INT4 checkpoint. Without them the KV cache is bf16: half the pool, no KV position split. |
@@ -1122,6 +1184,7 @@ The converter's options beyond the [guide](convert.md). Flags go to the subcomma
 | `--kv-from DIR` | `models/Qwen3.8-27B-INT4` | (27B) checkpoint whose FP8 KV scales and tokenizer files are copied (`''` = none; in Docker give `/models/...`) |
 | `--extras-from DIR`, `--no-extras` | the `--kv-from` checkpoint, off | (27B) where the tuned extras (`model_mtp_ft.safetensors`, `token_rank.bin`) are taken from when their shapes fit; `--no-extras` copies none |
 | `--tokenizer-from auto\|ref\|src` | `auto` | (27B) tokenizer files from the reference checkpoint or the source (`auto`: the reference's when they are equal) |
+| `--mtp-dequant` | off | (27B) write every quantized MTP projection as BF16 (the engine rounds it to INT4 again at load) instead of keeping the 4-bit symmetric group-128 ones packed with their own codes |
 | `--dflash DIR` | `QE_DFLASH`, else a `dflash2/` next to the output or the reference, else `~/.cache/qengine/dflash2` | (27B) the DFlash2 drafter whose config is checked against the import (the server fetches the drafter; nothing is copied) |
 | `--force` | off | (27B) `--out` may hold an earlier import |
 | `--dense-gptq DIR` | - | (`qfn:*`) calibrated `dense_LXX.safetensors` for the shared expert and PLE k / v instead of RTN |
@@ -1163,6 +1226,8 @@ cmake --build build --target qe_w8q
 python3 tools/convert_flash_next.py --mtp-int4 --int8 in_proj_qkv,in_proj_z,out_proj
 # 3. INT8 n-gram table -> models/Qwen3.8-Flash-Next-QE-INT4/ngram_int8.safetensors (51.8 GB)
 python3 tools/convert_ngram_int8.py
+#    optional: a 6-bit copy, 12.8 GB less pinned RAM (see "Low-bit n-gram table")
+#    python3 tools/convert_ngram_lowbit.py --format q6
 # 4. the three small files (shipped in data/flash-next/)
 cp data/flash-next/token_rank.bin data/flash-next/expert_prior.bin data/flash-next/cold_experts.json \
    models/Qwen3.8-Flash-Next-QE-INT4/
@@ -1455,7 +1520,7 @@ server/           app.py (OpenAI + Anthropic API, tool calls, grammars, scheduli
                   model_profile.py (per-model defaults), think_budget.py, vision.py, steering.py,
                   dashboard + qetop.py (monitoring), templates/ (chat template), run.sh
 tests/            regression tests (engines, server, kernels)
-tools/            model conversion (convert_flash_next.py, convert_ngram_int8.py, convert_ngram_fp8.py), reference dumps, draft vocabulary,
+tools/            model conversion (convert_flash_next.py, convert_ngram_int8.py, convert_ngram_lowbit.py, convert_ngram_fp8.py), KL against BF16 (flash_kl_ref.py, flash_kl_compare.py), reference dumps, draft vocabulary,
                   GLM-5.3-Flash data files (tools/glm/)
 bench/            serving_suite.py and the benchmark harness
 docs/             advanced.md: common settings, more settings, measurements, steering, troubleshooting;
