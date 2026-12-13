@@ -165,6 +165,9 @@ add_executable(flash_run_q35 src/flash/flash.cu src/flash/flash_seq.cu src/flash
 add_library(qflash_q35 SHARED src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_capi.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
 foreach(t flash_run_q35 qflash_q35)
   target_compile_definitions(${t} PRIVATE QE_Q35=1)
+  if(DEFINED QE_MOE_TOPK)  # [token-alpha] routed experts/token in this build (e.g. -DQE_MOE_TOPK=16); FLASH_TOKEN_ALPHA=1 then applies Eq. 4
+    target_compile_definitions(${t} PRIVATE QE_MOE_TOPK=${QE_MOE_TOPK})
+  endif()
   target_include_directories(${t} PRIVATE src ${CMAKE_BINARY_DIR}/gen)
   target_link_libraries(${t} PRIVATE CUDA::cudart CUDA::cuda_driver)
   add_dependencies(${t} qe_build_id)

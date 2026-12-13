@@ -91,15 +91,34 @@ struct QpUnion {
 // [qwen4-35b] the model is a compile-time choice: QE_Q35 builds the Qwen4-35B-A3B engine (qwen4_moe: the same
 // architecture with smaller dims) from these sources; without it, Qwen3.8-Flash-Next
 #ifdef QE_Q35
-constexpr int H = 2048, HC = 4, RW = HC * H, LAYERS = 40, NE = 256, TOPK = 8, INTER = 512;
+constexpr int H = 2048, HC = 4, RW = HC * H, LAYERS = 40, NE = 256, INTER = 512;
+#ifdef QE_MOE_TOPK
+constexpr int TOPK = QE_MOE_TOPK;  // [token-alpha] routed experts/token in this build (CMake: -DQE_MOE_TOPK=16)
+#else
+constexpr int TOPK = 8;
+#endif
+constexpr int KTRAIN = 8;  // trained routed experts/token: the Eq. 4 reference set
 constexpr int VOCAB = 248320, NQ = 16, NKV = 2, HD = 256, ROT = 64;
 constexpr int LNK = 16, LNV = 32, DK = 128, DV = 128;
 #else
-constexpr int H = 2560, HC = 4, RW = HC * H, LAYERS = 48, NE = 512, TOPK = 10, INTER = 640;
+constexpr int H = 2560, HC = 4, RW = HC * H, LAYERS = 48, NE = 512, TOPK = 10, KTRAIN = 10, INTER = 640;
 constexpr int VOCAB = 248320, NQ = 24, NKV = 2, HD = 256, ROT = 64;
 constexpr int LNK = 16, LNV = 48, DK = 128, DV = 128;
 #endif
 constexpr int RROWS = (NE + 1 + 15) / 16 * 16;  // router logit rows: NE experts + shared_expert_gate, padded to 16 (QFN 528)
+// [token-alpha] "Watch Your Norms" (EMNLP 2026, Eq. 4) per-token norm calibration, for a build whose TOPK
+// differs from the trained KTRAIN (-DQE_MOE_TOPK=16): the routers renormalize the selected top-TOPK weights
+// over the top-KTRAIN probability mass instead of the top-TOPK mass, keeping their training-time scale (the
+// shared expert is untouched). FLASH_TOKEN_ALPHA=1 enables (default off: stock renormalization; identity
+// when TOPK == KTRAIN). Returns the denominator k to use, 0 = stock.
+inline int moe_calib_denk() {
+    static const int d = [] {
+        const int on = env_int("FLASH_TOKEN_ALPHA", 0);
+        if (on) fprintf(stderr, "[flash] token_alpha (Eq. 4): routed weights renormalized over top-%d (TOPK=%d)\n", KTRAIN, TOPK);
+        return on ? KTRAIN : 0;
+    }();
+    return d;
+}
 constexpr int kRtRec = 4 + 8 * TOPK + 8 * NE;  // [disk-tier-r1] routing-trace record (int32 words)
 constexpr int KV_LAYERS = LAYERS / 4 + 1;       // full-attention (QSA) layers + the MTP layer (QFN 13)
 // row stride (floats) of the DeltaNet a / b projection rows [b: vl][a: vl][pad]: the GEMV writes its whole padded output
@@ -365,7 +384,7 @@ constexpr int GRP = 128, NGRP = INTER / GRP;
 // router / job kernels: one thread per expert, NWE warps (QFN 16); k_route2 merges NWE x TOPK warp candidates, RL2 per lane
 constexpr int NWE = NE / 32, RL2 = NWE * TOPK / 32;
 static_assert(NE % 32 == 0 && (NWE * TOPK) % 32 == 0, "router: whole warps of experts, whole candidate lanes");
-static_assert(NE >= MAXM * TOPK, "k_jobs: thread e < m x TOPK reads one (row, k) selection");
+static_assert(TOPK >= 1 && TOPK <= 32 && TOPK <= NE, "router: 1 <= TOPK <= 32 within the expert count (warp-shuffle denominators)");  // k_jobs reads the m x TOPK selections strided by NE
 constexpr size_t GG_Q = (size_t)2 * GRP * H / 2, GG_S = (size_t)2 * GRP * (H / 128) * 2;
 constexpr size_t GD_Q = (size_t)H * GRP / 2, GD_S = (size_t)H * (GRP / 128) * 2;
 // [q35-int6] INT6 high-bit planes behind the INT4 group bytes (QE_Q35 checkpoints only; the offsets are build-independent

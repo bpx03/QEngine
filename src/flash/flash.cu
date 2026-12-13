@@ -8171,7 +8171,7 @@ void Worker::moe(Layer& L, int m) {
         } else {
         if (L.router8.q) { rows8(L.router8, x_, H, rlog_, RROWS, m, st_); ns = 1; }
         else gemv_w16_rows(L.router, x_, H, rlog_, RROWS, m, st_, 4, (size_t)m * RROWS);
-        k_topk_rows<<<m, NE, 0, st_>>>(rlog_, ns, gsel_, gw_, gsh_, L.stats, m);
+        k_topk_rows<<<m, NE, 0, st_>>>(rlog_, ns, gsel_, gw_, gsh_, L.stats, m, moe_calib_denk());
         }
         if (dt_ && pfs_use_) dt_pfpred(L, m);  // [disk-tier-r5] the next layer's experts, for its staging request (rlog_ is free now)
         // down into the slot buffer + ordered sums (not in deterministic mode: its fixed-point atomics are exact)
@@ -8364,7 +8364,7 @@ void Worker::moe(Layer& L, int m) {
         sel_ok = true;
         k_route_f<<<dim3((RF_TILES + 3) / 4, RF_SPLIT), 512, 0, st_>>>(L.router8.q, L.router8.s, x_, m, rfpart_, rfcnt_, rlog_, gsel_, gw_,
                                                      gsh_, L.stats, L.gmap, L.groups, ctab(L), L.ndev, jobs_, jw_, njobs_,
-                                                     coldcnt_);
+                                                     coldcnt_, moe_calib_denk());
         KCHK("k_route_f");
     } else {
     int RS = 4;  // router K split (33 row tiles alone would leave most SMs idle)
@@ -8381,7 +8381,7 @@ void Worker::moe(Layer& L, int m) {
     else gemv_w16(L.router, x_, H, rlog_, RROWS, m, st_, RS, (size_t)MAXM * RROWS);
     if (RS == 1) nfs(rlog_, (size_t)m * RROWS, 0, 8);  // [i73-sm120] FLASH_NF_SITES
     if (rv == 4 || (rv != 2 && m > 1)) {  // FLASH_ROUTE=1: the previous default (v4, route2 for m = 1)  // per-row top-10 blocks + one job-building block
-        k_topk_rows<<<m, NE, 0, st_>>>(rlog_, RS, gsel_, gw_, gsh_, L.stats);
+        k_topk_rows<<<m, NE, 0, st_>>>(rlog_, RS, gsel_, gw_, gsh_, L.stats, MAXM, moe_calib_denk());
         KCHK("k_topk_rows");
         sel_ok = true;
         // [qfn-bdec4-jobs] grouped rows: the job list built on FLASH_JOBS_NB blocks (each its slice of the experts; the same
@@ -8394,7 +8394,7 @@ void Worker::moe(Layer& L, int m) {
                                       grouped ? jrow_ : nullptr);
         KCHK("k_jobs");
     } else {
-        k_route2<<<1, NE, 0, st_>>>(rlog_, m, L.gmap, L.groups, jobs_, jw_, njobs_, RS, L.stats, ctab(L), L.ndev, coldcnt_);
+        k_route2<<<1, NE, 0, st_>>>(rlog_, m, L.gmap, L.groups, jobs_, jw_, njobs_, RS, L.stats, ctab(L), L.ndev, coldcnt_, moe_calib_denk());
     }
     }
     if (rt_ring_ && m <= 8 && sel_ok) rtrace(L, m);  // [disk-tier-r1]
@@ -10005,7 +10005,7 @@ void Worker::trunk_batch_sp(int n, unsigned selmask) {
                 k_x_to_r8<<<nr, H / 16, 0, ps>>>(agq_x_, H, H, agq_r8_, agq_r8s_);
                 k_rows_q<<<dim3((nr + RQ_TB - 1) / RQ_TB, (ml->router8.n + RQ_NB - 1) / RQ_NB), 256, RQ_SMEM, ps>>>(
                     ml->router8.q, ml->router8.s, H, ml->router8.n, agq_r8_, agq_r8s_, agq_rlog_, RROWS, nr);
-                k_topk_rows<<<nr, NE, 0, ps>>>(agq_rlog_, 1, gsel_ + (size_t)o0 * TOPK, gw_ + (size_t)o0 * TOPK, gsh_ + o0, nullptr, nr);
+                k_topk_rows<<<nr, NE, 0, ps>>>(agq_rlog_, 1, gsel_ + (size_t)o0 * TOPK, gw_ + (size_t)o0 * TOPK, gsh_ + o0, nullptr, nr, moe_calib_denk());
                 int8_t* const xq = reinterpret_cast<int8_t*>(xho);
                 k_xh_to_q<64><<<nr, H / 16, 0, ps>>>(xho, xq, reinterpret_cast<float2*>(xq + H));
                 k_agq_pack<<<nr, H / 16, 0, ps>>>(xho, gsel_ + (size_t)o0 * TOPK, gw_ + (size_t)o0 * TOPK, gsh_ + o0,

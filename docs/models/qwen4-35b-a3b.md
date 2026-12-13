@@ -254,6 +254,56 @@ then decodes at 26.2 tok/s. On 2 x 8 GB with 16 GB of RAM: 99.4 tok/s for a shor
 `--vision 1` turns on image input (off by default, like every model). The vision weights (0.93 GB) stay in pinned
 host RAM and are moved to the card only while an image is encoded, so text-only use costs nothing (text speed and the expert cache are unchanged with `--vision 1`). Time to first token on two cards: a 1-megapixel image 0.39 s (966 tokens), 4 megapixels 1.09 s (3,901 tokens), the same image again 0.11 s (cached).
 
+## Optional: more routed experts per token, with Eq. 4 norm calibration (`QE_MOE_TOPK` / `FLASH_TOKEN_ALPHA`)
+
+The Qwen4 build routes each token to a compile-time **8 experts × 256**, the trained count. This section is about an
+**optional, off-by-default** variant of that build which routes to more experts and rescales the routed weights so
+their scale stays the one the model was trained with. It changes nothing when it is not built in.
+
+**Background.** *Watch Your Norms: On Test-Time Expert Reduction in Multilingual MoEs* (Ebing & Glavaš, EMNLP 2026,
+arXiv:2612.13386) shows that changing the number of routed experts at test time while keeping the usual
+renormalization (selected weights forced to sum to 1) shifts the norm of the MoE branch in the residual stream —
+their Eq. 4 (`token_alpha`) fixes it per token: renormalize the selected experts over the **trained** top-8
+probability mass instead of over the selected set's mass. The paper uses it to *reduce* experts (8 → 4); the
+community SGLang report that motivated this patch (sgl-project/sglang#57122) runs it the other way — **8 → 16
+experts with calibration** — and reports higher accuracy with fewer generated tokens on a 210-item battery
+(68.6% → 74.8%, −18% tokens). Those numbers are from one author on one benchmark and have had mixed independent
+replications since; treat this feature as an experiment to A/B on your own workload, not as a known win.
+
+**Build it** (stock builds are unaffected; `TOPK` is a compile-time constant throughout this engine, so the routed
+count is a build choice, like `QE_PFM`):
+
+```bash
+cmake -S . -B build -DQE_MOE_TOPK=16 <your usual flags>   # flash_run_q35 / qflash_q35 with TOPK=16
+```
+
+Any value in `1..32` builds (`TOPK ≤ NE` is asserted); `16` is the configuration the report above used. Buffer,
+job-list and slot-row sizes are all parametric in `TOPK`, so they scale with the build — expect more VRAM held by
+per-token slot buffers and roughly double the routed-expert reads per token before any token-count saving.
+
+**Turn the calibration on or off at run time** (same binary, restart to change; the start line says when it is on):
+
+| arm | build | setting | routing |
+|---|---|---|---|
+| stock | default | — | top-8, renormalized over top-8 (unchanged) |
+| control | `-DQE_MOE_TOPK=16` | `FLASH_TOKEN_ALPHA` unset/0 | top-16, renormalized over top-16 |
+| Eq. 4 | `-DQE_MOE_TOPK=16` | `FLASH_TOKEN_ALPHA=1` | top-16 weights `w_i = p_i / mass(top-8)`: experts 1–8 keep exactly their stock weights, experts 9–16 are added at their undiluted share |
+
+The shared expert is never rescaled. Calibration applies identically in prefill, decode and draft
+verification (all routed through the same three router kernels: `k_route_f`, `k_topk_rows`, `k_route2`), so
+MTP/DFlash2 draft and target see the same routing. In a stock TOPK=8 build `FLASH_TOKEN_ALPHA=1` is an identity
+(denominator top-8 = selected top-8).
+
+**Suggested A/B.** Same binary, same checkpoint: run your usual prompts/settings with the env var off and on;
+compare quality on a fixed prompt set, output-token counts, draft acceptance, and prefill/decode tok/s. The
+interesting regimes to check are single-stream decode (expert reads dominate, so per-token cost is closest to 2×
+before any saving) and the small-VRAM/disk-tier modes (more experts per token widen the working set and the
+expert-cache pressure — those paths are **not yet measured** with this build).
+
+**Status.** Compile-checked and math-checked (the denominator logic against a reference implementation), but
+**not yet GPU-tested at the time of writing** — treat VRAM planning and speed at TOPK=16 as unmeasured until
+someone runs it on cards.
+
 ## Settings
 
 | setting | default | meaning |

@@ -5592,7 +5592,8 @@ __global__ void __launch_bounds__(NE) k_route2(const float* __restrict__ lg, int
                                                 const char* __restrict__ groups, MoeJob* __restrict__ jobs,
                                                 float* __restrict__ jw, int* __restrict__ njobs, int nsplit,
                                                 int* __restrict__ stats = nullptr, ColdTab ct = nullptr,
-                                                int ndev = 1 << 30, unsigned* __restrict__ coldcnt = nullptr) { QE_IDLE_PROBE_SITE;
+                                                int ndev = 1 << 30, unsigned* __restrict__ coldcnt = nullptr,
+                                                int denk = 0) { QE_IDLE_PROBE_SITE;  // [token-alpha] denk > 0: renormalize over the top-denk mass (Eq. 4)
     __shared__ float cv[NWE][TOPK];
     __shared__ int ci[NWE][TOPK];
     __shared__ float wsel[MAXM][TOPK];
@@ -5653,7 +5654,7 @@ __global__ void __launch_bounds__(NE) k_route2(const float* __restrict__ lg, int
                 const float v = kfloat(M);
                 if (k == 0) mx = v;
                 const float w = __expf(v - mx);
-                tot += w;
+                tot += (!denk || k < denk) ? w : 0.f;  // [token-alpha] Eq. 4 denominator (stock sum when denk == 0)
                 if (lane == 0) { wsel[t][k] = w; isel[t][k] = I; }
             }
             __syncwarp();
@@ -5777,8 +5778,8 @@ __global__ void __launch_bounds__(512) k_route3(const float* __restrict__ lg, in
 #pragma unroll
     for (int g = 0; g < NGRP; g++) gm[g] = gmap[e * NGRP + g];
     __syncthreads();
-    if (e < m * TOPK) {
-        const int tt = e / TOPK, k = e % TOPK;
+    for (int i = e; i < m * TOPK; i += NE) {  // strided: m x TOPK selections may exceed the NE threads (QE_MOE_TOPK build)
+        const int tt = i / TOPK, k = i % TOPK;
         const int id = __ldcg(gsel + tt * TOPK + k);
         isel[tt][k] = id;
         wsel[tt][k] = __ldcg(gw + tt * TOPK + k);
@@ -5833,7 +5834,7 @@ __global__ void __launch_bounds__(512) k_route3(const float* __restrict__ lg, in
 // (b) k_jobs: one block builds the jobs of all rows (hit experts' local groups in (expert, group) order + shared).
 __global__ void __launch_bounds__(NE) k_topk_rows(const float* __restrict__ lg, int nsplit, int* __restrict__ gsel,
                                                    float* __restrict__ gw, float* __restrict__ gsh, int* __restrict__ stats,
-                                                   int split_rows = MAXM) { QE_IDLE_PROBE_SITE;
+                                                   int split_rows = MAXM, int denk = 0) { QE_IDLE_PROBE_SITE;  // [token-alpha] denk > 0: renormalize over the top-denk mass (Eq. 4)
     __shared__ unsigned ck[NWE * TOPK];
     __shared__ int ci2[NWE * TOPK];
     __shared__ float wv[TOPK];
@@ -5868,11 +5869,12 @@ __global__ void __launch_bounds__(NE) k_topk_rows(const float* __restrict__ lg, 
     if (e < 32) {
         const float v = e < TOPK ? __expf(wv[e] - wv[0]) : 0.f;
         float tot = v;
+        float dtot = (!denk || e < denk) ? v : 0.f;  // [token-alpha] Eq. 4 denominator (== tot when denk == 0)
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
+        for (int o = 16; o > 0; o >>= 1) { tot += __shfl_xor_sync(0xffffffffu, tot, o); dtot += __shfl_xor_sync(0xffffffffu, dtot, o); }
         if (e < TOPK) {
             gsel[t * TOPK + e] = wi[e];
-            gw[t * TOPK + e] = v / tot;
+            gw[t * TOPK + e] = v / (denk ? dtot : tot);
             if (stats) atomicAdd(stats + wi[e], 1);
         }
     }
@@ -5900,8 +5902,8 @@ __global__ void __launch_bounds__(NE) k_jobs(int m, const int* __restrict__ gmap
     if (e < m) shw[e] = gsh[e];
     if (e >= 32 && e < 32 + NGRP) shg[e - 32] = gmap[NE * NGRP + e - 32];
     __syncthreads();
-    if (e < m * TOPK) {
-        const int tt = e / TOPK, k = e % TOPK;
+    for (int i = e; i < m * TOPK; i += NE) {  // strided: m x TOPK selections may exceed the NE threads (QE_MOE_TOPK build)
+        const int tt = i / TOPK, k = i % TOPK;
         const int id = gsel[tt * TOPK + k];
         isel[tt][k] = id;
         wsel[tt][k] = gw[tt * TOPK + k];
@@ -6033,8 +6035,8 @@ __global__ void __launch_bounds__(NE) k_jobs_p(int m, const int* __restrict__ gm
     if (e >= 32 && e < 32 + NGRP) shg[e - 32] = gmap[NE * NGRP + e - 32];
     if (e == 0) nhit = 0;
     __syncthreads();
-    if (e < m * TOPK) {
-        const int tt = e / TOPK, k = e % TOPK;
+    for (int i = e; i < m * TOPK; i += NE) {  // strided: m x TOPK selections may exceed the NE threads (QE_MOE_TOPK build)
+        const int tt = i / TOPK, k = i % TOPK;
         const int id = gsel[tt * TOPK + k];
         wsel[tt][k] = gw[tt * TOPK + k];
         hitm[id] = 1;
@@ -6111,7 +6113,8 @@ __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, co
                                                  int* __restrict__ stats, const int* __restrict__ gmap,
                                                  const char* __restrict__ groups, ColdTab ct, int ndev,
                                                  MoeJob* __restrict__ jobs, float* __restrict__ jw,
-                                                 int* __restrict__ njobs, unsigned* __restrict__ coldcnt) { QE_IDLE_PROBE_SITE;
+                                                 int* __restrict__ njobs, unsigned* __restrict__ coldcnt,
+                                                 int denk = 0) { QE_IDLE_PROBE_SITE;  // [token-alpha] denk > 0: renormalize over the top-denk mass (Eq. 4)
     constexpr int K = H, groupsK = K >> 7;
     __shared__ float cs[16][32][4];
     __shared__ float sgs[16][32][2];
@@ -6242,10 +6245,11 @@ __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, co
         }
         const float v = lane < TOPK ? __expf(myv - top) : 0.f;
         float tot = v;
+        float dtot = (!denk || lane < denk) ? v : 0.f;  // [token-alpha] Eq. 4 denominator (== tot when denk == 0)
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, o);
+        for (int o = 16; o > 0; o >>= 1) { tot += __shfl_xor_sync(0xffffffffu, tot, o); dtot += __shfl_xor_sync(0xffffffffu, dtot, o); }
         if (lane < TOPK) {
-            const float wgt = v / tot;
+            const float wgt = v / (denk ? dtot : tot);
             gsel[tr * TOPK + lane] = myi;
             gw[tr * TOPK + lane] = wgt;
             wsel[tr][lane] = wgt;
