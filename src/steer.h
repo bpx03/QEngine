@@ -60,12 +60,18 @@ struct SteerSpec {
     // [2 modes][layers][hidden], strength and the mode's sidecar scale folded in (add: alpha v; project: sqrt(alpha)
     // unit v); zero outside flo..fhi
     std::vector<float> w;
+    // rank-2 combine ("combine" sidecar): the second direction's folded w — SAME layout as w ([2 modes][layers]
+    // [hidden], zero outside the file's layers), scaled by combine.second_scale; empty = not combined. The engines'
+    // kernels apply both directions per layer (orthogonal unit directions: one pass subtracting both components is
+    // exact for the sequential "project v1 then v2" semantics of Strata's --cvec-combine separate).
+    std::vector<float> w2;
+    std::string combine_note;  // log-line suffix documenting the combine (empty when not combined)
     std::string log_line() const {
         char b[1024];
         snprintf(b, sizeof b, "steering: %s, mode=%s, layers %d..%d (%d steered), scale %g, name %s; file layers %d..%d%s, "
                  "other mode %s layers %d..%d", file.c_str(), mode ? "project" : "add", lo, hi, hi - lo + 1, scale, name.c_str(),
                  flo, fhi, shared ? " (one shared direction)" : "", mode ? "add" : "project", md[1 - mode].lo, md[1 - mode].hi);
-        return b;
+        return b + combine_note;
     }
 };
 
@@ -113,6 +119,47 @@ inline std::vector<float> steer_pack(const std::vector<SteerSpec>& v) {
     std::vector<float> o;
     for (auto& x : v) o.insert(o.end(), x.w.begin(), x.w.end());
     return o;
+}
+// the second directions, same layout [vectors][2 modes][layers][hidden]: zeros where a vector is not combined
+// (rank-2 engines upload this beside steer_pack's result; engines without rank-2 kernels simply do not call it)
+inline std::vector<float> steer_pack2(const std::vector<SteerSpec>& v) {
+    std::vector<float> o;
+    for (auto& x : v) {
+        if (!x.w2.empty()) o.insert(o.end(), x.w2.begin(), x.w2.end());
+        else o.insert(o.end(), x.w.size(), 0.f);
+    }
+    return o;
+}
+// resolve a combine's second_file: absolute (a leading '/' or a Windows drive) stays as-is; anything
+// else is relative to the sidecar that names it — "sub/dir/f.gguf" lives next to its sidecar, not at
+// the process's CWD. The loader and the directory claim scan both use this, so a claim cannot drift
+// from the path the loader resolves.
+inline std::string steer_second_path(const std::string& meta, const std::string& second) {
+    if (!second.empty() && (second[0] == '/' || (second.size() > 2 && second[1] == ':'))) return second;
+    const size_t slash = meta.find_last_of('/');
+    return (slash == std::string::npos ? std::string() : meta.substr(0, slash + 1)) + second;
+}
+// the largest |cos| between the two folded directions over the file's layers (both modes; layers
+// where either slice is zero are skipped — nothing is subtracted there). The cosine is invariant to
+// the per-layer folding scalars, so the folded slices carry the directions' orthogonality.
+inline double steer_combine_max_cos(const SteerSpec& r, int layers, int hidden) {
+    if (r.w2.empty()) return 0;
+    double maxc = 0;
+    for (int m = 0; m < 2; m++)
+        for (int L = r.flo; L <= r.fhi; L++) {
+            const float* p1 = r.w.data() + ((size_t)m * layers + L) * hidden;
+            const float* p2 = r.w2.data() + ((size_t)m * layers + L) * hidden;
+            double d = 0, n1 = 0, n2 = 0;
+            for (int d2 = 0; d2 < hidden; d2++) {
+                d += (double)p1[d2] * p2[d2];
+                n1 += (double)p1[d2] * p1[d2];
+                n2 += (double)p2[d2] * p2[d2];
+            }
+            if (n1 < 1e-12 || n2 < 1e-12) continue;
+            const double c = fabs(d / sqrt(n1 * n2));
+            if (c > maxc) maxc = c;
+        }
+    return maxc;
 }
 
 namespace steer_detail {
@@ -257,9 +304,10 @@ inline const Json* get(const Json& j, const std::string& k) { return j.type == J
 
 // spec: "<file.gguf>[:<scale>]" (QE_STEER; the scale overrides the sidecar's, as llama.cpp --control-vector-scaled);
 // meta: sidecar path (QE_STEER_META) or empty (<stem>.json, else <file>.json); model_dir: the checkpoint (its
-// config.json and directory name are checked against the sidecar)
+// config.json and directory name are checked against the sidecar); allow_combine: false refuses a "combine" sidecar
+// (the recursive load of a combine's second_file passes false — a combined vector cannot itself combine)
 inline SteerSpec steer_load(const std::string& spec_in, const std::string& meta_in, int hidden, int layers,
-                            const std::string& model_dir) {
+                            const std::string& model_dir, bool allow_combine = true) {
     using namespace steer_detail;
     SteerSpec r;
     std::string spec = spec_in;
@@ -513,6 +561,47 @@ inline SteerSpec steer_load(const std::string& spec_in, const std::string& meta_
             }
         }
     }
+    // rank-2 combine ("combine" sidecar): fold a second direction into w2 — Strata's "--cvec-combine separate"
+    // semantics (project v1 then v2 per layer). The two directions are orthogonal unit vectors per layer (verified
+    // on the SC117 package, max |v1.v2| ~ 2e-9), so one pass subtracting both components equals the sequential
+    // projection exactly. The second file goes through the full validation (its own sidecar, sha256, hidden size,
+    // checkpoint identity); nesting is refused; mode and layer ranges must match the first file.
+    if (const Json* cb = get(j, "combine")) {
+        if (!allow_combine)
+            throw std::runtime_error("steering: " + spec + ": nested combine refused (a combined vector cannot itself combine)");
+        if (cb->type != Json::Obj) throw std::runtime_error("steering: sidecar " + meta + ": 'combine' must be an object");
+        const Json* sf = get(*cb, "second_file");
+        if (!sf || sf->type != Json::Str || placeholder(sf->str))
+            throw std::runtime_error("steering: sidecar " + meta + ": combine.second_file missing (the second direction's .gguf)");
+        float scale2 = 1.f;
+        if (const Json* ss = get(*cb, "second_scale")) {
+            if (ss->type != Json::Num) throw std::runtime_error("steering: sidecar " + meta + ": combine.second_scale must be a number");
+            scale2 = (float)ss->f();
+            if (!std::isfinite(scale2) || scale2 < 0)
+                throw std::runtime_error("steering: sidecar " + meta + ": combine.second_scale must be finite and >= 0");
+        }
+        const std::string second = steer_second_path(meta, sf->str);  // relative: next to this sidecar
+        SteerSpec r2 = steer_load(second, "", hidden, layers, model_dir, false);
+        if (r2.mode != r.mode)
+            throw std::runtime_error("steering: combine: mode mismatch (" + std::string(r.mode ? "project" : "add") + " vs " +
+                                     (r2.mode ? "project" : "add") + ") — both directions must share the mode");
+        if (r2.flo != r.flo || r2.fhi != r.fhi)
+            throw std::runtime_error("steering: combine: layer ranges differ (" + std::to_string(r.flo) + ".." + std::to_string(r.fhi) +
+                                     " vs " + std::to_string(r2.flo) + ".." + std::to_string(r2.fhi) + ") — combine needs matching ranges");
+        r.w2.assign(r2.w.size(), 0.f);
+        // second_scale folds as the sidecar's scale does: project takes sqrt (w2 enters the kernel's
+        // dot and the subtraction, so sqrt keeps the effect linear in scale2), add is linear.
+        const float s2 = r.mode ? sqrtf(scale2) : scale2;
+        for (size_t i = 0; i < r.w2.size(); i++) r.w2[i] = r2.w[i] * s2;
+        if (const Json* cn = get(*cb, "name"); cn && cn->type == Json::Str && !placeholder(cn->str)) r.name = cn->str;
+        r.combine_note = "; rank-2 combine: +" + second + " (scale " + std::to_string(scale2) + ", 2 directions per layer)";
+        // the one-pass subtraction equals projecting one direction after the other only for orthogonal
+        // directions: warn (not refuse — a correlated pair still steers, no longer exactly) when they are not
+        const double mc = steer_combine_max_cos(r, layers, hidden);
+        if (mc > 1e-3)
+            fprintf(stderr, "[steering] WARN: %s: combine directions are not orthogonal (max |cos| %.3g): the single-pass subtraction then only approximates projecting one direction after the other\n",
+                    r.name.c_str(), mc);
+    }
     return r;
 }
 
@@ -527,6 +616,15 @@ inline std::vector<std::pair<std::string, std::string>>& steer_dropped() {
 inline void steer_drop(const std::string& file, const std::string& why) {
     steer_dropped().push_back({file, why});
     fprintf(stderr, "[steering] WARN: %s not loaded: %s (the server runs without it)\n", file.c_str(), why.c_str());
+}
+// Engines whose kernels have no rank-2 path (27B, GLM, DSV4, Inkling): a combine sidecar loads as its
+// first direction only. One warning per combined vector, so /v1/steering's combine2 flag is not read
+// as "both directions applied" on an engine that cannot apply them.
+inline void steer_warn_rank1_only(const std::vector<SteerSpec>& v, const char* engine) {
+    for (const auto& x : v)
+        if (!x.w2.empty())
+            fprintf(stderr, "[steering] WARN: %s: '%s' carries a combine, but %s applies rank-1 only — the second direction is ignored\n",
+                    engine, x.name.c_str(), engine);
 }
 inline std::vector<SteerSpec> steer_load_env(int hidden, int layers, const std::string& model_dir, int* def) {
     std::vector<SteerSpec> v;
@@ -564,7 +662,52 @@ inline std::vector<SteerSpec> steer_load_env(int hidden, int layers, const std::
             steer_drop(dir, "cannot open QE_STEER_DIR");
         }
         std::sort(files.begin(), files.end());
-        for (auto& f : files) load(f, "");
+        // rank-2 claims: a sidecar's combine.second_file names a file of this dir that loads only as the combiner's
+        // second direction. The claim holds when the combiner itself loads; a failed combiner releases its second
+        // (it then stands alone — its own sidecar carries no combine, nesting is refused anyway).
+        std::map<std::string, std::string> claim;  // second file -> combiner file
+        for (auto& f : files) {
+            std::string stem = f;
+            if (stem.size() > 5 && stem.substr(stem.size() - 5) == ".gguf") stem = stem.substr(0, stem.size() - 5);
+            std::string meta = stem + ".json";
+            if (FILE* t = fopen(meta.c_str(), "rb")) {
+                fclose(t);
+            } else {
+                meta = f + ".json";
+                FILE* t2 = fopen(meta.c_str(), "rb");
+                if (!t2) continue;
+                fclose(t2);
+            }
+            try {
+                Json j = Json::parse(steer_detail::read_file(meta));
+                if (const Json* cb = steer_detail::get(j, "combine")) {
+                    const Json* sf = steer_detail::get(*cb, "second_file");
+                    if (sf && sf->type == Json::Str && !steer_detail::placeholder(sf->str))
+                        claim[steer_second_path(meta, sf->str)] = f;  // the loader's own resolution: the claim cannot drift
+                }
+            } catch (std::exception&) {  // unreadable sidecar: the loader itself reports it when it tries
+            }
+        }
+        std::vector<std::string> deferred;
+        for (auto& f : files) {
+            if (claim.count(f)) {
+                deferred.push_back(f);
+                continue;
+            }
+            load(f, "");
+        }
+        for (auto& f : deferred) {
+            const std::string& combiner = claim[f];
+            std::string cname;
+            bool combiner_loaded = false;
+            for (auto& x : v)
+                if (x.file == combiner) {
+                    combiner_loaded = true;
+                    cname = x.name;
+                }
+            if (combiner_loaded) steer_drop(f, "combined into '" + cname + "' (rank-2 package: the combiner carries both directions)");
+            else load(f, "");  // combiner failed: this file stands alone
+        }
     }
     if (const char* dn = env_str("QE_STEER_DEFAULT"); dn && *dn) {
         for (size_t a = 0; a < v.size(); a++)
@@ -608,7 +751,8 @@ inline std::string steer_info_json(const std::vector<SteerSpec>& v, int def) {
                  "{\"layers\": [%d, %d], \"scale\": %g}, \"project\": {\"layers\": [%d, %d], \"scale\": %g}}",
                  x.mode ? "project" : "add", x.lo, x.hi, x.scale, x.flo, x.fhi, x.md[0].lo, x.md[0].hi, x.md[0].scale, x.md[1].lo,
                  x.md[1].hi, x.md[1].scale);
-        o += (i ? ", " : "") + std::string("{\"name\": ") + json_str(x.name) + b + ", \"description\": " + json_str(x.description) +
+        o += (i ? ", " : "") + std::string("{\"name\": ") + json_str(x.name) + b +
+             (x.w2.empty() ? ", \"combine2\": false" : ", \"combine2\": true") + ", \"description\": " + json_str(x.description) +
              ", \"intended\": " + json_str(x.intended) + ", \"file\": " + json_str(x.file) + "}";
     }
     o += "], \"dropped\": [";

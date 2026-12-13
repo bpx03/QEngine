@@ -669,13 +669,14 @@ int main(int argc, char** argv) {
         }
         const int nv = sv.size();
         std::vector<int> lo(nv), hi(nv);
-        std::vector<float> w;
+        std::vector<float> w, w2;
         for (int v = 0; v < nv; v++) {
             lo[v] = sv[v].flo; hi[v] = sv[v].fhi;
             w.insert(w.end(), sv[v].w.begin(), sv[v].w.end());
             printf("%s\n", sv[v].log_line().c_str());
         }
-        for (Worker* sw : SW) sw->set_steer(nv, lo.data(), hi.data(), w.data());
+        w2 = steer_pack2(sv);  // rank-2 second directions (zeros where uncombined): flash_run applies them like the server
+        for (Worker* sw : SW) sw->set_steer(nv, lo.data(), hi.data(), w.data(), w2.data());
         int vec = def;  // QE_STEER_VEC=<name> picks another one, QE_STEER_OFF=1: none
         if (const char* n = env_str("QE_STEER_VEC"))
             for (int v = 0; v < nv; v++) if (sv[v].name == n) vec = v;

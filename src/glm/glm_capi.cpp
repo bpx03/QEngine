@@ -19,6 +19,7 @@ static bool steer_setup(Engine* e, const char* dir) {
         fprintf(stderr, "[glm] %s\n", ex.what());
         return false;
     }
+    qsteer::steer_warn_rank1_only(e->sv, "GLM");
     for (auto& v : e->sv) fprintf(stderr, "[glm] %s\n", v.log_line().c_str());
     e->sinfo = qsteer::steer_info_json(e->sv, e->sdef);
     if (qsteer::steer_select(e->sv, e->sdef, -2, 1.f, -1, -1, -1, &e->dsel) != 0) e->dsel = SteerSel();
