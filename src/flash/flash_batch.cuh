@@ -5,6 +5,7 @@
 // (segments, drafts, sampling) serves every set of slots.
 #pragma once
 #include "../idle_probe.cuh"  // [q35-idle] QE_IDLE_PROBE_SITE (empty unless QE_IDLE_PROBE)
+#include "../lk_budget.h"
 
 namespace flash {
 static_assert(XROWS == PFM, "rbcur_ is sized PFM rows (flash_seq.cu)");
@@ -399,17 +400,17 @@ __global__ void k_lk_scan_c_b(const int* __restrict__ cd, const int* __restrict_
                               const int* __restrict__ hnb, size_t hstride, const int* __restrict__ segs,
                               unsigned long long* __restrict__ lkc, int scan_cap) { QE_IDLE_PROBE_SITE;
     const int sg = blockIdx.y;
-    const int nc_all = *cn;
-    if (nc_all < 2) return;
-    const int base = (scan_cap > 0 && nc_all > scan_cap) ? nc_all - scan_cap : 0;
-    const int nc = nc_all - base;
+    const int ring = cn[1];
+    const lkb::ScanWin win = lkb::scan_win(cn[0], ring, scan_cap);
+    if (!win.ok) return;
+    const int nc = win.nc, total = win.total;
     const int slot = segs[sg], n = hnb[slot];
     if (n < 1) return;
     const int* hd = hdb + (size_t)slot * hstride;
     const int last = hd[n - 1];
     unsigned long long key = 0ull;
     for (int jj = blockIdx.x * blockDim.x + threadIdx.x; jj < nc - 1; jj += gridDim.x * blockDim.x)
-        if (const int j = base + jj; cd[j] == last && cd[j + 1] >= 0) {
+        if (const int j = lkb::scan_pos(win, ring, jj); j + 1 < total && cd[j] == last && cd[j + 1] >= 0) {
             int s = 1;
             while (s < 32 && j - s >= 0 && n - 1 - s >= 0 && cd[j - s] == hd[n - 1 - s]) s++;
             const unsigned long long k2 = ((unsigned long long)s << 32) | (unsigned)j;

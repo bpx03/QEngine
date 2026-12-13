@@ -7290,7 +7290,7 @@ __global__ void k_lk_scan(const int* __restrict__ hd, const int* __restrict__ hn
 // over the filled part (cn), so the cost follows the corpus size
 __global__ void k_lk_scan_c(const int* __restrict__ cd, const int* __restrict__ cn, const int* __restrict__ hd,
                             const int* __restrict__ hn, unsigned long long* __restrict__ best) { QE_IDLE_PROBE_SITE;
-    const int n = *hn, nc = *cn;
+    const int n = *hn, nc = cn[1] > 0 ? cn[1] : cn[0];
     if (n < 1) return;
     const int last = hd[n - 1];
     unsigned long long key = 0ull;

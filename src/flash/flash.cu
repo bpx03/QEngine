@@ -8,6 +8,7 @@
 #include "flash.h"
 #include "pp_plan.h"
 #include "../slot_policy.h"
+#include "../lk_budget.h"
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cerrno>
@@ -3437,8 +3438,8 @@ void Worker::alloc_state() {
         if (ccap_ > 0) {
             cd_ = (int*)dalloc((size_t)(ccap_ + 64) * 4);
             CUDA_CHECK(cudaMemset(cd_, 0xff, (size_t)(ccap_ + 64) * 4));  // -1: separator / empty
-            cn_d_ = (int*)dalloc(4);
-            CUDA_CHECK(cudaMemset(cn_d_, 0, 4));
+            cn_d_ = (int*)dalloc(8);
+            CUDA_CHECK(cudaMemset(cn_d_, 0, 8));
             corpus_scan_ = env_int("FLASH_CORPUS_SCAN", 1 << 21);
             fprintf(stderr, "[flash] lookup corpus: %d tokens (%.1f MB VRAM), accumulates the finished replies%s\n",
                     ccap_, (double)(ccap_ + 64) * 4 / 1048576.0, lk_avail_ ? "" : " (drafts off: pp stages)");
@@ -11693,19 +11694,20 @@ void Worker::corpus_add(const int* ids, int n) {
     if (!cd_ || n <= 0) return;
     CUDA_CHECK(cudaSetDevice(dev_));
     if (n > ccap_ - 1) ids += n - (ccap_ - 1), n = ccap_ - 1;
-    if (cpos_ + n + 1 > ccap_) cpos_ = 0;
+    lkb::Ring rg{ccap_, cpos_, cfill_, cwrapped_};
+    const int wpos = rg.begin(n);
     // on the work stream (decode hang seen in testing): a plain cudaMemcpy ran unordered with a step graph in flight (the
     // lookahead keeps one queued), which reads the corpus in k_lk_scan_c; the ranks saw the answer at different moments
     // and took different branches of the device-side lookup conditional. Pageable sources: the async copy returns once
     // they are staged; the step after it sees the corpus on every rank.
     std::vector<int> v(ids, ids + n);
     v.push_back(-1);
-    CUDA_CHECK(cudaMemcpyAsync(cd_ + cpos_, v.data(), v.size() * 4, cudaMemcpyHostToDevice, st_));
-    cpos_ += n + 1;
-    cfill_ = std::max(cfill_, cpos_);
-    const int fill = cfill_;
-    CUDA_CHECK(cudaMemcpyAsync(cn_d_, &fill, 4, cudaMemcpyHostToDevice, st_));
-    CUDA_CHECK(cudaStreamSynchronize(st_));  // (the size word's host source is a local)
+    CUDA_CHECK(cudaMemcpyAsync(cd_ + wpos, v.data(), v.size() * 4, cudaMemcpyHostToDevice, st_));
+    rg.end(n);
+    cpos_ = rg.pos, cfill_ = rg.fill, cwrapped_ = rg.wrapped;
+    const int cw[2] = {rg.head(), rg.size_word()};
+    CUDA_CHECK(cudaMemcpyAsync(cn_d_, cw, 8, cudaMemcpyHostToDevice, st_));
+    CUDA_CHECK(cudaStreamSynchronize(st_));  // (the size words' host source is a local)
 }
 
 void Worker::spec_init(int last_tok, const int* drafts, int k, int pos, int commit, int h1, int h0) {

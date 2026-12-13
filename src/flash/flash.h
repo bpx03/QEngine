@@ -2269,6 +2269,7 @@ private:
     int *cd_ = nullptr, *cn_d_ = nullptr;
     unsigned long long* lkbestc_ = nullptr;
     int ccap_ = 0, cpos_ = 0, cfill_ = 0;
+    bool cwrapped_ = false;
     void lk_scan_emit();
     int *lkrg_ = nullptr, *lkrp_ = nullptr;  // lookup region state (device) / region policy (nullptr: global)
     bool sel_on_ = false;     // indexer block selection in the graphs being built (context > 2051)
