@@ -784,6 +784,8 @@ struct FE {
     // mode B persistent decode (PpEngine::bg_*): the groups stop and every slot's buffered steps become its history (the
     // tokens wait in ppb_out for the slot's next step call). Called before anything else uses the stages (on_touch) or
     // reads a slot's history (drain).
+    struct PpbLk { unsigned long long steps = 0, lookup = 0, offered = 0, accepted = 0, rows = 0, match = 0, match_max = 0; } ppb_lk;
+    int ppb_kb = 0;
     bool ppb_settling = false;
     long long ppb_settles = 0;
     void ppb_apply(int s, PpEngine::BgTake& t, int* out, int* cnt) {
@@ -797,7 +799,20 @@ struct FE {
             q.hist.push_back(q.pending);
             for (int x = 0; x + 1 < m; x++) q.hist.push_back(t.toks[at + x]);
             q.pending = t.toks[at + m - 1];
-            q.count_step(false, t.lims[i], m);
+            const bool lks = ppb_kb > 0 && t.lims[i] > ppb_kb;
+            q.count_step(lks, t.lims[i], m);
+            ppb_lk.steps++;
+            ppb_lk.rows += (unsigned long long)(t.lims[i] + 1);
+            if (i < t.blks.size()) {
+                const unsigned long long l = (unsigned long long)std::max(0, t.blks[i]);
+                ppb_lk.match += l;
+                if (l > ppb_lk.match_max) ppb_lk.match_max = l;
+            }
+            if (lks) {
+                ppb_lk.lookup++;
+                ppb_lk.offered += (unsigned long long)t.lims[i];
+                ppb_lk.accepted += (unsigned long long)std::max(0, std::min(t.lims[i], m - 1));
+            }
             if (q.remain >= 0) q.remain = std::max(0, q.remain - m);
             at += m;
         }
@@ -7474,6 +7489,7 @@ static void ppb_step(FE* e, const std::vector<int>& run, std::vector<int> lims, 
                      int* out, int* cnt) {
     const int nr = run.size();
     static const bool pplk = env_int("FLASH_PP_LOOKUP", 0) != 0;
+    e->ppb_kb = kb;
     if (kb == 0) {  // no drafts (k = 0): host-driven forwards through the stages, one slot at a time
         for (int j = 0; j < nr; j++) {
             Slot& q = e->sl[run[j]];
@@ -7571,20 +7587,14 @@ static void ppb_step(FE* e, const std::vector<int>& run, std::vector<int> lims, 
             em[j] = cnt[i];
         }
         if (pplk) {
-            for (int j = 0; j < nr; j++) {
-                const Slot& q = e->sl[run[j]];
-                if (q.fault) continue;
-                const int l = std::max(0, q.blk);
-                g_lkst.steps++;
-                g_lkst.rows += (unsigned long long)rows[j];
-                g_lkst.match_sum += (unsigned long long)l;
-                if ((unsigned long long)l > g_lkst.match_max) g_lkst.match_max = (unsigned long long)l;
-                if (rows[j] > kb + 1) {
-                    g_lkst.lookup_steps++;
-                    g_lkst.drafts_offered += (unsigned long long)(rows[j] - 1);
-                    g_lkst.drafts_accepted += (unsigned long long)std::max(0, std::min(rows[j] - 1, em[j] - 1));
-                }
-            }
+            g_lkst.steps += e->ppb_lk.steps;
+            g_lkst.lookup_steps += e->ppb_lk.lookup;
+            g_lkst.drafts_offered += e->ppb_lk.offered;
+            g_lkst.drafts_accepted += e->ppb_lk.accepted;
+            g_lkst.rows += e->ppb_lk.rows;
+            g_lkst.match_sum += e->ppb_lk.match;
+            if (e->ppb_lk.match_max > g_lkst.match_max) g_lkst.match_max = e->ppb_lk.match_max;
+            e->ppb_lk = FE::PpbLk();
             lkstats_maybe_log(e);
         }
         return;
