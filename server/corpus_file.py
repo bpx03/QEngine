@@ -1,15 +1,21 @@
 """The lookup corpus on disk (QE_CORPUS_FILE): finished replies survive a restart.
 
 One reply per line, token ids separated by commas, appended to the file. A torn last line (a kill during a write) or any
-line that does not parse is skipped when the file is read. At start the newest QE_CORPUS_LOAD replies go back into the
-engine; a file that has grown past four times that is rewritten with those replies through a temporary file and an
-atomic rename, so a crash at any point leaves either the old file or the new one.
+line that does not parse is skipped when the file is read; a write that fails is cut back, so no torn line is left behind
+for the next one to join. At start the newest QE_CORPUS_LOAD replies go back into the engine, no more of them than fill
+70 % of the FLASH_CORPUS ring, so the ring does not wrap over its own load before new replies arrive; a file that has
+grown past four times QE_CORPUS_LOAD lines is rewritten with its newest replies through a temporary file and an atomic
+rename, so a crash at any point leaves either the old file or the new one. A flush waits at most FLUSH_WAIT_S for another
+one in progress, so a stuck disk does not hold up the shutdown.
 """
 import collections
 import os
 import threading
 
 from qe_env import env_int, env_str
+
+LOAD_SHARE = 0.7
+FLUSH_WAIT_S = 10.0
 
 
 def parse_line(line):
@@ -23,13 +29,14 @@ def parse_line(line):
 
 
 class CorpusFile:
-    def __init__(self, path, keep=8192, flush_s=60):
+    def __init__(self, path, keep=8192, flush_s=60, ring_tokens=0):
         self.path = path
         self.keep = max(1, keep)
         self.flush_s = max(1, flush_s)
+        self.load_tokens = int(LOAD_SHARE * ring_tokens) if ring_tokens > 0 else 0
         self.buf = []
-        self.lock = threading.Lock()
-        self.write_lock = threading.Lock()
+        self.lock = threading.RLock()
+        self.write_lock = threading.RLock()
         self.started = False
 
     @classmethod
@@ -37,7 +44,8 @@ class CorpusFile:
         path = env_str("QE_CORPUS_FILE")
         if not path:
             return None
-        return cls(os.path.expanduser(path), env_int("QE_CORPUS_LOAD", 8192), env_int("QE_CORPUS_FLUSH_S", 60))
+        return cls(os.path.expanduser(path), env_int("QE_CORPUS_LOAD", 8192), env_int("QE_CORPUS_FLUSH_S", 60),
+                   env_int("FLASH_CORPUS", 0))
 
     def load(self, add):
         """Calls add(ids) for the newest replies in the file, oldest first. Returns (replies, skipped lines)."""
@@ -60,12 +68,19 @@ class CorpusFile:
                 bad += 1
             else:
                 good.append(ids)
-        for ids in good:
+        fed = good
+        if self.load_tokens > 0:
+            used, first = 0, len(good)
+            while first > 0 and used + len(good[first - 1]) + 1 <= self.load_tokens:
+                first -= 1
+                used += len(good[first]) + 1
+            fed = good[first:]
+        for ids in fed:
             add(ids)
         self.drop_torn_tail()
         if lines > 4 * self.keep:
             self.rewrite(good)
-        return len(good), bad
+        return len(fed), bad
 
     def drop_torn_tail(self):
         try:
@@ -105,19 +120,37 @@ class CorpusFile:
             self.buf.append([int(t) for t in ids])
 
     def flush(self):
-        with self.write_lock:
+        if not self.write_lock.acquire(timeout=FLUSH_WAIT_S):
+            print("[corpus-file] flush skipped: another write is still in progress", flush=True)
+            return
+        try:
             with self.lock:
                 if not self.buf:
                     return
-                data = "".join(",".join(str(t) for t in ids) + "\n" for ids in self.buf)
+                held = self.buf
                 self.buf = []
+            data = "".join(",".join(str(t) for t in ids) + "\n" for ids in held)
+            size = None
             try:
-                with os.fdopen(os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as fh:
+                fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a") as fh:
+                    size = os.fstat(fd).st_size
                     fh.write(data)
                     fh.flush()
                     os.fsync(fh.fileno())
             except OSError as e:
                 print("[corpus-file] write failed: %r" % (e,), flush=True)
+                if size is not None:
+                    try:
+                        os.truncate(self.path, size)
+                    except OSError:
+                        pass
+                with self.lock:
+                    self.buf[:0] = held
+                    if len(self.buf) > self.keep:
+                        del self.buf[:-self.keep]
+        finally:
+            self.write_lock.release()
 
     def start(self):
         if self.started:
