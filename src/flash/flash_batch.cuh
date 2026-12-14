@@ -1166,6 +1166,10 @@ void Worker::batch_finish(int* out, int* cnt) {
     if (!p_.last()) return;  // pipeline stage before the last: no tokens here (the state comes from spec_state_set)
     for (int i = 0; i < bnseg_; i++) {
         const int* e = bem_h_ + i * (MAXM + 2);
+        if (has_mtp_ && bnseg_ == 1) {
+            const int rows = bsrow_h_[i + 1] - bsrow_h_[i];
+            FG_WARM_NOTE({this, bslots_[i], 0, p_.rank, p_.ngpu, p_.stage, p_.nstage, bnseg_}, rows - 1, e[0]);
+        }
         blk_got_[i] = blk_ && batch_rps() > 1 ? e[MAXM + 1] : 0;  // [q35-lookup] long lookup drafts found for the segment's next step ([q4int2-review M6]: k = 0 never wrote it)
         cnt[i] = e[0];
         for (int j = 0; j < e[0]; j++) out[i * 64 + j] = e[1 + j];

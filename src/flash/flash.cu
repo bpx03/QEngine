@@ -81,6 +81,8 @@ __attribute__((constructor)) static void qe_process_env() {
 static const int qe_process_env_init = (qe_process_env(), 0);
 #endif
 
+#include "flash_guards.h"
+
 namespace flash {
 
 std::atomic<bool> g_lookup_off{false};
