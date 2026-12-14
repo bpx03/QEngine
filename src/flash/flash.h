@@ -233,7 +233,9 @@ enum { TB_S = 0, TB_CH, TB_CP, TB_RP, TB_PH, TB_PP, TB_IT, TB_N };
 // activation steering arguments of a kernel (see k_steer, flash_kernels.cuh)
 struct SteerArg {
     const float* w = nullptr;    // [vectors][2 modes][LAYERS][H]
+    const float* w2 = nullptr;   // rank-2 second directions, same layout (zeros where a vector is uncombined)
     const float* dw = nullptr;   // [vectors][2 modes][LAYERS][HC][HCD_ROWS]
+    const float* dw2 = nullptr;  // rank-2 second-direction correction, same layout
     const int* sl = nullptr;     // per slot {vector (-1 off), mode, lo, hi}
     const float* sc = nullptr;   // per slot scale
     const int* rslot = nullptr;
@@ -1292,7 +1294,7 @@ public:
     // sidecar strength folded in (add: alpha v; project: sqrt(alpha) unit v), vector v present on layers flo[v]..fhi[v];
     // applied to every HC stream of the residual at the output of the slot's layers. Set once after alloc_state,
     // before any forward (graphs capture the buffer addresses).
-    void set_steer(int nv, const int* flo, const int* fhi, const float* w);
+    void set_steer(int nv, const int* flo, const int* fhi, const float* w, const float* w2 = nullptr);
     bool steer_loaded() const { return steer_w_ != nullptr; }
     // per slot: the vector (-1: off, the default), its mode (0 add, 1 project), layers lo..hi (inside the vector's) and
     // scale (device values at fixed addresses: no graph changes)
@@ -2613,6 +2615,7 @@ private:
     void pp_out_rows(const float* src, int m);  // after it: this stage's rows (serial, outside the graph)
     // steering (set_steer): vectors, per-slot {vector, mode, lo, hi} and scale [slots] and the bound slot's copy [1]
     float *steer_w_ = nullptr, *steer_dw_ = nullptr, *steer_sc_d_ = nullptr, *steer_csc_d_ = nullptr;
+    float *steer_w2_ = nullptr, *steer_dw2_ = nullptr;  // rank-2 combine (null: no vector combined)
     int *steer_sl_d_ = nullptr, *steer_csl_d_ = nullptr;
     int steer_nv_ = 0, steer_lo_ = LAYERS, steer_hi_ = -1;  // union of the vectors' file layers
     std::vector<int> steer_sl_h_, steer_lo_v_, steer_hi_v_;

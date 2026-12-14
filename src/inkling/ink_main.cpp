@@ -99,6 +99,7 @@ int main(int argc, char** argv) {
         int sdef = -1;
         if ((getenv("QE_STEER") && *getenv("QE_STEER")) || (getenv("QE_STEER_DIR") && *getenv("QE_STEER_DIR"))) {
             sv = qsteer::steer_load_env(ink::H, ink::NAPP, o.model_dir, &sdef);
+            qsteer::steer_warn_rank1_only(sv, "Inkling");
             for (auto& v : sv) fprintf(stderr, "[ink] %s\n", v.log_line().c_str());
             if (!sv.empty()) {
                 o.steer_w = qsteer::steer_pack(sv);

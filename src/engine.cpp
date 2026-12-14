@@ -139,6 +139,7 @@ Engine::Engine(const std::string& model_dir, const std::vector<int>& devices, in
     }
     // QE_STEER / QE_STEER_DIR (src/steer.h): validated first; a refused vector throws (qe_create returns null)
     steer_ = qsteer::steer_load_env(cfg_.hidden, cfg_.layers, model_dir, &steer_def_);
+    qsteer::steer_warn_rank1_only(steer_, "27B");
     if (steer_.size() > 4096) throw std::runtime_error("steering: more than 4096 vectors");
     if (!steer_.empty() && cfg_.layers > 64) throw std::runtime_error("steering: the cache key holds 6 bits per layer index");
     std::vector<double> weights = split_weights;

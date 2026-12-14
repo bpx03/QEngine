@@ -241,15 +241,17 @@ __global__ void __launch_bounds__(STEER_T) k_steer(float* __restrict__ R, const 
     const int vi = steer_row(a, t, sc, mode);
     if (vi < 0) return;
     const float* w = a.w + ((size_t)vi * LAYERS + a.li) * H;
+    const float* w2 = a.w2 ? a.w2 + ((size_t)vi * LAYERS + a.li) * H : nullptr;  // rank-2: second direction
     float* rr = R + (size_t)t * RW;
     float io[HC];
 #pragma unroll
     for (int i = 0; i < HC; i++) io[i] = y ? inj[t * HC + i] : 0.f;
-    float v[HC][STEER_PT], wv[STEER_PT];
+    float v[HC][STEER_PT], wv[STEER_PT], wv2[STEER_PT];
 #pragma unroll
     for (int j = 0; j < STEER_PT; j++) {
         const int d = tid + j * STEER_T;
         wv[j] = w[d];
+        wv2[j] = w2 ? w2[d] : 0.f;
         float yv = 0.f;
         if (y) { yv = y[(size_t)t * H + d]; y[(size_t)t * H + d] = 0.f; }
 #pragma unroll
@@ -259,10 +261,11 @@ __global__ void __launch_bounds__(STEER_T) k_steer(float* __restrict__ R, const 
             v[i][j] = x;
         }
     }
-    float c[HC];
+    float c[HC], c2[HC];
     if (mode == 1) {  // project
         __shared__ float red[STEER_T / 32][HC];
         __shared__ float dot[HC];
+        __shared__ float dot2[HC];
 #pragma unroll
         for (int i = 0; i < HC; i++) {
             float q = 0.f;
@@ -279,16 +282,40 @@ __global__ void __launch_bounds__(STEER_T) k_steer(float* __restrict__ R, const 
             dot[tid] = s2;
         }
         __syncthreads();
+        if (w2) {  // rank-2: the second direction's dot (orthogonal per layer: both subtractions in one pass)
 #pragma unroll
-        for (int i = 0; i < HC; i++) c[i] = -sc * dot[i];
+            for (int i = 0; i < HC; i++) {
+                float q = 0.f;
+#pragma unroll
+                for (int j = 0; j < STEER_PT; j++) q += v[i][j] * wv2[j];
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
+                if ((tid & 31) == 0) red[tid >> 5][i] = q;
+            }
+            __syncthreads();
+            if (tid < HC) {
+                float s2 = 0.f;
+                for (int k = 0; k < STEER_T / 32; k++) s2 += red[k][tid];
+                dot2[tid] = s2;
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int i = 0; i < HC; i++) {
+            c[i] = -sc * dot[i];
+            c2[i] = w2 ? -sc * dot2[i] : 0.f;
+        }
     } else {
 #pragma unroll
-        for (int i = 0; i < HC; i++) c[i] = sc;
+        for (int i = 0; i < HC; i++) {
+            c[i] = sc;
+            c2[i] = w2 ? sc : 0.f;
+        }
     }
 #pragma unroll
     for (int j = 0; j < STEER_PT; j++)
 #pragma unroll
-        for (int i = 0; i < HC; i++) rr[i * H + tid + j * STEER_T] = v[i][j] + c[i] * wv[j];
+        for (int i = 0; i < HC; i++) rr[i * H + tid + j * STEER_T] = v[i][j] + c[i] * wv[j] + c2[i] * wv2[j];
 }
 // ------------------------------------------------------------------ fused hyper-connection read
 // int8 pair -> fp16x2 (exact integers), as gemv.cu
@@ -787,6 +814,7 @@ __global__ void __launch_bounds__(512) k_hc_mid_dec(const float* __restrict__ P,
     __shared__ float red[16][HC];
     __shared__ float ri[HC];
     __shared__ float sdot[HC];
+    __shared__ float sdot2[HC];  // rank-2: second direction's dot
     float q2[HC] = {0.f, 0.f, 0.f, 0.f};
     float* rr = R + (size_t)t * RW;
     // [q35-hcld] the down kernel's partials are complete at entry (plain path): loaded first, summed in the same order
@@ -805,17 +833,20 @@ __global__ void __launch_bounds__(512) k_hc_mid_dec(const float* __restrict__ P,
     int mode = 0;
     const int svi = steer_row(sa, t, ssc, mode);
     float cst[HC] = {0.f, 0.f, 0.f, 0.f};
+    float cst2[HC] = {0.f, 0.f, 0.f, 0.f};  // rank-2: second direction's coefficient
     // [q35-elc] elc_c: launched next to k_hcd_s, which reads R + inj * y: R is written only after k_hcd_s is done
     // (the row loads, the update, the sums of squares and rinv run before; same values and order)
     float vk[HC][H / 512];
     if (svi >= 0) {
         if (ELC) elc_wait(elc_c, elc_need, gridDim.x);
         const float* w = sa.w + ((size_t)svi * LAYERS + sa.li) * H;
-        float v[HC][H / 512], wv[H / 512];
+        const float* w2 = sa.w2 ? sa.w2 + ((size_t)svi * LAYERS + sa.li) * H : nullptr;  // rank-2: second direction
+        float v[HC][H / 512], wv[H / 512], wv2[H / 512];
 #pragma unroll
         for (int j = 0; j < H / 512; j++) {
             const int d = tid + j * 512;
             wv[j] = w[d];
+            wv2[j] = w2 ? w2[d] : 0.f;
             const float yv = y ? y[(size_t)t * H + d] : 0.f;
 #pragma unroll
             for (int i = 0; i < HC; i++) {
@@ -837,21 +868,45 @@ __global__ void __launch_bounds__(512) k_hc_mid_dec(const float* __restrict__ P,
             __syncthreads();
             if (tid < HC) {
                 float a = 0.f;
-                for (int w2 = 0; w2 < 16; w2++) a += red[w2][tid];
+                for (int rw = 0; rw < 16; rw++) a += red[rw][tid];
                 sdot[tid] = a;
             }
             __syncthreads();
+            if (w2) {  // rank-2: the second direction's dot (orthogonal per layer: both subtractions in one pass)
 #pragma unroll
-            for (int i = 0; i < HC; i++) cst[i] = -ssc * sdot[i];
+                for (int i = 0; i < HC; i++) {
+                    float q = 0.f;
+#pragma unroll
+                    for (int j = 0; j < H / 512; j++) q += v[i][j] * wv2[j];
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
+                    if (lane == 0) red[warp][i] = q;
+                }
+                __syncthreads();
+                if (tid < HC) {
+                    float a = 0.f;
+                    for (int rw = 0; rw < 16; rw++) a += red[rw][tid];
+                    sdot2[tid] = a;
+                }
+                __syncthreads();
+            }
+#pragma unroll
+            for (int i = 0; i < HC; i++) {
+                cst[i] = -ssc * sdot[i];
+                if (w2) cst2[i] = -ssc * sdot2[i];
+            }
         } else {
 #pragma unroll
-            for (int i = 0; i < HC; i++) cst[i] = ssc;
+            for (int i = 0; i < HC; i++) {
+                cst[i] = ssc;
+                cst2[i] = w2 ? ssc : 0.f;
+            }
         }
 #pragma unroll
         for (int j = 0; j < H / 512; j++)
 #pragma unroll
             for (int i = 0; i < HC; i++) {
-                const float x = v[i][j] + cst[i] * wv[j];
+                const float x = v[i][j] + cst[i] * wv[j] + cst2[i] * wv2[j];
                 rr[i * H + tid + j * 512] = x;
                 q2[i] += x * x;
             }
@@ -888,7 +943,7 @@ __global__ void __launch_bounds__(512) k_hc_mid_dec(const float* __restrict__ P,
     __syncthreads();
     if (tid < HC) {
         float a = 0.f;
-        for (int w2 = 0; w2 < 16; w2++) a += red[w2][tid];
+        for (int rw = 0; rw < 16; rw++) a += red[rw][tid];
         ri[tid] = rsqrtf(a / H + EPS);
         rinv[t * HC + tid] = ri[tid];
     }
@@ -909,7 +964,10 @@ __global__ void __launch_bounds__(512) k_hc_mid_dec(const float* __restrict__ P,
             float u = 0.f;
 #pragma unroll
             for (int gq = 0; gq < HCD_NP; gq++) u += ELC ? __ldcg(pb + (size_t)gq * HCD_ROWS) : pv[i][gq];
-            if (svi >= 0) u += cst[i] * sa.dw[(((size_t)svi * LAYERS + sa.li) * HC + i) * HCD_ROWS + tid];
+            if (svi >= 0) {
+                u += cst[i] * sa.dw[(((size_t)svi * LAYERS + sa.li) * HC + i) * HCD_ROWS + tid];
+                if (sa.dw2) u += cst2[i] * sa.dw2[(((size_t)svi * LAYERS + sa.li) * HC + i) * HCD_ROWS + tid];  // rank-2
+            }
             z += u * ri[i];
         }
         if (tid < LOWRANK) hh[(size_t)t * LOWRANK + tid] = __float2half_rn(silu(z / HC));

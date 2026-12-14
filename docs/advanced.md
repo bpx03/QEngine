@@ -1303,9 +1303,32 @@ The log shows one line per vector (`steering: <file>, mode=…, layers lo..hi �
   (`{"<other mode>": {"layer_range", "scale", "per_layer_strength"}}`), `hidden_size`, `compatibility.model`
   (one checkpoint or a list: matched against the checkpoint's `qengine_checkpoint` in its `config.json`, e.g.
   `bpx03/Qwen3.8-Flash-Next-QEngine@1.3.4.1`; checkpoints without that field are matched by directory name),
-  `vector_file_sha256` (checked when present), `dir` (`"per-layer"`, the default, or `"shared"`). For a GGUF model
+  `vector_file_sha256` (checked when present), `dir` (`"per-layer"`, the default, or `"shared"`),
+  `combine` (`{"second_file": "<f>.gguf", "second_scale": <n>, "name": "<n>"}` — the rank-2 package,
+  below). For a GGUF model
   directory without `config.json` (DeepSeek-V4.1-Flash) `compatibility.model` is matched against the directory name
   (e.g. `Maya-S`).
+
+A `combine` block packages two directions as rank-2: the named second file is loaded as a second
+direction — the same validation (its own sidecar, sha256, hidden size, checkpoint identity), nesting
+refused, mode and layer ranges must match — and folded into a second weight block. The Flash engines
+subtract both per-layer components in one pass: exact when the two directions are orthogonal per
+layer, which the loader checks (a pair whose largest |cos| exceeds 1e-3 loads with a warning — the
+single pass then only approximates projecting one direction after the other). `second_scale` folds
+as `scale` does: `project` takes its square root (the effect stays linear), `add` is linear. In
+`QE_STEER_DIR`, a file named as another sidecar's `combine.second_file` loads only as that vector's
+second direction; a combiner that fails releases it (it then stands alone). `GET /v1/steering`
+reports `combine2` per vector. The other engines (27B, GLM-5.3-Flash, DeepSeek-V4.1-Flash,
+Inkling-2-Mini) apply the first direction only and warn at load.
+
+The folded vector's name is the `combine` block's `name`, else the combiner
+sidecar's `name`, else the combiner's file stem; the second file never contributes a
+name. The default selector — `QE_STEER_DEFAULT`, and Docker's `QE_STEER=<name>`
+which the entrypoint maps to it — matches against that loaded name, not the file
+name: the entrypoint's own name map uses the sidecar `name`/file stem, so a
+`combine` block carrying its own `name` diverges from it, and the engine refuses
+to start on a default that matches nothing — an unmatched name is a refusal, not
+a silent unsteered start.
 
 Per row and per layer `L` in the selected range, with `h` the residual after layer `L`:
 
