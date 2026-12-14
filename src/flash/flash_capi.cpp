@@ -749,6 +749,7 @@ struct FE {
             // (only the slots whose rows had non-finite values, as bapply maps them: review L1)
             const unsigned long long rows = guard_rows((int)r0, bin_lims[j]);  // ([scale-m64] 64-bit: up to 64 rows)
             if (bad && (bad & rows)) fault(s, "dropped batch step", (int)q.hist.size());
+
             q.rb_pos = -1;  // the dropped step committed the rows of the step before it: no undo
             q.dirty = !reuse_dirty;
             q.bhist = -1;   // the devices appended the dropped step's tokens to the lookup history: sent again
@@ -830,8 +831,11 @@ struct FE {
             q.blk = t.blks.empty() ? 0 : t.blks.back();
         }
         if (out) {
-            for (size_t i = 0; i < t.toks.size(); i++) out[i] = t.toks[i];
-            *cnt = (int)t.toks.size();
+            const int ntake = (int)std::min<size_t>(t.toks.size(), (size_t)kMaxStepOut);
+            for (int i = 0; i < ntake; i++) out[i] = t.toks[(size_t)i];
+            *cnt = ntake;
+            if ((size_t)ntake < t.toks.size())
+                q.ppb_out.insert(q.ppb_out.end(), t.toks.begin() + ntake, t.toks.end());
         } else {
             q.ppb_out.insert(q.ppb_out.end(), t.toks.begin(), t.toks.end());
         }
@@ -7926,7 +7930,7 @@ static void ppb_step(FE* e, const std::vector<int>& run, std::vector<int> lims, 
         for (int i = 0; i < c; i++) eos |= t[i] == EOS || t[i] == EOS + 2;
         if (rem[j] >= 0) rem[j] = std::max(0, rem[j] - c);
         *lim = rem[j] > 0 ? std::min(kb, rem[j] - 1) : kb;
-        return !eos && rem[j] != 0 && (int)steps[j].size() < rmax[j] && (int)toks[j].size() + kb + 1 <= 64;
+        return !eos && rem[j] != 0 && (int)steps[j].size() < rmax[j] && (int)toks[j].size() + kb + 1 <= 128;
     };
     std::vector<char> bad(nr, 0);
     std::vector<int> rows(nr, kb + 1), lkm(nr, 0);
@@ -7948,6 +7952,13 @@ static void ppb_step(FE* e, const std::vector<int>& run, std::vector<int> lims, 
         }
         for (int j = 0; j < nr; j++) rows[j] = brows(e, e->sl[run[j]], kb, lims[j], nr);
         brows_fit(rows, lims, kb, 0);  // (mode B: DECM rows)
+        {
+            const int per = std::max(kb + 1, kMaxStepOut / std::max(1, R));
+            bool cut = false;
+            for (int j = 0; j < nr; j++) if (rows[j] > per) { rows[j] = per; cut = true; }
+            if (cut) brows_fit(rows, lims, kb, 0);
+        }
+
     }
     e->ppb->srv_decode(run, bases, lims, kb, R, cont, nullptr, &bad, pplk ? &rows : nullptr, pplk ? &lkm : nullptr);
     for (int j = 0; j < nr; j++)  // non-finite rows: only their slots fail
@@ -7992,6 +8003,8 @@ static void ppb_step(FE* e, const std::vector<int>& run, std::vector<int> lims, 
                 }
             }
         }
+        CHECK(toks[j].size() <= (size_t)kMaxStepOut, "qe_step_batch: slot %d produced %zu tokens, room is %d (the row clamp was bypassed)",
+              (int)j, toks[j].size(), (int)kMaxStepOut);
         for (size_t t = 0; t < toks[j].size(); t++) out[i * 64 + t] = toks[j][t];
         cnt[i] = (int)toks[j].size();
     }
@@ -8053,6 +8066,7 @@ static bool bapply(FE* e, const int* grun, const int* glim, const int* gidx, int
             const int r0 = e->W[0]->batch_row0(j);
             const unsigned long long rows = guard_rows(r0, glim[j]);  // ([scale-m64] 64-bit: up to 64 rows)
             if (bad & rows) e->fault(grun[j], "batch step", (int)e->sl[grun[j]].hist.size());
+
         }
     }
     const int kb = e->W[0]->batch_rps() - 1;
