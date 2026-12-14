@@ -1528,7 +1528,7 @@ class Generator:
             self.vision = VisionEncoder(args.model, dev, args.max_image_pixels,
                                         min_pixels=args.min_image_pixels)
             self.vision_lock = threading.Lock()
-            floor_s = f", floor {self.vision.min_pixels / 1e6:.2f} MPix" if args.min_image_pixels else ""
+            floor_s = f", floor {self.vision.min_pixels / 1e6:.2f} MPix" if args.min_image_pixels is not None else ""
             print(f"vision encoder on {dev} in {time.time() - t0:.1f}s "
                   f"(max {args.max_image_pixels / 1e6:.1f} MPix per image{floor_s})", flush=True)
         if prof.defaults.get("adapter"):  # [shared-srv] an engine with its own Python adapter (DSV4: server/dsv4_engine.py)
@@ -5589,6 +5589,8 @@ def parse_args(argv=None):
     # (argparse also takes an unambiguous abbreviation: --max-c, --max-ct; review shared_server L9)
     args.max_ctx_given = any((lambda k: k.startswith("--max-c") and "--max-ctx".startswith(k))(x.split("=", 1)[0])
                              for x in (argv or sys.argv[1:]))
+    if args.min_image_pixels is not None and args.min_image_pixels < 0:
+        ap.error(f"--min-image-pixels {args.min_image_pixels}: must be >= 0 (0 disables upscaling)")
     if args.loop_guard_turns > 0 and not 2 <= args.loop_guard_turns <= loop_guard.WINDOW:
         # 1 flags every reply with a call (a reply that repeats nothing is a stretch of one), above the window nothing
         # ever fires (review 2 L7). The flag is refused; the env value warns and keeps the default (as qe_env does)
