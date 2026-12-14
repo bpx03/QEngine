@@ -430,7 +430,40 @@ static int kv1_dec_mode() {
     }();
     return v;
 }
+static bool batch_invariant() {
+    static const bool on = [] {
+        if (!env_int("FLASH_BATCH_INVARIANT", 0)) return false;
+        const long long dmin = env_int("FLASH_ATTN_DMIN", 16);
+        const int gmin = env_int("FLASH_MOE_G", 9), rtm = env_int("FLASH_ROUTE", 0);
+        const int rgm = env_int("FLASH_ROWS_GEMV", MAXM + 1), hcm = env_int("FLASH_HC_DEC_MAX", 32);
+        if (!env_int("FLASH_ATTN_DEC", 1))
+            CHECK(false, "FLASH_BATCH_INVARIANT=1 with FLASH_ATTN_DEC=0: the chunked key splits live in the default decode kernel");
+        if (dmin <= 0)
+            CHECK(false, "FLASH_BATCH_INVARIANT=1 with FLASH_ATTN_DMIN=%lld: mint = 0 has no chunk form, the key split then follows the launch size", dmin);
+        if (env_set("FLASH_ATTN_CHUNK") && !env_int("FLASH_ATTN_CHUNK", 1))
+            CHECK(false, "FLASH_BATCH_INVARIANT=1 with FLASH_ATTN_CHUNK=0: unset it, the switch turns the chunked key splits on");
+        if (env_set("FLASH_MOE_DN_FX") && !env_int("FLASH_MOE_DN_FX", 1))
+            CHECK(false, "FLASH_BATCH_INVARIANT=1 with FLASH_MOE_DN_FX=0: unset it, the switch turns the exact down sums on");
+        if (gmin <= 0 || rtm == 2)
+            CHECK(false, "FLASH_BATCH_INVARIANT=1 needs grouped routing (FLASH_MOE_G=%d, FLASH_ROUTE=%d): the non-grouped MoE tiles the rows in 8-row groups", gmin, rtm);
+        if (rgm > 0 && rgm <= MAXM)
+            CHECK(false, "FLASH_BATCH_INVARIANT=1 with FLASH_ROWS_GEMV=%d (1..%d): the row-GEMV family would take over at that row count", rgm, MAXM);
+        if (!env_int("FLASH_DEC_INV", 1))
+            CHECK(false, "FLASH_BATCH_INVARIANT=1 with FLASH_DEC_INV=0: the decode attention exchange follows the row count");
+        if (hcm < MAXM)
+            CHECK(false, "FLASH_BATCH_INVARIANT=1 with FLASH_HC_DEC_MAX=%d (< %d): set FLASH_HC_DEC_MAX=%d, rows above the ceiling take the prefill HC kernels, another arithmetic", hcm, MAXM, MAXM);
+        if (env_int("FLASH_ELC", 0))
+            CHECK(false, "FLASH_BATCH_INVARIANT=1 with FLASH_ELC=1: the decode HC chain is an m <= 8 path");
+        if (env_int("FLASH_FZAR", 0))
+            CHECK(false, "FLASH_BATCH_INVARIANT=1 with FLASH_FZAR=%d: the fused all-reduce is an m <= 8 path", env_int("FLASH_FZAR", 0));
+        fprintf(stderr, "[flash] batch invariant mode: exact fixed-point MoE down sums, chunked decode key splits, one kernel family per row count "
+                        "(measured cost -5.6 %% tok/s at c=1, 32 rows: 993.8 -> 938.2)\n");
+        return true;
+    }();
+    return on;
+}
 static bool kv1_dec(int rows) {
+    if (batch_invariant()) return true;
     const int kv1d = kv1_dec_mode();
     return kv1d == 2 || (kv1d == 1 && rows > 16);  // 16 rows (c=4 MTP): KV1 +0.5 %, 32 rows at 16K: -1.6 %
 }
@@ -442,11 +475,12 @@ static int qd_mint(int rows, int splits) {
     // a one-wave launch (negative mint: k_qsa_dec chunks), so a row's attention does not depend on the launch size
     // (full batch invariance; n=8 +2.6 % ms/step, server agent c=8 -8.6 % tok/s, user decision 2026-11-06: off by default, on in the md5 gates)
     static const bool chunk = env_int("FLASH_ATTN_CHUNK", 0);
+    if (batch_invariant()) return -v;
     return NKV * rows * splits > 2 * nsm ? (chunk ? -v : v) : 0;
 }
 // W16 GEMV over any row count (<= 64 rows per call; ksplit: partial slices at y + s * ystride)
 static const bool g_rows_gemm = env_int("FLASH_ROWS_GEMM", 1);  // smem-staged GEMM (N % 64 == 0)
-static const int g_rows_min = env_int("FLASH_ROWS_GEMV", DECM + 1);  // 0: off ([scale-m64] the row GEMMs above the decode kernels)
+static const int g_rows_min = batch_invariant() ? MAXM + 1 : env_int("FLASH_ROWS_GEMV", DECM + 1);
 static void gemv_w16_rows(const W16& w, const bf16* x, int ldx, float* y, int ldy, int m, cudaStream_t st, int ksplit = 1,
                           size_t ystride = 0) {
     if (g_rows_min > 0 && m >= g_rows_min && ksplit == 1) {
@@ -3518,7 +3552,7 @@ void Worker::alloc_state() {
     njobs_ = (int*)dalloc(4);
     // decode MoE down sums: exact fixed point with full batch invariance (FLASH_ATTN_CHUNK=1, or FLASH_MOE_DN_FX=1 alone;
     // c=8 k_moe_dn_g +4.5 % per launch, [qfn-boot-det]), else float (default)
-    dn_fx_ = env_int("FLASH_MOE_DN_FX", env_int("FLASH_ATTN_CHUNK", 0));
+    dn_fx_ = batch_invariant() ? 1 : env_int("FLASH_MOE_DN_FX", env_int("FLASH_ATTN_CHUNK", 0));
     // job lists: a job is one local group of a routed expert (+ the shared expert's), at most the card's local groups
     // (3 cards: 896, 2 cards: ~1283 -> 1312); prefill jobs add the 64-row chunks of the batch's experts
     maxjob_ = std::max(MAXJOB, (plan_groups(p_) + 8 + 31) / 32 * 32);
