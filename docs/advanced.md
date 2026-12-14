@@ -1321,6 +1321,15 @@ second direction; a combiner that fails releases it (it then stands alone). `GET
 reports `combine2` per vector. The other engines (27B, GLM-5.3-Flash, DeepSeek-V4.1-Flash,
 Inkling-2-Mini) apply the first direction only and warn at load.
 
+The folded vector's name is the `combine` block's `name`, else the combiner
+sidecar's `name`, else the combiner's file stem; the second file never contributes a
+name. The default selector — `QE_STEER_DEFAULT`, and Docker's `QE_STEER=<name>`
+which the entrypoint maps to it — matches against that loaded name, not the file
+name: the entrypoint's own name map uses the sidecar `name`/file stem, so a
+`combine` block carrying its own `name` diverges from it, and the engine refuses
+to start on a default that matches nothing — an unmatched name is a refusal, not
+a silent unsteered start.
+
 Per row and per layer `L` in the selected range, with `h` the residual after layer `L`:
 
 - `add`: `h ← h + scale · alpha_L · v_L`;
