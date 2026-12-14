@@ -1164,6 +1164,15 @@ class Admission:
         self.multi = gen.engine.can_prefill_multi() if hasattr(gen.engine, "can_prefill_multi") else False
         # passes bound by the PCIe copies of the host-backed experts (2 cards): the large batch also while requests wait
         self.pass_bound = self.multi and gen.engine.prefill_pass_bound()
+        self.pf_timer = env_int("FLASH_PF_TIMER", 0) != 0
+        self.itl_s = max(0.001, env_float("FLASH_PF_ITL_MS", PF_ITL_MS) / 1000.0)
+        self.slice = max(PFM_ROWS, env_int("FLASH_PF_SLICE", PF_SLICE))
+        self.timer_log = env_int("FLASH_PF_TIMER_LOG", 0) != 0
+        self.checks = self.due = 0
+        if self.pf_timer:
+            print(f"[sched] FLASH_PF_TIMER: one decode round when the oldest decoding sequence has waited more than "
+                  f"{1000 * self.itl_s:.0f} ms since its last token; the deadline is checked after every prefill slice "
+                  f"of {self.slice} rows", flush=True)
         # shared batches: cut-ins at any time, the longest prompt in flight keeps this share of the rows (0: the old
         # cut-in rounds with the preempt_min gap). Default (None): 0.5 where passes are copy-bound (measured there,
         #), else 0; an explicit value applies on any Flash-Next server
@@ -1198,7 +1207,7 @@ class Admission:
         self.share_min = min(max(0.0, smin), smax)
         self.short = max(1, int(getattr(a, "prefill_short", 4096)))
         self.qa = (self.share_min < smax and getattr(a, "prefill_chunk", 0) > 0 and
-                   getattr(a, "prefill_turns", "time") != "slices")
+                   getattr(a, "prefill_turns", "time") != "slices" and not self.pf_timer)
         # (the cut-in rule between the chunks of a long prompt: engines that prefill one prompt per pass only)
         self.qa_cut = self.qa and not self.multi
         if self.qa:
@@ -1338,6 +1347,33 @@ class Admission:
     def join_cap(self):  # prompt rows in flight that still share one prefill batch (the idle batch + a tail chunk)
         # (the idle batch only where prompts share batches: gpt-oss's idle chunk is one prompt's call, review pfidle M1)
         return max(self.g.args.prefill_chunk, self.g.args.prefill_chunk_idle if self.multi else 0) + 512
+
+    def itl_due(self, active, now=None):
+        """FLASH_PF_TIMER: the ITL budget of the oldest *decoding* sequence is about to be missed, so one decode round
+        must run before the next prefill slice. Only sequences that already hold a token are counted: a prompt still
+        being prefilled has no inter-token gap (its wait is TTFT, bounded by the admission order and by the slice), and
+        a finished sequence has nothing to keep. t_tok is the time of its last token, written on every step that fed
+        one (with QE_NO_PROGRESS_STEPS=0 it is rewritten on every call instead, which makes the budget react faster but
+        is not the default), so the scan is O(active) and runs once per slice."""
+        t = time.time() if now is None else now
+        oldest = 0.0
+        for j in active:
+            if j.finished:
+                continue
+            last = getattr(j, "t_tok", None)
+            if last is None:
+                continue
+            g = t - last
+            if g > oldest:
+                oldest = g
+        self.checks += 1
+        due = oldest > self.itl_s
+        if due:
+            self.due += 1
+            if self.timer_log:
+                self.note(f"[sched] PF-TIMER: the oldest decoding sequence waited {1000 * oldest:.0f} ms "
+                          f"(> {1000 * self.itl_s:.0f} ms): one decode round ({self.due}/{self.checks} checks)")
+        return due
 
     def batch_order(self, now, prefills, budget=None):
         """Prompts in flight in the order they get rows of a shared prefill batch: least left first, aged (as
@@ -2494,6 +2530,7 @@ class Generator:
         burst_wait = max(0.0, getattr(self.args, "burst_wait", 5.0)) / 1000.0
 
         adm = Admission(self)
+        turns = turns or adm.pf_timer
         # (shared prefill batches: short prompts next leave the decoders the floor share after every pass too, not only over
         # the window: arrivals during that short decode window join the next shared batch; back to back passes at 16 in
         # flight: TTFT p50 0.55 s vs 0.35 s)
@@ -2821,7 +2858,11 @@ class Generator:
                 # adaptive chunk: no other slot decoding or waiting -> the larger idle chunk (Flash-Next: its
                 # 4096-row batch); decided per chunk, so a request that arrives meanwhile gets 2048 again
                 budget = self.idle_budget(budget, busy, prefills, adm)
+                if adm.pf_timer:
+                    budget = min(budget, adm.slice)
                 share = self.args.prefill_share if busy and self.args.prefill_chunk > 0 else 0.0
+                if adm.pf_timer:
+                    share = 0.0
                 try:
                     finished = []
                     if busy and (dec_left > 0 if turns else time.time() < decode_until):  # the decoders' share
@@ -2855,14 +2896,17 @@ class Generator:
                         adm.account(prefills, budget)  # (a no-op unless batch_order set a long prompt's share)
                         self.pf_progress(order if ready is not None else [cur], prefills)  # /api/stats: rows done so far
                         tc = time.time() - tc
-                        if adm.qa and share > 0:  # queue-aware split (busy, chunked)
-                            qa.add(0, tc)
-                            decode_until = time.time() + qa.window(tc, adm, [j for j in prefills if j not in finished],
-                                                                   self.queue, active)
+                        if adm.pf_timer:
+                            dec_left = 1 if adm.itl_due(active) else 0
                         else:
-                            decode_until = time.time() + (tc * share / (1 - share) if 0 < share < 1 else 0)
-                        if turns and share > 0:  # (busy, chunked)
-                            dec_left = max(1, int(getattr(self.args, "slice_passes", 16))) * sum(1 for j in active if not j.finished)
+                            if adm.qa and share > 0:
+                                qa.add(0, tc)
+                                decode_until = time.time() + qa.window(tc, adm, [j for j in prefills if j not in finished],
+                                                                       self.queue, active)
+                            else:
+                                decode_until = time.time() + (tc * share / (1 - share) if 0 < share < 1 else 0)
+                            if turns and share > 0:
+                                dec_left = max(1, int(getattr(self.args, "slice_passes", 16))) * sum(1 for j in active if not j.finished)
                     if finished:
                         self.retry_gen += 1  # a prefill ended (in-flight limit, donor done)
                     for cur in finished:
@@ -3077,6 +3121,9 @@ MULTI_MAX = 8  # prompts in flight that share prefill batches (the engine's FLAS
 PAUSE_WAIT = 3.0  # --pause-wait default (s): how long a request that does not fit waits before it pauses others
 LONG_SHARE = 0.5  # --long-share default where passes are copy-bound (the knee for short appends)
 PASS_BOUND_CHUNK = 4096  # the prefill chunk while others decode on pass-bound servers (measured)
+PF_ITL_MS = 120
+PF_SLICE = 2048
+PFM_ROWS = 512
 
 
 class Job:

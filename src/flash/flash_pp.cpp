@@ -866,7 +866,7 @@ void PpEngine::srv_decode(const std::vector<int>& slots, const std::vector<int>&
             // the decoders' share of the time while prompts are queued (FLASH_PPB_DSHARE, default 0.5 as the server's
             // --prefill-share): after a decode call no micro-batch starts for share / (1 - share) x a micro-batch's
             // time, so the next decode calls run on free stages
-            static const double sh = std::clamp(env_double("FLASH_PPB_DSHARE", 0.5), 0.0, 0.95);
+            static const double sh = std::clamp(env_double("FLASH_PPB_DSHARE", env_int("FLASH_PF_TIMER", 0) ? 0.0 : 0.5), 0.0, 0.95);
             if (--e->fhold_ == 0) {
                 const bool queued = !e->fposted_.empty() && e->fdone_.back() < e->fq0_ + (long long)e->fq_.size();
                 if (queued && sh > 0 && e->fwave_ms_ > 0) {

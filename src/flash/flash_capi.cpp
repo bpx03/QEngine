@@ -4013,9 +4013,13 @@ static void ppb_submit(FE* e, FE::Pf& pf) {
     static const double ux = env_double("FLASH_PPB_U_X", 0.65);
     // and at least 4096 rows (the cap allowing): the model misses a per-batch cost that grows with the context (10K after
     // 32K cached, 3 cards: 4 x 4096 rows 1.67 s vs 7 x 2048 2.56 s; a 32K prompt 3.77 vs 3.66 s; FLASH_PPB_MB_MIN)
-    static const int mbmin = env_int("FLASH_PPB_MB_MIN", 4096);
-    int b = env_set("FLASH_PPB_MB") ? env_int("FLASH_PPB_MB", 4096) : pp_microbatch(e->W, e->ppb_bounds, pf.n - pf.i, nullptr, pf.i, ux, mbmin);
+    static const bool pf_timer = env_int("FLASH_PF_TIMER", 0) != 0;
+    static const int pf_slice = std::max(PFM, env_int("FLASH_PF_SLICE", 2048));
+    static const int mbmin = env_int("FLASH_PPB_MB_MIN", pf_timer ? pf_slice : 4096);
+    int b = env_set("FLASH_PPB_MB") ? env_int("FLASH_PPB_MB", pf_timer ? pf_slice : 4096)
+                                    : pp_microbatch(e->W, e->ppb_bounds, pf.n - pf.i, nullptr, pf.i, ux, mbmin);
     if (busy) b = std::min(b, env_int("FLASH_PPB_MB_BUSY", 2048));
+    if (pf_timer) b = std::min(b, pf_slice);
     const int cap = pp.srv_cap(j->base, pf.n);
     b = std::max(PFM, std::min(b, cap - PFM) / PFM * PFM);
     // cuts: the checkpoints, then between two of them as few batches as b allows, of equal rows (multiples of PFM; a
