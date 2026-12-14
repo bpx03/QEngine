@@ -1141,6 +1141,39 @@ void PpEngine::bg_task(int s, int gi) {
                 g.curlim.push_back(sr.lim);
                 b.inflight = true;
             }
+        static const bool evrows = env_int("FLASH_PPB_EVROWS", 1) != 0;
+        static const bool evlk = env_int("FLASH_PP_LOOKUP", 0) != 0;
+        if (evrows && evlk && g.cur.size() > 1) {
+            const int n = (int)g.cur.size();
+            std::vector<int> mt(n), vl(n);
+            for (int i = 0; i < n; i++) {
+                const BgSlot& b = bs_[g.cur[i]];
+                if (b.rows <= bk_ + 1) {
+                    mt[i] = vl[i] = 0;
+                    continue;
+                }
+                int m = b.blks.empty() ? std::max(0, b.rows - 1) : std::max(0, b.blks.back());
+                if (b.rem > 0) m = std::min(m, std::max(0, b.rem - 1));
+                m = std::min(m, std::max(0, std::max(bk_ + 1, kMaxStepOut / std::max(1, b.ahead)) - 1));
+                mt[i] = std::min(m, MAXP - 1);
+                int v = mt[i];
+                if (!b.steps.empty() && !b.lims.empty()) {
+                    const int acc = std::max(0, b.steps.back() - 1);
+                    v = std::min(mt[i], (b.lims.back() > bk_ && acc >= b.lims.back()) ? 32 : 16);
+                }
+                vl[i] = v;
+            }
+            static const int evceil = env_int("FLASH_PPB_EVCEIL", 0);
+            const int ceil_rows = evceil > 0 ? evceil : lkb::row_ceiling(MAXM, n, bk_);
+            g.currows.assign((size_t)n, bk_ + 1);
+            g.curlim.assign((size_t)n, bk_);
+            lkb::alloc_rows(mt.data(), vl.data(), bk_, n, MAXM, g.currows.data(), ceil_rows);
+            for (int i = 0; i < n; i++) {
+                const lkb::SegRows sr = lkb::seg_rows(g.currows[i], bs_[g.cur[i]].rem, bk_, MAXP);
+                g.currows[i] = sr.rows;
+                g.curlim[i] = sr.lim;
+            }
+        }
         {
             int m = 0;
             for (int r : g.currows) m += r;

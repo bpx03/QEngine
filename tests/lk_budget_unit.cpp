@@ -9,15 +9,52 @@ static int fails = 0;
 static int total(const std::vector<int>& v) { int t = 0; for (int x : v) t += x; return t; }
 
 int main() {
-    EXPECT(lkb::cap(32, 8, 2) == 10);
-    EXPECT(lkb::cap(32, 4, 2) == 22);
+    EXPECT(lkb::cap(32, 8, 2) == 2);
+    EXPECT(lkb::cap(32, 4, 2) == 5);
     EXPECT(lkb::cap(32, 1, 2) == 31);
     EXPECT(lkb::cap(32, 0, 2) == 31);
-    EXPECT(lkb::cap(32, 10, 2) == 4);
+    EXPECT(lkb::cap(32, 10, 2) == 2);
     EXPECT(lkb::cap(32, 11, 2) == 2);
     EXPECT(lkb::cap(32, 16, 2) == 2);
     EXPECT(lkb::cap(32, 8, 3) == 3);
     EXPECT(lkb::cap(32, 1, 5) == 31);
+    EXPECT(lkb::cap(64, 1, 2) == 63);
+    EXPECT(lkb::cap(64, 2, 2) == 30);
+    EXPECT(lkb::cap(64, 4, 2) == 13);
+    EXPECT(lkb::cap(64, 8, 2) == 5);
+    EXPECT(lkb::row_ceiling(64, 1, 2) == 17);
+    EXPECT(lkb::row_ceiling(64, 2, 2) == 20);
+    EXPECT(lkb::row_ceiling(64, 4, 2) == 26);
+    EXPECT(lkb::row_ceiling(8, 4, 2) == 8);
+    EXPECT(lkb::row_ceiling(0, 2, 2) == 20);
+    {
+        for (int n = 1; n <= 4; n++)
+            for (int kb : {0, 2, 4}) {
+                std::vector<int> match((size_t)n), val((size_t)n), out((size_t)n);
+                for (int i = 0; i < n; i++) { match[i] = (i * 17 + 5) % 64; val[i] = (i * 7) % 40; }
+                const int ceil = lkb::row_ceiling(64, n, kb);
+                EXPECT(ceil >= n * (kb + 1) && ceil <= 64);
+                const int sum = lkb::alloc_rows(match.data(), val.data(), kb, n, 64, out.data(), ceil);
+                int t = 0;
+                for (int i = 0; i < n; i++) {
+                    t += out[i];
+                    EXPECT(out[i] >= kb + 1);
+                    EXPECT(out[i] <= std::min(1 + match[i], ceil));
+                }
+                EXPECT(t == sum && sum <= 64);
+            }
+        {
+            int out[4];
+            const int match[4] = {0, 0, 0, 0}, val[4] = {0, 0, 0, 0};
+            EXPECT(lkb::alloc_rows(match, val, 2, 4, 64, out, 0) == 12);
+        }
+        {
+            int out[2];
+            const int match[2] = {40, 0}, val[2] = {40, 0};
+            EXPECT(lkb::alloc_rows(match, val, 2, 2, 64, out, 8) == 11);
+            EXPECT(out[0] == 8 && out[1] == 3);
+        }
+    }
 
     {
         std::vector<int> rows(8, 3), lims(8, 2);
