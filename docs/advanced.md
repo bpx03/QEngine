@@ -1550,15 +1550,15 @@ python3 tests/test_grammar.py && python3 tests/test_toolcall_parse.py
 Most other tests need the GPUs and a model (`QE_TEST_MODEL`, `QE_LIB=build/libqflash.so` for Flash-Next).
 
 The C++ unit tests need no GPU either: `cmake -B build -G Ninja && cmake --build build && ctest --test-dir build`
-builds and runs them (the CUDA toolkit is needed to configure the build, a GPU is not; `vmm_range_unit` reports
-itself as skipped without a CUDA card). Two unit tests are left out on
+builds and runs them (the CUDA toolkit is needed to configure the build, a GPU is not; `vmm_range_unit` and `d8_unit` link the CUDA
+driver library and report themselves as skipped without a CUDA card). Two unit tests are left out on
 purpose: `page_out_unit` needs a path on a real disk file system as its argument, and `gptoss_capi_unit` links the
 gpt-oss C API, which `src/gptoss/build.sh` builds outside CMake (its build line is at the top of the file).
 
 **In Docker.** `docker build --target test .` runs the CPU test lane in a container: it builds on the image's build
 stage, installs `requirements-dev.txt` (without torch), runs `ctest` and the model-free Python tests, and fails the
-build if any test fails. No GPU and no model are needed (`vmm_range_unit` is left out there: the build container has
-no CUDA driver). The release workflow pushes the images only after this stage passes.
+build if any test fails. No GPU and no model are needed (`vmm_range_unit` and `d8_unit` are left out there: the build
+container has no CUDA driver). The release workflow pushes the images only after this stage passes.
 
 **Mock engine.** `tests/mock_engine.c` is a stand-in for the engine library with scripted replies (`QE_MOCK_SCRIPT`,
 `QE_MOCK_MASK`, `QE_MOCK_LOG`; compile-time `MOCK_TIER0` / `MOCK_GRAMMAR` / `MOCK_BAN`). The server loads it like a

@@ -105,8 +105,8 @@ RUN --mount=type=bind,source=.,target=/ctx mkdir -p /src/dsv4data \
 # so they are not in this list (QE_MOCK_MODEL, docs/advanced.md); nor are test_env (its page_out case needs a real disk
 # file system, the build container's is an overlay) and test_gptoss_cache_cpu / test_inkling_cache_cpu (they need about
 # 2 GiB of free RAM and steer by the host's MemAvailable; on a small CI runner after the build they were killed).
-# vmm_range_unit is excluded: it links libcuda, which a build container does not have (with a GPU it reports itself
-# as skipped instead). A failing test fails the build.
+# vmm_range_unit and d8_unit are excluded: they link libcuda, which a build container does not have (with a CUDA
+# driver and no GPU they report themselves as skipped instead). A failing test fails the build.
 FROM build AS test
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv \
     && rm -rf /var/lib/apt/lists/*
@@ -120,9 +120,9 @@ RUN grep -vE '^torch==' requirements.txt > /tmp/req-core.txt \
 COPY tests ./tests
 RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache \
     cmake -S . -B build \
-    && T=$(ctest --test-dir build -N | sed -n 's/^ *Test *#[0-9]*: //p' | grep -vx vmm_range_unit) \
+    && T=$(ctest --test-dir build -N | sed -n 's/^ *Test *#[0-9]*: //p' | grep -vxE 'vmm_range_unit|d8_unit') \
     && cmake --build build --target $T \
-    && ctest --test-dir build -E '^vmm_range_unit$' --output-on-failure
+    && ctest --test-dir build -E '^(vmm_range_unit|d8_unit)$' --output-on-failure
 COPY server ./server
 COPY tools/qformats ./tools/qformats
 COPY tools/qengine_convert.py tools/import_checkpoint.py ./tools/
