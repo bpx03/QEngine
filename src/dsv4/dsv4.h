@@ -55,6 +55,9 @@ struct PrefillAborted : std::runtime_error {
 
 constexpr int D = 5120, NL = 40, V = 129280, NE = 384, TOPK = 6, INTER = 2304;
 constexpr int NH = 64, HD = 512, RD = 64, QLR = 1280, OLR = 1024, OG = 8, WIN = 128;
+// [dsv4-nc4] 引擎支持的最大卡数：NC = min(NCMAX, 可见卡数)（3 卡现役 / 4 卡新增）；
+// 所有 per-card 定长数组按它定容，越界即 DCHECK 拦住。
+constexpr int NCMAX = 4;
 constexpr int HC = 4, NMIX = 24, HC_ITERS = 20;
 constexpr int IH = 32, IDIM = 128, ITOPK = 512, CAND_K = 2048, CAND_BS = 8, CAND_SRC = 20;
 constexpr int EG_ROWS = 24, EG_HD = 256, EG_DIM = EG_ROWS * EG_HD;   // 6144

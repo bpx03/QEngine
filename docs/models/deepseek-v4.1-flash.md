@@ -39,7 +39,8 @@ is ready about 41 s after start with the files in the page cache.
 - **Exactly three NVIDIA cards with 24 GB each**, compute capability 8.6 or 8.9 (RTX 3090 / 3090 Ti, RTX 4090; tuned
   on the 3090). The DSV4 engine is built for sm_86 only, which runs on RTX 4000 (sm_89) cards as is; RTX 5000 cards
   (sm_120) are not supported in 1.6. The engine uses the first three visible cards (`QE_DEVICES`); a fourth is
-  ignored, two are not enough (`server/run.sh` and the image stop at start with a message when fewer than three are visible). The expert pool on each card is sized from its free VRAM, so a card that drives a
+  ignored, two are not enough *(this branch `dsv4-nc4`: up to four cards run — NC = min(4, visible), forced back
+  to three with DSV4_NC=3; 4 cards = 2 head groups = 16 heads and 1280 wo_b rows per card; measured 2026-12-14: 4-card start/smoke/1M needle PASS (76 tok/s decode at 1M, +56% 4-stream, single-stream decode -8~-36% vs 3 cards; fork-local data in work/nc4-exp))* (`server/run.sh` and the image stop at start with a message when fewer than three are visible). The expert pool on each card is sized from its free VRAM, so a card that drives a
   desktop works, with fewer experts in VRAM.
 - **GPU P2P between every pair of cards is recommended, not required.** With it, the context reservation is lazy:
   `--max-ctx` defaults to 262,144 and short chats run as fast as at 32K, because the long-context memory is taken from

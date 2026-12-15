@@ -387,8 +387,8 @@ FLAGS = {
     # the first 4 of more, unless GLM_NGPU is set)
     # (feature_matrix_review L2: DSV4, the only engine without the flag, always runs on the first 3 visible cards, so a
     # leading subset or a longer list is ignored too)
-    "devices": Knob(ALL - {DSV4}, note="the engine uses the first 3 visible cards; choose them with CUDA_VISIBLE_DEVICES",
-                    when=lambda v, a: _card_ids(v) != ["0", "1", "2"]),
+    "devices": Knob(ALL - {DSV4}, note="the engine uses the first up to 4 visible cards; choose them with CUDA_VISIBLE_DEVICES",
+                    when=lambda v, a: _card_ids(v) not in (["0", "1", "2"], ["0", "1", "2", "3"])),  # [dsv4-nc4] fork: 4 卡也算默认铺法
     "max_ctx": Knob(QWEN | {DSV4, INK}, when=lambda v, a: v is not None and v > 262144,
                     note="the engine serves its own maximum: GLM-5.3-Flash 262,144 (GLM_MAX_CTX sets it), gpt-oss-120B "
                          "131,072 (start-up 'context:' line)"),
