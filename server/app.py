@@ -1525,10 +1525,12 @@ class Generator:
             from vision import VisionEncoder
             dev = args.vision_device or f"cuda:{len(args.devices.split(',')) - 1}"
             t0 = time.time()
-            self.vision = VisionEncoder(args.model, dev, args.max_image_pixels)
+            self.vision = VisionEncoder(args.model, dev, args.max_image_pixels,
+                                        min_pixels=args.min_image_pixels)
             self.vision_lock = threading.Lock()
+            floor_s = f", floor {self.vision.min_pixels / 1e6:.2f} MPix" if args.min_image_pixels is not None else ""
             print(f"vision encoder on {dev} in {time.time() - t0:.1f}s "
-                  f"(max {args.max_image_pixels / 1e6:.1f} MPix per image)", flush=True)
+                  f"(max {args.max_image_pixels / 1e6:.1f} MPix per image{floor_s})", flush=True)
         if prof.defaults.get("adapter"):  # [shared-srv] an engine with its own Python adapter (DSV4: server/dsv4_engine.py)
             import importlib
             mod, cls = prof.defaults["adapter"].split(":")
@@ -5454,6 +5456,9 @@ def parse_args(argv=None):
     ap.add_argument("--vision-device", default="", help="torch device of the encoder (default: last GPU)")
     ap.add_argument("--max-image-pixels", type=int, default=4 * 1024 * 1024,
                     help="larger images are downscaled (1 token per 32x32 pixels)")
+    ap.add_argument("--min-image-pixels", type=int, default=None,
+                    help="smaller images are upscaled to this area floor (default: pack preprocessor "
+                         "value; clamped to --max-image-pixels)")
     ap.add_argument("--prefill-chunk", type=int, default=None,
                     help="prompt chunk (tokens) between decode bursts of the running sequences "
                          "(0: a prompt is prefilled at once, the others wait; default 2048, Flash-Next with passes bound "
@@ -5588,6 +5593,8 @@ def parse_args(argv=None):
     # (argparse also takes an unambiguous abbreviation: --max-c, --max-ct; review shared_server L9)
     args.max_ctx_given = any((lambda k: k.startswith("--max-c") and "--max-ctx".startswith(k))(x.split("=", 1)[0])
                              for x in (argv or sys.argv[1:]))
+    if args.min_image_pixels is not None and args.min_image_pixels < 0:
+        ap.error(f"--min-image-pixels {args.min_image_pixels}: must be >= 0 (0 disables upscaling)")
     if args.loop_guard_turns > 0 and not 2 <= args.loop_guard_turns <= loop_guard.WINDOW:
         # 1 flags every reply with a call (a reply that repeats nothing is a stretch of one), above the window nothing
         # ever fires (review 2 L7). The flag is refused; the env value warns and keeps the default (as qe_env does)
