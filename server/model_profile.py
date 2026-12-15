@@ -93,7 +93,7 @@ FAMILIES = {
     "hy4": dict(
         served_name="hy4-flash-qengine",
         mtp_k=5,
-        split="", lib="build_hy4/libqhy4.so", vision=False, prefill_chunk_idle=0,
+        split="", lib="build_hy4/libqhy4.so", vision=True, prefill_chunk_idle=0,
         drop_empty_turns=False, merge_system=False,
         tool_format="hy4",
         think_close="",
@@ -387,10 +387,10 @@ class Knob:
 # server flags (argparse dest -> row); only flags given on the command line are checked
 FLAGS = {
     "lsa": Knob({Q27}, when=lambda v, a: str(v).strip().lower() not in _OFF, note="Latent Sparse Attention is for Qwen3.8-27B only; the model keeps its own attention"),
-    "vision": Knob(QWEN, note="no image input; images in requests are replaced by a text note",
+    "vision": Knob(QWEN | {HY4}, note="no image input; images in requests are replaced by a text note",
                    when=lambda v, a: bool(v)),
-    "vision_device": Knob(QWEN, note="no image input"),
-    "max_image_pixels": Knob(QWEN, note="no image input"),
+    "vision_device": Knob(QWEN | {HY4}, note="no image input"),
+    "max_image_pixels": Knob(QWEN | {HY4}, note="no image input"),
     "mtp_k": Knob(ALL - {DSV4, GPTOSS, INK, HY4}, note="the engine ignores the draft count: DSV4's / Inkling's DSpark and Hy4's DFly2 plan their own, gpt-oss drafts by prompt lookup (GPTOSS_LOOKUP)"),
     "mtp_file": Knob({Q27}, note="the engine loads its own MTP head (Flash-Next: mtp*.safetensors in the model directory)"),
     "split": Knob(QWEN | {GLM}, note="the engine places its weights itself"),  # (GLM: routed expert columns per card)
