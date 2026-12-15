@@ -35,6 +35,16 @@ static slotp::Out pick(const std::vector<slotp::SlotView>& v, bool gfree, Why no
 }
 
 int main() {
+    {
+        std::vector<slotp::SlotView> v(3);
+        for (int i = 0; i < 3; i++) v[i].conv = true, v[i].idle_s = 60, v[i].turns = 3, v[i].tokens = 50000, v[i].used = (unsigned long long)(i + 1);
+        v[0].back = 100, v[1].back = 900, v[2].back = 300;
+        const auto s = slotp::scan(v, 10.0, 4096);
+        EXPECT(s.v_any == 1 && s.v_cold == 1);
+        for (auto& x : v) x.back = 0;
+        const auto l = slotp::scan(v, 10.0, 4096);
+        EXPECT(l.v_any == 0 && l.v_cold == 0);
+    }
     // 1. a claimed slot without a conversation goes first (the bound slot at start, or after a reclaim)
     auto o = slotp::decide(in(1, 16, true, true, false, true, true));
     EXPECT(o.pick == Pick::TAKE_FREE && o.why == Why::FREE);
