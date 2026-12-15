@@ -2,6 +2,7 @@
 #include "flash_pp.h"
 #include "card_probe.h"
 #include "../env.h"
+#include "../lk_budget.h"
 #include "../kernels/watchdog.cuh"
 
 #include <atomic>
@@ -922,9 +923,10 @@ void PpEngine::srv_decode(const std::vector<int>& slots, const std::vector<int>&
                 }
             });
             if (s + 1 < N) { run(s + 1, gi); return; }
-            if (const unsigned long long nf = nfa.load(); nf && bad)  // rows with non-finite values -> their slots
-                for (int i = 0, off = 0; i < n && off < 32; i++) {
-                    const unsigned rm = lm[i] + 1 >= 32 ? ~0u : ((1u << (lm[i] + 1)) - 1);
+            if (const unsigned long long nf = nfa.load(); nf && bad)
+                for (int i = 0, off = 0; i < n && off < 64; i++) {
+                    const unsigned long long rm = lm[i] + 1 >= 64 ? ~0ull : ((1ull << (lm[i] + 1)) - 1);
+
                     if (nf & (rm << off)) (*bad)[g.idx[i]] = 1;
                     off += rr[i];
                 }
@@ -1134,9 +1136,9 @@ void PpEngine::bg_task(int s, int gi) {
                 BgSlot& b = bs_[x];
                 if (b.park || b.stop) continue;
                 g.cur.push_back(x);
-                g.curlim.push_back(b.lim);
-                const int r0 = b.rows > 0 ? b.rows : bk_ + 1;
-                g.currows.push_back(std::max(std::min(r0, std::min(MAXP, b.lim + 1)), bk_ + 1));
+                const lkb::SegRows sr = lkb::seg_rows(b.rows, b.rem, bk_, MAXP);
+                g.currows.push_back(sr.rows);
+                g.curlim.push_back(sr.lim);
                 b.inflight = true;
             }
         {
@@ -1198,6 +1200,7 @@ void PpEngine::bg_task(int s, int gi) {
         return;
     }
     const unsigned long long nf = nfa.load();  // rows with non-finite values: only their slots stop (and fail)
+
     {
         std::vector<int> rows((size_t)n * Worker::SPEC_ROW);
         w->spec_state_get(sl.data(), n, rows.data());
@@ -1221,8 +1224,8 @@ void PpEngine::bg_task(int s, int gi) {
             b.blks.push_back(blks[i]);
             b.pos += c;
             b.inflight = false;
-            const unsigned rmask = (g.curlim[i] + 1 >= 32 ? ~0u : ((1u << (g.curlim[i] + 1)) - 1));
-            const bool bad = off < 32 && (nf & (rmask << off));
+            const unsigned long long rmask = (g.curlim[i] + 1 >= 64 ? ~0ull : ((1ull << (g.curlim[i] + 1)) - 1));
+            const bool bad = off < 64 && (nf & (rmask << off));
             off += g.currows[i];
             const int nr = std::max(rps, std::min(b.rows > 0 ? b.rows : rps, MAXP));
             bool eos = false;

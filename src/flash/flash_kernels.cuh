@@ -6001,8 +6001,8 @@ __global__ void __launch_bounds__(NE) k_jobs(int m, const int* __restrict__ gmap
     if (e < m) shw[e] = gsh[e];
     if (e >= 32 && e < 32 + NGRP) shg[e - 32] = gmap[NE * NGRP + e - 32];
     __syncthreads();
-    if (e < m * TOPK) {
-        const int tt = e / TOPK, k = e % TOPK;
+    for (int q = e; q < m * TOPK; q += NE) {
+        const int tt = q / TOPK, k = q % TOPK;
         const int id = gsel[tt * TOPK + k];
         isel[tt][k] = id;
         wsel[tt][k] = gw[tt * TOPK + k];
@@ -6059,9 +6059,9 @@ __global__ void __launch_bounds__(NE) k_jobs(int m, const int* __restrict__ gmap
         }
         return;
     }
-    static_assert(DECM <= 32, "k_jobs: the row lists use one warp lane per row");
+    static_assert(MAXM <= 64, "k_jobs: the row lists use one warp lane per row (two passes of 32 rows)");
+
     // grouped rows: the job records per expert (thread e), then the compacted row lists by one warp per expert
-    // (ballot over the m <= 32 rows keeps the row order; the same lists and weights as emit())
     __shared__ int jst[NE + 1], jct[NE + 1], hl[NE + 1], nhit;
     if (e == 0) nhit = 0;
     __syncthreads();
@@ -6089,20 +6089,25 @@ __global__ void __launch_bounds__(NE) k_jobs(int m, const int* __restrict__ gmap
     for (int h = warp; h < nhit; h += NWE) {
         const int ex = hl[h];
         const bool shared = ex == NE;
-        const int tt = lane;
-        float w = 0.f;
-        bool hit = false;
-        if (tt < m) {
-            if (shared) { w = shw[tt]; hit = true; }
-            else { const int k = ksel[ex][tt]; if (k >= 0) { w = wsel[tt][k]; hit = true; } }
+        int pos0 = 0;
+        for (int r0 = 0; r0 < m; r0 += 32) {
+            const int tt = r0 + lane;
+            float w = 0.f;
+            bool hit = false;
+            if (tt < m) {
+                if (shared) { w = shw[tt]; hit = true; }
+                else { const int k = ksel[ex][tt]; if (k >= 0) { w = wsel[tt][k]; hit = true; } }
+            }
+            const unsigned msk = __ballot_sync(0xffffffffu, hit);
+            const int pos = pos0 + __popc(msk & ((1u << lane) - 1u));
+            for (int q = 0; q < jct[ex]; q++) {
+                const int j = jst[ex] + q;
+                if (hit) { jrow[j * (MAXM + 1) + 1 + pos] = tt; jw[j * MAXM + pos] = w; }
+            }
+            pos0 += __popc(msk);
         }
-        const unsigned msk = __ballot_sync(0xffffffffu, hit);
-        const int nr = __popc(msk), pos = __popc(msk & ((1u << lane) - 1u));
-        for (int q = 0; q < jct[ex]; q++) {
-            const int j = jst[ex] + q;
-            if (hit) { jrow[j * (MAXM + 1) + 1 + pos] = tt; jw[j * MAXM + pos] = w; }
-            if (lane == 0) jrow[j * (MAXM + 1)] = nr;
-        }
+        if (lane == 0)
+            for (int q = 0; q < jct[ex]; q++) jrow[(jst[ex] + q) * (MAXM + 1)] = pos0;
     }
 }
 
@@ -6134,8 +6139,8 @@ __global__ void __launch_bounds__(NE) k_jobs_p(int m, const int* __restrict__ gm
     if (e >= 32 && e < 32 + NGRP) shg[e - 32] = gmap[NE * NGRP + e - 32];
     if (e == 0) nhit = 0;
     __syncthreads();
-    if (e < m * TOPK) {
-        const int tt = e / TOPK, k = e % TOPK;
+    for (int q = e; q < m * TOPK; q += NE) {
+        const int tt = q / TOPK, k = q % TOPK;
         const int id = gsel[tt * TOPK + k];
         wsel[tt][k] = gw[tt * TOPK + k];
         hitm[id] = 1;
@@ -6180,20 +6185,25 @@ __global__ void __launch_bounds__(NE) k_jobs_p(int m, const int* __restrict__ gm
     for (int h = warp; h < nhit; h += NWE) {
         const int ex = hl[h];
         const bool shared = ex == NE;
-        const int tt = lane;
-        float w = 0.f;
-        bool hit = false;
-        if (tt < m) {
-            if (shared) { w = shw[tt]; hit = true; }
-            else { const int k = ksel[ex][tt]; if (k >= 0) { w = wsel[tt][k]; hit = true; } }
+        int pos0 = 0;
+        for (int r0 = 0; r0 < m; r0 += 32) {
+            const int tt = r0 + lane;
+            float w = 0.f;
+            bool hit = false;
+            if (tt < m) {
+                if (shared) { w = shw[tt]; hit = true; }
+                else { const int k = ksel[ex][tt]; if (k >= 0) { w = wsel[tt][k]; hit = true; } }
+            }
+            const unsigned msk = __ballot_sync(0xffffffffu, hit);
+            const int pos = pos0 + __popc(msk & ((1u << lane) - 1u));
+            for (int q = 0; q < jct[ex]; q++) {
+                const int j = jst[ex] + q;
+                if (hit) { jrow[j * (MAXM + 1) + 1 + pos] = tt; jw[j * MAXM + pos] = w; }
+            }
+            pos0 += __popc(msk);
         }
-        const unsigned msk = __ballot_sync(0xffffffffu, hit);
-        const int nr = __popc(msk), pos = __popc(msk & ((1u << lane) - 1u));
-        for (int q = 0; q < jct[ex]; q++) {
-            const int j = jst[ex] + q;
-            if (hit) { jrow[j * (MAXM + 1) + 1 + pos] = tt; jw[j * MAXM + pos] = w; }
-            if (lane == 0) jrow[j * (MAXM + 1)] = nr;
-        }
+        if (lane == 0)
+            for (int q = 0; q < jct[ex]; q++) jrow[(jst[ex] + q) * (MAXM + 1)] = pos0;
     }
 }
 
@@ -7049,18 +7059,22 @@ __global__ void __launch_bounds__(128) k_moe_gu_g(const MoeJob* __restrict__ job
 }
 // down: one block per 16 output rows, 8 warps split the job list (as k_moe_dn); each job's tiles cover only its rows,
 // the fp32 sums live in shared memory per (warp, batch row) and are added over the warps in order at the end
+template <bool FX, int WF> constexpr size_t dn_g_smem() { return (size_t)8 * MAXM * 16 * (FX ? sizeof(long long) : sizeof(float)); }
 template <bool FX = false, int WF = 0>  // FX: exact fixed-point sums (as k_moe_dn)
 __global__ void __launch_bounds__(256) k_moe_dn_g(const MoeJob* __restrict__ jobs, const int* __restrict__ njobs,
                                                   const int* __restrict__ jrow, const __half* __restrict__ acth,
                                                   float* __restrict__ part, int m) { QE_IDLE_PROBE_SITE;
     using Acc = typename std::conditional<FX, long long, float>::type;
-    __shared__ Acc sacc[8][DECM][16];
+    extern __shared__ long long dn_smem[];
+    Acc* const sacc_a = reinterpret_cast<Acc*>(dn_smem);
+
     __shared__ float nfb;  // FX: NaN after a non-finite term (xh_flush_fx), else 0
     float nf = 0.f;
     if (threadIdx.x == 0) nfb = 0.f;
     const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nwarps = 8;
     const int g = lane >> 2, t4 = lane & 3;
-    for (int i = threadIdx.x; i < 8 * DECM * 16; i += 256) (&sacc[0][0][0])[i] = 0;
+    for (int i = threadIdx.x; i < 8 * MAXM * 16; i += 256) sacc_a[i] = 0;
+
     QE_NF4_TABLE_NOSYNC;
     __syncthreads();
     const int nj = *njobs;
@@ -7068,7 +7082,7 @@ __global__ void __launch_bounds__(256) k_moe_dn_g(const MoeJob* __restrict__ job
     // depend on how the list (the union of every row's experts) falls on the warps ([qfn-boot-det] M1)
     const int nwj = g_moe_dn_1w ? 1 : nwarps;
     const int jb0 = warp < nwj ? warp * nj / nwj : 0, jb1 = warp < nwj ? (warp + 1) * nj / nwj : 0;
-    Acc (*sa)[16] = sacc[warp];
+    Acc (*sa)[16] = reinterpret_cast<Acc(*)[16]>(sacc_a + (size_t)warp * MAXM * 16);
     // software pipeline: the next job's weights, scales, row count, first-tile rows and activations are loaded while
     // this one computes (the activation slot g is read even past the count: those MMA columns are discarded)
     struct Pre { uint4 w0, w1, w2, w3, b[4]; uint2 h0, h1; float s0, s8; int cnt, r0, r1; bool q8; };  // h0 / h1: [q35-int6] WF 4
@@ -7158,8 +7172,8 @@ __global__ void __launch_bounds__(256) k_moe_dn_g(const MoeJob* __restrict__ job
     __syncthreads();
     for (int i = threadIdx.x; i < m * 16; i += 256) {
         const int t = i >> 4, c = i & 15;
-        Acc v = sacc[0][t][c];
-        for (int w2 = 1; w2 < nwarps; w2++) v += sacc[w2][t][c];
+        Acc v = sacc_a[(size_t)t * 16 + c];
+        for (int w2 = 1; w2 < nwarps; w2++) v += sacc_a[(size_t)w2 * MAXM * 16 + (size_t)t * 16 + c];
         part[(size_t)t * H + r * 16 + c] = FX ? dn_out(v) + nfb : dn_out(v);
     }
 }
@@ -7365,7 +7379,7 @@ __global__ void k_lk_scan(const int* __restrict__ hd, const int* __restrict__ hn
     unsigned long long key = 0ull;
     if (j < n - 1 && hd[j] == hd[n - 1]) {
         int s = 1;
-        while (s < 32 && j - s >= 0 && hd[j - s] == hd[n - 1 - s]) s++;
+        while (s < 64 && j - s >= 0 && hd[j - s] == hd[n - 1 - s]) s++;
         key = ((unsigned long long)s << 32) | (unsigned)j;
     }
     // block max, one atomic per block
@@ -7391,7 +7405,7 @@ __global__ void k_lk_scan_c(const int* __restrict__ cd, const int* __restrict__ 
     for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < nc - 1; j += gridDim.x * blockDim.x)
         if (cd[j] == last && cd[j + 1] >= 0) {
             int s = 1;
-            while (s < 32 && j - s >= 0 && n - 1 - s >= 0 && cd[j - s] == hd[n - 1 - s]) s++;
+            while (s < 64 && j - s >= 0 && n - 1 - s >= 0 && cd[j - s] == hd[n - 1 - s]) s++;
             const unsigned long long k2 = ((unsigned long long)s << 32) | (unsigned)j;
             key = k2 > key ? k2 : key;
         }
@@ -7424,7 +7438,7 @@ __global__ void k_lk_emit(const int* __restrict__ hd, const int* __restrict__ hn
         if (sc > s && sc >= cmin) {  // drafts from the corpus: point hd at it, n - 1 - j = the tokens before the separator
             const int jc = (int)(bc & 0xffffffffu);
             int run = 0;
-            while (run < 32 && cd[jc + 1 + run] >= 0) run++;
+            while (run < 64 && cd[jc + 1 + run] >= 0) run++;
             hd = cd;
             s = sc;
             j = jc;
@@ -7439,7 +7453,10 @@ __global__ void k_lk_emit(const int* __restrict__ hd, const int* __restrict__ hn
     lk[0] = L;
     out[0] = L;
     out[31] = s;  // raw match length (statistics / policy tuning)
-    for (int i = 0; i < L; i++) { lk[1 + i] = hd[j + 1 + i]; out[1 + i] = hd[j + 1 + i]; }
+    for (int i = 0; i < L; i++) {
+        lk[1 + i] = hd[j + 1 + i];
+        if (i < 31) out[1 + i] = hd[j + 1 + i];
+    }
 }
 // guard: count non-finite values of the lm_head input (m rows of h values) into a host-mapped counter (blocks that saw
 // one) and flag the rows (host-mapped, row index clamped to rows - 1): which sequence of a batch to fail
@@ -7460,8 +7477,7 @@ __global__ void k_lk_cond(cudaGraphConditionalHandle h, const int* __restrict__ 
 }
 // next verify rows = [last emitted token, the L lookup drafts]
 __global__ void k_vtok_lk(int* __restrict__ vtok, const int* __restrict__ lk, int L) { QE_IDLE_PROBE_SITE;
-    const int i = threadIdx.x;
-    if (i < L) vtok[1 + i] = lk[1 + i];
+    for (int i = threadIdx.x; i < L; i += blockDim.x) vtok[1 + i] = lk[1 + i];
 }
 // ------------------------------------------------------------------ prefill (C rows per chunk)
 // HC down for C rows: k_hcd with the block's weights held in registers across 32-row token groups
