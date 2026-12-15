@@ -92,6 +92,8 @@ into the model directory, which also works when Docker mounts only that director
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir <model dir>/dflash2
 ```
 
+QEngine 2.3.0 does not download it for you. Without this step Qwen4-35B-A3B decodes with the MTP head only, at about 0.55-0.75x of the single-stream speeds on this page (one RTX 3090, A-KF: math 363-376 instead of 624-710 tok/s, code 349-359 instead of 438-474 tok/s).
+
 - **When it helps:** code, math and text that repeats its context. Each step verifies 0 to 7 drafts, picked from the
   drafter's own confidence and the measured cost of each verify width: long drafts where the drafter is sure (code),
   short ones on prose. Each conversation also measures its speed and moves to the MTP head where that is faster

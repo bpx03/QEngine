@@ -38,6 +38,8 @@ Post yours there too: cards, setup, model, numbers.
 Measured on my machine (3× RTX 3090, 24 GB, PCIe 4.0 x16, GPU P2P on), the QEngine 1.5.0 release-candidate builds
 with their default settings and the club-3090 benchmark tools (November 19, 2026); Qwen4-35B-A3B: A-KF decode with the 2.3.0 release build and its DFlash2 drafter (December 13, 2026), A-INT6 decode with the 1.7.3 build (December 6, 2026), B decode with the 1.7.2 build (December 5, 2026), A prefill with the 1.7.0 pre-release build (December 4, 2026), A-KF prefill with the 1.7.3 candidate build (December 6, 2026); Flash-Next decode with the 1.7.1 code (December 5, 2026); Inkling-2-Mini with the 1.6.0
 release build (November 26, 2026; its KL: a development build, November 25, 2026).
+
+**Qwen4-35B-A3B: get the DFlash2 drafter too.** The Qwen4 speeds above use the DFlash2 drafter, a separate download that QEngine 2.3.0 does not fetch for you: `hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir <model dir>/dflash2`. Without it the engine drafts with the MTP head only and decodes at about 0.55-0.75x of these numbers (the start-up log says which drafter runs). [More](docs/models/qwen4-35b-a3b.md#dflash2-drafter).
 How they were measured: [Benchmarks](docs/benchmarks.md#headline-numbers); task results of every model (8-pack):
 [Quality](docs/benchmarks.md#quality). Each model page has what it needs, its model files, what works, its limits,
 its settings and more numbers.
