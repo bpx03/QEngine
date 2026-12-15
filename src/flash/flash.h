@@ -119,8 +119,7 @@ static_assert(HCD_ROWS == (LOWRANK + HC + 15) / 16 * 16 && HCU_K == (LOWRANK + 1
 constexpr int IDX_NH = 4, IDX_HD = 128, IDX_BUDGET = 2048, IDX_R = 4, IDX_TOPB = IDX_BUDGET / IDX_R;
 // raw indexer keys by position mod IDX_TAIL: a verify forward writes up to MAXP rows past the accepted end, so with a
 // ring of 4 the keys of a rejected row (pos + 4) overwrote the accepted ones (pos) its block still needed (the block's
-// pooled key went wrong for good); 32 >= 4 + MAXP keeps every key a pooling reads
-constexpr int IDX_TAIL = 32;
+constexpr int IDX_TAIL = 128;
 #ifdef QE_Q35
 constexpr int PLE_LAYER = 1, PLE_HEADS = 16, PLE_DIM = 128, PLE_CONV = 4, PLE_DIL = 3, NGRAM_ROWS = 1250028;
 #else
@@ -153,12 +152,15 @@ constexpr int kPfStageMin = 1024, kPfStageMinPart = 2048;
 // its weight-bound parts on the row-generic (prefill-shaped) kernels: HC pf2, row GEMMs, the gathered W4A8 MoE
 constexpr int MAXM = 64;
 constexpr int DECM = 32;
+constexpr int kMaxStepOut = 64;
+static_assert(MAXM <= kMaxStepOut, "the per-slot stride of a batched step must cover the row ceiling");
 // em_ (host-mapped step output): [0] count, [1..] tokens, [MAXM + 1] confidence-chain drafts, [MAXM + 2 ..] lookup;
 // [q4-dfl-adapt] [EM_DFLK] the DFlash2 step length the block picked, then its 7 draft confidences (float bits)
 constexpr int EM_DFLK = MAXM + 2 + 32, EM_WORDS = EM_DFLK + 8;
 // [qfn-ttft-seats32] sequence slots at most (FLASH_MAX_SEQS): a batched step holds <= kMaxSlots segments (one warp lane each in
 // the step kernels); qe_step_batch fits them into brows_max rows ([scale-m64]), as groups when one launch would leave no draft row
 constexpr int kMaxSlots = 32;  // [scale-m64] segments of a batched step: one warp lane per segment in the step kernels
+
 // [dyn-slots-r3] lazy slot memory planned for these cards (the load fit then charges one slot's state block): FLASH_SLOT_LAZY
 // (default 1), the VRAM moves on (FLASH_VRAM_ADAPT, they make room for a block), no pipeline stages, 2..64 slots, VMM with
 // host chunks on every card. Worker::alloc_slots decides the same per card (a failed reserve there: that block is allocated)
@@ -242,7 +244,7 @@ constexpr int kSlotCutMax = 64;
 // lone prompt batches from this many rows take the sequence-parallel trunk with P2P exchanges (FLASH_PF_SP_MIN,
 // Worker::pf_sp_min; [qfn-boot-det]: 3 cards 64 tokens 36.3 vs 34.7 ms plain, 96 39.8 vs 40.9, 200 56.9 vs 64.3)
 constexpr int kPfSpMin = 80;
-constexpr int MAXP = 17;                // rows of a deferred-commit forward (verify: 1 + drafts); prompts use prefill()                // rows per forward (decode / verify / prefill chunks): 8-token mma tiles x 4
+constexpr int MAXP = 64;
 constexpr float EPS = 1e-6f;
 constexpr double THETA = 1e7;
 constexpr int EOS = 248044;
@@ -394,6 +396,7 @@ constexpr int GRP = 128, NGRP = INTER / GRP;
 constexpr int NWE = NE / 32, RL2 = NWE * TOPK / 32;
 static_assert(NE % 32 == 0 && (NWE * TOPK) % 32 == 0, "router: whole warps of experts, whole candidate lanes");
 static_assert(NE >= DECM * TOPK, "k_jobs: thread e < m x TOPK reads one (row, k) selection (m <= DECM: more rows take the gathered MoE)");
+
 constexpr size_t GG_Q = (size_t)2 * GRP * H / 2, GG_S = (size_t)2 * GRP * (H / 128) * 2;
 constexpr size_t GD_Q = (size_t)H * GRP / 2, GD_S = (size_t)H * (GRP / 128) * 2;
 // [q35-int6] INT6 high-bit planes behind the INT4 group bytes (QE_Q35 checkpoints only; the offsets are build-independent
@@ -1629,6 +1632,7 @@ private:
     // guard: rows of the last launch whose lm_head input had non-finite values (bit r = row r), logged; also
     // accumulated for take_nf (FLASH_GUARD: 1 the caller fails those sequences, 2 log only, 3 abort, 0 off)
     unsigned long long nf_check(const char* what, int pos);  // ([scale-m64] one bit per row: up to 64 rows)
+
     // FLASH_NF_LAYERS=1 (debug, testers): per layer, did its residual hold a non-finite value (first one is printed
     // with the GUARD line): [LAYERS + 1] host-mapped flags
     unsigned* nfl_h_ = nullptr;
@@ -1645,6 +1649,7 @@ private:
     void nfs_report(const char* what, int pos);
     unsigned long long take_nf() { const unsigned long long m = nf_pending_; nf_pending_ = 0; return m; }
     void put_nf(unsigned long long m) { nf_pending_ |= m; }  // (flags taken out by take_nf back; pipeline prefill flow)
+
     int batch_rps() const { return brps_; }
     int corpus_head();
     int corpus_scan_ = 1 << 21;
@@ -2492,11 +2497,12 @@ private:
     unsigned *nf_h_ = nullptr, *nf_d_ = nullptr, nf_seen_ = 0;  // non-finite guard counter (host-mapped)
     unsigned *nfr_h_ = nullptr, *nfr_d_ = nullptr;   // per row: non-finite seen (host-mapped, MAXM rows)
     unsigned long long nf_pending_ = 0;              // rows flagged since the last take_nf (bit r: row r)
+
     int nf_calls_ = 0;                               // checks so far (FLASH_GUARD_TEST_AT)
     int brps_ = 1;                                   // rows per segment of the last batched step
     int *hd_ = nullptr, *hn_d_ = nullptr, *lk_ = nullptr;
     // uniform lookup result (decode hang seen in testing): every rank's lk_ gathered, rank 0's installed everywhere
-    static constexpr int kLkWords = 1 + 31;  // count + up to 31 drafts (lk_lmax_ <= MAXP - 1 = 16)
+    static constexpr int kLkWords = 1 + 64;
     float* lkall_ = nullptr;
     unsigned* lkdiff_ = nullptr;  // host-mapped: lookups where a rank's own result differed from rank 0's
 public:

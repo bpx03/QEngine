@@ -371,6 +371,7 @@ __global__ void k_accept_b(const int* __restrict__ vtok, int* __restrict__ otok,
         for (int i = 0; i <= a; i++) otok[r0 + i] = fo[r0 + i];
     } else
     while (a < kl && vtok[r0 + a + 1] == otok[r0 + a] && otok[r0 + a] != EOS && otok[r0 + a] != EOS + 2) a++;
+    if (a > kMaxStepOut - 1) a = kMaxStepOut - 1;
     int* e = em + s * (MAXM + 2);
     e[0] = a + 1;
     for (int i = 0; i <= a; i++) e[1 + i] = otok[r0 + i];
@@ -425,7 +426,7 @@ __global__ void k_lk_scan_b(const int* __restrict__ hdb, const int* __restrict__
     unsigned long long key = 0ull;
     if (j < n - 1 && hd[j] == hd[n - 1]) {
         int s = 1;
-        while (s < 32 && j - s >= 0 && hd[j - s] == hd[n - 1 - s]) s++;
+        while (s < 64 && j - s >= 0 && hd[j - s] == hd[n - 1 - s]) s++;
         key = ((unsigned long long)s << 32) | (unsigned)j;
     }
     for (int o = 16; o > 0; o >>= 1) { const unsigned long long t = __shfl_xor_sync(0xffffffffu, key, o); key = t > key ? t : key; }
@@ -454,7 +455,7 @@ __global__ void k_lk_scan_c_b(const int* __restrict__ cd, const int* __restrict_
     for (int jj = blockIdx.x * blockDim.x + threadIdx.x; jj < nc - 1; jj += gridDim.x * blockDim.x)
         if (const int j = lkb::scan_pos(win, ring, jj); j + 1 < total && cd[j] == last && cd[j + 1] >= 0) {
             int s = 1;
-            while (s < 32 && j - s >= 0 && n - 1 - s >= 0 && cd[j - s] == hd[n - 1 - s]) s++;
+            while (s < 64 && j - s >= 0 && n - 1 - s >= 0 && cd[j - s] == hd[n - 1 - s]) s++;
             const unsigned long long k2 = ((unsigned long long)s << 32) | (unsigned)j;
             key = k2 > key ? k2 : key;
         }
@@ -490,7 +491,7 @@ __global__ void k_lk_pick_b(const int* __restrict__ hdb, const int* __restrict__
         if (lc > len && lc >= cmin) {
             const int jc = (int)(bc & 0xffffffffu);
             int run = 0;
-            while (run < 32 && cd[jc + 1 + run] >= 0) run++;
+            while (run < 64 && cd[jc + 1 + run] >= 0) run++;
             csrc = cd + jc + 1;
             cavail = run;
             len = lc;
@@ -1165,6 +1166,10 @@ void Worker::batch_finish(int* out, int* cnt) {
     if (!p_.last()) return;  // pipeline stage before the last: no tokens here (the state comes from spec_state_set)
     for (int i = 0; i < bnseg_; i++) {
         const int* e = bem_h_ + i * (MAXM + 2);
+        if (has_mtp_ && bnseg_ == 1) {
+            const int rows = bsrow_h_[i + 1] - bsrow_h_[i];
+            FG_WARM_NOTE({this, bslots_[i], 0, p_.rank, p_.ngpu, p_.stage, p_.nstage, bnseg_}, rows - 1, e[0]);
+        }
         blk_got_[i] = blk_ && batch_rps() > 1 ? e[MAXM + 1] : 0;  // [q35-lookup] long lookup drafts found for the segment's next step ([q4int2-review M6]: k = 0 never wrote it)
         cnt[i] = e[0];
         for (int j = 0; j < e[0]; j++) out[i * 64 + j] = e[1 + j];

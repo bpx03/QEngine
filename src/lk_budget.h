@@ -43,6 +43,15 @@ inline int cap(int maxm, int nrun, int kb) {
     return std::max(kb, maxm - (n - 1) * (kb + 1) - 1);
 }
 
+struct SegRows { int rows, lim; };
+
+inline SegRows seg_rows(int want_rows, int rem, int k, int maxp) {
+    const int r0 = want_rows > 0 ? want_rows : k + 1;
+    const int remcap = rem > 0 ? rem - 1 : (1 << 20);
+    const int cr = std::max(std::min(r0, std::min(maxp, remcap + 1)), k + 1);
+    return {cr, std::min(cr - 1, remcap)};
+}
+
 inline void fit(std::vector<int>& rows, std::vector<int>& lims, int kb, int maxm) {
     int m = 0;
     for (int r : rows) m += r;
