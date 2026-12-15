@@ -76,6 +76,7 @@ td.num, th.num { text-align: right; }
 .copybtn { font: inherit; font-size: 12px; font-weight: 600; color: var(--muted); background: var(--panel);
            border: 1px solid var(--line); border-radius: 6px; padding: 3px 9px; cursor: pointer; }
 .copybtn:hover { border-color: var(--muted); color: var(--ink); }
+.copybtn:disabled { opacity: .5; cursor: default; }
 /* a real <table> so selecting text follows rows (left-to-right), not up a column */
 .stat-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 .stat-table th, .stat-table td { padding: 3px 6px; border: none; white-space: nowrap; }
@@ -121,7 +122,7 @@ td.num, th.num { text-align: right; }
   <section class="card stats">
     <div class="card-head">
       <h2 data-i18n="h_stats">Statistics</h2>
-      <button class="copybtn" id="copy-stats" data-i18n="copy" title="Copy the statistics as text">Copy</button>
+      <button class="copybtn" id="copy-stats" data-i18n="copy" title="Copy the statistics as text" disabled>Copy</button>
     </div>
     <div class="wrap"><table class="stat-table">
       <thead><tr><th></th><th data-i18n="since">since start</th><th data-i18n="total">all time</th></tr></thead>
@@ -346,11 +347,15 @@ function statsText(s) {
     + statRows(s).map(r => r.join("\t")).join("\n");
 }
 function fallbackCopy(text, done) {
+  const sel = getSelection();
+  const saved = sel && sel.rangeCount ? sel.getRangeAt(0).cloneRange() : null;
   const ta = document.createElement("textarea");
   ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
   document.body.appendChild(ta); ta.select();
   try { document.execCommand("copy"); } catch (e) { /* nothing else to try */ }
-  ta.remove(); done();
+  ta.remove();
+  if (saved) { sel.removeAllRanges(); sel.addRange(saved); }
+  done();
 }
 function copyStats() {
   if (!last) return;
@@ -365,7 +370,7 @@ $("copy-stats").onclick = copyStats;
 let last = null;
 function connect() {
   const es = new EventSource("api/stream");
-  es.onmessage = ev => { last = JSON.parse(ev.data); online = true; $("status").textContent = t("live"); $("status").className = "on"; render(last); };
+  es.onmessage = ev => { last = JSON.parse(ev.data); online = true; $("status").textContent = t("live"); $("status").className = "on"; $("copy-stats").disabled = false; render(last); };
   es.onerror = () => { online = false; $("status").textContent = t("offline"); $("status").className = "off"; };
 }
 let online = false;
