@@ -1762,6 +1762,7 @@ int main(int argc, char** argv) {
         fclose(f);
     }
     if (env_str("FLASH_RTRACE")) W[0]->rtrace_dump(env_str("FLASH_RTRACE"));  // [disk-tier-r1]
+    for (Worker* w : W) if (w) w->epf_report();  // [qfn2-pf-p1]
     if (env_str("FLASH_STATS")) {  // append routing counts ([49][512] int32) to the file
         std::vector<int> stv;
         W[0]->get_stats(stv);

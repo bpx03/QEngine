@@ -179,7 +179,7 @@ endforeach()
 enable_testing()
 foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_order_unit pool_order_unit slot_policy_unit kv_disk_unit disk_eager_unit qfn_pp_plan_unit load_drop_unit host_pressure_unit w4_layout_unit
           env_unit graph_oom_unit guard_rule_unit host_budget_unit kv_evict_unit q8_layout_unit disk_tier_plan_unit disk_tier_ram_unit
-          ngram_rowcache_unit lk_budget_unit ring_fuzz_unit gemm_tune_key_unit)
+          ngram_rowcache_unit lk_budget_unit ring_fuzz_unit gemm_tune_key_unit ec_seed_unit)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.cpp)  # the Docker build stage has no tests/
     add_executable(${t} tests/${t}.cpp)
     target_include_directories(${t} PRIVATE src)
@@ -205,6 +205,16 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/vmm_range_unit.cpp AND NOT WIN32)
   target_link_libraries(vmm_range_unit PRIVATE CUDA::cudart CUDA::cuda_driver)
   add_test(NAME vmm_range_unit COMMAND vmm_range_unit)
   set_tests_properties(vmm_range_unit PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+# [d8-tests] regression tests of the q27-rows review fixes (H1 stale XH, M1 grid clamp, L3 GLU width) and the gemm_d8
+# basics, on a real card (links the 27B engine: Worker::mm4); exit 77 = skipped without a CUDA card
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/d8_unit.cpp)
+  add_executable(d8_unit tests/d8_unit.cpp)
+  target_include_directories(d8_unit PRIVATE src ${CMAKE_BINARY_DIR}/gen)
+  target_link_libraries(d8_unit PRIVATE qengine CUDA::cudart CUDA::cuda_driver)
+  add_test(NAME d8_unit COMMAND d8_unit)
+  set_tests_properties(d8_unit PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # GLM-5.3-Flash engine; only where src/glm is present

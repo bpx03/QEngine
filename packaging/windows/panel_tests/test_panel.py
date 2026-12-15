@@ -649,6 +649,14 @@ def test_server_chat(py, work, llama_swap):
               cs.get("stub-oom-262k", {}).get("aliases") == {"low": "oom-low", "xhigh": "oom-xhigh", "off": "oom-off"},
               "[#129] config.user.yaml profile: description + thinking levels + aliases (%s, %s)" %
               (oom.get("label"), oom.get("efforts")))
+        # [#134] a built-in profile id redefined in config.user.yaml runs what that file says: labelled from the file,
+        # not from the model picked on the Models page
+        open(ucfg, "w").write("models:\n  stub-262k:\n    # my pinned checkpoint\n    cmd: x\n")
+        _, cm = req(p.port, "/api/chat/models")
+        os.remove(ucfg)
+        st = next((m for m in cm["models"] if m["id"] == "stub-262k"), {})
+        check(st.get("label") == "stub-262k - my pinned checkpoint (config.user.yaml)" and st.get("custom"),
+              "[#134] built-in id in config.user.yaml: labelled from the file (%s)" % st.get("label"))
         _, cm = req(p.port, "/api/chat/models")
         check([m["id"] for m in cm["models"]] == ["stub-262k"], "without config.user.yaml: only the catalog's profiles")
         _, c = req(p.port, "/api/connect")

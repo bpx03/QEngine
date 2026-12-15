@@ -141,7 +141,7 @@ lands at the same token whatever the drafts (before 1.3.6 it could come up to on
 text then depended on the drafter).
 
 `max_tokens` counts thinking and answer together. **Answer tail**: when `max_tokens` would run out inside `<think>`,
-the same close comes early enough to leave the answer the last eighth of `max_tokens` (64 to 2048 tokens;
+the same close comes early enough to leave the answer an eighth of `max_tokens`, at least 512 tokens and at most half of it (64 to 2048 tokens;
 `QE_THINK_TAIL`, a token count, `0` = off), with or without a budget (not with `ignore_eos`). `finish_reason` is `length` only when the answer
 itself is cut off; `usage.completion_tokens_details.reasoning_tokens` reports the thinking tokens.
 `usage.completion_tokens` (Anthropic `output_tokens`) counts the end-of-turn token the model generated, as vLLM

@@ -5,6 +5,7 @@
 #include <random>
 // C API used by the Python tests (ctypes) and the server.
 #include "kernels/gemv.cuh"
+#include "kernels/gemm_d8.cuh"
 #include "kernels/ops.cuh"
 
 extern "C" {
@@ -110,6 +111,15 @@ void qe_gemm_w4_i8_glu(const void* q, const void* s, int n, int k, const bf16* x
                        int G, int ci, int ks) {
     W4 w{(const uint4*)q, (const bf16*)s, n, k, true};
     gemm_w4_i8(w, x, k, (float*)act, n / 2, t, 0, G, ci, ks);
+}
+// [q27-rows] W4A8 decode GEMM (gemm_d8.cu), glu: y is the bf16 act buffer [t][n / 2]
+void qe_gemm_d8(const void* q, const void* s, int n, int k, const bf16* x, float* y, int t) {
+    W4 w{(const uint4*)q, (const bf16*)s, n, k};
+    gemm_d8(w, x, k, y, n, t, 0);
+}
+void qe_gemm_d8_glu(const void* q, const void* s, int n, int k, const bf16* x, void* act, int t) {
+    W4 w{(const uint4*)q, (const bf16*)s, n, k, true};
+    gemm_d8(w, x, k, (float*)act, n / 2, t, 0);
 }
 void qe_gemm_set_out_bf16(int on) { gemm_set_out_bf16(on != 0); }
 void qe_gemm_set_sk_maxparts(int n) { gemm_set_sk_maxparts(n); }

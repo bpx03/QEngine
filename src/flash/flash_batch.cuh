@@ -117,7 +117,56 @@ __global__ void k_dn_conv_b(const float* __restrict__ proj, int ld, int ch, cons
         h0 = h1; h1 = h2; h2 = x;
     }
 }
+// [scale-s16] a thread's 8 state values of a slot: fp32 storage, or fp16 storage (FLASH_STATE16) widened to fp32 here
+template <int S16>
+__device__ __forceinline__ void s_load8(const float* base, size_t off, float s[8]) {
+    if constexpr (S16) {
+        const uint4 u = *reinterpret_cast<const uint4*>(reinterpret_cast<const __half*>(base) + off);
+        const __half2* h = reinterpret_cast<const __half2*>(&u);
+#pragma unroll
+        for (int i = 0; i < 4; i++) { const float2 f = __half22float2(h[i]); s[2 * i] = f.x; s[2 * i + 1] = f.y; }
+    } else {
+        const float4 a = *reinterpret_cast<const float4*>(base + off), b = *reinterpret_cast<const float4*>(base + off + 4);
+        s[0] = a.x; s[1] = a.y; s[2] = a.z; s[3] = a.w; s[4] = b.x; s[5] = b.y; s[6] = b.z; s[7] = b.w;
+    }
+}
+// [scale-s16] stochastic rounding to fp16 (FLASH_STATE16=2): round up with probability (x - down) / (up - down), the
+// uniform from a counter hash (bit-exact run to run); slow-decay heads then keep their expected decay instead of
+// freezing below half an ulp (review M2)
+__device__ __forceinline__ unsigned sr_hash(unsigned x) {
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+    return x;
+}
+__device__ __forceinline__ __half sr_half(float x, unsigned h) {
+    x = s16_sat(x);
+    const __half lo = __float2half_rd(x), hi = __float2half_ru(x);
+    const float l = __half2float(lo), u = __half2float(hi);
+    if (u == l) return lo;
+    const float pr = (x - l) / (u - l);
+    return (float)(h >> 8) * (1.f / 16777216.f) < pr ? hi : lo;
+}
+template <int S16>
+__device__ __forceinline__ void s_store8(float* base, size_t off, const float s[8], unsigned seed = 0) {
+    if constexpr (S16 == 2) {
+        uint4 u;
+        __half* h = reinterpret_cast<__half*>(&u);
+#pragma unroll
+        for (int i = 0; i < 8; i++) h[i] = sr_half(s[i], sr_hash(seed ^ (unsigned)(off + i) * 0x9E3779B9u));
+        *reinterpret_cast<uint4*>(reinterpret_cast<__half*>(base) + off) = u;
+    } else if constexpr (S16) {
+        uint4 u;
+        __half2* h = reinterpret_cast<__half2*>(&u);
+#pragma unroll
+        for (int i = 0; i < 4; i++)  // (review L1: saturate at the fp16 range, never inf)
+            h[i] = __floats2half2_rn(s16_sat(s[2 * i]), s16_sat(s[2 * i + 1]));
+        *reinterpret_cast<uint4*>(reinterpret_cast<__half*>(base) + off) = u;
+    } else {
+        *reinterpret_cast<float4*>(base + off) = make_float4(s[0], s[1], s[2], s[3]);
+        *reinterpret_cast<float4*>(base + off + 4) = make_float4(s[4], s[5], s[6], s[7]);
+    }
+}
 // k_dn_rec_d per segment (grid (vl, 16, nseg)): the slot's state, deferred-commit buffers and step counter
+template <int S16 = 0>
 __global__ void __launch_bounds__(128) k_dn_rec_b(const float* __restrict__ cv, int ch, int kl, int vl, int k_first,
                                                   int v_first, const float* __restrict__ ab, const float* __restrict__ A,
                                                   const float* __restrict__ dtb, float* const* __restrict__ tS,
@@ -136,12 +185,9 @@ __global__ void __launch_bounds__(128) k_dn_rec_b(const float* __restrict__ cv, 
     float* pend = tp[slot];
     const float* pold = pend + (size_t)(1u - par) * MAXP * vl * DREC;
     float* pnew = pend + (size_t)par * MAXP * vl * DREC;
-    float* sp = tS[slot] + ((size_t)hv * 128 + col) * 128 + kb;
+    const size_t soff = ((size_t)hv * 128 + col) * 128 + kb;
     float s[8];
-    {
-        const float4 a = *reinterpret_cast<const float4*>(sp), b = *reinterpret_cast<const float4*>(sp + 4);
-        s[0] = a.x; s[1] = a.y; s[2] = a.z; s[3] = a.w; s[4] = b.x; s[5] = b.y; s[6] = b.z; s[7] = b.w;
-    }
+    s_load8<S16>(tS[slot], soff, s);  // [scale-s16]
     const int n = bpn[sg];
     for (int r = 0; r < n; r++) {
         const float* pr = pold + ((size_t)r * vl + hv) * DREC;
@@ -155,8 +201,7 @@ __global__ void __launch_bounds__(128) k_dn_rec_b(const float* __restrict__ cv, 
 #pragma unroll
         for (int i = 0; i < 8; i++) s[i] += pr[kb + i] * delta;
     }
-    *reinterpret_cast<float4*>(sp) = make_float4(s[0], s[1], s[2], s[3]);
-    *reinterpret_cast<float4*>(sp + 4) = make_float4(s[4], s[5], s[6], s[7]);
+    s_store8<S16>(tS[slot], soff, s, stepcs[slot] * 0x632BE5ABu ^ (unsigned)((size_t)tS >> 3) * 0x85EBCA77u);  // (review r2 L1: no slot in the seed)
     const float Ah = A[hv], dt = dtb[hv];
     for (int rr = 0; rr < rps; rr++) {
         const int r = r0 + rr;
@@ -197,6 +242,7 @@ __global__ void __launch_bounds__(128) k_dn_rec_b(const float* __restrict__ cv, 
 }
 // k_dn_rec_b with the per-row q / k normalization, beta and decay precomputed by k_dn_qk (qk [m][2][kl][128], gb [m][2][vl]):
 // the row loop needs no block reductions or barriers (same formulas: bit-identical)
+template <int S16 = 0>
 __global__ void __launch_bounds__(128) k_dn_rec_bq(const float* __restrict__ cv, int ch, int kl, int vl, int k_first,
                                                    int v_first, const float* __restrict__ qk, const float* __restrict__ gb,
                                                    float* const* __restrict__ tS, float* const* __restrict__ tp,
@@ -210,12 +256,9 @@ __global__ void __launch_bounds__(128) k_dn_rec_bq(const float* __restrict__ cv,
     float* pend = tp[slot];
     const float* pold = pend + (size_t)(1u - par) * MAXP * vl * DREC;
     float* pnew = pend + (size_t)par * MAXP * vl * DREC;
-    float* sp = tS[slot] + ((size_t)hv * 128 + col) * 128 + kb;
+    const size_t soff = ((size_t)hv * 128 + col) * 128 + kb;
     float s[8];
-    {
-        const float4 a = *reinterpret_cast<const float4*>(sp), b = *reinterpret_cast<const float4*>(sp + 4);
-        s[0] = a.x; s[1] = a.y; s[2] = a.z; s[3] = a.w; s[4] = b.x; s[5] = b.y; s[6] = b.z; s[7] = b.w;
-    }
+    s_load8<S16>(tS[slot], soff, s);  // [scale-s16]
     const int n = bpn[sg];
     for (int r = 0; r < n; r++) {
         const float* pr = pold + ((size_t)r * vl + hv) * DREC;
@@ -232,8 +275,7 @@ __global__ void __launch_bounds__(128) k_dn_rec_bq(const float* __restrict__ cv,
 #pragma unroll
         for (int i = 0; i < 8; i++) s[i] += kv[i] * delta;
     }
-    *reinterpret_cast<float4*>(sp) = make_float4(s[0], s[1], s[2], s[3]);
-    *reinterpret_cast<float4*>(sp + 4) = make_float4(s[4], s[5], s[6], s[7]);
+    s_store8<S16>(tS[slot], soff, s, stepcs[slot] * 0x632BE5ABu ^ (unsigned)((size_t)tS >> 3) * 0x85EBCA77u);  // (review r2 L1: no slot in the seed)
     for (int rr = 0; rr < rps; rr++) {
         const int r = r0 + rr;
         const float* qr = qk + (size_t)r * 2 * kl * 128 + kh * 128;
@@ -548,10 +590,10 @@ void Worker::gdn_b(Layer& L, int li, int m, const int* srow, int nsg) {
     if (qkp > 0 && m >= qkp) {
         k_dn_qk<<<dim3(m, kl + 1), 128, 0, st_>>>(cv, ch, kl, vl, p_.k0, p_.v0, proj2_, L.A, L.dtb, dnqk_, dngb_, abn,
                                                  (size_t)MAXM * dn_ab_ld(vl));
-        k_dn_rec_bq<<<dim3(vl, 16, nsg), 128, 0, st_>>>(cv, ch, kl, vl, p_.k0, p_.v0, dnqk_, dngb_, tab(TB_S, li), tab(TB_RP, li),
+        (state16_mode() == 2 ? k_dn_rec_bq<2> : state16_mode() == 1 ? k_dn_rec_bq<1> : k_dn_rec_bq<0>)<<<dim3(vl, 16, nsg), 128, 0, st_>>>(cv, ch, kl, vl, p_.k0, p_.v0, dnqk_, dngb_, tab(TB_S, li), tab(TB_RP, li),
                                                         rslot_, bpn_, stepcs_, o, srow);
     } else
-    k_dn_rec_b<<<dim3(vl, 16, nsg), 128, 0, st_>>>(cv, ch, kl, vl, p_.k0, p_.v0, proj2_, L.A, L.dtb, tab(TB_S, li), tab(TB_RP, li),
+    (state16_mode() == 2 ? k_dn_rec_b<2> : state16_mode() == 1 ? k_dn_rec_b<1> : k_dn_rec_b<0>)<<<dim3(vl, 16, nsg), 128, 0, st_>>>(cv, ch, kl, vl, p_.k0, p_.v0, proj2_, L.A, L.dtb, tab(TB_S, li), tab(TB_RP, li),
                                                    rslot_, bpn_, stepcs_, o, srow);
     if (L.dn_out8.q) {
         k_dn_out<<<dim3(vl, m), 128, 0, st_>>>(o, proj_ + ch, ld, L.dn_norm, vl, nullptr, vl * DV, ab_);
@@ -759,7 +801,7 @@ void Worker::batch_body(int nseg, int k, int m) {
     const int* srow = bseg_d_ + 2 * MAXM;
     CUDA_CHECK(cudaMemcpyAsync(kvrb_d_, kvrb_h_, slots_.size() * 4, cudaMemcpyHostToDevice, st_));
     comm_begin_unit(ctr_, st_);
-    k_bmeta<<<1, 32, 0, st_>>>(bseg_d_, nseg, srow, svp_, svt_, kvrb_d_, rpos_, rbase_, rslot_, bvt_, bpn_, rjb_, bseg_d_ + kBsegFo);
+    k_bmeta<<<1, MAXM, 0, st_>>>(bseg_d_, nseg, srow, svp_, svt_, kvrb_d_, rpos_, rbase_, rslot_, bvt_, bpn_, rjb_, bseg_d_ + kBsegFo);
     if (!layer_here(PLE_LAYER)) {
         // pipeline stage without the n-gram embedding layer: no rows needed
     } else if (ngp_.flags) {  // staged rows (table not pinned): ids -> host -> rows
@@ -842,7 +884,7 @@ void Worker::batch_launch(const int* slots, const int* bases, const int* lims, i
     }
     bsrow_h_[nseg] = m;
     for (int t = 0; t < m; t++) bseg_h_[kBsegFo + t] = fo ? fo[t] : -1;  // [forced-batch]
-    CHECK(nseg >= 1 && m <= MAXM && !qsa_a_ && dec_k_ && dec_split_ <= 8, "flash batch: %d segments, %d rows", nseg, m);
+    CHECK(nseg >= 1 && nseg <= kMaxSlots && m <= MAXM && !qsa_a_ && dec_k_ && dec_split_ <= 8, "flash batch: %d segments, %d rows", nseg, m);
     // one segment per slot (k_bmeta / k_accept_b / the stash rows and the parallel sampler's counters assume it: pen_par
     // review L3)
     for (int i = 0; i < nseg; i++)

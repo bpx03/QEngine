@@ -62,6 +62,20 @@ int main() {
         std::vector<GuardEvent> ev;
         EXPECT(guard_note(ev, 0.0, ka, 0).abort);
     }
+    {  // [scale-m64] 64-row batched steps: a non-finite row 40 flags the segment holding row 40 (rows 40-41), not row 8's
+        // (the 32-bit masks wrapped 1u << 40 onto bit 8 and skipped segments starting at row 32+)
+        const uint64_t bad = guard_row_bit(40);
+        EXPECT(bad == (1ull << 40));
+        EXPECT((bad & guard_rows(40, 1)) != 0);  // segment rows 40, 41 (k = 1)
+        EXPECT((bad & guard_rows(8, 1)) == 0);   // segment rows 8, 9
+        EXPECT((bad & guard_rows(38, 1)) == 0);  // segment rows 38, 39
+        EXPECT(guard_rows(62, 1) == (3ull << 62) && guard_rows(0, 63) == ~0ull && guard_rows(64, 0) == 0);
+        EXPECT(guard_row_bit(63) == (1ull << 63) && guard_row_bit(64) == 0);
+        // the old rule (32-bit, r0 < 32): row 40's flag landed on bit 8 and the segment at row 40 was not checked
+        const unsigned old_bad = 1u << (40 & 31);
+        const unsigned old_rows8 = ((1u << 2) - 1) << 8;
+        EXPECT((old_bad & old_rows8) != 0);  // documents the old wrong attribution
+    }
     if (fails) return 1;
     printf("guard_rule_unit: ok\n");
     return 0;

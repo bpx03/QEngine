@@ -162,11 +162,13 @@ TAIL = _tail_cfg()
 
 
 def answer_tail(max_new):
-    """Reply tokens kept for the answer when max_tokens would end inside <think> (0: off). auto: 1/8 of the
-    reply's max_tokens, at least 64 and at most 2048 tokens."""
+    """Reply tokens kept for the answer when max_tokens would end inside <think> (0: off). auto (q4-think-tail):
+    max(512, 1/8 of the reply's max_tokens), at most half of max_tokens (small caps keep room to think) and at most
+    2048, at least 64. 512 replaced 1/8 below 4096: at 1536 / 2048 the 192 / 256-token tail cut the answer before
+    its final line (truetok MATH / GPQA / MMLU-Pro)."""
     if TAIL >= 0:
         return TAIL
-    return max(64, min(2048, max_new // 8))
+    return max(64, min(2048, max(512, max_new // 8), max_new // 2))
 
 
 class BudgetError(ValueError):

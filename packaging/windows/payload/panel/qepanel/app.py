@@ -152,6 +152,9 @@ def chat_models():
     facts = hw.probe()
     models, _ = cat.evaluate(facts, s, get_catalog(), states)
     listed = control.status(s)["models"]
+    # [#134] the launcher serves config.user.yaml as it is when it exists, so a profile it defines (even under a
+    # built-in id) runs what that file says, not the model picked on the Models page: label those from the file below
+    prof = user_profiles(user_config()) if listed and os.path.isfile(user_config()) else {}
     out = []
     for e in models:
         if not (e["runnable"] and e["active"] and _ready(e["download"])):
@@ -161,6 +164,8 @@ def chat_models():
                 continue
             if listed and su["profile"] not in listed:
                 continue          # the generated config has no such profile on this machine
+            if su["profile"] in prof:
+                continue          # defined in config.user.yaml: described from that file
             short = "%s (%s)" % (e["name"], e["variant"].split(" (")[0])
             out.append({"id": su["profile"], "label": "%s - %s" % (short, su["label"]), "name": short,
                         "speed": su.get("speedText"), "efforts": EFFORTS.get(e.get("launcherKey") or "")})
@@ -169,7 +174,6 @@ def chat_models():
         # llama-swap lists them, by their ids, described from the config itself ([#129]: llama-swap's name /
         # description, else the comment line under the profile's key, else the model the profile serves) and with the
         # thinking control when the profile runs a QEngine model whose levels the panel knows
-        prof = user_profiles(user_config())
         for mid in listed:
             if any(o["id"] == mid for o in out):
                 continue

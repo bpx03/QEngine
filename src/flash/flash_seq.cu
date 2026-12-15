@@ -94,16 +94,27 @@ Worker::SlotState Worker::ws_state() const {
     return q;
 }
 
-void Worker::state_pieces_of(int s, bool pend, std::vector<Piece>& out) {
+void Worker::state_pieces_of(int s, bool pend, std::vector<Piece>& out, bool write) {
     ss_claim(s);  // [qfn-bdec-lend] (a lent block back first)
-    // the bound slot's live state is in the workspace, the others' in their storage
+    // the bound slot's live state is in the workspace, the others' in their storage. [scale-s16] fp16 slot storage: the
+    // pieces always come from the slot's storage (one byte layout for archives / copies; ws_ensure loads it back)
+    // (review H1: a read keeps the workspace live: the storage is only synced)
+    if (s == cur_slot_ && ws_live_ && slots_.at(s).s16) {
+        if (write) ws_save();
+        else {
+            CUDA_CHECK(cudaSetDevice(dev_));
+            ws_copy(s, true);
+            pieces_of(slots_.at(s), pend, out);
+            return;
+        }
+    }
     if (s == cur_slot_ && ws_live_) { pieces_of(ws_state(), pend, out); return; }
     pieces_of(slots_.at(s), pend, out);
 }
 
 void Worker::state_sizes_of(int s, bool pend, std::vector<Piece>& out) const {
     // (the same layout as state_pieces_of; the addresses are not to be used)
-    if (s == cur_slot_ && ws_live_) { pieces_of(ws_state(), pend, out); return; }
+    if (s == cur_slot_ && ws_live_ && !slots_.at(s).s16) { pieces_of(ws_state(), pend, out); return; }
     pieces_of(slots_.at(s), pend, out);
 }
 
@@ -112,7 +123,7 @@ void Worker::pieces_of(const SlotState& q, bool pend, std::vector<Piece>& out) c
     const int ch = 2 * kl * DK + vl * DV;
     for (int li = 0; li <= LAYERS; li++) {
         if (q.S[li]) {
-            out.push_back({(char*)q.S[li], (size_t)vl * DK * DV * 4});
+            out.push_back({(char*)q.S[li], (size_t)vl * DK * DV * (q.s16 ? 2 : 4)});  // ([scale-s16] fp16 slot storage)
             out.push_back({(char*)q.conv_hist[li], (size_t)3 * ch * 4});
             if (pend) {
                 out.push_back({(char*)q.conv_pend[li], (size_t)MAXP * ch * 4});
@@ -165,7 +176,7 @@ void Worker::park_restore(int s, bool pen, const std::vector<char>& in) {
 // workspace (alloc_state) holds the bound one
 void Worker::alloc_slots() {
     int ns = p_.max_seqs > 0 ? p_.max_seqs : max_seqs_env();
-    if (ns > kMaxSlots || ns < 1) {  // (a batched step holds at most MAXM segments: a larger value used to be cut silently)
+    if (ns > kMaxSlots || ns < 1) {  // (a batched step holds at most kMaxSlots segments: a larger value used to be cut silently)
         static std::atomic<bool> said{false};
         if (!said.exchange(true))
             fprintf(stderr, "[flash] %s=%d: sequence slots are 1 to %d, using %d (conversations past the slots stay in the host "
@@ -174,9 +185,9 @@ void Worker::alloc_slots() {
     }
     ns = std::max(1, std::min(kMaxSlots, ns));
     // mode B stages step more than 16 sequences one token at a time (no grouped batched steps there: qfn_park_review L6)
-    if (p_.pp() && ns > MAXM / 2) {
-        fprintf(stderr, "[flash] pipeline stage slots: %d, using %d (batched steps hold %d sequences with drafts)\n", ns, MAXM / 2, MAXM / 2);
-        ns = MAXM / 2;
+    if (p_.pp() && ns > DECM / 2) {
+        fprintf(stderr, "[flash] pipeline stage slots: %d, using %d (batched steps hold %d sequences with drafts)\n", ns, DECM / 2, DECM / 2);
+        ns = DECM / 2;
     }
     const int vl = p_.v1 - p_.v0, kl = p_.k1 - p_.k0;
     const int ch = 2 * kl * DK + vl * DV;
@@ -235,6 +246,7 @@ void Worker::alloc_slots() {
     ss_mapped_ = ~0ull;
     for (int s = 0; s < ns; s++) {
         SlotState& q = slots_[s];
+        q.s16 = state16_env();  // [scale-s16]
         for (int pass = 0; pass < 2; pass++) {
             size_t off = 0;
             char* const blk = ss_regs_[s].first;
@@ -247,7 +259,7 @@ void Worker::alloc_slots() {
                     off += (bytes + 255) & ~(size_t)255;
                     return p;
                 };
-                q.S[li] = get(L.S, (size_t)vl * DK * DV * 4);
+                q.S[li] = get(L.S, (size_t)vl * DK * DV * (q.s16 ? 2 : 4));
                 q.conv_hist[li] = get(L.conv_hist, (size_t)3 * ch * 4);
                 q.conv_pend[li] = get(L.conv_pend, (size_t)MAXP * ch * 4);
                 q.rec_pend[li] = get(L.rec_pend, (size_t)2 * MAXP * vl * DREC_BYTES);
@@ -376,6 +388,22 @@ void Worker::bind_slot(int s, int base) {
     ctx_off_ = (long long)base * p_.period;
 }
 
+// [scale-s16] fp32 <-> fp16 state copies (round to nearest), n floats (a multiple of 4)
+__global__ void k_s16_put(const float* __restrict__ src, __half* __restrict__ dst, size_t n) {
+    for (size_t i = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4; i < n; i += (size_t)gridDim.x * blockDim.x * 4) {
+        const float4 v = *reinterpret_cast<const float4*>(src + i);
+        *reinterpret_cast<__half2*>(dst + i) = __floats2half2_rn(s16_sat(v.x), s16_sat(v.y));
+        *reinterpret_cast<__half2*>(dst + i + 2) = __floats2half2_rn(s16_sat(v.z), s16_sat(v.w));
+    }
+}
+__global__ void k_s16_get(const __half* __restrict__ src, float* __restrict__ dst, size_t n) {
+    for (size_t i = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4; i < n; i += (size_t)gridDim.x * blockDim.x * 4) {
+        const float2 a = __half22float2(*reinterpret_cast<const __half2*>(src + i));
+        const float2 b = __half22float2(*reinterpret_cast<const __half2*>(src + i + 2));
+        *reinterpret_cast<float4*>(dst + i) = make_float4(a.x, a.y, b.x, b.y);
+    }
+}
+
 // workspace <-> slot storage (D2D, ~70 MB per card)
 void Worker::ws_copy(int s, bool to_storage) {
     // (loading claims the block; a write-back goes to the bound slot, which is never lent: no claim, so a slot released
@@ -385,8 +413,17 @@ void Worker::ws_copy(int s, bool to_storage) {
     pieces_of(ws_state(), true, w);
     pieces_of(slots_.at(s), true, q);
     CHECK(w.size() == q.size(), "flash: workspace / slot layout");
-    for (size_t i = 0; i < w.size(); i++)
+    for (size_t i = 0; i < w.size(); i++) {
+        if (w[i].n != q[i].n) {  // [scale-s16] the S piece: fp32 workspace <-> fp16 slot storage
+            CHECK(w[i].n == 2 * q[i].n && w[i].n % 16 == 0, "flash: workspace / slot S piece (%zu / %zu bytes)", w[i].n, q[i].n);
+            const size_t n = w[i].n / 4;
+            const unsigned g = (unsigned)std::min<size_t>(1024, (n / 4 + 255) / 256);
+            if (to_storage) k_s16_put<<<g, 256, 0, st_>>>(reinterpret_cast<const float*>(w[i].p), reinterpret_cast<__half*>(q[i].p), n);
+            else k_s16_get<<<g, 256, 0, st_>>>(reinterpret_cast<const __half*>(q[i].p), reinterpret_cast<float*>(w[i].p), n);
+            continue;
+        }
         CUDA_CHECK(cudaMemcpyAsync(to_storage ? q[i].p : w[i].p, to_storage ? w[i].p : q[i].p, w[i].n, cudaMemcpyDeviceToDevice, st_));
+    }
 }
 void Worker::ws_save() {
     if (!ws_live_) return;

@@ -2,7 +2,8 @@
 
 Qwen4-35B-A3B is a mixture-of-experts model: 35B parameters, about 3B active per token (256 experts, 8 per token),
 40 layers, hidden size 2048, Gated DeltaNet layers plus sparse-attention (QSA) layers, one MTP head and a vision tower.
-QEngine runs it on one 24 GB card, or on two cards with or without GPU P2P.
+QEngine runs it on one 24 GB card, on two cards with or without GPU P2P, or on three cards (a two-card engine plus a
+one-card engine behind one port).
 
 ## How it runs
 
@@ -10,6 +11,11 @@ QEngine runs it on one 24 GB card, or on two cards with or without GPU P2P.
   plus prompt lookup.
 - **Two cards (default when two are visible):** tensor parallel decode (TP2). Long prompts are prefilled with
   **D3** (below) and then handed over to TP2 decode.
+- **Three cards (default when three cards of 22 GB or more are visible): mixed replicas** (below). A TP2 engine
+  on two cards plus a one-card engine on the third, behind one port. Built for several conversations and agents at
+  once (+8.5 % at 4 streams, +16.7 % at 16, +70-90 % on an agent workload); one conversation alone runs on the TP2
+  engine, about 18 % slower than tensor parallel over three cards. `--replicas 0` (or `QE_REPLICAS=0`) runs tensor
+  parallel over all three instead: the better choice for a single user with one conversation at a time.
 - **Replicas (`--replicas 2`, opt-in):** one full copy per card, conversations spread across them. Better for many
   parallel conversations (agent swarms); TP2 is faster for one main conversation.
 - **Max context:** 262,144 tokens by default; up to 1M with `--max-ctx 1M` (see below).
@@ -45,6 +51,54 @@ quality or speed:
 - The KV cache is FP8 for all of them by default (`FLASH_KV_BITS=4`: a 4-bit cache, [below](#smaller-kv-cache-4-bit-opt-in));
   this model is sensitive to small changes (they flip which experts run), so even with BF16 experts and the rest in
   INT8 / FP8 the top-1 agreement with BF16 stays about 92 %.
+
+## Three cards: mixed replicas
+
+With three cards, QEngine starts two engines behind one port:
+- **The TP2 engine** (with D3) runs on the two cards that have the least memory in use and peer access between them. A card that drives a desktop gets the one-card engine.
+- **The one-card engine** runs on the third card.
+
+The start-up line names the cards and says why they were picked.
+
+Each request goes to the engine that should give it its first token soonest. The estimate counts the prompt tokens that engine has not cached yet, its prefill speed, and how busy it is. In practice:
+- the first streams run on TP2;
+- with many conversations, about a quarter go to the one-card engine;
+- a conversation stays on the engine that holds its prompt cache;
+- a prompt longer than an engine's context goes to the other one.
+
+A tools + system prompt shared by many conversations (one agent harness) counts as cached on both engines, so agent conversations spread over the two.
+
+`/v1/models` and `/props` report the larger context and the seats of both engines, and `/props` lists each engine. The monitor on `--metrics-port` covers both, and each engine's own monitor is on the next ports.
+
+| measured on 3× RTX 3090, A-KF, aggregate tok/s | mixed (default) | TP3 (`--replicas 0`) | TP2 alone (2 cards) |
+|---|---:|---:|---:|
+| 1 stream (256-token prompt, 256-token reply) | 438 | 455 | 441 |
+| 4 streams | 1,054 | 894 | 847 |
+| 8 streams | 1,486 | - | 1,200 |
+| 16 streams | 2,069 | - | 1,580 |
+| 4 agent sessions (15K-token shared prompt, +1-8K tokens per turn) | 247 | 146 | 133 |
+| 8 agent sessions | 233 | 122 | 140 |
+
+Time to the first token in the agent runs, mean over all turns:
+- 4 sessions: 0.79 s mixed, 1.21 s TP3.
+- 8 sessions: 1.81 s mixed, 2.40 s TP3.
+
+The table above is from December 14, 2026 (the build that added mixed replicas). The 2.4.0 release suite, same session, A-KF, 256-token prompts and replies, greedy (December 15, 2026):
+
+| 3× RTX 3090, A-KF | mixed (2.4.0 default) | TP3 (`QE_REPLICAS=0`) | change |
+|---|---:|---:|---:|
+| 1 stream, tok/s per stream | 459 | 551 (2.4.0 build), 560 (2.3.0 build) | about -18 % |
+| 4 streams, aggregate tok/s | 956 | 881 (2.3.0 build) | +8.5 % |
+| 16 streams, aggregate tok/s | 2,123 | 1,820 (2.3.0 build) | +16.7 % |
+
+Who it is for: several conversations or agents at once (an agent harness, a team on one server) gain the most. A single conversation runs on the TP2 engine alone and is about 18 % slower than TP3 (459 vs 551-560 tok/s; the December 14 run above had measured a 4 % gap). If one user with one conversation at a time is your case, start with `QE_REPLICAS=0` (or `--replicas 0`).
+
+The default is used only when the three cards each have 22 GB or more. Other card counts, smaller cards and `FLASH_PAR` keep tensor parallel.
+
+The two engines are separate processes:
+- each keeps its own prompt cache;
+- an out-of-memory degrade or a crash in one leaves the other serving, and the crashed one restarts on its own;
+- if one engine fails its first start, the other serves and the failed one gets two more tries.
 
 ## D3: two-card prefill for long prompts
 
@@ -84,15 +138,20 @@ Turn it off: `FLASH_PP_CP=0` (TP2 prefill for every prompt) or `FLASH_PAR=tp`. T
 ## DFlash2 drafter
 
 With the DFlash2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
-0.23 GB per card in VRAM) a decode step can draft up to 7 tokens instead of the MTP head's 2. It is used by default when
-its file is found; without it the engine uses the MTP head as before (one log line at start says which). Download it
-into the model directory, which also works when Docker mounts only that directory:
+0.23 GB per card in VRAM) a decode step can draft up to 7 tokens instead of the MTP head's 2. It is on by default.
+The server looks for it in `FLASH_DFLASH_MODEL` (the file or its directory; when set, only there), else
+`<model dir>/dflash2/model.safetensors` and `Qwen4-35B-A3B-DFlash2/model.safetensors` next to the model directory.
+When none has it, the first start downloads it once (0.79 GB, pinned revision, checked against its sha256) into
+`~/.cache/qengine/dflash2-q35` (`QE_DFLASH_DIR` / `QE_DISK_CACHE` move it; Docker: the `qengine-cache` volume;
+`FLASH_DFLASH_URL` sets a mirror), and later starts use the cached file. The start waits for the download (at most
+`QE_FETCH_WAIT_S`, 120 s) on cards where the drafter loads by default (16 GB free on one card, 9.4 GB each on more);
+on smaller cards it downloads in the background. Without the drafter (no network, a download not finished in time,
+or `QE_FETCH_ASSETS=0`) the engine uses the MTP head, which decodes a single conversation at about 0.55-0.75x of the
+drafter's speed; one log line at start says which. To place it by hand:
 
 ```bash
 hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir <model dir>/dflash2
 ```
-
-QEngine 2.3.0 does not download it for you. Without this step Qwen4-35B-A3B decodes with the MTP head only, at about 0.55-0.75x of the single-stream speeds on this page (one RTX 3090, A-KF: math 363-376 instead of 624-710 tok/s, code 349-359 instead of 438-474 tok/s).
 
 - **When it helps:** code, math and text that repeats its context. Each step verifies 0 to 7 drafts, picked from the
   drafter's own confidence and the measured cost of each verify width: long drafts where the drafter is sure (code),
@@ -101,7 +160,7 @@ QEngine 2.3.0 does not download it for you. Without this step Qwen4-35B-A3B deco
   `FLASH_DFLASH_ADAPT=0` restores the fixed 5-draft steps of 2.2.0.
 - **Output:** verification is unchanged (greedy and sampled), so the drafter changes speed, not the output
   distribution.
-- **Settings:** `FLASH_DFLASH=0` turns it off; `FLASH_DFLASH_MODEL=<file>` points to the drafter file.
+- **Settings:** `FLASH_DFLASH=0` turns it off (nothing is downloaded); `FLASH_DFLASH_MODEL=<file>` points to the drafter file.
 
 Same server session, 2 × RTX 3090, checkpoint A, club-3090 benchmark tools (sampled), December 5, 2026:
 
@@ -298,7 +357,7 @@ host RAM and are moved to the card only while an image is encoded, so text-only 
 | setting | default | meaning |
 |---|---|---|
 | `--vision 1` | 0 | image input |
-| `--replicas N\|auto` | 0 (TP2) | one model copy per card |
+| `--replicas N\|auto\|mixed\|2+1` | mixed on 3 cards of 22+ GB, else 0 (TP2) | N / auto: one model copy per card; mixed / 2+1: a TP2 engine + one-card engines behind one port; 0: tensor parallel over all cards |
 | `FLASH_PP_CP` | 1 on 2 cards | D3 prefill for long prompts; 0 = off |
 | `FLASH_CP_MIN_TOKENS` | 6144 | uncached tokens from which D3 is used |
 | `FLASH_CP_MIN_TOKENS_BUSY` | 4097 | the same while another conversation decodes; 0 = off |
@@ -308,7 +367,9 @@ host RAM and are moved to the card only while an image is encoded, so text-only 
 | `FLASH_DFLASH_ADAPT` | 1 | 0-7 drafts per DFlash2 step from the drafter's confidence; 0 = fixed 5 drafts (2.2.0) |
 | `FLASH_SMALL_VRAM` | 1 | small-VRAM mode on one card below 18 GiB; 0 = off (the 24 GB rules) |
 | `FLASH_SLOT_LAZY` | 1 | Linux, small-VRAM mode where it buys context (8 GB): slots beyond the first get their memory on first use, the fit counts one; 0 = every slot at start (the 2.0 fit); off on Windows |
-| `FLASH_MAX_SEQS` | 16; small-VRAM mode 4 (2 or 1 when 4 do not fit) | the most conversations at once (1 to 32); slots are dynamic since 2.1 (`FLASH_DYN_SLOTS=0`: 2.0's order) |
+| `FLASH_MAX_SEQS` | 32 on 1 or 2 cards of 24 GB (plain TP2 / D3, not in a `--replicas` worker; 1 card: up to a 262,144-token `--max-ctx`, 24 with `FLASH_STATE16=0`); else 16; small-VRAM mode 4 (2 or 1 when 4 do not fit) | the most conversations at once (1 to 32); slots are dynamic since 2.1 (`FLASH_DYN_SLOTS=0`: 2.0's order) |
+| `FLASH_STATE16` | 1 | each conversation's DeltaNet recurrent state stored as fp16 between batched steps (the math and the prefill stay fp32); 0 = fp32 (the 2.3 behaviour, 24 conversations on one card); 2 = fp16 with stochastic rounding |
+| `FLASH_BATCH_ROWS` | 64 | rows of one batched decode step above 16 conversations (32 to 64): 17-32 conversations decode in one step with one draft each; 32 = the 2.3 behaviour (groups of 16) |
 | `FLASH_DFLASH_MODEL` | `<model dir>/dflash2/model.safetensors` | drafter file |
 | `FLASH_KV_BITS` | 8 (FP8) | 4 = the 4-bit KV cache ([above](#smaller-kv-cache-4-bit-opt-in)): 7,040 instead of 12,144 bytes per token |
 
@@ -319,18 +380,17 @@ kernels, several faster kernel forms). Those switches and the rest are in
 ## Benchmarks
 
 **A-KF (the recommended checkpoint).** 2× / 1× RTX 3090, PCIe 4.0, server defaults (DFlash2 drafter, D3 on 2 cards),
-the 2.3.0 release build, December 13, 2026 (single-stream: mean of 15 runs, club-3090 benchmark tools; 4 conversations:
-the concurrency probe, greedy, 256-token prompts and replies, thinking on, total tokens per second). The 8 / 16
-conversation rows are from the 2.1.0 release build (December 9, 2026; batched steps are unchanged since). The prefill
-row is older: the 1.7.3 candidate build, December 6, 2026, three runs (the range is shown).
+the 2.4.0 release build, December 15, 2026 (single-stream: mean of 10 runs, club-3090 benchmark tools; 4 and 32
+conversations: the concurrency probe, greedy, 256-token prompts and replies, thinking on, total tokens per second; 32
+conversations run in one batched step since 2.4). The prefill row is older: the 1.7.3 candidate build, December 6,
+2026, three runs (the range is shown).
 
 | metric | 1 card A-KF | 2 cards A-KF |
 |---|---:|---:|
-| single-stream decode, narrative tok/s | 307.6 | 407.6 |
-| single-stream decode, code tok/s | 496.6 | 665.4 |
-| 4 conversations, tok/s | 650.9 | 874.6 |
-| 8 conversations, tok/s (2.1.0) | 875.1 | 1,296.5 |
-| 16 conversations, tok/s (2.1.0) | - | 1,657.9 |
+| single-stream decode, narrative tok/s | 298.4 | 403.4 |
+| single-stream decode, code tok/s | 487.4 | 672.4 |
+| 4 conversations, tok/s | 641.7 | 875.6 |
+| 32 conversations, tok/s | 1,281.3 | 1,868.7 |
 | prefill 10K / 90K, time to first token (1.7.3, December 6, 2026) | not measured | 0.59-0.62 s / 5.06-5.19 s |
 
 Several conversations decode in one batched step since 1.7.4: thinking closes inside it, and structured output,

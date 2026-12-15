@@ -103,8 +103,13 @@ __device__ __forceinline__ void q_dequant_i6(uint32_t q0, uint32_t q1, uint32_t 
     a[2] = (((q1 << 2) & 0x3C3C3C3Cu) | ((h << 6) & 0x00C000C0u) | ((h << 2) & 0xC000C000u)) ^ 0x80808080u;
     a[3] = (((q1 >> 2) & 0x3C3C3C3Cu) | ((h << 4) & 0x00C000C0u) | (h & 0xC000C000u)) ^ 0x80808080u;
 }
-#if defined(QE_Q35) && !defined(QE_NO_W16)
-constexpr bool kQW16 = true;  // Qwen4 build: gate_up / down v2 use q_dequant16 (QE_NO_W16 at build time: the old unpack)
+#if !defined(QE_NO_W16)
+// Qwen4 build ([q35-hw-p1]) and Flash-Next ([pfs-w16]): every INT4 (WJ 0) prefill MoE job uses q_dequant16 (one LOP3
+// per word, scale / 16): gate_up gu_q_job, down v1 dn_q_job and down v2 dn2_job, in both builds (incl. off-switch paths:
+// Flash-Next FLASH_MOE_DN2=1, Qwen4 FLASH_MOE_DN2=0). Exact: the x16 int sums of a group stay < 2^22 (64-k groups
+// 64 * 127 * 8 * 16 ~ 1.04M, 128-k groups ~ 2.08M), so the magic-M float flush is exact and the /16 scale cancels
+// (QE_NO_W16 at build time: the old unpack)
+constexpr bool kQW16 = true;
 #else
 constexpr bool kQW16 = false;
 #endif
@@ -550,6 +555,7 @@ __device__ __forceinline__ void dn_q_job(const PfJob* __restrict__ jobs, int job
             w[a][0] = __ldg(qp); w[a][1] = __ldg(qp + 32);
             s0[a] = __half2float(pj.w.ds[(rb + a) * 16 + g]);
             s8[a] = __half2float(pj.w.ds[(rb + a) * 16 + g + 8]);
+            if constexpr (kQW16) { s0[a] *= 0.0625f; s8[a] *= 0.0625f; }  // [pfs-w16] (q_dequant16 below)
         }
         uint4 bq[NTT][2];
         float2 x0[NTT], x1[NTT];
@@ -569,8 +575,13 @@ __device__ __forceinline__ void dn_q_job(const PfJob* __restrict__ jobs, int job
             uint32_t A[TT][2][4];
 #pragma unroll
             for (int a = 0; a < TT; a++) {
-                q_dequant(w[a][c].x, w[a][c].y, A[a][0]);
-                q_dequant(w[a][c].z, w[a][c].w, A[a][1]);
+                if constexpr (kQW16) {
+                    q_dequant16(w[a][c].x, w[a][c].y, A[a][0]);
+                    q_dequant16(w[a][c].z, w[a][c].w, A[a][1]);
+                } else {
+                    q_dequant(w[a][c].x, w[a][c].y, A[a][0]);
+                    q_dequant(w[a][c].z, w[a][c].w, A[a][1]);
+                }
             }
 #pragma unroll
             for (int s2 = 0; s2 < 2; s2++)

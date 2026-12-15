@@ -16,6 +16,7 @@
 #include "config.h"
 #include "kernels/comm.cuh"
 #include "kernels/gemv.cuh"
+#include "kernels/gemm_d8.cuh"
 #include "kernels/head4r.cuh"
 #include "kernels/ops.cuh"
 #include "kernels/sample.cuh"
@@ -790,7 +791,22 @@ private:
         static const int v = env_int("QE_DEC_GEMM", 33);
         return v;
     }
-    bool dec_gemm_rows(int m) const { return dec_gemm_min() > 0 && m >= dec_gemm_min() && rows_cap_ > kMaxGemvW4Tokens; }
+    // [q27-rows] QE_DEC_D8 = R (default 17, 0: off): batched decode passes of >= R rows run the W4A8 decode GEMM
+    // (gemm_d8.cu) where the shape allows; the small N = 5120 / K <= 6144 matrices (o, DeltaNet out) keep the H16 GEMV
+    // up to 32 rows (faster there)
+    static int dec_d8_min() {
+        static const int v = env_int("QE_DEC_D8", 17);
+        return v;
+    }
+    // the batched pass runs an A8 GEMM (bf16 inputs needed: the norms write xn_ in bf16 besides the XH copy)
+    bool dec_gemm_rows(int m) const {
+        if (rows_cap_ <= kMaxGemvW4Tokens) return false;
+        return (dec_gemm_min() > 0 && m >= dec_gemm_min()) || (dec_d8_min() > 0 && m >= dec_d8_min());
+    }
+    // [q27-tp3s] up to 32 rows the H16 GEMV beats d8 on (a) N <= hidden, K <= 6144 (o, DeltaNet out, down shards of 3
+    // cards) and (b) matrices of fewer than 1200 d8 units of 256 rows x 128 k (3-card DeltaNet in 5632 x 5120: 22-24 vs 34 us
+    // at 17-24 rows; qkv 7168 x 5120 of 2 and 3 cards: 31-35 vs 39-41 us at 17-32 rows); 8192 x 5120 (1280 units) is level
+    static bool d8_h16_small(int n, int k, int hidden) { return (n <= hidden && k <= 6144) || (n / 256) * (k / 128) < 1200; }
     bool dec_gemm_warm_ = false;
     void dec_gemm_warm(int M);
     void mm4(const W4& w, const bf16* x, int ldx, float* y, int ldy, int m, cudaStream_t st,
@@ -798,8 +814,21 @@ private:
         // QE_DEC_GEMM = R (default 33, 0: off): batched decode passes of >= R rows run the prefill GEMM (W4A8
         // when QE_PREFILL_INT8 covers the class) instead of the H16 GEMV
         if (dec_gemm_rows(m)) {
-            gemm_w4(w, x, ldx, y, ldy, m, st);
-            return;
+            // [review H1] x written by a d8 GLU (bf16 act only): the caller's XH copy is stale for it
+            if (gemm_d8_take_glu(x)) xh = nullptr;
+            // matrices of N <= hidden and K <= 6144 (o, DeltaNet out; down on 3-card shards) are faster on the H16 GEMV
+            // up to 32 rows (1 card o 26.6 vs 38.8 us at 32 rows); it applies to the d8 choice only (review L4)
+            const bool d8 = dec_d8_min() > 0;
+            const bool h16_small = d8 && h16_ && m <= kMaxGemvW4Tokens && d8_h16_small(w.n, w.k, c_.hidden);
+            if (d8 && m >= dec_d8_min() && !h16_small && gemm_d8_ok(w, m)) {
+                gemm_d8(w, x, ldx, y, ldy, m, st);
+                return;
+            }
+            gemm_d8_drop();
+            if (dec_gemm_min() > 0 && m >= dec_gemm_min() && !h16_small) {
+                gemm_w4(w, x, ldx, y, ldy, m, st);
+                return;
+            }
         }
         if (h16_ && m <= rows_cap_) {
             if (!xh) {

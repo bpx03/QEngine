@@ -24,6 +24,16 @@ inline uint64_t guard_key(const int* toks, size_t n, int pos, const char* what) 
     return h;
 }
 
+// [scale-m64] the guard's row flags of a batched step: one bit per row (a step has up to 64 rows: MAXM), 64-bit masks.
+// guard_rows(r0, lim): the rows of a segment that starts at row r0 and verifies lim + 1 rows (its accept limit + 1)
+inline uint64_t guard_rows(int r0, int lim) {
+    if (r0 < 0 || r0 >= 64 || lim < 0) return 0;
+    const uint64_t m = lim + 1 >= 64 ? ~0ull : ((1ull << (lim + 1)) - 1);
+    return m << r0;
+}
+// guard_row_bit(r): the flag of row r (0 past 64 rows)
+inline uint64_t guard_row_bit(int r) { return r >= 0 && r < 64 ? 1ull << r : 0; }
+
 struct GuardEvent {
     double t_ms;
     uint64_t key;

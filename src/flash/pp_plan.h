@@ -610,8 +610,9 @@ inline DecTab pp_dec_tab(int n) {
 // workspaces, margin).
 // (24.8 KB per token was fitted with the FP8 cache: 13 KV layers x 1,040 B of it; the 4-bit cache takes 13 x 576 B)
 inline double tp_ctx_tok_bytes() { return 24.8e3 - 13.0 * (1040.0 - kv_layer_bytes()); }
-inline double tp_fixed_need(int n, int S, long long c) {
-    return 1.58e9 + 5.46e9 / n + (S - 1) * 0.206e9 / n + tp_ctx_tok_bytes() * (double)c / n + 0.9e9;
+// [scale-s16] (review r2 L2) s16: the slots' recurrent state S is fp16 (Qwen4: 31.5 MB less per slot over the cards)
+inline double tp_fixed_need(int n, int S, long long c, bool s16 = false) {
+    return 1.58e9 + 5.46e9 / n + (S - 1) * (0.206e9 - (s16 ? 0.0315e9 : 0.0)) / n + tp_ctx_tok_bytes() * (double)c / n + 0.9e9;
 }
 // [q4-i59 M1] for the context-fit line's FLASH_CTX_FIT=0 lever only (the fit itself stays tp_fixed_need, user 12-06):
 // what a load of the whole context really needs per card besides the routed experts, margins included, and the routed
@@ -670,6 +671,19 @@ inline int smaller_card(const std::vector<double>& totals) {
 // (review L6) the parallel modes that two small cards can run in small mode: plain TP2, or auto (the pick then stays on TP2,
 // small_par_override: PP2 has no Qwen4 decode path); PP x TP, pp and D3 (pp_prefill) do not
 inline bool small_plain_tp(Par par, bool pptp) { return (par == Par::TP || par == Par::AUTO) && !pptp; }
+// [scale-wide] the wider slot default: Qwen4 on 1 or 2 cards whose smallest is >= 22 GiB, TP decode (not the pipeline
+// mode), no FLASH_MAX_SEQS (qe_create; unit-tested in qfn_pp_plan_unit). Not for a worker of the mixed replicas
+// (QE_REPLICA_ID: not measured) nor 3 cards. Returns the slot count, 0: the usual default. 2 cards 32 (every expert stays
+// resident); 1 card 24 ([scale-c1-24]: 32 slots won more at c32 (+13 %) but their state pushed expert groups to the host:
+// 24K-prompt TTFT +6 %; 24 slots: c32 +6.9 %, c=1 and TTFT level)
+// (review M1) 1 card: only up to the 262,144-token default context; a longer --max-ctx keeps 16 slots (each slot's ~117 MB, ~86 MB with fp16 state
+// would come out of its context)
+inline int wide_slots(bool q4, int ng, double smallest_gib, bool tp_decode, bool seqs_set, bool replica = false,
+                      long long ctx = 262144, bool s16 = false) {
+    if (!(q4 && (ng == 1 || ng == 2) && smallest_gib >= 22.0 && tp_decode && !seqs_set && !replica)) return 0;
+    if (ng == 1 && ctx > 262144) return 0;
+    return ng == 2 || s16 ? 32 : 24;  // ([scale-c1f16] fp16 slot state: half the per-slot bytes, 1 card holds 32 without the TTFT cost)
+}
 inline Par small_par_override(Par picked, bool small) { return picked == Par::PP && small ? Par::TP : picked; }
 // (review L6) the drafter default: small mode takes MTP unless the pair keeps DFlash2 (small_dfl); else DFlash2
 inline int dfl_default_of(bool small, bool small_dfl_on) { return small && !small_dfl_on ? 0 : 1; }

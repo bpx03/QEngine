@@ -3,10 +3,10 @@
 Windows support is new in **QEngine 2.0.0**. It runs Qwen4-35B-A3B (also on one
 8-16 GB card, in small-VRAM mode), Qwen3.8-Flash-Next and Qwen3.8-27B; the other models are Linux only for now.
 
-**Download:** [QEngine 2.3.0](https://github.com/bpx03/QEngine/releases/tag/v2.3.0):
-[`QEngine-2.3.0-win-x64-setup.exe`](https://github.com/bpx03/QEngine/releases/download/v2.3.0/QEngine-2.3.0-win-x64-setup.exe)
+**Download:** [QEngine 2.4.0](https://github.com/bpx03/QEngine/releases/tag/v2.4.0):
+[`QEngine-2.4.0-win-x64-setup.exe`](https://github.com/bpx03/QEngine/releases/download/v2.4.0/QEngine-2.4.0-win-x64-setup.exe)
 (installer) and
-[`QEngine-2.3.0-win-x64.sha256`](https://github.com/bpx03/QEngine/releases/download/v2.3.0/QEngine-2.3.0-win-x64.sha256)
+[`QEngine-2.4.0-win-x64.sha256`](https://github.com/bpx03/QEngine/releases/download/v2.4.0/QEngine-2.4.0-win-x64.sha256)
 (checksums). Later versions: the [releases page](https://github.com/bpx03/QEngine/releases); each release with Windows
 support lists `QEngine-<version>-win-x64-setup.exe` and `QEngine-<version>-win-x64.sha256` under its assets. It needs
 an NVIDIA RTX 30, 40 or 50 series card and a current NVIDIA driver (CUDA 13.1 or newer); nothing else to install:
@@ -22,8 +22,8 @@ not supported. Laptops with built-in graphics plus an NVIDIA RTX card work; QEng
    installer. In PowerShell:
 
    ```powershell
-   Get-FileHash .\QEngine-2.3.0-win-x64-setup.exe
-   Get-Content .\QEngine-2.3.0-win-x64.sha256
+   Get-FileHash .\QEngine-2.4.0-win-x64-setup.exe
+   Get-Content .\QEngine-2.4.0-win-x64.sha256
    ```
 
    The `Hash` it prints must equal the setup.exe line of the `.sha256` file (case does not matter). If it does not, delete the file and

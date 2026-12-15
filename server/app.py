@@ -1676,6 +1676,8 @@ class Generator:
                          thinking=self.think_snapshot(), history_drops=self.drop_log.stats(),
                          steering=self.steer_stats(), version=version, build=build,
                          vision=self.vision_stats())
+            if env_str("QE_REPLICA_PARENT"):  # [q4-mixrep] review M2: the router checks whose monitor answered
+                extra["replica"] = {"id": env_str("QE_REPLICA_ID", "0"), "parent": env_str("QE_REPLICA_PARENT")}
             clash = base.keys() & extra.keys()  # a shadowed metrics key breaks the dashboards (see history_drops)
             assert not clash, f"/api/stats keys shadow metrics keys: {sorted(clash)}"
             return dict(base, **extra)
@@ -5553,11 +5555,13 @@ def parse_args(argv=None):
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     # [qwen4-replica] one engine replica per card behind a router (server/replica.py)
-    ap.add_argument("--replicas", default=env_str("QE_REPLICAS", "0"),
-                    help="Qwen4-35B-A3B on 2+ cards: one whole engine per card (N independent replicas behind one "
-                         "port; every conversation runs on one card, sticky for its prefix cache). 0 = off (tensor "
-                         "parallel over the cards, as before); N = N replicas on the first N cards of --devices; "
-                         "auto = one per card. Env QE_REPLICAS")
+    ap.add_argument("--replicas", default=env_str("QE_REPLICAS", ""),
+                    help="Qwen4-35B-A3B on 2+ cards: independent engines behind one port (every conversation runs on "
+                         "one of them, sticky for its prefix cache). 0 = off (tensor parallel over the cards); N = N "
+                         "one-card replicas on the first N cards of --devices; auto = one per card; mixed = a TP2 "
+                         "engine on the two cards with the least memory in use (not the desktop card) + one-card "
+                         "engines on the others; a layout like 2+1 = engines of 2 and 1 cards. Default: mixed on 3 "
+                         "cards of 22+ GB, else off. Env QE_REPLICAS")
     ap.add_argument("--uds", default="", help=argparse.SUPPRESS)  # (replica workers: serve on this Unix socket)
     ap.add_argument("--disk-cache", default="",
                     help="directory of a persistent prompt cache surviving restarts (default off: "
@@ -5670,24 +5674,64 @@ def parse_args(argv=None):
     return args
 
 
-def replica_count(args):
-    """[qwen4-replica] --replicas / QE_REPLICAS -> number of engine replicas (0 / 1: the single engine as before)."""
-    v = str(args.replicas or "0").strip().lower()
-    if v in ("", "0", "1", "off", "no") or args.uds:
-        return 0
-    devs = [d for d in (args.devices or "").split(",") if d.strip()]
+MIXED_MIN_GB = 22.0  # [q4-mixrep] the mixed default needs every card this big (measured on 3 x 24 GB)
+
+
+def mixed_default(args, env, mem_total=None):
+    """[q4-mixrep] the Qwen4 3-card default when --replicas / QE_REPLICAS is unset: (layout, reason) or ("", reason).
+    Mixed (TP2 + one card) where every card has >= MIXED_MIN_GB (+23..32 % aggregate at c=4..16 over TP2,
+    TP3 below both); other counts / smaller cards / a pipeline request (FLASH_PAR) keep tensor parallel as before.
+    mem_total: {physical card: MiB} (None: nvidia-smi)."""
+    devs = [d.strip() for d in (args.devices or "").split(",") if d.strip()]
+    if len(devs) != 3 or len(set(devs)) != 3:
+        return "", ""
+    if (env.get("FLASH_PAR") or "").strip():  # (review nit: FLASH_PAR=tp asks for tensor parallel over the 3 cards too)
+        return "", f"FLASH_PAR={env.get('FLASH_PAR')}: tensor / pipeline parallel as asked"
+    vis = [v.strip() for v in (env.get("CUDA_VISIBLE_DEVICES") or "").split(",") if v.strip()]
+    phys = [vis[int(d)] if d.isdigit() and int(d) < len(vis) else d for d in devs]
+    if mem_total is None:
+        import replica
+        mem_total = {k: v["total"] for k, v in replica.gpu_info()[0].items()}
+    small = [p for p in phys if (mem_total.get(p) or 0) < MIXED_MIN_GB * 1024]
+    if small:
+        return "", (f"GPU {', '.join(small)}: " + ("memory size unknown" if not any(mem_total.get(p) for p in small)
+                                                  else f"under {MIXED_MIN_GB:g} GB") + ": tensor parallel over the 3 cards")
+    return "mixed", "the 3-card default; --replicas 0 or QE_REPLICAS=0: tensor parallel over the 3 cards"
+
+
+def replica_layout(args, env=None, mem_total=None):
+    """[qwen4-replica] [q4-mixrep] --replicas / QE_REPLICAS -> (cards per worker, biggest first; [] = the single engine
+    as before, reason for the start-up line)."""
+    env = os.environ if env is None else env
+    v = str(args.replicas or "").strip().lower()
+    if args.uds:
+        return [], ""
     if not getattr(args.profile, "q35", False):
-        print(f"[server] --replicas {v} ignored: replica mode is for Qwen4-35B-A3B (a model that fits one card)", flush=True)
-        return 0
+        if v not in ("", "0", "1", "off", "no"):
+            print(f"[server] --replicas {v} ignored: replica mode is for Qwen4-35B-A3B (a model that fits one card)", flush=True)
+        return [], ""
+    devs = [d for d in (args.devices or "").split(",") if d.strip()]
+    why = ""
+    if v == "":
+        v, why = mixed_default(args, env, mem_total)
+        if not v:
+            if why:
+                print(f"[server] replicas: off ({why})", flush=True)
+            return [], ""
+    import replica
     try:
-        n = len(devs) if v == "auto" else int(v)
-    except ValueError:
-        sys.exit(f"--replicas / QE_REPLICAS {v!r}: a number of replicas, auto, or 0 (off)")
-    if n > len(devs):
-        sys.exit(f"--replicas {n}: only {len(devs)} device(s) in --devices {args.devices}")
+        sizes = replica.parse_replicas(v, len(devs))
+    except ValueError as ex:
+        sys.exit(f"--replicas / QE_REPLICAS {ex}")
+    n = sum(sizes)
     if len(set(devs[:n])) < n:
-        sys.exit(f"--replicas {n}: --devices {args.devices} repeats a card")
-    return n if n >= 2 else 0
+        sys.exit(f"--replicas {v}: --devices {args.devices} repeats a card")
+    return sizes, why
+
+
+def replica_count(args):
+    """[qwen4-replica] number of engine replicas (0: the single engine as before); kept for callers of the old name"""
+    return len(replica_layout(args)[0])
 
 
 def ready_line_of(gen, args):
@@ -5736,12 +5780,17 @@ def main():
     if args.uds:  # [qwen4-replica] a worker ends with its router (no orphaned engine on a card)
         import replica
         replica._pdeathsig()
-    nrep = replica_count(args)
-    if nrep >= 2:  # [qwen4-replica] the router process: no engine here, N worker processes (server/replica.py)
+    sizes, rwhy = replica_layout(args)
+    if len(sizes) >= 2:  # [qwen4-replica] the router process: no engine here, N worker processes (server/replica.py)
         import replica
+        if getattr(args.profile, "q35", False):  # [q4-dfl-fetch] (review M1) the drafter once here, not N downloads
+            import dflash_fetch
+            p = dflash_fetch.resolve(args.model, "q35", devices=args.devices or env_str("QE_DEVICES"))
+            if p and getattr(args, "env0", None) is not None and os.environ.get("FLASH_DFLASH_MODEL") == p:
+                args.env0["FLASH_DFLASH_MODEL"] = p  # (spawn_one copies env0, not os.environ)
         start_log(args)
         print("QEngine %s (build %s)" % version_info(args.engine_lib or env_str("QE_LIB")), flush=True)
-        return replica.main(args, nrep)
+        return replica.main(args, sizes, rwhy)
     start_log(args)
     print("QEngine %s (build %s)" % version_info(args.engine_lib or env_str("QE_LIB")), flush=True)
     if not env_str("FLASH_PAR_FALLBACK"):  # (the pp restart: the first start logged them)
@@ -5764,6 +5813,13 @@ def main():
             print(f"[server] gpt-oss: --disk-cache {args.disk_cache} ignored: the gpt-oss engine keeps its prompt cache in "
                   "VRAM and host RAM only (lost at a restart)", flush=True)
             args.disk_cache = ""
+    elif args.profile.is_flash and getattr(args.profile, "q35", False):
+        # [q4-dfl-fetch] Qwen4-35B-A3B: the DFlash2 drafter found or fetched once (pinned revision + sha256) like the 27B's;
+        # a model directory downloaded from its HF repo has none, so a start without it decoded with MTP drafts only
+        # (1 card c=1 about 0.6x). FLASH_DFLASH=0 / QE_FETCH_ASSETS=0: nothing fetched. Never a stop. (A replica worker:
+        # the router resolved it once and handed FLASH_DFLASH_MODEL on, so this finds it at once: review M1)
+        import dflash_fetch
+        dflash_fetch.resolve(args.model, "q35", devices=args.devices or env_str("QE_DEVICES"), fetch=not args.uds)
     elif not args.profile.is_flash:  # 27B: tuned MTP head + draft vocabulary from the latest release if missing
         import assets
         why = assets.check_27b_format(args.model)

@@ -101,7 +101,10 @@ constexpr int VOCAB = 248320, NQ = 24, NKV = 2, HD = 256, ROT = 64;
 constexpr int LNK = 16, LNV = 48, DK = 128, DV = 128;
 #endif
 constexpr int RROWS = (NE + 1 + 15) / 16 * 16;  // router logit rows: NE experts + shared_expert_gate, padded to 16 (QFN 528)
-constexpr int kRtRec = 4 + 8 * TOPK + 8 * NE;  // [disk-tier-r1] routing-trace record (int32 words)
+constexpr int kRtRows = 16;  // [qfn2-pf-p1] rows per routing-trace record (batched c=4 k=3 steps: 16)
+constexpr int kRtRec = 4 + kRtRows * TOPK + kRtRows * NE;  // [disk-tier-r1] routing-trace record (int32 words)
+// [qfn2-ecdecay-p2p review L1] largest host-backed share (per mille) over the process's ranks (from the expert budgets)
+inline std::atomic<int>& ec_cold_pm_max() { static std::atomic<int> v{0}; return v; }
 constexpr int KV_LAYERS = LAYERS / 4 + 1;       // full-attention (QSA) layers + the MTP layer (QFN 13)
 // row stride (floats) of the DeltaNet a / b projection rows [b: vl][a: vl][pad]: the GEMV writes its whole padded output
 // width (a multiple of 16), so the rows must be that wide. 2 vl is 32 / 48 on 3 / 2 cards (no pad) but 24 on 4 cards,
@@ -145,13 +148,17 @@ constexpr int ARU_MAX = 2 * PFM;
 // -16 %; KV in RAM -4 %), else kPfStageMinPart (2 cards, ring short of a layer's groups: 1024 rows 398 -> 502 ms
 // staged; no peer access: 200 -> 255 ms); bit-identical
 constexpr int kPfStageMin = 1024, kPfStageMinPart = 2048;
-constexpr int MAXM = 32;
+// [scale-m64] rows of one forward outside prefill (batched steps: several sequences); the decode-shaped kernels (8-row
+// tiles x 4, one warp lane per row in the job lists) take up to DECM rows, a batched step of DECM + 1 .. MAXM rows runs
+// its weight-bound parts on the row-generic (prefill-shaped) kernels: HC pf2, row GEMMs, the gathered W4A8 MoE
+constexpr int MAXM = 64;
+constexpr int DECM = 32;
 // em_ (host-mapped step output): [0] count, [1..] tokens, [MAXM + 1] confidence-chain drafts, [MAXM + 2 ..] lookup;
 // [q4-dfl-adapt] [EM_DFLK] the DFlash2 step length the block picked, then its 7 draft confidences (float bits)
 constexpr int EM_DFLK = MAXM + 2 + 32, EM_WORDS = EM_DFLK + 8;
-// [qfn-ttft-seats32] sequence slots at most (FLASH_MAX_SEQS): a batched step holds <= MAXM segments; qe_step_batch runs more
-// than MAXM / 2 sequences as groups of <= MAXM / 2 so that every sequence keeps a draft row
-constexpr int kMaxSlots = MAXM;
+// [qfn-ttft-seats32] sequence slots at most (FLASH_MAX_SEQS): a batched step holds <= kMaxSlots segments (one warp lane each in
+// the step kernels); qe_step_batch fits them into brows_max rows ([scale-m64]), as groups when one launch would leave no draft row
+constexpr int kMaxSlots = 32;  // [scale-m64] segments of a batched step: one warp lane per segment in the step kernels
 // [dyn-slots-r3] lazy slot memory planned for these cards (the load fit then charges one slot's state block): FLASH_SLOT_LAZY
 // (default 1), the VRAM moves on (FLASH_VRAM_ADAPT, they make room for a block), no pipeline stages, 2..64 slots, VMM with
 // host chunks on every card. Worker::alloc_slots decides the same per card (a failed reserve there: that block is allocated)
@@ -174,7 +181,7 @@ inline bool slot_lazy_planned(const std::vector<int>& devs, bool pp, int slots) 
 #endif
 }
 // [small-vram] the sequence-slot default: FLASH_MAX_SEQS when set, else the small-card pick (flash_pp::small_card_slots,
-// set once at start before any slot is sized), else 16
+// set once at start before any slot is sized) or the wide pick ([scale-wide]: Qwen4 2 cards 32, 1 card 24), else 16
 inline int& g_slots_pick() { static int s = 0; return s; }
 // [small-vram] one small card picked at start (flash_pp::small_card): the expert-cache constants of a miss-bound step
 inline bool& g_small_card() { static bool b = false; return b; }
@@ -203,6 +210,22 @@ DiskTierCfg& disk_tier_config();
 inline bool dt_xstage_env() { static const bool b = env_int("FLASH_DISK_XSTAGE", 1) != 0; return b; }
 struct DiskTier;  // flash_disk.cuh  // [disk-tier-r01fix] 1: flash_run will dump the routing trace (FLASH_RTRACE); 2: claimed by a worker
 inline int max_seqs_env() { return env_set("FLASH_MAX_SEQS") || g_slots_pick() <= 0 ? env_int("FLASH_MAX_SEQS", 16) : g_slots_pick(); }
+// [scale-s16] FLASH_STATE16=1: the slots' GDN recurrent state S stored as fp16 (half the bytes the batched steps
+// read and write, half the per-slot memory); the workspace (single-sequence path, prefill) stays fp32: ws_copy, k_pf_swap and cp_ck_out convert
+// FLASH_STATE16=2: the batched kernels store with stochastic rounding (counter hash, deterministic) instead of to nearest
+// [scale-c1f16] default 1 in the Qwen4 build (fp16 slot state: 16 x 8K-token teacher-forced KL under the reorder floor),
+// 0 in the Flash-Next build (not measured there); FLASH_STATE16=0 turns it off
+#ifdef QE_Q35
+inline int state16_mode() { static const int v = std::clamp(env_int("FLASH_STATE16", 1), 0, 2); return v; }
+#else
+inline int state16_mode() { static const int v = std::clamp(env_int("FLASH_STATE16", 0), 0, 2); return v; }
+#endif
+inline bool state16_env() { return state16_mode() != 0; }
+#ifdef __CUDACC__
+// [scale-s16] (round 2 review M1) fp32 -> fp16 for slot state: out-of-range values saturate at +-65504 (never inf), a NaN
+// stays NaN (fminf / fmaxf alone would turn it into a finite -65504 that the non-finite guards no longer see)
+__device__ __forceinline__ float s16_sat(float x) { return x != x ? x : fminf(fmaxf(x, -65504.f), 65504.f); }
+#endif
 // [small-vram] the card size the small-card rule sees: the device's own, or FLASH_TEST_VRAM_GB (test only: a hog-emulated
 // small card on a 24 GB one, bench/vram_hog.py). (review L1) only a finite value > 0 counts, and the caller logs it
 // [q4-two-small-r1fix] a list (FLASH_TEST_VRAM_GB=8,16) emulates a mixed pair: one size per card in the order of the
@@ -328,7 +351,7 @@ struct Plan {
     // rows of the previous stage and hand theirs to the next (Worker::pp_io). TP plans: [0, LAYERS), 1 stage.
     int l0 = 0, l1 = LAYERS, stage = 0, nstage = 1;
     int wid = -1;  // pipeline worker index (every rank of every stage, in order; watchdog identity), -1: TP rank
-    int max_seqs = 0;  // sequence slots of this worker, 0: FLASH_MAX_SEQS (default 16)
+    int max_seqs = 0;  // sequence slots of this worker, 0: FLASH_MAX_SEQS (max_seqs_env: 16 or the start-up pick)
     bool first() const { return l0 == 0; }
     bool last() const { return l1 == LAYERS; }
     bool pp() const { return nstage > 1; }
@@ -370,7 +393,7 @@ constexpr int GRP = 128, NGRP = INTER / GRP;
 // router / job kernels: one thread per expert, NWE warps (QFN 16); k_route2 merges NWE x TOPK warp candidates, RL2 per lane
 constexpr int NWE = NE / 32, RL2 = NWE * TOPK / 32;
 static_assert(NE % 32 == 0 && (NWE * TOPK) % 32 == 0, "router: whole warps of experts, whole candidate lanes");
-static_assert(NE >= MAXM * TOPK, "k_jobs: thread e < m x TOPK reads one (row, k) selection");
+static_assert(NE >= DECM * TOPK, "k_jobs: thread e < m x TOPK reads one (row, k) selection (m <= DECM: more rows take the gathered MoE)");
 constexpr size_t GG_Q = (size_t)2 * GRP * H / 2, GG_S = (size_t)2 * GRP * (H / 128) * 2;
 constexpr size_t GD_Q = (size_t)H * GRP / 2, GD_S = (size_t)H * (GRP / 128) * 2;
 // [q35-int6] INT6 high-bit planes behind the INT4 group bytes (QE_Q35 checkpoints only; the offsets are build-independent
@@ -1212,7 +1235,9 @@ public:
     void set_slot_prev_m(int s, int v) { if (s == cur_slot_) prev_m_ = v; else sprev_.at(s) = v; }
     // KV rows of the positions [t0, t1) of the region at period `base` (kv_pieces: the current slot's region)
     void kv_pieces_at(int base, int t0, int t1, std::vector<Piece>& out);
-    void state_pieces_of(int s, bool pend, std::vector<Piece>& out);
+    // [scale-s16] write: the caller restores into the pieces (fp16 slot storage: the bound slot's workspace is saved and
+    // goes stale, the next ws_ensure loads the restored storage); read (default): the storage is synced, the workspace stays live
+    void state_pieces_of(int s, bool pend, std::vector<Piece>& out, bool write = false);
     // KV of positions [0, ntok) from the region at period `from` to the one at `to` (D2D, chunks in ascending order:
     // safe when moving down)
     void kv_move(int from, int to, int ntok);
@@ -1339,6 +1364,7 @@ private:
     struct SlotState {
         std::vector<float*> S, conv_hist, conv_pend, rec_pend, ple_hist, ple_pend, ik_tail;  // per layer (+ MTP ik_tail)
         unsigned* stepc = nullptr;
+        bool s16 = false;  // [scale-s16] S stored as fp16 (slot storage with FLASH_STATE16; the workspace is always fp32)
     };
     struct GraphSet {
         cudaGraphExec_t g[2][2][MAXM + 1] = {}, mg[2][2][MAXM + 1] = {}, sg[2][2][2][MAXM] = {};
@@ -1447,6 +1473,7 @@ private:
     // [q35-d3-ckpt] the state copy (cp_snap_init): device buffer, its CpEnt table (kind 0 entries), entry ranges per layer
     // (LAYERS: the MTP layer), per-layer offsets of S / conv history / PLE history / key tail in it (-1: none)
     char* snap_ = nullptr;
+    __half* ck16_ = nullptr;  // [scale-s16] fp16 staging of a D3 checkpoint's S slice (cp_ck_out, fp16 slot state)
     void* snaptab_ = nullptr;
     size_t snap_n_ = 0, snaptab_n_ = 0;
     std::vector<int> snapoff_;
@@ -1601,7 +1628,7 @@ private:
   public:
     // guard: rows of the last launch whose lm_head input had non-finite values (bit r = row r), logged; also
     // accumulated for take_nf (FLASH_GUARD: 1 the caller fails those sequences, 2 log only, 3 abort, 0 off)
-    unsigned nf_check(const char* what, int pos);
+    unsigned long long nf_check(const char* what, int pos);  // ([scale-m64] one bit per row: up to 64 rows)
     // FLASH_NF_LAYERS=1 (debug, testers): per layer, did its residual hold a non-finite value (first one is printed
     // with the GUARD line): [LAYERS + 1] host-mapped flags
     unsigned* nfl_h_ = nullptr;
@@ -1616,8 +1643,8 @@ private:
     int nfs_li_ = 0;
     void nfs(const void* p, size_t n, int kind, int site);  // kind 0 f32, 1 bf16, 2 f16
     void nfs_report(const char* what, int pos);
-    unsigned take_nf() { const unsigned m = nf_pending_; nf_pending_ = 0; return m; }
-    void put_nf(unsigned m) { nf_pending_ |= m; }  // (flags taken out by take_nf back; pipeline prefill flow)
+    unsigned long long take_nf() { const unsigned long long m = nf_pending_; nf_pending_ = 0; return m; }
+    void put_nf(unsigned long long m) { nf_pending_ |= m; }  // (flags taken out by take_nf back; pipeline prefill flow)
     int batch_rps() const { return brps_; }
     int corpus_head();
     int corpus_scan_ = 1 << 21;
@@ -1810,6 +1837,30 @@ private:
     cudaEvent_t ec_evt_ = nullptr;
     bool ec_on_ = false, ec_dirty_ = false, ec_frozen_ = false;
     int ec_n_ = 0, ec_kind_ = -1, ec_maxcopy_ = 16, ec_maxcopy_b_ = 16;
+    size_t ec_ngrp_ = 0;  // [qfn2-ecdecay-p2p] routed groups of this card (resident + host-backed), set by the expert budget
+    bool ec_rule_ = false, ec_rule_done_ = false;  // [qfn2-ecdecay-p2p] host-backed rule eligible / applied (first tick)
+    void ec_rule_apply();
+    // [qfn2-pf-p1] next-layer expert prefetch (default on where the host-backed rule applies, FLASH_EC_PF=0 off; flash.cu epf_*)
+    bool epf_on_ = false;
+    int epf_n_ = 6;                      // groups per layer (FLASH_EC_PF_N; sweep after the review: c4 N 6 -4.5 %, c8 N 6 -3.2 %)
+    cudaStream_t epf_st_ = nullptr;      // side stream (mkstream, lowest priority)
+    float* epf_la_ = nullptr;            // [MAXM][RROWS] lookahead logits
+    int* epf_marks_ = nullptr;           // [NE] rows that marked each expert (cleared by the pick)
+    int* epf_ci_ = nullptr;              // [LAYERS][epf_n_] picked cold entries (relative to the layer's table)
+    uintptr_t* epf_old_ = nullptr;       // [LAYERS][epf_n_] the entries before the switch (0: not switched)
+    int* epf_cnt_ = nullptr;             // [LAYERS]
+    char* epf_ring_ = nullptr;           // [2][epf_n_] groups
+    unsigned long long* epf_stat_d_ = nullptr;  // FLASH_EC_PF_STATS: picked, switched, hits, layers (device memory)
+    cudaEvent_t epf_ev_pick_[LAYERS] = {}, epf_ev_moe_[LAYERS] = {}, epf_ev_join_ = nullptr;
+    bool epf_begun_[LAYERS] = {}, epf_launched_[LAYERS] = {};
+    bool epf_alloc();
+    void epf_begin(Layer& L, int m);
+    void epf_end(Layer& L);
+  public:
+    void epf_report();  // [qfn2-pf-p1] (flash_run, qe_destroy; FLASH_EC_PF_STATS)
+    void epf_free();
+  private:
+
     std::vector<int> ec_fr_, ec_vic_;  // ec_tick admission scratch (reused)
     std::vector<std::pair<double, int>> ec_vh_;
     long long ec_now_ = 0;
@@ -1961,7 +2012,7 @@ private:  // block unions of the prefill attention row groups (flash_pfq.cuh k_q
     bool rm_off_ = false;   // k_rows_qm's opt-in refused on this device: k_rows_qt<4> (review2 L1)
     int maxloc_ = 0;  // most local groups of one expert on this card  // k_qsa_pfsel's dynamic shared memory set on this device  // k_rows_q's dynamic shared memory set on this device
     int* possub_ = nullptr;
-    bool pf_ = false;          // prefill forward (m > MAXM): GEMM / gathered-MoE paths, rows committed at once
+    bool pf_ = false;          // prefill forward (prefill() / prefill_batch: any m): GEMM / gathered-MoE paths, rows committed at once
     void prefill_body(int m, bool mtp_fill, int hrow_last);
     template <class F> void run_cached(std::map<long long, cudaGraphExec_t>& cache, long long key, F fn);
     std::map<long long, cudaGraphExec_t> pgraphs_;
@@ -2284,6 +2335,15 @@ private:
     __half* xh_ = nullptr;    // the same in XH layout
     int projw_ = 9216, outw_ = 2048;  // row widths of proj_ (in-projections) and ah_ / ab_ (out-projection inputs)
     float* proj_ = nullptr;   // [MAXM][projw_]
+    // [pfs-uin] QFN sequence-parallel trunk: the DeltaNet in-projection of a whole 2-chunk unit in one row GEMM (uinp_:
+    // 2 PFM rows of the in-projection width), read by gdn() for the unit's chunks (uin_L_ = the layer, uin_x0_ = its x rows)
+    float* uinp_ = nullptr;
+    const bf16* uin_x0_ = nullptr;
+    const void* uin_L_ = nullptr;
+    int uin_n_ = 0;
+    bf16* uab_ = nullptr;  // [pfs-uout] the unit's DeltaNet out-norm rows (2 PFM rows x vl DV), out-projected once per unit
+    bool uout_ = false;
+    bool gdn_pf_unit_out(int m) const;
     float* proj2_ = nullptr;  // [MAXM][640]
     __half* ah_ = nullptr;    // XH input of an out projection [MAXM][2048]
     bf16* ab_ = nullptr;      // bf16 input of the INT8 o_proj [MAXM][2048]
@@ -2431,7 +2491,7 @@ private:
   private:
     unsigned *nf_h_ = nullptr, *nf_d_ = nullptr, nf_seen_ = 0;  // non-finite guard counter (host-mapped)
     unsigned *nfr_h_ = nullptr, *nfr_d_ = nullptr;   // per row: non-finite seen (host-mapped, MAXM rows)
-    unsigned nf_pending_ = 0;                        // rows flagged since the last take_nf
+    unsigned long long nf_pending_ = 0;              // rows flagged since the last take_nf (bit r: row r)
     int nf_calls_ = 0;                               // checks so far (FLASH_GUARD_TEST_AT)
     int brps_ = 1;                                   // rows per segment of the last batched step
     int *hd_ = nullptr, *hn_d_ = nullptr, *lk_ = nullptr;

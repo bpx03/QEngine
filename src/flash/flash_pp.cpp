@@ -230,15 +230,15 @@ void PpEngine::set_max_seqs(int ns) {
     int dev0 = 0;
     CUDA_CHECK(cudaGetDevice(&dev0));
     for (int q = dc_seqs_; q < ns; q++)
-        for (int b = 0; b + 1 < nstage(); b++) {  // (a batched group: <= MAXM rows)
+        for (int b = 0; b + 1 < nstage(); b++) {  // (a batched group: <= DECM rows: mode B keeps the decode-kernel rows, [scale-m64])
             std::vector<void*> v;
             for (int k = 0; k < bd_[b].nbuf(); k++) {
                 void* p = nullptr;
                 if (bd_[b].p2p) {  // device memory of the consumer's card: the producer's peer copy is the only leg
                     CUDA_CHECK(cudaSetDevice(G_[b + 1][k]->device()));
-                    CUDA_CHECK(cudaMalloc(&p, (size_t)MAXM * RW * 4));
+                    CUDA_CHECK(cudaMalloc(&p, (size_t)DECM * RW * 4));
                 } else {
-                    p = pinned_rows(MAXM);
+                    p = pinned_rows(DECM);
                 }
                 v.push_back(p);
             }
@@ -572,7 +572,7 @@ PpEngine::DecodeStats PpEngine::decode_batched(std::vector<Seq>& seqs, int k, co
     const int N = nstage(), c = (int)seqs.size();
     const std::vector<int> grp = flash_pp::decode_groups(c, N);
     const int G = flash_pp::decode_ngroups(c, N);
-    CHECK(c <= MAXM / (k + 1) * G, "flash: %d sequences x %d rows do not fit %d groups of <= %d rows", c, k + 1, G, MAXM);
+    CHECK(c <= DECM / (k + 1) * G, "flash: %d sequences x %d rows do not fit %d groups of <= %d rows", c, k + 1, G, DECM);
     set_max_seqs(G);
     struct Group {
         std::vector<int> seq;    // sequences still running
@@ -765,7 +765,7 @@ void PpEngine::srv_run(int s, long long g) {
             if (last && e.final) {
                 if (jb.mtp) w->rmin_save(jb.slot);
                 // the guard of its last row, kept with the job (the decode steps' flags of this card stay with them)
-                const unsigned keep = w->take_nf();
+                const unsigned long long keep = w->take_nf();
                 if (w->nf_check("prefill (pipeline)", e.i + e.m)) nf.store(true);
                 w->take_nf();
                 w->put_nf(keep);
@@ -905,7 +905,7 @@ void PpEngine::srv_decode(const std::vector<int>& slots, const std::vector<int>&
                     }
             g.out.assign((size_t)n * 64, 0);
             g.cnt.assign(n, 0);
-            std::atomic<unsigned> nfa{0};
+            std::atomic<unsigned long long> nfa{0};
             each(s, [&](int r, Worker* x) {
                 if (!ss.empty()) x->spec_state_set(ss.data(), (int)ss.size(), rows.data());
                 if (con) {  // the planned drafts on every stage (embedding, n-gram rows, the last stage's accept)
@@ -922,7 +922,7 @@ void PpEngine::srv_decode(const std::vector<int>& slots, const std::vector<int>&
                 }
             });
             if (s + 1 < N) { run(s + 1, gi); return; }
-            if (const unsigned nf = nfa.load(); nf && bad)  // rows with non-finite values -> their slots
+            if (const unsigned long long nf = nfa.load(); nf && bad)  // rows with non-finite values -> their slots
                 for (int i = 0, off = 0; i < n && off < 32; i++) {
                     const unsigned rm = lm[i] + 1 >= 32 ? ~0u : ((1u << (lm[i] + 1)) - 1);
                     if (nf & (rm << off)) (*bad)[g.idx[i]] = 1;
@@ -1142,10 +1142,10 @@ void PpEngine::bg_task(int s, int gi) {
         {
             int m = 0;
             for (int r : g.currows) m += r;
-            while (m > MAXM) {
+            while (m > DECM) {
                 const size_t j = (size_t)(std::max_element(g.currows.begin(), g.currows.end()) - g.currows.begin());
                 if (g.currows[j] <= bk_ + 1) break;
-                const int cut = std::min(g.currows[j] - (bk_ + 1), m - MAXM);
+                const int cut = std::min(g.currows[j] - (bk_ + 1), m - DECM);
                 g.currows[j] -= cut;
                 g.curlim[j] = std::min(g.curlim[j], g.currows[j] - 1);
                 m -= cut;
@@ -1171,7 +1171,7 @@ void PpEngine::bg_task(int s, int gi) {
             }
     g.out.assign((size_t)n * 64, 0);
     g.cnt.assign(n, 0);
-    std::atomic<unsigned> nfa{0};
+    std::atomic<unsigned long long> nfa{0};
     std::vector<int> blks(n, 0);
     each(s, [&](int r, Worker* x) {
         if (!ss.empty()) x->spec_state_set(ss.data(), (int)ss.size(), srows.data());
@@ -1197,7 +1197,7 @@ void PpEngine::bg_task(int s, int gi) {
         th_.post(s + 1, [this, s, gi] { bg_task(s + 1, gi); });
         return;
     }
-    const unsigned nf = nfa.load();  // rows with non-finite values: only their slots stop (and fail)
+    const unsigned long long nf = nfa.load();  // rows with non-finite values: only their slots stop (and fail)
     {
         std::vector<int> rows((size_t)n * Worker::SPEC_ROW);
         w->spec_state_get(sl.data(), n, rows.data());

@@ -741,14 +741,14 @@ struct FE {
         bin = false;
         job = [this](int r) { W[r]->batch_discard(); };
         run("drain");
-        const unsigned bad = take_nf();
+        const unsigned long long bad = take_nf();
         static const bool reuse_dirty = env_int("FLASH_REUSE_DIRTY", 1);
         for (size_t j = 0, r0 = 0; j < bin_slots.size(); r0 += bin_rows[j], j++) {
             const int s = bin_slots[j];
             Slot& q = sl[s];
             // (only the slots whose rows had non-finite values, as bapply maps them: review L1)
-            const unsigned rows = (bin_lims[j] + 1 >= 32 ? ~0u : ((1u << (bin_lims[j] + 1)) - 1)) << r0;
-            if (bad && r0 < 32 && (bad & rows)) fault(s, "dropped batch step", (int)q.hist.size());
+            const unsigned long long rows = guard_rows((int)r0, bin_lims[j]);  // ([scale-m64] 64-bit: up to 64 rows)
+            if (bad && (bad & rows)) fault(s, "dropped batch step", (int)q.hist.size());
             q.rb_pos = -1;  // the dropped step committed the rows of the step before it: no undo
             q.dirty = !reuse_dirty;
             q.bhist = -1;   // the devices appended the dropped step's tokens to the lookup history: sent again
@@ -1464,10 +1464,10 @@ struct FE {
     long long n_fault = 0;
     std::vector<std::string> fault_msg;  // per slot, until qe_slot_fault reads it
     std::vector<GuardEvent> fault_ev;
-    unsigned take_nf() {
-        unsigned m = 0;
+    unsigned long long take_nf() {
+        unsigned long long m = 0;
         std::mutex mm;
-        each([&](Worker* w) { const unsigned x = w->take_nf(); std::lock_guard<std::mutex> l(mm); m |= x; }, "take_nf");
+        each([&](Worker* w) { const unsigned long long x = w->take_nf(); std::lock_guard<std::mutex> l(mm); m |= x; }, "take_nf");
         return m;
     }
     void fault(int s, const char* what, int pos) {
@@ -2292,7 +2292,8 @@ struct FE {
     // committed / end state of slot s -> host
     std::shared_ptr<State> save_state(int s, bool pend, int kind, Room mode = ROOM_REQUIRED) {
         auto pc = [&](int r, std::vector<Worker::Piece>& ps) { W[r]->state_pieces_of(s, pend, ps); };
-        auto st = new_blob<State>(sizes_of(pc), sl[s].conv, mode);
+        auto pcs = [&](int r, std::vector<Worker::Piece>& ps) { W[r]->state_sizes_of(s, pend, ps); };  // ([scale-s16] review M1: no side effect)
+        auto st = new_blob<State>(sizes_of(pcs), sl[s].conv, mode);
         if (!st) return nullptr;
         xfer(*st, pc, true);
         if (arch_check_on()) {
@@ -4066,7 +4067,7 @@ static void ppb_submit(FE* e, FE::Pf& pf) {
         std::mutex mm;
         e->each([&](Worker* w) {
             std::vector<Worker::Piece> ps;
-            w->state_pieces_of(pf.slot, false, ps);
+            w->state_sizes_of(pf.slot, false, ps);  // ([scale-s16] review M1)
             const size_t b2 = FE::bytes_of(ps);
             std::lock_guard<std::mutex> l(mm);
             for (int r = 0; r < e->ng; r++) if (e->W[r] == w) sizes[r] = b2;
@@ -4416,7 +4417,10 @@ int qe_drv_gate(int on) {
     qe_drv::hold(on != 0);
     return 1;
 }
+static int brows_max(int n);  // [scale-m64] (defined with qe_step_batch)
 void* qe_create(const char* model_dir, const char* devices, int max_t, const char* split_s) {
+    // [qfn2-pf-p1] measurement: the routing trace from the C API (FLASH_RTRACE=<file> FLASH_RTRACE_CAPI=1, written at qe_destroy)
+    if (env_str("FLASH_RTRACE") && env_int("FLASH_RTRACE_CAPI", 0)) rtrace_owner() = 1;
     qe_log::install();  // no blocking log write inside a step (issue #32; QE_LOG_ASYNC=0: off)
     (void)kv4_mode();  // the KV format (FLASH_KV_BITS) before any plan sizes the pool
     flash_pp::Par par = flash_pp::Par::AUTO;
@@ -4776,6 +4780,14 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             }
         } else if (env_set("FLASH_SMALL_VRAM") || test_vram_any()) {  // (review L4) the flags have no effect here: say why
             fprintf(stderr, "[qflash] small-VRAM mode off: %s; FLASH_SMALL_VRAM / FLASH_TEST_VRAM_GB have no effect\n", sp.why);
+        }
+        // [scale-wide] Qwen4 on 1 or 2 cards of >= 22 GiB (TP decode): 32 sequence slots on 2 cards (the routed experts stay
+        // resident), 24 on 1 card ([scale-c1-24]: more state there costs expert groups; 32 with fp16 slot state, [scale-c1f16]). Above 16 decoding sequences one launch of up to
+        // brows_max rows ([scale-m64]: 64, one draft per sequence; qe_step_batch). FLASH_MAX_SEQS sets the count
+        if (const int ws = sp.on ? 0 : flash_pp::wide_slots(q4, e->ng, tot / 1073741824.0, par != flash_pp::Par::PP && !pptp, env_set("FLASH_MAX_SEQS"), env_set("QE_REPLICA_ID"), e->ctx, state16_env()); ws > 0) {
+            g_slots_pick() = ws;
+            fprintf(stderr, "[qflash] %d sequence slots (%d card%s; above 16 decoding sequences one batched launch of up to %d rows, "
+                    "FLASH_BATCH_ROWS; FLASH_MAX_SEQS sets the count)\n", ws, e->ng, e->ng > 1 ? "s" : "", brows_max(ws));
         }
     }
     // QE_STEER / QE_STEER_DIR (flash_steer.h): checked first, a refused vector stops the start
@@ -5440,7 +5452,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         }
         auto need = [&](long long c) {
             return e->small ? flash_pp::small_need(Sf, c, small_kvr ? flash_pp::small_kv_pool(S, c, e->small_pool) : 0, n) - under + e->small_extra
-                            : flash_pp::tp_fixed_need(n, Sf, c);
+                            : flash_pp::tp_fixed_need(n, Sf, c, state16_env());
         };
         int dmin = e->devs[0];
         // (FLASH_TEST_TP_CTX_STOP=1, test only: the refusal below with the auto fallback armed)
@@ -6185,6 +6197,9 @@ void qe_destroy(void* p) {
     FE* e = (FE*)p;
     if (!e) return;
     if (e->bin) e->bdrop();  // [qfn-bdec4-ahead] (a batched step launched ahead: waited for, kept nothing)
+    for (Worker* w : e->W) if (w) { w->epf_report(); w->epf_free(); }  // [qfn2-pf-p1]
+    if (env_str("FLASH_RTRACE") && env_int("FLASH_RTRACE_CAPI", 0))  // [qfn2-pf-p1]
+        for (Worker* w : e->W) if (w) w->rtrace_dump(env_str("FLASH_RTRACE"));
     e->hpool.stop();  // [q35-exit-race] the archive pool's pinning thread ends before anything is torn down
     if (e->dk_load) {  // (its blobs and fd belong to the read thread until it ends)
         e->dk_load->th.join();
@@ -6576,7 +6591,7 @@ static int start_begin(void* p, const int* ids, int n, int k, unsigned long long
             e->run("acquire_slot");
         }
         const bool pend = s.st->pend;
-        e->xfer(*s.st, [&](int r, std::vector<Worker::Piece>& ps) { e->W[r]->state_pieces_of(y, pend, ps); }, false);
+        e->xfer(*s.st, [&](int r, std::vector<Worker::Piece>& ps) { e->W[r]->state_pieces_of(y, pend, ps, true); }, false);
         e->each([&](Worker* w) { w->set_slot_prev_m(y, pend ? s.st->prev_m : 0); }, "set_prev_m");
         if (y == x) e->sl[y].hist.resize(L);
         else e->sl[y].hist.assign(e->sl[x].hist.begin(), e->sl[x].hist.begin() + L);
@@ -6610,7 +6625,7 @@ static int start_begin(void* p, const int* ids, int n, int k, unsigned long long
         // wrote past the region's end into the next slot's KV / live expert-cache slots (or past the pool)
         for (Seg* g : use) e->xfer_part(*g, b, g->t0, g->t1, L);
         const bool pend = s.st->pend;
-        e->xfer(*s.st, [&](int r, std::vector<Worker::Piece>& ps) { e->W[r]->state_pieces_of(y, pend, ps); }, false);
+        e->xfer(*s.st, [&](int r, std::vector<Worker::Piece>& ps) { e->W[r]->state_pieces_of(y, pend, ps, true); }, false);
         e->each([&](Worker* w) { w->set_slot_prev_m(y, pend ? s.st->prev_m : 0); }, "set_prev_m");
         e->sl[y].hist.assign(s.c->toks.begin(), s.c->toks.begin() + L);
         if (s.st == s.c->end) {  // the whole conversation continues
@@ -6652,7 +6667,7 @@ static int start_begin(void* p, const int* ids, int n, int k, unsigned long long
         e->job = [&](int r) { e->W[r]->kv_claim(L); e->W[r]->dfl_forget(y); };  // ([q35-dfl-ctx])
         e->run("acquire_slot");
         e->xfer_part(*pn.kv, e->sl[y].base, 0, L, L);
-        e->xfer(*pn.st, [&](int r, std::vector<Worker::Piece>& ps) { e->W[r]->state_pieces_of(y, false, ps); }, false);
+        e->xfer(*pn.st, [&](int r, std::vector<Worker::Piece>& ps) { e->W[r]->state_pieces_of(y, false, ps, true); }, false);
         e->each([&](Worker* w) { w->set_slot_prev_m(y, 0); }, "set_prev_m");
         e->sl[y].hist.assign(pn.toks.begin(), pn.toks.end());
         target = new_conv(nullptr);
@@ -7728,7 +7743,7 @@ static int spec_step_impl(void* p, int* out) {
 // per call instead of once per step. A slot stops early at an end token, its limit (qe_set_limit), a stop risk
 // (qe_set_no_ahead: one step, the last is undoable as in TP), 64 tokens, or when its region has no room for more rows.
 static int brows(FE* e, const Slot& q, int kb, int& lim, int nrun);
-static void brows_fit(std::vector<int>& rows, std::vector<int>& lims, int kb);
+static void brows_fit(std::vector<int>& rows, std::vector<int>& lims, int kb, int n);
 
 namespace {
 struct LkStats {
@@ -7840,7 +7855,7 @@ static void ppb_step(FE* e, const std::vector<int>& run, std::vector<int> lims, 
                 g_lkst.upload_bytes += (unsigned long long)h.size() * sizeof(int) * (unsigned long long)e->ng;
             }
             for (int j = 0; j < nr; j++) rows[j] = brows(e, e->sl[run[j]], kb, lims[j], nr);
-            brows_fit(rows, lims, kb);
+            brows_fit(rows, lims, kb, 0);  // (mode B: DECM rows)
         }
         for (int j = 0; j < nr; j++) {
             Slot& q = e->sl[run[j]];
@@ -7932,7 +7947,7 @@ static void ppb_step(FE* e, const std::vector<int>& run, std::vector<int> lims, 
             g_lkst.upload_bytes += (unsigned long long)h.size() * sizeof(int) * (unsigned long long)e->ng;
         }
         for (int j = 0; j < nr; j++) rows[j] = brows(e, e->sl[run[j]], kb, lims[j], nr);
-        brows_fit(rows, lims, kb);
+        brows_fit(rows, lims, kb, 0);  // (mode B: DECM rows)
     }
     e->ppb->srv_decode(run, bases, lims, kb, R, cont, nullptr, &bad, pplk ? &rows : nullptr, pplk ? &lkm : nullptr);
     for (int j = 0; j < nr; j++)  // non-finite rows: only their slots fail
@@ -8033,11 +8048,11 @@ static void force_took(FE* e, Slot& q, int slot, const int* t, int n) {
 // returns true when a slot's cut token ended its tokens ([q4-tc-batch]: no step launched ahead then)
 static bool bapply(FE* e, const int* grun, const int* glim, const int* gidx, int nr, const std::vector<int>& o,
                    const std::vector<int>& c, int* out, int* cnt) {
-    if (const unsigned bad = e->take_nf()) {  // rows with non-finite values: their sequences fail, the others go on
+    if (const unsigned long long bad = e->take_nf()) {  // rows with non-finite values: their sequences fail, the others go on
         for (int j = 0; j < nr; j++) {
             const int r0 = e->W[0]->batch_row0(j);
-            const unsigned rows = (glim[j] + 1 >= 32 ? ~0u : ((1u << (glim[j] + 1)) - 1)) << r0;
-            if (r0 < 32 && (bad & rows)) e->fault(grun[j], "batch step", (int)e->sl[grun[j]].hist.size());
+            const unsigned long long rows = guard_rows(r0, glim[j]);  // ([scale-m64] 64-bit: up to 64 rows)
+            if (bad & rows) e->fault(grun[j], "batch step", (int)e->sl[grun[j]].hist.size());
         }
     }
     const int kb = e->W[0]->batch_rps() - 1;
@@ -8107,7 +8122,7 @@ static int brows(FE* e, const Slot& q, int kb, int& lim, int nrun) {
     static const int l0 = env_int("FLASH_BLK_L0", 0);
     int L = q.blk;
     if (e->ppb) {
-        const int cap = lkb::cap(MAXM, nrun, kb);
+        const int cap = lkb::cap(DECM, nrun, kb);
         if (L > cap) L = cap;
     }
     if (l0 > 0) L = std::min(L, q.blk_full ? std::max(l0, 2 * q.blk_last) : l0);
@@ -8121,8 +8136,22 @@ static int brows(FE* e, const Slot& q, int kb, int& lim, int nrun) {
     lim = L;
     return 1 + std::max(kb, L);
 }
-// the rows of all segments within MAXM: the longest lookup segments shrink first (down to kb + 1)
-static void brows_fit(std::vector<int>& rows, std::vector<int>& lims, int kb) { lkb::fit(rows, lims, kb, MAXM); }
+// [scale-m64] rows of one batched launch of n sequences: DECM (the decode kernels) up to DECM / 2 sequences, so steps of
+// <= 16 sequences keep their shapes (lookup drafts included); more sequences: FLASH_BATCH_ROWS (Qwen4 default MAXM: the
+// rows past DECM run on the row-generic kernels; Flash-Next default DECM, not measured there)
+static int brows_max(int n) {
+    // (review M2) the batch-invariant mode (FLASH_MOE_DN_FX / FLASH_ATTN_CHUNK: a row's result must not depend on the
+    // step's row count) keeps DECM rows: the wide path's gathered MoE and pf2 HC are not batch-invariant
+    static const bool binv = env_int("FLASH_MOE_DN_FX", env_int("FLASH_ATTN_CHUNK", 0)) != 0;
+#ifdef QE_Q35
+    static const int br = binv ? DECM : std::clamp(env_int("FLASH_BATCH_ROWS", MAXM), DECM, MAXM);
+#else
+    static const int br = binv ? DECM : std::clamp(env_int("FLASH_BATCH_ROWS", DECM), DECM, MAXM);
+#endif
+    return n > DECM / 2 ? br : DECM;
+}
+// the rows of all segments within the launch's budget: the longest lookup segments shrink first (down to kb + 1)
+static void brows_fit(std::vector<int>& rows, std::vector<int>& lims, int kb, int n) { lkb::fit(rows, lims, kb, brows_max(n)); }
 // [qfn-bdec4-ahead] after a batched step of every listed slot in one launch: queue the next one now, so the GPU runs it
 // while the caller handles these tokens (the c=1 lookahead of spec_step_impl for batched steps). Not after an end token,
 // at a reply's limit, when a stop string may begin in this step (qe_set_no_ahead; [q4-stop-ahead]: a slot with stop
@@ -8132,7 +8161,7 @@ static void brows_fit(std::vector<int>& rows, std::vector<int>& lims, int kb) { 
 static void bahead(FE* e, const int* slots, int n, int kb, const int* out, const int* cnt) {
     static const bool on = env_int("FLASH_BLOOKAHEAD", 1) != 0;
     // (the per-slot stop-string flag only: the engine-wide no_ahead belongs to the single-sequence path, review L3)
-    if (!on || !e->lookahead || e->ppb || kb <= 0 || !pf_ahead_ok(e) || n > MAXM / (kb + 1)) return;
+    if (!on || !e->lookahead || e->ppb || kb <= 0 || !pf_ahead_ok(e) || n > brows_max(n) / (kb + 1)) return;
     // every decoding slot is in this list: another slot's single step would drop the launched batch each round (review M2)
     for (size_t s = 0; s < e->sl.size(); s++) {
         const Slot& q = e->sl[s];
@@ -8155,7 +8184,7 @@ static void bahead(FE* e, const int* slots, int n, int kb, const int* out, const
             fcap(e, q, lims[i]);
         }
     }
-    brows_fit(rows, lims, kb);
+    brows_fit(rows, lims, kb, n);
     // [q4-stop-ahead] a slot with stop strings: its next drafts to the host with the step. (review M1 / L4) long lookup
     // rows go ahead too: qe_drafts returns all the drafts its next step may verify (dr_n)
     bool bw = false;
@@ -8183,6 +8212,12 @@ static void bahead(FE* e, const int* slots, int n, int kb, const int* out, const
     e->bin_rows = rows;
 }
 
+// [scale-wide] default of FLASH_BATCH_WIDE (qe_step_batch)
+#ifdef QE_Q35
+constexpr int kBatchWideDefault = 1;
+#else
+constexpr int kBatchWideDefault = 0;
+#endif
 void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
     FE* e = (FE*)p;
     CpHostHold cp_hold(e, -1, "a batched step");  // [win-d3-excl]
@@ -8212,7 +8247,7 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
         return;
     }
     if (!e->ppb) e->drain();  // (mode B: the persistent pipeline goes on; whatever needs the stages settles it)
-    CHECK(n >= 1 && n <= MAXM, "flash step_batch: %d slots", n);
+    CHECK(n >= 1 && n <= kMaxSlots, "flash step_batch: %d slots", n);  // ([scale-m64] review L4: segments, not rows)
     {  // a slot listed twice: it steps once (its tokens at its first entry, the repeats get none) instead of reaching
        // batch_launch's one-segment-per-slot CHECK (rel136_fixes review L1: refuse at the API, keep the CHECK as a backstop)
         bool dup = false;
@@ -8235,11 +8270,17 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
             return;
         }
     }
-    // drafts per sequence: as the single path, at most MAXM rows in all (FLASH_BATCH_K caps them). [qfn-ttft-seats32] more
-    // than MAXM / 2 sequences (TP): groups of <= MAXM / 2 sequences, one batched launch each, so that every sequence keeps
-    // a draft row (one launch of n > MAXM / 2 sequences would have none)
+    // drafts per sequence: as the single path, at most rmax rows in all ([scale-m64] brows_max) (FLASH_BATCH_K caps them). [qfn-ttft-seats32] more
+    // than rmax / 2 sequences (TP): groups of <= rmax / 2 sequences, one batched launch each, so that every sequence keeps
+    // a draft row (one launch of n > rmax / 2 sequences would have none)
     static const int kcap = env_int("FLASH_BATCH_K", 64);
-    const int ngrp = e->k > 0 && !e->ppb && n > MAXM / 2 ? (n + MAXM / 2 - 1) / (MAXM / 2) : 1;
+    // [scale-wide] more than rmax / 2 sequences (only with FLASH_BATCH_ROWS=32 on Qwen4: 32 slots, 64 rows by default): one
+    // launch of n <= rmax rows without drafts instead of groups of rmax / 2 sequences with one draft each. FLASH_BATCH_WIDE=0:
+    // the groups as before
+    static const bool wide = env_int("FLASH_BATCH_WIDE", kBatchWideDefault) != 0;
+    const int rmax = e->ppb ? DECM : brows_max(n);  // [scale-m64] rows of one launch
+    const bool wide1 = wide && e->k > 0 && !e->ppb && n > rmax / 2;
+    const int ngrp = !wide1 && e->k > 0 && !e->ppb && n > rmax / 2 ? (n + rmax / 2 - 1) / (rmax / 2) : 1;
     const int gmax = (n + ngrp - 1) / ngrp;
 #ifdef QE_Q35
     // [q35-bk1] Qwen4-35B on 1 card: one draft per sequence from 4 decoding sequences (n=4 k=1 +3.2 %, n=8 +1.6 %,
@@ -8249,7 +8290,7 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
     static const int k1n = env_int("FLASH_BATCH_K1_N", 0);
 #endif
     const int kc1 = k1n > 0 && n >= k1n ? 1 : kcap;
-    const int kb = e->k > 0 ? std::max(0, std::min({e->k, MAXM / gmax - 1, kc1})) : 0;
+    const int kb = e->k > 0 ? std::max(0, std::min({e->k, rmax / gmax - 1, kc1})) : 0;
     std::vector<int> run, lims, idx;
     // [q4-grammar-batch] grammar-constrained slots step in the batched launch: their segment verifies the caller's planned
     // drafts (spec_io[16..]) with its mask rows (mask_buffer) applied per row in the batch head; the slot is never launched
@@ -8327,14 +8368,14 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
     }
     if (run.empty()) return;
     // [q35-lookup] uneven rows only in one launch (several groups: every segment k + 1 rows, as before)
-    if ((int)run.size() > std::max(1, MAXM / (kb + 1)) || e->ppb)
+    if ((int)run.size() > std::max(1, rmax / (kb + 1)) || e->ppb)
         for (size_t j = 0; j < run.size(); j++) {
             rows[j] = kb + 1;
             const Slot& q = e->sl[run[j]];
             lims[j] = q.remain > 0 ? std::min(kb, q.remain - 1) : kb;
             fcap(e, q, lims[j]);
         }
-    else brows_fit(rows, lims, kb);
+    else brows_fit(rows, lims, kb, n);
     for (size_t j = 0; j < run.size(); j++)  // [q4-grammar-batch] a constrained segment: k + 1 rows, its planned drafts
         if (e->sl[run[j]].con) { rows[j] = kb + 1; lims[j] = conlim(run[j]); }
     if (kb > 0 && e->W[0]->batch_lookup())  // batched lookup: the histories of slots whose tokens changed outside batched steps ([k0-batch-bug] F3: not at k = 0)
@@ -8396,7 +8437,7 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
     for (size_t s = 0; s < e->sl.size(); s++) bases[s] = e->sl[s].base;
     prof_steps_tick();
     // one launch of at most MAXM / (kb + 1) sequences ([qfn-ttft-seats32]: more run as groups of near-equal size, in order)
-    const int per = std::max(1, MAXM / (kb + 1));
+    const int per = std::max(1, rmax / (kb + 1));
     const int nall = run.size(), ng2 = (nall + per - 1) / per;
     bool cut = false;  // [q4-tc-batch] a slot's tokens ended at its cut token: nothing launched ahead
     for (int g = 0, j0 = 0; g < ng2; g++) {

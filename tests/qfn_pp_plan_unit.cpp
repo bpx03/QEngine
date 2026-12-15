@@ -453,6 +453,8 @@ int main(int argc, char** argv) {
             EXPECT(pick_par(q).par == base);
             // the fit: identical to the formula of the context fit, and what it means on known boxes
             EXPECT(std::abs(tp_fixed_need(3, 16, 262144) - (1.58e9 + 5.46e9 / 3 + 15 * 0.206e9 / 3 + 24.8e3 * 262144 / 3 + 0.9e9)) < 1.0);
+            EXPECT(std::abs(tp_fixed_need(1, 32, 262144, true) - (tp_fixed_need(1, 32, 262144) - 31 * 0.0315e9)) < 1.0);  // ([scale-s16] r2 L2)
+            EXPECT(tp_fixed_need(3, 16, 262144, false) == tp_fixed_need(3, 16, 262144));  // (fp32: unchanged)
             EXPECT(tp_fixed_need(4, 6, 262144) < 16e9);   // #12: 4 x 16 GB at the reporter's shape, which loads
             EXPECT(tp_fixed_need(4, 16, 262144) < 8e9);   // the formula alone cannot tell #9: 20 GB cards fit it, yet refused a block
             EXPECT(tp_fixed_need(4, 16, 262144) > 4e9);   // cards this small keep mode B
@@ -817,6 +819,18 @@ int main(int argc, char** argv) {
             EXPECT(smaller_card({24 * GiB}) == 0);
             EXPECT(small_plain_tp(Par::TP, false) && small_plain_tp(Par::AUTO, false) && !small_plain_tp(Par::PP_PREFILL, false));
             EXPECT(!small_plain_tp(Par::PP, false) && !small_plain_tp(Par::TP, true));
+            // [scale-wide] 32 slots: Qwen4, 2 cards >= 22 GiB, TP decode, no FLASH_MAX_SEQS
+            EXPECT(wide_slots(true, 2, 23.6, true, false) == 32 && wide_slots(true, 3, 23.6, true, false) == 0);
+            EXPECT(!wide_slots(false, 2, 23.6, true, false) && wide_slots(true, 1, 23.6, true, false) == 24 && !wide_slots(true, 1, 15.6, true, false));  // ([scale-c1-24] 1 card of 24 GB: 24)
+            EXPECT(wide_slots(true, 1, 23.6, true, false, false, 262144, true) == 32 && wide_slots(true, 2, 23.6, true, false, false, 262144, true) == 32);  // ([scale-c1f16] fp16 slot state: 1 card 32)
+            EXPECT(!wide_slots(true, 1, 23.6, true, false, false, 524288, true));  // (still 16 above the default context)
+            EXPECT(wide_slots(true, 1, 22.0, true, false) == 24 && !wide_slots(true, 1, 21.99, true, false) && !wide_slots(true, 1, 23.6, true, true));  // (review L1)
+            EXPECT(!wide_slots(true, 1, 23.6, true, false, true) && !wide_slots(true, 1, 23.6, false, false));
+            EXPECT(wide_slots(true, 1, 23.6, true, false, false, 262144) == 24 && !wide_slots(true, 1, 23.6, true, false, false, 524288));  // (review M1)
+            EXPECT(wide_slots(true, 2, 23.6, true, false, false, 1048576) == 32);  // (2 cards: not bound by the context)
+            EXPECT(!wide_slots(true, 2, 15.6, true, false) && !wide_slots(true, 2, 23.6, false, false) && !wide_slots(true, 2, 23.6, true, true));
+            EXPECT(wide_slots(true, 2, 22.0, true, false) && !wide_slots(true, 2, 21.99, true, false));  // (review nit: the boundary)
+            EXPECT(!wide_slots(true, 2, 23.6, true, false, true));  // (review M3) a mixed-replica worker keeps 16 slots
             EXPECT(small_par_override(Par::PP, true) == Par::TP && small_par_override(Par::PP, false) == Par::PP);
             EXPECT(small_par_override(Par::TP, true) == Par::TP && small_par_override(Par::PP_PREFILL, true) == Par::PP_PREFILL);
             EXPECT(dfl_default_of(false, false) == 1 && dfl_default_of(true, false) == 0 && dfl_default_of(true, true) == 1);

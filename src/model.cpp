@@ -1236,6 +1236,7 @@ float* Worker::load_f32(const SafeTensors& st, const std::string& name, int b, i
 void Worker::load(const SafeTensors& st, const SafeTensors* mtp_st, const bf16* embed_mapped) {
     CUDA_CHECK(cudaSetDevice(device));
     gemv_workspace_init();  // wide-GEMV scratch (also counted before slot planning)
+    if (dec_d8_min() > 0) gemm_d8_prepare();  // [q27-rows review L1 / L5] d8 workspaces (~10 MB) before the KV pool is sized
     // ~7 MB of VRAM per decode-step graph; GPU headroom after the slots is ~1 GB on a card
     // that also drives a desktop
     spec_graphs_.cap = env_int("QE_GRAPHS_SPEC", 64);
@@ -2053,6 +2054,10 @@ void Worker::run_g_(int m, bool logits) {
 
 void Worker::forward(int m, bool logits, bool spec) {
     snap_join();  // [q27-snapasync]
+    // [q27-rows] test only (QE_TEST_D8_PF=1): a 17..48-row prompt chunk runs the batched step's matmul rules (row cap 64:
+    // d8 / H16 as mm4 picks them), for a teacher-forced KL of the batched-path numerics
+    static const int test_d8_pf = env_int("QE_TEST_D8_PF", 0);
+    RowsCap test_cap(rows_cap_, test_d8_pf && !spec && m >= 17 && m <= 48 ? kMaxBatchRows : rows_cap_);
     const int H = c_.hidden, I = p_.inter.size();
     const float eps = c_.eps;
     cudaStream_t st = stream;
@@ -2464,6 +2469,7 @@ void Worker::dec_gemm_warm(int) {
     const int H = c_.hidden, I = p_.inter.size();
     int t = kMaxBatchRows;
     cudaStream_t st = stream;
+    if (dec_d8_min() > 0) gemm_d8_prepare();  // [q27-rows] its workspaces (no allocation inside a capture)
     auto run = [&](const W4& w, const bf16* x) {
         if (w.glu) gemm_w4(w, x, w.k, reinterpret_cast<float*>(act_), w.n / 2, t, st);
         else gemm_w4(w, x, w.k, w.k == H ? proj_ : partial_, w.k == H ? proj_ld_ : H, t, st);
@@ -3482,7 +3488,18 @@ void Worker::head4(const bf16* x, int m, unsigned long long full) {
     const int V = p_.vocab.size(), H = c_.hidden;
     // the INT4 screen on the GEMV at every row count (review M3: >= 33 rows used to take the prefill GEMM, whose tuner
     // is skipped inside a capture; the rows stay independent of their batch partners)
-    if (h16_) {  // (33..64 rows: two 32-row passes; one GEMM pass measured level, [q27-head4r-gemm])
+    // [q27-rows] batched passes of >= QE_DEC_D8 rows: the screen on the W4A8 decode GEMM (one weight read; rows above
+    // gemm_d8_max_rows in two halves); a row's screen values depend only on the row (per-token quantization, sum order
+    // fixed by the shape)
+    const int mh = m > gemm_d8_max_rows() ? m / 2 : m;
+    // (gemm_d8_uniform: every row count runs on the same grid, so a row's values do not depend on its batch)
+    if (h16_ && rows_cap_ > kMaxGemvW4Tokens && dec_d8_min() > 0 && mh >= dec_d8_min() &&
+        (m == mh || m - mh >= dec_d8_min()) && gemm_d8_ok(lm_head4_, mh) && gemm_d8_ok(lm_head4_, m == mh ? mh : m - mh) &&
+        gemm_d8_uniform()) {
+        gemm_d8_drop();
+        gemm_d8(lm_head4_, x, H, logits_, V, mh, stream);
+        if (m > mh) gemm_d8(lm_head4_, x + (size_t)mh * H, H, logits_ + (size_t)mh * V, V, m - mh, stream);
+    } else if (h16_) {  // (33..64 rows: two 32-row passes)
         xh_pack(x, H, H, m, xh_tmp_, H, stream);
         gemv_w4h(lm_head4_, xh_tmp_, H, logits_, V, m, stream);
     } else {

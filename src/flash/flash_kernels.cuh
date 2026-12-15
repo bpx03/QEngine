@@ -3378,6 +3378,107 @@ __global__ void __launch_bounds__(1024) k_idx_sel1(const float* __restrict__ sco
         }
     }
 }
+// [pfs-sel1s] k_idx_sel1 with one pass over the row's scores in global memory (at 128K a 512-row launch re-read ~64 MB of
+// scores 5 times from DRAM: 313 us per call). The first pass keeps the keys' top 16 bits in shared memory (2 bytes per
+// block; rows of up to `cap` blocks) and the top-byte histogram; the second digit comes from the shared copy; only the
+// blocks whose top 16 bits equal the threshold's prefix re-read their full key (a gather) for the low two digits; the
+// ordered compaction tests top16 > prefix from shared memory and gathers the full key only on equality. Same radix
+// digits (radix_digit_w), so the same threshold, the same ordered list: bit-identical. Rows past `cap`: the k_idx_sel1
+// passes. Dynamic shared memory: cap * 2 bytes.
+__global__ void __launch_bounds__(1024) k_idx_sel1s(const float* __restrict__ scores, const int* __restrict__ pos0, Plan p, int lbmax,
+                                                    const __grid_constant__ Xchg xc, int* __restrict__ sel, int* __restrict__ nsel, int cap) { QE_IDLE_PROBE_SITE;
+    extern __shared__ unsigned short h16[];
+    __shared__ unsigned hist[256];
+    __shared__ int s_cnt;
+    __shared__ int wcnt[32];
+    __shared__ unsigned s_digit, s_rem;
+    const int t = blockIdx.x;
+    if (threadIdx.x == 0) s_cnt = 0;
+    const int pos = *pos0 + t, nbg = (pos + 1) / IDX_R;
+    const float* sr = scores + (size_t)t * lbmax;
+    if (nbg > IDX_TOPB) {
+        const int nlb = owned_upto(p, IDX_R * nbg - 1) / IDX_R;
+        const bool sm = nlb <= cap;
+        unsigned thr = 0u;
+        if (nlb > IDX_TOPB) {
+            unsigned prefix = 0u, mask = 0u, k = IDX_TOPB;
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                for (int i = threadIdx.x; i < 256; i += blockDim.x) hist[i] = 0u;
+                __syncthreads();
+                if (!sm) {  // (long rows: the k_idx_sel1 pass)
+                    for (int i = threadIdx.x; i < nlb; i += blockDim.x) {
+                        const unsigned kk = fkey(sr[i]);
+                        if ((kk & mask) == prefix) atomicAdd(&hist[(kk >> shift) & 255u], 1u);
+                    }
+                } else if (shift == 24) {  // the one full pass: top 16 bits kept
+                    for (int i = threadIdx.x; i < nlb; i += blockDim.x) {
+                        const unsigned kk = fkey(sr[i]);
+                        h16[i] = (unsigned short)(kk >> 16);
+                        atomicAdd(&hist[kk >> 24], 1u);
+                    }
+                } else if (shift == 16) {
+                    for (int i = threadIdx.x; i < nlb; i += blockDim.x) {
+                        const unsigned hk = (unsigned)h16[i] << 16;
+                        if ((hk & mask) == prefix) atomicAdd(&hist[(hk >> 16) & 255u], 1u);
+                    }
+                } else {  // low digits: only the blocks with the prefix's top 16 bits read their key again
+                    const unsigned p16 = prefix >> 16;
+                    for (int i = threadIdx.x; i < nlb; i += blockDim.x) {
+                        if (h16[i] != p16) continue;
+                        const unsigned kk = fkey(sr[i]);
+                        if ((kk & mask) == prefix) atomicAdd(&hist[(kk >> shift) & 255u], 1u);
+                    }
+                }
+                __syncthreads();
+                if (threadIdx.x < 32) radix_digit_w(hist, k, &s_digit, &s_rem);
+                __syncthreads();
+                prefix |= s_digit << shift;
+                mask |= 255u << shift;
+                k = s_rem;
+                __syncthreads();
+            }
+            thr = prefix;
+        }
+        __syncthreads();
+        const unsigned t16 = thr >> 16;
+        const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nw = blockDim.x >> 5;
+        for (int b0 = 0; b0 < nlb; b0 += blockDim.x) {
+            const int i = b0 + threadIdx.x;
+            bool f = false;
+            if (i < nlb) {
+                if (!sm || nlb <= IDX_TOPB) f = fkey(sr[i]) >= thr;
+                else {
+                    const unsigned hh = h16[i];
+                    f = hh > t16 || (hh == t16 && fkey(sr[i]) >= thr);
+                }
+            }
+            const unsigned bal = __ballot_sync(0xffffffffu, f);
+            if (lane == 0) wcnt[wid] = __popc(bal);
+            __syncthreads();
+            int base = s_cnt;
+            for (int w = 0; w < wid; w++) base += wcnt[w];
+            if (f) {
+                const int j = base + __popc(bal & ((1u << lane) - 1u));
+                if (j < lbmax) sel[(size_t)t * lbmax + j] = i;
+            }
+            __syncthreads();
+            if (threadIdx.x == 0) for (int w = 0; w < nw; w++) s_cnt += wcnt[w];
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) nsel[t] = min(s_cnt, lbmax);
+    } else if (threadIdx.x == 0) {
+        nsel[t] = -1;
+    }
+    if (threadIdx.x == 0) {  // the exchange counter as k_idx_select (seq + 1 once per launch)
+        const unsigned s = *xc.seq + 1;
+        __threadfence();
+        if (atomicAdd(xc.done, 1u) == gridDim.x - 1) {
+            *xc.done = 0;
+            *xc.seq = s;
+            __threadfence();
+        }
+    }
+}
 // gate counters of KV streaming (FLASH_SELWIN, debug): per call (one layer of one forward) the selected blocks of
 // the rows vs windows of the last 8K / 16K / 32K positions, and the union of the call's blocks vs a recency cache
 // (block stamped with the call id of its last use; miss = not used in the last H calls of this layer). One block.
@@ -5492,8 +5593,8 @@ __global__ void k_qsa_comb(const float* __restrict__ all, int ngpu, int m, const
 __global__ void k_route(const float* __restrict__ lg, int m, const int* __restrict__ gmap, const char* __restrict__ groups,
                         MoeJob* __restrict__ jobs, float* __restrict__ jw, int* __restrict__ njobs) { QE_IDLE_PROBE_SITE;
     __shared__ float red[32];
-    __shared__ float wsel[MAXM][TOPK];
-    __shared__ int isel[MAXM][TOPK];
+    __shared__ float wsel[DECM][TOPK];
+    __shared__ int isel[DECM][TOPK];
     __shared__ float bv[16];
     __shared__ int bi[16];
     __shared__ int cnt[NE + 1];
@@ -5595,22 +5696,22 @@ __global__ void __launch_bounds__(NE) k_route2(const float* __restrict__ lg, int
                                                 int ndev = 1 << 30, unsigned* __restrict__ coldcnt = nullptr) { QE_IDLE_PROBE_SITE;
     __shared__ float cv[NWE][TOPK];
     __shared__ int ci[NWE][TOPK];
-    __shared__ float wsel[MAXM][TOPK];
-    __shared__ int isel[MAXM][TOPK];
+    __shared__ float wsel[DECM][TOPK];
+    __shared__ int isel[DECM][TOPK];
     __shared__ int hitm[NE];
     __shared__ int wtot[NWE];
     const int e = threadIdx.x, warp = e >> 5, lane = e & 31;
     int gm[NGRP];
 #pragma unroll
     for (int g = 0; g < NGRP; g++) gm[g] = gmap[e * NGRP + g];
-    float xs[MAXM];
+    float xs[DECM];
 #pragma unroll
-    for (int t = 0; t < MAXM; t++) {
+    for (int t = 0; t < DECM; t++) {
         xs[t] = 0.f;
         if (t < m)
             for (int sp = 0; sp < nsplit; sp++) xs[t] += lg[((size_t)sp * MAXM + t) * RROWS + e];
     }
-    __shared__ float shw[MAXM];
+    __shared__ float shw[DECM];
     __shared__ int shg[NGRP];
     if (e < m) {  // shared expert gate of row e
         float x = 0.f;
@@ -5623,7 +5724,7 @@ __global__ void __launch_bounds__(NE) k_route2(const float* __restrict__ lg, int
     for (int t = 0; t < m; t++) {
         float x = 0.f;
 #pragma unroll
-        for (int tt = 0; tt < MAXM; tt++) if (tt == t) x = xs[tt];
+        for (int tt = 0; tt < DECM; tt++) if (tt == t) x = xs[tt];
         // per warp: top-10 by redux.sync max on order-preserving keys; ties -> lowest lane (= lowest index)
         unsigned key = fkey(x);
         for (int k = 0; k < TOPK; k++) {
@@ -5712,7 +5813,7 @@ __global__ void __launch_bounds__(NE) k_route2(const float* __restrict__ lg, int
 // (k_route3: not launched; like k_route it builds jobs without flash.h grp_job: no cold groups, no INT8 shared records)
 // Router v3: one block per row computes the row's top-10 (per-warp redux.sync top-10, then the 160 candidates are
 // ranked in parallel: rank = #candidates with a larger key or an equal key and a lower index); the last block to
-// finish builds the jobs of all rows (as k_route2). sel: global scratch [MAXM][TOPK] (idx, weight), cnt: arrival.
+// finish builds the jobs of all rows (as k_route2). sel: global scratch [DECM][TOPK] (idx, weight), cnt: arrival.
 __global__ void __launch_bounds__(512) k_route3(const float* __restrict__ lg, int m, const int* __restrict__ gmap,
                                                 const char* __restrict__ groups, MoeJob* __restrict__ jobs,
                                                 float* __restrict__ jw, int* __restrict__ njobs, int nsplit,
@@ -5760,10 +5861,10 @@ __global__ void __launch_bounds__(512) k_route3(const float* __restrict__ lg, in
     }
     __syncthreads();
     if (!s_last) return;
-    __shared__ int isel[MAXM][TOPK];
-    __shared__ float wsel[MAXM][TOPK];
+    __shared__ int isel[DECM][TOPK];
+    __shared__ float wsel[DECM][TOPK];
     __shared__ int hitm[NE];
-    __shared__ float shw[MAXM];
+    __shared__ float shw[DECM];
     __shared__ int shg[NGRP];
     __shared__ int wtot[16];
     hitm[e] = 0;
@@ -5883,13 +5984,13 @@ __global__ void __launch_bounds__(NE) k_jobs(int m, const int* __restrict__ gmap
                                               const float* __restrict__ gw, const float* __restrict__ gsh,
                                               MoeJob* __restrict__ jobs, float* __restrict__ jw, int* __restrict__ njobs,
                                               unsigned* __restrict__ coldcnt, int* __restrict__ jrow = nullptr) { QE_IDLE_PROBE_SITE;
-    __shared__ int isel[MAXM][TOPK];
-    __shared__ float wsel[MAXM][TOPK];
+    __shared__ int isel[DECM][TOPK];
+    __shared__ float wsel[DECM][TOPK];
     __shared__ int hitm[NE];
-    __shared__ float shw[MAXM];
+    __shared__ float shw[DECM];
     __shared__ int shg[NGRP];
     __shared__ int wtot[NWE];
-    constexpr int KSL = MAXM + 4;  // padded: thread e reads row e (9-word stride, conflict-free)
+    constexpr int KSL = DECM + 4;  // padded: thread e reads row e (9-word stride, conflict-free)
     __shared__ __align__(4) signed char ksel[NE][KSL];  // ksel[expert][row] = its top-k slot or -1
     const int e = threadIdx.x, warp = e >> 5, lane = e & 31;
     int gm[NGRP];
@@ -5958,7 +6059,7 @@ __global__ void __launch_bounds__(NE) k_jobs(int m, const int* __restrict__ gmap
         }
         return;
     }
-    static_assert(MAXM <= 32, "k_jobs: the row lists use one warp lane per row");
+    static_assert(DECM <= 32, "k_jobs: the row lists use one warp lane per row");
     // grouped rows: the job records per expert (thread e), then the compacted row lists by one warp per expert
     // (ballot over the m <= 32 rows keeps the row order; the same lists and weights as emit())
     __shared__ int jst[NE + 1], jct[NE + 1], hl[NE + 1], nhit;
@@ -6014,12 +6115,12 @@ __global__ void __launch_bounds__(NE) k_jobs_p(int m, const int* __restrict__ gm
                                                 const float* __restrict__ gw, const float* __restrict__ gsh,
                                                 MoeJob* __restrict__ jobs, float* __restrict__ jw, int* __restrict__ njobs,
                                                 unsigned* __restrict__ coldcnt, int* __restrict__ jrow) { QE_IDLE_PROBE_SITE;
-    __shared__ float wsel[MAXM][TOPK];
+    __shared__ float wsel[DECM][TOPK];
     __shared__ int hitm[NE];
-    __shared__ float shw[MAXM];
+    __shared__ float shw[DECM];
     __shared__ int shg[NGRP];
     __shared__ int wtot[NWE];
-    constexpr int KSL = MAXM + 4;
+    constexpr int KSL = DECM + 4;
     __shared__ __align__(4) signed char ksel[NE][KSL];
     __shared__ int jst[NE + 1], jct[NE + 1], hl[NE + 1], nhit;
     const int e = threadIdx.x, warp = e >> 5, lane = e & 31, nb = gridDim.x, b = blockIdx.x;
@@ -6953,13 +7054,13 @@ __global__ void __launch_bounds__(256) k_moe_dn_g(const MoeJob* __restrict__ job
                                                   const int* __restrict__ jrow, const __half* __restrict__ acth,
                                                   float* __restrict__ part, int m) { QE_IDLE_PROBE_SITE;
     using Acc = typename std::conditional<FX, long long, float>::type;
-    __shared__ Acc sacc[8][MAXM][16];
+    __shared__ Acc sacc[8][DECM][16];
     __shared__ float nfb;  // FX: NaN after a non-finite term (xh_flush_fx), else 0
     float nf = 0.f;
     if (threadIdx.x == 0) nfb = 0.f;
     const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nwarps = 8;
     const int g = lane >> 2, t4 = lane & 3;
-    for (int i = threadIdx.x; i < 8 * MAXM * 16; i += 256) (&sacc[0][0][0])[i] = 0;
+    for (int i = threadIdx.x; i < 8 * DECM * 16; i += 256) (&sacc[0][0][0])[i] = 0;
     QE_NF4_TABLE_NOSYNC;
     __syncthreads();
     const int nj = *njobs;
@@ -8986,7 +9087,7 @@ __global__ void k_spin(unsigned ns) { QE_IDLE_PROBE_SITE;  // debug: delay a str
 __global__ void k_possub(int* __restrict__ out, const int* __restrict__ pos, int n) { QE_IDLE_PROBE_SITE;
     // strided: n = PFM / 32 = 64 entries at PFM 2048 (one 32-thread block wrote only 0..31: rows 1024-2047 of a chunk
     // ran the indexer / attention at positions 0..1023 of the chunk; review H2)
-    for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = *pos + i * MAXM;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = *pos + i * DECM;  // ([scale-m64] DECM-row sub-chunks)
 }
 
 }  // namespace flash
