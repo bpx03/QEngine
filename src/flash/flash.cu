@@ -6,6 +6,7 @@
 #include "../drv_gate.h"
 #define QE_FLASH_DEV_TU  // [q35-int6-rev L4] the one TU whose c_grp_bytes is set (flash.h)
 #include "flash.h"
+#include "flash_ycond.h"
 #include "pp_plan.h"
 #include "../slot_policy.h"
 #include "../lk_budget.h"
@@ -405,7 +406,11 @@ char* pin_host(const void* src, size_t n, int threads, bool chunked, const std::
         if (nt_ == 1) KERNEL<1><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                            \
         else if (nt_ == 2) KERNEL<2><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                       \
         else if (nt_ == 3) KERNEL<3><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                       \
-        else KERNEL<4><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                                     \
+        else if (nt_ == 4) KERNEL<4><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                       \
+        else if (nt_ == 5) KERNEL<5><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                       \
+        else if (nt_ == 6) KERNEL<6><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                       \
+        else if (nt_ == 7) KERNEL<7><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                       \
+        else KERNEL<8><<<GRID, BLOCK, 0, st_>>>(__VA_ARGS__);                                     \
     } while (0)
 // decode attention: key tiles per used split (FLASH_ATTN_DMIN; 0: always all dec_split_ splits). Only for launches of
 // more than one wave (NKV x rows x splits blocks > 2 per SM: batched steps, lookup steps): there the unused splits of
@@ -2649,7 +2654,24 @@ long long kv_ram_tokens() {
     return std::max(0LL, (long long)x);
 }
 
+static void dn_g_attrs(int dev) {
+    static char done[64];
+    if (dev < 0 || dev >= 64 || done[dev]) return;
+    done[dev] = 1;
+    const auto set = [](const void* f, size_t b) {
+        cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)b);
+    };
+    set((const void*)k_moe_dn_g<true, 0>, dn_g_smem<true, 0>());
+    set((const void*)k_moe_dn_g<false, 0>, dn_g_smem<false, 0>());
+    set((const void*)k_moe_dn_g<true, 1>, dn_g_smem<true, 1>());
+    set((const void*)k_moe_dn_g<false, 1>, dn_g_smem<false, 1>());
+    set((const void*)k_moe_dn_g<true, 4>, dn_g_smem<true, 4>());
+    set((const void*)k_moe_dn_g<false, 4>, dn_g_smem<false, 4>());
+    set((const void*)k_moe_dn_g<true, 5>, dn_g_smem<true, 5>());
+    set((const void*)k_moe_dn_g<false, 5>, dn_g_smem<false, 5>());
+}
 void Worker::alloc_full(Layer& L) {
+    dn_g_attrs(dev_);
     if (kvs_) {  // KV streaming: device K / V = block cache (P blocks) + expert-cache tail, host rows of the whole pool
         L.kc = (uint8_t*)dalloc((size_t)srows_ * NKV * kv_hb());
         L.vc = (uint8_t*)dalloc((size_t)srows_ * NKV * kv_hb());
@@ -3735,7 +3757,7 @@ void Worker::alloc_state() {
         hd_ = (int*)dalloc((size_t)(max_ctx_ + 64) * 4);
         hn_d_ = (int*)dalloc(4);
         lkbest_ = (unsigned long long*)dalloc(8);
-        lk_ = (int*)dalloc(64 * 4);
+        lk_ = (int*)dalloc((size_t)kLkWords * 4);
         lkrg_ = (int*)dalloc(2 * 4);
         // FLASH_LK_REGION=1: region-aware policy: tool call / code nmin 3, L = clamp(l, 4, 16);
         // text nmin 12, L = clamp(l / 2, 4, 8); FLASH_LK_RP=8 comma values override (beta x4)
@@ -7017,7 +7039,11 @@ static void hcu_rows(const HcW& w, const __half* hh, const float* rinv, const fl
 
 void Worker::hc_read(const HcW& w, int m, bool inject) {
     static const bool fuse = env_int("FLASH_HCW", 0);  // measured slower (extra y loads in k_hcd)
-    const bool hcs = hcs_ && w.uq && m <= DECM;  // split decode HC down: the pending residual update is fused in
+    static const int hc_dec_raw = env_int("FLASH_HC_DEC_MAX", 32);
+    const int hc_dec_max = ycond::ceiling(hc_dec_raw, MAXM);
+    const ycond::Plan yc = ycond::plan(m, hc_dec_max, w.uq, hcs_, fuse, R2_ != nullptr);
+    const bool hcs = yc.hcs;
+
     SteerArg sfa;  // a pending layer-output steering fused into the mid kernel, else applied separately first
     if (steer_pend_ >= 0) {
         static const bool fuse = env_int("FLASH_STEER_FUSE", 1);  // 0: separate kernel (check)
@@ -7028,8 +7054,9 @@ void Worker::hc_read(const HcW& w, int m, bool inject) {
             steer_flush(m);
         }
     }
-    if (!hcs && (m > DECM || !fuse || !R2_)) flush_y(m);
-    if (w.uq && m > DECM) {  // ([scale-m64] batched steps of DECM + 1 .. MAXM rows too)
+    if (yc.flush) flush_y(m);
+    if (yc.mid) {
+
         static const int v2 = env_int("FLASH_HCPF", 2);
         if (v2 == 2) {  // staged activations + K-split atomics, separate mid step
             if (detpart_) {  // deterministic: exact fixed-point K-split sums (the buffers are zeroed by the conversion)
@@ -8718,6 +8745,7 @@ void Worker::moe(Layer& L, int m) {
     static const int rks = std::clamp(env_int("FLASH_ROUTER_KS", 2), 1, 4);
     static const int ksmin = env_int("FLASH_KS_MIN_ROWS", 17);  // (16-row steps: measured level / slower, n=4 16.70 -> 16.81 ms)
     if (L.router8.q && rks > 1 && !dn_fx_ && in_batch_ && bnseg_ >= 2 && m >= std::max(9, ksmin) && m <= DECM && (rv == 4 || (rv != 2 && m > 1))) {
+
         gemv_w8_ks(L.router8, x_, H, rlog_, RROWS, m, st_, rks, (size_t)MAXM * RROWS);
         RS = rks;
     } else if (L.router8.q) { gemv_w8(L.router8, x_, H, rlog_, RROWS, m, st_); RS = 1; }
@@ -8760,12 +8788,13 @@ void Worker::moe(Layer& L, int m) {
             static const int gy1 = env_int("FLASH_MOE_GY", 320);
             k_moe_gu_g<WF><<<dim3(2 * GRP / 16, std::min(maxj, gy1 > 0 ? gy1 : maxj)), 128, 0, st_>>>(jobs_, njobs_, jrow_, jw_, xh_, acth_);
             KCHK("k_moe_gu_g");
-            if (dn_fx_) k_moe_dn_g<true, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
-            else k_moe_dn_g<false, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
+            if (dn_fx_) k_moe_dn_g<true, WF><<<H / 16, 256, dn_g_smem<true, WF>(), st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
+            else k_moe_dn_g<false, WF><<<H / 16, 256, dn_g_smem<false, WF>(), st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
             KCHK("k_moe_dn_g");
             return;
         }
         const int nt = (m + 7) / 8;
+        CHECK(nt <= 4, "FLASH_MOE_G=0 / FLASH_ROUTE=2 MoE paths handle at most 32 rows (m = %d); keep grouped routing", m);
         if (nt == 1) k_moe_gu<1, WF><<<dim3(2 * GRP / 16, maxj), 128, 0, st_>>>(jobs_, njobs_, jw_, xh_, acth_, m);
         else if (nt == 2) k_moe_gu<2, WF><<<dim3(2 * GRP / 16, maxj), 128, 0, st_>>>(jobs_, njobs_, jw_, xh_, acth_, m);
         else if (nt == 3) k_moe_gu<3, WF><<<dim3(2 * GRP / 16, maxj), 128, 0, st_>>>(jobs_, njobs_, jw_, xh_, acth_, m);
@@ -8794,8 +8823,8 @@ void Worker::moe(Layer& L, int m) {
         static const int gy = env_int("FLASH_MOE_GY", 320);  // job blocks (loop past it)
         k_moe_gu_g<<<dim3(2 * GRP / 16, std::min(maxj, gy > 0 ? gy : maxj)), 128, 0, st_>>>(jobs_, njobs_, jrow_, jw_, xh_, acth_);
         KCHK("k_moe_gu_g");
-        if (dn_fx_) k_moe_dn_g<true><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
-        else k_moe_dn_g<false><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
+        if (dn_fx_) k_moe_dn_g<true><<<H / 16, 256, dn_g_smem<true, 0>(), st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
+        else k_moe_dn_g<false><<<H / 16, 256, dn_g_smem<false, 0>(), st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
         KCHK("k_moe_dn_g");
         return;
     }
@@ -8806,7 +8835,8 @@ void Worker::moe(Layer& L, int m) {
         if (nt == 1) k_moe_dn<1, true><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_, m);
         else if (nt == 2) k_moe_dn<2, true><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_, m);
         else if (nt == 3) k_moe_dn<3, true><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_, m);
-        else k_moe_dn<4, true><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_, m);
+        else if (nt == 4) k_moe_dn<4, true><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_, m);
+        else CHECK(false, "FLASH_MOE_DN_FX handles at most 32 rows (m = %d): the fixed-point down-projection is an m <= 32 path: set FLASH_MOE_DN_FX=0 or keep m <= 32", m);
     } else if (m <= 8 && fz_take(m, H / 16))  // [q35-fzar] the tiles go to the peer as they finish
         k_moe_dn<1, false, true><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_, m, fz_);
     else
@@ -9470,7 +9500,7 @@ void Worker::head(int m, int* dst, bool draft) {  // lm_head (vocab slice) + dis
     if (draft && conf_head_) {  // [qfn-mtp-conf] + p(top-1) per row -> dconf_ (same token as argmax_local / final)
         k_argmax_conf_local<<<m, 1024, 0, st_>>>(logits_, w.n, cpairs_, map, draft && dlm_.q ? dlm_real_ : w.n);
         allgather_small(cpairs_, 4 * m, cpairs_all_, comm_, p_.rank, ctr_, st_);
-        k_argmax_conf_final<<<1, 32, 0, st_>>>(cpairs_all_, p_.ngpu, m, dst, dconf_);
+        k_argmax_conf_final<<<1, m > 32 ? 64 : 32, 0, st_>>>(cpairs_all_, p_.ngpu, m, dst, dconf_);
         KCHK("draft head conf");
     } else {
     argmax_local(logits_, w.n, m, 0, pairs_, st_, map);
@@ -12834,7 +12864,7 @@ void Worker::lk_scan_emit() {
             *lkdiff_ = 0;
         }
         allgather_small(reinterpret_cast<const float*>(lk_), kLkWords, lkall_, comm_, p_.rank, ctr_, st_);
-        k_lk_agree<<<1, 32, 0, st_>>>(lkall_, kLkWords, p_.ngpu, lk_, lkdiff_);
+        k_lk_agree<<<1, 128, 0, st_>>>(lkall_, kLkWords, p_.ngpu, lk_, lkdiff_);
     }
 }
 
@@ -13159,6 +13189,7 @@ unsigned long long Worker::nf_check(const char* what, int pos) {
     const unsigned real = *(volatile unsigned*)nf_h_, c = real + (inj ? 1u : 0u);
     if (c == nf_seen_) return 0;
     unsigned long long mask = 0;  // ([scale-m64] bit r: row r, up to 64 rows)
+
     for (int r = 0; r < MAXM; r++)
         if (((volatile unsigned*)nfr_h_)[r]) {
             mask |= 1ull << r;
