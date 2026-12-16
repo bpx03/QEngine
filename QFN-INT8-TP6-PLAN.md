@@ -27,7 +27,7 @@ La ruta sin pipeline es `FLASH_PAR=tp` (`src/flash/pp_plan.h:38-47`, la fila `tp
 
 | intento | resultado en el código |
 |---|---|
-| `FLASH_PAR=tp` con 6 tarjetas | rechazado: `tp_max = kMaxTp = 4` (`flash_capi.cpp:4608-4617`, "qflash: 2 to 4 GPUs required (6 given)"); `make_plan` lanza con >4 rangos (`flash.cu:826-829`) |
+| `FLASH_PAR=tp` con 6 tarjetas | rechazado: `tp_max = kMaxTp = 4` (`flash_capi.cpp:4608-4617`; el mensaje sale de `4615`: `qflash: 2 to 4 GPUs required (6 given)`); `make_plan` lanza con >4 rangos (`flash.cu:826-829`) |
 | `FLASH_PAR=pptp FLASH_PP_MAP=0,1,2,3,4,5` | rechazado dos veces: 1 sola etapa < 2 etapas (`pp_plan.h:312`) y etapa de 6 > `kMaxGroupTp = 3` (`pp_plan.h:280,317`) |
 | `FLASH_PAR=pptp FLASH_PP_TP=6` | mismo rechazo (los grupos salen del tamaño de `FLASH_PP_TP`) |
 
@@ -59,14 +59,18 @@ títulos en otra línea y **no** son ancestros de `qe-pptp-img`). El parche de 5
    imagen de producción) + `static_assert` de `Comm::dev` (`flash.h:347`).
 2. Los arrays por rango de `Comm` a 6 (lista arriba, `comm.cuh:35-86`), incluido `pstage`, que es donde el
    all-reduce de pull deja las filas propias antes de que las lean los demás.
-3. `pullm`: son 36 parejas dirigidas con 6 rangos, así que la máscara de `unsigned` (32 bits) **no da** y pasa a
-   64 bits. En `HEAD` la posición es el desplazamiento literal `4 · reader + owner` (`comm.cuh:67`,
-   `pull_pair` en `comm.cu:2029`), que con 6 rangos **choca** (el bit de `owner = 5` cae en el slot del rango
-   `reader + 1`), no se desborda: `pull_pair` devolvería el bit del vecino y la pareja se leería mal. La línea TP5
-   ya lo resolvió con una función de índice `comm_pair_bit` (en `8660953`, `comm.cuh:19-24`: 0..15 heredadas para
-   rangos 0..3, 16..19 para el lector < 4 con dueño 4, 20..23 al revés, 24 para (4,4)); con 6 hay que generalizar
-   el índice y ensanchar el tipo a `unsigned long long` en todos los sitios que lo tocan: la declaración
-   (`comm.cuh:67`), `pull_pair` (`comm.cu:2029`), la copia que viaja en el `Xchg` del prefill (`pm` y sus `acks[4]`,
+3. `pullm`: con 6 rangos hay **30 parejas dirigidas** (lector ≠ dueño, 6·5). El ensanche a 64 bits no lo obliga la
+   aritmética, lo obliga conservar las posiciones de bits heredadas: el índice que respeta el bloque antiguo ocupa
+   los bits 0..15 para las 12 parejas entre rangos 0..3 y necesita 18 slots más para las parejas que tocan al 4 o al
+   5 → **34 bits**, y ahí `unsigned` no llega; un índice **denso** sobre las 30 parejas reales (30 bits) sí cabría en
+   32. Lo que sí es obligatorio es cambiar el índice: en `HEAD` la posición es el desplazamiento literal
+   `4 · reader + owner` (`comm.cuh:67`, `pull_pair` en `comm.cu:2029`), que con 6 rangos **choca** (la pareja (0,4)
+   cae en el bit 4, que ya es de la (1,0)) y `pull_pair` devolvería el bit del vecino: la pareja se leería mal sin
+   ningún aviso. La línea TP5 ya lo resolvió con una función de índice `comm_pair_bit` (en `8660953`,
+   `comm.cuh:19-24`: 0..15 heredadas para rangos 0..3, 16..19 para el lector < 4 con dueño 4, 20..23 al revés, 24
+   para (4,4)); con 6 hay que generalizar el índice (denso o heredado + 18) y, si se elige heredado, ensanchar el
+   tipo a `unsigned long long` en todos los sitios que lo tocan: la declaración (`comm.cuh:67`), `pull_pair`
+   (`comm.cu:2029`), la copia que viaja en el `Xchg` del prefill (`pm` y sus `acks[4]`,
    `flash_kernels.cuh:2050-2052`), y donde se compone, incluido el override de prueba `QE_COMM_PULLM` hoy
    convertido a `unsigned` (`comm_probe.cuh:1065-1066`).
 4. `comm.cu:2163`: `bool stg = c.pullm != 0 && c.ngpu <= 4;`. Con 6 rangos la ruta de pull del all-reduce HC se
@@ -105,8 +109,8 @@ tocar imagen.
 | `FLASH_KV_ARCHIVE_GB`, `FLASH_PREFIX_GB` | `12`, `8` | igual | presupuestos del archivo en host, ajenos al modo paralelo (`flash_capi.cpp:4944-4947`) |
 | `FLASH_NGRAM=int8`, `FLASH_NGRAM_PIN=1` | sí | igual | la tabla n-gram es peso del bloque PLE: 51 840 267 624 B, una sola copia en host para todos los rangos (`host_budget.h:9-11`) |
 | `FLASH_EC=1`, `FLASH_EC_BUDGET=1`, `FLASH_EC_MARGIN_MB=256`, `FLASH_OOM_RESERVE_MB=64`, `FLASH_PIN_VRAM_MB_PER_GB=2`, `FLASH_PIN_THP=0` | sí | igual | cache de expertos y márgenes de fijado en host: knobs del plan de memoria, no del reparto de capas |
-| `QE_DECODE_COMM=auto`, `FLASH_COMM=auto`, `QE_COMM_CACHE=refresh` | sí | igual | con 15 parejas de anchos distintos decide la sonda por pareja: `FLASH_COMM` rige el prefill (`auto\|p2p\|ce\|host`, `comm.cuh:282`; la regla de `auto` es pura en `src/kernels/comm_rule.h`) y `QE_DECODE_COMM` el decode (`advanced.md:637`); qué eligió aquí el `auto`, en "Brazos" |
-| `--max-ctx`, `--mtp-k`, `--vision` | `262144`, `3`, `1` | igual | 262 144 es el contexto nativo de Flash-Next; por encima solo con YaRN, y ese YaRN exige `FLASH_KV=ram` (`flash_capi.cpp:4652-4654` la regla, `4663-4667` el aviso de que sin pool en host se baja el contexto) |
+| `QE_DECODE_COMM=auto`, `FLASH_COMM=auto`, `QE_COMM_CACHE=refresh` | sí | igual | con 15 parejas de anchos distintos decide la sonda por pareja: `FLASH_COMM` rige el prefill (`auto\|p2p\|ce\|host`, `comm.cuh:282`; la regla del `auto` es pura en `src/kernels/comm_rule.h`) y `QE_DECODE_COMM` el decode (`advanced.md:637`); en este rig el `auto` ya dejó el prefill en copy-engine y el decode en memoria fijada de host (nota bajo la tabla de brazos) |
+| `--max-ctx`, `--mtp-k`, `--vision` | `262144`, `3`, `1` | igual | 262 144 es el contexto nativo de Flash-Next; por encima solo con YaRN, y ese YaRN exige `FLASH_KV=ram` (`flash_capi.cpp:4652-4654` la regla, `4663-4674` la rama que avisa y recorta a 262 144 cuando no hay pool en host, mensaje en `4668-4671`) |
 | `--vision-device` | `cuda:3` | `cuda:1` | el default del server es el último ordinal (`server/app.py:1526`); con `QE_DEVICES=3,5,0,1,2,4` el ordinal 1 es la GPU física 5 (x16) y no es el rank 0 |
 | `--split` (nuevo) | — | `1.27,1.27,1.27,1,1,1` | pesos de grupos expertos por rango: `--split` → `qe_create(split_s)` → `flash_capi.cpp:4804-4811` → `make_plan` (`flash.cu:842-855`); ver "Reparto de expertos" |
 | `FLASH_MTP_CONF=0` (solo brazo paridad) | n/a (pp lo apaga) | opt-in | en `pp` está apagado y en `tp` encendido por defecto: cambia la anchura de draft de 3 a 3..5 (`docs/advanced.md:170`) |
@@ -144,7 +148,9 @@ de buffers por pareja (`pll`/`pag`/`prs1`/`prs2`/`pxn`/`pstage` en `comm.cuh:35-
 cambia qué enlaces se usan**: cada tarjeta emite y recibe 5 cargas por paso por su propio enlace, y ese enlace es
 el que manda. Medido en el arranque del servicio de producción (sonda `[comm]` en `docker logs`, solo lectura):
 13.0 GB/s entre x16 y x16, 6.6 GB/s cuando interviene una x8 (el ancho de enlace manda; sysfs: físicas 0,3,5 = x16,
-1,2,4 = x8, todas Gen3, `numa_node = -1`).
+1,2,4 = x8, todas Gen3, `numa_node = -1`). El argumento no depende del transporte: lo que se sirve hoy son copias de
+copy-engine en el prefill y rebenque por host en el decode (ver "Brazos"), y ambos suben y bajan por los mismos
+enlaces — en la sonda, la peor pareja daba P2P 7, CE 7 y host 4 GB/s.
 
 Lo que sí se puede igualar es cuánto trabajo cae en cada tarjeta. `QE_DEVICES=3,5,0,1,2,4`:
 
@@ -173,8 +179,9 @@ si el peso del reparto llegara a mirar la vecindad.
    ~120-190 MB de cache de bloques; el motor cede grupos fríos a host (`FLASH_VRAM_LOW_MB`, línea
    "VRAM pressure"), es decir, más PCIe justo donde el enlace es x8. Vigilar `[layout]` por rango.
 4. **12 de las 15 parejas a 6.6 GB/s.** El collective termina cuando termina la x8 más cargada; `--split` es la
-   palanca. El decode ya va por memoria fijada de host en este rig (ver "Brazos"): si la sonda manda también el
-   prefill a host-staged, cada prefijo grande paga además el rebote por RAM.
+   palanca. Y en este rig las dos rutas pesadas ya están fuera de P2P (prefill por copy-engine, decode por memoria
+   fijada de host, ver la nota bajo la tabla de brazos): el techo que sujeta el paso es el ancho CE/host por esos
+   mismos enlaces x8, no el P2P.
 5. **Comparaciones sucias por defecto del modo TP**: `FLASH_MTP_CONF` (`docs/advanced.md:170`) y las ranuras
    dinámicas (`docs/advanced.md:151`, y su variante con KV en RAM en `docs/advanced.md:157`) se encienden solos en
    `tp` y están apagadas en `pp` / `pptp`. Sin el brazo de paridad, una ganancia puede ser de k adaptativo, no de
@@ -183,7 +190,8 @@ si el peso del reparto llegara a mirar la vecindad.
    tarjetas (`host_budget.h:105-112`); con 6 usa `10.44 GB / tarjetas` para lo no-experto. Confirmar en la
    ventana contra la línea "host RAM plan" y los GB host-backed por rango.
 7. **Sin imagen no hay TP6**: hay que portar el ensanche TP5→TP6 y compilar. El preflight no puede comprobar que
-   la etiqueta sea un build TP6 (lo diría el arranque del motor: "TP runs on 2 to 4 GPUs").
+   la etiqueta sea un build TP6; lo diría el arranque del motor con el mensaje verbatim
+   `qflash: 2 to 4 GPUs required (6 given)` (`flash_capi.cpp:4615`).
 
 ## Plan de bench para la ventana (aquí no se ejecuta nada)
 
@@ -197,13 +205,31 @@ para el calentamiento.
 | B | TP6 paridad: `--split 1,1,1,1,1,1`, `FLASH_MTP_CONF=0`, `FLASH_DYN_KVRAM=0`, `FLASH_DYN_SLOTS=0` | efecto puro del modo paralelo sobre 212.45 / 288.64 |
 | C | TP6 realista: valores del lanzador (`--split 1.27…`, MTP conf y ranuras dinámicas encendidas) | lo que se serviría si gana |
 | D | TP6 `--split 1.15,1.15,1.15,1,1,1` | barrido del pesaje x16/x8 |
-| E | TP6 con `FLASH_COMM=ce` (y `FLASH_COMM=host` si hace falta) | transporte del **prefill** por copy-engine (o por memoria de host) en vez de P2P: `auto\|p2p\|ce\|host` en `comm.cuh:282`, regla en `comm_rule.h`; es la ruta donde hoy el `auto` deja el prefill en P2P sobre las x8 |
+| E | TP6 con `FLASH_COMM=host` | prefills por memoria de host fijada en vez de copy-engine: es el único delta de transporte que queda, porque el `auto` ya sacó el prefill de P2P y lo puso en CE (ver nota) |
+| E2 | TP6 con `FLASH_COMM=p2p` | cuánto cuesta el peaje: devuelve el prefill a los SM sobre los enlaces taxados pese al `tax` severo; si no pierde, el `auto` deja rendimiento en la mesa y habría que mirar `QE_COMM_TAX_SEVERE` (`comm_probe.cuh:882`) |
 | F (opcional, sin build) | TP5 puro (5 tarjetas) sobre la imagen de producción | cuánto da el TP ancho sin esperar el build TP6 |
 
-No hay brazo con `QE_DECODE_COMM=host`: el `auto` ya eligió host en este rig. El log de producción lo deja
-escrito en el arranque — `[comm] decode collectives ...: pinned host memory (QE_DECODE_COMM=auto: ... P2P tax
-severe (any NUMA layout))` — así que fijar `host` a mano no mide nada nuevo (`QE_DECODE_COMM` documentado en
-`docs/advanced.md:637`, la regla en `src/kernels/comm_rule.h`).
+Qué eligió el `auto` en este rig, verbatim del log del contenedor de producción (solo `docker logs`, nada tocado):
+
+```
+[comm] prefill transfers: copy engine (FLASH_COMM=auto, auto: P2P tax 68.80 (median of 4 runs, 68.30-70.66; cap
+      1.30, 1 NUMA node cap 1.90 on a narrow link, severe 3.00, 1 NUMA node, narrowest link x8 = narrow),
+      CE tax 1.08, P2P 7 CE 7 host 4 GB/s: -> copy engine (P2P tax severe (any NUMA layout)))
+[comm] decode collectives (all-reduce, all-gather, attention exchanges): pinned host memory (QE_DECODE_COMM=auto,
+      the prefill rule leaves P2P: P2P tax severe (any NUMA layout))
+```
+
+**Las dos rutas pesadas ya están fuera de P2P.** El `tax` de 68,80 (en otro arranque, 62,85) pasa del umbral
+`severe` = 3.00 (`QE_COMM_TAX_SEVERE`, `comm_probe.cuh:882`), la regla lo cierra en `comm_rule.h:37` ("P2P tax severe
+(any NUMA layout)": salir de P2P sea cual sea el layout NUMA) y el destino lo elige `comm_probe.cuh:890`:
+copy-engine si su ancho es ≥ 0.8× el de host-staged (aquí 7 vs 4 GB/s, sí); el aviso es `comm_probe.cuh:1073`. El
+decode hereda ese veredicto (`comm_select_decode`, `comm_probe.cuh:340-415`; el "the prefill rule leaves P2P" del log
+es la `why` de `comm_decode_rule`, `comm_rule.h:95-99`) y acaba en memoria fijada de host. Consecuencia para los
+brazos: `FLASH_COMM=ce` y `QE_DECODE_COMM=host` **no miden nada** (es exactamente lo que hace el `auto` hoy), y los
+deltas que sí miden algo son `FLASH_COMM=host` (E) y `FLASH_COMM=p2p` (E2; un modo forzado se queda además con el
+transporte que el chequeo de datos marque corrupto, con aviso en `comm_probe.cuh:940-942`). Valores: `FLASH_COMM` /
+`QE_COMM` = `auto | p2p | ce | host` (`comm.cuh:282`); `QE_DECODE_COMM` = `auto | remeasure | p2p | host`
+(`comm_probe.cuh:346-348`, documentado en `docs/advanced.md:637`).
 
 Qué mirar en cada brazo, en el arranque y sirviendo:
 
@@ -217,9 +243,10 @@ Qué mirar en cada brazo, en el arranque y sirviendo:
 - **RAM de host**: línea "host RAM plan" (fijado al arrancar, expertos en host, pool) y `MemAvailable` durante el
   run; referencia de producción: fijado 77.8 GB, libres sobre margen 210.2 GB, n-gram 51.8, pool 14.2, expertos
   11.8. Esperar en TP6 expertos más altos (≈ 20-30 GB) y pool igual.
-- **enlaces**: tabla `[comm]` por pareja (esperado ~13 GB/s x16-x16, ~6.6 GB/s con x8) y el `tax`; en producción el
-  `auto` dejó el decode en host y el prefill en la ruta P2P con peaje, así que el brazo E es precisamente medir si
-  mover el prefill a CE/host cambia el TTFT. Apuntar la config exacta con la que se mide cada brazo.
+- **enlaces**: tabla `[comm]` por pareja (esperado ~13 GB/s x16-x16, ~6.6 GB/s con x8) y el `tax`; hoy el `auto` ya
+  dejó el prefill en copy-engine y el decode en memoria de host, así que los únicos deltas de transporte son los
+  brazos E (prefill por host en vez de CE) y E2 (volver a P2P para valorar cuánto cuesta el peaje que rechazó el
+  `auto`). Apuntar la config exacta con la que se mide cada brazo.
 - arranque: tiempo de carga (122.7 GB de expertos INT8) y rechazos de peer access; la ventana entera es con el
   servicio de producción parado (el contenedor `:8000` ejecuta a este bot).
 
