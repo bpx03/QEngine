@@ -150,7 +150,8 @@ el que manda. Medido en el arranque del servicio de producción (sonda `[comm]` 
 13.0 GB/s entre x16 y x16, 6.6 GB/s cuando interviene una x8 (el ancho de enlace manda; sysfs: físicas 0,3,5 = x16,
 1,2,4 = x8, todas Gen3, `numa_node = -1`). El argumento no depende del transporte: lo que se sirve hoy son copias de
 copy-engine en el prefill y rebenque por host en el decode (ver "Brazos"), y ambos suben y bajan por los mismos
-enlaces — en la sonda, la peor pareja daba P2P 7, CE 7 y host 4 GB/s.
+enlaces — en la sonda, la peor pareja daba P2P 7, CE 7 y host 4 GB/s (en la otra etapa del mismo arranque, host 3;
+el veredicto copy-engine no cambia).
 
 Lo que sí se puede igualar es cuánto trabajo cae en cada tarjeta. `QE_DEVICES=3,5,0,1,2,4`:
 
@@ -205,7 +206,7 @@ para el calentamiento.
 | B | TP6 paridad: `--split 1,1,1,1,1,1`, `FLASH_MTP_CONF=0`, `FLASH_DYN_KVRAM=0`, `FLASH_DYN_SLOTS=0` | efecto puro del modo paralelo sobre 212.45 / 288.64 |
 | C | TP6 realista: valores del lanzador (`--split 1.27…`, MTP conf y ranuras dinámicas encendidas) | lo que se serviría si gana |
 | D | TP6 `--split 1.15,1.15,1.15,1,1,1` | barrido del pesaje x16/x8 |
-| E | TP6 con `FLASH_COMM=host` | prefills por memoria de host fijada en vez de copy-engine: es el único delta de transporte que queda, porque el `auto` ya sacó el prefill de P2P y lo puso en CE (ver nota) |
+| E | TP6 con `FLASH_COMM=host` | prefills por memoria de host fijada en vez de copy-engine: uno de los dos únicos deltas de transporte que quedan (el otro es E2), porque el `auto` ya sacó el prefill de P2P y lo puso en CE (ver nota) |
 | E2 | TP6 con `FLASH_COMM=p2p` | cuánto cuesta el peaje: devuelve el prefill a los SM sobre los enlaces taxados pese al `tax` severo; si no pierde, el `auto` deja rendimiento en la mesa y habría que mirar `QE_COMM_TAX_SEVERE` (`comm_probe.cuh:882`) |
 | F (opcional, sin build) | TP5 puro (5 tarjetas) sobre la imagen de producción | cuánto da el TP ancho sin esperar el build TP6 |
 
@@ -223,7 +224,7 @@ Qué eligió el `auto` en este rig, verbatim del log del contenedor de producci�
 `severe` = 3.00 (`QE_COMM_TAX_SEVERE`, `comm_probe.cuh:882`), la regla lo cierra en `comm_rule.h:37` ("P2P tax severe
 (any NUMA layout)": salir de P2P sea cual sea el layout NUMA) y el destino lo elige `comm_probe.cuh:890`:
 copy-engine si su ancho es ≥ 0.8× el de host-staged (aquí 7 vs 4 GB/s, sí); el aviso es `comm_probe.cuh:1073`. El
-decode hereda ese veredicto (`comm_select_decode`, `comm_probe.cuh:340-415`; el "the prefill rule leaves P2P" del log
+decode hereda ese veredicto (`comm_select_decode`, `comm_probe.cuh:340-419`; el "the prefill rule leaves P2P" del log
 es la `why` de `comm_decode_rule`, `comm_rule.h:95-99`) y acaba en memoria fijada de host. Consecuencia para los
 brazos: `FLASH_COMM=ce` y `QE_DECODE_COMM=host` **no miden nada** (es exactamente lo que hace el `auto` hoy), y los
 deltas que sí miden algo son `FLASH_COMM=host` (E) y `FLASH_COMM=p2p` (E2; un modo forzado se queda además con el
