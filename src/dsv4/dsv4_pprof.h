@@ -36,14 +36,14 @@ static const char* PCN[PC_N] = {"owner-local", "remote-resident", "pool-remote",
                                 "peer-staged on owner", "borrowed", "seeded", "sent back to owner", "copy-less"};
 struct PfState {
     bool on = false;
-    int lvl = 0, nsamp[3] = {};
-    std::vector<cudaEvent_t> pool[3];
-    size_t used[3] = {};
+    int lvl = 0, nsamp[NCMAX] = {};
+    std::vector<cudaEvent_t> pool[NCMAX];
+    size_t used[NCMAX] = {};
     std::vector<PfEv> evs;
-    cudaEvent_t t0[3] = {};
+    cudaEvent_t t0[NCMAX] = {};
     clk::time_point h0;
     PfLayerHost lh[NL];
-    PfCnt cnt[NL][3];
+    PfCnt cnt[NL][NCMAX];
     long long hist_ex[7] = {}, hist_rows[7] = {};
     double hist_bytes[7] = {};
     // host timers (ms)
@@ -86,7 +86,7 @@ static int pf_rec(Engine* E, int card, int strm, cudaStream_t s, int l, int k, i
 static int pf_card(Engine* E, const Card& c) { return (int)(&c - E->cards.data()); }
 static void pf_begin(Engine* E, int ntok) {
     g_pf.on = false;
-    if (g_pprof <= 0 || E->cards.size() > 3) return;
+    if (g_pprof <= 0) return;
     const int nc = (int)E->cards.size();
     for (int k = 0; k < nc; k++) {   // pool and anchors created before the clock starts
         DevGuard dg(E->cards[k].dev);
@@ -108,7 +108,7 @@ static void pf_begin(Engine* E, int ntok) {
     g_pf.embed = g_pf.egsub = g_pf.borrow_on = g_pf.borrow_off = g_pf.draft = g_pf.head = g_pf.ring = g_pf.fwd = 0;
     g_pf.egdone = -1;
     g_pf.egrows = 0;
-    g_pf.nsamp[0] = g_pf.nsamp[1] = g_pf.nsamp[2] = 0;
+    std::fill_n(g_pf.nsamp, nc, 0);
     g_pf.cpus.clear();
     g_pf.ntok = ntok;
     g_pf.nchunk = 0;
@@ -147,7 +147,8 @@ static void pf_end(Engine* E, double wall_ms) {
     // intervals per (card, stream): charged to the later event
     std::vector<double> iv(V.size(), 0.0), lag(V.size(), 0.0);
     {
-        int last[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}};
+        int last[NCMAX][2];
+        for (auto& v : last) v[0] = v[1] = -1;
         for (size_t i = 0; i < V.size(); i++) {
             int& p = last[V[i].card][V[i].strm];
             const double g0 = p < 0 ? 0.0 : g[p];
@@ -166,12 +167,12 @@ static void pf_end(Engine* E, double wall_ms) {
     }
     // per layer stage table (owner compute stream), remote experts and links per card
     static double st[NL][PK_N], lg[NL][PK_N];
-    static double rex[NL][3], lnk[NL][3], lgb[NL][3], lwait[NL][3], rwt[NL][3];
+    static double rex[NL][NCMAX], lnk[NL][NCMAX], lgb[NL][NCMAX], lwait[NL][NCMAX], rwt[NL][NCMAX];
     memset(st, 0, sizeof st); memset(lg, 0, sizeof lg); memset(rex, 0, sizeof rex); memset(lnk, 0, sizeof lnk);
     memset(lgb, 0, sizeof lgb); memset(lwait, 0, sizeof lwait); memset(rwt, 0, sizeof rwt);
     double tot[PK_N] = {}, totlag[PK_N] = {}, pre = 0, tail = 0;
-    double ras[3][3] = {};
-    double gfirst = 1e30, glast[3] = {}, busy[3] = {}, linkb[3] = {}, linkgb[3] = {};
+    double ras[NCMAX][3] = {};
+    double gfirst = 1e30, glast[NCMAX] = {}, busy[NCMAX] = {}, linkb[NCMAX] = {}, linkgb[NCMAX] = {};
     for (size_t i = 0; i < V.size(); i++) {
         const PfEv& v = V[i];
         const int l = v.l;
@@ -206,15 +207,18 @@ static void pf_end(Engine* E, double wall_ms) {
     logf_("pprof host: embed+H2D+sync %.1f, engram submit %.1f (%ld unique rows, batch done at %.1f ms after the prefill start), "
           "borrow on %.1f / off %.1f, draft window %.1f, head %.1f, ring sync %.1f ms\n", g_pf.embed, g_pf.egsub, g_pf.egrows,
           g_pf.egdone, g_pf.borrow_on, g_pf.borrow_off, g_pf.draft, g_pf.head, g_pf.ring);
-    logf_("pprof layer table (ms; owner stream stages | wall = sum of owner stages | remote experts per card | link busy ms/GB per "
-          "card | host: route sync, list build, enqueue, engram wait, stage_src blocked)\n");
-    logf_("pprof  L  c   hcpre   stg   qkv  cmpi   wqb  attn   woa   wob  hcffn route shrd  mres mhost  post   eg |  wall |"
-          "  rx0   rx1   rx2 | lk0  gb0  lk1  gb1  lk2  gb2 | rsync build   enq  egw  ssrc | lag\n");
+    if (nc == 3) {
+        logf_("pprof layer table (ms; owner stream stages | wall = sum of owner stages | remote experts per card | link busy ms/GB per "
+              "card | host: route sync, list build, enqueue, engram wait, stage_src blocked)\n");
+        logf_("pprof  L  c   hcpre   stg   qkv  cmpi   wqb  attn   woa   wob  hcffn route shrd  mres mhost  post   eg |  wall |"
+              "  rx0   rx1   rx2 | lk0  gb0  lk1  gb1  lk2  gb2 | rsync build   enq  egw  ssrc | lag\n");
+    }
     double sw = 0;
     for (int l = 0; l < NL; l++) {
         double w = 0, lgs = 0;
         for (int k = PK_L0; k <= PK_POST; k++) { w += st[l][k]; lgs += lg[l][k]; }
         sw += w;
+        if (nc != 3) continue;  // TP6 reports per-card totals below instead of the legacy fixed-width TP3 table
         const PfLayerHost& h = g_pf.lh[l];
         logf_("pprof %2d %2d %6.1f %5.1f %5.1f %5.1f %5.1f %5.1f %5.1f %5.1f %6.1f %5.1f %4.1f %5.1f %5.1f %5.1f %4.1f | %5.1f |"
               " %5.1f %5.1f %5.1f | %4.1f %4.2f %4.1f %4.2f %4.1f %4.2f | %5.1f %5.1f %5.1f %4.1f %5.1f | %4.1f\n",
@@ -226,7 +230,7 @@ static void pf_end(Engine* E, double wall_ms) {
     logf_("pprof totals (owner stream, ms; lag = host-latency upper bound inside the stage):\n");
     for (int k = PK_HAND; k <= PK_POST; k++)
         if (tot[k] > 0) logf_("pprof   %-22s %8.1f ms  lag %7.1f\n", PKN[k], tot[k], totlag[k]);
-    double gend = std::max(glast[0], std::max(glast[1], glast[2]));
+    double gend = *std::max_element(glast, glast + nc);
     logf_("pprof critical path: embed %.1f + layers %.1f + pipe waits %.1f + tail %.1f = %.1f ms; GPU span %.1f ms; wall %.1f ms\n",
           pre, sw, tot[PK_HAND], tail, pre + sw + tot[PK_HAND] + tail, gend - (gfirst < 1e29 ? gfirst : 0), wall_ms);
     for (int k = 0; k < nc; k++) {
@@ -336,7 +340,7 @@ static void pf_end(Engine* E, double wall_ms) {
     {   // counters
         PfCnt t;
         for (int l = 0; l < NL; l++)
-            for (int k = 0; k < 3; k++)
+            for (int k = 0; k < nc; k++)
                 for (int j = 0; j < PC_N; j++) { t.ex[j] += g_pf.cnt[l][k].ex[j]; t.rows[j] += g_pf.cnt[l][k].rows[j]; }
         std::string s;
         for (int j = 0; j < PC_N; j++) {

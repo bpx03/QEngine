@@ -1,7 +1,7 @@
 #pragma once
-// DeepSeek-V4.1-Flash-1017 engine (M1) for 3 x RTX 3090.
+// DeepSeek-V4.1-Flash-1017 engine. TP3 by default; TP6 for the GGUF engine on an all-pairs peer mesh.
 //
-// Layout: layer split (pipeline) over the cards, layers [l0, l1) per card, the head on the last card. Hot routed
+// Per-layer owners carry unsplit weights and the indexer; attention, routed experts and head can span every card.
 // experts in native FP4 (checkpoint bytes) in per-card VRAM slots (slot table per layer: expert -> slot or -1);
 // all other experts in pinned host RAM in a per-expert format (cb3g128 / cb2g128 / fp4), computed by the CPU lane
 // at decode and streamed to the owner card at prefill. Engram rows in host RAM, packed (eg2/eg3/eg4 codebooks, an
@@ -20,6 +20,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "dsv4_tp.h"
 
 #define DCK(x)                                                                                   \
     do {                                                                                         \
@@ -53,8 +55,8 @@ struct PrefillAborted : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-constexpr int D = 5120, NL = 40, V = 129280, NE = 384, TOPK = 6, INTER = 2304;
-constexpr int NH = 64, HD = 512, RD = 64, QLR = 1280, OLR = 1024, OG = 8, WIN = 128;
+constexpr int NE = 384, TOPK = 6, INTER = 2304;
+constexpr int HD = 512, RD = 64, QLR = 1280, OLR = 1024, WIN = 128;
 constexpr int HC = 4, NMIX = 24, HC_ITERS = 20;
 constexpr int IH = 32, IDIM = 128, ITOPK = 512, CAND_K = 2048, CAND_BS = 8, CAND_SRC = 20;
 constexpr int EG_ROWS = 24, EG_HD = 256, EG_DIM = EG_ROWS * EG_HD;   // 6144
@@ -144,8 +146,11 @@ struct F8 {
 typedef __nv_bfloat16 bf16;
 typedef __nv_bfloat162 bf162;
 
+bool check_devices();           // dsv4_run --check-devices: same CUDA selection and peer probe, without model weights
+
 // engine API (dsv4.cu)
 struct Options {
+    int tp = 0;                  // 0: DSV4_NC (default 3); server passes --tp 6 so old libraries fail explicitly
     std::string ckpt;            // safetensors checkpoint dir (dev tool; default: env DSV4_CKPT); the server uses gguf_model
     std::string packed;          // converted host tiers (tools/dsv4/dsv4_pack.py)
     std::string gguf_dir;        // R16 [dsv4-gguf-iq]: routed experts from this GGUF dir (Maya-S), opt-in; needs an M23 pack

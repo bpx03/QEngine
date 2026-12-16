@@ -4594,7 +4594,9 @@ __device__ __forceinline__ void ll_gate(const uint4* first, bool have, unsigned 
 __device__ __forceinline__ void ll_store(uint4* p, uint32_t a, uint32_t b, uint32_t c, unsigned tag) {
     asm volatile("st.volatile.global.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(p), "r"(a), "r"(b), "r"(c), "r"(tag) : "memory");
 }
-__global__ void k_xpush(const __grid_constant__ XSeg g, int R, uint4* d0, uint4* d1, unsigned tag) {
+template<int NP> struct XPushDst { uint4* p[NP]; };
+template<int NP>
+__global__ void k_xpush(const __grid_constant__ XSeg g, int R, const __grid_constant__ XPushDst<NP> dst, unsigned tag) {
     const int w = blockIdx.x * blockDim.x + threadIdx.x;
     if (w >= R * g.wpr) return;
     const int r = w / g.wpr, k0 = (w % g.wpr) * 3;
@@ -4605,12 +4607,12 @@ __global__ void k_xpush(const __grid_constant__ XSeg g, int R, uint4* d0, uint4*
         const uint32_t* q = k0 + j < tot ? xseg_at(g, r, k0 + j) : nullptr;
         v[j] = q ? *q : 0u;
     }
-    asm volatile("st.volatile.global.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(d0 + w), "r"(v[0]), "r"(v[1]), "r"(v[2]), "r"(tag) : "memory");
-    if (d1) asm volatile("st.volatile.global.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(d1 + w), "r"(v[0]), "r"(v[1]), "r"(v[2]), "r"(tag) : "memory");
+#pragma unroll
+    for (int j = 0; j < NP; j++) ll_store(dst.p[j] + w, v[0], v[1], v[2], tag);
 }
-__global__ void k_xpull(const __grid_constant__ XSeg g, int R, const uint4* src, unsigned tag) {
-    const int w = blockIdx.x * blockDim.x + threadIdx.x;
-    const int w0 = blockIdx.x * blockDim.x;
+__device__ __forceinline__ void xpull_block(const XSeg& g, int R, const uint4* src, unsigned tag, int block) {
+    const int w0 = block * blockDim.x;
+    const int w = w0 + threadIdx.x;
     ll_gate(src + w0, w0 < R * g.wpr, tag);
     if (w >= R * g.wpr) return;
     const int r = w / g.wpr, k0 = (w % g.wpr) * 3;
@@ -4623,29 +4625,27 @@ __global__ void k_xpull(const __grid_constant__ XSeg g, int R, const uint4* src,
             if (uint32_t* q = xseg_at(g, r, k0 + j)) *q = v[j];
 }
 
-// R10: two pulls (one per peer) in one launch: blocks [0, nb1) pull g1 from src1, the rest g2 from src2
-__global__ void k_xpull2(const __grid_constant__ XSeg g1, const uint4* src1, const __grid_constant__ XSeg g2,
-                         const uint4* src2, int R, int nb1, unsigned tag) {
-    const bool two = (int)blockIdx.x >= nb1;
-    const XSeg& g = two ? g2 : g1;
-    const uint4* src = two ? src2 : src1;
-    const int w = ((int)blockIdx.x - (two ? nb1 : 0)) * blockDim.x + threadIdx.x;
-    const int w0 = ((int)blockIdx.x - (two ? nb1 : 0)) * blockDim.x;
-    ll_gate(src + w0, w0 < R * g.wpr, tag);
-    if (w >= R * g.wpr) return;
-    const int r = w / g.wpr, k0 = (w % g.wpr) * 3;
-    const int tot = g.tot;
-    const uint4 x = ll_wait(src + w, tag);
-    const uint32_t v[3] = {x.x, x.y, x.z};
+__global__ void k_xpull(const __grid_constant__ XSeg g, int R, const uint4* src, unsigned tag) {
+    xpull_block(g, R, src, tag, blockIdx.x);
+}
+
+// Each block handles one peer's disjoint region; its local block index starts at the preceding end.
+template<int NP> struct XPullSet {
+    XSeg seg[NP];
+    const uint4* src[NP];
+    int end[NP];
+};
+template<int NP>
+__global__ void k_xpull_many(const __grid_constant__ XPullSet<NP> in, int R, unsigned tag) {
+    int j = 0;
 #pragma unroll
-    for (int j = 0; j < 3; j++)
-        if (k0 + j < tot)
-            if (uint32_t* q = xseg_at(g, r, k0 + j)) *q = v[j];
+    for (int p = 0; p < NP - 1; p++) j += (int)blockIdx.x >= in.end[p];
+    xpull_block(in.seg[j], R, in.src[j], tag, (int)blockIdx.x - (j ? in.end[j - 1] : 0));
 }
 
 // R10 per-card head split: the argmax of a vocab slice [n0, n1) of one row (k_argmax's rule: max, then the lowest
 // index; NaN never wins), published as one LL12 word {value bits, index, 0, tag} to dst (another card), or combined
-// on the last card with the two peers' words (src0 / src1) into out
+// on the last card with the other ranks' words.
 __device__ __forceinline__ void argmax_slice(const float* r, int n0, int n1, float* bv, int* bi, float& best, int& b) {
     best = -INFINITY;
     b = 1 << 30;
@@ -4679,7 +4679,8 @@ __global__ void __launch_bounds__(1024) k_argmax_put(const float* r, int n0, int
     argmax_slice(r, n0, n1, bv, bi, best, b);
     if (threadIdx.x == 0) ll_store(dst, __float_as_uint(best), (uint32_t)b, 0u, tag);
 }
-__global__ void __launch_bounds__(1024) k_argmax_comb(const float* r, int n0, int n1, const uint4* src0, const uint4* src1,
+template<int NP>
+__global__ void __launch_bounds__(1024) k_argmax_comb(const float* r, int n0, int n1, const uint4* src,
                                                       unsigned tag, int* out) {
     __shared__ float bv[1024];
     __shared__ int bi[1024];
@@ -4687,9 +4688,9 @@ __global__ void __launch_bounds__(1024) k_argmax_comb(const float* r, int n0, in
     int b;
     argmax_slice(r, n0, n1, bv, bi, best, b);
     if (threadIdx.x == 0) {
-        for (const uint4* sp : {src0, src1}) {
-            if (!sp) continue;
-            const uint4 w = ll_wait(sp, tag);
+#pragma unroll
+        for (int k = 0; k < NP; k++) {
+            const uint4 w = ll_wait(src + k, tag);
             const float v = __uint_as_float(w.x);
             const int i = (int)w.y;
             if (v > best || (v == best && i < b)) {
@@ -4720,14 +4721,16 @@ __global__ void k_ypush(const int* ids, const int* slot, const float* y, uint4* 
         ll_store(rows + (size_t)rk * YW + w, v[0], v[1], v[2], tag);
     }
 }
-// owner: for every choice rk, the senders' headers (rx areas of senders s0, s1; -1 = none), then the present row
-__global__ void k_ypull(const uint4* rows, const uint4* hdr, int stride, int s0, int s1, unsigned tag, float* y) {
+// Each peer publishes presence even when it did not run this choice. Gather by choice, not by sender order.
+template<int NC>
+__global__ void k_ypull(const uint4* rows, const uint4* hdr, int stride, int owner, unsigned tag, float* y) {
     const int rk = blockIdx.x;
     __shared__ int src;
     if (threadIdx.x == 0) {
         src = -1;
-        if (s0 >= 0 && ll_wait(hdr + (size_t)s0 * stride + rk, tag).x) src = s0;
-        if (s1 >= 0 && ll_wait(hdr + (size_t)s1 * stride + rk, tag).x) src = s1;
+#pragma unroll
+        for (int j = 0; j < NC; j++)
+            if (j != owner && ll_wait(hdr + (size_t)j * stride + rk, tag).x) src = j;
     }
     __syncthreads();
     if (src < 0) return;

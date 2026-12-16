@@ -21,6 +21,8 @@ services:
     environment:
       QE_GPUS: "${QE_GPUS:-}"         # GPU ids to use, e.g. "0,2" for two GPUs; empty: every GPU (Inkling-2-Mini: one)
       QE_DEVICES: "${QE_DEVICES:-}"   # the same; wins over QE_GPUS when set
+      QE_MODEL: "${QE_MODEL:-/app/models/Qwen3.8-27B-INT4}"
+      DSV4_NC: "${DSV4_NC:-}"         # DeepSeek-V4.1-Flash: 3 (default) or 6; TP6 requires all-pairs CUDA P2P
       QE_PORT: "8080"
       QE_EXTRA_ARGS: "${QE_EXTRA_ARGS:-}"
       QE_STEERING: "${QE_STEERING:-0}"   # steering: 0 off, 1 = included refusal_projection (Flash-Next), or a vector name

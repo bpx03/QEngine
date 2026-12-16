@@ -5226,6 +5226,11 @@ def resolve_model_args(args):
     prof = args.profile = Profile(args.model)
     d = prof.defaults
     if prof.family == "dsv4":  # [shared-srv] the DSV4 server's own defaults (dsv4_app): context, chunk, library, stats
+        from dsv4_engine import select_devices
+        try:
+            args.dsv4_tp, args.devices = select_devices(args.devices, os.environ)
+        except ValueError as ex:
+            sys.exit(f"DeepSeek-V4.1-Flash: {ex}")
         if not getattr(args, "max_ctx_given", True):
             if d["max_ctx"] == "auto":  # [dsv4-rel8-ctxdef] 262144 with the lazy and the static reservation (user 11-19): the engine knows at load
                 args.max_ctx, args.ctx_static = d["max_ctx_lazy"], d["max_ctx_static"]
@@ -5372,6 +5377,7 @@ def parse_args(argv=None):
                     help="chat template (default: server/templates/qwen38_syssafe.jinja, else the model's own)")
     ap.add_argument("--devices", default=None,
                     help="GPU indices within CUDA_VISIBLE_DEVICES (default: every visible GPU, else 0,1,2); "
+                         "DeepSeek-V4.1-Flash: 3 cards by default, select 3 or 6 explicitly (env DSV4_NC); "
                          "Flash-Next: 2 or 3 cards: tp; 4 cards: tp with peer access between all of them, else pp; "
                          "5+ cards: pp (pipeline stages; see the README)")
     def ctx_arg(v):  # 262144, 256K, 1M (K = 1024 tokens)

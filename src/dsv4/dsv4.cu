@@ -175,8 +175,8 @@ struct Layer {
     bool kvs_on = false;                      //   a prefill call holds the scratch (kv_in .. kv_out)
     bf16* kvsnap = nullptr;                   // [dsv4-rel2-p1] the ring at the prompt-end snapshot (ring mode)
     int* d_slot = nullptr;                    // [NE] global slot (card * GS + index) or -1, on the owner (routing: CAR, prediction)
-    int* d_ls[3] = {};                        // R9: [NE] slot index on card k or -1, on card k (the GEMV kernels read it)
-    int* d_dls[3] = {};                       // R16 pool split: [NE] pool slot index on card k or -1, on card k
+    int* d_ls[NCMAX] = {};                    // [NE] static slot index, or -1, on each card
+    int* d_dls[NCMAX] = {};                   // [NE] local pool slot index, or -1, on each card
     std::vector<int> h_slot;                  // global slot or -1
     std::vector<int8_t> hfmt;                 // host tier format per expert (-1: no host copy)
     std::vector<const uint8_t*> hx;           // host copy per expert
@@ -213,10 +213,12 @@ struct Layer {
         F8 wq_b, wo_a, wo_b;
         float* sink = nullptr;
         bf16* ring = nullptr;   // other cards: window KV ring [ARING][512] (position p at row p % ARING)
-    } ash[3];
+    } ash[NCMAX];
 };
 constexpr int ARING = 256;                    // >= WIN + MAXR
-constexpr int X1W = (QLR + HD / 2 + ITOPK + HD / 2 + IDIM / 2 + 2) / 3, X2W = 3 * OLR / 3, X3W = 1728 / 3;   // LL12 words per row
+static_assert(NH == OG * AT_HG, "one attention tile per wo_a group");
+constexpr int X1W = (QLR + HD / 2 + ITOPK + HD / 2 + IDIM / 2 + 2) / 3;
+constexpr int X2W = (WO_GROUPS_MAX * OLR + 2) / 3, X3W = (WO_ROWS_MAX + 2) / 3;
 
 struct SrcCache {
     bf16* ckv = nullptr;   // [cap][512]   the active sequence's rows (a view into the pool at its base page)
@@ -928,15 +930,15 @@ public:
     bf16* h_emb = nullptr;       // pinned staging [chunk][5120]
     bf16* head = nullptr;        // on the last card (without the head split)
     bool hsplit = false;         // R9: head rows [hr[k], hr[k+1]) on card k
-    bf16* head_k[3] = {};
-    int hr[4] = {};
-    cudaEvent_t ev_hx = nullptr, ev_hd[3] = {};
-    cudaEvent_t ev_probe[3] = {};   // review r9 M4: never recorded (context error probe of the host spins); r10 L3: per card
+    bf16* head_k[NCMAX] = {};
+    int hr[NCMAX + 1] = {};
+    cudaEvent_t ev_hx = nullptr, ev_hd[NCMAX] = {};
+    cudaEvent_t ev_probe[NCMAX] = {};   // never recorded: context error probe of the host spins
     // R10 whole-step decode graph (one multi-device graph per step parity, captured one step ahead on the enqueue
     // thread; per-step parameters come from the capture through cudaGraphExecUpdate, instantiate on a topology change)
     struct GSlot {
-        cudaGraphExec_t ex[3] = {};      // R10: one single-device graph per card (no cross-card edges)
-        cudaGraph_t pend[3] = {};      // captured graph whose update failed in a capture beside a running step: it is
+        cudaGraphExec_t ex[NCMAX] = {};  // one single-device graph per card (no cross-card edges)
+        cudaGraph_t pend[NCMAX] = {};    // captured graph whose update failed in a capture beside a running step: it is
                                          // instantiated at the boundary (instantiate / exec destroy while a step graph
                                          // waits for the lane deadlocked: R10-4)
         bool ready = false;              // captured for position s, not launched yet
@@ -1044,12 +1046,12 @@ public:
     GmState* gm = nullptr;   // release prep [dsv4-rel-gguf]: --gguf (the whole model from the GGUF), else null
     std::vector<std::vector<double>> use_cnt;   // [dsv4-rel-gguf]: routed-expert counts (learned profile, decayed)
     bool eg_q6k = false;     // [dsv4-rel-gguf]: Engram rows are the GGUF's Q6_K (210 B), else the checkpoint's FP8
-    F8 head_q, head_qk[3];   // [dsv4-rel-q8]: Q8_0 head (whole / per-card rows with the head split)
+    F8 head_q, head_qk[NCMAX];   // Q8_0 head (whole / per-card rows with the head split)
     void* samp = nullptr;    // [dsv4-rel-sample]: sampler block on the last card (null / !samp_on: greedy)
     bool samp_on = false;
     int* h_emit = nullptr;   // pinned: the sampled acceptance [count, tokens]
     float* h_hx = nullptr;             // [dsv4-rel-hostx]: the head input rows in mapped host memory (no-P2P head split)
-    float* h_hl[3] = {};               // the other cards' logit slices on their way to the last card (pinned)
+    float* h_hl[NCMAX] = {};    // the other cards' logit slices on their way to the last card (pinned)
     // R13 swap tier: free host FP4 expert buffers (own = separately allocated), homes for evicted experts without a
     // host copy; an admitted FP4-host expert gives its buffer back once resident
     bool swap = false;
@@ -1468,10 +1470,10 @@ static bool g_dhon = false;
 // R23 [dsv4-r23-hgap] DSV4_HPROF=1: every eager head GEMV (target verify / one-row, drafter) timed per card on its own
 // stream by cudaEvents (only the GEMV: after the x hand-off wait), read one call later (no host sync added)
 static const bool E_hprof = getenv("DSV4_HPROF") != nullptr;
-struct HProf { cudaEvent_t e[3][2] = {}; int kind = -1, m = 0, nc = 0; };   // kind 0 target, 1 drafter
+struct HProf { cudaEvent_t e[NCMAX][2] = {}; int kind = -1, m = 0, nc = 0; };   // kind 0 target, 1 drafter
 static HProf g_hp[2];
 static int g_hpi = 0;
-static double g_hpacc[2][MAXR + 1][3] = {};
+static double g_hpacc[2][MAXR + 1][NCMAX] = {};
 static long g_hpn[2][MAXR + 1] = {};
 // R23 [dsv4-r23-hstore]: the split head's m >= 2 rows with k_gemv_bf16s (block-staged 32-128 B stores into the last
 // card's logits instead of 4 B remote stores per (row, x row); RPW rows per warp by the microbench, hgap/b3-b4);
@@ -1709,13 +1711,13 @@ static const char* MTAG[] = {"context/other", "workspaces (prefill + decode)", "
                              "slot tables / small"};
 constexpr int NMTAG = 11;
 static int g_mtag = 0;
-static double g_mb[3][NMTAG] = {};
+static double g_mb[NCMAX][NMTAG] = {};
 static void* dmalloc(size_t b) {
     void* p = nullptr;
     DCK(cudaMalloc(&p, std::max<size_t>(b, 16)));
     int d = 0;
     cudaGetDevice(&d);
-    if (d >= 0 && d < 3) g_mb[d][g_mtag] += (double)std::max<size_t>(b, 16);
+    if (d >= 0 && d < NCMAX) g_mb[d][g_mtag] += (double)std::max<size_t>(b, 16);
     return p;
 }
 static void dfree(void* p, size_t b) {   // R23 (review r22 L8): a dmalloc'd buffer back, with its accounting
@@ -1723,7 +1725,7 @@ static void dfree(void* p, size_t b) {   // R23 (review r22 L8): a dmalloc'd buf
     DCK(cudaFree(p));
     int d = 0;
     cudaGetDevice(&d);
-    if (d >= 0 && d < 3) g_mb[d][g_mtag] -= (double)std::max<size_t>(b, 16);
+    if (d >= 0 && d < NCMAX) g_mb[d][g_mtag] -= (double)std::max<size_t>(b, 16);
 }
 // [dsv4-rel2-p1] window K/V layout: a ring of ARING rows per layer on the owner (row p & (ARING - 1), the peers' ring
 // layout), a fixed prefill scratch of chunk + WIN rows per main layer (never borrowed from the pool) and a snapshot
@@ -2099,7 +2101,7 @@ static void lz_buf_init(Card& c, Card::LzBuf& b, size_t cap, size_t base) {
     b.va = (unsigned long long)va;
     DCHECK(lz_mk(c, b.base, &b.hbase) && lz_map(c, b.va, b.base, b.hbase), "card %d: VMM mapping of %zu bytes failed (DSV4_NOCTXLAZY=1: static context reservation)", c.dev, b.base);
     if (lz_zero() & 1) DCK(cudaMemset((void*)(uintptr_t)b.va, 0, b.base));
-    if (c.dev >= 0 && c.dev < 3) g_mb[c.dev][g_mtag] += (double)b.base;
+    g_mb[c.dev][g_mtag] += (double)b.base;
 }
 // the whole buffer mapped from own memory (a card without loan zones; at load)
 static bool lz_buf_full(Card& c, Card::LzBuf& b) {
@@ -2113,7 +2115,7 @@ static bool lz_buf_full(Card& c, Card::LzBuf& b) {
         b.fresh.push_back(h);
         b.ch.push_back(-(int)b.fresh.size());   // < 0: own handle fresh[-1 - x]
         b.mapped += LZG;
-        if (c.dev >= 0 && c.dev < 3) g_mb[c.dev][2] += (double)LZG;
+        g_mb[c.dev][2] += (double)LZG;
     }
     b.base = b.mapped;   // review rel7 M2: part of the base (never given back); ch / fresh keep the handles
     return true;
@@ -2133,7 +2135,7 @@ static void lz_cap_ctx(Engine* E, Card& c, const size_t base[12], size_t keep) {
             b.mapped -= LZG;
             DCHECK(lzd().unmap(b.va + b.mapped, LZG) == CUDA_SUCCESS, "card %d: context cap: unmap failed", c.dev);
             if (x < 0) lzd().release((CUmemGenericAllocationHandle)b.fresh[-1 - x]);
-            if (c.dev >= 0 && c.dev < 3) g_mb[c.dev][2] -= (double)LZG;
+            g_mb[c.dev][2] -= (double)LZG;
         }
         b.ch.clear();
         b.fresh.clear();
@@ -2194,7 +2196,7 @@ static void lz_cap_ctx(Engine* E, Card& c, const size_t base[12], size_t keep) {
                 b.mapped -= LZG;
                 DCHECK(lzd().unmap(b.va + b.mapped, LZG) == CUDA_SUCCESS, "card %d: context cap: unmap failed", c.dev);
                 if (x < 0) lzd().release((CUmemGenericAllocationHandle)b.fresh[-1 - x]);
-                if (c.dev >= 0 && c.dev < 3) g_mb[c.dev][2] -= (double)LZG;
+                g_mb[c.dev][2] -= (double)LZG;
             }
             b.ch.clear();
             b.fresh.clear();
@@ -2309,7 +2311,7 @@ static bool lz_pool_alloc(Engine* E, Card& c, size_t off) {
     c.dpool = (uint8_t*)(uintptr_t)va;
     c.lz_vmm = true;
     if (lz_zero() & 2) DCK(cudaMemset(c.dpool, 0, tot));
-    if (c.dev >= 0 && c.dev < 3) g_mb[c.dev][g_mtag] += (double)off;
+    g_mb[c.dev][g_mtag] += (double)off;
     return true;
 }
 // the pool memory back (the pool is sized again, review r19 M1; nothing lent at load)
@@ -2847,7 +2849,7 @@ static void emb_row(const Engine* E, int t, bf16* dst) {
 // allocates its workspace), never inside a prefill; 3 cards (distributed prefill) only. Review pf8 M1: a failure (VRAM)
 // leaves them unset and the prefill keeps one stream
 static void ovl_init(Engine* E) {
-    if (E->cards.size() != 3 || E->o.chunk <= MAXR || !E->o.pdist || !E->asplit) return;
+    if (E->o.chunk <= MAXR || !E->o.pdist || !E->asplit) return;
     for (auto& c : E->cards) {
         DevGuard dg(c.dev);
         if (c.sxc) continue;
@@ -3054,6 +3056,76 @@ static void eg_mirror_open(Engine* E) {
         }
     }
 }
+// Check CUDA ordinals, not an nvidia-smi/visibility-string count. TP6 cannot use TP3's hostx fallback.
+static int init_devices(int requested, bool& mesh) {
+    const char* nc = getenv("DSV4_NC");
+    const int env_nc = !nc || !*nc ? 0 : strcmp(nc, "3") == 0 ? 3 : strcmp(nc, "6") == 0 ? 6 : -1;
+    if (env_nc < 0 || (requested && env_nc && requested != env_nc)) {
+        logf_("DSV4_NC must be 3 or 6 and agree with the requested tensor-parallel width\n");
+        return 0;
+    }
+    const int n = requested ? requested : env_nc ? env_nc : 3;
+    const bool strict = n == 6;
+    const bool nop2p = getenv("DSV4_NOP2P") != nullptr;
+    if (strict && nop2p) {
+        logf_("TP6 requires all-pairs CUDA peer access: unset DSV4_NOP2P\n");
+        return 0;
+    }
+    int visible = 0;
+    cudaError_t e = cudaGetDeviceCount(&visible);
+    if (e != cudaSuccess || visible < n) {
+        logf_("DSV4 TP%d needs %d distinct CUDA-visible GPUs; found %d (%s)\n",
+              n, n, visible, cudaGetErrorString(e));
+        return 0;
+    }
+    mesh = !nop2p;
+    if (nop2p) logf_("DSV4_NOP2P: peer access not enabled (stock-driver behaviour)\n");
+    for (int k = 0; k < n; k++) {
+        DCK(cudaSetDevice(k));
+        DCK(cudaSetDeviceFlags(cudaDeviceScheduleSpin));
+        DCK(cudaFree(0));
+        if (strict) {
+            cudaDeviceProp p{};
+            char bus[32];
+            DCK(cudaGetDeviceProperties(&p, k));
+            DCK(cudaDeviceGetPCIBusId(bus, sizeof bus, k));
+            logf_("DSV4 TP6 rank %d: PCI %s, %s, sm_%d%d\n", k, bus, p.name, p.major, p.minor);
+        }
+    }
+    for (int k = 0; k < n && !nop2p; k++) {
+        DCK(cudaSetDevice(k));
+        for (int j = 0; j < n; j++) {
+            if (j == k) continue;
+            int ok = 0;
+            e = cudaDeviceCanAccessPeer(&ok, k, j);
+            if (e == cudaSuccess && ok) {
+                e = cudaDeviceEnablePeerAccess(j, 0);
+                if (e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled) {
+                    cudaGetLastError();
+                    continue;
+                }
+                logf_("peer %d -> %d: %s\n", k, j, cudaGetErrorString(e));
+                cudaGetLastError();
+            }
+            if (strict) {
+                logf_("DSV4 TP6 requires all 30 directed CUDA peer links: rank %d -> %d unavailable; no TP3/host fallback\n",
+                      k, j);
+                return 0;
+            }
+            mesh = false;
+        }
+    }
+    if (strict) logf_("DSV4 TP6: all 30 directed CUDA peer links enabled\n");
+    return n;
+}
+
+bool check_devices() {
+    bool mesh = false;
+    const int nc = init_devices(0, mesh);
+    if (nc) logf_("DSV4 TP%d topology: %s\n", nc, mesh ? "all directed CUDA peer links enabled" : "not an all-pairs peer mesh");
+    return nc != 0;
+}
+
 Engine* create(const Options& opt) {
     auto t0 = clk::now();
     std::string ldtl_s;   // R24 [dsv4-r24-load]: elapsed seconds at the load steps (one log line)
@@ -3062,6 +3134,13 @@ Engine* create(const Options& opt) {
         snprintf(b, sizeof b, "%s%s %.1f", ldtl_s.empty() ? "" : ", ", what, ms_since(t0) / 1e3);
         ldtl_s += b;
     };
+    bool mesh = false;
+    const int NC = init_devices(opt.tp, mesh);
+    if (!NC) return nullptr;
+    if (NC == 6 && (opt.gguf_model.empty() || !opt.asplit || !opt.hsplit || !opt.pdist || !opt.dyn || getenv("DSV4_NOPSPLIT"))) {
+        logf_("DSV4 TP6 requires a DeepSeek GGUF with attention, head and dynamic expert splits enabled\n");
+        return nullptr;
+    }
     Engine* E = new Engine();
     E->o = opt;
     E->ds_plain = E_dsplainstart;   // R19 [dsv4-r19-specstart]: the first sequence too (reset() sets it for the next ones)
@@ -3137,11 +3216,7 @@ Engine* create(const Options& opt) {
         }
     }
     ldtl("pack meta");   // R24 [dsv4-r24-load] load timeline
-    // ---- layer split by memory (estimate): per-layer non-expert bytes + hot experts of the converter's set
-    int ndev = 0;
-    DCK(cudaGetDeviceCount(&ndev));
-    DCHECK(ndev >= 3, "need 3 GPUs, have %d", ndev);
-    const int NC = 3;
+    // Per-layer non-expert bytes + hot experts of the converter's set.
     E->cards.resize(NC);
     const size_t XB = expert_bytes(XF_FP4);
     std::vector<double> lb(NL), lb0(NL);   // lb0: non-expert part only
@@ -3154,40 +3229,9 @@ Engine* create(const Options& opt) {
         b += (double)nh * XB;
         lb[l] = b;
     }
-    for (int k = 0; k < NC; k++) {
-        DCK(cudaSetDevice(k));
-        DCK(cudaSetDeviceFlags(cudaDeviceScheduleSpin));   // lowest latency for the per-layer routing wait
-        DCK(cudaFree(0));
-        E->cards[k].dev = k;
-    }
-    bool p2p_fail = false;
-    // release prep: DSV4_NOP2P=1 = a stock driver (no peer access enabled at all; the driver stages cross-card copies)
-    const bool nop2p = getenv("DSV4_NOP2P") != nullptr;
-    if (nop2p) logf_("DSV4_NOP2P: peer access not enabled (stock-driver behaviour)\n");
-    auto can_peer = [&](int k, int j) {
-        int ok = 0;
-        return !nop2p && cudaDeviceCanAccessPeer(&ok, k, j) == cudaSuccess && ok;
-    };
-    for (int k = 0; k < NC; k++) {   // review L15: direct peer copies (hand-offs, compressed-row broadcasts)
-        DCK(cudaSetDevice(k));
-        for (int j = 0; j < NC; j++) {
-            if (j != k && can_peer(k, j)) {
-                cudaError_t e = cudaDeviceEnablePeerAccess(j, 0);
-                if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {
-                    logf_("peer %d -> %d: %s\n", k, j, cudaGetErrorString(e));
-                    p2p_fail = true;   // review r8 L6: the splits need it (a store would fault)
-                }
-                cudaGetLastError();
-            }
-        }
-    }
+    for (int k = 0; k < NC; k++) E->cards[k].dev = k;
     if (o.asplit) {   // R8: the attention split needs direct stores between every pair of cards
-        bool all = true;
-        for (int k = 0; k < NC; k++)
-            for (int j = 0; j < NC; j++) {
-                if (j != k && !can_peer(k, j)) all = false;
-            }
-        E->asplit = all && !p2p_fail;
+        E->asplit = mesh;
         // (GGUF pool mode only: its splits exchange through LL12 receive words and staged copies alone)
         E->hostx = !E->asplit && NC == 3 && !o.gguf_dir.empty() && !getenv("DSV4_NOHOSTX");
         if (E->hostx) E->asplit = true;
@@ -3198,19 +3242,23 @@ Engine* create(const Options& opt) {
                 DCK(cudaMemcpyToSymbol(c_llgate, &one, sizeof one));
             }
         }
-        logf_(all && !p2p_fail ? "attention split over the 3 cards (P2P)\n"
-              : E->hostx ? "no P2P between every pair of cards: attention split over the 3 cards through host memory\n"
-                         : "warning: no P2P between every pair of cards: attention split off\n");
+        if (mesh) logf_("attention split over the %d cards (P2P)\n", NC);
+        else logf_(E->hostx ? "no P2P between every pair of cards: attention split over the 3 cards through host memory\n"
+                            : "warning: no P2P between every pair of cards: attention split off\n");
     }
     // R9 expert split: needs the P2P stores of the attention split; the cb3 tiers (dynamic cb3 pool, static band) stay
     // on the owner card, so it is off with them
     E->xsplit = o.xsplit && E->asplit && !o.band_cb3 && (E->dyn_fp4 || !o.dyn);
     if (o.xsplit && !E->xsplit) logf_("expert split off (needs P2P, FP4 dynamic tier or --dyn 0, no --band-cb3)\n");
-    if (E->xsplit) logf_("hot experts of every layer split over the 3 cards (P2P)\n");
-    // R16: the non-FP4 pool (M23 / GGUF packs: every expert has a host copy) spread over the 3 cards, each card running its
-    // own pool experts of every layer on a copy of x / ids / w (the R9 X4 / X5 exchanges); results added in routing order
+    if (E->xsplit) logf_("hot experts of every layer split over the %d cards (P2P)\n", NC);
+    // Per-card pool experts consume the same x / ids / weights; the owner gathers in routing order.
     E->psplit = !E->xsplit && E->asplit && o.dyn && !E->dyn_fp4 && E->pfmt != XF_CB3 && !o.band_cb3 && !getenv("DSV4_NOPSPLIT");
-    if (E->psplit) logf_("pool experts of every layer split over the 3 cards (P2P)\n");
+    if (NC == 6 && (!E->gg || !E->psplit)) {
+        logf_("DSV4 TP6 requires Maya-S GGUF routed experts in the split pool\n");
+        delete E;
+        return nullptr;
+    }
+    if (E->psplit) logf_("pool experts of every layer split over the %d cards (%s)\n", NC, E->hostx ? "host memory" : "P2P");
     E->borrow = o.borrow && E->xsplit && E->dyn_fp4;
     // R19 [dsv4-r19-pool]: the split M23 / GGUF pool lends its tail to long prefills (every expert has a host copy)
     E->gborrow = o.borrow && !E->borrow && E->psplit && !getenv("DSV4_NOGBORROW");
@@ -3218,7 +3266,7 @@ Engine* create(const Options& opt) {
     g_pfxa_bytes = 0;
     // review pf12 M1: only where the prefetch can run (pfx_on's static conditions); E_pfx_max = DSV4_PFX_MAX > 0
     const bool pfx_can = !getenv("DSV4_NOPFX") && !(getenv("DSV4_PFX_MAX") && atoi(getenv("DSV4_PFX_MAX")) <= 0) &&
-                         o.pdist && E->asplit && E->cards.size() == 3 && !E->hostx && !getenv("DSV4_NOLB") &&
+                         o.pdist && E->asplit && !E->hostx && !getenv("DSV4_NOLB") &&
                          !getenv("DSV4_PDCHK");
     if (E->gborrow && E->gg && E_pfxb_n > 0 && pfx_can) {   // [dsv4-pf12-pfxb]
         size_t mx = 0;
@@ -3271,9 +3319,7 @@ Engine* create(const Options& opt) {
         // pool only: the loan zones live there); DSV4_NOCTXLAZY=1 = the static reservation
         // review rel7 M4 (measured: DSV4_NOP2P=1 failed the first compressed-row broadcast, cudaMemcpyAsync Default
         // between two cards' VMM memory: invalid argument): lazy only with peer access between every pair
-        bool allp = !p2p_fail;
-        for (int k = 0; k < NC; k++)
-            for (int j = 0; j < NC; j++) allp = allp && (j == k || can_peer(k, j));
+        const bool allp = mesh;
         E->lz = E->gg && E->psplit && o.dyn && o.maxctx > lz_base_ctx() && !getenv("DSV4_NOCTXLAZY") && lzd().ok && allp;
         // [dsv4-rel8-ctxdef] the server's default context (no --max-ctx): the lazy reservation serves it for free; the
         // static one maps every position at load, so the default is ctx_static there (an explicit --max-ctx always wins)
@@ -3332,7 +3378,6 @@ Engine* create(const Options& opt) {
                 Card& c = E->cards[k];
                 c.lz_acc.clear();
                 for (int j = 0; j < NC; j++) {
-                    if (j != k && (p2p_fail || !can_peer(j, k))) continue;
                     CUmemAccessDesc a = {};
                     a.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
                     a.location.id = E->cards[j].dev;
@@ -3535,7 +3580,7 @@ Engine* create(const Options& opt) {
             xzero(E, c.rx1, (size_t)MAXR * X1W * 16);
             xzero(E, c.rx2, (size_t)NC * MAXR * X2W * 16);
             xzero(E, c.rx3, (size_t)NC * MAXR * X3W * 16);
-            c.d_ysl = (float*)dmalloc((size_t)MAXR * 1728 * 4);
+            c.d_ysl = (float*)dmalloc((size_t)MAXR * WO_ROWS_MAX * 4);
             c.rxh = (uint4*)xalloc(E, (size_t)7008 * 16);   // (20480 + 4 + 512 + 2) / 3 words
             c.rxc = (uint4*)xalloc(E, (size_t)((o.maxctx / CAND_BS + 1 + 3) / 4 + 3) / 3 * 16 + 64);
             c.rxx = (uint4*)xalloc(E, (size_t)((D + 2) / 3) * 16);
@@ -3622,8 +3667,7 @@ Engine* create(const Options& opt) {
         DCK(cudaFuncSetAttribute(k_attn_tc2, cudaFuncAttributeMaxDynamicSharedMemorySize, TC2_SMEM));   // [dsv4-pf-attn2]
     }
     ldtl("cards (streams, cuBLAS, workspaces)");   // R24 [dsv4-r24-load] load timeline
-    // ---- layer split (after the split-independent workspaces): maximize the smallest spare over the 3 cards of
-    // free - reserve - head (last card) - sum over its layers of (non-expert + must-be-resident experts)
+    // Divide per-layer ownership by spare VRAM; sharded attention/expert/head work still spans every rank.
     {
         std::vector<double> cap(NC);
         for (int k = 0; k < NC; k++) {
@@ -3633,67 +3677,73 @@ Engine* create(const Options& opt) {
             cap[k] = (double)fr - o.reserve_gb * 1e9 - (k == NC - 1 ? (double)MAXR * V * 4 : 0) -
                      (E->hsplit ? (double)V * D * 2 / NC : k == NC - 1 ? (double)V * D * 2 : 0);
             if (k == NC - 1 && o.dspark) cap[k] -= dspark_bytes(o);
-            // R8 shares: the per-layer estimate counts a layer's full wq_b / wo_a / wo_b (117.4 MB) on its owner; with
-            // the split the owner keeps 32.7 MB of it, every other card 42.3 MB, + 117 MB staging + rings (review r8 M1:
-            // per layer count, in search() below)
+            if (NC == 6 && E->hsplit && k != NC - 1) cap[k] -= (double)MAXR * V * 4;  // head scratch on all ranks
         }
         std::vector<double> pre(NL + 1, 0);
         for (int l = 0; l < NL; l++) pre[l + 1] = pre[l] + lb[l];
         double best = -1e30;
-        int ba = 1, bb = 2;
-        const bool per_layer = pre[NL] - std::accumulate(lb0.begin(), lb0.end(), 0.0) < 1e9;   // must-resident < 1 GB
-        // review r8 M1: the attention-split correction of a card holding L layers (owner share 32.7 MB of the 117.4 MB the
-        // estimate counts per own layer, 42.3 MB of every other layer, + 124 MB staging and rings)
-        auto acorr = [&](int L) { return E->asplit ? 124e6 + 42.3e6 * (NL - L) - (117.4e6 - 32.7e6) * L : 0.0; };
-        auto search = [&] {   // DSpark: its target layers 37..39 must sit on the last card (y <= DS_T0)
-            best = -1e30;
-            for (int x = 1; x < NL - 1; x++)
-                for (int y = x + 1; y < (o.dspark ? DS_T0 + 1 : NL); y++) {
-                    const double c0 = cap[0] - acorr(x), c1 = cap[1] - acorr(y - x), c2 = cap[2] - acorr(NL - y);
-                    double m = std::min({c0 - pre[x], c1 - (pre[y] - pre[x]), c2 - (pre[NL] - pre[y])});
-                    if (per_layer)   // no must-resident set (every expert has a host copy): the pools are per layer,
-                        m = std::min({(c0 - pre[x]) / x, (c1 - (pre[y] - pre[x])) / (y - x),   // so balance
-                                      (c2 - (pre[NL] - pre[y])) / (NL - y)});                    // slots per layer (R7-6)
-                    if (m > best) {
-                        best = m;
-                        ba = x;
-                        bb = y;
-                    }
-                }
+        const bool per_layer = pre[NL] - std::accumulate(lb0.begin(), lb0.end(), 0.0) < 1e9;
+        const auto first = tp_shares(NC, 0);
+        auto bytes = [](const TpShare& a) {
+            return (a.ng * ((double)AT_HG * HD * QLR + (double)OLR * AT_HG * HD)
+                    + (double)a.nn * OG * OLR) * (34.0 / 32);
         };
-        search();
-        auto take_placement = [&] {   // the earlier run's split too (review M3: same layout across restarts)
+        const double own = bytes(first[0]) - 117.4e6;
+        double helper[NCMAX] = {};
+        if (NC == 6)
+            for (int k = 0; k < NC; k++)
+                for (int owner = 0; owner < NC; owner++)
+                    if (owner != k)
+                        helper[k] += (bytes(tp_shares(NC, owner)[k]) + (double)ARING * HD * 2 + NH * 4) / (NC - 1);
+        auto acorr = [&](int k, int count) {
+            if (!E->asplit) return 0.0;
+            // TP3 keeps its historical estimate; TP6 sums the Q8_0 owner slice and mean helper slice plus its ring.
+            if (NC == 3) return 124e6 + 42.3e6 * (NL - count) - (117.4e6 - 32.7e6) * count;
+            return own * count + helper[k] * (NL - count);
+        };
+        auto spare = [&](int k, int lo, int hi) { return cap[k] - acorr(k, hi - lo) - (pre[hi] - pre[lo]); };
+        auto search = [&] {
+            return tp_layer_cuts(NC, o.dspark ? DS_T0 : NL - 1, [&](int k, int lo, int hi) {
+                const double b = spare(k, lo, hi);
+                return per_layer ? b / (hi - lo) : b;
+            });
+        };
+        auto cut = search();
+        auto take_placement = [&] {
             if (o.placement_in.empty()) return;
             Json pj = Json::parse(rd_file(o.placement_in));
-            if (pj.has("split")) {
-                ba = (int)pj["split"][0].i();
-                bb = (int)pj["split"][1].i();
-                best = std::min({cap[0] - acorr(ba) - pre[ba], cap[1] - acorr(bb - ba) - (pre[bb] - pre[ba]),
-                                 cap[2] - acorr(NL - bb) - (pre[NL] - pre[bb])});
+            if (!pj.has("split")) return;
+            DCHECK(pj["split"].arr.size() == (size_t)NC - 1, "placement split does not match TP%d", NC);
+            for (int k = 1; k < NC; k++) {
+                const auto b = pj["split"][k - 1].i();
+                DCHECK(b > cut[k - 1] && b < NL, "placement split: invalid layer cut");
+                cut[k] = (int)b;
             }
         };
         take_placement();
+        const int bb = cut[NC - 1];
         double ne_last = 0;
         for (int l = bb; l < NL; l++) ne_last += lb0[l];
         // review r6 M4 / r7 M5: the drafter leaves the last card less than 1 GB for expert slots beyond its non-expert
         // layers (must-resident experts may degrade to the lane, the drafter may not), or a loaded split puts a DSpark
         // target layer (37..39) off the last card: the model runs, DSpark off
-        if (o.dspark && (cap[NC - 1] - acorr(NL - bb) - ne_last < 1e9 || bb > DS_T0)) {
+        if (o.dspark && (cap[NC - 1] - acorr(NC - 1, NL - bb) - ne_last < 1e9 || bb > DS_T0)) {
+            const double nbytes = dspark_bytes(o);
             logf_("warning: DSpark needs %.2f GB on card %d that is not there (left for experts %.2f GB, split at %d): DSpark off\n",
-                  dspark_bytes(o) / 1e9, NC - 1, (cap[NC - 1] - ne_last) / 1e9, bb);
+                  nbytes / 1e9, NC - 1, (cap[NC - 1] - ne_last) / 1e9, bb);
             E->o.dspark = 0;
-            cap[NC - 1] += dspark_bytes(o);
-            search();
+            cap[NC - 1] += nbytes;
+            cut = search();
             take_placement();
         }
-        E->cards[0].l0 = 0;
-        E->cards[0].l1 = E->cards[1].l0 = ba;
-        E->cards[1].l1 = E->cards[2].l0 = bb;
-        E->cards[2].l1 = NL;
         for (int k = 0; k < NC; k++) {
             Card& c = E->cards[k];
+            c.l0 = cut[k];
+            c.l1 = cut[k + 1];
             for (int l = c.l0; l < c.l1; l++) E->L[l].card = k;
-            double ld = (k == 0 ? pre[ba] : k == 1 ? pre[bb] - pre[ba] : pre[NL] - pre[bb]);
+            const double ld = pre[c.l1] - pre[c.l0];
+            const double s = spare(k, c.l0, c.l1);
+            best = std::min(best, per_layer && o.placement_in.empty() ? s / (c.l1 - c.l0) : s);
             logf_("card %d: layers %d..%d, free %.2f GB, planned non-expert + must-resident %.2f GB, spare %.2f GB\n",
                   k, c.l0, c.l1 - 1, cap[k] / 1e9, ld / 1e9, (cap[k] - ld) / 1e9);
         }
@@ -3816,15 +3866,7 @@ Engine* create(const Options& opt) {
     }
     ldtl("layer weights");   // R24 [dsv4-r24-load] load timeline
     g_mtag = 4;
-    if (E->asplit) {   // R8: attention shares (owner: 2 wo_a groups, the others 3 each; wo_b rows 1696 / 1728 / 1696)
-        auto view = [](const F8& f, int r0, int nr) {
-            F8 v = f;
-            v.w = f.w + (size_t)r0 * f.K;
-            if (f.sq) v.sq = f.sq + (size_t)r0 * (f.K / 32);
-            else v.s = f.s + (size_t)(r0 / 32) * (f.K / 32);
-            v.N = nr;
-            return v;
-        };
+    if (E->asplit) {
         auto rows = [&](const std::string& name, int r0, int nr) {   // own copy of rows [r0, r0 + nr) of an FP8 weight
             if (st.get(name + ".weight").dtype == "Q8_0") return up_q8(st.get(name + ".weight"), r0, nr);
             const TensorInfo& w = st.get(name + ".weight");
@@ -3841,35 +3883,33 @@ Engine* create(const Options& opt) {
             f.s = ds;
             return f;
         };
-        const int NNr[3] = {1696, 1728, 1696};
+        if (NC == 6) {
+            const auto first = tp_shares(NC, 0);
+            for (int k = 0; k < NC; k++)
+                logf_("TP6 attention role %d: %d heads, %d wo_b rows (role 0 owns the layer and its indexer)\n",
+                      k, first[k].ng * AT_HG, first[k].nn);
+        }
         for (int l = 0; l < NL; l++) {
             Layer& W = E->L[l];
-            int order[3] = {W.card, -1, -1}, q = 1;
-            for (int k = 0; k < NC; k++)
-                if (k != W.card) order[q++] = k;
-            int g0 = 0, n0 = 0;
-            for (int i = 0; i < NC; i++) {
-                const int k = order[i];
+            const auto shares = tp_shares(NC, W.card);
+            for (int k = 0; k < NC; k++) {
                 Layer::AShare& A = W.ash[k];
-                A.g0 = g0;
-                A.ng = i == 0 ? 2 : 3;
-                A.n0 = n0;
-                A.nn = NNr[i];
-                g0 += A.ng;
-                n0 += A.nn;
+                const auto s = shares[k];
+                A.g0 = s.g0;
+                A.ng = s.ng;
+                A.n0 = s.n0;
+                A.nn = s.nn;
                 std::string a = "layers." + std::to_string(l) + ".attn.";
                 DCK(cudaSetDevice(E->cards[k].dev));
-                (void)view;
                 A.wq_b = rows(a + "wq_b", A.g0 * AT_HG * HD, A.ng * AT_HG * HD);   // each matrix stored once over the cards
                 A.wo_a = rows(a + "wo_a", A.g0 * OLR, A.ng * OLR);
                 A.wo_b = rows(a + "wo_b", A.n0, A.nn);
-                if (i == 0) A.sink = W.sink;
+                if (k == W.card) A.sink = W.sink;
                 else {
                     A.sink = up_f32(st.get(a + "attn_sink"));
                     A.ring = (bf16*)dmalloc((size_t)ARING * HD * 2);
                 }
             }
-            DCHECK(g0 == OG && n0 == D, "attention shares");
         }
     }
     ldtl("attention shares");   // R24 [dsv4-r24-load] load timeline
@@ -3899,7 +3939,7 @@ Engine* create(const Options& opt) {
         const TensorInfo& h = st.get("head.weight");
         const bool hq8 = h.dtype == "Q8_0";   // [dsv4-rel-q8]: the GGUF head (half the bytes of BF16)
         if (E->hsplit) {   // R9: rows in thirds (multiples of 8 = the GEMV's rows per block)
-            for (int k = 0; k <= NC; k++) E->hr[k] = k == NC ? V : (int)((size_t)V * k / NC / 8 * 8);
+            for (int k = 0; k <= NC; k++) E->hr[k] = tp_head_cut(NC, k);
             for (int k = 0; k < NC; k++) {
                 DevGuard dg(E->cards[k].dev);
                 if (hq8) E->head_qk[k] = up_q8(h, E->hr[k], E->hr[k + 1] - E->hr[k]);
@@ -3924,7 +3964,7 @@ Engine* create(const Options& opt) {
             DCK(cudaMemcpy(E->head, h.data, h.nbytes, cudaMemcpyHostToDevice));
         }
         E->fnorm = up_f32(st.get("norm.weight"));
-        for (size_t k = 0; k < E->cards.size() && k < 3; k++) {
+        for (int k = 0; k < NC; k++) {
             DevGuard dg(E->cards[k].dev);
             DCK(cudaEventCreateWithFlags(&E->ev_probe[k], cudaEventDisableTiming));
         }
@@ -4453,7 +4493,7 @@ Engine* create(const Options& opt) {
                         cudaGetLastError();
                         if (got) {
                             c.dpool = (uint8_t*)pp;
-                            if (c.dev >= 0 && c.dev < 3) g_mb[c.dev][g_mtag] += (double)std::max<size_t>(off, 1);
+                            g_mb[c.dev][g_mtag] += (double)std::max<size_t>(off, 1);
                         }
                     }
                     if (!got) {   // [kb-dsv4-load] the VRAM went to another process since the sizing: size again, smaller
@@ -5250,7 +5290,10 @@ Engine* create(const Options& opt) {
                        l, e);
         if (!o.placement_out.empty()) {
             FILE* f = fopen(o.placement_out.c_str(), "w");
-            fprintf(f, "{\"split\": [%d, %d], \"resident\": [", E->cards[0].l1, E->cards[1].l1);
+            DCHECK(f, "cannot write placement file %s", o.placement_out.c_str());
+            fprintf(f, "{\"split\": [");
+            for (int k = 0; k < NC - 1; k++) fprintf(f, "%s%d", k ? ", " : "", E->cards[k].l1);
+            fprintf(f, "], \"resident\": [");
             for (int l = 0; l < NL; l++) {
                 fprintf(f, "%s[", l ? ", " : "");
                 bool first = true;
@@ -5398,14 +5441,14 @@ Engine* create(const Options& opt) {
         }
         E->ra_multi = getenv("DSV4_NORAM") == nullptr;
         // R10 whole-step decode graph: needs the enqueue thread (capture one step ahead), NVMe Engram rows, no DSpark
-        // review r10 H2: the graph's hand-off and head are LL12 words, allocated only with the attention split (P2P, 3 cards)
+        // The graph's hand-off and head use the attention split's LL12 receive buffers.
         // R17: DSV4_DSGRAPH=1: DSpark keeps the graph for its one-row steps (verify passes stay eager); opt-in: R17-3
         // measured the mix slower (verify passes' lane +12-30 %, unexplained)
         E->graph = getenv("DSV4_NOGRAPH") == nullptr && E->enq_thread && E->eg_nvme &&
                    (!E->dspark || getenv("DSV4_DSGRAPH") != nullptr) && o.dump.empty() &&
-                   E->asplit && E->cards.size() == 3;
+                   E->asplit;
         if (getenv("DSV4_NOGRAPH") == nullptr && !E->graph)
-            logf_("step graph off (needs the enqueue thread, NVMe Engram rows, the attention split over 3 cards)\n");
+            logf_("step graph off (needs the enqueue thread, NVMe Engram rows, and attention split)\n");
         if (E->graph) logf_("decode step as one CUDA graph over the cards (captured one step ahead)\n");
         E->graph_cfg = E->graph;
         DCK(cudaHostAlloc((void**)&E->h_tok, 64, cudaHostAllocPortable));
@@ -5454,7 +5497,7 @@ Engine* create(const Options& opt) {
           getenv("DSV4_CPU_ISA") ? " (DSV4_CPU_ISA)" : "");
     // [dsv4-pf2-cpu]: workers on the lane's CPUs 1 .. t - 1 (idle during a prefill; they block between runs: review cpu
     // H1), DSV4_CPUPF_SMT=1: + their siblings; only where moe_prefill can use them (distributed prefill on 3 cards)
-    if (pfcpu_on(E) && o.pdist && E->asplit && E->cards.size() == 3 && o.chunk > MAXR) {
+    if (pfcpu_on(E) && o.pdist && E->asplit && o.chunk > MAXR) {
         const int t = o.cpu_threads, np = (int)sysconf(_SC_NPROCESSORS_ONLN);
         std::vector<int> cpus;
         for (int k = 1; k < t && k < np; k++) cpus.push_back(k);
@@ -6932,21 +6975,47 @@ static void xseg_add(XSeg& g, void* p, int ld, int w, int nr) {
     g.tot += w;
     g.wpr = (g.tot + 2) / 3;
 }
-static void xpush(Card& c, const XSeg& g, int n, uint4* d0, uint4* d1, unsigned tag) {
-    k_xpush<<<cdiv((size_t)n * g.wpr, 128), 128, 0, c.st>>>(g, n, d0, d1, tag);
+template<int NP>
+static void xpush(Card& c, const XSeg& g, int n, const XPushDst<NP>& dst, unsigned tag) {
+    k_xpush<NP><<<cdiv((size_t)n * g.wpr, 128), 128, 0, c.st>>>(g, n, dst, tag);
+}
+template<int NP, class Dest>
+static void xpush_peers(Card& c, const XSeg& g, int n, unsigned tag, Dest dest) {
+    XPushDst<NP> dst;
+    for (int p = 0; p < NP; p++) dst.p[p] = dest(tp_card(c.dev, p + 1));
+    xpush(c, g, n, dst, tag);
+}
+template<class Dest>
+static void xpush_peers(const Engine* E, Card& c, const XSeg& g, int n, unsigned tag, Dest dest) {
+    if (E->cards.size() == 3) xpush_peers<2>(c, g, n, tag, dest);
+    else xpush_peers<NCMAX - 1>(c, g, n, tag, dest);
 }
 static void xpull(Card& c, const XSeg& g, int n, const uint4* src, unsigned tag) {
     k_xpull<<<cdiv((size_t)n * g.wpr, 128), 128, 0, c.st>>>(g, n, src, tag);
 }
-static bool E_xp2_off = getenv("DSV4_NOXPULL2") != nullptr;   // R10: one launch for the two peers' pulls
-static void xpull2(Card& c, const XSeg& g1, const uint4* s1, const XSeg& g2, const uint4* s2, int n, unsigned tag) {
-    if (E_xp2_off) {
-        xpull(c, g1, n, s1, tag);
-        xpull(c, g2, n, s2, tag);
-        return;
+static bool E_xp2_off = getenv("DSV4_NOXPULL2") != nullptr;
+template<int NP, class Seg>
+static void xpull_peers(Card& c, int n, const uint4* ring, size_t stride, unsigned tag, Seg seg) {
+    XPullSet<NP> in;
+    int blocks = 0;
+    for (int p = 0; p < NP; p++) {
+        const int j = tp_card(c.dev, p + 1);
+        const XSeg g = seg(j);
+        const uint4* src = ring + j * stride;
+        if (E_xp2_off) xpull(c, g, n, src, tag);
+        else {
+            in.seg[p] = g;
+            in.src[p] = src;
+            blocks += cdiv((size_t)n * g.wpr, 128);
+            in.end[p] = blocks;
+        }
     }
-    const unsigned nb1 = cdiv((size_t)n * g1.wpr, 128), nb2 = cdiv((size_t)n * g2.wpr, 128);
-    k_xpull2<<<nb1 + nb2, 128, 0, c.st>>>(g1, s1, g2, s2, n, (int)nb1, tag);
+    if (!E_xp2_off) k_xpull_many<NP><<<blocks, 128, 0, c.st>>>(in, n, tag);
+}
+template<class Seg>
+static void xpull_peers(const Engine* E, Card& c, int n, const uint4* ring, size_t stride, unsigned tag, Seg seg) {
+    if (E->cards.size() == 3) xpull_peers<2>(c, n, ring, stride, tag, seg);
+    else xpull_peers<NCMAX - 1>(c, n, ring, stride, tag, seg);
 }
 // [dsv4-dec2-attl] (review dec2 M1) DSV4_NOATTL=1: the R10 attention kernel k_attn_o (same values)
 static const bool E_attl_off = getenv("DSV4_NOATTL") != nullptr;
@@ -6964,7 +7033,7 @@ static const bool E_x2q_off = getenv("DSV4_NOX2Q") != nullptr;
 // every card's int8 scratch allocated)
 static bool x2q_on(const Engine* E, const Layer& W, int n) {
     if (E_x2q_off || n > MAXR) return false;
-    for (int j = 0; j < (int)E->cards.size() && j < 3; j++)
+    for (size_t j = 0; j < E->cards.size(); j++)
         if (!W.ash[j].wo_b.sq || W.ash[j].ng <= 0 || !E->cards[j].d_di8) return false;
     return true;
 }
@@ -7002,49 +7071,37 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
         if (!rf) rope(st, o + (size_t)h0 * HD, NH * HD, n, nh, HD, k.cosv[kind], k.sinv[kind], s, 1, 1);
         linq(k, A.wo_a, o + (size_t)A.g0 * AT_HG * HD, NH * HD, n, o2 + (size_t)A.g0 * OLR, OG * OLR, OLR,
              oq ? oq + (size_t)h0 * HD : nullptr);
-        // X2: my o2 columns to the other two cards
-        uint4* dst[2] = {};
-        int nd = 0;
-        for (int j = 0; j < 3; j++)
-            if (j != ki) dst[nd++] = E->cards[j].rx2 + (size_t)ki * MAXR * X2W;
+        auto dst = [&](int j) { return E->cards[j].rx2 + (size_t)ki * MAXR * X2W; };
         if (x2q_on(E, W, n)) {   // [dsv4-dec2-x2q]: my columns as wo_b's int8 input (k_q8r's values), sent int8 + scales
             int8_t* q = k.d_di8 + (size_t)A.g0 * OLR;
             float* qs = k.d_di8s + (size_t)A.g0 * OLR / 32;
             const int kc = A.ng * OLR;
             k_q8rs<<<cdiv((size_t)n * kc, 256), 256, 0, st>>>(o2 + (size_t)A.g0 * OLR, OG * OLR, n, kc, q, OG * OLR, qs,
                                                               OG * OLR / 32);
-            xpush(k, xseg({{q, OG * OLR / 4, kc / 4, 0, -1}, {qs, OG * OLR / 32, kc / 32, 0, -1}}), n, dst[0], dst[1], tag + 1);
+            xpush_peers(E, k, xseg({{q, OG * OLR / 4, kc / 4, 0, -1}, {qs, OG * OLR / 32, kc / 32, 0, -1}}), n, tag + 1, dst);
             return;
         }
-        xpush(k, xseg({{o2 + (size_t)A.g0 * OLR, OG * OLR, A.ng * OLR, 0, -1}}), n, dst[0], dst[1], tag + 1);
+        xpush_peers(E, k, xseg({{o2 + (size_t)A.g0 * OLR, OG * OLR, A.ng * OLR, 0, -1}}), n, tag + 1, dst);
         return;
     }
     const bool x2q = x2q_on(E, W, n);
-    {   // theirs into mine (R10: both peers in one launch)
-        int js[2], nj = 0;
-        for (int j = 0; j < 3; j++)
-            if (j != ki) js[nj++] = j;
-        const Layer::AShare &B0 = W.ash[js[0]], &B1 = W.ash[js[1]];
-        if (x2q) {   // [dsv4-dec2-x2q]: their int8 columns + scales straight into wo_b's input
-            auto seg = [&](const Layer::AShare& B) {
-                return xseg({{k.d_di8 + (size_t)B.g0 * OLR, OG * OLR / 4, B.ng * OLR / 4, 0, -1},
-                             {k.d_di8s + (size_t)B.g0 * OLR / 32, OG * OLR / 32, B.ng * OLR / 32, 0, -1}});
-            };
-            xpull2(k, seg(B0), k.rx2 + (size_t)js[0] * MAXR * X2W, seg(B1), k.rx2 + (size_t)js[1] * MAXR * X2W, n, tag + 1);
-        } else
-        xpull2(k, xseg({{o2 + (size_t)B0.g0 * OLR, OG * OLR, B0.ng * OLR, 0, -1}}), k.rx2 + (size_t)js[0] * MAXR * X2W,
-               xseg({{o2 + (size_t)B1.g0 * OLR, OG * OLR, B1.ng * OLR, 0, -1}}), k.rx2 + (size_t)js[1] * MAXR * X2W, n,
-               tag + 1);
-    }
+    xpull_peers(E, k, n, k.rx2, MAXR * X2W, tag + 1, [&](int j) {
+        const auto& B = W.ash[j];
+        if (x2q)
+            return xseg({{k.d_di8 + (size_t)B.g0 * OLR, OG * OLR / 4, B.ng * OLR / 4, 0, -1},
+                         {k.d_di8s + (size_t)B.g0 * OLR / 32, OG * OLR / 32, B.ng * OLR / 32, 0, -1}});
+        return xseg({{o2 + (size_t)B.g0 * OLR, OG * OLR, B.ng * OLR, 0, -1}});
+    });
     const bool own = ki == W.card;
     float* y = own ? k.ao + A.n0 : k.d_ysl;
     if (x2q)   // the whole int8 input is in place: the GEMV without its k_q8r (same values)
-        i8_linear(st, (const int8_t*)A.wo_b.w, A.wo_b.sq, A.wo_b.N, A.wo_b.K, 0, nullptr, 0, n, y, own ? D : 1728, k.d_di8,
+        i8_linear(st, (const int8_t*)A.wo_b.w, A.wo_b.sq, A.wo_b.N, A.wo_b.K, 0, nullptr, 0, n, y, own ? D : WO_ROWS_MAX, k.d_di8,
                   k.d_di8s, (size_t)MAXR * NH * HD, true);
     else
-    linq(k, A.wo_b, o2, OG * OLR, n, y, own ? D : 1728);
+        linq(k, A.wo_b, o2, OG * OLR, n, y, own ? D : WO_ROWS_MAX);
     if (!own)   // X3: my wo_b rows to the owner
-        xpush(k, xseg({{k.d_ysl, 1728, A.nn, 0, -1}}), n, E->cards[W.card].rx3 + (size_t)ki * MAXR * X3W, nullptr, tag + 2);
+        xpush(k, xseg({{k.d_ysl, WO_ROWS_MAX, A.nn, 0, -1}}), n,
+              XPushDst<1>{{E->cards[W.card].rx3 + (size_t)ki * MAXR * X3W}}, tag + 2);
 }
 static bool E_astage_off = getenv("DSV4_NOASTAGE") != nullptr;   // R9: old order (each card's whole share in turn)
 static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, int nsel, int kind) {
@@ -7063,11 +7120,8 @@ static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, 
         xseg_add(g1, c.src[csi].ckv + (size_t)cg0 * HD, HD / 2, HD / 2, cng);
         xseg_add(g1, c.src[csi].ik + (size_t)cg0 * IDIM, IDIM / 2, IDIM / 2, cng);
     }
-    uint4* dst[2] = {};
-    int nd = 0;
-    for (int j = 0; j < 3; j++)
-        if (j != oi) dst[nd++] = E->cards[j].rx1;
-    xpush(c, g1, n, dst[0], dst[1], tag);
+    const int NC = (int)E->cards.size();
+    xpush_peers(E, c, g1, n, tag, [&](int j) { return E->cards[j].rx1; });
     auto share = [&](int j, int stage) {
         Card& k = E->cards[j];
         DCK(cudaSetDevice(k.dev));
@@ -7084,30 +7138,22 @@ static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, 
         }
         attn_share(E, k, j, W, l, s, n, nsel, kind, j == oi ? W.kvw : A.ring, j == oi ? W.kmask : ARING - 1, tag, stage);
     };
-    int ord[3], no = 0;   // stages 0, 1: owner first; stage 2: the others first (the owner then waits for their X3)
-    ord[no++] = oi;
-    for (int j = 0; j < 3; j++)
-        if (j != oi) ord[no++] = j;
+    // wq_b and attention stage the input broadcasts before queuing any X2 pulls.
     if (E_astage_off) {
-        for (int i = 1; i < 3; i++)
-            for (int stg = 0; stg < 3; stg++) share(ord[i], stg);
+        for (int i = 1; i < NC; i++)
+            for (int stg = 0; stg < 3; stg++) share(tp_card(oi, i), stg);
         for (int stg = 0; stg < 3; stg++) share(oi, stg);
     } else {
         for (int stg = 0; stg < 2; stg++)
-            for (int i = 0; i < 3; i++) share(ord[i], stg);
-        share(ord[1], 2);
-        share(ord[2], 2);
+            for (int i = 0; i < NC; i++) share(tp_card(oi, i), stg);
+        for (int i = 1; i < NC; i++) share(tp_card(oi, i), 2);
         share(oi, 2);
     }
     DCK(cudaSetDevice(c.dev));
-    {   // X3: the other cards' wo_b rows into c.ao (R10: one launch)
-        int js[2], nj = 0;
-        for (int j = 0; j < 3; j++)
-            if (j != oi) js[nj++] = j;
-        const Layer::AShare &B0 = W.ash[js[0]], &B1 = W.ash[js[1]];
-        xpull2(c, xseg({{c.ao + B0.n0, D, B0.nn, 0, -1}}), c.rx3 + (size_t)js[0] * MAXR * X3W,
-               xseg({{c.ao + B1.n0, D, B1.nn, 0, -1}}), c.rx3 + (size_t)js[1] * MAXR * X3W, n, tag + 2);
-    }
+    xpull_peers(E, c, n, c.rx3, MAXR * X3W, tag + 2, [&](int j) {
+        const auto& B = W.ash[j];
+        return xseg({{c.ao + B.n0, D, B.nn, 0, -1}});
+    });
 }
 // [dsv4-rel2-p1] (see kv_bytes)
 static void kv_alloc(Engine* E, Layer& W, bool main) {
@@ -7310,13 +7356,12 @@ static bool pfas_gemm(Card& k, const F8& Wsh, const bf16* wd, int grow0, int Nfu
     return true;
 }
 static bool pfas_ok(Engine* E, const Layer& W, int n) {
-    if (E_pfas_off || !E->asplit || E->hostx || W.dspark || n < E_pfas_min || n > 64 * 512 || !E->o.attn_tc || E_attn2_off ||
-        E->cards.size() != 3)   // (review pf4 M1: not in the no-P2P host-exchange mode)
+    if (E_pfas_off || !E->asplit || E->hostx || W.dspark || n < E_pfas_min || n > 64 * 512 || !E->o.attn_tc || E_attn2_off)
         return false;
-    for (int j = 0; j < 3; j++) {
+    const int NC = (int)E->cards.size();
+    for (int j = 0; j < NC; j++) {
         const Layer::AShare& A = W.ash[j];
         if (!A.wq_b.sq || !A.wo_a.sq || !A.wo_b.sq || !E->cards[j].big) return false;
-        if (A.ng * AT_HG != (j == W.card ? 16 : 24)) return false;   // the k_attn_tc3 instances
     }
     for (auto& k : E->cards) {
         if (k.as_init) continue;
@@ -7329,6 +7374,10 @@ static bool pfas_ok(Engine* E, const Layer& W, int n) {
         for (auto& e : k.ev_ab) ok = ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
         ok = ok && cudaStreamCreateWithFlags(&k.ass, cudaStreamNonBlocking) == cudaSuccess;
         // review pf4 L3: the function attribute is per device
+        if (NC == 6) {
+            ok = ok && cudaFuncSetAttribute(k_attn_tc3<1, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize, tc3_smem<1, 8>()) == cudaSuccess;
+            ok = ok && cudaFuncSetAttribute(k_attn_tc5<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, tc5_smem<8>()) == cudaSuccess;
+        }
         ok = ok && cudaFuncSetAttribute(k_attn_tc3<1, 16>, cudaFuncAttributeMaxDynamicSharedMemorySize, tc3_smem<1, 16>()) == cudaSuccess;
         ok = ok && cudaFuncSetAttribute(k_attn_tc3<2, 24>, cudaFuncAttributeMaxDynamicSharedMemorySize, tc3_smem<2, 24>()) == cudaSuccess;
         ok = ok && cudaFuncSetAttribute(k_attn_tc5<16>, cudaFuncAttributeMaxDynamicSharedMemorySize, tc5_smem<16>()) == cudaSuccess;
@@ -7342,14 +7391,14 @@ static bool pfas_ok(Engine* E, const Layer& W, int n) {
         k.as_init = true;
     }
     // review pf4 M2: every (algorithm, share shape) of this chunk validated once (cached per n); a failure: unsplit
-    static std::map<std::pair<int, int>, bool> okn;   // (n, owner card): the shares' row ranges depend on the owner
-    auto f = okn.find({n, W.card});
+    static std::map<std::tuple<int, int, int>, bool> okn;
+    auto f = okn.find({NC, n, W.card});
     if (f != okn.end()) return f->second;
     bool ok = true;
     const Card& co = E->cards[W.card];
     const int slq = std::max<int>(32, (int)std::min<size_t>(NH * HD, co.deq_elems / QLR) / 32 * 32);
     const int slb = std::max<int>(32, (int)std::min<size_t>(D, co.deq_elems / (OG * OLR)) / 32 * 32);
-    for (int j = 0; j < 3 && ok; j++) {
+    for (int j = 0; j < NC && ok; j++) {
         Card& k = E->cards[j];
         DevGuard dg(k.dev);
         const Layer::AShare& A = W.ash[j];
@@ -7360,7 +7409,7 @@ static bool pfas_ok(Engine* E, const Layer& W, int n) {
         }
     }
     if (!ok) logf_("prefill attention split: off for %d rows (cublasLt check)\n", n);
-    okn[{n, W.card}] = ok;
+    okn[{NC, n, W.card}] = ok;
     return ok;
 }
 // [dsv4-pf14-owb] the owner runs the whole wo_b on the unsplit linq's row slices (one GEMM per slice and sub-block; a share's
@@ -7390,9 +7439,9 @@ static bool pfwob_ok(Engine* E, const Layer& W, int n) {
     return ok;
 }
 static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n, int nsel, int kind, bool pf) {
-    const int oi = W.card, SQ = 512;
+    const int NC = (int)E->cards.size(), oi = W.card, SQ = 512;
     const int p0 = std::max(0, s - (WIN - 1));
-    const SrcCache* scs[3] = {};
+    const SrcCache* scs[NCMAX] = {};
     // the unsplit linq's row slices (owner's dequant scratch)
     const int slq = std::max<int>(32, (int)std::min<size_t>(NH * HD, c.deq_elems / QLR) / 32 * 32);
     const int slb = std::max<int>(32, (int)std::min<size_t>(D, c.deq_elems / (OG * OLR)) / 32 * 32);
@@ -7409,7 +7458,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
     c.sel_tag = tag;
     const size_t kwo = ((size_t)n * QLR + 127) / 128 * 128;   // remote: window rows after the bf16 qr in k.qr
     const bool x1b = !E_pfas1 && !E_x1b_off && (n + SQ - 1) / SQ <= 64;
-    const bool owb = x1b && pfwob_ok(E, W, n);   // [dsv4-pf14-owb]
+    const bool owb = NC == 3 && x1b && pfwob_ok(E, W, n);   // TP6 keeps wo_b compute on every rank
     if (owb) {   // the helpers' Q8_0 wo_b rows into the owner's wo_b staging (its inbound link is idle during X1)
         DCK(cudaSetDevice(c.dev));
         DCK(cudaStreamWaitEvent(c.ass, c.ev_as[0], 0));   // after this card's earlier reads of the staging (its stream)
@@ -7424,7 +7473,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
         DCK(cudaEventRecord(c.ev_as[2], c.ass));
         if (c.stg_l != l) c.stg_l = -1;   // the staging no longer holds another layer's full matrices
     }
-    for (int j = 0; j < 3; j++) {
+    for (int j = 0; j < NC; j++) {
         Card& k = E->cards[j];
         scs[j] = W.ratio ? &k.src[src_index(kv_src_of(l))] : nullptr;
         if (j == oi) continue;
@@ -7457,10 +7506,10 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
             k.sel_tag = tag;
         }
     }
-    int ord[3] = {-1, -1, oi}, no = 0;   // the other cards first (theirs is the larger share)
-    for (int j = 0; j < 3; j++)
-        if (j != oi) ord[no++] = j;
-    for (int jj = 0; jj < 3; jj++) {
+    int ord[NCMAX];
+    for (int r = 1; r < NC; r++) ord[r - 1] = tp_card(oi, r);
+    ord[NC - 1] = oi;
+    for (int jj = 0; jj < NC; jj++) {
         const int j = ord[jj];
         Card& k = E->cards[j];
         DevGuard dg(k.dev);
@@ -7491,10 +7540,14 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
             rope(k.st, q + (size_t)h0 * HD, NH * HD, m, nh, HD, k.cosv[kind], k.sinv[kind], s + b0, 1, 0);
             const int* sp = nsel ? selp + (size_t)b0 * ITOPK : nullptr;
             const bf16* ck = scs[j] ? scs[j]->ckv : nullptr;
-            if (E_tc5_off && nh == 16)
+            if (E_tc5_off && nh == 8)
+                k_attn_tc3<1, 8><<<m, 256, tc3_smem<1, 8>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
+            else if (E_tc5_off && nh == 16)
                 k_attn_tc3<1, 16><<<m, 256, tc3_smem<1, 16>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
             else if (E_tc5_off)
                 k_attn_tc3<2, 24><<<m, 256, tc3_smem<2, 24>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
+            else if (nh == 8)
+                k_attn_tc5<8><<<m, 256, tc5_smem<8>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
             else if (nh == 16)   // [dsv4-pf13-attnsrc] transposed core, bit-identical to k_attn_tc3
                 k_attn_tc5<16><<<m, 256, tc5_smem<16>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
             else
@@ -7565,13 +7618,13 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
     }
     if (!E_pfas1) {   // v2: the exchanges per sub-block on each card's exchange stream, beside the shares / wo_b
         const int nb = (n + SQ - 1) / SQ;
-        for (int jj = 0; jj < 3; jj++) {   // o2 all-gather by sub-block
+        for (int jj = 0; jj < NC; jj++) {   // o2 all-gather by sub-block
             const int j = ord[jj];
             Card& k = E->cards[j];
             DevGuard dg(k.dev);
             for (int b = 0; b < nb; b++) {
                 const int b0 = b * SQ, m = std::min(SQ, n - b0);
-                for (int i = 0; i < 3; i++) {
+                for (int i = 0; i < NC; i++) {
                     if (i == j) continue;
                     const Layer::AShare& B = W.ash[i];
                     DCK(cudaStreamWaitEvent(k.ass, E->cards[i].ev_ab[3 * b], 0));
@@ -7583,13 +7636,13 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
             }
         }
         if (pf) pf_rec(E, W.card, 0, c.st, l, PK_WOA);
-        for (int jj = 0; jj < 3; jj++) {   // wo_b by sub-block as its o2 rows arrive
+        for (int jj = 0; jj < NC; jj++) {   // wo_b by sub-block as its o2 rows arrive
             const int j = ord[jj];
             Card& k = E->cards[j];
             DevGuard dg(k.dev);
             const Layer::AShare& A = W.ash[j];
             if (j == oi && x1b)   // [dsv4-pf5-x1b] the others' X1 pulls read xqo (c.ao), which this wo_b overwrites
-                for (int i = 0; i < 3; i++)
+                for (int i = 0; i < NC; i++)
                     if (i != oi) DCK(cudaStreamWaitEvent(k.st, E->cards[i].ev_x1[(n - 1) / SQ], 0));
             pfas_deq(k, A.wo_b, k.deq);   // (after this card's wo_a on its stream)
             for (int b = 0; b < nb; b++) {
@@ -7599,18 +7652,18 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
                 DCK(cudaEventRecord(k.ev_ab[3 * b + 2], k.st));
             }
             if (pf && j != oi) pf_rec(E, j, 0, k.st, l, PK_REXP, PK_WOB);
-            for (int i = 0; i < 3; i++)   // the others' pulls of my o2 columns are done before my stream goes on
+            for (int i = 0; i < NC; i++)   // the others' pulls of my o2 columns are done before my stream goes on
                 if (i != j) DCK(cudaStreamWaitEvent(k.st, E->cards[i].ev_ab[3 * (nb - 1) + 1], 0));
         }
         DCK(cudaSetDevice(c.dev));
         // review pf4 H1: the pulls overwrite c.ao, which holds the owner's bf16 qr (xqo) until its last sub-block's wq_b
         DCK(cudaStreamWaitEvent(c.ass, c.ev_as[1], 0));
         if (x1b)   // review pf5 H1: the others' X1 pulls read xqo (c.ao) until their last block; the ao pulls overwrite it
-            for (int i = 0; i < 3; i++)
+            for (int i = 0; i < NC; i++)
                 if (i != oi) DCK(cudaStreamWaitEvent(c.ass, E->cards[i].ev_x1[(n - 1) / SQ], 0));
         for (int b = 0; b < nb; b++) {   // the other cards' wo_b rows into c.ao by sub-block
             const int b0 = b * SQ, m = std::min(SQ, n - b0);
-            for (int j = 0; j < 3; j++) {
+            for (int j = 0; j < NC; j++) {
                 if (j == oi) continue;
                 const Layer::AShare& B = W.ash[j];
                 DCK(cudaStreamWaitEvent(c.ass, E->cards[j].ev_ab[3 * b + 2], 0));
@@ -7624,11 +7677,11 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
         return;
     }
     if (pf) pf_rec(E, W.card, 0, c.st, l, PK_ATT);
-    for (int jj = 0; jj < 3; jj++) {   // o2 all-gather (each card pulls the others' columns)
+    for (int jj = 0; jj < NC; jj++) {   // o2 all-gather (each card pulls the others' columns)
         const int j = ord[jj];
         Card& k = E->cards[j];
         DevGuard dg(k.dev);
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < NC; i++) {
             if (i == j) continue;
             const Layer::AShare& B = W.ash[i];
             DCK(cudaStreamWaitEvent(k.st, E->cards[i].ev_as[1], 0));
@@ -7638,7 +7691,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
         DCK(cudaEventRecord(k.ev_as[2], k.st));
     }
     if (pf) pf_rec(E, W.card, 0, c.st, l, PK_WOA);
-    for (int jj = 0; jj < 3; jj++) {
+    for (int jj = 0; jj < NC; jj++) {
         const int j = ord[jj];
         Card& k = E->cards[j];
         DevGuard dg(k.dev);
@@ -7648,12 +7701,12 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
             const int m = std::min(SQ, n - b0);
             pfas_gemm(k, A.wo_b, k.deq, A.n0, D, slb, k.xb + (size_t)b0 * OG * OLR, OG * OLR, m, k.ao + (size_t)b0 * D, D);
         }
-        for (int i = 0; i < 3; i++)   // the others' pulls of my o2 columns are done before my stream goes on
+        for (int i = 0; i < NC; i++)   // the others' pulls of my o2 columns are done before my stream goes on
             if (i != j) DCK(cudaStreamWaitEvent(k.st, E->cards[i].ev_as[2], 0));
         DCK(cudaEventRecord(k.ev_as[3], k.st));
     }
     DCK(cudaSetDevice(c.dev));
-    for (int j = 0; j < 3; j++) {
+    for (int j = 0; j < NC; j++) {
         if (j == oi) continue;
         const Layer::AShare& B = W.ash[j];
         DCK(cudaStreamWaitEvent(c.st, E->cards[j].ev_as[3], 0));
@@ -8031,7 +8084,7 @@ __global__ void k_pfx_count(const int* ids, int m, int* cnt) {
     if (t < m) atomicAdd(cnt + ids[t], 1);
 }
 static bool pfx_on(const Engine* E, int n) {   // [dsv4-pf12-pfxb]: above PFX_NMAX only with the borrowed arena
-    return !E_pfx_off && E_pfx_max > 0 && n > MAXR && (n <= E_pfx_nmax || E->cards[0].pfa) && E->o.pdist && E->asplit && E->cards.size() == 3 &&
+    return !E_pfx_off && E_pfx_max > 0 && n > MAXR && (n <= E_pfx_nmax || E->cards[0].pfa) && E->o.pdist && E->asplit &&
            !E->hostx && !E_lb_off && E->cards[0].big && !getenv("DSV4_PDCHK");
 }
 static uint8_t* pfx_slot(Card& k, size_t xb, int j) {   // [dsv4-pf12-pfxb]: slots past pf_np in the borrowed arena
@@ -8203,7 +8256,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
         if (k.xb_n * 2 < pkb + (size_t)n * D * 2 + 512) return nullptr;
         return (uint8_t*)(((uintptr_t)k.xb + k.xb_n * 2 - pkb) & ~(uintptr_t)255);
     };
-    const bool xqh = E->o.pdist && E->asplit && E->cards.size() == 3 && !E->hostx && !E_xqh_off && !getenv("DSV4_PDCHK") &&
+    const bool xqh = E->o.pdist && E->asplit && !E->hostx && !E_xqh_off && !getenv("DSV4_PDCHK") &&
                      std::all_of(E->cards.begin(), E->cards.end(), [&](Card& k) { return xb_tail(k) != nullptr; });
     uint8_t* opk = xqh ? xb_tail(c) : nullptr;
     // pushed early from the owner (beside the shared expert) for chunks of >= DSV4_XQH_PUSH_MIN rows (default 4096; 10K
@@ -8217,7 +8270,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     // (a chunk of < DSV4_CPUPF_MINN rows, default 512, keeps every expert on the GPUs: an 18-token prompt ran +23 ms with
     // the CPU path, each expert being one worker's ~2-3 ms)
     static const int cpu_minn = getenv("DSV4_CPUPF_MINN") ? atoi(getenv("DSV4_CPUPF_MINN")) : 512;
-    const bool cpu_l = E->pfcpu.started() && E->o.pdist && E->asplit && E->cards.size() == 3 && n <= E->o.chunk && n >= cpu_minn &&
+    const bool cpu_l = E->pfcpu.started() && E->o.pdist && E->asplit && n <= E->o.chunk && n >= cpu_minn &&
                        !getenv("DSV4_PDCHK");   // [dsv4-pf2-cpu]
     if (cpu_l || xqh) {   // xq to the host beside the shared expert (its own stream: st does not wait for the D2H)
         if (!c.cxs) {
@@ -8362,7 +8415,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     const int NC = (int)E->cards.size();
     // [dsv4-rel-hostx]: without P2P a remote card's result rows go through a pinned mapped host buffer (D2H by that card,
     // read in place by the owner's scatter-add)
-    const bool pd = E->o.pdist && E->asplit && NC == 3;
+    const bool pd = E->o.pdist && E->asplit;
     static const bool pdchk = getenv("DSV4_PDCHK") != nullptr;   // check: the owner computes all, remote results compared
     std::vector<int> asg(order.size(), W.card);
     if (pd && E_lb_off) {
@@ -8785,7 +8838,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
         DCK(cudaSetDevice(c.dev));
     }
     std::vector<int> shadow;   // (pdchk) remote assignment kept for the comparison; the owner computes everything
-    static unsigned* d_badk[3] = {};
+    static unsigned* d_badk[NCMAX] = {};
     unsigned* d_bad = nullptr;
     if (pd && pdchk) {
         shadow = asg;
@@ -8925,7 +8978,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     bool sdone = false;
     auto add_s = [&]() {
         sdone = true;
-        int hk[3], nh = 0;
+        int hk[NCMAX], nh = 0;
         for (int k = 0; k < NC; k++)
             if (hsk[k] && rwork[k]) hk[nh++] = k;
         if (!E_hsred_off && !E->hostx && nh == 2) {   // [dsv4-pf15-hsred]
@@ -9878,11 +9931,7 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
     const int* dls = E->psplit ? W.d_dls[W.card] : W.d_dslot;   // R16: the owner's pool table (local slot indices)
     if (E->xsplit || E->psplit) {   // R9: x / ids / w to the other cards first (their experts start ~5 us later)
         XSeg g4 = xseg({{xq, D, D, 0, -1}, {rids, TOPK, TOPK, 0, -1}, {rw, TOPK, TOPK, 0, -1}});
-        uint4* dst[2] = {};
-        int nd = 0;
-        for (int j = 0; j < (int)E->cards.size(); j++)
-            if (j != W.card) dst[nd++] = E->cards[j].rx4;
-        xpush(c, g4, R, dst[0], dst[1], xtag);
+        xpush_peers(E, c, g4, R, xtag, [&](int j) { return E->cards[j].rx4; });
     }
     if (shs) {
         DCK(cudaEventRecord(c.ev_s0, st));
@@ -9975,10 +10024,10 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
     if (shs) DCK(cudaStreamWaitEvent(st, c.ev_s1, 0));
     else shared_expert(st);
     if (E->xsplit || E->psplit) {   // R9: the other cards' choice rows into d_yx (their rows here are zero: not in this card's table)
-        int sd[2] = {-1, -1}, ns = 0;
-        for (int j = 0; j < (int)E->cards.size(); j++)
-            if (j != W.card) sd[ns++] = j;
-        k_ypull<<<R * TOPK, 256, 0, st>>>(c.rx5, c.rx5h, MAXR * TOPK, sd[0], sd[1], xtag + 1, c.d_yx);
+        if (E->cards.size() == 3)
+            k_ypull<3><<<R * TOPK, 256, 0, st>>>(c.rx5, c.rx5h, MAXR * TOPK, W.card, xtag + 1, c.d_yx);
+        else
+            k_ypull<NCMAX><<<R * TOPK, 256, 0, st>>>(c.rx5, c.rx5h, MAXR * TOPK, W.card, xtag + 1, c.d_yx);
     }
     if (R <= MAXR) PP(l, 9, st);
     if (early) DCK(cudaStreamWaitEvent(st, c.ev_e1, 0));   // c.x and the side stream's buffers are reused next layer
@@ -10862,11 +10911,19 @@ static void enq_layer(Engine* E, int l, int s, int n, int* selk) {
         XSeg g2p = xseg({{p.cand, (ldc + 3) / 4, (ldc + 3) / 4, 0, -1}});
         {
             DevGuard dg(p.dev);
-            xpush(p, g1p, 1, c.rxh, nullptr, tag);
-            xpush(p, g2p, 1, c.rxc, nullptr, tag);
+            xpush(p, g1p, 1, XPushDst<1>{{c.rxh}}, tag);
+            xpush(p, g2p, 1, XPushDst<1>{{c.rxc}}, tag);
         }
-        xpull2(c, xseg({{c.h, HC * D, HC * D, 0, -1}, {c.pre, HC, HC, 0, -1}, {c.sel, ITOPK, ITOPK, 0, -1}}), c.rxh,
-               xseg({{c.cand, (ldc + 3) / 4, (ldc + 3) / 4, 0, -1}}), c.rxc, 1, tag);
+        const XSeg h = xseg({{c.h, HC * D, HC * D, 0, -1}, {c.pre, HC, HC, 0, -1}, {c.sel, ITOPK, ITOPK, 0, -1}});
+        const XSeg cand = xseg({{c.cand, (ldc + 3) / 4, (ldc + 3) / 4, 0, -1}});
+        if (E_xp2_off) {
+            xpull(c, h, 1, c.rxh, tag);
+            xpull(c, cand, 1, c.rxc, tag);
+        } else {
+            const int a = cdiv(h.wpr, 128), b = a + cdiv(cand.wpr, 128);
+            const XPullSet<2> in{{h, cand}, {c.rxh, c.rxc}, {a, b}};
+            k_xpull_many<2><<<b, 128, 0, c.st>>>(in, 1, tag);
+        }
         layer_fwd(E, l, s, n, selk);
         return;
     }
@@ -10928,8 +10985,7 @@ static void cap_step(Engine* E, int s, bool async) {
         if (E->hsplit) {
             // (R10-9: plain remote logits stores + a flag were not ordered over PCIe: a stale slice now and then; each peer
             // reduces its slice to (max, index) and sends one LL12 word instead)
-            DCHECK(NC == 3, "graph head split needs 3 cards");
-            xpush(c, xseg({{xx, D, D, 0, -1}}), 1, E->cards[0].rxx, E->cards[1].rxx, tag);
+            xpush_peers(E, c, xseg({{xx, D, D, 0, -1}}), 1, tag, [&](int j) { return E->cards[j].rxx; });
             for (int k = 0; k < last; k++) {
                 Card& pk = E->cards[k];
                 DevGuard dg(pk.dev);
@@ -10942,14 +10998,17 @@ static void cap_step(Engine* E, int s, bool async) {
             const int N = V - E->hr[last];
             if (E->head_qk[last].sq) linq(c, E->head_qk[last], xx, D, 1, c.d_logits + E->hr[last], V);
             else k_gemv_bf16<1><<<cdiv(N, 8), 256, 0, c.st>>>(E->head_k[last], N, D, xx, D, c.d_logits + E->hr[last], V);
-            k_argmax_comb<<<1, 1024, 0, c.st>>>(c.d_logits, E->hr[last], V, c.rxx + 1, c.rxx + 2, tag + 1, c.d_tok);
+            if (NC == 3)
+                k_argmax_comb<2><<<1, 1024, 0, c.st>>>(c.d_logits, E->hr[last], V, c.rxx + 1, tag + 1, c.d_tok);
+            else
+                k_argmax_comb<NCMAX - 1><<<1, 1024, 0, c.st>>>(c.d_logits, E->hr[last], V, c.rxx + 1, tag + 1, c.d_tok);
         } else {
             head_gemv(E, xx, 1);
             k_argmax<<<1, 1024, 0, c.st>>>(c.d_logits, V, c.d_tok);
         }
         DCK(cudaMemcpyAsync(E->h_tok, c.d_tok, 4, cudaMemcpyDeviceToHost, c.st));
     }
-    cudaGraph_t g[3] = {};
+    cudaGraph_t g[NCMAX] = {};
     for (int k = 0; k < NC; k++) {
         Card& c = E->cards[k];
         DevGuard dg(c.dev);
@@ -11453,7 +11512,7 @@ static bool ws_alloc_big_all(Engine* E) {
         Card& c = E->cards[j];
         if (c.big) continue;
         DevGuard dg(c.dev);
-        if (c.dev >= 0 && c.dev < 3) g_mb[c.dev][1] += (double)nb;   // VRAM audit: workspaces
+        g_mb[c.dev][1] += (double)nb;   // VRAM audit: workspaces
         ws_big_carve(E, c, bp[j]);
     }
     return true;
@@ -13015,10 +13074,10 @@ static void hspin(Engine* E, const volatile int* f, int v, const char* what) {
                 said = true;
                 logf_("WARNING still waiting for %s after 5 s (flag %d, want %d, layer %d)\n", what, *f, v, g_wl);
             }
-            for (int k = 0; k < 3; k++) {   // never recorded: success unless that card's context is broken
+            for (size_t k = 0; k < E->cards.size(); k++) {   // never recorded: success unless that card's context is broken
                 if (!E->ev_probe[k]) continue;
                 cudaError_t er = cudaEventQuery(E->ev_probe[k]);
-                DCHECK(er == cudaSuccess || er == cudaErrorNotReady, "waiting for %s: CUDA error %s (card %d)", what,
+                DCHECK(er == cudaSuccess || er == cudaErrorNotReady, "waiting for %s: CUDA error %s (card %zu)", what,
                        cudaGetErrorString(er), k);
             }
             DCHECK(ms < 120000, "waiting for %s: no answer for 120 s (flag %d, want %d)", what, *f, v);
