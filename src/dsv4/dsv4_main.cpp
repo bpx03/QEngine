@@ -81,6 +81,7 @@ static RowCmp cmp_rows(const float* A, const float* B, int K) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && strcmp(argv[1], "--check-devices") == 0) return dsv4::check_devices() ? 0 : 2;
     g_argc = argc;
     g_argv = argv;
     dsv4::Options o;
@@ -192,6 +193,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     dsv4::Engine* E = dsv4::create(o);
+    if (!E) return 2;
     dsv4::print_memory(E);
     int st_v = -2, st_m = -1, st_lo = -1, st_hi = -1, st_s100 = 100;
     auto steer_apply = [&] {

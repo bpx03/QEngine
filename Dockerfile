@@ -63,7 +63,7 @@ RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache \
 RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir -p /src/dsv4out \
     && if [ -f src/dsv4/build.sh ]; then \
          PATH=/opt/ccache/bin:$PATH CU=/usr/local/cuda CXX=g++ OUT=/src/build_dsv4 bash src/dsv4/build.sh \
-         && cp /src/build_dsv4/libqdsv4.so /src/dsv4out/; \
+         && cp /src/build_dsv4/libqdsv4.so /src/build_dsv4/dsv4_run /src/dsv4out/; \
        fi
 # gpt-oss-120B engine (libqgptoss.so; src/gptoss/build.sh with the distro GCC 13, sm_86 code only): built when the
 # source tree has it; the library lands in /src/gptossout (empty otherwise)
@@ -127,7 +127,7 @@ COPY server ./server
 COPY tools/qformats ./tools/qformats
 COPY tools/qengine_convert.py tools/import_checkpoint.py ./tools/
 RUN set -u; n=0; ok=0; failed=""; \
-    for t in test_agents test_assets test_bg_rearm test_content_markers test_dsv4_qetop \
+    for t in test_agents test_assets test_bg_rearm test_content_markers test_dsv4_qetop test_dsv4_tp \
              test_inkling_ctx test_inkling_pool_full test_inkling_toolcall \
              test_loop_guard test_lsa_map test_parser_chunks test_protect_ids test_qformats test_reasoning_effort \
              test_sched test_tool_arg_coerce test_tool_order test_toolcall_parse test_turn_key; do \
@@ -198,8 +198,7 @@ COPY vectors ./vectors
 # Entry point: server/run.sh with the container defaults (listen on 0.0.0.0).
 # GPU ids as seen in the container (with --gpus all: the host ids): QE_DEVICES if set, else QE_GPUS, else every GPU in
 # the container (run.sh's default; Inkling-2-Mini: else 0, one card; tensor parallelism needs GPU P2P, so it runs on
-# several cards only when asked); run.sh sets CUDA_VISIBLE_DEVICES from it and passes --devices 0..n-1 (n != 3:
-# warning, less tested).
+# several cards only when asked); run.sh sets CUDA_VISIBLE_DEVICES. DeepSeek defaults to TP3; DSV4_NC=6 selects TP6.
 COPY <<'EOF' /usr/local/bin/qengine-entrypoint
 #!/usr/bin/env bash
 set -euo pipefail

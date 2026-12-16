@@ -36,12 +36,10 @@ is ready about 41 s after start with the files in the page cache.
 
 **What it needs**
 
-- **Exactly three NVIDIA cards with 24 GB each**, compute capability 8.6 or 8.9 (RTX 3090 / 3090 Ti, RTX 4090; tuned
-  on the 3090). The DSV4 engine is built for sm_86 only, which runs on RTX 4000 (sm_89) cards as is; RTX 5000 cards
-  (sm_120) are not supported in 1.6. The engine uses the first three visible cards (`QE_DEVICES`); a fourth is
-  ignored, two are not enough (`server/run.sh` and the image stop at start with a message when fewer than three are visible). The expert pool on each card is sized from its free VRAM, so a card that drives a
-  desktop works, with fewer experts in VRAM.
-- **GPU P2P between every pair of cards is recommended, not required.** With it, the context reservation is lazy:
+- **TP3 by default:** the first three CUDA-visible 24 GB GPUs (sm_86 or sm_89) unless you select a subset/order
+  with `--devices`. The executable is built for sm_86, which runs on sm_89; sm_120 is not supported.
+  Six-card operation is opt-in; see [TP6 bring-up](#tp6-bring-up) below. Each card's expert pool is sized from its free VRAM.
+- **For TP3, all-pairs GPU P2P is recommended, not required.** With it, the context reservation is lazy:
   `--max-ctx` defaults to 262,144 and short chats run as fast as at 32K, because the long-context memory is taken from
   the expert pool only while a long prompt needs it and given back after. Without it (a stock driver, or
   `DSV4_NOCTXLAZY=1`) the reservation is static: `--max-ctx` still defaults to 262,144, but its memory is held for the
@@ -130,6 +128,109 @@ is ready about 41 s after start with the files in the page cache.
   image carries the DSV4 engine built for sm_86 only (it runs on sm_89 cards as is). Engine settings go in with `-e`
   (`-e DSV4_EGMIRROR=...`), server flags in `QE_EXTRA_ARGS` (`--route-margin 0.05`).
 
+## TP6 bring-up
+
+TP6 is one tensor-parallel mesh of six RTX 3090s, not two pipelines of three. **All 30 directed CUDA peer links
+must be usable.** A bridge or `nvidia-smi topo -m` alone does not establish that. The engine enumerates the real CUDA
+devices, checks `cudaDeviceCanAccessPeer` and enables every ordered link before loading weights. It refuses to start
+on a missing GPU or link, or with `DSV4_NOP2P` set. There is no TP3 or host-exchange fallback for TP6.
+
+The existing Maya-S GGUF is used in place. TP6 assigns whole 8-head `wo_a` groups: `[1, 2, 2, 1, 1, 1]`, owner first,
+then helpers in CUDA ordinal order. `wq_b` covers those same heads (512 rows per head); `wo_a` uses 1,024 rows per
+group, and `wo_b` uses `[832, 864, 864, 864, 864, 832]` output rows in 32-row tiles. The owner performs all 32 indexer
+heads and sends the selected keys and K/V to the other ranks. Decode gathers tagged X2/X3 and expert X4/X5 records
+from up to five peers; the expert sum still consumes route choices in the same order. Long prefill sends selection
+and K/V to each helper and synchronizes its projection/`wo_b` completion before the owner can reuse the buffers;
+short chunks or a failed cuBLASLt shape check can use the owner's full attention staging, with expert work still
+distributed. The head shards the 129,280 vocabulary rows at 8-row boundaries, with all five helper completions
+consumed by the final rank. Stock TP3 keeps `2/3/3` attention groups and `1696/1728/1696` projection rows.
+Different expert placement and floating-point reduction grouping do not promise bitwise TP3/TP6 equality.
+Variable-width groundwork: [wannagoxuf, QEngine #147](https://github.com/bpx03/QEngine/pull/147) at
+`04ced8aeae8553459306ed6f075e96926c94acfa`; that upstream result measured four 4090s, not TP6.
+
+**Build on Linux/x86-64.** From the source archive root with CUDA 13.1.1 and GCC ≥ 13 (Ubuntu 24.04), run:
+
+```bash
+CXX=g++ OUT="$PWD/build_dsv4" bash src/dsv4/build.sh
+```
+
+Or build the same ELF CLI and shared library from Windows Docker Desktop (Linux containers) or Linux, using
+a Git archive/extraction with LF shell files, not a CRLF Windows checkout:
+
+```bash
+docker run --rm --platform linux/amd64 \
+  --mount "type=bind,source=$PWD,target=/src" -w /src -e OUT=/src/build_dsv4 -e CXX=g++ \
+  nvidia/cuda:13.1.1-devel-ubuntu24.04@sha256:9cf8694a27722418a1f175d90f85d5afb5a728fd4a9907d7f0565efecfa14d32 \
+  bash src/dsv4/build.sh
+```
+
+The package's `dsv4_run` and `libqdsv4.so` go in `build_dsv4/` in the matching source tree. Native launch needs a
+compatible NVIDIA driver, CUDA/cuBLAS 13.1 runtime and the server's Python requirements. Check `ldd` on the target
+for `not found` before using a transferred binary; use the container on a host without matching glibc/cuBLAS.
+
+**Map the six GPUs and check peer access on the rig before loading the model.** Inspect the mapping and set
+`GPU_UUIDS` to six distinct `GPU-…` UUIDs, comma-separated in the desired order. Rank 0 is the first UUID, rank 5
+the sixth. Use the same UUIDs/order in the preflight and server. The preflight logs every CUDA rank's PCI address.
+
+```bash
+nvidia-smi --query-gpu=index,uuid,pci.bus_id,name,memory.total --format=csv
+nvidia-smi topo -m
+nvidia-smi topo -p2p r
+nvidia-smi topo -p2p w
+: "${GPU_UUIDS:?set the six RTX 3090 UUIDs in rank order}"
+DSV4_NC=6 CUDA_VISIBLE_DEVICES="$GPU_UUIDS" build_dsv4/dsv4_run --check-devices
+```
+
+Proceed only after `DSV4 TP6: all 30 directed CUDA peer links enabled`. On a missing link, retain the rank/PCI and
+error output; do not install or change drivers as part of this test. `QE_DEVICES` (or `QE_GPUS` in Docker) sets the
+visibility mask, not the TP width: without opt-in, the first three GPUs in mask order are used even if four, five,
+or six are visible. Set `DSV4_NC=6` or explicitly pass six distinct `--devices` indices within the visibility mask
+to request TP6. The engine rejects TP6 if the final expert pool has zero slots across all ranks; TP3 retains its
+fallback. An explicit six-rank request cannot silently use a TP3 library.
+
+**Native server** (existing weights path; Python dependencies installed in the selected environment):
+
+```bash
+export MAYA_ROOT=/path/to/DeepSeek-V4.1-Flash-1017-GGUF  # contains Maya-S/ and optionally dspark/
+DSV4_NC=6 QE_DEVICES="$GPU_UUIDS" DSV4_PPROF=1 \
+  server/run.sh 8080 --model "$MAYA_ROOT/Maya-S" --max-ctx 32768 --no-dspark --think 0 \
+  2>&1 | tee dsv4-tp6.log
+```
+
+**Docker alternative** (same GPU UUIDs; do not use the stock image):
+
+```bash
+docker build --build-arg VISION=0 --build-arg CUDA_ARCHS=86 \
+  --build-arg REVISION="$QE_REVISION" -t qengine:dsv4-tp6 .
+docker run --rm --gpus all -e DSV4_NC=6 -e CUDA_VISIBLE_DEVICES="$GPU_UUIDS" \
+  --entrypoint /app/build_dsv4/dsv4_run qengine:dsv4-tp6 --check-devices
+docker run --rm --name dsv4-tp6 --gpus all --ipc host --ulimit memlock=-1 \
+  -p 127.0.0.1:8080:8080 -v "$MAYA_ROOT:/app/models/dsv4:ro" \
+  -v dsv4-tp6-cache:/root/.cache/qengine \
+  -e DSV4_NC=6 -e QE_DEVICES="$GPU_UUIDS" -e QE_MODEL=/app/models/dsv4/Maya-S \
+  -e DSV4_PPROF=1 qengine:dsv4-tp6 --max-ctx 32768 --no-dspark --think 0 \
+  2>&1 | tee dsv4-tp6.log
+```
+
+Set `QE_REVISION` to the source tip SHA when building from an archive. Substitute the host-side `MAYA_ROOT` above;
+do not download or duplicate the shards. `DSV4_PPROF=1` is diagnostic, not a benchmark setting.
+
+**One turn.** Wait for `curl -fsS http://127.0.0.1:8080/health`. In another terminal, capture per-card activity while
+the request runs (`nvidia-smi --query-gpu=timestamp,index,uuid,utilization.gpu,memory.used --format=csv -lms 200 |
+tee dsv4-tp6-gpus.csv`; stop it after the response). From a Linux shell:
+
+```bash
+python3 -c 'import json; print(json.dumps({"model":"deepseek-v4.1-flash-qengine","messages":[{"role":"user","content":"firefly "*768+"\nWrite two short sentences about fireflies."}],"temperature":0,"max_tokens":64,"stream":False}))' |
+  curl -fsS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' --data-binary @- |
+  tee dsv4-tp6-turn.json
+python3 -c 'import json; d=json.load(open("dsv4-tp6-turn.json")); u=d["usage"]; assert u["prompt_tokens"]>=512 and u["completion_tokens"]>1; print(u, d["choices"][0]["finish_reason"], d["choices"][0]["message"]["content"])'
+```
+
+Retain the six rank/PCI, attention-role, pool, head and ready lines, and the per-card `pprof` and utilization samples.
+Confirm all six contribute during prefill/decode, then repeat against the same prompt with DSpark enabled (omit
+`--no-dspark`) if its files are present. Before deployment, also compare TP3 vs TP6 golden completions/logits and
+exercise long-context growth and resume. No six-GPU throughput or hardware correctness is established by the build.
+
 ## Settings
 
 The [common settings](../advanced.md#common-settings) apply (`--max-ctx`, `--think`, `--reasoning-effort`, `--thinking-budget`, `--temperature`,
@@ -139,6 +240,7 @@ not; activation steering (`QE_STEER*`) does. The full list is in [docs/advanced.
 | setting | default | what it does |
 |---|---|---|
 | `--model <dir>` (Docker `QE_MODEL`) | – | the `Maya-S` directory of the GGUF files; the DSpark drafter is read from `<dir>/../dspark` |
+| `DSV4_NC` | `3` | `6` opts into one TP6 mesh; requires six real devices with peer access between every ordered pair |
 | `--max-ctx` | `262144` | context per conversation; with P2P the long-context memory is taken from the expert pool only while needed (short chats as at 32K); without it, it is reserved at start (halved, down to 32,768, when it would leave less than 8 GiB free on a card; logged); a start-up line says which; an explicit value wins |
 | `--archive-gib` | `32` | host RAM for idle conversations (least recently used out first; it shrinks when the host runs short); `0` = off |
 | `--max-active` | `8` | requests in service at once (they take turns); more wait in the queue |

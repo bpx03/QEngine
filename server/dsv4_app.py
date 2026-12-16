@@ -35,7 +35,7 @@ def mem_available():
     return -1
 
 
-from dsv4_engine import CLib as Engine  # noqa: E402  (the ctypes wrapper lives in dsv4_engine.py: [shared-srv])
+from dsv4_engine import CLib as Engine, engine_args, select_devices  # noqa: E402
 
 
 class Server:
@@ -46,29 +46,7 @@ class Server:
         smp = (self.kv.get("general.sampling.temp"), self.kv.get("general.sampling.top_p"))
         self.def_t = a.temperature if a.temperature is not None else (smp[0] if smp[0] is not None else 1.0)
         self.def_p = a.top_p if a.top_p is not None else (smp[1] if smp[1] is not None else 1.0)
-        args = f"--gguf {a.model} --ctx {a.max_ctx} --dspark {0 if a.no_dspark else 1}"
-        if a.tier_reset:
-            args += " --tier-reset 1"
-        args += f" --archive-gib {a.archive_gib}"   # [dsv4-rel1-arch]
-        if a.kv_pool_mib:   # [dsv4-rel4-p2]
-            args += f" --kv-pool-mib {int(a.kv_pool_mib)}"
-        if a.cache_dir:
-            args += f" --cache-dir {a.cache_dir}"
-        if a.route_margin is not None:   # [dsv4-dec7-mg] opt-in, approximates the routing; <= 0 = off (wins over the env)
-            if not (a.route_margin <= 1.0):
-                raise SystemExit("--route-margin: a value <= 1 (<= 0 = off)")
-            args += f" --car-margin {a.route_margin if a.route_margin > 0 else -1}"
-        if a.drop_w is not None:   # [dsv4-rel2-dropw] 0 = exact routing (every top-6 choice runs)
-            if not (0.0 <= a.drop_w <= 1.5):
-                raise SystemExit("--drop-w: a value in [0, 1.5] (0 = exact routing)")
-            args += f" --drop-w {a.drop_w}"
-        if a.engine_args:
-            args += " " + a.engine_args
-        # a fixed expert ranking at every start (greedy text = f(prompt, settings, files)); --engine-args "--profile
-        # learned" opts in to the persisted learned profile
-        prof = os.path.join(ROOT, "data", "dsv4", "expert_profile_maya_s.txt")
-        if "--profile" not in (a.engine_args or "") and os.path.exists(prof):
-            args += f" --profile {prof}"
+        args = engine_args(a)
         ma = mem_available()
         if 0 <= ma < 24 * GIB:   # start check: the engine sizes its host tier to what is free, but this is too little
             print(f"[dsv4] warning: MemAvailable {ma / GIB:.1f} GiB: the engine keeps an 8 GiB margin and reads the "
@@ -644,6 +622,7 @@ def build_app(s):
 def main(argv, version_info=None):
     ap = argparse.ArgumentParser(description="QEngine DSV4 server (DeepSeek-V4.1-Flash GGUF)")
     ap.add_argument("--model", required=True, help="the GGUF split set's directory (e.g. Maya-S)")
+    ap.add_argument("--devices", help="GPU indices within CUDA_VISIBLE_DEVICES (3 or 6; see DSV4_NC)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--max-ctx", type=int, default=32768)
@@ -694,6 +673,10 @@ def main(argv, version_info=None):
     ap.add_argument("--temperature", type=float, default=None)
     ap.add_argument("--top-p", type=float, default=None)
     a, _unknown = ap.parse_known_args(argv)
+    try:
+        a.dsv4_tp, a.devices = select_devices(a.devices, os.environ)
+    except ValueError as ex:
+        ap.error(str(ex))
     s = Server(a, version_info)
     import uvicorn
     from qe_env import ready_line

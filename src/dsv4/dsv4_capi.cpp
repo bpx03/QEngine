@@ -79,6 +79,11 @@ bool parse(const char* args, Options& o, std::string& err) {
         std::string v;
         if (!nx(v)) { err = "missing value for " + a; return false; }
         if (a == "--gguf") o.gguf_model = v;
+        else if (a == "--tp") {
+            const int n = v == "3" ? 3 : v == "6" ? 6 : 0;
+            if (!n || (o.tp && o.tp != n)) { err = "--tp: expected one width (3 or 6)"; return false; }
+            o.tp = n;
+        }
         else if (a == "--dspark-dir") o.dspark_dir = v;
         else if (a == "--cache-dir") o.cache_dir = v;
         else if (a == "--profile") o.profile = v;
@@ -317,7 +322,8 @@ void* dsv4_create(const char* args) {
         return nullptr;
     }
     h->e = create(h->o);
-    if (h->e && !h->sv.empty()) {
+    if (!h->e) { delete h; return nullptr; }
+    if (!h->sv.empty()) {
         const std::vector<float> w = qsteer::steer_pack(h->sv);
         const std::string why = set_steer_vectors(h->e, w.data(), (int)h->sv.size());
         if (!why.empty()) {
@@ -327,9 +333,9 @@ void* dsv4_create(const char* args) {
             return nullptr;
         }
     }
-    if (h->e) h->o.maxctx = engine_max_ctx(h->e);   // [dsv4-rel8-ctxcap] a load that could not map it all capped it
-    if (h->e) set_lz_seed(h->e, h->tier_reset != 0);   // [dsv4-rel8-giveback] review rel8 M1
-    if (h->e) seq_res_floor(h->e, arch_floor_gib());   // review rel4 M1: evictions keep host copies above the archive's floor
+    h->o.maxctx = engine_max_ctx(h->e);   // a load that could not map it all capped it
+    set_lz_seed(h->e, h->tier_reset != 0);
+    seq_res_floor(h->e, arch_floor_gib());
     set_car(h->e, h->o.car_margin);
     set_dspark(h->e, -1, h->o.dspark_tau);
     return h;

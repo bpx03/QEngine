@@ -23,6 +23,7 @@ family. Extension point for other single-sequence engines (gpt-oss, src/gptoss):
 """
 import ctypes
 import os
+import re
 import time
 
 import numpy as np
@@ -273,9 +274,51 @@ class CLib:
         return self.L.dsv4_set_next(self.h, int(t))
 
 
+def select_devices(given, env):
+    """Resolve server ranks before CUDA initializes. CUDA still checks the real device count and P2P."""
+    src = env.get("QE_RUNSH_DEVICES")
+    if src in ("all", "qe"):  # run.sh made ordinal arguments from a visibility mask, not a TP request
+        given = None
+    qe = env.get("QE_DEVICES")
+    raw = qe if qe and not src and given is None else env.get("CUDA_VISIBLE_DEVICES")
+    vis = None if raw is None else raw.split(",") if raw else []
+    configured = env.get("DSV4_NC") or ""
+    if configured not in ("", "3", "6"):
+        raise ValueError("DSV4_NC must be 3 or 6")
+    ids = None
+    if given is not None:
+        if not re.fullmatch(r"[0-9]+(?:,[0-9]+)*", given):
+            raise ValueError("--devices: expected a comma list of CUDA-visible indices")
+        ids = [int(x) for x in given.split(",")]
+        if len(set(ids)) != len(ids):
+            raise ValueError("--devices repeats a card")
+        if vis is not None and max(ids) >= len(vis):
+            raise ValueError(f"--devices index {max(ids)} is outside CUDA_VISIBLE_DEVICES ({len(vis)} entries)")
+    count = len(ids) if ids is not None else None
+    tp = int(configured) if configured else 3 if count is None else count
+    if tp not in (3, 6):
+        raise ValueError(f"requested {tp} cards; DSV4 supports TP3 or TP6")
+    if count is not None and count != tp:
+        raise ValueError(f"DSV4_NC={tp} conflicts with the explicit selection of {count} cards")
+    if vis is not None:
+        if len(vis) < tp:
+            raise ValueError(f"TP{tp} needs {tp} visible GPUs; CUDA_VISIBLE_DEVICES contains {len(vis)}")
+        if any(not re.fullmatch(r"(?:0|[1-9][0-9]*|GPU-[0-9a-fA-F-]+)", v) for v in vis):
+            raise ValueError("CUDA_VISIBLE_DEVICES must list CUDA ordinals or GPU UUIDs")
+        if len(set(vis)) != len(vis):
+            raise ValueError("CUDA_VISIBLE_DEVICES repeats a card")
+    if ids is not None:
+        env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) if vis is None else vis[i] for i in ids)
+    elif raw is not None:
+        env["CUDA_VISIBLE_DEVICES"] = raw
+    return tp, ",".join(str(i) for i in range(tp))
+
+
 def engine_args(a):
     """The dsv4_create argument string of the server flags (as dsv4_app.Server built it)."""
     args = f"--gguf {a.model} --ctx {a.max_ctx} --dspark {0 if a.no_dspark else 1}"
+    if getattr(a, "dsv4_tp", 3) == 6:
+        args += " --tp 6"
     if getattr(a, "ctx_static", 0):   # [dsv4-rel8-ctxdef] the default context with the static reservation (equal to the lazy one since 11-19)
         args += f" --ctx-static {int(a.ctx_static)}"
     if a.tier_reset:
