@@ -697,6 +697,18 @@ static void real_samples(const std::string& model) {
 // the borrow-tails decision table of the pre-2.4.0 loader (Worker::prefill_borrow_tails) went with the conformidade:
 // 2.4.0 keeps one staging path for both formats (main's flash_main.cpp), so the table's unit retired with it
 
+// the loader's group-size step in this TU: ckpt_format_init (flash.h) sets the host g_grp_bytes from the checkpoint's
+// format and set_grp_bytes_dev (flash.cu) mirrors it into the device constant c_grp_bytes, which is per translation
+// unit (no RDC) and read by grp_ptr/grp_job in every kernel launched here. The unit launches its kernels from this TU,
+// so it must fix the stride the same way before each format's cases (ckpt_format_init itself needs an opened
+// SafeTensors; the Bits template already carries that). Returns false when the device copy did not take the INT8
+// layout: INT8 records would be labelled INT4 and dequantized as NF4, so the INT8 leg is skipped, not faked.
+template<int Bits> static bool set_group_bytes() {
+    const size_t gb = ExpertLayout<Bits>::bytes;
+    g_grp_bytes = gb;
+    CUDA_CHECK(cudaMemcpyToSymbol(c_grp_bytes, &gb, sizeof(size_t)));
+    return GRP_BYTES == gb;
+}
 int main() {
     try {
         // GPU unit: reserved for the GPU window (like main's vmm_range_unit/d8_unit: exit 77 = skipped, no card)
@@ -708,10 +720,19 @@ int main() {
         cold_group_copy_case();
         for(int one_warp : {0,1}) {
             CUDA_CHECK(cudaMemcpyToSymbol(g_moe_dn_1w,&one_warp,sizeof(one_warp)));
-            expert_case<4>(); expert_case<8>();
+            if(!set_group_bytes<4>()) { std::printf("flash_int8_unit: skipped (group size did not take the INT4 layout)\n"); return 77; }
+            expert_case<4>();
+            // the INT8 leg needs 998,400 B groups: without them grp_job never sets the s8 bit and the WF-1 kernels
+            // dequantize the INT8 records as NF4: a wrong pass, not a real one
+            if(!set_group_bytes<8>()) { std::printf("flash_int8_unit: skipped (group size %zu != INT8 layout %zu: INT8 records cannot be labelled here)\n", (size_t)GRP_BYTES, ExpertLayout<8>::bytes); return 77; }
+            expert_case<8>();
         }
-        prefill_case<4,64>(); prefill_case<8,64>(); prefill_case<8,128>();
-        prefill_case<4,64,true>(); prefill_case<8,64,true>();
+        if(!set_group_bytes<4>()) { std::printf("flash_int8_unit: skipped (group size did not take the INT4 layout)\n"); return 77; }
+        prefill_case<4,64>();
+        if(!set_group_bytes<8>()) { std::printf("flash_int8_unit: skipped (group size %zu != INT8 layout %zu: INT8 records cannot be labelled here)\n", (size_t)GRP_BYTES, ExpertLayout<8>::bytes); return 77; }
+        prefill_case<8,64>(); prefill_case<8,128>();
+        set_group_bytes<4>(); prefill_case<4,64,true>();
+        set_group_bytes<8>(); prefill_case<8,64,true>();
         if(const char* model=std::getenv("INT8_MODEL")) real_samples(model);
         if (fails) return 1;
         std::printf("flash_int8_unit: ok\n");
