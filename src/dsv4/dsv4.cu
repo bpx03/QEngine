@@ -3258,7 +3258,8 @@ Engine* create(const Options& opt) {
         delete E;
         return nullptr;
     }
-    if (E->psplit) logf_("pool experts of every layer split over the %d cards (%s)\n", NC, E->hostx ? "host memory" : "P2P");
+    if (E->psplit && NC == 3)
+        logf_("pool experts of every layer split over the 3 cards (%s)\n", E->hostx ? "host memory" : "P2P");
     E->borrow = o.borrow && E->xsplit && E->dyn_fp4;
     // R19 [dsv4-r19-pool]: the split M23 / GGUF pool lends its tail to long prefills (every expert has a host copy)
     E->gborrow = o.borrow && !E->borrow && E->psplit && !getenv("DSV4_NOGBORROW");
@@ -4590,6 +4591,9 @@ Engine* create(const Options& opt) {
             int tot = 0;
             for (int k = 0; k < NC; k++) tot += E->cards[k].ndyn;
             if (!tot) {
+                // The engine cannot back out of a partially initialized CUDA model; fail as for a load-time OOM.
+                DCHECK(NC != 6, "DSV4 TP6 cannot start: no expert pool slots on any GPU after sizing "
+                               "(check free VRAM, reserve and DSV4_POOL_BPL_MB)");
                 if (E->gborrow) {   // review r19 M1: degrade (chunk buffers allocated, borrowing off), never abort
                     E->gborrow = false;
                     logf_("WARNING no pool slots on any card: workspace borrowing off\n");
@@ -4597,6 +4601,8 @@ Engine* create(const Options& opt) {
                 }
                 E->psplit = false;
                 logf_("pool split off: no pool slots on any card\n");
+            } else if (NC == 6) {
+                logf_("pool experts of every layer split over the 6 cards (P2P)\n");
             }
         }
         if (E->psplit) {   // R16: layer l's pool = slots on every card, interleaved card by card (seeding spreads the load)

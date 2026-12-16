@@ -277,7 +277,7 @@ class CLib:
 def select_devices(given, env):
     """Resolve server ranks before CUDA initializes. CUDA still checks the real device count and P2P."""
     src = env.get("QE_RUNSH_DEVICES")
-    if src == "all":
+    if src in ("all", "qe"):  # run.sh made ordinal arguments from a visibility mask, not a TP request
         given = None
     qe = env.get("QE_DEVICES")
     raw = qe if qe and not src and given is None else env.get("CUDA_VISIBLE_DEVICES")
@@ -285,6 +285,7 @@ def select_devices(given, env):
     configured = env.get("DSV4_NC") or ""
     if configured not in ("", "3", "6"):
         raise ValueError("DSV4_NC must be 3 or 6")
+    ids = None
     if given is not None:
         if not re.fullmatch(r"[0-9]+(?:,[0-9]+)*", given):
             raise ValueError("--devices: expected a comma list of CUDA-visible indices")
@@ -293,10 +294,7 @@ def select_devices(given, env):
             raise ValueError("--devices repeats a card")
         if vis is not None and max(ids) >= len(vis):
             raise ValueError(f"--devices index {max(ids)} is outside CUDA_VISIBLE_DEVICES ({len(vis)} entries)")
-        count = len(ids)
-    else:
-        ids = None
-        count = len(vis) if vis is not None and (src == "qe" or qe and not src) else None
+    count = len(ids) if ids is not None else None
     tp = int(configured) if configured else 3 if count is None else count
     if tp not in (3, 6):
         raise ValueError(f"requested {tp} cards; DSV4 supports TP3 or TP6")

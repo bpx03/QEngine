@@ -182,9 +182,11 @@ DSV4_NC=6 CUDA_VISIBLE_DEVICES="$GPU_UUIDS" build_dsv4/dsv4_run --check-devices
 ```
 
 Proceed only after `DSV4 TP6: all 30 directed CUDA peer links enabled`. On a missing link, retain the rank/PCI and
-error output; do not install or change drivers as part of this test. No `DSV4_NC` and no explicit device list keeps
-TP3 even when six GPUs are visible; `--devices` takes logical indices within the visibility mask. An explicit six-rank
-request cannot silently use a TP3 library.
+error output; do not install or change drivers as part of this test. `QE_DEVICES` (or `QE_GPUS` in Docker) sets the
+visibility mask, not the TP width: without opt-in, the first three GPUs in mask order are used even if four, five,
+or six are visible. Set `DSV4_NC=6` or explicitly pass six distinct `--devices` indices within the visibility mask
+to request TP6. The engine rejects TP6 if the final expert pool has zero slots across all ranks; TP3 retains its
+fallback. An explicit six-rank request cannot silently use a TP3 library.
 
 **Native server** (existing weights path; Python dependencies installed in the selected environment):
 
