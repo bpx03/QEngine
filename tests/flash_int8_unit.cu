@@ -487,35 +487,28 @@ template<int Bits,int G,bool BuildJobs=false> static void prefill_case() {
                                       : "non-deterministic dn_pf outputs differ across placements");
                 }
             }
+            k_act_to_q<<<(nact*8+255)/256,256>>>(act.p,nact);
             // INT8 down: dn_q v1 has no INT8-record route (dn_q_job dequantizes dq through q_dequant's NF4 nibbles
             // and reads ds as half, never consulting job_s8 - flash_pfq.cuh:554-557), so running it for Bits==8 would
-            // measure NF4 labelled INT8. The engine routes record formats to dn_q2<2,1> (flash.cu:8821-8830), whose
-            // wf_has_rec branch takes the q8 path dn2_job<n,2> when job_s8 tags gq (flash_pfq.cuh:837-843) - the same
-            // tagged jobs built above. dn2_job quantizes act itself (q_scale, symmetric /127, flash_pfq.cuh:695-698)
-            // and this unit holds no CPU model of that quantizer, so the INT8 leg checks structure here - canaries
-            // outside the slot rows, at least one row written - and leaves the numerical pair to the GPU window.
+            // measure NF4 labelled INT8. The engine quantizes act before the dispatch (flash.cu:8807) and routes
+            // record formats to dn_q2<2,1> (flash.cu:8821-8830, under QE_Q35 with L.wf != 0): its wf_has_rec branch
+            // sends job_s8-tagged jobs to dn2_job<n,2> (WJ==2, flash_pfq.cuh:713-718), whose cp.async staging reads
+            // exactly the rows k_act_to_q rewrote in place plus the scale bytes behind them (flash_pfq.cuh:694-706)
+            // - same act contract as the NF4 leg below. quantized_values above is the CPU model of that quantizer
+            // and already feeds slot_expected; WJ==2 multiplies int8 records by the staged int8 rows with the
+            // scales as the only float factors, so the INT8 leg pairs against the same expected as the NF4 leg.
             if constexpr (Bits == 8) {
-                const __half sentinel = __float2half(123.f);
-                std::vector<__half> guarded(size_t(m+2)*H, sentinel);
-                Device<__half> window(size_t(m+2)*H);
-                CUDA_CHECK(cudaMemcpy(window.p, guarded.data(), guarded.size()*2, cudaMemcpyHostToDevice));
-                SlotBuf wide{window.p+H,m,nullptr};
+                CUDA_CHECK(cudaMemset(slots.p,0,size_t(m)*H*2));  // dn_q2 only rewrites the rows its jobs cover
+                SlotBuf wide{slots.p,m,nullptr};
                 k_moe_dn_q2<2,1><<<nj,256>>>(jobs.p,count.p,act.p,wide);
                 CUDA_CHECK(cudaDeviceSynchronize());
-                std::vector<__half> got(guarded.size());
-                CUDA_CHECK(cudaMemcpy(got.data(), window.p, got.size()*2, cudaMemcpyHostToDevice));
-                require(std::memcmp(got.data(), guarded.data(), H*2) == 0 &&
-                        std::memcmp(got.data()+size_t(m+1)*H, guarded.data(), H*2) == 0,
-                        "dn_q2 INT8 window overwrote its canaries");
-                bool wrote_any = false;
-                for (int r = 1; r <= m && !wrote_any; ++r)
-                    for (int c = 0; c < H; ++c)
-                        if (__half2float(got[size_t(r)*H+c]) != 123.f) { wrote_any = true; break; }
-                require(wrote_any, "dn_q2 INT8 wrote no slot rows");
+                std::vector<__half> halves(size_t(m)*H); std::vector<float> actual(halves.size());
+                CUDA_CHECK(cudaMemcpy(halves.data(),slots.p,halves.size()*2,cudaMemcpyDeviceToHost));
+                for(size_t i=0;i<actual.size();++i) actual[i]=__half2float(halves[i])*16.f;
+                compare(actual,slot_expected,1e-2);
             }
-            k_act_to_q<<<(nact*8+255)/256,256>>>(act.p,nact);
-            // the quantized-activation slot leg is down v1 (dn_q), whose dequant has no INT8-record route (comment
-            // above): it is the NF4 format contract and runs only on the INT4 leg
+            // the quantized-activation slot loop below is down v1 (dn_q), whose dequant has no INT8-record route
+            // (comment above): it is the NF4 format contract and runs only on the INT4 leg
             if constexpr (Bits == 4) {
             const int split=m/2; SlotBuf slot{slots.p,split,slots.p+size_t(split)*H};
             for(int tile : {1,2}) {
