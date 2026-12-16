@@ -16,49 +16,72 @@ Lanzador: `tools/launch-qfn-int8-tp6.sh` (preflight de solo lectura por defecto;
   `5f053bd`, que **no está** en `main` ni en `HEAD`: vive en la rama `qe-pptp-img` (50 commits propios desde
   `dd6b8b0`; esta línea tiene 82 propios). Consecuencia importante: `HEAD` tiene `kMaxTp = 4`
   (`src/flash/flash.h:346`) mientras que la imagen en producción ya venía con el ancho a 5 rangos
-  (`kMaxTp = kCommMaxRanks = 5`, `src/kernels/comm.cuh:15` en `5f053bd`). El ensanche de rangos se perdió al
-  rehacer la línea sobre main 2.4.0 (`8de6d46`).
+  (`kMaxTp = kCommMaxRanks = 5`, `src/kernels/comm.cuh:15` en `5f053bd`). Esta línea no llevó nunca ese ensanche:
+  `git log -S "kMaxTp = " -- src/flash/flash.h` en `HEAD` solo devuelve `c3f8ca7` (la línea de main), y el snapshot
+  de conformidade sobre main 2.4.0 (`8de6d46`, ancestro de `HEAD`) lo trajo así.
 
 ## Veredicto del motor: TP6 puro necesita build nuevo
 
-La ruta sin pipeline es `FLASH_PAR=tp` (`src/flash/pp_plan.h:36-46`, `docs/hardware.md:127`: "every layer split
-over the cards"). Las otras formas de "una sola etapa" no existen:
+La ruta sin pipeline es `FLASH_PAR=tp` (`src/flash/pp_plan.h:38-47`, la fila `tp` en 40; `docs/hardware.md:127`:
+"every layer split over the cards"). Las otras formas de "una sola etapa" no existen:
 
 | intento | resultado en el código |
 |---|---|
-| `FLASH_PAR=tp` con 6 tarjetas | rechazado: `tp_max = kMaxTp = 4` (`flash_capi.cpp:4608-4616`, "qflash: 2 to 4 GPUs required (6 given)"); `make_plan` lanza con >4 rangos (`flash.cu:826-829`) |
+| `FLASH_PAR=tp` con 6 tarjetas | rechazado: `tp_max = kMaxTp = 4` (`flash_capi.cpp:4608-4617`, "qflash: 2 to 4 GPUs required (6 given)"); `make_plan` lanza con >4 rangos (`flash.cu:826-829`) |
 | `FLASH_PAR=pptp FLASH_PP_MAP=0,1,2,3,4,5` | rechazado dos veces: 1 sola etapa < 2 etapas (`pp_plan.h:312`) y etapa de 6 > `kMaxGroupTp = 3` (`pp_plan.h:280,317`) |
 | `FLASH_PAR=pptp FLASH_PP_TP=6` | mismo rechazo (los grupos salen del tamaño de `FLASH_PP_TP`) |
 
-Con `FLASH_PAR` sin forzar, `auto` baja a `pp` en cuanto hay >4 tarjetas (`flash_capi.cpp:4607`), y con
-`FLASH_KV=ram` en 5+ tarjetas se niega a arrancar si el peer access no está verificado
-(`flash_capi.cpp:4631-4636`, `5230-5238`).
+Las dos puertas de `FLASH_KV=ram` son **solo con `auto`**, y ninguna habla de "5 o más": `flash_capi.cpp:4631-4636`
+se cumple con `e->ng == kMaxTp`, o sea **exactamente 4 tarjetas** (y con `!forced`), cuando el driver ya descarta el
+peer access; `flash_capi.cpp:5230-5238` actúa después del pick, también bajo `!forced`, cuando el pick sale `pp` con
+más de 3 tarjetas y el peer access no está verificado. Con `FLASH_PAR=tp` forzado no aplica ninguna de las dos: lo
+que para el intento de 6 rangos es la comprobación de rango de arriba (`4608-4617`). Y bajo `auto`, con más de
+4 tarjetas `par` se va a `pp` sin más (`flash_capi.cpp:4607`).
 
-Límites estructurales que hay que tocar (todos tienen precedente de 5 rangos): arrays por rango dimensionados a
-4/5 (`Comm::dev[4]`, `pll`, `pag`, `prs1/2`, `pxn/pxq/pxsc`, `pflags`, `cfl`, `xfl`, `xcnt`, `xsw`, `hrs`, `hag`,
-`lbusy`: `src/kernels/comm.cuh:16-90`), la máscara por pareja dirigida con paso de 4 bits (`pullm`,
-`comm.cuh:75-80`), y el `__shared__ unsigned keys[kMaxTp * IDX_TOPB]` del select de índices
-(`src/flash/flash_kernels.cuh:3112-3118`).
+Límites estructurales que hay que tocar (todos con precedente de 5 rangos): los arrays por rango de `Comm` —
+`pll` (35), `pag` (40), `prs1`/`prs2` (43-44), `pflags` (48), `pxn`/`pxq`/`pxsc` (51-53), `cfl` (58), `dev` y
+`pstage` (59-60), `xfl`/`xcnt` (71-72), `xsw` (75), `hrs`/`hag` (76-77), `lbusy` (86), todos en
+`src/kernels/comm.cuh` —, la máscara de parejas dirigida `pullm` (`comm.cuh:67`, decodificada con el paso literal
+`4 · reader + owner` en `comm.cu:2029`), la puerta `c.ngpu <= 4` de la ruta de pull (`comm.cu:2163`) y el
+`__shared__ unsigned keys[kMaxTp * IDX_TOPB]` del select de índices (`src/flash/flash_kernels.cuh:3112-3118`).
 
 ### Receta del cambio (no ejecutada aquí)
 
-Precedente exacto: `7d8bc7c` "Add five-rank tensor-parallel support (TP5) and fixtures" (+ `574b59d`, `71ab914`)
-en `qe-pptp-img`: 712 inserciones en 10 ficheros (`flash.cu`, `flash.h`, `flash_capi.cpp`, `flash_kernels.cuh`,
-`flash_main.cpp`, `pp_plan.h`, `comm.cu`, `comm.cuh`, `comm_probe.cuh`) más `tests/flash_tp5_unit.cu` (460 líneas).
+Precedente exacto: `8660953` "Add five-rank tensor-parallel support (TP5) and fixtures" y `574b59d` "tp5: exercise
+the HC pull all-reduce, run the planning rules in ctest, skip honestly", los dos en `qe-pptp-img` (verificado con
+`git merge-base --is-ancestor`: son ancestros de `qe-pptp-img` y no de `HEAD`; `7d8bc7c` y `71ab914` repiten esos
+títulos en otra línea y **no** son ancestros de `qe-pptp-img`). El parche de 5 rangos: 14 ficheros,
+795 inserciones y 281 borrados, con `tests/flash_tp5_unit.cu` de 460 líneas (`CMakeLists.txt`, `server/run.sh`,
+`flash.cu`, `flash.h`, `flash_batch.cuh`, `flash_capi.cpp`, `flash_kernels.cuh`, `flash_main.cpp`, `flash_pfq.cuh`,
+`pp_plan.h`, `comm.cu`, `comm.cuh`, `comm_probe.cuh`).
 
-1. `kMaxTp` = 6 en `flash.h:346` (o `kCommMaxRanks = 6` en `comm.cuh:15` y `kMaxTp = kCommMaxRanks` como en la
+1. `kMaxTp` = 6 en `flash.h:346` (o `kCommMaxRanks = 6` en `comm.cuh:15` y `kMaxTp = kCommMaxRanks`, como en la
    imagen de producción) + `static_assert` de `Comm::dev` (`flash.h:347`).
-2. Todos los arrays por rango de `Comm` a 6, y `pullm`: con 6 rangos el esquema actual (rangs 0..3 en bits
-   `4·i+j`, rango 4 en los bits 16..24) desborda un `unsigned` → máscara de 64 bits con paso 6.
-3. `make_plan` (`flash.cu:826-890`): los cabezales parten — `NQ = 24` y `LNV = 48` son divisibles por 6
+2. Los arrays por rango de `Comm` a 6 (lista arriba, `comm.cuh:35-86`), incluido `pstage`, que es donde el
+   all-reduce de pull deja las filas propias antes de que las lean los demás.
+3. `pullm`: son 36 parejas dirigidas con 6 rangos, así que la máscara de `unsigned` (32 bits) **no da** y pasa a
+   64 bits. En `HEAD` la posición es el desplazamiento literal `4 · reader + owner` (`comm.cuh:67`,
+   `pull_pair` en `comm.cu:2029`), que con 6 rangos **choca** (el bit de `owner = 5` cae en el slot del rango
+   `reader + 1`), no se desborda: `pull_pair` devolvería el bit del vecino y la pareja se leería mal. La línea TP5
+   ya lo resolvió con una función de índice `comm_pair_bit` (en `8660953`, `comm.cuh:19-24`: 0..15 heredadas para
+   rangos 0..3, 16..19 para el lector < 4 con dueño 4, 20..23 al revés, 24 para (4,4)); con 6 hay que generalizar
+   el índice y ensanchar el tipo a `unsigned long long` en todos los sitios que lo tocan: la declaración
+   (`comm.cuh:67`), `pull_pair` (`comm.cu:2029`), la copia que viaja en el `Xchg` del prefill (`pm` y sus `acks[4]`,
+   `flash_kernels.cuh:2050-2052`), y donde se compone, incluido el override de prueba `QE_COMM_PULLM` hoy
+   convertido a `unsigned` (`comm_probe.cuh:1065-1066`).
+4. `comm.cu:2163`: `bool stg = c.pullm != 0 && c.ngpu <= 4;`. Con 6 rangos la ruta de pull del all-reduce HC se
+   apaga ella sola y se vuelve a la de push sin avisar; hay que subir ese tope a 6 y mirar smem/registros del
+   kernel de pull (`allreduce_hc_pull_kernel`, `comm.cu:2030+`), que indexa por rango.
+5. `make_plan` (`flash.cu:826-890`): los cabezales parten — `NQ = 24` y `LNV = 48` son divisibles por 6
    (`flash.h:101-102`): 4 cabezales q y 8 value por rango. `LNK = 16` cabezales key no parten exactos (8 value
-   heads por rango sobre 3 value/key) → cabezales key compartidos en las fronteras, igual que hoy con 3 rangos
-   (`flash.cu:866-872`); revisar los `static_assert` de reparto.
-4. smem del select de índices: `kMaxTp · IDX_TOPB · 4 B` pasa de 8 KB a 12 KB por bloque (`IDX_TOPB = 512`,
+   heads por rango sobre 3 value por key) → cabezales key compartidos en las fronteras, como hoy con 3 rangos
+   (`flash.cu:874-879`, la rama Flash-Next; `866-872` es la de `QE_Q35`); revisar los `static_assert` de reparto.
+6. smem del select de índices: `kMaxTp · IDX_TOPB · 4 B` pasa de 8 KB a 12 KB por bloque (`IDX_TOPB = 512`,
    `flash.h:120`): comprobar el presupuesto de smem de esos kernels.
-5. Reparto de KV por posición: `period = 512 · ngpu = 3072`, `own = 512` (`flash.cu:884-886`) — sale solo.
-6. Llevar los fixtures TP5 a TP6 (tabla de planes, HC pull all-reduce, reglas de planificación en ctest).
-7. Imagen: build completo, `git -c core.autocrlf=false archive` del árbol **entero** (el overlay de
+7. Reparto de KV por posición: `period = 512 · ngpu = 3072`, `own = 512` (`flash.cu:884-886`) — sale solo.
+8. Llevar los fixtures TP5 a TP6 (tabla de planes, HC pull all-reduce, reglas de planificación en ctest) y
+   `CMakeLists.txt`, que es donde `8660953` registró la prueba.
+9. Imagen: build completo, `git -c core.autocrlf=false archive` del árbol **entero** (el overlay de
    `tools/qfn-pp2tp3-lf-context.py` solo exporta `Dockerfile` + `server`; aquí cambia `src/`, y un CR en un `.cu`
    rompe el build) → `docker build --build-arg CUDA_ARCHS=86 --build-arg REVISION=$(git rev-parse HEAD)`.
    Luego fijar `image` / `expected_id` / `revision` en `tools/launch-qfn-int8-tp6.sh` (están en `PLACEHOLDER`).
@@ -71,23 +94,23 @@ tocar imagen.
 
 | variable | producción (pp2tp3) | TP6 | por qué |
 |---|---|---|---|
-| `FLASH_PAR` | `pptp` | `tp` | TP puro es el modo sin pipeline (`pp_plan.h:40-44`); además es el modo para el que las imágenes no necesitan opt-in |
+| `FLASH_PAR` | `pptp` | `tp` | TP puro es el modo sin pipeline (`pp_plan.h:38-47`, la fila `tp` en 40); además es el modo para el que las imágenes no necesitan opt-in |
 | `FLASH_PP_MAP` | `0,1,2\|3,4,5` | — | el mapa solo se lee en pptp (`flash_capi.cpp:4596-4603`) |
 | `FLASH_KV_PP` | `1` | — | solo se lee en la guarda de pipeline (`flash.cu:3216-3218`); en TP `kv_nq_own` = 13 siempre (`flash.cu:3135`) |
 | `QE_PPTP_IMG` | `1` | — | la guarda de imágenes solo salta con modo B y `nstage != nº rangos` (`flash_capi.cpp:6497-6502`, `pp_plan.h:1107-1114`); sin modo B el server no apaga la cap de visión (`server/engine.py:241-245`) |
 | `QE_DEVICES` | `3,4,5,2,0,1` | `3,5,0,1,2,4` | ver "Orden de `QE_DEVICES`" |
 | `FLASH_KV` | `ram` | `ram` | con el pool en VRAM el contexto de 262 144 y las colas de 4 asientos no caben; en TP el pool en host es el camino soportado (`flash.cu:3216`) |
-| `FLASH_KV_RAM_TOKENS` | `1048576` | igual | 13 capas KV × 1 040 B/token = 13 520 B/token de máquina (`flash.h:97,109,296-298`, `host_budget.h:70`) → 14.2 GB (log de producción: "1.05M tokens = ~14.2 GB pinned"). Es exactamente `FLASH_MAX_SEQS × max-ctx` = 4 × 262 144, el suelo "asientos × ventana" del plan de RAM (`host_budget.h:21,174`) |
+| `FLASH_KV_RAM_TOKENS` | `1048576` | igual | 13 capas KV × 1 040 B/token = 13 520 B/token de máquina (`flash.h:101-102,109,296-298`, `host_budget.h:70`) → 14.2 GB (log de producción: "1.05M tokens = ~14.2 GB pinned"). Es exactamente `FLASH_MAX_SEQS × max-ctx` = 4 × 262 144, el suelo "asientos × ventana" del plan de RAM (`host_budget.h:21,174`) |
 | `FLASH_MAX_SEQS` | `4` | igual | asientos del pool; ver riesgo 1 |
 | `FLASH_KV_ARCHIVE_GB`, `FLASH_PREFIX_GB` | `12`, `8` | igual | presupuestos del archivo en host, ajenos al modo paralelo (`flash_capi.cpp:4944-4947`) |
 | `FLASH_NGRAM=int8`, `FLASH_NGRAM_PIN=1` | sí | igual | la tabla n-gram es peso del bloque PLE: 51 840 267 624 B, una sola copia en host para todos los rangos (`host_budget.h:9-11`) |
 | `FLASH_EC=1`, `FLASH_EC_BUDGET=1`, `FLASH_EC_MARGIN_MB=256`, `FLASH_OOM_RESERVE_MB=64`, `FLASH_PIN_VRAM_MB_PER_GB=2`, `FLASH_PIN_THP=0` | sí | igual | cache de expertos y márgenes de fijado en host: knobs del plan de memoria, no del reparto de capas |
-| `QE_DECODE_COMM=auto`, `FLASH_COMM=auto`, `QE_COMM_CACHE=refresh` | sí | igual | con 15 parejas de anchos distintos decide la sonda por pareja push/pull/CE/host (`comm.cuh:73-90`) |
-| `--max-ctx`, `--mtp-k`, `--vision` | `262144`, `3`, `1` | igual | 262 144 es el contexto nativo de Flash-Next; por encima solo con YaRN + pool en host (`flash_capi.cpp:4656-4660`) |
+| `QE_DECODE_COMM=auto`, `FLASH_COMM=auto`, `QE_COMM_CACHE=refresh` | sí | igual | con 15 parejas de anchos distintos decide la sonda por pareja: `FLASH_COMM` rige el prefill (`auto\|p2p\|ce\|host`, `comm.cuh:282`; la regla de `auto` es pura en `src/kernels/comm_rule.h`) y `QE_DECODE_COMM` el decode (`advanced.md:637`); qué eligió aquí el `auto`, en "Brazos" |
+| `--max-ctx`, `--mtp-k`, `--vision` | `262144`, `3`, `1` | igual | 262 144 es el contexto nativo de Flash-Next; por encima solo con YaRN, y ese YaRN exige `FLASH_KV=ram` (`flash_capi.cpp:4652-4654` la regla, `4663-4667` el aviso de que sin pool en host se baja el contexto) |
 | `--vision-device` | `cuda:3` | `cuda:1` | el default del server es el último ordinal (`server/app.py:1526`); con `QE_DEVICES=3,5,0,1,2,4` el ordinal 1 es la GPU física 5 (x16) y no es el rank 0 |
 | `--split` (nuevo) | — | `1.27,1.27,1.27,1,1,1` | pesos de grupos expertos por rango: `--split` → `qe_create(split_s)` → `flash_capi.cpp:4804-4811` → `make_plan` (`flash.cu:842-855`); ver "Reparto de expertos" |
 | `FLASH_MTP_CONF=0` (solo brazo paridad) | n/a (pp lo apaga) | opt-in | en `pp` está apagado y en `tp` encendido por defecto: cambia la anchura de draft de 3 a 3..5 (`docs/advanced.md:170`) |
-| `FLASH_DYN_KVRAM=0`, `FLASH_DYN_SLOTS=0` (solo brazo paridad) | n/a (pp los apaga) | opt-in | con KV en RAM y en TP, una conversación ociosa devuelve la memoria de su asiento al cache de expertos (`docs/advanced.md:157-158`) |
+| `FLASH_DYN_KVRAM=0`, `FLASH_DYN_SLOTS=0` (solo brazo paridad) | n/a (pp los apaga) | opt-in | ranuras dinámicas: en TP una conversación ociosa cede su memoria al cache de expertos y, con KV en RAM, también la devuelve; la fila de `FLASH_DYN_SLOTS` dice "Not in `FLASH_PAR=pp` / `pptp`" (`docs/advanced.md:151`) y `FLASH_DYN_KVRAM` añade el extra con KV en host (`docs/advanced.md:157`) |
 
 ### Qué cambia el reparto al medir
 
@@ -115,8 +138,9 @@ tocar imagen.
 ## Orden de `QE_DEVICES` con enlaces mixtos
 
 Hecho: los collectives TP de este motor son **todo-a-todo por pareja dirigida, no un anillo**. La máscara
-`Comm::pullm` es por pareja dirigida (`comm.cuh:75-80`) y hay una fila de buffers por pareja
-(`pll`/`pag`/`prs`/`pxn`/`xfl`…, `comm.cuh:16-70`). Con 6 rangos hablan las 15 parejas, así que **ningún orden
+`Comm::pullm` es por pareja dirigida (`comm.cuh:67`, índice `4 · reader + owner` en `comm.cu:2029`) y hay una fila
+de buffers por pareja (`pll`/`pag`/`prs1`/`prs2`/`pxn`/`pstage` en `comm.cuh:35-60`, `xfl`/`hrs`/`hag` en
+`comm.cuh:71-77`). Con 6 rangos hablan las 15 parejas, así que **ningún orden
 cambia qué enlaces se usan**: cada tarjeta emite y recibe 5 cargas por paso por su propio enlace, y ese enlace es
 el que manda. Medido en el arranque del servicio de producción (sonda `[comm]` en `docker logs`, solo lectura):
 13.0 GB/s entre x16 y x16, 6.6 GB/s cuando interviene una x8 (el ancho de enlace manda; sysfs: físicas 0,3,5 = x16,
@@ -128,7 +152,7 @@ Lo que sí se puede igualar es cuánto trabajo cae en cada tarjeta. `QE_DEVICES=
   tarjetas que pueden absorber expertos de más son las tres primeras;
 - rank 0 (física 3, x16): trabajo de host, logs y sondas de arranque;
 - `--vision-device cuda:1` = física 5 (x16): los kernels del ViT se solapan con los collectives de su tarjeta
-  (`qe_drv_gate`, `server/engine.py:266-276`) y ahí una x16 paga menos la espera; además no es el rank 0.
+  (`qe_drv_gate`, `server/engine.py:260-272`) y ahí una x16 paga menos la espera; además no es el rank 0.
 
 Alternativa documentada: `3,4,5,2,0,1` (intercalado x16/x8, el de producción). Con todo-a-todo no cambia el tiempo
 del collective — cada tarjeta sigue pagando su propio enlace—, solo reparte la mezcla de anchos por rango, que es
@@ -138,20 +162,23 @@ si el peso del reparto llegara a mirar la vecindad.
 ## Riesgos
 
 1. **262 144 en etapa única con el pool justo.** El pool es 4 × 262 144, el suelo "asientos × ventana"; la
-   admisión es el mínimo entre rangos de los periodos libres (`flash_capi.cpp:831,5596`) y por encima del pool el
+   admisión es el mínimo entre rangos de los periodos de KV disponibles (`flash_capi.cpp:1144` en `refresh_np`,
+   y el mismo mínimo en el helper del pool admitible, `flash_capi.cpp:9222`) y por encima del pool el
    motor recorta contexto o rechaza (`flash_capi.cpp:5968`). En TP6 ninguna tarjeta guarda las 13 capas enteras,
    pero todas dependen del mismo `cap_tok` (`flash.cu:3241-3247`): un pico de VRAM que baje residentes en una x8
-   aprieta a las seis a la vez, sin la isolación por etapas que da hoy PP2xTP3.
+   aprieta a las seis a la vez, sin el aislamiento por etapas que da hoy PP2xTP3.
 2. **Sin clamp por etapa.** Ventaja (no se paga el +25 % de las etapas ligeras) y riesgo (no hay etapas: el
    dimensionado es único para las 6).
 3. **VRAM al límite.** Hoy 24.0 GB por tarjeta con 0.32-0.34 GiB libres. TP6 añade MTP replicada en 3 tarjetas y
    ~120-190 MB de cache de bloques; el motor cede grupos fríos a host (`FLASH_VRAM_LOW_MB`, línea
    "VRAM pressure"), es decir, más PCIe justo donde el enlace es x8. Vigilar `[layout]` por rango.
 4. **12 de las 15 parejas a 6.6 GB/s.** El collective termina cuando termina la x8 más cargada; `--split` es la
-   palanca. Si la sonda manda muchas parejas a host-staged, el paso de decode paga además el rebote por RAM.
-5. **Comparaciones sucias por defecto del modo TP**: `FLASH_MTP_CONF` y las ranuras dinámicas con KV en RAM se
-   encienden solos (`docs/advanced.md:157-158,170`). Sin el brazo de paridad, una ganancia puede ser de k
-   adaptativo, no de TP6.
+   palanca. El decode ya va por memoria fijada de host en este rig (ver "Brazos"): si la sonda manda también el
+   prefill a host-staged, cada prefijo grande paga además el rebote por RAM.
+5. **Comparaciones sucias por defecto del modo TP**: `FLASH_MTP_CONF` (`docs/advanced.md:170`) y las ranuras
+   dinámicas (`docs/advanced.md:151`, y su variante con KV en RAM en `docs/advanced.md:157`) se encienden solos en
+   `tp` y están apagadas en `pp` / `pptp`. Sin el brazo de paridad, una ganancia puede ser de k adaptativo, no de
+   TP6.
 6. **Estimaciones del plan de host extrapoladas.** `qfn_expert_host_est` está ajustado a arranques de 2 y 3
    tarjetas (`host_budget.h:105-112`); con 6 usa `10.44 GB / tarjetas` para lo no-experto. Confirmar en la
    ventana contra la línea "host RAM plan" y los GB host-backed por rango.
@@ -170,8 +197,13 @@ para el calentamiento.
 | B | TP6 paridad: `--split 1,1,1,1,1,1`, `FLASH_MTP_CONF=0`, `FLASH_DYN_KVRAM=0`, `FLASH_DYN_SLOTS=0` | efecto puro del modo paralelo sobre 212.45 / 288.64 |
 | C | TP6 realista: valores del lanzador (`--split 1.27…`, MTP conf y ranuras dinámicas encendidas) | lo que se serviría si gana |
 | D | TP6 `--split 1.15,1.15,1.15,1,1,1` | barrido del pesaje x16/x8 |
-| E | TP6 con `QE_DECODE_COMM=host` | si el peaje de co-ejecución P2P en las x8 se nota en decode |
+| E | TP6 con `FLASH_COMM=ce` (y `FLASH_COMM=host` si hace falta) | transporte del **prefill** por copy-engine (o por memoria de host) en vez de P2P: `auto\|p2p\|ce\|host` en `comm.cuh:282`, regla en `comm_rule.h`; es la ruta donde hoy el `auto` deja el prefill en P2P sobre las x8 |
 | F (opcional, sin build) | TP5 puro (5 tarjetas) sobre la imagen de producción | cuánto da el TP ancho sin esperar el build TP6 |
+
+No hay brazo con `QE_DECODE_COMM=host`: el `auto` ya eligió host en este rig. El log de producción lo deja
+escrito en el arranque — `[comm] decode collectives ...: pinned host memory (QE_DECODE_COMM=auto: ... P2P tax
+severe (any NUMA layout))` — así que fijar `host` a mano no mide nada nuevo (`QE_DECODE_COMM` documentado en
+`docs/advanced.md:637`, la regla en `src/kernels/comm_rule.h`).
 
 Qué mirar en cada brazo, en el arranque y sirviendo:
 
@@ -185,8 +217,9 @@ Qué mirar en cada brazo, en el arranque y sirviendo:
 - **RAM de host**: línea "host RAM plan" (fijado al arrancar, expertos en host, pool) y `MemAvailable` durante el
   run; referencia de producción: fijado 77.8 GB, libres sobre margen 210.2 GB, n-gram 51.8, pool 14.2, expertos
   11.8. Esperar en TP6 expertos más altos (≈ 20-30 GB) y pool igual.
-- **enlaces**: tabla `[comm]` por pareja (esperado ~13 GB/s x16-x16, ~6.6 GB/s con x8) y el `tax`; si el motor
-  elige host-staged o copy-engine en muchas parejas, apuntarlo con la config exacta.
+- **enlaces**: tabla `[comm]` por pareja (esperado ~13 GB/s x16-x16, ~6.6 GB/s con x8) y el `tax`; en producción el
+  `auto` dejó el decode en host y el prefill en la ruta P2P con peaje, así que el brazo E es precisamente medir si
+  mover el prefill a CE/host cambia el TTFT. Apuntar la config exacta con la que se mide cada brazo.
 - arranque: tiempo de carga (122.7 GB de expertos INT8) y rechazos de peer access; la ventana entera es con el
   servicio de producción parado (el contenedor `:8000` ejecuta a este bot).
 
