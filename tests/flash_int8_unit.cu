@@ -42,6 +42,39 @@ static void compare(const std::vector<float>& actual, const std::vector<float>& 
     const double relative = std::sqrt(error / std::max(norm, 1e-30));
     if (relative > tolerance) { std::fprintf(stderr,"FAIL normalized RMS %.9g exceeds %.9g\n",relative,tolerance); ++fails; }
 }
+// the loader's group-size step in this TU: ckpt_format_init (flash.h) sets the host g_grp_bytes from the checkpoint's
+// format and set_grp_bytes_dev (flash.cu) mirrors it into the device constant c_grp_bytes, which is per translation
+// unit (no RDC) and read by grp_ptr/grp_job in every kernel launched here. The unit launches its kernels from this TU,
+// so it must fix the stride the same way before each format's cases (ckpt_format_init itself needs an opened
+// SafeTensors; the Bits template already carries that). The guard reads the device copy back: on the host the
+// GRP_BYTES macro expands to g_grp_bytes (c_grp_bytes is only named under __CUDA_ARCH__), so comparing it would
+// only re-read the value the line above wrote. Skips print the observed size: the INT8/INT4 legs must never run
+// under a stride that does not label their records.
+template<int Bits> static bool set_group_bytes() {
+    const size_t gb = ExpertLayout<Bits>::bytes;
+    g_grp_bytes = gb;
+    CUDA_CHECK(cudaMemcpyToSymbol(c_grp_bytes, &gb, sizeof(size_t)));
+    size_t readback = 0;
+    CUDA_CHECK(cudaMemcpyFromSymbol(&readback, c_grp_bytes, sizeof(size_t)));
+    if(readback != gb) {
+        std::printf("flash_int8_unit: skipped (device group size %zu != %d-bit layout %zu: %s records cannot be labelled here)\n",
+                    readback, Bits, gb, Bits==8?"INT8":"INT4");
+        return false;
+    }
+    return true;
+}
+// host mirrors of the kernels' record-tag contract: job_s8 and job_untag (gemv_h16.cuh) are __device__-only, so the
+// host checks replay them here: an INT8 job carries bit 0 on gq (grp_job sets it exactly when the device group size
+// is the INT8 layout), an INT4 job never does; the loads run through job_untag, so the bare address is the group base
+static bool job_s8_host(const uint4* gq) { return (reinterpret_cast<uintptr_t>(gq) & 1) != 0; }
+static const uint4* job_untag_host(const uint4* p) { return reinterpret_cast<const uint4*>(reinterpret_cast<uintptr_t>(p) & ~uintptr_t(1)); }
+template<int Bits> static void require_job_format(const uint4* gq, const void* base, int k, const char* why) {
+    require(job_s8_host(gq) == (Bits == 8), why);
+    require(job_untag_host(gq) == reinterpret_cast<const uint4*>(reinterpret_cast<const char*>(base)
+            + size_t(k) * ExpertLayout<Bits>::bytes), "job gate_up resolves to the wrong group");
+}
+
+
 // Compare through lane/register coordinates, independent of repack's row-major traversal.
 static void check_packed_mapping(const uint8_t* packed, const bf16* packed_s, int n, int k,
                                  const std::vector<uint8_t>& source, const std::vector<bf16>& scales) {
@@ -298,6 +331,10 @@ template<int Bits> static void expert_case() {
             CUDA_CHECK(cudaMemset(touch.p,0,2)); CUDA_CHECK(cudaMemset(cold_count.p,0,4));
             k_jobs<<<1,512>>>(m,map.p,placement,ColdTab(cold_ptr.p,touch.p),cold?0:2,
                 selection.p,route_weight.p,shared_weight.p,jobs.p,jw.p,count.p,cold_count.p,nullptr);
+            MoeJob built[2];  // structural contract at the source: the arithmetic below only means something if the
+            CUDA_CHECK(cudaMemcpy(built,jobs.p,sizeof(built),cudaMemcpyDeviceToHost));  // emitted jobs label format
+            for(int k=0;k<2;++k)  // by grp_job's convention (tag iff the device group size is the INT8 layout)
+                require_job_format<Bits>(built[k].gq,placement,k,"k_jobs job s8 tag does not match the format");
             decode_rows<Bits>(jobs.p,count.p,jw.p,x.p,act.p,y.p,m);
             CUDA_CHECK(cudaDeviceSynchronize());
             unsigned observed_cold=0;
@@ -362,7 +399,10 @@ template<int Bits,int G,bool BuildJobs=false> static void prefill_case() {
     CUDA_CHECK(cudaMemcpy(device.p,group.packed.data(),group.packed.size(),cudaMemcpyHostToDevice));
     if constexpr(BuildJobs)
         CUDA_CHECK(cudaMemcpy(device.p+group.packed.size(),device.p,group.packed.size(),cudaMemcpyDeviceToDevice));
-    const MoeJob w{reinterpret_cast<const uint4*>(device.p),reinterpret_cast<const __half*>(device.p+ExpertLayout<Bits>::gs),
+    // the host-built leg is held to the same contract as grp_job's output: bit 0 on gq labels the INT8 record for the
+    // WF-1 kernels (job_s8), and every load runs through job_untag, so the kernels see this group either way
+    const MoeJob w{reinterpret_cast<const uint4*>(reinterpret_cast<uintptr_t>(device.p) | (Bits == 8 ? uintptr_t(1) : uintptr_t(0))),
+                  reinterpret_cast<const __half*>(device.p+ExpertLayout<Bits>::gs),
                   reinterpret_cast<const uint4*>(device.p+ExpertLayout<Bits>::dq),reinterpret_cast<const __half*>(device.p+ExpertLayout<Bits>::ds)};
     for(int m : {1,2,3,8,9,16,17,32,33,64,65}) {
         if constexpr(BuildJobs) { if(m!=3 && m!=65) continue; }
@@ -538,7 +578,7 @@ template<int Bits,int G,bool BuildJobs=false> static void prefill_case() {
                 CUDA_CHECK(cudaMemcpy(emitted.data(),jobs.p,njobs*sizeof(PfJob),cudaMemcpyDeviceToHost));
                 for(int j=0;j<njobs;++j) {  // expert 0's chunks x local groups: group k is the placement's copy li=k
                     const int q=j/2,k=j%2; const MoeJob& gj=emitted[j].w;
-                    require(reinterpret_cast<uintptr_t>(gj.gq)==base+uintptr_t(k)*bytes,"job gate_up address");
+                    require_job_format<Bits>(gj.gq,reinterpret_cast<const char*>(base),k,"k_jobs_pf job s8 tag does not match the format");
                     require(reinterpret_cast<uintptr_t>(gj.gs)==base+uintptr_t(k)*bytes+ExpertLayout<Bits>::gs,"job gate_up scale address");
                     require(reinterpret_cast<uintptr_t>(gj.dq)==base+uintptr_t(k)*bytes+ExpertLayout<Bits>::dq,"job down address");
                     require(reinterpret_cast<uintptr_t>(gj.ds)==base+uintptr_t(k)*bytes+ExpertLayout<Bits>::ds,"job down scale address");
@@ -697,18 +737,6 @@ static void real_samples(const std::string& model) {
 // the borrow-tails decision table of the pre-2.4.0 loader (Worker::prefill_borrow_tails) went with the conformidade:
 // 2.4.0 keeps one staging path for both formats (main's flash_main.cpp), so the table's unit retired with it
 
-// the loader's group-size step in this TU: ckpt_format_init (flash.h) sets the host g_grp_bytes from the checkpoint's
-// format and set_grp_bytes_dev (flash.cu) mirrors it into the device constant c_grp_bytes, which is per translation
-// unit (no RDC) and read by grp_ptr/grp_job in every kernel launched here. The unit launches its kernels from this TU,
-// so it must fix the stride the same way before each format's cases (ckpt_format_init itself needs an opened
-// SafeTensors; the Bits template already carries that). Returns false when the device copy did not take the INT8
-// layout: INT8 records would be labelled INT4 and dequantized as NF4, so the INT8 leg is skipped, not faked.
-template<int Bits> static bool set_group_bytes() {
-    const size_t gb = ExpertLayout<Bits>::bytes;
-    g_grp_bytes = gb;
-    CUDA_CHECK(cudaMemcpyToSymbol(c_grp_bytes, &gb, sizeof(size_t)));
-    return GRP_BYTES == gb;
-}
 int main() {
     try {
         // GPU unit: reserved for the GPU window (like main's vmm_range_unit/d8_unit: exit 77 = skipped, no card)
@@ -720,19 +748,21 @@ int main() {
         cold_group_copy_case();
         for(int one_warp : {0,1}) {
             CUDA_CHECK(cudaMemcpyToSymbol(g_moe_dn_1w,&one_warp,sizeof(one_warp)));
-            if(!set_group_bytes<4>()) { std::printf("flash_int8_unit: skipped (group size did not take the INT4 layout)\n"); return 77; }
+            if(!set_group_bytes<4>()) return 77;  // the reason printed by set_group_bytes: the observed device stride
             expert_case<4>();
             // the INT8 leg needs 998,400 B groups: without them grp_job never sets the s8 bit and the WF-1 kernels
             // dequantize the INT8 records as NF4: a wrong pass, not a real one
-            if(!set_group_bytes<8>()) { std::printf("flash_int8_unit: skipped (group size %zu != INT8 layout %zu: INT8 records cannot be labelled here)\n", (size_t)GRP_BYTES, ExpertLayout<8>::bytes); return 77; }
+            if(!set_group_bytes<8>()) return 77;
             expert_case<8>();
         }
-        if(!set_group_bytes<4>()) { std::printf("flash_int8_unit: skipped (group size did not take the INT4 layout)\n"); return 77; }
+        if(!set_group_bytes<4>()) return 77;
         prefill_case<4,64>();
-        if(!set_group_bytes<8>()) { std::printf("flash_int8_unit: skipped (group size %zu != INT8 layout %zu: INT8 records cannot be labelled here)\n", (size_t)GRP_BYTES, ExpertLayout<8>::bytes); return 77; }
+        if(!set_group_bytes<8>()) return 77;
         prefill_case<8,64>(); prefill_case<8,128>();
-        set_group_bytes<4>(); prefill_case<4,64,true>();
-        set_group_bytes<8>(); prefill_case<8,64,true>();
+        if(!set_group_bytes<4>()) return 77;
+        prefill_case<4,64,true>();
+        if(!set_group_bytes<8>()) return 77;
+        prefill_case<8,64,true>();
         if(const char* model=std::getenv("INT8_MODEL")) real_samples(model);
         if (fails) return 1;
         std::printf("flash_int8_unit: ok\n");
