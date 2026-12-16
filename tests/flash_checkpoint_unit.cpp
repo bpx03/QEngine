@@ -903,6 +903,9 @@ int main(int argc, char** argv) {
           rejects([&]{ Checkpoint ck; ck.open(base.string(),true,""); });
           unsetenv("FLASH_NGRAM"); }
         }
-        if(fails) return 1; printf("flash_checkpoint_unit: ok\n"); return 0;
+        if(fails) return 1;
+        alignment_gap_test();  // (runs in the default pass too: the ctest name must stay a build target — CI's
+        if(fails) return 1;    // Docker test stage builds the registered test names)
+        printf("flash_checkpoint_unit: ok\n"); return 0;
     } catch(const std::exception& e) { fprintf(stderr,"flash_checkpoint_unit: %s\n",e.what()); return 1; }
 }
