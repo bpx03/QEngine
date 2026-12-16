@@ -131,6 +131,18 @@ struct ModelBytes {
     double row_buf = 72.0 * 1024;             // prefill batch buffers per row (R, HC sums, x / xh, part, y, router, n-gram rows, MoE slots)
     double ctx_overhead = 0.9e9;              // CUDA context, cuBLAS / graph workspaces, small tables per card
 #endif
+    // INT4 group bytes (flash.h ExpertLayout<4>): this header stays CUDA-free, so the constant is spelled here; the
+    // loaders construct the plan with the opened checkpoint's group size (INT8: 998,400 B)
+    static constexpr double kInt4GroupBytes = 506880.0;
+    explicit ModelBytes(double group_bytes) {
+#ifdef QE_Q35
+        (void)group_bytes;  // the Qwen4 plan sizes its experts from ckpt_grp_bytes / ckpt_nf4
+#else
+        expert_layer = 2565.0 * group_bytes;
+        mtp_experts = 2565.0 * group_bytes;
+#endif
+    }
+    ModelBytes() = default;
 };
 
 // Prefill cost per layer, ms per 1K prompt tokens of ONE card doing the whole layer (TP measurements x 2 cards:

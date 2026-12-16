@@ -144,12 +144,16 @@ target_include_directories(qe_w8q PRIVATE ${CMAKE_BINARY_DIR}/gen)  # INT8 g128 
 target_include_directories(qe_w8q PRIVATE src)
 target_link_libraries(qe_w8q PRIVATE CUDA::cudart CUDA::cuda_driver)
 add_executable(flash_run src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_main.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
+target_compile_definitions(flash_run PRIVATE QE_FLASH_WF=1)
 target_include_directories(flash_run PRIVATE src)
 target_link_libraries(flash_run PRIVATE CUDA::cudart CUDA::cuda_driver)
 target_include_directories(flash_run PRIVATE ${CMAKE_BINARY_DIR}/gen)
 add_dependencies(flash_run qe_build_id)
 # C API of the Flash-Next engine for the server (server/qe_capi.h tier 0)
+# [int8] the WF (weight-format) dispatch of the MoE kernels is main's own; the Flash-Next build enables it for INT8
+# checkpoints (L.wf 1), the Qwen4 build gets it from QE_Q35
 add_library(qflash SHARED src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_capi.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
+target_compile_definitions(qflash PRIVATE QE_FLASH_WF=1)
 target_include_directories(qflash PRIVATE src)
 target_link_libraries(qflash PRIVATE CUDA::cudart CUDA::cuda_driver)
 target_include_directories(qflash PRIVATE ${CMAKE_BINARY_DIR}/gen)

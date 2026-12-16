@@ -307,44 +307,6 @@ __device__ __forceinline__ void a_from_w8(uint32_t lo, uint32_t hi, uint32_t a[4
     a[2] = s8x2_f16(__byte_perm(hi, 0, 0x4140));
     a[3] = s8x2_f16(__byte_perm(hi, 0, 0x4342));
 }
-// W8 expert accumulation for one 128-k group (the callers are the W8 sides of `if constexpr (Bits == 4)`):
-// the group's four weight uint4 are its two 64-k chunks c as two k32 steps s each, word pairs (x, y) and (z, w)
-// being the two 16-k steps whose XH activation fragments are (b0[c].x, b0[c].y), (b0[c].z, b0[c].w) and
-// (b1[c].x, b1[c].y), (b1[c].z, b1[c].w). One fp32 MMA sum over the group's eight steps, then the bf16 group
-// scale folds once. Tiles [0, nt) run, the executed set under the callers' row clamp, nt = min(NT, (m + 7) >> 3);
-// the fold runs over all NT because folding a dead tile only touches registers that never reach memory.
-template <int NT>
-__device__ __forceinline__ void w8_group_acc(int nt, const uint4* wv, const uint4* b0, const uint4* b1,
-                                             float* acc, float sg, float sg8) {
-    float cw[NT][4];
-#pragma unroll
-    for (int j = 0; j < NT; j++) cw[j][0] = cw[j][1] = cw[j][2] = cw[j][3] = 0.f;
-#pragma unroll
-    for (int c = 0; c < 2; c++)
-#pragma unroll
-        for (int s = 0; s < 2; s++) {
-            const uint4 wc = wv[2 * c + s];
-            const uint32_t words[4] = {wc.x, wc.y, wc.z, wc.w};
-#pragma unroll
-            for (int q = 0; q < 2; q++) {
-                uint32_t a[4];
-                a_from_w8(words[2 * q], words[2 * q + 1], a);
-#pragma unroll
-                for (int j = 0; j < NT; j++) {
-                    if (j >= nt) break;
-                    const uint4& bb = s ? b1[c * NT + j] : b0[c * NT + j];
-                    mma16(cw[j], a, q ? bb.z : bb.x, q ? bb.w : bb.y);
-                }
-            }
-        }
-#pragma unroll
-    for (int j = 0; j < NT; j++) {
-        acc[j * 4 + 0] = __fmaf_rn(cw[j][0], sg, acc[j * 4 + 0]);
-        acc[j * 4 + 1] = __fmaf_rn(cw[j][1], sg, acc[j * 4 + 1]);
-        acc[j * 4 + 2] = __fmaf_rn(cw[j][2], sg8, acc[j * 4 + 2]);
-        acc[j * 4 + 3] = __fmaf_rn(cw[j][3], sg8, acc[j * 4 + 3]);
-    }
-}
 __device__ __forceinline__ uint32_t f2h2(float a, float b) {
     __half2 h = __floats2half2_rn(a, b);
     return *reinterpret_cast<uint32_t*>(&h);
@@ -5709,110 +5671,9 @@ __global__ void k_route(const float* __restrict__ lg, int m, const int* __restri
     if (cnt[e]) emit(e, false);
     if (e == 0) emit(NE, true);
 }
-// a group scale in its register-staging type: fp16 scales stay __half until the fold at 4 bits (the INT4-era
-// kernels stage them that way; keeping the type keeps the INT4 schedules), W8 scales are floats right away
-template <int Bits> struct ScaleRaw { using type = float; };
-template <> struct ScaleRaw<4> { using type = __half; };
-template <int Bits>
-__device__ __forceinline__ typename ScaleRaw<Bits>::type gs_raw(const void* p, size_t i) {
-    if constexpr (Bits == 8) return __bfloat162float(static_cast<const bf16*>(p)[i]);
-    else return static_cast<const __half*>(p)[i];
-}
-template <int Bits>
-__device__ __forceinline__ float gs_f(typename ScaleRaw<Bits>::type s) {
-    if constexpr (Bits == 8) return s;
-    else return __half2float(s);
-}
-
-
-// Router: softmax over 512, top-10 (value desc, index asc), renormalized (norm_topk_prob); shared gate sigmoid.
-// Jobs = local 128-wide intermediate groups of every expert hit by any row (+ the shared expert's local groups),
-// in (expert, group) order; jw[job][t] = routing weight of row t (0 if not routed). One block of 512 threads.
-__global__ void k_route(const float* __restrict__ lg, int m, const int* __restrict__ gmap, const char* __restrict__ groups,
-                        MoeJob* __restrict__ jobs, float* __restrict__ jw, int* __restrict__ njobs) {
-    __shared__ float red[32];
-    __shared__ float wsel[MAXM][TOPK];
-    __shared__ int isel[MAXM][TOPK];
-    __shared__ float bv[16];
-    __shared__ int bi[16];
-    __shared__ int cnt[NE + 1];
-    const int e = threadIdx.x;
-    bool hit = false;
-    for (int t = 0; t < m; t++) {
-        const float x = lg[t * 528 + e];
-        const float mx = block_max<512>(x, red);
-        const float ex = __expf(x - mx);
-        const float den = block_sum<512>(ex, red);
-        const float pr = ex / den;
-        bool taken = false;
-        float tot = 0.f;
-        for (int k = 0; k < TOPK; k++) {
-            float v = taken ? -1.f : pr;
-            int idx = e;
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
-                const float v2 = __shfl_xor_sync(0xffffffffu, v, o);
-                const int i2 = __shfl_xor_sync(0xffffffffu, idx, o);
-                if (v2 > v || (v2 == v && i2 < idx)) { v = v2; idx = i2; }
-            }
-            __syncthreads();
-            if ((e & 31) == 0) { bv[e >> 5] = v; bi[e >> 5] = idx; }
-            __syncthreads();
-            if (e == 0) {
-                float V = bv[0]; int I = bi[0];
-                for (int w = 1; w < 16; w++) if (bv[w] > V || (bv[w] == V && bi[w] < I)) { V = bv[w]; I = bi[w]; }
-                wsel[t][k] = V; isel[t][k] = I;
-            }
-            __syncthreads();
-            if (isel[t][k] == e) taken = true;
-            tot += wsel[t][k];
-        }
-        hit |= taken;
-        __syncthreads();
-        if (e < TOPK) wsel[t][e] /= tot;
-        __syncthreads();
-    }
-    // local groups per expert (gmap[e * 5 + g] = local index or -1); expert NE = shared (always)
-    auto ngr = [&](int ex) { int c = 0; for (int g = 0; g < 5; g++) c += gmap[ex * 5 + g] >= 0; return c; };
-    cnt[e] = hit ? ngr(e) : 0;
-    if (e == 0) cnt[NE] = ngr(NE);
-    __syncthreads();
-    // exclusive prefix over 513 entries (thread e owns e; thread 0 also NE): simple serial-chunk scan
-    __shared__ int pre[NE + 1];
-    if (e == 0) {
-        int a = 0;
-        for (int i = 0; i <= NE; i++) { pre[i] = a; a += cnt[i]; }
-        *njobs = a;
-    }
-    __syncthreads();
-    auto emit = [&](int ex, bool shared) {
-        int j = pre[ex];
-        for (int g = 0; g < 5; g++) {
-            const int li = gmap[ex * 5 + g];
-            if (li < 0) continue;
-            const char* b = groups + (size_t)li * GRP_BYTES;
-            MoeJob jb;
-            jb.gq = reinterpret_cast<const uint4*>(b);
-            jb.gs = reinterpret_cast<const __half*>(b + GG_Q);
-            jb.dq = reinterpret_cast<const uint4*>(b + GG_Q + GG_S);
-            jb.ds = reinterpret_cast<const __half*>(b + GG_Q + GG_S + GD_Q);
-            jobs[j] = jb;
-            for (int t = 0; t < m; t++) {
-                float w = 0.f;
-                if (shared) w = sigm(lg[t * 528 + NE]);
-                else for (int k = 0; k < TOPK; k++) if (isel[t][k] == ex) w = wsel[t][k];
-                jw[j * MAXM + t] = w;
-            }
-            j++;
-        }
-    };
-    if (cnt[e]) emit(e, false);
-    if (e == 0) emit(NE, true);
-}
 // Faster router: top-10 on the logits (softmax is monotonic; with norm_topk_prob the full denominator cancels:
 // w_i = exp(l_i - l_max) / sum_sel exp(l_j - l_max)). Per warp a local top-10 by warp argmax, warp 0 merges the
-// 16 x 10 candidates. Ties: value desc, index asc. Jobs: the hit experts' local 128-wide groups and the shared
-// expert's, in (expert, group) order; jw[job][t] = row t's routing weight (0 if not routed). 512 threads.
+// 16 x 10 candidates. Ties: value desc, index asc. Jobs as k_route. 512 threads.
 __device__ __forceinline__ void warp_argmax(float& v, int& i) {
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
@@ -6590,8 +6451,6 @@ __global__ void k_i6_hi(const uint32_t* __restrict__ src, int N, int K, uint2* _
 template <int NT, int WF = 0>  // WF: weight format (xh_dequant_w; 1 = NF4, QE_Q35 "nf4" checkpoints)
 // [qfn-moedec-ld] min blocks per SM: same code, a ptxas schedule that is faster (mb_moedec 49 jobs: gu 22.2 -> 22.0 us,
 // dn 15.5 -> 13.3 us; any min-blocks bound gives the dn schedule); bit-identical. NT = 1 only (the default m <= 8 path):
-__device__ int g_moe_dn_1w = 0;
-
 // NT 2..4 (FLASH_MOE_G=0, FX gate config) keep their master registers, no spills (review L3 / L4)
 // [q35-int6-rev M1] WF 4 (INT6, + 16 registers of preloaded high words): 8 blocks capped it at 64 registers with an 8 B
 // spill; 5 blocks = 90 registers, no spill (mb_i6dec pair 49 jobs m 1 41.2 -> 40.3 us, m 4 42.6 -> 41.4, 66 jobs level;
@@ -6605,10 +6464,10 @@ __global__ void __launch_bounds__(128, NT == 1 ? (WF == 4 ? 5 : 8) : 0) k_moe_gu
     const int r = blockIdx.x;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nwarps = 4;
     const int g = lane >> 2, t4 = lane & 3;
-    constexpr int groups = H >> 7, chunks = (H >> 6) * (Bits / 4), NW = Bits / 2;  // weight uint4 per 128-k group
-    const int gb = warp * groups / nwarps;  // this warp's 128-k groups, as GW-wide chunk runs
+    constexpr int groups = H >> 7, chunks = H >> 6;
+    const int gb = warp * groups / nwarps, ge = (warp + 1) * groups / nwarps;
     const uint4* qp = jb.gq + (size_t)r * chunks * 32 + lane;
-    const void* sp = jb.gs;
+    const __half* sp = jb.gs + (size_t)r * groups * 16;
     const uint4* xr[NT];
 #pragma unroll
     for (int j = 0; j < NT; j++) {
@@ -6689,7 +6548,7 @@ __global__ void __launch_bounds__(128, NT == 1 ? (WF == 4 ? 5 : 8) : 0) k_moe_gu
     for (int a2 = 0; a2 < GW; a2++) {
         const int gi = gb + a2;
         const float sg = sgv[a2][0], sg8 = sgv[a2][1];
-        if constexpr (Bits == 4) {
+        const uint4 w0 = wv[a2][0], w1 = wv[a2][1];
 #pragma unroll
         for (int c = 0; c < 2; c++) {
             const int ch = 2 * gi + c;
@@ -6706,36 +6565,12 @@ __global__ void __launch_bounds__(128, NT == 1 ? (WF == 4 ? 5 : 8) : 0) k_moe_gu
                 xh_dequant_wh<WF>(words[q], hc, a, nf4t, q);
 #pragma unroll
                 for (int j = 0; j < NT; j++) {
-                    hacc[j][0] = hacc[j][1] = 0u;
-                    b0[j] = xr[j][(size_t)chunk * 8];
-                    b1[j] = xr[j][(size_t)chunk * 8 + 1];
-                }
-                const uint32_t words[4] = {wc.x, wc.y, wc.z, wc.w};
-#pragma unroll
-                for (int q = 0; q < 4; q++) {
-                    uint32_t a[4];
-                    xh_dequant(words[q], a);
-#pragma unroll
-                    for (int j = 0; j < NT; j++) {
-                        const uint4& bb = (q >> 1) ? b1[j] : b0[j];
-                        xh_mma(hacc[j], a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
-                    }
-                }
-#pragma unroll
-                for (int j = 0; j < NT; j++) xh_flush(acc[j], hacc[j], sg, sg8);
-            }
-        } else {
-            uint4 b0[2][NT], b1[2][NT];
-#pragma unroll
-            for (int ch = 0; ch < 2; ch++) {
-                const int chunk = 2 * gi + ch;
-#pragma unroll
-                for (int j = 0; j < NT; j++) {
-                    b0[ch][j] = xr[j][(size_t)chunk * 8];
-                    b1[ch][j] = xr[j][(size_t)chunk * 8 + 1];
+                    const uint4& bb = (q >> 1) ? b1[j] : b0[j];
+                    xh_mma(hacc[j], a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
                 }
             }
-            w8_group_acc<NT>(NT, wv[a2], &b0[0][0], &b1[0][0], &acc[0][0], sg, sg8);
+#pragma unroll
+            for (int j = 0; j < NT; j++) xh_flush(acc[j], hacc[j], sg, sg8);
         }
     }
     }
@@ -6761,6 +6596,7 @@ __global__ void __launch_bounds__(128, NT == 1 ? (WF == 4 ? 5 : 8) : 0) k_moe_gu
 // decode MoE down sums in exact fixed point ([qfn-boot-det] M1): every job's per-row term (h x sg, as xh_flush) is
 // rounded once to a multiple of 2^-30 and added as an integer, so the sum of a row is independent of the job order and of
 // how the jobs are split over warps (the job list is the union of all rows' experts); one conversion back at the end
+constexpr float kDnFx = 1073741824.f, kDnFxInv = 1.f / 1073741824.f;
 // nf: t x 0 summed = 0 while every term is finite, NaN after an inf / NaN term (the integer sums would hide it as a
 // finite value): the kernels poison their outputs with it, so the non-finite guards still see a fault
 __device__ __forceinline__ void xh_flush_fx(long long acc[4], uint32_t h[2], float sg, float sg8, float& nf) {
@@ -6779,14 +6615,12 @@ __device__ __forceinline__ void dn_flush(A acc[4], uint32_t h[2], float sg, floa
     if constexpr (FX) xh_flush_fx(acc, h, sg, sg8, nf);
     else xh_flush(acc, h, sg, sg8);
 }
-template <bool FX, class Acc>
-__device__ __forceinline__ void dn_add(Acc& acc, float term, float& nf) {
-    if constexpr (FX) { acc += __float2ll_rn(term * kDnFx); nf += term * 0.f; }
-    else acc += term;
-}
+__device__ __forceinline__ float dn_out(float v) { return v; }
+__device__ __forceinline__ float dn_out(long long v) { return __ll2float_rn(v) * kDnFxInv; }
 // down of all jobs as ONE GEMV: N = 2560, K = 128 x njobs (job j's K slice = its 128 activations, already weighted).
 // One block per 16-row tile, 8 warps split the jobs; partial sums -> part[t][2560] directly.
 // debug FLASH_MOE_DN_1W=1: warp 0 sums every job in list order (a row's sum independent of the other rows' jobs)
+__device__ int g_moe_dn_1w = 0;
 // FX ([qfn-boot-det] M1, FLASH_ATTN_CHUNK=1 = full batch invariance): exact fixed-point sums (xh_flush_fx); FX = false:
 // float sums, the default (a row's sum then depends on how the job list falls on the 8 warps)
 // PUSH ([q35-fzar], NT = 1): the finished tile also goes to the peers' fused all-reduce words (fz_push_tile)
@@ -6803,12 +6637,13 @@ __global__ void __launch_bounds__(256, NT == 1 ? 2 : 0) k_moe_dn(const MoeJob* _
     const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nwarps = 8;
     const int g = lane >> 2, t4 = lane & 3;
     const int nj = *njobs;
+    // the 8 warps split the job list evenly; the sums are exact fixed point (xh_flush_fx), so a row's result does not
+    // depend on how the list (the union of every row's experts) falls on the warps ([qfn-boot-det] M1)
     const int nwj = g_moe_dn_1w ? 1 : nwarps;
     const int jb0 = warp < nwj ? warp * nj / nwj : 0, jb1 = warp < nwj ? (warp + 1) * nj / nwj : 0;
     using Acc = typename std::conditional<FX, long long, float>::type;
-    Acc acc[NT][4];
+    float nf = 0.f;  // FX: non-finite flag (xh_flush_fx)
     __shared__ float nfb;
-    float nf = 0.f;
     if (FX && threadIdx.x == 0) nfb = 0.f;
     QE_NF4_TABLE_NOSYNC;
     if (FX || WF == 2 || WF == 3) __syncthreads();
@@ -6825,24 +6660,19 @@ __global__ void __launch_bounds__(256, NT == 1 ? 2 : 0) k_moe_dn(const MoeJob* _
     float ns0 = 0.f, ns8 = 0.f;
     if (jb0 < rs) {
         const MoeJob jb = jobs[jb0];
-        const uint4* qp = jb.dq + (size_t)r * NW * 32 + lane;
-#pragma unroll
-        for (int q = 0; q < NW; q++) nw[q] = __ldg(qp + (size_t)q * 32);
-        ns0 = moe_scale<Bits>(jb.ds, (size_t)r * 16 + g) * kXhScale;
-        ns8 = moe_scale<Bits>(jb.ds, (size_t)r * 16 + g + 8) * kXhScale;
+        const uint4* qp = jb.dq + (size_t)r * 2 * 32 + lane;
+        nw0 = __ldg(qp); nw1 = __ldg(qp + 32);
+        ns0 = __half2float(jb.ds[r * 16 + g]) * kXhScale; ns8 = __half2float(jb.ds[r * 16 + g + 8]) * kXhScale;
     }
     for (int jj = jb0; jj < rs; jj++) {
         const uint4 w0 = nw0, w1 = nw1;
         const float sg = ns0, sg8 = ns8;
         if (jj + 1 < rs) {
             const MoeJob jn = jobs[jj + 1];
-            const uint4* qn = jn.dq + (size_t)r * NW * 32 + lane;
-#pragma unroll
-            for (int q = 0; q < NW; q++) nw[q] = __ldg(qn + (size_t)q * 32);
-            ns0 = moe_scale<Bits>(jn.ds, (size_t)r * 16 + g) * kXhScale;
-            ns8 = moe_scale<Bits>(jn.ds, (size_t)r * 16 + g + 8) * kXhScale;
+            const uint4* qn = jn.dq + (size_t)r * 2 * 32 + lane;
+            nw0 = __ldg(qn); nw1 = __ldg(qn + 32);
+            ns0 = __half2float(jn.ds[r * 16 + g]) * kXhScale; ns8 = __half2float(jn.ds[r * 16 + g + 8]) * kXhScale;
         }
-        if constexpr (Bits == 4) {
 #pragma unroll
         for (int c = 0; c < 2; c++) {
             const uint4 wc = c ? w1 : w0;
@@ -6863,47 +6693,12 @@ __global__ void __launch_bounds__(256, NT == 1 ? 2 : 0) k_moe_dn(const MoeJob* _
                 xh_dequant_w<WF>(words[q], a, nf4t, q);
 #pragma unroll
                 for (int j = 0; j < NT; j++) {
-                    const int tok = 8 * j + g < m ? 8 * j + g : 0;
-                    const uint4* xr = reinterpret_cast<const uint4*>(acth + ((size_t)jj * MAXM + tok) * GRP + t4 * 16);
-                    hacc[j][0] = hacc[j][1] = 0u;
-                    b0[j] = xr[c * 8];
-                    b1[j] = xr[c * 8 + 1];
+                    const uint4& bb = (q >> 1) ? b1[j] : b0[j];
+                    xh_mma(hacc[j], a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
                 }
-                const uint32_t words[4] = {wc.x, wc.y, wc.z, wc.w};
-#pragma unroll
-                for (int q = 0; q < 4; q++) {
-                    uint32_t a[4];
-                    xh_dequant(words[q], a);
-#pragma unroll
-                    for (int j = 0; j < NT; j++) {
-                        const uint4& bb = (q >> 1) ? b1[j] : b0[j];
-                        xh_mma(hacc[j], a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
-                    }
-                }
-#pragma unroll
-                for (int j = 0; j < NT; j++) dn_flush<FX>(acc[j], hacc[j], sg, sg8, nf);
             }
-        } else {
-            uint4 b0[2][NT], b1[2][NT];
 #pragma unroll
-            for (int c = 0; c < 2; c++)
-#pragma unroll
-                for (int j = 0; j < NT; j++) {
-                    const int tok = 8 * j + g < m ? 8 * j + g : 0;
-                    const uint4* xr = reinterpret_cast<const uint4*>(acth + ((size_t)jj * MAXM + tok) * GRP + t4 * 16);
-                    b0[c][j] = xr[c * 8];
-                    b1[c][j] = xr[c * 8 + 1];
-                }
-            if constexpr (FX) {
-                float term[NT][4] = {};
-                w8_group_acc<NT>(NT, w, &b0[0][0], &b1[0][0], &term[0][0], sg, sg8);
-#pragma unroll
-                for (int j = 0; j < NT; j++)
-#pragma unroll
-                    for (int i = 0; i < 4; i++) dn_add<true>(acc[j][i], term[j][i], nf);
-            } else {
-                w8_group_acc<NT>(NT, w, &b0[0][0], &b1[0][0], &acc[0][0], sg, sg8);
-            }
+            for (int j = 0; j < NT; j++) dn_flush<FX>(acc[j], hacc[j], sg, sg8, nf);
         }
     }
     for (int jj = rs; jj < jb1; jj++) {  // records (<= NGRP per list)
@@ -7051,7 +6846,7 @@ __global__ void __launch_bounds__(256, NT == 1 ? 2 : 0) k_moe_dn(const MoeJob* _
     }
     }
     __shared__ Acc red[8][NT][32][4];
-    if (FX && nf != 0.f) nfb = nf;
+    if (FX && nf != 0.f) nfb = nf;  // (any thread: NaN)
 #pragma unroll
     for (int j = 0; j < NT; j++)
 #pragma unroll
@@ -7109,10 +6904,10 @@ __global__ void __launch_bounds__(128) k_moe_gu_g(const MoeJob* __restrict__ job
     const int r = blockIdx.x;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nwarps = 4;
     const int g = lane >> 2, t4 = lane & 3;
-    constexpr int groups = H >> 7, chunks = (H >> 6) * (Bits / 4), NW = Bits / 2;
+    constexpr int groups = H >> 7, chunks = H >> 6;
     const int gb = warp * groups / nwarps;
     const uint4* qp = jb.gq + (size_t)r * chunks * 32 + lane;
-    const void* sp = jb.gs;
+    const __half* sp = jb.gs + (size_t)r * groups * 16;
     const uint4* xr[NT];
 #pragma unroll
     for (int j = 0; j < NT; j++) {
@@ -7197,7 +6992,7 @@ __global__ void __launch_bounds__(128) k_moe_gu_g(const MoeJob* __restrict__ job
     for (int a2 = 0; a2 < GW; a2++) {
         const int gi = gb + a2;
         const float sg = sgv[a2][0], sg8 = sgv[a2][1];
-        if constexpr (Bits == 4) {
+        const uint4 w0 = wv[a2][0], w1 = wv[a2][1];
 #pragma unroll
         for (int c = 0; c < 2; c++) {
             const int ch = 2 * gi + c;
@@ -7217,35 +7012,14 @@ __global__ void __launch_bounds__(128) k_moe_gu_g(const MoeJob* __restrict__ job
                 xh_dequant_wh<WF>(words[q], hc, a, nf4t, q);
 #pragma unroll
                 for (int j = 0; j < NT; j++) {
-                    hacc[j][0] = hacc[j][1] = 0u;
-                    if (j < nt) { b0[j] = xr[j][(size_t)ch * 8]; b1[j] = xr[j][(size_t)ch * 8 + 1]; }
-                }
-                const uint32_t words[4] = {wc.x, wc.y, wc.z, wc.w};
-#pragma unroll
-                for (int q = 0; q < 4; q++) {
-                    uint32_t a[4];
-                    xh_dequant(words[q], a);
-#pragma unroll
-                    for (int j = 0; j < NT; j++) {
-                        if (j < nt) {
-                            const uint4& bb = (q >> 1) ? b1[j] : b0[j];
-                            xh_mma(hacc[j], a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
-                        }
+                    if (j < nt) {
+                        const uint4& bb = (q >> 1) ? b1[j] : b0[j];
+                        xh_mma(hacc[j], a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
                     }
                 }
-#pragma unroll
-                for (int j = 0; j < NT; j++) if (j < nt) xh_flush(acc[j], hacc[j], sg, sg8);
             }
-        } else {
-            uint4 b0[2][NT], b1[2][NT];  // past-nt tiles stay unloaded, the helper stops at nt and their folds are dead
 #pragma unroll
-            for (int c = 0; c < 2; c++) {
-                const int ch = 2 * gi + c;
-#pragma unroll
-                for (int j = 0; j < NT; j++)
-                    if (j < nt) { b0[c][j] = xr[j][(size_t)ch * 8]; b1[c][j] = xr[j][(size_t)ch * 8 + 1]; }
-            }
-            w8_group_acc<NT>(nt, wv[a2], &b0[0][0], &b1[0][0], &acc[0][0], sg, sg8);
+            for (int j = 0; j < NT; j++) if (j < nt) xh_flush(acc[j], hacc[j], sg, sg8);
         }
     }
     }
@@ -7283,7 +7057,7 @@ __global__ void __launch_bounds__(256) k_moe_dn_g(const MoeJob* __restrict__ job
     __shared__ Acc sacc[8][DECM][16];
     __shared__ float nfb;  // FX: NaN after a non-finite term (xh_flush_fx), else 0
     float nf = 0.f;
-    if (FX && threadIdx.x == 0) nfb = 0.f;
+    if (threadIdx.x == 0) nfb = 0.f;
     const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nwarps = 8;
     const int g = lane >> 2, t4 = lane & 3;
     for (int i = threadIdx.x; i < 8 * DECM * 16; i += 256) (&sacc[0][0][0])[i] = 0;
@@ -7319,12 +7093,7 @@ __global__ void __launch_bounds__(256) k_moe_dn_g(const MoeJob* __restrict__ job
         }
         const int* rl = jrow + jj * (MAXM + 1);
         p.cnt = rl[0]; p.r0 = rl[1 + 2 * t4]; p.r1 = rl[2 + 2 * t4];
-        // the activation slot of the FIRST tile clamps to row 0 past the count, exactly as the further
-        // tiles below clamp theirs: with FX the padding slot's nf is folded into every row of the block
-        // (nfb), so a NaN sitting in a dead row propagates through the whole block - the discarded-MMA-
-        // columns argument only holds without the fixed-point flush
-        const int sl = g < p.cnt ? g : 0;
-        const uint4* xr = reinterpret_cast<const uint4*>(acth + ((size_t)jj * MAXM + sl) * GRP + t4 * 16);
+        const uint4* xr = reinterpret_cast<const uint4*>(acth + ((size_t)jj * MAXM + g) * GRP + t4 * 16);
         p.b[0] = xr[0]; p.b[1] = xr[1]; p.b[2] = xr[8]; p.b[3] = xr[9];
     };
     auto tile = [&](const Pre& pw, float sg, float sg8, const uint4* bb4, int cnt, int t0, int row0, int row1) {
@@ -7338,7 +7107,6 @@ __global__ void __launch_bounds__(256) k_moe_dn_g(const MoeJob* __restrict__ job
         acc[2] = row0 >= 0 ? sa[row0][g + 8] : 0;
         acc[1] = row1 >= 0 ? sa[row1][g] : 0;
         acc[3] = row1 >= 0 ? sa[row1][g + 8] : 0;
-        if constexpr (Bits == 4) {
 #pragma unroll
         for (int c = 0; c < 2; c++) {
             const uint4 wc = c ? w1 : w0;
@@ -8839,7 +8607,7 @@ __global__ void __launch_bounds__(NE) k_jobs_pf(int C, const int* __restrict__ g
         *njobs = j;
     }
 }
-// fp16 gate_up of a prefill job (the engine runs W4A8 k_moe_gu_q<4>; INT4 reference, replaced for W8 by k_moe_gu_q<8>):
+// fp16 gate_up of a prefill job (the engine runs W4A8 k_moe_gu_q; kept as the fp16 reference of tools/mb/mb_moe.cu):
 // act[off + i][128] = silu(g) * u * w. One block per job covers all 256 gate_up rows (8 warps x 2 16-row tiles) for
 // 32-token tiles; the tokens' x K-slices (64 columns) are staged once per block in shared memory by cp.async (double
 // buffer). Per element: 64-column fp16 chunks flushed with the group scale, the K order sequential.
@@ -8856,8 +8624,8 @@ __global__ void __launch_bounds__(256) k_moe_gu_pf2(const PfJob* __restrict__ jo
         const PfJob pj = jobs[job];
         const uint4* qp0 = pj.w.gq + (size_t)(2 * warp) * chunks * 32 + lane;
         const uint4* qp1 = pj.w.gq + (size_t)(2 * warp + 1) * chunks * 32 + lane;
-        const __half* sp0 = reinterpret_cast<const __half*>(pj.w.gs) + (size_t)(2 * warp) * groups * 16;
-        const __half* sp1 = reinterpret_cast<const __half*>(pj.w.gs) + (size_t)(2 * warp + 1) * groups * 16;
+        const __half* sp0 = pj.w.gs + (size_t)(2 * warp) * groups * 16;
+        const __half* sp1 = pj.w.gs + (size_t)(2 * warp + 1) * groups * 16;
         for (int t0 = 0; t0 < pj.n; t0 += TT) {
             const int m = min(TT, pj.n - t0), nt = (m + 7) >> 3;
             // staging: thread i -> token row i / 8, 16-byte piece i % 8 of the 64-column slice
@@ -8955,7 +8723,7 @@ __global__ void __launch_bounds__(128) k_moe_dn_pf(const PfJob* __restrict__ job
                                                    float* __restrict__ part, unsigned long long* __restrict__ ipart = nullptr) { QE_IDLE_PROBE_SITE;
     // jobs of one expert are consecutive and share the token list: the first one (ng > 0) runs all its local groups
     // and adds the sum once per output (atomics / ng)
-    constexpr int NT = 4, NW = Bits / 2;  // one job = one 128-k group: 2 INT4 / 4 W8 weight uint4
+    constexpr int NT = 4;
     const int job = blockIdx.y;
     if (job >= *njobs) return;
     const int ngj = jobs[job].ng;
@@ -9026,29 +8794,21 @@ __global__ void __launch_bounds__(128) k_moe_dn_pf(const PfJob* __restrict__ job
                     const uint2 hc = c ? h1 : h0;
                     uint32_t hacc[NT][2];
 #pragma unroll
-                    for (int c = 0; c < 2; c++) {
-                        const uint4 wc = w[c];
-                        uint32_t hacc[NT][2];
+                    for (int j = 0; j < NT; j++) hacc[j][0] = hacc[j][1] = 0u;
+                    const uint32_t words[4] = {wc.x, wc.y, wc.z, wc.w};
 #pragma unroll
                     for (int q = 0; q < 4; q++) {
                         uint32_t a[4];
                         xh_dequant_wh<WF>(words[q], hc, a, nullptr, q);
 #pragma unroll
-                        for (int q = 0; q < 4; q++) {
-                            uint32_t a[4];
-                            xh_dequant(words[q], a);
-#pragma unroll
-                            for (int j = 0; j < NT; j++) {
-                                if (8 * j >= m) break;
-                                const uint4& bb = (q >> 1) ? b1[c][j] : b0[c][j];
-                                xh_mma(hacc[j], a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
-                            }
+                        for (int j = 0; j < NT; j++) {
+                            if (8 * j >= m) break;
+                            const uint4& bb = (q >> 1) ? b1[c][j] : b0[c][j];
+                            xh_mma(hacc[j], a, (q & 1) ? bb.z : bb.x, (q & 1) ? bb.w : bb.y);
                         }
-#pragma unroll
-                        for (int j = 0; j < NT; j++) xh_flush(acc[tt][j], hacc[j], sg, sg8);
                     }
-                } else {
-                    w8_group_acc<NT>(min(NT, (m + 7) >> 3), w, &b0[0][0], &b1[0][0], &acc[tt][0][0], sg, sg8);
+#pragma unroll
+                    for (int j = 0; j < NT; j++) xh_flush(acc[tt][j], hacc[j], sg, sg8);
                 }
             }
         }
@@ -9086,8 +8846,8 @@ __global__ void __launch_bounds__(128) k_moe_dn_pf(const PfJob* __restrict__ job
         }
     }
 }
-// down of a prefill job into the slot buffer (fp16 act; the engine runs W4A8 k_moe_dn_q<4>; INT4 reference, replaced
-// for W8 by k_moe_dn_q<8>): the expert output of every (row, expert) slot of the
+// down of a prefill job into the slot buffer (fp16 act; the engine runs W4A8 k_moe_dn_q, this stays the reference of
+// tools/mb/mb_moe.cu): the expert output of every (row, expert) slot of the
 // token lists is stored (fp16, x 1/16) instead of added to the row's partial by fp32 atomics (the atomics bound the
 // kernel: ~28K per row); k_moe_sum adds a row's 11 slots in a fixed order. Same tiles and arithmetic as k_moe_dn_pf.
 constexpr float kSlotScale = 16.f;
@@ -9171,8 +8931,7 @@ __global__ void __launch_bounds__(128) k_moe_dn_slot(const PfJob* __restrict__ j
                 const int r = rb + tt;
                 const uint4* qp = pj.w.dq + (size_t)r * 2 * 32 + lane;
                 const uint4 w0 = __ldg(qp), w1 = __ldg(qp + 32);
-                const __half* ds = static_cast<const __half*>(pj.w.ds);  // INT4 reference kernel: fp16 scales
-                const float sg = __half2float(ds[r * 16 + g]) * kXhScale, sg8 = __half2float(ds[r * 16 + g + 8]) * kXhScale;
+                const float sg = __half2float(pj.w.ds[r * 16 + g]) * kXhScale, sg8 = __half2float(pj.w.ds[r * 16 + g + 8]) * kXhScale;
 #pragma unroll
                 for (int c = 0; c < 2; c++) {
                     const uint4 wc = c ? w1 : w0;

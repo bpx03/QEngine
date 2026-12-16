@@ -6,7 +6,6 @@
 #include "../disk_tier.h"  // [disk-tier-r3]
 #include "../drv_gate.h"   // [disk-tier-r23fix] qe_drv::Step around forwards
 #include "../host_mem.h"
-#include "sidecar_load.h"
 #include <sys/mman.h>
 #include <cuda_profiler_api.h>
 // flash_run: load Qwen3.8-Flash-Next (qengine INT4 checkpoint) on 2 to 4 GPUs (TP; 4: opt-in), run a prompt and greedy decode.
@@ -25,7 +24,6 @@
 #include <thread>
 #include <atomic>
 #include <functional>
-#include <optional>
 #include <vector>
 
 #include "../gpu_guard.h"
@@ -91,7 +89,7 @@ struct PpSetup {
     std::vector<std::vector<int>> groups;
     int nst = 0;                      // stages
 };
-int main(int argc, char** argv) try {
+int main(int argc, char** argv) {
     std::string ids_file, cold_file = "default";
     std::string model = "models/Qwen3.8-Flash-Next-QE-INT4", ids_s, logits_path, devs_s, w_s;
     int gen = 16, ctx = 262144, kdraft = 0;
@@ -122,13 +120,6 @@ int main(int argc, char** argv) try {
         else if (a == "--ids-file") ids_file = nxt();
         else if (a == "--cold") cold_file = nxt();
     }
-    const bool use_mtp = kdraft > 0;
-    Checkpoint checkpoint;
-    // FLASH_MTP_FILE: the QFN-named override (QE_MTP_FILE belongs to the QEngine 27B engine)
-    checkpoint.open(model,use_mtp,env_str("FLASH_MTP_FILE") ? env_str("FLASH_MTP_FILE") : "");
-    const SafeTensors& st=checkpoint.body;
-    const SafeTensors& mst=checkpoint.mtp;
-    const SafeTensors& ngram_tensors=checkpoint.ngram_tensors();
     std::vector<int> devs, prompt;
     if (devs_s.empty()) {  // default: every visible GPU (CUDA_VISIBLE_DEVICES), at most 3
         int n = 0;
@@ -340,8 +331,6 @@ int main(int argc, char** argv) try {
     ht.ngrb = ngram_row_bytes(ngf);
     {
         const TensorInfo& emb = st.get("model.language_model.embed_tokens.weight");
-        if(emb.dtype!="BF16" || emb.shape!=std::vector<long long>{VOCAB,H} || emb.nbytes!=(size_t)VOCAB*H*2)
-            throw std::runtime_error("model.language_model.embed_tokens.weight: expected BF16 [248320,2560]");
         ht.embed = (const bf16*)pin_host(emb.data, emb.nbytes);
         const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
         for (int i = 0; i < 128; i++) {
@@ -404,9 +393,7 @@ int main(int argc, char** argv) try {
         // file-backed mappings cannot be registered: copied into page-locked THP memory (pin_host)
         const size_t b = lo, e = hi;
         size_t foff = 0;
-        std::string fpath;
-        if (ngram_span) { foff = ngram_span->offset; fpath = ngram_span->file; }
-        else fpath = ngram_tensors.file_of((const void*)b, &foff);  // (manifest-less route: the released loader's scan)
+        const std::string fpath = st.file_of((const void*)b, &foff);
         const bool pinned = env_int("FLASH_NGRAM_PIN", 1);  // 0: file mapping (HMM)
         if (!pinned && (env_int("FLASH_NGRAM_RANDOM", 1)))  // random rows: no read-around
             madvise((void*)(b & ~(uintptr_t)4095), e - (b & ~(uintptr_t)4095), MADV_RANDOM);
@@ -442,18 +429,33 @@ int main(int argc, char** argv) try {
         plans = make_plan(ng, wts);
     }
     std::vector<int> draft_ids;  // MTP draft vocabulary: the most frequent tokens (token_rank.bin)
-    std::vector<std::vector<int>> cold;
-    try {  // the sidecars are model-directory input: a bad one refuses the run with the rule that failed
+    {
         const int nd = env_int("FLASH_DRAFT_V", 65536);
-        if (nd > 0) draft_ids = sidecar::load_token_rank(model + "/token_rank.bin", nd, VOCAB);
-        if (cold_file == "default") cold_file = model + "/cold_experts.json";
-        if (cold_file != "none") {
-            cold = sidecar::load_cold_experts(cold_file, LAYERS, NE);  // (empty for a missing file: no probe open first)
-            if (!cold.empty()) printf("cold experts: %zu per layer in host memory (%s)\n", cold[0].size(), cold_file.c_str());
+        FILE* f = fopen((model + "/token_rank.bin").c_str(), "rb");
+        if (f && nd > 0) {
+            draft_ids.resize(nd);
+            draft_ids.resize(fread(draft_ids.data(), 4, nd, f));
+            fclose(f);
         }
-    } catch (const std::exception& ex) {
-        fprintf(stderr, "%s\n", ex.what());
-        return 1;
+    }
+    std::vector<std::vector<int>> cold;
+    if (cold_file == "default") cold_file = model + "/cold_experts.json";
+    if (cold_file != "none") {
+        FILE* f = fopen(cold_file.c_str(), "r");
+        if (f) {
+            std::string js;
+            char buf[65536];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof(buf), f)) > 0) js.append(buf, n);
+            fclose(f);
+            Json j = Json::parse(js);
+            for (auto& l : j["layers"].arr) {
+                std::vector<int> v;
+                for (auto& e : l.arr) v.push_back((int)e.i());
+                cold.push_back(v);
+            }
+            printf("cold experts: %zu per layer in host memory (%s)\n", cold.empty() ? 0 : cold[0].size(), cold_file.c_str());
+        }
     }
     std::vector<float> prior;  // expert-cache seed: per-token routing probabilities [48][512] (tools/flash_expert_prior.py)
     {
@@ -474,8 +476,8 @@ int main(int argc, char** argv) try {
         if (env_int("FLASH_CARD_CAL", 1)) printf("cards: %s\n", pp_calibrate(devs).c_str());  // (heterogeneous split)
         {
             std::string err;
-            pps.bounds = pps.pptp ? pptp_bounds(pps.groups, (long long)prompt.size(), &err, weight_group_bytes(checkpoint.format))
-                                  : pp_bounds(ncards, (long long)prompt.size(), pps.par == flash_pp::Par::PP, &err, weight_group_bytes(checkpoint.format));
+            pps.bounds = pps.pptp ? pptp_bounds(pps.groups, (long long)prompt.size(), &err)
+                                  : pp_bounds(ncards, (long long)prompt.size(), pps.par == flash_pp::Par::PP, &err);
             if (pps.bounds.empty()) { fprintf(stderr, "flash_run: %s\n", err.c_str()); return 1; }
         }
         printf("pipeline (%s): %d stages, layers", pps.pptp ? "pptp" : flash_pp::par_name(pps.par), pps.nst);
@@ -484,16 +486,12 @@ int main(int argc, char** argv) try {
         printf("%s\n", ng ? (" ; TP decode on " + std::to_string(ng) + " cards").c_str() : "");
     }
     std::vector<Worker*> W(ng);
-    struct WorkerLifetime {
-        const std::vector<Worker*>& workers;
-        ~WorkerLifetime() { for(auto* worker:workers) if(worker) worker->stop_ngram_stage(); }
-    } worker_lifetime{W};
     std::vector<int> nw(ng);
     // mode A: the stage workers share the first ng cards with the TP workers; FLASH_PP_STAGE_MB (default: the planner's
     // stage fixed size + its KV for the context + 2 GB of experts) stays free while the TP workers take their budget
     std::vector<void*> holds;
     if (pps.par == flash_pp::Par::PP_PREFILL) {
-        const flash_pp::ModelBytes mb((double)flash::group_bytes(checkpoint.format));
+        const flash_pp::ModelBytes mb;
         for (int r = 0; r < ng; r++) {
             // [q4pp-res] views with resident copies: no ring, the other ranks' groups of the stage's layers instead
             const bool res = pps.views && env_int("FLASH_PP_VIEW_RES", 1) != 0;
@@ -547,12 +545,7 @@ int main(int argc, char** argv) try {
         // sizing its expert cache to its share of what is free then
         std::vector<std::thread> th;
         std::vector<int> udev;
-        std::vector<std::exception_ptr> errors(ng);
         for (int r = 0; r < ng; r++) if (std::find(udev.begin(), udev.end(), devs[r]) == udev.end()) udev.push_back(devs[r]);
-        // a thread the system could not start throws here: the joinables already created would be
-        // destroyed (std::terminate) at the vector's unwind - join them on that way out
-        struct LoaderJoiner { std::vector<std::thread>* th; bool ok = false;
-            ~LoaderJoiner() { if (ok) return; for (auto& t : *th) if (t.joinable()) t.join(); } } lj{&th};
         for (int d : udev)
             th.emplace_back([&, d] {
                 std::vector<int> mine;
@@ -570,7 +563,6 @@ int main(int argc, char** argv) try {
                     W[r]->load(st, ht, use_mtp ? &mst : nullptr);
                     nw[r] = W[r]->nallocs();
                     W[r]->alloc_state();
-                    } catch (...) { errors[r] = std::current_exception(); }
                 }
             });
         for (auto& t : th) t.join();
@@ -634,8 +626,8 @@ int main(int argc, char** argv) try {
         const int stage_seqs = env_set("FLASH_MAX_SEQS") ? 0 : pps.par == flash_pp::Par::PP ? std::max(1, env_int("FLASH_PP_SEQS", 1)) : 1;
         std::vector<const Worker*> vw;
         if (pps.views) vw.assign(W.begin(), W.end());
-        pps.S = pps.pptp ? pp_make_groups(pps.groups, pps.bounds, ctx, st, ht, use_mtp ? &mst : nullptr, cold, prior, draft_ids, ngd, checkpoint.format, stage_seqs)
-                         : pp_make_stages(devs, pps.bounds, ctx, st, ht, use_mtp ? &mst : nullptr, cold, prior, draft_ids, ngd, checkpoint.format, vw, stage_seqs);
+        pps.S = pps.pptp ? pp_make_groups(pps.groups, pps.bounds, ctx, st, ht, use_mtp ? &mst : nullptr, cold, prior, draft_ids, ngd, stage_seqs)
+                         : pp_make_stages(devs, pps.bounds, ctx, st, ht, use_mtp ? &mst : nullptr, cold, prior, draft_ids, ngd, vw, stage_seqs);
         pps.mb = pp_microbatch(pps.S, pps.bounds, (long long)prompt.size());
         int maxb = 0;
         for (Worker* w : pps.S) maxb = std::max(maxb, w->pf_batch((long long)prompt.size() + 64));
@@ -1786,12 +1778,4 @@ int main(int argc, char** argv) try {
     for (int t : gen_toks) printf(",%d", t);
     printf("\n");
     return 0;
-}
-catch (const std::exception& ex) {
-    fprintf(stderr,"flash_run: %s\n",ex.what());
-    return 1;
-}
-catch (...) {
-    fprintf(stderr,"flash_run: unknown startup failure\n");
-    return 1;
 }

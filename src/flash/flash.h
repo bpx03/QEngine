@@ -36,6 +36,7 @@
 #include "../safetensors.h"
 #include "graph_oom.h"
 #include <sys/stat.h>
+#include "checkpoint.h"  // WeightFormat / Checkpoint facade (INT4 / INT8 checkpoints)
 
 // [q35-mtpft] tuned MTP weights over the checkpoint's (same tensor names, BF16; tools/q35_mtp_train.py): opened last
 // with shadow on. FLASH_MTP_FT=<file>; default <model>/mtp_ft.safetensors when the file exists; FLASH_MTP_FT=0: off
@@ -405,12 +406,11 @@ constexpr size_t GRP_BYTES4 = GG_Q + GG_S + GD_Q + GD_S;
 constexpr size_t GG_H = GG_Q / 2, GD_H = GD_Q / 2;
 constexpr size_t I6_GH_OFF = GRP_BYTES4;             // gate_up high bits: from the group start (= MoeJob::gq)
 constexpr size_t I6_DH_OFF = GD_Q + GD_S + GG_H;     // down high bits: from MoeJob::dq (= start + GG_Q + GG_S)
-#ifdef QE_Q35
-// [q35-int6] the group size is the checkpoint's (QE_Q35 only; the Flash-Next build keeps the constexpr): INT4 / NF4
-// groups GRP_BYTES4, INT6 groups (checkpoint format "int6", tools/q35_int6_build.py) = the INT4 group bytes (low nibbles,
-// same layout and offsets) + the high-bit planes of gate_up (GG_H) and down (GD_H) behind them. One size per process,
-// set once from the checkpoint before anything is sized (ckpt_format_init); device code reads c_grp_bytes (set per card
-// by set_grp_bytes_dev before the first group is loaded or viewed)
+// [q35-int6] the group size is the checkpoint's: INT4 / NF4 groups GRP_BYTES4, INT6 groups (QE_Q35, checkpoint format
+// "int6", tools/q35_int6_build.py) = the INT4 bytes + the high-bit planes of gate_up (GG_H) and down (GD_H); INT8
+// checkpoints (tools/quant_int8.py) carry 998,400 B groups (ExpertLayout<8>). One size per process, set once from the
+// checkpoint before anything is sized (ckpt_format_init); device code reads c_grp_bytes (set per card by
+// set_grp_bytes_dev before the first group is loaded or viewed)
 constexpr size_t GRP_BYTES6 = GRP_BYTES4 + GG_H + GD_H;
 inline size_t g_grp_bytes = GRP_BYTES4;
 // [q35-int6-rev L4] c_grp_bytes is per translation unit (no RDC) and only flash.cu's copy is set (set_grp_bytes_dev), so
@@ -425,9 +425,26 @@ static __constant__ size_t c_grp_bytes = GRP_BYTES4;
 #else
 #define GRP_BYTES (g_grp_bytes)
 #endif
-#else
-constexpr size_t GRP_BYTES = GG_Q + GG_S + GD_Q + GD_S;
+template<int Bits> struct ExpertLayout {
+    static_assert(Bits == 4 || Bits == 8);
+    static constexpr size_t gate_q = (size_t)2 * GRP * H * Bits / 8;
+    static constexpr size_t gate_s = GG_S;
+    static constexpr size_t down_q = (size_t)H * GRP * Bits / 8;
+    static constexpr size_t down_s = GD_S;
+    static constexpr size_t gs = gate_q;
+    static constexpr size_t dq = gs + gate_s;
+    static constexpr size_t ds = dq + down_q;
+    static constexpr size_t bytes = ds + down_s;
+};
+#ifndef QE_Q35  // the Flash-Next dims this engine serves (H 2560, GRP 128); the Qwen4 build sizes its own groups
+static_assert(ExpertLayout<4>::bytes == GRP_BYTES4);
+static_assert(ExpertLayout<8>::bytes == 998400);
 #endif
+// the expert group size a checkpoint's weight format carries (planning arithmetic; not device code)
+inline double weight_group_bytes(WeightFormat f) { return f == WeightFormat::Int8 ? (double)ExpertLayout<8>::bytes : (double)ExpertLayout<4>::bytes; }
+// the 128-wide expert group size of an opened checkpoint format: the host RAM plan and the pipeline planner size
+// the experts with it (INT8 groups are 998,400 B, not the INT4 506,880 B)
+inline size_t group_bytes(WeightFormat format) { return format == WeightFormat::Int8 ? ExpertLayout<8>::bytes : ExpertLayout<4>::bytes; }
 constexpr int MAXJOB = 896;              // job lists: at least this (3 cards: >= the groups of any card, 2565 x 0.34 + margin);
                                          // a card with more local groups (2 cards: ~1283) sizes them by plan_groups
 constexpr int PF_SHJ = 64;               // prefill: rows per shared-expert job (the shared expert sees every row)
@@ -451,9 +468,8 @@ struct ColdTab {
     __host__ __device__ ColdTab(const uintptr_t* p, unsigned char* t) : ptr(p), touch(t) {}
 };
 #ifdef __CUDACC__
-template<int Bits>
 __device__ __forceinline__ const char* grp_ptr(const char* groups, int li, int ndev, const ColdTab& ct, unsigned* coldcnt) {
-    if (li < ndev) return groups + (size_t)li * ExpertLayout<Bits>::bytes;
+    if (li < ndev) return groups + (size_t)li * GRP_BYTES;
     const int ci = li - ndev;
     const uintptr_t p = ct.ptr[ci];
     ct.touch[ci] = 1;
@@ -461,6 +477,7 @@ __device__ __forceinline__ const char* grp_ptr(const char* groups, int li, int n
     return reinterpret_cast<const char*>(p & ~(uintptr_t)1);
 }
 #endif
+
 // [q35-nf4] checkpoint format "nf4" (Qwen4 build only, tools/q35_nf4_build.py): routed experts NF4 (same group bytes,
 // kernels WF 1, gemv_h16.cuh xh_dequant_nf4) and the shared expert INT8 g128 from its BF16 tensors at load. An INT8
 // shared-expert group is one record of SH8_BYTES in the W8 layout (gate_up 256 GLU-interleaved rows x H, then down
@@ -505,6 +522,14 @@ __device__ __forceinline__ MoeJob grp_job(const char* groups, int li, int ndev, 
     (void)gmap; (void)shg;
 #endif
     const char* b = grp_ptr(groups, li, ndev, ct, coldcnt);
+    if (GRP_BYTES == ExpertLayout<8>::bytes) {  // INT8 checkpoint: W8 layout, bf16 scales; bit 0 tags the group for
+        // the WF 1 record path (job_s8, gemv_h16.cuh), as an INT8 shared-expert record does
+        jb.gq = reinterpret_cast<const uint4*>(reinterpret_cast<uintptr_t>(b) | 1);
+        jb.gs = reinterpret_cast<const __half*>(b + ExpertLayout<8>::gs);
+        jb.dq = reinterpret_cast<const uint4*>(b + ExpertLayout<8>::dq);
+        jb.ds = reinterpret_cast<const __half*>(b + ExpertLayout<8>::ds);
+        return jb;
+    }
     jb.gq = reinterpret_cast<const uint4*>(b);
     jb.gs = reinterpret_cast<const __half*>(b + GG_Q);
     jb.dq = reinterpret_cast<const uint4*>(b + GG_Q + GG_S);
@@ -551,7 +576,7 @@ struct Layer {
     W8 router8;            // the same INT8 g128 (default: KL at the BF16 floor)
     char* groups = nullptr;   // local expert groups, stride GRP_BYTES (device: indices < ndev)
     char* hgroups = nullptr;  // cold groups in mapped pinned host memory (indices >= ndev): the full host copy
-    W8 ple_key8, ple_val8;
+    W8 ple_key8, ple_val8;    // PLE key / value INT8 g128 (INT8 checkpoints; the Qwen4 NF4 route loads them too)
     char* hgroups_h = nullptr;  // the same, host address
     // shared expert views (mode A stage, Worker::set_views): the cold groups have no own host copy; csrc[j] is cold
     // group j's address for the kernels (host-mapped, or a peer card's VRAM), csrc_h[j] the copy source (the same under
@@ -563,13 +588,11 @@ struct Layer {
     std::vector<int> cexp;    // expert of every cold group
     std::vector<int> cgk;     // [disk-tier-r3] group index k (expert x NGRP + group) of every cold group
     int* gmap = nullptr;      // device [513][5]: local group index or -1 (QE_Q35: + the INT8 shared-expert record pointers, kGmapBytes)
+    int wf = 0;               // expert group format of the layer: 0 INT4, 1 INT8 / NF4 (W8 records), 4 INT6, 5 kf
 #ifdef QE_Q35
-    int wf = 0;               // [q35-nf4] expert group format of the layer: 0 INT4, 1 NF4 routed, 4 INT6 routed ([q35-int6]),
-                              // 5 kf routed ([q35-kf]) (+ INT8 shared records)
     bool shr = false;         // [q35-nf4-lite] the shared expert as INT8 records (A-NF4); false with wf 1: NF4 groups in slots
     char* sh8[NGRP] = {};     // [q35-nf4] the INT8 shared-expert records this worker loaded itself (gmap may also point at
                               // a same-card TP rank's records: views)
-    W8 ple_key8, ple_val8;    // [q35-nf4] PLE key / value INT8 g128 from BF16 tensors (else ple_key / ple_val INT4)
 #endif
     int* stats = nullptr;     // routing counts per expert (FLASH_STATS)
     // PLE (layer 1)
@@ -642,11 +665,19 @@ inline std::string ckpt_dims_mismatch(const SafeTensors& st) {
 // [q35-int6] the checkpoint's expert format (layer 0 carries mlp.experts.gate_up_proj.weight_hi: INT6 groups,
 // tools/q35_int6_build.py); ckpt_format_init sets the process's group size before any worker sizes its memory
 inline bool ckpt_int6(const SafeTensors& st) { return st.has("model.language_model.layers.0.mlp.experts.gate_up_proj.weight_hi"); }
+// an INT8 checkpoint (tools/quant_int8.py): the expert groups are int8 g128 (I8 .weight + BF16 .weight_scale), 998,400 B
+// per 128-wide group (ExpertLayout<8>) instead of the INT4 506,880 B
+inline bool& g_int8() { static bool b = false; return b; }
+inline bool ckpt_int8(const SafeTensors& st) {
+    const char* p = "model.language_model.layers.0.mlp.experts.gate_up_proj.weight";
+    return st.has(p) && st.get(p).dtype == "I8";
+}
 inline void ckpt_format_init(const SafeTensors& st) {
+    g_int8() = ckpt_int8(st);
 #ifdef QE_Q35
     g_grp_bytes = ckpt_int6(st) ? GRP_BYTES6 : GRP_BYTES4;
 #else
-    (void)st;
+    g_grp_bytes = g_int8() ? ExpertLayout<8>::bytes : GRP_BYTES4;
 #endif
 }
 constexpr int NGRAM_Q8_ROW = PLE_DIM + 2;  // INT8 n-gram row: 160 int8, then the fp16 scale (x = q * scale); the
@@ -685,7 +716,7 @@ struct HostTables {        // shared by the workers (host memory)
 
 class Worker {
 public:
-    Worker(const Plan& p, int device, const Comm& comm, int max_ctx, WeightFormat format);
+    Worker(const Plan& p, int device, const Comm& comm, int max_ctx);
     void load(const SafeTensors& st, const HostTables& ht, const SafeTensors* mtp = nullptr);
     void alloc_state();             // KV pool for max_ctx, DeltaNet states, buffers
     size_t free_bytes() const;
@@ -876,12 +907,6 @@ public:
     // rows of a prefill batch whose buffers never take memory from the expert cache (the rest of pf_batch() is
     // borrowed from it for the batch, prefill-r3)
     int pf_batch_base() const { return pfbn_base_; }
-    // a prefill batch takes the expert cache's lent tails (bt_want_, reclaimed by the following ec_tick): rows past
-    // the base buffer always do; an INT8 batch staged by the copy engine also does while the ring extension lives in
-    // cache slots, so the staging gets the whole ring (pfs_full_) instead of running capped through pfs_cap0_
-    static bool prefill_borrow_tails(WeightFormat format, int n, int base, bool staged, bool extension_lent) {
-        return n > base || (format == WeightFormat::Int8 && staged && extension_lent);
-    }
     // rows of the next prefill batch with r rows left and batches of up to B rows: nominal B - PFM (a tail of <= PFM
     // rows joins the last one); with big batches (B > pf_batch_base()) the last two are balanced when the plain split
     // would leave a tail of <= pf_batch_base() rows and both halves can be big: a small
@@ -918,7 +943,7 @@ public:
     long long cold_bytes() const {
         long long n = 0;
         for (const Layer& L : L_) n += L.ncold;
-        return n * (long long)group_bytes_;
+        return n * (long long)GRP_BYTES;
     }
     void prefill_multi(const PfSeg* sg, int nseg, const int* tokens, const bf16* ple_rows, const int* mtp_toks, int* out,
                        int* draft);
@@ -1062,6 +1087,7 @@ public:
     // soft (the runtime switch under host-memory pressure): a failed allocation returns false instead of aborting
     bool start_ngram_stage(const HostTables* ht, bool soft = false);
     bool ngram_staged() const { return ngp_.flags != nullptr; }
+    void stop_ngram_stage();  // join before the table mappings / staging buffers are released
     // temperature <= 0: greedy; else sampled verification rows / first token (same seed on every card)
     void set_sampling(float temperature, float top_p, int top_k, float min_p, unsigned long long seed);
     // presence / frequency penalty of the bound slot (after set_sampling, which turns it off); its counts restart
@@ -1797,8 +1823,8 @@ private:
     int pfs_capn() const { return pfs_full_ ? pfs_cap_ : pfs_cap0_; }
     int pfs_min_rows() const;  // [qfn-p1-stage] rows from which a batch stages (FLASH_PF_STAGE_MIN, else by ring fit)
     char* pfs_addr(int half, int p) const {
-        return p < pfs_cap0_ ? pfs_ring_ + ((size_t)half * pfs_cap0_ + p) * group_bytes_
-                             : pfs_ext_ + ((size_t)half * (pfs_cap_ - pfs_cap0_) + (p - pfs_cap0_)) * group_bytes_;
+        return p < pfs_cap0_ ? pfs_ring_ + ((size_t)half * pfs_cap0_ + p) * GRP_BYTES
+                             : pfs_ext_ + ((size_t)half * (pfs_cap_ - pfs_cap0_) + (p - pfs_cap0_)) * GRP_BYTES;
     }
     long long pfs_resv_ = 0;            // bytes kept free for the ring by the expert budget
     uintptr_t* pfs_tab_d_ = nullptr;    // per cold group: its ring address (or host address | 1 past pfs_cap_)
@@ -2167,8 +2193,6 @@ private:
     Plan p_;
     bool dev_first_ = true;  // the first worker on its card (per-card registrations, see the constructor)
     int card_workers_ = 1;
-    WeightFormat format_ = WeightFormat::Int4;
-    size_t group_bytes_ = GRP_BYTES;
     double card_share_ = 1.0;  // the part of the card's free memory this worker's expert cache takes (several stages on a card)
   public:
     void set_card_share(double f) { card_share_ = std::clamp(f, 0.05, 1.0); }
