@@ -185,7 +185,7 @@ template<int Bits> struct GroupFixture {
 template<int Bits,int NT> static void decode_launch(const MoeJob* jobs,const int* count,const float* weights,
                                                     const __half* x,__half* act,float* y,int m) {
     if constexpr (Bits == 4) { k_moe_gu<NT><<<dim3(16,2),128>>>(jobs,count,weights,x,act,m); k_moe_dn<NT><<<H/16,256>>>(jobs,count,act,y,m); }
-    else { k_moe_gu_w8<8,NT><<<dim3(16,2),128>>>(jobs,count,weights,x,act,m); k_moe_dn_w8<8,NT><<<H/16,256>>>(jobs,count,act,y,m); }
+    else { k_moe_gu<NT,1><<<dim3(16,2),128>>>(jobs,count,weights,x,act,m); k_moe_dn<NT,false,false,1><<<H/16,256>>>(jobs,count,act,y,m); }
 }
 template<int Bits> static void decode_rows(const MoeJob* jobs,const int* count,const float* weights,
                                            const __half* x,__half* act,float* y,int m) {
@@ -296,7 +296,7 @@ template<int Bits> static void expert_case() {
                 reinterpret_cast<uintptr_t>(placement+ExpertLayout<Bits>::bytes)|1u};
             CUDA_CHECK(cudaMemcpy(cold_ptr.p,pointers,sizeof(pointers),cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemset(touch.p,0,2)); CUDA_CHECK(cudaMemset(cold_count.p,0,4));
-            k_jobs<Bits><<<1,512>>>(m,map.p,placement,ColdTab(cold_ptr.p,touch.p),cold?0:2,
+            k_jobs<<<1,512>>>(m,map.p,placement,ColdTab(cold_ptr.p,touch.p),cold?0:2,
                 selection.p,route_weight.p,shared_weight.p,jobs.p,jw.p,count.p,cold_count.p,nullptr);
             decode_rows<Bits>(jobs.p,count.p,jw.p,x.p,act.p,y.p,m);
             CUDA_CHECK(cudaDeviceSynchronize());
@@ -310,7 +310,7 @@ template<int Bits> static void expert_case() {
             else require(std::memcmp(first.data(),actual.data(),actual.size()*4)==0,"placement changes expert arithmetic");
             for(int gy : {1,2}) {
                 if constexpr (Bits == 4) { k_moe_gu_g<<<dim3(16,gy),128>>>(jobs.p,count.p,jrow.p,grouped_weights.p,x.p,act.p); k_moe_dn_g<><<<H/16,256>>>(jobs.p,count.p,jrow.p,act.p,y.p,m); }
-                else { k_moe_gu_g_w8<8><<<dim3(16,gy),128>>>(jobs.p,count.p,jrow.p,grouped_weights.p,x.p,act.p); k_moe_dn_g_w8<8><<<H/16,256>>>(jobs.p,count.p,jrow.p,act.p,y.p,m); }
+                else { k_moe_gu_g<1><<<dim3(16,gy),128>>>(jobs.p,count.p,jrow.p,grouped_weights.p,x.p,act.p); k_moe_dn_g<false,1><<<H/16,256>>>(jobs.p,count.p,jrow.p,act.p,y.p,m); }
                 CUDA_CHECK(cudaDeviceSynchronize());
                 CUDA_CHECK(cudaMemcpy(actual.data(),y.p,actual.size()*4,cudaMemcpyDeviceToHost));
                 compare(actual,expected,1e-2);
@@ -318,17 +318,17 @@ template<int Bits> static void expert_case() {
             for(int route : {2,4,5,16}) {
                 if(route==5 && m>8) continue;
                 if(route==2) {
-                    k_route2<Bits><<<1,512>>>(logits.p,m,map.p,placement,jobs.p,jw.p,count.p,1,
+                    k_route2<<<1,512>>>(logits.p,m,map.p,placement,jobs.p,jw.p,count.p,1,
                         nullptr,ColdTab(cold_ptr.p,touch.p),cold?0:2,cold_count.p);
                 } else if(route==4 || route==16) {
                     if(route==4) gemv_w8(W8{rq.p,rs.p,528,H},rx.p,H,logits.p,528,m,0);
                     else gemv_w16(W16{r16.p,528,H},rx.p,H,logits.p,528,m,0);
                     k_topk_rows<<<m,512>>>(logits.p,1,selection.p,route_weight.p,shared_weight.p,nullptr);
-                    k_jobs<Bits><<<1,512>>>(m,map.p,placement,ColdTab(cold_ptr.p,touch.p),cold?0:2,
+                    k_jobs<<<1,512>>>(m,map.p,placement,ColdTab(cold_ptr.p,touch.p),cold?0:2,
                         selection.p,route_weight.p,shared_weight.p,jobs.p,jw.p,count.p,cold_count.p,nullptr);
                 } else {
                     CUDA_CHECK(cudaMemset(route_counter.p,0,4));
-                    k_route_f<Bits><<<dim3((RF_TILES+3)/4,RF_SPLIT),512>>>(rq.p,rs.p,rx.p,m,fused_part.p,
+                    k_route_f<<<dim3((RF_TILES+3)/4,RF_SPLIT),512>>>(rq.p,rs.p,rx.p,m,fused_part.p,
                         route_counter.p,logits.p,selection.p,route_weight.p,shared_weight.p,nullptr,map.p,placement,
                         ColdTab(cold_ptr.p,touch.p),cold?0:2,jobs.p,jw.p,count.p,cold_count.p);
                 }
@@ -394,7 +394,7 @@ template<int Bits,int G,bool BuildJobs=false> static void prefill_case() {
         std::vector<float> dn_pf_baseline[2]; std::vector<__half> dn_q_baseline[2];  // per-variant byte baselines across the four placements (BuildJobs)
         auto run_jobs=[&](const std::vector<PfJob>& list) {  // every kernel over the job list of the current placement
             k_xh_to_q<G><<<m,H/16>>>(x.p,xq.p,xqs.p);
-            if constexpr (Bits == 4) k_moe_gu_q<G,1><<<2*nj,256>>>(jobs.p,count.p,tl.p,wl.p,xq.p,xqs.p,act.p); else k_moe_gu_q_w8<8,G,1><<<2*nj,256>>>(jobs.p,count.p,tl.p,wl.p,xq.p,xqs.p,act.p);
+            if constexpr (Bits == 4) k_moe_gu_q<G,1><<<2*nj,256>>>(jobs.p,count.p,tl.p,wl.p,xq.p,xqs.p,act.p); else k_moe_gu_q<G,1,false,kGuL128,1><<<2*nj,256>>>(jobs.p,count.p,tl.p,wl.p,xq.p,xqs.p,act.p);
             CUDA_CHECK(cudaDeviceSynchronize());
             CUDA_CHECK(cudaMemcpy(saved.p,act.p,size_t(nact)*GRP*2,cudaMemcpyDeviceToDevice));
             std::vector<float> expected_act(size_t(m)*GRP);
@@ -433,7 +433,7 @@ template<int Bits,int G,bool BuildJobs=false> static void prefill_case() {
             for(bool deterministic : {false,true}) {
                 CUDA_CHECK(cudaMemset(output.p,0,size_t(m)*H*4));
                 CUDA_CHECK(cudaMemset(fixed.p,0,size_t(m)*H*8));
-                if constexpr (Bits == 4) k_moe_dn_pf<2><<<dim3(H/16/8,nj),128>>>(jobs.p,count.p,tl.p,saved.p,output.p,deterministic?fixed.p:nullptr); else k_moe_dn_pf_w8<8,2><<<dim3(H/16/8,nj),128>>>(jobs.p,count.p,tl.p,saved.p,output.p,deterministic?fixed.p:nullptr);
+                if constexpr (Bits == 4) k_moe_dn_pf<2><<<dim3(H/16/8,nj),128>>>(jobs.p,count.p,tl.p,saved.p,output.p,deterministic?fixed.p:nullptr); else k_moe_dn_pf<2,1><<<dim3(H/16/8,nj),128>>>(jobs.p,count.p,tl.p,saved.p,output.p,deterministic?fixed.p:nullptr);
                 if(deterministic) k_fx_to_f<<<256,256>>>(fixed.p,output.p,size_t(m)*H);
                 CUDA_CHECK(cudaDeviceSynchronize());
                 std::vector<float> actual(size_t(m)*H);
@@ -451,8 +451,8 @@ template<int Bits,int G,bool BuildJobs=false> static void prefill_case() {
             const int split=m/2; SlotBuf slot{slots.p,split,slots.p+size_t(split)*H};
             for(int tile : {1,2}) {
                 CUDA_CHECK(cudaMemset(slots.p,0,size_t(m)*H*2));  // dn_q only rewrites the rows its jobs cover: every tile starts from zeroed slots
-                if(tile==1) k_moe_dn_q<Bits,1><<<dim3(H/16/4,nj),128>>>(jobs.p,count.p,act.p,slot);
-                else k_moe_dn_q<Bits,2><<<dim3(H/16/8,nj),128>>>(jobs.p,count.p,act.p,slot);
+                if(tile==1) k_moe_dn_q<1><<<dim3(H/16/4,nj),128>>>(jobs.p,count.p,act.p,slot);
+                else k_moe_dn_q<2><<<dim3(H/16/8,nj),128>>>(jobs.p,count.p,act.p,slot);
                 CUDA_CHECK(cudaDeviceSynchronize());
                 std::vector<__half> halves(size_t(m)*H); std::vector<float> actual(halves.size());
                 CUDA_CHECK(cudaMemcpy(halves.data(),slots.p,halves.size()*2,cudaMemcpyDeviceToHost));
@@ -470,8 +470,8 @@ template<int Bits,int G,bool BuildJobs=false> static void prefill_case() {
                         SlotBuf narrow{window.p + H, 64, nullptr};
                         narrow.cut = cuts.p;
                         narrow.p = w;
-                        if (tile == 1) k_moe_dn_q<Bits,1><<<dim3(H/16/4,nj),128>>>(jobs.p,count.p,act.p,narrow);
-                        else k_moe_dn_q<Bits,2><<<dim3(H/16/8,nj),128>>>(jobs.p,count.p,act.p,narrow);
+                        if (tile == 1) k_moe_dn_q<1><<<dim3(H/16/4,nj),128>>>(jobs.p,count.p,act.p,narrow);
+                        else k_moe_dn_q<2><<<dim3(H/16/8,nj),128>>>(jobs.p,count.p,act.p,narrow);
                         CUDA_CHECK(cudaDeviceSynchronize());
                         std::vector<__half> got(guarded.size());
                         CUDA_CHECK(cudaMemcpy(got.data(), window.p, got.size() * 2, cudaMemcpyDeviceToHost));
@@ -529,7 +529,7 @@ template<int Bits,int G,bool BuildJobs=false> static void prefill_case() {
                 CUDA_CHECK(cudaMemcpy(cold_ptr.p,cold,sizeof(cold),cudaMemcpyHostToDevice));
                 CUDA_CHECK(cudaMemset(touch.p,0,2)); CUDA_CHECK(cudaMemset(count.p,0,4));
                 CUDA_CHECK(cudaMemset(act.p,0,size_t(nact)*GRP*2));
-                k_jobs_pf<Bits><<<1,512>>>(m,map.p,device.p,table?ColdTab(cold_ptr.p,touch.p):ColdTab(),table?0:2,
+                k_jobs_pf<<<1,512>>>(m,map.p,device.p,table?ColdTab(cold_ptr.p,touch.p):ColdTab(),table?0:2,
                     selected.p,route_weights.p,shared_weights.p,jobs.p,tl.p,wl.p,count.p,nullptr);
                 CUDA_CHECK(cudaDeviceSynchronize());
                 int njobs=0; CUDA_CHECK(cudaMemcpy(&njobs,count.p,4,cudaMemcpyDeviceToHost));
@@ -694,26 +694,9 @@ static void real_samples(const std::string& model) {
         packing_case(16,GRP,std::move(down_codes),std::move(down_scales));
     }
 }
-static void prefill_borrow_tails_case() {  // Worker::prefill_borrow_tails with a base of 2560 rows (host only, no CUDA)
-    struct Row { int n; WeightFormat format; bool staged, lent, want; };
-    static const Row rows[]={
-        // at or below the base buffer: INT4 never takes the cache tails; INT8 only while it stages cold groups AND the
-        // ring extension still lives in cache slots (then the staging needs the whole ring back)
-        {512,WeightFormat::Int4,false,false,false},{512,WeightFormat::Int4,false,true,false},{512,WeightFormat::Int4,true,false,false},{512,WeightFormat::Int4,true,true,false},
-        {512,WeightFormat::Int8,false,false,false},{512,WeightFormat::Int8,false,true,false},{512,WeightFormat::Int8,true,false,false},{512,WeightFormat::Int8,true,true,true},
-        {2047,WeightFormat::Int4,false,false,false},{2047,WeightFormat::Int4,false,true,false},{2047,WeightFormat::Int4,true,false,false},{2047,WeightFormat::Int4,true,true,false},
-        {2047,WeightFormat::Int8,false,false,false},{2047,WeightFormat::Int8,false,true,false},{2047,WeightFormat::Int8,true,false,false},{2047,WeightFormat::Int8,true,true,true},
-        {2048,WeightFormat::Int4,false,false,false},{2048,WeightFormat::Int4,false,true,false},{2048,WeightFormat::Int4,true,false,false},{2048,WeightFormat::Int4,true,true,false},
-        {2048,WeightFormat::Int8,false,false,false},{2048,WeightFormat::Int8,false,true,false},{2048,WeightFormat::Int8,true,false,false},{2048,WeightFormat::Int8,true,true,true},
-        {2560,WeightFormat::Int4,false,false,false},{2560,WeightFormat::Int4,false,true,false},{2560,WeightFormat::Int4,true,false,false},{2560,WeightFormat::Int4,true,true,false},
-        {2560,WeightFormat::Int8,false,false,false},{2560,WeightFormat::Int8,false,true,false},{2560,WeightFormat::Int8,true,false,false},{2560,WeightFormat::Int8,true,true,true},
-        // past the base buffer the batch takes the tails whatever the format or the staging
-        {2561,WeightFormat::Int4,false,false,true},{2561,WeightFormat::Int4,false,true,true},{2561,WeightFormat::Int4,true,false,true},{2561,WeightFormat::Int4,true,true,true},
-        {2561,WeightFormat::Int8,false,false,true},{2561,WeightFormat::Int8,false,true,true},{2561,WeightFormat::Int8,true,false,true},{2561,WeightFormat::Int8,true,true,true},
-    };
-    for(const Row& r : rows)
-        require(Worker::prefill_borrow_tails(r.format,r.n,2560,r.staged,r.lent)==r.want,"prefill borrow-tails rule");
-}
+// the borrow-tails decision table of the pre-2.4.0 loader (Worker::prefill_borrow_tails) went with the conformidade:
+// 2.4.0 keeps one staging path for both formats (main's flash_main.cpp), so the table's unit retired with it
+
 int main() {
     try {
         // GPU unit: reserved for the GPU window (like main's vmm_range_unit/d8_unit: exit 77 = skipped, no card)
@@ -721,7 +704,6 @@ int main() {
         if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("flash_int8_unit: skipped (no CUDA device)\n"); return 77; }
         CUDA_CHECK(cudaSetDevice(0));
         gemv_workspace_init();
-        prefill_borrow_tails_case();
         packing_case(16,128); packing_case(32,256); packing_case(48,640); packing_case(32,2560);
         cold_group_copy_case();
         for(int one_warp : {0,1}) {
