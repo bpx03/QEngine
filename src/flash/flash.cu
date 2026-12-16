@@ -2257,8 +2257,12 @@ void Worker::view_groups(Layer& L, int li, const SafeTensors& st, const std::str
 #endif
 }
 
+// [q35-int6] the group size on this worker's card (device code reads c_grp_bytes); also used by the INT8 group load
+// of the Flash-Next build (set once from the checkpoint format, ckpt_format_init)
+static void set_grp_bytes_dev() { CUDA_CHECK(cudaMemcpyToSymbol(c_grp_bytes, &g_grp_bytes, sizeof(size_t))); }
+
 #ifdef QE_Q35
-// [q35-nf4] INT4-order expert words (repack_w4: nibble j = fragment slot j / j + 4) -> the NF4 order of the WF 1 kernels
+// [q35-nf4] INT4-order expert words (repack_w4: nibble j = fragment slot j | slot j + 4 << 4) -> the NF4 order of the WF 1 kernels
 // (byte j = slot j | slot j + 4 << 4: one byte per fragment register; gemv_h16.cuh xh_dequant_nf4, flash_pfq.cuh
 // q_dequant_nf4)
 __global__ void k_nf4_order(uint32_t* __restrict__ w, size_t n) {
@@ -2280,8 +2284,6 @@ static void kf_levels16(uint16_t out[16]) {
         out[7 - m] = (uint16_t)(h | 0x8000u);
     }
 }
-// [q35-int6] the group size on this worker's card (device code reads c_grp_bytes)
-static void set_grp_bytes_dev() { CUDA_CHECK(cudaMemcpyToSymbol(c_grp_bytes, &g_grp_bytes, sizeof(size_t))); }
 // [q35-nf4] the layer's routed-expert format from its tag tensor (tools/q35_nf4_build.py): 1 = NF4 (the stored levels
 // must equal the kernels' table bit for bit), 0 = INT4 (no tag); and whether its shared expert comes as BF16 tensors
 // (INT8 g128 at load). The WF 1 kernels read every non-INT8 group as NF4: an NF4 layer's shared expert is either BF16
