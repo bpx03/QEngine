@@ -5,6 +5,7 @@
 #include "flash/pp_plan.h"
 #include "env.h"  // env_int: the same reader qe_start_begin uses for the QE_PPTP_IMG switch
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +16,7 @@
 using namespace flash_pp;
 
 static int fails = 0;
+static bool near_(double a, double b) { return std::fabs(a - b) < 1e-9; }
 #define EXPECT(c)                                                                         \
     do {                                                                                  \
         if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } \
@@ -547,6 +549,7 @@ int main(int argc, char** argv) {
             tot += t;
         }
         EXPECT(mx <= tot / n + lmax);
+    }
     // ---- stage_nq: KV layers per stage for the FLASH_KV=ram pool under a pipeline (ctx > 262144): the QSA layers
     // of the stage's range (3, 7, ..., 47) + the MTP block's layer, which loads on the last stage only. The even
     // 16|16|16 split and its +-1 / +-2 shifts that keep every bound inside a DeltaNet gap (17|16|15, 18|15|15 -
