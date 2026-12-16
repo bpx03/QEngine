@@ -121,8 +121,8 @@ COPY tests ./tests
 RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache \
     cmake -S . -B build \
     && T=$(ctest --test-dir build -N | sed -n 's/^ *Test *#[0-9]*: //p' | grep -vxE 'vmm_range_unit|d8_unit') \
-    && cmake --build build --target $T \
-    && ctest --test-dir build -E '^(vmm_range_unit|d8_unit)$' --output-on-failure
+    && cmake --build build --target $T flash_int8_unit \
+    && ctest --test-dir build -E '^(vmm_range_unit|d8_unit|flash_int8_unit)$' --output-on-failure
 COPY server ./server
 COPY tools/qformats ./tools/qformats
 COPY tools/qengine_convert.py tools/import_checkpoint.py ./tools/

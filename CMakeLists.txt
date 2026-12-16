@@ -221,6 +221,18 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/d8_unit.cpp)
   set_tests_properties(d8_unit PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
+# [qfn-int8-pp2tp3] the INT8 numerics unit (packing mapping after the host offset-binary flip, gemv_w8, the INT8 MoE
+# decode legs): needs a CUDA card at run time (exit 77 = skipped without one), compiled always. The Docker test stage
+# has no GPU: it builds this target but keeps it out of the ctest run (like vmm_range_unit/d8_unit), so the CPU gate
+# stays green and the run is reserved for the GPU window. Links qflash for the host wrappers (tile_w8, gemv_w8).
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_int8_unit.cu AND NOT WIN32)
+  add_executable(flash_int8_unit tests/flash_int8_unit.cu)
+  target_include_directories(flash_int8_unit PRIVATE src ${CMAKE_BINARY_DIR}/gen)
+  target_link_libraries(flash_int8_unit PRIVATE qflash CUDA::cudart CUDA::cuda_driver)
+  add_test(NAME flash_int8_unit COMMAND flash_int8_unit)
+  set_tests_properties(flash_int8_unit PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
+endif()
+
 # GLM-5.3-Flash engine; only where src/glm is present
 # [win] not on Windows: GCC-only flags (-mtune), cuBLAS not in the Windows toolkit set, no Windows GLM target
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/glm/glm.cu AND NOT WIN32)

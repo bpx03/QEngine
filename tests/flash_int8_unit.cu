@@ -72,10 +72,14 @@ static void packing_case(int n, int k, std::vector<uint8_t> source={},std::vecto
         for(int group=0;group<k/128;++group) scales[size_t(n-1)*(k/128)+group]=__float2bfloat16(1.f);
     }
     require(source.size()==size_t(n)*k && scales.size()==size_t(n)*(k/128),"packing input extent");
+    // production's INT8 path since the conformidade: the loader flips the offset-binary bytes on the host and hands
+    // two's-complement rows to main's tile_w8; the unit mirrors that staging step instead of a device repack kernel
+    std::vector<uint8_t> twos(source.size());
+    for(size_t i=0;i<source.size();++i) twos[i]=source[i]^0x80;
     Device<uint8_t> src(source.size()), dst(source.size()); Device<bf16> ss(scales.size()), ds(scales.size());
-    CUDA_CHECK(cudaMemcpy(src.p,source.data(),source.size(),cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(src.p,twos.data(),source.size(),cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(ss.p,scales.data(),scales.size()*2,cudaMemcpyHostToDevice));
-    repack_w8(reinterpret_cast<int32_t*>(src.p),ss.p,n,k,reinterpret_cast<uint4*>(dst.p),ds.p,0);
+    tile_w8(reinterpret_cast<const int8_t*>(src.p),ss.p,n,k,reinterpret_cast<uint4*>(dst.p),ds.p,0);
     CUDA_CHECK(cudaDeviceSynchronize());
     std::vector<uint8_t> packed(source.size()); std::vector<bf16> packed_s(scales.size());
     CUDA_CHECK(cudaMemcpy(packed.data(),dst.p,packed.size(),cudaMemcpyDeviceToHost));
@@ -160,10 +164,12 @@ template<int Bits> struct GroupFixture {
         }
         std::vector<bf16> scales(size_t(n)*(k/128));
         for (int row=0;row<n;++row) for (int group=0;group<k/128;++group) scales[size_t(row)*(k/128)+group]=__float2bfloat16(scale_at(row,group));
+        // the INT8 leg packs the way the loader does: the host flips the offset-binary codes, main's tile_w8 tiles them
+        if constexpr(Bits==8) for(size_t i=0;i<source.size();++i) source[i]^=0x80;
         Device<uint8_t> src(source.size()),q(source.size()); Device<bf16> ss(scales.size()),s(scales.size());
         CUDA_CHECK(cudaMemcpy(src.p,source.data(),source.size(),cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(ss.p,scales.data(),scales.size()*2,cudaMemcpyHostToDevice));
-        if constexpr(Bits==8) repack_w8(reinterpret_cast<int32_t*>(src.p),ss.p,n,k,reinterpret_cast<uint4*>(q.p),s.p,0);
+        if constexpr(Bits==8) tile_w8(reinterpret_cast<const int8_t*>(src.p),ss.p,n,k,reinterpret_cast<uint4*>(q.p),s.p,0);
         else repack_w4(reinterpret_cast<int32_t*>(src.p),ss.p,n,k,reinterpret_cast<uint4*>(q.p),s.p,0);
         CUDA_CHECK(cudaDeviceSynchronize());
         CUDA_CHECK(cudaMemcpy(packed.data()+qo,q.p,source.size(),cudaMemcpyDeviceToHost));
@@ -603,14 +609,21 @@ static void cold_group_copy_case() {
         char* hb=(char*)staging.p+(size_t)slot*BATCH*GB;
         char* db=(char*)staged_device.p+(size_t)slot*BATCH*GB;
         for (int b=0;b<count;++b) make_group_record(first+b,hb+(size_t)b*GB);
+        // the loader's staging step: the offset-binary code fields are flipped on the host (the scale fields stay),
+        // then main's tile_w8 tiles the two's-complement rows on the device
+        for (int b=0;b<count;++b) {
+            uint8_t* rec=(uint8_t*)hb+(size_t)b*GB;
+            for(size_t i=0;i<size_t(2)*GRP*H;++i) rec[i]^=0x80;
+            for(size_t i=0;i<size_t(H)*GRP;++i) rec[ExpertLayout<8>::dq+i]^=0x80;
+        }
         CUDA_CHECK(cudaMemcpyAsync(db,hb,(size_t)count*GB,cudaMemcpyHostToDevice,stream));
         for (int b=0;b<count;++b) {
             char* src=db+(size_t)b*GB;
             char* dst=(char*)scratch.p+(size_t)b*GB;
-            repack_w8((const int32_t*)src,(const bf16*)(src+ExpertLayout<8>::gs),2*GRP,H,
-                      (uint4*)dst,(bf16*)(dst+ExpertLayout<8>::gs),stream);
-            repack_w8((const int32_t*)(src+ExpertLayout<8>::dq),(const bf16*)(src+ExpertLayout<8>::ds),H,GRP,
-                      (uint4*)(dst+ExpertLayout<8>::dq),(bf16*)(dst+ExpertLayout<8>::ds),stream);
+            tile_w8((const int8_t*)src,(const bf16*)(src+ExpertLayout<8>::gs),2*GRP,H,
+                    (uint4*)dst,(bf16*)(dst+ExpertLayout<8>::gs),stream);
+            tile_w8((const int8_t*)(src+ExpertLayout<8>::dq),(const bf16*)(src+ExpertLayout<8>::ds),H,GRP,
+                    (uint4*)(dst+ExpertLayout<8>::dq),(bf16*)(dst+ExpertLayout<8>::ds),stream);
             CUDA_CHECK(cudaMemcpyAsync(output.p+(size_t)(first+b)*GB,dst,GB,cudaMemcpyDeviceToHost,stream));
         }
         CUDA_CHECK(cudaEventRecord(events[slot],stream));
@@ -703,6 +716,9 @@ static void prefill_borrow_tails_case() {  // Worker::prefill_borrow_tails with 
 }
 int main() {
     try {
+        // GPU unit: reserved for the GPU window (like main's vmm_range_unit/d8_unit: exit 77 = skipped, no card)
+        int ndev = 0;
+        if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) { std::printf("flash_int8_unit: skipped (no CUDA device)\n"); return 77; }
         CUDA_CHECK(cudaSetDevice(0));
         gemv_workspace_init();
         prefill_borrow_tails_case();
