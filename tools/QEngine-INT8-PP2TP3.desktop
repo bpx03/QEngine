@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Qwen INT8 visión (PP2 × TP3)
+Comment=Arranca solo en una ventana autorizada con las seis GPU libres
+Exec=/usr/bin/bash /home/cristian/bin/launch-qfn-int8-pp2tp3.sh launch
+Icon=utilities-terminal
+Terminal=true
+Categories=Utility;
