@@ -8820,7 +8820,7 @@ void Worker::moe(Layer& L, int m) {
                                       grouped ? jrow_ : nullptr);
         KCHK("k_jobs");
     } else {
-        BITS_LAUNCH(k_route2, 1, NE, rlog_, m, L.gmap, L.groups, jobs_, jw_, njobs_, RS, L.stats, ctab(L), L.ndev, coldcnt_);
+        k_route2<<<1, NE, 0, st_>>>(rlog_, m, L.gmap, L.groups, jobs_, jw_, njobs_, RS, L.stats, ctab(L), L.ndev, coldcnt_);
     }
     }
     if (rt_ring_ && m <= kRtRows && sel_ok) rtrace(L, m);  // [disk-tier-r1]
