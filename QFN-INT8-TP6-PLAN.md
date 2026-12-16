@@ -8,13 +8,13 @@ Lanzador: `tools/launch-qfn-int8-tp6.sh` (preflight de solo lectura por defecto;
 
 ## Base de la rama (por qué esta línea y no `main`)
 
-- `main` (`dd6b8b0`) es ancestro de esta línea: `git rev-list --left-right --count main...HEAD` = `0 82`. Salir de
+- `main` (`dd6b8b0`) es ancestro de esta línea: `git rev-list --left-right --count main...HEAD` = `0 92`. Salir de
   `main` no habría añadido nada y habría dejado fuera el cargador del checkpoint INT8-V2 (`main` no menciona
   `qfn-int8-manifest` en `src/`/`server/`), las correcciones de visión INT8 y el propio
-  `tools/launch-qfn-int8-pp2tp3.sh` del que sale este (`main` tiene 11 ficheros en `tools/`, la línea 23).
+  `tools/launch-qfn-int8-pp2tp3.sh` del que sale este (`main` tiene 11 ficheros en `tools/` y no está entre ellos).
 - La imagen de producción (`qengine:vision-pp2tp3-5f053bd-lf`, ID `sha256:bc5d32…1309a`) lleva la revisión
   `5f053bd`, que **no está** en `main` ni en `HEAD`: vive en la rama `qe-pptp-img` (50 commits propios desde
-  `dd6b8b0`; esta línea tiene 82 propios). Consecuencia importante: `HEAD` tiene `kMaxTp = 4`
+  `dd6b8b0`; esta línea tiene 92 propios). Consecuencia importante: `HEAD` tiene `kMaxTp = 4`
   (`src/flash/flash.h:346`) mientras que la imagen en producción ya venía con el ancho a 5 rangos
   (`kMaxTp = kCommMaxRanks = 5`, `src/kernels/comm.cuh:15` en `5f053bd`). Esta línea no llevó nunca ese ensanche:
   `git log -S "kMaxTp = " -- src/flash/flash.h` en `HEAD` solo devuelve `c3f8ca7` (la línea de main), y el snapshot
