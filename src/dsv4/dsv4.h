@@ -55,6 +55,9 @@ struct PrefillAborted : std::runtime_error {
 
 constexpr int D = 5120, NL = 40, V = 129280, NE = 384, TOPK = 6, INTER = 2304;
 constexpr int NH = 64, HD = 512, RD = 64, QLR = 1280, OLR = 1024, OG = 8, WIN = 128;
+// [dsv4-nc4] 引擎支持的最大卡数：NC = min(NCMAX, 可见卡数)（3 卡现役 / 4 卡新增）；
+// 所有 per-card 定长数组按它定容，越界即 DCHECK 拦住。
+constexpr int NCMAX = 4;
 constexpr int HC = 4, NMIX = 24, HC_ITERS = 20;
 constexpr int IH = 32, IDIM = 128, ITOPK = 512, CAND_K = 2048, CAND_BS = 8, CAND_SRC = 20;
 constexpr int EG_ROWS = 24, EG_HD = 256, EG_DIM = EG_ROWS * EG_HD;   // 6144
@@ -286,7 +289,7 @@ int trim(Engine* E, int L);
 // prompt-end snapshot still pending); seq_load replaces the engine's sequence with the saved one (returns pos, -1 = not
 // this engine's blob); a continuation of the loaded sequence reads the same bytes it would have read had it never left.
 // seq_bytes = the size seq_save would write now
-size_t seq_bytes(Engine* E, bool park = false);   // park: the bytes of seq_park's blob
+size_t seq_bytes(Engine* E, bool park = false, bool keep_ring = false);   // park: the bytes of seq_park's blob
 size_t seq_save(Engine* E, std::vector<uint8_t>& out);
 int seq_load(Engine* E, const std::vector<uint8_t>& in);   // -4: no VRAM for its rows now (the blob is fine; [kb-dsv4-ctxgrow])
 // [dsv4-rel4-p2] park / unpark: as seq_save / seq_load, but the compressed K/V and index keys stay with the engine (in the
@@ -297,6 +300,24 @@ int seq_load(Engine* E, const std::vector<uint8_t>& in);   // -4: no VRAM for it
 // the counters (activated in place, moved on the device, restored from host, evicted to host, dropped)
 int seq_park(Engine* E, std::vector<uint8_t>& out);
 int seq_unpark(Engine* E, const std::vector<uint8_t>& in, int id);
+// [dsv4-conc-p1] window-ring slots (0/1): two sequences each own one ring (kvw/kvw1 + snapshots + the peers' rings); a
+// pass reads the ring of the sequence's slot via pointer selection (no copy). set_slot_pair binds a fresh sequence
+// (the engine holds none; 0 = done, -1 bad slot / no ring mode, -2 a sequence is held, -3 the slot's ring is resident
+// for a parked id: seq_res_free it first); reset makes slot 0 the default. seq_park_ex(keep_ring = true) parks with the
+// ring left in its slot (the blob has no ring bytes): the unpark returns to that slot by pointer selection alone.
+int set_slot_pair(Engine* E, int slot);
+int slot_pair(Engine* E);
+int seq_park_ex(Engine* E, std::vector<uint8_t>& out, bool keep_ring);
+// [dsv4-conc-p2] dual-active (stage 2, P2-A): two sequences resident, one window-ring slot and one scalar state
+// shadow each; the compressed K/V pool is split in halves (per slot). dual_enable allocates the slot-1 per-sequence
+// buffers (0 = on, -4 = a single-sequence step graph is on, -5 = slot 1 still holds a live sequence). slot_use switches
+// the engine between the slots when both are loaded (0 = on; -2 = not dual / the slot has no sequence). Default off:
+// with dual == false nothing of this path runs (single-sequence behavior unchanged).
+int dual_enable(Engine* E, bool on);
+int slot_use(Engine* E, int slot);
+void slot_commit(Engine* E, int slot);   // a just-loaded slot: its state into the shadow, marked live
+void slot_release(Engine* E, int slot);  // after a drop/park: shadow invalid, not live
+bool sampling_on(const Engine* E);       // sampled decoding on (dual active needs greedy)
 void seq_res_free(Engine* E, int id);
 size_t seq_res_host(Engine* E, int id);   // host bytes of a parked id (0 while in VRAM)
 bool seq_res_alive(Engine* E, int id);    // false: dropped (or unknown)

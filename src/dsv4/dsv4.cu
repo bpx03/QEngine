@@ -174,9 +174,14 @@ struct Layer {
     int kvs_p0 = 0;                           //   position of scratch row 0 during a prefill call (s - WIN)
     bool kvs_on = false;                      //   a prefill call holds the scratch (kv_in .. kv_out)
     bf16* kvsnap = nullptr;                   // [dsv4-rel2-p1] the ring at the prompt-end snapshot (ring mode)
+    // [dsv4-conc-p1] 窗口环双份：slot 1（第二活跃序列）自己的环与快照环；slot 0 就是上面的 kvw / kvsnap。
+    // 两序列并存时 decode 切换只换指针（slot_kvw 访问器），不搬 10 MB 环；DSV4_NOKVRING 下不分配（留 nullptr，
+    // 访问器回退 slot 0 —— 绝对行模式只有一份，双序列需环模式）。
+    bf16* kvw1 = nullptr;
+    bf16* kvsnap1 = nullptr;
     int* d_slot = nullptr;                    // [NE] global slot (card * GS + index) or -1, on the owner (routing: CAR, prediction)
-    int* d_ls[3] = {};                        // R9: [NE] slot index on card k or -1, on card k (the GEMV kernels read it)
-    int* d_dls[3] = {};                       // R16 pool split: [NE] pool slot index on card k or -1, on card k
+    int* d_ls[NCMAX] = {};                        // R9: [NE] slot index on card k or -1, on card k (the GEMV kernels read it)
+    int* d_dls[NCMAX] = {};                       // R16 pool split: [NE] pool slot index on card k or -1, on card k
     std::vector<int> h_slot;                  // global slot or -1
     std::vector<int8_t> hfmt;                 // host tier format per expert (-1: no host copy)
     std::vector<const uint8_t*> hx;           // host copy per expert
@@ -213,7 +218,8 @@ struct Layer {
         F8 wq_b, wo_a, wo_b;
         float* sink = nullptr;
         bf16* ring = nullptr;   // other cards: window KV ring [ARING][512] (position p at row p % ARING)
-    } ash[3];
+        bf16* ring1 = nullptr;  // [dsv4-conc-p1] slot 1 的窗口环（第二活跃序列；ring_sync/attn_split 按槽位取）
+    } ash[NCMAX];   // [dsv4-nc4] 每卡一份 attention 分片（原写死 3 → 4 卡越界写）
 };
 constexpr int ARING = 256;                    // >= WIN + MAXR
 constexpr int X1W = (QLR + HD / 2 + ITOPK + HD / 2 + IDIM / 2 + 2) / 3, X2W = 3 * OLR / 3, X3W = 1728 / 3;   // LL12 words per row
@@ -266,6 +272,13 @@ struct Card {
     float *tail_kv[4] = {}, *tail_sc[4] = {};    // ratio-2 compressor tail row (source owner card)
     float *sv_kv[4] = {}, *sv_sc[4] = {};        // DSpark: compressor input rows of the last verify pass (rollback)
     float *snap_kv[4] = {}, *snap_sc[4] = {};    // [dsv4-srv-pesnap] ratio-2 tail row at the snapshot position
+    // [dsv4-conc-p2] 每序列（slot）的跨 pass 状态缓冲：slot 0 = 上面的原指针（原位不动，单序列逐位不变）；
+    // slot 1 在 dual_enable 时分配。每 pass 的工作缓冲（phase/part/sel/…）仍共享——串行交替下它们只在
+    // 单个 pass 内有意义；真重叠（P2-B）再按同一 struct 扩展。
+    struct SlotBufs {
+        float *tail_kv[4] = {}, *tail_sc[4] = {}, *snap_kv[4] = {}, *snap_sc[4] = {}, *sv_kv[4] = {}, *sv_sc[4] = {};
+        float* d_mh = nullptr;   // DSpark 草稿主隐（末卡）
+    } sb[2];
     // DSpark (last card): main hidden of the target layers [WIN][3 * 5120], main_x, draft embeddings, results
     float *d_mh = nullptr, *d_mx = nullptr, *d_zero = nullptr, *d_conf = nullptr, *d_embf = nullptr;
     bf16* d_demb = nullptr;
@@ -333,6 +346,13 @@ struct Card {
     uint8_t* natbuf[NST] = {};
     float* hrows = nullptr;
     uint8_t* hoff = nullptr;                     // [dsv4-rel-hostx]: decode hand-off rows to the next card (pinned)
+    uint8_t* bcast_stg[2] = {};                  // [dsv4-nc4-lazyhostx] v3: prefill 行广播 pinned 双缓冲（VMM 页不能跨卡直接拷）
+    size_t bcast_cap = 0;
+    cudaEvent_t bcast_ev_d2h = nullptr;          // v3: 本卡 D2H 完成（对端 H2D 前等待）
+    cudaEvent_t bcast_ev_h2d[NCMAX] = {};        // v3: 各对端 H2D 完成（下一轮覆盖前等待）
+    int bcast_flip = 0;                          // v3: 双缓冲轮转
+    int bcast_used[NCMAX] = {};                  // v3: 本轮用到的对端卡号列表
+    int bcast_used_n = 0;
     cudaEvent_t ev_off = nullptr;                      // [dsv4-rel-hostx]: this card's distributed-prefill result rows for the owner (pinned, mapped)                     // [dsv4-rel-ram]: pinned re-pack buffers of no-copy GGUF experts (prefill staging)
     int stg_l = -1;
     // [dsv4-pf4-asplit] prefill attention split: cublasLt (shares run with the algorithm of the full slice), workspace,
@@ -372,6 +392,7 @@ struct Card {
     std::vector<cudaEvent_t> ev_hr;   // [dsv4-pf15-hsred] chunks of the helpers' combined sum done (its exchange stream)
     cudaEvent_t ev_cxq = nullptr, ev_cy = nullptr, ev_q = nullptr;   // [dsv4-pf2-cpu]: xq D2H done / the CPU rows' adds done (owner)
     cudaEvent_t ev = nullptr, ev_route = nullptr;
+    cudaEvent_t ev2 = nullptr, ev2b = nullptr;   // [dsv4-nc2] prefill PP：micro-batch A/B 的跨卡 event 对
     cudaEvent_t ev_brw = nullptr;                // R19: the borrowed slots' copy-back done (table updates wait on the GPU)
     cudaEvent_t ev_dyn = nullptr;                // R9: admissions' "after the victim's reads" (own event: the enqueue thread
                                                  // records ev at the hand-offs concurrently)
@@ -928,15 +949,15 @@ public:
     bf16* h_emb = nullptr;       // pinned staging [chunk][5120]
     bf16* head = nullptr;        // on the last card (without the head split)
     bool hsplit = false;         // R9: head rows [hr[k], hr[k+1]) on card k
-    bf16* head_k[3] = {};
-    int hr[4] = {};
-    cudaEvent_t ev_hx = nullptr, ev_hd[3] = {};
-    cudaEvent_t ev_probe[3] = {};   // review r9 M4: never recorded (context error probe of the host spins); r10 L3: per card
+    bf16* head_k[NCMAX] = {};
+    int hr[NCMAX + 1] = {};
+    cudaEvent_t ev_hx = nullptr, ev_hd[NCMAX] = {};
+    cudaEvent_t ev_probe[NCMAX] = {};   // review r9 M4: never recorded (context error probe of the host spins); r10 L3: per card
     // R10 whole-step decode graph (one multi-device graph per step parity, captured one step ahead on the enqueue
     // thread; per-step parameters come from the capture through cudaGraphExecUpdate, instantiate on a topology change)
     struct GSlot {
-        cudaGraphExec_t ex[3] = {};      // R10: one single-device graph per card (no cross-card edges)
-        cudaGraph_t pend[3] = {};      // captured graph whose update failed in a capture beside a running step: it is
+        cudaGraphExec_t ex[NCMAX] = {};      // R10: one single-device graph per card (no cross-card edges)
+        cudaGraph_t pend[NCMAX] = {};      // captured graph whose update failed in a capture beside a running step: it is
                                          // instantiated at the boundary (instantiate / exec destroy while a step graph
                                          // waits for the lane deadlocked: R10-4)
         bool ready = false;              // captured for position s, not launched yet
@@ -1019,6 +1040,38 @@ public:
     double ds_T[6] = {22.3, 29.3, 36.8, 42.3, 48.4, 54.1};   // R20: ms per call verifying n drafts (EWMA, n = 0..5)
     // sequence state
     int pos = 0;
+    // [dsv4-conc-p1] 当前激活的窗口环槽位（0/1）：decode/prefill 的 kvw / kvsnap / 对端环实参一律由 slot_kvw 等
+    // 访问器按此取；slot 1 = 第二活跃序列自己的环。默认恒 0 → 单序列行为与旧路径逐位一致（硬验收）。
+    int active_slot_pair = 0;
+    // [dsv4-conc-p1] 槽位归属：!= -1 = 某条 parked 序列的窗口环仍驻留该槽（seq_park 的 keep_ring 模式）。
+    // 新建序列要占用该槽前必须先 seq_res_free(id)（或由 set_slot_pair 拒绝）：环没进 blob，槽被覆盖即不可恢复。
+    int ring_owner[2] = {-1, -1};   // （两个元素都显式写出：不玩"位置即语义"的聚合初始化）
+    // [dsv4-conc-p2] 双激活（阶段 2，P2-A）：两条活跃序列各占一个窗口环槽位。每序列的**标量**状态放在
+    // ss[2]（换槽 = 标量赋值 + toks 交换，O(1)，不搬 GPU 数据）。dual=false（默认）时 ss 不参与任何路径 →
+    // 单序列行为逐位不变（硬验收）。每序列的 GPU 小状态（tail/snap/sv 行、草稿主隐 d_mh）见 Card::sb[2]。
+    // 适用边界：graph 关闭、无 Engram NVMe 表、双请求 greedy；不满足时 dual_enable 拒绝。
+    bool dual = false;
+    bool slot_ready[2] = {false, false};   // ss[s] 是否装过序列状态（dual 下由 store/load 维护）
+    bool slot_live[2] = {false, false};    // ss[s] 对应的槽是否有一条**活**序列（park 清、prefill/load 置）
+    struct SeqState {
+        std::vector<int> toks;
+        int pos = 0, cone_min = 0, xpend_until = 0;
+        bool xcone_prev = false, have_draft = false, mh39_done = false;
+        int snap_req = -1, snap_pos = -1, snap_cone = 0;
+        int snap_got[4] = {0, 0, 0, 0};
+        int mh_pos0 = 0, mh_n = 0;
+        int sv_base[4] = {0, 0, 0, 0}, sv_m[4] = {0, 0, 0, 0}, sv_pb[4] = {0, 0, 0, 0}, sv_pm[4] = {0, 0, 0, 0};
+        int sv_pass = -1;
+        int tc[4] = {0, 0, 0, 0}, tail_n[4] = {0, 0, 0, 0};
+        int ab[4] = {0, 0, 0, 0}, ares[4] = {0, 0, 0, 0};
+        bool ds_plain = true, ds_probe = false;
+        int ds_cnt = 0, lk_hold = 0;
+        double ds_ms_spec = 0, ds_ms_plain = 0, ds_wms = 0, ds_wtok = 0, ds_lam = 0;
+        int st_vec = -1, st_mode = 0, st_lo = 0, st_hi = -1;
+        float st_sc = 1.f;
+        int drafts[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        float dconf[8] = {0, 0, 0, 0, 0, 0, 0, 0}, dstat[16] = {};
+    } ss[2];
     int dyn_clock = 0;
     int seed_dc = 0;                    // [dsv4-rel-tierreset]
     float seed_swap_credit = 0.f, seed_nv_credit = 0.f;   // review rel3 H1: the admission rate limiters too
@@ -1044,12 +1097,12 @@ public:
     GmState* gm = nullptr;   // release prep [dsv4-rel-gguf]: --gguf (the whole model from the GGUF), else null
     std::vector<std::vector<double>> use_cnt;   // [dsv4-rel-gguf]: routed-expert counts (learned profile, decayed)
     bool eg_q6k = false;     // [dsv4-rel-gguf]: Engram rows are the GGUF's Q6_K (210 B), else the checkpoint's FP8
-    F8 head_q, head_qk[3];   // [dsv4-rel-q8]: Q8_0 head (whole / per-card rows with the head split)
+    F8 head_q, head_qk[NCMAX];   // [dsv4-rel-q8]: Q8_0 head (whole / per-card rows with the head split)
     void* samp = nullptr;    // [dsv4-rel-sample]: sampler block on the last card (null / !samp_on: greedy)
     bool samp_on = false;
     int* h_emit = nullptr;   // pinned: the sampled acceptance [count, tokens]
     float* h_hx = nullptr;             // [dsv4-rel-hostx]: the head input rows in mapped host memory (no-P2P head split)
-    float* h_hl[3] = {};               // the other cards' logit slices on their way to the last card (pinned)
+    float* h_hl[NCMAX] = {};               // the other cards' logit slices on their way to the last card (pinned)
     // R13 swap tier: free host FP4 expert buffers (own = separately allocated), homes for evicted experts without a
     // host copy; an admitted FP4-host expert gives its buffer back once resident
     bool swap = false;
@@ -1178,6 +1231,9 @@ public:
     int dump_step = -1;          // -1: prefill dumps (when o.dump set), >= 0: decode step index
 };
 
+// [dsv4-conc-p2] 当前激活的窗口环槽位（0/1；把脏值收敛到 0）。放在 Engine 之后、KV 池与 prefill 之前，
+// 因为 kv_reserve/kv_take 的分区分支也要用。
+static inline int cur_slot(const Engine* E) { return E->active_slot_pair == 1 ? 1 : 0; }
 // review r9 H1: global slot g lies in its card's borrowable tail (overwritten by long prefills): its expert must stay in
 // the pool (evicted / restored by borrow_ws), so the memory guard and the host RAM plan never make it static
 static bool in_tail(const Engine* E, int g) {
@@ -1463,15 +1519,15 @@ static inline void DPT(const char* lab, cudaStream_t st) {
     DCK(cudaEventRecord(g_dev[g_dn], st));
     g_dlab[g_dn++] = lab;
 }
-static cudaEvent_t g_dhe[3][2];   // R22: the head GEMV share of cards 0 / 1 on their own streams (draft calls)
+static cudaEvent_t g_dhe[NCMAX][2];   // R22: the head GEMV share of cards 0 / 1 on their own streams (draft calls)
 static bool g_dhon = false;
 // R23 [dsv4-r23-hgap] DSV4_HPROF=1: every eager head GEMV (target verify / one-row, drafter) timed per card on its own
 // stream by cudaEvents (only the GEMV: after the x hand-off wait), read one call later (no host sync added)
 static const bool E_hprof = getenv("DSV4_HPROF") != nullptr;
-struct HProf { cudaEvent_t e[3][2] = {}; int kind = -1, m = 0, nc = 0; };   // kind 0 target, 1 drafter
+struct HProf { cudaEvent_t e[NCMAX][2] = {}; int kind = -1, m = 0, nc = 0; };   // kind 0 target, 1 drafter
 static HProf g_hp[2];
 static int g_hpi = 0;
-static double g_hpacc[2][MAXR + 1][3] = {};
+static double g_hpacc[2][MAXR + 1][NCMAX] = {};   // [dsv4-nc4]
 static long g_hpn[2][MAXR + 1] = {};
 // R23 [dsv4-r23-hstore]: the split head's m >= 2 rows with k_gemv_bf16s (block-staged 32-128 B stores into the last
 // card's logits instead of 4 B remote stores per (row, x row); RPW rows per warp by the microbench, hgap/b3-b4);
@@ -1511,7 +1567,7 @@ static void hp_read(HProf& h) {
     g_hpn[h.kind][h.m]++;
     h.kind = -1;
 }
-static double g_dhacc[3] = {};
+static double g_dhacc[NCMAX] = {};   // [dsv4-nc4]
 static int* g_drids = nullptr;   // R22 profile: the drafter's routing per stage (pinned host, 3 x 48 ints)
 static long g_dpairs = 0, g_ddist = 0, g_dstages = 0;
 static void dp_close() {   // after the stream sync
@@ -1709,13 +1765,13 @@ static const char* MTAG[] = {"context/other", "workspaces (prefill + decode)", "
                              "slot tables / small"};
 constexpr int NMTAG = 11;
 static int g_mtag = 0;
-static double g_mb[3][NMTAG] = {};
+static double g_mb[NCMAX][NMTAG] = {};   // [dsv4-nc4] 显存审计按卡
 static void* dmalloc(size_t b) {
     void* p = nullptr;
     DCK(cudaMalloc(&p, std::max<size_t>(b, 16)));
     int d = 0;
     cudaGetDevice(&d);
-    if (d >= 0 && d < 3) g_mb[d][g_mtag] += (double)std::max<size_t>(b, 16);
+    if (d >= 0 && d < NCMAX) g_mb[d][g_mtag] += (double)std::max<size_t>(b, 16);
     return p;
 }
 static void dfree(void* p, size_t b) {   // R23 (review r22 L8): a dmalloc'd buffer back, with its accounting
@@ -1723,7 +1779,7 @@ static void dfree(void* p, size_t b) {   // R23 (review r22 L8): a dmalloc'd buf
     DCK(cudaFree(p));
     int d = 0;
     cudaGetDevice(&d);
-    if (d >= 0 && d < 3) g_mb[d][g_mtag] -= (double)std::max<size_t>(b, 16);
+    if (d >= 0 && d < NCMAX) g_mb[d][g_mtag] -= (double)std::max<size_t>(b, 16);
 }
 // [dsv4-rel2-p1] window K/V layout: a ring of ARING rows per layer on the owner (row p & (ARING - 1), the peers' ring
 // layout), a fixed prefill scratch of chunk + WIN rows per main layer (never borrowed from the pool) and a snapshot
@@ -1731,6 +1787,8 @@ static void dfree(void* p, size_t b) {   // R23 (review r22 L8): a dmalloc'd buf
 static const bool g_kring = getenv("DSV4_NOKVRING") == nullptr;
 static double kv_bytes(const Options& o, bool main) {
     if (!g_kring) return (double)o.maxctx * HD * 2;
+    // [dsv4-conc-p1] 仍按单序列口径（ring + 快照环 + scratch）：slot 1 的环（+512 KB/层，约 +20 MB/卡）不进
+    // 这份"层切分 / tier 配比"估算——保住 nc4 基线的层分配与专家池配比逐位可比；真实占用由 dmalloc 记账。
     return (double)(2 * 256 + (main ? o.chunk + 128 : 0)) * HD * 2;   // ring + snapshot ring (+ scratch)
 }
 static void kv_alloc(Engine* E, Layer& W, bool main);
@@ -2086,7 +2144,8 @@ static bool lz_mk(const Card& c, size_t b, unsigned long long* h) {
 }
 static bool lz_map(const Card& c, unsigned long long va, size_t b, unsigned long long h) {
     if (lzd().map((CUdeviceptr)va, b, 0, (CUmemGenericAllocationHandle)h, 0) != CUDA_SUCCESS) return false;
-    if (lzd().access((CUdeviceptr)va, b, c.lz_acc.data(), c.lz_acc.size()) == CUDA_SUCCESS) return true;
+    if (c.lz_acc.empty() || lzd().access((CUdeviceptr)va, b, c.lz_acc.data(), c.lz_acc.size()) == CUDA_SUCCESS)
+        return true;   // [dsv4-nc4-lazyhostx] hostx 下无 peers：VMM 只映射属主卡，无需 SetAccess
     lzd().unmap((CUdeviceptr)va, b);   // (review kb L: no mapping left behind on a failed access)
     return false;
 }
@@ -2099,7 +2158,7 @@ static void lz_buf_init(Card& c, Card::LzBuf& b, size_t cap, size_t base) {
     b.va = (unsigned long long)va;
     DCHECK(lz_mk(c, b.base, &b.hbase) && lz_map(c, b.va, b.base, b.hbase), "card %d: VMM mapping of %zu bytes failed (DSV4_NOCTXLAZY=1: static context reservation)", c.dev, b.base);
     if (lz_zero() & 1) DCK(cudaMemset((void*)(uintptr_t)b.va, 0, b.base));
-    if (c.dev >= 0 && c.dev < 3) g_mb[c.dev][g_mtag] += (double)b.base;
+    if (c.dev >= 0 && c.dev < NCMAX) g_mb[c.dev][g_mtag] += (double)b.base;
 }
 // the whole buffer mapped from own memory (a card without loan zones; at load)
 static bool lz_buf_full(Card& c, Card::LzBuf& b) {
@@ -2113,7 +2172,7 @@ static bool lz_buf_full(Card& c, Card::LzBuf& b) {
         b.fresh.push_back(h);
         b.ch.push_back(-(int)b.fresh.size());   // < 0: own handle fresh[-1 - x]
         b.mapped += LZG;
-        if (c.dev >= 0 && c.dev < 3) g_mb[c.dev][2] += (double)LZG;
+        if (c.dev >= 0 && c.dev < NCMAX) g_mb[c.dev][2] += (double)LZG;
     }
     b.base = b.mapped;   // review rel7 M2: part of the base (never given back); ch / fresh keep the handles
     return true;
@@ -2133,7 +2192,7 @@ static void lz_cap_ctx(Engine* E, Card& c, const size_t base[12], size_t keep) {
             b.mapped -= LZG;
             DCHECK(lzd().unmap(b.va + b.mapped, LZG) == CUDA_SUCCESS, "card %d: context cap: unmap failed", c.dev);
             if (x < 0) lzd().release((CUmemGenericAllocationHandle)b.fresh[-1 - x]);
-            if (c.dev >= 0 && c.dev < 3) g_mb[c.dev][2] -= (double)LZG;
+            if (c.dev >= 0 && c.dev < NCMAX) g_mb[c.dev][2] -= (double)LZG;
         }
         b.ch.clear();
         b.fresh.clear();
@@ -2194,7 +2253,7 @@ static void lz_cap_ctx(Engine* E, Card& c, const size_t base[12], size_t keep) {
                 b.mapped -= LZG;
                 DCHECK(lzd().unmap(b.va + b.mapped, LZG) == CUDA_SUCCESS, "card %d: context cap: unmap failed", c.dev);
                 if (x < 0) lzd().release((CUmemGenericAllocationHandle)b.fresh[-1 - x]);
-                if (c.dev >= 0 && c.dev < 3) g_mb[c.dev][2] -= (double)LZG;
+                if (c.dev >= 0 && c.dev < NCMAX) g_mb[c.dev][2] -= (double)LZG;
             }
             b.ch.clear();
             b.fresh.clear();
@@ -2297,7 +2356,8 @@ static bool lz_pool_alloc(Engine* E, Card& c, size_t off) {
         cur = hi;
     }
     big(cur, tot);
-    if (ok && lzd().access(va, tot, c.lz_acc.data(), c.lz_acc.size()) != CUDA_SUCCESS) ok = false;
+    if (ok && !c.lz_acc.empty() && lzd().access(va, tot, c.lz_acc.data(), c.lz_acc.size()) != CUDA_SUCCESS)
+        ok = false;   // [dsv4-nc4-lazyhostx] 空 lz_acc：跳过 SetAccess（同 ②）
     if (!ok) {
         for (auto& [o, b] : done) lzd().unmap(va + o, b);
         for (auto& ch : c.lzc) lzd().release((CUmemGenericAllocationHandle)ch.h);
@@ -2309,7 +2369,7 @@ static bool lz_pool_alloc(Engine* E, Card& c, size_t off) {
     c.dpool = (uint8_t*)(uintptr_t)va;
     c.lz_vmm = true;
     if (lz_zero() & 2) DCK(cudaMemset(c.dpool, 0, tot));
-    if (c.dev >= 0 && c.dev < 3) g_mb[c.dev][g_mtag] += (double)off;
+    if (c.dev >= 0 && c.dev < NCMAX) g_mb[c.dev][g_mtag] += (double)off;
     return true;
 }
 // the pool memory back (the pool is sized again, review r19 M1; nothing lent at load)
@@ -2717,8 +2777,9 @@ static void vram_steal_hook(int k, bool late) {
 #include "gguf_model.h"   // release prep [dsv4-rel-gguf]
 // [dsv4-rel-hostx]: an LL12 receive buffer: device memory with P2P, else mapped pinned host memory (portable: every
 // card stores / polls through the same address over PCIe); zeroed
+static const bool E_xhybrid = getenv("DSV4_XHYBRID") != nullptr;   // [dsv4-nc4-xhybrid] decode 环走 host mapped，prefill 保持 P2P 直连
 static void* xalloc(Engine* E, size_t b) {
-    if (!E->hostx) return dmalloc(b);
+    if (!E->hostx && !E_xhybrid) return dmalloc(b);   // [dsv4-nc4-xhybrid]
     void* h = nullptr;
     DCK(cudaHostAlloc(&h, b, cudaHostAllocPortable | cudaHostAllocMapped));
     memset(h, 0, b);
@@ -2819,8 +2880,27 @@ static void hand_off(Engine* E, Card& c, Card& p, int n) {
     DCK(cudaMemcpyAsync(c.sel, q + o2, b2, cudaMemcpyHostToDevice, c.st));
     DCK(cudaMemcpyAsync(c.cand, q + o3, b3, cudaMemcpyHostToDevice, c.st));
 }
+
+// [dsv4-nc2] prefill PP：偏移版 hand_off（源/目标行偏移 r0，micro-batch A/B 各用独立 event 对）。
+// 仅 P2P 直拷路径（NC=2 hostx=false）；行区间 [r0, r0+n) 与另一 micro-batch 的区间互不重叠。
+static void hand_off_pp(Engine* E, Card& c, Card& p, int n, int r0, cudaEvent_t evP, cudaEvent_t evC) {
+    // [dsv4-nc2 修复 12-16] 偏移 o* 是字节数：h/pre 是 float*、sel 是 int*，指针算术必须先转 char*
+    //（原 c.h + o0 把偏移放大 4 倍：B 段 r0=pa 时 h 偏 1.56 GiB、缓冲仅 800 MiB → 越界踩相邻缓冲）；
+    // cand 是 uint8_t*，本就是字节语义。
+    const size_t ldc = E->o.maxctx / CAND_BS + 1;
+    const size_t b0 = (size_t)n * HC * D * 4, b1 = (size_t)n * HC * 4, b2 = (size_t)n * ITOPK * 4, b3 = (size_t)n * ldc;
+    const size_t o0 = (size_t)r0 * HC * D * 4, o1 = (size_t)r0 * HC * 4, o2 = (size_t)r0 * ITOPK * 4, o3 = (size_t)r0 * ldc;
+    DCK(cudaEventRecord(evP, p.st));
+    DCK(cudaStreamWaitEvent(c.st, evP, 0));
+    DCK(cudaMemcpyAsync((char*)c.h + o0, (const char*)p.h + o0, b0, cudaMemcpyDeviceToDevice, c.st));
+    DCK(cudaMemcpyAsync((char*)c.pre + o1, (const char*)p.pre + o1, b1, cudaMemcpyDeviceToDevice, c.st));
+    DCK(cudaMemcpyAsync((char*)c.sel + o2, (const char*)p.sel + o2, b2, cudaMemcpyDeviceToDevice, c.st));
+    DCK(cudaMemcpyAsync(c.cand + o3, p.cand + o3, b3, cudaMemcpyDeviceToDevice, c.st));
+    DCK(cudaEventRecord(evC, c.st));
+}
+
 static void xzero(Engine* E, void* p, size_t b) {
-    if (E->hostx) memset(p, 0, b);
+    if (E->hostx || E_xhybrid) memset(p, 0, b);   // [dsv4-nc4-xhybrid] host 环用 memset
     else DCK(cudaMemset(p, 0, b));
 }
 // the embedding row of token t as bf16 (the checkpoint's BF16 as is; [dsv4-rel-q8] a GGUF Q8_0 row decoded: int8 x fp16
@@ -2847,7 +2927,7 @@ static void emb_row(const Engine* E, int t, bf16* dst) {
 // allocates its workspace), never inside a prefill; 3 cards (distributed prefill) only. Review pf8 M1: a failure (VRAM)
 // leaves them unset and the prefill keeps one stream
 static void ovl_init(Engine* E) {
-    if (E->cards.size() != 3 || E->o.chunk <= MAXR || !E->o.pdist || !E->asplit) return;
+    if (E->cards.size() < 2 || E->o.chunk <= MAXR || !E->o.pdist || !E->asplit) return;
     for (auto& c : E->cards) {
         DevGuard dg(c.dev);
         if (c.sxc) continue;
@@ -3140,9 +3220,15 @@ Engine* create(const Options& opt) {
     // ---- layer split by memory (estimate): per-layer non-expert bytes + hot experts of the converter's set
     int ndev = 0;
     DCK(cudaGetDeviceCount(&ndev));
-    DCHECK(ndev >= 3, "need 3 GPUs, have %d", ndev);
-    const int NC = 3;
+    DCHECK(ndev >= 2, "need 2 GPUs, have %d", ndev);
+    // [dsv4-nc4] 卡数入口（原 3144 写死 3）：NC = min(NCMAX, 可见卡数)，DSV4_NC 强制 3 或 4。
+    // 仍要求 >= 3：预填充的分片注意力核只实例化了每卡 16 / 24 头两档（见 pfas_ok），2 卡无对应核。
+    int ncreq = NCMAX;
+    if (const char* s = getenv("DSV4_NC")) ncreq = std::max(2, std::min(NCMAX, atoi(s)));
+    const int NC = std::min(ncreq, std::min(ndev, NCMAX));
+    DCHECK(NC >= 2 && NC <= NCMAX, "dsv4 runs on 2..%d cards, %d asked with %d visible", NCMAX, ncreq, ndev);
     E->cards.resize(NC);
+    logf_("cards: %d of %d visible%s\n", NC, ndev, getenv("DSV4_NC") ? " (DSV4_NC)" : "");
     const size_t XB = expert_bytes(XF_FP4);
     std::vector<double> lb(NL), lb0(NL);   // lb0: non-expert part only
     for (int l = 0; l < NL; l++) {
@@ -3187,30 +3273,30 @@ Engine* create(const Options& opt) {
             for (int j = 0; j < NC; j++) {
                 if (j != k && !can_peer(k, j)) all = false;
             }
-        E->asplit = all && !p2p_fail;
+        E->asplit = all && !p2p_fail && !getenv("DSV4_NOASPLIT");   // [dsv4-nc2] 实验开关：头切协议（attn_share/hsplit）是 3/4 卡假设，NC=2 走层切基础路径
         // (GGUF pool mode only: its splits exchange through LL12 receive words and staged copies alone)
-        E->hostx = !E->asplit && NC == 3 && !o.gguf_dir.empty() && !getenv("DSV4_NOHOSTX");
+        E->hostx = !E->asplit && NC >= 3 && !o.gguf_dir.empty() && !getenv("DSV4_NOHOSTX");
         if (E->hostx) E->asplit = true;
-        if (E->hostx && !getenv("DSV4_NOLLGATE")) {   // [dsv4-rel-pollbo]: one poller per block on host words
+        if ((E->hostx || E_xhybrid) && !getenv("DSV4_NOLLGATE")) {   // [dsv4-rel-pollbo]: one poller per block on host words; [dsv4-nc4-xhybrid]
             const int one = 1;
             for (int k = 0; k < NC; k++) {
                 DevGuard dg(E->cards[k].dev);
                 DCK(cudaMemcpyToSymbol(c_llgate, &one, sizeof one));
             }
         }
-        logf_(all && !p2p_fail ? "attention split over the 3 cards (P2P)\n"
-              : E->hostx ? "no P2P between every pair of cards: attention split over the 3 cards through host memory\n"
-                         : "warning: no P2P between every pair of cards: attention split off\n");
+        if (all && !p2p_fail) logf_("attention split over the %d cards (P2P)\n", NC);   // [dsv4-nc4]
+        else if (E->hostx) logf_("no P2P between every pair of cards: attention split over the %d cards through host memory\n", NC);
+        else logf_("warning: no P2P between every pair of cards: attention split off\n");
     }
     // R9 expert split: needs the P2P stores of the attention split; the cb3 tiers (dynamic cb3 pool, static band) stay
     // on the owner card, so it is off with them
     E->xsplit = o.xsplit && E->asplit && !o.band_cb3 && (E->dyn_fp4 || !o.dyn);
     if (o.xsplit && !E->xsplit) logf_("expert split off (needs P2P, FP4 dynamic tier or --dyn 0, no --band-cb3)\n");
-    if (E->xsplit) logf_("hot experts of every layer split over the 3 cards (P2P)\n");
+    if (E->xsplit) logf_("hot experts of every layer split over the %d cards (P2P)\n", NC);
     // R16: the non-FP4 pool (M23 / GGUF packs: every expert has a host copy) spread over the 3 cards, each card running its
     // own pool experts of every layer on a copy of x / ids / w (the R9 X4 / X5 exchanges); results added in routing order
     E->psplit = !E->xsplit && E->asplit && o.dyn && !E->dyn_fp4 && E->pfmt != XF_CB3 && !o.band_cb3 && !getenv("DSV4_NOPSPLIT");
-    if (E->psplit) logf_("pool experts of every layer split over the 3 cards (P2P)\n");
+    if (E->psplit) logf_("pool experts of every layer split over the %d cards (P2P)\n", NC);
     E->borrow = o.borrow && E->xsplit && E->dyn_fp4;
     // R19 [dsv4-r19-pool]: the split M23 / GGUF pool lends its tail to long prefills (every expert has a host copy)
     E->gborrow = o.borrow && !E->borrow && E->psplit && !getenv("DSV4_NOGBORROW");
@@ -3218,7 +3304,7 @@ Engine* create(const Options& opt) {
     g_pfxa_bytes = 0;
     // review pf12 M1: only where the prefetch can run (pfx_on's static conditions); E_pfx_max = DSV4_PFX_MAX > 0
     const bool pfx_can = !getenv("DSV4_NOPFX") && !(getenv("DSV4_PFX_MAX") && atoi(getenv("DSV4_PFX_MAX")) <= 0) &&
-                         o.pdist && E->asplit && E->cards.size() == 3 && !E->hostx && !getenv("DSV4_NOLB") &&
+                         o.pdist && E->asplit && E->cards.size() >= 2 && !E->hostx && !getenv("DSV4_NOLB") &&
                          !getenv("DSV4_PDCHK");
     if (E->gborrow && E->gg && E_pfxb_n > 0 && pfx_can) {   // [dsv4-pf12-pfxb]
         size_t mx = 0;
@@ -3228,7 +3314,7 @@ Engine* create(const Options& opt) {
               E_pfxb_n, g_pfxa_bytes / 1e9, E_pfxb_min);
     }
     // [dsv4-rel-hostx]: through host memory the head split needs the Q8_0 head (whole-row copies, no remote stores)
-    E->hsplit = o.hsplit && E->asplit && (!E->hostx || !o.gguf_model.empty());
+    E->hsplit = o.hsplit && E->asplit && NC >= 2 && (!E->hostx || !o.gguf_model.empty());   // [dsv4-nc2] 汇聚 two-peers 假设，2 卡先禁（head 全在最后卡）
     if (o.borrow && !E->borrow && !E->gborrow) logf_("workspace borrowing off (needs the expert split and the FP4 dynamic tier)\n");   // r9 L5
     if (o.hsplit && !E->hsplit) logf_("output head split off (needs P2P between every pair)\n");
     ldtl("peer setup");   // R24 [dsv4-r24-load] load timeline
@@ -3274,7 +3360,10 @@ Engine* create(const Options& opt) {
         bool allp = !p2p_fail;
         for (int k = 0; k < NC; k++)
             for (int j = 0; j < NC; j++) allp = allp && (j == k || can_peer(k, j));
-        E->lz = E->gg && E->psplit && o.dyn && o.maxctx > lz_base_ctx() && !getenv("DSV4_NOCTXLAZY") && lzd().ok && allp;
+        // [dsv4-nc4-lazyhostx] rel7 M4 的失败点（跨卡 memcpy VMM→VMM）已被 r10 M2 的 via_x1 移除：attn_split 下
+    // 广播走 LL12（hostx 时 rx 环是 portable mapped host 内存），attn kernel 只读本卡 ckv——VMM 页全程只被
+    // 属主卡访问，hostx 下允许 lazy（2026-12-14 主人令，实测验证后合入）
+    E->lz = E->gg && E->psplit && o.dyn && o.maxctx > lz_base_ctx() && !getenv("DSV4_NOCTXLAZY") && lzd().ok && (allp || E->hostx);
         // [dsv4-rel8-ctxdef] the server's default context (no --max-ctx): the lazy reservation serves it for free; the
         // static one maps every position at load, so the default is ctx_static there (an explicit --max-ctx always wins)
         if (o.ctx_static > 0) {
@@ -3322,7 +3411,8 @@ Engine* create(const Options& opt) {
             }
         }
         if (!E->lz && !allp && E->gg && o.maxctx > lz_base_ctx() && !getenv("DSV4_NOCTXLAZY"))
-            logf_("context reservation: static for all %d positions (the lazy one needs peer access between every pair of cards)\n", o.maxctx);
+            logf_("context reservation: static for all %d positions (the lazy one needs %s)\n", o.maxctx,
+              E->hostx ? "the GGUF split pool and the dynamic tier" : "peer access between every pair of cards");
         if (E->lz) {
             const int bc = lz_base_ctx();
             for (int s = 0; s < 4; s++)
@@ -3479,7 +3569,7 @@ Engine* create(const Options& opt) {
             c.ones = (float*)dmalloc(C * 4);
             DCK(cudaMemcpy(c.ones, one.data(), C * 4, cudaMemcpyHostToDevice));
         }
-        c.deq_elems = (size_t)4096 * 8192;
+        c.deq_elems = (size_t)4096 * 16384;   // [dsv4-nc2] 32 头/卡的 attn split 反量化 ~56.6M > 33.5M（16 头账）
         if (!bw) {   // prefill only
             c.deq = (bf16*)dmalloc(c.deq_elems * 2);
             c.w13 = (bf16*)dmalloc((size_t)2 * INTER * D * 2);
@@ -3491,6 +3581,8 @@ Engine* create(const Options& opt) {
             DCK(cudaEventCreateWithFlags(&c.st_free[i], cudaEventDisableTiming));
         }
         DCK(cudaEventCreateWithFlags(&c.ev, cudaEventDisableTiming));
+        DCK(cudaEventCreateWithFlags(&c.ev2, cudaEventDisableTiming));   // [dsv4-nc2]
+        DCK(cudaEventCreateWithFlags(&c.ev2b, cudaEventDisableTiming));   // [dsv4-nc2]
         DCK(cudaEventCreateWithFlags(&c.ev_dyn, cudaEventDisableTiming));
         DCK(cudaEventCreateWithFlags(&c.ev_brw, cudaEventDisableTiming));
         DCK(cudaEventCreateWithFlags(&c.ev_route, cudaEventDisableTiming));
@@ -3640,60 +3732,70 @@ Engine* create(const Options& opt) {
         std::vector<double> pre(NL + 1, 0);
         for (int l = 0; l < NL; l++) pre[l + 1] = pre[l] + lb[l];
         double best = -1e30;
-        int ba = 1, bb = 2;
+        // [dsv4-nc4] 层切分推广到 NC-1 个切点 bc[1..NC-1]（bc[0]=0、bc[NC]=NL；原 3643 的 ba/bb 就是 bc[1]/bc[2]）
+        int bc[NCMAX + 1];
+        for (int k = 0; k <= NC; k++) bc[k] = k * NL / NC;
         const bool per_layer = pre[NL] - std::accumulate(lb0.begin(), lb0.end(), 0.0) < 1e9;   // must-resident < 1 GB
         // review r8 M1: the attention-split correction of a card holding L layers (owner share 32.7 MB of the 117.4 MB the
         // estimate counts per own layer, 42.3 MB of every other layer, + 124 MB staging and rings)
         auto acorr = [&](int L) { return E->asplit ? 124e6 + 42.3e6 * (NL - L) - (117.4e6 - 32.7e6) * L : 0.0; };
-        auto search = [&] {   // DSpark: its target layers 37..39 must sit on the last card (y <= DS_T0)
-            best = -1e30;
-            for (int x = 1; x < NL - 1; x++)
-                for (int y = x + 1; y < (o.dspark ? DS_T0 + 1 : NL); y++) {
-                    const double c0 = cap[0] - acorr(x), c1 = cap[1] - acorr(y - x), c2 = cap[2] - acorr(NL - y);
-                    double m = std::min({c0 - pre[x], c1 - (pre[y] - pre[x]), c2 - (pre[NL] - pre[y])});
-                    if (per_layer)   // no must-resident set (every expert has a host copy): the pools are per layer,
-                        m = std::min({(c0 - pre[x]) / x, (c1 - (pre[y] - pre[x])) / (y - x),   // so balance
-                                      (c2 - (pre[NL] - pre[y])) / (NL - y)});                    // slots per layer (R7-6)
-                    if (m > best) {
-                        best = m;
-                        ba = x;
-                        bb = y;
-                    }
-                }
+        auto eval_cut = [&](const int* cc) {   // [dsv4-nc4] 一组切点的最小 spare（NC=3 时与原 c0/c1/c2 逐项相同）
+            double m = 1e30;
+            for (int k = 0; k < NC; k++) {
+                const int L = cc[k + 1] - cc[k];
+                const double s = cap[k] - acorr(L) - (pre[cc[k + 1]] - pre[cc[k]]);
+                m = std::min(m, per_layer ? s / L : s);
+            }
+            return m;
         };
-        search();
+        // [dsv4-nc4] 穷举 NC-1 个切点：每段至少 1 层，DSpark 时最后一个切点 <= DS_T0（target layers 留在最后一卡）。
+        // 扫描顺序与原来的双层循环一致（前段先小后大），NC=3 的解与原实现逐位相同；NC=4 是 C(39,3)≈9.9k 次，可忽略。
+        int cl[NCMAX + 1];
+        cl[0] = 0;
+        auto rec = [&](auto&& self, int k, int from) -> void {
+            const int hi_last = o.dspark ? DS_T0 : NL - 1;   // 每次现算：DSpark 关掉后范围要放开（同原 search()）
+            const int to = k == NC - 1 ? hi_last : NL - (NC - k);
+            for (int x = from; x <= to; x++) {
+                cl[k] = x;
+                if (k == NC - 1) {
+                    cl[NC] = NL;
+                    const double m = eval_cut(cl);
+                    if (m > best) { best = m; for (int t = 1; t < NC; t++) bc[t] = cl[t]; }
+                } else self(self, k + 1, x + 1);
+            }
+        };
+        rec(rec, 1, 1);   // [dsv4-nc4] 原 search()
         auto take_placement = [&] {   // the earlier run's split too (review M3: same layout across restarts)
             if (o.placement_in.empty()) return;
             Json pj = Json::parse(rd_file(o.placement_in));
-            if (pj.has("split")) {
-                ba = (int)pj["split"][0].i();
-                bb = (int)pj["split"][1].i();
-                best = std::min({cap[0] - acorr(ba) - pre[ba], cap[1] - acorr(bb - ba) - (pre[bb] - pre[ba]),
-                                 cap[2] - acorr(NL - bb) - (pre[NL] - pre[bb])});
+            // [dsv4-nc4] split 现在是 NC-1 个切点；卡数与文件不符（含旧的 2 元组配 4 卡）就忽略、自己再搜一遍
+            if (pj.has("split") && pj["split"].arr.size() == (size_t)(NC - 1)) {
+                for (int k = 1; k < NC; k++) bc[k] = (int)pj["split"][k - 1].i();
+                bc[0] = 0;
+                bc[NC] = NL;
+                best = eval_cut(bc);
             }
         };
         take_placement();
         double ne_last = 0;
-        for (int l = bb; l < NL; l++) ne_last += lb0[l];
+        for (int l = bc[NC - 1]; l < NL; l++) ne_last += lb0[l];
         // review r6 M4 / r7 M5: the drafter leaves the last card less than 1 GB for expert slots beyond its non-expert
         // layers (must-resident experts may degrade to the lane, the drafter may not), or a loaded split puts a DSpark
         // target layer (37..39) off the last card: the model runs, DSpark off
-        if (o.dspark && (cap[NC - 1] - acorr(NL - bb) - ne_last < 1e9 || bb > DS_T0)) {
+        if (o.dspark && (cap[NC - 1] - acorr(NL - bc[NC - 1]) - ne_last < 1e9 || bc[NC - 1] > DS_T0)) {   // [dsv4-nc4]
             logf_("warning: DSpark needs %.2f GB on card %d that is not there (left for experts %.2f GB, split at %d): DSpark off\n",
-                  dspark_bytes(o) / 1e9, NC - 1, (cap[NC - 1] - ne_last) / 1e9, bb);
+                  dspark_bytes(o) / 1e9, NC - 1, (cap[NC - 1] - ne_last) / 1e9, bc[NC - 1]);
             E->o.dspark = 0;
             cap[NC - 1] += dspark_bytes(o);
-            search();
+            best = -1e30;
+            rec(rec, 1, 1);   // [dsv4-nc4] DSpark 关掉后重搜（原 search()）
             take_placement();
         }
-        E->cards[0].l0 = 0;
-        E->cards[0].l1 = E->cards[1].l0 = ba;
-        E->cards[1].l1 = E->cards[2].l0 = bb;
-        E->cards[2].l1 = NL;
+        for (int k = 0; k < NC; k++) { E->cards[k].l0 = bc[k]; E->cards[k].l1 = bc[k + 1]; }   // [dsv4-nc4] 原 cards[0..2] 手赋
         for (int k = 0; k < NC; k++) {
             Card& c = E->cards[k];
             for (int l = c.l0; l < c.l1; l++) E->L[l].card = k;
-            double ld = (k == 0 ? pre[ba] : k == 1 ? pre[bb] - pre[ba] : pre[NL] - pre[bb]);
+            double ld = pre[bc[k + 1]] - pre[bc[k]];   // [dsv4-nc4]
             logf_("card %d: layers %d..%d, free %.2f GB, planned non-expert + must-resident %.2f GB, spare %.2f GB\n",
                   k, c.l0, c.l1 - 1, cap[k] / 1e9, ld / 1e9, (cap[k] - ld) / 1e9);
         }
@@ -3841,10 +3943,22 @@ Engine* create(const Options& opt) {
             f.s = ds;
             return f;
         };
-        const int NNr[3] = {1696, 1728, 1696};
+        // [dsv4-nc4] 分片按 NC 生成（原 3844/3855 写死 NNr={1696,1728,1696}、owner 2 组 / 其余 3 组）：
+        //   head 组：owner 拿 floor(OG/NC)，其余 NC-1 张均分剩下的 → NC=3 {2,3,3}（16/24/24 头），NC=4 {2,2,2,2}（16 头/卡）
+        //   wo_b 行：以 32 行（一个 FP8 scale 块，见 rows() 的 nr/32）为单位均分 D，余数给 i==1 → NC=3 {1696,1728,1696}（与今逐位同），NC=4 1280x4
+        int NNr[NCMAX], NGr[NCMAX];
+        {
+            const int u = D / 32, ub = u / NC, ur = u % NC;
+            for (int i = 0; i < NC; i++) NNr[i] = (ub + (i >= 1 && i <= ur ? 1 : 0)) * 32;
+            const int og0 = OG / NC, rest = NC > 1 ? OG - og0 : OG, qg = NC > 1 ? rest / (NC - 1) : OG, rg = NC > 1 ? rest % (NC - 1) : 0;
+            for (int i = 0; i < NC; i++) NGr[i] = i == 0 ? og0 : qg + (i - 1 < rg ? 1 : 0);
+            int srows = 0, sg = 0;
+            for (int i = 0; i < NC; i++) { srows += NNr[i]; sg += NGr[i]; }
+            DCHECK(srows == D && sg == OG, "[dsv4-nc4] attention shares: %d rows / %d groups over %d cards", srows, sg, NC);
+        }
         for (int l = 0; l < NL; l++) {
             Layer& W = E->L[l];
-            int order[3] = {W.card, -1, -1}, q = 1;
+            int order[NCMAX] = {W.card, -1, -1, -1}, q = 1;   // [dsv4-nc4]
             for (int k = 0; k < NC; k++)
                 if (k != W.card) order[q++] = k;
             int g0 = 0, n0 = 0;
@@ -3852,7 +3966,7 @@ Engine* create(const Options& opt) {
                 const int k = order[i];
                 Layer::AShare& A = W.ash[k];
                 A.g0 = g0;
-                A.ng = i == 0 ? 2 : 3;
+                A.ng = NGr[i];   // [dsv4-nc4] 原 i == 0 ? 2 : 3
                 A.n0 = n0;
                 A.nn = NNr[i];
                 g0 += A.ng;
@@ -3867,6 +3981,7 @@ Engine* create(const Options& opt) {
                 else {
                     A.sink = up_f32(st.get(a + "attn_sink"));
                     A.ring = (bf16*)dmalloc((size_t)ARING * HD * 2);
+                    A.ring1 = (bf16*)dmalloc((size_t)ARING * HD * 2);   // [dsv4-conc-p1] slot 1 的对端环
                 }
             }
             DCHECK(g0 == OG && n0 == D, "attention shares");
@@ -3924,7 +4039,7 @@ Engine* create(const Options& opt) {
             DCK(cudaMemcpy(E->head, h.data, h.nbytes, cudaMemcpyHostToDevice));
         }
         E->fnorm = up_f32(st.get("norm.weight"));
-        for (size_t k = 0; k < E->cards.size() && k < 3; k++) {
+        for (size_t k = 0; k < E->cards.size(); k++) {
             DevGuard dg(E->cards[k].dev);
             DCK(cudaEventCreateWithFlags(&E->ev_probe[k], cudaEventDisableTiming));
         }
@@ -4453,7 +4568,7 @@ Engine* create(const Options& opt) {
                         cudaGetLastError();
                         if (got) {
                             c.dpool = (uint8_t*)pp;
-                            if (c.dev >= 0 && c.dev < 3) g_mb[c.dev][g_mtag] += (double)std::max<size_t>(off, 1);
+                            if (c.dev >= 0 && c.dev < NCMAX) g_mb[c.dev][g_mtag] += (double)std::max<size_t>(off, 1);
                         }
                     }
                     if (!got) {   // [kb-dsv4-load] the VRAM went to another process since the sizing: size again, smaller
@@ -5250,7 +5365,11 @@ Engine* create(const Options& opt) {
                        l, e);
         if (!o.placement_out.empty()) {
             FILE* f = fopen(o.placement_out.c_str(), "w");
-            fprintf(f, "{\"split\": [%d, %d], \"resident\": [", E->cards[0].l1, E->cards[1].l1);
+            {   // [dsv4-nc4] split 数组写成 NC-1 个切点（原来只有 0/1 两卡的 l1）
+                std::string ss;
+                for (int k = 0; k + 1 < (int)E->cards.size(); k++) ss += (k ? ", " : "") + std::to_string(E->cards[k].l1);
+                fprintf(f, "{\"split\": [%s], \"resident\": [", ss.c_str());
+            }
             for (int l = 0; l < NL; l++) {
                 fprintf(f, "%s[", l ? ", " : "");
                 bool first = true;
@@ -5403,9 +5522,9 @@ Engine* create(const Options& opt) {
         // measured the mix slower (verify passes' lane +12-30 %, unexplained)
         E->graph = getenv("DSV4_NOGRAPH") == nullptr && E->enq_thread && E->eg_nvme &&
                    (!E->dspark || getenv("DSV4_DSGRAPH") != nullptr) && o.dump.empty() &&
-                   E->asplit && E->cards.size() == 3;
+                   E->asplit && E->cards.size() >= 2;
         if (getenv("DSV4_NOGRAPH") == nullptr && !E->graph)
-            logf_("step graph off (needs the enqueue thread, NVMe Engram rows, the attention split over 3 cards)\n");
+            logf_("step graph off (needs the enqueue thread, NVMe Engram rows, the attention split over the cards)\n");
         if (E->graph) logf_("decode step as one CUDA graph over the cards (captured one step ahead)\n");
         E->graph_cfg = E->graph;
         DCK(cudaHostAlloc((void**)&E->h_tok, 64, cudaHostAllocPortable));
@@ -5454,7 +5573,7 @@ Engine* create(const Options& opt) {
           getenv("DSV4_CPU_ISA") ? " (DSV4_CPU_ISA)" : "");
     // [dsv4-pf2-cpu]: workers on the lane's CPUs 1 .. t - 1 (idle during a prefill; they block between runs: review cpu
     // H1), DSV4_CPUPF_SMT=1: + their siblings; only where moe_prefill can use them (distributed prefill on 3 cards)
-    if (pfcpu_on(E) && o.pdist && E->asplit && E->cards.size() == 3 && o.chunk > MAXR) {
+    if (pfcpu_on(E) && o.pdist && E->asplit && E->cards.size() >= 2 && o.chunk > MAXR) {
         const int t = o.cpu_threads, np = (int)sysconf(_SC_NPROCESSORS_ONLN);
         std::vector<int> cpus;
         for (int k = 1; k < t && k < np; k++) cpus.push_back(k);
@@ -5728,6 +5847,10 @@ static int kv_pick(Engine* E, int si, int self) {
     }
     return best;
 }
+// [dsv4-conc-p2] 双激活的 compressed K/V 分区：每条活跃序列独占 [s·half, (s+1)·half) 的页（half = kvP/2）。
+// 分区是"两 run 不重叠"的硬保证：增长只会撞到分区边界（抛 CtxNoRoom，由调度回退时间切片），永不静默踩另一条序列。
+static inline int dual_part_pages(const Engine* E, int si) { return E->kvP[si] / 2; }
+static inline int dual_part_base(const Engine* E, int si, int slot) { return (slot == 1) ? E->kvP[si] / 2 : 0; }
 static void kv_dev_sync(Engine* E) {
     for (auto& c : E->cards) {
         DevGuard dg(c.dev);
@@ -6369,13 +6492,29 @@ static void kv_reserve_rows(Engine* E, const int rows[4]) {
         if (fresh && fits) lz_shrink(E, E->lz_seed, false);   // [dsv4-rel8-giveback] no synchronous expert restore here; --tier-reset: no hold (re-review M1)
         for (int si = 0; si < 4; si++) {
             const int need = std::min(E->kvcap[si], (std::max(rows[si], 1) + KVPG - 1) / KVPG);
-            top[si] = (E->ares[si] ? E->ab[si] : kv_pick(E, si, 0)) + need;
+            top[si] = (E->ares[si] ? E->ab[si] : (E->dual ? dual_part_base(E, si, cur_slot(E)) : kv_pick(E, si, 0))) + need;
         }
         if (!lz_ensure(E, top, rows[3]))   // [kb-dsv4-ctxgrow] the request fails, the engine goes on (was a DCHECK abort)
             throw CtxNoRoom("context of " + std::to_string(rows[3]) + " positions: no VRAM for its K/V (a smaller --max-ctx avoids it)");
     }
     for (int si = 0; si < 4; si++) {
         const int need = std::min(E->kvcap[si], (std::max(rows[si], 1) + KVPG - 1) / KVPG);
+        if (E->dual) {   // [dsv4-conc-p2] 分区：每条活跃序列的 run 从固定的分区起头，增长不越过分区
+            const int pb = dual_part_base(E, si, cur_slot(E)), cap = dual_part_pages(E, si);
+            if (need > cap)   // 两条序列的 ctx 之和放不下 → 请求方回退时间切片（server 的容量门依据）
+                throw CtxNoRoom("dual active: a context of " + std::to_string(rows[3]) +
+                                " positions does not fit the half K/V pool (" + std::to_string(cap * KVPG * 2) + " positions)");
+            if (E->ares[si] == 0 && E->ab[si] != pb) {
+                E->ab[si] = pb;
+                rebind = true;
+            }
+            DCHECK(E->ares[si] == 0 || E->ab[si] == pb, "dual active: a run of slot %d left its partition (base %d vs %d)",
+                   cur_slot(E), E->ab[si], pb);
+            if (need <= E->ares[si]) continue;
+            kv_claim(E, si, pb + E->ares[si], need - E->ares[si]);
+            E->ares[si] = need;
+            continue;
+        }
         if (need <= E->ares[si]) continue;
         if (E->ares[si] == 0) {
             const int b = kv_pick(E, si, 0);
@@ -6417,6 +6556,7 @@ void reset(Engine* E) {
     seq_stats_flush(E);
     E->nfwd++;
     E->pos = 0;
+    if (!E->dual) E->active_slot_pair = 0;   // [dsv4-conc-p2] 双激活下 reset 只清本槽，槽位保持
     E->cone_min = 0;   // [dsv4-pf15-cone]
     E->xcone_prev = false;   // [dsv4-xcall]
     E->xpend_until = 0;
@@ -6438,6 +6578,331 @@ void reset(Engine* E) {
     E->snap_req = E->snap_pos = -1;   // [dsv4-srv-pesnap]
     E->sv_pass = -1;
 }
+
+// ---------------------------------------------------------------- [dsv4-conc-p2] 双激活：状态影子与换槽（P2-A）
+// 只清序列字段、不动 KV 池与其他槽：双激活装载被动槽时不能走 reset()（它 kv_release 当前槽的 run）。
+static void seq_clear_fields(Engine* E) {
+    E->nfwd++;   // 捕获图/预取以 nfwd 为代数：换序列必须失效
+    E->pos = 0;
+    E->cone_min = 0;
+    E->xcone_prev = false;
+    E->xpend_until = 0;
+    E->have_draft = false;
+    E->mh_n = 0;
+    E->ds_plain = E_dsplainstart;
+    E->ds_probe = false;
+    E->lk_hold = 0;
+    E->ds_cnt = 0;
+    E->ds_ms_spec = 0;
+    E->ds_wms = E->ds_wtok = 0;
+    E->ds_lam = 0;
+    E->ds_ms_plain = E_dsplainstart ? 0 : E->ds_prior;
+    E->toks.clear();
+    for (int s = 0; s < 4; s++) E->tail_n[s] = E->tc[s] = 0;
+    E->snap_req = E->snap_pos = -1;
+    E->sv_pass = -1;
+}
+// E -> ss[s]（同步点：装载/存盘/park；toks 也拷贝，E 保持有效）
+static void slot_state_store(Engine* E, int s) {
+    Engine::SeqState& q = E->ss[s];
+    q.toks = E->toks;
+    q.pos = E->pos;
+    q.cone_min = E->cone_min;
+    q.xpend_until = E->xpend_until;
+    q.xcone_prev = E->xcone_prev;
+    q.have_draft = E->have_draft;
+    q.mh39_done = E->mh39_done;
+    q.snap_req = E->snap_req;
+    q.snap_pos = E->snap_pos;
+    q.snap_cone = E->snap_cone;
+    for (int i = 0; i < 4; i++) q.snap_got[i] = E->snap_got[i];
+    q.mh_pos0 = E->mh_pos0;
+    q.mh_n = E->mh_n;
+    for (int i = 0; i < 4; i++) {
+        q.sv_base[i] = E->sv_base[i];
+        q.sv_m[i] = E->sv_m[i];
+        q.sv_pb[i] = E->sv_pb[i];
+        q.sv_pm[i] = E->sv_pm[i];
+        q.tc[i] = E->tc[i];
+        q.tail_n[i] = E->tail_n[i];
+        q.ab[i] = E->ab[i];
+        q.ares[i] = E->ares[i];
+    }
+    q.sv_pass = E->sv_pass;
+    q.ds_plain = E->ds_plain;
+    q.ds_probe = E->ds_probe;
+    q.ds_cnt = E->ds_cnt;
+    q.lk_hold = E->lk_hold;
+    q.ds_ms_spec = E->ds_ms_spec;
+    q.ds_ms_plain = E->ds_ms_plain;
+    q.ds_wms = E->ds_wms;
+    q.ds_wtok = E->ds_wtok;
+    q.ds_lam = E->ds_lam;
+    q.st_vec = E->st_vec;
+    q.st_mode = E->st_mode;
+    q.st_lo = E->st_lo;
+    q.st_hi = E->st_hi;
+    q.st_sc = E->st_sc;
+    for (int i = 0; i < 8; i++) {
+        q.drafts[i] = E->drafts[i];
+        q.dconf[i] = E->dconf[i];
+    }
+    for (int i = 0; i < 16; i++) q.dstat[i] = E->dstat[i];
+    E->slot_ready[s] = true;
+}
+// ss[s] -> E（同步点；toks 拷贝。换槽走 slot_states_swap 的 O(1) 路径）
+static void slot_state_load(Engine* E, int s) {
+    const Engine::SeqState& q = E->ss[s];
+    E->toks = q.toks;
+    E->pos = q.pos;
+    E->cone_min = q.cone_min;
+    E->xpend_until = q.xpend_until;
+    E->xcone_prev = q.xcone_prev;
+    E->have_draft = q.have_draft;
+    E->mh39_done = q.mh39_done;
+    E->snap_req = q.snap_req;
+    E->snap_pos = q.snap_pos;
+    E->snap_cone = q.snap_cone;
+    for (int i = 0; i < 4; i++) E->snap_got[i] = q.snap_got[i];
+    E->mh_pos0 = q.mh_pos0;
+    E->mh_n = q.mh_n;
+    for (int i = 0; i < 4; i++) {
+        E->sv_base[i] = q.sv_base[i];
+        E->sv_m[i] = q.sv_m[i];
+        E->sv_pb[i] = q.sv_pb[i];
+        E->sv_pm[i] = q.sv_pm[i];
+        E->tc[i] = q.tc[i];
+        E->tail_n[i] = q.tail_n[i];
+        E->ab[i] = q.ab[i];
+        E->ares[i] = q.ares[i];
+    }
+    E->sv_pass = q.sv_pass;
+    E->ds_plain = q.ds_plain;
+    E->ds_probe = q.ds_probe;
+    E->ds_cnt = q.ds_cnt;
+    E->lk_hold = q.lk_hold;
+    E->ds_ms_spec = q.ds_ms_spec;
+    E->ds_ms_plain = q.ds_ms_plain;
+    E->ds_wms = q.ds_wms;
+    E->ds_wtok = q.ds_wtok;
+    E->ds_lam = q.ds_lam;
+    E->st_vec = q.st_vec;
+    E->st_mode = q.st_mode;
+    E->st_lo = q.st_lo;
+    E->st_hi = q.st_hi;
+    E->st_sc = q.st_sc;
+    for (int i = 0; i < 8; i++) {
+        E->drafts[i] = q.drafts[i];
+        E->dconf[i] = q.dconf[i];
+    }
+    for (int i = 0; i < 16; i++) E->dstat[i] = q.dstat[i];
+}
+// 跨 pass 的小状态缓冲按槽绑定（slot 0 = 原指针，单序列逐位不变）
+static void slot_bufs_bind(Engine* E, int s) {
+    for (auto& c : E->cards) {
+        for (int si = 0; si < 4; si++) {
+            c.tail_kv[si] = c.sb[s].tail_kv[si];
+            c.tail_sc[si] = c.sb[s].tail_sc[si];
+            c.snap_kv[si] = c.sb[s].snap_kv[si];
+            c.snap_sc[si] = c.sb[s].snap_sc[si];
+            c.sv_kv[si] = c.sb[s].sv_kv[si];
+            c.sv_sc[si] = c.sb[s].sv_sc[si];
+        }
+        c.d_mh = c.sb[s].d_mh;
+    }
+}
+// 换槽：把当前（a）换出到 ss[a]，再换入 ss[b]；toks 交换 O(1)，其余为标量赋值（不搬 GPU 数据）
+static void slot_states_swap(Engine* E, int a, int b) {
+    Engine::SeqState& A = E->ss[a];
+    Engine::SeqState& B = E->ss[b];
+    A.toks.swap(E->toks);   // 换出 a：E 的 toks 进 A
+    A.pos = E->pos;
+    A.cone_min = E->cone_min;
+    A.xpend_until = E->xpend_until;
+    A.xcone_prev = E->xcone_prev;
+    A.have_draft = E->have_draft;
+    A.mh39_done = E->mh39_done;
+    A.snap_req = E->snap_req;
+    A.snap_pos = E->snap_pos;
+    A.snap_cone = E->snap_cone;
+    for (int i = 0; i < 4; i++) A.snap_got[i] = E->snap_got[i];
+    A.mh_pos0 = E->mh_pos0;
+    A.mh_n = E->mh_n;
+    for (int i = 0; i < 4; i++) {
+        A.sv_base[i] = E->sv_base[i];
+        A.sv_m[i] = E->sv_m[i];
+        A.sv_pb[i] = E->sv_pb[i];
+        A.sv_pm[i] = E->sv_pm[i];
+        A.tc[i] = E->tc[i];
+        A.tail_n[i] = E->tail_n[i];
+        A.ab[i] = E->ab[i];
+        A.ares[i] = E->ares[i];
+    }
+    A.sv_pass = E->sv_pass;
+    A.ds_plain = E->ds_plain;
+    A.ds_probe = E->ds_probe;
+    A.ds_cnt = E->ds_cnt;
+    A.lk_hold = E->lk_hold;
+    A.ds_ms_spec = E->ds_ms_spec;
+    A.ds_ms_plain = E->ds_ms_plain;
+    A.ds_wms = E->ds_wms;
+    A.ds_wtok = E->ds_wtok;
+    A.ds_lam = E->ds_lam;
+    A.st_vec = E->st_vec;
+    A.st_mode = E->st_mode;
+    A.st_lo = E->st_lo;
+    A.st_hi = E->st_hi;
+    A.st_sc = E->st_sc;
+    for (int i = 0; i < 8; i++) {
+        A.drafts[i] = E->drafts[i];
+        A.dconf[i] = E->dconf[i];
+    }
+    for (int i = 0; i < 16; i++) A.dstat[i] = E->dstat[i];
+    B.toks.swap(E->toks);   // 换入 b：B 的 toks 进 E
+    E->pos = B.pos;
+    E->cone_min = B.cone_min;
+    E->xpend_until = B.xpend_until;
+    E->xcone_prev = B.xcone_prev;
+    E->have_draft = B.have_draft;
+    E->mh39_done = B.mh39_done;
+    E->snap_req = B.snap_req;
+    E->snap_pos = B.snap_pos;
+    E->snap_cone = B.snap_cone;
+    for (int i = 0; i < 4; i++) E->snap_got[i] = B.snap_got[i];
+    E->mh_pos0 = B.mh_pos0;
+    E->mh_n = B.mh_n;
+    for (int i = 0; i < 4; i++) {
+        E->sv_base[i] = B.sv_base[i];
+        E->sv_m[i] = B.sv_m[i];
+        E->sv_pb[i] = B.sv_pb[i];
+        E->sv_pm[i] = B.sv_pm[i];
+        E->tc[i] = B.tc[i];
+        E->tail_n[i] = B.tail_n[i];
+        E->ab[i] = B.ab[i];
+        E->ares[i] = B.ares[i];
+    }
+    E->sv_pass = B.sv_pass;
+    E->ds_plain = B.ds_plain;
+    E->ds_probe = B.ds_probe;
+    E->ds_cnt = B.ds_cnt;
+    E->lk_hold = B.lk_hold;
+    E->ds_ms_spec = B.ds_ms_spec;
+    E->ds_ms_plain = B.ds_ms_plain;
+    E->ds_wms = B.ds_wms;
+    E->ds_wtok = B.ds_wtok;
+    E->ds_lam = B.ds_lam;
+    E->st_vec = B.st_vec;
+    E->st_mode = B.st_mode;
+    E->st_lo = B.st_lo;
+    E->st_hi = B.st_hi;
+    E->st_sc = B.st_sc;
+    for (int i = 0; i < 8; i++) {
+        E->drafts[i] = B.drafts[i];
+        E->dconf[i] = B.dconf[i];
+    }
+    for (int i = 0; i < 16; i++) E->dstat[i] = B.dstat[i];
+}
+// 开启/关闭双激活。返回 0 = 成功；-4 = 与单序列 step graph 互斥；-5 = 当前槽有活跃序列（关不掉）；
+// 分配失败/不支持的组合由调用方（server）先判（eg_nvme / sampling / pipe）。
+int dual_enable(Engine* E, bool on) {
+    if (on) {
+        if (E->dual) return 0;
+        if (E->graph) return -4;   // graph 捕获绑定单序列缓冲：双激活下必须关（P2-B 再谈双图）
+        if (E->pos > 0) return -6;   // 还有活跃序列：先 park/reset，再开双激活（分区从新序列起算）
+        for (auto& c : E->cards) {   // slot 0 = 现有指针（原位不动）
+            for (int si = 0; si < 4; si++) {
+                c.sb[0].tail_kv[si] = c.tail_kv[si];
+                c.sb[0].tail_sc[si] = c.tail_sc[si];
+                c.sb[0].snap_kv[si] = c.snap_kv[si];
+                c.sb[0].snap_sc[si] = c.snap_sc[si];
+                c.sb[0].sv_kv[si] = c.sv_kv[si];
+                c.sb[0].sv_sc[si] = c.sv_sc[si];
+            }
+            c.sb[0].d_mh = c.d_mh;
+        }
+        size_t bytes = 0;   // slot 1 的跨 pass 小状态（每卡 ~176 KB，末卡 + d_mh 7.9 MB）
+        for (auto& c : E->cards) {
+            DevGuard dg(c.dev);   // 缓冲必须落在该卡上（dmalloc/cudaMemset 用当前设备）
+            for (int si = 0; si < 4; si++) {
+                c.sb[1].tail_kv[si] = (float*)dmalloc(HD * 4);
+                c.sb[1].tail_sc[si] = (float*)dmalloc(HD * 4);
+                c.sb[1].snap_kv[si] = (float*)dmalloc(HD * 4);
+                c.sb[1].snap_sc[si] = (float*)dmalloc(HD * 4);
+                DCK(cudaMemset(c.sb[1].tail_kv[si], 0, HD * 4));
+                DCK(cudaMemset(c.sb[1].tail_sc[si], 0, HD * 4));
+                DCK(cudaMemset(c.sb[1].snap_kv[si], 0, HD * 4));
+                DCK(cudaMemset(c.sb[1].snap_sc[si], 0, HD * 4));
+                bytes += HD * 4 * 4;
+                if (E->o.dspark) {
+                    c.sb[1].sv_kv[si] = (float*)dmalloc((size_t)(MAXR + 1) * HD * 4);
+                    c.sb[1].sv_sc[si] = (float*)dmalloc((size_t)(MAXR + 1) * HD * 4);
+                    DCK(cudaMemset(c.sb[1].sv_kv[si], 0, (size_t)(MAXR + 1) * HD * 4));
+                    DCK(cudaMemset(c.sb[1].sv_sc[si], 0, (size_t)(MAXR + 1) * HD * 4));
+                    bytes += (size_t)(MAXR + 1) * HD * 4 * 2;
+                }
+            }
+            if (E->o.dspark && &c == &E->cards.back()) {
+                c.sb[1].d_mh = (float*)dmalloc((size_t)WIN * 3 * D * 4);
+                DCK(cudaMemset(c.sb[1].d_mh, 0, (size_t)WIN * 3 * D * 4));
+                bytes += (size_t)WIN * 3 * D * 4;
+            }
+        }
+        E->dual = true;
+        slot_state_store(E, E->active_slot_pair);   // 当前序列进它自己的槽
+        logf_("dual active: two sequences resident (per-slot state %.1f MB/card, K/V pool split in halves)\n",
+              bytes / (double)(1 << 20));
+        return 0;
+    }
+    if (!E->dual) return 0;
+    if (E->slot_ready[1]) return -5;   // 槽 1 还装着序列（先 park/结束），否则它的 run 会失去归属
+    E->dual = false;
+    slot_bufs_bind(E, 0);
+    return 0;
+}
+// 为一条**新**序列准备槽位（dual）：保存当前活跃序列、切到目标槽、清该槽的序列字段（不动任何 run 的页）。
+// 新序列从分区基点重新起 run（ares = 0 → 首次 reserve 落到 dual_part_base）。
+static int slot_new(Engine* E, int slot) {
+    if (!E->dual || slot < 0 || slot > 1) return -1;
+    if (E->slot_live[slot]) return -8;   // 该槽还有活序列：先 park（否则它的状态/run 会被新序列覆盖）
+    if (E->ring_owner[slot] != -1) return -3;   // 驻留环属于某条 parked id
+    if (slot != E->active_slot_pair) {
+        slot_state_store(E, E->active_slot_pair);
+        E->active_slot_pair = slot;
+        slot_bufs_bind(E, slot);
+    }
+    E->slot_ready[slot] = false;
+    seq_clear_fields(E);
+    for (int si = 0; si < 4; si++) E->ares[si] = 0;
+    kv_bind(E);
+    logf_("dual active: a new sequence takes window ring slot %d (K/V partition %s)\n", slot, slot ? "high" : "low");
+    return 0;
+}
+// 换到槽 s（只在 dual 下有效）：两个槽都必须装过序列
+int slot_use(Engine* E, int slot) {
+    if (slot < 0 || slot > 1) return -1;
+    if (slot == E->active_slot_pair) return 0;
+    if (!E->dual || !E->slot_ready[slot]) return -2;
+    slot_states_swap(E, E->active_slot_pair, slot);
+    E->active_slot_pair = slot;
+    slot_bufs_bind(E, slot);
+    kv_bind(E);   // src 视图按本槽的 ab 重绑（ab 已随标量换入）
+    return 0;
+}
+// [dsv4-conc-p2] 装载完成（prefill 之后）：当前槽的状态进影子、标记活序列（capi 的 dual_prefill 调）
+void slot_commit(Engine* E, int slot) {
+    if (!E->dual || slot < 0 || slot > 1) return;
+    slot_state_store(E, slot);
+    E->slot_live[slot] = true;
+}
+// 槽释放（drop/park 之后）：影子作废、活标记清除（其 run 已由 reset/park 释放或归 rid）
+void slot_release(Engine* E, int slot) {
+    if (slot < 0 || slot > 1) return;
+    E->slot_live[slot] = false;
+    E->slot_ready[slot] = false;
+    for (int si = 0; si < 4; si++) E->ss[slot].ares[si] = 0;
+}
+// [dsv4-conc-p2] 采样式解码是否开启（双激活限 greedy）：C API 看不到 Engine 的成员，走这个小访问器
+bool sampling_on(const Engine* E) { return E->samp_on; }
 
 // ---------------------------------------------------------------- forward pieces
 
@@ -6492,8 +6957,12 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
         return;
     }
     if (E->eg_nvme) {   // lossless rows fetched from NVMe (prefetched at the start of the forward)
+        if (!(E->eg_batch_s + tl_row0 == s && tl_row0 + n <= E->eg_batch_n))
+            logf_("eg DBG: batch_s=%d batch_n=%d tl_row0=%d s=%d n=%d l=%d tid=%ld\n",
+                  E->eg_batch_s, E->eg_batch_n, tl_row0, s, n, l, (long)gettid());
         DCHECK(E->eg_batch_s + tl_row0 == s && tl_row0 + n <= E->eg_batch_n,
-               "engram batch mismatch");   // (R19: a pipelined pass's micro-batches are row ranges of the batch)
+               "engram batch mismatch: batch_s=%d batch_n=%d tl_row0=%d s=%d n=%d l=%d",
+               E->eg_batch_s, E->eg_batch_n, tl_row0, s, n, l);   // (R19) [dsv4-nc2 调试]
         auto tw = clk::now();
         if (g_egwait_all) E->egr.wait();
         else E->egr.wait(li);   // [dsv4-pf-egwait]: this layer's rows only (the batch's rows of the other layer may still be in flight)
@@ -6673,10 +7142,56 @@ static void compressor(Engine* E, Card& c, const Layer& W, int l, int s, int n) 
     q_fp4(c.st, lat, HD, ng, HD, 16, 1, c.src[si].ckv + (size_t)g0 * HD, HD);
     E->tc[si] = g0 + ng;
     // broadcast the new rows to the cards that hold later consumers
-    for (auto& o2 : E->cards) {
+    // [dsv4-nc4-lazyhostx] v3：hostx+lazy 时 ckv/ik 是 VMM loan 页，跨卡拷贝两端都必须在本卡 stream 上做：
+    // D2H 在 c.st（src=本卡 VMM）→ 事件 → 对端 o2.st 上 H2D（dst=对端 VMM）。双缓冲 + 覆盖等待保证
+    // pinned 复用安全；对端 attention kernel 与 H2D 同 stream，顺序天然正确。
+    const bool bc_stg = E->hostx && E->lz;
+    uint8_t* bc_buf = nullptr;
+    const size_t bc_need = (size_t)ng * (HD * 2 + IDIM * 2);
+    if (bc_stg) {
+        if (!c.bcast_ev_d2h) {
+            DCK(cudaEventCreateWithFlags(&c.bcast_ev_d2h, cudaEventDisableTiming));
+            // [dsv4-nc4-lazyhostx] v5：ev_h2d[j2] 改在对端上下文首次创建（record 必须事件与 stream 同设备）
+        }
+        const int f = c.bcast_flip;
+        c.bcast_used_n = 0;
+        for (int j2 = 0; j2 < (int)E->cards.size(); j2++) {
+            const Card& o2 = E->cards[j2];
+            if (o2.dev == c.dev || (o2.l1 <= l && !E->asplit)) continue;
+            c.bcast_used[c.bcast_used_n++] = j2;
+            if (c.bcast_stg[f]) DCK(cudaStreamWaitEvent(c.st, c.bcast_ev_h2d[j2], 0));   // 上一轮该对端 H2D 完成（覆盖安全）
+        }
+        if (!c.bcast_stg[f] || c.bcast_cap < bc_need) {
+            if (c.bcast_stg[f]) DCK(cudaFreeHost(c.bcast_stg[f]));
+            c.bcast_cap = bc_need < ((size_t)8 << 20) ? ((size_t)8 << 20) : bc_need;
+            DCK(cudaHostAlloc((void**)&c.bcast_stg[f], c.bcast_cap, cudaHostAllocPortable));
+        }
+        DCK(cudaMemcpyAsync(c.bcast_stg[f], c.src[si].ckv + (size_t)g0 * HD, (size_t)ng * HD * 2,
+                            cudaMemcpyDeviceToHost, c.st));
+        DCK(cudaMemcpyAsync(c.bcast_stg[f] + (size_t)ng * HD * 2, c.src[si].ik + (size_t)g0 * IDIM, (size_t)ng * IDIM * 2,
+                            cudaMemcpyDeviceToHost, c.st));
+        DCK(cudaEventRecord(c.bcast_ev_d2h, c.st));
+        bc_buf = c.bcast_stg[f];
+        c.bcast_flip = f ^ 1;
+    }
+    for (int j2 = 0; j2 < (int)E->cards.size(); j2++) {
+        Card& o2 = E->cards[j2];
         if (via_x1) break;   // review r10 M2: in attn_split's X1
         if (o2.dev == c.dev || (o2.l1 <= l && !E->asplit)) continue;   // R8 split: every card attends
         // (UVA copies over P2P: capturable in the decode step graph, R10)
+        if (bc_stg) {   // [dsv4-nc4-lazyhostx] v4：提交到对端 o2.st 前必须切到对端上下文（stream 属于
+            //            current device；v3 的 invalid argument 即由此）；跨设备 event wait/record 合法
+            DevGuard dg_bc(o2.dev);
+            DCK(cudaStreamWaitEvent(o2.st, c.bcast_ev_d2h, 0));
+            DCK(cudaMemcpyAsync(o2.src[si].ckv + (size_t)g0 * HD, bc_buf, (size_t)ng * HD * 2,
+                                cudaMemcpyHostToDevice, o2.st));
+            DCK(cudaMemcpyAsync(o2.src[si].ik + (size_t)g0 * IDIM, bc_buf + (size_t)ng * HD * 2, (size_t)ng * IDIM * 2,
+                                cudaMemcpyHostToDevice, o2.st));
+            if (!c.bcast_ev_h2d[j2])   // [dsv4-nc4-lazyhostx] v5：对端上下文内首次创建（同设备才可 record）
+                DCK(cudaEventCreateWithFlags(&c.bcast_ev_h2d[j2], cudaEventDisableTiming));
+            DCK(cudaEventRecord(c.bcast_ev_h2d[j2], o2.st));
+            continue;
+        }
         DCK(cudaMemcpyAsync(o2.src[si].ckv + (size_t)g0 * HD, c.src[si].ckv + (size_t)g0 * HD, (size_t)ng * HD * 2,
                             cudaMemcpyDefault, c.st));
         DCK(cudaMemcpyAsync(o2.src[si].ik + (size_t)g0 * IDIM, c.src[si].ik + (size_t)g0 * IDIM, (size_t)ng * IDIM * 2,
@@ -6932,21 +7447,24 @@ static void xseg_add(XSeg& g, void* p, int ld, int w, int nr) {
     g.tot += w;
     g.wpr = (g.tot + 2) / 3;
 }
-static void xpush(Card& c, const XSeg& g, int n, uint4* d0, uint4* d1, unsigned tag) {
-    k_xpush<<<cdiv((size_t)n * g.wpr, 128), 128, 0, c.st>>>(g, n, d0, d1, tag);
+static void xpush(Card& c, const XSeg& g, int n, uint4* d0, uint4* d1, unsigned tag, uint4* d2 = nullptr) {   // [dsv4-nc4]
+    k_xpush<<<cdiv((size_t)n * g.wpr, 128), 128, 0, c.st>>>(g, n, d0, d1, d2, tag);
 }
 static void xpull(Card& c, const XSeg& g, int n, const uint4* src, unsigned tag) {
     k_xpull<<<cdiv((size_t)n * g.wpr, 128), 128, 0, c.st>>>(g, n, src, tag);
 }
 static bool E_xp2_off = getenv("DSV4_NOXPULL2") != nullptr;   // R10: one launch for the two peers' pulls
-static void xpull2(Card& c, const XSeg& g1, const uint4* s1, const XSeg& g2, const uint4* s2, int n, unsigned tag) {
+static void xpull2(Card& c, const XSeg& g1, const uint4* s1, const XSeg& g2, const uint4* s2, int n, unsigned tag,
+                   const XSeg* g3 = nullptr, const uint4* s3 = nullptr) {   // [dsv4-nc4] 第三个 peer 可选（4 卡）
     if (E_xp2_off) {
         xpull(c, g1, n, s1, tag);
         xpull(c, g2, n, s2, tag);
+        if (g3 && s3) xpull(c, *g3, n, s3, tag);
         return;
     }
-    const unsigned nb1 = cdiv((size_t)n * g1.wpr, 128), nb2 = cdiv((size_t)n * g2.wpr, 128);
-    k_xpull2<<<nb1 + nb2, 128, 0, c.st>>>(g1, s1, g2, s2, n, (int)nb1, tag);
+    const unsigned nb1 = cdiv((size_t)n * g1.wpr, 128), nb2 = cdiv((size_t)n * g2.wpr, 128),
+                   nb3 = (g3 && s3) ? cdiv((size_t)n * g3->wpr, 128) : 0;
+    k_xpull2<<<nb1 + nb2 + nb3, 128, 0, c.st>>>(g1, s1, g2, s2, g3 ? *g3 : g2, s3, n, (int)nb1, (int)(nb1 + nb2), tag);
 }
 // [dsv4-dec2-attl] (review dec2 M1) DSV4_NOATTL=1: the R10 attention kernel k_attn_o (same values)
 static const bool E_attl_off = getenv("DSV4_NOATTL") != nullptr;
@@ -6964,10 +7482,16 @@ static const bool E_x2q_off = getenv("DSV4_NOX2Q") != nullptr;
 // every card's int8 scratch allocated)
 static bool x2q_on(const Engine* E, const Layer& W, int n) {
     if (E_x2q_off || n > MAXR) return false;
-    for (int j = 0; j < (int)E->cards.size() && j < 3; j++)
+    for (int j = 0; j < (int)E->cards.size(); j++)
         if (!W.ash[j].wo_b.sq || W.ash[j].ng <= 0 || !E->cards[j].d_di8) return false;
     return true;
 }
+// [dsv4-conc-p1] 窗口环槽位访问器：所有 kvw / kvsnap / 对端环的实参都从这里取。slot 0 = 原指针（单序列路径
+// 逐位不变），slot 1 = 第二活跃序列的独立环；两序列切换只换指针，不搬环数据（每序列 ~10 MB/卡）。
+// 非环模式（kvw1 == nullptr）回退 slot 0。
+static inline bf16* slot_kvw(const Layer& W, int slot) { return slot == 1 && W.kvw1 ? W.kvw1 : W.kvw; }
+static inline bf16* slot_kvsnap(const Layer& W, int slot) { return slot == 1 && W.kvsnap1 ? W.kvsnap1 : W.kvsnap; }
+static inline bf16* slot_ring(const Layer::AShare& A, int slot) { return slot == 1 && A.ring1 ? A.ring1 : A.ring; }
 // R9: one card's share in 3 stages (0: wq_b; 1: rope, attention, wo_a, X2 push; 2: X2 pulls, wo_b, X3 push); attn_split
 // issues each stage on all cards before the next, so no card waits for the host to enqueue another card's whole share
 // (nsys R9: the owner's share started ~65 us after its X1 push)
@@ -6975,6 +7499,7 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
                        const bf16* kvw, int kmask, unsigned tag, int stage) {
     const Layer::AShare& A = W.ash[ki];
     cudaStream_t st = k.st;
+    const int NC = (int)E->cards.size();   // [dsv4-nc4]
     const int SQ = 512;
     float* q = (float*)k.phase;
     float* o = q + (size_t)SQ * NH * HD;
@@ -7003,9 +7528,9 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
         linq(k, A.wo_a, o + (size_t)A.g0 * AT_HG * HD, NH * HD, n, o2 + (size_t)A.g0 * OLR, OG * OLR, OLR,
              oq ? oq + (size_t)h0 * HD : nullptr);
         // X2: my o2 columns to the other two cards
-        uint4* dst[2] = {};
+        uint4* dst[NCMAX - 1] = {};   // [dsv4-nc4]
         int nd = 0;
-        for (int j = 0; j < 3; j++)
+        for (int j = 0; j < NC; j++)
             if (j != ki) dst[nd++] = E->cards[j].rx2 + (size_t)ki * MAXR * X2W;
         if (x2q_on(E, W, n)) {   // [dsv4-dec2-x2q]: my columns as wo_b's int8 input (k_q8r's values), sent int8 + scales
             int8_t* q = k.d_di8 + (size_t)A.g0 * OLR;
@@ -7013,28 +7538,38 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
             const int kc = A.ng * OLR;
             k_q8rs<<<cdiv((size_t)n * kc, 256), 256, 0, st>>>(o2 + (size_t)A.g0 * OLR, OG * OLR, n, kc, q, OG * OLR, qs,
                                                               OG * OLR / 32);
-            xpush(k, xseg({{q, OG * OLR / 4, kc / 4, 0, -1}, {qs, OG * OLR / 32, kc / 32, 0, -1}}), n, dst[0], dst[1], tag + 1);
+            xpush(k, xseg({{q, OG * OLR / 4, kc / 4, 0, -1}, {qs, OG * OLR / 32, kc / 32, 0, -1}}), n, dst[0], dst[1], tag + 1, nd > 2 ? dst[2] : nullptr);
             return;
         }
-        xpush(k, xseg({{o2 + (size_t)A.g0 * OLR, OG * OLR, A.ng * OLR, 0, -1}}), n, dst[0], dst[1], tag + 1);
+        xpush(k, xseg({{o2 + (size_t)A.g0 * OLR, OG * OLR, A.ng * OLR, 0, -1}}), n, dst[0], dst[1], tag + 1, nd > 2 ? dst[2] : nullptr);
         return;
     }
     const bool x2q = x2q_on(E, W, n);
     {   // theirs into mine (R10: both peers in one launch)
-        int js[2], nj = 0;
-        for (int j = 0; j < 3; j++)
+        int js[NCMAX - 1], nj = 0;   // [dsv4-nc4]
+        for (int j = 0; j < NC; j++)
             if (j != ki) js[nj++] = j;
-        const Layer::AShare &B0 = W.ash[js[0]], &B1 = W.ash[js[1]];
+        const Layer::AShare &B0 = W.ash[js[0]];
+        const Layer::AShare &B1 = W.ash[nj > 1 ? js[1] : js[0]];   // [dsv4-nc2] nj==1 时占位（t1 不构造）
+        XSeg t0{}, t1{}, t2{};
         if (x2q) {   // [dsv4-dec2-x2q]: their int8 columns + scales straight into wo_b's input
             auto seg = [&](const Layer::AShare& B) {
                 return xseg({{k.d_di8 + (size_t)B.g0 * OLR, OG * OLR / 4, B.ng * OLR / 4, 0, -1},
                              {k.d_di8s + (size_t)B.g0 * OLR / 32, OG * OLR / 32, B.ng * OLR / 32, 0, -1}});
             };
-            xpull2(k, seg(B0), k.rx2 + (size_t)js[0] * MAXR * X2W, seg(B1), k.rx2 + (size_t)js[1] * MAXR * X2W, n, tag + 1);
-        } else
-        xpull2(k, xseg({{o2 + (size_t)B0.g0 * OLR, OG * OLR, B0.ng * OLR, 0, -1}}), k.rx2 + (size_t)js[0] * MAXR * X2W,
-               xseg({{o2 + (size_t)B1.g0 * OLR, OG * OLR, B1.ng * OLR, 0, -1}}), k.rx2 + (size_t)js[1] * MAXR * X2W, n,
-               tag + 1);
+            t0 = seg(B0);
+            if (nj > 1) t1 = seg(B1);
+            if (nj > 2) t2 = seg(W.ash[js[2]]);
+        } else {
+            t0 = xseg({{o2 + (size_t)B0.g0 * OLR, OG * OLR, B0.ng * OLR, 0, -1}});
+            if (nj > 1) t1 = xseg({{o2 + (size_t)B1.g0 * OLR, OG * OLR, B1.ng * OLR, 0, -1}});
+            if (nj > 2) t2 = xseg({{o2 + (size_t)W.ash[js[2]].g0 * OLR, OG * OLR, W.ash[js[2]].ng * OLR, 0, -1}});
+        }
+        if (nj == 1)   // [dsv4-nc2] 单对端：xpull2 的两 peer 假设不成立
+            xpull(k, t0, n, k.rx2 + (size_t)js[0] * MAXR * X2W, tag + 1);
+        else
+            xpull2(k, t0, k.rx2 + (size_t)js[0] * MAXR * X2W, t1, k.rx2 + (size_t)js[1] * MAXR * X2W, n, tag + 1,
+                   nj > 2 ? &t2 : nullptr, nj > 2 ? k.rx2 + (size_t)js[2] * MAXR * X2W : nullptr);
     }
     const bool own = ki == W.card;
     float* y = own ? k.ao + A.n0 : k.d_ysl;
@@ -7049,12 +7584,13 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
 static bool E_astage_off = getenv("DSV4_NOASTAGE") != nullptr;   // R9: old order (each card's whole share in turn)
 static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, int nsel, int kind) {
     const unsigned tag = (E->xseq * 64u + (unsigned)l) * 8u + 1u;   // X1..X3 = + 0..2; R9 X4 / X5 = + 3 / + 4
+    const int NC = (int)E->cards.size();   // [dsv4-nc4]
     const int oi = W.card;
     // X1 from the owner: qr [n][1280] fp32, window rows [n][512] bf16 (= 256 u32), selection [n][512] when used
     void* q1 = qrb_on() ? (void*)c.qrb : (void*)c.qr;
     const int qw1 = qrb_on() ? QLR / 2 : QLR;
-    XSeg g1 = nsel ? xseg({{q1, qw1, qw1, 0, -1}, {W.kvw, HD / 2, HD / 2, s, W.kmask}, {c.sel, ITOPK, ITOPK, 0, -1}})
-                   : xseg({{q1, qw1, qw1, 0, -1}, {W.kvw, HD / 2, HD / 2, s, W.kmask}});
+    XSeg g1 = nsel ? xseg({{q1, qw1, qw1, 0, -1}, {slot_kvw(W, cur_slot(E)), HD / 2, HD / 2, s, W.kmask}, {c.sel, ITOPK, ITOPK, 0, -1}})
+                   : xseg({{q1, qw1, qw1, 0, -1}, {slot_kvw(W, cur_slot(E)), HD / 2, HD / 2, s, W.kmask}});
     // review r10 M2: a kv source's new compressed rows (ckv, index keys) ride in X1 (LL12: data and tag in one store),
     // not as a CE copy published only by later LL12 words
     const bool cx = is_kv_src(l) && W.ratio;
@@ -7063,57 +7599,64 @@ static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, 
         xseg_add(g1, c.src[csi].ckv + (size_t)cg0 * HD, HD / 2, HD / 2, cng);
         xseg_add(g1, c.src[csi].ik + (size_t)cg0 * IDIM, IDIM / 2, IDIM / 2, cng);
     }
-    uint4* dst[2] = {};
+    uint4* dst[NCMAX - 1] = {};   // [dsv4-nc4]
     int nd = 0;
-    for (int j = 0; j < 3; j++)
+    for (int j = 0; j < NC; j++)
         if (j != oi) dst[nd++] = E->cards[j].rx1;
-    xpush(c, g1, n, dst[0], dst[1], tag);
+    xpush(c, g1, n, dst[0], dst[1], tag, nd > 2 ? dst[2] : nullptr);
     auto share = [&](int j, int stage) {
         Card& k = E->cards[j];
         DCK(cudaSetDevice(k.dev));
         const Layer::AShare& A = W.ash[j];
         if (stage == 0 && j != oi) {
             void* qp = qrb_on() ? (void*)k.qrb : (void*)k.qr;
-            XSeg gp = nsel ? xseg({{qp, qw1, qw1, 0, -1}, {A.ring, HD / 2, HD / 2, s, ARING - 1}, {k.sel, ITOPK, ITOPK, 0, -1}})
-                           : xseg({{qp, qw1, qw1, 0, -1}, {A.ring, HD / 2, HD / 2, s, ARING - 1}});
+            XSeg gp = nsel ? xseg({{qp, qw1, qw1, 0, -1}, {slot_ring(A, cur_slot(E)), HD / 2, HD / 2, s, ARING - 1}, {k.sel, ITOPK, ITOPK, 0, -1}})
+                           : xseg({{qp, qw1, qw1, 0, -1}, {slot_ring(A, cur_slot(E)), HD / 2, HD / 2, s, ARING - 1}});
             if (cx) {
                 xseg_add(gp, k.src[csi].ckv + (size_t)cg0 * HD, HD / 2, HD / 2, cng);
                 xseg_add(gp, k.src[csi].ik + (size_t)cg0 * IDIM, IDIM / 2, IDIM / 2, cng);
             }
             xpull(k, gp, n, k.rx1, tag);
         }
-        attn_share(E, k, j, W, l, s, n, nsel, kind, j == oi ? W.kvw : A.ring, j == oi ? W.kmask : ARING - 1, tag, stage);
+        attn_share(E, k, j, W, l, s, n, nsel, kind, j == oi ? slot_kvw(W, cur_slot(E)) : slot_ring(A, cur_slot(E)), j == oi ? W.kmask : ARING - 1, tag, stage);
     };
-    int ord[3], no = 0;   // stages 0, 1: owner first; stage 2: the others first (the owner then waits for their X3)
+    int ord[NCMAX], no = 0;   // stages 0, 1: owner first; stage 2: the others first (the owner then waits for their X3)
     ord[no++] = oi;
-    for (int j = 0; j < 3; j++)
+    for (int j = 0; j < NC; j++)
         if (j != oi) ord[no++] = j;
     if (E_astage_off) {
-        for (int i = 1; i < 3; i++)
+        for (int i = 1; i < NC; i++)
             for (int stg = 0; stg < 3; stg++) share(ord[i], stg);
         for (int stg = 0; stg < 3; stg++) share(oi, stg);
     } else {
         for (int stg = 0; stg < 2; stg++)
-            for (int i = 0; i < 3; i++) share(ord[i], stg);
-        share(ord[1], 2);
-        share(ord[2], 2);
+            for (int i = 0; i < NC; i++) share(ord[i], stg);
+        for (int i = 1; i < NC; i++) share(ord[i], 2);   // [dsv4-nc4] 原 ord[1] / ord[2] 两条
         share(oi, 2);
     }
     DCK(cudaSetDevice(c.dev));
     {   // X3: the other cards' wo_b rows into c.ao (R10: one launch)
-        int js[2], nj = 0;
-        for (int j = 0; j < 3; j++)
+        int js[NCMAX - 1], nj = 0;   // [dsv4-nc4]
+        for (int j = 0; j < NC; j++)
             if (j != oi) js[nj++] = j;
-        const Layer::AShare &B0 = W.ash[js[0]], &B1 = W.ash[js[1]];
-        xpull2(c, xseg({{c.ao + B0.n0, D, B0.nn, 0, -1}}), c.rx3 + (size_t)js[0] * MAXR * X3W,
-               xseg({{c.ao + B1.n0, D, B1.nn, 0, -1}}), c.rx3 + (size_t)js[1] * MAXR * X3W, n, tag + 2);
+        const Layer::AShare &B0 = W.ash[js[0]];
+        const Layer::AShare &B1 = W.ash[nj > 1 ? js[1] : js[0]];   // [dsv4-nc2] nj==1 时占位（u1 不构造）
+        XSeg u0 = xseg({{c.ao + B0.n0, D, B0.nn, 0, -1}}), u1{}, u2{};
+        if (nj == 1) {   // [dsv4-nc2] 单对端：单 pull
+            xpull(c, u0, n, c.rx3 + (size_t)js[0] * MAXR * X3W, tag + 2);
+        } else {
+            u1 = xseg({{c.ao + B1.n0, D, B1.nn, 0, -1}});
+            if (nj > 2) u2 = xseg({{c.ao + W.ash[js[2]].n0, D, W.ash[js[2]].nn, 0, -1}});
+            xpull2(c, u0, c.rx3 + (size_t)js[0] * MAXR * X3W, u1, c.rx3 + (size_t)js[1] * MAXR * X3W, n, tag + 2,
+                   nj > 2 ? &u2 : nullptr, nj > 2 ? c.rx3 + (size_t)js[2] * MAXR * X3W : nullptr);
+        }
     }
 }
 // [dsv4-rel2-p1] (see kv_bytes)
 static void kv_alloc(Engine* E, Layer& W, bool main) {
     if (!g_kring) {
         W.kvw = (bf16*)dmalloc((size_t)E->o.maxctx * HD * 2);
-        W.kmask = -1;
+        W.kmask = -1;   // [dsv4-conc-p1] 非环模式只有 slot 0（kvw1 保持 nullptr，双序列只在环模式成立）
         return;
     }
     static_assert((ARING & (ARING - 1)) == 0 && ARING >= WIN + MAXR, "ARING");
@@ -7121,13 +7664,18 @@ static void kv_alloc(Engine* E, Layer& W, bool main) {
     W.kvsnap = (bf16*)dmalloc((size_t)ARING * HD * 2);
     DCK(cudaMemset(W.kvw, 0, (size_t)ARING * HD * 2));
     DCK(cudaMemset(W.kvsnap, 0, (size_t)ARING * HD * 2));
+    // [dsv4-conc-p1] slot 1 的环 + 快照环：两个序列各持一份窗口状态（~0.5 MB/层/序列，40 层 + DSpark 3 层）
+    W.kvw1 = (bf16*)dmalloc((size_t)ARING * HD * 2);
+    W.kvsnap1 = (bf16*)dmalloc((size_t)ARING * HD * 2);
+    DCK(cudaMemset(W.kvw1, 0, (size_t)ARING * HD * 2));
+    DCK(cudaMemset(W.kvsnap1, 0, (size_t)ARING * HD * 2));
     W.kmask = ARING - 1;
     if (main) W.kvs = (bf16*)dmalloc((size_t)(E->o.chunk + WIN) * HD * 2);
 }
 // the base a prefill call (n > MAXR) addresses window rows by absolute position: the scratch shifted by its first
 // position (ring mode, between kv_in and kv_out), else the [maxctx] rows
-static inline bf16* kv_pf(const Layer& W) {
-    if (!W.kvs) return W.kvw;
+static inline bf16* kv_pf(Engine* E, const Layer& W) {
+    if (!W.kvs) return slot_kvw(W, cur_slot(E));   // [dsv4-conc-p1] 非主层无 scratch：按槽位取环
     DCHECK(W.kvs_on, "window K/V scratch used outside a prefill call (layer %d)", W.lid);
     return W.kvs - (ptrdiff_t)W.kvs_p0 * HD;
 }
@@ -7149,12 +7697,12 @@ static void kv_in(Engine* E, int l, int s, int n) {
     DCHECK(n <= E->o.chunk && !W.kvs_on, "kv_in: layer %d rows %d (chunk %d)", l, n, E->o.chunk);
     W.kvs_p0 = s - WIN;
     W.kvs_on = true;
-    if (s > 0) kv_ring_copy(E->cards[W.card].st, W.kvw, kv_pf(W), std::max(0, s - WIN), s, false);
+    if (s > 0) kv_ring_copy(E->cards[W.card].st, slot_kvw(W, cur_slot(E)), kv_pf(E, W), std::max(0, s - WIN), s, false);
 }
 static void kv_out(Engine* E, int l, int s, int n) {
     Layer& W = E->L[l];
     if (!W.kvs) return;
-    kv_ring_copy(E->cards[W.card].st, W.kvw, kv_pf(W), std::max(std::max(0, s - WIN), s + n - ARING), s + n, true);
+    kv_ring_copy(E->cards[W.card].st, slot_kvw(W, cur_slot(E)), kv_pf(E, W), std::max(std::max(0, s - WIN), s + n - ARING), s + n, true);
     W.kvs_on = false;
 }
 // R8: after a prefill chunk that ran unsplit, the other cards' window rings get the last ARING window rows
@@ -7169,7 +7717,8 @@ static void ring_sync(Engine* E) {
             if (j == W.card) continue;
             for (int a = p0; a < p1;) {
                 int r = a % ARING, m = std::min(p1 - a, ARING - r);
-                DCK(cudaMemcpyPeerAsync(W.ash[j].ring + (size_t)r * HD, E->cards[j].dev, W.kvw + (size_t)(a & W.kmask) * HD, c.dev,
+                DCK(cudaMemcpyPeerAsync(slot_ring(W.ash[j], cur_slot(E)) + (size_t)r * HD, E->cards[j].dev,
+                                        slot_kvw(W, cur_slot(E)) + (size_t)(a & W.kmask) * HD, c.dev,
                                         (size_t)m * HD * 2, c.st));
                 a += m;
             }
@@ -7310,13 +7859,14 @@ static bool pfas_gemm(Card& k, const F8& Wsh, const bf16* wd, int grow0, int Nfu
     return true;
 }
 static bool pfas_ok(Engine* E, const Layer& W, int n) {
-    if (E_pfas_off || !E->asplit || E->hostx || W.dspark || n < E_pfas_min || n > 64 * 512 || !E->o.attn_tc || E_attn2_off ||
-        E->cards.size() != 3)   // (review pf4 M1: not in the no-P2P host-exchange mode)
+    static const bool E_npfas = getenv("DSV4_NOPFAS") != nullptr;   // [dsv4-nc2] 只禁 prefill 头切（tc5<32> 数值未调平），decode 头切走基础核保留
+    if (E_npfas || E_pfas_off || !E->asplit || E->hostx || W.dspark || n < E_pfas_min || n > 64 * 512 || !E->o.attn_tc || E_attn2_off ||
+        E->cards.size() < 2)   // (review pf4 M1: not in the no-P2P host-exchange mode)
         return false;
-    for (int j = 0; j < 3; j++) {
+    for (int j = 0; j < (int)E->cards.size(); j++) {   // [dsv4-nc4]
         const Layer::AShare& A = W.ash[j];
         if (!A.wq_b.sq || !A.wo_a.sq || !A.wo_b.sq || !E->cards[j].big) return false;
-        if (A.ng * AT_HG != (j == W.card ? 16 : 24)) return false;   // the k_attn_tc3 instances
+        if (A.ng * AT_HG != 16 && A.ng * AT_HG != 24 && A.ng * AT_HG != 32) return false;   // the k_attn_tc3/tc5 instances ([dsv4-nc4] 每卡 16 头；[dsv4-nc2] 32)
     }
     for (auto& k : E->cards) {
         if (k.as_init) continue;
@@ -7333,6 +7883,7 @@ static bool pfas_ok(Engine* E, const Layer& W, int n) {
         ok = ok && cudaFuncSetAttribute(k_attn_tc3<2, 24>, cudaFuncAttributeMaxDynamicSharedMemorySize, tc3_smem<2, 24>()) == cudaSuccess;
         ok = ok && cudaFuncSetAttribute(k_attn_tc5<16>, cudaFuncAttributeMaxDynamicSharedMemorySize, tc5_smem<16>()) == cudaSuccess;
         ok = ok && cudaFuncSetAttribute(k_attn_tc5<24>, cudaFuncAttributeMaxDynamicSharedMemorySize, tc5_smem<24>()) == cudaSuccess;
+        ok = ok && cudaFuncSetAttribute(k_attn_tc5<32>, cudaFuncAttributeMaxDynamicSharedMemorySize, tc5_smem<32>()) == cudaSuccess;   // [dsv4-nc2] 52.3KB < 99KB
         if (!ok) {   // review pf4 L5: degrade (the split stays off; what was created is kept, a few MB)
             cudaGetLastError();
             logf_("prefill attention split: no cublasLt / workspace / events on card %d: off\n", k.dev);
@@ -7349,7 +7900,7 @@ static bool pfas_ok(Engine* E, const Layer& W, int n) {
     const Card& co = E->cards[W.card];
     const int slq = std::max<int>(32, (int)std::min<size_t>(NH * HD, co.deq_elems / QLR) / 32 * 32);
     const int slb = std::max<int>(32, (int)std::min<size_t>(D, co.deq_elems / (OG * OLR)) / 32 * 32);
-    for (int j = 0; j < 3 && ok; j++) {
+    for (int j = 0; j < (int)E->cards.size() && ok; j++) {   // [dsv4-nc4]
         Card& k = E->cards[j];
         DevGuard dg(k.dev);
         const Layer::AShare& A = W.ash[j];
@@ -7371,7 +7922,7 @@ static bool pfwob_ok(Engine* E, const Layer& W, int n) {
     Card& c = E->cards[W.card];
     // review pf14 L1: Q8_0 shares, and the staging scales sized for them (GGUF mode)
     if (!c.stg_w[2] || !c.stg_s[2] || E->o.gguf_model.empty()) return false;
-    for (int j = 0; j < 3; j++)
+    for (int j = 0; j < (int)E->cards.size(); j++)   // [dsv4-nc4]
         if (!W.ash[j].wo_b.sq) return false;
     static std::map<std::pair<int, int>, bool> okn;
     auto f = okn.find({n, W.card});
@@ -7390,9 +7941,9 @@ static bool pfwob_ok(Engine* E, const Layer& W, int n) {
     return ok;
 }
 static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n, int nsel, int kind, bool pf) {
-    const int oi = W.card, SQ = 512;
+    const int oi = W.card, SQ = 512, NC = (int)E->cards.size();   // [dsv4-nc4]
     const int p0 = std::max(0, s - (WIN - 1));
-    const SrcCache* scs[3] = {};
+    const SrcCache* scs[NCMAX] = {};   // [dsv4-nc4]
     // the unsplit linq's row slices (owner's dequant scratch)
     const int slq = std::max<int>(32, (int)std::min<size_t>(NH * HD, c.deq_elems / QLR) / 32 * 32);
     const int slb = std::max<int>(32, (int)std::min<size_t>(D, c.deq_elems / (OG * OLR)) / 32 * 32);
@@ -7414,7 +7965,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
         DCK(cudaSetDevice(c.dev));
         DCK(cudaStreamWaitEvent(c.ass, c.ev_as[0], 0));   // after this card's earlier reads of the staging (its stream)
         const int K = OG * OLR;
-        for (int j = 0; j < 3; j++) {
+        for (int j = 0; j < NC; j++) {   // [dsv4-nc4]
             if (j == oi) continue;
             const F8& B = W.ash[j].wo_b;
             DCK(cudaMemcpyPeerAsync(c.stg_w[2] + (size_t)W.ash[j].n0 * K, c.dev, B.w, E->cards[j].dev, (size_t)B.N * K, c.ass));
@@ -7424,7 +7975,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
         DCK(cudaEventRecord(c.ev_as[2], c.ass));
         if (c.stg_l != l) c.stg_l = -1;   // the staging no longer holds another layer's full matrices
     }
-    for (int j = 0; j < 3; j++) {
+    for (int j = 0; j < NC; j++) {   // [dsv4-nc4]
         Card& k = E->cards[j];
         scs[j] = W.ratio ? &k.src[src_index(kv_src_of(l))] : nullptr;
         if (j == oi) continue;
@@ -7439,7 +7990,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
                 const int m = std::min(SQ, n - b0);
                 DCK(cudaMemcpyPeerAsync((bf16*)k.qr + (size_t)b0 * QLR, k.dev, xqo + (size_t)b0 * QLR, c.dev, (size_t)m * QLR * 2, k.ass));
                 const int lo = b ? s + b0 : p0, hi = s + b0 + m;   // window positions [lo, hi)
-                DCK(cudaMemcpyPeerAsync((bf16*)k.qr + kwo + (size_t)(lo - p0) * HD, k.dev, kv_pf(W) + (size_t)lo * HD, c.dev,
+                DCK(cudaMemcpyPeerAsync((bf16*)k.qr + kwo + (size_t)(lo - p0) * HD, k.dev, kv_pf(E, W) + (size_t)lo * HD, c.dev,
                                         (size_t)(hi - lo) * HD * 2, k.ass));
                 if (sl)
                     DCK(cudaMemcpyPeerAsync(k.sel + (size_t)b0 * ITOPK, k.dev, c.sel + (size_t)b0 * ITOPK, c.dev,
@@ -7451,16 +8002,17 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
         }
         DCK(cudaStreamWaitEvent(k.st, c.ev_as[0], 0));
         DCK(cudaMemcpyPeerAsync(k.qr, k.dev, xqo, c.dev, (size_t)n * QLR * 2, k.st));
-        DCK(cudaMemcpyPeerAsync((bf16*)k.qr + kwo, k.dev, kv_pf(W) + (size_t)p0 * HD, c.dev, (size_t)(s + n - p0) * HD * 2, k.st));
+        DCK(cudaMemcpyPeerAsync((bf16*)k.qr + kwo, k.dev, kv_pf(E, W) + (size_t)p0 * HD, c.dev, (size_t)(s + n - p0) * HD * 2, k.st));
         if (nsel && k.sel_tag != tag) {
             DCK(cudaMemcpyPeerAsync(k.sel, k.dev, c.sel, c.dev, (size_t)n * ITOPK * 4, k.st));
             k.sel_tag = tag;
         }
     }
-    int ord[3] = {-1, -1, oi}, no = 0;   // the other cards first (theirs is the larger share)
-    for (int j = 0; j < 3; j++)
+    int ord[NCMAX] = {}, no = 0;   // the other cards first (theirs is the larger share), the owner last
+    for (int j = 0; j < NC; j++)
         if (j != oi) ord[no++] = j;
-    for (int jj = 0; jj < 3; jj++) {
+    ord[no] = oi;   // [dsv4-nc4-fix] 原版 oi 固定在 ord[NC-1]；聚合初始化写死下标 3 对 NC=3 是越界
+    for (int jj = 0; jj < NC; jj++) {   // [dsv4-nc4]
         const int j = ord[jj];
         Card& k = E->cards[j];
         DevGuard dg(k.dev);
@@ -7468,7 +8020,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
         const int h0 = A.g0 * AT_HG, nh = A.ng * AT_HG;
         const bool own = j == oi;
         const bf16* xq = own ? xqo : (const bf16*)k.qr;
-        const bf16* kvp = own ? kv_pf(W) : (const bf16*)k.qr + kwo - (size_t)p0 * HD;
+        const bf16* kvp = own ? kv_pf(E, W) : (const bf16*)k.qr + kwo - (size_t)p0 * HD;
         const int* selp = own ? c.sel : k.sel;
         float* q = (float*)k.phase;
         float* o = q + (size_t)SQ * NH * HD;
@@ -7493,12 +8045,14 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
             const bf16* ck = scs[j] ? scs[j]->ckv : nullptr;
             if (E_tc5_off && nh == 16)
                 k_attn_tc3<1, 16><<<m, 256, tc3_smem<1, 16>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
-            else if (E_tc5_off)
+            else if (E_tc5_off && nh == 24)
                 k_attn_tc3<2, 24><<<m, 256, tc3_smem<2, 24>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
             else if (nh == 16)   // [dsv4-pf13-attnsrc] transposed core, bit-identical to k_attn_tc3
                 k_attn_tc5<16><<<m, 256, tc5_smem<16>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
-            else
+            else if (nh == 24)
                 k_attn_tc5<24><<<m, 256, tc5_smem<24>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
+            else   // [dsv4-nc2] nh == 32（E_tc5_off 对 32 头无 tc3 实例，仍走 tc5）
+                k_attn_tc5<32><<<m, 256, tc5_smem<32>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
             rope(k.st, o + (size_t)h0 * HD, NH * HD, m, nh, HD, k.cosv[kind], k.sinv[kind], s + b0, 1, 1);
             k_to_bf16s<<<cdiv((size_t)m * nh * HD, 256), 256, 0, k.st>>>(o + (size_t)h0 * HD, NH * HD, m, nh * HD,
                                                                        ob + (size_t)h0 * HD, NH * HD);
@@ -7519,7 +8073,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
         DCK(cudaSetDevice(c.dev));
         for (int b = 0; b < nb; b++) {
             const int b0 = b * SQ, m = std::min(SQ, n - b0);
-            for (int i = 0; i < 3; i++) {
+            for (int i = 0; i < NC; i++) {
                 if (i == oi) continue;
                 const Layer::AShare& B = W.ash[i];
                 DCK(cudaStreamWaitEvent(c.ass, E->cards[i].ev_ab[3 * b], 0));
@@ -7530,7 +8084,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
             DCK(cudaEventRecord(c.ev_ab[3 * b + 1], c.ass));
         }
         if (pf) pf_rec(E, W.card, 0, c.st, l, PK_WOA);
-        for (int j = 0; j < 3; j++) {   // a helper's o2 columns stay until the owner pulled them (k.xb is reused after)
+        for (int j = 0; j < NC; j++) {   // a helper's o2 columns stay until the owner pulled them (k.xb is reused after)
             if (j == oi) continue;
             Card& k = E->cards[j];
             DevGuard dg(k.dev);
@@ -7541,7 +8095,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
         // the full wo_b bf16 over the owner's dead q / o (its share is done on this stream): own rows from its share first,
         // then the helpers' rows from the staging (review pf14 L5: the dequant overlaps the staging / X1 tails)
         bf16* wd = (bf16*)c.phase;
-        for (int jj = 0; jj < 3; jj++) {
+        for (int jj = 0; jj < NC; jj++) {
             const int j = jj == 0 ? oi : ord[jj - 1];
             const Layer::AShare& A = W.ash[j];
             if (jj == 1) DCK(cudaStreamWaitEvent(c.st, c.ev_as[2], 0));   // the helpers' rows landed
@@ -7549,7 +8103,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
             const __half* sq = j == oi ? A.wo_b.sq : (const __half*)c.stg_s[2] + (size_t)A.n0 * (K / 32);
             k_deq_q8<<<cdiv((size_t)A.nn * K / 2, 256), 256, 0, c.st>>>(w, sq, K, 0, A.nn, wd + (size_t)A.n0 * K);
         }
-        for (int i = 0; i < 3; i++)   // the others' X1 pulls read xqo (c.ao), which wo_b overwrites
+        for (int i = 0; i < NC; i++)   // the others' X1 pulls read xqo (c.ao), which wo_b overwrites
             if (i != oi) DCK(cudaStreamWaitEvent(c.st, E->cards[i].ev_x1[(n - 1) / SQ], 0));
         F8 full = W.ash[oi].wo_b;
         full.N = D;
@@ -7565,13 +8119,13 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
     }
     if (!E_pfas1) {   // v2: the exchanges per sub-block on each card's exchange stream, beside the shares / wo_b
         const int nb = (n + SQ - 1) / SQ;
-        for (int jj = 0; jj < 3; jj++) {   // o2 all-gather by sub-block
+        for (int jj = 0; jj < NC; jj++) {   // o2 all-gather by sub-block
             const int j = ord[jj];
             Card& k = E->cards[j];
             DevGuard dg(k.dev);
             for (int b = 0; b < nb; b++) {
                 const int b0 = b * SQ, m = std::min(SQ, n - b0);
-                for (int i = 0; i < 3; i++) {
+                for (int i = 0; i < NC; i++) {
                     if (i == j) continue;
                     const Layer::AShare& B = W.ash[i];
                     DCK(cudaStreamWaitEvent(k.ass, E->cards[i].ev_ab[3 * b], 0));
@@ -7583,13 +8137,13 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
             }
         }
         if (pf) pf_rec(E, W.card, 0, c.st, l, PK_WOA);
-        for (int jj = 0; jj < 3; jj++) {   // wo_b by sub-block as its o2 rows arrive
+        for (int jj = 0; jj < NC; jj++) {   // wo_b by sub-block as its o2 rows arrive
             const int j = ord[jj];
             Card& k = E->cards[j];
             DevGuard dg(k.dev);
             const Layer::AShare& A = W.ash[j];
             if (j == oi && x1b)   // [dsv4-pf5-x1b] the others' X1 pulls read xqo (c.ao), which this wo_b overwrites
-                for (int i = 0; i < 3; i++)
+                for (int i = 0; i < NC; i++)
                     if (i != oi) DCK(cudaStreamWaitEvent(k.st, E->cards[i].ev_x1[(n - 1) / SQ], 0));
             pfas_deq(k, A.wo_b, k.deq);   // (after this card's wo_a on its stream)
             for (int b = 0; b < nb; b++) {
@@ -7599,18 +8153,18 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
                 DCK(cudaEventRecord(k.ev_ab[3 * b + 2], k.st));
             }
             if (pf && j != oi) pf_rec(E, j, 0, k.st, l, PK_REXP, PK_WOB);
-            for (int i = 0; i < 3; i++)   // the others' pulls of my o2 columns are done before my stream goes on
+            for (int i = 0; i < NC; i++)   // the others' pulls of my o2 columns are done before my stream goes on
                 if (i != j) DCK(cudaStreamWaitEvent(k.st, E->cards[i].ev_ab[3 * (nb - 1) + 1], 0));
         }
         DCK(cudaSetDevice(c.dev));
         // review pf4 H1: the pulls overwrite c.ao, which holds the owner's bf16 qr (xqo) until its last sub-block's wq_b
         DCK(cudaStreamWaitEvent(c.ass, c.ev_as[1], 0));
         if (x1b)   // review pf5 H1: the others' X1 pulls read xqo (c.ao) until their last block; the ao pulls overwrite it
-            for (int i = 0; i < 3; i++)
+            for (int i = 0; i < NC; i++)
                 if (i != oi) DCK(cudaStreamWaitEvent(c.ass, E->cards[i].ev_x1[(n - 1) / SQ], 0));
         for (int b = 0; b < nb; b++) {   // the other cards' wo_b rows into c.ao by sub-block
             const int b0 = b * SQ, m = std::min(SQ, n - b0);
-            for (int j = 0; j < 3; j++) {
+            for (int j = 0; j < NC; j++) {
                 if (j == oi) continue;
                 const Layer::AShare& B = W.ash[j];
                 DCK(cudaStreamWaitEvent(c.ass, E->cards[j].ev_ab[3 * b + 2], 0));
@@ -7624,11 +8178,11 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
         return;
     }
     if (pf) pf_rec(E, W.card, 0, c.st, l, PK_ATT);
-    for (int jj = 0; jj < 3; jj++) {   // o2 all-gather (each card pulls the others' columns)
+    for (int jj = 0; jj < NC; jj++) {   // o2 all-gather (each card pulls the others' columns)
         const int j = ord[jj];
         Card& k = E->cards[j];
         DevGuard dg(k.dev);
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < NC; i++) {
             if (i == j) continue;
             const Layer::AShare& B = W.ash[i];
             DCK(cudaStreamWaitEvent(k.st, E->cards[i].ev_as[1], 0));
@@ -7638,7 +8192,7 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
         DCK(cudaEventRecord(k.ev_as[2], k.st));
     }
     if (pf) pf_rec(E, W.card, 0, c.st, l, PK_WOA);
-    for (int jj = 0; jj < 3; jj++) {
+    for (int jj = 0; jj < NC; jj++) {
         const int j = ord[jj];
         Card& k = E->cards[j];
         DevGuard dg(k.dev);
@@ -7648,12 +8202,12 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
             const int m = std::min(SQ, n - b0);
             pfas_gemm(k, A.wo_b, k.deq, A.n0, D, slb, k.xb + (size_t)b0 * OG * OLR, OG * OLR, m, k.ao + (size_t)b0 * D, D);
         }
-        for (int i = 0; i < 3; i++)   // the others' pulls of my o2 columns are done before my stream goes on
+        for (int i = 0; i < NC; i++)   // the others' pulls of my o2 columns are done before my stream goes on
             if (i != j) DCK(cudaStreamWaitEvent(k.st, E->cards[i].ev_as[2], 0));
         DCK(cudaEventRecord(k.ev_as[3], k.st));
     }
     DCK(cudaSetDevice(c.dev));
-    for (int j = 0; j < 3; j++) {
+    for (int j = 0; j < NC; j++) {
         if (j == oi) continue;
         const Layer::AShare& B = W.ash[j];
         DCK(cudaStreamWaitEvent(c.st, E->cards[j].ev_as[3], 0));
@@ -7672,7 +8226,7 @@ static void attention(Engine* E, Card& c, const Layer& W, int l, int s, int n, i
     // [dsv4-rel2-p1] window rows: a prefill call addresses the scratch by absolute position, a pass (<= MAXR rows) the
     // ring (row p & kmask)
     DCHECK(!W.dspark || n <= MAXR, "drafter stage with %d rows", n);
-    bf16* const kvb = n > MAXR ? kv_pf(W) : W.kvw;
+    bf16* const kvb = n > MAXR ? kv_pf(E, W) : slot_kvw(W, cur_slot(E));   // [dsv4-conc-p1] 按当前槽位取环
     const int kvm = n > MAXR ? -1 : W.kmask;
     // q low rank; decode (R8): x quantized once for wq_a and wkv (both quantized it in every GEMV block: 25 + 21 us
     // per layer for 9 MB of weights)
@@ -8031,7 +8585,7 @@ __global__ void k_pfx_count(const int* ids, int m, int* cnt) {
     if (t < m) atomicAdd(cnt + ids[t], 1);
 }
 static bool pfx_on(const Engine* E, int n) {   // [dsv4-pf12-pfxb]: above PFX_NMAX only with the borrowed arena
-    return !E_pfx_off && E_pfx_max > 0 && n > MAXR && (n <= E_pfx_nmax || E->cards[0].pfa) && E->o.pdist && E->asplit && E->cards.size() == 3 &&
+    return !E_pfx_off && E_pfx_max > 0 && n > MAXR && (n <= E_pfx_nmax || E->cards[0].pfa) && E->o.pdist && E->asplit && E->cards.size() >= 2 &&
            !E->hostx && !E_lb_off && E->cards[0].big && !getenv("DSV4_PDCHK");
 }
 static uint8_t* pfx_slot(Card& k, size_t xb, int j) {   // [dsv4-pf12-pfxb]: slots past pf_np in the borrowed arena
@@ -8203,7 +8757,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
         if (k.xb_n * 2 < pkb + (size_t)n * D * 2 + 512) return nullptr;
         return (uint8_t*)(((uintptr_t)k.xb + k.xb_n * 2 - pkb) & ~(uintptr_t)255);
     };
-    const bool xqh = E->o.pdist && E->asplit && E->cards.size() == 3 && !E->hostx && !E_xqh_off && !getenv("DSV4_PDCHK") &&
+    const bool xqh = E->o.pdist && E->asplit && E->cards.size() >= 2 && !E->hostx && !E_xqh_off && !getenv("DSV4_PDCHK") &&
                      std::all_of(E->cards.begin(), E->cards.end(), [&](Card& k) { return xb_tail(k) != nullptr; });
     uint8_t* opk = xqh ? xb_tail(c) : nullptr;
     // pushed early from the owner (beside the shared expert) for chunks of >= DSV4_XQH_PUSH_MIN rows (default 4096; 10K
@@ -8217,7 +8771,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     // (a chunk of < DSV4_CPUPF_MINN rows, default 512, keeps every expert on the GPUs: an 18-token prompt ran +23 ms with
     // the CPU path, each expert being one worker's ~2-3 ms)
     static const int cpu_minn = getenv("DSV4_CPUPF_MINN") ? atoi(getenv("DSV4_CPUPF_MINN")) : 512;
-    const bool cpu_l = E->pfcpu.started() && E->o.pdist && E->asplit && E->cards.size() == 3 && n <= E->o.chunk && n >= cpu_minn &&
+    const bool cpu_l = E->pfcpu.started() && E->o.pdist && E->asplit && E->cards.size() >= 2 && n <= E->o.chunk && n >= cpu_minn &&
                        !getenv("DSV4_PDCHK");   // [dsv4-pf2-cpu]
     if (cpu_l || xqh) {   // xq to the host beside the shared expert (its own stream: st does not wait for the D2H)
         if (!c.cxs) {
@@ -8362,7 +8916,11 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     const int NC = (int)E->cards.size();
     // [dsv4-rel-hostx]: without P2P a remote card's result rows go through a pinned mapped host buffer (D2H by that card,
     // read in place by the owner's scatter-add)
-    const bool pd = E->o.pdist && E->asplit && NC == 3;
+    // [dsv4-pd2] 2026-12-16 实验：DSV4_PD2=1 把分布式 prefill（pd）放开到 NC=2。依据：配套机制均按 cards>=2 建立——
+    // ovl_init（2930）、pfx arena 计划（3307）、CPU workers（5576）、pfx_on（8588）、xqh（8760）、cpu_l（8774），
+    // pd 分支自身按 cards.size() 循环；仅此门写死 NC>=3（R11 三卡时代遗留）。env 未设时 NC >= (pd2 ? 2 : 3) 与原式等价。
+    static const bool pd2 = getenv("DSV4_PD2") != nullptr;
+    const bool pd = E->o.pdist && E->asplit && NC >= (pd2 ? 2 : 3);
     static const bool pdchk = getenv("DSV4_PDCHK") != nullptr;   // check: the owner computes all, remote results compared
     std::vector<int> asg(order.size(), W.card);
     if (pd && E_lb_off) {
@@ -8925,7 +9483,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     bool sdone = false;
     auto add_s = [&]() {
         sdone = true;
-        int hk[3], nh = 0;
+        int hk[NCMAX], nh = 0;   // [dsv4-nc4] 4 卡时 helper 可到 3 个
         for (int k = 0; k < NC; k++)
             if (hsk[k] && rwork[k]) hk[nh++] = k;
         if (!E_hsred_off && !E->hostx && nh == 2) {   // [dsv4-pf15-hsred]
@@ -9878,11 +10436,11 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
     const int* dls = E->psplit ? W.d_dls[W.card] : W.d_dslot;   // R16: the owner's pool table (local slot indices)
     if (E->xsplit || E->psplit) {   // R9: x / ids / w to the other cards first (their experts start ~5 us later)
         XSeg g4 = xseg({{xq, D, D, 0, -1}, {rids, TOPK, TOPK, 0, -1}, {rw, TOPK, TOPK, 0, -1}});
-        uint4* dst[2] = {};
+        uint4* dst[NCMAX - 1] = {};   // [dsv4-nc4]
         int nd = 0;
         for (int j = 0; j < (int)E->cards.size(); j++)
             if (j != W.card) dst[nd++] = E->cards[j].rx4;
-        xpush(c, g4, R, dst[0], dst[1], xtag);
+        xpush(c, g4, R, dst[0], dst[1], xtag, nd > 2 ? dst[2] : nullptr);
     }
     if (shs) {
         DCK(cudaEventRecord(c.ev_s0, st));
@@ -9975,10 +10533,10 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
     if (shs) DCK(cudaStreamWaitEvent(st, c.ev_s1, 0));
     else shared_expert(st);
     if (E->xsplit || E->psplit) {   // R9: the other cards' choice rows into d_yx (their rows here are zero: not in this card's table)
-        int sd[2] = {-1, -1}, ns = 0;
+        int sd[NCMAX - 1] = {-1, -1, -1}, ns = 0;   // [dsv4-nc4]
         for (int j = 0; j < (int)E->cards.size(); j++)
             if (j != W.card) sd[ns++] = j;
-        k_ypull<<<R * TOPK, 256, 0, st>>>(c.rx5, c.rx5h, MAXR * TOPK, sd[0], sd[1], xtag + 1, c.d_yx);
+        k_ypull<<<R * TOPK, 256, 0, st>>>(c.rx5, c.rx5h, MAXR * TOPK, sd[0], sd[1], ns > 2 ? sd[2] : -1, xtag + 1, c.d_yx);
     }
     if (R <= MAXR) PP(l, 9, st);
     if (early) DCK(cudaStreamWaitEvent(st, c.ev_e1, 0));   // c.x and the side stream's buffers are reused next layer
@@ -10564,7 +11122,7 @@ static void layer_kv(Engine* E, int l, int s, int n) {
     linq(c, W.wkv, c.x, D, n, kv, HD, 0, nullptr);
     rms(st, kv, HD, W.kv_norm, kv, HD, n, HD);
     rope(st, kv, HD, n, 1, HD, c.cosv[kind], c.sinv[kind], s, 1, 0);
-    q_fp8(st, kv, HD, n, HD, nullptr, 0, kv_pf(W) + (size_t)s * HD, HD);
+    q_fp8(st, kv, HD, n, HD, nullptr, 0, kv_pf(E, W) + (size_t)s * HD, HD);
     if (W.ratio && is_kv_src(l)) compressor(E, c, W, l, s, n);
 }
 static void forward(Engine* E, int s, int n) {
@@ -10768,6 +11326,51 @@ static void forward(Engine* E, int s, int n) {
         DCK(cudaSetDevice(E->cards.back().dev));
         return;
     }
+    static const bool pfpp = getenv("DSV4_PFPP") != nullptr;   // [dsv4-nc2] prefill 层间流水 micro-batch ×2
+    if (pfpp && (int)E->cards.size() == 2 && n >= 2048) {
+        // A 半行 [s, s+pa)、B 半行 [s+pa, s+n)：card0 连续跑 A.L0-24、B.L0-24（两段行区间独立不冲突），
+        // card1 等 A hand_off 后跑 A.L25-39（与 card0 的 B 并行），再等 B hand_off 跑 B.L25-39。
+        // B 段用独立 xseq 域（A/B 层内 LL12 交换的 tag 错开）；两段窗口 KV 依赖各自卡内本地化
+        // （B.L0-24 的窗口=A 尾部 L0-24 的 KV 在 card0，B.L25-39 的在 card1，同流保序无竞态）。
+        // cone 修剪在 PP 路径禁用（纯显存优化数值无影响，KV 全行写池）。
+        Card& c0 = E->cards[0];
+        Card& c1 = E->cards[1];
+        const int pa = n / 2, pb = n - pa;
+        const int selkA = 0, selkB = 0;
+        logf_("pp DBG: PP 分支进入 s=%d n=%d tid=%ld\n", s, n, (long)gettid());
+        DCK(cudaSetDevice(c0.dev));
+        for (int l = c0.l0; l < c0.l1; l++) {
+            kv_in(E, l, s, pa);
+            layer_fwd(E, l, s, pa, const_cast<int*>(&selkA));
+            kv_out(E, l, s, pa);
+        }
+        hand_off_pp(E, c1, c0, pa, 0, c0.ev, c1.ev);
+        DCK(cudaSetDevice(c1.dev));
+        for (int l = c1.l0; l < c1.l1; l++) {
+            kv_in(E, l, s, pa);
+            layer_fwd(E, l, s, pa, const_cast<int*>(&selkA));
+            kv_out(E, l, s, pa);
+        }
+        E->xseq++;   // [dsv4-nc2] B 段独立 tag 域（A 段已用当前 xseq）
+        tl_row0 = pa;   // [dsv4-nc2] B 段的 Engram batch 内行偏移（eg DBG 实证：chunk0 n=10240 拆 A/B 各 5120，
+        logf_("pp DBG: tl_row0=pa(%d) s=%d pb=%d tid=%ld\n", pa, s, pb, (long)gettid());
+        DCK(cudaSetDevice(c0.dev));   //  对账 eg_batch_s(0) + tl_row0(5120) == s(5120)）
+        for (int l = c0.l0; l < c0.l1; l++) {
+            kv_in(E, l, s + pa, pb);
+            layer_fwd(E, l, s + pa, pb, const_cast<int*>(&selkB));
+            kv_out(E, l, s + pa, pb);
+        }
+        hand_off_pp(E, c1, c0, pb, pa, c0.ev2, c1.ev2);
+        tl_row0 = 0;   // [dsv4-nc2] B 段结束恢复（下一 chunk 的 A 段从 batch 头起）
+        DCK(cudaSetDevice(c1.dev));
+        for (int l = c1.l0; l < c1.l1; l++) {
+            kv_in(E, l, s + pa, pb);
+            layer_fwd(E, l, s + pa, pb, const_cast<int*>(&selkB));
+            kv_out(E, l, s + pa, pb);
+        }
+        DCK(cudaSetDevice(E->cards.back().dev));
+        return;
+    }
     const bool cone = E_cone && E->cone_ok && n > MAXR;
     int a = 0;   // [dsv4-pf15-cone] rows dropped so far (the card holds positions s + a .. s + n - 1)
     const bool lo = cone && E->cone_lo;   // [dsv4-ctx2-xcone]
@@ -10810,7 +11413,7 @@ static void forward(Engine* E, int s, int n) {
                 // hold stale ring rows too: zeroed as well
                 const bool xprev = E->xcone_prev && l > CAND_SRC;
                 const int wlo = std::max(xprev ? std::max(0, s - (WIN - 1)) : s, s + a - (WIN - 1));
-                if ((a > 0 || xprev) && wlo < s + a) DCK(cudaMemsetAsync(kv_pf(E->L[l]) + (size_t)wlo * HD, 0, (size_t)(s + a - wlo) * HD * 2, c.st));
+                if ((a > 0 || xprev) && wlo < s + a) DCK(cudaMemsetAsync(kv_pf(E, E->L[l]) + (size_t)wlo * HD, 0, (size_t)(s + a - wlo) * HD * 2, c.st));
                 if (!E_conekv_off && l >= CAND_SRC) {   // [dsv4-pf16-conekv] output rows needed: the next layer's cone (>= WIN;
                     // at layer 39 only the head row: see [dsv4-pf17-cone39] below)
                     const int m = n - a;
@@ -10928,8 +11531,9 @@ static void cap_step(Engine* E, int s, bool async) {
         if (E->hsplit) {
             // (R10-9: plain remote logits stores + a flag were not ordered over PCIe: a stale slice now and then; each peer
             // reduces its slice to (max, index) and sends one LL12 word instead)
-            DCHECK(NC == 3, "graph head split needs 3 cards");
-            xpush(c, xseg({{xx, D, D, 0, -1}}), 1, E->cards[0].rxx, E->cards[1].rxx, tag);
+            DCHECK(NC >= 3 && NC <= NCMAX, "graph head split needs 3..%d cards", NCMAX);   // [dsv4-nc4]
+            xpush(c, xseg({{xx, D, D, 0, -1}}), 1, E->cards[0].rxx, last > 1 ? E->cards[1].rxx : nullptr, tag,   // [dsv4-nc4]
+                last > 2 ? E->cards[2].rxx : nullptr);
             for (int k = 0; k < last; k++) {
                 Card& pk = E->cards[k];
                 DevGuard dg(pk.dev);
@@ -10942,7 +11546,7 @@ static void cap_step(Engine* E, int s, bool async) {
             const int N = V - E->hr[last];
             if (E->head_qk[last].sq) linq(c, E->head_qk[last], xx, D, 1, c.d_logits + E->hr[last], V);
             else k_gemv_bf16<1><<<cdiv(N, 8), 256, 0, c.st>>>(E->head_k[last], N, D, xx, D, c.d_logits + E->hr[last], V);
-            k_argmax_comb<<<1, 1024, 0, c.st>>>(c.d_logits, E->hr[last], V, c.rxx + 1, c.rxx + 2, tag + 1, c.d_tok);
+            k_argmax_comb<<<1, 1024, 0, c.st>>>(c.d_logits, E->hr[last], V, c.rxx + 1, NC > 2 ? c.rxx + 2 : nullptr, NC > 3 ? c.rxx + 3 : nullptr, tag + 1, c.d_tok);   // [dsv4-nc2] src1=nullptr=单 peer（内核 nullptr guard 跳过）   // [dsv4-nc4] 合并 NC-1 个 peer 的字
         } else {
             head_gemv(E, xx, 1);
             k_argmax<<<1, 1024, 0, c.st>>>(c.d_logits, V, c.d_tok);
@@ -11453,7 +12057,7 @@ static bool ws_alloc_big_all(Engine* E) {
         Card& c = E->cards[j];
         if (c.big) continue;
         DevGuard dg(c.dev);
-        if (c.dev >= 0 && c.dev < 3) g_mb[c.dev][1] += (double)nb;   // VRAM audit: workspaces
+        if (c.dev >= 0 && c.dev < NCMAX) g_mb[c.dev][1] += (double)nb;   // VRAM audit: workspaces
         ws_big_carve(E, c, bp[j]);
     }
     return true;
@@ -11645,6 +12249,14 @@ static void xcone_flush(Engine* E, const char* why) {
     if (sr >= 0) snap_mark(E, sr);
 }
 int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std::vector<int>* am_all, int follow) {
+    // [dsv4-conc-p1] 新序列要写当前槽位的环：若该槽还挂着一条 parked 序列的驻留环（keep_ring 模式），
+    // 环被覆盖即不可恢复——显式作废归属并告警（那条序列的 blob 不含环，unpark 会被 seq_load_i 拒绝：
+    // 只会丢一条缓存项，绝不会读错状态）。
+    if (g_kring && E->pos == 0 && E->ring_owner[cur_slot(E)] != -1) {
+        logf_("WARNING concurrency: slot %d ring reused by a new sequence (parked id %d loses its window ring)\n",
+              cur_slot(E), E->ring_owner[cur_slot(E)]);
+        E->ring_owner[cur_slot(E)] = -1;
+    }
     follow = std::max(0, follow);
     // [dsv4-xcall] a pending held state continues only through a coned prefill of >= xcone_need() rows (this call + the
     // rows later calls still feed); else it is completed first
@@ -11813,7 +12425,7 @@ static void draft_window(Engine* E) {
             linq(c, W.wkv, c.d_mx, D, m, kv, HD);
             rms(st, kv, HD, W.kv_norm, kv, HD, m, HD);
             rope(st, kv, HD, m, 1, HD, c.cosv[0], c.sinv[0], p, 1, 0);
-            q_fp8(st, kv, HD, m, HD, nullptr, 0, W.kvw, HD, p, W.kmask);
+            q_fp8(st, kv, HD, m, HD, nullptr, 0, slot_kvw(W, cur_slot(E)), HD, p, W.kmask);   // [dsv4-conc-p1] 按槽位写环
         }
     }
     E->mh_n = 0;
@@ -12099,11 +12711,13 @@ void snap_mark(Engine* E, int P) {
     for (int& g : E->snap_got) g = 0;
 }
 // [dsv4-rel2-p1] every window ring (main layers on their owners, drafter stages) to its snapshot ring or back
+// [dsv4-conc-p1] 按当前激活槽位取 ring / kvsnap：两个序列的快照环互不覆盖
 static void kv_snap(Engine* E, bool save) {
     auto cp = [&](Layer& W) {
         Card& c = E->cards[W.card];
         DevGuard dg(c.dev);
-        DCK(cudaMemcpyAsync(save ? W.kvsnap : W.kvw, save ? W.kvw : W.kvsnap, (size_t)ARING * HD * 2,
+        bf16* r = slot_kvw(W, cur_slot(E)), * s = slot_kvsnap(W, cur_slot(E));
+        DCK(cudaMemcpyAsync(save ? s : r, save ? r : s, (size_t)ARING * HD * 2,
                             cudaMemcpyDeviceToDevice, c.st));
     };
     for (int l = 0; l < NL; l++) cp(E->L[l]);
@@ -12211,13 +12825,16 @@ int trim(Engine* E, int L) {
 // (the path trim / snap_restore take): exact by construction.
 namespace {
 struct SeqHdr {
-    uint32_t magic = 0x31515344u, ver = 4;   // 2: [dsv4-rel2-p1] kring; 3: [dsv4-rel4-p2] park; 4: [dsv4-xcall] xpend
+    uint32_t magic = 0x31515344u, ver = 5;   // 2: [dsv4-rel2-p1] kring; 3: [dsv4-rel4-p2] park; 4: [dsv4-xcall] xpend;
+                                            // 5: [dsv4-conc-p1] ring_slot / ring_live（ver 5 的 blob 与旧版互不接受）
     int pos = 0, lo = 0, slo = 0, shi = 0, cone_min = 0, snap_pos = -1, snap_cone = 0, mh_pos0 = 0, mh_n = 0, ntok = 0, maxctx = 0, dspark = 0;
     int tc[4] = {}, tail_n[4] = {};
     int ds_plain = 0, ds_probe = 0, ds_cnt = 0, lk_hold = 0;
     double ds_ms_spec = 0, ds_ms_plain = 0, ds_wms = 0, ds_wtok = 0, ds_lam = 0;
     int kring = 0;   // [dsv4-rel2-p1] window K/V as rings: the whole ring + the snapshot ring instead of row ranges
     int parked = 0;  // [dsv4-rel4-p2] 1 = seq_park's blob: the src rows stay with the engine (not in the blob)
+    int ring_slot = 0;   // [dsv4-conc-p1] 这条序列绑定的窗口环槽位（0/1）：unpark 恢复到同一槽，不跨槽搬环
+    int ring_live = 0;   // [dsv4-conc-p1] 1 = 环留在引擎的槽位上（keep_ring park）：blob 不含环字节，恢复只换指针
     int xpend = 0;   // [dsv4-xcall] the last chunk skipped layers 21-39 (Engine::xcone_prev)
     int xpend_until = 0;   // [dsv4-xcall] review M1
 };
@@ -12230,23 +12847,27 @@ struct SeqPiece {   // one device range of the blob
 void seq_pieces(Engine* E, const SeqHdr& h, std::vector<SeqPiece>& v) {
     const int srcs[4] = {2, 8, 14, 20};
     if (h.kring) {   // [dsv4-rel2-p1] the ring (positions pos - ARING .. pos - 1), the snapshot ring when one is held
-        for (int r = 0; r < (h.snap_pos >= 0 ? 2 : 1); r++) {
-            for (int l = 0; l < NL; l++)
-                v.push_back({E->L[l].card, r ? E->L[l].kvsnap : E->L[l].kvw, (size_t)ARING * HD * 2});
-            if (h.dspark)
-                for (int k = 0; k < 3; k++)
-                    v.push_back({(int)E->cards.size() - 1, r ? E->M[k].kvsnap : E->M[k].kvw, (size_t)ARING * HD * 2});
+        // [dsv4-conc-p1] 按序列绑定的槽位导出/导入；ring_live = 环留在槽位上（keep_ring park）→ 本 blob 不带环字节
+        const int sl = h.ring_slot == 1 ? 1 : 0;
+        if (!h.ring_live) {
+            for (int r = 0; r < (h.snap_pos >= 0 ? 2 : 1); r++) {
+                for (int l = 0; l < NL; l++)
+                    v.push_back({E->L[l].card, r ? slot_kvsnap(E->L[l], sl) : slot_kvw(E->L[l], sl), (size_t)ARING * HD * 2});
+                if (h.dspark)
+                    for (int k = 0; k < 3; k++)
+                        v.push_back({(int)E->cards.size() - 1, r ? slot_kvsnap(E->M[k], sl) : slot_kvw(E->M[k], sl), (size_t)ARING * HD * 2});
+            }
         }
     }
     for (int r = 0; r < 2 && !h.kring; r++) {   // window rows: [lo, pos), then the snapshot's [slo, shi) (empty: shi <= slo)
         const int a = r ? h.slo : h.lo, n = r ? h.shi - h.slo : h.pos - h.lo;
         if (n <= 0) continue;
         for (int l = 0; l < NL; l++)
-            v.push_back({E->L[l].card, E->L[l].kvw + (size_t)a * HD, (size_t)n * HD * 2});
+            v.push_back({E->L[l].card, slot_kvw(E->L[l], h.ring_slot == 1 ? 1 : 0) + (size_t)a * HD, (size_t)n * HD * 2});
         if (h.dspark)
             for (int k = 0; k < 3; k++)
-                v.push_back({(int)E->cards.size() - 1, E->M[k].kvw + (size_t)a * HD, (size_t)n * HD * 2});
-    }
+                v.push_back({(int)E->cards.size() - 1, slot_kvw(E->M[k], h.ring_slot == 1 ? 1 : 0) + (size_t)a * HD, (size_t)n * HD * 2});
+    }   // （非环模式 kvw1 为 nullptr，访问器回退 slot 0）
     for (int si = 0; si < 4; si++) {
         const int k = E->L[srcs[si]].card;
         Card& c = E->cards[k];
@@ -12277,7 +12898,7 @@ void seq_sync_all(Engine* E) {
 }
 }  // namespace
 
-size_t seq_bytes(Engine* E, bool park) {
+size_t seq_bytes(Engine* E, bool park, bool keep_ring) {
     if (E->pos <= 0) return 0;
     SeqHdr h;
     h.parked = park;
@@ -12286,6 +12907,8 @@ size_t seq_bytes(Engine* E, bool park) {
     seq_ranges(E, h);
     h.dspark = E->dspark;
     h.kring = g_kring;
+    h.ring_slot = cur_slot(E);   // [dsv4-conc-p1] 序列绑定的槽位（见 set_slot_pair）
+    h.ring_live = keep_ring && park && g_kring ? 1 : 0;   // [dsv4-conc-p1] 环留槽 → blob 不含环
     h.mh_n = E->mh_n;
     for (int i = 0; i < 4; i++) h.tc[i] = E->tc[i];
     std::vector<SeqPiece> v;
@@ -12294,9 +12917,9 @@ size_t seq_bytes(Engine* E, bool park) {
     for (auto& p : v) b += p.bytes;
     return b;
 }
-static size_t seq_save_i(Engine* E, std::vector<uint8_t>& out, bool park);
-size_t seq_save(Engine* E, std::vector<uint8_t>& out) { return seq_save_i(E, out, false); }
-static size_t seq_save_i(Engine* E, std::vector<uint8_t>& out, bool park) {
+static size_t seq_save_i(Engine* E, std::vector<uint8_t>& out, bool park, bool keep_ring);
+size_t seq_save(Engine* E, std::vector<uint8_t>& out) { return seq_save_i(E, out, false, false); }
+static size_t seq_save_i(Engine* E, std::vector<uint8_t>& out, bool park, bool keep_ring) {
     out.clear();
     if (E->pos <= 0 || E->snap_req >= 0 || (int)E->toks.size() != E->pos) return 0;
     seq_quiesce(E);
@@ -12315,6 +12938,8 @@ static size_t seq_save_i(Engine* E, std::vector<uint8_t>& out, bool park) {
     h.maxctx = E->o.maxctx;
     h.dspark = E->dspark;
     h.kring = g_kring;
+    h.ring_slot = cur_slot(E);   // [dsv4-conc-p1] 这条序列绑定的槽位
+    h.ring_live = keep_ring && park && g_kring ? 1 : 0;   // [dsv4-conc-p1] keep_ring park：环留在槽位上
     for (int i = 0; i < 4; i++) h.tc[i] = E->tc[i], h.tail_n[i] = E->tail_n[i];
     h.ds_plain = E->ds_plain;
     h.ds_probe = E->ds_probe;
@@ -12356,20 +12981,24 @@ static int kv_take(Engine* E, int rid) {
     if (E->lz) {   // every destination's pages + the rope of its positions mapped first, in one growth (review rel7 L3,
         int top[4] = {-1, -1, -1, -1};   // kb re-review M1': a later source's failure after an earlier one moved)
         for (int si = 0; si < 4; si++)
-            if (!(r.np[si] > 0 && r.base[si] + E->kvcap[si] <= E->kvP[si]))
-                top[si] = kv_pick(E, si, rid) + std::max((r.tc[si] + KVPG - 1) / KVPG, 1);
+            if (E->dual ? r.base[si] != dual_part_base(E, si, cur_slot(E))
+                        : !(r.np[si] > 0 && r.base[si] + E->kvcap[si] <= E->kvP[si]))
+                top[si] = (E->dual ? dual_part_base(E, si, cur_slot(E)) : kv_pick(E, si, rid)) +
+                          std::max((r.tc[si] + KVPG - 1) / KVPG, 1);
         if (!lz_ensure(E, top, r.tc[3])) return -4;
     }
     for (int si = 0; si < 4; si++) {
         const int np = (r.tc[si] + KVPG - 1) / KVPG;
-        if (r.np[si] > 0 && r.base[si] + E->kvcap[si] <= E->kvP[si]) {   // in place
+        // [dsv4-conc-p2] 双激活：目标槽的 run 必须落在自己的分区里；已在分区基点算 in place
+        const int pb = E->dual ? dual_part_base(E, si, cur_slot(E)) : -1;
+        if (E->dual ? (r.np[si] > 0 && r.base[si] == pb) : (r.np[si] > 0 && r.base[si] + E->kvcap[si] <= E->kvP[si])) {   // in place
             E->ab[si] = r.base[si];
             for (int p = r.base[si]; p < r.base[si] + r.np[si]; p++) E->kvown[si][p] = -1;
             E->ares[si] = r.np[si];
             inpl = true;
             continue;
         }
-        const int b = kv_pick(E, si, rid);
+        const int b = E->dual ? pb : kv_pick(E, si, rid);
         if (E->lz) {   // [dsv4-ctx-lazy] the destination pages mapped first
             int top[4] = {-1, -1, -1, -1};
             top[si] = b + std::max(np, 1);
@@ -12379,17 +13008,29 @@ static int kv_take(Engine* E, int rid) {
         }
         for (int p = b; p < b + std::max(np, 1); p++)   // others in the way move away or leave VRAM (own pages stay)
             if (E->kvown[si][p] > 0 && E->kvown[si][p] != rid) kv_move_out(E, E->kvown[si][p], si, b, b + std::max(np, 1));
-        if (r.np[si] > 0) {   // device move, every card; dst below src: forward chunks of at most the distance
-            const size_t d = (size_t)(r.base[si] - b) * KVPG;
+        if (r.np[si] > 0) {   // device move, every card
+            // [dsv4-conc-p2] 双激活时目标分区基点 b 可能高于或低于 r.base：按 memmove 规则选方向、块长 ≤ 两者距离
+            const ptrdiff_t gap = (ptrdiff_t)((size_t)b * KVPG) - (ptrdiff_t)((size_t)r.base[si] * KVPG);
+            const size_t g = std::max<size_t>(std::llabs(gap), 1);
             for (auto& c : E->cards) {
                 DevGuard dg(c.dev);
-                for (size_t i = 0; i < (size_t)r.tc[si]; i += d) {
-                    const size_t m = std::min(d, (size_t)r.tc[si] - i);
-                    DCK(cudaMemcpyAsync(c.src[si].pck + ((size_t)b * KVPG + i) * HD, c.src[si].pck + ((size_t)r.base[si] * KVPG + i) * HD,
-                                        m * HD * 2, cudaMemcpyDeviceToDevice, c.st));
+                auto mv = [&](size_t i, size_t m) {
+                    DCK(cudaMemcpyAsync(c.src[si].pck + ((size_t)b * KVPG + i) * HD,
+                                        c.src[si].pck + ((size_t)r.base[si] * KVPG + i) * HD, m * HD * 2,
+                                        cudaMemcpyDeviceToDevice, c.st));
                     DCK(cudaMemcpyAsync(c.src[si].pik + ((size_t)b * KVPG + i) * IDIM,
                                         c.src[si].pik + ((size_t)r.base[si] * KVPG + i) * IDIM, m * IDIM * 2,
                                         cudaMemcpyDeviceToDevice, c.st));
+                };
+                const size_t nrow = (size_t)r.tc[si];
+                if (gap <= 0) {   // dst 在 src 下方：从前向后
+                    for (size_t i = 0; i < nrow; i += g) mv(i, std::min(g, nrow - i));
+                } else {   // dst 在 src 上方：从后向前
+                    for (size_t i = nrow; i > 0;) {
+                        const size_t m = std::min(g, i);
+                        mv(i - m, m);
+                        i -= m;
+                    }
                 }
             }
             for (int p = r.base[si]; p < r.base[si] + r.np[si]; p++)
@@ -12449,8 +13090,10 @@ static int kv_take(Engine* E, int rid) {
 }
 static int seq_load_i(Engine* E, const std::vector<uint8_t>& in, int rid);
 int seq_load(Engine* E, const std::vector<uint8_t>& in) { return seq_load_i(E, in, 0); }
-int seq_park(Engine* E, std::vector<uint8_t>& out) {
-    if (seq_save_i(E, out, true) == 0) return 0;
+// [dsv4-conc-p1] keep_ring = 窗口环留在本序列的槽位上（blob 不含环；unpark 回同一槽只换指针）。
+// 这是阶段 2 "两序列并存、切换零拷贝" 的入口；默认 keep_ring = false，park 的字节与行为与旧版逐位一致。
+int seq_park_ex(Engine* E, std::vector<uint8_t>& out, bool keep_ring) {
+    if (seq_save_i(E, out, true, keep_ring) == 0) return 0;
     const int rid = ++E->kv_rid;
     Engine::KvRes& r = E->kvres[rid];
     for (int si = 0; si < 4; si++) {   // the active run (its used pages) changes owner; the rest is free again
@@ -12461,9 +13104,22 @@ int seq_park(Engine* E, std::vector<uint8_t>& out) {
             if (E->kvown[si][p] == -1) E->kvown[si][p] = p < E->ab[si] + r.np[si] ? rid : 0;
         E->ares[si] = 0;
     }
+    if (keep_ring && g_kring) {   // [dsv4-conc-p1] 环归属记到 rid（cur_slot 在 reset 之前仍是本序列的槽位）
+        const int s = cur_slot(E);
+        if (E->ring_owner[s] != -1 && E->ring_owner[s] != rid)
+            logf_("WARNING concurrency: slot %d ring owner %d replaced by parked id %d\n", s, E->ring_owner[s], rid);
+        E->ring_owner[s] = rid;
+    }
+    if (E->dual) {   // [dsv4-conc-p2] 该槽已无序列：影子作废、run 计数清零（页已归 rid，reset 的 kv_release 不动它们）
+        const int s = cur_slot(E);
+        E->slot_ready[s] = false;
+        E->slot_live[s] = false;
+        for (int si = 0; si < 4; si++) E->ss[s].ares[si] = 0;
+    }
     reset(E);
     return rid;
 }
+int seq_park(Engine* E, std::vector<uint8_t>& out) { return seq_park_ex(E, out, false); }
 int seq_unpark(Engine* E, const std::vector<uint8_t>& in, int id) {
     if (id <= 0) return -1;
     const int r = seq_load_i(E, in, id);
@@ -12473,6 +13129,8 @@ int seq_unpark(Engine* E, const std::vector<uint8_t>& in, int id) {
 void seq_res_free(Engine* E, int id) {
     auto it = E->kvres.find(id);
     if (it == E->kvres.end()) return;
+    for (int s = 0; s < 2; s++)
+        if (E->ring_owner[s] == id) E->ring_owner[s] = -1;   // [dsv4-conc-p1] 驻留环的归属随 id 一起释放
     for (int si = 0; si < 4; si++)
         for (int p = it->second.base[si]; p < it->second.base[si] + it->second.np[si]; p++)
             if (E->kvown[si][p] == id) E->kvown[si][p] = 0;
@@ -12489,12 +13147,27 @@ size_t seq_res_host(Engine* E, int id) {
     auto it = E->kvres.find(id);
     return it == E->kvres.end() ? 0 : it->second.host.size();
 }
+// [dsv4-conc-p1] 新建序列的窗口环槽位（0/1）：必须在引擎无序列时（reset/park 之后、prefill 之前）调用一次。
+// 返回 0 = 已选；-1 = 槽位非法 / 非环模式（kvw1 不存在）；-2 = 引擎还持有序列（先 park 或 reset）；
+// -3 = 该槽还挂着一条 parked 序列的驻留环（先 seq_res_free 那个 id，否则会踩掉它的环）。
+int set_slot_pair(Engine* E, int slot) {
+    if (slot < 0 || slot > 1 || !g_kring) return -1;
+    if (slot == 1 && !E->L[0].kvw1) return -1;
+    // [dsv4-conc-p2] 双激活：可以切到目标槽开新序列（另一槽的活序列保持驻留），不需要引擎"无序列"
+    if (E->dual) return slot_new(E, slot);
+    if (E->pos > 0) return -2;
+    if (E->ring_owner[slot] != -1) return -3;
+    E->active_slot_pair = slot;
+    logf_("concurrency: new sequence bound to window ring slot %d\n", slot);
+    return 0;
+}
+int slot_pair(Engine* E) { return cur_slot(E); }
 // [dsv4-rel5-p3] the host buffers: pinned MB held (in use + cache), cache MB, counters reused / new pinned / new pageable
 void seq_res_hostinfo(Engine* E, double* pinned_mb, double* cache_mb, long cnt[3]) {
     if (pinned_mb) *pinned_mb = E->kv_pinned / 1e6;
     if (cache_mb) *cache_mb = E->kvfree_b / 1e6;
     if (cnt)
-        for (int i = 0; i < 3; i++) cnt[i] = E->kvh_n[i];
+        for (int i = 0; i < 3; i++) cnt[i] = E->kvh_n[i];   // (3 个计数：reused/pinned/pageable，与卡数无关)
 }
 void seq_res_trim(Engine* E) { kvh_trim(E, 0); }
 void seq_res_info(Engine* E, int* nvram, double* vram_mb, double* host_mb, long cnt[5]) {
@@ -12522,6 +13195,12 @@ static int seq_load_i(Engine* E, const std::vector<uint8_t>& in, int rid) {
         h.pos <= 0 || h.pos > E->o.maxctx || h.ntok != h.pos || h.lo < 0 || h.lo > h.pos || h.slo < 0 || h.shi > h.lo ||
         h.mh_n < 0 || h.mh_n > WIN || h.snap_pos > h.pos)
         return -1;
+    // [dsv4-conc-p1] 槽位与环形态自洽：ring_live 只在 park（rid > 0）+ 环模式下成立；驻留环必须还属于本 id；
+    // 带环的 blob 只能落到空槽（否则会踩掉另一条序列的驻留环）。
+    if (h.ring_slot < 0 || h.ring_slot > 1 || h.ring_live < 0 || h.ring_live > 1) return -1;
+    if (h.ring_live && (rid <= 0 || !g_kring)) return -1;
+    if (g_kring && h.ring_live && E->ring_owner[h.ring_slot] != rid) return -1;
+    if (g_kring && !h.ring_live && E->ring_owner[h.ring_slot] != -1) return -1;
     for (int si = 0; si < 4; si++)   // review rel1 L: the header's row counts within this engine's buffers
         if (h.tc[si] < 0 || h.tc[si] > (si == 3 ? E->o.maxctx : E->o.maxctx / 2 + 1)) return -1;
     std::vector<SeqPiece> v;
@@ -12535,7 +13214,26 @@ static int seq_load_i(Engine* E, const std::vector<uint8_t>& in, int rid) {
         for (int si = 0; si < 4; si++)
             if (it->second.tc[si] != h.tc[si]) return -1;
     }
-    reset(E);   // quiesce, counters (the bookkeeping is overwritten below)
+    // [dsv4-conc-p2] 双激活：往**被动槽**装载时不能 reset（它会 kv_release 当前活跃槽的 run）。先把当前槽装进
+    // 影子，再切到目标槽、只释放/清空该槽自己的残留；装到当前活跃槽 = 单序列语义，仍走 reset。
+    const bool dual_load = E->dual && h.ring_slot != E->active_slot_pair;
+    if (dual_load) {
+        slot_state_store(E, E->active_slot_pair);
+        E->active_slot_pair = h.ring_slot;
+        slot_bufs_bind(E, h.ring_slot);
+        if (E->slot_ready[h.ring_slot]) {   // 该槽残留的 run（若有页）先释放；随后按 blob/rid 重新装
+            for (int si = 0; si < 4; si++) {
+                E->ab[si] = E->ss[h.ring_slot].ab[si];
+                E->ares[si] = E->ss[h.ring_slot].ares[si];
+            }
+            kv_release(E);
+        } else {
+            for (int si = 0; si < 4; si++) E->ab[si] = E->ares[si] = 0;
+        }
+        seq_clear_fields(E);
+    } else {
+        reset(E);   // quiesce, counters (the bookkeeping is overwritten below)
+    }
     if (rid > 0) {   // review rel7 M3 (a dead entry was refused above)
         const int kt = kv_take(E, rid);
         if (kt <= 0) return kt < 0 ? -4 : -1;   // [kb-dsv4-ctxgrow] -4: the parked rows stay for a later try
@@ -12592,6 +13290,13 @@ static int seq_load_i(Engine* E, const std::vector<uint8_t>& in, int rid) {
     E->ds_lam = h.ds_lam;
     E->xcone_prev = h.xpend != 0;   // [dsv4-xcall]
     E->xpend_until = h.xpend_until;
+    // [dsv4-conc-p1] 恢复到序列自己的槽位（不跨槽搬环；keep_ring 的环本来就在槽上，这里只是指针选择）
+    E->active_slot_pair = h.ring_slot == 1 ? 1 : 0;
+    if (h.ring_live) E->ring_owner[h.ring_slot] = -1;   // 驻留环已归属这条活跃序列（不再属于 parked id）
+    if (E->dual) {
+        slot_state_store(E, E->active_slot_pair);   // [dsv4-conc-p2] 装载后的状态进影子，供换槽
+        E->slot_live[E->active_slot_pair] = true;
+    }
     seq_moved(E);
     return E->pos;
 }
@@ -13015,7 +13720,7 @@ static void hspin(Engine* E, const volatile int* f, int v, const char* what) {
                 said = true;
                 logf_("WARNING still waiting for %s after 5 s (flag %d, want %d, layer %d)\n", what, *f, v, g_wl);
             }
-            for (int k = 0; k < 3; k++) {   // never recorded: success unless that card's context is broken
+            for (int k = 0; k < (int)E->cards.size(); k++) {   // never recorded: success unless that card's context is broken
                 if (!E->ev_probe[k]) continue;
                 cudaError_t er = cudaEventQuery(E->ev_probe[k]);
                 DCHECK(er == cudaSuccess || er == cudaErrorNotReady, "waiting for %s: CUDA error %s (card %d)", what,

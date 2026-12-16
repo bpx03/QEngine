@@ -56,6 +56,17 @@ struct H {
     long n_pfx_made = 0, n_pfx_used = 0;
     long n_saved = 0, n_loaded = 0, n_dropped = 0, n_skipped = 0;
     int nocache = 0;
+    int keep_ring = 0;   // [dsv4-conc-p1] archive 的 park 是否把窗口环留在其槽位上（默认 0 = 环随 blob 走，旧行为逐位不变）
+    // [dsv4-conc-p2] 双激活（阶段 2）：两个槽各持一条序列的账本（toks/next/snap/steering/live），与引擎每槽状态
+    // 一一对应。dual_on 时上面的 toks/next/snap/hsel/live 只当“当前绑定槽”的镜像（每次调用前后 bind/store）。
+    struct DHold {
+        std::vector<int> toks, snap;
+        int next = -1;
+        SteerSel sel;
+        int live = 0;
+        int used = 0;
+    } ds[2];
+    int dual_on = 0;
     long steps = 0;            // the next start reuses nothing (one shot; cache_prompt false)
     // [dsv4-steer] activation steering (src/steer.h; QE_STEER / QE_STEER_DIR / QE_STEER_DEFAULT read at dsv4_create):
     // the loaded vectors, the server default, their info JSON; sel = the next start's selection (qe_set_steering_ex),
@@ -142,7 +153,27 @@ double meminfo_gib(const char* key) {
 }
 // the archive's floor: it gives memory back before the engine's memory guard (DSV4_GUARD_GIB, 8 GiB, freeing up to
 // + 4) drops expert host copies: guard + 4 + max(4 GiB, 3 % of RAM)
+// [dsv4-archfloor] 2026-12-16 主人令：不要因为宿主内存压力丢弃 KV/归档——“归档大一点也可以，不用这么省内存，即使
+// 内存不够，还有 swap 内存可以用”。实测动机：本机 MemTotal 566 GiB -> 原公式地板 = 8 + 4 + max(4, 0.03*566) = 29 GiB，
+// 而宿主 MemAvailable 常态只有 ~49 GiB（Qwen4 容器 282.7 + DSV4 171 + 他人 Vivado 37），上下文 give-back 之后稍有
+// 波动就 LRU 丢归档（实测两条 306175 token 的 agent 请求 0% 命中、全量重算各 ~90s）。故加一个直接覆盖公式的旋钮：
+// DSV4_ARCH_FLOOR_GIB=<GiB>，设了且真的解析出 >=0 就拿它当地板（绕过原公式）；未设 / 解析失败（空串、乱码、负数）
+// -> 原公式，逐字节等价现状。判定用 strtod + endptr 而不是 atof：atof 对乱码也给 0.0，会被误当成“地板 = 0”这个
+// 合法值，从而在打错字时静默变成“永不因压力丢弃”；尾随空白（docker -e / shell 引号容易带进来）则不算解析失败。
+// 只动“归档让路”的这一条地板：arch_pressure() 的 seq_res_trim 先让路、"archive full" 容量丢弃、以及引擎自己的
+// memory guard（dsv4.cu mem_guard()，MemAvailable < DSV4_GUARD_GIB 起丢 resident pool 专家的 host 副本）全部不动。
+// 下限提醒：地板低于 guard 的 hi（= DSV4_GUARD_GIB + 4 = 12）会把让路顺序倒过来——guard 先在 8 GiB 动手丢专家副本
+// （decode 变慢），归档还握着内存不放。原公式的 guard + 4 + ... 正是为了“归档先让路”，故建议 >= 12。
 double arch_floor_gib() {
+    static const double ef = [] {   // [dsv4-archfloor] -1 = 未设或解析失败（走原公式）
+        const char* s = getenv("DSV4_ARCH_FLOOR_GIB");
+        if (!s) return -1.0;
+        char* e = nullptr;
+        const double v = strtod(s, &e);   // strtod 自带跳过前导空白；e == s = 一个数字都没解析出来
+        while (*e == ' ' || *e == '\t') e++;   // 尾随空白不算解析失败（docker -e / shell 引号容易带进来）
+        return (e != s && *e == '\0' && v >= 0.0) ? v : -1.0;
+    }();
+    if (ef >= 0.0) return ef;
     static const double g = getenv("DSV4_GUARD_GIB") ? atof(getenv("DSV4_GUARD_GIB")) : 8.0;
     static const double tot = meminfo_gib("MemTotal");
     return g + 4.0 + std::max(4.0, 0.03 * std::max(0.0, tot));
@@ -189,7 +220,7 @@ void arch_save_active(H* h, int skip_rid = 0) {
     if (h->arch_cap_gib <= 0 || h->toks.empty()) return;
     std::vector<int> seq = h->toks;
     arch_pressure(h);
-    const size_t need = seq_bytes(h->e, true);   // [dsv4-rel4-p2] parked: the compressed K/V stays in the VRAM pool
+    const size_t need = seq_bytes(h->e, true, h->keep_ring != 0);   // [dsv4-rel4-p2] parked: the compressed K/V stays in the VRAM pool
     const double av = meminfo_gib("MemAvailable");
     // review rel4 M4: skip_rid = the entry being restored (left the archive; its host copy goes with the unpark)
     auto held_now = [&] {
@@ -224,7 +255,8 @@ void arch_save_active(H* h, int skip_rid = 0) {
     bool snap_pre = false;
     try {   // review rel1 L: an allocation failure skips the save (degrade), never escapes the C API
         snap_pre = snap_pos(h->e) == (int)h->snap.size();   // (before the park resets the engine)
-        if ((e.rid = seq_park(h->e, e.blob)) == 0) return;   // (the engine holds no sequence after a park)
+        // [dsv4-conc-p1] keep_ring: 窗环留槽（blob 无环字节），unpark 回同一槽只换指针；默认走旧路径
+        if ((e.rid = (h->keep_ring ? seq_park_ex(h->e, e.blob, true) : seq_park(h->e, e.blob))) == 0) return;   // (the engine holds no sequence after a park)
     } catch (const std::bad_alloc&) {
         h->n_skipped++;
         fprintf(stderr, "[dsv4] archive: no host memory for a conversation of %zu tokens: not kept\n", seq.size());
@@ -258,6 +290,25 @@ void arch_prune(H* h) {
 }
 // [dsv4-steer] the engine's passes run with this selection (no-op when unchanged)
 void apply(H* h, const SteerSel& s) { set_steer(h->e, s.vec, s.mode, s.lo, s.hi, s.scale); }
+// [dsv4-conc-p2] 双激活：把槽的账本装进 H 的现有字段 / 把现有字段写回槽（每次 dual 调用前后各一次）
+void h_bind_slot(H* h, int s) {
+    h->toks = h->ds[s].toks;
+    h->next = h->ds[s].next;
+    h->snap = h->ds[s].snap;
+    h->hsel = h->ds[s].sel;
+    h->live = h->ds[s].live;
+}
+void h_store_slot(H* h, int s) {
+    h->ds[s].toks = h->toks;
+    h->ds[s].next = h->next;
+    h->ds[s].snap = h->snap;
+    h->ds[s].sel = h->hsel;
+    h->ds[s].live = h->live;
+    h->ds[s].used = 1;
+}
+void h_clear_slot(H* h, int s) {
+    h->ds[s] = H::DHold();
+}
 }  // namespace
 
 extern "C" {
@@ -832,6 +883,109 @@ int dsv4_ctx_idle(void* p) {
 }
 // the next dsv4_start reuses nothing (a fresh prefill; the held conversation goes to the archive first)
 void dsv4_set_nocache(void* p) { ((H*)p)->nocache = 1; }
+// [dsv4-conc-p1] 窗口环槽位（阶段 2 的 server 双激活入口）：新建序列前选 0/1；错误码见 dsv4.h 的 set_slot_pair
+int dsv4_set_slot_pair(void* p, int slot) { return set_slot_pair(((H*)p)->e, slot); }
+int dsv4_slot_pair(void* p) { return slot_pair(((H*)p)->e); }
+// [dsv4-conc-p2] 双激活（阶段 2）：开/关两序列驻留，以及换槽（换槽 = 标量 + 跨 pass 小状态缓冲的指针切换）
+int dsv4_set_dual(void* p, int on) { return dual_enable(((H*)p)->e, on != 0); }
+int dsv4_use_slot(void* p, int slot) { return slot_use(((H*)p)->e, slot); }
+// [dsv4-conc-p2] 双激活 API（阶段 2，P2-A）：begin → 两个槽各 prefill 一条 → dual_step 按槽交替 → drop/end。
+// 适用边界：greedy（samp_on == false）、无双图、无 Engram NVMe 表；不满足时返回负码，调用方回退时间切片。
+// 错误码：-1 参数/未 begin；-2 该槽已有序列（先 drop）；-3 begin 时引擎还持有序列（先 park）；-7 采样式解码
+// 与双激活不兼容；-10+r 引擎拒绝（-11 非环模式 / -13 驻留环 / -18 槽有活序列）；-20+r 换槽失败。
+int dsv4_dual_begin(void* p) {
+    H* h = (H*)p;
+    h->wait();
+    if (h->dual_on) return 0;
+    if (!h->toks.empty() || engine_pos(h->e) > 0) return -3;   // 先 park 现有序列（引擎须空闲）
+    const int r = dual_enable(h->e, true);
+    if (r != 0) {
+        fprintf(stderr, "[dsv4] dual active refused (%d)\n", r);
+        return r;
+    }
+    h->dual_on = 1;
+    return 0;
+}
+int dsv4_dual_prefill(void* p, int slot, const int* ids, int n, int* reuse_out) {
+    H* h = (H*)p;
+    h->wait();
+    if (!h->dual_on || slot < 0 || slot > 1) return -1;
+    if (h->ds[slot].used) return -2;   // 该槽已有序列：先 dual_drop
+    if (sampling_on(h->e)) {   // 采样块/emit 是全引擎一份：双激活限 greedy
+        fprintf(stderr, "[dsv4] dual active needs greedy decoding (sampling on)\n");
+        return -7;
+    }
+    if (n < 1 || n + 16 > h->o.maxctx) return -1;
+    const int r = set_slot_pair(h->e, slot);   // dual 下 = slot_new：切槽 + 清该槽字段 + 分区基点
+    if (r != 0) return -10 + r;
+    h_bind_slot(h, slot);   // 新序列：空账本
+    const int nc = h->nocache;
+    h->nocache = 1;         // 不复用、不归档：双激活的序列必须驻留
+    const int t = start_safe(h, ids, n, reuse_out, false);
+    h->nocache = nc;
+    if (t >= 0) {
+        h_store_slot(h, slot);
+        slot_commit(h->e, slot);   // 引擎：状态进影子 + slot_live/ready
+    } else {
+        h_clear_slot(h, slot);
+        h->toks.clear();
+        h->next = -1;
+        h->snap.clear();
+        h->live = 0;
+        if (slot_use(h->e, slot) == 0) reset(h->e);   // 失败的新序列：清掉它可能留下的半截 run
+        slot_release(h->e, slot);
+    }
+    return t;
+}
+int dsv4_dual_step(void* p, int slot, int* out, int cap) {
+    H* h = (H*)p;
+    if (!h->dual_on || slot < 0 || slot > 1 || !h->ds[slot].used) return -1;
+    if (sampling_on(h->e)) return -7;
+    h->wait();
+    h_bind_slot(h, slot);
+    const int r = slot_use(h->e, slot);   // 换到该槽（标量 + 跨 pass 小状态指针）
+    if (r != 0) {
+        h_store_slot(h, slot);
+        return -20 + r;
+    }
+    const int n = dsv4_step(p, out, cap);
+    h_store_slot(h, slot);
+    return n;
+}
+int dsv4_dual_drop(void* p, int slot) {
+    H* h = (H*)p;
+    if (!h->dual_on || slot < 0 || slot > 1 || !h->ds[slot].used) return -1;
+    h->wait();
+    h_bind_slot(h, slot);
+    const int r = slot_use(h->e, slot);
+    if (r == 0) reset(h->e);   // dual 下 reset 只清本槽（释放本槽的 run，另一槽不受影响）
+    h_clear_slot(h, slot);
+    slot_release(h->e, slot);
+    h->toks.clear();
+    h->next = -1;
+    h->snap.clear();
+    h->live = 0;
+    return r;
+}
+int dsv4_dual_pos(void* p, int slot) {
+    H* h = (H*)p;
+    if (slot < 0 || slot > 1 || !h->ds[slot].used) return -1;
+    return (int)h->ds[slot].toks.size();
+}
+int dsv4_dual_used(void* p, int slot) { return (slot >= 0 && slot <= 1) ? ((H*)p)->ds[slot].used : 0; }
+int dsv4_dual_end(void* p) {
+    H* h = (H*)p;
+    h->wait();
+    if (!h->dual_on) return 0;
+    for (int s = 0; s < 2; s++)
+        if (h->ds[s].used) return -2;   // 先把两个槽 drop
+    const int r = dual_enable(h->e, false);
+    if (r == 0) h->dual_on = 0;
+    return r;
+}
+// [dsv4-conc-p1] archive 的 park 模式：1 = 窗口环留在槽位上（零拷贝切换；只有两条序列能这样驻留，
+// 第 3 条要占槽时它的 blob 会失效并被拒绝恢复 = 丢缓存项，不会读错状态）
+void dsv4_set_keep_ring(void* p, int on) { ((H*)p)->keep_ring = on != 0; }
 void dsv4_reset(void* p) {
     H* h = (H*)p;
     h->wait();
