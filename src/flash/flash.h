@@ -1087,7 +1087,6 @@ public:
     // soft (the runtime switch under host-memory pressure): a failed allocation returns false instead of aborting
     bool start_ngram_stage(const HostTables* ht, bool soft = false);
     bool ngram_staged() const { return ngp_.flags != nullptr; }
-    void stop_ngram_stage();  // join before the table mappings / staging buffers are released
     // temperature <= 0: greedy; else sampled verification rows / first token (same seed on every card)
     void set_sampling(float temperature, float top_p, int top_k, float min_p, unsigned long long seed);
     // presence / frequency penalty of the bound slot (after set_sampling, which turns it off); its counts restart

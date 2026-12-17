@@ -5162,9 +5162,9 @@ static void* qe_create_body(const char* model_dir, const char* devices, int max_
             for (auto& t : e->pool) if (t.joinable()) t.join();
             if (e->mon.joinable()) e->mon.join();
             ng->join();  // (the n-gram pinning thread is a std::thread on this base: join it, the future alone would leave it joinable)
-            for (Worker* w : e->W) if (w) w->stop_ngram_stage();
+            for (Worker* w : e->W) if (w) w->ngram_stop();  // (main's staging-thread stop, flash.cu: idempotent, joins before the buffers die)
             if (e->pph)
-                for (Worker* w : e->pph->S) if (w) w->stop_ngram_stage();
+                for (Worker* w : e->pph->S) if (w) w->ngram_stop();
             delete e;
         }
     } ng_guard{e, &ng_th};
