@@ -338,7 +338,7 @@ double host_link_gbps();
 long long oom_reserve_mb();  // FLASH_OOM_RESERVE_MB (64), 0 = off
 double yarn_factor();        // 0: off
 // ranks: 1 (a pipeline stage, FLASH_PAR=pp / pp_prefill, pp_plan.h, whole layers [l0, l1) of the trunk; its
-// collectives are local and its exchanges no-ops), or 2 to kCommMaxRanks (5) tensor-parallel ranks. PP x TP
+// collectives are local and its exchanges no-ops), or 2 to kCommMaxRanks (6) tensor-parallel ranks. PP x TP
 // (FLASH_PAR=pptp): a pipeline stage of up to kMaxGroupTp ranks, each holding its TP slice of the stage's layers.
 // The QSA q heads (24) and DeltaNet heads (48 value / 16 key) no longer divide evenly at 5 ranks: the plan assigns
 // ranges by value (q_begin / q_end, v_begin / v_end) and every exchange slot is sized to q_capacity(), so the

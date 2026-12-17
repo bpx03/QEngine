@@ -1732,7 +1732,7 @@ constexpr int kXllRows = 8;  // rows of a tagged exchange (mr <= 8)
 // [q35-xll] fused q send of k_qsa_prep (decode, the ranks of xll_ranks_ok): the q-head blocks also store their head's
 // tagged words into every peer's slot (the words k_qxsend16_ll would store: same fp16 values)
 // [qfn4-xllf3] xd[g] = peer g's receive buffer (nullptr: this card / no send); rw = words per row (QPC x kQllHW)
-struct QllSend { float* xd[4] = {}; const unsigned* xseq = nullptr; size_t rank_off = 0, slot_floats = 0; unsigned slot_mask = 0; int rw = 0; };
+struct QllSend { float* xd[kMaxTp] = {}; const unsigned* xseq = nullptr; size_t rank_off = 0, slot_floats = 0; unsigned slot_mask = 0; int rw = 0; };
 template <bool K4 = false>
 // proj rows [q nqp heads (global qh0..)][gate local][k 2][v 2]; grid (nqp + 4, m)
 __global__ void k_qsa_prep(const float* __restrict__ proj, int ld, const bf16* __restrict__ qn, const bf16* __restrict__ kn,
@@ -4283,7 +4283,7 @@ __global__ void __launch_bounds__(64 * RG) k_qsa_attn_tc2(const float* __restric
 // tagged words into the peer's slot (the words k_xsend_ll would store)
 // [qfn4-xllf3] fused partial send of k_attn_merge (the ranks of xll_ranks_ok): xd[g] = owner g's receive buffer
 // (nullptr: this card / no send); heads split evenly, nh = QPC per owner
-struct PllSend { float* xd[4] = {}; const unsigned* xseq = nullptr; size_t rank_off = 0, slot_floats = 0; unsigned slot_mask = 0; int nh = 0; };
+struct PllSend { float* xd[kMaxTp] = {}; const unsigned* xseq = nullptr; size_t rank_off = 0, slot_floats = 0; unsigned slot_mask = 0; int nh = 0; };
 // merge the key splits 1..S-1 into split 0 (dst.o[0]): grid (NQ, m), HD threads
 __global__ void k_attn_merge(const __grid_constant__ AttnDst dst, int S, const PllSend ps = PllSend()) { QE_IDLE_PROBE_SITE;
     const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;

@@ -6,10 +6,10 @@
 
 namespace flash {
 std::vector<Plan> make_plan(int ngpu, const std::vector<double>& wts) {
-    // 1 rank: a pipeline stage (whole layers, make_stage_plans); TP: 2 to kMaxTp (5) ranks (the comm / exchange
+    // 1 rank: a pipeline stage (whole layers, make_stage_plans); TP: 2 to kMaxTp (6) ranks (the comm / exchange
     // buffers hold kCommMaxRanks ranks, k_idx_select gathers kMaxTp ranks' keys)
     if (ngpu < 1 || ngpu > kMaxTp || (int)wts.size() != ngpu)
-        throw std::runtime_error("flash: 1 (pipeline stage), 2 to 5 tensor-parallel ranks and as many expert-group weights expected");
+        throw std::runtime_error("flash: 1 (pipeline stage), 2 to 6 tensor-parallel ranks and as many expert-group weights expected");
     static_assert(NQ % 6 == 0 && LNV % 6 == 0 && LNV % LNK == 0, "head splits over 2 and 3 cards");
     static_assert(NQ % 4 == 0 && LNV % 4 == 0 && (LNV / 4) % (LNV / LNK) == 0, "head splits over 4 cards (whole key heads per card)");
     // uneven splits (the [q35-tp3] q35 split 16 heads on 3 ranks, 5 ranks: 4 / 5 / 5 / 5 / 5) come from the generic
