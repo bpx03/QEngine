@@ -10,7 +10,13 @@ std::vector<Plan> make_plan(int ngpu, const std::vector<double>& wts) {
     // buffers hold kCommMaxRanks ranks, k_idx_select gathers kMaxTp ranks' keys)
     if (ngpu < 1 || ngpu > kMaxTp || (int)wts.size() != ngpu)
         throw std::runtime_error("flash: 1 (pipeline stage), 2 to 6 tensor-parallel ranks and as many expert-group weights expected");
+#ifdef QE_Q35
+    // [qwen4-35b] 16 q heads / 32 value heads divide at 2 and 4 ranks and split unevenly at 3, 5 and 6 through the
+    // generic ranges ([q35-tp3]): demanding 6-way divisibility here would reject the q35 dims, which are legal
+    static_assert(NQ % 4 == 0 && LNV % 4 == 0 && LNV % LNK == 0, "head splits over 2 cards");
+#else
     static_assert(NQ % 6 == 0 && LNV % 6 == 0 && LNV % LNK == 0, "head splits over 2 and 3 cards");
+#endif
     static_assert(NQ % 4 == 0 && LNV % 4 == 0 && (LNV / 4) % (LNV / LNK) == 0, "head splits over 4 cards (whole key heads per card)");
     // uneven splits (the [q35-tp3] q35 split 16 heads on 3 ranks, 5 ranks: 4 / 5 / 5 / 5 / 5) come from the generic
     // q_begin / v_begin ranges and are bounded by make_plan's per-rank checks below

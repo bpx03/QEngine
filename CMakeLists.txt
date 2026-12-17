@@ -164,9 +164,10 @@ if(WIN32)  # [win] Flash-Next targets: the C API of the DLL exported, psapi as f
     target_link_libraries(${t} PRIVATE psapi)
   endforeach()
 endif()
-# [qwen4-35b] Qwen4-35B-A3B: the same engine sources compiled with its dims (QE_Q35, src/flash/flash.h)
-add_executable(flash_run_q35 src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_main.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
-add_library(qflash_q35 SHARED src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_capi.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
+# [qwen4-35b] Qwen4-35B-A3B: the same engine sources compiled with its dims (QE_Q35, src/flash/flash.h); plan.cu too:
+# make_plan / plan_groups live there since 574b59d's port and every engine target calls them
+add_executable(flash_run_q35 src/flash/flash.cu src/flash/plan.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_main.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
+add_library(qflash_q35 SHARED src/flash/flash.cu src/flash/plan.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_capi.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
 foreach(t flash_run_q35 qflash_q35)
   target_compile_definitions(${t} PRIVATE QE_Q35=1)
   target_include_directories(${t} PRIVATE src ${CMAKE_BINARY_DIR}/gen)
@@ -271,4 +272,14 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_tp5_plan_unit.cu)  # the CPU p
   target_include_directories(flash_tp5_plan_unit PRIVATE src)
   target_link_libraries(flash_tp5_plan_unit PRIVATE CUDA::cudart)
   add_test(NAME flash_tp5_plan_unit COMMAND flash_tp5_plan_unit)
+endif()
+
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_q35_plan_unit.cu)  # the same CPU planning sentinel with the QE_Q35
+  # dims: plan.cu compiled a second time with -DQE_Q35 (the dims are constexpr in flash.h, so the two configs need
+  # their own translation unit) - the guard against an engine target losing plan.cu again, plus the q35 splits
+  add_executable(flash_q35_plan_unit tests/flash_q35_plan_unit.cu src/flash/plan.cu)
+  target_compile_definitions(flash_q35_plan_unit PRIVATE QE_Q35=1)
+  target_include_directories(flash_q35_plan_unit PRIVATE src)
+  target_link_libraries(flash_q35_plan_unit PRIVATE CUDA::cudart)
+  add_test(NAME flash_q35_plan_unit COMMAND flash_q35_plan_unit)
 endif()
