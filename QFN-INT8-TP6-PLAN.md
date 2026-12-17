@@ -481,3 +481,14 @@ dos bucles indexan `pr[g]` con `g < p.ngpu` - con ngpu >= 5 se escribe fuera del
    equivoca. Con `FLASH_GRAPH=0 + FLASH_KCHK=1 + CUDA_LAUNCH_BLOCKING=1` el culpable se nombra solo. La rama que
    revienta es la LL: la puerta del consumidor usa `xll_on()` sin `xll_ranks_ok` (`flash.cu:8196` en c93e0647),
    que es correcta (emisor y consumidor LL son simetricos a cualquier ngpu) - NO tocar la regla.
+4. **La ventana de las 20 h corrio imagen vieja**: el lanzador del rig estaba desactualizado y arranco
+   8f65e604/c93e0647 (motor sin el down slot/win de a35403d ni el pr[kMaxTp]); el gate de la centinela slot-down
+   (`tests/qfn_int8_slot_down_unit`) mira el dispatch de `Worker::moe()` y NO toca esta ruta - un verde de slot-down
+   no dice nada del 134. Desde `ee682c1` el lanzador fija d1f6d551/b15e27b7 y la proxima ventana debe pasar el gate
+   `docker inspect ... Id == expected_id` antes de observar nada: el digest es la unica credencial de que el motor
+   observado es el que se cree estar observando.
+5. **Confederacion de mensajeros, un solo sitio**: GRAPH=1 dio el 134 de `forward_mtp` (sync de graphs), GRAPH=0+
+   KCHK dio el 139-nil post-`k_qsa_comb2`, y el KCHK de 20 h sobre la imagen vieja dio el mismo nombre con motor
+   antiguo - las tres pistas apuntaban al mismo `pr[4]` de `k_qsa_comb2_ll`; `FLASH_MTP_CONF` es irrelevante para
+   el fallo. Ningun cambio en FzAr.pll, xll_ranks_ok, semantica KCHK ni PCHK: el diagnostico fino es instrumenta-
+   cion permanente ya integrada, no una perilla que haya que mantener encendida.
