@@ -2321,7 +2321,11 @@ __global__ void k_xsend_ll(const float* __restrict__ part, int m, const __grid_c
 __global__ void k_qsa_comb2_ll(const float* __restrict__ part, int m, const float* __restrict__ proj, int ld,
                                bf16* __restrict__ out, int ldo, const __grid_constant__ Xchg xc, Plan p, int gate_off, bool rot = false) {
     __shared__ float xs[HD];
-    __shared__ float pr[4][HD + 2 + 6];  // the peers' records of this (head, row)
+    __shared__ float pr[kMaxTp][HD + 2 + 6];  // the peers' records of this (head, row). [qfn-tp6-pr4] kMaxTp, not a
+    // literal 4: both loops below index pr[g] with g < p.ngpu, so the old pr[4] wrote past the array from ngpu >= 5 -
+    // the illegal memory access in k_qsa_comb2_ll at the first speculative decode step of the TP6 windows (same
+    // kernel, three messengers: GRAPH=1 -> the sticky error surfaced at forward_mtp's sync, GRAPH=0 + KCHK -> the
+    // launch check; TP5 dies the same way, the GPU fixture never ran the path). Centinela: tests/qfn_rank_shared_unit.
     const int hl = blockIdx.x, t = blockIdx.y, d = threadIdx.x, h = p.q0 + hl;
     const unsigned s = *xc.seq + 1;
     {  // [qfn4-xll-epoch] the other slot's tag words (rows 0..7, every peer), spread over the launch's blocks

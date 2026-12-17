@@ -460,3 +460,24 @@ En la ROMED8 repetir: la tabla entera contra el tip local antes de cualquier ven
 distinto: es la guarda `!p_.pp()` que el modo `tp` salta y el `pptp` no — verificar el modo y el valor efectivo de
 `FLASH_MTP_CONF`), la centinela `qfn_int8_slot_down_unit`, y la pata `FLASH_MTP_CONF=0` como
 primer brazo de cualquier 134-en-MTP.
+
+### Cierre del 134-en-MTP: pr[4] en k_qsa_comb2_ll (fix 2026-12-17) y tres mensajeros de un mismo sitio
+
+Culpable unico (ventanas CONF=0/CONF=1 del 2026-12-17 sobre c93e0647, ambas SIGSEGV-nil con `kernel k_qsa_comb2:
+an illegal memory access` en el primer draft): `k_qsa_comb2_ll` declaraba `__shared__ float pr[4][HD + 2 + 6]` y sus
+dos bucles indexan `pr[g]` con `g < p.ngpu` - con ngpu >= 5 se escribe fuera del shared (centinela ahora:
+`tests/qfn_rank_shared_unit`, ctest 33). Consecuencias apuntadas para no repetir diagnosticos falsos:
+
+1. **El SIGSEGV-nil post-KCHK no es un segundo bug**: `KCHK` es `cudaDeviceSynchronize` + `exit(1)` desde el thread
+   del worker; el exit corre el teardown con los otros cinco threads del engine todavia dentro de qsa, y ese
+   empalme da el `fatal signal 11 (nil)` con backtrace en `Worker::qsa`. El error real es SIEMPRE la linea previa
+   `kernel <nombre>: ...` - no perseguir el nil.
+2. **ngpu=5 esta muerto en esa ruta**: con 5 rangos g = 4 ya cae justo fuera de pr[4]; el fixture `flash_tp5_unit`
+   nunca corro el decode especulativo en GPU (solo plan en CPU), asi que ni el smoke de 5 lo aviso. En la ROMED8:
+   cualquier ventana de 5 o 6 con esta imagen vieja revienta igual.
+3. **Mecanismo GRAPH=1 (por que el 134 de las 19 h senalaba forward_mtp)**: con graphs el qsa se CAPTURA (los KCHK
+   de captura no ejecutan), el replay falla en async, el error pegajoso lo recoge el primer sync - el
+   `CUDA_CHECK(cudaStreamSynchronize)` de `forward_mtp` (`flash.cu:13466`) - y de ahi el SIGABRT con la pista
+   equivoca. Con `FLASH_GRAPH=0 + FLASH_KCHK=1 + CUDA_LAUNCH_BLOCKING=1` el culpable se nombra solo. La rama que
+   revienta es la LL: la puerta del consumidor usa `xll_on()` sin `xll_ranks_ok` (`flash.cu:8196` en c93e0647),
+   que es correcta (emisor y consumidor LL son simetricos a cualquier ngpu) - NO tocar la regla.
