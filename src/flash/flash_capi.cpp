@@ -572,7 +572,11 @@ struct FE {
     std::vector<double> small_tots;
     bool small_auto_split = false;
     double small_extra = 0;  // (review M2) bytes per card the fit plans on top for a load margin above the calibrated one
-    SafeTensors st, mst;
+    SafeTensors st;
+    Checkpoint checkpoint;  // our INT8 additive route (the served lineage 5f053bdf): when the model directory carries
+                            // qfn-int8-manifest.json the manifest loader opens the MTP block next to the inventory it
+                            // validated (headers cross-checked); a manifest-less model just holds the recorded pair
+    SafeTensors& mst = checkpoint.mtp;  // (both routes land here: Worker::load and the pipeline builders keep taking &e->mst)
     HostTables ht;
     // [qfn-pf-bgap] the next prefill batch's n-gram rows, built while the current batch runs (qe_prefill_more_slot)
     std::unique_ptr<flash_ng::RowsAhead> ra;
@@ -4858,11 +4862,29 @@ static void* qe_create_body(const char* model_dir, const char* devices, int max_
             mtpf.clear();
         }
     }
-    if (!mtpf.empty()) {
+    // Our INT8 additive route (the served lineage 5f053bdf: e->checkpoint.open(model,true,override) before main's
+    // pair ever saw this file): a model directory that carries qfn-int8-manifest.json opens the MTP block through
+    // the manifest loader — the 11 native INT8 matrices opened strict-validated and cross-checked against the
+    // manifest headers ([flash] validated manifest: ...), recorded names sandboxed, FLASH_MTP_FILE kept as the
+    // byte-compatible relocation (Checkpoint::open resolves it, relative names joined to the model dir). The probe
+    // is Checkpoint::open's own: symlink_status, never exists() — a dangling symlink is the manifest route (the
+    // open refuses it cleanly), not an absence. Without a manifest: exactly main's route below, the recorded pair.
+    std::error_code mpec;
+    const auto mptype = std::filesystem::symlink_status(model + "/qfn-int8-manifest.json", mpec).type();
+    if (!mpec && mptype != std::filesystem::file_type::not_found) {
+        try {
+            e->checkpoint.open(model, true, mtpf);
+        } catch (const std::exception& ex) {  // (no threads stand up yet: release here, as the checkpoint open did in 5f053bdf)
+            fprintf(stderr, "qflash: %s\n", ex.what());
+            delete e;
+            return nullptr;
+        }
+    } else if (!mtpf.empty()) {
         if (mtpf[0] != '/') mtpf = model + "/" + mtpf;  // (relative to the model dir, as checkpoint.h's resolve_path)
         fprintf(stderr, "qflash: FLASH_MTP_FILE: MTP opened from %s (replaces the recorded pair)\n", mtpf.c_str());
         e->mst.open(mtpf);
     } else {
+        fprintf(stderr, "[flash] MTP: no qfn-int8-manifest.json: the recorded pair is opened (mtp.safetensors + mtp-int4.safetensors)\n");
         e->mst.open(model + "/mtp.safetensors");
         e->mst.open(model + "/mtp-int4.safetensors");
     }
