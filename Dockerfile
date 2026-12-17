@@ -106,7 +106,9 @@ RUN --mount=type=bind,source=.,target=/ctx mkdir -p /src/dsv4data \
 # file system, the build container's is an overlay) and test_gptoss_cache_cpu / test_inkling_cache_cpu (they need about
 # 2 GiB of free RAM and steer by the host's MemAvailable; on a small CI runner after the build they were killed).
 # vmm_range_unit and d8_unit are excluded: they link libcuda, which a build container does not have (with a CUDA
-# driver and no GPU they report themselves as skipped instead). A failing test fails the build.
+# driver and no GPU they report themselves as skipped instead). flash_int8_unit and flash_tp5_unit too (the same
+# libcuda dependency; both are GPU-label tests for the GPU window, where flash_tp5_unit runs with --ranks N).
+# A failing test fails the build.
 FROM build AS test
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv \
     && rm -rf /var/lib/apt/lists/*
@@ -122,7 +124,7 @@ RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache \
     cmake -S . -B build \
     && T=$(ctest --test-dir build -N | sed -n 's/^ *Test *#[0-9]*: //p' | grep -vxE 'vmm_range_unit|d8_unit') \
     && cmake --build build --target $T flash_int8_unit \
-    && ctest --test-dir build -E '^(vmm_range_unit|d8_unit|flash_int8_unit)$' --output-on-failure
+    && ctest --test-dir build -E '^(vmm_range_unit|d8_unit|flash_int8_unit|flash_tp5_unit)$' --output-on-failure
 COPY server ./server
 COPY tools/qformats ./tools/qformats
 COPY tools/qengine_convert.py tools/import_checkpoint.py ./tools/
