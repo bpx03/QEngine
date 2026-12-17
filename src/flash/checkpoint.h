@@ -467,13 +467,26 @@ inline void validate_preserved(const SafeTensors& body, const SafeTensors* mtp, 
 }
 } // namespace checkpoint_detail
 
-// an INT8 checkpoint (tools/quant_int8.py): the expert groups are int8 g128 (I8 .weight + BF16 .weight_scale), 998,400 B
-// per 128-wide group (ExpertLayout<8>) instead of the INT4 506,880 B. ckpt_format_init (flash.h) feeds the answer to the
-// process's g_int8()/GRP_BYTES before anything is sized; the probe lives here, next to the packed-vs-INT4 width rule the
-// scan route applies to the same tensors.
+// an INT8 checkpoint (tools/quant_int8.py): the expert groups are int8 g128, 998,400 B per 128-wide group
+// (ExpertLayout<8>) instead of the INT4 506,880 B, in either of two layouts: the dense one (I8 .weight + BF16
+// .weight_scale) and the packed qfn-int8-v2 one - .weight_packed I32 with FOUR offset-binary INT8 codes per word
+// and the logical shape in the I64 .weight_shape companion, the same width x 4 discriminator the scan route
+// enforces (a packed INT8 trio without a manifest is refused there, never reached here). ckpt_format_init
+// (flash.h) feeds the answer to the process's g_int8()/GRP_BYTES before anything is sized: every loader route
+// (load_w8p on the trios vs load_w4 on nibbles) and the PP plan pricing follow it, so a packed body read as
+// INT4 derives K as shape[1] x 8, doubles the scale row stride and reads the last rows' scales past the shard
+// mapping (window-240-20261217T085210Z: SIGSEGV at Worker::load -> load_layer -> load_w4 -> memcpy).
 inline bool ckpt_int8(const SafeTensors& st) {
-    const char* p = "model.language_model.layers.0.mlp.experts.gate_up_proj.weight";
-    return st.has(p) && st.get(p).dtype == "I8";
+    const std::string base = "model.language_model.layers.0.mlp.experts.gate_up_proj";
+    if (st.has(base + ".weight")) return st.get(base + ".weight").dtype == "I8";  // the dense layout
+    if (!st.has(base + ".weight_packed") || !st.has(base + ".weight_shape")) return false;  // main's INT4 pair
+    const TensorInfo& q = st.get(base + ".weight_packed");
+    const TensorInfo& s = st.get(base + ".weight_shape");
+    if (q.dtype != "I32" || q.shape.empty() || s.dtype != "I64" || s.data == nullptr || s.nbytes < 8 || s.nbytes % 8)
+        return false;  // malformed: the routes that gate a start (Checkpoint::open) refuse these before loading
+    long long k = 0;
+    std::memcpy(&k, s.data + s.nbytes - 8, 8);  // the stored logical K: unaligned mapped offset, memcpy as stored_shape_last_dim
+    return k > 0 && k % 8 == 0 && q.shape.back() * 4 == k;  // four INT8 codes per word: the packed INT8 layout
 }
 
 struct Checkpoint {
