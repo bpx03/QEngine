@@ -197,9 +197,9 @@ solo difieren los bits de modo): lo que faltaba estaba entero en el llamador. Po
    + `open_mtp_ft` — cero deriva para INT4. El `try/catch` del open imprime `qflash: …` y devuelve null en vez de
    abortar (el 134 del lanzamiento).
 3. El formato lo manda el manifiesto: la imagen servida pasa `checkpoint.format` al `format_` de cada Worker
-   (`5f053bdf:758`); aquí la decisión vive en banderas del proceso (`g_int8()` comanda `load_w8p`, los experts WF-1
+   (`5f053bdf`: `flash_capi.cpp:3477/3482/3529`, `Worker::format_` en `flash.h:1269`); aquí la decisión vive en banderas del proceso (`g_int8()` comanda `load_w8p`, los experts WF-1
    y el bloque MTP de `flash.cu:1854-1867`), así que tras `ckpt_format_init` se fuerzan `g_int8()` / `g_grp_bytes`
-   desde `Checkpoint::format`: `ckpt_int8` (`src/flash/flash.h:686-689`) sondea el `.weight` I8 del layout g128 de
+   desde `Checkpoint::format`: `ckpt_int8` (`src/flash/flash.h:685-688`) sondea el `.weight` I8 del layout g128 de
    Qwen4-35B, que en el V2 no existe (capa 0: `gate_up_proj.weight_packed` I32 [512,1280,640], sin `.weight`).
 4. El n-gram sale de `Checkpoint::ngram_tensors()` (`5f053bdf:2870`): en la ruta de manifiesto es el fichero
    registrado (128 `ngram_q8.shard_i`, U8 [2 500 012 × 162]); `bf16` lo rechaza ya `checkpoint.h` y las copias
@@ -412,8 +412,9 @@ producción la hace el owner en la ventana.
 
 ### Nota: la imagen de los brazos lleva el bug del down INT8 en modo ventanas (heredado de la base `ea4c03e`)
 
-No lo introduce TP6: viene en la línea base y viaja también en la imagen fijada (`qengine:qfn-int8-tp6-1ad7052-lf`,
-ID `sha256:69d77ece…`, revisado por `docker image inspect` en el rig el 2026-12-17). En el prefill MoE, el modo
+No lo introduce TP6: viene en la línea base y viaja también en la imagen fijada hoy (`qengine:qfn-int8-tp6-cc22a6b-lf`,
+ID `sha256:3d2dded9…`; ya viajaba en la anterior `qengine:qfn-int8-tp6-1ad7052-lf`, ID `sha256:69d77ece…`, ambas
+revisadas por `docker image inspect` en el rig el 2026-12-17). En el prefill MoE, el modo
 slot / ventanas (`slot || win`, `flash.cu:8715`) fuerza para formatos con record el down v2 `k_moe_dn_q2<2,1>` —
 el único que consulta `job_s8` y enruta los trabajos etiquetados al dequant W8 `dn2_job<n,2>` — **solo bajo
 `#ifdef QE_Q35`** (`flash.cu:8754-8765`). En el build Flash-Next con checkpoint INT8 (`L.wf == 1`, el que sirve),
