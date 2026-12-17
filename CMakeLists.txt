@@ -143,7 +143,7 @@ add_dependencies(qe_w8q qe_build_id)
 target_include_directories(qe_w8q PRIVATE ${CMAKE_BINARY_DIR}/gen)  # INT8 g128 of a bf16 matrix with the engine kernel (convert_flash_next.py --int8)
 target_include_directories(qe_w8q PRIVATE src)
 target_link_libraries(qe_w8q PRIVATE CUDA::cudart CUDA::cuda_driver)
-add_executable(flash_run src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_main.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
+add_executable(flash_run src/flash/flash.cu src/flash/plan.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_main.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
 target_compile_definitions(flash_run PRIVATE QE_FLASH_WF=1)
 target_include_directories(flash_run PRIVATE src)
 target_link_libraries(flash_run PRIVATE CUDA::cudart CUDA::cuda_driver)
@@ -152,7 +152,7 @@ add_dependencies(flash_run qe_build_id)
 # C API of the Flash-Next engine for the server (server/qe_capi.h tier 0)
 # [int8] the WF (weight-format) dispatch of the MoE kernels is main's own; the Flash-Next build enables it for INT8
 # checkpoints (L.wf 1), the Qwen4 build gets it from QE_Q35
-add_library(qflash SHARED src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_capi.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
+add_library(qflash SHARED src/flash/flash.cu src/flash/plan.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_capi.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
 target_compile_definitions(qflash PRIVATE QE_FLASH_WF=1)
 target_include_directories(qflash PRIVATE src)
 target_link_libraries(qflash PRIVATE CUDA::cudart CUDA::cuda_driver)
@@ -262,4 +262,13 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/glm/glm.cu AND NOT WIN32)
   target_compile_definitions(qglm PRIVATE GLM_SRC_DIR="${CMAKE_SOURCE_DIR}")
   target_link_libraries(qglm PRIVATE CUDA::cudart CUDA::cuda_driver CUDA::cublas)
   set_source_files_properties(src/glm/glm_cpu.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mtune=znver4")
+endif()
+
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_tp5_plan_unit.cu)  # the CPU part of the TP5 fixture: the planning
+  # rules (make_plan / q_owner / comm_pair_bit / comm_wanted) linked against plan.cu alone - no engine,
+  # no CUDA call, no libcuda: a real ctest entry that also passes on a host without any GPU
+  add_executable(flash_tp5_plan_unit tests/flash_tp5_plan_unit.cu src/flash/plan.cu)
+  target_include_directories(flash_tp5_plan_unit PRIVATE src)
+  target_link_libraries(flash_tp5_plan_unit PRIVATE CUDA::cudart)
+  add_test(NAME flash_tp5_plan_unit COMMAND flash_tp5_plan_unit)
 endif()
