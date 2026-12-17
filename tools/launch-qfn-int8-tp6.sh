@@ -4,7 +4,8 @@
 # Derivado de tools/launch-qfn-int8-pp2tp3.sh: misma casa (preflight sin GPU, imagen fijada por ID + revision,
 # nombre de contenedor y puertos libres, lanzamiento con frase de consentimiento).
 #
-# NECESITA IMAGEN NUEVA (ver QFN-INT8-TP6-PLAN.md). El motor de esta rama ya fue ensanchado a 6 rangos
+# La imagen fijada lleva el port del loader de manifiesto (cc22a6b; ver QFN-INT8-TP6-PLAN.md "Item 30"): sin él el
+# arranque abortaba 134 con `cannot open .../mtp.safetensors`. El motor de esta rama ya fue ensanchado a 6 rangos
 # (port TP5 5609236/3a97e96 + TP6 222e245/8c04245/41d3523): kCommMaxRanks = kMaxTp = 6 (src/kernels/comm.cuh:15,
 # src/flash/flash.h:346), make_plan acepta 2 a 6 rangos (src/flash/plan.cu:11), la mascara de parejas dirigida
 # es de 64 bits con las posiciones heredadas intactas para rangos 0..3 (comm_pair_bit, src/kernels/comm.cuh:19),
@@ -60,16 +61,18 @@ case "$mode" in preflight|launch) ;; *) echo 'Usage: launch-qfn-int8-tp6.sh [pre
 fail() { printf 'NO-GO: %s\n' "$*" >&2; exit 1; }
 warn() { printf 'AVISO: %s\n' "$*" >&2; }
 
-# Imagen fijada el 2026-12-17 (build desde 1ad7052 en el rig, contexto LF `git -c core.autocrlf=false archive |
-# docker build --build-arg CUDA_ARCHS=86 --build-arg REVISION=1ad7052...`; primero --target test: sm_86 + ctest
-# 29/29 + python 19/19 sin tocar GPU, luego --target runtime, que es la que lleva la etiqueta). Los commits
-# posteriores a 1ad7052 son PLAN/launcher, no motor. Para reproducir:
+# Imagen fijada el 2026-12-17 (build desde cc22a6b — el port del loader de manifiesto, QFN-INT8-TP6-PLAN.md
+# "Item 30" — en el rig, contexto LF `git -c core.autocrlf=false archive | docker build --build-arg CUDA_ARCHS=86
+# --build-arg REVISION=cc22a6b...`; primero --target test: sm_86 + ctest 30/30 + python 19/19 sin tocar GPU, luego
+# --target runtime, que es la que lleva la etiqueta). La imagen fijada hasta entonces (1ad7052 / 69d77ece) abortaba
+# 134 en arranque TP6: `cannot open .../mtp.safetensors` (el INT8-V2 trae el MTP por manifiesto). Los commits
+# posteriores a cc22a6b son launcher/PLAN, no motor. Para reproducir:
 #   git -c core.autocrlf=false archive --format=tar HEAD | ssh cristian@192.168.1.133 docker build \
 #       -t qengine:qfn-int8-tp6-<sha7>-lf --build-arg CUDA_ARCHS=86 --build-arg REVISION=$(git rev-parse HEAD) \
 #       -f Dockerfile -
-image=qengine:qfn-int8-tp6-1ad7052-lf
-expected_id=sha256:69d77ece6b71e68c85c42bf778f93f54e1e7227e22b4543716b36ecec95c13f1
-revision=1ad70525d634923017d2af20cb060ee6e8bde786
+image=qengine:qfn-int8-tp6-cc22a6b-lf
+expected_id=sha256:3d2dded9d6533a5969c1c9228f5b43ea2e6e8c75c85ca9829e8dfa1e6ad02ecf
+revision=cc22a6b947e4a5fc0b6d52cbb0c8c73e3107e014
 name=qengine-qfn-int8-tp6-vision
 
 models=/Proyectos/QEngine/models
