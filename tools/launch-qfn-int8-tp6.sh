@@ -60,18 +60,16 @@ case "$mode" in preflight|launch) ;; *) echo 'Usage: launch-qfn-int8-tp6.sh [pre
 fail() { printf 'NO-GO: %s\n' "$*" >&2; exit 1; }
 warn() { printf 'AVISO: %s\n' "$*" >&2; }
 
-# Imagen: fijar las tres lineas despues del build TP6 (no hay default valido a proposito):
-#   1) exportar el contexto LF (ojo CRLF, el arbol cambia en src/):
-#      git -c core.autocrlf=false archive --format=tar HEAD | docker build -t qengine:qfn-int8-tp6-<sha7>-lf \
-#          --build-arg CUDA_ARCHS=86 --build-arg REVISION=$(git rev-parse HEAD) -f - .
-#      (tools/qfn-pp2tp3-lf-context.py solo exporta Dockerfile + server; para un cambio de motor hace falta
-#       el arbol completo con src/, de ahi el archive directo con core.autocrlf=false)
-#   2) image=  la etiqueta construida
-#   3) expected_id=$(docker image inspect --format '{{.Id}}' "$image")
-#   4) revision=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")
-image=qengine:qfn-int8-tp6-PLACEHOLDER
-expected_id=sha256:PLACEHOLDER
-revision=PLACEHOLDER
+# Imagen fijada el 2026-12-17 (build desde 1ad7052 en el rig, contexto LF `git -c core.autocrlf=false archive |
+# docker build --build-arg CUDA_ARCHS=86 --build-arg REVISION=1ad7052...`; primero --target test: sm_86 + ctest
+# 29/29 + python 19/19 sin tocar GPU, luego --target runtime, que es la que lleva la etiqueta). Los commits
+# posteriores a 1ad7052 son PLAN/launcher, no motor. Para reproducir:
+#   git -c core.autocrlf=false archive --format=tar HEAD | ssh cristian@192.168.1.133 docker build \
+#       -t qengine:qfn-int8-tp6-<sha7>-lf --build-arg CUDA_ARCHS=86 --build-arg REVISION=$(git rev-parse HEAD) \
+#       -f Dockerfile -
+image=qengine:qfn-int8-tp6-1ad7052-lf
+expected_id=sha256:69d77ece6b71e68c85c42bf778f93f54e1e7227e22b4543716b36ecec95c13f1
+revision=1ad70525d634923017d2af20cb060ee6e8bde786
 name=qengine-qfn-int8-tp6-vision
 
 models=/Proyectos/QEngine/models

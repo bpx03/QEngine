@@ -315,10 +315,11 @@ producción la hace el owner en la ventana.
 ## Lo que queda para la ventana
 
 1. ~~Decidir la base~~ — decidido y hecho: `HEAD` de esta línea con el port TP5→TP6 encima (linaje arriba).
-2. Fijar `image` / `expected_id` / `revision` en el lanzador: el build verificado (`--target test`) deja la
-   etiqueta `qengine:qfn-int8-tp6-1ad7052-lf` en el rig, pero es la imagen de test; para servir hay que
-   construir el objetivo por defecto (`--target runtime`, mismo contexto LF y revisión → capas y ccache
-   compartidos, minutos) y fijar en `tools/launch-qfn-int8-tp6.sh` el ID y la revisión de ESA imagen.
+2. Fijar `image` / `expected_id` / `revision` en el lanzador: **hecho** — la imagen verificada es la etiqueta
+   `qengine:qfn-int8-tp6-1ad7052-lf` (ID `sha256:69d77ece…`, revisión `1ad7052`; `--target runtime` tras el gate
+   de test, mismo contexto LF). Preflight de solo lectura pasado en el rig hasta la puerta esperada de
+   producción (ID/revisión/modelos OK; `NO-GO: puerto 8000 o 9393 ocupado` mientras `qengine-qfn-int8-pp2tp3-vision`
+   sirve — la ventana la libera). Servir sigue requiriendo la ventana.
 3. En la ventana, antes que los brazos: `flash_tp5_unit --ranks 6` con las 6 tarjetas libres (el fixture GPU
    TP5/TP6 no corre en el stage de test) y el arranque del launcher mirando la sonda `[comm]` (pares pull/push
    con máscara de 64 bits, `QE_COMM_PULLM` ahora acepta hasta 36 bits hex).
