@@ -94,6 +94,60 @@ Alternativa **sin build nuevo** para la misma ventana: TP5 puro (5 tarjetas) sob
 admite `FLASH_PAR=tp` de 2 a 5 rangos — queda una tarjeta fuera, pero mide el salto de 2×TP3 a TP ancho sin
 tocar imagen.
 
+### Ejecutado en esta rama (delta real, 2026-12-17)
+
+Linaje sobre `f0afcf0` (sin push, sin PR): `5609236` port TP5 (cherry-pick de `8660953` resuelto contra los 82
+commits de drift de esta línea), `3a97e96` port `574b59d` (`make_plan`/`plan_groups` a `plan.cu`, reglas de
+planificación en ctest, fixture HC pull, skip 77), `222e245` índice de parejas de 6 rangos y máscara de 64 bits,
+`8c04245` puertas de plan/motor a 6, `41d3523` reglas TP6 en los checks, `1ad7052` exclusión de los fixtures GPU del
+stage de test, y el cabezal del launcher actualizado. Delta total contra `f0afcf0`: 19 ficheros, +1040 −434.
+
+Cómo quedó cada punto de la receta (citas repostadas sobre el árbol ejecutado):
+
+1. `kCommMaxRanks = 6` en `src/kernels/comm.cuh:15` y `kMaxTp = kCommMaxRanks` en `src/flash/flash.h:346` (el
+   `static_assert` de `Comm::dev` sigue debajo, `flash.h:347`). Los arrays por rango de `Comm` dimensión
+   `kCommMaxRanks` — eran `[5]` tras el port TP5 y `[4]` en la base; ninguno quedó fijo.
+2. Verificación de rangos: los `pv[kCommMaxRanks]` del all-reduce HC (`comm.cu:2061,2103`) son registros por hilo,
+   escalan solos con el `#pragma unroll` acotado por `g < c.ngpu`.
+3. `comm_pair_bit` generalizado en `comm.cuh:19-24`: 0..15 heredadas para rangos 0..3 (una máscara legítima de
+   4 rangos sigue comparando igual — regla de no cambiar la producción), 16..23 lector < 4 con dueño 4/5,
+   24..31 al revés, 32..35 las parejas entre 4 y 5 incluidas las propias. Span 0..35 → `pullm` es
+   `unsigned long long` (`comm.cuh:79`), `pull_pair` (`comm.cu:2030`), `RowAg::pm`
+   (`flash_kernels.cuh:2040`) y `ag_pull` (`flash_kernels.cuh:2049`), el `pm` de la sonda (`comm_probe.cuh:813`,
+   el `1ull <<` en 833) y el override `QE_COMM_PULLM`, que pasó de `strtoul` a `strtoull` (`comm_probe.cuh:1065`).
+   Nota TP5→TP6: las posiciones del rango 4 cambiaron respecto a `8660953` (allí 16..24); nada las persiste —
+   se construyen y consumen con la misma función en el mismo build — y el fixture las calcula con `comm_pair_bit`.
+4. La puerta de pull es `c.ngpu <= kCommMaxRanks` (`comm.cu:2164`), o sea 6; el tope de `flat` (2058) también.
+5. `make_plan` vive en `src/flash/plan.cu:8-65` (movido por `3a97e96`, el mismo TU que linkea el ctest CPU):
+   acepta 2..6 (`plan.cu:11-12`); los `static_assert` de reparto no cambiaron (`plan.cu:13-17`) — 24 q y 48 value
+   parten exactos con 6 (4 y 8 por rango, `flash.h:372-380`), los 16 key comparten fronteras como con 3 rangos
+   (`k_begin`/`k_end` por valor de los rangos value, `flash.h:381-382`). El reparto de expertos sale 428/428/428/
+   427/427/427 con pesos iguales (verificado por simulación del interleave antes de fijar el assert,
+   `tests/tp5_plan_checks.h`).
+6. smem del select: `keys[kMaxTp * IDX_TOPB]` en `flash_kernels.cuh:3107` y `:3278`, 10 KiB → 12 KiB por bloque
+   (`IDX_TOPB = 512`, `flash.h:120`); el presupuesto del kernel lo valida el build sm_86 (`ptxas` rechazaría
+   pasarse).
+7. `period = 512 · ngpu`, `own0 = 512 · r` (`plan.cu:60-62`): sale solo, 3072/512.
+8. Fixtures: `flash_tp5_unit.cu` acepta `--ranks 2..6` (`tests/flash_tp5_unit.cu:462`); sus guardas de
+   observabilidad del último rango se generalizaron de "rank 4" a `n-1`. `tp5_plan_checks.h` cubre n ≤ 6,
+   la política auto sigue PP con 5 y con 6, `comm_wanted(6, tp)` construye el comm, el reparto 428/427 y los
+   36 bits de parejas en máscara de 64 bits. El stage de test del `Dockerfile` excluye `flash_tp5_unit` además
+   de los otros tres (`Dockerfile:127`): enlaza `libcuda` y en el contenedor sin driver ni siquiera arranca;
+   el que corre en CPU es `flash_tp5_plan_unit` (`CMakeLists.txt:267-274`).
+9. Compuertas del motor: el guard de creación admite 2..6 con `FLASH_PAR=tp` (`flash_capi.cpp:4606-4619`, mensaje
+   `"2 to 6"`; el de `5244` también) y `comm_wanted` construye el comm para TP forzado a cualquier nº
+   (`pp_plan.h:986-988`). Siguen en 4 a propósito: la selección **automática** de TP (`pp_plan.h:1013`) y los
+   exchanges de latencia baja xll (`xll_ranks_ok`, `flash.cu:7063-7068`) — con 6 rangos se usan las rutas de
+   exchange probadas; `QllSend`/`PllSend` ya viajan con `xd[kMaxTp]` (`flash_kernels.cuh:1735,4286`) para
+   habilitarlos en una pasada futura sin tocar buffers.
+
+Verificación (sin tocar el contenedor de producción ni asignar VRAM): traducción unitaria y build sm_86 en el rig
+vía `git -c core.autocrlf=false archive --format=tar HEAD | ssh cristian@192.168.1.133 docker build --target test
+-f Dockerfile -` (compila los TU tocados sin GPU; `--target test` además corre ctest y los tests de Python sin
+modelo). Resultado del build `1ad7052` en el rig (`/tmp/tp6-build-1ad7052.log`): compilación completa sm_86 +
+`flash_tp5_unit` linkeado, **ctest 29/29** (baseline 28 + `flash_tp5_plan_unit`, que es donde viven las reglas TP6
+en CPU) y **python CPU tests: 19 of 19 passed**; imagen `qengine:qfn-int8-tp6-1ad7052-lf` etiquetada sin servir.
+
 ## Env TP6, justificado contra el código
 
 | variable | producción (pp2tp3) | TP6 | por qué |
@@ -260,8 +314,12 @@ producción la hace el owner en la ventana.
 
 ## Lo que queda para la ventana
 
-1. Decidir la base del build TP6: `HEAD` de esta línea (puerto del parche TP5→TP6 encima) o `qe-pptp-img` (donde
-   TP5 ya está, pero le faltan los 82 commits recientes de visión/INT8 de esta línea).
-2. Portar los fixtures TP5→TP6 y compilar imagen con contexto LF completo; fijar `image` / `expected_id` /
-   `revision` en el lanzador (hoy `PLACEHOLDER`, y el preflight se niega a lanzar con ellos).
-3. Ventana con la producción parada: lanzamiento, brazos A-F, y vuelta a PP2xTP3.
+1. ~~Decidir la base~~ — decidido y hecho: `HEAD` de esta línea con el port TP5→TP6 encima (linaje arriba).
+2. Fijar `image` / `expected_id` / `revision` en el lanzador: el build verificado (`--target test`) deja la
+   etiqueta `qengine:qfn-int8-tp6-1ad7052-lf` en el rig, pero es la imagen de test; para servir hay que
+   construir el objetivo por defecto (`--target runtime`, mismo contexto LF y revisión → capas y ccache
+   compartidos, minutos) y fijar en `tools/launch-qfn-int8-tp6.sh` el ID y la revisión de ESA imagen.
+3. En la ventana, antes que los brazos: `flash_tp5_unit --ranks 6` con las 6 tarjetas libres (el fixture GPU
+   TP5/TP6 no corre en el stage de test) y el arranque del launcher mirando la sonda `[comm]` (pares pull/push
+   con máscara de 64 bits, `QE_COMM_PULLM` ahora acepta hasta 36 bits hex).
+4. Ventana con la producción parada: lanzamiento, brazos A-F, y vuelta a PP2xTP3.
