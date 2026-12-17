@@ -2037,7 +2037,7 @@ struct RowAg {
     unsigned* scnt = nullptr;       // local per-peer block counters
     unsigned* acks[kMaxTp] = {};    // pull mode: [rank] ack words [ngpu readers] (a reader is done with the owner's rows)
     int rr[2 * kMaxTp] = {};     // pull mode: rows [rr[2g], rr[2g + 1]) of rank g
-    unsigned pm = 0;          // Comm::pullm (bit comm_pair_bit(reader, owner): the reader loads the owner's rows)
+    unsigned long long pm = 0;   // Comm::pullm (bit comm_pair_bit(reader, owner): the reader loads the owner's rows)
 };
 // Pull variant of k_row_ag (prefill-r4): SM stores into the peers' memory stall this card's memory system for the
 // kernels next to them (tools/mb/mb_gdn.cu), loads of the same bytes from the peer barely. Per directed pair (a.pm bit
@@ -2046,7 +2046,7 @@ struct RowAg {
 // slot) waits for a pulled peer's flag, copies its rows into the local arrays (P2P loads) and acks in the peer's
 // memory; k_row_ag_fin waits for the pushed peers' rows and for the acks of the peers that read this card's rows (the
 // MoE quantizes them in place next), then advances the sequence.
-__device__ __forceinline__ bool ag_pull(unsigned pm, int reader, int owner) { return (pm & (1u << comm_pair_bit(reader, owner))) != 0u; }
+__device__ __forceinline__ bool ag_pull(unsigned long long pm, int reader, int owner) { return (pm & (1ull << comm_pair_bit(reader, owner))) != 0ull; }
 __global__ void k_row_ag_mix(RowAg a, int r0, int r1, int rank, int ngpu, unsigned amask) { QE_IDLE_PROBE_SITE;
     const int peer = blockIdx.x >= (unsigned)rank ? blockIdx.x + 1 : blockIdx.x;
     const unsigned s = *a.seq + 1;

@@ -2027,7 +2027,7 @@ static void allreduce_hc_staged(float* R, const float* inj, const float* partial
 // keeps the next call's writes off rows a peer may still read. Full mode (!own_rows): the owner writes its sums into
 // its own prs2 rows (and stores them into pushed peers' prs2), every card reads the owners' sums after the second
 // exchange (the next call's sums are written only after its first exchange, i.e. after every peer finished this tail).
-__device__ __forceinline__ bool pull_pair(const Comm& c, int reader, int owner) { return (c.pullm & (1u << comm_pair_bit(reader, owner))) != 0u; }
+__device__ __forceinline__ bool pull_pair(const Comm& c, int reader, int owner) { return (c.pullm & (1ull << comm_pair_bit(reader, owner))) != 0ull; }
 __global__ void __launch_bounds__(512) allreduce_hc_pull_kernel(float* __restrict__ R, const float* __restrict__ partial,
                                                                  int m, int h, Comm c, int rank, CommCounters ctr,
                                                                  const float* __restrict__ inj, bool own_rows, bool flat) { QE_IDLE_PROBE_SITE;

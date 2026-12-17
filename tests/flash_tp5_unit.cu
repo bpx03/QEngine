@@ -166,7 +166,7 @@ static void hc_pull_checks(int n) {
     c.pullm=0;
     for(int reader=0;reader<n;++reader)
         for(int owner=0;owner<n;++owner)
-            if(reader!=owner) c.pullm|=1u<<comm_pair_bit(reader,owner);  // every pair pulls: the fifth peer's loads run
+            if(reader!=owner) c.pullm|=1ull<<comm_pair_bit(reader,owner);  // every pair pulls: the fifth peer's loads run
     std::vector<std::unique_ptr<HcPullRank>> ranks;
     for(int r=0;r<n;++r) { CUDA_CHECK(cudaSetDevice(r)); ranks.emplace_back(new HcPullRank(m,h)); }
     for(int r=0;r<n;++r) {

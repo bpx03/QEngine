@@ -12,15 +12,15 @@ constexpr int kCommSlots = 4;
 constexpr int kAgWords = 8192;  // P2P small all-gather: values per sender and slot (allgather_small n <= 8192)
 constexpr int kCommBlocks = 8;  // more blocks polling host memory saturates PCIe reads
 // ranks a Comm can hold: flash.h::kMaxTp reuses it. Every per-rank array below is sized by it.
-constexpr int kCommMaxRanks = 5;
+constexpr int kCommMaxRanks = 6;
 
-// Bit index of the directed pair (reader reads the owner's rows). Ranks 0..3 retain their legacy bits.
-// Pairs involving rank 4 occupy bits 16..24.
+// Bit index of the directed pair (reader reads the owner's rows). Ranks 0..3 retain their legacy bits 0..15 (a legacy
+// 4-rank mask compares equal); pairs touching rank 4 or 5 take bits 16..35, so the mask is an unsigned long long.
 __host__ __device__ __forceinline__ unsigned comm_pair_bit(int reader, int owner) {
     if (reader < 4 && owner < 4) return 4 * reader + owner;
-    if (reader < 4) return 16 + reader;
-    if (owner < 4) return 20 + owner;
-    return 24;
+    if (reader < 4) return 16 + 2 * reader + (owner - 4);
+    if (owner < 4) return 24 + 4 * (reader - 4) + owner;
+    return 32 + 2 * (reader - 4) + (owner - 4);
 }
 struct Comm {
     float* data = nullptr;      // host-mapped [ngpu][slots][max_elems]
@@ -74,9 +74,9 @@ struct Comm {
     // P2P prefill collectives (xfer == kXferP2P), per directed pair: bit comm_pair_bit(reader, owner) set = the reader
     // READS the owner's rows from its memory (SM loads, "pull"), else the owner stores them into the reader's memory
     // ("push"). Pull keeps the sender's memory system free (SM stores over PCIe stall every kernel next to them);
-    // comm_select_path sets it from the probe. Ranks 0..3 keep the legacy 4 * reader + owner bits; the fifth rank uses
-    // bits 16..24, so the mask still fits an unsigned and a legacy 4-rank mask compares equal.
-    unsigned pullm = 0;
+    // comm_select_path sets it from the probe. Ranks 0..3 keep the legacy 4 * reader + owner bits; pairs touching the
+    // fifth or sixth rank take bits 16..35, so the mask is an unsigned long long and a legacy 4-rank mask compares equal.
+    unsigned long long pullm = 0;
     // staged transfers (xfer != kXferP2P): flag words [2 kinds][ngpu senders] of each receiving rank (device memory of the
     // receiver for CE, host-mapped pinned memory for host staging), a device counter per rank, and for host staging
     // each rank's pinned send rows: [rs_rows][h] bf16 partials (hrs) and sums (hag), on the rank's NUMA node

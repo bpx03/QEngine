@@ -810,7 +810,7 @@ int comm_select_path(Comm& c, const int* devices, const char* env, bool staged) 
     // unless they are markedly slower than the sender's SM stores (QE_COMM_PULL_RATIO, default 0.7): SM stores over
     // PCIe stall the sender's memory system for every kernel next to them, loads of the same bytes barely (prefill-r4:
     // W4A8 GEMM 4.3x vs +12 %), so equal bandwidth favours pull. "pull" / "push" force one mode on every pair.
-    unsigned pm = 0;
+    unsigned long long pm = 0;
     std::string pairs;
     float mn_p2p = 1e30f, tax_p2p = 1.f, tax_ce = 1.f;  // tax of the chosen P2P mode / of the copy engine (worst pair)
     float tax_lo = 1.f, tax_hi = 1.f;                    // spread of tax_p2p over the probe runs
@@ -830,7 +830,7 @@ int comm_select_path(Comm& c, const int* devices, const char* env, bool staged) 
                 const bool pl0 = pl;
                 if (want != "pull" && want != "push") pl = comm_check_pull(pl, b.bad_ld != 0, b.bad_st != 0);
                 moved += pl != pl0;
-                if (pl) pm |= 1u << comm_pair_bit(j, i);
+                if (pl) pm |= 1ull << comm_pair_bit(j, i);
                 if (probe) {
                     mn_p2p = std::min(mn_p2p, pl ? b.ld : b.sm);
                     const float t = pl ? b.tax_ld : b.tax_st;
@@ -1062,7 +1062,7 @@ int comm_select_path(Comm& c, const int* devices, const char* env, bool staged) 
             fprintf(stderr, "[comm] TEST: FLASH_TEST_LINK_GBPS ignored (works on the copy-engine path only: FLASH_COMM=ce)\n");
         }
     }
-    if (const char* e = env_str("QE_COMM_PULLM")) pm = (unsigned)strtoul(e, nullptr, 16), pairs += " (QE_COMM_PULLM override)";  // test: mixed pairs
+    if (const char* e = env_str("QE_COMM_PULLM")) pm = strtoull(e, nullptr, 16), pairs += " (QE_COMM_PULLM override)";  // test: mixed pairs
     c.pullm = x == kXferP2P && staged ? pm : 0u;
     CUDA_CHECK(cudaSetDevice(prev));
     c.p2p_verified = c.p2p && chk > 0 && !forced_bad;
