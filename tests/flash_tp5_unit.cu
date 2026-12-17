@@ -129,7 +129,7 @@ static void collective_checks(int n) {
         for(auto& x:ranks) x->graph.sync();
         for(int r=0;r<n;++r) {
             CUDA_CHECK(cudaSetDevice(r)); compare(ranks[r]->residual.get(),expected,1e-4); compare(ranks[r]->gather.get(),gather,0);
-            if(n==5) require(expected[0]-gather[0]>gather[0],"fifth-rank oracle lacks substantial contribution");
+            if(n>=5) require(expected[0]-gather[0]>gather[0],"the last rank's oracle contribution is not substantial");
             ranks[r]->check();
         }
     }
@@ -185,14 +185,14 @@ static void hc_pull_checks(int n) {
         for(int r=0;r<n;++r) {
             CUDA_CHECK(cudaSetDevice(r));
             std::vector<float> partial(size_t(m)*h);
-            for(size_t i=0;i<partial.size();++i) partial[i]=float(8*(r+1)+int(i%7)+unit);  // rank 4 sits highest
+            for(size_t i=0;i<partial.size();++i) partial[i]=float(8*(r+1)+int(i%7)+unit);  // the last rank sits highest
             ranks[r]->R.zero();
             ranks[r]->partial.put(partial); ranks[r]->inj.put(inj);
-            for(size_t i=0;i<partial.size();++i) { sum[i]+=partial[i]; if(r<4) first_four[i]+=partial[i]; }
+            for(size_t i=0;i<partial.size();++i) { sum[i]+=partial[i]; if(r<n-1) first_four[i]+=partial[i]; }
         }
         for(auto& x:ranks) x->graph.run();
         for(auto& x:ranks) x->graph.sync();
-        if(n==5) require(sum[0]-first_four[0]>0.f,"the HC oracle does not cover a substantial fifth-rank pull");
+        if(n>=5) require(sum[0]-first_four[0]>0.f,"the HC oracle does not cover a substantial last-rank pull");
         for(int r=0;r<n;++r) {
             CUDA_CHECK(cudaSetDevice(r));
             std::vector<float> expected(size_t(m)*4*h);
@@ -335,7 +335,7 @@ static void exchange_checks(int n,int rows,Exchange mode) {
                     actual[i]=__bfloat162float(got[i]); want[i]=float(a/L*0.5); without_last[i]=float(a4/L4*0.5);
                 }
                 compare(actual,want,1e-2);
-                if(n==5) require(std::fabs(want[0]-without_last[0])>0.005f,"fifth partial not observable in CPU oracle");
+                if(n>=5) require(std::fabs(want[0]-without_last[0])>0.005f,"the last partial is not observable in the CPU oracle");
                 require(x.seq.get()[0]==unit && x.done.get()[0]==0,"combine seq/done mismatch");
             } else CUDA_CHECK(cudaMemcpy(x.seq.p,&unit,sizeof(unit),cudaMemcpyHostToDevice));
             for(unsigned value:x.scnt.get()) require(value==0,"send block counter not reset");
@@ -459,7 +459,7 @@ int main(int argc,char** argv) {
     int n=5; bool small=false;
     for(int i=1;i<argc;++i) {
         const std::string a=argv[i];
-        if(a=="--ranks" && i+1<argc) { char* end=nullptr; const long v=std::strtol(argv[++i],&end,10); if(*end || v<2 || v>5) { std::fprintf(stderr,"--ranks must be 2..5\n"); return 2; } n=int(v); }
+        if(a=="--ranks" && i+1<argc) { char* end=nullptr; const long v=std::strtol(argv[++i],&end,10); if(*end || v<2 || v>6) { std::fprintf(stderr,"--ranks must be 2..6\n"); return 2; } n=int(v); }
         else if(a=="--small") small=true;
         else { std::fprintf(stderr,"unknown/incomplete argument: %s\n",a.c_str()); return 2; }
     }

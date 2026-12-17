@@ -1,4 +1,4 @@
-// The CPU part of the TP5 fixture: the planning rules of tp5_plan_checks.h, linked against plan.cu
+// The CPU part of the TP5 / TP6 fixture: the planning rules of tp5_plan_checks.h, linked against plan.cu
 // alone. No CUDA call is made, so ctest passes this on a host without any GPU (the GPU binary
 // flash_tp5_unit stays out of ctest and runs in a GPU window).
 #include "flash/flash.h"

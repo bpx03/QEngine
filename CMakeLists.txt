@@ -231,8 +231,8 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_int8_unit.cu AND NOT WIN32)
   target_link_libraries(flash_int8_unit PRIVATE qflash CUDA::cudart CUDA::cuda_driver)
   add_test(NAME flash_int8_unit COMMAND flash_int8_unit)
   set_tests_properties(flash_int8_unit PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
-  # five-rank fixture (TP5): the uneven head splits, the padded exchange slots and the five-sender QSA combine
-  # (GPU window: exit 77 = fewer cards than ranks, like flash_int8_unit)
+  # five/six-rank fixture (TP5 / TP6): the uneven head splits, the padded exchange slots and the multi-sender QSA
+  # combine (GPU window: exit 77 = fewer cards than ranks, like flash_int8_unit; --ranks 6 runs the six-rank plan)
   add_executable(flash_tp5_unit tests/flash_tp5_unit.cu)
   target_include_directories(flash_tp5_unit PRIVATE src ${CMAKE_BINARY_DIR}/gen)
   target_link_libraries(flash_tp5_unit PRIVATE qflash CUDA::cudart CUDA::cuda_driver)  # make_plan / plan_groups
@@ -264,7 +264,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/glm/glm.cu AND NOT WIN32)
   set_source_files_properties(src/glm/glm_cpu.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mtune=znver4")
 endif()
 
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_tp5_plan_unit.cu)  # the CPU part of the TP5 fixture: the planning
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_tp5_plan_unit.cu)  # the CPU part of the TP5 / TP6 fixture: the planning
   # rules (make_plan / q_owner / comm_pair_bit / comm_wanted) linked against plan.cu alone - no engine,
   # no CUDA call, no libcuda: a real ctest entry that also passes on a host without any GPU
   add_executable(flash_tp5_plan_unit tests/flash_tp5_plan_unit.cu src/flash/plan.cu)
