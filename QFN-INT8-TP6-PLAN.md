@@ -324,3 +324,23 @@ producción la hace el owner en la ventana.
    TP5/TP6 no corre en el stage de test) y el arranque del launcher mirando la sonda `[comm]` (pares pull/push
    con máscara de 64 bits, `QE_COMM_PULLM` ahora acepta hasta 36 bits hex).
 4. Ventana con la producción parada: lanzamiento, brazos A-F, y vuelta a PP2xTP3.
+
+### Nota: la imagen de los brazos lleva el bug del down INT8 en modo ventanas (heredado de la base `ea4c03e`)
+
+No lo introduce TP6: viene en la línea base y viaja también en la imagen fijada (`qengine:qfn-int8-tp6-1ad7052-lf`,
+ID `sha256:69d77ece…`, revisado por `docker image inspect` en el rig el 2026-12-17). En el prefill MoE, el modo
+slot / ventanas (`slot || win`, `flash.cu:8715`) fuerza para formatos con record el down v2 `k_moe_dn_q2<2,1>` —
+el único que consulta `job_s8` y enruta los trabajos etiquetados al dequant W8 `dn2_job<n,2>` — **solo bajo
+`#ifdef QE_Q35`** (`flash.cu:8754-8765`). En el build Flash-Next con checkpoint INT8 (`L.wf == 1`, el que sirve),
+con los defaults `FLASH_MOE_DQT=2 / FLASH_MOE_DN2=0`, el down de slot/ventanas cae en `k_moe_dn_q` v1
+(`flash.cu:8766-8770`), que no consulta `job_s8` y dequantiza el record INT8 como NF4 — el mismo error que
+`be0e212` corrigió en el test unitario, vivo en el motor. La ruta `!slot && !win` sí enruta (`k_moe_dn_pf<2,1>`,
+`flash.cu:8776`).
+
+Control sugerido para que la paridad B-vs-A no se lea como topología lo que es el bug (misma imagen, sin tocar
+código): una pasada de cada brazo con el down fuera de ventanas — batch que desborda el búfer de slots y
+`FLASH_MOE_WIN=0` (`flash.cu:8627`) fuerza `k_moe_dn_pf<2,1>`, formato correcto, pérdida de reproducibilidad
+declarada en el log (`MoE down of N rows over float atomics`, `flash.cu:8633-8635`); el modo realmente usado por
+cada corrida se lee en la misma línea de log (`MoE down in slot windows: …`). Si el delta A-B se achica o
+desaparece en esa pasada respecto a la corrida por defecto, lo que se estaba midiendo es el down, no la
+topología.
