@@ -61,25 +61,27 @@ case "$mode" in preflight|launch) ;; *) echo 'Usage: launch-qfn-int8-tp6.sh [pre
 fail() { printf 'NO-GO: %s\n' "$*" >&2; exit 1; }
 warn() { printf 'AVISO: %s\n' "$*" >&2; }
 
-# Imagen fijada el 2026-12-17 (build desde 9ff90f0c — port de a35403d: el dispatch de record MoE down en la rama
-# slot/win de Worker::moe() pasa de #ifdef QE_Q35 pelado a #if defined(QE_Q35) || defined(QE_FLASH_WF) y la
-# etiqueta del aviso nombra INT8 con wf==1; sin él el build servido qflash desquantizaba los records W8 del V2 por
-# los nibbles NF4 — down numéricamente malo en todo prefill INT8, silencioso. Centinela nueva
-# tests/qfn_int8_slot_down_unit.cpp, ctest 32. Motor previo: c93e0647, el fix [qfn-ple-w8] del PLE (ver
-# REPORT-TP6-PREFILL-INSTR-0b55672.md y 820eef9 en vision/pptp-int8-v2); la imagen fijada hasta entonces es la que
-# tiene el PLE ya saneado pero el down slot/win aún por nibbles — ver QFN-INT8-TP6-PLAN.md, sección del 134-en-MTP.
-# Build en el rig, contexto LF
+# Imagen fijada el 2026-12-17 (build desde 10d6e62c, centinela ampliada a flash.cu en d1f6d551 — fix [qfn-tp6-pr4]: k_qsa_comb2_ll guardaba los registros de
+# los peers en __shared__ pr[4] y sus bucles indexan pr[g] con g<p.ngpu; con 5 o 6 rangos escribia fuera y reventaba
+# el primer draft qsa de decode_calibrate (illegal access "k_qsa_comb2": el 134 de las 19 h con GRAPH=1 via el sync
+# de forward_mtp, y los dos 139-nil de las ventanas CONF=0/1 con GRAPH=0+KCHK; el nil es teardown race del exit(1)
+# del KCHK, no un segundo bug — ver QFN-INT8-TP6-PLAN.md, "Cierre del 134-en-MTP"). Motor previo: 9ff90f0 (port
+# a35403d down slot/win) y antes c93e0647 (fix [qfn-ple-w8] del PLE). Las dos imagenes fijadas hasta hoy
+# (acdbe9f0/9ff90f0c y 8f65e604/c93e0647) llevan el pr[4] roto: con ellas la ventana TP6 morira SIEMPRE en el
+# primer paso especulativo — no diagnosticar de nuevo sobre esas etiquetas. Build en el rig, contexto LF
 # `git -c core.autocrlf=false archive | docker build --build-arg CUDA_ARCHS=86
-# --build-arg REVISION=9ff90f0c...`; primero --target test: sm_86 + ctest 32/32 (disk_tier_ram_unit falló una vez
-# por su carrera de contadores conocida y pasó en el re-run idéntico) + python 19/19 sin tocar GPU, luego
-# --target runtime, que es la que lleva la etiqueta). Los commits posteriores a 9ff90f0c son launcher/PLAN, no
-# motor. Para reproducir:
+# --build-arg REVISION=d1f6d551...`; primero --target test: sm_86 + ctest 33/33 (centinela nueva
+# qfn_rank_shared_unit; el disk_tier_ram_unit flaky que reaparezca se documenta y se re-ejecuta igual) + python
+# 19/19 sin tocar GPU, luego --target runtime, que es la que lleva la etiqueta. Los commits posteriores a d1f6d551
+# son launcher/PLAN, no motor. Para reproducir:
 #   git -c core.autocrlf=false archive --format=tar HEAD | ssh cristian@192.168.1.133 docker build \
 #       -t qengine:qfn-int8-tp6-<sha7>-lf --build-arg CUDA_ARCHS=86 --build-arg REVISION=$(git rev-parse HEAD) \
 #       -f Dockerfile -
-image=qengine:qfn-int8-tp6-9ff90f0c-lf
-expected_id=sha256:acdbe9f01fc723b8aedfc508a94ce01707783814b766cda3e070ed1bcd8462f7
-revision=9ff90f0c247e5af4ca25dc5d212cac4d0de91ac3
+# LA PROXIMA VENTANA: gate previo obligatorio = docker inspect del contenedor lanzado contra expected_id (el
+# digest es la unica credencial; el lanzador del rig vive en ~/bin/launch-qfn-int8-tp6.sh, blob LF de este fichero).
+image=qengine:qfn-int8-tp6-d1f6d551-lf
+expected_id=sha256:b15e27b7efb89a5f21177a5ec331dba24a7d80fe7adca208f6039876a1cd43d0
+revision=d1f6d551652dafa4a73ce38c83acdf1cd5500ab8
 name=qengine-qfn-int8-tp6-vision
 
 models=/Proyectos/QEngine/models
