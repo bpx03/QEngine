@@ -572,7 +572,12 @@ struct FE {
     std::vector<double> small_tots;
     bool small_auto_split = false;
     double small_extra = 0;  // (review M2) bytes per card the fit plans on top for a load margin above the calibrated one
-    SafeTensors st, mst;
+    // [qfn-manifest] the loader of checkpoint.h: an INT8-V2 checkpoint opens body, MTP (model_mtp.safetensors) and the
+    // recorded n-gram table through qfn-int8-manifest.json; the released INT4 directories fill body / mtp on the scan
+    // route. st / mst alias the two the workers read (as in the served image 5f053bdf, src/flash/flash_capi.cpp:394-396).
+    Checkpoint checkpoint;
+    SafeTensors& st = checkpoint.body;
+    SafeTensors& mst = checkpoint.mtp;
     HostTables ht;
     // [qfn-pf-bgap] the next prefill batch's n-gram rows, built while the current batch runs (qe_prefill_more_slot)
     std::unique_ptr<flash_ng::RowsAhead> ra;
@@ -4813,14 +4818,41 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     }
     auto t0 = std::chrono::steady_clock::now();
     auto secs = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
-    {
-        DIR* d = opendir(model.c_str());
-        if (!d) { fprintf(stderr, "qflash: cannot open %s\n", model_dir); delete e; return nullptr; }
-        for (dirent* de; (de = readdir(d));) {
-            std::string n = de->d_name;
-            if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors" && n.rfind("mtp", 0) != 0) e->st.open_scanned(model + "/" + n, "qflash: ");
+    {  // [qfn-manifest] the loader decides per checkpoint on the presence of qfn-int8-manifest.json (the same
+       // symlink_status probe as Checkpoint::open: a dangling manifest symlink is a manifest-route refusal, never a
+       // fall-through to the scan). INT8-V2 checkpoints carry the MTP inside the manifest (model_mtp.safetensors) and
+       // the n-gram table as the recorded file: scanning the directory would look for main's loose mtp.safetensors
+       // (cannot open -> the abort 134 on the last image) and read the OB-packed INT8 tensors as INT4 nibbles. A
+       // directory without the manifest keeps main's released path (scan the body + both loose MTP files).
+        std::error_code mprobe;
+        const auto mtype = std::filesystem::symlink_status(model + "/qfn-int8-manifest.json", mprobe).type();
+        const bool manifest = !mprobe && mtype != std::filesystem::file_type::not_found;
+        try {
+            if (manifest) {
+                // the MTP block opens with the body, as in the served image (5f053bdf:2861-2865): FLASH_MTP_K=0 only
+                // turns the draft off while &e->mst still reaches every Worker::load and the pipeline builders, so an
+                // unopened MTP would leave empty tensors for the loader threads. The override is FLASH_-named:
+                // QE_MTP_FILE belongs to the QEngine 27B engine.
+                e->checkpoint.open(model, true, env_str("FLASH_MTP_FILE") ? env_str("FLASH_MTP_FILE") : "");
+            } else {
+                DIR* d = opendir(model.c_str());
+                if (!d) throw std::runtime_error(std::string("cannot open ") + model_dir);
+                for (dirent* de; (de = readdir(d));) {
+                    std::string n = de->d_name;
+                    if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors" && n.rfind("mtp", 0) != 0)
+                        e->st.open_scanned(model + "/" + n, "qflash: ");
+                }
+                closedir(d);
+                // the MTP block is opened as before the checkpoint loader (upstream opens both MTP files unconditionally)
+                e->mst.open(model + "/mtp.safetensors");
+                e->mst.open(model + "/mtp-int4.safetensors");
+            }
+            open_mtp_ft(e->mst, model);  // [q35-mtpft] tuned MTP weights over the checkpoint's (same names; FLASH_MTP_FT)
+        } catch (const std::exception& ex) {
+            fprintf(stderr, "qflash: %s\n", ex.what());
+            delete e;
+            return nullptr;
         }
-        closedir(d);
     }
     if (const std::string bad = ckpt_dims_mismatch(e->st); !bad.empty()) {
         fprintf(stderr, "qflash: %s\n", bad.c_str());
@@ -4828,6 +4860,17 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         return nullptr;
     }
     ckpt_format_init(e->st);  // [q35-int6] the group size (INT6 checkpoint) before anything is sized
+    if (e->checkpoint.has_manifest) {
+        // [qfn-manifest] the manifest is the format record of an INT8-V2 checkpoint: ckpt_int8's expert .weight probe
+        // reads the g128 layout (tools/quant_int8.py, Qwen4-35B), while V2 stores its experts as OB-packed
+        // .weight_packed (K = width x 4) - with g_int8 off, the workers expand the INT8 bytes as INT4 nibbles (the
+        // SIGSEGV in Worker::load). The served image threads checkpoint.format into every Worker (5f053bdf, the
+        // Worker's format_); here it is the same decision through the process-wide flags ckpt_format_init owns.
+        g_int8() = e->checkpoint.format == WeightFormat::Int8;
+#ifndef QE_Q35
+        g_grp_bytes = g_int8() ? ExpertLayout<8>::bytes : GRP_BYTES4;  // (ckpt_format_init's line for this build)
+#endif
+    }
     flash_pp::ckpt_nf4() = flash_pp::ckpt_nf4_of(e->st) || (ckpt_int6(e->st) && e->st.has("model.language_model.layers.0.mlp.shared_expert.gate_proj.weight"));  // [q35-nf4 L3] plan bytes (NF4 / kf tag on any layer, INT6)
 #ifdef QE_Q35
     flash_pp::ckpt_grp_bytes() = (double)g_grp_bytes;  // [q35-int6-rev L5] one source (flash.h GRP_BYTES4 / GRP_BYTES6)
@@ -4836,20 +4879,28 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     disk_tier_config() = DiskTierCfg{};  // [disk-tier-r3] (this engine's: no plan yet)
     disk_tier_config().model_dir = model;
 #endif
-    e->mst.open(model + "/mtp.safetensors");
-    e->mst.open(model + "/mtp-int4.safetensors");
-    open_mtp_ft(e->mst, model);
     // the INT8 n-gram table (ngram_int8.safetensors, tools/convert_ngram_int8.py) is pinned instead of the BF16 one when
     // the model directory has it (51.8 instead of 102.4 GB of host memory; KL vs BF16 below the run-to-run noise,
     //); FLASH_NGRAM=bf16 keeps the BF16 table, FLASH_NGRAM=int8 requires the INT8 one, and
     // FLASH_NGRAM=q6 a 6-bit copy (tools/convert_ngram_lowbit.py; ngram_fmt.h)
     const char* ngv = env_str("FLASH_NGRAM");
-    // (unset: the INT8 table when present, else a low-bit copy when that is the only one, else BF16)
-    const int ngf = ngram_fmt_env(ngv, [&](int f) {
-        return e->st.has("model.language_model.layers.1.ple.ple_embedding." + ngram_tensor(f, 0));
-    });
+    // [qfn-manifest] a manifest checkpoint's table is the file the manifest records (self-contained outputs.ngram,
+    // or the external one it resolves): checkpoint.open validated it as the q8 table and refused FLASH_NGRAM=bf16;
+    // the low-bit copies (q6 / q5 / q4g32) are scan-route files. ngram_tensors() is the body on the manifest-less
+    // route, where the probe below runs as before over the scanned directory.
+    const SafeTensors& ngt = e->checkpoint.ngram_tensors();
+    int ngf;
+    if (e->checkpoint.has_manifest) {
+        ngf = NG_Q8;
+        if (ngv && *ngv && strcmp(ngv, "int8"))
+            fprintf(stderr, "[qflash] FLASH_NGRAM=%s: the manifest checkpoint carries its own INT8 (q8) n-gram table: q8 used\n", ngv);
+    } else
+        // (unset: the INT8 table when present, else a low-bit copy when that is the only one, else BF16)
+        ngf = ngram_fmt_env(ngv, [&](int f) {
+            return e->st.has("model.language_model.layers.1.ple.ple_embedding." + ngram_tensor(f, 0));
+        });
     CHECK(ngf >= 0, "FLASH_NGRAM=%s: use bf16, int8, q6, q5 or q4g32", ngv ? ngv : "");
-    CHECK(e->st.has("model.language_model.layers.1.ple.ple_embedding." + ngram_tensor(ngf, 0)), "%s",
+    CHECK(ngt.has("model.language_model.layers.1.ple.ple_embedding." + ngram_tensor(ngf, 0)), "%s",
           ngram_missing_msg(ngv, ngf).c_str());
     const bool ng8 = ngf != NG_BF16;  // (a quantized table: byte rows)
     e->ht.ngfmt = ngf;
@@ -4859,13 +4910,13 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         e->ht.embed = (const bf16*)pin_host(emb.data, emb.nbytes);
         const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
         for (int i = 0; i < 128; i++) {
-            const TensorInfo& t = e->st.get(pe + ngram_tensor(ngf, i));
+            const TensorInfo& t = ngt.get(pe + ngram_tensor(ngf, i));
             const std::string se = ngram_shape_err(ngf, t.dtype, t.shape, NGRAM_ROWS);
             CHECK(se.empty(), "%s: %s", (pe + ngram_tensor(ngf, i)).c_str(), se.c_str());
             if (ng8) e->ht.ngram8.push_back((const uint8_t*)t.data);
             else e->ht.ngram.push_back((const bf16*)t.data);
         }
-        if (ng8) e->ht.ngram8_file(e->st);  // [disk-tier-r4] (the mapping's file and offsets, for the disk tier's row reads)
+        if (ng8) e->ht.ngram8_file(ngt);  // [disk-tier-r4] (the mapping's file and offsets, for the disk tier's row reads)
         memcpy(e->ht.mult, e->st.get(pe + "layer_multipliers").data, 24);
         memcpy(e->ht.vsz, e->st.get(pe + "ngram_heads_vocab_sizes").data, 8 * PLE_HEADS);
         memcpy(e->ht.voff, e->st.get(pe + "ngram_heads_offsets").data, 8 * PLE_HEADS);
@@ -4933,7 +4984,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         uintptr_t lo = ~(uintptr_t)0, hi = 0;
         const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
         for (int i = 0; i < 128; i++) {
-            const TensorInfo& t = e->st.get(pe + ngram_tensor(ngf, i));
+            const TensorInfo& t = ngt.get(pe + ngram_tensor(ngf, i));
             lo = std::min(lo, (uintptr_t)t.data);
             hi = std::max(hi, (uintptr_t)t.data + t.nbytes);
         }
@@ -5041,12 +5092,17 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     size_t ng_bytes = 0;
     std::promise<void> ng_prom;
     std::shared_future<void> ng_done = ng_prom.get_future().share();
+    // [qfn-manifest] the one-span pin (offset + owner file of the whole table) on the table the manifest records:
+    // the manifest route requires contiguous shards in one owned file (ngram_span checks it, as the served image
+    // 5f053bdf:2968-2971); the manifest-less route keeps the released loader's mapping scan (no gap-free requirement)
+    std::optional<checkpoint_detail::NgramSpan> ngram_span;
+    if (e->checkpoint.has_manifest) ngram_span = checkpoint_detail::ngram_span(ngt, true);
     std::thread ng_th([&] {
         const double a = secs();
         uintptr_t lo = ~(uintptr_t)0, hi = 0;
         auto tens = [&](int i) -> const TensorInfo& {
             const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
-            return e->st.get(pe + ngram_tensor(ngf, i));
+            return ngt.get(pe + ngram_tensor(ngf, i));
         };
         for (int i = 0; i < 128; i++) {
             const TensorInfo& t = tens(i);
@@ -5054,7 +5110,9 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             hi = std::max(hi, (uintptr_t)t.data + t.nbytes);
         }
         size_t foff = 0;
-        const std::string fpath = e->st.file_of((const void*)lo, &foff);
+        std::string fpath;
+        if (ngram_span) { foff = ngram_span->offset; fpath = ngram_span->file; }
+        else fpath = ngt.file_of((const void*)lo, &foff);  // (manifest-less route: the released loader's scan)
         // FLASH_NGRAM_PIN=0: the table stays in the file mapping (pageable, read from the page cache / disk on demand):
         // the GPU gathers read it through HMM (pageable memory access, open kernel modules), no host RAM is pinned
         // (the plan decided on the machine's size; at pinning time the host must really have the room, next to the larger of
@@ -6144,9 +6202,13 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             const long long c0 = meminfo_cached();
             PageOut o = e->st.page_out(in_use);
             const PageOut om = e->mst.page_out(in_use);
-            o.dropped += om.dropped;
-            o.requested += om.requested;
-            o.measured = o.measured && om.measured;
+            // [qfn-manifest] the manifest route keeps the n-gram table in the recorded file's own mapping (empty on
+            // the scan route, where the table is part of the body's files above): disk-mode tables stay through the
+            // in_use check, a pinned copy leaves its file's page cache behind like the rest of the model files
+            const PageOut og = e->checkpoint.ngram.page_out(in_use);
+            o.dropped += om.dropped + og.dropped;
+            o.requested += om.requested + og.requested;
+            o.measured = o.measured && om.measured && og.measured;
             if (o.measured)
                 fprintf(stderr, "[qflash %.0fs] model files: %.1f GB of page cache paged out in %.1f s (FLASH_WEIGHTS_COLD=0 keeps it)\n",
                         secs(), o.dropped / 1e9, secs() - t0);
