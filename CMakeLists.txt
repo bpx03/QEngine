@@ -283,3 +283,12 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_q35_plan_unit.cu)  # the same 
   target_link_libraries(flash_q35_plan_unit PRIVATE CUDA::cudart)
   add_test(NAME flash_q35_plan_unit COMMAND flash_q35_plan_unit)
 endif()
+
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_ple_route_unit.cu)  # [qfn-ple-w8] the PLE launcher-route sentinel
+  # (the INT8 checkpoint dispatches by the loaded W8 pair; the empty W4 was the zero-block launch, invalid argument
+  # after ple) plus the ngpu=6 planning rules, 0/7 rejected: no CUDA call, ctest passes without a GPU
+  add_executable(flash_ple_route_unit tests/flash_ple_route_unit.cu src/flash/plan.cu)
+  target_include_directories(flash_ple_route_unit PRIVATE src)
+  target_link_libraries(flash_ple_route_unit PRIVATE CUDA::cudart)
+  add_test(NAME flash_ple_route_unit COMMAND flash_ple_route_unit)
+endif()
