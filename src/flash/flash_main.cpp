@@ -12,6 +12,7 @@
 //   flash_run [--model DIR] [--dev 0,1,2] [--ctx 262144] [--w 176,160,176] --ids 1,2,3 [--gen 16] [--logits out.bin]
 //   (--w: expert-group weights per GPU, default 176,160,176 on 3 GPUs, equal on 2)
 #include <dirent.h>
+#include <sys/stat.h>
 #include <cstdint>
 
 #include <algorithm>
@@ -312,8 +313,25 @@ int main(int argc, char** argv) {
     SafeTensors mst;  // MTP: BF16 dense parts + the INT4 experts
     bool use_mtp = kdraft > 0;
     if (use_mtp) {
-        mst.open(model + "/mtp.safetensors");
-        mst.open(model + "/mtp-int4.safetensors");
+        // FLASH_MTP_FILE: the QFN-named override (QE_MTP_FILE belongs to the QEngine 27B engine): a byte-compatible
+        // replacement opened instead of the recorded pair (checkpoint.h's mtp_override semantics). Docker mounts
+        // only the model dir, so an override that points at a DIRECTORY is the FLASH_DFLASH_MODEL mistake (a
+        // mounted dir passed as a file): warn and keep the recorded pair instead of dying inside the safetensors open.
+        std::string mtpf = env_str("FLASH_MTP_FILE") ? env_str("FLASH_MTP_FILE") : "";
+        struct stat mtp_sb;
+        if (!mtpf.empty() && stat(mtpf.c_str(), &mtp_sb) == 0 && S_ISDIR(mtp_sb.st_mode)) {
+            fprintf(stderr, "[flash] WARNING: FLASH_MTP_FILE=%s is a directory: the override is ignored, the recorded "
+                    "MTP pair is opened (point it at the .safetensors file)\n", mtpf.c_str());
+            mtpf.clear();
+        }
+        if (!mtpf.empty()) {
+            if (mtpf[0] != '/') mtpf = model + "/" + mtpf;  // (relative to the model dir, as checkpoint.h's resolve_path)
+            printf("[flash] FLASH_MTP_FILE: MTP opened from %s (replaces the recorded pair)\n", mtpf.c_str());
+            mst.open(mtpf);
+        } else {
+            mst.open(model + "/mtp.safetensors");
+            mst.open(model + "/mtp-int4.safetensors");
+        }
         open_mtp_ft(mst, model);
     }
     HostTables ht;
