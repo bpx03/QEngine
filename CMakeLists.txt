@@ -183,10 +183,14 @@ endforeach()
 enable_testing()
 foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_order_unit pool_order_unit slot_policy_unit kv_disk_unit disk_eager_unit qfn_pp_plan_unit load_drop_unit host_pressure_unit w4_layout_unit
           env_unit graph_oom_unit guard_rule_unit host_budget_unit kv_evict_unit q8_layout_unit disk_tier_plan_unit disk_tier_ram_unit
-          ngram_rowcache_unit lk_budget_unit ring_fuzz_unit gemm_tune_key_unit ec_seed_unit flash_checkpoint_unit sidecar_unit)
+          ngram_rowcache_unit lk_budget_unit ring_fuzz_unit gemm_tune_key_unit ec_seed_unit flash_checkpoint_unit sidecar_unit
+          kvpp_gate_contract_unit)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.cpp)  # the Docker build stage has no tests/
     add_executable(${t} tests/${t}.cpp)
     target_include_directories(${t} PRIVATE src)
+    if(t STREQUAL kvpp_gate_contract_unit)  # the contract test reads the gated source (see the header of the test)
+      target_compile_definitions(${t} PRIVATE QE_FLASH_CAPI_SRC="${CMAKE_CURRENT_SOURCE_DIR}/src/flash/flash_capi.cpp")
+    endif()
     add_test(NAME ${t} COMMAND ${t})
     if(t STREQUAL load_drop_unit OR t STREQUAL w4_layout_unit OR t STREQUAL flash_checkpoint_unit)
       target_sources(${t} PRIVATE src/safetensors.cpp)
