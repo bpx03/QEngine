@@ -148,6 +148,21 @@ modelo). Resultado del build `1ad7052` en el rig (`/tmp/tp6-build-1ad7052.log`):
 `flash_tp5_unit` linkeado, **ctest 29/29** (baseline 28 + `flash_tp5_plan_unit`, que es donde viven las reglas TP6
 en CPU) y **python CPU tests: 19 of 19 passed**; imagen `qengine:qfn-int8-tp6-1ad7052-lf` etiquetada sin servir.
 
+Ronda 2 (gate bloque 3): `fece5d9` mete `plan.cu` en `flash_run_q35` / `qflash_q35` (sin él, el enlace reventaba
+desde que `make_plan` / `plan_groups` salieron de `flash.cu`) y condición el `static_assert` de divisibilidad por
+6 a Flash-Next — las dims `QE_Q35` (16 q / 32 value) parten desiguales a propósito en 3 / 5 / 6 rangos por las
+ramas genéricas, como en la base (`f0afcf0` tenía el `#ifdef`); `2094c2e` añade `flash_q35_plan_unit`, el mismo
+centinela CPU con las dims q35 (particiones 1..6 rangas, [q35-tp3] 5/5/6 fijado, cubrimientos exactos, 7
+rechazado), que además hace visible en ctest un futuro olvido de `plan.cu` en una target; `9d0187c` deja
+constancia del bug del down INT8 en modo ventanas. Re-verificado en el rig desde el tip de ronda 2
+(`/tmp/tp6-build-9d0187c.log`): el stage de test compiló y enlazó `flash_q35_plan_unit` (con su `plan.cu`
+`-DQE_Q35`), **ctest 30/30** (los 29 de antes + el centinela q35) y **python CPU tests:
+19 of 19 passed**. `flash_run_q35` no está en las targets que el `Dockerfile` construye (`T` en `Dockerfile:57`
+solo lleva `qengine qflash flash_run qflash_q35`), así que su enlace se verificó aparte, sin GPU y sin servir:
+`docker run --rm --entrypoint /bin/bash qengine:qfn-int8-tp6-9d0187c-lf-test -c 'cmake --build build --target
+flash_run_q35'` → `[9/9] Linking CXX executable flash_run_q35` (`/tmp` del rig; `qflash_q35` sí enlazó dentro del
+build: `Linking CXX shared library libqflash_q35.so`).
+
 ## Env TP6, justificado contra el código
 
 | variable | producción (pp2tp3) | TP6 | por qué |
