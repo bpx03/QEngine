@@ -735,6 +735,55 @@ int main(int argc, char** argv) {
             require(ck.body.has("model.language_model.layers.47.mlp.experts.gate_up_proj.weight_packed"),"body shard tensor missing");
             require(ck.mtp.has("mtp.fc_embedding.weight_packed"),"MTP tensor missing");
         }
+        { // ckpt_int8: the probe behind ckpt_format_init's process gate (flash.h g_int8() and GRP_BYTES feed
+          // every loader route and the PP plan pricing off it). Incident window-20261217T085210Z: the v2 body
+          // stores the INT8 groups as packed trios - .weight_packed I32 with FOUR offset-binary INT8 codes per
+          // word (logical K = width x 4, the same width discriminator the scan route enforces) - while main's
+          // dense INT8 layout carries I8 .weight tensors. The probe looked only at the dense layout, so a
+          // packed body opened as INT4: Worker::load then read the packed matrices through load_w4, which
+          // derives K as shape[1] x 8 (eight 4-bit codes per word) and copies the g128 scales at that doubled
+          // row stride - the last rows of the selection read past the end of the shard mapping, and the
+          // PP2xTP3 loader thread SIGSEGVed at Worker::load+0x5ec -> load_layer -> load_w4 -> memcpy
+          // (candidate image 2cadeacf; the served 5f053bd lineage has no format gate: it loads the trios
+          // natively, which is why the window only ever crashed on the conformed 2.4.0 route).
+            const std::string g="model.language_model.layers.0.mlp.experts.gate_up_proj";
+            const auto gate=[&](const std::string& tag,std::string header,std::string payload)->bool{
+                const auto f=temp.path/("int8-gate-"+tag+".safetensors");
+                while(header.size()%8) header+=' ';
+                { std::ofstream out(f,std::ios::binary); const uint64_t len=header.size();
+                  out.write(reinterpret_cast<const char*>(&len),8);
+                  out.write(header.data(),header.size()); out.write(payload.data(),payload.size()); }
+                SafeTensors st; st.open(f.string());  // the same permissive open qe_create_body runs on the body
+                return ckpt_int8(st);
+            };
+            const auto trio=[&](const std::string& tag,long long width,long long stored_k,const std::string& dense,long long dense_rows){
+                const long long pb=16*width*4, sb=16*2, shb=pb+sb;
+                std::string header="{\""+g+".weight_packed\":{\"dtype\":\"I32\",\"shape\":[16,"+std::to_string(width)+"],\"data_offsets\":[0,"+std::to_string(pb)+"]},"
+                    "\""+g+".weight_scale\":{\"dtype\":\"BF16\",\"shape\":[16,1],\"data_offsets\":["+std::to_string(pb)+","+std::to_string(shb)+"]},"
+                    "\""+g+".weight_shape\":{\"dtype\":\"I64\",\"shape\":[2],\"data_offsets\":["+std::to_string(shb)+","+std::to_string(shb+16)+"]}";
+                std::string payload(shb+16,'\0');
+                if(!dense.empty()) {  // a .weight companion after the trio: the dense layouts main knows
+                    const long long w=dense=="I8"?1:2, db=dense_rows*128*w;
+                    header+=",\""+g+".weight\":{\"dtype\":\""+dense+"\",\"shape\":["+std::to_string(dense_rows)+",128],\"data_offsets\":["
+                        +std::to_string(shb+16)+","+std::to_string(shb+16+db)+"]}";
+                    payload.append((size_t)db,'\0');
+                }
+                header+="}";
+                const int64_t stored[2]={16,stored_k};
+                payload.replace((size_t)shb,16,reinterpret_cast<const char*>(stored),16);
+                return gate(tag,header,payload);
+            };
+            require(trio("int8-packed",32,128,"",0),"packed INT8 expert trio (width x 4 == stored K, the qfn-int8-v2 body): ckpt_int8 said INT4");
+            require(!trio("int4-shaped-trio",16,128,"",0),"compressed-tensors INT4 with a .weight_shape companion (width x 8 == stored K): ckpt_int8 said INT8");
+            require(trio("dense-i8",16,128,"I8",16),"main's dense I8 .weight checkpoint: ckpt_int8 said INT4");
+            require(!trio("dense-bf16",16,128,"BF16",16),"a dense BF16 .weight body (main's mixed layout): ckpt_int8 said INT8");
+            { std::string header="{\""+g+".weight_packed\":{\"dtype\":\"I32\",\"shape\":[16,16],\"data_offsets\":[0,1024]},"
+                  "\""+g+".weight_scale\":{\"dtype\":\"BF16\",\"shape\":[16,8],\"data_offsets\":[1024,1280]}}";
+              std::string payload(1280,'\0');
+              require(!gate("int4-plain",header,payload),"main's INT4 packed pair without a .weight_shape: ckpt_int8 said INT8"); }
+            { Checkpoint ck; ck.open(base.string(),true,"");
+              require(ckpt_int8(ck.body),"the complete v2 fixture body (packed INT8 trios in every shard): ckpt_int8 said INT4"); }
+        }
         { // One guarded open parses each safetensors header exactly once — the previous loader
           // strict-validated the bytes, then SafeTensors::open REOPENED the path and reparsed it
           // permissively: double work plus a swap/symlink window between the two opens

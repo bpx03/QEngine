@@ -679,13 +679,10 @@ inline std::string ckpt_dims_mismatch(const SafeTensors& st) {
 // [q35-int6] the checkpoint's expert format (layer 0 carries mlp.experts.gate_up_proj.weight_hi: INT6 groups,
 // tools/q35_int6_build.py); ckpt_format_init sets the process's group size before any worker sizes its memory
 inline bool ckpt_int6(const SafeTensors& st) { return st.has("model.language_model.layers.0.mlp.experts.gate_up_proj.weight_hi"); }
-// an INT8 checkpoint (tools/quant_int8.py): the expert groups are int8 g128 (I8 .weight + BF16 .weight_scale), 998,400 B
-// per 128-wide group (ExpertLayout<8>) instead of the INT4 506,880 B
+// an INT8 checkpoint (tools/quant_int8.py): the expert groups are int8 g128, 998,400 B per 128-wide group
+// (ExpertLayout<8>) instead of the INT4 506,880 B; the body probe ckpt_int8 lives in checkpoint.h, next to the
+// width discriminator the scan route applies to the same tensors
 inline bool& g_int8() { static bool b = false; return b; }
-inline bool ckpt_int8(const SafeTensors& st) {
-    const char* p = "model.language_model.layers.0.mlp.experts.gate_up_proj.weight";
-    return st.has(p) && st.get(p).dtype == "I8";
-}
 inline void ckpt_format_init(const SafeTensors& st) {
     g_int8() = ckpt_int8(st);
 #ifdef QE_Q35
@@ -931,6 +928,14 @@ public:
     // rows of a prefill batch whose buffers never take memory from the expert cache (the rest of pf_batch() is
     // borrowed from it for the batch, prefill-r3)
     int pf_batch_base() const { return pfbn_base_; }
+    // a prefill batch takes the expert cache's lent tails (bt_want_, reclaimed by the following ec_tick): rows past
+    // the base buffer always do; an INT8 batch staged by the copy engine also does while the ring extension lives in
+    // cache slots, so the staging gets the whole ring (pfs_full_) instead of running capped through pfs_cap0_.
+    // (the INT8 test reads main's process-global format, g_int8(): ckpt_format_init set it from the opened body;
+    // the served line's per-worker WeightFormat parameter was replaced by main's design, the policy is ours)
+    static bool prefill_borrow_tails(int n, int base, bool staged, bool extension_lent) {
+        return n > base || (g_int8() && staged && extension_lent);
+    }
     // rows of the next prefill batch with r rows left and batches of up to B rows: nominal B - PFM (a tail of <= PFM
     // rows joins the last one); with big batches (B > pf_batch_base()) the last two are balanced when the plain split
     // would leave a tail of <= pf_batch_base() rows and both halves can be big: a small
@@ -1111,7 +1116,6 @@ public:
     // soft (the runtime switch under host-memory pressure): a failed allocation returns false instead of aborting
     bool start_ngram_stage(const HostTables* ht, bool soft = false);
     bool ngram_staged() const { return ngp_.flags != nullptr; }
-    void stop_ngram_stage();  // join before the table mappings / staging buffers are released
     // temperature <= 0: greedy; else sampled verification rows / first token (same seed on every card)
     void set_sampling(float temperature, float top_p, int top_k, float min_p, unsigned long long seed);
     // presence / frequency penalty of the bound slot (after set_sampling, which turns it off); its counts restart

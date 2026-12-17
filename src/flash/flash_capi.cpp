@@ -572,12 +572,11 @@ struct FE {
     std::vector<double> small_tots;
     bool small_auto_split = false;
     double small_extra = 0;  // (review M2) bytes per card the fit plans on top for a load margin above the calibrated one
-    // [qfn-manifest] the loader of checkpoint.h: an INT8-V2 checkpoint opens body, MTP (model_mtp.safetensors) and the
-    // recorded n-gram table through qfn-int8-manifest.json; the released INT4 directories fill body / mtp on the scan
-    // route. st / mst alias the two the workers read (as in the served image 5f053bdf, src/flash/flash_capi.cpp:394-396).
-    Checkpoint checkpoint;
-    SafeTensors& st = checkpoint.body;
-    SafeTensors& mst = checkpoint.mtp;
+    SafeTensors st;
+    Checkpoint checkpoint;  // our INT8 additive route (the served lineage 5f053bdf): when the model directory carries
+                            // qfn-int8-manifest.json the manifest loader opens the MTP block next to the inventory it
+                            // validated (headers cross-checked); a manifest-less model just holds the recorded pair
+    SafeTensors& mst = checkpoint.mtp;  // (both routes land here: Worker::load and the pipeline builders keep taking &e->mst)
     HostTables ht;
     // [qfn-pf-bgap] the next prefill batch's n-gram rows, built while the current batch runs (qe_prefill_more_slot)
     std::unique_ptr<flash_ng::RowsAhead> ra;
@@ -4423,7 +4422,7 @@ int qe_drv_gate(int on) {
     return 1;
 }
 static int brows_max(int n);  // [scale-m64] (defined with qe_step_batch)
-void* qe_create(const char* model_dir, const char* devices, int max_t, const char* split_s) {
+static void* qe_create_body(const char* model_dir, const char* devices, int max_t, const char* split_s) {
     // [qfn2-pf-p1] measurement: the routing trace from the C API (FLASH_RTRACE=<file> FLASH_RTRACE_CAPI=1, written at qe_destroy)
     if (env_str("FLASH_RTRACE") && env_int("FLASH_RTRACE_CAPI", 0)) rtrace_owner() = 1;
     qe_log::install();  // no blocking log write inside a step (issue #32; QE_LOG_ASYNC=0: off)
@@ -4510,18 +4509,28 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         };
         // PP x TP (FLASH_PAR=pptp, opt-in): mode B whose stages are TP groups; from here on it runs mode B's paths
         if (par == flash_pp::Par::PPTP) { pptp = true; par = flash_pp::Par::PP; }
-        if (par == flash_pp::Par::AUTO && kv_ram_mode() && ndev > 4) {  // (auto is pp on 5+ cards; checked here, before
+        if (par == flash_pp::Par::AUTO && kv_ram_mode() && ndev > kMaxTp) {  // (auto is pp on 5+ cards; checked here, before
             // anything is built: a late refusal tears down a half-built engine)
             fprintf(stderr, "qflash: FLASH_KV=ram is not supported by the pipeline stages, and on %d cards the parallel mode is "
                     "pp (pipeline stages): not started (use FLASH_KV=vram)\n", ndev);
             return nullptr;
         }
         if (par == flash_pp::Par::PP && kv_ram_mode() && ndev > 3) {
-            refuse4(pptp ? "FLASH_PAR=pptp needs the KV in VRAM (FLASH_KV=ram is not supported by the pipeline stages)"
-                         : "FLASH_PAR=pp needs the KV in VRAM (FLASH_KV=ram is not supported by the pipeline stages)");
-            return nullptr;
+            if (!env_int("FLASH_KV_PP", 0)) {  // FLASH_KV_PP=1: opt-in for FLASH_KV=ram under FORCED mode B (pp / pptp);
+                // auto and pp_prefill keep their refusals above and below this block untouched
+                refuse4(pptp ? "FLASH_PAR=pptp needs the KV in VRAM (FLASH_KV=ram is not supported by the pipeline stages)"
+                             : "FLASH_PAR=pp needs the KV in VRAM (FLASH_KV=ram is not supported by the pipeline stages)");
+                return nullptr;
+            }
+            fprintf(stderr, "qflash: FLASH_KV_PP=1: KV in RAM under the pipeline stages is opt-in (forced mode B on 4+ "
+                    "cards; pp / pptp on 2-3 cards keeps its old fallback to TP): the pool is sized per stage (stage_nq: "
+                    "the stage's QSA layers + MTP on the last, 4|4|5 on TP2xPP3; the per-position bytes clamp to the "
+                    "worst stage so all ranks keep identical pool rows), the machine total stays the 13-layer one the "
+                    "host RAM plan budgets; keep the context at 262144 or below and watch the host RAM plan; auto and "
+                    "pp_prefill keep refusing it\n");
         }
-        if (par == flash_pp::Par::PP && kv_ram_mode()) {
+        if (par == flash_pp::Par::PP && kv_ram_mode() && ndev <= 3) {  // (the ndev > 3 case above either refused or took
+            // the opt-in; ≤3 keeps its old silent fallback to TP)
             fprintf(stderr, "qflash: FLASH_PAR=pp needs the KV in VRAM (FLASH_KV=ram is not supported by the pipeline stages): tp used\n");
             par = flash_pp::Par::TP;
             pptp = false;  // (review M1: the TP fallback must not keep the PP x TP set-up)
@@ -4608,8 +4617,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     const bool forced = par != flash_pp::Par::AUTO;
     const bool user_par = par_req != flash_pp::Par::AUTO;  // ([q4-two-small-r1fix] review L2) FLASH_PAR itself, not a 2-card default
     const bool box = box_report_wanted(e->devs, pptp);  // (remote diagnosis: 4+ cards, PP x TP, FLASH_BOX_REPORT=1)
-    // TP runs on 2 to 6 cards (4 under auto: only with verified peer access, pick_par #12; 5 and 6 only as FLASH_PAR=tp); mode
-    // A's TP decode on 2 or 3
+    // TP runs on 2 to 4 cards (4 under auto: only with verified peer access, pick_par #12); mode A's TP decode on 2 or 3
     if (!forced && e->ng > kMaxTp) par = flash_pp::Par::PP;
     const int tp_max = par == flash_pp::Par::PP_PREFILL ? 3 : kMaxTp;
 #ifdef QE_Q35
@@ -4618,7 +4626,9 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     const int tp_min = 2;
 #endif
     if ((par == flash_pp::Par::PP && (e->ng < 2 || e->ng > 16)) || (par != flash_pp::Par::PP && (e->ng < tp_min || e->ng > tp_max))) {
-        fprintf(stderr, "qflash: %s GPUs required (%d given)\n", par == flash_pp::Par::PP ? "2 to 16" : tp_max == 3 ? (tp_min == 1 ? "1 to 3" : "2 or 3") : (tp_min == 1 ? "1 to 6" : "2 to 6"), e->ng);
+        fprintf(stderr, "qflash: %s GPUs required (%d given)\n",
+                (par == flash_pp::Par::PP ? std::string("2 to 16") : tp_max == 3 ? std::string(tp_min == 1 ? "1 to 3" : "2 or 3")
+                 : std::string(tp_min == 1 ? "1 to " : "2 to ") + std::to_string(tp_max)).c_str(), e->ng);
         delete e;
         return nullptr;
     }
@@ -4634,7 +4644,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     }
     // (FLASH_KV=ram needs TP. 4 cards under auto: refused here, before anything is built, when the driver already rules out
     // peer access; the data check can still end it at the pick)
-    if (!forced && e->ng == 4 && kv_ram_mode() && !driver_peer_all(e->devs)) {
+    if (!forced && e->ng == kMaxTp && kv_ram_mode() && !driver_peer_all(e->devs)) {
         fprintf(stderr, "qflash: FLASH_KV=ram is not supported by the pipeline stages, and on 4 cards without peer access between "
                 "all of them the parallel mode is pp (pipeline stages): not started (use FLASH_KV=vram, or FLASH_PAR=tp)\n");
         delete e;
@@ -4818,41 +4828,14 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     }
     auto t0 = std::chrono::steady_clock::now();
     auto secs = [&]() { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
-    {  // [qfn-manifest] the loader decides per checkpoint on the presence of qfn-int8-manifest.json (the same
-       // symlink_status probe as Checkpoint::open: a dangling manifest symlink is a manifest-route refusal, never a
-       // fall-through to the scan). INT8-V2 checkpoints carry the MTP inside the manifest (model_mtp.safetensors) and
-       // the n-gram table as the recorded file: scanning the directory would look for main's loose mtp.safetensors
-       // (cannot open -> the abort 134 on the last image) and read the OB-packed INT8 tensors as INT4 nibbles. A
-       // directory without the manifest keeps main's released path (scan the body + both loose MTP files).
-        std::error_code mprobe;
-        const auto mtype = std::filesystem::symlink_status(model + "/qfn-int8-manifest.json", mprobe).type();
-        const bool manifest = !mprobe && mtype != std::filesystem::file_type::not_found;
-        try {
-            if (manifest) {
-                // the MTP block opens with the body, as in the served image (5f053bdf:2861-2865): FLASH_MTP_K=0 only
-                // turns the draft off while &e->mst still reaches every Worker::load and the pipeline builders, so an
-                // unopened MTP would leave empty tensors for the loader threads. The override is FLASH_-named:
-                // QE_MTP_FILE belongs to the QEngine 27B engine.
-                e->checkpoint.open(model, true, env_str("FLASH_MTP_FILE") ? env_str("FLASH_MTP_FILE") : "");
-            } else {
-                DIR* d = opendir(model.c_str());
-                if (!d) throw std::runtime_error(std::string("cannot open ") + model_dir);
-                for (dirent* de; (de = readdir(d));) {
-                    std::string n = de->d_name;
-                    if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors" && n.rfind("mtp", 0) != 0)
-                        e->st.open_scanned(model + "/" + n, "qflash: ");
-                }
-                closedir(d);
-                // the MTP block is opened as before the checkpoint loader (upstream opens both MTP files unconditionally)
-                e->mst.open(model + "/mtp.safetensors");
-                e->mst.open(model + "/mtp-int4.safetensors");
-            }
-            open_mtp_ft(e->mst, model);  // [q35-mtpft] tuned MTP weights over the checkpoint's (same names; FLASH_MTP_FT)
-        } catch (const std::exception& ex) {
-            fprintf(stderr, "qflash: %s\n", ex.what());
-            delete e;
-            return nullptr;
+    {
+        DIR* d = opendir(model.c_str());
+        if (!d) { fprintf(stderr, "qflash: cannot open %s\n", model_dir); delete e; return nullptr; }
+        for (dirent* de; (de = readdir(d));) {
+            std::string n = de->d_name;
+            if (n.size() > 12 && n.substr(n.size() - 12) == ".safetensors" && n.rfind("mtp", 0) != 0) e->st.open_scanned(model + "/" + n, "qflash: ");
         }
+        closedir(d);
     }
     if (const std::string bad = ckpt_dims_mismatch(e->st); !bad.empty()) {
         fprintf(stderr, "qflash: %s\n", bad.c_str());
@@ -4860,17 +4843,6 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         return nullptr;
     }
     ckpt_format_init(e->st);  // [q35-int6] the group size (INT6 checkpoint) before anything is sized
-    if (e->checkpoint.has_manifest) {
-        // [qfn-manifest] the manifest is the format record of an INT8-V2 checkpoint: ckpt_int8's expert .weight probe
-        // reads the g128 layout (tools/quant_int8.py, Qwen4-35B), while V2 stores its experts as OB-packed
-        // .weight_packed (K = width x 4) - with g_int8 off, the workers expand the INT8 bytes as INT4 nibbles (the
-        // SIGSEGV in Worker::load). The served image threads checkpoint.format into every Worker (5f053bdf, the
-        // Worker's format_); here it is the same decision through the process-wide flags ckpt_format_init owns.
-        g_int8() = e->checkpoint.format == WeightFormat::Int8;
-#ifndef QE_Q35
-        g_grp_bytes = g_int8() ? ExpertLayout<8>::bytes : GRP_BYTES4;  // (ckpt_format_init's line for this build)
-#endif
-    }
     flash_pp::ckpt_nf4() = flash_pp::ckpt_nf4_of(e->st) || (ckpt_int6(e->st) && e->st.has("model.language_model.layers.0.mlp.shared_expert.gate_proj.weight"));  // [q35-nf4 L3] plan bytes (NF4 / kf tag on any layer, INT6)
 #ifdef QE_Q35
     flash_pp::ckpt_grp_bytes() = (double)g_grp_bytes;  // [q35-int6-rev L5] one source (flash.h GRP_BYTES4 / GRP_BYTES6)
@@ -4879,28 +4851,57 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     disk_tier_config() = DiskTierCfg{};  // [disk-tier-r3] (this engine's: no plan yet)
     disk_tier_config().model_dir = model;
 #endif
+    // FLASH_MTP_FILE: the QFN-named override (QE_MTP_FILE belongs to the QEngine 27B engine): a byte-compatible
+    // replacement opened instead of the recorded pair (checkpoint.h's mtp_override semantics). Docker mounts
+    // only the model dir, so an override that points at a DIRECTORY is the FLASH_DFLASH_MODEL mistake (a
+    // mounted dir passed as a file): warn and keep the recorded pair instead of dying inside the safetensors open.
+    std::string mtpf = env_str("FLASH_MTP_FILE") ? env_str("FLASH_MTP_FILE") : "";
+    {
+        struct stat mtp_sb;
+        if (!mtpf.empty() && stat(mtpf.c_str(), &mtp_sb) == 0 && S_ISDIR(mtp_sb.st_mode)) {
+            fprintf(stderr, "qflash: WARNING: FLASH_MTP_FILE=%s is a directory: the override is ignored, the recorded "
+                    "MTP pair is opened (point it at the .safetensors file)\n", mtpf.c_str());
+            mtpf.clear();
+        }
+    }
+    // Our INT8 additive route (the served lineage 5f053bdf: e->checkpoint.open(model,true,override) before main's
+    // pair ever saw this file): a model directory that carries qfn-int8-manifest.json opens the MTP block through
+    // the manifest loader — the 11 native INT8 matrices opened strict-validated and cross-checked against the
+    // manifest headers ([flash] validated manifest: ...), recorded names sandboxed, FLASH_MTP_FILE kept as the
+    // byte-compatible relocation (Checkpoint::open resolves it, relative names joined to the model dir). The probe
+    // is Checkpoint::open's own: symlink_status, never exists() — a dangling symlink is the manifest route (the
+    // open refuses it cleanly), not an absence. Without a manifest: exactly main's route below, the recorded pair.
+    std::error_code mpec;
+    const auto mptype = std::filesystem::symlink_status(model + "/qfn-int8-manifest.json", mpec).type();
+    if (!mpec && mptype != std::filesystem::file_type::not_found) {
+        try {
+            e->checkpoint.open(model, true, mtpf);
+        } catch (const std::exception& ex) {  // (no threads stand up yet: release here, as the checkpoint open did in 5f053bdf)
+            fprintf(stderr, "qflash: %s\n", ex.what());
+            delete e;
+            return nullptr;
+        }
+    } else if (!mtpf.empty()) {
+        if (mtpf[0] != '/') mtpf = model + "/" + mtpf;  // (relative to the model dir, as checkpoint.h's resolve_path)
+        fprintf(stderr, "qflash: FLASH_MTP_FILE: MTP opened from %s (replaces the recorded pair)\n", mtpf.c_str());
+        e->mst.open(mtpf);
+    } else {
+        fprintf(stderr, "[flash] MTP: no qfn-int8-manifest.json: the recorded pair is opened (mtp.safetensors + mtp-int4.safetensors)\n");
+        e->mst.open(model + "/mtp.safetensors");
+        e->mst.open(model + "/mtp-int4.safetensors");
+    }
+    open_mtp_ft(e->mst, model);
     // the INT8 n-gram table (ngram_int8.safetensors, tools/convert_ngram_int8.py) is pinned instead of the BF16 one when
     // the model directory has it (51.8 instead of 102.4 GB of host memory; KL vs BF16 below the run-to-run noise,
     //); FLASH_NGRAM=bf16 keeps the BF16 table, FLASH_NGRAM=int8 requires the INT8 one, and
     // FLASH_NGRAM=q6 a 6-bit copy (tools/convert_ngram_lowbit.py; ngram_fmt.h)
     const char* ngv = env_str("FLASH_NGRAM");
-    // [qfn-manifest] a manifest checkpoint's table is the file the manifest records (self-contained outputs.ngram,
-    // or the external one it resolves): checkpoint.open validated it as the q8 table and refused FLASH_NGRAM=bf16;
-    // the low-bit copies (q6 / q5 / q4g32) are scan-route files. ngram_tensors() is the body on the manifest-less
-    // route, where the probe below runs as before over the scanned directory.
-    const SafeTensors& ngt = e->checkpoint.ngram_tensors();
-    int ngf;
-    if (e->checkpoint.has_manifest) {
-        ngf = NG_Q8;
-        if (ngv && *ngv && strcmp(ngv, "int8"))
-            fprintf(stderr, "[qflash] FLASH_NGRAM=%s: the manifest checkpoint carries its own INT8 (q8) n-gram table: q8 used\n", ngv);
-    } else
-        // (unset: the INT8 table when present, else a low-bit copy when that is the only one, else BF16)
-        ngf = ngram_fmt_env(ngv, [&](int f) {
-            return e->st.has("model.language_model.layers.1.ple.ple_embedding." + ngram_tensor(f, 0));
-        });
+    // (unset: the INT8 table when present, else a low-bit copy when that is the only one, else BF16)
+    const int ngf = ngram_fmt_env(ngv, [&](int f) {
+        return e->st.has("model.language_model.layers.1.ple.ple_embedding." + ngram_tensor(f, 0));
+    });
     CHECK(ngf >= 0, "FLASH_NGRAM=%s: use bf16, int8, q6, q5 or q4g32", ngv ? ngv : "");
-    CHECK(ngt.has("model.language_model.layers.1.ple.ple_embedding." + ngram_tensor(ngf, 0)), "%s",
+    CHECK(e->st.has("model.language_model.layers.1.ple.ple_embedding." + ngram_tensor(ngf, 0)), "%s",
           ngram_missing_msg(ngv, ngf).c_str());
     const bool ng8 = ngf != NG_BF16;  // (a quantized table: byte rows)
     e->ht.ngfmt = ngf;
@@ -4910,13 +4911,13 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         e->ht.embed = (const bf16*)pin_host(emb.data, emb.nbytes);
         const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
         for (int i = 0; i < 128; i++) {
-            const TensorInfo& t = ngt.get(pe + ngram_tensor(ngf, i));
+            const TensorInfo& t = e->st.get(pe + ngram_tensor(ngf, i));
             const std::string se = ngram_shape_err(ngf, t.dtype, t.shape, NGRAM_ROWS);
             CHECK(se.empty(), "%s: %s", (pe + ngram_tensor(ngf, i)).c_str(), se.c_str());
             if (ng8) e->ht.ngram8.push_back((const uint8_t*)t.data);
             else e->ht.ngram.push_back((const bf16*)t.data);
         }
-        if (ng8) e->ht.ngram8_file(ngt);  // [disk-tier-r4] (the mapping's file and offsets, for the disk tier's row reads)
+        if (ng8) e->ht.ngram8_file(e->st);  // [disk-tier-r4] (the mapping's file and offsets, for the disk tier's row reads)
         memcpy(e->ht.mult, e->st.get(pe + "layer_multipliers").data, 24);
         memcpy(e->ht.vsz, e->st.get(pe + "ngram_heads_vocab_sizes").data, 8 * PLE_HEADS);
         memcpy(e->ht.voff, e->st.get(pe + "ngram_heads_offsets").data, 8 * PLE_HEADS);
@@ -4984,7 +4985,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         uintptr_t lo = ~(uintptr_t)0, hi = 0;
         const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
         for (int i = 0; i < 128; i++) {
-            const TensorInfo& t = ngt.get(pe + ngram_tensor(ngf, i));
+            const TensorInfo& t = e->st.get(pe + ngram_tensor(ngf, i));
             lo = std::min(lo, (uintptr_t)t.data);
             hi = std::max(hi, (uintptr_t)t.data + t.nbytes);
         }
@@ -5014,6 +5015,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
                     in.total / 1e9, tot / 1e9, shared > 0 ? " and the shared n-gram table" : "", share);
         }
         set_kv_ram_plan(-1);  // (a second engine in the process starts from the request again, review L6)
+        set_kv_worst_nq(0);   // (same for the pipeline pool clamp)
         if (kv_ram_mode()) {  // the KV pool in host RAM, pinned at start (club-3090 #1966: it was not in the plan)
             const double w = (double)e->ctx, seats = (double)std::clamp(max_seqs_env(), 1, kMaxSlots);
             in.kv_tok = kv_ram_tok_bytes();
@@ -5092,17 +5094,14 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     size_t ng_bytes = 0;
     std::promise<void> ng_prom;
     std::shared_future<void> ng_done = ng_prom.get_future().share();
-    // [qfn-manifest] the one-span pin (offset + owner file of the whole table) on the table the manifest records:
-    // the manifest route requires contiguous shards in one owned file (ngram_span checks it, as the served image
-    // 5f053bdf:2968-2971); the manifest-less route keeps the released loader's mapping scan (no gap-free requirement)
-    std::optional<checkpoint_detail::NgramSpan> ngram_span;
-    if (e->checkpoint.has_manifest) ngram_span = checkpoint_detail::ngram_span(ngt, true);
+    std::string ng_err;  // (the pinning thread's own failure: recorded, never rethrown across the thread; it surfaces after the join)
     std::thread ng_th([&] {
+        try {
         const double a = secs();
         uintptr_t lo = ~(uintptr_t)0, hi = 0;
         auto tens = [&](int i) -> const TensorInfo& {
             const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
-            return ngt.get(pe + ngram_tensor(ngf, i));
+            return e->st.get(pe + ngram_tensor(ngf, i));
         };
         for (int i = 0; i < 128; i++) {
             const TensorInfo& t = tens(i);
@@ -5110,9 +5109,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             hi = std::max(hi, (uintptr_t)t.data + t.nbytes);
         }
         size_t foff = 0;
-        std::string fpath;
-        if (ngram_span) { foff = ngram_span->offset; fpath = ngram_span->file; }
-        else fpath = ngt.file_of((const void*)lo, &foff);  // (manifest-less route: the released loader's scan)
+        const std::string fpath = e->st.file_of((const void*)lo, &foff);
         // FLASH_NGRAM_PIN=0: the table stays in the file mapping (pageable, read from the page cache / disk on demand):
         // the GPU gathers read it through HMM (pageable memory access, open kernel modules), no host RAM is pinned
         // (the plan decided on the machine's size; at pinning time the host must really have the room, next to the larger of
@@ -5173,7 +5170,28 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         ng_bytes = hi - lo;
         ng_secs = secs() - a;
         ng_prom.set_value();
+        } catch (const std::exception& ex) { ng_err = ex.what(); ng_prom.set_exception(std::current_exception()); }  // (no rethrow:
+        catch (...) { ng_err = "unknown error"; ng_prom.set_exception(std::current_exception()); }  // in a std::thread it would terminate
     });
+    // From here until the successful return the engine is being built and every leave path must not strand
+    // the threads it already started: the n-gram table thread fills e->ngd, the rank pool runs jobs, the
+    // monitor watches the jobs. A thread-creation failure (EAGAIN on emplace_back) throws through
+    // qe_create_body in the middle of that, so the teardown runs from a guard, not from each catch.
+    struct StartGuard {
+        FE* e; std::thread* ng; bool ok = false;
+        ~StartGuard() {
+            if (ok) return;
+            e->quit.store(true);
+            e->bump_go();  // wakes the sleeping rank workers (they see quit before they take a job)
+            for (auto& t : e->pool) if (t.joinable()) t.join();
+            if (e->mon.joinable()) e->mon.join();
+            if (ng->joinable()) ng->join();  // (the n-gram pinning thread is a std::thread on this base: join it, the future alone would leave it joinable; the body already joined it once its tables were filled, a second join would throw from here and strand the engine)
+            for (Worker* w : e->W) if (w) w->dt_stop();  // (main's normal stop, the one qe_destroy uses: drains the streams, stops the n-gram staging thread, frees the disk tier; idempotent)
+            if (e->pph)
+                for (Worker* w : e->pph->S) if (w) w->dt_stop();
+            delete e;
+        }
+    } ng_guard{e, &ng_th};
     // (4 cards: for TP4 asked for, and for auto where the driver reports peer access: the pick reads the data check. Without
     // that, forced mode B on 4 and mode B on more cards: the stages make their own 1-card comms; PP x TP: the groups theirs)
     const bool comm_built = flash_pp::comm_wanted(e->ng, par, pptp, e->ng == 4 && !forced && driver_peer_all(e->devs));
@@ -5262,7 +5280,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             cs.erase(std::unique(cs.begin(), cs.end()), cs.end());
             in.cs = cs;
         }
-        if (!forced && e->ng == 4) {
+        if (!forced && e->ng == kMaxTp) {
             in.verified = !comm_built || e->comm.p2p_verified;  // (no comm: no peer access, pick_par says that first)
             if (!kv_ram_mode() && comm_built) {  // (the requested context: the fit below would shrink it, mode B keeps it)
                 const double need = flash_pp::tp_fixed_need(e->ng, std::clamp(max_seqs_env(), 1, kMaxSlots), e->ctx);
@@ -5299,9 +5317,8 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             if (par == flash_pp::Par::PP && !e->steer.empty() && e->ng <= 3) { par = flash_pp::Par::TP; why = "auto: steering vectors need TP"; }
             if (flash_pp::small_par_override(par, e->small) != par) { par = flash_pp::Par::TP; why = "auto: two small cards run TP2 in small-VRAM mode"; }  // [q4-two-small-r1]
             if (par == flash_pp::Par::TP && e->ng > kMaxTp) {
-                fprintf(stderr, "qflash: TP runs on 2 to 6 GPUs (%d given)\n", e->ng);
-                delete e;
-                return nullptr;
+                fprintf(stderr, "qflash: TP runs on 2 to %d GPUs (%d given)\n", kMaxTp, e->ng);
+                return nullptr;  // (the start guard joins the threads and releases the engine)
             }
             // (test only: the same on fewer cards, with one of the test hooks of these stops)
             const bool t_arm = !kv_ram_mode() && par == flash_pp::Par::TP && (env_int("FLASH_TEST_TP_LOAD_OOM", 0) || env_int("FLASH_TEST_TP_RAM_STOP", 0) || env_int("FLASH_TEST_TP_CTX_STOP", 0));
@@ -5564,9 +5581,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
                     adv);
             fflush(stderr);
             qe_load_oom_fallback();  // (FLASH_PAR=auto on 4 cards picked tp: restart in pp)
-            ng_th.join();  // (the n-gram table pinning thread runs since above)
-            delete e;
-            return nullptr;
+            return nullptr;  // (the start guard joins the n-gram thread, stops what started and releases the engine)
         }
         if (c < e->ctx) {
             // [q4-i59] issue #59: the levers in the order to try them: fewer slots first (same speed, more context), then
@@ -5680,9 +5695,14 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     } else
     if (par == flash_pp::Par::PP_PREFILL) {
         std::string err;
-        pp_bounds_v = pp_bounds(e->ng, 65536, false, &err);
+        // our INT8 additive pricing (4cec1f8/075c99f, lost in the rebase): the plan prices the host-backed experts
+        // at the OPENED checkpoint's group size. The value comes from main's own global (ckpt_format_init ran on
+        // the body above: GRP_BYTES = 998,400 INT8 / 506,880 INT4 in this build), the served line's per-checkpoint
+        // WeightFormat design is main-replaced; the Q35 ModelBytes ignores the argument, as its plan sizes experts
+        // from ckpt_grp_bytes. Without it an INT8 PP boot prices every stage's experts ~2x under (PP2xTP3 today).
+        pp_bounds_v = pp_bounds(e->ng, 65536, false, &err, (double)GRP_BYTES);
         if (pp_bounds_v.empty()) { fprintf(stderr, "qflash: %s\n", err.c_str()); return nullptr; }
-        const flash_pp::ModelBytes mb;
+        const flash_pp::ModelBytes mb((double)GRP_BYTES);
         const double xmb = env_double("FLASH_PF_STAGE_XMB", 2048) * 1048576.0;
         for (int r = 0; r < e->ng; r++) {
             const bool last = r == e->ng - 1;
@@ -5711,9 +5731,16 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     if (par == flash_pp::Par::PP) {  // mode B: one stage worker per card (whole layers), the planner's split
         std::string err;
         const int nst = pptp ? (int)groups.size() : e->ng;
-        e->ppb_bounds = pptp ? pptp_bounds(groups, env_ll("FLASH_PPB_SPLIT_CTX", 32768), &err)
-                             : pp_bounds(e->ng, env_ll("FLASH_PPB_SPLIT_CTX", 32768), true, &err);
+        e->ppb_bounds = pptp ? pptp_bounds(groups, env_ll("FLASH_PPB_SPLIT_CTX", 32768), &err, (double)GRP_BYTES)
+                             : pp_bounds(e->ng, env_ll("FLASH_PPB_SPLIT_CTX", 32768), true, &err, (double)GRP_BYTES);
         if (e->ppb_bounds.empty()) { fprintf(stderr, "qflash: %s\n", err.c_str()); return nullptr; }
+        if (kv_ram_mode() && env_int("FLASH_KV_PP", 0)) {  // the pool rows are a cross-rank invariant (Worker::
+            int worst = 0;                                 // alloc_state, flash.cu): bill every rank the heaviest
+            for (int s = 0; s + 1 < (int)e->ppb_bounds.size(); s++)  // stage's KV layers, so one cap_tok and one
+                worst = std::max(worst, flash_pp::stage_nq(s, (int)e->ppb_bounds.size() - 1,  // rows_ serve all the
+                                                           e->ppb_bounds[s], e->ppb_bounds[s + 1]));           // ranks alike
+            set_kv_worst_nq(worst);                        // (0 without the opt-in: ranks size on their own nq)
+        }
         ng_done.wait();  // (the stages size their expert budgets at load: after the host registrations)
         std::vector<int> tps;
         if (pptp) {  // PP x TP: every rank of every stage (the server's workers W, ng = all of them)
@@ -5863,6 +5890,10 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         e->steer_json = steer_info_json(e->steer, e->steer_def);  // no vector: still lists the dropped ones
     }
     ng_th.join();
+    if (!ng_err.empty()) {  // (the pinning thread failed: its own message, then the guard's clean refusal; ng_host is only valid after it)
+        fprintf(stderr, "qflash: n-gram table load failed: %s\n", ng_err.c_str());
+        return nullptr;  // (the start guard releases the engine)
+    }
     for (int i = 0; i < 128; i++) {
         if (ng8) e->ht.ngram8[i] = (const uint8_t*)ng_host[i];
         else e->ht.ngram[i] = (const bf16*)ng_host[i];
@@ -6202,13 +6233,9 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             const long long c0 = meminfo_cached();
             PageOut o = e->st.page_out(in_use);
             const PageOut om = e->mst.page_out(in_use);
-            // [qfn-manifest] the manifest route keeps the n-gram table in the recorded file's own mapping (empty on
-            // the scan route, where the table is part of the body's files above): disk-mode tables stay through the
-            // in_use check, a pinned copy leaves its file's page cache behind like the rest of the model files
-            const PageOut og = e->checkpoint.ngram.page_out(in_use);
-            o.dropped += om.dropped + og.dropped;
-            o.requested += om.requested + og.requested;
-            o.measured = o.measured && om.measured && og.measured;
+            o.dropped += om.dropped;
+            o.requested += om.requested;
+            o.measured = o.measured && om.measured;
             if (o.measured)
                 fprintf(stderr, "[qflash %.0fs] model files: %.1f GB of page cache paged out in %.1f s (FLASH_WEIGHTS_COLD=0 keeps it)\n",
                         secs(), o.dropped / 1e9, secs() - t0);
@@ -6253,7 +6280,23 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     for (Worker* w : e->W) w->set_serving();  // (the whole load done: the VRAM-pressure check and serving-time reclaims start)
     if (e->pph)
         for (Worker* w : e->pph->S) w->set_serving();
+    ng_guard.ok = true;  // the engine is live: the guard stands down
     return e;
+}
+// the C boundary: qe_create never throws (the server calls it through ctypes). The loader-thread and n-gram
+// failures carry their own message where they join; the catches here are the net for everything else.
+void* qe_create(const char* model_dir, const char* devices, int max_t, const char* split_s) {
+    try {
+        return qe_create_body(model_dir, devices, max_t, split_s);
+    } catch (const std::exception& ex) {
+        fprintf(stderr, "qflash: engine start failed: %s\n", ex.what());
+        fflush(stderr);
+        return nullptr;
+    } catch (...) {
+        fprintf(stderr, "qflash: engine start failed: unknown error\n");
+        fflush(stderr);
+        return nullptr;
+    }
 }
 
 void qe_destroy(void* p) {

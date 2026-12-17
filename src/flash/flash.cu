@@ -6,6 +6,7 @@
 #include "../drv_gate.h"
 #define QE_FLASH_DEV_TU  // [q35-int6-rev L4] the one TU whose c_grp_bytes is set (flash.h)
 #include "flash.h"
+#include "slot_down.h"
 #include "pp_plan.h"
 #include "../slot_policy.h"
 #include "../lk_budget.h"
@@ -595,6 +596,15 @@ static const bool g_kchk = env_int("FLASH_KCHK", 0);
 #define KCHK(name) do { if (g_kchk) { cudaError_t e_ = cudaDeviceSynchronize(); if (e_ != cudaSuccess) { fprintf(stderr, "kernel %s: %s\n", name, cudaGetErrorString(e_)); exit(1); } } } while (0)
 // (the prefill-path launch check, Worker scope: p_.ngpu is the ngpu argument the message prints)
 #define PCHK(expr) PREFILL_LAUNCH_CHECK(expr, p_.ngpu)
+
+// First observation on this host thread, not necessarily the source of an asynchronous error.
+static void pf_peek(int stage, int rank, int layer, const char* boundary) {
+    const cudaError_t e = cudaPeekAtLastError();
+    if (e == cudaSuccess) return;
+    fprintf(stderr, "[FLASH_KCHK] stage=%d rank=%d layer=%d first observed at %s: %s (%d)\n",
+            stage, rank, layer, boundary, cudaGetErrorName(e), (int)e);
+    exit(1);
+}
 
 // Several workers whose kernels wait on each other on one card (TP ranks sharing a card: a TP4 test on 3 cards,
 // devices 0,1,2,2): a spin-waiting kernel of one rank can hold every SM while the peer rank's producer kernel waits for
@@ -8657,6 +8667,10 @@ void Worker::moe(Layer& L, int m) {
         }
         k_jobs_pf<<<1, NE, 0, st_>>>(m, L.gmap, L.groups, pf_ && pfs_use_ && &L != &mtp_ ? stab(L) : ctab(L), L.ndev, gsel_, gw_, gsh_,
                                      pfjobs_, pftl_, pfwl_, njobs_, slot || win ? pfinv_ : nullptr);
+        auto peek = [&](const char* boundary) {
+            if (g_kchk) pf_peek(p_.stage, p_.rank, &L == &mtp_ ? LAYERS : (int)(&L - L_.data()), boundary);
+        };
+        peek("after k_jobs_pf");
         KCHK("k_jobs_pf");
         if (dt_) dt_gate(L, pfjobs_, (int)sizeof(PfJob), true, m);  // [disk-tier-r3] absent cold groups read before the MoE (r5: and the next layer's ahead)
         if (dt_) dt_xstage(L, m);  // [disk-tier-r5b] the touched host-backed groups copied into the staging ring, the jobs pointed there
@@ -8724,15 +8738,15 @@ void Worker::moe(Layer& L, int m) {
                 k_cmp_rows<<<1, 256, 0, st_>>>(reinterpret_cast<const unsigned*>(pftl_), reinterpret_cast<const unsigned*>((char*)xqsnap_ + (size_t)pfbn_ * H * 2), 1, m * (TOPK + 1), xqrec_, li_dbg, 1);
             }
         }
+        peek("after k_moe_gu_pf");
         KCHK("k_moe_gu_pf");
         if (slot || win) {
             // W4A8 down (prefill-r3): the act rows quantized in place, then s8 MMA (user decision: kernel -15 %)
             if (win) {
                 k_slot_cuts<<<1, NE, 0, st_>>>(m, gsel_, (int)srows, nwin, slcut_);
-                static bool said = false;
-                if (!said && p_.rank == 0) {
-                    said = true;
-                    fprintf(stderr, "[flash] MoE down in slot windows: %d rows x 11 slots over %zu slot rows (<= %d windows; reproducible, "
+                peek("after k_slot_cuts");
+                if (p_.rank == 0) {
+                    [[maybe_unused]] static const int said = fprintf(stderr, "[flash] MoE down in slot windows: %d rows x 11 slots over %zu slot rows (<= %d windows; reproducible, "
                                     "but a row's sum then depends on its batch: not batch-invariant)\n", m, srows, nwin);
                 }
             }
@@ -8752,6 +8766,7 @@ void Worker::moe(Layer& L, int m) {
                 }
                 const int nact = m * (TOPK + 1) * maxloc_;  // bound of the act rows of this part
                 k_act_to_q<<<(nact * 8 + 255) / 256, 256, 0, st_>>>(pfact_, nact);
+                peek("after k_act_to_q");
             }
             static const int dtt = env_int("FLASH_MOE_DQT", 2);
             // [qfn-moe-ncu] half2 slot stores + 3 blocks per SM (168 registers; ncu: 16 % occupancy, long-scoreboard and
@@ -8764,25 +8779,26 @@ void Worker::moe(Layer& L, int m) {
 #else
             static const bool dn2 = env_int("FLASH_MOE_DN2", 0) != 0;
 #endif
-#if defined(QE_Q35) || defined(QE_FLASH_WF)  // [int8] the record route is not Q35-only: INT8 checkpoints reach slot/win down here (the bare QE_Q35 gate dropped the served QE_FLASH_WF build to the NF4 dn_q chain over the W8 records, window-240's first INT8 prefill; UPSTREAM-DN-Q35-ISSUE.md) [qfn-ple-w8 port of a35403d]
-            if (L.wf != 0) {  // [q35-nf4] down v2 only (the other W4A8 down kernels have no NF4 / kf / INT6 / INT8-record path)
-                static bool said = false;
-                if (!said && (dtt == 1 || !dpk || !dn2)) {
-                    said = true;
-                    fprintf(stderr, "[flash] %s checkpoint: FLASH_MOE_DQT / FLASH_MOE_DN_PK / FLASH_MOE_DN2 ignored (MoE down v2)\n", L.wf == 4 ? "INT6" : L.wf == 5 ? "kf" : L.wf == 1 ? "INT8" : "NF4");
+            if (slot_down_record(L.wf, [&]<int WF>() {
+                k_moe_dn_q2<2, WF><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
+                peek("after k_moe_dn_q2 (record)");
+            })) {
+                if (dtt == 1 || !dpk || !dn2) {
+                    [[maybe_unused]] static const int said = fprintf(stderr,
+                        "[flash] %s checkpoint: FLASH_MOE_DQT / FLASH_MOE_DN_PK / FLASH_MOE_DN2 ignored (MoE down v2)\n",
+                        slot_down_label(L.wf, g_int8()));
                 }
-                if (L.wf == 4) k_moe_dn_q2<2, 4><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
-                else if (L.wf == 5) k_moe_dn_q2<2, 5><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);  // [q35-kf]
-                else k_moe_dn_q2<2, 1><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
-            } else
-#endif
-            if (dtt == 1 && dpk) k_moe_dn_q<1><<<dim3(H / 16 / 4, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
-            else if (dtt == 1) k_moe_dn_q<1, false><<<dim3(H / 16 / 4, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
-            else if (dpk && dn2) k_moe_dn_q2<2><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
-            else if (dpk) k_moe_dn_q<2, true, 3><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
-            else k_moe_dn_q<2, false><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
+            } else {
+                if (dtt == 1 && dpk) k_moe_dn_q<1><<<dim3(H / 16 / 4, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
+                else if (dtt == 1) k_moe_dn_q<1, false><<<dim3(H / 16 / 4, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
+                else if (dpk && dn2) k_moe_dn_q2<2><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
+                else if (dpk) k_moe_dn_q<2, true, 3><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
+                else k_moe_dn_q<2, false><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
+                peek(dtt != 1 && dpk && dn2 ? "after k_moe_dn_q2" : "after k_moe_dn_q");
+            }
             if (w1) k_moe_sum_w<<<m, H / 8, 0, st_>>>(sb, slcut_, nwin, pfinv_, m * TOPK, L.gmap, part_);
             else k_moe_sum<<<m, H / 8, 0, st_>>>(sb, pfinv_, m * TOPK, L.gmap, part_);
+            peek(w1 ? "after k_moe_sum_w" : "after k_moe_sum");
             }
         } else {
 #if defined(QE_Q35) || defined(QE_FLASH_WF)  // [int8] the WF dispatch exists in the Flash-Next build too
@@ -8792,6 +8808,7 @@ void Worker::moe(Layer& L, int m) {
             else
 #endif
             k_moe_dn_pf<2><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pftl_, pfact_, part_, detpart_);
+            peek("after k_moe_dn_pf");
         }
         KCHK("k_moe_dn_pf");
         if (detpart_) k_fx_to_f<<<256, 256, 0, st_>>>(detpart_, part_, (size_t)m * H);
@@ -11216,6 +11233,7 @@ void Worker::trunk_batch(int n, unsigned selmask) {
             if (dfl_ || cpt_cap_) dfl_tap(li, mc, off, n);  // [q35-dflash-build]
             if (L.full) qsa(L, li, 0, mc);
             else gdn(L, li, 0, mc);
+            if (g_kchk) pf_peek(p_.stage, p_.rank, li, L.full ? "after qsa" : "after gdn");
             hc_write(mc);
             flush_y(mc);
             PCHK("ple / hc_read / dfl_tap / qsa / gdn / hc_write / flush_y(chunk)");
@@ -11226,6 +11244,7 @@ void Worker::trunk_batch(int n, unsigned selmask) {
         curpos_ = posd_;
         hc_read(L.hcm, n, true);
         PCHK("hc_read(hcm, MoE in, layer)");
+        if (g_kchk) pf_peek(p_.stage, p_.rank, li, "before moe");
         moe(L, n);
         PCHK("moe(L, layer)");
         if (p_.ngpu == 1) {  // 1-rank pipeline stage: no all-reduce, the update reads the partial (roles swapped back below)
@@ -11237,6 +11256,7 @@ void Worker::trunk_batch(int n, unsigned selmask) {
                               ll && mc <= kMaxBatchRows ? ll_idx_++ : -1);
             }
         }
+        if (g_kchk) pf_peek(p_.stage, p_.rank, li, "after batch AR");
         KCHK("AR batch");
         ypend_ = true;
         flush_y(n);
@@ -11244,6 +11264,7 @@ void Worker::trunk_batch(int n, unsigned selmask) {
         if (p_.ngpu == 1) std::swap(y_, part_);
         steer(li, n, nullptr, st_, R_, nullptr, nullptr);
         PCHK("steer(layer)");
+        if (g_kchk) pf_peek(p_.stage, p_.rank, li, "layer end");
     }
     if (!p_.last()) return;  // pipeline stage before the last: Rb holds the rows for the next stage
     R_ = Rb + (size_t)(n - 1) * RW;  // only the last row needs the head
@@ -12250,17 +12271,25 @@ void Worker::prefill_batch(const int* tokens, int pos, int n, const bf16* ple_ro
     tp_stamp();  // [q4cp-smres] (a TP prefill batch counts as TP work)
     qe_wd_crumb(wdid_, dev_, "prefill batch (pos, rows)", pos, n);
     CUDA_CHECK(cudaSetDevice(dev_));
+    auto peek = [&](const char* boundary) {
+        if (g_kchk) pf_peek(p_.stage, p_.rank, -1, boundary);
+    };
+    peek("prefill_batch entry");
     PfCachePref pcp(dev_, p_.pp() || card_workers_ > 1);
     CHECK(n >= 1 && n <= pfbn_, "flash prefill_batch n=%d", n);
     ht_fin_ = 0;  // (FLASH_HOSTT: the next step's GPU-idle phase would span this prefill: no sample, qfn_redund review L5)
     CHECK(pos + n <= max_ctx_, "flash: context %d > %d", pos + n, max_ctx_);
-    bt_want_ = n > pfbn_base_ || lend_take(n);
+    const bool staged = pfs_ring_ && n >= pfs_min_rows() && (n + PFM - 1) / PFM > 1 && (!dt_ || dt_stage_on());
+    pfs_now_ = staged;  // (before bt_want_: the staged predicate picks the borrow policy; recomputed below, same value)
+    bt_want_ = prefill_borrow_tails(n, pfbn_base_, staged, pfs_ext_lent_) || lend_take(n);
     al_want_ = n > pfbn_mid_;
     CHECK(!bt_want_ || ec_on_ || !ec_n_, "flash: big batch without the expert cache");
     CHECK(!al_want_ || al_room(pos + ctx_off_ + n), "flash: batch of %d rows on the KV tails at context %lld (pf_batch())", n, (long long)(pos + ctx_off_ + n));
     static const bool pft_host = env_int("FLASH_PFT_HOST", 0);  // debug: host phases
     const double th0 = pft_host ? now_s() : 0.0;
+    peek("before ec_tick");
     ec_tick(pos + n, 1);
+    peek("after ec_tick");
     const double th1 = pft_host ? now_s() : 0.0;
     bt_want_ = al_want_ = false;  // (the next tick gives the tails back to the cache unless it is another big batch)
     // cold groups staged by the copy engine for batches of >= FLASH_PF_STAGE_MIN rows (default kPfStageMin; short ones
@@ -12322,8 +12351,10 @@ void Worker::prefill_batch(const int* tokens, int pos, int n, const bf16* ple_ro
     const double th2 = pft_host ? now_s() : 0.0;
     // pipeline stage: the previous stage's rows into the batch R (after ec_tick gave the big-batch tails back), this
     // stage's rows out of it after the launch; both on the stream, outside the graph
+    peek("before pp_in_rows");
     if (!pp_hov_) pp_in_rows(pfb_.R, n);
     PREFILL_LAUNCH_CHECK("pp_in_rows", p_.ngpu);
+    peek("after pp_in_rows");
     gprio_rows_ = n;  // (graph node priorities for big batches only, inst_graph)
     // the PLE rows outside the graph ([qfn-pf-bgap]): from the caller's pinned rows or this worker's staging buffer
     if (layer_here(PLE_LAYER)) CUDA_CHECK(cudaMemcpyAsync(pler_, ple_src, (size_t)n * H * 2, cudaMemcpyHostToDevice, st_));
@@ -12337,6 +12368,7 @@ void Worker::prefill_batch(const int* tokens, int pos, int n, const bf16* ple_ro
         CUDA_CHECK(cudaMemcpyAsync(stepc_, cpdh_ + 4, 4, cudaMemcpyHostToDevice, st_));
         cp_set_ = false;
     }
+    peek("before run_cached");
     run_cached(pbgraphs_, key, [&] {
         CUDA_CHECK(cudaMemcpyAsync(cposd_, cposh_, (size_t)2 * nch * 4, cudaMemcpyHostToDevice, st_));
         CUDA_CHECK(cudaMemcpyAsync(toks_, pfh_tok_, (size_t)n * 4, cudaMemcpyHostToDevice, st_));
@@ -12344,8 +12376,10 @@ void Worker::prefill_batch(const int* tokens, int pos, int n, const bf16* ple_ro
         bt_clear_y(n);
         comm_begin_unit(ctr_, st_);
         PREFILL_LAUNCH_CHECK("comm_begin_unit", p_.ngpu);
+        peek("before trunk_batch");
         trunk_batch(n, sel);
         PREFILL_LAUNCH_CHECK("trunk_batch", p_.ngpu);
+        peek("after trunk_batch");
         if (cp_peer_) {  // join the pushes
             CUDA_CHECK(cudaEventRecord(cpjn_, cpst_));
             CUDA_CHECK(cudaStreamWaitEvent(st_, cpjn_, 0));
@@ -12353,8 +12387,10 @@ void Worker::prefill_batch(const int* tokens, int pos, int n, const bf16* ple_ro
         CUDA_CHECK(cudaMemcpyAsync(pfh_out_, otok_, 4, cudaMemcpyDeviceToHost, st_));
         if (mtpb_) CUDA_CHECK(cudaMemcpyAsync(pfh_out_ + 1, motok_, 4, cudaMemcpyDeviceToHost, st_));
     });
+    peek("after run_cached / before pp_out_rows");
     if (!pp_hov_) pp_out_rows(pfb_.R, n);
     PREFILL_LAUNCH_CHECK("pp_out_rows", p_.ngpu);
+    peek("after pp_out_rows");
     pp_hov_ = false;
     pp_hin_ = nullptr;
     pp_hout_ = nullptr;
@@ -12362,6 +12398,7 @@ void Worker::prefill_batch(const int* tokens, int pos, int n, const bf16* ple_ro
     pp_skip_out_ = false;
     const double th3 = pft_host ? now_s() : 0.0;
     CUDA_CHECK(cudaStreamSynchronize(st_));
+    peek("after prefill stream sync");
     CUDA_CHECK(cudaGetLastError());
     if (pft_host) {
         const double te = now_s();
@@ -12633,7 +12670,8 @@ void Worker::prefill_multi(const PfSeg* sg, int nseg, const int* tokens, const b
         }
     }
     const int nend = (int)pf_end_.size();
-    bt_want_ = n > pfbn_base_ || lend_take(n);
+    pfs_now_ = pfs_ring_ && n >= pfs_min_rows() && pf_nch_ > 1 && (!dt_ || dt_stage_on());
+    bt_want_ = prefill_borrow_tails(n, pfbn_base_, pfs_now_, pfs_ext_lent_) || lend_take(n);  // (staged predicate before the borrow policy; recomputed after the tick, as before)
     al_want_ = n > pfbn_mid_;
     CHECK(!bt_want_ || ec_on_ || !ec_n_, "flash: big batch without the expert cache");
     CHECK(!al_want_ || al_room(ctx_abs), "flash: multi batch of %d rows on the KV tails at context %lld (pf_batch())", n, (long long)ctx_abs);
@@ -12724,7 +12762,7 @@ void Worker::prefill_multi(const PfSeg* sg, int nseg, const int* tokens, const b
 void Worker::prefill_batch_mtp(const int* mtp_toks, int pos, int n, int* draft) {
     CUDA_CHECK(cudaSetDevice(dev_));
     CHECK(has_mtp_ && n >= 1 && n <= pfbn_, "flash prefill_batch_mtp n=%d", n);
-    bt_want_ = n > pfbn_base_ || lend_take(n);
+    bt_want_ = prefill_borrow_tails(n, pfbn_base_, false, pfs_ext_lent_) || lend_take(n);
     al_want_ = n > pfbn_mid_;
     CHECK(!al_want_ || al_room(pos + ctx_off_ + n), "flash: MTP batch of %d rows on the KV tails at context %lld", n, (long long)(pos + ctx_off_ + n));
     ec_tick(pos + n, 1);

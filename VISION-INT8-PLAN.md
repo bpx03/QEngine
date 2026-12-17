@@ -4,6 +4,8 @@ Branch `feat/vision-int8` @ `574b59d` · v2 (2026-11-19): merged with an indepen
 Target deployment (corrected): **PP3TP2 on 6× RTX 3090** (3 pipeline stages × TP2, `FLASH_PP_MAP=0,1|2,3|4,5`), rig `cristian@192.168.1.133`.
 Model dir on the rig is `Qwen3.8-Flash-Next-Uncensored-INT8-QE-V2` (the brief's "…INT8-V2" is missing the `QE` segment).
 
+Runtime note (2026-12-17): Flash-Next INT8 loads PLE key and value into W8 only. Both `ple` and `ple_b` must select the loaded projections by `ple_key8.q`, not by the `QE_Q35` build flag.
+
 ---
 
 ## (a) Does INT8-QE-V2 contain a usable vision tower in the layout the engine expects? — YES, with two loader gaps
