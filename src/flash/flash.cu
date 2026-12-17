@@ -9002,8 +9002,7 @@ void Worker::ple(Layer& L, int pos, int m, const bf16* rows) {
     flush_y(m);
     float* key = gates_;
     float* val = proj_;
-#ifdef QE_Q35
-    if (L.ple_key8.q) {  // [q35-nf4] INT8 key / value
+    if (L.ple_key8.q) {
         if (pf_) {
             rows8(L.ple_key8, pler_, H, key, RW, m, st_);
             rows8(L.ple_val8, pler_, H, val, H, m, st_);
@@ -9011,9 +9010,7 @@ void Worker::ple(Layer& L, int pos, int m, const bf16* rows) {
             gemv_w8(L.ple_key8, pler_, H, key, RW, m, st_);
             gemv_w8(L.ple_val8, pler_, H, val, H, m, st_);
         }
-    } else
-#endif
-    if (pf_) {
+    } else if (pf_) {
         gemm_w4(L.ple_key, pler_, H, key, RW, m, st_);
         gemm_w4(L.ple_val, pler_, H, val, H, m, st_);
     } else {

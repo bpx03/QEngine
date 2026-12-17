@@ -553,16 +553,13 @@ void Worker::ple_b(Layer& L, int li, int m, const int* srow, int nsg) {
     flush_y(m);
     float* key = gates_;
     float* val = proj_;
-#ifdef QE_Q35
-    if (L.ple_key8.q) {  // [q35-nf4] INT8 key / value
+    if (L.ple_key8.q) {
         gemv_w8(L.ple_key8, pler_, H, key, RW, m, st_);
         gemv_w8(L.ple_val8, pler_, H, val, H, m, st_);
-    } else
-#endif
-    {
-    xh_pack(pler_, H, H, m, pleh_, H, st_);
-    gemv_w4h(L.ple_key, pleh_, H, key, RW, m, st_);
-    gemv_w4h(L.ple_val, pleh_, H, val, H, m, st_);
+    } else {
+        xh_pack(pler_, H, H, m, pleh_, H, st_);
+        gemv_w4h(L.ple_key, pleh_, H, key, RW, m, st_);
+        gemv_w4h(L.ple_val, pleh_, H, val, H, m, st_);
     }
     float* gv = proj2_;
     float* gvn = yd_;
