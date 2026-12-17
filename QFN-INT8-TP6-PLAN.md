@@ -430,3 +430,32 @@ declarada en el log (`MoE down of N rows over float atomics`, `flash.cu:8633-863
 cada corrida se lee en la misma línea de log (`MoE down in slot windows: …`). Si el delta A-B se achica o
 desaparece en esa pasada respecto a la corrida por defecto, lo que se estaba midiendo es el down, no la
 topología.
+
+## Diagnostico del 134 en MTP (micro-ventana 0b55672) y diferencias con la linea vision validada — referencia para repetir en la ROMED8
+
+Cadena de evidencia (ventana instrumentada, lectura del `docker logs` del exited, cero GPU): el SIGABRT es
+`cudaErrorIllegalAddress` (134), no el SIGSEGV (139) del item 28 — el env no lleva `FLASH_MTP_FILE` (linea 4 del
+log), el manifiesto abrio `model_mtp.safetensors` (49) y el abort cae DELANTE de `weights loaded` + los 6
+`[layout]`, en runtime. El mensajero es `CUDA_CHECK(cudaStreamSynchronize(st_))` de `Worker::forward_mtp`
+(`flash.cu:13466`): con IllegalAddress el contexto queda envenenado y reporta quien sincroniza primero; el
+breadcrumb (96,1) viene de `decode_calibrate` (`flash_capi.cpp:9594+`), que lanza el PRIMER `qe_spec_step` del
+proceso con prompt dummy de 96 en su primera pata (`set_dpath(kXferP2P)`, warm). Cero lineas `[prefill-cuda]` con
+el PLE ya fixeado: el prefill paso; es ejecucion, no lanzamiento. El cuerpo de `mtp_core` es identico por contenido
+a `820eef9` (el diff solo trae los PCHK de instrumentacion) y todos los arrays del MTP/decode van dimensionados
+por rango (`kCommMaxRanks=6`: `comm.cu:1645-1691`; `agflags_/xflags_/xscnt_/xpcnt_` a `kMaxTp`,
+`flash.cu:3792-3960`; `comm_pair_bit` 64 bits cubre las parejas 4/5, `comm.cuh:19-24`).
+
+Tabla A (tip de la rama) vs B (`820eef9` en `vision/pptp-int8-v2`), veredictos:
+
+| # | Contenido | A | B | Veredicto |
+|---|---|---|---|---|
+| 1 | default de `FLASH_MTP_CONF` | `flash.cu:3731` default **1** en builds no-Q35 (upstream 444b2e4) y `tp` no cae en `!p_.pp()` | `flash.cu:3796` default 0 (la linea servida jamas corrio el conf head ni la cadena dinamica) | **sospechoso-principal**: conf head (`flash.cu:9581-9583`, kernels `flash_kernels.cuh:7221/7264`) + k adaptativo corriendo por primera vez en el mismo paso que revienta. No es port: perilla de ventana (`FLASH_MTP_CONF=0` vs `=1` con `FLASH_GRAPH=0 FLASH_KCHK=1 CUDA_LAUNCH_BLOCKING=1`) |
+| 2 | gate del down slot/win INT8 | era `#ifdef QE_Q35` pelado en `flash.cu:8767` (slot mode activo: `moe_slots_` se asigna incondicional, `flash.cu:3014`) | a35403d: `#if defined(QE_Q35) \|\| defined(QE_FLASH_WF)` | **causa numerica secundaria** (records W8 desquantizados como nibbles NF4 en todo prefill qflash; el 134 no viene de aqui). **PORTADO** en esta ronda con su centinela `tests/qfn_int8_slot_down_unit.cpp` (ctest 32) |
+| 3 | intercambio q etiquetado | `xll_ranks_ok` exige `ngpu<=4` (`flash.cu:7080`) => con 6 rangos corre el protocolo de flags | TP3 corre el etiquetado (NQ%3==0) | no-aplica como defecto (es diseno, review M1: "el etiquetado a 6 no esta medido"), pero el protocolo de flags a 6 rangos es territorio jamas corrido: apuntarlo en la ventana |
+| 4 | `FzAr.pll[4]` | `kernels/fzar.cuh:16`, copiado `g<4` (`flash.cu:7273`) | igual | mina latente: `fz_allowed` exige `FLASH_FZAR` (default 0) y `ngpu==2` (`flash.cu:7266-7268`) — no tocar ahora; si algn da se enciende FzAr con >4 rangos, dimensionar `pll` a `kCommMaxRanks` y copiar `kMaxTp` primero |
+| 5 | `ckpt_int8` packed-trio | dense-only (`flash.h:685`) + formato fijado por manifiesto (`flash_capi.cpp:4869`) | `checkpoint.h` reconoce el trio (2c27618) | no-aplica: este checkpoint abrio INT8 por manifiesto (log 49). Port de endurecimiento opcional con su test rojo 9434a1e |
+| 6 | guards StartGuard / loaders / `FLASH_KV_PP` / pricing del plan PP / override `FLASH_MTP_FILE` | ae1fa69 0449018 f5e647a b1181b5 34f1a81 b3e425e 82ecb28 en B | — | **NO PORTAR** al TP puro: son de la pila pipeline que el modo `tp` no ejercita |
+
+En la ROMED8 repetir: la tabla entera contra el tip local antes de cualquier ventana (el item 1 es config, no
+codigo: verificar el env efectivo), la centinela `qfn_int8_slot_down_unit`, y la pata `FLASH_MTP_CONF=0` como
+primer brazo de cualquier 134-en-MTP.
