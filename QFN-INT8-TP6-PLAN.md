@@ -164,6 +164,69 @@ solo lleva `qengine qflash flash_run qflash_q35`), así que su enlace se verific
 flash_run_q35'` → `[9/9] Linking CXX executable flash_run_q35` (`/tmp` del rig; `qflash_q35` sí enlazó dentro del
 build: `Linking CXX shared library libqflash_q35.so`).
 
+### Item 30: port del loader de manifiesto (INT8-V2 traía MTP y tabla por ficheros sueltos)
+
+**Fallo** (lanzamiento del owner con `qengine:qfn-int8-tp6-1ad7052-lf`, ID `sha256:69d77ece…`):
+`qengine-qfn-int8-tp6-vision` abortó (134) antes de `/v1/models` con
+`cannot open /Proyectos/QEngine/models/Qwen3.8-Flash-Next-Uncensored-INT8-QE-V2/mtp.safetensors`. La base 2.4.0 abre
+el MTP por ficheros sueltos — `e->mst.open(model + "/mtp.safetensors")` + `mtp-int4.safetensors`
+(`main:src/flash/flash_capi.cpp:2945-2946`, ruta añadida en main desde `2d62792`) —, `SafeTensors::open` lanza
+(`src/safetensors.cpp:88`) y en esa ruta no había `catch` → `terminate` → 134. Con el bypass por flag del plan el
+arranque llegaba más lejos y moría con SIGSEGV en `Worker::load`.
+
+**Checkpoint real** (rig, solo lectura 2026-12-17): cuerpo `model-00001..00007-of-00007.safetensors` (~130 GB),
+MTP `model_mtp.safetensors` (2.67 GB), tabla `ngram_int8.safetensors` (51.8 GB) y
+`qfn-int8-manifest.json` (391 KB) con `outputs.mtp = model_mtp.safetensors`, `outputs.ngram =
+ngram_int8.safetensors` y 398 + 11 matrices convertidas; `mtp.safetensors` / `mtp-int4.safetensors` no existen.
+Experts y MTP del V2 son `weight_packed` I32 offset-binary INT8 (K = ancho·4: el discriminator INT8/INT4 de
+`checkpoint.h:532-538`); sin la ruta de manifiesto el motor los expande como nibbles INT4 — el SIGSEGV.
+
+**Referencia canónica**: la revisión construida de la imagen servida, `5f053bdf` (rama `qe-pptp-img`), no el árbol
+de la rama antigua (`9db874d` no compila). `src/flash/checkpoint.h` es idéntico entre revisiones (blob `1b843d5`;
+solo difieren los bits de modo): lo que faltaba estaba entero en el llamador. Porta `cc22a6b`:
+
+1. `FE` guarda la fachada y `st` / `mst` aliasan sus dos bloques, como en `5f053bdf:394-396`
+   (`Checkpoint checkpoint; SafeTensors& st=checkpoint.body; SafeTensors& mst=checkpoint.mtp;`)
+   → `flash_capi.cpp:575-580`.
+2. El open es el de `5f053bdf:2865` (`e->checkpoint.open(model,true,env_str("FLASH_MTP_FILE")?…:"")`, con el
+   comentario 2861-2864: el MTP se abre con el cuerpo porque `FLASH_MTP_K=0` solo apaga el draft y `&e->mst` sigue
+   llegando a todo `Worker::load` y a los constructores de pipeline). La coexistencia la decide el llamador por
+   presencia de `qfn-int8-manifest.json` con la misma sonda `symlink_status` de `Checkpoint::open`
+   (`checkpoint.h:491-501`: un symlink colgado del nombre reservado es rechazo de la ruta de manifiesto, nunca
+   caída al scan). Sin manifiesto queda intacta la ruta liberada: escaneo `open_scanned` + los dos ficheros sueltos
+   + `open_mtp_ft` — cero deriva para INT4. El `try/catch` del open imprime `qflash: …` y devuelve null en vez de
+   abortar (el 134 del lanzamiento).
+3. El formato lo manda el manifiesto: la imagen servida pasa `checkpoint.format` al `format_` de cada Worker
+   (`5f053bdf:758`); aquí la decisión vive en banderas del proceso (`g_int8()` comanda `load_w8p`, los experts WF-1
+   y el bloque MTP de `flash.cu:1854-1867`), así que tras `ckpt_format_init` se fuerzan `g_int8()` / `g_grp_bytes`
+   desde `Checkpoint::format`: `ckpt_int8` (`src/flash/flash.h:686-689`) sondea el `.weight` I8 del layout g128 de
+   Qwen4-35B, que en el V2 no existe (capa 0: `gate_up_proj.weight_packed` I32 [512,1280,640], sin `.weight`).
+4. El n-gram sale de `Checkpoint::ngram_tensors()` (`5f053bdf:2870`): en la ruta de manifiesto es el fichero
+   registrado (128 `ngram_q8.shard_i`, U8 [2 500 012 × 162]); `bf16` lo rechaza ya `checkpoint.h` y las copias
+   q6/q5/q4g32 son ficheros del scan → la decisión con manifiesto es q8 y pedir otra cosa se avisa. Las lecturas de
+   los 128 shards (`ht.ngram8`, `ngram8_file` del disk tier, el lo/hi del plan de RAM de host y el pin) usan ese
+   `SafeTensors`, y el pin de un solo span se decide con `checkpoint_detail::ngram_span` como en
+   `5f053bdf:2968-2971,3094-3097` (sin manifiesto sigue el escaneo de mappings, sin exigencia de contigüidad). El
+   `page_out` del issue #6 pasa a cubrir también el mapping de la tabla (`in_use` ya protege el modo disco).
+
+**Verificación sin VRAM** (rig 2026-12-17):
+
+- Driver CPU enlazado contra el checkpoint real (`g++ 13 -std=c++20` + `src/safetensors.cpp`, sin CUDA, en
+  `/tmp/qfn-probe` del host, sin tocar docker ni GPU): `PROBE-OK` — manifiesto validado (398 body + 11 MTP,
+  cabeceras MTP, n-gram autocontenido), `format=Int8`, la sonda g128 de `ckpt_int8` ausente (el force es
+  carga), presentes los siete tensores MTP que lee `Worker::load` (experts, fc, mixer, norms) y `ngram_span` que
+  cubre los 128 shards en un fichero: offset 18 792, 51 840 248 832 B, igual a la suma de los shards. La parte del
+  loader que copia a W8 / WF-1 es GPU y queda para la ventana.
+- Stage de test `cc22a6b` (imagen `qengine:qfn-int8-tp6-cc22a6b-lf-test`, ID `630c1d02…`, contexto LF, sm_86):
+  **ctest 30/30** — 100 % passados, 0 fallidos, recuentos re-leídos en contenedor desechable sin GPU (patrón de
+  ronda 2; `flash_q35_plan_unit` 30/30 incluido) — y **python CPU tests: 19 of 19 passed** (dicho por el propio
+  build, que falla si alguno cae). Los fixtures de etiqueta GPU (`flash_int8_unit`, `flash_tp5_unit`) siguen
+  excluidos del stage: enlazan `libcuda` y su ventana es la de las seis tarjetas.
+- Launcher: `bash -n` sobre el contenido commiteado (LF, 0 CR) y preflight de solo lectura en el rig con la
+  imagen nueva: modelos legibles, ID `sha256:3d2dded9…` y revisión `cc22a6b947…` validadas por las puertas del
+  propio lanzador, y parada en el NO-GO legítimo — `puerto 8000 o 9393 ocupado` mientras `qengine-qfn-int8-pp2tp3-vision`
+  sirve (la ventana lo libera). Fijado en `abeeb2b`.
+
 ## Env TP6, justificado contra el código
 
 | variable | producción (pp2tp3) | TP6 | por qué |
@@ -331,14 +394,20 @@ producción la hace el owner en la ventana.
 ## Lo que queda para la ventana
 
 1. ~~Decidir la base~~ — decidido y hecho: `HEAD` de esta línea con el port TP5→TP6 encima (linaje arriba).
-2. Fijar `image` / `expected_id` / `revision` en el lanzador: **hecho** — la imagen verificada es la etiqueta
-   `qengine:qfn-int8-tp6-1ad7052-lf` (ID `sha256:69d77ece…`, revisión `1ad7052`; `--target runtime` tras el gate
-   de test, mismo contexto LF). Preflight de solo lectura pasado en el rig hasta la puerta esperada de
-   producción (ID/revisión/modelos OK; `NO-GO: puerto 8000 o 9393 ocupado` mientras `qengine-qfn-int8-pp2tp3-vision`
-   sirve — la ventana la libera). Servir sigue requiriendo la ventana.
+2. Fijar `image` / `expected_id` / `revision` en el lanzador: **hecho de nuevo** — tras el port del loader de
+   manifiesto (`cc22a6b`) la imagen verificada es `qengine:qfn-int8-tp6-cc22a6b-lf` (ID `sha256:3d2dded9…`,
+   revisión `cc22a6b947…`, `--target runtime` tras el gate de test, mismo contexto LF; pin en `abeeb2b`). La
+   anterior (`1ad7052` / `69d77ece`) quedó inservida: abortaba 134 en `cannot open .../mtp.safetensors` (sección
+   "Item 30" arriba). Preflight de solo lectura pasado hasta la puerta esperada de producción (ID/revisión/modelos
+   OK; `NO-GO: puerto 8000 o 9393 ocupado` mientras `qengine-qfn-int8-pp2tp3-vision` sirve — la ventana la libera).
+   Servir sigue requiriendo la ventana.
 3. En la ventana, antes que los brazos: `flash_tp5_unit --ranks 6` con las 6 tarjetas libres (el fixture GPU
    TP5/TP6 no corre en el stage de test) y el arranque del launcher mirando la sonda `[comm]` (pares pull/push
-   con máscara de 64 bits, `QE_COMM_PULLM` ahora acepta hasta 36 bits hex).
+   con máscara de 64 bits, `QE_COMM_PULLM` ahora acepta hasta 36 bits hex). El arranque de la imagen nueva es
+   además la prueba del port: la primera línea del motor debe ser
+   `[flash] validated manifest: 398 body + 11 MTP native INT8 matrices in 7 shards; MTP headers validated;
+   self-contained ngram` (verificada en CPU contra el checkpoint real; ver "Item 30"), luego los `122.7 GB` de
+   carga de expertos y el QOK con MTP (`--mtp-k 3`) es lo que el CPU no puede probar.
 4. Ventana con la producción parada: lanzamiento, brazos A-F, y vuelta a PP2xTP3.
 
 ### Nota: la imagen de los brazos lleva el bug del down INT8 en modo ventanas (heredado de la base `ea4c03e`)
