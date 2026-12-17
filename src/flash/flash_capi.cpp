@@ -5161,7 +5161,7 @@ static void* qe_create_body(const char* model_dir, const char* devices, int max_
             e->bump_go();  // wakes the sleeping rank workers (they see quit before they take a job)
             for (auto& t : e->pool) if (t.joinable()) t.join();
             if (e->mon.joinable()) e->mon.join();
-            ng->join();  // (the n-gram pinning thread is a std::thread on this base: join it, the future alone would leave it joinable)
+            if (ng->joinable()) ng->join();  // (the n-gram pinning thread is a std::thread on this base: join it, the future alone would leave it joinable; the body already joined it once its tables were filled, a second join would throw from here and strand the engine)
             for (Worker* w : e->W) if (w) w->dt_stop();  // (main's normal stop, the one qe_destroy uses: drains the streams, stops the n-gram staging thread, frees the disk tier; idempotent)
             if (e->pph)
                 for (Worker* w : e->pph->S) if (w) w->dt_stop();
