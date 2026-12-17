@@ -665,13 +665,10 @@ inline std::string ckpt_dims_mismatch(const SafeTensors& st) {
 // [q35-int6] the checkpoint's expert format (layer 0 carries mlp.experts.gate_up_proj.weight_hi: INT6 groups,
 // tools/q35_int6_build.py); ckpt_format_init sets the process's group size before any worker sizes its memory
 inline bool ckpt_int6(const SafeTensors& st) { return st.has("model.language_model.layers.0.mlp.experts.gate_up_proj.weight_hi"); }
-// an INT8 checkpoint (tools/quant_int8.py): the expert groups are int8 g128 (I8 .weight + BF16 .weight_scale), 998,400 B
-// per 128-wide group (ExpertLayout<8>) instead of the INT4 506,880 B
+// an INT8 checkpoint (tools/quant_int8.py): the expert groups are int8 g128, 998,400 B per 128-wide group
+// (ExpertLayout<8>) instead of the INT4 506,880 B; the body probe ckpt_int8 lives in checkpoint.h, next to the
+// width discriminator the scan route applies to the same tensors
 inline bool& g_int8() { static bool b = false; return b; }
-inline bool ckpt_int8(const SafeTensors& st) {
-    const char* p = "model.language_model.layers.0.mlp.experts.gate_up_proj.weight";
-    return st.has(p) && st.get(p).dtype == "I8";
-}
 inline void ckpt_format_init(const SafeTensors& st) {
     g_int8() = ckpt_int8(st);
 #ifdef QE_Q35

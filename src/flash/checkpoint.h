@@ -467,6 +467,15 @@ inline void validate_preserved(const SafeTensors& body, const SafeTensors* mtp, 
 }
 } // namespace checkpoint_detail
 
+// an INT8 checkpoint (tools/quant_int8.py): the expert groups are int8 g128 (I8 .weight + BF16 .weight_scale), 998,400 B
+// per 128-wide group (ExpertLayout<8>) instead of the INT4 506,880 B. ckpt_format_init (flash.h) feeds the answer to the
+// process's g_int8()/GRP_BYTES before anything is sized; the probe lives here, next to the packed-vs-INT4 width rule the
+// scan route applies to the same tensors.
+inline bool ckpt_int8(const SafeTensors& st) {
+    const char* p = "model.language_model.layers.0.mlp.experts.gate_up_proj.weight";
+    return st.has(p) && st.get(p).dtype == "I8";
+}
+
 struct Checkpoint {
     SafeTensors body, mtp, ngram;
     WeightFormat format=WeightFormat::Int4;
