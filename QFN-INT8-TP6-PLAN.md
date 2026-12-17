@@ -472,14 +472,15 @@ dos bucles indexan `pr[g]` con `g < p.ngpu` - con ngpu >= 5 se escribe fuera del
    del worker; el exit corre el teardown con los otros cinco threads del engine todavia dentro de qsa, y ese
    empalme da el `fatal signal 11 (nil)` con backtrace en `Worker::qsa`. El error real es SIEMPRE la linea previa
    `kernel <nombre>: ...` - no perseguir el nil.
-2. **ngpu=5 esta muerto en esa ruta**: con 5 rangos g = 4 ya cae justo fuera de pr[4]; el fixture `flash_tp5_unit`
-   nunca corro el decode especulativo en GPU (solo plan en CPU), asi que ni el smoke de 5 lo aviso. En la ROMED8:
+2. **ngpu=5 esta muerto en esa ruta**: con 5 rangos g = 4 ya cae justo fuera de pr[4]; las reglas CPU de los flags
+   de `k_qsa_comb2` viven en `flash_tp5_plan_unit` (el fixture GPU `flash_tp5_unit` nunca corrio el decode
+   especulativo), asi que ni el smoke de 5 lo aviso. En la ROMED8:
    cualquier ventana de 5 o 6 con esta imagen vieja revienta igual.
 3. **Mecanismo GRAPH=1 (por que el 134 de las 19 h senalaba forward_mtp)**: con graphs el qsa se CAPTURA (los KCHK
    de captura no ejecutan), el replay falla en async, el error pegajoso lo recoge el primer sync - el
    `CUDA_CHECK(cudaStreamSynchronize)` de `forward_mtp` (`flash.cu:13466`) - y de ahi el SIGABRT con la pista
    equivoca. Con `FLASH_GRAPH=0 + FLASH_KCHK=1 + CUDA_LAUNCH_BLOCKING=1` el culpable se nombra solo. La rama que
-   revienta es la LL: la puerta del consumidor usa `xll_on()` sin `xll_ranks_ok` (`flash.cu:8196` en c93e0647),
+   revienta es la LL: la puerta del consumidor usa `xll_on()` sin `xll_ranks_ok` (`flash.cu:8191` en c93e0647),
    que es correcta (emisor y consumidor LL son simetricos a cualquier ngpu) - NO tocar la regla.
 4. **La ventana de las 20 h corrio imagen vieja**: el lanzador del rig estaba desactualizado y arranco
    8f65e604/c93e0647 (motor sin el down slot/win de a35403d ni el pr[kMaxTp]); el gate de la centinela slot-down
