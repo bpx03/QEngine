@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 
 namespace flash {
 
@@ -1654,8 +1655,14 @@ std::vector<Worker*> pp_make_stages(const std::vector<int>& devs, const std::vec
     std::vector<std::thread> th;
     std::vector<int> udev;
     for (int d : devs) if (std::find(udev.begin(), udev.end(), d) == udev.end()) udev.push_back(d);
-    for (int d : udev)
-        th.emplace_back([&, d] {
+    std::vector<std::string> load_err(udev.size());
+    // a thread the system could not start throws here: join the joinables before the vector unwinds
+    struct LoaderJoiner { std::vector<std::thread>* th; bool ok = false;
+        ~LoaderJoiner() { if (ok) return; for (auto& t : *th) if (t.joinable()) t.join(); } } lj{&th};
+    for (size_t ti = 0; ti < udev.size(); ti++) {
+        const int d = udev[ti];
+        th.emplace_back([&, d, ti] {
+            try {
             std::vector<int> mine;
             for (int s = 0; s < n; s++) if (devs[s] == d) mine.push_back(s);
             for (size_t j = 0; j < mine.size(); j++) {
@@ -1676,8 +1683,17 @@ std::vector<Worker*> pp_make_stages(const std::vector<int>& devs, const std::vec
                 S[s]->load(st, ht, s == n - 1 ? mst : nullptr);
                 S[s]->alloc_state();
             }
-        });
+            } catch (...) {  // (the TP loader threads' pattern: a worker thread that throws would call std::terminate;
+                             //  record and report at the join - qe_create / flash_main turn it into a clean refusal)
+                try { throw; }
+                catch (const std::exception& ex) { if (load_err[ti].empty()) load_err[ti] = ex.what(); }
+                catch (...) { if (load_err[ti].empty()) load_err[ti] = "unknown error"; }
+            }        });
+    }
     for (auto& t : th) t.join();
+    lj.ok = true;  // stage loader threads joined
+    for (const std::string& m : load_err)
+        if (!m.empty()) { fprintf(stderr, "qflash: weight load failed: %s\n", m.c_str()); throw std::runtime_error(m); }
     for (Worker* w : S) w->set_ngram(ngd);
     return S;
 }
@@ -1804,8 +1820,14 @@ std::vector<Worker*> pp_make_groups(const std::vector<std::vector<int>>& groups,
     std::vector<int> udev;
     for (int d : dev) if (std::find(udev.begin(), udev.end(), d) == udev.end()) udev.push_back(d);
     std::vector<std::thread> th;
-    for (int d : udev)
-        th.emplace_back([&, d] {
+    std::vector<std::string> load_err(udev.size());
+    // a thread the system could not start throws here: join the joinables before the vector unwinds
+    struct LoaderJoiner { std::vector<std::thread>* th; bool ok = false;
+        ~LoaderJoiner() { if (ok) return; for (auto& t : *th) if (t.joinable()) t.join(); } } lj{&th};
+    for (size_t ti = 0; ti < udev.size(); ti++) {
+        const int d = udev[ti];
+        th.emplace_back([&, d, ti] {
+            try {
             std::vector<int> mine;
             for (int i = 0; i < nw; i++) if (dev[i] == d) mine.push_back(i);
             for (size_t j = 0; j < mine.size(); j++) {
@@ -1820,8 +1842,17 @@ std::vector<Worker*> pp_make_groups(const std::vector<std::vector<int>>& groups,
                 W[i]->load(st, ht, s == n - 1 ? mst : nullptr);
                 W[i]->alloc_state();
             }
-        });
+            } catch (...) {  // (the TP loader threads' pattern: a worker thread that throws would call std::terminate;
+                             //  record and report at the join - qe_create / flash_main turn it into a clean refusal)
+                try { throw; }
+                catch (const std::exception& ex) { if (load_err[ti].empty()) load_err[ti] = ex.what(); }
+                catch (...) { if (load_err[ti].empty()) load_err[ti] = "unknown error"; }
+            }        });
+    }
     for (auto& t : th) t.join();
+    lj.ok = true;  // group loader threads joined
+    for (const std::string& m : load_err)
+        if (!m.empty()) { fprintf(stderr, "qflash: weight load failed: %s\n", m.c_str()); throw std::runtime_error(m); }
     // the TP exchange peers inside every group (as the TP server does over all its ranks)
     for (int s = 0; s < n; s++)
         for (int r = 0; r < tps[s] && tps[s] > 1; r++) {

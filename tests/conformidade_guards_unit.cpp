@@ -52,6 +52,7 @@ int main() {
 #endif
     const std::string capi = slurp(root + "/flash/flash_capi.cpp");
     const std::string mainf = slurp(root + "/flash/flash_main.cpp");
+    const std::string pp = slurp(root + "/flash/flash_pp.cpp");
 
     // 1. FLASH_MTP_FILE: the QFN-named MTP override, read in both entry points, with the directory fallback
     must(capi, "env_str(\"FLASH_MTP_FILE\")", "flash_capi stopped honoring the MTP override: qe_create always opens "
@@ -61,7 +62,18 @@ int main() {
          "dies inside the safetensors open instead of falling back to the recorded pair with a WARNING");
     must(mainf, "is a directory", "flash_run lost the file-vs-directory validation of the override");
 
-    // (sections for the PP loader guards and StartGuard arrive with their own restorations)
+    // 2. PP loader guards: both loaders (pp_make_stages, pp_make_groups) keep per-card error capture and the joiner
+    must_count(pp, "std::vector<std::string> load_err(udev.size());", 2,
+               "the per-card load error capture: a loader thread that throws must record its message, not run");
+    must_count(pp, "LoaderJoiner", 2,
+               "the loader threads must be joined before the vectors unwind (a joinable std::thread left behind is "
+               "std::terminate: the :8000-stays-bound symptom of a start that died)");
+    must_count(pp, "if (load_err[ti].empty()) load_err[ti] = ex.what();", 2, "the loader threads lost their catch");
+    must_count(pp, "weight load failed", 2,
+               "the joins lost their report: a failed weight load must print the card's message and refuse the start "
+               "(throw), never continue on a half-loaded engine and never silence the error");
+
+    // (the StartGuard section arrives with its restoration)
 
     if (fails) { fprintf(stderr, "CONFORMIDADE-GUARDS: FAIL (%d checks failed)\n", fails); return 1; }
     fprintf(stderr, "CONFORMIDADE-GUARDS: ok\n");
