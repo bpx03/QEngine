@@ -4,7 +4,7 @@ set -e
 cd "$(dirname "$0")"
 OUT=${OUT:-../../build_dsv4}
 mkdir -p $OUT
-CU=/usr/local/cuda
+CU=${CU:-/usr/local/cuda}   # overridable: CU=/usr/local/cuda-13.1 to build against CUDA 13.1 (match the qwen4 image)
 # [dsv4-rel3-isa] portable: no -march anywhere (plain x86-64); the CPU lane kernels (dsv4_cpu_isa.cpp) are built twice,
 # AVX-512 (Zen 4 set) and AVX2 (x86-64-v3), each by a target pragma inside the file, and picked at run time (cpuid;
 # DSV4_CPU_ISA=avx2 forces AVX2). CXX: the host compiler (default g++-15, else g++; GCC >= 13 for znver4)

@@ -251,22 +251,63 @@ function render(s) {
   $("nojobs").style.display = jobs.length + ended.length ? "none" : "block";
 
   // KV pool
-  if (en.pool_tokens) {
-    const P = en.pool_tokens; let used = 0, held = 0;
-    $("poolbar").innerHTML = en.slots.map((x, i) => {
-      if (!x.cap) return ""; used += x.cap; held += x.pos;
-      const col = SLOT_COLORS[i % SLOT_COLORS.length];
-      return `<div class="seg" title="${t("slot")} ${i}: ${fmt(x.pos)} / ${fmt(x.cap)} tok${x.active ? ` (${t("active")})` : ""}"
+  const d4 = en.dsv4;   // DSV4: its pool facts live under engine.dsv4; slots[] carries cap/pos/off/active already
+  const d4sh = !en.pool_tokens && !!d4;   // DSV4: one shared pool time-sliced across the slots — a slot's cap is its ceiling, not a reservation (pool_info reports pool_tokens 0)
+  const P = en.pool_tokens || (d4 ? (d4.max_ctx || 0) : 0);
+  if (P) {
+    let used = 0, held = 0;
+    const d4kv = d4 ? (d4.kvpool || {}) : {}, d4kh = d4 ? (d4.kvhost || {}) : {}, d4ar = d4 ? (d4.archive || {}) : {};
+    if (d4sh) {
+      // stack what each slot actually holds (pos) left to right; pos=0 slots draw nothing, and the stack clamps at 100 % of the shared pool
+      let acc = 0;
+      const nsl = en.slots.filter(x => x.cap).length;
+      $("poolbar").innerHTML = en.slots.map((x, i) => {
+        if (!x.cap) return "";
+        const pos = Math.max(0, x.pos || 0); held += pos;
+        if (!pos || acc >= P) return "";
+        const w = Math.min(pos, P - acc);
+        const col = SLOT_COLORS[i % SLOT_COLORS.length];
+        const seg = `<div class="seg" title="${t("slot")} ${i}: ${fmt(x.pos)} / ${fmt(x.cap)} tok${x.active ? ` (${t("active")})` : ""}"
+          style="left:${100 * acc / P}%;width:${100 * w / P}%;background:${col}55">
+          <div class="fill" style="width:100%;background:${col}${x.active ? "" : "99"}"></div>
+          <span>${i}</span></div>`;
+        acc += pos;
+        return seg;
+      }).join("");
+      $("poollegend").innerHTML = `<span>pool ${big(P)} tok (shared, ${nsl} slots)</span><span>in use ${big(held)}</span>`
+        + `<span>parked ${d4kv.parked_vram || 0}</span><span>VRAM pool ${fmt(d4kv.vram_mb_card || 0)} MB</span><span>host pinned ${fmt(d4kh.pinned_mb || 0)} MB</span>`;
+    } else {
+      // verbatim flash path — the template's continuation lines keep their original indentation so the rendered bytes do not change
+      $("poolbar").innerHTML = en.slots.map((x, i) => {
+        if (!x.cap) return ""; used += x.cap; held += x.pos;
+        const col = SLOT_COLORS[i % SLOT_COLORS.length];
+        return `<div class="seg" title="${t("slot")} ${i}: ${fmt(x.pos)} / ${fmt(x.cap)} tok${x.active ? ` (${t("active")})` : ""}"
         style="left:${100 * x.off / P}%;width:${100 * x.cap / P}%;background:${col}55">
         <div class="fill" style="width:${100 * Math.min(x.pos, x.cap) / x.cap}%;background:${col}${x.active ? "" : "99"}"></div>
         <span>${i}</span></div>`;
-    }).join("");
-    $("poollegend").innerHTML = `<span>${t("pool")} ${big(P)} tok</span><span>${t("reserved")} ${big(used)} (${fmt(100 * used / P)} %)</span>
-      <span>${t("in_use")} ${big(held)}</span><span>${t("max_ctx")} ${big(en.max_context)}</span>`;
-    const a = en.archives, ev = en.events;
+      }).join("");
+      $("poollegend").innerHTML = en.pool_tokens
+        ? `<span>${t("pool")} ${big(P)} tok</span><span>${t("reserved")} ${big(used)} (${fmt(100 * used / P)} %)</span>
+        <span>${t("in_use")} ${big(held)}</span><span>${t("max_ctx")} ${big(en.max_context)}</span>`
+        : `<span>pool ${big(P)} tok</span><span>reserved ${big(used)} (${fmt(100 * used / P)} %)</span><span>in use ${big(held)}</span>`
+          + `<span>parked ${d4kv.parked_vram || 0}</span><span>VRAM pool ${fmt(d4kv.vram_mb_card || 0)} MB</span><span>host pinned ${fmt(d4kh.pinned_mb || 0)} MB</span>`;
+    }
+    const a = en.archives || (d4 ? {ram: d4ar.entries || 0, ram_bytes: d4ar.bytes || 0, disk: 0, disk_bytes: 0} : null), ev = en.events || {grow: 0, move: 0, evict: 0, pause: 0, resume: 0};
     const conv = n => `${n} ${T[LANG].conv(n)}`;
-    $("poolnote").textContent = `${t("archive")}: ${conv(a.ram)} ${t("in_ram")} (${fmt(a.ram_bytes / 2 ** 30, 1)} GB), ${conv(a.disk)} ${t("on_disk")} `
-      + `(${fmt(a.disk_bytes / 2 ** 30, 1)} GB) · ${t("events")}: ${t("grow")} ${ev.grow}, ${t("move")} ${ev.move}, ${t("evict")} ${ev.evict} · ${t("paused")} ${en.paused ?? 0} (${t("pause")} ${ev.pause ?? 0}, ${t("resume")} ${ev.resume ?? 0})`;
+    $("poolnote").textContent = a ? `${t("archive")}: ${conv(a.ram)} ${t("in_ram")} (${fmt(a.ram_bytes / 2 ** 30, 1)} GB), ${conv(a.disk)} ${t("on_disk")} `
+      + `(${fmt(a.disk_bytes / 2 ** 30, 1)} GB) · ${t("events")}: ${t("grow")} ${ev.grow}, ${t("move")} ${ev.move}, ${t("evict")} ${ev.evict} · ${t("paused")} ${en.paused ?? 0} (${t("pause")} ${ev.pause ?? 0}, ${t("resume")} ${ev.resume ?? 0})`
+      : `KV moves ${d4kv.moved || 0}, evicted ${d4kv.evicted || 0}, dropped ${d4kv.dropped || 0} · in place ${d4kv.in_place || 0}, from host ${d4kv.from_host || 0}`;
+  } else if (en.kvpool) {   // DSV4: the pool is per-card VRAM slots + a host pinned side; held = the active sequence's positions
+    const kv = en.kvpool, kb = en.kvhost || {};
+    const vram = kv.vram_mb_card || 0, host = kb.pinned_mb || 0, tot = Math.max(vram + host, 1);
+    const seg = (l, w, col, label, title) => `<div class="seg" title="${title}" style="left:${100 * l / tot}%;width:${100 * w / tot}%;background:${col}"><span>${label}</span></div>`;
+    let html = seg(0, vram, "#e8a33d55", "VRAM", `VRAM expert/KV pool: ${fmt(vram)} MB`);
+    if (host) html += seg(vram, host, "#888855", "host", `host pinned KV/archive: ${fmt(host)} MB`);
+    $("poolbar").innerHTML = html;
+    $("poollegend").innerHTML = `<span>VRAM pool ${big(vram)} MB</span><span>host pinned ${big(host)} MB</span>`
+      + `<span>parked conversations ${kv.parked_vram || 0}</span><span>held ${big(en.held || 0)} tok</span>`;
+    const ar = en.archive || {};
+    $("poolnote").textContent = `archive: ${ar.entries || 0} entries (${fmt((ar.bytes || 0) / 2 ** 30, 1)} GB) · KV moves ${kv.moved || 0}, evicted ${kv.evicted || 0}, dropped ${kv.dropped || 0} · in place ${kv.in_place || 0}, from host ${kv.from_host || 0}`;
   }
 
   // GPUs
