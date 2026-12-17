@@ -4,13 +4,15 @@
 # Derivado de tools/launch-qfn-int8-pp2tp3.sh: misma casa (preflight sin GPU, imagen fijada por ID + revision,
 # nombre de contenedor y puertos libres, lanzamiento con frase de consentimiento).
 #
-# NECESITA IMAGEN NUEVA (ver QFN-INT8-TP6-PLAN.md). En el codigo de esta rama el TP puro llega hasta 4 rangos
-# (kMaxTp = 4, src/flash/flash.h:346; make_plan rechaza mas de 4, src/flash/flash.cu:826-829) y pptp solo admite
-# etapas de kMaxGroupTp = 3 tarjetas y minimo 2 etapas (src/flash/pp_plan.h:280,312-317). Por tanto hoy NO arranca
-# ni FLASH_PAR=tp con 6 tarjetas ("qflash: 2 to 4 GPUs required (6 given)") ni FLASH_PAR=pptp con
-# FLASH_PP_MAP=0,1,2,3,4,5 ("at least 2 stages expected"). La linea qe-pptp-img (revision 5f053bd, la de la imagen
-# de produccion) ya habia ampliado esto a 5 rangos (kCommMaxRanks = 5, src/kernels/comm.cuh:15); TP6 es el mismo paso
-# 5 -> 6 mas la mascara de parejas. Receta del build y puntos de cambio: QFN-INT8-TP6-PLAN.md.
+# NECESITA IMAGEN NUEVA (ver QFN-INT8-TP6-PLAN.md). El motor de esta rama ya fue ensanchado a 6 rangos
+# (port TP5 5609236/3a97e96 + TP6 222e245/8c04245/41d3523): kCommMaxRanks = kMaxTp = 6 (src/kernels/comm.cuh:15,
+# src/flash/flash.h:346), make_plan acepta 2 a 6 rangos (src/flash/plan.cu:11), la mascara de parejas dirigida
+# es de 64 bits con las posiciones heredadas intactas para rangos 0..3 (comm_pair_bit, src/kernels/comm.cuh:19),
+# y el guard de creacion admite FLASH_PAR=tp con 6 tarjetas ("qflash: 2 to 6 GPUs required", src/flash/flash_capi.cpp:4616).
+# Sigue en 4: la seleccion AUTOMATICA de TP (pick_par, src/flash/pp_plan.h:1013 - "automatic TP selection is
+# limited to 4 cards") y los exchanges de latencia baja xll (xll_ranks_ok, src/flash/flash.cu:7063). Con
+# FLASH_PAR=tp y seis tarjetas no hay FLASH_PP_MAP que mapear: una etapa, las 13 capas partidas entre las 6.
+# Receta del build y puntos de cambio: QFN-INT8-TP6-PLAN.md.
 #
 # ------------------------- delta de env contra launch-qfn-int8-pp2tp3.sh -------------------------
 # (justificacion linea a linea contra el codigo del motor en QFN-INT8-TP6-PLAN.md)
