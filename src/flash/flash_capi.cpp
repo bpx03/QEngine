@@ -5693,9 +5693,14 @@ static void* qe_create_body(const char* model_dir, const char* devices, int max_
     } else
     if (par == flash_pp::Par::PP_PREFILL) {
         std::string err;
-        pp_bounds_v = pp_bounds(e->ng, 65536, false, &err);
+        // our INT8 additive pricing (4cec1f8/075c99f, lost in the rebase): the plan prices the host-backed experts
+        // at the OPENED checkpoint's group size. The value comes from main's own global (ckpt_format_init ran on
+        // the body above: GRP_BYTES = 998,400 INT8 / 506,880 INT4 in this build), the served line's per-checkpoint
+        // WeightFormat design is main-replaced; the Q35 ModelBytes ignores the argument, as its plan sizes experts
+        // from ckpt_grp_bytes. Without it an INT8 PP boot prices every stage's experts ~2x under (PP2xTP3 today).
+        pp_bounds_v = pp_bounds(e->ng, 65536, false, &err, (double)GRP_BYTES);
         if (pp_bounds_v.empty()) { fprintf(stderr, "qflash: %s\n", err.c_str()); return nullptr; }
-        const flash_pp::ModelBytes mb;
+        const flash_pp::ModelBytes mb((double)GRP_BYTES);
         const double xmb = env_double("FLASH_PF_STAGE_XMB", 2048) * 1048576.0;
         for (int r = 0; r < e->ng; r++) {
             const bool last = r == e->ng - 1;
@@ -5724,8 +5729,8 @@ static void* qe_create_body(const char* model_dir, const char* devices, int max_
     if (par == flash_pp::Par::PP) {  // mode B: one stage worker per card (whole layers), the planner's split
         std::string err;
         const int nst = pptp ? (int)groups.size() : e->ng;
-        e->ppb_bounds = pptp ? pptp_bounds(groups, env_ll("FLASH_PPB_SPLIT_CTX", 32768), &err)
-                             : pp_bounds(e->ng, env_ll("FLASH_PPB_SPLIT_CTX", 32768), true, &err);
+        e->ppb_bounds = pptp ? pptp_bounds(groups, env_ll("FLASH_PPB_SPLIT_CTX", 32768), &err, (double)GRP_BYTES)
+                             : pp_bounds(e->ng, env_ll("FLASH_PPB_SPLIT_CTX", 32768), true, &err, (double)GRP_BYTES);
         if (e->ppb_bounds.empty()) { fprintf(stderr, "qflash: %s\n", err.c_str()); return nullptr; }
         if (kv_ram_mode() && env_int("FLASH_KV_PP", 0)) {  // the pool rows are a cross-rank invariant (Worker::
             int worst = 0;                                 // alloc_state, flash.cu): bill every rank the heaviest

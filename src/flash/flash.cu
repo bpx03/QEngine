@@ -12183,7 +12183,9 @@ void Worker::prefill_batch(const int* tokens, int pos, int n, const bf16* ple_ro
     CHECK(n >= 1 && n <= pfbn_, "flash prefill_batch n=%d", n);
     ht_fin_ = 0;  // (FLASH_HOSTT: the next step's GPU-idle phase would span this prefill: no sample, qfn_redund review L5)
     CHECK(pos + n <= max_ctx_, "flash: context %d > %d", pos + n, max_ctx_);
-    bt_want_ = n > pfbn_base_ || lend_take(n);
+    const bool staged = pfs_ring_ && n >= pfs_min_rows() && (n + PFM - 1) / PFM > 1 && (!dt_ || dt_stage_on());
+    pfs_now_ = staged;  // (before bt_want_: the staged predicate picks the borrow policy; recomputed below, same value)
+    bt_want_ = prefill_borrow_tails(n, pfbn_base_, staged, pfs_ext_lent_) || lend_take(n);
     al_want_ = n > pfbn_mid_;
     CHECK(!bt_want_ || ec_on_ || !ec_n_, "flash: big batch without the expert cache");
     CHECK(!al_want_ || al_room(pos + ctx_off_ + n), "flash: batch of %d rows on the KV tails at context %lld (pf_batch())", n, (long long)(pos + ctx_off_ + n));
@@ -12557,7 +12559,8 @@ void Worker::prefill_multi(const PfSeg* sg, int nseg, const int* tokens, const b
         }
     }
     const int nend = (int)pf_end_.size();
-    bt_want_ = n > pfbn_base_ || lend_take(n);
+    pfs_now_ = pfs_ring_ && n >= pfs_min_rows() && pf_nch_ > 1 && (!dt_ || dt_stage_on());
+    bt_want_ = prefill_borrow_tails(n, pfbn_base_, pfs_now_, pfs_ext_lent_) || lend_take(n);  // (staged predicate before the borrow policy; recomputed after the tick, as before)
     al_want_ = n > pfbn_mid_;
     CHECK(!bt_want_ || ec_on_ || !ec_n_, "flash: big batch without the expert cache");
     CHECK(!al_want_ || al_room(ctx_abs), "flash: multi batch of %d rows on the KV tails at context %lld (pf_batch())", n, (long long)ctx_abs);
@@ -12646,7 +12649,7 @@ void Worker::prefill_multi(const PfSeg* sg, int nseg, const int* tokens, const b
 void Worker::prefill_batch_mtp(const int* mtp_toks, int pos, int n, int* draft) {
     CUDA_CHECK(cudaSetDevice(dev_));
     CHECK(has_mtp_ && n >= 1 && n <= pfbn_, "flash prefill_batch_mtp n=%d", n);
-    bt_want_ = n > pfbn_base_ || lend_take(n);
+    bt_want_ = prefill_borrow_tails(n, pfbn_base_, false, pfs_ext_lent_) || lend_take(n);
     al_want_ = n > pfbn_mid_;
     CHECK(!al_want_ || al_room(pos + ctx_off_ + n), "flash: MTP batch of %d rows on the KV tails at context %lld", n, (long long)(pos + ctx_off_ + n));
     ec_tick(pos + n, 1);

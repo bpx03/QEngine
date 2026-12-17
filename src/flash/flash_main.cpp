@@ -494,8 +494,9 @@ int main(int argc, char** argv) {
         if (env_int("FLASH_CARD_CAL", 1)) printf("cards: %s\n", pp_calibrate(devs).c_str());  // (heterogeneous split)
         {
             std::string err;
-            pps.bounds = pps.pptp ? pptp_bounds(pps.groups, (long long)prompt.size(), &err)
-                                  : pp_bounds(ncards, (long long)prompt.size(), pps.par == flash_pp::Par::PP, &err);
+            // our INT8 additive pricing (see the server's note): plan the split at the opened checkpoint's group size
+            pps.bounds = pps.pptp ? pptp_bounds(pps.groups, (long long)prompt.size(), &err, (double)GRP_BYTES)
+                                  : pp_bounds(ncards, (long long)prompt.size(), pps.par == flash_pp::Par::PP, &err, (double)GRP_BYTES);
             if (pps.bounds.empty()) { fprintf(stderr, "flash_run: %s\n", err.c_str()); return 1; }
         }
         printf("pipeline (%s): %d stages, layers", pps.pptp ? "pptp" : flash_pp::par_name(pps.par), pps.nst);
@@ -509,7 +510,7 @@ int main(int argc, char** argv) {
     // stage fixed size + its KV for the context + 2 GB of experts) stays free while the TP workers take their budget
     std::vector<void*> holds;
     if (pps.par == flash_pp::Par::PP_PREFILL) {
-        const flash_pp::ModelBytes mb;
+        const flash_pp::ModelBytes mb((double)GRP_BYTES);  // (the opened checkpoint's group size, as the server's hold)
         for (int r = 0; r < ng; r++) {
             // [q4pp-res] views with resident copies: no ring, the other ranks' groups of the stage's layers instead
             const bool res = pps.views && env_int("FLASH_PP_VIEW_RES", 1) != 0;

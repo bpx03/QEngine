@@ -1588,7 +1588,7 @@ bool pp_hop_p2p() {
     return !g_no_p2p.load();
 }
 
-std::vector<int> pp_bounds(int n, long long np, bool decode, std::string* err) {
+std::vector<int> pp_bounds(int n, long long np, bool decode, std::string* err, double group_bytes) {
     std::vector<int> b = flash_pp::parse_layers(env_str("FLASH_PP_LAYERS"), n, err);
     if (!err->empty()) return {};
     if (!b.empty()) return b;
@@ -1596,7 +1596,7 @@ std::vector<int> pp_bounds(int n, long long np, bool decode, std::string* err) {
     const double w = decode ? std::clamp(env_double("FLASH_PP_DECODE_W", 0.5), 0.0, 1.0) : 0.0;
     if ((int)g_cards.size() == n && flash_pp::cards_uneven(g_cards) && env_int("FLASH_PP_CARD_SPLIT", 1)) {
         const double h2d = pp_h2d_gbps(22.0) * 1e9;
-        return flash_pp::partition_cards(n, cm, np / 2.0, flash_pp::DecodeCost{}, w, g_cards, h2d);
+        return flash_pp::partition_cards(n, cm, np / 2.0, flash_pp::DecodeCost{}, w, g_cards, h2d, group_bytes);
     }
     return flash_pp::partition_mixed(n, cm, np / 2.0, flash_pp::DecodeCost{}, w);
 }
@@ -1720,7 +1720,7 @@ bool box_report_wanted(const std::vector<int>& devs, bool pptp) {
 std::vector<std::vector<int>> pptp_groups(const std::vector<int>& devs, std::string* err) {
     return flash_pp::parse_stage_map(env_str("FLASH_PP_MAP"), devs, env_int("FLASH_PP_TP", 2), err);
 }
-std::vector<int> pptp_bounds(const std::vector<std::vector<int>>& groups, long long np, std::string* err) {
+std::vector<int> pptp_bounds(const std::vector<std::vector<int>>& groups, long long np, std::string* err, double group_bytes) {
     const int n = (int)groups.size();
     std::vector<int> b = flash_pp::parse_layers(env_str("FLASH_PP_LAYERS"), n, err);
     if (!err->empty()) return {};
@@ -1758,7 +1758,7 @@ std::vector<int> pptp_bounds(const std::vector<std::vector<int>>& groups, long l
     const flash_pp::CostModel cm;
     const double w = std::clamp(env_double("FLASH_PP_DECODE_W", 0.5), 0.0, 1.0);
     const double h2d = pp_h2d_gbps(22.0) * 1e9;
-    return flash_pp::partition_cards(n, cm, np / 2.0, flash_pp::DecodeCost{}, w, gs, h2d);
+    return flash_pp::partition_cards(n, cm, np / 2.0, flash_pp::DecodeCost{}, w, gs, h2d, group_bytes);
 }
 
 std::vector<Worker*> pp_make_groups(const std::vector<std::vector<int>>& groups, const std::vector<int>& bounds, int ctx,
