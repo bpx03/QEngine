@@ -231,6 +231,13 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_int8_unit.cu AND NOT WIN32)
   target_link_libraries(flash_int8_unit PRIVATE qflash CUDA::cudart CUDA::cuda_driver)
   add_test(NAME flash_int8_unit COMMAND flash_int8_unit)
   set_tests_properties(flash_int8_unit PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
+  # five-rank fixture (TP5): the uneven head splits, the padded exchange slots and the five-sender QSA combine
+  # (GPU window: exit 77 = fewer cards than ranks, like flash_int8_unit)
+  add_executable(flash_tp5_unit tests/flash_tp5_unit.cu)
+  target_include_directories(flash_tp5_unit PRIVATE src ${CMAKE_BINARY_DIR}/gen)
+  target_link_libraries(flash_tp5_unit PRIVATE qflash CUDA::cudart CUDA::cuda_driver)  # make_plan / plan_groups
+  add_test(NAME flash_tp5_unit COMMAND flash_tp5_unit)
+  set_tests_properties(flash_tp5_unit PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 endif()
 
 # GLM-5.3-Flash engine; only where src/glm is present
