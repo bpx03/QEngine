@@ -6,6 +6,7 @@
 #include "../drv_gate.h"
 #define QE_FLASH_DEV_TU  // [q35-int6-rev L4] the one TU whose c_grp_bytes is set (flash.h)
 #include "flash.h"
+#include "slot_down.h"
 #include "pp_plan.h"
 #include "../slot_policy.h"
 #include "../lk_budget.h"
@@ -8782,10 +8783,8 @@ void Worker::moe(Layer& L, int m) {
             // W4A8 down (prefill-r3): the act rows quantized in place, then s8 MMA (user decision: kernel -15 %)
             if (win) {
                 k_slot_cuts<<<1, NE, 0, st_>>>(m, gsel_, (int)srows, nwin, slcut_);
-                static bool said = false;
-                if (!said && p_.rank == 0) {
-                    said = true;
-                    fprintf(stderr, "[flash] MoE down in slot windows: %d rows x 11 slots over %zu slot rows (<= %d windows; reproducible, "
+                if (p_.rank == 0) {
+                    [[maybe_unused]] static const int said = fprintf(stderr, "[flash] MoE down in slot windows: %d rows x 11 slots over %zu slot rows (<= %d windows; reproducible, "
                                     "but a row's sum then depends on its batch: not batch-invariant)\n", m, srows, nwin);
                 }
             }
@@ -8817,19 +8816,15 @@ void Worker::moe(Layer& L, int m) {
 #else
             static const bool dn2 = env_int("FLASH_MOE_DN2", 0) != 0;
 #endif
-#if defined(QE_Q35) || defined(QE_FLASH_WF)  // [int8] the record route is not Q35-only: INT8 checkpoints reach slot/win down here (the bare QE_Q35 gate dropped the served QE_FLASH_WF build to the NF4 dn_q chain over the W8 records, window-240's first INT8 prefill; UPSTREAM-DN-Q35-ISSUE.md)
-            if (L.wf != 0) {  // [q35-nf4] down v2 only (the other W4A8 down kernels have no NF4 / kf / INT6 / INT8-record path)
-                static bool said = false;
-                if (!said && (dtt == 1 || !dpk || !dn2)) {
-                    said = true;
-                    fprintf(stderr, "[flash] %s checkpoint: FLASH_MOE_DQT / FLASH_MOE_DN_PK / FLASH_MOE_DN2 ignored (MoE down v2)\n", L.wf == 4 ? "INT6" : L.wf == 5 ? "kf" : L.wf == 1 ? "INT8" : "NF4");
+            if (slot_down_record(L.wf, [&]<int WF>() {
+                k_moe_dn_q2<2, WF><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
+            })) {
+                if (dtt == 1 || !dpk || !dn2) {
+                    [[maybe_unused]] static const int said = fprintf(stderr,
+                        "[flash] %s checkpoint: FLASH_MOE_DQT / FLASH_MOE_DN_PK / FLASH_MOE_DN2 ignored (MoE down v2)\n",
+                        slot_down_label(L.wf, g_int8()));
                 }
-                if (L.wf == 4) k_moe_dn_q2<2, 4><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
-                else if (L.wf == 5) k_moe_dn_q2<2, 5><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);  // [q35-kf]
-                else k_moe_dn_q2<2, 1><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
-            } else
-#endif
-            if (dtt == 1 && dpk) k_moe_dn_q<1><<<dim3(H / 16 / 4, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
+            } else if (dtt == 1 && dpk) k_moe_dn_q<1><<<dim3(H / 16 / 4, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
             else if (dtt == 1) k_moe_dn_q<1, false><<<dim3(H / 16 / 4, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
             else if (dpk && dn2) k_moe_dn_q2<2><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
             else if (dpk) k_moe_dn_q<2, true, 3><<<dim3(H / 16 / 8, mj), 128, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
