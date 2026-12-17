@@ -8817,12 +8817,12 @@ void Worker::moe(Layer& L, int m) {
 #else
             static const bool dn2 = env_int("FLASH_MOE_DN2", 0) != 0;
 #endif
-#ifdef QE_Q35
+#if defined(QE_Q35) || defined(QE_FLASH_WF)  // [int8] the record route is not Q35-only: INT8 checkpoints reach slot/win down here (the bare QE_Q35 gate dropped the served QE_FLASH_WF build to the NF4 dn_q chain over the W8 records, window-240's first INT8 prefill; UPSTREAM-DN-Q35-ISSUE.md)
             if (L.wf != 0) {  // [q35-nf4] down v2 only (the other W4A8 down kernels have no NF4 / kf / INT6 / INT8-record path)
                 static bool said = false;
                 if (!said && (dtt == 1 || !dpk || !dn2)) {
                     said = true;
-                    fprintf(stderr, "[flash] %s checkpoint: FLASH_MOE_DQT / FLASH_MOE_DN_PK / FLASH_MOE_DN2 ignored (MoE down v2)\n", L.wf == 4 ? "INT6" : L.wf == 5 ? "kf" : "NF4");
+                    fprintf(stderr, "[flash] %s checkpoint: FLASH_MOE_DQT / FLASH_MOE_DN_PK / FLASH_MOE_DN2 ignored (MoE down v2)\n", L.wf == 4 ? "INT6" : L.wf == 5 ? "kf" : L.wf == 1 ? "INT8" : "NF4");
                 }
                 if (L.wf == 4) k_moe_dn_q2<2, 4><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);
                 else if (L.wf == 5) k_moe_dn_q2<2, 5><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pfact_, sb);  // [q35-kf]
