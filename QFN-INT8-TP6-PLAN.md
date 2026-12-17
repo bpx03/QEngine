@@ -153,11 +153,12 @@ desde que `make_plan` / `plan_groups` salieron de `flash.cu`) y condición el `s
 6 a Flash-Next — las dims `QE_Q35` (16 q / 32 value) parten desiguales a propósito en 3 / 5 / 6 rangos por las
 ramas genéricas, como en la base (`f0afcf0` tenía el `#ifdef`); `2094c2e` añade `flash_q35_plan_unit`, el mismo
 centinela CPU con las dims q35 (particiones 1..6 rangas, [q35-tp3] 5/5/6 fijado, cubrimientos exactos, 7
-rechazado), que además hace visible en ctest un futuro olvido de `plan.cu` en una target; `9d0187c` deja
+rechazado), que además fija las dims q35 en ctest —un olvido de `plan.cu` en una target es un fallo de enlace del
+build, no de ctest, y eso lo caza el build de imagen, no el centinela—; `9d0187c` deja
 constancia del bug del down INT8 en modo ventanas. Re-verificado en el rig desde el tip de ronda 2
 (`/tmp/tp6-build-9d0187c.log`): el stage de test compiló y enlazó `flash_q35_plan_unit` (con su `plan.cu`
 `-DQE_Q35`), **ctest 30/30** (los 29 de antes + el centinela q35) y **python CPU tests:
-19 of 19 passed**. `flash_run_q35` no está en las targets que el `Dockerfile` construye (`T` en `Dockerfile:57`
+19 of 19 passed**. `flash_run_q35` no está en las targets que el `Dockerfile` construye (`T` en `Dockerfile:58`
 solo lleva `qengine qflash flash_run qflash_q35`), así que su enlace se verificó aparte, sin GPU y sin servir:
 `docker run --rm --entrypoint /bin/bash qengine:qfn-int8-tp6-9d0187c-lf-test -c 'cmake --build build --target
 flash_run_q35'` → `[9/9] Linking CXX executable flash_run_q35` (`/tmp` del rig; `qflash_q35` sí enlazó dentro del
