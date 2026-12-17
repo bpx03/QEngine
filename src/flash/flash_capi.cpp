@@ -4418,7 +4418,7 @@ int qe_drv_gate(int on) {
     return 1;
 }
 static int brows_max(int n);  // [scale-m64] (defined with qe_step_batch)
-void* qe_create(const char* model_dir, const char* devices, int max_t, const char* split_s) {
+static void* qe_create_body(const char* model_dir, const char* devices, int max_t, const char* split_s) {
     // [qfn2-pf-p1] measurement: the routing trace from the C API (FLASH_RTRACE=<file> FLASH_RTRACE_CAPI=1, written at qe_destroy)
     if (env_str("FLASH_RTRACE") && env_int("FLASH_RTRACE_CAPI", 0)) rtrace_owner() = 1;
     qe_log::install();  // no blocking log write inside a step (issue #32; QE_LOG_ASYNC=0: off)
@@ -5070,7 +5070,9 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     size_t ng_bytes = 0;
     std::promise<void> ng_prom;
     std::shared_future<void> ng_done = ng_prom.get_future().share();
+    std::string ng_err;  // (the pinning thread's own failure: recorded, never rethrown across the thread; it surfaces after the join)
     std::thread ng_th([&] {
+        try {
         const double a = secs();
         uintptr_t lo = ~(uintptr_t)0, hi = 0;
         auto tens = [&](int i) -> const TensorInfo& {
@@ -5144,7 +5146,28 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         ng_bytes = hi - lo;
         ng_secs = secs() - a;
         ng_prom.set_value();
+        } catch (const std::exception& ex) { ng_err = ex.what(); ng_prom.set_exception(std::current_exception()); }  // (no rethrow:
+        catch (...) { ng_err = "unknown error"; ng_prom.set_exception(std::current_exception()); }  // in a std::thread it would terminate
     });
+    // From here until the successful return the engine is being built and every leave path must not strand
+    // the threads it already started: the n-gram table thread fills e->ngd, the rank pool runs jobs, the
+    // monitor watches the jobs. A thread-creation failure (EAGAIN on emplace_back) throws through
+    // qe_create_body in the middle of that, so the teardown runs from a guard, not from each catch.
+    struct StartGuard {
+        FE* e; std::thread* ng; bool ok = false;
+        ~StartGuard() {
+            if (ok) return;
+            e->quit.store(true);
+            e->bump_go();  // wakes the sleeping rank workers (they see quit before they take a job)
+            for (auto& t : e->pool) if (t.joinable()) t.join();
+            if (e->mon.joinable()) e->mon.join();
+            ng->join();  // (the n-gram pinning thread is a std::thread on this base: join it, the future alone would leave it joinable)
+            for (Worker* w : e->W) if (w) w->stop_ngram_stage();
+            if (e->pph)
+                for (Worker* w : e->pph->S) if (w) w->stop_ngram_stage();
+            delete e;
+        }
+    } ng_guard{e, &ng_th};
     // (4 cards: for TP4 asked for, and for auto where the driver reports peer access: the pick reads the data check. Without
     // that, forced mode B on 4 and mode B on more cards: the stages make their own 1-card comms; PP x TP: the groups theirs)
     const bool comm_built = flash_pp::comm_wanted(e->ng, par, pptp, e->ng == 4 && !forced && driver_peer_all(e->devs));
@@ -5271,8 +5294,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             if (flash_pp::small_par_override(par, e->small) != par) { par = flash_pp::Par::TP; why = "auto: two small cards run TP2 in small-VRAM mode"; }  // [q4-two-small-r1]
             if (par == flash_pp::Par::TP && e->ng > kMaxTp) {
                 fprintf(stderr, "qflash: TP runs on 2 to 4 GPUs (%d given)\n", e->ng);
-                delete e;
-                return nullptr;
+                return nullptr;  // (the start guard joins the threads and releases the engine)
             }
             // (test only: the same on fewer cards, with one of the test hooks of these stops)
             const bool t_arm = !kv_ram_mode() && par == flash_pp::Par::TP && (env_int("FLASH_TEST_TP_LOAD_OOM", 0) || env_int("FLASH_TEST_TP_RAM_STOP", 0) || env_int("FLASH_TEST_TP_CTX_STOP", 0));
@@ -5535,9 +5557,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
                     adv);
             fflush(stderr);
             qe_load_oom_fallback();  // (FLASH_PAR=auto on 4 cards picked tp: restart in pp)
-            ng_th.join();  // (the n-gram table pinning thread runs since above)
-            delete e;
-            return nullptr;
+            return nullptr;  // (the start guard joins the n-gram thread, stops what started and releases the engine)
         }
         if (c < e->ctx) {
             // [q4-i59] issue #59: the levers in the order to try them: fewer slots first (same speed, more context), then
@@ -5841,6 +5861,10 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         e->steer_json = steer_info_json(e->steer, e->steer_def);  // no vector: still lists the dropped ones
     }
     ng_th.join();
+    if (!ng_err.empty()) {  // (the pinning thread failed: its own message, then the guard's clean refusal; ng_host is only valid after it)
+        fprintf(stderr, "qflash: n-gram table load failed: %s\n", ng_err.c_str());
+        return nullptr;  // (the start guard releases the engine)
+    }
     for (int i = 0; i < 128; i++) {
         if (ng8) e->ht.ngram8[i] = (const uint8_t*)ng_host[i];
         else e->ht.ngram[i] = (const bf16*)ng_host[i];
@@ -6227,7 +6251,23 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     for (Worker* w : e->W) w->set_serving();  // (the whole load done: the VRAM-pressure check and serving-time reclaims start)
     if (e->pph)
         for (Worker* w : e->pph->S) w->set_serving();
+    ng_guard.ok = true;  // the engine is live: the guard stands down
     return e;
+}
+// the C boundary: qe_create never throws (the server calls it through ctypes). The loader-thread and n-gram
+// failures carry their own message where they join; the catches here are the net for everything else.
+void* qe_create(const char* model_dir, const char* devices, int max_t, const char* split_s) {
+    try {
+        return qe_create_body(model_dir, devices, max_t, split_s);
+    } catch (const std::exception& ex) {
+        fprintf(stderr, "qflash: engine start failed: %s\n", ex.what());
+        fflush(stderr);
+        return nullptr;
+    } catch (...) {
+        fprintf(stderr, "qflash: engine start failed: unknown error\n");
+        fflush(stderr);
+        return nullptr;
+    }
 }
 
 void qe_destroy(void* p) {

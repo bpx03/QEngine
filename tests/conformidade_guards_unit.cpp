@@ -73,7 +73,16 @@ int main() {
                "the joins lost their report: a failed weight load must print the card's message and refuse the start "
                "(throw), never continue on a half-loaded engine and never silence the error");
 
-    // (the StartGuard section arrives with its restoration)
+    // 3. StartGuard: the C boundary never throws; a failed start releases the engine and its threads
+    must(capi, "static void* qe_create_body(", "qe_create lost its body/wrapper split: an escaping throw crosses the "
+         "C boundary (the server calls it through ctypes) and takes the process down with it");
+    must(capi, "struct StartGuard", "a failed start strands the n-gram / pool / monitor threads and leaks the engine "
+         "again (the port of 4357c67 is gone: the :8000-stays-bound start that died)");
+    must(capi, "ng_guard.ok = true;", "the live engine never stands the guard down: at return the guard would tear "
+         "the serving engine down");
+    must(capi, "engine start failed", "the wrapper's net is gone: qe_create can no longer refuse cleanly");
+    must(capi, "ng_err = ex.what();", "the n-gram pinning thread's catch is gone: a throw there is std::terminate "
+         "again, and the failure is silent until the process is gone");
 
     if (fails) { fprintf(stderr, "CONFORMIDADE-GUARDS: FAIL (%d checks failed)\n", fails); return 1; }
     fprintf(stderr, "CONFORMIDADE-GUARDS: ok\n");
