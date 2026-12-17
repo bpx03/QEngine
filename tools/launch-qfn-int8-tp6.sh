@@ -61,18 +61,23 @@ case "$mode" in preflight|launch) ;; *) echo 'Usage: launch-qfn-int8-tp6.sh [pre
 fail() { printf 'NO-GO: %s\n' "$*" >&2; exit 1; }
 warn() { printf 'AVISO: %s\n' "$*" >&2; }
 
-# Imagen fijada el 2026-12-17 (build desde cc22a6b — el port del loader de manifiesto, QFN-INT8-TP6-PLAN.md
-# "Item 30" — en el rig, contexto LF `git -c core.autocrlf=false archive | docker build --build-arg CUDA_ARCHS=86
-# --build-arg REVISION=cc22a6b...`; primero --target test: sm_86 + ctest 30/30 + python 19/19 sin tocar GPU, luego
-# --target runtime, que es la que lleva la etiqueta). La imagen fijada hasta entonces (1ad7052 / 69d77ece) abortaba
-# 134 en arranque TP6: `cannot open .../mtp.safetensors` (el INT8-V2 trae el MTP por manifiesto). Los commits
-# posteriores a cc22a6b son launcher/PLAN, no motor. Para reproducir:
+# Imagen fijada el 2026-12-17 (build desde c93e0647 — el fix [qfn-ple-w8] del PLE: ple()/ple_b() despachan por el
+# par W8 cargado, ple_route en flash.h; sin él el prefill TP6 en modo tp caía en el PLE con el W4 vacío: grid de
+# cero bloques, `invalid argument` capturado por el PCHK after ple del micro-ventana 0b55672 — ver
+# REPORT-TP6-PREFILL-INSTR-0b55672.md y 820eef9 en vision/pptp-int8-v2 — en el rig, contexto LF
+# `git -c core.autocrlf=false archive | docker build --build-arg CUDA_ARCHS=86
+# --build-arg REVISION=c93e0647...`; primero --target test: sm_86 + ctest 31/31 (centinela nuevo
+# flash_ple_route_unit) + python 19/19 sin tocar GPU — el disk_tier_ram_unit falló una vez por su carrera de
+# contadores y pasó en el re-run idéntico —, luego --target runtime, que es la que lleva la etiqueta). La imagen
+# fijada hasta entonces (cc22a6b / 3d2dded9, loader de manifiesto) tenía el PLE roto; la de antes (1ad7052 /
+# 69d77ece) abortaba 134: `cannot open .../mtp.safetensors`. Los commits posteriores a c93e0647 son
+# launcher/PLAN, no motor. Para reproducir:
 #   git -c core.autocrlf=false archive --format=tar HEAD | ssh cristian@192.168.1.133 docker build \
 #       -t qengine:qfn-int8-tp6-<sha7>-lf --build-arg CUDA_ARCHS=86 --build-arg REVISION=$(git rev-parse HEAD) \
 #       -f Dockerfile -
-image=qengine:qfn-int8-tp6-cc22a6b-lf
-expected_id=sha256:3d2dded9d6533a5969c1c9228f5b43ea2e6e8c75c85ca9829e8dfa1e6ad02ecf
-revision=cc22a6b947e4a5fc0b6d52cbb0c8c73e3107e014
+image=qengine:qfn-int8-tp6-c93e0647-lf
+expected_id=sha256:8f65e604df8a463b9ebdada2f58947a734ae5c90eb9e811491e406833d7fc663
+revision=c93e0647de304bae65b6e607b809a5a3b89b35d4
 name=qengine-qfn-int8-tp6-vision
 
 models=/Proyectos/QEngine/models
