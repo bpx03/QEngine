@@ -3037,15 +3037,27 @@ void Worker::alloc_state() {
     rows_ = srows_ = periods * p_.own;
     lbc_ = srows_ / IDX_R;  // [q35-rev-m1] the indexer's local blocks of one context (a larger KV pool: below)
 #ifdef QE_Q35
-    // [q35-kvauto] 2+ cards (TP, KV in VRAM; user 2026-12-04): the pool takes the VRAM left after every routed expert group
-    // of this rank is resident, never below the context's periods (one card: unchanged). FLASH_KV_AUTO=0 off;
+    // [q35-kvauto] TP on 2+ cards, or (opt-in: FLASH_KV_AUTO_1CARD=1) one card with more than 24 GiB of VRAM (KV in
+    // VRAM): the pool takes the VRAM left after every routed expert group of this rank is resident, never below the
+    // context's periods, so several long conversations stay resident while every request is still limited to the
+    // context (slots carve regions out of the pool; lbc_ stays the context's, a row never sees more than max_ctx_
+    // positions). FLASH_KV_AUTO=0 off;
     // FLASH_KV_AUTO_RESERVE_MB: kept for the state, buffers and rings allocated after the pool (default 4096: 3072 left 0.7 GB of experts host-backed in the server, 16 slots)
-    if (p_.ngpu >= 2 && !p_.pp() && !kv_ram_mode() && !ec_defer_l_.empty() && env_int("FLASH_KV_AUTO", 1)) {
-        kv_auto_ = true;
+    bool kvauto_cards = p_.ngpu >= 2;
+    // FLASH_KV_AUTO_1CARD (off by default): extend the sizing to one card over 24 GiB of VRAM (a 24 GiB card has
+    // nothing to spare: one context's pool is all its experts leave)
+    if (!kvauto_cards && env_int("FLASH_KV_AUTO_1CARD", 0)) {
+        cudaDeviceProp pr{};
+        if (cudaGetDeviceProperties(&pr, dev_) == cudaSuccess) kvauto_cards = (long long)pr.totalGlobalMem > (24LL << 30);
+        else cudaGetLastError();
+    }
+    if (kvauto_cards && !p_.pp() && !kv_ram_mode() && !ec_defer_l_.empty() && env_int("FLASH_KV_AUTO", 1)) {
         long long ng = 0;
         for (int k = 0; k < (NE + 1) * NGRP; k++) ng += p_.gcard[k] == p_.rank;
         const double exp_b = (double)ng * ec_defer_l_.size() * GRP_BYTES + (double)ec_defer_l_.size() * (2 << 20);
-        const double resv = (env_double("FLASH_KV_AUTO_RESERVE_MB", 4096.0) + load_margin().total_mb) * 1048576.0;
+        // one card: 8192 (4096 left only 0.43 GiB free and 0.8 GB of expert groups host-backed at max-ctx 1M;
+        // 8192 keeps every group resident with ~3.8 GiB free for the prefill workspace)
+        const double resv = (env_double("FLASH_KV_AUTO_RESERVE_MB", p_.ngpu >= 2 ? 4096.0 : 8192.0) + load_margin().total_mb) * 1048576.0;
         const double per = (kv_ram_tok_bytes() + (double)KV_LAYERS * IDX_HD * 2 / IDX_R) * p_.own;  // bytes per period
         const double avail = ((double)free_bytes() - exp_b - resv) * card_share_;
         int pa = (int)std::min(avail / per, (double)(1 << 20) / p_.period * 8);
@@ -3074,8 +3086,11 @@ void Worker::alloc_state() {
         }
         if (pa > periods) {
             rows_ = srows_ = pa * p_.own;  // (lbc_ stays the context's: a row never sees more than max_ctx_ positions)
-            plog_add(plog, "[flash] GPU%d KV pool (2+ cards: sized from the VRAM left after full expert residency): %d periods = "
-                    "%lld tokens (context %d), %.2f GB\n", dev_, pa, (long long)pa * p_.period, max_ctx_, pa * per / 1e9);
+            // buffered like the other boot lines; the 2+ card message is unchanged from stock, the opt-in
+            // single-card path prints the same line with a "1 card" marker (review: bpx03, PR #146)
+            plog_add(plog, "[flash] GPU%d KV pool (%s: sized from the VRAM left after full expert residency): %d periods = "
+                    "%lld tokens (context %d), %.2f GB\n", dev_, p_.ngpu >= 2 ? "2+ cards" : "1 card",
+                    pa, (long long)pa * p_.period, max_ctx_, pa * per / 1e9);
         } else
             plog_add(plog, "[flash] GPU%d KV pool: %d periods = %lld tokens (the context's; full expert residency leaves no "
                     "room for more)\n", dev_, periods, (long long)periods * p_.period);
