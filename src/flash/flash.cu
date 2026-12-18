@@ -3085,8 +3085,11 @@ void Worker::alloc_state() {
         }
         if (pa > periods) {
             rows_ = srows_ = pa * p_.own;  // (lbc_ stays the context's: a row never sees more than max_ctx_ positions)
-            fprintf(stderr, "[flash] GPU%d KV pool (sized from the VRAM left after full expert residency): %d periods = "
-                    "%lld tokens (context %d), %.2f GB\n", dev_, pa, (long long)pa * p_.period, max_ctx_, pa * per / 1e9);
+            // buffered like the other boot lines; the 2+ card message is unchanged from stock, the opt-in
+            // single-card path prints the same line with a "1 card" marker (review: bpx03, PR #146)
+            plog_add(plog, "[flash] GPU%d KV pool (%s: sized from the VRAM left after full expert residency): %d periods = "
+                    "%lld tokens (context %d), %.2f GB\n", dev_, p_.ngpu >= 2 ? "2+ cards" : "1 card",
+                    pa, (long long)pa * p_.period, max_ctx_, pa * per / 1e9);
         } else
             plog_add(plog, "[flash] GPU%d KV pool: %d periods = %lld tokens (the context's; full expert residency leaves no "
                     "room for more)\n", dev_, periods, (long long)periods * p_.period);
