@@ -3,8 +3,11 @@
 // budgets and the partitions of (TP, mode A, mode B for 2..8 cards).
 //   g++ -std=c++20 -O2 -Isrc tests/qfn_pp_plan_unit.cpp -o /tmp/pp_unit && /tmp/pp_unit [--table]
 #include "flash/pp_plan.h"
+#include "env.h"  // env_int: the same reader qe_start_begin uses for the QE_PPTP_IMG switch
 
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <regex>
 #include <string>
@@ -13,6 +16,7 @@
 using namespace flash_pp;
 
 static int fails = 0;
+static bool near_(double a, double b) { return std::fabs(a - b) < 1e-9; }
 #define EXPECT(c)                                                                         \
     do {                                                                                  \
         if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } \
@@ -530,6 +534,7 @@ int main(int argc, char** argv) {
         auto b = partition(2, kLayers, [](int s, int l0, int l1) { return (double)(l1 - l0) + (s == 1 ? 4.0 : 0.0); });
         EXPECT(b[1] == 26);  // 26 vs 22 + 4
     }
+
     // balanced by the cost model: 2 / 4 / 8 stages; the slowest stage within 1 layer's cost of the mean
     const CostModel cm;
     for (int n : {2, 3, 4, 5, 8}) {
@@ -544,6 +549,116 @@ int main(int argc, char** argv) {
             tot += t;
         }
         EXPECT(mx <= tot / n + lmax);
+    }
+    // ---- stage_nq: KV layers per stage for the FLASH_KV=ram pool under a pipeline (ctx > 262144): the QSA layers
+    // of the stage's range (3, 7, ..., 47) + the MTP block's layer, which loads on the last stage only. The even
+    // 16|16|16 split and its +-1 / +-2 shifts that keep every bound inside a DeltaNet gap (17|16|15, 18|15|15 -
+    // the engine's uneven auto partitions): every one gives 4|4|5 and sums to the machine's 13.
+    {
+        const int splits[3][3] = {{16, 16, 16}, {17, 16, 15}, {18, 15, 15}};
+        for (const auto& sp : splits) {
+            const int b[4] = {0, sp[0], sp[0] + sp[1], flash_pp::kLayers};
+            EXPECT(b[3] == 48);
+            EXPECT(stage_nq(0, 3, b[0], b[1]) == 4);
+            EXPECT(stage_nq(1, 3, b[1], b[2]) == 4);
+            EXPECT(stage_nq(2, 3, b[2], b[3]) == 5);  // the MTP layer's pool rows live on the last stage
+            EXPECT(stage_nq(0, 3, b[0], b[1]) + stage_nq(1, 3, b[1], b[2]) + stage_nq(2, 3, b[2], b[3]) ==
+                   flash_pp::kLayers / flash_pp::kQsaEvery + 1);  // the same 13 a TP card holds
+        }
+        EXPECT(stage_nq(3, 3, 0, 48) == 13);   // a stage index out of the pipeline: the TP fallback 13
+        EXPECT(stage_nq(-1, 3, 0, 48) == 13);  // (mode A's TP decode ranks size this way too)
+        EXPECT(stage_nq(0, 1, 0, 48) == 13);   // no pipeline: the 12 QSA + MTP on the single card
+        // pool bytes per token: one KV layer = kv_layer_bytes() = 1,040 B fp8 for the whole machine (flash.h); a TP2
+        // stage rank holds half its stage's: 4 x 520 B/tok on stages 0-1, 5 x 520 on the last; both ranks of a stage
+        // together: nq x 1,040 B/tok (the host-RAM plan of flash_capi keeps asking the 13-layer machine total)
+        EXPECT(near_(stage_nq(0, 3, 0, 16) * kv_layer_bytes() / 2, 4 * 520.0));
+        EXPECT(near_(stage_nq(2, 3, 32, 48) * kv_layer_bytes() / 2, 5 * 520.0));
+        EXPECT(near_(stage_nq(2, 3, 32, 48) * kv_layer_bytes(), 5 * 1040.0));
+    }
+
+    // ---- stage_nq on TWO stages (PP2xTP2, the four-card experiment) and over EVERY partition of the layer line:
+    // 24|24 splits the QSA layers 6|6 and the MTP layer tips the last stage to 7; and however the two cuts of a
+    // three-stage split fall (every pair 1..47, degenerate ranges included) the whole pipeline still holds the 13
+    // KV layers a TP card holds - the clamp's worst stage and the machine total read this same arithmetic.
+    {
+        EXPECT(stage_nq(0, 2, 0, 24) == 6);
+        EXPECT(stage_nq(1, 2, 24, flash_pp::kLayers) == 7);  // 6 QSA + the MTP layer
+        for (int a = 1; a < flash_pp::kLayers - 1; a++)
+            for (int b = a + 1; b < flash_pp::kLayers; b++)
+                EXPECT(stage_nq(0, 3, 0, a) + stage_nq(1, 3, a, b) + stage_nq(2, 3, b, flash_pp::kLayers) ==
+                       flash_pp::kLayers / flash_pp::kQsaEvery + 1);
+    }
+
+    // ---- the pool-uniformity invariant (review F1 / F2): the pool ROWS are ONE object shared by all six ranks -
+    // admission is the min of the ranks' kv_ram_periods and the file anchor reads W[0] - so two ranks of the same
+    // stage MUST see the same cap_tok, and under the worst-nq clamp so MUST the six. alloc_state charges every rank
+    // the plan's worst stage_nq, which makes the per-position bytes stage-independent: one 2,600 B/tok TP2 charge
+    // (5 x 1,040 / 2) pays for identical rows everywhere, while what a card really pins stays its own: 2,080 B/tok
+    // on the 4-layer stages, 2,600 on the last. The clamp covers every stage because worst >= every own nq.
+    {
+        const int b[4] = {0, 16, 32, flash_pp::kLayers};  // the even TP2xPP3 split (and any other gives the same)
+        int worst = 0;
+        for (int s = 0; s < 3; s++) worst = std::max(worst, stage_nq(s, 3, b[s], b[s + 1]));
+        EXPECT(worst == 5);
+        for (int s = 0; s < 3; s++)
+            EXPECT(worst >= stage_nq(s, 3, b[s], b[s + 1]));  // identical rows fit the heaviest stage's array
+        EXPECT(near_(worst * kv_layer_bytes() / 2, 2600.0));  // the one charge every rank's cap is computed from
+        EXPECT(near_(stage_nq(0, 3, b[0], b[1]) * kv_layer_bytes() / 2, 2080.0));  // stage 0 pins less than charged
+        EXPECT(near_(stage_nq(2, 3, b[2], b[3]) * kv_layer_bytes() / 2, 2600.0));  // the last stage pins all of it
+    }
+
+    // ---- image eligibility under this plan shape (flash_pp::pptp_image_refused = the guard of qe_start_begin,
+    // the refusal of Q1): the truth table it applies over the six-rank boot above (3 stages, 6 ranks), both
+    // sides of the QE_PPTP_IMG switch. The engine's own state (e->ppb, e->ng) is what the guard feeds in; the
+    // predicate is pure, so this unit covers the rule without booting an engine.
+    {
+        const int ranks = 6, stages = 3;  // the TP2xPP3 plan this unit just built (groups.size() == 3, 6 ranks)
+        EXPECT(!pptp_image_refused(0, true, stages, ranks, false));    // text-only prompt: never refused
+        EXPECT(!pptp_image_refused(7, false, 0, ranks, false));        // no pipeline (FLASH_PAR=tp): allowed
+        EXPECT(!pptp_image_refused(7, true, ranks, ranks, false));     // plain pp (one rank per stage): allowed
+        EXPECT(pptp_image_refused(7, true, stages, ranks, false));     // pptp, QE_PPTP_IMG off: refused (today)
+        EXPECT(!pptp_image_refused(7, true, stages, ranks, true));     // pptp, QE_PPTP_IMG=1: the opt-in allows
+
+        // the switch itself, read the way flash_capi.cpp reads it (env.h env_int): unset/empty/0 keep today's
+        // refusal, 1 opts in (the pairing with the caps block of server/engine.py is checked by the import sanity)
+        unsetenv("QE_PPTP_IMG");
+        EXPECT(env_int("QE_PPTP_IMG", 0) == 0);  // unset: default off, behavior bit-identical to today
+        setenv("QE_PPTP_IMG", "", 1);
+        EXPECT(env_int("QE_PPTP_IMG", 0) == 0);  // compose pass-through empty: unset, not 0 (env.h contract)
+        setenv("QE_PPTP_IMG", "1", 1);
+        EXPECT(env_int("QE_PPTP_IMG", 0) != 0);
+        EXPECT(!pptp_image_refused(7, true, stages, ranks, env_int("QE_PPTP_IMG", 0) != 0));  // =1: allowed
+        unsetenv("QE_PPTP_IMG");
+    }
+
+    // ---- prefix-reuse clamp for image prompts under QE_PPTP_IMG (flash_pp::pptp_img_reuse_refused, applied by
+    // qe_start_begin right after e->best(): the 2026-11-20 crash invariant). The dying prompt: 167362 rows,
+    // image block [6259, 12620) (5 images, re-encoded -> the match against the resident conversation's
+    // checkpoints stopped at 6259; checkpoint branch: kv_move D2D + state xfer, the pin branch never fired),
+    // reuse L = 6259 -> its first micro-batch embedded image rows from i0 = 6259 > 0 on a just-restored slot
+    // and died there with a stage-0 async launch failure (mechanism unpinned by static reading; the identical
+    // launch on a FRESH start had run minutes earlier and survived — review-clamp-h1.md). The clamp
+    // forces prefill from 0 whenever any image row would be re-embedded at a non-zero start.
+    {
+        const int ranks = 6, stages = 3, li = 12619;  // TP2xPP3 plan; li: the prompt's last image row
+        EXPECT(!pptp_img_reuse_refused(0, true, stages, ranks, true, 6259, -1));       // text-only: never clamped
+        EXPECT(!pptp_img_reuse_refused(6361, true, stages, ranks, true, 0, li));       // no reuse: prefill from 0 anyway
+        EXPECT(!pptp_img_reuse_refused(6361, true, stages, ranks, true, 166708, li));  // images below L: KV-bytes reuse
+                                                                                       // only (the healthy soak shape)
+        EXPECT(pptp_img_reuse_refused(6361, true, stages, ranks, true, 6259, li));     // the crash: L == first image row
+        EXPECT(pptp_img_reuse_refused(6361, true, stages, ranks, true, 9000, li));     // L inside the image block
+        EXPECT(pptp_img_reuse_refused(6361, true, stages, ranks, true, 12619, li));    // L == last image row (re-embeds it)
+        EXPECT(!pptp_img_reuse_refused(6361, true, stages, ranks, true, 12620, li));   // L just past it: text tail only
+        // outside the lifted-pptp scope the clamp never fires: default behavior bit-identical
+        EXPECT(!pptp_img_reuse_refused(6361, true, stages, ranks, false, 6259, li));   // QE_PPTP_IMG off: the start
+                                                                                       // itself is refused upstream
+        EXPECT(!pptp_img_reuse_refused(6361, true, ranks, ranks, true, 6259, li));     // plain pp: unchanged reuse
+        EXPECT(!pptp_img_reuse_refused(6361, false, 0, ranks, true, 6259, li));        // FLASH_PAR=tp: unchanged
+    }
+
+    if (fails) {
+        fprintf(stderr, "QFN-PP-PLAN-UNIT: FAIL (%d checks failed)\n", fails);
+        return 1;
     }
     // decode-aware partition: with the decode weight the last stage (head + MTP) gets fewer layers
     {

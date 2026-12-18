@@ -1732,7 +1732,7 @@ constexpr int kXllRows = 8;  // rows of a tagged exchange (mr <= 8)
 // [q35-xll] fused q send of k_qsa_prep (decode, the ranks of xll_ranks_ok): the q-head blocks also store their head's
 // tagged words into every peer's slot (the words k_qxsend16_ll would store: same fp16 values)
 // [qfn4-xllf3] xd[g] = peer g's receive buffer (nullptr: this card / no send); rw = words per row (QPC x kQllHW)
-struct QllSend { float* xd[4] = {}; const unsigned* xseq = nullptr; size_t rank_off = 0, slot_floats = 0; unsigned slot_mask = 0; int rw = 0; };
+struct QllSend { float* xd[kMaxTp] = {}; const unsigned* xseq = nullptr; size_t rank_off = 0, slot_floats = 0; unsigned slot_mask = 0; int rw = 0; };
 template <bool K4 = false>
 // proj rows [q nqp heads (global qh0..)][gate local][k 2][v 2]; grid (nqp + 4, m)
 __global__ void k_qsa_prep(const float* __restrict__ proj, int ld, const bf16* __restrict__ qn, const bf16* __restrict__ kn,
@@ -1991,11 +1991,11 @@ __global__ void k_qsa_attn(const float* __restrict__ qb, const uint8_t* __restri
 // ([MAXM][8][HD + 2]) into the peer's receive buffer [2 slots][ngpu senders][MAXM][8][HD + 2], then raises
 // the peer's flag[sender] = s (release, system scope). One block per peer.
 struct Xchg {
-    float* recv[4];       // receive buffer of every rank (device pointers, peer access)
-    unsigned* flags[4];   // [ngpu senders] flag words of every rank
-    unsigned* seq;        // local exchange counter
-    unsigned* done;       // local arrival counter of k_qsa_comb2 blocks
-    unsigned* scnt;       // local per-peer arrival counters of the sending blocks
+    float* recv[kMaxTp] = {};       // receive buffer of every rank (device pointers, peer access)
+    unsigned* flags[kMaxTp] = {};   // [ngpu senders] flag words of every rank
+    unsigned* seq = nullptr;        // local exchange counter
+    unsigned* done = nullptr;       // local arrival counter of k_qsa_comb2 blocks
+    unsigned* scnt = nullptr;       // local per-peer arrival counters of the sending blocks
 };
 constexpr int XROWS = PFM;  // rows of the exchange buffers (a whole prefill chunk)
 // slots of the QSA exchange receive ring (q / partials / indexer); the slot index is s & (XSLOT - 1). 2 slots are
@@ -2004,28 +2004,16 @@ constexpr int XROWS = PFM;  // rows of the exchange buffers (a whole prefill chu
 // effect, the cause was a load-time copy race; bench/patches/qfn_r4_garbage_hunt_full.patch)
 constexpr int XSLOT = 2;
 // per-row floats of a receive slot: the QSA q heads of one card (3 cards: 8, 2 cards: 12) x (HD + 2) partial records;
-// the q exchange uses qper (x HD). Allocations: the plan's value (3 cards: the former constant 8 x (HD + 2))
-#ifdef QE_Q35
-// [q35-tp3] uneven q-head split (16 heads on 3 cards: 5 / 5 / 6, the extra heads on the last ranks so that a slot read of
-// QPC heads from any rank's first head stays inside the NQ heads). QPC = the exchange slot's capacity (heads per rank,
-// rounded up); qbeg / qown = the rank's first head / a head's owner. Even splits: the same values as below.
-__host__ __device__ __forceinline__ int QPC(const Plan& p) { return (NQ + p.ngpu - 1) / p.ngpu; }
-__host__ __device__ __forceinline__ int qbeg(const Plan& p, int r) {
-    const int b = NQ / p.ngpu, x = NQ % p.ngpu;
-    return r * b + (r > p.ngpu - x ? r - (p.ngpu - x) : 0);
-}
-__host__ __device__ __forceinline__ int qown(const Plan& p, int h) {
-    int r = 0;
-    while (r + 1 < p.ngpu && qbeg(p, r + 1) <= h) r++;
-    return r;
-}
-#else
-__host__ __device__ __forceinline__ int QPC(const Plan& p) { return NQ / p.ngpu; }
-__host__ __device__ __forceinline__ int qbeg(const Plan& p, int r) { return r * QPC(p); }
-__host__ __device__ __forceinline__ int qown(const Plan& p, int h) { return h / QPC(p); }
-#endif
-__host__ __device__ __forceinline__ int xper(const Plan& p) { return QPC(p) * (HD + 2); }
-__host__ __device__ __forceinline__ int qper(const Plan& p) { return QPC(p) * HD; }
+// the q exchange uses qper (x HD). Allocations: the plan's value (3 cards: the former constant 8 x (HD + 2)). The
+// uneven splits (5 ranks: 4 / 5 / 5 / 5 / 5) size every slot to q_capacity and range the copies by q_begin / q_count.
+__host__ __device__ __forceinline__ int QCAP(const Plan& p) { return q_capacity(p.ngpu); }
+__host__ __device__ __forceinline__ int xper(const Plan& p) { return QCAP(p) * (HD + 2); }
+__host__ __device__ __forceinline__ int qper(const Plan& p) { return QCAP(p) * HD; }
+// legacy spellings of the split helpers (the [qfn4-xll*] low-latency exchanges): slot capacity / first head / owner.
+// Same values as q_capacity / q_begin / q_owner (even splits: NQ / ngpu exactly; the uneven q35 split matched too).
+__host__ __device__ __forceinline__ int QPC(const Plan& p) { return q_capacity(p.ngpu); }
+__host__ __device__ __forceinline__ int qbeg(const Plan& p, int r) { return q_begin(r, p.ngpu); }
+__host__ __device__ __forceinline__ int qown(const Plan& p, int h) { return q_owner(h, p.ngpu); }
 // grid (peers, blocks per peer): the last block of a peer raises its flag
 __device__ __forceinline__ void xsend_done(const Xchg& xc, int peer, unsigned s, const Plan& p) {
     __syncthreads();
@@ -2042,23 +2030,23 @@ __device__ __forceinline__ void xsend_done(const Xchg& xc, int peer, unsigned s,
 // (x bf16, xh fp16, or the residual R) into the same rows of every peer's array (P2P stores), then raises the peer's
 // flag[sender] = s; k_row_ag_wait waits for the flags of all peers and advances the local counter.
 struct RowAg {
-    char* dst[3][4];      // [array][rank] base pointers (device, peer access)
-    int rowb[3];          // bytes per row (multiple of 16; 0: array unused)
-    unsigned* flags[4];   // [rank] flag words [ngpu senders]
-    unsigned* seq;        // local counter
-    unsigned* scnt;       // local per-peer block counters
-    unsigned* acks[4];    // pull mode: [rank] ack words [ngpu readers] (a reader is done with the owner's rows)
-    int rr[8];            // pull mode: rows [rr[2g], rr[2g + 1]) of rank g
-    unsigned pm;          // Comm::pullm (bit 4 i + j: rank i reads rank j's rows)
+    char* dst[3][kMaxTp] = {};      // [array][rank] base pointers (device, peer access)
+    int rowb[3] = {};          // bytes per row (multiple of 16; 0: array unused)
+    unsigned* flags[kMaxTp] = {};   // [rank] flag words [ngpu senders]
+    unsigned* seq = nullptr;        // local counter
+    unsigned* scnt = nullptr;       // local per-peer block counters
+    unsigned* acks[kMaxTp] = {};    // pull mode: [rank] ack words [ngpu readers] (a reader is done with the owner's rows)
+    int rr[2 * kMaxTp] = {};     // pull mode: rows [rr[2g], rr[2g + 1]) of rank g
+    unsigned long long pm = 0;   // Comm::pullm (bit comm_pair_bit(reader, owner): the reader loads the owner's rows)
 };
 // Pull variant of k_row_ag (prefill-r4): SM stores into the peers' memory stall this card's memory system for the
 // kernels next to them (tools/mb/mb_gdn.cu), loads of the same bytes from the peer barely. Per directed pair (a.pm bit
-// 4 i + j: rank i reads rank j's rows, Comm::pullm): k_row_ag_mix stores this card's rows into the pushed peers' arrays
+// comm_pair_bit(reader, owner), Comm::pullm): k_row_ag_mix stores this card's rows into the pushed peers' arrays
 // (+ their flag after the rows) and raises the "rows ready" flag of the pulling peers; k_row_ag_pull (block x = peer
 // slot) waits for a pulled peer's flag, copies its rows into the local arrays (P2P loads) and acks in the peer's
 // memory; k_row_ag_fin waits for the pushed peers' rows and for the acks of the peers that read this card's rows (the
 // MoE quantizes them in place next), then advances the sequence.
-__device__ __forceinline__ bool ag_pull(unsigned pm, int reader, int owner) { return (pm >> (4 * reader + owner)) & 1u; }
+__device__ __forceinline__ bool ag_pull(unsigned long long pm, int reader, int owner) { return (pm & (1ull << comm_pair_bit(reader, owner))) != 0ull; }
 __global__ void k_row_ag_mix(RowAg a, int r0, int r1, int rank, int ngpu, unsigned amask) { QE_IDLE_PROBE_SITE;
     const int peer = blockIdx.x >= (unsigned)rank ? blockIdx.x + 1 : blockIdx.x;
     const unsigned s = *a.seq + 1;
@@ -2112,8 +2100,8 @@ __global__ void k_row_ag_pull(RowAg a, int rank, int ngpu, unsigned amask) { QE_
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence();
-        if (atomicAdd(a.scnt + 4 + peer, 1u) == gridDim.y - 1) {
-            a.scnt[4 + peer] = 0u;
+        if (atomicAdd(a.scnt + kMaxTp + peer, 1u) == gridDim.y - 1) {
+            a.scnt[kMaxTp + peer] = 0u;
             qe_st_release_sys(a.acks[peer] + rank, s);
         }
     }
@@ -2197,7 +2185,7 @@ __global__ void k_row_ag_wait(RowAg a, int rank, int ngpu) { QE_IDLE_PROBE_SITE;
 // host-staged row all-gather: the sender waits until every peer has copied its previous rows out of its pinned staging
 // rows (ack words, raised after the peer's H2D), so the staging rows can be reused
 struct AckP {
-    unsigned* w[4];  // [rank] the ack words [4 senders] of every card for this channel
+    unsigned* w[kMaxTp] = {};  // [rank] the ack words [ngpu senders] of every card for this channel
 };
 __global__ void k_rag_ackwait(const unsigned* __restrict__ mine, const unsigned* seq, int rank, int ngpu) { QE_IDLE_PROBE_SITE;
     if (threadIdx.x != 0) return;
@@ -2220,7 +2208,7 @@ __global__ void k_rag_ack(AckP a, const unsigned* seq, int rank, int ngpu) { QE_
 // staged QSA exchange: the send kernel wrote into the local outbox, the copies follow; raise the receivers' flags with
 // the exchange's sequence number (flags: [rank] the flag words [4 senders] of every card)
 struct FlagP {
-    unsigned* f[4];
+    unsigned* f[kMaxTp] = {};
 };
 // (add: 1 = the exchange counter's next value; 0 = seq points at a precomputed flag value, the pipelined partials)
 __global__ void k_xs_flag(FlagP p, const unsigned* seq, int rank, int ngpu, int add = 1) { QE_IDLE_PROBE_SITE;
@@ -2299,10 +2287,11 @@ __global__ void k_xsend(const float* __restrict__ part, int m, const __grid_cons
     const int peer = blockIdx.x >= (unsigned)p.rank ? blockIdx.x + 1 : blockIdx.x;
     const unsigned s = *xc.seq + 1;
     float* dst = xc.recv[peer] + ((size_t)(s & (XSLOT - 1)) * p.ngpu + p.rank) * XROWS * xper(p);
-    const int h0 = qbeg(p, peer);
-    for (int idx = blockIdx.y * blockDim.x + threadIdx.x; idx < m * xper(p) / 2; idx += gridDim.y * blockDim.x) {
-        const int t = idx / (xper(p) / 2), r = idx % (xper(p) / 2);
-        reinterpret_cast<float2*>(dst)[idx] = reinterpret_cast<const float2*>(part + ((size_t)t * NQ + h0) * (HD + 2))[r];
+    const int h0 = q_begin(peer, p.ngpu), nh = q_count(peer, p.ngpu), rw = (HD + 2) / 2;  // float2 per head record
+    for (int idx = blockIdx.y * blockDim.x + threadIdx.x; idx < m * nh * rw; idx += gridDim.y * blockDim.x) {
+        const int t = idx / (nh * rw), hr = idx - t * nh * rw, hl = hr / rw, r = hr % rw;
+        reinterpret_cast<float2*>(dst)[((size_t)t * QCAP(p) + hl) * rw + r] =
+            reinterpret_cast<const float2*>(part + ((size_t)t * NQ + h0 + hl) * (HD + 2))[r];
     }
     xsend_done(xc, peer, s, p);
 }
@@ -2332,7 +2321,11 @@ __global__ void k_xsend_ll(const float* __restrict__ part, int m, const __grid_c
 __global__ void k_qsa_comb2_ll(const float* __restrict__ part, int m, const float* __restrict__ proj, int ld,
                                bf16* __restrict__ out, int ldo, const __grid_constant__ Xchg xc, Plan p, int gate_off, bool rot = false) {
     __shared__ float xs[HD];
-    __shared__ float pr[4][HD + 2 + 6];  // the peers' records of this (head, row)
+    __shared__ float pr[kMaxTp][HD + 2 + 6];  // the peers' records of this (head, row). [qfn-tp6-pr4] kMaxTp, not a
+    // literal 4: both loops below index pr[g] with g < p.ngpu, so the old pr[4] wrote past the array from ngpu >= 5 -
+    // the illegal memory access in k_qsa_comb2_ll at the first speculative decode step of the TP6 windows (same
+    // kernel, three messengers: GRAPH=1 -> the sticky error surfaced at forward_mtp's sync, GRAPH=0 + KCHK -> the
+    // launch check; TP5 dies the same way, the GPU fixture never ran the path). Centinela: tests/qfn_rank_shared_unit.
     const int hl = blockIdx.x, t = blockIdx.y, d = threadIdx.x, h = p.q0 + hl;
     const unsigned s = *xc.seq + 1;
     {  // [qfn4-xll-epoch] the other slot's tag words (rows 0..7, every peer), spread over the launch's blocks
@@ -3533,9 +3526,11 @@ __global__ void k_qxsend(const float* __restrict__ qb, int m, const __grid_const
     const int peer = blockIdx.x >= (unsigned)p.rank ? blockIdx.x + 1 : blockIdx.x;
     const unsigned s = *xc.seq + 1;
     float* dst = xc.recv[peer] + ((size_t)(s & (XSLOT - 1)) * p.ngpu + p.rank) * XROWS * qper(p);
-    for (int idx = blockIdx.y * blockDim.x + threadIdx.x; idx < m * qper(p) / 4; idx += gridDim.y * blockDim.x) {
-        const int t = idx / (qper(p) / 4), r = idx % (qper(p) / 4);
-        reinterpret_cast<float4*>(dst)[idx] = reinterpret_cast<const float4*>(qb + ((size_t)t * (NQ + 4) + p.q0) * HD)[r];
+    const int nh = p.q1 - p.q0, rw = HD / 4;  // float4 per head
+    for (int idx = blockIdx.y * blockDim.x + threadIdx.x; idx < m * nh * rw; idx += gridDim.y * blockDim.x) {
+        const int t = idx / (nh * rw), hr = idx - t * nh * rw, hl = hr / rw, r = hr % rw;
+        reinterpret_cast<float4*>(dst)[((size_t)t * QCAP(p) + hl) * rw + r] =
+            reinterpret_cast<const float4*>(qb + ((size_t)t * (NQ + 4) + p.q0 + hl) * HD)[r];
     }
     xsend_done(xc, peer, s, p);
 }
@@ -3546,12 +3541,13 @@ __global__ void k_qxsend16(const float* __restrict__ qb, int m, const __grid_con
     const int peer = blockIdx.x >= (unsigned)p.rank ? blockIdx.x + 1 : blockIdx.x;
     const unsigned s = *xc.seq + 1;
     __half* dst = reinterpret_cast<__half*>(xc.recv[peer] + ((size_t)(s & (XSLOT - 1)) * p.ngpu + p.rank) * XROWS * qper(p));
-    for (int idx = blockIdx.y * blockDim.x + threadIdx.x; idx < m * qper(p) / 8; idx += gridDim.y * blockDim.x) {
-        const int t = idx / (qper(p) / 8), r = idx % (qper(p) / 8);
-        const float4* src = reinterpret_cast<const float4*>(qb + ((size_t)t * (NQ + 4) + p.q0) * HD) + 2 * r;
+    const int nh = p.q1 - p.q0;
+    for (int idx = blockIdx.y * blockDim.x + threadIdx.x; idx < m * nh * 32; idx += gridDim.y * blockDim.x) {
+        const int t = idx / (nh * 32), hr = idx - t * nh * 32, hl = hr / 32, r = hr % 32;  // 32 uint4 (8 halves) per head
+        const float4* src = reinterpret_cast<const float4*>(qb + ((size_t)t * (NQ + 4) + p.q0 + hl) * HD) + 2 * r;
         const float4 a = src[0], b = src[1];
         constexpr float k = 1.f / 16.f;
-        reinterpret_cast<uint4*>(dst)[idx] = make_uint4(f2h2(a.x * k, a.y * k), f2h2(a.z * k, a.w * k), f2h2(b.x * k, b.y * k), f2h2(b.z * k, b.w * k));
+        reinterpret_cast<uint4*>(dst)[((size_t)t * QCAP(p) + hl) * 32 + r] = make_uint4(f2h2(a.x * k, a.y * k), f2h2(a.z * k, a.w * k), f2h2(b.x * k, b.y * k), f2h2(b.z * k, b.w * k));
     }
     xsend_done(xc, peer, s, p);
 }
@@ -3581,12 +3577,13 @@ __global__ void k_qxlocal16(const float* __restrict__ qb, int m, const __grid_co
     const int owner = blockIdx.x >= (unsigned)p.rank ? blockIdx.x + 1 : blockIdx.x;
     const unsigned s = *xc.seq + 1;
     __half* dst = reinterpret_cast<__half*>(xc.recv[p.rank] + ((size_t)(s & (XSLOT - 1)) * p.ngpu + owner) * XROWS * qper(p));
-    for (int idx = blockIdx.y * blockDim.x + threadIdx.x; idx < m * qper(p) / 8; idx += gridDim.y * blockDim.x) {
-        const int t = idx / (qper(p) / 8), r = idx % (qper(p) / 8);
-        const float4* src = reinterpret_cast<const float4*>(qb + ((size_t)t * (NQ + 4) + qbeg(p, owner)) * HD) + 2 * r;
+    const int nh = q_count(owner, p.ngpu), hb = q_begin(owner, p.ngpu);
+    for (int idx = blockIdx.y * blockDim.x + threadIdx.x; idx < m * nh * 32; idx += gridDim.y * blockDim.x) {
+        const int t = idx / (nh * 32), hr = idx - t * nh * 32, hl = hr / 32, r = hr % 32;
+        const float4* src = reinterpret_cast<const float4*>(qb + ((size_t)t * (NQ + 4) + hb + hl) * HD) + 2 * r;
         const float4 a = src[0], b = src[1];
         constexpr float k = 1.f / 16.f;
-        reinterpret_cast<uint4*>(dst)[idx] = make_uint4(f2h2(a.x * k, a.y * k), f2h2(a.z * k, a.w * k), f2h2(b.x * k, b.y * k), f2h2(b.z * k, b.w * k));
+        reinterpret_cast<uint4*>(dst)[((size_t)t * QCAP(p) + hl) * 32 + r] = make_uint4(f2h2(a.x * k, a.y * k), f2h2(a.z * k, a.w * k), f2h2(b.x * k, b.y * k), f2h2(b.z * k, b.w * k));
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -3603,15 +3600,15 @@ __global__ void k_xsend16(const float* __restrict__ part, int m, const __grid_co
     const int peer = blockIdx.x >= (unsigned)p.rank ? blockIdx.x + 1 : blockIdx.x;
     const unsigned s = *xc.seq + 1 + ahead;
     float* dst = xc.recv[peer] + ((size_t)(s & (XSLOT - 1)) * p.ngpu + p.rank) * XROWS * xper(p);
-    const int qpc = QPC(p), h0 = qbeg(p, peer);
-    for (int idx = blockIdx.y * blockDim.x + threadIdx.x; idx < m * qpc * 32; idx += gridDim.y * blockDim.x) {
-        const int rec = idx >> 5, l8 = idx & 31, t = rec / qpc, hl = rec - t * qpc;
+    const int h0 = q_begin(peer, p.ngpu), nh = q_count(peer, p.ngpu);
+    for (int idx = blockIdx.y * blockDim.x + threadIdx.x; idx < m * nh * 32; idx += gridDim.y * blockDim.x) {
+        const int rec = idx >> 5, l8 = idx & 31, t = rec / nh, hl = rec - t * nh;
         const float* src = part + ((size_t)t * NQ + h0 + hl) * (HD + 2);
         const float L = src[HD + 1], inv = L > 0.f ? 1.f / L : 0.f;
         const float2* s2 = reinterpret_cast<const float2*>(src) + 4 * l8;  // records of HD + 2 floats: 8-byte aligned
         const float2 a0 = s2[0], a1 = s2[1], b0 = s2[2], b1 = s2[3];
         const float4 a = make_float4(a0.x, a0.y, a1.x, a1.y), b = make_float4(b0.x, b0.y, b1.x, b1.y);
-        float* rd = dst + (size_t)rec * XP16;
+        float* rd = dst + (size_t)(t * QCAP(p) + hl) * XP16;
         reinterpret_cast<uint4*>(rd)[l8] = make_uint4(f2h2(a.x * inv, a.y * inv), f2h2(a.z * inv, a.w * inv), f2h2(b.x * inv, b.y * inv), f2h2(b.z * inv, b.w * inv));
         if (l8 == 0) *reinterpret_cast<float2*>(rd + HD / 2) = make_float2(src[HD], L);
     }
@@ -3636,7 +3633,7 @@ __global__ void k_qsa_comb16(const float* __restrict__ part, int m, const float*
     const float* own = part + ((size_t)t * NQ + h) * (HD + 2);
     float M = __ldcg(own + HD);
     for (int g = 0; g < p.ngpu; g++)
-        if (g != p.rank) M = fmaxf(M, __ldcg(rb + ((size_t)g * XROWS * xper(p)) + ((size_t)t * QPC(p) + hl) * XP16 + HD / 2));
+        if (g != p.rank) M = fmaxf(M, __ldcg(rb + ((size_t)g * XROWS * xper(p)) + ((size_t)t * QCAP(p) + hl) * XP16 + HD / 2));
     float a = 0.f, L = 0.f;
     {
         const float mg = __ldcg(own + HD);
@@ -3648,7 +3645,7 @@ __global__ void k_qsa_comb16(const float* __restrict__ part, int m, const float*
     }
     for (int g = 0; g < p.ngpu; g++) {
         if (g == p.rank) continue;
-        const float* rec = rb + ((size_t)g * XROWS * xper(p)) + ((size_t)t * QPC(p) + hl) * XP16;
+        const float* rec = rb + ((size_t)g * XROWS * xper(p)) + ((size_t)t * QCAP(p) + hl) * XP16;
         const float mg = __ldcg(rec + HD / 2);
         if (mg == -INFINITY) continue;
         const float w = __expf(mg - M) * __ldcg(rec + HD / 2 + 1);
@@ -3680,7 +3677,7 @@ __global__ void k_qsa_attn_b(const float* __restrict__ qb, const uint8_t* __rest
     __shared__ unsigned s_s;
     if (kvb0) { const size_t rb = *kvb0; kc += rb * NKV * HD; vc += rb * NKV * HD; ks += rb * NKV; vs += rb * NKV; }  // slot region
     const int h = blockIdx.x, t = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int owner = qown(p, h);
+    const int owner = q_owner(h, p.ngpu);
     if (threadIdx.x == 0) {
         const unsigned s = *xq.seq + 1;
         if (owner != p.rank)
@@ -3689,7 +3686,7 @@ __global__ void k_qsa_attn_b(const float* __restrict__ qb, const uint8_t* __rest
     }
     __syncthreads();
     const float* qsrc = owner == p.rank ? qb + ((size_t)t * (NQ + 4) + h) * HD
-                                        : xq.recv[p.rank] + (((size_t)(s_s & (XSLOT - 1)) * p.ngpu + owner) * XROWS + t) * qper(p) + (h - qbeg(p, owner)) * HD;
+                                        : xq.recv[p.rank] + (((size_t)(s_s & (XSLOT - 1)) * p.ngpu + owner) * XROWS + t) * qper(p) + (h - q_begin(owner, p.ngpu)) * HD;
     qs[threadIdx.x] = __ldcg(qsrc + threadIdx.x) * (1.f / 16.f);
     __syncthreads();
     const int kvh = h / (NQ / NKV);
@@ -3760,7 +3757,7 @@ __global__ void __launch_bounds__(256) k_qsa_attn_rows(const float* __restrict__
     if (kvb0) { const size_t rb = *kvb0; kc += rb * NKV * HD; vc += rb * NKV * HD; ks += rb * NKV; vs += rb * NKV; }  // slot region
     const int h = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int t = blockIdx.y * 8 + warp;
-    const int owner = qown(p, h);
+    const int owner = q_owner(h, p.ngpu);
     if (threadIdx.x == 0) {
         const unsigned s = *xq.seq + 1;
         if (owner != p.rank)
@@ -3770,7 +3767,7 @@ __global__ void __launch_bounds__(256) k_qsa_attn_rows(const float* __restrict__
     __syncthreads();
     if (t < m) {
         const float* qsrc = owner == p.rank ? qb + ((size_t)t * (NQ + 4) + h) * HD
-                                            : xq.recv[p.rank] + (((size_t)(s_s & (XSLOT - 1)) * p.ngpu + owner) * XROWS + t) * qper(p) + (h - qbeg(p, owner)) * HD;
+                                            : xq.recv[p.rank] + (((size_t)(s_s & (XSLOT - 1)) * p.ngpu + owner) * XROWS + t) * qper(p) + (h - q_begin(owner, p.ngpu)) * HD;
         float q8[8];
 #pragma unroll
         for (int e = 0; e < 8; e++) q8[e] = __ldcg(qsrc + lane * 8 + e) * (1.f / 16.f);
@@ -3847,7 +3844,7 @@ __global__ void __launch_bounds__(128) k_qsa_attn_tc(const float* __restrict__ q
     float* kss = reinterpret_cast<float*>(Vs + TA_KEYS * TA_SROW);
     __shared__ unsigned s_s;
     const int h = blockIdx.x, tb = blockIdx.y * TA_ROWS, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int owner = qown(p, h), kvh = h / (NQ / NKV);
+    const int owner = q_owner(h, p.ngpu), kvh = h / (NQ / NKV);
     if (threadIdx.x == 0) {
         const unsigned s = *xq.seq + 1;
         if (owner != p.rank)
@@ -3861,7 +3858,7 @@ __global__ void __launch_bounds__(128) k_qsa_attn_tc(const float* __restrict__ q
         float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
         if (t < m) {
             const float* qsrc = owner == p.rank ? qb + ((size_t)t * (NQ + 4) + h) * HD
-                                                : xq.recv[p.rank] + (((size_t)(s_s & (XSLOT - 1)) * p.ngpu + owner) * XROWS + t) * qper(p) + (h - qbeg(p, owner)) * HD;
+                                                : xq.recv[p.rank] + (((size_t)(s_s & (XSLOT - 1)) * p.ngpu + owner) * XROWS + t) * qper(p) + (h - q_begin(owner, p.ngpu)) * HD;
             v = __ldcg(reinterpret_cast<const float4*>(qsrc) + c4);
         }
         __half2* d = reinterpret_cast<__half2*>(Qs + r * TA_SROW + c4 * 4);
@@ -4036,14 +4033,14 @@ __global__ void __launch_bounds__(64 * RG) k_qsa_attn_tc2(const float* __restric
     if (threadIdx.x == 0) {
         const unsigned s = *xq.seq + 1;
         for (int hh = blockIdx.x * 2; hh < blockIdx.x * 2 + 2; hh++) {
-            const int ow = qown(p, hh);
+            const int ow = q_owner(hh, p.ngpu);
             if (ow != p.rank)
                 for (unsigned ws_ = 0; (int)(qe_ld_acquire_sys(xq.flags[p.rank] + ow) - s) < 0;) { qe_wsleep(20); QE_WD_POLL(ws_, kWdQsaX, ow, s, qe_ld_acquire_sys(xq.flags[p.rank] + ow)); }
         }
         s_s = s;
     }
     __syncthreads();
-    const int owner = qown(p, h);
+    const int owner = q_owner(h, p.ngpu);
     const int pos = *pos0;
     const int g = lane >> 2, t4 = lane & 3;
     const int r0 = rg * 16 + g, r1 = r0 + 8;  // rows of this lane within the block
@@ -4054,13 +4051,13 @@ __global__ void __launch_bounds__(64 * RG) k_qsa_attn_tc2(const float* __restric
             if (tb + t >= m) return nullptr;
             const int tt = tb + t;
             return owner == p.rank ? qb + ((size_t)tt * (NQ + 4) + h) * HD
-                                   : xq.recv[p.rank] + (((size_t)(s_s & (XSLOT - 1)) * p.ngpu + owner) * XROWS + tt) * qper(p) + (h - qbeg(p, owner)) * HD;
+                                   : xq.recv[p.rank] + (((size_t)(s_s & (XSLOT - 1)) * p.ngpu + owner) * XROWS + tt) * qper(p) + (h - q_begin(owner, p.ngpu)) * HD;
         };
         if (Q16 && owner != p.rank) {
             auto qrow16 = [&](int t) -> const __half* {
                 if (tb + t >= m) return nullptr;
                 return reinterpret_cast<const __half*>(xq.recv[p.rank] + ((size_t)(s_s & (XSLOT - 1)) * p.ngpu + owner) * XROWS * qper(p)) +
-                       (size_t)(tb + t) * qper(p) + (h - qbeg(p, owner)) * HD;
+                       (size_t)(tb + t) * qper(p) + (h - q_begin(owner, p.ngpu)) * HD;
             };
             const __half* h0 = qrow16(r0);
             const __half* h1 = qrow16(r1);
@@ -4290,7 +4287,7 @@ __global__ void __launch_bounds__(64 * RG) k_qsa_attn_tc2(const float* __restric
 // tagged words into the peer's slot (the words k_xsend_ll would store)
 // [qfn4-xllf3] fused partial send of k_attn_merge (the ranks of xll_ranks_ok): xd[g] = owner g's receive buffer
 // (nullptr: this card / no send); heads split evenly, nh = QPC per owner
-struct PllSend { float* xd[4] = {}; const unsigned* xseq = nullptr; size_t rank_off = 0, slot_floats = 0; unsigned slot_mask = 0; int nh = 0; };
+struct PllSend { float* xd[kMaxTp] = {}; const unsigned* xseq = nullptr; size_t rank_off = 0, slot_floats = 0; unsigned slot_mask = 0; int nh = 0; };
 // merge the key splits 1..S-1 into split 0 (dst.o[0]): grid (NQ, m), HD threads
 __global__ void k_attn_merge(const __grid_constant__ AttnDst dst, int S, const PllSend ps = PllSend()) { QE_IDLE_PROBE_SITE;
     const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
@@ -4498,18 +4495,11 @@ __global__ void __launch_bounds__(128) k_qsa_dec(const float* __restrict__ qb, c
     } else
     if (threadIdx.x == 0) {
         const unsigned s = *xq.seq + 1;
-#ifdef QE_Q35
-        for (int ow = qown(p, kvh * HPG); ow < qown(p, kvh * HPG + HPG - 1); ow++)  // (the last owner: below)
-            if (GATE != 8 && ow != p.rank) for (unsigned ws_ = 0; (int)(qe_ld_acquire_sys(xq.flags[p.rank] + ow) - s) < 0;) { qe_wsleep(20); QE_WD_POLL(ws_, kWdQsaX, ow, s, qe_ld_acquire_sys(xq.flags[p.rank] + ow)); }
-        const int ow2 = qown(p, kvh * HPG + HPG - 1);
-#else
-        for (int hh = kvh * HPG; hh < kvh * HPG + HPG; hh += QPC(p)) {
-            const int ow = hh / QPC(p);
+        // every owner of a real head of this KV head's group (uneven ranges: a group can span two or three ranks)
+        for (int hh = kvh * HPG; hh < kvh * HPG + HPG; hh++) {
+            const int ow = q_owner(hh, p.ngpu);
             if (GATE != 8 && ow != p.rank) for (unsigned ws_ = 0; (int)(qe_ld_acquire_sys(xq.flags[p.rank] + ow) - s) < 0;) { qe_wsleep(20); QE_WD_POLL(ws_, kWdQsaX, ow, s, qe_ld_acquire_sys(xq.flags[p.rank] + ow)); }
         }
-        const int ow2 = (kvh * HPG + HPG - 1) / QPC(p);
-#endif
-        if (GATE != 8 && ow2 != p.rank) for (unsigned ws_ = 0; (int)(qe_ld_acquire_sys(xq.flags[p.rank] + ow2) - s) < 0;) { qe_wsleep(20); QE_WD_POLL(ws_, kWdQsaX, ow2, s, qe_ld_acquire_sys(xq.flags[p.rank] + ow2)); }
         s_s = s;
     }
     __syncthreads();
@@ -4517,16 +4507,16 @@ __global__ void __launch_bounds__(128) k_qsa_dec(const float* __restrict__ qb, c
     uint32_t qa[HD / 16][4];
     {
         auto qrow = [&](int h) -> const float* {
-            const int owner = qown(p, h);
+            const int owner = q_owner(h, p.ngpu);
             return owner == p.rank ? qb + ((size_t)t * (NQ + 4) + h) * HD
-                                   : xq.recv[p.rank] + (((size_t)(s_s & (XSLOT - 1)) * p.ngpu + owner) * XROWS + t) * qper(p) + (h - qbeg(p, owner)) * HD;
+                                   : xq.recv[p.rank] + (((size_t)(s_s & (XSLOT - 1)) * p.ngpu + owner) * XROWS + t) * qper(p) + (h - q_begin(owner, p.ngpu)) * HD;
         };
         auto qrow16 = [&](int h) -> const __half* {  // fp16 rows of a peer (nullptr: own head, fp32)
-            const int owner = qown(p, h);
+            const int owner = q_owner(h, p.ngpu);
             if (qll) return owner == p.rank ? nullptr : qls + (h - kvh * HPG) * HD;  // (shared memory; [qfn4-xllq3] group order)
             return owner == p.rank || !q16 ? nullptr
                  : reinterpret_cast<const __half*>(xq.recv[p.rank] + ((size_t)(s_s & (XSLOT - 1)) * p.ngpu + owner) * XROWS * qper(p)) +
-                       (size_t)t * qper(p) + (h - qbeg(p, owner)) * HD;
+                       (size_t)t * qper(p) + (h - q_begin(owner, p.ngpu)) * HD;
         };
         const int h0 = kvh * HPG + g, h1 = kvh * HPG + g + 8;
         const float* q0 = qrow(h0);
@@ -9090,4 +9080,129 @@ __global__ void k_possub(int* __restrict__ out, const int* __restrict__ pos, int
     for (int i = threadIdx.x; i < n; i += blockDim.x) out[i] = *pos + i * DECM;  // ([scale-m64] DECM-row sub-chunks)
 }
 
+// (moved out of flash_batch.cuh so the stand-alone unit tests can include it: batch.cuh needs flash.cu's
+// Worker helpers and is not self-contained)
+// [scale-s16] a thread's 8 state values of a slot: fp32 storage, or fp16 storage (FLASH_STATE16) widened to fp32 here
+template <int S16>
+__device__ __forceinline__ void s_load8(const float* base, size_t off, float s[8]) {
+    if constexpr (S16) {
+        const uint4 u = *reinterpret_cast<const uint4*>(reinterpret_cast<const __half*>(base) + off);
+        const __half2* h = reinterpret_cast<const __half2*>(&u);
+#pragma unroll
+        for (int i = 0; i < 4; i++) { const float2 f = __half22float2(h[i]); s[2 * i] = f.x; s[2 * i + 1] = f.y; }
+    } else {
+        const float4 a = *reinterpret_cast<const float4*>(base + off), b = *reinterpret_cast<const float4*>(base + off + 4);
+        s[0] = a.x; s[1] = a.y; s[2] = a.z; s[3] = a.w; s[4] = b.x; s[5] = b.y; s[6] = b.z; s[7] = b.w;
+    }
+}
+// [scale-s16] stochastic rounding to fp16 (FLASH_STATE16=2): round up with probability (x - down) / (up - down), the
+// uniform from a counter hash (bit-exact run to run); slow-decay heads then keep their expected decay instead of
+// freezing below half an ulp (review M2)
+__device__ __forceinline__ unsigned sr_hash(unsigned x) {
+    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+    return x;
+}
+__device__ __forceinline__ __half sr_half(float x, unsigned h) {
+    x = s16_sat(x);
+    const __half lo = __float2half_rd(x), hi = __float2half_ru(x);
+    const float l = __half2float(lo), u = __half2float(hi);
+    if (u == l) return lo;
+    const float pr = (x - l) / (u - l);
+    return (float)(h >> 8) * (1.f / 16777216.f) < pr ? hi : lo;
+}
+template <int S16>
+__device__ __forceinline__ void s_store8(float* base, size_t off, const float s[8], unsigned seed = 0) {
+    if constexpr (S16 == 2) {
+        uint4 u;
+        __half* h = reinterpret_cast<__half*>(&u);
+#pragma unroll
+        for (int i = 0; i < 8; i++) h[i] = sr_half(s[i], sr_hash(seed ^ (unsigned)(off + i) * 0x9E3779B9u));
+        *reinterpret_cast<uint4*>(reinterpret_cast<__half*>(base) + off) = u;
+    } else if constexpr (S16) {
+        uint4 u;
+        __half2* h = reinterpret_cast<__half2*>(&u);
+#pragma unroll
+        for (int i = 0; i < 4; i++)  // (review L1: saturate at the fp16 range, never inf)
+            h[i] = __floats2half2_rn(s16_sat(s[2 * i]), s16_sat(s[2 * i + 1]));
+        *reinterpret_cast<uint4*>(reinterpret_cast<__half*>(base) + off) = u;
+    } else {
+        *reinterpret_cast<float4*>(base + off) = make_float4(s[0], s[1], s[2], s[3]);
+        *reinterpret_cast<float4*>(base + off + 4) = make_float4(s[4], s[5], s[6], s[7]);
+    }
+}
+// k_dn_rec_d per segment (grid (vl, 16, nseg)): the slot's state, deferred-commit buffers and step counter
+template <int S16 = 0>
+__global__ void __launch_bounds__(128) k_dn_rec_b(const float* __restrict__ cv, int ch, int kl, int vl, int k_first,
+                                                  int v_first, const float* __restrict__ ab, const float* __restrict__ A,
+                                                  const float* __restrict__ dtb, float* const* __restrict__ tS,
+                                                  float* const* __restrict__ tp, const int* __restrict__ rslot,
+                                                  const int* __restrict__ bpn, const unsigned* __restrict__ stepcs,
+                                                  float* __restrict__ o, const int* __restrict__ srow) { QE_IDLE_PROBE_SITE;
+    // [qfn-gdn-bank] q / k rows padded: lane group (t & 15) reads its 8 entries at a 12-float stride (was 8: a 2-4-way
+    // shared-memory bank conflict on the 16 lane groups); same values, same order
+    __shared__ __align__(16) float qs[16 * 12], ks[16 * 12];
+    __shared__ float red[32];
+    const int hv = blockIdx.x, cg = blockIdx.y, sg = blockIdx.z, t = threadIdx.x;
+    const int r0 = srow[sg], rps = srow[sg + 1] - r0, slot = rslot[r0];
+    const int col = cg * 8 + (t >> 4), kb = (t & 15) * 8, kbp = (t & 15) * 12;
+    const int kh = (v_first + hv) / (LNV / LNK) - k_first;
+    const unsigned par = stepcs[slot] & 1u;
+    float* pend = tp[slot];
+    const float* pold = pend + (size_t)(1u - par) * MAXP * vl * DREC;
+    float* pnew = pend + (size_t)par * MAXP * vl * DREC;
+    const size_t soff = ((size_t)hv * 128 + col) * 128 + kb;
+    float s[8];
+    s_load8<S16>(tS[slot], soff, s);  // [scale-s16]
+    const int n = bpn[sg];
+    for (int r = 0; r < n; r++) {
+        const float* pr = pold + ((size_t)r * vl + hv) * DREC;
+        const float beta = pr[256], decay = pr[257];
+        float mem = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; i++) { s[i] *= decay; mem += s[i] * pr[kb + i]; }
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) mem += __shfl_xor_sync(0xffffffffu, mem, off);
+        const float delta = (pr[128 + col] - mem) * beta;
+#pragma unroll
+        for (int i = 0; i < 8; i++) s[i] += pr[kb + i] * delta;
+    }
+    s_store8<S16>(tS[slot], soff, s, stepcs[slot] * 0x632BE5ABu ^ (unsigned)((size_t)tS >> 3) * 0x85EBCA77u);  // (review r2 L1: no slot in the seed)
+    const float Ah = A[hv], dt = dtb[hv];
+    for (int rr = 0; rr < rps; rr++) {
+        const int r = r0 + rr;
+        const float* row = cv + (size_t)r * ch;
+        const float q = row[kh * 128 + t], k = row[kl * 128 + kh * 128 + t];
+        const float qq = block_sum<128>(q * q, red), kk = block_sum<128>(k * k, red);
+        qs[DNP(t)] = q * rsqrtf(qq + 1e-6f) * rsqrtf(128.f);
+        ks[DNP(t)] = k * rsqrtf(kk + 1e-6f);
+        __syncthreads();
+        const float b = ab[(size_t)r * dn_ab_ld(vl) + hv], a = ab[(size_t)r * dn_ab_ld(vl) + vl + hv];
+        const float beta = sigm(b);
+        const float xa = a + dt;
+        const float spl = xa > 20.f ? xa : log1pf(__expf(xa));
+        const float decay = __expf(Ah * spl);
+        const float v = row[2 * kl * 128 + hv * 128 + col];
+        {
+            float* pw = pnew + ((size_t)rr * vl + hv) * DREC;
+            if (cg == 0) {
+                pw[t] = ks[DNP(t)];
+                if (t == 0) { pw[256] = beta; pw[257] = decay; }
+            }
+            if ((t & 15) == 0) pw[128 + col] = v;
+        }
+        float mem = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; i++) { s[i] *= decay; mem += s[i] * ks[kbp + i]; }
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) mem += __shfl_xor_sync(0xffffffffu, mem, off);
+        const float delta = (v - mem) * beta;
+        float out = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; i++) { s[i] += ks[kbp + i] * delta; out += s[i] * qs[kbp + i]; }
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) out += __shfl_xor_sync(0xffffffffu, out, off);
+        if ((t & 15) == 0) o[((size_t)r * vl + hv) * 128 + col] = out;
+        __syncthreads();
+    }
+}
 }  // namespace flash

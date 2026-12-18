@@ -1,6 +1,6 @@
 #pragma once
 #include "../kernels/fzar.cuh"
-// Qwen3.8-Flash-Next (qwen4_exp) decode engine for 2 or 3 GPUs: EP experts, TP GDN / QSA heads, QSA KV split by
+// Qwen3.8-Flash-Next (qwen4_exp) decode engine for 2 to 5 GPUs: EP experts, TP GDN / QSA heads, QSA KV split by
 // token position across the cards (each card owns `own` of every `period` positions), hyper-connection
 // residual 4 x 2560 replicated in fp32.
 #include "../gpu_others.h"
@@ -36,6 +36,7 @@
 #include "../safetensors.h"
 #include "graph_oom.h"
 #include <sys/stat.h>
+#include "checkpoint.h"  // WeightFormat / Checkpoint facade (INT4 / INT8 checkpoints)
 
 // [q35-mtpft] tuned MTP weights over the checkpoint's (same tensor names, BF16; tools/q35_mtp_train.py): opened last
 // with shadow on. FLASH_MTP_FT=<file>; default <model>/mtp_ft.safetensors when the file exists; FLASH_MTP_FT=0: off
@@ -297,6 +298,9 @@ inline double kv_layer_tok_bytes() { return (double)NKV * 2 * (kv_hb() + 4 * kv_
 inline double kv_ram_tok_bytes() { return (double)KV_LAYERS * kv_layer_tok_bytes(); }
 // the pool the host-RAM plan gives (tokens, host_budget.h; < 0: FLASH_KV_RAM_TOKENS as asked); set before the Workers are made
 void set_kv_ram_plan(long long tokens);
+// FLASH_KV=ram under a pipeline (FLASH_KV_PP): the worst stage_nq over the plan's bounds, so every rank sizes the
+// same pool rows (set with the bounds, before the Workers are made; 0: no clamp, the rank sizes on its own nq_own)
+void set_kv_worst_nq(int n);
 extern LoadDrop g_load_drop;  // load-time page cache of the layer files (safetensors.h), set up by qe_create
 long long kv_ram_plan();
 // YaRN RoPE scaling (opt-in; model card: rope_type yarn, factor 4.0, original_max_position_embeddings 262144):
@@ -333,13 +337,13 @@ void set_host_link_gbps(double gbps);
 double host_link_gbps();
 long long oom_reserve_mb();  // FLASH_OOM_RESERVE_MB (64), 0 = off
 double yarn_factor();        // 0: off
-// ranks: 2, 3 or 4 (every split below divides: 24 QSA q heads, 48 DeltaNet value / 16 key heads, 512-position KV
-// ownership per period of 512 x ngpu positions), or 1: a pipeline stage (FLASH_PAR=pp / pp_prefill, pp_plan.h) that
-// holds whole layers [l0, l1) of the trunk; its collectives are local and its exchanges no-ops. PP x TP
-// (FLASH_PAR=pptp): a pipeline stage of 2 or 3 ranks, each holding its TP slice of the stage's layers [l0, l1).
-// tensor-parallel ranks at most: the comm layer's per-rank arrays (Comm::dev[4], pull mask 4 bits per rank) and the
-// QSA / row exchanges hold 4
-constexpr int kMaxTp = 4;
+// ranks: 1 (a pipeline stage, FLASH_PAR=pp / pp_prefill, pp_plan.h, whole layers [l0, l1) of the trunk; its
+// collectives are local and its exchanges no-ops), or 2 to kCommMaxRanks (6) tensor-parallel ranks. PP x TP
+// (FLASH_PAR=pptp): a pipeline stage of up to kMaxGroupTp ranks, each holding its TP slice of the stage's layers.
+// The QSA q heads (24) and DeltaNet heads (48 value / 16 key) no longer divide evenly at 5 ranks: the plan assigns
+// ranges by value (q_begin / q_end, v_begin / v_end) and every exchange slot is sized to q_capacity(), so the
+// slots have one stride; padding never participates in attention.
+constexpr int kMaxTp = kCommMaxRanks;
 static_assert(sizeof(((Comm*)nullptr)->dev) / sizeof(int) >= kMaxTp, "Comm holds kMaxTp ranks");
 // the C API's FLASH_PAR=pp start-up: device lookup drafts off in this process (not on the stages)
 extern std::atomic<bool> g_lookup_off;
@@ -362,6 +366,20 @@ struct Plan {
     int voc0 = 0, voc1 = 0; // lm_head rows
     int period = 1536, own0 = 0, own = 512;  // KV positions p with (p % period) in [own0, own0 + own)
 };
+// QSA q heads of rank g of n ranks: uneven ranges (24 heads over 5 ranks -> 4, 5, 5, 5, 5). q_owner inverts the
+// split (the rank that owns head h); q_capacity sizes the exchange slots uniformly (the largest range, 5 at n = 5),
+// so every peer's slot stride is the same and only real heads are copied, read or summed.
+__host__ __device__ inline constexpr int q_begin(int g, int n) { return NQ * g / n; }
+__host__ __device__ inline constexpr int q_end(int g, int n) { return NQ * (g + 1) / n; }
+__host__ __device__ inline constexpr int q_count(int g, int n) { return q_end(g, n) - q_begin(g, n); }
+__host__ __device__ inline constexpr int q_owner(int h, int n) { return ((h + 1) * n - 1) / NQ; }
+__host__ __device__ inline constexpr int q_capacity(int n) { return (NQ + n - 1) / n; }
+// DeltaNet: value heads [v_begin, v_end) of rank g and the key heads they use (LNV / LNK value heads per key head,
+// key heads shared at rank boundaries as they are at 3 ranks)
+__host__ __device__ inline constexpr int v_begin(int g, int n) { return LNV * g / n; }
+__host__ __device__ inline constexpr int v_end(int g, int n) { return LNV * (g + 1) / n; }
+__host__ __device__ inline constexpr int k_begin(int g, int n) { return v_begin(g, n) / (LNV / LNK); }
+__host__ __device__ inline constexpr int k_end(int g, int n) { return (v_end(g, n) - 1) / (LNV / LNK) + 1; }
 // weights: relative share of expert groups per card (e.g. 176,160,176)
 std::vector<Plan> make_plan(int ngpu, const std::vector<double>& group_weights);
 // pipeline stages: one 1-rank plan per stage, stage s holding trunk layers [bounds[s], bounds[s + 1]) (pp_plan.h);
@@ -402,12 +420,11 @@ constexpr size_t GRP_BYTES4 = GG_Q + GG_S + GD_Q + GD_S;
 constexpr size_t GG_H = GG_Q / 2, GD_H = GD_Q / 2;
 constexpr size_t I6_GH_OFF = GRP_BYTES4;             // gate_up high bits: from the group start (= MoeJob::gq)
 constexpr size_t I6_DH_OFF = GD_Q + GD_S + GG_H;     // down high bits: from MoeJob::dq (= start + GG_Q + GG_S)
-#ifdef QE_Q35
-// [q35-int6] the group size is the checkpoint's (QE_Q35 only; the Flash-Next build keeps the constexpr): INT4 / NF4
-// groups GRP_BYTES4, INT6 groups (checkpoint format "int6", tools/q35_int6_build.py) = the INT4 group bytes (low nibbles,
-// same layout and offsets) + the high-bit planes of gate_up (GG_H) and down (GD_H) behind them. One size per process,
-// set once from the checkpoint before anything is sized (ckpt_format_init); device code reads c_grp_bytes (set per card
-// by set_grp_bytes_dev before the first group is loaded or viewed)
+// [q35-int6] the group size is the checkpoint's: INT4 / NF4 groups GRP_BYTES4, INT6 groups (QE_Q35, checkpoint format
+// "int6", tools/q35_int6_build.py) = the INT4 bytes + the high-bit planes of gate_up (GG_H) and down (GD_H); INT8
+// checkpoints (tools/quant_int8.py) carry 998,400 B groups (ExpertLayout<8>). One size per process, set once from the
+// checkpoint before anything is sized (ckpt_format_init); device code reads c_grp_bytes (set per card by
+// set_grp_bytes_dev before the first group is loaded or viewed)
 constexpr size_t GRP_BYTES6 = GRP_BYTES4 + GG_H + GD_H;
 inline size_t g_grp_bytes = GRP_BYTES4;
 // [q35-int6-rev L4] c_grp_bytes is per translation unit (no RDC) and only flash.cu's copy is set (set_grp_bytes_dev), so
@@ -422,14 +439,31 @@ static __constant__ size_t c_grp_bytes = GRP_BYTES4;
 #else
 #define GRP_BYTES (g_grp_bytes)
 #endif
-#else
-constexpr size_t GRP_BYTES = GG_Q + GG_S + GD_Q + GD_S;
+template<int Bits> struct ExpertLayout {
+    static_assert(Bits == 4 || Bits == 8);
+    static constexpr size_t gate_q = (size_t)2 * GRP * H * Bits / 8;
+    static constexpr size_t gate_s = GG_S;
+    static constexpr size_t down_q = (size_t)H * GRP * Bits / 8;
+    static constexpr size_t down_s = GD_S;
+    static constexpr size_t gs = gate_q;
+    static constexpr size_t dq = gs + gate_s;
+    static constexpr size_t ds = dq + down_q;
+    static constexpr size_t bytes = ds + down_s;
+};
+#ifndef QE_Q35  // the Flash-Next dims this engine serves (H 2560, GRP 128); the Qwen4 build sizes its own groups
+static_assert(ExpertLayout<4>::bytes == GRP_BYTES4);
+static_assert(ExpertLayout<8>::bytes == 998400);
 #endif
+// the expert group size a checkpoint's weight format carries (planning arithmetic; not device code)
+inline double weight_group_bytes(WeightFormat f) { return f == WeightFormat::Int8 ? (double)ExpertLayout<8>::bytes : (double)ExpertLayout<4>::bytes; }
+// the 128-wide expert group size of an opened checkpoint format: the host RAM plan and the pipeline planner size
+// the experts with it (INT8 groups are 998,400 B, not the INT4 506,880 B)
+inline size_t group_bytes(WeightFormat format) { return format == WeightFormat::Int8 ? ExpertLayout<8>::bytes : ExpertLayout<4>::bytes; }
 constexpr int MAXJOB = 896;              // job lists: at least this (3 cards: >= the groups of any card, 2565 x 0.34 + margin);
                                          // a card with more local groups (2 cards: ~1283) sizes them by plan_groups
 constexpr int PF_SHJ = 64;               // prefill: rows per shared-expert job (the shared expert sees every row)
 constexpr int MAXJOB_PF = 3072;  // prefill jobs: (expert, 64-row chunk, local group) <= 896 + 2 x rows x 11 / 64 (4096 rows)
-struct MoeJob {            // device descriptor of one local expert group
+struct MoeJob {            // device descriptor of one local expert group (scales: __half for INT4, bf16 for W8)
     const uint4* gq; const __half* gs;
     const uint4* dq; const __half* ds;
 };
@@ -457,6 +491,7 @@ __device__ __forceinline__ const char* grp_ptr(const char* groups, int li, int n
     return reinterpret_cast<const char*>(p & ~(uintptr_t)1);
 }
 #endif
+
 // [q35-nf4] checkpoint format "nf4" (Qwen4 build only, tools/q35_nf4_build.py): routed experts NF4 (same group bytes,
 // kernels WF 1, gemv_h16.cuh xh_dequant_nf4) and the shared expert INT8 g128 from its BF16 tensors at load. An INT8
 // shared-expert group is one record of SH8_BYTES in the W8 layout (gate_up 256 GLU-interleaved rows x H, then down
@@ -501,6 +536,14 @@ __device__ __forceinline__ MoeJob grp_job(const char* groups, int li, int ndev, 
     (void)gmap; (void)shg;
 #endif
     const char* b = grp_ptr(groups, li, ndev, ct, coldcnt);
+    if (GRP_BYTES == ExpertLayout<8>::bytes) {  // INT8 checkpoint: W8 layout, bf16 scales; bit 0 tags the group for
+        // the WF 1 record path (job_s8, gemv_h16.cuh), as an INT8 shared-expert record does
+        jb.gq = reinterpret_cast<const uint4*>(reinterpret_cast<uintptr_t>(b) | 1);
+        jb.gs = reinterpret_cast<const __half*>(b + ExpertLayout<8>::gs);
+        jb.dq = reinterpret_cast<const uint4*>(b + ExpertLayout<8>::dq);
+        jb.ds = reinterpret_cast<const __half*>(b + ExpertLayout<8>::ds);
+        return jb;
+    }
     jb.gq = reinterpret_cast<const uint4*>(b);
     jb.gs = reinterpret_cast<const __half*>(b + GG_Q);
     jb.dq = reinterpret_cast<const uint4*>(b + GG_Q + GG_S);
@@ -547,6 +590,7 @@ struct Layer {
     W8 router8;            // the same INT8 g128 (default: KL at the BF16 floor)
     char* groups = nullptr;   // local expert groups, stride GRP_BYTES (device: indices < ndev)
     char* hgroups = nullptr;  // cold groups in mapped pinned host memory (indices >= ndev): the full host copy
+    W8 ple_key8, ple_val8;    // PLE key / value INT8 g128 (INT8 checkpoints; the Qwen4 NF4 route loads them too)
     char* hgroups_h = nullptr;  // the same, host address
     // shared expert views (mode A stage, Worker::set_views): the cold groups have no own host copy; csrc[j] is cold
     // group j's address for the kernels (host-mapped, or a peer card's VRAM), csrc_h[j] the copy source (the same under
@@ -558,13 +602,11 @@ struct Layer {
     std::vector<int> cexp;    // expert of every cold group
     std::vector<int> cgk;     // [disk-tier-r3] group index k (expert x NGRP + group) of every cold group
     int* gmap = nullptr;      // device [513][5]: local group index or -1 (QE_Q35: + the INT8 shared-expert record pointers, kGmapBytes)
+    int wf = 0;               // expert group format of the layer: 0 INT4, 1 INT8 / NF4 (W8 records), 4 INT6, 5 kf
 #ifdef QE_Q35
-    int wf = 0;               // [q35-nf4] expert group format of the layer: 0 INT4, 1 NF4 routed, 4 INT6 routed ([q35-int6]),
-                              // 5 kf routed ([q35-kf]) (+ INT8 shared records)
     bool shr = false;         // [q35-nf4-lite] the shared expert as INT8 records (A-NF4); false with wf 1: NF4 groups in slots
     char* sh8[NGRP] = {};     // [q35-nf4] the INT8 shared-expert records this worker loaded itself (gmap may also point at
                               // a same-card TP rank's records: views)
-    W8 ple_key8, ple_val8;    // [q35-nf4] PLE key / value INT8 g128 from BF16 tensors (else ple_key / ple_val INT4)
 #endif
     int* stats = nullptr;     // routing counts per expert (FLASH_STATS)
     // PLE (layer 1)
@@ -637,13 +679,28 @@ inline std::string ckpt_dims_mismatch(const SafeTensors& st) {
 // [q35-int6] the checkpoint's expert format (layer 0 carries mlp.experts.gate_up_proj.weight_hi: INT6 groups,
 // tools/q35_int6_build.py); ckpt_format_init sets the process's group size before any worker sizes its memory
 inline bool ckpt_int6(const SafeTensors& st) { return st.has("model.language_model.layers.0.mlp.experts.gate_up_proj.weight_hi"); }
+// an INT8 checkpoint (tools/quant_int8.py): the expert groups are int8 g128, 998,400 B per 128-wide group
+// (ExpertLayout<8>) instead of the INT4 506,880 B; the body probe ckpt_int8 lives in checkpoint.h, next to the
+// width discriminator the scan route applies to the same tensors
+inline bool& g_int8() { static bool b = false; return b; }
 inline void ckpt_format_init(const SafeTensors& st) {
+    g_int8() = ckpt_int8(st);
 #ifdef QE_Q35
     g_grp_bytes = ckpt_int6(st) ? GRP_BYTES6 : GRP_BYTES4;
 #else
-    (void)st;
+    g_grp_bytes = g_int8() ? ExpertLayout<8>::bytes : GRP_BYTES4;
 #endif
 }
+// [qfn-ple-w8] the PLE key / value launcher route (Worker::ple, Worker::ple_b): picked by the loaded weights,
+// never by a build flag. An INT8 checkpoint (ckpt_int8) loads the PLE projections into ple_key8 / ple_val8 only
+// (load_layer): the W4 pair stays the default W4 (q null, n = k = 0). The guard that was here as #ifdef QE_Q35
+// compiled the W8 branch out of the qflash / flash_run targets (QE_Q35 is only on the *_q35 targets), so those
+// runtimes dispatched the INT8 checkpoint to the empty W4: gemm_w4 launches rb = (n + 31) / 32 = 0 blocks
+// (gemm.cu gemm_cfg) and gemv_w4h tiles = n / 16 = 0 (gemv.cu): a zero-block grid is cudaErrorInvalidValue,
+// caught by the next PCHK (the "after ple" of the TP6 micro-window). Same fix as 820eef9 on vision/pptp-int8-v2.
+// The sentinel tests/flash_ple_route_unit.cu pins this table and the ngpu = 6 plan on the CPU.
+enum class PleRoute { W8, W4Gemm, W4Gemv };  // W8: rows8 (m > 8) / gemv_w8; W4Gemm: prefill gemm_w4; W4Gemv: gemv_w4h
+inline PleRoute ple_route(const W8& key8, bool pf) { return key8.q ? PleRoute::W8 : (pf ? PleRoute::W4Gemm : PleRoute::W4Gemv); }
 constexpr int NGRAM_Q8_ROW = PLE_DIM + 2;  // INT8 n-gram row: 160 int8, then the fp16 scale (x = q * scale); the
                                            // largest quantized row, so also the staging slot size
 struct HostTables {        // shared by the workers (host memory)
@@ -871,6 +928,14 @@ public:
     // rows of a prefill batch whose buffers never take memory from the expert cache (the rest of pf_batch() is
     // borrowed from it for the batch, prefill-r3)
     int pf_batch_base() const { return pfbn_base_; }
+    // a prefill batch takes the expert cache's lent tails (bt_want_, reclaimed by the following ec_tick): rows past
+    // the base buffer always do; an INT8 batch staged by the copy engine also does while the ring extension lives in
+    // cache slots, so the staging gets the whole ring (pfs_full_) instead of running capped through pfs_cap0_.
+    // (the INT8 test reads main's process-global format, g_int8(): ckpt_format_init set it from the opened body;
+    // the served line's per-worker WeightFormat parameter was replaced by main's design, the policy is ours)
+    static bool prefill_borrow_tails(int n, int base, bool staged, bool extension_lent) {
+        return n > base || (g_int8() && staged && extension_lent);
+    }
     // rows of the next prefill batch with r rows left and batches of up to B rows: nominal B - PFM (a tail of <= PFM
     // rows joins the last one); with big batches (B > pf_batch_base()) the last two are balanced when the plain split
     // would leave a tail of <= pf_batch_base() rows and both halves can be big: a small
@@ -1689,9 +1754,9 @@ private:
     // of a device ring two layers ahead; the prefill MoE of that layer reads them through pfs_tab_d_ (ring addresses)
     // sequence-parallel HC in prefill (hcsp_ok): each card runs the hyper-connection reads only on its own rows of
     // every chunk (the rows its all-reduce reduces) and all-gathers x / xh, instead of HC on all rows on every card
-    char* agdst_[3][4] = {};      // [x, xh, R][rank] batch-row arrays of every card
-    unsigned *agflags_ = nullptr, *agseq_ = nullptr, *agscnt_ = nullptr;  // [2 channels][4 senders], [2], [2][4]
-    unsigned* agpf_[4] = {};      // every card's agflags_
+    char* agdst_[3][kMaxTp] = {};      // [x, xh, R][rank] batch-row arrays of every card
+    unsigned *agflags_ = nullptr, *agseq_ = nullptr, *agscnt_ = nullptr;  // [2 channels][kMaxTp senders], [2], [2][2 kMaxTp]
+    unsigned* agpf_[kMaxTp] = {};      // every card's agflags_
     float *sp_hu_ = nullptr, *sp_hss_ = nullptr, *sp_rinv_ = nullptr;
     __half* sp_hh_ = nullptr;
     unsigned long long* sp_det_ = nullptr;
@@ -1699,14 +1764,14 @@ private:
     // ch: protocol channel (one per stream); rr: [2 * rank] row range of every card (needed by the host-staged path)
     void row_ag(unsigned amask, int r0, int r1, cudaStream_t s, int ch, const int* rr = nullptr, int rowb0 = 0);
     // staged prefill transfers (comm_.xfer != kXferP2P, comm_select_path): pinned host staging of the row all-gather
-    // ([x, xh, R] regions of AG_CAP own rows) and of the QSA exchanges ([4 peers][XROWS][XPER] for q and partials), the
+    // ([x, xh, R] regions of AG_CAP own rows) and of the QSA exchanges ([ngpu peers][XROWS][xper] for q and partials), the
     // host-mapped flag words, the device outbox of the staged exchanges, and the exchange counters of the batch
     static constexpr int AG_CAP = ARU_MAX / 2 + 2;
     char* hag_h_ = nullptr;
     size_t hstage_b_ = 0;               // [q4-two-small-r2fix] bytes of hag_h_ + hx_ (release_failed_load's log)
-    unsigned* hagf_ = nullptr;          // [2 channels][data, ack][4 senders]
-    char* hag_p_[4] = {};
-    unsigned* hagf_p_[4] = {};
+    unsigned* hagf_ = nullptr;          // [2 channels][data, ack][kMaxTp senders]
+    char* hag_p_[kMaxTp] = {};
+    unsigned* hagf_p_[kMaxTp] = {};
     float* xouti_ = nullptr;  // CE: device outbox of the indexer-key exchange
     int xi_k_ = 0;            // indexer exchanges of the batch so far (staged slot parity)
     float *xout_ = nullptr, *xoutc_ = nullptr;  // device outboxes of q / partials
@@ -1715,9 +1780,9 @@ private:
     // exchange s precedes its flag of s + 1 on its stream; the sender writes slot s again only after that flag)
     float* hx_ = nullptr;
     unsigned *xsw_ = nullptr, *agw_ = nullptr;  // CE: sequence-number words copied into the peers' flags after the rows
-    unsigned* hxf_ = nullptr;           // [q, partials, indexer][4 senders]
-    float* hx_p_[4] = {};
-    unsigned* hxf_p_[4] = {};
+    unsigned* hxf_ = nullptr;           // [q, partials, indexer][kMaxTp senders]
+    float* hx_p_[kMaxTp] = {};
+    unsigned* hxf_p_[kMaxTp] = {};
     unsigned* xdummy_ = nullptr;        // flag words the send kernels of a staged exchange raise (the copies follow)
     bool xstage_ = false;               // inside a prefill batch (counters aligned by k_xpar_align)
     // [win] host staging without the copy engine (FLASH_XZC, _WIN32 only): bit 2 the row all-gather, bits 4 / 8 / 16
@@ -2379,11 +2444,11 @@ private:
     // consumers poll a flag in every block, from host-mapped words that was a PCIe read per block (k_qsa_comb16 4.3 ms
     // per 512-row chunk, 3 cards without P2P)
     unsigned *xflagd_ = nullptr, *xqflagd_ = nullptr, *xiflagd_ = nullptr;
-    unsigned* xpcnt_ = nullptr;  // k_xpull block counters [q 4][partials 4][indexer 4]
+    unsigned* xpcnt_ = nullptr;  // k_xpull block counters [q, partials, indexer][kMaxTp]
     // no peer access, direct exchange: pull the peers' rows into the device slot, point x's own slot / flags there
     void xpull(Xchg& x, int kind, int mr, size_t rowb, size_t per);
     unsigned *xflags_ = nullptr, *xseq_ = nullptr, *xdone_ = nullptr, *xscnt_ = nullptr, *xqscnt_ = nullptr, *xiscnt_ = nullptr;
-    float* xpr_[4] = {};
+    float* xpr_[kMaxTp] = {};
     bool qsa_a_ = false;
     bool agq_on_ = false;     // MoE input quantized + routed on the owner, compact rows gathered
     bool moe_pre_ = false;    // this moe() call's rows are quantized and routed already (gsel_ / gw_ / gsh_ at the rows)
@@ -2397,9 +2462,9 @@ private:
     W8 pf8(const W4& w);      // w expanded into w48_ (exact; null q: off, FLASH_W4PF8=0 or no scratch)
     float* xqrecv_ = nullptr;
     unsigned *xqflags_ = nullptr, *xqseq_ = nullptr, *xqdone_ = nullptr;
-    float* xqpr_[4] = {};
-    unsigned* xqpf_[4] = {};
-    unsigned* xpf_[4] = {};
+    float* xqpr_[kMaxTp] = {};
+    unsigned* xqpf_[kMaxTp] = {};
+    unsigned* xpf_[kMaxTp] = {};
     // decode collectives through host memory (comm_.dxfer == kXferHost, QE_DECODE_COMM): the decode / verify rows' QSA
     // q, partial and indexer exchanges (direct sends) land in pinned host-mapped slots + flags instead of the peers'
     // device memory, so no SM store crosses a peer link; prefill keeps the device slots (its own transfer path)
@@ -2416,8 +2481,8 @@ private:
     }
     float *xrecvH_ = nullptr, *xqrecvH_ = nullptr, *xirecvH_ = nullptr;
     unsigned *xflagsH_ = nullptr, *xqflagsH_ = nullptr, *xiflagsH_ = nullptr;
-    float *xprH_[4] = {}, *xqprH_[4] = {}, *xiprH_[4] = {};
-    unsigned *xpfH_[4] = {}, *xqpfH_[4] = {}, *xipfH_[4] = {};
+    float *xprH_[kMaxTp] = {}, *xqprH_[kMaxTp] = {}, *xiprH_[kMaxTp] = {};
+    unsigned *xpfH_[kMaxTp] = {}, *xqpfH_[kMaxTp] = {}, *xipfH_[kMaxTp] = {};
     // ... and the device pull slots of those host slots (bpx03#21): k_xpull copies the peers' rows once into device
     // memory and raises device flags, as without peer access, so the attention blocks do not each poll host flags and
     // read the rows over PCIe (plain cudaMalloc, freed in free_dhost; QE_HOST_XPULL=0: off)
@@ -2514,8 +2579,8 @@ private:
     int spos_ = 0;            // position of the device-side speculative loop
     float* xirecv_ = nullptr;
     unsigned *xiflags_ = nullptr, *xiseq_ = nullptr, *xidone_ = nullptr;
-    float* xipr_[4] = {};
-    unsigned* xipf_[4] = {};
+    float* xipr_[kMaxTp] = {};
+    unsigned* xipf_[kMaxTp] = {};
     float* iscore_ = nullptr;
     bool idx_gk_ = false;     // block-selection keys in global memory (k_idx_local<true>): a card's blocks exceed smem
     int *isel_ = nullptr, *insel_ = nullptr;

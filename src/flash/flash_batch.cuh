@@ -117,129 +117,7 @@ __global__ void k_dn_conv_b(const float* __restrict__ proj, int ld, int ch, cons
         h0 = h1; h1 = h2; h2 = x;
     }
 }
-// [scale-s16] a thread's 8 state values of a slot: fp32 storage, or fp16 storage (FLASH_STATE16) widened to fp32 here
-template <int S16>
-__device__ __forceinline__ void s_load8(const float* base, size_t off, float s[8]) {
-    if constexpr (S16) {
-        const uint4 u = *reinterpret_cast<const uint4*>(reinterpret_cast<const __half*>(base) + off);
-        const __half2* h = reinterpret_cast<const __half2*>(&u);
-#pragma unroll
-        for (int i = 0; i < 4; i++) { const float2 f = __half22float2(h[i]); s[2 * i] = f.x; s[2 * i + 1] = f.y; }
-    } else {
-        const float4 a = *reinterpret_cast<const float4*>(base + off), b = *reinterpret_cast<const float4*>(base + off + 4);
-        s[0] = a.x; s[1] = a.y; s[2] = a.z; s[3] = a.w; s[4] = b.x; s[5] = b.y; s[6] = b.z; s[7] = b.w;
-    }
-}
-// [scale-s16] stochastic rounding to fp16 (FLASH_STATE16=2): round up with probability (x - down) / (up - down), the
-// uniform from a counter hash (bit-exact run to run); slow-decay heads then keep their expected decay instead of
-// freezing below half an ulp (review M2)
-__device__ __forceinline__ unsigned sr_hash(unsigned x) {
-    x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
-    return x;
-}
-__device__ __forceinline__ __half sr_half(float x, unsigned h) {
-    x = s16_sat(x);
-    const __half lo = __float2half_rd(x), hi = __float2half_ru(x);
-    const float l = __half2float(lo), u = __half2float(hi);
-    if (u == l) return lo;
-    const float pr = (x - l) / (u - l);
-    return (float)(h >> 8) * (1.f / 16777216.f) < pr ? hi : lo;
-}
-template <int S16>
-__device__ __forceinline__ void s_store8(float* base, size_t off, const float s[8], unsigned seed = 0) {
-    if constexpr (S16 == 2) {
-        uint4 u;
-        __half* h = reinterpret_cast<__half*>(&u);
-#pragma unroll
-        for (int i = 0; i < 8; i++) h[i] = sr_half(s[i], sr_hash(seed ^ (unsigned)(off + i) * 0x9E3779B9u));
-        *reinterpret_cast<uint4*>(reinterpret_cast<__half*>(base) + off) = u;
-    } else if constexpr (S16) {
-        uint4 u;
-        __half2* h = reinterpret_cast<__half2*>(&u);
-#pragma unroll
-        for (int i = 0; i < 4; i++)  // (review L1: saturate at the fp16 range, never inf)
-            h[i] = __floats2half2_rn(s16_sat(s[2 * i]), s16_sat(s[2 * i + 1]));
-        *reinterpret_cast<uint4*>(reinterpret_cast<__half*>(base) + off) = u;
-    } else {
-        *reinterpret_cast<float4*>(base + off) = make_float4(s[0], s[1], s[2], s[3]);
-        *reinterpret_cast<float4*>(base + off + 4) = make_float4(s[4], s[5], s[6], s[7]);
-    }
-}
-// k_dn_rec_d per segment (grid (vl, 16, nseg)): the slot's state, deferred-commit buffers and step counter
-template <int S16 = 0>
-__global__ void __launch_bounds__(128) k_dn_rec_b(const float* __restrict__ cv, int ch, int kl, int vl, int k_first,
-                                                  int v_first, const float* __restrict__ ab, const float* __restrict__ A,
-                                                  const float* __restrict__ dtb, float* const* __restrict__ tS,
-                                                  float* const* __restrict__ tp, const int* __restrict__ rslot,
-                                                  const int* __restrict__ bpn, const unsigned* __restrict__ stepcs,
-                                                  float* __restrict__ o, const int* __restrict__ srow) { QE_IDLE_PROBE_SITE;
-    // [qfn-gdn-bank] q / k rows padded: lane group (t & 15) reads its 8 entries at a 12-float stride (was 8: a 2-4-way
-    // shared-memory bank conflict on the 16 lane groups); same values, same order
-    __shared__ __align__(16) float qs[16 * 12], ks[16 * 12];
-    __shared__ float red[32];
-    const int hv = blockIdx.x, cg = blockIdx.y, sg = blockIdx.z, t = threadIdx.x;
-    const int r0 = srow[sg], rps = srow[sg + 1] - r0, slot = rslot[r0];
-    const int col = cg * 8 + (t >> 4), kb = (t & 15) * 8, kbp = (t & 15) * 12;
-    const int kh = (v_first + hv) / (LNV / LNK) - k_first;
-    const unsigned par = stepcs[slot] & 1u;
-    float* pend = tp[slot];
-    const float* pold = pend + (size_t)(1u - par) * MAXP * vl * DREC;
-    float* pnew = pend + (size_t)par * MAXP * vl * DREC;
-    const size_t soff = ((size_t)hv * 128 + col) * 128 + kb;
-    float s[8];
-    s_load8<S16>(tS[slot], soff, s);  // [scale-s16]
-    const int n = bpn[sg];
-    for (int r = 0; r < n; r++) {
-        const float* pr = pold + ((size_t)r * vl + hv) * DREC;
-        const float beta = pr[256], decay = pr[257];
-        float mem = 0.f;
-#pragma unroll
-        for (int i = 0; i < 8; i++) { s[i] *= decay; mem += s[i] * pr[kb + i]; }
-#pragma unroll
-        for (int off = 8; off > 0; off >>= 1) mem += __shfl_xor_sync(0xffffffffu, mem, off);
-        const float delta = (pr[128 + col] - mem) * beta;
-#pragma unroll
-        for (int i = 0; i < 8; i++) s[i] += pr[kb + i] * delta;
-    }
-    s_store8<S16>(tS[slot], soff, s, stepcs[slot] * 0x632BE5ABu ^ (unsigned)((size_t)tS >> 3) * 0x85EBCA77u);  // (review r2 L1: no slot in the seed)
-    const float Ah = A[hv], dt = dtb[hv];
-    for (int rr = 0; rr < rps; rr++) {
-        const int r = r0 + rr;
-        const float* row = cv + (size_t)r * ch;
-        const float q = row[kh * 128 + t], k = row[kl * 128 + kh * 128 + t];
-        const float qq = block_sum<128>(q * q, red), kk = block_sum<128>(k * k, red);
-        qs[DNP(t)] = q * rsqrtf(qq + 1e-6f) * rsqrtf(128.f);
-        ks[DNP(t)] = k * rsqrtf(kk + 1e-6f);
-        __syncthreads();
-        const float b = ab[(size_t)r * dn_ab_ld(vl) + hv], a = ab[(size_t)r * dn_ab_ld(vl) + vl + hv];
-        const float beta = sigm(b);
-        const float xa = a + dt;
-        const float spl = xa > 20.f ? xa : log1pf(__expf(xa));
-        const float decay = __expf(Ah * spl);
-        const float v = row[2 * kl * 128 + hv * 128 + col];
-        {
-            float* pw = pnew + ((size_t)rr * vl + hv) * DREC;
-            if (cg == 0) {
-                pw[t] = ks[DNP(t)];
-                if (t == 0) { pw[256] = beta; pw[257] = decay; }
-            }
-            if ((t & 15) == 0) pw[128 + col] = v;
-        }
-        float mem = 0.f;
-#pragma unroll
-        for (int i = 0; i < 8; i++) { s[i] *= decay; mem += s[i] * ks[kbp + i]; }
-#pragma unroll
-        for (int off = 8; off > 0; off >>= 1) mem += __shfl_xor_sync(0xffffffffu, mem, off);
-        const float delta = (v - mem) * beta;
-        float out = 0.f;
-#pragma unroll
-        for (int i = 0; i < 8; i++) { s[i] += ks[kbp + i] * delta; out += s[i] * qs[kbp + i]; }
-#pragma unroll
-        for (int off = 8; off > 0; off >>= 1) out += __shfl_xor_sync(0xffffffffu, out, off);
-        if ((t & 15) == 0) o[((size_t)r * vl + hv) * 128 + col] = out;
-        __syncthreads();
-    }
-}
+
 // k_dn_rec_b with the per-row q / k normalization, beta and decay precomputed by k_dn_qk (qk [m][2][kl][128], gb [m][2][vl]):
 // the row loop needs no block reductions or barriers (same formulas: bit-identical)
 template <int S16 = 0>
@@ -553,16 +431,13 @@ void Worker::ple_b(Layer& L, int li, int m, const int* srow, int nsg) {
     flush_y(m);
     float* key = gates_;
     float* val = proj_;
-#ifdef QE_Q35
-    if (L.ple_key8.q) {  // [q35-nf4] INT8 key / value
+    if (ple_route(L.ple_key8, false) == PleRoute::W8) {  // [q35-nf4] [qfn-ple-w8] INT8 key / value, by the loaded weight
         gemv_w8(L.ple_key8, pler_, H, key, RW, m, st_);
         gemv_w8(L.ple_val8, pler_, H, val, H, m, st_);
-    } else
-#endif
-    {
-    xh_pack(pler_, H, H, m, pleh_, H, st_);
-    gemv_w4h(L.ple_key, pleh_, H, key, RW, m, st_);
-    gemv_w4h(L.ple_val, pleh_, H, val, H, m, st_);
+    } else {
+        xh_pack(pler_, H, H, m, pleh_, H, st_);
+        gemv_w4h(L.ple_key, pleh_, H, key, RW, m, st_);
+        gemv_w4h(L.ple_val, pleh_, H, val, H, m, st_);
     }
     float* gv = proj2_;
     float* gvn = yd_;

@@ -1803,6 +1803,11 @@ __global__ void tile_w8_kernel(const int8_t* __restrict__ src, const bf16* __res
     if ((k & 127) == 0) s[((size_t)rt * (K >> 7) + (k >> 7)) * 16 + rr] = ssrc[(size_t)row * (K >> 7) + (k >> 7)];
 }
 
+// [qfn-int8-pp2tp3] the offset-binary tiling kernel (tile_w8_ob_kernel) and its repack_w8 wrapper left the library
+// with the conformidade to 2.4.0: main's tile_w8 above is kept byte-identical and the loader does the offset-binary
+// to two's-complement conversion on the host (flash.cu), so a second tiling kernel that main does not have was dead
+// weight in libqflash.so (maintainer rule: no reimplementation of kernels main already ships)
+
 // [q35-i4a-pf8] the INT4 W4 layout (repack_w4) -> the W8 layout (tile_w8) with the same codes (q in [-8, 7] as int8)
 // and the same group scales: exact. The scale layouts of W4 and W8 coincide ([16-row tile][group][16]), so the W8
 // matrix reuses w.s. One thread per W4 word (8 nibbles).

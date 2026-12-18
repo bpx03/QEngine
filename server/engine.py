@@ -238,7 +238,8 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
                     self.par["pptp"] = True
                 print(f"WARNING engine parallel-mode info is not valid JSON ({ex}); mode {self.par['mode']} from the "
                       f"raw text: {raw[:300]!r}", flush=True)
-        if self.par.get("mode") == "pp" and "pptp" in self.par:
+        # QE_PPTP_IMG=1 pairs with the engine's pptp image guard (src/flash/flash_capi.cpp): both flip together
+        if self.par.get("mode") == "pp" and "pptp" in self.par and env_str("QE_PPTP_IMG") != "1":
             self.caps["vision"] = False
             self.refused = {"vision": "image input is not supported with FLASH_PAR=pptp; run the server with "
                                       "FLASH_PAR=tp or pp"}

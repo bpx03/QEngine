@@ -143,13 +143,17 @@ add_dependencies(qe_w8q qe_build_id)
 target_include_directories(qe_w8q PRIVATE ${CMAKE_BINARY_DIR}/gen)  # INT8 g128 of a bf16 matrix with the engine kernel (convert_flash_next.py --int8)
 target_include_directories(qe_w8q PRIVATE src)
 target_link_libraries(qe_w8q PRIVATE CUDA::cudart CUDA::cuda_driver)
-add_executable(flash_run src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_main.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
+add_executable(flash_run src/flash/flash.cu src/flash/plan.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_main.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
+target_compile_definitions(flash_run PRIVATE QE_FLASH_WF=1)
 target_include_directories(flash_run PRIVATE src)
 target_link_libraries(flash_run PRIVATE CUDA::cudart CUDA::cuda_driver)
 target_include_directories(flash_run PRIVATE ${CMAKE_BINARY_DIR}/gen)
 add_dependencies(flash_run qe_build_id)
 # C API of the Flash-Next engine for the server (server/qe_capi.h tier 0)
-add_library(qflash SHARED src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_capi.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
+# [int8] the WF (weight-format) dispatch of the MoE kernels is main's own; the Flash-Next build enables it for INT8
+# checkpoints (L.wf 1), the Qwen4 build gets it from QE_Q35
+add_library(qflash SHARED src/flash/flash.cu src/flash/plan.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_capi.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
+target_compile_definitions(qflash PRIVATE QE_FLASH_WF=1)
 target_include_directories(qflash PRIVATE src)
 target_link_libraries(qflash PRIVATE CUDA::cudart CUDA::cuda_driver)
 target_include_directories(qflash PRIVATE ${CMAKE_BINARY_DIR}/gen)
@@ -160,9 +164,10 @@ if(WIN32)  # [win] Flash-Next targets: the C API of the DLL exported, psapi as f
     target_link_libraries(${t} PRIVATE psapi)
   endforeach()
 endif()
-# [qwen4-35b] Qwen4-35B-A3B: the same engine sources compiled with its dims (QE_Q35, src/flash/flash.h)
-add_executable(flash_run_q35 src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_main.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
-add_library(qflash_q35 SHARED src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_capi.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
+# [qwen4-35b] Qwen4-35B-A3B: the same engine sources compiled with its dims (QE_Q35, src/flash/flash.h); plan.cu too:
+# make_plan / plan_groups live there since 574b59d's port and every engine target calls them
+add_executable(flash_run_q35 src/flash/flash.cu src/flash/plan.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_main.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
+add_library(qflash_q35 SHARED src/flash/flash.cu src/flash/plan.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_capi.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
 foreach(t flash_run_q35 qflash_q35)
   target_compile_definitions(${t} PRIVATE QE_Q35=1)
   target_include_directories(${t} PRIVATE src ${CMAKE_BINARY_DIR}/gen)
@@ -179,13 +184,26 @@ endforeach()
 enable_testing()
 foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_order_unit pool_order_unit slot_policy_unit kv_disk_unit disk_eager_unit qfn_pp_plan_unit load_drop_unit host_pressure_unit w4_layout_unit
           env_unit graph_oom_unit guard_rule_unit host_budget_unit kv_evict_unit q8_layout_unit disk_tier_plan_unit disk_tier_ram_unit
-          ngram_rowcache_unit lk_budget_unit ring_fuzz_unit gemm_tune_key_unit ec_seed_unit)
+          ngram_rowcache_unit lk_budget_unit ring_fuzz_unit gemm_tune_key_unit ec_seed_unit flash_checkpoint_unit sidecar_unit
+          kvpp_gate_contract_unit conformidade_guards_unit mtp_manifest_contract_unit pp_int8_pricing_unit borrow_tails_unit qfn_int8_slot_down_unit qfn_rank_shared_unit)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.cpp)  # the Docker build stage has no tests/
     add_executable(${t} tests/${t}.cpp)
     target_include_directories(${t} PRIVATE src)
+    if(t STREQUAL kvpp_gate_contract_unit)  # the contract test reads the gated source (see the header of the test)
+      target_compile_definitions(${t} PRIVATE QE_FLASH_CAPI_SRC="${CMAKE_CURRENT_SOURCE_DIR}/src/flash/flash_capi.cpp")
+    endif()
+    if(t STREQUAL qfn_int8_slot_down_unit)
+      target_compile_definitions(${t} PRIVATE QE_FLASH_WF=1)
+    endif()
+    if(t STREQUAL conformidade_guards_unit OR t STREQUAL mtp_manifest_contract_unit OR t STREQUAL pp_int8_pricing_unit OR t STREQUAL borrow_tails_unit)  # the contract tests read the guarded sources (see their headers)
+      target_compile_definitions(${t} PRIVATE QE_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src")
+    endif()
     add_test(NAME ${t} COMMAND ${t})
-    if(t STREQUAL load_drop_unit OR t STREQUAL w4_layout_unit)
+    if(t STREQUAL load_drop_unit OR t STREQUAL w4_layout_unit OR t STREQUAL flash_checkpoint_unit)
       target_sources(${t} PRIVATE src/safetensors.cpp)
+    endif()
+    if(t STREQUAL qfn_int8_slot_down_unit OR t STREQUAL qfn_rank_shared_unit)  # the source contract tests read the guarded sources at run time (see their headers)
+      target_compile_definitions(${t} PRIVATE QE_SRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/src")
     endif()
     # ([disk-tier-r45fix] review N7: the disk-tier units start std::threads too)
     # ([q4-two-small-r2fix] qfn_pp_plan_unit: the two-rank gate rows; [q4-two-small-r3] disk_tier_plan_unit: the ranks' meeting)
@@ -217,6 +235,25 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/d8_unit.cpp)
   set_tests_properties(d8_unit PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
+# [qfn-int8-pp2tp3] the INT8 numerics unit (packing mapping after the host offset-binary flip, gemv_w8, the INT8 MoE
+# decode legs): needs a CUDA card at run time (exit 77 = skipped without one), compiled always. The Docker test stage
+# has no GPU: it builds this target but keeps it out of the ctest run (like vmm_range_unit/d8_unit), so the CPU gate
+# stays green and the run is reserved for the GPU window. Links qflash for the host wrappers (tile_w8, gemv_w8).
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_int8_unit.cu AND NOT WIN32)
+  add_executable(flash_int8_unit tests/flash_int8_unit.cu)
+  target_include_directories(flash_int8_unit PRIVATE src ${CMAKE_BINARY_DIR}/gen)
+  target_link_libraries(flash_int8_unit PRIVATE qflash CUDA::cudart CUDA::cuda_driver)
+  add_test(NAME flash_int8_unit COMMAND flash_int8_unit)
+  set_tests_properties(flash_int8_unit PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
+  # five/six-rank fixture (TP5 / TP6): the uneven head splits, the padded exchange slots and the multi-sender QSA
+  # combine (GPU window: exit 77 = fewer cards than ranks, like flash_int8_unit; --ranks 6 runs the six-rank plan)
+  add_executable(flash_tp5_unit tests/flash_tp5_unit.cu)
+  target_include_directories(flash_tp5_unit PRIVATE src ${CMAKE_BINARY_DIR}/gen)
+  target_link_libraries(flash_tp5_unit PRIVATE qflash CUDA::cudart CUDA::cuda_driver)  # make_plan / plan_groups
+  add_test(NAME flash_tp5_unit COMMAND flash_tp5_unit)
+  set_tests_properties(flash_tp5_unit PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
+endif()
+
 # GLM-5.3-Flash engine; only where src/glm is present
 # [win] not on Windows: GCC-only flags (-mtune), cuBLAS not in the Windows toolkit set, no Windows GLM target
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/glm/glm.cu AND NOT WIN32)
@@ -239,4 +276,32 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/glm/glm.cu AND NOT WIN32)
   target_compile_definitions(qglm PRIVATE GLM_SRC_DIR="${CMAKE_SOURCE_DIR}")
   target_link_libraries(qglm PRIVATE CUDA::cudart CUDA::cuda_driver CUDA::cublas)
   set_source_files_properties(src/glm/glm_cpu.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mtune=znver4")
+endif()
+
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_tp5_plan_unit.cu)  # the CPU part of the TP5 / TP6 fixture: the planning
+  # rules (make_plan / q_owner / comm_pair_bit / comm_wanted) linked against plan.cu alone - no engine,
+  # no CUDA call, no libcuda: a real ctest entry that also passes on a host without any GPU
+  add_executable(flash_tp5_plan_unit tests/flash_tp5_plan_unit.cu src/flash/plan.cu)
+  target_include_directories(flash_tp5_plan_unit PRIVATE src)
+  target_link_libraries(flash_tp5_plan_unit PRIVATE CUDA::cudart)
+  add_test(NAME flash_tp5_plan_unit COMMAND flash_tp5_plan_unit)
+endif()
+
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_q35_plan_unit.cu)  # the same CPU planning sentinel with the QE_Q35
+  # dims: plan.cu compiled a second time with -DQE_Q35 (the dims are constexpr in flash.h, so the two configs need
+  # their own translation unit) - the guard against an engine target losing plan.cu again, plus the q35 splits
+  add_executable(flash_q35_plan_unit tests/flash_q35_plan_unit.cu src/flash/plan.cu)
+  target_compile_definitions(flash_q35_plan_unit PRIVATE QE_Q35=1)
+  target_include_directories(flash_q35_plan_unit PRIVATE src)
+  target_link_libraries(flash_q35_plan_unit PRIVATE CUDA::cudart)
+  add_test(NAME flash_q35_plan_unit COMMAND flash_q35_plan_unit)
+endif()
+
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_ple_route_unit.cu)  # [qfn-ple-w8] the PLE launcher-route sentinel
+  # (the INT8 checkpoint dispatches by the loaded W8 pair; the empty W4 was the zero-block launch, invalid argument
+  # after ple) plus the ngpu=6 planning rules, 0/7 rejected: no CUDA call, ctest passes without a GPU
+  add_executable(flash_ple_route_unit tests/flash_ple_route_unit.cu src/flash/plan.cu)
+  target_include_directories(flash_ple_route_unit PRIVATE src)
+  target_link_libraries(flash_ple_route_unit PRIVATE CUDA::cudart)
+  add_test(NAME flash_ple_route_unit COMMAND flash_ple_route_unit)
 endif()

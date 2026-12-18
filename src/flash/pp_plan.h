@@ -1,6 +1,6 @@
 #pragma once
-// Pipeline-parallel (PP) planning for the Flash-Next engine: pure host logic, no CUDA, so tests/qfn_pp_plan_unit.cpp
-// checks it with a plain C++ compiler.
+// Pipeline-parallel (PP) planning for the Flash-Next engine: pure host logic, no CUDA, so a plain C++
+// compiler can check it (no device headers reach this file).
 //
 // FLASH_PAR selects how the cards split the model:
 //   tp          tensor-parallel (today's default): every card holds a slice of every layer, all cards work on every
@@ -63,9 +63,21 @@ constexpr int kRW = 4 * 2560;
 constexpr double kHopBytesPerRow = (double)kRW * 4;  // fp32: 40,960 B per token per boundary
 inline bool is_qsa(int li) { return li % kQsaEvery == kQsaEvery - 1; }
 
-// Bytes of the INT4 checkpoint as the engine lays it out (sizes from the loader: Flash-Next GRP_BYTES = 506,880 per
-// 128-wide expert group, 513 experts x 5 groups per layer (QE_Q35: ckpt_grp_bytes below); dense parts from the per-card numbers of the PP=2 gate,
-// scaled to the whole layer).
+// KV layers owned by a rank in mode B: the QSA layers of the stage's layer range, plus the MTP block's own QSA
+// layer on the last stage (the block is loaded there only, flash.cu). Across the whole pipeline the same 13 a TP
+// card holds: 4|4|5 on three stages, 6|7 on two. A stage index outside the pipeline is not a pipeline rank: 13
+// (TP card, mode A's TP decode). The FLASH_KV=ram pool of a stage rank holds rows for these layers only.
+inline int stage_nq(int stage, int nstage, int l0, int l1) {
+    if (stage < 0 || stage >= nstage) return kLayers / kQsaEvery + 1;
+    int n = 0;
+    for (int li = l0; li < l1; li++) n += is_qsa(li) ? 1 : 0;
+    return n + (stage == nstage - 1 ? 1 : 0);
+}
+
+// Bytes of the checkpoint as the engine lays it out (sizes from the loader: one 128-wide expert group is 506,880 B
+// at INT4 and 998,400 B at INT8 (flash.h ExpertLayout), 513 experts x 5 groups per layer; dense parts from the
+// per-card numbers of the PP=2 gate, scaled to the whole layer). The default construction is the INT4 checkpoint;
+// the loaders pass the group size of the opened format.
 // bytes of one QSA layer's K / V + scales per token: 1,040 (FP8) or 576 (4-bit, FLASH_KV_BITS=4); the engine sets it
 // when it resolves the KV format (flash.cu kv4_mode), before any plan (the unit tests keep FP8)
 inline double& kv_layer_bytes() { static double b = 1040.0; return b; }
@@ -119,6 +131,18 @@ struct ModelBytes {
     double row_buf = 72.0 * 1024;             // prefill batch buffers per row (R, HC sums, x / xh, part, y, router, n-gram rows, MoE slots)
     double ctx_overhead = 0.9e9;              // CUDA context, cuBLAS / graph workspaces, small tables per card
 #endif
+    // INT4 group bytes (flash.h ExpertLayout<4>): this header stays CUDA-free, so the constant is spelled here; the
+    // loaders construct the plan with the opened checkpoint's group size (INT8: 998,400 B)
+    static constexpr double kInt4GroupBytes = 506880.0;
+    explicit ModelBytes(double group_bytes) {
+#ifdef QE_Q35
+        (void)group_bytes;  // the Qwen4 plan sizes its experts from ckpt_grp_bytes / ckpt_nf4
+#else
+        expert_layer = 2565.0 * group_bytes;
+        mtp_experts = 2565.0 * group_bytes;
+#endif
+    }
+    ModelBytes() = default;
 };
 
 // Prefill cost per layer, ms per 1K prompt tokens of ONE card doing the whole layer (TP measurements x 2 cards:
@@ -205,9 +229,10 @@ inline bool cards_uneven(const std::vector<CardSpeed>& c, double tol = 0.10, dou
     return false;
 }
 struct ModelBytes;
-inline double stage_host_bytes(int l0, int l1, bool last, double free_bytes);
+inline double stage_host_bytes(int l0, int l1, bool last, double free_bytes, double group_bytes);
 inline std::vector<int> partition_cards(int n, const CostModel& cm, double ctx, const DecodeCost& dc, double w,
-                                        const std::vector<CardSpeed>& cs, double h2d) {
+                                        const std::vector<CardSpeed>& cs, double h2d,
+                                        double group_bytes = ModelBytes::kInt4GroupBytes) {
     double pf_tot = cm.head_last, dc_tot = dc.head;
     for (int li = 0; li < kLayers; li++) { pf_tot += cm.layer(li, ctx); dc_tot += dc.layer(li); }
     return partition(n, kLayers, [&](int s, int l0, int l1) {
@@ -217,7 +242,7 @@ inline std::vector<int> partition_cards(int n, const CostModel& cm, double ctx, 
         const CardSpeed& c = cs[s];
         pf /= std::max(0.05, c.pf);
         de /= std::max(0.05, c.dc);
-        pf += stage_host_bytes(l0, l1, s == n - 1, c.free) / h2d * 1e3 / 4.096;  // ms per 1K prompt tokens
+        pf += stage_host_bytes(l0, l1, s == n - 1, c.free, group_bytes) / h2d * 1e3 / 4.096;  // ms per 1K prompt tokens
         return (1 - w) * pf / (pf_tot / n) + w * de / (dc_tot / n);
     });
 }
@@ -387,8 +412,8 @@ inline double view_res_bytes(const ModelBytes& mb, int l0, int l1, int ng) {
 }
 
 // expert bytes of a stage that do not fit next to its fixed part in free_bytes (host-backed, staged per micro-batch)
-inline double stage_host_bytes(int l0, int l1, bool last, double free_bytes) {
-    const ModelBytes mb;
+inline double stage_host_bytes(int l0, int l1, bool last, double free_bytes, double group_bytes) {
+    const ModelBytes mb(group_bytes);
     return stage_mem(mb, Card{free_bytes, 24e9}, l0, l1, last, true, 8704, 0.0, 2.0e9).host;
 }
 
@@ -985,7 +1010,7 @@ inline std::vector<std::string> split_cmdline(const std::string& c) {
 inline PickOut pick_par(const PickIn& in) {
     PickOut o;
     const int n = in.n;
-    if (n > 4) { o.par = Par::PP; o.why = "TP runs on 2 to 4 cards only"; return o; }
+    if (n > 4) { o.par = Par::PP; o.why = "automatic TP selection is limited to 4 cards"; return o; }
     if (n < 2) { o.par = Par::TP; o.why = "one card"; return o; }
     // TP exchange costs of the probed path: host staging is latency-bound (3 cards: +0.244 ms per prompt token on the
     // real x16 link and about the same at 5.5 GB/s), the copy engine / P2P pay bytes beyond the fit's link speed
@@ -1076,6 +1101,33 @@ inline PickOut pick_par(const PickIn& in) {
                     : "no peer access, but TP not beaten by the margin over the mix";
     }
     return o;
+}
+
+// The image-prompt guard of qe_start_begin (flash_capi.cpp): image rows are refused while the pipeline has
+// stages of several ranks (PP x TP: nstage != ranks) unless QE_PPTP_IMG=1 opts in. Pure host predicate so
+// the boot-plan unit (tests/qfn_pp_plan_unit.cpp) can cover it without an engine; the env switch pairs with
+// the vision caps of server/engine.py (flip together).
+inline bool pptp_image_refused(int img_cnt, bool pipeline, int nstage, int ranks, bool img_opt_in) {
+    return img_cnt > 0 && pipeline && nstage != ranks && !img_opt_in;
+}
+
+// The prefix-reuse clamp the QE_PPTP_IMG opt-in carries (qe_start_begin, flash_capi.cpp): with the switch on and
+// a pipeline of multi-rank stages, a cached prefix is reused for an image prompt only when the resume point is
+// past every image row of the prompt (last_img_row < reuse_L). A reuse point at or before the last image row
+// resumes prefill at i0 = reuse_L > 0 and re-embeds image rows at a non-zero start position: that stage-0
+// micro-batch shape (image rows embedding from i0 > 0) had never run on a RESUMED start — a fresh start ran the
+// identical (6259, 1933) launch at 08:42:45 and survived (review-clamp-h1.md K1/K2: the fatal configuration is
+// the intersection resume-from-just-restored-prefix x image-rows-at-i0>0, not the geometry) — and the first
+// resumed prompt that reached it died there (2026-11-20 incident: an image prompt resumed from the resident
+// conversation's checkpoint at 6259 (kv_move D2D + state xfer) — the pin branch never fired, no "starts from the
+// pinned system prefix" line exists — image block [6259, 12620) re-encoded to a new length, first micro-batch
+// (pos, rows) = (6259, 1933); stage-0 async launch failure at that first post-restore image micro-batch,
+// mechanism unpinned by static reading (review K1(c)/(d) refute the out-of-range candidates); the sticky
+// cudaErrorLaunchFailure surfaced at flash_capi.cpp:1307 when the driver ended it 99 s later).
+// With the clamp such prompts prefill from position 0, the shape of every healthy image launch. Pure host
+// predicate so tests/qfn_pp_plan_unit.cpp covers the rule without an engine.
+inline bool pptp_img_reuse_refused(int img_cnt, bool pipeline, int nstage, int ranks, bool img_opt_in, int reuse_L, int last_img_row) {
+    return img_cnt > 0 && pipeline && nstage != ranks && img_opt_in && reuse_L > 0 && last_img_row >= reuse_L;
 }
 
 }  // namespace flash_pp
