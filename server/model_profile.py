@@ -57,7 +57,7 @@ FAMILIES = {
     "dsv4": dict(
         served_name="deepseek-v4.1-flash-qengine",
         mtp_k=5,                  # DSpark drafts per pass (at most 5; the engine plans them itself)
-        split="", lib="build_dsv4/libqdsv4.so", vision=False, prefill_chunk_idle=0,
+        split="", lib="build_dsv4/libqdsv4.so", vision=True, prefill_chunk_idle=0,  # [dsv4-vision] --vision: the engine runs the ViT (dsv4_add_image); no server-side encoder
         drop_empty_turns=False, merge_system=False,
         tool_format="dsml",       # "\n\n<｜DSML｜ calls>" blocks (dsv4_chat.parse_completion)
         think_close="",           # the forced think close writes "</think>" alone: dsv4_chat renders reasoning + "</think>" + content
@@ -376,7 +376,7 @@ class Knob:
 # server flags (argparse dest -> row); only flags given on the command line are checked
 FLAGS = {
     "lsa": Knob({Q27}, when=lambda v, a: str(v).strip().lower() not in _OFF, note="Latent Sparse Attention is for Qwen3.8-27B only; the model keeps its own attention"),
-    "vision": Knob(QWEN, note="no image input; images in requests are replaced by a text note",
+    "vision": Knob(QWEN | {DSV4}, note="no image input; images in requests are replaced by a text note",
                    when=lambda v, a: bool(v)),
     "vision_device": Knob(QWEN, note="no image input"),
     "max_image_pixels": Knob(QWEN, note="no image input"),

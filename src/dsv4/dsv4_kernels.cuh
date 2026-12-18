@@ -4008,9 +4008,13 @@ __global__ void k_eg_decode_fp8(const uint8_t* rows, int nrows, float* emb) {
 }
 // gate: kv [n][25600] (keys 4 x 5120, value 5120); h [n][4][5120] += sigmoid(ssqrt(dot)) * value
 // block per (row, stream)
-__global__ void k_eg_gate(const float* kv, const float* qk, float* h) {
-    __shared__ float red[3][32];
+__global__ void k_eg_gate(const float* kv, const float* qk, float* h, const uint8_t* mask) {
+    // [dsv4-vision-eg] official engram_mask = ~image_mask: a row whose position is an image token takes no
+    // Engram gate contribution (the block returns before reading/writing h). mask == nullptr gates every row
+    // exactly as before -- the pure-text path is bit-identical (the added check changes no arithmetic).
     int i = blockIdx.x, s = blockIdx.y, t = threadIdx.x;
+    if (mask != nullptr && mask[i]) return;
+    __shared__ float red[3][32];
     const float* key = kv + (size_t)i * (HC + 1) * D + (size_t)s * D;
     const float* val = kv + (size_t)i * (HC + 1) * D + (size_t)HC * D;
     float* hs = h + ((size_t)i * HC + s) * D;
@@ -4594,7 +4598,7 @@ __device__ __forceinline__ void ll_gate(const uint4* first, bool have, unsigned 
 __device__ __forceinline__ void ll_store(uint4* p, uint32_t a, uint32_t b, uint32_t c, unsigned tag) {
     asm volatile("st.volatile.global.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(p), "r"(a), "r"(b), "r"(c), "r"(tag) : "memory");
 }
-__global__ void k_xpush(const __grid_constant__ XSeg g, int R, uint4* d0, uint4* d1, unsigned tag) {
+__global__ void k_xpush(const __grid_constant__ XSeg g, int R, uint4* d0, uint4* d1, uint4* d2, unsigned tag) {   // [dsv4-nc4] d2 = 第三个 peer（4 卡），可为 nullptr
     const int w = blockIdx.x * blockDim.x + threadIdx.x;
     if (w >= R * g.wpr) return;
     const int r = w / g.wpr, k0 = (w % g.wpr) * 3;
@@ -4607,6 +4611,7 @@ __global__ void k_xpush(const __grid_constant__ XSeg g, int R, uint4* d0, uint4*
     }
     asm volatile("st.volatile.global.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(d0 + w), "r"(v[0]), "r"(v[1]), "r"(v[2]), "r"(tag) : "memory");
     if (d1) asm volatile("st.volatile.global.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(d1 + w), "r"(v[0]), "r"(v[1]), "r"(v[2]), "r"(tag) : "memory");
+    if (d2) asm volatile("st.volatile.global.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(d2 + w), "r"(v[0]), "r"(v[1]), "r"(v[2]), "r"(tag) : "memory");   // [dsv4-nc4]
 }
 __global__ void k_xpull(const __grid_constant__ XSeg g, int R, const uint4* src, unsigned tag) {
     const int w = blockIdx.x * blockDim.x + threadIdx.x;
@@ -4625,12 +4630,15 @@ __global__ void k_xpull(const __grid_constant__ XSeg g, int R, const uint4* src,
 
 // R10: two pulls (one per peer) in one launch: blocks [0, nb1) pull g1 from src1, the rest g2 from src2
 __global__ void k_xpull2(const __grid_constant__ XSeg g1, const uint4* src1, const __grid_constant__ XSeg g2,
-                         const uint4* src2, int R, int nb1, unsigned tag) {
-    const bool two = (int)blockIdx.x >= nb1;
-    const XSeg& g = two ? g2 : g1;
-    const uint4* src = two ? src2 : src1;
-    const int w = ((int)blockIdx.x - (two ? nb1 : 0)) * blockDim.x + threadIdx.x;
-    const int w0 = ((int)blockIdx.x - (two ? nb1 : 0)) * blockDim.x;
+                         const uint4* src2, const __grid_constant__ XSeg g3, const uint4* src3, int R, int nb1, int nb12,
+                         unsigned tag) {   // [dsv4-nc4] src3==nullptr 时与原两 peer 版逐位一致
+    const bool three = src3 != nullptr && (int)blockIdx.x >= nb12;   // [dsv4-nc4]
+    const bool two = !three && (int)blockIdx.x >= nb1;
+    const XSeg& g = three ? g3 : two ? g2 : g1;
+    const uint4* src = three ? src3 : two ? src2 : src1;
+    const int b0 = three ? nb12 : two ? nb1 : 0;   // [dsv4-nc4]
+    const int w = ((int)blockIdx.x - b0) * blockDim.x + threadIdx.x;
+    const int w0 = ((int)blockIdx.x - b0) * blockDim.x;
     ll_gate(src + w0, w0 < R * g.wpr, tag);
     if (w >= R * g.wpr) return;
     const int r = w / g.wpr, k0 = (w % g.wpr) * 3;
@@ -4679,15 +4687,15 @@ __global__ void __launch_bounds__(1024) k_argmax_put(const float* r, int n0, int
     argmax_slice(r, n0, n1, bv, bi, best, b);
     if (threadIdx.x == 0) ll_store(dst, __float_as_uint(best), (uint32_t)b, 0u, tag);
 }
-__global__ void __launch_bounds__(1024) k_argmax_comb(const float* r, int n0, int n1, const uint4* src0, const uint4* src1,
-                                                      unsigned tag, int* out) {
+__global__ void __launch_bounds__(1024) k_argmax_comb(const float* r, int n0, int n1, const uint4* src0,
+                                                      const uint4* src1, const uint4* src2, unsigned tag, int* out) {   // [dsv4-nc4]
     __shared__ float bv[1024];
     __shared__ int bi[1024];
     float best;
     int b;
     argmax_slice(r, n0, n1, bv, bi, best, b);
     if (threadIdx.x == 0) {
-        for (const uint4* sp : {src0, src1}) {
+        for (const uint4* sp : {src0, src1, src2}) {   // [dsv4-nc4] nullptr = 该 peer 不存在
             if (!sp) continue;
             const uint4 w = ll_wait(sp, tag);
             const float v = __uint_as_float(w.x);
@@ -4721,13 +4729,14 @@ __global__ void k_ypush(const int* ids, const int* slot, const float* y, uint4* 
     }
 }
 // owner: for every choice rk, the senders' headers (rx areas of senders s0, s1; -1 = none), then the present row
-__global__ void k_ypull(const uint4* rows, const uint4* hdr, int stride, int s0, int s1, unsigned tag, float* y) {
+__global__ void k_ypull(const uint4* rows, const uint4* hdr, int stride, int s0, int s1, int s2, unsigned tag, float* y) {   // [dsv4-nc4] 第三个 peer 的槽（-1 = 无）
     const int rk = blockIdx.x;
     __shared__ int src;
     if (threadIdx.x == 0) {
         src = -1;
         if (s0 >= 0 && ll_wait(hdr + (size_t)s0 * stride + rk, tag).x) src = s0;
         if (s1 >= 0 && ll_wait(hdr + (size_t)s1 * stride + rk, tag).x) src = s1;
+        if (s2 >= 0 && ll_wait(hdr + (size_t)s2 * stride + rk, tag).x) src = s2;   // [dsv4-nc4] 4 卡的第三个 sender
     }
     __syncthreads();
     if (src < 0) return;

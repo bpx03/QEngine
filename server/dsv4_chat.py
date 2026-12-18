@@ -4,7 +4,7 @@ Own implementation of the format DeepSeek documents for V4.1 (the model reposito
 <｜User｜> ... <｜Assistant｜> (reasoning</think>)answer<｜end▁of▁sentence｜>; thinking mode ends the prompt with
 <think> and starts with a numeric reasoning-effort line; chat mode ends it with </think>; tool results are
 <tool_result> blocks of a user turn; tool calls are "<｜DSML｜ calls>" blocks; the tool schemas sit in the system turn;
-earlier turns lose their reasoning unless tools are given. Text only (no image blocks, no internal task tokens).
+earlier turns lose their reasoning unless tools are given. Text and image blocks (an image renders as the <｜deepseek_image｜> literal, the tokenizer's id 129264; no internal task tokens).
 Checked against the model repository's golden cases (tools/dsv4/chat_golden.py).
 """
 import json
@@ -14,6 +14,7 @@ BOS, EOS = "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>"
 SYS, USER, ASST = "<｜System｜>", "<｜User｜>", "<｜Assistant｜>"
 THINK, ETHINK = "<think>", "</think>"
 DSML = "｜DSML｜"
+IMG = "<｜deepseek_image｜>"   # [dsv4-vision] an image block renders as this literal; the tokenizer gives it id 129264
 EFFORTS = {"low": 50, "high": 75, "max": 100, "medium": 75, "xhigh": 100}
 DEFAULT_EFFORT = 75
 
@@ -100,6 +101,8 @@ def _text(content):
     for b in content:
         if isinstance(b, dict) and b.get("type") == "text":
             parts.append(b.get("text") or "")
+        elif isinstance(b, dict) and b.get("type") in ("image", "image_url"):
+            parts.append(IMG)  # [dsv4-vision] the image token's literal (id 129264); app.py expands its span
         elif isinstance(b, dict):
             parts.append(f"[Unsupported {b.get('type')}]")
     return "\n\n".join(parts)
@@ -221,6 +224,8 @@ def encode(messages, tools=None, thinking=True, effort=None, drop_thinking=True,
                     parts.append(b.get("text") or "")
                 elif t == "tool_result":
                     parts.append("<tool_result>" + _text(b.get("content")) + "</tool_result>")
+                elif t in ("image", "image_url"):
+                    parts.append(IMG)  # [dsv4-vision] the image token's literal (id 129264); app.py expands its span
                 else:
                     parts.append(f"[Unsupported {t}]")
             s += "\n\n".join(parts)

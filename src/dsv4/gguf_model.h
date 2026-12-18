@@ -78,9 +78,30 @@ static TensorInfo gm_ti(const GgTensor& t) {   // a GGUF tensor as a checkpoint-
 // the drafter container (dspark.json + dspark.bin): names as the checkpoint's; returns false when absent
 static bool gm_dspark(Engine* E, GmState& G, std::vector<std::pair<std::string, TensorInfo>>* mx) {
     const std::string dir = E->o.dspark_dir;
-    const std::string jp = dir + "/dspark.json", bp = dir + "/dspark.bin";
-    if (!gm_exists(jp) || !gm_exists(bp)) return false;
+    // [dsv4-1214] the drafter container is dspark.{json,bin}, or a tagged dspark-<tag>.{json,bin} pair
+    // (DeepSeek-V4.1-Flash-1214 ships dspark-xs2.*); gg_find_dspark resolves either, false when neither is present
+    std::string jp, bp;
+    if (!gg_find_dspark(dir, &jp, &bp)) return false;
     Json j = Json::parse(rd_file(jp));
+    const Json& ts = j["tensors"];
+    // [dsv4-1214] the drafter's routed experts may be IQ i-quants (1214's dspark-xs2 ships IQ2_XXS) instead of the
+    // MXFP4 the cb3 draft path converts. The engine has a native IQ draft kernel (gg_moe_launch_q2 — the same one the
+    // main model's GGUF experts run on, over gg_card_init's c.d_gg): detect the format here; load_dspark then gg_repacks
+    // the experts into the planar pool layout and moe_draft runs them natively (no dequant-requant, main-model numerics).
+    for (size_t i = 0; i < ts.arr.size(); i++) {
+        const Json& t = ts[i];
+        const std::string& nm = t[0].str;
+        const std::string& dt = t[1].str;
+        if (nm.find(".ffn.experts.") == std::string::npos) continue;
+        const XFmt f = dt == "IQ2_XXS" ? XF_IQ2XXS : dt == "IQ3_XXS" ? XF_IQ3XXS : dt == "IQ2_S" ? XF_IQ2S
+                       : dt == "IQ3_S" ? XF_IQ3S : (XFmt)0;
+        if (f) {
+            E->o.dspark_iq = (int)f;
+            logf_("[dsv4-1214] DSpark drafter %s: native %s experts (gg_moe_launch_q2 draft path)\n", bp.c_str(),
+                  dt.c_str());
+            break;
+        }
+    }
     const int fd = open(bp.c_str(), O_RDONLY);
     DCHECK(fd >= 0, "open %s: %s", bp.c_str(), strerror(errno));
     struct stat sb;
@@ -90,7 +111,6 @@ static bool gm_dspark(Engine* E, GmState& G, std::vector<std::pair<std::string, 
     DCHECK(m != MAP_FAILED, "mmap %s", bp.c_str());
     close(fd);
     G.dsp = (const uint8_t*)m;
-    const Json& ts = j["tensors"];
     for (size_t i = 0; i < ts.arr.size(); i++) {
         const Json& t = ts[i];
         TensorInfo ti;
@@ -100,7 +120,9 @@ static bool gm_dspark(Engine* E, GmState& G, std::vector<std::pair<std::string, 
         size_t ne = 1;
         for (size_t k = 0; k < t[4].arr.size(); k++) { ti.shape.push_back(t[4][k].i()); ne *= (size_t)t[4][k].i(); }
         const size_t want = ti.dtype == "F32" ? ne * 4 : ti.dtype == "BF16" ? ne * 2 : ti.dtype == "Q8_0" ? ne / 32 * 34
-                            : ti.dtype == "MXFP4" ? ne / 32 * 17 : 0;
+                            : ti.dtype == "MXFP4" ? ne / 32 * 17
+                            : ti.dtype == "IQ2_XXS" ? ne / 256 * 66 : ti.dtype == "IQ3_XXS" ? ne / 256 * 98
+                            : ti.dtype == "IQ2_S" ? ne / 256 * 82 : ti.dtype == "IQ3_S" ? ne / 256 * 110 : 0;
         DCHECK(want == nb, "dspark.json: %s %s: %zu bytes for %zu values", t[0].str.c_str(), ti.dtype.c_str(), nb, ne);
         ti.data = (const char*)G.dsp + off;
         ti.nbytes = nb;
@@ -320,7 +342,9 @@ static void gm_prepare(Engine* E) {
         o.dspark_dir = d.substr(0, d.rfind('/')) + "/dspark";
     }
     struct stat dsb;
-    if (stat((o.dspark_dir + "/dspark.bin").c_str(), &dsb) == 0) h = gm_fnv(h, &dsb.st_size, sizeof dsb.st_size);
+    std::string dsp_jp, dsp_bp;   // [dsv4-1214] the drafter container may be tagged (dspark-xs2.*)
+    if (gg_find_dspark(o.dspark_dir, &dsp_jp, &dsp_bp) && stat(dsp_bp.c_str(), &dsb) == 0)
+        h = gm_fnv(h, &dsb.st_size, sizeof dsb.st_size);
     if (o.cache_dir.empty()) {
         const char* x = getenv("XDG_CACHE_HOME");
         const char* hm = getenv("HOME");
@@ -453,8 +477,8 @@ static void gm_prepare(Engine* E) {
         logf_("warning: no DSpark drafter in %s (dspark.bin + dspark.json): DSpark off\n", o.dspark_dir.c_str());
         o.dspark = 0;
     }
-    if (have_ds && o.dspark) {
-        o.dspark_cb3 = 1;   // the drafter's experts always run as cb3 here (converted once from its MXFP4)
+    if (have_ds && o.dspark && !o.dspark_iq) {   // [dsv4-1214] an IQ drafter (o.dspark_iq) is gg_repack'd planar in
+        o.dspark_cb3 = 1;   // load_dspark and run by gg_moe_launch_q2 — skip the MXFP4->cb3 convert here (mx is empty)
         float cb3[8];
         Json cbj = Json::parse(GM_CODEBOOKS);
         for (int i = 0; i < 8; i++) cb3[i] = (float)cbj["cb3g128"][i].f();

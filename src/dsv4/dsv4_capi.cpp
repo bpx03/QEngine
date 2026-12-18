@@ -20,7 +20,42 @@
 using namespace dsv4;
 using qsteer::SteerSel;
 
+// [cachefix-1218] the picture token of vision.json (mirrors kImageToken in dsv4.cu): a prompt's token ids carry it for
+// every position an image's rows are injected at, but NOT the picture itself (the injection is at the embedding layer,
+// image_row_at replaces the row of that id). Two pictures of the same size under the same text therefore have the very
+// same ids, and a token-keyed prefix cache hands the first picture's K/V to the second. The image token id is what the
+// reuse probe scans for (dsv4_reusable) to know a prompt has pictures it cannot fingerprint.
+constexpr int kImageToken = 129264;
+
 namespace {
+// [cachefix-1218] a picture's fingerprint: two independent 64-bit hashes (FNV-1a style, different multipliers) over its
+// geometry and RGB bytes, kept as a pair = 128 bits. Compared for equality only, never hashed further: two different
+// pictures colliding on 128 bits is far beyond any request count, and the cost (one pass over ~3 MB, well under a
+// millisecond) is nothing beside the ViT encode of the same picture. Deterministic across processes (no pointer, no
+// address-seeded state), so the same bytes always give the same pair.
+struct ImgFp {
+    uint64_t a = 0, b = 0;
+    bool operator==(const ImgFp& o) const { return a == o.a && b == o.b; }
+};
+inline ImgFp img_fp(int width, int height, const uint8_t* rgb, size_t nbytes) {
+    ImgFp f;
+    f.a = 0xCBF29CE484222325ULL ^ ((uint64_t) (uint32_t) width << 1) ^ (uint64_t) (uint32_t) height;
+    f.b = 0x9E3779B97F4A7C15ULL ^ (nbytes * 0x100000001B3ULL);
+    size_t i = 0;
+    for (; i + 8 <= nbytes; i += 8) {
+        uint64_t w;
+        memcpy(&w, rgb + i, 8);
+        f.a = (f.a ^ w) * 1099511628211ULL;
+        f.b = (f.b + w) * 0x9E3779B97F4A7C15ULL;
+        f.b ^= f.b >> 29;
+    }
+    uint64_t tail = 0;   // (< 8 bytes, zero filled; nbytes is folded into b above, so no length ambiguity)
+    if (i < nbytes) memcpy(&tail, rgb + i, nbytes - i);
+    f.a = (f.a ^ tail) * 1099511628211ULL;
+    f.b = (f.b ^ (tail ^ nbytes)) * 0x9E3779B97F4A7C15ULL;
+    return f;
+}
+
 struct H {
     Engine* e = nullptr;
     Options o;
@@ -44,6 +79,10 @@ struct H {
         int live = 0;      // [dsv4-rel6-sched] a request still in service (its id): never a reuse source, never superseded
         int pfx = 0;       // [dsv4-rel6-xprefix] a shared prompt prefix: copied on use (stays), never superseded
         SteerSel sel;      // [dsv4-steer] the steering its K/V was computed with: reused / resumed only with an equal one
+        // [cachefix-1218] the pictures this conversation's K/V was computed from (empty = none / a text-only region):
+        // a prompt reuses the entry only when its own pictures are the same set (or the reused region ends before the
+        // first picture token, which is text and picture independent)
+        std::vector<ImgFp> fps;
     };
     std::list<Entry> arch;
     size_t arch_bytes = 0;
@@ -53,9 +92,27 @@ struct H {
     int live = 0;               // [dsv4-rel6-sched] the held conversation belongs to a request in service (its id), 0 = none
     int pfx_hint = 0;           // [dsv4-rel6-xprefix] the next start's shared prefix length (the system part), 0 = none
     int pf_follow = 0;          // [dsv4-xcall] the next dsv4_prefill_part: prompt tokens later prefill calls still feed
+    // [cachefix-1218] picture fingerprints (see ImgFp). want = the pictures the server registered with dsv4_add_image
+    // for the prompt the next start feeds (cleared by dsv4_clear_images, which the server calls at every start_begin);
+    // held = the pictures of the conversation the engine holds now (and of its prompt-end snapshot). The token ids of a
+    // prompt say nothing about its pictures (image rows are injected at the embedding layer, dsv4.cu image_row_at), so
+    // these two are what makes a K/V built from one picture un-reusable for another one.
+    std::vector<ImgFp> want, held;
     long n_pfx_made = 0, n_pfx_used = 0;
     long n_saved = 0, n_loaded = 0, n_dropped = 0, n_skipped = 0;
     int nocache = 0;
+    int keep_ring = 0;   // [dsv4-conc-p1] archive 的 park 是否把窗口环留在其槽位上（默认 0 = 环随 blob 走，旧行为逐位不变）
+    // [dsv4-conc-p2] 双激活（阶段 2）：两个槽各持一条序列的账本（toks/next/snap/steering/live），与引擎每槽状态
+    // 一一对应。dual_on 时上面的 toks/next/snap/hsel/live 只当“当前绑定槽”的镜像（每次调用前后 bind/store）。
+    struct DHold {
+        std::vector<int> toks, snap;
+        int next = -1;
+        SteerSel sel;
+        int live = 0;
+        int used = 0;
+        std::vector<ImgFp> held;   // [cachefix-1218] the pictures of this slot's conversation
+    } ds[2];
+    int dual_on = 0;
     long steps = 0;            // the next start reuses nothing (one shot; cache_prompt false)
     // [dsv4-steer] activation steering (src/steer.h; QE_STEER / QE_STEER_DIR / QE_STEER_DEFAULT read at dsv4_create):
     // the loaded vectors, the server default, their info JSON; sel = the next start's selection (qe_set_steering_ex),
@@ -108,6 +165,28 @@ bool parse(const char* args, Options& o, std::string& err) {
     if (o.gguf_model.empty()) { err = "--gguf DIR is required"; return false; }
     return true;
 }
+// [cachefix-1218] the first picture token of a prompt (n when it carries none). A picture's rows enter at the embedding
+// layer (dsv4.cu image_row_at replaces the row of the image token id at those positions), so the K/V of every position
+// from here on depends on WHICH picture the prompt carries while its token ids do not: two pictures of the same size
+// under the same text have identical ids. Everything before this position is text and picture independent.
+int img_pos(const int* ids, int n) {
+    for (int i = 0; i < n; i++)
+        if (ids[i] == kImageToken) return i;
+    return n;
+}
+// [cachefix-1218] do two conversations carry the same pictures (same count, same order, same bytes)?
+bool same_pics(const std::vector<ImgFp>& a, const std::vector<ImgFp>& b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
+}
+// [cachefix-1218] may a conversation carrying `have` serve the first k tokens of the prompt `ids` whose own pictures
+// are `want`? k <= 0 reuses nothing; k up to the prompt's first picture token is text and picture independent (the
+// system part of a picture request, the shared prompt prefix of a text turn after one) and always serves; a k that
+// reaches into the picture needs the very same pictures (a picture's rows are in the K/V of its whole span).
+bool pics_ok(const std::vector<ImgFp>& have, const std::vector<ImgFp>& want, const int* ids, int n, int k) {
+    if (k <= 0) return true;
+    if (k <= img_pos(ids, n)) return true;
+    return same_pics(have, want);
+}
 // [dsv4-rel1-arch] tokens of `toks` (+ the pending `next`) that a prompt reuses as a whole-sequence prefix, or the
 // snapshot length when the prompt extends the snapshot (snap_ok) and that is longer; mode 1 / 2, 0 = nothing
 int reusable(const std::vector<int>& toks, int next, const std::vector<int>& snap, bool snap_ok, const int* ids, int n,
@@ -142,7 +221,27 @@ double meminfo_gib(const char* key) {
 }
 // the archive's floor: it gives memory back before the engine's memory guard (DSV4_GUARD_GIB, 8 GiB, freeing up to
 // + 4) drops expert host copies: guard + 4 + max(4 GiB, 3 % of RAM)
+// [dsv4-archfloor] 2026-12-16 主人令：不要因为宿主内存压力丢弃 KV/归档——“归档大一点也可以，不用这么省内存，即使
+// 内存不够，还有 swap 内存可以用”。实测动机：本机 MemTotal 566 GiB -> 原公式地板 = 8 + 4 + max(4, 0.03*566) = 29 GiB，
+// 而宿主 MemAvailable 常态只有 ~49 GiB（Qwen4 容器 282.7 + DSV4 171 + 他人 Vivado 37），上下文 give-back 之后稍有
+// 波动就 LRU 丢归档（实测两条 306175 token 的 agent 请求 0% 命中、全量重算各 ~90s）。故加一个直接覆盖公式的旋钮：
+// DSV4_ARCH_FLOOR_GIB=<GiB>，设了且真的解析出 >=0 就拿它当地板（绕过原公式）；未设 / 解析失败（空串、乱码、负数）
+// -> 原公式，逐字节等价现状。判定用 strtod + endptr 而不是 atof：atof 对乱码也给 0.0，会被误当成“地板 = 0”这个
+// 合法值，从而在打错字时静默变成“永不因压力丢弃”；尾随空白（docker -e / shell 引号容易带进来）则不算解析失败。
+// 只动“归档让路”的这一条地板：arch_pressure() 的 seq_res_trim 先让路、"archive full" 容量丢弃、以及引擎自己的
+// memory guard（dsv4.cu mem_guard()，MemAvailable < DSV4_GUARD_GIB 起丢 resident pool 专家的 host 副本）全部不动。
+// 下限提醒：地板低于 guard 的 hi（= DSV4_GUARD_GIB + 4 = 12）会把让路顺序倒过来——guard 先在 8 GiB 动手丢专家副本
+// （decode 变慢），归档还握着内存不放。原公式的 guard + 4 + ... 正是为了“归档先让路”，故建议 >= 12。
 double arch_floor_gib() {
+    static const double ef = [] {   // [dsv4-archfloor] -1 = 未设或解析失败（走原公式）
+        const char* s = getenv("DSV4_ARCH_FLOOR_GIB");
+        if (!s) return -1.0;
+        char* e = nullptr;
+        const double v = strtod(s, &e);   // strtod 自带跳过前导空白；e == s = 一个数字都没解析出来
+        while (*e == ' ' || *e == '\t') e++;   // 尾随空白不算解析失败（docker -e / shell 引号容易带进来）
+        return (e != s && *e == '\0' && v >= 0.0) ? v : -1.0;
+    }();
+    if (ef >= 0.0) return ef;
     static const double g = getenv("DSV4_GUARD_GIB") ? atof(getenv("DSV4_GUARD_GIB")) : 8.0;
     static const double tot = meminfo_gib("MemTotal");
     return g + 4.0 + std::max(4.0, 0.03 * std::max(0.0, tot));
@@ -189,7 +288,7 @@ void arch_save_active(H* h, int skip_rid = 0) {
     if (h->arch_cap_gib <= 0 || h->toks.empty()) return;
     std::vector<int> seq = h->toks;
     arch_pressure(h);
-    const size_t need = seq_bytes(h->e, true);   // [dsv4-rel4-p2] parked: the compressed K/V stays in the VRAM pool
+    const size_t need = seq_bytes(h->e, true, h->keep_ring != 0);   // [dsv4-rel4-p2] parked: the compressed K/V stays in the VRAM pool
     const double av = meminfo_gib("MemAvailable");
     // review rel4 M4: skip_rid = the entry being restored (left the archive; its host copy goes with the unpark)
     auto held_now = [&] {
@@ -208,8 +307,11 @@ void arch_save_active(H* h, int skip_rid = 0) {
         return;
     }
     for (auto it = h->arch.begin(); it != h->arch.end();) {   // superseded: its tokens are a prefix of this one
-        // ([dsv4-steer] only an entry of the same steering: another one's K/V is not this conversation's)
-        if (!it->live && !it->pfx && it->sel == h->hsel && it->toks.size() <= seq.size() && std::equal(it->toks.begin(), it->toks.end(), seq.begin()) &&
+        // ([dsv4-steer] only an entry of the same steering: another one's K/V is not this conversation's;
+        // [cachefix-1218] and the same pictures: an entry built from another picture is not a prefix of this one, its
+        // K/V holds that picture's rows -- dropping it is a lost cache entry, keeping it a wrong answer)
+        if (!it->live && !it->pfx && it->sel == h->hsel && same_pics(it->fps, h->held) &&
+            it->toks.size() <= seq.size() && std::equal(it->toks.begin(), it->toks.end(), seq.begin()) &&
             (it->next < 0 || it->toks.size() == seq.size() || seq[it->toks.size()] == it->next)) {
             h->arch_bytes -= it->blob.size();
             if (it->rid) seq_res_free(h->e, it->rid);
@@ -224,7 +326,8 @@ void arch_save_active(H* h, int skip_rid = 0) {
     bool snap_pre = false;
     try {   // review rel1 L: an allocation failure skips the save (degrade), never escapes the C API
         snap_pre = snap_pos(h->e) == (int)h->snap.size();   // (before the park resets the engine)
-        if ((e.rid = seq_park(h->e, e.blob)) == 0) return;   // (the engine holds no sequence after a park)
+        // [dsv4-conc-p1] keep_ring: 窗环留槽（blob 无环字节），unpark 回同一槽只换指针；默认走旧路径
+        if ((e.rid = (h->keep_ring ? seq_park_ex(h->e, e.blob, true) : seq_park(h->e, e.blob))) == 0) return;   // (the engine holds no sequence after a park)
     } catch (const std::bad_alloc&) {
         h->n_skipped++;
         fprintf(stderr, "[dsv4] archive: no host memory for a conversation of %zu tokens: not kept\n", seq.size());
@@ -237,6 +340,7 @@ void arch_save_active(H* h, int skip_rid = 0) {
     h->live = 0;
     e.snap = h->snap;
     e.snap_ok = !h->snap.empty() && snap_pre;
+    e.fps = h->held;   // [cachefix-1218] the pictures this conversation's K/V was built from
     h->toks.clear();   // [dsv4-rel4-p2] parked: the engine holds no sequence now
     h->next = -1;
     h->snap.clear();
@@ -258,6 +362,27 @@ void arch_prune(H* h) {
 }
 // [dsv4-steer] the engine's passes run with this selection (no-op when unchanged)
 void apply(H* h, const SteerSel& s) { set_steer(h->e, s.vec, s.mode, s.lo, s.hi, s.scale); }
+// [dsv4-conc-p2] 双激活：把槽的账本装进 H 的现有字段 / 把现有字段写回槽（每次 dual 调用前后各一次）
+void h_bind_slot(H* h, int s) {
+    h->toks = h->ds[s].toks;
+    h->next = h->ds[s].next;
+    h->snap = h->ds[s].snap;
+    h->hsel = h->ds[s].sel;
+    h->live = h->ds[s].live;
+    h->held = h->ds[s].held;   // [cachefix-1218]
+}
+void h_store_slot(H* h, int s) {
+    h->ds[s].toks = h->toks;
+    h->ds[s].next = h->next;
+    h->ds[s].snap = h->snap;
+    h->ds[s].sel = h->hsel;
+    h->ds[s].live = h->live;
+    h->ds[s].held = h->held;   // [cachefix-1218]
+    h->ds[s].used = 1;
+}
+void h_clear_slot(H* h, int s) {
+    h->ds[s] = H::DHold();
+}
 }  // namespace
 
 extern "C" {
@@ -363,14 +488,18 @@ int dsv4_common_prefix(void* p, const int* ids, int n) {
 // Returns the first generated token (sampled with the current parameters), -1 on a context overflow.
 static int start_impl(H* h, const int* ids, int n, int* reuse_out, bool part) {
     h->wait();
-    const int hint = h->pfx_hint;   // [dsv4-rel6-xprefix] one shot, cleared before any return (review rel6x L1)
+    int hint = h->pfx_hint;   // [dsv4-rel6-xprefix] one shot, cleared before any return (review rel6x L1)
     h->pfx_hint = 0;
     // [dsv4-xcall] one shot too; a dsv4_start ends the prompt (its head row is the reply's first token)
     static const bool noxcall = getenv("DSV4_NOXCALL") != nullptr;   // off-switch
     const int follow = part && !noxcall ? h->pf_follow : 0;
     h->pf_follow = 0;
+    // [cachefix-1218] the shared part may never reach into this prompt's pictures (clamped here, not only at its use
+    // below): an entry built from it would carry another request's picture rows
+    if (hint > img_pos(ids, n)) hint = 0;
     if (n < 1 || n + 16 > h->o.maxctx) return -1;   // (before anything moves: the held sequence stays)
-    if (part && h->next < 0 && h->hsel == h->sel && (int)h->toks.size() == n && std::equal(h->toks.begin(), h->toks.end(), ids)) {
+    if (part && h->next < 0 && h->hsel == h->sel && (int)h->toks.size() == n && pics_ok(h->held, h->want, ids, n, n) &&
+        std::equal(h->toks.begin(), h->toks.end(), ids)) {
         if (reuse_out) *reuse_out = n;   // [dsv4-rel6-sched] this part is held already
         h->nocache = 0;   // (review rel6 L2)
         return 0;
@@ -384,6 +513,8 @@ static int start_impl(H* h, const int* ids, int n, int* reuse_out, bool part) {
         return q;
     };
     bool shared_seen = false;
+    // [cachefix-1218] the shared part may never reach into this prompt's pictures (clamped at the top of this
+    // function): an entry built from it would carry another request's picture rows
     if (hint >= 1024 && hint < n && h->arch_cap_gib > 0 && !h->nocache) {
         // (review rel6x M1: requests in service count too: only their tokens are compared)
         shared_seen = h->hsel == h->sel && lcp(h->toks) >= hint;   // [dsv4-steer] same steering only
@@ -408,8 +539,13 @@ static int start_impl(H* h, const int* ids, int n, int* reuse_out, bool part) {
         // [dsv4-rel6-sched] review rel6 H1: a conversation of a request still in service is never reused by another
         // prompt (it would be rewound or extended under that request): it goes to the archive, the prompt starts fresh
         // [dsv4-steer] the held one (and its snapshot) only with the same steering
-        const int ka = h->live || h->hsel != h->sel ? 0 : reusable(h->toks, h->next, h->snap, !h->snap.empty() && snap_pos(h->e) == (int)h->snap.size(), ids,
-                                n, &mode);
+        const int ka = h->live || h->hsel != h->sel ? 0
+                    : ( [&] {   // [cachefix-1218] the pictures gate the length the held conversation may serve
+                        int m0 = 0;
+                        const int k0 = reusable(h->toks, h->next, h->snap,
+                                                !h->snap.empty() && snap_pos(h->e) == (int)h->snap.size(), ids, n, &m0);
+                        return pics_ok(h->held, h->want, ids, n, k0) ? k0 : 0;
+                    } )();
         arch_prune(h);   // review rel4 M2: K/V dropped under memory pressure
         auto best = h->arch.end();
         int kb = ka;
@@ -417,6 +553,9 @@ static int start_impl(H* h, const int* ids, int n, int* reuse_out, bool part) {
             if (it->live || it->sel != h->sel) continue;   // [dsv4-steer]
             int m2 = 0;
             const int k2 = reusable(it->toks, it->next, it->snap, it->snap_ok, ids, n, &m2);
+            // [cachefix-1218] an entry whose K/V was built from another picture may serve only what lies before this
+            // prompt's first picture token (its text prefix / a shared prefix entry)
+            if (!pics_ok(it->fps, h->want, ids, n, k2)) continue;
             if (k2 > kb) kb = k2, best = it;
         }
         if (best != h->arch.end() && best->pfx) {   // [dsv4-rel6-xprefix] loaded from the prefix entry (it stays, LRU touch)
@@ -508,7 +647,10 @@ static int start_impl(H* h, const int* ids, int n, int* reuse_out, bool part) {
     // [dsv4-srv-pesnap] the held sequence does not continue (or less than the snapshot): the last prompt's end state,
     // when this prompt extends it (a next turn without the earlier reasoning, a regenerate, an edited reply)
     const int P = (int)h->snap.size();
-    if (k < P && P < n && snap_pos(h->e) == P && std::equal(h->snap.begin(), h->snap.end(), ids)) {
+    // [cachefix-1218] the prompt-end snapshot of the last prompt: the same pictures rule as every other reuse
+    // (it is the whole last prompt, pictures included, whenever that prompt carried one)
+    if (k < P && P < n && snap_pos(h->e) == P && pics_ok(h->held, h->want, ids, n, P) &&
+        std::equal(h->snap.begin(), h->snap.end(), ids)) {
         if (snap_restore(h->e) == P) {
             h->toks = h->snap;
             k = P;
@@ -549,6 +691,8 @@ static int start_impl(H* h, const int* ids, int n, int* reuse_out, bool part) {
                 pe.toks = h->toks;
                 pe.pfx = 1;
                 pe.sel = h->sel;   // [dsv4-steer]
+                pe.fps.clear();   // [cachefix-1218] a shared prefix stops before this prompt's first picture token
+                                  // (shared_seen above): its K/V carries no picture, so it serves any pictures
                 h->arch_bytes += pe.blob.size();
                 h->arch.push_back(std::move(pe));
                 h->n_pfx_made++;
@@ -562,6 +706,7 @@ static int start_impl(H* h, const int* ids, int n, int* reuse_out, bool part) {
     if (!nopesnap && !part) snap_mark(h->e, n - 1);   // [dsv4-srv-pesnap] this prompt's end state (n - 1 >= k: rest >= 1 token)
     const int t = prefill(h->e, rest, nullptr, nullptr, follow);
     h->toks.insert(h->toks.end(), rest.begin(), rest.end());
+    h->held = h->want;   // [cachefix-1218] this conversation's pictures are the ones just injected (its spans)
     h->next = part ? -1 : t;   // [dsv4-rel6-sched] a prompt part: every token fed, nothing pending (the next part extends it)
     if (snap_pos(h->e) == n - 1) h->snap.assign(ids, ids + n - 1);
     else h->snap.clear();
@@ -619,6 +764,24 @@ static int start_safe(H* h, const int* ids, int n, int* reuse_out, bool part) {
 // [srv-disconnect] the cancel flag of the prompt the next dsv4_start / dsv4_prefill_part prefills (nullptr = none): read
 // before every prefill chunk; non-zero stops the prefill there and the call returns -5 (the engine holds the prefix done)
 void dsv4_set_abort(void* p, const int* flag) { set_prefill_abort(((H*)p)->e, flag); }
+// [dsv4-vision] 视觉注入（v1）：dsv4_start 之前逐图调用；引擎同步跑 ViT encode，rows 存下来供 prefill 注入。
+// start = 该图 span 在 prompt token 序列里的起始位置（image_start 行的位置）；width/height = 图片像素尺寸（两边
+// 都须是 14 的倍数——server 侧预处理保证）；rgb = width*height*3 字节，行主序 RGB。
+// 返回 0 = 成功；-1 = 失败（错误信息走 stderr，同现有 C API 惯例）
+int dsv4_add_image(void* p, int start, int width, int height, const uint8_t* rgb) {
+    H* h = (H*)p;
+    const int rc = add_image(h->e, start, width, height, rgb);
+    // [cachefix-1218] the picture's fingerprint joins the handle's reuse key (only on success: a failed add leaves the
+    // engine's own list untouched, and the request fails anyway)
+    if (rc == 0 && rgb != nullptr && width > 0 && height > 0) {
+        const size_t nb = (size_t) width * (size_t) height * 3;
+        h->want.push_back(img_fp(width, height, rgb, nb));
+    }
+    return rc;
+}
+// [dsv4-vision] 清空所有已加的图（下一轮 dsv4_start 前重新逐图 add_image）
+// [cachefix-1218] the fingerprints go with the rows: h->want describes the pictures of the prompt the next start feeds
+void dsv4_clear_images(void* p) { clear_images(((H*)p)->e); ((H*)p)->want.clear(); }
 int dsv4_start(void* p, const int* ids, int n, int* reuse_out) { return start_safe((H*)p, ids, n, reuse_out, false); }
 // [dsv4-rel6-sched] chunked prefill: feed the prompt prefix ids[0, n) (reusing what the engine or the archive holds, as
 // dsv4_start) without a pending token and without the prompt-end snapshot; a later dsv4_start / dsv4_prefill_part of a
@@ -639,11 +802,14 @@ int dsv4_resume(void* p, const int* ids, int n) {
         return nx >= 0 && (int)t.size() + 1 == n && ids[n - 1] == nx && std::equal(t.begin(), t.end(), ids);
     };
     if (n < 1) return 0;
-    if (h->hsel == h->sel && same(h->toks, h->next)) return 1;   // [dsv4-steer] the same steering only
+    // [cachefix-1218] a resume re-activates a conversation as it is: only with the same pictures (the held one serves
+    // any prompt up to its own picture token; a conversation of another picture would answer from the wrong rows)
+    if (h->hsel == h->sel && same(h->toks, h->next) && pics_ok(h->held, h->want, ids, n, n)) return 1;   // [dsv4-steer] the same steering only
     if (h->arch_cap_gib <= 0) return 0;
     arch_prune(h);
     for (auto it = h->arch.begin(); it != h->arch.end(); ++it) {
         if (it->sel != h->sel || !same(it->toks, it->next)) continue;
+        if (!same_pics(it->fps, h->want)) continue;   // [cachefix-1218]
         H::Entry e = std::move(*it);
         h->arch_bytes -= e.blob.size();
         h->arch.erase(it);
@@ -832,6 +998,109 @@ int dsv4_ctx_idle(void* p) {
 }
 // the next dsv4_start reuses nothing (a fresh prefill; the held conversation goes to the archive first)
 void dsv4_set_nocache(void* p) { ((H*)p)->nocache = 1; }
+// [dsv4-conc-p1] 窗口环槽位（阶段 2 的 server 双激活入口）：新建序列前选 0/1；错误码见 dsv4.h 的 set_slot_pair
+int dsv4_set_slot_pair(void* p, int slot) { return set_slot_pair(((H*)p)->e, slot); }
+int dsv4_slot_pair(void* p) { return slot_pair(((H*)p)->e); }
+// [dsv4-conc-p2] 双激活（阶段 2）：开/关两序列驻留，以及换槽（换槽 = 标量 + 跨 pass 小状态缓冲的指针切换）
+int dsv4_set_dual(void* p, int on) { return dual_enable(((H*)p)->e, on != 0); }
+int dsv4_use_slot(void* p, int slot) { return slot_use(((H*)p)->e, slot); }
+// [dsv4-conc-p2] 双激活 API（阶段 2，P2-A）：begin → 两个槽各 prefill 一条 → dual_step 按槽交替 → drop/end。
+// 适用边界：greedy（samp_on == false）、无双图、无 Engram NVMe 表；不满足时返回负码，调用方回退时间切片。
+// 错误码：-1 参数/未 begin；-2 该槽已有序列（先 drop）；-3 begin 时引擎还持有序列（先 park）；-7 采样式解码
+// 与双激活不兼容；-10+r 引擎拒绝（-11 非环模式 / -13 驻留环 / -18 槽有活序列）；-20+r 换槽失败。
+int dsv4_dual_begin(void* p) {
+    H* h = (H*)p;
+    h->wait();
+    if (h->dual_on) return 0;
+    if (!h->toks.empty() || engine_pos(h->e) > 0) return -3;   // 先 park 现有序列（引擎须空闲）
+    const int r = dual_enable(h->e, true);
+    if (r != 0) {
+        fprintf(stderr, "[dsv4] dual active refused (%d)\n", r);
+        return r;
+    }
+    h->dual_on = 1;
+    return 0;
+}
+int dsv4_dual_prefill(void* p, int slot, const int* ids, int n, int* reuse_out) {
+    H* h = (H*)p;
+    h->wait();
+    if (!h->dual_on || slot < 0 || slot > 1) return -1;
+    if (h->ds[slot].used) return -2;   // 该槽已有序列：先 dual_drop
+    if (sampling_on(h->e)) {   // 采样块/emit 是全引擎一份：双激活限 greedy
+        fprintf(stderr, "[dsv4] dual active needs greedy decoding (sampling on)\n");
+        return -7;
+    }
+    if (n < 1 || n + 16 > h->o.maxctx) return -1;
+    const int r = set_slot_pair(h->e, slot);   // dual 下 = slot_new：切槽 + 清该槽字段 + 分区基点
+    if (r != 0) return -10 + r;
+    h_bind_slot(h, slot);   // 新序列：空账本
+    const int nc = h->nocache;
+    h->nocache = 1;         // 不复用、不归档：双激活的序列必须驻留
+    const int t = start_safe(h, ids, n, reuse_out, false);
+    h->nocache = nc;
+    if (t >= 0) {
+        h_store_slot(h, slot);
+        slot_commit(h->e, slot);   // 引擎：状态进影子 + slot_live/ready
+    } else {
+        h_clear_slot(h, slot);
+        h->toks.clear();
+        h->next = -1;
+        h->snap.clear();
+        h->live = 0;
+        if (slot_use(h->e, slot) == 0) reset(h->e);   // 失败的新序列：清掉它可能留下的半截 run
+        slot_release(h->e, slot);
+    }
+    return t;
+}
+int dsv4_dual_step(void* p, int slot, int* out, int cap) {
+    H* h = (H*)p;
+    if (!h->dual_on || slot < 0 || slot > 1 || !h->ds[slot].used) return -1;
+    if (sampling_on(h->e)) return -7;
+    h->wait();
+    h_bind_slot(h, slot);
+    const int r = slot_use(h->e, slot);   // 换到该槽（标量 + 跨 pass 小状态指针）
+    if (r != 0) {
+        h_store_slot(h, slot);
+        return -20 + r;
+    }
+    const int n = dsv4_step(p, out, cap);
+    h_store_slot(h, slot);
+    return n;
+}
+int dsv4_dual_drop(void* p, int slot) {
+    H* h = (H*)p;
+    if (!h->dual_on || slot < 0 || slot > 1 || !h->ds[slot].used) return -1;
+    h->wait();
+    h_bind_slot(h, slot);
+    const int r = slot_use(h->e, slot);
+    if (r == 0) reset(h->e);   // dual 下 reset 只清本槽（释放本槽的 run，另一槽不受影响）
+    h_clear_slot(h, slot);
+    slot_release(h->e, slot);
+    h->toks.clear();
+    h->next = -1;
+    h->snap.clear();
+    h->live = 0;
+    return r;
+}
+int dsv4_dual_pos(void* p, int slot) {
+    H* h = (H*)p;
+    if (slot < 0 || slot > 1 || !h->ds[slot].used) return -1;
+    return (int)h->ds[slot].toks.size();
+}
+int dsv4_dual_used(void* p, int slot) { return (slot >= 0 && slot <= 1) ? ((H*)p)->ds[slot].used : 0; }
+int dsv4_dual_end(void* p) {
+    H* h = (H*)p;
+    h->wait();
+    if (!h->dual_on) return 0;
+    for (int s = 0; s < 2; s++)
+        if (h->ds[s].used) return -2;   // 先把两个槽 drop
+    const int r = dual_enable(h->e, false);
+    if (r == 0) h->dual_on = 0;
+    return r;
+}
+// [dsv4-conc-p1] archive 的 park 模式：1 = 窗口环留在槽位上（零拷贝切换；只有两条序列能这样驻留，
+// 第 3 条要占槽时它的 blob 会失效并被拒绝恢复 = 丢缓存项，不会读错状态）
+void dsv4_set_keep_ring(void* p, int on) { ((H*)p)->keep_ring = on != 0; }
 void dsv4_reset(void* p) {
     H* h = (H*)p;
     h->wait();
@@ -840,6 +1109,8 @@ void dsv4_reset(void* p) {
     h->next = -1;
     h->snap.clear();
     h->live = 0;
+    h->held.clear();   // [cachefix-1218] no conversation, no pictures
+    h->want.clear();
 }
 // [dsv4-rel6-sched] the held conversation belongs to request `id` (> 0) while it is in service: no other prompt reuses
 // it (review rel6 H1); dsv4_end_live(id) when the request ends, wherever its conversation is (held or archived)
@@ -857,10 +1128,22 @@ int dsv4_reusable(void* p, const int* ids, int n) {
     H* h = (H*)p;
     h->wait();
     if (n < 1) return 0;
-    int m = 0, k = h->live || h->hsel != h->sel ? 0 : reusable(h->toks, h->next, h->snap, !h->snap.empty() && snap_pos(h->e) == (int)h->snap.size(), ids, n, &m);
+    // [cachefix-1218] the pictures gate applies here too: this is the length the next start will really reuse (the
+    // scheduler chunks a prompt after it), so it must not count a conversation of another picture
+    int m = 0, k = h->live || h->hsel != h->sel ? 0
+              : ( [&] {
+                    int m0 = 0;
+                    const int k0 = reusable(h->toks, h->next, h->snap,
+                                            !h->snap.empty() && snap_pos(h->e) == (int)h->snap.size(), ids, n, &m0);
+                    return pics_ok(h->held, h->want, ids, n, k0) ? k0 : 0;
+                } )();
     if (h->arch_cap_gib > 0)   // [dsv4-steer] entries of the next start's steering only
         for (auto& e : h->arch)
-            if (!e.live && e.sel == h->sel && (!e.rid || seq_res_alive(h->e, e.rid))) k = std::max(k, reusable(e.toks, e.next, e.snap, e.snap_ok, ids, n, &m));
+            if (!e.live && e.sel == h->sel && (!e.rid || seq_res_alive(h->e, e.rid))) {
+                int m1 = 0;
+                const int k1 = reusable(e.toks, e.next, e.snap, e.snap_ok, ids, n, &m1);
+                if (pics_ok(e.fps, h->want, ids, n, k1)) k = std::max(k, k1);
+            }
     return k;
 }
 // [dsv4-rel6-xprefix] the next dsv4_start / dsv4_prefill_part: its first `n` tokens are a part other prompts may share
