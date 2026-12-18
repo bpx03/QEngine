@@ -1103,6 +1103,35 @@ class Ids(list):
     agent = None  # agents.Info: main-thread detection of the request (prio, tracker feedback)
 
 
+def dsv4_image_mm(images, ids):
+    """[dsv4-vision] the DSV4 image input of a prompt: images = the request's raw image bytes (prompt order), ids =
+    the prompt's tokens (one <｜deepseek_image｜> placeholder each, id 129264) -> (mm, new_ids). Every placeholder
+    becomes its image's span (image_start + n_h rows of n_w image tokens + n_h newlines + image_end, every position
+    the same id, n_h*(n_w+1)+2 tokens); mm = [(start, w, h, rgb), ...] with start = the image_start row's position
+    in new_ids (the engine's dsv4_add_image contract), w/h the 14-aligned picture size (the official load_image's
+    plan, gray letterbox) and rgb = w*h*3 row-major bytes (the engine's ViT patchifies and normalises)."""
+    import io
+
+    from PIL import Image, ImageOps
+
+    import ds_vision_pre as dvp
+    marks = [i for i, t in enumerate(ids) if t == dvp.IMAGE_TOKEN_ID]
+    if len(marks) != len(images):
+        raise ValueError(f"{len(marks)} image placeholders but {len(images)} images")
+    out, mm, last = [], [], 0
+    for pos, data in zip(marks, images):
+        with Image.open(io.BytesIO(data)) as source:
+            img = source.convert("RGB")
+        n_h, n_w, best_h, best_w = dvp.plan_image_grid(img.width, img.height)
+        img = ImageOps.pad(img, (best_w, best_h), color=(127, 127, 127))  # gray letterbox, no stretch (as load_image)
+        out += ids[last:pos]
+        mm.append((len(out), best_w, best_h, img.tobytes()))
+        out += [dvp.IMAGE_TOKEN_ID] * dvp.num_image_tokens(n_h, n_w)
+        last = pos + 1
+    out += ids[last:]
+    return mm, out
+
+
 class QaSplit:
     """Queue-aware prefill / decode time split (Admission.qa step A). Prefill and decode time over the
     last ~QA_TAU seconds (exponential decay); window() = the decode time after a prefill pass of tc seconds."""
@@ -1521,14 +1550,22 @@ class Generator:
                   "presence_penalty %.2f" % (name, sd["temperature"], sd["top_p"], sd["top_k"], sd["min_p"], sd["presence_penalty"]),
                   flush=True)
         self.vision = None
+        # [dsv4-vision] DeepSeek-V4.1 runs the vision tower inside the engine (dsv4_add_image, raw RGB at 14-aligned
+        # sizes): with --vision the images flow through prompt() / finish() into ids.mm instead of being replaced by a
+        # text note; no server-side encoder (Qwen4's VisionEncoder stays for the Qwen family)
+        self.dsv4_vision = bool(args.vision) and prof.is_dsv4
         if args.vision:  # before the engine, so that its KV cache planning sees the memory used
-            from vision import VisionEncoder
-            dev = args.vision_device or f"cuda:{len(args.devices.split(',')) - 1}"
-            t0 = time.time()
-            self.vision = VisionEncoder(args.model, dev, args.max_image_pixels)
-            self.vision_lock = threading.Lock()
-            print(f"vision encoder on {dev} in {time.time() - t0:.1f}s "
-                  f"(max {args.max_image_pixels / 1e6:.1f} MPix per image)", flush=True)
+            if self.dsv4_vision:
+                print("--vision: DeepSeek-V4.1 image input on (the engine runs the vision tower; no server encoder)",
+                      flush=True)
+            else:
+                from vision import VisionEncoder
+                dev = args.vision_device or f"cuda:{len(args.devices.split(',')) - 1}"
+                t0 = time.time()
+                self.vision = VisionEncoder(args.model, dev, args.max_image_pixels)
+                self.vision_lock = threading.Lock()
+                print(f"vision encoder on {dev} in {time.time() - t0:.1f}s "
+                      f"(max {args.max_image_pixels / 1e6:.1f} MPix per image)", flush=True)
         if prof.defaults.get("adapter"):  # [shared-srv] an engine with its own Python adapter (DSV4: server/dsv4_engine.py)
             import importlib
             mod, cls = prof.defaults["adapter"].split(":")
@@ -1631,7 +1668,7 @@ class Generator:
         # [feature-matrix] what the loaded engine can do: start-up lines for flags / variables that need a capability
         # it lacks, and the request parameters it does not support (model_profile.FLAGS / ENV / PARAMS)
         self.caps = engine_caps(self.engine, prof.family, grammar=self.grammars is not None, force=self.can_force,
-                                vision=self.vision is not None, tool_tier=self.tool_tier is not None)
+                                vision=self.vision is not None or self.dsv4_vision, tool_tier=self.tool_tier is not None)
         for line in ignored_settings(prof.family, getattr(args, "given", None), getattr(args, "env0", None),
                                      caps=self.caps, args=args):
             print(line, flush=True)
@@ -1858,7 +1895,7 @@ class Generator:
             for p in c:
                 if p.get("type") != "image":
                     parts.append(p)
-                elif self.vision is not None:
+                elif self.vision is not None or self.dsv4_vision:  # [dsv4-vision] DSV4 keeps the part too (the engine injects the rows)
                     images.append(p["_src"])
                     parts.append({"type": "image"})
                 else:
@@ -1976,7 +2013,27 @@ class Generator:
                     except ValueError:
                         pass
             ids.label, ids.agent, ids.guard = label, info, guard
-            if images:
+            if images and self.dsv4_vision:
+                # [dsv4-vision] DeepSeek-V4.1: no embeddings here — the engine runs the ViT (dsv4_add_image takes the
+                # raw RGB at 14-aligned sizes). Expand each <｜deepseek_image｜> placeholder (one token, id 129264)
+                # into its span and hand the pictures over as ids.mm = [(start, w, h, rgb), ...] (DSV4's own format)
+                from vision import load_image_bytes
+                t0 = time.time()
+                try:
+                    raw[:] = raw or [load_image_bytes(s) for s in images]
+                    mm, exp = dsv4_image_mm(raw, ids)
+                except InputError:
+                    raise
+                except Exception as ex:  # undecodable base64 / not an image / URL not reachable / placeholder mismatch
+                    raise InputError(f"image input: {ex}") from ex
+                n0 = len(ids)
+                hint = ids.hint
+                ids = Ids(exp)
+                ids.hint, ids.mm, ids.label, ids.agent, ids.guard = hint, mm, label, info, guard
+                ids.img = (len(images), 0)
+                print(f"{len(images)} image(s): {len(ids) - n0} span tokens, prepared in {time.time() - t0:.2f}s",
+                      flush=True)
+            elif images:
                 from vision import VisionUnavailable, load_image_bytes
                 t0 = time.time()
                 try:
@@ -4698,7 +4755,7 @@ def build_app(gen: Generator, args):
     @app.get("/v1/models")
     async def models():
         return {"object": "list", "data": [{"id": model_name, "object": "model", "owned_by": "qengine",
-                                            "input_modalities": ["text", "image"] if gen.vision is not None else ["text"],
+                                            "input_modalities": ["text", "image"] if gen.vision is not None or gen.dsv4_vision else ["text"],
                                             **limits()}]}
 
     @app.get("/props")

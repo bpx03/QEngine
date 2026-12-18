@@ -368,6 +368,10 @@ void set_sampling(Engine* E, float temperature, float top_p, int top_k, float mi
 // later pass uses it. A change cancels a step graph captured ahead. The caller keys its cached sequences by it.
 std::string set_steer_vectors(Engine* E, const float* w, int nvec);
 void set_steer(Engine* E, int vec, int mode, int lo, int hi, float scale);
+// [dsv4-vision] 视觉注入（v1）：dsv4_start 前逐图调用（server 侧保证串行）；引擎同步跑 ViT encode 并把 aligner
+// 行存下，供 prefill 的 embedding 查表点注入。0 = 成功，-1 = 失败（原因走 stderr）。
+int add_image(Engine* E, int start, int width, int height, const uint8_t* rgb);
+void clear_images(Engine* E);
 void destroy(Engine* E);
 void print_memory(Engine* E);
 

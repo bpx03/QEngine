@@ -22,8 +22,9 @@ $CXX -O3 -std=c++20 -I$CU/include -c gguf_reader.cpp -o $OUT/gguf_reader.o   # R
 nvcc -O3 -std=c++20 -arch=sm_86 -lineinfo -ccbin $CXX -Xcompiler -O3 -c dsv4.cu -o $OUT/dsv4.o
 nvcc -O3 -std=c++20 -arch=sm_86 -ccbin $CXX -c dsv4_main.cpp -o $OUT/dsv4_main.o
 nvcc -O3 -std=c++20 -arch=sm_86 -ccbin $CXX -c dsv4_sample.cu -o $OUT/dsv4_sample.o   # release prep [dsv4-rel-sample]
+nvcc -O3 -std=c++20 -arch=sm_86 -ccbin $CXX -c ds4_vision.cu -o $OUT/ds4_vision.o   # [dsv4-vision] the ported ViT
 nvcc -O3 -std=c++20 -arch=sm_86 -ccbin $CXX -c ../kernels/sample.cu -o $OUT/sample.o
-nvcc -arch=sm_86 -ccbin $CXX $OUT/dsv4.o $OUT/dsv4_main.o $OUT/dsv4_cpu.o $OUT/dsv4_cpu_avx512.o $OUT/dsv4_cpu_avx2.o $OUT/safetensors.o $OUT/gguf_reader.o $OUT/dsv4_sample.o $OUT/sample.o -lcublas -lcublasLt -lpthread -o $OUT/dsv4_run
+nvcc -arch=sm_86 -ccbin $CXX $OUT/dsv4.o $OUT/dsv4_main.o $OUT/dsv4_cpu.o $OUT/dsv4_cpu_avx512.o $OUT/dsv4_cpu_avx2.o $OUT/safetensors.o $OUT/gguf_reader.o $OUT/dsv4_sample.o $OUT/sample.o $OUT/ds4_vision.o -lcublas -lcublasLt -lpthread -o $OUT/dsv4_run
 echo built $OUT/dsv4_run
 # release prep [dsv4-rel-capi]: the server library (position independent copies of the same objects + the C API)
 if [ -n "${LIB:-1}" ]; then
@@ -34,6 +35,7 @@ if [ -n "${LIB:-1}" ]; then
     $CXX -O3 -std=c++20 -fPIC -I$CU/include -c dsv4_capi.cpp -o $OUT/pic/dsv4_capi.o
     nvcc -O3 -std=c++20 -arch=sm_86 -lineinfo -ccbin $CXX -Xcompiler -O3,-fPIC -c dsv4.cu -o $OUT/pic/dsv4.o
     nvcc -O3 -std=c++20 -arch=sm_86 -ccbin $CXX -Xcompiler -fPIC -c dsv4_sample.cu -o $OUT/pic/dsv4_sample.o
+    nvcc -O3 -std=c++20 -arch=sm_86 -ccbin $CXX -Xcompiler -fPIC -c ds4_vision.cu -o $OUT/pic/ds4_vision.o   # [dsv4-vision]
     nvcc -O3 -std=c++20 -arch=sm_86 -ccbin $CXX -Xcompiler -fPIC -c ../kernels/sample.cu -o $OUT/pic/sample.o
     nvcc -shared -arch=sm_86 -ccbin $CXX $OUT/pic/*.o -lcublas -lcublasLt -lpthread -o $OUT/libqdsv4.so
     echo built $OUT/libqdsv4.so

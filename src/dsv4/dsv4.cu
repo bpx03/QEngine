@@ -44,6 +44,7 @@
 #include "draft_gpu.cuh"  // R22 [dsv4-r22-dmoe8]
 #include "dsv4_sample.h"  // release prep [dsv4-rel-sample]
 #include "gguf_iq.h"
+#include "ds4_vision_store.h"   // [dsv4-vision] Maya v1.2.22 ViT (namespace maya::ds4) + the QEngine store adapter (strata::ds4)
 #include "gguf_reader.h"
 #include <cuda_profiler_api.h>
 #include <nvtx3/nvToolsExt.h>
@@ -915,6 +916,15 @@ struct HashTabs {
 
 struct GgState;   // R16 [dsv4-gguf-iq] (gguf_hooks.h)
 struct GmState;   // release prep [dsv4-rel-gguf] (gguf_model.h)
+// [dsv4-vision] 视觉注入（v1）：一张图在 prompt token 序列里的 span（start = image_start 行的位置）与 ViT aligner
+// 输出（rows：[n_h*n_w][D] BF16 位，行主序，reading order）。span 长度 = n_h * (n_w + 1) + 2（image_start +
+// n_h 行、每行 n_w 个 image 行 + 1 个 image_newline + image_end）。
+struct ImageSpan {
+    int start = 0, n_h = 0, n_w = 0;
+    std::vector<uint16_t> rows;
+};
+constexpr int kImageToken = 129264;   // vision.json 的 image_token_id
+
 class Engine {
 public:
     Options o;
@@ -1088,6 +1098,7 @@ public:
     size_t borrow_bytes = 0;            // carved bytes per card
     int borrow_rows = 0;                // rows of the current carve (0: not borrowed)
     std::vector<std::tuple<int, int, int>> borrowed;   // (layer, pool index, expert) evicted for the current prefill
+    std::vector<std::tuple<int, int, int>> vis_borrowed;   // [dsv4-vision] experts evicted for the current vision room (kVisTail)
     unsigned xseq = 0;                  // forward passes (exchange tags)
     int pass_clock = 0;                 // forward passes of decode (= tokens at one row); NVMe admission ages (r7 M2)
     bool dyn_fp4 = false;
@@ -1178,6 +1189,14 @@ public:
     int mb_host = 0;                  // decode thread: the batch whose host views are in (0 / 1)
     bool pipe_pass = false;           // review r19 L8: the forward running now is a pipelined pass (decode thread)
     std::vector<int> toks;
+    // [dsv4-vision] 视觉注入（v1）：dsv4_start 前 add_image 逐图登记的图（prompt span + aligner 行）；prefill 的
+    // emb_slice 查表点经 image_row_at 把覆盖位置的行换成图行。空 = 纯文本路径（直通，零开销）。tower 懒加载：
+    // 首次 add_image 构造（vision_ensure），Maya v1.2.22 room 借让制：权重驻 host，显存 encode 时才借 room_bytes()。
+    std::vector<ImageSpan> images;
+    std::vector<uint16_t> mk_start, mk_newline, mk_end;   // 三个 marker 行 [D] BF16 位（vision_ensure 读好）
+    strata::ds4::VisionStore* vstore = nullptr;           // vision.bin + vision.json 索引
+    maya::ds4::VisionTower* vit = nullptr;                // ViT（Maya v1.2.22 上游版；room 借让制：encode 时才借显存）
+    int vpatch = 14;                                      // vision.patch_size（span 尺寸校验用）
     int tail_n[4] = {};          // ratio-2 compressor tail rows (0 / 1) per source
     int tc[4] = {};              // compressed rows per source
     // [dsv4-rel4-p2] compressed K/V pool (per source: pages of KVPG rows, the same page ids on every card). The active
@@ -2944,6 +2963,179 @@ static void emb_row(const Engine* E, int t, bf16* dst) {
         const int8_t* q = (const int8_t*)(r + b * 34 + 2);
         for (int j = 0; j < 32; j++) dst[b * 32 + j] = __float2bfloat16(d * (float)q[j]);
     }
+}
+// [dsv4-vision] 视觉注入（v1）：C API dsv4_add_image 的引擎侧。懒加载：首次 add_image 构造 VisionStore
+// （DSV4_VISION_DIR，默认容器内 /app/models/dsv4/vision）+ VisionTower（Maya v1.2.22；room 借让制，最后一张卡 = 草稿器卡
+// E->cards.back().dev），并读好三个 marker 行。调用约定：server 在 dsv4_start 前串行逐图调用（同 dsv4_start，
+// 无并发）。
+static bool vision_ensure(Engine* E, std::string& err) {
+    if (E->vit != nullptr && E->vit->loaded()) return true;
+    if (E->vstore == nullptr) {
+        const char* ev = getenv("DSV4_VISION_DIR");
+        const std::string dir = (ev != nullptr && *ev != '\0') ? ev : "/app/models/dsv4/vision";
+        E->vstore = new strata::ds4::VisionStore();
+        if (!E->vstore->open(dir, err)) {
+            err = "[dsv4] vision: " + err;
+            delete E->vstore;
+            E->vstore = nullptr;
+            return false;
+        }
+    }
+    // 几何来自 checkpoint 自己的 config；out（LLM 维）从 aligner 第一个权重的 shape 读
+    const strata::ds4::VisTensor* w1 = E->vstore->find("aligner.w1.weight");
+    if (w1 == nullptr || w1->shape.size() != 2) {
+        err = "[dsv4] vision: aligner.w1.weight missing or not 2-d";
+        return false;
+    }
+    maya::ds4::VisionGeo g;
+    g.layers = (int) E->vstore->cfg_num("vision.num_hidden_layers", 0);
+    g.dim = (int) E->vstore->cfg_num("vision.hidden_size", 1024);
+    g.heads = (int) E->vstore->cfg_num("vision.num_attention_heads", 16);
+    g.inter = (int) E->vstore->cfg_num("vision.intermediate_size", 2816);
+    g.patch = (int) E->vstore->cfg_num("vision.patch_size", 14);
+    g.merge = (int) E->vstore->cfg_num("vision.downsample_ratio", 3);
+    g.theta = (float) E->vstore->cfg_num("vision.rope_theta", 10000.0);
+    g.eps = 1e-6f;
+    g.max_tokens = (int) E->vstore->cfg_num("vision.max_image_tokens", 1024);
+    g.out = (int) w1->shape[0];
+    if (g.layers <= 0) {
+        err = "[dsv4] vision: no vision.num_hidden_layers in the config";
+        return false;
+    }
+    E->vit = new maya::ds4::VisionTower();
+    if (!E->vit->load(g, E->cards.back().dev, E->vstore->reader(), err)) {   // Maya v1.2.22：无 lazy 参数；显存由 encode 的 room 提供
+        err = "[dsv4] vision: tower load: " + err;
+        delete E->vit;   // (~VisionTower 释放半程 load 拿走的东西)
+        E->vit = nullptr;
+        return false;
+    }
+    E->mk_start.assign(D, 0);
+    E->mk_newline.assign(D, 0);
+    E->mk_end.assign(D, 0);
+    if (!E->vstore->read_bf16("image_start", E->mk_start.data()) ||
+        !E->vstore->read_bf16("image_newline", E->mk_newline.data()) ||
+        !E->vstore->read_bf16("image_end", E->mk_end.data())) {
+        err = "[dsv4] vision: marker row (image_start / image_newline / image_end) missing or unreadable";
+        delete E->vit;
+        E->vit = nullptr;
+        return false;
+    }
+    E->vpatch = g.patch;
+    logf_("[dsv4-vision] tower loaded (maya v1.2.22): %d layers, grid up to %d patches, room %.1f MiB on CUDA%d (borrowed per encode)\n",
+          g.layers, E->vit->max_patches(), (double) E->vit->room_bytes() / (1 << 20), E->cards.back().dev);
+    return true;
+}
+// [dsv4-vision] 视觉注入（v1）：位置 pos 被某张图的 span 覆盖且 token 是 image token 时，把对应行（image_start /
+// IMAGE 行 / image_newline / image_end，各 [D] BF16）拷进 dst 并返回 true；否则返回 false（调用方回退 emb_row
+// 查表）。只读 E->images：emb_slice 的并发线程下安全。布局（offset = pos - span.start）：
+//   offset 0 = image_start；offset total-1 = image_end；中间 r-=1 后 row = r/(n_w+1)、col = r%(n_w+1)，
+//   col < n_w 为 IMAGE 行 rows[row*n_w+col]，col == n_w 为 image_newline。
+// v1: span must not cross a prefill chunk boundary（server 侧保证整段图一次调用喂入）。
+static bool image_row_at(const Engine* E, int pos, bf16* dst) {
+    if (E->images.empty()) return false;
+    for (const ImageSpan& sp : E->images) {
+        const int total = sp.n_h * (sp.n_w + 1) + 2;
+        if (pos < sp.start || pos >= sp.start + total) continue;
+        if (E->toks[pos] != kImageToken) { logf_("[dsv4-vision] WARNING pos %d in span but toks=%d != %d, no inject\n", pos, E->toks[pos], kImageToken); return false; }
+        int r = pos - sp.start;
+        const uint16_t* src;
+        if (r == 0) src = E->mk_start.data();
+        else if (r == total - 1) src = E->mk_end.data();
+        else {
+            r -= 1;
+            const int row = r / (sp.n_w + 1), col = r % (sp.n_w + 1);
+            src = col < sp.n_w ? sp.rows.data() + (size_t)(row * sp.n_w + col) * D : E->mk_newline.data();
+        }
+        memcpy(dst, src, (size_t)D * 2);
+        return true;
+    }
+    return false;
+}
+// [dsv4-vision] kVisTail room borrowing (defined beside gborrow_ws): lend the vision card's expert-pool tail to a
+// picture's room; vis_tail_give reads the experts back. A nullptr from take means the caller falls back to cudaMalloc.
+static uint8_t* vis_tail_take(Engine* E, size_t need, std::string& err);
+static bool vis_tail_give(Engine* E);
+// [dsv4-vision] C API dsv4_add_image：校验 start/width/height（两边都是 patch 的倍数且 > 0、span 不重叠），
+// 同步跑 ViT encode，rows/n_h/n_w 存进 images。0 = 成功；-1 = 失败（原因走 stderr，同 C API 惯例）。
+int add_image(Engine* E, int start, int width, int height, const uint8_t* rgb) {
+    if (E == nullptr || rgb == nullptr) {
+        fprintf(stderr, "[dsv4] add_image: null handle or rgb\n");
+        return -1;
+    }
+    std::string err;
+    if (!vision_ensure(E, err)) {
+        fprintf(stderr, "[dsv4] add_image: %s\n", err.c_str());
+        return -1;
+    }
+    const int patch = E->vpatch > 0 ? E->vpatch : 14;
+    if (start < 0 || width <= 0 || height <= 0 || width % patch != 0 || height % patch != 0) {
+        fprintf(stderr, "[dsv4] add_image: bad span/picture: start=%d %dx%d (both sides must be multiples of %d, > 0)\n",
+                start, width, height, patch);
+        return -1;
+    }
+    std::vector<uint16_t> rows;
+    int n_h = 0, n_w = 0;
+    {   // [dsv4-vision] room 借让：kVisTail（借视觉卡专家池尾部，忙时也能拿到）→ kVisFree（cudaMalloc 兜底）→ 明确报错。
+        // QEngine 显存策略"用满"（专家池+KV 占满空闲），kVisFree 在忙时可能 <room 而失败；kVisTail 从本就预留可借的
+        // 池尾部借（in_gtail 保证该区域专家有 host 副本），encode 完读回专家。仿 Maya take_vis_room/lend_tail。
+        const int vdev = E->cards.back().dev;
+        int prev_dev = 0;
+        cudaGetDevice(&prev_dev);
+        cudaSetDevice(vdev);
+        const size_t need = E->vit->room_bytes();
+        uint8_t* room = vis_tail_take(E, need, err);   // kVisTail；nullptr = 不可借（err 说明原因）
+        bool used_tail = room != nullptr;
+        uint8_t* room_raw = nullptr;
+        if (!used_tail) {
+            const std::string tail_why = err;   // kVisTail 失败原因，进 kVisFree 的日志
+            const cudaError_t ce = cudaMalloc(&room_raw, need + 256);   // +256 裕量：指针抬 256 对齐后释放原指针
+            if (ce != cudaSuccess) {
+                cudaGetLastError();
+                fprintf(stderr, "[dsv4] add_image: no room for the picture: kVisTail unavailable (%s) and "
+                        "cudaMalloc(%zu MiB) on CUDA%d failed: %s\n", tail_why.c_str(), need >> 20, vdev, cudaGetErrorString(ce));
+                cudaSetDevice(prev_dev);
+                return -1;
+            }
+            room = (uint8_t*) (((uintptr_t) room_raw + 255) & ~(uintptr_t) 255);
+            logf_("[dsv4-vision] room kVisFree: cudaMalloc %zu MiB on CUDA%d (kVisTail unavailable: %s)\n",
+                  need >> 20, vdev, tail_why.c_str());
+        }
+        const bool enc_ok = E->vit->encode(rgb, width, height, room, rows, n_h, n_w, err);
+        if (used_tail) vis_tail_give(E);   // encode 已同步它的流（Maya 契约），池尾可安全读回
+        else cudaFree(room_raw);
+        cudaSetDevice(prev_dev);
+        if (!enc_ok) {
+            fprintf(stderr, "[dsv4] add_image: encode %dx%d failed: %s\n", width, height, err.c_str());
+            return -1;
+        }
+    }
+    const int total = n_h * (n_w + 1) + 2;
+    for (const ImageSpan& sp : E->images) {   // span 不重叠（否则注入点会配错图）
+        const int a0 = sp.start, a1 = sp.start + sp.n_h * (sp.n_w + 1) + 2;
+        if (start < a1 && a0 < start + total) {
+            fprintf(stderr, "[dsv4] add_image: span [%d, %d) overlaps an existing one\n", start, start + total);
+            return -1;
+        }
+    }
+    ImageSpan sp;
+    sp.start = start;
+    sp.n_h = n_h;
+    sp.n_w = n_w;
+    {   // [dsv4-vision] rows health summary (min/max/mean; an all-equal spread would mean a dead encode)
+        float lo = 1e30f, hi = -1e30f, sum = 0;
+        for (uint16_t b : rows) { uint32_t u = (uint32_t) b << 16; float v; memcpy(&v, &u, 4); lo = std::min(lo, v); hi = std::max(hi, v); sum += v; }
+        float mean = rows.empty() ? 0 : sum / rows.size();
+        logf_("[dsv4-vision] rows: %zu vals, min %.4f max %.4f mean %.4f\n", rows.size(), lo, hi, mean);
+    }
+    sp.rows = std::move(rows);
+    E->images.push_back(std::move(sp));
+    logf_("[dsv4-vision] image at prompt %d: %dx%d -> grid %dx%d, %d-token span\n", start, width, height, n_h, n_w,
+          total);
+    return 0;
+}
+// [dsv4-vision] C API dsv4_clear_images：清空已加的图（tower 与 marker 行保持 resident，供下一轮用）
+void clear_images(Engine* E) {
+    if (E != nullptr) E->images.clear();
 }
 // [dsv4-pf3-lazy] cuBLAS loads its kernels lazily (CUDA lazy loading): the first prefill of a process loaded them
 // (~54 ms; ~1.2 s when another thread held the mmap lock, e.g. a reader of /proc/PID/smaps_rollup). The prefill's cuBLAS
@@ -6967,9 +7159,41 @@ static int g_egp_rows = 0;
 static long g_egp_n = 0;
 static double g_egp[7][5] = {};
 static double g_egq[2][4] = {};
+// [dsv4-vision-fix] RAII guard for the Engram image mask's device buffer: cudaMallocAsync on construction,
+// cudaFreeAsync on the same stream on destruction (ordered after all prior work, so the kernels see valid bytes).
+struct EgMaskGuard {
+    uint8_t* d = nullptr;
+    cudaStream_t st = nullptr;
+    ~EgMaskGuard() { if (d != nullptr) cudaFreeAsync(d, st); }   // no DCK: a failed free leaks a few bytes, never aborts
+    EgMaskGuard() = default;
+    EgMaskGuard(const EgMaskGuard&) = delete;
+    EgMaskGuard& operator=(const EgMaskGuard&) = delete;
+};
+
 // engram for the tokens at positions s .. s + n - 1 (toks holds them): h += gate * value
 static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
     const int li = l == 1 ? 0 : 1;
+    // [dsv4-vision-eg] official engram_mask = ~image_mask: rows whose position falls in an image span take no
+    // Engram gate contribution. Empty for the pure-text path -> eg_mask stays nullptr -> the gate is bit-identical.
+    // [dsv4-vision-fix] the mask must live in DEVICE memory (the kernel reads mask[i] on the GPU); a host pointer
+    // causes an illegal memory access.  Built on the host, copied to a device buffer via cudaMallocAsync/cudaMemcpyAsync
+    // on the compute stream, freed by the RAII guard on the same stream (ordered after all kernel launches).
+    EgMaskGuard eg_mask_guard;
+    eg_mask_guard.st = c.st;
+    const uint8_t* eg_mask = nullptr;
+    if (!E->images.empty()) {
+        std::vector<uint8_t> eg_img_mask(n, 0);
+        for (const ImageSpan& sp : E->images) {
+            const int total = sp.n_h * (sp.n_w + 1) + 2;
+            for (int i = 0; i < n; i++) {
+                const int pos = s + i;
+                if (pos >= sp.start && pos < sp.start + total) eg_img_mask[i] = 1;
+            }
+        }
+        DCK(cudaMallocAsync((void**) &eg_mask_guard.d, n, c.st));
+        DCK(cudaMemcpyAsync(eg_mask_guard.d, eg_img_mask.data(), n, cudaMemcpyHostToDevice, c.st));
+        eg_mask = eg_mask_guard.d;
+    }
     if (tl_cap) {   // R10 step graph (one row, NVMe rows): the decode thread stages the rows after the launch and raises
                     // egflag[li]; the graph waits for it, copies the 24 rows from the pinned staging and decodes them
         DCHECK(E->eg_nvme && n == 1, "graph engram needs NVMe rows and one row");
@@ -6980,7 +7204,7 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
         if (E->eg_q6k) k_eg_decode_q6k<<<24, 256, 0, c.st>>>(c.d_egrows, 24, emb);
         else k_eg_decode_fp8<<<24, 256, 0, c.st>>>(c.d_egrows, 24, emb);
         linq(c, W.e_wkv, emb, EG_DIM, 1, kv, (HC + 1) * D);
-        k_eg_gate<<<dim3(1, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h);
+        k_eg_gate<<<dim3(1, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h, eg_mask);
         return;
     }
     if (E->eg_nvme) {   // lossless rows fetched from NVMe (prefetched at the start of the forward)
@@ -7029,7 +7253,7 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
             k_eg_decode_q6k_h<<<n * 24, 256, 0, c.st>>>(stg, n * 24, emb);
             DCK(cudaEventRecord(ev, c.st));
             linq(c, W.e_wkv, emb, EG_DIM, n, kv, (HC + 1) * D);
-            k_eg_gate<<<dim3(n, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h);
+            k_eg_gate<<<dim3(n, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h, eg_mask);
             return;
         }
         for (int i0 = 0; i0 < n; i0 += SUB) {
@@ -7050,7 +7274,10 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
             if (E->eg_q6k) k_eg_decode_q6k<<<m * 24, 256, 0, c.st>>>(c.d_egrows, m * 24, emb);
             else k_eg_decode_fp8<<<m * 24, 256, 0, c.st>>>(c.d_egrows, m * 24, emb);
             linq(c, W.e_wkv, emb, EG_DIM, m, kv, (HC + 1) * D);
-            k_eg_gate<<<dim3(m, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h + (size_t)i0 * HC * D);
+// [crashfix-1218] the pure-text path leaves eg_mask == nullptr: pointer arithmetic on it is UB and hands
+            // k_eg_gate a bogus non-null mask (nullptr + i0 != nullptr) -> the kernel reads it -> IMA. Pass nullptr
+            // instead: the kernel's `mask != nullptr` check is exactly the gate-every-row (pre-mask) semantics.
+            k_eg_gate<<<dim3(m, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h + (size_t)i0 * HC * D, eg_mask ? eg_mask + i0 : nullptr);
         }
         return;
     }
@@ -7095,7 +7322,10 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
         k_eg_decode<<<m * 24, 256, 0, c.st>>>(c.d_egrows, c.d_egoff, c.d_egbits, m * 24, c.d_cb + 2 * 16,
                                                c.d_cb + 3 * 16, c.d_cb + 4 * 16, emb);
         linq(c, W.e_wkv, emb, EG_DIM, m, kv, (HC + 1) * D);
-        k_eg_gate<<<dim3(m, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h + (size_t)i0 * HC * D);
+// [crashfix-1218] the pure-text path leaves eg_mask == nullptr: pointer arithmetic on it is UB and hands
+        // k_eg_gate a bogus non-null mask (nullptr + i0 != nullptr) -> the kernel reads it -> IMA. Pass nullptr
+        // instead: the kernel's `mask != nullptr` check is exactly the gate-every-row (pre-mask) semantics.
+        k_eg_gate<<<dim3(m, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h + (size_t)i0 * HC * D, eg_mask ? eg_mask + i0 : nullptr);
     }
 }
 
@@ -11172,8 +11402,11 @@ static void forward(Engine* E, int s, int n) {
     static const bool emb_mt_off = env_on("DSV4_NOEMBMT");
     const int nt = n > MAXR && !emb_mt_off ? std::min(8, std::max(1, n / 256)) : 1;
     auto emb_slice = [E, s, n, nt](int t) {
-        for (int i = (int)((long)n * t / nt); i < (int)((long)n * (t + 1) / nt); i++)
-            emb_row(E, E->toks[s + i], E->h_emb + (size_t)i * D);
+        for (int i = (int)((long)n * t / nt); i < (int)((long)n * (t + 1) / nt); i++) {
+            // [dsv4-vision] 图 span 覆盖且是 image token 的位置：注入 ViT 行；否则原查表
+            if (!image_row_at(E, s + i, E->h_emb + (size_t)i * D))
+                emb_row(E, E->toks[s + i], E->h_emb + (size_t)i * D);
+        }
     };
     std::vector<std::thread> embt;
     int ns = 1;   // slices handed to threads: 1..ns-1
@@ -12245,6 +12478,127 @@ static bool gborrow_ws(Engine* E, bool on, int C) {
     E->borrowed.clear();
     return true;
 }
+
+// [dsv4-vision] kVisTail: lend the vision card's expert-pool tail to a picture's room (the QEngine analogue of Maya's
+// lend_tail).  Evicts the pool slots overlapping the vision card's region [dpool_bytes - need_region, dpool_bytes) --
+// their experts keep an exact host copy (in_gtail guarantees that for the prefill borrow region, and the guard below
+// re-checks it) -- and returns the 256-aligned region start as the room.  vis_tail_give reads the experts back.  The
+// prefill workspace pointers are NOT touched (this is not ws_carve): add_image runs while the engine is idle (server
+// start_begin, before dsv4_start, QE_MAX_ACTIVE=1), so nothing reads those experts between take and give.
+// Returns nullptr (err filled) when borrowing is unavailable; the caller then falls back to cudaMalloc (kVisFree).
+static uint8_t* vis_tail_take(Engine* E, size_t need, std::string& err) {
+    const int vcard = (int) E->cards.size() - 1;   // the vision card (cards.back(), where the tower loads)
+    if (!E->gborrow) { err = "pool-tail borrowing off (needs the expert split / --borrow)"; return nullptr; }
+    Card& vc = E->cards[vcard];
+    if (vc.dpool == nullptr || vc.dpool_bytes == 0) { err = "the vision card has no expert pool"; return nullptr; }
+    const size_t need_region = need + 256;   // +256 so the 256-aligned start still leaves `need` bytes inside the pool
+    if (need_region > E->borrow_bytes + 256) {
+        err = "room " + std::to_string(need >> 20) + " MiB exceeds the borrowable tail (" + std::to_string(E->borrow_bytes >> 20) + " MiB)";
+        return nullptr;
+    }
+    const size_t region_off = (vc.dpool_bytes - need_region + 255) & ~(size_t) 255;
+    auto in_reg = [&](int g) {   // the slot's bytes overlap the vision card's region [region_off, dpool_bytes)
+        if (g < 0 || gs_card(g) != vcard) return false;
+        const Card& k = E->cards[gs_card(g)];
+        const int idx = gs_idx(g);
+        for (int l = NL - 1; l >= 0; l--)
+            if (idx >= k.ps0[l] && idx < k.ps0[l] + k.pnl[l])
+                return k.ploff[l] + (size_t) (idx - k.ps0[l] + 1) * expert_bytes(pool_fmt(E, l)) > region_off;
+        return false;
+    };
+    // every expert in the region needs its exact host copy (the same guard gborrow_ws applies); else fall back
+    for (int l = 0; l < NL; l++) {
+        Layer& W = E->L[l];
+        for (int e = 0; e < NE; e++)
+            if (in_reg(W.h_dslot[e]) && ((!W.hx[e] && !E->gm) || W.hfmt[e] != pool_fmt(E, l))) {
+                err = "layer " + std::to_string(l) + " expert " + std::to_string(e) + " in the tail has no exact host copy";
+                return nullptr;
+            }
+    }
+    for (auto& c : E->cards) { DevGuard dg(c.dev); DCK(cudaDeviceSynchronize()); }   // pending copies into the region done
+    E->vis_borrowed.clear();
+    for (int l = 0; l < NL; l++) {
+        Layer& W = E->L[l];
+        for (size_t i = 0; i < W.dpool.size(); i++) {
+            if (!in_reg(W.dpool[i])) continue;
+            if (W.pend_job[i] >= 0) {   // a GGUF re-pack admission in flight: let the reader finish, drop it (as gborrow_ws)
+                XJob& J = E->cards[W.card].xj[W.pend_job[i]];
+                int js;
+                for (auto tw = clk::now(); (js = J.state.load(std::memory_order_acquire)) == 1;) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    DCHECK(ms_since(tw) < 120000, "GGUF expert re-pack (vision room): no answer for 120 s");
+                }
+                J.state.store(0, std::memory_order_release);
+                W.pend_job[i] = -1;
+            }
+            if (!W.pend_m.empty() && W.pend_m[i] >= 0) {   // a swap's victim D2H is done: it keeps those bytes as its host copy
+                W.hx[W.pend_m[i]] = W.pend_h[i];
+                W.pend_m[i] = -1;
+                W.pend_h[i] = nullptr;
+            }
+            const int e = W.dyn_e[i];
+            if (e >= 0) {
+                set_pslot(E, W, e, -1);
+                if (!W.inpool.empty()) W.inpool[e] = 0;
+                if (W.bor.empty()) W.bor.assign(NE, 0);
+                W.bor[e] = 1;
+                E->vis_borrowed.push_back({l, (int) i, e});
+            }
+            W.dyn_e[i] = -1;
+            W.pend_e[i] = -2;   // lent to the vision room: neither free nor a victim
+        }
+    }
+    logf_("[dsv4-vision] room kVisTail: CUDA%d pool tail, %zu MiB at offset %zu, %zu experts lent\n", vcard,
+          need_region >> 20, region_off, E->vis_borrowed.size());
+    return vc.dpool + region_off;
+}
+
+// [dsv4-vision] hand the lent pool tail back: copy the evicted experts' host bytes into their slots and restore the
+// pool tables (the restore half of gborrow_ws, minus the workspace-pointer part, which vis_tail_take never touched).
+static bool vis_tail_give(Engine* E) {
+    if (E->vis_borrowed.empty()) return true;
+    for (auto& c : E->cards) { DevGuard dg(c.dev); DCK(cudaDeviceSynchronize()); }
+    static uint8_t* vtmp = nullptr;
+    for (auto [l, i, e] : E->vis_borrowed) {   // the host copy is the slot's bytes
+        Layer& W = E->L[l];
+        Card& k = E->cards[gs_card(W.dpool[i])];
+        DevGuard dg(k.dev);
+        if (!W.hx[e]) {   // no host copy: re-packed from the GGUF (synchronous, after the encode)
+            if (!vtmp) {
+                size_t mx = 0;
+                for (int l2 = 0; l2 < NL; l2++) mx = std::max(mx, expert_bytes(E->gg->fmt[l2]));
+                DCK(cudaHostAlloc((void**) &vtmp, mx, cudaHostAllocPortable));
+            }
+            DCK(cudaStreamSynchronize(k.cp));
+            gg_repack_expert(E, l, e, vtmp);
+            DCK(cudaMemcpyAsync(pool_slot_ptr(E, k, l, W.dpool[i]), vtmp, expert_bytes(pool_fmt(E, l)), cudaMemcpyHostToDevice, k.cp));
+            DCK(cudaStreamSynchronize(k.cp));
+        } else
+            DCK(cudaMemcpyAsync(pool_slot_ptr(E, k, l, W.dpool[i]), W.hx[e], expert_bytes(pool_fmt(E, l)), cudaMemcpyHostToDevice, k.cp));
+    }
+    // no host wait: each card's eager stream waits for the copy-backs before the table updates (as gborrow_ws)
+    for (auto& k : E->cards) { DevGuard dg(k.dev); DCK(cudaEventRecord(k.ev_brw, k.cp)); }
+    for (auto& c : E->cards) { DevGuard dg(c.dev); for (auto& k : E->cards) DCK(cudaStreamWaitEvent(c.est, k.ev_brw, 0)); }
+    for (int l = 0; l < NL; l++) {
+        for (auto& pe : E->L[l].pend_e)
+            if (pe == -2) pe = -1;
+        if (!E->L[l].bor.empty()) std::fill(E->L[l].bor.begin(), E->L[l].bor.end(), 0);
+    }
+    for (auto [l, i, e] : E->vis_borrowed) {
+        Layer& W = E->L[l];
+        if (W.h_dslot[e] >= 0) continue;   // seeded elsewhere meanwhile
+        bool pend = false;
+        for (int pe : W.pend_e) pend |= pe == e;
+        if (pend) continue;
+        set_pslot(E, W, e, W.dpool[i]);
+        if (!W.inpool.empty()) W.inpool[e] = 1;
+        W.dyn_e[i] = e;
+    }
+    logf_("[dsv4-vision] room kVisTail: %zu experts read back into the pool tail\n", E->vis_borrowed.size());
+    E->vis_borrowed.clear();
+    return true;
+}
+
 static double g_instr_ms = 0;   // [dsv4-pf6-net]
 static void snap_finish(Engine* E);
 // [dsv4-xcall] the held state is pending (pos < xpend_until: a chunk that skipped layers 21-39 ended less than xcone_need()
@@ -14061,6 +14415,9 @@ void destroy(Engine* E) {
     }
     for (auto& [id, r] : E->kvres) kvh_release(E, r.host);   // [dsv4-rel5-p3]
     kvh_trim(E, 0);
+    if (E->vit != nullptr) { delete E->vit; E->vit = nullptr; }   // [dsv4-vision] (~VisionTower releases its memory)
+    delete E->vstore;   // (VisionStore 的析构 unmap vision.bin)
+    E->vstore = nullptr;
     delete E->gg;   // R16 [dsv4-gguf-iq] (null outside the GGUF mode)
     delete E;
 }
