@@ -288,7 +288,12 @@ static int start_begin(void* p, const int* ids, int n, int k, unsigned long long
     const double ts_drain = FE::now_ms();
     e->no_ahead = false;
     const long long sk = e->steer_key();  // qe_set_steering before the start (the server sets it for every request)
-    e->k = std::max(0, std::min(k, std::min(e->kmax, MAXP - 1)));  // (a verify step holds <= MAXP rows: re-review R3)
+    // the request asks for k, FLASH_MTP_K caps it, a verify step holds <= MAXP rows (re-review R3)
+    e->k = flash::mtp_k_eff(k, std::min(e->kmax, MAXP - 1));
+    if (k > 0 && e->k < k && !e->mtp_k_logged) {  // say it once when the env is quietly costing drafts
+        e->mtp_k_logged = true;
+        fprintf(stderr, "[qflash] MTP drafts: k=%d requested, %d a step (FLASH_MTP_K caps the request at %d)\n", k, e->k, e->kmax);
+    }
     if (e->k > 0) for (int r = 0; r < e->ng; r++) e->W[r]->dfl_set_mtp_k(e->k);  // [q35-dflash-build] (host-side value)
     FE::Pf pf;
     pf.t_begin = FE::now_ms();

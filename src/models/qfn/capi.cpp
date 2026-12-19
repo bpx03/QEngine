@@ -13,6 +13,7 @@
 #include "prefill_ngram.h"
 #include "../../common/kv_order.h"
 #include "drafter_lookup.h"
+#include "drafter_mtp_k.h"  // the draft-count cap, in a CUDA-free header a unit test can read
 #include "../../common/kv_slots.h"
 #include "../../common/kernels/watchdog.cuh"
 #include <optional>
