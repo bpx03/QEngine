@@ -1183,6 +1183,22 @@ int main() {
     guard::test_slabset();
     guard::test_drop_rows();
     test_drop_source();
+    // FLASH_ARCHIVE_MIN_TOKENS policy (length counted past pinned system prefix)
+    EXPECT(!kve::skip_archive(0, 100, 0, false, false));
+    EXPECT(!kve::skip_archive(-1, 100, 0, false, false));
+    EXPECT(kve::skip_archive(4096, 1500, 0, false, false));
+    EXPECT(kve::skip_archive(4096, 4095, 0, false, false));
+    EXPECT(!kve::skip_archive(4096, 4096, 0, false, false));
+    EXPECT(!kve::skip_archive(4096, 16384, 0, false, false));
+    EXPECT(kve::skip_archive(4096, 14568, 14068, false, false));   // 500-token tail past 14K pin: skip
+    EXPECT(kve::skip_archive(4096, 18163, 14068, false, false));   // 4095-token tail past 14K pin: skip
+    EXPECT(!kve::skip_archive(4096, 18164, 14068, false, false));  // 4096-token tail past 14K pin: archive
+    EXPECT(kve::skip_archive(4096, 1029, 1029, false, false));     // 0-token tail: skip
+    EXPECT(kve::skip_archive(4096, 500, 1029, false, false));      // pin > tokens clamp: skip
+    EXPECT(!kve::skip_archive(4096, 500, 0, true, false));         // paused: never skip
+    EXPECT(!kve::skip_archive(4096, 14568, 14068, true, false));   // paused with pin: never skip
+    EXPECT(!kve::skip_archive(4096, 500, 0, false, true));         // parked: never skip
+    EXPECT(!kve::skip_archive(4096, 14568, 14068, false, true));   // parked with pin: never skip
     fprintf(stderr, "%lld ops, %lld restores (%lld through a segment reaching past kv_n), %lld forks, %lld whole drops, %lld cuts, "
             "%lld refused writes\n", ops, restores, partial_seg, forks, drops, cuts, refused);
     EXPECT(restores > 1000 && forks > 100 && drops > 100 && cuts > 100 && partial_seg > 0);
