@@ -574,11 +574,7 @@ static void steal_loop(CpuLane::Steal* st, int id, int nt, const F& f, std::atom
         if (fr >= bk) break;
         if (st[id].fb.compare_exchange_weak(v, v + (1ull << 32), std::memory_order_relaxed)) f(id, (int)fr);
     }
-    const int cc = 6, c0 = id / cc * cc;
-    for (int k = 1; k < nt; k++) {
-        int vic = k < cc ? c0 + (id - c0 + k) % cc : (c0 + cc + (k - cc)) % nt;
-        if (k < cc && vic >= nt) continue;
-        if (k >= cc && vic >= c0 && vic < c0 + cc) continue;
+    auto steal_from = [&](int vic) {
         for (;;) {   // victim's range, back
             uint64_t v = st[vic].fb.load(std::memory_order_relaxed);
             const uint32_t fr = (uint32_t)(v >> 32), bk = (uint32_t)v;
@@ -588,6 +584,27 @@ static void steal_loop(CpuLane::Steal* st, int id, int nt, const F& f, std::atom
                 ns++;
             }
         }
+    };
+    if (numa_shard_enabled()) {
+        const NumaLanePlan& P = numa_lane_plan(nt, 0);
+        if (P.active) {
+            static const bool no_xsteal = getenv("DSV4_NUMA_NO_XSTEAL") && atoi(getenv("DSV4_NUMA_NO_XSTEAL")) != 0;
+            const int u = P.worker_node_slot(id);
+            const int s0 = P.node_w0[u], s1 = P.node_w1[u], sn = s1 - s0;
+            for (int k = 1; k < sn; k++) steal_from(s0 + (id - s0 + k) % sn);
+            if (!no_xsteal) {
+                for (int k = 0; k < nt - sn; k++) steal_from((s1 + k) % nt);
+            }
+            if (stolen && ns) stolen->fetch_add(ns, std::memory_order_relaxed);
+            return;
+        }
+    }
+    const int cc = 6, c0 = id / cc * cc;
+    for (int k = 1; k < nt; k++) {
+        int vic = k < cc ? c0 + (id - c0 + k) % cc : (c0 + cc + (k - cc)) % nt;
+        if (k < cc && vic >= nt) continue;
+        if (k >= cc && vic >= c0 && vic < c0 + cc) continue;
+        steal_from(vic);
     }
     if (stolen && ns) stolen->fetch_add(ns, std::memory_order_relaxed);
 }

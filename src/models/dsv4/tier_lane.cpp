@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 #include "engine.h"
 
@@ -55,6 +56,80 @@ int cpu_isa() {
 }
 const char* cpu_isa_name(int isa) { return isa == 1 ? "AVX-512" : isa == 0 ? "AVX2" : "none"; }
 
+// Capture initial process affinity before CpuLane::start modifies caller thread affinity.
+static const std::vector<int> g_init_allowed_cpus = [] {
+#ifdef __linux__
+    return capture_allowed_cpus();
+#else
+    return std::vector<int>{};
+#endif
+}();
+
+static const NumaTopology& host_numa_topology() {
+    static const NumaTopology topo = [] {
+#ifdef __linux__
+        return read_host_numa_topology(g_init_allowed_cpus);
+#else
+        return NumaTopology{};
+#endif
+    }();
+    return topo;
+}
+
+bool numa_shard_enabled() {
+    static const bool on = [] {
+        const char* e = getenv("DSV4_NUMA_SHARD");
+        if (!e || atoi(e) == 0) return false;
+        return host_numa_topology().nodes.size() >= 2;
+    }();
+    return on;
+}
+
+const NumaLanePlan& numa_lane_plan(int nt, int first_cpu) {
+    static std::mutex mu;
+    static std::vector<NumaLanePlan> cache;
+    static const NumaLanePlan inactive;
+    if (!numa_shard_enabled() || first_cpu != 0) return inactive;
+    std::lock_guard<std::mutex> lk(mu);
+    for (const auto& p : cache)
+        if (p.nt == nt) return p;
+    cache.push_back(make_numa_lane_plan(host_numa_topology(), nt, first_cpu));
+    return cache.back();
+}
+
+int lane_cpu_for_worker(int id, int nt, int first_cpu) {
+    if (numa_shard_enabled() && first_cpu == 0) {
+        const NumaLanePlan& P = numa_lane_plan(nt, first_cpu);
+        if (P.active && id >= 0 && id < P.nt) return P.worker_cpu[id];
+    }
+    return first_cpu + id;
+}
+
+int lane_cpu_for_enqueue(int nt) {
+    if (numa_shard_enabled()) {
+        const NumaLanePlan& P = numa_lane_plan(nt, 0);
+        if (P.active) return P.enq_cpu;
+    }
+    return -1;
+}
+
+static std::atomic<uint64_t> g_lane_epoch{1};
+
+static void pin_worker0_if_needed(int nt) {
+    if (!numa_shard_enabled()) return;
+    const NumaLanePlan& P = numa_lane_plan(nt, 0);
+    if (!P.active || P.srv_cpus.empty()) return;
+    static thread_local uint64_t tl_ep = 0;
+    const uint64_t ep = g_lane_epoch.load(std::memory_order_acquire);
+    if (tl_ep != ep) {
+        cpu_set_t cs;
+        CPU_ZERO(&cs);
+        CPU_SET(P.worker_cpu[0], &cs);
+        pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
+        tl_ep = ep;
+    }
+}
+
 // ---------------------------------------------------------------- lane
 void CpuLane::set_codebooks(const float* cb3, const float* cb2) {
     auto snap = [](const float* c, int n, uint8_t* lut, float* eff) {
@@ -93,16 +168,35 @@ void CpuLane::start(int nthreads, int first_cpu) {
     steal_ = !getenv("DSV4_LANESTEAL") || atoi(getenv("DSV4_LANESTEAL")) != 0;   // R24 [dsv4-r24-steal]: default, =0 off
     st1_ = std::unique_ptr<Steal[]>(new Steal[nt_]);
     st3_ = std::unique_ptr<Steal[]>(new Steal[nt_]);
+    g_lane_epoch.fetch_add(1, std::memory_order_release);
+    const NumaLanePlan& np = numa_lane_plan(nt_, first_cpu);
+    if (np.active) {
+        fprintf(stderr, "CPU lane NUMA: %d threads across %d nodes (", nt_, np.n_nodes);
+        for (int u = 0; u < np.n_nodes; u++)
+            fprintf(stderr, "%snode%d:%d", u ? ", " : "", np.node_id[u], np.node_w1[u] - np.node_w0[u]);
+        fprintf(stderr, "); enq CPU %d", np.enq_cpu);
+        if (!np.srv_cpus.empty()) {
+            fprintf(stderr, "; srv CPU");
+            for (size_t k = 0; k < np.srv_cpus.size(); k++) fprintf(stderr, "%s%d", k ? "," : " ", np.srv_cpus[k]);
+        }
+        fprintf(stderr, "\n");
+    }
     for (int i = 1; i < nt_; i++) th_.emplace_back([this, i, first_cpu] {
         cpu_set_t cs;
         CPU_ZERO(&cs);
-        CPU_SET(first_cpu + i, &cs);
+        CPU_SET(lane_cpu_for_worker(i, nt_, first_cpu), &cs);
         pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
         worker(i);
     });
     cpu_set_t cs;
     CPU_ZERO(&cs);
-    CPU_SET(first_cpu, &cs);
+    if (np.active && !np.srv_cpus.empty()) {
+        for (int c : np.srv_cpus) CPU_SET(c, &cs);
+    } else if (np.active) {
+        CPU_SET(np.worker_cpu[0], &cs);
+    } else {
+        CPU_SET(first_cpu, &cs);
+    }
     pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs);
 }
 void CpuLane::stop() {
@@ -176,6 +270,7 @@ void CpuLane::run(int R, const float* xq, int nj, const CpuJob* jobs, float* y) 
     mode_[g & 15] = 0;
     barbase_[g & 15] = runs_ * 5;
     runs_++;
+    pin_worker0_if_needed(nt_);
     bump_gen(g);
     work(0, g);
 }
@@ -192,6 +287,7 @@ void CpuLane::prefetch(int n, const CpuJob* xs, const volatile int* stop, int st
     P.stop = stop;
     P.stopval = stopval;
     mode_[g & 15] = 1;
+    pin_worker0_if_needed(nt_);
     bump_gen(g);
     prefetch_work(0, g);
 }

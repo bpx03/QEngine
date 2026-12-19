@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "engine.h"
+#include "tier_lane_numa.h"
 
 namespace dsv4 {
 
@@ -23,6 +24,11 @@ namespace dsv4 {
 // and falls back to 0 when the CPU lacks it). Read once.
 int cpu_isa();
 const char* cpu_isa_name(int isa);
+// Opt-in multi-NUMA expert arena sharding and worker pinning (DSV4_NUMA_SHARD=1, default off).
+bool numa_shard_enabled();
+const NumaLanePlan& numa_lane_plan(int nt, int first_cpu = 0);
+int lane_cpu_for_worker(int id, int nt, int first_cpu);
+int lane_cpu_for_enqueue(int nt);
 
 struct CpuJob {
     const uint8_t* base;   // expert bytes (engine.h expert_views layout)

@@ -860,6 +860,7 @@ Environment variables:
 | `DSV4_NOP2P` | unset | set: never enable peer access, even when the driver offers it (the host-memory paths; static reservation) |
 | `DSV4_NOCPUPF` | unset | set: no CPU experts in prefill: greedy text no longer depends on `--cpu-threads`, `--max-ctx` or prompt chunking, at a prefill cost |
 | `DSV4_CPU_ISA` | `auto` | `avx2` forces the AVX2 kernels, `avx512` / `auto` pick the best the CPU has |
+| `DSV4_NUMA_SHARD` | unset (off) | `1`: opt-in multi-NUMA mode for hosts with 2+ online NUMA nodes: shards pinned host expert arenas across nodes to match each worker's matrix row slice, pins lane / prefill / enqueue threads across nodes without core collisions, and prefers node-local work stealing (in Docker, pass `--security-opt seccomp=unconfined` so `set_mempolicy`/`move_pages` are permitted) |
 | `DSV4_GUARD_GIB` | `8` | while serving: below this much `MemAvailable`, host copies of VRAM-resident experts are freed until 4 GiB more are free (the archive gives memory back first) |
 | `DSV4_DISPLAY_RESERVE_GB` | `0` | at load: extra VRAM (GB) left free on a card where other processes already hold at least 256 MB (a desktop), for their growth after the load (costs expert slots; without it the VRAM guard `DSV4_VRAM_FLOOR_MB` gives memory back when needed) |
 | `DSV4_VRAM_FLOOR_MB` | `128` | while serving: when a card has less free VRAM than this (another process took it), expert pool memory is given back to the driver (with the default long context, or without peer access between the cards) until 256 MB more are free; `0` = off |

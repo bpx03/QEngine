@@ -312,7 +312,22 @@
                 continue;
             }
             const auto ta0 = clk::now();
-            uint8_t* ar = host_alloc(b, &E->n_pageable);
+            uint8_t* ar = nullptr;
+            if (numa_shard_enabled()) {
+                XFmt xf_arena = XF_FP4;
+                bool xf_set = false, xf_uni = true;
+                for (int e = 0; e < NE; e++) {
+                    if (W.hfmt[e] >= 0 && !isck(W, e) && W.h_slot[e] < 0 && W.h_dslot[e] < 0 && !(m23pool && pooled(W, e)) &&
+                        !(E->gm && E->nocopy[(size_t)l * NE + e])) {
+                        if (!xf_set) { xf_arena = (XFmt)W.hfmt[e]; xf_set = true; }
+                        else if ((XFmt)W.hfmt[e] != xf_arena) { xf_uni = false; break; }
+                    }
+                }
+                ar = (xf_set && xf_uni) ? host_alloc_expert_arena(b, xf_arena, o.cpu_threads, &E->n_pageable)
+                                        : host_alloc(b, &E->n_pageable);
+            } else {
+                ar = host_alloc(b, &E->n_pageable);
+            }
             g_ld_alloc_ms += ms_since(ta0);   // [dsv4-rel-load128]: pinning (cudaHostAlloc) of the layer's arena
             const auto tc0 = clk::now();
             auto ggwant = [](Engine* E2, int l2, int e) {
@@ -347,6 +362,23 @@
             const auto tj = clk::now();
             ld_th.join();
             g_ld_copy_ms += ms_since(tj);
+        }
+        if (numa_shard_enabled()) {
+            const NumaLanePlan& P = numa_lane_plan(o.cpu_threads, 0);
+            size_t tot_n = 0;
+            for (int u = 0; u < P.n_nodes; u++) tot_n += g_numa_bytes[u].load();
+            if (tot_n > 0) {
+                std::string dist;
+                for (int u = 0; u < P.n_nodes; u++) {
+                    char buf[64];
+                    snprintf(buf, sizeof buf, "%snode%d %.2f GiB", u ? ", " : "", P.node_id[u],
+                             g_numa_bytes[u].load() / 1073741824.0);
+                    dist += buf;
+                }
+                const long ok = g_numa_chk_ok.load(), tot_p = g_numa_chk_tot.load();
+                logf_("expert arenas sharded (DSV4_NUMA_SHARD): %s (move_pages local %ld/%ld = %.1f%%)\n",
+                      dist.c_str(), ok, tot_p, tot_p > 0 ? 100.0 * ok / tot_p : 0.0);
+            }
         }
         if (E->gg && !E->dyn_fp4 && o.dyn) {   // R16 [dsv4-gguf-iq]: fill the GGUF pool by usage rank (every expert has a host copy)
             int nseed = 0;
@@ -726,7 +758,8 @@
                     fclose(fs);
                 }
                 const int ncore = smt == 1 ? std::max(1, nproc / 2) : nproc;
-                const int ecpu = t < ncore ? t : (nproc - 1 >= t ? nproc - 1 : -1);
+                int ecpu = t < ncore ? t : (nproc - 1 >= t ? nproc - 1 : -1);
+                if (numa_shard_enabled() && numa_lane_plan(t, 0).active) ecpu = lane_cpu_for_enqueue(t);
                 if (ecpu < 0) logf_("warning: no CPU outside the lane's %d for the enqueue thread: it runs unpinned\n", t);
                 else {
                     CPU_SET(ecpu, &cs);   // (review r14 S3: the mask only when pinning)
@@ -806,9 +839,20 @@
     if (pfcpu_on(E) && o.pdist && E->asplit && E->cards.size() >= 3 && o.chunk > MAXR) {
         const int t = o.cpu_threads, np = (int)sysconf(_SC_NPROCESSORS_ONLN);
         std::vector<int> cpus;
-        for (int k = 1; k < t && k < np; k++) cpus.push_back(k);
-        if (getenv("DSV4_CPUPF_SMT"))
-            for (int k = 1; k < t && k + np / 2 < np - 4; k++) cpus.push_back(k + np / 2);   // (top 4: helpers / enqueue)
+        if (numa_shard_enabled() && numa_lane_plan(t, 0).active) {
+            const NumaLanePlan& P = numa_lane_plan(t, 0);
+            for (int k = 1; k < t; k++) {
+                const int c = lane_cpu_for_worker(k, t, 0);
+                if (c < np) cpus.push_back(c);
+            }
+            if (getenv("DSV4_CPUPF_SMT"))
+                for (int c : P.pf_smt_cpus)
+                    if (c < np) cpus.push_back(c);
+        } else {
+            for (int k = 1; k < t && k < np; k++) cpus.push_back(k);
+            if (getenv("DSV4_CPUPF_SMT"))
+                for (int k = 1; k < t && k + np / 2 < np - 4; k++) cpus.push_back(k + np / 2);   // (top 4: helpers / enqueue)
+        }
         // review cpu L6: no pinned buffers -> no CPU path (a warning, not an abort)
         if (cudaHostAlloc((void**)&E->h_cxq, (size_t)o.chunk * D * 2, cudaHostAllocPortable) == cudaSuccess &&
             cudaHostAlloc((void**)&E->h_cy, (size_t)NE * E_cpu_max * D * 4, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess) {

@@ -266,6 +266,104 @@ static uint8_t* host_alloc(size_t b, int* n_pageable) {
     return p;
 }
 
+static std::atomic<size_t> g_numa_bytes[MAX_NUMA_NODES] = {};
+static std::atomic<long> g_numa_chk_ok{0}, g_numa_chk_tot{0};
+
+static uint8_t* host_alloc_expert_arena(size_t b, XFmt xf, int nt, int* n_pageable) {
+    if (!numa_shard_enabled() || !g_hreg || g_thp || b < (64u << 20) ||
+        mem_avail_gib() * 1073741824.0 <= (double)b + 12.0 * 1073741824.0) {
+        return host_alloc(b, n_pageable);
+    }
+    const NumaLanePlan& P = numa_lane_plan(nt, 0);
+    if (!P.active || P.n_nodes < 2 || expert_bytes(xf) == 0) return host_alloc(b, n_pageable);
+
+    const int Nm[3] = {INTER, INTER, D}, Km[3] = {D, D, INTER};
+    size_t rb[3], sb[3];
+    for (int m = 0; m < 3; m++) {
+        const XFmt mf = mat_fmt(xf, m);
+        rb[m] = mf == XF_FP4 ? (size_t)Km[m] / 2
+              : is_iq(mf)    ? (size_t)(Km[m] / 256) * gg_cbytes(mf)
+                             : (size_t)(Km[m] / 128) * (mf == XF_CB3 ? 48 : 32);
+        sb[m] = mf == XF_FP4 ? (size_t)Km[m] / 32
+              : is_iq(mf)    ? (size_t)(Km[m] / 256) * gg_sbytes(mf)
+                             : (size_t)(Km[m] / 128) * 2;
+    }
+    const NumaExpertLayout L = NumaExpertLayout::make(P, Nm, rb, sb, b);
+
+    const size_t H = 2u << 20, len = (b + H - 1) / H * H + H;
+    void* m = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return host_alloc(b, n_pageable);
+    uint8_t* a = (uint8_t*)(((uintptr_t)m + H - 1) & ~(uintptr_t)(H - 1));
+    madvise(a, (b + H - 1) / H * H, MADV_NOHUGEPAGE);
+    madvise(m, len, MADV_DONTDUMP);
+    madvise(m, len, MADV_DONTFORK);
+
+    const size_t npages = (b + 4095) / 4096;
+    std::atomic<size_t> nx[MAX_NUMA_NODES] = {};
+    std::atomic<size_t> cnt[MAX_NUMA_NODES] = {};
+    std::vector<std::thread> th;
+    for (int u = 0; u < P.n_nodes; u++) {
+        const int nid = P.node_id[u];
+        const auto& tcpus = P.node_touch_cpus[u];
+        for (int cpu : tcpus) {
+            th.emplace_back([&, u, nid, cpu] {
+                cpu_set_t cs;
+                CPU_ZERO(&cs);
+                CPU_SET(cpu, &cs);
+                sched_setaffinity(0, sizeof(cs), &cs);
+                unsigned long nmask[4] = {};
+                if (fill_mempolicy_mask(nid, nmask, 4))
+                    syscall(__NR_set_mempolicy, 1 /*MPOL_PREFERRED*/, nmask, sizeof(nmask) * 8);
+                size_t local_pg = 0;
+                const size_t step = 16384;
+                for (size_t p0; (p0 = nx[u].fetch_add(step, std::memory_order_relaxed)) < npages;) {
+                    const size_t p1 = std::min(npages, p0 + step);
+                    for (size_t pg = p0; pg < p1; pg++) {
+                        if (L.page_owner_slot(pg) == u) {
+                            ((volatile uint8_t*)a)[pg * 4096] = 0;
+                            local_pg++;
+                        }
+                    }
+                }
+                cnt[u].fetch_add(local_pg, std::memory_order_relaxed);
+            });
+        }
+    }
+    for (auto& x : th) x.join();
+    for (int u = 0; u < P.n_nodes; u++)
+        g_numa_bytes[u].fetch_add(cnt[u].load() * 4096, std::memory_order_relaxed);
+
+    constexpr int NPROBE = 64;
+    void* ptrs[NPROBE];
+    int status[NPROBE];
+    int exp_node[NPROBE];
+    int nprobe = 0;
+    const size_t stride = std::max<size_t>(1, npages / NPROBE);
+    for (int i = 0; i < NPROBE && (size_t)i * stride < npages; i++) {
+        const size_t pg = (size_t)i * stride;
+        ptrs[nprobe] = a + pg * 4096;
+        exp_node[nprobe] = P.node_id[L.page_owner_slot(pg)];
+        status[nprobe] = -1;
+        nprobe++;
+    }
+    if (syscall(__NR_move_pages, 0, nprobe, ptrs, nullptr, status, 0) == 0) {
+        int ok = 0;
+        for (int i = 0; i < nprobe; i++)
+            if (status[i] == exp_node[i]) ok++;
+        g_numa_chk_ok.fetch_add(ok, std::memory_order_relaxed);
+        g_numa_chk_tot.fetch_add(nprobe, std::memory_order_relaxed);
+    }
+
+    if (cudaHostRegister(a, b, cudaHostRegisterPortable) != cudaSuccess) {
+        cudaGetLastError();
+        munmap(m, len);
+        return host_alloc(b, n_pageable);
+    }
+    std::lock_guard<std::mutex> lk(g_thp_mu);
+    g_thp_maps[a] = {m, len};
+    return a;
+}
+
 #include "load_gguf_hooks.h"   // R16 [dsv4-gguf-iq]
 #include "moe_decode_gguf.cuh"   // decode GEMV dispatch of the GGUF pool experts (gg_moe)
 
