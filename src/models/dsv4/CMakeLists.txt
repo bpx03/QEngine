@@ -7,9 +7,9 @@
 # - no --use_fast_math (the reference numerics need IEEE exp / division), so this directory starts from the user's
 #   own CUDA flags, not the top-level ones; `-lineinfo` on engine.cu only;
 # - -O3 on every object and no -DNDEBUG (the host asserts stay): the build-type flags are cleared here;
-# - no -march: the CPU lane kernels (tier_lane_isa.cpp) are compiled twice, AVX-512 (Zen 4 set) and AVX2
-#   (x86-64-v3), each by a target pragma inside the file, picked at run time (cpuid; DSV4_CPU_ISA=avx2 forces AVX2);
-#   -mtune never changes the ISA; GCC >= 13;
+# - no -march: the CPU lane kernels (tier_lane_isa.cpp) are compiled three times, AVX-512 (Zen 4 set),
+#   AVX-512BW (Skylake-SP / Cascade Lake, opt-in DSV4_CPU_ISA=skx), and AVX2 (x86-64-v3), each by a target pragma
+#   inside the file, picked at run time (cpuid); -mtune never changes the ISA; GCC >= 13;
 # - no project-wide defines (QE_CUDA_ARCHS); C++20 without GNU extensions; cuBLAS + cuBLASLt; the CUDA runtime
 #   linked static (as the nvcc link did); nvcc runs through cmake/nvcc_repro.sh (the top-level launcher).
 # Every source compiles once (OBJECT libraries, position independent); dsv4_run and libqdsv4.so link the same
@@ -38,21 +38,24 @@ set(QE_DSV4_COMMON $<$<COMPILE_LANGUAGE:CUDA>:-arch=sm_86> -O3)
 add_library(dsv4_obj OBJECT engine.cu tier_lane.cpp load_gguf.cpp ../../common/load_safetensors.cpp sample.cu
                             ../../common/kernels/sample.cu)
 set_source_files_properties(engine.cu PROPERTIES COMPILE_OPTIONS "-lineinfo;-Xcompiler=-O3")
-# the CPU lane kernels, twice
-foreach(isa avx512 avx2)
+# the CPU lane kernels, three tiers
+foreach(isa avx512 skx avx2)
   add_library(dsv4_lane_${isa} OBJECT tier_lane_isa.cpp)
-  target_compile_options(dsv4_lane_${isa} PRIVATE -mtune=znver4)
 endforeach()
-target_compile_definitions(dsv4_lane_avx512 PRIVATE DSV4_ISA_AVX512=1)
-target_compile_definitions(dsv4_lane_avx2 PRIVATE DSV4_ISA_AVX512=0)
+target_compile_options(dsv4_lane_avx512 PRIVATE -mtune=znver4)
+target_compile_options(dsv4_lane_skx PRIVATE -mtune=skylake-avx512)
+target_compile_options(dsv4_lane_avx2 PRIVATE -mtune=znver4)
+target_compile_definitions(dsv4_lane_avx512 PRIVATE DSV4_ISA_AVX512=1 DSV4_ISA_SKX=0)
+target_compile_definitions(dsv4_lane_skx PRIVATE DSV4_ISA_AVX512=1 DSV4_ISA_SKX=1)
+target_compile_definitions(dsv4_lane_avx2 PRIVATE DSV4_ISA_AVX512=0 DSV4_ISA_SKX=0)
 
-set(QE_DSV4_OBJS $<TARGET_OBJECTS:dsv4_obj> $<TARGET_OBJECTS:dsv4_lane_avx512> $<TARGET_OBJECTS:dsv4_lane_avx2>)
+set(QE_DSV4_OBJS $<TARGET_OBJECTS:dsv4_obj> $<TARGET_OBJECTS:dsv4_lane_avx512> $<TARGET_OBJECTS:dsv4_lane_skx> $<TARGET_OBJECTS:dsv4_lane_avx2>)
 add_executable(dsv4_run main.cpp ${QE_DSV4_OBJS})
 set_target_properties(dsv4_run PROPERTIES POSITION_INDEPENDENT_CODE OFF)
 add_library(qdsv4 SHARED capi.cpp ${QE_DSV4_OBJS})
 set_target_properties(qdsv4 PROPERTIES DEFINE_SYMBOL "")   # no qdsv4_EXPORTS define (the former build had none)
 
-foreach(t dsv4_obj dsv4_lane_avx512 dsv4_lane_avx2 dsv4_run qdsv4)
+foreach(t dsv4_obj dsv4_lane_avx512 dsv4_lane_skx dsv4_lane_avx2 dsv4_run qdsv4)
   target_compile_options(${t} PRIVATE ${QE_DSV4_COMMON})
   target_include_directories(${t} PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${QE_DSV4_CUDA_INC}>)
   set_target_properties(${t} PROPERTIES EXCLUDE_FROM_ALL ON)

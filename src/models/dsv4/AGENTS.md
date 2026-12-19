@@ -21,7 +21,7 @@ One device translation unit, `engine.cu`: it includes the top-level `.cuh` piece
 | `attention.cuh`, `moe_prefill.cuh`, `moe_decode.cuh`, `head.cuh`, `prefill.cuh` | attention + indexer host side; routed experts (prefill / decode); LM head; `prefill()` |
 | `moe_decode_gguf.cuh` | GGUF mode decode GEMV dispatch `gg_moe` (+ `DSV4_GG_FP32`); included by `load_util.cuh` after `load_gguf_hooks.h` |
 | `tier.cuh`, `tier_plan.cuh`, `tier_slots.cuh` | expert tiers: reports and reset; prediction and prefill plan; VRAM slots and admissions |
-| `tier_lane.cpp/.h`, `tier_lane_isa.cpp`, `tier_lane_*.h` | CPU expert lane (built twice: AVX-512 and AVX2, picked at run time); GGUF lane kernels, prefill-on-CPU, column form |
+| `tier_lane.cpp/.h`, `tier_lane_isa.cpp`, `tier_lane_*.h` | CPU expert lane (built three times: Zen 4 AVX-512, opt-in Skylake-SP AVX-512BW, and AVX2, picked at run time); GGUF lane kernels, prefill-on-CPU, column form |
 | `tier_link*.h`, `tier_seed*.h`, `tier_sparse.h` | link lane (`DSV4_LINKLANE`, refused at start: not finished), seed tier (`DSV4_SEEDTIER`, default on), sparse expert reads |
 | `kv.cuh`, `kv_seq.cuh` | compressed K/V pool, lazy context; sequence snapshots, trim, park / unpark |
 | `memory_borrow.cuh`, `memory_guard.cuh/.h` | workspace borrowing; host memory guard and VRAM guard (`vram_guard`) |
