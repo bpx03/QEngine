@@ -237,22 +237,23 @@
             size_t all = 0, card = 0;
             bool fits = true;
             const size_t inc = incoming_bytes(tokens);
-            if (!whole()) {
+            const bool skip_short = arch_skip(q);
+            if (!skip_short && !whole()) {
                 write_need(v, all, card);
                 // (review M1) the copy must fit without pushing anything out (as acquire_slot's reuse precheck)
                 fits = slotp::copy_fits(aused(), copy_have(*q.conv), all, inc, eff_budget());
             }
             const long long cap = std::max<long long>(write_cap() < 0 ? (1LL << 62) : write_cap(), (long long)(inc / std::max(1, ng)));
-            if (!kvplace::admit_evict(top_now, top_new, place_top(need, s, v), short_now, short_new, whole(), (long long)card, cap, fits,
+            if (!kvplace::admit_evict(top_now, top_new, place_top(need, s, v), short_now, short_new, skip_short || whole(), (long long)card, cap, fits,
                                       q.conv->parked > 0))
                 return;
-            if (!whole()) {  // (review M1) the write evicts nothing (ROOM_NONE); a copy that is still not whole keeps it in VRAM
+            if (!skip_short && !whole()) {  // (review M1) the write evicts nothing (ROOM_NONE); a copy that is still not whole keeps it in VRAM
                 if (v == cs) drain();
                 sync(v, 1 << 30, true, ROOM_NONE);
                 if (!whole()) return;
             }
             n_admit_evict++;
-            evict_slot(v, true, "admission: the new prompt would raise the pool top into the expert cache");  // (synced: no write)
+            evict_slot(v, !skip_short, "admission: the new prompt would raise the pool top into the expert cache");  // (synced or skipped: no write)
         }
     }
     bool ensure_region(int s, int tokens, const std::vector<int>& protect = {}) {
@@ -474,14 +475,16 @@
         Slot& q = sl[s];
         if (q.conv) {
             const double idle = q.conv->t_used > 0 ? (now_ms() / 1e3 - q.conv->t_used) : -1;
-            if (write && budget && !q.synced) sync(s);
+            const int pin_len = archive_min > 0 ? pinned_prefix_len(q) : 0;
+            const bool skip_short = kve::skip_archive(archive_min, (int)q.hist.size(), pin_len, q.paused, q.conv->parked > 0);
+            if (write && budget && !q.synced && !skip_short) sync(s);
             Conv* c = q.conv;
             c->slot = -1;
-            const bool part = budget && !q.synced && !q.fault;
+            const bool part = budget && !q.synced && !q.fault && !skip_short;
             // states past the archived rows serve no restore once it left the slot (ck_usable / end_usable need the rows):
             // KV in RAM, its rows may have been dropped while resident (drop_rows) and the write just failed
             if (part) kve::cut(*c, c->kv_n);
-            const bool keep_it = budget && kve::reachable(*c);
+            const bool keep_it = budget && !skip_short && kve::reachable(*c);
             const int id = c->id, prio = c->prio, kept = c->kv_n;
             const size_t u0 = hpool.used();
             if (dk && keep_it && q.synced && !q.fault) dk_enqueue(*c, false);
@@ -496,10 +499,14 @@
             // one line per release (default; qe_conv_list has the whole picture); a loss the archive lines above already
             // reported is not printed twice, and with the archive off a reused slot is no event
             if (why && budget && !(part && !keep_it)) {
-                char it[24] = "n/a";
+                char it[24] = "n/a", tail_s[40] = "";
                 if (idle >= 0) snprintf(it, sizeof it, "%.1f s", idle);
-                fprintf(stderr, "[qflash] slot %d released: conversation %d, %zu tokens, idle %s -> %s (%s)\n", s, id,
-                        q.hist.size(), it, !keep_it ? "lost" : part ? "archive, earlier state only" : "archive", why);
+                if (skip_short && pin_len > 0)
+                    snprintf(tail_s, sizeof tail_s, " (%zu past pin)", q.hist.size() > (size_t)pin_len ? q.hist.size() - (size_t)pin_len : 0);
+                fprintf(stderr, "[qflash] slot %d released: conversation %d, %zu tokens%s, idle %s -> %s (%s)\n", s, id,
+                        q.hist.size(), tail_s, it,
+                        !keep_it ? (skip_short ? "skipped (< FLASH_ARCHIVE_MIN_TOKENS)" : "lost") : part ? "archive, earlier state only" : "archive",
+                        why);
             }
         }
         n_slot_evict++;
@@ -596,21 +603,24 @@
             Slot& q = sl[i];
             const bool by_ss = ss_only && (ram || (t - q.idle_ms) / 1000.0 < 30.0);  // leaves only for the state-block rule (bounded)
             if (by_ss && n_ss >= 1) continue;
-            if (ram) {  // [dyn-slots-r2fix] (review M2 / M1) checked before the write: the copy survives (room for one more of its
+            const bool skip_short = arch_skip(q);
+            if (ram && !skip_short) {  // [dyn-slots-r2fix] (review M2 / M1) checked before the write: the copy survives (room for one more of its
                 // size), and a write above the request-path cap is left to pre_archive's chunks (it leaves on a later pass, synced)
                 size_t need = 0, need_card = 0;
                 write_need(i, need, need_card);
                 const bool fits = slotp::copy_fits(aused(), copy_have(*q.conv), q.synced ? 0 : need, 0, eff_budget());
                 if (!slotp::ram_reclaim_may(by_ss, n_ss, host_press, fits, q.synced, (long long)need_card, write_cap())) continue;
             }
-            bool written = q.synced || sync(i, 1 << 30, true, pressure ? ROOM_OLDER : ROOM_NONE);
+            bool written = !skip_short && (q.synced || sync(i, 1 << 30, true, pressure ? ROOM_OLDER : ROOM_NONE));
             if (!q.conv) continue;
-            if (!written && now1[i]) continue;  // taken before its wait: it leaves only with its archive copy (review M1)
-            if (!written && q.conv->parked > 0) continue;  // a parked reply leaves only with its copy (qfn_park_review M1)
-            if (!written) {  // it does not fit: it stays in VRAM, or it is the first refused one and leaves anyway (any conversation)
-                if (!refused.leaves(pressure)) continue;
-            } else if (!q.synced || !q.conv->end || q.conv->toks.size() != q.hist.size()) {
-                continue;  // (no end state)
+            if (!skip_short) {
+                if (!written && now1[i]) continue;  // taken before its wait: it leaves only with its archive copy (review M1)
+                if (!written && q.conv->parked > 0) continue;  // a parked reply leaves only with its copy (qfn_park_review M1)
+                if (!written) {  // it does not fit: it stays in VRAM, or it is the first refused one and leaves anyway (any conversation)
+                    if (!refused.leaves(pressure)) continue;
+                } else if (!q.synced || !q.conv->end || q.conv->toks.size() != q.hist.size()) {
+                    continue;  // (no end state)
+                }
             }
             if (!n) drain();  // (the single-step path may have a step launched ahead: the compaction below can move its region)
             toks += (int)q.hist.size();

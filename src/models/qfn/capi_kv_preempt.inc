@@ -268,8 +268,8 @@
             static const double t_warm = env_double("FLASH_DYN_WARM_S", env_double("FLASH_EC_RECLAIM_SS_S", 10.0));
             static const long long warm_tok = env_int("FLASH_DYN_WARM_TOKENS", 4096);
             std::vector<slotp::SlotView> v = slot_views({}, t / 1e3);
-            for (int i = 0; i < (int)sl.size(); i++)  // (whole copies and paused / un-released slots are not candidates)
-                if (sl[i].synced || sl[i].paused || sl[i].idle_ms <= 0) v[i].active = true;
+            for (int i = 0; i < (int)sl.size(); i++)  // (whole copies and paused / un-released / short slots are not candidates)
+                if (sl[i].synced || sl[i].paused || sl[i].idle_ms <= 0 || arch_skip(sl[i])) v[i].active = true;
             s = slotp::prearch_pick(v, t_warm, warm_tok);
             if (s < 0) return;
             size_t need = 0, need_card = 0;

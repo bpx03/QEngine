@@ -132,20 +132,24 @@ static int acquire_slot(FE* e, int n, const std::vector<int>& protect) {
             // in VRAM), whichever is larger, and a write above FLASH_DYN_WRITE_MB per card is not taken on this request's path:
             // the new conversation grows, the idle one leaves later through pre_archive's chunks / the reclaim
             size_t need = 0, need_card = 0;
-            if (!whole()) e->write_need(c.v_cold, need, need_card);
-            const bool fits = slotp::copy_fits(e->aused(), q.conv ? FE::copy_have(*q.conv) : 0, need, e->incoming_bytes(n), e->eff_budget());
-            const slotp::Why pre = slotp::reuse_precheck(fits, whole() ? 0 : (long long)need_card, e->write_cap());
-            if (pre != slotp::Why::NONE) {
-                in.no_reuse = pre;
-                o = slotp::decide(in);
-            } else if (!whole()) {
-                const double t0 = FE::now_ms();
-                if (c.v_cold == e->cs) e->drain();
-                e->sync(c.v_cold, 1 << 30, true, FE::ROOM_NONE);  // (rows written before a refused state stay archived)
-                ms_write = FE::now_ms() - t0;
-                if (!whole()) {
-                    in.no_reuse = slotp::Why::WRITE_REFUSED;
+            if (e->arch_skip(q)) {
+                // short idle conversation below FLASH_ARCHIVE_MIN_TOKENS: reuse its slot directly without an archive write
+            } else {
+                if (!whole()) e->write_need(c.v_cold, need, need_card);
+                const bool fits = slotp::copy_fits(e->aused(), q.conv ? FE::copy_have(*q.conv) : 0, need, e->incoming_bytes(n), e->eff_budget());
+                const slotp::Why pre = slotp::reuse_precheck(fits, whole() ? 0 : (long long)need_card, e->write_cap());
+                if (pre != slotp::Why::NONE) {
+                    in.no_reuse = pre;
                     o = slotp::decide(in);
+                } else if (!whole()) {
+                    const double t0 = FE::now_ms();
+                    if (c.v_cold == e->cs) e->drain();
+                    e->sync(c.v_cold, 1 << 30, true, FE::ROOM_NONE);  // (rows written before a refused state stay archived)
+                    ms_write = FE::now_ms() - t0;
+                    if (!whole()) {
+                        in.no_reuse = slotp::Why::WRITE_REFUSED;
+                        o = slotp::decide(in);
+                    }
                 }
             }
             if (ms_write >= 0 && count) {  // (review L3) the on-path write time
@@ -359,9 +363,11 @@ static int start_begin(void* p, const int* ids, int n, int k, unsigned long long
         L = s.L;
         src = y < 0 ? "same slot" : "other slot";
         l_ck = true;  // (s.st: a checkpoint of s.c, forked into the new conversation)
+        bool skip_old = false;
         if (y < 0) {  // no other slot (e.g. FLASH_MAX_SEQS=1): in place, the slot's conversation stays archived only
             if (e->sl[x].active) return e->hold = nullptr, -1;
-            if (e->budget && !e->sl[x].synced) e->sync(x);
+            skip_old = e->arch_skip(e->sl[x]);
+            if (e->budget && !e->sl[x].synced && !skip_old) e->sync(x);
             y = x;
             if (!e->ensure_region(y, n, {y})) return e->hold = nullptr, -1;
             e->bind(y);
@@ -380,7 +386,7 @@ static int start_begin(void* p, const int* ids, int n, int k, unsigned long long
             old->slot = -1;
             // (states past its archived rows serve no restore now, as in evict_slot; KV in RAM after drop_rows: none at all)
             if (!e->sl[x].synced) kve::cut(*old, old->kv_n);
-            if (!kve::reachable(*old) || !e->budget) e->forget(old);
+            if (skip_old || !kve::reachable(*old) || !e->budget) e->forget(old);
             e->sl[y].conv = nullptr;
         }
         e->last_copied = L;
