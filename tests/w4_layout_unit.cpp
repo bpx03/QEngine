@@ -1,7 +1,7 @@
-// CPU unit test of the 27B W4 layout check (src/w4_layout.h, issue #35): synthetic safetensors files with the INT4 /
+// CPU unit test of the 27B W4 layout check (src/models/q27/format_w4.h, issue #35): synthetic safetensors files with the INT4 /
 // INT8 layouts the loader reads (accepted, K and bits right) and the NVFP4 / MXFP4 / F8-scale / per-tensor / short
 // classes (refused, the reason names the tensor, its dtype and its shape). ctest
-#include "w4_layout.h"
+#include "models/q27/format_w4.h"
 
 #include <unistd.h>
 

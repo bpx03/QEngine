@@ -1,7 +1,7 @@
-// Both engines: the KV pool's pick orders (src/pool_order.h), every conversation alike, on a model of the slots: no GPU.
+// Both engines: the KV pool's pick orders (src/common/kv_order.h), every conversation alike, on a model of the slots: no GPU.
 // The engine call sites (27B room_or_pause / pause_for / the step_batch resume / pick_slot / archive_more, Flash-Next
 // room_or_pause / qe_pause_for / resume_paused) use these comparators directly.
-#include "pool_order.h"
+#include "common/kv_order.h"
 #include <cstdio>
 #include <vector>
 

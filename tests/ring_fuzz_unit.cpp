@@ -4,7 +4,7 @@
 #include <cstdlib>
 #include <random>
 #include <vector>
-#include "lk_budget.h"
+#include "models/qfn/drafter_lookup.h"
 
 static int fails = 0;
 #define EXPECT(c) do { if (!(c)) { if (fails++ < 20) printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)

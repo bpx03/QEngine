@@ -2,44 +2,64 @@
 
 Back to the [README](../../README.md). Settings for every model: [common settings](../advanced.md#common-settings).
 
-**DeepSeek-V4.1-Flash**, run from the third-party Maya-S GGUF files as they are
-([peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF)): a large sparse
+**DeepSeek-V4.1-Flash-1214** (the December 14, 2026 checkpoint): a large sparse
 mixture-of-experts model (384 routed experts per layer, Engram n-gram memory, compressed sparse attention) on three
-24 GB cards plus about 170 GB of host RAM, with a DSpark draft model, 262K context. RTX 3000 / 4000 series only.
+24 GB cards plus about 170 GB of host RAM, with a DSpark draft model, 262K context. RTX 3000 / 4000 series only. Needs
+QEngine 2.5.0 or later.
 
-**Weights**: the Maya-S GGUF files as they are: experts IQ2_XXS / IQ2_S / IQ3_XXS / IQ3_S, dense Q8_0, Engram Q6_K. Headline speed and quality: the [model table](../../README.md#models).
+**Weights**: [bpx03/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-QEngine](https://huggingface.co/bpx03/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-QEngine), 343.7 GB:
+Unsloth's UD-IQ2_XXS routed experts, and my conversion of the other weights (dense Q8_0, Engram tables Q6_K, the drafter);
+the tokenizer, chat template and most of the metadata are Unsloth's too.
+Headline speed and quality: the [headline numbers](../benchmarks.md#headline-numbers).
 
 ## How it runs
 
-DeepSeek-V4.1-Flash-1017: 40 layers, 384 routed experts per layer plus a shared expert, Engram n-gram memory tables and
+DeepSeek-V4.1-Flash-1214: 40 layers, 384 routed experts per layer plus a shared expert, Engram n-gram memory tables and
 compressed sparse attention. QEngine runs it on three 24 GB cards plus host RAM, with the DSpark draft model for
 speculative decoding. It runs in the same server and API as the other models, with the
 limits listed below.
 
-**Model files.** I do not ship weights for this model. QEngine runs from the **Maya-S GGUF files** on Hugging Face
-([peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF),
-revision `c33d87b8`), read as they are: the routed experts (IQ2_XXS / IQ2_S / IQ3_XXS / IQ3_S), the dense weights
-(Q8_0), the Engram tables (Q6_K), the tokenizer and the chat format from the GGUF metadata, and the DSpark drafter from
-the `dspark/` folder next to `Maya-S/`. Nothing is converted on disk and the model directory is never written. About
-347 GB with the drafter (`dspark.*`; the other `dspark-xs*` files there are not read):
+**Model files.** One download, ready to run:
 
-    hf download peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF --revision c33d87b8 \
-      --include "Maya-S/*" "dspark/dspark.*" --local-dir models/DeepSeek-V4.1-Flash-1017-GGUF
-    server/run.sh 8080 --model models/DeepSeek-V4.1-Flash-1017-GGUF/Maya-S
+    hf download bpx03/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-QEngine --local-dir models/DeepSeek-V4.1-Flash-1214-QEngine
+    python3 tools/dsv4/gguf_set.py check models/DeepSeek-V4.1-Flash-1214-QEngine
+    server/run.sh 8080 --model models/DeepSeek-V4.1-Flash-1214-QEngine/UD-IQ2_XXS
+
+| part | files | size | in memory |
+|---|---|---:|---|
+| dense weights, tokenizer, metadata | `UD-IQ2_XXS/*-00001-of-00007.gguf` | 9.2 GB | VRAM |
+| routed experts (IQ1_S / IQ2_XXS / IQ2_XS / IQ2_S / Q2_K / IQ3_XXS, 2.31 bits per weight) | files 2-5 | 165.3 GB | the busiest in VRAM, all in host RAM |
+| Engram tables (Q6_K) | files 6-7 | 161.3 GB | stay on the NVMe drive |
+| DSpark drafter | `dspark/` | 8.0 GB | VRAM |
+
+`gguf_set.py check` says which files are missing, incomplete or wrong and prints the command that fetches them (`--full`
+reads every byte and compares the SHA-256). Keep `UD-IQ2_XXS/` and `dspark/` next to each other.
+
+**If you already have Unsloth's files** (`UD-IQ2_XXS` of
+[unsloth/DeepSeek-V4.1-Flash-1214-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF), revision `d84dcdef`,
+files 2-5), you can skip 165 GB of the download:
+
+    hf download bpx03/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-QEngine --exclude "UD-IQ2_XXS/*-0000[2-5]-of-*" --local-dir models/DeepSeek-V4.1-Flash-1214-QEngine
+    python3 tools/dsv4/gguf_set.py assemble models/DeepSeek-V4.1-Flash-1214-QEngine --from /path/to/unsloth/UD-IQ2_XXS
+
+The script checks your files first, then makes the set's expert files from them: without extra disk space when both are on the same btrfs or XFS
+filesystem, with `--mode copy` as a full copy, or with `--mode inplace` by changing a few header bytes of your files (`gguf_set.py
+restore` puts them back, bit by bit; until then other programs cannot load them). Unsloth's files alone do not run: some of
+their dense weights, their single Engram table and their drafter are in formats the engine does not read.
 
 The server recognises the model from the GGUF metadata (architecture `deepseek41`) and loads the DSV4 engine
-(`build_dsv4/libqdsv4.so`, built by `src/dsv4/build.sh`; the Docker image has it). Other revisions are not tested: the
+(`build_dsv4/libqdsv4.so`, built by `src/models/dsv4/build.sh`, which runs CMake for the targets `dsv4_run` and `qdsv4`; the Docker image has it). Other files are not tested: the
 start checks the model's dimensions and stops with the reason if they differ. The first start writes a few derived
 files (tokenizer, the drafter's experts re-packed for the GPU, Engram hash constants) into
 `~/.cache/qengine/dsv4/<model id>` (`--cache-dir` moves it; Docker: the `qengine-cache` volume), so the first start takes longer. After that the server
-is ready about 41 s after start with the files in the page cache.
+is ready after about 35 s on my machine (files read from NVMe, derived files already written).
 
 **What it needs**
 
-- **Exactly three NVIDIA cards with 24 GB each**, compute capability 8.6 or 8.9 (RTX 3090 / 3090 Ti, RTX 4090; tuned
+- **Three NVIDIA cards with 24 GB each** (four are opt-in, [below](#four-cards)), compute capability 8.6 or 8.9 (RTX 3090 / 3090 Ti, RTX 4090; tuned
   on the 3090). The DSV4 engine is built for sm_86 only, which runs on RTX 4000 (sm_89) cards as is; RTX 5000 cards
   (sm_120) are not supported in 1.6. The engine uses the first three visible cards (`QE_DEVICES`); a fourth is
-  ignored, two are not enough (`server/run.sh` and the image stop at start with a message when fewer than three are visible). The expert pool on each card is sized from its free VRAM, so a card that drives a
+  ignored unless `DSV4_NC=4` is set, two are not enough (`server/run.sh` and the image stop at start with a message when fewer than three are visible). The expert pool on each card is sized from its free VRAM, so a card that drives a
   desktop works, with fewer experts in VRAM.
 - **GPU P2P between every pair of cards is recommended, not required.** With it, the context reservation is lazy:
   `--max-ctx` defaults to 262,144 and short chats run as fast as at 32K, because the long-context memory is taken from
@@ -50,12 +70,12 @@ is ready about 41 s after start with the files in the page cache.
   leave 8 GiB free on the fullest card, the start halves it (down to 32,768) with a WARNING line. Without P2P the cards
   also exchange through pinned host memory. A start-up line says which reservation runs. An explicit `--max-ctx`
   always wins.
-- **Host RAM: about 170 GB free** for the full setup (on my machine `MemAvailable` drops by about 165 GB while it
-  serves a 233K-token conversation). With less, the engine keeps fewer host copies of the experts and reads the rarest
+- **Host RAM: about 170 GB free** for the full setup (on my machine `MemAvailable` drops by about 165 GB while it loads
+  and serves prompts up to 100K tokens). With less, the engine keeps fewer host copies of the experts and reads the rarest
   ones from the GGUF files; I tested that under a RAM hog taken while it serves, not on a machine with less RAM. It never allocates past `MemAvailable` minus
   a safety margin: it serves slower instead of running into the out-of-memory killer, and gives memory back while
   serving when the host runs short.
-- **An NVMe drive for the model files.** The two Engram shards (5 and 6, about 161 GB) stay on disk and are read row by
+- **An NVMe drive for the model files.** The two Engram shards (files 6 and 7, about 161 GB) stay on disk and are read row by
   row while a prompt is processed. A hard disk or a network share is far too slow for this.
 - **A CPU with AVX-512 is recommended; AVX2 is the minimum** (x86-64-v3: AVX2, FMA, F16C, BMI2). The experts that are
   not in VRAM run on the CPU. The engine picks its CPU kernels at start: the AVX-512 kernels need the Zen 4 set
@@ -64,6 +84,33 @@ is ready about 41 s after start with the files in the page cache.
   `CPU lane: N threads, AVX-512 kernels` shows which. The CPU part uses 24 threads by default
   (`--engine-args "--cpu-threads N"`).
 - Linux and an NVIDIA driver with CUDA 13.1 support, as for the other models.
+
+<a id="four-cards"></a>**Four cards (opt-in, since 2.5)**
+
+    DSV4_NC=4 server/run.sh 8080 --model models/DeepSeek-V4.1-Flash-1214-QEngine/UD-IQ2_XXS
+
+The attention, the experts and the output head are split over the first four visible cards, and the fourth card holds more
+experts in VRAM. **This has not been run on a machine with four cards yet.** It was checked with four ranks on three cards
+(two ranks share a card): with the same experts in VRAM the tokens and logits are equal to those of three cards, with and
+without P2P, and 20,000 one-token steps on each way of exchange ran without an error. How four real cards wait for each other
+and how fast they are is untested, so it is off by default. Results are welcome.
+
+- **GPU P2P between every pair is recommended, not required**, the same as for three cards. When a pair has no P2P, all cards
+  exchange through pinned host memory, which is slower; a line at start says which way is used, and `DSV4_NOP2P=1` forces host
+  memory.
+- The start tests the exchange between every pair of cards and stops with the reason when data arrives wrong or not at all.
+  If a card waits 20 seconds for another one while serving, the server stops with a message that names `DSV4_NC=4`. To go back
+  to three cards, start without `DSV4_NC`.
+- More cards also exchange more data for every layer, so four cards can be slower than three, above all for decode at long
+  context. Compare both on your machine before you keep it:
+
+      python3 tools/dsv4/cards_compare.py --model models/DeepSeek-V4.1-Flash-1214-QEngine/UD-IQ2_XXS
+
+  It checks the machine, then that three and four cards compute the same, then runs a few thousand steps on every way the cards
+  can exchange data, then measures both. `--no-p2p` runs everything through host memory. It uploads nothing; the result file holds
+  numbers, hardware names and, after a failure, how far each card got.
+- Greedy text can differ from three cards after a while, as with another amount of free VRAM (see Known limits).
+- Two, or more than four cards are not supported.
 
 **What works**
 
@@ -89,6 +136,10 @@ is ready about 41 s after start with the files in the page cache.
   regenerating a reply reuses it too. Idle conversations move to host RAM (`--archive-gib`, default 32 GiB, least
   recently used out first) and come back with a copy instead of a recompute. `cache_prompt: false` in a request forces
   a full prefill. `usage.prompt_tokens_details.cached_tokens` shows what was reused.
+- **Experts seeded from the prompt** (since 2.5; `DSV4_SEEDTIER=0` turns it off): during a long prompt, the experts it uses most are copied into
+  VRAM from the prefill's own staging buffers (no extra host-memory read), so the reply that follows reads fewer
+  experts from host RAM and decodes faster. It changes which experts sit in VRAM, so it is one more reason greedy text
+  can differ (see Known limits).
 - **Stop strings** (`stop`), matched in the answer only, never inside the reasoning.
 - **Sampling**: `temperature`, `top_p`, `top_k`, `min_p`, `seed`; defaults from the GGUF metadata (temperature 1.0,
   top_p 1.0) unless set with `--temperature` / `--top-p`. Speculative decoding with DSpark keeps the sampled
@@ -107,25 +158,36 @@ is ready about 41 s after start with the files in the page cache.
   token, about 1.6x faster); sampled constrained replies decode one token per step without drafts, so they are slower.
   `QE_DSV4_GRAM_PASS=0` turns the passes off.
 - **One conversation decodes at a time.** Several requests share the GPU in turns, so the total output speed with 8
-  agents is about that of one (on my cards 66 tok/s for 4 agents with unrelated prompts, 98 tok/s for 8 agents that
-  share a system prompt), and each agent gets its share.
+  agents is about that of one, and each agent gets its share.
 - **Greedy text depends on more than the prompt.** Which experts sit in VRAM changes as the model runs, and the GPU and
   CPU paths round differently, so the same greedy request can give a different text after unrelated requests, with
   another amount of free VRAM (a desktop on a card), with another `--cpu-threads`, with another `--max-ctx` and when a
   prompt is fed in chunks (beside other requests, or after a shared system prompt). The last three come from the
   prefill's CPU expert split: `DSV4_NOCPUPF=1` removes them at a prefill cost. `--tier-reset` makes repeats of
   a request give the same text (see Settings).
+- **VRAM taken by another program after the start** (a desktop or browser on one of the cards): the engine gives
+  expert memory back when a card falls under 128 MB free (`DSV4_VRAM_FLOOR_MB`) and keeps serving. This needs the
+  default long context with peer access, or no peer access at all (the expert pool can shrink in both). With peer
+  access and `--max-ctx` 32768 or less it cannot: the engine only warns and can still stop on a later allocation;
+  `DSV4_DISPLAY_RESERVE_GB` leaves room at the start instead.
+  The guard can give back a limited part of the expert pool. In a test where another program took 3 GB on each of the three cards in the middle
+  of a 197K-token prompt, about 1.5 GB per card came back; that request then ended with an error (HTTP 500, "no VRAM for
+  this request's context K/V"), and the other requests and the server went on.
 - Editing an earlier message re-processes the prompt from that point (reuse works when the new prompt extends an old
   one or a kept system prompt).
-- Quality is that of the Maya-S quantization (2- to 3-bit experts, Q8_0 dense weights, Q6_K Engram), not of the
-  original checkpoint.
-- Decode speed at long context (256-token replies, greedy, on my cards): 103 tok/s with 117K tokens of context and 91
-  tok/s with 233K, against 76-106 tok/s for three prompts at short context.
+- Quality is that of the 2.31-bit experts, not of the original checkpoint: see [Quality](#quality). club-3090 8-pack (one sampled run,
+  of 150): 128 passed with thinking off, 135 with thinking on.
+- The expert ranking that fills VRAM at start (`data/dsv4/expert_profile_maya_s.txt`) was measured on the 1017 checkpoint.
+  It only sets the starting point: the engine moves experts in and out of VRAM while it runs.
+
+**The older 1017 checkpoint** ([peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF),
+Maya-S files, revision `c33d87b8`): nothing to convert or download again, the same `--model .../Maya-S` command still applies. I measured the
+2.5 defaults on the 1214 checkpoint only; `DSV4_SEEDTIER=0` brings back the 2.4 expert placement.
 
 ## Docker
 
-- DeepSeek-V4.1-Flash: mount the folder that holds both `Maya-S/` and `dspark/` and point `QE_MODEL` at
-  `Maya-S`, e.g. `-v /path/to/DeepSeek-V4.1-Flash-1017-GGUF:/app/models/dsv4:ro -e QE_MODEL=/app/models/dsv4/Maya-S`.
+- DeepSeek-V4.1-Flash: mount the package directory, which holds both `UD-IQ2_XXS/` and `dspark/`, and point `QE_MODEL` at
+  `UD-IQ2_XXS`, e.g. `-v /path/to/DeepSeek-V4.1-Flash-1214-QEngine:/app/models/dsv4:ro -e QE_MODEL=/app/models/dsv4/UD-IQ2_XXS`.
   Symbolic links inside the mount must resolve inside the container (mount their targets at the same paths). The
   image carries the DSV4 engine built for sm_86 only (it runs on sm_89 cards as is). Engine settings go in with `-e`
   (`-e DSV4_EGMIRROR=...`), server flags in `QE_EXTRA_ARGS` (`--route-margin 0.05`).
@@ -138,25 +200,74 @@ not; activation steering (`QE_STEER*`) does. The full list is in [docs/advanced.
 
 | setting | default | what it does |
 |---|---|---|
-| `--model <dir>` (Docker `QE_MODEL`) | – | the `Maya-S` directory of the GGUF files; the DSpark drafter is read from `<dir>/../dspark` |
-| `--max-ctx` | `262144` | context per conversation; with P2P the long-context memory is taken from the expert pool only while needed (short chats as at 32K); without it, it is reserved at start (halved, down to 32,768, when it would leave less than 8 GiB free on a card; logged); a start-up line says which; an explicit value wins |
-| `--archive-gib` | `32` | host RAM for idle conversations (least recently used out first; it shrinks when the host runs short); `0` = off |
-| `--max-active` | `8` | requests in service at once (they take turns); more wait in the queue |
-| `--route-margin` | off | opt-in, **approximates** the routing: when the router picks an expert that is not in VRAM and a VRAM-resident expert scored within this margin, the resident one runs; `0.05` is the tested value (decode 7-20 % faster on three prompts, negative log-likelihood 1.641 against 1.623 on my gate texts); logged at start |
+| `--model <dir>` (Docker `QE_MODEL`) | – | the `UD-IQ2_XXS` directory of the GGUF files; the DSpark drafter is read from `<dir>/../dspark` |
+| `--max-ctx` | `262144` | context per conversation; with P2P the long-context memory is taken from the expert pool only while needed (short chats as at 32K); without it, it is reserved at start (halved, down to 32,768, when it would leave less than 8 GiB free on a card; logged); a start-up line says which; an explicit value wins, up to `1048576` ([measured](#benchmarks)) |
+| `QE_KV_ARCHIVE_GB` (or `--archive-gib`) | `32` | host RAM for idle conversations (least recently used out first; it shrinks when the host runs short); `0` = off, and then one request at a time |
+| `QE_MAX_SEQS` (or `--max-active`) | `8` | requests in service at once (they take turns); more wait in the queue |
+| `--route-margin` | off | opt-in, **approximates** the routing: when the router picks an expert that is not in VRAM and a VRAM-resident expert scored within this margin, the resident one runs; `0.05` is the tested value (measured on the 1017 checkpoint: decode 7-20 % faster on three prompts, negative log-likelihood 1.641 against 1.623 on my gate texts); logged at start |
 | `--tier-reset` | off | opt-in: after each request the expert placement goes back to its state after loading, so repeating a greedy request gives the same text; serves one request at a time and turns prefix sharing off; costs decode speed |
 | `--no-prefix-share` | off | off-switch: no shared copies of system prompts |
 | `--no-dspark` | off | off-switch: decode without the draft model (much slower) |
 | `--engine-args "<flags>"` | – | engine flags, e.g. `--cpu-threads N` (default 24), `--reserve-gb X` (VRAM left free per card, default 0.6) |
+| `DSV4_NC` | `3` | cards: `4` is opt-in and not tested on real four-card hardware ([above](#four-cards)) |
 | `DSV4_EGMIRROR` | off | faster long prompts on btrfs / XFS through reflink copies of the two Engram shards ([docs](../advanced.md#deepseek-v41-flash)) |
+
+## Quality
+
+Closeness to the original weights: next-token KL divergence against a reference run of the original 1214 checkpoint, in my own
+fp32 implementation of the model. Only the routed experts were swapped for the quantized ones, so this shows the expert
+quantization alone, not the Q8_0 dense weights or the Q6_K Engram tables (December 15, 2026). Lower KL is closer.
+
+| text | positions | mean KL | top-1 agreement |
+|---|---:|---:|---:|
+| replies of the earlier 1017 version (greedy, 10 prompts) | 2,130 | 0.058 | 94.4 % |
+| WikiText-2 | 6,138 | 0.150 | 91.3 % |
+| long book text (12K tokens of context) | 3,071 | 0.104 | 86.4 % |
+
+Scale: the same original weights with only another order of float additions give 0.010 / 0.020 / 0.012 on the three texts.
+I also scored three more prompts (code, a readme, a git-log agent session; 1,609 positions) and left them out of the table because they are too sensitive to judge by: KL 0.83,
+top-1 72.0 %, where the order of the float additions alone already gives KL 0.51.
+club-3090 8-pack, 2.5.0 release build, one sampled run: 128 of 150 scenarios passed with thinking off, 135 with thinking on ([per pack](../benchmarks.md#quality)).
+Tool calls: 0 of 24 malformed (24 requests, 4 at a time, thinking on, a tool call required, two tools offered, temperature 0.6).
 
 ## Benchmarks
 
-**1.5.0** (November 19, 2026; 3 cards, P2P, defaults; club-3090 tools): single-stream decode narrative / code 88 /
+**1214 checkpoint, 2.5.0 candidate build** (December 2026; 3x RTX 3090, P2P, server defaults; club-3090 `bench.sh`,
+means of 3 runs after warm-up, the 90K prompt one run):
+
+| | |
+|---|---:|
+| single-stream decode, narrative / code | 96 / 123 tok/s |
+| prefill, 10K-token prompt (9,976 tokens; time to first token) | 4,136 tok/s (2.4 s) |
+| prefill, 90K-token prompt (87,000 tokens; time to first token) | 4,886 tok/s (17.8 s) |
+
+**Up to 1M tokens of context** (`--max-ctx 1048576`; the default stays 262,144). One run each on three RTX 3090s with P2P, December 19, 2026: a source-text
+prompt with two facts hidden in it, one early and one in the middle, thinking off:
+
+| prompt | prefill | first token after | decode | facts found |
+|---|---:|---:|---:|---:|
+| 496,359 tokens | 3,522 tok/s | 141 s | 81 tok/s | 2 of 2 |
+| 996,874 tokens | 2,648 tok/s | 377 s | 84 tok/s | 2 of 2 |
+
+Short chats on that server ran as fast as with the default context: narrative 77 and 82 tok/s against 75 and 83, code 124 and 145 against 120 and 143. The
+expert pool starts 30 slots per card smaller (of 1,443 to 1,980); a long prompt borrows up to 3.8 GB per card from it and gives it back. Right after the 1M prompt
+short chats were up to 15 % slower, after 45 seconds of rest the speed was back. I did not test answer quality at this length beyond the two facts.
+
+The 2.5 defaults against the same build with them off (engine runs, December 18, 2026; a starting expert ranking measured on this
+checkpoint, 2 runs each, up to 1,024 tokens of reply):
+
+| prompt | decode, off | decode, on | host RAM read per token, off | on |
+|---|---:|---:|---:|---:|
+| 3,543 tokens | 98.0 tok/s | 117.6 tok/s | 0.678 GB | 0.522 GB |
+| 6,514 tokens | 92.9 tok/s | 108.5 tok/s | 0.742 GB | 0.549 GB |
+| 1,893 tokens | 94.5 tok/s | 109.4 tok/s | 0.741 GB | 0.596 GB |
+
+**1.5.0, the 1017 checkpoint with the Maya-S files** (November 19, 2026; 3 cards, P2P, defaults; club-3090 tools): single-stream decode narrative / code 88 /
 120 tok/s, prefill 10K / 90K 4,217 / 4,895 tok/s (first token 2.35 / 17.8 s), 70 / 73 / 78 / 78 tok/s total at 1 / 4
 / 8 / 16 streams (requests take turns; `--max-active 16` for 16). Quality: negative log-likelihood 1.635 on my gate
 texts (no full-precision reference fits on this machine); 8-pack under [Quality](../benchmarks.md#quality).
 
-More points (November 20, 2026, release build; 3 cards, defaults unless noted, greedy, DSpark on; one run each):
+More points, also the 1017 checkpoint (November 20, 2026, 1.5.0 release build; 3 cards, defaults unless noted, greedy, DSpark on; one run each):
 
 | DeepSeek-V4.1-Flash, 3x RTX 3090 | P2P | no P2P |
 |---|---:|---:|

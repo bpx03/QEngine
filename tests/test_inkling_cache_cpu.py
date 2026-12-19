@@ -1,4 +1,4 @@
-"""[ink-archfix] builds and runs tests/inkling_cache_cpu.cpp (src/inkling/ink_capi_cache.cpp with a stub Engine:
+"""[ink-archfix] builds and runs tests/inkling_cache_cpu.cpp (src/models/inkling/capi_cache.cpp with a stub Engine:
 the idle-archive fit, back-off, partial copies; no GPU, needs g++ and ~2 GiB of free host RAM; a few seconds).
 
   python3 tests/test_inkling_cache_cpu.py
@@ -20,7 +20,7 @@ def main():
     tmp = tempfile.mkdtemp(prefix="qe_icache_")
     exe = os.path.join(tmp, "inkling_cache_cpu")
     subprocess.check_call([cxx, "-O1", "-std=c++20", "-o", exe, os.path.join(HERE, "inkling_cache_cpu.cpp"),
-                           os.path.join(HERE, "..", "src", "inkling", "ink_capi_cache.cpp")])
+                           os.path.join(HERE, "..", "src", "models", "inkling", "capi_cache.cpp")])
     env = {k: v for k, v in os.environ.items() if not k.startswith(("QE_KV_ARCHIVE", "INK_"))}
     p = subprocess.run([exe], env=env, capture_output=True, text=True, timeout=60)
     print(p.stdout + p.stderr, end="")

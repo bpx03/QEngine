@@ -135,7 +135,7 @@ def view(s, width=140, note=None):
                                 f"({al['requests']}) · QE_MAIN_AGENT_RE", style="bold red"))
     lg = (s.get("loop_guard") or {}).get("recent") or []
     lg_on = bool(lg and time.time() - lg[-1]["t"] < 600)
-    if lg_on:  # a conversation repeated the same turn (server/loop_guard.py)
+    if lg_on:  # a conversation repeated the same turn (server/features/loop_guard.py)
         g = lg[-1]
         head = Group(head, Text(f"⚠ {_('pętla między turami')}: {_('rozmowa')} {g['conversation']} "
                                 f"({g['turns']}× {_('ta sama tura')}) · presence {g['presence']:.1f}, "

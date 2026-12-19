@@ -2,8 +2,8 @@
 // or $TMPDIR; not tmpfs, whose pages cannot leave memory), both read through the mapping; page_out drops the cache of
 // the one not kept, the kept one stays cached, and both still read back the same bytes. argv[2] (optional): a readable
 // file the process neither owns nor may write (MADV_PAGEOUT skips those silently): drop_file_cache must still drop it.
-// g++-15 -std=c++20 -I src tests/page_out_unit.cpp src/safetensors.cpp -o /tmp/pou && /tmp/pou <dir on disk> [file]
-#include "safetensors.h"
+// g++-15 -std=c++20 -I src tests/page_out_unit.cpp src/common/load_safetensors.cpp -o /tmp/pou && /tmp/pou <dir on disk> [file]
+#include "common/load_safetensors.h"
 
 #include <fcntl.h>
 #include <sys/mman.h>

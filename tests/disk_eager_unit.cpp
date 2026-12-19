@@ -1,7 +1,7 @@
-// 27B disk cache, --disk-eager (src/disk_eager.h) on a model of Engine::drop_covered / disk_enqueue / disk_forget / the writer /
+// 27B disk cache, --disk-eager (src/models/q27/kv_disk_eager.h) on a model of Engine::drop_covered / disk_enqueue / disk_forget / the writer /
 // persist: no GPU.: the cap, the skip, a running write kept, persist writing the skipped
 // archives, superseded files deleted only after the newer file of the same conversation is written.
-#include "disk_eager.h"
+#include "models/q27/kv_disk_eager.h"
 #include <cstdio>
 #include <deque>
 #include <map>

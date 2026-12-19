@@ -37,12 +37,31 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
   set(CMAKE_CUDA_ARCHITECTURES "${_qe_archs}" CACHE STRING "CUDA SASS targets (86 = RTX 3090, 89 = RTX 4090, 120 = RTX 5090)")
 endif()
 project(qengine LANGUAGES CXX CUDA)
+# Reproducible builds (Linux): nvcc runs through cmake/nvcc_repro.sh. (1) `setarch -R`: cicc's output for some
+# kernels depends on heap addresses, so with address randomization two builds of one source can differ (e.g.
+# dn_core2 / dn_core3 registers on sm_86 / sm_89). (2) nvcc's intermediate files get fixed names instead of
+# tmpxft_<pid>_..., which end up in the objects' symbol tables. Where setarch -R is not allowed (a container's seccomp
+# profile) only (2) applies. -DQE_REPRO_CUDA=OFF turns it off; a launcher the user gave
+# (-DCMAKE_CUDA_COMPILER_LAUNCHER=ccache, as the Docker image does) replaces it. Windows unaffected.
+option(QE_REPRO_CUDA "compile CUDA through cmake/nvcc_repro.sh (setarch -R, fixed temp names): reproducible builds" ON)
+if(QE_REPRO_CUDA AND NOT WIN32 AND NOT CMAKE_CUDA_COMPILER_LAUNCHER AND
+   EXISTS ${CMAKE_SOURCE_DIR}/cmake/nvcc_repro.sh)
+  set(CMAKE_CUDA_COMPILER_LAUNCHER ${CMAKE_SOURCE_DIR}/cmake/nvcc_repro.sh)
+  execute_process(COMMAND setarch -R true RESULT_VARIABLE _qe_rc OUTPUT_QUIET ERROR_QUIET)
+  if(_qe_rc EQUAL 0)
+    message(STATUS "QEngine: CUDA compiles run through cmake/nvcc_repro.sh (setarch -R; -DQE_REPRO_CUDA=OFF)")
+  else()
+    message(STATUS "QEngine: setarch -R not usable here: CUDA compiles keep address randomization (device code of "
+                   "a few kernels may differ build to build); fixed temp names only")
+  endif()
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CUDA_STANDARD 20)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
+set(QE_CUDA_FLAGS_USER "${CMAKE_CUDA_FLAGS}")  # the user's own CUDA flags (src/models/dsv4 starts from these)
 set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --use_fast_math -lineinfo --expt-relaxed-constexpr")
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # build identity (remote diagnosis): the [box] start-up line of Flash-Next and the server's /api/stats `build` /
@@ -105,25 +124,67 @@ else()
   set(QE_WIN_SRC)
 endif()
 
-file(GLOB KERNELS CONFIGURE_DEPENDS src/kernels/*.cu)
+# Device code of the 27B engine and the shared kernels, in the link order of the former src/kernels/*.cu glob
+# (alphabetical by the old names): shared kernels in src/common/kernels/, 27B-only ones in src/models/q27/. qkernels
+# (Flash-Next, Qwen4, GLM, qe_w8q) links the same set as before the move: the shared ones reference attn_prefill.cu,
+# steer.cu, skinny.cu and gemv_x.cu; the 27B-only TUs are leaves no other engine calls. A new .cu file must be added
+# to this list (no glob).
+set(KERNELS
+               src/common/kernels/attn_prefill.cu src/common/kernels/comm.cu src/models/q27/drafter_dflash.cu
+               src/models/q27/attention_dn_ab.cu src/common/kernels/dn_chunk.cu src/common/kernels/gemm.cu
+               src/models/q27/arch/gemm_d8.cu src/common/kernels/gemv.cu src/common/kernels/gemv_x.cu
+               src/common/kernels/head4r.cu src/models/q27/arch/bench_inventor.cu src/models/q27/attention_lsa.cu
+               src/common/kernels/ops.cu src/common/kernels/sample.cu src/common/kernels/skinny.cu
+               src/models/q27/drafter_spec.cu src/models/q27/arch/bench_spin.cu src/common/kernels/steer.cu
+               src/common/kernels/watchdog.cu)
 # [gemm-src-key] GEMM tuning table key: a hash of the GEMM sources (gemm.cu and its kernel headers), so builds with the
 # same GEMM code reuse one stored table (same tile choices, same greedy text across rebuilds). An edit of these files
 # re-runs configure (CMAKE_CONFIGURE_DEPENDS), which recomputes the hash.
 # Rule: any local header included by gemm.cu or gemv.cuh that holds kernel code must be listed here, or a kernel change
 # keeps the old key and reuses stale choices (env.h / common.h hold no kernel code, so they are left out).
-set(QE_GEMM_SRC_FILES src/kernels/gemm.cu src/kernels/gemv.cuh src/kernels/q8_layout.h)
+# Entries are <label>=<path>: the label (the file's path when the key was defined) is hashed with the content, so a
+# move keeps the key; a split along '//@piece' markers keeps it too; an edit changes it.
+set(QE_GEMM_SRC_FILES src/kernels/gemm.cu=src/common/kernels/gemm.cu src/kernels/gemv.cuh=src/common/kernels/gemv.cuh
+                      src/kernels/q8_layout.h=src/common/kernels/q8_layout.h)
 set(QE_GEMM_SRC_CAT "")
-foreach(f ${QE_GEMM_SRC_FILES})
+foreach(e ${QE_GEMM_SRC_FILES})
+  string(REPLACE "=" ";" lp "${e}")
+  list(GET lp 0 label)
+  list(GET lp -1 f)
   file(READ ${CMAKE_CURRENT_SOURCE_DIR}/${f} c)
-  string(APPEND QE_GEMM_SRC_CAT "${f}\n${c}")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/${f})
+  # a split file is hashed as its pieces rebuilt into the old file: each include line marked '//@piece' is replaced by
+  # that piece (same dir), then every '//@' comment up to its line end is dropped (umbrella note, piece headers; the
+  # original files hold no '//@'); the result is the pre-split text byte for byte (LF or CRLF), so a pure split keeps the
+  # key and an edit inside a piece changes it. A new gemm piece: include it with '  //@piece' and give it '//@' header
+  # lines
+  get_filename_component(d ${CMAKE_CURRENT_SOURCE_DIR}/${f} DIRECTORY)
+  string(REGEX MATCHALL "#include \"[A-Za-z0-9_]+\\.cuh\"  //@piece\r?\n" incs "${c}")
+  string(REGEX MATCHALL "//@piece\r?\n" marks "${c}")
+  list(LENGTH incs n_incs)
+  list(LENGTH marks n_marks)
+  if(NOT n_incs EQUAL n_marks)
+    message(FATAL_ERROR "QE_GEMM_SRC_FILES: ${f} has ${n_marks} '//@piece' markers but ${n_incs} match the form "
+                        "'#include \"<piece>.cuh\"  //@piece' (two spaces): the GEMM tune key would miss a piece")
+  endif()
+  foreach(inc ${incs})
+    string(REGEX REPLACE "^#include \"([A-Za-z0-9_]+\\.cuh)\".*$" "\\1" pn "${inc}")
+    file(READ ${d}/${pn} pc)
+    string(REPLACE "${inc}" "${pc}" c "${c}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${d}/${pn})
+  endforeach()
+  string(REGEX REPLACE "//@[^\n]*\n" "" c "${c}")
+  string(APPEND QE_GEMM_SRC_CAT "${label}\n${c}")
 endforeach()
 string(SHA256 QE_GEMM_SRC_HASH "${QE_GEMM_SRC_CAT}")
 string(SUBSTRING "${QE_GEMM_SRC_HASH}" 0 16 QE_GEMM_SRC_HASH)
 set(QE_GEMM_SRC_CAT "")
-set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/gemm.cu APPEND PROPERTY COMPILE_DEFINITIONS
+set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/common/kernels/gemm.cu APPEND PROPERTY COMPILE_DEFINITIONS
              QE_GEMM_SRC_HASH="${QE_GEMM_SRC_HASH}")
-add_library(qengine SHARED ${KERNELS} src/capi.cpp src/config.cpp src/safetensors.cpp src/model.cpp src/dflash.cpp src/engine.cpp src/build_id.cpp)
+# Qwen3.8-27B engine (src/models/q27/, AGENTS.md there): the engine TUs + ${KERNELS}
+set(QE_Q27_SRC src/models/q27/capi.cpp src/models/q27/config.cpp src/models/q27/engine_worker.cpp src/models/q27/drafter.cpp
+               src/models/q27/engine.cpp)
+add_library(qengine SHARED ${KERNELS} ${QE_Q27_SRC} src/common/load_safetensors.cpp src/common/build_id.cpp)
 target_include_directories(qengine PUBLIC src)
 target_include_directories(qengine PRIVATE ${CMAKE_BINARY_DIR}/gen)
 target_link_libraries(qengine PUBLIC CUDA::cudart CUDA::cuda_driver)
@@ -136,56 +197,59 @@ endif()
 
 # Qwen3.8-Flash-Next engine (preview)
 # kernels + safetensors without the 27B engine / C API (libqflash must not export libqengine's qe_* symbols)
-add_library(qkernels OBJECT ${KERNELS} src/safetensors.cpp ${QE_WIN_SRC})
+add_library(qkernels OBJECT ${KERNELS} src/common/load_safetensors.cpp ${QE_WIN_SRC})
 target_include_directories(qkernels PUBLIC src)
-add_executable(qe_w8q src/tools/qe_w8q.cu src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
+add_executable(qe_w8q src/tools/qe_w8q.cu src/common/build_id.cpp $<TARGET_OBJECTS:qkernels>)
 add_dependencies(qe_w8q qe_build_id)
 target_include_directories(qe_w8q PRIVATE ${CMAKE_BINARY_DIR}/gen)  # INT8 g128 of a bf16 matrix with the engine kernel (convert_flash_next.py --int8)
 target_include_directories(qe_w8q PRIVATE src)
 target_link_libraries(qe_w8q PRIVATE CUDA::cudart CUDA::cuda_driver)
-add_executable(flash_run src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_main.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
-target_include_directories(flash_run PRIVATE src)
-target_link_libraries(flash_run PRIVATE CUDA::cudart CUDA::cuda_driver)
-target_include_directories(flash_run PRIVATE ${CMAKE_BINARY_DIR}/gen)
-add_dependencies(flash_run qe_build_id)
-# C API of the Flash-Next engine for the server (server/qe_capi.h tier 0)
-add_library(qflash SHARED src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_capi.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
-target_include_directories(qflash PRIVATE src)
-target_link_libraries(qflash PRIVATE CUDA::cudart CUDA::cuda_driver)
-target_include_directories(qflash PRIVATE ${CMAKE_BINARY_DIR}/gen)
-add_dependencies(qflash qe_build_id)
-if(WIN32)  # [win] Flash-Next targets: the C API of the DLL exported, psapi as for the Qwen4 targets below
-  foreach(t flash_run qflash)
+# [r5.3] Flash-Next (qfn_obj) and Qwen4-35B-A3B (qwen4_obj: the same sources with QE_Q35=1, src/models/qwen4/config.h
+# + the QE_Q35 branches of src/models/qfn/): each variant's engine sources compile ONCE
+# into an OBJECT library (position independent), and its runner and its C API library (server/qe_capi.h tier 0) link
+# the same objects, so their device code is identical by construction. Only main.cpp / capi.cpp are per target.
+set(QE_QFN_ENGINE_SRC src/models/qfn/engine.cu src/models/qfn/kv_seq.cu src/models/qfn/exchange_pp.cpp
+                      src/models/qfn/load_probe.cu src/common/build_id.cpp)
+add_library(qfn_obj OBJECT ${QE_QFN_ENGINE_SRC})
+add_library(qwen4_obj OBJECT ${QE_QFN_ENGINE_SRC})
+target_compile_definitions(qwen4_obj PRIVATE QE_Q35=1)
+add_executable(flash_run src/models/qfn/main.cpp $<TARGET_OBJECTS:qfn_obj> $<TARGET_OBJECTS:qkernels>)
+add_library(qflash SHARED src/models/qfn/capi.cpp $<TARGET_OBJECTS:qfn_obj> $<TARGET_OBJECTS:qkernels>)
+add_executable(flash_run_q35 src/models/qfn/main.cpp $<TARGET_OBJECTS:qwen4_obj> $<TARGET_OBJECTS:qkernels>)
+add_library(qflash_q35 SHARED src/models/qfn/capi.cpp $<TARGET_OBJECTS:qwen4_obj> $<TARGET_OBJECTS:qkernels>)
+target_compile_definitions(flash_run_q35 PRIVATE QE_Q35=1)
+target_compile_definitions(qflash_q35 PRIVATE QE_Q35=1)
+foreach(t qfn_obj qwen4_obj flash_run qflash flash_run_q35 qflash_q35)
+  target_include_directories(${t} PRIVATE src ${CMAKE_BINARY_DIR}/gen)
+  target_link_libraries(${t} PRIVATE CUDA::cudart CUDA::cuda_driver)
+  add_dependencies(${t} qe_build_id)
+endforeach()
+if(WIN32)  # [win] the C API of the DLLs exported (a shared object exports everything on Linux), psapi
+  foreach(t flash_run qflash flash_run_q35 qflash_q35)
     set_target_properties(${t} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
     target_link_libraries(${t} PRIVATE psapi)
   endforeach()
 endif()
-# [qwen4-35b] Qwen4-35B-A3B: the same engine sources compiled with its dims (QE_Q35, src/flash/flash.h)
-add_executable(flash_run_q35 src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_main.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
-add_library(qflash_q35 SHARED src/flash/flash.cu src/flash/flash_seq.cu src/flash/flash_pp.cpp src/flash/card_probe.cu src/flash/flash_capi.cpp src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
-foreach(t flash_run_q35 qflash_q35)
-  target_compile_definitions(${t} PRIVATE QE_Q35=1)
-  target_include_directories(${t} PRIVATE src ${CMAKE_BINARY_DIR}/gen)
-  target_link_libraries(${t} PRIVATE CUDA::cudart CUDA::cuda_driver)
-  add_dependencies(${t} qe_build_id)
-  if(WIN32)  # [win] the C API of the DLL (a shared object exports everything on Linux)
-    set_target_properties(${t} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
-    target_link_libraries(${t} PRIVATE psapi)
-  endif()
-endforeach()
+
+# DeepSeek-V4.1-Flash engine (dsv4_run, libqdsv4.so): its own flags (sm_86, no fast math) in its directory scope;
+# not in `all` (`--target dsv4_run qdsv4`, or src/models/dsv4/build.sh -> build_dsv4/). Linux only.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/models/dsv4/CMakeLists.txt AND NOT WIN32)
+  add_subdirectory(src/models/dsv4)
+endif()
 
 # CPU unit tests (no GPU): ctest. (issue #92) Not here: page_out_unit (needs a path on a real disk file system and
-# src/safetensors.cpp: run by hand), gptoss_capi_unit (links the gpt-oss C API, built by src/gptoss/build.sh, not CMake)
+# src/common/load_safetensors.cpp: run by hand), gptoss_capi_unit (links the gpt-oss C API, built by src/models/gptoss/build.sh, not CMake)
 enable_testing()
 foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_order_unit pool_order_unit slot_policy_unit kv_disk_unit disk_eager_unit qfn_pp_plan_unit load_drop_unit host_pressure_unit w4_layout_unit
           env_unit graph_oom_unit guard_rule_unit host_budget_unit kv_evict_unit q8_layout_unit disk_tier_plan_unit disk_tier_ram_unit
-          ngram_rowcache_unit lk_budget_unit ring_fuzz_unit gemm_tune_key_unit ec_seed_unit)
+          ngram_rowcache_unit lk_budget_unit ring_fuzz_unit gemm_tune_key_unit ec_seed_unit qtypes_unit kv_place_unit smem_limit_unit
+          dsv4_vguard_unit dsv4_plan_unit)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.cpp)  # the Docker build stage has no tests/
     add_executable(${t} tests/${t}.cpp)
     target_include_directories(${t} PRIVATE src)
     add_test(NAME ${t} COMMAND ${t})
     if(t STREQUAL load_drop_unit OR t STREQUAL w4_layout_unit)
-      target_sources(${t} PRIVATE src/safetensors.cpp)
+      target_sources(${t} PRIVATE src/common/load_safetensors.cpp)
     endif()
     # ([disk-tier-r45fix] review N7: the disk-tier units start std::threads too)
     # ([q4-two-small-r2fix] qfn_pp_plan_unit: the two-rank gate rows; [q4-two-small-r3] disk_tier_plan_unit: the ranks' meeting)
@@ -196,8 +260,17 @@ foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_ord
     endif()
   endif()
 endforeach()
+# [r5-qtypes] the weight-format table: C++ = its Python twin (tools/qformats/qtypes.py) and the tools/dsv4 GGUF tables;
+# built only where both test files are present
+if(TARGET qtypes_unit AND NOT WIN32 AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qtypes.py)
+  find_package(Python3 COMPONENTS Interpreter)
+  if(Python3_FOUND)
+    add_test(NAME qtypes_twin COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qtypes.py --table-only
+             --bin $<TARGET_FILE:qtypes_unit>)
+  endif()
+endif()
 
-# [dyn-slots-r3fix] (dyn_slots_r3_review L9) qe_vmm::Range on a real card (src/vmm_lazy.h); exit 77 = skipped without a CUDA card.
+# [dyn-slots-r3fix] (dyn_slots_r3_review L9) qe_vmm::Range on a real card (src/common/memory_vmm.h); exit 77 = skipped without a CUDA card.
 # Not on Windows (the 2.1 Windows build stays as it was; lazy slot memory is off there)
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/vmm_range_unit.cpp AND NOT WIN32)
   add_executable(vmm_range_unit tests/vmm_range_unit.cpp)
@@ -205,6 +278,27 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/vmm_range_unit.cpp AND NOT WIN32)
   target_link_libraries(vmm_range_unit PRIVATE CUDA::cudart CUDA::cuda_driver)
   add_test(NAME vmm_range_unit COMMAND vmm_range_unit)
   set_tests_properties(vmm_range_unit PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+# (issue #157) the QSA partial combine k_qsa_comb2_ll with 2..8 ranks on one card (exchange arrays raised to 8 ranks
+# by QE_XCHG_RANKS, this target only); exit 77 = skipped without a CUDA card. Not on Windows (no QFN tests there)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/xchg_ranks_unit.cu AND NOT WIN32)
+  add_executable(xchg_ranks_unit tests/xchg_ranks_unit.cu src/common/kernels/watchdog.cu)
+  target_include_directories(xchg_ranks_unit PRIVATE src)
+  target_compile_definitions(xchg_ranks_unit PRIVATE QE_XCHG_RANKS=8)
+  target_link_libraries(xchg_ranks_unit PRIVATE CUDA::cudart)
+  add_test(NAME xchg_ranks_unit COMMAND xchg_ranks_unit)
+  set_tests_properties(xchg_ranks_unit PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+# QFN steering kernels (k_steer, steering fused into k_hc_mid_dec) vs a CPU reference on one card; built and run by
+# ctest so it cannot rot unseen again (it stopped compiling in the R5 / q27 moves); exit 77 = skipped without a CUDA card
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/flash_steer_unit.cu AND NOT WIN32)
+  add_executable(flash_steer_unit tests/flash_steer_unit.cu src/common/kernels/watchdog.cu)
+  target_include_directories(flash_steer_unit PRIVATE src)
+  target_link_libraries(flash_steer_unit PRIVATE CUDA::cudart)
+  add_test(NAME flash_steer_unit COMMAND flash_steer_unit)
+  set_tests_properties(flash_steer_unit PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # [d8-tests] regression tests of the q27-rows review fixes (H1 stale XH, M1 grid clamp, L3 GLU width) and the gemm_d8
@@ -217,15 +311,15 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/d8_unit.cpp)
   set_tests_properties(d8_unit PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
-# GLM-5.3-Flash engine; only where src/glm is present
+# GLM-5.3-Flash engine; only where src/models/glm is present
 # [win] not on Windows: GCC-only flags (-mtune), cuBLAS not in the Windows toolkit set, no Windows GLM target
-if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/glm/glm.cu AND NOT WIN32)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/models/glm/engine.cu AND NOT WIN32)
   find_package(CUDAToolkit REQUIRED COMPONENTS cublas)
-  # [glm-rel-isa] portable CPU lane: no -march anywhere (plain x86-64); the lane kernels (glm_cpu_isa.cpp) are built
+  # [glm-rel-isa] portable CPU lane: no -march anywhere (plain x86-64); the lane kernels (tier_lane_isa.cpp) are built
   # twice, AVX-512 (the Zen 4 set) and AVX2 (x86-64-v3), picked at lane start from cpuid (GLM_CPU_ISA=avx2 forces AVX2);
   # -mtune never changes the ISA
   foreach(isa avx512 avx2)
-    add_library(glm_cpu_${isa} OBJECT src/glm/glm_cpu_isa.cpp)
+    add_library(glm_cpu_${isa} OBJECT src/models/glm/tier_lane_isa.cpp)
     target_include_directories(glm_cpu_${isa} PRIVATE src)
     target_link_libraries(glm_cpu_${isa} PRIVATE CUDA::cudart)
     set_target_properties(glm_cpu_${isa} PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -233,10 +327,10 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/glm/glm.cu AND NOT WIN32)
   endforeach()
   target_compile_definitions(glm_cpu_avx512 PRIVATE GLM_ISA_AVX512=1)
   target_compile_definitions(glm_cpu_avx2 PRIVATE GLM_ISA_AVX512=0)
-  add_library(qglm SHARED src/glm/glm.cu src/glm/glm_kernels.cu src/glm/glm_step.cu src/glm/glm_ar.cu src/glm/glm_moe8.cu src/glm/glm_gemm8.cu src/glm/glm_cpu.cpp $<TARGET_OBJECTS:glm_cpu_avx512> $<TARGET_OBJECTS:glm_cpu_avx2> src/glm/glm_plan.cpp src/glm/glm_capi.cpp src/glm/glm_ckpt.cu src/build_id.cpp $<TARGET_OBJECTS:qkernels>)
+  add_library(qglm SHARED src/models/glm/engine.cu src/models/glm/kernels.cu src/models/glm/step.cu src/models/glm/exchange_ar.cu src/models/glm/moe_prefill8.cu src/models/glm/prefill_gemm8.cu src/models/glm/tier_lane.cpp $<TARGET_OBJECTS:glm_cpu_avx512> $<TARGET_OBJECTS:glm_cpu_avx2> src/models/glm/load_plan.cpp src/models/glm/capi.cpp src/models/glm/kv_snap.cu src/common/build_id.cpp $<TARGET_OBJECTS:qkernels>)
   target_include_directories(qglm PRIVATE src ${CMAKE_BINARY_DIR}/gen)
   add_dependencies(qglm qe_build_id)
   target_compile_definitions(qglm PRIVATE GLM_SRC_DIR="${CMAKE_SOURCE_DIR}")
   target_link_libraries(qglm PRIVATE CUDA::cudart CUDA::cuda_driver CUDA::cublas)
-  set_source_files_properties(src/glm/glm_cpu.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mtune=znver4")
+  set_source_files_properties(src/models/glm/tier_lane.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mtune=znver4")
 endif()

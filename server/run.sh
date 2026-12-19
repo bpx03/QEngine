@@ -3,7 +3,7 @@
 # usage: server/run.sh <port> [extra args for server/app.py]
 #
 # GPU selection (default: every GPU present (nvidia-smi -L; 0,1,2 without nvidia-smi); Inkling-2-Mini: one card;
-# DeepSeek-V4.1-Flash: 3 cards):
+# DeepSeek-V4.1-Flash: 3 cards, or 4 with DSV4_NC=4):
 #   QE_DEVICES=0,2 server/run.sh 8080     # physical GPU ids; sets CUDA_VISIBLE_DEVICES=0,2, --devices 0,1
 #   CUDA_VISIBLE_DEVICES=0,2 server/run.sh 8080   # same, all visible GPUs are used
 #   server/run.sh 8080 --devices 0,1      # explicit --devices (indices within CUDA_VISIBLE_DEVICES) is passed through
@@ -60,21 +60,33 @@ if [ "$_uniq" -gt "$_avail" ] || [ "${_max:-0}" -ge "$_avail" ]; then
   echo "QEngine: ${_uniq} devices requested (--devices $_devices) but only $_avail GPU(s) visible (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES)" >&2
   exit 1
 fi
-# DeepSeek-V4.1-Flash (a GGUF split set, general.architecture deepseek41) always runs on the first 3 visible cards:
-# with fewer, stop here instead of failing in the engine's load
+# DeepSeek-V4.1-Flash (a GGUF split set, general.architecture deepseek41) runs on the first 3 visible cards, with
+# DSV4_NC=4 on the first 4: with fewer, stop here instead of failing in the engine's load
 _gg=""
 if [ -n "${_model:-}" ] && [ -d "$_model" ]; then
   for f in "$_model"/*-00001-of-*.gguf "$_model"/*.gguf; do [ -f "$f" ] && { _gg=$f; break; }; done
 fi
-if [ -n "$_gg" ] && LC_ALL=C grep -qa deepseek41 < <(head -c 65536 "$_gg") && [ "$_avail" -lt 3 ]; then
-  echo "QEngine: DeepSeek-V4.1-Flash needs 3 GPUs (24 GB each), but only $_avail GPU(s) visible (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES). Select three cards with QE_DEVICES, e.g. QE_DEVICES=0,1,2 server/run.sh $PORT --model $_model" >&2
-  exit 1
+_ds4=0
+if [ -n "$_gg" ] && LC_ALL=C grep -qa deepseek41 < <(head -c 65536 "$_gg"); then
+  [ "${DSV4_NC:-3}" = 4 ] && _ds4=1
+  case "${DSV4_NC:-3}" in
+    3|4) ;;
+    *) echo "QEngine: DSV4_NC=$DSV4_NC: DeepSeek-V4.1-Flash runs on 3 cards (the default) or 4 (DSV4_NC=4)" >&2; exit 1 ;;
+  esac
+  if [ "${DSV4_NC:-3}" = 4 ] && [ "$_avail" -lt 4 ]; then
+    echo "QEngine: DSV4_NC=4 needs 4 GPUs (24 GB each), but only $_avail GPU(s) visible (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES). Unset DSV4_NC for 3 cards" >&2
+    exit 1
+  fi
+  if [ "$_avail" -lt 3 ]; then
+    echo "QEngine: DeepSeek-V4.1-Flash needs 3 GPUs (24 GB each), but only $_avail GPU(s) visible (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES). Select three cards with QE_DEVICES, e.g. QE_DEVICES=0,1,2 server/run.sh $PORT --model $_model" >&2
+    exit 1
+  fi
 fi
-# (Inkling-2-Mini runs on one card by default: no warning for it at 1 card; config.json model_type inkling2*)
-_ink1=0
-[ "${#_req[@]}" = 1 ] && [ -n "${_model:-}" ] && grep -qs '"model_type": *"inkling2' "$_model/config.json" && _ink1=1
-if [ "$_ink1" = 0 ] && { [ "${#_req[@]}" -lt 2 ] || [ "${#_req[@]}" -gt 3 ]; }; then
-  echo "QEngine: warning: ${#_req[@]} GPU(s) requested; the engines are tested on 2 and 3 GPUs (Flash-Next: 2 or 3 cards: tp; 4 cards: tp with peer access between all of them, else pp; 5+ cards: pp, pipeline stages; see the README)" >&2
+# (tested on one card, so no warning at 1 card: Inkling-2-Mini and Qwen4-35B-A3B; config.json model_type inkling2* / qwen4_moe*)
+_one=0
+[ "${#_req[@]}" = 1 ] && [ -n "${_model:-}" ] && grep -qsE '"model_type": *"(inkling2|qwen4_moe)' "$_model/config.json" && _one=1
+if [ "$_one" = 0 ] && [ "$_ds4" = 0 ] && { [ "${#_req[@]}" -lt 2 ] || [ "${#_req[@]}" -gt 3 ]; }; then
+  echo "QEngine: warning: ${#_req[@]} GPU(s) requested; the engines are tested on 2 and 3 GPUs (Flash-Next: 2 or 3 cards: tp; 4 cards: tp with peer access between all of them, else pp; 5+ cards: pp, pipeline stages; see docs/hardware.md)" >&2
 fi
 # no core dumps unless QE_CORE_DUMP=1 (issue #3): a crashed engine holds 50+ GB of pinned host memory and the GPU
 # mappings; writing its core kept the GPUs busy for minutes (a restart failed meanwhile) and is rarely usable. The

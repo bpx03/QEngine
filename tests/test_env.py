@@ -1,14 +1,14 @@
 """CPU-only, < 10 s: environment switch helpers (empty = unset, unparsable = warning + default).
 - server/qe_env.py (the server's switches);
-- src/env.h (the engines' switches): tests/env_unit.cpp compiled with the host C++ compiler and run;
-- the FLASH_COMM=auto tax rule (src/kernels/comm_rule.h): tests/comm_rule_unit.cpp, same way;
-- the sampling random numbers (src/kernels/sample_rng.h): tests/sample_rng_unit.cpp, same way;
-- the graph-instantiate OOM policy (src/flash/graph_oom.h): tests/graph_oom_unit.cpp, same way;
-- the NaN guard abort rule (src/flash/guard_rule.h): tests/guard_rule_unit.cpp, same way;
-- the host-RAM budget at boot (src/host_budget.h): tests/host_budget_unit.cpp, same way;
+- src/common/env.h (the engines' switches): tests/env_unit.cpp compiled with the host C++ compiler and run;
+- the FLASH_COMM=auto tax rule (src/common/kernels/comm_rule.h): tests/comm_rule_unit.cpp, same way;
+- the sampling random numbers (src/common/kernels/sample_rng.h): tests/sample_rng_unit.cpp, same way;
+- the graph-instantiate OOM policy (src/models/qfn/memory_graph.h): tests/graph_oom_unit.cpp, same way;
+- the NaN guard abort rule (src/models/qfn/capi_guard.h): tests/guard_rule_unit.cpp, same way;
+- the host-RAM budget at boot (src/common/memory_budget.h): tests/host_budget_unit.cpp, same way;
 - the runtime host-memory pressure response (src/host_pressure.h): tests/host_pressure_unit.cpp, same way;
-- the Flash-Next eviction order and archive-copy rules (src/flash/kv_evict.h): tests/kv_evict_unit.cpp, same way (property test);
-- SafeTensors::page_out (src/safetensors.cpp, issue #6): tests/page_out_unit.cpp, on a disk directory (not tmpfs);
+- the Flash-Next eviction order and archive-copy rules (src/models/qfn/kv_evict.h): tests/kv_evict_unit.cpp, same way (property test);
+- SafeTensors::page_out (src/common/load_safetensors.cpp, issue #6): tests/page_out_unit.cpp, on a disk directory (not tmpfs);
 - environment writes in src/ only in the Flash-Next constructor and the 27B bench entry; `import app` starts no
   thread (issue #11).
   python tests/test_env.py
@@ -32,7 +32,7 @@ CTOR = "__attribute__((constructor)) static void qe_process_env"
 
 def env_write_problems(src):
     """Environment writes under `src`, against the two allowed: the Flash-Next constructor and the 27B bench entry."""
-    want = {("flash/flash.cu", '"CUDA_MODULE_LOADING"'): 1, ("capi.cpp", '"QE_DN_CHUNK"'): 1}
+    want = {("models/qfn/engine.cu", '"CUDA_MODULE_LOADING"'): 1, ("models/q27/capi.cpp", '"QE_DN_CHUNK"'): 1}
     got, problems = {}, []
     for root, _, names in os.walk(src):
         for name in names:
@@ -42,10 +42,10 @@ def env_write_problems(src):
                 continue
             with open(path, encoding="utf-8", errors="replace") as f:
                 text = f.read()
-            if rel == "flash/flash.cu":  # (the constructor counts, the rest of the file has no write at all)
+            if rel == "models/qfn/engine.cu":  # (the constructor counts, the rest of the file has no write at all)
                 at = text.find(CTOR)
                 if at < 0:
-                    problems.append("flash/flash.cu: no qe_process_env")
+                    problems.append("models/qfn/engine.cu: no qe_process_env")
                     continue
                 end = text.index("\n}\n", at)
                 ctor, text = text[at:end], text[:at] + text[end:]
@@ -160,7 +160,7 @@ def test_page_out():
     with tempfile.TemporaryDirectory(dir=ROOT) as d:
         exe = os.path.join(d, "page_out_unit")
         subprocess.run([cxx, "-std=c++20", "-O1", "-I", os.path.join(ROOT, "src"), os.path.join(HERE, "page_out_unit.cpp"),
-                        os.path.join(ROOT, "src", "safetensors.cpp"), "-o", exe], check=True)
+                        os.path.join(ROOT, "src", "common", "load_safetensors.cpp"), "-o", exe], check=True)
         # a root-owned file nothing maps (MADV_PAGEOUT skips files the process neither owns nor may write)
         foreign = [f for f in ("/usr/share/nvidia-kmod-615.71.09/nvidia-kmod-615.71.09-x86_64.tar.xz",
                                "/usr/share/proj/us_noaa_g2012bu0.tif", "/usr/share/mythes/th_en_US_v2.dat")

@@ -1,4 +1,4 @@
-#include "lk_budget.h"
+#include "models/qfn/drafter_lookup.h"
 #include <cstdio>
 #include <cstdlib>
 #include <vector>
@@ -134,6 +134,51 @@ int main() {
         EXPECT(rg.pos == 6 && rg.fill == 17 && rg.head() == 6 && rg.size_word() == 17);
         EXPECT(rg.begin(19) == 0); rg.end(19);
         EXPECT(rg.pos == 20 && rg.fill == 20 && rg.head() == 20);
+    }
+    {  // [q4-lk-dfl-adapt] the match length grows past the history threshold only
+        EXPECT(lkb::dfl_hi(1000, 16, 32, 8192) == 16);
+        EXPECT(lkb::dfl_hi(8192, 16, 32, 8192) == 16);
+        EXPECT(lkb::dfl_hi(8193, 16, 32, 8192) == 32);
+        EXPECT(lkb::dfl_hi(32377, 16, 32, 8192) == 32);  // the RULER failure: a 16-token match at 32K drafts no more
+        EXPECT(lkb::dfl_hi(32377, 16, 32, 0) == 16);     // ctx 0: off
+        EXPECT(lkb::dfl_hi(32377, 16, 8, 8192) == 16);   // a shorter hi_long never lowers hi
+    }
+    {  // [q4-lk-dfl-adapt] back-off: a failed lookup step (< half accepted) turns lookup off, doubling per failure in a row
+        lkb::LkAdapt s;
+        EXPECT(lkb::lk_allowed(s));
+        lkb::lk_after_step(s, true, 16, 17, 16, 256);  // full accept
+        EXPECT(lkb::lk_allowed(s) && s.miss == 0);
+        lkb::lk_after_step(s, true, 16, 12, 16, 256);  // 11 of 16: not a failure, no back-off
+        EXPECT(lkb::lk_allowed(s) && s.miss == 0);
+        lkb::lk_after_step(s, true, 16, 6, 16, 256);   // 5 of 16: the RULER case
+        EXPECT(!lkb::lk_allowed(s) && s.off == 16 && s.miss == 1);
+        for (int i = 0; i < 15; i++) lkb::lk_after_step(s, false, 7, 8, 16, 256);  // drafter steps count down
+        EXPECT(!lkb::lk_allowed(s) && s.off == 1);
+        lkb::lk_after_step(s, false, 7, 3, 16, 256);
+        EXPECT(lkb::lk_allowed(s));
+        lkb::lk_after_step(s, true, 16, 1, 16, 256);   // second failure in a row: 32 steps
+        EXPECT(s.off == 32 && s.miss == 2);
+        for (int i = 0; i < 32; i++) lkb::lk_after_step(s, false, 7, 8, 16, 256);
+        for (int k = 3; k <= 8; k++) {  // later failures double up to the cap
+            lkb::lk_after_step(s, true, 16, 2, 16, 256);
+            EXPECT(s.off == std::min(256, 16 << (k - 1)));
+            while (s.off) lkb::lk_after_step(s, false, 7, 8, 16, 256);
+        }
+        lkb::lk_after_step(s, true, 16, 17, 16, 256);  // a full accept ends the run of failures
+        EXPECT(s.miss == 0 && lkb::lk_allowed(s));
+        lkb::lk_after_step(s, true, 16, 3, 16, 256);
+        EXPECT(s.off == 16);
+        while (s.off) lkb::lk_after_step(s, false, 7, 8, 16, 256);
+        lkb::lk_after_step(s, true, 16, 10, 16, 256);  // 9 of 16: not a failure, ends the run
+        EXPECT(s.miss == 0 && lkb::lk_allowed(s));
+        lkb::lk_after_step(s, true, 16, 2, 16, 256);   // so the next failure starts at the base again
+        EXPECT(s.off == 16 && s.miss == 1);
+        lkb::LkAdapt z;                                 // base 0: back-off disabled
+        lkb::lk_after_step(z, true, 16, 1, 0, 256);
+        EXPECT(lkb::lk_allowed(z));
+        lkb::LkAdapt big;                               // long runs of failures do not overflow
+        for (int i = 0; i < 100; i++) lkb::lk_after_step(big, true, 16, 1, 16, 256);
+        EXPECT(big.off == 256 && big.miss == 20);
     }
     if (fails) return 1;
     printf("lk_budget_unit: ok\n");

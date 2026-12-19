@@ -9,14 +9,14 @@ INT8 dense attention weights and a trained DSpark drafter): a looped sparse mixt
 parameters, 3.4B active) on one 24 GB card (about 131K tokens of context) or two with GPU P2P (about 565K), with
 exact DSpark drafts and up to 8 conversations decoded together. RTX 3090-class cards (compute capability 8.6) only.
 
-**Weights**: the official checkpoint's NVFP4 / MXFP8 experts as they are; dense attention weights GPTQ INT8, one scale per 128 inputs (`--dense-weights g15`: the original bf16 weights, lossless). Headline speed and quality: the [model table](../../README.md#models).
+**Weights**: the official checkpoint's NVFP4 / MXFP8 experts as they are; dense attention weights GPTQ INT8, one scale per 128 inputs (`--dense-weights g15`: the original bf16 weights, lossless). Headline speed and quality: the [headline numbers](../benchmarks.md#headline-numbers).
 
 ## How it runs
 
 Thinking Machines' Inkling 2 Mini: 24 layers of which layers 6-17 run three times per token (48 layer applications), a
 sparse mixture of experts (26.4B parameters, 3.4B active per token) with NVFP4 experts in layers 0-19 and MXFP8 in
 20-23, sliding-window attention (1,024 tokens) on 40 of the 48 applications and full attention on 8, and its own chat
-format. QEngine runs the text part with its own engine (`src/inkling`): on one 24 GB card, or split over two cards
+format. QEngine runs the text part with its own engine (`src/models/inkling`): on one 24 GB card, or split over two cards
 with tensor parallelism. Same server and API as the other models, with the limits below.
 
 **Model files.** The official checkpoint, read as it is (I tested revision `b85c3cfa`, about 19 GB), plus two files of
@@ -36,7 +36,7 @@ mine next to it in the same directory (about 1.3 GB):
   text: every drafted token is checked against the model's own choice.
 
 The server recognises the model from `config.json` (`model_type` `inkling2_loop`) and loads the Inkling engine
-(`build_srv/libqinkling.so`, built by `OUT=build_srv src/inkling/build.sh` from the repository root; a relative `OUT`
+(`build_srv/libqinkling.so`, built by `OUT=build_srv src/models/inkling/build.sh` from the repository root; a relative `OUT`
 is taken from the directory you run it in; the Docker image has it). Without that
 library the start stops and says how to build it. The chat template is the model's own `chat_template.jinja`. The
 server is ready about 9 s (one card) or 15 s (2 cards) after start with the files in the page cache.
@@ -153,7 +153,7 @@ this model). The engine's other switches are in
 | `QE_DEVICES` / `--devices` | `0` (one card) | the cards; two (`0,1`) split the model with tensor parallelism (needs GPU P2P). Docker: `QE_GPUS` / `QE_DEVICES`, else one card |
 | `--max-ctx` | the model's 1,048,576 | context per conversation, served up to what the K/V pool holds (one start-up `context` line) |
 | `--dense-weights` / `INK_DENSE8` | `int8` when `dense8.safetensors` is there, else `g15` | `g15` (`INK_DENSE8=0`) = the original weights, lossless; `int8` (`INK_DENSE8=1`) without the file = RTN INT8 at load (lower quality, logged); the flag wins |
-| `INK_SLOTS` | `8` | conversations decoded at once (1-16) |
+| `QE_MAX_SEQS` (or `INK_SLOTS`) | `8` | conversations decoded at once (1-16); `QE_MAX_SEQS` takes any number up to the automatic one (8, fewer when memory is short), above it the automatic number is used, and `INK_SLOTS` sets an exact value ([One name on every model](../advanced.md#one-name-on-every-model)) |
 | `INK_DYN_SLOTS` | `1` | one card: dynamic slots (a slot's state is taken from the K/V pool only while it is used); `0` = 2.0's fixed slots, 2 on one card by default (`FLASH_DYN_SLOTS=0` also turns it off) |
 | `INK_DRAFTER` | `1` | `0`: no drafter (plain decoding, about 1 GB more K/V room) |
 | `INK_DRAFTER_FILE` | `mtp_qe.safetensors` when present, else `mtp.safetensors` | drafter weights: a file name in the model directory or a path |

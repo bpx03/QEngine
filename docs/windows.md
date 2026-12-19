@@ -3,10 +3,10 @@
 Windows support is new in **QEngine 2.0.0**. It runs Qwen4-35B-A3B (also on one
 8-16 GB card, in small-VRAM mode), Qwen3.8-Flash-Next and Qwen3.8-27B; the other models are Linux only for now.
 
-**Download:** [QEngine 2.4.0](https://github.com/bpx03/QEngine/releases/tag/v2.4.0):
-[`QEngine-2.4.0-win-x64-setup.exe`](https://github.com/bpx03/QEngine/releases/download/v2.4.0/QEngine-2.4.0-win-x64-setup.exe)
+**Download:** [QEngine 2.5.0](https://github.com/bpx03/QEngine/releases/tag/v2.5.0):
+[`QEngine-2.5.0-win-x64-setup.exe`](https://github.com/bpx03/QEngine/releases/download/v2.5.0/QEngine-2.5.0-win-x64-setup.exe)
 (installer) and
-[`QEngine-2.4.0-win-x64.sha256`](https://github.com/bpx03/QEngine/releases/download/v2.4.0/QEngine-2.4.0-win-x64.sha256)
+[`QEngine-2.5.0-win-x64.sha256`](https://github.com/bpx03/QEngine/releases/download/v2.5.0/QEngine-2.5.0-win-x64.sha256)
 (checksums). Later versions: the [releases page](https://github.com/bpx03/QEngine/releases); each release with Windows
 support lists `QEngine-<version>-win-x64-setup.exe` and `QEngine-<version>-win-x64.sha256` under its assets. It needs
 an NVIDIA RTX 30, 40 or 50 series card and a current NVIDIA driver (CUDA 13.1 or newer); nothing else to install:
@@ -22,8 +22,8 @@ not supported. Laptops with built-in graphics plus an NVIDIA RTX card work; QEng
    installer. In PowerShell:
 
    ```powershell
-   Get-FileHash .\QEngine-2.4.0-win-x64-setup.exe
-   Get-Content .\QEngine-2.4.0-win-x64.sha256
+   Get-FileHash .\QEngine-2.5.0-win-x64-setup.exe
+   Get-Content .\QEngine-2.5.0-win-x64.sha256
    ```
 
    The `Hash` it prints must equal the setup.exe line of the `.sha256` file (case does not matter). If it does not, delete the file and
@@ -77,6 +77,22 @@ at start and once a day, and offers a one-click update; your settings and models
 checked against its SHA-256 before it runs. Nothing about your computer is sent. Settings turns the checks off. A
 stable install (such as 2.0.0) is told only about stable releases; a preview install (if I publish one) is also
 told about later previews.
+
+## Images
+
+Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B can read images. PyTorch is not part of the
+installer, so this takes two steps:
+
+1. In the install folder, add the packages (pick the PyTorch CUDA build that matches your driver, see pytorch.org):
+
+   ```powershell
+   cd "$env:LOCALAPPDATA\Programs\QEngine"
+   python\python.exe -m pip install --target python\Lib\site-packages torch pillow safetensors
+   ```
+
+2. Copy `%LOCALAPPDATA%\QEngine\config.yaml` to `config.user.yaml` in the same folder and add `--vision 1` to the
+   `cmd` line of the profile you use. Restart the server in the panel. From then on QEngine uses this file, so change
+   settings there and not in the panel.
 
 ## Notes
 

@@ -7,6 +7,7 @@ tokenizers==0.22.2
 numpy==2.3.5
 llguidance==1.9.1          # structured output (response_format / json_schema)
 nvidia-ml-py==13.610.43    # GPU stats in the monitoring dashboard (module "pynvml")
+httpx==0.29.0              # server/core/replica.py: the front of --replicas (the default of Qwen4-35B-A3B on 3 cards)
 rich==15.0.0               # server/qetop.py terminal monitor
 
 # Vision (--vision 1 only): the ViT encoder runs in PyTorch.

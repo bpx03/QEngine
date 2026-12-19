@@ -239,14 +239,15 @@ def main():
     print(f"  context room 60: thinking closed in time, answer whole ({r['usage']['completion_tokens']} tokens)")
 
     # max_tokens above the room (agent clients send tens of thousands): the same, not reasoning cut at the slot end
-    gen.engine.slots[:] = [n + 60] * len(slots)
+    # (80: room for the call's closing tags too; a call cut before them is finish length, [tc-truncated])
+    gen.engine.slots[:] = [n + 80] * len(slots)
     try:
         r, m, fin = chat(h, max_tokens=4096)
     finally:
         gen.engine.slots[:] = slots
     assert fin == "tool_calls" and m["tool_calls"][0]["function"]["name"] == "Bash" and m["reasoning_content"], r
-    assert r["usage"]["completion_tokens"] <= 52, r["usage"]
-    print(f"  context room 60, max_tokens 4096: tool call whole ({r['usage']['completion_tokens']} tokens)")
+    assert r["usage"]["completion_tokens"] <= 72, r["usage"]
+    print(f"  context room 80, max_tokens 4096: tool call whole ({r['usage']['completion_tokens']} tokens)")
 
     # real cycles through the server: period 22 is quiet the turn after a firing, period 2 fires with thinking
     def cycle(p, turns):

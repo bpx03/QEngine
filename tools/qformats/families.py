@@ -32,7 +32,7 @@ OUT_FILES = ("model.safetensors", "model_mtp.safetensors", "model_mtp_ft.safeten
              "qengine_import.json", "qengine_convert.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json",
              "chat_template.jinja", "preprocessor_config.json", "processor_config.json", "video_preprocessor_config.json",
              "vocab.json", "merges.txt")
-# the DFlash2 drafter the 27B engine runs (src/dflash.cpp kTapLayers, kDflHid)
+# the DFlash2 drafter the 27B engine runs (src/models/q27/drafter.cpp kTapLayers, kDflHid)
 DFLASH_TAPS, DFLASH_HIDDEN = [5, 19, 33, 47, 61], 5120
 
 
@@ -49,7 +49,7 @@ def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
-# ---------------------------------------------------------------- Qwen3.8-27B (dense, src/model.cpp)
+# ---------------------------------------------------------------- Qwen3.8-27B (dense, src/models/q27/engine_worker.cpp)
 class Qwen38_27B:
     name = "qwen38-27b"
     LM = "model.language_model."
@@ -70,7 +70,7 @@ class Qwen38_27B:
         return n
 
     def check_config(self, cfg):
-        """the checks of the engine's Config::load (src/config.cpp), up front; returns the text config"""
+        """the checks of the engine's Config::load (src/models/q27/config.cpp), up front; returns the text config"""
         t = cfg.get("text_config") or cfg
         mt = str(t.get("model_type") or cfg.get("model_type") or "")
         if "moe" in mt or t.get("num_experts"):
@@ -124,7 +124,7 @@ class Qwen38_27B:
         return [i for i, lt in enumerate(t["layer_types"]) if lt == "full_attention"]
 
 
-# ---------------------------------------------------------------- Qwen3.8-Flash-Next (MoE, src/flash)
+# ---------------------------------------------------------------- Qwen3.8-Flash-Next (MoE, src/models/qfn)
 class QwenFlashNext:
     """names and quantized classes of the Flash-Next checkpoint (tools/convert_flash_next.py builds it)"""
     name = "qwen38-flash-next"
@@ -264,7 +264,7 @@ def pick_extras(out_dir, t, ref_dirs, mtp_shapes, tok_same, dflash=None, copy=Tr
     else:
         c = _json(os.path.join(dc, "config.json"))
         tl = (c.get("dflash_config") or {}).get("target_layer_ids") or []
-        # the engine's drafter is fixed (src/dflash.cpp): hidden 5120, taps 5 / 19 / 33 / 47 / 61 of the target
+        # the engine's drafter is fixed (src/models/q27/drafter.cpp): hidden 5120, taps 5 / 19 / 33 / 47 / 61 of the target
         ok = (c.get("hidden_size") == t["hidden_size"] == DFLASH_HIDDEN and tl == DFLASH_TAPS
               and c.get("num_target_layers") == t["num_hidden_layers"] and max(tl) < t["num_hidden_layers"]
               and c.get("vocab_size") == t["vocab_size"])
@@ -413,7 +413,7 @@ def plan_27b(src, fam=None, mtp_from=None, mtp_packed=True):
             "mtp_keep": mtp_keep, "mtp_notes": mtp_notes}
 
 
-# the MTP head's projections as the 27B engine loads them (src/model.cpp Worker::load_mtp): one load_lin per group, and
+# the MTP head's projections as the 27B engine loads them (src/models/q27/engine_worker.cpp Worker::load_mtp): one load_lin per group, and
 # a group is either all packed (weight_packed + weight_scale: codes as stored, since [dfl-cfg]) or all BF16 (rounded
 # with the engine's RTN at load). Column slices per card are multiples of 128 (config.cpp fc_k / o_heads / inter).
 MTP_GROUPS = (("mtp.fc",),

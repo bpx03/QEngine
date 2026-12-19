@@ -6,7 +6,17 @@ Back to the [README](../../README.md). Settings for every model: [common setting
 plus its MTP head; INT8 opt-in: [bpx03/Qwen3.8-27B-INT8-QEngine](https://huggingface.co/bpx03/Qwen3.8-27B-INT8-QEngine)): a dense model with 262K context (up to 1M
 opt-in, with optional sparse attention for long prompts) and image input. Tuned for 3 cards, also runs on 2, and on 1 as an experiment.
 
-**Weights**: INT4 W4A16, group 128 (RedHatAI) plus its MTP head. Headline speed and quality: the [model table](../../README.md#models). Docker and the source start: [Quick start](../../README.md#quick-start); 4-bit KV cache and smaller cards: [Smaller cards](../hardware.md#gpus).
+**Weights**: INT4 W4A16, group 128 (RedHatAI) plus its MTP head. Headline speed and quality: the [headline numbers](../benchmarks.md#headline-numbers). Docker and the source start: [Quick start](../../README.md#quick-start); 4-bit KV cache and smaller cards: [Smaller cards](../hardware.md#gpus).
+
+**Download and start** (about 19.5 GB, the MTP head included; two small tuned files are fetched at the first start):
+
+```bash
+hf download RedHatAI/Qwen3.8-27B-INT4 --local-dir models/Qwen3.8-27B-INT4
+server/run.sh 8080 --model models/Qwen3.8-27B-INT4      # Docker: -e QE_MODEL=/app/models/Qwen3.8-27B-INT4
+```
+
+Other 27B W4A16 packs (AutoRound / GPTQ / compressed-tensors) convert exactly:
+[importing](#importing-autoround--gptq--compressed-tensors-checkpoints-27b).
 
 ## How it runs
 

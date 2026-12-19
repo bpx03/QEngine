@@ -7,7 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
-#include "../kernels/gemv.cuh"
+#include "../common/kernels/gemv.cuh"
 
 int main(int argc, char** argv) {
     if (argc != 6) { fprintf(stderr, "usage: qe_w8q IN OUT_Q OUT_S N K\n"); return 2; }

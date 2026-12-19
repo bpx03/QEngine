@@ -1,4 +1,4 @@
-// Device vs host decode of quantized n-gram rows (src/flash/ngram_fmt.h); run by tests/ngram_fmt_test.py, which also
+// Device vs host decode of quantized n-gram rows (src/models/qfn/format_ngram.h); run by tests/ngram_fmt_test.py, which also
 // checks the host decode against its own numpy decoder.
 // Build: nvcc -std=c++20 -O2 -arch=sm_86 -I src tests/ngram_fmt_unit.cu -o ngu       (Flash-Next rows, 160 values)
 //        nvcc -std=c++20 -O2 -arch=sm_86 -DQE_Q35 -I src tests/ngram_fmt_unit.cu -o ngu_q35   (Qwen4-35B, 128 values)
@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-#include "flash/ngram_fmt.h"
+#include "models/qfn/format_ngram.h"
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { fprintf(stderr, "%s: %s\n", #x, cudaGetErrorString(e_)); return 2; } } while (0)
 

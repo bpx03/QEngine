@@ -1,7 +1,7 @@
-// [dyn-slots-r3fix] (dyn_slots_r3_review L9) qe_vmm::Range (src/vmm_lazy.h) on a real card: reserve, map, partial map,
+// [dyn-slots-r3fix] (dyn_slots_r3_review L9) qe_vmm::Range (src/common/memory_vmm.h) on a real card: reserve, map, partial map,
 // release_above, free_all, chunk >= the request, mapped_bytes, zeroing, move-only ownership. Needs a CUDA card with VMM;
 // without one it exits 77 (ctest: skipped). Uses the first visible card and about 8 MB of VRAM.
-#include "vmm_lazy.h"
+#include "common/memory_vmm.h"
 #include <cstdio>
 #include <type_traits>
 #include <vector>

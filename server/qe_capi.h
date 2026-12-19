@@ -143,6 +143,14 @@ int qe_force(void* e, int slot, const int* ids, int n);
 // constrained slot). n = 0 clears it; the next qe_start_begin and qe_release clear it too. Without any ban the engines
 // run exactly as without this function. At most 7 ids (Flash-Next keeps 7 per card; more are refused with a log line).
 void qe_ban_tokens(void* e, int slot, const int* ids, int n);
+// Optional ([logit-bias], Qwen4 / Flash-Next flash engine): OpenAI logit_bias of a slot, called after qe_start_begin: vals[i]
+// is added to the target head's logit of token ids[i] (before the penalties, temperature and top-k / top-p) for the whole
+// reply, its first token included, on the normal decode path (batched, queued ahead, every kind of draft) and under grammar
+// masks; <= -100 bans the token. Masks win: a row whose mask allows only banned tokens emits one of them; forced tokens
+// (qe_force) are not biased; the logprobs tier reports the raw logits. Any n: the step cost does not depend on it. The bias
+// is kept over qe_park / qe_unpark; n = 0 clears it, the next qe_start_begin and qe_release too. 1 = taken, 0 = refused (bad
+// id / value, no memory): nothing is applied. Without any bias the engine runs exactly as without this function.
+int qe_logit_bias(void* e, int slot, const int* ids, const float* vals, int n);
 // Optional ([q4-tc-batch], Qwen4 / Flash-Next flash engine; the server's tool_choice required / named in <think>): a decode
 // step of the slot ends its tokens at tok (rows verified past it are undone as by qe_trim; no step is launched ahead
 // after such a step); forced tokens (qe_force) are never cut. tok < 0 turns it off; qe_start_begin / qe_release clear

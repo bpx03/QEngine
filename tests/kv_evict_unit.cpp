@@ -1,4 +1,4 @@
-// Flash-Next eviction order and archive-copy rules (src/flash/kv_evict.h), no GPU: a model of the archive whose rows carry
+// Flash-Next eviction order and archive-copy rules (src/models/qfn/kv_evict.h), no GPU: a model of the archive whose rows carry
 // a hash of the token prefix that produced them. Random start / step / sync / refused write / eviction / fork / rewind /
 // cut sequences; every restore must rebuild the exact rows and state of the prompt's prefix.
 //   g++ -std=c++20 -O1 -I src tests/kv_evict_unit.cpp -o /tmp/kv_evict_unit && /tmp/kv_evict_unit
@@ -11,8 +11,8 @@
 #include <memory>
 #include <random>
 #include <vector>
-#include "flash/kv_evict.h"
-#include "flash/host_slabs.h"
+#include "models/qfn/kv_evict.h"
+#include "models/qfn/memory_slabs.h"
 
 static int fails = 0;
 #define EXPECT(c) do { if (!(c)) { fails++; fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); } } while (0)
@@ -508,7 +508,7 @@ static void test_room() {
 }  // namespace room
 
 namespace guard {
-// FE::mem_guard on the real slab bookkeeping (src/flash/host_slabs.h: SlabSet, kve::compact) and kve::give_back, over plain
+// FE::mem_guard on the real slab bookkeeping (src/models/qfn/memory_slabs.h: SlabSet, kve::compact) and kve::give_back, over plain
 // memory: conversations' blobs carved first fit as copies grow turn by turn; only whole free slabs go back to the host.
 constexpr size_t PG = 4096, SLAB = 64 * PG;
 struct Pool {

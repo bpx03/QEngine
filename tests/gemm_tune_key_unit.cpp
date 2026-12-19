@@ -1,6 +1,6 @@
-// [gemm-rt-key] key of the GEMM tuning table (src/kernels/gemm_tune_key.h): version 3 drops the CUDA runtime line;
+// [gemm-rt-key] key of the GEMM tuning table (src/common/kernels/gemm_tune_key.h): version 3 drops the CUDA runtime line;
 // version 2 (2.2.0) is reproduced exactly, so a 2.2.0 table is found and taken over without a retune.
-#include "kernels/gemm_tune_key.h"
+#include "common/kernels/gemm_tune_key.h"
 #include <cstdio>
 #include <string>
 

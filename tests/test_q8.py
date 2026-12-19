@@ -1,4 +1,4 @@
-"""INT8 layer weights (Q8 layout, src/kernels/q8_layout.h) - kernel checks on one GPU:
+"""INT8 layer weights (Q8 layout, src/common/kernels/q8_layout.h) - kernel checks on one GPU:
   1. repack: compressed-tensors 8-bit -> Q8, dequantized through the decode GEMV of an identity-like probe;
   2. decode GEMV, H16 (default) and bf16 (QE_GEMV_H16=0) paths: every row bit-identical across m = 1..64
      (batch == alone), plain and GLU (+ the XH activation copy); error vs fp64 below the bf16 output rounding;

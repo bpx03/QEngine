@@ -28,7 +28,7 @@ NF4 = (-1.0, -0.6961928009986877, -0.5250730514526367, -0.39491748809814453, -0.
        0.24611230194568634, 0.33791524171829224, 0.44070982933044434, 0.5626170039176941, 0.7229568362236023, 1.0)
 # kf magnitudes / absmax ([q35-kf]); levels = -m[7..0], +m[0..7] after rounding 8 x m to fp16
 KF_MAG = (0.046, 0.1396, 0.2374, 0.3423, 0.458, 0.5914, 0.7577, 1.0)
-# the engine's NF4 tag table (src/flash/flash.cu nf4_layer_format `want`), fp16 bits
+# the engine's NF4 tag table (src/common/qtypes.h NF4_TAG; nf4_layer_format checks the checkpoint tag against it), fp16 bits
 NF4_TAG_BITS = (0xc800, 0xc592, 0xc433, 0xc252, 0xc08d, 0xbdea, 0xb9d4, 0x0000,
                 0x3918, 0x3d26, 0x3fe0, 0x4168, 0x430d, 0x4480, 0x45c9, 0x4800)
 # the n-gram row width per family (D int8 values + 2 bytes fp16 scale)
@@ -107,7 +107,7 @@ def lut4_g128_exact(packed, scale, tag_bits):
 
 
 def lut4_g128_prefill(packed, scale, levels):
-    """NF4 / kf g128 in the prefill kernels' numerics (src/flash/flash_pfq.cuh): the s8 level round(127 x level) times
+    """NF4 / kf g128 in the prefill kernels' numerics (src/models/qfn/kernels/prefill_quant.cuh): the s8 level round(127 x level) times
     8 / 127 times the fp16 scale"""
     c = unpack(packed, 4)
     s8 = np.rint(127.0 * np.asarray(levels, dtype=np.float64)).astype(np.float32)
@@ -130,7 +130,7 @@ def ngram_rows(rows, D):
 
 
 def quantize_w8(w_bits):
-    """the engine's at-load INT8 g128 rule for a BF16 tensor (src/kernels/gemv.cu quantize_w8_kernel), from bf16 bits
+    """the engine's at-load INT8 g128 rule for a BF16 tensor (src/common/kernels/gemv.cu quantize_w8_kernel), from bf16 bits
     [N, K] -> (int8 [N, K], bf16 scale bits [N, K/128]):
       scale = bf16_rn(absmax / 127); q = clamp(rint(v x (1 / scale)), -127, 127); q = 0 when scale = 0.
     This reference divides correctly rounded; the engine is built with --use_fast_math, so its absmax / 127 and its

@@ -1,6 +1,6 @@
-// CPU-only unit test of src/env.h (empty = unset, unparsable = warning + default). Built and run by
+// CPU-only unit test of src/common/env.h (empty = unset, unparsable = warning + default). Built and run by
 // tests/test_env.py; standalone: g++ -std=c++20 -I src tests/env_unit.cpp -o /tmp/env_unit && /tmp/env_unit
-#include "env.h"
+#include "common/env.h"
 
 #include <cmath>
 #include <cstdio>

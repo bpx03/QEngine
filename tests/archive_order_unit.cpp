@@ -1,5 +1,5 @@
-// 27B archive eviction order (src/archive_order.h) on a model of Engine::ram_make_room: no GPU.
-#include "archive_order.h"
+// 27B archive eviction order (src/models/q27/kv_archive_order.h) on a model of Engine::ram_make_room: no GPU.
+#include "models/q27/kv_archive_order.h"
 #include <cstdio>
 #include <cstdlib>
 #include <list>

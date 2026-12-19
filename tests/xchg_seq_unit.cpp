@@ -1,11 +1,11 @@
-// CPU unit test of the 27B KV-split exchange flag protocol (src/kernels/xchg_seq.h, review rounds 4 S1 / 5 T2-T3): one
+// CPU unit test of the 27B KV-split exchange flag protocol (src/common/kernels/xchg_seq.h, review rounds 4 S1 / 5 T2-T3): one
 // directed pair, the set of each launch unit chosen by xchg_set (the function Worker::begin_unit and xchg_fill call),
 // one epoch counter per set (Worker::xep_), the compare by xchg_arrived (the function the kernels call). For every
 // exchange the receiver must wait (not arrived) until the sender writes, then see it arrived: with long stretches on
 // one set, path switches (two sets -> one -> two), a set re-enabled after any idle time, epochs across 2^31 and the
 // 2^32 wrap. Also shows the old shared-counter scheme failing (the reason for per-set counters).
 // Built by CMake (ctest) or: g++ -std=c++17 -O2 -Isrc tests/xchg_seq_unit.cpp -o /tmp/xsu && /tmp/xsu
-#include "kernels/xchg_seq.h"
+#include "common/kernels/xchg_seq.h"
 
 #include <cstdio>
 #include <initializer_list>

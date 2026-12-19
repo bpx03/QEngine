@@ -10,7 +10,7 @@ import json
 import os
 import re
 
-from steering import SteeringMixin
+from features.steering import SteeringMixin
 from qe_env import env_str, env_write
 
 _ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
@@ -92,6 +92,7 @@ SIGS = {
     "qe_constrained": (c_int, [c_void_p, c_int]),
     "qe_force": (c_int, [c_void_p, c_int, P_int, c_int]),
     "qe_ban_tokens": (None, [c_void_p, c_int, P_int, c_int]),
+    "qe_logit_bias": (c_int, [c_void_p, c_int, P_int, ctypes.POINTER(c_float), c_int]),
     "qe_cut_after": (c_int, [c_void_p, c_int, c_int]),
     "qe_logits_capture": (None, [c_void_p, c_int, c_int]),
     "qe_logits_read": (c_int, [c_void_p, c_int, c_int, ctypes.POINTER(c_float)]),
@@ -156,7 +157,7 @@ GROUPS = {
     "vision": ("qe_start_mm", "qe_start_begin"),
 }
 SINGLE = ("qe_par_info", "qe_host_mem_info", "qe_graph_info", "qe_set_exit_hook", "qe_vocab", "qe_num_slots", "qe_pool_tokens", "qe_kv_in_ram", "qe_can_admit", "qe_pause_for", "qe_set_limit", "qe_warmup",
-          "qe_reset", "qe_set_lookahead", "qe_ban_tokens", "qe_force", "qe_cut_after",
+          "qe_reset", "qe_set_lookahead", "qe_ban_tokens", "qe_logit_bias", "qe_force", "qe_cut_after",
           "qe_logits_batched", "qe_logits_top")
 
 
@@ -211,6 +212,7 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         self._pending = {}   # emulated start_begin (no chunked API): slot -> start arguments / first token
         self._active = set()  # slots started and not released (can_admit emulation)
         self._masks, self._sio = {}, {}
+        self._bb = {}  # [logit-bias] bias_mode "ban": slot -> its banned ids, allowed-token words, tool ban, constrained
         self.h = L.qe_create(model_dir.encode(), devices.encode(), max_t, (split or "").encode())
         if not self.h:  # the engine printed why (not enough VRAM / host RAM, a refused setting): a refusal, not a crash
             raise EngineRefused(f"the engine did not start for {model_dir} (see the message above)")
@@ -398,6 +400,7 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
                                     None, 0, None, 0)
         if slot < 0:
             raise StartRefused(slot)
+        self._bb.pop(slot, None)
         self._active.add(slot)
         return slot
 
@@ -478,6 +481,8 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
 
     def step(self):
         """One decoding step; returns 1..k+1 new tokens."""
+        if self._bb:
+            self._bb_masks()
         n = self.lib.qe_spec_step(self.h, self._buf)
         return list(self._buf[:n])
 
@@ -485,6 +490,8 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         """One speculative step for several active slots together; returns a token list each."""
         if not self.caps["batch"]:
             raise RuntimeError("this engine runs one sequence at a time (no qe_step_batch)")
+        if self._bb:
+            self._bb_masks()
         arr = (ctypes.c_int * len(slots))(*slots)
         self.lib.qe_step_batch(self.h, arr, len(slots), self._bout, self._bcnt)
         return [list(self._bout[i * 64:i * 64 + self._bcnt[i]]) for i in range(len(slots))]
@@ -492,6 +499,7 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
     def release(self, slot):
         self._active.discard(slot)
         self._pending.pop(slot, None)
+        self._bb.pop(slot, None)
         self.lib.qe_release(self.h, slot)
 
     def prefill_cancel(self, slot):
@@ -524,7 +532,7 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         if slot == -2:
             raise RuntimeError(f"unpark: unknown handle {h}")
         if slot <= -3:
-            raise RuntimeError("unpark: the resume failed (non-finite values)")
+            raise RuntimeError("unpark: the resume failed (the engine log says why)")
         if slot < 0:
             return None
         self._active.add(slot)
@@ -579,7 +587,7 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
             self.lib.qe_protect_ids(self.h, None, 0)
 
     def pause_for(self, n, prio):
-        """Pause decoding sequences (never a prefill), the most recently admitted first (src/pool_order.h; prio is
+        """Pause decoding sequences (never a prefill), the most recently admitted first (src/common/kv_order.h; prio is
         not read), until a new sequence of n tokens fits; True: it fits now (nothing is paused when it cannot be
         made to fit). Paused sequences are not counted as used here (can_admit counts them): the caller must not
         call it while one is paused, or the newcomer takes the room the paused one waits for."""
@@ -713,12 +721,12 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
             L.qe_pool_counters(h, c)
         # [dyn-slots-r1] dynamic slots (Qwen4 / Flash-Next): slots claimed now of the max, peak, picks; kept for /props
         if "qe_slot_counters" in self.fns:
-            d = (ctypes.c_longlong * 20)()
-            k = L.qe_slot_counters(h, d, 20)
+            d = (ctypes.c_longlong * 23)()
+            k = L.qe_slot_counters(h, d, 23)
             names = ("max", "active", "peak", "grows", "reuses", "free_taken", "queued", "reclaims", "dynamic",
                      "claims", "claim_us_sum", "claim_us_max", "claim_groups_dropped", "prearchived",
                      "reuse_write_us_sum", "reuse_write_us_max", "lazy_maps", "lazy_map_us_sum", "lazy_map_refused",
-                     "lazy_map_moved_mb")  # ([dyn-slots-r2fix] review L3: on-path archive writes)
+                     "lazy_map_moved_mb", "state_keeps", "state_keep_us_sum", "state_keep_refused")  # ([dyn-slots-r2fix] review L3: on-path archive writes)
             self.slot_dyn = {nm: (bool(d[i]) if nm == "dynamic" else int(d[i])) for i, nm in enumerate(names[:k])}
         cl = []
         if convs and "qe_conv_list" in self.fns:  # least recently used first: the next to leave VRAM / the archive
@@ -782,6 +790,12 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         first): never queued ahead; every step verifies the drafts planned in spec_io(slot)
         with the per-row masks of mask_buffer(slot)."""
         self.mask_buffer(slot)
+        b = self._bb.get(slot)
+        if b is not None:  # (a constrained slot: the ban goes into its masks, _bb_masks)
+            b["con"] = bool(on)
+            if on:
+                self._bb_masks()
+            self._bb_push(slot)
         self.lib.qe_constrain(self.h, int(slot), int(on))
 
     def constrained(self, slot):
@@ -796,8 +810,55 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         """[tool-choice-ban] tokens the slot's reply never gets (qe_ban_tokens: after start_begin; the slot stays on the
         normal decode path: batched, run ahead, with its drafts); [] clears it (the next start does too)."""
         assert len(ids) <= 7, "qe_ban_tokens: at most 7 ids"
+        b = self._bb.get(slot)
+        if b is not None:
+            b["tool"] = [int(t) for t in ids]
+            return self._bb_push(slot)
         a = (ctypes.c_int * max(1, len(ids)))(*[int(t) for t in ids])
         self.lib.qe_ban_tokens(self.h, int(slot), a, len(ids))
+
+    # ------------------------------------------------------------------ [logit-bias] OpenAI logit_bias
+    @property
+    def bias_mode(self):
+        """"full": qe_logit_bias (Qwen4 / Flash-Next). "ban": only the -100 entries, through the static ban of any number of ids
+        (the 27B's bitmask; the flash engine's qe_ban_tokens, known by qe_cut_after, holds 7). "": no logit_bias."""
+        if "qe_logit_bias" in self.fns:
+            return "full"
+        return "ban" if "qe_ban_tokens" in self.fns and "qe_cut_after" not in self.fns else ""
+
+    def set_logit_bias(self, slot, bias):
+        """The slot's reply decodes under `bias` (features/logit_bias.BiasMap; after start_begin, which clears it). False: the
+        engine refused it (nothing applied)."""
+        mode = self.bias_mode
+        if mode == "full":
+            return bool(self.lib.qe_logit_bias(self.h, int(slot), bias.ids.ctypes.data_as(P_int),
+                                               bias.vals.ctypes.data_as(ctypes.POINTER(c_float)), len(bias)))
+        if mode != "ban":
+            return False
+        ids = bias.banned()
+        if len(ids):
+            import numpy as np
+            bits = np.ones((self.vocab() + 31) // 32 * 32, np.uint8)
+            bits[ids] = 0
+            self._bb[slot] = {"ids": ids, "allow": np.packbits(bits, bitorder="little").view(np.uint32), "tool": [], "con": False}
+            self._bb_push(slot)
+        return True
+
+    def _bb_push(self, slot):
+        """bias_mode "ban": the slot's engine ban = its tool ban + its banned ids (a constrained slot: the tool ban alone)."""
+        b = self._bb[slot]
+        ids = b["tool"] if b["con"] else b["tool"] + b["ids"].tolist()
+        self.lib.qe_ban_tokens(self.h, int(slot), (ctypes.c_int * max(1, len(ids)))(*ids), len(ids))
+
+    def _bb_masks(self):
+        """bias_mode "ban": the banned ids out of the constrained slots' mask rows; a row that allows only banned tokens keeps
+        them (the grammar wins, as in qe_logit_bias). Before every step: the rows are rewritten for each."""
+        for slot, b in self._bb.items():
+            if b["con"]:
+                for row in self.mask_buffer(slot)[:1 + max(0, min(int(self.spec_io(slot)[16]), 7))]:
+                    x = row & b["allow"]
+                    if x.any():
+                        row[:] = x
 
     def cut_after(self, slot, tok):
         """[q4-tc-batch] a step of the slot ends its tokens at tok (qe_cut_after; the rows past it are undone, nothing is

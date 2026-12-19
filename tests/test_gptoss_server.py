@@ -347,7 +347,7 @@ def main():
             app.parse_args(["--model", MODEL, "--metrics-port", "0"])
             check("missing gpt-oss library stops the start", False)
         except SystemExit as ex:
-            check("missing gpt-oss library stops the start", "src/gptoss/build.sh" in str(ex.code), ex.code)
+            check("missing gpt-oss library stops the start", "src/models/gptoss/build.sh" in str(ex.code), ex.code)
     print(f"{len(FAILS)} failed {FAILS} in {time.time() - t0:.1f} s")
     return 1 if FAILS else 0
 

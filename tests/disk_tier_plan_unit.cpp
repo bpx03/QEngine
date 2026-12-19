@@ -1,12 +1,12 @@
-// CPU-only unit test of the Qwen4 expert-tier plan (src/disk_tier.h, [disk-tier-r0]): 16 / 24 / 32 / 64 GiB hosts and our
+// CPU-only unit test of the Qwen4 expert-tier plan (src/models/qfn/tier_disk.h, [disk-tier-r0]): 16 / 24 / 32 / 64 GiB hosts and our
 // 251 GiB host, 8 / 12 / 24 GB cards, Linux, a cgroup limit and a WDDM pin cap. QE_DISK_TIER_TABLE=1 prints the table.
 // Rules checked: the plan never refuses (the tier is at least its floor, the rest is counted on disk); from 48 GB up the
 // plan is host_budget.h's decision (no disk unless host_budget.h itself warns that the experts do not fit); hosts that fit
 // today need no disk; small hosts get a tier that a desktop can still live with. [disk-tier-r01fix] the production floor
 // (floor_experts, the formula flash_capi.cpp uses), 48-63 GB and 125 GB plans against host_budget.h, the FLASH_KV=ram pool,
 // cgroup levels, pin cap below the engine buffers, FLASH_DISK_RAM_GB=0, an 8 GB host, INT6 units.
-#include "disk_tier.h"
-#include "disk_tier_io.h"  // ([q4-two-small-r3fix] PairRunner)
+#include "models/qfn/tier_disk.h"
+#include "models/qfn/tier_disk_io.h"  // ([q4-two-small-r3fix] PairRunner)
 
 #include <atomic>
 #include <chrono>

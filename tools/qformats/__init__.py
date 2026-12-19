@@ -12,6 +12,8 @@ mode's child processes).
                extras by shape) and the 27B import pipeline (single model.safetensors + model_mtp.safetensors).
   st.py        safetensors reader (checked headers, memory-mapped) and writers (safetensors' own byte layout).
   spec.py      reference decoders of the QEngine checkpoint formats (docs/formats.md, the normative code).
+  qtypes.py    Python twin of the engines' weight-format table src/common/qtypes.h (block, bytes, bits per format;
+               tests/test_qtypes.py keeps the two equal and checks the C++ host dequant against spec.py).
   verify.py    format conformance of a checkpoint directory (qengine-convert verify).
   convert.py   qengine-convert: targets, the plan step (refusals before any write), the conversion through the
                backends (into <out>.partial, renamed at the end), qengine_convert.json and the config fields

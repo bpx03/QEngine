@@ -1,8 +1,8 @@
-// [srv-gptoss-capi] CPU unit test of the gpt-oss server C API (gptoss_capi.cpp + capi_srv.cpp) over a fake Engine (no
+// [srv-gptoss-capi] CPU unit test of the gpt-oss server C API (capi.cpp + capi_srv.cpp) over a fake Engine (no
 // GPU): start codes, greedy = the engine's argmax, seeded sampling (reproducible, follows the logits), top_k 1 = greedy,
 // the limit, trim inside / beyond the ring window, faults.
-//   g++ -O2 -std=c++20 -I/usr/local/cuda/include -Isrc/gptoss tests/gptoss_capi_unit.cpp src/gptoss/gptoss_capi.cpp \
-//       src/gptoss/capi_srv.cpp -o /tmp/capi_unit && /tmp/capi_unit
+//   g++ -O2 -std=c++20 -I/usr/local/cuda/include -Isrc/models/gptoss tests/gptoss_capi_unit.cpp src/models/gptoss/capi.cpp \
+//       src/models/gptoss/capi_srv.cpp src/models/gptoss/capi_cache.cpp -o /tmp/capi_unit && /tmp/capi_unit
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -12,7 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "gptoss.h"
+#include "engine.h"
 #include "capi_srv.h"
 
 namespace gptoss {
@@ -85,7 +85,7 @@ int Engine::prefill(const int* ids, int n) {
     p_->pos += n;
     return fake_next(p_->pos - 1, p_->d.logits);
 }
-// the token after the row at position q: greedy, or the draw (temperature > 0) as gptoss_sample.cuh makes it (exact
+// the token after the row at position q: greedy, or the draw (temperature > 0) as kernels/sample_head.cuh makes it (exact
 // softmax(l / T), seeded by (seed, position)); cands fills the card's result for the host filters
 static int fake_row(Impl& m, int q, float temp, unsigned long long seed, bool draw = true, const std::unordered_map<int, float>* pen = nullptr) {
     const int g = fake_next(q, m.d.logits);

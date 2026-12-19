@@ -1,5 +1,5 @@
-// CPU-only unit test of the NaN guard abort rule (src/flash/guard_rule.h). Built and run by tests/test_env.py.
-#include "flash/guard_rule.h"
+// CPU-only unit test of the NaN guard abort rule (src/models/qfn/capi_guard.h). Built and run by tests/test_env.py.
+#include "models/qfn/capi_guard.h"
 
 #include <cstdio>
 #include <vector>

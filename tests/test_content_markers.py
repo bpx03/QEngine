@@ -113,7 +113,8 @@ def make_gen(model):
     g.vision_lock = threading.Lock()
     fake = types.ModuleType("vision")
     fake.load_image_bytes = lambda s: s
-    sys.modules["vision"] = fake
+    fake.VisionUnavailable = type("VisionUnavailable", (Exception,), {})  # (Generator.prompt imports it with the loader)
+    sys.modules["vision"] = sys.modules["features.vision"] = fake  # (server/vision.py; features/vision.py after the split)
     g.args = types.SimpleNamespace(merge_system=1, drop_empty_turns=0, sort_tools=1)
     return g
 

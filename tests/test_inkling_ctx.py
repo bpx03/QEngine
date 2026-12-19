@@ -189,7 +189,7 @@ def slots_default():
     import ctypes
     lib = os.path.join(HERE, "..", "build_srv", "libqinkling.so")
     if not os.path.exists(lib):
-        print("SKIP slot rules: build_srv/libqinkling.so is not built (OUT=build_srv src/inkling/build.sh); the GPU server "
+        print("SKIP slot rules: build_srv/libqinkling.so is not built (OUT=build_srv src/models/inkling/build.sh); the GPU server "
               "gate covers them")
         return
     so = ctypes.CDLL(lib)

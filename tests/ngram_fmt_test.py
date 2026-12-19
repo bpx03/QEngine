@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Decode check of the quantized n-gram table formats (src/flash/ngram_fmt.h).
+"""Decode check of the quantized n-gram table formats (src/models/qfn/format_ngram.h).
 
   python3 tests/ngram_fmt_test.py BIN [--dim 160|128] [--model DIR] [--rows N]
 

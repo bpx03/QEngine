@@ -1,9 +1,22 @@
 # Qwen4-35B-A3B
 
+Back to the [README](../../README.md). Settings for every model: [common settings](../advanced.md#common-settings).
+
 Qwen4-35B-A3B is a mixture-of-experts model: 35B parameters, about 3B active per token (256 experts, 8 per token),
 40 layers, hidden size 2048, Gated DeltaNet layers plus sparse-attention (QSA) layers, one MTP head and a vision tower.
 QEngine runs it on one 24 GB card, on two cards with or without GPU P2P, or on three cards (a two-card engine plus a
 one-card engine behind one port).
+
+**Download and start** (46 GB, the recommended checkpoint). Host RAM: 32 GB, 64 GB recommended; with less
+the experts are read [from disk](#small-vram-mode-one-8-12-or-16-gb-card) on small cards.
+
+```bash
+hf download bpx03/Qwen4-35B-A3B-KF4-DenseINT8-QEngine --exclude "qengine-assets/*" \
+  --local-dir models/Qwen4-35B-A3B-KF4-DenseINT8-QEngine
+server/run.sh 8080 --model models/Qwen4-35B-A3B-KF4-DenseINT8-QEngine
+```
+
+The `qengine-assets/` folder (0.7 GB) is only for [converting your own model](../convert.md#what-you-download).
 
 ## How it runs
 
@@ -28,10 +41,10 @@ quality or speed:
 
 | checkpoint | routed experts | shared expert, PLE k/v | dense layers | next-token KL vs BF16 / top-1 | decode speed vs A | cards | QEngine |
 |---|---|---|---|---:|---|---|---|
-| **A-KF** (recommended) `bpx03/Qwen4-35B-A3B-KF4-DenseINT8-QEngine` | 4-bit "kf" grid | INT8 | INT8 | 0.072 / 90.0 % | about the same (decode step +1-2 %) | 1 or 2 | 1.7.3+ |
-| **A-INT6** (highest quality) `bpx03/Qwen4-35B-A3B-INT6-DenseINT8-QEngine` | INT6 | INT8 | INT8 | 0.041 / 92 % | 2 cards: -8 to -10 % for one conversation, about -25 % with 4 at once; no D3 | 2 | 1.7.3+ |
-| **A** `bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine` | INT4 | INT4 | INT8 | 0.088 / 88.9 % | reference | 1 or 2 | 1.7.0+ |
-| **B** (fastest) `bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine` | INT4 | INT4 | INT4 | 0.131 / 85.4 % | decode +6-12 % (c=1), up to +24 % with 4 conversations | 1 or 2 | 1.7.0+ |
+| **A-KF** (recommended) [bpx03/Qwen4-35B-A3B-KF4-DenseINT8-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-KF4-DenseINT8-QEngine) | 4-bit "kf" grid | INT8 | INT8 | 0.072 / 90.0 % | about the same (decode step +1-2 %) | 1 or 2 | 1.7.3+ |
+| **A-INT6** (highest quality) [bpx03/Qwen4-35B-A3B-INT6-DenseINT8-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT6-DenseINT8-QEngine) | INT6 | INT8 | INT8 | 0.041 / 92 % | 2 cards: -8 to -10 % for one conversation, about -25 % with 4 at once; no D3 | 2 | 1.7.3+ |
+| **A** [bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine) | INT4 | INT4 | INT8 | 0.088 / 88.9 % | reference | 1 or 2 | 1.7.0+ |
+| **B** (fastest) [bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine](https://huggingface.co/bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine) | INT4 | INT4 | INT4 | 0.131 / 85.4 % | decode +6-12 % (c=1), up to +24 % with 4 conversations | 1 or 2 | 1.7.0+ |
 
 - **A-KF** stores each expert weight in 4 bits like A, but the 16 levels are not evenly spaced: a sign bit plus 8
   magnitudes placed for normally distributed weights (no zero level), with an fp16 scale per group of 128. Same bytes
@@ -157,7 +170,10 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir <model dir>/dflash2
   drafter's own confidence and the measured cost of each verify width: long drafts where the drafter is sure (code),
   short ones on prose. Each conversation also measures its speed and moves to the MTP head where that is faster
   (mostly prose in other languages than English). Several conversations decoding together use the MTP head.
-  `FLASH_DFLASH_ADAPT=0` restores the fixed 5-draft steps of 2.2.0.
+  `FLASH_DFLASH_ADAPT=0` restores the fixed 5-draft steps of 2.2.0. When the reply copies a long run of earlier text
+  (a function signature, a file being edited), a single conversation also verifies up to 16 tokens copied from its
+  history in one step; with long histories it asks for a longer match and pauses after a copy that did not hold.
+  `FLASH_LK_DFL=0` turns these copied steps off (since 2.5), `FLASH_LOOKUP=0` every copied draft.
 - **Output:** verification is unchanged (greedy and sampled), so the drafter changes speed, not the output
   distribution.
 - **Settings:** `FLASH_DFLASH=0` turns it off (nothing is downloaded); `FLASH_DFLASH_MODEL=<file>` points to the drafter file.
@@ -172,7 +188,7 @@ Same server session, 2 × RTX 3090, checkpoint A, club-3090 benchmark tools (sam
 In other languages than English the drafter is accepted less often, so those conversations mostly stay on the MTP
 head (about level with it; Polish prose measured up to 5 % slower on 2 cards).
 
-Draft length per step (next release), 1 × RTX 3090, checkpoint A-KF, greedy, single stream, same session, December 12,
+Draft length per step (since 2.3), 1 × RTX 3090, checkpoint A-KF, greedy, single stream, same session, December 12,
 2026, tok/s:
 
 | prompt | fixed 5 drafts (2.2.0) | 0-7 drafts per step |
@@ -347,6 +363,38 @@ Speed against FP8 on the same cards (A-KF, server, same session): one 24 GB card
 narrative 270.4 vs 258.6, 4 conversations 632.7 vs 631.1 in total, a 110K-token prompt 11.2 vs 11.5 s to the first
 token; two cards (D3) a short reply 337.7 vs 348.0 tok/s. One 8 GB card: a short reply 77.3 tok/s (FP8 76.5).
 
+## Long-context decode on one card
+
+On one card the largest cost of a long-context decode step is expert groups read from host RAM: the KV pool reserved
+for the whole 262,144-token context takes memory that could hold experts. Two defaults address this:
+- `FLASH_EC_ADAPT=1` (default on one card, Linux): while decode steps miss the expert cache often, the cache fills
+  faster (the small-card policy), and returns to the normal policy when the misses fall. The output is the same
+  either way.
+- `FLASH_EC_REFILL=1` (default): the part of the KV pool a context does not use yet holds expert groups. When a
+  growing context takes that memory back, its expert groups move elsewhere on the card instead of being dropped; empty
+  places are filled with the most used experts between decode steps; and when a new long prompt would push the KV
+  cache far into that memory, idle conversations move to the host-RAM archive first (least recently used first, each
+  comes back with one host-to-card copy on its next turn). The full 262,144-token context stays reserved, so long
+  prompts are not slowed. `0` turns it off.
+
+Measured on 1 x RTX 3090, PCIe 4.0, December 18, 2026, checkpoint A-KF, the one-card server at its defaults, the 2.4.0
+release build and the 2.5.0 build in turns in one session, 2 runs each. RULER tasks: 4 at 32K and 4 at 128K tokens,
+greedy, thinking on, up to 512 tokens per reply; decode speed, median over the tasks:
+
+| tasks | 2.4.0 | 2.5.0 |
+|---|---:|---:|
+| RULER, 4 tasks at 128K tokens (tok/s) | 367.4 | 439.3 (+19.6 %) |
+| RULER, 4 tasks at 32K tokens (tok/s) | 456.5 | 481.7 (+5.5 %) |
+| RULER, all 8 tasks (tok/s) | 421.0 | 481.1 (+14.3 %) |
+| HumanEval+, 30 short coding tasks (tok/s) | 612.7 | 666.2 (+8.7 %) |
+
+The RULER tasks were the first work of a freshly started server. Before 2.5 this speed depended on what the server had done earlier: when 4
+short conversations ran first, the old engine gave 402 tok/s at 128K (one run), so the gain was about 9 % there; 2.5
+gives 438-440 tok/s either way. RULER answers: 8 of 8 right in every run of both builds. HumanEval+ runs short prompts, where the gain comes from the copied
+drafts (`FLASH_LK_DFL`); they change how many tokens one step checks, so a greedy text can differ at near-ties: 27 of 30
+tasks passed instead of 28. A 253,950-token prompt, short prompts, a 27K-token prompt and 4 conversations at once keep
+their speed (within 3 %, against the build before these changes).
+
 ## Images
 
 `--vision 1` turns on image input (off by default, like every model). The vision weights (0.93 GB) stay in pinned
@@ -367,11 +415,13 @@ host RAM and are moved to the card only while an image is encoded, so text-only 
 | `FLASH_DFLASH_ADAPT` | 1 | 0-7 drafts per DFlash2 step from the drafter's confidence; 0 = fixed 5 drafts (2.2.0) |
 | `FLASH_SMALL_VRAM` | 1 | small-VRAM mode on one card below 18 GiB; 0 = off (the 24 GB rules) |
 | `FLASH_SLOT_LAZY` | 1 | Linux, small-VRAM mode where it buys context (8 GB): slots beyond the first get their memory on first use, the fit counts one; 0 = every slot at start (the 2.0 fit); off on Windows |
-| `FLASH_MAX_SEQS` | 32 on 1 or 2 cards of 24 GB (plain TP2 / D3, not in a `--replicas` worker; 1 card: up to a 262,144-token `--max-ctx`, 24 with `FLASH_STATE16=0`); else 16; small-VRAM mode 4 (2 or 1 when 4 do not fit) | the most conversations at once (1 to 32); slots are dynamic since 2.1 (`FLASH_DYN_SLOTS=0`: 2.0's order) |
-| `FLASH_STATE16` | 1 | each conversation's DeltaNet recurrent state stored as fp16 between batched steps (the math and the prefill stay fp32); 0 = fp32 (the 2.3 behaviour, 24 conversations on one card); 2 = fp16 with stochastic rounding |
+| `QE_MAX_SEQS` (or `FLASH_MAX_SEQS`) | 32 on 1 or 2 cards of 24 GB (plain TP2 / D3, not in a `--replicas` worker; 1 card: up to a 262,144-token `--max-ctx`, 24 with `FLASH_STATE16=0`); else 16; small-VRAM mode 4 (2 or 1 when 4 do not fit) | the most conversations at once (1 to 32); `QE_MAX_SEQS` takes 1 to 32 on cards of 22 GiB or more (above 16 only with 16 GiB free per card at the start, 18 GiB with one card, and the KV cache in VRAM) and any number up to the automatic one on smaller cards; when more is asked for than fits, the automatic number is used, and `FLASH_MAX_SEQS` sets an exact value ([One name on every model](../advanced.md#one-name-on-every-model)); slots are dynamic since 2.1 (`FLASH_DYN_SLOTS=0`: 2.0's order) |
+| `FLASH_STATE16` | 1 | each conversation's DeltaNet recurrent state stored as fp16 between batched steps (the math and the prefill stay fp32; a conversation that leaves its slot keeps the precision it had); 0 = fp32 (the 2.3 behaviour, 24 conversations on one card); 2 = fp16 with stochastic rounding |
 | `FLASH_BATCH_ROWS` | 64 | rows of one batched decode step above 16 conversations (32 to 64): 17-32 conversations decode in one step with one draft each; 32 = the 2.3 behaviour (groups of 16) |
 | `FLASH_DFLASH_MODEL` | `<model dir>/dflash2/model.safetensors` | drafter file |
-| `FLASH_KV_BITS` | 8 (FP8) | 4 = the 4-bit KV cache ([above](#smaller-kv-cache-4-bit-opt-in)): 7,040 instead of 12,144 bytes per token |
+| `QE_KV_BITS` (or `FLASH_KV_BITS`) | 8 (FP8) | 4 = the 4-bit KV cache ([above](#smaller-kv-cache-4-bit-opt-in)): 7,040 instead of 12,144 bytes per token |
+| `FLASH_EC_REFILL` | 1 | the unused KV pool holds experts, refilled between decode steps; idle conversations make room before a long prompt ([above](#long-context-decode-on-one-card)); 0 = off |
+| `FLASH_EC_ADAPT` | 1 (one card, Linux; not in a `--replicas` worker) | the expert cache fills faster while decode misses it often ([above](#long-context-decode-on-one-card)); 0 = off |
 
 Qwen4 shares the Flash-Next engine, but some of its defaults differ (the two-stage output head, the prefill attention
 kernels, several faster kernel forms). Those switches and the rest are in

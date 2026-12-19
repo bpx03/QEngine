@@ -1,6 +1,6 @@
 # QEngine: advanced settings
 
-The [README](../README.md) and the [model pages](../README.md#models) list the settings most setups need. This page has
+The [README](../README.md#main-settings) and the [model pages](../README.md#which-model-for-my-cards) list the settings most setups need. This page has
 the common settings and the rest: settings for tuning a
 particular workload, settings that help when something goes wrong, more measurements, the Flash-Next model build,
 activation steering in detail, and a troubleshooting table. The defaults are the best configuration I measured; most
@@ -38,13 +38,16 @@ empty value as set, and a malformed `QE_GEN_TURNS_TOKENS` stops the start. In Do
 - [Activation steering](#activation-steering)
 - [Measurements](#measurements)
 - [Troubleshooting](#troubleshooting)
+  - [Common questions](#common-questions)
+  - [Log lines and symptoms](#log-lines-and-symptoms)
+  - [Is greedy output reproducible?](#is-greedy-output-reproducible)
   - [Profiling](#profiling)
 - [Repository layout and tests](#repository-layout-and-tests)
 
 ## Common settings
 
 The settings the two Qwen3.8 models share. The other models take the part of them that their model page lists, and
-the start-up log has a `[settings]` line for each one a model ignores ([Feature matrix](../README.md#feature-matrix)).
+the start-up log has a `[settings]` line for each one a model ignores ([Feature matrix](features.md)).
 A value per card is a comma list in GPU order (a short list repeats its last value). The watchdog, the stream
 keep-alive and the log file are under [Failure handling](#failure-handling-and-host-memory) and [Server](#server-scheduling-thinking-logs).
 
@@ -52,7 +55,7 @@ keep-alive and the log file are under [Failure handling](#failure-handling-and-h
 |---|---|---|
 | `server/run.sh <port>` | - | starts the server on `127.0.0.1:<port>`; extra arguments go to `server/app.py` |
 | `--model <dir>` (Docker `QE_MODEL`) | `models/Qwen3.8-27B-INT4` | the model directory; the engine is picked from its `config.json` |
-| `QE_DEVICES` (Docker and compose: `QE_DEVICES`, else `QE_GPUS`) | `CUDA_VISIBLE_DEVICES` if set, else every GPU present (`nvidia-smi -L`; `0,1,2` without `nvidia-smi`); Inkling-2-Mini: one card unless set; GLM-5.3-Flash uses the first 3; DeepSeek-V4.1-Flash needs 3 | physical GPU ids, e.g. `0,2` |
+| `QE_DEVICES` (Docker and compose: `QE_DEVICES`, else `QE_GPUS`) | `CUDA_VISIBLE_DEVICES` if set, else every GPU present (`nvidia-smi -L`; `0,1,2` without `nvidia-smi`); Inkling-2-Mini: one card unless set; GLM-5.3-Flash uses up to 4 (of more, the first 4; 4 cards are untested by me); DeepSeek-V4.1-Flash needs 3 | physical GPU ids, e.g. `0,2` |
 | `--max-ctx` | `262144` | context per conversation (`256K`, `512K`, `1M` accepted); above 262,144 turns on YaRN RoPE scaling (factor context / 262,144; Flash-Next also needs `FLASH_KV=ram`; 27B: up to what the VRAM pool holds, 1,232,896 tokens on 3 cards and 623,616 on 2 with the defaults (16 slots; with `QE_MAX_SEQS=32` 1,075,200 and 417,792); `QE_KV_BITS=4` raises it) |
 | `--lsa` / `QE_LSA=auto` | off | 27B: sparse attention for long prompts (opt-in, lossy): 512K prompts about 2x faster, 1M about 3x, decode at 1M 2x. The released index map (Prefrontal AI, Apache-2.0) is downloaded on the first start into `~/.cache/qengine/lsa` (Docker: the `qengine-cache` volume); offline without it the server runs with full attention. `--lsa MAP` / `QE_LSA=MAP` takes a map file ([docs](#sparse-attention-for-long-prompts-opt-in)) |
 | `--think` | `1` | thinking on by default (a request's `chat_template_kwargs.enable_thinking`, or a top-level `enable_thinking`, wins) |
@@ -65,10 +68,89 @@ keep-alive and the log file are under [Failure handling](#failure-handling-and-h
 | `--temperature`, `--top-p`, `--top-k`, `--min-p` | model card, per mode: `1.0`, `0.95`, `20`, `0` thinking; `0.7`, `0.80`, `20`, `0` non-thinking | sampling defaults for requests that send none; a set value applies to both modes. `0` is a value: `--top-k 0` = no top-k cut, `--top-p 0` = greedy ([sampling](api.md#api)) |
 | `--presence-penalty` / `QE_PRESENCE_PENALTY` | model card, per mode: `0` thinking, `1.5` non-thinking | presence penalty for sampled requests that send none; a set value applies to both modes |
 | `--frequency-penalty` / `QE_FREQUENCY_PENALTY` | `0` | frequency penalty for sampled requests that send none |
+| `--logit-bias-file` / `QE_LOGIT_BIAS_FILE` | none | JSON file `{"token id": bias}`: the default [`logit_bias`](api.md#api) of every request, on both APIs (`-100` bans a token); a request's own map wins token by token. A file with a wrong id or value stops the start with a message ([example](#ban-a-script-or-other-tokens-logit_bias)) |
 | `--served-name` | per model | the model id in the API |
 | `--host`, `--port`, `--metrics-port` | `127.0.0.1`, `8080`, `9393` | where the API and the monitoring listen (`--metrics-port 0` = off) |
 | `QE_PORT`, `QE_METRICS_PORT` (Docker) | `8080`, `9393` | the ports the API and the monitoring listen on inside the container (publish them with `-p`) |
 | `QE_STEERING` (Docker) | `0` | `1`: the included steering vector is the default; `<name>`: that vector |
+
+### One name on every model
+
+Since 2.5.0 the main settings have the same name on every model that has the function. Each model's own name keeps
+working; when both are set, the model's own name wins and the start-up log says so. The line
+`[settings] common names for ...` shows what was set.
+
+| setting | what it does | default | the model's own name |
+|---|---|---|---|
+| `QE_MAX_SEQS` | the most conversations at once; GLM-5.3-Flash and DeepSeek-V4.1-Flash serve them in turns | 27B `16`; Flash-Next `32` on 3 cards of 22 GiB or more, else `16`; Qwen4-35B-A3B `32` on 1 or 2 cards of 24 GB, else `16`, small cards `4` or fewer; gpt-oss-120B `8` (`4` with a context below 32,768); GLM, DeepSeek, Inkling `8` | Flash-Next and Qwen4 `FLASH_MAX_SEQS`, gpt-oss `GPTOSS_SLOTS`, GLM `GLM_CONVS`, Inkling `INK_SLOTS`, DeepSeek `--max-active` |
+| `QE_KV_ARCHIVE_GB` | host RAM for idle conversations, in GiB; `0` = off (DeepSeek then also serves one request at a time) | 27B, DeepSeek `32`; gpt-oss, Inkling `128`; Flash-Next and Qwen4 48 GB (44.7 GiB), GLM 32 GB (29.8 GiB); less on machines short of RAM | Flash-Next and Qwen4 `FLASH_KV_ARCHIVE_GB`, GLM `GLM_ARC_GB` (both in GB of 10^9 bytes), DeepSeek `--archive-gib` |
+| `QE_KV_BITS` | `4` = the 4-bit KV cache; 27B, Flash-Next, Qwen4 only | `8` | Flash-Next and Qwen4 `FLASH_KV_BITS` |
+| `QE_COMM` | transfer path between the cards during prompts: `auto`, `p2p`, `ce`, `host` (also `pull`, `push`); 27B, Flash-Next, Qwen4 only | `auto` | Flash-Next and Qwen4 `FLASH_COMM` |
+
+Before 2.5.0 these four names did nothing on Flash-Next and Qwen4. If one of them is set for all your models, it now
+takes effect there too. A common name never keeps a model from starting. A value that is too high for
+the model or the card is lowered, or the automatic choice stays, and one `[settings] warning:` line shows what was wanted,
+what is used and why:
+
+- `QE_MAX_SEQS`: a number at or below the automatic one is always honoured. Flash-Next and Qwen4 take 1 to 32 on cards of
+  22 GiB or more. Above 16 that needs 16 GiB free on every card at the start (18 GiB with one card), and not `FLASH_KV=ram` or
+  `FLASH_CTX_FIT=0`; more conversations can leave a shorter context when `--max-ctx` is very long. GLM and DeepSeek take 1
+  to 64. Everywhere else (small cards, gpt-oss, Inkling) the automatic number is the most you get. In the pipeline modes it is
+  at most 16.
+- `QE_KV_ARCHIVE_GB`: at most the host's RAM minus 8 GiB (minus 5 % on large machines), shared by the replicas. On Windows
+  Flash-Next and Qwen4 take only `0`. gpt-oss and Inkling cap the archive as it fills.
+- `QE_KV_BITS` and `QE_COMM`: a value the model doesn't know keeps the default; so does `QE_COMM` on four or more cards with
+  `FLASH_KV=ram`.
+
+To set an exact value, use the model's own name; it is never changed. The 27B reads the `QE_` names itself, so there they are
+exact. With `--replicas` on Qwen4 the values count for each replica. The old DeepSeek server (`QE_DSV4_LEGACY=1`) doesn't read the common names. The VRAM kept free per card has no common name, because the models count it differently: the 27B's
+`QE_RESERVE_GB` (default 1.5) includes the memory for later work buffers, Flash-Next's and Qwen4's `FLASH_EC_MARGIN_MB`
+(default 256) has that added on top.
+
+### Ban a script or other tokens (`logit_bias`)
+
+Qwen4-35B-A3B sometimes puts single Chinese characters into German or Portuguese answers. If your deployment never needs them, ban every token that can
+write one. This script makes the list from the model's tokenizer; change `RANGES` for another script:
+
+```python
+# ban_script.py MODEL_DIR OUT.json: every token that holds a Han character, or the first bytes of one
+import json, sys
+from tokenizers import Tokenizer
+
+RANGES = [(0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xF900, 0xFAFF), (0x20000, 0x323AF)]  # Han; Hangul: (0xAC00, 0xD7A3)
+starts = {chr(c).encode()[:n] for a, b in RANGES for c in range(a, b + 1) for n in (1, 2, 3) if n < len(chr(c).encode())}
+keep = [*range(33, 127), *range(161, 173), *range(174, 256)]  # byte-level BPE: how the vocabulary spells each byte
+byte = {chr(b): b for b in keep}
+byte.update({chr(256 + i): b for i, b in enumerate(b for b in range(256) if b not in keep)})
+
+tok = Tokenizer.from_file(sys.argv[1] + "/tokenizer.json")
+special, bans = tok.get_added_tokens_decoder(), {}
+for text, i in tok.get_vocab().items():
+    if i in special:
+        continue
+    raw = bytes(byte[c] for c in text)
+    if any(a <= ord(c) <= b for c in raw.decode("utf-8", "ignore") for a, b in RANGES) or any(raw[-n:] in starts for n in (1, 2, 3)):
+        bans[str(i)] = -100
+json.dump(bans, open(sys.argv[2], "w"))
+print(len(bans), "tokens banned")
+```
+
+```
+python3 ban_script.py models/Qwen4-A-KF han.json        # 55,663 tokens banned
+server/run.sh 8080 --model models/Qwen4-A-KF --logit-bias-file han.json
+```
+
+The list has to hold the byte pieces too: without them the model can spell a banned character from its bytes.
+
+Measured on Qwen4-35B-A3B A-KF (two RTX 3090, December 18, 2026), thinking on, the same 20 German prompts: 17 of 20 answers with Chinese characters
+without the list, 0 of 20 with it; ten Portuguese prompts: 5 of 10 and 0 of 10. Over 80 German, Portuguese and English replies per side, no reply looped
+and 2 hit `max_tokens`, with the list and without.
+
+Speed with the list as the server default, 512-token replies: one card 270 tok/s at one conversation and 613 at four (272 and 608 without the list), two
+cards 367 and 830 (371 and 841), at most 1.3 % less. Sent with every request instead, the 1 MB list cost 2 to 5 %, so use the file for a list this long.
+
+The list stops the characters, not the mixing of languages: sometimes an English word stands where a Chinese one would have been. A request that has to
+write Chinese sends those ids with `0`, or goes to a server without the list.
 
 ## Tuning
 
@@ -76,7 +158,7 @@ keep-alive and the log file are under [Failure handling](#failure-handling-and-h
 
 | variable | default | what it does | when to change it |
 |---|---|---|---|
-| `FLASH_KV_BITS` | `8` | `4`: the 4-bit KV cache (rotated rows, 32 values per fp16 scale, the MTP layer too): 7,488 instead of 13,520 bytes per token, so `FLASH_KV=ram` holds 1.8x the tokens in the same RAM; KL against the FP8 cache 4.95e-2 (FP8 run-to-run 2.52e-2), MTP acceptance about 3 % lower. Disk-cache files of the two formats never mix. `FLASH_ATTN_TC` other than `2`, `FLASH_ATTN_DEC=0` keep FP8 (logged). One report on 4 cards (#25): 83 % of a 1M window filled vs 91 % with FP8; keep FP8 for maximum reach. See [Host memory](hardware.md#host-memory-flash-next). | More conversations or longer contexts in host RAM. |
+| `QE_KV_BITS` / `FLASH_KV_BITS` | `8` | `4`: the 4-bit KV cache (rotated rows, 32 values per fp16 scale, the MTP layer too): 7,488 instead of 13,520 bytes per token, so `FLASH_KV=ram` holds 1.8x the tokens in the same RAM; KL against the FP8 cache 4.95e-2 (FP8 run-to-run 2.52e-2), MTP acceptance about 3 % lower. Disk-cache files of the two formats never mix. `FLASH_ATTN_TC` other than `2`, `FLASH_ATTN_DEC=0` keep FP8 (logged). One report on 4 cards (#25): 83 % of a 1M window filled vs 91 % with FP8; keep FP8 for maximum reach. See [Host memory](hardware.md#host-memory-flash-next). | More conversations or longer contexts in host RAM. |
 | `FLASH_KV_CACHE_BLOCKS` | `16384` | With `FLASH_KV=ram`: the VRAM cache of recently used KV blocks (4 positions each), sized to the running conversations: up to 886 MB per card while long contexts run, ~3 MB idle; the unused part is used by the expert cache. | Lower it only if decode next to very long contexts matters more than their prefill. |
 | `FLASH_EC_RECLAIM_S` | auto | KV cache in VRAM: an idle conversation moves to the host-RAM archive so the expert cache gets its VRAM back; its next turn is restored from host memory (measured: under 0.05 s up to 128K, about 0.1 s at 240K). By default the wait depends on pressure: while the expert cache holds less than 90 % of its slots, another conversation is decoding and the idle conversations are what keeps the cache short, an idle conversation leaves after `FLASH_EC_RECLAIM_FAST_S` seconds, otherwise after 30 s. Setting this variable fixes the wait to that many seconds. Every conversation is treated alike, the main agent thread too: least recently used first. A conversation leaves only through a complete archive write. When the archive is full, under that pressure this move may evict what is older (least recently used first, each loss is logged), never anything newer and never the conversation being moved; when the write still does not fit, the oldest such conversation leaves VRAM anyway, one per check, and if it has no earlier state in the archive it is lost with a log line and recomputed when it returns (any conversation, the main thread too). Without that pressure it evicts nothing and the conversation stays in VRAM. Nothing moves with `FLASH_KV_ARCHIVE_GB=0`. | `0` keeps idle conversations in VRAM. |
 | `FLASH_ARCHIVE_GUARD_BOUND` | `1` | host RAM short of the margin: the archive guard evicts at most the shortfall (plus 1 GB) per pressure episode, counting each evicted conversation's own bytes, and waits (up to 30 s) while a slab it could empty is busy; a shortfall of more than half the margin evicts at once within a per-episode cap. Order: rows of conversations still in the RAM pool, then their checkpoints except the last turn end, then the least recently used conversation, pinned prompts last. | `0` evicts until the host is back above the margin |
@@ -86,6 +168,8 @@ keep-alive and the log file are under [Failure handling](#failure-handling-and-h
 | `FLASH_EC_RECLAIM_ABOVE_S` | `0.5` | Under the same pressure, an idle conversation that sits above every conversation still generating (for example a finished subagent above the main thread) leaves after this many seconds instead of `FLASH_EC_RECLAIM_FAST_S`, but only through a complete archive write. Its region alone keeps the expert cache out of the VRAM above it. With the KV cache in VRAM, a growing conversation also no longer moves above idle ones: the idle ones move out of its way. | A negative value turns the early move off. `FLASH_EC_RECLAIM_ABOVE_MIN=1` limits it to conversations holding at least 1/16 of the KV pool. |
 | `FLASH_EC_RECLAIM_SS` | `1` | When the expert cache reads experts from host memory and an idle conversation holds its sequence slot's recurrent state (about 117 MB on Qwen4), which the cache borrows while the slot is empty: while another conversation decodes, the idle one moves to the archive after `FLASH_EC_RECLAIM_SS_S` seconds and its state memory goes back to the cache, one conversation per second at most. It only shortens the wait: a conversation leaves VRAM only with a complete archive copy, and no other archived conversation is evicted for it. Before, one-at-a-time traffic that kept starting new conversations held every slot's state for 30 s and decoded slower. | `0` turns this off (idle conversations then wait 30 s unless the KV pool is short). |
 | `FLASH_EC_RECLAIM_SS_S` | `10` | The idle wait of the rule above, in seconds. The default keeps an agent's conversation in VRAM through tool calls of up to about 10 s, so its next turn needs no restore. | Values of 30 or more turn the shorter wait off. |
+| `FLASH_EC_REFILL` | `1` | KV cache in VRAM: memory a conversation's KV cache does not use yet holds expert groups (the expert cache). Three additions keep that memory useful. (1) When a growing context takes cache slots back, their expert groups move to empty slots on the card instead of being dropped. (2) Empty slots are filled with the most used experts right away, between decode steps (during a prompt's prefill, or when a conversation leaves VRAM), instead of one by one as decoding misses them. (3) When a new prompt would push the KV cache far into the expert cache (by at least 1/16 of the KV pool) and the cache would then run short, idle conversations move to the host-RAM archive first, least recently used first, only with a complete archive copy or a write no larger than the prompt itself. One RTX 3090, RULER tasks (December 18, 2026): 128K +13 %, 32K +5 %, no expert-cache misses during decode; a 254K prompt, short tasks, 4 conversations at once and two cards within ±3 %; output unchanged. These numbers compare the switch on and off. Flash-Next, same day, on two cards 2.5.0 against 2.4.0: RULER tasks at 128K 203 instead of 190 tok/s (+7 %), at 32K 184 instead of 177 (+4 %); on three cards the switch gives +1 % at 128K; one and four conversations and a 32K prompt within ±0.3 %; output unchanged. Not with the disk tier or the pipeline modes. | `0`: the 2.4 behaviour. |
+| `FLASH_EC_REFILL_MB`, `FLASH_EC_REFILL_GAP_MB`, `FLASH_EC_REFILL_QUIET_MS` | `64`, `256`, `100` | With `FLASH_EC_REFILL`: the most expert-group bytes filled into empty slots per prefill step, and when a conversation leaves VRAM or a prompt's KV room is set up; no filling within `FLASH_EC_REFILL_QUIET_MS` milliseconds of a decode step, so it never slows another user's reply or a short prompt that arrives while one decodes. | Lower the first two only if a prompt's prefill shares the host link with something else that matters more. |
 | `FLASH_SLOT_LOG` | `0` | `1` logs KV cache events on stderr: each request's start (tokens reused and from where), archive writes, slot moves, evictions, pauses and resumes. | Set it to see why a conversation left VRAM or was recomputed, or to attach to a bug report. |
 | `--burst-wait` (server) | `5` | ms: on an idle server the first request waits until none has arrived for this long (at most 30 ms), so a burst of requests shares one prefill batch. | `0` starts at once. |
 | `FLASH_KV_RAM_LAZY` | `0` | With `FLASH_KV=ram`: `0` pins the whole host-RAM pool at start; `1` pins it in 443 MB slabs per card as the conversations grow (only on GPUs that can use registered host memory directly; otherwise the pool is pinned at start). | `1` if the pinned RAM should grow only with use. With `1` one full conversation window is pinned from the start and never given back, so a conversation of the full `--max-ctx` always fits; more conversations get room while the host can still pin it (otherwise they wait, or idle ones leave the pool, as with a full pool). The server's "KV pool" (start-up `context:` line, the no-room error) then means what is pinned plus what the host can still pin. |
@@ -101,21 +185,24 @@ keep-alive and the log file are under [Failure handling](#failure-handling-and-h
 | `FLASH_TP_SPIN_US` | `5000` | Tensor parallel: µs a helper thread (one per card after the first) spins after its last job before it sleeps until the next one. The jobs of a decode step and consecutive steps come within this window, so serving speed is unchanged, and an idle server uses no CPU (1.3.4.2 and earlier: one core per helper). | `-1` spins all the time (the old behaviour). |
 | `FLASH_NGRAM_SPIN_MS` | `50` | Disk mode: ms the row-copy thread of each card spins after the last request; then it only polls, every 50 µs during the first second and every 1 ms after, so an idle server costs almost no CPU (1.3.4.2 and earlier: about a third of a core per card). The first decode step after a pause waits at most one poll. | `-1` spins all the time; `0` polls at every step (slower). |
 | `FLASH_LOOKUP` | `1` | Lookup drafts: when the recent tokens repeat an earlier part of the conversation, drafts are copied from there. | `0` turns them off (with `FLASH_DETERMINISTIC=1` for reproducible runs). |
-| `FLASH_PP_LOOKUP` | `0` | With `FLASH_PAR=pp`: `1` keeps batched lookup drafts on the pipeline stages (without it they are off, as before). The drafts ride the persistent pipeline; the per-slot histories are kept on every stage. | Rows longer than `k + 1` also need `FLASH_BLK_HI` above 0 (default 12 on Qwen4-35B, 0 elsewhere); `--mtp-k` above 0. |
+| `FLASH_PP_LOOKUP` | `0` | With `FLASH_PAR=pp`: `1` keeps batched lookup drafts on the pipeline stages (without it they are off, as before). The drafts ride the persistent pipeline; the per-slot histories are kept on every stage. | Rows longer than `k + 1` also need `FLASH_BLK_HI` above 0 (default 12); `--mtp-k` above 0. |
+| `FLASH_BLK_HI` / `FLASH_BLK_LMAX` | `12` / `8` | Batched steps: a conversation whose reply copies at least 12 tokens from its context (file edits, quoted code) gets up to 8 lookup drafts (more rows than the other conversations) in its next batched step. The drafts are verified, so the output is the same. Flash-Next, 2 cards, 4 agents with 64K-token contexts sending edit-shaped follow-ups: 256 tok/s total in 2.5.0, 238 in 2.4.0 (+8 %, December 18, 2026); 4 short requests at once stay level. | `FLASH_BLK_HI=0` turns it off. |
 | `FLASH_CORPUS` | `0` | Tokens of the global lookup corpus, a ring on each card that accumulates the finished replies (the server feeds it). With `FLASH_PAR=pp` the ring is allocated on every stage. | The batched lookup reads it as a second source next to the slot's own history. |
 | `FLASH_CORPUS_SCAN` | `2097152` | Corpus ring positions the batched lookup scans per step (the newest ones, ending at the latest reply, also after the ring wraps); `0` scans the whole ring. | A smaller window costs less per step. |
 | `FLASH_CORPUS_MIN` | `12` | Shortest corpus match the batched lookup uses. | |
 | `FLASH_LK_STATS` | `0` | `1`: log lookup counters (share of lookup steps, accept rate, rows per step, corpus picks, history uploads) every `FLASH_LK_STATS_EVERY` steps (default 256). | Pipeline batched path. |
 | `FLASH_PP_LK_CTX` | `0` | With `FLASH_PP_LOOKUP=1`: how many trailing tokens of a slot's history the stages keep; `0` keeps all of them. | |
 | `FLASH_PREFIX_GB` | `8` | Host RAM for pinned system prompts: the KV and state at the end of each agent kind's system prompt (and tools) are kept outside the conversation archive, so a new agent of that kind starts after its system prompt even when the archive is full (a 20K-token system prompt takes about 0.4 GB). Used only as prefixes appear; the least recently used one gives way when it is full. Needs the archive (`FLASH_KV_ARCHIVE_GB` > 0). | Lower it on a machine short of RAM; `0` turns it off. |
+| `FLASH_CKPT` | `8192` | With the host archive on: a prompt keeps the recurrent state every this many tokens along it (periodic checkpoints), so a later prompt that diverges inside it resumes from the nearest one. Divergence points, prompt ends and the other kinds below stay. | `0` (or a negative value): no periodic checkpoints. |
 | `FLASH_CKPT_MIN` | `512` | A conversation gets a checkpoint where it diverges from a cached one at least this many tokens in (prefix reuse across conversations). A turn that resumes from a cached point gets no periodic checkpoint within this many tokens after it, so a short append is not split into a few-token batch plus the rest (`FLASH_CKPT_NEAR=1`: the old checkpoints). | Rarely. |
 | `FLASH_CKPT_PE` | `1` | Every prompt keeps the state at its own end (no extra prefill batch: it is the state the prefill ends with). An agent client that sends back another text for the reply, or drops its reasoning, resumes its next turn there instead of recomputing the last turn (agent replay: about a third of the prefill work before). One such state per conversation, the latest. Costs about 2 ms per prompt on 3 cards. | `0` turns it off (the old resume points). |
 | `FLASH_CKPT_KEEP` | `3` | Recurrent states a conversation keeps (about 0.12 GB of host RAM each): its system end, its latest prompt end, and the newest other one (a periodic one, a divergence point, a turn end, or the last row of a long prompt for an identical retry). With many agents the host archive then holds more conversations (64 agents of ~11K tokens: none lost in the 48 GB archive; with 6 it lost live ones). | `6` (the old value) keeps more restore points far back in long conversations, at more host RAM per conversation. |
 | `FLASH_CKPT_TAIL` | `2` | Recurrent states at the starts of a prompt's last N messages (the `<|im_start|>` role marker; not the generation prompt; only when the message starts more than `FLASH_CKPT_MIN` tokens after the point the prompt resumed from, so an append-only agent loop plans none). They have their own quota (the newest N per conversation, about 0.12 GB of host RAM each, outside `FLASH_CKPT_KEEP`). A client that changes or drops its last message(s) on the next request (a trailing runtime-context message, reasoning left out of the last reply) resumes there instead of the end of the system prompt (125K conversation: 15.5 s -> 0.5 s per turn). Each planned state costs one extra prefill pass (about 50-80 ms). | `0`: off. |
 | `FLASH_CKPT_TAIL_SNAP` | `0` | Cards with more than 10 GB of host-backed experts (2 cards, TP or the pipelined prefill), where every prefill batch copies those experts again: `1` plans the `FLASH_CKPT_TAIL` states there too, each cutting the prompt like the system end (67K conversation on 2 cards: a tail turn 10.3 s -> 0.95 s; a cold multi-message prompt 10.9 -> 11.6 s). Off by default there; 3 cards plan them always. | `1`: on, for clients that change the prompt tail. |
+| `FLASH_CKPT_FP16` | `0` | Qwen4-35B-A3B: `1` stores the states kept inside a prompt (system end, message starts, periodic ones, prompt end) with fp16 recurrent state and without the drafter's context, so more conversations fit the host archive. Measured on one card, 48 GB archive, conversations that fit with `0` / `1`: 1K tokens 308 / 403, 8K 146 / 196, 32K 68 / 84, 128K 25 / 27 (2 and 3 cards: within 2 %). The price: a reply that starts from a cached prompt can differ slightly from the same reply without the cache. Finished turns and parked replies stay exact with both. States saved to the disk cache with one setting are used with the other too. Where it does nothing (Flash-Next by default, `FLASH_PAR=pp`, archive off) the start log says so. | `1` with many conversations or little RAM: a machine with 32 GB gets an archive of about 0.6 GB on one card by default (calculated), which holds one conversation of 32K tokens with `1` and none with `0`. |
 | `FLASH_START_SLOW_MS` | `200` | A request start (slot, cached prefix copy or restore) that takes at least this long prints one log line with its phases. | `0` turns the line off. |
 | `FLASH_DETERMINISTIC` | `0` | `1`: fixed-order reductions in prefill, so a run repeats exactly. Slower. | For reproducible runs of one conversation, together with `FLASH_LOOKUP=0`. |
-| `FLASH_ATTN_CHUNK` | `0` | `1`: the same request gives the same text whatever shares a step and whatever state the machine is in. By default the text can differ between runs at near-ties; I measured no sign of lower quality from that, and the KL numbers under [Quality](benchmarks.md#quality) are taken at the default. It does not improve KL. Cost, measured on one build (3 cards): 8 agents at once -8.6 % (2 runs each), a burst of 8 short prompts about +125 ms to the first token, because they are prefilled one after another, and -2.3 % on 8 short concurrent sequences with no server. | `1` when you compare runs, reproduce a report or run tests. |
+| `FLASH_ATTN_CHUNK` | `0` | `1`: the same request gives the same text whatever shares a step and whatever state the machine is in (Flash-Next). On Qwen4-35B-A3B this flag alone does not guarantee it: a reply can still change when it shares steps with a conversation that repeats itself (that one gets long lookup drafts), or differ from the same request running alone; add `FLASH_STATE16=0 FLASH_BLK_HI=0` there (measured on one card). By default the text can differ between runs at near-ties; I measured no sign of lower quality from that, and the KL numbers under [Quality](benchmarks.md#quality) are taken at the default. It does not improve KL. Cost, measured on one build (3 cards): 8 agents at once -8.6 % (2 runs each), a burst of 8 short prompts about +125 ms to the first token, because they are prefilled one after another, and -2.3 % on 8 short concurrent sequences with no server. | `1` when you compare runs, reproduce a report or run tests. |
 | `FLASH_PF_SP_MIN` | `80` with peer access, `513` without | A prompt prefilled on its own uses the sequence-parallel path (the one shared prefill batches use) from this many tokens per batch; with peer access it is faster from about 80 tokens (200 tokens: 57 vs 64 ms, 500 tokens: 94 vs 115 ms on 3 cards). Without peer access the exchanges cost more and the other path wins (96 tokens: 40 vs 46 ms), so `513`, one more than a prefill batch, keeps it off. | `513` restores the earlier choice with peer access. |
 | `FLASH_DEC_INV` | `1` | Decode and verify steps of more than 8 rows (lookup drafts) use the same attention kernel and exchange as shorter steps, so a row's result does not depend on how many rows share the step; no cost measured. | `0` restores the earlier kernels, which changes the output against the default; only to compare with an older build. |
 | `FLASH_PF_MULTI_MIN` | `0` (`FLASH_PF_SP_MIN` with `FLASH_ATTN_CHUNK=1`) | Prompt pieces shorter than this are prefilled on their own instead of sharing a prefill batch. | Follows `FLASH_ATTN_CHUNK`; rarely by hand. |
@@ -134,8 +221,12 @@ keep-alive and the log file are under [Failure handling](#failure-handling-and-h
 | `QE_SAMPLE_PAR` | `1` | Sampled replies (both models): the verify rows of a speculative step are sampled in parallel, one GPU block per row (27B acceptance: one warp per row), instead of one after another; the emitted tokens are the same. With a presence or frequency penalty (the non-thinking default is presence 1.5) Flash-Next decodes about 13 % faster at 8 concurrent replies, and the 27B's per-step acceptance drops from about 0.28 ms to 0.01 ms. | `0` restores the serial sampling (only for debugging). |
 | `FLASH_QX16_DEC` | `1` | Decode and MTP steps send the attention queries to the other cards as fp16 (the values the attention kernel uses anyway, so results are identical); half the bytes. | `0` sends fp32 (only for debugging). |
 | `FLASH_VRAM_CHECK_MS` | `200` | How often a running server looks at the cards' free memory, to react when another program takes VRAM. | Rarely. |
+| `FLASH_VRAM_LOW_MB` / `FLASH_VRAM_TARGET_MB` | `128` / `256` | Free memory per card below which resident expert groups move to host memory / up to which they move. They come back as soon as the other programs give the memory back (keeping 16 MB above the low mark free). | When another program on the cards needs more headroom. |
 | `FLASH_VRAM_CHUNK_MB` | `32` | Resident expert groups are held in chunks of this size, so they can move to host memory and back at the same address when another program takes VRAM. | Rarely. |
 | `FLASH_VRAM_STEP_MB` | `256` | The most memory one such move handles at a time, which bounds the host time per step. | Rarely. |
+| `FLASH_ATTN_DMIN` | `16` | Decode attention of batched steps (launches of more than one wave of blocks): a row uses one key split per this many key tiles (at most 8 splits), so short contexts do not pay for 8 splits. Single-conversation steps keep every split. | `0`: always 8 splits. |
+| `FLASH_K0_SINGLE` | `0` | Without drafts (`--mtp-k 0`), several conversations decode in one batched step. `1` steps each conversation on its own, as before 1.7.0, which is slower (1.7.0 release, Qwen4-35B-A3B on one card, 4 conversations: 156 tok/s stepped one by one vs 481 tok/s batched). Also Qwen4-35B-A3B. | Only to compare with an older build. |
+| `FLASH_PRELOAD` | `1` | When CUDA was started before the engine (the vision encoder) with lazy module loading, the engine's kernels are loaded at start instead of at their first use. | `0`: off. |
 | `FLASH_IDX_TC` | `1` | Prefill block scores of the attention index on tensor cores. `0`: the older fp32 kernel, which is slower. | `0` only to rule the feature out while debugging. |
 | `FLASH_IDX_TILE_DEC` | `1` | Decode and verify steps (2-8 rows of one conversation) score the attention index in one tile kernel that reads the index keys once per step instead of once per row; same scores. Also Qwen4-35B-A3B. | `0` only to rule the feature out while debugging. |
 | `FLASH_RQ_TA` | `0` | Weight-block width of the DeltaNet projection kernel: `0` picks one per shape; `2`, `3` or `4` forces it. Results are bit-identical for every width. | Only for kernel measurements. |
@@ -546,7 +637,10 @@ row below or the [model page](models/qwen4-35b-a3b.md) says otherwise.
 | setting | default | meaning |
 |---|---|---|
 | `FLASH_PAR` | `pp_prefill` on 2 cards | `tp` = plain TP2 for every prompt (no D3) |
-| `FLASH_KV_BITS` | `8` | `4`: the 4-bit KV cache (the Flash-Next format, MTP layer too): 7,040 instead of 12,144 bytes per token. One 8 GB card: context 106,496 instead of 57,344; one 12-24 GB card: the same 262,144 context with more experts on the card; two cards: a 1.73x KV pool (2 x 24 GB: 1.45M instead of 0.84M tokens per card). KL against BF16 0.0742 instead of 0.0717 (A-KF, 10-case set); speed within about 3 % of FP8 (one 24 GB card: code -2.8 %, narrative +4.6 %, c=4 level, 110K prompt 2.6 % faster). `FLASH_ATTN_TC` other than `2`, `FLASH_ATTN_DEC=0`, `FLASH_DEC_NOPF` and `FLASH_QSA_A` keep FP8 (logged). See the [model page](models/qwen4-35b-a3b.md#smaller-kv-cache-4-bit-opt-in) |
+| `QE_KV_BITS` / `FLASH_KV_BITS` | `8` | `4`: the 4-bit KV cache (the Flash-Next format, MTP layer too): 7,040 instead of 12,144 bytes per token. One 8 GB card: context 106,496 instead of 57,344; one 12-24 GB card: the same 262,144 context with more experts on the card; two cards: a 1.73x KV pool (2 x 24 GB: 1.45M instead of 0.84M tokens per card). KL against BF16 0.0742 instead of 0.0717 (A-KF, 10-case set); speed within about 3 % of FP8 (one 24 GB card: code -2.8 %, narrative +4.6 %, c=4 level, 110K prompt 2.6 % faster). `FLASH_ATTN_TC` other than `2`, `FLASH_ATTN_DEC=0`, `FLASH_DEC_NOPF` and `FLASH_QSA_A` keep FP8 (logged). See the [model page](models/qwen4-35b-a3b.md#smaller-kv-cache-4-bit-opt-in) |
+| `FLASH_LK_DFL` | 1 | with the DFlash2 drafter and one conversation decoding: when the recent tokens repeat an earlier part of the conversation, up to 16 tokens copied from there are verified in one step instead of the drafter's block (since 2.5). Up to 8,192 tokens of history a repeat of 16 tokens is enough; past that it takes 32, and a copy that mostly fails pauses these steps for a while. 0 = only the drafter's block (the 2.4 behaviour). Needs `FLASH_LOOKUP=1` (the default) |
+| `FLASH_EC_ADAPT` | 1 on one card on Linux, where it applies | adaptive expert-cache policy: while the decode steps miss the expert cache often (moving miss rate 6 % or more with 16 or more misses per step, e.g. one 24 GB card at 32K-128K tokens), the cache takes the small-card policy (decay 0.99, 64 / 128 copies per single / batched step); below 2 % the previous policy returns. Only where the expert groups are read from changes, so the output is the same. Applies with one engine on one card, no disk tier, not on a small card (which runs that policy already), and not with `FLASH_EC_DECAY` / `FLASH_EC_COPIES` / `FLASH_EC_COPIES_B` set. The default is off in a `--replicas` worker and on Windows; `1` turns it on there. Only `0` turns it off |
+| `FLASH_STATE16` | 1 (Flash-Next: 0) | each conversation's DeltaNet recurrent state stored as fp16 between batched steps (the math and the prefill stay fp32): half the bytes every batched step reads and writes, half the memory per slot; 0 = fp32 (the 2.3 behaviour); 2 = fp16 with stochastic rounding. Greedy text: single-stream replies are the same either way; batched replies (several conversations at once) differ from 2.3 (8 parallel greedy replies, 2 cards: 8 of 8 differ from `FLASH_STATE16=0`, each setting repeats its own text 8 of 8). The rounding happens only in batched steps: a reply that runs alone is computed in fp32, and is rounded when it joins others in a batched step (also once more when a batched step that was started early is dropped because a request arrives). Since 2.5.0 a conversation that leaves its slot (parked, idle, in the host archive or the disk cache) and a prompt that starts from a cached prefix keep the precision they had, so they go on exactly as if they had stayed; before, they were rounded on the way out. Exceptions: the host archive turned off (`FLASH_KV_ARCHIVE_GB=0`), `FLASH_PAR=pp`, and `FLASH_KV=ram` with a full archive (an idle conversation's copy may find no room); a later turn then goes on from the rounded state. A check that compares batched greedy text with 2.3 sets `FLASH_STATE16=0`; batched text never equals single-stream text on this model (0 of 8 with either setting). Flash-Next keeps 0: there the fp16 state's KL is at, not under, the noise of a changed batching order, and on 3 cards a single-stream greedy reply changed with it in one run (not in a later one). See the [model page](models/qwen4-35b-a3b.md) |
 | `FLASH_PP_CP` | 1 on 2 cards with GPU P2P | D3: prompts with many uncached tokens are prefilled by both cards at once, then decoded with TP2; 0 = off. Without peer access (unless `FLASH_CP_HOST` is on, the Windows default), or with a debug switch that disables the one-card prefill path D3 runs (`FLASH_PF1R=0`, `FLASH_HCD_KS=4`, `FLASH_DETERMINISTIC=1`, ...), the server starts in plain TP2 and logs why |
 | `FLASH_CP_MIN_TOKENS` | 6144 | uncached tokens from which a prompt takes D3 on an otherwise idle server |
 | `FLASH_CP_MIN_TOKENS_BUSY` | 4097 | the same while another conversation is decoding (D3 then wins from its minimum, 4097; a value above `FLASH_CP_MIN_TOKENS` sends fewer prompts to D3 while others decode); 0 = use `FLASH_CP_MIN_TOKENS` in both cases |
@@ -591,7 +685,7 @@ row below or the [model page](models/qwen4-35b-a3b.md) says otherwise.
 | `FLASH_QSA_ROWP` | 1 | with `FLASH_QSA_ROWT`: two prompt rows at a time over their shared selected blocks. 0 = one row at a time |
 | `FLASH_PFSEL_MAX` | 0 (Flash-Next: 8192) | the prompt position from which prefill rows attend one row (or, with `FLASH_QSA_ROWP`, two rows) at a time, in the tile form of `FLASH_QSA_ROWT`, instead of through the block-selection prefill kernel; Qwen4 does this from the first position. 8192 = Flash-Next's split |
 | `FLASH_W4PF8` | 1 (Flash-Next: 0) | checkpoint B (dense layers INT4): prefill expands each dense INT4 matrix to INT8 when it is used (the same values) and runs the INT8 matrix path the A checkpoints use; decode keeps INT4. 0 = INT4 matrix kernels in prefill |
-| `FLASH_DN_FUSE`, `FLASH_DNO8` / `FLASH_DNO8W`, `QE_DNF_PREP2`, `FLASH_MOE_WT2`, `FLASH_MOE_DN2`, `FLASH_MOE_1WIN`, `FLASH_PFM_LEND`, `FLASH_IDX_SEG`, `FLASH_IDX_SEL1S`, `FLASH_QSA_MCOMB`, `FLASH_HCU3` / `FLASH_HCU3_TP`, `FLASH_XS_BLK`, `FLASH_WAIT_SLEEP` | on (`QE_DNF_PREP2` 3, `FLASH_XS_BLK` 8, `FLASH_WAIT_SLEEP` 0) | faster kernel forms that Qwen4 uses by default (Flash-Next keeps most of them off: they did not gain there; it uses `FLASH_HCU3` / `FLASH_HCU3_TP` for its prefill rows too). Each gives the same output as its older form. 0 (`FLASH_WAIT_SLEEP=1`, `FLASH_XS_BLK=0`) = the older form, only to rule one out while debugging |
+| `FLASH_DN_FUSE`, `FLASH_DNO8` / `FLASH_DNO8W`, `QE_DNF_PREP2`, `FLASH_MOE_WT2`, `FLASH_MOE_DN2`, `FLASH_MOE_1WIN`, `FLASH_PFM_LEND`, `FLASH_IDX_SEG`, `FLASH_IDX_SEL1S`, `FLASH_QSA_MCOMB`, `FLASH_HCU3` / `FLASH_HCU3_TP`, `FLASH_XS_BLK`, `FLASH_WAIT_SLEEP` | on (`QE_DNF_PREP2` 3, `FLASH_XS_BLK` 8, `FLASH_WAIT_SLEEP` 0) | faster kernel forms that Qwen4 uses by default (Flash-Next keeps most of them off: they did not gain there; it uses `FLASH_IDX_SEG` too, same speed within 0.6 % at 2K-128K tokens, and `FLASH_HCU3` / `FLASH_HCU3_TP` for its prefill rows). Each gives the same output as its older form. 0 (`FLASH_WAIT_SLEEP=1`, `FLASH_XS_BLK=0`) = the older form, only to rule one out while debugging |
 | `FLASH_CP_LEND_TAILS` | 1 | with the drafter loaded on 2 cards: when D3's band fits only without the big prefill batches' tail space, D3 wins; 0 = keep the big batches and drop D3 |
 | `FLASH_VRAM_LOG` | 0 | 1 = one log line per VRAM-pressure check (own vs other processes' memory per card), to diagnose expert moves to host RAM |
 | `FLASH_BATCH_WIDE` | 1 (Flash-Next: 0) | only with `FLASH_BATCH_ROWS=32` (the 2.3 row budget): more than 16 decoding conversations run as one batched launch of up to 32 rows without drafts instead of groups of 16 with one draft each; 0 = the groups. At the default `FLASH_BATCH_ROWS` (64) up to 32 conversations keep one draft each in one launch |
@@ -668,7 +762,7 @@ row below or the [model page](models/qwen4-35b-a3b.md) says otherwise.
 | `QE_DN_CPT` | `3` | Batched DeltaNet verify core: `3` = the segmented core with padded rows (bit-identical, faster with several conversations); `2` / `4` / `5` other variants of it; `0` = the core used before 1.3.6. Only for debugging. |
 | `QE_DN_CORE3_PAD` | `1` | Padded rows in the older batched DeltaNet core (used when `QE_DN_CPT=0` or the segmented core does not fit); bit-identical. `0` only for debugging. |
 | `QE_DEC_GEMM` | `33` | Batched decode passes of at least this many rows use the W4A8 GEMM instead of the GEMV (`0` = off). |
-| `QE_DEC_D8` | `17` | Since 2.4: batched decode passes (draft verification, several conversations) of at least this many rows run their INT4 matrices, the verify head's screen included, on a W4A8 decode GEMM that reads each weight once for all rows (one card at 32 rows 28.1 instead of 32.1 ms per step; up to 32 rows the smallest matrices keep the 16-bit GEMV). Next-token KL of these passes against the 16-bit path 5-7e-4. `0` = off (the 2.3 rules). |
+| `QE_DEC_D8` | `17` | Since 2.4: batched decode passes (draft verification, several conversations) of at least this many rows run their INT4 matrices, the verify head's screen included, on a W4A8 decode GEMM that reads each weight once for all rows (one card at 32 rows 28.1 instead of 32.1 ms per step; up to 32 rows the smallest matrices keep the 16-bit GEMV). Next-token KL of these passes against the 16-bit path 5-7e-4. Greedy text: single-stream replies are unchanged; batched replies change, and which passes reach the row threshold depends on how many requests share a step, so the same 8 parallel greedy requests gave the same text only 4 of 8 times between two runs. With `0` (the 2.3 rules) the 8 batched replies equal the single-stream ones 8 of 8 and repeat 8 of 8 (2 cards). A check that needs reproducible batched greedy text sets `QE_DEC_D8=0`. `0` = off (the 2.3 rules). |
 | `QE_D8_MAX` | `64` | With `QE_DEC_D8`: most rows of one such pass (17 to 64; values outside are clamped with a log line). `56` = the range of the first version (passes of 57-64 rows on the older INT8 GEMV path). |
 | `QE_D8_GLUQ` | `1` | With `QE_DEC_D8`: the gate/up GEMM's epilogue also writes the INT8 activations the down GEMM reads next (same values, one pass less). `0` only for debugging. |
 | `QE_LOOKUP` | `1` | Lookup drafts from the token history (`0` = off). |
@@ -695,9 +789,9 @@ Server flags (the [common settings](#common-settings) apply too; the main ones a
 | setting | default | what it does |
 |---|---|---|
 | `--max-ctx` | `262144` | context per conversation, with the lazy reservation (peer access between all cards) and the static one alike; a static reservation that would leave less than 8 GiB free on a card is halved at start (down to 32,768, a WARNING line); see the [model page](models/deepseek-v4.1-flash.md#how-it-runs); an explicit value wins |
-| `--archive-gib` | `32` | host RAM for idle conversations (their K/V and state, least recently used out first); lowered at start to what `MemAvailable` allows and given back while serving when the host runs short; `0` = off (then one request at a time, and another conversation drops the held one) |
+| `QE_KV_ARCHIVE_GB` / `--archive-gib` | `32` | host RAM for idle conversations (their K/V and state, least recently used out first); lowered at start to what `MemAvailable` allows and given back while serving when the host runs short; `0` = off (then one request at a time, and another conversation drops the held one) |
 | `--kv-pool-mib` | `0` | VRAM per card for the compressed K/V of idle conversations beyond one `--max-ctx` sequence, so they switch back without a host copy; `0`: idle conversations keep their K/V in the part of the pool the active one does not use yet. More pool = fewer experts in VRAM |
-| `--max-active` | `8` | requests in service at once (time-sliced); more wait in the queue |
+| `QE_MAX_SEQS` / `--max-active` | `8` | requests in service at once (time-sliced); more wait in the queue |
 | `--slice-passes` | `16` | decode passes of one request before the next one in service takes its turn |
 | `--prefill-chunk` | `10240` | a prompt is fed in chunks of this many tokens while other requests are in service (alone: in one call) |
 | `--prefill-turns` | `slices` | `slices`: every decoding request gets one slice between two prompt chunks; `time`: `--prefill-share` of the time |
@@ -717,7 +811,7 @@ Engine flags through `--engine-args` (an unknown one stops the start with the re
 | flag | default | what it does |
 |---|---|---|
 | `--dspark-dir <dir>` | `<model dir>/../dspark` | the DSpark drafter (`dspark.bin` + `dspark.json`) |
-| `--profile <file>` / `--profile learned` | the shipped `data/dsv4/expert_profile_maya_s.txt` | the expert ranking that seeds the VRAM pool at start; `learned` keeps and reuses a ranking learned from your own traffic (faster on that traffic; greedy text can then change between restarts) |
+| `--profile <file>` / `--profile learned` | the shipped `data/dsv4/expert_profile_maya_s.txt` (measured on the 1017 checkpoint) | the expert ranking that seeds the VRAM pool at start; `learned` keeps and reuses a ranking learned from your own traffic (faster on that traffic; greedy text can then change between restarts) |
 | `--cpu-threads N` | `24` | threads of the CPU expert lane (pinned to CPUs 0 .. N-1) and of the prefill CPU path |
 | `--reserve-gb X` | `0.6` | VRAM per card left free after the expert pool; raise it on a card that drives a desktop |
 | `--host-budget-gib X` | `0` (= MemTotal - 26 GiB) | pinned host RAM for expert copies |
@@ -728,13 +822,19 @@ Environment variables:
 
 | variable | default | what it does |
 |---|---|---|
-| `DSV4_EGMIRROR` | unset (off) | `<mirror of shard 5>,<mirror of shard 6>`: reflink copies of the two Engram shards, read beside the originals for faster long prompts. Only on btrfs or XFS, made with `cp --reflink=always` on the same filesystem (no extra disk space). Checked at start (same size, not older, same data blocks, sampled pages equal); anything else is logged and ignored, and a mirror that changes while the server runs is dropped |
+| `DSV4_NC` | `3` | cards the engine runs on, taken from the first visible ones: `3`, or `4` (opt-in since 2.5; P2P recommended, not required; not tested on real four-card hardware, see the [model page](models/deepseek-v4.1-flash.md#four-cards)). The exchange between the cards is tested at start. Any other value, too few cards or a failed test stops the start with the reason |
+| `DSV4_XRING` | `vram` | four cards with P2P only: `host` sends the decode exchanges through pinned host memory instead of card to card, to compare the two |
+| `DSV4_EGMIRROR` | unset (off) | `<mirror of the first Engram file>,<mirror of the second>` (files 6 and 7 of the 1214 set): reflink copies of the two Engram shards, read beside the originals for faster long prompts. Only on btrfs or XFS, made with `cp --reflink=always` on the same filesystem (no extra disk space). Checked at start (same size, not older, same data blocks, sampled pages equal); anything else is logged and ignored, and a mirror that changes while the server runs is dropped |
 | `DSV4_NOCTXLAZY` | unset | set: static context reservation even with peer access (the context memory is held for the whole run; fewer experts fit in VRAM) |
 | `DSV4_CTX_HOLD_S` | `30` | seconds after the last long prompt before the long-context memory goes back to the expert pool (on a short prompt; always at a tier reset) |
 | `DSV4_NOP2P` | unset | set: never enable peer access, even when the driver offers it (the host-memory paths; static reservation) |
 | `DSV4_NOCPUPF` | unset | set: no CPU experts in prefill: greedy text no longer depends on `--cpu-threads`, `--max-ctx` or prompt chunking, at a prefill cost |
 | `DSV4_CPU_ISA` | `auto` | `avx2` forces the AVX2 kernels, `avx512` / `auto` pick the best the CPU has |
 | `DSV4_GUARD_GIB` | `8` | while serving: below this much `MemAvailable`, host copies of VRAM-resident experts are freed until 4 GiB more are free (the archive gives memory back first) |
+| `DSV4_DISPLAY_RESERVE_GB` | `0` | at load: extra VRAM (GB) left free on a card where other processes already hold at least 256 MB (a desktop), for their growth after the load (costs expert slots; without it the VRAM guard `DSV4_VRAM_FLOOR_MB` gives memory back when needed) |
+| `DSV4_VRAM_FLOOR_MB` | `128` | while serving: when a card has less free VRAM than this (another process took it), expert pool memory is given back to the driver (with the default long context, or without peer access between the cards) until 256 MB more are free; `0` = off |
+| `DSV4_SEEDTIER` | `1` | since 2.5: the experts a long prompt uses most are copied into VRAM from the prefill's staging buffers, so the reply reads fewer experts from host RAM; it changes which experts sit in VRAM, so greedy text can differ from 2.4. `0` = off |
+| `DSV4_CP1`, `DSV4_X1A` | `1` | since 2.5: shorter decode steps with the same output: one GPU block per card waits for the CPU experts instead of all of them (`DSV4_CP1`), and the other cards start their share of the attention earlier (`DSV4_X1A`, with peer access). `0` = the 2.4 paths |
 | `DSV4_HOSTGUARD_GIB` | `4` | at load: what is still to be allocated must fit in `MemAvailable` minus this, else the load keeps fewer host copies |
 | `DSV4_NOPESNAP` | unset | `1`: no prompt-end snapshot (thinking-on follow-up turns and regenerates then re-process the prompt); for bug reports |
 | `DSV4_NOGRAPH` | unset | set: no CUDA graphs (for bug reports) |
@@ -742,6 +842,7 @@ Environment variables:
 | `DSV4_KVH_CACHE_MIB` | `4096` | pinned host buffers kept for the K/V copies of idle conversations after they are freed (at most half of `MemAvailable` above the archive floor) |
 | `DSV4_KVH_PINNED` | `1` | `0`: the K/V copies of idle conversations in pageable memory (slower switches; for hosts that cannot pin) |
 | `DSV4_LOOKUP` | `0` (off) | experiment, opt-in: prompt-lookup drafts beside DSpark; `N` = the shortest repeat of the recent tokens (in tokens) that proposes drafts |
+| `DSV4_STATS` | `0` | `1` (for benchmarks): the engine sums decode-pass statistics (passes, tokens, pass, CPU lane and routing ms, host and lane GB) since the start; the server logs them after each request and shows them under `passes` in `/api/stats` |
 | `QE_DSV4_CACHE_DIR` | `~/.cache/qengine/dsv4` | where the server caches the tokenizer it builds from the GGUF metadata (the engine's derived files follow `--cache-dir`) |
 | `QE_DSV4_LEGACY` | `0` | `1`: the separate DSV4 server module of 1.4 development instead of the shared server (off-switch; same API) |
 | `XDG_CACHE_HOME` | `~/.cache` | base of the derived-file cache |
@@ -751,9 +852,9 @@ trace switches for bug hunting. The defaults are the measured best; change them 
 
 Make the Engram mirrors next to the originals:
 
-    cd models/DeepSeek-V4.1-Flash-1017-GGUF/Maya-S
-    for n in 5 6; do f=$(ls *-0000$n-of-00006.gguf); cp --reflink=always "$f" "$f.egmirror"; done
-    DSV4_EGMIRROR=$PWD/$(ls *00005*.egmirror),$PWD/$(ls *00006*.egmirror) server/run.sh 8080 --model $PWD
+    M=$PWD/models/DeepSeek-V4.1-Flash-1214-QEngine/UD-IQ2_XXS
+    for n in 6 7; do f=$(ls $M/*-0000$n-of-00007.gguf); cp --reflink=always "$f" "$f.egmirror"; done
+    DSV4_EGMIRROR=$(ls $M/*00006-of*.egmirror),$(ls $M/*00007-of*.egmirror) server/run.sh 8080 --model $M
 
 ### GLM-5.3-Flash
 
@@ -762,7 +863,7 @@ ones below are **off-switches or experiments**: the defaults are the measured be
 
 | setting | default | what it does |
 |---|---|---|
-| `GLM_ARC_GB` | `32` | GB of pinned host RAM for the conversation archive (never past the host-memory margin); when it is unset, `QE_KV_ARCHIVE_GB` (GiB, as for the other models) applies |
+| `QE_KV_ARCHIVE_GB` / `GLM_ARC_GB` | 32 GB | pinned host RAM for the conversation archive (never past the host-memory margin); `QE_KV_ARCHIVE_GB` is in GiB, `GLM_ARC_GB` in GB of 10^9 bytes and wins when both are set |
 | `GLM_PF_GATE_MIN` | `8192` | prompts shorter than this many tokens prefill in one call (no returns between layers) |
 | `GLM_ARC` | `1` | `0`: no archive (only the live conversation's prefix is reused) |
 | `GLM_CK` | `1` | `0`: no prefix snapshots (every turn is prefilled in full) |
@@ -890,6 +991,16 @@ for its drafter).
 | `--engine-lib` / `QE_LIB` | `build/libqengine.so` (27B), `build/libqflash.so` (Flash-Next), `build/libqglm.so` (GLM-5.3-Flash), `build_gptoss/libqgptoss.so` (gpt-oss-120B), `build_srv/libqinkling.so` (Inkling-2-Mini); DeepSeek-V4.1-Flash: `QE_DSV4_LIB` | the engine shared library to load |
 | `--disk-cache DIR`, `--disk-cache-gb`, `--persist-idle` | off, `200`, `120` | persistent prompt cache (both models; Flash-Next: see [Disk cache](#disk-cache)), its size, and the idle seconds before live conversations are saved; on the 27B, steered conversations are not saved, and a conversation attached to a shared system prompt (`QE_SHARE_PREFIX=1`, the default) is saved with that system prompt in its own file (each file restores alone; it is larger by the system prompt's rows: 0.41 GB for a 7K-token system prompt on one card, so a 7K-token conversation file is about 0.75 GB). `--disk-eager` writes after every reply (see [Disk cache](#disk-cache)). The flag also moves the start-up cache there. `QE_DISK_CACHE` alone (without the flag) turns the 27B's persistent prompt cache on in that directory (size `QE_DISK_CACHE_GB`, `200`); on Flash-Next it moves only the start-up cache |
 
+**Set by the server, do not set by hand.** The server passes these to the engine processes it starts; a value of your
+own breaks that hand-over:
+
+| variable | set by | what it carries |
+|---|---|---|
+| `FLASH_PAR_FALLBACK` | the engine, when it restarts itself in another parallel mode (Flash-Next, Qwen4-35B-A3B) | why it restarted: `tp` could not start (restart in `pp`), or D3 ended off at the first start (restart in plain TP2) |
+| `FLASH_NGRAM_FD` | `--replicas` | the n-gram table pages all engines of the set map and share instead of each pinning its own copy |
+| `QE_REPLICA_ID` | `--replicas` | the engine's index in the set |
+| `QE_REPLICA_SHARE` | `--replicas` | how many engines share the host: each plans that share of the host-RAM budgets |
+
 Per-request statistics lines, e.g.:
 
 ```
@@ -912,6 +1023,13 @@ mode, reason, probe numbers), `graphs` (Flash-Next cached CUDA graphs per card: 
 shape did not come back within `FLASH_PFGRAPH_WINDOW`), `pf_noroom` (prompt steps without a graph because the decode
 graphs keep the room); a fast-growing `budget_evictions` under steady traffic means
 `FLASH_GRAPH_MB` is too small for the working set).
+
+### Profiling a decode step (Qwen4-35B-A3B, Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash)
+
+| setting | default | what it does |
+|---|---|---|
+| `QE_LEDGER` | off | path of a JSON file (`1`: `./qe_ledger_<pid>.json`): the engine records the GPU time of every phase of the single-sequence decode step (HC, attention, router, experts, head, drafter; DeepSeek-V4.1-Flash also the CPU expert lane) per card and writes the file at exit. Output is unchanged; the step is slower while it is on (Qwen4-35B-A3B: about +9 % GPU step time) |
+| `QE_LEDGER_EVERY` | `1` | with `QE_LEDGER`: read the phase times of every n-th step only |
 
 ### Failure handling and host memory
 
@@ -948,6 +1066,7 @@ graphs keep the room); a fast-growing `budget_evictions` under steady traffic me
 | `QE_MEMP_STEP_GB` / `QE_MEMP_RECOVER_GB` | `4` / max(4, margin / 2) | archive or pinned-prompt memory given back per action; how far above `QE_MEM_MARGIN_GB` free RAM must be to count as calm |
 | `FLASH_ARCHIVE_HEADROOM_GB` | the whole archive budget | Flash-Next: how far ahead of use the archive's memory is pinned. By default the whole budget is pinned in the background right after the load, when that is fast; `n`: only `n` GB ahead of what is used |
 | `QE_HOST_RESERVE_GB` | max(8, 8 % of RAM) | at start only, host-RAM plan (both models): RAM left to the system and the desktop when the n-gram table, the archive and the pinned prompts are sized ([Host memory](hardware.md#host-memory-flash-next)) |
+| `QE_RAM_WAIT_S` | `20` | Flash-Next and Qwen4-35B-A3B, at start: seconds the host-RAM plan waits for free RAM (`MemAvailable`) when it is short of the full plan, as long as it rises or while the previous QEngine server on these cards is still exiting with 1 GB or more on them; `0` plans at once ([Host memory](hardware.md#host-memory-flash-next)) |
 | `QE_HOST_BASE_GB` | `6` | host-RAM plan: RAM counted for the server process (Python, vision encoder, CUDA) |
 | `QE_LOAD_DROP` | Flash-Next `1`, 27B auto | during the load, a layer's model-file pages leave the page cache once every card has read that layer, so the files do not fill RAM next to the memory being pinned (in a memory-limited container this took the kernel's direct reclaim to its limit). Flash-Next: on (its n-gram table keeps its pages; `FLASH_WEIGHTS_COLD=0` turns it off too). 27B auto: on only when free RAM is short of the files plus the default archive and pinned prompts; otherwise the files stay cached for a quick restart. `0` = off, `1` = on |
 
@@ -1020,6 +1139,7 @@ one server per directory (a second one runs without the cache and says so).
 
 | variable | default | what it does |
 |---|---|---|
+| `FLASH_DISK_CACHE`, `FLASH_DISK_CACHE_GB`, `FLASH_DISK_EAGER` | unset, `200`, `0` | the engine's form of the server flags: the server sets them from `--disk-cache DIR`, `--disk-cache-gb` and `--disk-eager` (`1`) and removes a `FLASH_DISK_CACHE` / `FLASH_DISK_EAGER` set by hand, so use the flags |
 | `FLASH_DISK_MIN_TOKENS` | `2048` | shorter conversations are not written |
 | `FLASH_DISK_MIN_S` | `60` | at most one file per conversation per this many seconds when it leaves VRAM |
 | `FLASH_DISK_LOAD_S` | `30` | how long a prompt waits for its file before it prefills |
@@ -1300,6 +1420,17 @@ variables nothing is loaded and the engine runs exactly as without the feature.
 
 The log shows one line per vector (`steering: <file>, mode=…, layers lo..hi …`).
 
+`build/flash_run` (Flash-Next, `flash_run_q35` for Qwen4-35B-A3B) loads vectors with the same variables, but it has no
+requests, so these pick the run's selection (the server ignores them; use the request's `steering` field there):
+
+| variable | default | meaning |
+|---|---|---|
+| `QE_STEER_VEC=<name>` | the default vector (the only one, when one is loaded) | the vector of the run |
+| `QE_STEER_OFF` | `0` | `1`: no vector |
+| `QE_STEER_MODE` | the vector's | `add` or `project` |
+| `QE_STEER_LAYERS=lo:hi` | the mode's range | the layer range |
+| `QE_STEER_SCALE` | `1` | multiplies the mode's default scale |
+
 ### Vector format
 
 - **`<name>.gguf`**: a llama.cpp control-vector file: GGUF version 3, `general.architecture = "controlvector"`,
@@ -1316,7 +1447,7 @@ The log shows one line per vector (`steering: <file>, mode=…, layers lo..hi �
   `bpx03/Qwen3.8-Flash-Next-QEngine@1.3.4.1`; checkpoints without that field are matched by directory name),
   `vector_file_sha256` (checked when present), `dir` (`"per-layer"`, the default, or `"shared"`). For a GGUF model
   directory without `config.json` (DeepSeek-V4.1-Flash) `compatibility.model` is matched against the directory name
-  (e.g. `Maya-S`).
+  (e.g. `UD-IQ2_XXS`).
 
 Per row and per layer `L` in the selected range, with `h` the residual after layer `L`:
 
@@ -1467,10 +1598,44 @@ greedy agreement and MTP acceptance, needles found at 5K-200K tokens.
 
 ## Troubleshooting
 
+### Common questions
+
+**An agent stops early, or a benchmark scores tasks as zero.**
+
+- Look for `WARNING empty reply` in the log. A reasoning-only turn ends many agent loops. Non-streamed requests are
+  resampled (`--empty-retry`); streamed ones cannot be. If the line says `finish length` and `</think> no`, the reply
+  ran out of `max_tokens` while thinking: set a thinking budget (`--thinking-budget`, or per request) or raise
+  `max_tokens`.
+- Check the context. Agent prompts grow large (AutomationBench sales reaches 94K tokens); a harness ends a task when a
+  prompt no longer fits. In a replay of AutomationBench sales (November 1, 2026), a 32K-token context cut 48 of 100
+  tasks and left 40 at zero, against 6 with the default 262K. Check `max_model_len` in `/v1/models`: `--max-ctx`,
+  a small `QE_MAX_SEQS` or a single card lower it, and so can a proxy in between.
+- `history: ... reasoning only; left out of the prompt` is informational, not an error.
+
+**No P2P (stock driver, dual-socket server, cloud box).** Nothing to set: both engines detect it and use host-staged
+exchanges (see [With and without GPU P2P](hardware.md#with-and-without-gpu-p2p)). For long-prompt work on Flash-Next try
+`FLASH_PAR=pp`, which needs no fast link.
+
+**Long prompts fail with `non-finite values`, or the log shows `GUARD` lines.** Set `QE_COMM=ce` and
+report the `[comm]` start-up lines.
+
+**Slow decode, or poor scaling with concurrent requests, on a board with a high P2P co-run tax.** See the end of
+[Link probe](hardware.md#link-probe-and-flash_comm--qe_comm).
+
+**The server says another engine holds the GPU.** Each card serves one engine process. Stop the other one, or wait if
+it is still exiting after a crash; check `dmesg` for Xid lines.
+
+**The server restarted with exit code 75.** The engine stalled (`collective timeout`) or the watchdog saw no progress
+(`[hang]`). The open requests got an error first. Please report the log, which holds the diagnostics.
+
+**Does it run on Windows?** Yes, with the installer: Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B ([Windows](windows.md)). The other models are Linux only. WSL2 / Docker Desktop is untested: WSL2 has no GPU P2P and limits pinned host memory.
+
+### Log lines and symptoms
+
 | symptom (log line or behaviour) | what it means | what to try |
 |---|---|---|
-| `[comm] P2P data check FAILED (...)` at start | Data sent over P2P between two cards arrived corrupt on this machine (a PCIe / chipset problem, not a model problem). With `auto` the engine does not use the failing transport. | Nothing, if the server runs well with `auto`. If you force a path with `FLASH_COMM` / `QE_COMM`, prefer `ce`. Check `sudo dmesg \| grep -iE "aer\|pcie bus error"` for link errors. `QE_COMM_CHECK=0` turns the check off (default 4 rounds per pair and transport). |
-| Prefill errors, NaN or garbage output only on long prompts, only on P2P | The P2P link may corrupt data in ways the startup check did not catch. | `FLASH_COMM=ce` (copy engine) as a workaround; compare with `FLASH_COMM=push` and `FLASH_COMM=pull` to find which P2P direction is at fault; `FLASH_COMM=host` as the last resort. Please report it with the `[comm]` startup lines. |
+| `[comm] P2P data check FAILED (...)` at start | Data sent over P2P between two cards arrived corrupt on this machine (a PCIe / chipset problem, not a model problem). With `auto` the engine does not use the failing transport. | Nothing, if the server runs well with `auto`. If you force a path with `QE_COMM`, prefer `ce`. Check `sudo dmesg \| grep -iE "aer\|pcie bus error"` for link errors. `QE_COMM_CHECK=0` turns the check off (default 4 rounds per pair and transport). |
+| Prefill errors, NaN or garbage output only on long prompts, only on P2P | The P2P link may corrupt data in ways the startup check did not catch. | `QE_COMM=ce` (copy engine) as a workaround; compare with `QE_COMM=push` and `QE_COMM=pull` to find which P2P direction is at fault; `QE_COMM=host` as the last resort. Please report it with the `[comm]` startup lines. |
 | Slow decode or poor scaling with concurrent requests on a board with a high P2P co-run tax (`[comm] co-run tax` / `probe GB/s` lines with store tax of 20x or more and load tax of about 3x) | Decode sends small messages several times per layer; on some boards SM stores into another card stall that card's other work far more than on fast x16 links. With `auto`, the engine times real decode steps on both paths at start-up and keeps the faster one. | The `[comm] decode collectives` line shows both measured paths and the pick. If the timings are close or your runs disagree, compare `QE_DECODE_COMM=host` and `p2p` at 1 and 4 concurrent requests and report both with the `[comm]` lines. `QE_P2P=0` also moves prefill to host staging, usually slower than the copy engine. |
 | `[comm] GPU0 has 36 SMs: the prefill all-reduce grids (grid-wide barrier) are capped at 29 blocks (64 asked, 7 SMs kept spare); first capped kernel: 80 registers, 1 blocks of 512 threads per SM, 36 resident blocks` (an example from a 36-SM card; once per card, at the first long prompt on 2 or more cards) | Information, not an error (since 2.1). The prefill all-reduce kernels wait at a barrier for all their thread blocks, so all of them must run on the card at once. On a card with fewer than 79 SMs (e.g. an RTX 5060 Ti: 36) the usual 64 blocks may not fit, and before 2.1 the first prompt over 32 tokens on two such cards could hang until the watchdog ended the process (`rows / rs_rows exchange`, exit code 75). The engine now launches at most the card's SM count minus a fifth; the results are the same. The rest of the line (registers, blocks per SM, resident blocks) is for bug reports. A 3090 (82 SMs) keeps its 64 blocks and prints no line. | Nothing. `QE_AR_RS_ROWS=0`, the workaround for that hang in 2.0, is no longer needed from 2.1 on; remove it. If a first long prompt still hangs, please report the log with this line. |
 | `[qflash] FAULT non-finite values in the forward ...`; the request gets an error (HTTP 500 or an `error` event in a stream) | The output-head guard (`FLASH_GUARD=1`, default) caught non-finite values before they became tokens. The request fails, its conversation is dropped from the cache, the server goes on. | Note the prompt and the log lines and report them. The same fault repeated (same tokens, position and step) counts once; more than `FLASH_GUARD_MAX` (default 4) distinct faults within 5 minutes stop the process so a supervisor can restart it. `FLASH_GUARD=2` only logs, `FLASH_GUARD=3` stops at the first fault (for debugging), `0` turns the guard off. |
@@ -1491,7 +1656,7 @@ greedy agreement and MTP acceptance, needles found at 5K-200K tokens.
 
 ### Is greedy output reproducible?
 
-Flash-Next: not by default. At temperature 0, two runs can differ where two tokens are nearly tied, depending on what shares a step and on what ran on the cards before. `FLASH_ATTN_CHUNK=1` makes the same request give the same text whatever shares a step and whatever state the machine is in; use it to compare runs, reproduce a report or run tests. It does not make answers closer to BF16, and it costs speed (see `FLASH_ATTN_CHUNK` under [Tuning](#qwen38-flash-next)). It holds per setup: a different number of cards can give different text, and I didn't measure it across cache hits and misses. I found the class of the cause (float sums in the decode path), but I can't explain why earlier load on the cards changes the result. For one conversation run through long prefills, add `FLASH_DETERMINISTIC=1 FLASH_LOOKUP=0`. 27B: not bit for bit across cache hits and
+Flash-Next: not by default. At temperature 0, two runs can differ where two tokens are nearly tied, depending on what shares a step and on what ran on the cards before. `FLASH_ATTN_CHUNK=1` makes the same request give the same text whatever shares a step and whatever state the machine is in; use it to compare runs, reproduce a report or run tests (Qwen4-35B-A3B: together with `FLASH_STATE16=0 FLASH_BLK_HI=0`). It does not make answers closer to BF16, and it costs speed (see `FLASH_ATTN_CHUNK` under [Tuning](#qwen38-flash-next)). It holds per setup: a different number of cards can give different text, and I didn't measure it across cache hits and misses. I found the class of the cause (float sums in the decode path), but I can't explain why earlier load on the cards changes the result. For one conversation run through long prefills, add `FLASH_DETERMINISTIC=1 FLASH_LOOKUP=0`. 27B: not bit for bit across cache hits and
 misses, batch sizes or shared prefill batches (different kernels split near-ties differently). On every engine this
 includes conversations that share their beginning with one the server still holds (the same system prompt, for
 example): the shared part is reused, the rest is computed in a call of another size, and where two tokens are nearly
@@ -1522,38 +1687,60 @@ with two tables that differ in one of 144 choices, at the same step time (Decemb
 ## Repository layout and tests
 
 ```
-src/              27B engine: slots, prompt cache, MTP, scheduling, per-GPU worker, C API; kernels in src/kernels/
-src/flash/        Qwen3.8-Flash-Next engine: libqflash.so, flash_run, kernels, pipeline modes
-src/dsv4/         DeepSeek-V4.1-Flash engine (libqdsv4.so, build.sh): GGUF reader, CPU expert lane, DSpark drafts
-src/glm/          GLM-5.3-Flash engine (libqglm.so, from the CMake build): host-RAM experts, CPU lane, MTP
-src/gptoss/       gpt-oss-120B engine (libqgptoss.so, build.sh): MXFP4 experts, harmony format (server/harmony.py)
-server/           app.py (OpenAI + Anthropic API, tool calls, grammars, scheduling), engine.py (ctypes),
-                  model_profile.py (per-model defaults), think_budget.py, vision.py, steering.py,
-                  dashboard + qetop.py (monitoring), templates/ (chat template), run.sh
+src/models/q27/  Qwen3.8-27B engine (libqengine.so): slots, prompt cache, MTP, scheduling, per-GPU worker, C API, 27B-only kernels
+src/common/      code shared by the engines; kernels/ = the shared GPU kernels (GEMM, GEMV, all-reduce, attention, DeltaNet)
+src/models/qfn/   Qwen3.8-Flash-Next engine (libqflash.so, flash_run): kernels/, pipeline modes; Qwen4-35B-A3B = the same code with -DQE_Q35 (src/models/qwen4/config.h)
+src/models/dsv4/  DeepSeek-V4.1-Flash engine (libqdsv4.so; CMake targets dsv4_run / qdsv4, build.sh -> build_dsv4/): GGUF reader, CPU expert lane, DSpark drafts
+src/models/glm/      GLM-5.3-Flash engine (libqglm.so, from the CMake build): host-RAM experts, CPU lane, MTP
+src/models/gptoss/   gpt-oss-120B engine (libqgptoss.so, build.sh): MXFP4 experts, harmony format (server/formats/harmony.py)
+src/models/inkling/  Inkling-2-Mini engine (libqinkling.so, build.sh): one card or TP over two, DSpark drafts
+server/           run.sh, app.py (entry); core/ (routes, request checks, scheduler, streams), formats/ (chat formats per
+                  model), features/ (think_budget, loop_guard, tool_choice, grammar, vision, steering), engine.py
+                  (ctypes) + qe_capi.h (the C API), model_profile.py (per-model defaults), metrics.py, dashboard.html,
+                  qetop.py (monitoring), templates/ (chat template)
 tests/            regression tests (engines, server, kernels)
 tools/            model conversion (convert_flash_next.py, convert_ngram_int8.py, convert_ngram_lowbit.py, convert_ngram_fp8.py), KL against BF16 (flash_kl_ref.py, flash_kl_compare.py), reference dumps, draft vocabulary,
                   GLM-5.3-Flash data files (tools/glm/)
 bench/            serving_suite.py and the benchmark harness
 docs/             advanced.md: common settings, more settings, measurements, steering, troubleshooting;
-                  models/ (one page per model), hardware.md, api.md, benchmarks.md
+                  models/ (one page per model), hardware.md, docker.md, build.md, clients.md, features.md (feature matrix),
+                  api.md, benchmarks.md, convert.md, formats.md, windows.md; howto/ (guides for code changes)
 ```
+
+For code work start with [AGENTS.md](../AGENTS.md) (engines, build targets, layout rules); each engine and the server have
+their own `AGENTS.md`. What a pull request needs: [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 The tests in `tests/` check invariants of the engines (cached, batched, speculative and archived paths reproduce a
 fresh computation; sampling keeps its distribution; kernels match torch). CPU-only examples:
 
 ```bash
 python3 -m pip install -r requirements-dev.txt
-python3 tests/test_server_mock.py && python3 tests/test_think_budget.py   # server end to end on a mock engine
-python3 tests/test_grammar.py && python3 tests/test_toolcall_parse.py
+# no model needed
+python3 tests/test_toolcall_parse.py && python3 tests/test_parser_chunks.py && python3 tests/test_sched.py
+# a model directory needed (tokenizer, chat template and configs; the weights are not read)
+export QE_MOCK_MODEL=models/Qwen3.8-Flash-Next-QE-INT4                    # server end to end on a mock engine
+python3 tests/test_server_mock.py && python3 tests/test_think_budget.py
+QE_MODEL=models/Qwen3.8-27B-INT4 python3 tests/test_grammar.py
 ```
+
+The full list of Python tests that need neither a GPU nor a model is in the `test` stage of the `Dockerfile`.
 
 Most other tests need the GPUs and a model (`QE_TEST_MODEL`, `QE_LIB=build/libqflash.so` for Flash-Next).
 
-The C++ unit tests need no GPU either: `cmake -B build -G Ninja && cmake --build build && ctest --test-dir build`
-builds and runs them (the CUDA toolkit is needed to configure the build, a GPU is not; `vmm_range_unit` and `d8_unit` link the CUDA
-driver library and report themselves as skipped without a CUDA card). Two unit tests are left out on
+The C++ unit tests need no GPU either (the CUDA toolkit is needed to configure the build). Build just them, not the
+engines:
+
+```bash
+cmake -B build -G Ninja
+T=$(ctest --test-dir build -N | sed -n 's/^ *Test *#[0-9]*: //p' | grep -vxE 'vmm_range_unit|d8_unit')
+cmake --build build --target $T
+ctest --test-dir build -E '^(vmm_range_unit|d8_unit)$' --output-on-failure
+```
+
+`vmm_range_unit` and `d8_unit` link the CUDA driver library and report themselves as skipped without a CUDA card;
+`d8_unit` also builds the 27B engine. Two unit tests are left out on
 purpose: `page_out_unit` needs a path on a real disk file system as its argument, and `gptoss_capi_unit` links the
-gpt-oss C API, which `src/gptoss/build.sh` builds outside CMake (its build line is at the top of the file).
+gpt-oss C API, which `src/models/gptoss/build.sh` builds outside CMake (its build line is at the top of the file).
 
 **In Docker.** `docker build --target test .` runs the CPU test lane in a container: it builds on the image's build
 stage, installs `requirements-dev.txt` (without torch), runs `ctest` and the model-free Python tests, and fails the

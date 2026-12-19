@@ -1,4 +1,4 @@
-// CPU check of the Q8 weight layout (src/kernels/q8_layout.h) against the MMA fragment definitions the kernels use.
+// CPU check of the Q8 weight layout (src/common/kernels/q8_layout.h) against the MMA fragment definitions the kernels use.
 // Build: g++ -std=c++20 -O2 -I src tests/q8_layout_unit.cpp -o /tmp/q8u && /tmp/q8u
 // 1. s8 m16n8k32 (prefill W8A8): the uint4 of (tile, 32-k sub-chunk, lane) is {a0, a1, a2, a3} as is; with the
 //    activations in the x_to_i8_kernel permutation, sum over lanes of the MMA = the exact dot products.
@@ -11,7 +11,7 @@
 #include <random>
 #include <vector>
 
-#include "kernels/q8_layout.h"
+#include "common/kernels/q8_layout.h"
 
 static int fails = 0;
 #define EXPECT(c, ...)                         \

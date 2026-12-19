@@ -1,6 +1,6 @@
-// [dyn-slots-r0] The dynamic-slot decision (src/slot_policy.h) on a model of the slots: no GPU. The engine call site is
-// acquire_slot (src/flash/flash_capi.cpp), Qwen4 and Flash-Next.
-#include "slot_policy.h"
+// [dyn-slots-r0] The dynamic-slot decision (src/common/kv_slots.h) on a model of the slots: no GPU. The engine call site is
+// acquire_slot (src/models/qfn/capi.cpp), Qwen4 and Flash-Next.
+#include "common/kv_slots.h"
 #include <cstdio>
 #include <vector>
 

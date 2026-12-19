@@ -1,12 +1,12 @@
-// CPU-only unit test of the disk tier's n-gram rows (src/ngram_rowcache.h, [disk-tier-r4]): the row cache (hits, replacement in a
+// CPU-only unit test of the disk tier's n-gram rows (src/models/qfn/tier_disk_ngram.h, [disk-tier-r4]): the row cache (hits, replacement in a
 // full set, a cache too small to hold anything), the reader (rows from shards at arbitrary offsets, rows crossing a page, pages
 // shared by rows of one request, cached rows not read again, a failed read reported per row, nothing else lost).
 // [disk-tier-r45fix] (disk_tier_r45_review M3 / M2 / N6) a row in the file's last partial page (O_DIRECT short read, then EINVAL
 // at the unaligned offset): read, cached, no retry; a failing row: the poison row (0xFF), not cached, not read again within the
 // retry window, read again after it; row ids outside the table: poison, no read; the reader owns its descriptors; the plan's
 // row-cache bytes equal the cache's.
-#include "ngram_rowcache.h"
-#include "disk_tier.h"
+#include "models/qfn/tier_disk_ngram.h"
+#include "models/qfn/tier_disk.h"
 
 #include <cerrno>
 #include <chrono>
@@ -148,7 +148,7 @@ int main() {
         EXPECT(bad[0] == 1 && g_calls == 0);
         g_direct_fd = -1;
     }
-    // the host plan's row-cache bytes (disk_tier.h) equal the cache's own
+    // the host plan's row-cache bytes (tier_disk.h) equal the cache's own
     for (size_t mb : {0, 1, 7, 64, 65})
         for (int b : {130, 162}) {
             RowCache c(mb << 20, b);

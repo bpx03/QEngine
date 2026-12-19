@@ -1,4 +1,4 @@
-"""Environment switches for the server (the engines' C++ side: src/env.h, same rules).
+"""Environment switches for the server (the engines' C++ side: src/common/env.h, same rules).
 
 An empty or whitespace-only value means "unset, use the default": a Docker Compose pass-through such as
 `QE_X: "${QE_X:-}"` exports an empty string. A value that does not parse prints a one-line warning (once per

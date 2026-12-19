@@ -71,8 +71,8 @@ FAMILIES = {
         prefill_turns="slices",   # a prompt chunk, then one 16-pass slice per decoding request (dsv4_app's turns)
         stats_file="~/.cache/qengine/stats-dsv4.json",
     ),
-    # [srv-gptoss] gpt-oss-120B (src/gptoss, harmony format): the engine implements server/qe_capi.h itself (no adapter);
-    # the model's own chat template renders, server/harmony.py parses the reply (channels, tool calls)
+    # [srv-gptoss] gpt-oss-120B (src/models/gptoss, harmony format): the engine implements server/qe_capi.h itself (no adapter);
+    # the model's own chat template renders, server/formats/harmony.py parses the reply (channels, tool calls)
     "gptoss": dict(
         served_name="gpt-oss-120b-qengine",
         mtp_k=1,                  # (the C API takes k and ignores it: greedy replies draft by prompt lookup, GPTOSS_LOOKUP)
@@ -88,8 +88,8 @@ FAMILIES = {
         seg_mark="<|start|>",     # encode() splits the prompt at this atomic token
         no_effort="low",          # gpt-oss always reasons: effort none = the lowest level (open decision, design 9.2 (5))
     ),
-    # [ink-srv-capi] Inkling 2 Mini on one card (src/inkling, build_srv/libqinkling.so: the engine implements
-    # server/qe_capi.h itself); the model's own chat template renders (reasoning_effort, tools), server/inkling.py parses
+    # [ink-srv-capi] Inkling 2 Mini on one card (src/models/inkling, build_srv/libqinkling.so: the engine implements
+    # server/qe_capi.h itself); the model's own chat template renders (reasoning_effort, tools), server/formats/inkling.py parses
     # the reply (content_thinking / content_text / content_invoke_tool_json messages)
     "inkling": dict(
         served_name="inkling-2-mini-qengine",
@@ -123,7 +123,7 @@ FAMILIES = {
 # [qwen4-35b] overrides of the Flash family for Qwen4-35B-A3B: one card by default (the model fits one 24 GB card),
 # equal expert groups on 2 cards, the model's own template
 Q35_DEFAULTS = dict(served_name="qwen4-35b-a3b-qengine", lib="build/libqflash_q35.so", split="", own_template=True,
-                    vision=True,  # [q35-vision] the Qwen ViT on demand (server/vision.py)
+                    vision=True,  # [q35-vision] the Qwen ViT on demand (server/features/vision.py)
                     mtp_k=2)  # [q35-conf] 1 card: k=2 with the trunk-hidden chain beats k=3 and the confidence chain
 
 
@@ -365,6 +365,11 @@ def _card_ids(v):
     return [x.strip() for x in str(v or "").split(",") if x.strip()]
 
 
+def dsv4_cards():
+    """The cards the DSV4 engine uses: the first 3 visible ones, 4 with DSV4_NC=4 (it refuses any other value)."""
+    return 4 if os.environ.get("DSV4_NC", "").strip() == "4" else 3
+
+
 class Knob:
     __slots__ = ("on", "cap", "note", "when")
 
@@ -385,10 +390,10 @@ FLAGS = {
     "split": Knob(QWEN | {GLM}, note="the engine places its weights itself"),  # (GLM: routed expert columns per card)
     # (server/run.sh always passes --devices 0..n-1 of the visible cards: only another order or subset counts; GLM takes
     # the first 4 of more, unless GLM_NGPU is set)
-    # (feature_matrix_review L2: DSV4, the only engine without the flag, always runs on the first 3 visible cards, so a
-    # leading subset or a longer list is ignored too)
-    "devices": Knob(ALL - {DSV4}, note="the engine uses the first 3 visible cards; choose them with CUDA_VISIBLE_DEVICES",
-                    when=lambda v, a: _card_ids(v) != ["0", "1", "2"]),
+    # (feature_matrix_review L2: DSV4, the only engine without the flag, runs on the first 3 visible cards, or the
+    # first 4 with DSV4_NC=4, so a leading subset or a longer list is ignored too)
+    "devices": Knob(ALL - {DSV4}, note="the engine uses the first 3 visible cards (4 with DSV4_NC=4); choose them with CUDA_VISIBLE_DEVICES",
+                    when=lambda v, a: _card_ids(v) != [str(i) for i in range(dsv4_cards())]),
     "max_ctx": Knob(QWEN | {DSV4, INK}, when=lambda v, a: v is not None and v > 262144,
                     note="the engine serves its own maximum: GLM-5.3-Flash 262,144 (GLM_MAX_CTX sets it), gpt-oss-120B "
                          "131,072 (start-up 'context:' line)"),
@@ -429,11 +434,9 @@ ENV_OWNERS = (("QE_DSV4_", DSV4), ("FLASH_", QFN), ("GLM_", GLM), ("GPTOSS_", GP
 # (FLASH_FATAL_BT: the fatal-signal handler of src/gpu_diag.h, installed by every engine's C API since issue #83)
 ENV_SERVER = frozenset({"FLASH_PAR_FALLBACK", "FLASH_DISK_CACHE", "FLASH_DISK_CACHE_GB", "QE_DSV4_LEGACY", "FLASH_FATAL_BT"})
 
-_SEATS = ("seats: Qwen3.8-27B QE_MAX_SEQS, Flash-Next FLASH_MAX_SEQS, gpt-oss GPTOSS_SLOTS, GLM GLM_CONVS, DSV4 --max-active, "
-          "Inkling INK_SLOTS")
-_KVF = "K/V format: Qwen3.8-27B QE_KV_BITS / QE_KV_FP8, Flash-Next and Qwen4-35B-A3B FLASH_KV_BITS, gpt-oss GPTOSS_KV (Inkling: BF16, fixed)"
-_ARCH = ("host-RAM archive: Qwen3.8-27B / gpt-oss / Inkling QE_KV_ARCHIVE_GB, Flash-Next FLASH_KV_ARCHIVE_GB, GLM GLM_ARC_GB "
-         "(else QE_KV_ARCHIVE_GB), DSV4 --archive-gib")
+_SEATS = "QE_MAX_SEQS sets the conversations at once on every model"
+_KVF = "K/V format: Qwen3.8-27B, Flash-Next and Qwen4-35B-A3B QE_KV_BITS, gpt-oss GPTOSS_KV (Inkling: BF16, fixed)"
+_ARCH = "QE_KV_ARCHIVE_GB sets the host-RAM archive on every model"
 ENV = {
     # rows with a note of their own (the prefix rule covers the rest of each namespace)
     "FLASH_KV": Knob({QFN}, note="KV stays in VRAM; KV in host RAM is Flash-Next only"),
@@ -441,12 +444,12 @@ ENV = {
     "FLASH_MAX_SEQS": Knob({QFN}, note=_SEATS),
     "FLASH_KV_BITS": Knob({QFN}, note=_KVF),
     "FLASH_KV_ARCHIVE_GB": Knob({QFN}, note=_ARCH),
-    "FLASH_COMM": Knob({QFN}, note="Qwen3.8-27B: QE_COMM"),
+    "FLASH_COMM": Knob({QFN}, note="QE_COMM is the common name: Qwen3.8-27B, Flash-Next, Qwen4-35B-A3B"),
     "FLASH_PIN_WAIT_S": Knob(QWEN),  # (the 27B's fallback for QE_GPU_LOCK_WAIT_S)
     "GPTOSS_DFLASH": Knob(frozenset(), note="the server ignores it and does not load the drafter (engine tool only)"),
-    # the 27B engine's variables (Flash-Next reads its own FLASH_* names)
-    "QE_MAX_SEQS": Knob({Q27}, note=_SEATS),
-    "QE_KV_BITS": Knob({Q27}, note=_KVF), "QE_KV_FP8": Knob({Q27}, note=_KVF), "QE_KV_SCALES": Knob({Q27}),
+    # the 27B engine's variables; the common names among them (COMMON below) work on the other models too
+    "QE_MAX_SEQS": Knob(ALL, note=_SEATS),
+    "QE_KV_BITS": Knob(QWEN, note=_KVF), "QE_KV_FP8": Knob({Q27}, note=_KVF), "QE_KV_SCALES": Knob({Q27}),
     "QE_KV_SPLIT": Knob({Q27}), "QE_POOL_TOKENS": Knob({Q27}), "QE_SPLIT": Knob({Q27}),
     "QE_YARN": Knob({Q27}, note="Flash-Next: FLASH_YARN; the other models keep their own RoPE"),
     "QE_LSA": Knob({Q27}, note="Latent Sparse Attention is for Qwen3.8-27B only"),
@@ -456,10 +459,10 @@ ENV = {
     "QE_MTP_FILE": Knob({Q27}, note="the engine loads its own MTP head"), "QE_INT8_MTP_FT": Knob({Q27}),
     "QE_ARCH_SUBS": Knob({Q27}), "QE_ARCH_DEMOTE": Knob({Q27}), "QE_ARCH_REPLY": Knob({Q27}),
     "QE_SNAPSHOTS": Knob({Q27}), "QE_PREFIX_GB": Knob({Q27}), "QE_ADMIT_HEADROOM": Knob({Q27}),
-    "QE_ADMIT_BY_LIMIT": Knob({Q27}), "QE_RESERVE_GB": Knob({Q27}), "QE_VRAM_ADAPT": Knob({Q27}),
-    # (GLM: only when GLM_ARC_GB is unset and GLM_ARC is on; a `when` cannot see the other variables)
-    "QE_KV_ARCHIVE_GB": Knob({Q27, GPTOSS, GLM, INK}, note=_ARCH),
-    "QE_COMM": Knob({Q27}, note="Flash-Next: FLASH_COMM"),
+    "QE_ADMIT_BY_LIMIT": Knob({Q27}), "QE_RESERVE_GB": Knob({Q27}, note="Flash-Next and Qwen4-35B-A3B: FLASH_EC_MARGIN_MB, which counts differently"),
+    "QE_VRAM_ADAPT": Knob({Q27}),
+    "QE_KV_ARCHIVE_GB": Knob(ALL, note=_ARCH),
+    "QE_COMM": Knob(QWEN, note="the prefill transfer path of Qwen3.8-27B, Flash-Next and Qwen4-35B-A3B"),
     "QE_P2P": Knob({Q27, QFN, GLM}),
     "QE_STEER": Knob(QWEN | {DSV4, GLM, INK}, note="activation steering is for Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash and Inkling-2-Mini"),
     "QE_STEER_DIR": Knob(QWEN | {DSV4, GLM, INK}), "QE_STEER_DEFAULT": Knob(QWEN | {DSV4, GLM, INK}),
@@ -478,6 +481,141 @@ ENV = {
 }
 
 
+# [common-names] One name per main setting on every model: common name -> (value check, {family: the model's own name}).
+# The engines keep reading their own names; parse_args (server/core/args.py) sets them from the common ones before the
+# engine loads. A family that is not listed reads the common name itself or cannot use it (its ENV row says which).
+# Own name: an environment variable or a command line flag. (own name, convert) where the units differ: the common
+# archive size is in GiB on every model, Flash-Next and GLM count their own in 1e9 bytes.
+def _whole(v):
+    return int(v)
+
+
+def _size(v):
+    f = float(v)
+    if f != f or f in (float("inf"), float("-inf")):
+        raise ValueError(v)
+    return max(0.0, f)
+
+
+def _gib_to_gb(v):
+    return round(v * 1.073741824, 9)
+
+
+COMMON = {
+    "QE_MAX_SEQS": (_whole, {QFN: "FLASH_MAX_SEQS", GPTOSS: "GPTOSS_SLOTS", GLM: "GLM_CONVS", INK: "INK_SLOTS",
+                             DSV4: "--max-active"}),
+    "QE_KV_ARCHIVE_GB": (_size, {QFN: ("FLASH_KV_ARCHIVE_GB", _gib_to_gb), GLM: ("GLM_ARC_GB", _gib_to_gb),
+                                 DSV4: "--archive-gib"}),
+    "QE_KV_BITS": (_whole, {QFN: "FLASH_KV_BITS"}),
+    "QE_COMM": (str, {QFN: "FLASH_COMM"}),
+}
+
+# [common-names] the most conversations each engine is built for (DSV4 has no limit of its own)
+SEATS_MAX = {QFN: 32, GPTOSS: 16, INK: 16, GLM: 64, DSV4: 64}
+COMM_PATHS = ("auto", "p2p", "pull", "push", "ce", "host")  # (comm_select_path, src/common/kernels/comm_probe.cuh)
+
+
+def common_seats(v, family, host):
+    """QE_MAX_SEQS=v (1 to SEATS_MAX): "" = the model's own name may be set to v, it cannot cost the start; else the reason why
+    only the engine knows what fits: its own name stays unset, it chooses its slots, and the scheduler serves at most v
+    of them at once (scheduler.seats_of)."""
+    if family == INK:  # (any set INK_SLOTS lowers the KV pool at which the engine starts to halve its slots)
+        return "the model fits its slots to the free memory"
+    if family == GPTOSS and v > (8 if host["max_ctx"] >= 32768 else 4):
+        return "more slots would come out of the KV pool"
+    if family != QFN or v == 1 or (v <= 16 and not (host["q35"] and host["cards"] <= 2)):
+        return ""  # (GLM, DSV4: time slices, no card memory; Flash-Next: 16 is its smallest automatic choice)
+    want = (18 if host["cards"] == 1 else 16) if v > 16 else 0  # (GiB free, below)
+    gib = host["gib"](want)
+    if gib is None:
+        return "the card's memory size is unknown"
+    total, free = gib
+    if host["q35"] and host["cards"] <= 2 and total < (18 if host["cards"] == 1 else 14):
+        # A set FLASH_MAX_SEQS stops the engine's small-VRAM mode from lowering the count when the load runs out of memory
+        # (exchange_pp_plan.h small_card, small_retry_step)
+        return f"a card of {total:.0f} GiB: what fits is chosen at the load"
+    # above 16: the part without experts needs at most 14.5 GB per card with 32 slots at the lowest context (tp_fixed_need)
+    if v > 16 and not host["ctx_fit"]:
+        return "the context is not fitted to the free memory with FLASH_KV=ram or FLASH_CTX_FIT=0"
+    if v > 16 and (total < 22 or free < want):
+        return f"more than 16 need cards of 22 GiB with {want} GiB free, the smallest has {total:.0f} and {free:.0f}"
+    return ""
+
+
+def common_fit(name, v, family, host):
+    """[common-names] A common name is a wish: it never keeps a model from starting (user 2026-12-19). (value to use, why);
+    value None = the own name stays unset and the model chooses as without the setting; why "" = taken as it is.
+    host: q35, cards, max_ctx, ctx_fit, windows, kv_ram, share (replicas on this machine) and the functions gib(want) = (size, free
+    memory) of the smallest card, waiting a little for `want` GiB free, ram_gib() = the host's memory, both None when unknown."""
+    if name == "QE_MAX_SEQS":
+        if v < 1:
+            return None, "at least 1"
+        top = SEATS_MAX[family]
+        return (top, f"at most {top} on this model") if v > top else (v, "")
+    if name == "QE_KV_BITS" and v not in (4, 8):
+        return None, "this model knows 4 and 8"
+    if name == "QE_COMM" and v != "auto":
+        if v not in COMM_PATHS:
+            return None, "known are " + ", ".join(COMM_PATHS)
+        if host["cards"] >= 4 and host["kv_ram"]:  # (a forced path that fails its check leaves only pp, which has no KV in RAM)
+            return None, "FLASH_KV=ram on 4 cards needs the path that passes the start-up check"
+    if name == "QE_KV_ARCHIVE_GB" and v > 0:
+        if family == QFN and host["windows"]:  # (memory_budget.h pin_cap: a set size is not cut to what the cards may map)
+            return None, "Windows limits the memory the cards may map, the model's host-RAM plan decides"
+        ram = host["ram_gib"]()
+        if ram is not None:  # (the engines' margin, memory_host.h; what else the model pins is known only to its own plan)
+            room = int(max(0.0, ram - max(8.0, 0.05 * ram)) / max(1, host["share"]))
+            if v > room:
+                return (float(room) if room else None), f"the host has {ram:.0f} GiB of RAM" + \
+                    (f" for {host['share']} replicas" if host["share"] > 1 else "")
+    return v, ""
+
+
+def common_settings(family, given, env, host):
+    """[common-names] ({the model's own name: value}, start-up lines, seats) for the common names set in `env`. The model's
+    own name wins when it is set (a flag: when it is in `given`) and is never changed; empty values count as unset.
+    seats: None, or (the most conversations to serve at once, the number to report as wanted, the model's own name, why
+    the engine chooses its slots itself or ""). host: see common_fit."""
+    out, shown, lines, seats = {}, [], [], None
+    model = "Qwen4-35B-A3B" if host["q35"] else MODEL_NAMES[family]
+    for name, (check, own) in COMMON.items():
+        raw = (env.get(name) or "").strip()
+        if not raw or family not in own:
+            continue
+        to, convert = own[family] if isinstance(own[family], tuple) else (own[family], None)
+        flag = to.startswith("--")
+        mine = given.get(to[2:].replace("-", "_")) if flag else (env.get(to) or "").strip() or None
+        if mine is not None:
+            lines.append(f"[settings] {name}={raw} is not used: {to}{' ' if flag else '='}{mine}, this model's own name for "
+                         "the same setting, wins")
+            continue
+        try:
+            if "_" in raw and check is not str:  # (Python reads 1_000, the engines do not)
+                raise ValueError(raw)
+            v = check(raw)
+        except ValueError:
+            lines.append(f"[settings] {name}={raw} is not a {'whole ' if check is _whole else ''}number: ignored")
+            continue
+        want = v
+        v, why = common_fit(name, v, family, host)
+        own_why = common_seats(v, family, host) if name == "QE_MAX_SEQS" and v is not None else ""
+        if own_why:  # (reported once the engine's slots are known: scheduler.Admission)
+            seats = (v, want, to, own_why)
+            continue
+        if why:
+            lines.append(f"[settings] warning: {name}: wanted {raw}, used "
+                         f"{'the automatic choice' if v is None else f'{v:g}'} ({why}); {to} sets it exactly")
+        if v is None:
+            continue
+        if name == "QE_MAX_SEQS":
+            seats = (v, v, to, "")
+        out[to] = convert(v) if convert else v
+        shown.append(f"{name}={raw} -> {to}{' ' if flag else '='}{out[to]}" + (" (GiB -> GB)" if convert else ""))
+    if shown:
+        lines.insert(0, f"[settings] common names for {model}: " + ", ".join(shown))
+    return out, lines, seats
+
+
 def engine_caps(engine, family, grammar, force, vision, tool_tier=None):
     """{capability: bool} of a loaded engine (engine.Engine or an adapter) for the FLAGS / ENV / PARAMS rows. grammar /
     force / vision: the server's own view (grammar tier built, thinking close enforceable, vision encoder loaded)."""
@@ -487,6 +625,8 @@ def engine_caps(engine, family, grammar, force, vision, tool_tier=None):
             "archive": engine.has("archive") and family != DSV4,  # (DSV4: archive_more is a no-op)
             "pause": "qe_pause_for" in fns, "grammar": bool(grammar), "force": bool(force),
             "logprobs": engine.has("logprobs"), "vision": bool(vision), "steering": "qe_set_steering" in fns,
+            "logit_bias": bool(getattr(engine, "bias_mode", "")),
+            "logit_bias_values": getattr(engine, "bias_mode", "") != "ban",  # (no bias at all: the row above says it)
             "tool_tier": bool(grammar if tool_tier is None else tool_tier)}  # (the tool-call mask tier loaded)
 
 
@@ -575,6 +715,11 @@ def _images(body):
     return any(isinstance(m, dict) and has(m.get("content")) for m in body.get("messages") or ())
 
 
+def _bias_values(body):  # (for an engine that can only ban; one without any bias logs the "logit_bias" row alone)
+    lb = body.get("logit_bias")
+    return isinstance(lb, dict) and any(v not in (0, -100) for v in lb.values())
+
+
 def _think_off(body):
     ck = body.get("chat_template_kwargs")
     rs = body.get("reasoning")
@@ -611,7 +756,9 @@ PARAMS = (
     ("images", Knob(cap="vision"), _images, "replaced by a text note (no image input on this server)"),
     ("thinking off", Knob(ALL - {GPTOSS}), _think_off, "gpt-oss always reasons: rendered at reasoning effort low"),
     ("n", Knob(frozenset()), lambda b: b.get("n") not in (None, 1), "ignored: one choice per request"),
-    ("logit_bias", Knob(frozenset()), lambda b: _has(b, "logit_bias"), "ignored"),
+    ("logit_bias", Knob(cap="logit_bias"), lambda b: bool(b.get("logit_bias")), "ignored (the engine cannot bias tokens)"),
+    ("logit_bias values", Knob(cap="logit_bias_values"), _bias_values,
+     "only bans (-100) are applied, every other value is ignored"),
     ("parallel_tool_calls", Knob(frozenset()), lambda b: b.get("parallel_tool_calls") is False,
      "ignored: the model may still call several tools in one reply"),
 )

@@ -38,7 +38,7 @@ What is in this folder
   panel\          the QEngine panel (a small local web app run by python\pythonw.exe)
 
 Models are not included. The panel downloads them; by hand, use the Hugging Face client
-(pip install -U "huggingface_hub[cli]") into the models folder, for example D:\models:
+(pip install -U huggingface_hub) into the models folder, for example D:\models:
   hf download bpx03/Qwen4-35B-A3B-KF4-DenseINT8-QEngine --local-dir D:\models\Qwen4-35B-A3B-KF4-DenseINT8-QEngine
   hf download bpx03/Qwen3.8-Flash-Next-QEngine --local-dir D:\models\Qwen3.8-Flash-Next-QE-INT4
   hf download RedHatAI/Qwen3.8-27B-INT4 --local-dir D:\models\Qwen3.8-27B-INT4

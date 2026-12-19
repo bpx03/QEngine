@@ -11,7 +11,7 @@ import app  # noqa: E402
 
 class FakeEngine:
     """Pool of `pool` tokens and `nslots` slots; active = {slot: (tokens, admitted at, prefilling)}. pause_for pauses as
-    qe_pause_for does (src/pool_order.h): decoding sequences, never a prefill, the most recently admitted first,
+    qe_pause_for does (src/common/kv_order.h): decoding sequences, never a prefill, the most recently admitted first,
     whatever their class; nothing when that cannot make the request fit."""
 
     def __init__(self, pool, nslots=4):
@@ -90,6 +90,29 @@ check("aging: 50K waiting 12 s (key 2000) before a fresh 1K one (key 1000)? no: 
 q = [job(5000, waited=2), job(1000)]
 g, adm = gen(e, q)
 check("aging: 5K waiting 2 s (key -3000) before a fresh 1K", adm.admit_next(NOW, []), 0)
+
+print("[common-names] QE_MAX_SEQS below the engine's slots: an admission cap")
+import contextlib  # noqa: E402
+import io  # noqa: E402
+for wish, slots, running, pref, want, line in (
+        (2, 4, 1, 0, 0, "at most 2 conversations"), (2, 4, 2, 0, None, "at most 2"), (2, 4, 1, 1, None, "at most 2"),
+        (2, 4, 0, 1, 0, "at most 2"), (1, 4, 0, 0, 0, "at most 1"), (4, 4, 3, 0, 0, "at most 4"),
+        (32, 16, 5, 0, 0, "wanted 32, used 16, the automatic choice"), (None, 4, 3, 0, 0, "")):
+    e = FakeEngine(10 ** 6, nslots=slots)
+    e.slots = [10 ** 6] * slots
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        g, adm = gen(e, [job(1000)], long_share=0.5, prefill_chunk=2048, prefill_chunk_idle=4096,
+                     seats_wish=wish and (wish, wish, "FLASH_MAX_SEQS", "why"))
+        adm.multi = True
+        got = adm.admit_next(NOW, [job(500) for _ in range(pref)], running)
+    check(f"wish {wish}, {slots} slots, {running} decoding + {pref} in prefill", got, want)
+    check("... seats", adm.seats, min(wish or slots, slots))
+    check("... one line", [x for x in buf.getvalue().splitlines() if x.startswith("[settings]") and line in x] != [], bool(line))
+e = FakeEngine(1000, nslots=4)
+e.slots, e.active = [1000] * 4, {0: (500, 1, False), 1: (400, 2, False)}
+g, adm = gen(e, [job(800, waited=60)], seats_wish=(2, 2, "FLASH_MAX_SEQS", "why"))
+check("at the cap nothing is paused for a waiting request", (adm.admit_next(NOW, [], 2), e.calls), (None, []))
 
 print("backfill: a request that does not fit no longer blocks the queue")
 e = FakeEngine(100000)

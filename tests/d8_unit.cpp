@@ -49,7 +49,7 @@
 // Worker::mm4 and its state are private: the test drives the real inline code (every system header is included above,
 // so the redefinition reaches only the engine's own headers)
 #define private public
-#include "model.h"
+#include "models/q27/engine_worker.h"
 #undef private
 
 #define EXPECT(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)

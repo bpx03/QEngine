@@ -7,13 +7,13 @@ Back to the [README](../../README.md). Settings for every model: [common setting
 model (288 routed experts per layer, 8 active) on three 24 GB cards plus about 192 GB of host RAM, with the experts in
 host RAM and a CPU expert lane next to the cards, MTP drafts, 262K context.
 
-**Weights**: my INT4 quant: routed experts and KDA layers INT4. Headline speed and quality: the [model table](../../README.md#models).
+**Weights**: my INT4 quant: routed experts and KDA layers INT4. Headline speed and quality: the [headline numbers](../benchmarks.md#headline-numbers).
 
 ## How it runs
 
 Z.ai's GLM-5.3-Flash: 45 layers, 288 routed experts per layer (8 active per token) plus a shared expert, attention
 layers with a sparse indexer for long prompts next to KDA linear-attention layers, and one MTP layer. QEngine runs it
-on three 24 GB cards plus host RAM, with its own engine (`src/glm`): the experts used most often sit in VRAM, the full
+on three 24 GB cards plus host RAM, with its own engine (`src/models/glm`): the experts used most often sit in VRAM, the full
 set in pinned host RAM, and the rest of a step's experts run on the CPU next to the cards. It runs in the same
 server and API as the other models, with the limits listed below.
 
@@ -27,7 +27,7 @@ original weights do not load. About 186 GB:
     server/run.sh 8080 --model models/GLM-5.3-Flash-INT4-QEngine
 
 The server recognises the model from `config.json` (`model_type` `glm5_next`) and loads the GLM engine
-(`build/libqglm.so`, built by the normal CMake build when `src/glm` is in the tree; the Docker image has it). The MTP
+(`build/libqglm.so`, built by the normal CMake build when `src/models/glm` is in the tree; the Docker image has it). The MTP
 draft vocabulary and the expert prior (`tools/glm/draft_vocab_49k.i32`, `tools/glm/expert_prior_gen.f32`) are read
 from next to the library (`<root>/build/libqglm.so` -> `<root>/tools/glm/`); without them the engine still runs, with
 the full drafter head and an empty expert cache at start (a start-up line says so). The chat template is the model's
@@ -116,7 +116,7 @@ The [common settings](../advanced.md#common-settings) apply (`--max-ctx`, `--dev
 | `--devices` / `QE_DEVICES` | every visible card | the cards: one to four (of more, the first four; four since 2.2, untested by me; one card holds every dense weight, VRAM permitting) |
 | `--split` | `704,640,704` (4 cards: `512,512,512,512`) | routed expert columns per card, multiples of 64 summing to 2048, one value per card; by default the 640 goes to the card with the least free VRAM |
 | `GLM_PF_SLICE_MS` | `1000` | host slice of a prefill in ms (progress and cancel between slices); `0` = the whole prompt in one call |
-| `GLM_CONVS` | `8` | conversations served at once (time-sliced, exact); `1` = one at a time, the others wait in the queue |
+| `QE_MAX_SEQS` (or `GLM_CONVS`) | `8` | conversations served at once (time-sliced, exact); `1` = one at a time, the others wait in the queue |
 | `GLM_SLICE_MS` / `GLM_SLICE_X` | `2000` / `8` | a reply's turn while others wait: at least this many ms and this many times the measured switch cost (park + resume) |
 | `GLM_PREEMPT_MS` | the slice | how long the running reply decodes before a new prompt's prefill parks it |
 | `GLM_PF_CANCEL_MID` | `1` | `0` = a cancel waits for the next prefill window start (the older rule) |

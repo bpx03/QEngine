@@ -673,7 +673,7 @@ def check_window_pool():
 
 
 def check_ngram_file():
-    """[pr56-ngram-q6] the replica router shares the n-gram file the engine pins (src/flash/ngram_fmt.h ngram_fmt_env)."""
+    """[pr56-ngram-q6] the replica router shares the n-gram file the engine pins (src/models/qfn/format_ngram.h ngram_fmt_env)."""
     import tempfile
     import replica
     with tempfile.TemporaryDirectory() as d:
@@ -690,7 +690,61 @@ def check_ngram_file():
     print("  replica n-gram share: the engine's table pick (int8 > q6 > q5 > q4g32, FLASH_NGRAM forces one)")
 
 
+def check_seat_cap():
+    """[common-names] QE_MAX_SEQS=1 on an engine that made 4 slots: the scheduler loop serves one request at a time, the
+    others wait and are answered; /v1/models, /props and the ready line show 1."""
+    import threading
+    from core import generator, scheduler
+    so = os.path.join(TMP, "mock_cap.so")
+    subprocess.check_call(["gcc", "-O2", "-shared", "-fPIC", "-o", so, os.path.join(HERE, "mock_engine.c")])
+    args = app.parse_args(["--model", FLASH, "--engine-lib", so, "--metrics-port", "0",
+                           "--stats-file", os.path.join(TMP, "stats_cap.json")])
+    args.seats_wish = (1, 1, "FLASH_MAX_SEQS", "test")
+    tok, _, _ = args.profile.tokenizer()
+    script = os.path.join(TMP, "script_cap.txt")
+    with open(script, "w") as f:
+        f.write(",".join(map(str, tok.encode("One two three four five six seven eight.<|im_end|>", add_special_tokens=False).ids)) + "\n")
+    seen = []
+    init, admit = generator.Engine.__init__, scheduler.Admission.admit_next
+
+    def four_slots(self, *a, **k):
+        init(self, *a, **k)
+        self.slots = [self.max_t] * 4
+
+    def noted(self, now, prefills, decoding=0):
+        i = admit(self, now, prefills, decoding)
+        seen.append((decoding + len(prefills), bool(self.g.queue), i is not None))
+        return i
+    env = dict(os.environ)
+    generator.Engine.__init__, scheduler.Admission.admit_next = four_slots, noted
+    try:
+        os.environ.update(QE_MOCK_SCRIPT=script, QE_MOCK_LOG=os.path.join(TMP, "log_cap.txt"), QE_MOCK_STEP_MS="20")
+        gen = app.Generator(args)
+        c = TestClient(app.build_app(gen, args))
+        assert len(gen.engine.slots) == 4
+        assert c.get("/v1/models").json()["data"][0]["max_num_seqs"] == 1 and c.get("/props").json()["total_slots"] == 1
+        assert "max seats 1," in app.ready_line_of(gen, args)
+        out = []
+
+        def ask(n):
+            r = c.post("/v1/chat/completions", json={"model": "x", "max_tokens": 50, "reasoning_effort": "none",
+                                                     "messages": [{"role": "user", "content": f"hi {n}"}]}).json()
+            out.append(r["choices"][0]["message"]["content"])
+        ts = [threading.Thread(target=ask, args=(n,)) for n in range(4)]
+        [t.start() for t in ts]
+        [t.join(60) for t in ts]
+    finally:
+        generator.Engine.__init__, scheduler.Admission.admit_next = init, admit
+        os.environ.clear()
+        os.environ.update(env)
+    assert out == ["One two three four five six seven eight."] * 4, out
+    assert sum(took for _, _, took in seen) == 4 and all(running == 0 for running, _, took in seen if took), seen
+    assert any(running == 1 and waiting and not took for running, waiting, took in seen), seen
+    print("  QE_MAX_SEQS=1 on 4 slots: 4 of 4 parallel requests answered, one at a time; limits and ready line show 1")
+
+
 def main():
+    check_seat_cap()
     check_ngram_file()
     check_window_pool()
     check_disk_cache_flag()

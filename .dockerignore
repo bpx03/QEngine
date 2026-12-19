@@ -1,7 +1,7 @@
 # only what the image needs: CMakeLists.txt, src/, server/, vectors/, tools/flash_kl_ref.py, tools/qengine_convert.py,
 # tools/import_checkpoint.py, tools/qformats/ (the converter), requirements.txt, LICENSE, VERSION, data/dsv4/,
-# tools/glm/draft_vocab_49k.i32, tools/glm/expert_prior_gen.f32; tests/ and requirements-dev.txt for the test
-# stage only (docker build --target test .)
+# tools/glm/draft_vocab_49k.i32, tools/glm/expert_prior_gen.f32; tests/, requirements-dev.txt
+# and tools/dsv4/gguf_set.py for the test stage only (docker build --target test .)
 *
 !CMakeLists.txt
 !src/
@@ -17,6 +17,7 @@
 !LICENSE
 !VERSION
 !data/dsv4/
+!tools/dsv4/gguf_set.py
 !tools/glm/draft_vocab_49k.i32
 !tools/glm/expert_prior_gen.f32
 **/__pycache__

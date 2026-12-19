@@ -1,8 +1,8 @@
-// CPU-only unit test of the pipeline-parallel planner (src/flash/pp_plan.h): FLASH_PAR parsing, the N-stage layer
+// CPU-only unit test of the pipeline-parallel planner (src/models/qfn/exchange_pp_plan.h): FLASH_PAR parsing, the N-stage layer
 // partition, FLASH_PP_LAYERS, the micro-batch choice, the decode groups. With --table it prints the per-card memory
 // budgets and the partitions of (TP, mode A, mode B for 2..8 cards).
 //   g++ -std=c++20 -O2 -Isrc tests/qfn_pp_plan_unit.cpp -o /tmp/pp_unit && /tmp/pp_unit [--table]
-#include "flash/pp_plan.h"
+#include "models/qfn/exchange_pp_plan.h"
 
 #include <cstdio>
 #include <cstring>
@@ -277,13 +277,16 @@ static void r2fix_common_rows() {
         EXPECT(stopped && retry == 8 && attempts[0] == 9 && attempts[1] == 9);
     }
     // (review M1 / L7) the release list: every host staging buffer alloc_staging makes (pinned / mapped rows) is given back by
-    // release_failed_load. Reads src/flash/flash.cu next to this file (skipped when the source is not there)
+    // release_failed_load. Reads the two flash.cu pieces that hold them (src/models/qfn/prefill_batch.cuh, tier_cache.cuh) next to
+    // this file (skipped when the sources are not there)
     {
         std::string self = __FILE__;
         const size_t at = self.rfind("tests/");
-        const std::string src = read_file((at == std::string::npos ? std::string() : self.substr(0, at)) + "src/flash/flash.cu");
+        const std::string root = at == std::string::npos ? std::string() : self.substr(0, at);
+        const std::string st_src = read_file(root + "src/models/qfn/prefill_batch.cuh"), rel_src = read_file(root + "src/models/qfn/tier_cache.cuh");
+        const std::string src = st_src.empty() || rel_src.empty() ? std::string() : st_src + rel_src;
         if (src.empty()) {
-            printf("release list check: src/flash/flash.cu not found next to %s, skipped\n", __FILE__);
+            printf("release list check: src/models/qfn/prefill_batch.cuh / tier_cache.cuh not found next to %s, skipped\n", __FILE__);
         } else {
             auto body = [&](const std::string& head) {
                 const size_t a = src.find(head);
@@ -831,6 +834,25 @@ int main(int argc, char** argv) {
             EXPECT(!wide_slots(true, 2, 15.6, true, false) && !wide_slots(true, 2, 23.6, false, false) && !wide_slots(true, 2, 23.6, true, true));
             EXPECT(wide_slots(true, 2, 22.0, true, false) && !wide_slots(true, 2, 21.99, true, false));  // (review nit: the boundary)
             EXPECT(!wide_slots(true, 2, 23.6, true, false, true));  // (review M3) a mixed-replica worker keeps 16 slots
+            // [qfn-hiconc-def] Flash-Next: 32 slots on 3 cards >= 22 GiB with TP decode, no FLASH_MAX_SEQS / replica; 1-2 cards 16
+            EXPECT(wide_slots(false, 3, 23.6, true, false) == 32 && wide_slots(false, 3, 23.6, true, false, false, 1048576) == 32);
+            EXPECT(!wide_slots(false, 3, 21.99, true, false) && !wide_slots(false, 3, 23.6, false, false) && !wide_slots(false, 3, 23.6, true, true));
+            EXPECT(!wide_slots(false, 3, 23.6, true, false, true) && !wide_slots(false, 1, 23.6, true, false));
+            EXPECT(!wide_slots(false, 2, 23.6, true, false) && !wide_slots(false, 4, 23.6, true, false));  // (review L8) 2 / 4 cards: 16
+            // [det-2card] D3 off on 2 cards (FLASH_PP_CP=0, or a switch that keeps its trunk off: FLASH_DETERMINISTIC=1, ...):
+            // the default takes plain TP2, not the layer-pipeline stages; only FLASH_PAR=pp_prefill FLASH_PP_CP=0 asks for those
+            const char* const det = "FLASH_DETERMINISTIC=1";
+            EXPECT(d3_off_tp2(Par::AUTO, 2, false, true, true, det) && d3_off_tp2(Par::PP_PREFILL, 2, false, true, true, det));
+            EXPECT(d3_off_tp2(Par::AUTO, 2, false, true, false, nullptr) && d3_off_tp2(Par::AUTO, 2, false, true, false, det));
+            EXPECT(!d3_off_tp2(Par::PP_PREFILL, 2, false, true, false, nullptr) && !d3_off_tp2(Par::PP_PREFILL, 2, false, true, false, det));
+            for (Par q : {Par::AUTO, Par::PP_PREFILL}) {
+                EXPECT(!d3_off_tp2(q, 2, false, true, true, nullptr));  // (no switch: D3 as before)
+                for (int nc : {0, 1, 3, 4}) EXPECT(!d3_off_tp2(q, nc, false, true, true, det));
+                EXPECT(!d3_off_tp2(q, 2, true, true, true, det) && !d3_off_tp2(q, 2, false, false, true, det));  // (KV in RAM; no peer access)
+            }
+            for (Par q : {Par::TP, Par::PP, Par::PPTP}) EXPECT(!d3_off_tp2(q, 2, false, true, true, det) && !d3_off_tp2(q, 2, false, true, false, nullptr));
+            EXPECT(batch_buf_rows(4096, 2048) == 6144 && batch_buf_rows(8192, 2048) == 10240 && batch_buf_rows(8193, 2048) == 12288);
+            EXPECT(batch_buf_rows(0, 512) == 1024 && batch_buf_rows(8192, 512) == 8704 && batch_buf_rows(1 << 20, 512) == 32 * 512);
             EXPECT(small_par_override(Par::PP, true) == Par::TP && small_par_override(Par::PP, false) == Par::PP);
             EXPECT(small_par_override(Par::TP, true) == Par::TP && small_par_override(Par::PP_PREFILL, true) == Par::PP_PREFILL);
             EXPECT(dfl_default_of(false, false) == 1 && dfl_default_of(true, false) == 0 && dfl_default_of(true, true) == 1);

@@ -3,7 +3,7 @@
 // vs layers.10.) keep theirs; off = nothing dropped. Residency is read with mincore (the file is our own, so the kernel
 // answers truthfully; a dropped group is checked as < half resident: pages still in a per-CPU LRU batch are skipped by
 // POSIX_FADV_DONTNEED). ctest
-#include "safetensors.h"
+#include "common/load_safetensors.h"
 
 #include <fcntl.h>
 #include <sys/mman.h>

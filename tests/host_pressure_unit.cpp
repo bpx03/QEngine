@@ -2,7 +2,7 @@
 // stage escalation, recovery hysteresis and the flap back-off on fake readings, a simulated engine under a RAM hog, and the
 // monitor thread on fake /proc files (QE_MEMP_PSI_FILE, QE_MEMP_VMSTAT_FILE, QE_MEMAVAIL_GB=@file). Built and run by
 // tests/test_env.py and ctest.
-#include "host_pressure.h"
+#include "common/memory_pressure.h"
 
 #include <cstdio>
 #include <cstdlib>

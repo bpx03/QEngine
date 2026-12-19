@@ -1,0 +1,109 @@
+"""ChatFormat: the interface every chat format implements (formats/__init__.py looks them up).
+
+Prompt side (formats.of_profile(profile)):
+  render(gen, r_msgs, r_tools, kw, guard, guard_think) -> prompt text (Generator.prompt; may set kw["enable_thinking"]
+      and guard["think"] for the loop guard's thinking turn, on the caller's dicts)
+  prepare(messages) -> messages rewritten for the model's own template (before --merge-system / --drop-empty-turns)
+Reply side (formats.active(), TOOL_FORMAT):
+  Parser                     streaming split of a reply into reasoning / content / tool text (feed(text, final, promote))
+  parse_calls(text, tools, ended)   tool calls [{"name", "arguments"}] of the tool text; ended: the model ended the
+                             reply itself (not max_tokens, a stop string, ...), so broken closers may be repaired
+  split_cut(parser)          (the complete calls, the call left open) of the tool text of a reply that was cut
+  plain(tool_text)           a tool text none of whose calls parsed, as client text
+  marks(tok)                 {token id: marked text} of control tokens beyond the tokenizer's tags (Detok)
+  think_ids(tok, default)    the thinking-budget token ids (ThinkIds unless the format has its own)
+  CALL_TOKEN                 the token that opens a call (tool_choice none without masks ends the reply there)
+  tier()                     the tool_choice mask tier class
+  structured(tok, c)         a format's change to a structured-output constraint (default: none)
+  answer_call(job)           (answer text, made a tool call) of a whole marked reply (Job.answer_call)
+The defaults below are the Qwen / <tool_call>-token behaviour the server had for every format without its own rule.
+"""
+from content_markers import OUT_MARK, mark, unmark
+from features import tool_choice
+
+
+class ChatFormat:
+    name = ""
+    Parser = None
+    CALL_TOKEN = "<tool_call>"
+    CALL_TAGS = ("<tool_call>", "</tool_call>")  # around one call ...
+    CALL_TEXT = False                            # ... written as plain text, not as control tokens
+    VALUE_TAGS = ("<parameter=", "</parameter>")  # around one value in it
+    CALL_ENDS = ("</function>", "</tool_call>")  # a client stop string that holds one can end a call (whole_at_stop)
+
+    # ---- prompt side
+    def render(self, gen, r_msgs, r_tools, kw, guard, guard_think):
+        raise NotImplementedError
+
+    def prepare(self, messages):
+        return messages
+
+    # ---- reply side
+    def parse_calls(self, text, tools, ended=False):
+        raise NotImplementedError
+
+    def split_cut(self, parser):
+        return self.split_open(parser.tool_text)
+
+    def split_open(self, t):
+        """(the complete calls, the rest from the first call that is not) of a text that was cut. A call is complete at its
+        closing token, and only when each value opened in it is closed and nothing but the next call follows: a file that
+        quotes closing tags has them inside an open value, with more of its text after them. The price, in a cut reply: a
+        call whose tags do not balance (a forgotten closing tag, a quoted opening one) or that prose follows is not
+        complete, nor are the calls after it. Not seen: a cut right after quoted tags that balance the open value."""
+        call, end = self.CALL_TAGS
+        if OUT_MARK in t and not self.CALL_TEXT:
+            call, end = mark(call), mark(end)
+        pos = 0
+        while True:
+            s = t.find(call, pos)
+            if s < 0:
+                return t, ""
+            e = t.find(end, s)
+            if e < 0 or not self.values_closed(t[s:e]):
+                return t[:s], t[s:]
+            pos = e + len(end)
+            rest = t[pos:].lstrip()
+            while rest.startswith(end):  # (a loop of closing tokens after the call)
+                rest = rest[len(end):].lstrip()
+            if not self.call_follows(rest, call):
+                return t[:s], t[s:]
+
+    def call_follows(self, rest, call):
+        """After a call's closing token (rest: without leading whitespace): nothing more, or the next call."""
+        return rest.startswith(call) or not rest
+
+    def values_closed(self, call):
+        call = unmark(call)
+        return call.count(self.VALUE_TAGS[0]) == call.count(self.VALUE_TAGS[1])
+
+    def whole_at_stop(self, text_mk, stop):
+        """The client's stop string is the end of a call itself (it begins with a closing tag and holds the call's own), and
+        with it every value is closed: the call the reply was cut in is complete. (Not seen: such a stop string that hit the
+        same tags quoted in a value.)"""
+        part = self.split_open(text_mk.rsplit(mark("</think>"), 1)[-1])[1]
+        return (bool(part) and stop.lstrip().startswith("</") and any(x in stop for x in self.CALL_ENDS)
+                and self.values_closed(part + stop))
+
+    def plain(self, tool_text):
+        return unmark(tool_text)
+
+    def marks(self, tok):
+        return {}
+
+    def think_ids(self, tok, default):
+        return default
+
+    def tier(self):
+        return tool_choice.Tier
+
+    def structured(self, tok, c):
+        pass
+
+    def answer_call(self, job):
+        """The reply's answer (marked text: after the real </think>, before the first real tool call) and whether the
+        reply made a tool call: a real <tool_call> token, not the text (review L3)."""
+        ans = job.text_mk
+        if mark("</think>") in ans:
+            ans = ans.split(mark("</think>"), 1)[1]
+        return ans.split(mark("<tool_call>"), 1)[0], mark("<tool_call>") in job.text_mk

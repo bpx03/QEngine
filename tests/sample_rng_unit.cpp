@@ -1,9 +1,9 @@
-// CPU unit test of the sampling random numbers (src/kernels/sample_rng.h, the code the kernels run): no two draws share a
+// CPU unit test of the sampling random numbers (src/common/kernels/sample_rng.h, the code the kernels run): no two draws share a
 // hash input across steps, rows and salts, including the 17 verify rows of a 16-draft lookup and the global rows of a batched
 // step, up to the top of the counter range; the values are uniform and adjacent steps are uncorrelated. Also shows the old
 // counter * 64 input failing (the reason for the change).
 // Built by CMake (ctest) or: g++ -std=c++17 -O2 -Isrc tests/sample_rng_unit.cpp -o /tmp/sru && /tmp/sru
-#include "kernels/sample_rng.h"
+#include "common/kernels/sample_rng.h"
 
 #include <algorithm>
 #include <cmath>

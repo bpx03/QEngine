@@ -1,8 +1,8 @@
-// CPU-only unit test of the host-RAM budget at boot (src/host_budget.h). Built and run by tests/test_env.py.
+// CPU-only unit test of the host-RAM budget at boot (src/common/memory_budget.h). Built and run by tests/test_env.py.
 // MemTotal 64 / 92 / 128 / 251 GiB, 2 and 3 cards, both models; on the 251 GiB host (our box: 263,356,892 kB) the plan
 // must be today's defaults exactly. QE_HOST_BUDGET_TABLE=1 prints the table.
-#include "host_budget.h"
-#include "host_mem.h"
+#include "common/memory_budget.h"
+#include "common/memory_host.h"
 
 #include <cstdio>
 #include <cstdlib>

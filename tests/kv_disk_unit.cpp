@@ -1,6 +1,6 @@
-// CPU test of the Flash-Next disk cache file format and writer (src/flash/kv_disk.h): round trip, every refusal, write failures,
+// CPU test of the Flash-Next disk cache file format and writer (src/models/qfn/kv_disk.h): round trip, every refusal, write failures,
 // replaced and cancelled jobs. No GPU. A file that fails any of these must never reach a restore.
-#include "flash/kv_disk.h"
+#include "models/qfn/kv_disk.h"
 
 #include <signal.h>
 #include <stdio.h>

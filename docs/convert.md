@@ -30,7 +30,7 @@ The file formats themselves are in [Checkpoint formats](formats.md).
 | `convert` of a Flash-Next or Qwen4 W4A16 export (exact) | Linux | numpy, torch, a QEngine build (`build/qe_w8q` for `qfn:d2`) |
 | `calib fetch`, `calib build` | any | numpy, tokenizers (`calib build`) |
 | `convert --mode quality`, `report`, `assets` | Linux (Windows: WSL) | the reference venv below; `report` also a QEngine build (`build/flash_run_q35`, `server/run.sh`) and one GPU |
-| `hf download` (the examples) | any | `pip install -U "huggingface_hub[cli]"` |
+| `hf download` (the examples) | any | `pip install -U huggingface_hub` |
 
 The reference venv holds torch, transformers with the Qwen4 modules, tokenizers and safetensors:
 

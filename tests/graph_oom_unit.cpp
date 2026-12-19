@@ -1,5 +1,5 @@
-// CPU-only unit test of the graph-instantiate OOM policy (src/flash/graph_oom.h). Built and run by tests/test_env.py.
-#include "flash/graph_oom.h"
+// CPU-only unit test of the graph-instantiate OOM policy (src/models/qfn/memory_graph.h). Built and run by tests/test_env.py.
+#include "models/qfn/memory_graph.h"
 
 #include <cstdio>
 

@@ -14,6 +14,8 @@
 // -DMOCK_BAN (with -DMOCK_GRAMMAR) adds qe_ban_tokens ([tool-choice-ban]): an unconstrained step (and the first token)
 // that reaches a banned script token emits QE_MOCK_MASK (the end token) in its place and ends there; the log gets
 // "B <n>" for every call (n banned ids, 0: cleared).
+// -DMOCK_BIAS adds qe_logit_bias ([logit-bias]): a banned script token (<= -100) is skipped, the script goes on with its next
+// one; the log gets "J <n> <id>:<value> ..." (the first 8 entries) for every call.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,7 +34,12 @@ typedef struct {
     int con, ncon, stepc;
 #endif
 #ifdef MOCK_BAN
-    int ban[8], nban;
+    unsigned char ban[248320];
+    int nban;
+#endif
+#ifdef MOCK_BIAS
+    unsigned char skip[248320];
+    int nskip;
 #endif
 } Mock;
 
@@ -45,9 +52,7 @@ static void push(Mock* m, int t) {
 }
 #ifdef MOCK_BAN
 static int banned(const Mock* m, int t) {
-    for (int i = 0; i < m->nban; i++)
-        if (m->ban[i] == t) return 1;
-    return 0;
+    return t >= 0 && t < 248320 && m->ban[t];
 }
 #endif
 
@@ -123,8 +128,11 @@ int qe_start3(void* e, const int* ids, int n, int k, unsigned long long affinity
         return t;
     }
 #endif
-    push(m, m->replies[m->cur][0]);
-    return m->replies[m->cur][0];
+#ifdef MOCK_BIAS
+    while (m->nskip && m->rpos < m->rlen[m->cur] && m->skip[m->replies[m->cur][m->rpos - 1]]) m->rpos++;
+#endif
+    push(m, m->replies[m->cur][m->rpos - 1]);
+    return m->replies[m->cur][m->rpos - 1];
 }
 #ifdef MOCK_GRAMMAR
 #define MOCK_WORDS ((248320 + 31) / 32)
@@ -188,6 +196,9 @@ int qe_spec_step(void* e, int* out) {
     if (m->limit > 0 && want > m->limit) want = m->limit;
     int c = 0;
     for (; c < want; c++) {
+#ifdef MOCK_BIAS
+        while (m->nskip && m->rpos < m->rlen[m->cur] - 1 && m->skip[r[m->rpos]]) m->rpos++;
+#endif
         int t = m->rpos < m->rlen[m->cur] ? r[m->rpos++] : r[m->rlen[m->cur] - 1];
 #ifdef MOCK_BAN
         if (m->nban && banned(m, t)) {  // the banned token never comes: the reply ends with the end token there
@@ -207,6 +218,9 @@ int qe_last_reused(void* e) { return ((Mock*)e)->reused; }
 int qe_last_slot(void* e) { (void)e; return 0; }
 void qe_release(void* e, int slot) {
     (void)slot;
+#ifdef MOCK_BIAS
+    ((Mock*)e)->nskip = 0;
+#endif
 #ifdef MOCK_BAN
     ((Mock*)e)->nban = 0;  // (the engines: qe_release and the next qe_start_begin clear it)
 #endif
@@ -231,6 +245,23 @@ double qe_warmup(void* e, int modes) { (void)e, (void)modes; return 0.0; }
 void qe_reset(void* e) { ((Mock*)e)->nseq = 0; }
 #endif
 
+#ifdef MOCK_BIAS
+int qe_logit_bias(void* e, int slot, const int* ids, const float* vals, int n) {
+    Mock* m = e;
+    (void)slot;
+    if (getenv("QE_MOCK_BIAS_REFUSE")) return 0;
+    memset(m->skip, 0, sizeof(m->skip));
+    m->nskip = 0;
+    if (m->log) fprintf(m->log, "J %d", n);
+    for (int i = 0; i < n; i++) {
+        if (m->log && i < 8) fprintf(m->log, " %d:%g", ids[i], vals[i]);
+        if (vals[i] <= -100.f) m->skip[ids[i]] = 1, m->nskip++;
+    }
+    if (m->log) fprintf(m->log, "\n"), fflush(m->log);
+    return 1;
+}
+#endif
+
 #ifdef MOCK_GRAMMAR
 unsigned* qe_mask_buffer(void* e, int slot) {
     Mock* m = e;
@@ -252,7 +283,8 @@ void qe_ban_tokens(void* e, int slot, const int* ids, int n) {
     Mock* m = e;
     (void)slot;
     m->nban = 0;
-    for (int i = 0; i < n && m->nban < 8; i++) m->ban[m->nban++] = ids[i];
+    memset(m->ban, 0, sizeof(m->ban));
+    for (int i = 0; i < n; i++) m->ban[ids[i]] = 1, m->nban++;
     if (m->log) fprintf(m->log, "B %d\n", n), fflush(m->log);
 }
 #endif

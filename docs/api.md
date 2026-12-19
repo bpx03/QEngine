@@ -1,6 +1,6 @@
 # API and serving behaviour
 
-Back to the [README](../README.md). What each model supports: [Feature matrix](../README.md#feature-matrix).
+Back to the [README](../README.md). What each model supports: [Feature matrix](features.md).
 
 ## API
 
@@ -32,8 +32,8 @@ context overflow.
 
 **Tool calls**: OpenAI `tools` and Anthropic `tool_use` / `tool_result`. Tools are rendered sorted by name with
 sorted JSON keys, so a client that reorders the same tools keeps the prompt cache (`--sort-tools 0`: the client's
-order). The chat template is `server/templates/qwen38_syssafe.jinja` (the model's template, accepting several leading
-system messages). `--template` replaces it. A reply starts as reasoning only if the template's generation prompt opens
+order). The chat template is `server/templates/qwen38_syssafe.jinja` (a modified version of the model's template,
+accepting several leading system messages). `--template` replaces it. A reply starts as reasoning only if the template's generation prompt opens
 `<think>`: with a custom template that does not, a model reasoning without writing the tag shows that text in `content`,
 followed by a literal `</think>`. Since 1.3.6 a `<tool_call>` that does not parse as a call (prose inside the tag,
 broken markup), or a call that `tool_choice` filters out, reaches the client as plain text in `content`, streamed or
@@ -42,7 +42,26 @@ not, on both APIs, instead of an empty reply. Since 2.1.0 a non-string argument 
 null, array, object); JSON values parse as before, and parameters declared `string` are never converted. Since 2.2.0 a
 parameter tag the model writes without its closing `>` (`<parameter=usd` followed by a newline) is read as
 `<parameter=usd>` when `usd` is a parameter the tool declares (with no declared parameters: a plain identifier), and
-the log shows `TOOL_PARAM_REPAIRED`; well-formed calls parse as before.
+the log shows `TOOL_PARAM_REPAIRED`; well-formed calls parse as before. When the call's closing markup is broken
+after its last complete parameter (`</function` without `>`, a stray `</` before the closer, or the reply ending on `<`
+or `<parameter`), the parameters before it are kept and the log shows `TOOL_CLOSE_REPAIRED`; before, such a call
+arrived with no arguments. This holds only for a reply the model ended itself: in a reply cut by `max_tokens`, a stop
+string or the context end such a parameter stays missing, so a cut call never runs with a shortened value this way.
+
+**A reply cut inside a tool call** (`max_tokens`, the end of the context or of the KV memory, the repetition guard) ends
+with `finish_reason: "length"` (Anthropic `stop_reason: "max_tokens"`), for every model, streamed or not. The unfinished
+call is not returned as a tool call, so a client cannot run a file write with half of the file: when it is the reply's
+only call, its raw text is in `content`; after complete calls it is dropped. Calls that were complete before the cut are
+returned as usual, with the same `length` / `max_tokens` reason; a call counts as complete when its tags are closed and
+only further calls follow it, not other text. The log shows `TOOL_CALL_CUT`. Send the request again
+with a higher `max_tokens` to get the whole call. A client stop sequence that matches inside a call's arguments also
+leaves no call; the reason is then `stop` (`end_turn`), or `tool_calls` (`tool_use`) when complete calls came before it. A
+model that ends its reply itself but forgets a closing tag still gets its call returned.
+Until 2.4 a cut reply with complete calls ended with `tool_calls` (`tool_use`). Claude Code, opencode and loops that run whatever
+is in `tool_calls` go on as before; a loop that runs tools only when the reason is `tool_calls` stops there, so let it test
+for the calls instead. Known limit: when an argument itself contains a call's closing tags (a file about tool calls) and
+the reply is cut right after them, the cut call cannot be told from a complete one and is returned with the shortened value,
+with the reason `length`.
 
 **`tool_choice`** on both APIs: `auto` (default), `none` (Anthropic `{"type": "none"}`: the tools stay in the prompt, the
 tool-call token is masked, so the model answers in text), `required` (Anthropic `any`) and a named function (OpenAI
@@ -66,13 +85,28 @@ penalty 1.5. `--temperature`, `--top-p`, `--top-k`, `--min-p` and `--presence-pe
 value in the request wins. Only a missing value takes the default; `0` is a value (also in the Anthropic API):
 `top_k: 0` means no top-k cut (27B, Flash-Next and DeepSeek-V4.1-Flash: the 64 candidates their sampler keeps; the
 other engines: the full vocabulary), and `top_p: 0` keeps only the most likely token, so the reply is greedy, as with
-temperature 0. `seed: 0` is a seed like any other (a request without `seed` gets a time-based one). Greedy requests (temperature 0) get no penalty. The cards warn that a higher presence penalty may
+temperature 0. `seed: 0` is a seed like any other (a request without `seed` gets a time-based one). On Flash-Next and Qwen4-35B-A3B the same seed can give another text when a different part of the prompt comes from the cache: reading a prompt draws random numbers too, and a cached prompt draws fewer. Greedy requests (temperature 0) get no penalty. The cards warn that a higher presence penalty may
 occasionally mix languages and slightly lower quality: `--presence-penalty 0`, or `presence_penalty: 0` in a request, turns
 it off. The speed cost of presence 1.5 was measured on Flash-Next (3 cards, 8 agents at once, November 15, 2026):
 with a step's verify rows sampled one after another it took 17-20 % of the throughput; since 1.3.6 they are sampled
 in parallel (`QE_SAMPLE_PAR`), which gave +16 % on that test (697 → 808 tok/s). Its effect on answer quality and
 tool calls has not been measured here.
 `presence_penalty` and `frequency_penalty` are applied on the GPU.
+
+**`logit_bias`** (since 2.5, `/v1/chat/completions`): OpenAI's map of token id to a value from -100 to 100, added to the model's score of that
+token before penalties and sampling. `-100` bans the token, `100` in practice forces it. The map can be large, for example every token of a script.
+`--logit-bias-file FILE` (`QE_LOGIT_BIAS_FILE`) sets a default map for every request on both APIs; a request's map wins token by token, and `0` lifts
+a default ([how to build a list](advanced.md#ban-a-script-or-other-tokens-logit_bias)).
+
+- It applies to everything the model writes, the reasoning and tool-call arguments included, as at OpenAI.
+- `response_format`, a forced tool call and the server's own close of the thinking come first: where a grammar allows only banned tokens, the reply
+  still follows the grammar.
+- With `</think>` banned, the thinking ends only when the server closes it (thinking budget, loop guard, or shortly before `max_tokens`). With the end
+  token banned, the reply runs to `max_tokens` (`finish_reason` `length`), or until the repetition guard stops a reply that repeats itself.
+- `logprobs` report the model's own values, without the bias.
+- A wrong id or value gets HTTP 400. Ids belong to the model's tokenizer, so a list for one model does not fit another.
+- Qwen4-35B-A3B and Flash-Next take every value, Qwen3.8-27B only bans (`-100`; other values are ignored). The other models ignore the field; the
+  log says so once.
 
 **`logprobs` / `top_logprobs`** on `/v1/chat/completions` (`top_logprobs` 0-20, streamed too; since 1.3.5.4, experimental). The numbers
 are the target model's own next-token distribution: raw logits through log-softmax over the full vocabulary, before
@@ -202,11 +236,22 @@ out. Mean tokens per decode step is not in the block; `[stats] SpecDecoding` in 
 
 ### Images
 
-`--vision 1` (both models; Docker: the `vision` image) accepts images in OpenAI (`image_url`, data URLs or http(s))
+`--vision 1` (Qwen4-35B-A3B, Flash-Next and the 27B; Docker: the `vision` image) accepts images in OpenAI (`image_url`, data URLs or http(s))
 and Anthropic (`image` blocks) messages. The vision encoder runs in PyTorch on the last GPU (Flash-Next: ~0.6 GB of
 VRAM there, weights streamed from host RAM; 27B: ~1.3 GB). Image tokens take part in prefix caching, keyed on the image
 content. A 1600×900 screenshot is encoded in about 0.14 s on Flash-Next. Unreadable images and video / audio parts get
 HTTP 400. No vision quality benchmark yet. Details: [docs/advanced.md](advanced.md#image-input).
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
+  "model": "qwen4-35b-a3b-qengine",
+  "messages": [{"role": "user", "content": [
+    {"type": "text", "text": "What is in this picture?"},
+    {"type": "image_url", "image_url": {"url": "https://raw.githubusercontent.com/bpx03/QEngine/main/docs/img/qengine.jpg"}}]}]
+}'
+```
+
+For a file on your computer, put `data:image/jpeg;base64,...` in `url`.
 
 ### Activation steering
 
@@ -409,3 +454,49 @@ monitor `server/qetop.py`. Both show the running version and build in the header
   written at `--persist-idle` (120 s idle) and at shutdown, so this covers a graceful restart; the opt-in `--disk-eager` also
   writes after every reply (survives a `kill -9`, at the cost of rewriting the file every turn). On the 27B a conversation
   that shares a pinned system prompt is saved together with it, so each file restores on its own.
+
+## Conversations at once (dynamic slots)
+
+Since 2.1, Qwen4-35B-A3B and Qwen3.8-Flash-Next use dynamic conversation slots. You set only the most conversations
+that run at once (`FLASH_MAX_SEQS`, on Windows the panel's "Max conversations at once"); the rest is automatic:
+
+- The server starts with one active slot. A new conversation gets another slot only when it needs one: when every
+  other conversation is busy, when an idle one is likely to come back soon (an agent between tool calls), or when the
+  expert cache has memory to spare. Otherwise it takes over the slot of an idle conversation.
+- A slot without a conversation gives its memory to the model's expert cache, so a high max costs little speed.
+  On one 8 GB card (Linux) the slots beyond the first don't even take memory until they are first used, so the max no
+  longer costs context.
+- An idle conversation that gives up its slot moves to the host-RAM archive, and its next turn is restored from there.
+  It is never lost for this: when its copy would not fit in the archive (or the archive is off), it keeps its slot and
+  the new conversation gets a fresh one instead.
+- Beyond the max, new requests wait in the queue, as before.
+- Qwen4-35B-A3B holds up to 32 conversations by default on one or two 24 GB cards (16 elsewhere, and on one card with
+  `--max-ctx` above 262,144), and above 16 they decode in one batched step of up to 64 rows (`FLASH_BATCH_ROWS`)
+  instead of two groups of 16. Each conversation's recurrent (DeltaNet) state is kept in fp16 between steps
+  (`FLASH_STATE16=0` keeps fp32): half the bytes every batched step reads and writes, and half the memory per
+  conversation, so one card keeps its experts resident with 32 conversations. Total output at 32 concurrent short
+  requests is about 23 % higher than in 2.3 on one RTX 3090 and about 21 % higher on two (TP2); single-request speed
+  and first-token time are unchanged. Over 8,192-token generations the fp16 state differs from fp32 less than two fp32
+  runs with a different batch size differ from each other.
+- Qwen3.8-Flash-Next holds up to 32 conversations by default on three 24 GB cards (16 on one or two cards, in the
+  pipeline modes `pp` / `pptp` / `pp_prefill` and in a `--replicas` worker), and above 16 they decode in one batched step of up to 64
+  rows (`FLASH_BATCH_ROWS`). Total output at 32 concurrent requests on three RTX 3090: 1,331 tok/s, 1,119 in
+  2.4.0 (December 18, 2026); at 48 requests 1,032 with 32 slots instead of 842 with 16, at 64 1,231 instead of 1,043;
+  one request, 16 requests and a 32K-token prompt keep their speed, and the 262,144-token context is unchanged (idle
+  slots lend their memory to the expert cache). Its conversation state stays fp32 (`FLASH_STATE16=0`).
+- Inkling-2-Mini on one card works the same way with `INK_SLOTS` as the max (8 by default now): a slot's fixed state
+  (~0.34 GB) is taken from the KV pool only while the slot is used, so one conversation keeps 122,848 tokens of context
+  at the max of 8 instead of 62,432 (`INK_DYN_SLOTS=0`: the fixed slots of 2.0).
+- Qwen3.8-27B works the same way with `QE_MAX_SEQS` as the max: a slot's recurrent state is taken from the KV pool's top
+  only while the slot is used, so the KV pool at the default max of 16 holds 1,374,208 tokens on 3 cards (2.0: 1,229,824),
+  815,104 on 2 (623,616), and one card serves 204,800 tokens per conversation instead of 57,344 (`QE_SLOT_LAZY=0`: 2.0). On one card the
+  default since 2.1 is the DFlash2 drafter with the context that fits next to it (166,912 tokens; one conversation
+  +21-22 % faster); `--max-ctx 204800` gives the whole 204,800 with MTP.
+
+Measured gains (one RTX 3090 limited to 16 or 8 GB, December 8-9, 2026, against the 2.0 behaviour):
+after 16 one-shot conversations on 16 GB, the expert cache keeps 11,327 slots instead of 9,618 (decode about 3 %
+faster), and 15,040 instead of 10,650 with the KV cache in host RAM (`FLASH_KV=ram`, decode 9-11 % faster); one 8 GB
+card with `FLASH_KV=ram` decodes one conversation at 86.4-86.6 instead of 76.4 tok/s; on 8 GB (Linux) the context at
+start is 57,344 tokens instead of 40,960, also with the max at 16, which did not start before. The switches are under
+[Advanced settings](advanced.md#qwen38-flash-next) (`FLASH_DYN_SLOTS`, `FLASH_SLOT_LAZY`); details in
+[Serving behaviour](#serving-behaviour).

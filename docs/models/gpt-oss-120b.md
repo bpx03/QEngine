@@ -7,13 +7,13 @@ Back to the [README](../../README.md). Settings for every model: [common setting
 mixture-of-experts model (128 experts per layer, 4 active) on three 24 GB cards, all in VRAM, 128K context, up to 8
 conversations decoded together. Tuned and tested on RTX 3090-class cards (compute capability 8.6); RTX 4000 cards (8.9) run it untested.
 
-**Weights**: OpenAI's checkpoint as it is: MXFP4 experts, bf16 dense weights. Headline speed and quality: the [model table](../../README.md#models).
+**Weights**: OpenAI's checkpoint as it is: MXFP4 experts, bf16 dense weights. Headline speed and quality: the [headline numbers](../benchmarks.md#headline-numbers).
 
 ## How it runs
 
 OpenAI's gpt-oss-120B: 36 layers, 128 experts per layer (4 active per token), MXFP4 expert weights, grouped attention
 with every second layer on a 128-token window, and the harmony chat format. QEngine runs it on three 24 GB cards, all of
-it in VRAM, with its own engine (`src/gptoss`). It runs in the same server and API as the other
+it in VRAM, with its own engine (`src/models/gptoss`). It runs in the same server and API as the other
 models, with the limits listed below.
 
 **Model files.** The official checkpoint as OpenAI publishes it, read as it is: the MXFP4 experts and the bf16 dense
@@ -25,7 +25,7 @@ weights, nothing converted, nothing of mine to download. I tested revision `b5c9
     server/run.sh 8080 --model models/gpt-oss-120b
 
 The server recognises the model from `config.json` (`model_type` `gpt_oss`) and loads the gpt-oss engine
-(`build_gptoss/libqgptoss.so`, built by `src/gptoss/build.sh`; the Docker image has it). Without that library the
+(`build_gptoss/libqgptoss.so`, built by `src/models/gptoss/build.sh`; the Docker image has it). Without that library the
 start stops and says how to build it. The chat template is the model's own `chat_template.jinja`. The server is ready
 about 11 s after start with the files in the page cache.
 
@@ -119,7 +119,7 @@ The [common settings](../advanced.md#common-settings) apply (`--max-ctx`, `--rea
 |---|---|---|
 | `--model <dir>` (Docker `QE_MODEL`) | – | the `openai/gpt-oss-120b` directory |
 | `--max-ctx` / `GPTOSS_MAX_CTX` | `131072` | context per conversation (the model's limit; `GPTOSS_MAX_CTX` caps it) |
-| `GPTOSS_SLOTS` | `8` (context per conversation >= 32,768), else `4` | conversations decoded at once (1-16) |
+| `QE_MAX_SEQS` (or `GPTOSS_SLOTS`) | `8` (context per conversation >= 32,768), else `4` | conversations decoded at once (1-16); `QE_MAX_SEQS` takes any number up to the automatic one, above it the automatic number is used, and `GPTOSS_SLOTS` sets an exact value ([One name on every model](../advanced.md#one-name-on-every-model)) |
 | `GPTOSS_POOL_ROWS` | every row that fits | K/V rows shared by all slots; a number pins it (never below one conversation) |
 | `GPTOSS_POOL_RESERVE_MB` | `320` | VRAM per card left free beside the pool (decode graphs, other processes) |
 | `GPTOSS_KV` | `bf16` | opt-in `k12` (12-bit K, 1.56x the rows) or `fp8` (8-bit K and V, 1.94x the rows): lossy, for many agents with long contexts (KL to the bf16 store at 32K / 64K context: k12 1.2e-3 / 2.2e-3, fp8 2.9e-3 / 2.3e-3) |

@@ -1,9 +1,9 @@
-// [gptoss-rearm] review2 L5: CPU test of the gpt-oss host store's idle-archive logic (src/gptoss/capi_cache.cpp) with a
+// [gptoss-rearm] review2 L5: CPU test of the gpt-oss host store's idle-archive logic (src/models/gptoss/capi_cache.cpp) with a
 // stub Engine (no GPU): the fit counts a partial copy once (H1), the per-slot back-off (H1 / review2 L1), the size estimate
 // with the rings (review2 L2), the partial kept below the common prefix (M2), the fit on unshared bytes (M1), the
 // orphaned partial dropped (review2 L4), mem_guard drops the partial before stored entries (review2 M1),
 // GPTOSS_ARCHIVE_SYNC_ROWS on a current partial (review2 L3), no stored entry dropped for an idle archive. Built and run by tests/test_gptoss_cache_cpu.py.
-#include "../src/gptoss/capi_srv.h"
+#include "../src/models/gptoss/capi_srv.h"
 
 #include <cstdio>
 #include <cstdlib>

@@ -7,7 +7,16 @@ Back to the [README](../../README.md). Settings for every model: [common setting
 INT8 or calibrated INT4): a sparse mixture-of-experts model with 512 routed experts, 262K
 context (up to 1M opt-in) and image input. Runs on 2 or more cards (tuned for 3 and 2).
 
-**Weights**: routed experts INT4 (Intel's AutoRound, repacked bit-exact); shared expert and dense parts INT8 or calibrated INT4; DeltaNet projections INT8. Headline speed and quality: the [model table](../../README.md#models); KL against BF16 in detail: [Quality](../benchmarks.md#quality). Docker and the source start: [Quick start](../../README.md#quick-start).
+**Weights**: routed experts INT4 (Intel's AutoRound, repacked bit-exact); shared expert and dense parts INT8 or calibrated INT4; DeltaNet projections INT8. Headline speed and quality: the [headline numbers](../benchmarks.md#headline-numbers); KL against BF16 in detail: [Quality](../benchmarks.md#quality). Docker and the source start: [Quick start](../../README.md#quick-start).
+
+**Download and start** (about 129 GB, ready to run: converted weights, INT8 n-gram table and three small files; this
+checkpoint is the supported way to run the model). Host RAM: about 140 GB for the full defaults; the server starts
+with about 28 GB free ([Host memory](../hardware.md#host-memory-flash-next)).
+
+```bash
+hf download bpx03/Qwen3.8-Flash-Next-QEngine --local-dir models/Qwen3.8-Flash-Next-QE-INT4
+server/run.sh 8080 --model models/Qwen3.8-Flash-Next-QE-INT4      # Docker: -e QE_MODEL=/app/models/Qwen3.8-Flash-Next-QE-INT4
+```
 
 ## How it runs
 
@@ -22,7 +31,8 @@ context (up to 1M opt-in) and image input. Runs on 2 or more cards (tuned for 3 
   tokens; 262,144 tokens of context per conversation;
 - MTP drafts plus lookup drafts (one conversation decoding alone: 3 to 5 drafts per step, picked from the draft head's
   confidence; batched steps: up to 3), steps launched ahead, CUDA graphs;
-- up to 16 conversations at once by default (`FLASH_MAX_SEQS`, 1 to 32) with batched decoding; since 2.1 the slots are
+- up to 16 conversations at once by default, 32 on 3 cards of 24 GB (`FLASH_MAX_SEQS`, 1 to 32), with batched decoding
+  (above 16 decoding conversations one launch of up to 64 rows); since 2.1 the slots are
   dynamic: the server starts with one, takes more as conversations need them and gives idle ones' memory back to the
   expert cache ([dynamic slots](../api.md#serving-behaviour)); prompts that arrive together share prefill batches (the
   expert weights are read once for all of them);
@@ -75,18 +85,20 @@ Details: [docs/advanced.md](../advanced.md#kv-cache-in-host-ram-flash-next).
 |---|---|---|
 | `FLASH_PAR` | `auto` | `auto`, `tp`, `pp`, `pptp` (experimental), `pp_prefill` (pipelined prefill, `tp` decode; 58 GB or more per card); see [Parallel mode](../hardware.md#parallel-mode-flash-next-flash_par) |
 | `FLASH_PAR_AUTO_P` | `8192` | prompt length `auto` weighs; `32768` favours long-prompt work |
-| `FLASH_COMM` | `auto` | prefill transfer path: `auto`, `p2p`, `ce`, `host` (also `pull` / `push`) |
+| `QE_COMM` (or `FLASH_COMM`) | `auto` | prefill transfer path: `auto`, `p2p`, `ce`, `host` (also `pull` / `push`) |
 | `QE_DECODE_COMM` | `auto` | decode collectives: `auto` (timed on real decode steps at start-up, cached; keeps P2P or the host path per mode), `remeasure`, `p2p` (SM stores into the peers), `host` (the no-peer host path, the `QE_P2P=0` kernels, with peer access kept for prefill); also for the 27B |
 | `QE_COMM_CACHE` | `1` | start-up cache of the link probe and decode calibration: `0` off, `refresh` measure again |
-| `FLASH_MAX_SEQS` | `16` | the most conversations served at once (1 to 32; pipeline mode `pp` at most 16); a slot without a conversation lends its state memory to the expert cache (`FLASH_SS_LEND`), and since 2.1 a new conversation takes a fresh slot only when it needs one, otherwise an idle conversation's slot (`FLASH_DYN_SLOTS`, see [dynamic slots](../api.md#serving-behaviour)), so a high max no longer holds that memory. The start-up fit still counts every slot's state, so fewer slots leave room for a longer context. More than 16 step in groups of 16 and page more conversations through the host archive: on 3 cards 32 gave less total output than 16 with parking (`--park`) |
+| `QE_MAX_SEQS` (or `FLASH_MAX_SEQS`) | `32` on 3 cards of 22 GiB or more (not in the pipeline modes `pp` / `pptp` / `pp_prefill`, not in a `--replicas` worker), else `16` | the most conversations served at once (1 to 32; pipeline mode `pp` at most 16); `QE_MAX_SEQS` takes 1 to 32 on cards of 22 GiB or more (above 16 only with 16 GiB free per card at the start, 18 GiB with one card, and the KV cache in VRAM) and 1 to 16 on smaller cards; when more is asked for than fits, the automatic number is used, and `FLASH_MAX_SEQS` sets an exact value ([One name on every model](../advanced.md#one-name-on-every-model)); a slot without a conversation lends its state memory to the expert cache (`FLASH_SS_LEND`), and since 2.1 a new conversation takes a fresh slot only when it needs one, otherwise an idle conversation's slot (`FLASH_DYN_SLOTS`, see [dynamic slots](../api.md#serving-behaviour)), so a high max no longer holds that memory. The start-up fit still counts every slot's state, so fewer slots leave room for a longer context. More open requests than slots are parked in the host archive (`--park`). 3 cards, 32 concurrent requests: 1,331 tok/s total, 1,119 in 2.4.0 with 16 slots (+19 %, December 18, 2026); 1 and 16 requests and a 32K-token prompt at the same speed; the context stays 262,144 tokens |
+| `FLASH_BATCH_ROWS` | `64` | rows of one batched decode step above 16 decoding conversations (32 to 64): 17-32 conversations decode in one launch with one draft each; `32` = the older groups of 16 |
 | `FLASH_EC_MARGIN_MB` | `256` | VRAM per card left free next to the expert cache; e.g. `256,2048,256` when GPU1 drives a desktop |
+| `FLASH_EC_REFILL` | `1` | KV cache in VRAM: the part of the KV pool a context does not use yet holds expert groups, refilled with the most used experts between decode steps; idle conversations move to the host-RAM archive before a long prompt would push the KV cache into those groups. RULER tasks at 128K on two cards 203 tok/s, 190 in 2.4.0 (+7 %); on three cards +1 %; short work unchanged (December 18, 2026); see [advanced](../advanced.md). `0` = off |
 | `FLASH_GRAPH_MB` | `256` | VRAM per card for cached CUDA graphs: 128 MB of it (at most half of `FLASH_EC_MARGIN_MB`) comes out of that margin, the rest is kept on top; `0` = graphs share the margin (1.3.4) |
 | `FLASH_PFGRAPH_WINDOW` | `64` | a prompt-shaped graph is captured only when its shape was used within the last N prompt steps, and never evicts a decode graph; `0` = off |
 | `FLASH_ATTN_DMIN` | `16` | decode attention of batched steps (more than one wave of blocks): a row uses one key split per N key tiles (at most 8), so short contexts do not pay for 8 splits; `0` = always 8 splits |
 | `FLASH_KV` | `vram` | `ram`: KV cache in pinned host RAM |
 | `FLASH_KV_RAM_TOKENS` | `1M` | with `FLASH_KV=ram`: KV tokens of all conversations together (`K` / `M` / `G`); the host-RAM plan lowers it when the host is short (at least one window) |
-| `FLASH_KV_BITS` | `8` | `4`: 4-bit KV cache (opt-in, not lossless against FP8): 7,488 instead of 13,520 bytes per token, about 1.8x the tokens with `FLASH_KV=ram`; see [Host memory](../hardware.md#host-memory-flash-next) |
-| `FLASH_KV_ARCHIVE_GB` | `48` (less on smaller machines) | host-RAM archive of conversations; `0` = off, which on Flash-Next also turns off the pinned prompts and prefix reuse across slots, with `FLASH_KV=ram` too; a set value wins over the [host-RAM plan](../hardware.md#host-memory-flash-next). The archive's memory is pinned in the background, 1 GB at a time, only while the engine is idle and the host has at least 8 GB to spare above `QE_MEM_MARGIN_GB` (never next to a running step: [#32](https://github.com/bpx03/QEngine/issues/32)); a registration slower than 1 s, which is a sign of host memory pressure, pauses pinning for 30 s, and the pause doubles each time it repeats, up to 8 min. Until the pool has grown, new archive copies use plain memory (slower copies, same result) |
+| `QE_KV_BITS` (or `FLASH_KV_BITS`) | `8` | `4`: 4-bit KV cache (opt-in, not lossless against FP8): 7,488 instead of 13,520 bytes per token, about 1.8x the tokens with `FLASH_KV=ram`; see [Host memory](../hardware.md#host-memory-flash-next) |
+| `QE_KV_ARCHIVE_GB` (or `FLASH_KV_ARCHIVE_GB`) | `48` (less on smaller machines) | host-RAM archive of conversations; `0` = off, which on Flash-Next also turns off the pinned prompts and prefix reuse across slots, with `FLASH_KV=ram` too; a set value wins over the [host-RAM plan](../hardware.md#host-memory-flash-next). The archive's memory is pinned in the background, 1 GB at a time, only while the engine is idle and the host has at least 8 GB to spare above `QE_MEM_MARGIN_GB` (never next to a running step: [#32](https://github.com/bpx03/QEngine/issues/32)); a registration slower than 1 s, which is a sign of host memory pressure, pauses pinning for 30 s, and the pause doubles each time it repeats, up to 8 min. Until the pool has grown, new archive copies use plain memory (slower copies, same result) |
 | `FLASH_PREFIX_GB` | `8` (less on smaller machines) | host RAM for pinned system prompts; `0` = off |
 | `FLASH_NGRAM_PIN` | set by the host-RAM plan (`1` when it fits) | `1`: pin the n-gram table; `0`: read it through the page cache |
 | `FLASH_WEIGHTS_COLD` | `1` | after the load, drop the page cache of the model files the engine no longer reads (all but the n-gram table in page-cache mode); `0` = keep it, and also turns off the load-time drop (`QE_LOAD_DROP`) |
@@ -139,8 +151,9 @@ one run per point). Median / 95th percentile time to first token, total output:
 At 32 and 64 agents the 16 decode seats are full. Without parking a prompt got a seat only when a reply ended; now
 it is prefilled on one of four seats kept for prompts, sends its first token and waits parked in host memory (greedy
 replies resume bit-identical). At 64 parked replies may hold up to 3/4 of the host archive (`FLASH_KV_ARCHIVE_GB`,
-48 GB): past that a reply waits for a seat as before, so a larger archive parks more. Up to 32 seats can be set
-(`FLASH_MAX_SEQS`); on 3 cards 32 seats gave less total output than 16 with parking.
+48 GB): past that a reply waits for a seat as before, so a larger archive parks more. Since 2.5, 3 cards
+start with 32 seats (`FLASH_MAX_SEQS`) that decode in one batched launch: 32 concurrent requests 1,331 instead of
+1,119 tok/s total.
 
 **1.3.5** (November 6, 2026; 3 cards, P2P, the club-3090 `rebench-full.sh` setup: 8 slots, thinking on, effort low, vision on): single-stream decode narrative / code 313.6 / 404.8 tok/s, prefill 10K / 90K 6,128 / 7,515 tok/s, decode at 10K / 90K depth 350 / 290 tok/s (one reply each), 1 / 2 / 4 requests at once 293 / 430 / 651 tok/s total, soak median decode 372.4 tok/s, verify-stress 8/8, soak PASS. At the plain defaults, thinking off: 3 cards 312.9 / 410.7 tok/s, prefill 6,186 / 7,249, 8 agents at once (`vllm bench serve`, 500 tokens in, 2,000 out) 867 tok/s, a noisy point, other runs 935 and 956. 2 cards (0, 2): 208.7 / 220.7 tok/s, prefill 3,797 / 6,357, 8 agents at once 285 tok/s, a 262K-token prompt and image traffic pass.
 

@@ -1,7 +1,7 @@
 // CPU unit test of src/drv_gate.h (issue #32) and src/qe_log.h: registrations never overlap a step, steps and
 // registrations take turns, a cancelled registration gives up, nesting is free; the log streams never block.
-#include "drv_gate.h"
-#include "qe_log.h"
+#include "common/drv_gate.h"
+#include "common/qe_log.h"
 #include <fcntl.h>
 #include <cassert>
 #include <cstdio>

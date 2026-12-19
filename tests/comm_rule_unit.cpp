@@ -1,5 +1,5 @@
-// CPU-only unit test of the FLASH_COMM=auto tax rule (src/kernels/comm_rule.h). Built and run by tests/test_env.py.
-#include "kernels/comm_rule.h"
+// CPU-only unit test of the FLASH_COMM=auto tax rule (src/common/kernels/comm_rule.h). Built and run by tests/test_env.py.
+#include "common/kernels/comm_rule.h"
 
 #include <cstdio>
 #include <initializer_list>

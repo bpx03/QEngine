@@ -557,7 +557,7 @@ def build_app(s):
         def finish_msg(info):
             st.text = s.tok.decode(st.ids, skip_special_tokens=False)
             m = C.parse_completion(cut_text(st.text, thinking, stop), thinking=thinking)
-            fin = "tool_calls" if m["tool_calls"] else info["finish"]
+            fin = "tool_calls" if m["tool_calls"] and info["finish"] != "length" else info["finish"]  # [tc-truncated]
             calls = [dict(c, id="call_" + uuid.uuid4().hex[:24], index=i) for i, c in enumerate(m["tool_calls"])]
             usage = {"prompt_tokens": info["prompt"], "completion_tokens": info["completion"],
                      "total_tokens": info["prompt"] + info["completion"],

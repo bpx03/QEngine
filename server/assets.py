@@ -122,7 +122,7 @@ def check_27b_format(model_dir, env=None):
                     return _refuse_format(f"{b}: weight_packed is {p['dtype']} {p['shape']}")
                 if not s or s["dtype"] != "BF16" or len(s["shape"]) != 2:
                     return _refuse_format(f"{b}: weight_scale is {s and (s['dtype'], s['shape'])}")
-                # [gh35-w4-dtype] the rows and byte ranges the loader copies (src/w4_layout.h checks the same)
+                # [gh35-w4-dtype] the rows and byte ranges the loader copies (src/models/q27/format_w4.h checks the same)
                 if p["shape"][0] != s["shape"][0]:
                     return _refuse_format(f"{b}: weight_packed {p['shape']} and weight_scale {s['shape']} have different "
                                           "row counts")

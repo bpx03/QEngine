@@ -1,11 +1,11 @@
-// [ink-archfix] CPU test of the Inkling host store's idle-archive logic (src/inkling/ink_capi_cache.cpp; a port of
+// [ink-archfix] CPU test of the Inkling host store's idle-archive logic (src/models/inkling/capi_cache.cpp; a port of
 // tests/gptoss_cache_cpu.cpp of gptoss-rearm) with a
 // stub Engine (no GPU): the fit counts a partial copy once (H1), the per-slot back-off (H1 / review2 L1), the size estimate
 // with the rings (review2 L2), the partial kept below the common prefix (M2), the fit on unshared bytes (M1), the
 // orphaned partial dropped (review2 L4), mem_guard drops the partial before stored entries (review2 M1),
 // srv_arch_kept for a current partial (review2 L3: the rows the INK_ARCHIVE_SYNC_ROWS check counts). Built and run by
 // tests/test_inkling_cache_cpu.py.
-#include "../src/inkling/ink_capi.h"
+#include "../src/models/inkling/capi.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -352,7 +352,7 @@ int main() {
         unsetenv("QE_KV_ARCHIVE_GB");
     }
 
-    // [ink-resume] pool rules of paused replies (ink_capi.h; resume_review H1 / M1 / M2). One card, 2 slots, a pool of
+    // [ink-resume] pool rules of paused replies (capi.h; resume_review H1 / M1 / M2). One card, 2 slots, a pool of
     // 125,952 rows: seq_max = pool - SLACK, the reply room min(2048, pool / 16) = 2048
     {
         const long P = 125952, room = std::min(2048L, P / 16);

@@ -86,7 +86,7 @@ def _json(p):
 
 
 def dflash_of(base):
-    """the DFlash2 drafter the engine would pick for a model in `base` (src/flash/flash.cu: <dir>/dflash2/
+    """the DFlash2 drafter the engine would pick for a model in `base` (src/models/qfn/load_weights.cuh: <dir>/dflash2/
     model.safetensors, else the sibling Qwen4-35B-A3B-DFlash2/model.safetensors) -> (where, directory) or None"""
     d = os.path.join(base, "dflash2")
     if os.path.isfile(os.path.join(d, "model.safetensors")):

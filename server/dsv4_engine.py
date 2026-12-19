@@ -1,7 +1,7 @@
 """[shared-srv] DSV4 (DeepSeek-V4.1-Flash GGUF) behind server/app.py's engine interface.
 
 app.py's Generator drives a slot engine (server/engine.py: start_begin / prefill_more / start_finish, step / step_batch,
-set_limit, trim, release, pool_info, the grammar buffers). The DSV4 C API (src/dsv4/dsv4_capi.cpp) holds one active
+set_limit, trim, release, pool_info, the grammar buffers). The DSV4 C API (src/models/dsv4/capi.cpp) holds one active
 sequence and parks the others (VRAM K/V pool, host archive), so Dsv4Engine presents that interface in Python:
 
 - virtual slots = the requests in service (--max-active; one with --serial / --tier-reset / --archive-gib 0);
@@ -18,7 +18,7 @@ sequence and parks the others (VRAM K/V pool, host archive), so Dsv4Engine prese
   token sampled here, then fed as the pending token (dsv4_set_next). Without that C call the grammar group is off.
 
 The model's prompt format (dsv4_chat.py) and tokenizer (dsv4_gguf.py) reach app.py through model_profile.py's "dsv4"
-family. Extension point for other single-sequence engines (gpt-oss, src/gptoss): a family names its adapter class
+family. Extension point for other single-sequence engines (gpt-oss, src/models/gptoss): a family names its adapter class
 (model_profile FAMILIES[...]["adapter"]) and its renderer; Generator builds that adapter instead of engine.Engine.
 """
 import ctypes
@@ -28,7 +28,7 @@ import time
 import numpy as np
 
 from engine import SequenceFault  # (CtxNoRoom: an engine fault, a stream ends with its error event; review kb M1)
-from steering import SteeringMixin
+from features.steering import SteeringMixin
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GIB = 1 << 30
@@ -60,7 +60,7 @@ class PrefillCancelled(SequenceFault):
 
 
 class CLib:
-    """ctypes wrapper of src/dsv4/dsv4_capi.cpp (one sequence); used by Dsv4Engine and the legacy server/dsv4_app.py."""
+    """ctypes wrapper of src/models/dsv4/capi.cpp (one sequence); used by Dsv4Engine and the legacy server/dsv4_app.py."""
 
     def __init__(self, lib, args):
         self.L = L = ctypes.CDLL(lib)
@@ -134,7 +134,8 @@ class CLib:
         L.dsv4_reset.restype = None
         self.h = L.dsv4_create(args.encode())
         if not self.h:
-            raise RuntimeError("dsv4_create failed (see the messages above)")
+            from engine import EngineRefused   # (a RuntimeError; app.py: one line and exit code 3)
+            raise EngineRefused("the DeepSeek engine did not start (see the message above)")
         self.max_ctx = L.dsv4_max_ctx(self.h)
         self.out = (ctypes.c_int * 32)()
 
@@ -1080,7 +1081,7 @@ class Dsv4Template:
         return n if n >= 1024 else 0
 
 
-import tool_choice as _tc  # noqa: E402
+from features import tool_choice as _tc  # noqa: E402
 
 
 class DsmlTier(_tc.Tier):

@@ -531,16 +531,18 @@ def spec_tags_equal_engine_tables():
     assert list(spec.nf4_tag()) == list(spec.NF4_TAG_BITS)
     lev = spec.kf_levels()
     assert np.array_equal(lev, -lev[::-1]) and lev[-1] == 1.0
-    cu = _src_text("src/flash/flash.cu")
-    h16 = _src_text("src/kernels/gemv_h16.cuh")
-    pfq = _src_text("src/flash/flash_pfq.cuh")
+    cu = _src_text("src/common/qtypes.h")  # NF4_TAG / KF_TAG (nf4_layer_format reads them; [r5-qtypes])
+    h16 = _src_text("src/common/kernels/gemv_h16.cuh")
+    pfq = _src_text("src/models/qfn/kernels/prefill_quant.cuh")
     if not (cu and h16 and pfq):
         print("     (engine sources not present: tag tables checked against the stored constants only)")
         return
     import re
-    want = re.search(r"static const uint16_t want\[16\] = \{([^}]*)\}", cu).group(1)
+    want = re.search(r"NF4_TAG\[16\] = \{([^}]*)\}", cu).group(1)
     assert [int(x, 16) for x in re.findall(r"0x[0-9a-fA-F]+", want)] == list(spec.NF4_TAG_BITS)
-    # kf: flash.cu kf_levels16 from the decode kernels' byte planes kKfLo0/1 (low bytes) and kKfHi0/1 (high bytes)
+    kft = re.search(r"KF_TAG\[16\] = \{([^}]*)\}", cu).group(1)
+    assert [int(x, 16) for x in re.findall(r"0x[0-9a-fA-F]+", kft)] == list(spec.kf_tag())
+    # kf: qtypes::KF_TAG = (static_assert in src/models/qfn/format.cuh) the decode kernels' byte planes kKfLo0/1 (low bytes) and kKfHi0/1 (high bytes)
     lo = [_u32("kKfLo0", h16), _u32("kKfLo1", h16)]
     hi = [_u32("kKfHi0", h16), _u32("kKfHi1", h16)]
     tag = [0] * 16
@@ -548,7 +550,7 @@ def spec_tags_equal_engine_tables():
         h = ((lo[m // 4] >> (8 * (m % 4))) & 0xFF) | (((hi[m // 4] >> (8 * (m % 4))) & 0xFF) << 8)
         tag[8 + m], tag[7 - m] = h, h | 0x8000
     assert tag == list(spec.kf_tag()), [hex(x) for x in tag]
-    # prefill numerics: the s8 levels of flash_pfq.cuh (kf magnitudes kKfS0/1, NF4 kNf4S0..3)
+    # prefill numerics: the s8 levels of kernels/prefill_quant.cuh (kf magnitudes kKfS0/1, NF4 kNf4S0..3)
     kf8 = [(_u32(n, pfq) >> (8 * i)) & 0xFF for n in ("kKfS0", "kKfS1") for i in range(4)]
     assert kf8 == list(np.rint(127 * lev[8:]).astype(int)), kf8
     nf8 = [np.int8(np.uint8((_u32(n, pfq) >> (8 * i)) & 0xFF)) for n in ("kNf4S0", "kNf4S1", "kNf4S2", "kNf4S3")

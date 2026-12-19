@@ -1,26 +1,27 @@
-// CPU-only unit test of the disk tier's group file format (src/disk_tier_file.h, [disk-tier-r2]) and the RAM tier's bookkeeping
-// (src/disk_tier_ram.h, [disk-tier-r3]): header round trip and every mismatch reason, offsets, checksums, the fingerprint; LRU
+// CPU-only unit test of the disk tier's group file format (src/models/qfn/tier_disk_file.h, [disk-tier-r2]) and the RAM tier's bookkeeping
+// (src/models/qfn/tier_disk_ram.h, [disk-tier-r3]): header round trip and every mismatch reason, offsets, checksums, the fingerprint; LRU
 // order, protection by the gate's stamp, pins, loads, prefill inserts at the cold end, retiring and releasing slabs.
 // [disk-tier-r23fix] (review L9) + the content fingerprint, symlinked expert files, the checksum table, a torn header; retire
-// then add_slab, retire_to rounding, pinned slots; the reader pool (src/disk_tier_io.h: short reads, EINTR, the buffered retry,
-// persistent errors, checksum re-reads, writes); the gate's host side (src/disk_tier_gate.h: evictions and their patches,
+// then add_slab, retire_to rounding, pinned slots; the reader pool (src/models/qfn/tier_disk_io.h: short reads, EINTR, the buffered retry,
+// persistent errors, checksum re-reads, writes); the gate's host side (src/models/qfn/tier_disk_gate.h: evictions and their patches,
 // retiring with pins, the patch budget, a failed read answered with the poison group, no slot left).
-// [disk-tier-r4] take_free / free_slots / evict_lru, the hint queue (src/disk_tier_hint.h: order, steal, failed reads kept for the
+// [disk-tier-r4] take_free / free_slots / evict_lru, the hint queue (src/models/qfn/tier_disk_hint.h: order, steal, failed reads kept for the
 // gate, drops past the gate), read_one.
 // [disk-tier-r45fix] (disk_tier_r45_review) the free-slot set against a brute-force count over random operations (M4); the
 // gate's use of the hint queue with the tier (ahead_*: steal, wait then fail and take over, drops free slots, reserve and
-// next-layer evictions with their patches); the staging state machine (src/disk_tier_stage.h: no slot = not staged (M1), per-op
+// next-layer evictions with their patches); the staging state machine (src/models/qfn/tier_disk_stage.h: no slot = not staged (M1), per-op
 // retries then poison (L9), reads only by reader threads (H1: without one the request never completes)); the cold-list fix
-// (src/cold_groups.h: an INT8 shared expert with no resident routed group); pool reads that end at the end of the file,
+// (src/models/qfn/tier_disk_groups.h: an INT8 shared expert with no resident routed group); pool reads that end at the end of the file,
 // set_retry, err_one apart from err (M3, N1).
-#include "cold_groups.h"
-#include "disk_tier_file.h"
-#include "disk_tier_gate.h"
-#include "disk_tier_hint.h"
-#include "disk_tier_io.h"
-#include "disk_tier_ram.h"
-#include "disk_tier_stage.h"
+#include "models/qfn/tier_disk_groups.h"
+#include "models/qfn/tier_disk_file.h"
+#include "models/qfn/tier_disk_gate.h"
+#include "models/qfn/tier_disk_hint.h"
+#include "models/qfn/tier_disk_io.h"
+#include "models/qfn/tier_disk_ram.h"
+#include "models/qfn/tier_disk_stage.h"
 
+#include <atomic>
 #include <cerrno>
 #include <random>
 #include <cstdio>
@@ -241,18 +242,26 @@ static void file_tests2() {
 }
 
 // ---- the reader pool with fake syscalls
-static int g_short = 0, g_eintr = 0, g_fail_fd = -1, g_fail_left = 0, g_corrupt_left = 0;
+// (issue #155) the hooks run on the pool's threads: the fault budgets are atomics, taken one at a time by take() (a
+// plain int lost decrements across the 3 threads: retried != 3 now and then, TSan: data race in fake_pread)
+static std::atomic<int> g_short{0}, g_eintr{0}, g_fail_fd{-1}, g_fail_left{0}, g_corrupt_left{0};
+// one unit of a budget: the value before (> 0: taken), 0 when spent
+static int take(std::atomic<int>& b) {
+    int v = b.load(std::memory_order_relaxed);
+    while (v > 0 && !b.compare_exchange_weak(v, v - 1, std::memory_order_relaxed)) {}
+    return v > 0 ? v : 0;
+}
 static ssize_t fake_pread(int fd, void* buf, size_t n, off_t off) {
-    if (fd == g_fail_fd && g_fail_left > 0) { g_fail_left--; errno = EIO; return -1; }
-    if (g_eintr > 0 && (g_eintr--) % 2) { errno = EINTR; return -1; }
+    if (fd == g_fail_fd.load() && take(g_fail_left)) { errno = EIO; return -1; }
+    if (take(g_eintr) % 2) { errno = EINTR; return -1; }
     size_t m = n;
-    if (g_short > 0 && n > 4096) { g_short--; m = 4096; }  // (short read)
+    if (n > 4096 && take(g_short)) m = 4096;  // (short read)
     const ssize_t r = pread(fd, buf, m, off);
-    if (r > 0 && g_corrupt_left > 0) { g_corrupt_left--; static_cast<char*>(buf)[0] ^= 1; }
+    if (r > 0 && take(g_corrupt_left)) static_cast<char*>(buf)[0] ^= 1;
     return r;
 }
 static ssize_t fake_pwrite(int fd, const void* buf, size_t n, off_t off) {
-    if (g_short > 0 && n > 4096) { g_short--; n = 4096; }
+    if (n > 4096 && take(g_short)) n = 4096;
     return pwrite(fd, buf, n, off);
 }
 static void pool_tests() {
@@ -607,7 +616,7 @@ static void freeset_tests() {
     EXPECT(same);
 }
 
-// the gate's use of the hint queue with the tier (src/disk_tier_hint.h ahead_*)
+// the gate's use of the hint queue with the tier (src/models/qfn/tier_disk_hint.h ahead_*)
 static void ahead_tests() {
     ColdMap m;
     m.ne1 = 4;  // 3 routed experts + the shared one, 2 layers, 1 group each
@@ -712,7 +721,7 @@ static void ahead_tests() {
     }
 }
 
-// the staging state machine (src/disk_tier_stage.h)
+// the staging state machine (src/models/qfn/tier_disk_stage.h)
 static void stage_tests() {
     ColdMap m;
     m.ne1 = 5;
@@ -787,7 +796,7 @@ static void stage_tests() {
     EXPECT(r2.poll(t2, q2, &f2, &rq) && f2.empty());
 }
 
-// the cold-list fix (src/cold_groups.h): an INT8 shared expert's records never enter the cold list, also with no resident group
+// the cold-list fix (src/models/qfn/tier_disk_groups.h): an INT8 shared expert's records never enter the cold list, also with no resident group
 static void cold_tests() {
     const int ne = 3, ng = 2;
     // every routed group cold (nl = 0), shared expert INT8: its marker 0 is >= nl but it is not a cold group
