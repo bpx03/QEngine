@@ -110,6 +110,9 @@
                     a.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
                     c.lz_acc.push_back(a);
                 }
+                // DSV4_NC=6 is refused above when the mesh is not complete: with six ranks the list must cover every card
+                DCHECK(NC != 6 || (int)c.lz_acc.size() == NC || getenv("DSV4_TEST_DEVS"),
+                       "DSV4_NC=6: VMM peer access on an incomplete mesh (card %d has %zu of %d)", c.dev, c.lz_acc.size(), NC);
             }
         }
     }

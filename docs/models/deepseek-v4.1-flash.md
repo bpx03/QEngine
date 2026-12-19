@@ -56,10 +56,10 @@ is ready after about 35 s on my machine (files read from NVMe, derived files alr
 
 **What it needs**
 
-- **Three NVIDIA cards with 24 GB each** (four are opt-in, [below](#four-cards)), compute capability 8.6 or 8.9 (RTX 3090 / 3090 Ti, RTX 4090; tuned
+- **Three NVIDIA cards with 24 GB each** (four are opt-in, [below](#four-cards); six, [below](#six-cards)), compute capability 8.6 or 8.9 (RTX 3090 / 3090 Ti, RTX 4090; tuned
   on the 3090). The DSV4 engine is built for sm_86 only, which runs on RTX 4000 (sm_89) cards as is; RTX 5000 cards
-  (sm_120) are not supported in 1.6. The engine uses the first three visible cards (`QE_DEVICES`); a fourth is
-  ignored unless `DSV4_NC=4` is set, two are not enough (`server/run.sh` and the image stop at start with a message when fewer than three are visible). The expert pool on each card is sized from its free VRAM, so a card that drives a
+  (sm_120) are not supported in 1.6. The engine uses the first three visible cards (`QE_DEVICES`); a fourth or a sixth are
+  ignored unless `DSV4_NC=4` / `DSV4_NC=6` is set, two are not enough (`server/run.sh` and the image stop at start with a message when fewer than three are visible). The expert pool on each card is sized from its free VRAM, so a card that drives a
   desktop works, with fewer experts in VRAM.
 - **GPU P2P between every pair of cards is recommended, not required.** With it, the context reservation is lazy:
   `--max-ctx` defaults to 262,144 and short chats run as fast as at 32K, because the long-context memory is taken from
@@ -110,7 +110,19 @@ and how fast they are is untested, so it is off by default. Results are welcome.
   can exchange data, then measures both. `--no-p2p` runs everything through host memory. It uploads nothing; the result file holds
   numbers, hardware names and, after a failure, how far each card got.
 - Greedy text can differ from three cards after a while, as with another amount of free VRAM (see Known limits).
-- Two, or more than four cards are not supported.
+- Two, or five cards are not supported; six with `DSV4_NC=6` ([below](#six-cards)).
+
+<a id="six-cards"></a>**Six cards (opt-in)**
+
+    DSV4_NC=6 server/run.sh 8080 --model models/DeepSeek-V4.1-Flash-1214-QEngine/UD-IQ2_XXS
+
+The attention, the routed experts (the split GGUF pool) and the output head are split over the first six visible
+cards. What it needs: six 24 GB cards, the GGUF split set, the usual host RAM, and **CUDA peer access between every
+pair of cards** — 30 directed links, with no host-memory fallback at six ranks (`DSV4_NOP2P` is refused with
+`DSV4_NC=6`). `build_dsv4/dsv4_run --check-devices` prints every rank and every peer link without loading weights and
+exits 0 only when the mesh is complete; a start with a missing link refuses with the reason, and the exchange test at
+load runs as with four cards. Not yet measured on a real six-card machine (greedy and speed gates pending); on boards
+with few PCIe lanes six-rank decode is link-bound, expect it slower per request than three cards.
 
 **What works**
 
@@ -209,7 +221,7 @@ not; activation steering (`QE_STEER*`) does. The full list is in [docs/advanced.
 | `--no-prefix-share` | off | off-switch: no shared copies of system prompts |
 | `--no-dspark` | off | off-switch: decode without the draft model (much slower) |
 | `--engine-args "<flags>"` | – | engine flags, e.g. `--cpu-threads N` (default 24), `--reserve-gb X` (VRAM left free per card, default 0.6) |
-| `DSV4_NC` | `3` | cards: `4` is opt-in and not tested on real four-card hardware ([above](#four-cards)) |
+| `DSV4_NC` | `3` | cards: `4` is opt-in and not tested on real four-card hardware ([above](#four-cards)); `6` splits the model over six cards and needs CUDA peer access between every pair ([above](#six-cards)) |
 | `DSV4_EGMIRROR` | off | faster long prompts on btrfs / XFS through reflink copies of the two Engram shards ([docs](../advanced.md#deepseek-v41-flash)) |
 
 ## Quality

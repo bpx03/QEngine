@@ -134,7 +134,7 @@ GPU selection: `QE_DEVICES=0,2` (physical ids; Docker `QE_GPUS`), or `--devices`
 `CUDA_VISIBLE_DEVICES`). With neither `QE_DEVICES` nor `CUDA_VISIBLE_DEVICES` set, `server/run.sh` uses every GPU
 present (counted with `nvidia-smi -L`; `0,1,2` when `nvidia-smi` is missing); Inkling-2-Mini still takes one card,
 GLM-5.3-Flash takes up to four (of more, the first four; I have not tested four myself), and DeepSeek-V4.1-Flash needs
-three (four with `DSV4_NC=4`, opt-in, not tested on four real cards). On a machine with more than 3 cards, set `QE_DEVICES` to pick them. The 27B and Flash-Next lock the GPUs they use: a second one of them on a card in use stops
+three (four with `DSV4_NC=4`, opt-in, not tested on four real cards; six with `DSV4_NC=6`, which needs CUDA peer access between every pair, see the [model page](models/deepseek-v4.1-flash.md#six-cards)). On a machine with more than 3 cards, set `QE_DEVICES` to pick them. The 27B and Flash-Next lock the GPUs they use: a second one of them on a card in use stops
 at start with the first one's pid and command line (`QE_ALLOW_SHARED_GPU=1` skips the check). The other engines take
 no lock.
 

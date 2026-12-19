@@ -611,6 +611,9 @@
             int tot = 0;
             for (int k = 0; k < NC; k++) tot += E->cards[k].ndyn;
             if (!tot) {
+                // the engine cannot back out of a partially initialized six-rank model: fail as for a load-time OOM
+                if (NC == 6)
+                    throw CardsRefused("DSV4_NC=6: no expert pool slots on any GPU after sizing (check free VRAM, --reserve and DSV4_POOL_BPL_MB)");
                 if (E->gborrow) {   // review r19 M1: degrade (chunk buffers allocated, borrowing off), never abort
                     E->gborrow = false;
                     logf_("WARNING no pool slots on any card: workspace borrowing off\n");

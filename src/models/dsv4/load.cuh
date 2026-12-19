@@ -41,7 +41,57 @@ static std::vector<int> pick_cards(const Options& o) {
     const std::string w = "DSV4_NC=" + std::to_string(nc);
     if (o.gguf_model.empty()) throw CardsRefused(w + " runs a GGUF model set only (--gguf DIR)");
     if (!o.asplit) throw CardsRefused(w + " needs the attention split (no --asplit 0)");
+    if (nc == 6 && getenv("DSV4_NOP2P"))
+        throw CardsRefused(w + " exchanges card to card only: unset DSV4_NOP2P (the host-memory exchange is for up to four cards)");
     return dev;
+}
+// dsv4_run --check-devices: what pick_cards()/create() will find on this box, without loading anything: the visible
+// card count against DSV4_NC, every rank (name, PCI address) and every directed peer link. DSV4_NC=6 needs the whole
+// mesh; up to four cards can still exchange through pinned host memory. False = the start would be refused.
+bool check_devices() {
+    int nvis = 0;
+    const cudaError_t e = cudaGetDeviceCount(&nvis);
+    if (e != cudaSuccess) {
+        logf_("check-devices: cudaGetDeviceCount: %s\n", cudaGetErrorString(e));
+        return false;
+    }
+    std::string err;
+    const int nc = card_count(getenv("DSV4_NC"), nvis, err);
+    if (!nc) {
+        logf_("check-devices: %s\n", err.c_str());
+        return false;
+    }
+    const bool nop2p = getenv("DSV4_NOP2P") != nullptr;
+    if (nc == 6 && nop2p) {
+        logf_("check-devices: DSV4_NC=6 with DSV4_NOP2P: six ranks exchange card to card only\n");
+        return false;
+    }
+    int missing = 0;
+    for (int k = 0; k < nc; k++) {
+        cudaDeviceProp p{};
+        char bus[64] = "?";
+        if (cudaGetDeviceProperties(&p, k) != cudaSuccess) snprintf(bus, sizeof bus, "unknown card %d", k);
+        else if (cudaDeviceGetPCIBusId(bus, sizeof bus, k) != cudaSuccess) bus[0] = '?';
+        logf_("rank %d: %s, sm_%d%d, PCI %s\n", k, p.name, p.major, p.minor, bus);
+        for (int j = 0; j < nc; j++) {
+            if (j == k) continue;
+            int ok = 0;
+            if (nop2p || cudaDeviceCanAccessPeer(&ok, k, j) != cudaSuccess || !ok) {
+                missing++;
+                logf_("  peer %d -> %d: no direct access\n", k, j);
+            }
+        }
+    }
+    const int want = nc * (nc - 1);
+    logf_("check-devices: %d GPUs visible, DSV4_NC runs %d ranks: %d of %d directed peer links%s\n", nvis, nc,
+          want - missing, want, nop2p ? " (DSV4_NOP2P: none)" : "");
+    cudaGetLastError();
+    if (missing && nc == 6) {
+        logf_("check-devices: DSV4_NC=6 needs every link (no host-memory exchange at six ranks): refused\n");
+        return false;
+    }
+    if (missing) logf_("check-devices: the missing links cost the host-memory exchange (slower)\n");
+    return true;
 }
 // More than 3 cards: the exchange between every ordered pair proven before the model loads, so a board that corrupts or
 // drops traffic (IOMMU, ACS, a bad riser) is refused instead of answering wrongly. Three rounds, all cards at once in each
@@ -436,6 +486,9 @@ Engine* create(const Options& opt) {
             }
         E->asplit = all && !p2p_fail;
         // (GGUF pool mode only: its splits exchange through LL12 receive words and staged copies alone)
+        if (NC == 6 && !E->asplit)   // six ranks run card to card only: no host-memory fallback, refuse before the load
+            throw CardsRefused("DSV4_NC=6 needs CUDA peer access between every pair of the six cards (" +
+                               std::to_string(NC * (NC - 1)) + " directed links): refused, no host-memory fallback");
         E->hostx = !E->asplit && NC >= 3 && !o.gguf_dir.empty() && !getenv("DSV4_NOHOSTX");
         if (E->hostx) E->asplit = true;
         if (E->hostx && !getenv("DSV4_NOLLGATE")) {   // [dsv4-rel-pollbo]: one poller per block on host words
@@ -464,6 +517,8 @@ Engine* create(const Options& opt) {
     // R16: the non-FP4 pool (M23 / GGUF packs: every expert has a host copy) spread over the cards, each card running its
     // own pool experts of every layer on a copy of x / ids / w (the R9 X4 / X5 exchanges); results added in routing order
     E->psplit = !E->xsplit && E->asplit && o.dyn && !E->dyn_fp4 && E->pfmt != XF_CB3 && !o.band_cb3 && !getenv("DSV4_NOPSPLIT");
+    if (NC == 6 && !E->psplit)
+        throw CardsRefused("DSV4_NC=6 runs the GGUF routed experts in the split pool only (--xsplit 0, --dyn 1, no --band-cb3, no DSV4_NOPSPLIT)");
     if (E->psplit) logf_("pool experts of every layer split over the %d cards%s\n", NC, NC > 3 && E->hostx ? " (host memory)" : " (P2P)");
     E->borrow = o.borrow && E->xsplit && E->dyn_fp4;
     // R19 [dsv4-r19-pool]: the split M23 / GGUF pool lends its tail to long prefills (every expert has a host copy)

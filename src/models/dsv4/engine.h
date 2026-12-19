@@ -282,6 +282,8 @@ struct StepTimes {               // decode step split (ms), summed over layers
 class Engine;
 // throws CardsRefused when DSV4_NC asks for something this box cannot run (before any weight is loaded); the callers exit
 Engine* create(const Options& o);
+// dsv4_run --check-devices: the card selection and peer mesh DSV4_NC asks for, without model weights (load.cuh)
+bool check_devices();
 // prefill the prompt (all tokens), returns the greedy next token; nll (optional): per-position NLL of the next
 // prompt token (ppl check; costs a head pass per position).
 // follow [dsv4-xcall]: prompt tokens later prefill calls still feed (a chunked prompt's part): the call's tail may skip

@@ -1,8 +1,8 @@
 #pragma once
 // Split plan of the DSV4 engine: what each card holds for a given card count (attention heads by wo_a group, wo_b rows,
 // output head rows, the layer cut). Pure host arithmetic, no CUDA: tests/dsv4_plan_unit.cpp runs it on the CPU.
-// 3 cards give the numbers the engine always had; the arithmetic is general up to MAXCARDS, the engine runs 3 and 4
-// (card_count).
+// 3 cards give the numbers the engine always had; the arithmetic is general up to MAXCARDS, the engine runs 3, 4 and 6
+// (card_count; 6 needs CUDA peer access between every pair of cards, checked in create()).
 #include <algorithm>
 #include <cstdlib>
 #include <string>
@@ -92,14 +92,15 @@ double layer_cut(int nc, int nl, int last_max, F value, std::vector<int>& cut) {
     return best;
 }
 
-// DSV4_NC: unset / empty = 3 (whatever the box has), "3", "4"; anything else is refused. Returns the card count, or 0
-// with the reason in err.
+// DSV4_NC: unset / empty = 3 (whatever the box has), "3", "4", "6" (six cards with CUDA peer access between every
+// pair, see create()); anything else is refused. Returns the card count, or 0 with the reason in err.
 inline int card_count(const char* v, int visible, std::string& err) {
     if (!v || !*v) return 3;
     char* end = nullptr;
     const long n = strtol(v, &end, 10);
-    if (end == v || *end || (n != 3 && n != 4)) {
-        err = std::string("DSV4_NC=") + v + ": DeepSeek runs on 3 cards (the default) or 4 (DSV4_NC=4)";
+    if (end == v || *end || (n != 3 && n != 4 && n != 6)) {
+        err = std::string("DSV4_NC=") + v +
+              ": DeepSeek runs on 3 cards (the default), 4 (DSV4_NC=4) or 6 (DSV4_NC=6, peer access between every pair)";
         return 0;
     }
     if (visible < n) {

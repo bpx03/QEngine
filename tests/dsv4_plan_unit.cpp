@@ -1,6 +1,6 @@
 // DSV4 split plan (src/models/dsv4/engine_plan.h): 3 cards give exactly the numbers the engine had before the planner
 // (shares, head rows, and the layer cut of the old two-loop search on random cards), 4 cards the even split, 5-8 cards
-// complete and near-even shares; DSV4_NC is read strictly. CPU only (ctest).
+// complete and near-even shares; DSV4_NC is read strictly (3, 4 and 6 run). CPU only (ctest).
 #include "models/dsv4/engine_plan.h"
 
 #include <cmath>
@@ -135,7 +135,10 @@ static void count() {
     std::string e;
     CHECK(card_count(nullptr, 4, e) == 3 && card_count("", 8, e) == 3 && e.empty(), "unset = 3 whatever is visible");
     CHECK(card_count("3", 4, e) == 3 && card_count("4", 4, e) == 4 && card_count("4", 6, e) == 4 && e.empty(), "3 and 4");
-    for (const char* v : {"2", "5", "8", "0", "-4", "4x", "four", "3.5"}) {
+    CHECK(card_count("6", 6, e) == 6 && card_count("6", 8, e) == 6 && e.empty(), "6");
+    e.clear();
+    CHECK(card_count("6", 5, e) == 0 && e.find("found 5") != std::string::npos, "six on five cards: %s", e.c_str());
+    for (const char* v : {"2", "5", "7", "8", "0", "-4", "4x", "four", "3.5"}) {
         e.clear();
         CHECK(card_count(v, 8, e) == 0 && e.find(v) != std::string::npos, "DSV4_NC=%s", v);
     }

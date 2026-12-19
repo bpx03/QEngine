@@ -82,6 +82,7 @@ static RowCmp cmp_rows(const float* A, const float* B, int K) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--check-devices") == 0) return dsv4::check_devices() ? 0 : 2;   // mesh probe, no weights
     g_argc = argc;
     g_argv = argv;
     dsv4::Options o;
