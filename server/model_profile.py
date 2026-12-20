@@ -429,11 +429,11 @@ FLAGS = {
     "fill_passes": Knob(cap="multi", when=lambda v, a: bool(v), note="no shared prefill batches on this engine"),
     "bg_archive": Knob(cap="archive", note="the engine has no background archive call"),
     "pause_wait": Knob(cap="pause", note="the engine cannot pause decoding sequences; a request that does not fit waits"),
-    "disk_cache": Knob(QWEN, note="no disk cache: conversations live in VRAM and host RAM only",
+    "disk_cache": Knob(QWEN | {GLIMMER}, note="no disk cache: conversations live in VRAM and host RAM only",
                        when=lambda v, a: bool(v)),
-    "disk_cache_gb": Knob(QWEN, note="no disk cache"),
-    "persist_idle": Knob(QWEN, note="no disk cache"),
-    "disk_eager": Knob(QWEN, note="no disk cache", when=lambda v, a: bool(v)),
+    "disk_cache_gb": Knob(QWEN | {GLIMMER}, note="no disk cache"),
+    "persist_idle": Knob(QWEN | {GLIMMER}, note="no disk cache"),
+    "disk_eager": Knob(QWEN | {GLIMMER}, note="no disk cache", when=lambda v, a: bool(v)),
     "presence_penalty": Knob(cap="penalty", note="the sampler has no presence / frequency penalty",
                              when=lambda v, a: bool(v)),
     "frequency_penalty": Knob(cap="penalty", note="the sampler has no presence / frequency penalty",
@@ -490,7 +490,7 @@ ENV = {
     "QE_P2P": Knob({Q27, QFN, GLM}),
     "QE_STEER": Knob(QWEN | {DSV4, GLM, INK}, note="activation steering is for Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash and Inkling-2-Mini"),
     "QE_STEER_DIR": Knob(QWEN | {DSV4, GLM, INK}), "QE_STEER_DEFAULT": Knob(QWEN | {DSV4, GLM, INK}),
-    "QE_DISK_CACHE": Knob(QWEN, note="no disk cache on this engine"),
+    "QE_DISK_CACHE": Knob(QWEN | {GLIMMER}, note="no disk cache on this engine"),
     "QE_GLM_MODEL": Knob({GLM}),
     # server defaults that need an engine capability
     "QE_VRAM_LOW_MB": Knob({Q27}), "QE_VRAM_TARGET_MB": Knob({Q27}), "QE_SNAP_ASYNC": Knob({Q27}), "QE_SNAP_DEMOTE": Knob({Q27}), "QE_ARCHIVE_WAIT_S": Knob({Q27}),
@@ -527,15 +527,15 @@ def _gib_to_gb(v):
 
 COMMON = {
     "QE_MAX_SEQS": (_whole, {QFN: "FLASH_MAX_SEQS", GPTOSS: "GPTOSS_SLOTS", GLM: "GLM_CONVS", INK: "INK_SLOTS",
-                             DSV4: "--max-active"}),
+                             DSV4: "--max-active", GLIMMER: "GLIMMER_SLOTS"}),
     "QE_KV_ARCHIVE_GB": (_size, {QFN: ("FLASH_KV_ARCHIVE_GB", _gib_to_gb), GLM: ("GLM_ARC_GB", _gib_to_gb),
-                                 DSV4: "--archive-gib"}),
+                                 DSV4: "--archive-gib", GLIMMER: "GLIMMER_KV_ARCHIVE_GB"}),
     "QE_KV_BITS": (_whole, {QFN: "FLASH_KV_BITS"}),
     "QE_COMM": (str, {QFN: "FLASH_COMM"}),
 }
 
 # [common-names] the most conversations each engine is built for (DSV4 has no limit of its own)
-SEATS_MAX = {QFN: 32, GPTOSS: 16, INK: 16, GLM: 64, DSV4: 64, GLIMMER: 1}
+SEATS_MAX = {QFN: 32, GPTOSS: 16, INK: 16, GLM: 64, DSV4: 64, GLIMMER: 32}
 COMM_PATHS = ("auto", "p2p", "pull", "push", "ce", "host")  # (comm_select_path, src/common/kernels/comm_probe.cuh)
 
 

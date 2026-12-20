@@ -1,4 +1,5 @@
 #include "engine.h"
+#include "archive.h"
 #include "kernels.cuh"
 #include "dflash.cuh"
 
@@ -137,6 +138,9 @@ struct Worker {
     float* mlp_g = nullptr;         // [kGlimmerChunk][i_l]
     float* mlp_u = nullptr;         // [kGlimmerChunk][i_l]
     bf16* w_scratch = nullptr;      // [max(i_l, qkvg_rows, H) * max(H, i_l)] for cuBLAS dequant
+    size_t w_scratch_bytes = 0;
+    uint8_t* h_arch_stage = nullptr; // lazy 64 MB pinned staging buffer for Tier 5 archive DMA
+    size_t arch_stage_bytes = 0;
     int8_t* w4a8_xq = nullptr;      // aliased into w_scratch (zero extra VRAM)
     float* w4a8_xsc = nullptr;      // aliased into w_scratch
     float* w4a8_xgsum = nullptr;    // aliased into w_scratch
@@ -264,6 +268,7 @@ struct Worker {
         if (h_lse_pin) cudaFreeHost(h_lse_pin);
         if (h_raw_topk_pin) cudaFreeHost(h_raw_topk_pin);
         if (h_raw_logits_pin) cudaFreeHost(h_raw_logits_pin);
+        if (h_arch_stage) cudaFreeHost(h_arch_stage);
         if (d_bias_ids) cudaFree(d_bias_ids);
         if (d_bias_vals) cudaFree(d_bias_vals);
         if (cublas) cublasDestroy(cublas);
@@ -283,6 +288,12 @@ struct Worker {
     void ensure_raw_logits_pin() {
         if (h_raw_logits_pin) return;
         CUDA_CHECK(cudaHostAlloc(&h_raw_logits_pin, (size_t)kMaxSlots * v_l * sizeof(float), cudaHostAllocPortable));
+    }
+
+    void ensure_arch_stage() {
+        if (h_arch_stage) return;
+        arch_stage_bytes = 64ULL << 20;  // 64 MB pinned DMA staging buffer per GPU
+        CUDA_CHECK(cudaHostAlloc(&h_arch_stage, arch_stage_bytes, cudaHostAllocPortable));
     }
 
     struct RowSlice {
@@ -483,7 +494,8 @@ struct Worker {
             (size_t)qkvg_rows * H,
             (size_t)H * i_l
         });
-        w_scratch = (bf16*)dalloc(max_w_elems * sizeof(bf16));
+        w_scratch_bytes = max_w_elems * sizeof(bf16);
+        w_scratch = (bf16*)dalloc(w_scratch_bytes);
         {
             const size_t max_k = (size_t)std::max(H, i_l);
             const size_t xq_bytes = ((size_t)kGlimmerChunk * max_k + 255) & ~size_t(255);
@@ -553,6 +565,129 @@ struct Worker {
             }
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    // Tier 5: Extract a slot's full SWA + Global paged KV to a contiguous host shard buffer via pinned DMA
+    void extract_slot_kv(int slot, int swa_rows, int n_pages, uint8_t* dst) {
+        CUDA_CHECK(cudaSetDevice(dev));
+        ensure_arch_stage();
+        size_t out_off = 0;
+
+        // 1. SWA-2048 layers: [n_swa][2 (K,V)][swa_rows][nkv_l][128] bf16
+        if (swa_rows > 0) {
+            const size_t side_bytes = (size_t)swa_rows * nkv_l * 128 * sizeof(bf16);
+            const size_t layer_bytes = 2 * side_bytes;
+            size_t stg_used = 0;
+            size_t flush_dst = out_off;
+            auto flush_swa = [&]() {
+                if (stg_used == 0) return;
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::memcpy(dst + flush_dst, h_arch_stage, stg_used);
+                flush_dst += stg_used;
+                stg_used = 0;
+            };
+            for (int i = 0; i < cfg->layers; i++) {
+                const LayerW& L = layers[i];
+                if (!L.is_swa) continue;
+                if (stg_used + layer_bytes > arch_stage_bytes) flush_swa();
+                const size_t s_off = (size_t)slot * L.kv_cap * nkv_l * 128;
+                CUDA_CHECK(cudaMemcpyAsync(h_arch_stage + stg_used, L.k_cache + s_off,
+                                           side_bytes, cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaMemcpyAsync(h_arch_stage + stg_used + side_bytes, L.v_cache + s_off,
+                                           side_bytes, cudaMemcpyDeviceToHost, stream));
+                stg_used += layer_bytes;
+                out_off += layer_bytes;
+            }
+            flush_swa();
+        }
+
+        // 2. Global NoPE paged layers: gather into w_scratch on GPU, then single contiguous D2H DMA per chunk
+        if (n_pages > 0) {
+            const int* pt = d_page_table + (size_t)slot * max_pages;
+            const size_t page_bytes = use_kv4 ? ((size_t)kKvPageSize * nkv_l * 160)
+                                              : ((size_t)kKvPageSize * nkv_l * 512);
+            const int chunk_pages = std::max(1, (int)(std::min(w_scratch_bytes, arch_stage_bytes) / page_bytes));
+            for (int i = 0; i < cfg->layers; i++) {
+                LayerW& L = layers[i];
+                if (L.is_swa) continue;
+                for (int p0 = 0; p0 < n_pages; p0 += chunk_pages) {
+                    const int cnt = std::min(n_pages - p0, chunk_pages);
+                    const size_t bytes = (size_t)cnt * page_bytes;
+                    if (L.k_q4) {
+                        pack_global_kv_q4(L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta,
+                                          pt, p0, cnt, nkv_l, w_scratch, false, stream);
+                    } else {
+                        pack_global_kv_bf16(L.k_cache, L.v_cache,
+                                            pt, p0, cnt, nkv_l, w_scratch, false, stream);
+                    }
+                    CUDA_CHECK(cudaMemcpyAsync(h_arch_stage, w_scratch, bytes, cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    std::memcpy(dst + out_off, h_arch_stage, bytes);
+                    out_off += bytes;
+                }
+            }
+        }
+    }
+
+    // Tier 5: Restore SWA + Global paged KV from a contiguous host shard buffer into `slot`
+    // (`src_n_pages`: total pages stored per global layer in `src`; `restore_pages`: pages to unpack)
+    void restore_slot_kv(int slot, int swa_rows, int src_n_pages, int restore_pages, const uint8_t* src) {
+        CUDA_CHECK(cudaSetDevice(dev));
+        ensure_arch_stage();
+        size_t in_off = 0;
+
+        // 1. SWA-2048 layers
+        if (swa_rows > 0) {
+            const size_t side_bytes = (size_t)swa_rows * nkv_l * 128 * sizeof(bf16);
+            const size_t layer_bytes = 2 * side_bytes;
+            size_t stg_used = 0;
+            for (int i = 0; i < cfg->layers; i++) {
+                LayerW& L = layers[i];
+                if (!L.is_swa) continue;
+                if (stg_used + layer_bytes > arch_stage_bytes) {
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    stg_used = 0;
+                }
+                std::memcpy(h_arch_stage + stg_used, src + in_off, layer_bytes);
+                const size_t d_off = (size_t)slot * L.kv_cap * nkv_l * 128;
+                CUDA_CHECK(cudaMemcpyAsync(L.k_cache + d_off, h_arch_stage + stg_used,
+                                           side_bytes, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(L.v_cache + d_off, h_arch_stage + stg_used + side_bytes,
+                                           side_bytes, cudaMemcpyHostToDevice, stream));
+                stg_used += layer_bytes;
+                in_off += layer_bytes;
+            }
+            if (stg_used > 0) CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+
+        // 2. Global NoPE paged layers
+        if (src_n_pages > 0) {
+            const int* pt = d_page_table + (size_t)slot * max_pages;
+            const size_t page_bytes = use_kv4 ? ((size_t)kKvPageSize * nkv_l * 160)
+                                              : ((size_t)kKvPageSize * nkv_l * 512);
+            const size_t src_layer_bytes = (size_t)src_n_pages * page_bytes;
+            const int chunk_pages = std::max(1, (int)(std::min(w_scratch_bytes, arch_stage_bytes) / page_bytes));
+            const int use_pages = std::min(src_n_pages, restore_pages);
+            for (int i = 0; i < cfg->layers; i++) {
+                LayerW& L = layers[i];
+                if (L.is_swa) continue;
+                for (int p0 = 0; p0 < use_pages; p0 += chunk_pages) {
+                    const int cnt = std::min(use_pages - p0, chunk_pages);
+                    const size_t bytes = (size_t)cnt * page_bytes;
+                    std::memcpy(h_arch_stage, src + in_off + (size_t)p0 * page_bytes, bytes);
+                    CUDA_CHECK(cudaMemcpyAsync(w_scratch, h_arch_stage, bytes, cudaMemcpyHostToDevice, stream));
+                    if (L.k_q4) {
+                        pack_global_kv_q4(L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta,
+                                          pt, p0, cnt, nkv_l, w_scratch, true, stream);
+                    } else {
+                        pack_global_kv_bf16(L.k_cache, L.v_cache,
+                                            pt, p0, cnt, nkv_l, w_scratch, true, stream);
+                    }
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                }
+                in_off += src_layer_bytes;
+            }
+        }
     }
 
     void load_drafter(const SafeTensors& st, int block_size, int mask_id,
@@ -719,17 +854,23 @@ struct SlotState {
     bool active = false;
     bool prefilling = false;
     int prio = 0;
+    uint64_t conv_id = 0;
     uint64_t affinity = 0;
     uint64_t last_use = 0;
+    std::chrono::steady_clock::time_point last_tp = std::chrono::steady_clock::now();
     std::vector<int> cached_ids;
     std::vector<int> pages;  // physical global KV pages [0 .. ceil(len/64)-1]
+    uint64_t archived_hash = 0;
+    size_t archived_len = 0;
 
     // Active chunked prefill state
     std::vector<int> pf_ids;
     int pf_pos = 0;
     int pf_target = 0;
+    int pf_hint = 0;
     int pf_reused = 0;
     int pf_copied = 0;
+    bool pf_from_archive = false;
     int pf_first_tok = -1;
 
     // Live generation state
@@ -795,6 +936,10 @@ struct Engine::Impl {
     long long evict_count = 0;
     long long grow_count = 0;
 
+    // Tier 5: Host-RAM + Disk KV archive & warm system-prefix snapshots
+    ArchiveManager archive;
+    uint64_t next_conv_id = 1;
+
     // Persistent double-buffer slot index & monotonic P2P sequence across calls
     int ar_buf = 0;
     uint32_t ar_seq = 0;
@@ -853,8 +998,73 @@ struct Engine::Impl {
         S.pages.clear();
         S.cached_ids.clear();
         S.prio = 0;
+        S.conv_id = 0;
+        S.archived_hash = 0;
+        S.archived_len = 0;
         S.last_tok = -1;
         if (slot == dfl_owner_slot) dfl_owner_slot = -1;
+    }
+
+    // Extract a slot's KV (or prefix [0, snap_len)) into the host RAM archive (or warm prefix cache)
+    bool archive_slot_now(int slot, bool is_prefix_snap = false, int snap_len = 0, uint64_t protect_hash = 0) {
+        if (slot < 0 || slot >= num_slots) return false;
+        SlotState& S = slots[slot];
+        const int n_tok = is_prefix_snap ? snap_len : (int)S.cached_ids.size();
+        if (n_tok <= 0 || n_tok > (int)S.cached_ids.size()) return false;
+        if (!is_prefix_snap) {
+            if (!archive.ram_enabled() || n_tok < archive.archive_min_tokens()) return false;
+        } else {
+            if (!archive.prefix_snap_enabled()) return false;
+        }
+
+        const uint64_t chash = hash_token_ids(S.cached_ids.data(), (size_t)n_tok);
+        if (!is_prefix_snap) {
+            if ((S.archived_hash == chash && S.archived_len == (size_t)n_tok) ||
+                archive.has_ram_exact(chash, (size_t)n_tok)) {
+                S.archived_hash = chash;
+                S.archived_len = (size_t)n_tok;
+                return true;
+            }
+        } else if (archive.has_prefix_snap(S.cached_ids.data(), n_tok)) {
+            return true;
+        }
+
+        const size_t shard_bytes = archive.shard_bytes_for(n_tok);
+        const size_t tot_bytes = (size_t)workers.size() * shard_bytes;
+        if (!is_prefix_snap && !archive.has_host_room_for(tot_bytes)) return false;
+
+        const int ng = (int)workers.size();
+        const int swa_cap = workers[0]->cfg->sliding_window + kDflMaxBlock;
+        const int swa_rows = std::min(n_tok, swa_cap);
+        const int n_pages = (n_tok + kKvPageSize - 1) / kKvPageSize;
+
+        ArchiveEntry entry;
+        entry.conv_id = is_prefix_snap ? 0 : (S.conv_id ? S.conv_id : next_conv_id++);
+        if (!is_prefix_snap && S.conv_id == 0) S.conv_id = entry.conv_id;
+        entry.affinity = S.affinity;
+        entry.last_use = S.last_use ? S.last_use : ++tick;
+        entry.last_tp = S.last_tp;
+        entry.prio = S.prio;
+        entry.ids.assign(S.cached_ids.begin(), S.cached_ids.begin() + n_tok);
+        entry.swa_rows = swa_rows;
+        entry.n_pages = n_pages;
+        entry.content_hash = chash;
+        entry.total_bytes = tot_bytes;
+        entry.is_prefix_snap = is_prefix_snap;
+
+        for (int r = 0; r < ng; r++) {
+            entry.shards[r] = std::make_shared<std::vector<uint8_t>>(shard_bytes);
+        }
+        run_all([&](int r) {
+            workers[r]->extract_slot_kv(slot, swa_rows, n_pages, entry.shards[r]->data());
+        });
+
+        bool ok = archive.put_ram(std::move(entry), true, protect_hash);
+        if (ok && !is_prefix_snap) {
+            S.archived_hash = chash;
+            S.archived_len = (size_t)n_tok;
+        }
+        return ok;
     }
 
     // Evict coldest idle slot (lowest prio, then oldest last_use) that holds >= 1 page
@@ -871,6 +1081,10 @@ struct Engine::Impl {
             }
         }
         if (victim < 0) return false;
+        // Preserve eligible long conversation in host RAM before reclaiming its VRAM pages
+        if (!slots[victim].cached_ids.empty()) {
+            archive_slot_now(victim);
+        }
         release_slot_pages(victim);
         evict_count++;
         return true;
@@ -2527,6 +2741,7 @@ Engine::Engine(const std::string& model_dir, const std::vector<int>& devices, in
         impl_->workers[r]->alloc_global_kv_pool(pool_pages);
     });
     impl_->init_page_pool(pool_pages, min_pages);
+    impl_->archive.init(cfg_, ng, impl_->workers[0]->nkv_l, use_kv4);
 
     double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     fprintf(stderr,
@@ -2671,10 +2886,13 @@ void Engine::reset() {
         S.pf_ids.clear();
         S.pf_pos = S.pf_target = S.pf_reused = S.pf_copied = 0;
         S.pf_first_tok = -1;
+        S.pf_hint = 0;
+        S.pf_from_archive = false;
         S.last_tok = -1;
         S.limit_remaining = -1;
         Impl::clear_req_mods(S);
     }
+    impl_->archive.clear_ram(false);
     impl_->cur_slot = 0;
     impl_->dfl_owner_slot = -1;
     impl_->dfl_synced_pos = 0;
@@ -2682,6 +2900,7 @@ void Engine::reset() {
     impl_->spec_qpos = 0;
     last_reused_ = 0;
     last_copied_ = 0;
+    last_from_archive_ = 0;
     last_slot_ = 0;
     if (impl_->drafter_loaded) {
         for (auto& wp : impl_->workers) {
@@ -2716,6 +2935,7 @@ void Engine::release(int slot) {
     S.active = false;
     S.prefilling = false;
     S.last_use = ++impl_->tick;
+    S.last_tp = std::chrono::steady_clock::now();
     S.limit_remaining = -1;
     Impl::clear_req_mods(S);
     auto& ap = impl_->active_prefills;
@@ -2734,6 +2954,8 @@ int Engine::probe_cached(const int* ids, int n) const {
         int lcp = Impl::safe_lcp(S.cached_ids, ids, n, cfg_.sliding_window);
         if (lcp > best) best = lcp;
     }
+    ArchiveMatch am = impl_->archive.find_best_match(ids, n);
+    if (am.lcp > best) best = am.lcp;
     return best;
 }
 
@@ -2773,7 +2995,7 @@ void Engine::pool_counters(long long out[6]) const {
     out[5] = 0LL;
 }
 
-int Engine::start_begin(const int* ids, int n, uint64_t affinity, int /*hint*/) {
+int Engine::start_begin(const int* ids, int n, uint64_t affinity, int hint) {
     if (!ids || n <= 0) return -2;
     if (n >= max_ctx_) return -3;
     for (int i = 0; i < n; i++) {
@@ -2829,37 +3051,98 @@ int Engine::start_begin(const int* ids, int n, uint64_t affinity, int /*hint*/) 
         }
     }
 
+    // Tier 5: Check host RAM archive, warm system-prefix snapshots, and cold disk index
+    const int best_vram_lcp = (donor >= 0) ? donor_lcp : best_lcp;
+    ArchiveMatch am = impl_->archive.find_best_match(ids, n);
+    bool use_archive = (am.kind != ArchiveMatch::NONE) &&
+                       ((best_vram_lcp == 0 && am.lcp > 0) || (am.lcp > best_vram_lcp + 32));
+
     SlotState& S = impl_->slots[pick];
     int reuse = best_lcp;
     int copied = 0;
+    bool from_archive = false;
+    uint64_t restored_conv_id = 0;
 
-    if (donor >= 0) {
-        impl_->trim_excess_pages(pick, 0);
-        if (!impl_->alloc_pages_for_slot(pick, n)) return -1;
-        const int copy_pages = (donor_lcp + kKvPageSize - 1) / kKvPageSize;
-        const int swa_cap = cfg_.sliding_window + kDflMaxBlock;
-        const int swa_rows = std::min((int)impl_->slots[donor].cached_ids.size(), swa_cap);
-        impl_->run_all([&](int r) {
-            impl_->workers[r]->copy_prefix_kv(donor, pick, copy_pages, swa_rows);
-        });
-        reuse = donor_lcp;
-        copied = donor_lcp;
-    } else {
-        if (reuse == 0) impl_->trim_excess_pages(pick, 0);
-        if (!impl_->alloc_pages_for_slot(pick, n)) return -1;
+    // If overwriting an unrelated or diverging idle conversation in `pick`, archive it to RAM first!
+    const int prev_pick_len = (int)S.cached_ids.size();
+    const bool same_conv_in_pick = (!use_archive && donor < 0 && prev_pick_len > 0 && best_lcp >= prev_pick_len - 16);
+    if (!same_conv_in_pick && prev_pick_len > 0) {
+        impl_->archive_slot_now(pick, false, 0, use_archive ? am.content_hash : 0);
+    }
+
+    if (use_archive) {
+        ArchiveEntry disk_tmp;
+        const ArchiveEntry* ae = nullptr;
+        if (am.kind == ArchiveMatch::DISK) {
+            if (impl_->archive.load_disk_match(am, ++impl_->tick, disk_tmp)) {
+                ae = &disk_tmp;
+            }
+        } else {
+            ae = impl_->archive.get_ram_or_prefix(am, ++impl_->tick);
+        }
+
+        if (ae && ae->shards[0]) {
+            impl_->trim_excess_pages(pick, 0);
+            if (!impl_->alloc_pages_for_slot(pick, n)) return -1;
+            const int restore_pages = (am.lcp + kKvPageSize - 1) / kKvPageSize;
+            const int swa_rows = ae->swa_rows;
+            const int src_n_pages = ae->n_pages;
+            impl_->run_all([&](int r) {
+                impl_->workers[r]->restore_slot_kv(pick, swa_rows, src_n_pages, restore_pages, ae->shards[r]->data());
+            });
+            reuse = am.lcp;
+            copied = 0;
+            from_archive = true;
+            if (am.kind != ArchiveMatch::PREFIX && ae->conv_id != 0) {
+                restored_conv_id = ae->conv_id;
+            }
+            if (am.kind == ArchiveMatch::DISK && impl_->archive.ram_enabled()) {
+                impl_->archive.put_ram(std::move(disk_tmp));
+            }
+        } else {
+            use_archive = false;
+        }
+    }
+
+    if (!use_archive) {
+        if (donor >= 0) {
+            impl_->trim_excess_pages(pick, 0);
+            if (!impl_->alloc_pages_for_slot(pick, n)) return -1;
+            const int copy_pages = (donor_lcp + kKvPageSize - 1) / kKvPageSize;
+            const int swa_cap = cfg_.sliding_window + kDflMaxBlock;
+            const int swa_rows = std::min((int)impl_->slots[donor].cached_ids.size(), swa_cap);
+            impl_->run_all([&](int r) {
+                impl_->workers[r]->copy_prefix_kv(donor, pick, copy_pages, swa_rows);
+            });
+            reuse = donor_lcp;
+            copied = donor_lcp;
+        } else {
+            if (reuse == 0) impl_->trim_excess_pages(pick, 0);
+            if (!impl_->alloc_pages_for_slot(pick, n)) return -1;
+        }
     }
 
     const int active_before = impl_->count_active_slots();
+    if (from_archive && restored_conv_id != 0) {
+        S.conv_id = restored_conv_id;
+    } else if (!same_conv_in_pick || S.conv_id == 0) {
+        S.conv_id = impl_->next_conv_id++;
+    }
     S.active = true;
     S.prefilling = true;
     S.prio = 1;
     S.affinity = affinity;
     S.last_use = ++impl_->tick;
+    S.last_tp = std::chrono::steady_clock::now();
+    S.archived_hash = 0;
+    S.archived_len = 0;
     S.pf_ids.assign(ids, ids + n);
     S.pf_pos = reuse;
     S.pf_target = n;
+    S.pf_hint = (hint >= 256 && hint < n && hint <= cfg_.sliding_window) ? hint : 0;
     S.pf_reused = reuse;
     S.pf_copied = copied;
+    S.pf_from_archive = from_archive;
     S.pf_first_tok = -1;
     S.last_tok = -1;
     S.limit_remaining = -1;
@@ -2875,7 +3158,7 @@ int Engine::start_begin(const int* ids, int n, uint64_t affinity, int /*hint*/) 
     impl_->spec_qpos = 0;
 
     if (impl_->drafter_loaded) {
-        if (active_before == 0 && copied == 0) {
+        if (active_before == 0 && copied == 0 && !from_archive) {
             impl_->dfl_owner_slot = pick;
             impl_->dfl_synced_pos = reuse;
             for (auto& wp : impl_->workers) {
@@ -2896,12 +3179,30 @@ int Engine::prefill_more_slot(int slot, int budget) {
     int rem = S.pf_target - S.pf_pos;
     if (rem <= 0) return 1;
     int take = std::min({rem, std::max(1, budget), impl_->pf_chunk});
+
+    // Warm system-prompt prefix snapshot: if this prompt will wrap past SWA-2048 and its
+    // system prompt (`pf_hint`) isn't snapshotted yet, split once at `pf_hint` and snapshot it!
+    const bool want_snap =
+        impl_->archive.prefix_snap_enabled() &&
+        S.pf_hint >= 256 && S.pf_hint <= cfg_.sliding_window &&
+        S.pf_target > cfg_.sliding_window + kDflMaxBlock &&
+        S.pf_pos < S.pf_hint &&
+        !impl_->archive.has_prefix_snap(S.pf_ids.data(), S.pf_hint);
+    bool do_snap_now = false;
+    if (want_snap && S.pf_pos + take >= S.pf_hint) {
+        take = S.pf_hint - S.pf_pos;
+        do_snap_now = true;
+    }
+
     bool last = (S.pf_pos + take == S.pf_target);
     impl_->forward_chunk(cfg_, p2p_, slot, S.pf_ids.data() + S.pf_pos, take, S.pf_pos, last, nullptr);
     S.cached_ids.insert(S.cached_ids.end(),
                         S.pf_ids.begin() + S.pf_pos,
                         S.pf_ids.begin() + S.pf_pos + take);
     S.pf_pos += take;
+    if (do_snap_now) {
+        impl_->archive_slot_now(slot, /*is_prefix_snap=*/true, S.pf_hint);
+    }
     if (last) {
         const bool sampled = (S.samp.temperature > 0.0f);
         const int k_use = (S.samp.top_k > 0 && S.samp.top_k <= kTopKMax) ? S.samp.top_k : kTopKMax;
@@ -2945,7 +3246,16 @@ int Engine::prefill_multi(const int* slot_ids, int n, int budget, int* done) {
             if (done) done[i] = 1;
             continue;
         }
-        const int take = std::min(rem, cap - total_m);
+        int take = std::min(rem, cap - total_m);
+        const bool want_snap =
+            impl_->archive.prefix_snap_enabled() &&
+            S.pf_hint >= 256 && S.pf_hint <= cfg_.sliding_window &&
+            S.pf_target > cfg_.sliding_window + kDflMaxBlock &&
+            S.pf_pos < S.pf_hint &&
+            !impl_->archive.has_prefix_snap(S.pf_ids.data(), S.pf_hint);
+        if (want_snap && S.pf_pos + take >= S.pf_hint) {
+            take = S.pf_hint - S.pf_pos;
+        }
         const bool is_last = (S.pf_pos + take == S.pf_target);
         if (is_last && S.samp.temperature > 0.0f) any_last_sampled = true;
         segs.push_back({s, i, S.pf_pos, take, total_m, is_last});
@@ -2977,6 +3287,12 @@ int Engine::prefill_multi(const int* slot_ids, int n, int budget, int* done) {
                             S.pf_ids.begin() + sg.pos0,
                             S.pf_ids.begin() + sg.pos0 + sg.take);
         S.pf_pos += sg.take;
+        if (S.pf_hint >= 256 && S.pf_pos == S.pf_hint &&
+            S.pf_target > cfg_.sliding_window + kDflMaxBlock &&
+            impl_->archive.prefix_snap_enabled() &&
+            !impl_->archive.has_prefix_snap(S.pf_ids.data(), S.pf_hint)) {
+            impl_->archive_slot_now(sg.slot, /*is_prefix_snap=*/true, S.pf_hint);
+        }
         if (sg.is_last) {
             S.pf_first_tok = impl_->pick_token_row(sg.slot, last_idx++, any_last_sampled, kTopKMax);
             S.last_tok = S.pf_first_tok;
@@ -2995,6 +3311,7 @@ int Engine::start_finish_slot(int slot) {
     while (S.prefilling) prefill_more_slot(slot, impl_->pf_chunk);
     last_reused_ = S.pf_reused;
     last_copied_ = S.pf_copied;
+    last_from_archive_ = S.pf_from_archive ? 1 : 0;
     last_slot_ = slot;
     impl_->cur_slot = slot;
     return S.pf_first_tok;
@@ -3489,6 +3806,138 @@ int Engine::logits_top(int slot, int row, int* ids, float* vals, double* lse) co
     if (ids && n > 0) std::memcpy(ids, S.top_ids[row], (size_t)n * sizeof(int));
     if (vals && n > 0) std::memcpy(vals, S.top_vals[row], (size_t)n * sizeof(float));
     if (lse) *lse = S.top_lse[row];
+    return n;
+}
+
+// =========================================================================
+// Tier 5 (Host RAM & Disk KV Archive) & Tier 6 (Archive/Conv Monitoring)
+// =========================================================================
+
+int Engine::archive_more(long long budget) {
+    if (!impl_->archive.ram_enabled()) return 1;
+    if (qe_hostmem::deficit(true) > 0) {
+        impl_->archive.mem_guard();
+        return 2;
+    }
+
+    std::vector<int> cands;
+    for (int i = 0; i < impl_->num_slots; i++) {
+        const SlotState& S = impl_->slots[i];
+        if (S.active || S.prefilling || S.cached_ids.empty()) continue;
+        if ((int)S.cached_ids.size() < impl_->archive.archive_min_tokens()) continue;
+        const uint64_t h = hash_token_ids(S.cached_ids.data(), S.cached_ids.size());
+        if ((S.archived_hash == h && S.archived_len == S.cached_ids.size()) ||
+            impl_->archive.has_ram_exact(h, S.cached_ids.size())) {
+            continue;
+        }
+        cands.push_back(i);
+    }
+    if (cands.empty()) return 1;
+
+    // Prioritize higher prio, then most recently used
+    std::sort(cands.begin(), cands.end(), [&](int a, int b) {
+        const SlotState& A = impl_->slots[a];
+        const SlotState& B = impl_->slots[b];
+        if (A.prio != B.prio) return A.prio > B.prio;
+        return A.last_use > B.last_use;
+    });
+
+    long long done_per_gpu = 0;
+    const long long lim = (budget > 0) ? budget : (64LL << 20);
+    size_t idx = 0;
+    for (; idx < cands.size(); idx++) {
+        if (idx > 0 && done_per_gpu >= lim) break;
+        const int s = cands[idx];
+        const int n_tok = (int)impl_->slots[s].cached_ids.size();
+        const size_t shard_b = impl_->archive.shard_bytes_for(n_tok);
+        const size_t tot_b = impl_->archive.total_bytes_for(n_tok);
+        if (!impl_->archive.has_host_room_for(tot_b)) return 2;
+        if (!impl_->archive_slot_now(s)) return 2;
+        done_per_gpu += (long long)shard_b;
+    }
+    return (idx >= cands.size()) ? 1 : 0;
+}
+
+void Engine::mem_guard() {
+    impl_->archive.mem_guard();
+}
+
+void Engine::mem_pressure() {
+    impl_->archive.mem_guard();
+}
+
+void Engine::persist() {
+    if (impl_->archive.ram_enabled()) {
+        for (int tries = 0; tries < impl_->num_slots + 1; tries++) {
+            int rc = archive_more(1LL << 40);
+            if (rc != 0) break;
+        }
+    }
+    impl_->archive.persist_all_ram();
+    impl_->archive.disk_flush(300.0);
+}
+
+int Engine::num_archives() const {
+    return impl_->archive.num_ram();
+}
+
+int Engine::num_disk_archives() const {
+    return impl_->archive.num_disk();
+}
+
+int Engine::disk_flush(double seconds) {
+    return impl_->archive.disk_flush(seconds) ? 1 : 0;
+}
+
+void Engine::archive_info(double out[6]) const {
+    size_t pinned_total = 0;
+    for (const auto& wp : impl_->workers) pinned_total += wp->arch_stage_bytes;
+    out[0] = (double)impl_->archive.num_ram();
+    out[1] = (double)impl_->archive.ram_bytes();
+    out[2] = (double)impl_->archive.num_disk();
+    out[3] = (double)impl_->archive.disk_bytes();
+    out[4] = (double)pinned_total;
+    out[5] = 0.0;
+}
+
+int Engine::conv_list(long long* out, int max) const {
+    if (!out || max <= 0) return 0;
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<ArchiveManager::ConvSummary> rows;
+    std::vector<uint64_t> live_hashes;
+    for (int i = 0; i < impl_->num_slots; i++) {
+        const SlotState& S = impl_->slots[i];
+        if (S.cached_ids.empty()) continue;
+        uint64_t h = hash_token_ids(S.cached_ids.data(), S.cached_ids.size());
+        live_hashes.push_back(h);
+        long long idle_ms = (S.active || S.prefilling)
+                            ? 0LL
+                            : std::max(0LL, (long long)std::chrono::duration_cast<std::chrono::milliseconds>(now - S.last_tp).count());
+        rows.push_back({
+            S.conv_id ? S.conv_id : (uint64_t)(i + 1),
+            (int)S.cached_ids.size(),
+            i,
+            idle_ms,
+            S.last_use,
+            (S.active || S.prefilling) ? 1 : 0,
+            h
+        });
+    }
+    impl_->archive.append_conv_summaries(rows, live_hashes);
+    // LRU first (oldest last_use first)
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+        if (a.last_use != b.last_use) return a.last_use < b.last_use;
+        return a.conv_id < b.conv_id;
+    });
+    const int n = std::min((int)rows.size(), max);
+    for (int i = 0; i < n; i++) {
+        out[6 * i + 0] = (long long)rows[i].conv_id;
+        out[6 * i + 1] = (long long)rows[i].tokens;
+        out[6 * i + 2] = (long long)rows[i].slot;
+        out[6 * i + 3] = rows[i].idle_ms;
+        out[6 * i + 4] = (long long)rows[i].last_use;
+        out[6 * i + 5] = (long long)rows[i].generating;
+    }
     return n;
 }
 

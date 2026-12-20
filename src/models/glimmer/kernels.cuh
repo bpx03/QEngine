@@ -4511,4 +4511,77 @@ inline void logits_lse_rows(const float* logits, int v_local, int B, double* out
     k_logits_lse_rows<<<B, 512, 0, st>>>(logits, v_local, out_lse);
 }
 
+// ---------------------------------------------------------------------------
+// 17. Tier 5: Paged Global KV Gather/Scatter for Host RAM & Disk Archiving
+// ---------------------------------------------------------------------------
+__global__ void __launch_bounds__(256) k_pack_global_kv_bf16(
+    bf16* __restrict__ k_cache, bf16* __restrict__ v_cache,
+    const int* __restrict__ page_table, int p0, int n_pages, int nkv_l,
+    uint4* __restrict__ packed, int unpack) {
+    const int bi = blockIdx.x;
+    if (bi >= n_pages) return;
+    const int pp = page_table[p0 + bi];
+    const size_t u4_per_side = (size_t)kKvPageSize * nkv_l * (128 * sizeof(bf16) / sizeof(uint4));  // 1024 * nkv_l
+    uint4* kp = reinterpret_cast<uint4*>(k_cache) + (size_t)pp * u4_per_side;
+    uint4* vp = reinterpret_cast<uint4*>(v_cache) + (size_t)pp * u4_per_side;
+    uint4* pk = packed + (size_t)bi * (2 * u4_per_side);
+    uint4* pv = pk + u4_per_side;
+    if (!unpack) {
+        for (size_t i = threadIdx.x; i < u4_per_side; i += 256) {
+            pk[i] = kp[i];
+            pv[i] = vp[i];
+        }
+    } else {
+        for (size_t i = threadIdx.x; i < u4_per_side; i += 256) {
+            kp[i] = pk[i];
+            vp[i] = pv[i];
+        }
+    }
+}
+
+inline void pack_global_kv_bf16(bf16* k_cache, bf16* v_cache, const int* page_table,
+                                int p0, int n_pages, int nkv_l, void* packed, bool unpack, cudaStream_t st) {
+    if (n_pages <= 0) return;
+    k_pack_global_kv_bf16<<<n_pages, 256, 0, st>>>(
+        k_cache, v_cache, page_table, p0, n_pages, nkv_l,
+        reinterpret_cast<uint4*>(packed), unpack ? 1 : 0);
+}
+
+__global__ void __launch_bounds__(256) k_pack_global_kv_q4(
+    uint16_t* __restrict__ k_q4, __half2* __restrict__ k_meta,
+    uint16_t* __restrict__ v_q4, __half2* __restrict__ v_meta,
+    const int* __restrict__ page_table, int p0, int n_pages, int nkv_l,
+    uint4* __restrict__ packed, int unpack) {
+    const int bi = blockIdx.x;
+    if (bi >= n_pages) return;
+    const int pp = page_table[p0 + bi];
+    const size_t q_u4 = (size_t)kKvPageSize * nkv_l * (32 * sizeof(uint16_t) / sizeof(uint4));  // 256 * nkv_l
+    const size_t m_u4 = (size_t)kKvPageSize * nkv_l * (4 * sizeof(__half2) / sizeof(uint4));    // 64 * nkv_l
+    uint4* kq = reinterpret_cast<uint4*>(k_q4) + (size_t)pp * q_u4;
+    uint4* km = reinterpret_cast<uint4*>(k_meta) + (size_t)pp * m_u4;
+    uint4* vq = reinterpret_cast<uint4*>(v_q4) + (size_t)pp * q_u4;
+    uint4* vm = reinterpret_cast<uint4*>(v_meta) + (size_t)pp * m_u4;
+    uint4* dst = packed + (size_t)bi * (2 * (q_u4 + m_u4));
+    uint4* pkq = dst;
+    uint4* pkm = pkq + q_u4;
+    uint4* pvq = pkm + m_u4;
+    uint4* pvm = pvq + q_u4;
+    if (!unpack) {
+        for (size_t i = threadIdx.x; i < q_u4; i += 256) { pkq[i] = kq[i]; pvq[i] = vq[i]; }
+        for (size_t i = threadIdx.x; i < m_u4; i += 256) { pkm[i] = km[i]; pvm[i] = vm[i]; }
+    } else {
+        for (size_t i = threadIdx.x; i < q_u4; i += 256) { kq[i] = pkq[i]; vq[i] = pvq[i]; }
+        for (size_t i = threadIdx.x; i < m_u4; i += 256) { km[i] = pkm[i]; vm[i] = pvm[i]; }
+    }
+}
+
+inline void pack_global_kv_q4(uint16_t* k_q4, __half2* k_meta, uint16_t* v_q4, __half2* v_meta,
+                              const int* page_table, int p0, int n_pages, int nkv_l,
+                              void* packed, bool unpack, cudaStream_t st) {
+    if (n_pages <= 0) return;
+    k_pack_global_kv_q4<<<n_pages, 256, 0, st>>>(
+        k_q4, k_meta, v_q4, v_meta, page_table, p0, n_pages, nkv_l,
+        reinterpret_cast<uint4*>(packed), unpack ? 1 : 0);
+}
+
 }  // namespace glimmer

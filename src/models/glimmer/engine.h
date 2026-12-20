@@ -110,11 +110,22 @@ public:
     void set_prio(int slot, int prio);
     int num_pinned() const;
     int last_copied() const { return last_copied_; }
-    int last_from_archive() const { return 0; }
+    int last_from_archive() const { return last_from_archive_; }
+
+    // Tier 5: Host RAM & Disk KV archive
+    int archive_more(long long budget);
+    void mem_guard();
+    void mem_pressure();
+    void persist();
+    int num_archives() const;
+    int num_disk_archives() const;
+    int disk_flush(double seconds);
 
     // Tier 6: Monitoring
     void slot_info(int slot, long long out[7]) const;
+    void archive_info(double out[6]) const;
     void pool_counters(long long out[6]) const;
+    int conv_list(long long* out, int max) const;
 
     // Tier 7: Stops
     void watch_stops(int slot, bool on);
@@ -150,6 +161,7 @@ private:
     bool p2p_ = false;
     int last_reused_ = 0;
     int last_copied_ = 0;
+    int last_from_archive_ = 0;
     int last_slot_ = 0;
 };
 

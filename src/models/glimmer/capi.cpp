@@ -204,17 +204,50 @@ int qe_last_from_archive(void* e) {
     return static_cast<glimmer::Engine*>(e)->last_from_archive();
 }
 
+// ======================================================= TIER 5: host / disk archive
+int qe_archive_more(void* e, long long budget) {
+    return static_cast<glimmer::Engine*>(e)->archive_more(budget);
+}
+
+void qe_mem_guard(void* e) {
+    static_cast<glimmer::Engine*>(e)->mem_guard();
+}
+
+void qe_mem_pressure(void* e) {
+    static_cast<glimmer::Engine*>(e)->mem_pressure();
+}
+
+void qe_persist(void* e) {
+    static_cast<glimmer::Engine*>(e)->persist();
+}
+
+int qe_num_archives(void* e) {
+    return static_cast<glimmer::Engine*>(e)->num_archives();
+}
+
+int qe_num_disk_archives(void* e) {
+    return static_cast<glimmer::Engine*>(e)->num_disk_archives();
+}
+
+int qe_disk_flush(void* e, double seconds) {
+    return static_cast<glimmer::Engine*>(e)->disk_flush(seconds);
+}
+
 // ======================================================= TIER 6: monitoring
 void qe_slot_info(void* e, int i, long long* out) {
     static_cast<glimmer::Engine*>(e)->slot_info(i, out);
 }
 
-void qe_archive_info(void* /*e*/, double* out) {
-    for (int i = 0; i < 6; ++i) out[i] = 0.0;
+void qe_archive_info(void* e, double* out) {
+    static_cast<glimmer::Engine*>(e)->archive_info(out);
 }
 
 void qe_pool_counters(void* e, long long* out) {
     static_cast<glimmer::Engine*>(e)->pool_counters(out);
+}
+
+int qe_conv_list(void* e, long long* out, int max) {
+    return static_cast<glimmer::Engine*>(e)->conv_list(out, max);
 }
 
 // ======================================================= TIER 7: stops

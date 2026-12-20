@@ -323,3 +323,38 @@
 - **Zero speed regression (`bench_glimmer_batch_capi.py`, `2 × RTX 3090 Ti` BF16 Global KV):**
   - `C=1 ctx=256`: `105.5 tok/s` (`9.48 ms`) | `C=32 ctx=256`: **`1,912.5 tok/s`** (`16.73 ms`, baseline `1,916.3`)
   - `C=1 ctx=4096`: `100.7 tok/s` (`9.91 ms`) | `C=32 ctx=4096`: **`1,644.2 tok/s`** (`19.46 ms`, baseline `1,642.5`)
+
+
+---
+
+## Phase B: Tier 5 (Host-RAM + Disk KV Archive) & Short/Long Warm/Cold Caching
+
+**Goal:** Full Tier 5 RAM + disk KV archive parity with QEngine's Qwen4 engine, plus short/long conversation warm/cold caching (`archive_min_tokens`, `disk_min_tokens`, warm system-prompt prefix snapshots past SWA-2048 wrap, `qe_mem_guard` host pressure shedding, and async atomic disk persistence with CRC64 verification), with **zero speed regression**.
+
+### Implemented
+- **GPU Paged Global KV Gather/Scatter (`src/models/glimmer/kernels.cuh` Section 17):**
+  - `pack_global_kv_bf16` & `pack_global_kv_q4`: 128-bit vectorized `uint4` pack/unpack between paged Global NoPE KV (`d_page_table`) and the already-allocated `w_scratch` GPU buffer (**zero extra VRAM**), paired with a lazy `64 MB` pinned DMA staging buffer per GPU (`h_arch_stage`) for full PCIe 4.0 transfer speed into reclaimable pageable host RAM (`malloc_trim(0)` on Linux).
+- **Archive & Prefix Manager (`src/models/glimmer/archive.h`):**
+  - **Host-RAM Archive (`GLIMMER_KV_ARCHIVE_GB` / `QE_KV_ARCHIVE_GB`, default 16 GiB capped by host `MemAvailable`):** stores exact per-GPU SWA-2048 ring + paged Global KV, supersedes older turns of the same `conv_id` without clobbering diverging conversations sharing a prefix, and automatically backs up idle VRAM slots before eviction/overwrite.
+  - **Short vs. Long Filtering (`GLIMMER_ARCHIVE_MIN_TOKENS` / `QE_ARCHIVE_MIN_TOKENS` / `FLASH_ARCHIVE_MIN_TOKENS`, `GLIMMER_DISK_MIN_TOKENS` / `QE_DISK_MIN_TOKENS` / `FLASH_DISK_MIN_TOKENS`):** prevents short one-shot bursts from polluting or evicting long multi-turn conversations in RAM or on disk.
+  - **Warm System-Prompt Prefix Snapshots (`GLIMMER_PREFIX_SNAP=1`, `GLIMMER_PREFIX_MB=512`):** automatically snapshots shared system prompts (`256 <= hint <= 2048`) once on first cold prefill crossing `hint` into a protected warm cache so short bursts and new sessions keep instant prefix hits even after long conversations wrap past SWA-2048.
+  - **Host Memory Pressure Guard (`src/common/memory_host.h`):** `qe_mem_guard` / `qe_mem_pressure` dynamically shed lowest-priority / oldest LRU RAM entries (spilling eligible entries to disk first) whenever `MemAvailable` drops below `QE_MEM_MARGIN_GB`.
+  - **Cold Disk KV Cache (`--disk-cache DIR --disk-cache-gb GB --disk-eager`):** dedicated background writer thread with atomic `.tmp -> .kv` writes, model+KV-format (`bf16` vs `q4-g32`) 64-bit fingerprinting, CRC64 payload verification on load (auto-removing corrupt files with clean fallback), startup directory scan, LRU budget eviction, and synchronous `qe_persist` / `qe_disk_flush`.
+- **Engine, C API & Server Profile (`engine.h`, `engine.cu`, `capi.cpp`, `server/model_profile.py`, `server/core/generator.py`):**
+  - Exported `qe_archive_more`, `qe_mem_guard`, `qe_mem_pressure`, `qe_persist`, `qe_num_archives`, `qe_num_disk_archives`, `qe_disk_flush`, `qe_conv_list`, real `qe_archive_info`, and `qe_last_from_archive`.
+  - Enabled `--disk-cache`, `--disk-cache-gb`, `--persist-idle`, `--disk-eager`, `QE_DISK_CACHE`, `QE_KV_ARCHIVE_GB`, `QE_MAX_SEQS`, and `SEATS_MAX[GLIMMER] = 32` in `model_profile.py` and `bg_rearm_after_reply` in `generator.py`.
+
+### Verification & Regression Results
+- **Direct C API Parity (BF16 & Q4-g32 Global KV, `>2,550` tokens crossing SWA-2048 wrap):**
+  - RAM archive -> concurrent VRAM eviction -> restore: **100% bit-exact** tokens (`cold=614ms -> ram=142ms` incl. 12 decode steps).
+  - `qe_persist` -> full engine destroy & recreate -> cold disk restore: **100% bit-exact** tokens; Q4-g32 cleanly ignored BF16 `.kv` files via fingerprint; corrupt `.kv` caught via CRC64, unlinked, and fell back cleanly.
+  - `qe_mem_guard` (`QE_MEMAVAIL_GB=@file`): shed `65.6 MB` immediately under simulated pressure.
+- **Live HTTP Short-vs-Long Workload (`GLIMMER_SLOTS=4`, `GLIMMER_ARCHIVE_MIN_TOKENS=3000`, `GLIMMER_DISK_MIN_TOKENS=3000`, `--disk-eager`):**
+  - 2 long sessions (`4,469` tok) + 12 short one-shots (`~1,200` tok) sharing a `~600`-tok system prompt:
+    - Every short one-shot hit the warm system-prompt snapshot (`min_cached=601`, `avg_cached=607`) while keeping `/api/stats` archives strictly to the 2 long sessions (`ram=2`, `disk=2`).
+    - Turn 2 on both long sessions restored from RAM at **`99.6%` cache hit (`0.11s–0.22s` vs `1.07s` cold)**.
+    - Full server restart -> turn 2 restored from cold disk at **`100.0%` cache hit (`0.56s`)**.
+- **Phase A + Unit Suites + Zero Speed Regression (`2 × RTX 3090 Ti`):**
+  - `test_glimmer_format.py` + full `test_glimmer_phase_a.py` (9/9 CAPI + all live HTTP): **ALL PASS**.
+  - `C=1 ctx=256`: `105.3 tok/s` (`9.49 ms`) | `C=32 ctx=256`: **`1,912.8 tok/s`** (`16.73 ms`)
+  - `C=1 ctx=4096`: `100.6 tok/s` (`9.90 ms`) | `C=32 ctx=4096`: **`1,638.5 tok/s`** (`19.53 ms`)

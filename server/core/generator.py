@@ -1666,7 +1666,7 @@ def bg_rearm_after_reply(profile, env, args=None):
     copies the conversation after each reply and its file is written right away (the 27B writes a file whenever an
     archive is complete; Flash-Next FLASH_DISK_EAGER, set by the server)."""
     if (args is not None and getattr(args, "disk_eager", False) and getattr(args, "disk_cache", "")
-            and getattr(profile, "family", None) in ("qwen38-27b", "qwen38-flash-next")):  # (model_profile Q27 / QFN)
+            and getattr(profile, "family", None) in ("qwen38-27b", "qwen38-flash-next", "glimmer")):  # (model_profile Q27 / QFN / GLIMMER)
         return True
     if getattr(profile, "is_inkling", False):
         key = "INK_BG_REARM"
