@@ -364,7 +364,23 @@ __global__ void __launch_bounds__(512) k_sandwich_add_norm_bf16(
     const bf16* __restrict__ next_w,
     float pre_eps,
     bf16* __restrict__ next_out,
-    int H) {
+    int H,
+    const uint32_t* __restrict__ local_flag,
+    uint32_t* __restrict__ peer_flag,
+    const DecodeArgs* __restrict__ d_args) {
+    if (local_flag && peer_flag && d_args) {
+        const uint32_t seq = d_args->seq;
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            __threadfence_system();
+            p2p_st_release_sys(peer_flag, seq);
+        }
+        if (threadIdx.x == 0) {
+            while (p2p_ld_acquire_sys(local_flag) != seq) {
+            }
+        }
+        __syncthreads();
+    }
+
     const int mi = blockIdx.x;
     const int n4 = H >> 2;
     const uint2* lx = reinterpret_cast<const uint2*>(local_x + (size_t)mi * H);
@@ -444,9 +460,13 @@ __global__ void __launch_bounds__(512) k_sandwich_add_norm_bf16(
 inline void sandwich_add_norm_bf16(const bf16* local_x, const bf16* peer_x, float* resid,
                                    const bf16* post_w, float post_eps,
                                    const bf16* next_w, float pre_eps, bf16* next_out,
-                                   int m, int H, cudaStream_t st) {
+                                   int m, int H, cudaStream_t st,
+                                   const uint32_t* local_flag = nullptr,
+                                   uint32_t* peer_flag = nullptr,
+                                   const DecodeArgs* d_args = nullptr) {
     k_sandwich_add_norm_bf16<<<m, 512, 0, st>>>(local_x, peer_x, resid, post_w, post_eps,
-                                                next_w, pre_eps, next_out, H);
+                                                next_w, pre_eps, next_out, H,
+                                                local_flag, peer_flag, d_args);
 }
 
 // ---------------------------------------------------------------------------

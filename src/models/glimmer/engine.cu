@@ -1333,7 +1333,12 @@ struct Engine::Impl {
                     toc(L.is_swa ? local_prof.attn_swa_ms : local_prof.attn_glb_ms);
                 }
                 tic();
-                if (batch_w4a8) {
+                const bool batch_bf16_ar = batch_w4a8 && use_bf16_ar;
+                if (batch_bf16_ar) {
+                    w.w4a8_quant(w.attn_gated, B, w.nq_l * 128);
+                    fq4_w4a8_32_gemm_bf16(L.o_proj, w.w4a8_xq, w.w4a8_xsc, w.w4a8_xgsum,
+                                          reinterpret_cast<bf16*>(w.partial[0]), B, w.stream);
+                } else if (batch_w4a8) {
                     w.w4a8_quant(w.attn_gated, B, w.nq_l * 128);
                     fq4_w4a8_32_gemm_f32(L.o_proj, w.w4a8_xq, w.w4a8_xsc, w.w4a8_xgsum, w.partial[0], B, w.stream);
                 } else {
@@ -1341,12 +1346,22 @@ struct Engine::Impl {
                 }
                 toc(local_prof.o_proj_ms);
                 tic();
-                sandwich_add_norm(w.partial[0], peer ? peer->partial[0] : nullptr,
-                                  w.resid, L.post_attn_norm, cfg.post_norm_eps,
-                                  L.pre_ffn_norm, cfg.rms_norm_eps, w.xn, B, H, w.stream,
-                                  peer ? (w.p2p_ready + 2 * i) : nullptr,
-                                  peer ? (peer->p2p_ready + 2 * i) : nullptr,
-                                  peer ? w.d_args : nullptr);
+                if (batch_bf16_ar) {
+                    sandwich_add_norm_bf16(reinterpret_cast<const bf16*>(w.partial[0]),
+                                           peer ? reinterpret_cast<const bf16*>(peer->partial[0]) : nullptr,
+                                           w.resid, L.post_attn_norm, cfg.post_norm_eps,
+                                           L.pre_ffn_norm, cfg.rms_norm_eps, w.xn, B, H, w.stream,
+                                           peer ? (w.p2p_ready + 2 * i) : nullptr,
+                                           peer ? (peer->p2p_ready + 2 * i) : nullptr,
+                                           peer ? w.d_args : nullptr);
+                } else {
+                    sandwich_add_norm(w.partial[0], peer ? peer->partial[0] : nullptr,
+                                      w.resid, L.post_attn_norm, cfg.post_norm_eps,
+                                      L.pre_ffn_norm, cfg.rms_norm_eps, w.xn, B, H, w.stream,
+                                      peer ? (w.p2p_ready + 2 * i) : nullptr,
+                                      peer ? (peer->p2p_ready + 2 * i) : nullptr,
+                                      peer ? w.d_args : nullptr);
+                }
                 toc(local_prof.ar_attn_ms);
 
                 tic();
@@ -1358,7 +1373,11 @@ struct Engine::Impl {
                 }
                 toc(local_prof.mlp_gu_ms);
                 tic();
-                if (batch_w4a8) {
+                if (batch_bf16_ar) {
+                    w.w4a8_quant(w.mlp_act, B, w.i_l);
+                    fq4_w4a8_32_gemm_bf16(L.mlp_down, w.w4a8_xq, w.w4a8_xsc, w.w4a8_xgsum,
+                                          reinterpret_cast<bf16*>(w.partial[1]), B, w.stream);
+                } else if (batch_w4a8) {
                     w.w4a8_quant(w.mlp_act, B, w.i_l);
                     fq4_w4a8_32_gemm_f32(L.mlp_down, w.w4a8_xq, w.w4a8_xsc, w.w4a8_xgsum, w.partial[1], B, w.stream);
                 } else {
@@ -1367,12 +1386,22 @@ struct Engine::Impl {
                 toc(local_prof.mlp_down_ms);
                 const bf16* next_w = (i + 1 < cfg.layers) ? w.layers[i + 1].in_norm : w.final_norm;
                 tic();
-                sandwich_add_norm(w.partial[1], peer ? peer->partial[1] : nullptr,
-                                  w.resid, L.post_ffn_norm, cfg.post_norm_eps,
-                                  next_w, cfg.rms_norm_eps, w.xn, B, H, w.stream,
-                                  peer ? (w.p2p_ready + 2 * i + 1) : nullptr,
-                                  peer ? (peer->p2p_ready + 2 * i + 1) : nullptr,
-                                  peer ? w.d_args : nullptr);
+                if (batch_bf16_ar) {
+                    sandwich_add_norm_bf16(reinterpret_cast<const bf16*>(w.partial[1]),
+                                           peer ? reinterpret_cast<const bf16*>(peer->partial[1]) : nullptr,
+                                           w.resid, L.post_ffn_norm, cfg.post_norm_eps,
+                                           next_w, cfg.rms_norm_eps, w.xn, B, H, w.stream,
+                                           peer ? (w.p2p_ready + 2 * i + 1) : nullptr,
+                                           peer ? (peer->p2p_ready + 2 * i + 1) : nullptr,
+                                           peer ? w.d_args : nullptr);
+                } else {
+                    sandwich_add_norm(w.partial[1], peer ? peer->partial[1] : nullptr,
+                                      w.resid, L.post_ffn_norm, cfg.post_norm_eps,
+                                      next_w, cfg.rms_norm_eps, w.xn, B, H, w.stream,
+                                      peer ? (w.p2p_ready + 2 * i + 1) : nullptr,
+                                      peer ? (peer->p2p_ready + 2 * i + 1) : nullptr,
+                                      peer ? w.d_args : nullptr);
+                }
                 toc(local_prof.ar_mlp_ms);
             }
 
