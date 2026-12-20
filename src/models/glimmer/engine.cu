@@ -97,6 +97,14 @@ struct Worker {
 
     // Activation & scratch buffers
     int* d_tokens = nullptr;        // [kGlimmerChunk]
+    DecodeArgs* d_args = nullptr;   // [1] device args for graphed decode / P2P seq
+    DecodeArgs* h_args = nullptr;   // [1] pinned host args
+    ValIdx* h_argmax_pin = nullptr; // [1] pinned host readback
+    ValIdx* h_topk_pin = nullptr;   // [kTopKMax] pinned host readback
+    uint32_t* p2p_ready = nullptr;  // [kP2pSlots] device P2P barrier flags
+    cudaGraphExec_t dec_graph[2] = {nullptr, nullptr};
+    int dec_graph_topk = 0;
+
     float* resid = nullptr;         // [kGlimmerChunk][H]
     bf16* xn = nullptr;             // [kGlimmerChunk][H]
     float* proj = nullptr;          // [kGlimmerChunk][qkvg_rows]
@@ -114,7 +122,7 @@ struct Worker {
     ValIdx* d_topk_tmp = nullptr;   // [kTopKBlocks * kTopKMax]
     ValIdx* d_topk_out = nullptr;   // [kTopKMax]
 
-    // TP2 synchronization
+    // TP2 synchronization (fallback when !p2p or GLIMMER_P2P_BAR=0)
     cudaEvent_t ready_ev[2] = {nullptr, nullptr};
     cudaEvent_t done_ev[2] = {nullptr, nullptr};
     bool done_recorded[2] = {false, false};
@@ -139,10 +147,14 @@ struct Worker {
     ~Worker() {
         if (dev >= 0) cudaSetDevice(dev);
         for (int b = 0; b < 2; b++) {
+            if (dec_graph[b]) cudaGraphExecDestroy(dec_graph[b]);
             if (ready_ev[b]) cudaEventDestroy(ready_ev[b]);
             if (done_ev[b]) cudaEventDestroy(done_ev[b]);
             if (host_partial[b]) cudaFreeHost(host_partial[b]);
         }
+        if (h_args) cudaFreeHost(h_args);
+        if (h_argmax_pin) cudaFreeHost(h_argmax_pin);
+        if (h_topk_pin) cudaFreeHost(h_topk_pin);
         if (cublas) cublasDestroy(cublas);
         if (stream) cudaStreamDestroy(stream);
         for (void* p : allocs) cudaFree(p);
@@ -312,6 +324,12 @@ struct Worker {
         // Activation & workspace buffers
         const int H = cfg->hidden;
         d_tokens = (int*)dalloc(kGlimmerChunk * sizeof(int));
+        d_args = (DecodeArgs*)dalloc(sizeof(DecodeArgs));
+        CUDA_CHECK(cudaHostAlloc(&h_args, sizeof(DecodeArgs), cudaHostAllocPortable));
+        CUDA_CHECK(cudaHostAlloc(&h_argmax_pin, sizeof(ValIdx), cudaHostAllocPortable));
+        CUDA_CHECK(cudaHostAlloc(&h_topk_pin, kTopKMax * sizeof(ValIdx), cudaHostAllocPortable));
+        p2p_ready = (uint32_t*)dalloc(kP2pSlots * sizeof(uint32_t));
+        CUDA_CHECK(cudaMemsetAsync(p2p_ready, 0, kP2pSlots * sizeof(uint32_t), stream));
         resid = (float*)dalloc((size_t)kGlimmerChunk * H * sizeof(float));
         xn = (bf16*)dalloc((size_t)kGlimmerChunk * H * sizeof(bf16));
         proj = (float*)dalloc((size_t)kGlimmerChunk * qkvg_rows * sizeof(float));
@@ -386,8 +404,11 @@ struct Engine::Impl {
     int pf_first_tok = -1;
     int last_tok = -1;
 
-    // Persistent double-buffer slot index across calls
+    // Persistent double-buffer slot index & monotonic P2P sequence across calls
     int ar_buf = 0;
+    uint32_t ar_seq = 0;
+    bool use_p2p_bar = true;
+    bool use_graph = true;
 
     // Optional per-stage profiler (graphs off)
     StageProfile* prof = nullptr;
@@ -395,6 +416,8 @@ struct Engine::Impl {
     Impl(int ngpu) : barrier(std::make_unique<HostBarrier>(ngpu)) {
         workers.resize(ngpu);
         for (int r = 0; r < ngpu; r++) workers[r] = std::make_unique<Worker>();
+        use_p2p_bar = (env_int("GLIMMER_P2P_BAR", 1) != 0);
+        use_graph = (env_int("GLIMMER_GRAPH", 1) != 0);
     }
 
     void start_threads() {
@@ -451,11 +474,19 @@ struct Engine::Impl {
         }
     }
 
+    uint32_t next_ar_seq() {
+        uint32_t s = ++ar_seq;
+        if (s == 0) s = ++ar_seq;
+        return s;
+    }
+
     void forward_chunk(const Config& cfg, bool p2p, const int* ids, int m, int pos0,
                        bool need_logits, DebugDump* dbg) {
         const int ng = (int)workers.size();
         const int H = cfg.hidden;
         const int start_buf = ar_buf;
+        const bool dev_p2p = (ng == 2 && p2p && use_p2p_bar);
+        const uint32_t step_seq = dev_p2p ? next_ar_seq() : 0;
         auto wall_t0 = std::chrono::steady_clock::now();
 
         if (dbg) {
@@ -487,6 +518,13 @@ struct Engine::Impl {
                 }
             };
 
+            if (dev_p2p) {
+                w.h_args->tok = ids[0];
+                w.h_args->pos = pos0;
+                w.h_args->seq = step_seq;
+                CUDA_CHECK(cudaMemcpyAsync(w.d_args, w.h_args, sizeof(DecodeArgs),
+                                           cudaMemcpyHostToDevice, w.stream));
+            }
             CUDA_CHECK(cudaMemcpyAsync(w.d_tokens, ids, m * sizeof(int), cudaMemcpyHostToDevice, w.stream));
 
             // 1. Embed + scaleless RMSNorm
@@ -500,11 +538,23 @@ struct Engine::Impl {
             rmsnorm_plus1(w.resid, w.layers[0].in_norm, m, H, cfg.rms_norm_eps, w.xn, w.stream);
             if (do_prof) toc(prof->embed_ms);
 
-            auto ar_sandwich = [&](const bf16* post_w, const bf16* next_w, bf16* next_out, double* p_acc) {
+            auto ar_sandwich = [&](const bf16* post_w, const bf16* next_w, bf16* next_out,
+                                   double* p_acc, int ar_idx) {
                 tic();
                 if (ng == 1) {
                     sandwich_add_norm(w.partial[buf], nullptr, w.resid, post_w, cfg.post_norm_eps,
                                       next_w, cfg.rms_norm_eps, next_out, m, H, w.stream);
+                } else if (dev_p2p) {
+                    if (m <= 16) {
+                        sandwich_add_norm(w.partial[buf], peer->partial[buf], w.resid, post_w, cfg.post_norm_eps,
+                                          next_w, cfg.rms_norm_eps, next_out, m, H, w.stream,
+                                          w.p2p_ready + ar_idx, peer->p2p_ready + ar_idx, w.d_args);
+                    } else {
+                        p2p_barrier(w.p2p_ready + ar_idx, peer->p2p_ready + ar_idx, w.d_args, w.stream);
+                        sandwich_add_norm(w.partial[buf], peer->partial[buf], w.resid, post_w, cfg.post_norm_eps,
+                                          next_w, cfg.rms_norm_eps, next_out, m, H, w.stream);
+                    }
+                    buf ^= 1;
                 } else {
                     if (!p2p) {
                         CUDA_CHECK(cudaMemcpyAsync(w.host_partial[buf], w.partial[buf],
@@ -525,7 +575,7 @@ struct Engine::Impl {
             };
 
             auto wait_partial_free = [&]() {
-                if (ng == 2 && peer->done_recorded[buf]) {
+                if (ng == 2 && !dev_p2p && peer->done_recorded[buf]) {
                     CUDA_CHECK(cudaStreamWaitEvent(w.stream, peer->done_ev[buf], 0));
                 }
             };
@@ -566,7 +616,8 @@ struct Engine::Impl {
                 if (do_prof) toc(prof->o_proj_ms);
 
                 // All-reduce + post_attn_norm + resid add + pre_ffn_norm
-                ar_sandwich(L.post_attn_norm, L.pre_ffn_norm, w.xn, do_prof ? &prof->ar_attn_ms : nullptr);
+                ar_sandwich(L.post_attn_norm, L.pre_ffn_norm, w.xn,
+                            do_prof ? &prof->ar_attn_ms : nullptr, 2 * i);
 
                 if (dbg && r == 0) {
                     for (size_t di = 0; di < dbg->dump_layers.size(); di++) {
@@ -597,7 +648,8 @@ struct Engine::Impl {
 
                 // All-reduce + post_ffn_norm + resid add + next layer's in_norm (or final_norm)
                 const bf16* next_w = (i + 1 < cfg.layers) ? w.layers[i + 1].in_norm : w.final_norm;
-                ar_sandwich(L.post_ffn_norm, next_w, w.xn, do_prof ? &prof->ar_mlp_ms : nullptr);
+                ar_sandwich(L.post_ffn_norm, next_w, w.xn,
+                            do_prof ? &prof->ar_mlp_ms : nullptr, 2 * i + 1);
 
                 if (dbg && r == 0) {
                     for (size_t di = 0; di < dbg->dump_layers.size(); di++) {
@@ -656,6 +708,98 @@ struct Engine::Impl {
 
         // Update double-buffer index (2 all-reduces per layer -> even, so ar_buf stays same, still track cleanly)
         if (ng == 2) ar_buf = (start_buf + 2 * cfg.layers) & 1;
+    }
+
+    void decode_step_graphed(const Config& cfg, bool p2p, int tok, int pos) {
+        const int ng = (int)workers.size();
+        const int H = cfg.hidden;
+        const int mode = (samp.temperature <= 0.0f) ? 0 : 1;
+        const int k_use = (samp.top_k > 0 && samp.top_k <= kTopKMax) ? samp.top_k : kTopKMax;
+        const bool need_cap = (!workers[0]->dec_graph[mode]) ||
+                              (mode == 1 && workers[0]->dec_graph_topk != k_use);
+
+        if (need_cap) {
+            run_all([&](int r) {
+                Worker& w = *workers[r];
+                Worker* peer = (ng == 2) ? workers[1 - r].get() : nullptr;
+                if (w.dec_graph[mode]) {
+                    CUDA_CHECK(cudaGraphExecDestroy(w.dec_graph[mode]));
+                    w.dec_graph[mode] = nullptr;
+                }
+                CUDA_CHECK(cudaStreamBeginCapture(w.stream, cudaStreamCaptureModeThreadLocal));
+                CUDA_CHECK(cudaMemcpyAsync(w.d_args, w.h_args, sizeof(DecodeArgs),
+                                           cudaMemcpyHostToDevice, w.stream));
+                embed_fq4_norm(w.embed, &w.d_args->tok, 1, cfg.rms_norm_eps, w.resid, w.stream);
+                rmsnorm_plus1(w.resid, w.layers[0].in_norm, 1, H, cfg.rms_norm_eps, w.xn, w.stream);
+
+                for (int i = 0; i < cfg.layers; i++) {
+                    LayerW& L = w.layers[i];
+                    fq4_gemv(L.qkvg, w.xn, H, w.proj, w.qkvg_rows, 1, w.stream);
+                    attn_prep_d128(w.proj, w.qkvg_rows, w.nq_l, w.nkv_l,
+                                   0, 1, L.is_swa, cfg.sliding_window, L.kv_cap,
+                                   cfg.rms_norm_eps, cfg.qk_scale_factor, w.inv_freq,
+                                   w.q_buf, L.k_cache, L.v_cache, w.stream, &w.d_args->pos);
+                    attn_dec_d128(w.q_buf, L.k_cache, L.v_cache, w.proj, w.qkvg_rows,
+                                  w.nq_l, w.nkv_l, 0, 1, L.is_swa, cfg.sliding_window,
+                                  w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream, &w.d_args->pos);
+                    fq4_gemv(L.o_proj, w.attn_gated, w.nq_l * 128, w.partial[0], H, 1, w.stream);
+                    sandwich_add_norm(w.partial[0], peer ? peer->partial[0] : nullptr,
+                                      w.resid, L.post_attn_norm, cfg.post_norm_eps,
+                                      L.pre_ffn_norm, cfg.rms_norm_eps, w.xn, 1, H, w.stream,
+                                      peer ? (w.p2p_ready + 2 * i) : nullptr,
+                                      peer ? (peer->p2p_ready + 2 * i) : nullptr,
+                                      peer ? w.d_args : nullptr);
+
+                    fq4_gemv_glu(L.mlp_gate, L.mlp_up, w.xn, H, w.mlp_act, w.i_l, 1, w.stream);
+                    fq4_gemv(L.mlp_down, w.mlp_act, w.i_l, w.partial[1], H, 1, w.stream);
+                    const bf16* next_w = (i + 1 < cfg.layers) ? w.layers[i + 1].in_norm : w.final_norm;
+                    sandwich_add_norm(w.partial[1], peer ? peer->partial[1] : nullptr,
+                                      w.resid, L.post_ffn_norm, cfg.post_norm_eps,
+                                      next_w, cfg.rms_norm_eps, w.xn, 1, H, w.stream,
+                                      peer ? (w.p2p_ready + 2 * i + 1) : nullptr,
+                                      peer ? (peer->p2p_ready + 2 * i + 1) : nullptr,
+                                      peer ? w.d_args : nullptr);
+                }
+
+                fq4_gemv(w.lm_head, w.xn, H, w.logits, w.v_l, 1, w.stream);
+                logits_softcap(w.logits, w.v_l, cfg.output_multiplier, cfg.final_logit_softcapping, w.stream);
+                if (mode == 0) {
+                    argmax_local(w.logits, w.v_l, w.v_b, w.d_argmax, w.stream);
+                    CUDA_CHECK(cudaMemcpyAsync(w.h_argmax_pin, w.d_argmax, sizeof(ValIdx),
+                                               cudaMemcpyDeviceToHost, w.stream));
+                } else {
+                    topk_local_d(w.logits, w.v_l, w.v_b, k_use, w.d_topk_tmp, w.d_topk_out, w.stream);
+                    CUDA_CHECK(cudaMemcpyAsync(w.h_topk_pin, w.d_topk_out, k_use * sizeof(ValIdx),
+                                               cudaMemcpyDeviceToHost, w.stream));
+                }
+
+                cudaGraph_t g = nullptr;
+                CUDA_CHECK(cudaStreamEndCapture(w.stream, &g));
+                CUDA_CHECK(cudaGraphInstantiate(&w.dec_graph[mode], g, nullptr, nullptr, 0));
+                CUDA_CHECK(cudaGraphDestroy(g));
+                if (mode == 1) w.dec_graph_topk = k_use;
+            });
+        }
+
+        const uint32_t step_seq = (ng == 2 && p2p) ? next_ar_seq() : 0;
+        for (int r = 0; r < ng; r++) {
+            Worker& w = *workers[r];
+            w.h_args->tok = tok;
+            w.h_args->pos = pos;
+            w.h_args->seq = step_seq;
+        }
+        for (int r = 0; r < ng; r++) {
+            Worker& w = *workers[r];
+            CUDA_CHECK(cudaSetDevice(w.dev));
+            CUDA_CHECK(cudaGraphLaunch(w.dec_graph[mode], w.stream));
+        }
+        for (int r = 0; r < ng; r++) {
+            Worker& w = *workers[r];
+            CUDA_CHECK(cudaSetDevice(w.dev));
+            CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            if (mode == 0) w.h_argmax = *w.h_argmax_pin;
+            else std::memcpy(w.h_topk, w.h_topk_pin, k_use * sizeof(ValIdx));
+        }
     }
 
     int pick_token() {
@@ -961,7 +1105,12 @@ int Engine::step() {
     int pos = (int)cached_ids_.size();
     if (pos >= max_ctx_) return -1;
     int in_tok = impl_->last_tok;
-    impl_->forward_chunk(cfg_, p2p_, &in_tok, 1, pos, true, nullptr);
+    const int ng = (int)impl_->workers.size();
+    if (impl_->use_graph && !impl_->prof && (ng == 1 || (p2p_ && impl_->use_p2p_bar))) {
+        impl_->decode_step_graphed(cfg_, p2p_, in_tok, pos);
+    } else {
+        impl_->forward_chunk(cfg_, p2p_, &in_tok, 1, pos, true, nullptr);
+    }
     cached_ids_.push_back(in_tok);
     int next_tok = impl_->pick_token();
     impl_->last_tok = next_tok;

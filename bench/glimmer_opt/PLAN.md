@@ -42,3 +42,14 @@
 - **Stage Profile Delta:** Prefill `ar_attn + ar_mlp`: `131.04 ms → 67.56 ms` (`1.94×` faster).
 - **Oracle Verification:** Decode (`m=6`) `KL = 1.61e-5`, exact top-1; Prefill (`m=16`) `KL = 5.87e-5`, exact top-5.
 - **Decision:** **ACCEPTED.** Commit before Exp 1b.
+
+### Exp 1b — Device-Side NVLink P2P Flag Barrier + Static CUDA Graph Decode (`m = 1`)
+- **Date:** 2026-12-20
+- **Hypothesis:** Eliminating 104 host `HostBarrier` + `cudaEvent` round-trips per step via device-side `st.release.sys` / `ld.acquire.sys` P2P flags (`ld.global.cv.v4.f32` L1-bypass peer reads) and capturing the entire 52-layer `m = 1` decode step (with device-side `d_args->pos` and dynamic `active_splits`) into a single CUDA graph per rank removes host launch overhead and AR latency.
+- **Metrics (median of 7 reps short/4K, 3 reps 16K):**
+  - `short`: decode **`89.1 tok/s`** (`+5.9%` vs 1a, `+24.4%` vs baseline `71.6`, **67.3%** of 132.3 ceiling), prefill **`1,489.3 tok/s`**, `gen_hash = bceb8e7eafd34b1a` (exact match)
+  - `4K`: decode **`85.8 tok/s`** (`+5.8%` vs 1a, `+23.5%` vs baseline `69.5`), prefill **`2,098.1 tok/s`**, `gen_hash = 93efae015dc144a4` (exact match)
+  - `16K`: decode **`81.8 tok/s`** (`+6.1%` vs 1a, `+22.8%` vs baseline `66.6`), prefill **`1,499.0 tok/s`**, `gen_hash = ca000080e46c9d67` (exact match)
+- **Bottleneck Analysis:** `89.1 tok/s` = `11.22 ms/step`. Current `FQ4` GEMV accounts for `~9.9 ms` (`88%` of step time) vs `7.56 ms` theoretical floor (`509–802 GB/s` vs `904 GB/s` peak). Next lever: FQ4 `half2` meta + GEMV optimization.
+- **Oracle Verification:** Decode (`m=6`) `KL = 1.61e-5`, exact top-1; Prefill (`m=16`) `KL = 5.87e-5`, exact top-5.
+- **Decision:** **ACCEPTED.** Commit before Lever 2.

@@ -168,9 +168,54 @@ inline void rmsnorm_plus1(const float* x, const bf16* w, int m, int H, float eps
     k_rmsnorm_plus1<<<m, 256, 0, st>>>(x, w, H, eps, out);
 }
 
+// Device-side per-step arguments for CUDA-graphed decode / verify
+struct DecodeArgs {
+    int tok;
+    int pos;
+    uint32_t seq;
+};
+
+constexpr int kP2pSlots = 256;
+
+__device__ __forceinline__ float4 ld_cv_f4(const float4* p) {
+    float4 v;
+    asm volatile("ld.global.cv.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ void p2p_st_release_sys(uint32_t* p, uint32_t v) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ uint32_t p2p_ld_acquire_sys(const uint32_t* p) {
+    uint32_t v;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+
+// Standalone 1-thread device P2P barrier for multi-block (m > 1) all-reduce
+__global__ void k_p2p_barrier(const uint32_t* __restrict__ local_flag,
+                              uint32_t* __restrict__ peer_flag,
+                              const DecodeArgs* __restrict__ d_args) {
+    const uint32_t seq = d_args->seq;
+    __threadfence_system();
+    p2p_st_release_sys(peer_flag, seq);
+    while (p2p_ld_acquire_sys(local_flag) != seq) {
+        asm volatile("nanosleep.u32 32;");
+    }
+}
+
+inline void p2p_barrier(const uint32_t* local_flag, uint32_t* peer_flag,
+                        const DecodeArgs* d_args, cudaStream_t st) {
+    k_p2p_barrier<<<1, 1, 0, st>>>(local_flag, peer_flag, d_args);
+}
+
 // ---------------------------------------------------------------------------
 // 4. Fused (optional P2P peer sum) + Sandwich Post-Norm + Residual Add + Next Pre-Norm
 //    Single-pass register-cached float4: reads local_x, peer_x (NVLink!), and resid ONCE!
+//    If local_flag != nullptr (and m == 1): fuses device-side P2P barrier directly in CTA 0!
 //    If peer != nullptr: s = local + peer; else s = local.
 //    resid += rmsnorm(s, post_w, post_eps, +1)
 //    If next_w != nullptr: next_out = bf16(rmsnorm(resid, next_w, pre_eps, +1))
@@ -184,7 +229,24 @@ __global__ void __launch_bounds__(256) k_sandwich_add_norm(
     const bf16* __restrict__ next_w,
     float pre_eps,
     bf16* __restrict__ next_out,
-    int H) {
+    int H,
+    const uint32_t* __restrict__ local_flag,
+    uint32_t* __restrict__ peer_flag,
+    const DecodeArgs* __restrict__ d_args) {
+    if (local_flag && peer_flag && d_args) {
+        const uint32_t seq = d_args->seq;
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            __threadfence_system();
+            p2p_st_release_sys(peer_flag, seq);
+        }
+        if (threadIdx.x == 0) {
+            while (p2p_ld_acquire_sys(local_flag) != seq) {
+                asm volatile("nanosleep.u32 32;");
+            }
+        }
+        __syncthreads();
+    }
+
     const int mi = blockIdx.x;
     const int n4 = H >> 2;
     const float4* lx = reinterpret_cast<const float4*>(local_x + (size_t)mi * H);
@@ -195,13 +257,13 @@ __global__ void __launch_bounds__(256) k_sandwich_add_norm(
     constexpr int kMaxV4 = 7;  // supports H <= 7168 (Glimmer H=6656 -> 1664 float4 -> max 7/thread)
     float4 sreg[kMaxV4];
 
-    // Pass 1: single coalesced float4 read of local_x + peer_x (NVLink read ONCE!)
+    // Pass 1: single coalesced float4 read of local_x + peer_x (NVLink read ONCE, bypass L1!)
     float ss1 = 0.f;
     int k = 0;
     for (int i = threadIdx.x; i < n4; i += 256, k++) {
         float4 a = lx[i];
         if (px) {
-            float4 b = px[i];
+            float4 b = ld_cv_f4(px + i);
             a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
         }
         ss1 += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
@@ -219,7 +281,7 @@ __global__ void __launch_bounds__(256) k_sandwich_add_norm(
         } else {
             a = lx[i];
             if (px) {
-                float4 b = px[i];
+                float4 b = ld_cv_f4(px + i);
                 a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
             }
         }
@@ -260,9 +322,13 @@ __global__ void __launch_bounds__(256) k_sandwich_add_norm(
 inline void sandwich_add_norm(const float* local_x, const float* peer_x, float* resid,
                               const bf16* post_w, float post_eps,
                               const bf16* next_w, float pre_eps, bf16* next_out,
-                              int m, int H, cudaStream_t st) {
+                              int m, int H, cudaStream_t st,
+                              const uint32_t* local_flag = nullptr,
+                              uint32_t* peer_flag = nullptr,
+                              const DecodeArgs* d_args = nullptr) {
     k_sandwich_add_norm<<<m, 256, 0, st>>>(local_x, peer_x, resid, post_w, post_eps,
-                                           next_w, pre_eps, next_out, H);
+                                           next_w, pre_eps, next_out, H,
+                                           local_flag, peer_flag, d_args);
 }
 
 // ---------------------------------------------------------------------------
@@ -471,7 +537,7 @@ inline void silu_mul_bf16(const float* g, const float* u, bf16* out, size_t n, c
 // ---------------------------------------------------------------------------
 __global__ void __launch_bounds__(128) k_attn_prep_d128(
     const float* __restrict__ proj, int qkvg_ld,
-    int nq_l, int nkv_l, int pos0, int m,
+    int nq_l, int nkv_l, int pos0, const int* __restrict__ d_pos, int m,
     bool is_swa, int swa_win, int kv_cap,
     float rms_eps, float qk_scale,
     const double* __restrict__ inv_freq,  // [64] (null if !is_swa)
@@ -481,7 +547,7 @@ __global__ void __launch_bounds__(128) k_attn_prep_d128(
     const int mi = blockIdx.x;
     const int h_idx = blockIdx.y;  // 0..nq_l-1 = Q, nq_l..nq_l+nkv_l-1 = K (+ copies V)
     const int d = threadIdx.x;     // 0..127
-    const int pos = pos0 + mi;
+    const int pos = (d_pos ? *d_pos : pos0) + mi;
     const float* row = proj + (size_t)mi * qkvg_ld;
 
     __shared__ float sh[128];
@@ -528,9 +594,10 @@ __global__ void __launch_bounds__(128) k_attn_prep_d128(
 inline void attn_prep_d128(const float* proj, int qkvg_ld, int nq_l, int nkv_l,
                            int pos0, int m, bool is_swa, int swa_win, int kv_cap,
                            float rms_eps, float qk_scale, const double* inv_freq,
-                           bf16* q_buf, bf16* k_cache, bf16* v_cache, cudaStream_t st) {
+                           bf16* q_buf, bf16* k_cache, bf16* v_cache, cudaStream_t st,
+                           const int* d_pos = nullptr) {
     dim3 grid(m, nq_l + nkv_l);
-    k_attn_prep_d128<<<grid, 128, 0, st>>>(proj, qkvg_ld, nq_l, nkv_l, pos0, m,
+    k_attn_prep_d128<<<grid, 128, 0, st>>>(proj, qkvg_ld, nq_l, nkv_l, pos0, d_pos, m,
                                            is_swa, swa_win, kv_cap, rms_eps, qk_scale,
                                            inv_freq, q_buf, k_cache, v_cache);
 }
@@ -538,6 +605,7 @@ inline void attn_prep_d128(const float* proj, int qkvg_ld, int nq_l, int nkv_l,
 // ---------------------------------------------------------------------------
 // 8. Decode Attention (head_dim = 128, BF16 KV, Split-K Flash-Decoding)
 //    Fuses sigmoid(gate) into the split combine kernel!
+//    Supports device-side pos (*d_pos) + dynamic active_splits for static CUDA graphs.
 // ---------------------------------------------------------------------------
 constexpr int kDecAttnMaxSplits = 32;
 
@@ -545,7 +613,7 @@ __global__ void __launch_bounds__(128) k_attn_dec_d128(
     const bf16* __restrict__ q_buf,
     const bf16* __restrict__ k_cache,
     const bf16* __restrict__ v_cache,
-    int nq_l, int nkv_l, int pos0, int m,
+    int nq_l, int nkv_l, int pos0, const int* __restrict__ d_pos, int m,
     bool is_swa, int swa_win, int n_splits,
     float* __restrict__ part_o,   // [m][nq_l][n_splits][128]
     float* __restrict__ part_ml)  // [m][nq_l][n_splits][2]
@@ -556,15 +624,20 @@ __global__ void __launch_bounds__(128) k_attn_dec_d128(
     const int warp = threadIdx.x >> 5;  // 0..3
     const int lane = threadIdx.x & 31;  // 0..31 -> 4 dims each = 128 dims
 
-    const int qpos = pos0 + mi;
+    const int qpos = (d_pos ? *d_pos : pos0) + mi;
     const int k_hi = qpos + 1;
     const int k_lo = is_swa ? max(0, k_hi - swa_win) : 0;
     const int total_k = k_hi - k_lo;
-    const int per = (total_k + n_splits - 1) / n_splits;
-    const int sb = k_lo + sp * per;
-    const int se = min(k_hi, sb + per);
+    const int active_splits = min(n_splits, max(1, (total_k + 63) >> 6));
 
     const size_t ml_idx = (((size_t)mi * nq_l + qh) * n_splits + sp) * 2;
+    if (sp >= active_splits) {
+        return;
+    }
+
+    const int per = (total_k + active_splits - 1) / active_splits;
+    const int sb = k_lo + sp * per;
+    const int se = min(k_hi, sb + per);
     float* po = part_o + (((size_t)mi * nq_l + qh) * n_splits + sp) * 128;
 
     if (sb >= se) {
@@ -647,21 +720,28 @@ __global__ void __launch_bounds__(128) k_attn_dec_comb_gate_d128(
     const float* __restrict__ part_o,
     const float* __restrict__ part_ml,
     const float* __restrict__ proj, int qkvg_ld,
-    int nq_l, int n_splits,
+    int nq_l, int pos0, const int* __restrict__ d_pos,
+    bool is_swa, int swa_win, int n_splits,
     bf16* __restrict__ out)  // [m][nq_l * 128]
 {
     const int qh = blockIdx.x;
     const int mi = blockIdx.y;
     const int d = threadIdx.x;
 
+    const int qpos = (d_pos ? *d_pos : pos0) + mi;
+    const int k_hi = qpos + 1;
+    const int k_lo = is_swa ? max(0, k_hi - swa_win) : 0;
+    const int total_k = k_hi - k_lo;
+    const int active_splits = min(n_splits, max(1, (total_k + 63) >> 6));
+
     const float* ml = part_ml + ((size_t)mi * nq_l + qh) * n_splits * 2;
     const float* po = part_o + ((size_t)mi * nq_l + qh) * n_splits * 128;
 
     float M = -FLT_MAX;
-    for (int s = 0; s < n_splits; s++) M = fmaxf(M, ml[s * 2]);
+    for (int s = 0; s < active_splits; s++) M = fmaxf(M, ml[s * 2]);
 
     float L = 0.f, acc = 0.f;
-    for (int s = 0; s < n_splits; s++) {
+    for (int s = 0; s < active_splits; s++) {
         float ls = ml[s * 2 + 1];
         if (ls > 0.f) {
             float f = __expf(ml[s * 2] - M);
@@ -678,16 +758,21 @@ inline void attn_dec_d128(const bf16* q_buf, const bf16* k_cache, const bf16* v_
                           const float* proj, int qkvg_ld,
                           int nq_l, int nkv_l, int pos0, int m,
                           bool is_swa, int swa_win,
-                          float* part_o, float* part_ml, bf16* out, cudaStream_t st) {
-    const int max_k = is_swa ? min(pos0 + m, swa_win) : (pos0 + m);
-    int n_splits = (max_k + 63) / 64;
-    if (n_splits < 1) n_splits = 1;
-    if (n_splits > kDecAttnMaxSplits) n_splits = kDecAttnMaxSplits;
+                          float* part_o, float* part_ml, bf16* out, cudaStream_t st,
+                          const int* d_pos = nullptr) {
+    int n_splits = kDecAttnMaxSplits;
+    if (!d_pos) {
+        const int max_k = is_swa ? min(pos0 + m, swa_win) : (pos0 + m);
+        n_splits = (max_k + 63) / 64;
+        if (n_splits < 1) n_splits = 1;
+        if (n_splits > kDecAttnMaxSplits) n_splits = kDecAttnMaxSplits;
+    }
     dim3 g1(nq_l, m, n_splits);
-    k_attn_dec_d128<<<g1, 128, 0, st>>>(q_buf, k_cache, v_cache, nq_l, nkv_l, pos0, m,
+    k_attn_dec_d128<<<g1, 128, 0, st>>>(q_buf, k_cache, v_cache, nq_l, nkv_l, pos0, d_pos, m,
                                         is_swa, swa_win, n_splits, part_o, part_ml);
     dim3 g2(nq_l, m);
-    k_attn_dec_comb_gate_d128<<<g2, 128, 0, st>>>(part_o, part_ml, proj, qkvg_ld, nq_l, n_splits, out);
+    k_attn_dec_comb_gate_d128<<<g2, 128, 0, st>>>(part_o, part_ml, proj, qkvg_ld, nq_l,
+                                                  pos0, d_pos, is_swa, swa_win, n_splits, out);
 }
 
 // ---------------------------------------------------------------------------
