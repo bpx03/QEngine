@@ -182,7 +182,7 @@ struct Worker {
         const size_t m_count = (size_t)total_n * ng_l;
 
         uint32_t* dq = (uint32_t*)dalloc(q_bytes, true);
-        float2* dm = (float2*)dalloc(m_count * sizeof(float2), true);
+        __half2* dm = (__half2*)dalloc(m_count * sizeof(__half2), true);
 
         int row_off = 0;
         for (const auto& sl : slices) {

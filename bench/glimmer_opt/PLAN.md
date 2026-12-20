@@ -53,3 +53,14 @@
 - **Bottleneck Analysis:** `89.1 tok/s` = `11.22 ms/step`. Current `FQ4` GEMV accounts for `~9.9 ms` (`88%` of step time) vs `7.56 ms` theoretical floor (`509–802 GB/s` vs `904 GB/s` peak). Next lever: FQ4 `half2` meta + GEMV optimization.
 - **Oracle Verification:** Decode (`m=6`) `KL = 1.61e-5`, exact top-1; Prefill (`m=16`) `KL = 5.87e-5`, exact top-5.
 - **Decision:** **ACCEPTED.** Commit before Lever 2.
+
+### Exp 2 — `FQ4::meta` `float2 → half2` + Wave-Tuned `uint2` + LOP3 Fast-Unpack GEMV/GLU
+- **Date:** 2026-12-20
+- **Hypothesis:** Microbenchmarking all 5 Glimmer GEMV shapes showed `1 warp/row` had severe wave-tail inefficiency (`qkvg`: 4352 warps = 1.08 waves -> 54% eff) and `I2F` bottleneck. Switching `FQ4::meta` to exact checkpoint `__half2(scale, offset)` (saving 460 MB VRAM and 3% BW, raising ceiling `128.4 → 132.3 tok/s`) + shape-dispatched `uint2` kernels (`hw_u2` for `K<=2048` `o_proj`, `4 warps/row` for `N<=8192` `qkvg`/`mlp_down`, `2 warps/row` for `N>8192` `mlp_gu`/`lm_head`) with LOP3 `0x4B000000` unpack hits `7.70 ms` total GEMV (~98% of peak BW).
+- **Metrics (median of 7 reps short/4K, 3 reps 16K):**
+  - `short`: decode **`100.2 tok/s`** (`+12.5%` vs 1b, **`+39.9%` vs baseline `71.6`**, **75.7%** of 132.3 ceiling), prefill **`1,490.2 tok/s`**, `gen_hash = bceb8e7eafd34b1a` (exact match)
+  - `4K`: decode **`96.3 tok/s`** (`+12.2%` vs 1b, **`+38.6%` vs baseline `69.5`**), prefill **`2,102.2 tok/s`**, `gen_hash = 93efae015dc144a4` (exact match)
+  - `16K`: decode **`90.8 tok/s`** (`+11.0%` vs 1b, **`+36.3%` vs baseline `66.6`**), prefill **`1,490.2 tok/s`**, `gen_hash = ca000080e46c9d67` (exact match)
+  - Weights VRAM: `7.76 → 7.53 GB/GPU` (`-460 MB` total).
+- **Oracle Verification:** Decode (`m=6`) `KL = 1.40e-5`, exact top-1; Prefill (`m=16`) `KL = 5.87e-5`, exact top-5.
+- **Decision:** **ACCEPTED.** Commit before Exp 2b (`k_sandwich_add_norm` zero-stack unroll + P2P tight spin) and Lever 3 (DFlash-2).
