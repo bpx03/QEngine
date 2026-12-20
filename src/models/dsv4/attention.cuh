@@ -472,7 +472,7 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
         // X2: my o2 columns to the other cards
         PeerDst dst;
         for (int j = 0; j < NC; j++)
-            if (j != ki) dst.add(E->cards[j].rx2 + (size_t)ki * MAXR * X2W);
+            if (j != ki) dst.add(E->cards[j].rx2 + (size_t)ki * MAXR * x2w_of(NC));
         if (x2q_on(E, W, n)) {   // [dsv4-dec2-x2q]: my columns as wo_b's int8 input (k_q8r's values), sent int8 + scales
             int8_t* q = k.d_di8 + (size_t)A.g0 * OLR;
             float* qs = k.d_di8s + (size_t)A.g0 * OLR / 32;
@@ -493,16 +493,16 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
             return xseg({{k.d_di8 + (size_t)B.g0 * OLR, OG * OLR / 4, B.ng * OLR / 4, 0, -1},
                          {k.d_di8s + (size_t)B.g0 * OLR / 32, OG * OLR / 32, B.ng * OLR / 32, 0, -1}});
         return xseg({{o2 + (size_t)B.g0 * OLR, OG * OLR, B.ng * OLR, 0, -1}});
-    }, [&](int j) { return k.rx2 + (size_t)j * MAXR * X2W; });
+    }, [&](int j) { return k.rx2 + (size_t)j * MAXR * x2w_of(NC); });
     const bool own = ki == W.card;
     float* y = own ? k.ao + A.n0 : k.d_ysl;
     if (x2q)   // the whole int8 input is in place: the GEMV without its k_q8r (same values)
-        i8_linear(st, (const int8_t*)A.wo_b.w, A.wo_b.sq, A.wo_b.N, A.wo_b.K, 0, nullptr, 0, n, y, own ? D : WOB_MAX, k.d_di8,
+        i8_linear(st, (const int8_t*)A.wo_b.w, A.wo_b.sq, A.wo_b.N, A.wo_b.K, 0, nullptr, 0, n, y, own ? D : wob_max(NC), k.d_di8,
                   k.d_di8s, (size_t)MAXR * NH * HD, true);
     else
-    linq(k, A.wo_b, o2, OG * OLR, n, y, own ? D : WOB_MAX);
+    linq(k, A.wo_b, o2, OG * OLR, n, y, own ? D : wob_max(NC));
     if (!own)   // X3: my wo_b rows to the owner
-        xpush(k, xseg({{k.d_ysl, WOB_MAX, A.nn, 0, -1}}), n, E->cards[W.card].rx3 + (size_t)ki * MAXR * X3W, nullptr, tag + 2);
+        xpush(k, xseg({{k.d_ysl, wob_max(NC), A.nn, 0, -1}}), n, E->cards[W.card].rx3 + (size_t)ki * MAXR * x3w_of(NC), nullptr, tag + 2);
 }
 static bool E_astage_off = getenv("DSV4_NOASTAGE") != nullptr;   // R9: old order (each card's whole share in turn)
 // [dsv4-200-chainA] X1a: the owner's bf16 qr to the peers (tag + 5), then each peer's stage 0 (pull, wq_b share)
@@ -583,7 +583,7 @@ static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, 
     DCK(cudaSetDevice(c.dev));
     // X3: the other cards' wo_b rows into c.ao (R10: one launch)
     xpull_all(c, NC, oi, n, tag + 2, [&](int j) { return xseg({{c.ao + W.ash[j].n0, D, W.ash[j].nn, 0, -1}}); },
-              [&](int j) { return c.rx3 + (size_t)j * MAXR * X3W; });
+              [&](int j) { return c.rx3 + (size_t)j * MAXR * x3w_of(NC); });
 }
 // [dsv4-rel2-p1] (see kv_bytes)
 static void kv_alloc(Engine* E, Layer& W, bool main) {

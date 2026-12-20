@@ -1,6 +1,6 @@
 // DSV4 split plan (src/models/dsv4/engine_plan.h): 3 cards give exactly the numbers the engine had before the planner
-// (shares, head rows, and the layer cut of the old two-loop search on random cards), 4 cards the even split, 5-8 cards
-// complete and near-even shares; DSV4_NC is read strictly. CPU only (ctest).
+// (shares, head rows, and the layer cut of the old two-loop search on random cards), 2 and 4 cards the even split,
+// 5-8 cards complete and near-even shares; DSV4_NC is read strictly (2, 3 and 4). CPU only (ctest).
 #include "models/dsv4/engine_plan.h"
 
 #include <cmath>
@@ -32,13 +32,16 @@ static void shares() {
     const AttnShares s4 = attn_shares(4, OG, D);
     for (int i = 0; i < 4; i++)
         CHECK(s4.ng[i] == 2 && s4.g0[i] == 2 * i && s4.nn[i] == 1280 && s4.n0[i] == 1280 * i, "position %d", i);
-    for (int nc = 3; nc <= MAXCARDS; nc++) {
+    const AttnShares s2 = attn_shares(2, OG, D);
+    for (int i = 0; i < 2; i++)
+        CHECK(s2.ng[i] == 4 && s2.g0[i] == 4 * i && s2.nn[i] == 2560 && s2.n0[i] == 2560 * i, "2 cards position %d", i);
+    for (int nc = 2; nc <= MAXCARDS; nc++) {
         const AttnShares s = attn_shares(nc, OG, D);
         int g = 0, n = 0;
         for (int i = 0; i < nc; i++) {
             CHECK(s.g0[i] == g && s.n0[i] == n, "%d cards: position %d does not follow the one before", nc, i);
-            CHECK(s.ng[i] >= 1 && s.ng[i] <= WOA_MAX && std::abs(s.ng[i] * nc - OG) < nc, "%d cards: %d groups", nc, s.ng[i]);
-            CHECK(s.nn[i] % WOB_UNIT == 0 && s.nn[i] <= WOB_MAX && std::abs(s.nn[i] * nc - D) <= nc * WOB_UNIT, "%d cards: %d rows", nc, s.nn[i]);
+            CHECK(s.ng[i] >= 1 && s.ng[i] <= att_max_groups(nc, OG) && std::abs(s.ng[i] * nc - OG) < nc, "%d cards: %d groups", nc, s.ng[i]);
+            CHECK(s.nn[i] % WOB_UNIT == 0 && s.nn[i] <= att_max_rows(nc, D) && std::abs(s.nn[i] * nc - D) <= nc * WOB_UNIT, "%d cards: %d rows", nc, s.nn[i]);
             CHECK(s.ng[0] <= s.ng[i], "%d cards: the owner has the larger share", nc);
             g += s.ng[i];
             n += s.nn[i];
@@ -134,13 +137,16 @@ static void cuts() {
 static void count() {
     std::string e;
     CHECK(card_count(nullptr, 4, e) == 3 && card_count("", 8, e) == 3 && e.empty(), "unset = 3 whatever is visible");
-    CHECK(card_count("3", 4, e) == 3 && card_count("4", 4, e) == 4 && card_count("4", 6, e) == 4 && e.empty(), "3 and 4");
-    for (const char* v : {"2", "5", "8", "0", "-4", "4x", "four", "3.5"}) {
+    CHECK(card_count("2", 4, e) == 2 && card_count("3", 4, e) == 3 && card_count("4", 4, e) == 4 && card_count("4", 6, e) == 4 && e.empty(),
+          "2, 3 and 4");
+    for (const char* v : {"5", "8", "0", "-4", "4x", "four", "3.5"}) {
         e.clear();
         CHECK(card_count(v, 8, e) == 0 && e.find(v) != std::string::npos, "DSV4_NC=%s", v);
     }
     e.clear();
     CHECK(card_count("4", 3, e) == 0 && e.find("found 3") != std::string::npos, "%s", e.c_str());
+    e.clear();
+    CHECK(card_count("2", 1, e) == 0 && e.find("found 1") != std::string::npos, "%s", e.c_str());
 }
 
 int main() {

@@ -139,7 +139,22 @@ struct Layer {
     } ash[MAXCARDS];
 };
 constexpr int ARING = 256;                    // >= WIN + MAXR
-constexpr int X1W = (QLR + HD / 2 + ITOPK + HD / 2 + IDIM / 2 + 2) / 3, X2W = WOA_MAX * OLR / 3, X3W = WOB_MAX / 3;   // LL12 words per row
+constexpr int X1W = (QLR + HD / 2 + ITOPK + HD / 2 + IDIM / 2 + 2) / 3;   // LL12 words per row (X1 is NC-independent)
+// [dsv4-nc2] X2W / X3W used to be constexpr 3 * OLR / 3 and 1728 / 3 -- the 3-card owner's share hardcoded as if it
+// were universal. NC=2's shares are wider (wo_b 2560 rows > 1728; wo_a 4 groups = 4096 columns > 3 * OLR), so the
+// LL12 row sizes are derived from the share generator's formulas (engine_plan.h, one source of truth): every NC gets
+// buffers that fit its widest share. The / 3 is the LL12 packing (3 payload u32 per 16-byte word, rounded up as
+// xseg's wpr does), NOT a divisor by the card count. NC=3 reproduces the old constants exactly; NC=4 shrinks (the
+// extra slot capacity is never read); NC=2 is the fix.
+constexpr int x3w_of(int nc) { return (wob_max(nc) + 2) / 3; }   // rx3 slot, LL12 words per row
+constexpr int x2w_of(int nc) {   // rx2 slot, LL12 words per row: the wider of the fp32 and int8 + scales X2 segments
+    const int c = woa_max(nc) * OLR, a = (c + 2) / 3, b = (c / 4 + c / 32 + 2) / 3;
+    return a > b ? a : b;
+}
+// [dsv4-nc2] compile-time proof of the non-regression: NC=3 keeps the historical LL12 sizing bit for bit
+static_assert(x3w_of(3) == 576 && x2w_of(3) == 1024, "NC=3 LL12 sizing must not change");
+static_assert(x3w_of(2) == 854 && x2w_of(2) == 1366, "NC=2 LL12 sizing (the fix)");
+static_assert(x3w_of(4) == 427 && x2w_of(4) == 683, "NC=4 LL12 sizing (shrinks, safe)");
 constexpr int X1AW = (QLR + 2) / 3;        // [dsv4-200-chainA] X1a: qr per row as X1 sends it (bf16 QLR / 2 or fp32 QLR u32)
 
 struct SrcCache {
@@ -271,7 +286,7 @@ struct Card {
     std::vector<cudaEvent_t> ev_ab;   // (owb: owner [3 b + 1] = its o2 pulls of block b) v2 per sub-block b: [3 b] o2 rows ready, [3 b + 1] pulls done, [3 b + 2] wo_b rows ready
     cudaStream_t ass = nullptr;       // v2: the exchange stream (o2 pulls; the owner's ao pulls)
     long sel_tag = -1;
-    float* d_ysl = nullptr;                      // R8: this card's wo_b rows [MAXR][WOB_MAX] before the push to the owner
+    float* d_ysl = nullptr;                      // R8: this card's wo_b rows [MAXR][wob_max(NC)] before the push to the owner
     int* h_upd = nullptr;                        // pinned ring of table values for device updates
     unsigned upd_i = 0;
     uint8_t* stage[NST] = {};

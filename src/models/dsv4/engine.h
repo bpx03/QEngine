@@ -1,5 +1,5 @@
 #pragma once
-// DeepSeek-V4.1-Flash-1017 engine (M1) for 3 x RTX 3090 (4 cards: DSV4_NC=4, engine_plan.h).
+// DeepSeek-V4.1-Flash-1017 engine (M1) for 3 x RTX 3090 (2 or 4 cards: DSV4_NC=2 / 4, engine_plan.h).
 //
 // Layout: layer split (pipeline) over the cards, layers [l0, l1) per card, the head on the last card. Hot routed
 // experts in native FP4 (checkpoint bytes) in per-card VRAM slots (slot table per layer: expert -> slot or -1);
@@ -73,6 +73,11 @@ constexpr int EG_ROWS = 24, EG_HD = 256, EG_DIM = EG_ROWS * EG_HD;   // 6144
 constexpr float EPS = 1e-20f, HC_EPS = 1e-6f, RSF = 1.5f, CLAMP = 10.f;
 constexpr int EOS = 1;
 constexpr int MAXR = 8;     // rows of the GEMV paths (decode, later verify blocks)
+
+// [dsv4-nc2] the largest wo_b / wo_a share for nc cards (engine_plan.h derives them from attn_shares' formulas):
+// the LL12 row strides and exchange buffers size by the running card count's widest share, not a hardcoded one
+constexpr int wob_max(int nc) { return att_max_rows(nc, D); }
+constexpr int woa_max(int nc) { return att_max_groups(nc, OG); }
 
 inline int ratio_of(int l) {
     static const int r[NL] = {0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,

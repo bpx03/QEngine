@@ -4,7 +4,7 @@
 // DSV4_NC (engine_plan.h card_count): the CUDA device of every rank, checked before anything is loaded; empty = DSV4_NC is
 // unset (the first three cards, checked where they always were). Throws with the reason when the box cannot run it.
 static std::vector<int> pick_cards(const Options& o) {
-    const char* v = getenv("DSV4_NC");   // cards: 3 (default) or 4 (opt-in)
+    const char* v = getenv("DSV4_NC");   // cards: 3 (default), 2 or 4 (opt-in)
     if (!v || !*v) return {};
     int nvis = 0;
     if (cudaGetDeviceCount(&nvis) != cudaSuccess) nvis = 0;
@@ -451,9 +451,9 @@ Engine* create(const Options& opt) {
                            : "%d cards (DSV4_NC): attention split over the cards (P2P)\n", NC);
             if (!E->hostx) logf_("%d cards: the helpers' partial sums are added one after another (their pairwise combine is for 3 cards)\n", NC);
         } else
-        logf_(all && !p2p_fail ? "attention split over the 3 cards (P2P)\n"
-              : E->hostx ? "no P2P between every pair of cards: attention split over the 3 cards through host memory\n"
-                         : "warning: no P2P between every pair of cards: attention split off\n");
+        logf_(all && !p2p_fail ? "attention split over the %d cards (P2P)\n"
+              : E->hostx ? "no P2P between every pair of cards: attention split over the %d cards through host memory\n"
+                         : "warning: no P2P between every pair of cards: attention split off\n", NC);
     }
     E->xring_shared = NC > 3 && x_in_host(E);
     // R9 expert split: needs the P2P stores of the attention split; the cb3 tiers (dynamic cb3 pool, static band) stay

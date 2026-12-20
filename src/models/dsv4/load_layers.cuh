@@ -224,7 +224,7 @@
                 A.ng = sh.ng[i];
                 A.n0 = sh.n0[i];
                 A.nn = sh.nn[i];
-                DCHECK(A.ng > 0 && A.ng <= WOA_MAX && A.nn > 0 && A.nn <= WOB_MAX, "attention share of card %d", k);
+                DCHECK(A.ng > 0 && A.ng <= woa_max(NC) && A.nn > 0 && A.nn <= wob_max(NC), "attention share of card %d", k);
                 std::string a = "layers." + std::to_string(l) + ".attn.";
                 DCK(cudaSetDevice(E->cards[k].dev));
                 (void)view;

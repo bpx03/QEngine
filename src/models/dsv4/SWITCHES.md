@@ -90,7 +90,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `DSV4_LOOKUP` | user | 2 | `drafter_spec.cuh:20` | `0` |  |
 | `DSV4_LZ_ZERO` | internal | 2 | `load_util.cuh:378` | `3` |  |
 | `DSV4_MHIST` | internal | 1 | `step_launch.cuh:157` | `unset` | [dsv4-pf10-fxl] DSV4_MHIST=1: histogram of the GPU routed experts' rows (count, rows) per m bin, printed at... |
-| `DSV4_NC` | user | 1 | `load.cuh:7` |  | cards: 3 (default) or 4 (opt-in) |
+| `DSV4_NC` | user | 1 | `load.cuh:7` |  | cards: 3 (default), 2 or 4 (opt-in) |
 | `DSV4_NOASTAGE` | internal | 2 | `attention.cuh:507` | `unset` | R9: old order (each card's whole share in turn) |
 | `DSV4_NOATTL` | internal | 1 | `attention.cuh:393` | `unset` | [dsv4-dec2-attl] DSV4_NOATTL=1: the R10 attention kernel k_attn_o (same values) |
 | `DSV4_NOATTN2` | internal | 1 | `step_launch.cuh:139` | `unset` | [dsv4-pf-attn2] off: the old prefill attention kernel |
