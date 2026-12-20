@@ -22,7 +22,9 @@ hidden size).
 `compatibility.model` (a string or a list). Add that id to the `compatibility.model` of your own sidecars to use them
 with the 1.3.4.1 files; checkpoints without the field are still matched by directory name. A sidecar
 can also carry a `combine` block — a second direction folded in as rank-2 (format:
-[docs/advanced.md](../docs/advanced.md#activation-steering)).
+[docs/advanced.md](../docs/advanced.md#activation-steering)). The loaded vector then takes the combine
+block's `name`, else the combiner sidecar's `name`, else the file stem — and the name selectors
+(`QE_STEER_DEFAULT`, Docker `QE_STEER=<name>`) match against that loaded name, not the file name.
 
 Use (Docker): `QE_STEERING=1`. With it on, every request is steered unless it sends
 `"steering": false` (or picks another loaded vector by name); `GET /v1/steering` lists the vectors.
