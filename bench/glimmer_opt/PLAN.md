@@ -64,3 +64,12 @@
   - Weights VRAM: `7.76 → 7.53 GB/GPU` (`-460 MB` total).
 - **Oracle Verification:** Decode (`m=6`) `KL = 1.40e-5`, exact top-1; Prefill (`m=16`) `KL = 5.87e-5`, exact top-5.
 - **Decision:** **ACCEPTED.** Commit before Exp 2b (`k_sandwich_add_norm` zero-stack unroll + P2P tight spin) and Lever 3 (DFlash-2).
+
+### Exp 2b — Zero-Stack 512-Thread Unrolled `k_sandwich_add_norm` + Tight P2P Poll
+- **Date:** 2026-12-20
+- **Hypothesis:** `ptxas` revealed `k_sandwich_add_norm` allocated a `112 bytes` local-memory stack frame for `sreg[7]` due to dynamic indexing, plus `nanosleep(32)` added barrier jitter across 104 barriers/step. Switching to 512 threads/block (`4 float4`/thread, compile-time `#pragma unroll`, 0 bytes stack) + tight `ld.acquire.sys` polling cuts AR + norm latency and boosts NVLink concurrency.
+- **Metrics (median of 7 reps short/4K):**
+  - `short`: decode **`104.3 tok/s`** (`+4.1%` vs Exp 2, **`+45.7%` vs baseline `71.6`**, **78.8%** of 132.3 ceiling), prefill **`1,495.0 tok/s`**, `gen_hash = bceb8e7eafd34b1a` (exact match)
+  - `4K`: decode **`100.3 tok/s`** (`+4.2%` vs Exp 2, **`+44.3%` vs baseline `69.5`**), prefill **`2,111.8 tok/s`**, `gen_hash = 93efae015dc144a4` (exact match)
+- **Step Budget Breakdown (`9.59 ms` total at short):** `7.70 ms` GEMV (98% peak BW) + `1.89 ms` all 52 layers of `attn_prep + attn_dec + 104 NVLink P2P ARs + argmax`.
+- **Decision:** **ACCEPTED.** Commit and move to Lever 3 (DFlash-2 `block=16` speculative drafter, 4–6× multiplier).

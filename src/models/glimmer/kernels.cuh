@@ -218,7 +218,7 @@ inline void p2p_barrier(const uint32_t* local_flag, uint32_t* peer_flag,
 //    resid += rmsnorm(s, post_w, post_eps, +1)
 //    If next_w != nullptr: next_out = bf16(rmsnorm(resid, next_w, pre_eps, +1))
 // ---------------------------------------------------------------------------
-__global__ void __launch_bounds__(256) k_sandwich_add_norm(
+__global__ void __launch_bounds__(512) k_sandwich_add_norm(
     const float* __restrict__ local_x,
     const float* __restrict__ peer_x,
     float* __restrict__ resid,
@@ -239,7 +239,7 @@ __global__ void __launch_bounds__(256) k_sandwich_add_norm(
         }
         if (threadIdx.x == 0) {
             while (p2p_ld_acquire_sys(local_flag) != seq) {
-                asm volatile("nanosleep.u32 32;");
+                // tight poll on local L2-coherent flag for minimal NVLink barrier latency
             }
         }
         __syncthreads();
@@ -252,49 +252,47 @@ __global__ void __launch_bounds__(256) k_sandwich_add_norm(
     float4* rr = reinterpret_cast<float4*>(resid + (size_t)mi * H);
     const uint2* pw = reinterpret_cast<const uint2*>(post_w);
 
-    constexpr int kMaxV4 = 7;  // supports H <= 7168 (Glimmer H=6656 -> 1664 float4 -> max 7/thread)
+    // 512 threads x 4 float4 = 8192 floats (> H=6656): compile-time unrolled, 0 bytes stack!
+    constexpr int kMaxV4 = 4;
     float4 sreg[kMaxV4];
 
     // Pass 1: single coalesced float4 read of local_x + peer_x (NVLink read ONCE, bypass L1!)
     float ss1 = 0.f;
-    int k = 0;
-    for (int i = threadIdx.x; i < n4; i += 256, k++) {
-        float4 a = lx[i];
-        if (px) {
-            float4 b = ld_cv_f4(px + i);
-            a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+#pragma unroll
+    for (int k = 0; k < kMaxV4; k++) {
+        const int i = threadIdx.x + k * 512;
+        if (i < n4) {
+            float4 a = lx[i];
+            if (px) {
+                float4 b = ld_cv_f4(px + i);
+                a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+            }
+            ss1 += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+            sreg[k] = a;
         }
-        ss1 += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
-        if (k < kMaxV4) sreg[k] = a;
     }
     const float r1 = rsqrtf(block_sum_f(ss1) / (float)H + post_eps);
 
     // Pass 2: update resid += norm(s) * (1 + post_w) and cache updated resid in sreg[]
     float ss2 = 0.f;
-    k = 0;
-    for (int i = threadIdx.x; i < n4; i += 256, k++) {
-        float4 a;
-        if (k < kMaxV4) {
-            a = sreg[k];
-        } else {
-            a = lx[i];
-            if (px) {
-                float4 b = ld_cv_f4(px + i);
-                a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
-            }
+#pragma unroll
+    for (int k = 0; k < kMaxV4; k++) {
+        const int i = threadIdx.x + k * 512;
+        if (i < n4) {
+            float4 a = sreg[k];
+            uint2 pwu = pw[i];
+            const bf162* pwp = reinterpret_cast<const bf162*>(&pwu);
+            float2 w01 = __bfloat1622float2(pwp[0]);
+            float2 w23 = __bfloat1622float2(pwp[1]);
+            float4 rv = rr[i];
+            rv.x += a.x * r1 * (1.f + w01.x);
+            rv.y += a.y * r1 * (1.f + w01.y);
+            rv.z += a.z * r1 * (1.f + w23.x);
+            rv.w += a.w * r1 * (1.f + w23.y);
+            rr[i] = rv;
+            ss2 += rv.x * rv.x + rv.y * rv.y + rv.z * rv.z + rv.w * rv.w;
+            sreg[k] = rv;
         }
-        uint2 pwu = pw[i];
-        const bf162* pwp = reinterpret_cast<const bf162*>(&pwu);
-        float2 w01 = __bfloat1622float2(pwp[0]);
-        float2 w23 = __bfloat1622float2(pwp[1]);
-        float4 rv = rr[i];
-        rv.x += a.x * r1 * (1.f + w01.x);
-        rv.y += a.y * r1 * (1.f + w01.y);
-        rv.z += a.z * r1 * (1.f + w23.x);
-        rv.w += a.w * r1 * (1.f + w23.y);
-        rr[i] = rv;
-        ss2 += rv.x * rv.x + rv.y * rv.y + rv.z * rv.z + rv.w * rv.w;
-        if (k < kMaxV4) sreg[k] = rv;
     }
 
     // Pass 3: emit next_out directly from sreg[] (zero re-reads of resid!)
@@ -302,17 +300,20 @@ __global__ void __launch_bounds__(256) k_sandwich_add_norm(
         const float r2 = rsqrtf(block_sum_f(ss2) / (float)H + pre_eps);
         const uint2* nw = reinterpret_cast<const uint2*>(next_w);
         uint2* yr = reinterpret_cast<uint2*>(next_out + (size_t)mi * H);
-        k = 0;
-        for (int i = threadIdx.x; i < n4; i += 256, k++) {
-            float4 rv = (k < kMaxV4) ? sreg[k] : rr[i];
-            uint2 nwu = nw[i];
-            const bf162* nwp = reinterpret_cast<const bf162*>(&nwu);
-            float2 w01 = __bfloat1622float2(nwp[0]);
-            float2 w23 = __bfloat1622float2(nwp[1]);
-            bf162 o[2];
-            o[0] = __floats2bfloat162_rn(rv.x * r2 * (1.f + w01.x), rv.y * r2 * (1.f + w01.y));
-            o[1] = __floats2bfloat162_rn(rv.z * r2 * (1.f + w23.x), rv.w * r2 * (1.f + w23.y));
-            yr[i] = *reinterpret_cast<const uint2*>(o);
+#pragma unroll
+        for (int k = 0; k < kMaxV4; k++) {
+            const int i = threadIdx.x + k * 512;
+            if (i < n4) {
+                float4 rv = sreg[k];
+                uint2 nwu = nw[i];
+                const bf162* nwp = reinterpret_cast<const bf162*>(&nwu);
+                float2 w01 = __bfloat1622float2(nwp[0]);
+                float2 w23 = __bfloat1622float2(nwp[1]);
+                bf162 o[2];
+                o[0] = __floats2bfloat162_rn(rv.x * r2 * (1.f + w01.x), rv.y * r2 * (1.f + w01.y));
+                o[1] = __floats2bfloat162_rn(rv.z * r2 * (1.f + w23.x), rv.w * r2 * (1.f + w23.y));
+                yr[i] = *reinterpret_cast<const uint2*>(o);
+            }
         }
     }
 }
@@ -324,7 +325,7 @@ inline void sandwich_add_norm(const float* local_x, const float* peer_x, float* 
                               const uint32_t* local_flag = nullptr,
                               uint32_t* peer_flag = nullptr,
                               const DecodeArgs* d_args = nullptr) {
-    k_sandwich_add_norm<<<m, 256, 0, st>>>(local_x, peer_x, resid, post_w, post_eps,
+    k_sandwich_add_norm<<<m, 512, 0, st>>>(local_x, peer_x, resid, post_w, post_eps,
                                            next_w, pre_eps, next_out, H,
                                            local_flag, peer_flag, d_args);
 }
