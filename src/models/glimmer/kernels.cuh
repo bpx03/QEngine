@@ -58,6 +58,24 @@ __device__ __forceinline__ float block_sum_f(float v) {
     return sh[0];
 }
 
+__device__ __forceinline__ float block_max_f(float v) {
+    __shared__ float sh[32];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int nwarps = blockDim.x >> 5;
+    v = warp_max(v);
+    if (lane == 0) sh[warp] = v;
+    __syncthreads();
+    float out = 0.f;
+    if (warp == 0) {
+        out = (lane < nwarps) ? sh[lane] : 0.f;
+        out = warp_max(out);
+        if (lane == 0) sh[0] = out;
+    }
+    __syncthreads();
+    return sh[0];
+}
+
 __device__ __forceinline__ float silu_f(float x) {
     return x / (1.f + __expf(-x));
 }
@@ -455,6 +473,195 @@ __global__ void __launch_bounds__(512) k_sandwich_add_norm_bf16(
             }
         }
     }
+}
+
+__device__ __forceinline__ uint4 ld_cv_u4(const uint4* p) {
+    uint4 v;
+    asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+
+// Exp 6h: Fused P2P BF16 AllReduce + Sandwich Post-Norm + Residual Add + Next Pre-Norm + W4A8 EO-Quant!
+// Eliminates 103x k_quant_x_fq4_eo launches AND 103x w.xn HBM write+read round-trips per step at B>=17!
+__global__ void __launch_bounds__(512) k_sandwich_add_norm_bf16_w4a8(
+    const bf16* __restrict__ local_x,
+    const bf16* __restrict__ peer_x,
+    float* __restrict__ resid,
+    const bf16* __restrict__ post_w,
+    float post_eps,
+    const bf16* __restrict__ next_w,
+    float pre_eps,
+    int8_t* __restrict__ xq,
+    float* __restrict__ x_sc,
+    float* __restrict__ x_gsum,
+    int H,
+    const uint32_t* __restrict__ local_flag,
+    uint32_t* __restrict__ peer_flag,
+    const DecodeArgs* __restrict__ d_args) {
+    if (local_flag && peer_flag && d_args) {
+        const uint32_t seq = d_args->seq;
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            __threadfence_system();
+            p2p_st_release_sys(peer_flag, seq);
+        }
+        if (threadIdx.x == 0) {
+            while (p2p_ld_acquire_sys(local_flag) != seq) {
+            }
+        }
+        __syncthreads();
+    }
+
+    const int mi = blockIdx.x;
+    const int warp = threadIdx.x >> 5;  // 0..15 (16 warps/block)
+    const int lane = threadIdx.x & 31;  // 0..31 -> 8 consecutive cols = 256 cols/warp = 1 W4A8 group!
+    const int ng = H >> 8;              // 26 groups for H=6656 (fits in 2 passes of 16 warps!)
+
+    const uint4* lx = reinterpret_cast<const uint4*>(local_x + (size_t)mi * H);
+    const uint4* px = peer_x ? reinterpret_cast<const uint4*>(peer_x + (size_t)mi * H) : nullptr;
+    float4* rr = reinterpret_cast<float4*>(resid + (size_t)mi * H);
+    const uint4* pw = reinterpret_cast<const uint4*>(post_w);
+    const uint4* nw = reinterpret_cast<const uint4*>(next_w);
+
+    float4 s0[2], s1[2];
+
+    // Pass 1: single coalesced uint4 read of local_x + peer_x (NVLink read ONCE!)
+    float ss1 = 0.f;
+#pragma unroll
+    for (int k = 0; k < 2; k++) {
+        const int g = warp + k * 16;
+        if (g < ng) {
+            const int idx8 = g * 32 + lane;
+            uint4 lu = lx[idx8];
+            const bf162* lp = reinterpret_cast<const bf162*>(&lu);
+            float2 a0 = __bfloat1622float2(lp[0]);
+            float2 a1 = __bfloat1622float2(lp[1]);
+            float2 a2 = __bfloat1622float2(lp[2]);
+            float2 a3 = __bfloat1622float2(lp[3]);
+            if (px) {
+                uint4 pu = ld_cv_u4(px + idx8);
+                const bf162* pp = reinterpret_cast<const bf162*>(&pu);
+                float2 b0 = __bfloat1622float2(pp[0]);
+                float2 b1 = __bfloat1622float2(pp[1]);
+                float2 b2 = __bfloat1622float2(pp[2]);
+                float2 b3 = __bfloat1622float2(pp[3]);
+                a0.x += b0.x; a0.y += b0.y; a1.x += b1.x; a1.y += b1.y;
+                a2.x += b2.x; a2.y += b2.y; a3.x += b3.x; a3.y += b3.y;
+            }
+            ss1 += a0.x * a0.x + a0.y * a0.y + a1.x * a1.x + a1.y * a1.y +
+                   a2.x * a2.x + a2.y * a2.y + a3.x * a3.x + a3.y * a3.y;
+            s0[k] = make_float4(a0.x, a0.y, a1.x, a1.y);
+            s1[k] = make_float4(a2.x, a2.y, a3.x, a3.y);
+        }
+    }
+    const float r1 = rsqrtf(block_sum_f(ss1) / (float)H + post_eps);
+
+    // Pass 2: update resid += norm(s) * (1 + post_w) and cache updated resid
+    float ss2 = 0.f;
+#pragma unroll
+    for (int k = 0; k < 2; k++) {
+        const int g = warp + k * 16;
+        if (g < ng) {
+            const int idx8 = g * 32 + lane;
+            uint4 pwu = pw[idx8];
+            const bf162* pwp = reinterpret_cast<const bf162*>(&pwu);
+            float2 w0 = __bfloat1622float2(pwp[0]);
+            float2 w1 = __bfloat1622float2(pwp[1]);
+            float2 w2 = __bfloat1622float2(pwp[2]);
+            float2 w3 = __bfloat1622float2(pwp[3]);
+            float4 rv0 = rr[idx8 * 2];
+            float4 rv1 = rr[idx8 * 2 + 1];
+            rv0.x += s0[k].x * r1 * (1.f + w0.x);
+            rv0.y += s0[k].y * r1 * (1.f + w0.y);
+            rv0.z += s0[k].z * r1 * (1.f + w1.x);
+            rv0.w += s0[k].w * r1 * (1.f + w1.y);
+            rv1.x += s1[k].x * r1 * (1.f + w2.x);
+            rv1.y += s1[k].y * r1 * (1.f + w2.y);
+            rv1.z += s1[k].z * r1 * (1.f + w3.x);
+            rv1.w += s1[k].w * r1 * (1.f + w3.y);
+            rr[idx8 * 2]     = rv0;
+            rr[idx8 * 2 + 1] = rv1;
+            ss2 += rv0.x * rv0.x + rv0.y * rv0.y + rv0.z * rv0.z + rv0.w * rv0.w +
+                   rv1.x * rv1.x + rv1.y * rv1.y + rv1.z * rv1.z + rv1.w * rv1.w;
+            s0[k] = rv0;
+            s1[k] = rv1;
+        }
+    }
+    const float r2 = rsqrtf(block_sum_f(ss2) / (float)H + pre_eps);
+
+    // Pass 3: compute pre-normed values (rounded to bf16 to match unfused bit-for-bit) + row amax
+    float amax = 0.f;
+#pragma unroll
+    for (int k = 0; k < 2; k++) {
+        const int g = warp + k * 16;
+        if (g < ng) {
+            const int idx8 = g * 32 + lane;
+            uint4 nwu = nw[idx8];
+            const bf162* nwp = reinterpret_cast<const bf162*>(&nwu);
+            float2 w0 = __bfloat1622float2(nwp[0]);
+            float2 w1 = __bfloat1622float2(nwp[1]);
+            float2 w2 = __bfloat1622float2(nwp[2]);
+            float2 w3 = __bfloat1622float2(nwp[3]);
+            bf162 b0 = __floats2bfloat162_rn(s0[k].x * r2 * (1.f + w0.x), s0[k].y * r2 * (1.f + w0.y));
+            bf162 b1 = __floats2bfloat162_rn(s0[k].z * r2 * (1.f + w1.x), s0[k].w * r2 * (1.f + w1.y));
+            bf162 b2 = __floats2bfloat162_rn(s1[k].x * r2 * (1.f + w2.x), s1[k].y * r2 * (1.f + w2.y));
+            bf162 b3 = __floats2bfloat162_rn(s1[k].z * r2 * (1.f + w3.x), s1[k].w * r2 * (1.f + w3.y));
+            float2 f0 = __bfloat1622float2(b0);
+            float2 f1 = __bfloat1622float2(b1);
+            float2 f2 = __bfloat1622float2(b2);
+            float2 f3 = __bfloat1622float2(b3);
+            s0[k] = make_float4(f0.x, f0.y, f1.x, f1.y);
+            s1[k] = make_float4(f2.x, f2.y, f3.x, f3.y);
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y))));
+            amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y))));
+        }
+    }
+    const float row_amax = block_max_f(amax);
+    const float sc = __half2float(__float2half_rn(fmaxf(row_amax * (1.0f / 127.0f), 5.960464477539063e-8f)));
+    if (threadIdx.x == 0) x_sc[mi] = sc;
+    const float inv_sc = 1.0f / sc;
+
+    // Pass 4: direct register -> W4A8 even/odd int8 + per-group int32 sum (zero w.xn HBM round-trip!)
+    int8_t* xqr = xq + (size_t)mi * H;
+    float* gsr = x_gsum + (size_t)mi * ng;
+    const int blk32 = lane >> 2;
+    const int sub4 = lane & 3;
+#pragma unroll
+    for (int k = 0; k < 2; k++) {
+        const int g = warp + k * 16;
+        if (g < ng) {
+            int q0 = __float2int_rn(fminf(fmaxf(s0[k].x * inv_sc, -127.0f), 127.0f));
+            int q1 = __float2int_rn(fminf(fmaxf(s0[k].y * inv_sc, -127.0f), 127.0f));
+            int q2 = __float2int_rn(fminf(fmaxf(s0[k].z * inv_sc, -127.0f), 127.0f));
+            int q3 = __float2int_rn(fminf(fmaxf(s0[k].w * inv_sc, -127.0f), 127.0f));
+            int q4 = __float2int_rn(fminf(fmaxf(s1[k].x * inv_sc, -127.0f), 127.0f));
+            int q5 = __float2int_rn(fminf(fmaxf(s1[k].y * inv_sc, -127.0f), 127.0f));
+            int q6 = __float2int_rn(fminf(fmaxf(s1[k].z * inv_sc, -127.0f), 127.0f));
+            int q7 = __float2int_rn(fminf(fmaxf(s1[k].w * inv_sc, -127.0f), 127.0f));
+            int8_t qe[4] = {(int8_t)q0, (int8_t)q2, (int8_t)q4, (int8_t)q6};
+            int8_t qo[4] = {(int8_t)q1, (int8_t)q3, (int8_t)q5, (int8_t)q7};
+            const int base = g * 256 + blk32 * 32;
+            *reinterpret_cast<uint32_t*>(xqr + base + sub4 * 4)      = *reinterpret_cast<uint32_t*>(qe);
+            *reinterpret_cast<uint32_t*>(xqr + base + 16 + sub4 * 4) = *reinterpret_cast<uint32_t*>(qo);
+            int32_t gsum = q0 + q1 + q2 + q3 + q4 + q5 + q6 + q7;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) gsum += __shfl_xor_sync(0xffffffffu, gsum, o);
+            if (lane == 0) gsr[g] = (float)gsum;
+        }
+    }
+}
+
+inline void sandwich_add_norm_bf16_w4a8(const bf16* local_x, const bf16* peer_x, float* resid,
+                                        const bf16* post_w, float post_eps,
+                                        const bf16* next_w, float pre_eps,
+                                        int8_t* xq, float* x_sc, float* x_gsum,
+                                        int m, int H, cudaStream_t st,
+                                        const uint32_t* local_flag = nullptr,
+                                        uint32_t* peer_flag = nullptr,
+                                        const DecodeArgs* d_args = nullptr) {
+    k_sandwich_add_norm_bf16_w4a8<<<m, 512, 0, st>>>(
+        local_x, peer_x, resid, post_w, post_eps, next_w, pre_eps,
+        xq, x_sc, x_gsum, H, local_flag, peer_flag, d_args);
 }
 
 inline void sandwich_add_norm_bf16(const bf16* local_x, const bf16* peer_x, float* resid,
