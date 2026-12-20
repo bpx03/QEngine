@@ -20,7 +20,9 @@ hidden size).
 **Your own vectors.** Since 1.3.4.1 a checkpoint carries its identity in `config.json` (`qengine_checkpoint`, for the
 1.3.4.1 Flash-Next files `bpx03/Qwen3.8-Flash-Next-QEngine@1.3.4.1`), and the engine matches it against the sidecar's
 `compatibility.model` (a string or a list). Add that id to the `compatibility.model` of your own sidecars to use them
-with the 1.3.4.1 files; checkpoints without the field are still matched by directory name.
+with the 1.3.4.1 files; checkpoints without the field are still matched by directory name. A sidecar
+can also carry a `combine` block — a second direction folded in as rank-2 (format:
+[docs/advanced.md](../docs/advanced.md#activation-steering)).
 
 Use (Docker): `QE_STEERING=1`. With it on, every request is steered unless it sends
 `"steering": false` (or picks another loaded vector by name); `GET /v1/steering` lists the vectors.

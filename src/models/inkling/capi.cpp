@@ -977,6 +977,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         {   // [ink-steer] activation steering vectors (layer index = layer visit 0..47), before the load (a refused QE_STEER /
             // QE_STEER_DEFAULT fails the start at once: the exception below)
             h->sv = qsteer::steer_load_env(H, NAPP, o.model_dir, &h->sdef);
+            qsteer::steer_warn_rank1_only(h->sv, "Inkling");
             for (auto& v : h->sv) fprintf(stderr, "inkling: %s\n", v.log_line().c_str());
             h->sinfo = qsteer::steer_info_json(h->sv, h->sdef);
             if (qsteer::steer_select(h->sv, h->sdef, -2, 1.f, -1, -1, -1, &h->dsel) != 0) h->dsel = qsteer::SteerSel();

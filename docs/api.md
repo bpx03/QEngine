@@ -263,7 +263,10 @@ Flash-Next, **off by default**: `refusal_projection`, which projects a refusal d
 the model declines far fewer requests. Removing refusals removes a safety behaviour of the model; you are responsible
 for what it outputs. Turn it on in Docker with `-e QE_STEERING=1`, from source with
 `QE_STEER=vectors/refusal_projection.gguf QE_STEER_DEFAULT=refusal_projection`. Vector format, loading your own
-vectors, per-request selection and credits: [docs/advanced.md](advanced.md#activation-steering).
+vectors, per-request selection and credits: [docs/advanced.md](advanced.md#activation-steering). A
+sidecar's `combine` block packages two directions as rank-2 (the Flash engines subtract both per
+layer in one pass; `GET /v1/steering` reports `combine2`; the other engines apply the first
+direction only and warn).
 
 ## Serving behaviour
 

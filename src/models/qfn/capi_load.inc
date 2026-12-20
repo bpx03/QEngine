@@ -1387,11 +1387,20 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             w.insert(w.end(), e->steer[v].w.begin(), e->steer[v].w.end());
             fprintf(stderr, "%s\n", e->steer[v].log_line().c_str());
         }
-        for (int r = 0; r < e->ng; r++) e->W[r]->set_steer(nv, lo.data(), hi.data(), w.data());
+        const std::vector<float> w2 = steer_pack2(e->steer);  // rank-2 second directions (zeros where uncombined)
+        for (int r = 0; r < e->ng; r++) e->W[r]->set_steer(nv, lo.data(), hi.data(), w.data(), w2.data());
         e->steer_json = steer_info_json(e->steer, e->steer_def);
-        if (const char* dc = env_str("FLASH_DISK_CACHE"); dc && *dc)  // (before the weights go: the disk cache's identity of a vector)
-            for (auto& x : e->steer) e->steer_hash.push_back(kvd::hash_bytes(x.w.data(), x.w.size() * sizeof(float)));
-        for (auto& x : e->steer) x.w.clear();
+        if (const char* dc = env_str("FLASH_DISK_CACHE"); dc && *dc) {  // (before the weights go: the disk cache's identity of a vector)
+            std::vector<float> id;  // w, plus w2 when combined: vectors differing only in the second direction hash apart
+            for (auto& x : e->steer) {
+                id.assign(x.w.begin(), x.w.end());
+                if (!x.w2.empty()) id.insert(id.end(), x.w2.begin(), x.w2.end());
+                // w2 empty: hash w alone — the key an uncombined vector carried before combine existed,
+                // so disk-cache entries written by earlier builds survive the upgrade
+                e->steer_hash.push_back(kvd::hash_bytes(id.data(), id.size() * sizeof(float)));
+            }
+        }
+        for (auto& x : e->steer) { x.w.clear(); x.w2.clear(); }
         fprintf(stderr, "steering: %d vector(s), default %s\n", nv, e->steer_def >= 0 ? e->steer[e->steer_def].name.c_str() : "off");
     } else {
         e->steer_json = steer_info_json(e->steer, e->steer_def);  // no vector: still lists the dropped ones

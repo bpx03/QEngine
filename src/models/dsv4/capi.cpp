@@ -308,6 +308,7 @@ void* dsv4_create(const char* args) {
     }
     try {   // [dsv4-steer] vectors first (a refused QE_STEER / QE_STEER_DEFAULT fails before the long load)
         h->sv = qsteer::steer_load_env(D, NL, h->o.gguf_model, &h->sdef);
+        qsteer::steer_warn_rank1_only(h->sv, "DSV4");
         h->sinfo = qsteer::steer_info_json(h->sv, h->sdef);
         for (auto& v : h->sv) fprintf(stderr, "[dsv4] %s\n", v.log_line().c_str());
         if (qsteer::steer_select(h->sv, h->sdef, -2, 1.f, -1, -1, -1, &h->sel) != 0) h->sel = SteerSel();

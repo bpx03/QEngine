@@ -2,7 +2,7 @@
 // Holds: set_steer, set_steer_slot, steer_arg, steer, cap_begin / cap_end, steer_flush.
 // A piece of engine.cu, included there inside namespace flash (after tier_cache.cuh); not a standalone file.
 // ---------------------------------------------------------------- activation steering (QE_STEER)
-void Worker::set_steer(int nv, const int* flo, const int* fhi, const float* w) {
+void Worker::set_steer(int nv, const int* flo, const int* fhi, const float* w, const float* w2) {
     CUDA_CHECK(cudaSetDevice(dev_));
     CHECK(!steer_w_, "flash: steering vectors set twice");
     CHECK(nv >= 1, "flash: no steering vectors");
@@ -48,6 +48,41 @@ void Worker::set_steer(int nv, const int* flo, const int* fhi, const float* w) {
             KCHK("steer dw");
         }
     }
+    // rank-2 combine: the second directions (zero-filled where a vector is uncombined) + their fused-path corrections.
+    // The correction loop mirrors the dw one above (same k_hcd_s partials, same k_steer_dw diagonal sum); vectors
+    // whose w2 slice is all-zero are skipped (no correction to precompute; their device buffer stays zeroed).
+    const size_t wn2 = (size_t)nv * 2 * LAYERS * H;
+    bool any2 = false;
+    for (size_t i = 0; w2 && i < wn2; i++)
+        if (w2[i] != 0.f) { any2 = true; break; }
+    if (any2) {
+        steer_w2_ = (float*)dalloc(wn2 * 4);
+        CUDA_CHECK(cudaMemcpy(steer_w2_, w2, wn2 * 4, cudaMemcpyHostToDevice));
+        steer_dw2_ = (float*)dalloc((size_t)nv * 2 * LAYERS * HC * HCD_ROWS * 4);
+        CUDA_CHECK(cudaMemset(steer_dw2_, 0, (size_t)nv * 2 * LAYERS * HC * HCD_ROWS * 4));
+        float* tmp2 = (float*)dalloc((size_t)HC * RW * 4);
+        for (int vm = 0; vm < 2 * nv; vm++) {
+            const int v = vm / 2;
+            bool nonzero = false;
+            const float* slice = w2 + (size_t)vm * LAYERS * H;
+            for (int li2 = 0; li2 < LAYERS && !nonzero; li2++)
+                for (int d2 = 0; d2 < H; d2++)
+                    if (slice[(size_t)li2 * H + d2] != 0.f) { nonzero = true; break; }
+            if (!nonzero) continue;
+            for (int li = std::max(1, flo[v]); li <= std::min(fhi[v], LAYERS - 2); li++) {
+                const HcW& hw = L_[li + 1].hca;
+                if (!hw.uq || !hcp_) continue;
+                CUDA_CHECK(cudaMemsetAsync(tmp2, 0, (size_t)HC * RW * 4, st_));
+                for (int s2 = 0; s2 < HC; s2++)
+                    CUDA_CHECK(cudaMemcpyAsync(tmp2 + (size_t)s2 * RW + (size_t)s2 * H, steer_w2_ + ((size_t)vm * LAYERS + li) * H,
+                                               (size_t)H * 4, cudaMemcpyDeviceToDevice, st_));
+                NT_LAUNCH(HC, k_hcd_s, dim3(HCD_ROWS / 16, HC * HCD_GPS / HCD_GPW / 4), 128, hw.fd.q, hw.fd.s, tmp2, hcp_, HC,
+                          (const float*)nullptr, (const float*)nullptr);
+                k_steer_dw<<<HC, 384, 0, st_>>>(hcp_, steer_dw2_ + (((size_t)vm * LAYERS + li) * HC) * HCD_ROWS);
+                KCHK("steer dw2");
+            }
+        }
+    }
     CUDA_CHECK(cudaStreamSynchronize(st_));
 }
 
@@ -77,6 +112,8 @@ SteerArg Worker::steer_arg(int li, const int* rslot) const {
     SteerArg a;
     a.w = steer_w_;
     a.dw = steer_dw_;
+    a.w2 = steer_w2_;
+    a.dw2 = steer_dw2_;
     a.sl = rslot ? steer_sl_d_ : steer_csl_d_;
     a.sc = rslot ? steer_sc_d_ : steer_csc_d_;
     a.rslot = rslot;

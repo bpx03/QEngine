@@ -188,6 +188,7 @@ int main(int argc, char** argv) {
     int sdef = -1;
     try {
         sv = qsteer::steer_load_env(dsv4::D, dsv4::NL, o.gguf_model, &sdef);
+        qsteer::steer_warn_rank1_only(sv, "DSV4");
     } catch (const std::exception& ex) {
         fprintf(stderr, "%s\n", ex.what());
         return 2;
