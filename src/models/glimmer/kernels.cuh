@@ -3494,11 +3494,283 @@ inline void attn_prep_batch_q4(const float* proj, int qkvg_ld, int nq_l, int nkv
         rms_eps, qk_scale, q_buf, k_q4, k_meta, v_q4, v_meta);
 }
 
+// Exp 6e: Tensor Core (mma_m16n8k16) GQA-16 Shared-KV Batched Decode Attention (BF16 KV)
+// Glimmer 1.5 has nq=32, nkv=2 -> GQA-16 (nq_l=16, nkv_l=1 on TP2; 32/2 on TP1).
+// All 16 Q heads fill M=16 of mma_m16n8k16 at 100% utilization with 16x less KV HBM reads!
+// 1 CTA per (kh, mi, sp), 4 warps = 128 threads, 64 KV rows/iter (16 KV rows/warp), 0 spills.
+__global__ void __launch_bounds__(128) k_attn_dec_gqa16_mma_bf16(
+    const bf16* __restrict__ q_buf,
+    const bf16* __restrict__ k_cache,
+    const bf16* __restrict__ v_cache,
+    int nq_l, int nkv_l, const BatchArgs* __restrict__ bargs,
+    bool is_swa, int swa_win, int kv_cap,
+    int max_pages, const int* __restrict__ page_table,
+    int n_splits, float* __restrict__ part_o, float* __restrict__ part_ml) {
+    const int kh = blockIdx.x;
+    const int mi = blockIdx.y;
+    const int sp = blockIdx.z;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;    // 0..3
+    const int lane = tid & 31;
+    const int g_lane = lane >> 2; // 0..7 (rows g_lane and g_lane+8 = all 16 Q heads!)
+    const int tq = lane & 3;      // 0..3
+
+    const int s = bargs->slot[mi];
+    const int qpos = bargs->pos[mi];
+    const int k_hi = qpos + 1;
+    const int k_lo = is_swa ? max(0, k_hi - swa_win) : 0;
+    const int total_k = k_hi - k_lo;
+    const int active_splits = min(n_splits, max(1, (total_k + 63) >> 6));
+    if (sp >= active_splits) return;
+
+    const int per = (total_k + active_splits - 1) / active_splits;
+    const int sb = k_lo + sp * per;
+    const int se = min(k_hi, sb + per);
+    if (sb >= se) {
+        if (tid < 16) {
+            const int qh = kh * 16 + tid;
+            const size_t ml_idx = (((size_t)mi * nq_l + qh) * n_splits + sp) * 2;
+            part_ml[ml_idx] = -FLT_MAX;
+            part_ml[ml_idx + 1] = 0.f;
+        }
+        return;
+    }
+
+    const size_t swa_off = (size_t)s * kv_cap;
+    const int* pt = page_table ? (page_table + (size_t)s * max_pages) : nullptr;
+
+    __shared__ __align__(16) bf16 sQ[16][128];
+    __shared__ union {
+        bf16 sK[64][136];
+        bf16 sVt[128][68];
+        float sO[4][8][128];
+    } smem;
+    __shared__ uint32_t s_row[64];
+    __shared__ float sm[4][16];
+    __shared__ float sl[4][16];
+
+    // Load all 16 Q heads [16][128] -> sQ (256 uint4 = 2 per thread, coalesced!)
+    const bf16* q_base = q_buf + ((size_t)mi * nq_l + kh * 16) * 128;
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+        const int idx = tid + i * 128;
+        const int q = idx >> 4;
+        const int c = (idx & 15) << 3;
+        *reinterpret_cast<uint4*>(&sQ[q][c]) = *reinterpret_cast<const uint4*>(q_base + q * 128 + c);
+    }
+
+    constexpr float kScale = 0.08838834764831845f;
+    float mx0 = -FLT_MAX, mx1 = -FLT_MAX;
+    float l0 = 0.f, l1 = 0.f;
+    float O[16][4];
+#pragma unroll
+    for (int nt = 0; nt < 16; nt++)
+        O[nt][0] = O[nt][1] = O[nt][2] = O[nt][3] = 0.f;
+
+    const int ld_r0 = tid >> 4;        // 0..7
+    const int ld_c = (tid & 15) << 3;  // 0..120 (8 bf16 = 1 uint4)
+    const int w_r0 = warp * 16;
+
+    for (int k0 = sb; k0 < se; k0 += 64) {
+        const int tend = min(64, se - k0);
+        const int w_tend = max(0, min(16, tend - w_r0));
+
+        // 0. Compute 64 physical row indices once in SMEM (zero registers, zero redundant modulo!)
+        if (tid < tend) {
+            const int k = k0 + tid;
+            const size_t phys_row = is_swa
+                ? (swa_off + (size_t)(k % kv_cap))
+                : ((size_t)pt[k >> kKvPageShift] * kKvPageSize + (k & kKvPageMask));
+            s_row[tid] = (uint32_t)(phys_row * nkv_l + kh);
+        }
+        __syncthreads();
+
+        // 1. Cooperative coalesced load of up to 64 K rows -> smem.sK[64][136]
+#pragma unroll
+        for (int u = 0; u < 8; u++) {
+            const int r = ld_r0 + u * 8;
+            if (r < tend) {
+                const size_t off = (size_t)s_row[r] * 128 + ld_c;
+                *reinterpret_cast<uint4*>(&smem.sK[r][ld_c]) = *reinterpret_cast<const uint4*>(k_cache + off);
+            }
+        }
+        __syncthreads();
+
+        // 2. Tensor Core S = Q[16x128] @ K_warp[16x128]^T
+        float S[2][4];
+        if (w_tend > 0) {
+            S[0][0] = S[0][1] = S[0][2] = S[0][3] = 0.f;
+            S[1][0] = S[1][1] = S[1][2] = S[1][3] = 0.f;
+#pragma unroll
+            for (int kk = 0; kk < 8; kk++) {
+                const bf16* qa0 = &sQ[g_lane][kk * 16 + 2 * tq];
+                const bf16* qa1 = &sQ[g_lane + 8][kk * 16 + 2 * tq];
+                uint32_t a[4];
+                a[0] = *reinterpret_cast<const uint32_t*>(qa0);
+                a[1] = *reinterpret_cast<const uint32_t*>(qa1);
+                a[2] = *reinterpret_cast<const uint32_t*>(qa0 + 8);
+                a[3] = *reinterpret_cast<const uint32_t*>(qa1 + 8);
+
+                const bf16* kr0 = &smem.sK[w_r0 + g_lane][kk * 16 + 2 * tq];
+                uint32_t b0 = *reinterpret_cast<const uint32_t*>(kr0);
+                uint32_t b1 = *reinterpret_cast<const uint32_t*>(kr0 + 8);
+                mma_m16n8k16_bf16(S[0], a, b0, b1);
+
+                const bf16* kr1 = &smem.sK[w_r0 + 8 + g_lane][kk * 16 + 2 * tq];
+                b0 = *reinterpret_cast<const uint32_t*>(kr1);
+                b1 = *reinterpret_cast<const uint32_t*>(kr1 + 8);
+                mma_m16n8k16_bf16(S[1], a, b0, b1);
+            }
+        }
+        __syncthreads();
+
+        // 3. Cooperative coalesced load of 64 V rows transposed -> smem.sVt[128][68]
+#pragma unroll
+        for (int u = 0; u < 8; u++) {
+            const int r = ld_r0 + u * 8;
+            if (r < tend) {
+                const size_t off = (size_t)s_row[r] * 128 + ld_c;
+                const uint4 vraw = *reinterpret_cast<const uint4*>(v_cache + off);
+                const bf16* vp = reinterpret_cast<const bf16*>(&vraw);
+#pragma unroll
+                for (int j = 0; j < 8; j++) smem.sVt[ld_c + j][r] = vp[j];
+            } else {
+                const bf16 z = __float2bfloat16(0.f);
+#pragma unroll
+                for (int j = 0; j < 8; j++) smem.sVt[ld_c + j][r] = z;
+            }
+        }
+
+        // Overlap online softmax over 16 scores (both head halves 0..7 and 8..15) before __syncthreads()!
+        uint32_t P[4] = {0u, 0u, 0u, 0u};
+        if (w_tend > 0) {
+            const int c0 = 2 * tq;
+            const float s00 = (c0     < w_tend) ? (S[0][0] * kScale) : -FLT_MAX;
+            const float s01 = (c0 + 1 < w_tend) ? (S[0][1] * kScale) : -FLT_MAX;
+            const float s02 = (c0     < w_tend) ? (S[0][2] * kScale) : -FLT_MAX;
+            const float s03 = (c0 + 1 < w_tend) ? (S[0][3] * kScale) : -FLT_MAX;
+            const float s10 = (c0 + 8 < w_tend) ? (S[1][0] * kScale) : -FLT_MAX;
+            const float s11 = (c0 + 9 < w_tend) ? (S[1][1] * kScale) : -FLT_MAX;
+            const float s12 = (c0 + 8 < w_tend) ? (S[1][2] * kScale) : -FLT_MAX;
+            const float s13 = (c0 + 9 < w_tend) ? (S[1][3] * kScale) : -FLT_MAX;
+
+            float rm0 = fmaxf(mx0, fmaxf(fmaxf(s00, s01), fmaxf(s10, s11)));
+            float rm1 = fmaxf(mx1, fmaxf(fmaxf(s02, s03), fmaxf(s12, s13)));
+            rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 1));
+            rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 2));
+            rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 1));
+            rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
+
+            const float fa0 = (mx0 == -FLT_MAX) ? 0.f : __expf(mx0 - rm0);
+            const float fa1 = (mx1 == -FLT_MAX) ? 0.f : __expf(mx1 - rm1);
+            l0 *= fa0;
+            l1 *= fa1;
+#pragma unroll
+            for (int nt = 0; nt < 16; nt++) {
+                O[nt][0] *= fa0; O[nt][1] *= fa0;
+                O[nt][2] *= fa1; O[nt][3] *= fa1;
+            }
+
+            const float p00 = (s00 == -FLT_MAX) ? 0.f : __expf(s00 - rm0);
+            const float p01 = (s01 == -FLT_MAX) ? 0.f : __expf(s01 - rm0);
+            const float p02 = (s02 == -FLT_MAX) ? 0.f : __expf(s02 - rm1);
+            const float p03 = (s03 == -FLT_MAX) ? 0.f : __expf(s03 - rm1);
+            const float p10 = (s10 == -FLT_MAX) ? 0.f : __expf(s10 - rm0);
+            const float p11 = (s11 == -FLT_MAX) ? 0.f : __expf(s11 - rm0);
+            const float p12 = (s12 == -FLT_MAX) ? 0.f : __expf(s12 - rm1);
+            const float p13 = (s13 == -FLT_MAX) ? 0.f : __expf(s13 - rm1);
+
+            float sum0 = p00 + p01 + p10 + p11;
+            float sum1 = p02 + p03 + p12 + p13;
+            sum0 += __shfl_xor_sync(0xffffffffu, sum0, 1);
+            sum0 += __shfl_xor_sync(0xffffffffu, sum0, 2);
+            sum1 += __shfl_xor_sync(0xffffffffu, sum1, 1);
+            sum1 += __shfl_xor_sync(0xffffffffu, sum1, 2);
+            l0 += sum0; mx0 = rm0;
+            l1 += sum1; mx1 = rm1;
+
+            bf162 b0 = __floats2bfloat162_rn(p00, p01);
+            bf162 b1 = __floats2bfloat162_rn(p02, p03);
+            bf162 b2 = __floats2bfloat162_rn(p10, p11);
+            bf162 b3 = __floats2bfloat162_rn(p12, p13);
+            P[0] = *reinterpret_cast<const uint32_t*>(&b0);
+            P[1] = *reinterpret_cast<const uint32_t*>(&b1);
+            P[2] = *reinterpret_cast<const uint32_t*>(&b2);
+            P[3] = *reinterpret_cast<const uint32_t*>(&b3);
+        }
+        __syncthreads();
+
+        // 4. Tensor Core O[16x128] += P[16x16] @ V_warp[16x128]
+        if (w_tend > 0) {
+#pragma unroll
+            for (int nt = 0; nt < 16; nt++) {
+                const bf16* vr = &smem.sVt[nt * 8 + g_lane][w_r0 + 2 * tq];
+                uint32_t b0 = *reinterpret_cast<const uint32_t*>(vr);
+                uint32_t b1 = *reinterpret_cast<const uint32_t*>(vr + 8);
+                mma_m16n8k16_bf16(O[nt], P, b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+
+    // 5. Epilogue: 4-warp reduction in two 8-head halves (reuses 16 KB smem.sO!)
+    if (tq == 0) {
+        sm[warp][g_lane]     = mx0;
+        sl[warp][g_lane]     = l0;
+        sm[warp][g_lane + 8] = mx1;
+        sl[warp][g_lane + 8] = l1;
+    }
+    const int d = tid;  // 0..127
+#pragma unroll
+    for (int half = 0; half < 2; half++) {
+#pragma unroll
+        for (int nt = 0; nt < 16; nt++) {
+            smem.sO[warp][g_lane][nt * 8 + 2 * tq]     = (half == 0) ? O[nt][0] : O[nt][2];
+            smem.sO[warp][g_lane][nt * 8 + 2 * tq + 1] = (half == 0) ? O[nt][1] : O[nt][3];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int q = 0; q < 8; q++) {
+            const int ql = half * 8 + q;
+            const float M = fmaxf(fmaxf(sm[0][ql], sm[1][ql]), fmaxf(sm[2][ql], sm[3][ql]));
+            float L = 0.f, acc = 0.f;
+#pragma unroll
+            for (int w = 0; w < 4; w++) {
+                const float lw = sl[w][ql];
+                if (lw > 0.f) {
+                    const float f = __expf(sm[w][ql] - M);
+                    L += lw * f;
+                    acc += smem.sO[w][q][d] * f;
+                }
+            }
+            const int qh = kh * 16 + ql;
+            part_o[(((size_t)mi * nq_l + qh) * n_splits + sp) * 128 + d] = acc;
+            if (d == 0) {
+                const size_t ml_idx = (((size_t)mi * nq_l + qh) * n_splits + sp) * 2;
+                part_ml[ml_idx] = M;
+                part_ml[ml_idx + 1] = L;
+            }
+        }
+        if (half == 0) __syncthreads();
+    }
+}
+
 inline void attn_dec_batch_bf16(const bf16* q_buf, const bf16* k_cache, const bf16* v_cache,
                                 const float* proj, int qkvg_ld, int nq_l, int nkv_l,
                                 const BatchArgs* d_bargs, int B, bool is_swa, int swa_win, int kv_cap,
                                 int max_pages, const int* page_table,
                                 float* part_o, float* part_ml, bf16* out, cudaStream_t st) {
+    if (nq_l == nkv_l * 16 && B >= 2) {
+        const int n_splits = (B >= 24) ? 10 : (B >= 12) ? 16 : kDecAttnMaxSplits;
+        dim3 g1(nkv_l, B, n_splits);
+        k_attn_dec_gqa16_mma_bf16<<<g1, 128, 0, st>>>(
+            q_buf, k_cache, v_cache, nq_l, nkv_l, d_bargs, is_swa, swa_win, kv_cap,
+            max_pages, page_table, n_splits, part_o, part_ml);
+        dim3 g2(nq_l, B);
+        k_attn_dec_comb_gate_batch_d128<<<g2, 128, 0, st>>>(
+            part_o, part_ml, proj, qkvg_ld, nq_l, d_bargs, is_swa, swa_win, n_splits, out);
+        return;
+    }
     const int n_splits = kDecAttnMaxSplits;
     dim3 g1(nq_l, B, n_splits);
     k_attn_dec_batch_bf16<<<g1, 128, 0, st>>>(
