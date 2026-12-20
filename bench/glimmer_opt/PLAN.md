@@ -148,4 +148,19 @@
 - **Stage Profile (`m = 2048` chunk, `377.9 ms` wall):** `mlp_gu 134.9 ms` (`231 TOPS`), `mlp_down 75.3 ms` (`207 TOPS`), `qkvg 36.1 ms` (`171 TOPS`), `o_proj 16.5 ms` (`176 TOPS`), `ar_attn+ar_mlp 65.8 ms` (~90% NV4 NVLink peak), `attn_swa+glb 42.7 ms`, `attn_prep 3.2 ms`.
 - **Decision:** **ACCEPTED.** Default enabled (`GLIMMER_W4A8=1`). Commit Exp 4c and implement Exp 5a (`Q4` g32 global KV cache for 128K–1M contexts).
 
+### Exp 5a — QAT-Native `fractional_q4` (g32) Global NoPE KV Cache (`GLIMMER_KV4=1`, opt-in / auto >512K TP2 or >128K TP1)
+- **Date:** 2026-12-20
+- **Implementation:** Exact Meta QAT `fractional_q4` g32 along `head_dim=128` (`4` groups/head: `64 B` nibbles + `16 B` `__half2(scale, offset)` = `80 B/head` vs `256 B/head` BF16 = **`3.2×` KV compression**) on the 13 global NoPE layers (`3,7,11,...,51`), keeping 39 SWA-2048 layers BF16. Dedicated `attn_prep_q4_d128`, `attn_dec_q4_d128`, `attn_verify_q4_d128`, and TC FA2 `attn_prefill_q4_d128` kernels (zero impact on BF16 kernels).
+- **1M Context Footprint (`--max-ctx 1048576`, TP2):** Loads in `1.97 s` with only **`2.22 GB/GPU`** total KV cache (`39 SWA-2048 + 13 Global Q4-g32`), vs `6.98 GB/GPU` BF16!
+- **Accuracy & Oracle Verification:**
+  - `m=6` oracle: `KL = 1.07e-3`, `CosSim = 0.999736`, exact top-5 (`17.6982` vs `17.6915 ' Paris'`).
+  - `m=16` oracle: `KL = 1.31e-2`, `CosSim = 0.998905`, exact top-5.
+  - **`32K` & `128K` long-context A/B:** **100% BIT-EXACT `gen_hash` match** to BF16 across all 64 generated tokens at BOTH `32K` (`a0227a697dbfccb0`) and `128K` (`70650c6cbddbaa43`)!
+- **Speed A/B (TP2, W4A8 prefill, no-spec):**
+  - `32K` (`32,768` pf, `64` gen, 3 reps): BF16 **`4,411.0 tok/s` pf / `88.7 tok/s` dec** vs `Q4-g32` `3,963.7 tok/s` pf / `83.1 tok/s` dec.
+  - `128K` (`131,072` pf, `64` gen, 2 reps): BF16 **`2,779.4 tok/s` pf / `62.8 tok/s` dec** vs `Q4-g32` `2,121.9 tok/s` pf / `52.9 tok/s` dec.
+- **Finding (why BF16 is faster on TP2 even at 128K):** Because Glimmer uses 16:1 GQA (`nkv_l = 1` KV head/GPU), 128K BF16 global KV is only `872 MB/GPU` and enjoys 16× L2 reuse across the 16 Q heads; per-head Q4 dequant adds ALU overhead on `k_attn_dec_q4_d128` and `k_attn_prefill_q4_d128`.
+- **Decision:** **ACCEPTED as opt-in (`GLIMMER_KV4=1`) / auto-enabled for extreme contexts (`>512K` TP2, `>128K` TP1)** for 3.2× KV memory savings (`2.22 GB/GPU` at 1M!), while keeping BF16 global KV default at `<=512K` TP2 for maximum speed (`62.8 tok/s` decode + `2,779 tok/s` prefill at 128K).
+
+
 

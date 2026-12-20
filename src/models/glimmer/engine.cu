@@ -66,8 +66,12 @@ struct LayerW {
     FQ4 mlp_gate;  // [I_l, H]
     FQ4 mlp_up;    // [I_l, H]
     FQ4 mlp_down;  // [H, I_l]
-    bf16* k_cache = nullptr;  // [kv_cap][nkv_l][128]
-    bf16* v_cache = nullptr;  // [kv_cap][nkv_l][128]
+    bf16* k_cache = nullptr;      // [kv_cap][nkv_l][128] (SWA or BF16 global)
+    bf16* v_cache = nullptr;      // [kv_cap][nkv_l][128]
+    uint16_t* k_q4 = nullptr;     // [kv_cap][nkv_l][32]  (Q4 g32 global KV)
+    __half2* k_q4_meta = nullptr; // [kv_cap][nkv_l][4]
+    uint16_t* v_q4 = nullptr;     // [kv_cap][nkv_l][32]
+    __half2* v_q4_meta = nullptr; // [kv_cap][nkv_l][4]
     int kv_cap = 0;
 };
 
@@ -77,6 +81,7 @@ struct Worker {
     int ngpu = 1;
     const Config* cfg = nullptr;
     int max_ctx = 0;
+    bool use_kv4 = false;
 
     // Sharding dimensions
     int nq_b = 0, nq_l = 0;
@@ -393,9 +398,18 @@ struct Worker {
                                          i_b, i_b + i_l, nullptr, tmp_sc, tmp_off);
 
             L.kv_cap = L.is_swa ? (cfg->sliding_window + kDflMaxBlock) : max_ctx;
-            size_t kv_sz = (size_t)L.kv_cap * nkv_l * 128 * sizeof(bf16);
-            L.k_cache = (bf16*)dalloc(kv_sz, false, true);
-            L.v_cache = (bf16*)dalloc(kv_sz, false, true);
+            if (!L.is_swa && use_kv4) {
+                const size_t q_sz = (size_t)L.kv_cap * nkv_l * 32 * sizeof(uint16_t);
+                const size_t m_sz = (size_t)L.kv_cap * nkv_l * 4 * sizeof(__half2);
+                L.k_q4 = (uint16_t*)dalloc(q_sz, false, true);
+                L.k_q4_meta = (__half2*)dalloc(m_sz, false, true);
+                L.v_q4 = (uint16_t*)dalloc(q_sz, false, true);
+                L.v_q4_meta = (__half2*)dalloc(m_sz, false, true);
+            } else {
+                size_t kv_sz = (size_t)L.kv_cap * nkv_l * 128 * sizeof(bf16);
+                L.k_cache = (bf16*)dalloc(kv_sz, false, true);
+                L.v_cache = (bf16*)dalloc(kv_sz, false, true);
+            }
         }
 
         CUDA_CHECK(cudaFree(tmp_sc));
@@ -851,15 +865,30 @@ struct Engine::Impl {
 
                 // QK-norm + RoPE (SWA) / NoPE (Global) + KV write
                 tic();
-                attn_prep_d128(w.proj, w.qkvg_rows, w.nq_l, w.nkv_l,
-                               pos0, m, L.is_swa, cfg.sliding_window, L.kv_cap,
-                               cfg.rms_norm_eps, cfg.qk_scale_factor, w.inv_freq,
-                               w.q_buf, L.k_cache, L.v_cache, w.stream);
+                if (L.k_q4) {
+                    attn_prep_q4_d128(w.proj, w.qkvg_rows, w.nq_l, w.nkv_l,
+                                      pos0, m, cfg.rms_norm_eps, cfg.qk_scale_factor,
+                                      w.q_buf, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta, w.stream);
+                } else {
+                    attn_prep_d128(w.proj, w.qkvg_rows, w.nq_l, w.nkv_l,
+                                   pos0, m, L.is_swa, cfg.sliding_window, L.kv_cap,
+                                   cfg.rms_norm_eps, cfg.qk_scale_factor, w.inv_freq,
+                                   w.q_buf, L.k_cache, L.v_cache, w.stream);
+                }
                 if (do_prof) toc(prof->attn_prep_ms);
 
                 // Attention + fused sigmoid(gate)
                 tic();
-                if (m <= kDflMaxBlock) {
+                if (L.k_q4) {
+                    if (m <= kDflMaxBlock) {
+                        attn_dec_q4_d128(w.q_buf, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta,
+                                         w.proj, w.qkvg_rows, w.nq_l, w.nkv_l, pos0, m, cfg.sliding_window,
+                                         w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream);
+                    } else {
+                        attn_prefill_q4_d128(w.q_buf, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta,
+                                             w.proj, w.qkvg_rows, w.nq_l, w.nkv_l, pos0, m, w.attn_gated, w.stream);
+                    }
+                } else if (m <= kDflMaxBlock) {
                     attn_dec_d128(w.q_buf, L.k_cache, L.v_cache, w.proj, w.qkvg_rows,
                                   w.nq_l, w.nkv_l, pos0, m, L.is_swa, cfg.sliding_window, L.kv_cap,
                                   w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream);
@@ -1055,13 +1084,22 @@ struct Engine::Impl {
                 for (int i = 0; i < cfg.layers; i++) {
                     LayerW& L = w.layers[i];
                     fq4_gemv(L.qkvg, w.xn, H, w.proj, w.qkvg_rows, 1, w.stream);
-                    attn_prep_d128(w.proj, w.qkvg_rows, w.nq_l, w.nkv_l,
-                                   0, 1, L.is_swa, cfg.sliding_window, L.kv_cap,
-                                   cfg.rms_norm_eps, cfg.qk_scale_factor, w.inv_freq,
-                                   w.q_buf, L.k_cache, L.v_cache, w.stream, &w.d_args->pos);
-                    attn_dec_d128(w.q_buf, L.k_cache, L.v_cache, w.proj, w.qkvg_rows,
-                                  w.nq_l, w.nkv_l, 0, 1, L.is_swa, cfg.sliding_window, L.kv_cap,
-                                  w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream, &w.d_args->pos);
+                    if (L.k_q4) {
+                        attn_prep_q4_d128(w.proj, w.qkvg_rows, w.nq_l, w.nkv_l,
+                                          0, 1, cfg.rms_norm_eps, cfg.qk_scale_factor,
+                                          w.q_buf, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta, w.stream, &w.d_args->pos);
+                        attn_dec_q4_d128(w.q_buf, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta,
+                                         w.proj, w.qkvg_rows, w.nq_l, w.nkv_l, 0, 1, cfg.sliding_window,
+                                         w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream, &w.d_args->pos);
+                    } else {
+                        attn_prep_d128(w.proj, w.qkvg_rows, w.nq_l, w.nkv_l,
+                                       0, 1, L.is_swa, cfg.sliding_window, L.kv_cap,
+                                       cfg.rms_norm_eps, cfg.qk_scale_factor, w.inv_freq,
+                                       w.q_buf, L.k_cache, L.v_cache, w.stream, &w.d_args->pos);
+                        attn_dec_d128(w.q_buf, L.k_cache, L.v_cache, w.proj, w.qkvg_rows,
+                                      w.nq_l, w.nkv_l, 0, 1, L.is_swa, cfg.sliding_window, L.kv_cap,
+                                      w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream, &w.d_args->pos);
+                    }
                     fq4_gemv(L.o_proj, w.attn_gated, w.nq_l * 128, w.partial[0], H, 1, w.stream);
                     sandwich_add_norm(w.partial[0], peer ? peer->partial[0] : nullptr,
                                       w.resid, L.post_attn_norm, cfg.post_norm_eps,
@@ -1204,13 +1242,22 @@ struct Engine::Impl {
                 for (int i = 0; i < cfg.layers; i++) {
                     LayerW& L = w.layers[i];
                     fq4_gemv(L.qkvg, w.xn, H, w.proj, w.qkvg_rows, B, w.stream);
-                    attn_prep_d128(w.proj, w.qkvg_rows, w.nq_l, w.nkv_l,
-                                   0, B, L.is_swa, cfg.sliding_window, L.kv_cap,
-                                   cfg.rms_norm_eps, cfg.qk_scale_factor, w.inv_freq,
-                                   w.q_buf, L.k_cache, L.v_cache, w.stream, &w.d_args->pos);
-                    attn_dec_d128(w.q_buf, L.k_cache, L.v_cache, w.proj, w.qkvg_rows,
-                                  w.nq_l, w.nkv_l, 0, B, L.is_swa, cfg.sliding_window, L.kv_cap,
-                                  w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream, &w.d_args->pos);
+                    if (L.k_q4) {
+                        attn_prep_q4_d128(w.proj, w.qkvg_rows, w.nq_l, w.nkv_l,
+                                          0, B, cfg.rms_norm_eps, cfg.qk_scale_factor,
+                                          w.q_buf, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta, w.stream, &w.d_args->pos);
+                        attn_dec_q4_d128(w.q_buf, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta,
+                                         w.proj, w.qkvg_rows, w.nq_l, w.nkv_l, 0, B, cfg.sliding_window,
+                                         w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream, &w.d_args->pos);
+                    } else {
+                        attn_prep_d128(w.proj, w.qkvg_rows, w.nq_l, w.nkv_l,
+                                       0, B, L.is_swa, cfg.sliding_window, L.kv_cap,
+                                       cfg.rms_norm_eps, cfg.qk_scale_factor, w.inv_freq,
+                                       w.q_buf, L.k_cache, L.v_cache, w.stream, &w.d_args->pos);
+                        attn_dec_d128(w.q_buf, L.k_cache, L.v_cache, w.proj, w.qkvg_rows,
+                                      w.nq_l, w.nkv_l, 0, B, L.is_swa, cfg.sliding_window, L.kv_cap,
+                                      w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream, &w.d_args->pos);
+                    }
                     fq4_gemv(L.o_proj, w.attn_gated, w.nq_l * 128, w.partial[0], H, B, w.stream);
                     sandwich_add_norm(w.partial[0], peer ? peer->partial[0] : nullptr,
                                       w.resid, L.post_attn_norm, cfg.post_norm_eps,
@@ -1289,7 +1336,8 @@ struct Engine::Impl {
         int acc = 0;
         while (acc < B - 1 && tgt[acc] == draft[acc + 1]) acc++;
 
-        if (env_int("GLIMMER_DFL_TRACE", 0) && spec_stats.steps < 5) {
+        static const bool dfl_trace = (env_int("GLIMMER_DFL_TRACE", 0) != 0);
+        if (dfl_trace && spec_stats.steps < 5) {
             fprintf(stderr, "[dfl_trace step=%llu pos=%d acc=%d] draft:", (unsigned long long)spec_stats.steps, pos, acc);
             for (int j = 0; j < B; j++) fprintf(stderr, " %d", draft[j]);
             fprintf(stderr, " | tgt:");
@@ -1452,12 +1500,15 @@ Engine::Engine(const std::string& model_dir, const std::vector<int>& devices, in
     }
 
     impl_ = std::make_unique<Impl>(ng);
+    const int kv4_env = env_int("GLIMMER_KV4", -1);
+    const bool use_kv4 = (kv4_env >= 0) ? (kv4_env != 0) : (ng == 1 ? (max_ctx_ > 131072) : (max_ctx_ > 524288));
     for (int r = 0; r < ng; r++) {
         impl_->workers[r]->rank = r;
         impl_->workers[r]->dev = devices_[r];
         impl_->workers[r]->ngpu = ng;
         impl_->workers[r]->cfg = &cfg_;
         impl_->workers[r]->max_ctx = max_ctx_;
+        impl_->workers[r]->use_kv4 = use_kv4;
     }
     if (ng > 1) impl_->start_threads();
 
@@ -1467,12 +1518,14 @@ Engine::Engine(const std::string& model_dir, const std::vector<int>& devices, in
 
     double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     fprintf(stderr,
-            "[glimmer] loaded Muse Glimmer 1.5 (FQ4 g256) on %d GPU(s) [p2p=%s] in %.2f s: "
-            "weights=%.2f GB/GPU, kv=%.2f GB/GPU (max_ctx=%d, 39 SWA-%d + 13 Global BF16)\n",
+            "[glimmer] loaded Muse Glimmer 1.5 (FQ4 g256%s) on %d GPU(s) [p2p=%s] in %.2f s: "
+            "weights=%.2f GB/GPU, kv=%.2f GB/GPU (max_ctx=%d, 39 SWA-%d + 13 Global %s)\n",
+            impl_->use_w4a8 ? " + W4A8" : "",
             ng, p2p_ ? "yes" : "no", dt,
             impl_->workers[0]->weight_bytes / 1e9,
             impl_->workers[0]->kv_bytes / 1e9,
-            max_ctx_, cfg_.sliding_window);
+            max_ctx_, cfg_.sliding_window,
+            use_kv4 ? "Q4-g32" : "BF16");
 
     if (const char* draft_env = std::getenv("GLIMMER_DRAFT"); draft_env && draft_env[0]) {
         int b = env_int("GLIMMER_DRAFT_B", 0);
