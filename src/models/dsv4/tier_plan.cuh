@@ -139,14 +139,31 @@ static const cpu_set_t g_init_aff = [] {   // review pf M2: the allowed CPUs at 
 }();
 static void pf_helper_pin(const Engine* E, int i) {
     // review pf M2: a CPU of the allowed set outside the lane (CPUs 0 .. cpu_threads - 1) and not the enqueue thread's
-    // (the last allowed one), counted from the top; none -> the allowed set minus the lane (or minus CPU 0)
+    // (the last allowed one), counted from the top; none -> the allowed set minus the lane (or minus CPU 0).
+    // With DSV4_NUMA_SHARD=1, take the dedicated helper CPUs reserved by the NUMA plan so they never collide with
+    // lane workers, enq_th, srv, or DSV4_CPUPF_SMT workers.
     const cpu_set_t al = g_init_aff;   // (the caller is pinned to CPU 0: the process's mask from before any pinning)
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    const NumaLanePlan& P = E->lane.numa_plan();
+    if (P.active) {
+        if ((int)P.pf_helper_cpus.size() > i) CPU_SET(P.pf_helper_cpus[i], &cs);
+        else if (!P.pf_helper_cpus.empty()) for (int k : P.pf_helper_cpus) CPU_SET(k, &cs);
+        else {
+            const int w0 = P.worker_cpu.empty() ? 0 : P.worker_cpu[0];
+            for (int k = 0; k < CPU_SETSIZE; k++)
+                if (CPU_ISSET(k, &al) && k != w0) CPU_SET(k, &cs);
+        }
+        if (CPU_COUNT(&cs) == 0 || pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs) != 0) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true)) logf_("warning: prefill helper thread pinning failed (it runs with the caller's mask)\n");
+        }
+        return;
+    }
     const int t = E->o.cpu_threads;
     std::vector<int> fr;
     for (int k = CPU_SETSIZE - 1; k >= 0; k--)
         if (CPU_ISSET(k, &al) && k >= t) fr.push_back(k);
-    cpu_set_t cs;
-    CPU_ZERO(&cs);
     if ((int)fr.size() > 1 + i) CPU_SET(fr[1 + i], &cs);   // fr[0]: the enqueue thread's CPU
     else if (!fr.empty()) for (int k : fr) CPU_SET(k, &cs);
     else for (int k = 1; k < CPU_SETSIZE; k++) if (CPU_ISSET(k, &al)) CPU_SET(k, &cs);

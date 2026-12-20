@@ -78,6 +78,7 @@ public:
     // [dsv4-rel3-isa] kernels of this lane (cpu_isa() at start); set_isa between runs only (tests)
     int isa() const { return isa_; }
     void set_isa(int v) { isa_ = v == 1 && cpu_isa() == 1 ? 1 : 0; }   // (review rel3 L1)
+    const NumaLanePlan& numa_plan() const { return np_; }
     // [d14-200-s1t7-wire] sparse jobs (CpuJob::w2t) run only in the AVX-512 kernels (tier_lane_colform.h); the AVX2 build
     // takes their dense path. Statistics: bytes of the expert matrices the last run did not read (skipped w3 rows and
     // w2T neurons, per distinct expert: the lane GB / pass stat subtracts it), cumulative counts of sparse groups and of
@@ -94,10 +95,12 @@ public:
 
 private:
     void worker(int id);
+    void pin_worker0_if_needed();
     void work(int id, uint64_t g) { isa_ == 1 ? work_avx512(id, g) : work_avx2(id, g); }
     void work_avx512(int id, uint64_t g);   // tier_lane_isa.cpp, one per build
     void work_avx2(int id, uint64_t g);
     int isa_ = 0;
+    NumaLanePlan np_;
 public:
     struct alignas(64) Steal { std::atomic<uint64_t> fb{0}; };   // R24 [dsv4-r24-steal]: (front << 32) | back
 private:

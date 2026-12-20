@@ -566,7 +566,8 @@ static const int8_t* gg_ap(const void* lane, uint64_t g, int slot, int kind, con
 // ranges from their back (its own CCD first, 6 cores per CCD on this box), until every range is empty. A unit writes
 // only its own 16 output rows of one job, with the same kernel call as the static split: results are bit-identical
 template <class F>
-static void steal_loop(CpuLane::Steal* st, int id, int nt, const F& f, std::atomic<long>* stolen) {
+static void steal_loop(CpuLane::Steal* st, int id, int nt, const F& f, std::atomic<long>* stolen,
+                       const NumaLanePlan* np = nullptr) {
     long ns = 0;   // review r24 L3: counted locally, added once (only with DSV4_LANEPROF)
     for (;;) {   // own range, front
         uint64_t v = st[id].fb.load(std::memory_order_relaxed);
@@ -585,19 +586,16 @@ static void steal_loop(CpuLane::Steal* st, int id, int nt, const F& f, std::atom
             }
         }
     };
-    if (numa_shard_enabled()) {
-        const NumaLanePlan& P = numa_lane_plan(nt, 0);
-        if (P.active) {
-            static const bool no_xsteal = getenv("DSV4_NUMA_NO_XSTEAL") && atoi(getenv("DSV4_NUMA_NO_XSTEAL")) != 0;
-            const int u = P.worker_node_slot(id);
-            const int s0 = P.node_w0[u], s1 = P.node_w1[u], sn = s1 - s0;
-            for (int k = 1; k < sn; k++) steal_from(s0 + (id - s0 + k) % sn);
-            if (!no_xsteal) {
-                for (int k = 0; k < nt - sn; k++) steal_from((s1 + k) % nt);
-            }
-            if (stolen && ns) stolen->fetch_add(ns, std::memory_order_relaxed);
-            return;
+    if (np && np->active) {
+        static const bool no_xsteal = getenv("DSV4_NUMA_NO_XSTEAL") && atoi(getenv("DSV4_NUMA_NO_XSTEAL")) != 0;
+        const int u = np->worker_node_slot(id);
+        const int s0 = np->node_w0[u], s1 = np->node_w1[u], sn = s1 - s0;
+        for (int k = 1; k < sn; k++) steal_from(s0 + (id - s0 + k) % sn);
+        if (!no_xsteal) {
+            for (int k = 0; k < nt - sn; k++) steal_from((s1 + k) % nt);
         }
+        if (stolen && ns) stolen->fetch_add(ns, std::memory_order_relaxed);
+        return;
     }
     const int cc = 6, c0 = id / cc * cc;
     for (int k = 1; k < nt; k++) {
@@ -776,7 +774,7 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
             int a0, a1;
             split_blocks(BG, v, nt, a0, a1);
             unit1(u / (a1 - a0), a0 + u % (a1 - a0), a1);
-        }, prof ? &stolen1 : nullptr);
+        }, prof ? &stolen1 : nullptr, np_.active ? &np_ : nullptr);
     if (sv1) saved_.fetch_add(sv1, std::memory_order_relaxed);   // [d14-200-s1t7-wire]
     if (nw3) sp_w3.fetch_add(nw3, std::memory_order_relaxed);
     nw3 = 0;
@@ -1000,7 +998,7 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
             int a0, a1;
             split_blocks(BD, v, nt, a0, a1);
             unit3(u / (a1 - a0), a0 + u % (a1 - a0), a1);
-        }, prof ? &stolen3 : nullptr);
+        }, prof ? &stolen3 : nullptr, np_.active ? &np_ : nullptr);
     if (sv3) saved_.fetch_add(sv3, std::memory_order_relaxed);   // [d14-200-s1t7-wire]
     if (ngp) {
         sp_groups.fetch_add(ngp, std::memory_order_relaxed);

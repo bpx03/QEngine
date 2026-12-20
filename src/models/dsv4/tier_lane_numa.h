@@ -7,8 +7,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <fstream>
 #include <functional>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -150,8 +152,9 @@ struct NumaLanePlan {
     int node_w1[MAX_NUMA_NODES] = {};
     std::vector<int> worker_cpu;
     std::vector<int> srv_cpus;
+    std::vector<int> pf_helper_cpus;   // dedicated CPUs for GPU prefill helpers (disjoint from worker/enq/srv/pf_smt)
     std::vector<int> node_touch_cpus[MAX_NUMA_NODES];
-    std::vector<int> pf_smt_cpus;   // node-local SMT siblings of workers 1..nt-1 (collision-free)
+    std::vector<int> pf_smt_cpus;      // node-local SMT siblings of workers 1..nt-1 (collision-free)
 
     int worker_node_slot(int id) const {
         for (int u = 0; u < n_nodes; u++)
@@ -160,9 +163,27 @@ struct NumaLanePlan {
     }
 };
 
+// Thread-safe plan cache backed by std::deque so references remain valid across insertions.
+struct NumaPlanCache {
+    std::mutex mu;
+    std::deque<NumaLanePlan> entries;
+
+    template <class MakeFn>
+    const NumaLanePlan& get(int nt, MakeFn&& make_fn) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (const auto& p : entries)
+            if (p.nt == nt) return p;
+        NumaLanePlan p = make_fn(nt);
+        p.nt = nt;   // preserve cache key even for inactive/failed plans
+        entries.push_back(std::move(p));
+        return entries.back();
+    }
+};
+
 // Build a balanced, collision-free CPU assignment across K >= 2 NUMA nodes.
 inline NumaLanePlan make_numa_lane_plan(const NumaTopology& topo, int nt, int first_cpu = 0) {
     NumaLanePlan P;
+    P.nt = nt;   // always preserve requested thread count as cache key even when inactive
     const int K = (int)topo.nodes.size();
     if (first_cpu != 0 || K < 2 || nt < 2 * K) return P;
 
@@ -309,7 +330,31 @@ inline NumaLanePlan make_numa_lane_plan(const NumaTopology& topo, int nt, int fi
         }
     }
 
-    // Optional node-local SMT siblings for DSV4_CPUPF_SMT (excluding worker, srv, and enq CPUs).
+    // Reserve up to MAX_PF_HELPERS CPUs for GPU-prefill helper threads before allocating pf_smt_cpus.
+    // Pick highest unused SMT siblings (then highest unused physical cores) so helpers never collide
+    // with lane workers, enq_th, srv, or DSV4_CPUPF_SMT prefill workers.
+    constexpr int MAX_PF_HELPERS = 3;
+    std::vector<int> helper_smt, helper_phys;
+    for (int u = 0; u < K; u++) {
+        for (int c : avail_smt[u])
+            if (!used_workers.count(c) && !reserved.count(c)) helper_smt.push_back(c);
+        for (int c : avail_phys[u])
+            if (!used_workers.count(c) && !reserved.count(c)) helper_phys.push_back(c);
+    }
+    std::sort(helper_smt.begin(), helper_smt.end(), std::greater<int>());
+    std::sort(helper_phys.begin(), helper_phys.end(), std::greater<int>());
+    for (int c : helper_smt) {
+        if ((int)P.pf_helper_cpus.size() >= MAX_PF_HELPERS) break;
+        P.pf_helper_cpus.push_back(c);
+        reserved.insert(c);
+    }
+    for (int c : helper_phys) {
+        if ((int)P.pf_helper_cpus.size() >= MAX_PF_HELPERS) break;
+        P.pf_helper_cpus.push_back(c);
+        reserved.insert(c);
+    }
+
+    // Optional node-local SMT siblings for DSV4_CPUPF_SMT (excluding worker, srv, enq, and pf_helper CPUs).
     for (int i = 1; i < nt; i++) {
         const int wc = P.worker_cpu[i];
         const int u = P.worker_node_slot(i);

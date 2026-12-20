@@ -2,7 +2,11 @@
 // Pure CPU (no GPU, no libnuma): tests synthetic 2x24C contiguous, 2x24C interleaved, 4x16C NPS4,
 // non-contiguous node IDs, taskset restriction, single-node fallback, and row-block page ownership.
 #include "models/dsv4/tier_lane_numa.h"
+#ifdef DSV4_NUMA_UNIT_HAS_LANE
+#include "models/dsv4/tier_lane.h"
+#endif
 
+#include <algorithm>
 #include <cstdio>
 #include <set>
 #include <string>
@@ -31,6 +35,9 @@ static void check_no_collisions(const NumaLanePlan& P, const char* label) {
     }
     if (P.enq_cpu >= 0) {
         CHECK(all.insert(P.enq_cpu).second, "%s: enq CPU %d collides", label, P.enq_cpu);
+    }
+    for (int c : P.pf_helper_cpus) {
+        CHECK(all.insert(c).second, "%s: pf_helper CPU %d collides", label, c);
     }
     for (int c : P.pf_smt_cpus) {
         CHECK(all.insert(c).second, "%s: pf_smt CPU %d collides", label, c);
@@ -208,6 +215,51 @@ static void test_expert_layout_alignment() {
     }
 }
 
+static void test_failed_plan_cache_key() {
+    const NumaTopology t = make_2x24_contiguous();
+    const NumaLanePlan bad = make_numa_lane_plan(t, 2, 0);
+    CHECK(!bad.active && bad.nt == 2, "failed plan nt=%d (expected 2)", bad.nt);
+
+    NumaPlanCache cache;
+    const NumaLanePlan& c1 = cache.get(2, [&](int n) { return make_numa_lane_plan(t, n, 0); });
+    const NumaLanePlan& c2 = cache.get(2, [&](int n) { return make_numa_lane_plan(t, n, 0); });
+    CHECK(&c1 == &c2 && cache.entries.size() == 1, "failed plan cached once (size=%zu)", cache.entries.size());
+
+#ifdef DSV4_NUMA_UNIT_HAS_LANE
+    const NumaLanePlan& b1 = numa_lane_plan(2, 0);
+    const NumaLanePlan& b2 = numa_lane_plan(2, 0);
+    CHECK(&b1 == &b2, "repeated failed numa_lane_plan(2,0) returned different addresses (%p vs %p)", (const void*)&b1, (const void*)&b2);
+#endif
+}
+
+static void test_plan_cache_ref_stability() {
+    const NumaTopology t = make_2x24_contiguous();
+    NumaPlanCache cache;
+    const NumaLanePlan& r4 = cache.get(4, [&](int n) { return make_numa_lane_plan(t, n, 0); });
+    const int* wptr = r4.worker_cpu.data();
+    for (int nt : {6, 8, 10, 12, 14, 16, 18, 20, 22, 24}) (void)cache.get(nt, [&](int n) { return make_numa_lane_plan(t, n, 0); });
+    const NumaLanePlan& r4b = cache.get(4, [&](int n) { return make_numa_lane_plan(t, n, 0); });
+    CHECK(&r4 == &r4b && r4.worker_cpu.data() == wptr, "deque cache reference invalidated (%p -> %p)", (const void*)&r4, (const void*)&r4b);
+
+#ifdef DSV4_NUMA_UNIT_HAS_LANE
+    const NumaLanePlan& g4 = numa_lane_plan(4, 0);
+    const int* gwptr = g4.worker_cpu.data();
+    for (int nt : {6, 8, 10, 12, 14, 16, 18, 20, 22, 24}) (void)numa_lane_plan(nt, 0);
+    const NumaLanePlan& g4b = numa_lane_plan(4, 0);
+    CHECK(&g4 == &g4b && g4.worker_cpu.data() == gwptr, "cached plan reference invalidated (%p -> %p)", (const void*)&g4, (const void*)&g4b);
+#endif
+}
+
+static void test_pf_helper_cpus_disjoint() {
+    const NumaLanePlan p46 = make_numa_lane_plan(make_2x24_contiguous(), 46, 0);
+    CHECK(p46.active && p46.pf_helper_cpus.size() == 3, "p46 reserves 3 pf_helper_cpus (got %zu)", p46.pf_helper_cpus.size());
+    for (int hc : {94, 93}) {
+        const bool hit = std::find(p46.pf_smt_cpus.begin(), p46.pf_smt_cpus.end(), hc) != p46.pf_smt_cpus.end();
+        CHECK(!hit, "pf_smt_cpus collides with GPU prefill helper CPU %d", hc);
+    }
+    check_no_collisions(p46, "pf_helper_disjoint");
+}
+
 int main() {
     test_cpulist_parser();
     test_2x24_contiguous();
@@ -215,6 +267,9 @@ int main() {
     test_4x16_nps4();
     test_noncontiguous_and_fallback();
     test_expert_layout_alignment();
+    test_failed_plan_cache_key();
+    test_plan_cache_ref_stability();
+    test_pf_helper_cpus_disjoint();
     if (fails) {
         printf("dsv4_numa_unit: %d checks FAILED\n", fails);
         return 1;
