@@ -472,7 +472,7 @@ Engine* create(const Options& opt) {
     g_pfxa_bytes = 0;
     // review pf12 M1: only where the prefetch can run (pfx_on's static conditions); E_pfx_max = DSV4_PFX_MAX > 0
     const bool pfx_can = !getenv("DSV4_NOPFX") && !(getenv("DSV4_PFX_MAX") && atoi(getenv("DSV4_PFX_MAX")) <= 0) &&
-                         o.pdist && E->asplit && E->cards.size() >= 3 && !E->hostx && !getenv("DSV4_NOLB") &&
+                         o.pdist && E->asplit && E->cards.size() >= (E_pd2 ? 2 : 3) && !E->hostx && !getenv("DSV4_NOLB") &&
                          !getenv("DSV4_PDCHK");
     if (E->gborrow && E->gg && E_pfxb_n > 0 && pfx_can) {   // [dsv4-pf12-pfxb]
         size_t mx = 0;

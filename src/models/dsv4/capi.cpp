@@ -141,8 +141,25 @@ double meminfo_gib(const char* key) {
     return v;
 }
 // the archive's floor: it gives memory back before the engine's memory guard (DSV4_GUARD_GIB, 8 GiB, freeing up to
-// + 4) drops expert host copies: guard + 4 + max(4 GiB, 3 % of RAM)
+// + 4) drops expert host copies: guard + 4 + max(4 GiB, 3 % of RAM).
+// DSV4_ARCH_FLOOR_GIB=<GiB> (port of the 1214 engine's knob): set and really parsed to >= 0 it becomes the floor
+// instead of the formula. Parsed with strtod + endptr, not atof: atof gives 0.0 for garbage, which reads as the
+// legal "floor = 0" (never drop) on a typo; trailing whitespace (docker -e / shell quoting) is not a failure.
+// Only this "archive gives way" floor moves: arch_pressure()'s seq_res_trim gives way first, the "archive full"
+// capacity drop and the engine's own memory guard (DSV4_GUARD_GIB) are untouched. Note: a floor below the guard's
+// hi (= DSV4_GUARD_GIB + 4 = 12) inverts the give-way order -- the guard drops expert host copies first (slower
+// decode) while the archive still holds memory; the formula's guard + 4 + ... exists to keep "archive first", so
+// >= 12 is advised.
 double arch_floor_gib() {
+    static const double ef = [] {   // [dsv4-archfloor] -1 = unset or unparsable (the formula stands)
+        const char* s = getenv("DSV4_ARCH_FLOOR_GIB");
+        if (!s) return -1.0;
+        char* e = nullptr;
+        const double v = strtod(s, &e);   // strtod skips leading whitespace; e == s = nothing parsed
+        while (*e == ' ' || *e == '\t') e++;   // trailing whitespace is not a failure (docker -e / shell quoting)
+        return (e != s && *e == '\0' && v >= 0.0) ? v : -1.0;
+    }();
+    if (ef >= 0.0) return ef;
     static const double g = getenv("DSV4_GUARD_GIB") ? atof(getenv("DSV4_GUARD_GIB")) : 8.0;
     static const double tot = meminfo_gib("MemTotal");
     return g + 4.0 + std::max(4.0, 0.03 * std::max(0.0, tot));

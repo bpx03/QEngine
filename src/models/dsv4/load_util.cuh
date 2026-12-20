@@ -1316,7 +1316,7 @@ static void emb_row(const Engine* E, int t, bf16* dst) {
 // allocates its workspace), never inside a prefill; with the distributed prefill only. Review pf8 M1: a failure (VRAM)
 // leaves them unset and the prefill keeps one stream
 static void ovl_init(Engine* E) {
-    if (E->cards.size() < 3 || E->o.chunk <= MAXR || !E->o.pdist || !E->asplit) return;
+    if (E->cards.size() < (E_pd2 ? 2 : 3) || E->o.chunk <= MAXR || !E->o.pdist || !E->asplit) return;   // [dsv4-pd2]
     for (auto& c : E->cards) {
         DevGuard dg(c.dev);
         if (c.sxc) continue;

@@ -245,7 +245,10 @@
             c.ones = (float*)dmalloc(C * 4);
             DCK(cudaMemcpy(c.ones, one.data(), C * 4, cudaMemcpyHostToDevice));
         }
-        c.deq_elems = (size_t)4096 * 8192;
+        // [dsv4-pd2] NC=2 shares are 32 heads per card: wq_b (5120x1280) + wo_a (4x1024x5120) dequantized together
+        // need 33,554,560 > 33,554,432 (4096x8192) -- 128 elements short. 4096x16384 (as the 1214 engine's NC=2
+        // work) covers every card count with room; +64 MB per card.
+        c.deq_elems = (size_t)4096 * 16384;
         if (!bw) {   // prefill only
             c.deq = (bf16*)dmalloc(c.deq_elems * 2);
             c.w13 = (bf16*)dmalloc((size_t)2 * INTER * D * 2);

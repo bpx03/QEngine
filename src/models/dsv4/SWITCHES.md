@@ -4,6 +4,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 
 | switch | kind | reads | first site | default | meaning (comment at the site) |
 |---|---|---:|---|---|---|
+| `DSV4_ARCH_FLOOR_GIB` | internal | 1 | `capi.cpp:151` |  | [dsv4-archfloor] <GiB>: the archive's eviction floor instead of the guard + 4 + max(4, 3 % RAM) formula (>= 12 advised; unset = the formula) |
 | `DSV4_ADMLOG` | internal | 1 | `state.cuh:1102` | `unset` | R11: admission issue / apply log (M1 diagnosis) |
 | `DSV4_AODUMP` | internal | 1 | `moe_prefill.cuh:1199` |  | [dsv4-pf9-hsum] debug DSV4_AODUMP=PREFIX: the FFN output (shared + routed) of layers 0 / 1 of every chunk t... |
 | `DSV4_BLASLOG` | internal | 1 | `step_launch.cuh:23` | `unset` | [dsv4-pf3-lazy] debug DSV4_BLASLOG=1: cuBLAS calls whose host enqueue took > 5 ms (lazy kernel loads), logged |
@@ -179,6 +180,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `DSV4_NOXPULL2` | internal | 1 | `attention.cuh:356` | `unset` | R10: one launch for the two peers' pulls |
 | `DSV4_NOXQH` | internal | 1 | `tier_plan.cuh:117` | `unset` | [dsv4-pf8-xqh] (in moe_prefill) |
 | `DSV4_NSYS` | internal | 1 | `step_launch.cuh:588` |  |  |
+| `DSV4_PD2` | user | 1 | `engine.h:79` | `unset` | [dsv4-pd2] =1: distributed prefill (and its helpers: pfcpu workers, pfx, xqh, cpu_l, the overlap streams, the step graph) on 2 cards; unset keeps the NC >= 3 gates |
 | `DSV4_PDCHK` | internal | 5 | `load.cuh:476` | `unset` |  |
 | `DSV4_PERT` | internal | 1 | `moe_prefill.cuh:1190` |  | [dsv4-pf2-klfloor] quality-gate noise band (debug): DSV4_PERT=eps:layer scales the layer's FFN output (shar... |
 | `DSV4_PFAS_MIN` | internal | 2 | `attention.cuh:673` | `unset` |  |

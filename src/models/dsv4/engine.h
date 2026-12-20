@@ -74,6 +74,12 @@ constexpr float EPS = 1e-20f, HC_EPS = 1e-6f, RSF = 1.5f, CLAMP = 10.f;
 constexpr int EOS = 1;
 constexpr int MAXR = 8;     // rows of the GEMV paths (decode, later verify blocks)
 
+// [dsv4-pd2] DSV4_PD2=1 relaxes the R11 distributed-prefill card gates from NC >= 3 to NC >= 2: every supporting
+// mechanism is built for cards >= 2 (ovl_init's overlap streams, the pfcpu workers, pfx's plan, xqh, cpu_l, the
+// workspace borrowing, the step graph), and moe_prefill's pd branch itself loops over the cards; only the gates were
+// the three-card era's. Opt-in: unset, every gate keeps its NC >= 3 (NC=3 behaviour is bit-identical).
+static const bool E_pd2 = getenv("DSV4_PD2") != nullptr;
+
 // [dsv4-nc2] the largest wo_b / wo_a share for nc cards (engine_plan.h derives them from attn_shares' formulas):
 // the LL12 row strides and exchange buffers size by the running card count's widest share, not a hardcoded one
 constexpr int wob_max(int nc) { return att_max_rows(nc, D); }

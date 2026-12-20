@@ -31,7 +31,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
         if (k.xb_n * 2 < pkb + (size_t)n * D * 2 + 512) return nullptr;
         return (uint8_t*)(((uintptr_t)k.xb + k.xb_n * 2 - pkb) & ~(uintptr_t)255);
     };
-    const bool xqh = E->o.pdist && E->asplit && E->cards.size() >= 3 && !E->hostx && !E_xqh_off && !getenv("DSV4_PDCHK") &&
+    const bool xqh = E->o.pdist && E->asplit && E->cards.size() >= (E_pd2 ? 2 : 3) && !E->hostx && !E_xqh_off && !getenv("DSV4_PDCHK") &&
                      std::all_of(E->cards.begin(), E->cards.end(), [&](Card& k) { return xb_tail(k) != nullptr; });
     uint8_t* opk = xqh ? xb_tail(c) : nullptr;
     // pushed early from the owner (beside the shared expert) for chunks of >= DSV4_XQH_PUSH_MIN rows (default 4096; 10K
@@ -45,7 +45,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     // (a chunk of < DSV4_CPUPF_MINN rows, default 512, keeps every expert on the GPUs: an 18-token prompt ran +23 ms with
     // the CPU path, each expert being one worker's ~2-3 ms)
     static const int cpu_minn = getenv("DSV4_CPUPF_MINN") ? atoi(getenv("DSV4_CPUPF_MINN")) : 512;
-    const bool cpu_l = E->pfcpu.started() && E->o.pdist && E->asplit && E->cards.size() >= 3 && n <= E->o.chunk && n >= cpu_minn &&
+    const bool cpu_l = E->pfcpu.started() && E->o.pdist && E->asplit && E->cards.size() >= (E_pd2 ? 2 : 3) && n <= E->o.chunk && n >= cpu_minn &&
                        !getenv("DSV4_PDCHK");   // [dsv4-pf2-cpu]
     if (cpu_l || xqh) {   // xq to the host beside the shared expert (its own stream: st does not wait for the D2H)
         if (!c.cxs) {
@@ -200,7 +200,8 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     const int NC = (int)E->cards.size();
     // [dsv4-rel-hostx]: without P2P a remote card's result rows go through a pinned mapped host buffer (D2H by that card,
     // read in place by the owner's scatter-add)
-    const bool pd = E->o.pdist && E->asplit && NC >= 3;
+    // [dsv4-pd2] DSV4_PD2=1: the gate becomes NC >= 2 (engine.h E_pd2); unset keeps the three-card era's NC >= 3
+    const bool pd = E->o.pdist && E->asplit && NC >= (E_pd2 ? 2 : 3);
     static const bool pdchk = getenv("DSV4_PDCHK") != nullptr;   // check: the owner computes all, remote results compared
     std::vector<int> asg(order.size(), W.card);
     if (pd && E_lb_off) {
