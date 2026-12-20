@@ -63,24 +63,40 @@ static uint16_t f32_to_bf16(float x) {
 
 static void test_isa_select() {
     bool unk = false;
-    // Flag off / auto / avx512 must keep upstream default: 2 on Zen 4, 0 on Skylake-SP, 0 on AVX2, -1 otherwise.
+    // Flag off / auto / avx512 must keep upstream default: 1 on Zen 4, 0 on Skylake-SP, 0 on AVX2, -1 otherwise.
     for (const char* env : {static_cast<const char*>(nullptr), "", "auto", "avx512"}) {
         CHECK(cpu_isa_select(env, false, false, false, &unk) == -1 && !unk, "env=%s none", env ? env : "(null)");
         CHECK(cpu_isa_select(env, true, false, false, &unk) == 0 && !unk, "env=%s v3", env ? env : "(null)");
         CHECK(cpu_isa_select(env, true, true, false, &unk) == 0 && !unk, "env=%s skx default off", env ? env : "(null)");
-        CHECK(cpu_isa_select(env, true, true, true, &unk) == 2 && !unk, "env=%s z4", env ? env : "(null)");
+        CHECK(cpu_isa_select(env, true, true, true, &unk) == 1 && !unk, "env=%s z4", env ? env : "(null)");
     }
-    // Opt-in skx selects 1 only when AVX-512BW is present; falls back to 0 on AVX2-only.
+    // Opt-in skx selects 2 only when AVX-512BW is present; falls back to 0 on AVX2-only.
     CHECK(cpu_isa_select("skx", false, false, false, &unk) == -1 && !unk, "skx none");
     CHECK(cpu_isa_select("skx", true, false, false, &unk) == 0 && !unk, "skx fallback to avx2");
-    CHECK(cpu_isa_select("skx", true, true, false, &unk) == 1 && !unk, "skx on skx");
-    CHECK(cpu_isa_select("skx", true, true, true, &unk) == 1 && !unk, "skx on z4");
+    CHECK(cpu_isa_select("skx", true, true, false, &unk) == 2 && !unk, "skx on skx");
+    CHECK(cpu_isa_select("skx", true, true, true, &unk) == 2 && !unk, "skx on z4");
     // Explicit avx2 always selects 0 when v3 is available.
     CHECK(cpu_isa_select("avx2", true, true, true, &unk) == 0 && !unk, "avx2 on z4");
     CHECK(cpu_isa_select("avx2", false, false, false, &unk) == -1 && !unk, "avx2 none");
     // Unknown value warns and falls back to default (flag off).
     CHECK(cpu_isa_select("bogus", true, true, false, &unk) == 0 && unk, "bogus on skx");
-    CHECK(cpu_isa_select("bogus", true, true, true, &unk) == 2 && unk, "bogus on z4");
+    CHECK(cpu_isa_select("bogus", true, true, true, &unk) == 1 && unk, "bogus on z4");
+}
+
+static void test_sparse_isa_gate() {
+    // Only Zen 4 AVX-512 (tier 1) provides tier_lane_colform.h sparse kernels.
+    CHECK(!cpu_isa_has_sparse(-1), "none has no sparse");
+    CHECK(!cpu_isa_has_sparse(cpu_isa_select("avx2", true, true, true)), "avx2 has no sparse");
+    CHECK(!cpu_isa_has_sparse(cpu_isa_select("skx", true, true, false)), "skx on skx has no sparse");
+    CHECK(!cpu_isa_has_sparse(cpu_isa_select("skx", true, true, true)), "skx on z4 has no sparse");
+    CHECK(cpu_isa_has_sparse(cpu_isa_select(nullptr, true, true, true)), "z4 flag off keeps sparse");
+    CHECK(cpu_isa_has_sparse(cpu_isa_select("auto", true, true, true)), "z4 auto keeps sparse");
+    CHECK(cpu_isa_has_sparse(cpu_isa_select("avx512", true, true, true)), "z4 avx512 keeps sparse");
+    CHECK(!cpu_isa_has_sparse(cpu_isa_select(nullptr, true, true, false)), "skx flag off has no sparse");
+    CHECK(strcmp(cpu_isa_name(1), "AVX-512") == 0, "tier 1 name");
+    CHECK(strcmp(cpu_isa_name(2), "AVX-512BW") == 0, "tier 2 name");
+    CHECK(strcmp(cpu_isa_name(0), "AVX2") == 0, "tier 0 name");
+    CHECK(!cpu_isa_supported(-1) && !cpu_isa_supported(3), "invalid tiers unsupported");
 }
 
 static void fill_expert(XFmt f, std::mt19937& rng, std::vector<uint8_t>& eng, std::vector<uint8_t>* nat[3],
@@ -148,8 +164,8 @@ static int count_diffs(const std::vector<float>& a, const std::vector<float>& b)
     return diffs;
 }
 
-static void test_lane_exact(int max_isa) {
-    if (max_isa < 0) {
+static void test_lane_exact(bool has_skx, bool has_z4) {
+    if (!cpu_isa_supported(0)) {
         printf("dsv4_skx_unit: CPU lacks x86-64-v3, skipping kernel execution tests\n");
         return;
     }
@@ -178,7 +194,7 @@ static void test_lane_exact(int max_isa) {
         gg_expert_fmt(XF_Q2K, XF_Q2K, XF_Q2K),
     };
 
-    if (max_isa < 1) {
+    if (!has_skx) {
         std::vector<uint8_t> eng;
         std::vector<uint8_t> nb[3];
         fill_expert(XF_FP4, rng, eng, nullptr, nb);
@@ -191,6 +207,14 @@ static void test_lane_exact(int max_isa) {
         printf("dsv4_skx_unit: CPU lacks AVX-512BW, skipped cpu_skx bit-exactness checks\n");
         return;
     }
+
+    // Verify set_isa() checks exact feature support (not <= tier number): on Skylake-SP, tier 1 must fall back to 0.
+    if (!has_z4) {
+        lane.set_isa(1);
+        CHECK(lane.isa() == 0, "set_isa(1) on non-Zen4 must fall back to 0, got %d", lane.isa());
+    }
+    lane.set_isa(2);
+    CHECK(lane.isa() == 2, "set_isa(2) on AVX-512BW CPU must select 2, got %d", lane.isa());
 
     int checked = 0;
     for (XFmt f : fmts) {
@@ -212,14 +236,14 @@ static void test_lane_exact(int max_isa) {
                 std::vector<float> y_avx2((size_t)R * D, 0.f), y_skx((size_t)R * D, 0.f);
                 lane.set_isa(0);
                 lane.run(R, xq.data(), R, jobs.data(), y_avx2.data());
-                lane.set_isa(1);
+                lane.set_isa(2);
                 lane.run(R, xq.data(), R, jobs.data(), y_skx.data());
                 const int d1 = count_diffs(y_avx2, y_skx);
                 CHECK(d1 == 0, "fmt=%u nat=%d R=%d skx vs avx2 diffs=%d", (unsigned)f, nat, R, d1);
                 checked++;
-                if (max_isa >= 2) {
+                if (has_z4) {
                     std::vector<float> y_z4((size_t)R * D, 0.f);
-                    lane.set_isa(2);
+                    lane.set_isa(1);
                     lane.run(R, xq.data(), R, jobs.data(), y_z4.data());
                     const int d2 = count_diffs(y_avx2, y_z4);
                     CHECK(d2 == 0, "fmt=%u nat=%d R=%d avx512 vs avx2 diffs=%d", (unsigned)f, nat, R, d2);
@@ -231,8 +255,8 @@ static void test_lane_exact(int max_isa) {
     printf("dsv4_skx_unit: %d lane format/layout/batch checks bit-exact (cpu_skx vs cpu_avx2)\n", checked);
 }
 
-static void test_pfcpu_exact(int max_isa) {
-    if (max_isa < 1) return;
+static void test_pfcpu_exact(bool has_skx) {
+    if (!has_skx) return;
     cpu_avx2::pf_init();
     cpu_skx::pf_init();
     std::mt19937 rng(987654u);
@@ -265,9 +289,11 @@ static void test_pfcpu_exact(int max_isa) {
 
 int main() {
     test_isa_select();
-    const int max_isa = cpu_max_isa();
-    test_lane_exact(max_isa);
-    test_pfcpu_exact(max_isa);
+    test_sparse_isa_gate();
+    const bool has_skx = cpu_isa_supported(2);
+    const bool has_z4 = cpu_isa_supported(1);
+    test_lane_exact(has_skx, has_z4);
+    test_pfcpu_exact(has_skx);
     if (fails) {
         printf("dsv4_skx_unit: %d checks FAILED\n", fails);
         return 1;

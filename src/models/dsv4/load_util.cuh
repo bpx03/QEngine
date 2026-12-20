@@ -1130,7 +1130,8 @@ static void sp_setup(Engine* E) {
     auto off = [&](const std::string& why) { logf_("DSV4_SPARSE=%s: %s: sparse reads off\n", env, why.c_str()); };
     if (mode < 0) return off("not 0 | s1 | s1t7");
     if (!E->gg) return off("needs the GGUF expert mode (--gguf / --gguf-experts)");
-    if (E->lane.isa() != 1) return off("needs the AVX-512 lane kernels (this CPU lane runs the AVX2 build)");
+    if (!cpu_isa_has_sparse(E->lane.isa()))
+        return off(std::string("needs the AVX-512 lane kernels (this CPU lane runs the ") + cpu_isa_name(E->lane.isa()) + " build)");
     SpState* S = new SpState;
     S->mode = mode;
     const bool t0 = getenv("DSV4_SPARSE_T0") && atoi(getenv("DSV4_SPARSE_T0")) != 0;

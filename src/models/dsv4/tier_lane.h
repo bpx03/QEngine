@@ -18,12 +18,14 @@
 
 namespace dsv4 {
 
-// [dsv4-rel3-isa] 2 = Zen 4 AVX-512 (every extension of -march=znver4 and OS zmm state),
-// 1 = AVX-512BW (Skylake-SP / Cascade Lake / Cooper Lake, opt-in via DSV4_CPU_ISA=skx),
+// [dsv4-rel3-isa] 1 = Zen 4 AVX-512 (every extension of -march=znver4 and OS zmm state, unchanged),
+// 2 = AVX-512BW (Skylake-SP / Cascade Lake / Cooper Lake, opt-in via DSV4_CPU_ISA=skx),
 // 0 = AVX2 (x86-64-v3), -1 = neither (the lane cannot run).
-// DSV4_CPU_ISA unset/auto/avx512 keeps the default (2 on Zen 4, else 0). Read once.
+// DSV4_CPU_ISA unset/auto/avx512 keeps the default (1 on Zen 4, else 0). Read once.
+// Tier numbers are opaque IDs, not a capability order: use cpu_isa_supported() / cpu_isa_has_sparse().
 int cpu_isa_select(const char* env, bool has_v3, bool has_skx, bool has_z4, bool* unknown_env = nullptr);
-int cpu_max_isa();
+bool cpu_isa_supported(int isa);
+inline bool cpu_isa_has_sparse(int isa) { return isa == 1; }
 int cpu_isa();
 const char* cpu_isa_name(int isa);
 
@@ -74,7 +76,7 @@ public:
     std::atomic<long> stolen1{0}, stolen3{0};   // R24 [dsv4-r24-steal]: units taken from other threads' ranges
     // [dsv4-rel3-isa] kernels of this lane (cpu_isa() at start); set_isa between runs only (tests)
     int isa() const { return isa_; }
-    void set_isa(int v) { isa_ = (v >= 0 && v <= cpu_max_isa()) ? v : 0; }
+    void set_isa(int v) { isa_ = cpu_isa_supported(v) ? v : 0; }
     // [d14-200-s1t7-wire] sparse jobs (CpuJob::w2t) run only in the AVX-512 kernels (tier_lane_colform.h); the AVX2 build
     // takes their dense path. Statistics: bytes of the expert matrices the last run did not read (skipped w3 rows and
     // w2T neurons, per distinct expert: the lane GB / pass stat subtracts it), cumulative counts of sparse groups and of
@@ -91,7 +93,7 @@ public:
 
 private:
     void worker(int id);
-    void work(int id, uint64_t g) { isa_ == 2 ? work_avx512(id, g) : isa_ == 1 ? work_skx(id, g) : work_avx2(id, g); }
+    void work(int id, uint64_t g) { isa_ == 1 ? work_avx512(id, g) : isa_ == 2 ? work_skx(id, g) : work_avx2(id, g); }
     void work_avx512(int id, uint64_t g);   // tier_lane_isa.cpp, one per build
     void work_skx(int id, uint64_t g);
     void work_avx2(int id, uint64_t g);
@@ -120,7 +122,7 @@ private:
     uint64_t runs_ = 0;
     // prefetch parameters (2-slot ring by generation parity)
     struct Pf { int n = 0; CpuJob xs[2 * MAXR * TOPK]; const volatile int* stop = nullptr; int stopval = 0; } pf_[2];
-    void prefetch_work(int id, uint64_t g) { isa_ == 2 ? prefetch_work_avx512(id, g) : isa_ == 1 ? prefetch_work_skx(id, g) : prefetch_work_avx2(id, g); }
+    void prefetch_work(int id, uint64_t g) { isa_ == 1 ? prefetch_work_avx512(id, g) : isa_ == 2 ? prefetch_work_skx(id, g) : prefetch_work_avx2(id, g); }
     void prefetch_work_avx512(int id, uint64_t g);
     void prefetch_work_skx(int id, uint64_t g);
     void prefetch_work_avx2(int id, uint64_t g);
