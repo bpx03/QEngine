@@ -841,9 +841,10 @@ static double host_budget(const Options& o) {   // pinned host bytes for experts
 }
 static double dspark_bytes(const Options& o) {
     struct stat sb;
+    const bool iq = o.dspark_iq != 0;   // a native IQ drafter's experts are gg_repack'd planar (not cb3 / FP4)
     const bool cb3 = o.dspark_cb3 && stat((o.packed + "/draft_cb3.bin").c_str(), &sb) == 0 &&
                      (size_t)sb.st_size == 3 * DS_NE * expert_bytes(XF_CB3);   // R8: as load_dspark decides
-    return 3 * (190e6 + kv_bytes(o, false) + DS_NE * (double)expert_bytes(cb3 ? XF_CB3 : XF_FP4)) + 80e6 + 2 * 66.2e6 +
+    return 3 * (190e6 + kv_bytes(o, false) + DS_NE * (double)expert_bytes(iq ? (XFmt)o.dspark_iq : cb3 ? XF_CB3 : XF_FP4)) + 80e6 + 2 * 66.2e6 +
            (double)WIN * 3 * D * 4 + 30e6;
 }
 // R22 [dsv4-r22-dmoe8]: the drafter's cb3 MoE in int8 (repacked experts, prmt codebook, dp4a); DSV4_NODMOE8=1 = the
@@ -939,6 +940,33 @@ static void load_dspark(Engine* E) {
             }
             continue;
         }
+        if (E->o.dspark_iq) {   // native IQ drafter (1214's dspark-xs2 ships IQ2_XXS): the experts are interleaved
+            const XFmt xf = (XFmt)E->o.dspark_iq;   // GGUF rows; gg_repack - the very de-interleave the main model's
+            const size_t XBI = expert_bytes(xf);     // GGUF experts use - makes the planar layout k_moe_gq2 reads
+            const size_t nb = (size_t)DS_NE * XBI;
+            std::vector<uint8_t> hbuf(nb);   // host: gg_repack writes host memory; one H2D after the whole stage
+            for (int e = 0; e < DS_NE; e++) {
+                const std::string px = f + "experts." + std::to_string(e) + ".";
+                uint8_t* dst = hbuf.data() + (size_t)e * XBI;
+                MatView mv[3];
+                expert_views(xf, dst, mv);
+                const char* wn[3] = {"w1", "w3", "w2"};
+                const int Nm[3] = {INTER, INTER, D}, Km[3] = {D, D, INTER};
+                for (int m = 0; m < 3; m++) {
+                    const TensorInfo& raw = st.get(px + wn[m] + ".weight");
+                    DCHECK(raw.nbytes == (size_t)Nm[m] * (Km[m] / 256) * (gg_cbytes(mat_fmt(xf, m)) + 2),
+                           "dspark IQ expert %s%s: %zu bytes", px.c_str(), wn[m], raw.nbytes);
+                    gg_repack(mat_fmt(xf, m), (const uint8_t*)raw.data, Nm[m], Km[m], (uint8_t*)mv[m].q);
+                }
+            }
+            W.xslots = (uint8_t*)dmalloc(nb);
+            DCK(cudaMemcpy(W.xslots, hbuf.data(), nb, cudaMemcpyHostToDevice));
+            if (!c.d_dq8) {   // int8 activation scratch (the dp4a draft path), as the cb3 dmoe8 path allocates
+                c.d_dq8 = (int8_t*)dmalloc((size_t)MAXR * (D + TOPK * INTER));
+                c.d_dq8s = (float*)dmalloc((size_t)MAXR * (D + TOPK * INTER) / 32 * 4);
+            }
+            continue;
+        }
         W.xslots = (uint8_t*)dmalloc((size_t)DS_NE * XB);
         for (int e = 0; e < DS_NE; e++) {
             std::string px = f + "experts." + std::to_string(e) + ".";
@@ -992,8 +1020,9 @@ static void load_dspark(Engine* E) {
     DCK(cudaHostAlloc(&E->h_demb, (size_t)MAXR * D * 2, cudaHostAllocPortable | cudaHostAllocMapped));
     E->dspark = true;
     DCHECK(E->L[DS_T0].card == (int)E->cards.size() - 1, "DSpark: target layer %d is not on the last card", DS_T0);
-    logf_("DSpark draft head loaded on card %d (3 stages, %d experts each%s, block %d)\n", c.dev, DS_NE,
-          E->M[0].xcb3 ? " as cb3g128" : "", E->o.dspark_n);
+    const char* xfmt = E->o.dspark_iq ? " as native IQ experts" : E->M[0].xcb3 ? " as cb3g128" : "";
+    logf_("DSpark draft head loaded on card %d (3 stages, %d experts each%s, block %d)\n", c.dev, DS_NE, xfmt,
+          E->o.dspark_n);
 }
 
 static void mem_guard(Engine* E, bool force);

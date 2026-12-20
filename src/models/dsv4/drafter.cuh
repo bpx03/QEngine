@@ -60,7 +60,24 @@ static void moe_draft(Engine* E, Card& c, Layer& W, int R) {
         g_drids[48 * k + 47] = 1;
     }
     const size_t XB = expert_bytes(XF_FP4);
-    if (W.xcb3 && c.d_dq8) {   // R22 [dsv4-r22-dmoe8]: x int8 per 32 straight from c.x (no FP8 rounding first)
+    if (E->o.dspark_iq) {   // native IQ2_XXS drafter: the main model's GGUF expert kernel (gg_moe_launch_q2 over
+        const XFmt xf = (XFmt)E->o.dspark_iq;   // k_moe_gq2) on c.d_gg, int8 activations per 32 - no dequant-requant,
+        const size_t XBI = expert_bytes(xf);     // the same numerics the main model's own IQ experts run with
+        int8_t* hq = c.d_dq8 + (size_t)MAXR * D;
+        float* hs = c.d_dq8s + (size_t)MAXR * D / 32;
+        gg_q8x_launch(c.x, R * D, c.d_dq8, c.d_dq8s, st);   // gate/up input -> int8 per 32
+        lchk_pre();   // (DSV4_LCHECK=1)
+        gg_moe_launch_q2<4, 1>(0, mat_fmt(xf, 0), c.d_dq8, c.d_dq8s, rids, W.d_slot, W.xslots, 0, XBI, (uint8_t)xf,
+                               c.d_gg, c.d_gu, R, st);
+        lchk("gg_moe gate/up");
+        k_moe_glu<<<cdiv((size_t)R * TOPK * INTER, 256), 256, 0, st>>>(c.d_gu, rw, rids, W.d_slot, R, c.d_hh, nullptr);
+        gg_q8x_launch(c.d_hh, R * TOPK * INTER, hq, hs, st);   // down input -> int8 per 32
+        DCK(cudaMemsetAsync(c.d_yx, 0, (size_t)R * TOPK * D * 4, st));   // zero the padding rows (k >= 3: sl < 0 returns)
+        lchk_pre();
+        gg_moe_launch_q2<4, 1>(1, mat_fmt(xf, 2), hq, hs, rids, W.d_slot, W.xslots, 0, XBI, (uint8_t)xf, c.d_gg, c.d_yx,
+                               R, st);
+        lchk("gg_moe down");
+    } else if (W.xcb3 && c.d_dq8) {   // R22 [dsv4-r22-dmoe8]: x int8 per 32 straight from c.x (no FP8 rounding first)
         const size_t XB3 = expert_bytes(XF_CB3);
         int8_t* hq = c.d_dq8 + (size_t)MAXR * D;
         float* hs = c.d_dq8s + (size_t)MAXR * D / 32;
