@@ -357,6 +357,9 @@ void destroy(Engine* E) {
     }
     for (auto& [id, r] : E->kvres) kvh_release(E, r.host);   // [dsv4-rel5-p3]
     kvh_trim(E, 0);
+    if (E->vit != nullptr) { delete E->vit; E->vit = nullptr; }   // [dsv4-vision] (~VisionTower releases its memory)
+    delete E->vstore;   // (the VisionStore destructor unmaps vision.bin)
+    E->vstore = nullptr;
     delete E->gg;   // R16 [dsv4-gguf-iq] (null outside the GGUF mode)
     if (g_fatal_E == E) {
         dsv4_on_fatal = nullptr;

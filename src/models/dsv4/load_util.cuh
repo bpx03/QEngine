@@ -1307,6 +1307,184 @@ static void emb_row(const Engine* E, int t, bf16* dst) {
         for (int j = 0; j < 32; j++) dst[b * 32 + j] = __float2bfloat16(d * (float)q[j]);
     }
 }
+// [dsv4-vision] vision injection (v1): the engine side of the C API dsv4_add_image. Lazy: the first add_image builds
+// the VisionStore (DSV4_VISION_DIR, default /app/models/dsv4/vision in the container) + the VisionTower (Maya
+// v1.2.22; room lending, the last card = the drafter card E->cards.back().dev) and reads the three marker rows.
+// Call convention: the server calls it serially per picture before dsv4_start (as dsv4_start, no concurrency).
+static bool vision_ensure(Engine* E, std::string& err) {
+    if (E->vit != nullptr && E->vit->loaded()) return true;
+    if (E->vstore == nullptr) {
+        const char* ev = getenv("DSV4_VISION_DIR");
+        const std::string dir = (ev != nullptr && *ev != '\0') ? ev : "/app/models/dsv4/vision";
+        E->vstore = new strata::ds4::VisionStore();
+        if (!E->vstore->open(dir, err)) {
+            err = "[dsv4] vision: " + err;
+            delete E->vstore;
+            E->vstore = nullptr;
+            return false;
+        }
+    }
+    // the geometry comes from the checkpoint's own config; out (the LLM dim) from the aligner's first weight's shape
+    const strata::ds4::VisTensor* w1 = E->vstore->find("aligner.w1.weight");
+    if (w1 == nullptr || w1->shape.size() != 2) {
+        err = "[dsv4] vision: aligner.w1.weight missing or not 2-d";
+        return false;
+    }
+    maya::ds4::VisionGeo g;
+    g.layers = (int) E->vstore->cfg_num("vision.num_hidden_layers", 0);
+    g.dim = (int) E->vstore->cfg_num("vision.hidden_size", 1024);
+    g.heads = (int) E->vstore->cfg_num("vision.num_attention_heads", 16);
+    g.inter = (int) E->vstore->cfg_num("vision.intermediate_size", 2816);
+    g.patch = (int) E->vstore->cfg_num("vision.patch_size", 14);
+    g.merge = (int) E->vstore->cfg_num("vision.downsample_ratio", 3);
+    g.theta = (float) E->vstore->cfg_num("vision.rope_theta", 10000.0);
+    g.eps = 1e-6f;
+    g.max_tokens = (int) E->vstore->cfg_num("vision.max_image_tokens", 1024);
+    g.out = (int) w1->shape[0];
+    if (g.layers <= 0) {
+        err = "[dsv4] vision: no vision.num_hidden_layers in the config";
+        return false;
+    }
+    E->vit = new maya::ds4::VisionTower();
+    if (!E->vit->load(g, E->cards.back().dev, E->vstore->reader(), err)) {   // Maya v1.2.22: no lazy parameter; the VRAM comes from the encode's room
+        err = "[dsv4] vision: tower load: " + err;
+        delete E->vit;   // (~VisionTower releases what the half-way load took)
+        E->vit = nullptr;
+        return false;
+    }
+    E->mk_start.assign(D, 0);
+    E->mk_newline.assign(D, 0);
+    E->mk_end.assign(D, 0);
+    if (!E->vstore->read_bf16("image_start", E->mk_start.data()) ||
+        !E->vstore->read_bf16("image_newline", E->mk_newline.data()) ||
+        !E->vstore->read_bf16("image_end", E->mk_end.data())) {
+        err = "[dsv4] vision: marker row (image_start / image_newline / image_end) missing or unreadable";
+        delete E->vit;
+        E->vit = nullptr;
+        return false;
+    }
+    E->vpatch = g.patch;
+    logf_("[dsv4-vision] tower loaded (maya v1.2.22): %d layers, grid up to %d patches, room %.1f MiB on CUDA%d (borrowed per encode)\n",
+          g.layers, E->vit->max_patches(), (double) E->vit->room_bytes() / (1 << 20), E->cards.back().dev);
+    return true;
+}
+// [dsv4-vision] vision injection (v1): when position pos is covered by one of the pictures' spans and the token is
+// the image token, copy the matching row (image_start / an IMAGE row / image_newline / image_end, each [D] BF16)
+// into dst and return true; else return false (the caller falls back to the emb_row table lookup). Reads only
+// E->images: safe under emb_slice's concurrent threads. Layout (offset = pos - span.start):
+//   offset 0 = image_start; offset total-1 = image_end; in between r -= 1, then row = r/(n_w+1), col = r%(n_w+1),
+//   col < n_w is the IMAGE row rows[row*n_w+col], col == n_w is image_newline.
+// v1: a span must not cross a prefill chunk boundary (the server feeds a whole picture's span in one call).
+static bool image_row_at(const Engine* E, int pos, bf16* dst) {
+    if (E->images.empty()) return false;
+    for (const ImageSpan& sp : E->images) {
+        const int total = sp.n_h * (sp.n_w + 1) + 2;
+        if (pos < sp.start || pos >= sp.start + total) continue;
+        if (E->toks[pos] != kImageToken) { logf_("[dsv4-vision] WARNING pos %d in span but toks=%d != %d, no inject\n", pos, E->toks[pos], kImageToken); return false; }
+        int r = pos - sp.start;
+        const uint16_t* src;
+        if (r == 0) src = E->mk_start.data();
+        else if (r == total - 1) src = E->mk_end.data();
+        else {
+            r -= 1;
+            const int row = r / (sp.n_w + 1), col = r % (sp.n_w + 1);
+            src = col < sp.n_w ? sp.rows.data() + (size_t)(row * sp.n_w + col) * D : E->mk_newline.data();
+        }
+        memcpy(dst, src, (size_t)D * 2);
+        return true;
+    }
+    return false;
+}
+// [dsv4-vision] kVisTail room borrowing (defined beside gborrow_ws): lend the vision card's expert-pool tail to a
+// picture's room; vis_tail_give reads the experts back. A nullptr from take means the caller falls back to cudaMalloc.
+static uint8_t* vis_tail_take(Engine* E, size_t need, std::string& err);
+static bool vis_tail_give(Engine* E);
+// [dsv4-vision] the engine side of the C API dsv4_add_image: validates start/width/height (both sides multiples of
+// the patch size and > 0, spans not overlapping), runs the ViT encode synchronously, keeps rows/n_h/n_w in images.
+// 0 = success; -1 = failure (the reason goes to stderr, as the C API's convention).
+int add_image(Engine* E, int start, int width, int height, const uint8_t* rgb) {
+    if (E == nullptr || rgb == nullptr) {
+        fprintf(stderr, "[dsv4] add_image: null handle or rgb\n");
+        return -1;
+    }
+    std::string err;
+    if (!vision_ensure(E, err)) {
+        fprintf(stderr, "[dsv4] add_image: %s\n", err.c_str());
+        return -1;
+    }
+    const int patch = E->vpatch > 0 ? E->vpatch : 14;
+    if (start < 0 || width <= 0 || height <= 0 || width % patch != 0 || height % patch != 0) {
+        fprintf(stderr, "[dsv4] add_image: bad span/picture: start=%d %dx%d (both sides must be multiples of %d, > 0)\n",
+                start, width, height, patch);
+        return -1;
+    }
+    std::vector<uint16_t> rows;
+    int n_h = 0, n_w = 0;
+    {   // [dsv4-vision] room lending: kVisTail (borrow the vision card's expert-pool tail, works while busy) ->
+        // kVisFree (cudaMalloc fallback) -> a clear error. QEngine's VRAM policy "uses all of it" (the expert pool +
+        // KV fill the free VRAM), so kVisFree can fail with < room bytes while busy; kVisTail borrows from the region
+        // already reserved as lendable (in_gtail guarantees those experts keep an exact host copy) and reads them
+        // back after the encode. The Maya analogue: take_vis_room / lend_tail.
+        const int vdev = E->cards.back().dev;
+        int prev_dev = 0;
+        cudaGetDevice(&prev_dev);
+        cudaSetDevice(vdev);
+        const size_t need = E->vit->room_bytes();
+        uint8_t* room = vis_tail_take(E, need, err);   // kVisTail; nullptr = not lendable (err says why)
+        bool used_tail = room != nullptr;
+        uint8_t* room_raw = nullptr;
+        if (!used_tail) {
+            const std::string tail_why = err;   // the kVisTail failure reason, into the kVisFree log
+            const cudaError_t ce = cudaMalloc(&room_raw, need + 256);   // +256 slack: the pointer is raised to 256 alignment, the raw one is freed
+            if (ce != cudaSuccess) {
+                cudaGetLastError();
+                fprintf(stderr, "[dsv4] add_image: no room for the picture: kVisTail unavailable (%s) and "
+                        "cudaMalloc(%zu MiB) on CUDA%d failed: %s\n", tail_why.c_str(), need >> 20, vdev, cudaGetErrorString(ce));
+                cudaSetDevice(prev_dev);
+                return -1;
+            }
+            room = (uint8_t*) (((uintptr_t) room_raw + 255) & ~(uintptr_t) 255);
+            logf_("[dsv4-vision] room kVisFree: cudaMalloc %zu MiB on CUDA%d (kVisTail unavailable: %s)\n",
+                  need >> 20, vdev, tail_why.c_str());
+        }
+        const bool enc_ok = E->vit->encode(rgb, width, height, room, rows, n_h, n_w, err);
+        if (used_tail) vis_tail_give(E);   // the encode synchronized its stream (the Maya contract), the pool tail is safe to read back
+        else cudaFree(room_raw);
+        cudaSetDevice(prev_dev);
+        if (!enc_ok) {
+            fprintf(stderr, "[dsv4] add_image: encode %dx%d failed: %s\n", width, height, err.c_str());
+            return -1;
+        }
+    }
+    const int total = n_h * (n_w + 1) + 2;
+    for (const ImageSpan& sp : E->images) {   // spans must not overlap (the injection point would pair the wrong picture)
+        const int a0 = sp.start, a1 = sp.start + sp.n_h * (sp.n_w + 1) + 2;
+        if (start < a1 && a0 < start + total) {
+            fprintf(stderr, "[dsv4] add_image: span [%d, %d) overlaps an existing one\n", start, start + total);
+            return -1;
+        }
+    }
+    ImageSpan sp;
+    sp.start = start;
+    sp.n_h = n_h;
+    sp.n_w = n_w;
+    {   // [dsv4-vision] rows health summary (min/max/mean; an all-equal spread would mean a dead encode)
+        float lo = 1e30f, hi = -1e30f, sum = 0;
+        for (uint16_t b : rows) { uint32_t u = (uint32_t) b << 16; float v; memcpy(&v, &u, 4); lo = std::min(lo, v); hi = std::max(hi, v); sum += v; }
+        float mean = rows.empty() ? 0 : sum / rows.size();
+        logf_("[dsv4-vision] rows: %zu vals, min %.4f max %.4f mean %.4f\n", rows.size(), lo, hi, mean);
+    }
+    sp.rows = std::move(rows);
+    E->images.push_back(std::move(sp));
+    logf_("[dsv4-vision] image at prompt %d: %dx%d -> grid %dx%d, %d-token span\n", start, width, height, n_h, n_w,
+          total);
+    return 0;
+}
+// [dsv4-vision] the engine side of the C API dsv4_clear_images: drop the added pictures (the tower and the marker
+// rows stay resident for the next round)
+void clear_images(Engine* E) {
+    if (E != nullptr) E->images.clear();
+}
 // [dsv4-pf3-lazy] cuBLAS loads its kernels lazily (CUDA lazy loading): the first prefill of a process loaded them
 // (~54 ms; ~1.2 s when another thread held the mmap lock, e.g. a reader of /proc/PID/smaps_rollup). The prefill's cuBLAS
 // shapes run once per card here, on the empty split pool as scratch (garbage values, results unused), before the pool is

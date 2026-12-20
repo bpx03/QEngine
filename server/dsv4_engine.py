@@ -104,6 +104,13 @@ class CLib:
         L.dsv4_end_request.argtypes = [ctypes.c_void_p]
         L.dsv4_trim.restype = ctypes.c_int   # [dsv4-srv-stop]
         L.dsv4_trim.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.has_vision = hasattr(L, "dsv4_add_image")   # [dsv4-vision] image input (the engine runs the vision tower)
+        if self.has_vision:
+            L.dsv4_add_image.restype = ctypes.c_int
+            L.dsv4_add_image.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                         ctypes.POINTER(ctypes.c_ubyte)]
+            L.dsv4_clear_images.restype = None
+            L.dsv4_clear_images.argtypes = [ctypes.c_void_p]
         L.dsv4_archive_info.restype = ctypes.c_int   # [dsv4-rel1-arch]
         L.dsv4_archive_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int),
                                         ctypes.POINTER(ctypes.c_long)]
@@ -141,6 +148,20 @@ class CLib:
 
     def set_sampling(self, t, top_p, top_k, min_p, seed):
         self.L.dsv4_set_sampling(self.h, float(t), float(top_p), int(top_k), float(min_p), int(seed) & ((1 << 64) - 1))
+
+    # [dsv4-vision] image input (the engine runs the vision tower): add per picture before start (serial, as start);
+    # clear first so a request without images never sees the previous one's rows. The ViT runs inside add_image.
+    def add_image(self, start, w, h, rgb):
+        if not self.has_vision:
+            raise RuntimeError("this engine library has no image input (dsv4_add_image)")
+        buf = (ctypes.c_ubyte * len(rgb)).from_buffer_copy(rgb)
+        rc = self.L.dsv4_add_image(self.h, start, w, h, buf)
+        if rc != 0:
+            raise RuntimeError(f"dsv4_add_image failed (start={start} {w}x{h})")
+
+    def clear_images(self):
+        if self.has_vision:
+            self.L.dsv4_clear_images(self.h)
 
     def start(self, ids, cache=True):
         if not cache:   # [dsv4-rel1-arch] cache_prompt false: no reuse for this request
@@ -371,7 +392,7 @@ class Dsv4Engine(SteeringMixin):
         self.fns = {"qe_set_steering"} if hasattr(c.L, "qe_set_steering_ex") else set()
         self._sel = self._c_sel = None   # the next start's selection; the one the C API holds now
         self.caps = {"chunked": True, "batch": True, "cache": True, "archive": True, "monitor": True, "stops": True,
-                     "grammar": c.has_logits, "logprobs": False, "vision": False,
+                     "grammar": c.has_logits, "logprobs": False, "vision": c.has_vision,   # [dsv4-vision] the engine runs the ViT
                      "qe_ban_tokens": c.has_logits}   # tool_choice none: DSpark steps, a banned token redone masked
         self.seqs = {}         # slot -> _Seq (in service)
         self.jid = 0
@@ -526,8 +547,16 @@ class Dsv4Engine(SteeringMixin):
             self._c_sel = s.steer
 
     def start_begin(self, ids, k=3, affinity=0, hint=0, mm=None):
+        # [dsv4-vision] image input: mm = [(start, w, h, rgb), ...] (the caller's image_mm). The engine's images are
+        # global to the handle (one active sequence, the C API's serial convention): an image job (re)sets them here
+        # -- clear so a stale span never pairs with this prompt's tokens, then add this request's (the ViT runs here,
+        # synchronously). A text-only job leaves them alone: its prompt carries no image token, so the engine's
+        # injection point never fires on stale spans, and clearing would drop an image job's rows when requests are
+        # time-sliced (or break the resume of an image conversation after a text turn)
         if mm is not None:
-            raise RuntimeError("this engine has no image input")
+            self.c.clear_images()
+            for (start, w, h, rgb) in mm:
+                self.c.add_image(start, w, h, rgb)
         from engine import StartRefused
         if len(ids) + 16 > self.max_t:
             raise StartRefused(StartRefused.TOO_LONG)

@@ -36,7 +36,7 @@ set(QE_DSV4_COMMON $<$<COMPILE_LANGUAGE:CUDA>:-arch=sm_86> -O3)
 
 # the engine: one device TU + sampling + the plain CPU lane, GGUF reader, safetensors reader
 add_library(dsv4_obj OBJECT engine.cu tier_lane.cpp load_gguf.cpp ../../common/load_safetensors.cpp sample.cu
-                            ../../common/kernels/sample.cu)
+                            ds4_vision.cu ../../common/kernels/sample.cu)   # [dsv4-vision] ds4_vision.cu: the ported ViT (Maya v1.2.22)
 set_source_files_properties(engine.cu PROPERTIES COMPILE_OPTIONS "-lineinfo;-Xcompiler=-O3")
 # the CPU lane kernels, twice
 foreach(isa avx512 avx2)

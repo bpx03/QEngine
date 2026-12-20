@@ -379,6 +379,132 @@ static bool gborrow_ws(Engine* E, bool on, int C) {
     lk_borrow(E, false);   // [d14-200-i1-link] pulls again from the next pass
     return true;
 }
+
+// [dsv4-vision] kVisTail: lend the vision card's expert-pool tail to a picture's room (the QEngine analogue of Maya's
+// lend_tail).  Evicts the pool slots overlapping the vision card's region [dpool_bytes - need_region, dpool_bytes) --
+// their experts keep an exact host copy (in_gtail guarantees that for the prefill borrow region, and the guard below
+// re-checks it) -- and returns the 256-aligned region start as the room.  vis_tail_give reads the experts back.  The
+// prefill workspace pointers are NOT touched (this is not ws_carve): add_image runs while the engine is idle (server
+// start_begin, before dsv4_start, QE_MAX_ACTIVE=1), so nothing reads those experts between take and give.
+// Returns nullptr (err filled) when borrowing is unavailable; the caller then falls back to cudaMalloc (kVisFree).
+static uint8_t* vis_tail_take(Engine* E, size_t need, std::string& err) {
+    const int vcard = (int) E->cards.size() - 1;   // the vision card (cards.back(), where the tower loads)
+    if (!E->gborrow) { err = "pool-tail borrowing off (needs the expert split / --borrow)"; return nullptr; }
+    Card& vc = E->cards[vcard];
+    if (vc.dpool == nullptr || vc.dpool_bytes == 0) { err = "the vision card has no expert pool"; return nullptr; }
+    const size_t need_region = need + 256;   // +256 so the 256-aligned start still leaves `need` bytes inside the pool
+    if (need_region > E->borrow_bytes + 256) {
+        err = "room " + std::to_string(need >> 20) + " MiB exceeds the borrowable tail (" + std::to_string(E->borrow_bytes >> 20) + " MiB)";
+        return nullptr;
+    }
+    const size_t region_off = (vc.dpool_bytes - need_region + 255) & ~(size_t) 255;
+    auto in_reg = [&](int g) {   // the slot's bytes overlap the vision card's region [region_off, dpool_bytes)
+        if (g < 0 || gs_card(g) != vcard) return false;
+        const Card& k = E->cards[gs_card(g)];
+        const int idx = gs_idx(g);
+        for (int l = NL - 1; l >= 0; l--)
+            if (idx >= k.ps0[l] && idx < k.ps0[l] + k.pnl[l])
+                return k.ploff[l] + (size_t) (idx - k.ps0[l] + 1) * expert_bytes(pool_fmt(E, l)) > region_off;
+        return false;
+    };
+    // every expert in the region needs its exact host copy (the same guard gborrow_ws applies); else fall back
+    for (int l = 0; l < NL; l++) {
+        Layer& W = E->L[l];
+        for (int e = 0; e < NE; e++)
+            if (in_reg(W.h_dslot[e]) && ((!W.hx[e] && !E->gm) || W.hfmt[e] != pool_fmt(E, l))) {
+                err = "layer " + std::to_string(l) + " expert " + std::to_string(e) + " in the tail has no exact host copy";
+                return nullptr;
+            }
+    }
+    lk_borrow(E, true);   // [d14-200-i1-link] review H2 (as gborrow_ws): no pull in flight, the ring (it may lie in the region) forgotten
+    for (auto& c : E->cards) { DevGuard dg(c.dev); DCK(cudaDeviceSynchronize()); }   // pending copies into the region done
+    E->vis_borrowed.clear();
+    for (int l = 0; l < NL; l++) {
+        Layer& W = E->L[l];
+        for (size_t i = 0; i < W.dpool.size(); i++) {
+            if (!in_reg(W.dpool[i])) continue;
+            if (E->lk && W.pend_e[i] == -3) continue;   // [d14-200-i1-link] review H2: a ring slot stays the ring's
+            if (W.pend_job[i] >= 0) {   // a GGUF re-pack admission in flight: let the reader finish, drop it (as gborrow_ws)
+                XJob& J = E->cards[W.card].xj[W.pend_job[i]];
+                int js;
+                for (auto tw = clk::now(); (js = J.state.load(std::memory_order_acquire)) == 1;) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    DCHECK(ms_since(tw) < 120000, "GGUF expert re-pack (vision room): no answer for 120 s");
+                }
+                J.state.store(0, std::memory_order_release);
+                W.pend_job[i] = -1;
+            }
+            if (!W.pend_m.empty() && W.pend_m[i] >= 0) {   // a swap's victim D2H is done: it keeps those bytes as its host copy
+                W.hx[W.pend_m[i]] = W.pend_h[i];
+                W.pend_m[i] = -1;
+                W.pend_h[i] = nullptr;
+            }
+            const int e = W.dyn_e[i];
+            if (e >= 0) {
+                set_pslot(E, W, e, -1);
+                if (!W.inpool.empty()) W.inpool[e] = 0;
+                if (W.bor.empty()) W.bor.assign(NE, 0);
+                W.bor[e] = 1;
+                E->vis_borrowed.push_back({l, (int) i, e});
+            }
+            W.dyn_e[i] = -1;
+            W.pend_e[i] = -2;   // lent to the vision room: neither free nor a victim
+        }
+    }
+    logf_("[dsv4-vision] room kVisTail: CUDA%d pool tail, %zu MiB at offset %zu, %zu experts lent\n", vcard,
+          need_region >> 20, region_off, E->vis_borrowed.size());
+    return vc.dpool + region_off;
+}
+
+// [dsv4-vision] hand the lent pool tail back: copy the evicted experts' host bytes into their slots and restore the
+// pool tables (the restore half of gborrow_ws, minus the workspace-pointer part, which vis_tail_take never touched).
+static bool vis_tail_give(Engine* E) {
+    if (E->vis_borrowed.empty()) return true;
+    for (auto& c : E->cards) { DevGuard dg(c.dev); DCK(cudaDeviceSynchronize()); }
+    static uint8_t* vtmp = nullptr;
+    for (auto [l, i, e] : E->vis_borrowed) {   // the host copy is the slot's bytes
+        Layer& W = E->L[l];
+        Card& k = E->cards[gs_card(W.dpool[i])];
+        DevGuard dg(k.dev);
+        if (!W.hx[e]) {   // no host copy: re-packed from the GGUF (synchronous, after the encode)
+            if (!vtmp) {
+                size_t mx = 0;
+                for (int l2 = 0; l2 < NL; l2++) mx = std::max(mx, expert_bytes(E->gg->fmt[l2]));
+                DCK(cudaHostAlloc((void**) &vtmp, mx, cudaHostAllocPortable));
+            }
+            DCK(cudaStreamSynchronize(k.cp));
+            gg_repack_expert(E, l, e, vtmp);
+            DCK(cudaMemcpyAsync(pool_slot_ptr(E, k, l, W.dpool[i]), vtmp, expert_bytes(pool_fmt(E, l)), cudaMemcpyHostToDevice, k.cp));
+            gq8_in(E, l, k, pool_slot_ptr(E, k, l, W.dpool[i]), k.cp, "W12 vision room restore (re-pack)", vtmp);   // [d14-200-i2a-wire]
+            DCK(cudaStreamSynchronize(k.cp));
+        } else {
+            DCK(cudaMemcpyAsync(pool_slot_ptr(E, k, l, W.dpool[i]), W.hx[e], expert_bytes(pool_fmt(E, l)), cudaMemcpyHostToDevice, k.cp));
+            gq8_in(E, l, k, pool_slot_ptr(E, k, l, W.dpool[i]), k.cp, "W12 vision room restore", W.hx[e]);   // [d14-200-i2a-wire]
+        }
+    }
+    // no host wait: each card's eager stream waits for the copy-backs before the table updates (as gborrow_ws)
+    for (auto& k : E->cards) { DevGuard dg(k.dev); DCK(cudaEventRecord(k.ev_brw, k.cp)); }
+    for (auto& c : E->cards) { DevGuard dg(c.dev); for (auto& k : E->cards) DCK(cudaStreamWaitEvent(c.est, k.ev_brw, 0)); }
+    for (int l = 0; l < NL; l++) {
+        for (auto& pe : E->L[l].pend_e)
+            if (pe == -2) pe = -1;
+        if (!E->L[l].bor.empty()) std::fill(E->L[l].bor.begin(), E->L[l].bor.end(), 0);
+    }
+    for (auto [l, i, e] : E->vis_borrowed) {
+        Layer& W = E->L[l];
+        if (W.h_dslot[e] >= 0) continue;   // seeded elsewhere meanwhile
+        bool pend = false;
+        for (int pe : W.pend_e) pend |= pe == e;
+        if (pend) continue;
+        set_pslot(E, W, e, W.dpool[i]);
+        if (!W.inpool.empty()) W.inpool[e] = 1;
+        W.dyn_e[i] = e;
+    }
+    logf_("[dsv4-vision] room kVisTail: %zu experts read back into the pool tail\n", E->vis_borrowed.size());
+    E->vis_borrowed.clear();
+    lk_borrow(E, false);   // [d14-200-i1-link] pulls again from the next pass (as gborrow_ws)
+    return true;
+}
 static double g_instr_ms = 0;   // [dsv4-pf6-net]
 static void snap_finish(Engine* E);
 // [dsv4-xcall] the held state is pending (pos < xpend_until: a chunk that skipped layers 21-39 ended less than xcone_need()

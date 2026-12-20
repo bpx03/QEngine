@@ -72,7 +72,7 @@ def build_app(gen: Generator, args):
     @app.get("/v1/models")
     async def models():
         return {"object": "list", "data": [{"id": model_name, "object": "model", "owned_by": "qengine",
-                                            "input_modalities": ["text", "image"] if gen.vision is not None else ["text"],
+                                            "input_modalities": ["text", "image"] if gen.vision is not None or gen.dsv4_vision else ["text"],
                                             **limits()}]}
 
     @app.get("/props")

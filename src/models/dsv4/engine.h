@@ -382,6 +382,12 @@ void set_sampling(Engine* E, float temperature, float top_p, int top_k, float mi
 // later pass uses it. A change cancels a step graph captured ahead. The caller keys its cached sequences by it.
 std::string set_steer_vectors(Engine* E, const float* w, int nvec);
 void set_steer(Engine* E, int vec, int mode, int lo, int hi, float scale);
+// [dsv4-vision] vision injection (v1): called per picture before dsv4_start (the server guarantees serial calls); the
+// engine runs the ViT encode synchronously and keeps the aligner rows for the prefill embedding lookup (image_row_at).
+// 0 = ok, -1 = failure (the reason goes to stderr). start = the picture span's position in the prompt token sequence;
+// width/height the picture's pixel size (both multiples of the patch size); rgb = width*height*3 row-major RGB bytes.
+int add_image(Engine* E, int start, int width, int height, const uint8_t* rgb);
+void clear_images(Engine* E);
 void destroy(Engine* E);
 void print_memory(Engine* E);
 

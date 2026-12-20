@@ -801,6 +801,14 @@ struct GgState;   // R16 [dsv4-gguf-iq] (load_gguf_hooks.h)
 struct LinkLane;  // [d14-200-i1-link] (tier_link_engine.h)
 struct SpState;   // [d14-200-s1t7-wire] (DSV4_SPARSE, below lane_job)
 struct GmState;   // release prep [dsv4-rel-gguf] (load_gguf_model.h)
+// [dsv4-vision] vision injection (v1): one picture's span in the prompt token sequence (start = the position of the
+// image_start row) and the ViT aligner output (rows: [n_h*n_w][D] BF16 bits, row-major, reading order). The span is
+// n_h * (n_w + 1) + 2 tokens long (image_start + n_h rows of n_w image rows + 1 image_newline each + image_end).
+struct ImageSpan {
+    int start = 0, n_h = 0, n_w = 0;
+    std::vector<uint16_t> rows;
+};
+constexpr int kImageToken = 129264;   // vision.json's image_token_id
 class Engine {
 public:
     Options o;
@@ -950,6 +958,7 @@ public:
     size_t borrow_bytes = 0;            // carved bytes per card
     int borrow_rows = 0;                // rows of the current carve (0: not borrowed)
     std::vector<std::tuple<int, int, int>> borrowed;   // (layer, pool index, expert) evicted for the current prefill
+    std::vector<std::tuple<int, int, int>> vis_borrowed;   // [dsv4-vision] experts evicted for the current vision room (kVisTail)
     unsigned xseq = 0;                  // forward passes (exchange tags)
     int pass_clock = 0;                 // forward passes of decode (= tokens at one row); NVMe admission ages (r7 M2)
     bool dyn_fp4 = false;
@@ -1020,6 +1029,15 @@ public:
     std::vector<int> prev_ids;       // [NL][TOPK] last decode token's experts (statistics)
     int* d_yflag = nullptr;           // dynamic-tier token clock: never reset (review r2 M2)
     std::vector<int> toks;
+    // [dsv4-vision] vision injection (v1): the pictures dsv4_add_image registered before dsv4_start (prompt span +
+    // aligner rows); the prefill embedding lookup (image_row_at) replaces the row of the covered positions. Empty =
+    // the pure-text path (straight through, no cost). The tower lazy-loads on the first picture (vision_ensure);
+    // Maya v1.2.22 room lending: the weights stay in host memory, an encode borrows room_bytes() of VRAM only then.
+    std::vector<ImageSpan> images;
+    std::vector<uint16_t> mk_start, mk_newline, mk_end;   // the three marker rows [D] BF16 bits (read by vision_ensure)
+    strata::ds4::VisionStore* vstore = nullptr;           // vision.bin + the vision.json index
+    maya::ds4::VisionTower* vit = nullptr;                // the ViT (Maya v1.2.22 upstream; room lending: borrowed per encode)
+    int vpatch = 14;                                      // vision.patch_size (span size validation)
     int tail_n[4] = {};          // ratio-2 compressor tail rows (0 / 1) per source
     int tc[4] = {};              // compressed rows per source
     // [dsv4-rel4-p2] compressed K/V pool (per source: pages of KVPG rows, the same page ids on every card). The active

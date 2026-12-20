@@ -193,7 +193,15 @@ class Generator:
                   "presence_penalty %.2f" % (name, sd["temperature"], sd["top_p"], sd["top_k"], sd["min_p"], sd["presence_penalty"]),
                   flush=True)
         self.vision = None
-        if args.vision:  # before the engine, so that its KV cache planning sees the memory used
+        # [dsv4-vision] DeepSeek-V4.1 runs the vision tower inside the engine (dsv4_add_image, raw RGB at 14-aligned
+        # sizes): with --vision the images flow through prompt() / finish() into ids.mm instead of being replaced by a
+        # text note; no server-side encoder (the Qwen family's VisionEncoder stays for the Qwen family -- building one
+        # for a DSV4 GGUF directory would fail: it has no config.json)
+        self.dsv4_vision = bool(args.vision) and getattr(prof, "is_dsv4", False)
+        if args.vision and self.dsv4_vision:
+            print("--vision: DeepSeek-V4.1 image input on (the engine runs the vision tower; no server encoder)",
+                  flush=True)
+        elif args.vision:  # before the engine, so that its KV cache planning sees the memory used
             from features.vision import VisionEncoder
             dev = args.vision_device or f"cuda:{len(args.devices.split(',')) - 1}"
             t0 = time.time()
@@ -294,7 +302,7 @@ class Generator:
         # [feature-matrix] what the loaded engine can do: start-up lines for flags / variables that need a capability
         # it lacks, and the request parameters it does not support (model_profile.FLAGS / ENV / PARAMS)
         self.caps = engine_caps(self.engine, prof.family, grammar=self.grammars is not None, force=self.can_force,
-                                vision=self.vision is not None, tool_tier=self.tool_tier is not None)
+                                vision=self.vision is not None or self.dsv4_vision, tool_tier=self.tool_tier is not None)
         for line in ignored_settings(prof.family, getattr(args, "given", None), getattr(args, "env0", None),
                                      caps=self.caps, args=args):
             print(line, flush=True)
@@ -528,7 +536,7 @@ class Generator:
             for p in c:
                 if p.get("type") != "image":
                     parts.append(p)
-                elif self.vision is not None:
+                elif self.vision is not None or self.dsv4_vision:  # [dsv4-vision] DSV4 keeps the part too (the engine injects the rows)
                     images.append(p["_src"])
                     parts.append({"type": "image"})
                 else:
@@ -588,7 +596,29 @@ class Generator:
                     except ValueError:
                         pass
             ids.label, ids.agent, ids.guard = label, info, guard
-            if images:
+            if images and self.dsv4_vision:
+                # [dsv4-vision] DeepSeek-V4.1: no embeddings here -- the engine runs the ViT (dsv4_add_image takes the
+                # raw RGB at 14-aligned sizes). Expand each <｜deepseek_image｜> placeholder (one token, id 129264)
+                # into its span and hand the pictures over as ids.mm = [(start, w, h, rgb), ...] (DSV4's own format;
+                # Dsv4Engine.start_begin feeds them to the engine, the ViT runs there synchronously)
+                from features.vision import load_image_bytes
+                import ds_vision_pre as dvp
+                t0 = time.time()
+                n0 = len(ids)
+                try:
+                    raw[:] = raw or [load_image_bytes(s) for s in images]
+                    mm, exp = dvp.image_mm(raw, list(ids))
+                except InputError:
+                    raise
+                except Exception as ex:  # undecodable base64 / not an image / URL not reachable / placeholder mismatch
+                    raise InputError(f"image input: {ex}") from ex
+                hint = ids.hint
+                ids = Ids(exp)
+                ids.hint, ids.mm, ids.label, ids.agent, ids.guard = hint, mm, label, info, guard
+                ids.img = (len(images), 0)
+                print(f"{len(images)} image(s): {len(ids) - n0} span tokens, prepared in {time.time() - t0:.2f}s",
+                      flush=True)
+            elif images:
                 from features.vision import VisionUnavailable, load_image_bytes
                 t0 = time.time()
                 try:

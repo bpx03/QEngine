@@ -37,9 +37,41 @@ static int g_egp_rows = 0;
 static long g_egp_n = 0;
 static double g_egp[7][5] = {};
 static double g_egq[2][4] = {};
+// [dsv4-vision-fix] RAII guard for the Engram image mask's device buffer: cudaMallocAsync on construction,
+// cudaFreeAsync on the same stream on destruction (ordered after all prior work, so the kernels see valid bytes).
+struct EgMaskGuard {
+    uint8_t* d = nullptr;
+    cudaStream_t st = nullptr;
+    ~EgMaskGuard() { if (d != nullptr) cudaFreeAsync(d, st); }   // no DCK: a failed free leaks a few bytes, never aborts
+    EgMaskGuard() = default;
+    EgMaskGuard(const EgMaskGuard&) = delete;
+    EgMaskGuard& operator=(const EgMaskGuard&) = delete;
+};
+
 // engram for the tokens at positions s .. s + n - 1 (toks holds them): h += gate * value
 static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
     const int li = l == 1 ? 0 : 1;
+    // [dsv4-vision-eg] official engram_mask = ~image_mask: rows whose position falls in an image span take no
+    // Engram gate contribution. Empty for the pure-text path -> eg_mask stays nullptr -> the gate is bit-identical.
+    // [dsv4-vision-fix] the mask must live in DEVICE memory (the kernel reads mask[i] on the GPU); a host pointer
+    // causes an illegal memory access.  Built on the host, copied to a device buffer via cudaMallocAsync/cudaMemcpyAsync
+    // on the compute stream, freed by the RAII guard on the same stream (ordered after all kernel launches).
+    EgMaskGuard eg_mask_guard;
+    eg_mask_guard.st = c.st;
+    const uint8_t* eg_mask = nullptr;
+    if (!E->images.empty()) {
+        std::vector<uint8_t> eg_img_mask(n, 0);
+        for (const ImageSpan& sp : E->images) {
+            const int total = sp.n_h * (sp.n_w + 1) + 2;
+            for (int i = 0; i < n; i++) {
+                const int pos = s + i;
+                if (pos >= sp.start && pos < sp.start + total) eg_img_mask[i] = 1;
+            }
+        }
+        DCK(cudaMallocAsync((void**) &eg_mask_guard.d, n, c.st));
+        DCK(cudaMemcpyAsync(eg_mask_guard.d, eg_img_mask.data(), n, cudaMemcpyHostToDevice, c.st));
+        eg_mask = eg_mask_guard.d;
+    }
     if (tl_cap) {   // R10 step graph (one row, NVMe rows): the decode thread stages the rows after the launch and raises
                     // egflag[li]; the graph waits for it, copies the 24 rows from the pinned staging and decodes them
         DCHECK(E->eg_nvme && n == 1, "graph engram needs NVMe rows and one row");
@@ -50,7 +82,7 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
         if (E->eg_q6k) k_eg_decode_q6k<<<24, 256, 0, c.st>>>(c.d_egrows, 24, emb);
         else k_eg_decode_fp8<<<24, 256, 0, c.st>>>(c.d_egrows, 24, emb);
         linq(c, W.e_wkv, emb, EG_DIM, 1, kv, (HC + 1) * D);
-        k_eg_gate<<<dim3(1, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h);
+        k_eg_gate<<<dim3(1, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h, eg_mask);
         return;
     }
     if (E->eg_nvme) {   // lossless rows fetched from NVMe (prefetched at the start of the forward)
@@ -94,7 +126,7 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
             k_eg_decode_q6k_h<<<n * 24, 256, 0, c.st>>>(stg, n * 24, emb);
             DCK(cudaEventRecord(ev, c.st));
             linq(c, W.e_wkv, emb, EG_DIM, n, kv, (HC + 1) * D);
-            k_eg_gate<<<dim3(n, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h);
+            k_eg_gate<<<dim3(n, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h, eg_mask);
             return;
         }
         for (int i0 = 0; i0 < n; i0 += SUB) {
@@ -115,7 +147,10 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
             if (E->eg_q6k) k_eg_decode_q6k<<<m * 24, 256, 0, c.st>>>(c.d_egrows, m * 24, emb);
             else k_eg_decode_fp8<<<m * 24, 256, 0, c.st>>>(c.d_egrows, m * 24, emb);
             linq(c, W.e_wkv, emb, EG_DIM, m, kv, (HC + 1) * D);
-            k_eg_gate<<<dim3(m, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h + (size_t)i0 * HC * D);
+            // [crashfix-1218] the pure-text path leaves eg_mask == nullptr: pointer arithmetic on it is UB and hands
+            // k_eg_gate a bogus non-null mask (nullptr + i0 != nullptr) -> the kernel reads it -> IMA. Pass nullptr
+            // instead: the kernel's `mask != nullptr` check is exactly the gate-every-row (pre-mask) semantics.
+            k_eg_gate<<<dim3(m, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h + (size_t)i0 * HC * D, eg_mask ? eg_mask + i0 : nullptr);
         }
         return;
     }
@@ -160,7 +195,10 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
         k_eg_decode<<<m * 24, 256, 0, c.st>>>(c.d_egrows, c.d_egoff, c.d_egbits, m * 24, c.d_cb + 2 * 16,
                                                c.d_cb + 3 * 16, c.d_cb + 4 * 16, emb);
         linq(c, W.e_wkv, emb, EG_DIM, m, kv, (HC + 1) * D);
-        k_eg_gate<<<dim3(m, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h + (size_t)i0 * HC * D);
+        // [crashfix-1218] the pure-text path leaves eg_mask == nullptr: pointer arithmetic on it is UB and hands
+        // k_eg_gate a bogus non-null mask (nullptr + i0 != nullptr) -> the kernel reads it -> IMA. Pass nullptr
+        // instead: the kernel's `mask != nullptr` check is exactly the gate-every-row (pre-mask) semantics.
+        k_eg_gate<<<dim3(m, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h + (size_t)i0 * HC * D, eg_mask ? eg_mask + i0 : nullptr);
     }
 }
 

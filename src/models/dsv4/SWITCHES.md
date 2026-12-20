@@ -227,6 +227,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `DSV4_TEST_XCHECK` | test | 1 | `load.cuh:397` |  | test: the start-up test of 4 cards on three real ones |
 | `DSV4_THP` | internal | 2 | `load_util.cuh:219` |  |  |
 | `DSV4_TIERRESET` | internal | 2 | `main.cpp:479` | `unset` |  |
+| `DSV4_VISION_DIR` | user | 1 | `load_util.cuh:1317` | `/app/models/dsv4/vision` | [dsv4-vision] the directory of the vision tower (vision.bin + vision.json, the official image_processor's weights); read lazily on the first picture (dsv4_add_image) |
 | `DSV4_VRAM_FLOOR_MB` | user | 1 | `kv.cuh:203` |  | free VRAM per card the guard keeps (MB, 128; 0 = off) |
 | `DSV4_VRAM_STEAL_MB` | internal | 1 | `load_util.cuh:1045` |  |  |
 | `DSV4_X1A` | user | 2 | `attention.cuh:421` |  | [dsv4-200-chainA] X1a (default on since [d14-defaults], DSV4_X1A=0 = off; T4): in a decode / verify pass th... |

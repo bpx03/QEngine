@@ -324,8 +324,12 @@ static void forward(Engine* E, int s, int n) {
     static const bool emb_mt_off = env_on("DSV4_NOEMBMT");
     const int nt = n > MAXR && !emb_mt_off ? std::min(8, std::max(1, n / 256)) : 1;
     auto emb_slice = [E, s, n, nt](int t) {
-        for (int i = (int)((long)n * t / nt); i < (int)((long)n * (t + 1) / nt); i++)
-            emb_row(E, E->toks[s + i], E->h_emb + (size_t)i * D);
+        for (int i = (int)((long)n * t / nt); i < (int)((long)n * (t + 1) / nt); i++) {
+            // [dsv4-vision] a position covered by a picture's span and an image token: inject the tower's row;
+            // otherwise the table lookup as before
+            if (!image_row_at(E, s + i, E->h_emb + (size_t)i * D))
+                emb_row(E, E->toks[s + i], E->h_emb + (size_t)i * D);
+        }
     };
     std::vector<std::thread> embt;
     int ns = 1;   // slices handed to threads: 1..ns-1

@@ -50,6 +50,7 @@
 #include "kernels/drafter_i8.cuh"  // R22 [dsv4-r22-dmoe8]
 #include "sample.h"  // release prep [dsv4-rel-sample]
 #include "format_gguf_iq.h"
+#include "ds4_vision_store.h"   // [dsv4-vision] the Maya v1.2.22 ViT (namespace maya::ds4) + the QEngine store adapter (strata::ds4)
 #include "load_gguf.h"
 #include "format_gguf_xfmt.h"   // [d14-200-ud-types] gg_layer_fmt
 #include "tier_sparse.h"   // [d14-200-s1t7-wire]

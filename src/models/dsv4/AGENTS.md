@@ -28,6 +28,7 @@ One device translation unit, `engine.cu`: it includes the top-level `.cuh` piece
 | `drafter.cuh`, `drafter_spec.cuh` | DSpark draft head, verify, rollback; speculative decode |
 | `prefill_prof.h` | `DSV4_PPROF` prefill stage profile |
 | `kernels.cuh` + `kernels/` | device code by role: `kernels.cuh` includes `format*`, `hc`, `attention*`, `router`, `moe`, `head`, `steer_hc`, `drafter`, `exchange`; `engine.cu` includes `format_gguf*` (GGUF pool GEMV, fused prefill experts, gq8 pack), `tier_link`, `drafter_i8` directly |
+| `ds4_vision.cu/.cuh`, `ds4_numerics.cuh`, `ds4_vision_store.h` | image input: the vision tower ported from Project Maya v1.2.22 (namespace `maya::ds4`; patchify -> 32 ViT blocks -> rmsnorm -> aligner) + the adapter that mmaps the official `vision.bin`/`vision.json` (namespace `strata::ds4`). Lazy-loaded on the first picture (`dsv4_add_image`, `DSV4_VISION_DIR`); an encode borrows the vision card's expert-pool tail (`kVisTail`, `memory_borrow.cuh`); the prefill embedding lookup injects the tower rows (`image_row_at`, `load_util.cuh`); image tokens take no Engram gate contribution (`step_engram.cuh`) |
 | `main.cpp`, `capi.cpp`, `sample.cu/.h` | `dsv4_run` CLI; C API of `libqdsv4.so` (server); sampling over `src/common/kernels/sample.cu` |
 | `SWITCHES.md` | generated list of every env switch |
 

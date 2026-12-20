@@ -38,6 +38,24 @@ def mem_available():
 from dsv4_engine import CLib as Engine  # noqa: E402  (the ctypes wrapper lives in dsv4_engine.py: [shared-srv])
 
 
+def _image_src(part):
+    """[dsv4-vision] the image source of a content part (OpenAI image_url / Anthropic image / legacy image str):
+    a URL or base64, else None. core.request.image_part's contract, inlined to keep dsv4_app.py standalone."""
+    if not isinstance(part, dict):
+        return None
+    t = part.get("type")
+    if t == "image_url":
+        u = part.get("image_url")
+        return u.get("url") if isinstance(u, dict) else u
+    if t == "image":
+        s = part.get("source")
+        if isinstance(s, dict):  # Anthropic
+            return s.get("data") if s.get("type") == "base64" else s.get("url")
+        if isinstance(part.get("image"), str):
+            return part["image"]
+    return None
+
+
 class Server:
     def __init__(self, a, version_info=None):
         self.a = a
@@ -77,6 +95,16 @@ class Server:
         self.e = Engine(a.engine_lib, args)
         print(f"[dsv4] engine ready in {time.time() - t0:.0f} s; context {self.e.max_ctx}; sampling defaults "
               f"temperature {self.def_t} top_p {self.def_p}", flush=True)
+        # [dsv4-vision] DeepSeek-V4.1 image input runs inside the engine (dsv4_add_image, raw RGB at 14-aligned
+        # sizes): with --vision the request's images flow into the prompt as spans (ids.mm) instead of being dropped;
+        # no server-side encoder (the Qwen family's VisionEncoder stays for the Qwen family)
+        self.dsv4_vision = False
+        if a.vision:
+            if getattr(self.e, "has_vision", False):
+                self.dsv4_vision = True
+                print("[dsv4] --vision: image input on (the engine runs the vision tower; no server encoder)", flush=True)
+            else:
+                print("[dsv4] --vision ignored: the engine library has no dsv4_add_image (rebuild it)", flush=True)
         self.cur = None   # [dsv4-rel6-sched] the job whose conversation the engine holds
         self.jid = 0
         self.pfx_cache = {}   # [dsv4-rel6-xprefix] system part -> its tokens
@@ -213,6 +241,15 @@ class Server:
         if job["ttft"] is None:   # prompt
             if cancel.is_set():
                 return self.finish(job)
+            # [dsv4-vision] the engine's images are global to the handle: a job with pictures (re)sets them here, at
+            # its first prompt touch, before any prefill call reads them (the ViT runs synchronously in add_image).
+            # A text-only job leaves them alone: its prompt has no image token, so stale spans can never be read,
+            # and clearing would break an image job time-sliced in between.
+            if job.get("mm") and not job.get("imgs_fed"):
+                self.e.clear_images()
+                for (st0, w0, h0, rgb) in job["mm"]:
+                    self.e.add_image(st0, w0, h0, rgb)
+                job["imgs_fed"] = True
             self.st.prefill_start(job)
             if self.cur is not job:
                 sp = job["sampling"]
@@ -255,6 +292,10 @@ class Server:
         elif not self.activate(job):   # its K/V is gone: prefill what it has, the reply goes on from that token
             if len(ids) + len(job["out"]) + 16 > self.e.max_ctx:
                 return self.finish(job)
+            if job.get("mm"):   # [dsv4-vision] this re-prefill feeds the prompt again: another job may have cleared
+                self.e.clear_images()   # the handle's images meanwhile -- re-register (a rare path: one re-encode)
+                for (st0, w0, h0, rgb) in job["mm"]:
+                    self.e.add_image(st0, w0, h0, rgb)
             t, _ = self.e.start(ids + job["out"], True)
             self.e.set_live(job["jid"])
             self.emit_tokens(job, [t])
@@ -333,6 +374,35 @@ class Server:
             thinking = False
         prompt = C.encode(body.get("messages") or [], body.get("tools") or None, thinking=thinking, effort=effort)
         ids = self.tok.encode(prompt, add_special_tokens=False).ids
+        # [dsv4-vision] image parts in prompt order -> dsv4_chat already rendered each as the <｜deepseek_image｜>
+        # literal (one token, id 129264); expand every placeholder into its picture's span and hand the pictures over
+        # as mm = [(start, w, h, rgb), ...] (the engine's dsv4_add_image contract). The count check in dsv4_image_mm
+        # is the fail-closed gate: a wrong extraction order fails the request (400), never mis-injects.
+        mm = None
+        if self.dsv4_vision:
+            images = []
+            for m in body.get("messages") or []:
+                cont = m.get("content")
+                if isinstance(cont, list):
+                    for part in cont:
+                        if not isinstance(part, dict):
+                            continue
+                        src = _image_src(part)   # image / image_url part, in rendering order (as dsv4_chat renders it)
+                        if src is not None:
+                            images.append(src)
+                        elif part.get("type") == "tool_result" and isinstance(part.get("content"), list):
+                            for q in part["content"]:   # images inside a tool result (dsv4_chat._text renders them too)
+                                src = _image_src(q)
+                                if src is not None:
+                                    images.append(src)
+            if images:
+                from features.vision import load_image_bytes
+                try:
+                    raw = [load_image_bytes(x) for x in images]
+                except Exception as ex:   # undecodable base64 / URL not reachable: a bad request, not a server fault
+                    raise ValueError(f"image input: {ex}") from ex
+                import ds_vision_pre as dvp
+                mm, ids = dvp.image_mm(raw, ids)
         # [dsv4-rel6-xprefix] the shared part: the system message (with the tools), as tokens of this prompt
         msgs = body.get("messages") or []
         pfx = 0
@@ -358,13 +428,13 @@ class Server:
                         top_p=tp if tp > 0 else 1.0, top_k=int(body.get("top_k") or 0),
                         min_p=float(body.get("min_p") or 0.0), seed=int(body["seed"]) if body.get("seed") is not None else uuid.uuid4().int & 0xFFFFFFFF)   # review rel L2: seed 0 is a seed
         mx = int(body.get("max_completion_tokens") or body.get("max_tokens") or (self.e.max_ctx - len(ids) - 16))
-        return ids, thinking, sampling, max(1, mx), parse_stop(body.get("stop")), pfx
+        return ids, thinking, sampling, max(1, mx), parse_stop(body.get("stop")), pfx, mm
 
-    def submit(self, ids, sampling, mx, stop=None, thinking=False, tools=False, cache=True, pfx=0):
+    def submit(self, ids, sampling, mx, stop=None, thinking=False, tools=False, cache=True, pfx=0, mm=None):
         loop = asyncio.get_running_loop()
         aq = asyncio.Queue()
         cancel = threading.Event()
-        job = dict(ids=ids, pfx=pfx, sampling=sampling, max_tokens=mx, cancel=cancel, stop=stop or [], thinking=thinking, tools=tools, cache=cache,
+        job = dict(ids=ids, pfx=pfx, mm=mm, sampling=sampling, max_tokens=mx, cancel=cancel, stop=stop or [], thinking=thinking, tools=tools, cache=cache,
                    emit=lambda ev: loop.call_soon_threadsafe(aq.put_nowait, ev))
         self.st.queued(job)   # [dsv4-qetop] (before the worker can see it)
         self.q.put(job)
@@ -541,16 +611,17 @@ def build_app(s):
     @app.get("/v1/models")
     async def models():
         return {"object": "list", "data": [{"id": name, "object": "model", "owned_by": "qengine",
+                                            "input_modalities": ["text", "image"] if s.dsv4_vision else ["text"],
                                             "max_model_len": s.e.max_ctx}]}
 
     @app.post("/v1/chat/completions")
     async def chat(req: Request):
         body = await req.json()
         try:
-            ids, thinking, sampling, mx, stop, pfx = s.prepare(body)
+            ids, thinking, sampling, mx, stop, pfx, mm = s.prepare(body)
         except (ValueError, KeyError, TypeError) as ex:
             return JSONResponse({"error": {"message": str(ex), "type": "invalid_request_error"}}, status_code=400)
-        aq, cancel = s.submit(ids, sampling, mx, stop, thinking, bool(body.get("tools")), body.get("cache_prompt", True) is not False, pfx)
+        aq, cancel = s.submit(ids, sampling, mx, stop, thinking, bool(body.get("tools")), body.get("cache_prompt", True) is not False, pfx, mm)
         st = Stream(s.tok, thinking, stop)
         rid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
 
@@ -652,6 +723,10 @@ def main(argv, version_info=None):
     ap.add_argument("--engine-args", default="", help="extra engine flags (--dspark-dir, --profile, --cpu-threads ...)")
     ap.add_argument("--cache-dir", default=None)
     ap.add_argument("--no-dspark", action="store_true", help="off-switch: plain decode without the DSpark drafter")
+    ap.add_argument("--vision", type=int, default=0,
+                    help="1: image input on -- the engine runs the vision tower (dsv4_add_image, raw RGB at 14-aligned "
+                         "sizes; the tower lazy-loads on the first picture, ~320 MiB of borrowed room); no server-side "
+                         "encoder. An engine library without dsv4_add_image ignores the flag")
     ap.add_argument("--archive-gib", type=float, default=32.0,
                     help="host RAM for idle conversations (their KV state, LRU; it shrinks when MemAvailable runs low); 0 = off: "
                          "a different conversation drops the held one")
