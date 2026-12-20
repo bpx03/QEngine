@@ -191,3 +191,101 @@
 
 
 
+
+
+---
+
+## Tier 3 & Tier 4 Concurrency Hill-Climb (`C = 1..32`, Exp 6a – Exp 6h)
+
+### Hardware Concurrency Ceilings (`2 × RTX 3090 Ti` NVLink, `sm_86`, TP2)
+- **Weights/step/GPU:** `7.53 GB` → `8.33 ms` @ `904 GB/s` sustained HBM BW.
+- **KV cache/step/GPU (`nq_l = 16`, `nkv_l = 1`, GQA-16, `512 B/row` BF16):**
+  - `C = 32, ctx = 256`: `32 × 52 × 256 × 512 B = 213 MB` → **`0.24 ms`** HBM BW ceiling.
+  - `C = 32, ctx = 4096`: `32 × (39 × 2048 + 13 × 4096) × 512 B = 2.13 GB` → **`2.36 ms`** HBM BW ceiling.
+- **Tensor Core Compute (`1,116 GFLOPs` at `C = 32`):**
+  - Consumer `sm_86` BF16-FP32 TC (`mma.m16n8k16.f32.bf16`): **`~71 TFLOPS`** (50% crippled vs FP16-acc) → **`15.72 ms`** compute wall at `C = 32` (crossover `m ≈ 21.5`)!
+  - Consumer `sm_86` INT8 TC (`mma.m16n8k32.s32.s8.u8`): **`310 TOPS`** (un-crippled, 4.3× faster) → **`3.60 ms`** compute floor (crossover `m ≈ 85`), keeping `C = 32` strictly BW-bound!
+- **NVLink AllReduce (`104×/step`, `H = 6656`):** `88.6 MB` in FP32 (`1.97 ms` wire) → **`44.3 MB`** in BF16 (`0.98 ms` wire).
+
+### Exp 6-base — Single-Slot Live HTTP Multi-Tenant Baseline (`num_slots = 1`)
+- **Measured (`server/app.py`, `max_tokens = 192`, distinct prompts):**
+  - `nospec`: `C=1` `103.8 tok/s` (TTFT `48 ms`), `C=2` `103.3` (`981 ms`), `C=4` `103.0` (`2,856 ms`), `C=8` `102.7 tok/s` (TTFT p50 `6,492 ms`, max `11,916 ms`, e2e max `13.72 s`).
+  - `dflash2_b8`: `C=1` `184.3 tok/s` (TTFT `34 ms`), `C=2` `228.5` (`563 ms`), `C=4` `232.8` (`1,630 ms`), `C=8` `212.0 tok/s` (TTFT p50 `3,218 ms`, max `5,739 ms`, e2e max `6.65 s`).
+
+### Exp 6a — 32-Slot Paged Global KV Pool + Tier 3 Continuous Batching (CUDA Graphs) + Tier 4 Prefix Cache & Donor Copy (`926ba38`)
+- **Implementation:**
+  - `kMaxSlots = 32`, `kKvPageSize = 64`, auto-sized paged Global NoPE KV pool (`1,048,576` pooled tokens in `8.30 GB/GPU` BF16 or `3.50 GB/GPU` Q4-g32, alongside 32 SWA-2048 circular rings + DFlash-2).
+  - Exported all Tier 1, 2, 3 (`qe_set_concurrent`, `qe_resume`, `qe_step_batch`), Tier 4 (`qe_probe_cached`, `qe_set_prio`, `qe_num_pinned`, `qe_last_copied`, `qe_last_from_archive`), and Tier 6 (`qe_slot_info`, `qe_archive_info`, `qe_pool_counters`) CAPI symbols.
+  - Lazy per-`(B, mode)` static CUDA graphs (`B = 1..32`, greedy & top-64 sampled); fixed `k_topk_rows_pass1` `vals[8]→vals[32]` to cover full `101,376` vocab/GPU, and fixed `Engine::release` to preserve `set_prio`.
+  - SWA-safe `safe_lcp` (`ring_lo <= need_lo`) + cross-slot active-donor GPU prefix copy (`k_copy_kv_pages_bf16/q4` + SWA ring D2D copy).
+- **Verification:** `C=8` (8/8) and `C=32` (24/24 greedy + 8/8 sampled) bit-exact isolation across `>2048` SWA boundary; Tier 4 active-donor copy (`600` & `2150` tok) 6/6 exact; SWA wrap guard PASS; small-pool eviction & `NO_ROOM` PASS; zero single-slot regression (`107.0 tok/s` short, `5,482 tok/s` 4K pf).
+- **CAPI Baseline (`bench_glimmer_batch_capi.py`, median of 40 steps):**
+  - `ctx = 256`: `C=1` `105.7` (`9.46 ms`), `C=2` `184.1` (`10.83 ms`), `C=4` `362.7` (`11.04 ms`), `C=8` `685.6` (`11.67 ms`), `C=16` `1,137.1` (`14.07 ms`), `C=32` **`1,420.8 tok/s`** (`22.50 ms`, `44.4 tok/s/user`).
+  - `ctx = 4096`: `C=1` `100.8` (`9.91 ms`), `C=2` `168.7` (`11.85 ms`), `C=4` `311.5` (`12.84 ms`), `C=8` `527.4` (`15.16 ms`), `C=16` `767.8` (`20.80 ms`), `C=32` **`900.0 tok/s`** (`35.54 ms`, `28.1 tok/s/user`).
+- **Stage Profile (`C = 32, ctx = 4096`, `35.90 ms` GPU sum):** `attn_swa+glb 14.35 ms (40%)`, `mlp_gu 9.23 ms (26%)`, `mlp_down 4.28 ms (12%)`, `qkvg+o_proj+lm_head 4.58 ms (13%)`, `ar_attn+ar_mlp 3.08 ms (9%)`.
+- **Decision:** **ACCEPTED** (`926ba38`).
+
+### Exp 6b — Scalar GQA-8 Shared-KV Batched Decode Attention (*REJECTED*)
+- **Hypothesis & Result:** Assumed GQA-8 (`nq_l == nkv_l * 8`), wrote scalar shared-KV kernel. Result: `35.54 → 35.20 ms` (neutral at `C=32`, regressed at `C=8/16`). Later discovered via `config.json` that Glimmer is **GQA-16** (`num_key_value_heads = 2`, `nkv_l = 1`), so the kernel path wasn't even optimal for the real head geometry. **REJECTED & REVERTED.**
+
+### Exp 6c-carveout — 100 KB SMEM Carveout on BF16 MMA `NT=4` (*REJECTED*)
+- **Hypothesis & Result:** `cuobjdump` showed `SHARED: 25600 B > 24576 B` on `k_fq4_mma_glu_32r<4>` / `k_fq4_mma_64r_sk<4>`. Setting `cudaFuncAttributePreferredSharedMemoryCarveout = 100` yielded `22.50 → 22.56 ms` (neutral — Ampere already auto-carved SMEM; the real wall at `C=32` was consumer `sm_86`'s `71 TFLOPS` BF16-FP32 TC limit, where we were already at 91% of hardware peak!). **REJECTED & REVERTED.**
+
+### Exp 6c — Skinny `M <= 32` QAT-Native `W4A8` INT8 TC GEMM + Fused `SwiGLU` (`b5098e4`)
+- **Implementation:** `k_fq4_w4a8_32<OUT_F32, GLU>` (`128` threads, `BM=32`, `NST=3` pipelined `cp.async` + `ldmatrix` + `mma.m16n8k32.s8.u8`, `310 TOPS` un-crippled INT8 TC on `sm_86`) for `B >= 17` (`GLIMMER_BATCH_W4A8_MIN=17`, leaving `B <= 16` on lossless BF16 MMA which is faster below the crossover).
+  - Sub-variant `Exp 6c-v3` (`BN=64` GLU + `SPLIT_K=2..4` FP32 `atomicAdd`) regressed (`19.53 → 19.68 ms` @ 256, `31.72 → 32.14 ms` @ 4K) → **REJECTED**; kept `BN=128` GLU + `BN=64` non-GLU (`sk=1`).
+- **Verification:** `compute-sanitizer --tool racecheck`: **0 hazards, 0 errors, 0 warnings**; 32/32 bit-exact slot consistency with deterministic prefill.
+- **Metrics (`C = 32`):**
+  - `ctx = 256`: `22.50 → 19.53 ms` (**`1,420.8 → 1,638.4 tok/s`, `+15.3%`**, `51.2 tok/s/user`).
+  - `ctx = 4096`: `35.54 → 31.72 ms` (**`900.0 → 1,009.3 tok/s`, `+12.1%`**, `31.5 tok/s/user`).
+- **Decision:** **ACCEPTED** (`b5098e4`).
+
+### Exp 6d — BF16 P2P AllReduce in Batched Decode (`0653d79`)
+- **Implementation:** Added device-side P2P barrier to `k_sandwich_add_norm_bf16` and routed `o_proj`/`mlp_down` at `B >= 17` through `fq4_w4a8_32_gemm_bf16`, halving 104× NVLink payload from `88.6 → 44.3 MB` at `C = 32`.
+- **Verification:** 32/32 bit-exact output match.
+- **Metrics (`C = 32`):**
+  - `ctx = 256`: `19.53 → 17.91 ms` (**`-1.62 ms`, `1,638.4 → 1,788.3 tok/s`, `+9.1%`**, `55.9 tok/s/user`).
+  - `ctx = 4096`: `31.72 → 30.27 ms` (**`-1.45 ms`, `1,009.3 → 1,057.2 tok/s`, `+4.7%`**, `33.0 tok/s/user`).
+- **Decision:** **ACCEPTED** (`0653d79`).
+
+### Exp 6e — GQA-16 Tensor Core (`mma_m16n8k16`) Shared-KV Batched Decode Attention (`20e9208`)
+- **Root-Cause Breakthrough:** `config.json` confirmed `num_key_value_heads = 2` (`nkv_l = 1`, `nq_l = 16` → **16:1 GQA**). All 16 Q heads fill `M = 16` of `mma_m16n8k16` at 100% tile utilization with **16× less KV HBM traffic** (`34.1 GB → 2.13 GB` at `C=32, 4K`), zero `warp_sum` shuffles, 16× fewer softmax rescales, overlapped softmax + V HBM loads, and **`REG:125 STACK:0 LOCAL:0`** (`22.3 KB` SMEM).
+- **Verification:** `C=8` (8/8) and `C=32` (24/24 greedy + 8/8 sampled) bit-exact isolation PASS.
+- **Metrics (40-step median, `attn_swa+glb` dropped `14.35 → 3.75 ms` = `3.83×`!):**
+  - `ctx = 256, C = 32`: `17.91 → 16.88 ms` (**`1,788.3 → 1,896.2 tok/s`, `+6.0%`**, `59.3 tok/s/user`).
+  - `ctx = 4096, C = 8`: `15.15 → 12.78 ms` (**`527.3 → 625.9 tok/s`, `+18.7%`**, `78.2 tok/s/user`).
+  - `ctx = 4096, C = 16`: `20.72 → 15.23 ms` (**`771.8 → 1,047.4 tok/s`, `+35.7%`**, `65.5 tok/s/user`).
+  - `ctx = 4096, C = 32`: `30.27 → 19.60 ms` (**`-10.67 ms`, `1,057.2 → 1,632.0 tok/s`, `+54.4%`**, `51.0 tok/s/user`).
+  - 4K-vs-256 attention delta at `C=32` is now **`2.72 ms`** (78% of the `2.12 ms` HBM BW ceiling!).
+- **Decision:** **ACCEPTED** (`20e9208`).
+
+### Exp 6f — 64-Thread `BN=32` W4A8 GEMM (`k_fq4_w4a8_32x32`) (*REJECTED*)
+- **Hypothesis & Result:** Doubling CTAs (`104 → 208` for `mlp_down`/`o_proj`, `72 → 144` for `qkvg`) via 2-warp `BN=32` regressed (`16.88 → 17.16 ms` @ 256, `19.60 → 19.92 ms` @ 4K) due to 2× `sA` re-reads and lower per-CTA warp latency hiding. **REJECTED & REVERTED.**
+
+### Exp 6g — `qe_prefill_multi` Batched Prefill + Q4-g32 GQA-16 MMA Decode Attention (`6a8ec25`)
+- **Implementation:**
+  - `qe_prefill_multi`: packs up to `2048` tokens from `n` concurrent prefilling prompts into one W4A8 prefill batch (reusing verified FA2 `attn_prefill_d128` per segment, automatically invoked by `server/core/generator.py`).
+  - `k_attn_dec_gqa16_mma_q4` (`REG:125 STACK:0`): brings the same 4× GQA-16 Tensor Core decode attention speedup to `GLIMMER_KV4=1` (`1,606.7 tok/s` at `C=32, ctx=4096` in just `3.50 GB/GPU` KV for 1M pooled tokens!).
+- **Verification:** `12/12` exact 12-token match vs serial prefill.
+- **Burst Prefill Metrics (32 simultaneous prompts):**
+  - `32 ×  64` (`2,048` tok): `875.4 → 358.0 ms` (**`2,340 → 5,721 tok/s`, `2.45×`**).
+  - `32 × 128` (`4,096` tok): `1,001.7 → 704.6 ms` (**`4,089 → 5,813 tok/s`, `1.42×`**).
+  - `32 × 256` (`8,192` tok): `1,733.2 → 1,407.6 ms` (**`4,727 → 5,820 tok/s`, `1.23×`**).
+- **Decision:** **ACCEPTED** (`6a8ec25`).
+
+### Exp 6h — Fused BF16 P2P Sandwich AR + W4A8 EO-Quant (`k_sandwich_add_norm_bf16_w4a8`, `2249c57`)
+- **Implementation:** Fused `k_quant_x_fq4_eo` directly into `k_sandwich_add_norm_bf16` (16 warps × 2 passes = 26 groups of 256, emitting `w4a8_xq`/`x_sc`/`x_gsum` straight from registers), eliminating `103` kernel launches and ~88 MB of `xn` HBM/L2 round-trips per step at `B >= 17`.
+- **Verification:** 32/32 bit-exact output match.
+- **Final CAPI Steady-State Concurrency Sweep (`bench_glimmer_batch_capi.py`, 40-step median):**
+  - `ctx = 256` (greedy): `C=1` `105.7`, `C=2` `183.2`, `C=4` `362.1`, `C=8` `680.2`, `C=16` `1,162.7` (`13.78 ms`), **`C=32` `1,916.3 tok/s` (`16.70 ms`, `59.9 tok/s/user`)** (`1,875.7 tok/s` sampled `temp=0.7`).
+  - `ctx = 4096` (greedy): `C=1` `100.4`, `C=2` `176.7`, `C=4` `343.3`, `C=8` `627.4`, `C=16` `1,046.2` (`15.27 ms`), **`C=32` `1,642.5 tok/s` (`19.49 ms`, `51.3 tok/s/user`)**.
+- **Decision:** **ACCEPTED** (`2249c57`).
+
+### Final Live HTTP Multi-Tenant Summary (`server/app.py`, `max_tokens = 192`, `2 × RTX 3090 Ti`)
+
+| Workload | `C = 1` | `C = 2` | `C = 4` | `C = 8` | `C = 16` | **`C = 32`** |
+|---|---:|---:|---:|---:|---:|---:|
+| **`nospec` BEFORE (`num_slots=1`)** | `103.8` (`48ms`) | `103.3` (`981ms`) | `103.0` (`2856ms`) | `102.7` (`6492ms`) | ~103 *(queued)* | ~103 *(queued)* |
+| **`nospec` AFTER (`num_slots=32`)** | **`103.0`** (`64ms`) | **`174.8`** (`122ms`) | **`318.8`** (`202ms`) | **`606.6`** (`170ms`) | **`971.8`** (`189ms`) | **`1,477.3 tok/s`** (`384ms` TTFT, `54.8`/user, `3.96s` e2e) |
+| **`dflash2_b8` AFTER (`slots=32`)** | **`219.5` e2e / `232.8` gen** (`54ms`) | **`175.0`** (`113ms`) | **`326.5`** (`128ms`) | **`605.0`** (`173ms`) | **`966.8`** (`196ms`) | **`1,521.5 tok/s`** (`350ms` TTFT, `55.0`/user, `3.93s` e2e) |
+| **`tier4_shared_1k` (`in~1587`, `50.8K` tot)** | **`99.8`** (`76ms` vs `391ms` cold) | — | **`291.1`** (`445ms`) | **`579.9`** (`258ms`) | **`896.0`** (`395ms`) | **`1,223.2 tok/s`** (`686ms` TTFT vs ~9.5s cold, `47.7`/user) |
