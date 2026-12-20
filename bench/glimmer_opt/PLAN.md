@@ -101,3 +101,16 @@
   - `16K` bench (3-rep median): `B=16` **`247.7 tok/s`** (`2.73×` vs `90.8 tok/s` no-spec).
 - **Oracle Verification:** Decode `m=6` **`KL = 7.47e-6`** (`17.6915` vs `17.6915` exact!), Prefill `m=16` `KL = 5.89e-5`, exact top-5.
 - **Decision:** **ACCEPTED.** Commit Exp 3b and move to Lever 4 (Prefill Tensor Core FlashAttention-2 + BF16 AR + W4A8 TC).
+
+### Exp 4a — Tensor Core FlashAttention-2 Prefill (`D = 128`, `mma.m16n8k16`, SWA-2048 + Global + Fused Gate)
+- **Date:** 2026-12-20
+- **Hypothesis:** Scalar prefill attention was `177.8 ms` (`34.3%`) of 4K prefill and `>50%` of 16K prefill. A register-tiled BF16 Tensor Core FA2 kernel (`Br=64, Bc=32, 4 warps, 27.6 KB smem, 0 spills, 3 blocks/SM`, zero smem for S/P, `max_abs_err = 1.1e-5` vs scalar) cuts attention by 6.7×–8.6×.
+- **Metrics (median of 7 reps short/4K, 3 reps 16K):**
+  - `4K` prefill: **`2,111.8 → 3,115.5 tok/s` (`+47.5%` vs Exp 2b, `+64.5%` vs baseline `1,893.6`)**!
+  - `16K` prefill: **`1,499.0 → 2,897.3 tok/s` (`+93.3%` vs Exp 2b, `+108.9%` vs baseline `1,386.8`)**! `gen_hash = ca000080e46c9d67` (EXACT!)
+  - `short`: prefill `1,513.9 tok/s`, decode `104.4 tok/s`, `gen_hash = bceb8e7eafd34b1a` (EXACT!)
+- **Stage Profile Delta (`m = 1024` chunk):**
+  - `attn_swa(39)`: **`123.93 → 19.59 ms` (`6.33×` faster)**
+  - `attn_glb(13)`: **`53.89 → 7.06 ms` (`7.63×` faster)**
+  - Remaining prefill breakdown (`362.0 ms`): GEMMs `252.6 ms` (`70%`), `ar_attn + ar_mlp` **`66.7 ms` (`18.5%`)**, `attn_swa+glb` `26.6 ms` (`7.3%`), `attn_prep` `13.0 ms` (`3.6%`).
+- **Decision:** **ACCEPTED.** Commit Exp 4a and attack `ar_attn + ar_mlp` (66.7 ms) + dequant amortization in Exp 4b.
