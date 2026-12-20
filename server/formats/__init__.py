@@ -27,6 +27,7 @@ _REGISTRY = {  # name -> "module:class"
     "dsml": "formats.dsml:DsmlFormat",
     "harmony": "formats.harmony:HarmonyFormat",
     "inkling": "formats.inkling:InklingFormat",
+    "muse_glimmer": "formats.muse_glimmer:MuseGlimmerFormat",
 }
 _LOADED = {}
 
@@ -59,6 +60,8 @@ def of_profile(prof):
         return get("inkling")
     if getattr(prof, "is_dsv4", False):
         return get("dsml")
+    if getattr(prof, "is_glimmer", False):
+        return get("muse_glimmer")
     return get("qwen")
 
 

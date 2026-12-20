@@ -334,3 +334,21 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/models/glm/engine.cu AND NOT WIN32)
   target_link_libraries(qglm PRIVATE CUDA::cudart CUDA::cuda_driver CUDA::cublas)
   set_source_files_properties(src/models/glm/tier_lane.cpp PROPERTIES COMPILE_OPTIONS "-O3;-mtune=znver4")
 endif()
+
+# Meta Muse Glimmer 1.5 (30B INT4 fractional_q4 g256) engine: build/libqglimmer.so + build/glimmer_run
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/models/glimmer/engine.cu AND NOT WIN32)
+  find_package(CUDAToolkit REQUIRED COMPONENTS cublas)
+  add_library(qglimmer_obj OBJECT src/models/glimmer/engine.cu src/common/load_safetensors.cpp
+              src/common/kernels/watchdog.cu src/common/build_id.cpp)
+  target_include_directories(qglimmer_obj PRIVATE src ${CMAKE_BINARY_DIR}/gen)
+  target_link_libraries(qglimmer_obj PRIVATE CUDA::cudart CUDA::cuda_driver CUDA::cublas)
+  add_dependencies(qglimmer_obj qe_build_id)
+
+  add_library(qglimmer SHARED src/models/glimmer/capi.cpp $<TARGET_OBJECTS:qglimmer_obj>)
+  add_executable(glimmer_run src/models/glimmer/main.cpp $<TARGET_OBJECTS:qglimmer_obj>)
+  foreach(t qglimmer glimmer_run)
+    target_include_directories(${t} PRIVATE src ${CMAKE_BINARY_DIR}/gen)
+    target_link_libraries(${t} PRIVATE CUDA::cudart CUDA::cuda_driver CUDA::cublas)
+    add_dependencies(${t} qe_build_id)
+  endforeach()
+endif()

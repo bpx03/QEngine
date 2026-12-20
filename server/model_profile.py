@@ -108,6 +108,16 @@ FAMILIES = {
         # whole pool (idle slots go to the RAM store, busy ones keep their reply room)
         max_ctx="model",
     ),
+    "glimmer": dict(
+        served_name="muse-glimmer-1.5-30b-qengine",
+        mtp_k=0,
+        split="", lib="build/libqglimmer.so", vision=False,
+        prefill_chunk_idle=1024,
+        drop_empty_turns=False, merge_system=False,
+        tool_format="muse_glimmer",
+        own_template=True,
+        seg_mark="<|start|>",
+    ),
     "qwen38-flash-next": dict(
         served_name="qwen3.8-flash-next-qengine",
         mtp_k=3,                  # best k 2..4 at c=1 (measured)
@@ -153,7 +163,8 @@ class Profile:
         self.family = ("qwen38-flash-next" if self.model_type.startswith("qwen4_exp") else
                        "glm53-flash" if self.model_type.startswith("glm5_next") else
                        "gptoss" if self.model_type == "gpt_oss" else
-                       "inkling" if self.model_type.startswith("inkling2") else "qwen38-27b")
+                       "inkling" if self.model_type.startswith("inkling2") else
+                       "glimmer" if self.model_type.startswith("muse_glimmer") else "qwen38-27b")
         # [qwen4-35b] Qwen4-35B-A3B (qwen4_moe): the Flash-Next engine compiled with its dims (libqflash_q35.so); the
         # Flash family's server behaviour, its own library, name, card split and chat template (reasoning efforts
         # xhigh / high / low / off, a system line per effort)
@@ -195,10 +206,21 @@ class Profile:
     def is_flash(self):
         return self.family == "qwen38-flash-next"
 
+    @property
+    def is_glimmer(self):
+        return self.family == "glimmer"
+
     def sampling(self, thinking, temperature=None, top_p=None, top_k=None, min_p=None, presence_penalty=None):
         """Server defaults of one mode for requests without them: command line > the model card's for this mode. An
         explicit 0 is a value (top_k 0: no top-k cut; top_p 0: greedy, Job.begin_start); only None takes the default."""
         c = CARD_SAMPLING[bool(thinking)]
+        if self.family == "glimmer":  # Muse Glimmer 1.5 card: temperature 1.0, top_p 0.95, top_k 64
+            t0, p0, k0 = self.gen.get("temperature"), self.gen.get("top_p"), self.gen.get("top_k")
+            return {"temperature": float(temperature if temperature is not None else (t0 if t0 is not None else 1.0)),
+                    "top_p": float(top_p if top_p is not None else (p0 if p0 is not None else 0.95)),
+                    "top_k": int(top_k if top_k is not None else (k0 if k0 is not None else 64)),
+                    "min_p": float(min_p if min_p is not None else 0.0),
+                    "presence_penalty": float(presence_penalty if presence_penalty is not None else 0.0)}
         if self.family == "gptoss":   # OpenAI's recommendation for gpt-oss (generation_config.json has no values)
             t0, p0 = self.gen.get("temperature"), self.gen.get("top_p")
             return {"temperature": float(temperature if temperature is not None else (t0 if t0 is not None else 1.0)),
@@ -344,9 +366,11 @@ def merge_leading_system(messages):
 #   when: f(value, args) -> True when the value matters at all (default: always)
 # The README feature matrix (public README "Feature matrix") and list the same facts.
 
-Q27, QFN, DSV4, GLM, GPTOSS, INK = "qwen38-27b", "qwen38-flash-next", "dsv4", "glm53-flash", "gptoss", "inkling"
+Q27, QFN, DSV4, GLM, GPTOSS, INK, GLIMMER = (
+    "qwen38-27b", "qwen38-flash-next", "dsv4", "glm53-flash", "gptoss", "inkling", "glimmer"
+)
 MODEL_NAMES = {Q27: "Qwen3.8-27B", QFN: "Qwen3.8-Flash-Next", DSV4: "DeepSeek-V4.1-Flash", GLM: "GLM-5.3-Flash",
-               GPTOSS: "gpt-oss-120B", INK: "Inkling-2-Mini"}
+               GPTOSS: "gpt-oss-120B", INK: "Inkling-2-Mini", GLIMMER: "Muse-Glimmer-1.5-30B"}
 ALL = frozenset(MODEL_NAMES)
 QWEN = frozenset({Q27, QFN})
 
@@ -429,7 +453,7 @@ FLAGS = {
 }
 
 # environment variables of an engine's own namespace: set for another model, they have no effect
-ENV_OWNERS = (("QE_DSV4_", DSV4), ("FLASH_", QFN), ("GLM_", GLM), ("GPTOSS_", GPTOSS), ("DSV4_", DSV4), ("INK_", INK))
+ENV_OWNERS = (("QE_DSV4_", DSV4), ("FLASH_", QFN), ("GLM_", GLM), ("GPTOSS_", GPTOSS), ("DSV4_", DSV4), ("INK_", INK), ("GLIMMER_", GLIMMER))
 # read by the server itself or by more than one engine (never warned by the prefix rule)
 # (FLASH_FATAL_BT: the fatal-signal handler of src/gpu_diag.h, installed by every engine's C API since issue #83)
 ENV_SERVER = frozenset({"FLASH_PAR_FALLBACK", "FLASH_DISK_CACHE", "FLASH_DISK_CACHE_GB", "QE_DSV4_LEGACY", "FLASH_FATAL_BT"})
@@ -511,7 +535,7 @@ COMMON = {
 }
 
 # [common-names] the most conversations each engine is built for (DSV4 has no limit of its own)
-SEATS_MAX = {QFN: 32, GPTOSS: 16, INK: 16, GLM: 64, DSV4: 64}
+SEATS_MAX = {QFN: 32, GPTOSS: 16, INK: 16, GLM: 64, DSV4: 64, GLIMMER: 1}
 COMM_PATHS = ("auto", "p2p", "pull", "push", "ce", "host")  # (comm_select_path, src/common/kernels/comm_probe.cuh)
 
 
