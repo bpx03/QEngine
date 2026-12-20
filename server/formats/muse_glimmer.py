@@ -7,9 +7,12 @@ The model emits one or more messages separated by `<|eom|>` and ending with `<|e
   <|start|>assistant to=FUNC<|message|><atem:function_calls>...</atem:function_calls><|eom|>
   <|start|>assistant to=user<|message|>ANSWER<|eot|>
 """
+import ctypes
 import html
 import json
 import re
+
+import numpy as np
 
 from content_markers import OUT_MARK, mark, unmark
 from formats.base import ChatFormat
@@ -255,6 +258,254 @@ def parse_calls(tool_text, tools=None):
     return calls
 
 
+def stop_spans(text_mk):
+    """Content body (start, end) spans in text_mk where client stop sequences may match, plus whether
+    text_mk ends inside an open content body. Never matches inside `to=self` reasoning or tool calls."""
+    spans, u, n = [], 0, len(text_mk)
+    while u < n:
+        m = text_mk.find(MSG, u)
+        if m < 0:
+            # No header tag yet; if plain unheaded text (e.g. raw json_schema), treat as content once non-header
+            if u == 0 and OUT_MARK not in text_mk and not text_mk.lstrip().startswith("to="):
+                return [(0, n)], True
+            return spans, False
+        kind = _recipient_kind(text_mk[u:m])
+        b = m + len(MSG)
+        e = min((x for x in (text_mk.find(t, b) for t in (EOM, EOT, START)) if x >= 0), default=-1)
+        if kind == "content":
+            spans.append((b, n if e < 0 else e))
+        if e < 0:
+            return spans, kind == "content"
+        if text_mk.startswith(EOM, e):
+            u = e + len(EOM)
+        elif text_mk.startswith(EOT, e):
+            u = e + len(EOT)
+        else:
+            u = e
+    return spans, False
+
+
+def answer_start(text_mk):
+    """Offset where client stop sequences may begin matching (first content body), else None."""
+    spans, _ = stop_spans(text_mk)
+    return spans[0][0] if spans else None
+
+
+class LogprobTrack:
+    """Tracks whether the latest emitted token belongs to a `to=user` / `to=commentary` content body."""
+
+    def __init__(self, tok):
+        self.tok = tok
+        self.start = tok.token_to_id("<|start|>")
+        self.msg = tok.token_to_id("<|message|>")
+        self.eom = tok.token_to_id("<|eom|>")
+        self.eot = tok.token_to_id("<|eot|>")
+        self.state = "hdr"
+        self.kind = "content"
+        self.hdr = []
+        self.last_content = False
+
+    def feed(self, t):
+        t = int(t)
+        if self.state == "body":
+            if t in (self.eom, self.eot, self.start):
+                self.state = "hdr"
+                self.hdr = []
+                self.last_content = False
+            else:
+                self.last_content = (self.kind == "content")
+            return self.last_content
+        if t == self.msg:
+            hdr_s = self.tok.decode(self.hdr, skip_special_tokens=False)
+            self.kind = _recipient_kind(hdr_s)
+            self.state = "body"
+            self.hdr = []
+            self.last_content = False
+            return False
+        self.hdr.append(t)
+        # Raw unheaded output (e.g. json_schema) has no header tags
+        if len(self.hdr) == 1:
+            s0 = self.tok.decode([t], skip_special_tokens=False)
+            if t not in (self.start, self.eom, self.eot) and not s0.lstrip().startswith(("to", "assistant")):
+                self.state = "body"
+                self.kind = "content"
+                self.last_content = True
+                return True
+        self.last_content = False
+        return False
+
+
+def _mask_of(ids, words):
+    m = np.zeros(words, np.uint32)
+    for t in ids:
+        if t is not None and 0 <= t < 32 * words:
+            m[t >> 5] |= np.uint32(1 << (t & 31))
+    return m
+
+
+def _all_but(ids, words):
+    m = np.full(words, 0xFFFFFFFF, np.uint32)
+    for t in ids:
+        if t is not None and 0 <= t < 32 * words:
+            m[t >> 5] &= np.uint32(~(1 << (t & 31)) & 0xFFFFFFFF)
+    return m
+
+
+class MuseGlimmerTier:
+    """tool_choice on Muse Glimmer 1.5 (server/features/tool_choice.py's Tier interface).
+
+    Prompt ends with `<|start|>assistant`. Assistant turns consist of messages:
+      - reasoning: ` to=self<|message|>...<|eom|>`
+      - answer:    `[<|start|>assistant] to=user<|message|>...<|eot|>`
+      - tool call: `[<|start|>assistant] to=NAME<|message|><atem:function_calls>\\n<atem:invoke name="NAME">\\n...`
+    """
+
+    def __init__(self, tok, think_ids, eos, im_start):
+        self.tok = tok
+        self.start = tok.token_to_id("<|start|>")
+        self.message = tok.token_to_id("<|message|>")
+        self.eom = tok.token_to_id("<|eom|>")
+        self.eot = tok.token_to_id("<|eot|>")
+        self.ok = None not in (self.start, self.message, self.eom, self.eot)
+        self.eos = set(eos)
+        self.blocked_think = {self.start, self.eot, *self.eos}
+        self._tries = {}
+        self._masks = {}
+
+    def enc(self, s):
+        return self.tok.encode(s, add_special_tokens=False).ids
+
+    def none_ids(self):
+        return []  # multi-token `to=<tool>` headers; enforced via MuseGlimmerToolMatcher
+
+    def _call_header(self, lead, name):
+        base = f'{lead} to={name}<|message|><atem:function_calls>\n<atem:invoke name="{name}">\n'
+        h = self.enc(base)
+        for tail in ('<atem:parameter name="x">v</atem:parameter>\n', '</atem:invoke>\n'):
+            f = self.enc(base + tail)
+            k = 0
+            while k < len(h) and k < len(f) and h[k] == f[k]:
+                k += 1
+            h = h[:k]
+        return h
+
+    def headers(self, mode, names, first):
+        key = (mode, tuple(names), first)
+        t = self._tries.get(key)
+        if t is None:
+            lead = "" if first else "<|start|>assistant"
+            root = {}
+
+            def add(toks, kind):
+                node = root
+                for x in toks:
+                    node = node.setdefault(x, {})
+                node[None] = kind
+
+            if mode == "none":
+                add(self.enc(lead + " to=self<|message|>"), "body")
+                add(self.enc(lead + " to=user<|message|>"), "body")
+            else:
+                if first:
+                    add(self.enc(lead + " to=self<|message|>"), "body")
+                for n in names:
+                    add(self._call_header(lead, n), "free")
+            if len(self._tries) > 256:
+                self._tries.clear()
+            t = self._tries[key] = root
+        return t
+
+    def body_mask(self, mode, words):
+        m = self._masks.get((mode, words))
+        if m is None:
+            blocked = [self.start] if mode == "none" else [self.start, self.eot, *self.eos]
+            m = _all_but(blocked, words)
+            self._masks[(mode, words)] = m
+        return m
+
+    def matcher(self, spec, opens_in_think):
+        mode = "none" if spec["mode"] == "none" else "required"
+        return MuseGlimmerToolMatcher(self, mode, spec.get("names") or [])
+
+
+class MuseGlimmerToolMatcher:
+    """Header-trie + body automaton for Muse Glimmer tool_choice (llguidance matcher interface)."""
+
+    def __init__(self, tier, mode, names):
+        self.t, self.mode, self.names = tier, mode, names
+        self.state, self.node = "hdr", tier.headers(mode, names, True)
+        self.hist, self.error = [], None
+
+    def _step(self, tok):
+        st, node = self.state, self.node
+        if st == "free":
+            return st, node
+        if st == "body":
+            if tok == self.t.start or (self.mode != "none" and (tok == self.t.eot or tok in self.t.eos)):
+                return None
+            if tok == self.t.eom:
+                return "hdr", self.t.headers(self.mode, self.names, False)
+            return st, node
+        nxt = node.get(tok)
+        if nxt is None:
+            return None
+        if None in nxt and len(nxt) == 1:
+            return (nxt[None], None)
+        return "hdr", nxt
+
+    def consume_token(self, tok):
+        r = self._step(int(tok))
+        if r is None:
+            self.error = f"tool_choice: token {tok} not allowed in state {self.state}"
+            return False
+        self.hist.append((self.state, self.node))
+        if len(self.hist) > 1024:
+            del self.hist[:-512]
+        self.state, self.node = r
+        return True
+
+    def rollback(self, n):
+        if n > len(self.hist):
+            raise ValueError(f"tool_choice: rollback of {n} tokens, only {len(self.hist)} kept")
+        for _ in range(n):
+            self.state, self.node = self.hist.pop()
+        self.error = None
+
+    def compute_ff_tokens(self):
+        out, node = [], self.node
+        if self.state != "hdr":
+            return out
+        while node is not None and len(node) == 1 and None not in node:
+            (tok, node), = node.items()
+            out.append(tok)
+        return out
+
+    def unsafe_compute_mask_ptr(self, ptr, nbytes):
+        words = nbytes // 4
+        if self.state == "hdr":
+            m = _mask_of([t for t in self.node if t is not None], words)
+        elif self.state == "body":
+            m = self.t.body_mask(self.mode, words)
+        else:
+            m = _all_but([], words)
+        ctypes.memmove(ptr, m.ctypes.data, words * 4)
+
+    def is_stopped(self):
+        return False
+
+    def is_accepting(self):
+        return self.mode == "none" or self.state == "free"
+
+    def is_error(self):
+        return self.error is not None
+
+    def get_error(self):
+        return self.error or ""
+
+    def released(self):
+        return self.state == "free" or (self.state == "hdr" and self.node.get(None) == "free")
+
+
 class MuseGlimmerFormat(ChatFormat):
     name = "muse_glimmer"
     Parser = MuseGlimmerParser
@@ -263,6 +514,9 @@ class MuseGlimmerFormat(ChatFormat):
     CALL_TEXT = True
     VALUE_TAGS = ("<atem:parameter", "</atem:parameter>")
     CALL_ENDS = ("</atem:invoke>", "</atem:function_calls>")
+
+    def tier(self):
+        return MuseGlimmerTier
 
     def render(self, gen, r_msgs, r_tools, kw, guard, guard_think):
         return gen.tmpl.render(r_msgs, r_tools, **effort(kw))

@@ -74,6 +74,10 @@ public:
     int64_t pool_tokens() const;
     int can_admit(int n) const;
     void set_limit(int slot, int tokens);
+    void set_ignore_eos(int slot, bool on);
+    void set_no_lookup(int slot, bool off);
+    void set_lookahead(bool on);
+    double warmup(int modes);
 
     void set_sampling(const SamplingCfg& s);
     void set_penalty(float presence, float frequency, const int* seed, int n);
@@ -97,6 +101,7 @@ public:
     void set_concurrent(bool on);
     void resume(int slot);
     int step();  // single-slot step (current slot; returns next token id or < 0)
+    int spec_step_out(int* out);  // Tier 0/8 CAPI step: writes 1..k+1 tokens to out, returns count
     void step_batch(const int* slots, int n, int* out, int* cnt);
     void release(int slot);
 
@@ -110,6 +115,26 @@ public:
     // Tier 6: Monitoring
     void slot_info(int slot, long long out[7]) const;
     void pool_counters(long long out[6]) const;
+
+    // Tier 7: Stops
+    void watch_stops(int slot, bool on);
+    void set_no_ahead(int slot, bool on);
+    int drafts(int slot, int* out) const;
+    int trim(int slot, int pos);
+
+    // Tier 8: Grammar, Tool-Choice, Force/Ban/Bias, Cut-After, Logprobs
+    uint32_t* mask_buffer(int slot);
+    int32_t* spec_io(int slot);
+    void constrain(int slot, bool on);
+    int constrained(int slot) const;
+    int force(int slot, const int* ids, int n);
+    void ban_tokens(int slot, const int* ids, int n);
+    int logit_bias(int slot, const int* ids, const float* vals, int n);
+    int cut_after(int slot, int tok);
+    void logits_capture(int slot, bool on);
+    int logits_read(int slot, int row, float* out) const;
+    int logits_batched(int slot);
+    int logits_top(int slot, int row, int* ids, float* vals, double* lse) const;
 
     int last_reused() const { return last_reused_; }
     int last_slot() const { return last_slot_; }

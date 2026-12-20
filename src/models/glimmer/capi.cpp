@@ -58,15 +58,16 @@ void qe_set_penalty(void* e, float presence, float frequency, const int* seed, i
     static_cast<glimmer::Engine*>(e)->set_penalty(presence, frequency, seed, n);
 }
 
+void qe_set_no_lookup(void* e, int slot, int off) {
+    static_cast<glimmer::Engine*>(e)->set_no_lookup(slot, off != 0);
+}
+
 int qe_start3(void* e, const int* ids, int n, int /*k*/, unsigned long long affinity, int hint) {
     return static_cast<glimmer::Engine*>(e)->start(ids, n, nullptr, (uint64_t)affinity, hint);
 }
 
 int qe_spec_step(void* e, int* out) {
-    int tok = static_cast<glimmer::Engine*>(e)->step();
-    if (tok < 0) return 0;
-    out[0] = tok;
-    return 1;
+    return static_cast<glimmer::Engine*>(e)->spec_step_out(out);
 }
 
 int qe_last_reused(void* e) {
@@ -108,6 +109,18 @@ int qe_can_admit(void* e, int n) {
 
 void qe_set_limit(void* e, int slot, int tokens) {
     static_cast<glimmer::Engine*>(e)->set_limit(slot, tokens);
+}
+
+void qe_set_ignore_eos(void* e, int slot, int on) {
+    static_cast<glimmer::Engine*>(e)->set_ignore_eos(slot, on != 0);
+}
+
+double qe_warmup(void* e, int modes) {
+    return static_cast<glimmer::Engine*>(e)->warmup(modes);
+}
+
+void qe_set_lookahead(void* e, int on) {
+    static_cast<glimmer::Engine*>(e)->set_lookahead(on != 0);
 }
 
 void qe_reset(void* e) {
@@ -202,6 +215,72 @@ void qe_archive_info(void* /*e*/, double* out) {
 
 void qe_pool_counters(void* e, long long* out) {
     static_cast<glimmer::Engine*>(e)->pool_counters(out);
+}
+
+// ======================================================= TIER 7: stops
+void qe_watch_stops(void* e, int slot, int on) {
+    static_cast<glimmer::Engine*>(e)->watch_stops(slot, on != 0);
+}
+
+void qe_set_no_ahead(void* e, int slot, int on) {
+    static_cast<glimmer::Engine*>(e)->set_no_ahead(slot, on != 0);
+}
+
+int qe_drafts(void* e, int slot, int* out) {
+    return static_cast<glimmer::Engine*>(e)->drafts(slot, out);
+}
+
+int qe_trim(void* e, int slot, int pos) {
+    return static_cast<glimmer::Engine*>(e)->trim(slot, pos);
+}
+
+// ======================================================= TIER 8: grammar, tool-choice, bias, logprobs
+unsigned* qe_mask_buffer(void* e, int slot) {
+    return static_cast<glimmer::Engine*>(e)->mask_buffer(slot);
+}
+
+int* qe_spec_io(void* e, int slot) {
+    return static_cast<glimmer::Engine*>(e)->spec_io(slot);
+}
+
+void qe_constrain(void* e, int slot, int on) {
+    static_cast<glimmer::Engine*>(e)->constrain(slot, on != 0);
+}
+
+int qe_constrained(void* e, int slot) {
+    return static_cast<glimmer::Engine*>(e)->constrained(slot);
+}
+
+int qe_force(void* e, int slot, const int* ids, int n) {
+    return static_cast<glimmer::Engine*>(e)->force(slot, ids, n);
+}
+
+void qe_ban_tokens(void* e, int slot, const int* ids, int n) {
+    static_cast<glimmer::Engine*>(e)->ban_tokens(slot, ids, n);
+}
+
+int qe_logit_bias(void* e, int slot, const int* ids, const float* vals, int n) {
+    return static_cast<glimmer::Engine*>(e)->logit_bias(slot, ids, vals, n);
+}
+
+int qe_cut_after(void* e, int slot, int tok) {
+    return static_cast<glimmer::Engine*>(e)->cut_after(slot, tok);
+}
+
+void qe_logits_capture(void* e, int slot, int on) {
+    static_cast<glimmer::Engine*>(e)->logits_capture(slot, on != 0);
+}
+
+int qe_logits_read(void* e, int slot, int row, float* out) {
+    return static_cast<glimmer::Engine*>(e)->logits_read(slot, row, out);
+}
+
+int qe_logits_batched(void* e, int slot) {
+    return static_cast<glimmer::Engine*>(e)->logits_batched(slot);
+}
+
+int qe_logits_top(void* e, int slot, int row, int* ids, float* vals, double* lse) {
+    return static_cast<glimmer::Engine*>(e)->logits_top(slot, row, ids, vals, lse);
 }
 
 }  // extern "C"

@@ -278,7 +278,8 @@ class Generator:
         self.tool_choice_noted = False  # the first request whose required / named tool_choice is not enforced
         # [tool-choice-ban] tool_choice none through the engine's static token ban (no constrained path); QE_TOOL_BAN=0:
         # the mask path as before (off-switch)
-        self.tool_ban = self.tool_tier is not None and self.engine.has("qe_ban_tokens") and env_int("QE_TOOL_BAN", 1) != 0
+        self.tool_ban = (self.tool_tier is not None and bool(self.tool_tier.none_ids())
+                         and self.engine.has("qe_ban_tokens") and env_int("QE_TOOL_BAN", 1) != 0)
         # [q4-tc-batch] tool_choice required / named replies that open inside <think>: the thinking under the static ban
         # (the think state's blocked tokens) instead of a constrained slot, the engine cuts a step at the model's own
         # </think> (qe_cut_after), then the call header goes to qe_force; the slot stays in the batched step with its

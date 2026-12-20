@@ -289,3 +289,37 @@
 | **`nospec` AFTER (`num_slots=32`)** | **`103.0`** (`64ms`) | **`174.8`** (`122ms`) | **`318.8`** (`202ms`) | **`606.6`** (`170ms`) | **`971.8`** (`189ms`) | **`1,477.3 tok/s`** (`384ms` TTFT, `54.8`/user, `3.96s` e2e) |
 | **`dflash2_b8` AFTER (`slots=32`)** | **`219.5` e2e / `232.8` gen** (`54ms`) | **`175.0`** (`113ms`) | **`326.5`** (`128ms`) | **`605.0`** (`173ms`) | **`966.8`** (`196ms`) | **`1,521.5 tok/s`** (`350ms` TTFT, `55.0`/user, `3.93s` e2e) |
 | **`tier4_shared_1k` (`in~1587`, `50.8K` tot)** | **`99.8`** (`76ms` vs `391ms` cold) | — | **`291.1`** (`445ms`) | **`579.9`** (`258ms`) | **`896.0`** (`395ms`) | **`1,223.2 tok/s`** (`686ms` TTFT vs ~9.5s cold, `47.7`/user) |
+
+
+---
+
+## Phase A: Tier 7 (Stops) + Tier 8 (Grammar, Tool-Choice, Force, Ban, Logit Bias, Cut-After, Logprobs) + `qe_warmup`
+
+**Goal:** Full Tier 7 + Tier 8 + `qe_warmup` feature parity with QEngine's Qwen4 engine, with **zero speed regression** on the unconstrained `C=1..32` CUDA-graphed fast path.
+
+### Implemented
+- **GPU Kernels (`src/models/glimmer/kernels.cuh` Section 16):**
+  - `apply_mask_row`: per-row uint32 bitmask masking (`-FLT_MAX` for disallowed tokens).
+  - `apply_sparse_bias_ban`: sparse per-token logit bias and `-100` ban (respecting grammar masks-win precedence).
+  - `logits_lse_rows`: exact `double`-precision per-row log-sum-exp over local TP vocab shard for batched logprobs.
+- **Engine & C API (`src/models/glimmer/engine.h`, `engine.cu`, `capi.cpp`):**
+  - **Tier 1 optional:** `qe_warmup` (pre-captures `B = 1, 2, 4, 8, 16, 32` greedy/sampling CUDA graphs in `~0.30s` with clean post-warmup state), `qe_set_ignore_eos`, `qe_set_no_lookup`, `qe_set_lookahead`.
+  - **Tier 7 (`stops`):** `qe_watch_stops`, `qe_set_no_ahead`, `qe_drafts`, SWA-2048-safe `qe_trim` (exact prefix rollback + reuse on follow-up turns).
+  - **Tier 8 (`grammar` + `logprobs` + optional singles):** `qe_mask_buffer`, `qe_spec_io` (constrained multi-draft verify `1..8` rows/step via `qe_spec_step` -> `spec_step_out`), `qe_constrain`/`qe_constrained`, `qe_force` (keeps slot in `step_batch` graphs), `qe_ban_tokens` (up to 7 static bans), `qe_logit_bias` (boosts, `-100` bans, invalid input refusal, masks-win precedence), `qe_cut_after`, `qe_logits_capture`/`qe_logits_read`, and `qe_logits_batched`/`qe_logits_top` (exact double LSE across TP2 shards, `FLASH_LP_CHECK=1` verified).
+  - **Zero-regression gating:** `decode_batch_step` keeps its static `batch_graph[B][mode]` completely untouched when `!any_special`; solo DFlash-2 automatically yields when any Tier 7/8 modifier is active on the slot.
+- **Server Muse Glimmer Format Support (`server/formats/muse_glimmer.py`, `server/core/job.py`, `server/core/generator.py`):**
+  - Added `MuseGlimmerTier` + `MuseGlimmerToolMatcher` for `tool_choice` (`none`, `required`, and named tool calls) matching Glimmer's `to=<name><|message|><atem:function_calls>` header syntax.
+  - Added `stop_spans`, `answer_start`, and `LogprobTrack` so client `stop` sequences and OpenAI `logprobs.content` apply strictly to user-facing content bodies (never firing inside `to=self` reasoning or tool-call blocks).
+
+### Verification & Regression Results
+- **Direct C API (`9/9` PASS):** all Tier 1–4, 6–8 cap groups detected (`bias_mode="full"`), `qe_warmup(3)` in `0.30s`, grammar masks + multi-draft verify (greedy & sampled), `logit_bias` boost/ban/refusal/masks-win, `qe_ban_tokens`, `qe_force` inside `C=4 step_batch`, `qe_cut_after`, `qe_logits_top` vs full-row `logsumexp` (`max |diff| = 3.55e-15`), `qe_trim` prefix reuse (`44/48` tokens).
+- **Live HTTP `server/app.py` with `FLASH_LP_CHECK=1` (ALL PASS):**
+  - Strict `response_format: json_schema` solo + concurrent `C=8` mixed batch (4 JSON schema + 4 plain).
+  - `tool_choice: "none"`, `tool_choice: "required"`, and named `tool_choice` (`get_time`).
+  - `logit_bias` (`-100` ban and `+30` boost).
+  - `logprobs: true, top_logprobs: 5` under `C=4` concurrent batch (`0` `FLASH_LP_CHECK` mismatches, `max |diff| = 3.55e-15`).
+  - `stop: ["5"]` cleanly ignored `to=self` reasoning and cut content at `'1, 2, 3, 4,'`.
+- **Unit tests:** `test_glimmer_format.py` (extended with `stop_spans`, `LogprobTrack`, `MuseGlimmerTier`), `test_toolcall_parse.py`, `test_parser_chunks.py` (`31,128` chunkings), `test_sched.py` — all PASS.
+- **Zero speed regression (`bench_glimmer_batch_capi.py`, `2 × RTX 3090 Ti` BF16 Global KV):**
+  - `C=1 ctx=256`: `105.5 tok/s` (`9.48 ms`) | `C=32 ctx=256`: **`1,912.5 tok/s`** (`16.73 ms`, baseline `1,916.3`)
+  - `C=1 ctx=4096`: `100.7 tok/s` (`9.91 ms`) | `C=32 ctx=4096`: **`1,644.2 tok/s`** (`19.46 ms`, baseline `1,642.5`)

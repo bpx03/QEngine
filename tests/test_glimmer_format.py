@@ -6,7 +6,16 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "server"))
 
 from content_markers import mark
-from formats.muse_glimmer import MuseGlimmerFormat, effort, parse_calls, prepare
+from formats.muse_glimmer import (
+    LogprobTrack,
+    MuseGlimmerFormat,
+    MuseGlimmerTier,
+    answer_start,
+    effort,
+    parse_calls,
+    prepare,
+    stop_spans,
+)
 
 START, MSG, EOM, EOT = (mark(t) for t in ("<|start|>", "<|message|>", "<|eom|>", "<|eot|>"))
 
@@ -81,7 +90,70 @@ def test_effort_and_prepare():
     assert msgs[1]["tool_calls"][0]["function"]["arguments"] == {"a": 1}
 
 
+def test_stop_spans_and_answer_start():
+    # Stop strings must never match inside `to=self` reasoning or tool-call blocks
+    txt = (
+        f" to=self{MSG}Count: 1, 2, 3, 4, 5{EOM}"
+        f"{START}assistant to=user{MSG}1, 2, 3, 4, 5"
+    )
+    spans, tail = stop_spans(txt)
+    assert tail is True
+    assert len(spans) == 1
+    assert txt[spans[0][0]:spans[0][1]] == "1, 2, 3, 4, 5"
+    assert answer_start(txt) == spans[0][0]
+
+    # Reasoning-only prefix has no content span yet
+    only_think = f" to=self{MSG}1, 2, 3, 4, 5"
+    assert stop_spans(only_think) == ([], False)
+    assert answer_start(only_think) is None
+
+    # Tool-call body is excluded from stop spans
+    with_tool = (
+        f" to=self{MSG}think{EOM}"
+        f'{START}assistant to=get_weather{MSG}<atem:function_calls>\n'
+        f'<atem:invoke name="get_weather"><atem:parameter name="city">NYC</atem:parameter></atem:invoke>'
+        f"</atem:function_calls>{EOM}"
+    )
+    assert stop_spans(with_tool) == ([], False)
+
+    # Raw unheaded JSON schema output counts as content
+    raw_json = '{"city": "Tokyo"}'
+    assert stop_spans(raw_json) == ([(0, len(raw_json))], True)
+
+
+def test_tool_tier_and_logprob_track():
+    tok_path = "/mnt/infer/models/muse-glimmer-1.5-30b-int4/tokenizer.json"
+    if not os.path.exists(tok_path):
+        return
+    from tokenizers import Tokenizer
+    tok = Tokenizer.from_file(tok_path)
+
+    # LogprobTrack: only `to=user` / `to=commentary` body tokens return True
+    tr = LogprobTrack(tok)
+    seq = tok.encode(
+        " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>hello world<|eot|>",
+        add_special_tokens=False,
+    ).ids
+    kept = [tok.decode([t], skip_special_tokens=False) for t in seq if tr.feed(t)]
+    assert "".join(kept) == "hello world", f"unexpected logprob tokens: {kept}"
+
+    # MuseGlimmerTier: required/named forces header after optional `to=self`
+    tier = MuseGlimmerTier(tok, None, [tok.token_to_id("<|eot|>")], tok.token_to_id("<|start|>"))
+    assert tier.ok and tier.none_ids() == []
+    m = tier.matcher({"mode": "required", "names": ["get_time"]}, opens_in_think=False)
+    for t in tok.encode(" to=self<|message|>thinking...<|eom|>", add_special_tokens=False).ids:
+        assert m.consume_token(t), f"failed on think token {t}"
+    assert not m.released()
+    ff = m.compute_ff_tokens()
+    assert len(ff) >= 10
+    for t in ff:
+        assert m.consume_token(t)
+    assert m.released() and m.is_accepting()
+
+
 if __name__ == "__main__":
     test_streaming_and_tools()
     test_effort_and_prepare()
+    test_stop_spans_and_answer_start()
+    test_tool_tier_and_logprob_track()
     print("test_glimmer_format: ALL PASSED")

@@ -208,6 +208,13 @@ class Job:
         real <tool_call> and all that follows."""
         g = self.gen
         ti = g.think_ids
+        if getattr(getattr(g, "profile", None), "is_glimmer", False):
+            if getattr(self, "lp_gl", None) is None:
+                from formats import muse_glimmer
+                self.lp_gl = muse_glimmer.LogprobTrack(g.tok)
+            if not self.lp_gl.feed(t):
+                return None
+            return self.lp_entry(t, warn=False)
         if getattr(ti, "harmony", False):  # [srv-gptoss-think] entries for the final channel's body tokens only
             if getattr(self, "lp_hs", None) is None:
                 self.lp_hs = ti.tracker(self.ids)
@@ -352,6 +359,8 @@ class Job:
         elif getattr(getattr(g, "profile", None), "is_gptoss", False):  # harmony: client stops match the final channel only (stop_from)
             self.answer_at = None
         elif getattr(getattr(g, "profile", None), "is_inkling", False):  # Inkling: the content messages only (stop_from)
+            self.answer_at = None
+        elif getattr(getattr(g, "profile", None), "is_glimmer", False):  # Muse Glimmer: content bodies only (stop_from)
             self.answer_at = None
         elif self.tc is not None and getattr(getattr(g, "profile", None), "is_dsv4", False):
             # DSV4 (dsv4_app's [dsv4-srv-stop] rule): client stops match the answer only, never the reasoning
@@ -701,6 +710,10 @@ class Job:
             from formats import inkling
             self.answer_at = inkling.answer_start(self.text_mk)   # [ink-srv-capi] the body of the latest content message
             return self.answer_at
+        if self.answer_at is None and getattr(getattr(self.gen, "profile", None), "is_glimmer", False):
+            from formats import muse_glimmer
+            self.answer_at = muse_glimmer.answer_start(self.text_mk)
+            return self.answer_at
         if self.answer_at is None and getattr(getattr(self.gen, "profile", None), "is_gptoss", False):
             i = self.text_mk.rfind(mark("<|channel|>") + "final")  # [srv-gptoss] the answer = the final message's body
             j = self.text_mk.find(mark("<|message|>"), i) if i >= 0 else -1
@@ -733,6 +746,10 @@ class Job:
         elif getattr(getattr(self.gen, "profile", None), "is_inkling", False):
             from formats import inkling  # [ink-srv-review-fix] L5: content bodies only (no later reasoning, no tool-call JSON)
             spans, tail = inkling.stop_spans(self.text_mk)
+            spans = [(u, v) for u, v in spans if v > a] or [(a, a)]
+        elif getattr(getattr(self.gen, "profile", None), "is_glimmer", False):
+            from formats import muse_glimmer
+            spans, tail = muse_glimmer.stop_spans(self.text_mk)
             spans = [(u, v) for u, v in spans if v > a] or [(a, a)]
         a = max(sent, a)  # (the text in front of the answer goes out with what follows)
         found = [p for u, v in spans for p in (t.find(x, max(u, a), v) for x in self.stops) if p >= 0]

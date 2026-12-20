@@ -113,6 +113,15 @@ struct Worker {
     int* d_page_table = nullptr;    // [num_slots * max_pages] global KV page table
     ValIdx* h_argmax_pin = nullptr; // [kMaxSlots] pinned host readback
     ValIdx* h_topk_pin = nullptr;   // [kMaxSlots * kTopKMax] pinned host readback
+    int mask_words = 0;
+    uint32_t* d_mask = nullptr;     // [kMaxSlots * mask_words] Tier 8 grammar bitmask
+    double* d_lse = nullptr;        // [kMaxSlots] Tier 8 batched logprobs LSE
+    double* h_lse_pin = nullptr;    // [kMaxSlots] pinned host LSE readback
+    ValIdx* h_raw_topk_pin = nullptr;  // [kMaxSlots * kTopKMax] pinned raw top-k for batched logprobs
+    int* d_bias_ids = nullptr;      // dynamic sparse bias/ban token ids
+    float* d_bias_vals = nullptr;   // dynamic sparse bias/ban values
+    int d_bias_cap = 0;
+    float* h_raw_logits_pin = nullptr; // lazy [kMaxSlots * v_l] pinned raw logits capture
     uint32_t* p2p_ready = nullptr;  // [kP2pSlots] device P2P barrier flags
     cudaGraphExec_t batch_graph[kMaxSlots + 1][2] = {};
     int batch_graph_topk[kMaxSlots + 1] = {};
@@ -252,9 +261,28 @@ struct Worker {
         if (h_bargs) cudaFreeHost(h_bargs);
         if (h_argmax_pin) cudaFreeHost(h_argmax_pin);
         if (h_topk_pin) cudaFreeHost(h_topk_pin);
+        if (h_lse_pin) cudaFreeHost(h_lse_pin);
+        if (h_raw_topk_pin) cudaFreeHost(h_raw_topk_pin);
+        if (h_raw_logits_pin) cudaFreeHost(h_raw_logits_pin);
+        if (d_bias_ids) cudaFree(d_bias_ids);
+        if (d_bias_vals) cudaFree(d_bias_vals);
         if (cublas) cublasDestroy(cublas);
         if (stream) cudaStreamDestroy(stream);
         for (void* p : allocs) cudaFree(p);
+    }
+
+    void ensure_bias_cap(int need) {
+        if (need <= d_bias_cap) return;
+        if (d_bias_ids) cudaFree(d_bias_ids);
+        if (d_bias_vals) cudaFree(d_bias_vals);
+        d_bias_cap = std::max(need, 256);
+        CUDA_CHECK(cudaMalloc(&d_bias_ids, (size_t)d_bias_cap * sizeof(int)));
+        CUDA_CHECK(cudaMalloc(&d_bias_vals, (size_t)d_bias_cap * sizeof(float)));
+    }
+
+    void ensure_raw_logits_pin() {
+        if (h_raw_logits_pin) return;
+        CUDA_CHECK(cudaHostAlloc(&h_raw_logits_pin, (size_t)kMaxSlots * v_l * sizeof(float), cudaHostAllocPortable));
     }
 
     struct RowSlice {
@@ -433,6 +461,11 @@ struct Worker {
         CUDA_CHECK(cudaHostAlloc(&h_bargs, sizeof(BatchArgs), cudaHostAllocPortable));
         CUDA_CHECK(cudaHostAlloc(&h_argmax_pin, kMaxSlots * sizeof(ValIdx), cudaHostAllocPortable));
         CUDA_CHECK(cudaHostAlloc(&h_topk_pin, kMaxSlots * kTopKMax * sizeof(ValIdx), cudaHostAllocPortable));
+        mask_words = (cfg->vocab + 31) / 32;
+        d_mask = (uint32_t*)dalloc((size_t)kMaxSlots * mask_words * sizeof(uint32_t));
+        d_lse = (double*)dalloc((size_t)kMaxSlots * sizeof(double));
+        CUDA_CHECK(cudaHostAlloc(&h_lse_pin, kMaxSlots * sizeof(double), cudaHostAllocPortable));
+        CUDA_CHECK(cudaHostAlloc(&h_raw_topk_pin, kMaxSlots * kTopKMax * sizeof(ValIdx), cudaHostAllocPortable));
         p2p_ready = (uint32_t*)dalloc(kP2pSlots * sizeof(uint32_t));
         CUDA_CHECK(cudaMemsetAsync(p2p_ready, 0, kP2pSlots * sizeof(uint32_t), stream));
         resid = (float*)dalloc((size_t)kGlimmerChunk * H * sizeof(float));
@@ -705,6 +738,32 @@ struct SlotState {
     SamplingCfg samp;
     std::mt19937_64 rng{42};
     std::unordered_map<int, int> rep_counts;
+
+    // Tier 7: Stops & lookahead flags
+    bool watch_stops = false;
+    bool no_ahead = false;
+    bool ignore_eos = false;
+    bool no_lookup = false;
+
+    // Tier 8: Grammar, tool-choice, force, ban, logit_bias, cut_after, logprobs
+    bool constrained = false;
+    uint32_t* h_mask = nullptr;    // pinned [8][mask_words]
+    int32_t* h_spec_io = nullptr;  // pinned [32]
+    std::vector<int> force_ids;
+    size_t force_pos = 0;
+    std::vector<int> banned_ids;
+    std::vector<int> bias_ids;
+    std::vector<float> bias_vals;
+    int cut_after_tok = -1;
+    bool capture_logits = false;
+    bool logits_batched = false;
+    int captured_rows = 0;
+    std::vector<std::vector<float>> captured_logits;
+    int top_rows = 0;
+    int top_n[8] = {};
+    int top_ids[8][kTopKMax] = {};
+    float top_vals[8][kTopKMax] = {};
+    double top_lse[8] = {};
 };
 
 struct Engine::Impl {
@@ -919,6 +978,239 @@ struct Engine::Impl {
             cv.notify_all();
             for (auto& t : threads) t.join();
         }
+        for (auto& S : slots) {
+            if (S.h_mask) cudaFreeHost(S.h_mask);
+            if (S.h_spec_io) cudaFreeHost(S.h_spec_io);
+        }
+    }
+
+    static void clear_req_mods(SlotState& S) {
+        S.watch_stops = false;
+        S.no_ahead = false;
+        S.ignore_eos = false;
+        S.no_lookup = false;
+        S.constrained = false;
+        S.force_ids.clear();
+        S.force_pos = 0;
+        S.banned_ids.clear();
+        S.bias_ids.clear();
+        S.bias_vals.clear();
+        S.cut_after_tok = -1;
+        S.capture_logits = false;
+        S.logits_batched = false;
+        S.captured_rows = 0;
+        S.top_rows = 0;
+        if (S.h_spec_io) std::memset(S.h_spec_io, 0, 32 * sizeof(int32_t));
+    }
+
+    static bool slot_needs_special(const SlotState& S) {
+        return S.constrained || !S.banned_ids.empty() || !S.bias_ids.empty() ||
+               S.capture_logits || S.logits_batched;
+    }
+
+    static bool mask_allows_unbanned(const uint32_t* mask_row, int vocab,
+                                     const std::vector<int>& bias_ids,
+                                     const std::vector<float>& bias_vals,
+                                     const std::vector<int>& banned_ids) {
+        std::vector<int> bans;
+        bans.reserve(banned_ids.size() + 8);
+        for (int id : banned_ids) bans.push_back(id);
+        for (size_t i = 0; i < bias_ids.size(); i++) {
+            if (bias_vals[i] <= -100.0f) bans.push_back(bias_ids[i]);
+        }
+        if (bans.empty()) return true;
+        std::sort(bans.begin(), bans.end());
+        bans.erase(std::unique(bans.begin(), bans.end()), bans.end());
+        const int nwords = (vocab + 31) / 32;
+        size_t bi = 0;
+        for (int w = 0; w < nwords; w++) {
+            uint32_t bits = mask_row[w];
+            if (w == nwords - 1 && (vocab & 31)) {
+                bits &= (1u << (vocab & 31)) - 1u;
+            }
+            if (!bits) continue;
+            while (bi < bans.size() && (bans[bi] >> 5) < w) bi++;
+            while (bi < bans.size() && (bans[bi] >> 5) == w) {
+                bits &= ~(1u << (bans[bi] & 31));
+                bi++;
+            }
+            if (bits) return true;
+        }
+        return false;
+    }
+
+    struct PreparedLogitMods {
+        int n_rows = 0;
+        int row_slots[kMaxSlots] = {};
+        int mask_rows[kMaxSlots] = {};
+        int bias_off[kMaxSlots] = {};
+        int bias_cnt[kMaxSlots] = {};
+        bool apply_bans[kMaxSlots] = {};
+        bool any_capture = false;
+        bool any_lpb = false;
+        std::vector<int> h_bias_ids;
+        std::vector<float> h_bias_vals;
+    };
+
+    PreparedLogitMods prepare_logit_mods(const int* row_slots, const int* mask_rows, int n_rows, int vocab) const {
+        PreparedLogitMods pm;
+        pm.n_rows = n_rows;
+        for (int b = 0; b < n_rows; b++) {
+            const int s = row_slots[b];
+            pm.row_slots[b] = s;
+            pm.mask_rows[b] = mask_rows ? mask_rows[b] : 0;
+            const SlotState& S = slots[s];
+            if (S.capture_logits) pm.any_capture = true;
+            if (S.logits_batched) pm.any_lpb = true;
+            pm.bias_off[b] = (int)pm.h_bias_ids.size();
+            if (!S.bias_ids.empty() || !S.banned_ids.empty()) {
+                // Deduplicate (banned_ids take precedence as -100.0f ban)
+                if (S.banned_ids.empty()) {
+                    for (size_t i = 0; i < S.bias_ids.size(); i++) {
+                        pm.h_bias_ids.push_back(S.bias_ids[i]);
+                        pm.h_bias_vals.push_back(S.bias_vals[i]);
+                    }
+                } else {
+                    for (size_t i = 0; i < S.bias_ids.size(); i++) {
+                        int id = S.bias_ids[i];
+                        bool is_ban = std::find(S.banned_ids.begin(), S.banned_ids.end(), id) != S.banned_ids.end();
+                        if (!is_ban) {
+                            pm.h_bias_ids.push_back(id);
+                            pm.h_bias_vals.push_back(S.bias_vals[i]);
+                        }
+                    }
+                    for (int id : S.banned_ids) {
+                        pm.h_bias_ids.push_back(id);
+                        pm.h_bias_vals.push_back(-100.0f);
+                    }
+                }
+            }
+            pm.bias_cnt[b] = (int)pm.h_bias_ids.size() - pm.bias_off[b];
+            if (pm.bias_cnt[b] > 0 && S.constrained && S.h_mask) {
+                const uint32_t* mptr = S.h_mask + (size_t)pm.mask_rows[b] * workers[0]->mask_words;
+                pm.apply_bans[b] = mask_allows_unbanned(mptr, vocab, S.bias_ids, S.bias_vals, S.banned_ids);
+            } else {
+                pm.apply_bans[b] = true;
+            }
+        }
+        return pm;
+    }
+
+    void apply_logits_stage(Worker& w, const PreparedLogitMods& pm, bool any_sampled, int k_use, bool use_pinned_out) {
+        const int n_rows = pm.n_rows;
+        if (pm.any_capture) {
+            w.ensure_raw_logits_pin();
+            for (int b = 0; b < n_rows; b++) {
+                if (slots[pm.row_slots[b]].capture_logits) {
+                    CUDA_CHECK(cudaMemcpyAsync(w.h_raw_logits_pin + (size_t)b * w.v_l,
+                                               w.logits + (size_t)b * w.v_l,
+                                               (size_t)w.v_l * sizeof(float),
+                                               cudaMemcpyDeviceToHost, w.stream));
+                }
+            }
+        }
+        if (pm.any_lpb) {
+            logits_lse_rows(w.logits, w.v_l, n_rows, w.d_lse, w.stream);
+            CUDA_CHECK(cudaMemcpyAsync(w.h_lse_pin, w.d_lse, (size_t)n_rows * sizeof(double),
+                                       cudaMemcpyDeviceToHost, w.stream));
+            topk_local_rows(w.logits, w.v_l, w.v_b, n_rows, kTopKMax,
+                            w.d_topk_tmp, w.d_topk_out, w.stream);
+            CUDA_CHECK(cudaMemcpyAsync(w.h_raw_topk_pin, w.d_topk_out,
+                                       (size_t)n_rows * kTopKMax * sizeof(ValIdx),
+                                       cudaMemcpyDeviceToHost, w.stream));
+        }
+
+        if (!pm.h_bias_ids.empty()) {
+            const int tot = (int)pm.h_bias_ids.size();
+            w.ensure_bias_cap(tot);
+            CUDA_CHECK(cudaMemcpyAsync(w.d_bias_ids, pm.h_bias_ids.data(),
+                                       (size_t)tot * sizeof(int), cudaMemcpyHostToDevice, w.stream));
+            CUDA_CHECK(cudaMemcpyAsync(w.d_bias_vals, pm.h_bias_vals.data(),
+                                       (size_t)tot * sizeof(float), cudaMemcpyHostToDevice, w.stream));
+        }
+
+        for (int b = 0; b < n_rows; b++) {
+            const SlotState& S = slots[pm.row_slots[b]];
+            float* row_logits = w.logits + (size_t)b * w.v_l;
+            if (S.constrained && S.h_mask) {
+                uint32_t* dm = w.d_mask + (size_t)b * w.mask_words;
+                CUDA_CHECK(cudaMemcpyAsync(dm, S.h_mask + (size_t)pm.mask_rows[b] * w.mask_words,
+                                           (size_t)w.mask_words * sizeof(uint32_t),
+                                           cudaMemcpyHostToDevice, w.stream));
+                apply_mask_row(row_logits, w.v_l, w.v_b, dm, w.stream);
+            }
+            if (pm.bias_cnt[b] > 0) {
+                apply_sparse_bias_ban(row_logits, w.v_l, w.v_b,
+                                      w.d_bias_ids + pm.bias_off[b],
+                                      w.d_bias_vals + pm.bias_off[b],
+                                      pm.bias_cnt[b], pm.apply_bans[b], w.stream);
+            }
+        }
+
+        if (!any_sampled) {
+            argmax_local_rows(w.logits, w.v_l, w.v_b, n_rows, w.d_argmax, w.stream);
+            CUDA_CHECK(cudaMemcpyAsync(use_pinned_out ? w.h_argmax_pin : w.h_argmax,
+                                       w.d_argmax, (size_t)n_rows * sizeof(ValIdx),
+                                       cudaMemcpyDeviceToHost, w.stream));
+        } else {
+            topk_local_rows(w.logits, w.v_l, w.v_b, n_rows, k_use,
+                            w.d_topk_tmp, w.d_topk_out, w.stream);
+            CUDA_CHECK(cudaMemcpyAsync(use_pinned_out ? w.h_topk_pin : w.h_topk,
+                                       w.d_topk_out, (size_t)n_rows * k_use * sizeof(ValIdx),
+                                       cudaMemcpyDeviceToHost, w.stream));
+        }
+    }
+
+    void finalize_logits_host(const PreparedLogitMods& pm, int vocab) {
+        if (!pm.any_capture && !pm.any_lpb) return;
+        const int ng = (int)workers.size();
+        for (int b = 0; b < pm.n_rows; b++) {
+            SlotState& S = slots[pm.row_slots[b]];
+            S.captured_rows = 0;
+            S.top_rows = 0;
+        }
+        for (int b = 0; b < pm.n_rows; b++) {
+            SlotState& S = slots[pm.row_slots[b]];
+            if (S.capture_logits) {
+                int cr = S.captured_rows++;
+                if ((int)S.captured_logits.size() <= cr) S.captured_logits.resize(cr + 1);
+                S.captured_logits[cr].resize(vocab);
+                for (int r = 0; r < ng; r++) {
+                    const Worker& w = *workers[r];
+                    std::memcpy(S.captured_logits[cr].data() + w.v_b,
+                                w.h_raw_logits_pin + (size_t)b * w.v_l,
+                                (size_t)w.v_l * sizeof(float));
+                }
+            }
+            if (S.logits_batched) {
+                int tr = S.top_rows++;
+                if (tr < 8) {
+                    double m = -1e300;
+                    for (int r = 0; r < ng; r++) m = std::max(m, workers[r]->h_lse_pin[b]);
+                    double s = 0.0;
+                    for (int r = 0; r < ng; r++) s += std::exp(workers[r]->h_lse_pin[b] - m);
+                    S.top_lse[tr] = m + std::log(s);
+
+                    std::vector<ValIdx> merged;
+                    merged.reserve(ng * kTopKMax);
+                    for (int r = 0; r < ng; r++) {
+                        const ValIdx* base = workers[r]->h_raw_topk_pin + (size_t)b * kTopKMax;
+                        for (int j = 0; j < kTopKMax; j++) {
+                            if (base[j].idx >= 0) merged.push_back(base[j]);
+                        }
+                    }
+                    std::sort(merged.begin(), merged.end(), [](const ValIdx& a, const ValIdx& b) {
+                        return (a.val != b.val) ? (a.val > b.val) : (a.idx < b.idx);
+                    });
+                    int cnt = std::min((int)merged.size(), kTopKMax);
+                    S.top_n[tr] = cnt;
+                    for (int j = 0; j < cnt; j++) {
+                        S.top_ids[tr][j] = merged[j].idx;
+                        S.top_vals[tr][j] = merged[j].val;
+                    }
+                }
+            }
+        }
     }
 
     uint32_t next_ar_seq() {
@@ -928,7 +1220,7 @@ struct Engine::Impl {
     }
 
     void forward_chunk(const Config& cfg, bool p2p, int slot, const int* ids, int m, int pos0,
-                       bool need_logits, DebugDump* dbg) {
+                       bool need_logits, DebugDump* dbg, int n_logit_rows = 1) {
         const int ng = (int)workers.size();
         const int H = cfg.hidden;
         const int start_buf = ar_buf;
@@ -937,6 +1229,14 @@ struct Engine::Impl {
         const SlotState& S = slots[slot];
         const bool do_dfl_tap = (drafter_loaded && slot == dfl_owner_slot);
         const int end_target = S.prefilling ? S.pf_target : (pos0 + m);
+        const int nl = need_logits ? std::clamp(n_logit_rows, 1, std::min(m, 8)) : 0;
+        const bool use_pm = need_logits && (slot_needs_special(S) || nl > 1);
+        PreparedLogitMods pm;
+        if (use_pm) {
+            int rslots[8], mrows[8];
+            for (int j = 0; j < nl; j++) { rslots[j] = slot; mrows[j] = j; }
+            pm = prepare_logit_mods(rslots, mrows, nl, cfg.vocab);
+        }
         auto wall_t0 = std::chrono::steady_clock::now();
 
         if (dbg) {
@@ -1210,21 +1510,27 @@ struct Engine::Impl {
 
             if (need_logits) {
                 tic();
-                const bf16* x_last = w.xn + (size_t)(m - 1) * H;
-                if (use_w4a8 >= 2) {
-                    w.w4a8_quant(x_last, 1, H);
+                const bf16* x_tail = w.xn + (size_t)(m - nl) * H;
+                if (nl == 1 && use_w4a8 >= 2) {
+                    w.w4a8_quant(x_tail, 1, H);
                     fq4_w4a8_gemm_f32(w.lm_head, w.w4a8_xq, w.w4a8_xsc, w.w4a8_xgsum, w.logits, 1, w.stream);
                 } else {
-                    fq4_gemv(w.lm_head, x_last, H, w.logits, w.v_l, 1, w.stream);
+                    fq4_gemv(w.lm_head, x_tail, H, w.logits, w.v_l, nl, w.stream);
                 }
-                logits_softcap(w.logits, w.v_l, cfg.output_multiplier, cfg.final_logit_softcapping, w.stream);
+                logits_softcap(w.logits, (size_t)nl * w.v_l,
+                               cfg.output_multiplier, cfg.final_logit_softcapping, w.stream);
 
                 if (dbg) {
-                    CUDA_CHECK(cudaMemcpyAsync(dbg->logits_last.data() + w.v_b, w.logits,
+                    CUDA_CHECK(cudaMemcpyAsync(dbg->logits_last.data() + w.v_b,
+                                               w.logits + (size_t)(nl - 1) * w.v_l,
                                                (size_t)w.v_l * sizeof(float), cudaMemcpyDeviceToHost, w.stream));
                 }
 
-                if (S.samp.temperature <= 0.0f) {
+                if (use_pm) {
+                    const bool sampled = (S.samp.temperature > 0.0f);
+                    const int k_use = (S.samp.top_k > 0 && S.samp.top_k <= kTopKMax) ? S.samp.top_k : kTopKMax;
+                    apply_logits_stage(w, pm, sampled, k_use, false);
+                } else if (S.samp.temperature <= 0.0f) {
                     argmax_local(w.logits, w.v_l, w.v_b, w.d_argmax, w.stream);
                     CUDA_CHECK(cudaMemcpyAsync(&w.h_argmax[0], w.d_argmax, sizeof(ValIdx),
                                                cudaMemcpyDeviceToHost, w.stream));
@@ -1243,6 +1549,8 @@ struct Engine::Impl {
                 CUDA_CHECK(cudaEventDestroy(pe1));
             }
         });
+
+        if (use_pm) finalize_logits_host(pm, cfg.vocab);
 
         if (prof) {
             prof->wall_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_t0).count();
@@ -1272,9 +1580,20 @@ struct Engine::Impl {
         const uint32_t step_seq = dev_p2p ? next_ar_seq() : 0;
 
         int last_rows[kMaxSlots];
+        int last_slots[kMaxSlots];
         int n_last = 0;
+        bool any_last_special = false;
         for (const auto& sg : segs) {
-            if (sg.is_last && n_last < kMaxSlots) last_rows[n_last++] = sg.row0 + sg.take - 1;
+            if (sg.is_last && n_last < kMaxSlots) {
+                last_rows[n_last] = sg.row0 + sg.take - 1;
+                last_slots[n_last] = sg.slot;
+                if (slot_needs_special(slots[sg.slot])) any_last_special = true;
+                n_last++;
+            }
+        }
+        PreparedLogitMods pm;
+        if (n_last > 0 && any_last_special) {
+            pm = prepare_logit_mods(last_slots, nullptr, n_last, cfg.vocab);
         }
 
         run_all([&](int r) {
@@ -1460,7 +1779,9 @@ struct Engine::Impl {
                 fq4_gemv(w.lm_head, w.q_buf, H, w.logits, w.v_l, n_last, w.stream);
                 logits_softcap(w.logits, (size_t)n_last * w.v_l,
                                cfg.output_multiplier, cfg.final_logit_softcapping, w.stream);
-                if (!any_last_sampled) {
+                if (any_last_special) {
+                    apply_logits_stage(w, pm, any_last_sampled, kTopKMax, false);
+                } else if (!any_last_sampled) {
                     argmax_local_rows(w.logits, w.v_l, w.v_b, n_last, w.d_argmax, w.stream);
                     CUDA_CHECK(cudaMemcpyAsync(w.h_argmax, w.d_argmax, (size_t)n_last * sizeof(ValIdx),
                                                cudaMemcpyDeviceToHost, w.stream));
@@ -1473,6 +1794,8 @@ struct Engine::Impl {
             }
             CUDA_CHECK(cudaStreamSynchronize(w.stream));
         });
+
+        if (n_last > 0 && any_last_special) finalize_logits_host(pm, cfg.vocab);
 
         if (ng == 2) ar_buf = (start_buf + 2 * cfg.layers) & 1;
     }
@@ -1487,7 +1810,13 @@ struct Engine::Impl {
         const bool batch_prof = (env_int("GLIMMER_BATCH_PROF", 0) != 0);
         const int batch_w4a8_min = env_int("GLIMMER_BATCH_W4A8_MIN", 17);
         const bool batch_w4a8 = (use_w4a8 != 0) && (B >= batch_w4a8_min);
-        const bool can_graph = use_graph && !prof && !batch_prof && (ng == 1 || dev_p2p);
+        bool any_special = false;
+        for (int i = 0; i < B; i++) {
+            if (slot_needs_special(slots[slot_ids[i]])) { any_special = true; break; }
+        }
+        PreparedLogitMods pm;
+        if (any_special) pm = prepare_logit_mods(slot_ids, nullptr, B, cfg.vocab);
+        const bool can_graph = use_graph && !prof && !batch_prof && !any_special && (ng == 1 || dev_p2p);
 
         StageProfile local_prof{};
         cudaEvent_t ev0 = nullptr, ev1 = nullptr;
@@ -1644,7 +1973,9 @@ struct Engine::Impl {
             tic();
             fq4_gemv(w.lm_head, w.xn, H, w.logits, w.v_l, B, w.stream);
             logits_softcap(w.logits, (size_t)B * w.v_l, cfg.output_multiplier, cfg.final_logit_softcapping, w.stream);
-            if (mode == 0) {
+            if (any_special) {
+                apply_logits_stage(w, pm, mode == 1, k_use, true);
+            } else if (mode == 0) {
                 argmax_local_rows(w.logits, w.v_l, w.v_b, B, w.d_argmax, w.stream);
                 CUDA_CHECK(cudaMemcpyAsync(w.h_argmax_pin, w.d_argmax, B * sizeof(ValIdx),
                                            cudaMemcpyDeviceToHost, w.stream));
@@ -1711,6 +2042,9 @@ struct Engine::Impl {
                     }
                 }
             });
+            if (any_special && (ng == 1 || dev_p2p)) {
+                finalize_logits_host(pm, cfg.vocab);
+            }
             if (ng == 2 && !dev_p2p) {
                 for (int i = 0; i < B; i++) {
                     const int s = slot_ids[i];
@@ -1741,8 +2075,11 @@ struct Engine::Impl {
     }
 
     // Fused CUDA-graphed DFlash-2 Draft (B tokens) + Target Verify (B tokens) + Context Inject
-    // Appends accepted tokens (1..B) to `slots[slot].cached_ids` and `spec_queue`, returns first emitted token.
-    int spec_step(const Config& cfg, bool p2p, int slot, int anchor_tok, int pos) {
+    // Appends accepted tokens (1..B) to `slots[slot].cached_ids`.
+    // When out_buf/out_cnt are provided (spec_step_out), writes all acc+1 emitted tokens directly;
+    // otherwise queues them in `spec_queue` and returns spec_queue[0] for Engine::step().
+    int spec_step(const Config& cfg, bool p2p, int slot, int anchor_tok, int pos,
+                  int max_acc = -1, int* out_buf = nullptr, int* out_cnt = nullptr) {
         const int ng = (int)workers.size();
         const int H = cfg.hidden;
         const int B = draft_B;
@@ -1920,8 +2257,9 @@ struct Engine::Impl {
             tgt[j] = best.idx;
         }
 
+        const int acc_lim = (max_acc >= 0) ? std::min(B - 1, max_acc) : (B - 1);
         int acc = 0;
-        while (acc < B - 1 && tgt[acc] == draft[acc + 1]) acc++;
+        while (acc < acc_lim && tgt[acc] == draft[acc + 1]) acc++;
 
         static const bool dfl_trace = (env_int("GLIMMER_DFL_TRACE", 0) != 0);
         if (dfl_trace && spec_stats.steps < 5) {
@@ -1936,12 +2274,18 @@ struct Engine::Impl {
         spec_stats.accepted += (uint64_t)acc;
         spec_stats.emitted += (uint64_t)(acc + 1);
 
-        // Commit accepted tokens to slot cached_ids & queue emitted predictions
+        // Commit accepted tokens to slot cached_ids & emit/queue predictions
         SlotState& S = slots[slot];
         for (int j = 0; j <= acc; j++) S.cached_ids.push_back(draft[j]);
         spec_queue.clear();
-        for (int j = 0; j <= acc; j++) spec_queue.push_back(tgt[j]);
-        spec_qpos = 1;  // returning spec_queue[0] now
+        spec_qpos = 0;
+        if (out_buf && out_cnt) {
+            for (int j = 0; j <= acc; j++) out_buf[j] = tgt[j];
+            *out_cnt = acc + 1;
+        } else {
+            for (int j = 0; j <= acc; j++) spec_queue.push_back(tgt[j]);
+            spec_qpos = 1;  // returning spec_queue[0] now
+        }
         S.last_tok = tgt[acc];
         dfl_synced_pos = (int)S.cached_ids.size();
 
@@ -1952,12 +2296,20 @@ struct Engine::Impl {
             w.dfl_ctx_inject(0, acc + 1, pos);
         }
 
-        return spec_queue[0];
+        return tgt[0];
     }
 
     int pick_token_row(int slot, int row_idx, bool topk_fetched, int k_fetched) {
         const int ng = (int)workers.size();
         SlotState& S = slots[slot];
+        if (S.force_pos < S.force_ids.size()) {
+            int tok = S.force_ids[S.force_pos++];
+            if (S.force_pos >= S.force_ids.size()) {
+                S.force_ids.clear();
+                S.force_pos = 0;
+            }
+            return tok;
+        }
         if (!topk_fetched) {
             ValIdx best = {-FLT_MAX, 0};
             for (int r = 0; r < ng; r++) {
@@ -1977,11 +2329,14 @@ struct Engine::Impl {
 
         std::vector<ValIdx> cands;
         cands.reserve(ng * k_fetched);
+        ValIdx fallback = {-FLT_MAX, 0};
         for (int r = 0; r < ng; r++) {
             const ValIdx* base = workers[r]->h_topk + (size_t)row_idx * k_fetched;
             for (int j = 0; j < k_fetched; j++) {
                 ValIdx v = base[j];
                 if (v.idx >= 0) {
+                    if (v.val > fallback.val || (v.val == fallback.val && v.idx < fallback.idx)) fallback = v;
+                    if (v.val <= -3.0e38f) continue;  // masked or banned
                     if (S.samp.presence_penalty != 0.f || S.samp.frequency_penalty != 0.f) {
                         auto it = S.rep_counts.find(v.idx);
                         if (it != S.rep_counts.end() && it->second > 0) {
@@ -1996,7 +2351,7 @@ struct Engine::Impl {
             return (a.val != b.val) ? (a.val > b.val) : (a.idx < b.idx);
         });
         if (S.samp.top_k > 0 && (int)cands.size() > S.samp.top_k) cands.resize(S.samp.top_k);
-        if (cands.empty()) return 0;
+        if (cands.empty()) return fallback.idx;
 
         float max_l = cands[0].val;
         float inv_t = 1.0f / S.samp.temperature;
@@ -2040,6 +2395,28 @@ struct Engine::Impl {
             if (rv <= acc) { chosen = cands[i].idx; break; }
         }
         S.rep_counts[chosen]++;
+        // Ensure batched logprobs top-64 table always contains the emitted token (even if rank 65..128 on TP2)
+        if (S.logits_batched && S.top_rows > 0) {
+            const int tr = 0;
+            bool found = false;
+            for (int j = 0; j < S.top_n[tr]; j++) {
+                if (S.top_ids[tr][j] == chosen) { found = true; break; }
+            }
+            if (!found) {
+                for (int r = 0; r < ng && !found; r++) {
+                    const ValIdx* base = workers[r]->h_raw_topk_pin + (size_t)row_idx * kTopKMax;
+                    for (int j = 0; j < kTopKMax; j++) {
+                        if (base[j].idx == chosen) {
+                            int pos = (S.top_n[tr] < kTopKMax) ? S.top_n[tr]++ : (kTopKMax - 1);
+                            S.top_ids[tr][pos] = chosen;
+                            S.top_vals[tr][pos] = base[j].val;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         return chosen;
     }
 };
@@ -2296,6 +2673,7 @@ void Engine::reset() {
         S.pf_first_tok = -1;
         S.last_tok = -1;
         S.limit_remaining = -1;
+        Impl::clear_req_mods(S);
     }
     impl_->cur_slot = 0;
     impl_->dfl_owner_slot = -1;
@@ -2339,6 +2717,7 @@ void Engine::release(int slot) {
     S.prefilling = false;
     S.last_use = ++impl_->tick;
     S.limit_remaining = -1;
+    Impl::clear_req_mods(S);
     auto& ap = impl_->active_prefills;
     ap.erase(std::remove(ap.begin(), ap.end(), slot), ap.end());
     if (impl_->cur_slot == slot) {
@@ -2484,6 +2863,7 @@ int Engine::start_begin(const int* ids, int n, uint64_t affinity, int /*hint*/) 
     S.pf_first_tok = -1;
     S.last_tok = -1;
     S.limit_remaining = -1;
+    Impl::clear_req_mods(S);
     S.samp = impl_->pending_samp;
     S.rng.seed(S.samp.seed ? S.samp.seed : 42);
     S.rep_counts.clear();
@@ -2687,20 +3067,24 @@ int Engine::step() {
 
     if (impl_->drafter_loaded && slot == impl_->dfl_owner_slot && pos == impl_->dfl_synced_pos &&
         S.samp.temperature <= 0.0f && !impl_->prof &&
+        !Impl::slot_needs_special(S) && S.force_pos >= S.force_ids.size() &&
+        !S.no_ahead && S.cut_after_tok < 0 &&
         (ng == 1 || (p2p_ && impl_->use_p2p_bar)) && pos + impl_->draft_B < max_ctx_ &&
         impl_->alloc_pages_for_slot(slot, pos + impl_->draft_B)) {
-        return impl_->spec_step(cfg_, p2p_, slot, in_tok, pos);
+        int max_acc = (S.limit_remaining > 0) ? (S.limit_remaining - 1) : -1;
+        return impl_->spec_step(cfg_, p2p_, slot, in_tok, pos, max_acc);
     }
 
     if (!impl_->alloc_pages_for_slot(slot, pos + 1)) return -1;
     if (slot == impl_->dfl_owner_slot) impl_->dfl_owner_slot = -1;
 
     const bool sampled = (S.samp.temperature > 0.0f);
-    if (impl_->use_graph && !impl_->prof && (ng == 1 || (p2p_ && impl_->use_p2p_bar))) {
+    if ((impl_->use_graph || S.logits_batched) && !impl_->prof && (ng == 1 || (p2p_ && impl_->use_p2p_bar))) {
         impl_->decode_batch_step(cfg_, p2p_, &slot, 1, sampled);
         S.cached_ids.push_back(in_tok);
         int next_tok = impl_->pick_token_row(slot, 0, sampled, kTopKMax);
         S.last_tok = next_tok;
+        if (S.limit_remaining > 0) S.limit_remaining--;
         return next_tok;
     } else {
         impl_->forward_chunk(cfg_, p2p_, slot, &in_tok, 1, pos, true, nullptr);
@@ -2708,8 +3092,89 @@ int Engine::step() {
         const int k_use = (S.samp.top_k > 0 && S.samp.top_k <= kTopKMax) ? S.samp.top_k : kTopKMax;
         int next_tok = impl_->pick_token_row(slot, 0, sampled, k_use);
         S.last_tok = next_tok;
+        if (S.limit_remaining > 0) S.limit_remaining--;
         return next_tok;
     }
+}
+
+int Engine::spec_step_out(int* out) {
+    if (!out) return 0;
+    const int slot = impl_->cur_slot;
+    if (slot < 0 || slot >= impl_->num_slots) return 0;
+
+    if (impl_->spec_qpos < impl_->spec_queue.size()) {
+        int n = 0;
+        while (impl_->spec_qpos < impl_->spec_queue.size() && n < 64) {
+            out[n++] = impl_->spec_queue[impl_->spec_qpos++];
+        }
+        return n;
+    }
+
+    SlotState& S = impl_->slots[slot];
+    if (S.last_tok < 0) return 0;
+    const int pos = (int)S.cached_ids.size();
+    if (pos >= max_ctx_) return 0;
+    const int ng = (int)impl_->workers.size();
+    const bool sampled = (S.samp.temperature > 0.0f);
+
+    // Constrained path (grammar / constrained logprobs / multi-draft verify)
+    if (S.constrained) {
+        int nd = (S.h_spec_io && S.force_pos >= S.force_ids.size())
+                 ? std::clamp((int)S.h_spec_io[16], 0, 7) : 0;
+        if (pos + 1 + nd > max_ctx_) nd = std::max(0, max_ctx_ - pos - 1);
+        if (S.limit_remaining > 0 && 1 + nd > S.limit_remaining) {
+            nd = std::max(0, S.limit_remaining - 1);
+        }
+        const int m = 1 + nd;
+        if (!impl_->alloc_pages_for_slot(slot, pos + m)) return 0;
+        if (slot == impl_->dfl_owner_slot) impl_->dfl_owner_slot = -1;
+
+        int toks[8];
+        toks[0] = S.last_tok;
+        for (int j = 0; j < nd; j++) toks[1 + j] = S.h_spec_io[17 + j];
+
+        impl_->forward_chunk(cfg_, p2p_, slot, toks, m, pos, true, nullptr, m);
+
+        const int k_use = (S.samp.top_k > 0 && S.samp.top_k <= kTopKMax) ? S.samp.top_k : kTopKMax;
+        int emitted = 0;
+        for (int j = 0; j < m; j++) {
+            bool was_forced = (S.force_pos < S.force_ids.size());
+            int t = impl_->pick_token_row(slot, j, sampled, k_use);
+            out[emitted++] = t;
+            S.cached_ids.push_back(toks[j]);
+            if (!was_forced && S.cut_after_tok >= 0 && t == S.cut_after_tok) break;
+            if (j < nd && t == toks[1 + j]) continue;
+            break;
+        }
+        S.last_tok = out[emitted - 1];
+        if (S.captured_rows > emitted) S.captured_rows = emitted;
+        if (S.h_spec_io) {
+            S.h_spec_io[0] = 0;
+            S.h_spec_io[16] = 0;
+        }
+        if (S.limit_remaining > 0) S.limit_remaining = std::max(0, S.limit_remaining - emitted);
+        return emitted;
+    }
+
+    // Solo DFlash-2 speculative fast path (strictly guarded against all Tier 7/8 modifiers)
+    if (impl_->drafter_loaded && slot == impl_->dfl_owner_slot && pos == impl_->dfl_synced_pos &&
+        !sampled && !impl_->prof &&
+        !Impl::slot_needs_special(S) && S.force_pos >= S.force_ids.size() &&
+        !S.no_ahead && S.cut_after_tok < 0 &&
+        (ng == 1 || (p2p_ && impl_->use_p2p_bar)) && pos + impl_->draft_B < max_ctx_ &&
+        impl_->alloc_pages_for_slot(slot, pos + impl_->draft_B)) {
+        int max_acc = (S.limit_remaining > 0) ? (S.limit_remaining - 1) : -1;
+        int cnt = 0;
+        impl_->spec_step(cfg_, p2p_, slot, S.last_tok, pos, max_acc, out, &cnt);
+        if (S.limit_remaining > 0) S.limit_remaining = std::max(0, S.limit_remaining - cnt);
+        return cnt;
+    }
+
+    // Standard single-slot decode (including logits_batched / bias / ban / force)
+    int tok = step();
+    if (tok < 0) return 0;
+    out[0] = tok;
+    return 1;
 }
 
 void Engine::step_batch(const int* slot_ids, int n, int* out, int* cnt) {
@@ -2718,13 +3183,13 @@ void Engine::step_batch(const int* slot_ids, int n, int* out, int* cnt) {
     for (int i = 0; i < n; i++) cnt[i] = 0;
 
     if (n == 1) {
-        resume(slot_ids[0]);
-        int tok = step();
-        if (tok >= 0) {
-            out[0] = tok;
-            cnt[0] = 1;
+        const int s0 = slot_ids[0];
+        if (s0 < 0 || s0 >= impl_->num_slots) return;
+        if (!impl_->slots[s0].logits_batched) {
+            resume(s0);
+            cnt[0] = spec_step_out(out);
+            return;
         }
-        return;
     }
 
     int run_slots[kMaxSlots];
@@ -2761,7 +3226,270 @@ void Engine::step_batch(const int* slot_ids, int n, int* out, int* cnt) {
         S.last_tok = next_tok;
         out[orig * 64] = next_tok;
         cnt[orig] = 1;
+        if (S.constrained && S.h_spec_io) {
+            S.h_spec_io[0] = 0;
+            S.h_spec_io[16] = 0;
+        }
+        if (S.limit_remaining > 0) S.limit_remaining--;
     }
+}
+
+// =========================================================================
+// Tier 1 optional & Tier 7 / Tier 8 implementations
+// =========================================================================
+
+void Engine::set_ignore_eos(int slot, bool on) {
+    if (slot >= 0 && slot < impl_->num_slots) impl_->slots[slot].ignore_eos = on;
+}
+
+void Engine::set_no_lookup(int slot, bool off) {
+    if (slot >= 0 && slot < impl_->num_slots) impl_->slots[slot].no_lookup = off;
+}
+
+void Engine::set_lookahead(bool /*on*/) {
+    // Glimmer runs synchronous per-step launches (no host step queued ahead).
+}
+
+double Engine::warmup(int modes) {
+    if (modes == 0 || !impl_->use_graph) return 0.0;
+    const int ng = (int)impl_->workers.size();
+    if (ng > 1 && !(p2p_ && impl_->use_p2p_bar)) return 0.0;
+    if (impl_->count_active_slots() > 0) return 0.0;
+
+    auto t0 = std::chrono::steady_clock::now();
+    static constexpr int kWarmBs[] = {1, 2, 4, 8, 16, 32};
+    int max_b = 0;
+    for (int b : kWarmBs) if (b <= impl_->num_slots) max_b = b;
+    if (max_b == 0) return 0.0;
+
+    int slot_list[kMaxSlots];
+    for (int i = 0; i < max_b; i++) {
+        slot_list[i] = i;
+        if (!impl_->alloc_pages_for_slot(i, 1)) break;
+        impl_->slots[i].cached_ids.clear();
+        impl_->slots[i].last_tok = 0;
+    }
+
+    for (int b : kWarmBs) {
+        if (b > max_b) continue;
+        for (int m = 0; m < 2; m++) {
+            if ((modes & (1 << m)) == 0) continue;
+            if (!impl_->workers[0]->batch_graph[b][m]) {
+                impl_->decode_batch_step(cfg_, p2p_, slot_list, b, m == 1);
+            }
+        }
+    }
+
+    reset();
+    impl_->grow_count = 0;
+    impl_->evict_count = 0;
+    impl_->tick = 0;
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void Engine::watch_stops(int slot, bool on) {
+    if (slot >= 0 && slot < impl_->num_slots) impl_->slots[slot].watch_stops = on;
+}
+
+void Engine::set_no_ahead(int slot, bool on) {
+    if (slot >= 0 && slot < impl_->num_slots) impl_->slots[slot].no_ahead = on;
+}
+
+int Engine::drafts(int slot, int* out) const {
+    (void)out;
+    if (slot < 0 || slot >= impl_->num_slots) return 0;
+    return 0;  // no pre-queued drafts in flight
+}
+
+int Engine::trim(int slot, int pos) {
+    if (slot < 0 || slot >= impl_->num_slots || pos < 0) return 0;
+    SlotState& S = impl_->slots[slot];
+    const int cur_len = (int)S.cached_ids.size();
+    if (pos > cur_len + 1) return 0;
+    if (pos == cur_len + 1) {
+        if (S.last_tok < 0) return 0;
+        S.last_tok = -1;
+        if (slot == impl_->cur_slot) { impl_->spec_queue.clear(); impl_->spec_qpos = 0; }
+        if (slot == impl_->dfl_owner_slot) impl_->dfl_owner_slot = -1;
+        return 1;
+    }
+    // Verify SWA-2048 circular ring integrity when rolling back KV to `pos`
+    const int swa_win = cfg_.sliding_window;
+    const int swa_cap = swa_win + kDflMaxBlock;
+    const int ring_lo = std::max(0, cur_len - swa_cap);
+    const int need_lo = std::max(0, pos - swa_win);
+    if (ring_lo > need_lo) return 0;
+
+    S.cached_ids.resize(pos);
+    impl_->trim_excess_pages(slot, pos);
+    S.last_tok = -1;
+    if (slot == impl_->cur_slot) {
+        impl_->spec_queue.clear();
+        impl_->spec_qpos = 0;
+    }
+    if (slot == impl_->dfl_owner_slot) impl_->dfl_owner_slot = -1;
+    return 1;
+}
+
+uint32_t* Engine::mask_buffer(int slot) {
+    if (slot < 0 || slot >= impl_->num_slots) return nullptr;
+    SlotState& S = impl_->slots[slot];
+    if (!S.h_mask) {
+        const size_t words = (size_t)impl_->workers[0]->mask_words;
+        CUDA_CHECK(cudaHostAlloc(&S.h_mask, 8 * words * sizeof(uint32_t), cudaHostAllocPortable));
+        std::memset(S.h_mask, 0xff, 8 * words * sizeof(uint32_t));
+    }
+    return S.h_mask;
+}
+
+int32_t* Engine::spec_io(int slot) {
+    if (slot < 0 || slot >= impl_->num_slots) return nullptr;
+    SlotState& S = impl_->slots[slot];
+    if (!S.h_spec_io) {
+        CUDA_CHECK(cudaHostAlloc(&S.h_spec_io, 32 * sizeof(int32_t), cudaHostAllocPortable));
+        std::memset(S.h_spec_io, 0, 32 * sizeof(int32_t));
+    }
+    return S.h_spec_io;
+}
+
+void Engine::constrain(int slot, bool on) {
+    if (slot < 0 || slot >= impl_->num_slots) return;
+    SlotState& S = impl_->slots[slot];
+    if (on) {
+        mask_buffer(slot);
+        spec_io(slot);
+        S.constrained = true;
+        S.logits_batched = false;
+        // Preserve S.capture_logits so logprobs capture stays alive across re-constrain calls
+    } else {
+        S.constrained = false;
+        S.capture_logits = false;
+        S.logits_batched = false;
+        S.captured_rows = 0;
+        S.top_rows = 0;
+    }
+}
+
+int Engine::constrained(int slot) const {
+    if (slot < 0 || slot >= impl_->num_slots) return 0;
+    return impl_->slots[slot].constrained ? 1 : 0;
+}
+
+int Engine::force(int slot, const int* ids, int n) {
+    if (slot < 0 || slot >= impl_->num_slots) return 0;
+    SlotState& S = impl_->slots[slot];
+    if (n <= 0 || !ids) {
+        S.force_ids.clear();
+        S.force_pos = 0;
+        return 1;
+    }
+    for (int i = 0; i < n; i++) {
+        if (ids[i] < 0 || ids[i] >= cfg_.vocab) return 0;
+    }
+    S.force_ids.assign(ids, ids + n);
+    S.force_pos = 0;
+    return 1;
+}
+
+void Engine::ban_tokens(int slot, const int* ids, int n) {
+    if (slot < 0 || slot >= impl_->num_slots) return;
+    SlotState& S = impl_->slots[slot];
+    if (n <= 0 || !ids) {
+        S.banned_ids.clear();
+        return;
+    }
+    if (n > 7) {
+        fprintf(stderr, "[glimmer] qe_ban_tokens: refused %d ids (max 7)\n", n);
+        return;
+    }
+    S.banned_ids.clear();
+    for (int i = 0; i < n; i++) {
+        int id = ids[i];
+        if (id >= 0 && id < cfg_.vocab &&
+            std::find(S.banned_ids.begin(), S.banned_ids.end(), id) == S.banned_ids.end()) {
+            S.banned_ids.push_back(id);
+        }
+    }
+}
+
+int Engine::logit_bias(int slot, const int* ids, const float* vals, int n) {
+    if (slot < 0 || slot >= impl_->num_slots) return 0;
+    if (n < 0) return 0;
+    SlotState& S = impl_->slots[slot];
+    if (n == 0) {
+        S.bias_ids.clear();
+        S.bias_vals.clear();
+        return 1;
+    }
+    if (!ids || !vals) return 0;
+    for (int i = 0; i < n; i++) {
+        if (ids[i] < 0 || ids[i] >= cfg_.vocab || !std::isfinite(vals[i])) return 0;
+    }
+    // Deduplicate (last value wins) so GPU scatter has zero write races
+    std::unordered_map<int, float> dedup;
+    dedup.reserve((size_t)n);
+    for (int i = 0; i < n; i++) dedup[ids[i]] = vals[i];
+    S.bias_ids.clear();
+    S.bias_vals.clear();
+    S.bias_ids.reserve(dedup.size());
+    S.bias_vals.reserve(dedup.size());
+    for (const auto& kv : dedup) {
+        S.bias_ids.push_back(kv.first);
+        S.bias_vals.push_back(kv.second);
+    }
+    return 1;
+}
+
+int Engine::cut_after(int slot, int tok) {
+    if (slot < 0 || slot >= impl_->num_slots) return 0;
+    SlotState& S = impl_->slots[slot];
+    if (tok < 0) {
+        S.cut_after_tok = -1;
+        return 1;
+    }
+    if (tok >= cfg_.vocab) return 0;
+    S.cut_after_tok = tok;
+    return 1;
+}
+
+void Engine::logits_capture(int slot, bool on) {
+    if (slot < 0 || slot >= impl_->num_slots) return;
+    SlotState& S = impl_->slots[slot];
+    S.capture_logits = on;
+    if (!on) S.captured_rows = 0;
+}
+
+int Engine::logits_read(int slot, int row, float* out) const {
+    if (slot < 0 || slot >= impl_->num_slots || !out) return 0;
+    const SlotState& S = impl_->slots[slot];
+    if (row < 0 || row >= S.captured_rows || row >= (int)S.captured_logits.size()) return 0;
+    if ((int)S.captured_logits[row].size() != cfg_.vocab) return 0;
+    std::memcpy(out, S.captured_logits[row].data(), (size_t)cfg_.vocab * sizeof(float));
+    return cfg_.vocab;
+}
+
+int Engine::logits_batched(int slot) {
+    if (slot < 0 || slot >= impl_->num_slots) return 0;
+    SlotState& S = impl_->slots[slot];
+    if (!S.capture_logits) return 0;
+    static const bool lp_check = (env_int("FLASH_LP_CHECK", 0) != 0);
+    S.logits_batched = true;
+    S.constrained = false;
+    S.capture_logits = lp_check;
+    S.top_rows = 0;
+    return 1;
+}
+
+int Engine::logits_top(int slot, int row, int* ids, float* vals, double* lse) const {
+    if (slot < 0 || slot >= impl_->num_slots) return -1;
+    const SlotState& S = impl_->slots[slot];
+    if (!S.logits_batched || S.top_rows == 0) return 0;
+    if (row < 0 || row >= S.top_rows) return -1;
+    const int n = S.top_n[row];
+    if (ids && n > 0) std::memcpy(ids, S.top_ids[row], (size_t)n * sizeof(int));
+    if (vals && n > 0) std::memcpy(vals, S.top_vals[row], (size_t)n * sizeof(float));
+    if (lse) *lse = S.top_lse[row];
+    return n;
 }
 
 }  // namespace glimmer

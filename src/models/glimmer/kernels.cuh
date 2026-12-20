@@ -4430,4 +4430,85 @@ __global__ void __launch_bounds__(256) k_copy_kv_pages_q4(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 16. Tier 8: Grammar Bitmask, Sparse Logit Bias / Static Ban, Exact LSE Logprobs
+// ---------------------------------------------------------------------------
+__global__ void __launch_bounds__(256) k_apply_mask_row(
+    float* __restrict__ logits, int v_local, int v_off, const uint32_t* __restrict__ mask) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= v_local) return;
+    const int g = v_off + i;
+    if (!((mask[g >> 5] >> (g & 31)) & 1u)) {
+        logits[i] = -FLT_MAX;
+    }
+}
+
+inline void apply_mask_row(float* logits, int v_local, int v_off, const uint32_t* d_mask, cudaStream_t st) {
+    k_apply_mask_row<<<(v_local + 255) / 256, 256, 0, st>>>(logits, v_local, v_off, d_mask);
+}
+
+__global__ void __launch_bounds__(256) k_apply_sparse_bias_ban(
+    float* __restrict__ logits, int v_local, int v_off,
+    const int* __restrict__ ids, const float* __restrict__ vals, int n, int apply_bans) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= n) return;
+    const int id = ids[k];
+    const int li = id - v_off;
+    if (li < 0 || li >= v_local) return;
+    const float cur = logits[li];
+    if (cur <= -3.0e38f) return;  // already masked out by grammar
+    const float v = vals[k];
+    if (v <= -100.0f) {
+        if (apply_bans) logits[li] = -FLT_MAX;
+    } else {
+        logits[li] = cur + v;
+    }
+}
+
+inline void apply_sparse_bias_ban(float* logits, int v_local, int v_off,
+                                  const int* d_ids, const float* d_vals, int n,
+                                  bool apply_bans, cudaStream_t st) {
+    if (n <= 0) return;
+    k_apply_sparse_bias_ban<<<(n + 255) / 256, 256, 0, st>>>(
+        logits, v_local, v_off, d_ids, d_vals, n, apply_bans ? 1 : 0);
+}
+
+// Exact double-precision per-row log-sum-exp over shard [v_off, v_off + v_local) for batched logprobs
+__global__ void __launch_bounds__(512) k_logits_lse_rows(
+    const float* __restrict__ logits, int v_local, double* __restrict__ out_lse) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const float* lr = logits + (size_t)row * v_local;
+
+    float mx = -FLT_MAX;
+    for (int i = tid; i < v_local; i += 512) {
+        mx = fmaxf(mx, lr[i]);
+    }
+    const float row_mx = block_max_f(mx);
+
+    double s = 0.0;
+    for (int i = tid; i < v_local; i += 512) {
+        s += exp((double)lr[i] - (double)row_mx);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    __shared__ double shd[16];
+    if (lane == 0) shd[warp] = s;
+    __syncthreads();
+    if (warp == 0) {
+        double v = (lane < 16) ? shd[lane] : 0.0;
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0) {
+            out_lse[row] = (double)row_mx + log(v);
+        }
+    }
+}
+
+inline void logits_lse_rows(const float* logits, int v_local, int B, double* out_lse, cudaStream_t st) {
+    k_logits_lse_rows<<<B, 512, 0, st>>>(logits, v_local, out_lse);
+}
+
 }  // namespace glimmer
