@@ -107,6 +107,7 @@ struct Worker {
 
     // Activation & scratch buffers
     int* d_tokens = nullptr;        // [kGlimmerChunk]
+    int* d_img_rows = nullptr;      // [kGlimmerChunk] Tier 9 image scatter row indices
     DecodeArgs* d_args = nullptr;   // [1] device args for graphed decode / P2P seq
     DecodeArgs* h_args = nullptr;   // [1] pinned host args
     BatchArgs* d_bargs = nullptr;   // [1] device args for multi-slot batched decode
@@ -464,6 +465,7 @@ struct Worker {
         const int H = cfg->hidden;
         max_pages = (max_ctx + kKvPageSize - 1) / kKvPageSize;
         d_tokens = (int*)dalloc(kGlimmerChunk * sizeof(int));
+        d_img_rows = (int*)dalloc(kGlimmerChunk * sizeof(int));
         d_args = (DecodeArgs*)dalloc(sizeof(DecodeArgs));
         d_bargs = (BatchArgs*)dalloc(sizeof(BatchArgs));
         d_page_table = (int*)dalloc((size_t)num_slots * max_pages * sizeof(int));
@@ -872,6 +874,9 @@ struct SlotState {
     int pf_copied = 0;
     bool pf_from_archive = false;
     int pf_first_tok = -1;
+    std::vector<uint16_t> pf_img;   // Tier 9: BF16 [pf_img_rows * hidden]
+    int pf_img_rows = 0;
+    std::vector<int> pf_img_ord;    // [pf_target] -> 0-based index into pf_img, or -1 for text
 
     // Live generation state
     int last_tok = -1;
@@ -1451,6 +1456,26 @@ struct Engine::Impl {
             for (int j = 0; j < nl; j++) { rslots[j] = slot; mrows[j] = j; }
             pm = prepare_logit_mods(rslots, mrows, nl, cfg.vocab);
         }
+        // Tier 9: check if this chunk contains any image tokens (>= kImgToken)
+        std::vector<int> clean_ids;
+        std::vector<int> img_dst_rows;
+        std::vector<uint16_t> img_chunk_bf16;
+        const int* upload_ids = ids;
+        for (int j = 0; j < m; j++) {
+            if (ids[j] >= kImgToken) {
+                if (clean_ids.empty()) clean_ids.assign(ids, ids + m);
+                clean_ids[j] = 0;
+                const int p = pos0 + j;
+                const int ord = (p >= 0 && p < (int)S.pf_img_ord.size()) ? S.pf_img_ord[p] : -1;
+                CHECK(ord >= 0 && ord < S.pf_img_rows,
+                      "glimmer: missing image embedding for pos %d (ord=%d, rows=%d)", p, ord, S.pf_img_rows);
+                img_dst_rows.push_back(j);
+                const uint16_t* src_row = S.pf_img.data() + (size_t)ord * H;
+                img_chunk_bf16.insert(img_chunk_bf16.end(), src_row, src_row + H);
+            }
+        }
+        if (!clean_ids.empty()) upload_ids = clean_ids.data();
+        const int n_img_chunk = (int)img_dst_rows.size();
         auto wall_t0 = std::chrono::steady_clock::now();
 
         if (dbg) {
@@ -1483,17 +1508,27 @@ struct Engine::Impl {
             };
 
             if (dev_p2p) {
-                w.h_args->tok = ids[0];
+                w.h_args->tok = upload_ids[0];
                 w.h_args->pos = pos0;
                 w.h_args->seq = step_seq;
                 CUDA_CHECK(cudaMemcpyAsync(w.d_args, w.h_args, sizeof(DecodeArgs),
                                            cudaMemcpyHostToDevice, w.stream));
             }
-            CUDA_CHECK(cudaMemcpyAsync(w.d_tokens, ids, m * sizeof(int), cudaMemcpyHostToDevice, w.stream));
+            CUDA_CHECK(cudaMemcpyAsync(w.d_tokens, upload_ids, m * sizeof(int), cudaMemcpyHostToDevice, w.stream));
 
-            // 1. Embed + scaleless RMSNorm
+            // 1. Embed + scaleless RMSNorm (+ Tier 9 image embedding scatter when present)
             tic();
             embed_fq4_norm(w.embed, w.d_tokens, m, cfg.rms_norm_eps, w.resid, w.stream);
+            if (n_img_chunk > 0) {
+                const size_t img_bytes = (size_t)n_img_chunk * H * sizeof(bf16);
+                CHECK(img_bytes <= w.w_scratch_bytes,
+                      "glimmer: image chunk %zu bytes exceeds w_scratch %zu bytes", img_bytes, w.w_scratch_bytes);
+                CUDA_CHECK(cudaMemcpyAsync(w.w_scratch, img_chunk_bf16.data(), img_bytes,
+                                           cudaMemcpyHostToDevice, w.stream));
+                CUDA_CHECK(cudaMemcpyAsync(w.d_img_rows, img_dst_rows.data(),
+                                           (size_t)n_img_chunk * sizeof(int), cudaMemcpyHostToDevice, w.stream));
+                scatter_img_embeds(w.resid, w.w_scratch, w.d_img_rows, n_img_chunk, H, w.stream);
+            }
             if (dbg && r == 0) {
                 CUDA_CHECK(cudaMemcpyAsync(dbg->embd_norm.data(), w.resid, (size_t)m * H * sizeof(float),
                                            cudaMemcpyDeviceToHost, w.stream));
@@ -1810,21 +1845,56 @@ struct Engine::Impl {
             pm = prepare_logit_mods(last_slots, nullptr, n_last, cfg.vocab);
         }
 
+        // Tier 9: collect any image rows across packed segments
+        std::vector<int> clean_ids;
+        std::vector<int> img_dst_rows;
+        std::vector<uint16_t> img_chunk_bf16;
+        const int* upload_ids = packed_ids.data();
+        for (const auto& sg : segs) {
+            const SlotState& S = slots[sg.slot];
+            for (int j = 0; j < sg.take; j++) {
+                const int r_idx = sg.row0 + j;
+                if (packed_ids[r_idx] >= kImgToken) {
+                    if (clean_ids.empty()) clean_ids = packed_ids;
+                    clean_ids[r_idx] = 0;
+                    const int p = sg.pos0 + j;
+                    const int ord = (p >= 0 && p < (int)S.pf_img_ord.size()) ? S.pf_img_ord[p] : -1;
+                    CHECK(ord >= 0 && ord < S.pf_img_rows,
+                          "glimmer: missing image embedding in multi prefill (slot=%d pos=%d)", sg.slot, p);
+                    img_dst_rows.push_back(r_idx);
+                    const uint16_t* src_row = S.pf_img.data() + (size_t)ord * H;
+                    img_chunk_bf16.insert(img_chunk_bf16.end(), src_row, src_row + H);
+                }
+            }
+        }
+        if (!clean_ids.empty()) upload_ids = clean_ids.data();
+        const int n_img_chunk = (int)img_dst_rows.size();
+
         run_all([&](int r) {
             Worker& w = *workers[r];
             Worker* peer = (ng == 2) ? workers[1 - r].get() : nullptr;
             int buf = start_buf;
             if (dev_p2p) {
-                w.h_args->tok = packed_ids[0];
+                w.h_args->tok = upload_ids[0];
                 w.h_args->pos = 0;
                 w.h_args->seq = step_seq;
                 CUDA_CHECK(cudaMemcpyAsync(w.d_args, w.h_args, sizeof(DecodeArgs),
                                            cudaMemcpyHostToDevice, w.stream));
             }
-            CUDA_CHECK(cudaMemcpyAsync(w.d_tokens, packed_ids.data(), m * sizeof(int),
+            CUDA_CHECK(cudaMemcpyAsync(w.d_tokens, upload_ids, m * sizeof(int),
                                        cudaMemcpyHostToDevice, w.stream));
 
             embed_fq4_norm(w.embed, w.d_tokens, m, cfg.rms_norm_eps, w.resid, w.stream);
+            if (n_img_chunk > 0) {
+                const size_t img_bytes = (size_t)n_img_chunk * H * sizeof(bf16);
+                CHECK(img_bytes <= w.w_scratch_bytes,
+                      "glimmer: multi image chunk %zu bytes exceeds w_scratch %zu bytes", img_bytes, w.w_scratch_bytes);
+                CUDA_CHECK(cudaMemcpyAsync(w.w_scratch, img_chunk_bf16.data(), img_bytes,
+                                           cudaMemcpyHostToDevice, w.stream));
+                CUDA_CHECK(cudaMemcpyAsync(w.d_img_rows, img_dst_rows.data(),
+                                           (size_t)n_img_chunk * sizeof(int), cudaMemcpyHostToDevice, w.stream));
+                scatter_img_embeds(w.resid, w.w_scratch, w.d_img_rows, n_img_chunk, H, w.stream);
+            }
             rmsnorm_plus1(w.resid, w.layers[0].in_norm, m, H, cfg.rms_norm_eps, w.xn, w.stream);
 
             const bool pf_bf16_ar = (m > kDflMaxBlock && use_bf16_ar && (ng == 1 || p2p));
@@ -2888,6 +2958,9 @@ void Engine::reset() {
         S.pf_first_tok = -1;
         S.pf_hint = 0;
         S.pf_from_archive = false;
+        S.pf_img.clear();
+        S.pf_img_rows = 0;
+        S.pf_img_ord.clear();
         S.last_tok = -1;
         S.limit_remaining = -1;
         Impl::clear_req_mods(S);
@@ -2934,6 +3007,9 @@ void Engine::release(int slot) {
     SlotState& S = impl_->slots[slot];
     S.active = false;
     S.prefilling = false;
+    S.pf_img.clear();
+    S.pf_img_rows = 0;
+    S.pf_img_ord.clear();
     S.last_use = ++impl_->tick;
     S.last_tp = std::chrono::steady_clock::now();
     S.limit_remaining = -1;
@@ -2995,11 +3071,22 @@ void Engine::pool_counters(long long out[6]) const {
     out[5] = 0LL;
 }
 
-int Engine::start_begin(const int* ids, int n, uint64_t affinity, int hint) {
+int Engine::start_begin(const int* ids, int n, uint64_t affinity, int hint,
+                        const void* img, int img_rows, const int* /*rope3*/, int /*delta*/) {
     if (!ids || n <= 0) return -2;
     if (n >= max_ctx_) return -3;
+    int n_img_toks = 0;
     for (int i = 0; i < n; i++) {
-        if (ids[i] < 0 || ids[i] >= cfg_.vocab) return -2;
+        if (ids[i] >= kImgToken) {
+            n_img_toks++;
+        } else if (ids[i] < 0 || ids[i] >= cfg_.vocab) {
+            return -2;
+        }
+    }
+    if (n_img_toks > 0 && (!img || img_rows != n_img_toks)) {
+        fprintf(stderr, "[glimmer] start_begin: %d image tokens in prompt but img=%p img_rows=%d\n",
+                n_img_toks, img, img_rows);
+        return -2;
     }
 
     if (!impl_->concurrent) {
@@ -3144,6 +3231,20 @@ int Engine::start_begin(const int* ids, int n, uint64_t affinity, int hint) {
     S.pf_copied = copied;
     S.pf_from_archive = from_archive;
     S.pf_first_tok = -1;
+    S.pf_img.clear();
+    S.pf_img_rows = 0;
+    S.pf_img_ord.clear();
+    if (n_img_toks > 0) {
+        const size_t n_u16 = (size_t)img_rows * cfg_.hidden;
+        S.pf_img.resize(n_u16);
+        std::memcpy(S.pf_img.data(), img, n_u16 * sizeof(uint16_t));
+        S.pf_img_rows = img_rows;
+        S.pf_img_ord.assign(n, -1);
+        int ord = 0;
+        for (int i = 0; i < n; i++) {
+            if (ids[i] >= kImgToken) S.pf_img_ord[i] = ord++;
+        }
+    }
     S.last_tok = -1;
     S.limit_remaining = -1;
     Impl::clear_req_mods(S);
@@ -3209,6 +3310,9 @@ int Engine::prefill_more_slot(int slot, int budget) {
         S.pf_first_tok = impl_->pick_token_row(slot, 0, sampled, k_use);
         S.last_tok = S.pf_first_tok;
         S.prefilling = false;
+        S.pf_img.clear();
+        S.pf_img_rows = 0;
+        S.pf_img_ord.clear();
         auto& ap = impl_->active_prefills;
         ap.erase(std::remove(ap.begin(), ap.end(), slot), ap.end());
         if (slot == impl_->dfl_owner_slot) impl_->dfl_synced_pos = (int)S.cached_ids.size();
@@ -3297,6 +3401,9 @@ int Engine::prefill_multi(const int* slot_ids, int n, int budget, int* done) {
             S.pf_first_tok = impl_->pick_token_row(sg.slot, last_idx++, any_last_sampled, kTopKMax);
             S.last_tok = S.pf_first_tok;
             S.prefilling = false;
+            S.pf_img.clear();
+            S.pf_img_rows = 0;
+            S.pf_img_ord.clear();
             auto& ap = impl_->active_prefills;
             ap.erase(std::remove(ap.begin(), ap.end(), sg.slot), ap.end());
             if (done) done[sg.orig_i] = 1;
@@ -3365,6 +3472,13 @@ int Engine::start(const int* ids, int n, DebugDump* dbg, uint64_t affinity, int 
         return tok;
     }
     int slot = start_begin(ids, n, affinity, hint);
+    if (slot < 0) return slot;
+    return start_finish_slot(slot);
+}
+
+int Engine::start_mm(const int* ids, int n, uint64_t affinity, int hint,
+                     const void* img, int img_rows, const int* rope3, int delta) {
+    int slot = start_begin(ids, n, affinity, hint, img, img_rows, rope3, delta);
     if (slot < 0) return slot;
     return start_finish_slot(slot);
 }

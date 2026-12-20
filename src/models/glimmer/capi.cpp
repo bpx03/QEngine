@@ -138,8 +138,9 @@ int qe_par_info(void* e, char* buf, int n) {
 
 // ======================================================= TIER 2: chunked prefill
 int qe_start_begin(void* e, const int* ids, int n, int /*k*/, unsigned long long affinity, int hint,
-                   const void* /*img*/, int /*img_rows*/, const int* /*rope3*/, int /*delta*/) {
-    return static_cast<glimmer::Engine*>(e)->start_begin(ids, n, (uint64_t)affinity, hint);
+                   const void* img, int img_rows, const int* rope3, int delta) {
+    return static_cast<glimmer::Engine*>(e)->start_begin(
+        ids, n, (uint64_t)affinity, hint, img, img_rows, rope3, delta);
 }
 
 int qe_prefill_more(void* e, int budget) {
@@ -314,6 +315,13 @@ int qe_logits_batched(void* e, int slot) {
 
 int qe_logits_top(void* e, int slot, int row, int* ids, float* vals, double* lse) {
     return static_cast<glimmer::Engine*>(e)->logits_top(slot, row, ids, vals, lse);
+}
+
+// ======================================================= TIER 9: vision
+int qe_start_mm(void* e, const int* ids, int n, int /*k*/, unsigned long long affinity, int hint,
+                const void* img, int img_rows, const int* rope3, int delta) {
+    return static_cast<glimmer::Engine*>(e)->start_mm(
+        ids, n, (uint64_t)affinity, hint, img, img_rows, rope3, delta);
 }
 
 }  // extern "C"

@@ -46,6 +46,17 @@ class VisionEncoder:
     broken_at = None  # time of the last failed recovery: the encoder is unavailable until a retry succeeds
     retry_s = 60.0  # QE_VISION_RETRY_S: a broken encoder is tried again at most this often (a request or the /health probe)
 
+    def __new__(cls, model_dir=None, *args, **kwargs):
+        if cls is VisionEncoder and model_dir is not None:
+            cfg_path = os.path.join(model_dir, "config.json")
+            if os.path.isfile(cfg_path):
+                with open(cfg_path) as f:
+                    mt = json.load(f).get("model_type", "")
+                if str(mt).startswith("muse_glimmer"):
+                    from features.vision_glimmer import MuseGlimmerVisionEncoder
+                    return MuseGlimmerVisionEncoder(model_dir, *args, **kwargs)
+        return super().__new__(cls)
+
     def __init__(self, model_dir, device="cuda:0", max_pixels=4 * 1024 * 1024, res32=None):
         cfg = json.load(open(os.path.join(model_dir, "config.json")))
         v = cfg["vision_config"]

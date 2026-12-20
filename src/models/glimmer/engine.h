@@ -8,6 +8,8 @@
 
 namespace glimmer {
 
+constexpr int kImgToken = (1 << 30);  // token ids >= kImgToken are content-derived image rows
+
 struct SamplingCfg {
     float temperature = 0.0f;
     float top_p = 1.0f;
@@ -83,11 +85,14 @@ public:
     void set_penalty(float presence, float frequency, const int* seed, int n);
     void set_profile(StageProfile* prof);
 
-    // Synchronous prefill + first token (Tier 0)
+    // Synchronous prefill + first token (Tier 0 / Tier 9)
     int start(const int* ids, int n, DebugDump* dbg = nullptr, uint64_t affinity = 0, int hint = 0);
+    int start_mm(const int* ids, int n, uint64_t affinity, int hint,
+                 const void* img, int img_rows, const int* rope3, int delta);
 
-    // Chunked prefill (Tier 2, multi-slot aware)
-    int start_begin(const int* ids, int n, uint64_t affinity = 0, int hint = 0);
+    // Chunked prefill (Tier 2 / Tier 9, multi-slot aware)
+    int start_begin(const int* ids, int n, uint64_t affinity = 0, int hint = 0,
+                    const void* img = nullptr, int img_rows = 0, const int* rope3 = nullptr, int delta = 0);
     int prefill_more(int budget);                   // newest prefill
     int prefill_more_slot(int slot, int budget);    // specific slot
     int prefill_multi(const int* slots, int n, int budget, int* done);  // batched multi-slot prefill

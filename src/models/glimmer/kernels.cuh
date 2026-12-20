@@ -4584,4 +4584,26 @@ inline void pack_global_kv_q4(uint16_t* k_q4, __half2* k_meta, uint16_t* v_q4, _
         reinterpret_cast<uint4*>(packed), unpack ? 1 : 0);
 }
 
+// ---------------------------------------------------------------------------
+// 18. Tier 9: Multimodal Image Embedding Scatter (BF16 -> FP32 resid rows)
+// ---------------------------------------------------------------------------
+__global__ void __launch_bounds__(256) k_scatter_img_embeds(
+    float* __restrict__ resid, const bf16* __restrict__ img_embs,
+    const int* __restrict__ dst_rows, int n_img, int H) {
+    const int j = blockIdx.x;
+    if (j >= n_img) return;
+    const int dst_row = dst_rows[j];
+    float* out = resid + (size_t)dst_row * H;
+    const bf16* in = img_embs + (size_t)j * H;
+    for (int c = threadIdx.x; c < H; c += 256) {
+        out[c] = __bfloat162float(in[c]);
+    }
+}
+
+inline void scatter_img_embeds(float* resid, const bf16* img_embs, const int* dst_rows,
+                               int n_img, int H, cudaStream_t st) {
+    if (n_img <= 0) return;
+    k_scatter_img_embeds<<<n_img, 256, 0, st>>>(resid, img_embs, dst_rows, n_img, H);
+}
+
 }  // namespace glimmer

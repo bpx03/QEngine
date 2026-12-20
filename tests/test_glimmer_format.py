@@ -82,12 +82,17 @@ def test_effort_and_prepare():
 
     msgs = prepare([
         {"role": "developer", "content": "Be brief."},
+        {"role": "user", "content": [
+            {"type": "image"},
+            {"type": "text", "text": "Describe this."},
+        ]},
         {"role": "assistant", "content": None, "thinking": "hmm",
          "tool_calls": [{"id": "1", "function": {"name": "f", "arguments": '{"a": 1}'}}]},
     ])
     assert msgs[0]["role"] == "system"
-    assert msgs[1]["reasoning_content"] == "hmm"
-    assert msgs[1]["tool_calls"][0]["function"]["arguments"] == {"a": 1}
+    assert msgs[1]["content"] == [{"type": "image"}, {"type": "text", "text": "Describe this."}]
+    assert msgs[2]["reasoning_content"] == "hmm"
+    assert msgs[2]["tool_calls"][0]["function"]["arguments"] == {"a": 1}
 
 
 def test_stop_spans_and_answer_start():

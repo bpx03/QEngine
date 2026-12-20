@@ -84,6 +84,32 @@ def effort(kw):
     return kw
 
 
+_MEDIA_TYPES = ("image", "image_url", "input_image", "video", "video_url", "input_video")
+
+
+def _prepare_content(c):
+    """Preserve multimodal list parts so chat_template.jinja emits <|patch|>/<|video|>;
+    otherwise collapse text-only content to a plain string."""
+    if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") in _MEDIA_TYPES for p in c):
+        parts = []
+        for p in c:
+            if isinstance(p, str):
+                if p:
+                    parts.append({"type": "text", "text": p})
+            elif isinstance(p, dict):
+                t = p.get("type", "")
+                if t in _MEDIA_TYPES:
+                    parts.append(p)
+                elif isinstance(p.get("text"), str):
+                    parts.append({"type": "text", "text": p["text"]})
+                else:
+                    parts.append({"type": "text", "text": json.dumps(p, ensure_ascii=False, default=str)})
+            elif p is not None:
+                parts.append({"type": "text", "text": str(p)})
+        return parts
+    return _text(c)
+
+
 def prepare(messages):
     """Prepare OpenAI-shaped messages for Muse Glimmer's chat_template.jinja."""
     out = []
@@ -92,7 +118,7 @@ def prepare(messages):
         if m.get("role") == "developer":
             m["role"] = "system"
         if "content" in m:
-            m["content"] = _text(m["content"])
+            m["content"] = _prepare_content(m["content"])
         if m.get("role") == "assistant":
             r = m.get("reasoning_content")
             for k in ("reasoning", "thinking"):

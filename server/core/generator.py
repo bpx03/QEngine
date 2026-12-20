@@ -161,6 +161,8 @@ class Generator:
         # a tokenizer without it has no image prompts, eos is then only a valid placeholder
         self.image_pad = self.tok.token_to_id("<|image_pad|>")
         if self.image_pad is None:
+            self.image_pad = self.tok.token_to_id("<|patch|>")
+        if self.image_pad is None:
             self.image_pad = min(prof.eos_ids) if prof.eos_ids else 0
         self.im_end_nl = self.tok.encode("<|im_end|>\n", add_special_tokens=False).ids
         # loop guard (server/loop_guard.py): the repeated reply's tokens seed the penalty, without special tokens

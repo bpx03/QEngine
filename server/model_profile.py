@@ -111,7 +111,7 @@ FAMILIES = {
     "glimmer": dict(
         served_name="muse-glimmer-1.5-30b-qengine",
         mtp_k=0,
-        split="", lib="build/libqglimmer.so", vision=False,
+        split="", lib="build/libqglimmer.so", vision=True,
         prefill_chunk_idle=1024,
         drop_empty_turns=False, merge_system=False,
         tool_format="muse_glimmer",
@@ -405,10 +405,10 @@ class Knob:
 # server flags (argparse dest -> row); only flags given on the command line are checked
 FLAGS = {
     "lsa": Knob({Q27}, when=lambda v, a: str(v).strip().lower() not in _OFF, note="Latent Sparse Attention is for Qwen3.8-27B only; the model keeps its own attention"),
-    "vision": Knob(QWEN, note="no image input; images in requests are replaced by a text note",
+    "vision": Knob(QWEN | {GLIMMER}, note="no image input; images in requests are replaced by a text note",
                    when=lambda v, a: bool(v)),
-    "vision_device": Knob(QWEN, note="no image input"),
-    "max_image_pixels": Knob(QWEN, note="no image input"),
+    "vision_device": Knob(QWEN | {GLIMMER}, note="no image input"),
+    "max_image_pixels": Knob(QWEN | {GLIMMER}, note="no image input"),
     "mtp_k": Knob(ALL - {DSV4, GPTOSS, INK}, note="the engine ignores the draft count: DSV4's and Inkling's DSpark drafters plan their own, gpt-oss drafts by prompt lookup (GPTOSS_LOOKUP)"),
     "mtp_file": Knob({Q27}, note="the engine loads its own MTP head (Flash-Next: mtp*.safetensors in the model directory)"),
     "split": Knob(QWEN | {GLM}, note="the engine places its weights itself"),  # (GLM: routed expert columns per card)

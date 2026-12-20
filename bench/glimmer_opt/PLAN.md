@@ -358,3 +358,45 @@
   - `test_glimmer_format.py` + full `test_glimmer_phase_a.py` (9/9 CAPI + all live HTTP): **ALL PASS**.
   - `C=1 ctx=256`: `105.3 tok/s` (`9.49 ms`) | `C=32 ctx=256`: **`1,912.8 tok/s`** (`16.73 ms`)
   - `C=1 ctx=4096`: `100.6 tok/s` (`9.90 ms`) | `C=32 ctx=4096`: **`1,638.5 tok/s`** (`19.53 ms`)
+
+
+---
+
+## Phase C: Tier 9 (Multimodal Vision — `muse_glimmer_vision` & `qe_start_mm`)
+
+**Goal:** Full Tier 9 multimodal image support (`--vision 1`) achieving **9/9 QEngine capability group parity** (`chunked, batch, cache, archive, monitor, stops, grammar, logprobs, vision`) with **0 MB resident VRAM** on text-only workloads and **zero speed regression**.
+
+### Implemented
+- **GPU Image Embedding Scatter (`src/models/glimmer/kernels.cuh` Section 18, `engine.h`, `engine.cu`, `capi.cpp`):**
+  - Added `k_scatter_img_embeds` / `scatter_img_embeds`: converts BF16 vision embeddings to FP32 and scatters directly into `w.resid` rows, reusing `w.w_scratch` (**zero extra VRAM**).
+  - Defined `kImgToken = (1 << 30)`, added `pf_img` / `pf_img_ord` to `SlotState`, wired image-row sanitization (`>= kImgToken` → `0` for `embed_fq4_norm`) + scatter into both `forward_chunk` and `forward_chunk_multi` (zero overhead when `n_img_chunk == 0`), and exported `qe_start_mm` + multimodal `qe_start_begin`.
+  - Pure 1D RoPE (`delta = 0`), matching `MuseGlimmerModel`'s text backbone; content-derived `>= kImgToken` IDs let Tier 4 prefix caching and Tier 5 RAM/disk archiving cache image KV automatically.
+- **Plain-PyTorch On-Demand Vision Encoder (`server/features/vision_glimmer.py`):**
+  - Implements the 50-layer ViT-G/14 (`dim=1536`, `heads=16`, `hd=96`, `patch=14`, `merge=2`, `temporal=2`) matching HF `MuseGlimmerVisionModel` + `MuseGlimmerImageProcessor` + `MuseGlimmerModel.get_image_features` with no `transformers` dependency:
+    - `(temporal, channel, 14, 14)` patchify + LANCZOS `smart_resize` (`patch*merge = 28`),
+    - swapped-axis bilinear position interpolation (`grid_thw[:, [0, 2, 1]]`, `align_corners=False`, `padding="zeros"`),
+    - `32×32` patch windowing + full attention layers, flipped `[w, h] + 1` 2D axial RoPE,
+    - on-the-fly GPU dequantization of shard-4 `int4_affine` (`gs=32`, 200 modules) and `int8_symmetric` (`gs=32`, 100 modules),
+    - channel-major 2×2 `pixel_shuffle`, 2-layer GELU `vision_adapter`, `vision_projection` (`4096 → 6656`), and scaleless `perception_emb_norm` (`eps=1e-5`).
+  - **On-demand streaming (`QE_VISION_ONDEMAND=1`, default on CUDA):** keeps packed shard-4 weights (`~1.65 GB`) in pinned host RAM, streams 1 layer ahead on `copy_stream` with `record_stream(cur_stream)` handoff, and frees device allocations immediately after encode (**`0.0 MB` resident VRAM**, `~205 ms` for `500×900` → `576` tokens).
+  - Expands `<|patch|>` (`200092`) into `<|image_start|>` (`200080`) + content-derived image tokens + `<|image_end|>` (`200081`).
+- **Server Wiring (`server/features/vision.py`, `server/formats/muse_glimmer.py`, `server/model_profile.py`, `server/core/generator.py`):**
+  - `VisionEncoder.__new__` dispatches `muse_glimmer*` checkpoints to `MuseGlimmerVisionEncoder`.
+  - `formats/muse_glimmer.py:prepare()` preserves multimodal list parts (`image` / `video`) so `chat_template.jinja` renders `<|patch|>`.
+  - Enabled `vision=True` in `FAMILIES["glimmer"]`, added `GLIMMER` to `FLAGS["vision"]` / `vision_device` / `max_image_pixels`, and added `<|patch|>` fallback for `generator.image_pad`.
+
+### Verification & Regression Results
+- **Direct C API (`5/5` PASS, `9/9` QEngine capability groups `True`):**
+  - `VisionEncoder` dispatch -> `MuseGlimmerVisionEncoder` (`ondemand=True`, `0.0 MB` resident GPU1 VRAM before & after encode).
+  - `qe_start_mm` one-shot on red square -> `"Red square"`.
+  - `qe_start_begin` chunked across 4 chunks on non-square `560×280` `"739"` -> `"739"`.
+  - Multi-turn follow-up on same image: `reused = 377/378` (100% image prefix cache hit) -> `"White"`.
+  - Tier 5 RAM archive eviction & restore on multimodal conversation: `from_archive=True`, `reused = 455/456` -> `"Square"`.
+  - Concurrent mixed `forward_chunk_multi` + `step_batch` (blue circle on yellow + `15 + 27`) -> `"A blue circle on a yellow background."` & `"42"`.
+- **Live HTTP `server/app.py --vision 1` (ALL PASS):**
+  - `/health` (`status: ok, vision: ok`), `/v1/models` (`input_modalities: ["text", "image"]`), `/props` (`modalities.vision: true`), zero ignored-flag warnings.
+  - OpenAI `/v1/chat/completions` (`image_url` data URIs): red square (`"Red square"`), `"739"` OCR (`"739"`), multi-turn follow-up (`"White"`, `cached_tokens = 317/316`), 4 concurrent mixed image+text requests (`"Blue circle"`, `"739"`, `"57"`, `"Paris"`), and `/api/stats` healthy on-demand vision counters (`encodes: 3, cuda_errors: 0, broken: false, mode: "on demand"`).
+- **Unit Suite + Zero Speed Regression (`2 × RTX 3090 Ti` BF16 Global KV):**
+  - `test_glimmer_format.py` (including multimodal `prepare()` preservation): **ALL PASS**.
+  - `C=1 ctx=256`: `105.5 tok/s` (`9.47 ms`) | `C=32 ctx=256`: **`1,915.5 tok/s`** (`16.72 ms`, baseline `1,916.3`)
+  - `C=1 ctx=4096`: `100.5 tok/s` (`9.95 ms`) | `C=32 ctx=4096`: **`1,642.8 tok/s`** (`19.48 ms`, baseline `1,642.5`)
