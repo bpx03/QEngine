@@ -152,6 +152,11 @@ public:
     int logits_batched(int slot);
     int logits_top(int slot, int row, int* ids, float* vals, double* lse) const;
 
+    // Tier 10: Activation steering & residual capture
+    int set_steering(int vec, float scale, int mode, int lo, int hi);
+    const char* steer_info() const;
+    int capture(const int* ids, int n, int r0, float* out);
+
     int last_reused() const { return last_reused_; }
     int last_slot() const { return last_slot_; }
     int cached_len() const;

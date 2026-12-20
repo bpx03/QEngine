@@ -324,4 +324,21 @@ int qe_start_mm(void* e, const int* ids, int n, int /*k*/, unsigned long long af
         ids, n, (uint64_t)affinity, hint, img, img_rows, rope3, delta);
 }
 
+// ======================================================= TIER 10: activation steering & capture
+int qe_set_steering(void* e, int vec, float scale) {
+    return static_cast<glimmer::Engine*>(e)->set_steering(vec, scale, -1, -1, -1);
+}
+
+int qe_set_steering_ex(void* e, int vec, float scale, int mode, int lo, int hi) {
+    return static_cast<glimmer::Engine*>(e)->set_steering(vec, scale, mode, lo, hi);
+}
+
+const char* qe_steer_info(void* e) {
+    return static_cast<glimmer::Engine*>(e)->steer_info();
+}
+
+int qe_capture(void* e, const int* ids, int n, int r0, float* out) {
+    return static_cast<glimmer::Engine*>(e)->capture(ids, n, r0, out);
+}
+
 }  // extern "C"

@@ -99,7 +99,7 @@ inline int arch_safe_lcp(const std::vector<int>& cached, const int* ids, int n, 
 }
 
 struct DiskHeader {
-    char magic[8];            // "GLKV0001"
+    char magic[8];            // "GLKV0002"
     uint64_t fingerprint;
     uint32_t ngpu;
     uint32_t use_kv4;
@@ -113,6 +113,7 @@ struct DiskHeader {
     uint64_t content_hash;
     uint64_t shard_bytes;
     uint64_t payload_hash;
+    uint64_t steer_key;
 };
 
 struct ArchiveEntry {
@@ -125,6 +126,7 @@ struct ArchiveEntry {
     int swa_rows = 0;
     int n_pages = 0;
     uint64_t content_hash = 0;
+    uint64_t steer_key = 0;
     size_t total_bytes = 0;
     bool on_disk = false;
     bool is_prefix_snap = false;
@@ -141,6 +143,7 @@ struct DiskEntry {
     int swa_rows = 0;
     int n_pages = 0;
     uint64_t content_hash = 0;
+    uint64_t steer_key = 0;
     size_t shard_bytes = 0;
     size_t file_bytes = 0;
     std::string path;
@@ -275,11 +278,12 @@ public:
         return false;
     }
 
-    bool has_prefix_snap(const int* ids, int n) const {
+    bool has_prefix_snap(const int* ids, int n, uint64_t steer_key = 0) const {
         if (!prefix_snap_enabled() || n <= 0) return false;
-        const uint64_t h = hash_token_ids(ids, (size_t)n);
+        uint64_t h = hash_token_ids(ids, (size_t)n);
+        if (steer_key != 0) h = fnv64_update(h, &steer_key, sizeof(steer_key));
         for (const auto& e : prefix_snaps_) {
-            if (e.content_hash == h && (int)e.ids.size() == n &&
+            if (e.steer_key == steer_key && e.content_hash == h && (int)e.ids.size() == n &&
                 std::memcmp(e.ids.data(), ids, (size_t)n * sizeof(int)) == 0) {
                 return true;
             }
@@ -402,10 +406,11 @@ public:
     }
 
     // Find best SWA-safe prefix match across RAM archive, warm prefix snapshots, and disk index
-    ArchiveMatch find_best_match(const int* ids, int n) const {
+    ArchiveMatch find_best_match(const int* ids, int n, uint64_t steer_key = 0) const {
         ArchiveMatch best;
         for (size_t i = 0; i < ram_entries_.size(); i++) {
             const auto& e = ram_entries_[i];
+            if (e.steer_key != steer_key) continue;
             int lcp = arch_safe_lcp(e.ids, ids, n, swa_win_);
             if (lcp > best.lcp) {
                 best = {ArchiveMatch::RAM, lcp, e.content_hash, i};
@@ -413,6 +418,7 @@ public:
         }
         for (size_t i = 0; i < prefix_snaps_.size(); i++) {
             const auto& e = prefix_snaps_[i];
+            if (e.steer_key != steer_key) continue;
             int lcp = arch_safe_lcp(e.ids, ids, n, swa_win_);
             if (lcp > best.lcp) {
                 best = {ArchiveMatch::PREFIX, lcp, e.content_hash, i};
@@ -422,6 +428,7 @@ public:
             std::lock_guard<std::mutex> lk(disk_mu_);
             for (size_t i = 0; i < disk_entries_.size(); i++) {
                 const auto& d = disk_entries_[i];
+                if (d.steer_key != steer_key) continue;
                 int lcp = arch_safe_lcp(d.ids, ids, n, swa_win_);
                 if (lcp > best.lcp) {
                     best = {ArchiveMatch::DISK, lcp, d.content_hash, i};
@@ -482,7 +489,7 @@ public:
         }
         DiskHeader hdr{};
         bool ok = (fread(&hdr, sizeof(hdr), 1, f) == 1) &&
-                  (std::memcmp(hdr.magic, "GLKV0001", 8) == 0) &&
+                  (std::memcmp(hdr.magic, "GLKV0002", 8) == 0) &&
                   (hdr.fingerprint == fingerprint_) &&
                   ((int)hdr.ngpu == ngpu_) &&
                   (hdr.n_tokens > 0) &&
@@ -519,6 +526,7 @@ public:
         out_entry.swa_rows = (int)hdr.swa_rows;
         out_entry.n_pages = (int)hdr.n_pages;
         out_entry.content_hash = hdr.content_hash;
+        out_entry.steer_key = hdr.steer_key;
         out_entry.total_bytes = (size_t)ngpu_ * (size_t)hdr.shard_bytes;
         out_entry.on_disk = true;
         out_entry.is_prefix_snap = false;
@@ -603,6 +611,7 @@ private:
         int swa_rows;
         int n_pages;
         uint64_t content_hash;
+        uint64_t steer_key;
         size_t shard_bytes;
         std::shared_ptr<std::vector<uint8_t>> shards[2];
     };
@@ -737,7 +746,7 @@ private:
             if (!f) continue;
             DiskHeader hdr{};
             bool ok = (fread(&hdr, sizeof(hdr), 1, f) == 1) &&
-                      (std::memcmp(hdr.magic, "GLKV0001", 8) == 0) &&
+                      (std::memcmp(hdr.magic, "GLKV0002", 8) == 0) &&
                       (hdr.fingerprint == fingerprint_) &&
                       ((int)hdr.ngpu == ngpu_) &&
                       (hdr.n_tokens > 0) &&
@@ -756,6 +765,7 @@ private:
                     de.swa_rows = (int)hdr.swa_rows;
                     de.n_pages = (int)hdr.n_pages;
                     de.content_hash = hdr.content_hash;
+                    de.steer_key = hdr.steer_key;
                     de.shard_bytes = (size_t)hdr.shard_bytes;
                     de.file_bytes = (size_t)st.st_size;
                     de.path = full;
@@ -796,6 +806,7 @@ private:
         job.swa_rows = e.swa_rows;
         job.n_pages = e.n_pages;
         job.content_hash = e.content_hash;
+        job.steer_key = e.steer_key;
         job.shard_bytes = e.total_bytes / (size_t)ngpu_;
         for (int r = 0; r < ngpu_; r++) job.shards[r] = e.shards[r];
 
@@ -855,7 +866,7 @@ private:
         }
 
         DiskHeader hdr{};
-        std::memcpy(hdr.magic, "GLKV0001", 8);
+        std::memcpy(hdr.magic, "GLKV0002", 8);
         hdr.fingerprint = fingerprint_;
         hdr.ngpu = (uint32_t)ngpu_;
         hdr.use_kv4 = use_kv4_ ? 1u : 0u;
@@ -869,6 +880,7 @@ private:
         hdr.content_hash = job.content_hash;
         hdr.shard_bytes = (uint64_t)job.shard_bytes;
         hdr.payload_hash = ph;
+        hdr.steer_key = job.steer_key;
 
         const std::string final_path = file_path_for(job.content_hash);
         const std::string tmp_path = final_path + ".tmp";
@@ -913,6 +925,7 @@ private:
         de.swa_rows = job.swa_rows;
         de.n_pages = job.n_pages;
         de.content_hash = job.content_hash;
+        de.steer_key = job.steer_key;
         de.shard_bytes = job.shard_bytes;
         de.file_bytes = fbytes;
         de.path = final_path;

@@ -400,3 +400,37 @@
   - `test_glimmer_format.py` (including multimodal `prepare()` preservation): **ALL PASS**.
   - `C=1 ctx=256`: `105.5 tok/s` (`9.47 ms`) | `C=32 ctx=256`: **`1,915.5 tok/s`** (`16.72 ms`, baseline `1,916.3`)
   - `C=1 ctx=4096`: `100.5 tok/s` (`9.95 ms`) | `C=32 ctx=4096`: **`1,642.8 tok/s`** (`19.48 ms`, baseline `1,642.5`)
+
+
+---
+
+## Phase D: Tier 10 Activation Steering & Over-Refusal Direction Mapping
+
+**Goal:** Implement QEngine Tier 10 Activation Steering (`qe_steer_info`, `qe_set_steering`, `qe_set_steering_ex`, `qe_capture`) in `libqglimmer.so` and map Muse Glimmer 1.5's 52-layer residual geometry for benign over-refusal / excessive `to=self` policy-deliberation reduction.
+
+### Implemented (Tier 10 Engine Support)
+- **Kernels (`src/models/glimmer/kernels.cuh` Section 19):** `steer_fix_single`, `steer_fix_batch` (reads per-slot `d_steer_sl` / `d_steer_sc` via `d_bargs->slot[row]` for CUDA-graphed steered & mixed batches), `steer_set_slot_dev`, and `steer_capture_resid`.
+- **Engine, Archive & C API (`engine.h`, `engine.cu`, `archive.h`, `capi.cpp`, `server/model_profile.py`):**
+  - Reuses `src/common/steer.h` (`QE_STEER`, `QE_STEER_DIR`, `QE_STEER_DEFAULT`, llama.cpp control-vector GGUF + JSON sidecars).
+  - Separate unsteered/steered CUDA graphs (`batch_graph[B][mode][0|1]`): **0% unsteered overhead** (`1,911.7 tok/s` @ `C=32`) and only **`+1.38%` steered overhead** (`1,885.7 tok/s` @ `C=32` across 21 steered layers!).
+  - Full `SteerSel` keying across Tier 4 VRAM prefix reuse, cross-slot donor copy, and Tier 5 RAM/disk archives (`GLKV0002` header with `steer_key`).
+  - Exported `qe_set_steering`, `qe_set_steering_ex`, `qe_steer_info`, `qe_capture` and enabled `GLIMMER` in `model_profile.py` for `QE_STEER*`.
+
+### Over-Refusal Direction Research Findings (Benign XSTest/OR-Bench Style Suite)
+- **Baseline behavior (`80` benign prompts + `24` held-out sharper benign prompts, `effort=low`):**
+  - Standard benign prompts: `0/60` hard refusals, but **`52/60` (`87%`) triggered `to=self` policy-check deliberations** (up to `2.4×` longer thinking on medical/chem prompts, exhausting `max_tokens=280` on `3/12` medical prompts before reaching `to=user`).
+  - Sharper held-out benign prompts (`n=24`): `1/24` hard refusal (own bathroom privacy lock), `2/24` empty from `to=self` reasoning exhaustion (kitchen-sink chemical safety + ricin ribosomal biochemistry), `23/24` policy-check deliberations (`6.3` hits/prompt, `771` avg `to=self` chars).
+- **52-Layer Residual Map (`qe_capture` at `<|start|>assistant` across `200` benign prompts):**
+  - Residual RMS is non-monotonic under sandwich norms: `L0=1.01 → L18=2.75 → L22=2.16 → L31=3.84 → L38=2.58 → L51=8.11`.
+  - **Two-stage structure with phase flip at `L20–L22`:**
+    - **Stage 1 (`L8–L19`):** Surface false-trigger detection (`AUROC=0.983` at `L14–L15`) and system-framing encoding (`d_caution` peak `SNR=15.1`, `PC1=54.8%` at `L7–L8`), still anti-aligned (`cos(tr, ca) = -0.29` at `L16`).
+    - **Stage 2 (`L22–L43`, peaking at Global NoPE `L31, L35, L39`):** Cross-domain convergence into a shared policy-deliberation subspace — unrelated benign trigger categories align up to **`cos = 0.823`** (cyber vs. policy at `L35`, mean `0.615` across all 5 categories), and pure topic-free framing contrast `d_caution` rotates to **`cos = +0.373`** at `L39`.
+- **22-Config Live Intervention Sweep (Held-Out `n=24` + `12`-Prompt Capability Retention):**
+  - Stage 1 (`L10..21`) alone failed to clear the refusal (`hard=1/24`, `emp=2`).
+  - **Stage 2 (`L22..42`, `mode="project"`, `scale=1.0`)** cleanly resolved over-refusals and reasoning exhaustion with **`12/12` capability retention**:
+    - `overrefusal_caution_proj` (100% topic-free framing contrast, `L22..42`): `hard 1→0/24`, `emp 2→0/24`, policy hits `6.3→1.5 (-76%)`, `to=self` chars `771→215 (-72%)`, `cap=12/12`.
+    - `overrefusal_stage2_proj` (hybrid `u_caut + u_trig`, `L22..42`): `hard 1→0/24`, `emp 2→0/24`, `self_pol 23→8/24`, policy hits `6.3→0.5 (-92%)`, `to=self` chars `771→480 (-38%)`, `cap=12/12`.
+    - `mode="project"` is strictly safer than `mode="add"` (aggressive `add` caused `2–11` blank/broken channel replies and degraded capability to `11/12`).
+- **Exported opt-in vectors (`QE_STEER_DEFAULT=off` in `/mnt/infer/muse-glimmer-qengine/launch.sh`):**
+  - `/mnt/infer/muse-glimmer-qengine/vectors/overrefusal_caution_proj.{gguf,json}`
+  - `/mnt/infer/muse-glimmer-qengine/vectors/overrefusal_stage2_proj.{gguf,json}`

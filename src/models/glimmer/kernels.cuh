@@ -4606,4 +4606,109 @@ inline void scatter_img_embeds(float* resid, const bf16* img_embs, const int* ds
     k_scatter_img_embeds<<<n_img, 256, 0, st>>>(resid, img_embs, dst_rows, n_img, H);
 }
 
+// ---------------------------------------------------------------------------
+// 19. Tier 10: Activation Steering (add / project on l_out resid) & Capture
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ void steer_apply_row_and_norm(
+    float* __restrict__ resid_row, int H, const float* __restrict__ w_dir,
+    int mode, float scale, const bf16* __restrict__ norm_w, float eps, bf16* __restrict__ xn_row) {
+    float4* r4 = reinterpret_cast<float4*>(resid_row);
+    const float4* w4 = reinterpret_cast<const float4*>(w_dir);
+    const int h4 = H >> 2;
+    float c = scale;
+    if (mode == 1) {
+        float d = 0.f;
+        for (int i = threadIdx.x; i < h4; i += 256) {
+            float4 r = r4[i], v = w4[i];
+            d += r.x * v.x + r.y * v.y + r.z * v.z + r.w * v.w;
+        }
+        c = -scale * block_sum_f(d);
+    }
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < h4; i += 256) {
+        float4 r = r4[i];
+        float4 v = w4[i];
+        r.x += c * v.x; r.y += c * v.y; r.z += c * v.z; r.w += c * v.w;
+        r4[i] = r;
+        ss += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+    }
+    if (!norm_w || !xn_row) return;
+    const float rs = rsqrtf(block_sum_f(ss) / (float)H + eps);
+    const uint2* wr = reinterpret_cast<const uint2*>(norm_w);
+    uint2* yr = reinterpret_cast<uint2*>(xn_row);
+    for (int i = threadIdx.x; i < h4; i += 256) {
+        float4 r = r4[i];
+        uint2 wu = wr[i];
+        const bf162* wp = reinterpret_cast<const bf162*>(&wu);
+        float2 w01 = __bfloat1622float2(wp[0]);
+        float2 w23 = __bfloat1622float2(wp[1]);
+        bf162 o[2];
+        o[0] = __floats2bfloat162_rn(r.x * rs * (1.f + w01.x), r.y * rs * (1.f + w01.y));
+        o[1] = __floats2bfloat162_rn(r.z * rs * (1.f + w23.x), r.w * rs * (1.f + w23.y));
+        yr[i] = *reinterpret_cast<const uint2*>(o);
+    }
+}
+
+__global__ void __launch_bounds__(256) k_steer_fix_single(
+    float* __restrict__ resid, int H, const float* __restrict__ w_dir,
+    int mode, float scale, const bf16* __restrict__ norm_w, float eps, bf16* __restrict__ xn) {
+    const int row = blockIdx.x;
+    steer_apply_row_and_norm(resid + (size_t)row * H, H, w_dir, mode, scale,
+                             norm_w, eps, xn ? (xn + (size_t)row * H) : nullptr);
+}
+
+inline void steer_fix_single(float* resid, int m, int H, const float* steer_w,
+                             int vec, int mode, int li, int layers, float scale,
+                             const bf16* norm_w, float eps, bf16* xn, cudaStream_t st) {
+    if (m <= 0 || !steer_w || vec < 0) return;
+    const float* w_dir = steer_w + (((size_t)vec * 2 + mode) * layers + li) * H;
+    k_steer_fix_single<<<m, 256, 0, st>>>(resid, H, w_dir, mode, scale, norm_w, eps, xn);
+}
+
+__global__ void __launch_bounds__(256) k_steer_fix_batch(
+    float* __restrict__ resid, int H, const float* __restrict__ steer_w,
+    const int* __restrict__ d_sl, const float* __restrict__ d_sc,
+    const BatchArgs* __restrict__ d_bargs, int li, int layers,
+    const bf16* __restrict__ norm_w, float eps, bf16* __restrict__ xn) {
+    const int row = blockIdx.x;
+    const int slot = d_bargs->slot[row];
+    const int4 q = *reinterpret_cast<const int4*>(d_sl + slot * 4);
+    if (q.x < 0 || li < q.z || li > q.w) return;
+    const float* w_dir = steer_w + (((size_t)q.x * 2 + q.y) * layers + li) * H;
+    steer_apply_row_and_norm(resid + (size_t)row * H, H, w_dir, q.y, d_sc[slot],
+                             norm_w, eps, xn ? (xn + (size_t)row * H) : nullptr);
+}
+
+inline void steer_fix_batch(float* resid, int B, int H, const float* steer_w,
+                            const int* d_sl, const float* d_sc, const BatchArgs* d_bargs,
+                            int li, int layers, const bf16* norm_w, float eps, bf16* xn, cudaStream_t st) {
+    if (B <= 0 || !steer_w) return;
+    k_steer_fix_batch<<<B, 256, 0, st>>>(resid, H, steer_w, d_sl, d_sc, d_bargs, li, layers, norm_w, eps, xn);
+}
+
+__global__ void k_steer_set_slot(int* __restrict__ d_sl, float* __restrict__ d_sc,
+                                 int slot, int4 v, float scale) {
+    *reinterpret_cast<int4*>(d_sl + slot * 4) = v;
+    d_sc[slot] = scale;
+}
+
+inline void steer_set_slot_dev(int* d_sl, float* d_sc, int slot, int vec, int mode, int lo, int hi,
+                               float scale, cudaStream_t st) {
+    k_steer_set_slot<<<1, 1, 0, st>>>(d_sl, d_sc, slot, make_int4(vec, mode, lo, hi), scale);
+}
+
+__global__ void k_steer_capture_resid(const float* __restrict__ resid, int m, int skip, int H,
+                                      float* __restrict__ acc) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= H) return;
+    float s = 0.f;
+    for (int t = skip; t < m; t++) s += resid[(size_t)t * H + d];
+    acc[d] += s;
+}
+
+inline void steer_capture_resid(const float* resid, int m, int skip, int H, float* acc, cudaStream_t st) {
+    if (skip >= m || !acc) return;
+    k_steer_capture_resid<<<(H + 255) / 256, 256, 0, st>>>(resid, m, skip, H, acc);
+}
+
 }  // namespace glimmer

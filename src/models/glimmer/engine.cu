@@ -21,6 +21,7 @@
 #include <unordered_map>
 
 #include "../../common/load_safetensors.h"
+#include "../../common/steer.h"
 
 namespace glimmer {
 
@@ -125,8 +126,14 @@ struct Worker {
     int d_bias_cap = 0;
     float* h_raw_logits_pin = nullptr; // lazy [kMaxSlots * v_l] pinned raw logits capture
     uint32_t* p2p_ready = nullptr;  // [kP2pSlots] device P2P barrier flags
-    cudaGraphExec_t batch_graph[kMaxSlots + 1][2] = {};
+    cudaGraphExec_t batch_graph[kMaxSlots + 1][2][2] = {};  // [B][mode][steered]
     int batch_graph_topk[kMaxSlots + 1] = {};
+
+    // Tier 10: Activation steering & residual capture buffers
+    float* d_steer_w = nullptr;     // [n_vecs][2][layers][H] (allocated only when vectors loaded)
+    int* d_steer_sl = nullptr;      // [kMaxSlots * 4] {vec, mode, lo, hi}
+    float* d_steer_sc = nullptr;    // [kMaxSlots] scale
+    float* d_cap_acc = nullptr;     // lazy [layers * H] FP32 capture accumulator (GPU 0 only)
 
     float* resid = nullptr;         // [kGlimmerChunk][H]
     bf16* xn = nullptr;             // [kGlimmerChunk][H]
@@ -254,9 +261,12 @@ struct Worker {
         if (dfl.h_v_argmax_pin) cudaFreeHost(dfl.h_v_argmax_pin);
         for (int s = 0; s <= kMaxSlots; s++) {
             for (int m = 0; m < 2; m++) {
-                if (batch_graph[s][m]) cudaGraphExecDestroy(batch_graph[s][m]);
+                for (int st = 0; st < 2; st++) {
+                    if (batch_graph[s][m][st]) cudaGraphExecDestroy(batch_graph[s][m][st]);
+                }
             }
         }
+        if (d_cap_acc) cudaFree(d_cap_acc);
         for (int b = 0; b < 2; b++) {
             if (ready_ev[b]) cudaEventDestroy(ready_ev[b]);
             if (done_ev[b]) cudaEventDestroy(done_ev[b]);
@@ -466,6 +476,16 @@ struct Worker {
         max_pages = (max_ctx + kKvPageSize - 1) / kKvPageSize;
         d_tokens = (int*)dalloc(kGlimmerChunk * sizeof(int));
         d_img_rows = (int*)dalloc(kGlimmerChunk * sizeof(int));
+        d_steer_sl = (int*)dalloc((size_t)kMaxSlots * 4 * sizeof(int));
+        d_steer_sc = (float*)dalloc((size_t)kMaxSlots * sizeof(float));
+        {
+            std::vector<int> init_sl((size_t)kMaxSlots * 4, -1);
+            std::vector<float> init_sc((size_t)kMaxSlots, 1.f);
+            CUDA_CHECK(cudaMemcpyAsync(d_steer_sl, init_sl.data(), init_sl.size() * sizeof(int),
+                                       cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_steer_sc, init_sc.data(), init_sc.size() * sizeof(float),
+                                       cudaMemcpyHostToDevice, stream));
+        }
         d_args = (DecodeArgs*)dalloc(sizeof(DecodeArgs));
         d_bargs = (BatchArgs*)dalloc(sizeof(BatchArgs));
         d_page_table = (int*)dalloc((size_t)num_slots * max_pages * sizeof(int));
@@ -910,6 +930,9 @@ struct SlotState {
     int top_ids[8][kTopKMax] = {};
     float top_vals[8][kTopKMax] = {};
     double top_lse[8] = {};
+
+    // Tier 10: Active steering selection of this slot's KV state
+    qsteer::SteerSel steer;
 };
 
 struct Engine::Impl {
@@ -944,6 +967,37 @@ struct Engine::Impl {
     // Tier 5: Host-RAM + Disk KV archive & warm system-prefix snapshots
     ArchiveManager archive;
     uint64_t next_conv_id = 1;
+
+    // Tier 10: Activation steering & residual capture
+    std::vector<qsteer::SteerSpec> steer_vecs;
+    int steer_def = -1;
+    std::string steer_json = "{\"default\": null, \"vectors\": [], \"dropped\": []}";
+    qsteer::SteerSel pending_steer;
+    bool no_reuse = false;
+    bool cap_active = false;
+    int cap_r0 = 0;
+
+    uint64_t steer_key_of(const qsteer::SteerSel& s) const {
+        if (!s.on() || s.vec < 0 || s.vec >= (int)steer_vecs.size()) return 0;
+        uint64_t h = 14695981039346656037ULL;
+        const std::string& nm = steer_vecs[s.vec].name;
+        h = fnv64_update(h, nm.data(), nm.size());
+        int vals[3] = {s.mode, s.lo, s.hi};
+        h = fnv64_update(h, vals, sizeof(vals));
+        uint32_t sb = 0;
+        std::memcpy(&sb, &s.scale, sizeof(sb));
+        h = fnv64_update(h, &sb, sizeof(sb));
+        return h ? h : 1ULL;
+    }
+
+    void sync_slot_steer_dev(int slot, const qsteer::SteerSel& s) {
+        if (steer_vecs.empty()) return;
+        for (auto& wp : workers) {
+            CUDA_CHECK(cudaSetDevice(wp->dev));
+            steer_set_slot_dev(wp->d_steer_sl, wp->d_steer_sc, slot,
+                               s.vec, s.mode, s.lo, s.hi, s.scale, wp->stream);
+        }
+    }
 
     // Persistent double-buffer slot index & monotonic P2P sequence across calls
     int ar_buf = 0;
@@ -1022,7 +1076,9 @@ struct Engine::Impl {
             if (!archive.prefix_snap_enabled()) return false;
         }
 
-        const uint64_t chash = hash_token_ids(S.cached_ids.data(), (size_t)n_tok);
+        const uint64_t sk = steer_key_of(S.steer);
+        uint64_t chash = hash_token_ids(S.cached_ids.data(), (size_t)n_tok);
+        if (sk != 0) chash = fnv64_update(chash, &sk, sizeof(sk));
         if (!is_prefix_snap) {
             if ((S.archived_hash == chash && S.archived_len == (size_t)n_tok) ||
                 archive.has_ram_exact(chash, (size_t)n_tok)) {
@@ -1030,7 +1086,7 @@ struct Engine::Impl {
                 S.archived_len = (size_t)n_tok;
                 return true;
             }
-        } else if (archive.has_prefix_snap(S.cached_ids.data(), n_tok)) {
+        } else if (archive.has_prefix_snap(S.cached_ids.data(), n_tok, sk)) {
             return true;
         }
 
@@ -1054,6 +1110,7 @@ struct Engine::Impl {
         entry.swa_rows = swa_rows;
         entry.n_pages = n_pages;
         entry.content_hash = chash;
+        entry.steer_key = sk;
         entry.total_bytes = tot_bytes;
         entry.is_prefix_snap = is_prefix_snap;
 
@@ -1720,6 +1777,18 @@ struct Engine::Impl {
                 ar_sandwich(L.post_ffn_norm, next_w, w.xn,
                             do_prof ? &prof->ar_mlp_ms : nullptr, 2 * i + 1);
 
+                // Tier 10: Activation steering on l_out residual (updates w.resid & re-norms w.xn)
+                if (S.steer.on() && w.d_steer_w && i >= S.steer.lo && i <= S.steer.hi) {
+                    steer_fix_single(w.resid, m, H, w.d_steer_w, S.steer.vec, S.steer.mode,
+                                     i, cfg.layers, S.steer.scale, next_w, cfg.rms_norm_eps,
+                                     w.xn, w.stream);
+                }
+                // Tier 10: Residual capture on unsteered l_out (GPU 0 only)
+                if (cap_active && r == 0 && pos0 + m > cap_r0) {
+                    steer_capture_resid(w.resid, m, std::max(0, cap_r0 - pos0), H,
+                                        w.d_cap_acc + (size_t)i * H, w.stream);
+                }
+
                 // Tap target residual for DFlash-2 context KV ring (only for rows within final 2048 window)
                 if (do_dfl_tap && pos0 + m > end_target - kDflWin) {
                     for (int tj = 0; tj < kDflTaps; tj++) {
@@ -2052,6 +2121,17 @@ struct Engine::Impl {
                 }
                 const bf16* next_w = (i + 1 < cfg.layers) ? w.layers[i + 1].in_norm : w.final_norm;
                 ar_sandwich(L.post_ffn_norm, next_w, w.xn, 2 * i + 1);
+                if (w.d_steer_w) {
+                    for (const auto& sg : segs) {
+                        const auto& st = slots[sg.slot].steer;
+                        if (st.on() && i >= st.lo && i <= st.hi) {
+                            steer_fix_single(w.resid + (size_t)sg.row0 * H, sg.take, H,
+                                             w.d_steer_w, st.vec, st.mode, i, cfg.layers, st.scale,
+                                             next_w, cfg.rms_norm_eps,
+                                             w.xn + (size_t)sg.row0 * H, w.stream);
+                        }
+                    }
+                }
             }
 
             if (n_last > 0) {
@@ -2095,9 +2175,13 @@ struct Engine::Impl {
         const int batch_w4a8_min = env_int("GLIMMER_BATCH_W4A8_MIN", 17);
         const bool batch_w4a8 = (use_w4a8 != 0) && (B >= batch_w4a8_min);
         bool any_special = false;
+        bool any_steered = false;
         for (int i = 0; i < B; i++) {
-            if (slot_needs_special(slots[slot_ids[i]])) { any_special = true; break; }
+            const SlotState& Si = slots[slot_ids[i]];
+            if (slot_needs_special(Si)) any_special = true;
+            if (Si.steer.on() && !steer_vecs.empty()) any_steered = true;
         }
+        const int st_idx = any_steered ? 1 : 0;
         PreparedLogitMods pm;
         if (any_special) pm = prepare_logit_mods(slot_ids, nullptr, B, cfg.vocab);
         const bool can_graph = use_graph && !prof && !batch_prof && !any_special && (ng == 1 || dev_p2p);
@@ -2226,7 +2310,7 @@ struct Engine::Impl {
                 toc(local_prof.mlp_down_ms);
                 const bf16* next_w = (i + 1 < cfg.layers) ? w.layers[i + 1].in_norm : w.final_norm;
                 tic();
-                if (batch_bf16_ar && (i + 1 < cfg.layers)) {
+                if (batch_bf16_ar && (i + 1 < cfg.layers) && !any_steered) {
                     sandwich_add_norm_bf16_w4a8(reinterpret_cast<const bf16*>(w.partial[1]),
                                                 peer ? reinterpret_cast<const bf16*>(peer->partial[1]) : nullptr,
                                                 w.resid, L.post_ffn_norm, cfg.post_norm_eps,
@@ -2243,6 +2327,11 @@ struct Engine::Impl {
                                            peer ? (w.p2p_ready + 2 * i + 1) : nullptr,
                                            peer ? (peer->p2p_ready + 2 * i + 1) : nullptr,
                                            peer ? w.d_args : nullptr);
+                    if (any_steered) {
+                        steer_fix_batch(w.resid, B, H, w.d_steer_w, w.d_steer_sl, w.d_steer_sc,
+                                        w.d_bargs, i, cfg.layers, next_w, cfg.rms_norm_eps, w.xn, w.stream);
+                        if (i + 1 < cfg.layers) w.w4a8_quant(w.xn, B, H);
+                    }
                 } else {
                     sandwich_add_norm(w.partial[1], peer ? peer->partial[1] : nullptr,
                                       w.resid, L.post_ffn_norm, cfg.post_norm_eps,
@@ -2250,6 +2339,10 @@ struct Engine::Impl {
                                       peer ? (w.p2p_ready + 2 * i + 1) : nullptr,
                                       peer ? (peer->p2p_ready + 2 * i + 1) : nullptr,
                                       peer ? w.d_args : nullptr);
+                    if (any_steered) {
+                        steer_fix_batch(w.resid, B, H, w.d_steer_w, w.d_steer_sl, w.d_steer_sc,
+                                        w.d_bargs, i, cfg.layers, next_w, cfg.rms_norm_eps, w.xn, w.stream);
+                    }
                 }
                 toc(local_prof.ar_mlp_ms);
             }
@@ -2285,14 +2378,14 @@ struct Engine::Impl {
         }
 
         if (can_graph) {
-            if (!workers[0]->batch_graph[B][mode]) {
+            if (!workers[0]->batch_graph[B][mode][st_idx]) {
                 run_all([&](int r) {
                     Worker& w = *workers[r];
                     CUDA_CHECK(cudaStreamBeginCapture(w.stream, cudaStreamCaptureModeThreadLocal));
                     record_body(r);
                     cudaGraph_t g = nullptr;
                     CUDA_CHECK(cudaStreamEndCapture(w.stream, &g));
-                    CUDA_CHECK(cudaGraphInstantiate(&w.batch_graph[B][mode], g, nullptr, nullptr, 0));
+                    CUDA_CHECK(cudaGraphInstantiate(&w.batch_graph[B][mode][st_idx], g, nullptr, nullptr, 0));
                     CUDA_CHECK(cudaGraphDestroy(g));
                     w.batch_graph_topk[B] = k_use;
                 });
@@ -2300,7 +2393,7 @@ struct Engine::Impl {
             for (int r = 0; r < ng; r++) {
                 Worker& w = *workers[r];
                 CUDA_CHECK(cudaSetDevice(w.dev));
-                CUDA_CHECK(cudaGraphLaunch(w.batch_graph[B][mode], w.stream));
+                CUDA_CHECK(cudaGraphLaunch(w.batch_graph[B][mode][st_idx], w.stream));
             }
             for (int r = 0; r < ng; r++) {
                 Worker& w = *workers[r];
@@ -2776,6 +2869,24 @@ Engine::Engine(const std::string& model_dir, const std::vector<int>& devices, in
         impl_->workers[r]->init_and_load(st, p2p_);
     });
 
+    // Tier 10: Load activation steering vectors (QE_STEER / QE_STEER_DIR / QE_STEER_DEFAULT)
+    impl_->steer_vecs = qsteer::steer_load_env(cfg_.hidden, cfg_.layers, model_dir, &impl_->steer_def);
+    impl_->steer_json = qsteer::steer_info_json(impl_->steer_vecs, impl_->steer_def);
+    if (!impl_->steer_vecs.empty()) {
+        for (const auto& sv : impl_->steer_vecs) {
+            fprintf(stderr, "[glimmer] %s\n", sv.log_line().c_str());
+        }
+        std::vector<float> packed = qsteer::steer_pack(impl_->steer_vecs);
+        const size_t bytes = packed.size() * sizeof(float);
+        impl_->run_all([&](int r) {
+            Worker& w = *impl_->workers[r];
+            w.d_steer_w = (float*)w.dalloc(bytes, true, false);
+            CUDA_CHECK(cudaMemcpyAsync(w.d_steer_w, packed.data(), bytes, cudaMemcpyHostToDevice, w.stream));
+            CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        });
+        qsteer::steer_select(impl_->steer_vecs, impl_->steer_def, -2, 1.f, -1, -1, -1, &impl_->pending_steer);
+    }
+
     // Load DFlash-2 before sizing the global KV pool so VRAM budget accounts for it cleanly
     if (const char* draft_env = std::getenv("GLIMMER_DRAFT"); draft_env && draft_env[0]) {
         int b = env_int("GLIMMER_DRAFT_B", 0);
@@ -2963,6 +3074,8 @@ void Engine::reset() {
         S.pf_img_ord.clear();
         S.last_tok = -1;
         S.limit_remaining = -1;
+        S.steer = qsteer::SteerSel{};
+        impl_->sync_slot_steer_dev((int)(&S - impl_->slots.data()), S.steer);
         Impl::clear_req_mods(S);
     }
     impl_->archive.clear_ram(false);
@@ -3024,13 +3137,16 @@ void Engine::release(int slot) {
 
 int Engine::probe_cached(const int* ids, int n) const {
     if (!ids || n <= 1) return 0;
+    const auto& sel = impl_->pending_steer;
+    const uint64_t sk = impl_->steer_key_of(sel);
     int best = 0;
     for (int i = 0; i < impl_->num_slots; i++) {
         const SlotState& S = impl_->slots[i];
+        if (S.steer != sel) continue;
         int lcp = Impl::safe_lcp(S.cached_ids, ids, n, cfg_.sliding_window);
         if (lcp > best) best = lcp;
     }
-    ArchiveMatch am = impl_->archive.find_best_match(ids, n);
+    ArchiveMatch am = impl_->archive.find_best_match(ids, n, sk);
     if (am.lcp > best) best = am.lcp;
     return best;
 }
@@ -3097,12 +3213,15 @@ int Engine::start_begin(const int* ids, int n, uint64_t affinity, int hint,
         impl_->active_prefills.clear();
     }
 
+    const qsteer::SteerSel sel = impl_->pending_steer;
+    const uint64_t sk = impl_->steer_key_of(sel);
+
     int pick = -1;
     int best_lcp = -1;
     for (int i = 0; i < impl_->num_slots; i++) {
         const SlotState& S = impl_->slots[i];
         if (S.active || S.prefilling) continue;
-        int lcp = Impl::safe_lcp(S.cached_ids, ids, n, cfg_.sliding_window);
+        int lcp = (impl_->no_reuse || S.steer != sel) ? 0 : Impl::safe_lcp(S.cached_ids, ids, n, cfg_.sliding_window);
         if (pick < 0) {
             pick = i; best_lcp = lcp;
         } else {
@@ -3127,20 +3246,22 @@ int Engine::start_begin(const int* ids, int n, uint64_t affinity, int hint,
 
     int donor = -1;
     int donor_lcp = best_lcp;
-    for (int i = 0; i < impl_->num_slots; i++) {
-        if (i == pick) continue;
-        const SlotState& D = impl_->slots[i];
-        if (D.prefilling || D.cached_ids.empty()) continue;
-        int lcp = Impl::safe_lcp(D.cached_ids, ids, n, cfg_.sliding_window);
-        if (lcp > donor_lcp + 32) {
-            donor = i;
-            donor_lcp = lcp;
+    if (!impl_->no_reuse) {
+        for (int i = 0; i < impl_->num_slots; i++) {
+            if (i == pick) continue;
+            const SlotState& D = impl_->slots[i];
+            if (D.prefilling || D.cached_ids.empty() || D.steer != sel) continue;
+            int lcp = Impl::safe_lcp(D.cached_ids, ids, n, cfg_.sliding_window);
+            if (lcp > donor_lcp + 32) {
+                donor = i;
+                donor_lcp = lcp;
+            }
         }
     }
 
     // Tier 5: Check host RAM archive, warm system-prefix snapshots, and cold disk index
     const int best_vram_lcp = (donor >= 0) ? donor_lcp : best_lcp;
-    ArchiveMatch am = impl_->archive.find_best_match(ids, n);
+    ArchiveMatch am = impl_->no_reuse ? ArchiveMatch{} : impl_->archive.find_best_match(ids, n, sk);
     bool use_archive = (am.kind != ArchiveMatch::NONE) &&
                        ((best_vram_lcp == 0 && am.lcp > 0) || (am.lcp > best_vram_lcp + 32));
 
@@ -3249,6 +3370,8 @@ int Engine::start_begin(const int* ids, int n, uint64_t affinity, int hint,
     S.limit_remaining = -1;
     Impl::clear_req_mods(S);
     S.samp = impl_->pending_samp;
+    S.steer = sel;
+    impl_->sync_slot_steer_dev(pick, sel);
     S.rng.seed(S.samp.seed ? S.samp.seed : 42);
     S.rep_counts.clear();
     S.cached_ids.assign(ids, ids + reuse);
@@ -3283,12 +3406,14 @@ int Engine::prefill_more_slot(int slot, int budget) {
 
     // Warm system-prompt prefix snapshot: if this prompt will wrap past SWA-2048 and its
     // system prompt (`pf_hint`) isn't snapshotted yet, split once at `pf_hint` and snapshot it!
+    const uint64_t sk = impl_->steer_key_of(S.steer);
     const bool want_snap =
+        !impl_->cap_active &&
         impl_->archive.prefix_snap_enabled() &&
         S.pf_hint >= 256 && S.pf_hint <= cfg_.sliding_window &&
         S.pf_target > cfg_.sliding_window + kDflMaxBlock &&
         S.pf_pos < S.pf_hint &&
-        !impl_->archive.has_prefix_snap(S.pf_ids.data(), S.pf_hint);
+        !impl_->archive.has_prefix_snap(S.pf_ids.data(), S.pf_hint, sk);
     bool do_snap_now = false;
     if (want_snap && S.pf_pos + take >= S.pf_hint) {
         take = S.pf_hint - S.pf_pos;
@@ -3351,12 +3476,14 @@ int Engine::prefill_multi(const int* slot_ids, int n, int budget, int* done) {
             continue;
         }
         int take = std::min(rem, cap - total_m);
+        const uint64_t sk = impl_->steer_key_of(S.steer);
         const bool want_snap =
+            !impl_->cap_active &&
             impl_->archive.prefix_snap_enabled() &&
             S.pf_hint >= 256 && S.pf_hint <= cfg_.sliding_window &&
             S.pf_target > cfg_.sliding_window + kDflMaxBlock &&
             S.pf_pos < S.pf_hint &&
-            !impl_->archive.has_prefix_snap(S.pf_ids.data(), S.pf_hint);
+            !impl_->archive.has_prefix_snap(S.pf_ids.data(), S.pf_hint, sk);
         if (want_snap && S.pf_pos + take >= S.pf_hint) {
             take = S.pf_hint - S.pf_pos;
         }
@@ -3391,10 +3518,11 @@ int Engine::prefill_multi(const int* slot_ids, int n, int budget, int* done) {
                             S.pf_ids.begin() + sg.pos0,
                             S.pf_ids.begin() + sg.pos0 + sg.take);
         S.pf_pos += sg.take;
+        const uint64_t sk = impl_->steer_key_of(S.steer);
         if (S.pf_hint >= 256 && S.pf_pos == S.pf_hint &&
             S.pf_target > cfg_.sliding_window + kDflMaxBlock &&
             impl_->archive.prefix_snap_enabled() &&
-            !impl_->archive.has_prefix_snap(S.pf_ids.data(), S.pf_hint)) {
+            !impl_->archive.has_prefix_snap(S.pf_ids.data(), S.pf_hint, sk)) {
             impl_->archive_slot_now(sg.slot, /*is_prefix_snap=*/true, S.pf_hint);
         }
         if (sg.is_last) {
@@ -3497,7 +3625,7 @@ int Engine::step() {
     const int ng = (int)impl_->workers.size();
 
     if (impl_->drafter_loaded && slot == impl_->dfl_owner_slot && pos == impl_->dfl_synced_pos &&
-        S.samp.temperature <= 0.0f && !impl_->prof &&
+        S.samp.temperature <= 0.0f && !impl_->prof && !S.steer.on() &&
         !Impl::slot_needs_special(S) && S.force_pos >= S.force_ids.size() &&
         !S.no_ahead && S.cut_after_tok < 0 &&
         (ng == 1 || (p2p_ && impl_->use_p2p_bar)) && pos + impl_->draft_B < max_ctx_ &&
@@ -3587,9 +3715,9 @@ int Engine::spec_step_out(int* out) {
         return emitted;
     }
 
-    // Solo DFlash-2 speculative fast path (strictly guarded against all Tier 7/8 modifiers)
+    // Solo DFlash-2 speculative fast path (strictly guarded against all Tier 7/8/10 modifiers)
     if (impl_->drafter_loaded && slot == impl_->dfl_owner_slot && pos == impl_->dfl_synced_pos &&
-        !sampled && !impl_->prof &&
+        !sampled && !impl_->prof && !S.steer.on() &&
         !Impl::slot_needs_special(S) && S.force_pos >= S.force_ids.size() &&
         !S.no_ahead && S.cut_after_tok < 0 &&
         (ng == 1 || (p2p_ && impl_->use_p2p_bar)) && pos + impl_->draft_B < max_ctx_ &&
@@ -4053,6 +4181,58 @@ int Engine::conv_list(long long* out, int max) const {
         out[6 * i + 5] = (long long)rows[i].generating;
     }
     return n;
+}
+
+// ---------------------------------------------------------------------------
+// Tier 10: Activation Steering & Residual Capture
+// ---------------------------------------------------------------------------
+int Engine::set_steering(int vec, float scale, int mode, int lo, int hi) {
+    return qsteer::steer_select(impl_->steer_vecs, impl_->steer_def, vec, scale, mode, lo, hi,
+                                &impl_->pending_steer);
+}
+
+const char* Engine::steer_info() const {
+    return impl_->steer_json.c_str();
+}
+
+int Engine::capture(const int* ids, int n, int r0, float* out) {
+    if (!ids || !out || n <= 0 || r0 < 0 || r0 >= n || n >= max_ctx_) return -1;
+    if (!impl_->active_prefills.empty()) return -1;
+
+    const qsteer::SteerSel saved_steer = impl_->pending_steer;
+    impl_->pending_steer = qsteer::SteerSel{};  // unsteered capture at exact l_out
+    impl_->no_reuse = true;
+    const int slot = start_begin(ids, n, 0, 0);
+    impl_->no_reuse = false;
+    impl_->pending_steer = saved_steer;
+    if (slot < 0) return -1;
+
+    Worker& w0 = *impl_->workers[0];
+    const size_t total_elems = (size_t)cfg_.layers * cfg_.hidden;
+    CUDA_CHECK(cudaSetDevice(w0.dev));
+    if (!w0.d_cap_acc) {
+        CUDA_CHECK(cudaMalloc(&w0.d_cap_acc, total_elems * sizeof(float)));
+    }
+    CUDA_CHECK(cudaMemsetAsync(w0.d_cap_acc, 0, total_elems * sizeof(float), w0.stream));
+
+    impl_->cap_active = true;
+    impl_->cap_r0 = r0;
+    while (!prefill_more_slot(slot, impl_->pf_chunk)) {}
+    impl_->cap_active = false;
+    start_finish_slot(slot);
+
+    CUDA_CHECK(cudaSetDevice(w0.dev));
+    CUDA_CHECK(cudaMemcpyAsync(out, w0.d_cap_acc, total_elems * sizeof(float),
+                               cudaMemcpyDeviceToHost, w0.stream));
+    CUDA_CHECK(cudaStreamSynchronize(w0.stream));
+
+    // Free temporary pages & drop cached_ids from scratch capture slot
+    release(slot);
+    impl_->release_slot_pages(slot);
+
+    const float inv_n = 1.0f / (float)(n - r0);
+    for (size_t k = 0; k < total_elems; k++) out[k] *= inv_n;
+    return 0;
 }
 
 }  // namespace glimmer

@@ -488,8 +488,8 @@ ENV = {
     "QE_KV_ARCHIVE_GB": Knob(ALL, note=_ARCH),
     "QE_COMM": Knob(QWEN, note="the prefill transfer path of Qwen3.8-27B, Flash-Next and Qwen4-35B-A3B"),
     "QE_P2P": Knob({Q27, QFN, GLM}),
-    "QE_STEER": Knob(QWEN | {DSV4, GLM, INK}, note="activation steering is for Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash and Inkling-2-Mini"),
-    "QE_STEER_DIR": Knob(QWEN | {DSV4, GLM, INK}), "QE_STEER_DEFAULT": Knob(QWEN | {DSV4, GLM, INK}),
+    "QE_STEER": Knob(QWEN | {DSV4, GLM, INK, GLIMMER}, note="activation steering is for Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Inkling-2-Mini and Muse-Glimmer-1.5-30B"),
+    "QE_STEER_DIR": Knob(QWEN | {DSV4, GLM, INK, GLIMMER}), "QE_STEER_DEFAULT": Knob(QWEN | {DSV4, GLM, INK, GLIMMER}),
     "QE_DISK_CACHE": Knob(QWEN | {GLIMMER}, note="no disk cache on this engine"),
     "QE_GLM_MODEL": Knob({GLM}),
     # server defaults that need an engine capability
