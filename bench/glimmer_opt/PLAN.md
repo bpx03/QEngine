@@ -31,3 +31,14 @@
     - `ar_attn`: `2.021 ms` + `ar_mlp`: `2.076 ms` = **`4.097 ms`** (host `HostBarrier` + 2-pass NVLink reads) + **`2.818 ms`** host overhead
     - `attn_swa(39)`: `0.723 ms`, `attn_glb(13)`: `0.316 ms`, `attn_prep`: `0.364 ms`
 - **Decision:** Baseline locked. Lever order: (1) single-pass reg-cached AR + device P2P barrier + CUDA graph decode; (2) FQ4 `half2` meta + GEMV & multi-row verify tuning; (3) DFlash-2 `block=16` drafter; (4) Tensor Core FlashAttention-2 prefill + BF16 AR + optional W4A8 TC prefill; (5) Q4 g32 global KV + qualification gates.
+
+### Exp 1a — Single-Pass Register-Cached `float4` `k_sandwich_add_norm` + `k_rmsnorm_plus1`
+- **Date:** 2026-12-20
+- **Hypothesis:** `k_sandwich_add_norm` was doing scalar reads of `peer_x` (over NVLink) twice and `resid` twice. Caching `<= 7` `float4`s per thread (`H = 6656` -> `1664 float4 / 256 threads <= 7`) cuts NVLink reads in half and removes all redundant residual reads.
+- **Metrics (median of 7 reps short/4K, 3 reps 16K):**
+  - `short`: decode **`84.1 tok/s`** (`+17.5%`, vs `71.6`), prefill **`1,495.4 tok/s`** (`+4.1%`), `gen_hash = bceb8e7eafd34b1a` (exact match)
+  - `4K`: decode **`81.1 tok/s`** (`+16.7%`, vs `69.5`), prefill **`2,106.4 tok/s`** (`+11.2%`, vs `1,893.6`), `gen_hash = 93efae015dc144a4` (exact match)
+  - `16K`: decode **`77.1 tok/s`** (`+15.8%`, vs `66.6`), prefill **`1,501.1 tok/s`** (`+8.2%`, vs `1,386.8`), `gen_hash = ca000080e46c9d67` (exact match)
+- **Stage Profile Delta:** Prefill `ar_attn + ar_mlp`: `131.04 ms → 67.56 ms` (`1.94×` faster).
+- **Oracle Verification:** Decode (`m=6`) `KL = 1.61e-5`, exact top-1; Prefill (`m=16`) `KL = 5.87e-5`, exact top-5.
+- **Decision:** **ACCEPTED.** Commit before Exp 1b.

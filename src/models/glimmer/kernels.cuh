@@ -129,22 +129,38 @@ inline void embed_fq4_norm(const FQ4& emb, const int* tokens, int m, float eps, 
 }
 
 // ---------------------------------------------------------------------------
-// 3. RMSNorm with (1 + w) offset: x (fp32) -> out (bf16)
+// 3. RMSNorm with (1 + w) offset: x (fp32) -> out (bf16), float4 single-pass
 // ---------------------------------------------------------------------------
-__global__ void k_rmsnorm_plus1(const float* __restrict__ x, const bf16* __restrict__ w,
-                                int H, float eps, bf16* __restrict__ out) {
+__global__ void __launch_bounds__(256) k_rmsnorm_plus1(
+    const float* __restrict__ x, const bf16* __restrict__ w,
+    int H, float eps, bf16* __restrict__ out) {
     const int mi = blockIdx.x;
-    const float* xr = x + (size_t)mi * H;
-    bf16* yr = out + (size_t)mi * H;
+    const float4* xr = reinterpret_cast<const float4*>(x + (size_t)mi * H);
+    const uint2* wr = reinterpret_cast<const uint2*>(w);
+    uint2* yr = reinterpret_cast<uint2*>(out + (size_t)mi * H);
+    const int n4 = H >> 2;
+
+    constexpr int kMaxV4 = 7;  // supports H <= 7168
+    float4 reg[kMaxV4];
     float ss = 0.f;
-    for (int i = threadIdx.x; i < H; i += blockDim.x) {
-        float v = xr[i];
-        ss += v * v;
+    int cnt = 0;
+    for (int i = threadIdx.x; i < n4; i += 256) {
+        float4 v = xr[i];
+        ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        if (cnt < kMaxV4) reg[cnt++] = v;
     }
     const float r = rsqrtf(block_sum_f(ss) / (float)H + eps);
-    for (int i = threadIdx.x; i < H; i += blockDim.x) {
-        float v = xr[i] * r * (1.f + __bfloat162float(w[i]));
-        yr[i] = __float2bfloat16(v);
+    int k = 0;
+    for (int i = threadIdx.x; i < n4; i += 256, k++) {
+        float4 v = (k < kMaxV4) ? reg[k] : xr[i];
+        uint2 wu = wr[i];
+        const bf162* wp = reinterpret_cast<const bf162*>(&wu);
+        float2 w01 = __bfloat1622float2(wp[0]);
+        float2 w23 = __bfloat1622float2(wp[1]);
+        bf162 o[2];
+        o[0] = __floats2bfloat162_rn(v.x * r * (1.f + w01.x), v.y * r * (1.f + w01.y));
+        o[1] = __floats2bfloat162_rn(v.z * r * (1.f + w23.x), v.w * r * (1.f + w23.y));
+        yr[i] = *reinterpret_cast<const uint2*>(o);
     }
 }
 
@@ -154,48 +170,89 @@ inline void rmsnorm_plus1(const float* x, const bf16* w, int m, int H, float eps
 
 // ---------------------------------------------------------------------------
 // 4. Fused (optional P2P peer sum) + Sandwich Post-Norm + Residual Add + Next Pre-Norm
+//    Single-pass register-cached float4: reads local_x, peer_x (NVLink!), and resid ONCE!
 //    If peer != nullptr: s = local + peer; else s = local.
 //    resid += rmsnorm(s, post_w, post_eps, +1)
 //    If next_w != nullptr: next_out = bf16(rmsnorm(resid, next_w, pre_eps, +1))
 // ---------------------------------------------------------------------------
-__global__ void k_sandwich_add_norm(const float* __restrict__ local_x,
-                                    const float* __restrict__ peer_x,
-                                    float* __restrict__ resid,
-                                    const bf16* __restrict__ post_w,
-                                    float post_eps,
-                                    const bf16* __restrict__ next_w,
-                                    float pre_eps,
-                                    bf16* __restrict__ next_out,
-                                    int H) {
+__global__ void __launch_bounds__(256) k_sandwich_add_norm(
+    const float* __restrict__ local_x,
+    const float* __restrict__ peer_x,
+    float* __restrict__ resid,
+    const bf16* __restrict__ post_w,
+    float post_eps,
+    const bf16* __restrict__ next_w,
+    float pre_eps,
+    bf16* __restrict__ next_out,
+    int H) {
     const int mi = blockIdx.x;
-    const float* lx = local_x + (size_t)mi * H;
-    const float* px = peer_x ? (peer_x + (size_t)mi * H) : nullptr;
-    float* rr = resid + (size_t)mi * H;
+    const int n4 = H >> 2;
+    const float4* lx = reinterpret_cast<const float4*>(local_x + (size_t)mi * H);
+    const float4* px = peer_x ? reinterpret_cast<const float4*>(peer_x + (size_t)mi * H) : nullptr;
+    float4* rr = reinterpret_cast<float4*>(resid + (size_t)mi * H);
+    const uint2* pw = reinterpret_cast<const uint2*>(post_w);
 
-    // Pass 1: sum of squares of (lx + px)
+    constexpr int kMaxV4 = 7;  // supports H <= 7168 (Glimmer H=6656 -> 1664 float4 -> max 7/thread)
+    float4 sreg[kMaxV4];
+
+    // Pass 1: single coalesced float4 read of local_x + peer_x (NVLink read ONCE!)
     float ss1 = 0.f;
-    for (int i = threadIdx.x; i < H; i += blockDim.x) {
-        float s = px ? (lx[i] + px[i]) : lx[i];
-        ss1 += s * s;
+    int k = 0;
+    for (int i = threadIdx.x; i < n4; i += 256, k++) {
+        float4 a = lx[i];
+        if (px) {
+            float4 b = px[i];
+            a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+        }
+        ss1 += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+        if (k < kMaxV4) sreg[k] = a;
     }
     const float r1 = rsqrtf(block_sum_f(ss1) / (float)H + post_eps);
 
-    // Pass 2: update resid += norm(s) * (1 + post_w) and accumulate resid^2 for next pre-norm
+    // Pass 2: update resid += norm(s) * (1 + post_w) and cache updated resid in sreg[]
     float ss2 = 0.f;
-    for (int i = threadIdx.x; i < H; i += blockDim.x) {
-        float s = px ? (lx[i] + px[i]) : lx[i];
-        float nv = s * r1 * (1.f + __bfloat162float(post_w[i]));
-        float rv = rr[i] + nv;
+    k = 0;
+    for (int i = threadIdx.x; i < n4; i += 256, k++) {
+        float4 a;
+        if (k < kMaxV4) {
+            a = sreg[k];
+        } else {
+            a = lx[i];
+            if (px) {
+                float4 b = px[i];
+                a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+            }
+        }
+        uint2 pwu = pw[i];
+        const bf162* pwp = reinterpret_cast<const bf162*>(&pwu);
+        float2 w01 = __bfloat1622float2(pwp[0]);
+        float2 w23 = __bfloat1622float2(pwp[1]);
+        float4 rv = rr[i];
+        rv.x += a.x * r1 * (1.f + w01.x);
+        rv.y += a.y * r1 * (1.f + w01.y);
+        rv.z += a.z * r1 * (1.f + w23.x);
+        rv.w += a.w * r1 * (1.f + w23.y);
         rr[i] = rv;
-        ss2 += rv * rv;
+        ss2 += rv.x * rv.x + rv.y * rv.y + rv.z * rv.z + rv.w * rv.w;
+        if (k < kMaxV4) sreg[k] = rv;
     }
 
+    // Pass 3: emit next_out directly from sreg[] (zero re-reads of resid!)
     if (next_w && next_out) {
         const float r2 = rsqrtf(block_sum_f(ss2) / (float)H + pre_eps);
-        bf16* yr = next_out + (size_t)mi * H;
-        for (int i = threadIdx.x; i < H; i += blockDim.x) {
-            float v = rr[i] * r2 * (1.f + __bfloat162float(next_w[i]));
-            yr[i] = __float2bfloat16(v);
+        const uint2* nw = reinterpret_cast<const uint2*>(next_w);
+        uint2* yr = reinterpret_cast<uint2*>(next_out + (size_t)mi * H);
+        k = 0;
+        for (int i = threadIdx.x; i < n4; i += 256, k++) {
+            float4 rv = (k < kMaxV4) ? sreg[k] : rr[i];
+            uint2 nwu = nw[i];
+            const bf162* nwp = reinterpret_cast<const bf162*>(&nwu);
+            float2 w01 = __bfloat1622float2(nwp[0]);
+            float2 w23 = __bfloat1622float2(nwp[1]);
+            bf162 o[2];
+            o[0] = __floats2bfloat162_rn(rv.x * r2 * (1.f + w01.x), rv.y * r2 * (1.f + w01.y));
+            o[1] = __floats2bfloat162_rn(rv.z * r2 * (1.f + w23.x), rv.w * r2 * (1.f + w23.y));
+            yr[i] = *reinterpret_cast<const uint2*>(o);
         }
     }
 }
