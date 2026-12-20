@@ -836,8 +836,8 @@ struct Engine::Impl {
 
                 // SwiGLU MLP
                 tic();
-                if (m == 1) {
-                    fq4_gemv_glu(L.mlp_gate, L.mlp_up, w.xn, H, w.mlp_act, w.i_l, 1, w.stream);
+                if (m <= kDflMaxBlock) {
+                    fq4_gemv_glu(L.mlp_gate, L.mlp_up, w.xn, H, w.mlp_act, w.i_l, m, w.stream);
                 } else {
                     w.linear(L.mlp_gate, w.xn, H, w.mlp_g, w.i_l, m);
                     w.linear(L.mlp_up, w.xn, H, w.mlp_u, w.i_l, m);
@@ -1073,9 +1073,7 @@ struct Engine::Impl {
                     dfl_rms(d.x, H, DL.post_ln, B, H, d.eps, d.h, w.stream);
                     bf16_gemm_skinny(DL.mkp, kDflKp, H, d.h, H, d.dyn, kDflKp, B, w.stream);
                     dfl_conv(nullptr, d.h, d.dyn, 0, DL.mcb, B, d.hc, nullptr, w.stream);
-                    fq4_gemv(DL.mlp_gate, d.hc, H, w.mlp_g, w.i_l, B, w.stream);
-                    fq4_gemv(DL.mlp_up, d.hc, H, w.mlp_u, w.i_l, B, w.stream);
-                    silu_mul_bf16(w.mlp_g, w.mlp_u, w.mlp_act, (size_t)B * w.i_l, w.stream);
+                    fq4_gemv_glu(DL.mlp_gate, DL.mlp_up, d.hc, H, w.mlp_act, w.i_l, B, w.stream);
                     const int mbuf = l & 1;
                     fq4_gemv(DL.mlp_down, w.mlp_act, w.i_l, d.mlp_ov[mbuf], H, B, w.stream);
                     const float* mo = d.mlp_ov[mbuf];
@@ -1128,9 +1126,7 @@ struct Engine::Impl {
                                       peer ? (peer->p2p_ready + 2 * i) : nullptr,
                                       peer ? w.d_args : nullptr);
 
-                    fq4_gemv(L.mlp_gate, w.xn, H, w.mlp_g, w.i_l, B, w.stream);
-                    fq4_gemv(L.mlp_up, w.xn, H, w.mlp_u, w.i_l, B, w.stream);
-                    silu_mul_bf16(w.mlp_g, w.mlp_u, w.mlp_act, (size_t)B * w.i_l, w.stream);
+                    fq4_gemv_glu(L.mlp_gate, L.mlp_up, w.xn, H, w.mlp_act, w.i_l, B, w.stream);
                     fq4_gemv(L.mlp_down, w.mlp_act, w.i_l, w.partial[1], H, B, w.stream);
                     const bf16* next_w = (i + 1 < cfg.layers) ? w.layers[i + 1].in_norm : w.final_norm;
                     sandwich_add_norm(w.partial[1], peer ? peer->partial[1] : nullptr,

@@ -91,3 +91,13 @@
   - Synthetic `4K` bench (5-rep median): `B=8` **`370.1 tok/s`**, `B=16` **`478.9 tok/s`** (exact matching `gen_hash = db24396bd1d69a7f`), `4K` prefill `2,067.5 tok/s`.
 - **Bottleneck Analysis:** `B=8` takes `15.44 ms/step` and `B=16` takes `18.07 ms/step` vs `9.59 ms` for `B=1` (`+5.85 to +8.48 ms`). Top culprits: (1) `k_attn_dec_d128` reads KV cache `B×` redundantly (`8192` blocks/layer at `B=16`); (2) `k_fq4_mma_64r_sk` runs 260 `cudaMemsetAsync` + `atomicAdd`s and unfused `mlp_gate + mlp_up`; (3) DFlash-2 draft `5` layers + `lm_head` + `ctx_inject`.
 - **Decision:** **ACCEPTED.** Commit Exp 3a and optimize `spec_step` latency in Exp 3b.
+
+### Exp 3b — Fused Gate+Up MMA Skinny GEMM (`k_fq4_mma_glu_32r`) + KV-Sharing Verify Attention (`k_attn_verify_d128`)
+- **Date:** 2026-12-20
+- **Hypothesis:** Eliminating 114 `cudaMemsetAsync` + 114 `atomicAdd` + 57 `silu_mul_bf16` calls via a fused 32-row Gate+Up MMA kernel (`791 GB/s` at `m=8`) and replacing per-token `k_attn_dec_d128` (`8,192` blocks/layer at `B=16`) with a 16× KV-sharing `k_attn_verify_d128` (`512` blocks/layer) cuts verify step latency across short, 4K, and 16K contexts.
+- **Metrics:**
+  - Real Chat-Template Panel (`gen=512`, `B=8`): agg **`191.1 → 198.7 tok/s`** (`reasoning`: **`284.2 → 297.3 tok/s`**, `python`: `177.3 → 186.4` EXACT, `cuda`: `170.0 → 181.4`), `15.44 → 14.76 ms/step`.
+  - `4K` bench (5-rep median): `B=8` **`370.1 → 399.9 tok/s` (`+8.1%`)**, `B=16` **`478.9 → 532.9 tok/s` (`+11.3%`)** (exact `gen_hash = db24396bd1d69a7f`).
+  - `16K` bench (3-rep median): `B=16` **`247.7 tok/s`** (`2.73×` vs `90.8 tok/s` no-spec).
+- **Oracle Verification:** Decode `m=6` **`KL = 7.47e-6`** (`17.6915` vs `17.6915` exact!), Prefill `m=16` `KL = 5.89e-5`, exact top-5.
+- **Decision:** **ACCEPTED.** Commit Exp 3b and move to Lever 4 (Prefill Tensor Core FlashAttention-2 + BF16 AR + W4A8 TC).
