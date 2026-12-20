@@ -330,6 +330,107 @@ inline void sandwich_add_norm(const float* local_x, const float* peer_x, float* 
                                            local_flag, peer_flag, d_args);
 }
 
+// BF16-partial variant for prefill (m > 16): halves NVLink traffic (2x faster AR!)
+__device__ __forceinline__ uint2 ld_cv_u2(const uint2* p) {
+    uint2 v;
+    asm volatile("ld.global.cv.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
+    return v;
+}
+
+__global__ void __launch_bounds__(512) k_sandwich_add_norm_bf16(
+    const bf16* __restrict__ local_x,
+    const bf16* __restrict__ peer_x,
+    float* __restrict__ resid,
+    const bf16* __restrict__ post_w,
+    float post_eps,
+    const bf16* __restrict__ next_w,
+    float pre_eps,
+    bf16* __restrict__ next_out,
+    int H) {
+    const int mi = blockIdx.x;
+    const int n4 = H >> 2;
+    const uint2* lx = reinterpret_cast<const uint2*>(local_x + (size_t)mi * H);
+    const uint2* px = peer_x ? reinterpret_cast<const uint2*>(peer_x + (size_t)mi * H) : nullptr;
+    float4* rr = reinterpret_cast<float4*>(resid + (size_t)mi * H);
+    const uint2* pw = reinterpret_cast<const uint2*>(post_w);
+
+    constexpr int kMaxV4 = 4;
+    float4 sreg[kMaxV4];
+
+    float ss1 = 0.f;
+#pragma unroll
+    for (int k = 0; k < kMaxV4; k++) {
+        const int i = threadIdx.x + k * 512;
+        if (i < n4) {
+            uint2 lu = lx[i];
+            const bf162* lp = reinterpret_cast<const bf162*>(&lu);
+            float2 a01 = __bfloat1622float2(lp[0]);
+            float2 a23 = __bfloat1622float2(lp[1]);
+            float4 a = make_float4(a01.x, a01.y, a23.x, a23.y);
+            if (px) {
+                uint2 pu = ld_cv_u2(px + i);
+                const bf162* pp = reinterpret_cast<const bf162*>(&pu);
+                float2 b01 = __bfloat1622float2(pp[0]);
+                float2 b23 = __bfloat1622float2(pp[1]);
+                a.x += b01.x; a.y += b01.y; a.z += b23.x; a.w += b23.y;
+            }
+            ss1 += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+            sreg[k] = a;
+        }
+    }
+    const float r1 = rsqrtf(block_sum_f(ss1) / (float)H + post_eps);
+
+    float ss2 = 0.f;
+#pragma unroll
+    for (int k = 0; k < kMaxV4; k++) {
+        const int i = threadIdx.x + k * 512;
+        if (i < n4) {
+            float4 a = sreg[k];
+            uint2 pwu = pw[i];
+            const bf162* pwp = reinterpret_cast<const bf162*>(&pwu);
+            float2 w01 = __bfloat1622float2(pwp[0]);
+            float2 w23 = __bfloat1622float2(pwp[1]);
+            float4 rv = rr[i];
+            rv.x += a.x * r1 * (1.f + w01.x);
+            rv.y += a.y * r1 * (1.f + w01.y);
+            rv.z += a.z * r1 * (1.f + w23.x);
+            rv.w += a.w * r1 * (1.f + w23.y);
+            rr[i] = rv;
+            ss2 += rv.x * rv.x + rv.y * rv.y + rv.z * rv.z + rv.w * rv.w;
+            sreg[k] = rv;
+        }
+    }
+
+    if (next_w && next_out) {
+        const float r2 = rsqrtf(block_sum_f(ss2) / (float)H + pre_eps);
+        const uint2* nw = reinterpret_cast<const uint2*>(next_w);
+        uint2* yr = reinterpret_cast<uint2*>(next_out + (size_t)mi * H);
+#pragma unroll
+        for (int k = 0; k < kMaxV4; k++) {
+            const int i = threadIdx.x + k * 512;
+            if (i < n4) {
+                float4 rv = sreg[k];
+                uint2 nwu = nw[i];
+                const bf162* nwp = reinterpret_cast<const bf162*>(&nwu);
+                float2 w01 = __bfloat1622float2(nwp[0]);
+                float2 w23 = __bfloat1622float2(nwp[1]);
+                bf162 o[2];
+                o[0] = __floats2bfloat162_rn(rv.x * r2 * (1.f + w01.x), rv.y * r2 * (1.f + w01.y));
+                o[1] = __floats2bfloat162_rn(rv.z * r2 * (1.f + w23.x), rv.w * r2 * (1.f + w23.y));
+                yr[i] = *reinterpret_cast<const uint2*>(o);
+            }
+        }
+    }
+}
+
+inline void sandwich_add_norm_bf16(const bf16* local_x, const bf16* peer_x, float* resid,
+                                   const bf16* post_w, float post_eps,
+                                   const bf16* next_w, float pre_eps, bf16* next_out,
+                                   int m, int H, cudaStream_t st) {
+    k_sandwich_add_norm_bf16<<<m, 512, 0, st>>>(local_x, peer_x, resid, post_w, post_eps,
+                                                next_w, pre_eps, next_out, H);
+}
+
 // ---------------------------------------------------------------------------
 // 5. Fractional-Q4 g256 Decode GEMV (half2 meta, vectorized uint2 loads, fast LOP3 unpack)
 //    m == 1: shape-dispatched for ~98% peak BW across all Glimmer shapes:
@@ -888,9 +989,19 @@ __global__ void k_silu_mul_bf16(const float* __restrict__ g, const float* __rest
     if (i < n) out[i] = __float2bfloat16(silu_f(g[i]) * u[i]);
 }
 
-inline void silu_mul_bf16(const float* g, const float* u, bf16* out, size_t n, cudaStream_t st) {
+__global__ void k_silu_mul_bf16_in(const bf16* __restrict__ g, const bf16* __restrict__ u,
+                                   bf16* __restrict__ out, size_t n) {
+    size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float gv = __bfloat162float(g[i]);
+        float uv = __bfloat162float(u[i]);
+        out[i] = __float2bfloat16(silu_f(gv) * uv);
+    }
+}
+
+inline void silu_mul_bf16_in(const bf16* g, const bf16* u, bf16* out, size_t n, cudaStream_t st) {
     int blocks = (int)((n + 255) / 256);
-    k_silu_mul_bf16<<<blocks, 256, 0, st>>>(g, u, out, n);
+    k_silu_mul_bf16_in<<<blocks, 256, 0, st>>>(g, u, out, n);
 }
 
 // ---------------------------------------------------------------------------
@@ -929,8 +1040,8 @@ __global__ void __launch_bounds__(128) k_attn_prep_d128(
             __syncthreads();
             const int pair = (d < 64) ? d : (d - 64);
             double ang = (double)pos * inv_freq[pair];
-            float c = (float)cos(ang);
-            float s = (float)sin(ang);
+            float s, c;
+            sincosf((float)ang, &s, &c);
             val = (d < 64) ? (sh[pair] * c - sh[pair + 64] * s)
                            : (sh[pair + 64] * c + sh[pair] * s);
         }
@@ -947,8 +1058,8 @@ __global__ void __launch_bounds__(128) k_attn_prep_d128(
             __syncthreads();
             const int pair = (d < 64) ? d : (d - 64);
             double ang = (double)pos * inv_freq[pair];
-            float c = (float)cos(ang);
-            float s = (float)sin(ang);
+            float s, c;
+            sincosf((float)ang, &s, &c);
             val = (d < 64) ? (sh[pair] * c - sh[pair + 64] * s)
                            : (sh[pair + 64] * c + sh[pair] * s);
         }

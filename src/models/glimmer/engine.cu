@@ -25,7 +25,7 @@ namespace glimmer {
 
 namespace {
 
-constexpr int kGlimmerChunk = 1024;  // max prefill rows per pass
+constexpr int kGlimmerChunk = 2048;  // max prefill rows per pass (runtime tunable via GLIMMER_CHUNK)
 
 #define CUBLAS_CHECK(x)                                                            \
     do {                                                                           \
@@ -555,6 +555,20 @@ struct Worker {
         }
     }
 
+    void linear_bf16(const FQ4& w, const bf16* x, int ldx, bf16* y, int ldy, int m) {
+        fq4_dequant_bf16(w, w_scratch, stream);
+        const float alpha = 1.0f, beta = 0.0f;
+        CUBLAS_CHECK(cublasGemmEx(
+            cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            w.n, m, w.k,
+            &alpha,
+            w_scratch, CUDA_R_16BF, w.k,
+            x, CUDA_R_16BF, ldx,
+            &beta,
+            y, CUDA_R_16BF, ldy,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    }
+
     void linear(const FQ4& w, const bf16* x, int ldx, float* y, int ldy, int m) {
         if (m <= kDflMaxBlock) {
             fq4_gemv(w, x, ldx, y, ldy, m, stream);
@@ -607,6 +621,8 @@ struct Engine::Impl {
     uint32_t ar_seq = 0;
     bool use_p2p_bar = true;
     bool use_graph = true;
+    bool use_bf16_ar = true;
+    int pf_chunk = kGlimmerChunk;
 
     // DFlash-2 speculative decoding state
     bool drafter_loaded = false;
@@ -623,6 +639,8 @@ struct Engine::Impl {
         for (int r = 0; r < ngpu; r++) workers[r] = std::make_unique<Worker>();
         use_p2p_bar = (env_int("GLIMMER_P2P_BAR", 1) != 0);
         use_graph = (env_int("GLIMMER_GRAPH", 1) != 0);
+        use_bf16_ar = (env_int("GLIMMER_BF16_AR", 1) != 0);
+        pf_chunk = std::clamp(env_int("GLIMMER_CHUNK", kGlimmerChunk), 64, kGlimmerChunk);
     }
 
     void start_threads() {
@@ -743,17 +761,30 @@ struct Engine::Impl {
             rmsnorm_plus1(w.resid, w.layers[0].in_norm, m, H, cfg.rms_norm_eps, w.xn, w.stream);
             if (do_prof) toc(prof->embed_ms);
 
+            const bool pf_bf16_ar = (m > kDflMaxBlock && use_bf16_ar && (ng == 1 || p2p));
             auto ar_sandwich = [&](const bf16* post_w, const bf16* next_w, bf16* next_out,
                                    double* p_acc, int ar_idx) {
                 tic();
                 if (ng == 1) {
-                    sandwich_add_norm(w.partial[buf], nullptr, w.resid, post_w, cfg.post_norm_eps,
-                                      next_w, cfg.rms_norm_eps, next_out, m, H, w.stream);
+                    if (pf_bf16_ar) {
+                        sandwich_add_norm_bf16(reinterpret_cast<const bf16*>(w.partial[buf]), nullptr,
+                                               w.resid, post_w, cfg.post_norm_eps,
+                                               next_w, cfg.rms_norm_eps, next_out, m, H, w.stream);
+                    } else {
+                        sandwich_add_norm(w.partial[buf], nullptr, w.resid, post_w, cfg.post_norm_eps,
+                                          next_w, cfg.rms_norm_eps, next_out, m, H, w.stream);
+                    }
                 } else if (dev_p2p) {
                     if (m <= 16) {
                         sandwich_add_norm(w.partial[buf], peer->partial[buf], w.resid, post_w, cfg.post_norm_eps,
                                           next_w, cfg.rms_norm_eps, next_out, m, H, w.stream,
                                           w.p2p_ready + ar_idx, peer->p2p_ready + ar_idx, w.d_args);
+                    } else if (pf_bf16_ar) {
+                        p2p_barrier(w.p2p_ready + ar_idx, peer->p2p_ready + ar_idx, w.d_args, w.stream);
+                        sandwich_add_norm_bf16(reinterpret_cast<const bf16*>(w.partial[buf]),
+                                               reinterpret_cast<const bf16*>(peer->partial[buf]),
+                                               w.resid, post_w, cfg.post_norm_eps,
+                                               next_w, cfg.rms_norm_eps, next_out, m, H, w.stream);
                     } else {
                         p2p_barrier(w.p2p_ready + ar_idx, peer->p2p_ready + ar_idx, w.d_args, w.stream);
                         sandwich_add_norm(w.partial[buf], peer->partial[buf], w.resid, post_w, cfg.post_norm_eps,
@@ -817,7 +848,11 @@ struct Engine::Impl {
                 // O projection -> partial[buf]
                 wait_partial_free();
                 tic();
-                w.linear(L.o_proj, w.attn_gated, w.nq_l * 128, w.partial[buf], H, m);
+                if (pf_bf16_ar) {
+                    w.linear_bf16(L.o_proj, w.attn_gated, w.nq_l * 128, reinterpret_cast<bf16*>(w.partial[buf]), H, m);
+                } else {
+                    w.linear(L.o_proj, w.attn_gated, w.nq_l * 128, w.partial[buf], H, m);
+                }
                 if (do_prof) toc(prof->o_proj_ms);
 
                 // All-reduce + post_attn_norm + resid add + pre_ffn_norm
@@ -839,16 +874,22 @@ struct Engine::Impl {
                 if (m <= kDflMaxBlock) {
                     fq4_gemv_glu(L.mlp_gate, L.mlp_up, w.xn, H, w.mlp_act, w.i_l, m, w.stream);
                 } else {
-                    w.linear(L.mlp_gate, w.xn, H, w.mlp_g, w.i_l, m);
-                    w.linear(L.mlp_up, w.xn, H, w.mlp_u, w.i_l, m);
-                    silu_mul_bf16(w.mlp_g, w.mlp_u, w.mlp_act, (size_t)m * w.i_l, w.stream);
+                    w.linear_bf16(L.mlp_gate, w.xn, H, reinterpret_cast<bf16*>(w.mlp_g), w.i_l, m);
+                    w.linear_bf16(L.mlp_up, w.xn, H, reinterpret_cast<bf16*>(w.mlp_u), w.i_l, m);
+                    silu_mul_bf16_in(reinterpret_cast<const bf16*>(w.mlp_g),
+                                     reinterpret_cast<const bf16*>(w.mlp_u),
+                                     w.mlp_act, (size_t)m * w.i_l, w.stream);
                 }
                 if (do_prof) toc(prof->mlp_gu_ms);
 
                 // Down projection -> partial[buf]
                 wait_partial_free();
                 tic();
-                w.linear(L.mlp_down, w.mlp_act, w.i_l, w.partial[buf], H, m);
+                if (pf_bf16_ar) {
+                    w.linear_bf16(L.mlp_down, w.mlp_act, w.i_l, reinterpret_cast<bf16*>(w.partial[buf]), H, m);
+                } else {
+                    w.linear(L.mlp_down, w.mlp_act, w.i_l, w.partial[buf], H, m);
+                }
                 if (do_prof) toc(prof->mlp_down_ms);
 
                 // All-reduce + post_ffn_norm + resid add + next layer's in_norm (or final_norm)
@@ -1534,7 +1575,7 @@ int Engine::prefill_more(int budget) {
     if (!impl_->pf_active) return 1;
     int rem = impl_->pf_target - impl_->pf_pos;
     if (rem <= 0) return 1;
-    int take = std::min({rem, std::max(1, budget), kGlimmerChunk});
+    int take = std::min({rem, std::max(1, budget), impl_->pf_chunk});
     bool last = (impl_->pf_pos + take == impl_->pf_target);
     impl_->forward_chunk(cfg_, p2p_, impl_->pf_ids.data() + impl_->pf_pos, take, impl_->pf_pos, last, nullptr);
     cached_ids_.insert(cached_ids_.end(),
@@ -1551,7 +1592,7 @@ int Engine::prefill_more(int budget) {
 }
 
 int Engine::start_finish() {
-    while (impl_->pf_active) prefill_more(kGlimmerChunk);
+    while (impl_->pf_active) prefill_more(impl_->pf_chunk);
     return impl_->pf_first_tok;
 }
 

@@ -114,3 +114,17 @@
   - `attn_glb(13)`: **`53.89 → 7.06 ms` (`7.63×` faster)**
   - Remaining prefill breakdown (`362.0 ms`): GEMMs `252.6 ms` (`70%`), `ar_attn + ar_mlp` **`66.7 ms` (`18.5%`)**, `attn_swa+glb` `26.6 ms` (`7.3%`), `attn_prep` `13.0 ms` (`3.6%`).
 - **Decision:** **ACCEPTED.** Commit Exp 4a and attack `ar_attn + ar_mlp` (66.7 ms) + dequant amortization in Exp 4b.
+
+### Exp 4b — BF16 NVLink Prefill AR + `chunk=2048` + `sincosf` RoPE + BF16 `mlp_g/u` Output
+- **Date:** 2026-12-20
+- **Hypothesis:** In Exp 4a (`362 ms/1024`), `ar_attn + ar_mlp` was `66.7 ms` (`18.5%`, streaming FP32 partials over NVLink), dequantization amortized over only `1024` tokens, `mlp_gate`/`mlp_up` cuBLAS wrote FP32 outputs (`127 TFLOPS` vs `144 TFLOPS` BF16 out), and FP64 `sin`/`cos` in `k_attn_prep_d128` spent `13 ms`. Switching prefill (`m > 16`) NVLink partials + `mlp_g/u` outputs to BF16 (`k_sandwich_add_norm_bf16`, `k_silu_mul_bf16_in`), doubling chunk size `1024 → 2048`, and using FP32 `sincosf` in `k_attn_prep_d128` cuts NVLink & dequant overhead by ~2× while preserving FP32 accuracy for `m <= 16`.
+- **Metrics (median of 7 reps short/4K, 3 reps 16K):**
+  - `4K` prefill: **`3,115.5 → 3,974.5 tok/s` (`+27.6%` vs 4a, `+109.9%` = `2.10×` vs baseline `1,893.6`)** (peak `4,008.1 tok/s`!)
+  - `16K` prefill: **`2,897.3 → 3,686.5 tok/s` (`+27.2%` vs 4a, `+165.8%` = `2.66×` vs baseline `1,386.8`)**!
+  - `short` (pf=128, gen=128): prefill **`1,513.9 → 1,619.5 tok/s` (`+7.0%`)**, decode **`104.5 tok/s`**, `gen_hash = bceb8e7eafd34b1a` (**EXACT** match to baseline!)
+  - Decode (`4K` / `16K`): **`100.6 tok/s`** / **`94.8 tok/s`** (no regression; slightly faster).
+- **Oracle & BF16-AR Verification:**
+  - Decode `m=6`: `KL = 1.51e-5`, exact top-1; Prefill `m=16`: `KL = 5.97e-5`, exact top-5.
+  - Prefill `m=64` (`GLIMMER_BF16_AR=1` vs `0`): `KL = 3.43e-5`, `rmse = 0.0107`, exact top-1 (`293`).
+- **Decision:** **ACCEPTED.** Commit Exp 4b. BF16 prefill is now at ~`4,000 tok/s` (`~155 TFLOPS` effective cuBLAS BF16 GEMM = 73% of chunk time). Next: Exp 4c (QAT-native `W4A8` INT8 Tensor Core GEMM for `~2×` prefill compute ceiling).
+

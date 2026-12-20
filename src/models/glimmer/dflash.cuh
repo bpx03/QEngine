@@ -310,8 +310,8 @@ __device__ __forceinline__ float dfl_head_norm_rope(
     __syncthreads();
     const int pair = d & 63;
     double ang = (double)pos * inv_freq[pair];
-    float c = (float)cos(ang);
-    float s = (float)sin(ang);
+    float s, c;
+    sincosf((float)ang, &s, &c);
     return (d < 64) ? (sh[4 + pair] * c - sh[4 + pair + 64] * s)
                     : (sh[4 + pair + 64] * c + sh[4 + pair] * s);
 }
