@@ -197,10 +197,12 @@ class Generator:
             from features.vision import VisionEncoder
             dev = args.vision_device or f"cuda:{len(args.devices.split(',')) - 1}"
             t0 = time.time()
-            self.vision = VisionEncoder(args.model, dev, args.max_image_pixels)
+            self.vision = VisionEncoder(args.model, dev, args.max_image_pixels,
+                                        min_pixels=args.min_image_pixels)
             self.vision_lock = threading.Lock()
+            floor_s = f", floor {self.vision.min_pixels / 1e6:.2f} MPix" if args.min_image_pixels else ""
             print(f"vision encoder on {dev} in {time.time() - t0:.1f}s "
-                  f"(max {args.max_image_pixels / 1e6:.1f} MPix per image)", flush=True)
+                  f"(max {args.max_image_pixels / 1e6:.1f} MPix per image{floor_s})", flush=True)
         if prof.defaults.get("adapter"):  # [shared-srv] an engine with its own Python adapter (DSV4: server/dsv4_engine.py)
             import importlib
             mod, cls = prof.defaults["adapter"].split(":")

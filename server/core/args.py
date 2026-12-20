@@ -358,6 +358,9 @@ def parse_args(argv=None):
     ap.add_argument("--vision-device", default="", help="torch device of the encoder (default: last GPU)")
     ap.add_argument("--max-image-pixels", type=int, default=4 * 1024 * 1024,
                     help="larger images are downscaled (1 token per 32x32 pixels)")
+    ap.add_argument("--min-image-pixels", type=int, default=None,
+                    help="smaller images are upscaled to this area floor (default: pack preprocessor "
+                         "value; clamped to --max-image-pixels)")
     ap.add_argument("--prefill-chunk", type=int, default=None,
                     help="prompt chunk (tokens) between decode bursts of the running sequences "
                          "(0: a prompt is prefilled at once, the others wait; default 2048, Flash-Next with passes bound "
