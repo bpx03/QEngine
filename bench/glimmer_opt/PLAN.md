@@ -162,5 +162,32 @@
 - **Finding (why BF16 is faster on TP2 even at 128K):** Because Glimmer uses 16:1 GQA (`nkv_l = 1` KV head/GPU), 128K BF16 global KV is only `872 MB/GPU` and enjoys 16× L2 reuse across the 16 Q heads; per-head Q4 dequant adds ALU overhead on `k_attn_dec_q4_d128` and `k_attn_prefill_q4_d128`.
 - **Decision:** **ACCEPTED as opt-in (`GLIMMER_KV4=1`) / auto-enabled for extreme contexts (`>512K` TP2, `>128K` TP1)** for 3.2× KV memory savings (`2.22 GB/GPU` at 1M!), while keeping BF16 global KV default at `<=512K` TP2 for maximum speed (`62.8 tok/s` decode + `2,779 tok/s` prefill at 128K).
 
+### Exp 5b — Final Qualification Gates (`libqglimmer.so` CAPI, Long-Context Retrieval, Prefix Cache, Regression Suite)
+- **Date:** 2026-12-20
+- **Needle-in-a-Haystack Retrieval (3 random 6-digit passkeys at 10% / 50% / 95% depth, via `libqglimmer.so` `qe_create`/`qe_start3`/`qe_spec_step`):**
+  - `36.7K` tokens (BF16 KV + W4A8): **`3/3` exact passkeys** (`4,308.8 tok/s` prefill, `85.9 tok/s` decode), prefix cache hit `36,817/36,824` in `21.9 ms`.
+  - `36.7K` tokens (`Q4-g32` KV `0.12 GB/GPU` + W4A8 + DFlash-2 `B=8`): **`3/3` exact passkeys** (`3,865.8 tok/s` prefill, **`202.7 tok/s` decode**), prefix cache hit `36,815/36,822` in `22.0 ms`.
+  - `150.2K` tokens (`Q4-g32` KV `0.36 GB/GPU` + W4A8 + DFlash-2 `B=8`): **`3/3` exact passkeys** (`1,951.3 tok/s` prefill, **`90.8 tok/s` decode**), prefix cache hit `150,305/150,311` in `45.7 ms`.
+- **Regression Suite:** `test_glimmer_format.py`, `test_toolcall_parse.py`, `test_parser_chunks.py` (`31,128` chunkings, `0` failed), `test_sched.py` — ALL PASS.
+
+---
+
+## Final Summary (Baseline → Final on `2 × RTX 3090 Ti` NVLink)
+
+| Metric | Baseline (Exp 0) | Final (`glimmer-poc`) | Speedup | Hardware Ceiling Context |
+|---|---:|---:|---:|---|
+| **Short decode (no-spec)** | `71.6 tok/s` | **`104.8 tok/s`** | **`+46.4%`** | **79.2%** of `132.3` BW ceiling (`7.70 ms` GEMV = 98.2% peak BW) |
+| **4K decode (no-spec)** | `69.5 tok/s` | **`100.8 tok/s`** | **`+45.0%`** | Static CUDA graph + device NVLink P2P barrier |
+| **16K decode (no-spec)** | `66.6 tok/s` | **`94.9 tok/s`** | **`+42.5%`** | 16:1 GQA L2-cached BF16 KV |
+| **Real chat decode (`DFlash-2 B=8`)** | `71.6 tok/s` | **`249.6 tok/s`** agg (reasoning **`369.5`**) | **`3.5× – 5.2×`** | Fused Draft+Verify graph (`14.65 ms/step`), `15/15` PyTorch match |
+| **4K bench decode (`DFlash-2 B=16`)** | `69.5 tok/s` | **`532.9 tok/s`** | **`7.67×`** | Fused GLU MMA verify + 16× KV-sharing verify attention |
+| **Short prefill (`pf=128`)** | `1,436.9 tok/s` | **`3,883.5 tok/s`** | **`2.70×`** | Exact `gen_hash` (`bceb8e7eafd34b1a`) |
+| **4K cold prefill (`W4A8` QAT / BF16)** | `1,893.6 tok/s` | **`5,434.9`** / `3,974.5 tok/s` | **`2.87×`** / `2.10×` | Zero-repack `W4A8` INT8 TC (`231 TOPS` fused GLU) + TC FA2 + BF16 AR |
+| **16K cold prefill (`W4A8` QAT / BF16)** | `1,386.8 tok/s` | **`4,889.9`** / `3,686.5 tok/s` | **`3.53×`** / `2.66×` | TC FA2 (`6.7×` faster attn) + ~90% NV4 NVLink peak |
+| **128K cold prefill / decode (BF16)** | — | **`2,779.4` / `62.8 tok/s`** | — | `90.8 tok/s` decode at `150.2K` w/ `DFlash-2 B=8` + `Q4-g32` KV |
+| **1M context KV footprint (`Q4-g32`)** | — | **`2.22 GB/GPU`** | **`3.2×`** smaller | Fits full `1,048,576` context on `2 × RTX 3090 Ti` (`1.97 s` load) |
+| **Model load time** | `1.75 s` | **`1.72 – 1.97 s`** (`+0.20 s` DFlash-2) | — | Weights `7.53 GB/GPU` (`-460 MB` via `__half2` meta) |
+
+
 
 
