@@ -142,22 +142,27 @@ int main() {
     for (size_t i = comb.w.size(); i < p2.size(); i++) tail &= (p2[i] == 0.f);
     EXPECT(head && tail);
 
-    // ---- second_scale folds: project takes sqrt (scale 4 -> x2), add is linear (scale 4 -> x4) ----
+    // ---- second_scale folds PER MODE (w2 is [2 modes][layers][hidden], LAYERS*H floats per
+    // mode): the add region takes the linear factor (scale 4 -> x4), the project region the
+    // sqrt (scale 4 -> x2) — a request may run the vector in either mode ----
     write_gguf(D + "/a4.gguf", dirs(0));
     write_text(D + "/a4.json", sidecar("project", "\"combine\": {\"second_file\": \"b.gguf\", \"second_scale\": 4}"));
     qsteer::SteerSpec r4 = qsteer::steer_load(D + "/a4.gguf", "", H, LAYERS, "");
-    bool twice = r4.w2.size() == solo.w.size();
-    for (size_t i = 0; i < solo.w.size(); i++) twice &= (r4.w2[i] == solo.w[i] * 2.f);
-    EXPECT(twice);
+    const size_t region = (size_t)LAYERS * H;
+    bool fold = r4.w2.size() == solo.w.size();
+    for (size_t i = 0; i < region; i++) fold &= (r4.w2[i] == solo.w[i] * 4.f);              // add region: linear
+    for (size_t i = region; i < solo.w.size(); i++) fold &= (r4.w2[i] == solo.w[i] * 2.f);  // project region: sqrt
+    EXPECT(fold);
     write_gguf(D + "/aa.gguf", dirs(0));
     write_gguf(D + "/bb.gguf", dirs(1));
     write_text(D + "/aa.json", sidecar("add", "\"combine\": {\"second_file\": \"bb.gguf\", \"second_scale\": 4}"));
     write_text(D + "/bb.json", sidecar("add"));
     qsteer::SteerSpec ra = qsteer::steer_load(D + "/aa.gguf", "", H, LAYERS, "");
     qsteer::SteerSpec sola = qsteer::steer_load(D + "/bb.gguf", "", H, LAYERS, "");
-    bool four_x = ra.w2.size() == sola.w.size();
-    for (size_t i = 0; i < sola.w.size(); i++) four_x &= (ra.w2[i] == sola.w[i] * 4.f);
-    EXPECT(four_x);
+    bool fold_a = ra.w2.size() == sola.w.size();
+    for (size_t i = 0; i < region; i++) fold_a &= (ra.w2[i] == sola.w[i] * 4.f);
+    for (size_t i = region; i < sola.w.size(); i++) fold_a &= (ra.w2[i] == sola.w[i] * 2.f);
+    EXPECT(fold_a);
 
     // ---- the validation refusals ----
     // nesting: the second file's own sidecar carries a combine -> refused (also directly with allow_combine false)

@@ -1457,7 +1457,9 @@ refused, mode and layer ranges must match — and folded into a second weight bl
 subtract both per-layer components in one pass: exact when the two directions are orthogonal per
 layer, which the loader checks (a pair whose largest |cos| exceeds 1e-3 loads with a warning — the
 single pass then only approximates projecting one direction after the other). `second_scale` folds
-as `scale` does: `project` takes its square root (the effect stays linear), `add` is linear. In
+as `scale` does: `project` takes its square root (the effect stays linear), `add` is linear.
+The fold is per mode: each mode's region of the folded vector carries that mode's factor,
+since a request may run the vector in the other mode and gets that mode's fold. In
 `QE_STEER_DIR`, a file named as another sidecar's `combine.second_file` loads only as that vector's
 second direction; a combiner that fails releases it (it then stands alone). `GET /v1/steering`
 reports `combine2` per vector. The other engines (27B, GLM-5.3-Flash, DeepSeek-V4.1-Flash,

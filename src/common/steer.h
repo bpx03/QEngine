@@ -590,10 +590,16 @@ inline SteerSpec steer_load(const std::string& spec_in, const std::string& meta_
             throw std::runtime_error("steering: combine: layer ranges differ (" + std::to_string(r.flo) + ".." + std::to_string(r.fhi) +
                                      " vs " + std::to_string(r2.flo) + ".." + std::to_string(r2.fhi) + ") — combine needs matching ranges");
         r.w2.assign(r2.w.size(), 0.f);
-        // second_scale folds as the sidecar's scale does: project takes sqrt (w2 enters the kernel's
-        // dot and the subtraction, so sqrt keeps the effect linear in scale2), add is linear.
-        const float s2 = r.mode ? sqrtf(scale2) : scale2;
-        for (size_t i = 0; i < r.w2.size(); i++) r.w2[i] = r2.w[i] * s2;
+        // second_scale folds as the sidecar's scale does — PER MODE, because a request may run the
+        // vector in either mode (the kernel indexes w2 by the request's mode): the project region
+        // (second half of w2) carries sqrt(second_scale), the add region (first half) the linear
+        // factor, so the effect stays linear in second_scale for both modes.
+        for (int m = 0; m < 2; m++) {
+            const float f = m ? sqrtf(scale2) : scale2;
+            float* dst = r.w2.data() + (size_t)m * layers * hidden;
+            const float* src = r2.w.data() + (size_t)m * layers * hidden;
+            for (size_t i = 0; i < (size_t)layers * hidden; i++) dst[i] = src[i] * f;
+        }
         if (const Json* cn = get(*cb, "name"); cn && cn->type == Json::Str && !placeholder(cn->str)) r.name = cn->str;
         r.combine_note = "; rank-2 combine: +" + second + " (scale " + std::to_string(scale2) + ", 2 directions per layer)";
         // the one-pass subtraction equals projecting one direction after the other only for orthogonal
