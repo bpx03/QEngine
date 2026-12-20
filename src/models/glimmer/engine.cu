@@ -1259,60 +1259,124 @@ struct Engine::Impl {
         const bool dev_p2p = (ng == 2 && p2p && use_p2p_bar);
         const int mode = any_sampled ? 1 : 0;
         const int k_use = kTopKMax;
-        const bool can_graph = use_graph && !prof && (ng == 1 || dev_p2p);
+        const bool batch_prof = (env_int("GLIMMER_BATCH_PROF", 0) != 0);
+        const int batch_w4a8_min = env_int("GLIMMER_BATCH_W4A8_MIN", 17);
+        const bool batch_w4a8 = (use_w4a8 != 0) && (B >= batch_w4a8_min);
+        const bool can_graph = use_graph && !prof && !batch_prof && (ng == 1 || dev_p2p);
+
+        StageProfile local_prof{};
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        if (batch_prof) {
+            CUDA_CHECK(cudaSetDevice(workers[0]->dev));
+            CUDA_CHECK(cudaEventCreate(&ev0));
+            CUDA_CHECK(cudaEventCreate(&ev1));
+        }
 
         auto record_body = [&](int r) {
             Worker& w = *workers[r];
             Worker* peer = (ng == 2) ? workers[1 - r].get() : nullptr;
+            const bool do_p = batch_prof && (r == 0);
+            auto tic = [&]() { if (do_p) CUDA_CHECK(cudaEventRecord(ev0, w.stream)); };
+            auto toc = [&](double& acc) {
+                if (!do_p) return;
+                CUDA_CHECK(cudaEventRecord(ev1, w.stream));
+                CUDA_CHECK(cudaEventSynchronize(ev1));
+                float ms = 0.f;
+                CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+                acc += ms;
+            };
             CUDA_CHECK(cudaMemcpyAsync(w.d_bargs, w.h_bargs, sizeof(BatchArgs),
                                        cudaMemcpyHostToDevice, w.stream));
             if (peer) {
                 CUDA_CHECK(cudaMemcpyAsync(w.d_args, w.h_args, sizeof(DecodeArgs),
                                            cudaMemcpyHostToDevice, w.stream));
             }
+            tic();
             embed_fq4_norm(w.embed, w.d_bargs->tok, B, cfg.rms_norm_eps, w.resid, w.stream);
             rmsnorm_plus1(w.resid, w.layers[0].in_norm, B, H, cfg.rms_norm_eps, w.xn, w.stream);
+            toc(local_prof.embed_ms);
 
             for (int i = 0; i < cfg.layers; i++) {
                 LayerW& L = w.layers[i];
-                fq4_gemv(L.qkvg, w.xn, H, w.proj, w.qkvg_rows, B, w.stream);
+                tic();
+                if (batch_w4a8) {
+                    w.w4a8_quant(w.xn, B, H);
+                    fq4_w4a8_32_gemm_f32(L.qkvg, w.w4a8_xq, w.w4a8_xsc, w.w4a8_xgsum, w.proj, B, w.stream);
+                } else {
+                    fq4_gemv(L.qkvg, w.xn, H, w.proj, w.qkvg_rows, B, w.stream);
+                }
+                toc(local_prof.qkvg_ms);
                 if (L.k_q4) {
+                    tic();
                     attn_prep_batch_q4(w.proj, w.qkvg_rows, w.nq_l, w.nkv_l, w.d_bargs, B,
                                        w.max_pages, w.d_page_table, cfg.rms_norm_eps, cfg.qk_scale_factor,
                                        w.q_buf, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta, w.stream);
+                    toc(local_prof.attn_prep_ms);
+                    tic();
                     attn_dec_batch_q4(w.q_buf, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta,
                                       w.proj, w.qkvg_rows, w.nq_l, w.nkv_l, w.d_bargs, B,
                                       cfg.sliding_window, w.max_pages, w.d_page_table,
                                       w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream);
+                    toc(local_prof.attn_glb_ms);
                 } else {
+                    tic();
                     attn_prep_batch_bf16(w.proj, w.qkvg_rows, w.nq_l, w.nkv_l, w.d_bargs, B,
                                          L.is_swa, L.kv_cap, w.max_pages, L.is_swa ? nullptr : w.d_page_table,
                                          cfg.rms_norm_eps, cfg.qk_scale_factor, w.inv_freq,
                                          w.q_buf, L.k_cache, L.v_cache, w.stream);
+                    toc(local_prof.attn_prep_ms);
+                    tic();
                     attn_dec_batch_bf16(w.q_buf, L.k_cache, L.v_cache, w.proj, w.qkvg_rows,
                                         w.nq_l, w.nkv_l, w.d_bargs, B, L.is_swa, cfg.sliding_window, L.kv_cap,
                                         w.max_pages, L.is_swa ? nullptr : w.d_page_table,
                                         w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream);
+                    toc(L.is_swa ? local_prof.attn_swa_ms : local_prof.attn_glb_ms);
                 }
-                fq4_gemv(L.o_proj, w.attn_gated, w.nq_l * 128, w.partial[0], H, B, w.stream);
+                tic();
+                if (batch_w4a8) {
+                    w.w4a8_quant(w.attn_gated, B, w.nq_l * 128);
+                    fq4_w4a8_32_gemm_f32(L.o_proj, w.w4a8_xq, w.w4a8_xsc, w.w4a8_xgsum, w.partial[0], B, w.stream);
+                } else {
+                    fq4_gemv(L.o_proj, w.attn_gated, w.nq_l * 128, w.partial[0], H, B, w.stream);
+                }
+                toc(local_prof.o_proj_ms);
+                tic();
                 sandwich_add_norm(w.partial[0], peer ? peer->partial[0] : nullptr,
                                   w.resid, L.post_attn_norm, cfg.post_norm_eps,
                                   L.pre_ffn_norm, cfg.rms_norm_eps, w.xn, B, H, w.stream,
                                   peer ? (w.p2p_ready + 2 * i) : nullptr,
                                   peer ? (peer->p2p_ready + 2 * i) : nullptr,
                                   peer ? w.d_args : nullptr);
+                toc(local_prof.ar_attn_ms);
 
-                fq4_gemv_glu(L.mlp_gate, L.mlp_up, w.xn, H, w.mlp_act, w.i_l, B, w.stream);
-                fq4_gemv(L.mlp_down, w.mlp_act, w.i_l, w.partial[1], H, B, w.stream);
+                tic();
+                if (batch_w4a8) {
+                    w.w4a8_quant(w.xn, B, H);
+                    fq4_w4a8_32_glu_bf16(L.mlp_gate, L.mlp_up, w.w4a8_xq, w.w4a8_xsc, w.w4a8_xgsum, w.mlp_act, B, w.stream);
+                } else {
+                    fq4_gemv_glu(L.mlp_gate, L.mlp_up, w.xn, H, w.mlp_act, w.i_l, B, w.stream);
+                }
+                toc(local_prof.mlp_gu_ms);
+                tic();
+                if (batch_w4a8) {
+                    w.w4a8_quant(w.mlp_act, B, w.i_l);
+                    fq4_w4a8_32_gemm_f32(L.mlp_down, w.w4a8_xq, w.w4a8_xsc, w.w4a8_xgsum, w.partial[1], B, w.stream);
+                } else {
+                    fq4_gemv(L.mlp_down, w.mlp_act, w.i_l, w.partial[1], H, B, w.stream);
+                }
+                toc(local_prof.mlp_down_ms);
                 const bf16* next_w = (i + 1 < cfg.layers) ? w.layers[i + 1].in_norm : w.final_norm;
+                tic();
                 sandwich_add_norm(w.partial[1], peer ? peer->partial[1] : nullptr,
                                   w.resid, L.post_ffn_norm, cfg.post_norm_eps,
                                   next_w, cfg.rms_norm_eps, w.xn, B, H, w.stream,
                                   peer ? (w.p2p_ready + 2 * i + 1) : nullptr,
                                   peer ? (peer->p2p_ready + 2 * i + 1) : nullptr,
                                   peer ? w.d_args : nullptr);
+                toc(local_prof.ar_mlp_ms);
             }
 
+            tic();
             fq4_gemv(w.lm_head, w.xn, H, w.logits, w.v_l, B, w.stream);
             logits_softcap(w.logits, (size_t)B * w.v_l, cfg.output_multiplier, cfg.final_logit_softcapping, w.stream);
             if (mode == 0) {
@@ -1324,6 +1388,7 @@ struct Engine::Impl {
                 CUDA_CHECK(cudaMemcpyAsync(w.h_topk_pin, w.d_topk_out, (size_t)B * k_use * sizeof(ValIdx),
                                            cudaMemcpyDeviceToHost, w.stream));
             }
+            toc(local_prof.lm_head_ms);
         };
 
         const uint32_t step_seq = (ng == 2 && dev_p2p) ? next_ar_seq() : 0;
@@ -1392,9 +1457,20 @@ struct Engine::Impl {
                     }
                 }
             }
+            double wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_t0).count();
             if (prof) {
-                prof->wall_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_t0).count();
+                prof->wall_ms += wms;
                 prof->steps++;
+            }
+            if (batch_prof) {
+                local_prof.wall_ms = wms;
+                local_prof.steps = 1;
+                char tag[64];
+                snprintf(tag, sizeof(tag), "batch B=%d pos0=%d mode=%d", B, workers[0]->h_bargs->pos[0], mode);
+                local_prof.print(tag);
+                CUDA_CHECK(cudaSetDevice(workers[0]->dev));
+                CUDA_CHECK(cudaEventDestroy(ev0));
+                CUDA_CHECK(cudaEventDestroy(ev1));
             }
         }
     }
