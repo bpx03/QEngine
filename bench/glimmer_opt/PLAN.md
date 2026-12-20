@@ -128,3 +128,24 @@
   - Prefill `m=64` (`GLIMMER_BF16_AR=1` vs `0`): `KL = 3.43e-5`, `rmse = 0.0107`, exact top-1 (`293`).
 - **Decision:** **ACCEPTED.** Commit Exp 4b. BF16 prefill is now at ~`4,000 tok/s` (`~155 TFLOPS` effective cuBLAS BF16 GEMM = 73% of chunk time). Next: Exp 4c (QAT-native `W4A8` INT8 Tensor Core GEMM for `~2×` prefill compute ceiling).
 
+### Exp 4c — QAT-Native `W4A8` INT8 Tensor Core Prefill (`mma.m16n8k32.s8.u8`) + Fused `SwiGLU` (`GLIMMER_W4A8=1`, default)
+- **Date:** 2026-12-20
+- **QAT Note (explicitly labelled per skill):** Meta QAT-trained Muse Glimmer 1.5 with `INT4w / INT8a` (`qat_quantization_spec.json`: per-token symmetric INT8 `scale = fp16(max(amax/127, 2^-24))`, `xq = rtne(x/scale).clamp(-127,127)`). Applied for prefill (`m > 16`); decode/verify (`m <= 16`) remains lossless BF16/FP32. Override with `GLIMMER_W4A8=0` for BF16 cuBLAS prefill.
+- **Implementation:**
+  - `k_quant_x_fq4_eo`: per-token INT8 quantizer writing `xq` in 32-col even/odd split layout + exact per-256-col `x_gsum` (zero extra VRAM, aliased inside `w_scratch`).
+  - `k_fq4_w4a8_128x128<OUT_F32, GLU>`: `128×128` CTA (`512` threads = `4×4` warps, `BK=128`, `NST=3`, `75.8 KB` smem, `0` spills, `GRP=16` N-swizzle). Unpacks native untouched `FQ4` nibbles via `1× ldmatrix.x4` + 2 bitwise ops (zero weight repacking!).
+  - Fused `SwiGLU` (`GLU=true`): computes 64 gate + 64 up rows per CTA, fuses `silu(g)*u` in registers -> eliminates 9.4 GB/chunk of HBM writes/reads (`mlp_gu` = **`231 TOPS`** incl. `quant_x` + `SwiGLU`!).
+- **Verification:**
+  - Standalone unit test `[16, 11008, 6656]`: `GEMM_F32` **`max_abs = 0.000000, rmse = 0.000000`**; `GLU_BF16` **`max_rel = 0.003889`** (exact 1-ULP BF16).
+  - Meta QAT INT8 comparison (`m=16`): `KL(bf_ref || gpu_w4a8_tp2) = 1.91e-2` (**1.8× tighter than Meta's own TP1 QAT INT8 reference `3.42e-2`** due to TP2 half-row amax on `o_proj`/`mlp_down`!), exact top-1 (`86670 ' CUDA'`).
+  - Lossless oracles (`m=6`, `m=16`) unaffected (`KL = 1.51e-5` / `5.97e-5`).
+  - Real chat panel (`bench_dflash_panel.py`, `B=8, gen=256`): **`249.6 tok/s`** agg (`reasoning` **`369.5 tok/s`**, `emit=5.43`, EXACT; `python` `212.3 tok/s`, EXACT).
+- **Metrics (median of 7 reps short/4K, 3 reps 16K):**
+  - `4K` prefill: **`3,974.5 → 5,434.9 tok/s`** (peak `5,498.1`, **`+36.7%` vs 4b, `+187.0%` = `2.87×` vs baseline `1,893.6`**), `gen_hash = d35840e80e1cca7f` (EXACT match to BF16 Exp 4b!).
+  - `16K` prefill: **`3,686.5 → 4,889.9 tok/s`** (**`+32.6%` vs 4b, `+252.6%` = `3.53×` vs baseline `1,386.8`**)!
+  - `short` (`pf=128`) prefill: **`1,619.5 → 3,883.5 tok/s`** (**`+139.8%` = `2.40×` vs 4b, `2.70×` vs baseline!**), decode **`104.8 tok/s`**, `gen_hash = bceb8e7eafd34b1a` (**EXACT** match to baseline!).
+  - `4K` / `16K` decode: **`100.8`** / **`94.9 tok/s`**.
+- **Stage Profile (`m = 2048` chunk, `377.9 ms` wall):** `mlp_gu 134.9 ms` (`231 TOPS`), `mlp_down 75.3 ms` (`207 TOPS`), `qkvg 36.1 ms` (`171 TOPS`), `o_proj 16.5 ms` (`176 TOPS`), `ar_attn+ar_mlp 65.8 ms` (~90% NV4 NVLink peak), `attn_swa+glb 42.7 ms`, `attn_prep 3.2 ms`.
+- **Decision:** **ACCEPTED.** Default enabled (`GLIMMER_W4A8=1`). Commit Exp 4c and implement Exp 5a (`Q4` g32 global KV cache for 128K–1M contexts).
+
+

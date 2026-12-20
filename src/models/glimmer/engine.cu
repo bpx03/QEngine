@@ -117,6 +117,9 @@ struct Worker {
     float* mlp_g = nullptr;         // [kGlimmerChunk][i_l]
     float* mlp_u = nullptr;         // [kGlimmerChunk][i_l]
     bf16* w_scratch = nullptr;      // [max(i_l, qkvg_rows, H) * max(H, i_l)] for cuBLAS dequant
+    int8_t* w4a8_xq = nullptr;      // aliased into w_scratch (zero extra VRAM)
+    float* w4a8_xsc = nullptr;      // aliased into w_scratch
+    float* w4a8_xgsum = nullptr;    // aliased into w_scratch
     float* partial[2] = {nullptr, nullptr};  // [kGlimmerChunk][H] double-buffered for TP2
     float* logits = nullptr;        // [v_l]
     ValIdx* d_argmax = nullptr;     // [1]
@@ -423,6 +426,16 @@ struct Worker {
             (size_t)H * i_l
         });
         w_scratch = (bf16*)dalloc(max_w_elems * sizeof(bf16));
+        {
+            const size_t max_k = (size_t)std::max(H, i_l);
+            const size_t xq_bytes = ((size_t)kGlimmerChunk * max_k + 255) & ~size_t(255);
+            const size_t xsc_bytes = ((size_t)kGlimmerChunk * sizeof(float) + 255) & ~size_t(255);
+            char* base = reinterpret_cast<char*>(w_scratch);
+            w4a8_xq = reinterpret_cast<int8_t*>(base);
+            w4a8_xsc = reinterpret_cast<float*>(base + xq_bytes);
+            w4a8_xgsum = reinterpret_cast<float*>(base + xq_bytes + xsc_bytes);
+            fq4_w4a8_init_device();
+        }
         for (int b = 0; b < 2; b++) {
             partial[b] = (float*)dalloc((size_t)kGlimmerChunk * H * sizeof(float));
         }
@@ -555,6 +568,10 @@ struct Worker {
         }
     }
 
+    void w4a8_quant(const bf16* x, int m, int k) {
+        fq4_w4a8_quant_x(x, w4a8_xq, w4a8_xsc, w4a8_xgsum, m, k, stream);
+    }
+
     void linear_bf16(const FQ4& w, const bf16* x, int ldx, bf16* y, int ldy, int m) {
         fq4_dequant_bf16(w, w_scratch, stream);
         const float alpha = 1.0f, beta = 0.0f;
@@ -622,6 +639,7 @@ struct Engine::Impl {
     bool use_p2p_bar = true;
     bool use_graph = true;
     bool use_bf16_ar = true;
+    int use_w4a8 = 0;
     int pf_chunk = kGlimmerChunk;
 
     // DFlash-2 speculative decoding state
@@ -640,6 +658,7 @@ struct Engine::Impl {
         use_p2p_bar = (env_int("GLIMMER_P2P_BAR", 1) != 0);
         use_graph = (env_int("GLIMMER_GRAPH", 1) != 0);
         use_bf16_ar = (env_int("GLIMMER_BF16_AR", 1) != 0);
+        use_w4a8 = env_int("GLIMMER_W4A8", 1);
         pf_chunk = std::clamp(env_int("GLIMMER_CHUNK", kGlimmerChunk), 64, kGlimmerChunk);
     }
 
@@ -762,6 +781,7 @@ struct Engine::Impl {
             if (do_prof) toc(prof->embed_ms);
 
             const bool pf_bf16_ar = (m > kDflMaxBlock && use_bf16_ar && (ng == 1 || p2p));
+            const bool pf_w4a8 = (use_w4a8 >= 2) || (use_w4a8 == 1 && m > kDflMaxBlock);
             auto ar_sandwich = [&](const bf16* post_w, const bf16* next_w, bf16* next_out,
                                    double* p_acc, int ar_idx) {
                 tic();
@@ -821,7 +841,12 @@ struct Engine::Impl {
 
                 // QKV + Gate fused projection
                 tic();
-                w.linear(L.qkvg, w.xn, H, w.proj, w.qkvg_rows, m);
+                if (pf_w4a8) {
+                    w.w4a8_quant(w.xn, m, H);
+                    fq4_w4a8_gemm_f32(L.qkvg, w.w4a8_xq, w.w4a8_xsc, w.w4a8_xgsum, w.proj, m, w.stream);
+                } else {
+                    w.linear(L.qkvg, w.xn, H, w.proj, w.qkvg_rows, m);
+                }
                 if (do_prof) toc(prof->qkvg_ms);
 
                 // QK-norm + RoPE (SWA) / NoPE (Global) + KV write
@@ -848,7 +873,16 @@ struct Engine::Impl {
                 // O projection -> partial[buf]
                 wait_partial_free();
                 tic();
-                if (pf_bf16_ar) {
+                if (pf_w4a8) {
+                    w.w4a8_quant(w.attn_gated, m, w.nq_l * 128);
+                    if (pf_bf16_ar) {
+                        fq4_w4a8_gemm_bf16(L.o_proj, w.w4a8_xq, w.w4a8_xsc, w.w4a8_xgsum,
+                                           reinterpret_cast<bf16*>(w.partial[buf]), m, w.stream);
+                    } else {
+                        fq4_w4a8_gemm_f32(L.o_proj, w.w4a8_xq, w.w4a8_xsc, w.w4a8_xgsum,
+                                          w.partial[buf], m, w.stream);
+                    }
+                } else if (pf_bf16_ar) {
                     w.linear_bf16(L.o_proj, w.attn_gated, w.nq_l * 128, reinterpret_cast<bf16*>(w.partial[buf]), H, m);
                 } else {
                     w.linear(L.o_proj, w.attn_gated, w.nq_l * 128, w.partial[buf], H, m);
@@ -871,7 +905,11 @@ struct Engine::Impl {
 
                 // SwiGLU MLP
                 tic();
-                if (m <= kDflMaxBlock) {
+                if (pf_w4a8) {
+                    w.w4a8_quant(w.xn, m, H);
+                    fq4_w4a8_glu_bf16(L.mlp_gate, L.mlp_up, w.w4a8_xq, w.w4a8_xsc, w.w4a8_xgsum,
+                                      w.mlp_act, m, w.stream);
+                } else if (m <= kDflMaxBlock) {
                     fq4_gemv_glu(L.mlp_gate, L.mlp_up, w.xn, H, w.mlp_act, w.i_l, m, w.stream);
                 } else {
                     w.linear_bf16(L.mlp_gate, w.xn, H, reinterpret_cast<bf16*>(w.mlp_g), w.i_l, m);
@@ -885,7 +923,16 @@ struct Engine::Impl {
                 // Down projection -> partial[buf]
                 wait_partial_free();
                 tic();
-                if (pf_bf16_ar) {
+                if (pf_w4a8) {
+                    w.w4a8_quant(w.mlp_act, m, w.i_l);
+                    if (pf_bf16_ar) {
+                        fq4_w4a8_gemm_bf16(L.mlp_down, w.w4a8_xq, w.w4a8_xsc, w.w4a8_xgsum,
+                                           reinterpret_cast<bf16*>(w.partial[buf]), m, w.stream);
+                    } else {
+                        fq4_w4a8_gemm_f32(L.mlp_down, w.w4a8_xq, w.w4a8_xsc, w.w4a8_xgsum,
+                                          w.partial[buf], m, w.stream);
+                    }
+                } else if (pf_bf16_ar) {
                     w.linear_bf16(L.mlp_down, w.mlp_act, w.i_l, reinterpret_cast<bf16*>(w.partial[buf]), H, m);
                 } else {
                     w.linear(L.mlp_down, w.mlp_act, w.i_l, w.partial[buf], H, m);
@@ -941,7 +988,12 @@ struct Engine::Impl {
             if (need_logits) {
                 tic();
                 const bf16* x_last = w.xn + (size_t)(m - 1) * H;
-                fq4_gemv(w.lm_head, x_last, H, w.logits, w.v_l, 1, w.stream);
+                if (use_w4a8 >= 2) {
+                    w.w4a8_quant(x_last, 1, H);
+                    fq4_w4a8_gemm_f32(w.lm_head, w.w4a8_xq, w.w4a8_xsc, w.w4a8_xgsum, w.logits, 1, w.stream);
+                } else {
+                    fq4_gemv(w.lm_head, x_last, H, w.logits, w.v_l, 1, w.stream);
+                }
                 logits_softcap(w.logits, w.v_l, cfg.output_multiplier, cfg.final_logit_softcapping, w.stream);
 
                 if (dbg) {
