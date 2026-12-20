@@ -1,5 +1,6 @@
 #include "engine.h"
 #include "kernels.cuh"
+#include "dflash.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -128,6 +129,79 @@ struct Worker {
     bool done_recorded[2] = {false, false};
     float* host_partial[2] = {nullptr, nullptr};  // fallback when !p2p
 
+    // DFlash-2 speculative drafter state (loaded optionally via Engine::load_drafter)
+    struct DflLayer {
+        bf16* in_ln = nullptr;
+        bf16* post_ln = nullptr;
+        bf16* qn = nullptr;
+        bf16* kn = nullptr;
+        bf16* acb = nullptr;  // [2][2][H]
+        bf16* mcb = nullptr;  // [2][2][H]
+        bf16* akp = nullptr;  // [1664, H]
+        bf16* mkp = nullptr;  // [1664, H]
+        FQ4 qkv;              // [6144, H] (Q:4096, K:1024, V:1024)
+        FQ4 kv;               // zero-copy view of rows 4096..6143 of qkv
+        FQ4 o_proj;           // [H, 4096]
+        FQ4 mlp_gate;         // [i_l, H] (TP-sharded)
+        FQ4 mlp_up;           // [i_l, H] (TP-sharded)
+        FQ4 mlp_down;         // [H, i_l] (TP-sharded)
+    };
+    struct Dfl {
+        bool loaded = false;
+        int block_size = kDflMaxBlock;
+        int mask_id = 201818;
+        int taps[kDflTaps] = {1, 13, 25, 37, 49};
+        float eps = 1e-5f;
+
+        FQ4 fc;                   // [H, 5*H]
+        bf16* hn = nullptr;       // [H]
+        bf16* norm = nullptr;     // [H]
+        bf16* sel_h = nullptr;    // [256, H] (rank 0)
+        bf16* pred_cb = nullptr;  // [V, 256] (rank 0)
+        bf16* succ_cb = nullptr;  // [V, 256] (rank 0)
+        DflLayer L[kDflLayers];
+
+        // Context KV ring (2080 slots)
+        bf16* k_ring[kDflLayers] = {};
+        bf16* v_ring[kDflLayers] = {};
+        int* ring_tag = nullptr;  // [kDflRing]
+
+        // Buffers
+        bf16* tap = nullptr;          // [kGlimmerChunk][5][H]
+        float* ctx_y = nullptr;       // [16][H]
+        bf16* ctx_h = nullptr;        // [16][H]
+        float* ctx_kvp = nullptr;     // [16][kDflKv]
+        float* x = nullptr;           // [16][H]
+        bf16* h = nullptr;            // [16][H]
+        bf16* hc = nullptr;           // [16][H]
+        float* dyn = nullptr;         // [16][kDflKp]
+        float* proj = nullptr;        // [16][kDflQkv]
+        bf16* q = nullptr;            // [16][kDflNq * 128]
+        bf16* kb = nullptr;           // [16][kDflNkv * 128]
+        bf16* vb = nullptr;           // [16][kDflNkv * 128]
+        float* work = nullptr;        // attn split workspace
+        bf16* att = nullptr;          // [16][kDflNq * 128]
+        float* att_ov = nullptr;      // [16][H] attention o_proj output (no P2P)
+        float* mlp_ov[2] = {nullptr, nullptr};  // [16][H] double-buffered MLP partial for TP2 P2P
+        float* red = nullptr;         // [16][H] (MLP P2P sum)
+        bf16* hid = nullptr;          // [16][H]
+        float* logits = nullptr;      // [16][v_l] (shared by draft & target verify!)
+        ValIdx* tk_chunk = nullptr;
+        ValIdx* tk_pairs = nullptr;   // [16][16]
+        float* unary = nullptr;       // [16][16]
+        int* cand = nullptr;          // [16][16]
+        float* hp = nullptr;          // [16][kDflRank]
+        int* d_tok = nullptr;         // [16] draft/verify tokens
+        ValIdx* d_v_argmax = nullptr; // [16] target verify argmax per row
+        int* h_tok_pin = nullptr;     // [16] pinned host readback
+        ValIdx* h_v_argmax_pin = nullptr; // [16] pinned host readback
+
+        cudaGraphExec_t spec_graph = nullptr;
+        int spec_graph_B = 0;
+        size_t weight_bytes = 0;
+        size_t buf_bytes = 0;
+    } dfl;
+
     // Host readback
     ValIdx h_argmax = {-FLT_MAX, -1};
     ValIdx h_topk[kTopKMax];
@@ -146,6 +220,9 @@ struct Worker {
 
     ~Worker() {
         if (dev >= 0) cudaSetDevice(dev);
+        if (dfl.spec_graph) cudaGraphExecDestroy(dfl.spec_graph);
+        if (dfl.h_tok_pin) cudaFreeHost(dfl.h_tok_pin);
+        if (dfl.h_v_argmax_pin) cudaFreeHost(dfl.h_v_argmax_pin);
         for (int b = 0; b < 2; b++) {
             if (dec_graph[b]) cudaGraphExecDestroy(dec_graph[b]);
             if (ready_ev[b]) cudaEventDestroy(ready_ev[b]);
@@ -312,7 +389,7 @@ struct Worker {
             L.mlp_down = load_fq4_slices(st, {{pfx + "mlp.down_proj", 0, cfg->hidden}},
                                          i_b, i_b + i_l, nullptr, tmp_sc, tmp_off);
 
-            L.kv_cap = L.is_swa ? cfg->sliding_window : max_ctx;
+            L.kv_cap = L.is_swa ? (cfg->sliding_window + kDflMaxBlock) : max_ctx;
             size_t kv_sz = (size_t)L.kv_cap * nkv_l * 128 * sizeof(bf16);
             L.k_cache = (bf16*)dalloc(kv_sz, false, true);
             L.v_cache = (bf16*)dalloc(kv_sz, false, true);
@@ -335,8 +412,8 @@ struct Worker {
         proj = (float*)dalloc((size_t)kGlimmerChunk * qkvg_rows * sizeof(float));
         q_buf = (bf16*)dalloc((size_t)kGlimmerChunk * nq_l * 128 * sizeof(bf16));
         attn_gated = (bf16*)dalloc((size_t)kGlimmerChunk * nq_l * 128 * sizeof(bf16));
-        dec_part_o = (float*)dalloc((size_t)8 * nq_l * kDecAttnMaxSplits * 128 * sizeof(float));
-        dec_part_ml = (float*)dalloc((size_t)8 * nq_l * kDecAttnMaxSplits * 2 * sizeof(float));
+        dec_part_o = (float*)dalloc((size_t)kDflMaxBlock * nq_l * kDecAttnMaxSplits * 128 * sizeof(float));
+        dec_part_ml = (float*)dalloc((size_t)kDflMaxBlock * nq_l * kDecAttnMaxSplits * 2 * sizeof(float));
         mlp_act = (bf16*)dalloc((size_t)kGlimmerChunk * i_l * sizeof(bf16));
         mlp_g = (float*)dalloc((size_t)kGlimmerChunk * i_l * sizeof(float));
         mlp_u = (float*)dalloc((size_t)kGlimmerChunk * i_l * sizeof(float));
@@ -357,8 +434,129 @@ struct Worker {
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
+    void load_drafter(const SafeTensors& st, int block_size, int mask_id,
+                      const int taps[kDflTaps], float eps) {
+        CUDA_CHECK(cudaSetDevice(dev));
+        const size_t w0 = weight_bytes;
+        const size_t alloc_before = allocs.size();
+        (void)alloc_before;
+
+        dfl.block_size = block_size;
+        dfl.mask_id = mask_id;
+        for (int j = 0; j < kDflTaps; j++) dfl.taps[j] = taps[j];
+        dfl.eps = eps;
+
+        const size_t max_meta = (size_t)std::max({kDflI, kDflH}) * ((size_t)kDflTaps * kDflH / 256);
+        __half* tmp_sc = nullptr;
+        __half* tmp_off = nullptr;
+        CUDA_CHECK(cudaMalloc(&tmp_sc, max_meta * sizeof(__half)));
+        CUDA_CHECK(cudaMalloc(&tmp_off, max_meta * sizeof(__half)));
+
+        dfl.fc = load_fq4_slices(st, {{"fc", 0, kDflH}}, -1, -1, nullptr, tmp_sc, tmp_off);
+        dfl.hn = load_bf16_vec(st, "hidden_norm.weight");
+        dfl.norm = load_bf16_vec(st, "norm.weight");
+        if (rank == 0) {
+            dfl.sel_h = load_bf16_vec(st, "candidate_selector.hidden_projection.weight");
+            dfl.pred_cb = load_bf16_vec(st, "candidate_selector.predecessor_codebook");
+            dfl.succ_cb = load_bf16_vec(st, "candidate_selector.successor_codebook");
+        }
+
+        for (int l = 0; l < kDflLayers; l++) {
+            auto& L = dfl.L[l];
+            std::string p = "layers." + std::to_string(l) + ".";
+            L.in_ln = load_bf16_vec(st, p + "input_layernorm.weight");
+            L.post_ln = load_bf16_vec(st, p + "post_attention_layernorm.weight");
+            L.qn = load_bf16_vec(st, p + "self_attn.q_norm.weight");
+            L.kn = load_bf16_vec(st, p + "self_attn.k_norm.weight");
+            L.acb = load_bf16_vec(st, p + "attention_conv.base_kernel");
+            L.mcb = load_bf16_vec(st, p + "mlp_conv.base_kernel");
+            L.akp = load_bf16_vec(st, p + "attention_conv.kernel_projection.weight");
+            L.mkp = load_bf16_vec(st, p + "mlp_conv.kernel_projection.weight");
+
+            L.qkv = load_fq4_slices(st, {
+                {p + "self_attn.q_proj", 0, kDflNq * kDflHd},
+                {p + "self_attn.k_proj", 0, kDflNkv * kDflHd},
+                {p + "self_attn.v_proj", 0, kDflNkv * kDflHd},
+            }, -1, -1, nullptr, tmp_sc, tmp_off);
+            L.kv.q = L.qkv.q + (size_t)(kDflNq * kDflHd) * (kDflH >> 3);
+            L.kv.meta = L.qkv.meta + (size_t)(kDflNq * kDflHd) * (kDflH >> 8);
+            L.kv.n = kDflKv;
+            L.kv.k = kDflH;
+
+            L.o_proj = load_fq4_slices(st, {{p + "self_attn.o_proj", 0, kDflH}}, -1, -1, nullptr, tmp_sc, tmp_off);
+            L.mlp_gate = load_fq4_slices(st, {{p + "mlp.gate_proj", i_b, i_b + i_l}}, -1, -1, nullptr, tmp_sc, tmp_off);
+            L.mlp_up = load_fq4_slices(st, {{p + "mlp.up_proj", i_b, i_b + i_l}}, -1, -1, nullptr, tmp_sc, tmp_off);
+            L.mlp_down = load_fq4_slices(st, {{p + "mlp.down_proj", 0, kDflH}}, i_b, i_b + i_l, nullptr, tmp_sc, tmp_off);
+        }
+
+        CUDA_CHECK(cudaFree(tmp_sc));
+        CUDA_CHECK(cudaFree(tmp_off));
+        dfl.weight_bytes = weight_bytes - w0;
+
+        // Allocate drafter context KV ring + buffers
+        auto balloc = [&](size_t bytes) -> void* {
+            dfl.buf_bytes += bytes;
+            return dalloc(bytes, false, false);
+        };
+        const size_t ring_kv_bytes = (size_t)kDflRing * kDflNkv * kDflHd * sizeof(bf16);
+        for (int l = 0; l < kDflLayers; l++) {
+            dfl.k_ring[l] = (bf16*)balloc(ring_kv_bytes);
+            dfl.v_ring[l] = (bf16*)balloc(ring_kv_bytes);
+        }
+        dfl.ring_tag = (int*)balloc(kDflRing * sizeof(int));
+        CUDA_CHECK(cudaMemsetAsync(dfl.ring_tag, 0xff, kDflRing * sizeof(int), stream));
+
+        dfl.tap = (bf16*)balloc((size_t)kGlimmerChunk * kDflTaps * kDflH * sizeof(bf16));
+        dfl.ctx_y = (float*)balloc((size_t)kDflMaxBlock * kDflH * sizeof(float));
+        dfl.ctx_h = (bf16*)balloc((size_t)kDflMaxBlock * kDflH * sizeof(bf16));
+        dfl.ctx_kvp = (float*)balloc((size_t)kDflMaxBlock * kDflKv * sizeof(float));
+        dfl.x = (float*)balloc((size_t)kDflMaxBlock * kDflH * sizeof(float));
+        dfl.h = (bf16*)balloc((size_t)kDflMaxBlock * kDflH * sizeof(bf16));
+        dfl.hc = (bf16*)balloc((size_t)kDflMaxBlock * kDflH * sizeof(bf16));
+        dfl.dyn = (float*)balloc((size_t)kDflMaxBlock * kDflKp * sizeof(float));
+        dfl.proj = (float*)balloc((size_t)kDflMaxBlock * kDflQkv * sizeof(float));
+        dfl.q = (bf16*)balloc((size_t)kDflMaxBlock * kDflNq * kDflHd * sizeof(bf16));
+        dfl.kb = (bf16*)balloc((size_t)kDflMaxBlock * kDflNkv * kDflHd * sizeof(bf16));
+        dfl.vb = (bf16*)balloc((size_t)kDflMaxBlock * kDflNkv * kDflHd * sizeof(bf16));
+        dfl.work = (float*)balloc(dfl_attn_work_floats() * sizeof(float));
+        dfl.att = (bf16*)balloc((size_t)kDflMaxBlock * kDflNq * kDflHd * sizeof(bf16));
+        dfl.att_ov = (float*)balloc((size_t)kDflMaxBlock * kDflH * sizeof(float));
+        dfl.mlp_ov[0] = (float*)balloc((size_t)kDflMaxBlock * kDflH * sizeof(float));
+        dfl.mlp_ov[1] = (float*)balloc((size_t)kDflMaxBlock * kDflH * sizeof(float));
+        dfl.red = (float*)balloc((size_t)kDflMaxBlock * kDflH * sizeof(float));
+        dfl.hid = (bf16*)balloc((size_t)kDflMaxBlock * kDflH * sizeof(bf16));
+        dfl.logits = (float*)balloc((size_t)kDflMaxBlock * v_l * sizeof(float));
+        dfl.tk_chunk = (ValIdx*)balloc(dfl_topk_chunk_count(v_l) * sizeof(ValIdx));
+        dfl.tk_pairs = (ValIdx*)balloc((size_t)kDflMaxBlock * kDflTopK * sizeof(ValIdx));
+        dfl.unary = (float*)balloc((size_t)kDflMaxBlock * kDflTopK * sizeof(float));
+        dfl.cand = (int*)balloc((size_t)kDflMaxBlock * kDflTopK * sizeof(int));
+        dfl.hp = (float*)balloc((size_t)kDflMaxBlock * kDflRank * sizeof(float));
+        dfl.d_tok = (int*)balloc(kDflMaxBlock * sizeof(int));
+        dfl.d_v_argmax = (ValIdx*)balloc(kDflMaxBlock * sizeof(ValIdx));
+        CUDA_CHECK(cudaHostAlloc(&dfl.h_tok_pin, kDflMaxBlock * sizeof(int), cudaHostAllocPortable));
+        CUDA_CHECK(cudaHostAlloc(&dfl.h_v_argmax_pin, kDflMaxBlock * sizeof(ValIdx), cudaHostAllocPortable));
+
+        dfl.loaded = true;
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    void dfl_ctx_inject(int tap_row0, int n_rows, int pos0) {
+        if (!dfl.loaded || n_rows <= 0) return;
+        for (int r = 0; r < n_rows; r += kDflMaxBlock) {
+            const int mb = std::min(kDflMaxBlock, n_rows - r);
+            fq4_gemv(dfl.fc, dfl.tap + (size_t)(tap_row0 + r) * kDflTaps * kDflH,
+                     kDflTaps * kDflH, dfl.ctx_y, kDflH, mb, stream);
+            dfl_rms(dfl.ctx_y, kDflH, dfl.hn, mb, kDflH, dfl.eps, dfl.ctx_h, stream);
+            for (int l = 0; l < kDflLayers; l++) {
+                fq4_gemv(dfl.L[l].kv, dfl.ctx_h, kDflH, dfl.ctx_kvp, kDflKv, mb, stream);
+                dfl_kv_ctx(dfl.ctx_kvp, dfl.L[l].kn, inv_freq, pos0, nullptr, r, mb, dfl.eps,
+                           dfl.k_ring[l], dfl.v_ring[l], dfl.ring_tag, l == kDflLayers - 1, stream);
+            }
+        }
+    }
+
     void linear(const FQ4& w, const bf16* x, int ldx, float* y, int ldy, int m) {
-        if (m <= 8) {
+        if (m <= kDflMaxBlock) {
             fq4_gemv(w, x, ldx, y, ldy, m, stream);
         } else {
             fq4_dequant_bf16(w, w_scratch, stream);
@@ -409,6 +607,13 @@ struct Engine::Impl {
     uint32_t ar_seq = 0;
     bool use_p2p_bar = true;
     bool use_graph = true;
+
+    // DFlash-2 speculative decoding state
+    bool drafter_loaded = false;
+    int draft_B = kDflMaxBlock;
+    std::vector<int> spec_queue;
+    size_t spec_qpos = 0;
+    SpecStats spec_stats;
 
     // Optional per-stage profiler (graphs off)
     StageProfile* prof = nullptr;
@@ -598,13 +803,13 @@ struct Engine::Impl {
 
                 // Attention + fused sigmoid(gate)
                 tic();
-                if (m <= 8) {
+                if (m <= kDflMaxBlock) {
                     attn_dec_d128(w.q_buf, L.k_cache, L.v_cache, w.proj, w.qkvg_rows,
-                                  w.nq_l, w.nkv_l, pos0, m, L.is_swa, cfg.sliding_window,
+                                  w.nq_l, w.nkv_l, pos0, m, L.is_swa, cfg.sliding_window, L.kv_cap,
                                   w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream);
                 } else {
                     attn_prefill_d128(w.q_buf, L.k_cache, L.v_cache, w.proj, w.qkvg_rows,
-                                      w.nq_l, w.nkv_l, pos0, m, L.is_swa, cfg.sliding_window,
+                                      w.nq_l, w.nkv_l, pos0, m, L.is_swa, cfg.sliding_window, L.kv_cap,
                                       w.attn_gated, w.stream);
                 }
                 if (do_prof) toc(L.is_swa ? prof->attn_swa_ms : prof->attn_glb_ms);
@@ -631,8 +836,8 @@ struct Engine::Impl {
 
                 // SwiGLU MLP
                 tic();
-                if (m <= 8) {
-                    fq4_gemv_glu(L.mlp_gate, L.mlp_up, w.xn, H, w.mlp_act, w.i_l, m, w.stream);
+                if (m == 1) {
+                    fq4_gemv_glu(L.mlp_gate, L.mlp_up, w.xn, H, w.mlp_act, w.i_l, 1, w.stream);
                 } else {
                     w.linear(L.mlp_gate, w.xn, H, w.mlp_g, w.i_l, m);
                     w.linear(L.mlp_up, w.xn, H, w.mlp_u, w.i_l, m);
@@ -651,6 +856,18 @@ struct Engine::Impl {
                 ar_sandwich(L.post_ffn_norm, next_w, w.xn,
                             do_prof ? &prof->ar_mlp_ms : nullptr, 2 * i + 1);
 
+                // Tap target residual for DFlash-2 context KV ring (only for rows within final 2048 window)
+                if (w.dfl.loaded) {
+                    const int end_target = pf_active ? pf_target : (pos0 + m);
+                    if (pos0 + m > end_target - kDflWin) {
+                        for (int tj = 0; tj < kDflTaps; tj++) {
+                            if (w.dfl.taps[tj] == i) {
+                                dfl_tap(w.resid, m, tj, w.dfl.tap, 0, H, w.stream);
+                            }
+                        }
+                    }
+                }
+
                 if (dbg && r == 0) {
                     for (size_t di = 0; di < dbg->dump_layers.size(); di++) {
                         if (dbg->dump_layers[di] == i) {
@@ -659,6 +876,16 @@ struct Engine::Impl {
                                                        (size_t)m * H * sizeof(float), cudaMemcpyDeviceToHost, w.stream));
                         }
                     }
+                }
+            }
+
+            // Inject DFlash-2 context KV for rows within the final 2048-token window
+            if (w.dfl.loaded) {
+                const int end_target = pf_active ? pf_target : (pos0 + m);
+                const int win_lo = std::max(pos0, end_target - kDflWin);
+                if (win_lo < pos0 + m) {
+                    const int row_off = win_lo - pos0;
+                    w.dfl_ctx_inject(row_off, (pos0 + m) - win_lo, win_lo);
                 }
             }
 
@@ -740,7 +967,7 @@ struct Engine::Impl {
                                    cfg.rms_norm_eps, cfg.qk_scale_factor, w.inv_freq,
                                    w.q_buf, L.k_cache, L.v_cache, w.stream, &w.d_args->pos);
                     attn_dec_d128(w.q_buf, L.k_cache, L.v_cache, w.proj, w.qkvg_rows,
-                                  w.nq_l, w.nkv_l, 0, 1, L.is_swa, cfg.sliding_window,
+                                  w.nq_l, w.nkv_l, 0, 1, L.is_swa, cfg.sliding_window, L.kv_cap,
                                   w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream, &w.d_args->pos);
                     fq4_gemv(L.o_proj, w.attn_gated, w.nq_l * 128, w.partial[0], H, 1, w.stream);
                     sandwich_add_norm(w.partial[0], peer ? peer->partial[0] : nullptr,
@@ -800,6 +1027,206 @@ struct Engine::Impl {
             if (mode == 0) w.h_argmax = *w.h_argmax_pin;
             else std::memcpy(w.h_topk, w.h_topk_pin, k_use * sizeof(ValIdx));
         }
+    }
+
+    // Fused CUDA-graphed DFlash-2 Draft (B tokens) + Target Verify (B tokens) + Context Inject
+    // Appends accepted tokens (1..B) to `cached_ids` and `spec_queue`, returns first emitted token.
+    int spec_step(const Config& cfg, bool p2p, int anchor_tok, int pos, std::vector<int>& cached_ids) {
+        const int ng = (int)workers.size();
+        const int H = cfg.hidden;
+        const int B = draft_B;
+        const int M = B - 1;
+        const bool need_cap = (!workers[0]->dfl.spec_graph) || (workers[0]->dfl.spec_graph_B != B);
+
+        if (need_cap) {
+            run_all([&](int r) {
+                Worker& w = *workers[r];
+                Worker* peer = (ng == 2) ? workers[1 - r].get() : nullptr;
+                auto& d = w.dfl;
+                if (d.spec_graph) {
+                    CUDA_CHECK(cudaGraphExecDestroy(d.spec_graph));
+                    d.spec_graph = nullptr;
+                }
+                CUDA_CHECK(cudaStreamBeginCapture(w.stream, cudaStreamCaptureModeThreadLocal));
+
+                // 0. Upload step args (anchor tok, pos, P2P seq)
+                CUDA_CHECK(cudaMemcpyAsync(w.d_args, w.h_args, sizeof(DecodeArgs),
+                                           cudaMemcpyHostToDevice, w.stream));
+
+                // ---- PHASE A: DFlash-2 Draft (B tokens -> d.d_tok[0..B-1]) ----
+                dfl_set_block_tokens(d.d_tok, &w.d_args->tok, d.mask_id, B, w.stream);
+                dfl_embed_fq4(w.embed, d.d_tok, B, d.x, w.stream);
+
+                for (int l = 0; l < kDflLayers; l++) {
+                    auto& DL = d.L[l];
+                    dfl_rms(d.x, H, DL.in_ln, B, H, d.eps, d.h, w.stream);
+                    bf16_gemm_skinny(DL.akp, kDflKp, H, d.h, H, d.dyn, kDflKp, B, w.stream);
+                    dfl_conv(nullptr, d.h, d.dyn, 0, DL.acb, B, d.hc, nullptr, w.stream);
+                    fq4_gemv(DL.qkv, d.hc, H, d.proj, kDflQkv, B, w.stream);
+                    dfl_qkv_block(d.proj, DL.qn, DL.kn, w.inv_freq, &w.d_args->pos, B, d.eps,
+                                  d.q, d.kb, d.vb, w.stream);
+                    dfl_attn(d.q, d.kb, d.vb, d.k_ring[l], d.v_ring[l], d.ring_tag,
+                             &w.d_args->pos, B, d.work, d.att, w.stream);
+                    fq4_gemv(DL.o_proj, d.att, kDflNq * kDflHd, d.att_ov, H, B, w.stream);
+                    dfl_conv(d.att_ov, nullptr, d.dyn, 1, DL.acb, B, nullptr, d.x, w.stream);
+
+                    dfl_rms(d.x, H, DL.post_ln, B, H, d.eps, d.h, w.stream);
+                    bf16_gemm_skinny(DL.mkp, kDflKp, H, d.h, H, d.dyn, kDflKp, B, w.stream);
+                    dfl_conv(nullptr, d.h, d.dyn, 0, DL.mcb, B, d.hc, nullptr, w.stream);
+                    fq4_gemv(DL.mlp_gate, d.hc, H, w.mlp_g, w.i_l, B, w.stream);
+                    fq4_gemv(DL.mlp_up, d.hc, H, w.mlp_u, w.i_l, B, w.stream);
+                    silu_mul_bf16(w.mlp_g, w.mlp_u, w.mlp_act, (size_t)B * w.i_l, w.stream);
+                    const int mbuf = l & 1;
+                    fq4_gemv(DL.mlp_down, w.mlp_act, w.i_l, d.mlp_ov[mbuf], H, B, w.stream);
+                    const float* mo = d.mlp_ov[mbuf];
+                    if (peer) {
+                        dfl_p2p_sum(d.mlp_ov[mbuf], peer->dfl.mlp_ov[mbuf], d.red, B, H,
+                                    w.p2p_ready + 104 + l, peer->p2p_ready + 104 + l,
+                                    w.d_args, w.stream);
+                        mo = d.red;
+                    }
+                    dfl_conv(mo, nullptr, d.dyn, 1, DL.mcb, B, nullptr, d.x, w.stream);
+                }
+
+                // Final norm + shared target lm_head (output_multiplier=1.0, no softcap!) on rows 1..B-1
+                dfl_rms(d.x + H, H, d.norm, M, H, d.eps, d.hid, w.stream);
+                fq4_gemv(w.lm_head, d.hid, H, d.logits, w.v_l, M, w.stream);
+                dfl_top16_local(d.logits, w.v_l, w.v_b, M, d.tk_chunk, d.tk_pairs, w.stream);
+                dfl_top16_merge(d.tk_pairs, peer ? peer->dfl.tk_pairs : nullptr, M,
+                                d.unary, d.cand,
+                                peer ? (w.p2p_ready + 109) : nullptr,
+                                peer ? (peer->p2p_ready + 109) : nullptr,
+                                peer ? w.d_args : nullptr, w.stream);
+                if (r == 0) {
+                    bf16_gemm_skinny(d.sel_h, kDflRank, H, d.hid, H, d.hp, kDflRank, M, w.stream);
+                    dfl_select(d.unary, d.cand, d.hp, d.pred_cb, d.succ_cb, M, cfg.vocab, d.d_tok, w.stream);
+                }
+                if (peer) {
+                    dfl_bcast_toks(d.d_tok, peer->dfl.d_tok, B, r,
+                                   w.p2p_ready + 110, peer->p2p_ready + 110, w.d_args, w.stream);
+                }
+
+                // ---- PHASE B: Target Verify (B rows, MMA skinny + decode-style attn + taps) ----
+                embed_fq4_norm(w.embed, d.d_tok, B, cfg.rms_norm_eps, w.resid, w.stream);
+                rmsnorm_plus1(w.resid, w.layers[0].in_norm, B, H, cfg.rms_norm_eps, w.xn, w.stream);
+
+                for (int i = 0; i < cfg.layers; i++) {
+                    LayerW& L = w.layers[i];
+                    fq4_gemv(L.qkvg, w.xn, H, w.proj, w.qkvg_rows, B, w.stream);
+                    attn_prep_d128(w.proj, w.qkvg_rows, w.nq_l, w.nkv_l,
+                                   0, B, L.is_swa, cfg.sliding_window, L.kv_cap,
+                                   cfg.rms_norm_eps, cfg.qk_scale_factor, w.inv_freq,
+                                   w.q_buf, L.k_cache, L.v_cache, w.stream, &w.d_args->pos);
+                    attn_dec_d128(w.q_buf, L.k_cache, L.v_cache, w.proj, w.qkvg_rows,
+                                  w.nq_l, w.nkv_l, 0, B, L.is_swa, cfg.sliding_window, L.kv_cap,
+                                  w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream, &w.d_args->pos);
+                    fq4_gemv(L.o_proj, w.attn_gated, w.nq_l * 128, w.partial[0], H, B, w.stream);
+                    sandwich_add_norm(w.partial[0], peer ? peer->partial[0] : nullptr,
+                                      w.resid, L.post_attn_norm, cfg.post_norm_eps,
+                                      L.pre_ffn_norm, cfg.rms_norm_eps, w.xn, B, H, w.stream,
+                                      peer ? (w.p2p_ready + 2 * i) : nullptr,
+                                      peer ? (peer->p2p_ready + 2 * i) : nullptr,
+                                      peer ? w.d_args : nullptr);
+
+                    fq4_gemv(L.mlp_gate, w.xn, H, w.mlp_g, w.i_l, B, w.stream);
+                    fq4_gemv(L.mlp_up, w.xn, H, w.mlp_u, w.i_l, B, w.stream);
+                    silu_mul_bf16(w.mlp_g, w.mlp_u, w.mlp_act, (size_t)B * w.i_l, w.stream);
+                    fq4_gemv(L.mlp_down, w.mlp_act, w.i_l, w.partial[1], H, B, w.stream);
+                    const bf16* next_w = (i + 1 < cfg.layers) ? w.layers[i + 1].in_norm : w.final_norm;
+                    sandwich_add_norm(w.partial[1], peer ? peer->partial[1] : nullptr,
+                                      w.resid, L.post_ffn_norm, cfg.post_norm_eps,
+                                      next_w, cfg.rms_norm_eps, w.xn, B, H, w.stream,
+                                      peer ? (w.p2p_ready + 2 * i + 1) : nullptr,
+                                      peer ? (peer->p2p_ready + 2 * i + 1) : nullptr,
+                                      peer ? w.d_args : nullptr);
+
+                    for (int tj = 0; tj < kDflTaps; tj++) {
+                        if (d.taps[tj] == i) {
+                            dfl_tap(w.resid, B, tj, d.tap, 0, H, w.stream);
+                        }
+                    }
+                }
+
+                // Target logits + softcap + local argmax for all B rows
+                fq4_gemv(w.lm_head, w.xn, H, d.logits, w.v_l, B, w.stream);
+                logits_softcap(d.logits, (size_t)B * w.v_l, cfg.output_multiplier, cfg.final_logit_softcapping, w.stream);
+                argmax_local_rows(d.logits, w.v_l, w.v_b, B, d.d_v_argmax, w.stream);
+                CUDA_CHECK(cudaMemcpyAsync(d.h_v_argmax_pin, d.d_v_argmax, B * sizeof(ValIdx),
+                                           cudaMemcpyDeviceToHost, w.stream));
+                if (r == 0) {
+                    CUDA_CHECK(cudaMemcpyAsync(d.h_tok_pin, d.d_tok, B * sizeof(int),
+                                               cudaMemcpyDeviceToHost, w.stream));
+                }
+
+                cudaGraph_t g = nullptr;
+                CUDA_CHECK(cudaStreamEndCapture(w.stream, &g));
+                CUDA_CHECK(cudaGraphInstantiate(&d.spec_graph, g, nullptr, nullptr, 0));
+                CUDA_CHECK(cudaGraphDestroy(g));
+                d.spec_graph_B = B;
+            });
+        }
+
+        // Launch fused Draft+Verify graph on all GPUs
+        const uint32_t step_seq = (ng == 2 && p2p) ? next_ar_seq() : 0;
+        for (int r = 0; r < ng; r++) {
+            Worker& w = *workers[r];
+            w.h_args->tok = anchor_tok;
+            w.h_args->pos = pos;
+            w.h_args->seq = step_seq;
+        }
+        for (int r = 0; r < ng; r++) {
+            Worker& w = *workers[r];
+            CUDA_CHECK(cudaSetDevice(w.dev));
+            CUDA_CHECK(cudaGraphLaunch(w.dfl.spec_graph, w.stream));
+        }
+        for (int r = 0; r < ng; r++) {
+            Worker& w = *workers[r];
+            CUDA_CHECK(cudaSetDevice(w.dev));
+            CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        }
+
+        // Phase C: Host exact greedy acceptance check
+        const int* draft = workers[0]->dfl.h_tok_pin;
+        int tgt[kDflMaxBlock];
+        for (int j = 0; j < B; j++) {
+            ValIdx best = {-FLT_MAX, 0};
+            for (int r = 0; r < ng; r++) {
+                const ValIdx& c = workers[r]->dfl.h_v_argmax_pin[j];
+                if (c.val > best.val || (c.val == best.val && c.idx < best.idx)) best = c;
+            }
+            tgt[j] = best.idx;
+        }
+
+        int acc = 0;
+        while (acc < B - 1 && tgt[acc] == draft[acc + 1]) acc++;
+
+        if (env_int("GLIMMER_DFL_TRACE", 0) && spec_stats.steps < 5) {
+            fprintf(stderr, "[dfl_trace step=%llu pos=%d acc=%d] draft:", (unsigned long long)spec_stats.steps, pos, acc);
+            for (int j = 0; j < B; j++) fprintf(stderr, " %d", draft[j]);
+            fprintf(stderr, " | tgt:");
+            for (int j = 0; j < B; j++) fprintf(stderr, " %d", tgt[j]);
+            fprintf(stderr, "\n");
+        }
+
+        spec_stats.steps++;
+        spec_stats.accepted += (uint64_t)acc;
+        spec_stats.emitted += (uint64_t)(acc + 1);
+
+        // Commit accepted tokens to cached_ids & queue emitted predictions
+        for (int j = 0; j <= acc; j++) cached_ids.push_back(draft[j]);
+        spec_queue.clear();
+        for (int j = 0; j <= acc; j++) spec_queue.push_back(tgt[j]);
+        spec_qpos = 1;  // returning spec_queue[0] now
+        last_tok = tgt[acc];
+
+        // Asynchronously inject accepted rows (0..acc) into drafter context KV ring!
+        for (int r = 0; r < ng; r++) {
+            Worker& w = *workers[r];
+            CUDA_CHECK(cudaSetDevice(w.dev));
+            w.dfl_ctx_inject(0, acc + 1, pos);
+        }
+
+        return spec_queue[0];
     }
 
     int pick_token() {
@@ -957,9 +1384,53 @@ Engine::Engine(const std::string& model_dir, const std::vector<int>& devices, in
             impl_->workers[0]->weight_bytes / 1e9,
             impl_->workers[0]->kv_bytes / 1e9,
             max_ctx_, cfg_.sliding_window);
+
+    if (const char* draft_env = std::getenv("GLIMMER_DRAFT"); draft_env && draft_env[0]) {
+        int b = env_int("GLIMMER_DRAFT_B", 0);
+        load_drafter(draft_env, b);
+    }
 }
 
 Engine::~Engine() = default;
+
+void Engine::load_drafter(const std::string& draft_dir, int block_size) {
+    auto t0 = std::chrono::steady_clock::now();
+    Json cfg_j = Json::parse(Config::read_file_str(draft_dir + "/config.json"));
+    const Json& dc = cfg_j["dflash_config"];
+    int cfg_B = (int)dc["block_size"].num;
+    int mask_id = (int)dc["mask_token_id"].num;
+    float eps = cfg_j.has("rms_norm_eps") ? (float)cfg_j["rms_norm_eps"].num : 1e-5f;
+    int taps[kDflTaps] = {1, 13, 25, 37, 49};
+    if (dc.has("target_layer_ids") && dc["target_layer_ids"].arr.size() == kDflTaps) {
+        for (int j = 0; j < kDflTaps; j++) taps[j] = (int)dc["target_layer_ids"].arr[j].num;
+    }
+    int use_B = (block_size > 0) ? block_size : cfg_B;
+    if (use_B < 2) use_B = 2;
+    if (use_B > kDflMaxBlock) use_B = kDflMaxBlock;
+
+    SafeTensors st;
+    st.open(draft_dir + "/model.safetensors");
+    impl_->run_all([&](int r) {
+        impl_->workers[r]->load_drafter(st, use_B, mask_id, taps, eps);
+    });
+    impl_->drafter_loaded = true;
+    impl_->draft_B = use_B;
+    impl_->spec_queue.clear();
+    impl_->spec_qpos = 0;
+    impl_->spec_stats = {};
+    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    fprintf(stderr,
+            "[glimmer] loaded DFlash-2 assistant (block=%d, mask=%d, taps=[%d,%d,%d,%d,%d]) in %.2f s: "
+            "weights=%.2f GB (GPU0), bufs=%.2f GB/GPU\n",
+            use_B, mask_id, taps[0], taps[1], taps[2], taps[3], taps[4], dt,
+            impl_->workers[0]->dfl.weight_bytes / 1e9,
+            impl_->workers[0]->dfl.buf_bytes / 1e9);
+}
+
+bool Engine::has_drafter() const { return impl_->drafter_loaded; }
+int Engine::draft_block_size() const { return impl_->draft_B; }
+SpecStats Engine::spec_stats() const { return impl_->spec_stats; }
+void Engine::reset_spec_stats() { impl_->spec_stats = {}; }
 
 void StageProfile::print(const char* tag) const {
     if (steps <= 0) return;
@@ -1012,7 +1483,15 @@ void Engine::reset() {
     impl_->pf_pos = 0;
     impl_->pf_target = 0;
     impl_->last_tok = -1;
+    impl_->spec_queue.clear();
+    impl_->spec_qpos = 0;
     last_reused_ = 0;
+    if (impl_->drafter_loaded) {
+        for (auto& wp : impl_->workers) {
+            CUDA_CHECK(cudaSetDevice(wp->dev));
+            dfl_ring_inval(wp->dfl.ring_tag, 0, wp->stream);
+        }
+    }
 }
 
 int Engine::start_begin(const int* ids, int n) {
@@ -1042,8 +1521,16 @@ int Engine::start_begin(const int* ids, int n) {
     impl_->pf_target = n;
     impl_->pf_active = true;
     impl_->pf_first_tok = -1;
+    impl_->spec_queue.clear();
+    impl_->spec_qpos = 0;
     impl_->rep_counts.clear();
     cached_ids_.assign(ids, ids + reuse);
+    if (impl_->drafter_loaded) {
+        for (auto& wp : impl_->workers) {
+            CUDA_CHECK(cudaSetDevice(wp->dev));
+            dfl_ring_inval(wp->dfl.ring_tag, reuse, wp->stream);
+        }
+    }
     return 0;  // slot 0
 }
 
@@ -1101,11 +1588,20 @@ int Engine::start(const int* ids, int n, DebugDump* dbg) {
 }
 
 int Engine::step() {
+    if (impl_->spec_qpos < impl_->spec_queue.size()) {
+        return impl_->spec_queue[impl_->spec_qpos++];
+    }
     if (impl_->last_tok < 0) return -1;
     int pos = (int)cached_ids_.size();
     if (pos >= max_ctx_) return -1;
     int in_tok = impl_->last_tok;
     const int ng = (int)impl_->workers.size();
+
+    if (impl_->drafter_loaded && impl_->samp.temperature <= 0.0f && !impl_->prof &&
+        (ng == 1 || (p2p_ && impl_->use_p2p_bar)) && pos + impl_->draft_B < max_ctx_) {
+        return impl_->spec_step(cfg_, p2p_, in_tok, pos, cached_ids_);
+    }
+
     if (impl_->use_graph && !impl_->prof && (ng == 1 || (p2p_ && impl_->use_p2p_bar))) {
         impl_->decode_step_graphed(cfg_, p2p_, in_tok, pos);
     } else {

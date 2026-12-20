@@ -44,10 +44,25 @@ struct StageProfile {
     void print(const char* tag) const;
 };
 
+struct SpecStats {
+    uint64_t steps = 0;
+    uint64_t accepted = 0;  // draft tokens accepted (excludes free target token)
+    uint64_t emitted = 0;   // total tokens emitted (= steps + accepted)
+    double mean_accept() const { return steps ? (double)accepted / steps : 0.0; }
+    double mean_emitted() const { return steps ? (double)emitted / steps : 0.0; }
+};
+
 class Engine {
 public:
     Engine(const std::string& model_dir, const std::vector<int>& devices, int max_ctx);
     ~Engine();
+
+    // Load DFlash-2 speculative drafter (optional; block_size in 2..16, 0 = config default 16)
+    void load_drafter(const std::string& draft_dir, int block_size = 0);
+    bool has_drafter() const;
+    int draft_block_size() const;
+    SpecStats spec_stats() const;
+    void reset_spec_stats();
 
     const Config& cfg() const { return cfg_; }
     int max_context() const { return max_ctx_; }

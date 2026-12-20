@@ -34,6 +34,7 @@ void write_bin(const std::string& path, const float* data, size_t count) {
 
 int main(int argc, char** argv) {
     std::string model_dir = "/mnt/infer/models/muse-glimmer-1.5-30b-int4";
+    std::string draft_dir;
     std::string devices_str;
     std::string ids_str = "200000,954,7963,323,11698,373";  // "<bos>The capital of France is"
     std::string dump_dir;
@@ -41,6 +42,7 @@ int main(int argc, char** argv) {
     int gen_n = 32;
     int bench_pf = 0;
     int bench_reps = 1;
+    int draft_block = 0;
     bool do_profile = false;
     float temp = 0.0f;
 
@@ -51,6 +53,8 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--model") model_dir = next();
+        else if (a == "--draft") draft_dir = next();
+        else if (a == "--draft-block") draft_block = std::stoi(next());
         else if (a == "--devices") devices_str = next();
         else if (a == "--ids") ids_str = next();
         else if (a == "--dump-dir") dump_dir = next();
@@ -68,6 +72,9 @@ int main(int argc, char** argv) {
 
     auto devs = devices_str.empty() ? std::vector<int>{} : parse_csv_ints(devices_str);
     glimmer::Engine eng(model_dir, devs, max_ctx);
+    if (!draft_dir.empty()) {
+        eng.load_drafter(draft_dir, draft_block);
+    }
 
     glimmer::SamplingCfg sc;
     sc.temperature = temp;
@@ -129,6 +136,7 @@ int main(int argc, char** argv) {
             printf("rep %d: prefill %d tok in %.3f s -> %.1f tok/s (first_tok=%d)\n",
                    rep, bench_pf, pf_s, bench_pf / pf_s, tok);
 
+            eng.reset_spec_stats();
             auto d0 = std::chrono::steady_clock::now();
             uint64_t h = 14695981039346656037ull;
             h = (h ^ (uint64_t)(uint32_t)tok) * 1099511628211ull;
@@ -138,8 +146,15 @@ int main(int argc, char** argv) {
             }
             auto d1 = std::chrono::steady_clock::now();
             double dec_s = std::chrono::duration<double>(d1 - d0).count();
-            printf("rep %d: decode %d tok in %.3f s -> %.1f tok/s (last_tok=%d)\n",
-                   rep, gen_n, dec_s, gen_n / dec_s, tok);
+            if (eng.has_drafter()) {
+                auto ss = eng.spec_stats();
+                printf("rep %d: decode %d tok in %.3f s -> %.1f tok/s (last_tok=%d, spec_steps=%llu, mean_emit=%.2f, mean_acc=%.2f)\n",
+                       rep, gen_n, dec_s, gen_n / dec_s, tok,
+                       (unsigned long long)ss.steps, ss.mean_emitted(), ss.mean_accept());
+            } else {
+                printf("rep %d: decode %d tok in %.3f s -> %.1f tok/s (last_tok=%d)\n",
+                       rep, gen_n, dec_s, gen_n / dec_s, tok);
+            }
             if (rep == 0) gen_hash = h;
         }
         printf("gen_hash: %016llx\n", (unsigned long long)gen_hash);
@@ -162,9 +177,15 @@ int main(int argc, char** argv) {
     auto t2 = std::chrono::steady_clock::now();
     double pf_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     double dec_s = std::chrono::duration<double>(t2 - t1).count();
-    printf("prefill: %zu tok in %.1f ms | decode: %zu tok in %.3f s (%.1f tok/s)\n",
+    printf("prefill: %zu tok in %.1f ms | decode: %zu tok in %.3f s (%.1f tok/s)",
            ids.size(), pf_ms, out.size() - 1, dec_s,
            out.size() > 1 ? (out.size() - 1) / dec_s : 0.0);
+    if (eng.has_drafter()) {
+        auto ss = eng.spec_stats();
+        printf(" | spec: steps=%llu mean_emit=%.2f mean_acc=%.2f",
+               (unsigned long long)ss.steps, ss.mean_emitted(), ss.mean_accept());
+    }
+    printf("\n");
     printf("gen:");
     for (int x : out) printf(" %d", x);
     printf("\n");

@@ -73,3 +73,21 @@
   - `4K`: decode **`100.3 tok/s`** (`+4.2%` vs Exp 2, **`+44.3%` vs baseline `69.5`**), prefill **`2,111.8 tok/s`**, `gen_hash = 93efae015dc144a4` (exact match)
 - **Step Budget Breakdown (`9.59 ms` total at short):** `7.70 ms` GEMV (98% peak BW) + `1.89 ms` all 52 layers of `attn_prep + attn_dec + 104 NVLink P2P ARs + argmax`.
 - **Decision:** **ACCEPTED.** Commit and move to Lever 3 (DFlash-2 `block=16` speculative drafter, 4–6× multiplier).
+
+### Exp 3a — DFlash-2 (`block=2..16`) Speculative Drafter + BF16 MMA Skinny Verify GEMM + Fused CUDA Graph
+- **Date:** 2026-12-20
+- **Implementation:**
+  - `src/models/glimmer/dflash.cuh`: raw FQ4 embed gather, Qwen3 RMSNorm, 2-tap group-16 dynamic conv, BF16 MMA skinny GEMM (`conv` & `selector`), Qwen3 QK-norm + RoPE, non-causal split-K attention over 2080-slot context ring, TP2-sharded drafter MLP with double-buffered P2P sum, P2P top-16 merge + bilinear rank-256 candidate selector.
+  - `src/models/glimmer/kernels.cuh`: fused FQ4-in-registers → BF16 `mma.m16n8k16` skinny GEMM (`k_fq4_mma_64r_sk`) for `2 <= m <= 16` (`10.66 ms` total across 52 target layers at `m=16`, **6.2× faster than `dequant + cuBLAS` `66.4 ms`**, `0.000000` max error vs BF16 reference).
+  - Rollback-safe SWA KV ring (`kv_cap = 2048 + 16 = 2064`) + single fused CUDA graph per GPU executing Draft + Target Verify with zero intermediate host syncs + async context KV injection.
+- **Oracle Verification:**
+  - Target `m=6` oracle: `KL = 9.69e-6` (improved!), exact top-1; Target `m=16` oracle (exercises new MMA skinny verify + decode attention!): `KL = 6.81e-5`, exact top-5.
+  - DFlash-2 PyTorch oracle (Fibonacci coding prompt): **15/15 exact draft token match** on step 0 (`' if n <= 0:\n        return n\n    return fib(n-'`); step 1 accepted **15/15 drafts** (`16` tokens in 1 step).
+- **Real Chat-Template Panel (`chat_template.jinja`, `gen=512`, 4 realistic non-repetitive prompts, no-spec = `103.4 tok/s`):**
+  - `B = 5` (`k=4`): **`194.0 tok/s`** agg (`reasoning`: `250.1`, `prose`: `190.5`, `python`: `179.0`, `cuda`: `172.8`), `emit=2.85`, `14.68 ms/step`
+  - `B = 8` (`k=7`): **`191.1 tok/s`** agg (`reasoning`: `284.2`, `python`: `177.3`, `cuda`: `170.0`, `prose`: `169.7`), `emit=2.96`, `15.44 ms/step` (with `reasoning_effort=low`: `python` **`204.5 tok/s`**, `cuda` **`202.9 tok/s`**)
+  - `B = 12` (`k=11`): `184.4 tok/s` agg (`reasoning`: `282.7`), `emit=3.14`, `16.94 ms/step`
+  - `B = 16` (`k=15`): `180.4 tok/s` agg (`reasoning`: `278.5`, `math`: **`316.0 tok/s`**, `emit=5.79`), `emit=3.27`, `18.07 ms/step`
+  - Synthetic `4K` bench (5-rep median): `B=8` **`370.1 tok/s`**, `B=16` **`478.9 tok/s`** (exact matching `gen_hash = db24396bd1d69a7f`), `4K` prefill `2,067.5 tok/s`.
+- **Bottleneck Analysis:** `B=8` takes `15.44 ms/step` and `B=16` takes `18.07 ms/step` vs `9.59 ms` for `B=1` (`+5.85 to +8.48 ms`). Top culprits: (1) `k_attn_dec_d128` reads KV cache `B×` redundantly (`8192` blocks/layer at `B=16`); (2) `k_fq4_mma_64r_sk` runs 260 `cudaMemsetAsync` + `atomicAdd`s and unfused `mlp_gate + mlp_up`; (3) DFlash-2 draft `5` layers + `lm_head` + `ctx_inject`.
+- **Decision:** **ACCEPTED.** Commit Exp 3a and optimize `spec_step` latency in Exp 3b.
