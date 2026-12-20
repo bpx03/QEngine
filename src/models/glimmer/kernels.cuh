@@ -3781,6 +3781,254 @@ inline void attn_dec_batch_bf16(const bf16* q_buf, const bf16* k_cache, const bf
         part_o, part_ml, proj, qkvg_ld, nq_l, d_bargs, is_swa, swa_win, n_splits, out);
 }
 
+// Exp 6g: Tensor Core (mma_m16n8k16) GQA-16 Shared-KV Batched Decode Attention for Q4-g32 Global KV
+__global__ void __launch_bounds__(128) k_attn_dec_gqa16_mma_q4(
+    const bf16* __restrict__ q_buf,
+    const uint16_t* __restrict__ k_q4, const __half2* __restrict__ k_meta,
+    const uint16_t* __restrict__ v_q4, const __half2* __restrict__ v_meta,
+    int nq_l, int nkv_l, const BatchArgs* __restrict__ bargs,
+    int max_pages, const int* __restrict__ page_table,
+    int n_splits, float* __restrict__ part_o, float* __restrict__ part_ml) {
+    const int kh = blockIdx.x;
+    const int mi = blockIdx.y;
+    const int sp = blockIdx.z;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g_lane = lane >> 2;
+    const int tq = lane & 3;
+
+    const int s = bargs->slot[mi];
+    const int total_k = bargs->pos[mi] + 1;
+    const int active_splits = min(n_splits, max(1, (total_k + 63) >> 6));
+    if (sp >= active_splits) return;
+
+    const int per = (total_k + active_splits - 1) / active_splits;
+    const int sb = sp * per;
+    const int se = min(total_k, sb + per);
+    if (sb >= se) {
+        if (tid < 16) {
+            const int qh = kh * 16 + tid;
+            const size_t ml_idx = (((size_t)mi * nq_l + qh) * n_splits + sp) * 2;
+            part_ml[ml_idx] = -FLT_MAX;
+            part_ml[ml_idx + 1] = 0.f;
+        }
+        return;
+    }
+
+    const int* pt = page_table + (size_t)s * max_pages;
+
+    __shared__ __align__(16) bf16 sQ[16][128];
+    __shared__ union {
+        bf16 sK[64][136];
+        bf16 sVt[128][68];
+        float sO[4][8][128];
+    } smem;
+    __shared__ uint32_t s_row[64];
+    __shared__ float sm[4][16];
+    __shared__ float sl[4][16];
+
+    const bf16* q_base = q_buf + ((size_t)mi * nq_l + kh * 16) * 128;
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+        const int idx = tid + i * 128;
+        const int q = idx >> 4;
+        const int c = (idx & 15) << 3;
+        *reinterpret_cast<uint4*>(&sQ[q][c]) = *reinterpret_cast<const uint4*>(q_base + q * 128 + c);
+    }
+
+    constexpr float kScale = 0.08838834764831845f;
+    float mx0 = -FLT_MAX, mx1 = -FLT_MAX;
+    float l0 = 0.f, l1 = 0.f;
+    float O[16][4];
+#pragma unroll
+    for (int nt = 0; nt < 16; nt++)
+        O[nt][0] = O[nt][1] = O[nt][2] = O[nt][3] = 0.f;
+
+    const int w_r0 = warp * 16;
+
+    for (int k0 = sb; k0 < se; k0 += 64) {
+        const int tend = min(64, se - k0);
+        const int w_tend = max(0, min(16, tend - w_r0));
+
+        if (tid < tend) {
+            const int k = k0 + tid;
+            const size_t phys_row = (size_t)pt[k >> kKvPageShift] * kKvPageSize + (k & kKvPageMask);
+            s_row[tid] = (uint32_t)(phys_row * nkv_l + kh);
+        }
+        __syncthreads();
+
+        // 1. Cooperative Q4 -> BF16 dequant of up to 64 K rows (128 threads = 4 rows x 32 lanes of 4 dims)
+        for (int r = warp; r < tend; r += 4) {
+            const size_t hi = (size_t)s_row[r];
+            const uint32_t kp = (uint32_t)__ldg(k_q4 + hi * 32 + lane);
+            const float2 km = __half22float2(__ldg(k_meta + hi * 4 + (lane >> 3)));
+            const float ksc = km.x, kos = km.x * km.y;
+            *reinterpret_cast<bf162*>(&smem.sK[r][lane * 4]) =
+                __floats2bfloat162_rn(fmaf((float)(kp & 15u), ksc, kos), fmaf((float)((kp >> 4) & 15u), ksc, kos));
+            *reinterpret_cast<bf162*>(&smem.sK[r][lane * 4 + 2]) =
+                __floats2bfloat162_rn(fmaf((float)((kp >> 8) & 15u), ksc, kos), fmaf((float)((kp >> 12) & 15u), ksc, kos));
+        }
+        __syncthreads();
+
+        // 2. Tensor Core S = Q[16x128] @ K_warp[16x128]^T
+        float S[2][4];
+        if (w_tend > 0) {
+            S[0][0] = S[0][1] = S[0][2] = S[0][3] = 0.f;
+            S[1][0] = S[1][1] = S[1][2] = S[1][3] = 0.f;
+#pragma unroll
+            for (int kk = 0; kk < 8; kk++) {
+                const bf16* qa0 = &sQ[g_lane][kk * 16 + 2 * tq];
+                const bf16* qa1 = &sQ[g_lane + 8][kk * 16 + 2 * tq];
+                uint32_t a[4];
+                a[0] = *reinterpret_cast<const uint32_t*>(qa0);
+                a[1] = *reinterpret_cast<const uint32_t*>(qa1);
+                a[2] = *reinterpret_cast<const uint32_t*>(qa0 + 8);
+                a[3] = *reinterpret_cast<const uint32_t*>(qa1 + 8);
+
+                const bf16* kr0 = &smem.sK[w_r0 + g_lane][kk * 16 + 2 * tq];
+                uint32_t b0 = *reinterpret_cast<const uint32_t*>(kr0);
+                uint32_t b1 = *reinterpret_cast<const uint32_t*>(kr0 + 8);
+                mma_m16n8k16_bf16(S[0], a, b0, b1);
+
+                const bf16* kr1 = &smem.sK[w_r0 + 8 + g_lane][kk * 16 + 2 * tq];
+                b0 = *reinterpret_cast<const uint32_t*>(kr1);
+                b1 = *reinterpret_cast<const uint32_t*>(kr1 + 8);
+                mma_m16n8k16_bf16(S[1], a, b0, b1);
+            }
+        }
+        __syncthreads();
+
+        // 3. Cooperative Q4 -> BF16 dequant of 64 V rows transposed -> smem.sVt[128][68]
+        for (int r = warp; r < 64; r += 4) {
+            if (r < tend) {
+                const size_t hi = (size_t)s_row[r];
+                const uint32_t vp = (uint32_t)__ldg(v_q4 + hi * 32 + lane);
+                const float2 vm = __half22float2(__ldg(v_meta + hi * 4 + (lane >> 3)));
+                const float vsc = vm.x, vos = vm.x * vm.y;
+                smem.sVt[lane * 4 + 0][r] = __float2bfloat16(fmaf((float)(vp & 15u), vsc, vos));
+                smem.sVt[lane * 4 + 1][r] = __float2bfloat16(fmaf((float)((vp >> 4) & 15u), vsc, vos));
+                smem.sVt[lane * 4 + 2][r] = __float2bfloat16(fmaf((float)((vp >> 8) & 15u), vsc, vos));
+                smem.sVt[lane * 4 + 3][r] = __float2bfloat16(fmaf((float)((vp >> 12) & 15u), vsc, vos));
+            } else {
+                const bf16 z = __float2bfloat16(0.f);
+                smem.sVt[lane * 4 + 0][r] = z;
+                smem.sVt[lane * 4 + 1][r] = z;
+                smem.sVt[lane * 4 + 2][r] = z;
+                smem.sVt[lane * 4 + 3][r] = z;
+            }
+        }
+
+        uint32_t P[4] = {0u, 0u, 0u, 0u};
+        if (w_tend > 0) {
+            const int c0 = 2 * tq;
+            const float s00 = (c0     < w_tend) ? (S[0][0] * kScale) : -FLT_MAX;
+            const float s01 = (c0 + 1 < w_tend) ? (S[0][1] * kScale) : -FLT_MAX;
+            const float s02 = (c0     < w_tend) ? (S[0][2] * kScale) : -FLT_MAX;
+            const float s03 = (c0 + 1 < w_tend) ? (S[0][3] * kScale) : -FLT_MAX;
+            const float s10 = (c0 + 8 < w_tend) ? (S[1][0] * kScale) : -FLT_MAX;
+            const float s11 = (c0 + 9 < w_tend) ? (S[1][1] * kScale) : -FLT_MAX;
+            const float s12 = (c0 + 8 < w_tend) ? (S[1][2] * kScale) : -FLT_MAX;
+            const float s13 = (c0 + 9 < w_tend) ? (S[1][3] * kScale) : -FLT_MAX;
+
+            float rm0 = fmaxf(mx0, fmaxf(fmaxf(s00, s01), fmaxf(s10, s11)));
+            float rm1 = fmaxf(mx1, fmaxf(fmaxf(s02, s03), fmaxf(s12, s13)));
+            rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 1));
+            rm0 = fmaxf(rm0, __shfl_xor_sync(0xffffffffu, rm0, 2));
+            rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 1));
+            rm1 = fmaxf(rm1, __shfl_xor_sync(0xffffffffu, rm1, 2));
+
+            const float fa0 = (mx0 == -FLT_MAX) ? 0.f : __expf(mx0 - rm0);
+            const float fa1 = (mx1 == -FLT_MAX) ? 0.f : __expf(mx1 - rm1);
+            l0 *= fa0; l1 *= fa1;
+#pragma unroll
+            for (int nt = 0; nt < 16; nt++) {
+                O[nt][0] *= fa0; O[nt][1] *= fa0;
+                O[nt][2] *= fa1; O[nt][3] *= fa1;
+            }
+
+            const float p00 = (s00 == -FLT_MAX) ? 0.f : __expf(s00 - rm0);
+            const float p01 = (s01 == -FLT_MAX) ? 0.f : __expf(s01 - rm0);
+            const float p02 = (s02 == -FLT_MAX) ? 0.f : __expf(s02 - rm1);
+            const float p03 = (s03 == -FLT_MAX) ? 0.f : __expf(s03 - rm1);
+            const float p10 = (s10 == -FLT_MAX) ? 0.f : __expf(s10 - rm0);
+            const float p11 = (s11 == -FLT_MAX) ? 0.f : __expf(s11 - rm0);
+            const float p12 = (s12 == -FLT_MAX) ? 0.f : __expf(s12 - rm1);
+            const float p13 = (s13 == -FLT_MAX) ? 0.f : __expf(s13 - rm1);
+
+            float sum0 = p00 + p01 + p10 + p11;
+            float sum1 = p02 + p03 + p12 + p13;
+            sum0 += __shfl_xor_sync(0xffffffffu, sum0, 1);
+            sum0 += __shfl_xor_sync(0xffffffffu, sum0, 2);
+            sum1 += __shfl_xor_sync(0xffffffffu, sum1, 1);
+            sum1 += __shfl_xor_sync(0xffffffffu, sum1, 2);
+            l0 += sum0; mx0 = rm0;
+            l1 += sum1; mx1 = rm1;
+
+            bf162 b0 = __floats2bfloat162_rn(p00, p01);
+            bf162 b1 = __floats2bfloat162_rn(p02, p03);
+            bf162 b2 = __floats2bfloat162_rn(p10, p11);
+            bf162 b3 = __floats2bfloat162_rn(p12, p13);
+            P[0] = *reinterpret_cast<const uint32_t*>(&b0);
+            P[1] = *reinterpret_cast<const uint32_t*>(&b1);
+            P[2] = *reinterpret_cast<const uint32_t*>(&b2);
+            P[3] = *reinterpret_cast<const uint32_t*>(&b3);
+        }
+        __syncthreads();
+
+        if (w_tend > 0) {
+#pragma unroll
+            for (int nt = 0; nt < 16; nt++) {
+                const bf16* vr = &smem.sVt[nt * 8 + g_lane][w_r0 + 2 * tq];
+                uint32_t b0 = *reinterpret_cast<const uint32_t*>(vr);
+                uint32_t b1 = *reinterpret_cast<const uint32_t*>(vr + 8);
+                mma_m16n8k16_bf16(O[nt], P, b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tq == 0) {
+        sm[warp][g_lane]     = mx0;
+        sl[warp][g_lane]     = l0;
+        sm[warp][g_lane + 8] = mx1;
+        sl[warp][g_lane + 8] = l1;
+    }
+    const int d = tid;
+#pragma unroll
+    for (int half = 0; half < 2; half++) {
+#pragma unroll
+        for (int nt = 0; nt < 16; nt++) {
+            smem.sO[warp][g_lane][nt * 8 + 2 * tq]     = (half == 0) ? O[nt][0] : O[nt][2];
+            smem.sO[warp][g_lane][nt * 8 + 2 * tq + 1] = (half == 0) ? O[nt][1] : O[nt][3];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int q = 0; q < 8; q++) {
+            const int ql = half * 8 + q;
+            const float M = fmaxf(fmaxf(sm[0][ql], sm[1][ql]), fmaxf(sm[2][ql], sm[3][ql]));
+            float L = 0.f, acc = 0.f;
+#pragma unroll
+            for (int w = 0; w < 4; w++) {
+                const float lw = sl[w][ql];
+                if (lw > 0.f) {
+                    const float f = __expf(sm[w][ql] - M);
+                    L += lw * f;
+                    acc += smem.sO[w][q][d] * f;
+                }
+            }
+            const int qh = kh * 16 + ql;
+            part_o[(((size_t)mi * nq_l + qh) * n_splits + sp) * 128 + d] = acc;
+            if (d == 0) {
+                const size_t ml_idx = (((size_t)mi * nq_l + qh) * n_splits + sp) * 2;
+                part_ml[ml_idx] = M;
+                part_ml[ml_idx + 1] = L;
+            }
+        }
+        if (half == 0) __syncthreads();
+    }
+}
+
 inline void attn_dec_batch_q4(const bf16* q_buf,
                               const uint16_t* k_q4, const __half2* k_meta,
                               const uint16_t* v_q4, const __half2* v_meta,
@@ -3788,6 +4036,17 @@ inline void attn_dec_batch_q4(const bf16* q_buf,
                               const BatchArgs* d_bargs, int B, int swa_win,
                               int max_pages, const int* page_table,
                               float* part_o, float* part_ml, bf16* out, cudaStream_t st) {
+    if (nq_l == nkv_l * 16 && B >= 2) {
+        const int n_splits = (B >= 24) ? 10 : (B >= 12) ? 16 : kDecAttnMaxSplits;
+        dim3 g1(nkv_l, B, n_splits);
+        k_attn_dec_gqa16_mma_q4<<<g1, 128, 0, st>>>(
+            q_buf, k_q4, k_meta, v_q4, v_meta, nq_l, nkv_l, d_bargs,
+            max_pages, page_table, n_splits, part_o, part_ml);
+        dim3 g2(nq_l, B);
+        k_attn_dec_comb_gate_batch_d128<<<g2, 128, 0, st>>>(
+            part_o, part_ml, proj, qkvg_ld, nq_l, d_bargs, false, swa_win, n_splits, out);
+        return;
+    }
     const int n_splits = kDecAttnMaxSplits;
     dim3 g1(nq_l, B, n_splits);
     k_attn_dec_batch_q4<<<g1, 128, 0, st>>>(

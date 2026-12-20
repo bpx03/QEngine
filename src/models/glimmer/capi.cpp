@@ -141,6 +141,10 @@ int qe_prefill_more_slot(void* e, int slot, int budget) {
     return static_cast<glimmer::Engine*>(e)->prefill_more_slot(slot, budget);
 }
 
+int qe_prefill_multi(void* e, const int* slots, int n, int budget, int* done) {
+    return static_cast<glimmer::Engine*>(e)->prefill_multi(slots, n, budget, done);
+}
+
 int qe_start_finish_slot(void* e, int slot) {
     return static_cast<glimmer::Engine*>(e)->start_finish_slot(slot);
 }

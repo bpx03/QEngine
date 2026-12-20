@@ -86,6 +86,7 @@ public:
     int start_begin(const int* ids, int n, uint64_t affinity = 0, int hint = 0);
     int prefill_more(int budget);                   // newest prefill
     int prefill_more_slot(int slot, int budget);    // specific slot
+    int prefill_multi(const int* slots, int n, int budget, int* done);  // batched multi-slot prefill
     int start_finish();                             // newest prefill
     int start_finish_slot(int slot);                // specific slot
     int prefill_pos(int slot = -1) const;

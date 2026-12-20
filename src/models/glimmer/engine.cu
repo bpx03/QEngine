@@ -1252,6 +1252,231 @@ struct Engine::Impl {
         if (ng == 2) ar_buf = (start_buf + 2 * cfg.layers) & 1;
     }
 
+    struct PfSeg {
+        int slot;
+        int orig_i;
+        int pos0;
+        int take;
+        int row0;
+        bool is_last;
+    };
+
+    // Exp 6g: Batched multi-slot prefill (packs up to pf_chunk tokens from multiple prompts into one W4A8 pass!)
+    void forward_chunk_multi(const Config& cfg, bool p2p, const std::vector<PfSeg>& segs,
+                             const std::vector<int>& packed_ids, bool any_last_sampled) {
+        const int ng = (int)workers.size();
+        const int H = cfg.hidden;
+        const int m = (int)packed_ids.size();
+        const int start_buf = ar_buf;
+        const bool dev_p2p = (ng == 2 && p2p && use_p2p_bar);
+        const uint32_t step_seq = dev_p2p ? next_ar_seq() : 0;
+
+        int last_rows[kMaxSlots];
+        int n_last = 0;
+        for (const auto& sg : segs) {
+            if (sg.is_last && n_last < kMaxSlots) last_rows[n_last++] = sg.row0 + sg.take - 1;
+        }
+
+        run_all([&](int r) {
+            Worker& w = *workers[r];
+            Worker* peer = (ng == 2) ? workers[1 - r].get() : nullptr;
+            int buf = start_buf;
+            if (dev_p2p) {
+                w.h_args->tok = packed_ids[0];
+                w.h_args->pos = 0;
+                w.h_args->seq = step_seq;
+                CUDA_CHECK(cudaMemcpyAsync(w.d_args, w.h_args, sizeof(DecodeArgs),
+                                           cudaMemcpyHostToDevice, w.stream));
+            }
+            CUDA_CHECK(cudaMemcpyAsync(w.d_tokens, packed_ids.data(), m * sizeof(int),
+                                       cudaMemcpyHostToDevice, w.stream));
+
+            embed_fq4_norm(w.embed, w.d_tokens, m, cfg.rms_norm_eps, w.resid, w.stream);
+            rmsnorm_plus1(w.resid, w.layers[0].in_norm, m, H, cfg.rms_norm_eps, w.xn, w.stream);
+
+            const bool pf_bf16_ar = (m > kDflMaxBlock && use_bf16_ar && (ng == 1 || p2p));
+            const bool pf_w4a8 = (use_w4a8 >= 2) || (use_w4a8 == 1 && m > kDflMaxBlock);
+
+            auto ar_sandwich = [&](const bf16* post_w, const bf16* next_w, bf16* next_out, int ar_idx) {
+                if (ng == 1) {
+                    if (pf_bf16_ar) {
+                        sandwich_add_norm_bf16(reinterpret_cast<const bf16*>(w.partial[buf]), nullptr,
+                                               w.resid, post_w, cfg.post_norm_eps,
+                                               next_w, cfg.rms_norm_eps, next_out, m, H, w.stream);
+                    } else {
+                        sandwich_add_norm(w.partial[buf], nullptr, w.resid, post_w, cfg.post_norm_eps,
+                                          next_w, cfg.rms_norm_eps, next_out, m, H, w.stream);
+                    }
+                } else if (dev_p2p) {
+                    if (m <= 16) {
+                        sandwich_add_norm(w.partial[buf], peer->partial[buf], w.resid, post_w, cfg.post_norm_eps,
+                                          next_w, cfg.rms_norm_eps, next_out, m, H, w.stream,
+                                          w.p2p_ready + ar_idx, peer->p2p_ready + ar_idx, w.d_args);
+                    } else if (pf_bf16_ar) {
+                        p2p_barrier(w.p2p_ready + ar_idx, peer->p2p_ready + ar_idx, w.d_args, w.stream);
+                        sandwich_add_norm_bf16(reinterpret_cast<const bf16*>(w.partial[buf]),
+                                               reinterpret_cast<const bf16*>(peer->partial[buf]),
+                                               w.resid, post_w, cfg.post_norm_eps,
+                                               next_w, cfg.rms_norm_eps, next_out, m, H, w.stream);
+                    } else {
+                        p2p_barrier(w.p2p_ready + ar_idx, peer->p2p_ready + ar_idx, w.d_args, w.stream);
+                        sandwich_add_norm(w.partial[buf], peer->partial[buf], w.resid, post_w, cfg.post_norm_eps,
+                                          next_w, cfg.rms_norm_eps, next_out, m, H, w.stream);
+                    }
+                    buf ^= 1;
+                } else {
+                    if (!p2p) {
+                        CUDA_CHECK(cudaMemcpyAsync(w.host_partial[buf], w.partial[buf],
+                                                   (size_t)m * H * sizeof(float), cudaMemcpyDeviceToHost, w.stream));
+                    }
+                    CUDA_CHECK(cudaEventRecord(w.ready_ev[buf], w.stream));
+                    barrier->wait();
+                    CUDA_CHECK(cudaStreamWaitEvent(w.stream, peer->ready_ev[buf], 0));
+                    const float* peer_ptr = p2p ? peer->partial[buf] : peer->host_partial[buf];
+                    sandwich_add_norm(w.partial[buf], peer_ptr, w.resid, post_w, cfg.post_norm_eps,
+                                      next_w, cfg.rms_norm_eps, next_out, m, H, w.stream);
+                    CUDA_CHECK(cudaEventRecord(w.done_ev[buf], w.stream));
+                    w.done_recorded[buf] = true;
+                    barrier->wait();
+                    buf ^= 1;
+                }
+            };
+
+            auto wait_partial_free = [&]() {
+                if (ng == 2 && !dev_p2p && peer->done_recorded[buf]) {
+                    CUDA_CHECK(cudaStreamWaitEvent(w.stream, peer->done_ev[buf], 0));
+                }
+            };
+
+            for (int i = 0; i < cfg.layers; i++) {
+                LayerW& L = w.layers[i];
+
+                // Batched QKVG across all packed prompts
+                if (pf_w4a8) {
+                    w.w4a8_quant(w.xn, m, H);
+                    fq4_w4a8_gemm_f32(L.qkvg, w.w4a8_xq, w.w4a8_xsc, w.w4a8_xgsum, w.proj, m, w.stream);
+                } else {
+                    w.linear(L.qkvg, w.xn, H, w.proj, w.qkvg_rows, m);
+                }
+
+                // Per-segment QK-norm/RoPE/KV-write + FA2 attention (reuses verified kernels!)
+                for (const auto& sg : segs) {
+                    const int* pt = w.d_page_table + (size_t)sg.slot * w.max_pages;
+                    const size_t swa_off = (size_t)sg.slot * L.kv_cap;
+                    const float* proj_s = w.proj + (size_t)sg.row0 * w.qkvg_rows;
+                    bf16* q_s = w.q_buf + (size_t)sg.row0 * w.nq_l * 128;
+                    bf16* out_s = w.attn_gated + (size_t)sg.row0 * w.nq_l * 128;
+                    if (L.k_q4) {
+                        attn_prep_q4_d128(proj_s, w.qkvg_rows, w.nq_l, w.nkv_l,
+                                          sg.pos0, sg.take, cfg.rms_norm_eps, cfg.qk_scale_factor,
+                                          q_s, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta, w.stream, nullptr, pt);
+                        if (sg.take <= kDflMaxBlock) {
+                            attn_dec_q4_d128(q_s, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta,
+                                             proj_s, w.qkvg_rows, w.nq_l, w.nkv_l, sg.pos0, sg.take,
+                                             cfg.sliding_window, w.dec_part_o, w.dec_part_ml, out_s, w.stream,
+                                             nullptr, pt);
+                        } else {
+                            attn_prefill_q4_d128(q_s, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta,
+                                                 proj_s, w.qkvg_rows, w.nq_l, w.nkv_l, sg.pos0, sg.take,
+                                                 out_s, w.stream, pt);
+                        }
+                    } else {
+                        attn_prep_d128(proj_s, w.qkvg_rows, w.nq_l, w.nkv_l,
+                                       sg.pos0, sg.take, L.is_swa, cfg.sliding_window, L.kv_cap,
+                                       cfg.rms_norm_eps, cfg.qk_scale_factor, w.inv_freq,
+                                       q_s, L.k_cache, L.v_cache, w.stream, nullptr,
+                                       L.is_swa ? nullptr : pt, swa_off);
+                        if (sg.take <= kDflMaxBlock) {
+                            attn_dec_d128(q_s, L.k_cache, L.v_cache, proj_s, w.qkvg_rows,
+                                          w.nq_l, w.nkv_l, sg.pos0, sg.take, L.is_swa, cfg.sliding_window, L.kv_cap,
+                                          w.dec_part_o, w.dec_part_ml, out_s, w.stream, nullptr,
+                                          L.is_swa ? nullptr : pt, swa_off);
+                        } else {
+                            attn_prefill_d128(q_s, L.k_cache, L.v_cache, proj_s, w.qkvg_rows,
+                                              w.nq_l, w.nkv_l, sg.pos0, sg.take, L.is_swa, cfg.sliding_window, L.kv_cap,
+                                              out_s, w.stream, L.is_swa ? nullptr : pt, swa_off);
+                        }
+                    }
+                }
+
+                // Batched O projection + AR
+                wait_partial_free();
+                if (pf_w4a8) {
+                    w.w4a8_quant(w.attn_gated, m, w.nq_l * 128);
+                    if (pf_bf16_ar) {
+                        fq4_w4a8_gemm_bf16(L.o_proj, w.w4a8_xq, w.w4a8_xsc, w.w4a8_xgsum,
+                                           reinterpret_cast<bf16*>(w.partial[buf]), m, w.stream);
+                    } else {
+                        fq4_w4a8_gemm_f32(L.o_proj, w.w4a8_xq, w.w4a8_xsc, w.w4a8_xgsum,
+                                          w.partial[buf], m, w.stream);
+                    }
+                } else if (pf_bf16_ar) {
+                    w.linear_bf16(L.o_proj, w.attn_gated, w.nq_l * 128, reinterpret_cast<bf16*>(w.partial[buf]), H, m);
+                } else {
+                    w.linear(L.o_proj, w.attn_gated, w.nq_l * 128, w.partial[buf], H, m);
+                }
+                ar_sandwich(L.post_attn_norm, L.pre_ffn_norm, w.xn, 2 * i);
+
+                // Batched SwiGLU MLP + Down + AR
+                if (pf_w4a8) {
+                    w.w4a8_quant(w.xn, m, H);
+                    fq4_w4a8_glu_bf16(L.mlp_gate, L.mlp_up, w.w4a8_xq, w.w4a8_xsc, w.w4a8_xgsum,
+                                      w.mlp_act, m, w.stream);
+                } else if (m <= kDflMaxBlock) {
+                    fq4_gemv_glu(L.mlp_gate, L.mlp_up, w.xn, H, w.mlp_act, w.i_l, m, w.stream);
+                } else {
+                    w.linear_bf16(L.mlp_gate, w.xn, H, reinterpret_cast<bf16*>(w.mlp_g), w.i_l, m);
+                    w.linear_bf16(L.mlp_up, w.xn, H, reinterpret_cast<bf16*>(w.mlp_u), w.i_l, m);
+                    silu_mul_bf16_in(reinterpret_cast<const bf16*>(w.mlp_g),
+                                     reinterpret_cast<const bf16*>(w.mlp_u),
+                                     w.mlp_act, (size_t)m * w.i_l, w.stream);
+                }
+
+                wait_partial_free();
+                if (pf_w4a8) {
+                    w.w4a8_quant(w.mlp_act, m, w.i_l);
+                    if (pf_bf16_ar) {
+                        fq4_w4a8_gemm_bf16(L.mlp_down, w.w4a8_xq, w.w4a8_xsc, w.w4a8_xgsum,
+                                           reinterpret_cast<bf16*>(w.partial[buf]), m, w.stream);
+                    } else {
+                        fq4_w4a8_gemm_f32(L.mlp_down, w.w4a8_xq, w.w4a8_xsc, w.w4a8_xgsum,
+                                          w.partial[buf], m, w.stream);
+                    }
+                } else if (pf_bf16_ar) {
+                    w.linear_bf16(L.mlp_down, w.mlp_act, w.i_l, reinterpret_cast<bf16*>(w.partial[buf]), H, m);
+                } else {
+                    w.linear(L.mlp_down, w.mlp_act, w.i_l, w.partial[buf], H, m);
+                }
+                const bf16* next_w = (i + 1 < cfg.layers) ? w.layers[i + 1].in_norm : w.final_norm;
+                ar_sandwich(L.post_ffn_norm, next_w, w.xn, 2 * i + 1);
+            }
+
+            if (n_last > 0) {
+                for (int li = 0; li < n_last; li++) {
+                    CUDA_CHECK(cudaMemcpyAsync(w.q_buf + (size_t)li * H,
+                                               w.xn + (size_t)last_rows[li] * H,
+                                               (size_t)H * sizeof(bf16), cudaMemcpyDeviceToDevice, w.stream));
+                }
+                fq4_gemv(w.lm_head, w.q_buf, H, w.logits, w.v_l, n_last, w.stream);
+                logits_softcap(w.logits, (size_t)n_last * w.v_l,
+                               cfg.output_multiplier, cfg.final_logit_softcapping, w.stream);
+                if (!any_last_sampled) {
+                    argmax_local_rows(w.logits, w.v_l, w.v_b, n_last, w.d_argmax, w.stream);
+                    CUDA_CHECK(cudaMemcpyAsync(w.h_argmax, w.d_argmax, (size_t)n_last * sizeof(ValIdx),
+                                               cudaMemcpyDeviceToHost, w.stream));
+                } else {
+                    topk_local_rows(w.logits, w.v_l, w.v_b, n_last, kTopKMax,
+                                    w.d_topk_tmp, w.d_topk_out, w.stream);
+                    CUDA_CHECK(cudaMemcpyAsync(w.h_topk, w.d_topk_out, (size_t)n_last * kTopKMax * sizeof(ValIdx),
+                                               cudaMemcpyDeviceToHost, w.stream));
+                }
+            }
+            CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        });
+
+        if (ng == 2) ar_buf = (start_buf + 2 * cfg.layers) & 1;
+    }
+
     // Multi-slot batched decode step (B = 1..32 concurrent slots) with lazy per-(B, mode) CUDA graphs!
     void decode_batch_step(const Config& cfg, bool p2p, const int* slot_ids, int B, bool any_sampled) {
         const int ng = (int)workers.size();
@@ -2303,6 +2528,74 @@ int Engine::prefill_more_slot(int slot, int budget) {
 int Engine::prefill_more(int budget) {
     if (impl_->active_prefills.empty()) return 1;
     return prefill_more_slot(impl_->active_prefills.back(), budget);
+}
+
+int Engine::prefill_multi(const int* slot_ids, int n, int budget, int* done) {
+    if (!slot_ids || n <= 0) return 0;
+    if (done) {
+        for (int i = 0; i < n; i++) done[i] = 0;
+    }
+    const int cap = std::min(std::max(1, budget), impl_->pf_chunk);
+    std::vector<Impl::PfSeg> segs;
+    segs.reserve(std::min(n, kMaxSlots));
+    int total_m = 0;
+    bool any_last_sampled = false;
+
+    for (int i = 0; i < n && total_m < cap && (int)segs.size() < kMaxSlots; i++) {
+        const int s = slot_ids[i];
+        if (s < 0 || s >= impl_->num_slots) continue;
+        SlotState& S = impl_->slots[s];
+        if (!S.prefilling) {
+            if (done) done[i] = 1;
+            continue;
+        }
+        const int rem = S.pf_target - S.pf_pos;
+        if (rem <= 0) {
+            if (done) done[i] = 1;
+            continue;
+        }
+        const int take = std::min(rem, cap - total_m);
+        const bool is_last = (S.pf_pos + take == S.pf_target);
+        if (is_last && S.samp.temperature > 0.0f) any_last_sampled = true;
+        segs.push_back({s, i, S.pf_pos, take, total_m, is_last});
+        total_m += take;
+    }
+    if (segs.empty()) return 0;
+    if (segs.size() == 1) {
+        int fin = prefill_more_slot(segs[0].slot, segs[0].take);
+        if (done) done[segs[0].orig_i] = fin;
+        return 1;
+    }
+
+    std::vector<int> packed_ids;
+    packed_ids.reserve(total_m);
+    for (const auto& sg : segs) {
+        const SlotState& S = impl_->slots[sg.slot];
+        packed_ids.insert(packed_ids.end(),
+                          S.pf_ids.begin() + sg.pos0,
+                          S.pf_ids.begin() + sg.pos0 + sg.take);
+        if (sg.slot == impl_->dfl_owner_slot) impl_->dfl_owner_slot = -1;
+    }
+
+    impl_->forward_chunk_multi(cfg_, p2p_, segs, packed_ids, any_last_sampled);
+
+    int last_idx = 0;
+    for (const auto& sg : segs) {
+        SlotState& S = impl_->slots[sg.slot];
+        S.cached_ids.insert(S.cached_ids.end(),
+                            S.pf_ids.begin() + sg.pos0,
+                            S.pf_ids.begin() + sg.pos0 + sg.take);
+        S.pf_pos += sg.take;
+        if (sg.is_last) {
+            S.pf_first_tok = impl_->pick_token_row(sg.slot, last_idx++, any_last_sampled, kTopKMax);
+            S.last_tok = S.pf_first_tok;
+            S.prefilling = false;
+            auto& ap = impl_->active_prefills;
+            ap.erase(std::remove(ap.begin(), ap.end(), sg.slot), ap.end());
+            if (done) done[sg.orig_i] = 1;
+        }
+    }
+    return (int)segs.size();
 }
 
 int Engine::start_finish_slot(int slot) {
