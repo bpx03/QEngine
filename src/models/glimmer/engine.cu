@@ -81,6 +81,9 @@ struct Worker {
     int ngpu = 1;
     const Config* cfg = nullptr;
     int max_ctx = 0;
+    int num_slots = 1;
+    int max_pages = 0;
+    int num_pages = 0;
     bool use_kv4 = false;
 
     // Sharding dimensions
@@ -105,19 +108,22 @@ struct Worker {
     int* d_tokens = nullptr;        // [kGlimmerChunk]
     DecodeArgs* d_args = nullptr;   // [1] device args for graphed decode / P2P seq
     DecodeArgs* h_args = nullptr;   // [1] pinned host args
-    ValIdx* h_argmax_pin = nullptr; // [1] pinned host readback
-    ValIdx* h_topk_pin = nullptr;   // [kTopKMax] pinned host readback
+    BatchArgs* d_bargs = nullptr;   // [1] device args for multi-slot batched decode
+    BatchArgs* h_bargs = nullptr;   // [1] pinned host args
+    int* d_page_table = nullptr;    // [num_slots * max_pages] global KV page table
+    ValIdx* h_argmax_pin = nullptr; // [kMaxSlots] pinned host readback
+    ValIdx* h_topk_pin = nullptr;   // [kMaxSlots * kTopKMax] pinned host readback
     uint32_t* p2p_ready = nullptr;  // [kP2pSlots] device P2P barrier flags
-    cudaGraphExec_t dec_graph[2] = {nullptr, nullptr};
-    int dec_graph_topk = 0;
+    cudaGraphExec_t batch_graph[kMaxSlots + 1][2] = {};
+    int batch_graph_topk[kMaxSlots + 1] = {};
 
     float* resid = nullptr;         // [kGlimmerChunk][H]
     bf16* xn = nullptr;             // [kGlimmerChunk][H]
     float* proj = nullptr;          // [kGlimmerChunk][qkvg_rows]
     bf16* q_buf = nullptr;          // [kGlimmerChunk][nq_l * 128]
     bf16* attn_gated = nullptr;     // [kGlimmerChunk][nq_l * 128]
-    float* dec_part_o = nullptr;    // [8][nq_l][kDecAttnMaxSplits][128]
-    float* dec_part_ml = nullptr;   // [8][nq_l][kDecAttnMaxSplits][2]
+    float* dec_part_o = nullptr;    // [kMaxSlots][nq_l][kDecAttnMaxSplits][128]
+    float* dec_part_ml = nullptr;   // [kMaxSlots][nq_l][kDecAttnMaxSplits][2]
     bf16* mlp_act = nullptr;        // [kGlimmerChunk][i_l]
     float* mlp_g = nullptr;         // [kGlimmerChunk][i_l]
     float* mlp_u = nullptr;         // [kGlimmerChunk][i_l]
@@ -126,10 +132,10 @@ struct Worker {
     float* w4a8_xsc = nullptr;      // aliased into w_scratch
     float* w4a8_xgsum = nullptr;    // aliased into w_scratch
     float* partial[2] = {nullptr, nullptr};  // [kGlimmerChunk][H] double-buffered for TP2
-    float* logits = nullptr;        // [v_l]
-    ValIdx* d_argmax = nullptr;     // [1]
-    ValIdx* d_topk_tmp = nullptr;   // [kTopKBlocks * kTopKMax]
-    ValIdx* d_topk_out = nullptr;   // [kTopKMax]
+    float* logits = nullptr;        // [kMaxSlots][v_l]
+    ValIdx* d_argmax = nullptr;     // [kMaxSlots]
+    ValIdx* d_topk_tmp = nullptr;   // [kMaxSlots * kTopKBlocks * kTopKMax]
+    ValIdx* d_topk_out = nullptr;   // [kMaxSlots * kTopKMax]
 
     // TP2 synchronization (fallback when !p2p or GLIMMER_P2P_BAR=0)
     cudaEvent_t ready_ev[2] = {nullptr, nullptr};
@@ -206,13 +212,14 @@ struct Worker {
 
         cudaGraphExec_t spec_graph = nullptr;
         int spec_graph_B = 0;
+        int spec_graph_slot = -1;
         size_t weight_bytes = 0;
         size_t buf_bytes = 0;
     } dfl;
 
-    // Host readback
-    ValIdx h_argmax = {-FLT_MAX, -1};
-    ValIdx h_topk[kTopKMax];
+    // Host readback (up to kMaxSlots rows)
+    ValIdx h_argmax[kMaxSlots];
+    ValIdx h_topk[kMaxSlots * kTopKMax];
 
     size_t weight_bytes = 0;
     size_t kv_bytes = 0;
@@ -231,13 +238,18 @@ struct Worker {
         if (dfl.spec_graph) cudaGraphExecDestroy(dfl.spec_graph);
         if (dfl.h_tok_pin) cudaFreeHost(dfl.h_tok_pin);
         if (dfl.h_v_argmax_pin) cudaFreeHost(dfl.h_v_argmax_pin);
+        for (int s = 0; s <= kMaxSlots; s++) {
+            for (int m = 0; m < 2; m++) {
+                if (batch_graph[s][m]) cudaGraphExecDestroy(batch_graph[s][m]);
+            }
+        }
         for (int b = 0; b < 2; b++) {
-            if (dec_graph[b]) cudaGraphExecDestroy(dec_graph[b]);
             if (ready_ev[b]) cudaEventDestroy(ready_ev[b]);
             if (done_ev[b]) cudaEventDestroy(done_ev[b]);
             if (host_partial[b]) cudaFreeHost(host_partial[b]);
         }
         if (h_args) cudaFreeHost(h_args);
+        if (h_bargs) cudaFreeHost(h_bargs);
         if (h_argmax_pin) cudaFreeHost(h_argmax_pin);
         if (h_topk_pin) cudaFreeHost(h_topk_pin);
         if (cublas) cublasDestroy(cublas);
@@ -398,15 +410,9 @@ struct Worker {
                                          i_b, i_b + i_l, nullptr, tmp_sc, tmp_off);
 
             L.kv_cap = L.is_swa ? (cfg->sliding_window + kDflMaxBlock) : max_ctx;
-            if (!L.is_swa && use_kv4) {
-                const size_t q_sz = (size_t)L.kv_cap * nkv_l * 32 * sizeof(uint16_t);
-                const size_t m_sz = (size_t)L.kv_cap * nkv_l * 4 * sizeof(__half2);
-                L.k_q4 = (uint16_t*)dalloc(q_sz, false, true);
-                L.k_q4_meta = (__half2*)dalloc(m_sz, false, true);
-                L.v_q4 = (uint16_t*)dalloc(q_sz, false, true);
-                L.v_q4_meta = (__half2*)dalloc(m_sz, false, true);
-            } else {
-                size_t kv_sz = (size_t)L.kv_cap * nkv_l * 128 * sizeof(bf16);
+            if (L.is_swa) {
+                // Allocate per-slot circular SWA rings contiguously: [num_slots][kv_cap][nkv_l][128]
+                size_t kv_sz = (size_t)num_slots * L.kv_cap * nkv_l * 128 * sizeof(bf16);
                 L.k_cache = (bf16*)dalloc(kv_sz, false, true);
                 L.v_cache = (bf16*)dalloc(kv_sz, false, true);
             }
@@ -417,11 +423,16 @@ struct Worker {
 
         // Activation & workspace buffers
         const int H = cfg->hidden;
+        max_pages = (max_ctx + kKvPageSize - 1) / kKvPageSize;
         d_tokens = (int*)dalloc(kGlimmerChunk * sizeof(int));
         d_args = (DecodeArgs*)dalloc(sizeof(DecodeArgs));
+        d_bargs = (BatchArgs*)dalloc(sizeof(BatchArgs));
+        d_page_table = (int*)dalloc((size_t)num_slots * max_pages * sizeof(int));
+        CUDA_CHECK(cudaMemsetAsync(d_page_table, 0, (size_t)num_slots * max_pages * sizeof(int), stream));
         CUDA_CHECK(cudaHostAlloc(&h_args, sizeof(DecodeArgs), cudaHostAllocPortable));
-        CUDA_CHECK(cudaHostAlloc(&h_argmax_pin, sizeof(ValIdx), cudaHostAllocPortable));
-        CUDA_CHECK(cudaHostAlloc(&h_topk_pin, kTopKMax * sizeof(ValIdx), cudaHostAllocPortable));
+        CUDA_CHECK(cudaHostAlloc(&h_bargs, sizeof(BatchArgs), cudaHostAllocPortable));
+        CUDA_CHECK(cudaHostAlloc(&h_argmax_pin, kMaxSlots * sizeof(ValIdx), cudaHostAllocPortable));
+        CUDA_CHECK(cudaHostAlloc(&h_topk_pin, kMaxSlots * kTopKMax * sizeof(ValIdx), cudaHostAllocPortable));
         p2p_ready = (uint32_t*)dalloc(kP2pSlots * sizeof(uint32_t));
         CUDA_CHECK(cudaMemsetAsync(p2p_ready, 0, kP2pSlots * sizeof(uint32_t), stream));
         resid = (float*)dalloc((size_t)kGlimmerChunk * H * sizeof(float));
@@ -429,8 +440,8 @@ struct Worker {
         proj = (float*)dalloc((size_t)kGlimmerChunk * qkvg_rows * sizeof(float));
         q_buf = (bf16*)dalloc((size_t)kGlimmerChunk * nq_l * 128 * sizeof(bf16));
         attn_gated = (bf16*)dalloc((size_t)kGlimmerChunk * nq_l * 128 * sizeof(bf16));
-        dec_part_o = (float*)dalloc((size_t)kDflMaxBlock * nq_l * kDecAttnMaxSplits * 128 * sizeof(float));
-        dec_part_ml = (float*)dalloc((size_t)kDflMaxBlock * nq_l * kDecAttnMaxSplits * 2 * sizeof(float));
+        dec_part_o = (float*)dalloc((size_t)kMaxSlots * nq_l * kDecAttnMaxSplits * 128 * sizeof(float));
+        dec_part_ml = (float*)dalloc((size_t)kMaxSlots * nq_l * kDecAttnMaxSplits * 2 * sizeof(float));
         mlp_act = (bf16*)dalloc((size_t)kGlimmerChunk * i_l * sizeof(bf16));
         mlp_g = (float*)dalloc((size_t)kGlimmerChunk * i_l * sizeof(float));
         mlp_u = (float*)dalloc((size_t)kGlimmerChunk * i_l * sizeof(float));
@@ -453,11 +464,61 @@ struct Worker {
         for (int b = 0; b < 2; b++) {
             partial[b] = (float*)dalloc((size_t)kGlimmerChunk * H * sizeof(float));
         }
-        logits = (float*)dalloc((size_t)v_l * sizeof(float));
-        d_argmax = (ValIdx*)dalloc(sizeof(ValIdx));
-        d_topk_tmp = (ValIdx*)dalloc((size_t)kTopKBlocks * kTopKMax * sizeof(ValIdx));
-        d_topk_out = (ValIdx*)dalloc((size_t)kTopKMax * sizeof(ValIdx));
+        logits = (float*)dalloc((size_t)kMaxSlots * v_l * sizeof(float));
+        d_argmax = (ValIdx*)dalloc((size_t)kMaxSlots * sizeof(ValIdx));
+        d_topk_tmp = (ValIdx*)dalloc((size_t)kMaxSlots * kTopKBlocks * kTopKMax * sizeof(ValIdx));
+        d_topk_out = (ValIdx*)dalloc((size_t)kMaxSlots * kTopKMax * sizeof(ValIdx));
 
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    void alloc_global_kv_pool(int pages) {
+        CUDA_CHECK(cudaSetDevice(dev));
+        num_pages = pages;
+        const size_t total_rows = (size_t)pages * kKvPageSize;
+        for (int i = 0; i < cfg->layers; i++) {
+            LayerW& L = layers[i];
+            if (L.is_swa) continue;
+            if (use_kv4) {
+                const size_t q_sz = total_rows * nkv_l * 32 * sizeof(uint16_t);
+                const size_t m_sz = total_rows * nkv_l * 4 * sizeof(__half2);
+                L.k_q4 = (uint16_t*)dalloc(q_sz, false, true);
+                L.k_q4_meta = (__half2*)dalloc(m_sz, false, true);
+                L.v_q4 = (uint16_t*)dalloc(q_sz, false, true);
+                L.v_q4_meta = (__half2*)dalloc(m_sz, false, true);
+            } else {
+                const size_t kv_sz = total_rows * nkv_l * 128 * sizeof(bf16);
+                L.k_cache = (bf16*)dalloc(kv_sz, false, true);
+                L.v_cache = (bf16*)dalloc(kv_sz, false, true);
+            }
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    void copy_prefix_kv(int src_slot, int dst_slot, int n_pages, int swa_rows) {
+        CUDA_CHECK(cudaSetDevice(dev));
+        const int* src_pt = d_page_table + (size_t)src_slot * max_pages;
+        const int* dst_pt = d_page_table + (size_t)dst_slot * max_pages;
+        for (int i = 0; i < cfg->layers; i++) {
+            LayerW& L = layers[i];
+            if (L.is_swa) {
+                if (swa_rows > 0) {
+                    const size_t bytes = (size_t)swa_rows * nkv_l * 128 * sizeof(bf16);
+                    const size_t s_off = (size_t)src_slot * L.kv_cap * nkv_l * 128;
+                    const size_t d_off = (size_t)dst_slot * L.kv_cap * nkv_l * 128;
+                    CUDA_CHECK(cudaMemcpyAsync(L.k_cache + d_off, L.k_cache + s_off, bytes, cudaMemcpyDeviceToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(L.v_cache + d_off, L.v_cache + s_off, bytes, cudaMemcpyDeviceToDevice, stream));
+                }
+            } else if (n_pages > 0) {
+                if (L.k_q4) {
+                    k_copy_kv_pages_q4<<<n_pages, 256, 0, stream>>>(
+                        L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta, src_pt, dst_pt, n_pages, nkv_l);
+                } else {
+                    k_copy_kv_pages_bf16<<<n_pages, 256, 0, stream>>>(
+                        L.k_cache, L.v_cache, src_pt, dst_pt, n_pages, nkv_l);
+                }
+            }
+        }
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
@@ -621,6 +682,31 @@ struct Worker {
 
 }  // namespace
 
+struct SlotState {
+    bool active = false;
+    bool prefilling = false;
+    int prio = 0;
+    uint64_t affinity = 0;
+    uint64_t last_use = 0;
+    std::vector<int> cached_ids;
+    std::vector<int> pages;  // physical global KV pages [0 .. ceil(len/64)-1]
+
+    // Active chunked prefill state
+    std::vector<int> pf_ids;
+    int pf_pos = 0;
+    int pf_target = 0;
+    int pf_reused = 0;
+    int pf_copied = 0;
+    int pf_first_tok = -1;
+
+    // Live generation state
+    int last_tok = -1;
+    int limit_remaining = -1;
+    SamplingCfg samp;
+    std::mt19937_64 rng{42};
+    std::unordered_map<int, int> rep_counts;
+};
+
 struct Engine::Impl {
     std::vector<std::unique_ptr<Worker>> workers;
     std::unique_ptr<HostBarrier> barrier;
@@ -634,18 +720,21 @@ struct Engine::Impl {
     int pending = 0;
     bool stop = false;
 
-    // Sampling & penalty state
-    SamplingCfg samp;
-    std::mt19937_64 rng{42};
-    std::unordered_map<int, int> rep_counts;
+    // Multi-slot KV pool & prefix cache state (Tier 1-4)
+    int num_slots = 1;
+    int total_pages = 0;
+    int max_pages_per_slot = 0;
+    bool concurrent = false;
+    int cur_slot = 0;
+    uint64_t tick = 0;
+    std::vector<SlotState> slots;
+    std::vector<int> free_pages;
+    std::vector<int> active_prefills;  // slot indices with prefilling == true (newest at back)
+    SamplingCfg pending_samp;
 
-    // Chunked prefill state
-    std::vector<int> pf_ids;
-    int pf_pos = 0;
-    int pf_target = 0;
-    bool pf_active = false;
-    int pf_first_tok = -1;
-    int last_tok = -1;
+    // Pool monitoring counters (Tier 6: grow, move, evict, pause, resume, paused_now)
+    long long evict_count = 0;
+    long long grow_count = 0;
 
     // Persistent double-buffer slot index & monotonic P2P sequence across calls
     int ar_buf = 0;
@@ -653,12 +742,14 @@ struct Engine::Impl {
     bool use_p2p_bar = true;
     bool use_graph = true;
     bool use_bf16_ar = true;
-    int use_w4a8 = 0;
+    int use_w4a8 = 1;
     int pf_chunk = kGlimmerChunk;
 
-    // DFlash-2 speculative decoding state
+    // DFlash-2 speculative decoding state (single-active-slot fast path)
     bool drafter_loaded = false;
     int draft_B = kDflMaxBlock;
+    int dfl_owner_slot = -1;
+    int dfl_synced_pos = 0;
     std::vector<int> spec_queue;
     size_t spec_qpos = 0;
     SpecStats spec_stats;
@@ -666,14 +757,114 @@ struct Engine::Impl {
     // Optional per-stage profiler (graphs off)
     StageProfile* prof = nullptr;
 
-    Impl(int ngpu) : barrier(std::make_unique<HostBarrier>(ngpu)) {
+    Impl(int ngpu, int nslots) : barrier(std::make_unique<HostBarrier>(ngpu)), num_slots(nslots) {
         workers.resize(ngpu);
         for (int r = 0; r < ngpu; r++) workers[r] = std::make_unique<Worker>();
+        slots.resize(num_slots);
         use_p2p_bar = (env_int("GLIMMER_P2P_BAR", 1) != 0);
         use_graph = (env_int("GLIMMER_GRAPH", 1) != 0);
         use_bf16_ar = (env_int("GLIMMER_BF16_AR", 1) != 0);
         use_w4a8 = env_int("GLIMMER_W4A8", 1);
         pf_chunk = std::clamp(env_int("GLIMMER_CHUNK", kGlimmerChunk), 64, kGlimmerChunk);
+    }
+
+    void init_page_pool(int pages, int max_pages) {
+        total_pages = pages;
+        max_pages_per_slot = max_pages;
+        free_pages.clear();
+        free_pages.reserve(pages);
+        // Push in reverse so page 0 is popped first (clean sequential locality)
+        for (int p = pages - 1; p >= 0; p--) free_pages.push_back(p);
+    }
+
+    void upload_page_table_slice(int slot, int first_page, int count) {
+        if (count <= 0) return;
+        const int* src = slots[slot].pages.data() + first_page;
+        for (auto& wp : workers) {
+            CUDA_CHECK(cudaSetDevice(wp->dev));
+            CUDA_CHECK(cudaMemcpyAsync(
+                wp->d_page_table + (size_t)slot * max_pages_per_slot + first_page,
+                src, (size_t)count * sizeof(int), cudaMemcpyHostToDevice, wp->stream));
+        }
+    }
+
+    void release_slot_pages(int slot) {
+        SlotState& S = slots[slot];
+        for (int p : S.pages) free_pages.push_back(p);
+        S.pages.clear();
+        S.cached_ids.clear();
+        S.prio = 0;
+        S.last_tok = -1;
+        if (slot == dfl_owner_slot) dfl_owner_slot = -1;
+    }
+
+    // Evict coldest idle slot (lowest prio, then oldest last_use) that holds >= 1 page
+    bool evict_coldest_idle_slot(int except_slot) {
+        int victim = -1;
+        for (int i = 0; i < num_slots; i++) {
+            if (i == except_slot) continue;
+            const SlotState& S = slots[i];
+            if (S.active || S.prefilling || S.pages.empty()) continue;
+            if (victim < 0 ||
+                S.prio < slots[victim].prio ||
+                (S.prio == slots[victim].prio && S.last_use < slots[victim].last_use)) {
+                victim = i;
+            }
+        }
+        if (victim < 0) return false;
+        release_slot_pages(victim);
+        evict_count++;
+        return true;
+    }
+
+    bool alloc_pages_for_slot(int slot, int needed_tokens) {
+        const int need = (needed_tokens + kKvPageSize - 1) / kKvPageSize;
+        SlotState& S = slots[slot];
+        if ((int)S.pages.size() >= need) return true;
+        const int old_sz = (int)S.pages.size();
+        while ((int)S.pages.size() < need) {
+            if (free_pages.empty()) {
+                if (!evict_coldest_idle_slot(slot)) return false;
+            }
+            S.pages.push_back(free_pages.back());
+            free_pages.pop_back();
+        }
+        grow_count += ((int)S.pages.size() - old_sz);
+        upload_page_table_slice(slot, old_sz, (int)S.pages.size() - old_sz);
+        return true;
+    }
+
+    void trim_excess_pages(int slot, int keep_tokens) {
+        const int keep = (keep_tokens + kKvPageSize - 1) / kKvPageSize;
+        SlotState& S = slots[slot];
+        while ((int)S.pages.size() > keep) {
+            free_pages.push_back(S.pages.back());
+            S.pages.pop_back();
+        }
+    }
+
+    int count_active_slots() const {
+        int c = 0;
+        for (const auto& S : slots) if (S.active || S.prefilling) c++;
+        return c;
+    }
+
+    // Safe prefix match length respecting SWA-2048 circular ring window (kv_cap = 2064)
+    static int safe_lcp(const std::vector<int>& cached, const int* ids, int n, int swa_win) {
+        const int clen = (int)cached.size();
+        if (clen == 0 || n <= 1) return 0;
+        int match = 0;
+        const int lim = std::min(clen, n);
+        while (match < lim && cached[match] == ids[match]) match++;
+        if (match == n && match > 0) match--;  // always run at least 1 token for fresh logits
+        if (match == 0) return 0;
+        // SWA ring keeps [max(0, clen - kv_cap), clen) where kv_cap = swa_win + kDflMaxBlock.
+        // Resuming at `match` requires [max(0, match - swa_win), match) to be 100% intact:
+        const int kv_cap = swa_win + kDflMaxBlock;
+        const int ring_lo = std::max(0, clen - kv_cap);
+        const int need_lo = std::max(0, match - swa_win);
+        if (ring_lo > need_lo) return 0;
+        return match;
     }
 
     void start_threads() {
@@ -736,13 +927,16 @@ struct Engine::Impl {
         return s;
     }
 
-    void forward_chunk(const Config& cfg, bool p2p, const int* ids, int m, int pos0,
+    void forward_chunk(const Config& cfg, bool p2p, int slot, const int* ids, int m, int pos0,
                        bool need_logits, DebugDump* dbg) {
         const int ng = (int)workers.size();
         const int H = cfg.hidden;
         const int start_buf = ar_buf;
         const bool dev_p2p = (ng == 2 && p2p && use_p2p_bar);
         const uint32_t step_seq = dev_p2p ? next_ar_seq() : 0;
+        const SlotState& S = slots[slot];
+        const bool do_dfl_tap = (drafter_loaded && slot == dfl_owner_slot);
+        const int end_target = S.prefilling ? S.pf_target : (pos0 + m);
         auto wall_t0 = std::chrono::steady_clock::now();
 
         if (dbg) {
@@ -864,16 +1058,19 @@ struct Engine::Impl {
                 if (do_prof) toc(prof->qkvg_ms);
 
                 // QK-norm + RoPE (SWA) / NoPE (Global) + KV write
+                const int* pt = w.d_page_table + (size_t)slot * w.max_pages;
+                const size_t swa_off = (size_t)slot * L.kv_cap;
                 tic();
                 if (L.k_q4) {
                     attn_prep_q4_d128(w.proj, w.qkvg_rows, w.nq_l, w.nkv_l,
                                       pos0, m, cfg.rms_norm_eps, cfg.qk_scale_factor,
-                                      w.q_buf, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta, w.stream);
+                                      w.q_buf, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta, w.stream, nullptr, pt);
                 } else {
                     attn_prep_d128(w.proj, w.qkvg_rows, w.nq_l, w.nkv_l,
                                    pos0, m, L.is_swa, cfg.sliding_window, L.kv_cap,
                                    cfg.rms_norm_eps, cfg.qk_scale_factor, w.inv_freq,
-                                   w.q_buf, L.k_cache, L.v_cache, w.stream);
+                                   w.q_buf, L.k_cache, L.v_cache, w.stream, nullptr,
+                                   L.is_swa ? nullptr : pt, swa_off);
                 }
                 if (do_prof) toc(prof->attn_prep_ms);
 
@@ -883,19 +1080,20 @@ struct Engine::Impl {
                     if (m <= kDflMaxBlock) {
                         attn_dec_q4_d128(w.q_buf, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta,
                                          w.proj, w.qkvg_rows, w.nq_l, w.nkv_l, pos0, m, cfg.sliding_window,
-                                         w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream);
+                                         w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream, nullptr, pt);
                     } else {
                         attn_prefill_q4_d128(w.q_buf, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta,
-                                             w.proj, w.qkvg_rows, w.nq_l, w.nkv_l, pos0, m, w.attn_gated, w.stream);
+                                             w.proj, w.qkvg_rows, w.nq_l, w.nkv_l, pos0, m, w.attn_gated, w.stream, pt);
                     }
                 } else if (m <= kDflMaxBlock) {
                     attn_dec_d128(w.q_buf, L.k_cache, L.v_cache, w.proj, w.qkvg_rows,
                                   w.nq_l, w.nkv_l, pos0, m, L.is_swa, cfg.sliding_window, L.kv_cap,
-                                  w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream);
+                                  w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream, nullptr,
+                                  L.is_swa ? nullptr : pt, swa_off);
                 } else {
                     attn_prefill_d128(w.q_buf, L.k_cache, L.v_cache, w.proj, w.qkvg_rows,
                                       w.nq_l, w.nkv_l, pos0, m, L.is_swa, cfg.sliding_window, L.kv_cap,
-                                      w.attn_gated, w.stream);
+                                      w.attn_gated, w.stream, L.is_swa ? nullptr : pt, swa_off);
                 }
                 if (do_prof) toc(L.is_swa ? prof->attn_swa_ms : prof->attn_glb_ms);
 
@@ -974,13 +1172,10 @@ struct Engine::Impl {
                             do_prof ? &prof->ar_mlp_ms : nullptr, 2 * i + 1);
 
                 // Tap target residual for DFlash-2 context KV ring (only for rows within final 2048 window)
-                if (w.dfl.loaded) {
-                    const int end_target = pf_active ? pf_target : (pos0 + m);
-                    if (pos0 + m > end_target - kDflWin) {
-                        for (int tj = 0; tj < kDflTaps; tj++) {
-                            if (w.dfl.taps[tj] == i) {
-                                dfl_tap(w.resid, m, tj, w.dfl.tap, 0, H, w.stream);
-                            }
+                if (do_dfl_tap && pos0 + m > end_target - kDflWin) {
+                    for (int tj = 0; tj < kDflTaps; tj++) {
+                        if (w.dfl.taps[tj] == i) {
+                            dfl_tap(w.resid, m, tj, w.dfl.tap, 0, H, w.stream);
                         }
                     }
                 }
@@ -997,8 +1192,7 @@ struct Engine::Impl {
             }
 
             // Inject DFlash-2 context KV for rows within the final 2048-token window
-            if (w.dfl.loaded) {
-                const int end_target = pf_active ? pf_target : (pos0 + m);
+            if (do_dfl_tap) {
                 const int win_lo = std::max(pos0, end_target - kDflWin);
                 if (win_lo < pos0 + m) {
                     const int row_off = win_lo - pos0;
@@ -1030,12 +1224,12 @@ struct Engine::Impl {
                                                (size_t)w.v_l * sizeof(float), cudaMemcpyDeviceToHost, w.stream));
                 }
 
-                if (samp.temperature <= 0.0f) {
+                if (S.samp.temperature <= 0.0f) {
                     argmax_local(w.logits, w.v_l, w.v_b, w.d_argmax, w.stream);
-                    CUDA_CHECK(cudaMemcpyAsync(&w.h_argmax, w.d_argmax, sizeof(ValIdx),
+                    CUDA_CHECK(cudaMemcpyAsync(&w.h_argmax[0], w.d_argmax, sizeof(ValIdx),
                                                cudaMemcpyDeviceToHost, w.stream));
                 } else {
-                    int k_use = (samp.top_k > 0 && samp.top_k <= kTopKMax) ? samp.top_k : kTopKMax;
+                    int k_use = (S.samp.top_k > 0 && S.samp.top_k <= kTopKMax) ? S.samp.top_k : kTopKMax;
                     topk_local_d(w.logits, w.v_l, w.v_b, k_use, w.d_topk_tmp, w.d_topk_out, w.stream);
                     CUDA_CHECK(cudaMemcpyAsync(w.h_topk, w.d_topk_out, k_use * sizeof(ValIdx),
                                                cudaMemcpyDeviceToHost, w.stream));
@@ -1055,119 +1249,166 @@ struct Engine::Impl {
             prof->steps++;
         }
 
-        // Update double-buffer index (2 all-reduces per layer -> even, so ar_buf stays same, still track cleanly)
         if (ng == 2) ar_buf = (start_buf + 2 * cfg.layers) & 1;
     }
 
-    void decode_step_graphed(const Config& cfg, bool p2p, int tok, int pos) {
+    // Multi-slot batched decode step (B = 1..32 concurrent slots) with lazy per-(B, mode) CUDA graphs!
+    void decode_batch_step(const Config& cfg, bool p2p, const int* slot_ids, int B, bool any_sampled) {
         const int ng = (int)workers.size();
         const int H = cfg.hidden;
-        const int mode = (samp.temperature <= 0.0f) ? 0 : 1;
-        const int k_use = (samp.top_k > 0 && samp.top_k <= kTopKMax) ? samp.top_k : kTopKMax;
-        const bool need_cap = (!workers[0]->dec_graph[mode]) ||
-                              (mode == 1 && workers[0]->dec_graph_topk != k_use);
+        const bool dev_p2p = (ng == 2 && p2p && use_p2p_bar);
+        const int mode = any_sampled ? 1 : 0;
+        const int k_use = kTopKMax;
+        const bool can_graph = use_graph && !prof && (ng == 1 || dev_p2p);
 
-        if (need_cap) {
-            run_all([&](int r) {
-                Worker& w = *workers[r];
-                Worker* peer = (ng == 2) ? workers[1 - r].get() : nullptr;
-                if (w.dec_graph[mode]) {
-                    CUDA_CHECK(cudaGraphExecDestroy(w.dec_graph[mode]));
-                    w.dec_graph[mode] = nullptr;
-                }
-                CUDA_CHECK(cudaStreamBeginCapture(w.stream, cudaStreamCaptureModeThreadLocal));
+        auto record_body = [&](int r) {
+            Worker& w = *workers[r];
+            Worker* peer = (ng == 2) ? workers[1 - r].get() : nullptr;
+            CUDA_CHECK(cudaMemcpyAsync(w.d_bargs, w.h_bargs, sizeof(BatchArgs),
+                                       cudaMemcpyHostToDevice, w.stream));
+            if (peer) {
                 CUDA_CHECK(cudaMemcpyAsync(w.d_args, w.h_args, sizeof(DecodeArgs),
                                            cudaMemcpyHostToDevice, w.stream));
-                embed_fq4_norm(w.embed, &w.d_args->tok, 1, cfg.rms_norm_eps, w.resid, w.stream);
-                rmsnorm_plus1(w.resid, w.layers[0].in_norm, 1, H, cfg.rms_norm_eps, w.xn, w.stream);
+            }
+            embed_fq4_norm(w.embed, w.d_bargs->tok, B, cfg.rms_norm_eps, w.resid, w.stream);
+            rmsnorm_plus1(w.resid, w.layers[0].in_norm, B, H, cfg.rms_norm_eps, w.xn, w.stream);
 
-                for (int i = 0; i < cfg.layers; i++) {
-                    LayerW& L = w.layers[i];
-                    fq4_gemv(L.qkvg, w.xn, H, w.proj, w.qkvg_rows, 1, w.stream);
-                    if (L.k_q4) {
-                        attn_prep_q4_d128(w.proj, w.qkvg_rows, w.nq_l, w.nkv_l,
-                                          0, 1, cfg.rms_norm_eps, cfg.qk_scale_factor,
-                                          w.q_buf, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta, w.stream, &w.d_args->pos);
-                        attn_dec_q4_d128(w.q_buf, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta,
-                                         w.proj, w.qkvg_rows, w.nq_l, w.nkv_l, 0, 1, cfg.sliding_window,
-                                         w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream, &w.d_args->pos);
-                    } else {
-                        attn_prep_d128(w.proj, w.qkvg_rows, w.nq_l, w.nkv_l,
-                                       0, 1, L.is_swa, cfg.sliding_window, L.kv_cap,
-                                       cfg.rms_norm_eps, cfg.qk_scale_factor, w.inv_freq,
-                                       w.q_buf, L.k_cache, L.v_cache, w.stream, &w.d_args->pos);
-                        attn_dec_d128(w.q_buf, L.k_cache, L.v_cache, w.proj, w.qkvg_rows,
-                                      w.nq_l, w.nkv_l, 0, 1, L.is_swa, cfg.sliding_window, L.kv_cap,
-                                      w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream, &w.d_args->pos);
-                    }
-                    fq4_gemv(L.o_proj, w.attn_gated, w.nq_l * 128, w.partial[0], H, 1, w.stream);
-                    sandwich_add_norm(w.partial[0], peer ? peer->partial[0] : nullptr,
-                                      w.resid, L.post_attn_norm, cfg.post_norm_eps,
-                                      L.pre_ffn_norm, cfg.rms_norm_eps, w.xn, 1, H, w.stream,
-                                      peer ? (w.p2p_ready + 2 * i) : nullptr,
-                                      peer ? (peer->p2p_ready + 2 * i) : nullptr,
-                                      peer ? w.d_args : nullptr);
-
-                    fq4_gemv_glu(L.mlp_gate, L.mlp_up, w.xn, H, w.mlp_act, w.i_l, 1, w.stream);
-                    fq4_gemv(L.mlp_down, w.mlp_act, w.i_l, w.partial[1], H, 1, w.stream);
-                    const bf16* next_w = (i + 1 < cfg.layers) ? w.layers[i + 1].in_norm : w.final_norm;
-                    sandwich_add_norm(w.partial[1], peer ? peer->partial[1] : nullptr,
-                                      w.resid, L.post_ffn_norm, cfg.post_norm_eps,
-                                      next_w, cfg.rms_norm_eps, w.xn, 1, H, w.stream,
-                                      peer ? (w.p2p_ready + 2 * i + 1) : nullptr,
-                                      peer ? (peer->p2p_ready + 2 * i + 1) : nullptr,
-                                      peer ? w.d_args : nullptr);
-                }
-
-                fq4_gemv(w.lm_head, w.xn, H, w.logits, w.v_l, 1, w.stream);
-                logits_softcap(w.logits, w.v_l, cfg.output_multiplier, cfg.final_logit_softcapping, w.stream);
-                if (mode == 0) {
-                    argmax_local(w.logits, w.v_l, w.v_b, w.d_argmax, w.stream);
-                    CUDA_CHECK(cudaMemcpyAsync(w.h_argmax_pin, w.d_argmax, sizeof(ValIdx),
-                                               cudaMemcpyDeviceToHost, w.stream));
+            for (int i = 0; i < cfg.layers; i++) {
+                LayerW& L = w.layers[i];
+                fq4_gemv(L.qkvg, w.xn, H, w.proj, w.qkvg_rows, B, w.stream);
+                if (L.k_q4) {
+                    attn_prep_batch_q4(w.proj, w.qkvg_rows, w.nq_l, w.nkv_l, w.d_bargs, B,
+                                       w.max_pages, w.d_page_table, cfg.rms_norm_eps, cfg.qk_scale_factor,
+                                       w.q_buf, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta, w.stream);
+                    attn_dec_batch_q4(w.q_buf, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta,
+                                      w.proj, w.qkvg_rows, w.nq_l, w.nkv_l, w.d_bargs, B,
+                                      cfg.sliding_window, w.max_pages, w.d_page_table,
+                                      w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream);
                 } else {
-                    topk_local_d(w.logits, w.v_l, w.v_b, k_use, w.d_topk_tmp, w.d_topk_out, w.stream);
-                    CUDA_CHECK(cudaMemcpyAsync(w.h_topk_pin, w.d_topk_out, k_use * sizeof(ValIdx),
-                                               cudaMemcpyDeviceToHost, w.stream));
+                    attn_prep_batch_bf16(w.proj, w.qkvg_rows, w.nq_l, w.nkv_l, w.d_bargs, B,
+                                         L.is_swa, L.kv_cap, w.max_pages, L.is_swa ? nullptr : w.d_page_table,
+                                         cfg.rms_norm_eps, cfg.qk_scale_factor, w.inv_freq,
+                                         w.q_buf, L.k_cache, L.v_cache, w.stream);
+                    attn_dec_batch_bf16(w.q_buf, L.k_cache, L.v_cache, w.proj, w.qkvg_rows,
+                                        w.nq_l, w.nkv_l, w.d_bargs, B, L.is_swa, cfg.sliding_window, L.kv_cap,
+                                        w.max_pages, L.is_swa ? nullptr : w.d_page_table,
+                                        w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream);
                 }
+                fq4_gemv(L.o_proj, w.attn_gated, w.nq_l * 128, w.partial[0], H, B, w.stream);
+                sandwich_add_norm(w.partial[0], peer ? peer->partial[0] : nullptr,
+                                  w.resid, L.post_attn_norm, cfg.post_norm_eps,
+                                  L.pre_ffn_norm, cfg.rms_norm_eps, w.xn, B, H, w.stream,
+                                  peer ? (w.p2p_ready + 2 * i) : nullptr,
+                                  peer ? (peer->p2p_ready + 2 * i) : nullptr,
+                                  peer ? w.d_args : nullptr);
 
-                cudaGraph_t g = nullptr;
-                CUDA_CHECK(cudaStreamEndCapture(w.stream, &g));
-                CUDA_CHECK(cudaGraphInstantiate(&w.dec_graph[mode], g, nullptr, nullptr, 0));
-                CUDA_CHECK(cudaGraphDestroy(g));
-                if (mode == 1) w.dec_graph_topk = k_use;
-            });
-        }
+                fq4_gemv_glu(L.mlp_gate, L.mlp_up, w.xn, H, w.mlp_act, w.i_l, B, w.stream);
+                fq4_gemv(L.mlp_down, w.mlp_act, w.i_l, w.partial[1], H, B, w.stream);
+                const bf16* next_w = (i + 1 < cfg.layers) ? w.layers[i + 1].in_norm : w.final_norm;
+                sandwich_add_norm(w.partial[1], peer ? peer->partial[1] : nullptr,
+                                  w.resid, L.post_ffn_norm, cfg.post_norm_eps,
+                                  next_w, cfg.rms_norm_eps, w.xn, B, H, w.stream,
+                                  peer ? (w.p2p_ready + 2 * i + 1) : nullptr,
+                                  peer ? (peer->p2p_ready + 2 * i + 1) : nullptr,
+                                  peer ? w.d_args : nullptr);
+            }
 
-        const uint32_t step_seq = (ng == 2 && p2p) ? next_ar_seq() : 0;
+            fq4_gemv(w.lm_head, w.xn, H, w.logits, w.v_l, B, w.stream);
+            logits_softcap(w.logits, (size_t)B * w.v_l, cfg.output_multiplier, cfg.final_logit_softcapping, w.stream);
+            if (mode == 0) {
+                argmax_local_rows(w.logits, w.v_l, w.v_b, B, w.d_argmax, w.stream);
+                CUDA_CHECK(cudaMemcpyAsync(w.h_argmax_pin, w.d_argmax, B * sizeof(ValIdx),
+                                           cudaMemcpyDeviceToHost, w.stream));
+            } else {
+                topk_local_rows(w.logits, w.v_l, w.v_b, B, k_use, w.d_topk_tmp, w.d_topk_out, w.stream);
+                CUDA_CHECK(cudaMemcpyAsync(w.h_topk_pin, w.d_topk_out, (size_t)B * k_use * sizeof(ValIdx),
+                                           cudaMemcpyDeviceToHost, w.stream));
+            }
+        };
+
+        const uint32_t step_seq = (ng == 2 && dev_p2p) ? next_ar_seq() : 0;
         for (int r = 0; r < ng; r++) {
             Worker& w = *workers[r];
-            w.h_args->tok = tok;
-            w.h_args->pos = pos;
+            w.h_bargs->seq = step_seq;
             w.h_args->seq = step_seq;
+            for (int i = 0; i < B; i++) {
+                const int s = slot_ids[i];
+                w.h_bargs->tok[i] = slots[s].last_tok;
+                w.h_bargs->slot[i] = s;
+                w.h_bargs->pos[i] = (int)slots[s].cached_ids.size();
+            }
         }
-        for (int r = 0; r < ng; r++) {
-            Worker& w = *workers[r];
-            CUDA_CHECK(cudaSetDevice(w.dev));
-            CUDA_CHECK(cudaGraphLaunch(w.dec_graph[mode], w.stream));
-        }
-        for (int r = 0; r < ng; r++) {
-            Worker& w = *workers[r];
-            CUDA_CHECK(cudaSetDevice(w.dev));
-            CUDA_CHECK(cudaStreamSynchronize(w.stream));
-            if (mode == 0) w.h_argmax = *w.h_argmax_pin;
-            else std::memcpy(w.h_topk, w.h_topk_pin, k_use * sizeof(ValIdx));
+
+        if (can_graph) {
+            if (!workers[0]->batch_graph[B][mode]) {
+                run_all([&](int r) {
+                    Worker& w = *workers[r];
+                    CUDA_CHECK(cudaStreamBeginCapture(w.stream, cudaStreamCaptureModeThreadLocal));
+                    record_body(r);
+                    cudaGraph_t g = nullptr;
+                    CUDA_CHECK(cudaStreamEndCapture(w.stream, &g));
+                    CUDA_CHECK(cudaGraphInstantiate(&w.batch_graph[B][mode], g, nullptr, nullptr, 0));
+                    CUDA_CHECK(cudaGraphDestroy(g));
+                    w.batch_graph_topk[B] = k_use;
+                });
+            }
+            for (int r = 0; r < ng; r++) {
+                Worker& w = *workers[r];
+                CUDA_CHECK(cudaSetDevice(w.dev));
+                CUDA_CHECK(cudaGraphLaunch(w.batch_graph[B][mode], w.stream));
+            }
+            for (int r = 0; r < ng; r++) {
+                Worker& w = *workers[r];
+                CUDA_CHECK(cudaSetDevice(w.dev));
+                CUDA_CHECK(cudaStreamSynchronize(w.stream));
+                if (mode == 0) std::memcpy(w.h_argmax, w.h_argmax_pin, B * sizeof(ValIdx));
+                else std::memcpy(w.h_topk, w.h_topk_pin, (size_t)B * k_use * sizeof(ValIdx));
+            }
+        } else {
+            // Eager fallback (host barrier if !dev_p2p or profiling)
+            auto wall_t0 = std::chrono::steady_clock::now();
+            run_all([&](int r) {
+                Worker& w = *workers[r];
+                if (ng == 1 || dev_p2p) {
+                    record_body(r);
+                    CUDA_CHECK(cudaStreamSynchronize(w.stream));
+                    if (mode == 0) std::memcpy(w.h_argmax, w.h_argmax_pin, B * sizeof(ValIdx));
+                    else std::memcpy(w.h_topk, w.h_topk_pin, (size_t)B * k_use * sizeof(ValIdx));
+                } else {
+                    // Non-P2P fallback: step each slot serially via forward_chunk
+                    for (int i = 0; i < B; i++) {
+                        // handled outside run_all below
+                    }
+                }
+            });
+            if (ng == 2 && !dev_p2p) {
+                for (int i = 0; i < B; i++) {
+                    const int s = slot_ids[i];
+                    const int t = slots[s].last_tok;
+                    forward_chunk(cfg, p2p, s, &t, 1, (int)slots[s].cached_ids.size(), true, nullptr);
+                    for (int r = 0; r < ng; r++) {
+                        if (mode == 0) workers[r]->h_argmax[i] = workers[r]->h_argmax[0];
+                        else std::memcpy(workers[r]->h_topk + i * k_use, workers[r]->h_topk, k_use * sizeof(ValIdx));
+                    }
+                }
+            }
+            if (prof) {
+                prof->wall_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_t0).count();
+                prof->steps++;
+            }
         }
     }
 
     // Fused CUDA-graphed DFlash-2 Draft (B tokens) + Target Verify (B tokens) + Context Inject
-    // Appends accepted tokens (1..B) to `cached_ids` and `spec_queue`, returns first emitted token.
-    int spec_step(const Config& cfg, bool p2p, int anchor_tok, int pos, std::vector<int>& cached_ids) {
+    // Appends accepted tokens (1..B) to `slots[slot].cached_ids` and `spec_queue`, returns first emitted token.
+    int spec_step(const Config& cfg, bool p2p, int slot, int anchor_tok, int pos) {
         const int ng = (int)workers.size();
         const int H = cfg.hidden;
         const int B = draft_B;
         const int M = B - 1;
-        const bool need_cap = (!workers[0]->dfl.spec_graph) || (workers[0]->dfl.spec_graph_B != B);
+        const bool need_cap = (!workers[0]->dfl.spec_graph) ||
+                              (workers[0]->dfl.spec_graph_B != B) ||
+                              (workers[0]->dfl.spec_graph_slot != slot);
 
         if (need_cap) {
             run_all([&](int r) {
@@ -1241,22 +1482,26 @@ struct Engine::Impl {
 
                 for (int i = 0; i < cfg.layers; i++) {
                     LayerW& L = w.layers[i];
+                    const int* pt = w.d_page_table + (size_t)slot * w.max_pages;
+                    const size_t swa_off = (size_t)slot * L.kv_cap;
                     fq4_gemv(L.qkvg, w.xn, H, w.proj, w.qkvg_rows, B, w.stream);
                     if (L.k_q4) {
                         attn_prep_q4_d128(w.proj, w.qkvg_rows, w.nq_l, w.nkv_l,
                                           0, B, cfg.rms_norm_eps, cfg.qk_scale_factor,
-                                          w.q_buf, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta, w.stream, &w.d_args->pos);
+                                          w.q_buf, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta, w.stream, &w.d_args->pos, pt);
                         attn_dec_q4_d128(w.q_buf, L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta,
                                          w.proj, w.qkvg_rows, w.nq_l, w.nkv_l, 0, B, cfg.sliding_window,
-                                         w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream, &w.d_args->pos);
+                                         w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream, &w.d_args->pos, pt);
                     } else {
                         attn_prep_d128(w.proj, w.qkvg_rows, w.nq_l, w.nkv_l,
                                        0, B, L.is_swa, cfg.sliding_window, L.kv_cap,
                                        cfg.rms_norm_eps, cfg.qk_scale_factor, w.inv_freq,
-                                       w.q_buf, L.k_cache, L.v_cache, w.stream, &w.d_args->pos);
+                                       w.q_buf, L.k_cache, L.v_cache, w.stream, &w.d_args->pos,
+                                       L.is_swa ? nullptr : pt, swa_off);
                         attn_dec_d128(w.q_buf, L.k_cache, L.v_cache, w.proj, w.qkvg_rows,
                                       w.nq_l, w.nkv_l, 0, B, L.is_swa, cfg.sliding_window, L.kv_cap,
-                                      w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream, &w.d_args->pos);
+                                      w.dec_part_o, w.dec_part_ml, w.attn_gated, w.stream, &w.d_args->pos,
+                                      L.is_swa ? nullptr : pt, swa_off);
                     }
                     fq4_gemv(L.o_proj, w.attn_gated, w.nq_l * 128, w.partial[0], H, B, w.stream);
                     sandwich_add_norm(w.partial[0], peer ? peer->partial[0] : nullptr,
@@ -1299,6 +1544,7 @@ struct Engine::Impl {
                 CUDA_CHECK(cudaGraphInstantiate(&d.spec_graph, g, nullptr, nullptr, 0));
                 CUDA_CHECK(cudaGraphDestroy(g));
                 d.spec_graph_B = B;
+                d.spec_graph_slot = slot;
             });
         }
 
@@ -1349,12 +1595,14 @@ struct Engine::Impl {
         spec_stats.accepted += (uint64_t)acc;
         spec_stats.emitted += (uint64_t)(acc + 1);
 
-        // Commit accepted tokens to cached_ids & queue emitted predictions
-        for (int j = 0; j <= acc; j++) cached_ids.push_back(draft[j]);
+        // Commit accepted tokens to slot cached_ids & queue emitted predictions
+        SlotState& S = slots[slot];
+        for (int j = 0; j <= acc; j++) S.cached_ids.push_back(draft[j]);
         spec_queue.clear();
         for (int j = 0; j <= acc; j++) spec_queue.push_back(tgt[j]);
         spec_qpos = 1;  // returning spec_queue[0] now
-        last_tok = tgt[acc];
+        S.last_tok = tgt[acc];
+        dfl_synced_pos = (int)S.cached_ids.size();
 
         // Asynchronously inject accepted rows (0..acc) into drafter context KV ring!
         for (int r = 0; r < ng; r++) {
@@ -1366,29 +1614,37 @@ struct Engine::Impl {
         return spec_queue[0];
     }
 
-    int pick_token() {
+    int pick_token_row(int slot, int row_idx, bool topk_fetched, int k_fetched) {
         const int ng = (int)workers.size();
-        if (samp.temperature <= 0.0f) {
+        SlotState& S = slots[slot];
+        if (!topk_fetched) {
             ValIdx best = {-FLT_MAX, 0};
             for (int r = 0; r < ng; r++) {
-                const ValIdx& c = workers[r]->h_argmax;
+                const ValIdx& c = workers[r]->h_argmax[row_idx];
+                if (c.val > best.val || (c.val == best.val && c.idx < best.idx)) best = c;
+            }
+            return best.idx;
+        }
+        if (S.samp.temperature <= 0.0f) {
+            ValIdx best = {-FLT_MAX, 0};
+            for (int r = 0; r < ng; r++) {
+                const ValIdx& c = workers[r]->h_topk[(size_t)row_idx * k_fetched];
                 if (c.val > best.val || (c.val == best.val && c.idx < best.idx)) best = c;
             }
             return best.idx;
         }
 
-        // Merge top-K across ranks, apply penalties, temperature, top_k, min_p, top_p
-        int k_use = (samp.top_k > 0 && samp.top_k <= kTopKMax) ? samp.top_k : kTopKMax;
         std::vector<ValIdx> cands;
-        cands.reserve(ng * k_use);
+        cands.reserve(ng * k_fetched);
         for (int r = 0; r < ng; r++) {
-            for (int j = 0; j < k_use; j++) {
-                ValIdx v = workers[r]->h_topk[j];
+            const ValIdx* base = workers[r]->h_topk + (size_t)row_idx * k_fetched;
+            for (int j = 0; j < k_fetched; j++) {
+                ValIdx v = base[j];
                 if (v.idx >= 0) {
-                    if (samp.presence_penalty != 0.f || samp.frequency_penalty != 0.f) {
-                        auto it = rep_counts.find(v.idx);
-                        if (it != rep_counts.end() && it->second > 0) {
-                            v.val -= samp.frequency_penalty * it->second + samp.presence_penalty;
+                    if (S.samp.presence_penalty != 0.f || S.samp.frequency_penalty != 0.f) {
+                        auto it = S.rep_counts.find(v.idx);
+                        if (it != S.rep_counts.end() && it->second > 0) {
+                            v.val -= S.samp.frequency_penalty * it->second + S.samp.presence_penalty;
                         }
                     }
                     cands.push_back(v);
@@ -1398,11 +1654,11 @@ struct Engine::Impl {
         std::sort(cands.begin(), cands.end(), [](const ValIdx& a, const ValIdx& b) {
             return (a.val != b.val) ? (a.val > b.val) : (a.idx < b.idx);
         });
-        if (samp.top_k > 0 && (int)cands.size() > samp.top_k) cands.resize(samp.top_k);
+        if (S.samp.top_k > 0 && (int)cands.size() > S.samp.top_k) cands.resize(S.samp.top_k);
         if (cands.empty()) return 0;
 
         float max_l = cands[0].val;
-        float inv_t = 1.0f / samp.temperature;
+        float inv_t = 1.0f / S.samp.temperature;
         std::vector<float> probs(cands.size());
         double sum = 0.0;
         for (size_t i = 0; i < cands.size(); i++) {
@@ -1413,23 +1669,20 @@ struct Engine::Impl {
         if (sum <= 0.0) return cands[0].idx;
         for (float& p : probs) p = (float)(p / sum);
 
-        // min_p filter
-        if (samp.min_p > 0.f) {
-            float thresh = probs[0] * samp.min_p;
+        if (S.samp.min_p > 0.f) {
+            float thresh = probs[0] * S.samp.min_p;
             size_t keep = 1;
             while (keep < probs.size() && probs[keep] >= thresh) keep++;
             probs.resize(keep);
             cands.resize(keep);
         }
-
-        // top_p nucleus filter
-        if (samp.top_p > 0.f && samp.top_p < 1.0f) {
+        if (S.samp.top_p > 0.f && S.samp.top_p < 1.0f) {
             float cum = 0.f;
             size_t keep = 0;
             for (size_t i = 0; i < probs.size(); i++) {
                 cum += probs[i];
                 keep = i + 1;
-                if (cum >= samp.top_p) break;
+                if (cum >= S.samp.top_p) break;
             }
             probs.resize(keep);
             cands.resize(keep);
@@ -1438,19 +1691,19 @@ struct Engine::Impl {
         double psum = 0.0;
         for (float p : probs) psum += p;
         std::uniform_real_distribution<double> dist(0.0, psum);
-        double r = dist(rng);
+        double rv = dist(S.rng);
         double acc = 0.0;
         int chosen = cands[0].idx;
         for (size_t i = 0; i < probs.size(); i++) {
             acc += probs[i];
-            if (r <= acc) { chosen = cands[i].idx; break; }
+            if (rv <= acc) { chosen = cands[i].idx; break; }
         }
-        rep_counts[chosen]++;
+        S.rep_counts[chosen]++;
         return chosen;
     }
 };
 
-Engine::Engine(const std::string& model_dir, const std::vector<int>& devices, int max_ctx)
+Engine::Engine(const std::string& model_dir, const std::vector<int>& devices, int max_ctx, int num_slots)
     : cfg_(Config::load(model_dir)), devices_(devices) {
     auto t0 = std::chrono::steady_clock::now();
     if (devices_.empty()) {
@@ -1461,10 +1714,13 @@ Engine::Engine(const std::string& model_dir, const std::vector<int>& devices, in
         for (int i = 0; i < use; i++) devices_.push_back(i);
     }
     const int ng = (int)devices_.size();
-    CHECK(ng == 1 || ng == 2, "glimmer: PoC supports 1 or 2 GPUs (got %d)", ng);
+    CHECK(ng == 1 || ng == 2, "glimmer: supports 1 or 2 GPUs (got %d)", ng);
 
     if (max_ctx <= 0) max_ctx = 131072;
     max_ctx_ = std::min(max_ctx, cfg_.max_pos);
+
+    int use_slots = (num_slots > 0) ? num_slots : env_int("GLIMMER_SLOTS", kMaxSlots);
+    use_slots = std::clamp(use_slots, 1, kMaxSlots);
 
     // Probe P2P between GPU 0 & GPU 1
     p2p_ = false;
@@ -1499,7 +1755,7 @@ Engine::Engine(const std::string& model_dir, const std::vector<int>& devices, in
         st.open(model_dir + "/" + sh);
     }
 
-    impl_ = std::make_unique<Impl>(ng);
+    impl_ = std::make_unique<Impl>(ng, use_slots);
     const int kv4_env = env_int("GLIMMER_KV4", -1);
     const bool use_kv4 = (kv4_env >= 0) ? (kv4_env != 0) : (ng == 1 ? (max_ctx_ > 131072) : (max_ctx_ > 524288));
     for (int r = 0; r < ng; r++) {
@@ -1508,29 +1764,62 @@ Engine::Engine(const std::string& model_dir, const std::vector<int>& devices, in
         impl_->workers[r]->ngpu = ng;
         impl_->workers[r]->cfg = &cfg_;
         impl_->workers[r]->max_ctx = max_ctx_;
+        impl_->workers[r]->num_slots = use_slots;
         impl_->workers[r]->use_kv4 = use_kv4;
     }
     if (ng > 1) impl_->start_threads();
 
+    // Load weights, SWA rings, and workspaces first
     impl_->run_all([&](int r) {
         impl_->workers[r]->init_and_load(st, p2p_);
     });
 
-    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr,
-            "[glimmer] loaded Muse Glimmer 1.5 (FQ4 g256%s) on %d GPU(s) [p2p=%s] in %.2f s: "
-            "weights=%.2f GB/GPU, kv=%.2f GB/GPU (max_ctx=%d, 39 SWA-%d + 13 Global %s)\n",
-            impl_->use_w4a8 ? " + W4A8" : "",
-            ng, p2p_ ? "yes" : "no", dt,
-            impl_->workers[0]->weight_bytes / 1e9,
-            impl_->workers[0]->kv_bytes / 1e9,
-            max_ctx_, cfg_.sliding_window,
-            use_kv4 ? "Q4-g32" : "BF16");
-
+    // Load DFlash-2 before sizing the global KV pool so VRAM budget accounts for it cleanly
     if (const char* draft_env = std::getenv("GLIMMER_DRAFT"); draft_env && draft_env[0]) {
         int b = env_int("GLIMMER_DRAFT_B", 0);
         load_drafter(draft_env, b);
     }
+
+    // Size and allocate the paged Global NoPE KV pool across all GPUs identically
+    const int min_pages = (max_ctx_ + kKvPageSize - 1) / kKvPageSize;
+    int pool_pages = min_pages;
+    if (use_slots > 1) {
+        const int n_glb = cfg_.layers - (int)std::count(cfg_.is_swa.begin(), cfg_.is_swa.end(), true);
+        const int nkv_l = impl_->workers[0]->nkv_l;
+        const size_t bytes_per_page = (size_t)n_glb * 2 * kKvPageSize * nkv_l * (use_kv4 ? 80 : 256);
+        const int env_pool_toks = env_int("GLIMMER_POOL_TOKENS", 0);
+        if (env_pool_toks > 0) {
+            pool_pages = std::max(min_pages, (env_pool_toks + kKvPageSize - 1) / kKvPageSize);
+        } else {
+            size_t min_free = SIZE_MAX;
+            for (int r = 0; r < ng; r++) {
+                CUDA_CHECK(cudaSetDevice(devices_[r]));
+                size_t fb = 0, tb = 0;
+                CUDA_CHECK(cudaMemGetInfo(&fb, &tb));
+                min_free = std::min(min_free, fb);
+            }
+            const size_t reserve = impl_->drafter_loaded ? (size_t)(1.5e9) : (size_t)(2.2e9);
+            const size_t avail = (min_free > reserve) ? (min_free - reserve) : 0;
+            const int max_fit = (int)(avail / bytes_per_page);
+            const int cap_pages = use_slots * min_pages;
+            pool_pages = std::max(min_pages, std::min(max_fit, cap_pages));
+        }
+    }
+    impl_->run_all([&](int r) {
+        impl_->workers[r]->alloc_global_kv_pool(pool_pages);
+    });
+    impl_->init_page_pool(pool_pages, min_pages);
+
+    double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    fprintf(stderr,
+            "[glimmer] loaded Muse Glimmer 1.5 (FQ4 g256%s) on %d GPU(s) [p2p=%s] in %.2f s: "
+            "weights=%.2f GB/GPU, kv=%.2f GB/GPU (slots=%d, max_ctx=%d, pool=%lld tok, 39 SWA-%d + 13 Global %s)\n",
+            impl_->use_w4a8 ? " + W4A8" : "",
+            ng, p2p_ ? "yes" : "no", dt,
+            impl_->workers[0]->weight_bytes / 1e9,
+            impl_->workers[0]->kv_bytes / 1e9,
+            use_slots, max_ctx_, (long long)pool_pages * kKvPageSize,
+            cfg_.sliding_window, use_kv4 ? "Q4-g32" : "BF16");
 }
 
 Engine::~Engine() = default;
@@ -1557,6 +1846,8 @@ void Engine::load_drafter(const std::string& draft_dir, int block_size) {
     });
     impl_->drafter_loaded = true;
     impl_->draft_B = use_B;
+    impl_->dfl_owner_slot = -1;
+    impl_->dfl_synced_pos = 0;
     impl_->spec_queue.clear();
     impl_->spec_qpos = 0;
     impl_->spec_stats = {};
@@ -1573,6 +1864,30 @@ bool Engine::has_drafter() const { return impl_->drafter_loaded; }
 int Engine::draft_block_size() const { return impl_->draft_B; }
 SpecStats Engine::spec_stats() const { return impl_->spec_stats; }
 void Engine::reset_spec_stats() { impl_->spec_stats = {}; }
+int Engine::num_slots() const { return impl_->num_slots; }
+int64_t Engine::pool_tokens() const { return (int64_t)impl_->total_pages * kKvPageSize; }
+
+int Engine::can_admit(int n) const {
+    if (n <= 0 || n > max_ctx_) return 0;
+    bool has_idle = false;
+    int avail_pages = (int)impl_->free_pages.size();
+    for (int i = 0; i < impl_->num_slots; i++) {
+        const SlotState& S = impl_->slots[i];
+        if (!S.active && !S.prefilling) {
+            has_idle = true;
+            avail_pages += (int)S.pages.size();
+        }
+    }
+    if (!has_idle) return 0;
+    const int need = (n + kKvPageSize - 1) / kKvPageSize;
+    return (avail_pages >= need) ? 1 : 0;
+}
+
+void Engine::set_limit(int slot, int tokens) {
+    if (slot >= 0 && slot < impl_->num_slots) {
+        impl_->slots[slot].limit_remaining = tokens;
+    }
+}
 
 void StageProfile::print(const char* tag) const {
     if (steps <= 0) return;
@@ -1599,35 +1914,56 @@ void StageProfile::print(const char* tag) const {
            "WALL_TOTAL", wall, sum, wall - sum);
 }
 
-void Engine::set_profile(StageProfile* prof) {
-    impl_->prof = prof;
-}
+void Engine::set_profile(StageProfile* prof) { impl_->prof = prof; }
 
 void Engine::set_sampling(const SamplingCfg& s) {
-    impl_->samp = s;
-    impl_->rng.seed(s.seed ? s.seed : 42);
-    impl_->rep_counts.clear();
+    impl_->pending_samp = s;
+    if (impl_->cur_slot >= 0 && impl_->cur_slot < impl_->num_slots) {
+        SlotState& S = impl_->slots[impl_->cur_slot];
+        S.samp = s;
+        S.rng.seed(s.seed ? s.seed : 42);
+        S.rep_counts.clear();
+    }
 }
 
 void Engine::set_penalty(float presence, float frequency, const int* seed, int n) {
-    impl_->samp.presence_penalty = presence;
-    impl_->samp.frequency_penalty = frequency;
-    impl_->rep_counts.clear();
-    if (seed && n > 0) {
-        for (int i = 0; i < n; i++) impl_->rep_counts[seed[i]] = 1;
+    impl_->pending_samp.presence_penalty = presence;
+    impl_->pending_samp.frequency_penalty = frequency;
+    if (impl_->cur_slot >= 0 && impl_->cur_slot < impl_->num_slots) {
+        SlotState& S = impl_->slots[impl_->cur_slot];
+        S.samp.presence_penalty = presence;
+        S.samp.frequency_penalty = frequency;
+        S.rep_counts.clear();
+        if (seed && n > 0) {
+            for (int i = 0; i < n; i++) S.rep_counts[seed[i]] = 1;
+        }
     }
 }
 
 void Engine::reset() {
-    cached_ids_.clear();
-    impl_->pf_active = false;
-    impl_->pf_ids.clear();
-    impl_->pf_pos = 0;
-    impl_->pf_target = 0;
-    impl_->last_tok = -1;
+    impl_->active_prefills.clear();
+    for (int i = 0; i < impl_->num_slots; i++) {
+        impl_->release_slot_pages(i);
+        SlotState& S = impl_->slots[i];
+        S.active = false;
+        S.prefilling = false;
+        S.prio = 0;
+        S.affinity = 0;
+        S.last_use = 0;
+        S.pf_ids.clear();
+        S.pf_pos = S.pf_target = S.pf_reused = S.pf_copied = 0;
+        S.pf_first_tok = -1;
+        S.last_tok = -1;
+        S.limit_remaining = -1;
+    }
+    impl_->cur_slot = 0;
+    impl_->dfl_owner_slot = -1;
+    impl_->dfl_synced_pos = 0;
     impl_->spec_queue.clear();
     impl_->spec_qpos = 0;
     last_reused_ = 0;
+    last_copied_ = 0;
+    last_slot_ = 0;
     if (impl_->drafter_loaded) {
         for (auto& wp : impl_->workers) {
             CUDA_CHECK(cudaSetDevice(wp->dev));
@@ -1636,123 +1972,387 @@ void Engine::reset() {
     }
 }
 
-int Engine::start_begin(const int* ids, int n) {
-    if (n <= 0) return -2;
+int Engine::cached_len() const {
+    if (impl_->cur_slot >= 0 && impl_->cur_slot < impl_->num_slots) {
+        return (int)impl_->slots[impl_->cur_slot].cached_ids.size();
+    }
+    return 0;
+}
+
+void Engine::set_concurrent(bool on) { impl_->concurrent = on; }
+
+void Engine::resume(int slot) {
+    if (slot >= 0 && slot < impl_->num_slots) {
+        if (impl_->cur_slot != slot) {
+            impl_->spec_queue.clear();
+            impl_->spec_qpos = 0;
+        }
+        impl_->cur_slot = slot;
+    }
+}
+
+void Engine::release(int slot) {
+    if (slot < 0 || slot >= impl_->num_slots) return;
+    SlotState& S = impl_->slots[slot];
+    S.active = false;
+    S.prefilling = false;
+    S.last_use = ++impl_->tick;
+    S.limit_remaining = -1;
+    auto& ap = impl_->active_prefills;
+    ap.erase(std::remove(ap.begin(), ap.end(), slot), ap.end());
+    if (impl_->cur_slot == slot) {
+        impl_->spec_queue.clear();
+        impl_->spec_qpos = 0;
+    }
+}
+
+int Engine::probe_cached(const int* ids, int n) const {
+    if (!ids || n <= 1) return 0;
+    int best = 0;
+    for (int i = 0; i < impl_->num_slots; i++) {
+        const SlotState& S = impl_->slots[i];
+        int lcp = Impl::safe_lcp(S.cached_ids, ids, n, cfg_.sliding_window);
+        if (lcp > best) best = lcp;
+    }
+    return best;
+}
+
+void Engine::set_prio(int slot, int prio) {
+    if (slot >= 0 && slot < impl_->num_slots) {
+        impl_->slots[slot].prio = prio;
+    }
+}
+
+int Engine::num_pinned() const {
+    int c = 0;
+    for (const auto& S : impl_->slots) if (S.prio >= 2) c++;
+    return c;
+}
+
+void Engine::slot_info(int slot, long long out[7]) const {
+    if (slot < 0 || slot >= impl_->num_slots) {
+        for (int i = 0; i < 7; i++) out[i] = 0;
+        return;
+    }
+    const SlotState& S = impl_->slots[slot];
+    out[0] = S.pages.empty() ? 0LL : (long long)S.pages[0] * kKvPageSize;
+    out[1] = (long long)S.pages.size() * kKvPageSize;
+    out[2] = (long long)S.cached_ids.size();
+    out[3] = (S.active || S.prefilling) ? 1LL : 0LL;
+    out[4] = (long long)S.last_use;
+    out[5] = (long long)S.prio;
+    out[6] = 0LL;
+}
+
+void Engine::pool_counters(long long out[6]) const {
+    out[0] = impl_->grow_count;
+    out[1] = 0LL;
+    out[2] = impl_->evict_count;
+    out[3] = 0LL;
+    out[4] = 0LL;
+    out[5] = 0LL;
+}
+
+int Engine::start_begin(const int* ids, int n, uint64_t affinity, int /*hint*/) {
+    if (!ids || n <= 0) return -2;
     if (n >= max_ctx_) return -3;
     for (int i = 0; i < n; i++) {
         if (ids[i] < 0 || ids[i] >= cfg_.vocab) return -2;
     }
 
-    // Safe prefix reuse accounting for SWA circular ring wrap-around:
-    int match = 0;
-    int lim = std::min((int)cached_ids_.size(), n);
-    while (match < lim && cached_ids_[match] == ids[match]) match++;
-    // Always re-run at least the final prompt token so we get fresh logits
-    if (match == n && match > 0) match--;
-
-    // If cached_ids_ exceeded sliding_window and we diverged before the end, SWA rings
-    // were overwritten by later tokens -> safest is to reset reuse to 0.
-    int reuse = match;
-    if ((int)cached_ids_.size() > cfg_.sliding_window && match < (int)cached_ids_.size()) {
-        reuse = 0;
+    if (!impl_->concurrent) {
+        for (int i = 0; i < impl_->num_slots; i++) {
+            impl_->slots[i].active = false;
+            impl_->slots[i].prefilling = false;
+        }
+        impl_->active_prefills.clear();
     }
 
-    last_reused_ = reuse;
-    impl_->pf_ids.assign(ids, ids + n);
-    impl_->pf_pos = reuse;
-    impl_->pf_target = n;
-    impl_->pf_active = true;
-    impl_->pf_first_tok = -1;
-    impl_->spec_queue.clear();
-    impl_->spec_qpos = 0;
-    impl_->rep_counts.clear();
-    cached_ids_.assign(ids, ids + reuse);
-    if (impl_->drafter_loaded) {
-        for (auto& wp : impl_->workers) {
-            CUDA_CHECK(cudaSetDevice(wp->dev));
-            dfl_ring_inval(wp->dfl.ring_tag, reuse, wp->stream);
+    int pick = -1;
+    int best_lcp = -1;
+    for (int i = 0; i < impl_->num_slots; i++) {
+        const SlotState& S = impl_->slots[i];
+        if (S.active || S.prefilling) continue;
+        int lcp = Impl::safe_lcp(S.cached_ids, ids, n, cfg_.sliding_window);
+        if (pick < 0) {
+            pick = i; best_lcp = lcp;
+        } else {
+            const SlotState& P = impl_->slots[pick];
+            bool better = false;
+            if (lcp != best_lcp) {
+                better = (lcp > best_lcp);
+            } else if (lcp == 0) {
+                bool i_empty = S.cached_ids.empty();
+                bool p_empty = P.cached_ids.empty();
+                if (i_empty != p_empty) better = i_empty;
+                else if (S.prio != P.prio) better = (S.prio < P.prio);
+                else better = (S.last_use < P.last_use);
+            } else {
+                if ((S.affinity == affinity) != (P.affinity == affinity)) better = (S.affinity == affinity);
+                else better = (S.last_use > P.last_use);
+            }
+            if (better) { pick = i; best_lcp = lcp; }
         }
     }
-    return 0;  // slot 0
+    if (pick < 0) return -1;
+
+    int donor = -1;
+    int donor_lcp = best_lcp;
+    for (int i = 0; i < impl_->num_slots; i++) {
+        if (i == pick) continue;
+        const SlotState& D = impl_->slots[i];
+        if (D.prefilling || D.cached_ids.empty()) continue;
+        int lcp = Impl::safe_lcp(D.cached_ids, ids, n, cfg_.sliding_window);
+        if (lcp > donor_lcp + 32) {
+            donor = i;
+            donor_lcp = lcp;
+        }
+    }
+
+    SlotState& S = impl_->slots[pick];
+    int reuse = best_lcp;
+    int copied = 0;
+
+    if (donor >= 0) {
+        impl_->trim_excess_pages(pick, 0);
+        if (!impl_->alloc_pages_for_slot(pick, n)) return -1;
+        const int copy_pages = (donor_lcp + kKvPageSize - 1) / kKvPageSize;
+        const int swa_cap = cfg_.sliding_window + kDflMaxBlock;
+        const int swa_rows = std::min((int)impl_->slots[donor].cached_ids.size(), swa_cap);
+        impl_->run_all([&](int r) {
+            impl_->workers[r]->copy_prefix_kv(donor, pick, copy_pages, swa_rows);
+        });
+        reuse = donor_lcp;
+        copied = donor_lcp;
+    } else {
+        if (reuse == 0) impl_->trim_excess_pages(pick, 0);
+        if (!impl_->alloc_pages_for_slot(pick, n)) return -1;
+    }
+
+    const int active_before = impl_->count_active_slots();
+    S.active = true;
+    S.prefilling = true;
+    S.prio = 1;
+    S.affinity = affinity;
+    S.last_use = ++impl_->tick;
+    S.pf_ids.assign(ids, ids + n);
+    S.pf_pos = reuse;
+    S.pf_target = n;
+    S.pf_reused = reuse;
+    S.pf_copied = copied;
+    S.pf_first_tok = -1;
+    S.last_tok = -1;
+    S.limit_remaining = -1;
+    S.samp = impl_->pending_samp;
+    S.rng.seed(S.samp.seed ? S.samp.seed : 42);
+    S.rep_counts.clear();
+    S.cached_ids.assign(ids, ids + reuse);
+
+    impl_->cur_slot = pick;
+    impl_->active_prefills.push_back(pick);
+    impl_->spec_queue.clear();
+    impl_->spec_qpos = 0;
+
+    if (impl_->drafter_loaded) {
+        if (active_before == 0 && copied == 0) {
+            impl_->dfl_owner_slot = pick;
+            impl_->dfl_synced_pos = reuse;
+            for (auto& wp : impl_->workers) {
+                CUDA_CHECK(cudaSetDevice(wp->dev));
+                dfl_ring_inval(wp->dfl.ring_tag, reuse, wp->stream);
+            }
+        } else if (impl_->dfl_owner_slot == pick) {
+            impl_->dfl_owner_slot = -1;
+        }
+    }
+    return pick;
 }
 
-int Engine::prefill_more(int budget) {
-    if (!impl_->pf_active) return 1;
-    int rem = impl_->pf_target - impl_->pf_pos;
+int Engine::prefill_more_slot(int slot, int budget) {
+    if (slot < 0 || slot >= impl_->num_slots) return 1;
+    SlotState& S = impl_->slots[slot];
+    if (!S.prefilling) return 1;
+    int rem = S.pf_target - S.pf_pos;
     if (rem <= 0) return 1;
     int take = std::min({rem, std::max(1, budget), impl_->pf_chunk});
-    bool last = (impl_->pf_pos + take == impl_->pf_target);
-    impl_->forward_chunk(cfg_, p2p_, impl_->pf_ids.data() + impl_->pf_pos, take, impl_->pf_pos, last, nullptr);
-    cached_ids_.insert(cached_ids_.end(),
-                       impl_->pf_ids.begin() + impl_->pf_pos,
-                       impl_->pf_ids.begin() + impl_->pf_pos + take);
-    impl_->pf_pos += take;
+    bool last = (S.pf_pos + take == S.pf_target);
+    impl_->forward_chunk(cfg_, p2p_, slot, S.pf_ids.data() + S.pf_pos, take, S.pf_pos, last, nullptr);
+    S.cached_ids.insert(S.cached_ids.end(),
+                        S.pf_ids.begin() + S.pf_pos,
+                        S.pf_ids.begin() + S.pf_pos + take);
+    S.pf_pos += take;
     if (last) {
-        impl_->pf_first_tok = impl_->pick_token();
-        impl_->last_tok = impl_->pf_first_tok;
-        impl_->pf_active = false;
+        const bool sampled = (S.samp.temperature > 0.0f);
+        const int k_use = (S.samp.top_k > 0 && S.samp.top_k <= kTopKMax) ? S.samp.top_k : kTopKMax;
+        S.pf_first_tok = impl_->pick_token_row(slot, 0, sampled, k_use);
+        S.last_tok = S.pf_first_tok;
+        S.prefilling = false;
+        auto& ap = impl_->active_prefills;
+        ap.erase(std::remove(ap.begin(), ap.end(), slot), ap.end());
+        if (slot == impl_->dfl_owner_slot) impl_->dfl_synced_pos = (int)S.cached_ids.size();
         return 1;
     }
     return 0;
 }
 
-int Engine::start_finish() {
-    while (impl_->pf_active) prefill_more(impl_->pf_chunk);
-    return impl_->pf_first_tok;
+int Engine::prefill_more(int budget) {
+    if (impl_->active_prefills.empty()) return 1;
+    return prefill_more_slot(impl_->active_prefills.back(), budget);
 }
 
-int Engine::prefill_pos() const {
-    return impl_->pf_active ? impl_->pf_pos : -1;
+int Engine::start_finish_slot(int slot) {
+    if (slot < 0 || slot >= impl_->num_slots) return -2;
+    SlotState& S = impl_->slots[slot];
+    while (S.prefilling) prefill_more_slot(slot, impl_->pf_chunk);
+    last_reused_ = S.pf_reused;
+    last_copied_ = S.pf_copied;
+    last_slot_ = slot;
+    impl_->cur_slot = slot;
+    return S.pf_first_tok;
+}
+
+int Engine::start_finish() {
+    int slot = impl_->active_prefills.empty() ? impl_->cur_slot : impl_->active_prefills.back();
+    return start_finish_slot(slot);
+}
+
+int Engine::prefill_pos(int slot) const {
+    if (slot < 0) slot = impl_->active_prefills.empty() ? -1 : impl_->active_prefills.back();
+    if (slot < 0 || slot >= impl_->num_slots) return -1;
+    const SlotState& S = impl_->slots[slot];
+    return S.prefilling ? S.pf_pos : -1;
 }
 
 int Engine::num_prefills() const {
-    return impl_->pf_active ? 1 : 0;
+    return (int)impl_->active_prefills.size();
 }
 
-void Engine::prefill_cancel() {
-    impl_->pf_active = false;
+void Engine::prefill_cancel(int slot) {
+    if (slot < 0) slot = impl_->active_prefills.empty() ? -1 : impl_->active_prefills.back();
+    if (slot < 0 || slot >= impl_->num_slots) return;
+    SlotState& S = impl_->slots[slot];
+    S.prefilling = false;
+    auto& ap = impl_->active_prefills;
+    ap.erase(std::remove(ap.begin(), ap.end(), slot), ap.end());
 }
 
-int Engine::start(const int* ids, int n, DebugDump* dbg) {
+int Engine::start(const int* ids, int n, DebugDump* dbg, uint64_t affinity, int hint) {
     if (dbg) {
-        // Fresh forward pass for exact reference dump (no prefix reuse)
         reset();
         CHECK(n > 0 && n <= kGlimmerChunk, "glimmer: debug dump requires 1 <= n <= %d", kGlimmerChunk);
-        impl_->forward_chunk(cfg_, p2p_, ids, n, 0, true, dbg);
-        cached_ids_.assign(ids, ids + n);
-        int tok = impl_->pick_token();
-        impl_->last_tok = tok;
+        CHECK(impl_->alloc_pages_for_slot(0, n), "glimmer: OOM allocating debug pages");
+        SlotState& S = impl_->slots[0];
+        S.active = true;
+        S.samp = impl_->pending_samp;
+        S.rng.seed(S.samp.seed ? S.samp.seed : 42);
+        S.rep_counts.clear();
+        impl_->cur_slot = 0;
+        impl_->forward_chunk(cfg_, p2p_, 0, ids, n, 0, true, dbg);
+        S.cached_ids.assign(ids, ids + n);
+        const bool sampled = (S.samp.temperature > 0.0f);
+        const int k_use = (S.samp.top_k > 0 && S.samp.top_k <= kTopKMax) ? S.samp.top_k : kTopKMax;
+        int tok = impl_->pick_token_row(0, 0, sampled, k_use);
+        S.last_tok = tok;
+        last_reused_ = 0;
+        last_copied_ = 0;
+        last_slot_ = 0;
         return tok;
     }
-    int rc = start_begin(ids, n);
-    if (rc < 0) return rc;
-    return start_finish();
+    int slot = start_begin(ids, n, affinity, hint);
+    if (slot < 0) return slot;
+    return start_finish_slot(slot);
 }
 
 int Engine::step() {
+    const int slot = impl_->cur_slot;
+    if (slot < 0 || slot >= impl_->num_slots) return -1;
     if (impl_->spec_qpos < impl_->spec_queue.size()) {
         return impl_->spec_queue[impl_->spec_qpos++];
     }
-    if (impl_->last_tok < 0) return -1;
-    int pos = (int)cached_ids_.size();
+    SlotState& S = impl_->slots[slot];
+    if (S.last_tok < 0) return -1;
+    const int pos = (int)S.cached_ids.size();
     if (pos >= max_ctx_) return -1;
-    int in_tok = impl_->last_tok;
+    const int in_tok = S.last_tok;
     const int ng = (int)impl_->workers.size();
 
-    if (impl_->drafter_loaded && impl_->samp.temperature <= 0.0f && !impl_->prof &&
-        (ng == 1 || (p2p_ && impl_->use_p2p_bar)) && pos + impl_->draft_B < max_ctx_) {
-        return impl_->spec_step(cfg_, p2p_, in_tok, pos, cached_ids_);
+    if (impl_->drafter_loaded && slot == impl_->dfl_owner_slot && pos == impl_->dfl_synced_pos &&
+        S.samp.temperature <= 0.0f && !impl_->prof &&
+        (ng == 1 || (p2p_ && impl_->use_p2p_bar)) && pos + impl_->draft_B < max_ctx_ &&
+        impl_->alloc_pages_for_slot(slot, pos + impl_->draft_B)) {
+        return impl_->spec_step(cfg_, p2p_, slot, in_tok, pos);
     }
 
+    if (!impl_->alloc_pages_for_slot(slot, pos + 1)) return -1;
+    if (slot == impl_->dfl_owner_slot) impl_->dfl_owner_slot = -1;
+
+    const bool sampled = (S.samp.temperature > 0.0f);
     if (impl_->use_graph && !impl_->prof && (ng == 1 || (p2p_ && impl_->use_p2p_bar))) {
-        impl_->decode_step_graphed(cfg_, p2p_, in_tok, pos);
+        impl_->decode_batch_step(cfg_, p2p_, &slot, 1, sampled);
+        S.cached_ids.push_back(in_tok);
+        int next_tok = impl_->pick_token_row(slot, 0, sampled, kTopKMax);
+        S.last_tok = next_tok;
+        return next_tok;
     } else {
-        impl_->forward_chunk(cfg_, p2p_, &in_tok, 1, pos, true, nullptr);
+        impl_->forward_chunk(cfg_, p2p_, slot, &in_tok, 1, pos, true, nullptr);
+        S.cached_ids.push_back(in_tok);
+        const int k_use = (S.samp.top_k > 0 && S.samp.top_k <= kTopKMax) ? S.samp.top_k : kTopKMax;
+        int next_tok = impl_->pick_token_row(slot, 0, sampled, k_use);
+        S.last_tok = next_tok;
+        return next_tok;
     }
-    cached_ids_.push_back(in_tok);
-    int next_tok = impl_->pick_token();
-    impl_->last_tok = next_tok;
-    return next_tok;
+}
+
+void Engine::step_batch(const int* slot_ids, int n, int* out, int* cnt) {
+    if (!slot_ids || n <= 0) return;
+    if (n > kMaxSlots) n = kMaxSlots;
+    for (int i = 0; i < n; i++) cnt[i] = 0;
+
+    if (n == 1) {
+        resume(slot_ids[0]);
+        int tok = step();
+        if (tok >= 0) {
+            out[0] = tok;
+            cnt[0] = 1;
+        }
+        return;
+    }
+
+    int run_slots[kMaxSlots];
+    int run_orig[kMaxSlots];
+    int B = 0;
+    bool any_sampled = false;
+    for (int i = 0; i < n; i++) {
+        const int s = slot_ids[i];
+        if (s < 0 || s >= impl_->num_slots) continue;
+        SlotState& S = impl_->slots[s];
+        if (S.last_tok < 0) continue;
+        const int pos = (int)S.cached_ids.size();
+        if (pos >= max_ctx_) continue;
+        if (!impl_->alloc_pages_for_slot(s, pos + 1)) continue;
+        if (s == impl_->dfl_owner_slot) impl_->dfl_owner_slot = -1;
+        if (S.samp.temperature > 0.0f) any_sampled = true;
+        run_slots[B] = s;
+        run_orig[B] = i;
+        B++;
+    }
+    if (B == 0) return;
+
+    impl_->spec_queue.clear();
+    impl_->spec_qpos = 0;
+
+    impl_->decode_batch_step(cfg_, p2p_, run_slots, B, any_sampled);
+
+    for (int b = 0; b < B; b++) {
+        const int s = run_slots[b];
+        const int orig = run_orig[b];
+        SlotState& S = impl_->slots[s];
+        S.cached_ids.push_back(S.last_tok);
+        int next_tok = impl_->pick_token_row(s, b, any_sampled, kTopKMax);
+        S.last_tok = next_tok;
+        out[orig * 64] = next_tok;
+        cnt[orig] = 1;
+    }
 }
 
 }  // namespace glimmer

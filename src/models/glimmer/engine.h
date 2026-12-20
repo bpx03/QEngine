@@ -54,7 +54,8 @@ struct SpecStats {
 
 class Engine {
 public:
-    Engine(const std::string& model_dir, const std::vector<int>& devices, int max_ctx);
+    // num_slots: >0 explicit, 0 = GLIMMER_SLOTS env (default 32), 1 = single-slot CLI default
+    Engine(const std::string& model_dir, const std::vector<int>& devices, int max_ctx, int num_slots = 1);
     ~Engine();
 
     // Load DFlash-2 speculative drafter (optional; block_size in 2..16, 0 = config default 16)
@@ -69,27 +70,49 @@ public:
     int vocab_size() const { return cfg_.vocab; }
     int ngpu() const { return (int)devices_.size(); }
     bool p2p_enabled() const { return p2p_; }
+    int num_slots() const;
+    int64_t pool_tokens() const;
+    int can_admit(int n) const;
+    void set_limit(int slot, int tokens);
 
     void set_sampling(const SamplingCfg& s);
     void set_penalty(float presence, float frequency, const int* seed, int n);
     void set_profile(StageProfile* prof);
 
     // Synchronous prefill + first token (Tier 0)
-    int start(const int* ids, int n, DebugDump* dbg = nullptr);
+    int start(const int* ids, int n, DebugDump* dbg = nullptr, uint64_t affinity = 0, int hint = 0);
 
-    // Chunked prefill (Tier 2)
-    int start_begin(const int* ids, int n);
-    int prefill_more(int budget);  // returns 1 when done, 0 if more chunks remain
-    int start_finish();
-    int prefill_pos() const;
+    // Chunked prefill (Tier 2, multi-slot aware)
+    int start_begin(const int* ids, int n, uint64_t affinity = 0, int hint = 0);
+    int prefill_more(int budget);                   // newest prefill
+    int prefill_more_slot(int slot, int budget);    // specific slot
+    int start_finish();                             // newest prefill
+    int start_finish_slot(int slot);                // specific slot
+    int prefill_pos(int slot = -1) const;
     int num_prefills() const;
-    void prefill_cancel();
+    void prefill_cancel(int slot = -1);
 
-    // Decode one token (returns next token id, or < 0 on context overflow)
-    int step();
+    // Tier 3: Concurrent batched decode
+    void set_concurrent(bool on);
+    void resume(int slot);
+    int step();  // single-slot step (current slot; returns next token id or < 0)
+    void step_batch(const int* slots, int n, int* out, int* cnt);
+    void release(int slot);
+
+    // Tier 4: Prefix cache bookkeeping
+    int probe_cached(const int* ids, int n) const;
+    void set_prio(int slot, int prio);
+    int num_pinned() const;
+    int last_copied() const { return last_copied_; }
+    int last_from_archive() const { return 0; }
+
+    // Tier 6: Monitoring
+    void slot_info(int slot, long long out[7]) const;
+    void pool_counters(long long out[6]) const;
 
     int last_reused() const { return last_reused_; }
-    int cached_len() const { return (int)cached_ids_.size(); }
+    int last_slot() const { return last_slot_; }
+    int cached_len() const;
     void reset();
 
 private:
@@ -100,7 +123,8 @@ private:
     int max_ctx_ = 0;
     bool p2p_ = false;
     int last_reused_ = 0;
-    std::vector<int> cached_ids_;
+    int last_copied_ = 0;
+    int last_slot_ = 0;
 };
 
 }  // namespace glimmer

@@ -172,10 +172,22 @@ inline void rmsnorm_plus1(const float* x, const bf16* w, int m, int H, float eps
     k_rmsnorm_plus1<<<m, 256, 0, st>>>(x, w, H, eps, out);
 }
 
-// Device-side per-step arguments for CUDA-graphed decode / verify
+// Device-side per-step arguments for CUDA-graphed decode / verify / batched decode
+constexpr int kMaxSlots = 32;
+constexpr int kKvPageSize = 64;
+constexpr int kKvPageShift = 6;
+constexpr int kKvPageMask = 63;
+
 struct DecodeArgs {
     int tok;
     int pos;
+    uint32_t seq;
+};
+
+struct BatchArgs {
+    int tok[kMaxSlots];
+    int slot[kMaxSlots];
+    int pos[kMaxSlots];
     uint32_t seq;
 };
 
@@ -698,17 +710,21 @@ inline void fq4_gemv(const FQ4& w, const bf16* x, int ldx, float* y, int ldy, in
         }
         return;
     }
-    // m = 2..16: use fused BF16 Tensor Core MMA skinny GEMM
+    // m = 2..32: use fused BF16 Tensor Core MMA skinny GEMM
     const int bx = (w.n + 63) / 64;
     const int ng = w.k >> 8;
     const int sk = (bx <= 256 && ng >= 8) ? 4 : 1;
     if (sk > 1) {
         CUDA_CHECK(cudaMemsetAsync(y, 0, (size_t)m * ldy * sizeof(float), st));
-        if (m <= 8) k_fq4_mma_64r_sk<1, true><<<dim3(bx, sk), 128, 0, st>>>(w.q, w.meta, w.n, w.k, x, ldx, y, ldy, m);
-        else        k_fq4_mma_64r_sk<2, true><<<dim3(bx, sk), 128, 0, st>>>(w.q, w.meta, w.n, w.k, x, ldx, y, ldy, m);
+        if (m <= 8)       k_fq4_mma_64r_sk<1, true><<<dim3(bx, sk), 128, 0, st>>>(w.q, w.meta, w.n, w.k, x, ldx, y, ldy, m);
+        else if (m <= 16) k_fq4_mma_64r_sk<2, true><<<dim3(bx, sk), 128, 0, st>>>(w.q, w.meta, w.n, w.k, x, ldx, y, ldy, m);
+        else if (m <= 24) k_fq4_mma_64r_sk<3, true><<<dim3(bx, sk), 128, 0, st>>>(w.q, w.meta, w.n, w.k, x, ldx, y, ldy, m);
+        else              k_fq4_mma_64r_sk<4, true><<<dim3(bx, sk), 128, 0, st>>>(w.q, w.meta, w.n, w.k, x, ldx, y, ldy, m);
     } else {
-        if (m <= 8) k_fq4_mma_64r_sk<1, false><<<bx, 128, 0, st>>>(w.q, w.meta, w.n, w.k, x, ldx, y, ldy, m);
-        else        k_fq4_mma_64r_sk<2, false><<<bx, 128, 0, st>>>(w.q, w.meta, w.n, w.k, x, ldx, y, ldy, m);
+        if (m <= 8)       k_fq4_mma_64r_sk<1, false><<<bx, 128, 0, st>>>(w.q, w.meta, w.n, w.k, x, ldx, y, ldy, m);
+        else if (m <= 16) k_fq4_mma_64r_sk<2, false><<<bx, 128, 0, st>>>(w.q, w.meta, w.n, w.k, x, ldx, y, ldy, m);
+        else if (m <= 24) k_fq4_mma_64r_sk<3, false><<<bx, 128, 0, st>>>(w.q, w.meta, w.n, w.k, x, ldx, y, ldy, m);
+        else              k_fq4_mma_64r_sk<4, false><<<bx, 128, 0, st>>>(w.q, w.meta, w.n, w.k, x, ldx, y, ldy, m);
     }
 }
 
@@ -952,8 +968,10 @@ inline void fq4_gemv_glu(const FQ4& wg, const FQ4& wu, const bf16* x, int ldx,
         return;
     }
     const int blocks = (wg.n + 31) / 32;
-    if (m <= 8) k_fq4_mma_glu_32r<1><<<blocks, 128, 0, st>>>(wg.q, wg.meta, wu.q, wu.meta, wg.n, wg.k, x, ldx, out, ldo, m);
-    else        k_fq4_mma_glu_32r<2><<<blocks, 128, 0, st>>>(wg.q, wg.meta, wu.q, wu.meta, wg.n, wg.k, x, ldx, out, ldo, m);
+    if (m <= 8)       k_fq4_mma_glu_32r<1><<<blocks, 128, 0, st>>>(wg.q, wg.meta, wu.q, wu.meta, wg.n, wg.k, x, ldx, out, ldo, m);
+    else if (m <= 16) k_fq4_mma_glu_32r<2><<<blocks, 128, 0, st>>>(wg.q, wg.meta, wu.q, wu.meta, wg.n, wg.k, x, ldx, out, ldo, m);
+    else if (m <= 24) k_fq4_mma_glu_32r<3><<<blocks, 128, 0, st>>>(wg.q, wg.meta, wu.q, wu.meta, wg.n, wg.k, x, ldx, out, ldo, m);
+    else              k_fq4_mma_glu_32r<4><<<blocks, 128, 0, st>>>(wg.q, wg.meta, wu.q, wu.meta, wg.n, wg.k, x, ldx, out, ldo, m);
 }
 
 // ---------------------------------------------------------------------------
@@ -1028,7 +1046,9 @@ __global__ void __launch_bounds__(128) k_attn_prep_d128(
     const double* __restrict__ inv_freq,  // [64] (null if !is_swa)
     bf16* __restrict__ q_buf,
     bf16* __restrict__ k_cache,
-    bf16* __restrict__ v_cache) {
+    bf16* __restrict__ v_cache,
+    const int* __restrict__ page_table,
+    size_t swa_row_off) {
     const int mi = blockIdx.x;
     const int h_idx = blockIdx.y;  // 0..nq_l-1 = Q, nq_l..nq_l+nkv_l-1 = K (+ copies V)
     const int d = threadIdx.x;     // 0..127
@@ -1069,8 +1089,10 @@ __global__ void __launch_bounds__(128) k_attn_prep_d128(
             val = (d < 64) ? (sh[pair] * c - sh[pair + 64] * s)
                            : (sh[pair + 64] * c + sh[pair] * s);
         }
-        const int slot = is_swa ? (pos % kv_cap) : pos;
-        const size_t dst_idx = ((size_t)slot * nkv_l + kh) * 128 + d;
+        const size_t slot_row = is_swa
+            ? (swa_row_off + (size_t)(pos % kv_cap))
+            : (page_table ? ((size_t)page_table[pos >> kKvPageShift] * kKvPageSize + (pos & kKvPageMask)) : (size_t)pos);
+        const size_t dst_idx = (slot_row * nkv_l + kh) * 128 + d;
         k_cache[dst_idx] = __float2bfloat16(val);
         v_cache[dst_idx] = __float2bfloat16(row[v_off + d]);
     }
@@ -1080,11 +1102,12 @@ inline void attn_prep_d128(const float* proj, int qkvg_ld, int nq_l, int nkv_l,
                            int pos0, int m, bool is_swa, int swa_win, int kv_cap,
                            float rms_eps, float qk_scale, const double* inv_freq,
                            bf16* q_buf, bf16* k_cache, bf16* v_cache, cudaStream_t st,
-                           const int* d_pos = nullptr) {
+                           const int* d_pos = nullptr, const int* page_table = nullptr,
+                           size_t swa_row_off = 0) {
     dim3 grid(m, nq_l + nkv_l);
     k_attn_prep_d128<<<grid, 128, 0, st>>>(proj, qkvg_ld, nq_l, nkv_l, pos0, d_pos, m,
                                            is_swa, swa_win, kv_cap, rms_eps, qk_scale,
-                                           inv_freq, q_buf, k_cache, v_cache);
+                                           inv_freq, q_buf, k_cache, v_cache, page_table, swa_row_off);
 }
 
 // ---------------------------------------------------------------------------
@@ -1101,7 +1124,9 @@ __global__ void __launch_bounds__(128) k_attn_dec_d128(
     int nq_l, int nkv_l, int pos0, const int* __restrict__ d_pos, int m,
     bool is_swa, int swa_win, int kv_cap, int n_splits,
     float* __restrict__ part_o,   // [m][nq_l][n_splits][128]
-    float* __restrict__ part_ml)  // [m][nq_l][n_splits][2]
+    float* __restrict__ part_ml,  // [m][nq_l][n_splits][2]
+    const int* __restrict__ page_table,
+    size_t swa_row_off)
 {
     const int qh = blockIdx.x;
     const int mi = blockIdx.y;
@@ -1145,8 +1170,10 @@ __global__ void __launch_bounds__(128) k_attn_dec_d128(
     float o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
 
     for (int k = sb + warp; k < se; k += 4) {
-        const int slot = is_swa ? (k % kv_cap) : k;
-        const size_t base = ((size_t)slot * nkv_l + kh) * 128 + lane * 4;
+        const size_t slot_row = is_swa
+            ? (swa_row_off + (size_t)(k % kv_cap))
+            : (page_table ? ((size_t)page_table[k >> kKvPageShift] * kKvPageSize + (k & kKvPageMask)) : (size_t)k);
+        const size_t base = (slot_row * nkv_l + kh) * 128 + lane * 4;
         const uint2 kraw = *reinterpret_cast<const uint2*>(k_cache + base);
         const uint2 vraw = *reinterpret_cast<const uint2*>(v_cache + base);
         const bf162* kp = reinterpret_cast<const bf162*>(&kraw);
@@ -1212,7 +1239,9 @@ __global__ void __launch_bounds__(256) k_attn_verify_d128(
     int nq_l, int nkv_l, int pos0, const int* __restrict__ d_pos, int m,
     bool is_swa, int swa_win, int kv_cap, int n_splits,
     float* __restrict__ part_o,   // [m][nq_l][n_splits][128]
-    float* __restrict__ part_ml)  // [m][nq_l][n_splits][2]
+    float* __restrict__ part_ml,  // [m][nq_l][n_splits][2]
+    const int* __restrict__ page_table,
+    size_t swa_row_off)
 {
     const int qh = blockIdx.x;
     const int sp = blockIdx.y;
@@ -1267,8 +1296,10 @@ __global__ void __launch_bounds__(256) k_attn_verify_d128(
             const int r = idx >> 4;
             const int c = (idx & 15) << 3;
             const int k = k0 + r;
-            const int slot = is_swa ? (k % kv_cap) : k;
-            const size_t base = ((size_t)slot * nkv_l + kh) * 128 + c;
+            const size_t slot_row = is_swa
+                ? (swa_row_off + (size_t)(k % kv_cap))
+                : (page_table ? ((size_t)page_table[k >> kKvPageShift] * kKvPageSize + (k & kKvPageMask)) : (size_t)k);
+            const size_t base = (slot_row * nkv_l + kh) * 128 + c;
             *reinterpret_cast<uint4*>(&sk[r][c]) = *reinterpret_cast<const uint4*>(k_cache + base);
             *reinterpret_cast<uint4*>(&sv[r][c]) = *reinterpret_cast<const uint4*>(v_cache + base);
         }
@@ -1368,7 +1399,8 @@ inline void attn_dec_d128(const bf16* q_buf, const bf16* k_cache, const bf16* v_
                           int nq_l, int nkv_l, int pos0, int m,
                           bool is_swa, int swa_win, int kv_cap,
                           float* part_o, float* part_ml, bf16* out, cudaStream_t st,
-                          const int* d_pos = nullptr) {
+                          const int* d_pos = nullptr, const int* page_table = nullptr,
+                          size_t swa_row_off = 0) {
     int n_splits = kDecAttnMaxSplits;
     if (!d_pos) {
         const int max_k = is_swa ? min(pos0 + m, swa_win + m) : (pos0 + m);
@@ -1379,15 +1411,18 @@ inline void attn_dec_d128(const bf16* q_buf, const bf16* k_cache, const bf16* v_
     if (m == 1) {
         dim3 g1(nq_l, 1, n_splits);
         k_attn_dec_d128<<<g1, 128, 0, st>>>(q_buf, k_cache, v_cache, nq_l, nkv_l, pos0, d_pos, 1,
-                                            is_swa, swa_win, kv_cap, n_splits, part_o, part_ml);
+                                            is_swa, swa_win, kv_cap, n_splits, part_o, part_ml,
+                                            page_table, swa_row_off);
     } else if (m <= 8) {
         dim3 g1(nq_l, n_splits);
         k_attn_verify_d128<1><<<g1, 256, 0, st>>>(q_buf, k_cache, v_cache, nq_l, nkv_l, pos0, d_pos, m,
-                                                  is_swa, swa_win, kv_cap, n_splits, part_o, part_ml);
+                                                  is_swa, swa_win, kv_cap, n_splits, part_o, part_ml,
+                                                  page_table, swa_row_off);
     } else {
         dim3 g1(nq_l, n_splits);
         k_attn_verify_d128<2><<<g1, 256, 0, st>>>(q_buf, k_cache, v_cache, nq_l, nkv_l, pos0, d_pos, m,
-                                                  is_swa, swa_win, kv_cap, n_splits, part_o, part_ml);
+                                                  is_swa, swa_win, kv_cap, n_splits, part_o, part_ml,
+                                                  page_table, swa_row_off);
     }
     dim3 g2(nq_l, m);
     k_attn_dec_comb_gate_d128<<<g2, 128, 0, st>>>(part_o, part_ml, proj, qkvg_ld, nq_l,
@@ -1407,7 +1442,9 @@ __global__ void __launch_bounds__(128) k_attn_prefill_d128(
     const float* __restrict__ proj, int qkvg_ld,
     int nq_l, int nkv_l, int pos0, int m,
     bool is_swa, int swa_win, int kv_cap,
-    bf16* __restrict__ out) {
+    bf16* __restrict__ out,
+    const int* __restrict__ page_table,
+    size_t swa_row_off) {
     const int qh = blockIdx.x;
     const int q_blk = blockIdx.y * 64;
     if (q_blk >= m) return;
@@ -1460,14 +1497,17 @@ __global__ void __launch_bounds__(128) k_attn_prefill_d128(
 
     for (int k0 = k_start; k0 < k_end; k0 += 32) {
         const int tend = min(32, k_end - k0);
+        // For Global NoPE (!is_swa), k_start == 0 so k0 is a multiple of 32 and all 32 rows share 1 64-tok page!
+        const size_t glb_tile_base = (!is_swa && page_table)
+            ? ((size_t)page_table[k0 >> kKvPageShift] * kKvPageSize + (k0 & kKvPageMask))
+            : (size_t)k0;
         for (int idx = tid; idx < 32 * 16; idx += 128) {
             const int r = idx >> 4;
             const int c = (idx & 15) << 3;
             uint4 v = make_uint4(0, 0, 0, 0);
             if (r < tend) {
-                const int k = k0 + r;
-                const int slot = is_swa ? (k % kv_cap) : k;
-                v = *reinterpret_cast<const uint4*>(k_cache + ((size_t)slot * nkv_l + kh) * 128 + c);
+                const size_t slot_row = is_swa ? (swa_row_off + (size_t)((k0 + r) % kv_cap)) : (glb_tile_base + r);
+                v = *reinterpret_cast<const uint4*>(k_cache + (slot_row * nkv_l + kh) * 128 + c);
             }
             *reinterpret_cast<uint4*>(&kv_sm.sK[r][c]) = v;
         }
@@ -1502,9 +1542,8 @@ __global__ void __launch_bounds__(128) k_attn_prefill_d128(
             const int c = (idx & 15) << 3;
             uint4 v = make_uint4(0, 0, 0, 0);
             if (r < tend) {
-                const int k = k0 + r;
-                const int slot = is_swa ? (k % kv_cap) : k;
-                v = *reinterpret_cast<const uint4*>(v_cache + ((size_t)slot * nkv_l + kh) * 128 + c);
+                const size_t slot_row = is_swa ? (swa_row_off + (size_t)((k0 + r) % kv_cap)) : (glb_tile_base + r);
+                v = *reinterpret_cast<const uint4*>(v_cache + (slot_row * nkv_l + kh) * 128 + c);
             }
             const bf16* vp = reinterpret_cast<const bf16*>(&v);
 #pragma unroll
@@ -1625,10 +1664,12 @@ __global__ void __launch_bounds__(128) k_attn_prefill_d128(
 inline void attn_prefill_d128(const bf16* q_buf, const bf16* k_cache, const bf16* v_cache,
                               const float* proj, int qkvg_ld,
                               int nq_l, int nkv_l, int pos0, int m,
-                              bool is_swa, int swa_win, int kv_cap, bf16* out, cudaStream_t st) {
+                              bool is_swa, int swa_win, int kv_cap, bf16* out, cudaStream_t st,
+                              const int* page_table = nullptr, size_t swa_row_off = 0) {
     dim3 grid(nq_l, (m + 63) / 64);
     k_attn_prefill_d128<<<grid, 128, 0, st>>>(
-        q_buf, k_cache, v_cache, proj, qkvg_ld, nq_l, nkv_l, pos0, m, is_swa, swa_win, kv_cap, out);
+        q_buf, k_cache, v_cache, proj, qkvg_ld, nq_l, nkv_l, pos0, m, is_swa, swa_win, kv_cap, out,
+        page_table, swa_row_off);
 }
 
 // ---------------------------------------------------------------------------
@@ -2291,7 +2332,8 @@ __global__ void __launch_bounds__(128) k_attn_prep_q4_d128(
     float rms_eps, float qk_scale,
     bf16* __restrict__ q_buf,
     uint16_t* __restrict__ k_q4, __half2* __restrict__ k_meta,
-    uint16_t* __restrict__ v_q4, __half2* __restrict__ v_meta) {
+    uint16_t* __restrict__ v_q4, __half2* __restrict__ v_meta,
+    const int* __restrict__ page_table) {
     const int mi = blockIdx.x;
     const int h_idx = blockIdx.y;
     const int d = threadIdx.x;  // 0..127 = warp*32 + lane
@@ -2311,7 +2353,10 @@ __global__ void __launch_bounds__(128) k_attn_prep_q4_d128(
         float kval = row[k_off + d];
         float r = rsqrtf(block_sum_f(kval * kval) / 128.f + rms_eps);
         kval *= r;
-        const size_t head_idx = (size_t)pos * nkv_l + kh;
+        const size_t phys_row = page_table
+            ? ((size_t)page_table[pos >> kKvPageShift] * kKvPageSize + (pos & kKvPageMask))
+            : (size_t)pos;
+        const size_t head_idx = phys_row * nkv_l + kh;
         kv4_quant_store_warp(kval, k_q4 + head_idx * 32, k_meta + head_idx * 4, warp, lane);
         kv4_quant_store_warp(row[v_off + d], v_q4 + head_idx * 32, v_meta + head_idx * 4, warp, lane);
     }
@@ -2321,10 +2366,10 @@ inline void attn_prep_q4_d128(const float* proj, int qkvg_ld, int nq_l, int nkv_
                               int pos0, int m, float rms_eps, float qk_scale,
                               bf16* q_buf, uint16_t* k_q4, __half2* k_meta,
                               uint16_t* v_q4, __half2* v_meta, cudaStream_t st,
-                              const int* d_pos = nullptr) {
+                              const int* d_pos = nullptr, const int* page_table = nullptr) {
     dim3 grid(m, nq_l + nkv_l);
     k_attn_prep_q4_d128<<<grid, 128, 0, st>>>(proj, qkvg_ld, nq_l, nkv_l, pos0, d_pos, m,
-                                              rms_eps, qk_scale, q_buf, k_q4, k_meta, v_q4, v_meta);
+                                              rms_eps, qk_scale, q_buf, k_q4, k_meta, v_q4, v_meta, page_table);
 }
 
 __global__ void __launch_bounds__(128) k_attn_dec_q4_d128(
@@ -2332,7 +2377,8 @@ __global__ void __launch_bounds__(128) k_attn_dec_q4_d128(
     const uint16_t* __restrict__ k_q4, const __half2* __restrict__ k_meta,
     const uint16_t* __restrict__ v_q4, const __half2* __restrict__ v_meta,
     int nq_l, int nkv_l, int pos0, const int* __restrict__ d_pos, int n_splits,
-    float* __restrict__ part_o, float* __restrict__ part_ml) {
+    float* __restrict__ part_o, float* __restrict__ part_ml,
+    const int* __restrict__ page_table) {
     const int qh = blockIdx.x;
     const int sp = blockIdx.z;
     const int warp = threadIdx.x >> 5;
@@ -2365,7 +2411,10 @@ __global__ void __launch_bounds__(128) k_attn_dec_q4_d128(
     float o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
 
     for (int k = sb + warp; k < se; k += 4) {
-        const size_t hi = (size_t)k * nkv_l + kh;
+        const size_t phys_row = page_table
+            ? ((size_t)page_table[k >> kKvPageShift] * kKvPageSize + (k & kKvPageMask))
+            : (size_t)k;
+        const size_t hi = phys_row * nkv_l + kh;
         const uint32_t kp = (uint32_t)__ldg(k_q4 + hi * 32 + lane);
         const float2 km = __half22float2(__ldg(k_meta + hi * 4 + g));
         const float ksc = km.x, kos = km.x * km.y;
@@ -2420,7 +2469,8 @@ __global__ void __launch_bounds__(256) k_attn_verify_q4_d128(
     const uint16_t* __restrict__ k_q4, const __half2* __restrict__ k_meta,
     const uint16_t* __restrict__ v_q4, const __half2* __restrict__ v_meta,
     int nq_l, int nkv_l, int pos0, const int* __restrict__ d_pos, int m, int n_splits,
-    float* __restrict__ part_o, float* __restrict__ part_ml) {
+    float* __restrict__ part_o, float* __restrict__ part_ml,
+    const int* __restrict__ page_table) {
     const int qh = blockIdx.x;
     const int sp = blockIdx.y;
     const int tid = threadIdx.x;
@@ -2470,7 +2520,11 @@ __global__ void __launch_bounds__(256) k_attn_verify_q4_d128(
             const int r = idx >> 5;
             const int l = idx & 31;
             const int g = l >> 3;
-            const size_t hi = (size_t)(k0 + r) * nkv_l + kh;
+            const int k = k0 + r;
+            const size_t phys_row = page_table
+                ? ((size_t)page_table[k >> kKvPageShift] * kKvPageSize + (k & kKvPageMask))
+                : (size_t)k;
+            const size_t hi = phys_row * nkv_l + kh;
             const uint32_t kp = (uint32_t)__ldg(k_q4 + hi * 32 + l);
             const float2 km = __half22float2(__ldg(k_meta + hi * 4 + g));
             const float ksc = km.x, kos = km.x * km.y;
@@ -2547,7 +2601,7 @@ inline void attn_dec_q4_d128(const bf16* q_buf,
                              const float* proj, int qkvg_ld,
                              int nq_l, int nkv_l, int pos0, int m, int swa_win,
                              float* part_o, float* part_ml, bf16* out, cudaStream_t st,
-                             const int* d_pos = nullptr) {
+                             const int* d_pos = nullptr, const int* page_table = nullptr) {
     int n_splits = kDecAttnMaxSplits;
     if (!d_pos) {
         n_splits = (pos0 + m + 63) / 64;
@@ -2557,15 +2611,15 @@ inline void attn_dec_q4_d128(const bf16* q_buf,
     if (m == 1) {
         dim3 g1(nq_l, 1, n_splits);
         k_attn_dec_q4_d128<<<g1, 128, 0, st>>>(q_buf, k_q4, k_meta, v_q4, v_meta,
-                                               nq_l, nkv_l, pos0, d_pos, n_splits, part_o, part_ml);
+                                               nq_l, nkv_l, pos0, d_pos, n_splits, part_o, part_ml, page_table);
     } else if (m <= 8) {
         dim3 g1(nq_l, n_splits);
         k_attn_verify_q4_d128<1><<<g1, 256, 0, st>>>(q_buf, k_q4, k_meta, v_q4, v_meta,
-                                                     nq_l, nkv_l, pos0, d_pos, m, n_splits, part_o, part_ml);
+                                                     nq_l, nkv_l, pos0, d_pos, m, n_splits, part_o, part_ml, page_table);
     } else {
         dim3 g1(nq_l, n_splits);
         k_attn_verify_q4_d128<2><<<g1, 256, 0, st>>>(q_buf, k_q4, k_meta, v_q4, v_meta,
-                                                     nq_l, nkv_l, pos0, d_pos, m, n_splits, part_o, part_ml);
+                                                     nq_l, nkv_l, pos0, d_pos, m, n_splits, part_o, part_ml, page_table);
     }
     dim3 g2(nq_l, m);
     k_attn_dec_comb_gate_d128<<<g2, 128, 0, st>>>(part_o, part_ml, proj, qkvg_ld, nq_l,
@@ -2577,7 +2631,8 @@ __global__ void __launch_bounds__(128) k_attn_prefill_q4_d128(
     const uint16_t* __restrict__ k_q4, const __half2* __restrict__ k_meta,
     const uint16_t* __restrict__ v_q4, const __half2* __restrict__ v_meta,
     const float* __restrict__ proj, int qkvg_ld,
-    int nq_l, int nkv_l, int pos0, int m, bf16* __restrict__ out) {
+    int nq_l, int nkv_l, int pos0, int m, bf16* __restrict__ out,
+    const int* __restrict__ page_table) {
     const int qh = blockIdx.x;
     const int q_blk = blockIdx.y * 64;
     if (q_blk >= m) return;
@@ -2624,13 +2679,16 @@ __global__ void __launch_bounds__(128) k_attn_prefill_q4_d128(
 
     for (int k0 = 0; k0 < k_end; k0 += 32) {
         const int tend = min(32, k_end - k0);
+        const size_t glb_tile_base = page_table
+            ? ((size_t)page_table[k0 >> kKvPageShift] * kKvPageSize + (k0 & kKvPageMask))
+            : (size_t)k0;
         for (int idx = tid; idx < 32 * 32; idx += 128) {
             const int r = idx >> 5;
             const int l = idx & 31;
             bf162 b01 = __floats2bfloat162_rn(0.f, 0.f);
             bf162 b23 = __floats2bfloat162_rn(0.f, 0.f);
             if (r < tend) {
-                const size_t hi = (size_t)(k0 + r) * nkv_l + kh;
+                const size_t hi = (glb_tile_base + r) * nkv_l + kh;
                 const uint32_t kp = (uint32_t)__ldg(k_q4 + hi * 32 + l);
                 const float2 km = __half22float2(__ldg(k_meta + hi * 4 + (l >> 3)));
                 const float ksc = km.x, kos = km.x * km.y;
@@ -2673,7 +2731,7 @@ __global__ void __launch_bounds__(128) k_attn_prefill_q4_d128(
             const int l = idx & 31;
             bf16 v0 = __float2bfloat16(0.f), v1 = v0, v2 = v0, v3 = v0;
             if (r < tend) {
-                const size_t hi = (size_t)(k0 + r) * nkv_l + kh;
+                const size_t hi = (glb_tile_base + r) * nkv_l + kh;
                 const uint32_t vp = (uint32_t)__ldg(v_q4 + hi * 32 + l);
                 const float2 vm = __half22float2(__ldg(v_meta + hi * 4 + (l >> 3)));
                 const float vsc = vm.x, vos = vm.x * vm.y;
@@ -2793,10 +2851,543 @@ inline void attn_prefill_q4_d128(const bf16* q_buf,
                                  const uint16_t* k_q4, const __half2* k_meta,
                                  const uint16_t* v_q4, const __half2* v_meta,
                                  const float* proj, int qkvg_ld,
-                                 int nq_l, int nkv_l, int pos0, int m, bf16* out, cudaStream_t st) {
+                                 int nq_l, int nkv_l, int pos0, int m, bf16* out, cudaStream_t st,
+                                 const int* page_table = nullptr) {
     dim3 grid(nq_l, (m + 63) / 64);
     k_attn_prefill_q4_d128<<<grid, 128, 0, st>>>(
-        q_buf, k_q4, k_meta, v_q4, v_meta, proj, qkvg_ld, nq_l, nkv_l, pos0, m, out);
+        q_buf, k_q4, k_meta, v_q4, v_meta, proj, qkvg_ld, nq_l, nkv_l, pos0, m, out, page_table);
+}
+
+// ---------------------------------------------------------------------------
+// 15. Multi-Slot Continuous Batching Kernels (B = 1..32 concurrent slots)
+//     Each row mi in [0..B) addresses its own slot bargs->slot[mi] & bargs->pos[mi]:
+//       - SWA-2048 layers: per-slot ring at slot * swa_cap + (pos % swa_cap)
+//       - Global NoPE layers: paged pool via page_table[slot * max_pages + (pos >> 6)] * 64 + (pos & 63)
+//     Fully device-driven (d_bargs) so static CUDA graphs work for every batch size B = 2..32!
+// ---------------------------------------------------------------------------
+__global__ void __launch_bounds__(128) k_attn_prep_batch_bf16(
+    const float* __restrict__ proj, int qkvg_ld,
+    int nq_l, int nkv_l, const BatchArgs* __restrict__ bargs,
+    bool is_swa, int kv_cap, int max_pages, const int* __restrict__ page_table,
+    float rms_eps, float qk_scale, const double* __restrict__ inv_freq,
+    bf16* __restrict__ q_buf, bf16* __restrict__ k_cache, bf16* __restrict__ v_cache) {
+    const int mi = blockIdx.x;
+    const int h_idx = blockIdx.y;
+    const int d = threadIdx.x;
+    const int s = bargs->slot[mi];
+    const int pos = bargs->pos[mi];
+    const float* row = proj + (size_t)mi * qkvg_ld;
+
+    __shared__ float sh[128];
+    if (h_idx < nq_l) {
+        float val = row[h_idx * 128 + d];
+        float r = rsqrtf(block_sum_f(val * val) / 128.f + rms_eps);
+        val = val * r * qk_scale;
+        if (is_swa) {
+            sh[d] = val;
+            __syncthreads();
+            const int pair = (d < 64) ? d : (d - 64);
+            float sn, cs;
+            sincosf((float)((double)pos * inv_freq[pair]), &sn, &cs);
+            val = (d < 64) ? (sh[pair] * cs - sh[pair + 64] * sn)
+                           : (sh[pair + 64] * cs + sh[pair] * sn);
+        }
+        q_buf[((size_t)mi * nq_l + h_idx) * 128 + d] = __float2bfloat16(val);
+    } else {
+        const int kh = h_idx - nq_l;
+        const int k_off = (2 * nq_l + kh) * 128;
+        const int v_off = (2 * nq_l + nkv_l + kh) * 128;
+        float val = row[k_off + d];
+        float r = rsqrtf(block_sum_f(val * val) / 128.f + rms_eps);
+        val *= r;
+        if (is_swa) {
+            sh[d] = val;
+            __syncthreads();
+            const int pair = (d < 64) ? d : (d - 64);
+            float sn, cs;
+            sincosf((float)((double)pos * inv_freq[pair]), &sn, &cs);
+            val = (d < 64) ? (sh[pair] * cs - sh[pair + 64] * sn)
+                           : (sh[pair + 64] * cs + sh[pair] * sn);
+        }
+        const size_t phys_row = is_swa
+            ? ((size_t)s * kv_cap + (size_t)(pos % kv_cap))
+            : ((size_t)page_table[(size_t)s * max_pages + (pos >> kKvPageShift)] * kKvPageSize + (pos & kKvPageMask));
+        const size_t dst_idx = (phys_row * nkv_l + kh) * 128 + d;
+        k_cache[dst_idx] = __float2bfloat16(val);
+        v_cache[dst_idx] = __float2bfloat16(row[v_off + d]);
+    }
+}
+
+__global__ void __launch_bounds__(128) k_attn_prep_batch_q4(
+    const float* __restrict__ proj, int qkvg_ld,
+    int nq_l, int nkv_l, const BatchArgs* __restrict__ bargs,
+    int max_pages, const int* __restrict__ page_table,
+    float rms_eps, float qk_scale, bf16* __restrict__ q_buf,
+    uint16_t* __restrict__ k_q4, __half2* __restrict__ k_meta,
+    uint16_t* __restrict__ v_q4, __half2* __restrict__ v_meta) {
+    const int mi = blockIdx.x;
+    const int h_idx = blockIdx.y;
+    const int d = threadIdx.x;
+    const int warp = d >> 5;
+    const int lane = d & 31;
+    const int s = bargs->slot[mi];
+    const int pos = bargs->pos[mi];
+    const float* row = proj + (size_t)mi * qkvg_ld;
+
+    if (h_idx < nq_l) {
+        float val = row[h_idx * 128 + d];
+        float r = rsqrtf(block_sum_f(val * val) / 128.f + rms_eps);
+        q_buf[((size_t)mi * nq_l + h_idx) * 128 + d] = __float2bfloat16(val * r * qk_scale);
+    } else {
+        const int kh = h_idx - nq_l;
+        const int k_off = (2 * nq_l + kh) * 128;
+        const int v_off = (2 * nq_l + nkv_l + kh) * 128;
+        float kval = row[k_off + d];
+        float r = rsqrtf(block_sum_f(kval * kval) / 128.f + rms_eps);
+        kval *= r;
+        const size_t phys_row = (size_t)page_table[(size_t)s * max_pages + (pos >> kKvPageShift)] * kKvPageSize + (pos & kKvPageMask);
+        const size_t hi = phys_row * nkv_l + kh;
+        kv4_quant_store_warp(kval, k_q4 + hi * 32, k_meta + hi * 4, warp, lane);
+        kv4_quant_store_warp(row[v_off + d], v_q4 + hi * 32, v_meta + hi * 4, warp, lane);
+    }
+}
+
+__global__ void __launch_bounds__(128) k_attn_dec_batch_bf16(
+    const bf16* __restrict__ q_buf,
+    const bf16* __restrict__ k_cache, const bf16* __restrict__ v_cache,
+    int nq_l, int nkv_l, const BatchArgs* __restrict__ bargs,
+    bool is_swa, int swa_win, int kv_cap, int max_pages, const int* __restrict__ page_table,
+    int n_splits, float* __restrict__ part_o, float* __restrict__ part_ml) {
+    const int qh = blockIdx.x;
+    const int mi = blockIdx.y;
+    const int sp = blockIdx.z;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    const int s = bargs->slot[mi];
+    const int qpos = bargs->pos[mi];
+    const int k_hi = qpos + 1;
+    const int k_lo = is_swa ? max(0, k_hi - swa_win) : 0;
+    const int total_k = k_hi - k_lo;
+    const int active_splits = min(n_splits, max(1, (total_k + 63) >> 6));
+    if (sp >= active_splits) return;
+
+    const int per = (total_k + active_splits - 1) / active_splits;
+    const int sb = k_lo + sp * per;
+    const int se = min(k_hi, sb + per);
+    const size_t ml_idx = (((size_t)mi * nq_l + qh) * n_splits + sp) * 2;
+    float* po = part_o + (((size_t)mi * nq_l + qh) * n_splits + sp) * 128;
+    if (sb >= se) {
+        if (threadIdx.x == 0) { part_ml[ml_idx] = -FLT_MAX; part_ml[ml_idx + 1] = 0.f; }
+        return;
+    }
+
+    const int kh = qh / (nq_l / nkv_l);
+    const size_t swa_off = (size_t)s * kv_cap;
+    const int* pt = page_table ? (page_table + (size_t)s * max_pages) : nullptr;
+    const uint2 qraw = *reinterpret_cast<const uint2*>(q_buf + ((size_t)mi * nq_l + qh) * 128 + lane * 4);
+    const bf162* qp = reinterpret_cast<const bf162*>(&qraw);
+    const float2 q01 = __bfloat1622float2(qp[0]);
+    const float2 q23 = __bfloat1622float2(qp[1]);
+
+    constexpr float kScale = 0.08838834764831845f;
+    float mx = -FLT_MAX, l = 0.f;
+    float o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
+
+    for (int k = sb + warp; k < se; k += 4) {
+        const size_t phys_row = is_swa
+            ? (swa_off + (size_t)(k % kv_cap))
+            : ((size_t)pt[k >> kKvPageShift] * kKvPageSize + (k & kKvPageMask));
+        const size_t base = (phys_row * nkv_l + kh) * 128 + lane * 4;
+        const uint2 kraw = *reinterpret_cast<const uint2*>(k_cache + base);
+        const uint2 vraw = *reinterpret_cast<const uint2*>(v_cache + base);
+        const bf162* kp = reinterpret_cast<const bf162*>(&kraw);
+        const bf162* vp = reinterpret_cast<const bf162*>(&vraw);
+        const float2 k01 = __bfloat1622float2(kp[0]);
+        const float2 k23 = __bfloat1622float2(kp[1]);
+        float dot = q01.x * k01.x + q01.y * k01.y + q23.x * k23.x + q23.y * k23.y;
+        dot = warp_sum(dot) * kScale;
+
+        const float mn = fmaxf(mx, dot);
+        const float fa = (mx == -FLT_MAX) ? 0.f : __expf(mx - mn);
+        const float fp = __expf(dot - mn);
+        l = l * fa + fp;
+
+        const float2 v01 = __bfloat1622float2(vp[0]);
+        const float2 v23 = __bfloat1622float2(vp[1]);
+        o0 = o0 * fa + fp * v01.x;
+        o1 = o1 * fa + fp * v01.y;
+        o2 = o2 * fa + fp * v23.x;
+        o3 = o3 * fa + fp * v23.y;
+        mx = mn;
+    }
+
+    __shared__ float sm[4], sl[4], so[4][128];
+    if (lane == 0) { sm[warp] = mx; sl[warp] = l; }
+    so[warp][lane * 4 + 0] = o0;
+    so[warp][lane * 4 + 1] = o1;
+    so[warp][lane * 4 + 2] = o2;
+    so[warp][lane * 4 + 3] = o3;
+    __syncthreads();
+
+    const int d = threadIdx.x;
+    const float M = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+    float L = 0.f, acc = 0.f;
+#pragma unroll
+    for (int w = 0; w < 4; w++) {
+        if (sl[w] > 0.f) {
+            float f = __expf(sm[w] - M);
+            L += sl[w] * f;
+            acc += so[w][d] * f;
+        }
+    }
+    po[d] = acc;
+    if (d == 0) { part_ml[ml_idx] = M; part_ml[ml_idx + 1] = L; }
+}
+
+__global__ void __launch_bounds__(128) k_attn_dec_batch_q4(
+    const bf16* __restrict__ q_buf,
+    const uint16_t* __restrict__ k_q4, const __half2* __restrict__ k_meta,
+    const uint16_t* __restrict__ v_q4, const __half2* __restrict__ v_meta,
+    int nq_l, int nkv_l, const BatchArgs* __restrict__ bargs,
+    int max_pages, const int* __restrict__ page_table,
+    int n_splits, float* __restrict__ part_o, float* __restrict__ part_ml) {
+    const int qh = blockIdx.x;
+    const int mi = blockIdx.y;
+    const int sp = blockIdx.z;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 3;
+
+    const int s = bargs->slot[mi];
+    const int total_k = bargs->pos[mi] + 1;
+    const int active_splits = min(n_splits, max(1, (total_k + 63) >> 6));
+    if (sp >= active_splits) return;
+
+    const int per = (total_k + active_splits - 1) / active_splits;
+    const int sb = sp * per;
+    const int se = min(total_k, sb + per);
+    const size_t ml_idx = (((size_t)mi * nq_l + qh) * n_splits + sp) * 2;
+    float* po = part_o + (((size_t)mi * nq_l + qh) * n_splits + sp) * 128;
+    if (sb >= se) {
+        if (threadIdx.x == 0) { part_ml[ml_idx] = -FLT_MAX; part_ml[ml_idx + 1] = 0.f; }
+        return;
+    }
+
+    const int kh = qh / (nq_l / nkv_l);
+    const int* pt = page_table + (size_t)s * max_pages;
+    const uint2 qraw = *reinterpret_cast<const uint2*>(q_buf + ((size_t)mi * nq_l + qh) * 128 + lane * 4);
+    const bf162* qp = reinterpret_cast<const bf162*>(&qraw);
+    const float2 q01 = __bfloat1622float2(qp[0]);
+    const float2 q23 = __bfloat1622float2(qp[1]);
+
+    constexpr float kScale = 0.08838834764831845f;
+    float mx = -FLT_MAX, l = 0.f;
+    float o0 = 0.f, o1 = 0.f, o2 = 0.f, o3 = 0.f;
+
+    for (int k = sb + warp; k < se; k += 4) {
+        const size_t phys_row = (size_t)pt[k >> kKvPageShift] * kKvPageSize + (k & kKvPageMask);
+        const size_t hi = phys_row * nkv_l + kh;
+        const uint32_t kp = (uint32_t)__ldg(k_q4 + hi * 32 + lane);
+        const float2 km = __half22float2(__ldg(k_meta + hi * 4 + g));
+        const float ksc = km.x, kos = km.x * km.y;
+        const float k0 = fmaf((float)(kp & 15u), ksc, kos);
+        const float k1 = fmaf((float)((kp >> 4) & 15u), ksc, kos);
+        const float k2 = fmaf((float)((kp >> 8) & 15u), ksc, kos);
+        const float k3 = fmaf((float)((kp >> 12) & 15u), ksc, kos);
+        float dot = q01.x * k0 + q01.y * k1 + q23.x * k2 + q23.y * k3;
+        dot = warp_sum(dot) * kScale;
+
+        const float mn = fmaxf(mx, dot);
+        const float fa = (mx == -FLT_MAX) ? 0.f : __expf(mx - mn);
+        const float fp = __expf(dot - mn);
+        l = l * fa + fp;
+
+        const uint32_t vp = (uint32_t)__ldg(v_q4 + hi * 32 + lane);
+        const float2 vm = __half22float2(__ldg(v_meta + hi * 4 + g));
+        const float vsc = vm.x, vos = vm.x * vm.y;
+        o0 = o0 * fa + fp * fmaf((float)(vp & 15u), vsc, vos);
+        o1 = o1 * fa + fp * fmaf((float)((vp >> 4) & 15u), vsc, vos);
+        o2 = o2 * fa + fp * fmaf((float)((vp >> 8) & 15u), vsc, vos);
+        o3 = o3 * fa + fp * fmaf((float)((vp >> 12) & 15u), vsc, vos);
+        mx = mn;
+    }
+
+    __shared__ float sm[4], sl[4], so[4][128];
+    if (lane == 0) { sm[warp] = mx; sl[warp] = l; }
+    so[warp][lane * 4 + 0] = o0;
+    so[warp][lane * 4 + 1] = o1;
+    so[warp][lane * 4 + 2] = o2;
+    so[warp][lane * 4 + 3] = o3;
+    __syncthreads();
+
+    const int d = threadIdx.x;
+    const float M = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+    float L = 0.f, acc = 0.f;
+#pragma unroll
+    for (int w = 0; w < 4; w++) {
+        if (sl[w] > 0.f) {
+            float f = __expf(sm[w] - M);
+            L += sl[w] * f;
+            acc += so[w][d] * f;
+        }
+    }
+    po[d] = acc;
+    if (d == 0) { part_ml[ml_idx] = M; part_ml[ml_idx + 1] = L; }
+}
+
+__global__ void __launch_bounds__(128) k_attn_dec_comb_gate_batch_d128(
+    const float* __restrict__ part_o, const float* __restrict__ part_ml,
+    const float* __restrict__ proj, int qkvg_ld,
+    int nq_l, const BatchArgs* __restrict__ bargs,
+    bool is_swa, int swa_win, int n_splits, bf16* __restrict__ out) {
+    const int qh = blockIdx.x;
+    const int mi = blockIdx.y;
+    const int d = threadIdx.x;
+
+    const int k_hi = bargs->pos[mi] + 1;
+    const int k_lo = is_swa ? max(0, k_hi - swa_win) : 0;
+    const int active_splits = min(n_splits, max(1, (k_hi - k_lo + 63) >> 6));
+
+    const float* ml = part_ml + ((size_t)mi * nq_l + qh) * n_splits * 2;
+    const float* po = part_o + ((size_t)mi * nq_l + qh) * n_splits * 128;
+
+    float M = -FLT_MAX;
+    for (int s = 0; s < active_splits; s++) {
+        if (ml[s * 2 + 1] > 0.f) M = fmaxf(M, ml[s * 2]);
+    }
+    float L = 0.f, acc = 0.f;
+    for (int s = 0; s < active_splits; s++) {
+        const float ls = ml[s * 2 + 1];
+        if (ls > 0.f) {
+            const float f = __expf(ml[s * 2] - M);
+            L += ls * f;
+            acc += po[(size_t)s * 128 + d] * f;
+        }
+    }
+    const float attn_v = (L > 0.f) ? (acc / L) : 0.f;
+    const float gate_v = proj[(size_t)mi * qkvg_ld + (nq_l + qh) * 128 + d];
+    out[(size_t)mi * (nq_l * 128) + qh * 128 + d] = __float2bfloat16(attn_v * sigmoid_f(gate_v));
+}
+
+inline void attn_prep_batch_bf16(const float* proj, int qkvg_ld, int nq_l, int nkv_l,
+                                 const BatchArgs* d_bargs, int B, bool is_swa, int kv_cap,
+                                 int max_pages, const int* page_table, float rms_eps, float qk_scale,
+                                 const double* inv_freq, bf16* q_buf, bf16* k_cache, bf16* v_cache,
+                                 cudaStream_t st) {
+    dim3 grid(B, nq_l + nkv_l);
+    k_attn_prep_batch_bf16<<<grid, 128, 0, st>>>(
+        proj, qkvg_ld, nq_l, nkv_l, d_bargs, is_swa, kv_cap, max_pages, page_table,
+        rms_eps, qk_scale, inv_freq, q_buf, k_cache, v_cache);
+}
+
+inline void attn_prep_batch_q4(const float* proj, int qkvg_ld, int nq_l, int nkv_l,
+                               const BatchArgs* d_bargs, int B, int max_pages, const int* page_table,
+                               float rms_eps, float qk_scale, bf16* q_buf,
+                               uint16_t* k_q4, __half2* k_meta, uint16_t* v_q4, __half2* v_meta,
+                               cudaStream_t st) {
+    dim3 grid(B, nq_l + nkv_l);
+    k_attn_prep_batch_q4<<<grid, 128, 0, st>>>(
+        proj, qkvg_ld, nq_l, nkv_l, d_bargs, max_pages, page_table,
+        rms_eps, qk_scale, q_buf, k_q4, k_meta, v_q4, v_meta);
+}
+
+inline void attn_dec_batch_bf16(const bf16* q_buf, const bf16* k_cache, const bf16* v_cache,
+                                const float* proj, int qkvg_ld, int nq_l, int nkv_l,
+                                const BatchArgs* d_bargs, int B, bool is_swa, int swa_win, int kv_cap,
+                                int max_pages, const int* page_table,
+                                float* part_o, float* part_ml, bf16* out, cudaStream_t st) {
+    const int n_splits = kDecAttnMaxSplits;
+    dim3 g1(nq_l, B, n_splits);
+    k_attn_dec_batch_bf16<<<g1, 128, 0, st>>>(
+        q_buf, k_cache, v_cache, nq_l, nkv_l, d_bargs, is_swa, swa_win, kv_cap,
+        max_pages, page_table, n_splits, part_o, part_ml);
+    dim3 g2(nq_l, B);
+    k_attn_dec_comb_gate_batch_d128<<<g2, 128, 0, st>>>(
+        part_o, part_ml, proj, qkvg_ld, nq_l, d_bargs, is_swa, swa_win, n_splits, out);
+}
+
+inline void attn_dec_batch_q4(const bf16* q_buf,
+                              const uint16_t* k_q4, const __half2* k_meta,
+                              const uint16_t* v_q4, const __half2* v_meta,
+                              const float* proj, int qkvg_ld, int nq_l, int nkv_l,
+                              const BatchArgs* d_bargs, int B, int swa_win,
+                              int max_pages, const int* page_table,
+                              float* part_o, float* part_ml, bf16* out, cudaStream_t st) {
+    const int n_splits = kDecAttnMaxSplits;
+    dim3 g1(nq_l, B, n_splits);
+    k_attn_dec_batch_q4<<<g1, 128, 0, st>>>(
+        q_buf, k_q4, k_meta, v_q4, v_meta, nq_l, nkv_l, d_bargs,
+        max_pages, page_table, n_splits, part_o, part_ml);
+    dim3 g2(nq_l, B);
+    k_attn_dec_comb_gate_batch_d128<<<g2, 128, 0, st>>>(
+        part_o, part_ml, proj, qkvg_ld, nq_l, d_bargs, false, swa_win, n_splits, out);
+}
+
+// Batched multi-row top-K: grid(kTopKBlocks, B) -> grid(1, B)
+__global__ void __launch_bounds__(256) k_topk_rows_pass1(
+    const float* __restrict__ logits, int v_local, int v_off, int K, ValIdx* __restrict__ out) {
+    const int blk = blockIdx.x;
+    const int row = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float* lr = logits + (size_t)row * v_local;
+
+    const int per = (v_local + kTopKBlocks - 1) / kTopKBlocks;
+    const int beg = blk * per;
+    const int end = min(v_local, beg + per);
+
+    float vals[32];
+    int idxs[32];
+    int cnt = 0;
+    for (int i = beg + tid; i < end && cnt < 32; i += 256) {
+        vals[cnt] = lr[i];
+        idxs[cnt] = v_off + i;
+        cnt++;
+    }
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    __shared__ int win_idx;
+
+    for (int k = 0; k < K; k++) {
+        float bv = -FLT_MAX;
+        int bi = -1, bslot = -1;
+        for (int j = 0; j < cnt; j++) {
+            if (vals[j] > bv) { bv = vals[j]; bi = idxs[j]; bslot = j; }
+        }
+        float wv = bv; int wi = bi;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, wv, o);
+            int oi = __shfl_xor_sync(0xffffffffu, wi, o);
+            if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+        }
+        if (lane == 0) { sv[warp] = wv; si[warp] = wi; }
+        __syncthreads();
+        if (warp == 0) {
+            wv = (lane < 8) ? sv[lane] : -FLT_MAX;
+            wi = (lane < 8) ? si[lane] : -1;
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) {
+                float ov = __shfl_xor_sync(0xffffffffu, wv, o);
+                int oi = __shfl_xor_sync(0xffffffffu, wi, o);
+                if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+            }
+            if (lane == 0) {
+                out[((size_t)row * kTopKBlocks + blk) * K + k] = {wv, wi};
+                win_idx = wi;
+            }
+        }
+        __syncthreads();
+        if (bslot >= 0 && bi == win_idx) vals[bslot] = -FLT_MAX;
+    }
+}
+
+__global__ void __launch_bounds__(256) k_topk_rows_pass2(
+    const ValIdx* __restrict__ in, int n_in, int K, ValIdx* __restrict__ out) {
+    const int row = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const ValIdx* ir = in + (size_t)row * n_in;
+
+    float vals[8];
+    int idxs[8];
+    int cnt = 0;
+    for (int i = tid; i < n_in && cnt < 8; i += 256) {
+        vals[cnt] = ir[i].val;
+        idxs[cnt] = ir[i].idx;
+        cnt++;
+    }
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    __shared__ int win_idx;
+
+    for (int k = 0; k < K; k++) {
+        float bv = -FLT_MAX;
+        int bi = -1, bslot = -1;
+        for (int j = 0; j < cnt; j++) {
+            if (vals[j] > bv) { bv = vals[j]; bi = idxs[j]; bslot = j; }
+        }
+        float wv = bv; int wi = bi;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, wv, o);
+            int oi = __shfl_xor_sync(0xffffffffu, wi, o);
+            if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+        }
+        if (lane == 0) { sv[warp] = wv; si[warp] = wi; }
+        __syncthreads();
+        if (warp == 0) {
+            wv = (lane < 8) ? sv[lane] : -FLT_MAX;
+            wi = (lane < 8) ? si[lane] : -1;
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) {
+                float ov = __shfl_xor_sync(0xffffffffu, wv, o);
+                int oi = __shfl_xor_sync(0xffffffffu, wi, o);
+                if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+            }
+            if (lane == 0) {
+                out[(size_t)row * K + k] = {wv, wi};
+                win_idx = wi;
+            }
+        }
+        __syncthreads();
+        if (bslot >= 0 && bi == win_idx) vals[bslot] = -FLT_MAX;
+    }
+}
+
+inline void topk_local_rows(const float* logits, int v_local, int v_off, int B, int K,
+                            ValIdx* scratch, ValIdx* out, cudaStream_t st) {
+    if (K > kTopKMax) K = kTopKMax;
+    k_topk_rows_pass1<<<dim3(kTopKBlocks, B), 256, 0, st>>>(logits, v_local, v_off, K, scratch);
+    k_topk_rows_pass2<<<dim3(1, B), 256, 0, st>>>(scratch, kTopKBlocks * K, K, out);
+}
+
+// Cross-slot global KV page copy (1 CTA per page): copies n_pages of [64][nkv_l][128] bf16 (or Q4)
+__global__ void __launch_bounds__(256) k_copy_kv_pages_bf16(
+    bf16* __restrict__ k_cache, bf16* __restrict__ v_cache,
+    const int* __restrict__ src_pt, const int* __restrict__ dst_pt,
+    int n_pages, int nkv_l) {
+    const int p = blockIdx.x;
+    if (p >= n_pages) return;
+    const size_t n4 = (size_t)kKvPageSize * nkv_l * 16;  // uint4 count (128 bf16 = 16 uint4)
+    const size_t sp = (size_t)src_pt[p] * n4;
+    const size_t dp = (size_t)dst_pt[p] * n4;
+    uint4* kc = reinterpret_cast<uint4*>(k_cache);
+    uint4* vc = reinterpret_cast<uint4*>(v_cache);
+    for (size_t i = threadIdx.x; i < n4; i += blockDim.x) {
+        kc[dp + i] = kc[sp + i];
+        vc[dp + i] = vc[sp + i];
+    }
+}
+
+__global__ void __launch_bounds__(256) k_copy_kv_pages_q4(
+    uint16_t* __restrict__ k_q4, __half2* __restrict__ k_meta,
+    uint16_t* __restrict__ v_q4, __half2* __restrict__ v_meta,
+    const int* __restrict__ src_pt, const int* __restrict__ dst_pt,
+    int n_pages, int nkv_l) {
+    const int p = blockIdx.x;
+    if (p >= n_pages) return;
+    const size_t nq4 = (size_t)kKvPageSize * nkv_l * 4;  // 32 u16 = 64 B = 4 uint4
+    const size_t sq4 = (size_t)src_pt[p] * nq4;
+    const size_t dq4 = (size_t)dst_pt[p] * nq4;
+    uint4* kq = reinterpret_cast<uint4*>(k_q4);
+    uint4* vq = reinterpret_cast<uint4*>(v_q4);
+    for (size_t i = threadIdx.x; i < nq4; i += blockDim.x) {
+        kq[dq4 + i] = kq[sq4 + i];
+        vq[dq4 + i] = vq[sq4 + i];
+    }
+    const size_t nm = (size_t)kKvPageSize * nkv_l;  // 4 half2 = 16 B = 1 uint4
+    const size_t sm = (size_t)src_pt[p] * nm;
+    const size_t dm = (size_t)dst_pt[p] * nm;
+    uint4* km = reinterpret_cast<uint4*>(k_meta);
+    uint4* vm = reinterpret_cast<uint4*>(v_meta);
+    for (size_t i = threadIdx.x; i < nm; i += blockDim.x) {
+        km[dm + i] = km[sm + i];
+        vm[dm + i] = vm[sm + i];
+    }
 }
 
 }  // namespace glimmer
