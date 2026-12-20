@@ -455,6 +455,7 @@ class Generator:
             return {}
         h = dict(self.vision._health())
         h["mode"] = "on demand" if getattr(self.vision, "ondemand", False) else "resident"
+        h["floored"] = getattr(self.vision, "n_floored", 0)  # [vision-floor] images upscaled to the floor (review point 2)
         return h
 
     def _on_engine_exit(self, reason):

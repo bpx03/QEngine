@@ -88,6 +88,7 @@ class VisionEncoder:
         # cannot upscale past it (smart_resize checks the cap branch first).
         if min_pixels is not None:
             self.min_pixels = min(int(min_pixels), self.max_pixels)
+        self.n_floored = 0  # [vision-floor] images upscaled to the floor so far (/api/stats vision.floored)
         rp = (v.get("rope_parameters") or {})
         theta = rp.get("rope_theta", 10000.0)
         hd = self.dim // self.heads
@@ -193,6 +194,7 @@ class VisionEncoder:
             beta = math.sqrt(h * w / self.max_pixels)
             hb, wb = max(f, math.floor(h / beta / f) * f), max(f, math.floor(w / beta / f) * f)
         elif hb * wb < self.min_pixels:
+            self.n_floored += 1  # [vision-floor] this image upscales to the floor: counted in /api/stats
             beta = math.sqrt(self.min_pixels / (h * w))
             hb, wb = math.ceil(h * beta / f) * f, math.ceil(w * beta / f) * f
             if hb * wb > self.max_pixels:  # [vision-floor] the cap is the hard limit: when the floor's patch

@@ -25,6 +25,7 @@ def enc(min_pixels, max_pixels, patch=16, merge=2):
     v = VisionEncoder.__new__(VisionEncoder)  # (no weights: resize only needs the geometry attrs)
     v.patch, v.merge = patch, merge
     v.min_pixels, v.max_pixels = min_pixels, max_pixels
+    v.n_floored = 0
     return v
 
 
@@ -58,6 +59,15 @@ check(h * w <= CAP, f"over-cap image: 8000x8000 -> {h}x{w} = {h * w} <= cap {CAP
 v = enc(256 * 256, CAP)
 h, w = v.smart_resize(1024, 1024)
 check((h, w) == (1024, 1024), f"no-floor image untouched: 1024x1024 -> {h}x{w}")
+
+# 6. the floor counter (review point 2's stats count): floor-branch upscales count, the other
+# branches don't (1600x1600 = 2.56 MPix sits above the floor and below the cap: untouched)
+v = enc(FLOOR, CAP)
+v.smart_resize(100, 100)
+v.smart_resize(100, 100)
+v.smart_resize(1600, 1600)
+v.smart_resize(8000, 8000)
+check(v.n_floored == 2, f"floor counter: the 2 floor-upscales counted, got {v.n_floored}")
 
 print("test_vision_floor:", "ALL-PASS" if not fails else f"{len(fails)} FAILURES")
 sys.exit(1 if fails else 0)
