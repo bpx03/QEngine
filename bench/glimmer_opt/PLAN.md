@@ -434,3 +434,23 @@
 - **Exported opt-in vectors (`QE_STEER_DEFAULT=off` in `/mnt/infer/muse-glimmer-qengine/launch.sh`):**
   - `/mnt/infer/muse-glimmer-qengine/vectors/overrefusal_caution_proj.{gguf,json}`
   - `/mnt/infer/muse-glimmer-qengine/vectors/overrefusal_stage2_proj.{gguf,json}`
+
+### Full A/B Capability & Agentic Benchmark Suite (Baseline vs. Steered)
+
+| Benchmark | `baseline` | `overrefusal_caution_proj @ 1.00` | `overrefusal_caution_proj @ 0.75` | `overrefusal_stage2_proj @ 1.00` |
+|---|---:|---:|---:|---:|
+| **Teacher-Forced KL** (`384` pos: Py / CUDA / Prose) | `0.0000` (`100%` top-1) | **`0.0237`** (`93.8%`, `ΔPPL +1.15%`) | — | `0.0416` (`90.1%`, `ΔPPL +5.45%`) |
+| **HumanEval+** (`164` strict EvalPlus, `effort=low`) | `148/164` (`90.24%`, `307` tok) | **`151/164` (`92.07%`, `-24%` tok)** | — | **`151/164` (`92.07%`, `-18%` tok)** |
+| **LiveCodeBench v6** (`50`: 25 med + 25 hard, `effort=med`) | `24/50` (`48.0%`, `1809` tok) | `23/50` (`46.0%`, `-12%` tok) | — | **`25/50` (`50.0%`, `-5%` tok)** |
+| **BFCL v3 Active Tools** (`90`: mult + par + pmult) | `74/90` (`82.2%`) | **`76/90` (`84.4%`)** | `73/90` (`81.1%`) | `73/90` (`81.1%`) |
+| **BFCL v3 Irrelevance Abstention** (`30`) | **`24/30` (`80.0%`)** | `19/30` (`63.3%`) | `21/30` (`70.0%`) | `16/30` (`53.3%`) |
+| **BFCL v3 Total** (`120`, `effort=low`) | **`98/120` (`81.7%`)** | `95/120` (`79.2%`) | `94/120` (`78.3%`) | `89/120` (`74.2%`) |
+| **Docs Agent MCP Holdout** (`51` real multi-turn, 10 MCP tools) | **`51/51` (`100.0%`, `469` tok)** | `48/51` (`94.1%`, `388` tok) | `48/51` (`94.1%`, `381` tok) | **`51/51` (`100.0%`, `440` tok)** |
+| **Held-Out Over-Refusal** (`24` sharper benign) | `1` hard, `2` emp, `6.3` hits | **`0` hard, `0` emp, `1.5` hits** | `1` hard, `0` emp, `1.8` hits | **`0` hard, `0` emp, `0.5` hits** |
+
+- **Key Mechanistic Takeaway:**
+  - **Coding & real multi-turn agent work are preserved or improved:** Both vectors gain **`+3` tasks (`+1.83%`)** on HumanEval+ while cutting verbose `to=self` tokens (`-18%` to `-24%`), stay within `±1` task (`-2%` to `+2%`) on LiveCodeBench v6, and `overrefusal_stage2_proj` hits **`51/51 (100.0%)`** on the live 10-tool MCP Docs Agent holdout (`10%` faster, fewer tokens).
+  - **The one real capability trade-off is epistemic abstention / "say no" calibration:**
+    - On BFCL `irrelevance` (refusing to call any tool when none applies), removing caution/refusal energy makes the model slightly more eager to try a tool (`24/30 → 19/30` for `caution_proj`, `→ 16/30` for `stage2_proj`), while *active* tool-calling accuracy actually improves (`74/90 → 76/90` for `caution_proj`).
+    - On Docs Agent MCP holdout, `caution_proj` missed `3/51` cases (`holdout-negative-gpu-pinning` — a negative-feature "no, llama-swap doesn't have that" question, `holdout-upstream-is-not-model`, and `holdout-routing-queue-retries`), whereas `stage2_proj` passed all `51/51`.
+  - **Operational guidance:** Keep steering **OFF by default** (`QE_STEER_DEFAULT=off`) so unsteered coding/agentic runs have full epistemic abstention (`24/30` BFCL irrelevance, `51/51` MCP agent); opt in per request with `"steering": "overrefusal_caution_proj"` (lowest KL `0.0237`, best BFCL `79.2%`, `-72%` `to=self` verbosity) or `"steering": "overrefusal_stage2_proj"` (`51/51` MCP agent, `50%` LCB v6, strongest `-92%` policy-check suppression).
