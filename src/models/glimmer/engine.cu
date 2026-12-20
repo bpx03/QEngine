@@ -389,6 +389,9 @@ struct Engine::Impl {
     // Persistent double-buffer slot index across calls
     int ar_buf = 0;
 
+    // Optional per-stage profiler (graphs off)
+    StageProfile* prof = nullptr;
+
     Impl(int ngpu) : barrier(std::make_unique<HostBarrier>(ngpu)) {
         workers.resize(ngpu);
         for (int r = 0; r < ngpu; r++) workers[r] = std::make_unique<Worker>();
@@ -453,6 +456,7 @@ struct Engine::Impl {
         const int ng = (int)workers.size();
         const int H = cfg.hidden;
         const int start_buf = ar_buf;
+        auto wall_t0 = std::chrono::steady_clock::now();
 
         if (dbg) {
             dbg->embd_norm.resize((size_t)m * H);
@@ -466,10 +470,27 @@ struct Engine::Impl {
             Worker& w = *workers[r];
             Worker* peer = (ng == 2) ? workers[1 - r].get() : nullptr;
             int buf = start_buf;
+            const bool do_prof = (prof != nullptr && r == 0);
+            cudaEvent_t pe0 = nullptr, pe1 = nullptr;
+            if (do_prof) {
+                CUDA_CHECK(cudaEventCreate(&pe0));
+                CUDA_CHECK(cudaEventCreate(&pe1));
+            }
+            auto tic = [&]() { if (do_prof) CUDA_CHECK(cudaEventRecord(pe0, w.stream)); };
+            auto toc = [&](double& acc) {
+                if (do_prof) {
+                    CUDA_CHECK(cudaEventRecord(pe1, w.stream));
+                    CUDA_CHECK(cudaEventSynchronize(pe1));
+                    float ms = 0.f;
+                    CUDA_CHECK(cudaEventElapsedTime(&ms, pe0, pe1));
+                    acc += ms;
+                }
+            };
 
             CUDA_CHECK(cudaMemcpyAsync(w.d_tokens, ids, m * sizeof(int), cudaMemcpyHostToDevice, w.stream));
 
             // 1. Embed + scaleless RMSNorm
+            tic();
             embed_fq4_norm(w.embed, w.d_tokens, m, cfg.rms_norm_eps, w.resid, w.stream);
             if (dbg && r == 0) {
                 CUDA_CHECK(cudaMemcpyAsync(dbg->embd_norm.data(), w.resid, (size_t)m * H * sizeof(float),
@@ -477,8 +498,10 @@ struct Engine::Impl {
             }
             // Pre-norm for layer 0
             rmsnorm_plus1(w.resid, w.layers[0].in_norm, m, H, cfg.rms_norm_eps, w.xn, w.stream);
+            if (do_prof) toc(prof->embed_ms);
 
-            auto ar_sandwich = [&](const bf16* post_w, const bf16* next_w, bf16* next_out) {
+            auto ar_sandwich = [&](const bf16* post_w, const bf16* next_w, bf16* next_out, double* p_acc) {
+                tic();
                 if (ng == 1) {
                     sandwich_add_norm(w.partial[buf], nullptr, w.resid, post_w, cfg.post_norm_eps,
                                       next_w, cfg.rms_norm_eps, next_out, m, H, w.stream);
@@ -498,6 +521,7 @@ struct Engine::Impl {
                     barrier->wait();
                     buf ^= 1;
                 }
+                if (do_prof && p_acc) toc(*p_acc);
             };
 
             auto wait_partial_free = [&]() {
@@ -510,15 +534,20 @@ struct Engine::Impl {
                 LayerW& L = w.layers[i];
 
                 // QKV + Gate fused projection
+                tic();
                 w.linear(L.qkvg, w.xn, H, w.proj, w.qkvg_rows, m);
+                if (do_prof) toc(prof->qkvg_ms);
 
                 // QK-norm + RoPE (SWA) / NoPE (Global) + KV write
+                tic();
                 attn_prep_d128(w.proj, w.qkvg_rows, w.nq_l, w.nkv_l,
                                pos0, m, L.is_swa, cfg.sliding_window, L.kv_cap,
                                cfg.rms_norm_eps, cfg.qk_scale_factor, w.inv_freq,
                                w.q_buf, L.k_cache, L.v_cache, w.stream);
+                if (do_prof) toc(prof->attn_prep_ms);
 
                 // Attention + fused sigmoid(gate)
+                tic();
                 if (m <= 8) {
                     attn_dec_d128(w.q_buf, L.k_cache, L.v_cache, w.proj, w.qkvg_rows,
                                   w.nq_l, w.nkv_l, pos0, m, L.is_swa, cfg.sliding_window,
@@ -528,13 +557,16 @@ struct Engine::Impl {
                                       w.nq_l, w.nkv_l, pos0, m, L.is_swa, cfg.sliding_window,
                                       w.attn_gated, w.stream);
                 }
+                if (do_prof) toc(L.is_swa ? prof->attn_swa_ms : prof->attn_glb_ms);
 
                 // O projection -> partial[buf]
                 wait_partial_free();
+                tic();
                 w.linear(L.o_proj, w.attn_gated, w.nq_l * 128, w.partial[buf], H, m);
+                if (do_prof) toc(prof->o_proj_ms);
 
                 // All-reduce + post_attn_norm + resid add + pre_ffn_norm
-                ar_sandwich(L.post_attn_norm, L.pre_ffn_norm, w.xn);
+                ar_sandwich(L.post_attn_norm, L.pre_ffn_norm, w.xn, do_prof ? &prof->ar_attn_ms : nullptr);
 
                 if (dbg && r == 0) {
                     for (size_t di = 0; di < dbg->dump_layers.size(); di++) {
@@ -547,6 +579,7 @@ struct Engine::Impl {
                 }
 
                 // SwiGLU MLP
+                tic();
                 if (m <= 8) {
                     fq4_gemv_glu(L.mlp_gate, L.mlp_up, w.xn, H, w.mlp_act, w.i_l, m, w.stream);
                 } else {
@@ -554,14 +587,17 @@ struct Engine::Impl {
                     w.linear(L.mlp_up, w.xn, H, w.mlp_u, w.i_l, m);
                     silu_mul_bf16(w.mlp_g, w.mlp_u, w.mlp_act, (size_t)m * w.i_l, w.stream);
                 }
+                if (do_prof) toc(prof->mlp_gu_ms);
 
                 // Down projection -> partial[buf]
                 wait_partial_free();
+                tic();
                 w.linear(L.mlp_down, w.mlp_act, w.i_l, w.partial[buf], H, m);
+                if (do_prof) toc(prof->mlp_down_ms);
 
                 // All-reduce + post_ffn_norm + resid add + next layer's in_norm (or final_norm)
                 const bf16* next_w = (i + 1 < cfg.layers) ? w.layers[i + 1].in_norm : w.final_norm;
-                ar_sandwich(L.post_ffn_norm, next_w, w.xn);
+                ar_sandwich(L.post_ffn_norm, next_w, w.xn, do_prof ? &prof->ar_mlp_ms : nullptr);
 
                 if (dbg && r == 0) {
                     for (size_t di = 0; di < dbg->dump_layers.size(); di++) {
@@ -583,6 +619,7 @@ struct Engine::Impl {
             }
 
             if (need_logits) {
+                tic();
                 const bf16* x_last = w.xn + (size_t)(m - 1) * H;
                 fq4_gemv(w.lm_head, x_last, H, w.logits, w.v_l, 1, w.stream);
                 logits_softcap(w.logits, w.v_l, cfg.output_multiplier, cfg.final_logit_softcapping, w.stream);
@@ -602,10 +639,20 @@ struct Engine::Impl {
                     CUDA_CHECK(cudaMemcpyAsync(w.h_topk, w.d_topk_out, k_use * sizeof(ValIdx),
                                                cudaMemcpyDeviceToHost, w.stream));
                 }
+                if (do_prof) toc(prof->lm_head_ms);
             }
 
             CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            if (do_prof) {
+                CUDA_CHECK(cudaEventDestroy(pe0));
+                CUDA_CHECK(cudaEventDestroy(pe1));
+            }
         });
+
+        if (prof) {
+            prof->wall_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_t0).count();
+            prof->steps++;
+        }
 
         // Update double-buffer index (2 all-reduces per layer -> even, so ar_buf stays same, still track cleanly)
         if (ng == 2) ar_buf = (start_buf + 2 * cfg.layers) & 1;
@@ -769,6 +816,35 @@ Engine::Engine(const std::string& model_dir, const std::vector<int>& devices, in
 }
 
 Engine::~Engine() = default;
+
+void StageProfile::print(const char* tag) const {
+    if (steps <= 0) return;
+    double inv = 1.0 / steps;
+    double sum = (embed_ms + qkvg_ms + attn_prep_ms + attn_swa_ms + attn_glb_ms +
+                  o_proj_ms + ar_attn_ms + mlp_gu_ms + mlp_down_ms + ar_mlp_ms + lm_head_ms) * inv;
+    double wall = wall_ms * inv;
+    printf("\n=== Stage Profile: %s (avg over %d step(s)) ===\n", tag, steps);
+    auto row = [&](const char* name, double v) {
+        printf("  %-14s %7.3f ms  (%5.1f%%)\n", name, v * inv, 100.0 * (v * inv) / wall);
+    };
+    row("embed+ln0", embed_ms);
+    row("qkvg", qkvg_ms);
+    row("attn_prep", attn_prep_ms);
+    row("attn_swa(39)", attn_swa_ms);
+    row("attn_glb(13)", attn_glb_ms);
+    row("o_proj", o_proj_ms);
+    row("ar_attn", ar_attn_ms);
+    row("mlp_gu", mlp_gu_ms);
+    row("mlp_down", mlp_down_ms);
+    row("ar_mlp", ar_mlp_ms);
+    row("lm_head", lm_head_ms);
+    printf("  %-14s %7.3f ms  (gpu_sum=%.3f ms, host_overhead=%.3f ms)\n",
+           "WALL_TOTAL", wall, sum, wall - sum);
+}
+
+void Engine::set_profile(StageProfile* prof) {
+    impl_->prof = prof;
+}
 
 void Engine::set_sampling(const SamplingCfg& s) {
     impl_->samp = s;

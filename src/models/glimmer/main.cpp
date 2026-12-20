@@ -40,6 +40,8 @@ int main(int argc, char** argv) {
     int max_ctx = 16384;
     int gen_n = 32;
     int bench_pf = 0;
+    int bench_reps = 1;
+    bool do_profile = false;
     float temp = 0.0f;
 
     for (int i = 1; i < argc; i++) {
@@ -55,6 +57,8 @@ int main(int argc, char** argv) {
         else if (a == "--max-ctx") max_ctx = std::stoi(next());
         else if (a == "--gen") gen_n = std::stoi(next());
         else if (a == "--bench-pf") bench_pf = std::stoi(next());
+        else if (a == "--bench-reps") bench_reps = std::stoi(next());
+        else if (a == "--profile") do_profile = true;
         else if (a == "--temp") temp = std::stof(next());
         else {
             fprintf(stderr, "unknown arg: %s\n", a.c_str());
@@ -94,20 +98,51 @@ int main(int argc, char** argv) {
         std::vector<int> prompt(bench_pf, 1000);
         prompt[0] = eng.cfg().bos;
         for (int i = 1; i < bench_pf; i++) prompt[i] = 100 + (i * 97) % 10000;
-        eng.reset();
-        auto t0 = std::chrono::steady_clock::now();
-        int tok = eng.start(prompt.data(), bench_pf);
-        auto t1 = std::chrono::steady_clock::now();
-        double pf_s = std::chrono::duration<double>(t1 - t0).count();
-        printf("prefill %d tokens in %.3f s -> %.1f tok/s (first_tok=%d)\n",
-               bench_pf, pf_s, bench_pf / pf_s, tok);
 
-        auto d0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < gen_n; i++) tok = eng.step();
-        auto d1 = std::chrono::steady_clock::now();
-        double dec_s = std::chrono::duration<double>(d1 - d0).count();
-        printf("decode %d tokens in %.3f s -> %.1f tok/s (last_tok=%d)\n",
-               gen_n, dec_s, gen_n / dec_s, tok);
+        if (do_profile) {
+            eng.reset();
+            glimmer::StageProfile pf_prof;
+            eng.set_profile(&pf_prof);
+            int tok = eng.start(prompt.data(), bench_pf);
+            pf_prof.print("prefill_chunk");
+            glimmer::StageProfile dec_prof;
+            eng.set_profile(&dec_prof);
+            for (int i = 0; i < 8; i++) tok = eng.step();
+            dec_prof.print("decode_step");
+            eng.set_profile(nullptr);
+            (void)tok;
+            return 0;
+        }
+
+        // Warmup run (discarded per inference-optimisation-skill methodology)
+        eng.reset();
+        int tok = eng.start(prompt.data(), std::min(bench_pf, 64));
+        for (int i = 0; i < 8; i++) tok = eng.step();
+
+        uint64_t gen_hash = 14695981039346656037ull;
+        for (int rep = 0; rep < bench_reps; rep++) {
+            eng.reset();
+            auto t0 = std::chrono::steady_clock::now();
+            tok = eng.start(prompt.data(), bench_pf);
+            auto t1 = std::chrono::steady_clock::now();
+            double pf_s = std::chrono::duration<double>(t1 - t0).count();
+            printf("rep %d: prefill %d tok in %.3f s -> %.1f tok/s (first_tok=%d)\n",
+                   rep, bench_pf, pf_s, bench_pf / pf_s, tok);
+
+            auto d0 = std::chrono::steady_clock::now();
+            uint64_t h = 14695981039346656037ull;
+            h = (h ^ (uint64_t)(uint32_t)tok) * 1099511628211ull;
+            for (int i = 0; i < gen_n; i++) {
+                tok = eng.step();
+                h = (h ^ (uint64_t)(uint32_t)tok) * 1099511628211ull;
+            }
+            auto d1 = std::chrono::steady_clock::now();
+            double dec_s = std::chrono::duration<double>(d1 - d0).count();
+            printf("rep %d: decode %d tok in %.3f s -> %.1f tok/s (last_tok=%d)\n",
+                   rep, gen_n, dec_s, gen_n / dec_s, tok);
+            if (rep == 0) gen_hash = h;
+        }
+        printf("gen_hash: %016llx\n", (unsigned long long)gen_hash);
         return 0;
     }
 

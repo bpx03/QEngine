@@ -1,0 +1,33 @@
+# Muse Glimmer 1.5 Hill-Climb Experiment Log (`PLAN.md`)
+
+**Target Hardware:** `sarah` (`2 × RTX 3090 Ti`, NV4 NVLink P2P, 400 W limit)
+**Targets & Constraints:**
+- Primary metrics: `c1` decode tok/s (short / 4K / 16K), `4K` and `16K` cold prefill tok/s, startup time.
+- Quality gates:
+  - Lossless levers: `KL(ref || gpu) <= 1e-4` on both decode (`m=6`) and prefill (`m=16`) oracles, exact greedy token match (or verified near-tie `< 0.02` nats), zero degenerate looping.
+  - Lossy / QAT levers (e.g. `W4A8` INT8 activations, `Q4` g32 global KV): explicitly labelled and verified against Meta's QAT recipe + long-context retrieval needles (50% and ~100% context).
+- Ground rules: one lever per experiment, median of >=6 decode runs, interleaved `control / candidate / control` A/B where noisy, log every accepted and rejected change.
+
+---
+
+## Experiment Ledger
+
+### Exp 0 — Baseline (`9eddeb3` + profiler/bench harness)
+- **Date:** 2026-12-20
+- **Config:** TP2 (`2 × RTX 3090 Ti`, NV4 NVLink `p2p=yes`), BF16 KV, `FQ4` g256 (`float2` meta), host barrier AR, scalar BF16 prefill attention, no CUDA graph, no speculative drafting.
+- **Metrics (median of 7 reps short/4K, 3 reps 16K):**
+  - `short` (pf=128, gen=128): decode **`71.6 tok/s`** (71.6–71.9, **54.1%** of 132.3 ceiling), prefill **`1,436.9 tok/s`**, `load_s = 1.75 s`, `gen_hash = bceb8e7eafd34b1a`
+  - `4K` (pf=4096, gen=128): decode **`69.5 tok/s`** (69.4–69.6), prefill **`1,893.6 tok/s`** (**65.0%** of 2,911 BF16 ceiling), `load_s = 1.71 s`, `gen_hash = 93efae015dc144a4`
+  - `16K` (pf=16384, gen=64): decode **`66.6 tok/s`** (66.6–66.7), prefill **`1,386.8 tok/s`**, `load_s = 1.70 s`, `gen_hash = ca000080e46c9d67`
+- **Oracle Verification:** Decode (`m=6`) `KL = 1.30e-5`, top-1 `13796 ' Paris'`; Prefill (`m=16`) `KL = 5.98e-5`, exact top-5.
+- **Stage Profile (4K prefill in 4×1024 chunks + 8 decode steps):**
+  - **Prefill chunk (`m=1024`, 568.93 ms wall / ~1,800 tok/s):**
+    - `attn_swa(39)`: `119.15 ms` (20.9%) + `attn_glb(13)`: `51.68 ms` (9.1%) = **`170.83 ms` (30.0%)**
+    - `ar_attn`: `66.59 ms` (11.7%) + `ar_mlp`: `64.45 ms` (11.3%) = **`131.04 ms` (23.0%)**
+    - `mlp_gu`: `121.26 ms` (21.3%), `qkvg`: `57.77 ms` (10.2%), `mlp_down`: `57.13 ms` (10.0%), `o_proj`: `14.64 ms` (2.6%) = `250.80 ms` (44.1%)
+    - `attn_prep`: `12.91 ms` (2.3%)
+  - **Decode step (`m=1`, 18.18 ms profiled / 13.97 ms unprofiled):**
+    - `mlp_gu`: `4.439 ms` (`802 GB/s`), `mlp_down`: `2.643 ms` (`674 GB/s`), `qkvg`: `1.537 ms` (`527 GB/s`), `o_proj`: `0.746 ms` (`509 GB/s`), `lm_head`: `0.480 ms` (`750 GB/s`) = `9.845 ms` GEMV (vs `7.56 ms` floor)
+    - `ar_attn`: `2.021 ms` + `ar_mlp`: `2.076 ms` = **`4.097 ms`** (host `HostBarrier` + 2-pass NVLink reads) + **`2.818 ms`** host overhead
+    - `attn_swa(39)`: `0.723 ms`, `attn_glb(13)`: `0.316 ms`, `attn_prep`: `0.364 ms`
+- **Decision:** Baseline locked. Lever order: (1) single-pass reg-cached AR + device P2P barrier + CUDA graph decode; (2) FQ4 `half2` meta + GEMV & multi-row verify tuning; (3) DFlash-2 `block=16` drafter; (4) Tensor Core FlashAttention-2 prefill + BF16 AR + optional W4A8 TC prefill; (5) Q4 g32 global KV + qualification gates.

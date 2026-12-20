@@ -27,6 +27,23 @@ struct DebugDump {
     std::vector<float> logits_last;          // [vocab]
 };
 
+struct StageProfile {
+    double embed_ms = 0;
+    double qkvg_ms = 0;
+    double attn_prep_ms = 0;
+    double attn_swa_ms = 0;
+    double attn_glb_ms = 0;
+    double o_proj_ms = 0;
+    double ar_attn_ms = 0;
+    double mlp_gu_ms = 0;
+    double mlp_down_ms = 0;
+    double ar_mlp_ms = 0;
+    double lm_head_ms = 0;
+    double wall_ms = 0;
+    int steps = 0;
+    void print(const char* tag) const;
+};
+
 class Engine {
 public:
     Engine(const std::string& model_dir, const std::vector<int>& devices, int max_ctx);
@@ -40,6 +57,7 @@ public:
 
     void set_sampling(const SamplingCfg& s);
     void set_penalty(float presence, float frequency, const int* seed, int n);
+    void set_profile(StageProfile* prof);
 
     // Synchronous prefill + first token (Tier 0)
     int start(const int* ids, int n, DebugDump* dbg = nullptr);
