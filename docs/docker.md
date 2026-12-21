@@ -85,12 +85,12 @@ There are two ways to allow it:
 
 | tag | what it is |
 |---|---|
-| `latest`, `2.6.0` | the current release, text only |
-| `vision`, `2.6.0-vision` | the current release with the image encoder (`--vision 1`) |
+| `latest`, `2.6.1` | the current release, text only |
+| `vision`, `2.6.1-vision` | the current release with the image encoder (`--vision 1`) |
 
 Earlier releases stay available under their version tags. Each tag below also exists with `-vision` at the end:
 
-- `2.5.0`, `2.4.0`, `2.3.0`, `2.2.0`, `2.1.0`, `2.0.0`
+- `2.6.0`, `2.5.0`, `2.4.0`, `2.3.0`, `2.2.0`, `2.1.0`, `2.0.0`
 - `1.7.4`, `1.7.3`, `1.7.2`, `1.7.1`, `1.7.0`, `1.6.2`, `1.6.1`, `1.6.0`, `1.5.1`, `1.5.0`
 - `1.3.6`, `1.3.5.9`, `1.3.5.8`, `1.3.5.7`, `1.3.5.6`, `1.3.5`
 - experimental: `1.3.5.5`, `1.3.5.4`, `1.3.5.3`, `1.3.5.2`, `1.3.5.1`

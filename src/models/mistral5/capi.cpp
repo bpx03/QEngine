@@ -64,6 +64,8 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
             if (u == 'G') c.ram_gib = x; else c.ram_tokens = (long long)(x * (u == 'K' ? 1e3 : u == 'M' ? 1e6 : 1));
         }
         if (const char* t = getenv("M5_KV_CACHE_ROWS"); t && *t) c.kv_cache = std::max(256, atoi(t));   // M5_KV=ram: K/V rows per layer that each card keeps (32768)
+        if (const char* t = getenv("M5_KV_SPLIT"); t && *t && !kv_split_arg(t, c.kv_uneven, c.kv_blocks))   // M5_KV=ram, 3 cards: equal, the cards' shares of the positions (4,1,4), or auto (default): uneven where one card has little VRAM
+            throw std::runtime_error("mistral5: M5_KV_SPLIT must be auto, equal or the shares of the cards (4,1,4)");
         if (const char* t = getenv("M5_TEST_NAN")) h->nan_at = atoi(t);     // test only, see Handle
         if (const char* t = getenv("M5_TEST_DEAD")) h->dead_at = atoi(t);   // test only, see Handle
         if (const char* t = getenv("M5_TEST_UNPIN_S"); t && *t) h->unpin_s = atof(t);   // test only: seconds idle before the host rows go back (M5_KV=ram; 30)
@@ -109,7 +111,7 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
             Slot& s = h->s.emplace_back();
             s.h = h.get(), s.id = i, s.masks.assign((size_t)8 * MASKW, ~0u);
         }
-        h->pool = KvPool(h->e->pool_pages(), h->e->state_span());
+        h->pool = h->e->pool_ends() ? KvPool(h->e->pool_ends()) : KvPool(h->e->pool_pages(), h->e->state_span());
         const char* a = getenv("QE_KV_ARCHIVE_GB");       // host memory for the conversations that are over (GiB); 0: none is kept; unset: the host-RAM plan
         double arch_gib = a && *a ? std::max(0., atof(a)) : 128.;
         {  // [arch-host] the host-RAM plan (memory_budget.h), as the 27B and Flash-Next: the archive gets a third of what the host has
@@ -147,7 +149,7 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
 API void qe_destroy(void* p) {
     Handle* h = (Handle*)p;
     if (!h) return;
-    { std::lock_guard<std::mutex> l(h->mu); h->quit = true; h->work.notify_one(), h->copy_work.notify_one(); }
+    { std::lock_guard<std::mutex> l(h->mu); h->quit = true; h->wake(), h->copy_work.notify_one(); }
     h->th.join(), h->th2.join();
     delete h;
 }
@@ -160,7 +162,7 @@ API int qe_can_admit(void* p, int n) {
     Handle* h = (Handle*)p;
     std::lock_guard<std::mutex> l(h->mu);
     bool room = false;
-    for (Slot& s : h->s) room |= s.state == Slot::idle;
+    for (Slot& s : h->s) { room |= s.state == Slot::idle; if (s.parked) return 0; }   // Handle::start refuses then: a parked reply goes on first
     return room && n < h->cfg.ctx && h->pool.admits(n, h->cfg.ctx, h->alone(nullptr));
 }
 API double qe_warmup(void* p, int) {                       // greedy and sampled: both are a few graphs
@@ -375,7 +377,7 @@ API void qe_set_no_ahead(void* p, int i, int on) {
     if (!s || s->no_ahead.exchange(on != 0) == (on != 0)) return;
     Handle* h = (Handle*)p;
     std::lock_guard<std::mutex> l(h->mu);
-    h->work.notify_one();
+    h->wake();
 }
 API int qe_drafts(void*, int, int*) { return 0; }          // not told: a stop string in a draft only means that the state cannot be trimmed to it
 API int qe_trim(void*, int, int) { return 0; }             // the recurrent state cannot go back once a step is committed
@@ -426,7 +428,7 @@ API long long qe_vram_lend(void* p, int dev, long long bytes) {
                     std::lock_guard<std::mutex> l(h->mu);
                     int keep = 0;
                     for (Slot& s : h->s) keep += s.state != Slot::idle;
-                    if (h->pool.lend(bytes, (long long)h->e->page_bytes(), (long long)h->e->pool_chunk(), h->cfg.kv_ram, keep)) v = h->pool.lent(), h->lend_card = dev;
+                    if (h->pool.lend(bytes, (long long)h->e->page_bytes(dev), (long long)h->e->pool_chunk(), h->cfg.kv_ram, keep)) v = h->pool.lent(), h->lend_card = dev;
                 }
                 if (!v.empty()) {
                     const size_t got = h->e->unmap_pages(dev, v);

@@ -61,7 +61,8 @@ struct Card {
     bool smp = false;                 // it has sampled rows
     bool solo = false;                // Config::seqs > 1, but all its rows are of one sequence: the kernels for few rows, its state fetched ahead
     bool split = false; int turn = 0; // Config::kv_split: the card holds the positions of its turn (kv_split.h)
-    char *rsc = nullptr, *hx = nullptr; float* qa = nullptr; int *own = nullptr, *nown = nullptr;   // of it (attention_split.cuh): received scores, received queries and sums; queries of all heads; selected rows held here
+    const KvMap* km = nullptr;        // which ones: Impl::km
+    char *rsc = nullptr, *hx = nullptr; float* qa = nullptr; int *own = nullptr, *nown = nullptr; float* csc = nullptr; int* cpo = nullptr;   // of it (attention_split.cuh): received scores, received queries and sums; queries of all heads; selected rows held here
     bool raw = false;                 // unrounded activations: K/V and index keys in bf16
     cudaStream_t s = nullptr;
     u64 used = 0;
@@ -103,17 +104,23 @@ struct Card {
         hmem.push_back(link_alloc(n, r));
         return (char*)hmem.back();
     }
+    void drop_rx(void* p, u64 n) {    // gives a buffer of rx(n) back
+        if (!hrx) { drop(p, n); return; }
+        hmem.erase(std::find(hmem.begin(), hmem.end(), p));
+        link_free(p);
+    }
     void drop(void* p, u64 n) {       // gives a buffer of mal<char>(n) back
         CU(cudaFree(p));
         mem.erase(std::find(mem.begin(), mem.end(), p)), used -= (n + 255) & ~255ull;
     }
     u64 kvb() const { return raw ? KvF<true>::kvb : KvF<false>::kvb; }   // bytes of a K/V row, of an index row
     u64 ixb() const { return raw ? KvF<true>::ixb : KvF<false>::ixb; }
-    int held(int n) const { return split ? kv_held(turn, n) : n; }       // cache rows of the card for the first n positions
+    int held(int n) const { return split ? km->held(turn, n) : n; }       // cache rows of the card for the first n positions
+    int pr() const { return split ? km->pr(turn) : KVPG; }               // cache rows of a page
     char* pool = nullptr; int* pgt = nullptr; u64 pb = 0; int np = 0;    // the pool, its page table [sequence][np], bytes of a page, pages of a sequence at most
     // Config::kv_ram: pool and pb hold the index rows only; the K/V rows of a page lie in host memory, kpb bytes per page (else kpb = pb); state page q at spool + q * sb (else pool, pb);
-    // pbf: bytes of a page of one card in host copies (move()), the same in both modes
-    u64 kpb = 0, sb = 0, pbf = 0; char* spool = nullptr; bool ram = false;
+    // pbf: bytes of a page of one card in host copies (move()), the same in both modes; pbo: its place there behind the cards before. An uneven split: all of them differ by card
+    u64 kpb = 0, sb = 0, pbf = 0, pbo = 0; char* spool = nullptr; bool ram = false;
     Pages pages() const { return {pgt, np, (int)(kpb / kvb()), (int)(pb / ixb())}; }
     u64 ss() const { return sb / 4; }                                    // floats between two state pages
 };
@@ -167,7 +174,7 @@ struct Engine::Impl {
     // the pool (step_pool.cuh): pages per sequence, of K/V and of the recurrent state; the spare one comes last
     std::vector<std::vector<int>> pages; std::vector<std::array<int, SPG>> spages; int npages = 0;
     // Config::kv_ram (step_pool.cuh): pages of a state (1 without), the cards' host arrays of K/V rows, pages registered from 0 on, the start line
-    int sr = 1; char* hkv[NG] = {}; int* kmap[NG] = {}; std::vector<char*> regs[NG]; u64 hlen = 0; int pinned = 0; std::mutex pin_mu; std::string ram_line;
+    int sr = 1; char* hkv[NG] = {}; int* kmap[NG] = {}; std::vector<char*> regs[NG]; u64 hlen[NG] = {}; int pinned = 0; std::mutex pin_mu; std::string ram_line;
     const unsigned short* heat_ids[64] = {};   // block b: checkpoint id of each expert place (moe_heat.h) when the experts are in heat order, else null (places = ids)
     int ck_id(int b, int place) const { return heat_ids[b] ? heat_ids[b][place] : place; }   // test output (--check, --taps) names checkpoint ids (review 8 N-L2)
     bool ram_pin(int top);            // host rows of pages below top+1 registered (slabs of RAM_SLAB pages)
@@ -179,6 +186,12 @@ struct Engine::Impl {
     ::bf16* img = nullptr; size_t img_cap = 0;   // image table (img_table.h), rows; mapped host memory read by emb_row
     bool tok_ok(int t) const;         // a token id, or a row of the image table
     void pool_init();
+    // an uneven split of the positions (kv_plan.h): the split (the equal one until pool_init), its two-ended pool, rows of a layer's cache per card
+    KvMap km = kv_even(); KvEnds ends; int cache_rows[NG] = {};
+    bool pool_uneven(int S, int nl, long long even, bool vram, double tok, std::string& bound);   // step_uneven.cuh
+    double host_page() const { double n = 0; for (const Card& k : c) n += (double)k.kpb; return n; }   // host bytes of a page, all cards
+    bool page_ok(int p) const { return ends ? p > 0 && p < npages : pool_page(p, npages, sr); }
+    std::array<int, SPG> spare() const { return spare_state(ends ? ends.nst - 1 : 1); }
     void set_pages(int seq);          // the tables on the cards
     cudaStream_t xs[NG] = {}; char* stage[NG][2] = {};   // of move(): a copy stream and two pieces of pinned memory per card
     float* gdp_state(const Card& k, const Layer& l, int seq) const { return l.S + spages[seq][l.g] * k.ss(); }

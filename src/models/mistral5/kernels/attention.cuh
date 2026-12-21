@@ -5,15 +5,16 @@ struct AttnP { const char* kv; const int* ids; const float* q; float* part; bf16
 struct AttnSm { float4 sm[2][384]; float sz[4][6], sx[4][6]; };
 constexpr int ATTN_POOL = sizeof(AttnSm);                // SP: one piece for the jobs of the launch (shared_pool); with a piece for each, a block less fits on an SM beside the routed w2
 template <bool SP> DI AttnSm& attn_sm() { if constexpr (SP) return *(AttnSm*)shared_pool<ATTN_POOL>(); else { __shared__ AttnSm s; return s; } }
-struct AttnSP : AttnP {                                  // split cache: kv, ids, part of the rows this card holds; q [row][QAS], part [row][NGRP groups of heads]
+template <int SP> struct AttnSPT : AttnP {                                  // split cache: kv, ids, part of the rows this card holds; q [row][QAS], part [row][NGRP groups of heads]
     const int* nown; int turn;                           // rows of the selection on this card
-    DI int rows(int row) const { return ids ? nown[row] : kv_held(turn, min((int)ctl->pos[row] + 1, topk)); }
+    DI int rows(int row) const { return ids ? nown[row] : at_held<SP>(turn, min((int)ctl->pos[row] + 1, topk)); }
 };
-template <bool RAW, bool SP = false> struct Attn {       // SP: row = 3 x row of the step + group of heads (6, 5, 5: the heads of card 0, 1, 2)
-    std::conditional_t<SP, AttnSP, AttnP> p;
+using AttnSP = AttnSPT<1>;
+template <bool RAW, int SP = 0> struct Attn {       // SP: row = 3 x row of the step + group of heads (6, 5, 5: the heads of card 0, 1, 2)
+    std::conditional_t<SP != 0, AttnSPT<SP>, AttnP> p;
     static constexpr int blocks = 64;   // of 128 threads
     DI void run(int blk, int row_, u64*) const {
-        AttnSm& S = attn_sm<SP>();
+        AttnSm& S = attn_sm<(SP != 0)>();
         float4 (&sm)[2][384] = S.sm;
         float (&sz)[4][6] = S.sz, (&sx)[4][6] = S.sx;
         const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, d16 = lane & 15, half = lane >> 4;
@@ -41,7 +42,7 @@ template <bool RAW, bool SP = false> struct Attn {       // SP: row = 3 x row of
 #pragma unroll
         for (int r = 0; r < 4; r++) {
             const bool on = r0 + r < n;
-            const int sq = (int)p.ctl->seq[row], id = !on ? 0 : !p.ids ? p.pg.template at<SP>(sq, r0 + r, p.pg.kv) : SP ? p.ids[row * KSEL + r0 + r] : p.pg.template at<SP>(sq, p.ids[row * KSEL + r0 + r], p.pg.kv);   // SP: Own has put row numbers of the pool; row 0 of the pool is always valid
+            const int sq = (int)p.ctl->seq[row], id = !on ? 0 : !p.ids ? at_row<SP>(p.pg, sq, r0 + r, p.pg.kv) : SP ? p.ids[row * KSEL + r0 + r] : at_row<SP>(p.pg, sq, p.ids[row * KSEL + r0 + r], p.pg.kv);   // SP: Own has put row numbers of the pool; row 0 of the pool is always valid
             const char* rp = SP && id < 0 ? p.hk + (size_t)~id * KvF<RAW>::kvb : kv + (size_t)id * KvF<RAW>::kvb;   // (only Need writes ~row)
 #pragma unroll
             for (int k = 0; k < WW / 4; k++) {

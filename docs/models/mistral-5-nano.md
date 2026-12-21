@@ -141,7 +141,9 @@ cache of recently used rows. The pool grows to millions of tokens (3.2 million a
 `--max-ctx 1M` with a desktop on one card, where the full 1,048,576 tokens are served), so many long conversations fit at once. It costs 2.9 % of
 decode speed at 32K tokens and 4.8 % at 128K; the text is the same as in the default mode. A prompt of 965,552 tokens
 was answered correctly in this mode. `M5_KV_RAM_TOKENS` limits the pool, `M5_KV_CACHE_ROWS` sets the cache on the cards
-([settings](../advanced.md#mistral-5-nano)). If the host has too little RAM for the context asked, the context is lowered
+([settings](../advanced.md#mistral-5-nano)). The index rows need VRAM on every card, so the card with the least free memory
+limits the pool; when equal shares would hold too little, the cards get shares by their free VRAM (`M5_KV_SPLIT`). If the
+host has too little RAM for the context asked, the context is lowered
 instead.
 
 **Archive of idle conversations:** its size follows the host's RAM: a third of what is left after the rest of the
@@ -219,6 +221,19 @@ points use its `bench.sh` with thinking off (this model then reasons at effort `
 | club-3090 prompt reading: 10K / 90K tokens (tok/s) | 14,141 / 12,401 | 12,196 / 10,863 | 7,978 / 7,684 | 6,532 / 6,273 |
 | context of one conversation with `--max-ctx 1M` (tokens) | 749,568 | 573,440 | 974,848 | 974,848 |
 | experts in host RAM (server defaults) | none | none | 38 % (8.4 GiB per card) | 41 % (9.2 GiB per card) |
+
+**Several very long conversations.** The numbers above are for short prompts. With conversations of 300K tokens and more the
+speed is lower, because every step searches the whole history of each conversation. 3 cards, fast mode, `M5_KV=ram`, one run
+per point:
+
+| conversations of about 332K tokens, decoding | 2.6.0 | 2.6.1 |
+|---|---:|---:|
+| 1 (tok/s) | 299 | 323 |
+| 4, together | 494 | 664 |
+| 8, together | 632 | 868 |
+| 8 agents of 355K tokens with new prompts of 0.4K to 10K tokens and short side requests, together | 399 | 568 |
+
+A short turn (600 new tokens) on a conversation of 332K tokens waits about 0.45 s for its first token.
 
 Measured on earlier builds of 2.6.0, 3 cards, fast mode: 8 prompts of 6,674 tokens sent at once are read at 13,087 tok/s
 until the last first token; decode after 32K / 128K tokens of context runs at 370 / 344 tok/s (`M5_KV=ram`: 359 / 327).

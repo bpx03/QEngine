@@ -19,11 +19,11 @@ void Engine::Impl::mtp_init(int r) {
     d.ss1 = k.mal<float>(R * SSS, true), d.ss2 = k.mal<float>(R * SSS, true), d.ssl = k.mal<float>(R * SSS, true), d.sso = k.mal<float>(SSS, true);   // sso: the head input of a draft
     d.y = k.mal<float>(R * YS), d.ydb = k.mal<float>(R * DBS), d.yrd = k.mal<float>(R * RDS, true), d.w2p = k.mal<float>(R * W2S);
     d.pwo = k.mal<float>(R * RS, true), d.psh = k.mal<float>(R * NPS * RS, true), d.pup = k.mal<float>(R * RS, true);
-    if ((d.split = k.split)) d.turn = k.turn, d.rsc = k.rsc, d.hx = k.rx(HXB);   // of one row, the rest is the main step's
+    if ((d.split = k.split)) d.turn = k.turn, d.km = k.km, d.rsc = k.rsc, d.hx = k.rx(HXB);   // of one row, the rest is the main step's
     d.isc = k.mal<float>(R * k.ctx, true), d.part = k.split ? k.part : k.mal<float>(R * PTS * 4), d.ew = k.mal<float>(R * ISS);
     d.x1 = k.mal<bf16>(R * RS, true), d.x2 = k.mal<bf16>(R * RS, true), d.xo = k.mal<bf16>(R * XOS), d.lat = k.mal<bf16>(R * LAT), d.latn = k.mal<bf16>(R * LAT);
     d.a1 = k.mal<bf16>(R * A1S), d.as = k.mal<bf16>(R * ASS);
-    d.ids = k.mal<int>(R * ISS), d.sel = k.mal<int>(R * KSEL), d.selg = k.mal<unsigned>(R * SEL_G, true);
+    d.ids = k.mal<int>(R * ISS), d.sel = k.mal<int>((u64)R * KSEL * (M5_CHK + 1)), d.selg = k.mal<unsigned>(R * SEL_G + M5_CHK * 64, true);
     d.best = k.mal<float2>(HWARPS), d.cand = k.mal<float2>(DC), d.ub = k.mal<float>(HWARPS), d.top = k.mal<float>(NG);   // ub: the sums of the screen
     const std::vector<float2> lowest(HWARPS, float2{-1e30f, 0.f});
     CU(cudaMemcpy(d.best, lowest.data(), lowest.size() * 8, cudaMemcpyHostToDevice));
@@ -77,8 +77,9 @@ void Engine::Impl::mtp_pass(Card& d, int R, int cap) {
         launch(d, "P1 lin>ar|pf", T, jobs(dep(w, nullptr, 0, cW), nw, ArR{ar(0, d.pwo, nullptr, true, l.mix, &l.sc, true), R, rW, 8}, nar, dep(one(pf(l.gdp.p)), cW, nw, nullptr), np), q.lin.bytes(), nw, {{"lin", 0, nw}, {"ar", nw, nar}});
     }
     // ---- mixer, routed experts beside it
-    auto mqa = [&](auto raw) {
+    auto mqa = [&](auto raw, auto spl) {
         constexpr bool RAW = decltype(raw)::value;
+        constexpr int SPL = decltype(spl)::value;
         using Q = TcR<F8, 1, 12, E_RAW>; using P = Prep<F8, IN_RMS>; using PL = Prep<F8, IN_LN>;
         const bool scan = cap > cfg.topk;
         const float* yq = d.y + nh * 256 + 512;
@@ -94,13 +95,13 @@ void Engine::Impl::mtp_pass(Card& d, int R, int cap) {
         const int T1 = 384, n3 = grid<BfRowR>(l.rd.rows, T1), d3 = grid<BfRowR>(l.db.rows, T1), q3 = grid<Q>(l.gdp.rows, T1), i3 = scan ? grid<Q>(512, T1) : 0, np1 = P::blocks(R, 96, T1), np2 = scan ? np1 : 0,
                   s3 = scan ? (cap / Scan<RAW>::rpw + T1 / 32 - 1) / (T1 / 32) : 0, b3 = np1 + np2 + n3 + 1 + d3;
         const Scan<RAW, true> sc{{l.ik, yq, d.ydb, l.kw, l.kb, d.ctl, d.isc, fq, d.pages(), cap}};
-        const SplitJobs<RAW> sj = d.split ? split_jobs<RAW>(mt, d, k, l, nh, cap, cfg, &d.ctl->step - at, 250, at, 1) : SplitJobs<RAW>{};
+        const SplitJobs<RAW, SPL> sj = d.split ? split_jobs<RAW, SPL>(mt, d, k, l, nh, cap, cfg, &d.ctl->step - at, 250, at, 1) : SplitJobs<RAW, SPL>{};
         unsigned* cS = cX + 8;
         if (d.split) {
-            ScIn in = sj.in;
-            const int s4 = scan ? (kv_held(0, cap) / 8 + T1 / 32 - 1) / (T1 / 32) : 0, sn = in.nblk = scan ? ScIn::blocks(1, cap, T1) : 0;
+            auto in = sj.in;
+            const int s4 = scan ? (split_scan(d, cap) / 8 + T1 / 32 - 1) / (T1 / 32) : 0, sn = in.nblk = scan ? in.blocks(1, split_words(d, cap), T1) : 0;
             launch(d, "P2 qkv>scan|rd>gat", T1, jobs(prep(P{}, g1, d.xp, cP), np1, prep(PL{}, giq, d.xq, cQ), np2, dep(BfRowR{rd}, nullptr, 0, cG), n3, dep(one(gat), cG, n3, nullptr), 1, dep(BfRowR{gdb}, nullptr, 0, cX), d3,
-                   dep(rows(g1, d.xp, cP, np1), nullptr, 0, cX), q3, dep(rows(giq, d.xq, cQ, np2), nullptr, 0, cX), i3, dep(one(Scan<RAW, true, true>{sj.sc}), cX, d3 + q3 + i3, nullptr), s4, dep(one(sj.qa), cX, d3 + q3 + i3, nullptr), QAll::blocks(T1), in, sn),
+                   dep(rows(g1, d.xp, cP, np1), nullptr, 0, cX), q3, dep(rows(giq, d.xq, cQ, np2), nullptr, 0, cX), i3, dep(one(Scan<RAW, true, SPL>{sj.sc}), cX, d3 + q3 + i3, nullptr), s4, dep(one(sj.qa), cX, d3 + q3 + i3, nullptr), QAll::blocks(T1), in, sn),
                    l.gdp.bytes() + l.db.bytes() + l.rd.bytes() + (scan ? l.iq.bytes() + (double)cap / NG * KvF<RAW>::ixb : 0), np1 + np2 + n3, {{"prep", 0, np1 + np2}, {"rd", np1 + np2, n3}, {"gather", np1 + np2 + n3, 1}, {"qkv", b3, q3 + i3}, {"scan", b3 + q3 + i3, s4}, {"q all", b3 + q3 + i3 + s4, 1}, {"scores in", b3 + q3 + i3 + s4 + 1, sn}});
         } else launch(d, "P2 qkv>scan|rd>gat", T1, jobs(prep(P{}, g1, d.xp, cP), np1, prep(PL{}, giq, d.xq, cQ), np2, dep(BfRowR{rd}, nullptr, 0, cG), n3, dep(one(gat), cG, n3, nullptr), 1, dep(BfRowR{gdb}, nullptr, 0, cX), d3,
                dep(rows(g1, d.xp, cP, np1), nullptr, 0, cX), q3, dep(rows(giq, d.xq, cQ, np2), nullptr, 0, cX), i3, dep(one(sc), cX, d3 + q3 + i3, nullptr), s3),
@@ -119,15 +120,14 @@ void Engine::Impl::mtp_pass(Card& d, int R, int cap) {
         unsigned *cM = sig(), *cW = sig();
         const AttnP ap{l.kv, scan ? d.sel : nullptr, d.y, d.part, d.xo, d.ctl, nh, cfg.topk, fq, d.pages(), 1};
         constexpr int na4 = NGRP * Attn<RAW>::blocks;
-        if (d.split) launch(d, "P4 attn>mrg|e2", T, jobs(dep(sj.attn(na4), nullptr, 0, cM), na4, dep(one(sj.mg), cM, na4, nullptr), MergeS::blocks, one(E2{e2, TOPK}), ne2), (double)std::min(cfg.topk, cap) * KvF<RAW>::kvb + be2, -1,
-                            {{"attn", 0, na4}, {"merge", na4, MergeS::blocks}, {"e2", na4 + MergeS::blocks, ne2}});
+        if (d.split) launch(d, "P4 attn>mrg|e2", T, jobs(dep(sj.attn(na4), nullptr, 0, cM), na4, dep(one(sj.mg), cM, na4, nullptr), sj.mg.blocks, one(E2{e2, TOPK}), ne2), (double)std::min(cfg.topk, cap) * KvF<RAW>::kvb + be2, -1,
+                            {{"attn", 0, na4}, {"merge", na4, sj.mg.blocks}, {"e2", na4 + sj.mg.blocks, ne2}});
         else launch(d, "P4 attn>mrg|e2", T, jobs(dep(one(Attn<RAW>{ap}), nullptr, 0, cM), Attn<RAW>::blocks, dep(one(Merge{ap}), cM, Attn<RAW>::blocks, nullptr), Merge::blocks, one(E2{e2, TOPK}), ne2), (double)std::min(cfg.topk, cap) * KvF<RAW>::kvb + be2, -1,
                {{"attn", 0, 64}, {"merge", 64, 24}, {"e2", 88, ne2}});
         launch(d, "P5 wo>ar|lat_ar|pf", T, jobs(dep(one(W{gwo}), nullptr, 0, cW), nwo, one(LatAr{{ex(RB2, 0, 0, at), d.w2p, l.lnw, d.latn, d.ssl}}), nl, dep(one(Ar{ar(1, d.pwo, nullptr, false, l.ffn, nullptr, false)}), cW, nwo, nullptr), na, dep(one(pf(l.s1.p)), cW, nwo, nullptr), np),
                l.wo.bytes(), nwo + nl, {{"wo", 0, nwo}, {"ar", nwo + nl, na}});
     };
-    if (d.raw) mqa(std::true_type{});
-    else mqa(std::false_type{});
+    split_pick(d, mqa);
     // ---- shared expert and latent up; the head input goes to a place of its own
     {
         using S1 = Tc<F8, 2, 6, E_ACT, IN_RMS>; using S2 = W2Shared; using U = BfG<M5_UPG>;

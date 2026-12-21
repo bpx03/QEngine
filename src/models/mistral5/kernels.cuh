@@ -27,6 +27,7 @@ constexpr int NPS = 8;                                   // partial sums of the 
 constexpr int RREC = 16 * ARW;                           // floats of one row's residual record
 
 #include "../../common/kernels/img_rows.cuh"           // g_img, emb_row: rows of the image table in place of token rows (ids >= kImgToken)
+#include "kernels/kv_place.cuh"
 #include "kernels/format.cuh"
 #include "kernels/step_jobs.cuh"
 #include "kernels/step_gemv.cuh"

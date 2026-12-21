@@ -345,6 +345,7 @@ int main(int argc, char** argv) try {
         else if (a == "--pf-link") { const std::string v = val(); if (v != "16" && v != "32") throw std::runtime_error("--pf-link 16 or 32"); cfg.link16 = v == "16"; }
         else if (a == "--cold") cfg.cold = std::stoi(val());
         else if (a == "--kv") { const std::string v = val(); if (v != "copy" && v != "split" && v != "ram") throw std::runtime_error("--kv split, copy or ram"); cfg.kv_split = v != "copy", cfg.kv_ram = v == "ram"; }
+        else if (a == "--kv-split") { if (!m5::kv_split_arg(val().c_str(), cfg.kv_uneven, cfg.kv_blocks)) throw std::runtime_error("--kv-split auto, equal or the shares of the cards (4,1,4)"); }
         else if (a == "--kv-cache") cfg.kv_cache = atoi(val().c_str());
         else if (a == "--pf-gather") cfg.gather = atoi(val().c_str());
         else if (a == "--topk") cfg.topk = atoi(val().c_str());

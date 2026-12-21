@@ -34,16 +34,16 @@ __global__ void k_pf_mqa_in(const bf16* x, const bf16* w, const bf16* b, int fq,
 // its own cache lies in pages, the copies in one piece each. own: the turn of this card (a copied cache: 0)
 struct PfPieces { char *kv[NG], *ik[NG]; Pages pg; int seq, own; int* inv = nullptr; };   // inv: K/V in host memory, the map of the layer's row cache (KvC): rows written leave it
 struct PfKvP { const float *y, *db; const bf16 *iw, *ib; int nh, ldy, pos, part; };   // part: 1 index key, 2 K and V; y: rows q, k, v
-template <bool RAW, bool SP = false> __global__ void k_pf_kv(const PfKvP p, const PfPieces s_) {   // KvPut for a block per token, 160 threads: K halves, V halves, index key
-    const int n = blockIdx.x, lane = threadIdx.x & 31, u = threadIdx.x >> 5, at = p.pos + n, pos = SP ? kv_place(at) : at;
-    const int turn = SP ? kv_turn_of(at) : 0;
+template <bool RAW, int SP = 0> __global__ void k_pf_kv(const PfKvP p, const PfPieces s_) {   // KvPut for a block per token, 160 threads: K halves, V halves, index key
+    const int n = blockIdx.x, lane = threadIdx.x & 31, u = threadIdx.x >> 5, at = p.pos + n, pos = SP ? at_place<SP>(at) : at;
+    const int turn = SP ? at_turn<SP>(at) : 0;
     char *kv = s_.kv[turn], *ix = s_.ik[turn];
     float v[4], s;
     if (u < 4 ? !(p.part & 2) : !(p.part & 1)) return;
     if (SP && !(u < 4 ? kv : ix)) return;
     const bool mine = turn == s_.own;
-    kv += (size_t)(mine ? s_.pg.at<SP>(s_.seq, pos, s_.pg.kv) : pos) * KvF<RAW>::kvb, ix += (size_t)(mine ? s_.pg.at<SP>(s_.seq, pos & ~3, s_.pg.ix) : pos & ~3) * KvF<RAW>::ixb;
-    if (mine && s_.inv && u == 0 && lane == 0) s_.inv[s_.pg.at<SP>(s_.seq, pos, s_.pg.kv)] = -1;
+    kv += (size_t)(mine ? at_row<SP>(s_.pg, s_.seq, pos, s_.pg.kv) : pos) * KvF<RAW>::kvb, ix += (size_t)(mine ? at_row<SP>(s_.pg, s_.seq, pos & ~3, s_.pg.ix) : pos & ~3) * KvF<RAW>::ixb;
+    if (mine && s_.inv && u == 0 && lane == 0) s_.inv[at_row<SP>(s_.pg, s_.seq, pos, s_.pg.kv)] = -1;
     if (u < 4) {
         float m = 0.f;
 #pragma unroll
@@ -66,7 +66,7 @@ template <bool RAW, bool SP = false> __global__ void k_pf_kv(const PfKvP p, cons
 // cache rows [n0, n), n0 a multiple of 32, -> fp16: K [n - n0][256] and index keys [n][128] with the columns in fragment layout, V by columns:
 // [n / 32][256][32] with the rows in fragment layout; R (if not 0): V by rows [n - n0][256], for the gathered form; V 0: only R. The last tile is filled up with zeros: its masked rows still enter the
 // products with weight 0, and 0 times a leftover infinity would be a NaN that the FP8 rounding turns into 0
-template <bool RAW, bool SP = false> __global__ void k_pf_kvx(int n0, int n, __half* K, __half* V, __half* I, __half* R, int part, const PfPieces s_) {   // part as in k_pf_kv: 32 or 128 threads per row
+template <bool RAW, int SP = 0> __global__ void k_pf_kvx(int n0, int n, __half* K, __half* V, __half* I, __half* R, int part, const PfPieces s_) {   // part as in k_pf_kv: 32 or 128 threads per row
     const int cw = part == 1 ? 32 : 128, q = (int)(((u64)blockIdx.x * blockDim.x + threadIdx.x) / cw), r = n0 + q, c = (int)(((u64)blockIdx.x * blockDim.x + threadIdx.x) % cw) + (part == 1 ? 128 : 0);   // 4 values each
     if (r >= ((n + 31) & ~31)) return;
     if (r >= n) {
@@ -76,9 +76,9 @@ template <bool RAW, bool SP = false> __global__ void k_pf_kvx(int n0, int n, __h
             for (int k = 0; k < 4; k++) V[(size_t)(q >> 5) * 8192 + ((c - 64) * 4 + k) * 32 + xperm(r & 31)] = __float2half_rn(0.f);
         return;
     }
-    const int turn = SP ? kv_turn_of(r) : 0, rq = SP ? kv_place(r) : r;
+    const int turn = SP ? at_turn<SP>(r) : 0, rq = SP ? at_place<SP>(r) : r;
     const bool mine = turn == s_.own;
-    const char *rp = s_.kv[turn] + (size_t)(mine ? s_.pg.at<SP>(s_.seq, rq, s_.pg.kv) : rq) * KvF<RAW>::kvb, *ix = s_.ik[turn] + (size_t)(mine ? s_.pg.at<SP>(s_.seq, rq & ~3, s_.pg.ix) : rq & ~3) * KvF<RAW>::ixb;
+    const char *rp = s_.kv[turn] + (size_t)(mine ? at_row<SP>(s_.pg, s_.seq, rq, s_.pg.kv) : rq) * KvF<RAW>::kvb, *ix = s_.ik[turn] + (size_t)(mine ? at_row<SP>(s_.pg, s_.seq, rq & ~3, s_.pg.ix) : rq & ~3) * KvF<RAW>::ixb;
     const int at = (c % 64) * 4, w = c / 64;             // 0: K, 1: V, 2: index key
     const char* s = w < 2 ? rp + w * (RAW ? 512 : 256) : ix + (r & 3) * (RAW ? 256 : 128);
     float v[4];

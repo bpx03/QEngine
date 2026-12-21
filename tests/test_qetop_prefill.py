@@ -81,6 +81,7 @@ def main():
     lj = jobs["long agent"]
     check("rows done exclude the cached start", lj.get("prefill_tok") == 20000, lj.get("prefill_tok"))
     check("rows to compute", lj.get("prefill_total") == 50000, lj.get("prefill_total"))
+    check("cached rows shown while the prompt is still prefilled", lj.get("cached") == 10000, lj.get("cached"))
     check("live rate ~10K tok/s", 9000 < (lj.get("prefill_tps") or 0) < 10100, lj.get("prefill_tps"))
     check("decoding job untouched", "prefill_total" not in jobs["decoder"])
     e.boom = True
@@ -150,6 +151,10 @@ def main():
     check("final rows after prefill_done", lj["state"] == "decode" and lj["prefill_tok"] == 50000, lj.get("prefill_tok"))
     out = render(m.snapshot())
     check("no top-bar line once decoding", "▶ prefill" not in out and "prefill tok/s ▶" not in out)
+    # the start-up warning of a K/V pool below the asked M5_KV_RAM_TOKENS (Mistral 5)
+    w = app.pool_short_line
+    check("4M asked, 1,274,880 there: a warning with both", all(s in w("4M", 1274880) for s in ("warning", "=4M:", "1274880")))
+    check("no warning: near the wish, none, GiB", [w("4M", 3999744), w("1100K", 1099776), w(None, 5), w("", 5), w("20G", 5)] == [""] * 5)
     print("FAILED: " + ", ".join(FAILS) if FAILS else "all ok")
     return 1 if FAILS else 0
 

@@ -2,26 +2,23 @@
 //   score = sum_h w_h relu(q_h . k), w = weights_proj(x) / sqrt(512) (signed), q = wq_b(LayerNorm x) as block FP8
 struct ScanP { const char* k; const float *q, *db; const bf16 *iw, *ib; const Ctl* ctl; float* sc; int fq; Pages pg; int cap; };
 struct ScanSP : ScanP { char* wr[NG - 1]; const unsigned* cnt; u64 rstr; int turn, topk, idx; };   // split cache: the peers' buffers for the scores of this card [row][unit of 8 rows][3 words]
-template <bool RAW, bool MR = false, bool SP = false> struct Scan {   // 8 rows per warp (2 tiles); the current token's key comes from registers, MR: those of its sequence in this step before it too. SP: units of the rows that this card holds; their scores go to the peers as well
-    std::conditional_t<SP, ScanSP, ScanP> p;
+template <bool RAW, bool MR = false, int SP = 0, bool LOC = false> struct Scan {   // LOC: the scores stay on this card, by place (Cand, attention_split.cuh)
+      // 8 rows per warp (2 tiles); the current token's key comes from registers, MR: those of its sequence in this step before it too. SP: units of the rows that this card holds; their scores go to the peers as well
+    std::conditional_t<SP != 0, ScanSP, ScanP> p;
     static constexpr int rpw = 8;
     DI void run(int blk, int row, u64*) const { one(blk * (blockDim.x >> 5) + (threadIdx.x >> 5), row); }
-    DI int units(int row) const { const int n = (int)p.ctl->pos[row] + 1; if constexpr (SP) return n > p.topk ? (kv_held(p.turn, n) + rpw - 1) / rpw : 0; else return (n + rpw - 1) / rpw; }   // SP: none where every row is selected
-    DI void one(int wi, int row) const {              // rows 8 wi .. 8 wi + 7 of the index; called by a warp
-        const int lane = threadIdx.x & 31, pos = lane & 7, rg = lane >> 3;
-        const int cur = (int)p.ctl->pos[row];
-        int t0 = wi * rpw / 4, off = 0;                  // off: tiles of other cards before this one
-        if constexpr (SP) { if (cur < p.topk) return; const int g = kv_pos(p.turn, wi * rpw) / 4; off = g - t0, t0 = g; }
-        float out[2] = {0.f, 0.f};
-        if (t0 * 4 > cur) return;
-        float q[4][16], hw[4];
+    DI int units(int row) const { const int n = (int)p.ctl->pos[row] + 1; if constexpr (SP) return n > p.topk ? (at_held<SP>(p.turn, n) + rpw - 1) / rpw : 0; else return (n + rpw - 1) / rpw; }   // SP: none where every row is selected
+    struct Qry { float q[4][16], hw[4]; };
+    DI void query(int row, Qry& z) const {            // the row's query as this lane needs it: the same for every tile
+        const int pos = threadIdx.x & 7;
+        auto &q = z.q; auto &hw = z.hw;
 #pragma unroll
         for (int h = 0; h < 4; h++) {
             float m = 0.f;
 #pragma unroll
             for (int i = 0; i < 4; i++) {
-                const float4 z = ((const float4*)(p.q + row * YS + h * 128))[pos * 4 + i];
-                q[h][4 * i] = z.x, q[h][4 * i + 1] = z.y, q[h][4 * i + 2] = z.z, q[h][4 * i + 3] = z.w;
+                const float4 y = ((const float4*)(p.q + row * YS + h * 128))[pos * 4 + i];
+                q[h][4 * i] = y.x, q[h][4 * i + 1] = y.y, q[h][4 * i + 2] = y.z, q[h][4 * i + 3] = y.w;
             }
             if (p.fq) {
 #pragma unroll
@@ -34,11 +31,22 @@ template <bool RAW, bool MR = false, bool SP = false> struct Scan {   // 8 rows 
             for (int i = 0; i < 16; i++) q[h][i] *= KvF<RAW>::qf;
             hw[h] = p.db[row * DBS + 128 + h] * 0.04419417382415922f;
         }
+    }
+    DI bool there(int wi, int row) const { const int cur = (int)p.ctl->pos[row]; int g = wi * rpw; if constexpr (SP) { if (cur < p.topk) return false; g = at_pos<SP>(p.turn, g) / 4 * 4; } return g <= cur; }
+    DI void one(int wi, int row) const { if (!there(wi, row)) return; Qry z; query(row, z); tiles(wi, row, z); }   // rows 8 wi .. 8 wi + 7 of the index; called by a warp
+    DI void tiles(int wi, int row, const Qry& z) const {
+        const auto &q = z.q; const auto &hw = z.hw;
+        const int lane = threadIdx.x & 31, pos = lane & 7, rg = lane >> 3;
+        const int cur = (int)p.ctl->pos[row];
+        int t0 = wi * rpw / 4, off = 0;                  // off: tiles of other cards before this one
+        if constexpr (SP) { if (cur < p.topk) return; const int g = at_pos<SP>(p.turn, wi * rpw) / 4; off = g - t0, t0 = g; }
+        float out[2] = {0.f, 0.f};
+        if (t0 * 4 > cur) return;
 #pragma unroll
         for (int tt = 0; tt < rpw / 4; tt++) {
             const int t = t0 + tt;
             if (t * 4 > cur) break;
-            const char* tp = p.k + (size_t)p.pg.template at<SP>((int)p.ctl->seq[row], (t - off) * 4, p.pg.ix) * KvF<RAW>::ixb;
+            const char* tp = p.k + (size_t)at_row<SP>(p.pg, (int)p.ctl->seq[row], (t - off) * 4, p.pg.ix) * KvF<RAW>::ixb;
             float v[16], sc;
             if (RAW) {
                 const uint4 a = ldcs(tp + rg * 256 + pos * 32), b = ldcs(tp + rg * 256 + pos * 32 + 16);
@@ -82,10 +90,10 @@ template <bool RAW, bool MR = false, bool SP = false> struct Scan {   // 8 rows 
                 for (int i = 0; i < 16; i++) d[i & 3] = fmaf(v[i], q[h][i], d[i & 3]);
                 s += hw[h] * fmaxf(0.f, wsum((d[0] + d[1]) + (d[2] + d[3]), 8) * sc);
             }
-            if (pos == 0 && t * 4 + rg <= cur) p.sc[row * p.cap + t * 4 + rg] = s;
+            if (pos == 0 && t * 4 + rg <= cur) p.sc[row * p.cap + (LOC ? t - off : t) * 4 + rg] = s;
             out[tt] = s;
         }
-        if constexpr (SP) {                              // 8 scores in three words, by lanes 0 .. 2
+        if constexpr (SP && !LOC) {                              // 8 scores in three words, by lanes 0 .. 2
             unsigned a[3];
 #pragma unroll
             for (int j = 0; j < 3; j++) { const int i = min(lane * 3 + j, 7); const float x = __shfl_sync(0xffffffffu, out[0], (i & 3) * 8), y = __shfl_sync(0xffffffffu, out[1], (i & 3) * 8); a[j] = __float_as_uint(i < 4 ? x : y); }
@@ -96,26 +104,41 @@ template <bool RAW, bool MR = false, bool SP = false> struct Scan {   // 8 rows 
     }
 };
 // Scan for all rows of a step: the warps of nblk blocks deal out the positions that each row really has, so a long conversation costs the short ones nothing
-template <bool RAW, bool SP = false> struct ScanW {
-    std::conditional_t<SP, ScanSP, ScanP> p; int nr, nblk;
+template <bool RAW, int SP = 0, bool LOC = false> struct ScanW {
+    std::conditional_t<SP != 0, ScanSP, ScanP> p; int nr, nblk, ch = 1;   // ch: units that a warp takes at a time
     static constexpr int RU = MAXR;
     DI void run(int blk, int, u64*) const {
-        auto units = [&](int r) { return Scan<RAW, true, SP>{p}.units(r); };
-        int at = 0, row = 0, n = units(0);       // the row of unit i, its first unit and its units
+        auto units = [&](int r) { return Scan<RAW, true, SP, LOC>{p}.units(r); };
+        const Scan<RAW, true, SP, LOC> s{p};
+        int at = 0, row = 0, n = units(0), had = -1;   // the row of piece i, its first piece and its units; the row whose query is here
+        typename Scan<RAW, true, SP, LOC>::Qry z;
         for (int i = blk * (blockDim.x >> 5) + (threadIdx.x >> 5);; i += nblk * (blockDim.x >> 5)) {
-            while (row < nr && i >= at + n) { at += n, row++; if (row < nr) n = units(row); }
+            while (row < nr && i >= at + (n + ch - 1) / ch) { at += (n + ch - 1) / ch, row++; if (row < nr) n = units(row); }
             if (row >= nr) return;
-            Scan<RAW, true, SP>{p}.one(i - at, row);
+            for (int u = (i - at) * ch, e = min(u + ch, n); u < e; u++) {
+                if (!s.there(u, row)) break;
+                if (had != row) s.query(row, z), had = row;   // rounding the query costs more than the 8 products behind it
+                s.tiles(u, row, z);
+            }
         }
     }
 };
 // Top `topk` rows of the index, ties to the lowest position, in position order. Keys are the scores as 24-bit fixed point
 // over their range; three rounds of 256 bins find the last key taken and how many rows with that key fit. A block covers
 // 4,096 positions; several blocks merge their ranges, histograms and counts in global memory.
-struct SelP { const float* sc; int* ids; unsigned* g; const Ctl* ctl; int cap, nb, topk, layer; const unsigned* cnt; };
+// M = 1: of the rows that this card holds, by place (scores of Scan with LOC); M = 2: of the candidates of all cards (Cand), with words of the scratch of its own
+struct SelP { const float* sc; int* ids; unsigned* g; const Ctl* ctl; int cap, nb, topk, layer; const unsigned* cnt; int turn = 0; };
 constexpr int SEL_NB = 256;        // blocks at most: 1M positions
-constexpr int SEL_G = 4096;        // words of scratch per row: [0, 1024) round totals, then per-block records
-struct Select {
+constexpr int SEL_G = 4096;        // words of scratch per row: [0, 1024) round totals, then per-block records; from 3072 on the same for M = 2: 768 and two records
+#ifdef M5_SELCHK
+#define M5_CHK 1
+#else
+#define M5_CHK 0
+#endif
+constexpr int SEL_LO = 4000;       // words of that scratch: the lowest score of this card's rows, of all cards
+constexpr int CANDS = 8192;        // places for the candidates of a row: two blocks of the selection
+template <int SP> DI int cand_n(int turn, int n, int topk) { return n > topk ? min(at_held<SP>(turn, n), topk) : 0; }   // candidates of a card for a row of n positions
+template <int M = 0, int SP = 1> struct SelectT {
     SelP p;
     // all nb blocks of the row have stored a word with the step's tag in column c of their record (record: 8 words); wa, wb: words 1
     // and 2 of every record. A thread per block, so the round trips run side by side
@@ -139,14 +162,18 @@ struct Select {
         __shared__ int cnt[20];
         __shared__ unsigned wa[SEL_NB], wb[SEL_NB];
         const int t = threadIdx.x, T = blockDim.x, nw = T >> 5, per = 4096 / T, lane = t & 31, warp = t >> 5;
-        const int n = (int)p.ctl->pos[row] + 1, base = blk * 4096;
+        int n = (int)p.ctl->pos[row] + 1;
+        const int base = blk * 4096;
         int* ids = p.ids + row * KSEL;
+        if constexpr (M == 1) { if (n <= p.topk) return; n = at_held<SP>(p.turn, n); }
+        if constexpr (M == 2) if (n > p.topk) { int s = 0; for (int g = 0; g < NG; g++) s += cand_n<SP>(g, n, p.topk); n = s; }
+        if (M == 1 && n <= p.topk && t == 0 && blk == 0) p.g[row * SEL_G + SEL_LO] = __float_as_uint(1e30f);
         if (n <= p.topk) {   // everything is selected
             for (int i = t; i < n && blk == 0; i += T) ids[i] = i;
             return;
         }
         const float* sc = p.sc + row * p.cap;
-        unsigned *tot = p.g + row * SEL_G, *rec = tot + 1024;
+        unsigned *tot = p.g + row * SEL_G + (M == 2 ? 3072 : 0), *rec = tot + (M == 2 ? 768 : 1024);
         const unsigned tag = p.cnt[row] * 64u + (unsigned)p.layer;   // the layers of a step share the scratch
         const int nb = min(p.nb, (n + 4095) / 4096);   // the blocks that this row has positions for
         if (blk >= nb) return;
@@ -170,6 +197,8 @@ struct Select {
             meet(nb, rec, blk, 0, tag, wa, wb);
             for (int b = 0; b < nb; b++) hi_ = fmaxf(hi_, __uint_as_float(wa[b])), lo_ = fminf(lo_, __uint_as_float(wb[b]));
         }
+        if constexpr (M == 1) if (t == 0 && blk == 0) p.g[row * SEL_G + SEL_LO] = __float_as_uint(lo_);   // the lowest score of all travels too: the keys are the same as from all scores
+        if constexpr (M == 2) lo_ = fminf(lo_, __uint_as_float(p.g[row * SEL_G + SEL_LO + 1]));
         const float f = hi_ > lo_ ? 16777215.f / (hi_ - lo_) : 0.f;
         unsigned key[32];
 #pragma unroll
@@ -239,3 +268,4 @@ struct Select {
             }
     }
 };
+using Select = SelectT<>;

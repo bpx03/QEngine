@@ -4,10 +4,10 @@ QEngine runs on 64-bit Windows since 2.0.0. The installer covers Qwen4-35B-A3B (
 small-VRAM mode), Qwen3.8-Flash-Next, Qwen3.8-27B and, since 2.6.0, [Mistral 5 Nano](#mistral-5-nano) on three or two
 24 GB cards. DeepSeek-V4.1-Flash, GLM-5.3-Flash, gpt-oss-120B and Inkling-2-Mini need Linux for now.
 
-**Download:** [QEngine 2.6.0](https://github.com/bpx03/QEngine/releases/tag/v2.6.0):
-[`QEngine-2.6.0-win-x64-setup.exe`](https://github.com/bpx03/QEngine/releases/download/v2.6.0/QEngine-2.6.0-win-x64-setup.exe)
+**Download:** [QEngine 2.6.1](https://github.com/bpx03/QEngine/releases/tag/v2.6.1):
+[`QEngine-2.6.1-win-x64-setup.exe`](https://github.com/bpx03/QEngine/releases/download/v2.6.1/QEngine-2.6.1-win-x64-setup.exe)
 (installer) and
-[`QEngine-2.6.0-win-x64.sha256`](https://github.com/bpx03/QEngine/releases/download/v2.6.0/QEngine-2.6.0-win-x64.sha256)
+[`QEngine-2.6.1-win-x64.sha256`](https://github.com/bpx03/QEngine/releases/download/v2.6.1/QEngine-2.6.1-win-x64.sha256)
 (checksums). Later versions: the [releases page](https://github.com/bpx03/QEngine/releases); each release with Windows
 support lists `QEngine-<version>-win-x64-setup.exe` and `QEngine-<version>-win-x64.sha256` under its assets. It needs
 an NVIDIA RTX 30, 40 or 50 series card and a current NVIDIA driver (CUDA 13.1 or newer); nothing else to install:
@@ -23,8 +23,8 @@ not supported. Laptops with built-in graphics plus an NVIDIA RTX card work; QEng
    installer. In PowerShell:
 
    ```powershell
-   Get-FileHash .\QEngine-2.6.0-win-x64-setup.exe
-   Get-Content .\QEngine-2.6.0-win-x64.sha256
+   Get-FileHash .\QEngine-2.6.1-win-x64-setup.exe
+   Get-Content .\QEngine-2.6.1-win-x64.sha256
    ```
 
    The `Hash` it prints must equal the setup.exe line of the `.sha256` file (case does not matter). If it does not, delete the file and

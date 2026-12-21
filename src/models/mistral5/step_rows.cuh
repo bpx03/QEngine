@@ -114,8 +114,9 @@ void Engine::Impl::rows_block(Card& c, int b, int cap) {
         else if (gr > 1) pick(std::integral_constant<int, 2>{});
         else pick(std::integral_constant<int, 1>{});
     } else {
-        auto mqa = [&](auto raw, auto GN) {
+        auto mqa = [&](auto raw, auto spl, auto GN) {
             constexpr bool RAW = decltype(raw)::value;
+            constexpr int SPL = decltype(spl)::value;
             constexpr int gn = decltype(GN)::value;
             using Q = TcR<F8, 1, 12, E_RAW, IN_RMS, 1, 2, gn>;
             const bool scan = cap > cfg.topk;
@@ -126,7 +127,7 @@ void Engine::Impl::rows_block(Card& c, int b, int cap) {
             const ScanW<RAW> sc{{l.ik, yq, c.ydb, l.kw, l.kb, c.ctl, c.isc, fq, c.pages(), cap}, R, sb};
             const int T1 = 384, n3 = grid<BfRowR>(l.rd.rows, T1), d3 = grid<BfRowR>(l.db.rows, T1), q3 = grid<Q>(l.gdp.rows, T1), np1 = Prep<F8, IN_RMS>::blocks(R, 96, T1), np2 = scan ? np1 : 0;
             const int i3 = scan ? grid<Q>(512, T1) : 0, b3 = np1 + np2 + n3 * gr + R + 1 + d3 * gr;
-            const SplitJobs<RAW> sj = c.split ? split_jobs<RAW>(c.pass ? mb : this->c, c, this->c[r], l, nh, cap, cfg, cnt(c), c.pass ? 251 : b, -1, bad_at(b, 1)) : SplitJobs<RAW>{};
+            const SplitJobs<RAW, SPL> sj = c.split ? split_jobs<RAW, SPL>(c.pass ? mb : this->c, c, this->c[r], l, nh, cap, cfg, cnt(c), c.pass ? 251 : b, -1, bad_at(b, 1)) : SplitJobs<RAW, SPL>{};
             unsigned* cS = cD + 8;                           // cD is free here: cD the queries, cS the selection
             if (c.split) launch(c, "A1 qkv|rd>gat", T1, jobs(prep(Prep<F8, IN_RMS>{}, g1, c.xp, cP), np1, prep(Prep<F8, IN_LN>{}, giq, c.xq, cQ), np2, dep(BfRowR{rd}, nullptr, 0, cR), n3, dep(gat, cR, n3 * gr, cU), 1, dep(uni, cU, R, nullptr), 1, BfRowR{gdb}, d3,
                    dep(rows8(Q{}, g1, c.xp, cP, np1), nullptr, 0, cD), q3, rows8(Q{}, giq, c.xq, cQ, np2), i3, dep(sj.qa, cD, q3 * units<Q>(R), nullptr), QAll::blocks(T1)),
@@ -144,10 +145,10 @@ void Engine::Impl::rows_block(Card& c, int b, int cap) {
             const int uw = units<W>(R), ne2 = E2::blocks(LAT, R, 0), nwo = grid<W>(H, T), nar = ArR::blocks(R, T), npf = Prep<F8, IN_RMS>::blocks(R, 96, T);
             constexpr int nb1 = 164;
             if (c.split) {
-                const int s4 = scan ? std::min(cap / KVRND * R + 1, 328) : 0, sn = scan ? ScIn::blocks(R, cap, T) : 0;
-                ScIn in = sj.in;
+                const int s4 = scan ? std::min((c.km->even ? cap / KVRND : split_scan(c, cap) / 32) * R + 1, 328) : 0, sn = scan ? sj.in.blocks(R, split_words(c, cap), T) : 0;
+                auto in = sj.in;
                 in.nblk = sn;
-                const auto sw = dep(ScanW<RAW, true>{sj.sc, R, s4}, nullptr, 0, cX);
+                const auto sw = dep(ScanW<RAW, SPL>{sj.sc, R, s4}, nullptr, 0, cX);
                 const auto si = dep(in, nullptr, 0, cX);
                 const auto se = dep(sl, cX, s4 + sn, cS);
                 const auto ow = dep(sj.own, cS, nsel * R, nullptr);
@@ -161,7 +162,33 @@ void Engine::Impl::rows_block(Card& c, int b, int cap) {
                     if (many) launch(c, "A2c kv", T, jobs(sj.put, 1, ow, 1), 0);
                     else launch(c, "A2c kv|e1", T, jobs(sj.put, 1, ow, 1, ef, nb1), be1, -1, {{"e1", 2 * R, nb1}});
                 };
-                if (many) {
+                static const bool prune_on = !getenv("M5_SEL_PRUNE") || atoi(getenv("M5_SEL_PRUNE"));   // 0: all scores travel, as below PRUNE_CAP
+                if (scan && prune_on && cap >= PRUNE_CAP) {   // CandP: only the best rows of each card travel
+                    const int nl = (split_scan(c, cap) + 4095) / 4096;
+                    SelP s1 = sl.p, s2 = sl.p;
+                    s1.ids = (int*)sj.cd.own, s1.nb = nl, s1.turn = c.turn, s2.sc = sj.cd.cs, s2.nb = CANDS / 4096, s2.cap = CANDS;
+                    static const int ch_set = getenv("M5_SCAN_CH") ? std::max(1, atoi(getenv("M5_SCAN_CH"))) : 0;
+                    const ScanW<RAW, SPL, true> sw1{sj.sc, R, s4, ch_set ? ch_set : std::clamp(cap / 16384, 4, 24)};
+                    if (many) launch(c, "A2a e1|scan", T, jobs(em, nb1, sw1, s4), by, -1, {{"e1", 0, nb1}, {"scan", nb1, s4}});
+                    else launch(c, "A2a scan", T, jobs(sw1, s4), by - be1, -1, {{"scan", 0, s4}});
+                    const int nbs = CandSend<SPL>::NB, nbr = CandRecv<SPL>::NB;
+                    launch(c, "A2b sel>send|recv", T, jobs(dep(SelectT<1, SPL>{s1}, nullptr, 0, cS), nl, dep(CandSend<SPL>{sj.cd}, cS, nl * R, nullptr), nbs, CandRecv<SPL>{sj.cd}, nbr), 0, -1, {{"select", 0, nl * R}, {"send", nl * R, nbs * R}, {"recv", (nl + nbs) * R, nbr * R}}, nl);
+                    launch(c, "A2c merge", T, jobs(CandMerge<SPL>{sj.cd}, CandMerge<SPL>::NB), 0);
+                    const auto sf = dep(SelectT<2, SPL>{s2}, nullptr, 0, cS + 8);
+                    const auto mp = dep(CandMap{sj.cd}, cS + 8, s2.nb * R, cS + 16);
+                    const auto ow2 = dep(sj.own, cS + 16, R, nullptr);
+                    if (many) launch(c, "A2d sel>map>own|kv", T, jobs(sf, s2.nb, mp, 1, sj.put, 1, ow2, 1), 0, -1, {}, s2.nb);
+                    else launch(c, "A2d sel>map>own|kv|e1", T, jobs(sf, s2.nb, mp, 1, sj.put, 1, ow2, 1, ef, nb1), be1, -1, {}, s2.nb);
+#ifdef M5_SELCHK
+                    if (!c.pass) {   // both ways, compared (test build)
+                        auto sc2 = sj.sc; auto in2 = in; sc2.idx = in2.idx = sj.cd.idx ^ 64;
+                        SelP o = sl.p; o.ids = c.sel + (size_t)c.rows * KSEL; o.layer = 62 - (sl.p.layer & 15); 
+                        launch(c, "chk scan", T, jobs(ScanW<RAW, SPL>{sc2, R, s4}, s4, in2, sn), 0);
+                        launch(c, "chk sel", T, jobs(Select{o}, nsel), 0, -1, {}, nsel);
+                        launch(c, "chk cmp", T, jobs(SelCmp{c.sel, o.ids, c.isc, c.ctl, cfg.topk, cap, b, (int*)c.selg + (size_t)c.rows * SEL_G}, 1), 0);
+                    }
+#endif
+                } else if (many) {
                     const auto j = jobs(em, nb1, sw, s4, si, sn, se, nsel, sj.put, 1, ow, scan || c.ram ? 1 : 0);
                     if (sel_fits(c, T, j, nsel)) launch(c, "A2 e1|scan>sel|kv", T, j, by, -1, {{"e1", 0, nb1}, {"scan", nb1, s4}, {"scores in", nb1 + s4, sn}, {"select", nb1 + s4 + sn, nsel * R}});
                     else apart();
@@ -181,8 +208,8 @@ void Engine::Impl::rows_block(Card& c, int b, int cap) {
                 const auto at = dep(sj.attn(n0), nullptr, 0, cM);
                 const auto mg = dep(sj.mg, cM, n0, nullptr);
                 const double by = (double)std::min(cfg.topk, pos + 1) * KvF<RAW>::kvb * R;
-                if (many) launch(c, "A3 e2|attn>mrg", T, jobs(ColW<F4, 4, 4, 1>{e2, c.le, c.un, ew}, ew, at, n0, mg, MergeS::blocks), by + be2, -1, {{"e2", 0, ew}, {"attn", ew, n0}, {"merge", ew + n0, MergeS::blocks * R}});
-                else launch(c, "A3 attn>mrg", T, jobs(at, n0, mg, MergeS::blocks), by, -1, {{"attn", 0, n0}, {"merge", n0, MergeS::blocks * R}});
+                if (many) launch(c, "A3 e2|attn>mrg", T, jobs(ColW<F4, 4, 4, 1>{e2, c.le, c.un, ew}, ew, at, n0, mg, sj.mg.blocks), by + be2, -1, {{"e2", 0, ew}, {"attn", ew, n0}, {"merge", ew + n0, sj.mg.blocks * R}});
+                else launch(c, "A3 attn>mrg", T, jobs(at, n0, mg, sj.mg.blocks), by, -1, {{"attn", 0, n0}, {"merge", n0, sj.mg.blocks * R}});
             } else if (many) {                             // the routed w2 as a walk beside the attention, two of four blocks on an SM
                 using EW = ColW<F4, 4, 4, 1>;
                 const int ew = 164, n0 = Attn<RAW>::blocks * R;
@@ -197,9 +224,7 @@ void Engine::Impl::rows_block(Card& c, int b, int cap) {
             else launch(c, "A45 wo>ar|e2|pf", T, jobs(dep(wj, nullptr, 0, cW), nwo, dep(ArR{amix, R, rW, 8 * uw}, nullptr, 0, cA), nar, dep(ps, cA, nar, nullptr), npf, E2{e2, c.le, c.un, 0}, ne2, dep(pf(l.s1.p), cW, nwo * uw, nullptr), np), l.wo.bytes() + be2, nwo * uw,
                    {{"wo", 0, nwo * uw}, {"ar", nwo * uw, nar}, {"prep", nwo * uw + nar, npf}, {"e2", nwo * uw + nar + npf, ne2}, {"pf", nwo * uw + nar + npf + ne2, np}});
         };
-        auto pick = [&](auto raw) { if (gr > 1) mqa(raw, std::integral_constant<int, MAXR / 8>{}); else mqa(raw, std::integral_constant<int, 1>{}); };
-        if (c.raw) pick(std::true_type{});
-        else pick(std::false_type{});
+        split_pick(c, [&](auto raw, auto spl) { if (gr > 1) mqa(raw, spl, std::integral_constant<int, MAXR / 8>{}); else mqa(raw, spl, std::integral_constant<int, 1>{}); });
     }
 
     if (!k.ffn) return;

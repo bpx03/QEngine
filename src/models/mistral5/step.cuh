@@ -45,7 +45,7 @@ Engine::Impl::Impl(const Config& x) : Impl(x, nullptr) {
     }
     par(NG, [&](int r) {
         Card& k = c[r];
-        k.r = r, k.seqs = cfg.seqs, k.rows = cfg.rows, k.ctx = cfg.ctx, k.raw = !cfg.fp8_act, k.split = cfg.kv_split, k.turn = kv_turn(r), k.hrx = link.host;
+        k.r = r, k.seqs = cfg.seqs, k.rows = cfg.rows, k.ctx = cfg.ctx, k.raw = !cfg.fp8_act, k.split = cfg.kv_split, k.turn = kv_turn(r), k.km = &km, k.hrx = link.host;
         k.use();
         CU(cudaStreamCreate(&k.s));
         const u64 R = k.rows;
@@ -58,7 +58,7 @@ Engine::Impl::Impl(const Config& x) : Impl(x, nullptr) {
         k.isc = k.mal<float>(R * cfg.ctx, true), k.part = k.mal<float>(R * PTS * 4 * (k.split ? NGRP : 1)), k.ew = k.mal<float>(R * ISS);
         k.x1 = k.mal<bf16>(R * RS, true), k.x2 = k.mal<bf16>(R * RS, true), k.xo = k.mal<bf16>(R * XOS), k.lat = k.mal<bf16>(R * LAT), k.latn = k.mal<bf16>(R * LAT);
         k.a1 = k.mal<bf16>(A1S), k.as = k.mal<bf16>(ASS);   // steps with several rows keep lists instead
-        k.ids = k.mal<int>(R * ISS), k.sel = k.mal<int>(R * KSEL), k.selg = k.mal<unsigned>(R * SEL_G, true);
+        k.ids = k.mal<int>(R * ISS), k.sel = k.mal<int>((u64)R * KSEL * (M5_CHK + 1)), k.selg = k.mal<unsigned>(R * SEL_G + M5_CHK * 64, true);
         if (k.split) split_init(k, (int)R);
         k.best = k.mal<float2>(R * HWARPS), k.cand = k.mal<float2>(R * NCAND), k.full = k.mal<float2>(R * HWARPS), k.ub = k.mal<float>(R * HROWS), k.top = k.mal<float>(R);
         const std::vector<float2> lowest(R * HWARPS, float2{-1e30f, 0.f});
@@ -99,7 +99,7 @@ Engine::Impl::~Impl() {
         cudaStreamDestroy(k.s);
     }
     for (int r = 0; r < NG; r++) { cudaSetDevice(r); if (xs[r]) cudaStreamDestroy(xs[r]); for (char* p : stage[r]) if (p) cudaFreeHost(p); }
-    for (int r = 0; r < NG; r++) { for (char* p : regs[r]) cudaHostUnregister(p); if (hkv[r]) free_kv(hkv[r], hlen); }
+    for (int r = 0; r < NG; r++) { for (char* p : regs[r]) cudaHostUnregister(p); if (hkv[r]) free_kv(hkv[r], hlen[r]); }
     for (int r = 0; r < NG; r++) if (!vr[r].empty()) cudaSetDevice(r), vr[r].free_all();
     for (int r = 0; r < NG; r++) for (auto& g : xr[r]) cudaSetDevice(r), g.free_all();
     if (img) cudaFreeHost(img);
@@ -178,6 +178,9 @@ void Engine::reset(const std::vector<std::vector<int>>& prompts) {
 }
 
 void Engine::begin(int seq, int pos) {
+#ifdef M5_SELCHK
+    for (auto& k : this->m->c) { int o[10]; k.use(); cudaDeviceSynchronize(); cudaMemcpy(o, (int*)k.selg + (size_t)k.rows * SEL_G, 40, cudaMemcpyDeviceToHost); fprintf(stderr, "SELCHK card %d: %d differ, %d rows compared; first: layer %d row %d n %d place %d new %d old %d, scores %.9g %.9g\n", k.r, o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], *(float*)(o + 8), *(float*)(o + 9)); }
+#endif
     Impl& e = *m;
     e.alive();
     MCHECK(seq >= 0 && seq < e.cfg.seqs && !e.last.open, "sequence %d of %d", seq, e.cfg.seqs);

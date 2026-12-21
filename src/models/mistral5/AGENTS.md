@@ -14,7 +14,7 @@ FFN (28 MoE with a shared expert, 4 dense, 8 none). Three residual streams; rout
 | `state.cuh` | block pattern, split over the cards, `Layer`, `Card`, `Engine::Impl` |
 | `load.cuh` | safetensors, slices, repack; only `load_experts` knows how w1 / w2 are stored |
 | `step_launch.cuh` | jobs of a launch, launch order |
-| `step_rows.cuh` | steps of several rows: `rows_block`, `Engine::step`, `commit` |
+| `step_rows.cuh` | steps of several rows: `rows_block`, `Engine::step`, `commit`; `M5_SEL_PRUNE`, `M5_SCAN_CH` |
 | `step_plan.h` | no CUDA: row places, commit lists, times for the choice of drafts |
 | `step_mtp.cuh` | MTP drafter: passes, number of drafts, `round`, `feed`, `feed_multi` |
 | `sample_rule.h`, `step_sample.cuh` | sampling rule and noise, same bits on cards and host |
@@ -23,6 +23,7 @@ FFN (28 MoE with a shared expert, 4 dense, 8 none). Three residual streams; rout
 | `kv_pool.h`, `step_pool.cuh` | pages of K/V rows, states; VMM range, tables, host copies; `--kv ram`; images |
 | `step_batch.cuh` | many conversations with drafts: passes, rows |
 | `kv_split.h`, `step_split.cuh` | split K/V cache: places, buffers, jobs |
+| `kv_plan.h`, `step_uneven.cuh` | `M5_KV_SPLIT` |
 | `load_basis.cuh` | directions of the draft head |
 | `exchange_comm.*` | P2P or host memory (`comm.cu`) |
 | `step.cuh` | construction, reset, graphs, decode loop |
@@ -43,7 +44,7 @@ FFN (28 MoE with a shared expert, 4 dense, 8 none). Three residual streams; rout
 | `router.cuh`, `moe.cuh` | gather + top 10; latent all-reduce |
 | `attention_gdp.cuh` | GDP delta rule; several rows in order (`DeltaR`), accepted rows into the state (`k_commit`) |
 | `kv.cuh`, `attention_indexer.cuh`, `attention.cuh` | K/V and index rows; scores, top-2,048; attention over them |
-| `attention_split.cuh` | the same, split cache |
+| `attention_split.cuh`, `kv_place.cuh` | the same, split cache; places (SP 2: uneven) |
 | `prefill_gemm.cuh` | GEMM of all weight formats |
 | `prefill_gemm8.cuh` | INT8 tensor cores, activations in 8 bits (lossy): routed experts, GDP projections |
 | `router_prefill.cuh`, `exchange_prefill.cuh` | top 10, expert row lists; row owner; latent sum |
@@ -81,7 +82,7 @@ rounded at load (the checkpoint holds unrounded bf16). The embedding is in host 
 - `bash src/models/mistral5/build.sh` (Windows: `CMakeLists.txt`): `build_mistral5/m5_run`, `libqmistral5.so`; `PROF=1`: `m5_run_prof`; `OUT=`, `CXX=`, `EXTRA=`, `NG=`, `ARCHS=`. IEEE math.
 - `m5_run --ids FILE --gen N`; `--mtp 5`: drafts; `--jobs FILE`: many prompts, plain and with drafts; `--help`.
 - Server: `server/run.sh PORT --model DIR` (`QE_DEVICES` of 2 cards: `build_mistral5_2`); `M5_GDP=bf16`: original mode; `SWITCHES.md`.
-- K/V cache: split by position; `--kv copy`: all on each; `--kv ram`: K/V rows in host RAM, index rows and a row cache (`KvC`, `Need`) on the cards.
+- K/V cache: split by position; `--kv copy`: all on each; `--kv ram`: K/V rows in host RAM, index rows and a row cache (`KvC`, `Need`) on the cards; `--kv-split 4,1,4`: shares.
 - Lossy prefill forms, on with `--gdp int8`: `--pf-exp`, `--pf-gdp`, `--pf-link 16`.
 - Images (`--vision 1`): PyTorch encoder in the server (`features/vision_mistral.py`); an encode borrows free pool pages (`KvPool::lend`); ids >= kImgToken
   read the image table (`emb_row`).
@@ -91,13 +92,12 @@ rounded at load (the checkpoint holds unrounded bf16). The embedding is in host 
 - Blocks of a launch are dispatched in index order: a job waits only for jobs before it. `Select` waits for its own: `on_card`.
 - A wait inside a launch does not invalidate L1: no job may read a buffer before it waits for it there, not even as a prefetch.
 - Dependency counters accumulate: every captured graph adds the same number per step to a counter (`Nop`).
-- A launch gets its largest job's registers: top of `step_launch.cuh`.
 - Scratch shared by layers: a tag per layer.
-- A graph holds addresses inside page 0 of the pool, never a sequence's pages: those come from tables.
+- A graph holds addresses in page 0 of the pool; a sequence's pages come from tables.
 - Tags in a row's buffers count the row's steps (`Ctl::cnt`), not the engine's: top of `exchange_ar.cuh`.
-- A row's result does not depend on the number of rows in the step, bit for bit: multi-row kernels keep the one-row kernels' sums; change both.
+- A row's result does not depend on the rows of the step, bit for bit: change one- and multi-row kernels together.
 - Prefill: a result does not depend on the split of the prompt while chunks start at multiples of 32. Small windows: `EXTRA=-DM5_KWIN=36864`.
-- A token depends on seed, position and logits alone, not on drafts, places or path.
+- A token depends on seed, position and logits alone.
 - Rules of a part: top of its file. After a change there:
 
 | File | Run |

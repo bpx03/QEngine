@@ -53,7 +53,7 @@ count is kept by the scheduler (`common_seats`, `scheduler.seats_of`, `Admission
 
 Command line: `python3 server/app.py --help`. User settings: `docs/advanced.md`, `docs/api.md`. Env switches read in
 `core/`: `QE_LOGIT_BIAS_FILE` (default `logit_bias` map of every request), `QE_STOP_ROLLBACK`, `QE_SSE_KEEPALIVE`, `QE_NO_ROOM_S`, `QE_GEN_TURNS_TOKENS`, `QE_TURN_KEY_CANON`,
-`QE_EMPTY_RETRY`, `QE_DIAG_LOG`, `QE_DSV4_LEGACY`, `DSV4_NC` (the engine's card count, 3 or 4: which `--devices` to warn about); profiling `QE_STEP_PROF`, `QE_REQ_PROF`, `QE_LOOP_PROF`. In `features/vision_mistral.py`: `QE_VISION_WAIT_S` (default 600: how long an image request waits for free
+`QE_EMPTY_RETRY`, `QE_DIAG_LOG`, `QE_DSV4_LEGACY`, `DSV4_NC` (the engine's card count, 3 or 4: which `--devices` to warn about); profiling `QE_STEP_PROF`, `QE_REQ_PROF`, `QE_LOOP_PROF`. `M5_KV`, `M5_KV_RAM_TOKENS` (the engine's): read for the warning of a pool below the asked size. A model profile may set `prefill_share_min`, `long_share`, `preempt_max`; the flags win. In `features/vision_mistral.py`: `QE_VISION_WAIT_S` (default 600: how long an image request waits for free
 pool pages for the Mistral 5 encoder, then HTTP 503).
 
 ## Checks before a PR

@@ -49,6 +49,7 @@ struct Config {
     // K/V rows in host memory (needs kv_split): index rows and a cache of kv_cache rows per layer on the cards (step_pool.cuh). ram_tokens: the pool's positions at most (0: what the host-RAM
     // plan and the VRAM give); ram_gib: the same in GiB of host memory
     bool kv_ram = false; long long ram_tokens = 0; double ram_gib = 0; int kv_cache = 32768;
+    int kv_uneven = -1, kv_blocks[NG] = {};   // kv_ram on 3 cards: blocks of 32 positions that the cards hold of every page (kv_split.h KvMap): 0 equal; 1 kv_blocks, by turn; -1 uneven where that makes the pool clearly larger (kv_plan.h). kv_split_arg() reads them
     // routed experts per MoE layer whose slices live in host RAM, read over PCIe (the least routed: moe_heat.h); -1: 3 cards none, 2 cards as many as VRAM needs (M5_COLD_KEEP_GB);
     // -2: as many as VRAM needs on 3 cards too (the server's fallback when not even a 4,096 context fits beside all experts, capi.cpp)
     int cold = -1;
@@ -177,6 +178,8 @@ public:
     int context() const;                                        // Config::ctx, or less where the pool of Config::pool -1 has no room for it
     int pool_pages() const;                                     // Config::pool: how many there are, the spare sequence's included
     int state_span() const;                                     // pages that a page of a recurrent state takes (Config::kv_ram: 5, else 1; KvPool's sr)
+    const KvEnds& pool_ends() const;                            // the pool of an uneven split, for KvPool; empty: state_span() counts
+    const KvMap& split_map() const;                               // which card holds which position, for JointRoom
     const std::string& ram_line() const;
     int host_unpin(int top);                                    // Config::kv_ram: host rows above the slab of page `top` given back (only pages nobody holds, nothing in flight); pages released
     bool host_room(const PageSet& p);                           // Config::kv_ram: the host rows of these pages pinned; false: the host has no memory for them now                        // Config::kv_ram: the start line of the pool in host memory
@@ -184,7 +187,7 @@ public:
     // again (zeroed); false: the driver has not got the memory now. page_bytes, pool_chunk: VRAM of a page and of a chunk on a card
     size_t unmap_pages(int card, const std::vector<int>& lent);
     bool remap_pages(int card);
-    size_t page_bytes() const;
+    size_t page_bytes(int card) const;
     size_t pool_chunk() const;
     long long free_bytes(int card) const;                       // cudaMemGetInfo of the card
     // Rows of the image table, bf16 [n][H] in host memory, at rows base..base+n-1; the device ids of a prompt name them as kImgToken + row (img_table.h dev_ids)

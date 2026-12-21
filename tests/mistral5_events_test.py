@@ -28,7 +28,6 @@ SPK, LK16, XD8, DBR, EX8, YS, PSW, GHC = (KSEL + 32) * 2, H * 2 + H // 32 * 2, H
 ER, NHQ, RTR = [1376, 1376, 1344], [6, 5, 5], [172, 172, 168]
 GATHER = SHARE_N = 16384
 KW = 36864                                                # the attention's window: the engine's is 132,096 (-DM5_KWIN=36864 builds this one); the order of the steps is the same
-KW3 = KW // NG
 wide = lambda end: end > 2 * KW
 CHUNK = 8192
 CAP = min(CHUNK, (CHUNK // 2 + PF) // PF * PF)
@@ -57,8 +56,8 @@ ORDER = {                                                 # --print shows the so
     'fetch': ('rows_done; after_rows; pull p.cs[0] q.ik[t]; record p.eI p.cs[0]; kv_in'),
     'window': ('rows_done; after_rows; kv_in'),
     'fetch_next': ('fetch'),
-    'put': ('k_pf_kv; k_pf_kv; k_pf_kv; k_pf_kv'),
-    'expand': ('k_pf_kvx; k_pf_kvx; k_pf_kvx; k_pf_kvx'),
+    'put': ('k_pf_kv; k_pf_kv'),
+    'expand': ('k_pf_kvx; k_pf_kvx'),
     'mqa': ('fetch; k_pf_mqa_in; wait k.s p.eB[l]; put; gemm; wait k.s p.eI; expand; k_pf_score; k_pf_select; k_pf_selpack; k_pf_select; '
         'cudaMemcpyAsync; record p.eH[l] k.s; wait p.cs[l] p.eH[l]; wait p.cs[l] c[g].eH[l]; pull p.cs[l] s.pack?q[r].in[i]+s.fr[g]*s.sb:(char*); '
         'record p.eJ[l] p.cs[l]; gemm; put; window; window; wait k.s p.eV[sl]; expand; window; wait k.s p.eJ[l]; k_pf_selunpack; k_pf_attn; '
@@ -238,9 +237,9 @@ class Replay:
             self.wait(s, ('eC', g))
 
     def kv_in(self, r, b, w, to, tag):                    # window w of the peers' K/V rows below `to` into its place
-        s, sh = C(r, 0), w // 2 * 2 * KW3
+        s, w0 = C(r, 0), w // 2 * 2 * KW
         for g in peers(r):
-            a, e = w * KW3, held(g, min(to, (w + 1) * KW))
+            a, e, sh = held(g, w * KW), held(g, min(to, (w + 1) * KW)), held(g, w0)
             self.op(s, tag + ' pull K V rows', [('r', ('kv%d' % b, g), a * 528, e * 528), ('w', ('rows%d0' % g, r), (a - sh) * 528, (e - sh) * 528)])
         self.rec(s, ('eV', r, w & 1))
 
@@ -303,8 +302,8 @@ class Replay:
         def window_rows(r, w, a, e):                      # what the expansion of window w reads
             if not self.split:
                 return [('r', ('v' + kv(r)[0], r), a, e)]
-            sh = w // 2 * 2 * KW3
-            return [('r', kv(r), held(r, a) * 528, held(r, e) * 528)] + [('r', ('rows%d0' % g, r), (held(g, a) - sh) * 528, (held(g, e) - sh) * 528) for g in peers(r)]
+            w0 = w // 2 * 2 * KW
+            return [('r', kv(r), held(r, a) * 528, held(r, e) * 528)] + [('r', ('rows%d0' % g, r), (held(g, a) - held(g, w0)) * 528, (held(g, e) - held(g, w0)) * 528) for g in peers(r)]
         for r in range(NG):
             k, nh, a = K(r), NHQ[r], Cut()
             Y, yi = a.get(T * (nh * 256 + 512) * 4), a.get(T * 2048)
@@ -525,7 +524,23 @@ K = lambda r: (r, 'compute')
 C = lambda r, l: (r, 'copy%d' % l)
 lo = lambda T, g: T * g // NG
 TURN = [0, 2, 1]                                          # kv_split.h
-held = lambda g, n: n // 96 * 32 + min(32, max(0, n % 96 - 32 * TURN[g]))
+SPLIT = None                                              # an uneven split: the turn of every block of a page (kv_map in kv_split.h), None: the equal one
+
+
+def held(g, n):                                           # rows of the first n positions on card g
+    if not SPLIT:
+        return n // 96 * 32 + min(32, max(0, n % 96 - 32 * TURN[g]))
+    b = n // 32 % 96
+    return (n // 3072 * SPLIT.count(TURN[g]) + SPLIT[:b].count(TURN[g])) * 32 + (n % 32 if SPLIT[b] == TURN[g] else 0)
+
+
+def uneven(h):                                            # blocks by turn -> SPLIT
+    v = []
+    for b in range(96):
+        v.append(max((t for t in range(NG) if v.count(t) < h[t]), key=lambda t: (h[t] * (b + 1) - 96 * v.count(t), -t)))
+    return v
+
+
 peers = lambda r: [(r + 1) % NG, (r + 2) % NG]
 rows = lambda buf, r, rb, a, b, m: (m, (buf, r), a * rb, b * rb)
 ar = lambda r, x, m, off=0, ln=None: (m, ('arena', r), x[0] + off, x[1] if ln is None else x[0] + off + ln)
@@ -603,6 +618,14 @@ def main():
             verdict(not n, '%-8s from position %5d, chunks %s%s%s: %d unordered pairs' % ('fast' if fast else 'original', pos, chunks, ', MTP' if mtp else '', ', split cache' if split else '', n))
             for k, v in bad.most_common(3):
                 print('        %5d  %s: %s | %s' % ((v,) + k))
+    global SPLIT
+    SPLIT = uneven([43, 43, 10])                          # M5_KV_SPLIT=4,1,4
+    for pos, chunks in CASES:
+        bad, n = replay(chunks, pos, fast=True, own_eh=own, mtp=True, split=True)
+        verdict(not n, 'fast     from position %5d, chunks %s, MTP, positions split 43 / 10 / 43: %d unordered pairs' % (pos, chunks, n))
+    n = replay([8192, 100], 0, own_eh=True, split=True, own_ec=False)[1]
+    verdict(n > 0, "control, uneven split without the own card's eC: %d unordered pairs" % n)
+    SPLIT = None
     # the detector itself: each of two waits taken out must be noticed
     n = replay([8192, 1500], 16384, own_eh=False)[1]
     verdict(n > 0, "control, without the own card's eH: %d unordered pairs" % n)

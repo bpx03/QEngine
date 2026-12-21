@@ -89,9 +89,11 @@ class Admission:
         # shared batches: cut-ins at any time, the longest prompt in flight keeps this share of the rows (0: the old
         # cut-in rounds with the preempt_min gap). Default (None): 0.5 where passes are copy-bound (measured there,
         #), else 0; an explicit value applies on any Flash-Next server
+        # (then the model profile's long_share, if it has one)
+        prof_d = getattr(getattr(gen, "profile", None), "defaults", None) or {}
         ls = getattr(a, "long_share", None)
         if ls is None:
-            ls = LONG_SHARE if self.pass_bound else 0.0
+            ls = prof_d.get("long_share", LONG_SHARE if self.pass_bound else 0.0)
         elif not 0.0 <= ls <= 0.95:
             print(f"[sched] --long-share {ls} out of [0, 0.95]: {min(0.95, max(0.0, ls))} used", flush=True)
         self.long_share = min(0.95, max(0.0, ls)) if self.multi else 0.0
@@ -112,6 +114,8 @@ class Admission:
         smin = getattr(a, "prefill_share_min", None)
         fam = getattr(getattr(gen, "profile", None), "family", None)
         smax = getattr(a, "prefill_share", 0.5)
+        if smin is None:
+            smin = prof_d.get("prefill_share_min")
         if smin is None:
             # (Flash-Next with passes bound by host-backed expert copies (2 cards) or in mode B: not measured, the fixed split)
             smin = (QA_SHARE_MIN if fam == "qwen38-27b" else

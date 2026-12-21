@@ -15,10 +15,10 @@ void Engine::Impl::batch_init(int r) {
     const u64 R = k.rows;
     d.pass = d.mr = true;
     d.r = r, d.seqs = k.seqs, d.rows = k.rows, d.ctx = k.ctx, d.raw = k.raw, d.s = k.s, d.L = t.L, d.out = t.out, d.kmin = t.kmin, d.kscale = t.kscale;
-    if ((d.split = k.split)) d.turn = k.turn, d.rsc = k.rsc, d.hx = k.rx(R * HXB);
+    if ((d.split = k.split)) d.turn = k.turn, d.km = k.km, d.rsc = k.rsc, d.hx = k.rx(R * HXB);
     d.head4 = mx[r].u ? (char*)mx[r].u : k.head4;
     // with tags or read by a later pass: own memory
-    d.ctl = k.mal<Ctl>(1, true), d.sig = k.mal<unsigned>(3 * SIGB * 32, true), d.recv = k.rx(R * RBT), d.selg = k.mal<unsigned>(R * SEL_G, true);
+    d.ctl = k.mal<Ctl>(1, true), d.sig = k.mal<unsigned>(3 * SIGB * 32, true), d.recv = k.rx(R * RBT), d.selg = k.mal<unsigned>(R * SEL_G + M5_CHK * 64, true);
     d.R = k.mal<float>(R * RREC, true), d.x1 = k.mal<bf16>(R * RS, true), d.ss1 = k.mal<float>(R * SSS, true);
     d.le = {k.le.ent, k.mal<unsigned>(R * TOPK * EPC, true), EPC, 0}, d.lf = {k.lf.ent, k.mal<unsigned>(R * (DFR / 32), true), DFR / 32, 0};
     // scratch of the main step
@@ -54,7 +54,7 @@ void Engine::Impl::batch_pass(Card& d, int cap, bool fill) {
                {{"lin", 0, nw * uw}, {"ar", nw * uw, nar}});
     }
     if (fill) {                                            // q, k, v and the index key of every row, as in rows_block
-        auto kv = [&](auto raw) {
+        auto kv = [&](auto raw, auto spl) {
             constexpr bool RAW = decltype(raw)::value;
             using P = Prep<F8, IN_RMS>; using Q = TcR<F8, 1, 12, E_RAW>;
             GemvP g1 = gemv(l.gdp, d.x1, RS, d.y, YS, d.ss1, H), gdb = gemv(l.db, d.x1, RS, d.ydb, DBS, d.ss1, H);
@@ -62,10 +62,10 @@ void Engine::Impl::batch_pass(Card& d, int cap, bool fill) {
             P p; p.p = {g1, d.xp, d.xs, d.rout};
             Q z{}; z.p = g1, z.xp = d.xp, z.xs = d.xs, z.rout = d.rout, z.wc = cP, z.wn = P::blocks(R, 96, 384);
             launch(d, "F1 kv", 384, jobs(dep(p, nullptr, 0, cP), z.wn, BfRowR{gdb}, grid<BfRowR>(l.db.rows, 384), z, grid<Q>(l.gdp.rows, 384)), l.gdp.bytes() + l.db.bytes());
-            if (d.split) launch(d, "F2 put", 128, jobs(split_jobs<RAW>(mb, d, c[r], l, NHQ[r], cfg.topk, cfg, cnt(d), 251, -1, 1).put, 1), 0);
+            if (d.split) launch(d, "F2 put", 128, jobs(split_jobs<RAW, decltype(spl)::value>(mb, d, c[r], l, NHQ[r], cfg.topk, cfg, cnt(d), 251, -1, 1).put, 1), 0);
             else launch(d, "F2 put", 128, jobs(KvPut<RAW>{{l.kv, l.ik, d.y, d.ydb, l.kw, l.kb, d.ctl, NHQ[r], d.pages()}}, 1), 0);
         };
-        if (d.raw) kv(std::true_type{}); else kv(std::false_type{});
+        split_pick(d, kv);
         return;
     }
     rows_block(d, 1, cap);

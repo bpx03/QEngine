@@ -153,8 +153,9 @@ void Engine::Impl::launch_block(Card& c, int b, int cap) {
         if (cfg.gdp8) gdp(Tc<I8, 3, 4, E_CONV, IN_RMS>{}, Tc<I8, 1, WOG_NW, E_RAW, IN_HEAD>{}, std::integral_constant<int, 128>{});
         else gdp(Tc<BF, 1, 12, E_CONV, IN_RMS>{}, Tc<BF, 1, WOG_NW, E_RAW, IN_HEAD>{}, std::integral_constant<int, 384>{});
     } else {
-        auto mqa = [&](auto raw) {
+        auto mqa = [&](auto raw, auto spl) {
             constexpr bool RAW = decltype(raw)::value;
+            constexpr int SPL = decltype(spl)::value;         // of the split cache: the equal split 1, an uneven one 2
             using Q = Tc<F8, 1, 12, E_RAW, IN_RMS>; using IQ = Tc<F8, 1, 12, E_RAW, IN_LN>;
             const bool scan = cap > cfg.topk;   // else every row is attended to and no score is needed
             const float* yq = c.y + nh * 256 + 512;
@@ -162,12 +163,12 @@ void Engine::Impl::launch_block(Card& c, int b, int cap) {
             giq.lnw = l.qw, giq.lnb = l.qb, giq.fq = fq;
             const Scan<RAW> sc{{l.ik, yq, c.ydb, l.kw, l.kb, c.ctl, c.isc, fq, c.pages(), cap}};
             const int T1 = 384, n3 = grid<BfRow>(l.rd.rows, T1), d3 = grid<BfRow>(l.db.rows, T1), q3 = grid<Q>(l.gdp.rows, T1), iq3 = grid<IQ>(512, T1), i3 = scan ? iq3 : 0, s3 = scan ? (cap / Scan<RAW>::rpw + T1 / 32 - 1) / (T1 / 32) : 0, b3 = n3 + 1 + d3;
-            const SplitJobs<RAW> sj = c.split ? split_jobs<RAW>(this->c, c, c, l, nh, cap, cfg, cnt(c), b, -1, bad_at(b, 1)) : SplitJobs<RAW>{};
+            const SplitJobs<RAW, SPL> sj = c.split ? split_jobs<RAW, SPL>(this->c, c, c, l, nh, cap, cfg, cnt(c), b, -1, bad_at(b, 1)) : SplitJobs<RAW, SPL>{};
             if (c.split) {                                                 // the scores and the queries of the other cards come in beside each other
-                ScIn in = sj.in;
-                const int s4 = scan ? (kv_held(0, cap) / 8 + T1 / 32 - 1) / (T1 / 32) : 0, sn = in.nblk = scan ? ScIn::blocks(1, cap, T1) : 0, b4 = b3 + q3 + i3 + !scan;
+                auto in = sj.in;
+                const int s4 = scan ? (split_scan(c, cap) / 8 + T1 / 32 - 1) / (T1 / 32) : 0, sn = in.nblk = scan ? in.blocks(1, split_words(c, cap), T1) : 0, b4 = b3 + q3 + i3 + !scan;
                 launch(c, "A1 qkv>scan|rd>gat", T1, jobs(dep(BfRow{rd}, nullptr, 0, cR), n3, dep(gat, cR, n3, nullptr), 1, dep(BfRow{gdb}, nullptr, 0, cX), d3, dep(Q{g1}, nullptr, 0, cX), q3, dep(IQ{giq}, nullptr, 0, cX), i3,
-                       Dep<Nop>{{}, nullptr, cX, c.ctl, 0, (unsigned)iq3}, scan ? 0 : 1, dep(Scan<RAW, false, true>{sj.sc}, cX, d3 + q3 + iq3, nullptr), s4, dep(sj.qa, cX, d3 + q3 + iq3, nullptr), QAll::blocks(T1), in, sn),
+                       Dep<Nop>{{}, nullptr, cX, c.ctl, 0, (unsigned)iq3}, scan ? 0 : 1, dep(Scan<RAW, false, SPL>{sj.sc}, cX, d3 + q3 + iq3, nullptr), s4, dep(sj.qa, cX, d3 + q3 + iq3, nullptr), QAll::blocks(T1), in, sn),
                        l.gdp.bytes() + l.db.bytes() + l.rd.bytes() + (scan ? l.iq.bytes() + (double)std::min(cap, pos + 1) / NG * KvF<RAW>::ixb * R : 0), n3, {{"rd", 0, n3}, {"gather", n3, 1}, {"qkv", b3, q3 + i3}, {"scan", b4, s4}, {"q all", b4 + s4, 1}, {"scores in", b4 + s4 + 1, sn}});
             } else launch(c, "A1 qkv>scan|rd>gat", T1, jobs(dep(BfRow{rd}, nullptr, 0, cR), n3, dep(gat, cR, n3, nullptr), 1, dep(BfRow{gdb}, nullptr, 0, cX), d3, dep(Q{g1}, nullptr, 0, cX), q3, dep(IQ{giq}, nullptr, 0, cX), i3, dep(sc, cX, d3 + q3 + i3, nullptr), s3,
                    Dep<Nop>{{}, nullptr, cX, c.ctl, 0, (unsigned)iq3}, scan ? 0 : 1),
@@ -184,14 +185,13 @@ void Engine::Impl::launch_block(Card& c, int b, int cap) {
             if (c.split && c.ram) launch(c, "A2n need", 256, jobs(sj.need, Need::NB), 0);   // K/V in host memory: the selected rows into the cache
             const AttnP ap{l.kv, scan ? c.sel : nullptr, c.y, c.part, c.xo, c.ctl, nh, cfg.topk, fq, c.pages(), bad_at(b, 1)};
             constexpr int na3 = NGRP * Attn<RAW>::blocks;                     // all rows on one card at worst
-            if (c.split) launch(c, "A3 attn>mrg|e2", T, jobs(dep(sj.attn(na3), nullptr, 0, cM), na3, dep(sj.mg, cM, na3, nullptr), MergeS::blocks, E2{e2, TOPK}, ne2), (double)std::min(cfg.topk, pos + 1) * KvF<RAW>::kvb * R + be2, -1,
-                                {{"attn", 0, na3}, {"merge", na3, MergeS::blocks}, {"e2", na3 + MergeS::blocks, ne2}});
+            if (c.split) launch(c, "A3 attn>mrg|e2", T, jobs(dep(sj.attn(na3), nullptr, 0, cM), na3, dep(sj.mg, cM, na3, nullptr), sj.mg.blocks, E2{e2, TOPK}, ne2), (double)std::min(cfg.topk, pos + 1) * KvF<RAW>::kvb * R + be2, -1,
+                                {{"attn", 0, na3}, {"merge", na3, sj.mg.blocks}, {"e2", na3 + sj.mg.blocks, ne2}});
             else launch(c, "A3 attn>mrg|e2", T, jobs(dep(Attn<RAW>{ap}, nullptr, 0, cM), Attn<RAW>::blocks, dep(Merge{ap}, cM, Attn<RAW>::blocks, nullptr), Merge::blocks, E2{e2, TOPK}, ne2), (double)std::min(cfg.topk, pos + 1) * KvF<RAW>::kvb * R + be2, -1,
                    {{"attn", 0, 64}, {"merge", 64, 24}, {"e2", 88, ne2}});
             launch(c, "A45 wo>ar|lat_ar|pf", T, jobs(dep(W{gwo}, nullptr, 0, cW), nwo, lat, nl, dep(Ar{amix}, cW, nwo, nullptr), na, dep(pf(l.s1.p), cW, nwo, nullptr), np), l.wo.bytes(), nwo + nl, {{"wo", 0, nwo}, {"ar", nwo + nl, na}});
         };
-        if (c.raw) mqa(std::true_type{});
-        else mqa(std::false_type{});
+        split_pick(c, mqa);
     }
 
     // ---- shared expert and latent up, or the dense FFN

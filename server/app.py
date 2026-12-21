@@ -65,7 +65,7 @@ _OWNERS = {  # module -> the old app.py names it holds now
     'core.detok': ('_BYTE_OF', '_BYTES', 'Detok', 'logprob_entry', 'logprob_entry_top', 'LpText', 'token_bytes',),
     'core.generator': ('agent_label', 'bg_rearm_after_reply', 'context_line', 'GEN_TURNS_TOKENS', 'Generator',
         'GENERIC', 'HANG_PERSIST_S', 'HANG_PREFILL_TPS', 'HANG_S', 'lcp_len', 'NO_ROOM_S', 'NOPROG_S',
-        'NOPROG_STEPS', 'PAUSE_TIMEOUT_S', 'QE_HANG_DIAG_S', 'ROLE', 'START_RETRY_S',),
+        'NOPROG_STEPS', 'PAUSE_TIMEOUT_S', 'pool_short_line', 'QE_HANG_DIAG_S', 'ROLE', 'START_RETRY_S',),
     'core.job': ('Cancelled', 'Job', 'LP_CHECK', 'LP_CHECK_STATS', 'repetition_period', 'STOP_ROLLBACK',),
     'core.request': ('_MODEL_EFFORT', '_parts_error', 'bad_param', 'CLIENT_EFFORTS', 'content_parts',
         'effort_warning', 'guard_budget', 'image_part', 'InputError', 'is_no_effort', 'KNOWN_EFFORTS',

@@ -31,7 +31,7 @@ void Handle::copier() {
         if (!j.out && s[j.slot].req == j.req) s[j.slot].loading = false;   // a request released before its copy back ended: not the next one's
         for (Slot& x : s) x.starved = false;
         pending--;
-        work.notify_one(), news.notify_all();
+        wake(), news.notify_all();
     }
 }
 
@@ -47,7 +47,7 @@ bool Handle::take_back() {
     std::lock_guard<std::mutex> l(mu);
     pool.unlend(), owed = false, lend_card = -1;
     for (Slot& y : s) y.starved = false;
-    work.notify_one(), news.notify_all();
+    wake(), news.notify_all();
     return true;
 }
 
@@ -176,7 +176,9 @@ Slot* Handle::victim(const Slot& x) {
         holders++;
         if (y.state == Slot::running && !y.ended && !y.parked && !y.loading && y.fault.empty() && (!v || y.order > v->order)) v = &y;
     }
-    return holders > 1 ? v : nullptr;                      // alone: the pool is all its own, nothing to wait for (its context is what fits)
+    if (holders > 1) return v;
+    // alone: the pool is all its own and its context is what fits; but its state may lie low (it started beside others), in the way of pages: parked, it comes back with a state at the end
+    return v == &x && (int)x.pages.kv.size() + 1 + pool.st_pages() <= pool.total() ? v : nullptr;
 }
 bool Handle::park(Slot& v) {
     leave(v);
@@ -197,6 +199,7 @@ bool Handle::park(Slot& v) {
     {
         std::lock_guard<std::mutex> l(mu);
         v.parked = true, v.parked_no = ++nparks, v.in_round = false, parks++;
+        news.notify_all();                                 // Handle::take waits for tokens of it
     }
     j.pages = std::move(v.pages), v.pages = PageSet{};
     j.after = e->mark();
@@ -305,7 +308,7 @@ void Handle::piece_done(Slot& x, int to) {
 // whole 32 rows. A prompt that does not fit beside the others waits for the next call. Fewer than two pieces: none runs here, the caller prefills one prompt alone (0 back), unless rows of steps ran
 int Handle::prompt_multi(const std::vector<Slot*>& v, int budget, int* done) {
     const int B = budget > 0 ? std::min(rows_for(budget), e->prefill_chunk()) : e->prefill_chunk();
-    JointRoom jr(e->prefill_room());
+    JointRoom jr(e->prefill_room(), e->split_map());
     std::vector<Engine::Piece> pk;
     std::vector<Engine::Feed> fd;
     std::vector<Slot*> who, fed;

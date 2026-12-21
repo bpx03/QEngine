@@ -119,6 +119,8 @@ struct Handle {
     void idle_unpin();                 // K/V in host RAM: after unpin_s s with no page held, no copy and no call, the pinned host rows go back (Flash-Next gives its slabs back too)
     int starts = 0, nan_at = 0, dead_at = 0;   // test only: M5_TEST_NAN=K, M5_TEST_DEAD=K: the K-th reply gets a NaN after 64 tokens, or a card counts as stopped
 
+    bool woken = false;                // under mu: wake() was called since the worker last looked. It gives mu away in the middle of a pass (resume_parked), and a notify then finds nobody waiting
+    void wake() { woken = true; work.notify_one(); }   // something changed for the worker; under mu
     void call(const std::function<void()>& f);   // runs f on the worker between two rounds. f must not throw
     void loop();
     void round(Slot& s);               // of one slot

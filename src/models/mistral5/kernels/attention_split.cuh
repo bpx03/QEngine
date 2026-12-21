@@ -54,11 +54,11 @@ struct QAll {                                            // queries [row][YS] of
     }
 };
 // the peers' scores into the row's list: a thread per word of three, dealt out over the rows that need a selection
-struct ScIn {
+template <int SP = 1> struct ScIn {
     const char* rd[NG - 1]; int turn[NG - 1]; float* sc; const Ctl* ctl; const unsigned* cnt; u64 rstr; int cap, topk, idx, r0, nr, nblk;   // rows r0 .. r0 + nr - 1
     static constexpr int RU = MAXR;
-    static int blocks(int rows, int cap, int T) { return min((int)(((long long)rows * (cap / 4) + T - 1) / T), 164); }
-    DI int words(int row, int k) const { const int n = (int)ctl->pos[row] + 1; return n > topk ? (kv_held(turn[k], n) + 7) / 8 * 3 : 0; }
+    static int blocks(int rows, int words, int T) { return min((int)(((long long)rows * words + T - 1) / T), 164); }   // words: of a row at most (split_words)
+    DI int words(int row, int k) const { const int n = (int)ctl->pos[row] + 1; return n > topk ? (at_held<SP>(turn[k], n) + 7) / 8 * 3 : 0; }
     DI void run(int blk, int, u64*) const {
 #if M5_NG == 3
         int at = 0, row = r0, a = words(r0, 0), n = a + words(r0, 1);
@@ -70,7 +70,7 @@ struct ScIn {
             while (row < r0 + nr && i >= at + n) { at += n, row++; if (row < r0 + nr) a = words(row, 0), n = a; }
 #endif
             if (row >= r0 + nr) return;
-            const int k = i - at >= a, j = i - at - (k ? a : 0), w = j % 3, pos = kv_pos(turn[k], j / 3 * 8) + 3 * w;
+            const int k = i - at >= a, j = i - at - (k ? a : 0), w = j % 3, pos = at_pos<SP>(turn[k], j / 3 * 8) + 3 * w;
             const unsigned tag = cnt[row] * 256u + (unsigned)idx + 1u;
             const char* p = rd[k] + row * rstr + (size_t)j * 16;
             const u64 t0 = gtimer();
@@ -87,7 +87,91 @@ struct ScIn {
         }
     }
 };
-struct Own {                                             // the selected rows that this card holds, as rows of its pool. One block of 128 threads
+// Long conversations: not all scores travel (5.3 B per position, row and layer), only each card's best `topk`. The best of all cards are among them: a row that `topk` rows of its own
+// card beat is not selected. SelectT<1> finds them, CandSend / CandRecv exchange {score, position}, CandMerge puts the lists of the cards together in the order of the positions,
+// SelectT<2> selects from that, CandMap turns its places into positions. The lowest score of each card travels with them, so the keys and the selected rows are those from all scores
+constexpr int PRUNE_CAP = 49152;                         // from this context bucket on
+struct CandP { char* wr[NG - 1]; const char* rd[NG - 1]; int turn, pt[NG - 1]; const float* sc; const int* own; const Ctl* ctl; const unsigned* cnt; u64 rstr; int cap, topk, idx; float* cs; int *cp, *sel; unsigned* g; };   // g: SelP::g
+template <int SP> struct CandSend {
+    CandP p;
+    static constexpr int NB = 2;
+    DI void run(int blk, int row, u64*) const {
+        const int m = cand_n<SP>(p.turn, (int)p.ctl->pos[row] + 1, p.topk);
+        const unsigned tag = p.cnt[row] * 256u + (unsigned)p.idx + 1u;
+        for (int i = blk * blockDim.x + threadIdx.x; i < m; i += NB * blockDim.x) {
+            const int id = p.own[row * KSEL + i];
+            const unsigned s = __float_as_uint(p.sc[(size_t)row * p.cap + id]), at = (unsigned)at_pos<SP>(p.turn, id);
+#pragma unroll
+            for (int k = 0; k < NG - 1; k++) stw(p.wr[k] + row * p.rstr + (size_t)i * 16, s, at, p.g[row * SEL_G + SEL_LO], tag);
+        }
+    }
+};
+template <int SP> struct CandRecv {
+    CandP p;
+    static constexpr int NB = 2;
+    DI void run(int blk, int row, u64*) const {
+        const unsigned tag = p.cnt[row] * 256u + (unsigned)p.idx + 1u;
+        const u64 t0 = gtimer();
+        unsigned it = 0;
+        for (int k = 0; k < NG - 1; k++) {
+            const int m = cand_n<SP>(p.pt[k], (int)p.ctl->pos[row] + 1, p.topk);
+            for (int i = blk * blockDim.x + threadIdx.x; i < m; i += NB * blockDim.x)
+                while (ldw(p.rd[k] + row * p.rstr + (size_t)i * 16).w != tag)
+                    if ((++it & 4095u) == 0 && gtimer() - t0 > WAIT_NS) __trap();
+        }
+    }
+};
+template <int SP> struct CandMerge {
+    CandP p;
+    static constexpr int NB = 6;
+    DI int at(int l, int row, int i) const { return l ? (int)((const unsigned*)(p.rd[l - 1] + row * p.rstr + (size_t)i * 16))[1] : at_pos<SP>(p.turn, p.own[row * KSEL + i]); }
+    DI void run(int blk, int row, u64*) const {
+        const int n = (int)p.ctl->pos[row] + 1;
+        int m[NG];
+#pragma unroll
+        for (int l = 0; l < NG; l++) m[l] = cand_n<SP>(l ? p.pt[l - 1] : p.turn, n, p.topk);
+        if (blk == 0 && threadIdx.x == 0) {
+            float lo = __uint_as_float(p.g[row * SEL_G + SEL_LO]);
+            for (int k = 0; k < NG - 1; k++) if (m[k + 1]) lo = fminf(lo, __uint_as_float(((const unsigned*)(p.rd[k] + row * p.rstr))[2]));
+            p.g[row * SEL_G + SEL_LO + 1] = __float_as_uint(lo);
+        }
+        int l = 0, b = 0;                                // list l starts at item b
+        for (int i = blk * blockDim.x + threadIdx.x;; i += NB * blockDim.x) {
+            while (l < NG && i >= b + m[l]) b += m[l], l++;
+            if (l >= NG) return;
+            const int j = i - b, q = at(l, row, j);
+            int r = j;
+            for (int o = 0; o < NG; o++) if (o != l) {   // the items of the other lists before it
+                int lo = 0, hi = m[o];
+                while (lo < hi) { const int z = (lo + hi) >> 1; if (at(o, row, z) < q) lo = z + 1; else hi = z; }
+                r += lo;
+            }
+            p.cs[row * CANDS + r] = l ? *(const float*)(p.rd[l - 1] + row * p.rstr + (size_t)j * 16) : p.sc[(size_t)row * p.cap + p.own[row * KSEL + j]];
+            p.cp[row * CANDS + r] = q;
+        }
+    }
+};
+struct CandMap {
+    CandP p;
+    DI void run(int, int row, u64*) const {
+        if ((int)p.ctl->pos[row] + 1 <= p.topk) return;
+        for (int i = threadIdx.x; i < p.topk; i += blockDim.x) p.sel[row * KSEL + i] = p.cp[row * CANDS + p.sel[row * KSEL + i]];
+    }
+};
+#ifdef M5_SELCHK
+struct SelCmp {                                          // [count, rows compared, first: layer, row, n, place, new, old, scores]
+    const int *a, *b; const float* sc; const Ctl* ctl; int topk, cap, layer; int* out;
+    DI void run(int, int row, u64*) const {
+        const int n = min((int)ctl->pos[row] + 1, topk);
+        if (threadIdx.x == 0) atomicAdd(out + 1, 1);
+        for (int i = threadIdx.x; i < n; i += blockDim.x) {
+            const int x = a[row * KSEL + i], y = b[row * KSEL + i];
+            if (x != y && atomicAdd(out, 1) == 0) { out[2] = layer, out[3] = row, out[4] = (int)ctl->pos[row] + 1, out[5] = i, out[6] = x, out[7] = y; *(float*)(out + 8) = sc[(size_t)row * cap + x]; *(float*)(out + 9) = sc[(size_t)row * cap + y]; }
+        }
+    }
+};
+#endif
+template <int SP = 1> struct Own {                                             // the selected rows that this card holds, as rows of its pool. One block of 128 threads
     const int* ids; int *own, *n; const Ctl* ctl; int topk, turn; Pages pg; int all = 0;   // all: no selection (K/V in host memory), every row of the card up to the position
     DI void run(int, int row, u64*) const {
         __shared__ int ws[4];
@@ -97,7 +181,7 @@ struct Own {                                             // the selected rows th
 #pragma unroll
         for (int i = 0; i < 16; i++) v[i] = t * 16 + i < N ? (all ? t * 16 + i : ids[row * KSEL + t * 16 + i]) : -1;
 #pragma unroll
-        for (int i = 0; i < 16; i++) { if (v[i] >= 0 && kv_turn_of(v[i]) != turn) v[i] = -1; c += v[i] >= 0; }
+        for (int i = 0; i < 16; i++) { if (v[i] >= 0 && at_turn<SP>(v[i]) != turn) v[i] = -1; c += v[i] >= 0; }
         int x = c;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) { const int z = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += z; }
@@ -106,7 +190,7 @@ struct Own {                                             // the selected rows th
         x -= c;
         for (int k = 0; k < warp; k++) x += ws[k];
 #pragma unroll
-        for (int i = 0; i < 16; i++) if (v[i] >= 0) own[row * KSEL + x++] = pg.at<true>((int)ctl->seq[row], kv_place(v[i]), pg.kv);
+        for (int i = 0; i < 16; i++) if (v[i] >= 0) own[row * KSEL + x++] = at_row<SP>(pg, (int)ctl->seq[row], at_place<SP>(v[i]), pg.kv);
         if (t == 0) n[row] = ws[0] + ws[1] + ws[2] + ws[3];
     }
 };
@@ -141,8 +225,8 @@ struct Need {
     }
 };
 // blocks of Attn (32 rows, a group of heads) over the rows that each conversation really has here, dealt out to nblk blocks
-template <bool RAW> struct AttnW {
-    AttnSP p; int r0, nr, nblk;
+template <bool RAW, int SP = 1> struct AttnW {
+    AttnSPT<SP> p; int r0, nr, nblk;
     static constexpr int RU = MAXR;
     DI void run(int blk, int, u64*) const {
         int at = 0, row = r0, n = (p.rows(r0) + 31) / 32;
@@ -150,12 +234,12 @@ template <bool RAW> struct AttnW {
             while (row < r0 + nr && i >= at + NGRP * n) { at += NGRP * n, row++; if (row < r0 + nr) n = (p.rows(row) + 31) / 32; }
             if (row >= r0 + nr) return;
             if (i != blk) __syncthreads();
-            Attn<RAW, true>{p}.run((i - at) / NGRP, row * NGRP + (i - at) % NGRP, nullptr);
+            Attn<RAW, SP>{p}.run((i - at) / NGRP, row * NGRP + (i - at) % NGRP, nullptr);
         }
     }
 };
-struct MergeS {                                          // a block of 128 threads per head, those of the other cards first: they wait for no card
-    AttnSP p; HxP e;
+template <int SP = 1> struct MergeS {                                          // a block of 128 threads per head, those of the other cards first: they wait for no card
+    AttnSPT<SP> p; HxP e;
     static constexpr int blocks = 16;
     DI void run(int blk, int row, u64* pr) const {
         struct Sm { float4 sm[2][64]; float f[64], z[64], zs; unsigned in[NG - 1][HXW * 5]; };

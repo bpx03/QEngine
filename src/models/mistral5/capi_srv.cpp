@@ -31,7 +31,7 @@ void Handle::call(const std::function<void()>& f) {
     bool done = false;
     std::unique_lock<std::mutex> l(mu);
     jobs.push_back({&f, &done});
-    work.notify_one();
+    wake();
     news.wait(l, [&] { return done; });
 }
 void Handle::loop() {
@@ -39,6 +39,7 @@ void Handle::loop() {
     std::vector<Slot*> r;
     auto retry = std::chrono::steady_clock::now();     // the next try to map lent pages again (owed)
     while (!quit) {
+        woken = false;
         if (!jobs.empty()) {
             auto [f, done] = jobs.front();
             jobs.pop_front();
@@ -60,19 +61,20 @@ void Handle::loop() {
             retry = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
             continue;
         }
-        if (nparks) { l.unlock(); resume_parked(); l.lock(); }   // parked replies first: they go on when the pool has room again
         r.clear();
         for (Slot& x : s) if (x.runnable()) r.push_back(&x), x.in_round = true;
+        if (r.empty() && nparks) { l.unlock(); resume_parked(); l.lock(); }   // parked replies go on when the pool has room again
         if (r.empty() && owed) {
-            if (jobs.empty()) work.wait_until(l, retry);
+            work.wait_until(l, retry, [&] { return woken; });
             continue;
         }
-        if (r.empty()) { work.wait(l); continue; }
+        if (r.empty()) { work.wait(l, [&] { return woken; }); continue; }
         l.unlock();
         {
             qe_drv::Step g;
             std::erase_if(r, [&](Slot* x) { return !grow(*x); });
             std::erase_if(r, [](Slot* x) { return x->parked; });   // a reply that grew before another's park took it out
+            if (nparks) resume_parked();                   // after the running ones took their pages: before, a parked reply came back into the page it had made free for another one, and was parked again
             if (r.size() == 1) round(*r[0]); else if (!r.empty()) batch(r);
         }
         l.lock();
@@ -234,8 +236,13 @@ int Handle::take(Slot* const* v, int n, int* out, int* cnt) {
     };
     if (!have() || locked) {
         waiting = true;
-        work.notify_one();
-        news.wait(l, have);
+        wake();
+        // Every reply asked for is parked: only the pages of others bring them back, perhaps those of a prompt that this very thread has to go on with. Not longer than a moment then
+        auto parked = [&] { bool on = false; for (int i = 0; i < n; i++) if (Slot* x = v[i]; x && x->state == Slot::running) { if (!x->parked || x->served()) return false; on = true; } return on; };
+        while (!have()) {
+            if (!parked()) news.wait(l, [&] { return have() || parked(); });
+            else if (!news.wait_for(l, std::chrono::milliseconds(20), have)) break;
+        }
         waiting = false;
     }
     int sum = 0;
@@ -254,7 +261,7 @@ int Handle::take(Slot* const* v, int n, int* out, int* cnt) {
         }
         more |= !x->lockstep();
     }
-    if (more) work.notify_one();                           // the worker may have stopped at AHEAD tokens
+    if (more) wake();                           // the worker may have stopped at AHEAD tokens
     return sum;
 }
 

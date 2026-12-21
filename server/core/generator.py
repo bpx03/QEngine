@@ -78,6 +78,19 @@ def context_line(asked, e):
     return f"{ln} (lowered: {why}; longer requests get 400 context_length_exceeded)"
 
 
+def pool_short_line(wish, pool):
+    """Mistral 5 with M5_KV=ram: a warning when the pool holds clearly less than M5_KV_RAM_TOKENS asked for (the index rows
+    stay in VRAM, the card with the least free VRAM bounds the pool). "" when there is nothing to say; a size in GiB (20G)
+    or a value the engine reads its own way: nothing."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)([KkMm]?)\s*", wish or "")
+    want = float(m[1]) * {"": 1, "K": 1e3, "M": 1e6}[m[2].upper()] if m else 0
+    if want <= 0 or pool >= 0.9 * want:
+        return ""
+    return (f"[settings] warning: M5_KV_RAM_TOKENS={wish.strip()}: the K/V pool of all conversations together holds only {pool} "
+            f"tokens (the engine's start-up lines name the bound). If that is VRAM, closing programs on the card with the "
+            f"least free VRAM before the start makes it larger; conversations that do not fit wait")
+
+
 GENERIC = re.compile(r"^(you are claude code, anthropic's official cli|you are a claude agent, built on|"
                      r"x-anthropic-billing-header)", re.I)
 ROLE = re.compile(r"^\s*you are (?:an? |the )?\*{0,2}([A-Za-z0-9][\w.\-]*(?: [\w.\-]+){0,3}?)\*{0,2}"
@@ -224,6 +237,10 @@ class Generator:
         if getattr(args, "ctx_static", 0) and self.engine.max_t == args.ctx_static:
             asked = args.ctx_static
         print(context_line(asked, self.engine), flush=True)
+        if os.environ.get("M5_KV") == "ram" and getattr(self.profile, "family", None) == "mistral5":
+            short = pool_short_line(os.environ.get("M5_KV_RAM_TOKENS"), self.engine.pool_tokens)
+            if short:
+                print(short, flush=True)
         if not self.engine.has("stops"):  # no undo of the steps past a stop sequence
             job_mod.STOP_ROLLBACK = 0
         if getattr(self.profile, "is_gptoss", False) and "qe_set_penalty" not in getattr(self.engine, "fns", ()):
@@ -742,6 +759,7 @@ class Generator:
                         continue
                     done = max(pos - p0, 0)
                     x["prefill_tok"], x["prefill_total"] = done, max(len(j.ids) - p0, 0)
+                    x["cached"] = p0  # (0 until prefill_done before: a prompt served from the archive looked uncached)
                     x["prefill_tps"] = done / max(now - x["t_p"], 1e-6)
             except Exception:
                 pass

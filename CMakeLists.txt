@@ -274,6 +274,15 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_layout_unit.cpp)
   target_compile_definitions(mistral5_layout_2c_unit PRIVATE M5_NG=2)
   add_test(NAME mistral5_layout_2c_unit COMMAND mistral5_layout_2c_unit)
 endif()
+# which card holds a position, the uneven split and its pool [m5-uneven-index]
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_uneven_unit.cpp)
+  foreach(ng 3 2)
+    add_executable(mistral5_uneven_${ng}c_unit tests/mistral5_uneven_unit.cpp)
+    target_include_directories(mistral5_uneven_${ng}c_unit PRIVATE src/models/mistral5)
+    target_compile_definitions(mistral5_uneven_${ng}c_unit PRIVATE M5_NG=${ng})
+    add_test(NAME mistral5_uneven_${ng}c_unit COMMAND mistral5_uneven_${ng}c_unit)
+  endforeach()
+endif()
 # [r5-qtypes] the weight-format table: C++ = its Python twin (tools/qformats/qtypes.py) and the tools/dsv4 GGUF tables;
 # built only where both test files are present
 if(TARGET qtypes_unit AND NOT WIN32 AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qtypes.py)

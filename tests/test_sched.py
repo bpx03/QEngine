@@ -548,6 +548,22 @@ check("Flash-Next default (3 cards): the time split on (floor 0.10), the one-pro
       (admq.multi, admq.qa, admq.qa_cut, admq.share_min), (True, True, False, 0.10))
 
 
+# a model profile's own queue defaults; an explicit flag wins
+gm, _ = gen(MultiEng(10 ** 7), [], prefill_share=0.5, prefill_chunk=2048, preempt_max=None)
+gm.profile = types.SimpleNamespace(defaults={"prefill_share_min": 0.10, "long_share": 0.5, "preempt_max": 4096}, family="mistral5")
+gm.args.preempt_max = None  # (gen() built an Admission, which resolved it)
+admm = app.Admission(gm)
+check("profile defaults: prefill_share_min, long_share, preempt_max", (admm.qa, admm.share_min, admm.long_share, admm.pre_max),
+      (True, 0.10, 0.5, 4096))
+gm.args.prefill_share_min, gm.args.long_share, gm.args.preempt_max = 0.5, 0.0, None
+admm = app.Admission(gm)
+check("explicit flags beat the profile", (admm.qa, admm.long_share, admm.pre_max), (False, 0.0, 1024))
+gm.profile = types.SimpleNamespace(defaults={}, family="mistral5")
+gm.args.prefill_share_min = gm.args.long_share = gm.args.preempt_max = None
+admm = app.Admission(gm)
+check("no profile defaults: as before", (admm.qa, admm.long_share, admm.pre_max), (False, 0.0, 1024))
+
+
 class BoundEng(MultiEng):
     def prefill_pass_bound(self):
         return True

@@ -158,7 +158,7 @@ def resolve_model_args(args):
         args.prefill_chunk_idle = d.get("prefill_chunk_idle", 0)
     args.prefill_chunk_auto = args.prefill_chunk is None
     if args.prefill_chunk is None:
-        args.prefill_chunk = 2048
+        args.prefill_chunk = d.get("prefill_chunk", 2048)
     for k in ("drop_empty_turns", "merge_system"):
         v = getattr(args, k)
         setattr(args, k, bool(d[k]) if v is None else bool(v))

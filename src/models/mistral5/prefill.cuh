@@ -100,7 +100,7 @@ struct Engine::Impl::Prefill {
             p.lp = k.mal<float>(C * LAT), p.lr = k.mal<float>(C * (NG - 1) * LATR), p.lx = k.mal<bf16>(C * LATR);
             p.arena = k.mal<char>(asz);
             for (cudaEvent_t* v : {&p.eC, &p.eI, &p.eV[0], &p.eV[1]}) CU(cudaEventCreateWithFlags(v, cudaEventDisableTiming));
-            if (k.split) p.rows = k.mal<char>((NG - 1) * ((u64)ring() * k.kvb() + kv_held(0, (int)N) * k.ixb()));
+            if (k.split) p.rows = k.mal<char>(kv_rows_bytes(e.km, r, (int)N, 2 * KWIN, (int)k.kvb(), (int)k.ixb()));
         }
     }
     ~Prefill() {
@@ -277,7 +277,7 @@ struct Engine::Impl::Prefill {
     void pull(cudaStream_t s, char* d, int dr, const char* base, int g, int seq, int from, int rows, u64 rb, bool index = false, cudaEvent_t ev = nullptr) const {
         const Card& o = e.c[g];
         const std::vector<int>& pg = e.pages[seq];
-        const int pr = kv_pr(o.split);
+        const int pr = o.pr();
         d -= from * rb;
         if (o.ram && !index) {
             for (int i = from / pr; i * pr < rows; i++) CU(cudaMemcpyAsync(d + i * pr * rb, base + pg[i] * o.kpb, std::min(pr, rows - i * pr) * rb, cudaMemcpyDefault, s));
@@ -509,23 +509,23 @@ struct Engine::Impl::Prefill {
     // then only the owner writes K/V rows, and only whole windows come ahead of the layer.
     struct { int b = -1, id = 0, w[2] = {-1, -1}, upto[2] = {}; } have;   // the layer and chunk whose rows are in PfCard::rows; wide: the window in each place and its end
     std::vector<PfSeg> cur;                              // the conversations of the chunk at work
-    std::vector<u64> kvo, ixo;                           // where their pieces start in PfCard::rows, rows of a peer
+    std::vector<std::array<u64, NG>> kvo;                // where their pieces start in PfCard::rows, rows of a peer, by turn; the same for K/V and index rows
     int cend = 0, cid = 0;                               // the last position of the chunk: wide or not is decided by the chunk, for all its lanes; its number
     static bool wide(int end) { return end > 2 * KWIN; }
-    int ring() const { return kv_held(0, std::min(e.cfg.ctx, 2 * KWIN)); }          // K/V rows of a peer that there is room for
+    int ring(int t) const { return kv_ring(e.km, t, std::min(e.cfg.ctx, 2 * KWIN)); }   // K/V rows of the peer with turn t that there is room for
     int room() const { return std::min(e.cfg.ctx, 2 * KWIN); }   // positions that the conversations of a chunk can have together (also with M5_KV=copy: setup() and run_chunk check the ring and two windows in both modes, review 7 M1)
     // the conversations of the next chunk: their rows from t0 on, in order; at most one if it ends above room()
     void setup(const std::vector<PfSeg>& sg) {
         MCHECK(!sg.empty() && sg[0].t0 == 0, "a chunk without rows");
-        cur = sg, cid++, cend = 0, kvo.clear(), ixo.clear();
-        u64 kv = 0, ix = 0;
+        cur = sg, cid++, cend = 0, kvo.clear();
+        std::array<u64, NG> at{};
         for (size_t i = 0; i < sg.size(); i++) {
             const PfSeg& s = sg[i];
             MCHECK(s.T > 0 && s.pos % GC == 0 && (!i || s.t0 == sg[i - 1].t0 + sg[i - 1].T) && s.t0 + s.T <= chunk, "conversation %d: %d rows from %d at position %d", s.row, s.T, s.t0, s.pos);
-            kvo.push_back(kv), ixo.push_back(ix), cend = std::max(cend, s.pos + s.T);
-            kv += (kv_held(0, s.pos + s.T) + 63) / 32 * 32, ix += (kv_held(0, s.pos + s.T) + 63) / 32 * 32;   // whole tiles, a spare one
+            kvo.push_back(at), cend = std::max(cend, s.pos + s.T);
+            for (int t = 0; t < NG; t++) at[t] += (e.km.held(e.km.even ? 0 : t, s.pos + s.T) + 63) / 32 * 32;   // whole tiles, a spare one
         }
-        MCHECK(sg.size() == 1 || (kv <= (u64)ring() && ix <= (u64)kv_held(0, e.cfg.ctx)), "%zu conversations of %d positions do not fit together", sg.size(), cend);
+        for (int t = 0; t < NG; t++) MCHECK(sg.size() == 1 || at[t] <= (u64)ring(t), "%zu conversations of %d positions do not fit together", sg.size(), cend);
     }
     PfPieces pieces(int r, int b, int i, int win) const {   // of conversation i of the chunk, for the rows of that window (0: also of window 1); -1: no K/V rows of the peers
         const Card& k = e.c[r];
@@ -535,8 +535,8 @@ struct Engine::Impl::Prefill {
         if (!k.split) { q.kv[0] = k.L[b].kv, q.ik[0] = k.L[b].ik; return q; }
         for (int g = 0; g < NG; g++) {
             const int t = kv_turn(g);
-            q.kv[t] = g == r ? k.L[b].kv : win < 0 ? nullptr : at + ((long long)kvo[i] - (long long)(win / 2 * 2) * (KWIN / NG)) * (long long)k.kvb(), q.ik[t] = g == r ? k.L[b].ik : at + ring() * k.kvb() + ixo[i] * k.ixb();
-            if (g != r) at += ring() * k.kvb() + kv_held(0, e.cfg.ctx) * k.ixb();
+            q.kv[t] = g == r ? k.L[b].kv : win < 0 ? nullptr : at + ((long long)kvo[i][t] - e.km.held(t, win / 2 * 2 * KWIN)) * (long long)k.kvb(), q.ik[t] = g == r ? k.L[b].ik : at + ring(t) * k.kvb() + kvo[i][t] * k.ixb();
+            if (g != r) at += ring(t) * k.kvb() + kv_ring(e.km, t, e.cfg.ctx) * k.ixb();
         }
         return q;
     }
@@ -549,9 +549,9 @@ struct Engine::Impl::Prefill {
         PfCard& p = c[r];
         const PfPieces q = pieces(r, b, i, w);
         for (int j = 1; j < NG; j++) {
-            const int g = (r + j) % NG, t = kv_turn(g), from = w * (KWIN / NG);
+            const int g = (r + j) % NG, t = kv_turn(g), from = e.km.held(t, w * KWIN);
             const Card& o = e.c[g];
-            pull(p.cs[0], q.kv[t] + from * o.kvb(), r, o.L[b].kv, g, cur[i].row, from, kv_held(t, std::min(to, (w + 1) * KWIN)), o.kvb(), false, c[g].eC);
+            pull(p.cs[0], q.kv[t] + from * o.kvb(), r, o.L[b].kv, g, cur[i].row, from, e.km.held(t, std::min(to, (w + 1) * KWIN)), o.kvb(), false, c[g].eC);
         }
         const int sl = w & 1;                            // the place of the window
         CU(cudaEventRecord(p.eV[sl], p.cs[0]));
@@ -569,7 +569,7 @@ struct Engine::Impl::Prefill {
                     const PfPieces q = pieces(r, b, (int)i, 0);
                     for (int j = 1; j < NG; j++) {
                         const int g = (r + j) % NG, t = kv_turn(g);
-                        pull(p.cs[0], q.ik[t], r, e.c[g].L[b].ik, g, cur[i].row, 0, kv_held(t, cur[i].pos), e.c[g].ixb(), true, c[g].eC);   // whole tiles of 4: lanes start at multiples of 32
+                        pull(p.cs[0], q.ik[t], r, e.c[g].L[b].ik, g, cur[i].row, 0, e.km.held(t, cur[i].pos), e.c[g].ixb(), true, c[g].eC);   // whole tiles of 4: lanes start at multiples of 32
                     }
                 }
                 CU(cudaEventRecord(p.eI, p.cs[0]));
@@ -591,13 +591,13 @@ struct Engine::Impl::Prefill {
         if (e.cfg.kv_split && b < (int)e.blocks.size()) fetch(b);
     }
     static void put(Card& k, const PfKvP& p, const PfPieces& s, int T) {
-        if (k.split) { if (k.raw) k_pf_kv<true, true><<<T, 160, 0, k.s>>>(p, s); else k_pf_kv<false, true><<<T, 160, 0, k.s>>>(p, s); }
+        if (k.split) split_pick(k, [&](auto raw, auto spl) { k_pf_kv<decltype(raw)::value, decltype(spl)::value><<<T, 160, 0, k.s>>>(p, s); });
         else if (k.raw) k_pf_kv<true><<<T, 160, 0, k.s>>>(p, s); else k_pf_kv<false><<<T, 160, 0, k.s>>>(p, s);
         ok();
     }
     static void expand(Card& k, int n0, int n, __half* K, __half* V, __half* I, __half* R, int part, const PfPieces& s) {
         const unsigned g = part == 1 ? grid((u64)n * 32, 256) : grid((u64)(n - n0 + 31) * 128, 256);
-        if (k.split) { if (k.raw) k_pf_kvx<true, true><<<g, 256, 0, k.s>>>(n0, n, K, V, I, R, part, s); else k_pf_kvx<false, true><<<g, 256, 0, k.s>>>(n0, n, K, V, I, R, part, s); }
+        if (k.split) split_pick(k, [&](auto raw, auto spl) { k_pf_kvx<decltype(raw)::value, decltype(spl)::value><<<g, 256, 0, k.s>>>(n0, n, K, V, I, R, part, s); });
         else if (k.raw) k_pf_kvx<true><<<g, 256, 0, k.s>>>(n0, n, K, V, I, R, part, s); else k_pf_kvx<false><<<g, 256, 0, k.s>>>(n0, n, K, V, I, R, part, s);
         ok();
     }

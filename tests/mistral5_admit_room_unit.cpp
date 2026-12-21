@@ -14,17 +14,31 @@ using namespace m5;
 #endif
 constexpr int KWIN = M5_KWIN;
 struct Pf {                                             // the members of Prefill that the extracted lines read
+#ifdef M5_MAP
+    struct { struct { int ctx; bool kv_split; } cfg; KvMap km = kv_even(); } e;
+#else
     struct { struct { int ctx; bool kv_split; } cfg; } e;
+#endif
 #include "room_lines.h"
 };
 struct Seg { int pos, T; };
 static bool engine_ok(const Pf& p, const std::vector<Seg>& sg, const char** why) {
-    unsigned long long kv = 0, ix = 0; int cend = 0;
+    int cend = 0;
+#ifdef M5_MAP
+    unsigned long long at[NG] = {};
+    for (const Seg& s : sg) {
+        cend = std::max(cend, s.pos + s.T);
+        for (int t = 0; t < NG; t++) at[t] += (p.e.km.held(p.e.km.even ? 0 : t, s.pos + s.T) + 63) / 32 * 32;
+    }
+    for (int t = 0; t < NG; t++) if (sg.size() > 1 && at[t] > (unsigned long long)p.ring(t)) { *why = "setup: conversations do not fit together"; return false; }
+#else
+    unsigned long long kv = 0, ix = 0;
     for (const Seg& s : sg) {
         cend = std::max(cend, s.pos + s.T);
         kv += (kv_held(0, s.pos + s.T) + 63) / 32 * 32, ix += (kv_held(0, s.pos + s.T) + 63) / 32 * 32;
     }
     if (!(sg.size() == 1 || (kv <= (unsigned long long)p.ring() && ix <= (unsigned long long)kv_held(0, p.e.cfg.ctx)))) { *why = "setup: conversations do not fit together"; return false; }
+#endif
     if (!(sg.size() == 1 || !Pf::wide(cend))) { *why = "run_chunk: a chunk above two windows holds one conversation"; return false; }
     return true;
 }

@@ -19,7 +19,7 @@ Linux and Windows.
 - **Image input** on four models and **steering vectors** on five
 - **Windows installer** with a chat page and model downloads
 
-The [feature matrix](docs/features.md) lists what each model supports. The current release is 2.6.0
+The [feature matrix](docs/features.md) lists what each model supports. The current release is 2.6.1
 ([release notes](https://github.com/bpx03/QEngine/releases)).
 
 ## Quick start
@@ -37,7 +37,7 @@ Requirements:
 ### Windows
 
 1. Download and run the
-   [installer](https://github.com/bpx03/QEngine/releases/download/v2.6.0/QEngine-2.6.0-win-x64-setup.exe). It is not
+   [installer](https://github.com/bpx03/QEngine/releases/download/v2.6.1/QEngine-2.6.1-win-x64-setup.exe). It is not
    signed. If Windows shows a warning, select "More info", then "Run anyway".
 2. Open QEngine from the desktop and download the recommended model on the Models page.
 3. Open the Chat page and send a message. The first reply takes longer, because the model has to load.

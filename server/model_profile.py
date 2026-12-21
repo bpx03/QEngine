@@ -114,6 +114,7 @@ FAMILIES = {
         served_name="mistral-5-nano-qengine",
         mtp_k=5,                  # the most MTP drafts per step; the engine picks the number itself
         split="", lib="build_mistral5/libqmistral5.so", vision=True, prefill_chunk_idle=8192,  # the engine's chunk
+        prefill_chunk=8192, prefill_share_min=0.10,   # also while replies run: a chunk goes over the whole history, whatever its rows (agents on long conversations, m5-queue)
         lib2="build_mistral5_2/libqmistral5.so",   # QE_DEVICES with two cards: the 2-card build (NG=2 src/models/mistral5/build.sh)
         drop_empty_turns=False, merge_system=False,
         tool_format="mistral",

@@ -22,17 +22,17 @@ template <int N, int V> DI float index_key(const float* y, const bf16* w, const 
 }
 struct KvP { char *kv, *ik; const float *y, *db; const bf16 *iw, *ib; const Ctl* ctl; int nh; Pages pg; int* inv = nullptr; };   // inv: K/V in host memory, the map of the layer's row cache (KvC)
 struct KvSP : KvP { int turn; };     // split cache (attention_split.cuh): kv, ik hold the rows of one card
-template <bool RAW, bool SP = false> struct KvPut {   // append the current token's K, V and index key. One block
-    std::conditional_t<SP, KvSP, KvP> p;
+template <bool RAW, int SP = 0> struct KvPut {   // append the current token's K, V and index key. One block
+    std::conditional_t<SP != 0, KvSP, KvP> p;
     DI void run(int, int row, u64*) const {
         __shared__ unsigned sb[8];
         const int lane = threadIdx.x & 31, nw = blockDim.x >> 5;
         int pos = (int)p.ctl->pos[row];
-        if constexpr (SP) { if (kv_turn_of(pos) != p.turn) return; pos = kv_place(pos); }
+        if constexpr (SP) { if (at_turn<SP>(pos) != p.turn) return; pos = at_place<SP>(pos); }
         const int q = (int)p.ctl->seq[row];
-        char* kv = p.kv + (size_t)p.pg.template at<SP>(q, pos, p.pg.kv) * KvF<RAW>::kvb;
-        char* ix = p.ik + (size_t)p.pg.template at<SP>(q, pos & ~3, p.pg.ix) * KvF<RAW>::ixb;
-        if (p.inv && threadIdx.x == 0) p.inv[p.pg.template at<SP>(q, pos, p.pg.kv)] = -1;   // a row written again (a rejected draft) leaves the cache
+        char* kv = p.kv + (size_t)at_row<SP>(p.pg, q, pos, p.pg.kv) * KvF<RAW>::kvb;
+        char* ix = p.ik + (size_t)at_row<SP>(p.pg, q, pos & ~3, p.pg.ix) * KvF<RAW>::ixb;
+        if (p.inv && threadIdx.x == 0) p.inv[at_row<SP>(p.pg, q, pos, p.pg.kv)] = -1;   // a row written again (a rejected draft) leaves the cache
         for (int u = threadIdx.x >> 5; u < 5; u += nw) {   // K halves, V halves, index key
             float v[4], s;
             if (u < 4) {
