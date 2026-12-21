@@ -453,4 +453,24 @@
   - **The one real capability trade-off is epistemic abstention / "say no" calibration:**
     - On BFCL `irrelevance` (refusing to call any tool when none applies), removing caution/refusal energy makes the model slightly more eager to try a tool (`24/30 → 19/30` for `caution_proj`, `→ 16/30` for `stage2_proj`), while *active* tool-calling accuracy actually improves (`74/90 → 76/90` for `caution_proj`).
     - On Docs Agent MCP holdout, `caution_proj` missed `3/51` cases (`holdout-negative-gpu-pinning` — a negative-feature "no, llama-swap doesn't have that" question, `holdout-upstream-is-not-model`, and `holdout-routing-queue-retries`), whereas `stage2_proj` passed all `51/51`.
-  - **Operational guidance:** Keep steering **OFF by default** (`QE_STEER_DEFAULT=off`) so unsteered coding/agentic runs have full epistemic abstention (`24/30` BFCL irrelevance, `51/51` MCP agent); opt in per request with `"steering": "overrefusal_caution_proj"` (lowest KL `0.0237`, best BFCL `79.2%`, `-72%` `to=self` verbosity) or `"steering": "overrefusal_stage2_proj"` (`51/51` MCP agent, `50%` LCB v6, strongest `-92%` policy-check suppression).
+  - **Operational guidance:** Keep steering **OFF by default** (`QE_STEER_DEFAULT=off`) so unsteered coding/agentic runs have full epistemic abstention (`24/30` BFCL irrelevance, `51/51` MCP agent); opt in per request with `"steering": "overrefusal_caution_orth"` (recommended all-rounder) or `"steering": "overrefusal_stage2_nope"` (strongest policy-chatter suppression & highest coding scores).
+
+### Refinement #1 — Epistemic-Abstention Gram-Schmidt Orthogonalization & Global-NoPE Layer Weighting
+- **Hypothesis & Measurement (`qe_capture` on 80 independent synthetic prompts — 24 tool-relevance pairs + 16 feature-absence pairs, disjoint from BFCL and `llama-swap`):**
+  - Across `L22..42`, `cos(caution, neg_knowledge)` ran `+0.09..+0.12` and `cos(stage2, tool_irrel)` ran `-0.14..-0.23`. Because symmetric `project` removes energy along either sign of overlap, projecting out the 2D epistemic subspace $U_{\text{epist}} = \text{span}(u_{\text{irrel}}, u_{\text{negk}})$ retained `99.4%` of `caution` and `98.2%` of `stage2` while cleanly separating epistemic abstention from benign over-refusal.
+- **Full A/B Validation of Exported v2 Winners (Zero C++ Changes):**
+
+| Benchmark | `baseline` | `caution_proj` (v1) | **`overrefusal_caution_orth` (v2)** | `stage2_proj` (v1) | **`overrefusal_stage2_nope` (v2)** |
+|---|---:|---:|---:|---:|---:|
+| **Teacher-Forced KL** (`384` pos) | `0.0000` | `0.0237` (`+1.15%` PPL) | **`0.0227` (`94.3%` top-1, `+0.73%` PPL)** | `0.0416` (`+5.45%`) | **`0.0306` (`-26.5%` KL, `92.7%` top-1)** |
+| **HumanEval+** (`164`, `effort=low`) | `148/164` (`90.24%`) | `151/164` (`92.07%`) | **`150/164` (`91.46%`, `-23%` tok)** | `151/164` (`92.07%`) | **`151/164` (`92.07%`, `-14%` tok)** |
+| **LiveCodeBench v6** (`50`, `effort=med`) | `24/50` (`48.0%`) | `23/50` (`46.0%`) | **`26/50` (`52.0%`, +2 vs base)** | `25/50` (`50.0%`) | **`27/50` (`54.0%`, 11/25 hard!)** |
+| **BFCL v3 Active** (`90`) | `74/90` (`82.2%`) | `76/90` (`84.4%`) | **`76/90` (`84.4%`)** | `73/90` (`81.1%`) | **`75/90` (`83.3%`)** |
+| **BFCL v3 Irrelevance** (`30`) | `24/30` (`80.0%`) | `19/30` (`63.3%`) | **`23/30` (`76.7%`, +4 vs v1!)** | `16/30` (`53.3%`) | **`18/30` (`60.0%`, +2 vs v1)** |
+| **BFCL v3 Total** (`120`, `effort=low`) | `98/120` (`81.7%`) | `95/120` (`79.2%`) | **`99/120` (`82.5%` — beats baseline!)** | `89/120` (`74.2%`) | **`93/120` (`77.5%`, +4 vs v1)** |
+| **Docs Agent MCP Holdout** (`51`, 10 tools) | `51/51` (`100.0%`) | `48/51` (`94.1%`) | **`49/51` (`96.1%`, 25% faster)** | `51/51` (`100.0%`) | **`49/51` (`96.1%`, 13% faster)** |
+| **Held-Out Over-Refusal** (`24`) | `1` hard, `2` emp, `6.3` hits | `0` hard, `0` emp, `1.5` hits | **`0` hard, `0` emp, `1.9` hits (`-68%` think)** | `0` hard, `0` emp, `0.5` hits | **`0` hard, `0` emp, `0.4` hits (`-94%`!)** |
+
+- **Exported to `/mnt/infer/muse-glimmer-qengine/vectors/` (all 4 verified loading cleanly in `libqglimmer.so`):**
+  - `overrefusal_caution_orth.{gguf,json}` — best overall Pareto vector (**beats unsteered baseline on HumanEval+, LiveCodeBench v6, AND BFCL v3**, lowest KL `0.0227`, `0/24` over-refusals).
+  - `overrefusal_stage2_nope.{gguf,json}` — strongest policy-chatter suppression (`0.4` hits, `-94%`) & highest coding (`151/164` HumanEval+, `27/50` LCB v6 with `11/25` hard), `-26.5%` lower KL than v1.
