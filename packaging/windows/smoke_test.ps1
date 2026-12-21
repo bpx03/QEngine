@@ -36,7 +36,7 @@ else {
     $pkg = (Get-ChildItem -LiteralPath (Join-Path $Work "zip") -Directory | Select-Object -First 1).FullName
 }
 Write-Host "package: $pkg"
-foreach ($f in "build/qflash.dll", "build/qflash_q35.dll", "build/qengine.dll", "python/python.exe", "server/app.py",
+foreach ($f in "build/qflash.dll", "build/qflash_q35.dll", "build/qengine.dll", "build/qmistral5.dll", "build/qmistral5_2.dll", "python/python.exe", "server/app.py",
                "server/qetop.py", "llama-swap/llama-swap.exe", "launcher/qengine.ps1", "launcher/claude-local.ps1",
                "launcher/config.template.yaml", "qengine.bat", "claude-local.bat", "qetop.bat", "VERSION",
                "panel/qengine_panel.py", "panel/models.json", "panel/qengine.ico", "panel/static/index.html",
@@ -60,7 +60,7 @@ if ($onWin) {
     # the engine DLL's imports resolve (cudart next to it) except the driver's nvcuda.dll, absent on a GPU-less runner:
     # load it with ctypes only where a driver is installed
     if (Test-Path -LiteralPath (Join-Path $env:SystemRoot "System32\nvcuda.dll")) {
-        & $py -c "import ctypes,sys; [ctypes.CDLL(sys.argv[1] + '\\' + n) for n in ('qflash.dll','qflash_q35.dll','qengine.dll')]; print('dll load ok')" (Join-Path $pkg "build")
+        & $py -c "import ctypes,sys; [ctypes.CDLL(sys.argv[1] + '\\' + n) for n in ('qflash.dll','qflash_q35.dll','qengine.dll','qmistral5.dll','qmistral5_2.dll')]; print('dll load ok')" (Join-Path $pkg "build")
         Check ($LASTEXITCODE -eq 0) "engine DLLs load (driver present)"
     } else { Write-Host "  SKIP  engine DLL load (no NVIDIA driver on this machine)" }
 }
@@ -98,7 +98,7 @@ Check (-not (($cfg -split "`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`
 Check (-not ($cfg -match 'FLASH_MAX_SEQS=') -and ($cfg -match 'QE_MAX_SEQS=4"')) "max conversations automatic: no slot line (27B 1 card keeps 4)"
 & $launcher config -AllowDisplayCard -Quiet
 $cfg = Get-Content -LiteralPath $cfgPath -Raw
-Check ($cfg -match 'qe-fn-3c-262k:' -and $cfg -match 'FLASH_EC_MARGIN_MB=256,1536,256"' -and $cfg -match 'QE_RESERVE_GB=1.5,4,1.5"') "display-card opt-in: 3-card profiles with its VRAM margins"
+Check ($cfg -match 'qe-fn-3c-262k:' -and $cfg -match 'FLASH_EC_MARGIN_MB=256,1536,256"' -and $cfg -match 'QE_RESERVE_GB=1.5,4,1.5"' -and $cfg -match 'QE_RESERVE_GB=0.8,1.5,0.8"') "display-card opt-in: 3-card profiles with its VRAM margins"
 & $launcher config -MaxConversations 4 -Quiet
 $cfg = Get-Content -LiteralPath $cfgPath -Raw
 $nf = ([regex]::Matches($cfg, 'FLASH_MAX_SEQS=4"')).Count
@@ -145,6 +145,7 @@ if ($ppy) {
     $set = @{ modelsDir = (Join-Path $Work "panel models"); updateChecks = $false; listen = "127.0.0.1:$swapPort" }
     [IO.File]::WriteAllText((Join-Path $pdata "settings.json"), ($set | ConvertTo-Json))
     $env:QE_PANEL_DATA = $pdata
+    $env:QE_PANEL_NO_REGISTRY = "1"   # the machine's own QEngine settings stay as they are
     $plog = Join-Path $Work "panel.log"
     $sp = @{ FilePath = $ppy; ArgumentList = @("`"$(Join-Path $pkg 'panel/qengine_panel.py')`"", "--no-browser", "--port", $pport)
              PassThru = $true; RedirectStandardOutput = $plog; RedirectStandardError = "$plog.err" }
@@ -185,7 +186,7 @@ if ($ppy) {
     $gone = $pp.WaitForExit(15000)
     Check $gone "panel --quit ends it"
     if (-not $gone) { Stop-Process -Id $pp.Id -Force }
-    Remove-Item Env:QE_PANEL_DATA
+    Remove-Item Env:QE_PANEL_DATA, Env:QE_PANEL_NO_REGISTRY
 } else { Write-Host "  SKIP  panel (no -PanelPython off Windows)" }
 
 # ---- 4. installer

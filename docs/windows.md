@@ -1,12 +1,13 @@
 # QEngine on Windows
 
-Windows support is new in **QEngine 2.0.0**. It runs Qwen4-35B-A3B (also on one
-8-16 GB card, in small-VRAM mode), Qwen3.8-Flash-Next and Qwen3.8-27B; the other models are Linux only for now.
+QEngine runs on 64-bit Windows since 2.0.0. The installer covers Qwen4-35B-A3B (also on one 8-16 GB card, in
+small-VRAM mode), Qwen3.8-Flash-Next, Qwen3.8-27B and, since 2.6.0, [Mistral 5 Nano](#mistral-5-nano) on three or two
+24 GB cards. DeepSeek-V4.1-Flash, GLM-5.3-Flash, gpt-oss-120B and Inkling-2-Mini need Linux for now.
 
-**Download:** [QEngine 2.5.0](https://github.com/bpx03/QEngine/releases/tag/v2.5.0):
-[`QEngine-2.5.0-win-x64-setup.exe`](https://github.com/bpx03/QEngine/releases/download/v2.5.0/QEngine-2.5.0-win-x64-setup.exe)
+**Download:** [QEngine 2.6.0](https://github.com/bpx03/QEngine/releases/tag/v2.6.0):
+[`QEngine-2.6.0-win-x64-setup.exe`](https://github.com/bpx03/QEngine/releases/download/v2.6.0/QEngine-2.6.0-win-x64-setup.exe)
 (installer) and
-[`QEngine-2.5.0-win-x64.sha256`](https://github.com/bpx03/QEngine/releases/download/v2.5.0/QEngine-2.5.0-win-x64.sha256)
+[`QEngine-2.6.0-win-x64.sha256`](https://github.com/bpx03/QEngine/releases/download/v2.6.0/QEngine-2.6.0-win-x64.sha256)
 (checksums). Later versions: the [releases page](https://github.com/bpx03/QEngine/releases); each release with Windows
 support lists `QEngine-<version>-win-x64-setup.exe` and `QEngine-<version>-win-x64.sha256` under its assets. It needs
 an NVIDIA RTX 30, 40 or 50 series card and a current NVIDIA driver (CUDA 13.1 or newer); nothing else to install:
@@ -22,8 +23,8 @@ not supported. Laptops with built-in graphics plus an NVIDIA RTX card work; QEng
    installer. In PowerShell:
 
    ```powershell
-   Get-FileHash .\QEngine-2.5.0-win-x64-setup.exe
-   Get-Content .\QEngine-2.5.0-win-x64.sha256
+   Get-FileHash .\QEngine-2.6.0-win-x64-setup.exe
+   Get-Content .\QEngine-2.6.0-win-x64.sha256
    ```
 
    The `Hash` it prints must equal the setup.exe line of the `.sha256` file (case does not matter). If it does not, delete the file and
@@ -39,7 +40,7 @@ offline, except for model downloads and update checks.
 
 | page | what it does |
 |---|---|
-| Chat | a simple chat with your downloaded models: streaming, stop, code blocks with a copy button, a thinking menu with the levels the model supports (Qwen4: off / low / high / xhigh, default high; Flash-Next and 27B: off / low / medium / xhigh), and a line under each reply with tokens in / out, speed and time to the first token. Sending a message starts the server and loads the chosen model if needed (the first load takes a while). Conversations stay in your browser |
+| Chat | a simple chat with your downloaded models: streaming, stop, code blocks with a copy button, a thinking menu with the levels the model supports (Qwen4: off / low / high / xhigh, default high; Flash-Next and 27B: off / low / medium / xhigh; Mistral 5 Nano: low / high / max), and a line under each reply with tokens in / out, speed and time to the first token. Sending a message starts the server and loads the chosen model if needed (the first load takes a while). Conversations stay in your browser |
 | This computer | driver, graphics cards and their memory, RAM, free disk space, hardware-accelerated GPU scheduling; each problem with a "how to fix" link |
 | Models | every supported model. The ones your computer can run download with one click (progress, speed, pause / resume, also after a lost connection or a restart); the others are greyed out with the reason (too little VRAM or RAM, unsupported card, driver too old, not enough disk space). One model is recommended for your hardware, with the speed I measured for that setup |
 | Server | start / stop, the real status (Stopped / Starting / Loading a model / Ready / Error), logs; errors explained with the log folder |
@@ -71,6 +72,7 @@ card. Set it in the installer or later in Settings (the server restarts with the
   (as in 2.0; on Linux since 2.1 a slot takes that memory only while it is used). On smaller cards that memory would
   otherwise hold the conversations' context, so fewer conversations leave room for a longer context, and more give more
   parallel work.
+- Mistral 5 Nano: the number costs no graphics memory. All conversations share one pool, and "Automatic" allows 32.
 
 **Updates.** The panel checks GitHub (new QEngine versions) and Hugging Face (new versions of your downloaded models)
 at start and once a day, and offers a one-click update; your settings and models are kept. The update download is
@@ -78,9 +80,38 @@ checked against its SHA-256 before it runs. Nothing about your computer is sent.
 stable install (such as 2.0.0) is told only about stable releases; a preview install (if I publish one) is also
 told about later previews.
 
+## Mistral 5 Nano
+
+The Models page offers it when the computer has two or three RTX 30, 40 or 50 series cards with 24 GB or more. I could test it on
+RTX 3090 cards only. The panel downloads Mistral's own checkpoint (59 GB, shown as 63 GB in the panel, which counts in powers
+of ten), the revision I tested. There is nothing to convert.
+
+| setup | context | what is different | RAM |
+|---|---|---|---|
+| 3 cards | 262,144 tokens | everything in graphics memory; the fastest | 32 GB, 64 GB recommended |
+| 3 cards, 1M | 1,048,576 tokens | the conversation memory is in RAM, for very long documents | 48 GB, 64 GB recommended |
+| 2 cards | 262,144 tokens | the least used experts are in RAM; slower | 48 GB, 64 GB recommended |
+
+With three cards, one of them usually drives the screen. Allow it in Settings > Advanced; QEngine then keeps 1.5 GB free
+on that card for the desktop. The three setups also appear as profiles for [other apps](#the-qengine-panel):
+`qe-m5-3c-262k`, `qe-m5-3c-1m` and `qe-m5-2c-262k`.
+
+Speed on Windows, measured with the club-3090 benchmark on RTX 3090 cards (one run, one conversation):
+
+| | 3 cards | 2 cards |
+|---|---:|---:|
+| prose / code (tok/s) | 404 / 516 | 207 / 267 |
+| reading a 10K-token prompt (tok/s) | 8,006 | 5,827 |
+| reading a 90K-token prompt (tok/s) | 6,840 | 5,577 |
+
+In the 1M setup, a fact hidden in a prompt of 1,027,633 tokens was found; reading a prompt of that length takes about
+five minutes, and the next message in the same conversation starts after about three seconds.
+
+The model itself, its two modes and its settings are on the [model page](models/mistral-5-nano.md).
+
 ## Images
 
-Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B can read images. PyTorch is not part of the
+Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and Mistral 5 Nano can read images. PyTorch is not part of the
 installer, so this takes two steps:
 
 1. In the install folder, add the packages (pick the PyTorch CUDA build that matches your driver, see pytorch.org):

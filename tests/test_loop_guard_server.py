@@ -78,7 +78,8 @@ def main():
                            os.path.join(HERE, "mock_engine.c")])
     log, script = os.path.join(TMP, "log.txt"), os.path.join(TMP, "script.txt")
     args = app.parse_args(["--model", MODEL, "--engine-lib", so, "--metrics-port", "0", "--think", "0",
-                           "--loop-guard-think", str(BUDGET), "--stats-file", os.path.join(TMP, "stats.json")])
+                           "--loop-guard-think", str(BUDGET), "--loop-guard-turns", "3",   # (on: the default is on for Qwen4 only)
+                           "--stats-file", os.path.join(TMP, "stats.json")])
     tok = args.profile.tokenizer()[0]
     order = [R_PLAIN,    # below the threshold
              R_TOOL,     # the first guarded turn, max_tokens small
@@ -395,14 +396,15 @@ def main():
             pass
     for ok in ("0", "2", "24", "-1"):
         app.parse_args(["--model", MODEL, "--metrics-port", "0", "--loop-guard-turns", ok])
-    os.environ["QE_LOOP_GUARD_TURNS"] = "1"  # the env value warns and keeps the default
+    os.environ["QE_LOOP_GUARD_TURNS"] = "1"  # the env value warns and keeps the model's default
     try:
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             a = app.parse_args(["--model", MODEL, "--metrics-port", "0"])
     finally:
         del os.environ["QE_LOOP_GUARD_TURNS"]
-    assert a.loop_guard_turns == 3 and "QE_LOOP_GUARD_TURNS=1" in err.getvalue(), err.getvalue()
+    want = a.profile.defaults.get("loop_guard_turns", 0)   # [loop-guards-def] the model's default: 3 on Qwen4, else 0
+    assert a.loop_guard_turns == want and "QE_LOOP_GUARD_TURNS=1" in err.getvalue(), (a.loop_guard_turns, want, err.getvalue())
     print("  --loop-guard-turns 1 / 25 refused, 0 / 2 / 24 / -1 accepted")
 
     print(f"ok ({fires()} guarded turns)")

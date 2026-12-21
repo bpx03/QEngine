@@ -1,10 +1,10 @@
 {
   "schema": 1,
-  "updated": "2026-12-10",
+  "updated": "2026-12-21",
   "_doc": [
     "Model list of the QEngine panel. Update it per release (the panel reads it at start).",
-    "Each model: hfRepo + folder (the folder name inside the models folder; for the three Windows engines it must match",
-    "the names launcher/qengine.ps1 uses: MODEL_Q4 / MODEL_FN / MODEL_27), launcherKey (which launcher model slot the",
+    "Each model: hfRepo + folder (the folder name inside the models folder; for the Windows engines it must match",
+    "the names launcher/qengine.ps1 uses: MODEL_Q4 / MODEL_FN / MODEL_27 / MODEL_M5), launcherKey (which launcher model slot the",
     "folder fills; models sharing a key are variants, the user picks one), windows (false: not in the Windows package).",
     "setups: in order of preference; the first one this machine meets is the one shown. cards = number of NVIDIA cards,",
     "minVramGB = per card (a card that drives a display counts 1.5 GB less), minRamGB = refuse below, recRamGB = warn",
@@ -17,7 +17,8 @@
     "Speeds: Windows users have no GPU P2P, so only numbers measured on Windows (or, where none exist, on Linux without P2P) go here, never P2P numbers; speedSource names the machine honestly. Windows numbers: the Windows agent's REPORT.md / REPORT_STAGE3.md (club-3090 bench.sh c=1 narrative / code, 10K prefill), 2026-12-06..08.",
     "The panel shows first the setup that uses as many cards as this machine has, the others under 'Also'.",
     "aliases: other folder names the model may already have (the docs' --local-dir names); the repo's own name is always",
-    "accepted too. A folder counts as the model by its files (config.json + safetensors, or GGUF); downloads go to folder."
+    "accepted too. A folder counts as the model by its files (config.json, or params.json + tekken.json, with safetensors, or GGUF); downloads go to folder.",
+    "revision (optional): the Hugging Face revision the engine was tested with; downloads take it, and a newer one is offered as an update only once this list names it."
   ],
   "minCuda": "13.1",
   "driverUrl": "https://www.nvidia.com/en-us/drivers/",
@@ -503,6 +504,64 @@
           "prefill10k": null,
           "speedSource": null,
           "note": "Not measured for speed on smaller cards; a start and replies were checked on two RTX 3090s with their memory limited to 8 GB (context 262K). The 6-bit experts are 1.5x larger than A-KF's, so more of them stay in host RAM and decode is slower than A-KF on the same cards."
+        }
+      ]
+    },
+    {
+      "id": "mistral-5-nano",
+      "name": "Mistral 5 Nano",
+      "variant": "original checkpoint",
+      "summary": "95B mixture of experts from Mistral with tools, reasoning and long context. Needs 3 cards with 24 GB, or 2 with part of the experts in RAM (slower).",
+      "hfRepo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "revision": "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07",
+      "folder": "Mistral-5-Nano",
+      "launcherKey": "MODEL_M5",
+      "sizeGB": 63.3,
+      "windows": true,
+      "rank": 6,
+      "docs": "https://github.com/bpx03/QEngine/blob/main/docs/models/mistral-5-nano.md",
+      "setups": [
+        {
+          "cards": 3,
+          "minVramGB": 22,
+          "minRamGB": 32,
+          "recRamGB": 64,
+          "profile": "qe-m5-3c-262k",
+          "label": "3 cards, 262K context",
+          "decode": [
+            404,
+            516
+          ],
+          "prefill10k": 8006,
+          "speedSource": "RTX 3090, Windows",
+          "note": "Tested on RTX 3090 cards only."
+        },
+        {
+          "cards": 3,
+          "minVramGB": 22,
+          "minRamGB": 48,
+          "recRamGB": 64,
+          "profile": "qe-m5-3c-1m",
+          "label": "3 cards, 1M context (conversation memory in RAM)",
+          "decode": null,
+          "prefill10k": null,
+          "speedSource": null,
+          "note": "For very long documents and many long conversations at once. Tested on RTX 3090 cards only."
+        },
+        {
+          "cards": 2,
+          "minVramGB": 22,
+          "minRamGB": 48,
+          "recRamGB": 64,
+          "profile": "qe-m5-2c-262k",
+          "label": "2 cards, 262K context (part of the experts in RAM)",
+          "decode": [
+            207,
+            267
+          ],
+          "prefill10k": 5827,
+          "speedSource": "RTX 3090, Windows",
+          "note": "Tested on RTX 3090 cards only."
         }
       ]
     },

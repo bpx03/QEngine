@@ -38,6 +38,7 @@ $ModelDirs = [ordered]@{
     MODEL_Q4 = @{ name = "Qwen4-35B-A3B-KF4-DenseINT8-QEngine"; hf = "bpx03/Qwen4-35B-A3B-KF4-DenseINT8-QEngine"; label = "Qwen4-35B-A3B (A-KF)" }
     MODEL_FN = @{ name = "Qwen3.8-Flash-Next-QE-INT4"; hf = "bpx03/Qwen3.8-Flash-Next-QEngine"; label = "Qwen3.8-Flash-Next" }
     MODEL_27 = @{ name = "Qwen3.8-27B-INT4"; hf = "RedHatAI/Qwen3.8-27B-INT4"; label = "Qwen3.8-27B" }
+    MODEL_M5 = @{ name = "Mistral-5-Nano"; hf = "mistralai/NemoChonk-Nano-95B-A7B-Preview --revision 8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07"; label = "Mistral 5 Nano" }
 }
 
 $script:Warnings = 0
@@ -71,6 +72,12 @@ function Read-Settings {
 function Save-Settings($s) {
     New-Item -ItemType Directory -Force -Path $Data | Out-Null
     Write-Utf8 $SettingsFile ($s | ConvertTo-Json -Depth 4)
+}
+
+function Test-ModelDir([string]$p) {
+    # config.json, or Mistral's own layout (params.json + tekken.json), as the panel's looks_like_model
+    if (Test-Path -LiteralPath (Join-Path $p "config.json")) { return $true }
+    return ((Test-Path -LiteralPath (Join-Path $p "params.json")) -and (Test-Path -LiteralPath (Join-Path $p "tekken.json")))
 }
 
 function Get-ModelPath($s, [string]$key) {
@@ -138,7 +145,7 @@ function Get-CardPlan($s, $gpus) {
     # GPU1 / GPU2 / GPU3: the cards of the 1- / 2- / 3-card profiles (comma lists of CUDA ids, PCI bus order).
     # Default: cards that drive no display. allowDisplayCard: the 3-card profiles may also use a display card, which then
     # gets extra free VRAM (the desktop takes 1-1.8 GB and grows). gpus: an explicit list, used as given.
-    $plan = [ordered]@{ GPU1 = ""; GPU2 = ""; GPU3 = ""; FN3_EC_MARGIN = ""; Q27_3C_RESERVE = ""; note = "" }
+    $plan = [ordered]@{ GPU1 = ""; GPU2 = ""; GPU3 = ""; FN3_EC_MARGIN = ""; Q27_3C_RESERVE = ""; M5_3C_RESERVE = ""; note = "" }
     if ($s.gpus) {
         $pick = @(([string]$s.gpus -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" } | ForEach-Object { [int]$_ })
         foreach ($i in $pick) { if (-not ($gpus | Where-Object { $_.id -eq $i })) { throw "GPU $i does not exist (ids 0..$($gpus.Count - 1))" } }
@@ -165,6 +172,8 @@ function Get-CardPlan($s, $gpus) {
         if ($disp -contains $true) {
             $plan.FN3_EC_MARGIN = (($disp | ForEach-Object { if ($_) { "1536" } else { "256" } }) -join ",")
             $plan.Q27_3C_RESERVE = (($disp | ForEach-Object { if ($_) { "4" } else { "1.5" } }) -join ",")
+            # Mistral 5: with 3 GB on the display card only 36,864 tokens of context fit, with 1.5 GB all 262,144
+            $plan.M5_3C_RESERVE = (($disp | ForEach-Object { if ($_) { "1.5" } else { "0.8" } }) -join ",")
         }
     }
     return $plan
@@ -220,7 +229,7 @@ function Invoke-Checks($s) {
 
     foreach ($k in $ModelDirs.Keys) {
         $p = Get-ModelPath $s $k
-        if (Test-Path -LiteralPath (Join-Path $p "config.json")) { Ok "$($ModelDirs[$k].label): $p" }
+        if (Test-ModelDir $p) { Ok "$($ModelDirs[$k].label): $p" }
         else { Info "$($ModelDirs[$k].label): not found at $p (hf download $($ModelDirs[$k].hf) --local-dir `"$p`")" }
     }
     return $gpus
@@ -237,7 +246,7 @@ function Write-Config($s, $gpus) {
     $plan = Get-CardPlan $s $gpus
     $vals = @{ ROOT = (Slash $Root); DATA = (Slash $Data); METRICS_PORT = [string]$s.metricsPort }
     foreach ($k in $ModelDirs.Keys) { $vals[$k] = Slash (Get-ModelPath $s $k) }
-    foreach ($k in "GPU1", "GPU2", "GPU3", "FN3_EC_MARGIN", "Q27_3C_RESERVE") { $vals[$k] = $plan[$k] }
+    foreach ($k in "GPU1", "GPU2", "GPU3", "FN3_EC_MARGIN", "Q27_3C_RESERVE", "M5_3C_RESERVE") { $vals[$k] = $plan[$k] }
     # "Max conversations at once": empty = the engine's own choice (the 27B 1-card profile keeps its 4)
     $slots = Get-Slots $s
     $vals["SLOTS"] = $slots

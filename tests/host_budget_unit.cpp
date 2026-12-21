@@ -1,6 +1,6 @@
 // CPU-only unit test of the host-RAM budget at boot (src/common/memory_budget.h). Built and run by tests/test_env.py.
-// MemTotal 64 / 92 / 128 / 251 GiB, 2 and 3 cards, both models; on the 251 GiB host (our box: 263,356,892 kB) the plan
-// must be today's defaults exactly. QE_HOST_BUDGET_TABLE=1 prints the table.
+// MemTotal 64 / 92 / 128 / 251 / 512 GiB, 2 and 3 cards, every engine of the plan; on the 251 GiB host (our box: 263,356,892 kB)
+// nothing is reduced and the archive is at least the old fixed default ([arch-host]: it follows the host RAM). QE_HOST_BUDGET_TABLE=1 prints the table.
 #include "common/memory_budget.h"
 #include "common/memory_host.h"
 
@@ -80,12 +80,98 @@ static void issue25() {
                tg, o.ngram_pinned ? "pinned" : "page cache", o.archive / 1e9, o.prefix / 1e9, used / 1e9, (in.total - used) / 1e9,
                o.reserve / 1e9, margin / 1e9);
         EXPECT(used <= in.total - o.reserve - margin + 1e6);
-        if (tg == 256.0) EXPECT(o.archive == 48e9 && o.prefix == 8e9 && o.ngram_pinned);  // the big host keeps the defaults
+        if (tg == 256.0) EXPECT(o.archive >= 48e9 && o.prefix == 8e9 && o.ngram_pinned);  // the big host keeps the defaults
     }
+}
+
+// [arch-host] (user 2026-12-21) the archive's default follows the host RAM on every engine of the plan: 64 / 251 / 512 GiB
+// hosts, 3 cards, MemAvailable = MemTotal - 6 GB. Before (fixed defaults, only shrunk), archive GB on 64 / 251 / 512 GiB:
+// 27B 31.1 / 34.4 / 34.4, Flash-Next 18.3 / 48.0 / 48.0, Qwen4 20.5 / 48.0 / 48.0, Mistral 5 137.4 / 137.4 / 137.4 (not
+// planned: QE_KV_ARCHIVE_GB 128 GiB, only the runtime guard). After (a third of what is left): 27B 31.1 / 70.7 / 151.9,
+// Flash-Next 18.3 / 51.8 / 133.0, Qwen4 20.5 / 65.9 / 147.1, Mistral 5 45.1 / 137.4 / 156.8; the prefixes unchanged
+static In engine_of(int k, double total) {
+    In in;
+    in.cards = 3;
+    in.total = total;
+    in.avail = total - 6e9;
+    if (k == 0) in = b27(total, total - 6e9, 3), in.fixed = 7.9e9;  // (the 27B's buffers in its start line on our host)
+    if (k == 1) in = qfn(total, total - 6e9, 3);
+    if (k == 2) {  // Qwen4: no host-backed experts on 3 cards, its 20.8 GB n-gram table, the drafter's pinned buffers
+        in = qfn(total, total - 6e9, 3);
+        in.experts = 0, in.ngram = 20.8e9, in.fixed = 2.0e9;
+    }
+    if (k == 3) {  // Mistral 5 Nano (capi.cpp): the pinned embeddings, no prefixes
+        in.fixed = 262144.0 * 3072 * 2;
+        in.arch_def = 128 * GiB;
+        in.arch_env = "QE_KV_ARCHIVE_GB";
+        in.prefix_needs_archive = false;
+    }
+    return in;
+}
+static void arch_host() {
+    const char* names[] = {"27B", "Flash-Next", "Qwen4", "Mistral 5"};
+    const double before[4][3] = {{31.1, 34.4, 34.4}, {18.3, 48.0, 48.0}, {20.5, 48.0, 48.0}, {137.4, 137.4, 137.4}};
+    for (int k = 0; k < 4; k++) {
+        double prev = 0;
+        for (int h = 0; h < 3; h++) {
+            const double tg = h == 0 ? 64.0 : h == 1 ? 251.0 : 512.0, total = tg == 251.0 ? kOurTotal : tg * GiB;
+            const In in = engine_of(k, total);
+            const Out o = plan(in);
+            printf("arch-host %s %.0f GiB: archive %.1f GB (before %.1f) + prefixes %.1f GB\n", names[k], tg, o.archive / 1e9,
+                   before[k][h], o.prefix / 1e9);
+            const double margin = std::max(8e9, 0.05 * total);
+            const double used = in.base + in.fixed + o.pinned + (o.ngram_pinned ? 0 : o.ngram_cache) + o.archive + o.prefix;
+            EXPECT(used <= total - o.reserve - margin + 1e6);  // everything inside MemTotal - reserve - the runtime margin
+            EXPECT(o.warn.empty() && !o.reduced == (tg > 64.0));
+            if (k < 3) EXPECT(std::fabs(o.archive / 1e9 - before[k][h]) < 0.05 || (tg > 64.0 && o.archive / 1e9 > before[k][h]));
+            if (tg == 64.0 && k < 3) EXPECT(std::fabs(o.archive / 1e9 - before[k][h]) < 0.05);  // the small host as before
+            if (tg == 64.0 && k == 3) EXPECT(o.archive < 128 * GiB && o.archive > 30e9);  // Mistral now shrinks there
+            if (tg >= 251.0) {
+                EXPECT(o.archive >= in.arch_def && o.prefix == in.pref_def);           // never below the old default
+                EXPECT(o.archive > prev);                                             // a bigger host gets more
+                if (o.archive > in.arch_def) {  // the share: a third of what is left, the rest free (page cache, a second engine)
+                    EXPECT(o.arch_left > 0 && o.archive <= o.arch_left / 3 + 1e6 && o.archive >= o.arch_left / 3 - 0.1e9);
+                    EXPECT(line(in, o).find("follows the host RAM") != std::string::npos);
+                    EXPECT(json(in, o).find("\"archive_from_host_gb\"") != std::string::npos);
+                }
+            }
+            if (tg == 251.0 && k < 3) EXPECT(o.archive > in.arch_def);  // our host: more than before
+            if (tg == 512.0) EXPECT(o.archive > 1.1 * in.arch_def);
+            prev = o.archive;
+            // an explicit value is taken as set, no share (also above the room: kept, warned)
+            In u = in;
+            u.arch_user = 20 * GiB;
+            EXPECT(plan(u).archive == 20 * GiB && plan(u).arch_left == 0);
+            u.arch_user = 1000 * GiB;
+            EXPECT(plan(u).archive == 1000 * GiB && !plan(u).warn.empty());
+            // arch_share 0: the fixed default (the old plan)
+            In z = in;
+            z.arch_share = 0;
+            EXPECT(std::fabs(plan(z).archive / 1e9 - before[k < 3 ? k : 0][h] * (k < 3 ? 1 : 0)) < 0.05 || k == 3);
+        }
+    }
+    // two engines on one host: each plans from MemTotal. Any two of the engines that pin their archive right after the load
+    // (27B, Flash-Next, Qwen4) still plan inside MemTotal - reserve together (one server base: the second one's comes out of
+    // the reserve); with a half share 27B + Flash-Next planned 279 GB of 248 on our host. (On 64 GiB each engine's archive gets
+    // all that is left, unchanged from before [arch-host]: there a second engine is held back by the runtime guard, as before)
+    for (double tg : {251.0, 512.0})
+        for (int i = 0; i < 3; i++)
+            for (int j = i + 1; j < 3; j++) {
+                const double total = tg == 251.0 ? kOurTotal : tg * GiB;
+                const In a = engine_of(i, total), b = engine_of(j, total);
+                const Out oa = plan(a), ob = plan(b);
+                auto mine = [](const In& x, const Out& y) { return x.fixed + y.pinned + (y.ngram_pinned ? 0 : y.ngram_cache) + y.archive + y.prefix; };
+                const double both = a.base + mine(a, oa) + mine(b, ob);
+                if (tg == 251.0)
+                    printf("arch-host two engines (%s + %s, 251 GiB): %.1f GB planned of %.1f GB (MemTotal - reserve)\n", names[i],
+                           names[j], both / 1e9, (total - oa.reserve) / 1e9);
+                EXPECT(both <= total - oa.reserve);
+            }
 }
 
 int main() {
     issue25();
+    arch_host();
     table = getenv("QE_HOST_BUDGET_TABLE") && !strcmp(getenv("QE_HOST_BUDGET_TABLE"), "1");
     if (table) {
         printf("| model | MemTotal GiB | cards | MemAvailable GB | reserve GB | experts GB (est.) | n-gram | page cache GB | archive GB | prefixes GB | reduced |\n");
@@ -111,15 +197,15 @@ int main() {
             EXPECT(used <= total - oa.reserve + 1e6);
             EXPECT(b.base + b.fixed + ob.archive + ob.prefix <= total - ob.reserve + 1e6);
             if (tg == 251.0) {  // our host: today's defaults, exactly
-                EXPECT(oa.ngram_pinned && oa.archive == 48e9 && oa.prefix == 8e9 && !oa.reduced && oa.why.empty() && oa.warn.empty());
-                EXPECT(ob.archive == 32 * GiB && ob.prefix == 8 * GiB && !ob.reduced && ob.why.empty());
+                EXPECT(oa.ngram_pinned && oa.archive >= 48e9 && oa.prefix == 8e9 && !oa.reduced && oa.why.empty() && oa.warn.empty());
+                EXPECT(ob.archive >= 32 * GiB && ob.prefix == 8 * GiB && !ob.reduced && ob.why.empty());
                 // with the quality-gate server holding 124 GB next to it (MemAvailable 111 GB at boot): the machine's size
                 // decides, the runtime guard holds the archive back (review M1)
                 In c = qfn(total, 111e9, n);
                 Out oc = plan(c);
-                EXPECT(oc.ngram_pinned && !oc.reduced && oc.archive == 48e9 && oc.prefix == 8e9);
+                EXPECT(oc.ngram_pinned && !oc.reduced && oc.archive >= 48e9 && oc.prefix == 8e9);
                 In d = b27(total, 111e9, n);
-                EXPECT(plan(d).archive == 32 * GiB && plan(d).prefix == 8 * GiB);  // (the 27B's 40 GiB fit)
+                EXPECT(plan(d).archive >= 32 * GiB && plan(d).prefix == 8 * GiB);  // (the 27B's 40 GiB fit)
                 // the start-up line says nothing was reduced
                 EXPECT(line(a, oa).find("reduced: nothing") != std::string::npos);
             }
@@ -153,7 +239,7 @@ int main() {
         b.total = kOurTotal;
         b.avail = 200e9;
         o = plan(b);
-        EXPECT(!o.ngram_pinned && o.archive == 48e9 && o.prefix == 8e9 && o.warn.empty());
+        EXPECT(!o.ngram_pinned && o.archive >= 48e9 && o.prefix == 8e9 && o.warn.empty());
         In c = qfn(92 * GiB, 86e9, 2);
         c.ngram_can_map = false;  // BF16 table only: cannot be staged, pinned with a warning
         o = plan(c);
@@ -182,7 +268,7 @@ int main() {
         // with a warning (plan_wait waits a while first)
         In h = qfn(kOurTotal, 60e9, 2);
         o = plan(h);
-        EXPECT(o.ngram_pinned && !o.reduced && o.archive == 48e9 && o.prefix == 8e9 && o.avail_short && !o.experts_short);
+        EXPECT(o.ngram_pinned && !o.reduced && o.archive >= 48e9 && o.prefix == 8e9 && o.avail_short && !o.experts_short);
         // the review's cases: QFN, 3 cards, 128 GiB, a 50 GB process alive at boot; 27B, 64 GiB, MemAvailable 40 GB
         In h3 = qfn(128 * GiB, 70e9, 3);
         const Out oh3 = plan(h3), oh3f = plan(qfn(128 * GiB, 128 * GiB - 6e9, 3));
@@ -369,13 +455,13 @@ int main() {
             for (int n : {2, 3}) {
                 const In x = ram(qfn(kOurTotal, kOurTotal - 6e9, n), 1e6, 16);
                 const Out ox = plan(x);
-                EXPECT(ox.ngram_pinned && ox.kv == 1e6 * tb && ox.archive == 48e9 && ox.prefix == 8e9 && !ox.reduced && ox.warn.empty());
+                EXPECT(ox.ngram_pinned && ox.kv == 1e6 * tb && ox.archive >= 48e9 && ox.prefix == 8e9 && !ox.reduced && ox.warn.empty());
                 // next to another server (MemAvailable 111 GB): still the old sizes
                 const Out oz = plan(ram(qfn(kOurTotal, 111e9, n), 1e6, 16));
-                EXPECT(oz.ngram_pinned && oz.kv == 1e6 * tb && oz.archive == 48e9 && !oz.reduced);
+                EXPECT(oz.ngram_pinned && oz.kv == 1e6 * tb && oz.archive >= 48e9 && !oz.reduced);
                 // a 4M pool asked for fits as well
                 const Out o4 = plan(ram(qfn(kOurTotal, kOurTotal - 6e9, n), 4e6, 16));
-                EXPECT(o4.kv == 4e6 * tb && o4.ngram_pinned && o4.archive == 48e9);
+                EXPECT(o4.kv == 4e6 * tb && o4.ngram_pinned && o4.archive >= 48e9);
             }
             // a cgroup of 134.5 GB on our host plans like the 125 GiB host
             {

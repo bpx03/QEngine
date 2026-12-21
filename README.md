@@ -9,17 +9,17 @@ QEngine is an inference server for large language models on consumer NVIDIA GPUs
 Linux and Windows.
 
 - **Fast on one card:** about 490 tokens per second on code with Qwen4-35B-A3B on a single RTX 3090
-- **Seven models,** for setups from one 8 GB card to three 24 GB cards
+- **Eight models,** for setups from one 8 GB card to three 24 GB cards
 - **OpenAI and Anthropic APIs,** with streaming, tool calls and, on most models, structured output
 - **Automatic setup:** context, number of conversations and memory use are fitted to the cards, the links between them
   and the free memory
 - **Several conversations at once,** with a prompt cache and idle conversations kept in RAM
 - **Speculative decoding** on every model
 - **Long context,** up to 1M tokens on most models
-- **Image input** on three models and **steering vectors** on five
+- **Image input** on four models and **steering vectors** on five
 - **Windows installer** with a chat page and model downloads
 
-The [feature matrix](docs/features.md) lists what each model supports. The current release is 2.5.0
+The [feature matrix](docs/features.md) lists what each model supports. The current release is 2.6.0
 ([release notes](https://github.com/bpx03/QEngine/releases)).
 
 ## Quick start
@@ -37,7 +37,7 @@ Requirements:
 ### Windows
 
 1. Download and run the
-   [installer](https://github.com/bpx03/QEngine/releases/download/v2.5.0/QEngine-2.5.0-win-x64-setup.exe). It is not
+   [installer](https://github.com/bpx03/QEngine/releases/download/v2.6.0/QEngine-2.6.0-win-x64-setup.exe). It is not
    signed. If Windows shows a warning, select "More info", then "Run anyway".
 2. Open QEngine from the desktop and download the recommended model on the Models page.
 3. Open the Chat page and send a message. The first reply takes longer, because the model has to load.
@@ -134,12 +134,13 @@ QEngine/server/run.sh 8080 --model "$PWD/models/Qwen4-35B-A3B-KF4-DenseINT8-QEng
 | [gpt-oss-120B](docs/models/gpt-oss-120b.md) | 3 × 24 GB, RTX 3000 (4000 untested) | 65 GB | 301 / 301 |
 | [GLM-5.3-Flash](docs/models/glm-5.3-flash.md) | 3 × 24 GB, 192 GB RAM | 186 GB | 110 / 92 |
 | [DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md) | 3 × 24 GB (not RTX 5000), 170 GB free RAM | 344 GB | 96 / 123 |
+| [Mistral 5 Nano](docs/models/mistral-5-nano.md) | 3 × 24 GB (2: [own build](docs/models/mistral-5-nano.md#two-cards)), RTX 4000 and 5000 untested | 59 GB | 498 / 606 (2 cards: 256 / 303) |
 
 Decode speed of a single conversation, measured on RTX 3090 cards: one card for the first two models, three cards for
 the others. See [Benchmarks](docs/benchmarks.md) for prompt speed, quality and method.
 
 Each model page has the download command, the limits and the settings of that model. Windows supports Qwen4-35B-A3B,
-Qwen3.8-27B and Qwen3.8-Flash-Next; the other models need Linux.
+Qwen3.8-27B, Qwen3.8-Flash-Next and Mistral 5 Nano; the other models need Linux.
 
 Results from other hardware are collected in
 [Discussions](https://github.com/bpx03/QEngine/discussions/categories/benchmarks). Contributions are welcome.
@@ -186,10 +187,10 @@ The most common settings:
 | **Memory** | | |
 | Context per conversation | `--max-ctx 128K` | 256K on most models, if it fits |
 | Conversations at once | `QE_MAX_SEQS=4` | 8 to 32, fewer on small cards |
-| RAM for idle conversations, in GB | `QE_KV_ARCHIVE_GB=16` | 32 to 128, less with little RAM |
+| RAM for idle conversations, in GB | `QE_KV_ARCHIVE_GB=16` | grows with the machine's RAM (about 50 to 140 on 256 GB), less with little RAM |
 | Conversations on disk | `--disk-cache /kv-cache` ([example](#keep-conversations-across-restarts)) | off |
 | KV cache bits | `QE_KV_BITS=4` (more context in VRAM) | 8 |
-| Free VRAM for a display | `FLASH_EC_MARGIN_MB=2048` (Qwen3.8-27B: `QE_RESERVE_GB=3`) | 256 MB (Qwen3.8-27B: 1.5 GB) |
+| Free VRAM for a display | `FLASH_EC_MARGIN_MB=2048` (Qwen3.8-27B, Mistral 5 Nano: `QE_RESERVE_GB=3`) | 256 MB (Qwen3.8-27B: 1.5 GB; Mistral 5 Nano: 0.75 GiB, 1.25 on a display card) |
 | **Replies** | | |
 | Thinking | `--think 0` | on |
 | Reasoning effort | `--reasoning-effort low` | set by the model |
@@ -198,7 +199,8 @@ The most common settings:
 | **Multiple GPUs** | | |
 | Transfer path between cards | `QE_COMM=p2p`, `ce` (copy engine) or `host` | chosen at startup |
 
-`QE_KV_BITS`, `QE_COMM`, the display reserve, the disk cache and image input apply to the Qwen models only. A setting
+`QE_KV_BITS` and the disk cache apply to the Qwen models only, `QE_COMM`, the display reserve and image input to the
+Qwen models and Mistral 5 Nano. A setting
 the loaded model does not support is reported in the log and ignored. If `QE_MAX_SEQS` is too high for the model or
 the card, the server uses a number that fits and logs a warning. The `[server] ready` line shows the context and the
 number of conversations in use.
@@ -251,7 +253,7 @@ front.
 
 ### Image input
 
-Qwen4-35B-A3B, Qwen3.8-27B and Qwen3.8-Flash-Next accept images. With Docker, use the image
+Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.8-Flash-Next and Mistral 5 Nano accept images. With Docker, use the image
 `ghcr.io/bpx03/qengine:vision` and add `--vision 1` at the end of the command. From source, add `--vision 1`. On
 Windows, PyTorch has to be [installed separately](docs/windows.md#images).
 
@@ -276,6 +278,7 @@ Local files are sent as `data:image/jpeg;base64,...` in the `url` field.
 | Qwen3.8-27B | 3 × 24 GB |
 | Qwen3.8-Flash-Next | 2 or 3 × 24 GB and `FLASH_KV=ram` |
 | DeepSeek-V4.1-Flash | 3 × 24 GB |
+| Mistral 5 Nano | 3 × 24 GB: about 750K with a desktop on one card, about 1.04M without, the full 1,048,576 with `M5_KV=ram`; 2 × 24 GB: 974,848 |
 
 The two Qwen3.8 models are extended beyond their trained length, which can lower quality on short prompts as well. For
 long documents with these models, start a separate server. See
@@ -295,13 +298,14 @@ QEngine uses all cards by default. `QE_DEVICES=0,1` selects specific ones. Inkli
 
 GPU P2P lets the cards exchange data directly instead of through host RAM, which speeds up long prompts. On GeForce
 cards it requires a patched Linux driver. P2P is detected at startup and needs no setting. Without it, all
-models work; only Inkling-2-Mini on more than one card and the `--lsa` option of Qwen3.8-27B need it. See
+models work, some of them slower; only Inkling-2-Mini on more than one card and the `--lsa` option of Qwen3.8-27B
+need it. See
 [With and without GPU P2P](docs/hardware.md#with-and-without-gpu-p2p).
 
 ### Steering vectors
 
 <a id="activation-steering"></a>A steering vector changes one trait of the model's replies, such as tone or language,
-without a change to the prompt. All models support them except Qwen4-35B-A3B and gpt-oss-120B.
+without a change to the prompt. All models support them except Qwen4-35B-A3B, gpt-oss-120B and Mistral 5 Nano.
 
 QEngine includes one vector for Qwen3.8-Flash-Next, which makes the model refuse far fewer requests. It is off by
 default, and the user is responsible for the output.
@@ -329,7 +333,7 @@ cause of most problems.
 |---|---|
 | Docker does not find the GPU | Install and configure the NVIDIA Container Toolkit, then restart Docker. |
 | `model not found at ...` | Start the container in the folder that contains `models`, and check `QE_MODEL`. |
-| The desktop stutters | Set `FLASH_EC_MARGIN_MB=2048`, or `QE_RESERVE_GB=3` for Qwen3.8-27B. |
+| The desktop stutters | Set `FLASH_EC_MARGIN_MB=2048`, or `QE_RESERVE_GB=3` for Qwen3.8-27B; Mistral 5 Nano: `QE_RESERVE_GB=0.8,2,0.8`. |
 | The reply contains only reasoning, or an agent stops early | Raise `max_tokens` in the client, or add `--thinking-budget 4096`. |
 
 See [Troubleshooting](docs/advanced.md#troubleshooting) for more cases. To report a problem, open an

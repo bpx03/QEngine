@@ -49,6 +49,8 @@ Not used: hc, moe, router, tier, main, state (the engine structs are in `engine.
 ## Flags
 
 - User settings: `docs/models/qwen3.8-27b.md` (`QE_PREFIX_GB` and the other 27B settings) and `docs/advanced.md`.
+- The host archive's default (`QE_KV_ARCHIVE_GB` unset) comes from the shared host-RAM plan (`../../common/memory_budget.h` [arch-host],
+  `engine_setup.inc`): a third of what the host has left, at least 32 GiB where that fits; the pool pins it after the load.
 - Every env switch with its read site and default: `SWITCHES.md` (grep it). `kind` `user`, `internal` (A/B, debug) or `test` (test hooks).
 
 ## Checks before a PR

@@ -22,8 +22,12 @@ common:").
 | `idle_probe.cuh` | per-block SM occupancy probe (`QE_IDLE_PROBE` builds) | |
 | `memory_budget.h`, `memory_host.h`, `memory_pressure.h` | host-RAM budget at boot; KV archive host guard; runtime host-memory pressure | `host_budget_unit`, `host_pressure_unit` |
 | `memory_others.h`, `memory_vmm.h` | VRAM other processes took; lazily mapped device address ranges | `vmm_range_unit` (needs a card) |
+| `vram_reserve.h` | VRAM kept free per card: `QE_RESERVE_GB` list, more on a card that drives a display (NVML) (Mistral 5) | |
 | `smem_limit.h` | a kernel's shared-memory limit per card, only ever raised (several workers on a card) | `smem_limit_unit` |
 | `kv_order.h`, `kv_slots.h` | KV pool sequence orders (pause / resume); dynamic conversation slots | `pool_order_unit`, `slot_policy_unit` |
+| `img_table.h`, `img_place.h`, `kernels/img_rows.cuh` | image rows of multimodal prompts: the mapped host table, where a prompt's rows go (first gap, host only) and its device ids; `emb_row` (a piece included inside the engine's namespace) (Flash-Next / Qwen4, Mistral 5) | |
+| `drafter_lookup.h` | lookup drafts, host side: scan window and corpus ring, back-off, batch row budget (Flash-Next, Qwen4; back-off: Mistral 5) | `lk_budget_unit`, `ring_fuzz_unit` |
+| `lookup_host.h` | lookup drafts chosen on the host: token history with a 4-gram index, longest earlier match, length rule (twin of the device scan; Mistral 5) | `lookup_host_unit` |
 
 `kernels/`: shared device code, compiled into `qengine` and `qkernels` (Flash-Next, Qwen4, GLM, `qe_w8q`); list `KERNELS`
 in `CMakeLists.txt`.

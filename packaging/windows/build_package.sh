@@ -6,7 +6,7 @@
 #
 # Usage: packaging/windows/build_package.sh --engine DIR [--src REPO] [--version V] [--out DIR] [--cache DIR]
 #                                           [--requirements FILE] [--no-installer]
-#   --engine        folder with qflash.dll, qflash_q35.dll, qengine.dll, cudart64_13.dll, qe_build.txt
+#   --engine        folder with the DLLs of pins.env ENGINE_TARGETS, cudart64_13.dll, qe_build.txt
 #                   (build_engines.ps1 -Out); refuses nvml.dll / nvcuda.dll
 #   --requirements  the server requirements (default REPO/requirements.txt); the PY_EXCLUDE packages are left out
 set -euo pipefail

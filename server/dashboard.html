@@ -71,10 +71,19 @@ td.num, th.num { text-align: right; }
 #poolbar .seg { position: absolute; top: 0; bottom: 0; border-right: 1px solid var(--panel); }
 #poolbar .seg .fill { position: absolute; left: 0; top: 0; bottom: 0; }
 #poolbar .seg span { position: absolute; left: 4px; top: 8px; font-size: 11px; font-weight: 700; color: #fff; }
-.grid2 { display: grid; grid-template-columns: auto 1fr 1fr; gap: 3px 16px; font-variant-numeric: tabular-nums; }
-.grid2 .h { color: var(--muted); font-size: 12px; font-weight: 600; }
-.grid2 .k { color: var(--muted); }
-.grid2 .n { text-align: right; }
+.card-head { display: flex; align-items: center; gap: 10px; margin: 0 0 10px; }
+.card-head h2 { margin: 0; }
+.copybtn { font: inherit; font-size: 12px; font-weight: 600; color: var(--muted); background: var(--panel);
+           border: 1px solid var(--line); border-radius: 6px; padding: 3px 9px; cursor: pointer; }
+.copybtn:hover { border-color: var(--muted); color: var(--ink); }
+.copybtn:disabled { opacity: .5; cursor: default; }
+/* a real <table> so selecting text follows rows (left-to-right), not up a column */
+.stat-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.stat-table th, .stat-table td { padding: 3px 6px; border: none; white-space: nowrap; }
+.stat-table th { text-align: right; color: var(--muted); font-weight: 600; font-size: 12px; }
+.stat-table th:first-child, .stat-table td.k { text-align: left; }
+.stat-table td.k { color: var(--muted); }
+.stat-table td { text-align: right; }
 .note { color: var(--muted); font-size: 12px; margin-top: 8px; }
 </style>
 </head>
@@ -111,8 +120,14 @@ td.num, th.num { text-align: right; }
 
 
   <section class="card stats">
-    <h2 data-i18n="h_stats">Statistics</h2>
-    <div class="grid2" id="stats"></div>
+    <div class="card-head">
+      <h2 data-i18n="h_stats">Statistics</h2>
+      <button class="copybtn" id="copy-stats" data-i18n="copy" title="Copy the statistics as text" disabled>Copy</button>
+    </div>
+    <div class="wrap"><table class="stat-table">
+      <thead><tr><th></th><th data-i18n="since">since start</th><th data-i18n="total">all time</th></tr></thead>
+      <tbody id="stats"></tbody>
+    </table></div>
   </section>
 
   <section class="card pool">
@@ -163,6 +178,7 @@ const T = {
     nothing: "nothing yet", slot: "slot", active: "active", lg_hint: "click to hide / show",
     rec_peak: "peak tok/s (10 s)", rec_agents: "most agents at once",
     reset: "reset session", reset_sure: "sure? click again", reset_done: "session cleared",
+    copy: "Copy", copied: "Copied", stat: "statistic",
     agents_axis: "agents",
     conv: n => n === 1 ? "conversation" : "conversations"},
 };
@@ -220,96 +236,141 @@ function drawChart(hist) {
   }
 }
 
-function render(s) {
-  const r = s.rate, se = s.session, gl = s.global, en = s.engine || {};
-  $("ver").textContent = s.version ? `${s.version} (build ${s.build || "unknown"})` : "";  // older servers: none
-  $("sub").textContent = `${s.name || ""} · ${t("running")} ${dur(se.uptime_s)} · ${t("run_no")} ${s.runs}`;
-  $("k-tps").textContent = fmt(r.tok_s_10);
-  $("k-tps1").textContent = fmt(r.tok_s_1);
-  const jobs = s.jobs, act = jobs.filter(j => j.state !== "queued"), q = jobs.filter(j => j.state === "queued");
-  const livePre = act.filter(j => j.state === "prefill").reduce((a, j) => a + (j.prefill_tps || 0), 0);  // (as qetop: summed)
-  const lastPre = act.find(j => j.prefill_tps) || s.recent.find(j => j.prefill_tps);
-  $("k-pre").textContent = livePre ? fmt(livePre) : lastPre ? fmt(lastPre.prefill_tps) : "–";
-  $("k-act").textContent = act.length; $("k-q").textContent = q.length;
-  $("k-tpstep").textContent = fmt(r.tokens_per_step, 2);
-  $("k-step").textContent = fmt(r.step_ms, 1);
-  $("k-pow").textContent = fmt(s.gpus.reduce((a, g) => a + g.power, 0));
-  drawChart(s.history);
+// While the user is selecting text in a block, leave that block alone so the highlight (and the
+// copyable text) does not vanish when the next live update rewrites it.
+function selectionInside(el) {
+  if (!el) return false;
+  const s = getSelection();
+  if (!s || s.isCollapsed) return false;
+  return (s.anchorNode && el.contains(s.anchorNode)) || (s.focusNode && el.contains(s.focusNode));
+}
+function setHtml(el, html) { if (!selectionInside(el)) el.innerHTML = html; }
+function setText(el, text) { if (!selectionInside(el)) el.textContent = text; }
 
-  // agents
-  const order = {decode: 0, prefill: 1, queued: 2};
-  jobs.sort((a, b) => order[a.state] - order[b.state] || (b.gen || 0) - (a.gen || 0));
-  const ended = s.ended || [], mmss = x => `${Math.floor(x / 60)}:${String(Math.floor(x % 60)).padStart(2, "0")}`;
-  $("jobs").innerHTML = jobs.concat(ended).map(j => { const done = ended.includes(j); return `<tr${done ? ' class="ended"' : ""}><td>${esc(j.label)}</td>
-    <td><span class="state s-${done ? "queued" : j.state}">${done ? t("ended") : t(j.state) + (j.state === "queued" ? " " + fmt(j.wait_s, 1) + " s" :
-      j.state === "prefill" ? " " + fmt(j.elapsed_s, 1) + " s" : "")}</span></td>
-    <td class="num">${j.slot >= 0 ? j.slot : "–"}</td><td class="num">${big(j.prompt + (j.gen || 0))}</td>
-    <td class="num">${j.state === "decode" ? fmt(100 * j.cached / Math.max(j.prompt, 1)) + " %" : "–"}</td>
-    <td class="num">${j.prefill_tok != null ? big(j.prefill_tok) : "–"}</td><td class="num">${j.prefill_tps ? fmt(j.prefill_tps) : "–"}</td>
-    <td class="num">${fmt(j.gen)}</td><td class="num">${j.tps_now != null ? fmt(j.tps_now) : "–"}</td>
-    <td class="num">${j.tps ? fmt(j.tps) : "–"}</td><td class="num">${j.age_s != null ? mmss(j.age_s) : "–"}</td></tr>`; }).join("");
-  $("nojobs").style.display = jobs.length + ended.length ? "none" : "block";
-
-  // KV pool
-  if (en.pool_tokens) {
-    const P = en.pool_tokens; let used = 0, held = 0;
-    $("poolbar").innerHTML = en.slots.map((x, i) => {
-      if (!x.cap) return ""; used += x.cap; held += x.pos;
-      const col = SLOT_COLORS[i % SLOT_COLORS.length];
-      return `<div class="seg" title="${t("slot")} ${i}: ${fmt(x.pos)} / ${fmt(x.cap)} tok${x.active ? ` (${t("active")})` : ""}"
-        style="left:${100 * x.off / P}%;width:${100 * x.cap / P}%;background:${col}55">
-        <div class="fill" style="width:${100 * Math.min(x.pos, x.cap) / x.cap}%;background:${col}${x.active ? "" : "99"}"></div>
-        <span>${i}</span></div>`;
-    }).join("");
-    $("poollegend").innerHTML = `<span>${t("pool")} ${big(P)} tok</span><span>${t("reserved")} ${big(used)} (${fmt(100 * used / P)} %)</span>
-      <span>${t("in_use")} ${big(held)}</span><span>${t("max_ctx")} ${big(en.max_context)}</span>`;
-    const a = en.archives, ev = en.events;
-    const conv = n => `${n} ${T[LANG].conv(n)}`;
-    $("poolnote").textContent = `${t("archive")}: ${conv(a.ram)} ${t("in_ram")} (${fmt(a.ram_bytes / 2 ** 30, 1)} GB), ${conv(a.disk)} ${t("on_disk")} `
-      + `(${fmt(a.disk_bytes / 2 ** 30, 1)} GB) · ${t("events")}: ${t("grow")} ${ev.grow}, ${t("move")} ${ev.move}, ${t("evict")} ${ev.evict} · ${t("paused")} ${en.paused ?? 0} (${t("pause")} ${ev.pause ?? 0}, ${t("resume")} ${ev.resume ?? 0})`;
-  }
-
-  // GPUs
-  if (s.gpus.length) $("gpus").innerHTML = s.gpus.map(g => `<div class="gpu">
-    <div class="top"><b>GPU ${g.i}</b><span>${fmt(g.util)} %</span></div>
-    <div class="bar"><div style="width:${100 * g.mem / g.mem_total}%"></div></div>
-    <div class="meta">${fmt(g.mem / 2 ** 30, 1)} / ${fmt(g.mem_total / 2 ** 30, 1)} GB · ${fmt(g.power)} / ${fmt(g.limit)} W ·
-      ${g.temp} °C · ${fmt(g.clock)} MHz</div></div>`).join("");
-
-  // stats: session vs global
-  const row = (k, a, b) => `<div class="k">${k}</div><div class="n">${a}</div><div class="n">${b}</div>`;
+// the Statistics card rows, built once and used for both the table and the copy button
+function statRows(s) {
+  const se = s.session, gl = s.global;
   const hit = x => x.prompt_tokens ? fmt(100 * x.cached_tokens / x.prompt_tokens) + " %" : "–";
   const avg = x => x.decode_s ? fmt(x.gen_tokens / x.decode_s) : "–";
   const tpj = x => x.energy_j ? fmt(x.gen_tokens / x.energy_j, 2) : "–";
   const kwh = x => fmt(x.energy_j / 3.6e6, 3) + " kWh";
   const pre = x => x.prefill_s ? fmt(x.prefill_tokens / x.prefill_s) : "–";
   const rec = s.records, srec = s.session_records || {peak_tok_s: 0, max_agents: 0, longest_context: 0};
-  $("stats").innerHTML = `<div class="h"></div><div class="h n">${t("since")}</div><div class="h n">${t("total")}</div>`
-    + row(t("uptime"), dur(se.uptime_s), dur(gl.uptime_s))
-    + row(t("requests"), `${fmt(se.requests)} (${se.errors})`, `${fmt(gl.requests)} (${gl.errors})`)
-    + row(t("gen"), big(se.gen_tokens), big(gl.gen_tokens))
-    + row(t("prompt"), big(se.prompt_tokens), big(gl.prompt_tokens))
-    + row(t("hit"), hit(se), hit(gl))
-    + row(t("pre_tok"), big(se.prefill_tokens), big(gl.prefill_tokens))
-    + row(t("pre_tps"), pre(se), pre(gl))
-    + row(t("avg"), avg(se), avg(gl))
-    + row(t("images"), `${se.images} (${big(se.image_tokens)})`, `${gl.images} (${big(gl.image_tokens)})`)
-    + row(t("energy"), kwh(se), kwh(gl))
-    + row(t("tpj"), tpj(se), tpj(gl))
-    + row(t("rec_peak"), fmt(srec.peak_tok_s), fmt(rec.peak_tok_s))
-    + row(t("rec_agents"), fmt(srec.max_agents), fmt(rec.max_agents))
-    + row(t("longest"), big(srec.longest_context), big(rec.longest_context));
+  return [
+    [t("uptime"), dur(se.uptime_s), dur(gl.uptime_s)],
+    [t("requests"), `${fmt(se.requests)} (${se.errors})`, `${fmt(gl.requests)} (${gl.errors})`],
+    [t("gen"), big(se.gen_tokens), big(gl.gen_tokens)],
+    [t("prompt"), big(se.prompt_tokens), big(gl.prompt_tokens)],
+    [t("hit"), hit(se), hit(gl)],
+    [t("pre_tok"), big(se.prefill_tokens), big(gl.prefill_tokens)],
+    [t("pre_tps"), pre(se), pre(gl)],
+    [t("avg"), avg(se), avg(gl)],
+    [t("images"), `${se.images} (${big(se.image_tokens)})`, `${gl.images} (${big(gl.image_tokens)})`],
+    [t("energy"), kwh(se), kwh(gl)],
+    [t("tpj"), tpj(se), tpj(gl)],
+    [t("rec_peak"), fmt(srec.peak_tok_s), fmt(rec.peak_tok_s)],
+    [t("rec_agents"), fmt(srec.max_agents), fmt(rec.max_agents)],
+    [t("longest"), big(srec.longest_context), big(rec.longest_context)],
+  ];
+}
 
-  $("recent").innerHTML = s.recent.map(j => `<tr><td>${esc(j.label)}${j.error ? " ⚠" : ""}</td>
+function render(s) {
+  const r = s.rate, se = s.session, gl = s.global, en = s.engine || {};
+  setText($("ver"), s.version ? `${s.version} (build ${s.build || "unknown"})` : "");  // older servers: none
+  setText($("sub"), `${s.name || ""} · ${t("running")} ${dur(se.uptime_s)} · ${t("run_no")} ${s.runs}`);
+  setText($("k-tps"), fmt(r.tok_s_10));
+  setText($("k-tps1"), fmt(r.tok_s_1));
+  const jobs = s.jobs, act = jobs.filter(j => j.state !== "queued"), q = jobs.filter(j => j.state === "queued");
+  const livePre = act.filter(j => j.state === "prefill").reduce((a, j) => a + (j.prefill_tps || 0), 0);  // (as qetop: summed)
+  const lastPre = act.find(j => j.prefill_tps) || s.recent.find(j => j.prefill_tps);
+  setText($("k-pre"), livePre ? fmt(livePre) : lastPre ? fmt(lastPre.prefill_tps) : "–");
+  setText($("k-act"), act.length); setText($("k-q"), q.length);
+  setText($("k-tpstep"), fmt(r.tokens_per_step, 2));
+  setText($("k-step"), fmt(r.step_ms, 1));
+  setText($("k-pow"), fmt(s.gpus.reduce((a, g) => a + g.power, 0)));
+  drawChart(s.history);
+
+  // agents
+  const order = {decode: 0, prefill: 1, queued: 2};
+  jobs.sort((a, b) => order[a.state] - order[b.state] || (b.gen || 0) - (a.gen || 0));
+  const ended = s.ended || [], mmss = x => `${Math.floor(x / 60)}:${String(Math.floor(x % 60)).padStart(2, "0")}`;
+  setHtml($("jobs"), jobs.concat(ended).map(j => { const done = ended.includes(j); return `<tr${done ? ' class="ended"' : ""}><td>${esc(j.label)}</td>
+    <td><span class="state s-${done ? "queued" : j.state}">${done ? t("ended") : t(j.state) + (j.state === "queued" ? " " + fmt(j.wait_s, 1) + " s" :
+      j.state === "prefill" ? " " + fmt(j.elapsed_s, 1) + " s" : "")}</span></td>
+    <td class="num">${j.slot >= 0 ? j.slot : "–"}</td><td class="num">${big(j.prompt + (j.gen || 0))}</td>
+    <td class="num">${j.state === "decode" ? fmt(100 * j.cached / Math.max(j.prompt, 1)) + " %" : "–"}</td>
+    <td class="num">${j.prefill_tok != null ? big(j.prefill_tok) : "–"}</td><td class="num">${j.prefill_tps ? fmt(j.prefill_tps) : "–"}</td>
+    <td class="num">${fmt(j.gen)}</td><td class="num">${j.tps_now != null ? fmt(j.tps_now) : "–"}</td>
+    <td class="num">${j.tps ? fmt(j.tps) : "–"}</td><td class="num">${j.age_s != null ? mmss(j.age_s) : "–"}</td></tr>`; }).join(""));
+  $("nojobs").style.display = jobs.length + ended.length ? "none" : "block";
+
+  // KV pool
+  if (en.pool_tokens) {
+    const P = en.pool_tokens; let used = 0, held = 0;
+    setHtml($("poolbar"), en.slots.map((x, i) => {
+      if (!x.cap) return ""; used += x.cap; held += x.pos;
+      const col = SLOT_COLORS[i % SLOT_COLORS.length];
+      return `<div class="seg" title="${t("slot")} ${i}: ${fmt(x.pos)} / ${fmt(x.cap)} tok${x.active ? ` (${t("active")})` : ""}"
+        style="left:${100 * x.off / P}%;width:${100 * x.cap / P}%;background:${col}55">
+        <div class="fill" style="width:${100 * Math.min(x.pos, x.cap) / x.cap}%;background:${col}${x.active ? "" : "99"}"></div>
+        <span>${i}</span></div>`;
+    }).join(""));
+    setHtml($("poollegend"), `<span>${t("pool")} ${big(P)} tok</span><span>${t("reserved")} ${big(used)} (${fmt(100 * used / P)} %)</span>
+      <span>${t("in_use")} ${big(held)}</span><span>${t("max_ctx")} ${big(en.max_context)}</span>`);
+    const a = en.archives, ev = en.events;
+    const conv = n => `${n} ${T[LANG].conv(n)}`;
+    setText($("poolnote"), `${t("archive")}: ${conv(a.ram)} ${t("in_ram")} (${fmt(a.ram_bytes / 2 ** 30, 1)} GB), ${conv(a.disk)} ${t("on_disk")} `
+      + `(${fmt(a.disk_bytes / 2 ** 30, 1)} GB) · ${t("events")}: ${t("grow")} ${ev.grow}, ${t("move")} ${ev.move}, ${t("evict")} ${ev.evict} · ${t("paused")} ${en.paused ?? 0} (${t("pause")} ${ev.pause ?? 0}, ${t("resume")} ${ev.resume ?? 0})`);
+  }
+
+  // GPUs
+  if (s.gpus.length) setHtml($("gpus"), s.gpus.map(g => `<div class="gpu">
+    <div class="top"><b>GPU ${g.i}</b><span>${fmt(g.util)} %</span></div>
+    <div class="bar"><div style="width:${100 * g.mem / g.mem_total}%"></div></div>
+    <div class="meta">${fmt(g.mem / 2 ** 30, 1)} / ${fmt(g.mem_total / 2 ** 30, 1)} GB · ${fmt(g.power)} / ${fmt(g.limit)} W ·
+      ${g.temp} °C · ${fmt(g.clock)} MHz</div></div>`).join(""));
+
+  // stats: session vs global (a real <table>; statRows also feeds the copy button)
+  setHtml($("stats"), statRows(s).map(([k, a, b]) => `<tr><td class="k">${k}</td><td class="num">${a}</td><td class="num">${b}</td></tr>`).join(""));
+
+  setHtml($("recent"), s.recent.map(j => `<tr><td>${esc(j.label)}${j.error ? " ⚠" : ""}</td>
     <td class="num">${big(j.prompt)}</td><td class="num">${fmt(100 * j.cached / Math.max(j.prompt, 1))} %</td>
     <td class="num">${fmt(j.gen)}</td><td class="num">${fmt(j.tps)}</td><td class="num">${fmt(j.prefill_tps)}</td></tr>`).join("")
-    || `<tr><td colspan="6" class="empty">${t("nothing")}</td></tr>`;
+    || `<tr><td colspan="6" class="empty">${t("nothing")}</td></tr>`);
 }
+
+// a plain-text snapshot of the Statistics card, for the copy button (tab-separated, pastes into a sheet)
+function statsText(s) {
+  const head = [t("stat"), t("since"), t("total")];
+  return `${s.name || "QEngine"} · ${new Date().toLocaleTimeString()}\n`
+    + head.join("\t") + "\n"
+    + statRows(s).map(r => r.join("\t")).join("\n");
+}
+function fallbackCopy(text, done) {
+  const sel = getSelection();
+  const saved = sel && sel.rangeCount ? sel.getRangeAt(0).cloneRange() : null;
+  const ta = document.createElement("textarea");
+  ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+  document.body.appendChild(ta); ta.select();
+  try { document.execCommand("copy"); } catch (e) { /* nothing else to try */ }
+  ta.remove();
+  if (saved) { sel.removeAllRanges(); sel.addRange(saved); }
+  done();
+}
+function copyStats() {
+  if (!last) return;
+  const btn = $("copy-stats");
+  const done = () => { if (btn) { btn.textContent = t("copied"); setTimeout(() => { btn.textContent = t("copy"); }, 1200); } };
+  const text = statsText(last);
+  if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done, () => fallbackCopy(text, done));
+  else fallbackCopy(text, done);
+}
+$("copy-stats").onclick = copyStats;
 
 let last = null;
 function connect() {
   const es = new EventSource("api/stream");
-  es.onmessage = ev => { last = JSON.parse(ev.data); online = true; $("status").textContent = t("live"); $("status").className = "on"; render(last); };
+  es.onmessage = ev => { last = JSON.parse(ev.data); online = true; $("status").textContent = t("live"); $("status").className = "on"; $("copy-stats").disabled = false; render(last); };
   es.onerror = () => { online = false; $("status").textContent = t("offline"); $("status").className = "off"; };
 }
 let online = false;

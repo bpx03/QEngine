@@ -27,7 +27,8 @@ Advanced use (console): Start menu > QEngine > Tools has the console commands be
 
 What is in this folder
   build\          engine libraries: qflash.dll (Qwen3.8-Flash-Next), qflash_q35.dll (Qwen4-35B-A3B),
-                  qengine.dll (Qwen3.8-27B), cudart64_13.dll (CUDA runtime), qe_build.txt (build id)
+                  qengine.dll (Qwen3.8-27B), qmistral5.dll / qmistral5_2.dll (Mistral 5 Nano on 3 / 2 cards),
+                  cudart64_13.dll (CUDA runtime), qe_build.txt (build id)
   python\         embeddable CPython 3.13 with the server's packages (Lib\site-packages)
   server\         the QEngine server (server\app.py), the same code as on Linux
   llama-swap\     llama-swap.exe: one address for all models, starts / stops the model servers
@@ -42,6 +43,7 @@ Models are not included. The panel downloads them; by hand, use the Hugging Face
   hf download bpx03/Qwen4-35B-A3B-KF4-DenseINT8-QEngine --local-dir D:\models\Qwen4-35B-A3B-KF4-DenseINT8-QEngine
   hf download bpx03/Qwen3.8-Flash-Next-QEngine --local-dir D:\models\Qwen3.8-Flash-Next-QE-INT4
   hf download RedHatAI/Qwen3.8-27B-INT4 --local-dir D:\models\Qwen3.8-27B-INT4
+  hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --revision 8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07 --local-dir D:\models\Mistral-5-Nano
 
 Console use (instead of the panel)
   qengine config -ModelsDir D:\models     (once; checks the machine and writes the llama-swap config;

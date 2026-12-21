@@ -353,6 +353,8 @@ class Job:
             self.answer_at = None
         elif getattr(getattr(g, "profile", None), "is_inkling", False):  # Inkling: the content messages only (stop_from)
             self.answer_at = None
+        elif formats.active().stop_spans is not None:
+            self.answer_at = None
         elif self.tc is not None and getattr(getattr(g, "profile", None), "is_dsv4", False):
             # DSV4 (dsv4_app's [dsv4-srv-stop] rule): client stops match the answer only, never the reasoning
             self.answer_at = None
@@ -707,6 +709,10 @@ class Job:
             if j >= 0:
                 self.answer_at = j + len("<|message|>")
             return self.answer_at
+        if self.answer_at is None and formats.active().stop_spans is not None:
+            spans, _ = formats.active().stop_spans(self.text_mk)
+            self.answer_at = spans[0][0] if spans else None
+            return self.answer_at
         if self.answer_at is None and not self.tc.open:
             tag = mark("</think>")
             i = self.text_mk.rfind(tag)
@@ -733,6 +739,9 @@ class Job:
         elif getattr(getattr(self.gen, "profile", None), "is_inkling", False):
             from formats import inkling  # [ink-srv-review-fix] L5: content bodies only (no later reasoning, no tool-call JSON)
             spans, tail = inkling.stop_spans(self.text_mk)
+            spans = [(u, v) for u, v in spans if v > a] or [(a, a)]
+        elif formats.active().stop_spans is not None:
+            spans, tail = formats.active().stop_spans(self.text_mk)
             spans = [(u, v) for u, v in spans if v > a] or [(a, a)]
         a = max(sent, a)  # (the text in front of the answer goes out with what follows)
         found = [p for u, v in spans for p in (t.find(x, max(u, a), v) for x in self.stops) if p >= 0]

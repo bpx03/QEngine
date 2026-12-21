@@ -69,7 +69,7 @@ class Panel:
         self.data = os.path.join(work, "data-" + name)
         os.makedirs(self.data, exist_ok=True)
         self.env = dict(os.environ, QE_PANEL_DATA=self.data, QE_PANEL_ROOT=os.path.join(work, "root"),
-                        HF_HUB_DISABLE_TELEMETRY="1")
+                        HF_HUB_DISABLE_TELEMETRY="1", QE_PANEL_NO_REGISTRY="1")   # (on Windows: the installed QEngine's settings stay as they are)
         self.env.pop("QE_PANEL_PROBE", None)
         if probe:
             self.env["QE_PANEL_PROBE"] = os.path.join(PROBES, probe + ".json")
@@ -119,12 +119,12 @@ class Panel:
 # ---------------------------------------------------------------- scenarios: hardware probes
 SCEN = {
     # probe: (gpu check status, {model id: runnable}, recommended, text that must be in some reason)
-    "win_3x3090": ("ok", {"qwen4-akf": True, "qwen3.8-27b": True, "qwen3.8-flash-next": True, "glm-5.3-flash": False},
+    "win_3x3090": ("ok", {"qwen4-akf": True, "qwen3.8-27b": True, "qwen3.8-flash-next": True, "mistral-5-nano": True, "glm-5.3-flash": False},
                    "qwen4-akf", "Not in the Windows package"),
     "win_amd": ("fail", {"qwen4-akf": False, "qwen3.8-27b": False}, None, "AMD Radeon RX 7900 XTX"),
     "win_laptop_igpu": ("ok", {"qwen4-akf": True, "qwen3.8-27b": False}, "qwen4-akf", "Too little VRAM: needs 24 GB per card, this computer has 8 GB"),
     "win_8gb": ("ok", {"qwen4-akf": True, "qwen3.8-27b": False}, "qwen4-akf", "Too little VRAM"),
-    "win_16gb": ("ok", {"qwen4-akf": True, "qwen3.8-flash-next": False}, "qwen4-akf", "Needs 2 NVIDIA cards"),
+    "win_16gb": ("ok", {"qwen4-akf": True, "qwen3.8-flash-next": False, "mistral-5-nano": False}, "qwen4-akf", "Needs 2 NVIDIA cards"),
     "win_old_driver": ("ok", {"qwen4-akf": False}, None, "NVIDIA driver too old (supports CUDA 12.3, needs 13.1)"),
     "win_low_disk": ("ok", {"qwen4-akf": False, "qwen3.8-27b": True}, "qwen3.8-27b", "Not enough disk space"),
     "win_gtx1080": ("fail", {"qwen4-akf": False}, None, "GTX 1080 is older than the RTX 30 series"),
@@ -205,7 +205,7 @@ def _pair(gb, display=(False, False), names=("NVIDIA GeForce RTX 3090", "NVIDIA 
 
 def test_units(work):
     print("== panel rules in-process: nvidia-smi header, card order, 2-card Qwen4 on smaller cards")
-    os.environ["QE_PANEL_DATA"] = os.path.join(work, "data-units")
+    os.environ["QE_PANEL_DATA"], os.environ["QE_PANEL_NO_REGISTRY"] = os.path.join(work, "data-units"), "1"
     os.environ.pop("QE_PANEL_PROBE", None)
     sys.path.insert(0, os.path.dirname(PANEL))
     from qepanel import catalog as cat, hw     # noqa: E402
@@ -297,6 +297,35 @@ def test_units(work):
     check(keys == {"my-b-262k": ("MODEL_Q4", "qwen4-b"), "fn-own": ("MODEL_FN", None), "other-server": (None, None),
                    "q27": ("MODEL_27", "qwen3.8-27b")}, "[#129] model of each profile (folder, else QE_LIB): %s" % keys)
     check(app.user_profiles(os.path.join(work, "missing.yaml")) == {}, "[#129] no config.user.yaml: no profiles, no error")
+    check(app.custom_model({"lib": "C:/q/build/qmistral5_2.dll"}) == ("MODEL_M5", None) and
+          app.EFFORTS["MODEL_M5"]["levels"] == ["low", "high", "max"], "Mistral 5: slot from QE_LIB, thinking levels low / high / max")
+    # Mistral 5: 3 cards (with the display card opted in) and 2 cards; the pinned revision is what is downloaded and compared
+    e3 = next(m for m in cat.evaluate(dict(_pair((24.0, 24.0, 24.0), (False, True, False), ("NVIDIA GeForce RTX 3090",) * 3)),
+                                      {"allowDisplayCard": True, "modelsDir": mdir}, catalog, {})[0] if m["id"] == "mistral-5-nano")
+    e2 = next(m for m in cat.evaluate(_pair((24.0, 24.0)), {"modelsDir": mdir}, catalog, {})[0] if m["id"] == "mistral-5-nano")
+    check(e3["setup"]["profile"] == "qe-m5-3c-262k" and [x["profile"] for x in e3["otherSetups"]] == ["qe-m5-3c-1m", "qe-m5-2c-262k"] and
+          e2["setup"]["profile"] == "qe-m5-2c-262k" and not e2["otherSetups"],
+          "Mistral 5: 3 cards -> %s, also %s; 2 cards -> %s" % (e3["setup"]["profile"], [x["profile"] for x in e3["otherSetups"]], e2["setup"]["profile"]))
+    # offered on every supported card generation, with the note that it was measured on RTX 3090 cards
+    for name, cc in (("NVIDIA GeForce RTX 5090", "12.0"), ("NVIDIA GeForce RTX 4090", "8.9")):
+        f = _pair((32.0,) * 3, (False,) * 3, (name,) * 3)
+        for g in f["nvidia"]["gpus"]:
+            g["cc"] = cc
+        by = {m["id"]: m for m in cat.evaluate(f, {"modelsDir": mdir}, catalog, {})[0]}
+        e = by["mistral-5-nano"]
+        check(e["runnable"] and "3090" in e["setup"]["speedNote"], "Mistral 5 on 3 x %s: offered (%s)" % (name, (e["setup"] or {}).get("speedNote")))
+    from qepanel import downloads      # noqa: E402
+    asked, real, record = [], downloads.remote_manifest, downloads._record
+    m5 = next(m for m in catalog["models"] if m["id"] == "mistral-5-nano")
+    try:
+        downloads.remote_manifest = lambda repo, revision=None: (asked.append(revision), (revision or "newest", {"params.json": {"size": 1 << 60, "blob": "0"}}))[1]
+        r = downloads.start(m5, os.path.join(work, "models-m5"))      # (1 EB: refused for lack of space, nothing is fetched)
+        check(asked == [m5["revision"]] and not r["ok"] and "disk space" in r["error"], "Mistral 5: the download asks for the pinned revision (%s)" % asked)
+        downloads._record = lambda mid: {"state": "done", "revision": m5["revision"], "repo": m5["hfRepo"], "files": {}}
+        check(downloads.check_update(m5["id"], m5["revision"]) == (None, 0), "a pinned model at its revision: no update offered")
+        check(downloads.check_update(m5["id"], "b" * 40)[0] == "b" * 40, "a new pin in models.json: offered as an update")
+    finally:
+        downloads.remote_manifest, downloads._record = real, record
     checks, _ = cat.checks(_pair((12.0, 16.0)), {"modelsDir": mdir}, catalog)
     drv = next(c for c in checks if c["id"] == "driver")
     ram = next(c for c in checks if c["id"] == "ram")
@@ -824,6 +853,19 @@ def test_aliases(py, work):
     q4 = os.path.join(mdir, "Qwen4-35B-A3B-KF4-DenseINT8-QEngine")  # half a model: config only
     os.makedirs(q4)
     open(os.path.join(q4, "config.json"), "w").write("{}")
+    m5 = os.path.join(mdir, "NemoChonk-Nano-95B-A7B-Preview")        # Mistral's own layout: no config.json
+    os.makedirs(m5)
+    for n in ("params.json", "tekken.json", "consolidated-00001-of-00004.safetensors"):
+        open(os.path.join(m5, n), "w").write("{}")
+    sys.path.insert(0, os.path.dirname(PANEL))
+    from qepanel import app            # noqa: E402
+    shards = ["consolidated-%05d-of-00004.safetensors" % i for i in range(1, 5)]
+    idx = os.path.join(m5, "consolidated.safetensors.index.json")
+    open(idx, "w").write(json.dumps({"weight_map": {"t%d" % i: s for i, s in enumerate(shards)}}))
+    check(not app.looks_like_model(m5), "Mistral 5 with 1 of 4 shards (an interrupted download) is not a model")
+    for s in shards:
+        open(os.path.join(m5, s), "w").write("{}")
+    check(app.looks_like_model(m5), "Mistral 5 with 4 of 4 shards is a model")
     p = Panel(py, work, "alias", probe="win_3x3090")
     check(p.start({"modelsDir": mdir}), "panel starts")
     try:
@@ -833,6 +875,13 @@ def test_aliases(py, work):
         check(f["download"].get("state") == "present" and os.path.normpath(f["path"]) == os.path.normpath(fn),
               "Flash-Next found under the HF repo name %s (state %s)" % (os.path.basename(fn), f["download"].get("state")))
         check(by["qwen4-akf"]["download"].get("state") != "present", "config.json without weights is not a model")
+        e = by["mistral-5-nano"]
+        check(e["download"].get("state") == "present" and os.path.normpath(e["path"]) == os.path.normpath(m5),
+              "Mistral 5 (params.json + tekken.json, no config.json) found on disk (state %s)" % e["download"].get("state"))
+        os.remove(os.path.join(m5, "tekken.json"))
+        _, m = req(p.port, "/api/models")
+        check(next(x for x in m["models"] if x["id"] == "mistral-5-nano")["download"].get("state") != "present",
+              "params.json without tekken.json is not a model")
         got = (json.load(open(os.path.join(p.data, "settings.json"))).get("models") or {}).get("MODEL_FN", "")
         check(os.path.normpath(got) == os.path.normpath(fn), "the launcher slot MODEL_FN points at that folder (%s)" % got)
     finally:

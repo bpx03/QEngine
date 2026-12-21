@@ -18,7 +18,7 @@ model dir `src/models/qwen4/`). Namespace `flash`.
 | `step*.cuh`, `step_rows.cuh` | layer forward, decode / spec steps, batched slots (`step_rows` outside the namespace) |
 | `prefill_*.cuh`, `prefill_ngram.h` | batched / CP / multi-prompt prefill; next batch's n-gram rows built ahead |
 | `kv_seq.cu`, `kv_*.h`, `kv_stream_host.cuh` | sequence state (slots, archive), eviction, KV on disk, KV streaming, admission placement and refill rules (`kv_place.h`) |
-| `drafter_dfl.cuh`, `drafter_lookup.h` | DFlash2 block drafter (Qwen4 default); lookup-draft scan window and ring |
+| `drafter_dfl.cuh` | DFlash2 block drafter (Qwen4 default); lookup-draft policy and ring: `src/common/drafter_lookup.h` |
 | `exchange_pp.*`, `exchange_pp_plan.h` | pipeline-parallel driver and its pure-host planner |
 | `format.cuh`, `format_ngram.h` | expert-format branches (`nf4_layer_format`; group sizes and the NF4 / kf kernel levels checked against `src/common/qtypes.h` at compile time); n-gram (PLE) table formats |
 | `steer*.h/.cuh` | activation steering |
@@ -49,7 +49,7 @@ model dir `src/models/qwen4/`). Namespace `flash`.
 | `prefill_quant.cuh` | own header: INT8 activation quant + dequant helpers, AGQ pack, W8A8 row GEMMs (`k_rows_qt` / `_qm`), DeltaNet out + R8 quant (`k_dn_out_r8*`), QSA prefill attention with block selection (`k_qsa_pfsel`, `k_qpf_*`) |
 | `router.cuh` | router, top-k, job lists |
 
-From common: head (`src/common/head.cuh`), sample (`src/common/sample.cuh`).
+From common: head (`src/common/head.cuh`), sample (`src/common/sample.cuh`), image rows (`src/common/img_table.h`, `src/common/kernels/img_rows.cuh`).
 Not used: state (the engine structs are in `engine.h`). Shared host headers: `src/common/README.md`.
 
 ## Build
@@ -64,6 +64,8 @@ device code by construction. Also built on Windows.
 - Every env switch with its read site and default: `SWITCHES.md` (grep it, do not read it whole). `kind` `user`,
   `internal` (A/B, debug, probes) or `test` (test hooks).
 - A default can differ between Flash-Next and Qwen4: look for `#ifdef QE_Q35` at the read site.
+- The host archive's default (`FLASH_KV_ARCHIVE_GB` unset) comes from the shared host-RAM plan (`../../common/memory_budget.h`
+  [arch-host], `capi_load.inc`): a third of what the host has left after the experts and the n-gram table, at least 48 GB where that fits.
 - `FLASH_LK_DFL*` switches act only with the DFlash2 drafter (Qwen4; `../qwen4/AGENTS.md`).
 
 ## Checks before a PR

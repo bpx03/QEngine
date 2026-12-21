@@ -157,7 +157,7 @@ def add_routes(app, gen, args, model_name):
             kw = gen.effort_rules.client_effort(template_kwargs(body, args.think, args.reasoning_effort,
                                                                 anthropic=True, off=gen.effort_rules.off))
             request_budget(body, kw)  # (budget 0: rendered without thinking, as the request would be)
-            ids, _ = gen.prompt(anthropic_to_messages(body), anthropic_tools(body.get("tools")), kw)
+            ids, _ = await gen.prompt_async(anthropic_to_messages(body), anthropic_tools(body.get("tools")), kw)
         except (InputError, BudgetError) as ex:
             return JSONResponse({"type": "error", "error": {"type": getattr(ex, "etype", "invalid_request_error"),
                                                             "message": str(ex)}},
@@ -206,8 +206,8 @@ def add_routes(app, gen, args, model_name):
         try:
             msgs = anthropic_to_messages(body)
             prev = dict(msgs[-1]) if msgs else None  # before prompt() rewrites image parts
-            ids, aff = gen.prompt(msgs, tools, kw, body.get("metadata"), track=True,
-                                  guard_on=body.get("loop_guard") is not False, guard_think=grammar is None)
+            ids, aff = await gen.prompt_async(msgs, tools, kw, body.get("metadata"), track=True,
+                                              guard_on=body.get("loop_guard") is not False, guard_think=grammar is None)
         except InputError as ex:
             return JSONResponse({"type": "error", "error": {"type": "api_error" if ex.status == 503 else ex.etype,
                                                             "message": str(ex)}},
@@ -330,10 +330,11 @@ def add_routes(app, gen, args, model_name):
                                                             "message": f"engine error: {r}"}}, status_code=500)
         parser, parts, st, calls = r
         content = []
+        as_is = formats.active().VERBATIM
         if parts["reasoning"].strip():
-            content.append({"type": "thinking", "thinking": parts["reasoning"].strip(), "signature": ""})
+            content.append({"type": "thinking", "thinking": parts["reasoning"] if as_is else parts["reasoning"].strip(), "signature": ""})
         if parts["content"].strip():
-            content.append({"type": "text", "text": parts["content"].strip()})
+            content.append({"type": "text", "text": parts["content"] if as_is else parts["content"].strip()})
         ids_out = ["toolu_" + uuid.uuid4().hex[:24] for _ in calls]
         REASONING.put(prev, parts["content"].strip(), ids_out, parts["reasoning"])
         for c, tid in zip(calls, ids_out):

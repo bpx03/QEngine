@@ -139,7 +139,9 @@ print("slot regions (logical capacity):", [(x["cap"], x["pos"]) for x in info["s
 # decode step time: attached (agents 1, 2) vs unattached creator (agent 0), single-sequence
 # (30 warm-up steps build the slot's graphs; outputs kept so the live states stay known; the
 # archive pool must be pinned first - registering a slab stalls the GPUs ~0.2 s)
-budget = (float(os.environ.get("QE_KV_ARCHIVE_GB", "32")) + float(os.environ.get("QE_PREFIX_GB", "8"))) * (1 << 30)
+# (the budget of the host-RAM plan: the archive's default follows the host RAM, memory_budget.h [arch-host])
+_hm = e.host_mem() or {}
+budget = (_hm.get("archive_gb", 32 * 1.073741824) + _hm.get("prefix_gb", 8 * 1.073741824)) * 1e9
 t0 = time.time()
 while (os.environ.get("QE_ARCHIVE_PINNED", "1") != "0" and e.pool_info()["archives"]["pinned_bytes"] < budget * 0.95
        and time.time() - t0 < 120):

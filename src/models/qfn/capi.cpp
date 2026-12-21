@@ -9,10 +9,11 @@
 #include "../../common/env.h"
 #include "../../common/qe_log.h"
 #include "../../common/drv_gate.h"
+#include "../../common/img_table.h"
 #include "tier_disk.h"
 #include "prefill_ngram.h"
 #include "../../common/kv_order.h"
-#include "drafter_lookup.h"
+#include "../../common/drafter_lookup.h"
 #include "../../common/kv_slots.h"
 #include "../../common/kernels/watchdog.cuh"
 #include <optional>

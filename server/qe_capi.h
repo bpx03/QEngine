@@ -25,6 +25,7 @@ void qe_set_sampling(void* e, float temperature, float top_p, int top_k, float m
 // presence * (c > 0), c = occurrences of the token in the reply so far (+ the earlier verify rows of the
 // step); the counts restart here with the n distinct seed tokens (each counts once; the server's loop
 // guard passes the repeated reply). qe_set_no_lookup: no lookup drafts for the slot's reply (until its next start).
+// Mistral 5 (libqmistral5) applies the penalties to greedy rows too (its loop guard and tests/mistral5_params_test.py rely on it).
 void qe_set_penalty(void* e, float presence, float frequency, const int* seed, int n);
 void qe_set_no_lookup(void* e, int slot, int off);
 // Prefill the prompt ids[0, n) and return the FIRST generated token (< 0: no room). The server
@@ -47,6 +48,7 @@ void qe_prefill_cancel(void* e, int slot);  // optional: the client of the slot'
 int qe_vocab(void* e);                       // logits width (248320); else config.json vocab_size
 int qe_num_slots(void* e);                   // default 1; > 1 requires tiers 2 + 3
 long long qe_pool_tokens(void* e);           // KV pool size in tokens, all slots together; default max_context
+int qe_ahead_tokens(void* e);                // tokens a slot can hold queued beyond those the server took (Mistral 5: 55); default 0 (the server's lockstep margin before a forced close stays 64)
 int qe_kv_in_ram(void* e);                   // 1: the KV cache lives in host RAM (Flash-Next FLASH_KV=ram); default 0 (VRAM)
 int qe_host_mem_info(void* e, char* buf, int n);  // the host-RAM plan at boot as JSON (/api/stats host_memory); -1: too small
 int qe_can_admit(void* e, int n);            // a new n-token sequence fits now; default: a free slot and n <= max_context
@@ -119,6 +121,7 @@ void qe_slot_info(void* e, int i, long long* out);  // {offset, capacity, cached
 void qe_archive_info(void* e, double* out);         // {ram n, ram bytes, disk n, disk bytes, pinned bytes, pinned used}
 void qe_pool_counters(void* e, long long* out);     // {grow, move, evict}
 int qe_slot_counters(void* e, long long* out, int n);  // optional (Qwen4 / Flash-Next, dynamic slots): {max, active, peak, grows, reuses, free taken, queued, reclaims, dyn on, claims, claim us sum, max, groups dropped}; returns the count written
+int qe_pool_pages(void* e, long long* out, int n);  // optional (Mistral 5): {pool pages, free, lent to the vision encoder, replies waiting for a page, positions per page, 1: K/V in host RAM}; returns the count written
 
 // ======================================================= TIER 7 "stops": exact stop-sequence cut (all or none)
 void qe_watch_stops(void* e, int slot, int on);  // keep next-step drafts (qe_drafts) and the undo of the last step

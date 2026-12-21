@@ -45,9 +45,12 @@ _BASE = 0xE000  # code chars (private use) after SENT
 OUT_LIT = "\udfd1"
 
 
+_SQUARE = re.compile(OUT_MARK + r"(?=/?[A-Z_]+\])")  # a marked [TAG] (Mistral); the other formats' tags begin with <
+
+
 def unmark(s):
     if OUT_MARK in s:
-        s = s.replace(OUT_MARK, "<")
+        s = _SQUARE.sub("[", s).replace(OUT_MARK, "<")
     return s.replace(OUT_LIT, OUT_MARK) if OUT_LIT in s else s
 
 

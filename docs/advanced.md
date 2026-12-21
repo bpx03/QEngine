@@ -9,7 +9,7 @@ of the settings below exist to turn a feature off or to trade one kind of speed 
 Environment variables are read when the server starts. For most of them an empty value (for example a Docker Compose
 pass-through `FLASH_X: "${FLASH_X:-}"`) counts as unset and uses the default (one exception: an empty `QE_DIAG_LOG` turns the diagnostics file off); a value that does not parse logs one warning line
 and uses the default too. Some are read without that check and give no warning: an empty or malformed
-`QE_LOG_ASYNC` turns the async log off, `QE_EXIT_HOOK_S` (gpt-oss-120B, Inkling-2-Mini) and most engine variables of
+`QE_LOG_ASYNC` turns the async log off, `QE_EXIT_HOOK_S` (gpt-oss-120B, Inkling-2-Mini, Mistral 5 Nano) and most engine variables of
 the other engines (`DSV4_*`, `GLM_*`, `GPTOSS_*`, `INK_*`) take it as `0`, the switches described below as "set" (`DSV4_NOCPUPF`, ...) count an
 empty value as set, and a malformed `QE_GEN_TURNS_TOKENS` stops the start. In Docker pass them with `-e`.
 
@@ -33,6 +33,7 @@ empty value as set, and a malformed `QE_GEN_TURNS_TOKENS` stops the start. In Do
   - [Disk cache](#disk-cache)
   - [How `FLASH_COMM=auto` / `QE_COMM=auto` choose a path](#how-flash_commauto--qe_commauto-choose-a-path)
   - [Inkling-2-Mini](#inkling-2-mini)
+  - [Mistral 5 Nano](#mistral-5-nano)
 - [Converter settings](#converter-settings-toolsqengine_convertpy) ([Bring your own model](convert.md))
 - [Build the Flash-Next model directory yourself](#build-the-flash-next-model-directory-yourself)
 - [Activation steering](#activation-steering)
@@ -54,15 +55,15 @@ keep-alive and the log file are under [Failure handling](#failure-handling-and-h
 | setting | default | what it does |
 |---|---|---|
 | `server/run.sh <port>` | - | starts the server on `127.0.0.1:<port>`; extra arguments go to `server/app.py` |
-| `--model <dir>` (Docker `QE_MODEL`) | `models/Qwen3.8-27B-INT4` | the model directory; the engine is picked from its `config.json` |
-| `QE_DEVICES` (Docker and compose: `QE_DEVICES`, else `QE_GPUS`) | `CUDA_VISIBLE_DEVICES` if set, else every GPU present (`nvidia-smi -L`; `0,1,2` without `nvidia-smi`); Inkling-2-Mini: one card unless set; GLM-5.3-Flash uses up to 4 (of more, the first 4; 4 cards are untested by me); DeepSeek-V4.1-Flash needs 3 | physical GPU ids, e.g. `0,2` |
+| `--model <dir>` (Docker `QE_MODEL`) | `models/Qwen3.8-27B-INT4` | the model directory; the engine is picked from its `config.json` (DeepSeek-V4.1-Flash: the GGUF files; Mistral 5 Nano: `params.json` and `tekken.json`) |
+| `QE_DEVICES` (Docker and compose: `QE_DEVICES`, else `QE_GPUS`) | `CUDA_VISIBLE_DEVICES` if set, else every GPU present (`nvidia-smi -L`; `0,1,2` without `nvidia-smi`); Inkling-2-Mini: one card unless set; GLM-5.3-Flash uses up to 4 (of more, the first 4; 4 cards are untested by me); DeepSeek-V4.1-Flash needs 3; Mistral 5 Nano 3, or 2 with its [two-card build](models/mistral-5-nano.md#two-cards) | physical GPU ids, e.g. `0,2` |
 | `--max-ctx` | `262144` | context per conversation (`256K`, `512K`, `1M` accepted); above 262,144 turns on YaRN RoPE scaling (factor context / 262,144; Flash-Next also needs `FLASH_KV=ram`; 27B: up to what the VRAM pool holds, 1,232,896 tokens on 3 cards and 623,616 on 2 with the defaults (16 slots; with `QE_MAX_SEQS=32` 1,075,200 and 417,792); `QE_KV_BITS=4` raises it) |
 | `--lsa` / `QE_LSA=auto` | off | 27B: sparse attention for long prompts (opt-in, lossy): 512K prompts about 2x faster, 1M about 3x, decode at 1M 2x. The released index map (Prefrontal AI, Apache-2.0) is downloaded on the first start into `~/.cache/qengine/lsa` (Docker: the `qengine-cache` volume); offline without it the server runs with full attention. `--lsa MAP` / `QE_LSA=MAP` takes a map file ([docs](#sparse-attention-for-long-prompts-opt-in)) |
 | `--think` | `1` | thinking on by default (a request's `chat_template_kwargs.enable_thinking`, or a top-level `enable_thinking`, wins) |
 | `--reasoning-effort` / `QE_REASONING_EFFORT` | the template's (`xhigh`) | default effort: `xhigh`, `high` / `max` (= `xhigh`), `medium`, `low`, `minimal` (= `low`), `none` (thinking off). Qwen4-35B-A3B: its template's levels `xhigh`, `high` (its default), `low` and `off` (thinking off); `medium` = `high`, `max` = `xhigh`, `minimal` = `low` |
 | `--thinking-budget` / `QE_THINKING_BUDGET` | `0` (off) | default thinking budget in tokens, or one per effort (`low:4096,medium:16384,xhigh:32768[,default:N]`) |
 | `QE_THINK_TAIL` | `auto` | room kept for the answer: 1/8 of `max_tokens` but at least 512 tokens and at most half of `max_tokens` (64 to 2048 tokens); a number; `0` = off |
-| `QE_THINK_LOOP_GUARD` | `1` | inside the thinking, a cycle of 2 or 3 tokens repeated 4 times in a row, or one token repeated 8 times in a row, where every token holds a letter and the cycle holds at least 2 letters (any script), gets the same close as a thinking budget (with its own wrap-up sentence), and the model goes on to its answer; a run whose text also stands in the request's prompt (a quoted hash, key or sequence) is not counted while the prompt holds as many copies; one log line per close (`[think] loop guard: request ...`); `0` = off |
+| `QE_THINK_LOOP_GUARD` | Qwen4-35B-A3B `1`, the other models `0` | inside the thinking, a cycle of 2 or 3 tokens repeated 4 times in a row, or one token repeated 8 times in a row, where every token holds a letter and the cycle holds at least 2 letters (any script), gets the same close as a thinking budget (with its own wrap-up sentence), and the model goes on to its answer; a run whose text also stands in the request's prompt (a quoted hash, key or sequence) is not counted while the prompt holds as many copies; one log line per close (`[think] loop guard: request ...`); `0` = off, `1` = on (since 2.6.0 on by default for Qwen4-35B-A3B only, the one model that looped) |
 | `--empty-retry` / `QE_EMPTY_RETRY` | `2` | resample a non-streamed empty reply up to N times; `0` = off |
 | `--vision` | `0` | `1`: image input (Docker: the `vision` image) |
 | `--temperature`, `--top-p`, `--top-k`, `--min-p` | model card, per mode: `1.0`, `0.95`, `20`, `0` thinking; `0.7`, `0.80`, `20`, `0` non-thinking | sampling defaults for requests that send none; a set value applies to both modes. `0` is a value: `--top-k 0` = no top-k cut, `--top-p 0` = greedy ([sampling](api.md#api)) |
@@ -82,10 +83,29 @@ working; when both are set, the model's own name wins and the start-up log says 
 
 | setting | what it does | default | the model's own name |
 |---|---|---|---|
-| `QE_MAX_SEQS` | the most conversations at once; GLM-5.3-Flash and DeepSeek-V4.1-Flash serve them in turns | 27B `16`; Flash-Next `32` on 3 cards of 22 GiB or more, else `16`; Qwen4-35B-A3B `32` on 1 or 2 cards of 24 GB, else `16`, small cards `4` or fewer; gpt-oss-120B `8` (`4` with a context below 32,768); GLM, DeepSeek, Inkling `8` | Flash-Next and Qwen4 `FLASH_MAX_SEQS`, gpt-oss `GPTOSS_SLOTS`, GLM `GLM_CONVS`, Inkling `INK_SLOTS`, DeepSeek `--max-active` |
-| `QE_KV_ARCHIVE_GB` | host RAM for idle conversations, in GiB; `0` = off (DeepSeek then also serves one request at a time) | 27B, DeepSeek `32`; gpt-oss, Inkling `128`; Flash-Next and Qwen4 48 GB (44.7 GiB), GLM 32 GB (29.8 GiB); less on machines short of RAM | Flash-Next and Qwen4 `FLASH_KV_ARCHIVE_GB`, GLM `GLM_ARC_GB` (both in GB of 10^9 bytes), DeepSeek `--archive-gib` |
+| `QE_MAX_SEQS` | the most conversations at once; GLM-5.3-Flash and DeepSeek-V4.1-Flash serve them in turns | 27B `16`; Flash-Next `32` on 3 cards of 22 GiB or more, else `16`; Qwen4-35B-A3B `32` on 1 or 2 cards of 24 GB, else `16`, small cards `4` or fewer; gpt-oss-120B `8` (`4` with a context below 32,768); GLM, DeepSeek, Inkling `8`; Mistral 5 Nano `32` | Flash-Next and Qwen4 `FLASH_MAX_SEQS`, gpt-oss `GPTOSS_SLOTS`, GLM `GLM_CONVS`, Inkling `INK_SLOTS`, DeepSeek `--max-active`, Mistral 5 Nano `M5_SLOTS` |
+| `QE_KV_ARCHIVE_GB` | host RAM for idle conversations, in GiB; `0` = off (DeepSeek then also serves one request at a time) | 27B, Flash-Next, Qwen4, Mistral 5 Nano: set by the host's RAM ([below](#archive-default)); DeepSeek `32`; gpt-oss, Inkling `128`; GLM 32 GB (29.8 GiB); less on machines short of RAM | Flash-Next and Qwen4 `FLASH_KV_ARCHIVE_GB`, GLM `GLM_ARC_GB` (both in GB of 10^9 bytes), DeepSeek `--archive-gib` |
 | `QE_KV_BITS` | `4` = the 4-bit KV cache; 27B, Flash-Next, Qwen4 only | `8` | Flash-Next and Qwen4 `FLASH_KV_BITS` |
-| `QE_COMM` | transfer path between the cards during prompts: `auto`, `p2p`, `ce`, `host` (also `pull`, `push`); 27B, Flash-Next, Qwen4 only | `auto` | Flash-Next and Qwen4 `FLASH_COMM` |
+| `QE_COMM` | transfer path between the cards during prompts: `auto`, `p2p`, `ce`, `host` (also `pull`, `push`); 27B, Flash-Next, Qwen4 and Mistral 5 Nano only | `auto` | Flash-Next and Qwen4 `FLASH_COMM` |
+
+<a id="archive-default"></a>**Archive size by default (27B, Flash-Next, Qwen4, Mistral 5 Nano).** Without
+`QE_KV_ARCHIVE_GB` the archive's size comes from the host's RAM. At start the engine plans its host memory: the reserve
+for the system, the server process, what the model itself keeps in RAM (pinned buffers, Flash-Next's experts and n-gram
+table, a KV pool in RAM) and a free margin. The archive gets a third of what is left after that and after the pinned
+system prompts. It never gets less than the old fixed size (27B 32 GiB, Flash-Next and Qwen4 48 GB, Mistral 5 Nano
+128 GiB) when that still fits. On a small machine it gets whatever is left. The other two thirds stay free for the page
+cache (model files, the next model you load) and for a second server on the same machine. The start-up line
+`host RAM plan: ...` shows the size, for example on a 256 GB machine with 3 cards:
+
+| model | archive | on a 64 GB machine | on a 512 GB machine |
+|---|---|---|---|
+| Qwen3.8-27B | 64.5 GB | under 32 GB | about 145 GB |
+| Qwen3.8-Flash-Next | 50.6 GB | about 18 GB | about 130 GB |
+| Qwen4-35B-A3B (2 cards) | 65.6 GB | about 20 GB | about 145 GB |
+| Mistral 5 Nano | 137.4 GB (128 GiB) | about 45 GB | about 155 GB |
+
+A set `QE_KV_ARCHIVE_GB` (or `FLASH_KV_ARCHIVE_GB`) is used as it is, with a warning when it does not fit. Either way
+the archive stays below `MemAvailable` minus the margin while it fills ([host RAM safety](#host-ram-safety)).
 
 Before 2.5.0 these four names did nothing on Flash-Next and Qwen4. If one of them is set for all your models, it now
 takes effect there too. A common name never keeps a model from starting. A value that is too high for
@@ -438,7 +458,7 @@ went to the archive (19.2 -> 30.2 GB) and pinned prefixes (3.2 -> 5.0 GB).
 
 ### Image input
 
-With `--vision 1` (both models):
+With `--vision 1` (the Qwen3.8 models):
 
 | variable | default | what it does |
 |---|---|---|
@@ -464,6 +484,14 @@ min 0.996 / mean 0.99998; a 1,437-token prompt with a 1600×900 screenshot reach
 agent throughput at 8 at once 536 tok/s with `--vision 1` against 537 without it. Against an fp32 reference of the
 whole model, the next-token distributions after an image prompt differ more than after a text prompt (mean KL 0.014
 vs 0.003 over 33 positions). Video input is not supported. No vision quality benchmark yet.
+
+**Mistral 5 Nano** has its own encoder (Pixtral form, 1.67B parameters, bf16 matrix products with an fp32 residual).
+Its weights stay in host RAM and stream to the last card for each image, and the memory for the encode is borrowed
+from free pages of the K/V pool and given back afterwards. `QE_VISION_WAIT_S` (default 600) is how long an image
+request waits for free pages before HTTP 503; `QE_VISION_DTYPE=fp32` computes the encoder in fp32 (about 4.5 times
+slower). `QE_VISION_CACHE_MB`, `QE_VISION_RETRY_S` and `--vision-device` work as above; `QE_VISION_STREAM` and
+`QE_VISION_RES32` do not apply. The long side of an image is scaled down to 1540 pixels, or to the square root of
+`--max-image-pixels` if that is smaller; an image of 1540 x 1540 takes 3,080 prompt tokens.
 
 ### Context up to 1M tokens (YaRN, opt-in)
 
@@ -825,6 +853,8 @@ Environment variables:
 | `DSV4_NC` | `3` | cards the engine runs on, taken from the first visible ones: `3`, or `4` (opt-in since 2.5; P2P recommended, not required; not tested on real four-card hardware, see the [model page](models/deepseek-v4.1-flash.md#four-cards)). The exchange between the cards is tested at start. Any other value, too few cards or a failed test stops the start with the reason |
 | `DSV4_XRING` | `vram` | four cards with P2P only: `host` sends the decode exchanges through pinned host memory instead of card to card, to compare the two |
 | `DSV4_EGMIRROR` | unset (off) | `<mirror of the first Engram file>,<mirror of the second>` (files 6 and 7 of the 1214 set): reflink copies of the two Engram shards, read beside the originals for faster long prompts. Only on btrfs or XFS, made with `cp --reflink=always` on the same filesystem (no extra disk space). Checked at start (same size, not older, same data blocks, sampled pages equal); anything else is logged and ignored, and a mirror that changes while the server runs is dropped |
+| `DSV4_EGURING` | `1` | Engram rows are read with io_uring (a few threads with deep queues); `0`: plain reads. If io_uring cannot start, the engine falls back to plain reads and logs `engram: io_uring unavailable (...): sync preads`; in Docker that is the default seccomp profile ([io_uring and seccomp](docker.md#io_uring-and-seccomp)) |
+| `DSV4_EGUTHREADS`, `DSV4_EGUQD` | 8 threads (at most a quarter of the CPU threads), `128` | io_uring rings and reads in flight per ring |
 | `DSV4_NOCTXLAZY` | unset | set: static context reservation even with peer access (the context memory is held for the whole run; fewer experts fit in VRAM) |
 | `DSV4_CTX_HOLD_S` | `30` | seconds after the last long prompt before the long-context memory goes back to the expert pool (on a short prompt; always at a tier reset) |
 | `DSV4_NOP2P` | unset | set: never enable peer access, even when the driver offers it (the host-memory paths; static reservation) |
@@ -975,7 +1005,7 @@ for its drafter).
 | `--merge-system` | Flash-Next `1`, 27B `0` | merge several leading system messages into one |
 | `--mtp-k` | 27B `7`, Flash-Next `3` | most MTP drafts per step (adaptive below that) |
 | `--loop-guard-tokens` | `600` | end a reply whose last N tokens are one short fragment repeated; `0` = off |
-| `--loop-guard-turns` / `QE_LOOP_GUARD_TURNS` | `3` | cross-turn loop guard after N turns that repeat earlier (reply, tool result) turns, one call or a cycle (tool calls must match exactly, ids included, a shell call's `description` ignored; results must be the same non-empty text, in full); guarded at N, 2N and 4N turns, then every 24 turns; `0` = off, else 2 to 24 (the flag with another value stops the start, the env value warns and keeps 3) |
+| `--loop-guard-turns` / `QE_LOOP_GUARD_TURNS` | `3` on Qwen4-35B-A3B, `0` on the other models (since 2.6.0) | cross-turn loop guard after N turns that repeat earlier (reply, tool result) turns, one call or a cycle (tool calls must match exactly, ids included, a shell call's `description` ignored; results must be the same non-empty text, in full); guarded at N, 2N and 4N turns, then every 24 turns; `0` = off, else 2 to 24 (the flag with another value stops the start, the env value warns and keeps the model's default) |
 | `--loop-guard-think` / `QE_LOOP_GUARD_THINK` | `2048` | a guarded turn of a request without thinking is generated with reasoning on, at most N reasoning tokens on top of `max_tokens` (stop sequences apply to the answer only); `0` = off |
 | `--loop-guard-penalty` / `QE_LOOP_GUARD_PENALTY` | `1.5` | presence penalty of a guarded turn (2.0 from twice the turn count) |
 | `--loop-guard-note` / `QE_LOOP_GUARD_NOTE` | `1` | append a short server note to the latest tool result of a guarded turn; `0` = off |
@@ -988,7 +1018,7 @@ for its drafter).
 | `--log-mb` / `QE_LOG_MB` | `64` | size before the log is rotated (3 old files kept) |
 | `--stats-file` | `~/.cache/qengine/stats.json` | all-time monitoring totals |
 | `--metrics-host` | `127.0.0.1` | address the monitoring port listens on (the Docker image sets `0.0.0.0` inside the container) |
-| `--engine-lib` / `QE_LIB` | `build/libqengine.so` (27B), `build/libqflash.so` (Flash-Next), `build/libqglm.so` (GLM-5.3-Flash), `build_gptoss/libqgptoss.so` (gpt-oss-120B), `build_srv/libqinkling.so` (Inkling-2-Mini); DeepSeek-V4.1-Flash: `QE_DSV4_LIB` | the engine shared library to load |
+| `--engine-lib` / `QE_LIB` | `build/libqengine.so` (27B), `build/libqflash.so` (Flash-Next), `build/libqglm.so` (GLM-5.3-Flash), `build_gptoss/libqgptoss.so` (gpt-oss-120B), `build_srv/libqinkling.so` (Inkling-2-Mini), `build_mistral5/libqmistral5.so` (Mistral 5 Nano); DeepSeek-V4.1-Flash: `QE_DSV4_LIB` | the engine shared library to load |
 | `--disk-cache DIR`, `--disk-cache-gb`, `--persist-idle` | off, `200`, `120` | persistent prompt cache (both models; Flash-Next: see [Disk cache](#disk-cache)), its size, and the idle seconds before live conversations are saved; on the 27B, steered conversations are not saved, and a conversation attached to a shared system prompt (`QE_SHARE_PREFIX=1`, the default) is saved with that system prompt in its own file (each file restores alone; it is larger by the system prompt's rows: 0.41 GB for a 7K-token system prompt on one card, so a 7K-token conversation file is about 0.75 GB). `--disk-eager` writes after every reply (see [Disk cache](#disk-cache)). The flag also moves the start-up cache there. `QE_DISK_CACHE` alone (without the flag) turns the 27B's persistent prompt cache on in that directory (size `QE_DISK_CACHE_GB`, `200`); on Flash-Next it moves only the start-up cache |
 
 **Set by the server, do not set by hand.** The server passes these to the engine processes it starts; a value of your
@@ -1065,7 +1095,7 @@ graphs keep the room); a fast-growing `budget_evictions` under steady traffic me
 | `QE_MEMP_ESCALATE_S` / `QE_MEMP_RECOVER_S` | `3` / `30` | under pressure, the next action (or stage) after this many seconds (1 s when severe); back one stage per this many seconds of calm (doubled, up to 8x, when pressure returns soon after a step back) |
 | `QE_MEMP_STEP_GB` / `QE_MEMP_RECOVER_GB` | `4` / max(4, margin / 2) | archive or pinned-prompt memory given back per action; how far above `QE_MEM_MARGIN_GB` free RAM must be to count as calm |
 | `FLASH_ARCHIVE_HEADROOM_GB` | the whole archive budget | Flash-Next: how far ahead of use the archive's memory is pinned. By default the whole budget is pinned in the background right after the load, when that is fast; `n`: only `n` GB ahead of what is used |
-| `QE_HOST_RESERVE_GB` | max(8, 8 % of RAM) | at start only, host-RAM plan (both models): RAM left to the system and the desktop when the n-gram table, the archive and the pinned prompts are sized ([Host memory](hardware.md#host-memory-flash-next)) |
+| `QE_HOST_RESERVE_GB` | max(8, 8 % of RAM) | at start only, host-RAM plan (27B, Flash-Next, Mistral 5 Nano): RAM left to the system and the desktop when the n-gram table, the archive and the pinned prompts are sized ([Host memory](hardware.md#host-memory-flash-next)) |
 | `QE_RAM_WAIT_S` | `20` | Flash-Next and Qwen4-35B-A3B, at start: seconds the host-RAM plan waits for free RAM (`MemAvailable`) when it is short of the full plan, as long as it rises or while the previous QEngine server on these cards is still exiting with 1 GB or more on them; `0` plans at once ([Host memory](hardware.md#host-memory-flash-next)) |
 | `QE_HOST_BASE_GB` | `6` | host-RAM plan: RAM counted for the server process (Python, vision encoder, CUDA) |
 | `QE_LOAD_DROP` | Flash-Next `1`, 27B auto | during the load, a layer's model-file pages leave the page cache once every card has read that layer, so the files do not fill RAM next to the memory being pinned (in a memory-limited container this took the kernel's direct reclaim to its limit). Flash-Next: on (its n-gram table keeps its pages; `FLASH_WEIGHTS_COLD=0` turns it off too). 27B auto: on only when free RAM is short of the files plus the default archive and pinned prompts; otherwise the files stay cached for a quick restart. `0` = off, `1` = on |
@@ -1290,6 +1320,33 @@ best.
 
 The other `INK_*` names the engine reads are kernel variants, self-tests and traces (`INK_TB*`, `INK_TCX*`, `INK_Q8*`,
 `INK_PF*`, `INK_*_CHK`, `INK_PROF`, `INK_VIRTUAL_TP` and similar); they are for engine work, not for serving.
+
+### Mistral 5 Nano
+
+The [model page's settings table](models/mistral-5-nano.md#settings) has the settings most people need. All of them:
+
+| setting | default | what it does |
+|---|---|---|
+| `M5_GDP` | `int8` | `int8`: fast mode (the recurrent layers' projections in INT8, one scale per 128 inputs, computed at load; 8-bit activations in some prefill steps); `bf16`: original mode, the projections as published. Any other value stops the start |
+| `M5_KV` | `split` | `split`: each card holds the K/V rows of a third of the positions; `copy`: every card holds all of them (shorter contexts, 2.5-2.9 % faster with 8 or 32 conversations); `ram`: K/V rows in host RAM, index rows and a row cache on the cards ([model page](models/mistral-5-nano.md#context-and-memory)) |
+| `M5_KV_RAM_TOKENS` | what VRAM and host RAM allow | `M5_KV=ram`: the pool of all conversations together, as positions (`4000000`, `500K`, `4M`) or as GiB of host RAM (`20G`). A value that does not parse stops the start |
+| `M5_KV_CACHE_ROWS` | `32768` | `M5_KV=ram`: K/V rows per layer that each card keeps in its cache (at least 256); fewer leave more VRAM for the pool and read more rows from host RAM |
+| `M5_COLD` | two cards: what VRAM needs; three: `0` | routed experts per layer kept in host RAM, the least used first; the cards read them over PCIe. Unset on two cards: as many as needed to keep `M5_COLD_KEEP_GB` free. Unset on three cards: `0`, but when another program holds so much VRAM that not even a 4,096-token context fits, the server starts with the two-card rule instead (a WARNING line says so; decode speed in this fallback is not measured) |
+| `M5_COLD_KEEP_GB` | `4` | two cards (and three cards in that fallback): GiB each card keeps free after loading the experts, for the K/V pool and buffers. More gives a longer context and puts more experts in host RAM |
+| `M5_SLOTS` | `32` | conversations served at once (1-32); more wait in the queue. A slot holds pool pages only while its request runs  (`QE_MAX_SEQS` sets it too) |
+| `QE_RESERVE_GB` | `0.75` GiB per card, `1.25` on a card that drives a display | GB each card keeps free beside the K/V pool; one value or one per card, e.g. `0.8,2,0.8` |
+| `M5_LOOKUP` | `1` | lookup drafts beside the MTP drafts: where the reply repeats text from earlier in the conversation (file edits, quoted code), the words that followed there are proposed as drafts; `0`: off |
+| `QE_KV_ARCHIVE_GB` | set by the host's RAM, at least `128` where that fits ([archive size](#archive-default)) | host RAM for idle conversations, in GiB; kept below `MemAvailable` minus a margin while it fills; `0` = off (nothing is reused) |
+| `QE_VISION_WAIT_S` | `600` | `--vision 1`: how long an image request waits for free pool pages for its encode before HTTP 503 |
+| `QE_VISION_DTYPE` | `bf16` | `--vision 1`: `fp32` computes the image encoder in fp32 (about 4.5 times slower; the tested answers had the same facts) |
+| `M5_CACHE_LOG` | off | `1`: one log line per conversation saved to or restored from the archive |
+| `QE_EXIT_HOOK_S` | `5` | seconds the open requests get to receive their error before the process exits after a device fault (exit code 75, for a restart) |
+
+The engine needs three cards, or two with the [two-card build](models/mistral-5-nano.md#two-cards). When a pair of them has
+no peer access (P2P), all exchanges go through pinned host memory, which is slower; the `[comm]` lines at start show the path.
+`QE_P2P=0`, `QE_COMM` and `QE_DECODE_COMM` work as on the 27B, except that `QE_DECODE_COMM=auto` follows the link probe and
+times no decode steps, and `QE_COMM=p2p` copies with the copy engines, as `ce` does. A context that does not fit the free VRAM (or, with `M5_KV=ram`, the host RAM) is
+lowered at start with a `WARNING context reduced` line.
 
 ## Converter settings (`tools/qengine_convert.py`)
 
@@ -1628,7 +1685,7 @@ it is still exiting after a crash; check `dmesg` for Xid lines.
 **The server restarted with exit code 75.** The engine stalled (`collective timeout`) or the watchdog saw no progress
 (`[hang]`). The open requests got an error first. Please report the log, which holds the diagnostics.
 
-**Does it run on Windows?** Yes, with the installer: Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B ([Windows](windows.md)). The other models are Linux only. WSL2 / Docker Desktop is untested: WSL2 has no GPU P2P and limits pinned host memory.
+**Does it run on Windows?** Yes, with the installer: Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and Mistral 5 Nano ([Windows](windows.md)). The other models are Linux only. WSL2 / Docker Desktop is untested: WSL2 has no GPU P2P and limits pinned host memory.
 
 ### Log lines and symptoms
 
@@ -1652,7 +1709,7 @@ it is still exiting after a crash; check `dmesg` for Xid lines.
 | `qflash: ...: cudaErrorInitializationError ... a previous engine process still holds them ...` at start | CUDA could not be used: usually the previous engine is still exiting after a crash, or the driver is in an error state. The start waits up to `QE_GPU_LOCK_WAIT_S` (60) s for a previous engine that is still exiting, also one it cannot see (e.g. in another container). | Wait for the listed process to end; check `dmesg` for Xid lines; reboot if the GPUs stay busy. |
 | `[gemm] GPU<n> <buffer>: out of memory growing to ... MB: ..., retrying` | A GEMM workspace had to grow after start and did not fit; the engine dropped cached graphs and retried. | As above. |
 | The server does not start: `not enough GPU memory for a KV cache` (27B) | Too many sequence slots for the free VRAM (e.g. one card). | Lower `QE_MAX_SEQS`, leave `--vision` off, or lower `QE_RESERVE_GB`. |
-| A desktop on one of the cards stutters or runs out of VRAM | The engine filled the card. | Flash-Next: `FLASH_EC_MARGIN_MB=256,2048,256` (one value per card); 27B: `QE_RESERVE_GB=1.5,3,1.5`. |
+| A desktop on one of the cards stutters or runs out of VRAM | The engine filled the card. | Flash-Next: `FLASH_EC_MARGIN_MB=256,2048,256` (one value per card); 27B: `QE_RESERVE_GB=1.5,3,1.5`; Mistral 5 Nano: `QE_RESERVE_GB=0.8,2,0.8`. |
 
 ### Is greedy output reproducible?
 
@@ -1694,6 +1751,7 @@ src/models/dsv4/  DeepSeek-V4.1-Flash engine (libqdsv4.so; CMake targets dsv4_ru
 src/models/glm/      GLM-5.3-Flash engine (libqglm.so, from the CMake build): host-RAM experts, CPU lane, MTP
 src/models/gptoss/   gpt-oss-120B engine (libqgptoss.so, build.sh): MXFP4 experts, harmony format (server/formats/harmony.py)
 src/models/inkling/  Inkling-2-Mini engine (libqinkling.so, build.sh): one card or TP over two, DSpark drafts
+src/models/mistral5/ Mistral 5 Nano engine (libqmistral5.so, build.sh -> build_mistral5/): TP over three cards, MTP drafts, page pool
 server/           run.sh, app.py (entry); core/ (routes, request checks, scheduler, streams), formats/ (chat formats per
                   model), features/ (think_budget, loop_guard, tool_choice, grammar, vision, steering), engine.py
                   (ctypes) + qe_capi.h (the C API), model_profile.py (per-model defaults), metrics.py, dashboard.html,

@@ -1542,7 +1542,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             }
 #endif
         }
-        const double gb = e->arch_gb();  // (host-RAM plan; default 48, FLASH_KV_ARCHIVE_GB wins)
+        const double gb = e->arch_gb();  // (host-RAM plan; default: a third of what the host has left, at least 48 where that fits; FLASH_KV_ARCHIVE_GB wins)
         e->budget = gb > 0 ? (size_t)(gb * 1e9) : 0;
         e->ckpt_every = std::max(0, env_int("FLASH_CKPT", e->ckpt_every));  // 0 (or below): no periodic checkpoints
         e->ckpt_min = env_int("FLASH_CKPT_MIN", e->ckpt_min);

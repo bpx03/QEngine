@@ -6,7 +6,7 @@
 # Placeholders (a NAME in double curly braces) are filled by launcher/qengine.ps1; a list line whose placeholder is
 # empty is dropped. SLOTS = "Max conversations at once" from the settings (maxConversations; empty = the engine's
 # automatic choice): FLASH_MAX_SEQS for Qwen4 / Flash-Next, QE_MAX_SEQS for the 27B (its 1-card profile: 4 when
-# automatic).
+# automatic), M5_SLOTS for Mistral 5 Nano.
 # A profile starts at a "# @profile <name> cards=<n>" line and runs to the next one.
 # Paths use forward slashes (llama-swap splits the command line like a shell) and are quoted (spaces).
 # GPU ids are in PCI bus order (CUDA_DEVICE_ORDER=PCI_BUS_ID, the nvidia-smi order). The card that drives a display
@@ -216,6 +216,66 @@ models:
       - "PYTHONUTF8=1"
       - "QE_EFFORT_BY_MODEL=qe-27b-3c-low-262k=low,qe-27b-3c-xhigh-262k=xhigh,qe-27b-3c-off-262k=none"
     concurrencyLimit: 16
+    filters:
+      stripParams: "${QE_STRIP}"
+    ttl: 31536000
+
+  # @profile qe-m5-2c-262k cards=2
+  qe-m5-2c-262k:
+    # Mistral 5 Nano, 2 cards: the least used experts in host RAM (needs about 18 GB pinned), context 262K
+    cmd: ${QE_SRV} --model "{{MODEL_M5}}" --served-name qe-m5-2c-262k --devices 0,1
+    cmdStop: ${QE_STOP}
+    aliases: [qe-m5-2c-low-262k, qe-m5-2c-xhigh-262k, qe-m5-2c-off-262k]
+    env:
+      - "CUDA_DEVICE_ORDER=PCI_BUS_ID"
+      - "CUDA_VISIBLE_DEVICES={{GPU2}}"
+      - "QE_LIB={{ROOT}}/build/qmistral5_2.dll"
+      - "M5_SLOTS={{SLOTS}}"
+      - "HOME={{DATA}}"
+      - "PYTHONUTF8=1"
+      - "QE_EFFORT_BY_MODEL=qe-m5-2c-low-262k=low,qe-m5-2c-xhigh-262k=max,qe-m5-2c-off-262k=low"
+    concurrencyLimit: 32
+    filters:
+      stripParams: "${QE_STRIP}"
+    ttl: 31536000
+
+  # @profile qe-m5-3c-262k cards=3
+  qe-m5-3c-262k:
+    # Mistral 5 Nano, 3 cards, context 262K (with the display card only when opted in: 1.5 GB kept free on it)
+    cmd: ${QE_SRV} --model "{{MODEL_M5}}" --served-name qe-m5-3c-262k --devices 0,1,2
+    cmdStop: ${QE_STOP}
+    aliases: [qe-m5-3c-low-262k, qe-m5-3c-xhigh-262k, qe-m5-3c-off-262k]
+    env:
+      - "CUDA_DEVICE_ORDER=PCI_BUS_ID"
+      - "CUDA_VISIBLE_DEVICES={{GPU3}}"
+      - "QE_RESERVE_GB={{M5_3C_RESERVE}}"
+      - "QE_LIB={{ROOT}}/build/qmistral5.dll"
+      - "M5_SLOTS={{SLOTS}}"
+      - "HOME={{DATA}}"
+      - "PYTHONUTF8=1"
+      - "QE_EFFORT_BY_MODEL=qe-m5-3c-low-262k=low,qe-m5-3c-xhigh-262k=max,qe-m5-3c-off-262k=low"
+    concurrencyLimit: 32
+    filters:
+      stripParams: "${QE_STRIP}"
+    ttl: 31536000
+
+  # @profile qe-m5-3c-1m cards=3
+  qe-m5-3c-1m:
+    # Mistral 5 Nano, 3 cards, K/V rows in host RAM (12 GB pinned), context 1M (long documents; with the display card only when opted in: 1.5 GB kept free on it)
+    cmd: ${QE_SRV} --model "{{MODEL_M5}}" --served-name qe-m5-3c-1m --devices 0,1,2 --max-ctx 1M
+    cmdStop: ${QE_STOP}
+    aliases: [qe-m5-3c-low-1m, qe-m5-3c-xhigh-1m, qe-m5-3c-off-1m]
+    env:
+      - "CUDA_DEVICE_ORDER=PCI_BUS_ID"
+      - "CUDA_VISIBLE_DEVICES={{GPU3}}"
+      - "QE_RESERVE_GB={{M5_3C_RESERVE}}"
+      - "QE_LIB={{ROOT}}/build/qmistral5.dll"
+      - "M5_KV=ram"
+      - "M5_SLOTS={{SLOTS}}"
+      - "HOME={{DATA}}"
+      - "PYTHONUTF8=1"
+      - "QE_EFFORT_BY_MODEL=qe-m5-3c-low-1m=low,qe-m5-3c-xhigh-1m=max,qe-m5-3c-off-1m=low"
+    concurrencyLimit: 32
     filters:
       stripParams: "${QE_STRIP}"
     ttl: 31536000

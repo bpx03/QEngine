@@ -71,8 +71,9 @@ def folder_names(m):
 
 
 def looks_like_model(p):
-    """A finished model folder by its files, not its name: config.json plus the weights (a safetensors index or a
-    .safetensors file), or GGUF weights. Half-downloaded folders (only .part files) do not count."""
+    """A finished model folder by its files, not its name: config.json (Mistral's own layout: params.json and
+    tekken.json) plus the weights (a safetensors index or a .safetensors file), or GGUF weights. Half-downloaded folders
+    (only .part files) do not count."""
     if not os.path.isdir(p):
         return False
     try:
@@ -81,7 +82,17 @@ def looks_like_model(p):
         return False
     if any(n.endswith(".gguf") for n in names):
         return True
-    return "config.json" in names and any(n.endswith(".safetensors.index.json") or n.endswith(".safetensors") for n in names)
+    idx = "consolidated.safetensors.index.json"             # Mistral's shards: an interrupted `hf download` has the index and not all of them
+    if idx in names:
+        try:
+            with open(os.path.join(p, idx), encoding="utf-8") as f:
+                shards = set((json.load(f).get("weight_map") or {}).values())
+        except (OSError, ValueError, AttributeError):
+            return False
+        if not shards <= set(names):
+            return False
+    described = "config.json" in names or ("params.json" in names and "tekken.json" in names)
+    return described and any(n.endswith(".safetensors.index.json") or n.endswith(".safetensors") for n in names)
 
 
 def _ready(st):
@@ -142,6 +153,7 @@ EFFORTS = {
     "MODEL_Q4": {"levels": ["none", "low", "high", "xhigh"], "default": "high"},      # Qwen4-35B-A3B
     "MODEL_27": {"levels": ["none", "low", "medium", "xhigh"], "default": "xhigh"},   # Qwen3.8-27B
     "MODEL_FN": {"levels": ["none", "low", "medium", "xhigh"], "default": "xhigh"},   # Qwen3.8-Flash-Next
+    "MODEL_M5": {"levels": ["low", "high", "max"], "default": "high"},                # Mistral 5 Nano (no "off": it is low)
 }
 
 
@@ -188,8 +200,8 @@ def chat_models():
 
 
 # QE_LIB file name (without lib / extension) -> the launcher model slot it serves (launcher/config.template.yaml)
-ENGINE_LIBS = {"qflash_q35": "MODEL_Q4", "qflash": "MODEL_FN", "qengine": "MODEL_27"}
-ENGINE_NAMES = {"MODEL_Q4": "Qwen4-35B-A3B", "MODEL_FN": "Qwen3.8-Flash-Next", "MODEL_27": "Qwen3.8-27B"}
+ENGINE_LIBS = {"qflash_q35": "MODEL_Q4", "qflash": "MODEL_FN", "qengine": "MODEL_27", "qmistral5": "MODEL_M5", "qmistral5_2": "MODEL_M5"}
+ENGINE_NAMES = {"MODEL_Q4": "Qwen4-35B-A3B", "MODEL_FN": "Qwen3.8-Flash-Next", "MODEL_27": "Qwen3.8-27B", "MODEL_M5": "Mistral 5 Nano"}
 
 
 def _yaml_scalar(v):

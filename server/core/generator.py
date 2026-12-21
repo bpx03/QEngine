@@ -1,6 +1,7 @@
 """The Generator: one engine, the request queue and the scheduler thread (prompt rendering and tokenizing,
 prefix reuse, admission, decode loop, hang monitor). Requests become Jobs (core/job.py)."""
 import array
+import asyncio
 import collections
 import faulthandler
 import hashlib
@@ -142,7 +143,7 @@ class Generator:
             from dsv4_engine import Dsv4Template
             self.tmpl = Dsv4Template(prof)
         else:
-            self.tmpl = Template(args.template)
+            self.tmpl = formats.of_profile(prof).template(prof) or Template(args.template)
         # encode(): the prompt is tokenized segment by segment at this atomic special token
         self.seg_mark = "<｜User｜>" if prof.defaults.get("renderer") == "dsv4" else prof.defaults.get("seg_mark", "<|im_start|>")
         self.marks = Markers(self.tok, tok_json)  # markers in content stay plain text (issue #7)
@@ -189,12 +190,16 @@ class Generator:
                     self.sampling_defaults[t][k] = int(v) if k == "top_k" else float(v)
         for t, name in ((True, "thinking"), (False, "non-thinking")):
             sd = self.sampling_defaults[t]
-            print("sampling defaults, %s (when the request has none): temperature %.2f, top_p %.2f, top_k %d, min_p %.2f, "
-                  "presence_penalty %.2f" % (name, sd["temperature"], sd["top_p"], sd["top_k"], sd["min_p"], sd["presence_penalty"]),
+            print("sampling defaults, %s (when the request has none): temperature %.2f, top_p %.2f, top_k %d, min_p %s, "
+                  "presence_penalty %.2f" % (name, sd["temperature"], sd["top_p"], sd["top_k"],
+                                             ("%.2f" if round(sd["min_p"], 2) == sd["min_p"] else "%g") % sd["min_p"], sd["presence_penalty"]),
                   flush=True)
         self.vision = None
         if args.vision:  # before the engine, so that its KV cache planning sees the memory used
-            from features.vision import VisionEncoder
+            if getattr(prof, "is_mistral5", False):  # [m5-vision] Pixtral-form encoder, on demand (features/vision_mistral.py)
+                from features.vision_mistral import MistralVision as VisionEncoder
+            else:
+                from features.vision import VisionEncoder
             dev = args.vision_device or f"cuda:{len(args.devices.split(',')) - 1}"
             t0 = time.time()
             self.vision = VisionEncoder(args.model, dev, args.max_image_pixels)
@@ -251,6 +256,16 @@ class Generator:
             self.vision.reserve = self.vision.reclaim
             print(f"vision encoder: on demand (weights in pinned host memory, device memory only during an encode, the "
                   f"engine lends it; QE_VISION_ONDEMAND=0: resident)", flush=True)
+        if self.vision is not None and hasattr(self.vision, "borrow") and getattr(self.vision, "cuda", False):
+            # [m5-vision] Mistral 5: every encode borrows free pages of the engine's pool on the encoder's card and gives them
+            # back after empty_cache (qe_vram_lend). The engine lends on its worker between two steps: never called under the
+            # driver gate, so the device-failure reclaim and the shared reserve hook are off for it
+            vdev, eng = self.vision.dev.index or 0, self.engine
+            self.vision.borrow = lambda nbytes: (eng.vram_lend(vdev, nbytes) or 0) >= nbytes
+            self.vision.release = lambda: eng.vram_lend(vdev, 0)
+            self.vision.reclaim = self.vision.reserve = None
+            print(f"vision encoder: Mistral 5, device memory borrowed from free pages of the KV pool on cuda:{vdev} per image "
+                  f"(QE_VISION_WAIT_S {self.vision.wait_s:.0f} s at most)", flush=True)
         if self.engine.has("grammar"):
             self.grammars = Grammars(tok_json, self.engine.vocab(), sorted(self.eos))
             self.grammars.prepare()
@@ -315,7 +330,7 @@ class Generator:
                   "tokens): budgets are ignored and max_tokens may end inside <think>", flush=True)
         # how the template renders reasoning_effort (the key of a per-effort budget map; issue #4)
         probe = [{"role": "user", "content": "probe"}]
-        self.effort_rules = probe_rules(
+        self.effort_rules = getattr(self.tmpl, "effort_rules", None) or probe_rules(
             lambda e: self.tmpl.render([dict(m) for m in probe], None, enable_thinking=True, reasoning_effort=e),
             log=lambda m: print(m, flush=True))
         self.budget_map = BudgetMap.parse(getattr(args, "thinking_budget", 0))
@@ -502,6 +517,17 @@ class Generator:
             time.sleep(max(0.0, min(3.0 - (time.monotonic() - t_hang), left())))
             hard_exit(75)
 
+    async def prompt_async(self, messages, *a, **k):
+        """prompt() for the HTTP routes (they run on the event loop): a request with image parts, while vision is on, is
+        rendered in a worker thread, since the encode (0.3-1.5 s) and the encoder's wait for pool pages (Mistral 5: up to
+        QE_VISION_WAIT_S) would hold every other stream and /health meanwhile. Text requests stay inline. The state
+        prompt() shares is under its locks (agents.lock, seg_lock, vision_lock), as for the other threads that call it."""
+        if self.vision is not None and any(isinstance(m.get("content"), list) and
+                                           any(isinstance(p, dict) and p.get("type") == "image" for p in m["content"])
+                                           for m in messages):
+            return await asyncio.to_thread(self.prompt, messages, *a, **k)
+        return self.prompt(messages, *a, **k)
+
     def prompt(self, messages, tools, kw, meta=None, track=False, guard_on=True, guard_think=True):
         """Returns (ids, affinity): affinity = hash of the system prompt, so the main agent and
         each kind of subagent keep returning to their own sequence slot. ids.hint = position of
@@ -577,6 +603,9 @@ class Generator:
             if getattr(self.profile, "is_inkling", False):  # [ink-srv-capi] the system part (tools, system, effort)
                 u = self.tok.token_to_id("<|message_user|>")
                 ids.hint = ids.index(u) if u is not None and u in ids else 0
+            end = formats.of_profile(self.profile).system_end(self.tok, ids)
+            if end is not None:
+                ids.hint = end
             if self.profile.is_glm:
                 ids.hint = 0  # (encode()'s Qwen rule would match a literal "<|im_start|>user" inside the text)
                 # GLM: one segment (no <|im_start|>); the end of the system part = the first <|user|> token (round 18: the
@@ -990,7 +1019,8 @@ class Generator:
             msg = None if j.finished else self.engine.slot_fault(j.slot)
             # (rel160: Inkling too: its C API is the gpt-oss port and logs "the reply ends with finish_reason length", but
             # the server answered HTTP 500, 1.6.0 stress gate)
-            if msg and (getattr(self.profile, "is_gptoss", False) or getattr(self.profile, "is_inkling", False)) \
+            if msg and (getattr(self.profile, "is_gptoss", False) or getattr(self.profile, "is_inkling", False) or
+                        getattr(self.profile, "is_mistral5", False)) \
                     and msg.startswith("KV pool full"):
                 # [gptoss-rel1-full] no room for the reply to grow (or its context is full): the reply ends as at
                 # max_tokens (finish_reason length), not with an error; the engine keeps the conversation's rows

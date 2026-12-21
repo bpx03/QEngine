@@ -1,6 +1,9 @@
 """ChatFormat: the interface every chat format implements (formats/__init__.py looks them up).
 
 Prompt side (formats.of_profile(profile)):
+  template(prof)             the renderer behind gen.tmpl (None: the jinja template of --template)
+  system_end(tok, ids)       where the part shared by conversations ends (None: Generator's own rules)
+  schema_kw(kw, schema, body)   template variables of a structured-output request
   render(gen, r_msgs, r_tools, kw, guard, guard_think) -> prompt text (Generator.prompt; may set kw["enable_thinking"]
       and guard["think"] for the loop guard's thinking turn, on the caller's dicts)
   prepare(messages) -> messages rewritten for the model's own template (before --merge-system / --drop-empty-turns)
@@ -9,6 +12,9 @@ Reply side (formats.active(), TOOL_FORMAT):
   parse_calls(text, tools, ended)   tool calls [{"name", "arguments"}] of the tool text; ended: the model ended the
                              reply itself (not max_tokens, a stop string, ...), so broken closers may be repaired
   split_cut(parser)          (the complete calls, the call left open) of the tool text of a reply that was cut
+  leftover(tool_text)        the calls that did not parse, as client text, when others of the reply did
+  stop_spans(text_mk)        (spans where client stop strings match, the end is one) of a marked reply (None: everywhere)
+  VERBATIM                   a non-streamed reply keeps its leading and trailing whitespace, as a streamed one
   plain(tool_text)           a tool text none of whose calls parsed, as client text
   marks(tok)                 {token id: marked text} of control tokens beyond the tokenizer's tags (Detok)
   think_ids(tok, default)    the thinking-budget token ids (ThinkIds unless the format has its own)
@@ -31,7 +37,19 @@ class ChatFormat:
     VALUE_TAGS = ("<parameter=", "</parameter>")  # around one value in it
     CALL_ENDS = ("</function>", "</tool_call>")  # a client stop string that holds one can end a call (whole_at_stop)
 
+    VERBATIM = False
+    stop_spans = None
+
     # ---- prompt side
+    def template(self, prof):
+        return None
+
+    def system_end(self, tok, ids):
+        return None
+
+    def schema_kw(self, kw, schema, body):
+        kw["enable_thinking"] = False  # (constrained from the first token: no thinking)
+
     def render(self, gen, r_msgs, r_tools, kw, guard, guard_think):
         raise NotImplementedError
 
@@ -84,6 +102,9 @@ class ChatFormat:
         part = self.split_open(text_mk.rsplit(mark("</think>"), 1)[-1])[1]
         return (bool(part) and stop.lstrip().startswith("</") and any(x in stop for x in self.CALL_ENDS)
                 and self.values_closed(part + stop))
+
+    def leftover(self, tool_text):
+        return ""
 
     def plain(self, tool_text):
         return unmark(tool_text)

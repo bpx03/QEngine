@@ -1,4 +1,4 @@
-#include "models/qfn/drafter_lookup.h"
+#include "common/drafter_lookup.h"
 #include <cstdio>
 #include <cstdlib>
 #include <vector>

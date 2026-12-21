@@ -328,12 +328,12 @@ def start(model, folder, update=False):
             return {"ok": False, "error": "This model is already downloaded."}
         if rec and rec.get("state") == "done" and update:
             old_files = rec.get("files", {})
-            revision, files = remote_manifest(model["hfRepo"])
+            revision, files = remote_manifest(model["hfRepo"], model.get("revision"))
         elif rec and rec.get("revision") and rec.get("state") in ("paused", "error", "running"):
             revision, files = rec["revision"], rec["files"]          # resume the same revision
             folder = rec.get("folder") or folder
         else:
-            revision, files = remote_manifest(model["hfRepo"])
+            revision, files = remote_manifest(model["hfRepo"], model.get("revision"))   # (models.json may pin one)
         need = sum(f["size"] for n, f in files.items() if not _complete_on_disk(folder, n, f, old_files))
         partial = sum(os.path.getsize(os.path.join(folder, *n.split("/")) + ".part") for n in files
                       if os.path.exists(os.path.join(folder, *n.split("/")) + ".part"))
@@ -390,12 +390,15 @@ def busy():
         return [m for m, j in _jobs.items() if j.thread.is_alive()]
 
 
-def check_update(mid):
-    """For a finished download with a known revision: (newer revision or None, bytes to fetch)."""
+def check_update(mid, pinned=None):
+    """For a finished download with a known revision: (newer revision or None, bytes to fetch). pinned: the revision that
+    models.json names for the model; then only that one counts as newer."""
     rec = _record(mid)
     if not rec or rec.get("state") != "done" or not rec.get("revision"):
         return None, 0
-    rev, files = remote_manifest(rec["repo"])
+    if pinned and pinned == rec["revision"]:
+        return None, 0
+    rev, files = remote_manifest(rec["repo"], pinned)
     if rev == rec["revision"]:
         return None, 0
     old = rec.get("files", {})

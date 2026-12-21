@@ -100,7 +100,7 @@ def check_models(catalog):
         if not st or st.get("state") != "done":
             continue
         try:
-            rev, size = downloads.check_update(m["id"])
+            rev, size = downloads.check_update(m["id"], m.get("revision"))
         except Exception as e:     # one unreachable repo must not stop the others
             res[m["id"]] = {"error": str(e)}
             continue

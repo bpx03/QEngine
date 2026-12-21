@@ -5,7 +5,7 @@
 // (segments, drafts, sampling) serves every set of slots.
 #pragma once
 #include "../../common/idle_probe.cuh"  // [q35-idle] QE_IDLE_PROBE_SITE (empty unless QE_IDLE_PROBE)
-#include "drafter_lookup.h"
+#include "../../common/drafter_lookup.h"
 
 namespace flash {
 static_assert(XROWS == PFM, "rbcur_ is sized PFM rows (flash_seq.cu)");

@@ -33,6 +33,7 @@ MODEL = os.environ.get("QE_MOCK_MODEL", os.path.join(os.path.dirname(os.path.abs
 TMP = tempfile.mkdtemp(prefix="qe_cycle_")
 os.environ["QE_DIAG_LOG"] = os.path.join(TMP, "diag.log")
 os.environ["QE_WARMUP"] = "0"
+os.environ["QE_THINK_LOOP_GUARD"] = "1"   # [loop-guards-def] on by default for Qwen4 only: this tests the guard itself
 
 import app  # noqa: E402
 import think_budget  # noqa: E402

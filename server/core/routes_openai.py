@@ -106,8 +106,8 @@ def add_routes(app, gen, args, model_name):
                                            "param": "steering"}}, status_code=400)
         t_pr0 = time.time()
         try:
-            ids, aff = gen.prompt(openai_messages(body["messages"]), tools, kw, body.get("metadata"), track=True,
-                                  guard_on=body.get("loop_guard") is not False, guard_think=grammar is None)
+            ids, aff = await gen.prompt_async(openai_messages(body["messages"]), tools, kw, body.get("metadata"), track=True,
+                                              guard_on=body.get("loop_guard") is not False, guard_think=grammar is None)
         except InputError as ex:
             return JSONResponse({"error": {"message": str(ex), "type": ex.etype, "param": "messages"}},
                                 status_code=ex.status)
@@ -252,7 +252,7 @@ def add_routes(app, gen, args, model_name):
             return JSONResponse({"error": {"message": f"engine error: {r}", "type": "server_error"}},
                                 status_code=500)
         parser, parts, st, calls = r
-        raw = formats.PARSER is DsmlParser  # DSV4 renders the history verbatim: the reply as generated (review M3)
+        raw = formats.PARSER is DsmlParser or formats.active().VERBATIM  # DSV4 renders the history verbatim: the reply as generated (review M3)
         msg = {"role": "assistant", "content": (parts["content"] if raw else parts["content"].strip()) or (None if calls else "")}
         if logprobs is not None and msg["content"]:  # as streamed: the entries join to exactly this text
             msg["content"] = parts["content"]

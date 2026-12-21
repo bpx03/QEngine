@@ -191,6 +191,10 @@ Maya-S files, revision `c33d87b8`): nothing to convert or download again, the sa
   Symbolic links inside the mount must resolve inside the container (mount their targets at the same paths). The
   image carries the DSV4 engine built for sm_86 only (it runs on sm_89 cards as is). Engine settings go in with `-e`
   (`-e DSV4_EGMIRROR=...`), server flags in `QE_EXTRA_ARGS` (`--route-margin 0.05`).
+- Docker's default seccomp profile blocks io_uring, so the engine reads its Engram rows with plain reads and logs
+  `engram: io_uring unavailable (Operation not permitted): sync preads` at start. Typical prose is barely affected;
+  prompts with many Engram reads lose around 10 % of prefill speed. [io_uring and seccomp](../docker.md#io_uring-and-seccomp)
+  shows a profile that allows only the io_uring calls.
 
 ## Settings
 

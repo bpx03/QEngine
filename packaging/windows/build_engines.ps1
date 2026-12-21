@@ -1,5 +1,6 @@
-# Build the Windows engine DLLs (qflash.dll Flash-Next, qflash_q35.dll Qwen4, qengine.dll 27B) with MSVC + nvcc and
-# Ninja, and collect them with cudart64_13.dll and qe_build.txt into one directory (the package's build\).
+# Build the Windows engine DLLs (qflash.dll Flash-Next, qflash_q35.dll Qwen4, qengine.dll 27B, qmistral5.dll /
+# qmistral5_2.dll Mistral 5 Nano on 3 / 2 cards: pins.env ENGINE_TARGETS) with MSVC + nvcc and Ninja, and collect them
+# with cudart64_13.dll and qe_build.txt into one directory (the package's build\).
 # Runs on Windows (the GitHub windows runner or a local machine with VS 2022 Build Tools / VS).
 # Usage: pwsh packaging/windows/build_engines.ps1 -Cuda C:\cuda -Out out\engine [-Src .] [-Build build-win]
 #        [-Archs "86;89;120"] [-VcvarsVer 14.44] [-AllowUnsupportedCompiler]

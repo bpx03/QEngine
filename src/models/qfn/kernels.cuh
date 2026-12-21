@@ -4,7 +4,7 @@
 // where rows are independent and sequentially where they are not: conv / recurrent state / indexer tail).
 #include <cuda_fp8.h>
 #include <cassert>
-#include "drafter_lookup.h"  // lkb:: of kernels/drafter_lookup.cuh; host headers of pieces go here, not in the namespace
+#include "../../common/drafter_lookup.h"  // lkb:: of kernels/drafter_lookup.cuh; host headers of pieces go here, not in the namespace
 #include "../../common/kernels/gemv_h16.cuh"
 #ifndef QE_FLASH_DEV_TU
 #define QE_FLASH_DEV_TU  // [q35-int6-rev L4] the device group size (engine.h)

@@ -468,8 +468,9 @@ Engine::Engine(const std::string& model_dir, const std::vector<int>& devices, in
     // instead of on the request path.
     std::vector<size_t> sizes;
     for (auto& w : workers_) sizes.push_back(w->snapshot_bytes());
-    {  // host-RAM plan (host_budget.h): the archive and the pinned prefixes get what the host has left after the server,
-        // the embeddings and the snapshot buffers, up to their defaults (32 + 8 GiB); QE_KV_ARCHIVE_GB / QE_PREFIX_GB win
+    {  // host-RAM plan (memory_budget.h): the archive and the pinned prefixes get what the host has left after the server,
+        // the embeddings and the snapshot buffers: the prefixes up to 8 GiB, the archive a third of the rest, at least 32 GiB
+        // where that fits ([arch-host]); QE_KV_ARCHIVE_GB / QE_PREFIX_GB win
         namespace hb = qe_hostbudget;
         hb::In in;  // (plan_wait updates in.avail)
         in.cards = (int)workers_.size();

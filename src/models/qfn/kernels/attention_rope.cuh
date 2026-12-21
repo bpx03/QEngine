@@ -4,10 +4,7 @@
 // ------------------------------------------------------------------ multimodal prompts
 // Image rows: device-side ids >= kImgToken select rows of the image embedding table (vision encoder output, mapped
 // host memory; Worker::set_image_table) in place of the token embedding, for the trunk and the MTP input.
-__device__ const bf16* g_img = nullptr;
-__device__ __forceinline__ const bf16* emb_row(const bf16* emb, int tok) {
-    return tok >= kImgToken ? g_img + (size_t)(tok - kImgToken) * H : emb + (size_t)tok * H;
-}
+#include "../../../common/kernels/img_rows.cuh"  // g_img, emb_row
 // Qwen M-RoPE positions (Worker::set_rope_slot / set_rope_chunk): rows of a multimodal prompt chunk take the (t, h, w)
 // position of their table row, every other cache index p of slot s the text position p + shift(s) (text after
 // images; 0 for text-only sequences, so text rows are bit-identical to the plain RoPE). The bound slot (cur) serves

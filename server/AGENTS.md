@@ -26,7 +26,7 @@ Per-model facts (family detection, library path, sampling and server defaults, w
 | `core/generator.py`, `core/job.py`, `core/scheduler.py`, `core/turns.py` | queue, scheduler thread, prompt render, hang monitor; one request; admission; prefix-reuse turn keys |
 | `core/detok.py`, `core/stats.py`, `core/runtime.py`, `core/replica.py` | detokenizer; statistics; root path, version, profiling, diagnostics log; replica front |
 | `formats/` | chat formats: `base.py` (the `ChatFormat` interface), `__init__.py` (registry), `qwen.py` (27B, Flash-Next, Qwen4), `glm.py`, `dsml.py` (DeepSeek), `harmony.py` (gpt-oss), `inkling.py`, `template.py`, `tools.py` |
-| `features/` | `think_budget`, `loop_guard`, `tool_choice`, `grammar`, `logit_bias`, `vision`, `steering` |
+| `features/` | `think_budget`, `loop_guard`, `tool_choice`, `grammar`, `logit_bias`, `vision`, `vision_mistral` (Mistral 5 images), `steering` |
 | `engine.py`, `qe_capi.h`, `engine_stats.py` | ctypes wrapper; the C API contract; per-request statistics line |
 | `model_profile.py`, `qe_env.py` | per-model defaults and knob table; env helpers |
 | `dsv4_*.py` | DeepSeek GGUF detection, chat, engine wrapper (`dsv4_app.py`: the older stand-alone server, `QE_DSV4_LEGACY=1`) |
@@ -53,7 +53,8 @@ count is kept by the scheduler (`common_seats`, `scheduler.seats_of`, `Admission
 
 Command line: `python3 server/app.py --help`. User settings: `docs/advanced.md`, `docs/api.md`. Env switches read in
 `core/`: `QE_LOGIT_BIAS_FILE` (default `logit_bias` map of every request), `QE_STOP_ROLLBACK`, `QE_SSE_KEEPALIVE`, `QE_NO_ROOM_S`, `QE_GEN_TURNS_TOKENS`, `QE_TURN_KEY_CANON`,
-`QE_EMPTY_RETRY`, `QE_DIAG_LOG`, `QE_DSV4_LEGACY`, `DSV4_NC` (the engine's card count, 3 or 4: which `--devices` to warn about); profiling `QE_STEP_PROF`, `QE_REQ_PROF`, `QE_LOOP_PROF`.
+`QE_EMPTY_RETRY`, `QE_DIAG_LOG`, `QE_DSV4_LEGACY`, `DSV4_NC` (the engine's card count, 3 or 4: which `--devices` to warn about); profiling `QE_STEP_PROF`, `QE_REQ_PROF`, `QE_LOOP_PROF`. In `features/vision_mistral.py`: `QE_VISION_WAIT_S` (default 600: how long an image request waits for free
+pool pages for the Mistral 5 encoder, then HTTP 503).
 
 ## Checks before a PR
 

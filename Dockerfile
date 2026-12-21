@@ -1,10 +1,11 @@
 # syntax=docker/dockerfile:1
 # QEngine: one inference server image for Qwen3.8-27B, Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash,
-# gpt-oss-120B and Inkling-2-Mini (tuned on 3x RTX 3090). The 27B, Flash-Next and GLM engines carry GPU code (SASS) for
-# sm_86 (RTX 3000 series, tuned on the 3090), sm_89 (RTX 4000) and sm_120 (RTX 5000): see CUDA_ARCHS below; the DSV4,
+# gpt-oss-120B, Inkling-2-Mini and Mistral 5 Nano (tuned on 3x RTX 3090). The 27B, Flash-Next, GLM and Mistral 5 engines carry GPU code (SASS)
+# for sm_86 (RTX 3000 series, tuned on the 3090), sm_89 (RTX 4000) and sm_120 (RTX 5000): see CUDA_ARCHS below; the DSV4,
 # gpt-oss and Inkling engines sm_86.
 # The model is NOT baked in: mount it and point QE_MODEL at it (default /app/models/Qwen3.8-27B-INT4; see
-# docker-compose.yml and the README); the engine is picked from the model's config.json (DSV4: from the GGUF files).
+# docker-compose.yml and the README); the engine is picked from the model's config.json (DSV4: from the GGUF files;
+# Mistral 5 Nano: params.json + tekken.json).
 #
 #   docker build -t qengine .                       # with vision (torch, ~+4 GB)
 #   docker build -t qengine --build-arg VISION=0 .  # text only, no torch
@@ -89,6 +90,17 @@ RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir -p /src/inklingou
          && cp /src/build_inkling/libqinkling.so /src/inklingout/; \
        fi \
     && ccache -s
+# Mistral 5 Nano engine (libqmistral5.so; src/models/mistral5/build.sh with the distro GCC 13, code for CUDA_ARCHS, links
+# only libcuda): built when the source tree has it, the 3-card library and the 2-card one (NG=2, a separate build the
+# server loads when QE_DEVICES lists two cards); they land in /src/mistral5out and /src/mistral5out2 (empty otherwise)
+RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir -p /src/mistral5out /src/mistral5out2 \
+    && if [ -f src/models/mistral5/build.sh ]; then \
+         PATH=/opt/ccache/bin:$PATH CXX=g++ ARCHS="${CUDA_ARCHS}" OUT=/src/build_mistral5 bash src/models/mistral5/build.sh \
+         && cp /src/build_mistral5/libqmistral5.so /src/mistral5out/ \
+         && PATH=/opt/ccache/bin:$PATH CXX=g++ ARCHS="${CUDA_ARCHS}" NG=2 OUT=/src/build_mistral5_2 bash src/models/mistral5/build.sh \
+         && cp /src/build_mistral5_2/libqmistral5.so /src/mistral5out2/; \
+       fi \
+    && ccache -s
 # GLM-5.3-Flash engine (libqglm.so): the CMake build above makes it when the source tree has the GLM engine (portable CPU
 # lane, no -march: AVX-512 and AVX2 kernels picked at start); the library lands in /src/glmout (empty otherwise), with
 # the two data files it reads from <lib root>/tools/glm (/app/build/libqglm.so -> /app/tools/glm) next to it
@@ -159,11 +171,11 @@ ENV VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PIP_NO_CAC
 RUN python3 -m venv /opt/venv
 COPY requirements.txt /tmp/requirements.txt
 # server deps first (small), then the vision-only packages in their own layer
-RUN grep -vE '^(torch|pillow|safetensors)==' /tmp/requirements.txt > /tmp/req-core.txt \
+RUN grep -vE '^(torch|pillow|safetensors|opencv-python-headless)==' /tmp/requirements.txt > /tmp/req-core.txt \
     && pip install -r /tmp/req-core.txt
 RUN if [ "$VISION" = "1" ]; then \
       pip install --index-url "$TORCH_INDEX" $(grep -E '^torch==' /tmp/requirements.txt | sed 's/ *#.*//') \
-      && pip install $(grep -E '^(pillow|safetensors)==' /tmp/requirements.txt | sed 's/ *#.*//'); \
+      && pip install $(grep -E '^(pillow|safetensors|opencv-python-headless)==' /tmp/requirements.txt | sed 's/ *#.*//'); \
     fi
 
 WORKDIR /app
@@ -193,9 +205,12 @@ COPY --from=build /src/gptossout/ ./build_gptoss/
 COPY --from=build /src/glmout/ ./
 # Inkling-2-Mini engine (server default path build_srv/libqinkling.so); it links cuBLAS too
 COPY --from=build /src/inklingout/ ./build_srv/
+# Mistral 5 Nano engine (server default paths build_mistral5/libqmistral5.so, on two cards build_mistral5_2/); no cuBLAS
+COPY --from=build /src/mistral5out/ ./build_mistral5/
+COPY --from=build /src/mistral5out2/ ./build_mistral5_2/
 # the build hash next to every engine library (server/app.py reads qe_build.txt beside the loaded library; without it
 # the DSV4 / gpt-oss / Inkling start-up line and /api/stats said 'build unknown')
-RUN for d in build_dsv4 build_gptoss build_srv; do [ -d "$d" ] && cp build/qe_build.txt "$d/"; done; true
+RUN for d in build_dsv4 build_gptoss build_srv build_mistral5 build_mistral5_2; do [ -d "$d" ] && cp build/qe_build.txt "$d/"; done; true
 RUN if [ -f build_dsv4/libqdsv4.so ] || [ -f build_gptoss/libqgptoss.so ] || [ -f build/libqglm.so ] \
        || [ -f build_srv/libqinkling.so ]; then \
       apt-get update && apt-get install -y --no-install-recommends \
@@ -246,7 +261,9 @@ except ImportError:
     sys.exit(1)
 sys.exit(0 if dsv4_gguf.is_dsv4_dir(sys.argv[1]) else 1)' "$1" 2>/dev/null
 }
-if [ ! -f "$MODEL/config.json" ] && ! is_dsv4 "$MODEL"; then
+# Mistral 5 Nano: the vendor's layout has params.json + tekken.json and no config.json (server/model_profile.py
+# is_mistral5_dir)
+if [ ! -f "$MODEL/config.json" ] && ! is_dsv4 "$MODEL" && ! { [ -f "$MODEL/params.json" ] && [ -f "$MODEL/tekken.json" ]; }; then
   echo "model not found at $MODEL: mount it (-v /path/to/models:/app/models:ro)" >&2
   exit 1
 fi

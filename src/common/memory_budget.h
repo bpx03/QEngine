@@ -11,7 +11,16 @@
 //      room for a minimal archive, else read from the file mapping through the page cache (the staged mode of
 //      FLASH_NGRAM_PIN=0: a host thread copies a step's rows into a pinned buffer; no HMM needed). The page cache
 //      keeps a share of what is left (ngram_cache) for its hot rows;
-//   3. the KV archive + pinned prefixes get what is left, up to their defaults.
+//   3. the KV archive + pinned prefixes get what is left. [arch-host] The archive's default follows the host: a third
+//      (arch_share) of what is left after every consumer above, the runtime margin and the prefixes, never below the
+//      engine's old fixed default (27B 32 GiB, Flash-Next / Qwen4 48 GB, Mistral 5 128 GiB) where that fits; on a short
+//      host it gets what is left, as before. A third, not all of it: 27B and Flash-Next pin the whole budget right after
+//      the load, and the rest stays for the page cache (the model files, the next model llama-swap loads, the desktop)
+//      and for a second engine on the same host. Each engine plans from MemTotal, not from what another one holds: with
+//      a third, any two of 27B / Flash-Next / Qwen4 together still plan inside MemTotal - reserve on 64 to 512 GiB hosts
+//      (with a half, 27B + Flash-Next planned 279 GB of 248 on our host); past that the runtime guard of memory_host.h
+//      holds back whichever fills last. An explicit QE_KV_ARCHIVE_GB / FLASH_KV_ARCHIVE_GB is taken as set (user
+//      2026-12-21).
 // Flash-Next with FLASH_KV=ram (club-3090 #1966): the KV pool in host RAM is pinned at start as well (13,520 B per token,
 // 13.5 GB at the default 1M tokens). What is pinned at start (experts, the pinned n-gram table, the KV pool) must fit both
 // the room and what is free now above the runtime margin (MemAvailable - margin: these never shrink later, so a
@@ -29,8 +38,8 @@
 // MemAvailable - margin as it fills and lets it grow when the memory comes back); the n-gram table goes to the page cache
 // instead only when it really does not fit at the moment it is pinned (flash_capi.cpp).
 // Explicit env values win (FLASH_NGRAM_PIN, FLASH_KV_ARCHIVE_GB / QE_KV_ARCHIVE_GB, FLASH_PREFIX_GB / QE_PREFIX_GB),
-// with a warning when they do not fit. On a host where everything fits (our 251 GB host) the plan is the old
-// defaults, exactly.
+// with a warning when they do not fit. On a host where everything fits the archive grows past its old default
+// ([arch-host]; our 251 GiB host: 27B 34.4 -> 70.7 GB, Qwen4 48 -> 65.9 GB, Flash-Next 48 -> 51.8 GB); the prefixes keep theirs.
 // No CUDA dependency: tests/host_budget_unit.cpp builds this header with a plain C++ compiler.
 #include <algorithm>
 #include <cmath>
@@ -63,6 +72,9 @@ struct In {
     double arch_def = 0, pref_def = 0;    // default archive / pinned-prefix budgets (bytes)
     double arch_user = -1, pref_user = -1;  // explicit env values (bytes; < 0: unset)
     bool prefix_needs_archive = true;  // Flash-Next: the pinned prefixes live in the archive's pool (27B: separate)
+    // [arch-host] the archive's default: this share of what is left after the other consumers, the margin and the
+    // prefixes, at least arch_def (0: arch_def as a fixed default)
+    double arch_share = 1.0 / 3;
     const char* arch_env = "";   // env names, for the messages
     const char* pref_env = "";
     // Flash-Next FLASH_KV=ram: the pool in host RAM (bytes; 0: KV in VRAM). want: the pool asked for (FLASH_KV_RAM_TOKENS,
@@ -82,6 +94,7 @@ struct Out {
     bool ngram_pinned = false;
     double ngram_cache = 0;      // page-cache share kept for the mapped n-gram table
     double archive = 0, prefix = 0;
+    double arch_left = 0;        // [arch-host] what the archive's share was taken of (bytes; 0: the fixed default applied)
     double kv = 0;               // the KV pool in host RAM (FLASH_KV=ram), bytes; 0 in VRAM mode
     double pinned = 0;           // pinned at start: experts + the pinned n-gram table + the KV pool
     bool reduced = false;        // a default was lowered to fit
@@ -263,7 +276,12 @@ inline Out plan(const In& in) {
     left = std::max(0.0, std::min(left, rc - (o.ngram_pinned ? in.ngram : 0.0) - kv));
     // 3. archive + pinned prefixes
     const bool au = in.arch_user >= 0, pu = in.pref_user >= 0;
-    double a = au ? in.arch_user : in.arch_def, p = pu ? in.pref_user : in.pref_def;
+    double p = pu ? in.pref_user : in.pref_def, adef = in.arch_def;
+    if (!au && in.arch_def > 0 && in.arch_share > 0) {  // [arch-host] the default follows the host: grows past arch_def
+        const double base = std::max(0.0, left - p), g = floor01(in.arch_share * base);
+        if (g > adef) adef = g, o.arch_left = base;
+    }
+    double a = au ? in.arch_user : adef;
     if (a <= 0 && in.prefix_needs_archive) p = 0;  // (Flash-Next: the prefixes live in the archive's pool)
     if (a + p > left) {
         const double user = (au ? a : 0.0) + (pu ? p : 0.0);
@@ -349,6 +367,8 @@ inline std::string line(const In& in, const Out& o) {
         s += fmt("; pinned at start %.1f GB, free above the margin at start %.1f GB", o.pinned / GB, std::max(0.0, o.room_now) / GB);
     }
     s += fmt("; KV archive %.1f GB", o.archive / GB) + (in.arch_user >= 0 ? std::string(" (") + in.arch_env + ")" : "");
+    if (o.arch_left > 0 && o.archive > 0)  // [arch-host]
+        s += fmt(" (%.0f %% of the %.1f GB left: follows the host RAM)", in.arch_share * 100, o.arch_left / GB);
     s += fmt(" + pinned prefixes %.1f GB", o.prefix / GB) + (in.pref_user >= 0 ? std::string(" (") + in.pref_env + ")" : "");
     s += o.why.empty() ? std::string("; reduced: nothing") : "; reduced: ";
     for (size_t i = 0; i < o.why.size(); i++) s += (i ? "; " : "") + o.why[i];
@@ -374,7 +394,9 @@ inline std::string json(const In& in_, const Out& o_, double experts_actual = -1
         if (o.kv > 0) s += fmt(", \"kv_ram_gb\": %.2f, \"kv_ram_tokens\": %.0f", o.kv / GB, o.kv / in.kv_tok);
         s += fmt(", \"pinned_at_start_gb\": %.2f, \"free_above_margin_gb\": %.2f", o.pinned / GB, std::max(0.0, o.room_now) / GB);
     }
-    s += fmt(", \"archive_gb\": %.2f, \"prefix_gb\": %.2f, \"reduced\": ", o.archive / GB, o.prefix / GB);
+    s += fmt(", \"archive_gb\": %.2f, \"prefix_gb\": %.2f", o.archive / GB, o.prefix / GB);
+    if (o.arch_left > 0 && o.archive > 0) s += fmt(", \"archive_from_host_gb\": %.2f", std::isfinite(o.arch_left) ? o.arch_left / GB : -1.0);
+    s += ", \"reduced\": ";
     s += o.reduced ? "true" : "false";
     auto arr = [](const std::vector<std::string>& v) {
         std::string a = "[";

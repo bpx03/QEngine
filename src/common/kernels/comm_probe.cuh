@@ -232,10 +232,15 @@ const char* comm_path_name(int xfer) {
 static void* comm_host_words(size_t bytes, int node) {
     const size_t pg = 4096, cap = (bytes + pg - 1) / pg * pg;
     void* p = nullptr;
+#ifdef _WIN32  // [win] WDDM: registered memory has another address on the card, cudaHostAlloc memory the same one
+    CUDA_CHECK(cudaHostAlloc(&p, cap, cudaHostAllocPortable | cudaHostAllocMapped));
+    memset(p, 0, cap);
+#else
     CHECK(posix_memalign(&p, pg, cap) == 0 && p, "comm: decode host words");
     numa_place(p, cap, {node});
     memset(p, 0, cap);
     CUDA_CHECK(cudaHostRegister(p, cap, cudaHostRegisterPortable | cudaHostRegisterMapped));
+#endif
     void* d = nullptr;
     CUDA_CHECK(cudaHostGetDevicePointer(&d, p, 0));
     CHECK(d == p, "comm: decode host words need unified addressing");
@@ -243,8 +248,12 @@ static void* comm_host_words(size_t bytes, int node) {
 }
 static void comm_free_host_words(void* p) {
     if (!p) return;
+#ifdef _WIN32
+    cudaFreeHost(p);
+#else
     cudaHostUnregister(p);
     free(p);
+#endif
 }
 void* comm_host_alloc(size_t bytes, int node) { return comm_host_words(bytes, node); }
 void comm_host_free(void* p) { comm_free_host_words(p); }
