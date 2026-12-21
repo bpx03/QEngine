@@ -31,9 +31,9 @@ def kl_div(ref_logits: np.ndarray, test_logits: np.ndarray) -> float:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ref", default="/mnt/infer/QEngine-glimmer/build_glimmer/ref_golden.npz")
-    ap.add_argument("--dump-dir", default="/mnt/infer/QEngine-glimmer/build_glimmer/gpu_dump")
-    ap.add_argument("--model", default="/mnt/infer/models/muse-glimmer-1.5-30b-int4")
+    ap.add_argument("--ref", default="build/glimmer_ref.npz")
+    ap.add_argument("--dump-dir", default="build/glimmer_dump")
+    ap.add_argument("--model", required=True, help="Path to Muse Glimmer 1.5 checkpoint directory")
     args = ap.parse_args()
 
     ref = np.load(args.ref)

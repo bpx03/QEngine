@@ -127,8 +127,9 @@ def test_stop_spans_and_answer_start():
 
 
 def test_tool_tier_and_logprob_track():
-    tok_path = "/mnt/infer/models/muse-glimmer-1.5-30b-int4/tokenizer.json"
-    if not os.path.exists(tok_path):
+    model_dir = os.environ.get("QE_GLIMMER_MODEL", "")
+    tok_path = os.path.join(model_dir, "tokenizer.json") if model_dir else ""
+    if not tok_path or not os.path.exists(tok_path):
         return
     from tokenizers import Tokenizer
     tok = Tokenizer.from_file(tok_path)

@@ -33,7 +33,7 @@ void write_bin(const std::string& path, const float* data, size_t count) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string model_dir = "/mnt/infer/models/muse-glimmer-1.5-30b-int4";
+    std::string model_dir;
     std::string draft_dir;
     std::string devices_str;
     std::string ids_str = "200000,954,7963,323,11698,373";  // "<bos>The capital of France is"
@@ -64,10 +64,17 @@ int main(int argc, char** argv) {
         else if (a == "--bench-reps") bench_reps = std::stoi(next());
         else if (a == "--profile") do_profile = true;
         else if (a == "--temp") temp = std::stof(next());
-        else {
+        else if (a == "-h" || a == "--help") {
+            fprintf(stderr, "usage: glimmer_run --model <dir> [--devices 0,1] [--draft <dir>] [--draft-block 8] [--max-ctx 16384] [--gen 32]\n");
+            return 0;
+        } else {
             fprintf(stderr, "unknown arg: %s\n", a.c_str());
             return 2;
         }
+    }
+    if (model_dir.empty()) {
+        fprintf(stderr, "error: --model <dir> is required\n");
+        return 2;
     }
 
     auto devs = devices_str.empty() ? std::vector<int>{} : parse_csv_ints(devices_str);

@@ -250,12 +250,12 @@ def forward_once(
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="/mnt/infer/models/muse-glimmer-1.5-30b-int4")
+    ap.add_argument("--model", required=True, help="Path to Muse Glimmer 1.5 checkpoint directory")
     ap.add_argument("--prompt", default="The capital of France is")
     ap.add_argument("--ids", default="", help="Comma-separated token IDs instead of --prompt")
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--int8-act", action="store_true")
-    ap.add_argument("--out", default="/mnt/infer/QEngine-glimmer/build_glimmer/ref_golden.npz")
+    ap.add_argument("--out", default="build/glimmer_ref.npz")
     args = ap.parse_args()
 
     cfg = json.load(open(os.path.join(args.model, "config.json")))
