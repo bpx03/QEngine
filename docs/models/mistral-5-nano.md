@@ -193,6 +193,8 @@ The [common settings](../advanced.md#common-settings) apply (`--max-ctx`, `--rea
 | `M5_LOOKUP` | `1` | lookup drafts beside the MTP drafts; `0`: off |
 | `QE_RESERVE_GB` | `0.75` GiB per card, `1.25` on a card that drives a display | GB each card keeps free beside the K/V pool; one value or one per card, e.g. `0.8,2,0.8` |
 | `QE_KV_ARCHIVE_GB` | by host RAM, at least `128` where it fits | host RAM for idle conversations, in GiB; `0` = off |
+| `M5_ARCHIVE_MIN_TOKENS` | `0` | skip archiving conversations whose tail past their system prefix is shorter than this (e.g. `4096` to keep short one-shots from churning long sessions; shared system prefixes stay cached) |
+| `M5_ARCHIVE_THP` | `1` | `1`: `MADV_HUGEPAGE` on archive blobs; `0`: 4 KB pages (avoids THP compaction stalls) |
 | `QE_VISION_WAIT_S` | `600` | how long an image request waits for free pool pages before HTTP 503 |
 | `QE_VISION_DTYPE` | `bf16` | `fp32`: encoder in fp32 |
 

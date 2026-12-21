@@ -147,6 +147,8 @@ size_t Handle::new_bytes(const Slot& x, int n) const { return e->kv_bytes() / KV
 // The state after the rows so far, by a copy in other pages of the pool, so that the conversation goes on at once. Left out where the pool or the host has no room
 void Handle::keep(Slot& x, Saved::Kind kind) {
     const int at = e->next_pos(x.id);
+    const int sys = x.system >= CK_MIN ? x.system : 0;
+    if (kind != Saved::system && skip_archive(archive_min, at, sys)) return;
     if (!ar->on() || at < 32 || !ar->fits(e->state_bytes() + (kind == Saved::system ? new_bytes(x, at) : 0))) return;
     Job j;
     { std::lock_guard<std::mutex> l(mu); if (!pool.take_st(j.pages.st)) return; j.pages.on = true; }
@@ -249,7 +251,13 @@ void Handle::finish(Slot& x) {
     const bool good = x.fault.empty() || x.fault.rfind("KV pool full", 0) == 0;
     const int n = x.pages.on ? e->next_pos(x.id) : 0;
     if (!good && x.from) ar->drop(x.from);                 // perhaps what it started from is broken: the next try computes everything
-    if (good && ar->on() && n >= 32 && n > x.reused && e->alive(x.id)) {
+    const int sys = x.system >= CK_MIN ? x.system : 0;
+    const bool skip_short = skip_archive(archive_min, n, sys);
+    if (good && ar->on() && n >= 32 && n > x.reused && e->alive(x.id) && skip_short) {
+        static const bool log = getenv("M5_CACHE_LOG");
+        if (log) fprintf(stderr, "mistral5: slot %d: skipped archive (%d tokens, %d past system < M5_ARCHIVE_MIN_TOKENS=%d)\n", x.id, n, std::max(0, n - sys), archive_min);
+    }
+    if (good && ar->on() && n >= 32 && n > x.reused && e->alive(x.id) && !skip_short) {
         const bool exact = x.state == Slot::prompt || (x.ended && x.q.empty());   // else the engine is ahead of the text that the client has, and a state before it is needed
         if (exact) std::erase_if(x.saved, [&](const Saved& q) { return q.kind == Saved::reply; });
         const bool last = x.saved.empty() || (exact && x.saved.back().pos < n);   // the state as it is now, too

@@ -134,9 +134,15 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
             fprintf(stderr, "%s\n", hb::line(in, o).c_str());
             if (!(a && *a)) arch_gib = o.archive / 1073741824.;
         }
+        if (const char* t = getenv("M5_ARCHIVE_MIN_TOKENS"); t && *t) h->archive_min = std::max(0, atoi(t));   // skip archiving conversations shorter than N tokens past their system prefix (0: archive all)
         h->ar = std::make_unique<Archive>(arch_gib);
-        fprintf(stderr, "mistral5: K/V pool of %lld tokens for all slots, archive of at most %.1f GiB in host memory%s\n", h->pool.tokens(), arch_gib,
-                a && *a ? " (QE_KV_ARCHIVE_GB)" : " (host-RAM plan)");
+        char arch_note[96] = "";
+        if (h->archive_min > 0 || !archive_thp())
+            snprintf(arch_note, sizeof arch_note, "%s%s%s",
+                     h->archive_min > 0 ? (", min tail " + std::to_string(h->archive_min) + " tok").c_str() : "",
+                     !archive_thp() ? ", THP off" : "", "");
+        fprintf(stderr, "mistral5: K/V pool of %lld tokens for all slots, archive of at most %.1f GiB in host memory%s%s\n", h->pool.tokens(), arch_gib,
+                a && *a ? " (QE_KV_ARCHIVE_GB)" : " (host-RAM plan)", arch_note);
         h->th = std::thread([p = h.get()] { p->loop(); }), h->th2 = std::thread([p = h.get()] { p->copier(); });
         return h.release();
     } catch (const std::exception& x) {

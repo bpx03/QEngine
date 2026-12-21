@@ -1337,6 +1337,8 @@ The [model page's settings table](models/mistral-5-nano.md#settings) has the set
 | `QE_RESERVE_GB` | `0.75` GiB per card, `1.25` on a card that drives a display | GB each card keeps free beside the K/V pool; one value or one per card, e.g. `0.8,2,0.8` |
 | `M5_LOOKUP` | `1` | lookup drafts beside the MTP drafts: where the reply repeats text from earlier in the conversation (file edits, quoted code), the words that followed there are proposed as drafts; `0`: off |
 | `QE_KV_ARCHIVE_GB` | set by the host's RAM, at least `128` where that fits ([archive size](#archive-default)) | host RAM for idle conversations, in GiB; kept below `MemAvailable` minus a margin while it fills; `0` = off (nothing is reused) |
+| `M5_ARCHIVE_MIN_TOKENS` | `0` | skip archiving finished conversations (and mid-request non-system state checkpoints) whose tail past their shared system prefix (`>= 512` tok) is shorter than N tokens; `0` archives all conversations (`>= 32` tok). Shared system prefixes and parked replies stay independent |
+| `M5_ARCHIVE_THP` | `1` | `1`: `MADV_HUGEPAGE` on host-RAM archive blobs; `0`: 4 KB pages (avoids THP compaction stalls) |
 | `QE_VISION_WAIT_S` | `600` | `--vision 1`: how long an image request waits for free pool pages for its encode before HTTP 503 |
 | `QE_VISION_DTYPE` | `bf16` | `--vision 1`: `fp32` computes the image encoder in fp32 (about 4.5 times slower; the tested answers had the same facts) |
 | `M5_CACHE_LOG` | off | `1`: one log line per conversation saved to or restored from the archive |

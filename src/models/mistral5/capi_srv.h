@@ -107,6 +107,7 @@ struct Handle {
     std::thread th;
     KvPool pool;                       // under mu
     std::unique_ptr<Archive> ar;
+    int archive_min = 0;               // M5_ARCHIVE_MIN_TOKENS (0: archive all >= 32 tok; > 0: skip shorter tails past system prefix)
     std::deque<Job> copies; int pending = 0; std::condition_variable copy_work; std::thread th2;
     int lend_card = -1; bool owed = false;   // qe_vram_lend: the card of the pages lent (pool.lent()); owed: given back by the borrower, the driver had no memory to map them again yet
     bool take_back();                  // owed pages mapped again and into the pool; false: not yet (on the worker)

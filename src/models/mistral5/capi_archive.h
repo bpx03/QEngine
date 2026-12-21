@@ -21,7 +21,20 @@
 
 namespace m5 {
 
-struct HostBlob {                      // pageable memory; huge pages, as the first write would else cost more than the copy
+inline bool archive_thp() {
+    static const bool on = [] {
+        const char* t = std::getenv("M5_ARCHIVE_THP");   // 1 (default): MADV_HUGEPAGE on archive blobs; 0: 4 KB pages (avoids THP compaction stalls)
+        return !(t && *t && std::atoi(t) == 0);
+    }();
+    return on;
+}
+// M5_ARCHIVE_MIN_TOKENS (> 0): skip archiving finished conversations whose tail past their system prefix is shorter than this (shared system entries and parked replies stay independent)
+inline bool skip_archive(int min_tokens, int tokens, int sys_tokens) {
+    const int tail = tokens > sys_tokens ? tokens - sys_tokens : 0;
+    return min_tokens > 0 && tail < min_tokens;
+}
+
+struct HostBlob {                      // pageable memory; huge pages unless M5_ARCHIVE_THP=0
     char* p = nullptr; size_t size = 0, bytes = 0;   // mapped; written
     static std::atomic<long long>& held() { static std::atomic<long long> v{0}; return v; }        // written bytes of all blobs
     static std::atomic<long long>& due() { static std::atomic<long long> v{0}; return v; }         // of those, the ones that are still to be written: the host does not show them as used yet
@@ -29,7 +42,7 @@ struct HostBlob {                      // pageable memory; huge pages, as the fi
     HostBlob(size_t size_, size_t bytes_) : size(size_), bytes(bytes_) {
         void* q = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (q == MAP_FAILED) throw std::bad_alloc();
-        madvise(q, size, MADV_HUGEPAGE);
+        if (archive_thp()) madvise(q, size, MADV_HUGEPAGE);
         p = (char*)q, late = true, held() += bytes, due() += bytes, qe_hostmem::charged() += bytes;
     }
     void written() { if (late) late = false, due() -= bytes; }
