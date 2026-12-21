@@ -5,6 +5,15 @@
 [Quick start](#quick-start) · [Supported models](#supported-models) · [Configuration](#configuration) · [Usage
 examples](#usage-examples) · [Documentation](#documentation) · [Buy me a coffee](https://buymeacoffee.com/bpx03)
 
+<p align="center">
+  <a href="https://buymeacoffee.com/bpx03"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy me a coffee" height="60"></a>
+  <br>
+  <sub>Built and tested on one home machine. If QEngine helps you, a coffee keeps it going.</sub>
+  <br><br>
+  <sub><b>🏆 Hall of Fame</b>: thank you to everyone who supports QEngine<br>
+  Hazelhof, bolhaskutya, Predictor Andrzej (also known as Jensen Huang and Sam Altman), HenryK, paul, voidwalker, eddietheengineer, Jun, L2892, shaxs, florett</sub>
+</p>
+
 QEngine is an inference server for large language models on consumer NVIDIA GPUs (RTX 3000, 4000 and 5000 series), for
 Linux and Windows.
 
@@ -360,13 +369,12 @@ request needs, and [AGENTS.md](AGENTS.md) maps the source code.
 
 ## Support
 
-QEngine is developed and tested on one machine with three RTX 3090 cards. Donations through
-[Buy me a coffee](https://buymeacoffee.com/bpx03) pay for power, disks and memory.
+<p align="center"><a href="https://buymeacoffee.com/bpx03"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy me a coffee" height="50"></a></p>
 
-### Hall of Fame
-
-Thanks to everyone who supports QEngine: Hazelhof, bolhaskutya, Predictor Andrzej (also known as Jensen Huang and Sam
-Altman), HenryK, paul, voidwalker, eddietheengineer, Jun, L2892, shaxs, florett.
+QEngine is built and tested on one machine at home, and every release goes through long benchmark, quality and
+stress runs before it ships. If it saves you money or lets you run something you couldn't before, you can
+[buy me a coffee](https://buymeacoffee.com/bpx03). It pays for power, disks and memory for new models, and the time
+it takes to fix the bugs you report. Bug reports and benchmark results from your own hardware help just as much.
 
 ## License
 
