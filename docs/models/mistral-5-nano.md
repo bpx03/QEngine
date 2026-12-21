@@ -101,8 +101,11 @@ Two 24 GB cards work too, with or without P2P. They need their own build (`NG=2 
 image carries both builds (`-e QE_GPUS=0,2`).
 
 Two cards cannot hold all the experts, so the least-used experts of each layer stay in host RAM and the cards read them
-over PCIe. Which ones is fixed: they were picked from how often the model routes to each expert over a mix of code,
-JSON, agent turns, prose in two languages and reasoning. How many follows the free VRAM: each card keeps 4 GiB beside the
+over PCIe. Initial placement uses `moe_heat.h` (routing frequency over a mix of code, JSON, agent turns, prose and
+reasoning); opt-in **online dynamic hot-expert promotion (`M5_PROMOTE=1`, default off)** tracks live routing counts on GPU
+and symmetrically swaps hot host-RAM experts into VRAM (weights, INT8 prefill scales, router rows, and biases together,
+zero decode overhead and CUDA-graph safe) so specialized domains, codebases, and non-English languages adapt automatically.
+How many experts stay in host RAM follows the free VRAM: each card keeps 4 GiB beside the
 K/V pool (`M5_COLD_KEEP_GB`), which put 38 % of the experts in host RAM here
 (8.4 GiB per card; in the original mode 41 %, 9.2 GiB per card). About 10 % of the expert reads of a generated token then come from host RAM. Everything
 else works as on three cards: tools, images, MTP drafts, `M5_KV=ram`, both modes; only `M5_KV=copy` needs three cards.
@@ -191,6 +194,7 @@ The [common settings](../advanced.md#common-settings) apply (`--max-ctx`, `--rea
 | `M5_KV` | `split` | `split`: K/V rows split over the cards; `copy`: a full copy on every card; `ram`: K/V rows in host RAM ([above](#context-and-memory)) |
 | `M5_SLOTS` | `32` | conversations served at once (1-32); more wait in the queue |
 | `M5_LOOKUP` | `1` | lookup drafts beside the MTP drafts; `0`: off |
+| `M5_PROMOTE` | `0` | opt-in online dynamic hot-expert promotion when experts spill to host RAM (2 cards); `0`: static `moe_heat.h`; `1`: on (`M5_PROMOTE_EVERY`, `M5_PROMOTE_MAX`, `M5_PROMOTE_MARGIN`, `M5_PROMOTE_LOG`) |
 | `QE_RESERVE_GB` | `0.75` GiB per card, `1.25` on a card that drives a display | GB each card keeps free beside the K/V pool; one value or one per card, e.g. `0.8,2,0.8` |
 | `QE_KV_ARCHIVE_GB` | by host RAM, at least `128` where it fits | host RAM for idle conversations, in GiB; `0` = off |
 | `QE_VISION_WAIT_S` | `600` | how long an image request waits for free pool pages before HTTP 503 |

@@ -117,7 +117,7 @@ void Engine::Impl::launch_block(Card& c, int b, int cap) {
         e2.estride = l.ew2.bytes(), e2.xstride = Er * 2;
         be = (double)TOPK * R;
         up = gemv(l.up, c.latn + LATR * r, LAT, c.pup, RS, c.ssl, LAT);
-        gat = Gather<>{{ex(RB1), c.yrd, l.bias, c.lat, c.ids, c.ew, c.kmin, c.kscale}};
+        gat = Gather<>{{ex(RB1), c.yrd, l.bias, c.lat, c.ids, c.ew, c.kmin, c.kscale, (!c.pass && r == 0) ? l.hits : nullptr}};
         lat = LatAr{{ex(RB2), c.w2p, l.lnw, c.latn, c.ssl}};
     }
     if (k.ffn) s1 = gemv(l.s1, c.x1, RS, c.as, ASS, c.ss1, H), s2 = gemv(l.s2, c.as, ASS, c.psh, NPS * RS, nullptr, 1), s1.fq = s2.fq = fq, s2.w = l.s2c;

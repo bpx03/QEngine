@@ -1333,6 +1333,11 @@ The [model page's settings table](models/mistral-5-nano.md#settings) has the set
 | `M5_KV_CACHE_ROWS` | `32768` | `M5_KV=ram`: K/V rows per layer that each card keeps in its cache (at least 256); fewer leave more VRAM for the pool and read more rows from host RAM |
 | `M5_COLD` | two cards: what VRAM needs; three: `0` | routed experts per layer kept in host RAM, the least used first; the cards read them over PCIe. Unset on two cards: as many as needed to keep `M5_COLD_KEEP_GB` free. Unset on three cards: `0`, but when another program holds so much VRAM that not even a 4,096-token context fits, the server starts with the two-card rule instead (a WARNING line says so; decode speed in this fallback is not measured) |
 | `M5_COLD_KEEP_GB` | `4` | two cards (and three cards in that fallback): GiB each card keeps free after loading the experts, for the K/V pool and buffers. More gives a longer context and puts more experts in host RAM |
+| `M5_PROMOTE` | `0` | opt-in online dynamic hot-expert promotion when experts spill to host RAM (`1`: on; `0`: static `moe_heat.h`). Tracks live GPU routing counts and symmetrically swaps hot host-RAM experts into VRAM across weights, INT8 prefill scales, router rows and biases (zero decode indirection, CUDA-graph safe, same output) |
+| `M5_PROMOTE_EVERY` | `256` | `M5_PROMOTE=1`: decode tokens between promotion passes (prefill chunks of >= 64 tokens also trigger a pass) |
+| `M5_PROMOTE_MAX` | `32` | `M5_PROMOTE=1`: maximum expert swaps per MoE layer per promotion pass |
+| `M5_PROMOTE_MARGIN` | `2` | `M5_PROMOTE=1`: minimum hit advantage (`hits[cold] > hits[hot] + margin`) required to swap |
+| `M5_PROMOTE_LOG` | `0` | `M5_PROMOTE=1`: log each promotion pass, elapsed ms, and live VRAM hot-expert hit rate |
 | `M5_SLOTS` | `32` | conversations served at once (1-32); more wait in the queue. A slot holds pool pages only while its request runs  (`QE_MAX_SEQS` sets it too) |
 | `QE_RESERVE_GB` | `0.75` GiB per card, `1.25` on a card that drives a display | GB each card keeps free beside the K/V pool; one value or one per card, e.g. `0.8,2,0.8` |
 | `M5_LOOKUP` | `1` | lookup drafts beside the MTP drafts: where the reply repeats text from earlier in the conversation (file edits, quoted code), the words that followed there are proposed as drafts; `0`: off |

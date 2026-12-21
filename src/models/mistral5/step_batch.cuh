@@ -340,8 +340,10 @@ std::vector<BatchOut> Engine::batch_step(int depth, const std::function<void(con
         }
     }
     std::vector<int> ended;
-    for (auto& w : out) if (w.end) ended.push_back(w.seq);
+    int step_toks = 0;
+    for (auto& w : out) { step_toks += (int)w.toks.size(); if (w.end) ended.push_back(w.seq); }
     for (int s : ended) batch_drop(s);
+    e.maybe_promote(step_toks);
     b.st.secs += now_s() - t0;
     return out;
 }

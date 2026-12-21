@@ -13,6 +13,7 @@ FFN (28 MoE with a shared expert, 4 dense, 8 none). Three residual streams; rout
 | `engine.h` | model constants, `Config`, the `Engine` API used by `main.cpp` |
 | `state.cuh` | block pattern, split over the cards, `Layer`, `Card`, `Engine::Impl` |
 | `load.cuh` | safetensors, slices, repack; only `load_experts` knows how w1 / w2 are stored |
+| `promote.cuh` | online dynamic hot-expert promotion (`M5_PROMOTE`): GPU routing counters + symmetrical VRAM/host expert+router swaps |
 | `step_launch.cuh` | jobs of a launch, launch order |
 | `step_rows.cuh` | steps of several rows: `rows_block`, `Engine::step`, `commit` |
 | `step_plan.h` | no CUDA: row places, commit lists, times for the choice of drafts |
@@ -64,6 +65,8 @@ Not used: config, tier, sample, steer.
   (`poll1`), 4 head groups (`NGRP`), a state in 7 pages of 5 layers.
 - Cold experts (`load.cuh`, `--cold`): experts, gate rows, bias in `moe_heat.h` order (router ids are places in it); loaded last, a VMM range
   per tensor, its tail in host memory. 3 cards: off.
+- Online hot-expert promotion (`promote.cuh`, `M5_PROMOTE=1`): counts live expert hits on card 0 in `Gather` and `k_pf_plan`, then periodically
+  swaps hot host-RAM experts with cool VRAM experts symmetrically across `ew1`, `ew2`, `lo1`, `lo2`, `rd`, `bias`, and `perm_ids` (graph-safe, zero decode overhead; disabled under `weight_watch`).
 - Not on 2 cards: `--kv copy`; `--profile`, `--fault` assume 3.
 
 ## Without P2P

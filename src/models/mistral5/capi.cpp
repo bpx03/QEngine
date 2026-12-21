@@ -46,6 +46,11 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
             throw std::runtime_error(NG == 3 ? "mistral5: this build runs on exactly three cards, --devices 0,1,2; choose and order them with CUDA_VISIBLE_DEVICES (2 cards: build_mistral5_2)"
                                              : "mistral5: this build runs on exactly two cards, --devices 0,1; choose and order them with CUDA_VISIBLE_DEVICES (3 cards: build_mistral5)");
         if (const char* t = getenv("M5_COLD"); t && *t) c.cold = atoi(t);   // routed experts per MoE layer in host RAM (the least routed); unset: 3 cards none, 2 cards what VRAM needs
+        if (const char* t = getenv("M5_PROMOTE"); t && *t) c.promote = atoi(t) != 0;   // online dynamic hot-expert promotion when cold experts exist (0, off by default; 1: on)
+        if (const char* t = getenv("M5_PROMOTE_EVERY"); t && *t) c.promote_every = std::max(16, atoi(t));   // decode tokens between promotion passes (256)
+        if (const char* t = getenv("M5_PROMOTE_MAX"); t && *t) c.promote_max = std::clamp(atoi(t), 1, NEXP / 2);   // max swaps per MoE layer per pass (32)
+        if (const char* t = getenv("M5_PROMOTE_MARGIN"); t && *t) c.promote_margin = std::max(0, atoi(t));   // minimum hit advantage hits[cold] > hits[hot] + margin (2)
+        if (const char* t = getenv("M5_PROMOTE_LOG"); t && *t) c.promote_log = atoi(t) != 0;   // log promotion passes and VRAM hit rate (0)
         const char* g = getenv("M5_GDP");                  // int8 (default, the fast mode) or bf16 (the original mode): how the projections of the recurrent layers are stored
         if (g && *g) {
             if (strcmp(g, "int8") && strcmp(g, "bf16")) throw std::runtime_error("mistral5: M5_GDP must be int8 or bf16");

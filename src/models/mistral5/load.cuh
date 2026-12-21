@@ -145,7 +145,11 @@ void Engine::Impl::load_card(const SafeTensors& st, int r) {
         const int mi = li < 0 ? -1 : nmoe++;
         const unsigned short* pm = heat && mi >= 0 ? HEAT[mi] : nullptr;
         MCHECK(mi < HEAT_LAYERS, "MoE layer %d: moe_heat.h has %d", mi, HEAT_LAYERS);
-        if (r == 0 && li >= 0) { MCHECK(li < 64, "block %d", li); heat_ids[li] = pm; }
+        if (r == 0 && li >= 0) {
+            MCHECK(li < 64, "block %d", li);
+            if (pm) { for (int e = 0; e < NEXP; e++) perm_ids[li][e] = pm[e]; has_perm[li] = true; }
+            else { for (int e = 0; e < NEXP; e++) perm_ids[li][e] = (unsigned short)e; has_perm[li] = false; }
+        }
         l.rd = mat(BF, 0, RTR[r] + LATR, 96);
         if (!pm) put(l.rd, 0, f + "gate", NEXP, H, RTR0[r], RTR[r], 0);
         else {                                                         // the gate rows of this card's places

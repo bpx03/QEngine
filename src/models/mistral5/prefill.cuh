@@ -775,7 +775,7 @@ struct Engine::Impl::Prefill {
             for (int g = 0; g < NG; g++) q.y[g] = p.ry[g] + (u64)n.t0 * RTR[g], q.z[g] = p.rz[g] + (u64)n.t0 * LATR;
             q.bias = L.bias, q.kmin = k.kmin, q.kscale = k.kscale, q.lat = lat, q.ids = ids, q.ew = ew, q.lat8 = i8 ? (char*)lat : nullptr, q.ls = ls, q.T = T;
             k_pf_route<<<grid(T, 8), 256, 0, k.s>>>(q);
-            k_pf_plan<<<1, 1024, 0, k.s>>>(ids, ew, N, row, w, inv, ul, nu);
+            k_pf_plan<<<1, 1024, 0, k.s>>>(ids, ew, N, row, w, inv, ul, nu, r == 0 ? L.hits : nullptr);
             ok();
             mark(r, 0, "route");
             PfG g1 = mk(L.ew1, lat, LAT, 0, a1, ER[r]), g2 = mk(L.ew2, a1, ER[r], 0, o2, LAT);
@@ -1048,6 +1048,7 @@ double Engine::prefill_prompts(const std::vector<std::vector<int>>& prompts) {
     for (Card& c : e.c) { c.use(); e.sync_ctl(c, pos0, tok0, nf); CU(cudaDeviceSynchronize()); }
     e.pos = k;
     e.spos.assign(e.cfg.seqs, k);
+    e.maybe_promote(k * (int)prompts.size(), k >= 64);
     if (e.pf->prof) e.pf->report(s);
     return s;
 }
@@ -1063,6 +1064,7 @@ double Engine::prefill_each(const std::vector<std::vector<int>>& prompts) {
     }
     for (Card& c : e.c) { c.use(); e.sync_ctl(c, pos0, tok0, nf); CU(cudaDeviceSynchronize()); }
     e.apart = true;
+    e.maybe_promote(0, true);
     return s;
 }
 double Engine::prefill_more(int seq, const int* toks, int n, int next) {
@@ -1074,6 +1076,7 @@ double Engine::prefill_more(int seq, const int* toks, int n, int next) {
     try { t = prefill(seq, std::vector<int>(toks, toks + n), pos, next); }
     catch (...) { e.sbad[seq] = bad_at(0, 0); throw; }       // its state is neither the old nor the new one
     e.spos[seq] = pos + n;
+    e.maybe_promote(n, n >= 64);
     return t;
 }
 std::vector<unsigned> Engine::prefill_multi(const std::vector<Piece>& v) {
@@ -1107,10 +1110,12 @@ std::vector<unsigned> Engine::prefill_multi(const std::vector<Piece>& v) {
         c.use();
         for (size_t i = 0; i < sg.size(); i++) { unsigned x; CU(cudaMemcpy(&x, &c.ctl->bad[sg[i].row], 4, cudaMemcpyDeviceToHost)); if (!bad[i]) bad[i] = x; }
     }
+    int tot_pf = 0;
     for (size_t i = 0; i < sg.size(); i++) {
         if (bad[i]) e.sbad[sg[i].row] = bad[i];          // its state is neither the old nor the new one
-        else e.spos[sg[i].row] += sg[i].T;
+        else e.spos[sg[i].row] += sg[i].T, tot_pf += sg[i].T;
     }
+    e.maybe_promote(tot_pf, tot_pf >= 64);
     return bad;
 }
 int Engine::prefill_room() const { return m->pf ? m->pf->room() : 0; }

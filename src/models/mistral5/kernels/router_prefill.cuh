@@ -74,14 +74,17 @@ __global__ void k_pf_route(const __grid_constant__ PfRouteP p) {   // a warp per
     if (lane < TOPK) p.ids[n * TOPK + lane] = id[lane], p.ew[n * TOPK + lane] = w[lane] / s * RSCALE;
 }
 // one block: entries (token, k) into expert order; the order inside an expert does not matter to any result
-__global__ void __launch_bounds__(1024) k_pf_plan(const int* ids, const float* ew, int n, int* row, float* w, int* inv, int* ul, int* nu) {
+__global__ void __launch_bounds__(1024) k_pf_plan(const int* ids, const float* ew, int n, int* row, float* w, int* inv, int* ul, int* nu, unsigned* hits = nullptr) {
     __shared__ int cnt[NEXP], off[NEXP], un[NEXP];
     const int t = threadIdx.x;
     if (t < NEXP) cnt[t] = 0;
     __syncthreads();
     for (int i = t; i < n; i += 1024) atomicAdd(&cnt[ids[i]], 1);
     __syncthreads();
-    if (t < NEXP) off[t] = cnt[t], un[t] = (cnt[t] + PF_TOK - 1) / PF_TOK;
+    if (t < NEXP) {
+        if (hits && cnt[t]) atomicAdd(&hits[t], (unsigned)cnt[t]);
+        off[t] = cnt[t], un[t] = (cnt[t] + PF_TOK - 1) / PF_TOK;
+    }
     for (int o = 1; o < NEXP; o <<= 1) {                 // inclusive prefix sums
         __syncthreads();
         int a = 0, b = 0;

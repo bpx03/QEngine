@@ -52,7 +52,7 @@ void Engine::Impl::rows_block(Card& c, int b, int cap) {
         e1 = mat(l.ew1, c.lat, LAT, nullptr, 0, nullptr, 1), e2 = mat(l.ew2, nullptr, 0, c.w2p, W2S, nullptr, 1);
         e1.ew = c.ew, e1.rpe = Er, e1.estride = l.ew1.bytes(), e2.estride = l.ew2.bytes();
         up = mat(l.up, c.latn + LATR * r, LAT, c.pup, RS, c.ssl, LAT);
-        gat = {{ex(RB1), c.yrd, l.bias, c.lat, c.ids, c.ew, c.kmin, c.kscale}};
+        gat = {{ex(RB1), c.yrd, l.bias, c.lat, c.ids, c.ew, c.kmin, c.kscale, (!c.pass && r == 0) ? l.hits : nullptr}};
         lat = LatAr{{ex(RB2), c.w2p, l.lnw, c.latn, c.ssl}};
     }
     if (k.ffn) s1 = mat(l.s1, c.x1, RS, nullptr, 0, c.ss1, H), s2 = mat(l.s2, nullptr, 0, c.psh, NPS * RS, nullptr, 1), s2.w = l.s2c;

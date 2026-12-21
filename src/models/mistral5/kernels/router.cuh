@@ -1,7 +1,7 @@
 // Router: gather the cards' router rows and latents, top 10 of 512, expert weights. Piece of kernels.cuh.
 // Selection by sigmoid(logit) + bias, weights sigmoid / sum * 3.16 without the bias. The key is taken in fixed point: 23
 // bits over the model's key range (2.4e-7 steps) and the index below them, so ties go to the lowest id. One block.
-struct GatherP { Ex e; const float* y; const float* bias; bf16* lat; int* ids; float* ew; float kmin, kscale; };
+struct GatherP { Ex e; const float* y; const float* bias; bf16* lat; int* ids; float* ew; float kmin, kscale; unsigned* hits = nullptr; };
 template <bool HALF = false, int POOL = 6320> struct Gather {   // HALF: the latents in fp16 and fragment order, as ExS reads them
     GatherP p;
     DI void run(int, int row, u64* pr) const {
@@ -102,7 +102,10 @@ template <bool HALF = false, int POOL = 6320> struct Gather {   // HALF: the lat
         if (warp == 0) {
             const float v = lane < TOPK ? 1.f / (1.f + expf(-sc[id10[lane]])) : 0.f;
             const float s = wsum(v);
-            if (lane < TOPK) p.ids[row * ISS + lane] = id10[lane], p.ew[row * ISS + lane] = v / s * RSCALE;
+            if (lane < TOPK) {
+                p.ids[row * ISS + lane] = id10[lane], p.ew[row * ISS + lane] = v / s * RSCALE;
+                if (p.hits) atomicAdd(&p.hits[id10[lane]], 1u);
+            }
         }
     }
 };

@@ -84,6 +84,7 @@ static void par(int n, const std::function<void(int)>& f) {
 #include "kernels.cuh"
 #include "state.cuh"
 #include "load.cuh"
+#include "promote.cuh"
 #include "step_pool.cuh"
 #include "step_split.cuh"
 #include "step_launch.cuh"

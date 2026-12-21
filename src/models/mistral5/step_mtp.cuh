@@ -351,6 +351,7 @@ bool Engine::round(Gen& g) {
         tag = e.mtp_launch({}, g.seq, pos + j), g.st.passes++;
     }
     if (g.o.adapt && !(lk && lk->n)) dr.resize(dp.use);
+    e.maybe_promote(n - lost);
     return true;
 }
 

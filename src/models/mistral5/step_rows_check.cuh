@@ -328,6 +328,7 @@ void Engine::state_hash() {
 // Memory of the cards: a copy of all block weights in host memory (about 50 GB), later compared word by word. A cell that has changed before the copy shows in the hash, which is the same in every good run
 bool Engine::weight_watch(bool end) {
     Impl& e = *m;
+    if (!end) e.promo_blocked = true;
     static std::map<const char*, std::vector<char>> keep[NG];
     if (!end) for (auto& k : keep) k.clear();
     e.sync_all();

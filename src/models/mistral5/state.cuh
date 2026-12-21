@@ -46,6 +46,7 @@ struct Layer {
     unsigned char *lo1 = nullptr, *lo2 = nullptr;                                    // row scales of the experts for the INT8 prefill [512][rows]
     float *y = nullptr, *ydb = nullptr;                                              // GDP, steps with several rows: the rows of the last step until commit
     float* bias = nullptr; bf16* lnw = nullptr;                                      // router bias, latent norm
+    unsigned* hits = nullptr;                                                        // card 0: live expert routing counters [NEXP] (online hot-expert promotion)
     KvC kc;                           // Config::kv_ram: the layer's cache of K/V rows; kv then points into host memory
     float *S = nullptr, *hist = nullptr; int g = 0; char *kv = nullptr, *ik = nullptr;   // state of the sequences: its place in page 0 of the pool (kv_split.h, Pages); g: which page of a recurrent state
     Read mix, sc, ffn; Write wmix, wffn;
@@ -168,8 +169,18 @@ struct Engine::Impl {
     std::vector<std::vector<int>> pages; std::vector<std::array<int, SPG>> spages; int npages = 0;
     // Config::kv_ram (step_pool.cuh): pages of a state (1 without), the cards' host arrays of K/V rows, pages registered from 0 on, the start line
     int sr = 1; char* hkv[NG] = {}; int* kmap[NG] = {}; std::vector<char*> regs[NG]; u64 hlen = 0; int pinned = 0; std::mutex pin_mu; std::string ram_line;
-    const unsigned short* heat_ids[64] = {};   // block b: checkpoint id of each expert place (moe_heat.h) when the experts are in heat order, else null (places = ids)
-    int ck_id(int b, int place) const { return heat_ids[b] ? heat_ids[b][place] : place; }   // test output (--check, --taps) names checkpoint ids (review 8 N-L2)
+    std::array<unsigned short, NEXP> perm_ids[64] = {}; bool has_perm[64] = {};      // block b: checkpoint id of each expert place (initialized from moe_heat.h, updated by promote.cuh)
+    int ck_id(int b, int place) const { return has_perm[b] ? perm_ids[b][place] : place; }   // test output (--check, --taps) names checkpoint ids (review 8 N-L2)
+    int hot_vram = NEXP;                                                             // experts [0..hot_vram) are 100% VRAM-resident on all cards
+    char* promo_tmp[NG] = {};                                                        // reusable per-card expert swap scratch buffer
+    std::vector<bf16> rd_host[64];                                                   // host mirror of router gate rows [NEXP][H] (when hot_vram < NEXP)
+    std::array<float, NEXP> bias_host[64] = {};                                      // host mirror of router bias [NEXP]
+    std::array<unsigned, NEXP> hits_host[64] = {};                                   // host staging buffer for per-layer routing counters
+    bool promo_blocked = false;                                                      // disabled under weight_watch()
+    long long promo_toks = 0, promo_swaps = 0, promo_passes = 0;
+    void promo_init();
+    int promote_hot_experts(bool force = false);
+    void maybe_promote(int n_toks, bool force = false);
     bool ram_pin(int top);            // host rows of pages below top+1 registered (slabs of RAM_SLAB pages)
     int ram_unpin(int top);           // host rows above the slab of page top given back (no page there held, nothing in flight); pages released
     // the pool's VRAM per card: one address range (memory_vmm.h) mapped in chunks; chunks that lie wholly in pages lent to the vision encoder are given to the driver (step_pool.cuh, unmap_pages)

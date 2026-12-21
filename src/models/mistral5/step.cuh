@@ -77,6 +77,7 @@ Engine::Impl::Impl(const Config& x) : Impl(x, nullptr) {
     });
     if (cfg.mtp) par(NG, [&](int r) { c[r].use(), mtp_init(r); });
     load();
+    promo_init();
     if (cfg.mtp) par(NG, [&](int r) { c[r].use(), batch_init(r); });
     MCHECK(cfg.chunk >= 0 && cfg.chunk <= 65536, "chunk of 0..65536 rows");
     if (cfg.chunk) pf.reset(new Prefill(*this, cfg.chunk));
