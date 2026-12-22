@@ -576,9 +576,11 @@ class M5FlashEngine(SteeringMixin):
         return int(self.c.archive_stats()[0])
 
     def archive_more(self, budget=64 << 20):
-        return 0
+        # Return True (nothing left to archive) so Generator._loop sleeps on self.cv instead of spinning at 100% CPU!
+        return True
 
     def mem_guard(self):
+        self.c.archive_pressure()
         return None
 
     def mem_pressure(self):

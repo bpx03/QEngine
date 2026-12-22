@@ -286,7 +286,8 @@ def test_adapter_contract():
     assert eng.prefill_more(8, s3) is False
     eng.release(s3)
 
-    # 5. pool_info structure
+    # 5. pool_info structure & idle archive_more contract (must return True so Generator._loop sleeps!)
+    assert eng.archive_more() is True
     pi = eng.pool_info()
     assert pi["max_context"] == 4096 and "m5flash" in pi and pi["m5flash"]["engine"]["vram_slots"] == 6643
     print("PASS test_adapter_contract")

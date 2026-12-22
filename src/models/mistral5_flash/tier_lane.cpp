@@ -1835,6 +1835,7 @@ void lane_main(CpuLane* L, int tid) {
     const bool shared_cores = L->shared_cores;
     unsigned last = 0, last_pf = 0, last_pm = 0, last_pfm = 0;
     unsigned idle_spins = 0;
+    bool idle_sleeping = false;
     auto idle_t0 = std::chrono::steady_clock::now();
     std::vector<float> tmp_o;
     while (!L->quit.load(std::memory_order_relaxed)) {
@@ -1842,6 +1843,7 @@ void lane_main(CpuLane* L, int tid) {
         if (pms != last_pm) {
             last_pm = pms;
             idle_spins = 0;
+            idle_sleeping = false;
             run_pf_moe(L, tid, NT);
             if (tid == 0) L->pm_done.store(pms, std::memory_order_release);
             continue;
@@ -1850,6 +1852,7 @@ void lane_main(CpuLane* L, int tid) {
         if (pfms != last_pfm) {
             last_pfm = pfms;
             idle_spins = 0;
+            idle_sleeping = false;
             run_pf_merge(L->pfm_job, tid, NT);
             g_bar.wait();
             if (tid == 0) L->pfm_done.store(pfms, std::memory_order_release);
@@ -1859,6 +1862,7 @@ void lane_main(CpuLane* L, int tid) {
         if (ps != last_pf) {
             last_pf = ps;
             idle_spins = 0;
+            idle_sleeping = false;
             run_pf_reduce(L, L->pf_job, tid, NT);
             g_bar.wait();
             if (tid == 0) L->pf_done.store(ps, std::memory_order_release);
@@ -1872,8 +1876,11 @@ void lane_main(CpuLane* L, int tid) {
                     sched_yield();
                     idle_spins++;
                 } else {
-                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    std::this_thread::sleep_for(std::chrono::microseconds(200));
                 }
+            } else if (idle_sleeping) {
+                // Stay asleep once idle_t0 exceeded spin_us (avoid re-spinning 4096 pauses between sleeps -> ~0% idle CPU)
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
             } else {
                 if (idle_spins == 0) idle_t0 = std::chrono::steady_clock::now();
                 idle_spins++;
@@ -1881,7 +1888,8 @@ void lane_main(CpuLane* L, int tid) {
                     const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - idle_t0).count();
                     if (us >= spin_us) {
-                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                        idle_sleeping = true;
+                        std::this_thread::sleep_for(std::chrono::microseconds(200));
                         continue;
                     }
                 }
@@ -1892,6 +1900,7 @@ void lane_main(CpuLane* L, int tid) {
         std::atomic_thread_fence(std::memory_order_acquire);
         last = s;
         idle_spins = 0;
+        idle_sleeping = false;
         std::chrono::steady_clock::time_point t0;
         Shared& S = g_sh;
         if (tid == 0) {
