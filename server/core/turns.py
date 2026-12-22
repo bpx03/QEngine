@@ -11,9 +11,11 @@ WS = re.compile(r"\s+")
 
 
 _TC_BLOCK = re.compile(r"(<tool_call>)(.*?)(</tool_call>)", re.S)
+_TC_HY4_BLOCK = re.compile(r"(<tool_call:opensource>)(.*?)(</tool_call:opensource>)", re.S)
 _TC_XML = re.compile(r"\s*<function=([^>\n]+)>(.*)</function>\s*", re.S)
 _TC_XML_P = re.compile(r"\s*<parameter=([^>\n]+)>(.*?)</parameter>", re.S)
 _TC_GLM_P = re.compile(r"\s*<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>", re.S)
+_TC_HY4_P = re.compile(r"\s*<arg_key:opensource>(.*?)</arg_key:opensource>\s*<arg_value:opensource>(.*?)</arg_value:opensource>", re.S)
 
 
 def _canon_value(v):
@@ -53,6 +55,13 @@ def _canon_call(body):
         ps = _canon_params(_TC_XML_P.findall(m.group(2)), m.group(2), _TC_XML_P)
         return None if ps is None else (f"<function={m.group(1).strip()}>" +
                                         "".join(f"<parameter={k}>{v}</parameter>" for k, v in ps) + "</function>")
+    name, sep, rest = body.partition("<arg_key:opensource>")
+    if sep and "<" not in name:
+        rest = sep + rest
+        ps = _canon_params(_TC_HY4_P.findall(rest), rest, _TC_HY4_P)
+        return None if ps is None else (name.strip() +
+                                        "".join(f"<arg_key:opensource>{k}</arg_key:opensource><arg_value:opensource>{v}</arg_value:opensource>"
+                                                for k, v in ps))
     name, sep, rest = body.partition("<arg_key>")
     if sep and "<" not in name:
         rest = sep + rest
@@ -66,9 +75,11 @@ def canon_turn(text):
     """[i101-turnkey] An assistant turn's text with each tool call's arguments in a canonical order: a client that
     re-serializes `arguments` with its keys in another order sends back the same turn. Values are kept as written
     (a changed value, or "True" vs true, still differs). The text unchanged when any call does not parse."""
-    if "<tool_call>" not in text:
+    has_std = "<tool_call>" in text
+    has_hy4 = "<tool_call:opensource>" in text
+    if not has_std and not has_hy4:
         return text
-    out, bad = [], False
+    bad = False
 
     def sub(m):
         nonlocal bad
@@ -77,7 +88,9 @@ def canon_turn(text):
             bad = True
             return m.group(0)
         return m.group(1) + c + m.group(3)
-    out = _TC_BLOCK.sub(sub, text)
+    out = _TC_BLOCK.sub(sub, text) if has_std else text
+    if has_hy4 and not bad:
+        out = _TC_HY4_BLOCK.sub(sub, out)
     return text if bad else out
 
 

@@ -110,7 +110,7 @@ def start_log(args):
     path = logtee.default_path(args.served_name or "qengine") if lf == "auto" else os.path.expanduser(lf)
     version, build = version_info(args.engine_lib or env_str("QE_LIB"))
     env = " ".join(f"{k}={v}" for k, v in sorted(os.environ.items())
-                   if k.startswith(("QE_", "FLASH_", "CUDA_VISIBLE", "CUDA_MODULE")))
+                   if k.startswith(("QE_", "FLASH_", "HY4_", "CUDA_VISIBLE", "CUDA_MODULE")))
     header = (f"==== qengine server start: QEngine {version}, pid {os.getpid()}, build {build} ({os.path.realpath(ROOT)}), log {path}\n"
               f"argv: {' '.join(sys.argv)}\nenv: {env}")
     try:
@@ -159,7 +159,7 @@ def main():
     if args.profile.is_glm:  # GLM (round 18 fix of the master merge): only the assets step it had on its branch; the
         import assets          # 27B checkpoint-format check refused GLM's sharded checkpoint, DFlash2 / LSA are 27B-only
         assets.ensure(args.model)
-    elif getattr(args.profile, "is_dsv4", False):  # DSV4: GGUF weights, no assets
+    elif getattr(args.profile, "is_dsv4", False) or getattr(args.profile, "is_hy4", False):  # DSV4 / HY4: no 27B assets
         pass
     elif getattr(args.profile, "is_inkling", False):  # [ink-srv-capi] Inkling 2: its own checkpoint (+ mtp.safetensors), no assets
         pass
@@ -240,7 +240,7 @@ def main():
         # Flash-Next queues its files: wait for them (bounded: a hung disk must not hold the exit), then what a full archive
         # could not take before those writes let go of their memory
         flushed = gen.engine.disk_flush(DISK_FLUSH_S)
-        if flushed and "qe_disk_flush" in gen.engine.fns:
+        if flushed and ("qe_disk_flush" in gen.engine.fns or "hy4_disk_flush" in gen.engine.fns):
             gen.run_on_engine(gen.engine.persist)
             flushed = gen.engine.disk_flush(DISK_FLUSH_S)
         if not flushed:

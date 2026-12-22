@@ -59,7 +59,7 @@ _ALIASES = {  # old names that are an attribute of another module (or imported u
 }
 _OWNERS = {  # module -> the old app.py names it holds now
     'core.app': ('build_app', 'DISK_FLUSH_S', 'main', 'ready_line_of', 'start_log',),
-    'core.args': ('_c_atoi', 'dsv4_flags', 'given_flags', 'INK_CTX_MAX', 'ink_dense8_lines', 'inkling_devices',
+    'core.args': ('_c_atoi', 'dsv4_flags', 'given_flags', 'hy4_flags', 'INK_CTX_MAX', 'ink_dense8_lines', 'inkling_devices',
         'mixed_default', 'MIXED_MIN_GB', 'model_ctx_limit', 'parse_args', 'replica_count', 'replica_layout',
         'resolve_model_args', 'STATS_DEFAULT',),
     'core.detok': ('_BYTE_OF', '_BYTES', 'Detok', 'logprob_entry', 'logprob_entry_top', 'LpText', 'token_bytes',),
@@ -89,6 +89,7 @@ _OWNERS = {  # module -> the old app.py names it holds now
     'formats': ('parse_tool_calls', 'PARSER', 'tool_calls_or_text', 'TOOL_FORMAT',),
     'formats.dsml': ('DsmlParser', 'parse_tool_calls_dsml',),
     'formats.glm': ('parse_tool_calls_glm',),
+    'formats.hy4': ('Hy4Parser', 'parse_tool_calls_hy4',),
     'formats.qwen': ('_IDENT', '_repair_param_tags', '_TC_PARAM', '_TC_PARAM_NOGT', 'EMPTY_THINK', 'Parser',),
     'formats.template': ('_GenerationTag', 'Template',),
     'formats.tools': ('_canon_json', '_PY_FALSE', '_PY_NONE', '_PY_TRUE', '_schema_types', '_TOOL_HEAD',

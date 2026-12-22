@@ -29,6 +29,7 @@ Build only the models you run. `cmake --build build` without a target builds the
 
 ```bash
 bash src/models/dsv4/build.sh                     # DeepSeek-V4.1-Flash -> build_dsv4/
+bash src/models/hy4/build.sh                      # Tencent Hy4-flash   -> build_hy4/
 bash src/models/gptoss/build.sh                   # gpt-oss-120B        -> build_gptoss/
 OUT=build_srv bash src/models/inkling/build.sh    # Inkling-2-Mini      -> build_srv/
 bash src/models/mistral5/build.sh                 # Mistral 5 Nano      -> build_mistral5/

@@ -26,6 +26,7 @@ loads it through a C API. This file is the index for code work; read the AGENTS.
 | Inkling-2-Mini | `src/models/inkling` | `OUT=build_srv bash src/models/inkling/build.sh` | `build_srv/libqinkling.so`, `build_srv/ink_run` | 1 x 24 GB, sm_86 only |
 | gpt-oss-120B | `src/models/gptoss` | `bash src/models/gptoss/build.sh` | `build_gptoss/libqgptoss.so`, `build_gptoss/gptoss_run` | 3 x 24 GB, sm_86 (sm_89 untested) |
 | DeepSeek-V4.1-Flash | `src/models/dsv4` | `bash src/models/dsv4/build.sh` | `build_dsv4/libqdsv4.so`, `build_dsv4/dsv4_run` | 3 x 24 GB + about 170 GB host RAM, sm_86 / sm_89 |
+| Tencent Hy4-flash | `src/models/hy4` | `bash src/models/hy4/build.sh` | `build_hy4/libqhy4.so`, `build_hy4/hy4_run` | 2-12 x 24 GB (4 x 24 GB + 192 GB RAM sweet spot), sm_86 |
 | GLM-5.3-Flash | `src/models/glm` | `--target qglm` (Linux) | `build/libqglm.so` | 3 x 24 GB + about 192 GB host RAM |
 
 `--target X` means `cmake --build build --target X` after one `cmake -B build -G Ninja`. Requirements (CUDA Toolkit

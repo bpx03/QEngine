@@ -60,6 +60,15 @@ RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache \
     && if [ -f src/models/glm/engine.cu ] || [ -f src/glm/glm.cu ]; then T="$T qglm"; fi \
     && cmake --build build --target $T \
     && ccache -s
+# Tencent Hy4-flash engine (libqhy4.so, distro GCC 13, sm_86 code): built when the source tree has it;
+# the library lands in /src/hy4out (empty otherwise) so the runtime stage can copy the directory either way.
+RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir -p /src/hy4out \
+    && if [ -f src/models/hy4/CMakeLists.txt ]; then \
+         cmake --build build --target qhy4 && cp /src/build/libqhy4.so /src/hy4out/; \
+       elif [ -f src/models/hy4/build.sh ]; then \
+         PATH=/opt/ccache/bin:$PATH CU=/usr/local/cuda CXX=g++ OUT=/src/build_hy4 bash src/models/hy4/build.sh \
+         && cp /src/build_hy4/libqhy4.so /src/hy4out/; \
+       fi
 # DeepSeek-V4.1-Flash engine (libqdsv4.so, distro GCC 13, sm_86 code whatever CUDA_ARCHS says): built when the source
 # tree has it; the library lands in /src/dsv4out (empty otherwise) so the runtime stage can copy the directory either
 # way. Trees with src/models/dsv4/CMakeLists.txt: the CMake target qdsv4 in the build dir above (its own flags);
@@ -150,7 +159,7 @@ COPY tools/qengine_convert.py tools/import_checkpoint.py ./tools/
 COPY tools/dsv4/gguf_set.py ./tools/dsv4/
 RUN set -u; n=0; ok=0; failed=""; \
     for t in test_agents test_assets test_bg_rearm test_content_markers test_dsv4_card_arrays test_dsv4_gguf_set test_dsv4_qetop \
-             test_inkling_ctx test_inkling_pool_full test_inkling_toolcall \
+             test_hy4_format test_inkling_ctx test_inkling_pool_full test_inkling_toolcall \
              test_loop_guard test_lsa_map test_parser_chunks test_protect_ids test_qformats test_reasoning_effort \
              test_sched test_tool_arg_coerce test_tool_order test_toolcall_parse test_turn_key; do \
       n=$((n+1)); echo "=== $t"; \
@@ -208,11 +217,13 @@ COPY --from=build /src/inklingout/ ./build_srv/
 # Mistral 5 Nano engine (server default paths build_mistral5/libqmistral5.so, on two cards build_mistral5_2/); no cuBLAS
 COPY --from=build /src/mistral5out/ ./build_mistral5/
 COPY --from=build /src/mistral5out2/ ./build_mistral5_2/
+# Tencent Hy4-flash engine (server default path build_hy4/libqhy4.so); it links cuBLAS too
+COPY --from=build /src/hy4out/ ./build_hy4/
 # the build hash next to every engine library (server/app.py reads qe_build.txt beside the loaded library; without it
-# the DSV4 / gpt-oss / Inkling start-up line and /api/stats said 'build unknown')
-RUN for d in build_dsv4 build_gptoss build_srv build_mistral5 build_mistral5_2; do [ -d "$d" ] && cp build/qe_build.txt "$d/"; done; true
+# the DSV4 / gpt-oss / Inkling / Hy4 start-up line and /api/stats said 'build unknown')
+RUN for d in build_dsv4 build_gptoss build_srv build_mistral5 build_mistral5_2 build_hy4; do [ -d "$d" ] && cp build/qe_build.txt "$d/"; done; true
 RUN if [ -f build_dsv4/libqdsv4.so ] || [ -f build_gptoss/libqgptoss.so ] || [ -f build/libqglm.so ] \
-       || [ -f build_srv/libqinkling.so ]; then \
+       || [ -f build_srv/libqinkling.so ] || [ -f build_hy4/libqhy4.so ]; then \
       apt-get update && apt-get install -y --no-install-recommends \
         "libcublas-$(echo "$CUDA_VERSION" | cut -d. -f1-2 | tr . -)" \
       && rm -rf /var/lib/apt/lists/*; \

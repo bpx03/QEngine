@@ -113,6 +113,15 @@ def resolve_model_args(args):
             args.engine_lib = os.environ.get("QE_DSV4_LIB") or os.path.join(ROOT, d["lib"])
         if args.stats_file == STATS_DEFAULT:
             args.stats_file = d["stats_file"]
+    elif prof.family == "hy4":  # Hy4-flash defaults: context, chunk, library, stats
+        if not getattr(args, "max_ctx_given", True):
+            args.max_ctx = d["max_ctx"]
+        if args.prefill_chunk is None:
+            args.prefill_chunk = d["prefill_chunk"]
+        if not args.engine_lib:
+            args.engine_lib = os.environ.get("QE_HY4_LIB") or os.path.join(ROOT, d["lib"])
+        if args.stats_file == STATS_DEFAULT:
+            args.stats_file = d["stats_file"]
     args.ink_lines = []
     if d.get("max_ctx") in ("model", "cap"):  # [ink-ctx-cap] Inkling: the model's limit (capped at the KV pool); cap: only a larger --max-ctx is cut to it
         mx = model_ctx_limit(prof.max_position)
@@ -261,6 +270,35 @@ def dsv4_flags(ap):
                    help="DSV4: requests in service at once (time-sliced; more wait in the queue)")
 
 
+def hy4_flags(ap):
+    """Hy4-flash engine flags; other models ignore them."""
+    def tok_arg(v):
+        m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([kKmM]?)\s*", str(v))
+        if not m:
+            raise argparse.ArgumentTypeError("a token count (e.g. 1M, 4M, 4194304)")
+        return int(float(m.group(1)) * {"": 1, "k": 1024, "m": 1024 * 1024}[m.group(2).lower()])
+    g = ap.add_argument_group("HY4 (Tencent Hy4-flash W8A16)")
+    g.add_argument("--engram-ram", type=int, choices=(0, 1), default=0,
+                   help="HY4: 0 = Engram tables stay on disk/NVMe (default); 1 = preload INT8/BF16 Engram into host RAM")
+    g.add_argument("--no-dfly", action="store_true",
+                   help="HY4 off-switch: plain decode without the DFly2 5-layer speculative drafter")
+    g.add_argument("--dfly-tau", type=float, default=0.45,
+                   help="HY4: DFly2 confidence-head survival threshold (0 = always verify 5 drafts; default 0.45)")
+    g.add_argument("--kv-ram", choices=("auto", "ram", "vram", "0", "1"), default="auto",
+                   help="HY4: active DSA KV cache placement (auto = host RAM when --max-ctx > 65536 or HY4_KV=ram; "
+                        "ram/1 = portable pinned mapped host RAM; vram/0 = GPU VRAM)")
+    g.add_argument("--kv-ram-tokens", type=tok_arg, default=4194304,
+                   help="HY4: total host-RAM KV token capacity across active + archived conversations "
+                        "(default 4M = 4194304; also HY4_KV_RAM_TOKENS)")
+    g.add_argument("--cpu-lane", choices=("auto", "0", "1"), default="auto",
+                   help="HY4: AVX2 CPU cold-expert decode lane (auto = ON for 2..6-GPU hybrid, OFF for all_vram "
+                        "or >=8 GPUs @ >=75%% VRAM; 0 = GPU-only; 1 = force ON; also HY4_CPU_LANE)")
+    g.add_argument("--no-cpu-lane", action="store_true",
+                   help="HY4 off-switch: disable CPU cold-expert decode lane (alias for --cpu-lane 0)")
+    g.add_argument("--cpu-threads", type=int, default=0,
+                   help="HY4: explicit CPU cold-expert lane thread count (0 = topology-aware auto; also HY4_CPU_THREADS)")
+
+
 def given_flags(ap, argv=None):
     """{dest: value} of the flags given on the command line (argparse's own parse with every default suppressed, so
     abbreviations and --x=v count as argparse reads them)."""
@@ -280,6 +318,7 @@ def given_flags(ap, argv=None):
 def parse_args(argv=None):
     ap = argparse.ArgumentParser()
     dsv4_flags(ap)
+    hy4_flags(ap)
     ap.add_argument("--model", default=os.path.join(ROOT, "models/Qwen3.8-27B-INT4"))
     default_tmpl = os.path.join(ROOT, "server/templates/qwen38_syssafe.jinja")
     ap.add_argument("--template", default=default_tmpl if os.path.exists(default_tmpl) else None,
@@ -365,7 +404,9 @@ def parse_args(argv=None):
                     help="1: load the vision encoder (images in prompts; 27B: ~1.3 GB on one GPU, less KV cache; "
                          "Flash-Next: ~0.6 GB, weights streamed from host RAM; Qwen4-35B-A3B: weights in pinned host "
                          "RAM, ~0.9 GB, device memory only while an image is encoded, lent by the engine)")
-    ap.add_argument("--vision-device", default="", help="torch device of the encoder (default: last GPU)")
+    ap.add_argument("--vision-device", default="",
+                    help="torch device of the vision encoder (default: cpu for Hy4-flash, last GPU for Qwen; "
+                         "pass cuda:0 to run Hy4 vision on GPU)")
     ap.add_argument("--max-image-pixels", type=int, default=4 * 1024 * 1024,
                     help="larger images are downscaled (1 token per 32x32 pixels)")
     ap.add_argument("--prefill-chunk", type=int, default=None,
@@ -587,17 +628,24 @@ def parse_args(argv=None):
     # so setting it never turns the tier on; without the flag it is off
     os.environ.pop("FLASH_DISK_CACHE", None)
     os.environ.pop("FLASH_DISK_EAGER", None)
+    os.environ.pop("HY4_DISK_CACHE", None)
+    os.environ.pop("HY4_DISK_EAGER", None)
     os.environ.pop("QE_DISK_EAGER", None)
-    if args.disk_cache and args.disk_eager and not args.profile.is_flash:  # (27B: engine.cpp disk_eager_)
+    if args.disk_cache and args.disk_eager and not args.profile.is_flash and not args.profile.is_hy4:  # (27B: engine.cpp disk_eager_)
         os.environ["QE_DISK_EAGER"] = "1"
     if args.disk_cache and args.profile.is_flash:
         os.environ["FLASH_DISK_CACHE"] = args.disk_cache
         os.environ["FLASH_DISK_CACHE_GB"] = str(args.disk_cache_gb)
         if args.disk_eager:
             os.environ["FLASH_DISK_EAGER"] = "1"
+    elif args.disk_cache and args.profile.is_hy4:
+        os.environ["HY4_DISK_CACHE"] = args.disk_cache
+        os.environ["HY4_DISK_CACHE_GB"] = str(args.disk_cache_gb)
+        if args.disk_eager:
+            os.environ["HY4_DISK_EAGER"] = "1"
     if args.disk_eager and not args.disk_cache:
         print("[settings] --disk-eager has no effect without --disk-cache DIR", flush=True)
-    elif args.disk_eager and not args.bg_archive:  # (review L3: the copy after a reply is the idle archiver's)
+    elif args.disk_eager and not args.bg_archive and not args.profile.is_hy4:  # (review L3: the copy after a reply is the idle archiver's)
         print("[settings] --disk-eager has no effect with --bg-archive 0 (the idle archiver makes the copy it writes)", flush=True)
     return args
 

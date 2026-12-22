@@ -244,6 +244,12 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/models/dsv4/CMakeLists.txt AND NOT WIN
   add_subdirectory(src/models/dsv4)
 endif()
 
+# Tencent Hy4-flash engine (hy4_run, libqhy4.so): its own flags (sm_86, no fast math) in its directory scope;
+# not in `all` (`--target hy4_run qhy4`, or src/models/hy4/build.sh -> build_hy4/). Linux only.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/models/hy4/CMakeLists.txt AND NOT WIN32)
+  add_subdirectory(src/models/hy4)
+endif()
+
 # CPU unit tests (no GPU): ctest. (issue #92) Not here: page_out_unit (needs a path on a real disk file system and
 # src/common/load_safetensors.cpp: run by hand), gptoss_capi_unit (links the gpt-oss C API, built by src/models/gptoss/build.sh, not CMake)
 enable_testing()

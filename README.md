@@ -143,6 +143,7 @@ QEngine/server/run.sh 8080 --model "$PWD/models/Qwen4-35B-A3B-KF4-DenseINT8-QEng
 | [gpt-oss-120B](docs/models/gpt-oss-120b.md) | 3 × 24 GB, RTX 3000 (4000 untested) | 65 GB | 301 / 301 |
 | [GLM-5.3-Flash](docs/models/glm-5.3-flash.md) | 3 × 24 GB, 192 GB RAM | 186 GB | 110 / 92 |
 | [DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md) | 3 × 24 GB (not RTX 5000), 170 GB free RAM | 344 GB | 96 / 123 |
+| [Tencent Hy4-flash](docs/models/hy4-flash.md) | 2-12 × 24 GB (4 × 24 GB + 192 GB RAM sweet spot) | 227-232 GB | 70 / 78 (4 cards, no P2P) |
 | [Mistral 5 Nano](docs/models/mistral-5-nano.md) | 3 × 24 GB (2: [own build](docs/models/mistral-5-nano.md#two-cards)), RTX 4000 and 5000 untested | 59 GB | 498 / 606 (2 cards: 256 / 303) |
 
 Decode speed of a single conversation, measured on RTX 3090 cards: one card for the first two models, three cards for

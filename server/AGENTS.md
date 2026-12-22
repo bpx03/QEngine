@@ -25,11 +25,11 @@ Per-model facts (family detection, library path, sampling and server defaults, w
 | `core/routes_*.py`, `core/request.py`, `core/stream.py` | endpoints; field checks, efforts, template kwargs, tool choice, content parts; SSE bridge, cancel, retry of empty replies |
 | `core/generator.py`, `core/job.py`, `core/scheduler.py`, `core/turns.py` | queue, scheduler thread, prompt render, hang monitor; one request; admission; prefix-reuse turn keys |
 | `core/detok.py`, `core/stats.py`, `core/runtime.py`, `core/replica.py` | detokenizer; statistics; root path, version, profiling, diagnostics log; replica front |
-| `formats/` | chat formats: `base.py` (the `ChatFormat` interface), `__init__.py` (registry), `qwen.py` (27B, Flash-Next, Qwen4), `glm.py`, `dsml.py` (DeepSeek), `harmony.py` (gpt-oss), `inkling.py`, `template.py`, `tools.py` |
-| `features/` | `think_budget`, `loop_guard`, `tool_choice`, `grammar`, `logit_bias`, `vision`, `vision_mistral` (Mistral 5 images), `steering` |
+| `formats/` | chat formats: `base.py` (the `ChatFormat` interface), `__init__.py` (registry), `qwen.py` (27B, Flash-Next, Qwen4), `glm.py`, `dsml.py` (DeepSeek), `harmony.py` (gpt-oss), `inkling.py`, `hy4.py` (Hy4-flash), `template.py`, `tools.py` |
+| `features/` | `think_budget`, `loop_guard`, `tool_choice`, `grammar`, `logit_bias`, `vision`, `vision_mistral` (Mistral 5 images), `vision_hy4` (Hy4-flash SigLIP2 images), `steering` |
 | `engine.py`, `qe_capi.h`, `engine_stats.py` | ctypes wrapper; the C API contract; per-request statistics line |
 | `model_profile.py`, `qe_env.py` | per-model defaults and knob table; env helpers |
-| `dsv4_*.py` | DeepSeek GGUF detection, chat, engine wrapper (`dsv4_app.py`: the older stand-alone server, `QE_DSV4_LEGACY=1`) |
+| `dsv4_*.py`, `hy4_engine.py` | DeepSeek GGUF detection, chat, engine wrapper (`dsv4_app.py`: the older stand-alone server, `QE_DSV4_LEGACY=1`); Hy4-flash virtual-slot adapter (`hy4_engine.py`) |
 | `agents.py`, `content_markers.py`, `logtee.py` | agent-thread detection; template markers in message content stay text; rotated log file |
 | `assets.py`, `dflash_fetch.py`, `lsa_map.py` | 27B downloads: MTP head and draft ranking; DFlash2 drafter; LSA index map |
 | `metrics.py`, `qetop.py`, `dashboard.html`, `templates/` | monitoring port, terminal monitor, web dashboard; chat template |
@@ -52,14 +52,14 @@ count is kept by the scheduler (`common_seats`, `scheduler.seats_of`, `Admission
 `COMMON` and `SEATS_MAX`, its own names stay.
 
 Command line: `python3 server/app.py --help`. User settings: `docs/advanced.md`, `docs/api.md`. Env switches read in
-`core/`: `QE_LOGIT_BIAS_FILE` (default `logit_bias` map of every request), `QE_STOP_ROLLBACK`, `QE_SSE_KEEPALIVE`, `QE_ASYNC_PROMPT`, `QE_NO_ROOM_S`, `QE_GEN_TURNS_TOKENS`, `QE_TURN_KEY_CANON`,
+`core/`: `QE_LOGIT_BIAS_FILE` (default `logit_bias` map of every request), `QE_ASYNC_PROMPT` (opt-in `1`: offload text `prompt()` via `asyncio.to_thread` and release `seg_lock` across Rust tokenization), `QE_STOP_ROLLBACK`, `QE_SSE_KEEPALIVE`, `QE_NO_ROOM_S`, `QE_GEN_TURNS_TOKENS`, `QE_TURN_KEY_CANON`,
 `QE_EMPTY_RETRY`, `QE_DIAG_LOG`, `QE_DSV4_LEGACY`, `DSV4_NC` (the engine's card count, 3 or 4: which `--devices` to warn about); profiling `QE_STEP_PROF`, `QE_REQ_PROF`, `QE_LOOP_PROF`. `M5_KV`, `M5_KV_RAM_TOKENS` (the engine's): read for the warning of a pool below the asked size. A model profile may set `prefill_share_min`, `long_share`, `preempt_max`; the flags win. In `features/vision_mistral.py`: `QE_VISION_WAIT_S` (default 600: how long an image request waits for free
 pool pages for the Mistral 5 encoder, then HTTP 503).
 
 ## Checks before a PR
 
 - No model needed: `tests/test_toolcall_parse.py`, `tests/test_parser_chunks.py`, `tests/test_sched.py`,
-  `tests/test_turn_key.py`, `tests/test_loop_guard.py`, `tests/test_content_markers.py`.
+  `tests/test_turn_key.py`, `tests/test_loop_guard.py`, `tests/test_content_markers.py`, `tests/test_hy4_format.py`.
 - Mock engine, no GPU (`QE_MOCK_MODEL=<dir>`: the tokenizer, template and config of a Flash-Next or 27B checkpoint):
   `tests/test_server_mock.py`, `tests/test_async_prompt.py`, `tests/test_think_budget.py`, `tests/test_tool_choice.py`, `tests/test_logit_bias.py`,
   `tests/test_toolcall_truncated.py`.
@@ -69,7 +69,7 @@ pool pages for the Mistral 5 encoder, then HTTP 503).
 
 - Prompt side picks the format by profile (`of_profile`), reply side by `TOOL_FORMAT`; tests set `TOOL_FORMAT` alone.
 - Run-time values (`formats.TOOL_FORMAT`, `formats.PARSER`, `job_mod.STOP_ROLLBACK`, `runtime.SSE_KEEPALIVE_S`,
-  generator `NO_ROOM_S` / `ASYNC_PROMPT` / `GEN_TURNS_TOKENS`, turns `TURN_KEY_CANON`) are read through their module, never
+  generator `NO_ROOM_S` / `GEN_TURNS_TOKENS`, turns `TURN_KEY_CANON`) are read through their module, never
   `from x import NAME`.
 - `formats/__init__` and `features/__init__` import nothing optional (glm / harmony / inkling load lazily; `vision`
   loads torch).

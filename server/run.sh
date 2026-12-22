@@ -82,10 +82,12 @@ if [ -n "$_gg" ] && LC_ALL=C grep -qa deepseek41 < <(head -c 65536 "$_gg"); then
     exit 1
   fi
 fi
-# (tested on one card, so no warning at 1 card: Inkling-2-Mini and Qwen4-35B-A3B; config.json model_type inkling2* / qwen4_moe*)
+# (tested on one card: Inkling-2-Mini and Qwen4-35B-A3B; Hy4-flash supports 1..12 GPUs in TP)
 _one=0
 [ "${#_req[@]}" = 1 ] && [ -n "${_model:-}" ] && grep -qsE '"model_type": *"(inkling2|qwen4_moe)' "$_model/config.json" && _one=1
-if [ "$_one" = 0 ] && [ "$_ds4" = 0 ] && { [ "${#_req[@]}" -lt 2 ] || [ "${#_req[@]}" -gt 3 ]; }; then
+_hy4=0
+[ "${#_req[@]}" -ge 1 ] && [ "${#_req[@]}" -le 12 ] && [ -n "${_model:-}" ] && grep -qsE '"model_type": *"hy_v4_flash"' "$_model/config.json" && _hy4=1
+if [ "$_one" = 0 ] && [ "$_ds4" = 0 ] && [ "$_hy4" = 0 ] && { [ "${#_req[@]}" -lt 2 ] || [ "${#_req[@]}" -gt 3 ]; }; then
   echo "QEngine: warning: ${#_req[@]} GPU(s) requested; the engines are tested on 2 and 3 GPUs (Flash-Next: 2 or 3 cards: tp; 4 cards: tp with peer access between all of them, else pp; 5+ cards: pp, pipeline stages; see docs/hardware.md)" >&2
 fi
 # no core dumps unless QE_CORE_DUMP=1 (issue #3): a crashed engine holds 50+ GB of pinned host memory and the GPU

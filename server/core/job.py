@@ -224,7 +224,7 @@ class Job:
         if self.lp_fresh and t == ti.start:
             self.lp_mode = "reasoning"
             return None
-        if t == g.tok.token_to_id("<tool_call>"):
+        if t == g.tok.token_to_id(formats.active().CALL_TOKEN):
             self.lp_mode = "tool"
             return None
         text = g.tok.decode([t], skip_special_tokens=False)
@@ -693,12 +693,14 @@ class Job:
         complete (thinking, header and arguments: a stop such as "\n" or "\n\n" would cut its arguments, and the client
         would run a call with truncated values), then from the end of its real </tool_call> on."""
         if self.tool_hold:
-            i = self.text_mk.find(mark("<tool_call>")) if self.grammar is None and self.tcb is None else -1  # (the first real one: forced)
-            j = self.text_mk.find(mark("</tool_call>"), i) if i >= 0 else -1
+            fmt = formats.active()
+            c0, c1 = fmt.CALL_TAGS if fmt.CALL_TEXT else (mark(fmt.CALL_TAGS[0]), mark(fmt.CALL_TAGS[1]))
+            i = self.text_mk.find(c0) if self.grammar is None and self.tcb is None else -1  # (the first real one: forced)
+            j = self.text_mk.find(c1, i) if i >= 0 else -1
             if j < 0:
                 return None
             self.tool_hold = False
-            self.answer_at = j + len("</tool_call>")
+            self.answer_at = j + len(fmt.CALL_TAGS[1])
         if self.answer_at is None and getattr(getattr(self.gen, "profile", None), "is_inkling", False):
             from formats import inkling
             self.answer_at = inkling.answer_start(self.text_mk)   # [ink-srv-capi] the body of the latest content message
@@ -714,7 +716,7 @@ class Job:
             self.answer_at = spans[0][0] if spans else None
             return self.answer_at
         if self.answer_at is None and not self.tc.open:
-            tag = mark("</think>")
+            tag = getattr(formats.PARSER, "END_THINK", mark("</think>"))
             i = self.text_mk.rfind(tag)
             rest = self.text_all[i + len(tag):]
             if i >= 0 and rest.strip():

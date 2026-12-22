@@ -1,5 +1,6 @@
 # build output
 build/
+build_hy4/
 *.so
 *.o
 *.a

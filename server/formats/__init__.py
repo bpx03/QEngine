@@ -28,6 +28,7 @@ _REGISTRY = {  # name -> "module:class"
     "harmony": "formats.harmony:HarmonyFormat",
     "inkling": "formats.inkling:InklingFormat",
     "mistral": "formats.mistral:MistralFormat",
+    "hy4": "formats.hy4:Hy4Format",
 }
 _LOADED = {}
 
@@ -48,8 +49,8 @@ def active():
 
 
 def of_profile(prof):
-    """The prompt side of a model profile's format: GLM, Qwen4-35B-A3B, gpt-oss (harmony), Inkling, Mistral 5, DSV4 (dsml), else
-    Qwen (27B, Flash-Next); the families are exclusive."""
+    """The prompt side of a model profile's format: GLM, Qwen4-35B-A3B, gpt-oss (harmony), Inkling, Mistral 5,
+    Hy4-flash (hy4), DSV4 (dsml), else Qwen (27B, Flash-Next); the families are exclusive."""
     if getattr(prof, "is_glm", False):
         return get("glm")
     if getattr(prof, "q35", False):
@@ -60,6 +61,8 @@ def of_profile(prof):
         return get("inkling")
     if getattr(prof, "is_mistral5", False):
         return get("mistral")
+    if getattr(prof, "is_hy4", False):
+        return get("hy4")
     if getattr(prof, "is_dsv4", False):
         return get("dsml")
     return get("qwen")

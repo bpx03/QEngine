@@ -50,7 +50,6 @@ START_RETRY_S = env_float("QE_START_RETRY_S", 60.0)
 
 
 NO_ROOM_S = env_float("QE_NO_ROOM_S", 10.0)
-ASYNC_PROMPT = env_int("QE_ASYNC_PROMPT", 0) != 0  # offload text prompt() calls to asyncio.to_thread (opt-in)
 NOPROG_STEPS = env_int("QE_NO_PROGRESS_STEPS", 64)
 NOPROG_S = env_float("QE_NO_PROGRESS_S", 10.0)
 PAUSE_TIMEOUT_S = env_float("QE_PAUSE_TIMEOUT_S", 900.0)  # deadline of a reply waiting for VRAM another process holds (preemption pauses: none)
@@ -63,6 +62,9 @@ HANG_PREFILL_TPS = max(1.0, env_float("QE_HANG_PREFILL_TPS", 250.0))
 
 
 QE_HANG_DIAG_S = env_float("QE_HANG_DIAG_S", 30.0)  # hang monitor: time for the diagnostics before the hard exit
+# Offload text prompt() (template render + Rust tokenization) via asyncio.to_thread so long prompts never block
+# /health, /metrics or concurrent SSE streams. Opt-in (default 0: text requests render inline as before).
+ASYNC_PROMPT = env_int("QE_ASYNC_PROMPT", 0) != 0
 
 
 def context_line(asked, e):
@@ -171,17 +173,20 @@ class Generator:
         self.turns = collections.OrderedDict()  # affinity -> recent (prompt, generated) (see check_reuse)
         self.gen_turns = collections.OrderedDict()  # see remember_turn
         self.gen_turn_tokens = 0
-        self.im_start = self.tok.token_to_id("<|im_start|>")
+        self.im_start = (self.tok.token_to_id("<｜hy_start:opensource｜>") if getattr(prof, "is_hy4", False)
+                         else self.tok.token_to_id("<|im_start|>"))
         # image rows in the grammar lookup history (grammar.TokenLookup): the pad, as in the engines' own lookup;
         # a tokenizer without it has no image prompts, eos is then only a valid placeholder
-        self.image_pad = self.tok.token_to_id("<|image_pad|>")
+        self.image_pad = (self.tok.token_to_id("<｜hy_image▁pad:opensource｜>") if getattr(prof, "is_hy4", False)
+                          else self.tok.token_to_id("<|image_pad|>"))
         if self.image_pad is None:
             self.image_pad = min(prof.eos_ids) if prof.eos_ids else 0
         self.im_end_nl = self.tok.encode("<|im_end|>\n", add_special_tokens=False).ids
         # loop guard (server/loop_guard.py): the repeated reply's tokens seed the penalty, without special tokens
         # (ids from <|endoftext|> on) and whitespace-only pieces
         self.asst_ids = self.tok.encode("assistant\n", add_special_tokens=False).ids
-        self.im_end = self.tok.token_to_id("<|im_end|>")
+        self.im_end = (self.tok.token_to_id("<｜hy_end:opensource｜>") if getattr(prof, "is_hy4", False)
+                       else self.tok.token_to_id("<|im_end|>"))
         self.special_min = self.tok.token_to_id("<|endoftext|>") or 1 << 30
         wsch = set("ĠĊĉčĀ \t\n")  # byte-level BPE spellings of whitespace
         self.ws_ids = {i for t, i in self.tok.get_vocab().items() if i < self.special_min and t and set(t) <= wsch}
@@ -212,9 +217,11 @@ class Generator:
         if args.vision:  # before the engine, so that its KV cache planning sees the memory used
             if getattr(prof, "is_mistral5", False):  # [m5-vision] Pixtral-form encoder, on demand (features/vision_mistral.py)
                 from features.vision_mistral import MistralVision as VisionEncoder
+            elif getattr(prof, "is_hy4", False):
+                from features.vision_hy4 import Hy4VisionEncoder as VisionEncoder
             else:
                 from features.vision import VisionEncoder
-            dev = args.vision_device or f"cuda:{len(args.devices.split(',')) - 1}"
+            dev = args.vision_device or ("cpu" if getattr(prof, "is_hy4", False) else f"cuda:{len(args.devices.split(',')) - 1}")
             t0 = time.time()
             self.vision = VisionEncoder(args.model, dev, args.max_image_pixels)
             self.vision_lock = threading.Lock()
@@ -348,9 +355,11 @@ class Generator:
                   "tokens): budgets are ignored and max_tokens may end inside <think>", flush=True)
         # how the template renders reasoning_effort (the key of a per-effort budget map; issue #4)
         probe = [{"role": "user", "content": "probe"}]
-        self.effort_rules = getattr(self.tmpl, "effort_rules", None) or probe_rules(
+        self.effort_rules = (getattr(self.tmpl, "effort_rules", None)
+                             or getattr(formats.of_profile(prof), "effort_rules", None)
+                             or probe_rules(
             lambda e: self.tmpl.render([dict(m) for m in probe], None, enable_thinking=True, reasoning_effort=e),
-            log=lambda m: print(m, flush=True))
+            log=lambda m: print(m, flush=True)))
         self.budget_map = BudgetMap.parse(getattr(args, "thinking_budget", 0))
         w = effort_warning(getattr(args, "reasoning_effort", None), self.effort_rules)
         if w:
@@ -627,6 +636,8 @@ class Generator:
             end = formats.of_profile(self.profile).system_end(self.tok, ids)
             if end is not None:
                 ids.hint = end
+            if getattr(self.profile, "is_hy4", False) and (self.args.tier_reset or self.args.no_prefix_share):
+                ids.hint = 0
             if self.profile.is_glm:
                 ids.hint = 0  # (encode()'s Qwen rule would match a literal "<|im_start|>user" inside the text)
                 # GLM: one segment (no <|im_start|>); the end of the system part = the first <|user|> token (round 18: the
