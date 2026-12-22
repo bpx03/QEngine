@@ -8,8 +8,9 @@ static void fault_nap(void* ms) { std::this_thread::sleep_for(std::chrono::milli
 // kind  late   every stream of every card in turn lags at each of its stages, with more than SHARE_N tokens every card at single stages: the state after the prompt
 //              and the head input of the last token must not change
 //       nan    broken values in the state must end the sequence with an error, and the next sequence must be clean
-//       stop   a kernel fault on card 2 during the prefill; stall: card 2 hangs; dstall: all cards hang in front of a decode step (one
+//       stop   a kernel fault on the last card during the prefill; stall: that card hangs; dstall: all cards hang in front of a decode step (one
 //              alone would leave the desktop card spinning). All must end in an error, not in a wait
+//       graph  a graph that one card cannot make: an error, no empty entry, the steps so far go on, the next try makes it
 // KIND:N  late: milliseconds of each delay (8: longer than the last block of all lanes at chunk 2,048); stop, stall: the stage
 bool Engine::check_fault(const std::string& what, const std::vector<int>& ids) {
     Impl& e = *m;
@@ -57,9 +58,9 @@ bool Engine::check_fault(const std::string& what, const std::vector<int>& ids) {
         };
         for (int i = 0; i < (shared ? 1 : 4); i++) same("plain run");
         const int MS = arg ? arg : 8;
-        for (int s = 0; s <= NLN && !shared; s++) for (int r = 0; r < NG; r++) {
-            pf.fault = [&](int q, int strm, const char*) { if (q == r && strm == s) CU(cudaLaunchHostFunc(s ? pf.c[r].cs[s - 1] : e.c[r].s, fault_nap, (void*)(intptr_t)MS)); };
-            same("card " + std::to_string(r) + " late on " + (s ? "the copy stream of lane " + std::to_string(s - 1) : "the compute stream"));
+        for (int s = 0; s < Impl::Prefill::NSTRM && !shared; s++) for (int r = 0; r < NG; r++) {
+            pf.fault = [&](int q, int strm, const char*) { if (q == r && strm == s) CU(cudaLaunchHostFunc(pf.stream(r, s), fault_nap, (void*)(intptr_t)MS)); };
+            same("card " + std::to_string(r) + " late on " + (s > NLN + 2 ? "the owner's stream of lane " + std::to_string(s - NLN - 3) : s > NLN + 1 ? std::string("the stream of the index rows") : s > NLN ? std::string("the stream of the history") : s ? "the copy stream of lane " + std::to_string(s - 1) : std::string("the compute stream")));
         }
         // Above SHARE_N the selections of the peers come into the arena of a card. A lag of all stages hides an early one, as the stages write their
         // scratch after it; so a card stops between the write and the read of the scratch that lies in those bytes. Peer copies of all streams of a card
@@ -71,6 +72,10 @@ bool Engine::check_fault(const std::string& what, const std::vector<int>& ids) {
         for (const char* at : {"GDP prep", "GDP scan", "MQA q k v", "MQA lists"}) for (int r = 0; r < NG && shared; r++) {
             pf.fault = [&](int q, int strm, const char* name) { if (q == r && !strm && !strcmp(name, at)) k_fault_spin<<<1, 1, 0, e.c[r].s>>>(4 * MS); };
             same("card " + std::to_string(r) + " late after " + at);
+        }
+        for (int r = 0; r < NG && shared && e.cfg.kv_split; r++) {   // the history's K/V rows are the last to arrive
+            pf.fault = [&](int q, int strm, const char*) { if (q == r && strm == NLN + 1) CU(cudaLaunchHostFunc(pf.stream(r, strm), fault_nap, (void*)(intptr_t)(4 * MS))); };
+            same("card " + std::to_string(r) + " late with the K/V rows of the history");
         }
         pf.copy = nullptr;
     } else if (kind == "nan") {
@@ -87,10 +92,21 @@ bool Engine::check_fault(const std::string& what, const std::vector<int>& ids) {
         const std::vector<int> want = clean();
         constexpr int q = 3;                             // the first MQA block; scale byte 195 decodes to infinity
         MCHECK(e.blocks[q].mqa && !e.c[0].raw, "block %d is not MQA, or the cache is not FP8", q);
+        auto vscale = [&] {                              // of the first row that the last card holds; Config::kv_ram: the host row, and its copy in the card's row cache if there is one
+            Card& k = e.c[NG - 1];
+            const Layer& L = k.L[q];
+            if (!k.ram) { poke(NG - 1, L.kv + e.pages[0][0] * k.pb + 513, (unsigned char)195); return; }
+            int s;
+            k.use();
+            CU(cudaDeviceSynchronize());
+            const_cast<char*>(L.kv)[e.pages[0][0] * k.kpb + 513] = (char)195;
+            CU(cudaMemcpy(&s, L.kc.map + e.pages[0][0] * k.pr(), 4, cudaMemcpyDeviceToHost));
+            if (s >= 0) poke(NG - 1, L.kc.d + (u64)s * k.kvb() + 513, (unsigned char)195);
+        };
         expect("prefill, NaN in the GDP state of block 5, card 2", [&] { reset({p}); poke(NG - 1, e.gdp_state(e.c[NG - 1], e.c[NG - 1].L[5], 0) + 777, nan); prefill(0, p, 0); });
         expect("prefill, Inf in the GDP state of block 0, card 0", [&] { reset({p}); poke(0, e.gdp_state(e.c[0], e.c[0].L[0], 0) + 9000, inf); prefill(0, p, 0); });
         expect("prefill, NaN in the conv history of block 8, card 0", [&] { reset({p}); prefill(0, head, 0); for (int i = 0; i < HRING; i++) poke(0, e.ring(e.c[0], e.c[0].L[8], 0) + i * NCONV + 1100, nan); prefill(0, rest, 512); });
-        expect("prefill, Inf as a V scale of block 3, card 2", [&] { reset({p}); prefill(0, head, 0); poke(NG - 1, e.c[NG - 1].L[q].kv + e.pages[0][0] * e.c[NG - 1].pb + 513, (unsigned char)195); prefill(0, rest, 512); });
+        expect("prefill, Inf as a V scale of block 3, card 2", [&] { reset({p}); prefill(0, head, 0); vscale(); prefill(0, rest, 512); });
         // in front of the GEMM that leaves a finished partial sum: bytes 0xff in its inputs, the latents or the sums of squares of 4 tokens
         auto partial = [&](int r, bool sq) { pf.fault = [&, r, sq](int q, int strm, const char* at) { if (q == r && !strm && !strcmp(at, "idle: latents")) CU(cudaMemsetAsync(sq ? (void*)pf.c[r].ss[1] : (void*)pf.c[r].lx, 255, sq ? 16 : 4 * LATR * 2, e.c[r].s)); }; try { prefill_prompts({p}); } catch (...) { pf.fault = nullptr; throw; } pf.fault = nullptr; };
         expect("prefill, NaN in a partial sum (latents), card 1", [&] { partial(1, false); });
@@ -98,13 +114,14 @@ bool Engine::check_fault(const std::string& what, const std::vector<int>& ids) {
         expect("decode, NaN in the GDP state of block 5, card 2", [&] { prefill_prompts({p}); run(3); poke(NG - 1, e.gdp_state(e.c[NG - 1], e.c[NG - 1].L[5], 0) + 777, nan); run(8); });
         expect("decode, NaN in the GDP state of the last block, card 0", [&] { prefill_prompts({p}); poke(0, e.gdp_state(e.c[0], e.c[0].L[nb - 1], 0) + 5, nan); run(1); });
         expect("decode, NaN in the conv history of block 8, card 0", [&] { prefill_prompts({p}); for (int i = 0; i < HRING; i++) poke(0, e.ring(e.c[0], e.c[0].L[8], 0) + i * NCONV + 1100, nan); run(8); });
-        expect("decode, Inf as a V scale of block 3, card 2", [&] { prefill_prompts({p}); poke(NG - 1, e.c[NG - 1].L[q].kv + e.pages[0][0] * e.c[NG - 1].pb + 513, (unsigned char)195); run(8); });
+        expect("decode, Inf as a V scale of block 3, card 2", [&] { prefill_prompts({p}); vscale(); run(8); });
         verdict("the next sequence is clean", clean() == want, "");
     } else if (kind == "stop" || kind == "stall" || kind == "dstall") {
         int at = 0;
         const int stage = arg ? arg : 60;
+        // (in the very first prompt: every kernel is on the cards before it, preload_kernels)
         pf.fault = [&](int r, int strm, const char*) {
-            if (r != 2 || strm || ++at != stage) return;
+            if (r != NG - 1 || strm || ++at != stage) return;
             if (kind == "stop") k_fault_trap<<<1, 1, 0, e.c[NG - 1].s>>>();
             else CU(cudaLaunchHostFunc(e.c[NG - 1].s, fault_nap, (void*)(intptr_t)3600000));
         };
@@ -119,11 +136,30 @@ bool Engine::check_fault(const std::string& what, const std::vector<int>& ids) {
         try { if (decode) run(8); else prefill_prompts({ids}); } catch (const std::exception& x) { msg = x.what(); }
         pf.fault = nullptr;
         printf("  %.1f s until the error\n", now_s() - t0);
-        verdict(kind == "stop" ? "kernel fault on card 2" : decode ? "all cards hang" : "card 2 hangs", msg.find(kind == "stop" ? "card 2 stopped" : decode ? "no token" : "finished nothing") != std::string::npos, msg);
+        const std::string last = "card " + std::to_string(NG - 1);
+        verdict(kind == "stop" ? "kernel fault on " + last : decode ? "all cards hang" : last + " hangs", msg.find(kind == "stop" ? last + " stopped" : decode ? "no token" : "finished nothing") != std::string::npos, msg);
         msg.clear();
         try { reset({ids}); } catch (const std::exception& x) { msg = x.what(); }
         verdict("the engine refuses further work", !msg.empty(), msg);
-    } else fail(__FILE__, __LINE__, "--fault late, nan, stop, stall or dstall");
+    } else if (kind == "graph") {
+        const int b = e.buckets[0], gen = 8;
+        auto text = [&] { prefill_prompts({ids}); run(gen); std::vector<int> t; for (int i = 0; i < gen; i++) t.push_back(token(0, n + i)); return t; };
+        const std::vector<int> want = text();
+        const std::array<int, 3> key{1, b, 4};               // the one-row step under another name: nobody has it
+        for (int r = 0; r < NG; r++) {
+            const int at = e.pos;
+            std::string msg;
+            graph_fault = r;
+            try { e.capture(1, b, false, false, true); } catch (const std::exception& x) { msg = x.what(); }
+            bool none = !made(e.c, key) && !e.c[r].graph.count(key) && e.pos == at;
+            for (Card& k : e.c) for (auto& g : k.graph) none &= g.second != nullptr;
+            verdict("card " + std::to_string(r) + " cannot make a graph", msg.find("cannot make the graph") != std::string::npos && none && !e.dead, msg);
+            verdict("the steps go on", text() == want, "");
+            e.capture(1, b, false, false, true);
+            verdict("the next try makes it", made(e.c, key), "");
+            for (Card& k : e.c) { k.use(); CU(cudaGraphExecDestroy(k.graph.at(key))); k.graph.erase(key); }
+        }
+    } else fail(__FILE__, __LINE__, "--fault late, nan, stop, stall, dstall or graph");
     printf("fault %s: %d of %d ok\n", kind.c_str(), runs - bad, runs);
     return !bad;
 }

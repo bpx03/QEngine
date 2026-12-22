@@ -22,7 +22,7 @@ HD constexpr int frag32(int c) { return (c & ~31) | (((c >> 1) & 3) << 3) | (((c
 // [group][chunk of 8 blocks][4 row pairs][2 rows][4 pairs of blocks]. rout: the part of the norm that the output takes.
 // shared memory that the jobs of a launch have in common: the same memory for all that ask for the same number of bytes
 template <int B> DI char* shared_pool() { __shared__ __align__(16) char p[B]; return p; }
-constexpr int GDPW_POOL = 49152;                          // of the launches with GdpW
+constexpr int GDPW_POOL = 49152, GDPW_POOL16 = 24576;       // of the launches with GdpW: 32 rows, 16 rows
 struct PrepP { GemvP g; unsigned* xp; float *xs, *rout; };
 template <int FMT, int IN> struct Prep {
     PrepP p;
@@ -133,6 +133,20 @@ template <int FMT, int CH, int NW, int EPI, int IN = IN_RMS, int PS = CH, int LK
         Ck cur, nxt;
         if (mine) {
             load(cur, 0);
+        }
+        // E_CONV: what the one row and value that the lane finishes needs from memory. Three trips one after the other, behind the weights in the queue: at the end of the block they would cost it 2 us
+        constexpr bool HEAD = EPI == E_CONV && GR == 1 && NW >= 4;
+        const int hn = wt * 2 + (lane >> 4), hm = tile * 16 + (lane & 15), ho = unit * 8 + hn;
+        const bool hc = HEAD && mine && hn < min(8, p.nr - unit * 8) && hm < p.nconv;
+        float hh[4] = {0.f, 0.f, 0.f, 0.f}; float4 hcv = make_float4(0.f, 0.f, 0.f, 0.f); float* hist0 = nullptr; int hback = 0;
+        if (hc) {
+            const Ctl& z = *p.ctl;
+            const unsigned ring = z.pos[ho];
+            hcv = p.cw[hm], hback = ho - (int)z.seg[ho];
+            hist0 = p.hist + (size_t)z.rst[p.g][ho] * p.ss + hm;
+#pragma unroll
+            for (int k = 1; k < 4; k++) if (k > hback) hh[k] = hist0[((ring - k) & (HRING - 1)) * p.nconv];
+            hist0 += (ring & (HRING - 1)) * p.nconv;
         }
         if (wc) wait_count(wc, p.ctl, wn);
         PMARK(prof, 6);
@@ -292,14 +306,28 @@ template <int FMT, int CH, int NW, int EPI, int IN = IN_RMS, int PS = CH, int LK
             const int o = row0 + n;
             float s = 0.f;
 #pragma unroll
-            for (int k = 0; k < NW; k++) s += sm[first + k][n][j];
+            for (int k = 0; k < NW * NP; k++) s += sm[first * NP + k][n][j];   // NP > 1: one tile a block
             if (EPI == E_RAW) ((float*)p.y)[o * p.yr + m] = s;
             if (EPI == E_ACT) ((bf16*)p.y)[o * p.yr + m] = act_out(p, s, m, o);
             if (EPI == E_CONV) {
                 float t = s;
-                if (m < p.nconv) {                    // the three tokens before: rows of this step (their raw sums again), else the ring
+                if (HEAD) {                           // the three tokens before: rows of this step (their raw sums again), else the ring
+                    if (hc) {
+                        float hv[4];
+#pragma unroll
+                        for (int k = 1; k < 4; k++) {
+                            hv[k] = hh[k];
+                            if (k > hback) continue;
+                            hv[k] = 0.f;
+#pragma unroll
+                            for (int w = 0; w < NW; w++) hv[k] += sm[first + w][n - k][j];
+                        }
+                        t = (hcv.x * s + hcv.z * hv[2]) + (hcv.y * hv[1] + hcv.w * hv[3]);
+                        *hist0 = s;
+                    }
+                } else if (m < p.nconv) {
                     const Ctl& z = *p.ctl;
-                    float* hist = p.hist + (size_t)z.st[p.g][z.seq[o]] * p.ss;
+                    float* hist = p.hist + (size_t)z.rst[p.g][o] * p.ss;
                     const unsigned ring = z.pos[o];
                     const int back = o - (int)z.seg[o];
                     const float4 cv = p.cw[m];
@@ -326,6 +354,92 @@ template <int FMT, int CH, int NW, int EPI, int IN = IN_RMS, int PS = CH, int LK
     }
 };
 
+// w1 in FP8 with E_LIST for GR groups of 8 rows on one read of the weights, which are taken apart once for all groups; the sums of TcR<F8, CH, NW, E_LIST, IN_RMS, PS, LK>. A block of 2 NW warps holds
+// the two tiles of a piece [m5-many-dense]
+template <int CH, int NW, int GR, int LK, int PS, int POOL = GR * 2 * NW * (CH / PS) * 512> struct TcR2 {   // POOL: shared_pool
+    GemvP p; const unsigned* xp; ListP ls;
+    static constexpr int RU = 8 * GR, NP = CH / PS, MW = 2 * NW * NP;   // PS: chunks of a partial sum
+    struct Ck { uint4 v[8], sc; };
+    DI void run(int blk, int unit, u64*) const {
+        static_assert(GR * MW * 512 <= POOL);
+        float (&sm_)[GR][MW][8][16] = *(float (*)[GR][MW][8][16])shared_pool<POOL>();   // [group][partial sum][row][weight row]
+        const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, tile = blk * 2 + warp / NW, wt = warp % NW, g = lane >> 2, q = lane & 3, nb = p.nb, b0 = wt * CH * 8;
+        if (warp >= 2 * NW) return;
+        const bool mine = tile * 16 < p.rows;
+        const char* wb = p.w + (u64)tile * tc_tile(F8, nb) + (size_t)wt * CH * (8 * tc_blk(F8) + tc_sc(F8));
+        auto load = [&](Ck& k, int c) {
+            const char* cp = wb + c * (8 * tc_blk(F8) + tc_sc(F8));
+#pragma unroll
+            for (int b = 0; b < 8; b++) k.v[b] = ldcs(cp + b * tc_blk(F8) + lane * 16);
+            k.sc = ldcs(cp + 8 * tc_blk(F8) + g * 16);
+        };
+        Ck cur, nxt;
+        if (mine) {
+            load(cur, 0), load(nxt, 1);
+            float r[GR][4][4];
+#pragma unroll
+            for (int i = 0; i < GR * 16; i++) r[i >> 4][(i >> 2) & 3][i & 3] = 0.f;
+#pragma unroll 1
+            for (int c = 0; c < CH; c++) {
+#pragma unroll
+                for (int pr = 0; pr < 4; pr++) {
+                    unsigned a[2][4], d[2][4];
+#pragma unroll
+                    for (int i = 0; i < 2; i++) { const uint4 w = cur.v[2 * pr + i]; pair8(w.x, a[i][0], a[i][1]), pair8(w.y, a[i][2], a[i][3]), pair8(w.z, d[i][0], d[i][1]), pair8(w.w, d[i][2], d[i][3]); }
+                    const unsigned sc = pr == 0 ? cur.sc.x : pr == 1 ? cur.sc.y : pr == 2 ? cur.sc.z : cur.sc.w;
+                    const float e[4] = {e8(sc & 255u, 0), e8((sc >> 16) & 255u, 0), e8((sc >> 8) & 255u, 0), e8(sc >> 24, 0)};   // of rows g and g + 8: the first block, the second
+#pragma unroll
+                    for (int gi = 0; gi < GR; gi++) {
+                        const uint4* xc = (const uint4*)xp + (size_t)((unit * GR + gi) * nb + b0 + c * 8 + 2 * pr) * 32 + lane;
+                        float acc[2][4];
+#pragma unroll
+                        for (int i = 0; i < 2; i++) {
+                            const uint4 x = xc[i * 32];
+                            float ac2[4] = {0.f, 0.f, 0.f, 0.f};
+                            acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
+                            mma(acc[i], a[i], x.x, x.y);
+                            mma(ac2, d[i], x.z, x.w);
+#pragma unroll
+                            for (int k = 0; k < 4; k++) acc[i][k] = (acc[i][k] + ac2[k]) * e[2 * i + (k >> 1)];
+                        }
+#pragma unroll
+                        for (int k = 0; k < 4; k++) r[gi][pr][k] += acc[0][k] + acc[1][k];
+                    }
+                }
+                if ((c + 1) % PS == 0)
+#pragma unroll
+                    for (int gi = 0; gi < GR; gi++) {
+#pragma unroll
+                        for (int k = 0; k < 4; k++) sm_[gi][warp * NP + c / PS][2 * q + (k & 1)][g + 8 * (k >> 1)] = ((r[gi][0][k] + r[gi][1][k]) + (r[gi][2][k] + r[gi][3][k])) * 256.f;
+#pragma unroll
+                        for (int i = 0; i < 4; i++) r[gi][i][0] = r[gi][i][1] = r[gi][i][2] = r[gi][i][3] = 0.f;
+                    }
+                if (c + 1 < CH) {
+                    cur = nxt;
+                    if (c + 2 < CH) load(nxt, c + 2);
+                }
+            }
+        }
+        __syncthreads();
+        const int piece = blk;
+#pragma unroll 1
+        for (int n = warp; n < min(8 * GR, p.nr - unit * 8 * GR); n += 2 * NW) {
+            const int f = (lane >> 4) * NW * NP, o = unit * 8 * GR + n;
+            float s = 0.f;
+#pragma unroll
+            for (int k = 0; k < NW * NP; k++) s += sm_[n >> 3][f + k][n & 7][lane & 15];
+            s = act2(s);
+            if (p.fq) s = lo(f2b(r4(s))), s = fpe(s, fp8_grid(wmax(s)));
+            else s = lo(f2b(s));
+            const unsigned on = __ballot_sync(0xffffffffu, s != 0.f);
+            if (s != 0.f) ls.ent[(o * ls.pieces + piece) * 32 + __popc(on & ((1u << lane) - 1u))] = list_word<F8, LK>(s, piece, lane);
+            __threadfence();
+            __syncwarp();
+            if (lane == 0) *(volatile unsigned*)(ls.cnt + o * ls.pieces + piece) = list_tag(ls, p.ctl, o) | __popc(on);
+        }
+    }
+};
+
 // The inputs of all rows into L1 at once, by one block: beside a job that fills the memory queue every trip to L2 takes microseconds, and without this each row of
 // the jobs below would make its own. Returns a word that has to be used (keep_alive)
 DI unsigned warm_rows(const bf16* x, int xr, int nr) {
@@ -341,8 +455,9 @@ DI unsigned warm_rows(const bf16* x, int xr, int nr) {
 // BfG for all rows: the weights stay in registers, the rows take turns
 template <int G, int B, int UU> struct BfGR {
     GemvP p; unsigned* rc = nullptr;                  // rc: a counter per 128 rows, one per warp
+    const unsigned* wc = nullptr; int wn = 0;         // waits for this counter itself, with its weights under way
     static constexpr int RU = 8, rpu = UU * 32 / G;
-    DI void run(int blk, int unit, u64*) const {
+    DI void run(int blk, int unit, u64* prof) const {
         const int lane = threadIdx.x & 31, pos = lane & (G - 1), rg = lane / G, n0 = unit * RU, n1 = min(n0 + RU, p.nr);
         const int r0 = (blk * (blockDim.x >> 5) + (threadIdx.x >> 5)) * rpu + rg;
         constexpr int CR = 32 / G;
@@ -352,6 +467,8 @@ template <int G, int B, int UU> struct BfGR {
         for (int u = 0; u < UU; u++)
 #pragma unroll
             for (int k = 0; k < B * 4; k++) v[u][k] = r0 - rg < p.rows ? ldcs(p.w + (size_t)(r0 + u * CR) * p.nb * 64 + (pos * B * 4 + k) * 16) : make_uint4(0, 0, 0, 0);
+        if (wc) wait_count(wc, p.ctl, wn);
+        PMARK(prof, 6);
         const unsigned keep = WARM ? warm_rows(p.x + n0 * p.xr, p.xr, n1 - n0) : 0u;
         if (r0 - rg >= p.rows) return;
 #pragma unroll 1
@@ -386,12 +503,12 @@ template <int G, int B, int UU> struct BfGR {
         }
     }
 };
-// The same for a whole matrix and many rows of the step: a block keeps the inputs of 8 rows in shared memory and walks over the weight rows, the next one's always under way
-struct BfW {
+// The same for a whole matrix and many rows of the step: a block keeps the inputs of G rows in shared memory and walks over the weight rows, the next one's always under way
+template <int G = 8, int POOL = GDPW_POOL> struct BfW {
     GemvP p; int nblk;
     static constexpr int RU = MAXR;
     DI void run(int blk, int, u64*) const {
-        const int lane = threadIdx.x & 31, nw = blockDim.x >> 5, nu = (p.nr + 7) / 8, un = blk % nu, n0 = un * 8, n1 = min(n0 + 8, p.nr), step = (nblk + nu - 1 - un) / nu * nw;
+        const int lane = threadIdx.x & 31, nw = blockDim.x >> 5, nu = (p.nr + G - 1) / G, un = blk % nu, n0 = un * G, n1 = min(n0 + G, p.nr), step = (nblk + nu - 1 - un) / nu * nw;
         int r = blk / nu * nw + (threadIdx.x >> 5);
         uint4 nx[12];
         auto load = [&](int i) {
@@ -399,7 +516,8 @@ struct BfW {
             for (int k = 0; k < 12; k++) nx[k] = ldcs(p.w + (size_t)i * p.nb * 64 + (lane * 12 + k) * 16);
         };
         if (r < p.rows) load(r);
-        uint4 (&in)[8][12][32] = *(uint4 (*)[8][12][32])shared_pool<GDPW_POOL>();   // the 32 words of a load side by side: else they hit the same banks
+        static_assert(G % 4 == 0 && G * 6144 <= POOL);
+        uint4 (&in)[G][12][32] = *(uint4 (*)[G][12][32])shared_pool<POOL>();   // the 32 words of a load side by side: else they hit the same banks
 #pragma unroll 1
         for (int i = threadIdx.x; i < (n1 - n0) * 384; i += 4 * blockDim.x) {
             uint4 z[4];
@@ -409,11 +527,11 @@ struct BfW {
             for (int k = 0; k < 4; k++) { const int s = i + k * blockDim.x; if (s < (n1 - n0) * 384) in[s / 384][s % 12][s % 384 / 12] = z[k]; }
         }
         __syncthreads();
-        float rs[8];
+        float rs[G];
 #pragma unroll
-        for (int n = 0; n < 8; n++) rs[n] = n0 + n < n1 ? p.ssp[(n0 + n) * SSS + lane] : 0.f;
+        for (int n = 0; n < G; n++) rs[n] = n0 + n < n1 ? p.ssp[(n0 + n) * SSS + lane] : 0.f;
 #pragma unroll
-        for (int n = 0; n < 8; n++) rs[n] = rsqrtf(wsum(rs[n]) * p.ssn + 1e-5f);   // rms_scale
+        for (int n = 0; n < G; n++) rs[n] = rsqrtf(wsum(rs[n]) * p.ssn + 1e-5f);   // rms_scale
 #pragma unroll 1
         while (r < p.rows) {
             float w[96];
@@ -421,7 +539,7 @@ struct BfW {
             for (int k = 0; k < 12; k++) w[8 * k] = lo(nx[k].x), w[8 * k + 1] = hi(nx[k].x), w[8 * k + 2] = lo(nx[k].y), w[8 * k + 3] = hi(nx[k].y), w[8 * k + 4] = lo(nx[k].z), w[8 * k + 5] = hi(nx[k].z), w[8 * k + 6] = lo(nx[k].w), w[8 * k + 7] = hi(nx[k].w);
             if (r + step < p.rows) load(r + step);
 #pragma unroll 1
-            for (int m = 0; m < 8; m += 4) {              // four rows side by side: each is one long chain of sums
+            for (int m = 0; m < G; m += 4) {              // four rows side by side: each is one long chain of sums
                 float a[4], d[4];
 #pragma unroll
                 for (int b = 0; b < 3; b++) {             // sums in the order of BfG<32, 3, 1>
@@ -609,7 +727,8 @@ template <int GR = 1> struct ScreenR {                     // GR: groups of 8 ro
 // CHUNK_SUMS: the order of Tc<F4, 1, 3>, a warp per chunk; false: of Tc<F4, 3, 1>
 // It walks in pieces of two tiles and leaves lists (ListP of a user: [row * TOPK + slot]) for a ColL of LK pieces per warp
 // AHEAD: chunks on their way beside the one in work
-template <bool CHUNK_SUMS, int LK, int AHEAD = 1> struct ExS {
+// CTR: a warp takes the next piece from a counter (p.y, zero at the start of the step) and not every `warps`-th one: blocks that start late or wait take less, and no last round is half empty [m5-many-counter]
+template <bool CHUNK_SUMS, int LK, int AHEAD = 1, bool CTR = false> struct ExS {
     GemvP p; const UnionL* un; ListP ls; int nblk;
     static constexpr int RU = MAXR;
     struct Ck { uint2 v[8]; uint4 sc; };
@@ -626,7 +745,10 @@ template <bool CHUNK_SUMS, int LK, int AHEAD = 1> struct ExS {
             const int id = un->id[i / per];
             return id < 0 ? nullptr : p.w + (u64)id * p.estride + (u64)(i % per) * tc_tile(F4, 24);
         };
-        int i = (blk * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 2;
+        auto claim = [&](int n) { return lane == 0 ? (int)atomicAdd((unsigned*)p.y, (unsigned)n) : 0; };   // on its way until a shuffle asks for it
+        int i = (blk * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 2, nc = 0;
+        bool two = true;                              // the first claim is for two pieces
+        if constexpr (CTR) nc = claim(2), i = __shfl_sync(0xffffffffu, nc, 0) * 2;
         const char* w = at(i);
         if (!w) return;
         Ck cur, nx[AHEAD];
@@ -635,7 +757,11 @@ template <bool CHUNK_SUMS, int LK, int AHEAD = 1> struct ExS {
         float tile0[4];
 #pragma unroll 1
         while (w) {
-            const int ni = (i & 1) ? i - 1 + 2 * warps : i + 1;
+            int ni = (i & 1) ? i - 1 + 2 * warps : i + 1;
+            if constexpr (CTR) if (i & 1) {               // a piece ahead: the answer has the time of six chunks
+                ni = two ? i + 1 : __shfl_sync(0xffffffffu, nc, 0) * 2;
+                two = false, nc = claim(1);
+            }
             const char* wn = at(ni);
             const int u = i / per, in = un->user[u][g], o0 = un->user[u][2 * q], o1 = un->user[u][2 * q + 1];
             const uint4* xb = (const uint4*)(p.x + (max(in, 0) >> 4) * p.xr) + q;
@@ -659,7 +785,7 @@ template <bool CHUNK_SUMS, int LK, int AHEAD = 1> struct ExS {
                         unsigned a[4], d[4];
                         float ac2[4] = {0.f, 0.f, 0.f, 0.f};
                         acc[b][0] = acc[b][1] = acc[b][2] = acc[b][3] = 0.f;
-                        pair4(cur.v[kb].x, a), pair4(cur.v[kb].y, d);
+                        tile4(cur.v[kb].x, cur.v[kb].y, a, d);
                         mma(acc[b], a, x.x, x.y);
                         mma(ac2, d, x.z, x.w);
 #pragma unroll
@@ -866,6 +992,7 @@ template <int FMT, int K, int NW, int UN = 1, int POOL = UN * NW * (2 * (K * 32 
     using L = ColL<FMT, K, NW, UN, POOL>;
     static int parts_of(int nb) { return L::parts_of(nb); }
     static int blocks(int rows, int R, int parts, int rl) { return rows / 128 * parts * ((R + rl - 1) / rl); }
+    static constexpr int RL = UN * 32 / K;            // rl at most: a lane has the count of one piece of one row
     DI void run(int blk, int, u64*) const {
         struct Pool { unsigned list[UN * NW][2][K * 32 + 16]; float sm[UN * NW][128]; };
         static_assert(sizeof(Pool) <= POOL);
@@ -1062,12 +1189,13 @@ template <int POOL> struct UpW {
 // over the tiles, so weights are read once and nothing else is read twice. The parts' sums meet in GdpS: the sums of TcR<I8, 3, 4, E_CONV> in the same order
 struct GdpWP { GemvP g; const unsigned* xp; const float *xs, *rout; float* part; const unsigned* wc; int wn, nblk; };   // part: [tile][group][part][8 rows][16]
 HD constexpr size_t gdp_part(int tile, int grp, int part) { return ((size_t)(tile * (MAXR / 8) + grp) * 4 + part) * 128; }
-template <int GM> struct GdpW {   // GM: groups of 8 rows, all of them computed
+template <int GM, int POOL = GDPW_POOL> struct GdpW {   // GM: groups of 8 rows, all of them computed
     GdpWP p;
     static constexpr int RU = MAXR, CH = 3;
+    static_assert(CH * 8 * GM * 512 <= POOL);
     struct Ck { uint4 v[8]; uint2 sc; };
     DI void run(int blk, int, u64* prof) const {
-        uint4 (&in)[CH * 8][GM][32] = *(uint4 (*)[CH * 8][GM][32])shared_pool<GDPW_POOL>();
+        uint4 (&in)[CH * 8][GM][32] = *(uint4 (*)[CH * 8][GM][32])shared_pool<POOL>();
         const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, q = lane & 3, nb = p.g.nb, wt = blk & 3, nw = blockDim.x >> 5, b0 = wt * CH * 8, nt = p.g.rows / 16;
         const int step = (p.nblk + 3 - wt) / 4 * nw;      // warps of this part
         int tile = (blk >> 2) * nw + warp;
@@ -1170,7 +1298,7 @@ struct GdpS {     // sums of the 4 parts, conv, SiLU: 4 weight rows of one row o
         float t[4] = {s.x, s.y, s.z, s.w};
         if (m4 * 4 < m.nconv) {                           // the three tokens before: rows of this step, else the ring
             const Ctl& z = *m.ctl;
-            float* hist = m.hist + (size_t)z.st[m.g][z.seq[o]] * m.ss + m4 * 4;
+            float* hist = m.hist + (size_t)z.rst[m.g][o] * m.ss + m4 * 4;
             const unsigned ring = z.pos[o];
             const int back = o - (int)z.seg[o];
             float4 cv[4], hv[4];

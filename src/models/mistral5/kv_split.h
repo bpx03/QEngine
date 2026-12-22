@@ -14,15 +14,18 @@
 #else
 #define M5_KVFN inline
 #endif
-// Cards of the tensor parallel split: 3, or 2 in a build with -DM5_NG=2 (its own library, build_mistral5_2; AGENTS.md "2 cards")
+// Cards of the tensor parallel split: 3, or 2 or 4 in a build with -DM5_NG (libraries of their own, build_mistral5_2 and _4; AGENTS.md "2 and 4 cards"). Who has what: state_split.h
 #ifndef M5_NG
 #define M5_NG 3
 #endif
 namespace m5 {
 constexpr int NG = M5_NG;
-static_assert(NG == 2 || NG == 3, "M5_NG: 2 or 3 cards");
+static_assert(NG >= 2 && NG <= 4, "M5_NG: 2, 3 or 4 cards");
+// A value that depends on the number of cards: all three have to be given. The rule for everything that does: no "NG == 3 ? a : b", and every arm behind #if M5_NG names its numbers of cards, no bare
+// #else (tests/mistral5_ng_arms_test.py): such an else meant "2 cards" and would be taken by 4 as well
+template <class T> M5_KVHD T ng_pick(T two, T three, T four) { return NG == 2 ? two : NG == 3 ? three : four; }
 constexpr int KVBL = 32, KVRND = KVBL * NG;               // rows of a block, of a round over the cards
-M5_KVHD int kv_turn(int card) { return card ? NG - card : 0; }                      // cards 0, 2, 1 take turns 0, 1, 2 (2 cards: 0, 1)
+M5_KVHD int kv_turn(int card) { return card ? NG - card : 0; }                      // cards 0, 2, 1 take turns 0, 1, 2 (2 cards: 0, 1; 4 cards: 0, 3, 2, 1)
 M5_KVHD int kv_turn_of(int pos) { return pos / KVBL % NG; }                         // the turn that holds a position
 M5_KVHD int kv_place(int pos) { return pos / KVRND * KVBL + pos % KVBL; }           // its row there
 M5_KVHD int kv_pos(int turn, int row) { return (row / KVBL * NG + turn) * KVBL + row % KVBL; }   // and back
@@ -43,7 +46,8 @@ struct Pages {
 // over the page. What the equal split promises holds here too: blocks of 32 rows, side by side on their card, places that grow with the positions; and a page holds whole blocks on every
 // card, so its number is the same on all of them, only its bytes differ. The equal split does not read these tables on the cards (kernels: SP 1, uneven: SP 2); on the host the
 // functions of a map with `even` are the ones above. Plain data: a copy lies in the constant memory of every card (kernels.cuh g_kvm)
-constexpr int KVBP = KVPG / KVBL;                         // blocks of a page: 96, 64 with 2 cards
+constexpr int KVBP = KVPG / KVBL;                         // blocks of a page: 32 per card
+static_assert(KVBP <= 255, "KvMap counts the blocks of a page in bytes");
 struct KvMap {
     int h[NG], own, even;                                 // blocks of a page by turn; rows of a page on the card that has this copy (cards only)
     unsigned char turn[KVBP], cum[NG][KVBP], blk[NG][KVBP];   // turn of a block; blocks of a turn before it; the i-th block of a turn
@@ -106,6 +110,8 @@ inline bool kv_split_arg(const char* s, int& mode, int (&h)[NG]) {
     mode = 1;
     return true;
 }
-// A recurrent state takes SPG pages, each with SLY of its layers
-constexpr int SPG = NG == 3 ? 4 : 7, SLY = NG == 3 ? 8 : 5;   // 2 cards: a layer of 12 heads is 0.93 MB, 8 of them do not fit a page of 5.4 MB
+// A recurrent state takes SPG pages, each with SLY of its 32 layers. 2 cards: a layer of 12 heads is 0.93 MB, 8 of them do not fit a page of 5.4 MB. 4 cards: one of 6 heads is 0.47 MB, 11 fit;
+// 3 pages instead of 4 are 6 MB less per conversation and card
+constexpr int SPG = ng_pick(7, 4, 3), SLY = ng_pick(5, 8, 11);
+static_assert(SPG * SLY >= 32, "every recurrent layer has a place");
 }  // namespace m5

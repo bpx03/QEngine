@@ -42,7 +42,8 @@ struct Stager {   // one per card: two staging buffers used in turn
         p.rstr = w0.width, p.sstr = s0.width, p.cstr = p.scstr = one, p.dstr = dstr;
         if (fmt == I8) k_pack_steps<<<(rows * (nb / 4) + 255) / 256, 256, 0, c.s>>>(p);
         Mat m; m.rows = rows, m.nb = nb, m.fmt = fmt, m.tc = tc;
-        const u64 words = m.bytes() / 4;
+        MCHECK(tc == 2 || row_whole(fmt, tc, rows), "%d rows are no whole tiles", rows);
+        const u64 words = (tc == 2 ? m.bytes() : row_at(fmt, tc, nb, rows)) / 4;
         k_pack<<<(unsigned)((words * n + 255) / 256), 256, 0, c.s>>>(p, words, n);
         CU(cudaGetLastError());
         CU(cudaEventRecord(ev[k], c.s));
@@ -81,14 +82,18 @@ void Engine::Impl::load_card(const SafeTensors& st, int r) {
         m.p = k.mal<char>(m.bytes() * copies);
         return m;
     };
+    // bf16 rows of a full input, with room behind them for the other cards' rows where the prefill lets the owner of a token compute those too (Prefill::load_owner fills it); the matrix is the card's own rows
+    const bool all_rows = pf_owner();
+    auto wide = [&](int rows, int all) { Mat m = mat(BF, 0, all_rows && all ? all : rows, 96); m.rows = rows; return m; };
     // rows [r0, r0 + rows) and columns [c0, c0 + 32 nb) of a bf16 matrix of C columns at `data` (F8: its scales at `qd`) into the rows of m from `at` on
     auto put_at = [&](Mat& m, int at, const char* data, const char* qd, long long C, int r0, int rows, int c0) {
         const int tr = m.tc ? 16 : 4, w = m.nb * 64, step = (int)std::min<u64>(rows, (Stager::CAP - 4096) / (w + m.nb * 4) / tr * tr);
+        MCHECK(row_whole(m.fmt, m.tc, at) && row_whole(m.fmt, m.tc, rows) && at + rows <= m.rows, "rows %d .. %d of a matrix of %d are no whole tiles", at, at + rows, m.rows);
         for (int a = 0; a < rows; a += step) {
             const int n = std::min(step, rows - a);
             std::function<Stager::Src(int)> sc;
             if (qd) sc = [=](int) { return Stager::Src{qd + ((size_t)(r0 + a) * (C / 32) + c0 / 32) * 4, (u64)C / 32 * 4, (u64)m.nb * 4}; };
-            sg.pack(m.fmt, m.tc, m.nb, n, 1, m.p + (u64)(at + a) / tr * m.tile(), 0, [=](int) { return Stager::Src{data + ((size_t)(r0 + a) * C + c0) * 2, (u64)C * 2, (u64)w}; }, sc);
+            sg.pack(m.fmt, m.tc, m.nb, n, 1, m.p + row_at(m.fmt, m.tc, m.nb, at + a), 0, [=](int) { return Stager::Src{data + ((size_t)(r0 + a) * C + c0) * 2, (u64)C * 2, (u64)w}; }, sc);
         }
     };
     auto put = [&](Mat& m, int at, const std::string& name, long long R, long long C, int r0, int rows, int c0) {
@@ -98,7 +103,7 @@ void Engine::Impl::load_card(const SafeTensors& st, int r) {
     };
     // Cold experts (Config::cold, moe_heat.h): the routed experts of each MoE layer in the order of moe_heat.h, the least routed last; the gate rows and the bias in the same order,
     // so the router's ids are places in that order. The experts are loaded last: what the other weights leave free decides how many stay in VRAM (cold_hot)
-    const bool heat = cfg.cold > 0 || (cfg.cold < 0 && NG == 2) || cfg.cold == -2;
+    const bool heat = cfg.cold > 0 || (cfg.cold < 0 && ng_pick(true, false, false)) || cfg.cold == -2;   // (-1: only two cards of 24 GB are too few for all experts)
     struct Later { int li, mi; std::string f; bool low; };
     std::vector<Later> later;
     int nmoe = 0;
@@ -146,7 +151,7 @@ void Engine::Impl::load_card(const SafeTensors& st, int r) {
         const unsigned short* pm = heat && mi >= 0 ? HEAT[mi] : nullptr;
         MCHECK(mi < HEAT_LAYERS, "MoE layer %d: moe_heat.h has %d", mi, HEAT_LAYERS);
         if (r == 0 && li >= 0) { MCHECK(li < 64, "block %d", li); heat_ids[li] = pm; }
-        l.rd = mat(BF, 0, RTR[r] + LATR, 96);
+        l.rd = wide(RTR[r] + LATR, li >= 0 ? NEXP + LAT : 0);
         if (!pm) put(l.rd, 0, f + "gate", NEXP, H, RTR0[r], RTR[r], 0);
         else {                                                         // the gate rows of this card's places
             const TensorInfo& t = ck.get(f + "gate.weight", "BF16", {NEXP, H});
@@ -184,7 +189,7 @@ void Engine::Impl::load_card(const SafeTensors& st, int r) {
             put(l.gdp, 4 * GQR + 3 * GOR, a + "wo_gate", 1536, H, r * GOR, GOR, 0);
             l.wo = mat(hfmt, 1, H, GOR / 32);
             put(l.wo, 0, a + "wo", H, 1536, 0, H, r * GOR);
-            l.db = mat(BF, 0, 4 * GHC, 96);
+            l.db = wide(4 * GHC, 4 * GHC * NG);
             put(l.db, 0, a + "w_decay", 24, H, r * GHC, GHC, 0);
             put(l.db, GHC, a + "w_beta", 72, H, r * 3 * GHC, 3 * GHC, 0);
             std::vector<float> cw;
@@ -261,8 +266,8 @@ void Engine::Impl::load_card(const SafeTensors& st, int r) {
         hot = cfg.cold >= 0 ? NEXP - std::min(cfg.cold, NEXP) : (int)std::clamp(((double)fr - keep - fixed) / ((double)per * nmoe), 0., (double)NEXP);
     }
     CUdevice cd; int numa = 0;
-    if (cuDeviceGet(&cd, r) != CUDA_SUCCESS || cuDeviceGetAttribute(&numa, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, cd) != CUDA_SUCCESS || numa < 0) numa = 0;
-    MCHECK(hot == NEXP || qe_vmm::supported_host(r), "card %d: experts in host memory need host-located VMM (CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED)", r);
+    if (cuDeviceGet(&cd, dev_of(r)) != CUDA_SUCCESS || cuDeviceGetAttribute(&numa, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, cd) != CUDA_SUCCESS || numa < 0) numa = 0;
+    MCHECK(hot == NEXP || qe_vmm::supported_host(dev_of(r)), "card %d: experts in host memory need host-located VMM (CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED)", r);
     if (hot < NEXP) {
         const double hb = (double)(NEXP - hot) * per * nmoe;
         MCHECK(pins.take(hb, 4e9), "card %d: %d of %d experts per layer would go to host memory (%.1f GB pinned; the cards together: %.1f GB before it, host RAM headroom %.1f GB "
@@ -286,13 +291,13 @@ static void load_experts(Stager& sg, const Ckpt& ck, Layer& l, const std::string
         if (!xr) { m->p = k.mal<char>(m->bytes() * NEXP); continue; }
         xr->emplace_back();                                            // the first `hot` experts in VRAM (whole 2 MB chunks), the rest host memory mapped for this card
         qe_vmm::Range& g = xr->back();
-        MCHECK(g.reserve(r, m->bytes() * NEXP, 2u << 20, "mistral5 experts"), "card %d: cannot reserve an address range for the experts", r);
+        MCHECK(g.reserve(dev_of(r), m->bytes() * NEXP, 2u << 20, "mistral5 experts"), "card %d: cannot reserve an address range for the experts", r);
         const size_t nd = std::min(g.ch.size(), (size_t)((m->bytes() * hot + g.chunk - 1) / g.chunk));
         MCHECK(g.map_chunks(0, nd, k.s, nullptr, false), "card %d: no VRAM for %d experts per layer; set M5_COLD (experts per layer in host RAM) higher", r, hot);
         MCHECK(g.map_chunks(nd, g.ch.size(), k.s, nullptr, false, numa), "card %d: no host memory (NUMA node %d) for %d experts per layer", r, numa, NEXP - hot);
         m->p = g.base;
     }
-    if (exp8) l.lo1 = k.mal<unsigned char>((u64)NEXP * Er), l.lo2 = k.mal<unsigned char>((u64)NEXP * LAT);
+    if (exp8) l.lo1 = k.mal<unsigned char>((u64)NEXP * Er + 4), l.lo2 = k.mal<unsigned char>((u64)NEXP * LAT);
     const int N = 64;
     for (int e0 = 0; e0 < NEXP; e0 += N) {
         auto T = [&](int e, const char* w, const char* what, long long a, long long b) { return ck.get(f + "experts." + std::to_string(perm ? perm[e0 + e] : e0 + e) + "." + w + "." + what, "U8", {a, b}).data; };
@@ -304,9 +309,14 @@ static void load_experts(Stager& sg, const Ckpt& ck, Layer& l, const std::string
                 [&](int e) { return Stager::Src{t[e][2] + ER0[r] / 2, 2048, (u64)Er / 2}; }, [&](int e) { return Stager::Src{t[e][3] + ER0[r] / 32, 128, (u64)Eb}; });
     }
     if (!exp8) return;
+    CU(cudaMemsetAsync(l.lo1 + (u64)NEXP * Er, 0, 4, k.s));
     k_pf_low<<<(NEXP * Er + 255) / 256, 256, 0, k.s>>>(l.ew1.p, l.ew1.bytes(), F4, Er, LAT / 32, l.lo1);
     k_pf_low<<<(NEXP * LAT + 255) / 256, 256, 0, k.s>>>(l.ew2.p, l.ew2.bytes(), F4C, LAT, Eb, l.lo2);
     CU(cudaGetLastError());
+    unsigned wide = 0;
+    CU(cudaMemcpyAsync(&wide, l.lo1 + (u64)NEXP * Er, 4, cudaMemcpyDeviceToHost, k.s));
+    CU(cudaStreamSynchronize(k.s));
+    MCHECK(!wide, "%s: %u rows of the experts' w1 have block scales more than 3 bits apart, too far for the fast mode's INT8 products: start this checkpoint in the original mode (M5_GDP=bf16)", f.c_str(), wide);
 }
 
 void Engine::Impl::load() {

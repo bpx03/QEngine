@@ -259,6 +259,27 @@ models:
       stripParams: "${QE_STRIP}"
     ttl: 31536000
 
+  # @profile qe-m5-4c-262k cards=4
+  qe-m5-4c-262k:
+    # Mistral 5 Nano, 4 cards from 16 GB each, context 262K. On small cards the engine moves the conversation memory (and experts, if it has to) to
+    # host RAM by itself (with the display card only when opted in: 1.5 GB kept free on it)
+    cmd: ${QE_SRV} --model "{{MODEL_M5}}" --served-name qe-m5-4c-262k --devices 0,1,2,3
+    cmdStop: ${QE_STOP}
+    aliases: [qe-m5-4c-low-262k, qe-m5-4c-xhigh-262k, qe-m5-4c-off-262k]
+    env:
+      - "CUDA_DEVICE_ORDER=PCI_BUS_ID"
+      - "CUDA_VISIBLE_DEVICES={{GPU4}}"
+      - "QE_RESERVE_GB={{M5_4C_RESERVE}}"
+      - "QE_LIB={{ROOT}}/build/qmistral5_4.dll"
+      - "M5_SLOTS={{SLOTS}}"
+      - "HOME={{DATA}}"
+      - "PYTHONUTF8=1"
+      - "QE_EFFORT_BY_MODEL=qe-m5-4c-low-262k=low,qe-m5-4c-xhigh-262k=max,qe-m5-4c-off-262k=low"
+    concurrencyLimit: 32
+    filters:
+      stripParams: "${QE_STRIP}"
+    ttl: 31536000
+
   # @profile qe-m5-3c-1m cards=3
   qe-m5-3c-1m:
     # Mistral 5 Nano, 3 cards, K/V rows in host RAM (12 GB pinned), context 1M (long documents; with the display card only when opted in: 1.5 GB kept free on it)

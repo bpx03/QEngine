@@ -3,12 +3,17 @@
 #include "engine.h"
 #include "step_plan.h"
 #include "sample_rule.h"
+#include "sample_pick.h"
 #include "kv_split.h"
 #include "kv_plan.h"
 #include "moe_heat.h"
 #include "load_pins.h"
 #include "exchange_comm.h"
+#if M5_NG == 4
+#include "memory_start.h"
+#endif
 
+#include <cuda.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -43,6 +48,9 @@
 #include "../../common/vram_reserve.h"
 
 #include <sys/mman.h>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 // The fatal paths of the common headers (memory_vmm.h, img_table.h: CUDA_CHECK, CHECK). This engine has no device watchdog (kernels/watchdog.cu):
 // they throw like MCHECK, and the server library treats it as a stopped card (capi_srv.h)
@@ -83,6 +91,7 @@ static void par(int n, const std::function<void(int)>& f) {
 }
 
 #include "kernels.cuh"
+#include "step_rank.cuh"
 #include "state.cuh"
 #include "load.cuh"
 #include "step_pool.cuh"
@@ -94,7 +103,9 @@ static void par(int n, const std::function<void(int)>& f) {
 #include "step_batch.cuh"
 #include "prefill.cuh"
 #include "step_uneven.cuh"
+#include "step_steer.cuh"
 #include "step_taps.cuh"
+#include "step_vram.cuh"
 #include "step.cuh"
 #include "step_profile.cuh"
 #include "step_check.cuh"
@@ -104,5 +115,6 @@ static void par(int n, const std::function<void(int)>& f) {
 #include "step_batch_check.cuh"
 #include "step_mtp_check.cuh"
 #include "step_sample_check.cuh"
+#include "step_steer_check.cuh"
 
 }  // namespace m5

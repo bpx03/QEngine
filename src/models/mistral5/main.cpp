@@ -6,9 +6,11 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 
+#include "../../common/steer.h"
 #include "engine.h"
 #include "main_summary.h"
 
@@ -20,7 +22,7 @@ static const char* USAGE =
     "  --kv split|copy|ram  K/V cache of the attention layers: split over the cards by position (default), a copy on every card (NG times the bytes per token), or split with\n"
     "                    the K/V rows in host RAM and their index rows and a row cache on the cards\n"
     "  --kv-cache N      --kv ram: K/V rows per layer that each card keeps (32768)\n"
-    "  --cold N          routed experts per MoE layer in host RAM, the least routed (moe_heat.h); default: none on 3 cards, on 2 cards what VRAM needs (M5_COLD_KEEP_GB)\n"
+    "  --cold N          routed experts per MoE layer in host RAM, the least routed (moe_heat.h); default: none on 3 and 4 cards, on 2 cards what VRAM needs (M5_COLD_KEEP_GB)\n"
     "  --pf-exp int8|bf16   expert inputs in the prefill: rounded to INT8 (default with --gdp int8) or bf16 (default with --gdp bf16)\n"
     "  --pf-gdp int8|bf16   with --gdp int8: GDP inputs in the prefill, rounded to INT8 (default) or bf16\n"
     "  --pf-link 16|32   partial sums on the links of the prefill: int16 with block steps (default with --gdp int8) or fp32\n"
@@ -28,31 +30,41 @@ static const char* USAGE =
     "  --prompt-len N   use only the first N ids of every file\n"
     "  --chunk N     rows of a prefill chunk (default 8192); 0: the prompt goes in token by token\n"
     "  --pf-bench    rates of the prefill GEMMs and the links alone; --pf-profile: stage table of the prefill\n"
+    "  --pf-pieces N,N..  the prompt in pieces: what comes before, then pieces of N tokens, each timed alone, a line each; with --pf-profile a stage table of each; --gen after that\n"
     "  --pf-runs N   prefill the prompts N times (warm cards); the last time counts\n"
+    "  --pf-turns H,N,X...  chunks of 604 to 8,014 tokens behind H tokens of history (the text of --ids, repeated), N times for every form X of the exchanges (M5_PF_X) in turn (test only)\n"
     "  --check-paths  state and last row after the prompt: prefill against token by token\n"
     "  --eos         stop at the end-of-sequence token (checked every 64 tokens)\n"
     "  --check-select  compare the indexer's selection of the last step with a sort on the host\n"
     "  --check-multi N  prompts of --ids through prefill_multi in pieces of N..3N tokens against each alone, also with a NaN in one (test)\n"
-    "  --fault KIND  provoke a fault and check how it ends (test only): late, nan, stop, stall, dstall, leak (step_fault.cuh)\n"
+    "  --check-cuts N  the state after the prompts of --ids, from token N on (1003; every next one 71 further) behind a reply: the same bits for every budget, in one or two lanes, alone or beside\n"
+    "                each other; above 16384 with --ctx for all of them together (test)\n"
+    "  --fault KIND  provoke a fault and check how it ends (test only): late, nan, stop, stall, dstall, graph, leak (step_fault.cuh)\n"
     "  --taps JOBS DIR   write the inputs of the offline drafter tests (test only, step_taps.cuh)\n"
     "  --profile     stage table of the last 4 steps (m5_run_prof only)\n"
-    "  --rows N      speed of a step with N rows of one sequence: the text goes on after --prompt-len, N tokens a step, all accepted (--gen: steps)\n"
+    "  --rows N[,N..]  speed of a step with N rows of one sequence: the text goes on after --prompt-len, N tokens a step, all accepted (--gen: steps of each N)\n"
+    "                    --unsure: as drafts, so that a step of one row runs the kernels for several; --convs C: the N rows are of C conversations, N / C each (test only); --temp ..: sampled\n"
     "  --mtp N       drafts per step from the MTP layer (1 .. 7), 0 (default): plain decoding. With --ids: one prompt; several, or --check-select, decode without drafts\n"
     "  --jobs FILE   greedy text of many prompts one after the other, lines \"NAME IDS_FILE GEN ...\" (names s_*: left out), up to the end-of-sequence token; with --mtp also with drafts\n"
     "                and compared; --jobs-out FILE: tokens, ms and tokens per step as text; --depth N: always N drafts per step; --no-plain: only with drafts; --ids-out FILE: the tokens of every text; --ref FILE: compares them with those of another run: the first other token and the two best logits there\n"
     "  --lookup      also copied drafts (prompt lookup): what followed an earlier match of the text's end in prompt and reply, beside the MTP drafts (needs --mtp; on by default in the server, M5_LOOKUP=0 off).\n"
     "                --lk-min N (6) --lk-lo N (4): a match of N tokens drafts that many if the MTP layer agrees; --lk-hi N (12) --lk-lmax N (7): a match this long drafts at once\n"
     "  --mtp-basis weights|full|FILE   the draft head: on 512 directions derived from the weights (default), the full one, or directions from a file (m5_draft.py basis); --draft-log FILE: depth, right or wrong, probability of every draft\n"
-    "  --temp T --top-p P --top-k K --min-p P --seed S   sampling, with --mtp and --ids or --jobs (default: greedy); --check-sample N: the sampler against the rule on the host, N draws a case (test only)\n"
+    "  --temp T --top-p P --top-k K --min-p P --seed S   sampling, with --mtp and --ids or --jobs, or with --batch or --rows (default: greedy); --check-sample N: the sampler against the rule on the host, N draws a case (test only)\n"
     "  --check-mtp N   N tokens with drafts against plain steps: text, state, stops, NaN (test only)\n"
     "  --mtp-dump NP,N,DEPTH[,pf] FILE   drafter passes over the text of --ids, for m5_draft.py check (test only, step_mtp_check.cuh)\n"
+    "  --draft-tables JOBS DIR   what the drafter knows at every token of sampled replies, for m5_draft_replay.py (test only, step_mtp_check.cuh)\n"
     "  --check-rows N  steps with 2 .. N rows against one row at a time, bit by bit (test only, step_rows_check.cuh)\n"
+    "  --several       with --check-rows: only the parts with several texts in a step (long texts)\n"
     "  --batch       the prompts of --ids (equal lengths) alone one after the other, then together: speed and whether the texts are equal\n"
     "  --churn N     the prompts of --ids, of any lengths, join and leave at random, at most N at once: pauses, texts as alone; --cold: graphs are captured on first use\n"
     "  --check-batch  what batches keep apart: MTP cache, reuse of a sequence, full context, NaN flags, tags of the passes (test only, step_batch_check.cuh)\n"
     "  --max-rows N  with --batch, --churn and --check-batch: most rows of a step (default 32)\n"
     "  --state-hash  hashes of every sequence's state after the prompts and at the end; --watch-weights: are the weights on the cards still the same at the end? (test only: a weak memory cell)\n"
     "  --no-fp8      leave the activations unrounded (test only); --topk K: rows the indexer selects (test only)\n"
+    "  --steer FILE[:SCALE]   every conversation with this steering vector (GGUF and its .json, as QE_STEER); --steer-mode add|project, --steer-layers LO,HI: not those of the .json;\n"
+    "                --steer-mix: only every second one, the first with it (--batch, --churn, --check-multi, --check-cuts)\n"
+    "  --check-steer  the steering against what is known without a reference, on --ids and made-up vectors (test only, step_steer_check.cuh)\n"
     "  --tf DIR      next-token logits, teacher-forced (KL gate, tools/mistral5/m5_kl.py): for every line \"NAME NP IDS_FILE\" of DIR/cases.txt the first NP ids through\n"
     "                the prefill, the rest through decode steps; all logits of every position after the prompt into DIR/NAME.TAG.f32 (--tf-tag TAG; default: int8 or bf16 by --gdp)\n";
 
@@ -67,6 +79,25 @@ static std::vector<int> read_ids(const std::string& path) {
     std::vector<int> v;
     for (int x; is >> x;) v.push_back(x);
     return v;
+}
+
+// --steer-mix: conversation r in sequence seq. Without it all have Config::steer0
+static bool steer_mix = false;
+static void choose(m5::Engine& e, const m5::Config& cfg, int seq, int r) { if (steer_mix) e.steer(seq, r % 2 ? m5::Steer{} : cfg.steer0); }
+static void choose_all(m5::Engine& e, const m5::Config& cfg) { for (int s = 0; s < cfg.seqs; s++) choose(e, cfg, s, s); }
+
+// --check-steer: vector 0 has one direction for all blocks, vector 1 one per block; both modes the same
+static std::vector<float> made_up_vectors() {
+    const int nb = m5::Engine::model_blocks();
+    std::vector<float> w((size_t)2 * 2 * nb * m5::H);
+    unsigned x = 1;
+    for (int v = 0; v < 2; v++) for (int b = 0; b < nb; b++) for (int i = 0; i < m5::H; i++) {
+        float* p = w.data() + ((size_t)v * 2 * nb + b) * m5::H + i;
+        x = x * 1664525u + 1013904223u;
+        *p = !v && b ? w[i] : ((int)(x >> 16) - 32768) / 32768.f * 0.03f;
+        p[(size_t)nb * m5::H] = *p;
+    }
+    return w;
 }
 
 // --tf: teacher-forced logits for m5_kl.py score. The prompt as the server reads it (prefill_prompts), then one decode step per forced token
@@ -196,12 +227,15 @@ static bool run_jobs(m5::Engine& e, const m5::Config& cfg, const std::string& fi
     return !cfg.mtp || same == n;
 }
 
-// The text does not depend on drafts, so a drafter that finds nothing has to show here: at least half of the drafts right, and some made as long as a step has places to spare
-static bool drafts_ok(const m5::BatchStats& s, int most, int rows) { return s.drafts ? 2 * s.held >= s.drafts : 2 * most > rows; }
+// The text does not depend on drafts, so a drafter that finds nothing has to show here: at least half of the drafts right, and some made as long as a step has places to spare and
+// at most 8 conversations (with 16 a 17th row does not pay:, Planner)
+static bool drafts_ok(const m5::BatchStats& s, int most, int rows) { return s.drafts ? 2 * s.held >= s.drafts : most > 8 || 2 * most > rows; }
 
 // Every prompt alone in an engine for one conversation, then all of them together: speed, and whether every text is the same
-static bool run_batch(const m5::Config& cfg, const std::vector<std::vector<int>>& prompts, int gen, bool watch) {
+static bool run_batch(const m5::Config& cfg, const std::vector<std::vector<int>>& prompts, int gen, bool watch, const m5::Sampling& smp) {
     const int n = (int)prompts.size();
+    const bool sampled = smp.temp > 0;                      // every conversation with a seed of its own; run() is greedy, so batch_step() alone is compared
+    auto rule = [&](m5::Engine& e, int seq, int r) { if (sampled) { m5::Sampling s = smp; s.seed += r; e.sampling(seq, s); } };
     auto decode = [&](m5::Engine& e, const std::vector<std::vector<int>>& p, std::vector<std::vector<int>>& out) {
         e.prefill_prompts(p);
         const double t = e.run(gen);
@@ -212,26 +246,33 @@ static bool run_batch(const m5::Config& cfg, const std::vector<std::vector<int>>
     {
         m5::Config c = cfg;
         c.seqs = c.rows = 1, c.mtp = 0;
+        if (sampled) c.rows = 2;                           // sampling() needs step()
         m5::Engine e(c);
-        for (int r = 0; r < n; r++) { std::vector<std::vector<int>> o(1); decode(e, {prompts[r]}, o); one[r] = o[0]; }
+        for (int r = 0; r < n; r++) {
+            choose(e, c, 0, r);
+            if (!sampled) { std::vector<std::vector<int>> o(1); decode(e, {prompts[r]}, o); one[r] = o[0]; continue; }
+            e.prefill_prompts({prompts[r]}), rule(e, 0, r);
+            for (int i = 0, t = prompts[r].back(); i < gen; i++) one[r].push_back(t = e.step({{0, e.next_pos(0), t}})[0]), e.commit({{0, 1}});
+        }
     }
     m5::Engine e(cfg);
+    choose_all(e, cfg);
     if (watch) e.weight_watch(false);
-    const double t = decode(e, prompts, all);
+    const double t = sampled ? 0 : decode(e, prompts, all);
     fflush(stdout);
-    int same = 0;
-    for (int r = 0; r < n; r++) {
+    int same = sampled ? n : 0;
+    for (int r = 0; r < n && !sampled; r++) {
         int i = 0;
         while (i < gen && one[r][i] == all[r][i]) i++;
         same += i == gen;
         if (i < gen) printf("  conversation %d differs from token %d\n", r, i);
     }
-    printf("batch of %d, GDP %s: %.3f ms per step, %.0f tok/s, %.1f per conversation; same text as alone in %d of %d, %d tokens each\n%s", n, cfg.gdp8 ? "int8" : "bf16", t * 1e3 / gen, n * gen / t, gen / t, same, n, gen, e.vram().c_str());
+    if (!sampled) printf("batch of %d, GDP %s: %.3f ms per step, %.0f tok/s, %.1f per conversation; same text as alone in %d of %d, %d tokens each\n%s", n, cfg.gdp8 ? "int8" : "bf16", t * 1e3 / gen, n * gen / t, gen / t, same, n, gen, e.vram().c_str());
     // the same through batch_step: plain, then with drafts
     bool ok = same == n;
     for (int depth = 0; depth <= cfg.mtp; depth += std::max(cfg.mtp, 1)) {
         e.prefill_prompts(prompts);
-        for (int r = 0; r < n; r++) e.lookup(r, prompts[r].data(), (int)prompts[r].size(), depth > 0), e.batch_add(r, prompts[r].back(), 1 << 30);
+        for (int r = 0; r < n; r++) rule(e, r, r), e.lookup(r, prompts[r].data(), (int)prompts[r].size(), depth > 0), e.batch_add(r, prompts[r].back(), 1 << 30);
         std::vector<std::vector<int>> txt(n);
         size_t least = 0;
         bool ended = false;                                // none ends by itself here: one that does has a NaN or a full context, and its text would never get long enough
@@ -267,11 +308,12 @@ static bool run_churn(const m5::Config& cfg, const std::vector<std::vector<int>>
         m5::Engine e(c);
         if (watch) e.weight_watch(false), e.weight_watch(true);
         for (int r = 0; r < n; r++) {
-            e.prefill_prompts({prompts[r]}), e.run(gen);
+            choose(e, c, 0, r), e.prefill_prompts({prompts[r]}), e.run(gen);
             for (int i = 0; i < gen; i++) one[r].push_back(e.token(0, (int)prompts[r].size() - 1 + i));
         }
     }
     m5::Engine e(cfg);
+    choose_all(e, cfg);
     fputs(e.vram().c_str(), stdout);
     if (watch) e.weight_watch(false);
     e.prefill_each(prompts);
@@ -328,12 +370,17 @@ int main(int argc, char** argv) try {
     bool plain = true;
     std::string idsf, ref;
     std::string tf, tftag;
-    std::string dlog;
+    std::string dlog, dtab;
     std::vector<m5::DraftLog> dl;
-    std::vector<int> split;
-    int cmtp = 0, gen = 128, plen = 0, pfn = 1, crows = 0, brows = 0;
-    int churn = 0, mrows = 32, cmulti = 0;
-    bool cbatch = false, batch = false, watch = false, shash = false, pfb = false, paths = false, pfp = false, sel = false, iso = false, prof = false, eos = false;
+    std::vector<int> split, turns, pieces;
+    int cmtp = 0, gen = 128, plen = 0, pfn = 1, crows = 0, brows = 0, convs = 1;
+    bool several = false;
+    std::vector<int> brl;                                  // --rows
+    std::string tok;
+    std::string sfile, slay;                               // --steer
+    int smode = -1; bool csteer = false;
+    int churn = 0, mrows = 32, cmulti = 0, ccuts = 0;
+    bool unsure = false, cbatch = false, batch = false, watch = false, shash = false, pfb = false, paths = false, pfp = false, sel = false, iso = false, prof = false, eos = false;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         auto val = [&] { if (i + 1 >= argc) throw std::runtime_error("missing value of " + a); return std::string(argv[++i]); };
@@ -355,12 +402,17 @@ int main(int argc, char** argv) try {
         else if (a == "--prompt-len") plen = atoi(val().c_str());
         else if (a == "--chunk") cfg.chunk = atoi(val().c_str());
         else if (a == "--pf-bench") pfb = true;
+        else if (a == "--pf-pieces") { cfg.rows = std::max(cfg.rows, 2); std::stringstream ss(val()); for (std::string f; std::getline(ss, f, ',');) pieces.push_back(atoi(f.c_str())); }
+        else if (a == "--pf-turns") { std::stringstream ss(val()); for (std::string f; std::getline(ss, f, ',');) turns.push_back(atoi(f.c_str())); }
         else if (a == "--pf-runs") pfn = atoi(val().c_str());
         else if (a == "--check-paths") paths = true;
         else if (a == "--pf-profile") pfp = true;
         else if (a == "--eos") eos = true;
-        else if (a == "--rows") brows = atoi(val().c_str());
+        else if (a == "--rows") for (std::stringstream l(val()); std::getline(l, tok, ',');) brl.push_back(atoi(tok.c_str())), brows = std::max(brows, brl.back());
+        else if (a == "--unsure") unsure = true;
+        else if (a == "--convs") convs = std::max(1, atoi(val().c_str()));
         else if (a == "--check-rows") crows = atoi(val().c_str());
+        else if (a == "--several") several = true;
         else if (a == "--check") check = val();
         else if (a == "--split") { std::stringstream ss(val()); for (std::string f; std::getline(ss, f, ',');) split.push_back(atoi(f.c_str())); }
         else if (a == "--fault") fault = val();
@@ -389,10 +441,12 @@ int main(int argc, char** argv) try {
         else if (a == "--check-mtp") cmtp = atoi(val().c_str());
         else if (a == "--mtp-dump") mdump = val(), mfile = val();
         else if (a == "--taps") taps = val(), tapdir = val();
+        else if (a == "--draft-tables") dtab = val(), tapdir = val();
         else if (a == "--state-hash") shash = true;
         else if (a == "--batch") batch = true;
         else if (a == "--check-batch") cbatch = true;
         else if (a == "--check-multi") cmulti = atoi(val().c_str());
+        else if (a == "--check-cuts") ccuts = atoi(val().c_str());
         else if (a == "--churn") churn = atoi(val().c_str());
         else if (a == "--max-rows") mrows = atoi(val().c_str());
         else if (a == "--cold") cfg.warm = false;
@@ -400,9 +454,24 @@ int main(int argc, char** argv) try {
         else if (a == "--iso") iso = true;
         else if (a == "--check-select") sel = true;
         else if (a == "--profile") prof = true;
+        else if (a == "--steer") sfile = val();
+        else if (a == "--steer-mode") { const std::string v = val(); if (v != "add" && v != "project") throw std::runtime_error("--steer-mode add or project"); smode = v == "project"; }
+        else if (a == "--steer-layers") slay = val();
+        else if (a == "--steer-mix") steer_mix = true;
+        else if (a == "--check-steer") csteer = true;
         else { fputs(USAGE, a == "--help" ? stdout : stderr); return a == "--help" ? 0 : 2; }
     }
-    if (ids.empty() && check.empty() && !pfb && taps.empty() && jobs.empty() && tf.empty()) { fputs(USAGE, stderr); return 2; }
+    if (prof) cfg.warm = false;                            // the stage table names the launches of the graph that was captured last
+    if (ids.empty() && check.empty() && !pfb && taps.empty() && dtab.empty() && jobs.empty() && tf.empty()) { fputs(USAGE, stderr); return 2; }
+    if (!sfile.empty()) {
+        const qsteer::SteerSpec v = qsteer::steer_load(sfile, "", m5::H, m5::Engine::model_blocks(), cfg.model, m5::STEER_LAYERS);
+        int lo = -1, hi = -1;
+        if (!slay.empty() && sscanf(slay.c_str(), "%d,%d", &lo, &hi) != 2) throw std::runtime_error("--steer-layers LO,HI");
+        if (const std::string err = qsteer::steer_resolve(v, smode, lo, hi); !err.empty()) throw std::runtime_error(err);
+        cfg.steer = qsteer::steer_pack({v}), cfg.steer0 = {0, smode, lo, hi, 1.f};
+        printf("%s; here %s, layers %d..%d\n", v.log_line().c_str(), smode ? "project" : "add", lo, hi);
+    }
+    if (csteer) cfg.steer = made_up_vectors(), cfg.steer0 = {}, cfg.mtp = 0;
     if (!tf.empty()) {   // one conversation, rows of a step as in the server; the context of the longest case
         std::ifstream cs(tf + "/cases.txt");
         for (std::string l; std::getline(cs, l);) { std::istringstream is(l); std::string nm, f; int np; if (is >> nm >> np >> f) cfg.ctx = std::max(cfg.ctx, (int)read_ids(f).size() + 64); }
@@ -420,11 +489,20 @@ int main(int argc, char** argv) try {
             if (brows) text = prompts.back();
             if (plen && (int)prompts.back().size() > plen) prompts.back().resize(plen);
         }
+        if (csteer) prompts.assign(2, prompts.at(0)), cfg.rows = 2;
+        const int shift = 977;                                 // --convs: conversation c reads the text from token 977 c on
+        if (brows && convs > 1) {
+            cfg.warm = false;
+            const size_t n = prompts.at(0).size(), used = n + (size_t)(convs - 1) * shift + (size_t)gen * std::accumulate(brl.begin(), brl.end(), 0) / convs + 1;
+            if (text.size() < used) throw std::runtime_error("--convs: the text has " + std::to_string(text.size()) + " tokens, " + std::to_string(used) + " are read");
+            prompts.clear();
+            for (int c = 0; c < convs; c++) prompts.emplace_back(text.begin() + c * shift, text.begin() + c * shift + n);
+        }
         cfg.seqs = (int)prompts.size();
         if (crows) cfg.rows = crows;
         if (brows) cfg.rows = std::max(brows, 2);
-        if (batch || churn || cbatch || cmulti) cfg.rows = mrows;
-        for (auto& p : prompts) cfg.ctx = std::max(cfg.ctx, (int)p.size() + gen * std::max(brows, 1));
+        if (batch || churn || cbatch || cmulti || ccuts) cfg.rows = mrows;
+        for (auto& p : prompts) cfg.ctx = std::max(cfg.ctx, (int)p.size() + gen * std::max(brows ? std::accumulate(brl.begin(), brl.end(), 0) : 1, 1));
     }
     if (fault == "leak") {   // a start that fails for lack of memory has to give everything back
         m5::Config big = cfg;
@@ -434,13 +512,16 @@ int main(int argc, char** argv) try {
         if (fits) throw std::runtime_error("the oversized configuration fitted, nothing tested");
     }
     if (churn) return run_churn(cfg, prompts, gen, churn, watch) ? 0 : 1;
-    if (batch) return run_batch(cfg, prompts, gen, watch) ? 0 : 1;
+    if (batch) return run_batch(cfg, prompts, gen, watch, smp) ? 0 : 1;
     cfg.taps = !taps.empty();
     m5::Engine e(cfg);
+    choose_all(e, cfg);
     fputs(e.vram().c_str(), stdout);
     fflush(stdout);
+    if (csteer) return e.check_steer(prompts.at(0)) ? 0 : 1;
     if (watch) e.weight_watch(false);
     if (!taps.empty()) { e.dump_taps(taps, tapdir); return 0; }
+    if (!dtab.empty()) { e.dump_drafts(dtab, tapdir, cfg.mtp); return 0; }
     if (!jobs.empty()) {
         const bool ok = run_jobs(e, cfg, jobs, jout, so, smp, plain, idsf, ref);
         if (!dlog.empty()) { std::ofstream f(dlog); for (auto& x : dl) f << x.depth << " " << x.right << " " << x.conf << "\n"; }
@@ -450,6 +531,7 @@ int main(int argc, char** argv) try {
     if (csamp) return e.check_sample(prompts.at(0), csamp) ? 0 : 1;
     if (cmtp) return e.check_mtp(prompts.at(0), cmtp) ? 0 : 1;
     if (cbatch) return e.check_batch(prompts) ? 0 : 1;
+    if (ccuts) return e.check_cuts(prompts, ccuts) ? 0 : 1;
     if (cmulti) return e.check_multi(prompts, cmulti) ? 0 : 1;
     if (!mdump.empty()) {
         int np = 0, n = 0, d = 0;
@@ -464,26 +546,60 @@ int main(int argc, char** argv) try {
         fflush(stdout);
         _Exit(ok ? 0 : 1);   // after a stopped card nothing on the cards can be waited for
     }
+    if (turns.size() > 2) { e.prefill_turns(prompts[0], turns[0], {turns.begin() + 2, turns.end()}, turns[1]); return 0; }
     if (pfb) { e.prefill_bench(); if (ids.empty()) return 0; }
     if (brows) {
-        e.prefill_prompts({prompts.at(0)});
-        double t = 0;
-        int same = 0, n = 0, warm = std::min(20, gen / 2);       // the first steps wait for their graph to be captured
-        for (int i = 0; i < gen; i++) {
-            std::vector<m5::Row> rows;
-            for (int k = 0, p = e.next_pos(0); k < brows; k++) rows.push_back({0, p + k, text.at(p + k)});
-            const auto t0 = std::chrono::steady_clock::now();
-            const auto a = e.step(rows);
-            e.commit({{0, brows}});
-            if (i >= warm) t += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), n++;
-            for (int k = 0; k < brows; k++) same += a[k] == text.at(rows[k].pos + 1);
+        if (convs > 1) e.prefill_each(prompts);
+        else e.prefill_prompts({prompts.at(0)});
+        if (smp.temp > 0.f) for (int c = 0; c < convs; c++) e.sampling(c, smp);   // the text is the given one all the same: what the sampler costs, with the same experts as greedy
+        for (int R : brl) {
+            if (R % convs) throw std::runtime_error("--rows: a multiple of --convs");
+            std::vector<double> t;
+            const int warm = std::min(20, gen / 2);                    // the first steps wait for their graph to be captured
+            int same = 0, at = e.next_pos(0);
+            for (int i = 0; i < gen; i++) {
+                std::vector<m5::Row> rows;
+                std::vector<std::pair<int, int>> all;
+                for (int c = 0; c < convs; c++) {
+                    for (int k = 0, p = e.next_pos(c); k < R / convs; k++) rows.push_back({c, p + k, text.at(c * 977 + p + k), !unsure});
+                    all.push_back({c, R / convs});
+                }
+                const auto t0 = std::chrono::steady_clock::now();
+                const auto a = e.step(rows);
+                e.commit(all);
+                if (i >= warm) t.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3);
+                for (int k = 0; k < R; k++) same += a[k] == text.at(rows[k].seq * 977 + rows[k].pos + 1);
+            }
+            double sum = 0;
+            for (double x : t) sum += x;
+            std::sort(t.begin(), t.end());
+            printf("steps of %d rows (%d conversations) after %d: %.4f ms per step, median %.4f, fastest tenth %.4f, GDP %s, %d launches, %.0f experts in the last block; argmax = next token of the text in %d of %d rows\n", R, convs, at, sum / t.size(), t[t.size() / 2], t[t.size() / 10], cfg.gdp8 ? "int8" : "bf16", e.launches(), e.step_experts(), same, gen * R);
         }
-        printf("steps of %d rows after %zu: %.4f ms per step, GDP %s, %d launches, %.0f experts in the last block; argmax = next token of the text in %d of %d rows\n", brows, prompts[0].size(), t * 1e3 / n, cfg.gdp8 ? "int8" : "bf16", e.launches(), e.step_experts(), same, gen * brows);
         fputs(e.vram().c_str(), stdout);
         if (prof) e.profile();
         return 0;
     }
-    if (crows) return e.check_rows(prompts, crows) ? 0 : 1;
+    if (!pieces.empty()) {                                   // turns of a long conversation, without a server
+        const std::vector<int>& x = prompts.at(0);
+        int at = (int)x.size() - 1;
+        for (int k : pieces) at -= k;
+        if (at < 1 || !cfg.chunk || prompts.size() != 1) throw std::runtime_error("--pf-pieces: one prompt longer than its pieces, and prefill buffers");
+        e.begin(0);
+        const double t0 = e.prefill_more(0, x.data(), at, x[at]);
+        printf("history %d tokens in %.1f ms\n", at, t0 * 1e3);
+        for (int k : pieces) {
+            e.prefill_profile(pfp);
+            const double t = e.prefill_more(0, x.data() + at, k, x[at + k]);
+            printf("turn of %d tokens at %d: %.1f ms\n", k, at, t * 1e3);
+            e.prefill_profile(false), at += k;
+        }
+        if (shash) e.state_hash();
+        printf("gen 0:");
+        for (int i = 0, t = x.back(); i < gen; i++) { t = e.step({{0, e.next_pos(0), t}})[0], e.commit({{0, 1}}); printf(" %d", t); }
+        printf("\n");
+        return 0;
+    }
+    if (crows) return e.check_rows(prompts, crows, several) ? 0 : 1;
     if (paths) { e.check_paths(prompts.at(0)); return 0; }
     size_t n = 0, longest = 0;
     for (auto& p : prompts) longest = std::max(longest, p.size());

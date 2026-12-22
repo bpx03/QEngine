@@ -277,21 +277,24 @@ struct RowsCheck {
         verdict("experts of a step: " + std::to_string((int)many) + " with " + std::to_string(R) + " rows, then " + std::to_string((int)one) + " with one", one == TOPK && many > TOPK && many <= R * TOPK);
     }
 };
-bool Engine::check_rows(const std::vector<std::vector<int>>& ids, int R) {
+bool Engine::check_rows(const std::vector<std::vector<int>>& ids, int R, bool several) {
     MCHECK(m->pf && m->tab, "--check-rows needs prefill buffers and at least 2 rows");
     const size_t least = R >= 4 ? 254 : 101;                         // gaps() goes 250 tokens on, after two at least
     for (auto& x : ids) MCHECK(x.size() == ids[0].size() && x.size() >= least, "texts of equal length, %zu tokens at least", least);
     RowsCheck c{*this, *m};
     const int S = (int)ids.size(), len = 24, n = (int)ids[0].size() - len - 4;
-    for (int r = 1; r <= std::min(R, 8); r++) c.blocks(ids, r);
+    MCHECK(!several || (S > 1 && R >= 6), "--several needs two texts and --check-rows 6 at least");
+    for (int r = 1; r <= std::min(R, 8) && !several; r++) c.blocks(ids, r);
     const auto ref = c.alone(ids, n, len);
-    c.commits(ids, ref, n, std::min(R, 4));
-    if (R >= 8) c.commits(ids, ref, n, 8);
-    if (R >= 4) c.gaps(ids[0]);
+    if (!several) {
+        c.commits(ids, ref, n, std::min(R, 4));
+        if (R >= 8) c.commits(ids, ref, n, 8);
+        if (R >= 4) c.gaps(ids[0]);
+    }
     for (unsigned s = 1; s <= 4; s++) c.mixed(ids, ref, n, len, R, s, -1);
     if (S >= 8) c.mixed(ids, ref, n, len, R, 7, -1, 1);              // as a batch without drafts
     c.lists(ids, ref, n);
-    c.experts(ids, n, std::min(R, 8));
+    if (!several) c.experts(ids, n, std::min(R, 8));
     if (S > 1) {
         c.run_nan(ids, n);
         c.mixed(ids, ref, n, len, R, 5, 1);

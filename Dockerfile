@@ -91,14 +91,17 @@ RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir -p /src/inklingou
        fi \
     && ccache -s
 # Mistral 5 Nano engine (libqmistral5.so; src/models/mistral5/build.sh with the distro GCC 13, code for CUDA_ARCHS, links
-# only libcuda): built when the source tree has it, the 3-card library and the 2-card one (NG=2, a separate build the
-# server loads when QE_DEVICES lists two cards); they land in /src/mistral5out and /src/mistral5out2 (empty otherwise)
-RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir -p /src/mistral5out /src/mistral5out2 \
+# only libcuda): built when the source tree has it, the 3-card library and those for 2 and 4 cards (NG=2, NG=4: builds of
+# their own, the server loads the one for the number of cards in QE_DEVICES); they land in /src/mistral5out, /src/mistral5out2
+# and /src/mistral5out4 (empty otherwise)
+RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir -p /src/mistral5out /src/mistral5out2 /src/mistral5out4 \
     && if [ -f src/models/mistral5/build.sh ]; then \
          PATH=/opt/ccache/bin:$PATH CXX=g++ ARCHS="${CUDA_ARCHS}" OUT=/src/build_mistral5 bash src/models/mistral5/build.sh \
          && cp /src/build_mistral5/libqmistral5.so /src/mistral5out/ \
          && PATH=/opt/ccache/bin:$PATH CXX=g++ ARCHS="${CUDA_ARCHS}" NG=2 OUT=/src/build_mistral5_2 bash src/models/mistral5/build.sh \
-         && cp /src/build_mistral5_2/libqmistral5.so /src/mistral5out2/; \
+         && cp /src/build_mistral5_2/libqmistral5.so /src/mistral5out2/ \
+         && PATH=/opt/ccache/bin:$PATH CXX=g++ ARCHS="${CUDA_ARCHS}" NG=4 OUT=/src/build_mistral5_4 bash src/models/mistral5/build.sh \
+         && cp /src/build_mistral5_4/libqmistral5.so /src/mistral5out4/; \
        fi \
     && ccache -s
 # GLM-5.3-Flash engine (libqglm.so): the CMake build above makes it when the source tree has the GLM engine (portable CPU
@@ -205,12 +208,13 @@ COPY --from=build /src/gptossout/ ./build_gptoss/
 COPY --from=build /src/glmout/ ./
 # Inkling-2-Mini engine (server default path build_srv/libqinkling.so); it links cuBLAS too
 COPY --from=build /src/inklingout/ ./build_srv/
-# Mistral 5 Nano engine (server default paths build_mistral5/libqmistral5.so, on two cards build_mistral5_2/); no cuBLAS
+# Mistral 5 Nano engine (server default paths build_mistral5/libqmistral5.so, on two cards build_mistral5_2/, on four build_mistral5_4/); no cuBLAS
 COPY --from=build /src/mistral5out/ ./build_mistral5/
 COPY --from=build /src/mistral5out2/ ./build_mistral5_2/
+COPY --from=build /src/mistral5out4/ ./build_mistral5_4/
 # the build hash next to every engine library (server/app.py reads qe_build.txt beside the loaded library; without it
 # the DSV4 / gpt-oss / Inkling start-up line and /api/stats said 'build unknown')
-RUN for d in build_dsv4 build_gptoss build_srv build_mistral5 build_mistral5_2; do [ -d "$d" ] && cp build/qe_build.txt "$d/"; done; true
+RUN for d in build_dsv4 build_gptoss build_srv build_mistral5 build_mistral5_2 build_mistral5_4; do [ -d "$d" ] && cp build/qe_build.txt "$d/"; done; true
 RUN if [ -f build_dsv4/libqdsv4.so ] || [ -f build_gptoss/libqgptoss.so ] || [ -f build/libqglm.so ] \
        || [ -f build_srv/libqinkling.so ]; then \
       apt-get update && apt-get install -y --no-install-recommends \

@@ -53,6 +53,20 @@ def _strip(x):
     return x
 
 
+def _key(x):
+    """A message value as a key that costs one pass over its strings (Python keeps a string's hash): equal values, equal keys."""
+    if isinstance(x, str):
+        return hash(x), len(x)
+    if isinstance(x, dict):
+        return tuple(sorted((str(k), _key(v)) for k, v in x.items()))
+    if isinstance(x, (list, tuple)):
+        return ("l",) + tuple(_key(v) for v in x)
+    return type(x).__name__, str(x)
+
+
+_seen = {}  # msg_hash: key of a message as it is -> its hash without white space
+
+
 def msg_hash(m):
     """Hash of one message: role + content (+ tool calls / tool result id), whitespace-insensitive; the
     reasoning is left out (clients trim it or the server fills it from its cache)."""
@@ -61,8 +75,14 @@ def msg_hash(m):
         d["t"] = _strip(m["tool_calls"])
     if m.get("tool_call_id"):
         d["i"] = m["tool_call_id"]
-    s = json.dumps(d, ensure_ascii=False, sort_keys=True, default=str)
-    return _h(WS.sub("", s).encode())
+    k = _key(d)  # every turn brings the whole history: only new messages are worked on
+    h = _seen.get(k)
+    if h is None:
+        b = json.dumps(d, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8", "surrogatepass")
+        if len(_seen) >= 200_000:
+            _seen.clear()
+        h = _seen[k] = _h("".join(b.decode("utf-8", "surrogatepass").split()).encode("utf-8", "surrogatepass"))
+    return h
 
 
 def chain(messages):
@@ -82,6 +102,28 @@ def text_of(c):
     if isinstance(c, dict):
         return text_of(c.get("text", c.get("content", "")))
     return "" if c is None else str(c)
+
+
+def tool_hashes(tools):
+    """{name: hash of the definition} of a request's tools, the same for any order of the tools and of the keys in them"""
+    out = {}
+    for t in tools or []:
+        n, h = str(Tracker._tool_name(t)), hash(json.dumps(t, sort_keys=True, default=str))
+        out[n] = hash((out[n], h)) if n in out else h
+    return out
+
+
+def head_diff(old, new, ordered=False):
+    """What differs between the heads of two requests, each (hash of the system text, tool_hashes): "" nothing. For the log:
+    names of tools (at most five of a kind) and that the system prompt changed, never text. ordered: the order of the tools counts."""
+    def names(what, v):
+        return [f"{what} {', '.join(' '.join(n.split())[:80] for n in v[:5])}{f' +{len(v) - 5}' if len(v) > 5 else ''}"] if v else []
+    a, b = old[1], new[1]
+    tools = (names("removed", [n for n in a if n not in b]) + names("added", [n for n in b if n not in a]) +
+             names("changed", [n for n in a if n in b and a[n] != b[n]]))
+    if not tools and ordered and list(a) != list(b):
+        tools = ["another order"]
+    return "; ".join((["another system prompt"] if old[0] != new[0] else []) + (["tools: " + ", ".join(tools)] if tools else []))
 
 
 def norm(s):
@@ -110,10 +152,13 @@ def session_of(meta, affinity):
 
 class Conv:
     """One conversation (a chain of requests that extend each other)."""
-    __slots__ = ("id", "group", "chain", "turns", "t0", "t_last", "branch", "side", "consumed", "final")
+    __slots__ = ("id", "group", "chain", "turns", "t0", "t_last", "branch", "side", "consumed", "final", "end", "last", "span")
 
     def __init__(self, cid, group, ch, now, branch, side=False, turns=1):
         self.id, self.group, self.chain, self.turns = cid, group, ch, turns
+        self.end = None  # tokens of its last request, prompt and reply (Job.check_done; Job.cache_lost)
+        self.last = None  # Info of its last request
+        self.span = None  # that request's messages behind the system prompt: hash of the first, hash of the last, how many
         self.t0 = self.t_last = now
         self.branch = branch      # forked off another conversation of its group
         self.side = side          # a side task on another conversation's history (only a new user message added)
@@ -143,10 +188,30 @@ class Session:
 
 class Info:
     """What the tracker says about one request (kept on the prompt ids; finished() takes it back)."""
-    __slots__ = ("main", "why", "conv", "session", "group")
+    __slots__ = ("main", "why", "conv", "session", "group", "prev", "end", "system", "tools", "head", "ran")
 
     def __init__(self, main=False, why="", conv=None, session=None, group=None):
         self.main, self.why, self.conv, self.session, self.group = main, why, conv, session, group
+        # for the log (Generator.head_changed): the request before this one in its conversation (or in the one whose history it brings)
+        # and the tokens it ended with; the hash of this request's system text, its tools; both as front() puts them
+        self.prev = self.end = self.system = self.tools = self.head = None
+        self.ran = True
+
+    def front(self):
+        """What stands in front of the messages: (hash of the system text, tool_hashes). Worked out by whoever asks first, so late
+        checks can run in any order."""
+        tools = self.tools  # (read first: whoever sets head drops the tools after that)
+        if self.head is None:
+            self.head = self.system, tool_hashes(tools)
+        self.tools = None
+        return self.head
+
+    def before(self):
+        """The Info of the request before this one, of those that ran; asked once"""
+        p, self.prev = self.prev, None
+        while p is not None and not p.ran:
+            p = p.prev
+        return p
 
 
 class Tracker:
@@ -187,7 +252,12 @@ class Tracker:
                     del self.sessions[old.key]
             s.n += 1
             s.t_last = now
-            c, new_from = self._place(s, messages, ch, now)
+            c, new_from, before = self._place(s, messages, ch, now)
+            k = next((i for i, m in enumerate(messages) if m.get("role") != "system"), len(ch) - 1)
+            if before is None and len(messages) > k + 1:
+                before = self._other_system(s, c, messages, k)
+            end = before.end if before is not None else None
+            c.span = (msg_hash(messages[k]), msg_hash(messages[-1]), len(messages) - k)
             g = c.group
             if not g.hint and any(n in SPAWN_TOOLS for n in names) and CLI_RE.search(sys_txt):
                 g.hint = True
@@ -201,7 +271,12 @@ class Tracker:
                 self.log(f"[agents] WARNING: session {sk[2:]} sent {s.n} requests and no main agent thread was "
                          f"identified (scheduler priority is off for it); set QE_MAIN_AGENT_RE to force it")
             why = ("tier %d" % s.tier) if main else ""
-            return Info(main, why, c, s, g)
+            info = Info(main, why, c, s, g)
+            info.prev, info.end, info.system, info.tools = before.last if before is not None else None, end, hash(sys_txt), tools
+            if info.prev is not None and info.prev.prev is not None:
+                info.prev.prev.prev = None  # (requests that never got to their check: no chain of them)
+            c.last = info
+            return info
 
     @staticmethod
     def _tool_name(t):
@@ -212,7 +287,8 @@ class Tracker:
         return ""
 
     def _place(self, s, messages, ch, now):
-        """The conversation this request belongs to (continuation, branch or a new one)."""
+        """The conversation this request belongs to (continuation, branch or a new one), how many of its messages were known,
+        the conversation they are known from."""
         best, bl = None, 0
         for c in s.convs:
             n = len(c.chain)
@@ -232,10 +308,10 @@ class Tracker:
         if best is not None and bl == len(best.chain) and len(ch) > bl and self._continues(messages, bl):
             best.chain, best.turns, best.t_last = ch, best.turns + 1, now
             best.group.turns += 1
-            return best, bl
+            return best, bl, best
         if best is not None and bl == len(ch) == len(best.chain):  # a retry of the same request
             best.t_last = now
-            return best, len(ch)
+            return best, len(ch), best
         # opening = the system prompt and the first non-system message
         k = next((i for i, m in enumerate(messages) if m.get("role") != "system"), len(ch) - 1)
         key = ch[k]
@@ -258,7 +334,18 @@ class Tracker:
                 if not x.group.convs and x.group is not s.main and x.group is not g:  # (review 9 L1)
                     s.groups.pop(x.group.key, None)
             del s.convs[:len(s.convs) - self.max_convs]
-        return c, (bl if branch else 0)
+        return c, (bl if branch else 0), (best if branch else None)
+
+    def _other_system(self, s, c, messages, k):
+        """The conversation that went on with another system prompt: every hash of the chain changes with it, so its messages are
+        compared (the first, and the last one of its latest request in its place). A client without a session id is grouped by
+        its system prompt: all such groups are searched. Only for requests of a new conversation that bring a history."""
+        h, best = msg_hash(messages[k]), None
+        for x in (s.convs if s.client else [x for y in self.sessions.values() if not y.client for x in y.convs]):
+            if x is not c and x.span is not None and x.span[0] == h and (best is None or x.span[2] > best.span[2]) and \
+                    k + x.span[2] <= len(messages) and msg_hash(messages[k + x.span[2] - 1]) == x.span[1]:
+                best = x
+        return best
 
     @staticmethod
     def _continues(messages, at):

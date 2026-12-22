@@ -30,56 +30,10 @@ struct RowAdj {
         for (int id : ids) f(id, of(id));
     }
 };
-// The rule over all logits: x(id) is the logit's sum without the norm factor f
-template <class X> static int pick_rule(const X& x, float f, const SmpRow& r, const unsigned* mask, const Sampling& s) {
-    const float ff = r.it > 0.f ? f * r.it : 1.f;
-    auto each = [&](const auto& fn) {
-        if (!mask) { for (int i = 0; i < VOCAB; i++) fn(i, x(i)); return; }
-        for (int w = 0; w < VOCAB / 32; w++) for (unsigned m = mask[w]; m; m &= m - 1) { const int i = 32 * w + __builtin_ctz(m); fn(i, x(i)); }
-    };
-    std::vector<int> ban = s.ban;
-    std::sort(ban.begin(), ban.end());
-    auto on = [&](int i) { return ban.empty() || !std::binary_search(ban.begin(), ban.end(), i); };
-    float top = -INFINITY; int bi = -1;
-    each([&](int i, float v) { if (v > top && on(i)) top = v, bi = i; });
-    if (bi < 0 || !(r.it > 0.f)) return bi;
-    float low = fmaf(top, ff, r.lnp);                      // z of the kept set is at least this
-    std::vector<std::pair<float, int>> c;                  // {-z, id}: ascending is the order of the rule
-    auto all_from = [&](float z0) { c.clear(); each([&](int i, float v) { if (v * ff >= z0 && on(i)) c.push_back({-(v * ff), i}); }); };
-    if (r.flags & (SF_TOPK | SF_TOPP)) {
-        const float zt = top * ff;
-        size_t cut = SIZE_MAX;
-        for (float d : {8.f, 16.f, INFINITY}) {            // mostly few rows are enough
-            all_from(zt - d);
-            const bool full = d == INFINITY || ((r.flags & SF_TOPK) && (int)c.size() >= r.top_k);
-            if ((r.flags & SF_TOPK) && !full && !(r.flags & SF_TOPP)) continue;
-            if ((r.flags & SF_TOPK) && !full) continue;
-            std::sort(c.begin(), c.end());
-            if ((r.flags & SF_TOPK) && (int)c.size() > r.top_k) c.resize(r.top_k);
-            cut = c.size();
-            if (!(r.flags & SF_TOPP)) break;
-            double Z = 0, above = 0;
-            if (r.flags & SF_TOPK) for (auto& q : c) Z += std::exp((double)(-q.first - zt));
-            else each([&](int i, float v) { if (on(i)) Z += std::exp((double)(v * ff - zt)); });
-            size_t n = 0;
-            for (; n < c.size() && (n == 0 || above < (double)r.top_p * Z); n++) above += std::exp((double)(-c[n].first - zt));
-            cut = n;
-            if (n < c.size() || full || above >= (double)r.top_p * Z) break;
-        }
-        c.resize(std::min(cut, c.size()));
-    } else all_from(low);
-    float best = -INFINITY; int tok = bi;
-    for (auto& q : c) if (-q.first >= low) {
-        const float v = fmaf(x(q.second), ff, gumbel(r.key, (unsigned)q.second));
-        if (v > best || (v == best && q.second < tok)) best = v, tok = q.second;
-    }
-    return tok;
-}
-
 void Engine::Impl::row_logits(int at) {                    // of the place `at` of the last step, into hdots
     for (Card& k : c) {
         k.use();
-        k_head_all<<<164, 384, 0, k.s>>>(k.head.p, k.x1 + (size_t)at * RS, k.ss1 + (size_t)at * SSS, VR[k.r], k.dots);
+        k_head_all<<<k.spread(164), 384, 0, k.s>>>(k.head.p, k.x1 + (size_t)at * RS, k.ss1 + (size_t)at * SSS, VR[k.r], k.dots);
         CU(cudaGetLastError());
         CU(cudaMemcpyAsync(hdots[k.r], k.dots, (HROWS + 1) * 4, cudaMemcpyDeviceToHost, k.s));
     }
@@ -95,7 +49,12 @@ int Engine::Impl::host_pick(int at, int pos, const Sampling& s, const unsigned* 
     if (adj.on()) adj.each([&](int id, float x) { const int g = id < VR0[1] ? 0 : id < VR0[2] ? 1 : 2; float* q = hdots[g] + (id - VR0[g]); was.push_back({q, *q}), *q += x / f; });
     const float *a = hdots[0], *b = hdots[1] - VR0[1], *d = hdots[2] - VR0[2];
     auto x = [=](int i) { return i < VR0[1] ? a[i] : i < VR0[2] ? b[i] : d[i]; };
-#else
+#elif M5_NG == 4                                          // 65,536 rows a card
+    static_assert(sp_equal(VR) && VRM == 65536);
+    if (adj.on()) adj.each([&](int id, float x) { float* q = hdots[id >> 16] + (id & 65535); was.push_back({q, *q}), *q += x / f; });
+    const std::array<const float*, NG> a = {hdots[0], hdots[1], hdots[2], hdots[3]};
+    auto x = [=](int i) { return a[i >> 16][i & 65535]; };
+#elif M5_NG == 2
     if (adj.on()) adj.each([&](int id, float x) { const int g = id < VR0[1] ? 0 : 1; float* q = hdots[g] + (id - VR0[g]); was.push_back({q, *q}), *q += x / f; });
     const float *a = hdots[0], *b = hdots[1] - VR0[1];
     auto x = [=](int i) { return i < VR0[1] ? a[i] : b[i]; };
@@ -145,7 +104,7 @@ void Engine::warm(int rows, bool sampled) {
     Impl& e = *m;
     e.alive();
     for (int b : e.buckets) for (int r = 1; r <= std::min(rows, e.cfg.rows); r++) {
-        e.capture(r, b, r > 1, sampled, e.cfg.seqs > 1);
-        if (e.cfg.mtp) e.mtp_capture(r, b);
+        e.capture(r, b, r > 1, sampled, e.cfg.seqs > 1, e.steered(0));
+        if (e.cfg.mtp) e.mtp_capture(r, e.pass_bucket(b));
     }
 }

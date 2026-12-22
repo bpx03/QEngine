@@ -35,8 +35,14 @@ struct Top {       // one block
         e.idx = 254, e.slot = 1;   // a slot of its own: a fast card may send its Finish word before this one is read
         const unsigned tag = ex_tag(e, row);
         ex_send(e, row, 1, 0, tag, b, 0.f, 0.f);
+#if M5_NG == 4
+        const ExIn in = ex_take(e, row, 1, 0, tag);
+#pragma unroll
+        for (int g = 0; g < NG; g++) if (g != e.rank) b = fmaxf(b, ex_of(in, g, e.rank).x);
+#elif M5_NG == 2 || M5_NG == 3
 #pragma unroll
         for (int g = 0; g < NG; g++) if (g != e.rank) b = fmaxf(b, ex_recv(e, row, 1, 0, tag, g).x);
+#endif
         p.top[row] = b;
     }
 };
@@ -89,10 +95,17 @@ struct Finish {    // one block; the only writer of pos and tok
         unsigned bad = p.ctl->bad[row];
         ex_send(p.e, row, 1, 0, tag, b, __int_as_float(bi), __uint_as_float(bad));
         PMARK(pr, 2);
+#if M5_NG == 4
+        const ExIn in = ex_take(p.e, row, 1, 0, tag);
+#endif
 #pragma unroll
         for (int g = 0; g < NG; g++) {
             if (g == p.e.rank) continue;
+#if M5_NG == 4
+            const float3 v = ex_of(in, g, p.e.rank);
+#elif M5_NG == 2 || M5_NG == 3
             const float3 v = ex_recv(p.e, row, 1, 0, tag, g);
+#endif
             PMARK(pr, 3 + g);
             const int i = __float_as_int(v.y);
             if (!bad) bad = __float_as_uint(v.z);

@@ -13,7 +13,15 @@
 // - run() continues from what reset, the prefill or run() left, step() from all of them; after step() run() throws until the next reset.
 template <int F, int C, int N, int E, int I, int P, int K, int R> struct Gi<TcR<F, C, N, E, I, P, K, R>> { static constexpr int rpu = 16, warps = N; };
 template <int G, int B, int U> struct Gi<BfGR<G, B, U>> { static constexpr int rpu = BfGR<G, B, U>::rpu, warps = 1; };
+template <int C, int N, int R, int K, int P, int B> struct Gi<TcR2<C, N, R, K, P, B>> { static constexpr int rpu = 16, warps = N; };
 template <> struct Gi<BfRowR> { static constexpr int rpu = 1, warps = 1; };
+// blocks of nw warps for n pieces of work, a multiple of 4 from most - 16 up to most (72 on 82 SMs), so that the last round is as full as can be
+static int walk_blocks(int n, int nw, int most) {
+    int best = most;
+    double full = 0;
+    for (int b = most; b >= std::max(most - 16, 4); b -= 4) { const int w = b * nw; const double f = (double)n / ((n + w - 1) / w * w); if (f > full + 1e-9) full = f, best = b; }
+    return best;
+}
 
 void Engine::Impl::rows_block(Card& c, int b, int cap) {
     static const Write onto{{1.f, 0.f, 0.f}, {1.f, 0.f, 0.f}};   // the MTP layer works on stream 0 alone
@@ -31,8 +39,8 @@ void Engine::Impl::rows_block(Card& c, int b, int cap) {
     auto sig = [&] { return c.sig + (b * SIGB + ns++) * 32; };
     auto dep = [&](const auto& j, unsigned* wc, int wn, unsigned* dc) { return Dep<std::decay_t<decltype(j)>>{j, wc, dc, c.ctl, wn}; };   // wn: blocks of all rows
     auto ex = [&](u64 off) { Ex e{}; for (int g = 0; g < NG; g++) e.wr[g] = peer(c, g).recv + off; e.rd = c.recv + off, e.ctl = c.ctl, e.cnt = cnt(c), e.rank = r, e.idx = b, e.slot = b % NSL; return e; };
-    constexpr int np = 82;
-    auto pf = [&](const char* m) { return Pf{m, 3 << 20, np}; };
+    const int np = c.spread(82);
+    auto pf = [&](const char* m) { return One<Pf>{{m, 3 << 20, np}, 0}; };   // one set of blocks, not one per row: those of further rows would take places for nothing
     unsigned *cR = sig(), *cX = sig(), *cW = sig(), *cM = sig(), *cF = sig(), *cD = sig(), *cP = sig(), *cQ = sig(), *cU = sig();
     unsigned* cE = sig();
     c.le.tag = c.lf.tag = b;
@@ -78,31 +86,63 @@ void Engine::Impl::rows_block(Card& c, int b, int cap) {
             if (F == I8 && many) if constexpr (F == I8) {       // more than 8 rows: the walk over the tiles
                 // a block of the walk holds 48 KB of shared memory and all registers of an SM: the jobs of the router come first
                 constexpr int T2 = 256;
-                const int nw = 82, nr = 82, np2 = P::blocks(R, 96, T2), nd2 = grid<Db>(l.db.rows, T2), ns = GdpS::blocks(l.gdp.rows, R, T2), b0 = np2 + (E ? nr + R : 0), b1 = b0 + nw + E;
+                const int nw = c.spread(82), nr = nw, np2 = P::blocks(R, 96, T2), nd2 = grid<Db>(l.db.rows, T2), ns = GdpS::blocks(l.gdp.rows, R, T2), b0 = np2 + (E ? nr + R : 0), b1 = b0 + nw + E;
                 const GdpWP gw{g1, c.xp, c.xs, c.rout, c.gpart, cP, np2, nw};
                 const auto wk = dep(GdpW<G::RU / 8>{gw}, nullptr, 0, cX);
                 const auto su = dep(GdpS{gw}, cX, nw, nullptr);
+                if constexpr (G::RU == 16) {
+                    // 9 to 16 rows [m5-many-gdp]: the pieces of the walk (a tile of one part) come out even on fewer blocks (3 cards: 1,536 pieces on 64 blocks, three rounds); a block of the walk fills an SM. The decay
+                    // rows start first (behind the walk they ended the launch), the router's rows go four at a time (9 to 12 are three equal groups), on 72 blocks: with the decay rows they find a place at once
+                    constexpr int PL = GDPW_POOL16;
+                    const int nr6 = c.spread(72), n64 = walk_blocks(l.gdp.rows / 16 * 4, T2 / 32, nr6 / 4 * 4), q0 = np2 + nd2 * ud, q1 = q0 + (E ? nr6 + R : 0);
+                    const GdpWP g6{g1, c.xp, c.xs, c.rout, c.gpart, cP, np2, n64};
+                    const auto w6 = dep(GdpW<2, PL>{g6}, nullptr, 0, cX);
+                    const auto s6 = dep(GdpS{g6}, cX, n64, nullptr);
+                    if (E) launch(c, "H1 gdp|rd>gat", T2, jobs(pr, np2, Db{gdb}, nd2, dep(BfW<4, PL>{rd, nr6}, nullptr, 0, cR), nr6, dep(Gather<true, PL>{gat.p}, cR, nr6, cU), 1, w6, n64, dep(UnionJ<PL>{c.ids, c.un, R}, cU, R, nullptr), 1, s6, ns), l.gdp.bytes() + l.db.bytes() + l.rd.bytes() + bH, q0 + nr6,
+                                  {{"prep", 0, np2}, {"db", np2, nd2 * ud}, {"rd", q0, nr6}, {"gather", q0 + nr6, R}, {"gdp", q1, n64}, {"union", q1 + n64, 1}, {"sum", q1 + n64 + 1, ns}});
+                    else launch(c, "Q1 gdp", T2, jobs(pr, np2, Db{gdb}, nd2, w6, n64, s6, ns), l.gdp.bytes() + l.db.bytes() + bH, -1, {{"prep", 0, np2}, {"db", np2, nd2 * ud}, {"gdp", q0, n64}, {"sum", q0 + n64, ns}});
+                } else {
                 const Gather<true, GDPW_POOL> gt{gat.p};
-                if (E) launch(c, "H1 gdp|rd>gat", T2, jobs(pr, np2, dep(BfW{rd, nr}, nullptr, 0, cR), nr, dep(gt, cR, nr, cU), 1, wk, nw, dep(UnionJ<GDPW_POOL>{c.ids, c.un, R}, cU, R, nullptr), 1, Db{gdb}, nd2, su, ns), l.gdp.bytes() + l.db.bytes() + l.rd.bytes() + bH, np2 + nr,
+                if (E) launch(c, "H1 gdp|rd>gat", T2, jobs(pr, np2, dep(BfW<>{rd, nr}, nullptr, 0, cR), nr, dep(gt, cR, nr, cU), 1, wk, nw, dep(UnionJ<GDPW_POOL>{c.ids, c.un, R}, cU, R, nullptr), 1, Db{gdb}, nd2, su, ns), l.gdp.bytes() + l.db.bytes() + l.rd.bytes() + bH, np2 + nr,
                               {{"prep", 0, np2}, {"rd", np2, nr}, {"gather", np2 + nr, R}, {"gdp", b0, nw}, {"union", b0 + nw, 1}, {"db", b1, nd2 * ud}, {"sum", b1 + nd2 * ud, ns}});
                 else launch(c, "Q1 gdp", T2, jobs(pr, np2, wk, nw, Db{gdb}, nd2, su, ns), l.gdp.bytes() + l.db.bytes() + bH, -1, {{"prep", 0, np2}, {"gdp", np2, nw}, {"db", b1, nd2 * ud}, {"sum", b1 + nd2 * ud, ns}});
+                }
             }
             if (F == I8 && many) {}
             else if (E) launch(c, "H1 gdp|rd>gat", T1, jobs(pr, np1, dep(Db{rd}, nullptr, 0, cR), n3, dep(gat, cR, n3 * ud, cU), 1, dep(uni, cU, R, nullptr), 1, pS, 6, Db{gdb}, d3, gg, ng), l.gdp.bytes() + l.db.bytes() + l.rd.bytes() + bH, np1 + n3 * ud,
                           {{"prep", 0, np1}, {"rd", np1, n3 * ud}, {"gather", np1 + n3 * ud, R}, {"union", np1 + n3 * ud + R, 1}, {"db", np1 + n3 * ud + 7 * R + 1, d3 * ud}, {"gdp", np1 + n3 * ud + R + 1 + 6 * R + d3 * ud, ng * ug}});
             else launch(c, "Q1 gdp", T1, jobs(pr, np1, pS, 6, Db{gdb}, d3, gg, ng), l.gdp.bytes() + l.db.bytes() + bH, -1, {{"prep", 0, np1}, {"db", np1 + 6 * R, d3 * ud}, {"gdp", np1 + 6 * R + d3 * ud, ng * ug}});
-            const Pf pw{l.wo.p, l.wo.bytes(), 32};
-            const auto dd = dep(DeltaR{{l.S, y, ydb, l.ea, l.dt, l.onw, c.xo, c.sso, c.ctl, l.g, c.ss()}, c.ctl, R}, nullptr, 0, cD);
-            constexpr int nd = DeltaR::blocks;
-            auto wj = rows8(W{}, gwo, nullptr, cD, nd * R);
-            wj.rc = rW;
-            const auto dw = dep(wj, nullptr, 0, cW);
-            const auto da = dep(ArR{amix, R, rW, 8 * uw}, nullptr, 0, cA);
-            const int npf = k.ffn ? Prep<F8, IN_RMS>::blocks(R, 96, T) : 0, nar = ArR::blocks(R, T), nx = E ? 164 : 0, nm = nx + (nd + 32) * R, n1 = nm + nwo * uw;
-            // the experts' w1 runs through the whole launch on blocks of its own; their w2 is in the next one
-            if (E) launch(c, "H2 e1|delta>wo>ar|pf", T, jobs(ExS<true, 8, decltype(ah)::value>{e1, c.un, c.le, nx}, nx, dd, nd, pw, 32, dw, nwo, da, nar, dep(ps, cA, nar, nullptr), npf, dep(pf(l.s1.p), cW, nwo * uw, nullptr), np), bS + be1 + l.wo.bytes(), n1,
-                          {{"e1", 0, nx}, {"delta", nx, nd * R}, {"wo", nm, nwo * uw}, {"ar", n1, nar}, {"prep", n1 + nar, npf}, {"pf", n1 + nar + npf, np}});
-            else launch(c, "Q2 delta>wo>ar|pf", T, jobs(dd, nd, pw, 32, dw, nwo, da, nar, dep(ps, cA, nar, nullptr), npf, dep(pf(k.ffn ? l.s1.p : nw), cW, nwo * uw, nullptr), np), bS + l.wo.bytes(), n1, {{"delta", 0, nd * R}, {"wo", nm, nwo * uw}, {"ar", n1, nar}});
+            const One<Pf> pw{{l.wo.p, l.wo.bytes(), 32}, 0};
+            const DeltaP dp{l.S, y, ydb, l.ea, l.dt, l.onw, c.xo, c.sso, c.ctl, l.g, c.ss()};
+            constexpr int NXF = ng_pick(216, 216, 2 * TOPK * EPC / 4);
+            const int npf = k.ffn ? Prep<F8, IN_RMS>::blocks(R, 96, T) : 0, nar = ArR::blocks(R, T), nx = !E ? 0 : gr == 2 ? c.spread(246) : many ? c.spread(164) : NXF;
+            // the experts' w1 runs through the whole launch on blocks of its own and comes first; their w2 is in the next one. NXF, 216 blocks: a warp each for the 43 pieces of 10 experts of 2 rows (4 cards:
+            // 32 pieces, 160 blocks), two rounds for 4 rows.
+            // 9 to 16 rows: 3 blocks of w1 an SM, which take their pieces from a counter; the chain behind it has the fourth place: the launch is held to 4 [m5-many-w1wide]
+            auto mix = [&](const auto& dj, int nj, int nd) {   // dj: the delta rule, nj blocks of a unit of rows, nd in all
+                auto wj = rows8(W{}, gwo, nullptr, cD, nd);
+                wj.rc = rW;
+                const int nm = nx + nd + 32, n1 = nm + nwo * uw;
+                const auto dd = dep(dj, nullptr, 0, cD);
+                const auto dw = dep(wj, nullptr, 0, cW);
+                const auto da = dep(ArR{amix, R, rW, 8 * uw}, nullptr, 0, cA);
+                const auto jp = dep(ps, cA, nar, nullptr);
+                const auto jf = dep(pf(k.ffn ? l.s1.p : nw), cW, nwo * uw, nullptr);
+                const auto je = [&] {
+                    if constexpr (G::RU != 16) return ExS<true, 8, decltype(ah)::value>{e1, c.un, c.le, nx};
+                    else { GemvP q = e1; q.y = cM; return ExS<true, 8, 1, true>{q, c.un, c.le, nx}; }   // cM: free in a block without attention
+                }();
+                const std::vector<Sub> ps_{{"e1", 0, nx}, {"delta", nx, nd}, {"wo", nm, nwo * uw}, {"ar", n1, nar}, {"prep", n1 + nar, npf}, {"pf", n1 + nar + npf, np}};
+                if constexpr (std::is_same_v<std::decay_t<decltype(dj)>, DeltaR> && G::RU == 16) launch<128, 4>(c, "H2 e1|delta>wo>ar|pf", T, jobs(je, nx, dd, nj, pw, 32, dw, nwo, da, nar, jp, npf, jf, np), bS + be1 + l.wo.bytes(), n1, ps_);
+                else if constexpr (std::is_same_v<std::decay_t<decltype(dj)>, DeltaR>) launch(c, "H2 e1|delta>wo>ar|pf", T, jobs(je, nx, dd, nj, pw, 32, dw, nwo, da, nar, jp, npf, jf, np), bS + be1 + l.wo.bytes(), n1, ps_);
+                else if (E) { if constexpr (G::RU == 8) launch<128, 4>(c, "H2 e1|delta>wo>ar|pf", T, jobs(je, nx, dd, nj, pw, 32, dw, nwo, da, nar, jp, npf, jf, np), bS + be1 + l.wo.bytes(), n1, ps_); }   // (DeltaR above 3 rows)
+                else launch<128, 4>(c, "Q2 delta>wo>ar|pf", T, jobs(dd, nj, pw, 32, dw, nwo, da, nar, jp, npf, jf, np), bS + l.wo.bytes(), n1, ps_);
+            };
+            // beside the experts of 4 rows and more its blocks would take the places of w1
+            const int d16 = Delta16<true>::blocks(T) * (c.solo || c.seqs == 1 ? 1 : R);   // one conversation: only row 0 is a first row
+            if (E && R > 3) mix(DeltaR{dp, c.ctl, R}, DeltaR::blocks, DeltaR::blocks * R);
+            else if constexpr (G::RU == 16) mix(DeltaRF{dp, c.ctl, R}, DeltaRF::blocks, DeltaRF::blocks * R);
+            else mix(Delta16<true>{dp, R}, d16, d16);
         };
         // more than 8 rows: a block takes all groups of 8 on one read of the weights
         auto pick = [&](auto G) {
@@ -118,21 +158,31 @@ void Engine::Impl::rows_block(Card& c, int b, int cap) {
             constexpr bool RAW = decltype(raw)::value;
             constexpr int SPL = decltype(spl)::value;
             constexpr int gn = decltype(GN)::value;
-            using Q = TcR<F8, 1, 12, E_RAW, IN_RMS, 1, 2, gn>;
-            const bool scan = cap > cfg.topk;
+            constexpr int T1 = gn == 1 ? 192 : 384;            // of A1. Up to 8 rows two blocks of 192 threads fit on an SM where one of 384 did: a block that waits for its inputs holds half as much
+            using Q = std::conditional_t<gn == 1, TcR<F8, 2, 6, E_RAW, IN_RMS, 1>, TcR<F8, 1, 12, E_RAW, IN_RMS, 1, 2, gn>>;
+            const bool scan = cap > cfg.topk && !c.lastk, own = cap > cfg.topk || c.ram;   // own: the attention reads a list of rows
             const float* yq = c.y + nh * 256 + 512;
             GemvP giq = mat(l.iq, c.x1, RS, (void*)yq, YS, c.ss1, H);
             giq.lnw = l.qw, giq.lnb = l.qb;
-            const int sb = std::min(cap / 32 * R, 328);
+            const int sb = std::min(cap / 32 * R, c.spread(328));
             const ScanW<RAW> sc{{l.ik, yq, c.ydb, l.kw, l.kb, c.ctl, c.isc, fq, c.pages(), cap}, R, sb};
-            const int T1 = 384, n3 = grid<BfRowR>(l.rd.rows, T1), d3 = grid<BfRowR>(l.db.rows, T1), q3 = grid<Q>(l.gdp.rows, T1), np1 = Prep<F8, IN_RMS>::blocks(R, 96, T1), np2 = scan ? np1 : 0;
+            const int n3 = grid<BfRowR>(l.rd.rows, T1), d3 = grid<BfRowR>(l.db.rows, T1), q3 = grid<Q>(l.gdp.rows, T1), np1 = Prep<F8, IN_RMS>::blocks(R, 96, T1), np2 = scan ? np1 : 0;
             const int i3 = scan ? grid<Q>(512, T1) : 0, b3 = np1 + np2 + n3 * gr + R + 1 + d3 * gr;
             const SplitJobs<RAW, SPL> sj = c.split ? split_jobs<RAW, SPL>(c.pass ? mb : this->c, c, this->c[r], l, nh, cap, cfg, cnt(c), c.pass ? 251 : b, -1, bad_at(b, 1)) : SplitJobs<RAW, SPL>{};
             unsigned* cS = cD + 8;                           // cD is free here: cD the queries, cS the selection
-            if (c.split) launch(c, "A1 qkv|rd>gat", T1, jobs(prep(Prep<F8, IN_RMS>{}, g1, c.xp, cP), np1, prep(Prep<F8, IN_LN>{}, giq, c.xq, cQ), np2, dep(BfRowR{rd}, nullptr, 0, cR), n3, dep(gat, cR, n3 * gr, cU), 1, dep(uni, cU, R, nullptr), 1, BfRowR{gdb}, d3,
+            const bool tc = scan && topk_on(c), beside = cap <= SCAN_BESIDE && R <= 8;   // the new keys go into the index first: the scan reads them there
+            const int nsb = tc && beside ? c.spread(SCAN_NB) * (384 / T1) : 0;
+            const int ngs = tc && !beside ? 0 : 1;           // 0: A1 sends the router's words, the scan's launch takes them in and makes the lists of experts: the chain would end A1 on its own (5 us)
+            auto gs = gat, gr2 = gat; gs.part = ngs ? 0 : 1, gr2.part = 2;
+            const auto scb = [&] { if constexpr (gn > 1) return Nop{}; else { ScanT<SPL, 8> t{sj.st}; t.p.nblk = c.spread(SCAN_NB) * (384 / T1); return t; } }();   // (more than 8 rows: no shared memory left for it)
+            if (tc) launch(c, "A1 qkv>scan|rd>gat", T1, jobs(prep(Prep<F8, IN_RMS>{}, g1, c.xp, cP), np1, prep(Prep<F8, IN_LN>{}, giq, c.xq, cQ), np2, dep(BfRowR{rd}, nullptr, 0, cR), n3, dep(gs, cR, n3 * gr, ngs ? cU : nullptr), 1, dep(uni, cU, R, nullptr), ngs, dep(BfRowR{gdb}, nullptr, 0, cX + 16), d3, dep(sj.ix, cX + 16, d3 * gr, cX + 17), 1,
+                   dep(rows8(Q{}, g1, c.xp, cP, np1), nullptr, 0, cD), q3, dep(rows8(Q{}, giq, c.xq, cQ, np2), nullptr, 0, cX + 17), i3, dep(scb, cX + 17, R + i3 * units<Q>(R), nullptr), nsb, dep(sj.qa, cD, q3 * units<Q>(R), nullptr), QAll::blocks(T1)),
+                   l.gdp.bytes() + l.db.bytes() + l.rd.bytes() + (scan ? l.iq.bytes() : 0), np1 + np2 + n3 * gr,
+                   {{"prep", 0, np1 + np2}, {"rd", np1 + np2, n3 * gr}, {"gather", np1 + np2 + n3 * gr, R}, {"qkv", b3 - 1 + ngs + R, (q3 + i3) * units<Q>(R)}, {"scan", b3 - 1 + ngs + R + (q3 + i3) * units<Q>(R), nsb}, {"q all", b3 - 1 + ngs + R + (q3 + i3) * units<Q>(R) + nsb, R * QAll::blocks(T1)}});
+            else if (c.split) launch(c, "A1 qkv|rd>gat", T1, jobs(prep(Prep<F8, IN_RMS>{}, g1, c.xp, cP), np1, prep(Prep<F8, IN_LN>{}, giq, c.xq, cQ), np2, dep(BfRowR{rd}, nullptr, 0, cR), n3, dep(gat, cR, n3 * gr, cU), 1, dep(uni, cU, R, nullptr), 1, BfRowR{gdb}, d3,
                    dep(rows8(Q{}, g1, c.xp, cP, np1), nullptr, 0, cD), q3, rows8(Q{}, giq, c.xq, cQ, np2), i3, dep(sj.qa, cD, q3 * units<Q>(R), nullptr), QAll::blocks(T1)),
                    l.gdp.bytes() + l.db.bytes() + l.rd.bytes() + (scan ? l.iq.bytes() : 0), np1 + np2 + n3 * gr,
-                   {{"prep", 0, np1 + np2}, {"rd", np1 + np2, n3 * gr}, {"gather", np1 + np2 + n3 * gr, R}, {"qkv", b3, (q3 + i3) * units<Q>(R)}, {"q all", b3 + (q3 + i3) * units<Q>(R), R}});
+                   {{"prep", 0, np1 + np2}, {"rd", np1 + np2, n3 * gr}, {"gather", np1 + np2 + n3 * gr, R}, {"qkv", b3, (q3 + i3) * units<Q>(R)}, {"q all", b3 + (q3 + i3) * units<Q>(R), R * QAll::blocks(T1)}});
             else launch(c, "A1 qkv|rd>gat", T1, jobs(prep(Prep<F8, IN_RMS>{}, g1, c.xp, cP), np1, prep(Prep<F8, IN_LN>{}, giq, c.xq, cQ), np2, dep(BfRowR{rd}, nullptr, 0, cR), n3, dep(gat, cR, n3 * gr, cU), 1, dep(uni, cU, R, nullptr), 1, BfRowR{gdb}, d3,
                    rows8(Q{}, g1, c.xp, cP, np1), q3, rows8(Q{}, giq, c.xq, cQ, np2), i3),
                    l.gdp.bytes() + l.db.bytes() + l.rd.bytes() + (scan ? l.iq.bytes() : 0), np1 + np2 + n3 * gr,
@@ -143,9 +193,9 @@ void Engine::Impl::rows_block(Card& c, int b, int cap) {
             const KvPut<RAW> put{{l.kv, l.ik, c.y, c.ydb, l.kw, l.kb, c.ctl, nh, c.pages()}};
             using E2 = ColL<F4, 4, 4>; using W = TcR<F8, WOM_CH, 2, E_RAW, IN_RAW>;
             const int uw = units<W>(R), ne2 = E2::blocks(LAT, R, 0), nwo = grid<W>(H, T), nar = ArR::blocks(R, T), npf = Prep<F8, IN_RMS>::blocks(R, 96, T);
-            constexpr int nb1 = 164;
+            const int nb1 = c.spread(many ? 164 : R <= 2 ? 82 : 123);   // beside the selection, which waits for one trip to memory after the other: the fetch of its rows ends the launch, not w1
             if (c.split) {
-                const int s4 = scan ? std::min((c.km->even ? cap / KVRND : split_scan(c, cap) / 32) * R + 1, 328) : 0, sn = scan ? sj.in.blocks(R, split_words(c, cap), T) : 0;
+                const int s4 = scan ? std::min((c.km->even ? cap / KVRND : split_scan(c, cap) / 32) * R + 1, c.spread(328)) : 0, sn = scan ? sj.in.blocks(R, split_words(c, cap), T) : 0;
                 auto in = sj.in;
                 in.nblk = sn;
                 const auto sw = dep(ScanW<RAW, SPL>{sj.sc, R, s4}, nullptr, 0, cX);
@@ -162,6 +212,28 @@ void Engine::Impl::rows_block(Card& c, int b, int cap) {
                     if (many) launch(c, "A2c kv", T, jobs(sj.put, 1, ow, 1), 0);
                     else launch(c, "A2c kv|e1", T, jobs(sj.put, 1, ow, 1, ef, nb1), be1, -1, {{"e1", 2 * R, nb1}});
                 };
+                if (tc) {
+                    Need nd = sj.need;
+                    nd.nb = 8;
+                    const auto need = dep(nd, cS, (SelectG<SPL>::blocks(split_scan(c, cap)) + 1) * R, nullptr);
+                    const auto sg = dep(sj.sg, nullptr, 0, cS);
+                    const auto pt = dep(sj.put, nullptr, 0, cS);
+                    const int nn = c.ram ? nd.nb : 0;
+                    const int nl = SelectG<SPL>::blocks(split_scan(c, cap));
+                    if (nsb) {}
+                    else {
+                        ScanTP st = sj.st;
+                        st.nblk = std::max(st.nblk - R - 1, 1);   // two blocks an SM
+                        const auto scan1 = [&](auto s) { launch(c, "A2a gat>un|scan", 256, jobs(dep(gr2, nullptr, 0, cU), 1, dep(uni, cU, R, nullptr), 1, s, st.nblk), by - be1, 0, {{"gather", 0, R}, {"union", R, 1}, {"scan", R + 1, st.nblk}}); };
+                        if (R > 8) scan1(ScanT<SPL, MAXR>{st}); else scan1(ScanT<SPL, 8>{st});
+                    }
+                    if (gr == 2) {                        // w1 from a counter: its blocks that wait behind the selection's take what is left
+                        GemvP q = e1; q.y = cX + 24;      // (a word of the line that nobody uses)
+                        const int nb2 = c.spread(246);
+                        launch(c, "A2b sel|kv|e1", T, jobs(sg, nl, pt, 1, need, nn, ExS<false, 4, 1, true>{q, c.un, c.le, nb2}, nb2), be1, -1, {{"select", 0, nl * R}, {"need", (nl + 1) * R, nn * R}, {"e1", (nl + 1 + nn) * R, nb2}}, nl);
+                    } else if (many) launch(c, "A2b sel|kv|e1", T, jobs(sg, nl, pt, 1, need, nn, em, nb1), be1, -1, {{"select", 0, nl * R}, {"need", (nl + 1) * R, nn * R}, {"e1", (nl + 1 + nn) * R, nb1}}, nl);
+                    else launch(c, "A2b sel|kv|e1", T, jobs(sg, nl, pt, 1, need, nn, ef, nb1), be1, -1, {{"select", 0, nl * R}, {"need", (nl + 1) * R, nn * R}, {"e1", (nl + 1 + nn) * R, nb1}}, nl);
+                } else {
                 static const bool prune_on = !getenv("M5_SEL_PRUNE") || atoi(getenv("M5_SEL_PRUNE"));   // 0: all scores travel, as below PRUNE_CAP
                 if (scan && prune_on && cap >= PRUNE_CAP) {   // CandP: only the best rows of each card travel
                     const int nl = (split_scan(c, cap) + 4095) / 4096;
@@ -189,30 +261,35 @@ void Engine::Impl::rows_block(Card& c, int b, int cap) {
                     }
 #endif
                 } else if (many) {
-                    const auto j = jobs(em, nb1, sw, s4, si, sn, se, nsel, sj.put, 1, ow, scan || c.ram ? 1 : 0);
+                    const auto j = jobs(em, nb1, sw, s4, si, sn, se, nsel, sj.put, 1, ow, own ? 1 : 0);
                     if (sel_fits(c, T, j, nsel)) launch(c, "A2 e1|scan>sel|kv", T, j, by, -1, {{"e1", 0, nb1}, {"scan", nb1, s4}, {"scores in", nb1 + s4, sn}, {"select", nb1 + s4 + sn, nsel * R}});
                     else apart();
                 } else {
-                    const auto j = jobs(sw, s4, si, sn, se, nsel, sj.put, 1, ow, scan || c.ram ? 1 : 0, ef, nb1);
-                    if (sel_fits(c, T, j, nsel)) launch(c, "A2 scan>sel|kv|e1", T, j, by, -1, {{"scan", 0, s4}, {"scores in", s4, sn}, {"select", s4 + sn, nsel * R}, {"e1", s4 + sn + (nsel + 1 + scan) * R, nb1}});
+                    const auto j = jobs(sw, s4, si, sn, se, nsel, sj.put, 1, ow, own ? 1 : 0, ef, nb1);
+                    if (sel_fits(c, T, j, nsel)) launch(c, "A2 scan>sel|kv|e1", T, j, by, -1, {{"scan", 0, s4}, {"scores in", s4, sn}, {"select", s4 + sn, nsel * R}, {"e1", s4 + sn + (nsel + 1 + own) * R, nb1}});
                     else apart();
                 }
-                if (c.ram) launch(c, "A2n need", 256, jobs(sj.need, Need::NB), 0);
+                }
+                if (c.ram && !tc) launch(c, "A2n need", 256, jobs(sj.need, Need::NB), 0);
             } else if (many) launch(c, "A2 e1|scan>sel|kv", T, jobs(ExS<false, 4, 2>{e1, c.un, c.le, nb1}, nb1, dep(sc, nullptr, 0, cX), s3, dep(sl, cX, s3, nullptr), nsel, put, 1), be1 + (scan ? (double)std::min(cap, pos + 1) * KvF<RAW>::ixb * R : 0), -1,
                                {{"e1", 0, nb1}, {"scan", nb1, s3}, {"select", nb1 + s3, nsel * R}}, nsel);
             else launch(c, "A2 scan>sel|kv|e1", T, jobs(dep(sc, nullptr, 0, cX), s3, dep(sl, cX, s3, nullptr), nsel, put, 1, ExS<false, 4>{e1, c.un, c.le, nb1}, nb1), be1 + (scan ? (double)std::min(cap, pos + 1) * KvF<RAW>::ixb * R : 0), -1,
                    {{"scan", 0, s3}, {"select", s3, nsel * R}, {"e1", s3 + (nsel + 1) * R, nb1}}, nsel);
             const AttnP ap{l.kv, scan ? c.sel : nullptr, c.y, c.part, c.xo, c.ctl, nh, cfg.topk, fq, c.pages(), bad_at(b, 1)};
             if (c.split) {
-                const int ew = many ? 164 : 0, n0 = std::min(NGRP * Attn<RAW>::blocks * R, many ? 164 : 328);
+                const int ew = many ? c.spread(164) : 0, n0 = std::min(NGRP * Attn<RAW>::blocks * R, c.spread(many ? 164 : 246));
                 const auto at = dep(sj.attn(n0), nullptr, 0, cM);
                 const auto mg = dep(sj.mg, cM, n0, nullptr);
                 const double by = (double)std::min(cfg.topk, pos + 1) * KvF<RAW>::kvb * R;
-                if (many) launch(c, "A3 e2|attn>mrg", T, jobs(ColW<F4, 4, 4, 1>{e2, c.le, c.un, ew}, ew, at, n0, mg, sj.mg.blocks), by + be2, -1, {{"e2", 0, ew}, {"attn", ew, n0}, {"merge", ew + n0, sj.mg.blocks * R}});
-                else launch(c, "A3 attn>mrg", T, jobs(at, n0, mg, sj.mg.blocks), by, -1, {{"attn", 0, n0}, {"merge", n0, sj.mg.blocks * R}});
+                if (gr == 2) {                            // three blocks on an SM: two of the routed w2, one of the attention, which gets the others when those end
+                    const int n2 = c.spread(246);
+                    const auto ac = dep(AttnC<RAW, SPL>{sj.attn(n2), cX + 25}, nullptr, 0, cM);
+                    launch<128, 3>(c, "A3 e2|attn>mrg", T, jobs(ColW<F4, 4, 4, 1>{e2, c.le, c.un, ew}, ew, ac, n2, dep(sj.mg, cM, n2, nullptr), sj.mg.blocks), by + be2, -1, {{"e2", 0, ew}, {"attn", ew, n2}, {"merge", ew + n2, sj.mg.blocks * R}});
+                } else if (many) launch(c, "A3 e2|attn>mrg", T, jobs(ColW<F4, 4, 4, 1>{e2, c.le, c.un, ew}, ew, at, n0, mg, sj.mg.blocks), by + be2, -1, {{"e2", 0, ew}, {"attn", ew, n0}, {"merge", ew + n0, sj.mg.blocks * R}});
+                else launch(c, "A3 attn>mrg|e2|pf", T, jobs(at, n0, mg, sj.mg.blocks, E2{e2, c.le, c.un, 0}, ne2, dep(pf(l.wo.p), cM, n0, nullptr), np), by + be2, -1, {{"attn", 0, n0}, {"merge", n0, sj.mg.blocks * R}, {"e2", n0 + sj.mg.blocks * R, ne2}});
             } else if (many) {                             // the routed w2 as a walk beside the attention, two of four blocks on an SM
                 using EW = ColW<F4, 4, 4, 1>;
-                const int ew = 164, n0 = Attn<RAW>::blocks * R;
+                const int ew = c.spread(164), n0 = Attn<RAW>::blocks * R;
                 launch(c, "A3 e2|attn>mrg", T, jobs(EW{e2, c.le, c.un, ew}, ew, dep(Attn<RAW>{ap}, nullptr, 0, cM), Attn<RAW>::blocks, dep(Merge{ap}, cM, n0, nullptr), Merge::blocks), (double)std::min(cfg.topk, pos + 1) * KvF<RAW>::kvb * R + be2, -1,
                        {{"e2", 0, ew}, {"attn", ew, n0}, {"merge", ew + n0, 24 * R}});
             } else launch(c, "A3 attn>mrg", T, jobs(dep(Attn<RAW>{ap}, nullptr, 0, cM), Attn<RAW>::blocks, dep(Merge{ap}, cM, Attn<RAW>::blocks * R, nullptr), Merge::blocks), (double)std::min(cfg.topk, pos + 1) * KvF<RAW>::kvb * R, -1,
@@ -221,50 +298,79 @@ void Engine::Impl::rows_block(Card& c, int b, int cap) {
             wj.rc = rW;
             if (many) launch(c, "A45 wo>ar|pf", T, jobs(dep(wj, nullptr, 0, cW), nwo, dep(ArR{amix, R, rW, 8 * uw}, nullptr, 0, cA), nar, dep(ps, cA, nar, nullptr), npf, dep(pf(l.s1.p), cW, nwo * uw, nullptr), np), l.wo.bytes(), nwo * uw,
                                {{"wo", 0, nwo * uw}, {"ar", nwo * uw, nar}, {"prep", nwo * uw + nar, npf}, {"pf", nwo * uw + nar + npf, np}});
-            else launch(c, "A45 wo>ar|e2|pf", T, jobs(dep(wj, nullptr, 0, cW), nwo, dep(ArR{amix, R, rW, 8 * uw}, nullptr, 0, cA), nar, dep(ps, cA, nar, nullptr), npf, E2{e2, c.le, c.un, 0}, ne2, dep(pf(l.s1.p), cW, nwo * uw, nullptr), np), l.wo.bytes() + be2, nwo * uw,
-                   {{"wo", 0, nwo * uw}, {"ar", nwo * uw, nar}, {"prep", nwo * uw + nar, npf}, {"e2", nwo * uw + nar + npf, ne2}, {"pf", nwo * uw + nar + npf + ne2, np}});
+            else launch(c, "A45 wo>ar|e2|pf", T, jobs(dep(wj, nullptr, 0, cW), nwo, dep(ArR{amix, R, rW, 8 * uw}, nullptr, 0, cA), nar, dep(ps, cA, nar, nullptr), npf, E2{e2, c.le, c.un, 0}, c.split ? 0 : ne2, dep(pf(l.s1.p), cW, nwo * uw, nullptr), np), l.wo.bytes() + (c.split ? 0 : be2), nwo * uw,
+                   {{"wo", 0, nwo * uw}, {"ar", nwo * uw, nar}, {"prep", nwo * uw + nar, npf}, {"e2", nwo * uw + nar + npf, c.split ? 0 : ne2}, {"pf", nwo * uw + nar + npf + (c.split ? 0 : ne2), np}});
         };
         split_pick(c, [&](auto raw, auto spl) { if (gr > 1) mqa(raw, spl, std::integral_constant<int, MAXR / 8>{}); else mqa(raw, spl, std::integral_constant<int, 1>{}); });
     }
 
     if (!k.ffn) return;
     ArP affn = ar(c, 2 * b + 1, c.psh, E ? c.pup : nullptr, &wffn, nmix, nsc, nln);
-    using D2 = ColL<F8, 4, 8>;
     if (E) {
         auto moe = [&](auto GN) {
-        constexpr bool MANY = decltype(GN)::value > 1;        // more than 8 rows: routed w2 and latent up as walks
-        constexpr int POOL = 12 * ((MANY ? 2 : 1) * 272 + 128) * 4;
-        using S1 = TcR<F8, 2, 6, E_LIST, IN_RMS, 2, 2>; using U = BfGR<M5_UPG>; using E2 = std::conditional_t<MANY, ColW<F4, 8, 6, 2, POOL>, ColL<F4, 8, 6, 2, POOL>>; using U2 = std::conditional_t<MANY && NG == 3, UpW<POOL>, U>; using S2 = std::conditional_t<MANY, ColM<F8, 2, 6, 2, POOL>, ColL<F8, 2, 6, 2, POOL>>;
-        const int T = 384, rl = R <= 8 ? 4 : 8, n1 = grid<S1>(Er, T) * units<S1>(R), n2 = [&] { if constexpr (MANY) return S2::blocks(H, R, S2::parts_of(s2.nb), rl); else return S2::blocks(H, R, S2::parts_of(s2.nb)); }(), nu = MANY && NG == 3 ? 82 : grid<U>(H, T), nl = (LatAr::threads + T - 1) / T, ne2 = k.mqa ? 0 : MANY ? 82 : ColL<F4, 8, 6, 2>::blocks(LAT, R, 0), nar = ArR::blocks(R, T), uu = units<U2>(R);
+        constexpr bool MANY = decltype(GN)::value > 1, BIG = decltype(GN)::value != 1;        // more than 8 rows: routed w2 and latent up as walks
+        // GN 0, up to 3 rows: blocks of 384 threads, one on an SM. GN 1, from 4 rows to ROWS_FEW: blocks of half the size, w1 on half the warps, 16 rows of latent up a warp;
+        // every job of a chain that finds no place at once waits for a whole job, so the routed w2 starts beside w1, latent up fetches its weights early on few blocks, and the shared w2 comes last.
+        // With 2 and 3 rows the smaller blocks are slower in the step (3.60 -> 3.67 and 3.96 -> 4.00 ms) [m5-ffn-waves]
+        constexpr int T = BIG ? 384 : 192, UN = BIG ? 2 : 1, POOL = UN * 6 * ((MANY ? 2 : 1) * 272 + 128) * 4;
+        // 9 to 16 rows (GN 2): w1 reads its weights once for all rows, on 43 blocks: the routed w2 starts beside it at once [m5-many-ffn]
+        using S1 = std::conditional_t<decltype(GN)::value == 2, TcR2<2, 6, 2, 2, 2, POOL>, std::conditional_t<BIG, TcR<F8, 2, 6, E_LIST, IN_RMS, 2, 2>, TcR<F8, 4, 3, E_LIST, IN_RMS, 2, 2>>>; using E2 = std::conditional_t<MANY, ColW<F4, 8, 6, 2, POOL>, ColL<F4, 8, 6, UN, POOL>>;
+        using U2 = std::conditional_t<!BIG, BfGR<M5_UPF>, std::conditional_t<MANY && UPW_OK, UpW<POOL>, BfGR<M5_UPG>>>; using S2 = std::conditional_t<MANY, ColM<F8, 2, 6, 2, POOL>, ColL<F8, 2, 6, UN, POOL>>;
+        constexpr bool UW = MANY && UPW_OK;
+        // rl: rows of the shared w2 a block takes one after the other, in even shares: 9 or 10 rows in one block, up to 12 in two of 6, up to 16 in two of 8
+        const int rl = R <= 8 ? 4 : R <= 10 ? 10 : R <= 12 ? 6 : 8, n1 = grid<S1>(Er, T) * units<S1>(R), n2 = [&] { if constexpr (MANY) return S2::blocks(H, R, S2::parts_of(s2.nb), rl); else return S2::blocks(H, R, S2::parts_of(s2.nb)); }(), nl = (LatAr::threads + T - 1) / T, nar = ArR::blocks(R, T), uu = units<U2>(R);
+        const int nu = [&] { if constexpr (UW) return c.spread(82); else return grid<U2>(H, T); }(), wu = [&] { if constexpr (UW) return 16; else return 128 / U2::rpu; }() * uu;   // wu: warps of latent up per 128 rows
+        const int ne2 = k.mqa ? 0 : MANY ? c.spread(82) : ColL<F4, 8, 6, UN>::blocks(LAT, R, 0);
         affn.np = S2::parts_of(s2.nb);
         unsigned* cL = sig();
         MCHECK(ns <= SIGB, "counters");
-        auto sj = rows8(S1{}, s1, c.xp, nullptr, 0);
-        sj.ls = c.lf;
+        S1 sj{};
+        sj.p = s1, sj.xp = c.xp, sj.ls = c.lf;
+        MCHECK(s1.nb == 96 && Er % 32 == 0, "shared w1 of %d x %d blocks", Er, s1.nb);   // TcR2 reads whole pieces of 32 rows and 96 blocks
+        if constexpr (decltype(GN)::value != 2) sj.xs = c.xs, sj.rout = c.rout;
         U2 ul{up, rF};
-        if constexpr (MANY && NG == 3) ul.nblk = nu;
+        if constexpr (UW) ul.nblk = nu;
+        else ul.wc = cL, ul.wn = nl * R;                      // asks for its weights before it waits for the latents
         S2 sh{};
         sh.p = s2, sh.ls = c.lf, sh.rc = rF, sh.parts = S2::parts_of(s2.nb);
-        if constexpr (MANY) sh.rl = rl;
+        if constexpr (MANY) { MCHECK(rl <= S2::RL, "%d rows a block of the shared w2", rl); sh.rl = rl; }
         E2 ee{e2, c.le, c.un, 0};
         if constexpr (MANY) ee.nblk = ne2;
-        // latent up waits for the latents behind the first jobs: its blocks come late, so that they do not hold the places of w2
-        const int b1 = n1, b2 = b1 + ne2, b3 = b2 + nl * R, b4 = b3 + n2, b5 = b4 + nu * uu, b6 = b5 + nar;
-        launch<384, 1>(c, "H4 sh1>sh2|e2>lat>up>ar|pf", T, jobs(sj, n1 / units<S1>(R), dep(ee, nullptr, 0, cE), ne2, dep(lat, cE, ne2, cL), nl, dep(sh, nullptr, 0, cF), n2,
-                  dep(ul, cL, nl * R, cF), nu, ArR{affn, R, rF, affn.np * R + 16 * uu}, nar, dep(pf(nw), cF, n2 + nu * uu, nullptr), np), l.s1.bytes() + l.s2.bytes() + l.up.bytes() + (k.mqa ? 0 : be2), b5,
-               {{"sh1", 0, n1}, {"e2", b1, ne2}, {"lat_ar", b2, nl * R}, {"sh2", b3, n2}, {"up", b4, nu * uu}, {"ar", b5, nar}, {"pf", b6, np}});
+        const auto je = dep(ee, nullptr, 0, cE);
+        const auto jl = dep(lat, cE, ne2, cL);
+        const auto j2 = dep(sh, nullptr, 0, cF);
+        const auto ju = dep(ul, UW ? cL : nullptr, nl * R, cF);
+        const auto jp = dep(pf(nw), cF, n2 + nu * uu, nullptr);
+        const ArR ja{affn, R, rF, affn.np * R + wu};
+        const double by = l.s1.bytes() + l.s2.bytes() + l.up.bytes() + (k.mqa ? 0 : be2);
+        const int b1 = n1, b2 = b1 + ne2, b3 = b2 + nl * R, b5 = b3 + n2 + nu * uu, b6 = b5 + nar;
+        // many rows: latent up waits for the latents behind the first jobs, so that its blocks do not hold the places of w2
+        if constexpr (BIG) launch<T, 1>(c, "H4 sh1>sh2|e2>lat>up>ar|pf", T, jobs(sj, n1 / units<S1>(R), je, ne2, jl, nl, j2, n2, ju, nu, ja, nar, jp, np), by, b5,
+               {{"sh1", 0, n1}, {"e2", b1, ne2}, {"lat_ar", b2, nl * R}, {"sh2", b3, n2}, {"up", b3 + n2, nu * uu}, {"ar", b5, nar}, {"pf", b6, np}});
+        else launch<T, 2>(c, "H4 sh1>sh2|e2>lat>up>ar|pf", T, jobs(sj, n1 / units<S1>(R), je, ne2, jl, nl, ju, nu, j2, n2, ja, nar, jp, np), by, b5,
+               {{"sh1", 0, n1}, {"e2", b1, ne2}, {"lat_ar", b2, nl * R}, {"up", b3, nu * uu}, {"sh2", b3 + nu * uu, n2}, {"ar", b5, nar}, {"pf", b6, np}});
         };
-        if (many) moe(std::integral_constant<int, 2>{});
-        else moe(std::integral_constant<int, 1>{});
+        if (many && gr > 2) moe(std::integral_constant<int, 4>{});
+        else if (many) moe(std::integral_constant<int, 2>{});
+        else if (R > 3) moe(std::integral_constant<int, 1>{});
+        else moe(std::integral_constant<int, 0>{});
     } else {
-        using D1 = TcR<F8, 2, 6, E_LIST, IN_RMS, 1, 4>;
+        // one round of blocks each: w1 on 128 blocks of half the size, w2 takes the rows of a piece one after the other (2 or 4 a block; 9 to 16 rows are faster with 2, 9 rows alone 52.7 -> 42.6 us, 16 69.7 -> 63.7, but 12, three even shares of 4: 46.0 against 49.2 in the step)
+        using D1 = TcR<F8, 4, 3, E_LIST, IN_RMS, 1, 4>; using D2 = ColM<F8, 4, 8, 1>;
+        const int rl = R <= 2 || (gr == 2 && R != 12) ? 2 : 4;
         s2.rows = H, s2.nb = DFR / 32;
-        const int n2 = D2::blocks(H, R, D2::parts_of(s2.nb)), nar = ArR::blocks(R, 256);
+        const int n2 = D2::blocks(H, R, D2::parts_of(s2.nb), rl), nar = ArR::blocks(R, 256);
+        MCHECK(rl <= D2::RL, "%d rows a block of the dense w2", rl);
         affn.np = D2::parts_of(s2.nb);
         auto dj = rows8(D1{}, s1, c.xp, nullptr, 0);
         dj.ls = c.lf;
-        launch(c, "D1 ffn1", 384, jobs(dj, grid<D1>(DFR, 384)), l.s1.bytes());
-        launch<256, 2>(c, "D23 ffn2>ar|pf", 256, jobs(dep(D2{s2, c.lf, nullptr, affn.np, rF}, nullptr, 0, cF), n2, ArR{affn, R, rF, affn.np * R}, nar, dep(pf(nw), cF, n2, nullptr), np), l.s2.bytes(), n2,
+        if (gr == 2) {                                        // 9 to 16 rows: one read of the weights
+            TcR2<4, 3, 2, 4, 1> d2{};
+            d2.p = s1, d2.xp = c.xp, d2.ls = c.lf;
+            MCHECK(s1.nb == 96 && DFR % 32 == 0, "dense w1 of %d x %d blocks", DFR, s1.nb);
+            launch<192, 2>(c, "D1 ffn1", 192, jobs(d2, DFR / 32), l.s1.bytes());
+        } else launch<192, 2>(c, "D1 ffn1", 192, jobs(dj, grid<D1>(DFR, 192)), l.s1.bytes());
+        launch<256, 2>(c, "D23 ffn2>ar|pf", 256, jobs(dep(D2{s2, c.lf, affn.np, rl, rF}, nullptr, 0, cF), n2, ArR{affn, R, rF, affn.np * R}, nar, dep(pf(nw), cF, n2, nullptr), np), l.s2.bytes(), n2,
                {{"ffn2", 0, n2}, {"ar", n2, nar}});
     }
 }
@@ -316,8 +422,9 @@ std::vector<int> Engine::step_sized(const std::vector<Row>& rows, int places) {
         for (int i = 0; i < R; i++) t.smp[i] = SmpRow{};
         for (size_t q = 0; q < rows.size(); q++) t.smp[at[q]] = smp_row(e.samp[rows[q].seq], rows[q].pos + 1, rows[q].mask);
     }
-    const int kind = mr + 2 * smp + 4 * solo;
-    e.capture(R, cap, mr, smp, solo);
+    const bool st = e.any_steered(rows);
+    const int kind = mr + 2 * smp + 4 * solo + 8 * st;
+    e.capture(R, cap, mr, smp, solo, st);
     e.last.n = R, e.last.mr = mr;
     const unsigned tag = ++e.step;
     e.tab[tag & 7] = t;

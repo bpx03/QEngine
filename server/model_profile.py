@@ -115,10 +115,11 @@ FAMILIES = {
         mtp_k=5,                  # the most MTP drafts per step; the engine picks the number itself
         split="", lib="build_mistral5/libqmistral5.so", vision=True, prefill_chunk_idle=8192,  # the engine's chunk
         prefill_chunk=8192, prefill_share_min=0.10,   # also while replies run: a chunk goes over the whole history, whatever its rows (agents on long conversations, m5-queue)
-        lib2="build_mistral5_2/libqmistral5.so",   # QE_DEVICES with two cards: the 2-card build (NG=2 src/models/mistral5/build.sh)
+        libs={2: "build_mistral5_2/libqmistral5.so", 4: "build_mistral5_4/libqmistral5.so"},   # QE_DEVICES with two or four cards: a build of its own (NG=2, NG=4 src/models/mistral5/build.sh)
         drop_empty_turns=False, merge_system=False,
         tool_format="mistral",
         seg_mark="</s>",          # encode() splits the prompt here: one segment per reply of the history
+        seg_cut=("[/INST]", "[/TOOL_RESULTS]", "[/SYSTEM_PROMPT]"),   # and behind the last of these atomic tokens in a segment, in front of the reply
         max_ctx="cap",            # the model ends at 1,048,576 tokens; the default stays 262144
     ),
     "qwen38-flash-next": dict(
@@ -488,6 +489,7 @@ ENV = {
     "FLASH_YARN": Knob({QFN}, note="Qwen3.8-27B: QE_YARN; the other models keep their own RoPE"),
     "FLASH_MAX_SEQS": Knob({QFN}, note=_SEATS),
     "M5_SLOTS": Knob({M5}, note=_SEATS),
+    "M5_ROWS": Knob({M5}, note=_SEATS),
     "FLASH_KV_BITS": Knob({QFN}, note=_KVF),
     "FLASH_KV_ARCHIVE_GB": Knob({QFN}, note=_ARCH),
     "FLASH_COMM": Knob({QFN}, note="QE_COMM is the common name: Qwen3.8-27B, Flash-Next, Qwen4-35B-A3B, Mistral 5 Nano"),
@@ -510,8 +512,8 @@ ENV = {
     "QE_KV_ARCHIVE_GB": Knob(ALL, note=_ARCH),
     "QE_COMM": Knob(QWEN | {M5}, note="the prefill transfer path of Qwen3.8-27B, Flash-Next, Qwen4-35B-A3B and Mistral 5 Nano"),
     "QE_P2P": Knob({Q27, QFN, GLM, M5}),
-    "QE_STEER": Knob(QWEN | {DSV4, GLM, INK}, note="activation steering is for Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash and Inkling-2-Mini"),
-    "QE_STEER_DIR": Knob(QWEN | {DSV4, GLM, INK}), "QE_STEER_DEFAULT": Knob(QWEN | {DSV4, GLM, INK}),
+    "QE_STEER": Knob(QWEN | {DSV4, GLM, INK, M5}, note="activation steering is for Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Inkling-2-Mini and Mistral 5 Nano"),
+    "QE_STEER_DIR": Knob(QWEN | {DSV4, GLM, INK, M5}), "QE_STEER_DEFAULT": Knob(QWEN | {DSV4, GLM, INK, M5}),
     "QE_DISK_CACHE": Knob(QWEN, note="no disk cache on this engine"),
     "QE_GLM_MODEL": Knob({GLM}),
     # server defaults that need an engine capability

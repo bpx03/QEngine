@@ -3,11 +3,13 @@
 # division as in the reference), no -march.
 set -e
 cd "$(dirname "$0")"
-# NG=2: the build for two cards (-DM5_NG=2, kv_split.h) into build_mistral5_2; a separate library, the 3-card code is not touched
+# NG=2, NG=4: the builds for two and for four cards (-DM5_NG, kv_split.h, state_split.h) into build_mistral5_2 and build_mistral5_4; separate libraries, the 3-card code is not touched
 NGC=${NG:-3}
-DEF=""
-SUF=""
-if [ "$NGC" = 2 ]; then DEF="-DM5_NG=2"; SUF="_2"; elif [ "$NGC" != 3 ]; then echo "NG must be 2 or 3"; exit 2; fi
+case "$NGC" in
+    3) DEF=""; SUF="" ;;
+    2|4) DEF="-DM5_NG=$NGC"; SUF="_$NGC" ;;
+    *) echo "NG must be 2, 3 or 4"; exit 2 ;;
+esac
 OUT=${OUT:-../../../build_mistral5$SUF}
 mkdir -p "$OUT"
 CXX=${CXX:-$(command -v g++-15 || command -v g++)}

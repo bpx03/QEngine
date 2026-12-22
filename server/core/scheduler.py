@@ -1,9 +1,13 @@
 """Admission (which queued request starts next), the queue-aware prefill / decode split and the
 scheduler defaults (--prefill-share-min, --park-reserve, --pause-wait, ...)."""
+import array
+import collections
+import ctypes
 import math
 import sys
 import time
 
+from engine import SequenceFault
 from features.steering import DEFAULT as STEER_DEFAULT
 from qe_env import env_int
 
@@ -16,6 +20,73 @@ class Ids(list):
     label = ""
     img = (0, 0)
     agent = None  # agents.Info: main-thread detection of the request (prio, tracker feedback)
+    at = None  # hash of the prompt's text tokens (without the images' rows): under it the next turn looks up the reply (Generator.replies)
+    own = ()  # the same for the replies of the history that went in with the model's own tokens
+    _c = None
+
+    def c_ints(self):
+        """The ids as a C int array, made once and kept with the prompt (400K tokens: 22 ms each time from the list; the
+        queue asks for every waiting prompt twice a second, issue #175). Made again when the length changed."""
+        if self._c is None or len(self._c) != len(self):
+            self.keep(array.array("i", self))
+        return self._c
+
+    def keep(self, arr):
+        """arr: the same ids as an array('i'), e.g. put together from cached segments: from the list it costs 6-10 ms per 200K."""
+        self._c = (ctypes.c_int * len(arr)).from_buffer(arr)
+
+
+def id_array(ids):
+    """A new array('i') of token ids; from an Ids a plain memory copy."""
+    if not hasattr(ids, "c_ints"):
+        return array.array("i", ids)
+    a = array.array("i")
+    a.frombytes(bytes(ids.c_ints()))
+    return a
+
+
+class ReadRate:
+    """Reading speed for the monitors: prompt tokens computed per second of prompt passes, over the last SPAN seconds of them.
+    Time without a pass (decode steps, an idle server) does not count, so the number stands still when nothing is read. Passes
+    of a few tokens do not count either: they take about as long as a few hundred, which is latency and not reading speed."""
+    SPAN = 10.0
+    MIN_TOK = 512
+
+    def __init__(self):
+        self.q, self.tok, self.s, self.open = collections.deque(), 0, 0.0, 0.0
+        self.t0, self.all_tok, self.all_s = None, 0, 0.0  # all passes since the statistics began
+
+    def add(self, tok, s):
+        self.open += s
+        if tok <= 0:  # an engine that moves the rows only at the prompt's end: this pass's time waits for them
+            return
+        d, self.open = self.open, 0.0
+        self.all_tok += tok
+        self.all_s += d
+        if tok < self.MIN_TOK:
+            return
+        self.q.append((tok, d))
+        self.tok += tok
+        self.s += d
+        while self.s - self.q[0][1] >= self.SPAN:
+            t, d = self.q.popleft()
+            self.tok -= t
+            self.s -= d
+
+    def given_up(self):
+        """A prompt ended without its rows (client gone, a fault): the time of its passes is not the next prompt's"""
+        self.open = 0.0
+
+    def value(self):
+        return self.tok / self.s if self.s > 0 else 0.0
+
+    def stats(self, t0):
+        """For /api/stats; t0: when the session's statistics began (a reset starts the totals over)"""
+        if t0 != self.t0:
+            if self.t0 is not None:
+                self.all_tok, self.all_s = 0, 0.0
+            self.t0 = t0
+        return {"read_tok_s": round(self.value()), "read_win": self.tok, "read_tokens": self.all_tok, "read_s": round(self.all_s, 3)}
 
 
 class QaSplit:
@@ -188,12 +259,26 @@ class Admission:
     def estimate(self, now):
         # prefill cost of the queued requests: prompt tokens minus what the caches hold
         # (engine probe, no side effects; refreshed at most twice a second)
+        # A request that the engine refuses here ends with that error: this runs outside of any `try` of the scheduler loop,
+        # whose thread would end with it, and with the thread every other request (review of [m5-steer2], M1)
         e = self.e
-        for j in self.g.queue:
+        for j in list(self.g.queue):
             if j.est is None or now - j.t_est > 0.5:
-                e.set_steering(*j.p.get("steering_sel", STEER_DEFAULT))  # (cached states are keyed by it)
-                j.est = len(j.ids) - e.probe_cached(j.ids)
-                j.t_est = now
+                try:
+                    e.set_steering(*j.p.get("steering_sel", STEER_DEFAULT))  # (cached states are keyed by it)
+                    j.est = len(j.ids) - e.probe_cached(j.ids)
+                    j.t_est = now
+                except Exception as ex:
+                    self.g.queue.remove(j)
+                    print(f"[sched] ERROR, the request ends, the server goes on: {type(ex).__name__}: {ex}", flush=True)
+                    j.fail(ex if isinstance(ex, SequenceFault) else SequenceFault(f"the engine refused the request: {ex}"))
+
+    def turn_waits(self, now):
+        """True: a queued request is the next turn of a conversation the caches hold (at least half of 4,096 tokens or more).
+        It starts at once: the wait for a burst (--burst-wait) is for several new prompts, and it was 5 ms of every turn."""
+        self.estimate(now)
+        # (cached behind its system part: several new subagents with one large system part are a burst)
+        return any(len(j.ids) >= 4096 and 2 * j.est <= len(j.ids) and len(j.ids) - j.est > (getattr(j.ids, "hint", 0) or 0) + 64 for j in self.g.queue)
 
     def pick_next(self, now, prefills):
         """The queued requests that may be prefilled next, best first (empty: keep waiting): the
@@ -206,6 +291,8 @@ class Admission:
         if not q:
             return []
         self.estimate(now)
+        if not q:  # (the only one was refused)
+            return []
         order = sorted(range(len(q)), key=lambda i: q[i].est - (now - q[i].t_enq) * self.aging)
         if not prefills:
             return order

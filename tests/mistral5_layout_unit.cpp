@@ -1,6 +1,6 @@
 // CPU check of the Mistral 5 engine's column layouts of w2 and of its 4-bit head screen; compiles the engine's own device
 // headers with the CUDA names below. Build: g++ -std=c++20 -O2 -w -I src tests/mistral5_layout_unit.cpp -o /tmp/m5l && /tmp/m5l (or ctest)
-// 1. Both column forms, packed by the loader's kernels, hold the codes and scales of the source rows.
+// 1. Both column forms and the 4-bit fragment tiles, packed by the loader's kernels, hold the codes and scales of the source rows; the prefill's selectors lie in the order of its activations.
 // 2. The screen's bound is never below the exact logit, and screen, threshold and candidates give the argmax of the exact head,
 //    with inputs aimed at the rounding error of a row, equal rows and rows that differ in one bit.
 // 3. The prefill's small arithmetic (review 3): int16 partials with NaN, Inf, zeros and the largest values (M1); the change of unit of the INT8 sums
@@ -9,6 +9,7 @@
 // 5. The noise of the sampler (M7a).
 // 6. The split K/V cache: every position has one place on one card, places grow with the position, the cards fill evenly and card 1 never holds more than another.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -23,10 +24,11 @@ typedef unsigned long long u64; typedef unsigned short bf16;
 #define HD
 #define __global__
 #define __shared__ static
+#define __constant__ static const
 #define __grid_constant__
 #define __launch_bounds__(...)
-struct D3 { int x = 0, y = 0; };
-static D3 blockIdx, blockDim, threadIdx;
+struct D3 { int x = 0, y = 0, z = 1; };
+static D3 blockIdx, blockDim, threadIdx, gridDim;
 struct uint2 { unsigned x, y; };
 struct uint4 { unsigned x, y, z, w; };
 struct float2 { float x, y; };
@@ -50,7 +52,7 @@ static float __shfl_xor_sync(unsigned, float v, int) { return v; }
 static int __shfl_xor_sync(unsigned, int v, int) { return v; }
 static unsigned __ballot_sync(unsigned, bool b) { return b; }
 static int __popc(unsigned v) { return __builtin_popcount(v); }
-static unsigned __byte_perm(unsigned a, unsigned, unsigned) { return a; }
+static unsigned __byte_perm(unsigned a, unsigned b, unsigned s) { const u64 v = (u64)b << 32 | a; unsigned r = 0; for (int i = 0; i < 4; i++) r |= (unsigned)(v >> (8 * (s >> (4 * i) & 7)) & 255u) << (8 * i); return r; }
 static __half __float2half_rn(float) { return {}; }
 static unsigned atomicAdd(unsigned*, unsigned) { return 0; }
 static unsigned atomicCAS(unsigned*, unsigned, unsigned) { return 0; }
@@ -75,10 +77,16 @@ constexpr int RS = 3088, SSS = 128, ISS = 16;
 #define __align__(x)
 static unsigned __cvta_generic_to_shared(const void*) { return 0; }
 static unsigned __shfl_xor_sync(unsigned, unsigned v, int) { return v; }
+static unsigned __shfl_sync(unsigned, unsigned v, int) { return v; }
+static int __syncthreads_or(int v) { return v; }
+static int __any_sync(unsigned, bool b) { return b; }
+static float __saturatef(float f) { return f; }
 static uint2 make_uint2(unsigned x, unsigned y) { return {x, y}; }
-constexpr int LATR_C = LAT / 3;                          // as in moe.cuh
+constexpr int LATR_C = LAT / NG;                         // as in kernels.cuh
+constexpr int DR = 512, DT8 = 8 * DR / 2 + 8 * DR / 32 * 2;   // as in drafter.cuh
 #include "models/mistral5/kernels/prefill_gemm.cuh"
 #include "models/mistral5/kernels/prefill_gemm8.cuh"
+#include "models/mistral5/step_vram.cuh"
 static long bad = 0, ok = 0;
 static void chk(bool c, const char* w) { static std::map<std::string, int> seen; if (c) ok++; else if (bad++, seen[w]++ < 2) printf("MISMATCH %s\n", w); }
 static void part(const char* name) { static long o = 0, b = 0; printf("%s: ok %ld bad %ld\n", name, ok - o, bad - b); o = ok, b = bad; }   // since the last call
@@ -113,6 +121,31 @@ static void f8(int rows, int nb, int halves) {
     }
     printf("F8 %d x %d x %d: ok %ld bad %ld\n", rows, nb, halves, ok, bad);
 }
+static int xcol8(int p) { for (int c = 0; c < 32; c++) if (xp8(c) == p) return c; return -1; }   // column at place p of 32
+// routed w1: the tiles of decode and prefill. Decode's fragments and the prefill's selectors hold the codes of the source, the latter in the order of xp8
+static void f4_tiles(int rows) {
+    constexpr int nb = LAT / 32, C = LAT;
+    std::vector<unsigned char> src((size_t)rows * C / 2), sc((size_t)rows * nb);
+    for (auto& x : src) x = rng(); for (auto& x : sc) x = 110 + rng() % 30;
+    std::vector<char> d((size_t)rows / 16 * tc_tile(F4, nb));
+    PackP p{}; p.src = src.data(), p.sc = sc.data(), p.dst = d.data(), p.fmt = F4, p.tc = 1, p.rows = rows, p.nb = nb, p.rstr = C / 2, p.sstr = nb;
+    all(d.size() / 4, 256, [&] { k_pack(p, d.size() / 4, 1); });
+    auto code = [&](int r, int c) { return (src[(size_t)r * C / 2 + c / 2] >> (4 * (c & 1))) & 15u; };
+    for (int tl = 0; tl < rows / 16; tl++) for (int k = 0; k < nb; k++) for (int L = 0; L < 32; L++) {
+        const int r = tl * 16 + (L >> 2), t = L & 3, c = k * 32;
+        unsigned w[2]; memcpy(w, d.data() + (size_t)tl * tc_tile(F4, nb) + (k >> 3) * (8 * 256 + 128) + (k & 7) * 256 + L * 8, 8);
+        for (int h = 0; h < 2; h++) for (int n = 0; n < 8; n++) for (int q = 0; q < 32; q++) if (xl8(q) == (n >> 2) * 16 + 4 * t + (n & 3)) chk((w[h] >> (4 * n) & 15u) == code(r + 8 * h, c + q), "w1 selector");
+        unsigned f[2][4]; tile4(w[0], w[1], f[0], f[1]);
+        for (int q = 0; q < 2; q++) for (int i = 0; i < 4; i++) for (int e = 0; e < 2; e++)
+            chk(f16(f[q][i] >> (16 * e) & 0xffff) * 16384 == v4(code(r + 8 * (i & 1), c + 16 * q + 8 * (i >> 1) + 2 * t + e)), "w1 fragment");
+    }
+    // w2's magnitudes by the difference d of the scales, any byte: 2 |v| 2^(3 - d), rounded down
+    for (unsigned v = 0; v < 8; v++) for (int d = 0; d < 256; d++) chk((int)(mag_tab.v[d][v >> 2] >> (8 * (v & 3)) & 255u) == (d < 31 ? (int)(fabsf(v4(v)) * 16) >> d : 0), "magnitude by scale difference");
+    // a row of activations as the router's kernel writes it: 32 columns from the bf16 slots of a lane
+    float x[32]; for (int c = 0; c < 32; c++) x[c] = (float)(c * 7 % 255 - 127);
+    char y[32]; for (int t = 0; t < 4; t++) { unsigned z[4]; for (int h = 0; h < 4; h++) z[h] = (__float_as_uint(x[8 * h + 2 * t]) >> 16) | (__float_as_uint(x[8 * h + 2 * t + 1]) & 0xffff0000u); x8_put(y, t, x8_pack(make_uint4(z[0], z[1], z[2], z[3]), 1.f)); }
+    for (int c = 0; c < 32; c++) chk(y[xl8(c)] == (char)lrintf(lo(__float_as_uint(x[c]) >> 16)), "place of an activation");
+}
 static void f4(int nb) {
     const int rows = 768, C = nb * 32;
     std::vector<unsigned char> src((size_t)rows * C / 2), sc((size_t)rows * nb);
@@ -124,6 +157,14 @@ static void f4(int nb) {
     for (int rg = 0; rg < 6; rg++) for (int k = 0; k < nb; k++) {
         const char* b = d.data() + (u64)(rg * nb + k) * cpiece(F4);
         for (int q = 0; q < 128; q++) chk((unsigned char)b[q] == sc[(size_t)(rg * 128 + crow(F4, q)) * nb + k], "f4 scale");
+        // the prefill's selectors (mxc_piece): the halves of a lane's column pairs 2t + 8k, bytes of its 16-row tile, two columns' nibbles side by side: eight codes of a row in the order of xp8
+        for (int w = 0; w < 8; w++) for (int L = 0; L < 32; L++) {
+            const int g = L >> 2, t = L & 3;
+            unsigned x[4];
+            for (int i = 0; i < 4; i++) { unsigned short z[2]; for (int h = 0; h < 2; h++) memcpy(&z[h], b + 128 + (2 * t + h + 8 * i) * 64 + (w >> 1) * 16 + g * 2, 2); x[i] = z[0] | (unsigned)z[1] << 16; }
+            const unsigned sel = w & 1 ? 0x7531u : 0x6420u, u = __byte_perm(x[0], x[2], sel), v = __byte_perm(x[1], x[3], sel), r[2] = {(u & 0x0f0f0f0fu) | (v << 4 & 0xf0f0f0f0u), (u >> 4 & 0x0f0f0f0fu) | (v & 0xf0f0f0f0u)};
+            for (int h = 0; h < 2; h++) for (int n = 0; n < 8; n++) chk((r[h] >> (4 * n) & 15u) == code(rg * 128 + w * 16 + g + 8 * h, k * 32 + xcol8((n >> 2) * 16 + 4 * t + (n & 3))), "w2 selector");
+        }
         for (int c = 0; c < 32; c++) for (int h = 0; h < 32; h++) {          // half h: positions 4 h .. 4 h + 3 in the order pair4 gives
             unsigned short z; memcpy(&z, b + 128 + c * 64 + h * 2, 2);
             unsigned a[4]; pair4(z, a);
@@ -441,6 +482,61 @@ static void sampler() {
     for (float q : z) Z += std::exp(q);
     for (int i = 0; i < 4; i++) { const double e = std::exp(z[i]) / Z * 400000; chi += (n[i] - e) * (n[i] - e) / e; }
     chk(chi < 21, "sampler: frequencies");                 // 3 degrees of freedom, p = 1e-4
+    // drafts chosen with the noise (draft_score): a drafter whose logits are 1 / 1.4 of the true ones plus an error names the drawn token more often than its most likely one does, and the
+    // probability softmax(scores) promises no more than that, at any temperature
+    std::mt19937 h(3);
+    std::normal_distribution<float> nd;
+    for (float T : {0.3f, 0.6f, 1.f, 1.5f}) {
+        int plain = 0, noisy = 0; double prob = 0; const int M = 40000;
+        for (int p = 0; p < M; p++) {
+            const unsigned long long key = noise_key(77, p);
+            float bt = -1e9f, bx = -1e9f, bs = -1e9f, sc[12]; int t = 0, x = 0, s = 0;
+            for (int i = 0; i < 12; i++) {
+                const float y = 2.5f * nd(h), d = (y + 1.2f * nd(h)) / 1.4f, g = gumbel(key, 900u * i), w = y / T + g;
+                sc[i] = draft_score(d, T, key, 900u * i);
+                if (w > bt) bt = w, t = i;
+                if (d > bx) bx = d, x = i;
+                if (sc[i] > bs) bs = sc[i], s = i;
+            }
+            double all = 0;
+            for (float q : sc) all += std::exp((double)(q - bs));
+            plain += x == t, noisy += s == t, prob += 1 / all;
+        }
+        printf("  temperature %.1f, drafts that are the drawn token: the drafter's best %.3f, with the noise %.3f, promised %.3f\n", T, (double)plain / M, (double)noisy / M, prob / M);
+        chk(noisy > plain, "drafts with the noise: no more right than without");
+        chk(prob < 1.05 * noisy, "drafts with the noise: probability too high");
+    }
+    // tight filters: the drawn token comes from the kept set. The rule noise_helps() takes the better of the two ways in the clear cases
+    struct Filter { float T, top_p; int top_k; float min_p; bool helps; };
+    for (const Filter& f : {Filter{1.f, 1.f, 0, .005f, true}, {1.f, .9f, 50, 0.f, true}, {1.f, .1f, 0, 0.f, false}, {2.f, .1f, 0, 0.f, false}, {1.f, 1.f, 1, 0.f, false}, {1.f, 1.f, 0, .5f, false}}) {
+        int plain = 0, noisy = 0; const int M = 40000;
+        for (int p = 0; p < M; p++) {
+            const unsigned long long key = noise_key(78, p);
+            std::vector<std::pair<float, int>> z(24);
+            float bx = -1e9f, bs = -1e9f; int x = 0, s = 0;
+            for (int i = 0; i < 24; i++) {
+                const float y = 2.5f * nd(h), d = (y + 1.2f * nd(h)) / 1.4f, q = draft_score(d, f.T, key, 900u * i);
+                z[i] = {y / f.T, i};
+                if (d > bx) bx = d, x = i;
+                if (q > bs) bs = q, s = i;
+            }
+            std::sort(z.rbegin(), z.rend());
+            double all = 0, sum = 0;
+            for (auto& q : z) all += std::exp((double)q.first);
+            float bt = -1e9f; int t = 0;
+            for (int i = 0; i < 24; i++) {
+                if ((f.top_k > 0 && i >= f.top_k) || sum >= f.top_p * all || (f.min_p > 0.f && z[i].first < z[0].first + std::log(f.min_p))) break;
+                sum += std::exp((double)z[i].first);
+                const float w = z[i].first + gumbel(key, 900u * z[i].second);
+                if (w > bt) bt = w, t = z[i].second;
+            }
+            plain += x == t, noisy += s == t;
+        }
+        printf("  temperature %.1f, top_p %.2f, top_k %d, min_p %.3f: right drafts %.3f, with the noise %.3f\n", f.T, f.top_p, f.top_k, f.min_p, (double)plain / M, (double)noisy / M);
+        chk((noisy > plain) == f.helps, "drafts with the noise: another case than assumed");
+        chk(noise_helps(f.T, f.top_p, f.top_k, f.min_p) == f.helps, "drafts with the noise: the rule takes the worse way");
+    }
+    chk(!noise_helps(0.f, 1.f, 0, 0.f), "drafts with the noise: greedy");
     printf("  noise: mean %.5f, variance %.5f, largest %.2f, ln error %.1e, chi-square of 4 tokens %.2f\n", m, v, top, worst, chi);
     part("sampler");
 }
@@ -514,27 +610,120 @@ static void archive() {
     Archive a(8. / 1024);                                    // 8 MiB
     auto q = seq(1000, 1000, 0);
     a.put(conv(seq(600, 600, 0), 400, {256, 399, 600}, M));
-    Hit h = a.find(q.data(), 1000, true);
+    Hit h = a.find(q.data(), 1000, true, {});
     chk(h.c && h.st.pos == 600 && h.common == 600, "archive: goes on at the end");
-    h = a.find(q.data(), 600, true); chk(h.st.pos == 399, "archive: the last token always runs");
-    q = seq(1000, 450, 7); h = a.find(q.data(), 1000, true);
+    h = a.find(q.data(), 600, true, {}); chk(h.st.pos == 399, "archive: the last token always runs");
+    q = seq(1000, 450, 7); h = a.find(q.data(), 1000, true, {});
     chk(h.st.pos == 399 && h.common == 450, "archive: another reply, from the end of the prompt");
-    q = seq(1000, 100, 7); h = a.find(q.data(), 1000, true); chk(!h.c && h.common == 100, "archive: no state early enough");
+    q = seq(1000, 100, 7); h = a.find(q.data(), 1000, true, {}); chk(!h.c && h.common == 100, "archive: no state early enough");
     a.put(conv(seq(900, 900, 0), 700, {600, 900}, M)); chk(a.size() == 1, "archive: a longer conversation replaces the one it continues");
-    a.put(conv(seq(950, 750, 5), 800, {699, 950}, M)); chk(a.size() == 1, "archive: so does one that continues from the end of the prompt");
-    a.put(conv(seq(950, 300, 9), 800, {256, 950}, M)); chk(a.size() == 2, "archive: a branch before that stays beside it");
-    q = seq(1000, 750, 5); h = a.find(q.data(), 1000, true); chk(h.st.pos == 950, "archive: the older one is found"), h = Hit{};
+    a.put(conv(seq(950, 750, 5), 800, {699, 950}, M)); chk(a.size() == 2, "archive: one that leaves it inside its reply does not");
+    a.put(conv(seq(950, 300, 9), 800, {256, 950}, M)); chk(a.size() == 3, "archive: a branch before that stays beside it");
+    q = seq(1000, 750, 5); h = a.find(q.data(), 1000, true, {}); chk(h.st.pos == 950, "archive: the older one is found"), h = Hit{};
     const long long d = a.dropped;
-    chk(!a.fits(9 * M) && a.size() == 2 && a.dropped == d, "archive: nothing goes for what can never fit");
-    chk(a.fits(7 * M - 64 * 1024) && a.size() == 1 && a.dropped == d + 1, "archive: one goes");
-    h = a.find(q.data(), 1000, false); chk(h.st.pos == 950, "archive: the least recently used one went"), h = Hit{};
+    chk(!a.fits(9 * M) && a.size() == 3 && a.dropped == d, "archive: nothing goes for what can never fit");
+    chk(a.fits(6 * M - 64 * 1024) && a.size() == 2 && a.dropped == d + 1, "archive: one goes");
+    chk(a.fits(7 * M - 64 * 1024) && a.size() == 1 && a.dropped == d + 2, "archive: and the next one");
+    h = a.find(q.data(), 1000, false, {}); chk(h.st.pos == 950, "archive: the least recently used one went"), h = Hit{};
+    {   // [m5-steer] the same tokens with another steering are another conversation, both ways
+        qsteer::SteerSel on; on.vec = 0, on.mode = 1, on.hi = 39;
+        qsteer::SteerSel half = on; half.scale = .5f;
+        a.clear();
+        q = seq(1000, 1000, 0);
+        a.put(conv(seq(600, 600, 0), 400, {600}, M));
+        h = a.find(q.data(), 1000, true, on); chk(!h.c && h.common == 0, "archive: rows without a vector are not for a request with one");
+        auto c = conv(seq(600, 600, 0), 400, {500, 600}, M); c->sel = on, a.put(c); chk(a.size() == 2, "archive: both stay");
+        auto d2 = conv(seq(900, 900, 0), 700, {600, 900}, M); d2->sel = on, a.put(d2); chk(a.size() == 2, "archive: a longer one replaces only the one with its own steering");
+        h = a.find(q.data(), 1000, true, on); chk(h.st.pos == 900, "archive: steered from steered");
+        h = a.find(q.data(), 1000, true, {}); chk(h.st.pos == 600, "archive: unsteered from unsteered");
+        h = a.find(q.data(), 1000, true, half); chk(!h.c, "archive: another scale is another steering"), h = Hit{};
+        qsteer::SteerSel add = on, band = on, other = on; add.mode = 0, band.lo = 10, other.vec = 1;
+        for (const auto& s : {add, band, other}) { h = a.find(q.data(), 1000, true, s); chk(!h.c, "archive: another mode, band or vector is another steering"); }
+        h = Hit{}, c.reset(), d2.reset();
+    }
     a.clear(); chk(HostBlob::held() == 0 && HostBlob::due() == 0, "archive: memory is counted back");
-    chk((prompt_stops(30000, 0, 700, 0) == std::vector<int>{672, 8192, 16384, 24576}), "archive: stops of a new prompt");
-    chk((prompt_stops(30000, 24000, 700, 24000) == std::vector<int>{24576}) && prompt_stops(30000, 24570, 700, 24570).empty() && prompt_stops(40, 0, 20, 0).empty(), "archive: stops after known tokens");
-    chk((prompt_stops(90000, 0, 0, 5000) == std::vector<int>{4992, 65536, 73728, 81920}), "archive: stop where a known conversation is left");
+    chk((prompt_stops(30000, 0, 700, 0) == std::vector<int>{672}), "archive: stops of a new prompt");
+    chk(prompt_stops(30000, 24000, 700, 24000).empty() && prompt_stops(30000, 24570, 700, 24570).empty() && prompt_stops(40, 0, 20, 0).empty(), "archive: no stops after known tokens");
+    chk(part_here(24576, 30000, 16384) && !part_here(24576, 30000, 24000) && !part_here(4096, 30000, 0) && !part_here(24570, 30000, 0), "archive: states where a chunk ends anyway");
+    chk((prompt_stops(90000, 0, 0, 5000) == std::vector<int>{4992}), "archive: stop where a known conversation is left");
     std::vector<Saved> st; for (int i = 1; i <= 20; i++) st.push_back({i, (Saved::Kind)(i == 1 ? 0 : 1 + i % 3), nullptr});
     thin_states(st); chk(st.size() == 1 + CK_PARTS + CK_PROMPTS + CK_REPLY && st[0].pos == 1 && st.back().pos == 20, "archive: states that stay");
     part("archive");
+}
+
+// [m5-archive-side] requests that branch off a conversation, with pages shared as the server does it (Handle::start, save_rows): full pages up to where it started are its parent's. Blobs count the bytes
+// that they have on 3 cards (18.2 MB a page, 31.7 MB a state) and map 4 KB
+static void archive_side() {
+    constexpr size_t ROW = 5940, STATE = 31653888;
+    auto blob = [](size_t n) { auto b = std::make_shared<HostBlob>(4096, n); b->written(); return b; };
+    auto look = [](Archive& a, const std::vector<int>& t) { return a.find(t.data(), (int)t.size(), true, {}); };
+    auto more = [](std::vector<int> t, int n, int salt) { for (int i = 0; i < n; i++) t.push_back((int)(((unsigned)t.size() * 7919u + salt * 104729u) % 50000)); return t; };
+    // a request as the server ends it: starts at the longest known state, keeps that state, its prompt's and its reply's
+    auto run = [&](Archive& a, const std::vector<int>& p, int reply, int salt) {
+        const Hit h = look(a, p);
+        auto c = std::make_shared<Conv>();
+        c->toks = more(p, reply, salt), c->prompt = (int)p.size();
+        const int from = h.st.pos, n = (int)c->toks.size();
+        if (h.c) { c->kv.assign(h.c->kv.begin(), h.c->kv.begin() + from / KVPG), c->st.push_back(h.st); }
+        a.fits(ROW * (n - from / KVPG * KVPG) + 2 * STATE);
+        for (int i = (int)c->kv.size(); i < kv_pages(n); i++) c->kv.push_back(blob(ROW * std::min(KVPG, n - i * KVPG)));
+        if ((int)p.size() - 1 > from) c->st.push_back({(int)p.size() - 1, Saved::prompt, blob(STATE)});
+        c->st.push_back({n, Saved::reply, blob(STATE)});
+        a.put(c);
+        return c->toks;
+    };
+    {   // the parent, label requests in place of its reply, a branch behind it
+        Archive a(64);
+        const auto p = more({}, 20000, 1), m = run(a, p, 600, 2);
+        run(a, more(p, 142, 3), 341, 4), run(a, more(p, 144, 5), 200, 6);
+        chk(a.size() == 3 && look(a, more(m, 900, 7)).st.pos == 20600, "archive: after two label requests the parent goes on behind its reply");
+        run(a, more(m, 500, 8), 700, 9);
+        chk(a.size() == 3 && look(a, more(m, 900, 7)).st.pos == 20600, "archive: a branch behind the reply takes the parent's place and has its last state");
+        auto c = std::make_shared<Conv>();                 // holds every token, but no state there: the older one is still of use
+        c->toks = more(more(m, 900, 7), 300, 10), c->prompt = 21500, c->kv = {blob(ROW)}, c->st = {{21499, Saved::prompt, blob(STATE)}}, a.put(c);
+        chk(look(a, more(m, 800, 11)).st.pos == 20600, "archive: a longer entry without the state at its end leaves it there");
+    }
+    {   // what find() says is what a plain comparison with every entry says, whichever pages are shared
+        std::mt19937 r(3);
+        Archive a(64);
+        std::vector<std::vector<int>> all = {run(a, more({}, 9000, 1), 300, 2)};
+        for (int i = 0; i < 300; i++) {
+            const auto& o = all[r() % all.size()];
+            std::vector<int> p(o.begin(), o.begin() + 1 + r() % o.size());
+            p = more(p, 1 + r() % 4000, 10 + i);
+            int best = 0;
+            for (auto& q : all) best = std::max(best, (int)(std::mismatch(q.begin(), q.begin() + std::min(q.size(), p.size()), p.begin()).first - q.begin()));
+            chk(a.find(p.data(), (int)p.size(), false, {}).common == best, "archive: tokens in common with any entry");
+            all.push_back(run(a, p, 1 + r() % 600, 1000 + i));
+        }
+    }
+    {   // ten agents of 300,000 tokens, eleven label requests each: what a lookup costs, and an archive that is too small for them
+        for (double gb : {128., 10.}) {
+            Archive a(gb);
+            const auto shared = more({}, 25000, 1);
+            std::vector<std::vector<int>> m;
+            for (int i = 0; i < 10; i++) m.push_back(run(a, more(shared, 270000, 10 + i), 600, 2));
+            bool below = true;
+            for (int t = 0; t < 11; t++) for (int i = 0; i < 10; i++) {
+                const auto p = more(m[i], 400, 100 + t);
+                m[i] = run(a, p, 300, 3), run(a, more(p, 142, 200 + t), 341, 4);
+                below &= HostBlob::held() <= (long long)(gb * 1073741824.);
+            }
+            const auto p = more(m[9], 400, 999);
+            const auto t0 = std::chrono::steady_clock::now();
+            const Hit h = look(a, p);
+            const auto t1 = std::chrono::steady_clock::now();
+            int plain = 0;
+            for (int i = 0; i < a.size(); i++) plain += (int)(std::mismatch(m[9].begin(), m[9].end(), p.begin()).first - m[9].begin()) > 0;
+            const auto t2 = std::chrono::steady_clock::now();
+            auto ms = [](auto x, auto y) { return std::chrono::duration<double, std::milli>(y - x).count(); };
+            printf("  ten agents, archive of %.0f GiB: %d entries, %.1f GB; a lookup %.2f ms, with every token of every entry %.2f ms\n", gb, a.size(), HostBlob::held() / 1e9, ms(t0, t1), ms(t1, t2));
+            chk(below, "archive: ten agents: never above its size"), chk(h.st.pos == (int)m[9].size() && plain == a.size(), "archive: ten agents: the last one has all of its rows");
+            chk((look(a, more(m[0], 400, 998)).st.pos == (int)m[0].size()) == (gb > 100), "archive: ten agents: the least recently used one goes, and only when there is no room");
+        }
+    }
+    chk(HostBlob::held() == 0, "archive: memory is counted back");
+    part("archive, branches");
 }
 
 // [m5-vision] pages lent to the vision encoder: whole 2 MB chunks inside runs of free pages, all or nothing, `keep` pages stay free, back with unlend
@@ -564,6 +753,41 @@ static void lend() {
     part("lend");
 }
 
+// Pieces of a prompt from any position: they end at multiples of 32 of the conversation or at the prompt's end and hold no more rows than the budget
+static void pieces() {
+    for (int at : {0, 5, 992, 1003, 1023}) for (int n : {1, 20, 33, 600, 4096, 8181, 8192, 8200, 12000, 300000}) for (int b : {32, 480, 4096, 8192})
+        for (int a = at, to; a < at + n; a = to) {
+            to = piece_end(a, at + n, b);
+            chk(to > a && to - a <= b && (to == at + n || (to < at + n && to % 32 == 0)), "piece_end");
+            if (to <= a) break;
+        }
+    part("pieces of a prompt");
+}
+// the tokens that a card selects for in a lane of many conversations, against the buffer of its selections (review of four cards: own + 32 was too small)
+static void selections() {
+    bool over = false;                                       // a lane beyond the old buffer exists
+    for (int ng = 2; ng <= 4; ng++) for (int pg : {1, 2}) for (int g = 0; g < ng; g++) {
+        const int cap = 4224, own = cap / ng + 1;
+        auto share = [&](int n) {                            // the most of n tokens that card g can get
+            int m = 0;
+            for (int p : {0, 1}) m = std::max(m, sel_part(n, p, g + 1, pg, ng) - sel_part(n, p, g, pg, ng));
+            return m;
+        };
+        for (int ns = 1; ns <= MAXR; ns++) for (int n = 1; n * ns <= cap; n++) {   // ns - 1 equal pieces and one with the rest of the lane
+            const int sum = (ns - 1) * share(n) + share(cap - (ns - 1) * n);
+            chk(sum <= own + SEL_SPARE, "selections of a card in one lane"), over |= sum > own + MAXR;
+        }
+        for (int n : {1, 2, 3, 5, 136, 4096}) for (int p : {0, 1}) {   // the shares follow each other and cover all tokens
+            chk(sel_part(n, p, 0, pg, ng) == 0 && sel_part(n, p, ng, pg, ng) == n, "first and last share");
+            chk(sel_part(n, p, g + 1, pg, ng) >= sel_part(n, p, g, pg, ng), "shares in order");
+            const int t = sel_part(n, p, g, pg, ng);
+            chk(!g || t == n || (p + t) % pg == 0, "a group stays whole");
+        }
+    }
+    chk(over, "the case that the old buffer did not hold");
+    part("selections of a lane");
+}
+
 // 7. Blocks of a selection wait for each other: how many an SM holds, from the registers of each launch that has one (cuobjdump -res-usage of the
 // 2.6.0 build, the larger of the two K/V formats), against the 256 blocks of a 1M context
 static void smblocks() {
@@ -577,13 +801,93 @@ static void smblocks() {
     part("blocks per SM");
 }
 
+// a token's row of router values as k_pf_gemm<.., P_MAP> writes and k_pf_route reads it: every place once, the latents of a card as its own old rows had them
+static void routes() {
+    std::vector<int> n(RTB / 2);
+    for (int e = 0; e < NEXP; e++) { const unsigned m = rt_expert(e); chk(m == (unsigned)e * 4, "place of an expert's value"), n[m / 2]++, n[m / 2 + 1]++; }
+    for (int c = 0; c < LAT; c++) {
+        const unsigned m = rt_latent(c), at = m & 0x7fffffffu;
+        chk(m >> 31 && at == (unsigned)(NEXP * 4 + (c / LATR_C * LATR_C + xperm(c % LATR_C)) * 2), "place of a latent"), n[at / 2]++;
+    }
+    for (int v : n) chk(v == 1, "a place of the router row is written once");
+    chk(RTB % 16 == 0 && NEXP * 4 % 16 == 0, "16-byte loads of router rows");
+}
+// A matrix whose rows end inside a chunk of 8 blocks (4 cards: the GDP's wo, 12 blocks): packed with 12 blocks and, with more columns behind them, with 16. What the kernels read of the 12 (Tc, TcR:
+// `left`; scales at min(left, 8) blocks) has to be the same bytes, and the group of 128 columns that is not there has the scale 0
+static void ragged() {
+    const int R = 64, A = 12, B = 16;
+    std::vector<bf16> src((size_t)R * B * 32);
+    for (auto& v : src) v = (bf16)(__float_as_uint(((int)(rng() % 2001) - 1000) * 1e-3f) >> 16);
+    std::vector<float> sc((size_t)R * B);
+    for (auto& s : sc) s = ldexpf(1, (int)(rng() % 8) - 6);
+    for (int f : {I8, BF, F8}) {
+        std::vector<char> d[2];
+        for (int i = 0; i < 2; i++) {
+            const int nb = i ? B : A;
+            std::vector<bf16> gs((size_t)R * nb);
+            d[i].assign((size_t)R / 16 * tc_tile(f, nb), (char)0x5a);
+            PackP p{}; p.src = (unsigned char*)src.data(), p.sc = (unsigned char*)sc.data(), p.dst = d[i].data(), p.gs = gs.data(), p.fmt = f, p.tc = 1, p.rows = R, p.nb = nb, p.rstr = B * 64, p.sstr = B * 4;
+            if (f == I8) all(R * (nb / 4), 256, [&] { k_pack_steps(p); });
+            all(d[i].size() / 4, 256, [&] { k_pack(p, d[i].size() / 4, 1); });
+        }
+        const int ck = 8 * tc_blk(f) + tc_sc(f);
+        for (int t = 0; t < R / 16; t++) {
+            const char *a = d[0].data() + (size_t)t * tc_tile(f, A), *b = d[1].data() + (size_t)t * tc_tile(f, B);
+            chk(!memcmp(a, b, ck), "ragged row: the whole chunk"), chk(!memcmp(a + ck, b + ck, (A - 8) * tc_blk(f)), "ragged row: codes of the partial chunk");
+            const char *sa = a + ck + min(A - 8, 8) * tc_blk(f), *sb = b + ck + 8 * tc_blk(f);
+            chk(sa + tc_sc(f) == a + tc_tile(f, A), "ragged row: the scales end the tile");
+            if (f == I8) for (int g = 0; g < 8; g++) { const unsigned *x = (const unsigned*)sa + 2 * g, *y = (const unsigned*)sb + 2 * g; chk(x[0] == y[0] && x[0], "ragged row: steps of its last group"), chk(x[1] == 0, "ragged row: no step for the group behind the end"); }
+            if (f == F8) for (int g = 0; g < 8; g++) { const unsigned *x = (const unsigned*)sa + 4 * g, *y = (const unsigned*)sb + 4 * g; chk(x[0] == y[0] && x[1] == y[1], "ragged row: scales of its last blocks"), chk(x[2] == 0 && x[3] == 0, "ragged row: scales behind the end"); }
+        }
+    }
+    part("rows that end inside a chunk");
+}
+// bf16 rows put together from two pieces, as the loader does it for the decay (a row a head) and the betas (three) of a GDP layer: every row where BfRow reads it. Counted in tiles of 4 rows, 6 heads
+// (4 cards) lost two decays and moved the betas; 8 and 12 heads (3 and 2 cards) are whole tiles and lie as before
+static void pieces_of_rows() {
+    for (int gh : {6, 8, 12}) for (int old = 0; old < 2; old++) {
+        const int nb = 4, C = nb * 32, R = 4 * gh;
+        std::vector<bf16> src((size_t)R * C);
+        for (auto& v : src) v = (bf16)(1 + rng() % 60000);
+        std::vector<char> d((size_t)R * nb * 64, 0);
+        for (int k = 0; k < 2; k++) {
+            const int at = k ? gh : 0, rows = k ? 3 * gh : gh;
+            PackP p{}; p.src = (unsigned char*)(src.data() + (size_t)at * C), p.dst = d.data() + (old ? (u64)(at / 4) * row_tile(BF, nb) : row_at(BF, 0, nb, at)), p.fmt = BF, p.tc = 0, p.rows = rows, p.nb = nb, p.rstr = C * 2;
+            const u64 words = (old ? (u64)(rows / 4) * row_tile(BF, nb) : row_at(BF, 0, nb, rows)) / 4;
+            all(words, 256, [&] { k_pack(p, words, 1); });
+            chk(row_whole(BF, 0, at) && row_whole(BF, 0, rows), "bf16 rows may begin anywhere");
+        }
+        const bool same = !memcmp(d.data(), src.data(), d.size());
+        chk(old && gh == 6 ? !same : same, old ? "the count in tiles: wrong for 6 heads, right for 8 and 12" : "decay and betas in two pieces");
+    }
+    for (int f : {I8, F8, F4, BF}) for (int tc : {0, 1}) for (int r : {0, 16, 128}) chk(row_at(f, tc, 96, r) == (u64)r / (tc ? 16 : 4) * (tc ? tc_tile(f, 96) : row_tile(f, 96)) && row_whole(f, tc, r), "whole tiles lie where they lay");
+    chk(!row_whole(F8, 1, 8) && !row_whole(I8, 0, 6) && !row_whole(BF, 1, 6), "tiles are not cut");
+    part("rows in pieces");
+}
+// step_vram.cuh against what was measured on 3 cards and on 2 (mistral5.md): experts 14.87 and 22.31 GiB a card, the original mode 0.47 GiB more than the fast one, 632 B a token of the context, 192 less with 8 rows
+static void vram() {
+    const Share two{2048, 8, 12, 384, 131072, 2};
+    const double e3 = 28. * NEXP * expert_bytes(1365) / GIB, e2 = 28. * NEXP * expert_bytes(2048) / GIB;
+    chk(fabs(e2 - 22.31) < 0.01 && fabs(e3 - 14.87) < 0.02, "experts of a card");
+    const double t3 = tensor_bytes(SHARE3, true, true) / GIB, d = tensor_bytes(SHARE3, false, true) / GIB - t3;
+    chk(fabs(d - 0.47) < 0.1, "original mode less fast mode, 3 cards");
+    chk(beside_gib(true) > 0.8 && beside_gib(true) < 2.5 && fabs(beside_gib(true) - beside_gib(false)) < 0.1, "what a card holds besides the tensors");
+    chk(grows_bytes(3, 32) == 632 && grows_bytes(3, 32) - grows_bytes(3, 8) == 192, "bytes a token of the context");
+    chk(fabs(pool_bytes(3, false) - 1980) < 1 && fabs(pool_bytes(3, true) - 408) < 1, "bytes a position of the pool");
+    printf("  tensors of a card, GiB, fast / original: 2 cards %.2f / %.2f, 3 cards %.2f / %.2f, 4 cards %.2f / %.2f; besides them %.2f / %.2f (32 rows)\n", tensor_bytes(two, true, true) / GIB, tensor_bytes(two, false, true) / GIB, t3, t3 + d,
+           tensor_bytes(SHARE4, true, true) / GIB, tensor_bytes(SHARE4, false, true) / GIB, beside_gib(true), beside_gib(false));
+    printf("  4 cards before the pool: 32 rows %.2f, 16 rows %.2f, 8 rows %.2f GiB; a position of the pool %.0f B, %.0f with K/V in host RAM; a token of the context %.0f B, %.0f with 8 rows; one cold expert a layer %.1f MB\n", beside_gib(true) + tensor_bytes(SHARE4, true, true) / GIB,
+           beside_gib(true) + tensor_bytes(SHARE4, true, true) / GIB - 16 * ROWS_GIB, beside_gib(true) + tensor_bytes(SHARE4, true, true) / GIB - 24 * ROWS_GIB, pool_bytes(4, false), pool_bytes(4, true), grows_bytes(4, 32), grows_bytes(4, 8), 28 * expert_bytes(1024) / 1e6);
+    part("VRAM before the load");
+}
 int main() {
-    smblocks(), costs(), kvsplit(), slots(), archive(), lend();
+    ragged(), pieces_of_rows(), vram();
+    smblocks(), costs(), kvsplit(), slots(), archive(), archive_side(), lend(), pieces(), selections();
     for (int f : {F8, F4}) { std::vector<int> s(128); for (int q = 0; q < 128; q++) { chk(cpos(f, crow(f, q)) == q, "crow/cpos"); s[crow(f, q)]++; } for (int v : s) chk(v == 1, "crow not a permutation"); }
-    f8(3072 / 12, 43, 1), f8(256, 42, 1), f8(256, 64, 2), f4(43), f4(42);
+    f8(3072 / 12, 43, 1), f8(256, 42, 1), f8(256, 64, 2), f4(43), f4(42), f4_tiles(1376);
     head();
     part("layouts and head");
-    links(), units(), config(), gather(), tags(), places(), commits(), sizes(), sampler();
+    links(), routes(), units(), config(), gather(), tags(), places(), commits(), sizes(), sampler();
     printf("%s: %ld values ok, %ld failures\n", bad ? "FAILED" : "ok", ok, bad);
     return bad ? 1 : 0;
 }

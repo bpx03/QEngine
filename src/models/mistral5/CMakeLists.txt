@@ -1,22 +1,22 @@
 # Mistral 5 Nano on Windows (added by the top-level CMakeLists.txt under if(WIN32)); Linux builds with build.sh, which this
-# file mirrors: qmistral5.dll + m5_run.exe (3 cards), qmistral5_2.dll + m5_run_2.exe (2 cards, M5_NG=2).
+# file mirrors: qmistral5.dll + m5_run.exe (3 cards), qmistral5_2.dll + m5_run_2.exe (2 cards, M5_NG=2), qmistral5_4.dll + m5_run_4.exe (4 cards, M5_NG=4).
 # As build.sh: no --use_fast_math (IEEE exp / division), so this directory starts from the user's CUDA flags and adds only the
 # Windows shims (QE_WIN_CUDA_FLAGS, src/compat/win). The cards: CMAKE_CUDA_ARCHITECTURES, as the other engines.
 set(CMAKE_CUDA_FLAGS "${QE_CUDA_FLAGS_USER} ${QE_WIN_CUDA_FLAGS}")
 set(M5_COMMON ${CMAKE_SOURCE_DIR}/src/common/load_safetensors.cpp ${QE_WIN_SRC})
-foreach(ng 3 2)
+foreach(ng 3 2 4)
   if(ng EQUAL 3)
     set(suf "")
   else()
-    set(suf "_2")
+    set(suf "_${ng}")
   endif()
   # the device TU, the start-up choice of P2P or host memory (no warnings, as in build.sh) and the plain C++ files, once
   add_library(m5_obj${suf} OBJECT EXCLUDE_FROM_ALL engine.cu exchange_comm.cu ${M5_COMMON})
   add_executable(m5_run${suf} EXCLUDE_FROM_ALL main.cpp $<TARGET_OBJECTS:m5_obj${suf}>)
   add_library(qmistral5${suf} SHARED EXCLUDE_FROM_ALL capi.cpp capi_srv.cpp capi_cache.cpp $<TARGET_OBJECTS:m5_obj${suf}>)
   foreach(t m5_obj${suf} m5_run${suf} qmistral5${suf})
-    if(ng EQUAL 2)
-      target_compile_definitions(${t} PRIVATE M5_NG=2)
+    if(NOT ng EQUAL 3)
+      target_compile_definitions(${t} PRIVATE M5_NG=${ng})
     endif()
     target_link_libraries(${t} PRIVATE CUDA::cudart CUDA::cuda_driver)
   endforeach()

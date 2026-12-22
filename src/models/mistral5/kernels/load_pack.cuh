@@ -7,6 +7,10 @@ struct PackP {
     int fmt, tc, rows, nb;         // rows per copy, blocks of 32 columns
     u64 rstr, sstr, cstr, scstr, dstr;   // bytes: source row, scale row, source copy, scale copy, destination copy
 };
+// Bytes in front of row `row` of a matrix (by rows, tc 0, or in fragment tiles, tc 1), and of its first `row` rows. bf16 rows lie one behind the other, so a piece of them may begin and end anywhere; the
+// other layouts are cut at whole tiles only (row_whole). On 4 cards the decays of a card are 6 rows and the betas behind them begin at row 6: counted in tiles of 4 they went to row 4
+constexpr bool row_whole(int fmt, int tc, int row) { return tc ? row % 16 == 0 : fmt == BF || row % 4 == 0; }
+constexpr u64 row_at(int fmt, int tc, int nb, int row) { return tc ? (u64)(row / 16) * tc_tile(fmt, nb) : fmt == BF ? (u64)row * nb * 64 : (u64)(row / 4) * row_tile(fmt, nb); }
 __global__ void k_pack_steps(const PackP p) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x, ng = p.nb / 4;
     if (i >= p.rows * ng) return;
@@ -78,11 +82,8 @@ __global__ void k_pack(const PackP p, u64 words, int copies) {   // words of 4 b
         unsigned v = 0;
         if (z < 32) for (int j = 0; j < 4; j++) v |= pack_sc(p, c, r0 + crow(F4, 4 * z + j), b) << (8 * j);
         else {
-            const int o = (z - 32) % 16, col = b * 32 + (z - 32) / 16, sg[4] = {15, 12, 14, 13}, lb[4] = {9, 6, 3, 0};
-            for (int j = 0; j < 8; j++) {
-                const unsigned q = pack_val(p, c, r0 + crow(F4, 8 * o + j), col);
-                v |= ((q >> 3) << sg[j & 3] | (q & 7u) << lb[j & 3]) << (16 * (j >> 2));
-            }
+            const int o = (z - 32) % 16, col = b * 32 + (z - 32) / 16;
+            for (int j = 0; j < 8; j++) v |= pack_val(p, c, r0 + crow(F4, 8 * o + j), col) << (4 * j);
         }
         ((unsigned*)(p.dst + c * p.dstr))[i] = v;
         return;
@@ -104,12 +105,10 @@ __global__ void k_pack(const PackP p, u64 words, int copies) {   // words of 4 b
         if (z < left * bw) {
             const int bb = z / bw, y = z % bw, lw = bw / 32, lane = y / lw, wd = y % lw, col0 = (ch * 8 + bb) * 32;
             auto at = [&](int pr, int hf) { return pack_val(p, c, row0 + lane / 4 + 8 * (pr & 1), col0 + (pr >> 2) * 16 + 2 * (lane & 3) + hf + 8 * ((pr >> 1) & 1)); };
-            for (int hf = 0; hf < 2; hf++) {
+            if (p.fmt == F4) for (int j = 0; j < 8; j++) v |= at(wd | (j & 3) << 1, j >> 2) << (4 * j);   // format.cuh, tile4
+            else for (int hf = 0; hf < 2; hf++) {
                 unsigned h = 0;
-                if (p.fmt == F4) {
-                    const int sg[4] = {15, 12, 14, 13}, lb[4] = {9, 6, 3, 0};
-                    for (int j = 0; j < 4; j++) { const unsigned q = at(wd * 4 + j, hf); h |= (q >> 3) << sg[j] | (q & 7u) << lb[j]; }
-                } else if (p.fmt == BF) h = at(wd, hf);
+                if (p.fmt == BF) h = at(wd, hf);
                 else {
                     const unsigned a = at(wd * 2, hf), b = at(wd * 2 + 1, hf);
                     h = p.fmt == F8 ? (a >> 7) << 15 | (a & 127u) << 7 | (b >> 7) << 14 | (b & 127u) : (a ^ 128u) | (b ^ 128u) << 8;

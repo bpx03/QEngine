@@ -142,16 +142,17 @@ function Get-RamWarning([double]$ram) {
 
 # ---------------------------------------------------------------- card plan
 function Get-CardPlan($s, $gpus) {
-    # GPU1 / GPU2 / GPU3: the cards of the 1- / 2- / 3-card profiles (comma lists of CUDA ids, PCI bus order).
-    # Default: cards that drive no display. allowDisplayCard: the 3-card profiles may also use a display card, which then
+    # GPU1 / GPU2 / GPU3 / GPU4: the cards of the 1- / 2- / 3- / 4-card profiles (comma lists of CUDA ids, PCI bus order).
+    # Default: cards that drive no display. allowDisplayCard: the 3- and 4-card profiles may also use a display card, which then
     # gets extra free VRAM (the desktop takes 1-1.8 GB and grows). gpus: an explicit list, used as given.
-    $plan = [ordered]@{ GPU1 = ""; GPU2 = ""; GPU3 = ""; FN3_EC_MARGIN = ""; Q27_3C_RESERVE = ""; M5_3C_RESERVE = ""; note = "" }
+    $plan = [ordered]@{ GPU1 = ""; GPU2 = ""; GPU3 = ""; GPU4 = ""; FN3_EC_MARGIN = ""; Q27_3C_RESERVE = ""; M5_3C_RESERVE = ""; M5_4C_RESERVE = ""; note = "" }
     if ($s.gpus) {
         $pick = @(([string]$s.gpus -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" } | ForEach-Object { [int]$_ })
         foreach ($i in $pick) { if (-not ($gpus | Where-Object { $_.id -eq $i })) { throw "GPU $i does not exist (ids 0..$($gpus.Count - 1))" } }
         $plan.note = "cards from the settings: $($pick -join ',')"
         $base = $pick
         $three = $pick
+        $four = $pick
     } else {
         $base = @($gpus | Where-Object { -not $_.display } | ForEach-Object { $_.id })
         if ($base.Count -eq 0 -and $gpus.Count -gt 0) {
@@ -161,7 +162,9 @@ function Get-CardPlan($s, $gpus) {
             $plan.note = "every card drives a display: using it anyway (the desktop keeps 1-2 GB of its VRAM)"
         }
         $three = $base
+        $four = $base
         if ($base.Count -lt 3 -and $s.allowDisplayCard) { $three = @($gpus | Select-Object -First 3 | ForEach-Object { $_.id }) }
+        if ($base.Count -lt 4 -and $s.allowDisplayCard) { $four = @($gpus | Select-Object -First 4 | ForEach-Object { $_.id }) }
     }
     if ($base.Count -ge 1) { $plan.GPU1 = [string]$base[0] }
     if ($base.Count -ge 2) { $plan.GPU2 = ($base[0..1] -join ",") }
@@ -175,6 +178,12 @@ function Get-CardPlan($s, $gpus) {
             # Mistral 5: with 3 GB on the display card only 36,864 tokens of context fit, with 1.5 GB all 262,144
             $plan.M5_3C_RESERVE = (($disp | ForEach-Object { if ($_) { "1.5" } else { "0.8" } }) -join ",")
         }
+    }
+    if ($four.Count -ge 4) {
+        $ids = $four[0..3]
+        $plan.GPU4 = ($ids -join ",")
+        $disp = @($ids | ForEach-Object { $id = $_; [bool]($gpus | Where-Object { $_.id -eq $id -and $_.display }) })
+        if ($disp -contains $true) { $plan.M5_4C_RESERVE = (($disp | ForEach-Object { if ($_) { "1.5" } else { "0.8" } }) -join ",") }
     }
     return $plan
 }
@@ -210,8 +219,8 @@ function Invoke-Checks($s) {
     if (-not $plan.GPU1) {
         Fail "no card left for QEngine (every card drives a display). Pick cards with: qengine config -Gpus 0"
     } else {
-        Ok ("cards: 1-card profiles GPU {0}; 2-card {1}; 3-card {2}" -f $plan.GPU1,
-            $(if ($plan.GPU2) { "GPU $($plan.GPU2)" } else { "none" }), $(if ($plan.GPU3) { "GPU $($plan.GPU3)" } else { "none" }))
+        Ok ("cards: 1-card profiles GPU {0}; 2-card {1}; 3-card {2}; 4-card {3}" -f $plan.GPU1, $(if ($plan.GPU2) { "GPU $($plan.GPU2)" } else { "none" }),
+            $(if ($plan.GPU3) { "GPU $($plan.GPU3)" } else { "none" }), $(if ($plan.GPU4) { "GPU $($plan.GPU4)" } else { "none" }))
     }
     if ($plan.FN3_EC_MARGIN) { Warn "3-card profiles include the display card (opted in): it keeps extra VRAM free for the desktop" }
     elseif (-not $plan.GPU3 -and ($gpus | Where-Object { $_.display }) -and $gpus.Count -ge 3) {
@@ -246,12 +255,12 @@ function Write-Config($s, $gpus) {
     $plan = Get-CardPlan $s $gpus
     $vals = @{ ROOT = (Slash $Root); DATA = (Slash $Data); METRICS_PORT = [string]$s.metricsPort }
     foreach ($k in $ModelDirs.Keys) { $vals[$k] = Slash (Get-ModelPath $s $k) }
-    foreach ($k in "GPU1", "GPU2", "GPU3", "FN3_EC_MARGIN", "Q27_3C_RESERVE", "M5_3C_RESERVE") { $vals[$k] = $plan[$k] }
+    foreach ($k in "GPU1", "GPU2", "GPU3", "GPU4", "FN3_EC_MARGIN", "Q27_3C_RESERVE", "M5_3C_RESERVE", "M5_4C_RESERVE") { $vals[$k] = $plan[$k] }
     # "Max conversations at once": empty = the engine's own choice (the 27B 1-card profile keeps its 4)
     $slots = Get-Slots $s
     $vals["SLOTS"] = $slots
     $vals["SLOTS_27_1C"] = $(if ($slots) { $slots } else { "4" })
-    $cards = @{ 1 = [bool]$plan.GPU1; 2 = [bool]$plan.GPU2; 3 = [bool]$plan.GPU3 }
+    $cards = @{ 1 = [bool]$plan.GPU1; 2 = [bool]$plan.GPU2; 3 = [bool]$plan.GPU3; 4 = [bool]$plan.GPU4 }
 
     $tpl = Get-Content -LiteralPath (Join-Path $PSScriptRoot "config.template.yaml")
     $out = New-Object System.Collections.Generic.List[string]

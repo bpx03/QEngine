@@ -78,6 +78,7 @@ class MistralVision(VisionEncoder):
         self.reserve = None   # callable(bytes): the shared lending hook (server); called once per encode
         self.borrow = None    # callable(bytes) -> bool: the engine lent the room (Mistral pool); False: no free pages yet
         self.release = None   # callable(): the encode is done, the engine may take its pages back
+        self.room = None      # bytes: the most the card can ever give (most_room, small cards); a larger need is refused at once
         self.wait_s = float(env_int("QE_VISION_WAIT_S", 600))
         self.retry_s = float(env_int("QE_VISION_RETRY_S", 60))
         self.whost = None     # name -> tensor: pinned host BF16 (cuda) or fp32 in place (cpu); loaded on the first image
@@ -129,6 +130,20 @@ class MistralVision(VisionEncoder):
             return int(rest // 2 + blk + n * 16 * 1024 + (256 << 20))
         return int(rest + 2 * blk + n * 24 * 1024 + (256 << 20))
 
+    def most_bytes(self):
+        """need_bytes of the largest image that --max-image-pixels lets through"""
+        return self.need_bytes((((self.max_side - 1) // (PATCH * MERGE) + 1) * MERGE) ** 2)
+
+    def most_room(self):
+        """at the start, while the whole pool is free: how much of most_bytes() the engine can lend. None: all of it"""
+        most = self.most_bytes()
+        for k in range(20, 0, -1):
+            ok = self.borrow(most * k // 20)
+            self.release()
+            if ok:
+                return None if k == 20 else most * k // 20
+        return 0
+
     def _borrow(self, nbytes):
         """room on the card before an encode: the engine's pool lends free pages; none free -> wait like a request
         without room (other requests go on), then VisionUnavailable (503)"""
@@ -136,6 +151,9 @@ class MistralVision(VisionEncoder):
             if self.reserve is not None:
                 self.reserve(nbytes)
             return
+        if self.room is not None and nbytes > self.room:
+            raise VisionUnavailable(f"this image needs {nbytes / 2**20:.0f} MiB on the encoder's card, at most {self.room / 2**20:.0f} MiB can be "
+                                    "free there: a smaller image (--max-image-pixels), or free VRAM on that card")
         t0, delay = time.time(), 0.02
         while not self.borrow(nbytes):
             if time.time() - t0 > self.wait_s:

@@ -1,10 +1,10 @@
-"""Keys of generated assistant turns for prefix reuse (canonical tool-call arguments, QE_TURN_KEY_CANON)."""
+"""Prefix reuse of generated replies: keys of assistant turns (canonical tool-call arguments, QE_TURN_KEY_CANON), the same reply sent back."""
 import hashlib
 import json
 import os
 import re
 
-from formats.tools import _canon_json
+from formats.tools import _canon_json, _tool_props, open_tag_nogt
 
 
 WS = re.compile(r"\s+")
@@ -48,6 +48,9 @@ def _canon_call(body):
             except Exception:
                 return None
         return json.dumps(_canon_json(x), ensure_ascii=False)
+    head = open_tag_nogt(body)
+    if head:  # [tc-open-repair] (the client got this call and sends it back with a whole tag)
+        body = f"<function={head[0]}>{head[1]}"
     m = _TC_XML.fullmatch(body)
     if m:
         ps = _canon_params(_TC_XML_P.findall(m.group(2)), m.group(2), _TC_XML_P)
@@ -79,6 +82,34 @@ def canon_turn(text):
         return m.group(1) + c + m.group(3)
     out = _TC_BLOCK.sub(sub, text)
     return text if bad else out
+
+
+def _same(a, b):
+    """The same JSON value: keys in any order, 5.0 is 5 (JavaScript writes it so), true is not 1"""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same(v, b[k]) for k, v in a.items())
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(map(_same, a, b))
+    return a is b if isinstance(a, bool) or isinstance(b, bool) else a == b
+
+
+def same_reply(a, b, tools):
+    """The reply a the model wrote and b the client sent (ChatFormat.reply_content): the same reasoning, text and calls. An
+    argument that only one of them has does not count when it holds the default of the tool's schema (Claude Code sends Edit
+    with "replace_all": false)."""
+    if a[:2] != b[:2] or [c["name"] for c in a[2]] != [c["name"] for c in b[2]]:
+        return False
+    props = None
+    for x, y in zip(a[2], b[2]):
+        p, q = x["arguments"], y["arguments"]
+        if not all(_same(p[k], q[k]) for k in p.keys() & q.keys()):
+            return False
+        for k in p.keys() ^ q.keys():
+            props = _tool_props(tools) if props is None else props
+            sch = (props.get(x["name"]) or {}).get(k)
+            if not isinstance(sch, dict) or "default" not in sch or not _same(sch["default"], p[k] if k in p else q[k]):
+                return False
+    return True
 
 
 def turn_key(text):

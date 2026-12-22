@@ -634,6 +634,29 @@ long_.cut_at = 5000
 check("no second cut-in before the long prompt had a pass", adm.pick_next(1000.0, [long_]), [])
 g.queue[:] = []
 
+# the wait for a burst (--burst-wait) is not for the next turn of a conversation that the caches hold
+class CacheEng(FakeEngine):
+    def __init__(self, cached):
+        super().__init__(1 << 20)
+        self.cached = cached
+
+    def probe_cached(self, ids):
+        return min(self.cached, len(ids))
+
+
+for cached, n, want, what in ((200000, 200600, True, "the next turn of a cached conversation starts at once"),
+                              (0, 200600, False, "a new long prompt waits for a burst"),
+                              (3000, 3600, False, "short prompts with a shared system part wait for a burst"),
+                              (3000, 9000, False, "a prompt that is mostly new waits for a burst")):
+    g, adm = gen(CacheEng(cached), [job(n)])
+    check(what, adm.turn_waits(1000.0), want)
+j = job(30000)
+j.ids.hint = 25000
+g, adm = gen(CacheEng(25000), [j])
+check("new subagents with one large system part wait for a burst", adm.turn_waits(1000.0), False)
+g, adm = gen(CacheEng(0), [])
+check("nothing queued: no turn waits", adm.turn_waits(1000.0), False)
+
 print("FAIL: " + ", ".join(FAILS) if FAILS else "all passed")
 
 

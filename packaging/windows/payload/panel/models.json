@@ -511,7 +511,7 @@
       "id": "mistral-5-nano",
       "name": "Mistral 5 Nano",
       "variant": "original checkpoint",
-      "summary": "95B mixture of experts from Mistral with tools, reasoning and long context. Needs 3 cards with 24 GB, or 2 with part of the experts in RAM (slower).",
+      "summary": "95B mixture of experts from Mistral with tools, reasoning and long context. Needs 3 cards with 24 GB, 4 with 16 GB, or 2 with 24 GB and part of the experts in RAM (slower).",
       "hfRepo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
       "revision": "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07",
       "folder": "Mistral-5-Nano",
@@ -562,6 +562,19 @@
           "prefill10k": 5827,
           "speedSource": "RTX 3090, Windows",
           "note": "Tested on RTX 3090 cards only."
+        },
+        {
+          "cards": 4,
+          "minVramGB": 14,
+          "minRamGB": 48,
+          "recRamGB": 64,
+          "profile": "qe-m5-4c-262k",
+          "label": "4 cards from 16 GB, 262K context (experimental)",
+          "experimental": true,
+          "decode": null,
+          "prefill10k": null,
+          "speedSource": null,
+          "note": "Experimental: not yet run on a computer with four cards. On 16 GB cards the conversation memory is in RAM."
         }
       ]
     },

@@ -797,7 +797,7 @@ row below or the [model page](models/qwen4-35b-a3b.md) says otherwise.
 | `QE_HOST_CE` | `2` | Without P2P: the prefill all-reduce copies its rows through pinned host memory by DMA (3 cards, and 2 cards unless `QE_HOST_CE_2C=0`). `1` uses the driver's peer copies, `0` the pre-1.3.4 path. |
 | `QE_HOST_CE_2C` | `1` | 2 cards without P2P: the prefill all-reduce takes the host-staged copy-engine path of `QE_HOST_CE` (faster prefill, decode unchanged, about 63 MB more VRAM per card). `0` = the older path (SM loads and stores on mapped host memory). |
 | `QE_KV_SPLIT` | auto | Position split of the KV heads 1 and 2 (3 cards with P2P only); `0` = the old layout. |
-| `QE_STEER`, `QE_STEER_DIR`, `QE_STEER_DEFAULT` | - | Activation steering (Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Inkling-2-Mini), see [Activation steering](#activation-steering). |
+| `QE_STEER`, `QE_STEER_DIR`, `QE_STEER_DEFAULT` | - | Activation steering (Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Inkling-2-Mini, Mistral 5 Nano), see [Activation steering](#activation-steering). |
 
 **One or two cards (27B).** Every slot holds its DeltaNet state (on one card about 0.3 GB, the KV pool of about 9K
 tokens). On one card the default `QE_MAX_SEQS=16` starts, but the slots leave each conversation only a small part of
@@ -1329,12 +1329,15 @@ The [model page's settings table](models/mistral-5-nano.md#settings) has the set
 |---|---|---|
 | `M5_GDP` | `int8` | `int8`: fast mode (the recurrent layers' projections in INT8, one scale per 128 inputs, computed at load; 8-bit activations in some prefill steps); `bf16`: original mode, the projections as published. Any other value stops the start |
 | `M5_KV` | `split` | `split`: each card holds the K/V rows of a third of the positions; `copy`: every card holds all of them (shorter contexts, 2.5-2.9 % faster with 8 or 32 conversations); `ram`: K/V rows in host RAM, index rows and a row cache on the cards ([model page](models/mistral-5-nano.md#context-and-memory)) |
-| `M5_KV_RAM_TOKENS` | what VRAM and host RAM allow | `M5_KV=ram`: the pool of all conversations together, as positions (`4000000`, `500K`, `4M`) or as GiB of host RAM (`20G`). A value that does not parse stops the start |
+| `M5_KV_RAM_TOKENS` | what VRAM and host RAM allow | `M5_KV=ram`: the pool of all conversations together, as positions (`4000000`, `500K`, `4M`) or as GiB of host RAM (`20G`); a million positions take 4.75 GB. A value that does not parse stops the start |
 | `M5_KV_CACHE_ROWS` | `32768` | `M5_KV=ram`: K/V rows per layer that each card keeps in its cache (at least 256); fewer leave more VRAM for the pool and read more rows from host RAM |
-| `M5_KV_SPLIT` | `auto` | `M5_KV=ram` on 3 cards, Linux: how the index rows are divided. `auto`: equal thirds, or shares by the free VRAM of the cards when thirds would hold much less than `M5_KV_RAM_TOKENS` asks for (or less than two whole contexts); `equal`: always thirds; `4,1,4`: these shares for cards 0, 1, 2. Unequal shares make room for more long conversations beside a busy desktop and decode 12-16 % slower |
+| `M5_KV_SPLIT` | `auto` | `M5_KV=ram` on 3 cards, Linux: how the index rows are divided. `auto`: equal thirds, or shares by the free VRAM of the cards when thirds would hold much less than `M5_KV_RAM_TOKENS` asks for (or less than two whole contexts); `equal`: always thirds; `4,1,4`: these shares for cards 0, 1, 2. Unequal shares make room for more long conversations beside a busy desktop and decode 12-16 % slower (measured on 2.6.1) |
 | `M5_COLD` | two cards: what VRAM needs; three: `0` | routed experts per layer kept in host RAM, the least used first; the cards read them over PCIe. Unset on two cards: as many as needed to keep `M5_COLD_KEEP_GB` free. Unset on three cards: `0`, but when another program holds so much VRAM that not even a 4,096-token context fits, the server starts with the two-card rule instead (a WARNING line says so; decode speed in this fallback is not measured) |
 | `M5_COLD_KEEP_GB` | `4` | two cards (and three cards in that fallback): GiB each card keeps free after loading the experts, for the K/V pool and buffers. More gives a longer context and puts more experts in host RAM |
-| `M5_SLOTS` | `32` | conversations served at once (1-32); more wait in the queue. A slot holds pool pages only while its request runs  (`QE_MAX_SEQS` sets it too) |
+| `M5_SLOTS` | `32` | conversations served at once (1-32, at most `M5_ROWS`); more wait in the queue. A free slot costs no memory (`QE_MAX_SEQS` sets it too) |
+| `M5_ROWS` | `32` | rows a decode step can have: `8`, `16` or `32`. Fewer need less VRAM (`8` instead of `32`: about 0.35 GB and 200 bytes per token of context on each card), and no more conversations than that run at once. On four small cards the start chooses it, like `M5_KV`, `M5_KV_CACHE_ROWS` and `M5_COLD`, unless you set it |
+| `M5_VISION_ROOM` | set by the server | Four cards only: what the largest image needs on the card of the image encoder, `card:bytes`. With `--vision 1` the server fills it in, and a card under 20 GB keeps that much free. Nothing to set by hand; `--max-image-pixels` makes it smaller. |
+| `M5_WARM` | `1` | a conversation keeps its place in the K/V pool between two messages, so the next one goes on at once; the least recently used one gives it up when another conversation needs the room. `0`: it leaves the pool after every reply and is copied back from the archive for the next message, as up to 2.6.1. The text is the same |
 | `QE_RESERVE_GB` | `0.75` GiB per card, `1.25` on a card that drives a display | GB each card keeps free beside the K/V pool; one value or one per card, e.g. `0.8,2,0.8` |
 | `M5_LOOKUP` | `1` | lookup drafts beside the MTP drafts: where the reply repeats text from earlier in the conversation (file edits, quoted code), the words that followed there are proposed as drafts; `0`: off |
 | `QE_KV_ARCHIVE_GB` | set by the host's RAM, at least `128` where that fits ([archive size](#archive-default)) | host RAM for idle conversations, in GiB; kept below `MemAvailable` minus a margin while it fills; `0` = off (nothing is reused) |
@@ -1460,7 +1463,7 @@ GPU in `CUDA_VISIBLE_DEVICES`).
 
 ## Activation steering
 
-Qwen3.8-27B, Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash and Inkling-2-Mini can steer the model with control vectors: a direction per
+Qwen3.8-27B, Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Inkling-2-Mini and Mistral 5 Nano can steer the model with control vectors: a direction per
 layer (or one direction for all layers) that is added to the residual stream at a layer's output (`add`), or whose
 component is removed from it (`project`). A vector changes one documented trait of
 the replies (for example the answer language or the tone) without changing the prompt.

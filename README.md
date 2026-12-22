@@ -25,10 +25,10 @@ Linux and Windows.
 - **Several conversations at once,** with a prompt cache and idle conversations kept in RAM
 - **Speculative decoding** on every model
 - **Long context,** up to 1M tokens on most models
-- **Image input** on four models and **steering vectors** on five
+- **Image input** on four models and **steering vectors** on six
 - **Windows installer** with a chat page and model downloads
 
-The [feature matrix](docs/features.md) lists what each model supports. The current release is 2.6.1
+The [feature matrix](docs/features.md) lists what each model supports. The current release is 2.6.2
 ([release notes](https://github.com/bpx03/QEngine/releases)).
 
 ## Quick start
@@ -46,7 +46,7 @@ Requirements:
 ### Windows
 
 1. Download and run the
-   [installer](https://github.com/bpx03/QEngine/releases/download/v2.6.1/QEngine-2.6.1-win-x64-setup.exe). It is not
+   [installer](https://github.com/bpx03/QEngine/releases/download/v2.6.2/QEngine-2.6.2-win-x64-setup.exe). It is not
    signed. If Windows shows a warning, select "More info", then "Run anyway".
 2. Open QEngine from the desktop and download the recommended model on the Models page.
 3. Open the Chat page and send a message. The first reply takes longer, because the model has to load.
@@ -143,10 +143,14 @@ QEngine/server/run.sh 8080 --model "$PWD/models/Qwen4-35B-A3B-KF4-DenseINT8-QEng
 | [gpt-oss-120B](docs/models/gpt-oss-120b.md) | 3 × 24 GB, RTX 3000 (4000 untested) | 65 GB | 301 / 301 |
 | [GLM-5.3-Flash](docs/models/glm-5.3-flash.md) | 3 × 24 GB, 192 GB RAM | 186 GB | 110 / 92 |
 | [DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md) | 3 × 24 GB (not RTX 5000), 170 GB free RAM | 344 GB | 96 / 123 |
-| [Mistral 5 Nano](docs/models/mistral-5-nano.md) | 3 × 24 GB (2: [own build](docs/models/mistral-5-nano.md#two-cards)), RTX 4000 and 5000 untested | 59 GB | 498 / 606 (2 cards: 256 / 303) |
+| [Mistral 5 Nano](docs/models/mistral-5-nano.md) | 3 × 24 GB (builds of their own for [2](docs/models/mistral-5-nano.md#two-cards) and, experimental, [4](docs/models/mistral-5-nano.md#four-cards) cards), RTX 4000 and 5000 untested | 59 GB | 498 / 606 (2 cards: 256 / 303) |
 
 Decode speed of a single conversation, measured on RTX 3090 cards: one card for the first two models, three cards for
 the others. See [Benchmarks](docs/benchmarks.md) for prompt speed, quality and method.
+
+The Mistral 5 Nano row is from December 21, 2026 (2.6.0) and still holds for short prompts. Since 2.6.2 the model reads long
+prompts and continues long conversations much faster: a short message in a conversation of 200,000 tokens gets its first
+token after 0.09 seconds instead of 0.35 (3 cards, December 22, 2026; [more numbers](docs/models/mistral-5-nano.md#long-conversations)).
 
 Each model page has the download command, the limits and the settings of that model. Windows supports Qwen4-35B-A3B,
 Qwen3.8-27B, Qwen3.8-Flash-Next and Mistral 5 Nano; the other models need Linux.
@@ -314,7 +318,7 @@ need it. See
 ### Steering vectors
 
 <a id="activation-steering"></a>A steering vector changes one trait of the model's replies, such as tone or language,
-without a change to the prompt. All models support them except Qwen4-35B-A3B, gpt-oss-120B and Mistral 5 Nano.
+without a change to the prompt. All models support them except Qwen4-35B-A3B and gpt-oss-120B.
 
 QEngine includes one vector for Qwen3.8-Flash-Next, which makes the model refuse far fewer requests. It is off by
 default, and the user is responsible for the output.

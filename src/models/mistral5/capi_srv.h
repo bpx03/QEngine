@@ -8,14 +8,14 @@
 //   is not in the engine's batch, leave() brings it back. Whoever changes g calls leave() first.
 // - Tokens reach the queue as soon as their step is committed, before the passes of the drafter. A fault is told only after the tokens before it have been taken.
 // - A step call returns what the slots have, after every slot in lockstep has had its round and at least one slot has something.
-// - A slot has pages of the pool only while its request runs. At the end the conversation always goes to the archive (capi_archive.h): what is new of its rows, and its recurrent state. A second thread,
-//   the copier, makes the copies in the order they were asked for; the pages go back when theirs is made. Whatever is given back to the pool goes through it, as the cards may still write there.
+// - At the end of a request the conversation always goes to the archive (capi_archive.h): what is new of its rows, and its recurrent state. A second thread, the copier, makes the copies in the order
+//   they were asked for. The pages stay with the conversation (warm), so its next request goes on in them without a copy back; they go, the least recently used first, when somebody finds no page. Whatever is given back to the pool goes through it, as the cards may still write there.
 // - A prompt call takes at least BUSY_ROWS rows while replies run, unless one of them is in lockstep (the server then waits for its every round); the share of time stays the server's.
 // - Several prompts share a chunk as on Flash-Next (qe_prefill_multi): in the server's order, each up to its next stop for a state, a part of a long one in whole 32 rows; they have to fit
-//   the engine's room for the peers' rows together (Engine::prefill_room). Rows up to a multiple of 32 and short rests of several prompts go through shared steps (FEED, Engine::feed_multi);
+//   the engine's room for the peers' rows together (Engine::prefill_room). Short new parts of several prompts go through shared steps (Handle::by_steps, Engine::feed_multi);
 //   the first rounds of prompts that are in by the same call run as one batch step, and qe_start_finish_slot hands out their tokens.
 // - A new request takes the longest start that the archive has a state for, and waits for its copy back on the server's thread, not on the worker: running replies go on.
-// - States are saved at the end of the system part, where a prompt leaves a known conversation, at the last multiples of 8,192, at the end of the prompt, every CK_REPLY_EVERY tokens of the reply and
+// - States are saved at the end of the system part, where a prompt leaves a known conversation, where a chunk ends near the end of the prompt, at its end, every CK_REPLY_EVERY tokens of the reply and
 //   at its end. Those inside the reply are for a stop string or a client that left: the engine is then up to AHEAD tokens and a step further than the text.
 // - No page left: a new request waits in the server's queue; a running reply waits while a copy is about to give pages back or pages are lent to the vision encoder (qe_vram_lend), else
 //   it ends there with finish_reason length.
@@ -47,7 +47,8 @@ constexpr int AHEAD = 48;              // the worker steps a slot while its queu
                                        // the server's near() asks for lockstep early enough before a forced close of the reasoning (at least twice that, think_budget.py)
 constexpr int BUSY_ROWS = 4096;        // rows of a prompt call at least while replies run: 15.3K tok/s against 12.8K at the server's 2,048, a pause of ~0.27 s instead of ~0.16 s; the server gives
                                        // the replies as much time afterwards (--prefill-share), so they lose no tokens on average
-constexpr int FEED = 24;               // so many prompt tokens or fewer go in as rows of steps, up to 8 each, not as a chunk
+constexpr int FEED = 24;               // so many new prompt tokens or fewer go in as rows of steps, up to 8 each, not as a chunk (Handle::by_steps)
+constexpr int SIDE_ROWS = 2 * KVPG;    // a conversation takes its pages back from one that branched off it and has no more rows of its own than this (Handle::warm_for)
 constexpr int MASKW = VOCAB / 32, IO = 32, OUTMAX = 64;
 
 struct Handle;
@@ -60,6 +61,7 @@ struct Slot {
     int k = 5, first = -1;             // drafts per step; first token (-2: the prompt failed)
     std::atomic<int> pos{0};           // prompt rows prefilled
     Sampling sp;
+    qsteer::SteerSel sel;              // the request's steering: set at its start, its rows and saved states carry it
     Gen g;                             // of the worker
     std::deque<int> q;                 // tokens that the server has not taken
     bool ended = false, constrained = false, in_round = false, want = false;   // ended: g.stop or fault says why; want: a step call waits for a round of this slot
@@ -73,7 +75,7 @@ struct Slot {
     PageSet pages;
     std::vector<int> toks;             // prompt and reply so far, the last token included, which has no row yet
     std::vector<Blob> base;            // its full pages that are in host memory
-    std::vector<Saved> saved; std::vector<int> stops; int system = 0;   // saved states; where the prompt stops for one; end of the system part
+    std::vector<Saved> saved; std::vector<int> stops; int system = 0, part_at = 0;   // saved states; where the prompt stops for one; end of the system part
     std::shared_ptr<Conv> from; int reused = 0, saved_at = 0;        // what it started from; tokens taken from there; `given` at the last state of the reply
     bool loading = false, starved = false;   // its copy back is not done; waits for a page
     // a running reply put out of the pool when a reply found no free page (Handle::park): its rows and state in `held`, its rule of sampling with the counts; it goes on when pages are free
@@ -90,13 +92,22 @@ struct Job {                           // of the copier
     std::shared_ptr<Engine::Mark> after;
     std::vector<Blob> blobs;           // kept until it is done
     PageSet pages;                     // to give back then
+    std::shared_ptr<Conv> warm;        // or: the pages stay (Handle::warm), this copy lets them go
     int slot = 0, log = 0; size_t bytes = 0;   // log: tokens, for a line in the log
     unsigned req = 0;                  // copy back: the request of the slot it is for (Slot::req)
+};
+// A conversation between two requests: its rows and its state stay in the pool until somebody needs the pages. The archive has a copy of all of it, so its pages can go at any time but while that copy is made
+struct Warm {
+    std::weak_ptr<Conv> c;             // the archive's entry with the same rows; gone: nobody can find these pages any more
+    PageSet pages;
+    bool busy = true;                  // the copy to the archive is not done
 };
 struct Handle {
     std::unique_ptr<Engine> e;
     Config cfg;
     std::deque<Slot> s;
+    std::vector<qsteer::SteerSpec> steer; int steer_def = -1; std::string steer_info;   // the steering vectors, the server's default (-1: none), qe_steer_info
+    qsteer::SteerSel steer_next;       // qe_set_steering_ex: of the next start and of qe_probe_cached
     Sampling next;                     // qe_set_sampling
     int newest = -1, last = -1;        // slot of the newest start; of the last finished one
     std::atomic<long long> faults{0};
@@ -107,6 +118,25 @@ struct Handle {
     std::thread th;
     KvPool pool;                       // under mu
     std::unique_ptr<Archive> ar;
+    std::deque<Warm> warm; bool keep_warm = true; long long warm_hits = 0, warm_out = 0;   // under mu; the least recently used first. M5_WARM=0: off
+    bool cool();                       // the pages of one of them back to the pool: false: none can go now (under mu)
+    // the pages in which a request goes on behind the first `rows` of c: its own; else those of a short side request that went on in them and has ended: all but its last pages still
+    // hold the rows of c. have: how many rows (under mu)
+    std::deque<Warm>::iterator warm_for(const Conv& c, int rows, int& have);
+    template <class F> bool make_room(F ok) { while (!ok()) if (!cool()) return false; return true; }   // under mu
+    // under mu: pages by get(), host memory behind them, else undo(). Without memory to pin every conversation that can go goes at once, for one more try: each failed try pins and
+    // unpins on all cards
+    template <class F, class U> bool take_pages(F get, U undo, const PageSet& pg) {
+        for (int t = 0;; t++) {
+            if (!get()) return false;
+            if (e->host_room(pg)) return true;
+            undo();
+            if (t || !cool()) return false;
+            while (cool()) {}
+        }
+    }
+    KvPool if_cool(const Conv* mine = nullptr) const;   // the pool as if all of them that can go had gone, and that of `mine` (under mu)
+    bool admits(int rows, bool alone, const Conv* mine = nullptr) const { return pool.admits(rows, cfg.ctx, alone) || (!warm.empty() && if_cool(mine).admits(rows, cfg.ctx, alone)); }
     std::deque<Job> copies; int pending = 0; std::condition_variable copy_work; std::thread th2;
     int lend_card = -1; bool owed = false;   // qe_vram_lend: the card of the pages lent (pool.lent()); owed: given back by the borrower, the driver had no memory to map them again yet
     bool take_back();                  // owed pages mapped again and into the pool; false: not yet (on the worker)
@@ -127,7 +157,7 @@ struct Handle {
     void batch(const std::vector<Slot*>& r);
     void leave(Slot& s);               // out of the engine's batch, its drafts back into g
     bool start(Slot& s, int system);   // pages, the known part from the archive; system: end of the system part. False: no room now
-    void finish(Slot& s);              // into the archive, pages back
+    void finish(Slot& s);              // into the archive, pages stay for the next request (warm) or go back
     void copier();
     bool alone(const Slot* but) const; // no other slot has a request
     int rows_for(int budget) const;    // rows of a prompt call for the server's budget: at least BUSY_ROWS unless a running reply is in lockstep; 0: all
@@ -139,6 +169,8 @@ struct Handle {
 private:
     void post(Job&& j);
     bool grow(Slot& s);
+    bool by_steps(const Slot& s) const;   // the rest of its prompt goes in as rows of steps, not as a chunk
+    int rest_of(const Slot& s, int to, int end) const;   // a piece ends at `to`, the next stop is `end`: how many tokens follow for sure
     void piece_done(Slot& s, int to);  // its prompt is in up to `to`: saved states where it stops
     void keep(Slot& s, Saved::Kind kind);
     std::vector<Blob> save_rows(Slot& s, int n, Job& j);

@@ -301,6 +301,7 @@ class InklingFormat(ChatFormat):
     """[ink-srv-capi] Inkling 2: the model's own template (reasoning_effort), message / content tokens (this module)."""
     name = "inkling"
     CALL_ENDS = ()  # (stop strings match the content messages only)
+    REPLY_TAGS = tuple(t for t in TAGS if t not in ("<|message_user|>", "<|message_system|>", "<|message_tool|>", "<|content_image|>"))
     Parser = InklingParser
     CALL_TOKEN = "<|content_invoke_tool_json|>"  # (tool_choice none without masks: the reply ends at the call's body token)
 

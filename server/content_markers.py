@@ -68,6 +68,9 @@ def out_marks(tok):
     return {i: mark(t) for t in PARSER_TAGS for i in [tok.token_to_id(t)] if i is not None}
 
 
+KNOWN_CHARS = 48_000_000  # characters of protected strings kept: ten conversations of 400K tokens are about 15M
+
+
 class Markers:
     def __init__(self, tok, tok_json=None):
         self.tok, self.tok_json = tok, tok_json
@@ -88,11 +91,33 @@ class Markers:
         self.atoms_rx = re.compile("(" + "|".join(map(re.escape, names)) + ")")
         self.out = out_marks(tok)
         self._plain, self._mu = None, threading.Lock()
+        self._known, self._known_chars = {}, 0  # protect_str: long strings of earlier turns -> their protected form
         self.protected = 0  # strings with a whole marker replaced (diagnostics)
         self.edges = 0  # edge sentinels set (diagnostics)
 
     # ---- input
     def protect_str(self, s):
+        """s with the marker texts in it replaced. A turn brings the whole history again: the search in 750 KB of old
+        messages was 4-6 ms, so long strings are looked up first (the oldest go beyond KNOWN_CHARS)."""
+        if len(s) < 256:
+            return self._protect_str(s)
+        with self._mu:
+            v = self._known.pop(s, None)
+            if v is not None:
+                self._known[s] = v  # (the latest used last)
+                return v
+        v = self._protect_str(s)
+        with self._mu:
+            if self._known.pop(s, None) is None:
+                self._known_chars += len(s)
+            self._known[s] = v
+            while self._known_chars > KNOWN_CHARS and len(self._known) > 1:
+                old = next(iter(self._known))
+                del self._known[old]
+                self._known_chars -= len(old)
+        return v
+
+    def _protect_str(self, s):
         if self.rx.search(s):
             self.protected += 1
             s = self.rx.sub(lambda m: self.code[m.group(0)], s)

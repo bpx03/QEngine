@@ -3,10 +3,11 @@ struct GemvP {
     const char* w; const bf16* x; const float* ssp; void* y;
     const int* ids; const float* ew; u64 estride;     // experts: ids, weights folded into the activation, bytes per expert
     float* hist; const float4* cw; const Ctl* ctl;    // conv epilogue: ring of raw projections, taps (current token first)
-    int g; u64 ss;                                    // the ring of a sequence: hist + Ctl::st[g][sequence] * ss
+    int g; u64 ss;                                    // the ring of a row of the step: hist + Ctl::rst[g][row] * ss
     const bf16 *lnw, *lnb;                            // IN_LN: weight and bias
     int rows, nb, ust, rpe, xstride, nconv, xr, yr;   // xr, yr: elements between two rows of the step
     float ssn; int fq, nr;                                // fq: dynamic FP8 rounding on; nr: rows of the step
+    const unsigned* wc; int wn;                           // a counter that the GEMV itself waits for
 };
 DI float rms_scale(const GemvP& p, int row, int lane) { return rsqrtf(wsum(p.ssp[row * SSS + lane]) * p.ssn + 1e-5f); }
 DI float act2(float s) { const float a = fmaxf(0.f, 16.f * tanhf(s * 0.0625f)); return a * a; }
@@ -55,18 +56,37 @@ template <int G, int B, int UU> struct BfG {
         }
     }
 };
-// exact dot product of a bf16 row of 3,072 (two halves of 6 words per lane): few registers
-DI float dot_bf(const char* w, const bf16* xb, int lane) {
-    const char *a0 = w + lane * 192, *x0 = (const char*)xb + lane * 192;
-    float s = 0.f;
+// exact dot product of a bf16 row of 3,072, few registers. The sum is that of lanes with 12 words of 16 bytes in a row each: s = t(12 l) + .. + t(12 l + 11), then wsum. The words are not read
+// that way: lanes 192 bytes apart have a cache line of their own each, and L1 takes the lines of a load one after the other (router rows of a sparse block: 14.5 us, side by side 9). So a load
+// takes 32 words side by side, and the products of a word go through shared memory to the lane that adds them up. NW: warps of a block at most
+DI float bf_term(const uint4& a, const uint4& b) { return ((lo(a.x) * lo(b.x) + hi(a.x) * hi(b.x)) + (lo(a.y) * lo(b.y) + hi(a.y) * hi(b.y))) + ((lo(a.z) * lo(b.z) + hi(a.z) * hi(b.z)) + (lo(a.w) * lo(b.w) + hi(a.w) * hi(b.w))); }
+// It goes by halves of the row: the 192 words of a half are whole sums of 16 lanes
+template <int NW> DI float* dot_pool() { __shared__ float sm[NW][192]; return sm[threadIdx.x >> 5]; }
+DI void dot_half(const uint4 (&a)[6], const bf16* xb, int h, int lane, float* sm, float& s) {   // words 192 h .. of the row in a; s: the lane's sum, set in its half
+    uint4 b[6];
+#pragma unroll
+    for (int k = 0; k < 6; k++) b[k] = ((const uint4*)xb)[(6 * h + k) * 32 + lane];
+#pragma unroll
+    for (int k = 0; k < 6; k++) sm[k * 32 + lane] = bf_term(a[k], b[k]);
+    __syncwarp();
+    asm volatile("" ::: "memory");
+    if (lane >> 4 == h) {
+        float t = 0.f;
+#pragma unroll
+        for (int k = 0; k < 12; k++) t += sm[(lane & 15) * 12 + k];
+        s = t;
+    }
+    __syncwarp();                                          // the caller fills them again
+    asm volatile("" ::: "memory");
+}
+template <int NW = 4> DI float dot_bf(const char* w, const bf16* xb, int lane) {
+    float *sm = dot_pool<NW>(), s = 0.f;
 #pragma unroll 1
     for (int h = 0; h < 2; h++) {
-        uint4 a[6], b[6];
+        uint4 a[6];
 #pragma unroll
-        for (int k = 0; k < 6; k++) a[k] = ldcs(a0 + (6 * h + k) * 16), b[k] = *(const uint4*)(x0 + (6 * h + k) * 16);
-#pragma unroll
-        for (int k = 0; k < 6; k++)
-            s += ((lo(a[k].x) * lo(b[k].x) + hi(a[k].x) * hi(b[k].x)) + (lo(a[k].y) * lo(b[k].y) + hi(a[k].y) * hi(b[k].y))) + ((lo(a[k].z) * lo(b[k].z) + hi(a[k].z) * hi(b[k].z)) + (lo(a[k].w) * lo(b[k].w) + hi(a[k].w) * hi(b[k].w)));
+        for (int k = 0; k < 6; k++) a[k] = ldcs(w + ((6 * h + k) * 32 + lane) * 16);
+        dot_half(a, xb, h, lane, sm, s);
     }
     return wsum(s);
 }
@@ -77,7 +97,8 @@ struct BfRow {
     DI void run(int blk, int row, u64*) const {
         const int lane = threadIdx.x & 31, r = blk * (blockDim.x >> 5) + (threadIdx.x >> 5);
         if (r >= p.rows) return;
-        const float s = dot_bf(p.w + (size_t)r * H * 2, p.x + row * p.xr, lane) * rms_scale(p, row, lane);
+        const float ss = p.ssp[row * SSS + lane];          // of rms_scale, on its way with the first words
+        const float s = dot_bf<12>(p.w + (size_t)r * H * 2, p.x + row * p.xr, lane) * rsqrtf(wsum(ss) * p.ssn + 1e-5f);
         if (lane == 0) ((float*)p.y)[row * p.yr + r] = s;
     }
 };
@@ -87,7 +108,7 @@ struct BfRow {
 // before the current arithmetic) and writes for every row an upper bound of its exact logit (without the common norm factor):
 // screened sum + bound * |x| (Cauchy-Schwarz). It also keeps the row with the largest bound.
 constexpr int HT4 = 4 * H / 2 + 24 * 8 + 32;             // bytes of a tile
-constexpr int HROWS = NG == 3 ? 87384 : 131072;                             // stride of the bounds: the most rows of a card
+constexpr int HROWS = VRM;                               // stride of the bounds: the most rows of a card
 struct Screen {
     GemvP p; float* ub;
     static constexpr int B = 3;

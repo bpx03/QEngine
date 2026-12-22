@@ -6,20 +6,28 @@
 // - Row i of the MTP cache belongs to the main step's row at position i and the token after it. A pass over the accepted rows with their true head inputs fills it and drafts from the
 //   last one; the passes of a chain write rows of drafts, which the next first pass overwrites.
 // - A pass takes tokens, positions and the source of the head input from a table in host memory (MtpTab, a ring by tag), or goes on from the pass before (n = 0).
+// - Drafts of a sampled reply are chosen with the noise that the main step will use for the same token (draft_score, sample_rule.h) and have chances of their own (MTP_CHANCE_S). Greedy: as before
 constexpr int MSIG = 24 * 32;                            // counters of a pass, words
 constexpr int MTP_SLOTS = 8;                             // results the host can read back (by tag)
+static bool draft_noise_on() { static const bool on = !getenv("M5_DRAFT_NOISE") || atoi(getenv("M5_DRAFT_NOISE")); return on; }   // 0: a draft is the drafter's most likely token in sampled replies too
+bool Engine::Impl::noisy(int seq) const {
+    if (samp.empty() || !draft_noise_on()) return false;
+    const Sampling& s = samp[seq];
+    return noise_helps(s.temp, s.top_p, s.top_k, s.min_p);
+}
+static bool mtp_window() { static const bool on = !getenv("M5_MTP_WIN") || atoi(getenv("M5_MTP_WIN")); return on; }   // 0: the passes score and select over the whole history, as the main steps do
 
 void Engine::Impl::mtp_init(int r) {
     Card &k = c[r], &d = mt[r];
     const u64 R = MTPR;
-    d.r = r, d.seqs = k.seqs, d.rows = MTPR, d.ctx = k.ctx, d.raw = k.raw, d.s = k.s;
+    d.r = r, d.sm = k.sm, d.seqs = k.seqs, d.rows = MTPR, d.ctx = k.ctx, d.raw = k.raw, d.s = k.s;
     d.L.resize(1);
     d.ctl = k.mal<Ctl>(1, true), d.sig = k.mal<unsigned>(MSIG, true), d.recv = k.rx(R * RBT);
     d.R = k.mal<float>(R * RREC, true);
     d.ss1 = k.mal<float>(R * SSS, true), d.ss2 = k.mal<float>(R * SSS, true), d.ssl = k.mal<float>(R * SSS, true), d.sso = k.mal<float>(SSS, true);   // sso: the head input of a draft
-    d.y = k.mal<float>(R * YS), d.ydb = k.mal<float>(R * DBS), d.yrd = k.mal<float>(R * RDS, true), d.w2p = k.mal<float>(R * W2S);
+    d.y = k.mal<float>(R * YS), d.ydb = k.mal<float>(R * DBS), d.yrd = k.mal<float>(R * RDS + 4, true), d.w2p = k.mal<float>(R * W2S);
     d.pwo = k.mal<float>(R * RS, true), d.psh = k.mal<float>(R * NPS * RS, true), d.pup = k.mal<float>(R * RS, true);
-    if ((d.split = k.split)) d.turn = k.turn, d.km = k.km, d.rsc = k.rsc, d.hx = k.rx(HXB);   // of one row, the rest is the main step's
+    if ((d.split = k.split)) d.turn = k.turn, d.km = k.km, d.rsc = k.rsc, d.hx = k.rx(HXB), d.lastk = mtp_window();   // of one row, the rest is the main step's
     d.isc = k.mal<float>(R * k.ctx, true), d.part = k.split ? k.part : k.mal<float>(R * PTS * 4), d.ew = k.mal<float>(R * ISS);
     d.x1 = k.mal<bf16>(R * RS, true), d.x2 = k.mal<bf16>(R * RS, true), d.xo = k.mal<bf16>(R * XOS), d.lat = k.mal<bf16>(R * LAT), d.latn = k.mal<bf16>(R * LAT);
     d.a1 = k.mal<bf16>(R * A1S), d.as = k.mal<bf16>(R * ASS);
@@ -50,7 +58,7 @@ void Engine::Impl::mtp_pass(Card& d, int R, int cap) {
     auto one = [&](const auto& j) { return One<std::decay_t<decltype(j)>>{j, at}; };
     // exchanges of the one-row jobs: in the receive slots of row 0, whatever `at` is, so that every pass uses them
     auto ex = [&](u64 off, int idx, int slot, int row) { Ex e{}; for (int g = 0; g < NG; g++) e.wr[g] = mt[g].recv + off - row * RBT; e.rd = d.recv + off - row * RBT, e.ctl = d.ctl, e.cnt = &d.ctl->step - row, e.rank = r, e.idx = idx, e.slot = slot; return e; };
-    constexpr int np = 82;
+    const int np = d.spread(82);
     auto pf = [&](const char* m) { return Pf{m, 3 << 20, np}; };
     // all-reduce number idx of a pass: partials p0 (+ p1) into stream 0 (new: in place of what it holds), then the reads
     auto ar = [&](int idx, const float* p0, const float* p1, bool fresh, const Read& r1, const Read* r2, bool ln) {
@@ -66,8 +74,8 @@ void Engine::Impl::mtp_pass(Card& d, int R, int cap) {
     // ---- inputs, mtp_linear
     {
         const MtpBegin b{d.ctl, mtab, d.sig, MSIG, emb, k.x1, q.h, k.ss1, d.sso, q.ne, q.nh, q.in, R, fq};
-        launch(d, "P0 begin", 384, jobs(b, MtpBegin::blocks(R), one(Pf{q.lin.p, 2 << 20, 41}), 41), 0);
-        using W = TcR<F8, MTL_CH, 4, E_RAW, IN_RAW>;
+        launch(d, "P0 begin", 384, jobs(b, MtpBegin::blocks(R), one(Pf{q.lin.p, 2 << 20, d.spread(41)}), d.spread(41)), 0);
+        using W = TcR<F8, MTL_CH, MTL_NW, E_RAW, IN_RAW>;
         const int T = 128, nw = grid<W>(H, T), nar = ArR::blocks(R, T);
         unsigned *rW = sig(), *cW = sig();
         GemvP g = gemv(q.lin, q.in + r * MTC, MXS, d.pwo, RS, nullptr, 1);
@@ -81,7 +89,7 @@ void Engine::Impl::mtp_pass(Card& d, int R, int cap) {
         constexpr bool RAW = decltype(raw)::value;
         constexpr int SPL = decltype(spl)::value;
         using Q = TcR<F8, 1, 12, E_RAW>; using P = Prep<F8, IN_RMS>; using PL = Prep<F8, IN_LN>;
-        const bool scan = cap > cfg.topk;
+        const bool scan = cap > cfg.topk && !d.lastk, own = cap > cfg.topk || d.ram;
         const float* yq = d.y + nh * 256 + 512;
         unsigned *cP = sig(), *cQ = sig(), *cX = sig(), *cG = sig();
         GemvP g1 = gemv(l.gdp, d.x1, RS, d.y, YS, d.ss1, H), gdb = gemv(l.db, d.x1, RS, d.ydb, DBS, d.ss1, H), giq = gemv(l.iq, d.x1, RS, (void*)yq, YS, d.ss1, H);
@@ -111,10 +119,10 @@ void Engine::Impl::mtp_pass(Card& d, int R, int cap) {
         GemvP e1 = gemv(l.ew1, d.lat, LAT, d.a1, A1S, nullptr, 1), e2 = gemv(l.ew2, d.a1, A1S, d.w2p, W2S, nullptr, 1), gwo = gemv(l.wo, d.xo, XOS, d.pwo, RS, nullptr, GV);
         gwo.fq = fq, e1.ids = e2.ids = d.ids, e1.ew = d.ew, e1.rpe = Er, e1.estride = l.ew1.bytes(), e1.rows = TOPK * Er, e2.estride = l.ew2.bytes(), e2.xstride = Er * 2;
         const double be1 = (double)TOPK * l.ew1.bytes(), be2 = (double)TOPK * l.ew2.bytes();
-        const int T = 128, nsel = scan ? (cap + 4095) / 4096 : 0, ne1 = grid<E1>(e1.rows, T), ne2 = E2::blocks(LAT, 0, TOPK), nwo = grid<W>(H, T), nl = LatAr::threads / T, nb1 = nsel > 1 ? 82 : ne1;
+        const int T = 128, nsel = scan ? (cap + 4095) / 4096 : 0, ne1 = grid<E1>(e1.rows, T), ne2 = E2::blocks(LAT, 0, TOPK), nwo = grid<W>(H, T), nl = LatAr::threads / T, nb1 = nsel > 1 ? d.spread(82) : ne1;
         const Select sl{{d.isc, d.sel, d.selg - at * SEL_G, d.ctl, cap, nsel, cfg.topk, 0, &d.ctl->step - at}};
         const KvPut<RAW> put{{l.kv, l.ik, d.y, d.ydb, l.kw, l.kb, d.ctl, nh, d.pages()}};
-        if (d.split) launch(d, "P3 sel|kv|e1", T, jobs(dep(one(sl), nullptr, 0, cS), nsel, sj.put, 1, dep(one(sj.own), cS, nsel, nullptr), scan || d.ram ? 1 : 0, one(Lp<E1>{{e1}, ne1, nb1}), nb1), be1, -1, {{"select", 0, nsel}, {"kv", nsel, R}, {"e1", nsel + R + scan, nb1}}, nsel);
+        if (d.split) launch(d, "P3 sel|kv|e1", T, jobs(dep(one(sl), nullptr, 0, cS), nsel, sj.put, 1, dep(one(sj.own), cS, nsel, nullptr), own ? 1 : 0, one(Lp<E1>{{e1}, ne1, nb1}), nb1), be1, -1, {{"select", 0, nsel}, {"kv", nsel, R}, {"e1", nsel + R + own, nb1}}, nsel);
         else launch(d, "P3 sel|kv|e1", T, jobs(one(sl), nsel, put, 1, one(Lp<E1>{{e1}, ne1, nb1}), nb1), be1, -1, {{"select", 0, nsel}, {"kv", nsel, R}, {"e1", nsel + R, nb1}}, nsel);
         if (d.split && d.ram) launch(d, "P3n need", 256, jobs(one(sj.need), Need::NB), 0);
         unsigned *cM = sig(), *cW = sig();
@@ -144,7 +152,7 @@ void Engine::Impl::mtp_pass(Card& d, int R, int cap) {
     }
     // ---- draft
     {
-        constexpr int nb = 164;
+        const int nb = d.spread(164, HWARPS / 4);
         unsigned* cH = sig();
         GemvP h = gemv(k.head, q.h, RS, d.best, HWARPS, d.sso, H);
         h.w = k.head4, h.rows = VR[r], h.ust = nb * 4;
@@ -162,28 +170,20 @@ void Engine::Impl::mtp_pass(Card& d, int R, int cap) {
 }
 
 void Engine::Impl::mtp_capture(int rows, int b) {
-    if (mt[0].graph.count({rows, b})) return;
-    par(NG, [&](int r) {
-        Card& d = mt[r];
-        d.use();
-        cudaGraph_t g;
-        CU(cudaStreamBeginCapture(d.s, cudaStreamCaptureModeThreadLocal));
-        mtp_pass(d, rows, b);
-        CU(cudaStreamEndCapture(d.s, &g));
-        CU(cudaGraphInstantiate(&d.graph[{rows, b}], g, 0));
-        CU(cudaGraphDestroy(g));
-    });
+    if (made(mt, {rows, b})) return;
+    par(NG, [&](int r) { make_graph(mt[r], {rows, b}, [&] { mtp_pass(mt[r], rows, b); }); });
 }
 
 // Starts a pass over rows (empty: the chain goes on from the pass before); its tag
 unsigned Engine::Impl::mtp_launch(const std::vector<MtpRow>& rows, int seq, int last) {
-    const int R = std::max(1, (int)rows.size()), b = bucket(last + 1);
+    const int R = std::max(1, (int)rows.size()), b = pass_bucket(last + 1);
     MCHECK(R <= MTPR, "%d rows in a pass, at most %d", R, MTPR);
     mtp_capture(R, b);
     const unsigned tag = mstep++;
     MtpTab t{};
     t.n = (unsigned)rows.size(), t.seq = seq;
     for (int i = 0; i < (int)rows.size(); i++) t.pos[i] = rows[i].pos, t.tok[i] = rows[i].tok, t.src[i] = rows[i].src;
+    if (noisy(seq)) t.it = 1.f / samp[seq].temp, t.key = noise_key(samp[seq].seed, last + 2);   // the last row holds the token at `last` and the one after it: the draft is the next
     mtab[tag & 7] = t;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     try { for (Card& d : mt) { d.use(); CU(cudaGraphLaunch(d.graph.at({R, b}), d.s)); } }
@@ -203,8 +203,15 @@ Draft Engine::Impl::mtp_wait(unsigned tag) {
 }
 
 // How many drafts a step gets. A draft's chance by its depth and the drafter's probability of it (m5_draft_chance.py, 33 prompts that are not in the measurement set), the cost of a step by its
-// rows with commit, and of a pass, ms (measured). A further token has to come at least at the speed RATE, tokens per ms, that the text has without it.
+// rows and of a pass: RoundCosts (step_plan.h), measured while decoding. A further token has to come at least at the speed, tokens per ms, that the text has at present.
 static const float MTP_BIN[22] = {.05f, .1f, .15f, .2f, .25f, .3f, .35f, .4f, .45f, .5f, .55f, .6f, .65f, .7f, .75f, .8f, .85f, .9f, .95f, .97f, .99f, .995f};
+static const float MTP_CHANCE_S[5][23] = {               // drafts chosen with the noise, by the probability of draft_score (m5_draft_replay.py: 54 sampled replies, 10,149 tokens)
+    {0.025f, 0.074f, 0.044f, 0.115f, 0.203f, 0.243f, 0.319f, 0.367f, 0.423f, 0.431f, 0.539f, 0.582f, 0.606f, 0.686f, 0.701f, 0.774f, 0.748f, 0.820f, 0.867f, 0.945f, 0.960f, 0.981f, 0.994f},
+    {0.025f, 0.016f, 0.068f, 0.072f, 0.157f, 0.175f, 0.267f, 0.296f, 0.330f, 0.412f, 0.497f, 0.498f, 0.505f, 0.581f, 0.635f, 0.646f, 0.723f, 0.753f, 0.843f, 0.874f, 0.946f, 0.971f, 0.991f},
+    {0.025f, 0.013f, 0.084f, 0.077f, 0.168f, 0.174f, 0.234f, 0.293f, 0.306f, 0.377f, 0.460f, 0.435f, 0.466f, 0.561f, 0.542f, 0.605f, 0.656f, 0.705f, 0.813f, 0.848f, 0.905f, 0.941f, 0.989f},
+    {0.025f, 0.011f, 0.039f, 0.104f, 0.132f, 0.163f, 0.243f, 0.260f, 0.311f, 0.325f, 0.385f, 0.398f, 0.475f, 0.532f, 0.598f, 0.603f, 0.659f, 0.687f, 0.766f, 0.830f, 0.914f, 0.961f, 0.977f},
+    {0.025f, 0.039f, 0.054f, 0.079f, 0.134f, 0.168f, 0.206f, 0.260f, 0.285f, 0.318f, 0.388f, 0.415f, 0.427f, 0.508f, 0.551f, 0.560f, 0.641f, 0.692f, 0.758f, 0.841f, 0.912f, 0.942f, 0.976f},
+};
 static const float MTP_CHANCE[5][23] = {
     {0.025f, 0.006f, 0.066f, 0.135f, 0.072f, 0.155f, 0.158f, 0.194f, 0.235f, 0.307f, 0.318f, 0.370f, 0.422f, 0.401f, 0.489f, 0.439f, 0.524f, 0.611f, 0.684f, 0.718f, 0.810f, 0.892f, 0.979f},
     {0.025f, 0.005f, 0.034f, 0.092f, 0.096f, 0.096f, 0.184f, 0.195f, 0.207f, 0.300f, 0.324f, 0.373f, 0.399f, 0.398f, 0.439f, 0.489f, 0.515f, 0.614f, 0.670f, 0.744f, 0.801f, 0.858f, 0.964f},
@@ -212,21 +219,22 @@ static const float MTP_CHANCE[5][23] = {
     {0.025f, 0.006f, 0.021f, 0.102f, 0.100f, 0.110f, 0.162f, 0.125f, 0.256f, 0.266f, 0.326f, 0.454f, 0.395f, 0.368f, 0.409f, 0.536f, 0.609f, 0.571f, 0.603f, 0.700f, 0.732f, 0.834f, 0.951f},
     {0.025f, 0.006f, 0.059f, 0.055f, 0.139f, 0.074f, 0.096f, 0.210f, 0.245f, 0.277f, 0.298f, 0.461f, 0.313f, 0.445f, 0.446f, 0.477f, 0.599f, 0.475f, 0.631f, 0.665f, 0.779f, 0.780f, 0.946f},
 };
-static const float MTP_MS[2][MTPR] = {{2.57f, 3.41f, 3.67f, 4.12f, 4.60f, 5.04f, 5.45f, 5.88f}, {3.30f, 4.21f, 4.44f, 4.86f, 5.29f, 5.72f, 6.14f, 6.54f}};   // GDP INT8, bf16
-constexpr float MTP_PASS = 0.27f, MTP_RATE[2] = {0.53f, 0.48f}, MTP_NEXT = 0.6f;   // MTP_NEXT: chance of a draft that is not made yet
+static_assert(RCOST == MTPR);
+constexpr float MTP_NEXT = 0.6f;                         // chance of a draft that is not made yet
+static float draft_chance(int depth, float conf, bool noisy) { return (noisy ? MTP_CHANCE_S : MTP_CHANCE)[std::min(depth, 4)][std::upper_bound(MTP_BIN, MTP_BIN + 22, conf) - MTP_BIN]; }
 struct Depth {                                           // of one step
-    const float* ms; float rate;
+    const RoundCosts& c; int pos; bool noisy; float rate;   // pos: of the step
     float P = 1.f;                                       // chance that all drafts so far hold
     float gain = 0.f, best = 0.f; int d = 0, use = 0;    // expected tokens less their cost, with d drafts; the best cut
-    explicit Depth(bool gdp8) : ms(MTP_MS[!gdp8]), rate(MTP_RATE[!gdp8]) {}
-    static float chance(int depth, float conf) { return MTP_CHANCE[std::min(depth, 4)][std::upper_bound(MTP_BIN, MTP_BIN + 22, conf) - MTP_BIN]; }
-    void add(float conf) { add_p(chance(d, conf)); }
+    Depth(const RoundCosts& k, int p, bool s) : c(k), pos(p), noisy(s), rate(k.rate(p)) {}
+    float row() const { return c.step(d + 2, pos) - c.step(d + 1, pos); }   // ms of one more draft
+    void add(float conf) { add_p(draft_chance(d, conf, noisy)); }
     void add_p(float p) {                                // a draft that holds with chance p when the ones before it held
         P *= p;
-        gain += P - rate * (ms[d + 1] - ms[d]), d++;
+        gain += P - rate * row(), d++;
         if (gain > best) best = gain, use = d;
     }
-    bool more() const { return d + 1 < MTPR && gain + P * MTP_NEXT - rate * (MTP_PASS + ms[d + 1] - ms[d]) > best; }
+    bool more() const { return d + 1 < MTPR && gain + P * MTP_NEXT - rate * (c.pass() + row()) > best; }
 };
 
 void Engine::feed(int seq, const std::vector<int>& toks, int next) {
@@ -303,6 +311,8 @@ bool Engine::round(Gen& g) {
     for (int x : dr) rows.push_back({g.seq, pos + (int)rows.size(), x, false, mask(rows.size())});
     const double t0 = now_s(), h0 = e.host_secs;
     const auto a = step(rows);
+    RoundCosts& rc = e.costs();
+    rc.stepped((int)rows.size(), pos, (now_s() - t0) * 1e3);
     g.st.worst = std::max(g.st.worst, now_s() - t0), g.st.host += e.host_secs - h0;
     int n = 1;                                               // rows that count
     while (n < (int)rows.size() && a[n - 1] == rows[n].tok) n++;
@@ -333,13 +343,16 @@ bool Engine::round(Gen& g) {
         g.stop = end ? Stop::eos : g.left <= 0 ? Stop::length : Stop::context;
         return false;
     }
-    Depth dp(e.cfg.gdp8);
+    const bool noisy = e.noisy(g.seq);
+    Depth dp(rc, pos, noisy);
     const LkCand lc = lk && D > 0 && !g.masks ? lk_cand(*lk, e.cfg, std::min(e.cfg.rows - 1, MTPR - 1)) : LkCand{};
+    double tp = 0;
     for (int j = 0; j < D; j++) {
         const Draft d = e.mtp_wait(tag);
+        if (j) rc.passed((now_s() - tp) * 1e3);
         if (!j && lk_take(lc, d.tok)) {                      // copies in place of the chain, as many as pay by their running chance
-            Depth dl(e.cfg.gdp8);
-            for (size_t i = 0; i < lc.dr.size(); i++) dl.add_p(i ? lk->p : std::max(lk->p, lc.dr[0] == d.tok ? Depth::chance(0, d.conf) : 0.f));
+            Depth dl(rc, pos, noisy);
+            for (size_t i = 0; i < lc.dr.size(); i++) dl.add_p(i ? lk->p : std::max(lk->p, lc.dr[0] == d.tok ? draft_chance(0, d.conf, noisy) : 0.f));
             const int use = g.o.adapt ? dl.use : (int)lc.dr.size();
             if (use > 0) {
                 dr.assign(lc.dr.begin(), lc.dr.begin() + use), g.conf.assign(use, LK_CONF), lk->n = use;
@@ -348,8 +361,10 @@ bool Engine::round(Gen& g) {
         }
         dr.push_back(d.tok), g.conf.push_back(d.conf), dp.add(d.conf);
         if (j + 1 == D || pos + j + 1 >= e.cfg.ctx || (g.o.adapt && !dp.more())) break;
+        tp = now_s();
         tag = e.mtp_launch({}, g.seq, pos + j), g.st.passes++;
     }
+    rc.round(n, (int)rows.size(), pos, (now_s() - t0) * 1e3);
     if (g.o.adapt && !(lk && lk->n)) dr.resize(dp.use);
     return true;
 }

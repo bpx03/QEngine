@@ -85,7 +85,7 @@ def segmentwise(tok, text):
     """Generator.encode on a bare object (no engine)."""
     import app
     g = app.Generator.__new__(app.Generator)
-    g.tok, g.seg_cache, g.seg_tokens = tok, collections.OrderedDict(), 0
+    g.tok, g.seg_cache, g.seg_bytes = tok, collections.OrderedDict(), 0
     g.gen_turns, g.seg_lock = collections.OrderedDict(), threading.Lock()
     g.im_end_nl = tok.encode("<|im_end|>\n", add_special_tokens=False).ids
     return list(g.encode(text))

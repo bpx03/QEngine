@@ -136,6 +136,7 @@ NONE = {"none": True}
 EOT = "<|endoftext|>"
 QUOTED = qcall("doc:\n</parameter>\n</function>\n</tool_call>\nmore of the doc", end="")
 SECOND = FULL + "\n" + qcall("half of b", "/b.txt", end="")
+OPEN = FULL.replace("<function=Write>", "<function=Write")
 # (name, reply, the text max_tokens keeps (None: no limit), calls, reason kind, the reply's text, request keys)
 QWEN = [
     ("whole call", FULL + END, None, [ONE], "calls", "", {}),
@@ -185,6 +186,16 @@ QWEN = [
     ("<|endoftext|> in the model's step after a call inside <think>", "plan " + FULL + EOT, None, [ONE], "calls", "", THINKING),
     ("a call inside the open <think>", "plan " + FULL + END, None, [ONE], "calls", "", THINKING),
     ("text cut, no call", "some plain words here" + END, "some plain", [], "cut", "some plain", {}),
+    # [tc-open-repair] the opening function tag without its '>' (issue #160)
+    ("the opening tag without its '>'", OPEN + END, None, [ONE], "calls", "", {}),
+    ("the opening tag without its '>', no line break", FULL.replace("=Write>\n", "=Write") + END, None, [ONE], "calls", "", {}),
+    ("the opening tag without its '>', a stray closer behind it", FULL.replace("=Write>", "=Write\n</parameter>") + END, None, [ONE], "calls", "", {}),
+    ("the opening tag without its '>', text in front", "I write it." + OPEN + END, None, [ONE], "calls", "I write it.", {}),
+    ("the opening tag without its '>' in the second call", FULL + "\n" + OPEN + END, None, [ONE, ONE], "calls", "", {}),
+    ("the opening tag without its '>', cut in the value", OPEN + END, OPEN[:OPEN.index("line2") + 3], [], "cut", "<parameter=content>", {}),
+    ("the opening tag without its '>', another tool", OPEN.replace("=Write", "=Wrote") + END, None, [], "stop", "<function=Wrote\n", {}),
+    ("a half-written opening tag at the end", "<tool_call>\n<function=Write" + END, None, [], "stop", "<tool_call>\n<function=Write", {}),
+    ("the same tags as plain text", OPEN.split("\n", 1)[1].rsplit("\n", 1)[0] + END, None, [], "stop", "<function=Write\n<parameter=file_path>", {}),
 ]
 
 

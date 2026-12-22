@@ -15,12 +15,12 @@ This table lists what each of the eight engines supports (✅ yes, 🟡 partly, 
 | Thinking budget | ✅ | 🟡 approximate (a budget of 64 used 90 reasoning tokens) | ✅ | ✅ | ✅ | ✅ | ❌ ignored | ✅ |
 | Thinking off | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 always reasons (effort low) | 🟡 effort `none`: a short thought remains | 🟡 always reasons (effort low) |
 | Images (`--vision 1`) | ✅ | ✅ (weights in host RAM until an image comes) | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ (the encoder borrows free K/V pages per image) |
-| Activation steering | ✅ | 🟡 path present, no vector shipped (untested) | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ |
+| Activation steering | ✅ | 🟡 path present, no vector shipped (untested) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ since 2.6.2, no vector included |
 | Per-request `timings` in responses ([API](api.md#per-request-timings), since 2.2) | ✅ + draft counters | ✅ + draft counters | ✅ + draft counters | ✅ | ✅ | ✅ | ✅ + draft counters | ✅ + draft counters |
 | Thinking loop guard (a short token cycle inside the thinking gets the thinking closed; [API](api.md#serving-behaviour), since 2.2; on by default for Qwen4-35B-A3B only since 2.6.0) | 🟡 opt-in (`QE_THINK_LOOP_GUARD=1`) | ✅ | 🟡 opt-in (`QE_THINK_LOOP_GUARD=1`) | 🟡 opt-in (`QE_THINK_LOOP_GUARD=1`) | 🟡 opt-in (`QE_THINK_LOOP_GUARD=1`) | 🟡 opt-in (`QE_THINK_LOOP_GUARD=1`) | ❌ (no thinking budget) | 🟡 opt-in (`QE_THINK_LOOP_GUARD=1`) |
 | Prefix cache, shared system prompt | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Idle conversations in host RAM | ✅ | ✅ | ✅ | ✅ | ✅ (8 at once, one decodes at a time) | ✅ | ✅ | ✅ |
-| [Dynamic conversation slots](api.md#conversations-at-once-dynamic-slots) (set only a max, since 2.1) | ✅ (with the VMM KV pool, `QE_VRAM_ADAPT`; Linux only, Windows keeps fixed slots) | ✅ (not with `FLASH_PAR=pp`) | ✅ (not with `FLASH_PAR=pp` / `pptp`) | not needed (virtual slots, almost no VRAM each) | not needed (virtual slots, almost no VRAM each) | ❌ fixed slot count | ✅ one card (on 2-3 cards every slot is reserved; a slot costs little there) | not needed (one page pool; a request holds pages only while it runs) |
+| [Dynamic conversation slots](api.md#conversations-at-once-dynamic-slots) (set only a max, since 2.1) | ✅ (with the VMM KV pool, `QE_VRAM_ADAPT`; Linux only, Windows keeps fixed slots) | ✅ (not with `FLASH_PAR=pp`) | ✅ (not with `FLASH_PAR=pp` / `pptp`) | not needed (virtual slots, almost no VRAM each) | not needed (virtual slots, almost no VRAM each) | ❌ fixed slot count | ✅ one card (on 2-3 cards every slot is reserved; a slot costs little there) | not needed (one page pool; an idle conversation gives its pages up when another one needs them) |
 | Disk cache (`--disk-cache`) | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | Write after every reply (`--disk-eager`, opt-in) | ✅ | 🟡 untested | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | KV cache in host RAM (`FLASH_KV=ram`) | ❌ | 🟡 tested in small-VRAM mode (one 8 GB card); not with `FLASH_PAR=pp` | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ opt-in (`M5_KV=ram`) |

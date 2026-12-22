@@ -4,10 +4,10 @@ QEngine runs on 64-bit Windows since 2.0.0. The installer covers Qwen4-35B-A3B (
 small-VRAM mode), Qwen3.8-Flash-Next, Qwen3.8-27B and, since 2.6.0, [Mistral 5 Nano](#mistral-5-nano) on three or two
 24 GB cards. DeepSeek-V4.1-Flash, GLM-5.3-Flash, gpt-oss-120B and Inkling-2-Mini need Linux for now.
 
-**Download:** [QEngine 2.6.1](https://github.com/bpx03/QEngine/releases/tag/v2.6.1):
-[`QEngine-2.6.1-win-x64-setup.exe`](https://github.com/bpx03/QEngine/releases/download/v2.6.1/QEngine-2.6.1-win-x64-setup.exe)
+**Download:** [QEngine 2.6.2](https://github.com/bpx03/QEngine/releases/tag/v2.6.2):
+[`QEngine-2.6.2-win-x64-setup.exe`](https://github.com/bpx03/QEngine/releases/download/v2.6.2/QEngine-2.6.2-win-x64-setup.exe)
 (installer) and
-[`QEngine-2.6.1-win-x64.sha256`](https://github.com/bpx03/QEngine/releases/download/v2.6.1/QEngine-2.6.1-win-x64.sha256)
+[`QEngine-2.6.2-win-x64.sha256`](https://github.com/bpx03/QEngine/releases/download/v2.6.2/QEngine-2.6.2-win-x64.sha256)
 (checksums). Later versions: the [releases page](https://github.com/bpx03/QEngine/releases); each release with Windows
 support lists `QEngine-<version>-win-x64-setup.exe` and `QEngine-<version>-win-x64.sha256` under its assets. It needs
 an NVIDIA RTX 30, 40 or 50 series card and a current NVIDIA driver (CUDA 13.1 or newer); nothing else to install:
@@ -23,8 +23,8 @@ not supported. Laptops with built-in graphics plus an NVIDIA RTX card work; QEng
    installer. In PowerShell:
 
    ```powershell
-   Get-FileHash .\QEngine-2.6.1-win-x64-setup.exe
-   Get-Content .\QEngine-2.6.1-win-x64.sha256
+   Get-FileHash .\QEngine-2.6.2-win-x64-setup.exe
+   Get-Content .\QEngine-2.6.2-win-x64.sha256
    ```
 
    The `Hash` it prints must equal the setup.exe line of the `.sha256` file (case does not matter). If it does not, delete the file and
@@ -82,8 +82,8 @@ told about later previews.
 
 ## Mistral 5 Nano
 
-The Models page offers it when the computer has two or three RTX 30, 40 or 50 series cards with 24 GB or more. I could test it on
-RTX 3090 cards only. The panel downloads Mistral's own checkpoint (59 GB, shown as 63 GB in the panel, which counts in powers
+The Models page offers it when the computer has two or three RTX 30, 40 or 50 series cards with 24 GB or more, or four with 16 GB
+or more. I could test it on two and three RTX 3090 cards only. The panel downloads Mistral's own checkpoint (59 GB, shown as 63 GB in the panel, which counts in powers
 of ten), the revision I tested. There is nothing to convert.
 
 | setup | context | what is different | RAM |
@@ -91,10 +91,11 @@ of ten), the revision I tested. There is nothing to convert.
 | 3 cards | 262,144 tokens | everything in graphics memory; the fastest | 32 GB, 64 GB recommended |
 | 3 cards, 1M | 1,048,576 tokens | the conversation memory is in RAM, for very long documents | 48 GB, 64 GB recommended |
 | 2 cards | 262,144 tokens | the least used experts are in RAM; slower | 48 GB, 64 GB recommended |
+| 4 cards, from 16 GB each (experimental) | 262,144 tokens | on 16 GB cards the conversation memory is in RAM; I have no computer with four cards, so please tell me how it goes | 48 GB, 64 GB recommended |
 
 With three cards, one of them usually drives the screen. Allow it in Settings > Advanced; QEngine then keeps 1.5 GB free
-on that card for the desktop. The three setups also appear as profiles for [other apps](#the-qengine-panel):
-`qe-m5-3c-262k`, `qe-m5-3c-1m` and `qe-m5-2c-262k`.
+on that card for the desktop. The setups also appear as profiles for [other apps](#the-qengine-panel):
+`qe-m5-3c-262k`, `qe-m5-3c-1m`, `qe-m5-2c-262k` and `qe-m5-4c-262k`.
 
 Speed on Windows, measured with the club-3090 benchmark on RTX 3090 cards (one run, one conversation):
 

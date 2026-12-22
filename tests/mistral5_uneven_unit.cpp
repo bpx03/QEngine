@@ -1,5 +1,5 @@
 // The uneven split of the positions over the cards (kv_split.h KvMap, kv_plan.h, kv_pool.h KvEnds; M5_KV_SPLIT, [m5-uneven-index]). No cards.
-// Build: g++ -std=c++20 -I src/models/mistral5 [-DM5_NG=2] tests/mistral5_uneven_unit.cpp -o /tmp/un && /tmp/un
+// Build: g++ -std=c++20 -I src/models/mistral5 [-DM5_NG=2|4] tests/mistral5_uneven_unit.cpp -o /tmp/un && /tmp/un
 #include <cstdio>
 #include <cstring>
 #include <set>
@@ -138,9 +138,9 @@ static void archive(const KvMap& m) {
 static void plan() {
 #if M5_NG == 3
     KvRoom q;
-    q.nl = 9, q.kvb = 528, q.ixb = 132, q.ctx = 1 << 20, q.win = 86 * KVPG, q.rows = 32, q.cache = 32768, q.sb = 4980736, q.keep = KV_KEEP_SEQS * SPG + 1;
+    q.nl = 9, q.kvb = 528, q.ixb = 132, q.ctx = 1 << 20, q.win = 129 * KVPG, q.rows = 32, q.cache = 32768, q.sb = 4980736, q.keep = KV_KEEP_SEQS * SPG + 1;
     const KvMap e = kv_even();
-    auto room = [&](double g0, double g1, double g2) { const double g[3] = {g0, g1, g2}; for (int r = 0; r < 3; r++) q.free[r] = (long long)(g[r] * 1073741824.) + kv_rsc_bytes(e, 32, q.ctx) + kv_rows_bytes(e, r, q.ctx, q.win, 528, 132); };
+    auto room = [&](double g0, double g1, double g2) { const double g[3] = {g0, g1, g2}; for (int r = 0; r < 3; r++) q.free[r] = (long long)(g[r] * 1073741824.) + kv_rsc_bytes(e, 32, q.ctx) + kv_rows_bytes(e, r, q.ctx, q.win, 528, 132, true); };
     room(2.34, 0.66, 2.85);
     for (int want : {(4000000 + KVPG - 1) / KVPG + 1, 700, 1 << 24}) {
         const KvMap m = q.choose(want);
@@ -165,10 +165,15 @@ int main() {
     std::vector<KvMap> v{kv_even()};
 #if M5_NG == 3
     for (std::array<double, NG> s : {std::array<double, NG>{4, 1, 4}, {45, 7, 44}, {1, 1, 94}, {94, 1, 1}, {39, 7, 50}, {3, 2, 3}, {2, 3, 1}}) v.push_back(by_card(s));
-#else
+#elif M5_NG == 2
     for (std::array<double, NG> s : {std::array<double, NG>{4, 1}, {1, 63}, {33, 31}}) v.push_back(by_card(s));
+#elif M5_NG == 4
+    for (std::array<double, NG> s : {std::array<double, NG>{4, 1, 4, 4}, {45, 7, 44, 32}, {1, 1, 1, 125}, {125, 1, 1, 1}, {33, 31, 33, 31}, {4, 3, 2, 1}}) v.push_back(by_card(s));
 #endif
     for (auto& m : v) layout(m), archive(m);
+    int splits = 0;
+    KvRoom::each([&](const int (&h)[NG]) { splits++; for (int x : h) if (x < 1) splits = -1 << 30; });
+    chk(splits == ng_pick(KVBP - 1, (KVBP - 1) * (KVBP - 2) / 2, 4495), "every split once, with a block on every card");
     KvRoom::each([](const int (&h)[NG]) { const KvMap m = kv_map(h); for (int t = 0; t < NG; t++) { chk(m.held(t, KVPG) == m.pr(t), "every split: a page"); for (int i = 0; i < m.pr(t); i += KVBL) chk(m.turn_of(m.pos(t, i)) == t && m.place(m.pos(t, i)) == i, "every split: there and back"); } });
     shares();
     for (auto& m : v) if (std::min_element(m.h, m.h + NG)[0] > 4) pool(m, 400, 4), pool(m, 1300, 8);

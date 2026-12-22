@@ -198,6 +198,12 @@ def drain_logs():
             pass
 
 
+def c_ints(ids):
+    """ids as a C int array: the one that a prompt keeps (core.scheduler.Ids.c_ints), else a new one. The engine only reads it."""
+    f = getattr(ids, "c_ints", None)
+    return f() if f is not None else (ctypes.c_int * len(ids))(*ids)
+
+
 class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/steering.py)
     def __init__(self, model_dir, devices="0,1,2", max_t=262144, split="", lib_path=None, vocab=None):
         self.lib_path = lib_path or env_str("QE_LIB") or os.path.join(_ROOT, "build", "libqengine.so")
@@ -366,7 +372,7 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         conversation key (e.g. system-prompt hash). mm = (image embeddings [rows, hidden] bf16
         tensor, M-RoPE positions int32 [n, 3], position shift) for prompts with image rows.
         Returns (first token, reused, slot)."""
-        arr = (ctypes.c_int * len(ids))(*ids)
+        arr = c_ints(ids)
         if mm is not None:
             if not self.caps["vision"]:
                 raise RuntimeError(self.refused.get("vision", "this engine has no image input (qe_start_mm)"))
@@ -398,7 +404,7 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
                 raise RuntimeError("this engine has no image input (qe_start_mm)")
             self._pending[0] = {"args": (list(ids), k, affinity, hint), "tok": None}
             return 0
-        arr = (ctypes.c_int * len(ids))(*ids)
+        arr = c_ints(ids)
         if mm is not None:
             if not self.caps["vision"]:
                 raise RuntimeError(self.refused.get("vision", "this engine has no image input (qe_start_mm)"))
@@ -420,7 +426,7 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
     def add_corpus(self, ids):
         """A finished reply (token ids) into the engine's global lookup corpus (drafts across requests)."""
         if "qe_lookup_corpus" in self.fns and len(ids):
-            arr = (ctypes.c_int * len(ids))(*ids)
+            arr = c_ints(ids)
             self.lib.qe_lookup_corpus(self.h, arr, len(ids))
 
     def set_lookahead(self, on):
@@ -589,7 +595,7 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         if "qe_protect_ids" in self.fns and ids:
             c = getattr(owner, "_prot_arr", None)
             if c is None or c[0] is not ids or c[1] != len(ids):
-                c = (ids, len(ids), (ctypes.c_int * len(ids))(*ids))
+                c = (ids, len(ids), c_ints(ids))
                 if owner is not None:
                     owner._prot_arr = c
             self.lib.qe_protect_ids(self.h, c[2], c[1])
@@ -706,8 +712,7 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         """Prompt tokens a start() of ids would resume from now (no side effects)."""
         if "qe_probe_cached" not in self.fns:
             return 0
-        arr = (ctypes.c_int * len(ids))(*ids)
-        return self.lib.qe_probe_cached(self.h, arr, len(ids))
+        return self.lib.qe_probe_cached(self.h, c_ints(ids), len(ids))
 
     def num_pinned(self):
         return self.lib.qe_num_pinned(self.h) if "qe_num_pinned" in self.fns else 0

@@ -61,5 +61,12 @@ M5_HD float gumbel(unsigned long long key, unsigned id) {  // -ln(E), E = -ln(1 
     const float E = u < 0.25f ? u * q : -ln_pos(v > 5.9604645e-8f ? v : 5.9604645e-8f);
     return -ln_pos(E);
 }
+// Which candidate the drafter of a sampled row proposes: the largest of these scores. x: the drafter's logit, t: the temperature. The drafter knows the distribution roughly and the noise exactly;
+// its own error does not shrink with the temperature, so t goes with the noise. Fitted on sampled replies (tools/mistral5/m5_draft_replay.py); a network over the same values gets no more drafts
+// right. softmax(scores) is the probability that MTP_CHANCE_S (step_mtp.cuh) is made for
+// Tight filters keep few tokens, the reply is nearly greedy and the noise, which counts among those few only, leads the drafter to tokens that cannot come: then a draft is the most likely token.
+// Limits from a simulation (tests/mistral5_layout_unit.cpp has the clear cases): top_p breaks even a little above 0.5
+inline bool noise_helps(float temp, float top_p, int top_k, float min_p) { return temp > 0.f && top_p > 0.5f && (top_k <= 0 || top_k > 3) && min_p < 0.3f; }
+M5_HD float draft_score(float x, float t, unsigned long long key, unsigned id) { return fmaf(0.70f, x, 0.49f * t * gumbel(key, id)); }
 
 }  // namespace m5

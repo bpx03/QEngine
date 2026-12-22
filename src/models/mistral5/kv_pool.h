@@ -1,5 +1,5 @@
 // Pages of the pool: who has which. No CUDA here: tests/mistral5_layout_unit.cpp compiles it too. What a page holds: kv_split.h (Pages).
-// A conversation takes its pages when its request starts and as it grows, and gives them back at the end: nothing is kept for slots that do not run. Pages whose rows are still being
+// A conversation takes its pages when its request starts and as it grows. After the reply it keeps them (Handle::warm) until somebody needs a page. Pages whose rows are still being
 // copied to the archive belong to the copy (the caller holds the list) until it calls give().
 #pragma once
 #include <algorithm>
@@ -164,6 +164,13 @@ public:
         return n;
     }
 };
+
+// Where the next piece of a prompt ends that has rows [at, end) to go, in equal pieces of at most b rows, b a multiple of 32. The first piece starts anywhere (behind a reply), the others start at multiples
+// of 32, where the groups of the delta rule end (pf_group): so the state behind the prompt is the same bit for bit whatever b is, and it may change from piece to piece
+inline int piece_end(int at, int end, int b) {
+    const int a0 = at / 32 * 32, k = end - at <= b ? 1 : (end - a0 + b - 1) / b;
+    return k == 1 ? end : std::min(end, a0 + ((end - a0 + k - 1) / k + 31) / 32 * 32);
+}
 
 // The room of a joint prefill chunk (Handle::prompt_multi -> Engine::prefill_multi): what Prefill::setup() and run_chunk
 // accept for several conversations. Each conversation's positions + 96 within `room` (Engine::prefill_room: positions the

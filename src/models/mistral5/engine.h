@@ -1,4 +1,4 @@
-// Mistral 5 Nano 95B-A7B on 3 cards (2 with -DM5_NG=2): model constants and the engine API used by main.cpp. Layout and rules: AGENTS.md.
+// Mistral 5 Nano 95B-A7B on 3 cards (2 or 4 with -DM5_NG): model constants and the engine API used by main.cpp. Layout and rules: AGENTS.md.
 #pragma once
 #include <algorithm>
 #include <cstddef>
@@ -10,11 +10,13 @@
 #include <vector>
 
 #include "kv_pool.h"
+#include "state_split.h"
 
 namespace m5 {
 
 constexpr int H = 3072, VOCAB = 262144;
 constexpr int NEXP = 512, TOPK = 10, LAT = 768;         // routed experts, selected per token, latent width
+static_assert(NEXP == SP_EXPERTS && LAT == SP_LAT && VOCAB == SP_VOCAB, "the tables of state_split.h are those of this model");
 constexpr float RSCALE = 3.16f;                         // sum of the expert weights
 constexpr int GHC = 24 / NG, GK = 128, GV = 64;          // GDP heads per card (NG in kv_split.h), key and value size
 constexpr int NCONV = GHC * (4 * GK + 3 * GV);          // q, k x 3, v x 3 rows per card: projections with a conv
@@ -28,8 +30,14 @@ constexpr int OUTN = 4096;                              // tokens that are kept 
 constexpr size_t out_words(int seqs, int rows) { return (size_t)(rows > seqs ? rows : seqs) * OUTN; }   // the head writes row r of a step at r * OUTN + position % OUTN
 constexpr int MAXR = 32;                                // rows per step the buffers and the control block allow
 
+// Activation steering of a sequence (src/common/steer.h): the vector (-1: off), mode 0 add / 1 project, the blocks lo..hi, the request's scale. The cards read it in this form
+struct Steer { int vec = -1, mode = 1, lo = 0, hi = -1; float scale = 1.f; };
+constexpr const char* STEER_LAYERS = "a layer is a block here, a mixer with the FFN behind it, 40 in all; params.json counts every mixer and every FFN, 72 in all";
+
 struct Config {
     std::string model = "models/Mistral-5-Nano";
+    std::vector<float> steer;   // steering vectors [vector][add, project][blocks][H] (qsteer::steer_pack); empty: none, and Engine::steer does nothing
+    Steer steer0;               // what every sequence starts with; the graphs that are captured ahead are those for it
     int ctx = 16384;       // K/V rows per conversation
     int seqs = 1;          // conversations with a state of their own; run() decodes all of them together, one row each
     int rows = 1;          // most rows of a step(), at least seqs; with seqs > 1 rounded up to a size of step_plan.h; 1: plain decoding only, no buffers for steps with several rows
@@ -59,6 +67,7 @@ struct Config {
     int topk = KSEL;       // rows the indexer selects; smaller values: test only
     // pages of the pool (kv_pool.h) that holds K/V rows and recurrent states: 0: every sequence has its whole context; more: that many, dealt out with give(); -1: as many as fit
     int pool = 0;
+    bool whole = false;    // four cards, pool -1: a pool too small for ctx for lack of VRAM is an error (capi.cpp plans again), not a shorter context
     bool warm = true;      // seqs > 1: the graphs of all sizes of a step and of the passes are captured at the start, else on first use while every conversation waits
     bool taps = false;     // test only: copies of the streams and expert ids for dump_taps
     Config resolved() const {
@@ -128,12 +137,12 @@ public:
     // The same for prompts of any lengths, all in chunks; from there only step(), batch_step() and generate(), not run()
     double prefill_each(const std::vector<std::vector<int>>& prompts);
     // One sequence beside the others, which keep their state and can go on between two calls. begin: empties it (also after a NaN); prefill_more: the next n tokens of its prompt in chunks, from
-    // a multiple of 32 on; next: the token after them. The prompt's last token goes through a step. Seconds
+    // any position on; next: the token after them. The state is the same bit for bit however a prompt is cut into calls that end at multiples of 32 of the conversation. The prompt's last token goes through a step. Seconds
     void begin(int seq, int pos = 0);                           // pos: it goes on after that many tokens, whose rows and state are put into its pages by move()
-    double prefill_more(int seq, const int* toks, int n, int next);
-    // Pieces of several sequences in one chunk: each from its next_pos(), a multiple of 32; at most prefill_chunk() rows in all, and the sequences may hold at most prefill_room() positions
+    double prefill_more(int seq, const int* toks, int n, int next, int rest = 0);   // rest: so many tokens are sure to follow (the drafter's cache then lacks rows that nobody will read)
+    // Pieces of several sequences in one chunk: each from its next_pos(); at most prefill_chunk() rows in all, and the sequences may hold at most prefill_room() positions
     // together (one alone may hold more). Per piece 0, or where a NaN or Inf was (as bad_at): then that sequence cannot go on, the others have their rows
-    struct Piece { int seq; const int* toks; int n, next; };
+    struct Piece { int seq; const int* toks; int n, next, rest = 0; };
     std::vector<unsigned> prefill_multi(const std::vector<Piece>& v);
     int prefill_room() const;
     int prefill_chunk() const;
@@ -200,8 +209,12 @@ public:
     std::shared_ptr<Mark> mark();
     void move(const std::vector<Move>& v, bool out, const Mark* after);
     void snapshot(int seq, const std::array<int, SPG>& to);
+    // The steering of a sequence from its next prompt token or step on, until the next call; begin() and reset() leave it. The rows of one conversation all have to be computed with the same one
+    void steer(int seq, const Steer& s);
+    static int model_blocks();                                  // the layers of a steering vector
+    bool check_steer(const std::vector<int>& ids);              // step_steer_check.cuh
     size_t kv_bytes() const;
-    size_t cold_bytes() const;                                   // host memory of the routed experts kept there (Config::cold), all cards                                    // of a page, all cards
+    size_t cold_bytes() const;                                  // host memory of the routed experts kept there (Config::cold), all cards                                    // of a page, all cards
     size_t state_bytes() const;                                 // of a state as it is kept in host memory, all cards
     int next_pos(int seq) const;                                // positions of a sequence that count so far
     int room(int seq) const;                                    // positions that are left in its context
@@ -219,7 +232,7 @@ public:
     // the indexer's selection of the last step (last MQA layer, every row and card) against a sort on the host, and the prefill's
     // for the last rows; the sequence cannot go on after it
     bool check_select();
-    bool check_rows(const std::vector<std::vector<int>>& ids, int rows);       // steps with several rows against one row at a time (step_rows_check.cuh)
+    bool check_rows(const std::vector<std::vector<int>>& ids, int rows, bool several = false);   // steps with several rows against one row at a time (step_rows_check.cuh); several: only the parts with several texts in a step
     bool check_fault(const std::string& kind, const std::vector<int>& ids);   // provoked faults (step_fault.cuh); false: not handled
     void dump_taps(const std::string& jobs, const std::string& dir);          // step_taps.cuh, needs Config::taps
     bool weight_watch(bool end);                                 // copies the block weights to the host, later compares the cards with them (test only)
@@ -228,18 +241,25 @@ public:
     bool check_mtp(const std::vector<int>& ids, int n);          // step_mtp_check.cuh
     bool check_batch(const std::vector<std::vector<int>>& ids);
     bool check_multi(const std::vector<std::vector<int>>& ids, int piece);   // prefill_multi against each prompt alone, also with a NaN in one (prefill_check.cuh)   // step_batch_check.cuh
+    bool check_cuts(const std::vector<std::vector<int>>& ids, int hist);   // the state behind a prompt that starts after hist tokens, whatever its cuts and lanes and beside other prompts (prefill_check.cuh)
     void dump_mtp(const std::vector<int>& ids, int np, int n, int depth, bool pf, const std::string& path);   // step_mtp_check.cuh
-    void prefill_profile(bool on);                              // stage table of every prefill from now on (slightly slower)
+    void dump_drafts(const std::string& jobs, const std::string& dir, int depth);   // step_mtp_check.cuh
+    void prefill_profile(bool on);                           // stage table of every prefill from now on (slightly slower)
+    void prefill_turns(const std::vector<int>& text, int hist, const std::vector<int>& modes, int n);   // times of chunks behind a history by the forms of the exchanges (M5_PF_X), n each (test only)
     void prefill_bench();                                       // rates of the prefill GEMMs and of the links alone
     void profile() const;                                       // stage table of the last 4 steps (M5_PROF builds)
     struct Impl;
 
 private:
     std::vector<int> step_sized(const std::vector<Row>& rows, int size);   // step() on at least that many places
-    double prefill(int row, const std::vector<int>& prompt, int pos, int next = 0);   // next: the token after them, for the MTP cache
+    double prefill(int row, const std::vector<int>& prompt, int pos, int next = 0, int rest = 0);   // next: the token after them, for the MTP cache
     std::unique_ptr<Impl> m;
 };
 
 int context_that_fits(const Config& c);                         // a first guess from the free memory of the cards, for one conversation with the MTP layer
+#if M5_NG == 4
+struct StartNeed;
+StartNeed start_need(const Config& c);                          // what the start plan (memory_start.h) reckons with: the free memory of the card with the least, bytes of the parts
+#endif
 
 }  // namespace m5

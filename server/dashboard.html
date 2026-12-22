@@ -98,7 +98,7 @@ td.num, th.num { text-align: right; }
   <section class="kpis">
     <div class="card kpi"><div class="v" id="k-tps">–</div><div class="l" data-i18n="k_tps">decode tok/s (10 s)</div></div>
     <div class="card kpi"><div class="v" id="k-tps1">–</div><div class="l" data-i18n="k_tps1">tok/s now (1 s)</div></div>
-    <div class="card kpi"><div class="v" id="k-pre">–</div><div class="l" data-i18n="k_pre">prefill tok/s (last)</div></div>
+    <div class="card kpi"><div class="v" id="k-pre">–</div><div class="l" data-i18n="k_pre">prefill tok/s</div></div>
     <div class="card kpi"><div class="v" id="k-act">–</div><div class="l" data-i18n="k_act">active agents</div></div>
     <div class="card kpi"><div class="v" id="k-q">–</div><div class="l" data-i18n="k_q">queued</div></div>
     <div class="card kpi"><div class="v" id="k-tpstep">–</div><div class="l" data-i18n="k_tpstep">tokens / step (MTP)</div></div>
@@ -161,7 +161,7 @@ td.num, th.num { text-align: right; }
 const $ = id => document.getElementById(id);
 const T = {
   en: {connecting: "connecting…", live: "live", offline: "server down — retrying…",
-    k_tps: "decode tok/s (10 s)", k_tps1: "tok/s now (1 s)", k_pre: "prefill tok/s (last)",
+    k_tps: "decode tok/s (10 s)", k_tps1: "tok/s now (1 s)", k_pre: "prefill tok/s",
     k_act: "active agents", k_q: "queued", k_tpstep: "tokens / step (MTP)", k_step: "ms / step (median)",
     k_pow: "GPU power (W)", h_chart: "Throughput — last 5 minutes", lg_dec: "decode tok/s",
     lg_act: "agents (right axis)", h_gpus: "GPUs", no_nvml: "no NVML data", h_agents: "Agents and queue",
@@ -254,7 +254,8 @@ function statRows(s) {
   const avg = x => x.decode_s ? fmt(x.gen_tokens / x.decode_s) : "–";
   const tpj = x => x.energy_j ? fmt(x.gen_tokens / x.energy_j, 2) : "–";
   const kwh = x => fmt(x.energy_j / 3.6e6, 3) + " kWh";
-  const pre = x => x.prefill_s ? fmt(x.prefill_tokens / x.prefill_s) : "–";
+  const en = s.engine || {};  // reading time only (kept since the server's start); older servers: per prompt, with its waiting
+  const pre = x => "read_s" in en ? (x === se && en.read_s ? fmt(en.read_tokens / en.read_s) : "–") : x.prefill_s ? fmt(x.prefill_tokens / x.prefill_s) : "–";
   const rec = s.records, srec = s.session_records || {peak_tok_s: 0, max_agents: 0, longest_context: 0};
   return [
     [t("uptime"), dur(se.uptime_s), dur(gl.uptime_s)],
@@ -281,9 +282,9 @@ function render(s) {
   setText($("k-tps"), fmt(r.tok_s_10));
   setText($("k-tps1"), fmt(r.tok_s_1));
   const jobs = s.jobs, act = jobs.filter(j => j.state !== "queued"), q = jobs.filter(j => j.state === "queued");
-  const livePre = act.filter(j => j.state === "prefill").reduce((a, j) => a + (j.prefill_tps || 0), 0);  // (as qetop: summed)
+  // the average over the last 10 s of prompt passes: stands still while nothing is read (older servers: the last prompt's)
   const lastPre = act.find(j => j.prefill_tps) || s.recent.find(j => j.prefill_tps);
-  setText($("k-pre"), livePre ? fmt(livePre) : lastPre ? fmt(lastPre.prefill_tps) : "–");
+  setText($("k-pre"), "read_tok_s" in en ? (en.read_tok_s ? fmt(en.read_tok_s) : "–") : lastPre ? fmt(lastPre.prefill_tps) : "–");
   setText($("k-act"), act.length); setText($("k-q"), q.length);
   setText($("k-tpstep"), fmt(r.tokens_per_step, 2));
   setText($("k-step"), fmt(r.step_ms, 1));

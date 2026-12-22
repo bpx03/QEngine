@@ -23,7 +23,7 @@ Per-model facts (family detection, library path, sampling and server defaults, w
 | `run.sh`, `app.py` | entry: `run.sh` picks the cards and starts `app.py`, which runs `core/app.py` `main()`. `import app` still sees every old name (table `_OWNERS`) |
 | `core/app.py`, `core/args.py` | app factory, health, models, steering, start log, `main()`; command line, per-model argument defaults, replica layout |
 | `core/routes_*.py`, `core/request.py`, `core/stream.py` | endpoints; field checks, efforts, template kwargs, tool choice, content parts; SSE bridge, cancel, retry of empty replies |
-| `core/generator.py`, `core/job.py`, `core/scheduler.py`, `core/turns.py` | queue, scheduler thread, prompt render, hang monitor; one request; admission; prefix-reuse turn keys |
+| `core/generator.py`, `core/job.py`, `core/scheduler.py`, `core/turns.py` | queue, scheduler thread, prompt render, hang monitor; one request; admission; prefix reuse: turn keys, the same reply sent back |
 | `core/detok.py`, `core/stats.py`, `core/runtime.py`, `core/replica.py` | detokenizer; statistics; root path, version, profiling, diagnostics log; replica front |
 | `formats/` | chat formats: `base.py` (the `ChatFormat` interface), `__init__.py` (registry), `qwen.py` (27B, Flash-Next, Qwen4), `glm.py`, `dsml.py` (DeepSeek), `harmony.py` (gpt-oss), `inkling.py`, `template.py`, `tools.py` |
 | `features/` | `think_budget`, `loop_guard`, `tool_choice`, `grammar`, `logit_bias`, `vision`, `vision_mistral` (Mistral 5 images), `steering` |
@@ -36,7 +36,8 @@ Per-model facts (family detection, library path, sampling and server defaults, w
 | `{think_budget,loop_guard,tool_choice,grammar,vision,steering,harmony,inkling,replica}.py` | old names: aliases of the modules in `features/`, `formats/`, `core/` |
 
 New chat format: subclass `ChatFormat`, add it to `_REGISTRY` in `formats/__init__.py`, map the family in `of_profile()`,
-set `tool_format=` in the family's `model_profile.py` entry.
+set `tool_format=` in the family's `model_profile.py` entry. To keep the tokens of replies that come back from the client (below):
+`seg_cut` in the profile and `reply_content` in the format.
 
 ## Build
 
@@ -59,7 +60,7 @@ pool pages for the Mistral 5 encoder, then HTTP 503).
 ## Checks before a PR
 
 - No model needed: `tests/test_toolcall_parse.py`, `tests/test_parser_chunks.py`, `tests/test_sched.py`,
-  `tests/test_turn_key.py`, `tests/test_loop_guard.py`, `tests/test_content_markers.py`.
+  `tests/test_turn_key.py`, `tests/test_reply_ids.py`, `tests/test_loop_guard.py`, `tests/test_content_markers.py`.
 - Mock engine, no GPU (`QE_MOCK_MODEL=<dir>`: the tokenizer, template and config of a Flash-Next or 27B checkpoint):
   `tests/test_server_mock.py`, `tests/test_think_budget.py`, `tests/test_tool_choice.py`, `tests/test_logit_bias.py`,
   `tests/test_toolcall_truncated.py`.
@@ -67,6 +68,13 @@ pool pages for the Mistral 5 encoder, then HTTP 503).
 
 ## Pitfalls
 
+- A reply sent back by the client must keep the tokens the model wrote, else the cache ends in front of it (the model splits words
+  its own way, clients reorder arguments, add defaults). Families with `seg_cut` (Mistral 5): `Generator.own_ids`, by place and
+  content (reasoning, text, parsed arguments without schema defaults), all or nothing. Qwen: by text (`turns.turn_key`). Others: no
+  look-up. Other content is read as sent. Never a reply with a control token outside `REPLY_TAGS` or cut inside a block (`cut_open`).
+- Reasoning sent back empty on `/v1/messages`: `ReasoningMemory` gives each reply its own or none (see its docstring).
+- Cache lines in `QE_DIAG_LOG`: `REPLY_CHANGED` / `REPLY_REORDERED` (came back in another form), `REPLY_REPREFILLED` (same, rows gone),
+  `HEAD_CHANGED` (other tools / system prompt), `HISTORY_CHANGED` (a message differs), `CACHE_PARTIAL` (ended before the last request's end).
 - Prompt side picks the format by profile (`of_profile`), reply side by `TOOL_FORMAT`; tests set `TOOL_FORMAT` alone.
 - Run-time values (`formats.TOOL_FORMAT`, `formats.PARSER`, `job_mod.STOP_ROLLBACK`, `runtime.SSE_KEEPALIVE_S`,
   generator `NO_ROOM_S` / `GEN_TURNS_TOKENS`, turns `TURN_KEY_CANON`) are read through their module, never

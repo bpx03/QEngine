@@ -552,6 +552,7 @@ class MistralFormat(ChatFormat):
     Parser = MistralParser
     CALL_TOKEN = "[TOOL_CALLS]"
     CALL_ENDS = ()      # (stop strings match content only)
+    REPLY_TAGS = (*TAGS, "</s>")
     VERBATIM = True     # the history is rendered as sent: the reply goes out as generated
 
     def template(self, prof):
@@ -582,6 +583,17 @@ class MistralFormat(ChatFormat):
                 m = dict(m, tool_calls=calls)
             out.append(m)
         return out
+
+    def message_at(self, tok, ids, i):
+        part = ids[:i + 1]
+        back, n, last = part[::-1], 0, (len(part), "beginning", 0)
+        for t, role, new in (("[SYSTEM_PROMPT]", "system", 0), ("[MODEL_SETTINGS]", "settings", 0), ("[INST]", "user", 0), ("[TOOL_RESULTS]", "tool", 0),
+                             ("[/INST]", "assistant", 1), ("[/TOOL_RESULTS]", "assistant", 1), ("</s>", "assistant", 0)):
+            m = tok.token_to_id(t)
+            if m in part:
+                last = min(last, (back.index(m), role, new))
+                n += part.count(m) if role != "settings" and not new else 0
+        return n + last[2], last[1]  # (a reply has no token of its own at its begin: new)
 
     def system_end(self, tok, ids):
         """The settings are the end of the shared part: system prompt and tools, the same for every effort and schema"""
@@ -623,6 +635,24 @@ class MistralFormat(ChatFormat):
 
     def stop_spans(self, text_mk):
         return content_spans(text_mk)
+
+    def cut_open(self, text_mk):
+        p = MistralParser()
+        p.feed(text_mk)
+        p.feed("", final=True)
+        return p.mode != "content"  # (after a whole call it is content again)
+
+    def reply_content(self, text_mk):
+        p, out, calls = MistralParser(), {"reasoning": "", "content": ""}, []
+        for kind, t in p.feed(text_mk) + p.feed("", final=True):
+            out[kind] += t
+        for s in _segments(p.tool_text):
+            c = read_call(s)
+            if c is None:
+                out["content"] += unmark(CALL + s)  # (as leftover / plain give it to the client)
+            else:
+                calls.append(c)
+        return out["reasoning"].strip(), out["content"].strip(), calls
 
     def answer_call(self, job):
         p = MistralParser()

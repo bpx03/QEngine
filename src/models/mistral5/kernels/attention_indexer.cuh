@@ -129,7 +129,7 @@ template <bool RAW, int SP = 0, bool LOC = false> struct ScanW {
 // M = 1: of the rows that this card holds, by place (scores of Scan with LOC); M = 2: of the candidates of all cards (Cand), with words of the scratch of its own
 struct SelP { const float* sc; int* ids; unsigned* g; const Ctl* ctl; int cap, nb, topk, layer; const unsigned* cnt; int turn = 0; };
 constexpr int SEL_NB = 256;        // blocks at most: 1M positions
-constexpr int SEL_G = 4096;        // words of scratch per row: [0, 1024) round totals, then per-block records; from 3072 on the same for M = 2: 768 and two records
+constexpr int SEL_G = 8192;        // words of scratch per row, two uses. SelectG: SG_OWN .. SG_REC (attention_topk.cuh). Select: [0, 1024) round totals, then per-block records; from 3072 on the same for M = 2: 768 and two records
 #ifdef M5_SELCHK
 #define M5_CHK 1
 #else
@@ -137,6 +137,7 @@ constexpr int SEL_G = 4096;        // words of scratch per row: [0, 1024) round 
 #endif
 constexpr int SEL_LO = 4000;       // words of that scratch: the lowest score of this card's rows, of all cards
 constexpr int CANDS = 8192;        // places for the candidates of a row: two blocks of the selection
+static_assert(NG * KSEL <= CANDS && CANDS % 4096 == 0, "the best rows of every card");
 template <int SP> DI int cand_n(int turn, int n, int topk) { return n > topk ? min(at_held<SP>(turn, n), topk) : 0; }   // candidates of a card for a row of n positions
 template <int M = 0, int SP = 1> struct SelectT {
     SelP p;

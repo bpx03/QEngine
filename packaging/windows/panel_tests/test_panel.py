@@ -306,6 +306,15 @@ def test_units(work):
     check(e3["setup"]["profile"] == "qe-m5-3c-262k" and [x["profile"] for x in e3["otherSetups"]] == ["qe-m5-3c-1m", "qe-m5-2c-262k"] and
           e2["setup"]["profile"] == "qe-m5-2c-262k" and not e2["otherSetups"],
           "Mistral 5: 3 cards -> %s, also %s; 2 cards -> %s" % (e3["setup"]["profile"], [x["profile"] for x in e3["otherSetups"]], e2["setup"]["profile"]))
+    # four cards: 16 GB cards get the 4-card setup, 24 GB cards the tested 3-card one first; a display card only with the opt-in
+    def four(gb, disp, **s):
+        return next(m for m in cat.evaluate(_pair((gb,) * 4, disp, ("NVIDIA GeForce RTX 3090",) * 4), dict(s, modelsDir=mdir), catalog, {})[0]
+                    if m["id"] == "mistral-5-nano")
+    a, b = four(16.0, (False,) * 4), four(24.0, (False,) * 4)
+    c, d = four(16.0, (False, True, False, False)), four(16.0, (False, True, False, False), allowDisplayCard=True)
+    check(a["setup"]["profile"] == "qe-m5-4c-262k" and not a["otherSetups"] and b["setup"]["profile"] == "qe-m5-3c-262k" and
+          "qe-m5-4c-262k" in [x["profile"] for x in b["otherSetups"]] and not c["runnable"] and d["runnable"],
+          "Mistral 5 on 4 cards: 16 GB -> %s; 24 GB -> %s first; display card: %s" % (a["setup"]["profile"], b["setup"]["profile"], c["reason"]))
     # offered on every supported card generation, with the note that it was measured on RTX 3090 cards
     for name, cc in (("NVIDIA GeForce RTX 5090", "12.0"), ("NVIDIA GeForce RTX 4090", "8.9")):
         f = _pair((32.0,) * 3, (False,) * 3, (name,) * 3)

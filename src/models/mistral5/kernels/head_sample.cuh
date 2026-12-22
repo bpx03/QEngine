@@ -93,12 +93,19 @@ struct STop {                          // one block
         const unsigned tag = ex_tag(x, row);
         ex_send(x, row, 1, 0, tag, L, b, d);
         float3 g[NG];
+#if M5_NG == 4
+        const ExIn in = ex_take(x, row, 1, 0, tag);
+#pragma unroll
+        for (int q = 0; q < NG; q++) g[q] = q == x.rank ? make_float3(L, b, d) : ex_of(in, q, x.rank);
+        L = fmaxf(fmaxf(g[0].x, g[1].x), fmaxf(g[2].x, g[3].x));
+#elif M5_NG == 2 || M5_NG == 3
 #pragma unroll
         for (int q = 0; q < NG; q++) { g[q] = q == x.rank ? make_float3(L, b, d) : ex_recv(x, row, 1, 0, tag, q); }
 #if M5_NG == 3
         L = fmaxf(fmaxf(g[0].x, g[1].x), g[2].x);
-#else
+#elif M5_NG == 2
         L = fmaxf(g[0].x, g[1].x);
+#endif
 #endif
         float P = -INFINITY, w = L;
 #pragma unroll
@@ -166,10 +173,17 @@ struct SWin {                          // one block
         const unsigned tag = ex_tag(x, row);
         bi += p.h.base;
         ex_send(x, row, 1, 0, tag, b, __int_as_float(bi), d);
+#if M5_NG == 4
+        const ExIn in = ex_take(x, row, 1, 0, tag);
+#endif
 #pragma unroll
         for (int g = 0; g < NG; g++) {
             if (g == x.rank) continue;
+#if M5_NG == 4
+            const float3 v = ex_of(in, g, x.rank);
+#elif M5_NG == 2 || M5_NG == 3
             const float3 v = ex_recv(x, row, 1, 0, tag, g);
+#endif
             const int i = __float_as_int(v.y);
             if (v.x > b || (v.x == b && i < bi)) b = v.x, bi = i, d = v.z;
         }
@@ -232,13 +246,23 @@ struct SEnd {                          // one block; the only writer of pos and 
         ex_send(x, row, 1, 0, tag, b, __int_as_float(bi), __uint_as_float(bad));
         x.slot = 2;
         ex_send(x, row, 1, 0, tag, mass, __int_as_float(n), known);
+#if M5_NG == 4
+        x.slot = 1;
+        const ExIn in1 = ex_take(x, row, 1, 0, tag);
+        x.slot = 2;
+        const ExIn in2 = ex_take(x, row, 1, 0, tag);
+#endif
 #pragma unroll
         for (int g = 0; g < NG; g++) {
             if (g == x.rank) continue;
+#if M5_NG == 4
+            const float3 a = ex_of(in1, g, x.rank), c = ex_of(in2, g, x.rank);
+#elif M5_NG == 2 || M5_NG == 3
             x.slot = 1;
             const float3 a = ex_recv(x, row, 1, 0, tag, g);
             x.slot = 2;
             const float3 c = ex_recv(x, row, 1, 0, tag, g);
+#endif
             const int i = __float_as_int(a.y);
             if (!bad) bad = __float_as_uint(a.z);
             if (a.x > b || (a.x == b && i < bi)) b = a.x, bi = i;
@@ -263,7 +287,7 @@ __global__ void k_head_all(const char* head, const bf16* x, const float* ss, int
     const int lane = threadIdx.x & 31, nw = gridDim.x * (blockDim.x >> 5), wi = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (wi == 0) { const float f = head_f(ss, 0, lane); if (lane == 0) out[HROWS] = f; }
     for (int r = wi; r < rows; r += nw) {
-        const float s = dot_bf(head + (size_t)r * H * 2, x, lane);
+        const float s = dot_bf<12>(head + (size_t)r * H * 2, x, lane);
         if (lane == 0) out[r] = s;
     }
 }

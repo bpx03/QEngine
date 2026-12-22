@@ -7,15 +7,17 @@
 // Exchanges: heads travel in HXW words of five 24-bit values with an 8-bit tag, as in exchange_ar.cuh; all words of a slot are sent every time, so one slot per kind is enough: before
 // a card sends the next one it has waited for the all-reduce behind this attention, which its peers reach only after reading the slot. A slot of scores is written only
 // up to the row's position, so its words carry a 32-bit tag that never comes back.
-constexpr int HXW = 52, HXH = NG == 3 ? 6 : 8;                         // words of a head: 256 values, normaliser, largest logit in two halves; heads of a card at most
+constexpr int HXW = 52, HXH = HEADM;                     // words of a head: 256 values, normaliser, largest logit in two halves; heads of a card at most
+static_assert(HXW * 5 >= 256 + 3);
 constexpr u64 HXB = 2 * (NG - 1) * HXH * HXW * 16;              // receive bytes per row of the step: [queries, sums][sender][head][word]
 constexpr int QAS = 16 * 256;                            // queries of all heads
 #if M5_NG == 3
 DI int nhq(int g) { return g ? 5 : 6; }                  // NHQ, NHQ0 on the card
 DI int nhq0(int g) { return g ? 5 * g + 1 : 0; }
-#else
-DI int nhq(int) { return 8; }
-DI int nhq0(int g) { return 8 * g; }
+#elif M5_NG == 2 || M5_NG == 4
+static_assert(sp_equal(NHQ));
+DI int nhq(int) { return HEADM; }
+DI int nhq0(int g) { return HEADM * g; }
 #endif
 
 HD constexpr int from_of(int sender, int at) { return (sender - at + NG) % NG - 1; }      // the place of a sender among the two peers of card `at`
@@ -39,7 +41,10 @@ struct QAll {                                            // queries [row][YS] of
 #if M5_NG == 3
         uint4 x[2];
         poll2(x[0], x[1], e.rd + hx_at(row, 0, 0, h, w), e.rd + hx_at(row, 0, 1, h, w), [&](const uint4& z) { return (z.w >> 24) == tag; });
-#else
+#elif M5_NG == 4
+        uint4 x[3];
+        polln<3>(x, {e.rd + hx_at(row, 0, 0, h, w), e.rd + hx_at(row, 0, 1, h, w), e.rd + hx_at(row, 0, 2, h, w)}, [&](const uint4& z) { return (z.w >> 24) == tag; });
+#elif M5_NG == 2
         uint4 x[1];
         poll1(x[0], e.rd + hx_at(row, 0, 0, h, w), [&](const uint4& z) { return (z.w >> 24) == tag; });
 #endif
@@ -64,13 +69,21 @@ template <int SP = 1> struct ScIn {
         int at = 0, row = r0, a = words(r0, 0), n = a + words(r0, 1);
         for (int i = blk * blockDim.x + threadIdx.x;; i += nblk * blockDim.x) {
             while (row < r0 + nr && i >= at + n) { at += n, row++; if (row < r0 + nr) a = words(row, 0), n = a + words(row, 1); }
-#else
+#elif M5_NG == 4                                         // a, b: where the words of the second and of the third peer begin
+        int at = 0, row = r0, a = words(r0, 0), b = a + words(r0, 1), n = b + words(r0, 2);
+        for (int i = blk * blockDim.x + threadIdx.x;; i += nblk * blockDim.x) {
+            while (row < r0 + nr && i >= at + n) { at += n, row++; if (row < r0 + nr) a = words(row, 0), b = a + words(row, 1), n = b + words(row, 2); }
+#elif M5_NG == 2
         int at = 0, row = r0, a = words(r0, 0), n = a;
         for (int i = blk * blockDim.x + threadIdx.x;; i += nblk * blockDim.x) {
             while (row < r0 + nr && i >= at + n) { at += n, row++; if (row < r0 + nr) a = words(row, 0), n = a; }
 #endif
             if (row >= r0 + nr) return;
+#if M5_NG == 4
+            const int k = (i - at >= a) + (i - at >= b), j = i - at - (k == 2 ? b : k ? a : 0), w = j % 3, pos = at_pos<SP>(turn[k], j / 3 * 8) + 3 * w;
+#elif M5_NG == 2 || M5_NG == 3
             const int k = i - at >= a, j = i - at - (k ? a : 0), w = j % 3, pos = at_pos<SP>(turn[k], j / 3 * 8) + 3 * w;
+#endif
             const unsigned tag = cnt[row] * 256u + (unsigned)idx + 1u;
             const char* p = rd[k] + row * rstr + (size_t)j * 16;
             const u64 t0 = gtimer();
@@ -172,14 +185,14 @@ struct SelCmp {                                          // [count, rows compare
 };
 #endif
 template <int SP = 1> struct Own {                                             // the selected rows that this card holds, as rows of its pool. One block of 128 threads
-    const int* ids; int *own, *n; const Ctl* ctl; int topk, turn; Pages pg; int all = 0;   // all: no selection (K/V in host memory), every row of the card up to the position
+    const int* ids; int *own, *n; const Ctl* ctl; int topk, turn; Pages pg; int all = 0;   // all: no selection, 1: every row of the card up to the position (K/V in host memory), 2: of the last `topk` positions (the MTP layer, Card::lastk)
     DI void run(int, int row, u64*) const {
         __shared__ int ws[4];
-        const int t = threadIdx.x, lane = t & 31, warp = t >> 5, N = min((int)ctl->pos[row] + 1, topk);
+        const int t = threadIdx.x, lane = t & 31, warp = t >> 5, N = min((int)ctl->pos[row] + 1, topk), first = all == 2 ? (int)ctl->pos[row] + 1 - N : 0;
         if (t >= 128) return;
         int v[16], c = 0;
 #pragma unroll
-        for (int i = 0; i < 16; i++) v[i] = t * 16 + i < N ? (all ? t * 16 + i : ids[row * KSEL + t * 16 + i]) : -1;
+        for (int i = 0; i < 16; i++) v[i] = t * 16 + i < N ? (all ? first + t * 16 + i : ids[row * KSEL + t * 16 + i]) : -1;
 #pragma unroll
         for (int i = 0; i < 16; i++) { if (v[i] >= 0 && at_turn<SP>(v[i]) != turn) v[i] = -1; c += v[i] >= 0; }
         int x = c;
@@ -195,30 +208,45 @@ template <int SP = 1> struct Own {                                             /
     }
 };
 // K/V in host memory: the card's rows of each row's list into the layer's cache (kv_take); the list then holds cache rows, or ~row for a read from host memory.
-// One block per row, in a launch of its own between Own and the attention. The call is the step tag: the same in every block of the launch.
+// In a launch of its own between Own and the attention, or behind the selection and KvPut (which writes the new row and takes its old copy out of the cache) in theirs. The call is the step tag: the same in every block of the launch.
 struct Need {
     static constexpr int NB = 4;                         // blocks per row
-    KvC k; int* own; const int* n; const Ctl* ctl;
+    KvC k_; int* own; const int* n; const Ctl* ctl; int nb = NB;
     DI void run(int blk, int row, u64*) const {
         const unsigned E = ldv(&ctl->step);
-        const int N = n[row], lane = threadIdx.x & 31, nw = blockDim.x >> 5, W = NB * nw;
-        for (int b = (blk * nw + (threadIdx.x >> 5)) * 32; b < N; b += W * 32) {   // 32 entries per warp, a lane each
-            const int i = b + lane, id = i < N ? own[row * KSEL + i] : 0;
+        const int N = n[row], lane = threadIdx.x & 31, nw = blockDim.x >> 5, W = nb * nw;
+        // 32 entries per warp, a lane each, W apart: rows that are not in the cache lie next to each other in the list (a passage read again), and a warp fetches its own one batch after the other
+        for (int b = blk * nw + (threadIdx.x >> 5); b < N; b += W * 32) {
+            const int i = b + lane * W, id = i < N ? own[row * KSEL + i] : 0;
             int claim = -2;
-            const int r = i < N ? kv_find(k, id, E, claim) : 0;
+            const int r = i < N ? kv_find(k_, id, E, claim) : 0;
             const bool fill = i < N && claim > -2;
-            for (unsigned m = __ballot_sync(~0u, fill); m; m &= m - 1) {   // the rows that missed, each by the whole warp: one trip over the link
-                const int j = __ffs(m) - 1, src = __shfl_sync(~0u, id, j), dst = __shfl_sync(~0u, r, j);
-                const uint4* a = (const uint4*)(k.host + (size_t)src * k.kvb);
-                uint4* d = (uint4*)(k.d + (size_t)dst * k.kvb);
-                for (int q = lane; q < k.kvb / 16; q += 32) d[q] = a[q];
+            // the rows that missed, each by the whole warp, a uint4 a lane, G rows on their way over the link at a time
+            constexpr int G = 6;
+            for (unsigned m = __ballot_sync(~0u, fill); m;) {
+                const uint4* a[G]; uint4* d[G]; uint4 x[G];
+                int c = 0;
+#pragma unroll
+                for (int k = 0; k < G; k++) {
+                    const int j = m ? __ffs(m) - 1 : 0, src = __shfl_sync(~0u, id, j), dst = __shfl_sync(~0u, r, j);
+                    a[k] = (const uint4*)(k_.host + (size_t)src * k_.kvb), d[k] = (uint4*)(k_.d + (size_t)dst * k_.kvb);
+                    if (m) c++, m &= m - 1;
+                }
+                const int nq = k_.kvb / 16;                // 33 (unrounded 64): the last one of row k by lane k
+                uint4 y = make_uint4(0, 0, 0, 0);
+#pragma unroll
+                for (int k = 0; k < G; k++) if (k < c) { x[k] = a[k][lane]; if (nq == 33 && lane == k) y = a[k][32]; }
+#pragma unroll
+                for (int k = 0; k < G; k++) if (k < c) { d[k][lane] = x[k]; if (nq == 33 && lane == k) d[k][32] = y; }
+                if (nq > 33)
+                    for (int k = 0; k < c; k++) for (int q = lane + 32; q < nq; q += 32) d[k][q] = a[k][q];
             }
             __threadfence();
             __syncwarp();
             if (fill) {
-                if (claim >= 0 && claim != id) atomicCAS(k.map + claim, r, -1);
-                atomicExch(k.map + id, r);
-                atomicAdd(k.c + 1, 1u);
+                if (claim >= 0 && claim != id) atomicCAS(k_.map + claim, r, -1);
+                atomicExch(k_.map + id, r);
+                atomicAdd(k_.c + 1, 1u);
             }
             if (i < N) own[row * KSEL + i] = r;
         }
@@ -238,6 +266,26 @@ template <bool RAW, int SP = 1> struct AttnW {
         }
     }
 };
+// AttnW whose blocks take the next piece from a counter (zero at the start of the step). Beside the routed w2 some of them find a place late, and with fixed shares the launch waits for theirs [m5-many-attn]
+template <bool RAW, int SP = 1> struct AttnC {
+    AttnW<RAW, SP> w; unsigned* ctr;
+    static constexpr int RU = MAXR;
+    DI void run(int, int, u64*) const {
+        __shared__ int piece;
+        const bool t0 = threadIdx.x == 0;
+        int c = t0 ? (int)atomicAdd(ctr, 1u) : 0, at = 0, row = w.r0, n = (w.p.rows(w.r0) + 31) / 32;
+        for (;;) {
+            if (t0) piece = c;
+            __syncthreads();                              // (also: the piece before is done, its shared sums can be written again)
+            const int i = piece;
+            while (row < w.r0 + w.nr && i >= at + NGRP * n) { at += NGRP * n, row++; if (row < w.r0 + w.nr) n = (w.p.rows(row) + 31) / 32; }
+            if (row >= w.r0 + w.nr) return;
+            __syncthreads();
+            if (t0) c = (int)atomicAdd(ctr, 1u);          // a piece ahead: the answer has the time of a piece
+            Attn<RAW, SP>{w.p}.run((i - at) / NGRP, row * NGRP + (i - at) % NGRP, nullptr);
+        }
+    }
+};
 template <int SP = 1> struct MergeS {                                          // a block of 128 threads per head, those of the other cards first: they wait for no card
     AttnSPT<SP> p; HxP e;
     static constexpr int blocks = 16;
@@ -253,7 +301,12 @@ template <int SP = 1> struct MergeS {                                          /
         if (t >= 128) return;
         const float4* pt = (const float4*)(p.part + ((size_t)row * 3 + hg) * PTS * 4);
         const int jg = j;
-#else
+#elif M5_NG == 4                                         // a group of heads per card
+        static_assert(NGRP == NG && HEADM == 4 && blocks == SP_HEADS);
+        const int t = threadIdx.x, r = e.rank, h = (nhq0(r) + nhq(r) + blk) & 15, hg = h >> 2, j = h & 3, jg = j, K = (p.rows(row) + 31) / 32, i = t & 63, half = t >> 6;
+        if (t >= 128) return;
+        const float4* pt = (const float4*)(p.part + ((size_t)row * NGRP + hg) * PTS * 4);
+#elif M5_NG == 2
         // hg: the card that owns head h, j: its place there; the partials of group h / 4, place jg
         const int t = threadIdx.x, r = e.rank, h = (nhq0(r) + nhq(r) + blk) & 15, hg = h >> 3, j = h & 7, jg = h & 3, K = (p.rows(row) + 31) / 32, i = t & 63, half = t >> 6;
         if (t >= 128) return;
@@ -298,7 +351,10 @@ template <int SP = 1> struct MergeS {                                          /
 #if M5_NG == 3
             uint4 x[2];
             poll2(x[0], x[1], e.rd + hx_at(row, 1, 0, j, t), e.rd + hx_at(row, 1, 1, j, t), [&](const uint4& q) { return (q.w >> 24) == tag; });
-#else
+#elif M5_NG == 4
+            uint4 x[3];
+            polln<3>(x, {e.rd + hx_at(row, 1, 0, j, t), e.rd + hx_at(row, 1, 1, j, t), e.rd + hx_at(row, 1, 2, j, t)}, [&](const uint4& q) { return (q.w >> 24) == tag; });
+#elif M5_NG == 2
             uint4 x[1];
             poll1(x[0], e.rd + hx_at(row, 1, 0, j, t), [&](const uint4& q) { return (q.w >> 24) == tag; });
 #endif
@@ -319,7 +375,19 @@ template <int SP = 1> struct MergeS {                                          /
         float o[4], mx = 0.f;
 #pragma unroll
         for (int k = 0; k < 4; k++) o[k] = (own[k] * c0 + u24(in[0][i * 4 + k]) * c1 + u24(in[1][i * 4 + k]) * c2) * nn, mx = fmaxf(mx, fabsf(o[k]));
-#else
+#elif M5_NG == 4                                         // the head's owner first, then its peers in their order: one card finishes a head, so no other has to find the same bits
+        float mp[3], cp[3], M = m;
+#pragma unroll
+        for (int k = 0; k < 3; k++) mp[k] = __uint_as_float(in[k][257] << 16 | in[k][258]), M = fmaxf(M, mp[k]);
+        const float c0 = expf(fmaxf(m - M, -200.f));
+#pragma unroll
+        for (int k = 0; k < 3; k++) cp[k] = expf(fmaxf(mp[k] - M, -200.f));
+        const float nn = 1.f / (zs * c0 + u24(in[0][256]) * cp[0] + u24(in[1][256]) * cp[1] + u24(in[2][256]) * cp[2]);
+        const float own[4] = {s.x, s.y, s.z, s.w};
+        float o[4], mx = 0.f;
+#pragma unroll
+        for (int k = 0; k < 4; k++) o[k] = (own[k] * c0 + u24(in[0][i * 4 + k]) * cp[0] + u24(in[1][i * 4 + k]) * cp[1] + u24(in[2][i * 4 + k]) * cp[2]) * nn, mx = fmaxf(mx, fabsf(o[k]));
+#elif M5_NG == 2
         const float m1 = __uint_as_float(in[0][257] << 16 | in[0][258]), M = fmaxf(m, m1);
         const float c0 = expf(fmaxf(m - M, -200.f)), c1 = expf(fmaxf(m1 - M, -200.f)), nn = 1.f / (zs * c0 + u24(in[0][256]) * c1);
         const float own[4] = {s.x, s.y, s.z, s.w};

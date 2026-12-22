@@ -12,20 +12,7 @@ static std::vector<Block> make_blocks() {             // MoE tensors sit under t
     }
     return b;
 }
-// the split over the cards
-#if M5_NG == 3
-constexpr int ER[NG] = {1376, 1376, 1344}, ER0[NG] = {0, 1376, 2752};     // intermediate rows of the experts and shared experts
-constexpr int NHQ[NG] = {6, 5, 5}, NHQ0[NG] = {0, 6, 11};                 // MQA query heads
-constexpr int RTR[NG] = {172, 172, 168}, RTR0[NG] = {0, 172, 344}, LATR = 256;   // router rows, the first of a card; latent down rows, latent up columns
-constexpr int VR[NG] = {87380, 87380, 87384}, VR0[NG] = {0, 87380, 174760};
-#else
-constexpr int ER[NG] = {2048, 2048}, ER0[NG] = {0, 2048};
-constexpr int NHQ[NG] = {8, 8}, NHQ0[NG] = {0, 8};
-constexpr int RTR[NG] = {256, 256}, RTR0[NG] = {0, 256}, LATR = 384;
-constexpr int VR[NG] = {131072, 131072}, VR0[NG] = {0, 131072};
-#endif
-constexpr int EPC = (ER[0] + 31) / 32;                                     // pieces of 32 expert rows
-
+// (the split over the cards: state_split.h)
 struct Mat {   // a weight matrix on a card
     char* p = nullptr;
     int rows = 0, nb = 0, fmt = 0, tc = 0;                                // nb: blocks of 32 columns; tc: rows in order, fragment tiles, by column (2)
@@ -56,13 +43,20 @@ struct Lab { std::string name; int blocks; double bytes; int ar; std::vector<Sub
 struct Card {
     int r = 0, seqs = 1, rows = 1, ctx = 0;   // sequences with a state; copies of the work vectors (rows of a step at most)
     int nr = 1;                       // rows of the step being captured
+    int sm = 82;                      // SMs of the card
+    // Blocks of a job that walks over a matrix (any number of them does the same work): at82 on a card of 82 SMs, where they were tuned, as many per SM on others. Written as numbers they left
+    // SMs of a larger card idle and took a second round on a smaller one (74 SMs: the last 8 of 82 blocks waited for a place). most: what a table behind them holds
+    int spread(int at82, int most = 1 << 30) const { return std::min(std::max(at82 * sm / 82, 1), most); }
     bool pass = false;                // the vectors of the MTP passes over many sequences (Impl::mb)
     bool mr = false;                  // it runs the kernels for several rows
     bool smp = false;                 // it has sampled rows
     bool solo = false;                // Config::seqs > 1, but all its rows are of one sequence: the kernels for few rows, its state fetched ahead
     bool split = false; int turn = 0; // Config::kv_split: the card holds the positions of its turn (kv_split.h)
     const KvMap* km = nullptr;        // which ones: Impl::km
-    char *rsc = nullptr, *hx = nullptr; float* qa = nullptr; int *own = nullptr, *nown = nullptr; float* csc = nullptr; int* cpo = nullptr;   // of it (attention_split.cuh): received scores, received queries and sums; queries of all heads; selected rows held here
+    bool lastk = false;                // the MTP layer: attends to the last Config::topk positions and scores nothing (M5_MTP_WIN)
+    char *rsc = nullptr, *hx = nullptr; float* qa = nullptr; int *own = nullptr, *nown = nullptr; float* csc = nullptr; int* cpo = nullptr; unsigned* hint = nullptr;   // of it (attention_split.cuh): received scores, received queries and sums; queries of all heads; selected rows held here; hint: SgP
+    bool st = false;                  // the step being captured has steered rows: its launches take the kernels of steer.cuh
+    StrP stp{};                       // the vectors and the choice of every sequence; st 0: none loaded
     bool raw = false;                 // unrounded activations: K/V and index keys in bf16
     cudaStream_t s = nullptr;
     u64 used = 0;
@@ -83,10 +77,10 @@ struct Card {
     UnionL* un = nullptr;
     float2* nz = nullptr; float4 *thr = nullptr, *win = nullptr, *cs = nullptr, *ab = nullptr; float* dots = nullptr;   // head_sample.cuh; all logits of a row for the host
     ListP le{}, lf{};                 // non-zero columns of w2: of the experts, [row * TOPK + slot]; of the shared expert or dense FFN, [row]
-    std::map<std::array<int, 3>, cudaGraphExec_t> graph;                  // per number of rows, context bucket and kernels: 1 those for several rows, + 2 with sampled rows, + 4 all of one sequence of several
+    std::map<std::array<int, 3>, cudaGraphExec_t> graph;                  // per number of rows, context bucket and kernels: 1 those for several rows, + 2 with sampled rows, + 4 all of one sequence of several, + 8 with steered rows
     std::vector<Lab> labs; u64* plog = nullptr;
 
-    void use() const { CU(cudaSetDevice(r)); }
+    void use() const { CU(use_rank(r)); }
     template <class T> T* mal(u64 n, bool zero = false) {
         void* p = nullptr;
         const u64 b = (n * sizeof(T) + 255) & ~255ull;
@@ -101,7 +95,7 @@ struct Card {
     bool hrx = false; std::vector<void*> hmem;
     char* rx(u64 n) {
         if (!hrx) return mal<char>(n, true);
-        hmem.push_back(link_alloc(n, r));
+        hmem.push_back(link_alloc(n, dev_of(r)));
         return (char*)hmem.back();
     }
     void drop_rx(void* p, u64 n) {    // gives a buffer of rx(n) back
@@ -125,7 +119,7 @@ struct Card {
     u64 ss() const { return sb / 4; }                                    // floats between two state pages
 };
 
-constexpr int ROWS_FEW = 5;            // steps with more rows take the kernels that walk over the weights (GdpW, BfW, ColW, UpW): 4 rows 3 % slower with them, 8 rows 4 % faster
+constexpr int ROWS_FEW = 8;            // steps with more rows take the kernels that walk over the weights (GdpW, BfW, ColW, UpW): 6 rows of 2 conversations 5.3 % slower with them, 8 rows of 2, 4, 8 conversations 4.7, 4.1, 3.5 % [m5-rows-few]
 struct Mtp { Mat lin; unsigned* full = nullptr; bf16 *inb = nullptr; float* z = nullptr; bf16 *ne = nullptr, *nh = nullptr, *in = nullptr, *h = nullptr, *u = nullptr; char* low = nullptr; };   // u, low: the draft head's directions and its rows on them (0: the 4-bit screen of the full head). MTP: this card's input columns of mtp_linear, its input norms, inputs [row][MXS]; the head input of a draft
 struct BatchRow { int seq, pos, tok, src; };   // a row of a pass over many sequences; src: MtpSrc
 struct MtpRow { int pos, tok, src; };  // a row of a pass: position, the token after it, row of the main step with its head input
@@ -135,6 +129,14 @@ struct MtpRow { int pos, tok, src; };  // a row of a pass: position, the token a
 inline double pool_spare(int g) {
     static const qe_reserve::Reserve r = [] {
         qe_reserve::Reserve x = qe_reserve::per_card(NG, 0.75 * 1073741824., 1.25 * 1073741824., env_str("QE_RESERVE_GB"), "QE_RESERVE_GB");   // GB kept free per card beside the K/V pool, "0.8,2,0.8"; default 0.75 GiB, 1.25 on a card that drives a display
+#if M5_NG == 4
+        // four small cards: their pool is too small to lend the image encoder its room, so its card keeps that free
+        if (const char* t = env_str("M5_VISION_ROOM")) {   // set by the server with --vision 1: card:bytes of the largest image
+            int g = -1; double b = 0; cudaDeviceProp d;
+            if (sscanf(t, "%d:%lf", &g, &b) == 2 && g >= 0 && g < NG && cudaGetDeviceProperties(&d, dev_of(g)) == cudaSuccess && d.totalGlobalMem < 20ull << 30 && x.bytes[g] < b + (192 << 20))
+                x.bytes[g] = b + (192 << 20), x.from[g] = "room for the image encoder, --vision 1";
+        }
+#endif
         fprintf(stderr, "mistral5: VRAM kept free beside the K/V pool: %s\n", x.line().c_str());
         return x;
     }();
@@ -168,6 +170,11 @@ struct Engine::Impl {
     // sampling (step_sample.cuh): the rule of every sequence, all logits of a row in host memory per card [HROWS + 1], counters
     std::vector<Sampling> samp; float* hdots[NG] = {};
     long long host_picks = 0; double host_secs = 0;
+    // steering (step_steer.cuh): the choice of every sequence and of the spare one, as the cards have it; empty: no vectors
+    std::vector<Steer> str;
+    void steer_init();
+    bool steered(int seq) const { return !str.empty() && str[seq].vec >= 0; }
+    template <class V> bool any_steered(const V& rows) const { for (const auto& x : rows) if (steered(x.seq)) return true; return false; }
     void row_logits(int at);
     std::vector<char> cache(const std::array<Card, NG>& v, size_t layer, int seq, int n, bool index);   // step_split.cuh
     int host_pick(int at, int pos, const Sampling& s, const unsigned* mask, const RowAdj& adj);
@@ -218,7 +225,10 @@ struct Engine::Impl {
     struct Batch; std::unique_ptr<Batch> batch;
     // lookup drafts (Config::lookup, step_plan.h): per sequence its history, back-off and chance; 0: lookup is off
     std::vector<LkSeq> lk;
+    std::unique_ptr<RoundCosts> rcost;   // of Engine::round
+    RoundCosts& costs() { if (!rcost) rcost.reset(new RoundCosts(cfg.gdp8)); return *rcost; }
     LkSeq* lks(int seq) { if (!cfg.lookup || !cfg.mtp) return nullptr; if (lk.empty()) lk.resize(cfg.seqs); return &lk[seq]; }
+    int pass_bucket(int n) const { const int b = bucket(n); return mt[0].lastk && b > cfg.topk ? buckets.back() : b; }   // of a pass: with Card::lastk the context does not matter
     void batch_init(int r);
     void batch_pass(Card& d, int cap, bool fill);
     void batch_warm();
@@ -228,6 +238,7 @@ struct Engine::Impl {
     void mtp_init(int r);
     void mtp_pass(Card& d, int rows, int cap);
     void mtp_capture(int rows, int bucket);
+    bool noisy(int seq) const;             // its drafts are chosen with the sampler's noise
     unsigned mtp_launch(const std::vector<MtpRow>& rows, int seq, int last);
     Draft mtp_wait(unsigned tag);
 
@@ -243,6 +254,7 @@ struct Engine::Impl {
     Impl(const Config& x, std::nullptr_t) : cfg(x.resolved()) {}
     explicit Impl(const Config& x);   // delegates to the one above, so ~Impl runs if it throws
     ~Impl();
+    bool pf_owner() const;            // prefill.cuh: the owner of a token computes its router and decay rows for all cards
     void load();
     void load_card(const SafeTensors& st, int r);
     // step_launch.cuh: the launches of one step on a card
@@ -254,7 +266,7 @@ struct Engine::Impl {
     ArP ar(Card& c, int idx, const float* p0, const float* p1, const Write* w, const Read* r1, const Read* r2, bool ln);
     // step.cuh
     int bucket(int n) const;
-    void capture(int rows, int bucket, bool mr, bool smp = false, bool solo = false);
+    void capture(int rows, int bucket, bool mr, bool smp = false, bool solo = false, bool st = false);
     void sync_ctl(Card& c, const unsigned* pos0, const unsigned* tok0, const unsigned* nforce);
     void alive() const { MCHECK(!dead, "a card has stopped, the engine cannot go on; restart the process"); }
     void sync_all() { for (auto& x : c) { x.use(); CU(cudaStreamSynchronize(x.s)); } }

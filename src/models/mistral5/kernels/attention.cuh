@@ -27,7 +27,8 @@ template <bool RAW, int SP = 0> struct Attn {       // SP: row = 3 x row of the 
 #if M5_NG == 3
             const int hg = row_ % 3;
             row = row_ / 3, n = p.rows(row), nh = hg ? 5 : 6, qs += (size_t)row * 4096 + (hg ? hg * 5 + 1 : 0) * 256;
-#else
+#elif M5_NG == 2 || M5_NG == 4
+            static_assert(NGRP * 4 == SP_HEADS);
             const int hg = row_ % NGRP;
             row = row_ / NGRP, n = p.rows(row), nh = 4, qs += (size_t)row * 4096 + hg * 4 * 256;
 #endif

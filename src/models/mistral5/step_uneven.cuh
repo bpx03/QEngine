@@ -7,7 +7,7 @@ bool Engine::Impl::pool_uneven(int S, int nl, long long even, bool vram, double 
     const bool set = cfg.kv_uneven == 1;
     KvMap m = set ? kv_map(cfg.kv_blocks) : kv_even();
     if (!cfg.kv_uneven || (set && m.even)) return false;
-    const char* const no = NG != 3 ? "needs 3 cards" : !cfg.kv_ram ? "needs the K/V rows in host RAM (M5_KV=ram, --kv ram)" : !cfg.fp8_act ? "needs rounded activations" :
+    const char* const no = NG != 3 ? ng_pick("needs 3 cards", "", "is not there on 4 cards yet") : !cfg.kv_ram ? "needs the K/V rows in host RAM (M5_KV=ram, --kv ram)" : !cfg.fp8_act ? "needs rounded activations" :
 #ifdef _WIN32
         "is not there on Windows";
 #else
@@ -22,10 +22,10 @@ bool Engine::Impl::pool_uneven(int S, int nl, long long even, bool vram, double 
     const int ctx = c[0].ctx, R = c[0].rows, keep = (cfg.pool ? std::min(S, KV_KEEP_SEQS) : S) * SPG + 1;
     const KvMap was = km;
     KvRoom q;
-    q.nl = nl, q.kvb = (int)c[0].kvb(), q.ixb = (int)c[0].ixb(), q.ctx = ctx, q.win = 2 * KWIN, q.rows = R, q.cache = cfg.kv_cache, q.rsc = !link.host, q.pf = pf != nullptr;
+    q.nl = nl, q.kvb = (int)c[0].kvb(), q.ixb = (int)c[0].ixb(), q.ctx = ctx, q.win = KWIN, q.rows = R, q.cache = cfg.kv_cache, q.rsc = !link.host, q.pf = pf != nullptr;
     q.sb = SLY * (SBYTES + RBYTES), q.keep = keep;
     auto unused = [&](int r) { size_t f = 0, t = 0; c[r].use(); CU(cudaMemGetInfo(&f, &t)); return (long long)f - (long long)((pool_spare(r) + 0.2) * 1073741824.); };   // 0.2 GiB more: here every card is filled up to its reserve, not only one
-    auto rows_of = [&](const KvMap& x, int r) { return (u64)kv_rows_bytes(x, r, ctx, q.win, q.kvb, q.ixb); };
+    auto rows_of = [&](const KvMap& x, int r) { return (u64)kv_rows_bytes(x, r, ctx, q.win, q.kvb, q.ixb, true); };
     int np = kv_pages(cfg.ctx), n = cfg.pool > 0 ? cfg.pool : S * np + 1, card = -1;
     if (cfg.pool < 0) {
         for (int r = 0; r < NG; r++) q.free[r] = unused(r) + (q.rsc ? kv_rsc_bytes(was, R, ctx) : 0) + (q.pf ? (long long)rows_of(was, r) : 0);

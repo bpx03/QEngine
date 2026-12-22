@@ -4,6 +4,9 @@
 // - The tables change on the cards' main stream, in order with the steps: pages can be added while a pass is still running.
 // - Page 0 holds the K/V rows of the spare sequence and is always valid: places of an attention that select nothing read row 0 of the pool. Page 1 is the spare's state.
 constexpr u64 SBYTES = (u64)GHC * GV * GK * 4, RBYTES = (u64)HRING * NCONV * 4;   // of a layer: state, ring of raw projections
+// SLY layers fit a page in every form (kv_split.h): with 8 layers of K/V (without the MTP layer, the smallest page). 2 / 3 / 4 cards: 4.67, 4.98, 5.14 of 5.41 MB. The original mode has the same state and
+// K/V rows, unrounded K/V rows (test) are larger; with K/V in host memory a state page takes `sr` pages of index rows (pool_init)
+static_assert(SLY * (SBYTES + RBYTES) <= (u64)kv_pr(true) * 8 * (KvF<false>::kvb + KvF<false>::ixb) && KvF<true>::kvb >= KvF<false>::kvb, "a page of the pool holds SLY layers of a recurrent state");
 
 constexpr int RAM_SLAB = 64;          // Config::kv_ram: pages of host rows registered at a time
 
@@ -60,6 +63,8 @@ void Engine::Impl::pool_init() {
         }
         even = std::max(npages - SPG * sr - fixed, 0) * (long long)KVPG, vram = npages == most;
         un = pool_uneven(S, nl, even, vram, tok, bound), np = kv_pages(cfg.ctx);
+        MCHECK(!cfg.whole || un || !vram || npages >= np + SPG * sr + fixed, "cannot allocate the whole K/V pool: %d pages fit (%s), a context of %d tokens needs %d", npages, bound.c_str(), cfg.ctx,
+               np + SPG * sr + fixed);
         if (un) {}
         else if (const int fit = (npages - SPG * sr - fixed) * KVPG / 4096 * 4096; fit >= 4096 && npages < np + SPG * sr + fixed) {   // the context gets what is there; the buffers made for a longer one stay
             cfg.ctx = fit, np = kv_pages(fit);
@@ -93,7 +98,7 @@ void Engine::Impl::pool_init() {
         hlen[r] = ram ? npages * kpb : 0, vb[r] = npages * (double)(pb + pr * nl * 4), cb[r] = (double)nl * P * (kb + 8);
         // the pool: an address range of the card mapped in chunks of 2 MB (qe_vmm::Range, as the 27B pool), zeroed; with P2P the other cards read it too.
         // Same bytes as one cudaMalloc; chunks of pages lent to the vision encoder go to the driver and come back (unmap_pages, remap_pages)
-        MCHECK(vr[r].reserve(r, pool, (size_t)2 << 20, "mistral5 pool"), "card %d: cannot reserve %.2f GiB of addresses for the pool (VMM)", r, pool / 1073741824.);
+        MCHECK(vr[r].reserve(dev_of(r), pool, (size_t)2 << 20, "mistral5 pool"), "card %d: cannot reserve %.2f GiB of addresses for the pool (VMM)", r, pool / 1073741824.);
         MCHECK(vr[r].map_upto(pool, k.s, nullptr, link.p2p), "card %d: cannot allocate the pool, %.2f GiB", r, pool / 1073741824.);
         k.used += vr[r].total;
         k.pool = vr[r].base, k.pgt = k.mal<int>((u64)(S + 1) * np, true), k.pb = pb, k.np = np;
@@ -310,7 +315,7 @@ void Engine::give(int seq, const PageSet& p) {
 // In host memory a page of K/V looks as on the cards, card after card. A page of a state is the states of its layers, then of the ring only the three rows that the next token's conv reads.
 struct Engine::Mark {
     cudaEvent_t ev[NG] = {};
-    ~Mark() { for (int r = 0; r < NG; r++) if (ev[r]) cudaSetDevice(r), cudaEventDestroy(ev[r]); }
+    ~Mark() { for (int r = 0; r < NG; r++) if (ev[r]) use_rank(r), cudaEventDestroy(ev[r]); }
 };
 constexpr int RKEEP = 3;
 constexpr u64 RROW = NCONV * 4, SPIECE = SLY * (SBYTES + RKEEP * RROW);   // of a card
@@ -328,6 +333,20 @@ void Engine::snapshot(int seq, const std::array<int, SPG>& to) {
         k.use();
         for (int g = 0; g < SPG; g++) CU(cudaMemcpyAsync(k.spool + to[g] * k.sb, k.spool + e.spages[seq][g] * k.sb, SLY * (SBYTES + RBYTES), cudaMemcpyDeviceToDevice, k.s));
     }
+}
+// Big host copies past the caches: a plain copy reads every line of the target before it writes it, and the memory is the bound (332K tokens back on 3 cards: 51 ms, so 33 ms, with a second thread per
+// card 27 ms, more threads add nothing)
+static void copy_past(char* d, const char* s, size_t n) {
+#if defined(__SSE2__) || defined(_M_X64)
+    const size_t h = std::min(n, (size_t)(-(intptr_t)d & 15));
+    memcpy(d, s, h), d += h, s += h, n -= h;
+    for (; n >= 64; n -= 64, d += 64, s += 64) {
+        const __m128i a = _mm_loadu_si128((const __m128i*)s), b = _mm_loadu_si128((const __m128i*)(s + 16)), c = _mm_loadu_si128((const __m128i*)(s + 32)), e = _mm_loadu_si128((const __m128i*)(s + 48));
+        _mm_stream_si128((__m128i*)d, a), _mm_stream_si128((__m128i*)(d + 16), b), _mm_stream_si128((__m128i*)(d + 32), c), _mm_stream_si128((__m128i*)(d + 48), e);
+    }
+    _mm_sfence();
+#endif
+    memcpy(d, s, n);
 }
 void Engine::move(const std::vector<Move>& v, bool out, const Mark* after) {
     Impl& e = *m;
@@ -367,9 +386,9 @@ void Engine::move(const std::vector<Move>& v, bool out, const Mark* after) {
             if (!k.ram || !x.rows) return;
             const u64 h = k.held(x.rows);
             char *a = host(x), *b = e.hkv[r] + (u64)x.page * k.kpb;
-            for (u64 i = 0; i < nl; i++) if (out) memcpy(a + i * pr * rb, b + i * pr * kb, h * kb); else memcpy(b + i * pr * kb, a + i * pr * rb, h * kb);
+            for (u64 i = 0; i < nl; i++) if (out) copy_past(a + i * pr * rb, b + i * pr * kb, h * kb); else copy_past(b + i * pr * kb, a + i * pr * rb, h * kb);
         };
-        auto cpu = [&](const Move& x, char* st) { kvh(x); char* h = host(x); pieces(x, [&](u64, u64 o, u64 w, u64 n, u64, u64 p) { for (u64 i = 0; i < n; i++) if (out) memcpy(h + o + i * p, st + o + i * p, w); else memcpy(st + o + i * p, h + o + i * p, w); }); };
+        auto cpu = [&](const Move& x, char* st) { char* h = host(x); pieces(x, [&](u64, u64 o, u64 w, u64 n, u64, u64 p) { for (u64 i = 0; i < n; i++) if (out) memcpy(h + o + i * p, st + o + i * p, w); else memcpy(st + o + i * p, h + o + i * p, w); }); };
         auto gpu = [&](const Move& x, char* st) {
             pieces(x, [&](u64 c, u64 o, u64 w, u64 n, u64 q, u64 p) {
                 char* d = (x.rows ? k.pool + x.page * k.pb : k.spool + x.page * k.sb) + c;
@@ -378,6 +397,11 @@ void Engine::move(const std::vector<Move>& v, bool out, const Mark* after) {
             if (!out && k.ram && x.rows) CU(cudaMemsetAsync(e.kmap[r] + (u64)x.page * pr * nl, 0xff, pr * nl * 4, s));   // the rows that came in leave the row caches
         };
         const int n = (int)v.size();
+        std::atomic<int> nkv{0};                         // K/V rows in host memory: this thread after its index rows, and one more beside it
+        auto kvs = [&] { for (int i; (i = nkv++) < n;) kvh(v[i]); };
+        std::thread mate;
+        struct Join { std::thread& t; ~Join() { if (t.joinable()) t.join(); } } join{mate};
+        if (k.ram && n > 1) mate = std::thread(kvs);
         for (int i = 0; i < n + (out ? 1 : 0); i++) {        // two pieces of pinned memory in turn: the card works on one, this thread on the other
             if (out) {
                 if (i < n) { gpu(v[i], e.stage[r][i & 1]); CU(cudaEventRecord(ev[i & 1].v, s)); }
@@ -388,6 +412,7 @@ void Engine::move(const std::vector<Move>& v, bool out, const Mark* after) {
                 CU(cudaEventRecord(ev[i & 1].v, s));
             }
         }
+        kvs();
         if (!out && n) wait(ev[(n - 1) & 1].v);
     });
 }

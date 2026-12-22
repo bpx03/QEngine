@@ -232,7 +232,7 @@ if(WIN32)  # [win] the C API of the DLLs exported (a shared object exports every
   endforeach()
 endif()
 
-# [win] Mistral 5 Nano: qmistral5.dll (3 cards), qmistral5_2.dll (2 cards), its own flags in its directory scope (no fast
+# [win] Mistral 5 Nano: qmistral5.dll (3 cards), qmistral5_2.dll, qmistral5_4.dll (2, 4 cards), its own flags in its directory scope (no fast
 # math); not in `all`. Linux builds it with src/models/mistral5/build.sh
 if(WIN32)
   add_subdirectory(src/models/mistral5)
@@ -250,7 +250,7 @@ enable_testing()
 foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_order_unit pool_order_unit slot_policy_unit kv_disk_unit disk_eager_unit qfn_pp_plan_unit load_drop_unit host_pressure_unit w4_layout_unit
           env_unit graph_oom_unit guard_rule_unit host_budget_unit kv_evict_unit q8_layout_unit disk_tier_plan_unit disk_tier_ram_unit
           ngram_rowcache_unit lk_budget_unit ring_fuzz_unit gemm_tune_key_unit ec_seed_unit qtypes_unit kv_place_unit smem_limit_unit
-          dsv4_vguard_unit dsv4_plan_unit mistral5_layout_unit lookup_host_unit mistral5_lookup_unit mistral5_jobs_summary_unit mistral5_pin_plan_unit)
+          dsv4_vguard_unit dsv4_plan_unit mistral5_layout_unit lookup_host_unit mistral5_lookup_unit mistral5_jobs_summary_unit mistral5_pin_plan_unit mistral5_start_plan_unit)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.cpp)  # the Docker build stage has no tests/
     add_executable(${t} tests/${t}.cpp)
     target_include_directories(${t} PRIVATE src)
@@ -267,16 +267,18 @@ foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_ord
     endif()
   endif()
 endforeach()
-# the same layouts for the Mistral 5 build of two cards (M5_NG=2, build_mistral5_2)
+# the same layouts for the Mistral 5 builds of two and of four cards (M5_NG, build_mistral5_2, build_mistral5_4)
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_layout_unit.cpp)
-  add_executable(mistral5_layout_2c_unit tests/mistral5_layout_unit.cpp)
-  target_include_directories(mistral5_layout_2c_unit PRIVATE src)
-  target_compile_definitions(mistral5_layout_2c_unit PRIVATE M5_NG=2)
-  add_test(NAME mistral5_layout_2c_unit COMMAND mistral5_layout_2c_unit)
+  foreach(ng 2 4)
+    add_executable(mistral5_layout_${ng}c_unit tests/mistral5_layout_unit.cpp)
+    target_include_directories(mistral5_layout_${ng}c_unit PRIVATE src)
+    target_compile_definitions(mistral5_layout_${ng}c_unit PRIVATE M5_NG=${ng})
+    add_test(NAME mistral5_layout_${ng}c_unit COMMAND mistral5_layout_${ng}c_unit)
+  endforeach()
 endif()
 # which card holds a position, the uneven split and its pool [m5-uneven-index]
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_uneven_unit.cpp)
-  foreach(ng 3 2)
+  foreach(ng 3 2 4)
     add_executable(mistral5_uneven_${ng}c_unit tests/mistral5_uneven_unit.cpp)
     target_include_directories(mistral5_uneven_${ng}c_unit PRIVATE src/models/mistral5)
     target_compile_definitions(mistral5_uneven_${ng}c_unit PRIVATE M5_NG=${ng})
@@ -298,7 +300,12 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_events_test.py AND NOT WIN3
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_FOUND)
     add_test(NAME mistral5_events COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_events_test.py)
-    add_custom_target(mistral5_events)   # nothing to build, but CONTRIBUTING.md and the Docker test stage build every ctest name as a target
+    add_test(NAME mistral5_events_4c COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_events_test.py --cards 4)
+    add_test(NAME mistral5_ng_arms COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_ng_arms_test.py)
+    add_test(NAME mistral5_cards_lib COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_cards_lib_test.py)
+    foreach(t mistral5_events mistral5_events_4c mistral5_ng_arms mistral5_cards_lib)
+      add_custom_target(${t})   # nothing to build, but CONTRIBUTING.md and the Docker test stage build every ctest name as a target
+    endforeach()
   endif()
 endif()
 

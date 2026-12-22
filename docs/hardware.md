@@ -70,7 +70,7 @@ How many cards each model runs on:
 | GLM-5.3-Flash | 3 × 24 GB plus about 192 GB of host RAM | tensor parallel |
 | gpt-oss-120B | 3 × 24 GB; compute capability 8.6 (8.9 runs, untested) | all in VRAM |
 | Inkling-2-Mini | 1 × 24 GB, or 2 with GPU P2P; compute capability 8.6 only | all in VRAM |
-| Mistral 5 Nano | 3 × 24 GB, or 2 with the [two-card build](models/mistral-5-nano.md#two-cards) (part of the experts in host RAM); RTX 3000, 4000 and 5000 series (tested on RTX 3090 only) | tensor parallel, all in VRAM (K/V optionally in host RAM) |
+| Mistral 5 Nano | 3 × 24 GB, or 2 with the [two-card build](models/mistral-5-nano.md#two-cards) (part of the experts in host RAM), or 4 × 16 GB and more with the [four-card build](models/mistral-5-nano.md#four-cards) (experimental); RTX 3000, 4000 and 5000 series (I test on RTX 3090 only) | tensor parallel, all in VRAM (K/V optionally in host RAM) |
 
 **Smaller cards** (Flash-Next; measured on my 3090s with all but 12 GB or 8 GB of each card taken by another process
 before the start, November 3, 2026; defaults otherwise, 16 conversation slots; c=1 / c=4: greedy decode of 400-token

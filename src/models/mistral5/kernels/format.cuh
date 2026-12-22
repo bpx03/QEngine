@@ -67,11 +67,18 @@ DI void pairi(unsigned w, unsigned& a, unsigned& b) {   // offset-binary bytes: 
     a = ((w << 2) & 0x03FC03FCu) | 0x3C003C00u;
     b = ((w >> 6) & 0x03FC03FCu) | 0x3C003C00u;
 }
-DI void pair4(unsigned w, unsigned (&a)[4]) {   // half: c0 at 15, 11..9; c1 at 12, 8..6; c2 at 14, 5..3; c3 at 13, 2..0
-    a[0] = w & 0x8E008E00u;
-    a[1] = (w << 3) & 0x8E008E00u;
-    a[2] = ((w << 1) & 0x80008000u) | ((w << 6) & 0x0E000E00u);
-    a[3] = ((w << 2) & 0x80008000u) | ((w << 9) & 0x0E000E00u);
+// MXFP4 codes are nibbles with the sign in bit 3: the prefill takes them four at a time as selectors of prmt (prefill_gemm8.cuh). Here: nibble i of both halves of w to the pair a[i] of fp16
+// values, magnitude at bits 11..9. The sign arrives at bit 12, and adding 7 << 12 carries it to bit 15. The integer pipe is the busy one: ptxas makes integer instructions (LEA) of a multiply-add
+// by a power of two that it knows, so the factors come from gridDim.z, 1 in every launch
+DI void pair4(unsigned w, unsigned (&a)[4]) {            // by column: the halves are two columns of four rows each; pair i: row i of both
+    const unsigned e = w & 0x0f0f0f0fu, o = w & 0xf0f0f0f0u, m = 0x8e008e00u, c = 0x70007000u, z = gridDim.z;
+    a[0] = (e * (z << 9) + c) & m, a[1] = (o * (z << 5) + c) & m, a[2] = (e * (z << 1) + c) & m, a[3] = ((o >> 3) + c) & m;
+}
+// Fragment tiles: a lane's words are the rows g and g + 8, nibble 4 (column bit 0) + 2 (bit 4) + (bit 3). a: fragment of the first 16 columns, d: of the others
+DI void tile4(unsigned x, unsigned y, unsigned (&a)[4], unsigned (&d)[4]) {
+    unsigned p[4], q[4];
+    pair4(x, p), pair4(y, q);
+    a[0] = p[0], a[2] = p[1], d[0] = p[2], d[2] = p[3], a[1] = q[0], a[3] = q[1], d[1] = q[2], d[3] = q[3];
 }
 // Layouts. Fragment order: tiles of 16 rows; a chunk is 8 blocks of 32 values, its scales follow it. Row order
 // (INT8): tiles of 4 rows, then 4 bf16 steps per group; bf16 rows are plain row-major.

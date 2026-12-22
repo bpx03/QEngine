@@ -5,7 +5,7 @@ import re
 from content_markers import OUT_MARK, mark, unmark
 from core.runtime import diag, diag_dump
 from formats.base import ChatFormat
-from formats.tools import _tool_props, coerce_tool_arg
+from formats.tools import _tool_props, coerce_tool_arg, open_tag_nogt
 
 
 class Parser:
@@ -140,6 +140,11 @@ _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 # as many <parameter= as </parameter> and as parsed values, so no tag in it is quoted text or a value left open.
 _TC_CLOSE_BROKEN = re.compile(r"(?<=\n)</parameter>(\s*</?([a-z_]*)\s*)\Z")
 _TC_CLOSERS = ("function", "tool_call", "parameter")
+# [tc-quoted] what may stand in front of the '<function=NAME>' of a call inside its block: nothing, or a broken start of the same tag
+# ("<function=edit" + newline, then the whole one). Behind anything else it is text that a value of a call in an unreadable form
+# quotes (a file about tool calls), and running it would run the example. Plain words too: of 535 real blocks in our dumps 519 had a
+# readable tag, none of them with words in front, and broken heads look like words ("bash>", "function=read_file>", "cat> /a/b")
+_TC_HEAD = re.compile(r"\s*(?:<function=([^<>\s]*)\s*)?")
 
 
 def _repair_param_tags(body, props, have):
@@ -176,24 +181,39 @@ def _repair_close_tag(body, props=None):
     return cut, m.group(1)
 
 
+def call_blocks(text):
+    """The bodies of a reply's <tool_call> blocks, an open one at the end included."""
+    if OUT_MARK in text:  # from Parser: only the real <tool_call> / </tool_call> tokens delimit a call
+        return [unmark(b) for b in re.findall(re.escape(mark("<tool_call>")) + "(.*?)(?:" + re.escape(mark("</tool_call>")) + "|$)", text, re.S)]
+    return [unmark(b) for b in re.findall(r"<tool_call>(.*?)(?:</tool_call>|$)", text, re.S)]  # (L5 escapes)
+
+
+def whole_tag(block):
+    """The match (name, rest) of the whole '<function=NAME>' that opens a block, None without one or when it is quoted (_TC_HEAD)."""
+    m = re.search(r"<function=([^<>\n]+)>(.*)", block, re.S)
+    head = m and _TC_HEAD.fullmatch(block, 0, m.start())
+    return m if head and head.group(1) in (None, "", m.group(1).strip()) else None
+
+
 def parse_calls(text, tools, ended=False):
     """Qwen / Hermes XML tool calls of a reply's tool text: <tool_call><function=NAME><parameter=KEY>VALUE</parameter>...</function></tool_call>
     ended: the model ended the reply itself (Job.model_ended); only then a broken closer is repaired."""
     schemas = _tool_props(tools)  # name -> properties of its parameter schema (None: the schema lists none)
     calls = []
-    if OUT_MARK in text:  # from Parser: only the real <tool_call> / </tool_call> tokens delimit a call
-        blocks = [unmark(b) for b in re.findall(re.escape(mark("<tool_call>")) + "(.*?)(?:" +
-                                                re.escape(mark("</tool_call>")) + "|$)", text, re.S)]
-    else:
-        blocks = [unmark(b) for b in re.findall(r"<tool_call>(.*?)(?:</tool_call>|$)", text, re.S)]  # (L5 escapes)
-    for block in blocks:
-        m = re.search(r"<function=([^>\n]+)>(.*)", block, re.S)
-        if not m:
-            continue
+    for block in call_blocks(text):
+        m = open_tag_nogt(block)
+        if m and m[0] in schemas:  # (a tool of the request; its arguments are read as those of any other call)
+            name, body = m
+            diag("TOOL_OPEN_REPAIRED", f"{name}: '<function=NAME' without its '>' read as '<function=NAME>'")
+        else:
+            m = whole_tag(block)
+            if not m:  # none, or quoted by a value: never run that
+                diag("TOOL_NO_CALL", f"a <tool_call> block without a readable call ({len(block)} chars): starts {block[:80]!r}")
+                continue
+            name, body = m.group(1).strip(), m.group(2)
         # the body ends at the LAST </function> and a value at a </parameter> followed by the next parameter or the
         # end of the body: a value that quotes </parameter> / </function> (a file with a chat template or this
         # server's source) is not cut there (review L6)
-        name, body = m.group(1).strip(), m.group(2)
         k = body.rfind("</function>")
         quoted = k >= 0 and body[k + len("</function>"):].strip()  # text after it: that </function> is part of a value
         body = body[:k] if k >= 0 else body

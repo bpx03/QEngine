@@ -87,7 +87,14 @@ void Engine::check(const std::string& dump, bool iso, const std::vector<int>& sp
             const int* r = (const int*)ref(b, "index_sel") + t * K;
             std::set<int> x, y;
             for (int i = 0; i < K; i++) if (r[i] >= 0) x.insert(r[i]);
-            if (cap > e.cfg.topk) {
+            if (cap > e.cfg.topk && topk_on(e.c[0])) {
+                std::vector<float> s;
+                std::vector<int> v;
+                topk_read(e.c, 0, t + 1, cap, s, v);
+                y.insert(v.begin(), v.end());
+                const float* sr = ref(b, "index_score") + (size_t)t * T;
+                for (int i = 0; i <= t; i++) w.score.add(s[i], sr[i]);
+            } else if (cap > e.cfg.topk) {
                 const auto v = get(0, e.c[0].sel, n * 4), s = get(0, e.c[0].isc, (t + 1) * 4);
                 y.insert((const int*)v.data(), (const int*)v.data() + n);
                 const float* sr = ref(b, "index_score") + (size_t)t * T;
@@ -141,6 +148,7 @@ void Engine::check(const std::string& dump, bool iso, const std::vector<int>& sp
             if (q) for (size_t i = 0; i < s.size(); i++) err.add(s[i], q[(size_t)at * H + i]);
             return s;
         };
+        pf.need_part();                                  // probe reads the shared expert's fp32 sums
         pf.lane_min = 16;
         for (int b = 0; b < nb; b++) {
             const Block& k = e.blocks[b];
@@ -148,6 +156,7 @@ void Engine::check(const std::string& dump, bool iso, const std::vector<int>& sp
             int at = 0;
             for (int len : split) {
                 pf.start(len, ids.data() + at, at, 0);
+                pf.latepk = false;                       // every lane goes alone here: nobody would fetch the packets that lane 0 leaves for later (coll)
                 for (const PfLane& n : pf.lanes()) {
                     const float *q = b ? ref(b - 1, "streams") : nullptr, *em = (const float*)st.get("emb").data;
                     auto row0 = [&](int r) { return n.pos + pf.lo(n.T, r); };
@@ -264,7 +273,19 @@ bool Engine::check_select() {
     const int cap = e.bucket(e.pos), n = e.pos;
     bool ok = true;
     if (cap <= e.cfg.topk) { printf("selection: every row is attended to\n"); return true; }
-    for (const Card& k : e.c) for (int r = 0; r < e.cfg.seqs; r++) {
+    if (topk_on(e.c[0])) for (int r = 0; r < e.cfg.seqs; r++) {
+        std::vector<float> s;
+        std::vector<int> a, id(n);
+        topk_read(e.c, r, n, cap, s, a);
+        std::iota(id.begin(), id.end(), 0);
+        std::stable_sort(id.begin(), id.end(), [&](int x, int y) { return s[x] > s[y]; });
+        id.resize(std::min(n, e.cfg.topk));
+        std::sort(id.begin(), id.end());
+        const bool same = a == id;
+        printf("selection, all cards, row %d: %zu of %d rows, %s\n", r, a.size(), n, same ? "equal to the host's" : "DIFFERENT from the host's");
+        ok &= same;
+    }
+    else for (const Card& k : e.c) for (int r = 0; r < e.cfg.seqs; r++) {
         k.use();
         std::vector<float> s(n);
         const int K = std::min(n, e.cfg.topk);

@@ -79,18 +79,19 @@ def cards(facts, settings):
         ids = [int(x) for x in re.findall(r"\d+", explicit)]
         by_id = {g["id"]: g for g in gpus}
         base = [by_id[i] for i in ids if i in by_id]     # in the order given, as the launcher (its first = 1-card GPU)
-        three = base
+        three = four = base
         note = "Cards chosen in Settings: %s" % ", ".join(str(i) for i in ids)
     else:
         base = [g for g in usable if not g["display"]]
-        three = base
+        three = four = base
         if not base and usable:
             base = list(usable)      # every card drives a display: it is shared with the desktop
-            three = base
+            three = four = base
             note = "Your card also drives your screen; Windows keeps about 1-2 GB of it for the desktop."
-        elif len(base) < 3 and settings.get("allowDisplayCard"):
-            three = usable[:3]
-    return {"all": gpus, "usable": usable, "base": base, "three": three, "note": note}
+        elif settings.get("allowDisplayCard"):
+            three = usable[:3] if len(base) < 3 else base
+            four = usable[:4] if len(base) < 4 else base
+    return {"all": gpus, "usable": usable, "base": base, "three": three, "four": four, "note": note}
 
 
 def checks(facts, settings, catalog):
@@ -237,7 +238,7 @@ def blockers(facts, catalog):
 def _fit(setup, plan, ram, reserve):
     """List of reasons this setup does not fit (empty = fits), and the cards it would use."""
     n = setup["cards"]
-    pool = plan["three"] if n >= 3 else plan["base"]
+    pool = plan["four"] if n >= 4 else plan["three"] if n == 3 else plan["base"]
     use = pool[:n]
     why = []
     if len(use) < n:
@@ -306,7 +307,8 @@ def evaluate(facts, settings, catalog, states):
             # the setup with as many cards as this machine uses comes first (1-card numbers on a 1-card machine),
             # then the list order; the rest go under "Also"
             n_here = len(plan["three"]) if len(plan["three"]) >= 3 else len(plan["base"])
-            enabled.sort(key=lambda x: (x["cards"] != n_here, m["setups"].index(x)))
+            # (an experimental setup never goes before one that was tested)
+            enabled.sort(key=lambda x: (bool(x.get("experimental")), x["cards"] != n_here, m["setups"].index(x)))
             su = enabled[0]
             e["runnable"] = True
             e["setup"] = _setup_out(su, cardnames)

@@ -5,12 +5,15 @@
 #include "kv_pool.h"
 
 namespace m5 {
-inline long long kv_rstr(const KvMap& m, int ctx) { return (long long)m.most(ctx) / 8 * 48; }   // bytes of a peer's scores of a row
+inline long long kv_rstr(const KvMap& m, int ctx) { return std::max((long long)m.most(ctx) / 8 * 48, 16384ll); }   // bytes of a peer's scores of a row, or of its counts (SelectG::bytes)
 inline long long kv_rsc_bytes(const KvMap& m, int rows, int ctx) { return (NG - 1) * rows * kv_rstr(m, ctx); }   // Card::rsc
-inline long long kv_rows_bytes(const KvMap& m, int card, int ctx, int win, int kvb, int ixb) {   // PfCard::rows; win: positions of the K/V rows in it
-    long long n = 0;
-    for (int g = 0; g < NG; g++) if (g != card) n += (long long)kv_ring(m, kv_turn(g), std::min(ctx, win)) * kvb + (long long)kv_ring(m, kv_turn(g), ctx) * ixb;
-    return n;
+inline long long kv_rows_bytes(const KvMap& m, int card, int ctx, int win, int kvb, int ixb, bool ram) {   // PfCard::rows; win: positions of the K/V rows in it; ram: with those of the card itself, in all contexts
+    long long n = 0, kv = 0;
+    for (int g = 0; g < NG; g++) {
+        if (g != card || ram) kv += (long long)kv_ring(m, kv_turn(g), std::min(ctx, win)) * kvb;
+        if (g != card) n += (long long)kv_ring(m, kv_turn(g), ctx) * ixb;
+    }
+    return n + (ram ? std::max(kv, (long long)kv_ring(m, kv_turn(card), ctx) * kvb) : kv);
 }
 inline int kv_cache_rows(const KvMap& m, int card, int rows) { return std::max(256, (int)((long long)rows * m.h[kv_turn(card)] * NG / KVBP)); }   // rows: a card's with the equal split
 
@@ -22,7 +25,7 @@ struct KvRoom {                        // what a card has for the pool and all t
     static constexpr long long SLACK = 8 << 20;   // allocations and the pool's chunks are whole pieces of 2 MB
     long long page(const KvMap& m, int r) const { return (long long)m.pr(kv_turn(r)) * nl * ixb; }        // index rows of a page
     long long beside(const KvMap& m, int r) const {
-        return (long long)kv_cache_rows(m, r, cache) * nl * (kvb + 8) + (rsc ? kv_rsc_bytes(m, rows, ctx) : 0) + (pf ? kv_rows_bytes(m, r, ctx, win, kvb, ixb) : 0) + keep * sb + SLACK;
+        return (long long)kv_cache_rows(m, r, cache) * nl * (kvb + 8) + (rsc ? kv_rsc_bytes(m, rows, ctx) : 0) + (pf ? kv_rows_bytes(m, r, ctx, win, kvb, ixb, true) : 0) + keep * sb + SLACK;
     }
     int pages(const KvMap& m, int r) const { return (int)std::clamp((free[r] - beside(m, r)) / (page(m, r) + (long long)m.pr(kv_turn(r)) * nl * 4), 0ll, 1ll << 24); }   // + the map of the row cache
     int pages(const KvMap& m, int* card = nullptr) const {
@@ -47,11 +50,14 @@ struct KvRoom {                        // what a card has for the pool and all t
         }
         return kv_map(bh);
     }
+    static constexpr int GRAIN = ng_pick(1, 1, 4);         // blocks by which the shares differ: 4 cards have 333,375 splits block by block, 4,495 in steps of four
     template <class F> static void each(const F& f) {      // every split with a block for each card
         int h[NG];
         if constexpr (NG == 2) { for (h[0] = 1; h[0] < KVBP; h[0]++) h[1] = KVBP - h[0], f(h); }
-        else for (h[0] = 1; h[0] < KVBP - 1; h[0]++) for (h[1] = 1; h[0] + h[1] < KVBP; h[1]++) h[2] = KVBP - h[0] - h[1], f(h);
+        else if constexpr (NG == 3) { for (h[0] = 1; h[0] < KVBP - 1; h[0]++) for (h[1] = 1; h[0] + h[1] < KVBP; h[1]++) h[2] = KVBP - h[0] - h[1], f(h); }
+        else for (h[0] = GRAIN; h[0] < KVBP; h[0] += GRAIN) for (h[1] = GRAIN; h[0] + h[1] < KVBP; h[1] += GRAIN) for (h[2] = GRAIN; h[0] + h[1] + h[2] < KVBP; h[2] += GRAIN) h[3] = KVBP - h[0] - h[1] - h[2], f(h);
     }
+    static_assert(NG <= 4 && KVBP % GRAIN == 0);
 };
 constexpr double KV_UNEVEN_GAIN = 1.25;   // M5_KV_SPLIT=auto leaves the equal split for a pool at least so many times as large
 constexpr int KV_KEEP_SEQS = 12;          // conversations whose states have their place beside the pages of an uneven split; more take theirs from the pages' room

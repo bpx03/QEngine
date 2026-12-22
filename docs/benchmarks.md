@@ -38,7 +38,8 @@ Single-stream decode (one conversation), prefill and quality of every model:
 
 Measured on one machine (3× RTX 3090, 24 GB, PCIe 4.0 x16, GPU P2P on), the QEngine 1.5.0 release-candidate builds
 with their default settings and the club-3090 benchmark tools (November 19, 2026); Qwen4-35B-A3B: A-KF decode with the 2.4.0 release build and its DFlash2 drafter (December 15, 2026), A-INT6 decode with the 1.7.3 build (December 6, 2026), B decode with the 1.7.2 build (December 5, 2026), A prefill with the 1.7.0 pre-release build (December 4, 2026), A-KF prefill with the 1.7.3 candidate build (December 6, 2026); Flash-Next decode with the 2.4.0 release build, 3 cards (December 15, 2026); DeepSeek-V4.1-Flash with a 2.5.0 pre-release build (December 18, 2026; its KL: a separate quantization harness, not the engine); Inkling-2-Mini with the 1.6.0
-release build (November 26, 2026; its KL: a development build, November 25, 2026).
+release build (November 26, 2026; its KL: a development build, November 25, 2026); Mistral 5 Nano with 2.6.0 (December 21, 2026). Since 2.6.2 Mistral 5 Nano
+reads prompts faster than the table shows, and long conversations are much faster ([numbers](models/mistral-5-nano.md#long-conversations)).
 
 Qwen4-35B-A3B on three cards: 956 / 2,123 tok/s in total at 4 / 16 streams; one stream alone 459 tok/s, or 551 with
 `QE_REPLICAS=0` ([details](models/qwen4-35b-a3b.md#three-cards-mixed-replicas)).

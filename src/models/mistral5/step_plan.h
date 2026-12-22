@@ -55,6 +55,31 @@ struct BatchCosts {
     }
 };
 
+// One conversation (Engine::round): ms of a step by its rows and of a pass of the chain, and the tokens per ms that a further row has to beat. The table is a short conversation's; what the
+// history adds is a line in its length. Both are first values: `cost` / `pc` are the running ratios of measured to expected time, so what one length taught holds for the others
+constexpr int RCOST = 8;                                   // rows of a step at most (MTPR)
+static const float ROUND_MS[2][RCOST] = {{2.57f, 3.41f, 3.67f, 4.12f, 4.60f, 5.04f, 5.45f, 5.88f}, {3.30f, 4.21f, 4.44f, 4.86f, 5.29f, 5.72f, 6.14f, 6.54f}};   // GDP INT8, bf16 (measured)
+struct RoundCosts {
+    const float* table; float cost[RCOST], pc = 1.f, tok = 0.f, ms = 0.f;   // tok, ms: running sums of the last rounds, their ratio is the present speed
+    explicit RoundCosts(bool gdp8) : table(ROUND_MS[!gdp8]) { for (float& x : cost) x = 1.f; }
+    float base(int rows, int pos) const { return table[rows - 1] + (pos < 2048 ? 0.f : 0.22f + 0.0005e-3f * pos); }   // the selection, and one scan for all rows
+    float step(int rows, int pos) const { return base(rows, pos) * cost[rows - 1]; }
+    float pass() const { return 0.2f * pc; }
+    float rate(int pos) const { return ms > 0.f ? tok / ms : 1.6f / (step(1, pos) + pass()); }
+    static void learn(float& r, float x, float w) { r += w * (std::min(x, 1.5f * r) - r); }   // an outlier (a graph captured, a prompt's piece in front) counts little
+    void stepped(int rows, int pos, double t) {
+        float& c = cost[rows - 1];
+        learn(c, (float)t / base(rows, pos), 0.05f);
+        for (float& x : cost) if (&x != &c) x += 0.01f * (c - x);   // sizes that are not in use follow, so that one that was slow once is tried again
+    }
+    void passed(double t) { learn(pc, (float)t / 0.2f, 0.05f); }
+    void round(int tokens, int rows, int pos, double t) {
+        if (t > 3 * (step(rows, pos) + 3 * pass())) return;
+        tok += 0.03f * (tokens - tok), ms += 0.03f * ((float)t - ms);
+        if (ms < 0.05f * t) tok = tokens, ms = (float)t;      // the first one
+    }
+};
+
 struct Places { int n = 0; std::vector<int> at; };       // places of a step with its gaps, 0: they do not fit; the first place of every sequence
 
 inline bool pack_rows(const std::vector<int>& size, const std::vector<int>& order, size_t k, std::vector<int>& room, std::vector<int>& group, std::set<std::pair<size_t, std::vector<int>>>& failed) {
@@ -151,6 +176,14 @@ inline void lk_after(LkSeq& s, int drafts, int emitted) {
         s.p += 0.2f * ((float)acc / std::max(acc + miss, 1) - s.p);
     }
     s.n = 0;
+}
+
+// Where card h's share of n tokens starts that select over the cards, the first of them at position pos: equal shares, groups of pg positions stay whole. A lane gives a card up to 2 rows more
+// than its share for every conversation in it (the rest of the division, a group that stays whole): SEL_SPARE
+constexpr int SEL_SPARE = 2 * MAXR;
+inline int sel_part(int n, int pos, int h, int pg, int cards) {
+    const int t = (int)((long long)n * h / cards);
+    return h ? std::min(n, t + (pos + t) % pg) : t;
 }
 
 }  // namespace m5

@@ -1,7 +1,8 @@
 // Exchanges between the cards: tagged words stored straight into every peer's receive buffer, the receiver polls its own
 // memory. Main all-reduce with the stream write and reads in its tail; step begin. Piece of kernels.cuh.
 constexpr int NSL = 4;             // receive slots of a kind, used in turn
-constexpr int GW = NG == 3 ? 143 : 214, LW = LAT / 3;   // words of the router gather and of the latent all-reduce
+constexpr int GW = (RTRM + LATR_C + 2) / 3, LW = LAT / 3;   // words of the router gather and of the latent all-reduce
+static_assert(GW * 3 <= RDS + 4 && LW * 3 == LAT, "the gather reads a row of yrd in words of three");
 constexpr u64 RB0 = 0, RB1 = (u64)NSL * NG * ARW * 16, RB2 = RB1 + (u64)NSL * NG * GW * 16, RB3 = RB2 + (u64)NSL * NG * LW * 16, RBT = RB3 + 5 * NG * 16;   // RB3: head, two slots and three of head_sample.cuh
 DI void stw(void* p, unsigned a, unsigned b, unsigned c, unsigned d) {
     asm volatile("st.volatile.global.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(p), "r"(a), "r"(b), "r"(c), "r"(d) : "memory");
@@ -55,6 +56,38 @@ template <class F> DI void poll1(uint4& a, const void* pa, const F& ok) {   // 2
     for (a = ldw(pa); !ok(a); a = ldw(pa)) if ((++it & 4095u) == 0 && gtimer() - t0 > WAIT_NS) __trap();
 }
 #endif
+// The words of all peers in one go, for any number of them (4 cards: three). a: may hold loads that are under way already (asked: true), as poll2's callers do
+template <int N, class F> DI void polln(uint4 (&a)[N], const char* const (&p)[N], const F& ok, bool asked = false) {
+    const u64 t0 = gtimer();
+    unsigned it = 0;
+    if (!asked)
+#pragma unroll
+        for (int i = 0; i < N; i++) a[i] = ldw(p[i]);
+    for (;;) {
+        bool all = true;
+#pragma unroll
+        for (int i = 0; i < N; i++) if (!ok(a[i])) all = false, a[i] = ldw(p[i]);
+        if (all) break;
+        if ((++it & 4095u) == 0 && gtimer() - t0 > WAIT_NS) __trap();
+    }
+}
+// The word of card g among those of the peers (y[i]: of peer(rank, i)), for a g that the compiler knows: a choice between two of them. An index that depends on the card would put y on the stack
+template <int N> DI uint4 of_card(const uint4 (&y)[N], int g, int rank) {
+    const uint4 a = y[g ? g - 1 : 0], b = y[g < N ? g : N - 1];
+    return rank < g ? a : b;
+}
+#if M5_NG == 4
+// The peers' words {3 fp32, tag} of one exchange, polled together: one after the other (ex_recv) they are three trips to L2, without P2P three over PCIe. ex_take before the loop over the cards,
+// ex_of in it, for g != rank
+struct ExIn { uint4 y[3]; };
+DI ExIn ex_take(const Ex& e, int row, int words, int w, unsigned tag) {
+    ExIn x;
+    const char* p = e.rd + row * RBT + (size_t)(e.slot * NG) * words * 16 + w * 16;
+    polln<3>(x.y, {p + (size_t)peer(e.rank, 0) * words * 16, p + (size_t)peer(e.rank, 1) * words * 16, p + (size_t)peer(e.rank, 2) * words * 16}, [&](const uint4& z) { return z.w == tag; });
+    return x;
+}
+DI float3 ex_of(const ExIn& x, int g, int rank) { const uint4 z = of_card(x.y, g, rank); return make_float3(__uint_as_float(z.x), __uint_as_float(z.y), __uint_as_float(z.z)); }
+#endif
 // All-reduce of 3,072 partials (np sums at p0, RS apart, and p1; ps: from row to row of the step) + write into the 3 streams + up to two reads. A 16-byte word carries 5 values
 // of 24 bits (fp32 rounded to a 15-bit mantissa) and an 8-bit tag (ar_tag). A receive slot is rewritten every NSL-th exchange. Every card sums the same rounded values in card
 // order: the streams stay bitwise equal on the cards.
@@ -68,7 +101,7 @@ struct Ar {
     DI void run(int blk, int row, u64* pr) const {
         const int w = blk * WPB * 32 + threadIdx.x;
         if (threadIdx.x >= WPB * 32 || w >= ARW) return;
-        body(w, row, pr);
+        body<true>(w, row, pr);
     }
     template <bool BOTH = false> DI void body(int w, int row, u64* pr) const {     // record w of a row; called by whole warps
         const bool in = w < Hc::NW;
@@ -93,12 +126,14 @@ struct Ar {
             }
             PMARK(pr, 2);
             if (in) Hc::get(R, r, w);   // in flight while the peers' words travel
-            uint4 y[2] = {};
+            uint4 y[ng_pick(2, 2, 3)] = {};              // the peers' words (2 cards: one of the two places is not used)
             if (BOTH && in) {
                 const char* q = p.e.rd + base + ((size_t)p.e.slot * NG * ARW + w) * 16;
 #if M5_NG == 3
                 poll2(y[0], y[1], q + peer(p.e.rank, 0) * ARW * 16, q + peer(p.e.rank, 1) * ARW * 16, [&](const uint4& z) { return (z.w >> 24) == tag; });
-#else
+#elif M5_NG == 4
+                polln<3>(y, {q + peer(p.e.rank, 0) * ARW * 16, q + peer(p.e.rank, 1) * ARW * 16, q + peer(p.e.rank, 2) * ARW * 16}, [&](const uint4& z) { return (z.w >> 24) == tag; });
+#elif M5_NG == 2
                 poll1(y[0], q + peer(p.e.rank, 0) * ARW * 16, [&](const uint4& z) { return (z.w >> 24) == tag; });
 #endif
             }
@@ -112,7 +147,11 @@ struct Ar {
                     const u64 t0 = gtimer();
                     unsigned it = 0;
                     uint4 x;
+#if M5_NG == 4
+                    if (BOTH) x = of_card(y, g, p.e.rank);
+#elif M5_NG == 2 || M5_NG == 3
                     if (BOTH) x = g == peer(p.e.rank, 0) ? y[0] : y[1];
+#endif
                     else for (;;) {
                         x = ldw(q);
                         if ((x.w >> 24) == tag) break;
@@ -157,6 +196,7 @@ struct Begin {
         const int w = blk * Ar::WPB * 32 + threadIdx.x;
         if (threadIdx.x >= Ar::WPB * 32 || w >= ARW) return;
         if (tag && w == 0 && row == 0) ctl->step += 1u;       // nothing in this launch reads the tag
+        if (tag && w < SPG) ctl->rst[w][row] = ctl->st[w][ctl->seq[row]];
         float r[3][ARV] = {};
         if (w < Hc::NW) {
             const bf16* e = emb_row(emb, (int)ctl->tok[row]) + ARV * w;

@@ -255,7 +255,7 @@ For a file on your computer, put `data:image/jpeg;base64,...` in `url`.
 
 ### Activation steering
 
-Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash and Inkling-2-Mini can steer the model with control vectors in the llama.cpp
+Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Inkling-2-Mini and Mistral 5 Nano can steer the model with control vectors in the llama.cpp
 control-vector GGUF format (plus a JSON sidecar), in `add` or `project` mode, chosen per request with a `steering`
 field (`"ablate": true / false` is an alias of `"steering": true / false`). DeepSeek-V4.1-Flash, GLM-5.3-Flash and Inkling-2-Mini also take a single
 direction for all layers (sidecar `"dir": "shared"`) and project it out of every attention and MoE output. QEngine ships one vector for

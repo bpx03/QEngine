@@ -16,6 +16,7 @@
 // "B <n>" for every call (n banned ids, 0: cleared).
 // -DMOCK_BIAS adds qe_logit_bias ([logit-bias]): a banned script token (<= -100) is skipped, the script goes on with its next
 // one; the log gets "J <n> <id>:<value> ..." (the first 8 entries) for every call.
+// -DMOCK_STEER adds the steering calls (TIER 10) with one vector "v" ([m5-steer2]).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -243,6 +244,20 @@ int qe_can_admit(void* e, int n) { return n <= ((Mock*)e)->max_t && !getenv("QE_
 void qe_set_limit(void* e, int slot, int tokens) { (void)slot; ((Mock*)e)->limit = tokens; }
 double qe_warmup(void* e, int modes) { (void)e, (void)modes; return 0.0; }
 void qe_reset(void* e) { ((Mock*)e)->nseq = 0; }
+#endif
+
+#ifdef MOCK_STEER
+// one steering vector "v" (TIER 10); a scale that is not finite is refused as the engines do, and 13 for a refusal that the server cannot foresee
+int qe_set_steering_ex(void* e, int vec, float scale, int mode, int lo, int hi) {
+    (void)e, (void)mode, (void)lo, (void)hi;
+    return vec < -2 || vec > 0 || scale != scale || scale - scale != 0.f || scale == 13.f ? -1 : 0;
+}
+int qe_set_steering(void* e, int vec, float scale) { return qe_set_steering_ex(e, vec, scale, -1, -1, -1); }
+const char* qe_steer_info(void* e) {
+    (void)e;
+    return "{\"default\": null, \"dropped\": [], \"vectors\": [{\"name\": \"v\", \"mode\": \"project\", \"layers\": [0, 3], \"scale\": 1, \"file_layers\": [0, 3], "
+           "\"modes\": {\"add\": {\"layers\": [0, 3], \"scale\": 1}, \"project\": {\"layers\": [0, 3], \"scale\": 1}}, \"description\": \"\", \"intended\": \"\", \"file\": \"v.gguf\"}]}";
+}
 #endif
 
 #ifdef MOCK_BIAS

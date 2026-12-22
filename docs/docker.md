@@ -85,8 +85,8 @@ There are two ways to allow it:
 
 | tag | what it is |
 |---|---|
-| `latest`, `2.6.1` | the current release, text only |
-| `vision`, `2.6.1-vision` | the current release with the image encoder (`--vision 1`) |
+| `latest`, `2.6.2` | the current release, text only |
+| `vision`, `2.6.2-vision` | the current release with the image encoder (`--vision 1`) |
 
 Earlier releases stay available under their version tags. Each tag below also exists with `-vision` at the end:
 

@@ -15,7 +15,9 @@
 // outputs before the merge into its 4 mHC streams), add on the MLP / MoE write, so each stream gets post_k * s * v;
 // Inkling-2-Mini, src/inkling: "layers" are the 48 layer visits (24 layers, 6-17 run 3 passes), project removes v from
 // both residual writes of every visit (attention / MoE output after its post conv, before the residual and the block
-// states take it; the embedding is not projected), add on the MoE write).
+// states take it; the embedding is not projected), add on the MoE write; Mistral 5 Nano, src/models/mistral5: "layers" are
+// its 40 blocks, project removes v from both writes of a block (mixer and FFN output, before the three streams take
+// them; not the embedding), add on the block's last write).
 //
 // Two file forms: per-layer (sidecar "dir": "per-layer" or absent; tensors direction.<L> for contiguous layers) and
 // shared ("dir": "shared": exactly one tensor, whatever its index, controlvector.layer_count 1; the one direction
@@ -258,8 +260,9 @@ inline const Json* get(const Json& j, const std::string& k) { return j.type == J
 // spec: "<file.gguf>[:<scale>]" (QE_STEER; the scale overrides the sidecar's, as llama.cpp --control-vector-scaled);
 // meta: sidecar path (QE_STEER_META) or empty (<stem>.json, else <file>.json); model_dir: the checkpoint (its
 // config.json and directory name are checked against the sidecar)
+// layer_note: what a layer of a vector is, where an engine counts them otherwise than the model's own files (Mistral 5)
 inline SteerSpec steer_load(const std::string& spec_in, const std::string& meta_in, int hidden, int layers,
-                            const std::string& model_dir) {
+                            const std::string& model_dir, const std::string& layer_note = "") {
     using namespace steer_detail;
     SteerSpec r;
     std::string spec = spec_in;
@@ -338,6 +341,11 @@ inline SteerSpec steer_load(const std::string& spec_in, const std::string& meta_
                                      "' is not supported (\"per-layer\" or \"shared\": one direction for every layer)");
         r.shared = d && d->str == "shared";
     }
+    auto beyond = [&](const std::string& what) {  // layers that the engine does not have, and it says how it counts them
+        if (!layer_note.empty())
+            throw std::runtime_error("steering: " + spec + ": " + what + ", but the layers of a vector are 0.." + std::to_string(layers - 1) +
+                                     " here: " + layer_note);
+    };
     // checkpoint identity: hidden size, layer count, model name
     auto mismatch = [&](const std::string& what) {
         throw std::runtime_error("steering: " + spec + " was measured on another checkpoint (" + what +
@@ -426,6 +434,7 @@ inline SteerSpec steer_load(const std::string& spec_in, const std::string& meta_
     // the file's layers: contiguous, within the checkpoint, layer_count = their number
     r.flo = dirs.begin()->first;
     r.fhi = dirs.rbegin()->first;
+    if (r.fhi >= layers) beyond("it has a direction." + std::to_string(r.fhi));
     if (r.fhi >= layers) mismatch("direction." + std::to_string(r.fhi) + ", this checkpoint has layers 0.." + std::to_string(layers - 1));
     for (int L = r.flo; L <= r.fhi; L++)
         if (!dirs.count(L)) throw std::runtime_error("steering: " + spec + ": layers not contiguous (direction." + std::to_string(L) +
@@ -462,6 +471,7 @@ inline SteerSpec steer_load(const std::string& spec_in, const std::string& meta_
             d.hi = (int)(*lr)[1].i();
             if (d.lo < 0 || d.hi < d.lo)
                 throw std::runtime_error("steering: " + where + ": layer_range [" + std::to_string(d.lo) + ", " + std::to_string(d.hi) + "] is empty");
+            if (d.hi >= layers) beyond("layer_range ends at " + std::to_string(d.hi));
             if (d.hi >= layers) mismatch("layer_range ends at " + std::to_string(d.hi) + ", this checkpoint has layers 0.." + std::to_string(layers - 1));
             if (d.lo < r.flo || d.hi > r.fhi)
                 throw std::runtime_error("steering: " + where + ": layer_range [" + std::to_string(d.lo) + ", " + std::to_string(d.hi) +
@@ -528,7 +538,8 @@ inline void steer_drop(const std::string& file, const std::string& why) {
     steer_dropped().push_back({file, why});
     fprintf(stderr, "[steering] WARN: %s not loaded: %s (the server runs without it)\n", file.c_str(), why.c_str());
 }
-inline std::vector<SteerSpec> steer_load_env(int hidden, int layers, const std::string& model_dir, int* def) {
+inline std::vector<SteerSpec> steer_load_env(int hidden, int layers, const std::string& model_dir, int* def,
+                                             const std::string& layer_note = "") {
     std::vector<SteerSpec> v;
     *def = -1;
     steer_dropped().clear();
@@ -536,7 +547,7 @@ inline std::vector<SteerSpec> steer_load_env(int hidden, int layers, const std::
     const char* dir = env_str("QE_STEER_DIR");
     auto load = [&](const std::string& spec, const std::string& meta) {
         try {
-            SteerSpec x = steer_load(spec, meta, hidden, layers, model_dir);
+            SteerSpec x = steer_load(spec, meta, hidden, layers, model_dir, layer_note);
             for (auto& y : v)
                 if (y.name == x.name) throw std::runtime_error("steering: two vectors named '" + x.name + "': " + y.file + " and " + x.file);
             v.push_back(std::move(x));
@@ -546,7 +557,7 @@ inline std::vector<SteerSpec> steer_load_env(int hidden, int layers, const std::
     };
     if (one && *one) {  // a lone QE_STEER file is an explicit request for that vector: it must load
         try {
-            v.push_back(steer_load(one, env_str("QE_STEER_META") ? env_str("QE_STEER_META") : "", hidden, layers, model_dir));
+            v.push_back(steer_load(one, env_str("QE_STEER_META") ? env_str("QE_STEER_META") : "", hidden, layers, model_dir, layer_note));
         } catch (std::exception& e) {
             throw std::runtime_error(std::string("steering: QE_STEER ") + one + " cannot be used: " + e.what());
         }

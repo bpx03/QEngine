@@ -5,8 +5,8 @@ constexpr int MTPR = 8;            // rows of a pass at most
 static_assert(MTPR <= STEP_MAX, "a step gives a slot up to MTPR tokens: raise STEP_MAX (engine.h), the server's run-ahead bound (qe_ahead_tokens)");
 constexpr int MXS = 2 * H;         // input of mtp_linear, from row to row
 // Rows of a pass as the host gives them, a ring of 8 by step tag. src: row of the main step whose head input is read, -1: that of the pass before. n = 0: one row, the draft
-// of the pass before, with the position, token and head input that it left on the card
-struct MtpTab { unsigned n, seq, pos[MTPR], tok[MTPR]; int src[MTPR]; };
+// of the pass before, with the position, token and head input that it left on the card. it, key: as in SmpRow, of the token that the draft stands for (it = 0: greedy)
+struct MtpTab { unsigned n, seq, pos[MTPR], tok[MTPR]; int src[MTPR]; float it; u64 key; };
 // One row of a pass, whatever the number of rows: a one-row job at row `at`
 template <class J> struct One {
     static constexpr int RU = MAXR;
@@ -29,6 +29,7 @@ struct MtpBegin {
             for (int i = t * 4; i < nsig; i += blockDim.x * 4) *(uint4*)(sig + i) = make_uint4(0, 0, 0, 0);
             if (t < nr) ctl->cnt[t] += 1u;
             if (t < MTPR && n) ctl->pos[t] = a.pos[t], ctl->tok[t] = a.tok[t], ctl->seq[t] = a.seq, ctl->seg[t] = 0, ctl->bad[t] = 0;
+            if (t == 0) ctl->smp[0].it = a.it, ctl->smp[0].key = a.key;
             return;
         }
         const int row = (blk - 1) >> 1, half = (blk - 1) & 1;
@@ -208,6 +209,17 @@ struct DraftRescore {
         if (lane == 0) p.sc[c] = make_float2(s, __int_as_float(bi));
     }
 };
+// A sampled row: the candidates' logits become their draft_score, with the noise that the main step will use for this token; f, the factor of the logits, is then 1
+DI bool draft_noise(float2 (&v)[DC / 32], const HeadP& p, int row, float& f) {
+    const SmpRow& s = p.ctl->smp[row];
+    if (!(s.it > 0.f)) return false;
+    const float t = 1.f / s.it;
+    const u64 key = s.key;
+#pragma unroll
+    for (int k = 0; k < DC / 32; k++) v[k].x = draft_score(v[k].x * f, t, key, (unsigned)(p.base + __float_as_int(v[k].y)));
+    f = 1.f;
+    return true;
+}
 // Last job of a pass, one block, after DraftRescore: the draft over all cards and its probability (sum = 0: among the rescored rows). Leaves the next pass its row, and moves the step tag
 struct DraftEnd {
     HeadP p; const float *sum, *hs; int nw, at;          // nw: warps of the screen; at: the row of the draft in this pass
@@ -218,13 +230,14 @@ struct DraftEnd {
         float2 v0[DC / 32];
 #pragma unroll
         for (int k = 0; k < DC / 32; k++) v0[k] = p.sc[lane + 32 * k];
+        float f = rsqrtf(wsum(hs[lane]) / H + 1e-5f);
+        const bool noisy = draft_noise(v0, p, 0, f);
         float b = v0[0].x; int bi = __float_as_int(v0[0].y);
 #pragma unroll
         for (int k = 1; k < DC / 32; k++) if (v0[k].x > b) b = v0[k].x, bi = __float_as_int(v0[k].y);
         max_row(b, bi);
-        const float f = rsqrtf(wsum(hs[lane]) / H + 1e-5f);
         float all = 0.f;
-        if (sum)
+        if (sum && !noisy)
 #pragma unroll 4
             for (int i = lane; i < nw; i += 32) all += sum[i] * expf(fminf((p.best[i].x - b) * f, 20.f));
         else
@@ -237,11 +250,18 @@ struct DraftEnd {
         ex_send(p.e, 0, 1, 0, tag, b, __int_as_float(bi), all);
         const float own = b;
         float top = b, oth[NG];
+#if M5_NG == 4
+        const ExIn in = ex_take(p.e, 0, 1, 0, tag);
+#endif
 #pragma unroll
         for (int g = 0; g < NG; g++) {
             oth[g] = own;
             if (g == p.e.rank) continue;
+#if M5_NG == 4
+            const float3 v = ex_of(in, g, p.e.rank);
+#elif M5_NG == 2 || M5_NG == 3
             const float3 v = ex_recv(p.e, 0, 1, 0, tag, g);
+#endif
             const int i = __float_as_int(v.y);
             oth[g] = v.x, p.top[g] = v.z;
             if (v.x > top || (v.x == top && i < bi)) top = v.x, bi = i;
@@ -393,11 +413,12 @@ struct DraftEndR {                 // a block per row: the draft over all cards 
         float2 v0[DC / 32];
 #pragma unroll
         for (int k = 0; k < DC / 32; k++) v0[k] = p.sc[row * DC + lane + 32 * k];
+        float f = rsqrtf(wsum(hs[row * SSS + lane]) / H + 1e-5f);
+        draft_noise(v0, p, row, f);
         float b = v0[0].x; int bi = __float_as_int(v0[0].y);
 #pragma unroll
         for (int k = 1; k < DC / 32; k++) if (v0[k].x > b) b = v0[k].x, bi = __float_as_int(v0[k].y);
         max_row(b, bi);
-        const float f = rsqrtf(wsum(hs[row * SSS + lane]) / H + 1e-5f);
         float all = 0.f;
 #pragma unroll
         for (int k = 0; k < DC / 32; k++) all += expf(fmaxf((v0[k].x - b) * f, -80.f));
@@ -407,11 +428,18 @@ struct DraftEndR {                 // a block per row: the draft over all cards 
         const unsigned tag = ex_tag(p.e, row);
         ex_send(p.e, row, 1, 0, tag, b, __int_as_float(bi), all);
         float top = b, oth[NG], sum[NG];
+#if M5_NG == 4
+        const ExIn in = ex_take(p.e, row, 1, 0, tag);
+#endif
 #pragma unroll
         for (int g = 0; g < NG; g++) {
             oth[g] = b, sum[g] = all;
             if (g == p.e.rank) continue;
+#if M5_NG == 4
+            const float3 v = ex_of(in, g, p.e.rank);
+#elif M5_NG == 2 || M5_NG == 3
             const float3 v = ex_recv(p.e, row, 1, 0, tag, g);
+#endif
             const int i = __float_as_int(v.y);
             oth[g] = v.x, sum[g] = v.z;
             if (v.x > top || (v.x == top && i < bi)) top = v.x, bi = i;
@@ -424,7 +452,7 @@ struct DraftEndR {                 // a block per row: the draft over all cards 
         if (p.outr) p.outr[(step & 7u) * MAXR + row] = (u64)step << 32 | (u64)(unsigned)(conf * 16383.f) << 18 | (unsigned)(bi & (VOCAB - 1));
     }
 };
-// Prefill: this card's MTC (3 cards: 2,048) input columns of mtp_linear (from c0 on) for the rows of a lane, in fragment layout. h: head inputs in fragment layout. A block per row, 384 threads
+// Prefill: this card's MTC (3 cards: 2,048, 4: 1,536) input columns of mtp_linear (from c0 on) for the rows of a lane, in fragment layout. h: head inputs in fragment layout. A block per row, 384 threads
 __global__ void k_pf_mtp_in(const bf16* emb, const int* ids, const bf16* h, const bf16* ne, const bf16* nh, int c0, int fq, bf16* out) {
     __shared__ float sq[12];
     const size_t n = blockIdx.x;

@@ -8,21 +8,23 @@ import hashlib
 import json
 import os
 import re
+import sys
 import threading
 import time
 import traceback
 
 import jinja2
 
-from agents import Tracker
-from content_markers import Markers, SENT
+from agents import Tracker, head_diff
+from content_markers import Markers, SENT, escape_out, mark, unmark
 from core import job as job_mod
 from core.job import Cancelled, Job
 from core.request import InputError, VisionDown, effort_warning
 from core.runtime import (LOOP_PROF, LoopProf, STEP_PROF, _NoProf, _pc, diag, hard_exit, hard_exit_guard, native_stacks,
                           run_bounded, version_info)
-from core.scheduler import AHEAD_NEAR, Admission, Ids, QaSplit
-from core.turns import WS, canon_turn, turn_key
+from core.detok import Detok
+from core.scheduler import AHEAD_NEAR, Admission, Ids, QaSplit, ReadRate, id_array
+from core.turns import WS, canon_turn, same_reply, turn_key
 from engine import Engine, EngineRefused, SequenceFault, StartRefused
 import engine_stats
 from features import loop_guard, tool_choice
@@ -62,6 +64,11 @@ HANG_PREFILL_TPS = max(1.0, env_float("QE_HANG_PREFILL_TPS", 250.0))
 
 
 QE_HANG_DIAG_S = env_float("QE_HANG_DIAG_S", 30.0)  # hang monitor: time for the diagnostics before the hard exit
+
+
+PROMPTS_KEPT = 24  # prompts kept whole (Generator.encode): the next turn of a conversation starts with one of them
+SEG_BYTES = 256 << 20  # chat segments kept (Generator.encode), text and ids: ten agents of 400K tokens are about 35 MB
+KEPT_BYTES = 384 << 20  # prompts kept whole: text and ids (a list costs 8 bytes a token, its numbers up to 28, the array 4)
 
 
 def context_line(asked, e):
@@ -123,11 +130,19 @@ def agent_label(sys_txt, messages):
 
 
 def lcp_len(a, b):
-    """Length of the common prefix of two token lists (binary search on C-speed slice compares)."""
-    lo, hi = 0, min(len(a), len(b))
+    """Length of the common prefix of two token lists: blocks compared at C speed up to the first that differs, that block by halves.
+    (Halving the whole lists copied and compared them 17 times: 1-2 ms per 200K tokens and list, with the GIL held while
+    the scheduler wanted to start the reply.)"""
+    n = min(len(a), len(b))
+    lo = 0
+    while lo < n and a[lo:lo + 4096] == b[lo:lo + 4096]:
+        lo += 4096
+    if lo >= n:
+        return n
+    hi = min(lo + 4096, n)
     while lo < hi:
         m = (lo + hi + 1) // 2
-        if a[:m] == b[:m]:
+        if a[lo:m] == b[lo:m]:
             lo = m
         else:
             hi = m - 1
@@ -136,6 +151,18 @@ def lcp_len(a, b):
 
 # generated ids of recent assistant turns (Generator.remember_turn): 8M tokens = 32 MB
 GEN_TURNS_TOKENS = int(os.environ.get("QE_GEN_TURNS_TOKENS", 8_000_000))
+REPLIES_KEPT = 16  # replies kept to one and the same prompt (Generator.replies): agents that start alike, a repeated request. Those that
+# went back into a prompt stay beyond it, up to four times as many: a conversation goes on behind each
+
+
+class Reply:
+    """A generated reply, kept to go into later prompts with the tokens the model wrote"""
+    __slots__ = ("ids", "same", "after")
+
+    def __init__(self, ids):
+        self.ids = ids
+        self.same = {}  # hash of a text the client sent -> whether it is this reply
+        self.after = set()  # hashes of what stood behind it, up to the next reply, in the prompts it went into
 
 
 class Generator:
@@ -158,6 +185,7 @@ class Generator:
         else:
             self.tmpl = formats.of_profile(prof).template(prof) or Template(args.template)
         # encode(): the prompt is tokenized segment by segment at this atomic special token
+        self.seg_cut = prof.defaults.get("seg_cut")
         self.seg_mark = "<｜User｜>" if prof.defaults.get("renderer") == "dsv4" else prof.defaults.get("seg_mark", "<|im_start|>")
         self.marks = Markers(self.tok, tok_json)  # markers in content stay plain text (issue #7)
         self.marks.plain_tok()  # at start, not on the event loop of the first request that needs it (review M2)
@@ -166,9 +194,11 @@ class Generator:
         self.marks.out.update(fmt.marks(self.tok))
         self.im_start_user = self.tok.encode("<|im_start|>user", add_special_tokens=False).ids
         self.seg_cache = collections.OrderedDict()
-        self.seg_tokens = 0
+        self.kept_prompts = []  # the latest last: (text up to where the reply begins, ids, as array('i'), hint, ids that belong to the text, their hash)
+        self.seg_bytes = 0
         self.turns = collections.OrderedDict()  # affinity -> recent (prompt, generated) (see check_reuse)
         self.gen_turns = collections.OrderedDict()  # see remember_turn
+        self.replies = collections.OrderedDict()  # formats with seg_cut: hash of a prompt (Ids.at) -> its replies, the latest last
         self.gen_turn_tokens = 0
         self.im_start = self.tok.token_to_id("<|im_start|>")
         # image rows in the grammar lookup history (grammar.TokenLookup): the pad, as in the engines' own lookup;
@@ -217,6 +247,8 @@ class Generator:
             t0 = time.time()
             self.vision = VisionEncoder(args.model, dev, args.max_image_pixels)
             self.vision_lock = threading.Lock()
+            if hasattr(self.vision, "most_bytes") and self.vision.cuda:  # Mistral 5 on four small cards keeps this free (state.cuh)
+                os.environ["M5_VISION_ROOM"] = f"{self.vision.dev.index or 0}:{self.vision.most_bytes()}"
             print(f"vision encoder on {dev} in {time.time() - t0:.1f}s "
                   f"(max {args.max_image_pixels / 1e6:.1f} MPix per image)", flush=True)
         if prof.defaults.get("adapter"):  # [shared-srv] an engine with its own Python adapter (DSV4: server/dsv4_engine.py)
@@ -281,6 +313,12 @@ class Generator:
             self.vision.borrow = lambda nbytes: (eng.vram_lend(vdev, nbytes) or 0) >= nbytes
             self.vision.release = lambda: eng.vram_lend(vdev, 0)
             self.vision.reclaim = self.vision.reserve = None
+            if len(args.devices.split(",")) == 4:  # small cards: a pool that can never lend enough is said now, not after QE_VISION_WAIT_S
+                self.vision.room = self.vision.most_room()
+                if self.vision.room is not None:
+                    print(f"vision encoder: WARNING cuda:{vdev} has at most {self.vision.room / 2**20:.0f} MiB for an image, the largest needs "
+                          f"{self.vision.most_bytes() / 2**20:.0f}: larger images are refused (free VRAM on that card, or a smaller "
+                          "--max-image-pixels)", flush=True)
             print(f"vision encoder: Mistral 5, device memory borrowed from free pages of the KV pool on cuda:{vdev} per image "
                   f"(QE_VISION_WAIT_S {self.vision.wait_s:.0f} s at most)", flush=True)
         if self.engine.has("grammar"):
@@ -597,7 +635,7 @@ class Generator:
                 os.makedirs(d, exist_ok=True)
                 with open(os.path.join(d, f"{time.time():.3f}.txt"), "w") as f:
                     f.write(mk.restore(text) if mk is not None else text)
-            ids = self.encode(text)
+            ids = self.encode(text, tools)
             if getattr(self.profile, "is_dsv4", False):  # [dsv4-rel6-xprefix] the shared part: the system message with the tools
                 ids.hint = 0 if (self.args.tier_reset or self.args.no_prefix_share) else \
                     self.tmpl.system_hint(r_msgs, r_tools, kw, ids, self.encode)
@@ -647,9 +685,10 @@ class Generator:
                     raise VisionDown(f"image input: {ex}") from ex
                 except Exception as ex:  # undecodable base64 / not an image / URL not reachable / placeholder mismatch
                     raise InputError(f"image input: {ex}") from ex
-                hint = ids.hint
+                hint, at, own = ids.hint, ids.at, ids.own
                 ids = Ids(exp)
                 ids.hint, ids.mm, ids.label, ids.agent, ids.guard = hint, (emb, rope3, delta), label, info, guard
+                ids.at, ids.own = at, own
                 ids.img = (len(images), emb.shape[0])
                 print(f"{len(images)} image(s): {emb.shape[0]} tokens, encoded in {time.time() - t0:.2f}s", flush=True)
             return ids
@@ -753,6 +792,7 @@ class Generator:
                 if pos <= getattr(j, "pf0", 0):  # done (-1: finish_start counts it), or no rows yet (Flash-Next mode B
                     continue  # moves them only at its finish): the row keeps its elapsed time
                 p0 = getattr(j, "pf0", 0)
+                j.pf_pos = pos
                 with m.lock:
                     x = m.jobs.get(id(j))
                     if x is None or x.get("state") != "prefill":
@@ -763,6 +803,24 @@ class Generator:
                     x["prefill_tps"] = done / max(now - x["t_p"], 1e-6)
             except Exception:
                 pass
+
+    @staticmethod
+    def rows_read(jobs, finished):
+        """Prompt rows that the last pass computed for these prompts (pf_progress left the engine's position in j.pf_pos). The rest
+        of a finished one: rows_left, when the engine has said how much came from the cache"""
+        n = 0
+        for j in jobs:
+            p0 = getattr(j, "pf0", 0)
+            if j in finished or p0 <= 0 and (getattr(j, "est", None) or len(j.ids)) < len(j.ids):
+                continue  # (the second: DSV4 and GLM start at position 0 also behind cached rows, which are not read)
+            now = max(getattr(j, "pf_pos", 0), p0)
+            n += max(now - max(getattr(j, "pf_read", 0), p0), 0)
+            j.pf_read = now
+        return n
+
+    @staticmethod
+    def rows_left(j):
+        return max(len(j.ids) - max(getattr(j, "pf_read", 0), getattr(j, "pf0", 0), getattr(j, "reused", 0) or 0), 0)
 
     def guard_stats(self):
         with self.seg_lock:
@@ -796,47 +854,143 @@ class Generator:
                           f"the prompt (HF #50, --drop-empty-turns 0 keeps them)", flush=True)
         return messages
 
-    def encode(self, text):
+    def own_ids(self, seg, nxt, made, tools):
+        """The tokens of the one of `made` (Replies to one and the same prompt) that the client sent back as seg; None: it sent
+        something else. The model may write a word in other pieces than the tokenizer, and a client writes the arguments of a call
+        anew (another order, defaults added): what counts is the content. All or nothing: the engine goes on from the end of a
+        reply, a reply that is the same up to some place saves nothing. nxt: what stands behind it. Of several with this content
+        the one that has stood in front of nxt before, so a conversation keeps its tokens; else the latest."""
+        k, n, sent, b = hash(seg), hash(nxt), None, None
+        for r in reversed(made):
+            if n in r.after and r.same.get(k):
+                return r.ids
+        mk, content = self.marks, formats.active().reply_content
+        for r in reversed(made):
+            if k not in r.same:
+                # (a reply that ended inside a character: the client never got the rest of it, as Detok.flush)
+                if sent is None:
+                    sent = mk.restore(seg)
+                same = self.tok.decode(list(r.ids), skip_special_tokens=False).rstrip("\ufffd") == sent
+                if not same and content is not None:
+                    if b is None:
+                        tags = re.compile("|".join(re.escape(unmark(x)) for x in mk.out.values()))
+                        b = content(mk.restore(tags.sub(lambda m: mark(m.group()), escape_out(seg))))
+                    same = same_reply(content(Detok(self.tok, mk.out)._dec(list(r.ids)).rstrip("\ufffd")), b, tools)
+                r.same[k] = same
+            if r.same[k]:
+                r.after.add(n)
+                return r.ids
+        return None
+
+    def encode(self, text, tools=None):
         """Tokenize chat text segment by segment (each starts with <|im_start|>, an atomic special
         token, so the result equals tokenizing the whole text) with a cache: every turn of a long
         conversation only tokenizes its new messages (84K tokens: ~85 ms -> <1 ms). A segment with
-        content markers (sentinels, see prompt()) is tokenized with those markers as plain text."""
-        ids = Ids()
+        content markers (sentinels, see prompt()) is tokenized with those markers as plain text.
+        Of a prompt that goes on from a kept one only the part behind it is looked at: putting 200K ids together from
+        130 cached segments took 5-9 ms of every turn.
+        With a cut every reply of the history is a segment of its own: the server's own reply to exactly this prompt (the hash of
+        all tokens in front of it) keeps the tokens the model wrote (own_ids; tools: the request's)."""
+        ids, arr = Ids(), array.array("i")
+        replies = getattr(self, "replies", None)
         mk = getattr(self, "marks", None)
+        kept = getattr(self, "kept_prompts", None)
         with self.seg_lock:
             sm = getattr(self, "seg_mark", "<|im_start|>")
-            for i, part in enumerate(text.split(sm)):
-                seg = part if i == 0 else sm + part
+            cut = getattr(self, "seg_cut", None)
+            whole, used, at0 = text, None, 0
+            h, h_end, own = hashlib.blake2b(digest_size=16) if cut else None, None, []
+            if kept:  # the longest one this text starts with
+                # (without a cut a kept text ends in front of a segment: the new one must have a segment begin there too, or the tokens would run over the border)
+                used = max((k for k in kept if text.startswith(k[0]) and (cut or len(text) == len(k[0]) or text.startswith(sm, len(k[0])))), key=lambda k: len(k[0]), default=None)
+                if used is not None:
+                    at0, ids, arr = len(used[0]), Ids(used[1]), used[2][:used[4]]
+                    del ids[used[4]:]
+                    ids.hint = used[3]
+                    if cut:
+                        h, own = used[5].copy(), list(used[1].own)
+                    text = text[at0:]
+            # where this prompt can be cut for the next turn: behind the last special token before the reply, else in front of
+            # the last segment. Both are borders of a segment below, so the ids of the two parts are those of the whole
+            end = max((whole.rfind(c) + len(c) for c in cut if c in whole), default=0) if cut else 0
+            end, n_end, pos = end or max(whole.rfind(sm), 0), 0, at0
+
+            def segs():
+                for i, part in enumerate(text.split(sm)):
+                    seg = part if i == 0 else sm + part
+                    # the prompt's last part has no reply yet: cut in front of the reply, else the next turn, which has one,
+                    # would tokenize the whole part (a file of 200K tokens: 0.26 s) a second time
+                    # (marker texts of the request are sentinels here: what is found is the template's own)
+                    at = max((seg.rfind(c) + len(c) for c in cut if c in seg), default=0) if cut else 0
+                    if at:
+                        yield seg[:at]
+                    yield seg[at:]
+            parts = list(segs())
+            for k, seg in enumerate(parts):
+                if pos == end:
+                    n_end, h_end = len(ids), h.copy() if cut else None
                 if not seg:
                     continue
-                t = self.seg_cache.get(seg)
-                prot = mk is not None and SENT in seg
+                pos += len(seg)
+                at, t, prot = h.digest() if cut and replies else None, None, mk is not None and SENT in seg
+                made = replies.get(at) if at is not None else None
+                if made:
+                    own.append(at)
+                    try:
+                        t = self.own_ids(seg, parts[k + 1] if k + 1 < len(parts) else "", made, tools)
+                    except Exception as ex:  # (never fail a request for it, and never print what it was about)
+                        print(f"look-up of own replies: {type(ex).__name__}, the reply is read as the client sent it", flush=True)
+                if t is None:
+                    t = self.seg_cache.get(seg)
+                    if t is not None:
+                        self.seg_cache.move_to_end(seg)
                 if t is None and seg.startswith("<|im_start|>assistant"):
                     t = self.gen_turns.get(turn_key(mk.restore(seg) if prot else seg))
                     if t is not None:
                         t = list(t) + self.im_end_nl if seg.endswith("<|im_end|>\n") else None
                     if t is not None:
-                        self.seg_cache[seg] = t
-                        self.seg_tokens += len(t)
+                        self.seg_cache[seg] = t = array.array("i", t)
+                        self.seg_bytes += sys.getsizeof(seg) + 4 * len(t)
                 if t is None:
-                    t = mk.encode_segment(seg) if prot else self.tok.encode(seg, add_special_tokens=False).ids
+                    t = array.array("i", mk.encode_segment(seg) if prot else self.tok.encode(seg, add_special_tokens=False).ids)
                     self.seg_cache[seg] = t
-                    self.seg_tokens += len(t)
-                    while self.seg_tokens > 2_000_000 and self.seg_cache:
-                        _, old = self.seg_cache.popitem(last=False)
-                        self.seg_tokens -= len(old)
-                else:
-                    self.seg_cache.move_to_end(seg)
+                    self.seg_bytes += sys.getsizeof(seg) + 4 * len(t)
+                    # (ten agents of 400K tokens are 4M: with the former limit of 2M every turn tokenized its whole
+                    # conversation again, 0.4 s per 400K under this lock; 4 bytes per token beside the text)
+                    while self.seg_bytes > SEG_BYTES and len(self.seg_cache) > 1:
+                        txt, old = self.seg_cache.popitem(last=False)
+                        self.seg_bytes -= sys.getsizeof(txt) + 4 * len(old)
                 # (harmony, segments at <|start|>: the system and developer messages end at the first user message)
                 if not ids.hint and (seg.startswith("<|im_start|>user") or (sm == "<|start|>" and seg.startswith("<|start|>user"))):
                     ids.hint = len(ids)
                 ids.extend(t)
+                arr.extend(t)
+                if cut:
+                    h.update(t)
+            if pos == end:
+                n_end, h_end = len(ids), h.copy() if cut else None
+            if cut:
+                ids.at, ids.own = h.digest(), own
+                for at in own:  # in use, all of them: the oldest replies of a long conversation must not go first
+                    if at in replies:
+                        replies.move_to_end(at)
+            if kept is not None:
+                if used is not None:
+                    kept.remove(used)
+                # (the lists themselves with the number of ids that belong to the text: nobody changes a prompt's ids)
+                kept += [(whole[:end], ids, arr, ids.hint, n_end, h_end)] if n_end and end > at0 else [used] if used is not None else []
+                del kept[:-PROMPTS_KEPT]
+                while len(kept) > 1 and sum(sys.getsizeof(k[0]) + 40 * len(k[1]) for k in kept) > KEPT_BYTES:
+                    del kept[0]
+        ids.keep(arr)
         return ids
 
     def remember(self, affinity, prompt, out):
         with self.seg_lock:
             lst = self.turns.setdefault(affinity, [])
-            lst.append((len(prompt), len(out), array.array("i", list(prompt) + list(out))))
+            po = id_array(prompt)
+            po.extend(out)
+            lst.append((len(prompt), len(out), po))
             del lst[:-16]
             self.turns.move_to_end(affinity)
             while sum(len(t[2]) for v in self.turns.values() for t in v) > 30_000_000:  # ~120 MB
@@ -846,18 +1000,27 @@ class Generator:
                     break
                 self.turns.popitem(last=False)
 
-    def check_reuse(self, job):
+    def recent_turns(self, job):
+        """The last replies of the job's kind of conversation, for check_reuse: taken before this reply joins them. Without
+        seg_lock: the scheduler would wait for a prompt that is being tokenized (a list copy is one step under the GIL)."""
+        return list(self.turns.get(job.affinity, []))
+
+    def check_reuse(self, job, cand=None):
         """Diagnostics: a request continuing one of our recent replies should resume from the live
         state (cached ~ previous prompt + reply). Logs when the reply came back different from
-        what was generated, or when it matched but the engine still re-prefilled it."""
-        ids = array.array("i", job.ids)
-        with self.seg_lock:
-            cand = list(self.turns.get(job.affinity, []))
-        best = None
+        what was generated, or when it matched but the engine still re-prefilled it. And when a long read has its cause
+        further up: the history itself differs from the earlier prompts, before the end of the one that shares most."""
+        ids = id_array(job.ids)
+        cand = self.recent_turns(job) if cand is None else cand
+        best = far = None
         for np_, no, po in cand:
             l = lcp_len(po, ids)
-            if l >= np_ and (best is None or np_ > best[0]):
+            if far is None or (l, -np_) > (far[1], -far[0]):
+                far = (np_, l)
+            if l >= np_ and (best is None or (np_, l) > (best[0], best[3])):  # (agents that start with the same prompt: its own reply)
                 best = (np_, no, po, l)
+        if far is not None and far[1] < min(far[0], len(ids)):
+            self.history_changed(job, ids, *far)
         if best is None:
             return
         np_, no, po, l = best
@@ -878,7 +1041,45 @@ class Generator:
             diag("REPLY_REPREFILLED", f"slot {job.slot} prompt {len(ids)} cached {job.reused} "
                  f"(src {job.src or 'live/snapshot'}): previous prompt {np_} + reply {no} matched "
                  f"but was computed again")
-    def remember_turn(self, prompt, out):
+
+    def head_changed(self, job):
+        """One line when a conversation is read again because the client sent another tool list or system prompt: they stand in
+        front of the messages, so everything behind the change is computed again. Compares hashes kept with the conversation
+        (agents.py), nothing that grows with it. Names of tools only."""
+        info = getattr(job.ids, "agent", None)
+        if info is None or info.conv is None:
+            return
+        prev = info.before()
+        new, old = info.front(), prev.front() if prev is not None else None
+        what = head_diff(old, new, not getattr(self.args, "sort_tools", 1)) if old is not None else ""
+        if old is not None and not what:
+            info.head = old  # (equal: one of them is enough)
+        again = min(info.end or 0, len(job.ids)) - job.reused
+        if what and again > 2:
+            diag("HEAD_CHANGED", f"slot {job.slot} prompt {len(job.ids)} cached {job.reused}: conversation {info.conv.id} came back with "
+                 f"{what}: {again} tokens computed again")
+
+    def history_changed(self, job, ids, before, l):
+        """One line for a long read that no reply explains: the prompt shares l tokens with an earlier one of `before` tokens and
+        goes on in another way. Numbers and roles only, never text of the conversation."""
+        if before - l < 4096 or len(ids) - job.reused < 16384:  # (a branch near the end, a short read; first: what follows scans the prompt)
+            return
+        fmt = formats.of_profile(self.profile)
+        at, last = (fmt.message_at(self.tok, ids, i) for i in (l, len(ids) - 1))
+        if at is None or at[0] < 4:  # (no reply in front of it: another conversation that starts alike)
+            return
+        diag("HISTORY_CHANGED", f"slot {job.slot} prompt {len(ids)} cached {job.reused}: differs from an earlier prompt of {before} tokens at "
+             f"{l}, {before - l} before its end, in message {at[0]} of {last[0] - 1} ({at[1]})")  # (the last one is the reply to come)
+
+    def own_tokens(self, out):
+        """Whether a reply may go back into a prompt with the tokens the model wrote: its control tokens are those the format says
+        its replies are made of (REPLY_TAGS). A model can write any other one too, and in a
+        prompt it has a meaning that no text of a client can have (content_markers.py): an image placeholder is counted as an
+        image (HTTP 400 on every later turn), others open a turn, a tool result or the settings. Such a reply is read as text."""
+        mk = getattr(self, "marks", None)
+        return mk is None or set(mk.atom_id.values()).difference(mk.atom_id.get(t) for t in formats.active().REPLY_TAGS).isdisjoint(out)
+
+    def remember_turn(self, prompt, out, cut=None):
         """The engine's live state holds the tokens the model generated; re-tokenizing the reply
         when the client sends it back often gives other ids (merged whitespace, trimmed reasoning,
         re-serialized tool arguments), so the next request would roll back to the end of the
@@ -889,7 +1090,37 @@ class Generator:
         real tag token the Parser passed through as text comes back as plain text, review L2; merged whitespace)
         must keep its ids as long as its KV can still be reused (the live pool and the RAM archive hold far fewer
         reply tokens than the bound), or the same history would tokenize differently once the turn was evicted
-        (up to 1.3.4.3: 1024 turns, which agent sessions pass while the main thread's KV is still archived)."""
+        (up to 1.3.4.3: 1024 turns, which agent sessions pass while the main thread's KV is still archived).
+        A format with seg_cut (Mistral) has no such header: its replies are kept by their place, see encode / own_ids.
+        Never a reply with a control token that is no part of a reply (own_tokens), nor one that something else than the model
+        ended (cut: its marked text) inside its reasoning or a call: with the tokens of the open block the history would hold a
+        turn's end inside it, which neither the model wrote nor the client sent."""
+        if not self.own_tokens(out):
+            return
+        if cut is not None:
+            try:
+                if formats.active().cut_open(cut):
+                    return
+            except Exception as ex:  # (on the scheduler's thread)
+                print(f"look-up of own replies: {type(ex).__name__}, a cut reply is not kept", flush=True)
+                return
+        if getattr(self, "seg_cut", None):
+            at = getattr(prompt, "at", None)
+            if at is None or not len(out):
+                return
+            with self.seg_lock:
+                made = self.replies.setdefault(at, [])
+                made.append(Reply(array.array("i", out)))
+                self.replies.move_to_end(at)
+                self.gen_turn_tokens += len(out)
+                while len(made) > REPLIES_KEPT:  # the oldest that never came back; no such one: the oldest of far too many
+                    i = next((i for i, r in enumerate(made[:-1]) if not r.after), None if len(made) <= 4 * REPLIES_KEPT else 0)
+                    if i is None:
+                        break
+                    self.gen_turn_tokens -= len(made.pop(i).ids)
+                while self.gen_turn_tokens > GEN_TURNS_TOKENS and len(self.replies) > 1:
+                    self.gen_turn_tokens -= sum(len(r.ids) for r in self.replies.popitem(last=False)[1])
+            return
         if self.im_start not in prompt[-16:]:
             return
         head = prompt[len(prompt) - prompt[::-1].index(self.im_start) - 1:]
@@ -1158,6 +1389,7 @@ class Generator:
         # the window: arrivals during that short decode window join the next shared batch; back to back passes at 16 in
         # flight: TTFT p50 0.55 s vs 0.35 s)
         qa = QaSplit(adm.share_min, self.args.prefill_share, adm.share_min if adm.multi else 0.0)
+        read_rate = ReadRate()
         parked = []  # [q27-park-c] replies parked after their first token (engine handle in j.park_h), oldest first
 
         trace = open(env_str("QE_SCHED_TRACE"), "w", buffering=1) if env_str("QE_SCHED_TRACE") else None
@@ -1206,7 +1438,8 @@ class Generator:
                     pass
             if not active or time.time() - last_snap > 0.5:  # monitoring: KV pool / archives
                 try:
-                    self.metrics.engine_snapshot(e.pool_info())
+                    pi = e.pool_info()
+                    self.metrics.engine_snapshot(dict(pi, **read_rate.stats(self.metrics.t0)) if pi else pi)
                 except Exception:
                     pass
                 last_snap = time.time()
@@ -1362,13 +1595,13 @@ class Generator:
                 with self.cv:
                     if not self.queue and not active and not prefills:
                         break
-                    if burst_wait > 0 and self.queue and not active and not prefills:
+                    if burst_wait > 0 and self.queue and not active and not prefills and not adm.turn_waits(time.time()):
                         # idle server, a request arrived: wait until no new one has come for burst_wait (at most 30 ms),
                         # so a burst shares the first prefill batch. Without it the first request of an 8-request burst
                         # was often prefilled alone and the rest queued behind it (1 + 4 + 3 batches, TTFT p90 2.2 vs 0.8 s)
                         t_cap = time.time() + 0.03
                         while True:
-                            rest = min(max(j.t_enq for j in self.queue) + burst_wait, t_cap) - time.time()
+                            rest = min(max((j.t_enq for j in self.queue), default=0.0) + burst_wait, t_cap) - time.time()  # (empty: turn_waits ended a refused request)
                             if rest <= 0:
                                 break
                             self.cv.wait(rest)
@@ -1459,6 +1692,7 @@ class Generator:
                     self.cur_slot = -1  # (the engine may be bound to this slot: the next single step resumes its own)
                     j.fail(Cancelled("cancelled while its prompt was prefilled"))
                     prefills.remove(j)
+                    read_rate.given_up()
                     self.retry_gen += 1  # (a slot freed: refused starts try again)
                     self.cancel_note(j, f"its prompt was prefilled ({max(0, pos)}/{len(j.ids)} rows done)")
             if not self.queue and not active and not prefills:
@@ -1482,6 +1716,7 @@ class Generator:
                 # 4096-row batch); decided per chunk, so a request that arrives meanwhile gets 2048 again
                 budget = self.idle_budget(budget, busy, prefills, adm)
                 share = self.args.prefill_share if busy and self.args.prefill_chunk > 0 else 0.0
+                rd_tok, rd_s = 0, 0.0  # prompt tokens and seconds of this pass (read_rate)
                 try:
                     finished = []
                     if busy and (dec_left > 0 if turns else time.time() < decode_until):  # the decoders' share
@@ -1515,6 +1750,7 @@ class Generator:
                         adm.account(prefills, budget)  # (a no-op unless batch_order set a long prompt's share)
                         self.pf_progress(order if ready is not None else [cur], prefills)  # /api/stats: rows done so far
                         tc = time.time() - tc
+                        rd_tok, rd_s = self.rows_read(order if ready is not None else [cur], finished), tc
                         if adm.qa and share > 0:  # queue-aware split (busy, chunked)
                             qa.add(0, tc)
                             decode_until = time.time() + qa.window(tc, adm, [j for j in prefills if j not in finished],
@@ -1529,6 +1765,7 @@ class Generator:
                         tf = time.time()
                         try:
                             cur.finish_start()
+                            rd_tok, rd_s = rd_tok + self.rows_left(cur), rd_s + time.time() - tf
                             tr("finish_start", tf, len(cur.ids), 0, cur)
                             # [q27-park-c] beyond the decode seats while others wait for a prompt seat: park after the
                             # first token (the waiting moves behind it, as the reply would wait for the seat anyway)
@@ -1563,9 +1800,12 @@ class Generator:
                             self.cur_slot = -1
                             cur.fail(ex)
                         prefills.remove(cur)
+                    if rd_s:
+                        read_rate.add(rd_tok, rd_s)
                 except Exception as ex:
                     self.retry_gen += 1
                     self.cur_slot = -1  # (as above: the engine's bound slot is unknown after a failed prefill)
+                    read_rate.given_up()
                     for j in list(prefills) if adm.multi and len(prefills) >= 2 else [cur]:
                         j.fail(ex)
                         prefills.remove(j)

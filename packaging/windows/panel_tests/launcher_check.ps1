@@ -114,6 +114,16 @@ $p3 = Get-Profile "qe-m5-3c-262k"
 Check ($p3 -match 'CUDA_VISIBLE_DEVICES=0,1,2"' -and $p3 -match 'build/qmistral5\.dll"' -and $p3 -match 'QE_RESERVE_GB=0\.8,1\.5,0\.8"' -and $p3 -match 'M5_SLOTS=4"') "3 cards with the display card: 1.5 GB kept free on it, M5_SLOTS from the settings"
 $p1m = Get-Profile "qe-m5-3c-1m"
 Check ($p1m -match 'max-ctx 1M' -and $p1m -match '"M5_KV=ram"' -and $p1m -match 'QE_RESERVE_GB=0\.8,1\.5,0\.8"' -and $p1m -match 'build/qmistral5\.dll"' -and -not ($p3 -match 'M5_KV=')) "3 cards, 1M: K/V rows in host RAM, the same reserve; the 262K profile keeps them in VRAM"
+Check ((Get-Profile "qe-m5-4c-262k") -eq "") "3 cards: no 4-card profile"
+$env:QE_NVIDIA_SMI = New-FakeSmi "smi-4x" "$sep`n| NVIDIA-SMI 610.88   KMD Version: 610.88   CUDA UMD Version: 13.4 |`n$sep" (@(
+    "00000000:41:00.0, NVIDIA GeForce RTX 5080, 16303, Disabled, 610.88", "00000000:42:00.0, NVIDIA GeForce RTX 5080, 16303, Enabled, 610.88",
+    "00000000:43:00.0, NVIDIA GeForce RTX 5080, 16303, Disabled, 610.88", "00000000:44:00.0, NVIDIA GeForce RTX 5080, 16303, Disabled, 610.88") -join "`n")
+& pwsh -NoProfile -File $launcher config -AllowDisplayCard -Quiet | Out-Null
+$p4 = Get-Profile "qe-m5-4c-262k"
+Check ($p4 -match 'CUDA_VISIBLE_DEVICES=0,1,2,3"' -and $p4 -match '--devices 0,1,2,3' -and $p4 -match 'build/qmistral5_4\.dll"' -and $p4 -match 'QE_RESERVE_GB=0\.8,1\.5,0\.8,0\.8"') "4 cards with the display card: the 4-card DLL on all four, 1.5 GB kept free on the display card"
+Check ((Get-Profile "qe-m5-3c-262k") -match 'CUDA_VISIBLE_DEVICES=0,2,3"') "4 cards, one with the display: the 3-card profile takes the other three"
+& pwsh -NoProfile -File $launcher config -NoDisplayCard -Quiet | Out-Null
+Check ((Get-Profile "qe-m5-4c-262k") -eq "") "4 cards without the opt-in: no 4-card profile"
 Remove-Item Env:QE_NVIDIA_SMI
 
 Write-Host "== launcher: RAM warning with 1.5 GB of slack"

@@ -27,7 +27,7 @@ Advanced use (console): Start menu > QEngine > Tools has the console commands be
 
 What is in this folder
   build\          engine libraries: qflash.dll (Qwen3.8-Flash-Next), qflash_q35.dll (Qwen4-35B-A3B),
-                  qengine.dll (Qwen3.8-27B), qmistral5.dll / qmistral5_2.dll (Mistral 5 Nano on 3 / 2 cards),
+                  qengine.dll (Qwen3.8-27B), qmistral5.dll / qmistral5_2.dll / qmistral5_4.dll (Mistral 5 Nano on 3 / 2 / 4 cards),
                   cudart64_13.dll (CUDA runtime), qe_build.txt (build id)
   python\         embeddable CPython 3.13 with the server's packages (Lib\site-packages)
   server\         the QEngine server (server\app.py), the same code as on Linux

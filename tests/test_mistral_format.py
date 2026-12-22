@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -166,7 +167,7 @@ def gen_stub():
     import collections
     import threading
     return types.SimpleNamespace(tok=tokenizer()[0], marks=markers(), tmpl=F.template(prof()), seg_mark=prof().defaults["seg_mark"],
-                                 seg_lock=threading.Lock(), seg_cache=collections.OrderedDict(), seg_tokens=0, gen_turns={})
+                                 seg_lock=threading.Lock(), seg_cache=collections.OrderedDict(), seg_bytes=0, gen_turns={})
 
 
 def render():
@@ -349,19 +350,23 @@ def http():
     call = '[THINK]Need it.\n[/THINK]Looking. [TOOL_CALLS]get_weather[ARGS]{"city": "Łódź"}</s>'
     replies = [call, call, call, call, "[THINK]Short.[/THINK]\nWarsaw.\n</s>", "[THINK]Short. STOP[/THINK]Warsaw STOP there</s>",
                call, "[THINK]a[/THINK]Hi</s>"]
+    # the last reply but one in other pieces than the tokenizer's: every character on its own
+    odd = [t for p in ("[THINK]", "Need it.\n", "[/THINK]", "Looking. ", "[TOOL_CALLS]", "get_weather", "[ARGS]", '{"city": "Łódź", "days": 3}', "</s>")
+           for t in (enc(p) if p[0] in "[<" else [t for c in p for t in enc(c)])]
     with open(script, "w") as f:
-        f.writelines(",".join(map(str, enc(s))) + "\n" for s in replies)
+        f.writelines(",".join(map(str, x)) + "\n" for x in [enc(s) for s in replies] + [odd, enc("[THINK]a[/THINK]Hi</s>")])
     os.environ.update(QE_MOCK_SCRIPT=script, QE_MOCK_LOG=log, QE_MOCK_MASK="2")
     args = app.parse_args(["--model", MODEL, "--engine-lib", so, "--metrics-port", "0", "--max-ctx", "16384", "--log-file", "0",
                            "--stats-file", os.path.join(TMP, "stats.json")])
     gen = app.Generator(args)
-    c = TestClient(app.build_app(gen, args))
+    web = app.build_app(gen, args)
+    c = TestClient(web)
     check("http", "start", gen.eos == {2} and gen.can_force and type(gen.tool_tier).__name__ == "MistralTier" and gen.tool_ban, gen.eos)
     tools = load("render")[7]["request"]["tools"]
     msgs = [{"role": "user", "content": "Weather in Łódź?"}]
 
     def chat(stream=False, **kw):
-        r = c.post("/v1/chat/completions", json={"model": "x", "messages": msgs, "tools": tools, "stream": stream, **kw})
+        r = c.post("/v1/chat/completions", json={**{"model": "x", "messages": msgs, "tools": tools, "stream": stream}, **kw})
         if not stream or r.status_code != 200:
             return r.status_code, r.json()
         out, fin = {"content": "", "reasoning_content": "", "tool_calls": []}, None
@@ -408,6 +413,58 @@ def http():
     check("http", "an unknown effort is refused", r[0] == 400 and "reasoning_effort" in json.dumps(r[1]), r)
     with open(log) as f:
         last = [line.split()[3:] for line in f if line.startswith("P ")][-1]
+    r = chat()
+    m = r[1]["choices"][0]["message"]
+    m["tool_calls"][0]["function"]["arguments"] = '{"days": 3, "city": "Łódź"}'  # (the client's own order)
+    msgs += [m, {"role": "tool", "tool_call_id": m["tool_calls"][0]["id"], "content": "Rain"}]
+    r = chat()
+    with open(log) as f:
+        starts = [line.split() for line in f if line.startswith("P ")]
+    n, reused, before = int(starts[-1][1]), int(starts[-1][2]), int(starts[-2][1])
+    check("http", "a reply in other pieces and with its arguments in another order is reused", parts(r)[1] == "Hi" and reused >= before + len(odd) - 2, (n, reused, before, len(odd)))
+    lines = []
+    chat(tools=tools + [{"type": "function", "function": {"name": "WaitForMcpServers", "description": "w", "parameters": {"type": "object"}}}])
+    for _ in range(40):  # (the line comes half a second after the reply's start)
+        if os.path.exists(os.environ["QE_DIAG_LOG"]):  # (made with the first line)
+            with open(os.environ["QE_DIAG_LOG"]) as f:
+                lines = [x for x in f if "HEAD_CHANGED" in x and "WaitForMcpServers" in x]
+        if lines:
+            break
+        time.sleep(.1)
+    check("http", "another tool list: one line in the log", len(lines) == 1 and "tools: added WaitForMcpServers: " in lines[0], lines)
+    # /v1/messages, streamed: the client that hears the end, and the one that leaves in the middle
+    import asyncio
+    from core.routes_anthropic import REASONING
+    if hasattr(REASONING, "fill"):
+        body = json.dumps({"model": "x", "max_tokens": 4000, "stream": True, "messages": [{"role": "user", "content": "Weather?"}]}).encode()
+
+        async def hear(leave):
+            sent, gone = [], asyncio.Event()
+
+            async def receive():
+                if not sent:
+                    sent.append(b"")
+                    return {"type": "http.request", "body": body, "more_body": False}
+                await gone.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(m):
+                sent.append(m.get("body", b""))
+                if leave and b"text_delta" in sent[-1]:
+                    gone.set()
+                    await asyncio.sleep(.2)
+            await web({"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "http_version": "1.1", "method": "POST", "path": "/v1/messages", "raw_path": b"/v1/messages", "root_path": "",
+                       "scheme": "http", "query_string": b"", "headers": [(b"content-type", b"application/json")], "client": ("t", 1), "server": ("t", 80)}, receive, send)
+            await asyncio.sleep(.1)
+            return b"".join(sent)
+        for leave in (False, True):
+            REASONING.__init__()
+            out = asyncio.run(hear(leave))
+            got = [(a.text, a.reasoning) for l in REASONING.d.values() for a in l]
+            if leave:
+                check("http", "a client that left: its reply is known, its reasoning is not", b"message_stop" not in out and len(got) == 1 and got[0][1] is None and got[0][0] and "Looking.".startswith(got[0][0]), got)
+            else:
+                check("http", "a whole streamed reply: its reasoning is kept once", b"message_stop" in out and got == [("Looking.", "Need it.\n")], (got, out[-300:]))  # (the mock's script from its start again)
     check("http", "effort none is rendered as low", enc('{"reasoning_effort": "low"}') == [int(x) for x in itertools.islice(last, last.index("36") + 1, last.index("37"))])
 
 

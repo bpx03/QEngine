@@ -14,8 +14,8 @@ void Engine::Impl::batch_init(int r) {
     const Card& t = mt[r];
     const u64 R = k.rows;
     d.pass = d.mr = true;
-    d.r = r, d.seqs = k.seqs, d.rows = k.rows, d.ctx = k.ctx, d.raw = k.raw, d.s = k.s, d.L = t.L, d.out = t.out, d.kmin = t.kmin, d.kscale = t.kscale;
-    if ((d.split = k.split)) d.turn = k.turn, d.km = k.km, d.rsc = k.rsc, d.hx = k.rx(R * HXB);
+    d.r = r, d.sm = k.sm, d.seqs = k.seqs, d.rows = k.rows, d.ctx = k.ctx, d.raw = k.raw, d.s = k.s, d.L = t.L, d.out = t.out, d.kmin = t.kmin, d.kscale = t.kscale;
+    if ((d.split = k.split)) d.turn = k.turn, d.km = k.km, d.rsc = k.rsc, d.hx = k.rx(R * HXB), d.lastk = t.lastk;
     d.head4 = mx[r].u ? (char*)mx[r].u : k.head4;
     // with tags or read by a later pass: own memory
     d.ctl = k.mal<Ctl>(1, true), d.sig = k.mal<unsigned>(3 * SIGB * 32, true), d.recv = k.rx(R * RBT), d.selg = k.mal<unsigned>(R * SEL_G + M5_CHK * 64, true);
@@ -41,16 +41,16 @@ void Engine::Impl::batch_pass(Card& d, int cap, bool fill) {
     d.labs.clear();
     unsigned *rW = d.sig, *cW = d.sig + 32, *cP = d.sig + 64, *cZ = d.sig + 2 * SIGB * 32, *cH = cZ + 32;
     auto dep = [&](const auto& j, unsigned* wc, int wn, unsigned* dc) { return Dep<std::decay_t<decltype(j)>>{j, wc, dc, d.ctl, wn}; };
-    launch(d, "B0 rows", 128, jobs(RowsIn{d.ctl, btab, d.sig, 3 * SIGB * 32, R}, RowsIn::blocks(3 * SIGB * 32, 128), CountFull{q.full, fill ? 0 : R}, 1), 0);
-    launch(d, "B1 in|pf", 384, jobs(MtpInR{d.ctl, bsrc, emb, c[r].x1, d.x1, c[r].ss1, d.ss1, q.ne, q.nh, q.inb, cfg.fp8_act}, 2, One<Pf>{{q.lin.p, 2 << 20, 41}, 0}, 41), 0);
+    launch(d, "B0 rows", 128, jobs(RowsIn{d.ctl, btab, d.sig, 3 * SIGB * 32, R, !fill}, RowsIn::blocks(3 * SIGB * 32, 128), CountFull{q.full, fill ? 0 : R}, 1), 0);
+    launch(d, "B1 in|pf", 384, jobs(MtpInR{d.ctl, bsrc, emb, c[r].x1, d.x1, c[r].ss1, d.ss1, q.ne, q.nh, q.inb, cfg.fp8_act}, 2, One<Pf>{{q.lin.p, 2 << 20, d.spread(41)}, 0}, d.spread(41)), 0);
     {
-        using W = TcR<F8, MTL_CH, 4, E_RAW, IN_RAW>;
+        using W = TcR<F8, MTL_CH, MTL_NW, E_RAW, IN_RAW>;
         const int T = 128, nw = grid<W>(H, T), nar = ArR::blocks(R, T), uw = units<W>(R);
         W w{};
         w.p = gemv(q.lin, q.inb + r * MTC, MXS, d.pwo, RS, nullptr, 1), w.p.nr = R, w.p.fq = cfg.fp8_act, w.p.ctl = d.ctl, w.rc = rW;
         ArP a0 = ar(d, 0, d.pwo, nullptr, &fresh, &l.mix, fill ? nullptr : &l.sc, true);
         a0.e.cnt = d.ctl->cnt;                             // the one exchange that fill passes run too
-        launch(d, "B2 lin>ar|pf", T, jobs(dep(w, nullptr, 0, cW), nw, ArR{a0, R, rW, 8 * uw}, nar, dep(One<Pf>{{l.gdp.p, 2 << 20, 82}, 0}, cW, nw * uw, nullptr), 82), q.lin.bytes(), nw * uw,
+        launch(d, "B2 lin>ar|pf", T, jobs(dep(w, nullptr, 0, cW), nw, ArR{a0, R, rW, 8 * uw}, nar, dep(One<Pf>{{l.gdp.p, 2 << 20, d.spread(82)}, 0}, cW, nw * uw, nullptr), d.spread(82)), q.lin.bytes(), nw * uw,
                {{"lin", 0, nw * uw}, {"ar", nw * uw, nar}});
     }
     if (fill) {                                            // q, k, v and the index key of every row, as in rows_block
@@ -73,15 +73,15 @@ void Engine::Impl::batch_pass(Card& d, int cap, bool fill) {
     for (int g = 0; g < NG; g++) p.e.wr[g] = mb[g].recv + RB3;
     p.e.rd = d.recv + RB3, p.e.ctl = d.ctl, p.e.cnt = d.ctl->cnt, p.e.rank = r, p.e.idx = 200;
     p.best = d.best, p.base = VR0[r], p.rows = VR[r], p.head = c[r].head.p, p.x = d.x1, p.sc = d.cand, p.ctl = d.ctl, p.outr = r == 0 ? bout : nullptr;
-    constexpr int ns = 164;
+    const int ns = d.spread(164, HWARPS / 4);
     const int T = 128;
     int nwarps = ns * 4;
     if (q.u) {
         Mat u; u.p = (char*)q.u, u.rows = DR, u.nb = H / 32, u.fmt = BF;
         GemvP g = gemv(u, d.x1, RS, q.z, DR, d.ss1, H);
         g.nr = R, g.ctl = d.ctl;
-        constexpr int nz = 82;
-        launch(d, "B7 proj>screen", 256, jobs(dep(BfW{g, nz}, nullptr, 0, cZ), nz), DR * 6144.0);
+        const int nz = d.spread(82);
+        launch(d, "B7 proj>screen", 256, jobs(dep(BfW<>{g, nz}, nullptr, 0, cZ), nz), DR * 6144.0);
         launch(d, "B8 screen", T, jobs(DraftScreenR{q.low, q.z, d.best, d.ctl, cH + 32, 0, VR[r], R, ns}, ns), (double)VR[r] / 8 * DT8);
     } else {                                               // the full head's screen, with the bounds as scores
         GemvP h{};
@@ -93,24 +93,14 @@ void Engine::Impl::batch_pass(Card& d, int cap, bool fill) {
 
 void Engine::Impl::batch_capture(int size, int cap, bool fill) {
     const std::array<int, 3> key{size, cap, fill};
-    if (!mb[0].graph.count(key)) par(NG, [&](int r) {
-        Card& d = mb[r];
-        d.use();
-        d.nr = size;
-        cudaGraph_t g;
-        CU(cudaStreamBeginCapture(d.s, cudaStreamCaptureModeThreadLocal));
-        batch_pass(d, key[1], fill);
-        CU(cudaStreamEndCapture(d.s, &g));
-        CU(cudaGraphInstantiate(&d.graph[key], g, 0));
-        CU(cudaGraphDestroy(g));
-    });
+    if (!made(mb, key)) par(NG, [&](int r) { mb[r].nr = size, make_graph(mb[r], key, [&] { batch_pass(mb[r], key[1], fill); }); });
 }
 
 // Starts a pass with `size` rows; its tag
 unsigned Engine::Impl::batch_launch(const std::vector<BatchRow>& rows, int size, bool fill) {
     int last = 0;
     for (auto& x : rows) last = std::max(last, x.pos);
-    const std::array<int, 3> key{size, fill ? 0 : bucket(last + 1), fill};
+    const std::array<int, 3> key{size, fill ? 0 : pass_bucket(last + 1), fill};
     batch_capture(size, key[1], fill);
     const unsigned tag = ++bstep;
     RowTab t{};
@@ -118,7 +108,11 @@ unsigned Engine::Impl::batch_launch(const std::vector<BatchRow>& rows, int size,
     t.n = size;
     for (int i = 0; i < size; i++) {
         t.seq[i] = cfg.seqs, t.seg[i] = i;                 // a spare row, whose draft nobody reads
-        if (i < (int)rows.size()) t.seq[i] = rows[i].seq, t.pos[i] = rows[i].pos, t.tok[i] = rows[i].tok, s.src[i] = rows[i].src, t.seg[i] = i && rows[i - 1].seq == rows[i].seq ? t.seg[i - 1] : i;
+        if (i < (int)rows.size()) {
+            const BatchRow& x = rows[i];
+            t.seq[i] = x.seq, t.pos[i] = x.pos, t.tok[i] = x.tok, s.src[i] = x.src, t.seg[i] = i && rows[i - 1].seq == x.seq ? t.seg[i - 1] : i;
+            if (!fill && noisy(x.seq)) t.smp[i].it = 1.f / samp[x.seq].temp, t.smp[i].key = noise_key(samp[x.seq].seed, x.pos + 2);   // as in mtp_launch
+        }
     }
     btab[tag & 7] = t, bsrc[tag & 7] = s;
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -143,7 +137,6 @@ struct Engine::Impl::Batch : BatchCosts {
     BatchStats st{};
     int idle = 0;                                          // rounds without a draft pass: now and then one shows whether drafts pay again
     explicit Batch(bool gdp8) : BatchCosts(gdp8) {}
-    static float chance(int depth, float conf) { return MTP_CHANCE[std::min(depth, 4)][std::upper_bound(MTP_BIN, MTP_BIN + 22, conf) - MTP_BIN]; }
 };
 
 void Engine::batch_add(int seq, int tok, int left, int eos) {
@@ -164,7 +157,7 @@ void Engine::batch_add(const Gen& g) {
     q.dr = g.drafts, q.masks = g.masks, q.depth = std::min(g.o.depth, MTPR - 1);
     for (size_t i = 0; i < q.dr.size(); i++) {             // a planned draft without a probability: the server's masks let it through
         q.conf.push_back(i < g.conf.size() && g.conf[i] > 0.f ? g.conf[i] : 0.96f);
-        q.P.push_back((i ? q.P.back() : 1.f) * Impl::Batch::chance((int)i, q.conf.back()));
+        q.P.push_back((i ? q.P.back() : 1.f) * draft_chance((int)i, q.conf.back(), m->noisy(g.seq)));
     }
     if (LkSeq* l = m->lks(g.seq)) {
         if (g.masks) l->n = 0;                             // planned drafts of the caller
@@ -186,11 +179,12 @@ BatchStats Engine::batch_stats(bool clear) {
 }
 
 void Engine::Impl::batch_warm() {
+    const bool st = steered(0);                            // the server's default; the graphs of the other form come on first use
     for (int size : SIZES) {
         if (size > cfg.rows) break;
         for (int b : buckets) {
-            for (bool smp : {false, true}) capture(size, b, true, smp);
-            if (mb[0].ctl) batch_capture(size, b, false);
+            for (bool smp : {false, true}) capture(size, b, true, smp, false, st);
+            if (mb[0].ctl) batch_capture(size, pass_bucket(b), false);
         }
         if (mb[0].ctl) batch_capture(size, 0, true);
     }
@@ -200,6 +194,13 @@ std::string Engine::batch_costs() const {
     std::string s;
     char t[96];
     for (int i = 0; i < NSIZES && m->batch; i++) snprintf(t, sizeof t, "%s%d: %.2f/%.2f", i ? ", " : "ms of a step / pass by rows: ", SIZES[i], m->batch->ms[i], m->batch->pass[i]), s += t;
+    if (m->rcost) {
+        snprintf(t, sizeof t, "%sone conversation, pass %.2f, %.3f tokens per ms, steps:", s.empty() ? "" : "\n", m->rcost->pass(), m->rcost->rate(0)), s += t;
+        for (int p : {2000, 60000, 200000, 332000}) {
+            snprintf(t, sizeof t, " at %dK", p / 1000), s += t;
+            for (int r = 1; r <= RCOST; r++) snprintf(t, sizeof t, " %.2f", m->rcost->step(r, p)), s += t;
+        }
+    }
     return s;
 }
 
@@ -320,7 +321,7 @@ std::vector<BatchOut> Engine::batch_step(int depth, const std::function<void(con
                 auto& q = b.s[go[j].s];
                 const int row = d ? (int)j : go[j].row;
                 const Draft x = e.batch_wait(tag, row);
-                const float p = Impl::Batch::chance(d, x.conf);
+                const float p = draft_chance(d, x.conf, e.noisy(q.id));
                 if (!d) q.first += 0.1f * (p - q.first);
                 if (!d && lk_take(weak[go[j].s], x.tok)) {        // the copy goes on past the MTP draft; the chain leaves it (dr has more than d + 1)
                     const LkCand& k = weak[go[j].s];

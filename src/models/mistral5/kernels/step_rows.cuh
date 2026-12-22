@@ -14,6 +14,7 @@ struct RowsIn {
             if (i == 0) ctl->step = step, ctl->base = step - 1;
             if (i < nr) ctl->cnt[i] += 1u;
             if (i < MAXR && t.n) ctl->pos[i] = t.pos[i], ctl->tok[i] = t.tok[i], ctl->seq[i] = t.seq[i], ctl->seg[i] = t.seg[i], ctl->keep[i] = t.keep[i], ctl->nforce[i] = 0, ctl->bad[i] = 0;
+            if (i < MAXR) for (int g = 0; g < SPG; g++) ctl->rst[g][i] = ctl->st[g][t.n ? t.seq[i] : ctl->seq[i]];
             if (smp && i < nr) ctl->smp[i] = t.smp[i];
             return;
         }

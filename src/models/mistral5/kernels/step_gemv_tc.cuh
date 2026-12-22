@@ -4,7 +4,7 @@
 // rows), NW warps share a tile and meet in shared memory.
 // Inputs go in without loss where the format allows it: bf16 values are exact in fp16 (INT8: times a power of two, the
 // rest of the norm is applied to the output), FP8-rounded values too.
-template <int FMT, int CH, int NW, int EPI, int IN = IN_RAW> struct Tc {
+template <int FMT, int CH, int NW, int EPI, int IN = IN_RAW, bool LATE = false> struct Tc {   // LATE: waits for GemvP::wc itself, with its first weights under way
     GemvP p;
     static constexpr int WV = FMT == BF ? 2 : 1;      // 16-byte words per lane and block (F4: half of one)
     struct Ck { uint4 v[8][WV]; unsigned sc, xr[4], lw[4], lb[4]; };
@@ -13,7 +13,7 @@ template <int FMT, int CH, int NW, int EPI, int IN = IN_RAW> struct Tc {
         return rsqrtf((((a.x + a.y) + (a.z + a.w)) + ((b.x + b.y) + (b.z + b.w)) + (((c.x + c.y) + (c.z + c.w)) + ((d.x + d.y) + (d.z + d.w)))) * p.ssn + 1e-5f);
     }
     DI static float pow2(float v) { return __uint_as_float(__float_as_uint(v) & 0x7f800000u); }
-    DI void run(int blk, int row, u64*) const {
+    DI void run(int blk, int row, u64* prof) const {
         __shared__ float sm[12][16];
         const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nt = (blockDim.x >> 5) / NW, tile = blk * nt + warp / NW, wt = warp % NW;
         const int g = lane >> 2, q4 = lane & 3, nb = p.nb;
@@ -46,6 +46,7 @@ template <int FMT, int CH, int NW, int EPI, int IN = IN_RAW> struct Tc {
             if (FMT != BF && left > 0) q.sc = __ldcs((const unsigned*)(cp + min(left, 8) * tc_blk(FMT)) + (FMT == I8 ? g * 2 + (q4 >> 1) : lane));
 #pragma unroll
             for (int k = 0; k < 4; k++) {
+                if (LATE) break;                          // behind the wait
                 q.xr[k] = g < left ? ((const unsigned*)xb)[xo + 4 * k] : 0u;
                 if (IN == IN_LN) q.lw[k] = ((const unsigned*)p.lnw)[xo + 4 * k], q.lb[k] = ((const unsigned*)p.lnb)[xo + 4 * k];
             }
@@ -53,12 +54,25 @@ template <int FMT, int CH, int NW, int EPI, int IN = IN_RAW> struct Tc {
         Ck cur, nxt;
         load(cur, 0);
         if (CH > 1) load(nxt, 1);
+        static_assert(!LATE || CH == 1);
+        if (LATE) {
+            wait_count(p.wc, p.ctl, p.wn);
+            PMARK(prof, 6);
+#if M5_NG == 4                                           // the row ends inside a chunk (WOG_NW): what lies behind it is of another layer, and a NaN times a weight of 0 is a NaN
+#pragma unroll
+            for (int k = 0; k < 4; k++) cur.xr[k] = b0 + g < nb ? ((const unsigned*)xb)[((b0 + g) * 32) / 2 + q4 + 4 * k] : 0u;
+#elif M5_NG == 2 || M5_NG == 3
+            static_assert(GOR % 256 == 0);
+#pragma unroll
+            for (int k = 0; k < 4; k++) cur.xr[k] = ((const unsigned*)xb)[((b0 + g) * 32) / 2 + q4 + 4 * k];
+#endif
+        }
         float hv[4] = {0.f, 0.f, 0.f, 0.f}, cv[4] = {0.f, 0.f, 0.f, 0.f};
         unsigned ring = 0;
         const int r = tile * 16 + (NW == 1 ? (q4 < 2 ? g + 8 * q4 : -100000) : (lane < 16 && wt == 0 ? lane : -100000));   // the matrix row this lane finishes
         float* hist = p.hist;
         if (EPI == E_CONV && r >= 0 && r < p.nconv) {
-            ring = p.ctl->pos[row], hist += (size_t)p.ctl->st[p.g][p.ctl->seq[row]] * p.ss;
+            ring = p.ctl->pos[row], hist += (size_t)p.ctl->rst[p.g][row] * p.ss;
             const float4 z = p.cw[r];
             cv[0] = z.x, cv[1] = z.y, cv[2] = z.z, cv[3] = z.w;
 #pragma unroll
@@ -122,7 +136,7 @@ template <int FMT, int CH, int NW, int EPI, int IN = IN_RAW> struct Tc {
                     mma_bf(ac2, d, x2, x3);
                     continue;
                 }
-                if (FMT == F4) pair4(w.x, a), pair4(w.y, d);
+                if (FMT == F4) tile4(w.x, w.y, a, d);
                 else if (FMT == F8) pair8(w.x, a[0], a[1]), pair8(w.y, a[2], a[3]), pair8(w.z, d[0], d[1]), pair8(w.w, d[2], d[3]);
                 else pairi(w.x, a[0], a[1]), pairi(w.y, a[2], a[3]), pairi(w.z, d[0], d[1]), pairi(w.w, d[2], d[3]);
                 mma(acc, a, x0, x1);

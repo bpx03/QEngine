@@ -1,6 +1,9 @@
 // Jobs of a launch: control block, dependencies inside a launch, profile marks, L2 prefetch. Piece of kernels.cuh.
 // A job has run(blk, row, pr). Blocks are dispatched in index order and wait only on lower indices, so every block that
 // is waited for is resident or done.
+// - A trip to memory beside a job that reads weights takes 1 to 3 us: a job asks for what it needs from Ctl in one trip (ldv: the compiler does not move it), for its weights before it waits
+//   (GemvP::wc, BfGR::wc), and for the page of a row's state through Ctl::rst.
+// - A launch finds its code gone from the SMs (they keep about 64 KB, a launch has 60 to 190): a chain of jobs pays for it at every link [m5-cold-code].
 struct Ctl {                       // one per card, device memory
     unsigned step, base;           // step tag (never reset); tag at the last counter reset
     unsigned pos[MAXR];            // index of the current token of a row
@@ -11,6 +14,7 @@ struct Ctl {                       // one per card, device memory
     unsigned seq[MAXR];            // multi-row steps: the sequence of a row, the first row of that sequence in this step, and whether the
     unsigned seg[MAXR], keep[MAXR];   // state takes the row at once (its token is certain; only a first row)
     int st[SPG][MAXR + 1];         // pages of a sequence's recurrent state, from the host (Impl::pages)
+    int rst[SPG][MAXR];            // the same by row of the step, written by its first launch: a job gets to a row's state in two trips to memory instead of three
     unsigned cnt[MAXR];            // multi-row steps: the steps that a row took part in, for tags (exchange_ar.cuh)
     SmpRow smp[MAXR];              // steps with sampled rows: how each row gets its token
 };
@@ -122,7 +126,7 @@ struct Pf {
 };
 struct PfSeq {                                           // Pf over the states of the step's sequences, a job per row: w + page * ss floats
     Pf p; const Ctl* ctl; int g; u64 ss;
-    DI void run(int blk, int row, u64* pr) const { if (ctl->seg[row] != (unsigned)row) return; Pf q = p; q.w += (u64)ctl->st[g][ctl->seq[row]] * ss * 4; q.run(blk, 0, pr); }
+    DI void run(int blk, int row, u64* pr) const { if (ctl->seg[row] != (unsigned)row) return; Pf q = p; q.w += (u64)ctl->rst[g][row] * ss * 4; q.run(blk, 0, pr); }
 };
 
 template <class... J> struct Js;

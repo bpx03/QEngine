@@ -16,7 +16,7 @@ from features.steering import DEFAULT as STEER_DEFAULT
 from features.think_budget import ThinkControl, empty_reply
 import formats
 from formats.dsml import DsmlParser
-from formats.qwen import Parser
+from formats.qwen import Parser, call_blocks, whole_tag
 from qe_env import env_int
 
 
@@ -321,24 +321,26 @@ class Job:
             e.watch_stops(self.slot)
         self.copied = e.last_copied()
         self.src = "archive" if e.last_from_archive() else ("other slot" if self.copied else "")
-        n = len(self.ids)
-        conv = getattr(getattr(self.ids, "agent", None), "conv", None)
-        later = conv is not None and conv.turns >= 2  # a later turn of a known conversation (not a cold start)
-        if n >= 16384 and 2 * self.reused < n and (self.src == "archive" or (self.prio >= 2 and later)):
-            # a long prompt that came back mostly uncached: a restore that found only an early checkpoint, or
-            # the main thread's context lost from the archive (an eviction it should have survived)
+        if self.cache_lost():
+            n = len(self.ids)
             diag("CACHE_PARTIAL", f"slot {self.slot} prompt {n} cached {self.reused} ({100 * self.reused // n} %, "
-                 f"src {self.src or 'none'}, {'main thread' if self.prio >= 2 else 'prio %d' % self.prio})")
+                 f"src {self.src or 'none'}, {'main thread' if self.prio >= 2 else 'prio %d' % self.prio}), "
+                 f"the conversation's last request ended at {self.ids.agent.conv.end}")
         g.cur_slot = self.slot
         self.t1 = time.time()
         g.metrics.prefill_done(self)
-        if not getattr(self.ids, "mm", None):  # off the scheduler thread: long prompts take ms
-            def check():
-                try:
-                    g.check_reuse(self)
-                except Exception as ex:
-                    print(f"check_reuse: {ex!r}", flush=True)
-            threading.Thread(target=check, daemon=True).start()
+        # off the scheduler thread and half a second later: long prompts take ms, and another thread's work holds up the reply's
+        # first steps too (the GIL)
+        def check(cand=None if getattr(self.ids, "mm", None) else g.recent_turns(self)):
+            try:
+                g.head_changed(self)
+                if cand is not None:
+                    g.check_reuse(self, cand)
+            except Exception as ex:
+                print(f"check_reuse: {ex!r}", flush=True)
+        later = threading.Timer(0.5, check)
+        later.daemon = True
+        later.start()
         self.det = Detok(g.tok, g.marks.out if getattr(g, "marks", None) is not None else None)  # (tags marked)
         self.n, self.finish, self.text_all, self.cut = 0, "length", "", False
         self.text_mk = ""
@@ -666,7 +668,7 @@ class Job:
         p = Parser(g.think_ids.open_at_end(self.ids, g.im_start))
         p.feed(self.text_mk)
         p.feed("", final=True, promote=True)
-        if not p.promoted or not re.search(r"<function=[^>\n]+>", p.tool_text):  # (as parse_tool_calls needs)
+        if not p.promoted or not any(whole_tag(b) for b in call_blocks(p.tool_text)):  # (a call without this '>' stays reasoning: the tools are not known here)
             return False
         print("WARNING: the reply ended inside <think> with a complete tool call: running the call", flush=True)
         if self.tc is not None:
@@ -823,6 +825,14 @@ class Job:
                 (self.bias is None or self.gen.engine.bias_mode == "full") and
                 not getattr(self.ids, "mm", None) and not (getattr(self, "tc", None) is not None and self.tc.active()))  # (forced close in flight)
 
+    def cache_lost(self):
+        """A long prompt that came back mostly uncached: a restore that found only an early checkpoint, or the main thread's
+        context lost from the archive. Only when the cache ended before the end of the conversation's last request: a long
+        new message behind a history that is cached to its last token is no loss."""
+        n, end = len(self.ids), getattr(getattr(getattr(self.ids, "agent", None), "conv", None), "end", None)
+        return (n >= 16384 and 2 * self.reused < n and (self.src == "archive" or self.prio >= 2) and
+                end is not None and self.reused < min(end, n) - 2)
+
     def check_done(self):
         """Release the slot and wake the caller once finished (or cancelled)."""
         if not self.finished and (self.cancelled() or self.gen.stopping):
@@ -906,12 +916,16 @@ class Job:
             # as soon as the client has the reply, so they run before done (review q27_1card3 M1: a fast agent turn
             # inside the release window would otherwise re-tokenize the reply text and miss the prefix cache)
             keep_out = None
-            if getattr(self, "det", None) and not getattr(self.ids, "mm", None) and (
-                    not self.cut or getattr(self, "keep", None) is not None):
+            if getattr(self, "det", None) and (not self.cut or getattr(self, "keep", None) is not None):
                 keep_out = self.det.ids if not self.cut else self.det.ids[:self.keep]
-                if not promoted:  # (the next turn renders a </think> the tokens don't have: not a changed reply)
+                self.gen.remember_turn(self.ids, keep_out, self.text_mk if self.reply_cut() else None)
+                conv = getattr(getattr(self.ids, "agent", None), "conv", None)
+                if conv is not None:
+                    conv.end = len(self.ids) + len(keep_out)
+                if getattr(self.ids, "mm", None):  # (images: only what the next turn needs)
+                    keep_out = None
+                elif not promoted:  # (the next turn renders a </think> the tokens don't have: not a changed reply)
                     self.gen.remember(self.affinity, self.ids, keep_out)
-                self.gen.remember_turn(self.ids, keep_out)
             self.done.set()
             self.gen.engine.release(self.slot)
             if getattr(self, "client_gone", False):
@@ -926,6 +940,9 @@ class Job:
                 self.gen.engine.release(self.slot)
             except Exception:
                 pass
+        info = getattr(self.ids, "agent", None)
+        if info is not None and getattr(self, "det", None) is None:  # (what its client sent did not change the cache)
+            info.ran, info.tools = False, None
         self.error = ex
         self.finished = True
         self.gen.metrics.finished(self, None if isinstance(ex, Cancelled) else ex)  # (a client that left: no error)

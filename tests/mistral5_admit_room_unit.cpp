@@ -10,7 +10,7 @@
 #include <vector>
 using namespace m5;
 #ifndef M5_KWIN
-#define M5_KWIN (43 * KVPG)                               // prefill.cuh: the default window
+#define M5_KWIN (129 * KVPG)                               // prefill.cuh: the default window
 #endif
 constexpr int KWIN = M5_KWIN;
 struct Pf {                                             // the members of Prefill that the extracted lines read
@@ -39,7 +39,7 @@ static bool engine_ok(const Pf& p, const std::vector<Seg>& sg, const char** why)
     }
     if (!(sg.size() == 1 || (kv <= (unsigned long long)p.ring() && ix <= (unsigned long long)kv_held(0, p.e.cfg.ctx)))) { *why = "setup: conversations do not fit together"; return false; }
 #endif
-    if (!(sg.size() == 1 || !Pf::wide(cend))) { *why = "run_chunk: a chunk above two windows holds one conversation"; return false; }
+    if (!(sg.size() == 1 || !Pf::wide(cend))) { *why = "run_chunk: a chunk above KWIN positions holds one conversation"; return false; }
     return true;
 }
 static std::vector<Seg> admit(const Pf& p, const std::vector<Seg>& want, int B) {   // prompt_multi's loop for whole pieces
@@ -82,9 +82,9 @@ int main() {
     for (bool split : {true, false}) {                  // search at the room edge: 2-piece lists, the second the largest the old rule admits
         Pf p{}; p.e.cfg.ctx = split ? 1044480 : 348160, p.e.cfg.kv_split = split;
         long long bad = 0, tot = 0, joint = 0;
-        for (int a = 255 * 1024; a <= 2 * KWIN; a += 32) for (int t = 25; t <= 4096; t += 13) {
-            const int na = a + t; if (na > 2 * KWIN) break;
-            const int nb_max = std::min(p.e.cfg.ctx, 2 * KWIN) - 96 - (na + 96);
+        for (int a = 255 * 1024; a <= KWIN; a += 32) for (int t = 25; t <= 4096; t += 13) {
+            const int na = a + t; if (na > KWIN) break;
+            const int nb_max = std::min(p.e.cfg.ctx, KWIN) - 96 - (na + 96);
             if (nb_max < 32) continue;
             const int pb = (nb_max - 40) / 32 * 32, tb = nb_max - pb;
             const auto pk = admit(p, {{a, t}, {pb, tb}}, 8192);
