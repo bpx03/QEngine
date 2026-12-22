@@ -162,9 +162,11 @@ class Markers:
                 self.tok_json = None
             return self._plain
 
-    def encode_segment(self, seg):
+    def encode_segment(self, seg, release_gil=False):
         """Ids of a rendered segment that holds sentinels: the template's markers as their tokens, the
-        rest (content with its markers restored) as plain text."""
+        rest (content with its markers restored) as plain text. When release_gil=True, calls
+        tokenizers' encode_batch([s]) (which wraps Rust tokenization in py.allow_threads) so worker
+        threads do not stall the asyncio event loop or /metrics server."""
         ids = []
         plain = None
         for k, piece in enumerate(self.atoms_rx.split(seg)):
@@ -173,7 +175,14 @@ class Markers:
             elif piece:
                 if SENT in piece:
                     plain = plain or self.plain_tok()
-                    ids += plain.encode(self.restore(piece), add_special_tokens=False).ids
+                    text = self.restore(piece)
+                    if release_gil and hasattr(plain, "encode_batch"):
+                        ids += plain.encode_batch([text], add_special_tokens=False)[0].ids
+                    else:
+                        ids += plain.encode(text, add_special_tokens=False).ids
                 else:
-                    ids += self.tok.encode(piece, add_special_tokens=False).ids
+                    if release_gil and hasattr(self.tok, "encode_batch"):
+                        ids += self.tok.encode_batch([piece], add_special_tokens=False)[0].ids
+                    else:
+                        ids += self.tok.encode(piece, add_special_tokens=False).ids
         return ids
