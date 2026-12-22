@@ -89,6 +89,7 @@ class SlowTokenizerProxy:
         self.delay_s = 0.0
         self.entered = threading.Event()
         self.finished = threading.Event()
+        self.batch_calls = 0
 
     def arm(self, trigger, delay_s):
         self.trigger = trigger
@@ -107,6 +108,15 @@ class SlowTokenizerProxy:
             time.sleep(self.delay_s)
             self.finished.set()
         return self._real.encode(text, *a, **k)
+
+    def encode_batch(self, texts, *a, **k):
+        self.batch_calls += 1
+        trig = self.trigger
+        if trig and any(trig in t for t in texts):
+            self.entered.set()
+            time.sleep(self.delay_s)
+            self.finished.set()
+        return self._real.encode_batch(texts, *a, **k)
 
     def __getattr__(self, name):
         return getattr(self._real, name)
@@ -280,8 +290,70 @@ def main():
             text=True,
         ).strip()
         assert out_env == "1", f"expected QE_ASYNC_PROMPT=1 -> ASYNC_PROMPT=True, got {out_env!r}"
+        assert proxy.batch_calls > 0, "expected ASYNC_PROMPT=1 to call encode_batch() for GIL release"
 
-        print("PASS: test_async_prompt (flag-off blocks as expected; flag-on keeps /health & /metrics responsive; parity & cache exact)")
+        # 7. Real HuggingFace tokenizers GIL-release check (no time.sleep proxy):
+        #    tokenizers.Tokenizer.encode() holds the GIL in PyO3; encode_batch([seg]) releases it.
+        real_tok = proxy._real
+        gen.tok = real_tok
+        if gen.marks is not None:
+            gen.marks.tok = real_tok
+        big_body = ("The quick brown fox jumps over the lazy dog in a long prompt GIL test. " * 25000)
+
+        def poll_real_count_tokens(async_on, salt):
+            gen.seg_cache.clear()
+            gen.seg_tokens = 0
+            gen_mod.ASYNC_PROMPT = async_on
+            h_lat, m_lat = [], []
+            stop = threading.Event()
+
+            def poller(url, out_list):
+                while not stop.is_set():
+                    try:
+                        st, _, dt = http_get(url, timeout=15.0)
+                        assert st == 200
+                        out_list.append(dt)
+                    except Exception as exc:
+                        out_list.append(exc)
+                        break
+                    time.sleep(0.015)
+
+            th_h = threading.Thread(target=poller, args=(f"{api_url}/health", h_lat), daemon=True)
+            th_m = threading.Thread(target=poller, args=(f"{metrics_url}/metrics", m_lat), daemon=True)
+            th_h.start()
+            th_m.start()
+            time.sleep(0.03)
+            t0 = time.monotonic()
+            st_c, body_c, wall_c = http_post_json(
+                f"{api_url}/v1/messages/count_tokens",
+                {"model": model_name, "messages": [{"role": "user", "content": f"{salt} " + big_body}]},
+                timeout=30.0,
+            )
+            dt_c = time.monotonic() - t0
+            stop.set()
+            th_h.join(timeout=5.0)
+            th_m.join(timeout=5.0)
+            assert st_c == 200 and body_c["input_tokens"] > 200_000, (st_c, body_c)
+            assert not any(isinstance(x, Exception) for x in h_lat + m_lat), (h_lat, m_lat)
+            max_h = max(h_lat) if h_lat else 0.0
+            max_m = max(m_lat) if m_lat else 0.0
+            print(f"  real-tok flag={int(async_on)}: count_tokens={body_c['input_tokens']} "
+                  f"wall={dt_c*1000:.1f}ms  /health max={max_h*1000:.1f}ms ({len(h_lat)} polls)  "
+                  f"/metrics max={max_m*1000:.1f}ms ({len(m_lat)} polls)")
+            return body_c["input_tokens"], dt_c, max_h, max_m, len(h_lat), len(m_lat)
+
+        nt0, wall0, mh0, mm0, _, _ = poll_real_count_tokens(False, "REAL_GIL_0")
+        nt1, wall1, mh1, mm1, nh1, nm1 = poll_real_count_tokens(True, "REAL_GIL_1")
+        assert nt0 == nt1, f"real-tok token count mismatch: {nt0} vs {nt1}"
+        assert mh0 >= wall0 * 0.45 and mm0 >= wall0 * 0.45, (
+            f"expected real tok.encode() with flag=0 to block /health & /metrics (wall={wall0:.3f}s, h={mh0:.3f}s, m={mm0:.3f}s)"
+        )
+        assert mh1 < 0.25 and mm1 < 0.25 and mh1 < wall1 * 0.35 and mm1 < wall1 * 0.35, (
+            f"expected real encode_batch() with flag=1 to release GIL (wall={wall1:.3f}s, h={mh1:.3f}s, m={mm1:.3f}s)"
+        )
+        assert nh1 >= 5 and nm1 >= 5, f"expected multiple polls while real encode ran, got h={nh1}, m={nm1}"
+
+        print("PASS: test_async_prompt (mock + real tokenizers GIL-release verified; parity & cache exact)")
     finally:
         gen_mod.ASYNC_PROMPT = False
         server.should_exit = True

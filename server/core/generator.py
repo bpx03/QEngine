@@ -838,7 +838,9 @@ class Generator:
                     ids.extend(t)
             return ids
 
-        # ASYNC_PROMPT=1: release seg_lock during tokenization so /metrics (guard_stats) and the scheduler stay unblocked
+        # ASYNC_PROMPT=1: release seg_lock and the Python GIL during tokenization so /health, /metrics
+        # (guard_stats) and the scheduler stay unblocked. HuggingFace tokenizers' single-item encode()
+        # holds the GIL in PyO3; encode_batch([seg]) runs inside py.allow_threads and releases it.
         for i, part in enumerate(text.split(sm)):
             seg = part if i == 0 else sm + part
             if not seg:
@@ -856,7 +858,12 @@ class Generator:
                         self.seg_cache[seg] = t
                         self.seg_tokens += len(t)
             if t is None:
-                t = mk.encode_segment(seg) if prot else self.tok.encode(seg, add_special_tokens=False).ids
+                if prot:
+                    t = mk.encode_segment(seg, release_gil=True)
+                elif hasattr(self.tok, "encode_batch"):
+                    t = self.tok.encode_batch([seg], add_special_tokens=False)[0].ids
+                else:
+                    t = self.tok.encode(seg, add_special_tokens=False).ids
                 with self.seg_lock:
                     prev = self.seg_cache.get(seg)
                     if prev is None:
