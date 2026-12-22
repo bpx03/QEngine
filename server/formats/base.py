@@ -126,6 +126,10 @@ class ChatFormat:
         return (bool(part) and stop.lstrip().startswith("</") and any(x in stop for x in self.CALL_ENDS)
                 and self.values_closed(part + stop))
 
+    def mend(self, tool_text, tools):
+        """The tool text of a reply that the model ended itself, with calls that cannot be read made readable"""
+        return tool_text
+
     def leftover(self, tool_text):
         return ""
 

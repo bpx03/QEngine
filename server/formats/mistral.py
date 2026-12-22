@@ -201,6 +201,27 @@ def load_args(s):
         return None
 
 
+# [args-mend] a quote behind a number, true, false or null ({"id": 5", "x": 1}): 3 of the 4 calls out of 3,170 in real agent sessions
+# that were no JSON; each of them reached the client as text and ended its session
+_BARE = re.compile(r"[:\[,]\s*(?:-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)\Z")
+
+
+def mend_args(s):
+    """The arguments object of s without such quotes, None when it is none then. Only where the JSON reader stops, so text
+    inside a string is never touched; every other slip has more than one reading and is not guessed."""
+    for _ in range(16):
+        try:
+            json.loads(s, strict=False)
+            return load_args(s)
+        except json.JSONDecodeError as e:
+            if s[e.pos:e.pos + 1] != '"' or not _BARE.search(s, 0, e.pos):
+                return None
+            s = s[:e.pos] + s[e.pos + 1:]
+        except (ValueError, RecursionError):
+            return None
+    return None
+
+
 def _head(seg):
     """(name, start of the arguments) of one call's text after its [TOOL_CALLS]; None: the arguments have not begun.
     They begin after [ARGS] or, without it, at the first brace (the vendor's parser takes both)."""
@@ -607,6 +628,25 @@ class MistralFormat(ChatFormat):
     def structured(self, tok, c):
         c.m = ThinkFirst(tok, c.m)
 
+    def mend(self, text, tools):
+        """The calls of a reply that the model ended itself, as text, the unreadable ones made readable: mend_args, or, for a
+        tool of the request that has required arguments, none at all: the client refuses such a call, the model reads the
+        error and writes it again. As text it would end an agent's session; a guess could write a wrong file."""
+        need = {t.get("function", t).get("name"): (t.get("function", t).get("parameters") or {}).get("required") for t in tools or []}
+        out = [text.split(CALL, 1)[0]]
+        for s in _segments(text):
+            h = _head(s)
+            if read_call(s) is None and h is not None and _NAME.fullmatch(h[0]):
+                args = mend_args(unmark(s[h[1]:]).strip())
+                if args is not None:
+                    diag("TOOL_ARGS_MENDED", f"{h[0]}: a quote behind a bare value left out")
+                    s = s[:h[1]] + _dumps(args)
+                elif need.get(h[0]):
+                    diag("TOOL_ARGS_UNREADABLE", f"{h[0]}: {len(s)} chars are no JSON, sent without arguments; starts {unmark(s)[:80]!r}")
+                    s = s[:h[1]] + "{}"
+            out.append(CALL + s)
+        return "".join(out)
+
     def parse_calls(self, text, tools, ended=False):
         return [c for c in map(read_call, _segments(text)) if c is not None]
 
@@ -646,7 +686,7 @@ class MistralFormat(ChatFormat):
         p, out, calls = MistralParser(), {"reasoning": "", "content": ""}, []
         for kind, t in p.feed(text_mk) + p.feed("", final=True):
             out[kind] += t
-        for s in _segments(p.tool_text):
+        for s in _segments(self.mend(p.tool_text, None)):  # (the client has the mended call and sends that back)
             c = read_call(s)
             if c is None:
                 out["content"] += unmark(CALL + s)  # (as leftover / plain give it to the client)
@@ -657,4 +697,4 @@ class MistralFormat(ChatFormat):
     def answer_call(self, job):
         p = MistralParser()
         parts = p.feed(job.text_mk) + p.feed("", final=True)
-        return "".join(t for k, t in parts if k == "content"), bool(self.parse_calls(p.tool_text, None))
+        return "".join(t for k, t in parts if k == "content"), bool(self.parse_calls(self.mend(p.tool_text, None), None))

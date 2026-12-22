@@ -96,6 +96,8 @@ def tool_calls_or_text(parser, tools, tchoice, no_calls, ended=False, cut=False)
             parser.call_cut = True
             diag("TOOL_CALL_CUT", f"the reply was cut inside a tool call ({len(part)} chars): not returned as a call; "
                                   f"starts {unmark(part)[:80]!r}")
+    if ended and not no_calls and text:
+        text = active().mend(text, tools)
     parsed = [] if no_calls or not text else parse_tool_calls(text, tools, ended)
     calls = tool_choice.filter_calls(tchoice, parsed) if not no_calls else []
     # review r17 L10: calls that parse but tool_choice filters out also leave the reply empty otherwise

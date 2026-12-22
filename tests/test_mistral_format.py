@@ -1,7 +1,7 @@
 """CPU test of the Mistral 5 chat format: tokenizer, prompt rendering, reply parser, constraints, and the HTTP routes on the
 mock engine. No GPU. Vectors: tests/data/mistral5/*.json (tests/gen_mistral_vectors.py wrote them with the vendor's library).
 
-  python3 tests/test_mistral_format.py [group ...]     groups: parser tokenize render reuse breaks detok track masks profile http
+  python3 tests/test_mistral_format.py [group ...]     groups: parser mended tokenize render reuse breaks detok track masks profile http
 QE_MISTRAL5_MODEL: a directory with tekken.json + params.json (default models/Mistral-5-Nano); without it only
 `parser` runs (it needs no tokenizer)."""
 import itertools
@@ -28,7 +28,7 @@ TMP = tempfile.mkdtemp(prefix="qe_mistral_")
 os.environ["QE_DIAG_LOG"] = os.path.join(TMP, "diag.log")
 os.environ["QE_WARMUP"] = "0"
 MODEL = os.environ.get("QE_MISTRAL5_MODEL", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "Mistral-5-Nano"))
-GROUPS = sys.argv[1:] or ["parser", "tokenize", "render", "reuse", "breaks", "detok", "track", "masks", "profile", "http"]
+GROUPS = sys.argv[1:] or ["parser", "mended", "tokenize", "render", "reuse", "breaks", "detok", "track", "masks", "profile", "http"]
 sys.argv = sys.argv[:1]
 
 import formats  # noqa: E402
@@ -468,10 +468,53 @@ def http():
     check("http", "effort none is rendered as low", enc('{"reasoning_effort": "low"}') == [int(x) for x in itertools.islice(last, last.index("36") + 1, last.index("37"))])
 
 
+def mended():
+    """[args-mend] calls whose arguments are no JSON, as the model wrote them in real sessions: whole and in pieces, ended by the model or cut"""
+    T = [{"type": "function", "function": {"name": n, "parameters": {"type": "object", "properties": {}, "required": q}}} for n, q in
+         (("nav", ["tabId", "url"]), ("Write", ["file_path", "content"]), ("Free", []))]
+    call = lambda n, a: mark("[TOOL_CALLS]") + n + mark("[ARGS]") + a
+
+    def run(text, step=0, ended=True, cut=False, tools=T):
+        q, out = MistralParser(), ""
+        for i in range(0, len(text), step or len(text)):
+            out += "".join(x for _, x in q.feed(text[i:i + (step or len(text))]))
+        out += "".join(x for _, x in q.feed("", final=True))
+        c, rest = formats.tool_calls_or_text(q, tools, None, False, ended, cut)
+        return [(x["name"], x["arguments"]) for x in c], out + rest
+
+    url = r'https://a.b/?q=1&s=\"x: 5\"'  # (inside a string: never touched)
+    good = ("nav", {"tabId": 404, "url": 'https://a.b/?q=1&s="x: 5"'})
+    ok = '{"tabId": 404, "url": "%s"}' % url
+    for name, bad, want in [
+            ("quote behind a number", '{"tabId": 404", "url": "%s"}' % url, good),
+            ("at the end", '{"url": "%s", "tabId": 404"}' % url, good),
+            ("float, true, null, in a list", '{"tabId": -1.5e3", "url": [1", 2, true", null"], "z": false"}', ("nav", {"tabId": -1500.0, "url": [1, 2, True, None], "z": False})),
+            ("a lone backslash in a file", '{"file_path": "/a", "content": "x[1]\\ \\ty"}', ("Write", {})),
+            ("a quote that ends the string early", '{"file_path": "/a", "content": "say "hi""}', ("Write", {})),
+            ("half an object", '{"file_path": "/a", "content": "x', ("Write", {})),
+            ("a second object behind it", ok + ' {"b": 1}', None)]:
+        for step in (0, 1, 7):
+            n = want[0] if want else "nav"
+            got = run("I look." + call(n, bad), step)
+            if want:
+                check("mended", name, got == ([want], "I look."), got)
+            else:
+                check("mended", name, got[0] == [good], got)
+    two = run(call("nav", '{"tabId": 404", "url": "%s"}' % url) + call("nav", ok))
+    check("mended", "a mended call and a good one, no text", two == ([good, good], ""), two)
+    check("mended", "a good call stays", run(call("nav", ok)) == ([good], ""))
+    for name, kw, n, bad in [("cut from outside", {"ended": False, "cut": True}, "Write", '{"file_path": "/a", "content": "x'), ("not ended by the model", {"ended": False}, "nav", '{"tabId": 404", "url": "u"}'),
+                             ("a tool without required arguments is never run empty", {}, "Free", '{"a": "b'), ("a tool that the request does not have", {}, "Other", '{"a": "b'), ("no tools", {"tools": None}, "Write", '{"a": "b')]:
+        got = run(call(n, bad), **kw)
+        check("mended", name, got[0] == [] and bad in got[1], got)
+    r = F.reply_content(call("nav", '{"tabId": 404", "url": "%s"}' % url))
+    check("mended", "the turn that comes back is the same call", r[2] == [{"name": good[0], "arguments": good[1]}] and not r[1], r)
+
+
 def main():
     have = os.path.exists(os.path.join(MODEL, "tekken.json"))
     for g in GROUPS:
-        if g != "parser" and not have:
+        if g not in ("parser", "mended") and not have:
             print(f"SKIP {g}: no tekken.json in {MODEL}")
             continue
         globals()[g]()
