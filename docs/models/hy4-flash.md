@@ -100,7 +100,7 @@ docker run -d --name qengine-hy4-w8a16 \
 | Flag | Default | Description |
 |---|---|---|
 | `--max-ctx` | `262144` | Active context per conversation (supports up to `1M` native with `--kv-ram ram`) |
-| `--kv-ram {auto,ram,vram,0,1}` | `auto` | Active DSA KV cache placement (`auto` = host RAM when `--max-ctx > 65536` or `HY4_KV=ram`; `ram`/`1` = shared pinned host RAM; `vram`/`0` = GPU VRAM) |
+| `--kv-ram {auto,ram,vram,0,1}` | `auto` | Active DSA KV cache placement (`auto` = host RAM when `--max-ctx > 65536` or `HY4_KV=ram`; `ram`/`1` = shared pinned host RAM; `vram`/`0` = lazy CUDA VMM GPU VRAM, `HY4_KV_VMM=1`, grows from 8K base and shrinks back on reset) |
 | `--kv-ram-tokens N` | `4M` | Total host-RAM KV capacity across active (`--max-ctx`) + archived conversations (`HY4_KV_RAM_TOKENS`) |
 | `--archive-gib F` | `32.0` *(auto-sized from `--kv-ram-tokens`)* | Explicit cap on host-RAM KV conversation archive (`0` disables RAM archive on tight-RAM hosts) |
 | `--disk-cache DIR` | *(off)* | Persistent NVMe disk KV cache directory (v2 `.hy4k` format with embedded 32K partial-prefix checkpoints; backwards-compatible with v1) |
@@ -114,7 +114,7 @@ docker run -d --name qengine-hy4-w8a16 \
 | `--no-dfly` | *(off)* | Disable built-in 5-layer DFly2 speculative drafter |
 | `--dfly-tau F` | `0.45` | DFly2 confidence-head survival threshold (`0` = always verify all 5 drafts) |
 | `--think {0,1}` / `--reasoning-effort` | `1` / `high` | Hy4's chat template supports `high` (full reasoning) and `no_think`; pair with `--thinking-budget 0` for unbounded reasoning |
-| `--vision {0,1}` / `--vision-device` / `--max-image-pixels` | `0` / `cpu` / `8400000` | SigLIP2-So400m vision encoder (CPU default = 0 VRAM overhead, `~0.9 s` load; GPU via `--vision-device cuda:N`) |
+| `--vision {0,1}` / `--vision-device` / `--max-image-pixels` | `0` / `cpu` / `8400000` | SigLIP2-So400m vision encoder (`cpu` default = 0 MiB VRAM, 0 CUDA context, native FP32; `--vision-device cuda:N` defaults to on-demand pinned-host streaming via `hy4_vram_lend` with 0 permanent MoE slot loss, `~0.41 s` at `1536×1536`, `cos=0.999968` vs CPU FP32; `QE_VISION_ONDEMAND=0` switches to resident mode) |
 | `--max-active N` / `--serial` | `8` / *(off)* | Concurrent time-sliced requests (`--serial` forces 1 at a time) |
 | `--route-margin F` / `--drop-w F` | *(off / 0)* | Optional lossy cache-aware routing / adaptive top-k (both OFF / exact routing by default) |
 
@@ -126,17 +126,41 @@ docker run -d --name qengine-hy4-w8a16 \
 | `HY4_TP_GROUPS` | balanced (`ceil/floor(12/N)`) | Heterogeneous per-rank expert group split summing to `12` (e.g. `4,4,2,2` for mixed VRAM / PCIe) |
 | `HY4_NOP2P` | `0` | `1` = force no-P2P host-RAM collectives even if P2P is available |
 | `HY4_KV` / `HY4_KV_RAM_TOKENS` | `auto` / `4M` | Host-RAM DSA KV mode (`ram`/`vram`) and total token pool |
+| `HY4_KV_VMM` / `HY4_KV_BASE_CTX` | `1` / `8192` | Lazy CUDA VMM for VRAM-resident DSA KV (`--kv-ram vram`): maps base `8K` tokens upfront (`10 MiB/layer`), grows in `2 MiB` steps via 1:1 handover from `dpool_vmm`, shrinks back on `reset()` (`0` disables VMM) |
+| `HY4_XIK_VMM` / `HY4_XIK_BASE_CTX` | `1` / `32768` | Lazy CUDA VMM for DSA compressed-indexer keys `W.x_ik`: maps `2 MiB/layer` base (`32K` ctx), grows on demand up to `1M` via `dpool_vmm` tail handover, shrinks back on `reset()` (`0` disables VMM) |
+| `HY4_BORROW` / `HY4_BLAS_WS_MB` | `1` / `8` | Borrow prefill activation workspace slab from `c.dpool` tail (`1`) and return 100% of slots to decode; pre-reserved cuBLAS workspace per GPU in MiB |
 | `HY4_EXPERT_PRIOR` / `HY4_STATIC_FRAC` / `HY4_NO_PRIOR` | `<ckpt>/expert_prior.bin` / `0.40` / `0` | Routing prior path, static VRAM pinning fraction (`0.80` shrinks 4×3090 host expert RAM to `86–92.5 GiB` for 128 GB hosts), or disable |
 | `HY4_QABS_W8` | `1` (Full-W8) / `0` (BF16) | Load-time W8 quantization of post-absorption MLA `a_wq_abs` (`0` keeps BF16, halving math KL on Full-W8A16) |
-| `HY4_CPU_LANE` / `HY4_CPU_THREADS` / `HY4_OS_CPUS` | `auto` / `0` / `auto` | CPU lane enable (`auto`/`0`/`1`), explicit worker count, explicit OS core reservation |
+| `HY4_CPU_LANE` / `HY4_CPU_THREADS` / `HY4_OS_CPUS` | `auto` / `0` / `auto` | CPU lane enable (`auto`/`0`/`1`), explicit worker count, explicit OS core reservation (also accepts `HY4_OS_CORES`) |
 | `HY4_CPU_PCT_R1` / `HY4_CPU_PCT_BATCH` | `80/85` (`>=14` th) or `70/65` (`<14` th) | Percentage of cold experts offloaded to CPU at `R=1` and `R>1` (try `95–100` on narrow x4 risers, `55–70` on 2–4 ch DDR4) |
+| `HY4_CPU_ISA` / `HY4_CPU_VERIFY` | `auto` / `0` | Diagnostic CPU ISA override (`auto`/`avx2`/`scalar` to test scalar fallback); `1` = runtime INT16-vs-FP32 CPU-lane parity verifier |
 | `HY4_CPU_ECORES` / `HY4_CPU_SMT` / `HY4_CPU_FP32` | `0` / `0` / `0` | Opt-in Intel E-cores in CPU lane, opt-in SMT sibling workers, or FP32 FMA (`1`) instead of 15-bit `INT16` `vpmaddwd` |
 | `HY4_NUMA_INTERLEAVE` | `1` | Auto `mbind(MPOL_INTERLEAVE)` on multi-NUMA hosts (`0` disables) |
 | `HY4_CP_STEP` / `HY4_DISK_EAGER_TOKS` / `HY4_DISK_EAGER` | `32768` / `65536` / `0` | Periodic partial-prefix KV checkpoint stride, large-prefill eager persist threshold, and per-turn eager persist toggle |
 | `HY4_KV_BIG_STAGE` / `HY4_PF_WARM` / `HY4_AR_EARLY` / `HY4_BG_BOUND` | `1` / `1` / `1` / `1` | Long-context prefill KV staging, post-prefill cache warm, early MoE AllReduce overlap, post-DFly2 H2D deferral |
 | `HY4_ENGRAM_THREADS` / `HY4_ENGRAM_SCALE` | `clamp(ncpu/2,4,16)` / `0` | Parallel `pread()` thread count for `--engram-ram 1`; force explicit scale load in NVMe mode |
 | `HY4_DFLY_ADAPT` / `HY4_GRAPH` / `HY4_STATS` | `1` / `1` / `0` | Adaptive DFly2 EMA cooldown, decode CUDA Graphs, per-request throughput/lane telemetry |
-| `HY4_CHECK_POOL` | `0` | `1` = runtime integrity check verifying `D_.h_dslot` / `D_.dyn_e` / `W.d_dslot` / VRAM expert bytes across dynamic evictions and VMM grow/shrink (zero overhead when `0`) |
+| `HY4_CHECK_POOL` | `0` | `1` = runtime integrity check verifying `D_.h_dslot` / `D_.dyn_e` / `W.d_dslot` / VRAM expert bytes across dynamic evictions, VMM grow/shrink, and vision lending (zero overhead when `0`) |
+| `QE_VISION_ONDEMAND` / `QE_VISION_WAIT_S` / `QE_ASYNC_PROMPT` | `1` / `600` / `0` | On-demand CUDA vision (`hy4_vram_lend`, `0` = resident `--reserve-gb 1.5`); max wait for lent VRAM pages; opt-in `1` = offload prompt tokenization & CPU vision off FastAPI's event loop (`asyncio.to_thread`) |
+
+### Source Build Overrides & Portability Self-Tests
+
+`src/models/hy4/build.sh` and `src/models/hy4/CMakeLists.txt` support portable cross-rig builds (no `-march=native`):
+
+```bash
+# Default: auto-detect host GPUs via nvidia-smi (always including sm_86), generic x86-64 tuning
+bash src/models/hy4/build.sh
+
+# Multi-arch SASS + PTX (Ampere A100/3090, Ada 4090, Hopper H100) + custom CUDA toolkit root
+CU=/usr/local/cuda CUDA_ARCH="80;86;89;90" CPU_TUNE=generic OUT=/path/to/build_hy4 bash src/models/hy4/build.sh
+
+# CPU-only portability & ISA verification (no GPU required)
+cmake --build build_hy4 --target hy4_topo_unit hy4_isa_audit kv_disk_unit
+ctest --test-dir build_hy4 -R '^(hy4_topo_unit|hy4_isa_audit|kv_disk_unit)$' --output-on-failure
+```
+
+- `hy4_topo_unit` verifies `build_cpu_core_map_from_topo()` across bare-metal EPYC, ESXi/KVM flattened-L3 VMs, 1-CCD/2-CCD Ryzen X3D, Intel Hybrid P+E (with & without HT), 2P Xeon/EPYC (44C–192C), 12-GPU high-TP, plus INT16 vs FP32 Q8 CPU-lane slice parity.
+- `hy4_isa_audit` (`tests/test_hy4_isa.py`) runs `objdump -d -C` on compiled `tier_lane.cpp.o` objects and enforces **0** unauthorized AVX/VEX/EVEX instructions outside target-attributed `*_avx2` / `*_avx512` functions.
 
 ---
 
