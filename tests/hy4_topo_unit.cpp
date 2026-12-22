@@ -88,6 +88,7 @@ void check_no_dups_and_valid(const char* name, const std::vector<CpuTopoEntry>& 
 
     if (expect_disjoint_tp) {
         CHECK(!m.compact_tp, "%s: expected non-compact TP", name);
+        CHECK(!m.tp_lane_shared, "%s: expected disjoint TP/lane physical cores", name);
         CHECK(tp_s.size() == m.tp_cpus.size(), "%s: duplicate tp_cpus", name);
         for (int c : m.tp_cpus) {
             CHECK(!os_s.count(c), "%s: tp overlaps os on cpu %d", name, c);
@@ -144,7 +145,8 @@ void test_ryzen_x3d_1ccd_and_2ccd() {
     // 1-CCD Ryzen 7 9800X3D (8C/16T) on 4x3090 -> compact_tp preserves 7 physical lane cores
     auto t8 = make_epyc(1, 1, 8, /*smt=*/true, /*flat_l3=*/false);
     auto m8 = build_cpu_core_map_from_topo(t8, 4, 0);
-    CHECK(m8.phys_cores == 8 && m8.l3_domains == 1 && m8.compact_tp, "9800X3D: compact_tp expected");
+    CHECK(m8.phys_cores == 8 && m8.l3_domains == 1 && m8.compact_tp && m8.tp_lane_shared,
+          "9800X3D: compact_tp + tp_lane_shared expected");
     CHECK(m8.os_cpus.size() == 1 && m8.tp_cpus.size() == 4 && m8.lane_cpus.size() == 7,
           "9800X3D: os=%zu tp=%zu lane=%zu", m8.os_cpus.size(), m8.tp_cpus.size(), m8.lane_cpus.size());
     check_no_dups_and_valid("9800X3D", t8, m8, false);
@@ -190,7 +192,8 @@ void test_intel_hybrid_ht_and_noht() {
     std::map<int, CpuTopoEntry> by285;
     for (const auto& e : t285) by285[e.cpu] = e;
     auto m285 = build_cpu_core_map_from_topo(t285, 4, 0, -1, /*allow_ecores=*/false, /*allow_smt=*/false);
-    CHECK(m285.hybrid_intel && m285.p_cores == 8 && m285.e_cores == 16, "285K: counts");
+    CHECK(m285.hybrid_intel && m285.p_cores == 8 && m285.e_cores == 16 && m285.compact_tp && m285.tp_lane_shared,
+          "285K/270K: expected compact_tp + tp_lane_shared (auto spin_us=0)");
     for (int c : m285.os_cpus) CHECK(by285[c].is_atom, "285K: OS cpu %d should be E-core", c);
     for (int c : m285.tp_cpus) CHECK(!by285[c].is_atom, "285K: TP cpu %d must NEVER be E-core", c);
     for (int c : m285.lane_cpus) CHECK(!by285[c].is_atom, "285K: lane cpu %d must be P-core", c);
@@ -291,6 +294,14 @@ void test_cpu_lane_i16_vs_fp32_parity() {
     CHECK(rel < 1e-2f, "INT16 vs FP32 parity too loose: max_abs=%g max_mag=%g rel=%g", max_abs, max_mag, rel);
     printf("hy4_topo_unit: CPU slice INT16 vs FP32 parity OK (avx2=%d, max_abs=%.3e, max_mag=%.3e, rel=%.3e)\n",
            cpu_has_avx2_fma_f16c() ? 1 : 0, max_abs, max_mag, rel);
+
+    // Verify Hy4CpuLane::init honors default_spin_us=0 (auto-selected when tp_lane_shared=true)
+    if (!getenv("HY4_CPU_SPIN_US")) {
+        Hy4CpuLane lane;
+        lane.init({0, 1}, 4, 384, /*default_spin_us=*/0);
+        CHECK(lane.active() && lane.spin_us() == 0, "expected default_spin_us=0, got %d", lane.spin_us());
+        lane.destroy();
+    }
 }
 
 }  // namespace

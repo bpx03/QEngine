@@ -49,7 +49,8 @@ struct CpuCoreMap {
     bool hybrid_intel = false;  // true when Intel P-core (cpu_core) + E-core (cpu_atom) topology detected
     int p_cores = 0;
     int e_cores = 0;
-    bool compact_tp = false;    // true when TP rank threads share SMT siblings / OS cores to avoid starving lane cores
+    bool compact_tp = false;     // true when TP rank threads share SMT siblings / OS cores to avoid starving lane cores
+    bool tp_lane_shared = false; // true when any TP thread shares a logical/physical core with lane_cpus (auto spin_us=0)
 };
 
 struct CpuTopoEntry {
@@ -92,11 +93,14 @@ class Hy4CpuLane {
     Hy4CpuLane& operator=(const Hy4CpuLane&) = delete;
 
     // Start pinned worker threads on `lane_cpus` (rank-0 caller does NOT steal a lane core).
-    void init(const std::vector<int>& lane_cpus, int ngpu, int max_inter_r);
+    // `default_spin_us` sets the busy-wait spin window unless overridden by `HY4_CPU_SPIN_US`
+    // (pass 0 when TP rank threads share physical cores with `lane_cpus` to avoid spin starvation).
+    void init(const std::vector<int>& lane_cpus, int ngpu, int max_inter_r, int default_spin_us = 3000);
     void destroy();
 
     bool active() const { return nthreads_ > 0; }
     int num_threads() const { return nthreads_; }
+    int spin_us() const { return spin_us_; }
     bool use_fp32() const { return use_fp32_; }
     void set_use_fp32(bool v) { use_fp32_ = v; }
 

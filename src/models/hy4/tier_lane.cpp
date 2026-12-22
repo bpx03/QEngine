@@ -721,6 +721,24 @@ CpuCoreMap build_cpu_core_map_from_topo(const std::vector<CpuTopoEntry>& topo, i
     const int n_lane = (req_lane_threads > 0) ? std::min(req_lane_threads, n_avail) : std::min(n_avail, auto_cap);
     m.lane_cpus.assign(cand_lane.begin(), cand_lane.begin() + std::max(0, n_lane));
     std::sort(m.lane_cpus.begin(), m.lane_cpus.end());
+
+    // Detect whether any GPU TP rank thread shares a physical (or logical) core with a lane worker.
+    // On compact/hybrid CPUs (e.g. 8P+16E Intel Core Ultra w/ HT off, or 8C-16C Ryzen SMT), busy-spinning
+    // lane workers starve co-located TP driver threads unless spin_us defaults to 0.
+    std::map<int, std::pair<int, int>> cpu_to_phys;
+    for (const auto& e : topo) cpu_to_phys[e.cpu] = {e.pkg, e.core};
+    std::set<std::pair<int, int>> lane_phys_set;
+    for (int c : m.lane_cpus) {
+        auto it = cpu_to_phys.find(c);
+        if (it != cpu_to_phys.end()) lane_phys_set.insert(it->second);
+    }
+    for (int c : m.tp_cpus) {
+        auto it = cpu_to_phys.find(c);
+        if (it != cpu_to_phys.end() && lane_phys_set.count(it->second)) {
+            m.tp_lane_shared = true;
+            break;
+        }
+    }
     return m;
 }
 
@@ -796,7 +814,7 @@ bool pin_current_thread_set(const std::vector<int>& cpus) {
 
 // ---------------------------------------------------------------- Hy4CpuLane
 
-void Hy4CpuLane::init(const std::vector<int>& lane_cpus, int ngpu, int max_inter_r) {
+void Hy4CpuLane::init(const std::vector<int>& lane_cpus, int ngpu, int max_inter_r, int default_spin_us) {
     destroy();
     nthreads_ = (int)lane_cpus.size();
     if (nthreads_ <= 0) return;
@@ -805,6 +823,7 @@ void Hy4CpuLane::init(const std::vector<int>& lane_cpus, int ngpu, int max_inter
     max_inter_r_ = std::max(128, max_inter_r);
     use_avx2_ = cpu_has_avx2_fma_f16c();
     use_fp32_ = !use_avx2_;  // Default to 15-bit INT16 vpmaddwd on AVX2 hosts; scalar FP32 fallback otherwise
+    spin_us_ = std::max(0, default_spin_us);
     if (const char* s = getenv("HY4_CPU_SPIN_US"); s && *s) spin_us_ = std::max(0, atoi(s));
     if (const char* s = getenv("HY4_CPU_INT16"); s && *s) use_fp32_ = (!use_avx2_) || (atoi(s) == 0);
     if (const char* s = getenv("HY4_CPU_FP32"); s && *s) use_fp32_ = (!use_avx2_) || (atoi(s) != 0);

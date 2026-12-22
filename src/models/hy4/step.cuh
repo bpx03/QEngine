@@ -117,6 +117,9 @@ static int decode_spec_tp(Engine* E, int t, std::vector<int>& out, StepTimes* tm
     bool dfly_can = E->dfly_on && E->dfly_have_h && E->pos >= 1 && E->pos + DFLY_QW <= E->o.maxctx;
     if (dfly_can && E->dfly_adapt && E->dfly_skip_cd > 0) {
         E->dfly_skip_cd--;
+        // Lift EMA above the 1.45 cooldown floor once cooldown ends so the recovery probe gets a fair shot
+        // (stays < 1.95 so the probe still uses conservative n<=2 / tau+0.20).
+        if (E->dfly_skip_cd == 0 && E->dfly_acc_ema < 1.55f) E->dfly_acc_ema = 1.55f;
         dfly_can = false;
     }
     const bool dfly_ready = dfly_can && E->dfly_have_draft && E->dfly_draft_pos == E->pos && E->dfly_draft_anchor == t;

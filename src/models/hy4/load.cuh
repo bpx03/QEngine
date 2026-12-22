@@ -1082,7 +1082,8 @@ Engine* create(const Options& opt) {
                     };
                 }
             }
-            E->cpu_lane.init(E->cpu_map.lane_cpus, ngpu, max_inter_r);
+            const int def_spin = E->cpu_map.tp_lane_shared ? 0 : 3000;
+            E->cpu_lane.init(E->cpu_map.lane_cpus, ngpu, max_inter_r, def_spin);
             E->pool.pin_workers(E->cpu_map.tp_cpus);
             E->cpu_lane_on = E->cpu_lane.active();
             auto fmt_cpus = [](const std::vector<int>& v) {
@@ -1110,9 +1111,9 @@ Engine* create(const Options& opt) {
                 snprintf(topo_buf, sizeof(topo_buf), "%dP/stride8-vm%s",
                          E->cpu_map.phys_cores, E->cpu_map.compact_tp ? ", compact-tp" : "");
             }
-            logf_("hy4-tp: CPU cold-expert lane ON (%d AVX2 %s threads, %s, r1=%d%% batch=%d%% [%s]) | CPUs os=[%s] tp=[%s] lane=[%s]\n",
+            logf_("hy4-tp: CPU cold-expert lane ON (%d AVX2 %s threads, %s, spin=%dus, r1=%d%% batch=%d%% [%s]) | CPUs os=[%s] tp=[%s] lane=[%s]\n",
                   E->cpu_lane.num_threads(), E->cpu_lane.use_fp32() ? "FP32" : "INT16",
-                  topo_buf, E->cpu_pct_r1, E->cpu_pct_batch, pct_src,
+                  topo_buf, E->cpu_lane.spin_us(), E->cpu_pct_r1, E->cpu_pct_batch, pct_src,
                   fmt_cpus(E->cpu_map.os_cpus).c_str(),
                   fmt_cpus(E->cpu_map.tp_cpus).c_str(),
                   fmt_cpus(E->cpu_map.lane_cpus).c_str());
