@@ -34,6 +34,7 @@ empty value as set, and a malformed `QE_GEN_TURNS_TOKENS` stops the start. In Do
   - [How `FLASH_COMM=auto` / `QE_COMM=auto` choose a path](#how-flash_commauto--qe_commauto-choose-a-path)
   - [Inkling-2-Mini](#inkling-2-mini)
   - [Mistral 5 Nano](#mistral-5-nano)
+  - [Mistral 5 Flash](models/mistral-5-flash.md#key-settings)
 - [Converter settings](#converter-settings-toolsqengine_convertpy) ([Bring your own model](convert.md))
 - [Build the Flash-Next model directory yourself](#build-the-flash-next-model-directory-yourself)
 - [Activation steering](#activation-steering)
@@ -83,8 +84,8 @@ working; when both are set, the model's own name wins and the start-up log says 
 
 | setting | what it does | default | the model's own name |
 |---|---|---|---|
-| `QE_MAX_SEQS` | the most conversations at once; GLM-5.3-Flash and DeepSeek-V4.1-Flash serve them in turns | 27B `16`; Flash-Next `32` on 3 cards of 22 GiB or more, else `16`; Qwen4-35B-A3B `32` on 1 or 2 cards of 24 GB, else `16`, small cards `4` or fewer; gpt-oss-120B `8` (`4` with a context below 32,768); GLM, DeepSeek, Inkling `8`; Mistral 5 Nano `32` | Flash-Next and Qwen4 `FLASH_MAX_SEQS`, gpt-oss `GPTOSS_SLOTS`, GLM `GLM_CONVS`, Inkling `INK_SLOTS`, DeepSeek `--max-active`, Mistral 5 Nano `M5_SLOTS` |
-| `QE_KV_ARCHIVE_GB` | host RAM for idle conversations, in GiB; `0` = off (DeepSeek then also serves one request at a time) | 27B, Flash-Next, Qwen4, Mistral 5 Nano: set by the host's RAM ([below](#archive-default)); DeepSeek `32`; gpt-oss, Inkling `128`; GLM 32 GB (29.8 GiB); less on machines short of RAM | Flash-Next and Qwen4 `FLASH_KV_ARCHIVE_GB`, GLM `GLM_ARC_GB` (both in GB of 10^9 bytes), DeepSeek `--archive-gib` |
+| `QE_MAX_SEQS` | the most conversations at once; GLM-5.3-Flash, DeepSeek-V4.1-Flash and Mistral 5 Flash serve them in turns | 27B `16`; Flash-Next `32` on 3 cards of 22 GiB or more, else `16`; Qwen4-35B-A3B `32` on 1 or 2 cards of 24 GB, else `16`, small cards `4` or fewer; gpt-oss-120B `8` (`4` with a context below 32,768); GLM, DeepSeek, Inkling, Mistral 5 Flash `8`; Mistral 5 Nano `32` | Flash-Next and Qwen4 `FLASH_MAX_SEQS`, gpt-oss `GPTOSS_SLOTS`, GLM `GLM_CONVS`, Inkling `INK_SLOTS`, DeepSeek / Mistral 5 Flash `--max-active`, Mistral 5 Nano `M5_SLOTS` |
+| `QE_KV_ARCHIVE_GB` | host RAM for idle conversations, in GiB; `0` = off (DeepSeek / Mistral 5 Flash then also serve one request at a time) | 27B, Flash-Next, Qwen4, Mistral 5 Nano: set by the host's RAM ([below](#archive-default)); DeepSeek, Mistral 5 Flash `32`; gpt-oss, Inkling `128`; GLM 32 GB (29.8 GiB); less on machines short of RAM | Flash-Next and Qwen4 `FLASH_KV_ARCHIVE_GB`, GLM `GLM_ARC_GB` (both in GB of 10^9 bytes), DeepSeek / Mistral 5 Flash `--archive-gib` |
 | `QE_KV_BITS` | `4` = the 4-bit KV cache; 27B, Flash-Next, Qwen4 only | `8` | Flash-Next and Qwen4 `FLASH_KV_BITS` |
 | `QE_COMM` | transfer path between the cards during prompts: `auto`, `p2p`, `ce`, `host` (also `pull`, `push`); 27B, Flash-Next, Qwen4 and Mistral 5 Nano only | `auto` | Flash-Next and Qwen4 `FLASH_COMM` |
 

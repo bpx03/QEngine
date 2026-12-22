@@ -30,6 +30,7 @@ Per-model facts (family detection, library path, sampling and server defaults, w
 | `engine.py`, `qe_capi.h`, `engine_stats.py` | ctypes wrapper; the C API contract; per-request statistics line |
 | `model_profile.py`, `qe_env.py` | per-model defaults and knob table; env helpers |
 | `dsv4_*.py` | DeepSeek GGUF detection, chat, engine wrapper (`dsv4_app.py`: the older stand-alone server, `QE_DSV4_LEGACY=1`) |
+| `m5flash_engine.py` | Mistral 5 Flash (`src/models/mistral5_flash`, `libqm5flash.so`) single-sequence virtual-slot adapter for `core/app.py` |
 | `agents.py`, `content_markers.py`, `logtee.py` | agent-thread detection; template markers in message content stay text; rotated log file |
 | `assets.py`, `dflash_fetch.py`, `lsa_map.py` | 27B downloads: MTP head and draft ranking; DFlash2 drafter; LSA index map |
 | `metrics.py`, `qetop.py`, `dashboard.html`, `templates/` | monitoring port, terminal monitor, web dashboard; chat template |

@@ -113,6 +113,17 @@ def resolve_model_args(args):
             args.engine_lib = os.environ.get("QE_DSV4_LIB") or os.path.join(ROOT, d["lib"])
         if args.stats_file == STATS_DEFAULT:
             args.stats_file = d["stats_file"]
+    if prof.family == "mistral5-flash":
+        if args.prefill_chunk is None:
+            args.prefill_chunk = d["prefill_chunk"]
+        if not args.engine_lib:
+            lib = os.environ.get("QE_M5FLASH_LIB") or os.path.join(ROOT, d["lib"])
+            if not os.path.exists(lib):
+                sys.exit(f"Mistral 5 Flash engine library not built: {lib} is missing "
+                         f"(run bash src/models/mistral5_flash/build.sh)")
+            args.engine_lib = lib
+        if args.stats_file == STATS_DEFAULT:
+            args.stats_file = d["stats_file"]
     args.ink_lines = []
     if d.get("max_ctx") in ("model", "cap"):  # [ink-ctx-cap] Inkling: the model's limit (capped at the KV pool); cap: only a larger --max-ctx is cut to it
         mx = model_ctx_limit(prof.max_position)
@@ -261,7 +272,24 @@ def dsv4_flags(ap):
                         "between two chunks (DSV4's default, as its old server); time = --prefill-share of the time; auto = "
                         "the model profile's (other models: time)")
     g.add_argument("--max-active", type=int, default=8,
-                   help="DSV4: requests in service at once (time-sliced; more wait in the queue)")
+                   help="DSV4 / Mistral-5-Flash: requests in service at once (time-sliced; more wait in the queue)")
+
+
+def m5flash_flags(ap):
+    """Mistral 5 Flash engine flags (ignored by other models)."""
+    g = ap.add_argument_group("Mistral 5 Flash (NemoChonk-Flash-422B-A24B)")
+    g.add_argument("--cpu-lane", choices=("auto", "0", "1"), default="auto",
+                   help="Mistral 5 Flash: CPU cold-expert lane policy (auto / 0 / 1)")
+    g.add_argument("--no-cpu-lane", dest="cpu_lane", action="store_const", const="0",
+                   help="Mistral 5 Flash: disable CPU cold-expert lane (use GPU PCIe UVA fallback)")
+    g.add_argument("--cpu-threads", type=int, default=0,
+                   help="Mistral 5 Flash: CPU lane worker thread count (0 = topology-aware auto)")
+    g.add_argument("--kv-ram", choices=("auto", "ram", "vram"), default="auto",
+                   help="Mistral 5 Flash: KV placement policy (auto/ram = unified host KV + lazy line cache, vram = VMM)")
+    g.add_argument("--no-mtp", action="store_true",
+                   help="Mistral 5 Flash: disable MTP speculative decoding")
+    g.add_argument("--mtp-tau", type=float, default=0.0,
+                   help="Mistral 5 Flash: MTP confidence threshold (0 = adaptive M5_DF_OPT)")
 
 
 def given_flags(ap, argv=None):
@@ -283,6 +311,7 @@ def given_flags(ap, argv=None):
 def parse_args(argv=None):
     ap = argparse.ArgumentParser()
     dsv4_flags(ap)
+    m5flash_flags(ap)
     ap.add_argument("--model", default=os.path.join(ROOT, "models/Qwen3.8-27B-INT4"))
     default_tmpl = os.path.join(ROOT, "server/templates/qwen38_syssafe.jinja")
     ap.add_argument("--template", default=default_tmpl if os.path.exists(default_tmpl) else None,

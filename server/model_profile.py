@@ -122,6 +122,22 @@ FAMILIES = {
         seg_cut=("[/INST]", "[/TOOL_RESULTS]", "[/SYSTEM_PROMPT]"),   # and behind the last of these atomic tokens in a segment, in front of the reply
         max_ctx="cap",            # the model ends at 1,048,576 tokens; the default stays 262144
     ),
+    # Mistral 5 Flash (NemoChonk-Flash-422B-A24B-Preview, src/models/mistral5_flash): arbitrary 1..12 GPU TP + host-RAM
+    # MXFP4 experts + load-time W8A16 trunk + unified 1M BF16 KV + adaptive MTP drafter behind server/m5flash_engine.py
+    "mistral5-flash": dict(
+        served_name="mistral-5-flash-qengine",
+        mtp_k=3,                  # adaptive MTP chain up to k=3 (M5_DF_OPT=1)
+        split="", lib="build_mistral5_flash/libqm5flash.so", vision=True,
+        prefill_chunk_idle=8192, prefill_chunk=8192,
+        drop_empty_turns=False, merge_system=False,
+        tool_format="mistral",
+        adapter="m5flash_engine:M5FlashEngine",
+        seg_mark="</s>",
+        seg_cut=("[/INST]", "[/TOOL_RESULTS]", "[/SYSTEM_PROMPT]"),
+        max_ctx="model",          # 1,048,576 native context (unified host-RAM KV + lazy line cache)
+        prefill_turns="slices",
+        stats_file="~/.cache/qengine/m5flash_stats.json",
+    ),
     "qwen38-flash-next": dict(
         served_name="qwen3.8-flash-next-qengine",
         mtp_k=3,                  # best k 2..4 at c=1 (measured)
@@ -169,7 +185,10 @@ class Profile:
             from formats import tekken
             self.tekken = tekken
             par = _load(os.path.join(model_dir, "params.json"))
-            self.model_type, self.family, self.q35 = "mistral5", "mistral5", False
+            if is_mistral5_flash_params(par):
+                self.model_type, self.family, self.q35 = "mistral5_flash", "mistral5-flash", False
+            else:
+                self.model_type, self.family, self.q35 = "mistral5", "mistral5", False
             self.vocab_size, self.max_position = par.get("vocab_size"), par.get("max_position_embeddings")
             self.mtp_layers = (par.get("mtp") or {}).get("n_layers") or 0
             self.gen, self.eos_ids = {}, [2]  # </s>
@@ -217,7 +236,11 @@ class Profile:
 
     @property
     def is_mistral5(self):
-        return self.family == "mistral5"
+        return self.family in ("mistral5", "mistral5-flash")
+
+    @property
+    def is_mistral5_flash(self):
+        return self.family == "mistral5-flash"
 
     @property
     def is_dsv4(self):
@@ -237,7 +260,7 @@ class Profile:
                     "top_p": float(top_p if top_p is not None else (p0 if p0 is not None else 1.0)),
                     "top_k": int(top_k if top_k is not None else 0), "min_p": float(min_p if min_p is not None else 0.0),
                     "presence_penalty": float(presence_penalty if presence_penalty is not None else 0.0)}
-        if self.family == "mistral5":   # the model card; the vendor warns that a lower top_p makes endless replies more likely
+        if self.is_mistral5:   # the model card; the vendor warns that a lower top_p makes endless replies more likely
             c = dict(temperature=1.0, top_p=1.0, top_k=0, min_p=0.005, presence_penalty=0.0)
         if self.family == "inkling":   # generation_config.json (temperature 1.0; no top_p / top_k: the engine's own sampler)
             t0, p0 = self.gen.get("temperature"), self.gen.get("top_p")
@@ -288,6 +311,14 @@ class Profile:
         else:
             text, note = self.tokenizer_json(override)
         return Tokenizer.from_str(text), text, note
+
+
+def is_mistral5_flash_params(par):
+    """Distinguish Mistral 5 Flash (422B-A24B: 92 layers, dim 5632, 512 routed experts) from Mistral 5 Nano (95B-A7B)."""
+    if not isinstance(par, dict):
+        return False
+    moe = par.get("moe") or {}
+    return int(par.get("dim") or 0) >= 5632 or int(par.get("n_layers") or 0) >= 80 or int(moe.get("num_experts") or 0) >= 512
 
 
 def is_mistral5_dir(model_dir):
@@ -387,11 +418,13 @@ def merge_leading_system(messages):
 #   when: f(value, args) -> True when the value matters at all (default: always)
 # The README feature matrix (public README "Feature matrix") and list the same facts.
 
-Q27, QFN, DSV4, GLM, GPTOSS, INK, M5 = "qwen38-27b", "qwen38-flash-next", "dsv4", "glm53-flash", "gptoss", "inkling", "mistral5"
+Q27, QFN, DSV4, GLM, GPTOSS, INK, M5, M5F = (
+    "qwen38-27b", "qwen38-flash-next", "dsv4", "glm53-flash", "gptoss", "inkling", "mistral5", "mistral5-flash")
 MODEL_NAMES = {Q27: "Qwen3.8-27B", QFN: "Qwen3.8-Flash-Next", DSV4: "DeepSeek-V4.1-Flash", GLM: "GLM-5.3-Flash",
-               GPTOSS: "gpt-oss-120B", INK: "Inkling-2-Mini", M5: "Mistral-5-Nano"}
+               GPTOSS: "gpt-oss-120B", INK: "Inkling-2-Mini", M5: "Mistral-5-Nano", M5F: "Mistral-5-Flash"}
 ALL = frozenset(MODEL_NAMES)
 QWEN = frozenset({Q27, QFN})
+M5_ALL = frozenset({M5, M5F})
 
 
 _OFF = ("", "0", "off", "false", "no", "none")  # (lsa_map.OFF)
@@ -422,15 +455,16 @@ class Knob:
         self.notes = notes or {}  # family -> its own text instead of `note`
 
 
-_ALWAYS = {M5: "the model has no thinking-off mode: rendered at reasoning effort low"}
+_ALWAYS = {M5: "the model has no thinking-off mode: rendered at reasoning effort low",
+           M5F: "the model has no thinking-off mode: rendered at reasoning effort low"}
 
 # server flags (argparse dest -> row); only flags given on the command line are checked
 FLAGS = {
     "lsa": Knob({Q27}, when=lambda v, a: str(v).strip().lower() not in _OFF, note="Latent Sparse Attention is for Qwen3.8-27B only; the model keeps its own attention"),
-    "vision": Knob(QWEN | {M5}, note="no image input; images in requests are replaced by a text note",
+    "vision": Knob(QWEN | M5_ALL, note="no image input; images in requests are replaced by a text note",
                    when=lambda v, a: bool(v)),
-    "vision_device": Knob(QWEN | {M5}, note="no image input"),
-    "max_image_pixels": Knob(QWEN | {M5}, note="no image input"),
+    "vision_device": Knob(QWEN | M5_ALL, note="no image input"),
+    "max_image_pixels": Knob(QWEN | M5_ALL, note="no image input"),
     "mtp_k": Knob(ALL - {DSV4, GPTOSS, INK}, note="the engine ignores the draft count: DSV4's and Inkling's DSpark drafters plan their own, gpt-oss drafts by prompt lookup (GPTOSS_LOOKUP)"),
     "mtp_file": Knob({Q27}, note="the engine loads its own MTP head (Flash-Next: mtp*.safetensors in the model directory)"),
     "split": Knob(QWEN | {GLM}, note="the engine places its weights itself"),  # (GLM: routed expert columns per card)
@@ -440,22 +474,24 @@ FLAGS = {
     # first 4 with DSV4_NC=4, so a leading subset or a longer list is ignored too)
     "devices": Knob(ALL - {DSV4}, note="the engine uses the first 3 visible cards (4 with DSV4_NC=4); choose them with CUDA_VISIBLE_DEVICES",
                     when=lambda v, a: _card_ids(v) != [str(i) for i in range(dsv4_cards())]),
-    "max_ctx": Knob(QWEN | {DSV4, INK, M5}, when=lambda v, a: v is not None and v > 262144,
+    "max_ctx": Knob(QWEN | {DSV4, INK} | M5_ALL, when=lambda v, a: v is not None and v > 262144,
                     note="the engine serves its own maximum: GLM-5.3-Flash 262,144 (GLM_MAX_CTX sets it), gpt-oss-120B "
                          "131,072 (start-up 'context:' line)"),
     "dense_weights": Knob({INK}, note="the dense weight form (g15 / int8) is an Inkling-2-Mini option"),
-    "template": Knob(ALL - {DSV4, M5}, note="DeepSeek-V4.1-Flash renders its own prompt format", notes={M5: "the server renders this model's prompt format itself"}),
+    "template": Knob(ALL - {DSV4} - M5_ALL, note="DeepSeek-V4.1-Flash renders its own prompt format",
+                     notes={M5: "the server renders this model's prompt format itself",
+                            M5F: "the server renders this model's prompt format itself"}),
     "park": Knob(cap="park", when=lambda v, a: bool(v), note="the engine cannot park a reply in host memory; requests beyond the seats wait"),
     "park_reserve": Knob(cap="park", note="no parking on this engine"),
     "long_share": Knob(cap="multi", note="no shared prefill batches on this engine"),
     "fill_passes": Knob(cap="multi", when=lambda v, a: bool(v), note="no shared prefill batches on this engine"),
     "bg_archive": Knob(cap="archive", note="the engine has no background archive call"),
     "pause_wait": Knob(cap="pause", note="the engine cannot pause decoding sequences; a request that does not fit waits"),
-    "disk_cache": Knob(QWEN, note="no disk cache: conversations live in VRAM and host RAM only",
+    "disk_cache": Knob(QWEN | {M5F}, note="no disk cache: conversations live in VRAM and host RAM only",
                        when=lambda v, a: bool(v)),
-    "disk_cache_gb": Knob(QWEN, note="no disk cache"),
-    "persist_idle": Knob(QWEN, note="no disk cache"),
-    "disk_eager": Knob(QWEN, note="no disk cache", when=lambda v, a: bool(v)),
+    "disk_cache_gb": Knob(QWEN | {M5F}, note="no disk cache"),
+    "persist_idle": Knob(QWEN | {M5F}, note="no disk cache"),
+    "disk_eager": Knob(QWEN | {M5F}, note="no disk cache", when=lambda v, a: bool(v)),
     "presence_penalty": Knob(cap="penalty", note="the sampler has no presence / frequency penalty",
                              when=lambda v, a: bool(v)),
     "frequency_penalty": Knob(cap="penalty", note="the sampler has no presence / frequency penalty",
@@ -463,19 +499,22 @@ FLAGS = {
     "loop_guard_penalty": Knob(cap="penalty", note="the loop guard runs without its penalty"),
     "thinking_budget": Knob(cap="force", note="no forced close of the reasoning: budgets are ignored",
                             when=lambda v, a: v not in (None, "", "0")),
-    "think": Knob(ALL - {GPTOSS, M5}, when=lambda v, a: not v, notes=_ALWAYS,
+    "think": Knob(ALL - {GPTOSS} - M5_ALL, when=lambda v, a: not v, notes=_ALWAYS,
                   note="gpt-oss always reasons: thinking off renders at reasoning effort low"),
-    "reasoning_effort": Knob(ALL - {GPTOSS, M5}, when=lambda v, a: str(v).strip().lower() == "none", notes=_ALWAYS,
+    "reasoning_effort": Knob(ALL - {GPTOSS} - M5_ALL, when=lambda v, a: str(v).strip().lower() == "none", notes=_ALWAYS,
                              note="gpt-oss always reasons: none renders as low"),
-    # the DSV4 engine's own flags (dsv4_flags); --tier-reset / --no-prefix-share also turn off gpt-oss's shared
-    # system-part snapshot
-    "engine_args": Knob({DSV4}), "cache_dir": Knob({DSV4}), "no_dspark": Knob({DSV4}), "archive_gib": Knob({DSV4}),
-    "kv_pool_mib": Knob({DSV4}), "route_margin": Knob({DSV4}), "drop_w": Knob({DSV4}), "serial": Knob({DSV4}),
-    "max_active": Knob({DSV4}), "tier_reset": Knob({DSV4, GPTOSS}), "no_prefix_share": Knob({DSV4, GPTOSS}),
+    # the DSV4 / Mistral-5-Flash single-sequence adapter flags (dsv4_flags / m5flash_flags)
+    "engine_args": Knob({DSV4}), "cache_dir": Knob({DSV4}), "no_dspark": Knob({DSV4}),
+    "archive_gib": Knob({DSV4, M5F}), "kv_pool_mib": Knob({DSV4}), "route_margin": Knob({DSV4}),
+    "drop_w": Knob({DSV4}), "serial": Knob({DSV4, M5F}), "max_active": Knob({DSV4, M5F}),
+    "tier_reset": Knob({DSV4, GPTOSS, M5F}), "no_prefix_share": Knob({DSV4, GPTOSS, M5F}),
+    "cpu_lane": Knob({M5F}), "cpu_threads": Knob({M5F}), "kv_ram": Knob({M5F}),
+    "no_mtp": Knob({M5F}), "mtp_tau": Knob({M5F}),
 }
 
 # environment variables of an engine's own namespace: set for another model, they have no effect
-ENV_OWNERS = (("QE_DSV4_", DSV4), ("FLASH_", QFN), ("GLM_", GLM), ("GPTOSS_", GPTOSS), ("DSV4_", DSV4), ("INK_", INK))
+ENV_OWNERS = (("QE_DSV4_", DSV4), ("QE_M5FLASH_", M5F), ("FLASH_", QFN), ("GLM_", GLM), ("GPTOSS_", GPTOSS),
+              ("DSV4_", DSV4), ("INK_", INK))
 # read by the server itself or by more than one engine (never warned by the prefix rule)
 # (FLASH_FATAL_BT: the fatal-signal handler of src/gpu_diag.h, installed by every engine's C API since issue #83)
 ENV_SERVER = frozenset({"FLASH_PAR_FALLBACK", "FLASH_DISK_CACHE", "FLASH_DISK_CACHE_GB", "QE_DSV4_LEGACY", "FLASH_FATAL_BT"})
@@ -514,13 +553,13 @@ ENV = {
     "QE_P2P": Knob({Q27, QFN, GLM, M5}),
     "QE_STEER": Knob(QWEN | {DSV4, GLM, INK, M5}, note="activation steering is for Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Inkling-2-Mini and Mistral 5 Nano"),
     "QE_STEER_DIR": Knob(QWEN | {DSV4, GLM, INK, M5}), "QE_STEER_DEFAULT": Knob(QWEN | {DSV4, GLM, INK, M5}),
-    "QE_DISK_CACHE": Knob(QWEN, note="no disk cache on this engine"),
+    "QE_DISK_CACHE": Knob(QWEN | {M5F}, note="no disk cache on this engine"),
     "QE_GLM_MODEL": Knob({GLM}),
     # server defaults that need an engine capability
     "QE_VRAM_LOW_MB": Knob({Q27}), "QE_VRAM_TARGET_MB": Knob({Q27}), "QE_SNAP_ASYNC": Knob({Q27}), "QE_SNAP_DEMOTE": Knob({Q27}), "QE_ARCHIVE_WAIT_S": Knob({Q27}),
     "QE_DF_BATCH": Knob({Q27}), "QE_SHARE_PREFIX": Knob({Q27}),
     "QE_GPU_LOCK_WAIT_S": Knob(QWEN), "QE_ALLOW_SHARED_GPU": Knob(QWEN),
-    "QE_REASONING_EFFORT": Knob(ALL - {GPTOSS, M5}, when=lambda v, a: str(v).strip().lower() == "none", notes=_ALWAYS,
+    "QE_REASONING_EFFORT": Knob(ALL - {GPTOSS} - M5_ALL, when=lambda v, a: str(v).strip().lower() == "none", notes=_ALWAYS,
                                 note="gpt-oss always reasons: none renders as low"),
     "QE_PRESENCE_PENALTY": Knob(cap="penalty", when=lambda v, a: _nonzero(v), note="the sampler has no presence / frequency penalty"),
     "QE_FREQUENCY_PENALTY": Knob(cap="penalty", when=lambda v, a: _nonzero(v), note="the sampler has no presence / frequency penalty"),
@@ -551,15 +590,15 @@ def _gib_to_gb(v):
 
 COMMON = {
     "QE_MAX_SEQS": (_whole, {QFN: "FLASH_MAX_SEQS", GPTOSS: "GPTOSS_SLOTS", GLM: "GLM_CONVS", INK: "INK_SLOTS",
-                             DSV4: "--max-active", M5: "M5_SLOTS"}),
+                             DSV4: "--max-active", M5: "M5_SLOTS", M5F: "--max-active"}),
     "QE_KV_ARCHIVE_GB": (_size, {QFN: ("FLASH_KV_ARCHIVE_GB", _gib_to_gb), GLM: ("GLM_ARC_GB", _gib_to_gb),
-                                 DSV4: "--archive-gib"}),
+                                 DSV4: "--archive-gib", M5F: "--archive-gib"}),
     "QE_KV_BITS": (_whole, {QFN: "FLASH_KV_BITS"}),
     "QE_COMM": (str, {QFN: "FLASH_COMM"}),
 }
 
-# [common-names] the most conversations each engine is built for (DSV4 has no limit of its own)
-SEATS_MAX = {QFN: 32, GPTOSS: 16, INK: 16, GLM: 64, DSV4: 64, M5: 32}
+# [common-names] the most conversations each engine is built for (DSV4 / M5F have no limit of their own)
+SEATS_MAX = {QFN: 32, GPTOSS: 16, INK: 16, GLM: 64, DSV4: 64, M5: 32, M5F: 64}
 COMM_PATHS = ("auto", "p2p", "pull", "push", "ce", "host")  # (comm_select_path, src/common/kernels/comm_probe.cuh)
 
 
@@ -670,7 +709,7 @@ def engine_caps(engine, family, grammar, force, vision, tool_tier=None):
     fns = getattr(engine, "fns", set())
     return {"penalty": "qe_set_penalty" in fns, "park": bool(getattr(engine, "can_park", lambda: False)()),
             "multi": bool(getattr(engine, "can_prefill_multi", lambda: False)()),
-            "archive": engine.has("archive") and family != DSV4,  # (DSV4: archive_more is a no-op)
+            "archive": engine.has("archive") and family not in (DSV4, M5F),  # (DSV4 / M5F: archive_more is a no-op)
             "pause": "qe_pause_for" in fns, "grammar": bool(grammar), "force": bool(force),
             "logprobs": engine.has("logprobs"), "vision": bool(vision), "steering": "qe_set_steering" in fns,
             "logit_bias": bool(getattr(engine, "bias_mode", "")),
@@ -804,7 +843,7 @@ PARAMS = (
     ("ablate", Knob(cap="steering"), lambda b: b.get("ablate") is True, "ignored (no activation steering)"),
     ("images", Knob(cap="vision"), _images, "replaced by a text note (no image input on this server)"),
     ("thinking off", Knob(ALL - {GPTOSS}), _think_off, "gpt-oss always reasons: rendered at reasoning effort low"),
-    ("thinking off", Knob(ALL - {M5}), _think_off, "the model has no thinking-off mode: rendered at reasoning effort low"),
+    ("thinking off", Knob(ALL - M5_ALL), _think_off, "the model has no thinking-off mode: rendered at reasoning effort low"),
     ("n", Knob(frozenset()), lambda b: b.get("n") not in (None, 1), "ignored: one choice per request"),
     ("logit_bias", Knob(cap="logit_bias"), lambda b: bool(b.get("logit_bias")), "ignored (the engine cannot bias tokens)"),
     ("logit_bias values", Knob(cap="logit_bias_values"), _bias_values,

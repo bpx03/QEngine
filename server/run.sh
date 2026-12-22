@@ -85,8 +85,10 @@ fi
 # (tested on one card, so no warning at 1 card: Inkling-2-Mini and Qwen4-35B-A3B; config.json model_type inkling2* / qwen4_moe*)
 _one=0
 [ "${#_req[@]}" = 1 ] && [ -n "${_model:-}" ] && grep -qsE '"model_type": *"(inkling2|qwen4_moe)' "$_model/config.json" && _one=1
-# (Mistral 5 Nano has a four-card mode of its own: docs/models/mistral-5-nano.md)
+# (Mistral 5 Nano has a four-card mode of its own: docs/models/mistral-5-nano.md;
+#  Mistral 5 Flash supports 1..12 cards in TP: docs/models/mistral-5-flash.md)
 [ "${#_req[@]}" = 4 ] && [ -n "${_model:-}" ] && [ -f "$_model/tekken.json" ] && [ -f "$_model/consolidated.safetensors.index.json" ] && _one=1
+[ "${#_req[@]}" -ge 1 ] && [ "${#_req[@]}" -le 12 ] && [ -n "${_model:-}" ] && [ -f "$_model/params.json" ] && grep -qsE '"dim": *5632|"num_experts": *512' "$_model/params.json" && _one=1
 if [ "$_one" = 0 ] && [ "$_ds4" = 0 ] && { [ "${#_req[@]}" -lt 2 ] || [ "${#_req[@]}" -gt 3 ]; }; then
   echo "QEngine: warning: ${#_req[@]} GPU(s) requested; the engines are tested on 2 and 3 GPUs (Flash-Next: 2 or 3 cards: tp; 4 cards: tp with peer access between all of them, else pp; 5+ cards: pp, pipeline stages; see docs/hardware.md)" >&2
 fi

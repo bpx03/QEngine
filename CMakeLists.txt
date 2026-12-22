@@ -244,6 +244,12 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/models/dsv4/CMakeLists.txt AND NOT WIN
   add_subdirectory(src/models/dsv4)
 endif()
 
+# Mistral 5 Flash engine (m5flash_run, libqm5flash.so): arbitrary 1..12 GPU TP + host-RAM MXFP4 MoE + unified 1M KV;
+# not in `all` (`--target m5flash_run qm5flash`, or src/models/mistral5_flash/build.sh -> build_mistral5_flash/). Linux only.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/models/mistral5_flash/CMakeLists.txt AND NOT WIN32)
+  add_subdirectory(src/models/mistral5_flash)
+endif()
+
 # CPU unit tests (no GPU): ctest. (issue #92) Not here: page_out_unit (needs a path on a real disk file system and
 # src/common/load_safetensors.cpp: run by hand), gptoss_capi_unit (links the gpt-oss C API, built by src/models/gptoss/build.sh, not CMake)
 enable_testing()
@@ -306,6 +312,42 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_events_test.py AND NOT WIN3
     foreach(t mistral5_events mistral5_events_4c mistral5_ng_arms mistral5_cards_lib)
       add_custom_target(${t})   # nothing to build, but CONTRIBUTING.md and the Docker test stage build every ctest name as a target
     endforeach()
+  endif()
+endif()
+
+# Mistral 5 Flash CPU topology, MXFP4 AVX2/scalar parity, .m5k disk cache, ISA portability, and server profile tests (no GPU)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_flash_topo_unit.cpp AND NOT WIN32)
+  find_package(Threads REQUIRED)
+  list(GET CUDAToolkit_INCLUDE_DIRS 0 QE_M5F_TEST_CUDA_INC)
+  add_executable(mistral5_flash_topo_unit tests/mistral5_flash_topo_unit.cpp src/models/mistral5_flash/tier_lane.cpp)
+  target_include_directories(mistral5_flash_topo_unit PRIVATE src/models/mistral5_flash ${QE_M5F_TEST_CUDA_INC})
+  target_compile_options(mistral5_flash_topo_unit PRIVATE -O3 -mtune=generic)
+  target_link_libraries(mistral5_flash_topo_unit PRIVATE Threads::Threads)
+  add_test(NAME mistral5_flash_topo_unit COMMAND mistral5_flash_topo_unit)
+  add_test(NAME mistral5_flash_topo_scalar COMMAND mistral5_flash_topo_unit)
+  set_tests_properties(mistral5_flash_topo_scalar PROPERTIES ENVIRONMENT "M5_CPU_ISA=scalar")
+  add_custom_target(mistral5_flash_topo_scalar DEPENDS mistral5_flash_topo_unit)
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mistral5_flash_isa.py)
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_FOUND)
+      add_test(NAME mistral5_flash_isa_audit COMMAND ${Python3_EXECUTABLE}
+               ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mistral5_flash_isa.py --obj $<TARGET_FILE:mistral5_flash_topo_unit>)
+      add_custom_target(mistral5_flash_isa_audit DEPENDS mistral5_flash_topo_unit)
+    endif()
+  endif()
+endif()
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_flash_disk_unit.cpp AND NOT WIN32)
+  find_package(Threads REQUIRED)
+  add_executable(mistral5_flash_disk_unit tests/mistral5_flash_disk_unit.cpp)
+  target_include_directories(mistral5_flash_disk_unit PRIVATE src/models/mistral5_flash)
+  target_link_libraries(mistral5_flash_disk_unit PRIVATE Threads::Threads)
+  add_test(NAME mistral5_flash_disk_unit COMMAND mistral5_flash_disk_unit)
+endif()
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mistral5_flash_profile.py AND NOT WIN32)
+  find_package(Python3 COMPONENTS Interpreter)
+  if(Python3_FOUND)
+    add_test(NAME mistral5_flash_profile COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mistral5_flash_profile.py)
+    add_custom_target(mistral5_flash_profile)
   endif()
 endif()
 

@@ -144,6 +144,7 @@ QEngine/server/run.sh 8080 --model "$PWD/models/Qwen4-35B-A3B-KF4-DenseINT8-QEng
 | [GLM-5.3-Flash](docs/models/glm-5.3-flash.md) | 3 × 24 GB, 192 GB RAM | 186 GB | 110 / 92 |
 | [DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md) | 3 × 24 GB (not RTX 5000), 170 GB free RAM | 344 GB | 96 / 123 |
 | [Mistral 5 Nano](docs/models/mistral-5-nano.md) | 3 × 24 GB (builds of their own for [2](docs/models/mistral-5-nano.md#two-cards) and, experimental, [4](docs/models/mistral-5-nano.md#four-cards) cards), RTX 4000 and 5000 untested | 59 GB | 498 / 606 (2 cards: 256 / 303) |
+| [Mistral 5 Flash](docs/models/mistral-5-flash.md) | 1–12 GPUs (tested on 4 × 24 GB), ~225 GB RAM | 241 GB | 79 / 97 (4 cards, MTP k=3) |
 
 Decode speed of a single conversation, measured on RTX 3090 cards: one card for the first two models, three cards for
 the others. See [Benchmarks](docs/benchmarks.md) for prompt speed, quality and method.
@@ -266,7 +267,7 @@ front.
 
 ### Image input
 
-Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.8-Flash-Next and Mistral 5 Nano accept images. With Docker, use the image
+Qwen4-35B-A3B, Qwen3.8-27B, Qwen3.8-Flash-Next, Mistral 5 Nano and Mistral 5 Flash accept images. With Docker, use the image
 `ghcr.io/bpx03/qengine:vision` and add `--vision 1` at the end of the command. From source, add `--vision 1`. On
 Windows, PyTorch has to be [installed separately](docs/windows.md#images).
 
@@ -292,6 +293,7 @@ Local files are sent as `data:image/jpeg;base64,...` in the `url` field.
 | Qwen3.8-Flash-Next | 2 or 3 × 24 GB and `FLASH_KV=ram` |
 | DeepSeek-V4.1-Flash | 3 × 24 GB |
 | Mistral 5 Nano | 3 × 24 GB: about 750K with a desktop on one card, about 1.04M without, the full 1,048,576 with `M5_KV=ram`; 2 × 24 GB: 974,848 |
+| Mistral 5 Flash | 3–4 × 24 GB + ~225 GB RAM: full 1,048,576 native context (unified host KV + lazy line cache) |
 
 The two Qwen3.8 models are extended beyond their trained length, which can lower quality on short prompts as well. For
 long documents with these models, start a separate server. See
