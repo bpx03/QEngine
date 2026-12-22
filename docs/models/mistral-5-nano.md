@@ -126,8 +126,12 @@ another expert), just as the split and the copied K/V cache differ on three card
 ### Four cards
 
 **Experimental since 2.6.2.** I own three cards, so I checked this build with four processes on three RTX 3090: up to 16 conversations at
-once give the same text as each one alone, and the distance from the original model is that of three cards. What I could not test: the
-direct links between four cards, a start on real 16 GB cards, and the speed.
+once give the same text as each one alone, and the distance from the original model is that of three cards.
+
+It has also run on four real cards, RTX 5080 with 16 GB each and direct links between them
+([#190](https://github.com/bpx03/QEngine/issues/190)). The texts match the official model, an 8K prompt is read at 31,622 tok/s, one
+conversation writes at 711 tok/s and nine together at 2,130. The largest images (1540 x 1540) were refused there. The start now keeps more
+room for them on 16 GB cards; I worked that out from the numbers in the report and have not seen it on such cards yet.
 
 Four cards need their own build too (`NG=4 bash src/models/mistral5/build.sh`, into `build_mistral5_4/`; the Docker image and the
 Windows installer carry it). The server loads it when `QE_DEVICES` lists four cards.

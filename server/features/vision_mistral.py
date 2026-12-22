@@ -134,8 +134,16 @@ class MistralVision(VisionEncoder):
         """need_bytes of the largest image that --max-image-pixels lets through"""
         return self.need_bytes((((self.max_side - 1) // (PATCH * MERGE) + 1) * MERGE) ** 2)
 
+    # what the encoder's card loses after the pool was made, beside the 192 MiB that state.cuh adds: the first image leaves torch's and cuBLAS's modules
+    # there (76 MiB), graphs of further step widths and chunk sizes. Too little of it refused the largest image on 4 x 16 GB (issue #190)
+    LATER = 160 << 20
+
+    def room_bytes(self):
+        """M5_VISION_ROOM: what the card has to keep free when the pool is made, so that most_bytes() are still there later"""
+        return self.most_bytes() + self.LATER
+
     def most_room(self):
-        """at the start, while the whole pool is free: how much of most_bytes() the engine can lend. None: all of it"""
+        """after the warm-up, while the whole pool is free: how much of most_bytes() the engine can lend. None: all of it"""
         most = self.most_bytes()
         for k in range(20, 0, -1):
             ok = self.borrow(most * k // 20)

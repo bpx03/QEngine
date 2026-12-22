@@ -210,8 +210,12 @@ def server(t):
             return struct.pack('>I', len(d)) + k + d + struct.pack('>I', zlib.crc32(k + d))
         for name, w in (('server_image', 448), ('server_large_image', 1540)):   # one red square; the largest needs the most room on the encoder's card
             png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, w, 8, 2, 0, 0, 0)) + chunk(b'IDAT', zlib.compress((b'\0' + b'\xe0\x10\x10' * w) * w)) + chunk(b'IEND', b'')
-            m, u, s = ask(dict(effort, messages=[{'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + base64.b64encode(png).decode()}},
-                                                                              {'type': 'text', 'text': 'Which colour is this image? One word.'}]}]))
+            try:                                                                # (a refused image does not end the list: the checks below still run)
+                m, u, s = ask(dict(effort, messages=[{'role': 'user', 'content': [{'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,' + base64.b64encode(png).decode()}},
+                                                                                  {'type': 'text', 'text': 'Which colour is this image? One word.'}]}]))
+            except Exception as x:
+                add(name, False, '%d x %d: %s: %s (see %s)' % (w, w, type(x).__name__, x, log))
+                continue
             add(name, 'red' in (m.get('content') or '').lower(), '%d x %d, %.1f s: %r' % (w, w, s, (m.get('content') or '')[:40]))
         # twenty: steps with many rows where the cards have room for them, a queue where they do not
         cities = {'France': 'Paris', 'Japan': 'Tokyo', 'Canada': 'Ottawa', 'Kenya': 'Nairobi', 'Peru': 'Lima', 'Norway': 'Oslo', 'Italy': 'Rome', 'Spain': 'Madrid', 'Greece': 'Athens', 'Egypt': 'Cairo',

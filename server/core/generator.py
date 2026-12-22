@@ -248,7 +248,7 @@ class Generator:
             self.vision = VisionEncoder(args.model, dev, args.max_image_pixels)
             self.vision_lock = threading.Lock()
             if hasattr(self.vision, "most_bytes") and self.vision.cuda:  # Mistral 5 on four small cards keeps this free (state.cuh)
-                os.environ["M5_VISION_ROOM"] = f"{self.vision.dev.index or 0}:{self.vision.most_bytes()}"
+                os.environ["M5_VISION_ROOM"] = f"{self.vision.dev.index or 0}:{self.vision.room_bytes()}"
             print(f"vision encoder on {dev} in {time.time() - t0:.1f}s "
                   f"(max {args.max_image_pixels / 1e6:.1f} MPix per image)", flush=True)
         if prof.defaults.get("adapter"):  # [shared-srv] an engine with its own Python adapter (DSV4: server/dsv4_engine.py)
@@ -313,12 +313,6 @@ class Generator:
             self.vision.borrow = lambda nbytes: (eng.vram_lend(vdev, nbytes) or 0) >= nbytes
             self.vision.release = lambda: eng.vram_lend(vdev, 0)
             self.vision.reclaim = self.vision.reserve = None
-            if len(args.devices.split(",")) == 4:  # small cards: a pool that can never lend enough is said now, not after QE_VISION_WAIT_S
-                self.vision.room = self.vision.most_room()
-                if self.vision.room is not None:
-                    print(f"vision encoder: WARNING cuda:{vdev} has at most {self.vision.room / 2**20:.0f} MiB for an image, the largest needs "
-                          f"{self.vision.most_bytes() / 2**20:.0f}: larger images are refused (free VRAM on that card, or a smaller "
-                          "--max-image-pixels)", flush=True)
             print(f"vision encoder: Mistral 5, device memory borrowed from free pages of the KV pool on cuda:{vdev} per image "
                   f"(QE_VISION_WAIT_S {self.vision.wait_s:.0f} s at most)", flush=True)
         if self.engine.has("grammar"):
@@ -428,6 +422,13 @@ class Generator:
             # sampling mode: requests normally carry a temperature (Claude Code does), and the
             # server defaults sample too
             print(f"graph warm-up: {self.engine.warmup(greedy=self.sampling_defaults[True]['temperature'] <= 0):.1f}s", flush=True)
+        if self.vision is not None and getattr(self.vision, "borrow", None) and len(args.devices.split(",")) == 4:
+            # small cards: a pool that can never lend enough is said now, not after QE_VISION_WAIT_S; after the warm-up, which takes room too (#190)
+            self.vision.room = self.vision.most_room()
+            if self.vision.room is not None:
+                print(f"vision encoder: WARNING cuda:{self.vision.dev.index or 0} has at most {self.vision.room / 2**20:.0f} MiB for an image, the "
+                      f"largest needs {self.vision.most_bytes() / 2**20:.0f}: larger images are refused (free VRAM on that card, or a smaller "
+                      "--max-image-pixels)", flush=True)
         self.engine.set_concurrent(True)
         self.cv = threading.Condition()
         self.queue = []
