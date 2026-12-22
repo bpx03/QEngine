@@ -50,6 +50,7 @@ START_RETRY_S = env_float("QE_START_RETRY_S", 60.0)
 
 
 NO_ROOM_S = env_float("QE_NO_ROOM_S", 10.0)
+ASYNC_PROMPT = env_int("QE_ASYNC_PROMPT", 0) != 0  # offload text prompt() calls to asyncio.to_thread (opt-in)
 NOPROG_STEPS = env_int("QE_NO_PROGRESS_STEPS", 64)
 NOPROG_S = env_float("QE_NO_PROGRESS_S", 10.0)
 PAUSE_TIMEOUT_S = env_float("QE_PAUSE_TIMEOUT_S", 900.0)  # deadline of a reply waiting for VRAM another process holds (preemption pauses: none)
@@ -537,11 +538,14 @@ class Generator:
     async def prompt_async(self, messages, *a, **k):
         """prompt() for the HTTP routes (they run on the event loop): a request with image parts, while vision is on, is
         rendered in a worker thread, since the encode (0.3-1.5 s) and the encoder's wait for pool pages (Mistral 5: up to
-        QE_VISION_WAIT_S) would hold every other stream and /health meanwhile. Text requests stay inline. The state
-        prompt() shares is under its locks (agents.lock, seg_lock, vision_lock), as for the other threads that call it."""
-        if self.vision is not None and any(isinstance(m.get("content"), list) and
-                                           any(isinstance(p, dict) and p.get("type") == "image" for p in m["content"])
-                                           for m in messages):
+        QE_VISION_WAIT_S) would hold every other stream and /health meanwhile. Text requests stay inline unless
+        QE_ASYNC_PROMPT=1 (ASYNC_PROMPT), which offloads all prompt() calls so long tokenizations do not block /health,
+        /metrics or other streams. The state prompt() shares is under its locks (agents.lock, seg_lock, vision_lock,
+        drop_log.lock), as for the other threads that call it."""
+        if ASYNC_PROMPT or (self.vision is not None and any(
+                isinstance(m.get("content"), list) and
+                any(isinstance(p, dict) and p.get("type") == "image" for p in m["content"])
+                for m in messages)):
             return await asyncio.to_thread(self.prompt, messages, *a, **k)
         return self.prompt(messages, *a, **k)
 
@@ -803,34 +807,71 @@ class Generator:
         content markers (sentinels, see prompt()) is tokenized with those markers as plain text."""
         ids = Ids()
         mk = getattr(self, "marks", None)
-        with self.seg_lock:
-            sm = getattr(self, "seg_mark", "<|im_start|>")
-            for i, part in enumerate(text.split(sm)):
-                seg = part if i == 0 else sm + part
-                if not seg:
-                    continue
+        sm = getattr(self, "seg_mark", "<|im_start|>")
+        if not ASYNC_PROMPT:
+            with self.seg_lock:
+                for i, part in enumerate(text.split(sm)):
+                    seg = part if i == 0 else sm + part
+                    if not seg:
+                        continue
+                    t = self.seg_cache.get(seg)
+                    prot = mk is not None and SENT in seg
+                    if t is None and seg.startswith("<|im_start|>assistant"):
+                        t = self.gen_turns.get(turn_key(mk.restore(seg) if prot else seg))
+                        if t is not None:
+                            t = list(t) + self.im_end_nl if seg.endswith("<|im_end|>\n") else None
+                        if t is not None:
+                            self.seg_cache[seg] = t
+                            self.seg_tokens += len(t)
+                    if t is None:
+                        t = mk.encode_segment(seg) if prot else self.tok.encode(seg, add_special_tokens=False).ids
+                        self.seg_cache[seg] = t
+                        self.seg_tokens += len(t)
+                        while self.seg_tokens > 2_000_000 and self.seg_cache:
+                            _, old = self.seg_cache.popitem(last=False)
+                            self.seg_tokens -= len(old)
+                    else:
+                        self.seg_cache.move_to_end(seg)
+                    # (harmony, segments at <|start|>: the system and developer messages end at the first user message)
+                    if not ids.hint and (seg.startswith("<|im_start|>user") or (sm == "<|start|>" and seg.startswith("<|start|>user"))):
+                        ids.hint = len(ids)
+                    ids.extend(t)
+            return ids
+
+        # ASYNC_PROMPT=1: release seg_lock during tokenization so /metrics (guard_stats) and the scheduler stay unblocked
+        for i, part in enumerate(text.split(sm)):
+            seg = part if i == 0 else sm + part
+            if not seg:
+                continue
+            prot = mk is not None and SENT in seg
+            with self.seg_lock:
                 t = self.seg_cache.get(seg)
-                prot = mk is not None and SENT in seg
-                if t is None and seg.startswith("<|im_start|>assistant"):
+                if t is not None:
+                    self.seg_cache.move_to_end(seg)
+                elif seg.startswith("<|im_start|>assistant"):
                     t = self.gen_turns.get(turn_key(mk.restore(seg) if prot else seg))
                     if t is not None:
                         t = list(t) + self.im_end_nl if seg.endswith("<|im_end|>\n") else None
                     if t is not None:
                         self.seg_cache[seg] = t
                         self.seg_tokens += len(t)
-                if t is None:
-                    t = mk.encode_segment(seg) if prot else self.tok.encode(seg, add_special_tokens=False).ids
-                    self.seg_cache[seg] = t
-                    self.seg_tokens += len(t)
-                    while self.seg_tokens > 2_000_000 and self.seg_cache:
-                        _, old = self.seg_cache.popitem(last=False)
-                        self.seg_tokens -= len(old)
-                else:
-                    self.seg_cache.move_to_end(seg)
-                # (harmony, segments at <|start|>: the system and developer messages end at the first user message)
-                if not ids.hint and (seg.startswith("<|im_start|>user") or (sm == "<|start|>" and seg.startswith("<|start|>user"))):
-                    ids.hint = len(ids)
-                ids.extend(t)
+            if t is None:
+                t = mk.encode_segment(seg) if prot else self.tok.encode(seg, add_special_tokens=False).ids
+                with self.seg_lock:
+                    prev = self.seg_cache.get(seg)
+                    if prev is None:
+                        self.seg_cache[seg] = t
+                        self.seg_tokens += len(t)
+                        while self.seg_tokens > 2_000_000 and self.seg_cache:
+                            _, old = self.seg_cache.popitem(last=False)
+                            self.seg_tokens -= len(old)
+                    else:
+                        self.seg_cache.move_to_end(seg)
+                        t = prev
+            # (harmony, segments at <|start|>: the system and developer messages end at the first user message)
+            if not ids.hint and (seg.startswith("<|im_start|>user") or (sm == "<|start|>" and seg.startswith("<|start|>user"))):
+                ids.hint = len(ids)
+            ids.extend(t)
         return ids
 
     def remember(self, affinity, prompt, out):

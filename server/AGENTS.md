@@ -52,7 +52,7 @@ count is kept by the scheduler (`common_seats`, `scheduler.seats_of`, `Admission
 `COMMON` and `SEATS_MAX`, its own names stay.
 
 Command line: `python3 server/app.py --help`. User settings: `docs/advanced.md`, `docs/api.md`. Env switches read in
-`core/`: `QE_LOGIT_BIAS_FILE` (default `logit_bias` map of every request), `QE_STOP_ROLLBACK`, `QE_SSE_KEEPALIVE`, `QE_NO_ROOM_S`, `QE_GEN_TURNS_TOKENS`, `QE_TURN_KEY_CANON`,
+`core/`: `QE_LOGIT_BIAS_FILE` (default `logit_bias` map of every request), `QE_STOP_ROLLBACK`, `QE_SSE_KEEPALIVE`, `QE_ASYNC_PROMPT`, `QE_NO_ROOM_S`, `QE_GEN_TURNS_TOKENS`, `QE_TURN_KEY_CANON`,
 `QE_EMPTY_RETRY`, `QE_DIAG_LOG`, `QE_DSV4_LEGACY`, `DSV4_NC` (the engine's card count, 3 or 4: which `--devices` to warn about); profiling `QE_STEP_PROF`, `QE_REQ_PROF`, `QE_LOOP_PROF`. `M5_KV`, `M5_KV_RAM_TOKENS` (the engine's): read for the warning of a pool below the asked size. A model profile may set `prefill_share_min`, `long_share`, `preempt_max`; the flags win. In `features/vision_mistral.py`: `QE_VISION_WAIT_S` (default 600: how long an image request waits for free
 pool pages for the Mistral 5 encoder, then HTTP 503).
 
@@ -61,7 +61,7 @@ pool pages for the Mistral 5 encoder, then HTTP 503).
 - No model needed: `tests/test_toolcall_parse.py`, `tests/test_parser_chunks.py`, `tests/test_sched.py`,
   `tests/test_turn_key.py`, `tests/test_loop_guard.py`, `tests/test_content_markers.py`.
 - Mock engine, no GPU (`QE_MOCK_MODEL=<dir>`: the tokenizer, template and config of a Flash-Next or 27B checkpoint):
-  `tests/test_server_mock.py`, `tests/test_think_budget.py`, `tests/test_tool_choice.py`, `tests/test_logit_bias.py`,
+  `tests/test_server_mock.py`, `tests/test_async_prompt.py`, `tests/test_think_budget.py`, `tests/test_tool_choice.py`, `tests/test_logit_bias.py`,
   `tests/test_toolcall_truncated.py`.
 - Then one real start and one request with a model your cards can run.
 
@@ -69,7 +69,7 @@ pool pages for the Mistral 5 encoder, then HTTP 503).
 
 - Prompt side picks the format by profile (`of_profile`), reply side by `TOOL_FORMAT`; tests set `TOOL_FORMAT` alone.
 - Run-time values (`formats.TOOL_FORMAT`, `formats.PARSER`, `job_mod.STOP_ROLLBACK`, `runtime.SSE_KEEPALIVE_S`,
-  generator `NO_ROOM_S` / `GEN_TURNS_TOKENS`, turns `TURN_KEY_CANON`) are read through their module, never
+  generator `NO_ROOM_S` / `ASYNC_PROMPT` / `GEN_TURNS_TOKENS`, turns `TURN_KEY_CANON`) are read through their module, never
   `from x import NAME`.
 - `formats/__init__` and `features/__init__` import nothing optional (glm / harmony / inkling load lazily; `vision`
   loads torch).
