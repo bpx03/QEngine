@@ -73,10 +73,15 @@ struct Shared {  // per-job scratch shared by the lane threads
     std::vector<float> xsc;              // [T][LAT/32] = 0.5f * (amax / 32767.f)
     std::vector<int16_t> ae16, ao16;     // [sum rows][EH/2]
     std::vector<float> asc;              // [sum rows][EH/32] = 0.5f * (amax / 32767.f)
+    // Column-major W2_COL zero-skipping linear activations & 32-bit non-zero bitmasks
+    std::vector<int16_t> a16_lin;        // [sum rows][EH] linear 15-bit int16 activations (non-negative CReLU^2)
+    std::vector<uint32_t> amask;         // [sum rows][EH/32] bit c set iff activation[eg*32 + c] != 0
+    std::vector<float> af_lin;           // [sum rows][EH] linear BF16-rounded FP32 activations (M5_CPU_FP32 / scalar)
+    std::vector<float> col_part;         // [nth][T * W2C_R] per-thread team-split partials for N > W2C_NT
     std::vector<int> abase;              // per unique expert: first row in ae/ao
     std::vector<float> ref_out;          // scratch for M5_CPU_VERIFY=1 FP32 parity check
     int T = 0, layer = 0, nact = 1;
-    bool fp32_mode = false, avx2_mode = true, do_verify = false;
+    bool fp32_mode = false, avx2_mode = true, do_verify = false, w2_col = false;
     unsigned seq = 0;
 };
 Shared g_sh;
@@ -308,6 +313,119 @@ void decode_phase2_scalar(const uint8_t* base, const SliceGeom& G, Shared& S, in
     }
 }
 
+void decode_phase1_w2col_scalar(const uint8_t* base, const SliceGeom& G, Shared& S, long g0, long g1) {
+    constexpr int NG_EH = EH / 32;
+    const float *xe[8], *xo[8];
+    float outm[8];
+    for (long gg = g0; gg < g1; gg++) {
+        const int u = (int)(gg / NG_EH), eg = (int)(gg - (long)u * NG_EH);
+        const int r_base = eg * 32;
+        const int sl = G.slice_of_row(r_base), rl0 = r_base - G.eh0[sl];
+        const uint8_t* E = base + (size_t)S.uexp[u] * EXPB + G.exp_off[sl];
+        const size_t w1qr = G.w1qr[sl];
+        const auto& rows = S.rows[u];
+        for (size_t m0 = 0; m0 < rows.size(); m0 += 8) {
+            const int M = (int)std::min<size_t>(8, rows.size() - m0);
+            for (int m = 0; m < M; m++) {
+                xe[m] = &S.xe[(size_t)rows[m0 + m] * LAT / 2];
+                xo[m] = &S.xo[(size_t)rows[m0 + m] * LAT / 2];
+            }
+            uint32_t masks[8] = {};
+            for (int p = 0; p < 32; p++) {
+                const int rl = rl0 + p;
+                row_dot_scalar(E + (size_t)rl * (LAT / 2), E + w1qr + (size_t)rl * (LAT / 32), LAT / 32, xe, xo, M, outm);
+                for (int m = 0; m < M; m++) {
+                    const size_t ar = (size_t)(S.abase[u] + m0 + m) * EH;
+                    const float a = bfr(crelu2(outm[m]));
+                    S.af_lin[ar + eg * 32 + p] = a;
+                    if (a != 0.f) masks[m] |= (1u << p);
+                }
+            }
+            for (int m = 0; m < M; m++) S.amask[(size_t)(S.abase[u] + m0 + m) * NG_EH + eg] = masks[m];
+        }
+    }
+}
+
+void w2col_group_f32_scalar(const uint8_t* __restrict__ tile, const float* __restrict__ af_base,
+                            const uint32_t* __restrict__ masks, int M, const float* __restrict__ rw,
+                            float* __restrict__ out_rows, const int* __restrict__ dst_rows, int dst_stride) {
+    uint32_t any_nz = 0u;
+    for (int m = 0; m < M; m++) any_nz |= masks[m];
+    if (!any_nz) return;
+    float gsum[8][W2C_R];
+    for (int m = 0; m < M; m++) memset(gsum[m], 0, sizeof(float) * W2C_R);
+    uint32_t mk = any_nz;
+    while (mk) {
+        const int c = __builtin_ctz(mk);
+        mk &= mk - 1u;
+        const uint8_t* cp = tile + 128 + ((size_t)c << 6);
+        for (int half = 0; half < 2; half++) {
+            const uint8_t* hp = cp + (half << 5);
+            const int rbase = half * 64;
+            for (int m = 0; m < M; m++) {
+                const float a = af_base[(size_t)m * EH + c];
+                if (a == 0.f) continue;
+                float* gm = gsum[m] + rbase;
+                for (int j = 0; j < 32; j++) {
+                    const uint8_t by = hp[j];
+                    gm[j]      += k_e2m1_f32[by & 0x0fu] * a;
+                    gm[32 + j] += k_e2m1_f32[by >> 4]    * a;
+                }
+            }
+        }
+    }
+    for (int m = 0; m < M; m++) {
+        if (!masks[m]) continue;
+        const float w = rw[m];
+        float* dst = out_rows + (size_t)dst_rows[m] * dst_stride;
+        for (int ri = 0; ri < W2C_R; ri++) dst[ri] += (w * k_e8f[tile[ri]]) * gsum[m][ri];
+    }
+}
+
+void decode_phase2_w2col_scalar(const uint8_t* base, const SliceGeom& G, Shared& S, int ot, long ug0, long ug1,
+                                float* out_tile, int out_stride) {
+    constexpr int NG_EH = EH / 32;
+    uint32_t masks[8];
+    float rw_loc[8];
+    int dr_loc[8];
+    for (long ug = ug0; ug < ug1; ug++) {
+        const int u = (int)(ug / NG_EH), eg = (int)(ug - (long)u * NG_EH);
+        const int r_base = eg * 32;
+        const int sl = G.slice_of_row(r_base), g_loc = (r_base - G.eh0[sl]) >> 5;
+        const int ng_sl = G.ehr[sl] >> 5;
+        const uint8_t* w2 = base + (size_t)S.uexp[u] * EXPB + G.exp_off[sl] + G.w1qr[sl] + G.w1sr[sl];
+        const uint8_t* tile = w2 + ((size_t)ot * ng_sl + g_loc) * W2C_TB;
+        if (ug + 1 < ug1) {
+            const int nu = (int)((ug + 1) / NG_EH), neg = (int)((ug + 1) - (long)nu * NG_EH);
+            const int nrb = neg * 32;
+            const int nsl = G.slice_of_row(nrb), ngl = (nrb - G.eh0[nsl]) >> 5;
+            const uint8_t* nw2 = base + (size_t)S.uexp[nu] * EXPB + G.exp_off[nsl] + G.w1qr[nsl] + G.w1sr[nsl];
+            const uint8_t* nt = nw2 + ((size_t)ot * (G.ehr[nsl] >> 5) + ngl) * W2C_TB;
+            const uint32_t nmk = S.amask[(size_t)S.abase[nu] * NG_EH + neg];
+            if (nmk) {
+                _mm_prefetch((const char*)nt, _MM_HINT_T0);
+                _mm_prefetch((const char*)(nt + 64), _MM_HINT_T0);
+                uint32_t pm = nmk;
+                for (int k = 0; k < 4 && pm; k++) {
+                    const int pc = __builtin_ctz(pm); pm &= pm - 1u;
+                    _mm_prefetch((const char*)(nt + 128 + ((size_t)pc << 6)), _MM_HINT_T0);
+                }
+            }
+        }
+        const auto& rows = S.rows[u];
+        for (size_t m0 = 0; m0 < rows.size(); m0 += 8) {
+            const int M = (int)std::min<size_t>(8, rows.size() - m0);
+            const size_t ar0 = (size_t)(S.abase[u] + m0);
+            for (int m = 0; m < M; m++) {
+                masks[m] = S.amask[(ar0 + m) * NG_EH + eg];
+                rw_loc[m] = S.rw[u][m0 + m];
+                dr_loc[m] = rows[m0 + m];
+            }
+            w2col_group_f32_scalar(tile, &S.af_lin[ar0 * EH + r_base], masks, M, rw_loc, out_tile, dr_loc, out_stride);
+        }
+    }
+}
+
 // ---------------- AVX2+FMA+F16C target-attributed SIMD kernels ----------------
 
 static inline __attribute__((always_inline, target("avx2,fma,f16c")))
@@ -359,6 +477,58 @@ void quant32_i16_avx2(const float* src32, int16_t* dst_e16, int16_t* dst_o16, fl
     const __m256i io1 = _mm256_cvtps_epi32(_mm256_min_ps(hi_c, _mm256_max_ps(lo_c, _mm256_mul_ps(o1, inv))));
     _mm256_storeu_si256((__m256i*)dst_e16, _mm256_permute4x64_epi64(_mm256_packs_epi32(ie0, ie1), 0xD8));
     _mm256_storeu_si256((__m256i*)dst_o16, _mm256_permute4x64_epi64(_mm256_packs_epi32(io0, io1), 0xD8));
+}
+
+// Linear 15-bit signed INT16 quantization + 32-bit non-zero bitmask for W2_COL zero-skipping
+static inline __attribute__((always_inline, target("avx2,fma,f16c")))
+void quant32_lin_i16_avx2(const float* src32, int16_t* dst32, float* dst_sc, uint32_t* dst_mask) {
+    const __m256 smask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    const __m256 v0 = bfr8_avx2(_mm256_loadu_ps(src32));
+    const __m256 v1 = bfr8_avx2(_mm256_loadu_ps(src32 + 8));
+    const __m256 v2 = bfr8_avx2(_mm256_loadu_ps(src32 + 16));
+    const __m256 v3 = bfr8_avx2(_mm256_loadu_ps(src32 + 24));
+    __m256 am = _mm256_max_ps(_mm256_max_ps(_mm256_and_ps(v0, smask), _mm256_and_ps(v1, smask)),
+                              _mm256_max_ps(_mm256_and_ps(v2, smask), _mm256_and_ps(v3, smask)));
+    __m128 a128 = _mm_max_ps(_mm256_castps256_ps128(am), _mm256_extractf128_ps(am, 1));
+    a128 = _mm_max_ps(a128, _mm_movehl_ps(a128, a128));
+    a128 = _mm_max_ss(a128, _mm_shuffle_ps(a128, a128, 1));
+    const float amax = _mm_cvtss_f32(a128);
+    if (amax <= 0.f) {
+        *dst_sc = 0.f;
+        *dst_mask = 0u;
+        _mm256_storeu_si256((__m256i*)dst32, _mm256_setzero_si256());
+        _mm256_storeu_si256((__m256i*)(dst32 + 16), _mm256_setzero_si256());
+        return;
+    }
+    const __m256 inv = _mm256_set1_ps(32767.0f / amax);
+    const __m256 lo_c = _mm256_set1_ps(-32767.0f), hi_c = _mm256_set1_ps(32767.0f);
+    *dst_sc = 0.5f * (amax / 32767.0f);
+    const __m256i i0 = _mm256_cvtps_epi32(_mm256_min_ps(hi_c, _mm256_max_ps(lo_c, _mm256_mul_ps(v0, inv))));
+    const __m256i i1 = _mm256_cvtps_epi32(_mm256_min_ps(hi_c, _mm256_max_ps(lo_c, _mm256_mul_ps(v1, inv))));
+    const __m256i i2 = _mm256_cvtps_epi32(_mm256_min_ps(hi_c, _mm256_max_ps(lo_c, _mm256_mul_ps(v2, inv))));
+    const __m256i i3 = _mm256_cvtps_epi32(_mm256_min_ps(hi_c, _mm256_max_ps(lo_c, _mm256_mul_ps(v3, inv))));
+    const __m256i p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
+    const __m256i p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i2, i3), 0xD8);
+    _mm256_storeu_si256((__m256i*)dst32, p01);
+    _mm256_storeu_si256((__m256i*)(dst32 + 16), p23);
+    const __m256i z = _mm256_setzero_si256();
+    const uint32_t m0 = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(i0, z))) ^ 0xffu;
+    const uint32_t m1 = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(i1, z))) ^ 0xffu;
+    const uint32_t m2 = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(i2, z))) ^ 0xffu;
+    const uint32_t m3 = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(i3, z))) ^ 0xffu;
+    *dst_mask = m0 | (m1 << 8) | (m2 << 16) | (m3 << 24);
+}
+
+// Convert 8 UE8M0 bytes -> 8 exact IEEE FP32 scales (handles e=0 subnormal 2^-127 and e=255 NaN)
+static inline __attribute__((always_inline, target("avx2,fma,f16c")))
+__m256 ue8m0_8_avx2(const uint8_t* sc_ptr) {
+    const __m256i e = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)sc_ptr));
+    const __m256i is0 = _mm256_cmpeq_epi32(e, _mm256_setzero_si256());
+    const __m256i is255 = _mm256_cmpeq_epi32(e, _mm256_set1_epi32(255));
+    __m256i bits = _mm256_slli_epi32(e, 23);
+    bits = _mm256_blendv_epi8(bits, _mm256_set1_epi32(0x00400000), is0);
+    bits = _mm256_blendv_epi8(bits, _mm256_set1_epi32(0x7fc00000), is255);
+    return _mm256_castsi256_ps(bits);
 }
 
 static inline __attribute__((always_inline, target("avx2,fma,f16c")))
@@ -584,9 +754,14 @@ void decode_phase1_i16_avx2(const uint8_t* base, const SliceGeom& G, Shared& S, 
             }
             for (int m = 0; m < M; m++) {
                 const size_t ar_idx = (size_t)(S.abase[u] + m0 + m);
-                quant32_i16_avx2(act32[m], &S.ae16[ar_idx * (EH / 2) + (size_t)eg * 16],
-                                 &S.ao16[ar_idx * (EH / 2) + (size_t)eg * 16],
-                                 &S.asc[ar_idx * NG_EH + eg]);
+                if (S.w2_col) {
+                    quant32_lin_i16_avx2(act32[m], &S.a16_lin[ar_idx * EH + (size_t)eg * 32],
+                                         &S.asc[ar_idx * NG_EH + eg], &S.amask[ar_idx * NG_EH + eg]);
+                } else {
+                    quant32_i16_avx2(act32[m], &S.ae16[ar_idx * (EH / 2) + (size_t)eg * 16],
+                                     &S.ao16[ar_idx * (EH / 2) + (size_t)eg * 16],
+                                     &S.asc[ar_idx * NG_EH + eg]);
+                }
             }
         }
     }
@@ -610,14 +785,24 @@ void decode_phase1_f32_avx2(const uint8_t* base, const SliceGeom& G, Shared& S, 
                 xe[m] = &S.xe[(size_t)rows[m0 + m] * LAT / 2];
                 xo[m] = &S.xo[(size_t)rows[m0 + m] * LAT / 2];
             }
+            uint32_t masks[8] = {};
             for (int p = 0; p < 32; p++) {
                 const int rl = rl0 + p;
                 row_dot_f32_avx2(E + (size_t)rl * (LAT / 2), E + w1qr + (size_t)rl * (LAT / 32), LAT / 32, xe, xo, M, outm);
                 for (int m = 0; m < M; m++) {
-                    const size_t ar = (size_t)(S.abase[u] + m0 + m) * (EH / 2);
                     const float a = bfr(crelu2(outm[m]));
-                    if (p & 1) S.ao[ar + eg * 16 + p / 2] = a; else S.ae[ar + eg * 16 + p / 2] = a;
+                    if (S.w2_col) {
+                        const size_t ar = (size_t)(S.abase[u] + m0 + m) * EH;
+                        S.af_lin[ar + eg * 32 + p] = a;
+                        if (a != 0.f) masks[m] |= (1u << p);
+                    } else {
+                        const size_t ar = (size_t)(S.abase[u] + m0 + m) * (EH / 2);
+                        if (p & 1) S.ao[ar + eg * 16 + p / 2] = a; else S.ae[ar + eg * 16 + p / 2] = a;
+                    }
                 }
+            }
+            if (S.w2_col) {
+                for (int m = 0; m < M; m++) S.amask[(size_t)(S.abase[u] + m0 + m) * NG_EH + eg] = masks[m];
             }
         }
     }
@@ -698,6 +883,368 @@ void decode_phase2_f32_avx2(const uint8_t* base, const SliceGeom& G, Shared& S, 
     }
 }
 
+// Helper for w2col_group_i16_m1_avx2 (separate target-tagged function so GCC inlines cleanly under baseline x86-64)
+static inline __attribute__((always_inline, target("avx2,fma,f16c")))
+void w2col_apply_pair_avx2(__m256i alo, __m256i ahi, __m256 v_sc, const uint8_t* scp, float* dp) {
+    const __m256 f0 = _mm256_cvtepi32_ps(_mm256_permute2x128_si256(alo, ahi, 0x20));
+    const __m256 f1 = _mm256_cvtepi32_ps(_mm256_permute2x128_si256(alo, ahi, 0x31));
+    const __m256 s0 = _mm256_mul_ps(ue8m0_8_avx2(scp), v_sc);
+    const __m256 s1 = _mm256_mul_ps(ue8m0_8_avx2(scp + 8), v_sc);
+    _mm256_storeu_ps(dp,     _mm256_fmadd_ps(f0, s0, _mm256_loadu_ps(dp)));
+    _mm256_storeu_ps(dp + 8, _mm256_fmadd_ps(f1, s1, _mm256_loadu_ps(dp + 8)));
+}
+
+// Column-major W2 zero-skipping AVX2 INT16 (vpmaddwd) kernel for 1 tile (128 output rows x 32 input cols):
+// skips every zero CReLU^2 column completely (0 DRAM cache lines touched!), pairs non-zero columns in vpmaddwd,
+// and applies UE8M0 scales + routing weights ONCE per group!
+static inline __attribute__((always_inline, target("avx2,fma,f16c")))
+void w2col_group_i16_m1_avx2(const uint8_t* __restrict__ tile, const int16_t* __restrict__ a16,
+                             uint32_t nz_mask, float scale_w, float* __restrict__ dst128) {
+    if (!nz_mask) return;
+    uint8_t cols[32];
+    int nnz = 0;
+    uint32_t mk = nz_mask;
+    while (mk) { cols[nnz++] = (uint8_t)__builtin_ctz(mk); mk &= mk - 1u; }
+    const __m256i lut = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)k_e2m1_i8));
+    const __m256i m0f = _mm256_set1_epi8(0x0f);
+    const __m256 v_sc = _mm256_set1_ps(scale_w);
+    for (int half = 0; half < 2; half++) {
+        __m256i a0l = _mm256_setzero_si256(), a0h = _mm256_setzero_si256();
+        __m256i a1l = _mm256_setzero_si256(), a1h = _mm256_setzero_si256();
+        __m256i a2l = _mm256_setzero_si256(), a2h = _mm256_setzero_si256();
+        __m256i a3l = _mm256_setzero_si256(), a3h = _mm256_setzero_si256();
+        const int h_off = 128 + (half << 5);
+        int idx = 0;
+        for (; idx + 1 < nnz; idx += 2) {
+            if (half == 0 && idx + 5 < nnz) {
+                _mm_prefetch((const char*)(tile + ((size_t)cols[idx + 4] << 6) + 128), _MM_HINT_T0);
+                _mm_prefetch((const char*)(tile + ((size_t)cols[idx + 5] << 6) + 128), _MM_HINT_T0);
+            }
+            const int c0 = cols[idx], c1 = cols[idx + 1];
+            const __m256i va = _mm256_set1_epi32((int)((uint32_t)(uint16_t)a16[c0] | ((uint32_t)(uint16_t)a16[c1] << 16)));
+            const __m256i r0 = _mm256_loadu_si256((const __m256i*)(tile + ((size_t)c0 << 6) + h_off));
+            const __m256i r1 = _mm256_loadu_si256((const __m256i*)(tile + ((size_t)c1 << 6) + h_off));
+            __m256i w0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(r0, m0f));
+            __m256i w1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(r1, m0f));
+            __m256i x0 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w0));
+            __m256i x1 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w1));
+            a0l = _mm256_add_epi32(a0l, _mm256_madd_epi16(_mm256_unpacklo_epi16(x0, x1), va));
+            a0h = _mm256_add_epi32(a0h, _mm256_madd_epi16(_mm256_unpackhi_epi16(x0, x1), va));
+            x0 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(w0, 1));
+            x1 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(w1, 1));
+            a1l = _mm256_add_epi32(a1l, _mm256_madd_epi16(_mm256_unpacklo_epi16(x0, x1), va));
+            a1h = _mm256_add_epi32(a1h, _mm256_madd_epi16(_mm256_unpackhi_epi16(x0, x1), va));
+            w0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(r0, 4), m0f));
+            w1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(r1, 4), m0f));
+            x0 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w0));
+            x1 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w1));
+            a2l = _mm256_add_epi32(a2l, _mm256_madd_epi16(_mm256_unpacklo_epi16(x0, x1), va));
+            a2h = _mm256_add_epi32(a2h, _mm256_madd_epi16(_mm256_unpackhi_epi16(x0, x1), va));
+            x0 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(w0, 1));
+            x1 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(w1, 1));
+            a3l = _mm256_add_epi32(a3l, _mm256_madd_epi16(_mm256_unpacklo_epi16(x0, x1), va));
+            a3h = _mm256_add_epi32(a3h, _mm256_madd_epi16(_mm256_unpackhi_epi16(x0, x1), va));
+        }
+        if (idx < nnz) {
+            const int c0 = cols[idx];
+            const __m256i va = _mm256_set1_epi32((int)(uint32_t)(uint16_t)a16[c0]);
+            const __m256i z = _mm256_setzero_si256();
+            const __m256i r0 = _mm256_loadu_si256((const __m256i*)(tile + ((size_t)c0 << 6) + h_off));
+            __m256i w0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(r0, m0f));
+            __m256i x0 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w0));
+            a0l = _mm256_add_epi32(a0l, _mm256_madd_epi16(_mm256_unpacklo_epi16(x0, z), va));
+            a0h = _mm256_add_epi32(a0h, _mm256_madd_epi16(_mm256_unpackhi_epi16(x0, z), va));
+            x0 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(w0, 1));
+            a1l = _mm256_add_epi32(a1l, _mm256_madd_epi16(_mm256_unpacklo_epi16(x0, z), va));
+            a1h = _mm256_add_epi32(a1h, _mm256_madd_epi16(_mm256_unpackhi_epi16(x0, z), va));
+            w0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(r0, 4), m0f));
+            x0 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w0));
+            a2l = _mm256_add_epi32(a2l, _mm256_madd_epi16(_mm256_unpacklo_epi16(x0, z), va));
+            a2h = _mm256_add_epi32(a2h, _mm256_madd_epi16(_mm256_unpackhi_epi16(x0, z), va));
+            x0 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(w0, 1));
+            a3l = _mm256_add_epi32(a3l, _mm256_madd_epi16(_mm256_unpacklo_epi16(x0, z), va));
+            a3h = _mm256_add_epi32(a3h, _mm256_madd_epi16(_mm256_unpackhi_epi16(x0, z), va));
+        }
+        const uint8_t* scp = tile + half * 64;
+        float* dp = dst128 + half * 64;
+        w2col_apply_pair_avx2(a0l, a0h, v_sc, scp,      dp);
+        w2col_apply_pair_avx2(a1l, a1h, v_sc, scp + 16, dp + 16);
+        w2col_apply_pair_avx2(a2l, a2h, v_sc, scp + 32, dp + 32);
+        w2col_apply_pair_avx2(a3l, a3h, v_sc, scp + 48, dp + 48);
+    }
+}
+
+// Multi-row (M = 2..8) column-major W2 AVX2 INT16 kernel: loads each active column ONCE across all M rows!
+static inline __attribute__((always_inline, target("avx2,fma,f16c")))
+void w2col_group_i16_mn_avx2(const uint8_t* __restrict__ tile, const int16_t* __restrict__ a16_base,
+                             const uint32_t* __restrict__ masks, const float* __restrict__ asc_w,
+                             int M, float* __restrict__ out_rows, const int* __restrict__ dst_rows, int dst_stride) {
+    uint32_t any_nz = 0u;
+    for (int m = 0; m < M; m++) any_nz |= masks[m];
+    if (!any_nz) return;
+    uint8_t cols[32];
+    int nnz = 0;
+    uint32_t mk = any_nz;
+    while (mk) { cols[nnz++] = (uint8_t)__builtin_ctz(mk); mk &= mk - 1u; }
+    const __m256i lut = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)k_e2m1_i8));
+    const __m256i m0f = _mm256_set1_epi8(0x0f);
+    alignas(32) int32_t acc[8][64];
+    for (int half = 0; half < 2; half++) {
+        for (int m = 0; m < M; m++) memset(acc[m], 0, sizeof(int32_t) * 64);
+        const int h_off = 128 + (half << 5);
+        int idx = 0;
+        for (; idx + 1 < nnz; idx += 2) {
+            if (half == 0 && idx + 5 < nnz) {
+                _mm_prefetch((const char*)(tile + ((size_t)cols[idx + 4] << 6) + 128), _MM_HINT_T0);
+                _mm_prefetch((const char*)(tile + ((size_t)cols[idx + 5] << 6) + 128), _MM_HINT_T0);
+            }
+            const int c0 = cols[idx], c1 = cols[idx + 1];
+            const __m256i r0 = _mm256_loadu_si256((const __m256i*)(tile + ((size_t)c0 << 6) + h_off));
+            const __m256i r1 = _mm256_loadu_si256((const __m256i*)(tile + ((size_t)c1 << 6) + h_off));
+            __m256i w0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(r0, m0f));
+            __m256i w1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(r1, m0f));
+            __m256i x0 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w0));
+            __m256i x1 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w1));
+            const __m256i p0l = _mm256_unpacklo_epi16(x0, x1), p0h = _mm256_unpackhi_epi16(x0, x1);
+            x0 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(w0, 1));
+            x1 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(w1, 1));
+            const __m256i p1l = _mm256_unpacklo_epi16(x0, x1), p1h = _mm256_unpackhi_epi16(x0, x1);
+            w0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(r0, 4), m0f));
+            w1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(r1, 4), m0f));
+            x0 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w0));
+            x1 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w1));
+            const __m256i p2l = _mm256_unpacklo_epi16(x0, x1), p2h = _mm256_unpackhi_epi16(x0, x1);
+            x0 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(w0, 1));
+            x1 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(w1, 1));
+            const __m256i p3l = _mm256_unpacklo_epi16(x0, x1), p3h = _mm256_unpackhi_epi16(x0, x1);
+            const uint32_t pair_bit = (1u << c0) | (1u << c1);
+            for (int m = 0; m < M; m++) {
+                if (!(masks[m] & pair_bit)) continue;
+                const int16_t* am = a16_base + (size_t)m * EH;
+                const __m256i va = _mm256_set1_epi32((int)((uint32_t)(uint16_t)am[c0] | ((uint32_t)(uint16_t)am[c1] << 16)));
+                int32_t* dm = acc[m];
+                _mm256_store_si256((__m256i*)(dm +  0), _mm256_add_epi32(_mm256_load_si256((const __m256i*)(dm +  0)), _mm256_madd_epi16(p0l, va)));
+                _mm256_store_si256((__m256i*)(dm +  8), _mm256_add_epi32(_mm256_load_si256((const __m256i*)(dm +  8)), _mm256_madd_epi16(p0h, va)));
+                _mm256_store_si256((__m256i*)(dm + 16), _mm256_add_epi32(_mm256_load_si256((const __m256i*)(dm + 16)), _mm256_madd_epi16(p1l, va)));
+                _mm256_store_si256((__m256i*)(dm + 24), _mm256_add_epi32(_mm256_load_si256((const __m256i*)(dm + 24)), _mm256_madd_epi16(p1h, va)));
+                _mm256_store_si256((__m256i*)(dm + 32), _mm256_add_epi32(_mm256_load_si256((const __m256i*)(dm + 32)), _mm256_madd_epi16(p2l, va)));
+                _mm256_store_si256((__m256i*)(dm + 40), _mm256_add_epi32(_mm256_load_si256((const __m256i*)(dm + 40)), _mm256_madd_epi16(p2h, va)));
+                _mm256_store_si256((__m256i*)(dm + 48), _mm256_add_epi32(_mm256_load_si256((const __m256i*)(dm + 48)), _mm256_madd_epi16(p3l, va)));
+                _mm256_store_si256((__m256i*)(dm + 56), _mm256_add_epi32(_mm256_load_si256((const __m256i*)(dm + 56)), _mm256_madd_epi16(p3h, va)));
+            }
+        }
+        if (idx < nnz) {
+            const int c0 = cols[idx];
+            const __m256i z = _mm256_setzero_si256();
+            const __m256i r0 = _mm256_loadu_si256((const __m256i*)(tile + ((size_t)c0 << 6) + h_off));
+            __m256i w0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(r0, m0f));
+            __m256i x0 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w0));
+            const __m256i p0l = _mm256_unpacklo_epi16(x0, z), p0h = _mm256_unpackhi_epi16(x0, z);
+            x0 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(w0, 1));
+            const __m256i p1l = _mm256_unpacklo_epi16(x0, z), p1h = _mm256_unpackhi_epi16(x0, z);
+            w0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(r0, 4), m0f));
+            x0 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(w0));
+            const __m256i p2l = _mm256_unpacklo_epi16(x0, z), p2h = _mm256_unpackhi_epi16(x0, z);
+            x0 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(w0, 1));
+            const __m256i p3l = _mm256_unpacklo_epi16(x0, z), p3h = _mm256_unpackhi_epi16(x0, z);
+            const uint32_t bit0 = 1u << c0;
+            for (int m = 0; m < M; m++) {
+                if (!(masks[m] & bit0)) continue;
+                const __m256i va = _mm256_set1_epi32((int)(uint32_t)(uint16_t)a16_base[(size_t)m * EH + c0]);
+                int32_t* dm = acc[m];
+                _mm256_store_si256((__m256i*)(dm +  0), _mm256_add_epi32(_mm256_load_si256((const __m256i*)(dm +  0)), _mm256_madd_epi16(p0l, va)));
+                _mm256_store_si256((__m256i*)(dm +  8), _mm256_add_epi32(_mm256_load_si256((const __m256i*)(dm +  8)), _mm256_madd_epi16(p0h, va)));
+                _mm256_store_si256((__m256i*)(dm + 16), _mm256_add_epi32(_mm256_load_si256((const __m256i*)(dm + 16)), _mm256_madd_epi16(p1l, va)));
+                _mm256_store_si256((__m256i*)(dm + 24), _mm256_add_epi32(_mm256_load_si256((const __m256i*)(dm + 24)), _mm256_madd_epi16(p1h, va)));
+                _mm256_store_si256((__m256i*)(dm + 32), _mm256_add_epi32(_mm256_load_si256((const __m256i*)(dm + 32)), _mm256_madd_epi16(p2l, va)));
+                _mm256_store_si256((__m256i*)(dm + 40), _mm256_add_epi32(_mm256_load_si256((const __m256i*)(dm + 40)), _mm256_madd_epi16(p2h, va)));
+                _mm256_store_si256((__m256i*)(dm + 48), _mm256_add_epi32(_mm256_load_si256((const __m256i*)(dm + 48)), _mm256_madd_epi16(p3l, va)));
+                _mm256_store_si256((__m256i*)(dm + 56), _mm256_add_epi32(_mm256_load_si256((const __m256i*)(dm + 56)), _mm256_madd_epi16(p3h, va)));
+            }
+        }
+        const uint8_t* scp = tile + half * 64;
+        const __m256 wsc[8] = {
+            ue8m0_8_avx2(scp +  0), ue8m0_8_avx2(scp +  8), ue8m0_8_avx2(scp + 16), ue8m0_8_avx2(scp + 24),
+            ue8m0_8_avx2(scp + 32), ue8m0_8_avx2(scp + 40), ue8m0_8_avx2(scp + 48), ue8m0_8_avx2(scp + 56),
+        };
+        for (int m = 0; m < M; m++) {
+            if (!masks[m]) continue;
+            const __m256 v_sc = _mm256_set1_ps(asc_w[m]);
+            const int32_t* dm = acc[m];
+            float* dp = out_rows + (size_t)dst_rows[m] * dst_stride + half * 64;
+#pragma GCC unroll 4
+            for (int q = 0; q < 4; q++) {
+                const __m256i alo = _mm256_load_si256((const __m256i*)(dm + q * 16));
+                const __m256i ahi = _mm256_load_si256((const __m256i*)(dm + q * 16 + 8));
+                const __m256 f0 = _mm256_cvtepi32_ps(_mm256_permute2x128_si256(alo, ahi, 0x20));
+                const __m256 f1 = _mm256_cvtepi32_ps(_mm256_permute2x128_si256(alo, ahi, 0x31));
+                _mm256_storeu_ps(dp + q * 16,     _mm256_fmadd_ps(f0, _mm256_mul_ps(wsc[2 * q], v_sc),     _mm256_loadu_ps(dp + q * 16)));
+                _mm256_storeu_ps(dp + q * 16 + 8, _mm256_fmadd_ps(f1, _mm256_mul_ps(wsc[2 * q + 1], v_sc), _mm256_loadu_ps(dp + q * 16 + 8)));
+            }
+        }
+    }
+}
+
+// Column-major W2 exact FP32 AVX2 fallback (M5_CPU_FP32=1 with M5_W2_COL=1)
+static inline __attribute__((always_inline, target("avx2,fma,f16c")))
+void w2col_group_f32_avx2(const uint8_t* __restrict__ tile, const float* __restrict__ af_base,
+                          const uint32_t* __restrict__ masks, int M, const float* __restrict__ rw,
+                          float* __restrict__ out_rows, const int* __restrict__ dst_rows, int dst_stride) {
+    uint32_t any_nz = 0u;
+    for (int m = 0; m < M; m++) any_nz |= masks[m];
+    if (!any_nz) return;
+    const __m256i lut = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)k_e2m1_i8));
+    const __m256i m0f = _mm256_set1_epi8(0x0f);
+    alignas(32) float acc[8][64];
+    for (int half = 0; half < 2; half++) {
+        for (int m = 0; m < M; m++) memset(acc[m], 0, sizeof(float) * 64);
+        const int h_off = 128 + (half << 5);
+        uint32_t mk = any_nz;
+        while (mk) {
+            const int c = __builtin_ctz(mk);
+            mk &= mk - 1u;
+            const __m256i raw = _mm256_loadu_si256((const __m256i*)(tile + ((size_t)c << 6) + h_off));
+            const __m256i wlo = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw, m0f));
+            const __m256i whi = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw, 4), m0f));
+            const __m128i l0 = _mm256_castsi256_si128(wlo), l1 = _mm256_extracti128_si256(wlo, 1);
+            const __m128i h0 = _mm256_castsi256_si128(whi), h1 = _mm256_extracti128_si256(whi, 1);
+            const __m256 wf[8] = {
+                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(l0)),
+                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(l0, 8))),
+                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(l1)),
+                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(l1, 8))),
+                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(h0)),
+                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(h0, 8))),
+                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(h1)),
+                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(h1, 8))),
+            };
+            const uint32_t bit = 1u << c;
+            for (int m = 0; m < M; m++) {
+                if (!(masks[m] & bit)) continue;
+                const __m256 va = _mm256_set1_ps(0.5f * af_base[(size_t)m * EH + c]);
+                float* dm = acc[m];
+#pragma GCC unroll 8
+                for (int q = 0; q < 8; q++)
+                    _mm256_store_ps(dm + q * 8, _mm256_fmadd_ps(wf[q], va, _mm256_load_ps(dm + q * 8)));
+            }
+        }
+        const uint8_t* scp = tile + half * 64;
+        const __m256 wsc[8] = {
+            ue8m0_8_avx2(scp +  0), ue8m0_8_avx2(scp +  8), ue8m0_8_avx2(scp + 16), ue8m0_8_avx2(scp + 24),
+            ue8m0_8_avx2(scp + 32), ue8m0_8_avx2(scp + 40), ue8m0_8_avx2(scp + 48), ue8m0_8_avx2(scp + 56),
+        };
+        for (int m = 0; m < M; m++) {
+            if (!masks[m]) continue;
+            const __m256 vw = _mm256_set1_ps(rw[m]);
+            const float* dm = acc[m];
+            float* dp = out_rows + (size_t)dst_rows[m] * dst_stride + half * 64;
+#pragma GCC unroll 8
+            for (int q = 0; q < 8; q++)
+                _mm256_storeu_ps(dp + q * 8, _mm256_fmadd_ps(_mm256_load_ps(dm + q * 8), _mm256_mul_ps(wsc[q], vw), _mm256_loadu_ps(dp + q * 8)));
+        }
+    }
+}
+
+__attribute__((noinline, target("avx2,fma,f16c")))
+void decode_phase2_w2col_i16_avx2(const uint8_t* base, const SliceGeom& G, Shared& S, int ot, long ug0, long ug1,
+                                  float* out_tile, int out_stride) {
+    constexpr int NG_EH = EH / 32;
+    uint32_t masks[8];
+    float asc_w[8];
+    int dr_loc[8];
+    for (long ug = ug0; ug < ug1; ug++) {
+        const int u = (int)(ug / NG_EH), eg = (int)(ug - (long)u * NG_EH);
+        const int r_base = eg * 32;
+        const int sl = G.slice_of_row(r_base), g_loc = (r_base - G.eh0[sl]) >> 5;
+        const int ng_sl = G.ehr[sl] >> 5;
+        const uint8_t* w2 = base + (size_t)S.uexp[u] * EXPB + G.exp_off[sl] + G.w1qr[sl] + G.w1sr[sl];
+        const uint8_t* tile = w2 + ((size_t)ot * ng_sl + g_loc) * W2C_TB;
+        if (ug + 1 < ug1) {
+            const int nu = (int)((ug + 1) / NG_EH), neg = (int)((ug + 1) - (long)nu * NG_EH);
+            const int nrb = neg * 32;
+            const int nsl = G.slice_of_row(nrb), ngl = (nrb - G.eh0[nsl]) >> 5;
+            const uint8_t* nw2 = base + (size_t)S.uexp[nu] * EXPB + G.exp_off[nsl] + G.w1qr[nsl] + G.w1sr[nsl];
+            const uint8_t* nt = nw2 + ((size_t)ot * (G.ehr[nsl] >> 5) + ngl) * W2C_TB;
+            const uint32_t nmk = S.amask[(size_t)S.abase[nu] * NG_EH + neg];
+            if (nmk) {
+                _mm_prefetch((const char*)nt, _MM_HINT_T0);
+                _mm_prefetch((const char*)(nt + 64), _MM_HINT_T0);
+                uint32_t pm = nmk;
+                for (int k = 0; k < 4 && pm; k++) {
+                    const int pc = __builtin_ctz(pm); pm &= pm - 1u;
+                    _mm_prefetch((const char*)(nt + 128 + ((size_t)pc << 6)), _MM_HINT_T0);
+                }
+            }
+        }
+        const auto& rows = S.rows[u];
+        const size_t nr = rows.size();
+        if (nr == 1) {
+            const size_t ar0 = (size_t)S.abase[u];
+            const uint32_t mk = S.amask[ar0 * NG_EH + eg];
+            if (mk) {
+                const float scw = S.rw[u][0] * S.asc[ar0 * NG_EH + eg];
+                w2col_group_i16_m1_avx2(tile, &S.a16_lin[ar0 * EH + r_base], mk, scw, out_tile + (size_t)rows[0] * out_stride);
+            }
+            continue;
+        }
+        for (size_t m0 = 0; m0 < nr; m0 += 8) {
+            const int M = (int)std::min<size_t>(8, nr - m0);
+            const size_t ar0 = (size_t)(S.abase[u] + m0);
+            for (int m = 0; m < M; m++) {
+                masks[m] = S.amask[(ar0 + m) * NG_EH + eg];
+                asc_w[m] = S.rw[u][m0 + m] * S.asc[(ar0 + m) * NG_EH + eg];
+                dr_loc[m] = rows[m0 + m];
+            }
+            w2col_group_i16_mn_avx2(tile, &S.a16_lin[ar0 * EH + r_base], masks, asc_w, M, out_tile, dr_loc, out_stride);
+        }
+    }
+}
+
+__attribute__((noinline, target("avx2,fma,f16c")))
+void decode_phase2_w2col_f32_avx2(const uint8_t* base, const SliceGeom& G, Shared& S, int ot, long ug0, long ug1,
+                                  float* out_tile, int out_stride) {
+    constexpr int NG_EH = EH / 32;
+    uint32_t masks[8];
+    float rw_loc[8];
+    int dr_loc[8];
+    for (long ug = ug0; ug < ug1; ug++) {
+        const int u = (int)(ug / NG_EH), eg = (int)(ug - (long)u * NG_EH);
+        const int r_base = eg * 32;
+        const int sl = G.slice_of_row(r_base), g_loc = (r_base - G.eh0[sl]) >> 5;
+        const int ng_sl = G.ehr[sl] >> 5;
+        const uint8_t* w2 = base + (size_t)S.uexp[u] * EXPB + G.exp_off[sl] + G.w1qr[sl] + G.w1sr[sl];
+        const uint8_t* tile = w2 + ((size_t)ot * ng_sl + g_loc) * W2C_TB;
+        if (ug + 1 < ug1) {
+            const int nu = (int)((ug + 1) / NG_EH), neg = (int)((ug + 1) - (long)nu * NG_EH);
+            const int nrb = neg * 32;
+            const int nsl = G.slice_of_row(nrb), ngl = (nrb - G.eh0[nsl]) >> 5;
+            const uint8_t* nw2 = base + (size_t)S.uexp[nu] * EXPB + G.exp_off[nsl] + G.w1qr[nsl] + G.w1sr[nsl];
+            const uint8_t* nt = nw2 + ((size_t)ot * (G.ehr[nsl] >> 5) + ngl) * W2C_TB;
+            const uint32_t nmk = S.amask[(size_t)S.abase[nu] * NG_EH + neg];
+            if (nmk) {
+                _mm_prefetch((const char*)nt, _MM_HINT_T0);
+                _mm_prefetch((const char*)(nt + 64), _MM_HINT_T0);
+                uint32_t pm = nmk;
+                for (int k = 0; k < 4 && pm; k++) {
+                    const int pc = __builtin_ctz(pm); pm &= pm - 1u;
+                    _mm_prefetch((const char*)(nt + 128 + ((size_t)pc << 6)), _MM_HINT_T0);
+                }
+            }
+        }
+        const auto& rows = S.rows[u];
+        for (size_t m0 = 0; m0 < rows.size(); m0 += 8) {
+            const int M = (int)std::min<size_t>(8, rows.size() - m0);
+            const size_t ar0 = (size_t)(S.abase[u] + m0);
+            for (int m = 0; m < M; m++) {
+                masks[m] = S.amask[(ar0 + m) * NG_EH + eg];
+                rw_loc[m] = S.rw[u][m0 + m];
+                dr_loc[m] = rows[m0 + m];
+            }
+            w2col_group_f32_avx2(tile, &S.af_lin[ar0 * EH + r_base], masks, M, rw_loc, out_tile, dr_loc, out_stride);
+        }
+    }
+}
+
 __attribute__((noinline, target("avx2,fma,f16c")))
 void run_fp32_verify_avx2(CpuLane* L, Shared& S, float* out_i16) {
     const int T = S.T, U = (int)S.uexp.size();
@@ -709,7 +1256,13 @@ void run_fp32_verify_avx2(CpuLane* L, Shared& S, float* out_i16) {
     for (int t = 0; t < T; t++) deint_f32(L->xlat + (size_t)t * LAT, LAT, &S.xe[(size_t)t * LAT / 2], &S.xo[(size_t)t * LAT / 2]);
     size_t nr = 0;
     for (size_t u = 0; u < S.uexp.size(); u++) nr += S.rows[u].size();
-    if (S.ae.size() < nr * EH / 2) { S.ae.resize(nr * EH / 2); S.ao.resize(nr * EH / 2); }
+    if (S.w2_col) {
+        if (S.af_lin.size() < nr * EH) S.af_lin.resize(nr * EH);
+        if (S.amask.size() < nr * (EH / 32)) S.amask.resize(nr * (EH / 32));
+        std::fill(S.amask.begin(), S.amask.begin() + nr * (EH / 32), 0u);
+    } else if (S.ae.size() < nr * EH / 2) {
+        S.ae.resize(nr * EH / 2); S.ao.resize(nr * EH / 2);
+    }
     S.ref_out.assign((size_t)T * LAT, 0.f);
     float outm[8];
     const float *xe[8], *xo[8];
@@ -727,11 +1280,24 @@ void run_fp32_verify_avx2(CpuLane* L, Shared& S, float* out_i16) {
                 row_dot_f32_avx2(q, sc, LAT / 32, xe, xo, M, outm);
                 const int g = r / 32, p = r % 32;
                 for (int m = 0; m < M; m++) {
-                    const size_t ar = (size_t)(S.abase[u] + m0 + m) * (EH / 2);
                     const float a = bfr(crelu2(outm[m]));
-                    if (p & 1) S.ao[ar + g * 16 + p / 2] = a; else S.ae[ar + g * 16 + p / 2] = a;
+                    if (S.w2_col) {
+                        const size_t ar_idx = (size_t)(S.abase[u] + m0 + m);
+                        S.af_lin[ar_idx * EH + r] = a;
+                        if (a != 0.f) S.amask[ar_idx * (EH / 32) + g] |= (1u << p);
+                    } else {
+                        const size_t ar = (size_t)(S.abase[u] + m0 + m) * (EH / 2);
+                        if (p & 1) S.ao[ar + g * 16 + p / 2] = a; else S.ae[ar + g * 16 + p / 2] = a;
+                    }
                 }
             }
+        }
+        if (S.w2_col) {
+            for (int ot = 0; ot < W2C_NT; ot++) {
+                decode_phase2_w2col_f32_avx2(base, G, S, ot, (long)u * (EH / 32), (long)(u + 1) * (EH / 32),
+                                             S.ref_out.data() + ot * W2C_R, LAT);
+            }
+            continue;
         }
         for (int sl = 0; sl < G.R; sl++) {
             const int ehr = G.ehr[sl];
@@ -879,6 +1445,11 @@ struct PfMoeScratch {
     std::vector<float> pxsc;            // [max_n][LAT/32]
     std::vector<int16_t> ae16, ao16;    // [max_n][EH/2] (single expert, fits inside L3!)
     std::vector<float> asc;             // [max_n][EH/32]
+    // Column-major W2_COL prefill scratch
+    std::vector<int16_t> a16_lin;       // [max_n][EH]
+    std::vector<uint32_t> amask;        // [max_n][EH/32]
+    std::vector<float> af_lin;          // [max_n][EH] (scalar fallback)
+    std::vector<float> pf_part;         // [NT][max_n][W2C_R] team-split tile partials when NT > W2C_NT
     // Scalar fallback buffers (used only when M5_CPU_ISA=scalar or pre-AVX2)
     std::vector<float> xef, xof, aef, aof;
     int max_n = 0;
@@ -898,7 +1469,7 @@ void pf_quant_bf16_rows_avx2(const uint16_t* xlat_bf, int r0, int r1, int16_t* x
 }
 
 __attribute__((noinline, target("avx2,fma,f16c")))
-void pf_moe_phase1_avx2(const uint8_t* exp_base, const SliceGeom& G, int n, int eg0, int eg1) {
+void pf_moe_phase1_avx2(const uint8_t* exp_base, const SliceGeom& G, int n, int eg0, int eg1, bool w2_col) {
     constexpr int NG_EH = EH / 32;
     float outm[8], act32[8][32];
     for (int eg = eg0; eg < eg1; eg++) {
@@ -918,10 +1489,88 @@ void pf_moe_phase1_avx2(const uint8_t* exp_base, const SliceGeom& G, int n, int 
             }
             for (int m = 0; m < M; m++) {
                 const size_t ai = (size_t)(m0 + m);
-                quant32_i16_avx2(act32[m], g_pm.ae16.data() + ai * (EH / 2) + (size_t)eg * 16,
-                                 g_pm.ao16.data() + ai * (EH / 2) + (size_t)eg * 16,
-                                 g_pm.asc.data() + ai * NG_EH + eg);
+                if (w2_col) {
+                    quant32_lin_i16_avx2(act32[m], g_pm.a16_lin.data() + ai * EH + (size_t)eg * 32,
+                                         g_pm.asc.data() + ai * NG_EH + eg, g_pm.amask.data() + ai * NG_EH + eg);
+                } else {
+                    quant32_i16_avx2(act32[m], g_pm.ae16.data() + ai * (EH / 2) + (size_t)eg * 16,
+                                     g_pm.ao16.data() + ai * (EH / 2) + (size_t)eg * 16,
+                                     g_pm.asc.data() + ai * NG_EH + eg);
+                }
             }
+        }
+    }
+}
+
+__attribute__((noinline, target("avx2,fma,f16c")))
+void pf_moe_phase2_w2col_avx2(const uint8_t* exp_base, const SliceGeom& G, int n, int ot, int eg0, int eg1,
+                              const int* dst_rows, int dst_stride, const float* wptr, float* out_tile) {
+    constexpr int NG_EH = EH / 32;
+    uint32_t masks[8];
+    float asc_w[8];
+    int dr_loc[8];
+    for (int eg = eg0; eg < eg1; eg++) {
+        const int r_base = eg * 32;
+        const int sl = G.slice_of_row(r_base), g_loc = (r_base - G.eh0[sl]) >> 5;
+        const int ng_sl = G.ehr[sl] >> 5;
+        const uint8_t* w2 = exp_base + G.exp_off[sl] + G.w1qr[sl] + G.w1sr[sl];
+        const uint8_t* tile = w2 + ((size_t)ot * ng_sl + g_loc) * W2C_TB;
+        if (eg + 1 < eg1) {
+            const int nrb = (eg + 1) * 32;
+            const int nsl = G.slice_of_row(nrb), ngl = (nrb - G.eh0[nsl]) >> 5;
+            const uint8_t* nt = exp_base + G.exp_off[nsl] + G.w1qr[nsl] + G.w1sr[nsl] + ((size_t)ot * (G.ehr[nsl] >> 5) + ngl) * W2C_TB;
+            _mm_prefetch((const char*)nt, _MM_HINT_T0);
+            _mm_prefetch((const char*)(nt + 64), _MM_HINT_T0);
+        }
+        for (int m0 = 0; m0 < n; m0 += 8) {
+            const int M = std::min(8, n - m0);
+            if (M == 1) {
+                const uint32_t mk = g_pm.amask[(size_t)m0 * NG_EH + eg];
+                if (mk) {
+                    const int dr = dst_rows ? dst_rows[m0] : m0;
+                    const float scw = wptr[m0] * g_pm.asc[(size_t)m0 * NG_EH + eg];
+                    w2col_group_i16_m1_avx2(tile, g_pm.a16_lin.data() + (size_t)m0 * EH + r_base, mk, scw,
+                                            out_tile + (size_t)dr * dst_stride);
+                }
+                continue;
+            }
+            for (int m = 0; m < M; m++) {
+                masks[m] = g_pm.amask[(size_t)(m0 + m) * NG_EH + eg];
+                asc_w[m] = wptr[m0 + m] * g_pm.asc[(size_t)(m0 + m) * NG_EH + eg];
+                dr_loc[m] = dst_rows ? dst_rows[m0 + m] : (m0 + m);
+            }
+            w2col_group_i16_mn_avx2(tile, g_pm.a16_lin.data() + (size_t)m0 * EH + r_base, masks, asc_w, M, out_tile, dr_loc, dst_stride);
+        }
+    }
+}
+
+void pf_moe_phase2_w2col_scalar(const uint8_t* exp_base, const SliceGeom& G, int n, int ot, int eg0, int eg1,
+                                const int* dst_rows, int dst_stride, const float* wptr, float* out_tile) {
+    constexpr int NG_EH = EH / 32;
+    uint32_t masks[8];
+    float rw_loc[8];
+    int dr_loc[8];
+    for (int eg = eg0; eg < eg1; eg++) {
+        const int r_base = eg * 32;
+        const int sl = G.slice_of_row(r_base), g_loc = (r_base - G.eh0[sl]) >> 5;
+        const int ng_sl = G.ehr[sl] >> 5;
+        const uint8_t* w2 = exp_base + G.exp_off[sl] + G.w1qr[sl] + G.w1sr[sl];
+        const uint8_t* tile = w2 + ((size_t)ot * ng_sl + g_loc) * W2C_TB;
+        if (eg + 1 < eg1) {
+            const int nrb = (eg + 1) * 32;
+            const int nsl = G.slice_of_row(nrb), ngl = (nrb - G.eh0[nsl]) >> 5;
+            const uint8_t* nt = exp_base + G.exp_off[nsl] + G.w1qr[nsl] + G.w1sr[nsl] + ((size_t)ot * (G.ehr[nsl] >> 5) + ngl) * W2C_TB;
+            _mm_prefetch((const char*)nt, _MM_HINT_T0);
+            _mm_prefetch((const char*)(nt + 64), _MM_HINT_T0);
+        }
+        for (int m0 = 0; m0 < n; m0 += 8) {
+            const int M = std::min(8, n - m0);
+            for (int m = 0; m < M; m++) {
+                masks[m] = g_pm.amask[(size_t)(m0 + m) * NG_EH + eg];
+                rw_loc[m] = wptr[m0 + m];
+                dr_loc[m] = dst_rows ? dst_rows[m0 + m] : (m0 + m);
+            }
+            w2col_group_f32_scalar(tile, g_pm.af_lin.data() + (size_t)m0 * EH + r_base, masks, M, rw_loc, out_tile, dr_loc, dst_stride);
         }
     }
 }
@@ -958,35 +1607,54 @@ void run_pf_moe(CpuLane* L, int tid, int NT) {
     const int T = J.T;
     const uint8_t* base = L->layers[J.layer];
     const bool use_avx2 = L->use_avx2.load(std::memory_order_relaxed) != 0;
+    const bool w2_col = L->w2_col;
     std::chrono::steady_clock::time_point t0;
     if (tid == 0) {
         t0 = std::chrono::steady_clock::now();
         int mx = 0;
         for (int x : J.exps) mx = std::max(mx, J.off[x + 1] - J.off[x]);
+        if (mx > g_pm.max_n) g_pm.max_n = mx;
+        const int cap_n = std::max(1, g_pm.max_n);
         if (use_avx2) {
             if ((int)g_pm.xsc.size() < T * (LAT / 32)) {
                 g_pm.xe16.resize((size_t)T * (LAT / 2));
                 g_pm.xo16.resize((size_t)T * (LAT / 2));
                 g_pm.xsc.resize((size_t)T * (LAT / 32));
             }
-            if (mx > g_pm.max_n) {
-                g_pm.max_n = mx;
-                g_pm.pxe16.resize((size_t)mx * (LAT / 2));
-                g_pm.pxo16.resize((size_t)mx * (LAT / 2));
-                g_pm.pxsc.resize((size_t)mx * (LAT / 32));
-                g_pm.ae16.resize((size_t)mx * (EH / 2));
-                g_pm.ao16.resize((size_t)mx * (EH / 2));
-                g_pm.asc.resize((size_t)mx * (EH / 32));
+            if ((int)g_pm.pxsc.size() < cap_n * (LAT / 32)) {
+                g_pm.pxe16.resize((size_t)cap_n * (LAT / 2));
+                g_pm.pxo16.resize((size_t)cap_n * (LAT / 2));
+                g_pm.pxsc.resize((size_t)cap_n * (LAT / 32));
+            }
+            if (w2_col) {
+                if ((int)g_pm.a16_lin.size() < cap_n * EH) {
+                    g_pm.a16_lin.resize((size_t)cap_n * EH);
+                    g_pm.amask.resize((size_t)cap_n * (EH / 32));
+                    g_pm.asc.resize((size_t)cap_n * (EH / 32));
+                }
+            } else if ((int)g_pm.ae16.size() < cap_n * (EH / 2)) {
+                g_pm.ae16.resize((size_t)cap_n * (EH / 2));
+                g_pm.ao16.resize((size_t)cap_n * (EH / 2));
+                g_pm.asc.resize((size_t)cap_n * (EH / 32));
             }
         } else {
             if ((int)g_pm.xef.size() < T * (LAT / 2)) {
                 g_pm.xef.resize((size_t)T * (LAT / 2));
                 g_pm.xof.resize((size_t)T * (LAT / 2));
             }
-            if ((int)g_pm.aef.size() < mx * (EH / 2)) {
-                g_pm.aef.resize((size_t)mx * (EH / 2));
-                g_pm.aof.resize((size_t)mx * (EH / 2));
+            if (w2_col) {
+                if ((int)g_pm.af_lin.size() < cap_n * EH) {
+                    g_pm.af_lin.resize((size_t)cap_n * EH);
+                    g_pm.amask.resize((size_t)cap_n * (EH / 32));
+                }
+            } else if ((int)g_pm.aef.size() < cap_n * (EH / 2)) {
+                g_pm.aef.resize((size_t)cap_n * (EH / 2));
+                g_pm.aof.resize((size_t)cap_n * (EH / 2));
             }
+        }
+        if (w2_col && NT > W2C_NT) {
+            const size_t need = (size_t)NT * cap_n * W2C_R;
+            if (g_pm.pf_part.size() < need) g_pm.pf_part.resize(need);
         }
     }
     g_bar.wait();
@@ -1040,7 +1708,7 @@ void run_pf_moe(CpuLane* L, int tid, int NT) {
                 memcpy(g_pm.pxsc.data() + (size_t)m * (LAT / 32), g_pm.xsc.data() + (size_t)tr * (LAT / 32), sizeof(float) * (LAT / 32));
             }
             g_bar.wait();
-            pf_moe_phase1_avx2(exp_base, G, n, eg0, eg1);
+            pf_moe_phase1_avx2(exp_base, G, n, eg0, eg1, w2_col);
         } else {
             const float *xe[8], *xo[8];
             float outm[8];
@@ -1055,32 +1723,70 @@ void run_pf_moe(CpuLane* L, int tid, int NT) {
                         xe[m] = g_pm.xef.data() + (size_t)rptr[m0 + m] * (LAT / 2);
                         xo[m] = g_pm.xof.data() + (size_t)rptr[m0 + m] * (LAT / 2);
                     }
+                    uint32_t masks[8] = {};
                     for (int p = 0; p < 32; p++) {
                         const int rl = rl0 + p;
                         row_dot_scalar(E1 + (size_t)rl * (LAT / 2), E1 + w1qr + (size_t)rl * (LAT / 32), LAT / 32, xe, xo, M, outm);
                         for (int m = 0; m < M; m++) {
-                            const size_t ar = (size_t)(m0 + m) * (EH / 2);
                             const float a = bfr(crelu2(outm[m]));
-                            if (p & 1) g_pm.aof[ar + eg * 16 + p / 2] = a; else g_pm.aef[ar + eg * 16 + p / 2] = a;
+                            if (w2_col) {
+                                g_pm.af_lin[(size_t)(m0 + m) * EH + r_base + p] = a;
+                                if (a != 0.f) masks[m] |= (1u << p);
+                            } else {
+                                const size_t ar = (size_t)(m0 + m) * (EH / 2);
+                                if (p & 1) g_pm.aof[ar + eg * 16 + p / 2] = a; else g_pm.aef[ar + eg * 16 + p / 2] = a;
+                            }
                         }
+                    }
+                    if (w2_col) {
+                        for (int m = 0; m < M; m++) g_pm.amask[(size_t)(m0 + m) * NG_EH + eg] = masks[m];
                     }
                 }
             }
         }
 
-        // Wait for Phase 1 while prefetching Phase 2 W2 rows into L2!
-        int pt_sl = 0, pt_o = o0;
-        g_bar.wait_touch([&]() -> bool {
-            if (pt_sl >= G.R || pt_o >= o1) return false;
-            const int ehr = G.ehr[pt_sl];
-            const uint8_t* E2 = exp_base + G.exp_off[pt_sl] + G.w1qr[pt_sl] + G.w1sr[pt_sl];
-            const char* p = (const char*)(E2 + (size_t)pt_o * (ehr / 2));
-            for (int off = 0; off < ehr / 2; off += 64) _mm_prefetch(p + off, _MM_HINT_T0);
-            if (++pt_o >= o1) { pt_o = o0; pt_sl++; }
-            return true;
-        });
+        // Wait for Phase 1; in row-major mode prefetch Phase 2 W2 rows (in W2_COL skip prefetching zero columns!)
+        if (w2_col) {
+            g_bar.wait();
+        } else {
+            int pt_sl = 0, pt_o = o0;
+            g_bar.wait_touch([&]() -> bool {
+                if (pt_sl >= G.R || pt_o >= o1) return false;
+                const int ehr = G.ehr[pt_sl];
+                const uint8_t* E2 = exp_base + G.exp_off[pt_sl] + G.w1qr[pt_sl] + G.w1sr[pt_sl];
+                const char* p = (const char*)(E2 + (size_t)pt_o * (ehr / 2));
+                for (int off = 0; off < ehr / 2; off += 64) _mm_prefetch(p + off, _MM_HINT_T0);
+                if (++pt_o >= o1) { pt_o = o0; pt_sl++; }
+                return true;
+            });
+        }
 
-        if (use_avx2) {
+        if (w2_col) {
+            if (NT <= W2C_NT) {
+                for (int ot = tid; ot < W2C_NT; ot += NT) {
+                    if (use_avx2) pf_moe_phase2_w2col_avx2(exp_base, G, n, ot, 0, NG_EH, rptr, LAT, wptr, J.lat_out + ot * W2C_R);
+                    else pf_moe_phase2_w2col_scalar(exp_base, G, n, ot, 0, NG_EH, rptr, LAT, wptr, J.lat_out + ot * W2C_R);
+                }
+            } else {
+                const int ot = tid % W2C_NT, tr = tid / W2C_NT;
+                const int ts = (NT - 1 - ot) / W2C_NT + 1;
+                const int te0 = NG_EH * tr / ts, te1 = NG_EH * (tr + 1) / ts;
+                const int cap_n = std::max(1, g_pm.max_n);
+                float* myp = g_pm.pf_part.data() + (size_t)tid * cap_n * W2C_R;
+                memset(myp, 0, sizeof(float) * (size_t)n * W2C_R);
+                if (use_avx2) pf_moe_phase2_w2col_avx2(exp_base, G, n, ot, te0, te1, nullptr, W2C_R, wptr, myp);
+                else pf_moe_phase2_w2col_scalar(exp_base, G, n, ot, te0, te1, nullptr, W2C_R, wptr, myp);
+                g_bar.wait();
+                const int mr0 = n * tr / ts, mr1 = n * (tr + 1) / ts;
+                for (int m = mr0; m < mr1; m++) {
+                    float* dst = J.lat_out + (size_t)rptr[m] * LAT + ot * W2C_R;
+                    for (int k = 0; k < ts; k++) {
+                        const float* src = g_pm.pf_part.data() + ((size_t)(ot + k * W2C_NT) * cap_n + m) * W2C_R;
+                        for (int ri = 0; ri < W2C_R; ri++) dst[ri] += src[ri];
+                    }
+                }
+            }
+        } else if (use_avx2) {
             pf_moe_phase2_avx2(exp_base, G, n, o0, o1, rptr, wptr, J.lat_out);
         } else {
             const float *ae[8], *ao[8];
@@ -1127,7 +1833,6 @@ void lane_main(CpuLane* L, int tid) {
     const int NT = L->nth;
     const int spin_us = L->spin_us;
     const bool shared_cores = L->shared_cores;
-    static const bool skip_env = getenv("M5_CPU_SKIP") != nullptr;
     unsigned last = 0, last_pf = 0, last_pm = 0, last_pfm = 0;
     unsigned idle_spins = 0;
     auto idle_t0 = std::chrono::steady_clock::now();
@@ -1200,7 +1905,8 @@ void lane_main(CpuLane* L, int tid) {
             S.avx2_mode = L->use_avx2.load(std::memory_order_relaxed) != 0;
             S.fp32_mode = !S.avx2_mode || (L->use_fp32.load(std::memory_order_relaxed) != 0);
             S.do_verify = S.avx2_mode && !S.fp32_mode && L->verify.load(std::memory_order_relaxed) != 0;
-            const int mode = skip_env ? 1 : (int)L->job->mode;
+            S.w2_col = L->w2_col;
+            const int mode = (L->cpu_skip.load(std::memory_order_relaxed) != 0) ? 1 : (int)L->job->mode;
             unsigned long long ncpu = 0;
             static std::vector<int> slot(NE, -1);
             S.uexp.clear();
@@ -1276,17 +1982,32 @@ void lane_main(CpuLane* L, int tid) {
                 S.xe.resize((size_t)T * LAT / 2);
                 S.xo.resize((size_t)T * LAT / 2);
                 for (int t = 0; t < T; t++) deint_f32(L->xlat + (size_t)t * LAT, LAT, &S.xe[(size_t)t * LAT / 2], &S.xo[(size_t)t * LAT / 2]);
-                if (S.ae.size() < nr * EH / 2) { S.ae.resize(nr * EH / 2); S.ao.resize(nr * EH / 2); }
+                if (S.w2_col) {
+                    if (S.af_lin.size() < nr * EH) {
+                        S.af_lin.resize(nr * EH);
+                        S.amask.resize(nr * (EH / 32));
+                    }
+                } else if (S.ae.size() < nr * EH / 2) { S.ae.resize(nr * EH / 2); S.ao.resize(nr * EH / 2); }
             } else {
                 S.xe16.resize((size_t)T * LAT / 2);
                 S.xo16.resize((size_t)T * LAT / 2);
                 S.xsc.resize((size_t)T * (LAT / 32));
                 decode_prep_i16_avx2(L->xlat, T, S.xe16.data(), S.xo16.data(), S.xsc.data());
-                if (S.ae16.size() < nr * EH / 2) {
+                if (S.w2_col) {
+                    if (S.a16_lin.size() < nr * EH) {
+                        S.a16_lin.resize(nr * EH);
+                        S.amask.resize(nr * (EH / 32));
+                        S.asc.resize(nr * (EH / 32));
+                    }
+                } else if (S.ae16.size() < nr * EH / 2) {
                     S.ae16.resize(nr * EH / 2);
                     S.ao16.resize(nr * EH / 2);
                     S.asc.resize(nr * (EH / 32));
                 }
+            }
+            if (S.w2_col && S.nact > W2C_NT) {
+                const size_t need = (size_t)S.nact * T * W2C_R;
+                if (S.col_part.size() < need) S.col_part.resize(need);
             }
             g_nexp.store(U0, std::memory_order_relaxed);
             g_ready.store(s, std::memory_order_release);
@@ -1313,36 +2034,83 @@ void lane_main(CpuLane* L, int tid) {
             constexpr int NG_EH = EH / 32;  // 224
             const long total_g = (long)U * NG_EH;
             const long g0 = total_g * tid / N, g1 = total_g * (tid + 1) / N;
-            if (!S.avx2_mode) decode_phase1_scalar(base, G, S, g0, g1);
-            else if (!S.fp32_mode) decode_phase1_i16_avx2(base, G, S, g0, g1);
+            if (!S.avx2_mode) {
+                if (S.w2_col) decode_phase1_w2col_scalar(base, G, S, g0, g1);
+                else decode_phase1_scalar(base, G, S, g0, g1);
+            } else if (!S.fp32_mode) decode_phase1_i16_avx2(base, G, S, g0, g1);
             else decode_phase1_f32_avx2(base, G, S, g0, g1);
         }
 
-        // bar_touch: while faster threads wait at the Phase-1 barrier, pre-touch their Phase-2 W2 slices into L2/L3!
-        int pt_u = 0, pt_sl = 0, pt_o = o0;
-        g_bar.wait_touch([&]() -> bool {
-            if (tid >= N || pt_u >= U) return false;
-            const int ehr = G.ehr[pt_sl];
-            const uint8_t* E2 = base + (size_t)S.uexp[pt_u] * EXPB + G.exp_off[pt_sl] + G.w1qr[pt_sl] + G.w1sr[pt_sl];
-            const char* p = (const char*)(E2 + (size_t)pt_o * (ehr / 2));
-            for (int off = 0; off < ehr / 2; off += 64) _mm_prefetch(p + off, _MM_HINT_T0);
-            if (++pt_o >= o1) {
-                pt_o = o0;
-                if (++pt_sl >= G.R) { pt_sl = 0; pt_u++; }
-            }
-            return true;
-        });
+        // Phase 1 barrier: in row-major mode pre-touch W2 rows; in W2_COL avoid touching zero columns!
+        if (S.w2_col) {
+            g_bar.wait();
+        } else {
+            int pt_u = 0, pt_sl = 0, pt_o = o0;
+            g_bar.wait_touch([&]() -> bool {
+                if (tid >= N || pt_u >= U) return false;
+                const int ehr = G.ehr[pt_sl];
+                const uint8_t* E2 = base + (size_t)S.uexp[pt_u] * EXPB + G.exp_off[pt_sl] + G.w1qr[pt_sl] + G.w1sr[pt_sl];
+                const char* p = (const char*)(E2 + (size_t)pt_o * (ehr / 2));
+                for (int off = 0; off < ehr / 2; off += 64) _mm_prefetch(p + off, _MM_HINT_T0);
+                if (++pt_o >= o1) {
+                    pt_o = o0;
+                    if (++pt_sl >= G.R) { pt_sl = 0; pt_u++; }
+                }
+                return true;
+            });
+        }
 
         // Phase 2: y = W2 a, weighted into the latent output.
-        if (tid < N) {
+        if (S.w2_col) {
             float* out = L->hb + ((size_t)(s & 1) * (L->R + 1) + L->R) * L->maxn;
-            const int no = o1 - o0;
-            if ((int)tmp_o.size() < no * 8) tmp_o.resize((size_t)no * 8);
-            if (!S.avx2_mode) decode_phase2_scalar(base, G, S, o0, no, tmp_o, out);
-            else if (!S.fp32_mode) decode_phase2_i16_avx2(base, G, S, o0, no, tmp_o, out);
-            else decode_phase2_f32_avx2(base, G, S, o0, no, tmp_o, out);
+            const long total_ug = (long)U * (EH / 32);
+            if (N <= W2C_NT) {
+                if (tid < N) {
+                    for (int ot = tid; ot < W2C_NT; ot += N) {
+                        if (!S.avx2_mode) decode_phase2_w2col_scalar(base, G, S, ot, 0, total_ug, out + ot * W2C_R, LAT);
+                        else if (!S.fp32_mode) decode_phase2_w2col_i16_avx2(base, G, S, ot, 0, total_ug, out + ot * W2C_R, LAT);
+                        else decode_phase2_w2col_f32_avx2(base, G, S, ot, 0, total_ug, out + ot * W2C_R, LAT);
+                    }
+                }
+                g_bar.wait();
+            } else {
+                if (tid < N) {
+                    const int ot = tid % W2C_NT, tr = tid / W2C_NT;
+                    const int ts = (N - 1 - ot) / W2C_NT + 1;
+                    const long ug0 = total_ug * tr / ts, ug1 = total_ug * (tr + 1) / ts;
+                    float* dst = (tr == 0) ? (out + ot * W2C_R) : (S.col_part.data() + (size_t)tid * S.T * W2C_R);
+                    const int dst_stride = (tr == 0) ? LAT : W2C_R;
+                    if (tr > 0) memset(dst, 0, sizeof(float) * (size_t)S.T * W2C_R);
+                    if (!S.avx2_mode) decode_phase2_w2col_scalar(base, G, S, ot, ug0, ug1, dst, dst_stride);
+                    else if (!S.fp32_mode) decode_phase2_w2col_i16_avx2(base, G, S, ot, ug0, ug1, dst, dst_stride);
+                    else decode_phase2_w2col_f32_avx2(base, G, S, ot, ug0, ug1, dst, dst_stride);
+                }
+                g_bar.wait();
+                if (tid < W2C_NT) {
+                    const int ot = tid;
+                    const int ts = (N - 1 - ot) / W2C_NT + 1;
+                    for (int k = 1; k < ts; k++) {
+                        const float* src = S.col_part.data() + (size_t)(ot + k * W2C_NT) * S.T * W2C_R;
+                        for (int t = 0; t < S.T; t++) {
+                            float* dst = out + (size_t)t * LAT + ot * W2C_R;
+                            const float* sp = src + (size_t)t * W2C_R;
+                            for (int ri = 0; ri < W2C_R; ri++) dst[ri] += sp[ri];
+                        }
+                    }
+                }
+                g_bar.wait();
+            }
+        } else {
+            if (tid < N) {
+                float* out = L->hb + ((size_t)(s & 1) * (L->R + 1) + L->R) * L->maxn;
+                const int no = o1 - o0;
+                if ((int)tmp_o.size() < no * 8) tmp_o.resize((size_t)no * 8);
+                if (!S.avx2_mode) decode_phase2_scalar(base, G, S, o0, no, tmp_o, out);
+                else if (!S.fp32_mode) decode_phase2_i16_avx2(base, G, S, o0, no, tmp_o, out);
+                else decode_phase2_f32_avx2(base, G, S, o0, no, tmp_o, out);
+            }
+            g_bar.wait();
         }
-        g_bar.wait();
         if (tid == 0) {
             float* out = L->hb + ((size_t)(s & 1) * (L->R + 1) + L->R) * L->maxn;
             if (S.do_verify) run_fp32_verify_avx2(L, S, out);
@@ -1413,6 +2181,7 @@ void CpuLane::start() {
     use_avx2 = cpu_use_avx2() ? 1 : 0;
     use_fp32 = getenv("M5_CPU_FP32") && atoi(getenv("M5_CPU_FP32")) != 0 ? 1 : 0;
     verify = getenv("M5_CPU_VERIFY") && atoi(getenv("M5_CPU_VERIFY")) != 0 ? 1 : 0;
+    cpu_skip = getenv("M5_CPU_SKIP") && atoi(getenv("M5_CPU_SKIP")) != 0 ? 1 : 0;
     if (nth <= 0) return;
     if (!use_avx2.load(std::memory_order_relaxed)) {
         fprintf(stderr, "[m5] CPU lane running in portable scalar fallback (%s)\n", cpu_isa_name());
@@ -1548,6 +2317,174 @@ bool m5_cpu_slice_ref_test(double* out_i16_rel, double* out_f32_rel) {
     }
     if (out_i16_rel) *out_i16_rel = i16_rel;
     if (out_f32_rel) *out_f32_rel = f32_rel;
+    return true;
+}
+
+// Baseline x86-64 (0 AVX2) repacker: converts one rank's W2 slice [LAT][eh0..eh0+ehr) from row-major MXFP4
+// into column-major W2_COL tiles [W2C_NT=12][ehr/32][2176 B] (exact 0 extra bytes, 1 cache line per column).
+void repack_w2_slice_to_col(const uint8_t* w2q_full, const uint8_t* w2s_full, int eh0, int ehr, uint8_t* dst) {
+    const int ng_sl = ehr >> 5;
+    const int g0 = eh0 >> 5;
+    for (int ot = 0; ot < W2C_NT; ot++) {
+        const int r0 = ot * W2C_R;
+        for (int g = 0; g < ng_sl; g++) {
+            uint8_t* tile = dst + ((size_t)ot * ng_sl + g) * W2C_TB;
+            const int cg = g0 + g;
+            const size_t byte_c0 = (size_t)(eh0 + (g << 5)) >> 1;
+            for (int ri = 0; ri < W2C_R; ri++) tile[ri] = w2s_full[(size_t)(r0 + ri) * (EH / 32) + cg];
+            for (int half = 0; half < 2; half++) {
+                const int rb = r0 + (half << 6);
+                const int h_off = 128 + (half << 5);
+                for (int sub = 0; sub < 32; sub++) {
+                    const uint8_t* p_lo = w2q_full + (size_t)(rb + sub) * (EH / 2) + byte_c0;
+                    const uint8_t* p_hi = w2q_full + (size_t)(rb + 32 + sub) * (EH / 2) + byte_c0;
+                    for (int p = 0; p < 16; p++) {
+                        const uint8_t blo = p_lo[p], bhi = p_hi[p];
+                        tile[h_off + ((2 * p) << 6) + sub]     = (uint8_t)((blo & 0x0fu) | ((bhi & 0x0fu) << 4));
+                        tile[h_off + ((2 * p + 1) << 6) + sub] = (uint8_t)((blo >> 4)    | (bhi & 0xf0u));
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Synthetic W2_COL parity unit-test helper: tests repack_w2_slice_to_col + column-major zero-skipping
+// (scalar, AVX2 FP32, AVX2 INT16 M=1 & M=4) against row-major exact scalar across heterogeneous TP slices,
+// ~80% zero CReLU^2 sparsity, dense groups, and UE8M0 edge code e=0 (subnormal 2^-127).
+bool m5_cpu_w2col_ref_test(double* out_i16_rel, double* out_f32_rel, double* out_sc_rel) {
+    constexpr int M = 4;
+    constexpr int NG = EH / 32;
+    std::vector<uint8_t> w2q((size_t)LAT * (EH / 2)), w2s((size_t)LAT * NG);
+    uint32_t rng = 0x51a7c0deu;
+    auto nxt = [&]() -> uint32_t { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+    for (size_t i = 0; i < w2q.size(); i++) w2q[i] = (uint8_t)nxt();
+    for (int r = 0; r < LAT; r++) {
+        for (int g = 0; g < NG; g++) {
+            w2s[(size_t)r * NG + g] = (g == 0 && (r & 7) == 0) ? 0u : (uint8_t)(121 + (nxt() % 11));
+        }
+    }
+    // Heterogeneous TP=4 slices (2432, 2432, 1152, 1152 -> sum == 7168)
+    const int ehr_sl[4] = {2432, 2432, 1152, 1152};
+    int eh0_sl[4] = {};
+    size_t sl_off[4] = {};
+    std::vector<uint8_t> packed_col((size_t)LAT * (EH / 2) + (size_t)LAT * NG);
+    {
+        int o = 0;
+        size_t bo = 0;
+        for (int s = 0; s < 4; s++) {
+            eh0_sl[s] = o;
+            sl_off[s] = bo;
+            repack_w2_slice_to_col(w2q.data(), w2s.data(), o, ehr_sl[s], packed_col.data() + bo);
+            o += ehr_sl[s];
+            bo += w2qr_of(ehr_sl[s]) + w2sr_of(ehr_sl[s]);
+        }
+        if (o != EH || bo != packed_col.size()) return false;
+    }
+    // Activations: realistic ~80% CReLU^2 zeros + 1 fully dense group (g=1) + 1 all-zero group (g=2) + edge group (g=0)
+    std::vector<float> a_lin((size_t)M * EH, 0.f);
+    std::vector<float> ae((size_t)M * (EH / 2)), ao((size_t)M * (EH / 2));
+    std::vector<uint32_t> masks_all((size_t)M * NG, 0u);
+    const float rw[M] = {0.75f, 1.15f, 0.42f, 0.91f};
+    for (int m = 0; m < M; m++) {
+        for (int g = 0; g < NG; g++) {
+            if (g == 2) continue;  // all-zero group
+            for (int c = 0; c < 32; c++) {
+                const bool keep = (g == 0 || g == 1) ? true : ((nxt() % 5u) == 0u);
+                if (!keep) continue;
+                const float v = bfr((float)(1 + (nxt() % 400)) * 0.01f);
+                a_lin[(size_t)m * EH + g * 32 + c] = v;
+                if (v != 0.f) masks_all[(size_t)m * NG + g] |= (1u << c);
+            }
+        }
+        deint_f32(a_lin.data() + (size_t)m * EH, EH, ae.data() + (size_t)m * (EH / 2), ao.data() + (size_t)m * (EH / 2));
+    }
+    // Reference: exact row-major scalar
+    std::vector<float> y_ref((size_t)M * LAT, 0.f);
+    const float *aep[M], *aop[M];
+    for (int m = 0; m < M; m++) { aep[m] = ae.data() + (size_t)m * (EH / 2); aop[m] = ao.data() + (size_t)m * (EH / 2); }
+    for (int r = 0; r < LAT; r++) {
+        float outm[M];
+        row_dot_scalar(w2q.data() + (size_t)r * (EH / 2), w2s.data() + (size_t)r * NG, NG, aep, aop, M, outm);
+        for (int m = 0; m < M; m++) y_ref[(size_t)m * LAT + r] = rw[m] * outm[m];
+    }
+    // W2_COL scalar evaluation
+    std::vector<float> y_sc((size_t)M * LAT, 0.f);
+    const int dr_all[M] = {0, 1, 2, 3};
+    for (int sl = 0; sl < 4; sl++) {
+        const int ng_sl = ehr_sl[sl] >> 5;
+        const uint8_t* w2 = packed_col.data() + sl_off[sl];
+        for (int ot = 0; ot < W2C_NT; ot++) {
+            for (int gl = 0; gl < ng_sl; gl++) {
+                const int g = (eh0_sl[sl] >> 5) + gl;
+                uint32_t mks[M];
+                for (int m = 0; m < M; m++) mks[m] = masks_all[(size_t)m * NG + g];
+                const uint8_t* tile = w2 + ((size_t)ot * ng_sl + gl) * W2C_TB;
+                w2col_group_f32_scalar(tile, a_lin.data() + g * 32, mks, M, rw, y_sc.data() + ot * W2C_R, dr_all, LAT);
+            }
+        }
+    }
+    auto rel_err = [&](const std::vector<float>& y) {
+        double d2 = 0.0, r2 = 0.0;
+        for (size_t i = 0; i < y_ref.size(); i++) {
+            const double d = (double)y[i] - (double)y_ref[i];
+            d2 += d * d;
+            r2 += (double)y_ref[i] * y_ref[i];
+        }
+        return r2 > 1e-12 ? std::sqrt(d2 / r2) : 0.0;
+    };
+    const double sc_rel = rel_err(y_sc);
+    if (sc_rel > 1e-5) return false;
+
+    double i16_rel = 0.0, f32_rel = 0.0;
+    if (cpu_has_avx2_fma_f16c()) {
+        struct Helper {
+            static __attribute__((noinline, target("avx2,fma,f16c"))) void eval_avx2(
+                const uint8_t* packed, const int* eh0s, const int* ehrs, const size_t* offs,
+                const float* alin, const uint32_t* mks_all, const float* rw_,
+                float* y_i16_m1, float* y_i16_mn, float* y_f32) {
+                std::vector<int16_t> a16((size_t)M * EH);
+                std::vector<float> asc((size_t)M * NG);
+                std::vector<uint32_t> m16((size_t)M * NG);
+                for (int m = 0; m < M; m++)
+                    for (int g = 0; g < NG; g++)
+                        quant32_lin_i16_avx2(alin + (size_t)m * EH + g * 32, a16.data() + (size_t)m * EH + g * 32,
+                                             asc.data() + (size_t)m * NG + g, m16.data() + (size_t)m * NG + g);
+                const int dr[M] = {0, 1, 2, 3};
+                for (int sl = 0; sl < 4; sl++) {
+                    const int ng_sl = ehrs[sl] >> 5;
+                    const uint8_t* w2 = packed + offs[sl];
+                    for (int ot = 0; ot < W2C_NT; ot++) {
+                        for (int gl = 0; gl < ng_sl; gl++) {
+                            const int g = (eh0s[sl] >> 5) + gl;
+                            const uint8_t* tile = w2 + ((size_t)ot * ng_sl + gl) * W2C_TB;
+                            uint32_t mk_f[M], mk_i[M];
+                            float scw[M];
+                            for (int m = 0; m < M; m++) {
+                                mk_f[m] = mks_all[(size_t)m * NG + g];
+                                mk_i[m] = m16[(size_t)m * NG + g];
+                                scw[m] = rw_[m] * asc[(size_t)m * NG + g];
+                                if (mk_i[m])
+                                    w2col_group_i16_m1_avx2(tile, a16.data() + (size_t)m * EH + g * 32, mk_i[m], scw[m],
+                                                            y_i16_m1 + (size_t)m * LAT + ot * W2C_R);
+                            }
+                            w2col_group_i16_mn_avx2(tile, a16.data() + g * 32, mk_i, scw, M, y_i16_mn + ot * W2C_R, dr, LAT);
+                            w2col_group_f32_avx2(tile, alin + g * 32, mk_f, M, rw_, y_f32 + ot * W2C_R, dr, LAT);
+                        }
+                    }
+                }
+            }
+        };
+        std::vector<float> y_i16_m1((size_t)M * LAT, 0.f), y_i16_mn((size_t)M * LAT, 0.f), y_f32((size_t)M * LAT, 0.f);
+        Helper::eval_avx2(packed_col.data(), eh0_sl, ehr_sl, sl_off, a_lin.data(), masks_all.data(), rw,
+                          y_i16_m1.data(), y_i16_mn.data(), y_f32.data());
+        i16_rel = std::max(rel_err(y_i16_m1), rel_err(y_i16_mn));
+        f32_rel = rel_err(y_f32);
+        if (i16_rel > 2e-4 || f32_rel > 1e-5) return false;
+    }
+    if (out_i16_rel) *out_i16_rel = i16_rel;
+    if (out_f32_rel) *out_f32_rel = f32_rel;
+    if (out_sc_rel) *out_sc_rel = sc_rel;
     return true;
 }
 

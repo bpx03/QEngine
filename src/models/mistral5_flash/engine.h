@@ -197,6 +197,10 @@ const float* fetch_mtp_logits(Engine* e);
 int last_rows(Engine* e);   // rows of the last main forward chunk (hfin rows available to mtp_forward)
 bool has_mtp(Engine* e);
 int mtp_pass(Engine* e, const int* toks, int T, int pos0, int hrow0);  // like mtp_forward, no host argmax (logits in mtp_logits)
+void mtp_kv_update(Engine* e, const int* toks, int T, int pos0, int hrow0);  // KV-only MTP catch-up (skips FFN/head, for lookup hits)
+void lookup_add(Engine* e, const int* toks, int n);
+int lookup_find(Engine* e, int max_drafts, int mmin, int hi, int* out_drafts, int* out_match_len);
+void lookup_after(Engine* e, bool was_lookup, int drafts, int emitted);
 int max_ctx(Engine* e);
 // speculative decoding with the MTP drafter (m5_spec.cpp): greedy, or exact speculative sampling (drafts sampled from the
 // drafter's processed distribution, accepted with min(1, p/q), else the next token from norm(max(0, p - q))); the draft
@@ -205,6 +209,7 @@ struct SpecCfg {
     int kmax = 1;
     float tau = 0.f;
     float temperature = 0.f, top_p = 1.f, min_p = 0.f;
+    int top_k = 0;
     unsigned long long seed = 0;
 };
 int spec_begin(Engine* e, const SpecCfg& c);  // after a prompt forward (drafter prefill on): first token, first drafts
@@ -239,6 +244,10 @@ void bench(Engine* e);
 void bench2(Engine* e);
 void set_coop(Engine* e, int c);
 void set_copy_logits(Engine* e, bool on);  // copy full VOCAB logits D2H during graph/greedy decode (default false; true for temp>0 / --logits-out)
+void set_graph_enabled(Engine* e, bool on);  // enable/disable CUDA graph capture/replay (thread-safe, no setenv)
+void set_cpu_skip(Engine* e, bool on);       // timing experiment: skip CPU lane experts (thread-safe, no setenv)
+void set_knob(Engine* e, const char* key, const char* val);  // update one runtime policy knob in-memory (no setenv)
+void set_spec_knob(const char* key, const char* val);        // update one drafter knob in-memory (no setenv)
 void reload_knobs(Engine* e);              // live-reload runtime policy knobs from env between sweeps (no model reload)
 void prof_enable(bool on);
 std::string prof_report();
@@ -274,6 +283,8 @@ void k_rms_b2b(const bf16* x, const bf16* w, int T, int n, float eps, bf16* out,
 void k_add_f32(float* x, const float* y, size_t n, cudaStream_t st);
 void k_gdp_rollback(float* S, const float* srow, int a, int gh, float* cs, const float* cs_save, const float* cin, cudaStream_t st);
 void k_gdp_scan(const float* q, const float* k, const float* v, const float* ldec, const float* beta, float* S, int T, int gh, float* o, cudaStream_t st, float* srow = nullptr);
+size_t gdp_chunk_ws_bytes(int T, int gh);
+void k_gdp_scan_chunk(const float* co, const float* ldec, const float* beta, float* S, int T, int gh, float* o, void* ws, size_t ws_bytes, cudaStream_t st);
 void k_gdp_out(const float* o, const float* qkvz, int ldq, const bf16* onorm, int T, int gh, bf16* y, cudaStream_t st);
 void k_mqa_attn(const float* qkv, int ld, int T, int hq, bf16* kc, bf16* vc, int pos0, const int* dpos, const int* sel /*[T][ITOPK] or null*/, bf16* out, cudaStream_t st);
 void k_indexer_keys(const float* kw, int ldk, const bf16* knw, const bf16* knb, int T, bf16* ikc, int pos0, const int* dpos, float* wts, cudaStream_t st);

@@ -41,6 +41,8 @@ bool cpu_use_avx2();  // honors M5_CPU_ISA=auto|avx2|scalar + runtime CPUID guar
 const char* cpu_isa_name();
 // Synthetic MXFP4 slice parity test (INT16 vpmaddwd AVX2 vs FP32 AVX2 vs scalar, incl. UE8M0 edge codes)
 bool m5_cpu_slice_ref_test(double* out_i16_rel = nullptr, double* out_f32_rel = nullptr);
+// Synthetic W2_COL zero-skipping parity test (W2_COL vs row-major W2 across M=1..8, sparse & dense, AVX2/FP32/scalar)
+bool m5_cpu_w2col_ref_test(double* out_i16_rel = nullptr, double* out_f32_rel = nullptr, double* out_sc_rel = nullptr);
 CpuCoreMap build_cpu_core_map_from_topo(const std::vector<CpuTopoEntry>& topo, int ngpu, int req_lane_threads,
                                         int os_reserve = -1, bool allow_ecores = false, bool allow_smt = false);
 CpuCoreMap build_cpu_core_map(int ngpu, int req_lane_threads, int os_reserve = -1);
@@ -80,6 +82,8 @@ struct CpuLane {
     std::atomic<int> use_fp32{0};    // M5_CPU_FP32=1: force FP32 AVX2 kernel
     std::atomic<int> use_avx2{1};    // 1: AVX2+FMA+F16C, 0: pure scalar fallback (pre-AVX2 or M5_CPU_ISA=scalar)
     std::atomic<int> verify{0};      // M5_CPU_VERIFY=1: compare INT16 vs FP32 on every job
+    std::atomic<int> cpu_skip{0};    // M5_CPU_SKIP=1: timing experiment (skip CPU experts)
+    bool w2_col = false;             // M5_W2_COL=1: column-major W2 tiles with lossless CReLU^2 zero-skipping
     std::atomic<unsigned long long> jobs_done{0}, experts_done{0}, ns_busy{0}, pairs_cpu{0}, pairs_all{0};
     std::atomic<unsigned long long> drafter_misses{0}, drafter_total{0};
     std::atomic<unsigned long long> verify_alerts{0};

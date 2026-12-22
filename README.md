@@ -144,7 +144,7 @@ QEngine/server/run.sh 8080 --model "$PWD/models/Qwen4-35B-A3B-KF4-DenseINT8-QEng
 | [GLM-5.3-Flash](docs/models/glm-5.3-flash.md) | 3 × 24 GB, 192 GB RAM | 186 GB | 110 / 92 |
 | [DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md) | 3 × 24 GB (not RTX 5000), 170 GB free RAM | 344 GB | 96 / 123 |
 | [Mistral 5 Nano](docs/models/mistral-5-nano.md) | 3 × 24 GB (builds of their own for [2](docs/models/mistral-5-nano.md#two-cards) and, experimental, [4](docs/models/mistral-5-nano.md#four-cards) cards), RTX 4000 and 5000 untested | 59 GB | 498 / 606 (2 cards: 256 / 303) |
-| [Mistral 5 Flash](docs/models/mistral-5-flash.md) | 1–12 GPUs (tested on 4 × 24 GB), ~225 GB RAM | 241 GB | 79 / 97 (4 cards, MTP k=3) |
+| [Mistral 5 Flash](docs/models/mistral-5-flash.md) | 1–12 GPUs (tested on 4 × 24 GB), ~225 GB RAM | 241 GB | 86 / 107 (4 cards, MTP k=3; 1.2K tok/s prefill) |
 
 Decode speed of a single conversation, measured on RTX 3090 cards: one card for the first two models, three cards for
 the others. See [Benchmarks](docs/benchmarks.md) for prompt speed, quality and method.

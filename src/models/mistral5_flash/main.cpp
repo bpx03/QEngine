@@ -126,21 +126,22 @@ int main(int argc, char** argv) {
         }
     }
     if (getenv("M5_PROF")) {
-        setenv("M5_GRAPH", "0", 1);
+        m5::set_graph_enabled(e, false);
         m5::prof_enable(true);
         double a = now();
         for (int i = 0; i < 30; i++) nxt = m5::forward(e, &nxt, 1, nullptr);
         double b = now();
         printf("profiled eager decode: 30 tok in %.3fs (%.2f tok/s)\n%s", b - a, 30 / (b - a), m5::prof_report().c_str());
         m5::prof_enable(false);
-        setenv("M5_GRAPH", "1", 1);
+        m5::set_graph_enabled(e, true);
     }
     if (getenv("M5_CLI_SKIPTEST")) {
-        setenv("M5_CPU_SKIP", "1", 1);
+        m5::set_cpu_skip(e, true);
         double a = now();
         for (int i = 0; i < gen; i++) nxt = m5::forward(e, &nxt, 1, nullptr);
         double b = now();
         printf("decode with CPU lane skipped: %d tok in %.3fs (%.2f tok/s)\n", gen, b - a, gen / (b - a));
+        m5::set_cpu_skip(e, false);
     }
     printf("stats %s\n", m5::stats(e).c_str());
     if (getenv("M5_CLI_RESTORETEST") && out.size() > 40) {
@@ -293,7 +294,7 @@ int main(int argc, char** argv) {
         const bool nsys = getenv("M5_NSYS") != nullptr;  // nsys --capture-range=cudaProfilerApi: graph-mode loops only, NVTX range per kind
         char rn[48];
         for (int eager = 0; eager < 2; eager++) {
-            if (eager) { setenv("M5_GRAPH", "0", 1); m5::prof_enable(true); }
+            if (eager) { m5::set_graph_enabled(e, false); m5::prof_enable(true); }
             for (int T : {1, 2, 4}) {
                 m5::reset(e);
                 m5::set_mtp_prefill(e, true);
@@ -342,7 +343,7 @@ int main(int argc, char** argv) {
                 fflush(stdout);
             }
             if (nsys && !eager) cudaProfilerStop();
-            if (eager) { m5::prof_enable(false); setenv("M5_GRAPH", "1", 1); }
+            if (eager) { m5::prof_enable(false); m5::set_graph_enabled(e, true); }
         }
     }
     std::vector<std::pair<int, float>> specs;  // M5_CLI_SPEC=k[:tau],...: speculative decode via spec_begin/spec_step; k = 0: plain greedy (warm cache)
@@ -399,12 +400,15 @@ int main(int argc, char** argv) {
         cfgs.emplace_back("default", std::vector<std::pair<std::string, std::string>>{});
     }
     for (const auto& cfg_item : cfgs) {
+      float cfg_temp = stemp;
+      float cfg_topp = getenv("M5_SPEC_TOPP") ? (float)atof(getenv("M5_SPEC_TOPP")) : 1.0f;
       if (!cfg_item.second.empty()) {
-          for (const auto& kv : cfg_item.second) setenv(kv.first.c_str(), kv.second.c_str(), 1);
-          m5::reload_knobs(e);
+          for (const auto& kv : cfg_item.second) {
+              if (kv.first == "M5_SPEC_TEMP") cfg_temp = (float)atof(kv.second.c_str());
+              else if (kv.first == "M5_SPEC_TOPP") cfg_topp = (float)atof(kv.second.c_str());
+              else m5::set_knob(e, kv.first.c_str(), kv.second.c_str());
+          }
       }
-      const float cfg_temp = getenv("M5_SPEC_TEMP") ? (float)atof(getenv("M5_SPEC_TEMP")) : stemp;
-      const float cfg_topp = getenv("M5_SPEC_TOPP") ? (float)atof(getenv("M5_SPEC_TOPP")) : 1.0f;
       if (cfgs.size() > 1) {
           printf("=== CONFIG %s ===\n", cfg_item.first.c_str());
           fflush(stdout);

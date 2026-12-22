@@ -159,6 +159,11 @@ class M5FlashCLib:
         L.m5c_spec_begin.restype = ctypes.c_int
         L.m5c_spec_begin.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float,
                                      ctypes.c_ulonglong, ctypes.c_int, ctypes.c_float]
+        self.has_spec_k = hasattr(L, "m5c_spec_begin_k")
+        if self.has_spec_k:
+            L.m5c_spec_begin_k.restype = ctypes.c_int
+            L.m5c_spec_begin_k.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_float,
+                                           ctypes.c_ulonglong, ctypes.c_int, ctypes.c_float]
         L.m5c_spec_step.restype = ctypes.c_int
         L.m5c_spec_step.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
         L.m5c_spec_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_longlong)]
@@ -248,9 +253,12 @@ class M5FlashCLib:
         return np.ctypeslib.as_array(p, shape=(self.vocab,)).copy()
 
     def spec_begin(self, samp):
-        temp, top_p, _top_k, min_p, seed = samp
+        temp, top_p, top_k, min_p, seed = samp
         s = (int(seed) & 0xFFFFFFFFFFFFFFFF) or 1 if seed else 0
         kmax = self.spec_k if self.has_mtp else 0
+        if self.has_spec_k:
+            return int(self.L.m5c_spec_begin_k(self.h, float(temp), float(top_p), int(top_k or 0),
+                                               float(min_p), s, kmax, float(self.spec_tau)))
         return int(self.L.m5c_spec_begin(self.h, float(temp), float(top_p), float(min_p), s, kmax, float(self.spec_tau)))
 
     def spec_step(self):

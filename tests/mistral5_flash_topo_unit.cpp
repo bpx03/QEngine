@@ -8,6 +8,8 @@
 #include "tier_lane.h"
 #include "moe.h"
 #include "attention.h"
+#include "../../common/lookup_host.h"
+#include "../../common/drafter_lookup.h"
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -197,14 +199,45 @@ static void test_tp_geometry_1_to_12_and_heterogeneous() {
 static void test_isa_dispatch_and_slice_parity() {
     double i16_rel = 0.0, f32_rel = 0.0;
     assert(m5_cpu_slice_ref_test(&i16_rel, &f32_rel));
+    double wc_i16 = 0.0, wc_f32 = 0.0, wc_sc = 0.0;
+    assert(m5_cpu_w2col_ref_test(&wc_i16, &wc_f32, &wc_sc));
     // Verify M5_CPU_ISA=scalar env override works cleanly without crashing
     setenv("M5_CPU_ISA", "scalar", 1);
     assert(!cpu_use_avx2());
     assert(strstr(cpu_isa_name(), "scalar") != nullptr);
     unsetenv("M5_CPU_ISA");
     assert(cpu_use_avx2() == cpu_has_avx2_fma_f16c());
-    printf("PASS test_isa_dispatch_and_slice_parity (i16_rel=%.2e, f32_rel=%.2e, isa=%s)\n",
-           i16_rel, f32_rel, cpu_isa_name());
+    printf("PASS test_isa_dispatch_and_slice_parity (row: i16=%.2e f32=%.2e; w2col: i16=%.2e f32=%.2e sc=%.2e; isa=%s)\n",
+           i16_rel, f32_rel, wc_i16, wc_f32, wc_sc, cpu_isa_name());
+}
+
+static void test_lookup_hist_and_adapt() {
+    lkb::Hist h;
+    // Prompt with repeated code block + unique negative image sentinels
+    const int p[] = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, -1, -2, -3, -4, -5, -6, 10, 20, 30, 40, 50, 60};
+    h.set(p, (int)(sizeof(p) / sizeof(p[0])));
+    auto m = h.find();
+    assert(m.len == 6 && m.j == 5);
+    assert(h.follow(m) >= 3);
+    assert(h.t[m.j + 1] == 70 && h.t[m.j + 2] == 80 && h.t[m.j + 3] == 90);
+    assert(lkb::lk_len(m.len, h.follow(m), 6, 3, 12, 3) == 3);
+    // Unique negative image sentinels never falsely match each other
+    const int img[] = {-100, -101, -102, -103, -104, -105};
+    h.add(img, 6);
+    assert(h.find().len == 0);
+    // Backoff on failed lookup (< half accepted), exponential up to 256, reset on success
+    lkb::LkAdapt a{};
+    assert(lkb::lk_allowed(a));
+    lkb::lk_after_step(a, true, 3, 1, 16, 256);  // 0 accepted < 1.5 -> off=16
+    assert(!lkb::lk_allowed(a) && a.off == 16 && a.miss == 1);
+    for (int i = 0; i < 16; i++) lkb::lk_after_step(a, false, 0, 1, 16, 256);
+    assert(lkb::lk_allowed(a));
+    lkb::lk_after_step(a, true, 3, 1, 16, 256);  // 2nd failure -> off=32
+    assert(a.off == 32 && a.miss == 2);
+    for (int i = 0; i < 32; i++) lkb::lk_after_step(a, false, 0, 1, 16, 256);
+    lkb::lk_after_step(a, true, 3, 3, 16, 256);  // 2 accepted >= 1.5 -> reset miss=0
+    assert(lkb::lk_allowed(a) && a.miss == 0);
+    printf("PASS test_lookup_hist_and_adapt (match_len=%d, backoff=16->32->0)\n", m.len);
 }
 
 static void test_live_host_topo() {
@@ -222,6 +255,7 @@ int main() {
     test_2p_servers_44c_and_192c();
     test_tp_geometry_1_to_12_and_heterogeneous();
     test_isa_dispatch_and_slice_parity();
+    test_lookup_hist_and_adapt();
     test_live_host_topo();
     printf("ALL PORTABILITY CPU/TOPOLOGY/TP12/PARITY TESTS PASSED\n");
     return 0;

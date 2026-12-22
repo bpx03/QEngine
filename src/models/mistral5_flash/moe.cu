@@ -172,6 +172,68 @@ void k_moe_set_part(int p) { g_moe_part = p; }
 static bool g_frag = false;
 void k_moe_set_frag(bool on) { g_frag = on; }
 bool moe_frag() { return g_frag; }
+static bool g_w2_col = false;
+void k_moe_set_w2_col(bool on) { g_w2_col = on; }
+bool moe_w2_col() { return g_w2_col; }
+
+__device__ __forceinline__ uint32_t w2col_nib(const uint8_t* __restrict__ w2, int ehr, int r, int k) {
+    const int ot = r >> 7, ri = r & 127;
+    const int g = k >> 5, c = k & 31;
+    const uint8_t* tile = w2 + ((size_t)ot * (ehr >> 5) + g) * W2C_TB;
+    const int half = ri >> 6, sub = ri & 63;
+    const uint8_t by = tile[128 + (c << 6) + (half << 5) + (sub & 31)];
+    return (sub >= 32) ? (uint32_t)(by >> 4) : (uint32_t)(by & 15u);
+}
+__device__ __forceinline__ uint32_t w2col_sc(const uint8_t* __restrict__ w2, int ehr, int r, int g) {
+    const int ot = r >> 7, ri = r & 127;
+    return (uint32_t)w2[((size_t)ot * (ehr >> 5) + g) * W2C_TB + ri];
+}
+
+// Column-major W2 decode for slice-layout / GPU PCIe UVA fallback (M5_W2_COL=1, M5_MOE_FRAG=0 / --no-cpu-lane):
+// skips zero CReLU^2 columns completely (1 coalesced 64B transaction per non-zero column across 128 output rows!).
+__global__ void __launch_bounds__(128) moe_dec2_w2col_k(const bf16* __restrict__ act, const int* __restrict__ ids, const float* __restrict__ wts,
+                                                        const int8_t* __restrict__ fl, const int* __restrict__ smap, const uint8_t* __restrict__ pool,
+                                                        const uint8_t* hbase, size_t exp_off, int ehr, float* __restrict__ lat) {
+    __shared__ float sa[32];
+    __shared__ unsigned nz_s;
+    const int ot = blockIdx.x, m = blockIdx.y, tid = threadIdx.x;
+    const int half = tid >> 6, sub = tid & 63, hi = sub >= 32;
+    const int col_off = 128 + (half << 5) + (sub & 31);
+    const int ng = ehr >> 5;
+    float acc = 0.f;
+    for (int k = 0; k < TOPK; k++) {
+        const int p = m * TOPK + k;
+        Src S;
+        if (!src_of(p, ids, fl, smap, pool, hbase, exp_off, ehr, S)) continue;
+        const float wk = wts[p];
+        const bf16* ap = act + (size_t)p * ehr;
+        for (int g = 0; g < ng; g++) {
+            if (tid < 32) {
+                const float v = __bfloat162float(ap[(g << 5) + tid]);
+                sa[tid] = v;
+                const unsigned nz = __ballot_sync(0xffffffffu, v != 0.f);
+                if (tid == 0) nz_s = nz;
+            }
+            __syncthreads();
+            unsigned nz = nz_s;
+            if (nz != 0u) {
+                const uint8_t* tile = S.q2 + ((size_t)ot * ng + g) * W2C_TB;
+                const float sc = e8f(tile[tid]);
+                float gsum = 0.f;
+                while (nz) {
+                    const int c = __ffs(nz) - 1;
+                    nz &= nz - 1u;
+                    const uint8_t by = tile[(c << 6) + col_off];
+                    const uint32_t nb = hi ? (uint32_t)(by >> 4) : (uint32_t)(by & 15u);
+                    gsum = fmaf(c_e2m1[nb], sa[c], gsum);
+                }
+                acc = fmaf(wk * sc, gsum, acc);
+            }
+            __syncthreads();
+        }
+    }
+    lat[(size_t)m * LAT + ot * 128 + tid] = acc;
+}
 
 // ---------------- VRAM slots in fragment order, tensor-core decode ----------------
 // Fragment order of an MXFP4 matrix W [N][K] (N % 16 == 0, K % 64 == 0): one 544-byte block per (16-row tile t,
@@ -401,8 +463,8 @@ __global__ void __launch_bounds__(128) moe_mma2_k(const MoePlan* __restrict__ P,
     }
     if (threadIdx.x == 0) cnt[t] = 0;
 }
-// slice layout (W1 [ehr][LAT/2] + scales [ehr][LAT/32], W2 [LAT][ehr/2] + scales [LAT][ehr/32]) -> fragment order
-__global__ void moe_relayout_k(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int ehr) {
+// slice layout (W1 [ehr][LAT/2] + scales [ehr][LAT/32], W2 row-major or W2_COL) -> fragment order
+__global__ void moe_relayout_k(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int ehr, int w2col) {
     const size_t w2f = w1qr_of(ehr) + w1sr_of(ehr);
     const int WPB = FB / 4, n1 = (ehr / 16) * (LAT / 64) * WPB, n2 = (LAT / 16) * (ehr / 64) * WPB;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n1 + n2; i += gridDim.x * blockDim.x) {
@@ -415,15 +477,30 @@ __global__ void moe_relayout_k(const uint8_t* __restrict__ src, uint8_t* __restr
         if (w < 128) {
             const int L = w >> 2, stp = w & 3, ra = t * 16 + (L >> 2), rb = ra + 8, k0 = c * 64 + stp * 16 + 2 * (L & 3);
             const int rr[8] = {rb, ra, rb, ra, rb, ra, rb, ra}, kk[8] = {k0 + 8, k0 + 8, k0, k0, k0 + 9, k0 + 9, k0 + 1, k0 + 1};
+            if (two && w2col) {
 #pragma unroll
-            for (int b = 0; b < 8; b++) {
-                const uint32_t by = q[(size_t)rr[b] * (K / 2) + (kk[b] >> 1)];
-                out |= ((kk[b] & 1) ? by >> 4 : by & 15u) << (4 * b);
+                for (int b = 0; b < 8; b++) out |= w2col_nib(q, ehr, rr[b], kk[b]) << (4 * b);
+            } else {
+#pragma unroll
+                for (int b = 0; b < 8; b++) {
+                    const uint32_t by = q[(size_t)rr[b] * (K / 2) + (kk[b] >> 1)];
+                    out |= ((kk[b] & 1) ? by >> 4 : by & 15u) << (4 * b);
+                }
             }
         } else {
             const int ra = t * 16 + (w - 128), rb = ra + 8;
-            const uint32_t v[4] = {s[(size_t)ra * (K / 32) + 2 * c], s[(size_t)rb * (K / 32) + 2 * c], s[(size_t)ra * (K / 32) + 2 * c + 1],
-                                   s[(size_t)rb * (K / 32) + 2 * c + 1]};
+            uint32_t v[4];
+            if (two && w2col) {
+                v[0] = w2col_sc(q, ehr, ra, 2 * c);
+                v[1] = w2col_sc(q, ehr, rb, 2 * c);
+                v[2] = w2col_sc(q, ehr, ra, 2 * c + 1);
+                v[3] = w2col_sc(q, ehr, rb, 2 * c + 1);
+            } else {
+                v[0] = s[(size_t)ra * (K / 32) + 2 * c];
+                v[1] = s[(size_t)rb * (K / 32) + 2 * c];
+                v[2] = s[(size_t)ra * (K / 32) + 2 * c + 1];
+                v[3] = s[(size_t)rb * (K / 32) + 2 * c + 1];
+            }
 #pragma unroll
             for (int b = 0; b < 4; b++) {
                 out |= v[b] << (8 * b);
@@ -432,9 +509,9 @@ __global__ void moe_relayout_k(const uint8_t* __restrict__ src, uint8_t* __restr
         reinterpret_cast<uint32_t*>(dst + (two ? w2f : 0))[j] = out;
     }
 }
-void k_moe_relayout(const uint8_t* src, uint8_t* dst, int ehr, cudaStream_t st) { moe_relayout_k<<<1024, 256, 0, st>>>(src, dst, ehr); }
+void k_moe_relayout(const uint8_t* src, uint8_t* dst, int ehr, cudaStream_t st) { moe_relayout_k<<<1024, 256, 0, st>>>(src, dst, ehr, g_w2_col ? 1 : 0); }
 struct RelayList { const uint8_t* src[4]; uint8_t* dst[4]; };
-__global__ void moe_relayout_n_k(RelayList L, int ehr) {
+__global__ void moe_relayout_n_k(RelayList L, int ehr, int w2col) {
     const uint8_t* src = L.src[blockIdx.y];
     uint8_t* dst = L.dst[blockIdx.y];
     const size_t w2f = w1qr_of(ehr) + w1sr_of(ehr);
@@ -449,15 +526,30 @@ __global__ void moe_relayout_n_k(RelayList L, int ehr) {
         if (w < 128) {
             const int Lw = w >> 2, stp = w & 3, ra = t * 16 + (Lw >> 2), rb = ra + 8, k0 = c * 64 + stp * 16 + 2 * (Lw & 3);
             const int rr[8] = {rb, ra, rb, ra, rb, ra, rb, ra}, kk[8] = {k0 + 8, k0 + 8, k0, k0, k0 + 9, k0 + 9, k0 + 1, k0 + 1};
+            if (two && w2col) {
 #pragma unroll
-            for (int b = 0; b < 8; b++) {
-                const uint32_t by = q[(size_t)rr[b] * (K / 2) + (kk[b] >> 1)];
-                out |= ((kk[b] & 1) ? by >> 4 : by & 15u) << (4 * b);
+                for (int b = 0; b < 8; b++) out |= w2col_nib(q, ehr, rr[b], kk[b]) << (4 * b);
+            } else {
+#pragma unroll
+                for (int b = 0; b < 8; b++) {
+                    const uint32_t by = q[(size_t)rr[b] * (K / 2) + (kk[b] >> 1)];
+                    out |= ((kk[b] & 1) ? by >> 4 : by & 15u) << (4 * b);
+                }
             }
         } else {
             const int ra = t * 16 + (w - 128), rb = ra + 8;
-            const uint32_t v[4] = {s[(size_t)ra * (K / 32) + 2 * c], s[(size_t)rb * (K / 32) + 2 * c], s[(size_t)ra * (K / 32) + 2 * c + 1],
-                                   s[(size_t)rb * (K / 32) + 2 * c + 1]};
+            uint32_t v[4];
+            if (two && w2col) {
+                v[0] = w2col_sc(q, ehr, ra, 2 * c);
+                v[1] = w2col_sc(q, ehr, rb, 2 * c);
+                v[2] = w2col_sc(q, ehr, ra, 2 * c + 1);
+                v[3] = w2col_sc(q, ehr, rb, 2 * c + 1);
+            } else {
+                v[0] = s[(size_t)ra * (K / 32) + 2 * c];
+                v[1] = s[(size_t)rb * (K / 32) + 2 * c];
+                v[2] = s[(size_t)ra * (K / 32) + 2 * c + 1];
+                v[3] = s[(size_t)rb * (K / 32) + 2 * c + 1];
+            }
 #pragma unroll
             for (int b = 0; b < 4; b++) {
                 out |= v[b] << (8 * b);
@@ -469,7 +561,7 @@ __global__ void moe_relayout_n_k(RelayList L, int ehr) {
 void k_moe_relayout_n(const uint8_t* const* src, uint8_t* const* dst, int n, int ehr, cudaStream_t st) {
     RelayList L{};
     for (int i = 0; i < n && i < 4; i++) { L.src[i] = src[i]; L.dst[i] = dst[i]; }
-    moe_relayout_n_k<<<dim3(512, n), 256, 0, st>>>(L, ehr);
+    moe_relayout_n_k<<<dim3(512, n), 256, 0, st>>>(L, ehr, g_w2_col ? 1 : 0);
 }
 
 // Decode routing of T <= 8 rows in one block, replacing router_k + moe_plan_k + publish_k: the top-k of row t on warp t
@@ -652,13 +744,16 @@ void k_moe_decode(const float* xlat, const int* ids, const float* wts, const int
         return;
     }
     if (g_moe_part != 2) moe_dec1_k<<<dim3((ehr + 8 * D1_RPW - 1) / (8 * D1_RPW), M * TOPK), 256, 0, st>>>(xlat, ids, fl, smap, pool, hbase, exp_off, ehr, ab);
-    if (g_moe_part != 1) moe_dec2_k<<<dim3(LAT / (4 * D2_RPW), M), 128, 0, st>>>(ab, ids, wts, fl, smap, pool, hbase, exp_off, ehr, lat);
+    if (g_moe_part != 1) {
+        if (g_w2_col) moe_dec2_w2col_k<<<dim3(W2C_NT, M), 128, 0, st>>>(ab, ids, wts, fl, smap, pool, hbase, exp_off, ehr, lat);
+        else moe_dec2_k<<<dim3(LAT / (4 * D2_RPW), M), 128, 0, st>>>(ab, ids, wts, fl, smap, pool, hbase, exp_off, ehr, lat);
+    }
 }
 // exact MXFP4 -> BF16 for one expert slice: W1 [ehr][LAT], W2 [LAT][ehr]
 // Vectorized: 1 thread per 32-element group (16-byte uint4 load + 4x dec8 + 4x uint4 coalesced bf16 stores).
-__global__ void moe_deq_k(const uint8_t* __restrict__ E, bf16* __restrict__ w1, bf16* __restrict__ w2, int ehr) {
+__global__ void moe_deq_k(const uint8_t* __restrict__ E, bf16* __restrict__ w1, bf16* __restrict__ w2, int ehr, int w1_only) {
     const size_t w1qr = w1qr_of(ehr), w1sr = w1sr_of(ehr), w2qr = w2qr_of(ehr);
-    const size_t g1 = (size_t)ehr * (LAT / 32), g2 = (size_t)LAT * (ehr / 32);
+    const size_t g1 = (size_t)ehr * (LAT / 32), g2 = w1_only ? 0 : (size_t)LAT * (ehr / 32);
     for (size_t g = blockIdx.x * (size_t)blockDim.x + threadIdx.x; g < g1 + g2; g += (size_t)gridDim.x * blockDim.x) {
         const bool two = g >= g1;
         const size_t gi = two ? g - g1 : g;
@@ -680,6 +775,25 @@ __global__ void moe_deq_k(const uint8_t* __restrict__ E, bf16* __restrict__ w1, 
                 *reinterpret_cast<const unsigned*>(&b0), *reinterpret_cast<const unsigned*>(&b1),
                 *reinterpret_cast<const unsigned*>(&b2), *reinterpret_cast<const unsigned*>(&b3));
         }
+    }
+}
+// Coalesced SMEM dequant of W2_COL tiles -> row-major BF16 W2 [LAT][ehr] (for cold prefill experts)
+__global__ void __launch_bounds__(128) moe_deq_w2col_k(const uint8_t* __restrict__ w2col, bf16* __restrict__ w2, int ehr) {
+    __shared__ __align__(16) uint8_t sm[W2C_TB];
+    const int g = blockIdx.x, ot = blockIdx.y, tid = threadIdx.x;
+    const uint8_t* tile = w2col + ((size_t)ot * (ehr >> 5) + g) * W2C_TB;
+    // W2C_TB = 2176 = 136 * 16: 100% coalesced 16-byte loads into SMEM
+    for (int i = tid; i < (int)(W2C_TB / 16); i += 128)
+        reinterpret_cast<uint4*>(sm)[i] = reinterpret_cast<const uint4*>(tile)[i];
+    __syncthreads();
+    const int warp = tid >> 5, c = tid & 31;
+    const int col_base = 128 + (c << 6);
+    for (int ri = warp; ri < 128; ri += 4) {
+        const float sc = e8f(sm[ri]);
+        const int half = ri >> 6, sub = ri & 63;
+        const uint8_t by = sm[col_base + (half << 5) + (sub & 31)];
+        const uint32_t nb = (sub >= 32) ? (uint32_t)(by >> 4) : (uint32_t)(by & 15u);
+        w2[(size_t)(ot * 128 + ri) * ehr + (g << 5) + c] = __float2bfloat16(c_e2m1[nb] * sc);
     }
 }
 // the same from a fragment-ordered slot
@@ -706,7 +820,10 @@ __global__ void moe_deqf_k(const uint8_t* __restrict__ E, bf16* __restrict__ w1,
 }
 void k_moe_dequant(const uint8_t* slot, bf16* w1, bf16* w2, int ehr, cudaStream_t st, bool frag) {
     if (frag) moe_deqf_k<<<1024, 256, 0, st>>>(slot, w1, w2, ehr);
-    else moe_deq_k<<<1024, 256, 0, st>>>(slot, w1, w2, ehr);
+    else if (g_w2_col) {
+        moe_deq_k<<<512, 256, 0, st>>>(slot, w1, w2, ehr, 1);
+        moe_deq_w2col_k<<<dim3(ehr >> 5, W2C_NT), 128, 0, st>>>(slot + w1qr_of(ehr) + w1sr_of(ehr), w2, ehr);
+    } else moe_deq_k<<<1024, 256, 0, st>>>(slot, w1, w2, ehr, 0);
 }
 __global__ void gather_bf_k(const float* __restrict__ x, const int* __restrict__ rows, int n, bf16* __restrict__ o) {
     const int r = blockIdx.x;

@@ -642,13 +642,14 @@ __global__ void __launch_bounds__(256) mqa_rep_k(const float* __restrict__ qkv, 
 #pragma unroll
     for (int h = 0; h < BH; h++) if (h < bh) out[h * (HD + 2) + d] = o[h];
 }
+template <int NSPLIT>
 __global__ void mqa_rep_merge_k(const float* __restrict__ part, int hq, bf16* __restrict__ out) {
     const int t = blockIdx.x / hq, h = blockIdx.x - t * hq, d = threadIdx.x;
-    const float* P = part + (size_t)t * RNCH * hq * (HD + 2) + (size_t)h * (HD + 2);
+    const float* P = part + (size_t)t * NSPLIT * hq * (HD + 2) + (size_t)h * (HD + 2);
     float M = -FLT_MAX;
-    for (int c = 0; c < RNCH; c++) M = fmaxf(M, P[(size_t)c * hq * (HD + 2) + HD]);
+    for (int c = 0; c < NSPLIT; c++) M = fmaxf(M, P[(size_t)c * hq * (HD + 2) + HD]);
     float den = 0.f, acc = 0.f;
-    for (int c = 0; c < RNCH; c++) {
+    for (int c = 0; c < NSPLIT; c++) {
         const float* o = P + (size_t)c * hq * (HD + 2);
         if (o[HD] == -FLT_MAX) continue;
         const float wgt = expf(o[HD] - M);
@@ -662,7 +663,7 @@ void k_mqa_rep(const float* qkv, int ld, int T, int hq, const bf16* kc, const bf
                float* part, bf16* out, cudaStream_t st) {
     if (hq > 4) mqa_rep_k<8><<<dim3(RNCH, T, (hq + 7) / 8), 256, 0, st>>>(qkv, ld, hq, kc, vc, pos0, dpos, sel, nsel, dense, part);
     else mqa_rep_k<4><<<dim3(RNCH, T, 1), 256, 0, st>>>(qkv, ld, hq, kc, vc, pos0, dpos, sel, nsel, dense, part);
-    mqa_rep_merge_k<<<T * hq, HD, 0, st>>>(part, hq, out);
+    mqa_rep_merge_k<RNCH><<<T * hq, HD, 0, st>>>(part, hq, out);
 }
 // ================================ unified KV ================================
 __device__ __forceinline__ void mma_bf16(float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
@@ -824,6 +825,38 @@ __global__ void __launch_bounds__(1024) topk_merge_all_k(const float* __restrict
     __shared__ unsigned prefix_s, need_s, cnt;
     __shared__ int ties[MAXG];
     const int N = R * ITOPK;
+    if (R == 1) {
+        // Single rank (L <= u_irep or TP=1): topk_local_k already produced the exact top-ITOPK list; just compact valid positions!
+        if (threadIdx.x == 0) cnt = 0;
+        __syncthreads();
+        const int* mp = reinterpret_cast<const int*>(g1 + (size_t)t * CW + ITOPK);
+        for (int i = threadIdx.x; i < ITOPK; i += 1024) {
+            const int p = mp[i];
+            if (p >= 0) sel[(size_t)t * ITOPK + atomicAdd(&cnt, 1u)] = p;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) nsel[t] = (int)cnt;
+        if (det) {
+            __shared__ int sv[ITOPK];
+            const int n = (int)cnt;
+            for (int i = threadIdx.x; i < ITOPK; i += 1024) sv[i] = i < n ? sel[(size_t)t * ITOPK + i] : 0x7fffffff;
+            __syncthreads();
+            for (int k = 2; k <= ITOPK; k <<= 1)
+                for (int j = k >> 1; j > 0; j >>= 1) {
+                    for (int i = threadIdx.x; i < ITOPK; i += 1024) {
+                        const int ix = i ^ j;
+                        if (ix > i) {
+                            const bool up = (i & k) == 0;
+                            const int x = sv[i], y = sv[ix];
+                            if ((x > y) == up) { sv[i] = y; sv[ix] = x; }
+                        }
+                    }
+                    __syncthreads();
+                }
+            for (int i = threadIdx.x; i < n; i += 1024) sel[(size_t)t * ITOPK + i] = sv[i];
+        }
+        return;
+    }
     auto K = [&](int i) { return reinterpret_cast<const unsigned*>(g1 + ((size_t)(i / ITOPK) * T + t) * CW)[i % ITOPK]; };
     unsigned prefix = 0, need = ITOPK;
     const int lane = threadIdx.x & 31;
@@ -1018,7 +1051,11 @@ void k_ukv_fill(const int* sel, const int* nsel, int tc, int tend, int pos0, con
     ukv_claim_k<<<64, 256, 0, st>>>(sel, nsel, tc, tend, pos0, dpos, nr, lognc, c);
     ukv_fill_k<<<82 * 2, 256, 0, st>>>(sel, nsel, tc, tend, pos0, dpos, nr, nc, lognc, no, c, kb, vb, ok, ov, hk, hv, src);
 }
-// this rank's heads over the row's keys (as mqa_rep_k), K/V rows located through src (or the ring when dense)
+// this rank's heads over the row's keys (as mqa_rep_k), K/V rows located through:
+//   dense == 0: sparse via ukv_fill's src[] (ring / line cache / overflow / host)
+//   dense == 1: causal full [0..pos0+t] in ring (L <= ITOPK)
+//   dense == 2: windowed [max(0, pos0+t+1-ITOPK)..pos0+t] in ring (MTP windowed attention, 0 indexer/fill!)
+//   dense == 3: direct line-cache sparse (L <= nc, pos0 <= u_lc_contig -> row p is at nr + p, 0 ukv_fill!)
 template <int BH>
 __global__ void __launch_bounds__(256) mqa_uni_k(const float* __restrict__ qkv, int ld, int hq, const bf16* __restrict__ kb, const bf16* __restrict__ vb,
                                                  int nr, int nc, const bf16* __restrict__ ok, const bf16* __restrict__ ov, const bf16* __restrict__ hk,
@@ -1031,7 +1068,9 @@ __global__ void __launch_bounds__(256) mqa_uni_k(const float* __restrict__ qkv, 
     __shared__ const bf16* svp[RCH];
     const int c = blockIdx.x, t = blockIdx.y, hg = blockIdx.z, w = threadIdx.x >> 5, l = threadIdx.x & 31;
     const int h0 = hg * BH, bh = min(BH, hq - h0);
-    const int nk = dense ? pos0 + t + 1 : nsel[t], i0 = c * RCH, n = min(RCH, nk - i0);
+    const int w0 = (dense == 2) ? max(0, pos0 + t + 1 - ITOPK) : 0;
+    const int nk = (dense == 1) ? (pos0 + t + 1) : (dense == 2 ? (pos0 + t + 1 - w0) : nsel[t]);
+    const int i0 = c * RCH, n = min(RCH, nk - i0);
     float* out = part + (((size_t)t * RNCH + c) * hq + (size_t)h0) * (HD + 2);
     if (n <= 0) {
         if (threadIdx.x < bh) {
@@ -1046,7 +1085,11 @@ __global__ void __launch_bounds__(256) mqa_uni_k(const float* __restrict__ qkv, 
         const bf16 *kp = kb, *vp = vb;
         if (threadIdx.x < n) {
             const int i = i0 + threadIdx.x, nrc = nr + nc;
-            const int s = dense ? i % nr : src[(size_t)t * ITOPK + i];
+            int s;
+            if (dense == 1) s = i % nr;
+            else if (dense == 2) s = (w0 + i) % nr;
+            else if (dense == 3) s = nr + src[(size_t)t * ITOPK + i];
+            else s = src[(size_t)t * ITOPK + i];
             if (s < 0) { kp = hk + (size_t)(-s - 1) * HD; vp = hv + (size_t)(-s - 1) * HD; }
             else if (s < nrc) { kp = kb + (size_t)s * HD; vp = vb + (size_t)s * HD; }
             else { kp = ok + (size_t)(s - nrc) * HD; vp = ov + (size_t)(s - nrc) * HD; }
@@ -1118,11 +1161,146 @@ __global__ void __launch_bounds__(256) mqa_uni_k(const float* __restrict__ qkv, 
 #pragma unroll
     for (int h = 0; h < BH; h++) if (h < bh) out[h * (HD + 2) + d] = o[h];
 }
+
+// Prefill (T >= 16) online-softmax 4-split unified MQA: exact FP32 Q x BF16 K and FP32 P x BF16 V,
+// 8x less `part` HBM write/read and 8x fewer Q HBM loads than RNCH=32 while saturating 82+ SMs!
+constexpr int PFSPLIT = 4, PF_PER_SPLIT = ITOPK / PFSPLIT;  // 512 keys per split (8 chunks of RCH=64)
+template <int BH>
+__global__ void __launch_bounds__(256) mqa_uni_pf_k(const float* __restrict__ qkv, int ld, int hq, const bf16* __restrict__ kb, const bf16* __restrict__ vb,
+                                                    int nr, int nc, const bf16* __restrict__ ok, const bf16* __restrict__ ov, const bf16* __restrict__ hk,
+                                                    const bf16* __restrict__ hv, int pos0, const int* dpos, const int* __restrict__ src,
+                                                    const int* __restrict__ nsel, int dense, float* __restrict__ part) {
+    if (dpos) pos0 = *dpos;
+    __shared__ float qs[BH][HD];
+    __shared__ float sc[RCH][BH];
+    __shared__ const bf16* skp[RCH];
+    __shared__ const bf16* svp[RCH];
+    __shared__ float sh_m[BH], sh_l[BH], sh_alpha[BH];
+    const int c = blockIdx.x, t = blockIdx.y, hg = blockIdx.z, w = threadIdx.x >> 5, l = threadIdx.x & 31;
+    const int h0 = hg * BH, bh = min(BH, hq - h0);
+    const int w0 = (dense == 2) ? max(0, pos0 + t + 1 - ITOPK) : 0;
+    const int nk = (dense == 1) ? (pos0 + t + 1) : (dense == 2 ? (pos0 + t + 1 - w0) : nsel[t]);
+    const int blk_i0 = c * PF_PER_SPLIT;
+    const int blk_i1 = min(nk, blk_i0 + PF_PER_SPLIT);
+    float* out = part + (((size_t)t * PFSPLIT + c) * hq + (size_t)h0) * (HD + 2);
+    if (blk_i0 >= blk_i1) {
+        if (threadIdx.x < bh) {
+            out[threadIdx.x * (HD + 2) + HD] = -FLT_MAX;
+            out[threadIdx.x * (HD + 2) + HD + 1] = 0.f;
+        }
+        return;
+    }
+    const float* qp = qkv + (size_t)t * ld + (size_t)h0 * HD;
+    for (int i = threadIdx.x; i < bh * HD; i += 256) qs[i / HD][i % HD] = qp[i];
+    if (threadIdx.x < BH) { sh_m[threadIdx.x] = -FLT_MAX; sh_l[threadIdx.x] = 0.f; sh_alpha[threadIdx.x] = 0.f; }
+    __syncthreads();
+    const int d = threadIdx.x;
+    const int nrc = nr + nc;
+    float o[BH] = {};
+    for (int i0 = blk_i0; i0 < blk_i1; i0 += RCH) {
+        const int n = min(RCH, blk_i1 - i0);
+        if (threadIdx.x < RCH) {
+            const bf16 *kp = kb, *vp = vb;
+            if (threadIdx.x < n) {
+                const int i = i0 + threadIdx.x;
+                int s;
+                if (dense == 1) s = i % nr;
+                else if (dense == 2) s = (w0 + i) % nr;
+                else if (dense == 3) s = nr + src[(size_t)t * ITOPK + i];
+                else s = src[(size_t)t * ITOPK + i];
+                if (s < 0) { kp = hk + (size_t)(-s - 1) * HD; vp = hv + (size_t)(-s - 1) * HD; }
+                else if (s < nrc) { kp = kb + (size_t)s * HD; vp = vb + (size_t)s * HD; }
+                else { kp = ok + (size_t)(s - nrc) * HD; vp = ov + (size_t)(s - nrc) * HD; }
+            }
+            skp[threadIdx.x] = kp;
+            svp[threadIdx.x] = vp;
+        }
+        __syncthreads();
+        {
+            uint4 kv[8];
+#pragma unroll
+            for (int u = 0; u < 8; u++) {
+                const int i = w + 8 * u;
+                if (i < n) kv[u] = reinterpret_cast<const uint4*>(skp[i])[l];
+            }
+#pragma unroll
+            for (int u = 0; u < 8; u++) {
+                const int i = w + 8 * u;
+                if (i >= n) break;
+                const uint32_t kw[4] = {kv[u].x, kv[u].y, kv[u].z, kv[u].w};
+                float kf[8];
+#pragma unroll
+                for (int e = 0; e < 4; e++) {
+                    kf[2 * e] = __uint_as_float(kw[e] << 16);
+                    kf[2 * e + 1] = __uint_as_float(kw[e] & 0xffff0000u);
+                }
+                float dsum[BH];
+#pragma unroll
+                for (int h = 0; h < BH; h++) {
+                    float a = 0.f;
+#pragma unroll
+                    for (int e = 0; e < 8; e++) a = fmaf(qs[h][8 * l + e], kf[e], a);
+                    dsum[h] = aw_sum(a);
+                }
+                if (l == 0)
+#pragma unroll
+                    for (int h = 0; h < BH; h++) sc[i][h] = dsum[h] * 0.0625f;
+            }
+        }
+        __syncthreads();
+        if (w < bh) {
+            const int h = w;
+            const float a = l < n ? sc[l][h] : -FLT_MAX, b = l + 32 < n ? sc[l + 32][h] : -FLT_MAX;
+            float mc = fmaxf(a, b);
+            for (int off = 16; off > 0; off >>= 1) mc = fmaxf(mc, __shfl_xor_sync(0xffffffffu, mc, off));
+            const float m_old = sh_m[h];
+            const float m_new = fmaxf(m_old, mc);
+            const float alpha = (m_old == -FLT_MAX) ? 0.f : __expf(m_old - m_new);
+            const float ea = l < n ? __expf(a - m_new) : 0.f, eb = l + 32 < n ? __expf(b - m_new) : 0.f;
+            if (l < n) sc[l][h] = ea;
+            if (l + 32 < n) sc[l + 32][h] = eb;
+            const float ls = aw_sum(ea + eb);
+            if (l == 0) {
+                sh_m[h] = m_new;
+                sh_l[h] = sh_l[h] * alpha + ls;
+                sh_alpha[h] = alpha;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < BH; h++) o[h] *= sh_alpha[h];
+        for (int i = 0; i < n; i += 16) {
+            float v[16];
+#pragma unroll
+            for (int u = 0; u < 16; u++) v[u] = i + u < n ? __bfloat162float(svp[i + u][d]) : 0.f;
+#pragma unroll
+            for (int u = 0; u < 16; u++) {
+                if (i + u >= n) break;
+#pragma unroll
+                for (int h = 0; h < BH; h++) o[h] = fmaf(sc[i + u][h], v[u], o[h]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int h = 0; h < BH; h++) if (h < bh) out[h * (HD + 2) + d] = o[h];
+    if (threadIdx.x < bh) {
+        out[threadIdx.x * (HD + 2) + HD] = sh_m[threadIdx.x];
+        out[threadIdx.x * (HD + 2) + HD + 1] = sh_l[threadIdx.x];
+    }
+}
+
 void k_mqa_uni(const float* qkv, int ld, int T, int hq, const bf16* kb, const bf16* vb, int nr, int nc, const bf16* ok, const bf16* ov, const bf16* hk,
                const bf16* hv, int pos0, const int* dpos, const int* src, const int* nsel, int dense, float* part, bf16* out, cudaStream_t st) {
+    if (T >= 16) {
+        if (hq > 4) mqa_uni_pf_k<8><<<dim3(PFSPLIT, T, (hq + 7) / 8), 256, 0, st>>>(qkv, ld, hq, kb, vb, nr, nc, ok, ov, hk, hv, pos0, dpos, src, nsel, dense, part);
+        else mqa_uni_pf_k<4><<<dim3(PFSPLIT, T, 1), 256, 0, st>>>(qkv, ld, hq, kb, vb, nr, nc, ok, ov, hk, hv, pos0, dpos, src, nsel, dense, part);
+        mqa_rep_merge_k<PFSPLIT><<<T * hq, HD, 0, st>>>(part, hq, out);
+        return;
+    }
     if (hq > 4) mqa_uni_k<8><<<dim3(RNCH, T, (hq + 7) / 8), 256, 0, st>>>(qkv, ld, hq, kb, vb, nr, nc, ok, ov, hk, hv, pos0, dpos, src, nsel, dense, part);
     else mqa_uni_k<4><<<dim3(RNCH, T, 1), 256, 0, st>>>(qkv, ld, hq, kb, vb, nr, nc, ok, ov, hk, hv, pos0, dpos, src, nsel, dense, part);
-    mqa_rep_merge_k<<<T * hq, HD, 0, st>>>(part, hq, out);
+    mqa_rep_merge_k<RNCH><<<T * hq, HD, 0, st>>>(part, hq, out);
 }
 // all-gather through mapped pinned host memory: the same sequence/flag protocol as the all-reduce (shares dseq)
 __global__ void __launch_bounds__(1024) allgather_k(const float* __restrict__ part, float* __restrict__ out, int n, int rank, int R, unsigned* dseq,

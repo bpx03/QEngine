@@ -9,6 +9,8 @@
 #include <cuda.h>
 #include "../../common/json.h"
 #include "../../common/load_safetensors.h"
+#include "../../common/lookup_host.h"
+#include "../../common/drafter_lookup.h"
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -223,6 +225,9 @@ struct Rank {
     Q8 qmtpl;                     // mtp_linear, this rank's 2*D/R input columns
     bf16* mtpl = nullptr;
     cudaGraphExec_t gm[4][VMAX + 1] = {};
+    cudaGraphExec_t gmkv[VMAX + 1] = {};  // KV-only MTP catch-up graphs (ffn=0, for strong lookup hits)
+    void* gdp_ws = nullptr;       // prefill-only chunkwise GDP scratch inside K.pfr (0 decode VRAM!)
+    size_t gdp_ws_b = 0;
     bf16* hprev = nullptr;          // final hidden row of position Engine::hprev_pos (drafter prefill, first slot)
     std::vector<bf16*> hsnap;       // per snapshot slot: final hidden row of the snapshot's last position
     std::vector<float*> srow, cs_save, cin;  // verify: per GDP layer states after rows 0..T-2, conv window before, conv inputs
@@ -286,6 +291,14 @@ struct Engine {
     bool decode_no_cpu = false;        // true when decode CPU lane is disabled (all_vram / --no-cpu-lane / pre-AVX2 / <2 cores / TP>=8+75% VRAM)
     bool p2p = false;                  // true when full-mesh GPU P2P is verified & enabled (M5_NOP2P=1 forces false)
     bool vmm_ok = true;                // runtime CUDA VMM availability across all ranks
+    bool w2_col = true;                // M5_W2_COL=1: column-major W2 tiles (zero-skipping CReLU^2 columns in host RAM)
+    bool mtp_win = true;               // M5_MTP_WIN=1: windowed MTP attention over last ITOPK=2048 VRAM-ring rows (0 indexer/fill!)
+    bool gdp_chunk = true;             // M5_GDP_CHUNK=1: chunkwise-32 parallel TF32/FP32 GDP prefill (0 decode VRAM!)
+    bool graph_on = true;              // M5_GRAPH=1: CUDA graph decode/verify/MTP capture & replay (runtime toggle via set_graph_enabled)
+    int u_lc_contig = 0;               // largest P where [0..P) are directly mapped at kb[nr+p] (enables dense=3 prefill skip)
+    lkb::Hist lk_hist;                 // host-side 4-gram prompt-lookup history (M5_LOOKUP=1, greedy only)
+    lkb::LkAdapt lk_adapt;             // per-conversation lookup adaptive backoff
+    std::vector<std::vector<int>> snap_hist;  // per snapshot slot: saved token history for lk_hist
     int check_pool = 0;                // M5_CHECK_POOL=1|2 opt-in pool integrity verifier (0 in production)
     double ram_floor_gib = 8.0;        // M5_RAM_FLOOR_GIB: MemAvailable guard floor for archive_pressure()
     std::mutex vram_mu;                // serializes vram_reserve / vram_release C API calls
@@ -559,11 +572,21 @@ static size_t acts_bind(Engine* e, Rank& K, char* base, size_t T, bool pf) {
         b.take(K.w1b, (size_t)ehr * LAT * 2);
         b.take(K.w2b, (size_t)LAT * ehr * 2);
         b.take(K.ar_bf, T * D * 2);
+        const size_t gw = e->gdp_chunk ? gdp_chunk_ws_bytes((int)T, K.gh) : 0;
+        if (gw > K.wtmp_n * 2) {
+            b.take(K.gdp_ws, gw);
+            if (base) K.gdp_ws_b = gw;
+        } else if (base) {
+            K.gdp_ws = K.wtmp;
+            K.gdp_ws_b = K.wtmp_n * 2;
+        }
     } else if (base) {
         K.wtmp = nullptr;
         K.w1b = nullptr;
         K.w2b = nullptr;
         K.ar_bf = nullptr;
+        K.gdp_ws = nullptr;
+        K.gdp_ws_b = 0;
     }
     return b.off;
 }
@@ -1105,9 +1128,13 @@ static void load_experts(Engine* e) {
                             uint8_t* o = d + e->rk[s].exp_off;
                             memcpy(o, bw1q.data() + (size_t)eh0 * (LAT / 2), w1qr);
                             memcpy(o + w1qr, bw1s.data() + (size_t)eh0 * (LAT / 32), w1sr);
-                            for (int row = 0; row < LAT; row++) {
-                                memcpy(o + w1qr + w1sr + (size_t)row * (ehr / 2), bw2q.data() + (size_t)row * (EH / 2) + (size_t)eh0 / 2, ehr / 2);
-                                memcpy(o + w1qr + w1sr + w2qr + (size_t)row * (ehr / 32), bw2s.data() + (size_t)row * (EH / 32) + (size_t)eh0 / 32, ehr / 32);
+                            if (e->w2_col) {
+                                repack_w2_slice_to_col(bw2q.data(), bw2s.data(), eh0, ehr, o + w1qr + w1sr);
+                            } else {
+                                for (int row = 0; row < LAT; row++) {
+                                    memcpy(o + w1qr + w1sr + (size_t)row * (ehr / 2), bw2q.data() + (size_t)row * (EH / 2) + (size_t)eh0 / 2, ehr / 2);
+                                    memcpy(o + w1qr + w1sr + w2qr + (size_t)row * (ehr / 32), bw2s.data() + (size_t)row * (EH / 32) + (size_t)eh0 / 32, ehr / 32);
+                                }
                             }
                         }
                     }
@@ -1139,9 +1166,13 @@ static void load_experts(Engine* e) {
                     uint8_t* o = d + e->rk[s].exp_off;
                     memcpy(o, (const uint8_t*)a.data + (size_t)eh0 * (LAT / 2), w1qr);
                     memcpy(o + w1qr, (const uint8_t*)b.data + (size_t)eh0 * (LAT / 32), w1sr);
-                    for (int row = 0; row < LAT; row++) {
-                        memcpy(o + w1qr + w1sr + (size_t)row * (ehr / 2), (const uint8_t*)c.data + (size_t)row * (EH / 2) + (size_t)eh0 / 2, ehr / 2);
-                        memcpy(o + w1qr + w1sr + w2qr + (size_t)row * (ehr / 32), (const uint8_t*)f.data + (size_t)row * (EH / 32) + (size_t)eh0 / 32, ehr / 32);
+                    if (e->w2_col) {
+                        repack_w2_slice_to_col((const uint8_t*)c.data, (const uint8_t*)f.data, eh0, ehr, o + w1qr + w1sr);
+                    } else {
+                        for (int row = 0; row < LAT; row++) {
+                            memcpy(o + w1qr + w1sr + (size_t)row * (ehr / 2), (const uint8_t*)c.data + (size_t)row * (EH / 2) + (size_t)eh0 / 2, ehr / 2);
+                            memcpy(o + w1qr + w1sr + w2qr + (size_t)row * (ehr / 32), (const uint8_t*)f.data + (size_t)row * (EH / 32) + (size_t)eh0 / 32, ehr / 32);
+                        }
                     }
                 }
             }
@@ -1152,7 +1183,7 @@ static void load_experts(Engine* e) {
     }
     // Drop safetensors mmap page cache for routed experts (keeps trunk cached, 0 page-cache bloat)
     for (int l = 0; l < e->nmoe; l++) e->st.drop_prefix(base[l] + ".experts.");
-    if (e->cfg.verbose) fprintf(stderr, "[m5] %d x %d experts in host RAM (%.1f GiB) in %.1fs (%s)\n", e->nmoe, NE, (double)e->nmoe * lb / (1 << 30), now_s() - t0, pread_ok ? "pread" : "mmap");
+    if (e->cfg.verbose) fprintf(stderr, "[m5] %d x %d experts in host RAM (%.1f GiB) in %.1fs (%s%s)\n", e->nmoe, NE, (double)e->nmoe * lb / (1 << 30), now_s() - t0, pread_ok ? "pread" : "mmap", e->w2_col ? ", w2_col" : "");
 }
 
 static void pool_run(Engine* e, const std::function<void(int)>& f) {
@@ -1873,6 +1904,12 @@ Engine* create(const Config& cfg) {
     e->check_pool = env_i("M5_CHECK_POOL", 0);
     if (const char* v = getenv("M5_RAM_FLOOR_GIB"); v && *v) e->ram_floor_gib = std::max(0.0, atof(v));
     e->w8 = env_i("M5_INT8", 1) != 0;
+    e->w2_col = env_i("M5_W2_COL", 1) != 0;
+    e->mtp_win = env_i("M5_MTP_WIN", 1) != 0;
+    e->gdp_chunk = env_i("M5_GDP_CHUNK", 1) != 0;
+    e->graph_on = env_i("M5_GRAPH", 1) != 0;
+    k_moe_set_w2_col(e->w2_col);
+    e->lane.w2_col = e->w2_col;
     e->kv_dyn = e->vmm_ok && (env_i("M5_KV_DYNAMIC", 1) != 0);
     e->kv_split = env_i("M5_KV_SPLIT", 1) != 0;
     e->kv_rep = env_i("M5_KV_REP", 16384);
@@ -2516,13 +2553,24 @@ static bool xchg_now(const Engine* e, int L) {
     return e->kv_uni ? L > std::max(e->u_irep, ITOPK) : (e->kv_split && !rep_now(e, L));
 }
 static int attn_rounds(const Engine* e, int L) { return e->kv_uni ? (xchg_now(e, L) ? 1 : 0) : (xchg_now(e, L) ? 2 : 0); }
-static void attn_block(Engine* e, Rank& K, int r, const Block& B, const BlockW& W, int T, int pos0, const int* dp, int L, cudaStream_t st) {
+static void attn_block(Engine* e, Rank& K, int r, const Block& B, const BlockW& W, int T, int pos0, const int* dp, int L, cudaStream_t st, bool kv_only = false) {
     const int R = e->R, hq = K.hq, LDA = hq * HD + 2 * HD + IHD + IH;
             lin(K, K.hb_, D, W.wqkv, W.qwqkv, LDA, D, K.qkv, LDA, T);
           if (e->kv_uni) {
             const int a = B.att, nr = e->u_nr, nc = e->u_nc_cur, lognc = e->u_lognc_cur;
             k_ukv_store(K.qkv, LDA, hq * HD, T, K.ukb[a], K.uvb[a], nr, nc, K.utag[a], e->uhk[a], e->uhv[a], pos0, dp, r, R, st);
             k_ukv_ikey(K.qkv + hq * HD + 2 * HD, LDA, W.ikn_w, W.ikn_b, T, K.ikr[a], K.iks[a], e->u_irep, pos0, dp, r, R, K.iwt, st);
+            if (kv_only) return;
+            if (B.mtp && e->mtp_win) {
+                // Windowed MTP attention over the last ITOPK=2048 VRAM-ring rows (0 indexer/topk/xchg/fill, lossless main verify!)
+                for (int t0 = 0; t0 < T; t0 += ARB) {
+                    const int tc = std::min(ARB, T - t0);
+                    k_mqa_uni(K.qkv + (size_t)t0 * LDA, LDA, tc, hq, K.ukb[a], K.uvb[a], nr, nc, K.uok, K.uov, e->uhk[a], e->uhv[a], pos0 + t0, dp,
+                              nullptr, nullptr, 2, K.rpart, K.ob + (size_t)t0 * hq * HD, st);
+                }
+                lin(K, K.ob, hq * HD, W.owo, W.qowo, D, hq * HD, K.part, D, T);
+                return;
+            }
             const bool sparse = L > ITOPK, xch = xchg_now(e, L);
             if (sparse) {
                 k_layernorm_bf(K.hb_, W.iqn_w, W.iqn_b, T, D, IEPS, K.lnb, st);
@@ -2530,7 +2578,8 @@ static void attn_block(Engine* e, Rank& K, int r, const Block& B, const BlockW& 
             }
             UkvCtl uc = K.uctl;
             uc.tag = K.utag[a];
-            const int fsub = (T > VMAX && nc > 0 && L <= nc) ? ARB : e->u_fsub;
+            const bool direct_lc = (!B.mtp && sparse && !dp && nc > 0 && L <= nc && pos0 <= e->u_lc_contig);
+            const int fsub = (direct_lc || (T > VMAX && nc > 0 && L <= nc)) ? ARB : e->u_fsub;
             for (int t0 = 0; t0 < T; t0 += ARB) {
                 const int tc = std::min(ARB, T - t0);
                 if (sparse) {
@@ -2550,11 +2599,16 @@ static void attn_block(Engine* e, Rank& K, int r, const Block& B, const BlockW& 
                 }
                 for (int u0 = 0; u0 < tc; u0 += fsub) {
                     const int un = std::min(fsub, tc - u0);
-                    if (sparse)
-                        k_ukv_fill(K.sel + (size_t)u0 * ITOPK, K.nsel + u0, un, T - t0 - u0, pos0 + t0 + u0, dp, nr, nc, lognc, e->u_no, uc, K.ukb[a],
-                                   K.uvb[a], K.uok, K.uov, e->uhk[a], e->uhv[a], K.usrc, st);
-                    k_mqa_uni(K.qkv + (size_t)(t0 + u0) * LDA, LDA, un, hq, K.ukb[a], K.uvb[a], nr, nc, K.uok, K.uov, e->uhk[a], e->uhv[a], pos0 + t0 + u0, dp,
-                              K.usrc, K.nsel + u0, sparse ? 0 : 1, K.rpart, K.ob + (size_t)(t0 + u0) * hq * HD, st);
+                    if (direct_lc) {
+                        k_mqa_uni(K.qkv + (size_t)(t0 + u0) * LDA, LDA, un, hq, K.ukb[a], K.uvb[a], nr, nc, K.uok, K.uov, e->uhk[a], e->uhv[a], pos0 + t0 + u0, dp,
+                                  K.sel + (size_t)u0 * ITOPK, K.nsel + u0, 3, K.rpart, K.ob + (size_t)(t0 + u0) * hq * HD, st);
+                    } else {
+                        if (sparse)
+                            k_ukv_fill(K.sel + (size_t)u0 * ITOPK, K.nsel + u0, un, T - t0 - u0, pos0 + t0 + u0, dp, nr, nc, lognc, e->u_no, uc, K.ukb[a],
+                                       K.uvb[a], K.uok, K.uov, e->uhk[a], e->uhv[a], K.usrc, st);
+                        k_mqa_uni(K.qkv + (size_t)(t0 + u0) * LDA, LDA, un, hq, K.ukb[a], K.uvb[a], nr, nc, K.uok, K.uov, e->uhk[a], e->uhv[a], pos0 + t0 + u0, dp,
+                                  K.usrc, K.nsel + u0, sparse ? 0 : 1, K.rpart, K.ob + (size_t)(t0 + u0) * hq * HD, st);
+                    }
                 }
             }
           } else if (e->kv_split) {
@@ -2562,6 +2616,13 @@ static void attn_block(Engine* e, Rank& K, int r, const Block& B, const BlockW& 
             const int ring = e->kv_ring;
             k_kv_store(K.qkv, LDA, hq * HD, T, K.kc[B.att], K.vc[B.att], ring, ring ? K.hk[B.att] : nullptr, ring ? K.hv[B.att] : nullptr, pos0, dp, r, R, st);
             k_ikey_store(K.qkv + hq * HD + 2 * HD, LDA, W.ikn_w, W.ikn_b, T, K.ikc[B.att], pos0, dp, r, R, K.iwt, st);
+            if (kv_only) {
+                if (rep_now(e, L)) {
+                    k_kv_store(K.qkv, LDA, hq * HD, T, K.rkc[B.att], K.rvc[B.att], 0, nullptr, nullptr, pos0, dp, 0, 1, st);
+                    k_ikey_store(K.qkv + hq * HD + 2 * HD, LDA, W.ikn_w, W.ikn_b, T, K.rikc[B.att], pos0, dp, 0, 1, K.iwt, st);
+                }
+                return;
+            }
             const bool sparse = L > ITOPK;
             if (sparse) {
                 k_layernorm_bf(K.hb_, W.iqn_w, W.iqn_b, T, D, IEPS, K.lnb, st);
@@ -2608,6 +2669,10 @@ static void attn_block(Engine* e, Rank& K, int r, const Block& B, const BlockW& 
             }
           } else {
             k_indexer_keys(K.qkv + hq * HD + 2 * HD, LDA, W.ikn_w, W.ikn_b, T, K.ikc[B.att], pos0, dp, K.iwt, st);
+            if (kv_only) {
+                k_kv_store(K.qkv, LDA, hq * HD, T, K.kc[B.att], K.vc[B.att], 0, nullptr, nullptr, pos0, dp, 0, 1, st);
+                return;
+            }
             const int* sel = nullptr;
             if (L > ITOPK) {
                 k_layernorm_bf(K.hb_, W.iqn_w, W.iqn_b, T, D, IEPS, K.lnb, st);
@@ -2687,7 +2752,10 @@ static void rank_forward(Engine* e, int r, int T, int pos0, FILE* dump, bool gra
                 k_gdp_prep(K.qkvz, LDQ, K.qkvz + CC + GZ, LDQ, K.conv[B.gdp], W.conv, W.alog, W.dtb, T, gh, K.co, K.ldec, K.beta, st, K.cs_save[B.gdp], K.cin[B.gdp]);
             else
                 k_gdp_prep(K.qkvz, LDQ, K.qkvz + CC + GZ, LDQ, K.conv[B.gdp], W.conv, W.alog, W.dtb, T, gh, K.co, K.ldec, K.beta, st);
-            k_gdp_scan(K.co, nullptr, nullptr, K.ldec, K.beta, K.ssm[B.gdp], T, gh, K.go, st, verify ? K.srow[B.gdp] : nullptr);
+            if (e->gdp_chunk && T >= 256 && !verify && K.gdp_ws && K.gdp_ws_b >= gdp_chunk_ws_bytes(T, gh))
+                k_gdp_scan_chunk(K.co, K.ldec, K.beta, K.ssm[B.gdp], T, gh, K.go, K.gdp_ws, K.gdp_ws_b, st);
+            else
+                k_gdp_scan(K.co, nullptr, nullptr, K.ldec, K.beta, K.ssm[B.gdp], T, gh, K.go, st, verify ? K.srow[B.gdp] : nullptr);
             k_gdp_out(K.go, K.qkvz, LDQ, W.onorm, T, gh, K.yb, st);
             M("gdp_core");
             lin(K, K.yb, GZ, W.wo, W.qwo, D, GZ, K.part, D, T);
@@ -2783,15 +2851,15 @@ static void rank_mtp(Engine* e, int r, int T, int pos0, bool graph, int ffn = 1)
     allreduce(e, K, r, K.part, K.mx, T * D, 0);
     M("m_in");
     k_rms_bf(K.mx, W.anorm, T, D, EPS, K.hb_, st);
-    attn_block(e, K, r, B, W, T, pos0, dp, L, st);
+    attn_block(e, K, r, B, W, T, pos0, dp, L, st, !ffn);
     M("m_attn");
-    allreduce(e, K, r, K.part, K.upd, T * D, 0);
-    M("m_ar_attn");
-    if (!ffn) {  // prefill catch-up: only the drafter's KV rows are needed
+    if (!ffn) {  // prefill / lookup catch-up: only the drafter's KV & indexer keys are needed (skip MQA/owo/allreduce!)
         if (!graph) CK(cudaStreamSynchronize(st));
         if (P) g_prof.flush();
         return;
     }
+    allreduce(e, K, r, K.part, K.upd, T * D, 0);
+    M("m_ar_attn");
     // only the last row's output is read (the next draft): experts, shared expert and head on that row alone
     float* x1 = K.mx + (size_t)(T - 1) * D;
     k_add_f32(x1, K.upd + (size_t)(T - 1) * D, (size_t)D, st);
@@ -2848,12 +2916,27 @@ static void rank_mtp(Engine* e, int r, int T, int pos0, bool graph, int ffn = 1)
 }
 static void rank_mtp_graph(Engine* e, int r, int pos0, int T) {
     Rank& K = e->rk[r];
-    const int mode = (pos0 + T > ITOPK ? 1 : 0) | (xchg_now(e, pos0 + T) ? 2 : 0);
+    const bool win = e->mtp_win && e->kv_uni;
+    const int mode = win ? 0 : ((pos0 + T > ITOPK ? 1 : 0) | (xchg_now(e, pos0 + T) ? 2 : 0));
     cudaGraphExec_t& gx = K.gm[mode][T];
     if (!gx) {
         cudaGraph_t g;
         CK(cudaStreamBeginCapture(K.st, cudaStreamCaptureModeThreadLocal));
         rank_mtp(e, r, T, pos0, true);
+        CK(cudaStreamEndCapture(K.st, &g));
+        CK(cudaGraphInstantiate(&gx, g, 0));
+        CK(cudaGraphDestroy(g));
+    }
+    CK(cudaGraphLaunch(gx, K.st));
+    CK(cudaStreamSynchronize(K.st));
+}
+static void rank_mtp_kv_graph(Engine* e, int r, int pos0, int T) {
+    Rank& K = e->rk[r];
+    cudaGraphExec_t& gx = K.gmkv[T];
+    if (!gx) {
+        cudaGraph_t g;
+        CK(cudaStreamBeginCapture(K.st, cudaStreamCaptureModeThreadLocal));
+        rank_mtp(e, r, T, pos0, true, 0);
         CK(cudaStreamEndCapture(K.st, &g));
         CK(cudaGraphInstantiate(&gx, g, 0));
         CK(cudaGraphDestroy(g));
@@ -2996,6 +3079,7 @@ static void kv_fit_uni(Engine* e, int need, bool allow_lc = true) {
             for (auto& gx : K.gx) if (gx) { CK(cudaGraphExecDestroy(gx)); gx = nullptr; }
             for (auto& m : K.gv) for (auto& gx : m) if (gx) { CK(cudaGraphExecDestroy(gx)); gx = nullptr; }
             for (auto& m : K.gm) for (auto& gx : m) if (gx) { CK(cudaGraphExecDestroy(gx)); gx = nullptr; }
+            for (auto& gx : K.gmkv) if (gx) { CK(cudaGraphExecDestroy(gx)); gx = nullptr; }
         }
     });
     if (grow_lc) { e->u_nc_cur = nc_t; e->u_lognc_cur = lg_t; e->u_lc_mapped = true; }
@@ -3103,11 +3187,13 @@ static void kv_trim(Engine* e) {
                 for (auto& gx : K.gx) if (gx) { CK(cudaGraphExecDestroy(gx)); gx = nullptr; }
                 for (auto& m : K.gv) for (auto& gx : m) if (gx) { CK(cudaGraphExecDestroy(gx)); gx = nullptr; }
                 for (auto& m : K.gm) for (auto& gx : m) if (gx) { CK(cudaGraphExecDestroy(gx)); gx = nullptr; }
+                for (auto& gx : K.gmkv) if (gx) { CK(cudaGraphExecDestroy(gx)); gx = nullptr; }
             }
         });
         e->u_lc_mapped = false;
         e->u_nc_cur = 0;
         e->u_lognc_cur = 0;
+        e->u_lc_contig = 0;
         CK(cudaSetDevice(e->rk[0].dev));
         if (e->u_host_segs.size() > 1) {
             for (size_t s = 1; s < e->u_host_segs.size(); s++) {
@@ -3266,7 +3352,7 @@ int forward_embeds(Engine* e, const int* tokens, int T, const int* img_pos, cons
         const int p0 = e->pos;
         for (int r = 0; r < e->R; r++) *e->rk[r].hpos = p0;
         const bool ver = e->verify_next && n <= VMAX;
-        if (n <= (ver ? VMAX : 1) && !dump && !e->lent && env_i("M5_GRAPH", 1)) pool_run(e, [&](int r) { rank_decode_graph(e, r, p0, n); });
+        if (n <= (ver ? VMAX : 1) && !dump && !e->lent && e->graph_on) pool_run(e, [&](int r) { rank_decode_graph(e, r, p0, n); });
         else pool_run(e, [&](int r) { rank_forward(e, r, n, p0, dump, false, ver); });
         e->vrows = ver ? n : 0;
         e->vpos = p0;
@@ -3275,6 +3361,9 @@ int forward_embeds(Engine* e, const int* tokens, int T, const int* img_pos, cons
         if (dump) fclose(dump);
         e->pos += n;
         e->live_pos.store(e->pos, std::memory_order_release);
+        if (e->kv_uni && e->u_nc_cur > 0 && p0 <= e->u_lc_contig && e->pos <= e->u_nc_cur) {
+            e->u_lc_contig = std::max(e->u_lc_contig, e->pos);
+        }
         e->hlast_row = n - 1;
         if (e->mtp_pf && !ver) {
             // drafter KV, one slot behind the chunk: slot p = (token p+1, hidden p) for p = p0-1 .. p0+n-2 (slot p0-1 from the
@@ -3348,6 +3437,20 @@ int forward_embeds(Engine* e, const int* tokens, int T, const int* img_pos, cons
         }
     }
     if (e->verify_next) return 0;
+    // Update prompt-lookup token history (with unique negative sentinels on image slots so patches never false-match)
+    if (T > 0) {
+        if (n_img > 0 && img_pos) {
+            std::vector<int> htoks(tokens, tokens + T);
+            const int base_id = e->lk_hist.size() + 1;
+            for (int k = 0; k < n_img; k++) {
+                const int p = img_pos[k];
+                if (p >= 0 && p < T) htoks[p] = -(base_id + p);
+            }
+            e->lk_hist.add(htoks.data(), T);
+        } else {
+            e->lk_hist.add(tokens, T);
+        }
+    }
     best = row_argmax(e, 0);
     if (logits) memcpy(logits, e->h_logits, sizeof(float) * VOCAB);
     return best;
@@ -3364,6 +3467,9 @@ void reset(Engine* e) {
     e->pos = 0;
     e->live_pos.store(0, std::memory_order_release);
     e->hprev_pos = -1;
+    e->u_lc_contig = 0;
+    e->lk_hist.clear();
+    e->lk_adapt = {};
     kv_trim(e);
 }
 int position(Engine* e) { return e->pos; }
@@ -3477,8 +3583,10 @@ static int mtp_run_body(Engine* e, const int* toks, int T, int pos0, int hrow0, 
             const bf16* src = hrow0 >= 0 ? K.hfin + (size_t)hrow0 * D : K.mh + (size_t)(lastT - 1) * D;
             CK(cudaMemcpyAsync(K.hsrc, src, (size_t)T * D * 2, cudaMemcpyDeviceToDevice, K.st));
         }
-        if (ffn && T <= VMAX && !e->lent && env_i("M5_GRAPH", 1)) rank_mtp_graph(e, r, pos0, T);
-        else rank_mtp(e, r, T, pos0, false, ffn);
+        if (T <= VMAX && !e->lent && e->graph_on) {
+            if (ffn) rank_mtp_graph(e, r, pos0, T);
+            else rank_mtp_kv_graph(e, r, pos0, T);
+        } else rank_mtp(e, r, T, pos0, false, ffn);
     });
     if (!ffn) return -1;
     e->mtp_lastT = 1;  // the output row of a pass is row 0 (last row only)
@@ -3488,6 +3596,35 @@ static int mtp_run_body(Engine* e, const int* toks, int T, int pos0, int hrow0, 
 int mtp_pass(Engine* e, const int* toks, int T, int pos0, int hrow0) {
     if (!e->mtp || T < 1 || T > e->cfg.max_chunk || (hrow0 < 0 && T != 1)) return -1;
     return mtp_run(e, toks, T, pos0, hrow0, 1, false);
+}
+void mtp_kv_update(Engine* e, const int* toks, int T, int pos0, int hrow0) {
+    if (!e->mtp || T < 1 || T > e->cfg.max_chunk || (hrow0 < 0 && T != 1)) return;
+    mtp_run(e, toks, T, pos0, hrow0, 0, false);
+}
+void lookup_add(Engine* e, const int* toks, int n) {
+    if (!e || !toks || n <= 0) return;
+    e->lk_hist.add(toks, n);
+}
+int lookup_find(Engine* e, int max_drafts, int mmin, int hi, int* out_drafts, int* out_match_len) {
+    if (!e || !out_drafts || max_drafts <= 0 || !lkb::lk_allowed(e->lk_adapt)) return 0;
+    const auto m = e->lk_hist.find();
+    const int fol = e->lk_hist.follow(m);
+    const int n = lkb::lk_len(m.len, fol, mmin, max_drafts, hi, max_drafts);
+    if (n <= 0) return 0;
+    int valid = 0;
+    for (int i = 0; i < n; i++) {
+        const int tok = e->lk_hist.t[m.j + 1 + i];
+        if (tok < 0 || tok >= VOCAB) break;  // stop before any image sentinel
+        out_drafts[valid++] = tok;
+    }
+    if (out_match_len) *out_match_len = m.len;
+    return valid;
+}
+void lookup_after(Engine* e, bool was_lookup, int drafts, int emitted) {
+    if (!e) return;
+    static const int lk_off = env_i("M5_LK_OFF", 16);
+    static const int lk_offmax = env_i("M5_LK_OFFMAX", 256);
+    lkb::lk_after_step(e->lk_adapt, was_lookup, drafts, emitted, lk_off, lk_offmax);
 }
 int max_ctx(Engine* e) { return e->cfg.max_ctx; }
 int mtp_forward(Engine* e, const int* toks, int T, int pos0, int hrow0) {
@@ -3515,6 +3652,7 @@ void accept(Engine* e, int a) {
         });
         e->pos = e->vpos + a + 1;
         e->live_pos.store(e->pos, std::memory_order_release);
+        e->u_lc_contig = std::min(e->u_lc_contig, e->pos);
         e->hlast_row = a;
         e->hprev_pos = -1;
     }
@@ -3560,6 +3698,8 @@ void snapshot(Engine* e, int slot) {
     e->snap_pos[slot] = e->pos;
     if ((int)e->snap_hpos.size() <= slot) e->snap_hpos.resize(slot + 1, -1);
     e->snap_hpos[slot] = e->mtp && e->pos > 0 ? e->pos - 1 : -1;
+    if ((int)e->snap_hist.size() <= slot) e->snap_hist.resize(slot + 1);
+    e->snap_hist[slot] = e->lk_hist.t;
 }
 bool restore(Engine* e, int slot) {
     if (slot >= (int)e->snap_pos.size() || e->snap_pos[slot] < 0) return false;
@@ -3581,6 +3721,10 @@ bool restore(Engine* e, int slot) {
     e->live_pos.store(e->pos, std::memory_order_release);
     e->arch_last_src.store(1, std::memory_order_relaxed);
     e->hprev_pos = slot < (int)e->snap_hpos.size() ? e->snap_hpos[slot] : -1;
+    e->u_lc_contig = 0;
+    if (slot < (int)e->snap_hist.size()) e->lk_hist.set(e->snap_hist[slot].data(), (int)e->snap_hist[slot].size());
+    else e->lk_hist.clear();
+    e->lk_adapt = {};
     if (e->kv_uni) ukv_rewind(e, e->pos);
     return true;
 }
@@ -3802,6 +3946,7 @@ bool seq_load(Engine* e, const std::vector<uint8_t>& blob) {
     e->pos = pos;
     e->live_pos.store(pos, std::memory_order_release);
     e->hprev_pos = has_hp ? hdr.hprev_pos : -1;
+    e->u_lc_contig = 0;
     e->vrows = 0;
     e->ver_uncommitted = false;
     for (auto& sp : e->snap_pos) sp = -1;
@@ -3949,6 +4094,8 @@ int archive_restore_ex(Engine* e, const int* prompt, int n, bool allow_exact) {
             best_ram->last_s = m5_disk::wall_s();
             e->arch_loaded_ram.fetch_add(1, std::memory_order_relaxed);
             e->arch_last_src.store(2, std::memory_order_relaxed);
+            e->lk_hist.set(prompt, kr);
+            e->lk_adapt = {};
             return kr;
         }
     }
@@ -3960,6 +4107,8 @@ int archive_restore_ex(Engine* e, const int* prompt, int n, bool allow_exact) {
         if (e->disk.load_entry(best_disk, *blob) && seq_load(e, *blob)) {
             e->arch_loaded_disk.fetch_add(1, std::memory_order_relaxed);
             e->arch_last_src.store(3, std::memory_order_relaxed);
+            e->lk_hist.set(prompt, kd);
+            e->lk_adapt = {};
             if (e->arch_cap_gib > 0.0) arch_insert_ram(e, std::move(toks), std::move(blob), true);
             return kd;
         }
@@ -4081,6 +4230,57 @@ void set_copy_logits(Engine* e, bool on) {
         for (auto& m : K.gv) for (auto& g : m) if (g) { CK(cudaGraphExecDestroy(g)); g = nullptr; }
         for (auto& m : K.gm) for (auto& g : m) if (g) { CK(cudaGraphExecDestroy(g)); g = nullptr; }
     });
+}
+void set_graph_enabled(Engine* e, bool on) {
+    if (e) e->graph_on = on;
+}
+void set_cpu_skip(Engine* e, bool on) {
+    if (e) e->lane.cpu_skip.store(on ? 1 : 0, std::memory_order_relaxed);
+}
+void set_knob(Engine* e, const char* key, const char* val) {
+    if (!key || !val) return;
+    set_spec_knob(key, val);
+    if (!e) return;
+    admit_poll(e, true);
+    auto eq = [&](const char* k) { return strcmp(key, k) == 0; };
+    if (eq("M5_GRAPH")) e->graph_on = atoi(val) != 0;
+    else if (eq("M5_CPU_SKIP")) e->lane.cpu_skip.store(atoi(val) != 0 ? 1 : 0, std::memory_order_relaxed);
+    else if (eq("M5_CPU_FP32")) e->lane.use_fp32.store(atoi(val) != 0 ? 1 : 0, std::memory_order_relaxed);
+    else if (eq("M5_CPU_VERIFY")) e->lane.verify.store(atoi(val) != 0 ? 1 : 0, std::memory_order_relaxed);
+    else if (eq("M5_ADMIT_ASYNC")) e->admit_async = atoi(val) != 0;
+    else if (eq("M5_BG_BOUND")) e->bg_bound = atoi(val);
+    else if (eq("M5_MTP_FLOOR")) {
+        e->mtp_floor = atoi(val);
+        if (e->mtp_floor > 0 && e->nslots > 0) rebalance(e, e->mtp_floor, false);
+    } else if (eq("M5_REBAL_EVERY")) e->rebal_every = std::max(1, atoi(val));
+    else if (eq("M5_ADMIT_DECODE")) e->admit_decode = atoi(val);
+    else if (eq("M5_ADMIT_BG")) {
+        e->adm_bg = atoi(val) != 0;
+        if (e->adm_bg && !e->adm_th.joinable()) e->adm_th = std::thread(adm_main, e);
+    } else if (eq("M5_DUAL_EMA")) e->dual_ema = atoi(val) != 0;
+    else if (eq("M5_EMA_FAST")) e->ema_fast = (float)atof(val);
+    else if (eq("M5_EMA_SLOW")) e->ema_slow = (float)atof(val);
+    else if (eq("M5_EMA_WSLOW")) e->ema_wslow = (float)atof(val);
+    else if (eq("M5_DEMAND_BOOST")) e->demand_boost = (float)atof(val);
+    else if (eq("M5_ADMIT_PREFILL")) e->admit_prefill = atoi(val);
+    else if (eq("M5_PF_MIN_HIT")) e->pf_min_hit = atoi(val);
+    else if (eq("M5_PF_WEIGHT")) e->pf_weight = (float)atof(val);
+    else if (eq("M5_DEFER_VER")) e->lane.deferred_ver.store(atoi(val) != 0 ? 1 : 0, std::memory_order_relaxed);
+    else if (eq("M5_REBAL_DECAY")) e->rebal_decay = (float)atof(val);
+    else if (eq("M5_REBAL_HYST")) e->hyst = (float)atof(val);
+    else if (eq("M5_MTP_COUNT_W")) e->mtp_cw = (float)atof(val);
+    else if (eq("M5_GDP_CHUNK")) e->gdp_chunk = atoi(val) != 0;
+    else if (eq("M5_MTP_WIN") || eq("M5_AR_CPU")) {
+        if (eq("M5_MTP_WIN")) e->mtp_win = atoi(val) != 0;
+        else e->ar_cpu = atoi(val);
+        pool_run(e, [&](int r) {
+            Rank& K = e->rk[r];
+            for (auto& g : K.gx) if (g) { CK(cudaGraphExecDestroy(g)); g = nullptr; }
+            for (auto& m : K.gv) for (auto& g : m) if (g) { CK(cudaGraphExecDestroy(g)); g = nullptr; }
+            for (auto& m : K.gm) for (auto& g : m) if (g) { CK(cudaGraphExecDestroy(g)); g = nullptr; }
+            for (auto& g : K.gmkv) if (g) { CK(cudaGraphExecDestroy(g)); g = nullptr; }
+        });
+    }
 }
 void reload_knobs(Engine* e) {
     admit_poll(e, true);

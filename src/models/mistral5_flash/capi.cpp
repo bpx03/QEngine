@@ -87,6 +87,17 @@ int m5c_spec_begin(void* h, float temperature, float top_p, float min_p, unsigne
     c.tau = tau;
     return m5::spec_begin((m5::Engine*)h, c);
 }
+int m5c_spec_begin_k(void* h, float temperature, float top_p, int top_k, float min_p, unsigned long long seed, int kmax, float tau) {
+    m5::SpecCfg c;
+    c.temperature = temperature;
+    c.top_p = top_p;
+    c.top_k = top_k;
+    c.min_p = min_p;
+    c.seed = seed;
+    c.kmax = kmax;
+    c.tau = tau;
+    return m5::spec_begin((m5::Engine*)h, c);
+}
 int m5c_spec_step(void* h, int* out) { return m5::spec_step((m5::Engine*)h, out); }
 void m5c_spec_stats(void* h, long long* s) { m5::spec_stats((m5::Engine*)h, s, s + 1, s + 2); }
 const char* m5c_stats(void* h) {
