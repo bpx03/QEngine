@@ -141,13 +141,14 @@ RUN grep -vE '^torch==' requirements.txt > /tmp/req-core.txt \
     && grep -vE '^(torch|torchvision)==' requirements-dev.txt | sed 's#^-r requirements.txt#-r /tmp/req-core.txt#' \
        > /tmp/req-dev.txt \
     && pip install -r /tmp/req-dev.txt
+# (server: ctest runs mistral5_cards_lib, which asks the server for the library of 2, 3 and 4 cards)
 COPY tests ./tests
+COPY server ./server
 RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache \
     cmake -S . -B build \
     && T=$(ctest --test-dir build -N | sed -n 's/^ *Test *#[0-9]*: //p' | grep -vxE 'vmm_range_unit|d8_unit') \
     && cmake --build build --target $T \
     && ctest --test-dir build -E '^(vmm_range_unit|d8_unit)$' --output-on-failure
-COPY server ./server
 COPY tools/qformats ./tools/qformats
 COPY tools/qengine_convert.py tools/import_checkpoint.py ./tools/
 COPY tools/dsv4/gguf_set.py ./tools/dsv4/
