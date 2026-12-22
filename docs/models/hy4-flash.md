@@ -168,16 +168,17 @@ ctest --test-dir build_hy4 -R '^(hy4_topo_unit|hy4_isa_audit|kv_disk_unit)$' --o
 
 Measured on **4× NVIDIA GeForce RTX 3090** (24 GB, 290 W cap, PCIe Gen4 x16, **no-P2P** VMware), **1× AMD EPYC 7R13** (dedicated `16C/32T` across 6 CCDs, 8-channel DDR4-3200), `1M` context, `HY4_KV=ram` (`4M` pool), `--engram-ram 1`, Vision ON (CPU), Thinking ON (`--think 1 --reasoning-effort high --thinking-budget 0`), **`Hy4-Flash-W8A16-EngramINT8`**:
 
-- **Startup & Engram preload:** `60.24 GiB` INT8 Engram preloaded in **`18.8 s`** (`3,288 MB/s`, 38.6× faster than single-threaded mmap); full server ready in `~128–135 s`.
-- **[`club-3090`](https://github.com/noonghunna/club-3090) `bench.sh` (Thinking ON):** Narrative **`69.86 tok/s`** (peak `77.89`, TTFT `40 ms`) · Code **`77.89 tok/s`** (peak `82.47`, TTFT `42 ms`) · 10K PP **`951.1 tok/s`** / decode **`52.23 tok/s`** · 90K PP **`991.4 tok/s`** (warm `1,042.0`) / decode **`52.15 tok/s`** · `0.0%` client/engine divergence · `0 B` swap.
+- **Startup & Engram preload:** `60.24 GiB` INT8 Engram preloaded in **`18.8 s`** (`3,275–3,288 MB/s`, 38.6× faster than single-threaded mmap); full server ready in `~96–130 s`.
+- **[`club-3090`](https://github.com/noonghunna/club-3090) `bench.sh` (`v2.6.1`, Thinking ON):** Narrative **`72.44 tok/s`** (peak `76.65`, TTFT `40 ms`) · Code **`79.36 tok/s`** (peak `85.33`, TTFT `41 ms`) · 10K PP **`947.2 tok/s`** / decode **`52.56 tok/s`** · 90K PP **`1,040.6 tok/s`** / decode **`55.34 tok/s`** · `0 B` swap.
 - **602K Long-Context Prefill (synthetic, 4× RTX 3090):** **`921.0 tok/s` avg** (`772 tok/s` at 600K, `+40%`), `50.23 tok/s` decode at 600K.
-- **Full 7-Domain Extra Quality Suite (`hy4_v240_opt12`, Thinking ON, `--reasoning-effort high --thinking-budget 0`, 350 reqs, `910k` tokens generated, `61.19 tok/s` avg engine decode, `0` errors, `0` empty replies, `0 B` swap):**
+- **Full 7-Domain Quality Suite via [`local-llm-quality-pack`](https://github.com/dgaglioni/local-llm-quality-pack) (Thinking ON, `--reasoning-effort high --thinking-budget 0`, 350 reqs, `910k` tokens generated, `61.19 tok/s` avg engine decode, `0` errors, `0` empty replies, `0 B` swap):**
   - **`140/169` (82.8%)** in `15,540 s` *(up from `135/169 (79.9%)` in `19,863 s` before Option 1+2 + dual pool-race fixes: **+5 tasks / +2.9 pp** and **-21.8% wall time**, matching GLM-5.3-Flash's `140/169`)*:
     - [LiveCodeBench v6](https://github.com/LiveCodeBench/LiveCodeBench): **`29/30` (96.7%)** (`p@1=29, p@3=30`, `-33.3%` wall time)
     - [llm-devops-benchmark](https://github.com/miguelcallejasp/llm-devops-benchmark): **`37/44` (84.1%)** (`shell_agent 6/6`) + **`8/8` (100.0%)**
     - [llm-security-benchmark](https://github.com/rapticore/llm-security-benchmark) + [PinchBench](https://github.com/pinchbench/skill) forensics: **`22/37` (59.5%)**, mean `0.728`
-    - [PeeringLLM-Bench](https://github.com/PeeringLLM-Bench/PeeringLLM-Bench) + NetOps: **`18/18` (100.0%)**, mean `0.982`
+    - [PeeringLLM-Bench](https://github.com/PeeringLLM-Bench/PeeringLLM-Bench) + [NetOps](https://github.com/dgaglioni/local-llm-quality-pack): **`18/18` (100.0%)**, mean `0.982`
     - [PinchBench](https://github.com/pinchbench/skill) Agent: **`8/10` (80.0%)**, mean `0.857`
-    - [WritingBench](https://github.com/X-PLUG/WritingBench) + PinchBench Docs: **`10/12` (83.3%)**, mean `0.920`
-    - WebSearch: **`8/10` (80.0%)**, mean `0.933`
+    - [WritingBench](https://github.com/X-PLUG/WritingBench) + [PinchBench](https://github.com/pinchbench/skill) Docs: **`10/12` (83.3%)**, mean `0.920`
+    - [Multi-hop WebSearch](https://github.com/dgaglioni/local-llm-quality-pack): **`8/10` (80.0%)**, mean `0.933`
+  - All 7 domains can be reproduced end-to-end against any local OpenAI-compatible server using the unified runner in [`dgaglioni/local-llm-quality-pack`](https://github.com/dgaglioni/local-llm-quality-pack).
 - **[`club-3090`](https://github.com/noonghunna/club-3090) Official 8-Pack (Thinking ON):** **`128/150` (85.3%)** p@1 / **`134/150` (89.3%)** p@3 *(Full-W8A16 ties at `129/150` p@1 / `134/150` p@3)*
