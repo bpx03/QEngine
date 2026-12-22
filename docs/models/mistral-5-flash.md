@@ -59,7 +59,7 @@ server/run.sh 8080 --model models/NemoChonk-Flash-422B-A24B-Preview \
   --vision 1 --archive-gib 32 --disk-cache /path/to/kvcache --disk-cache-gb 200 --persist-idle 15
 ```
 
-## Measured performance (4× RTX 3090, no P2P, EPYC 32C DDR4)
+## Measured performance (4× RTX 3090, no P2P, EPYC 16C/32T DDR4)
 
 - **Decode (`m5flash_run` 4-prompt greedy sweep, 796 tok, `M5_W2_COL=1`):**
   - Plain (`k=0`): **79.4–81.6 tok/s** (CPU lane effective BW **127–138 GB/s**, up `+28%` from `107 GB/s` row-major)
