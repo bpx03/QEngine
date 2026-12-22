@@ -308,6 +308,25 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_events_test.py AND NOT WIN3
   endif()
 endif()
 
+# Hy4-flash synthetic CPU topology + INT16/FP32 lane parity + objdump baseline ISA gate (no GPU required)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/hy4_topo_unit.cpp AND
+   EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/src/models/hy4/tier_lane.cpp AND NOT WIN32)
+  find_package(Threads REQUIRED)
+  add_executable(hy4_topo_unit tests/hy4_topo_unit.cpp src/models/hy4/tier_lane.cpp)
+  target_include_directories(hy4_topo_unit PRIVATE src)
+  target_compile_options(hy4_topo_unit PRIVATE -O3 -mtune=generic)
+  target_link_libraries(hy4_topo_unit PRIVATE Threads::Threads)
+  add_test(NAME hy4_topo_unit COMMAND hy4_topo_unit)
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hy4_isa.py)
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_FOUND)
+      add_test(NAME hy4_isa_audit COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_hy4_isa.py
+               --build-dir ${CMAKE_BINARY_DIR})
+      add_custom_target(hy4_isa_audit DEPENDS hy4_topo_unit)
+    endif()
+  endif()
+endif()
+
 # [dyn-slots-r3fix] (dyn_slots_r3_review L9) qe_vmm::Range on a real card (src/common/memory_vmm.h); exit 77 = skipped without a CUDA card.
 # Not on Windows (the 2.1 Windows build stays as it was; lazy slot memory is off there)
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/vmm_range_unit.cpp AND NOT WIN32)

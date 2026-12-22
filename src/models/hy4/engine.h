@@ -532,6 +532,10 @@ int engine_max_ctx(Engine* E);
 // [hy4-p4] whether active DSA KV lives in pinned mapped host RAM and total KV token capacity
 bool engine_kv_in_ram(const Engine* E);
 long long engine_kv_pool_tokens(const Engine* E);
+// [hy4-vmm] dynamic VRAM lending for on-demand CUDA vision (nbytes > 0 borrows tail dpool pages; <= 0 returns them)
+long long engine_vram_lend(Engine* E, int dev, long long nbytes);
+size_t engine_vram_lent(const Engine* E);
+bool engine_needs_vmm_grow(const Engine* E, int need_pos);
 // [hy4-vision] one-shot multimodal embeddings (bf16 [n_emb][D]) + interleaved 3D M-RoPE [n_rope][3] + post-image delta
 // consumed by the next prefill() call (cleared automatically on exit or abort).
 void set_mm(Engine* E, const uint16_t* emb, int n_emb, const int* rope3, int n_rope, int rope_delta);

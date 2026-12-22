@@ -138,6 +138,10 @@ class Hy4CLib:
             L.hy4_set_mm.restype = None
             L.hy4_set_mm.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
                                      ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+        self.has_vram_lend = hasattr(L, "hy4_vram_lend")
+        if self.has_vram_lend:
+            L.hy4_vram_lend.restype = ctypes.c_longlong
+            L.hy4_vram_lend.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_longlong]
         self._mm_refs = None
         self.h = L.hy4_create(args.encode())
         if not self.h:
@@ -321,6 +325,11 @@ class Hy4CLib:
     def set_next(self, t):
         return self.L.hy4_set_next(self.h, int(t))
 
+    def vram_lend(self, dev, nbytes):
+        if not self.has_vram_lend:
+            return None
+        return int(self.L.hy4_vram_lend(self.h, int(dev), int(nbytes)))
+
 
 def _parse_tok_env(v, default):
     if not v:
@@ -378,8 +387,10 @@ def hy4_engine_args(a):
             args += " --disk-eager 1"
     ea = getattr(a, "engine_args", "") or ""
     vdev = str(getattr(a, "vision_device", "") or "cpu")
-    if getattr(a, "vision", 0) and not vdev.startswith("cpu") and "--reserve-gb" not in ea:
-        # Leave headroom on the vision GPU for PyTorch ViT activations up to 4K (3840x2160)
+    ondemand = os.environ.get("QE_VISION_ONDEMAND", "1").strip() != "0"
+    if getattr(a, "vision", 0) and not vdev.startswith("cpu") and not ondemand and "--reserve-gb" not in ea:
+        # Resident CUDA vision mode (QE_VISION_ONDEMAND=0): reserve static headroom up to 4K;
+        # default on-demand mode borrows dpool VMM tail pages per image with zero permanent MoE slot loss.
         args += " --reserve-gb 1.5"
     if ea:
         args += " " + ea
@@ -557,6 +568,9 @@ class Hy4Engine(SteeringMixin):
 
     def disk_flush(self, seconds):
         return self.c.disk_flush(seconds)
+
+    def vram_lend(self, dev, nbytes):
+        return self.c.vram_lend(dev, nbytes)
 
     def num_disk_archives(self):
         return self.c.disk_info()[0]

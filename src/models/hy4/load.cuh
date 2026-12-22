@@ -193,33 +193,52 @@ Engine* create(const Options& opt) {
     }
 
     // 5. Parallel per-rank initialization: streams, workspaces, non-expert weights, KV/indexer, head
-    // Probe CUDA VMM support across all ranks for lazy DSA indexer cache (W.x_ik) + shrinkable dpool tail
+    // Probe CUDA VMM support across all ranks for lazy DSA indexer cache (W.x_ik),
+    // lazy VRAM-resident DSA KV (W.kvw when --kv-ram vram), and shrinkable dpool tail (context + vision lend)
     {
-        const bool want_vmm = !(getenv("HY4_XIK_VMM") && atoi(getenv("HY4_XIK_VMM")) == 0);
+        const bool want_xik_vmm = !(getenv("HY4_XIK_VMM") && atoi(getenv("HY4_XIK_VMM")) == 0);
+        const bool want_kv_vmm = !(getenv("HY4_KV_VMM") && atoi(getenv("HY4_KV_VMM")) == 0);
         size_t max_gran = 0;
-        bool all_ok = want_vmm;
+        bool all_ok = true;
         for (int r = 0; r < ngpu && all_ok; r++) {
             size_t g = 0;
             DCK(cudaSetDevice(E->plan.r[r].dev));
             if (!hy4_vmm_supported(E->plan.r[r].dev, &g)) all_ok = false;
             else max_gran = std::max(max_gran, g);
         }
-        const size_t ik_rows = (size_t)(E->o.maxctx + ICR - 1) / ICR;
-        const size_t ik_raw_bytes = ik_rows * IDIM * 2;
-        if (all_ok && max_gran > 0 && ik_raw_bytes > max_gran) {
-            int base_ctx = 32768;
-            if (const char* bc = getenv("HY4_XIK_BASE_CTX"); bc && *bc)
-                base_ctx = std::clamp(atoi(bc), 4096, E->o.maxctx);
-            const size_t base_rows = (size_t)(std::min(base_ctx, E->o.maxctx) + ICR - 1) / ICR;
-            E->xik_vmm_on = true;
+        if (all_ok && max_gran > 0) {
             E->vmm_gran = max_gran;
-            E->x_ik_cap_bytes = vmm_up(ik_raw_bytes, max_gran);
-            E->x_ik_base_bytes = std::min(E->x_ik_cap_bytes, vmm_up(base_rows * IDIM * 2, max_gran));
-            E->x_ik_mapped_bytes = E->x_ik_base_bytes;
-            E->x_ik_mapped_groups = (int)(E->x_ik_base_bytes / ((size_t)IDIM * 2));
-            logf_("hy4-tp: lazy CUDA VMM for DSA x_ik ON (base %.0f MiB / cap %.0f MiB per layer, gran %.0f MiB, covers %dK ctx before grow)\n",
-                  E->x_ik_base_bytes / 1048576.0, E->x_ik_cap_bytes / 1048576.0, max_gran / 1048576.0,
-                  (E->x_ik_mapped_groups * ICR) / 1024);
+            const size_t ik_rows = (size_t)(E->o.maxctx + ICR - 1) / ICR;
+            const size_t ik_raw_bytes = ik_rows * IDIM * 2;
+            if (want_xik_vmm && ik_raw_bytes > max_gran) {
+                int base_ctx = 32768;
+                if (const char* bc = getenv("HY4_XIK_BASE_CTX"); bc && *bc)
+                    base_ctx = std::clamp(atoi(bc), 4096, E->o.maxctx);
+                const size_t base_rows = (size_t)(std::min(base_ctx, E->o.maxctx) + ICR - 1) / ICR;
+                E->xik_vmm_on = true;
+                E->x_ik_cap_bytes = vmm_up(ik_raw_bytes, max_gran);
+                E->x_ik_base_bytes = std::min(E->x_ik_cap_bytes, vmm_up(base_rows * IDIM * 2, max_gran));
+                E->x_ik_mapped_bytes = E->x_ik_base_bytes;
+                E->x_ik_mapped_groups = (int)(E->x_ik_base_bytes / ((size_t)IDIM * 2));
+                logf_("hy4-tp: lazy CUDA VMM for DSA x_ik ON (base %.0f MiB / cap %.0f MiB per layer, gran %.0f MiB, covers %dK ctx before grow)\n",
+                      E->x_ik_base_bytes / 1048576.0, E->x_ik_cap_bytes / 1048576.0, max_gran / 1048576.0,
+                      (E->x_ik_mapped_groups * ICR) / 1024);
+            }
+            const size_t kvw_raw_bytes = (size_t)E->o.maxctx * KVW * 2;
+            if (!E->kv_in_ram && want_kv_vmm && kvw_raw_bytes > max_gran) {
+                int kv_base_ctx = 8192;
+                if (const char* kb = getenv("HY4_KV_BASE_CTX"); kb && *kb)
+                    kv_base_ctx = std::clamp(atoi(kb), 2048, E->o.maxctx);
+                E->kv_vmm_on = true;
+                E->kvw_cap_bytes = vmm_up(kvw_raw_bytes, max_gran);
+                E->kvw_base_bytes = std::min(E->kvw_cap_bytes,
+                                             vmm_up((size_t)std::min(kv_base_ctx, E->o.maxctx) * KVW * 2, max_gran));
+                E->kvw_mapped_bytes = E->kvw_base_bytes;
+                E->kvw_mapped_toks = (int)(E->kvw_base_bytes / ((size_t)KVW * 2));
+                logf_("hy4-tp: lazy CUDA VMM for VRAM DSA KV ON (base %.0f MiB / cap %.0f MiB per layer, gran %.0f MiB, covers %dK ctx before grow)\n",
+                      E->kvw_base_bytes / 1048576.0, E->kvw_cap_bytes / 1048576.0, max_gran / 1048576.0,
+                      E->kvw_mapped_toks / 1024);
+            }
         }
     }
 
@@ -555,6 +574,14 @@ Engine* create(const Options& opt) {
             } else if (E->kv_in_ram) {
                 W.kmask = -1;
                 DCK(cudaHostGetDevicePointer((void**)&W.d_kvw_host, E->h_kvw[l], 0));
+            } else if (E->kv_vmm_on) {
+                W.kmask = -1;
+                DCHECK(vr_reserve(W.kvw_vmm, E->kvw_cap_bytes, c.dev, MT_KV, E->vmm_gran),
+                       "hy4-tp: kvw VMM reserve failed layer %d rank %d", l, rank);
+                for (size_t off = 0; off < E->kvw_base_bytes; off += E->vmm_gran) {
+                    vr_grow(W.kvw_vmm, std::min(E->vmm_gran, E->kvw_base_bytes - off), c.st);
+                }
+                W.kvw = (bf16*)(uintptr_t)W.kvw_vmm.va;
             } else {
                 W.kmask = -1;
                 W.kvw = (bf16*)dmalloc((size_t)E->o.maxctx * KVW * 2);
@@ -696,6 +723,9 @@ Engine* create(const Options& opt) {
         const char* lce = getenv("HY4_LOAD_CHE");
         const int load_ch = std::max(1, (lce && *lce) ? atoi(lce) : 8);
         const size_t delta_xik = E->xik_vmm_on ? (E->x_ik_cap_bytes - E->x_ik_base_bytes) : 0;
+        const size_t delta_kvw = E->kv_vmm_on ? (E->kvw_cap_bytes - E->kvw_base_bytes) : 0;
+        int n_dsa_total = 0;
+        for (int l = 0; l < NL; l++) if (is_dsa(l)) n_dsa_total++;
         bool fits_all = (E->o.dyn != 0);
         std::vector<size_t> avail_pre(ngpu, 0);
         int min_pre_slots = (NL - 1) * NE;
@@ -707,8 +737,8 @@ Engine* create(const Options& opt) {
             const size_t load_need = (size_t)(2 * load_ch + 2) * slb + (size_t)64 * 1024 * 1024;
             const size_t mmu_est = std::max(load_need, (size_t)(NL - 1) * (size_t)NE * slb / 384);
             const size_t reserve_all = std::max(load_need, (size_t)(tp_res_gb * 1e9));
-            const size_t xik_need = (size_t)E->R[r].owned_dsa_n * delta_xik;
-            const size_t need_all = (size_t)(NL - 1) * (size_t)NE * slb + E->R[r].pf_ws_bytes + xik_need + reserve_all;
+            const size_t vmm_need = (size_t)E->R[r].owned_dsa_n * delta_xik + (size_t)n_dsa_total * delta_kvw;
+            const size_t need_all = (size_t)(NL - 1) * (size_t)NE * slb + E->R[r].pf_ws_bytes + vmm_need + reserve_all;
             if (free_b < need_all) fits_all = false;
             const size_t reserve_hyb = (size_t)(tp_res_gb * 1e9) + mmu_est;
             avail_pre[r] = free_b > reserve_hyb ? free_b - reserve_hyb : 0;
@@ -1017,6 +1047,7 @@ Engine* create(const Options& opt) {
         // os_res < 0 selects automatic reservation from physical core count P (4 if P>=28, 2 if P>=12, else 1).
         int os_res = -1;
         if (const char* s = getenv("HY4_OS_CPUS"); s && *s) os_res = std::max(0, atoi(s));
+        else if (const char* s2 = getenv("HY4_OS_CORES"); s2 && *s2) os_res = std::max(0, atoi(s2));
         int req_th = E->o.cpu_threads;
         if (const char* s = getenv("HY4_CPU_THREADS"); s && *s) req_th = std::max(0, atoi(s));
         E->cpu_map = build_cpu_core_map(ngpu, req_th, os_res);
@@ -1097,10 +1128,11 @@ Engine* create(const Options& opt) {
 void print_memory(Engine* E) {
     if (!E) return;
     const int act_per_l = E->active_pool_slots / (NL - 1);
+    const char* vmm_tag = (E->xik_vmm_on && E->kv_vmm_on) ? ", VMM x_ik+kvw"
+                        : (E->xik_vmm_on ? ", VMM x_ik" : (E->kv_vmm_on ? ", VMM kvw" : ""));
     logf_("hy4-tp memory summary (TP=%d, %s, ctx=%d, kv=%s, Q8 slots=%d/%d per layer%s):\n",
           E->plan.ngpu, E->plan.p2p ? "P2P" : "no-P2P", E->o.maxctx,
-          E->kv_in_ram ? "host-RAM" : "VRAM", act_per_l, NE,
-          E->xik_vmm_on ? ", VMM x_ik" : "");
+          E->kv_in_ram ? "host-RAM" : "VRAM", act_per_l, NE, vmm_tag);
     for (int r = 0; r < E->plan.ngpu; r++) {
         const int dev = E->R[r].dev;
         DCK(cudaSetDevice(dev));
@@ -1243,7 +1275,8 @@ void destroy(Engine* E) {
             if (W.e_dstage) cudaFree(W.e_dstage);
             if (W.e_dsstage) cudaFree(W.e_dsstage);
             if (W.e_dlive) cudaFree(W.e_dlive);
-            if (W.kvw) cudaFree(W.kvw);
+            if (W.kvw_vmm.reserved > 0) vr_destroy(W.kvw_vmm);
+            else if (W.kvw) cudaFree(W.kvw);
             if (c.ev_adm[l]) cudaEventDestroy(c.ev_adm[l]);
         }
         if (c.dpool_vmm.reserved > 0) vr_destroy(c.dpool_vmm);

@@ -29,6 +29,9 @@
 namespace hy4 {
 
 bool cpu_has_avx2_fma_f16c() {
+    if (const char* isa = getenv("HY4_CPU_ISA"); isa && *isa) {
+        if (strcmp(isa, "scalar") == 0 || strcmp(isa, "none") == 0 || strcmp(isa, "0") == 0) return false;
+    }
 #if HY4_HAVE_X86_AVX2_TARGET
     static const bool ok = [] {
         __builtin_cpu_init();

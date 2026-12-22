@@ -146,7 +146,8 @@ static void verify_pool_integrity(Engine* E, const char* tag) {
     logf_("POOL_CHK [%s] summary: struct_errs=%d dslot_mis=%d byte_mis=%d\n", tag, errs, dslot_mis, byte_mis);
 }
 
-// Reclaim borrowed slots in global range [lo .. hi) on host (caller updates device d_dslot).
+// Reclaim dynamic slots in global range [lo .. hi) on host (caller updates device d_dslot).
+// Static prior-pinned slots [0 .. static_slots_total) occupy j < D_.n_static and are never touched.
 static bool evict_slot_range_host(Engine* E, int lo, int hi, bool evicted_layer[NL]) {
     for (int l = 0; l < NL; l++) evicted_layer[l] = false;
     if (E->total_pool_slots <= 0 || E->all_vram || lo >= hi) return false;
@@ -154,7 +155,7 @@ static bool evict_slot_range_host(Engine* E, int lo, int hi, bool evicted_layer[
     bool any = false;
     for (int l = 1; l < NL; l++) {
         DynLayer& D_ = E->dyn[l];
-        for (int j = D_.base_slots; j < D_.nslots; j++) {
+        for (int j = D_.n_static; j < D_.nslots; j++) {
             const int gs = D_.slot_ids[j];
             if (gs < lo || gs >= hi) continue;
             const int ve = D_.dyn_e[j];
@@ -221,22 +222,73 @@ struct PrefillWsGuard {
     ~PrefillWsGuard() { pf_ws_release(E); }
 };
 
-// Grow lazy CUDA VMM backing for W.x_ik to cover positions [0..need_pos), shrinking c.dpool_vmm tail 1:1 if needed.
-static void ensure_x_ik_capacity(Engine* E, int need_pos) {
-    if (!E->xik_vmm_on || need_pos <= 0) return;
-    const int capped = std::min(need_pos, E->o.maxctx);
-    const size_t need_groups = (size_t)(capped + ICR - 1) / ICR;
-    const size_t target_b = std::min(E->x_ik_cap_bytes,
-                                     std::max(E->x_ik_base_bytes, vmm_up(need_groups * IDIM * 2, E->vmm_gran)));
-    if (target_b <= E->x_ik_mapped_bytes) return;
+static int recompute_active_pool_slots(const Engine* E) {
+    if (!E->dpool_vmm_on) return E->active_pool_slots;
+    int act = E->max_pool_slots;
+    for (int r = 0; r < E->plan.ngpu; r++) {
+        const RankState& cr = E->R[r];
+        act = std::min(act, (int)(cr.dpool_vmm.mapped / cr.rp.sl_bytes));
+    }
+    return act;
+}
 
-    const size_t delta_b = target_b - E->x_ik_mapped_bytes;
+static int count_dsa_layers() {
+    int n = 0;
+    for (int l = 0; l < NL; l++) if (is_dsa(l)) n++;
+    return n;
+}
+
+bool engine_needs_vmm_grow(const Engine* E, int need_pos) {
+    if (!E || need_pos <= 0) return false;
+    const int capped = std::min(need_pos, E->o.maxctx);
+    if (E->xik_vmm_on) {
+        const size_t need_groups = (size_t)(capped + ICR - 1) / ICR;
+        const size_t target_xik = std::min(E->x_ik_cap_bytes,
+                                           std::max(E->x_ik_base_bytes, vmm_up(need_groups * IDIM * 2, E->vmm_gran)));
+        if (target_xik > E->x_ik_mapped_bytes) return true;
+    }
+    if (E->kv_vmm_on) {
+        const size_t target_kvw = std::min(E->kvw_cap_bytes,
+                                           std::max(E->kvw_base_bytes, vmm_up((size_t)capped * KVW * 2, E->vmm_gran)));
+        if (target_kvw > E->kvw_mapped_bytes) return true;
+    }
+    return false;
+}
+
+size_t engine_vram_lent(const Engine* E) {
+    if (!E) return 0;
+    size_t tot = 0;
+    for (int r = 0; r < E->plan.ngpu && r < (int)E->R.size(); r++) tot += E->R[r].vram_lent_bytes;
+    return tot;
+}
+
+// Grow lazy CUDA VMM backing for W.x_ik and/or VRAM-resident W.kvw to cover positions [0..need_pos),
+// shrinking c.dpool_vmm tail 1:1 if needed.
+static void ensure_x_ik_capacity(Engine* E, int need_pos) {
+    if ((!E->xik_vmm_on && !E->kv_vmm_on) || need_pos <= 0) return;
+    const int capped = std::min(need_pos, E->o.maxctx);
+    size_t target_xik = E->x_ik_mapped_bytes;
+    if (E->xik_vmm_on) {
+        const size_t need_groups = (size_t)(capped + ICR - 1) / ICR;
+        target_xik = std::min(E->x_ik_cap_bytes,
+                              std::max(E->x_ik_base_bytes, vmm_up(need_groups * IDIM * 2, E->vmm_gran)));
+    }
+    size_t target_kvw = E->kvw_mapped_bytes;
+    if (E->kv_vmm_on) {
+        target_kvw = std::min(E->kvw_cap_bytes,
+                              std::max(E->kvw_base_bytes, vmm_up((size_t)capped * KVW * 2, E->vmm_gran)));
+    }
+    const size_t delta_xik = (target_xik > E->x_ik_mapped_bytes) ? (target_xik - E->x_ik_mapped_bytes) : 0;
+    const size_t delta_kvw = (target_kvw > E->kvw_mapped_bytes) ? (target_kvw - E->kvw_mapped_bytes) : 0;
+    if (delta_xik == 0 && delta_kvw == 0) return;
+
     const int ngpu = E->plan.ngpu;
+    const int n_dsa_total = count_dsa_layers();
     if (E->dpool_vmm_on) {
         int new_active = E->active_pool_slots;
         for (int r = 0; r < ngpu; r++) {
             const RankState& cr = E->R[r];
-            const size_t shrink_b = (size_t)cr.owned_dsa_n * delta_b;
+            const size_t shrink_b = (size_t)cr.owned_dsa_n * delta_xik + (size_t)n_dsa_total * delta_kvw;
             const size_t rem_b = (cr.dpool_vmm.mapped > shrink_b) ? (cr.dpool_vmm.mapped - shrink_b) : 0;
             new_active = std::min(new_active, (int)(rem_b / cr.rp.sl_bytes));
         }
@@ -250,7 +302,7 @@ static void ensure_x_ik_capacity(Engine* E, int need_pos) {
         }
         E->pool.run([&](int rank) {
             RankState& c = E->R[rank];
-            size_t rem = (size_t)c.owned_dsa_n * delta_b;
+            size_t rem = (size_t)c.owned_dsa_n * delta_xik + (size_t)n_dsa_total * delta_kvw;
             while (rem > 0) {
                 DCHECK(!c.dpool_vmm.hsz.empty() && c.dpool_vmm.hsz.back() <= rem,
                        "ensure_x_ik_capacity: dpool VMM chunk mismatch rank %d rem=%zu", rank, rem);
@@ -263,43 +315,158 @@ static void ensure_x_ik_capacity(Engine* E, int need_pos) {
     E->pool.run([&](int rank) {
         RankState& c = E->R[rank];
         for (int l = 0; l < NL; l++) {
-            if (!is_dsa(l) || E->plan.idx_owner[l] != rank) continue;
+            if (!is_dsa(l)) continue;
             RankLayer& W = c.L[l];
-            while (W.x_ik_vmm.mapped < target_b) {
-                const size_t step = std::min(E->vmm_gran, target_b - W.x_ik_vmm.mapped);
-                vr_grow(W.x_ik_vmm, step, c.st);
+            if (delta_xik > 0 && E->plan.idx_owner[l] == rank) {
+                while (W.x_ik_vmm.mapped < target_xik) {
+                    const size_t step = std::min(E->vmm_gran, target_xik - W.x_ik_vmm.mapped);
+                    vr_grow(W.x_ik_vmm, step, c.st);
+                }
+            }
+            if (delta_kvw > 0) {
+                while (W.kvw_vmm.mapped < target_kvw) {
+                    const size_t step = std::min(E->vmm_gran, target_kvw - W.kvw_vmm.mapped);
+                    vr_grow(W.kvw_vmm, step, c.st);
+                }
             }
         }
         DCK(cudaStreamSynchronize(c.st));
     });
-    E->x_ik_mapped_bytes = target_b;
-    E->x_ik_mapped_groups = (int)(target_b / ((size_t)IDIM * 2));
-    logf_("hy4-tp: x_ik VMM grew -> %dK ctx (%.0f/%.0f MiB/layer, pool %d/%d slots active)\n",
-          (E->x_ik_mapped_groups * ICR) / 1024, target_b / 1048576.0, E->x_ik_cap_bytes / 1048576.0,
-          E->active_pool_slots, E->max_pool_slots);
+    if (delta_xik > 0) {
+        E->x_ik_mapped_bytes = target_xik;
+        E->x_ik_mapped_groups = (int)(target_xik / ((size_t)IDIM * 2));
+        logf_("hy4-tp: x_ik VMM grew -> %dK ctx (%.0f/%.0f MiB/layer, pool %d/%d slots active)\n",
+              (E->x_ik_mapped_groups * ICR) / 1024, target_xik / 1048576.0, E->x_ik_cap_bytes / 1048576.0,
+              E->active_pool_slots, E->max_pool_slots);
+    }
+    if (delta_kvw > 0) {
+        E->kvw_mapped_bytes = target_kvw;
+        E->kvw_mapped_toks = (int)(target_kvw / ((size_t)KVW * 2));
+        logf_("hy4-tp: kvw VMM grew -> %dK ctx (%.0f/%.0f MiB/layer, pool %d/%d slots active)\n",
+              E->kvw_mapped_toks / 1024, target_kvw / 1048576.0, E->kvw_cap_bytes / 1048576.0,
+              E->active_pool_slots, E->max_pool_slots);
+    }
 }
 
-// Reclaim W.x_ik VMM pages above base on reset() and return the physical VRAM to c.dpool_vmm tail.
+// Reclaim W.x_ik and W.kvw VMM pages above base on reset() and return physical VRAM to c.dpool_vmm tail.
 static void shrink_x_ik_to_base(Engine* E) {
-    if (!E->xik_vmm_on || E->x_ik_mapped_bytes <= E->x_ik_base_bytes) return;
+    const bool shrink_xik = E->xik_vmm_on && (E->x_ik_mapped_bytes > E->x_ik_base_bytes);
+    const bool shrink_kvw = E->kv_vmm_on && (E->kvw_mapped_bytes > E->kvw_base_bytes);
+    if (!shrink_xik && !shrink_kvw) return;
     E->pool.run([&](int rank) {
         RankState& c = E->R[rank];
         DCK(cudaStreamSynchronize(c.st));
         for (int l = 0; l < NL; l++) {
-            if (!is_dsa(l) || E->plan.idx_owner[l] != rank) continue;
+            if (!is_dsa(l)) continue;
             RankLayer& W = c.L[l];
-            while (W.x_ik_vmm.mapped > E->x_ik_base_bytes) vr_shrink_last(W.x_ik_vmm);
+            if (shrink_xik && E->plan.idx_owner[l] == rank) {
+                while (W.x_ik_vmm.mapped > E->x_ik_base_bytes) vr_shrink_last(W.x_ik_vmm);
+            }
+            if (shrink_kvw) {
+                while (W.kvw_vmm.mapped > E->kvw_base_bytes) vr_shrink_last(W.kvw_vmm);
+            }
         }
         if (E->dpool_vmm_on) {
-            while (c.dpool_vmm.mapped < c.dpool_vmm.reserved) {
-                const size_t step = std::min(E->vmm_gran, c.dpool_vmm.reserved - c.dpool_vmm.mapped);
+            const size_t cap = (c.dpool_vmm.reserved > c.vram_lent_bytes)
+                                   ? (c.dpool_vmm.reserved - c.vram_lent_bytes)
+                                   : c.dpool_vmm.mapped;
+            while (c.dpool_vmm.mapped < cap) {
+                const size_t step = std::min(E->vmm_gran, cap - c.dpool_vmm.mapped);
                 vr_grow(c.dpool_vmm, step, nullptr);
             }
         }
     });
-    E->x_ik_mapped_bytes = E->x_ik_base_bytes;
-    E->x_ik_mapped_groups = (int)(E->x_ik_base_bytes / ((size_t)IDIM * 2));
-    if (E->dpool_vmm_on) E->active_pool_slots = E->max_pool_slots;
+    if (shrink_xik) {
+        E->x_ik_mapped_bytes = E->x_ik_base_bytes;
+        E->x_ik_mapped_groups = (int)(E->x_ik_base_bytes / ((size_t)IDIM * 2));
+    }
+    if (shrink_kvw) {
+        E->kvw_mapped_bytes = E->kvw_base_bytes;
+        E->kvw_mapped_toks = (int)(E->kvw_base_bytes / ((size_t)KVW * 2));
+    }
+    if (E->dpool_vmm_on) E->active_pool_slots = recompute_active_pool_slots(E);
+}
+
+// Dynamic per-image VRAM lending for on-demand CUDA vision (mirrors Mistral 5 qe_vram_lend):
+// nbytes > 0: unmap tail dynamic dpool VMM pages on `dev` (never touching static prior-pinned slots) until free >= nbytes.
+// nbytes <= 0: remap all lent pages back into c.dpool_vmm and restore full active MoE slot capacity.
+long long engine_vram_lend(Engine* E, int dev, long long nbytes) {
+    if (!E) return 0;
+    int rank = -1;
+    for (int r = 0; r < E->plan.ngpu && r < (int)E->R.size(); r++) {
+        if (E->R[r].dev == dev) { rank = r; break; }
+    }
+    size_t free_b = 0, tot_b = 0;
+    if (rank < 0) {
+        if (cudaSetDevice(dev) == cudaSuccess) (void)cudaMemGetInfo(&free_b, &tot_b);
+        if (!E->R.empty()) (void)cudaSetDevice(E->R[0].dev);
+        return (long long)free_b;
+    }
+    RankState& c = E->R[rank];
+    const int n_dsa_total = count_dsa_layers();
+    DCK(cudaSetDevice(c.dev));
+
+    if (nbytes <= 0) {
+        if (E->dpool_vmm_on && c.vram_lent_bytes > 0) {
+            const size_t xik_used = (size_t)c.owned_dsa_n *
+                                    (E->xik_vmm_on ? (E->x_ik_mapped_bytes - E->x_ik_base_bytes) : 0);
+            const size_t kvw_used = (size_t)n_dsa_total *
+                                    (E->kv_vmm_on ? (E->kvw_mapped_bytes - E->kvw_base_bytes) : 0);
+            const size_t target_map = (c.dpool_vmm.reserved > xik_used + kvw_used)
+                                          ? (c.dpool_vmm.reserved - xik_used - kvw_used)
+                                          : c.dpool_vmm.mapped;
+            DCK(cudaStreamSynchronize(c.st));
+            while (c.dpool_vmm.mapped < target_map) {
+                const size_t step = std::min(E->vmm_gran, target_map - c.dpool_vmm.mapped);
+                if (!vr_try_grow(c.dpool_vmm, step, nullptr)) break;
+            }
+            c.vram_lent_bytes = (target_map > c.dpool_vmm.mapped) ? (target_map - c.dpool_vmm.mapped) : 0;
+            E->active_pool_slots = recompute_active_pool_slots(E);
+            logf_("hy4-tp: vram_lend release dev %d -> pool %d/%d slots active (lent rem %.0f MiB)\n",
+                  dev, E->active_pool_slots, E->max_pool_slots, c.vram_lent_bytes / 1048576.0);
+        }
+        DCK(cudaMemGetInfo(&free_b, &tot_b));
+        DCK(cudaSetDevice(E->R[0].dev));
+        return (long long)free_b;
+    }
+
+    DCK(cudaMemGetInfo(&free_b, &tot_b));
+    if (free_b >= (size_t)nbytes || !E->dpool_vmm_on || E->all_vram) {
+        DCK(cudaSetDevice(E->R[0].dev));
+        return (long long)free_b;
+    }
+    const size_t need_more = vmm_up((size_t)nbytes - free_b, E->vmm_gran);
+    const size_t floor_b = c.dpool_lend_floor_bytes;
+    size_t unmap_b = 0;
+    size_t sim_mapped = c.dpool_vmm.mapped;
+    for (int i = (int)c.dpool_vmm.hsz.size() - 1; i >= 0 && unmap_b < need_more; i--) {
+        const size_t ch = c.dpool_vmm.hsz[i];
+        if (sim_mapped < floor_b + ch) break;
+        sim_mapped -= ch;
+        unmap_b += ch;
+    }
+    if (unmap_b == 0) {
+        DCK(cudaSetDevice(E->R[0].dev));
+        return (long long)free_b;
+    }
+
+    const size_t target_map = c.dpool_vmm.mapped - unmap_b;
+    const int new_active = std::min(E->active_pool_slots, (int)(target_map / c.rp.sl_bytes));
+    if (new_active < E->active_pool_slots) {
+        evict_slot_range(E, new_active, E->active_pool_slots, /*sync_streams=*/true);
+        E->active_pool_slots = new_active;
+    } else {
+        E->pool.run([&](int r) { DCK(cudaStreamSynchronize(E->R[r].st)); });
+    }
+    DCK(cudaSetDevice(c.dev));
+    while (c.dpool_vmm.mapped > target_map) vr_shrink_last(c.dpool_vmm);
+    c.vram_lent_bytes += unmap_b;
+    E->active_pool_slots = recompute_active_pool_slots(E);
+    DCK(cudaMemGetInfo(&free_b, &tot_b));
+    logf_("hy4-tp: vram_lend borrow dev %d (-%.0f MiB dpool, free %.0f MiB, pool %d/%d slots active)\n",
+          dev, unmap_b / 1048576.0, free_b / 1048576.0, E->active_pool_slots, E->max_pool_slots);
+    DCK(cudaSetDevice(E->R[0].dev));
+    return (long long)free_b;
 }
 
 // Whole-layer coalesced async H2D of all non-resident cold experts of layer `l` into pfs_ring[l & 1] on `c.cp`.

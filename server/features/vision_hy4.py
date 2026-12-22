@@ -12,14 +12,16 @@ import io
 import json
 import math
 import os
+import time
 
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":16:8")
 import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
 from safetensors import safe_open
 
-from features.vision import IMG_TOKEN, load_image_bytes  # noqa: F401
+from features.vision import IMG_TOKEN, VisionUnavailable, load_image_bytes  # noqa: F401
 from qe_env import env_int, env_str
 
 
@@ -62,12 +64,14 @@ class Hy4VisionEncoder:
     def __init__(self, model_dir, device="cuda:0", max_pixels=4 * 1024 * 1024):
         cfg = json.load(open(os.path.join(model_dir, "config.json")))
         v = cfg["vision_config"]
+        self.model_dir = model_dir
         self.cfg = cfg
         self.dev = torch.device(device)
+        self.cuda = self.dev.type == "cuda"
         # On CPU without native AVX-512 BF16 (e.g. Zen 3), PyTorch emulates bfloat16 matmuls ~10x slower;
         # compute in native FP32 on CPU (HY4_VISION_CPU_BF16=1 restores old bf16) and return bf16 embeddings.
         cpu_bf16 = bool(env_int("HY4_VISION_CPU_BF16", 0))
-        self.dt = (torch.bfloat16 if cpu_bf16 else torch.float32) if self.dev.type == "cpu" else torch.bfloat16
+        self.dt = (torch.bfloat16 if cpu_bf16 else torch.float32) if not self.cuda else torch.bfloat16
         self.res32 = bool(env_int("QE_VISION_RES32", 1))
         self.patch = int(v["patch_size"])                      # 16
         self.merge = int(v["spatial_merge_size"])              # 2
@@ -97,35 +101,69 @@ class Hy4VisionEncoder:
         self.max_pixels = int(max_pixels) if max_pixels and max_pixels > 0 else int(pp.get("max_pixels") or 4194304)
 
         # Default stream=1 on CUDA: keeps the 27 ViT blocks in pinned host RAM (~800 MB) and double-buffers
-        # 1 block (~30 MB) onto GPU per layer so Q8 expert pool VRAM stays nearly untouched.
-        stream_def = 1 if self.dev.type == "cuda" else 0
-        self.stream = self.dev.type == "cuda" and bool(
+        # 1 block (~30 MB) onto GPU per layer. With ondemand=1 (default on CUDA), weights & PyTorch buffers
+        # are loaded lazily on the first image and borrow/return dpool VMM tail pages per image (0 permanent VRAM tax).
+        stream_def = 1 if self.cuda else 0
+        self.stream = self.cuda and bool(
             env_int("HY4_VISION_STREAM", env_int("QE_VISION_STREAM", stream_def))
         )
-        self.hw = None
+        self.ondemand = self.cuda and self.stream and bool(env_int("QE_VISION_ONDEMAND", 1))
+        self.wait_s = float(env_int("QE_VISION_WAIT_S", 600))
+        self.retry_s = float(env_int("QE_VISION_RETRY_S", 60))
+        self.reserve = None   # callable(bytes): shared reclaim/reserve hook
+        self.borrow = None    # callable(bytes) -> bool: engine dpool VMM borrow hook (wired by server/core/generator.py)
+        self.release = None   # callable(): return borrowed dpool VMM pages to engine after torch.cuda.empty_cache()
+        self.whost = None     # host non-layer tensors (ondemand CUDA)
+        self.hw = None        # list[dict] of 27 pinned ViT blocks (stream CUDA)
+        self.w = None
+        self.pe_w = None
+        self.pos_grid = None
+        self.copy_stream = None
+        self.enc_stream = None
+        self.wbuf = None
+        self.wfree = [None, None]
+        self.cache = {}  # sha256 -> (embeddings [tokens, 3072] bf16 CPU, (1, gh, gw))
+        self.gate = contextlib.nullcontext
+        self.cache_bytes = 0
+        self.cache_limit = env_int("QE_VISION_CACHE_MB", 2048) << 20
 
-        ip = os.path.join(model_dir, "model.safetensors.index.json")
+        if not self.ondemand:
+            self._load_weights()
+            # Resident CUDA mode (QE_VISION_ONDEMAND=0): warm up PyTorch's caching allocator before engine plans VRAM.
+            if self.cuda:
+                warm_px = min(self.max_pixels, 2048 * 2048)
+                side = max(self.patch * self.merge, (int(math.sqrt(warm_px)) // (self.patch * self.merge)) * (self.patch * self.merge))
+                self.encode(*self.preprocess(Image.new("RGB", (side, side))))
+                torch.cuda.synchronize(self.dev)
+
+    def _load_weights(self):
+        if self.whost is not None or self.w is not None:
+            return
+        t0 = time.time()
+        ip = os.path.join(self.model_dir, "model.safetensors.index.json")
         if os.path.exists(ip):
             idx = json.load(open(ip))["weight_map"]
         else:
-            with safe_open(os.path.join(model_dir, "model.safetensors"), "pt") as st:
+            with safe_open(os.path.join(self.model_dir, "model.safetensors"), "pt") as st:
                 idx = {k: "model.safetensors" for k in st.keys()}
 
         names = [k for k in idx if k.startswith("vit.")]
         if not names:
-            raise RuntimeError(f"no vit.* tensors found in {model_dir}")
+            raise RuntimeError(f"no vit.* tensors found in {self.model_dir}")
 
         w = {}
         for f in sorted({idx[k] for k in names}):
-            with safe_open(os.path.join(model_dir, f), "pt") as st:
+            with safe_open(os.path.join(self.model_dir, f), "pt") as st:
                 for k in names:
                     if idx[k] == f:
                         kk = k[len("vit."):]
                         if kk == "embeddings.position_embedding.weight":
-                            w[kk] = st.get_tensor(k).to(self.dev, torch.float32)
+                            t = st.get_tensor(k).to("cpu" if self.ondemand else self.dev, torch.float32)
+                            w[kk] = t.pin_memory() if self.ondemand else t
                         else:
-                            host = self.stream and kk.startswith("layers.")
-                            w[kk] = st.get_tensor(k).to("cpu" if host else self.dev, self.dt)
+                            host = (self.stream and kk.startswith("layers.")) or self.ondemand
+                            t = st.get_tensor(k).to("cpu" if host else self.dev, self.dt)
+                            w[kk] = t.pin_memory() if (self.ondemand and not kk.startswith("layers.")) else t
 
         if self.stream:
             self.hw = []
@@ -135,9 +173,23 @@ class Hy4VisionEncoder:
                 for k in [k for k in list(w) if k.startswith(pref)]:
                     blk[k[len(pref):]] = w.pop(k).pin_memory()
                 self.hw.append(blk)
+
+        if self.ondemand:
+            self.whost = w
+            n_b = sum(t.numel() * t.element_size() for t in w.values()) + sum(
+                t.numel() * t.element_size() for blk in (self.hw or ()) for t in blk.values()
+            )
+            print(f"vision: Hy4 SigLIP2 loaded into pinned host memory ({n_b / 1e6:.0f} MB, {time.time() - t0:.1f} s)",
+                  flush=True)
+            return
+
+        if self.stream:
             self.copy_stream = torch.cuda.Stream(self.dev)
             self.wbuf = [{k: torch.empty_like(t, device=self.dev) for k, t in self.hw[0].items()} for _ in range(2)]
             self.wfree = [None, None]
+        self._bind_nonlayer(w)
+
+    def _bind_nonlayer(self, w):
         self.w = w
         self.pe_w = w["embeddings.patch_embedding.weight"].reshape(self.dim, -1)
         # Pre-reshape position grid [1, 1152, 128, 128] fp32 (skip token 0 per HYV4VisionPatchEmbed)
@@ -147,17 +199,62 @@ class Hy4VisionEncoder:
             .permute(0, 3, 1, 2)
             .contiguous()
         )
-        self.cache = {}  # sha256 -> (embeddings [tokens, 3072] bf16 CPU, (1, gh, gw))
-        self.gate = contextlib.nullcontext
-        self.cache_bytes = 0
-        self.cache_limit = env_int("QE_VISION_CACHE_MB", 2048) << 20
 
-        # Warm up encoder on CUDA so PyTorch's caching allocator claims peak workspace before C++ engine plans VRAM pool.
-        if self.dev.type == "cuda":
-            warm_px = min(self.max_pixels, 2048 * 2048)
-            side = max(self.patch * self.merge, (int(math.sqrt(warm_px)) // (self.patch * self.merge)) * (self.patch * self.merge))
-            self.encode(*self.preprocess(Image.new("RGB", (side, side))))
-            torch.cuda.synchronize(self.dev)
+    def need_bytes(self, n):
+        """Estimated peak GPU bytes for an on-demand encode of n patches (small weights + 2 ViT blocks +
+        FP32 residual + Q/K/V/SDPA + chunked MLP + cuBLAS/allocator headroom)."""
+        if self.whost is None or self.hw is None:
+            rest, blk = 160 << 20, 32 << 20
+        else:
+            rest = sum(t.numel() * t.element_size() for t in self.whost.values())
+            blk = sum(t.numel() * t.element_size() for t in self.hw[0].values())
+        # Residual (fp32) + Q/K/V/attn (bf16) ~ 24 KiB/patch + 320 MiB cuBLAS/SDPA/projector headroom
+        return int(rest + 2 * blk + n * 24 * 1024 + (320 << 20))
+
+    def _borrow(self, nbytes):
+        if self.borrow is None:
+            if self.reserve is not None:
+                self.reserve(nbytes)
+            return
+        t0, delay = time.time(), 0.02
+        while not self.borrow(nbytes):
+            if time.time() - t0 > self.wait_s:
+                raise VisionUnavailable(f"no free VRAM for Hy4 vision encoder ({nbytes / 2**20:.0f} MiB) after "
+                                        f"{self.wait_s:.0f} s")
+            time.sleep(delay)
+            delay = min(delay * 2, 0.5)
+
+    def _dev_alloc(self):
+        w = {k: t.to(self.dev, non_blocking=True) for k, t in self.whost.items()}
+        self._bind_nonlayer(w)
+        self.wbuf = [{k: torch.empty_like(t, device=self.dev) for k, t in self.hw[0].items()} for _ in range(2)]
+        self.wfree = [None, None]
+        if self.copy_stream is None:
+            self.copy_stream = torch.cuda.Stream(self.dev)
+
+    def _dev_drop(self):
+        for st in (self.enc_stream, self.copy_stream):
+            try:
+                if st is not None:
+                    st.synchronize()
+            except Exception:
+                pass
+        self.w = self.pe_w = self.pos_grid = None
+        self.wbuf, self.wfree = None, [None, None]
+        try:
+            torch._C._cuda_clearCublasWorkspaces()
+        except Exception:
+            pass
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    def _give_back(self):
+        with self.gate():
+            self._dev_drop()
+        if self.release is not None:
+            self.release()
 
     # ------------------------------------------------------------------ preprocessing
     def preprocess(self, img):
@@ -186,7 +283,7 @@ class Hy4VisionEncoder:
         return resized.flatten(2).transpose(1, 2)[0]  # [gh*gw, 1152] fp32
 
     @torch.no_grad()
-    def encode(self, patches, grid):
+    def _encode(self, patches, grid):
         _, gh, gw = grid
         w = self.w
         x = torch.from_numpy(patches).to(self.dev, self.dt)
@@ -264,6 +361,36 @@ class Hy4VisionEncoder:
         x = x.flatten(2).transpose(1, 2).reshape(-1, self.out_dim)
         return x.to(torch.bfloat16).contiguous()
 
+    def _run_dev(self, patches, grid):
+        if self.enc_stream is None:
+            self.enc_stream = torch.cuda.Stream(self.dev)
+        with torch.cuda.device(self.dev), torch.cuda.stream(self.enc_stream):
+            with self.gate():
+                self._dev_alloc()
+                out = self._encode(patches, grid)
+                done = torch.cuda.Event()
+                done.record(self.enc_stream)
+            done.synchronize()
+            return out.cpu().contiguous()
+
+    def encode(self, patches, grid):
+        if not self.ondemand:
+            with self.gate():
+                return self._encode(patches, grid).cpu().contiguous()
+        self._load_weights()
+        self._borrow(self.need_bytes(patches.shape[0]))
+        err = e = None
+        try:
+            e = self._run_dev(patches, grid)
+        except Exception as ex:
+            err = ex
+            import traceback
+            traceback.clear_frames(ex.__traceback__)
+        self._give_back()
+        if err is not None:
+            raise err
+        return e
+
     def _health(self):
         h = self.__dict__.get("health")
         if h is None:
@@ -272,13 +399,34 @@ class Hy4VisionEncoder:
         return h
 
     def retry_due(self):
-        return False
+        return self.broken_at is not None and (time.time() - self.broken_at) >= self.retry_s
 
     def broken_msg(self):
-        return ""
+        if self.broken_at is None:
+            return ""
+        rem = max(0.0, self.retry_s - (time.time() - self.broken_at))
+        return f"Hy4 vision encoder unavailable ({self._health().get('last_error')}); retry in {rem:.0f}s"
 
     def selftest(self):
-        return True
+        try:
+            patches, grid = self.preprocess(Image.new("RGB", (64, 64)))
+            e = self.encode(patches, grid)
+            ok = e is not None and e.ndim == 2 and e.shape[1] == self.out_dim and torch.isfinite(e.float()).all().item()
+            if ok:
+                h = self._health()
+                if self.broken_at is not None:
+                    h["recovered"] += 1
+                self.broken_at = None
+                h["broken"] = False
+                h["broken_since"] = None
+            return bool(ok)
+        except Exception as ex:
+            h = self._health()
+            h["cuda_errors"] += 1
+            h["broken"] = True
+            h["broken_since"] = self.broken_at = time.time()
+            h["last_error"] = str(ex)
+            return False
 
     def embed(self, data):
         """Raw image bytes -> (digest, embeddings [tokens, 3072] bf16 CPU, grid (1, gh, gw))."""
@@ -287,12 +435,50 @@ class Hy4VisionEncoder:
         if hit is not None:
             self.cache[dg] = self.cache.pop(dg)
             return (dg,) + hit
+        h = self._health()
+        if self.broken_at is not None and not self.retry_due():
+            h["unavailable"] += 1
+            raise VisionUnavailable(self.broken_msg())
         patches, grid = self.preprocess(Image.open(io.BytesIO(data)))
-        with self.gate():
+        try:
             e = self.encode(patches, grid)
-        self._health()["encodes"] += 1
+        except VisionUnavailable:
+            h["unavailable"] += 1
+            raise
+        except Exception as ex:
+            if not self.cuda:
+                raise
+            h["cuda_errors"] += 1
+            h["last_error"] = str(ex)
+            if self.ondemand:
+                self._give_back()
+            else:
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                if self.reclaim is not None:
+                    try:
+                        self.reclaim(self.need_bytes(patches.shape[0]))
+                    except Exception:
+                        pass
+            try:
+                e = self.encode(patches, grid)
+                h["recovered"] += 1
+            except Exception as ex2:
+                h["broken"] = True
+                h["broken_since"] = self.broken_at = time.time()
+                h["last_error"] = str(ex2)
+                h["unavailable"] += 1
+                raise VisionUnavailable(f"Hy4 vision encode failed after recovery attempt: {ex2}") from ex2
+        if self.broken_at is not None:
+            h["recovered"] += 1
+            self.broken_at = None
+            h["broken"] = False
+            h["broken_since"] = None
+        h["encodes"] += 1
         e = e.cpu().contiguous()
-        if self.dev.type == "cuda" and e.shape[0] >= 1024:
+        if self.cuda and not self.ondemand and e.shape[0] >= 1024:
             torch.cuda.empty_cache()
         self.cache[dg] = (e, grid)
         self.cache_bytes += e.numel() * 2

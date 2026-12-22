@@ -1,4 +1,6 @@
 #include <thread>
+#include <mutex>
+#include <condition_variable>
 // C API of the Hy4-flash engine for the QEngine server (ctypes): one active sequence + archive/resume.
 // Defaults: W8A16 safetensors checkpoint, DFly2 drafter on (--dfly-tau 0.45), INT8 Engram on disk/NVMe
 // (--engram-ram 0), exact routing (car_margin off), 32K context.
@@ -30,6 +32,8 @@ struct H {
     int tier_reset = 0;      // [hy4-rel-tierreset]: 1 = the dynamic tier back to its post-load state after each request
     std::thread rt;          // that reset, run after the request (the next call waits for it)
     double rt_ms = 0;
+    std::mutex mu;           // serializes engine calls with concurrent hy4_vram_lend (on-demand CUDA vision)
+    std::condition_variable cv_lend;  // notified when borrowed VRAM pages return to dpool_vmm
     void wait() {
         if (rt.joinable()) rt.join();
     }
@@ -410,9 +414,12 @@ void* hy4_create(const char* args) {
 void hy4_destroy(void* p) {
     H* h = (H*)p;
     if (!h) return;
-    h->wait();
-    if (h->disk) h->disk->stop(false);
-    destroy(h->e);
+    {
+        std::lock_guard<std::mutex> lk(h->mu);
+        h->wait();
+        if (h->disk) h->disk->stop(false);
+        destroy(h->e);
+    }
     delete h;
 }
 int hy4_vocab() { return V; }
@@ -420,10 +427,22 @@ int hy4_eos() { return EOS; }
 int hy4_max_ctx(void* p) { return ((H*)p)->o.maxctx; }
 int hy4_kv_in_ram(void* p) { return engine_kv_in_ram(((H*)p)->e) ? 1 : 0; }
 long long hy4_kv_pool_tokens(void* p) { return engine_kv_pool_tokens(((H*)p)->e); }
+// [hy4-vmm] dynamic per-image VRAM lending for on-demand CUDA vision (bytes > 0 borrows tail dpool pages; <= 0 returns them)
+long long hy4_vram_lend(void* p, int dev, long long bytes) {
+    H* h = (H*)p;
+    if (!h || !h->e) return 0;
+    std::lock_guard<std::mutex> lk(h->mu);
+    h->wait();
+    const long long free_b = engine_vram_lend(h->e, dev, bytes);
+    if (bytes <= 0 && engine_vram_lent(h->e) == 0) h->cv_lend.notify_all();
+    return free_b;
+}
 // temperature <= 0: greedy; top_k 0: 64 (the sampler's candidates)
 void hy4_set_sampling(void* p, float temperature, float top_p, int top_k, float min_p, unsigned long long seed) {
-    ((H*)p)->wait();
-    set_sampling(((H*)p)->e, temperature, top_p, top_k, min_p, seed);
+    H* h = (H*)p;
+    std::lock_guard<std::mutex> lk(h->mu);
+    h->wait();
+    set_sampling(h->e, temperature, top_p, top_k, min_p, seed);
 }
 // tokens the engine already holds that prefix ids (the reusable part of a new prompt)
 int hy4_common_prefix(void* p, const int* ids, int n) {
@@ -746,6 +765,8 @@ static void hold_check(H* h) {
     h->snap.clear();
 }
 static int start_safe(H* h, const int* ids, int n, int* reuse_out, bool part) {
+    std::unique_lock<std::mutex> lk(h->mu);
+    if (engine_vram_lent(h->e) > 0) h->cv_lend.wait(lk, [&] { return engine_vram_lent(h->e) == 0; });
     try {
         return start_impl(h, ids, n, reuse_out, part);
     } catch (const CtxNoRoom& ex) {
@@ -799,6 +820,8 @@ void hy4_prefill_follow(void* p, int n) { ((H*)p)->pf_follow = std::max(0, n); }
 // (the caller continues with hy4_start(ids), a re-prefill of what is not reusable)
 int hy4_resume(void* p, const int* ids, int n) {
     H* h = (H*)p;
+    std::unique_lock<std::mutex> lk(h->mu);
+    if (engine_vram_lent(h->e) > 0) h->cv_lend.wait(lk, [&] { return engine_vram_lent(h->e) == 0; });
     h->wait();
     auto same = [&](const std::vector<int>& t, int nx) {
         return nx >= 0 && (int)t.size() + 1 == n && ids[n - 1] == nx && std::equal(t.begin(), t.end(), ids);
@@ -851,6 +874,7 @@ int hy4_resume(void* p, const int* ids, int n) {
 // re-prefills)
 int hy4_trim(void* p, int keep) {
     H* h = (H*)p;
+    std::lock_guard<std::mutex> lk(h->mu);
     h->wait();
     std::vector<int> seq = h->toks;
     if (h->next >= 0) seq.push_back(h->next);
@@ -872,10 +896,14 @@ int hy4_snap_pos(void* p) { return ((H*)p)->snap.empty() ? -1 : (int)((H*)p)->sn
 // never runs past what the caller keeps at max_tokens (it broke the next turn's prefix reuse)
 int hy4_step(void* p, int* out, int cap) {
     H* h = (H*)p;
+    std::unique_lock<std::mutex> lk(h->mu);
     h->wait();
     if (cap <= 0) return 0;   // (review dec3 L2: nothing fed, toks stays in step with the engine)
     if (++h->steps % 32 == 0) arch_pressure(h);   // review rel1 M2: also during a long reply (before the expert guard)
     if (h->next < 0 || (int)h->toks.size() + 16 > h->o.maxctx) return 0;
+    if (engine_vram_lent(h->e) > 0 && engine_needs_vmm_grow(h->e, (int)h->toks.size() + MAXR)) {
+        h->cv_lend.wait(lk, [&] { return engine_vram_lent(h->e) == 0; });
+    }
     std::vector<int> got;
     try {   // [kb-hy4-ctxgrow] -2: the context K/V cannot grow (thrown before the pass moved anything: the hold stays)
         if (h->stats) {
@@ -903,9 +931,13 @@ int hy4_step(void* p, int* out, int cap) {
 // next token from them (its mask, its sampling) and sets it with hy4_set_next
 int hy4_step_logits(void* p, float* out) {
     H* h = (H*)p;
+    std::unique_lock<std::mutex> lk(h->mu);
     h->wait();
     if (++h->steps % 32 == 0) arch_pressure(h);
     if (h->next < 0 || (int)h->toks.size() + 16 > h->o.maxctx) return 0;
+    if (engine_vram_lent(h->e) > 0 && engine_needs_vmm_grow(h->e, (int)h->toks.size() + 1)) {
+        h->cv_lend.wait(lk, [&] { return engine_vram_lent(h->e) == 0; });
+    }
     try {
         decode_logits_plain(h->e, h->next, out);
     } catch (const CtxNoRoom& ex) {   // [kb-hy4-ctxgrow] as hy4_step: -2, nothing fed
@@ -921,6 +953,7 @@ int hy4_step_logits(void* p, float* out) {
 // without its last token (that token is then fed by the next step). 1 = set, 0 = refused (one is pending, bad id)
 int hy4_set_next(void* p, int t) {
     H* h = (H*)p;
+    std::lock_guard<std::mutex> lk(h->mu);
     h->wait();
     if (h->next >= 0 || t < 0 || t >= V) return 0;
     h->next = t;
@@ -950,6 +983,7 @@ static void park_for_giveback(H* h, const char* why) {
 // its post-load state in the background (off the response; the next call waits for it). Returns the previous reset's ms
 double hy4_end_request(void* p) {
     H* h = (H*)p;
+    std::lock_guard<std::mutex> lk(h->mu);
     h->wait();
     arch_pressure(h);   // [hy4-rel1-arch]
     const double last = h->rt_ms;
@@ -1005,11 +1039,16 @@ void hy4_kvhost_info(void* p, double* pinned_mb, double* cache_mb, long* cnt3) {
     seq_res_hostinfo(((H*)p)->e, pinned_mb, cache_mb, cnt3);
 }
 // between requests: give host memory back when MemAvailable is low (the server calls it about once a second)
-void hy4_archive_pressure(void* p) { arch_pressure((H*)p); }
+void hy4_archive_pressure(void* p) {
+    H* h = (H*)p;
+    std::lock_guard<std::mutex> lk(h->mu);
+    arch_pressure(h);
+}
 // [hy4-rel8-giveback] between requests (no request in service): a stale lazy-context loan goes back to the pool with
 // the experts restored, off any request's TTFT. 1 = the context buffers are at their base
 int hy4_ctx_idle(void* p) {
     H* h = (H*)p;
+    std::lock_guard<std::mutex> lk(h->mu);
     h->wait();
     // rel8 open item: the idle give-back could not run while the long conversation was still the held one; after the hold
     // time it goes to the archive first (exact restore on its next turn), then the loan goes back
@@ -1020,6 +1059,7 @@ int hy4_ctx_idle(void* p) {
 void hy4_set_nocache(void* p) { ((H*)p)->nocache = 1; }
 void hy4_reset(void* p) {
     H* h = (H*)p;
+    std::lock_guard<std::mutex> lk(h->mu);
     h->wait();
     reset(h->e);
     h->toks.clear();
@@ -1063,6 +1103,7 @@ int hy4_reusable(void* p, const int* ids, int n) {
 void hy4_persist(void* p) {
     H* h = (H*)p;
     if (!h || !h->disk) return;
+    std::lock_guard<std::mutex> lk(h->mu);
     h->wait();
     h->disk->reap();
     if (!h->live && (int)h->toks.size() >= h->disk->min_tokens) {

@@ -247,7 +247,8 @@ struct RankLayer {
     uint8_t* e_dlive = nullptr;
 
     // KV cache
-    bf16* kvw = nullptr;         // SWA: [ARING][KVW] VRAM; DSA (kv_ram=0): [maxctx][KVW] VRAM
+    bf16* kvw = nullptr;         // SWA: [ARING][KVW] VRAM; DSA (kv_ram=0): [maxctx][KVW] VRAM (VMM-backed when kv_vmm_on)
+    Hy4VRange kvw_vmm{};         // [hy4-vmm] lazy CUDA VMM range for VRAM-resident DSA KV (fixed VA, grows in 2 MiB steps)
     bf16* d_kvw_host = nullptr;  // DSA (kv_ram=1): mapped device pointer to shared E->h_kvw[lid]
     int kmask = -1;              // ARING - 1 on SWA, -1 on DSA
 };
@@ -402,12 +403,15 @@ struct RankState {
     int pf_jobs_cap = 0;
     int pfs_map[2][NE] = {};         // [buf][e] -> slot in pfs_ring[buf], or -1
     int pfs_used[2] = {0, 0};        // slots populated in pfs_ring[buf] ([pfs_used..pfs_cap) free for big KV stage)
-    // Unified Q8 VRAM pool: [0..base_slots_total-1] permanent + [base..pfs_end) pfs_ring[2]
-    //                       + [pf_ws_slot0..pf_ws_slot1) borrowed prefill ws + [pf_ws_slot1..max_pool_slots) VMM x_ik loan
+    // Unified Q8 VRAM pool: [0..static_slots_total) static + [static..base_slots_total) permanent base_dyn
+    //                       + [base..pfs_end) pfs_ring[2] + [pf_ws_slot0..pf_ws_slot1) borrowed prefill ws
+    //                       + [pf_ws_slot1..max_pool_slots) VMM x_ik/kvw loan
     uint8_t* dpool = nullptr;
     size_t dpool_bytes = 0;
-    size_t dpool_fixed_bytes = 0;    // VMM lower prefix that never shrinks (covers [0 .. min_pool_slots_1m))
-    Hy4VRange dpool_vmm{};           // active when E->dpool_vmm_on == true (fixed VA, shrinkable 2 MiB tail)
+    size_t dpool_fixed_bytes = 0;      // VMM lower prefix covering [0 .. min_pool_slots_1m)
+    size_t dpool_lend_floor_bytes = 0; // VMM hard floor covering [0 .. static_slots_total) (never unmaps static slots)
+    size_t vram_lent_bytes = 0;        // bytes currently unmapped from dpool_vmm for external borrowers (CUDA vision)
+    Hy4VRange dpool_vmm{};             // active when E->dpool_vmm_on == true (fixed VA, shrinkable 2 MiB tail)
 
     // Decode Q8 scratch
     Q8DecScratch q8{};
@@ -596,7 +600,8 @@ public:
     int max_pool_slots = 0;        // full pool slot capacity when x_ik is at base size
     int active_pool_slots = 0;     // currently mapped slots in c.dpool (shrinks only when x_ik grows past base)
     int min_pool_slots_1m = 0;     // guaranteed mapped slots even at full maxctx (covers base + pfs + pf_ws)
-    int base_slots_total = 0;      // [0..base_slots_total-1]: permanent static + base_dyn slots
+    int static_slots_total = 0;    // [0..static_slots_total): static prior-pinned slots (never evicted or unmapped)
+    int base_slots_total = 0;      // [0..base_slots_total): static + permanent base_dyn slots
     int pfs_end_slot = 0;          // [base_slots_total..pfs_end_slot): 2 * pfs_cap prefill staging ring
     int pf_ws_slot0 = 0;           // [pf_ws_slot0..pf_ws_slot1): borrowable prefill workspace slab
     int pf_ws_slot1 = 0;
@@ -608,14 +613,19 @@ public:
     bool all_vram = false;         // true when all (NL-1)*NE experts fit in VRAM (0 host expert RAM)
     bool pf_ws_borrowed = false;   // true while c's row-sized workspaces are bound to the prefill slab
     bool pf_used_ws_any = false;   // true if any chunk in current prefill borrowed pf_ws slots from dpool
-    // Lazy CUDA VMM state for DSA indexer cache (W.x_ik) + shrinkable dpool tail
+    // Lazy CUDA VMM state for DSA indexer cache (W.x_ik), VRAM-resident DSA KV (W.kvw), and shrinkable dpool tail
     bool xik_vmm_on = false;
+    bool kv_vmm_on = false;
     bool dpool_vmm_on = false;
     size_t vmm_gran = 0;           // CUDA VMM allocation granularity (typically 2 MiB)
     size_t x_ik_cap_bytes = 0;     // reserved VMM capacity per DSA layer (aligned to vmm_gran)
     size_t x_ik_base_bytes = 0;    // initially mapped bytes per DSA layer (default 2 MiB = 32K ctx)
     size_t x_ik_mapped_bytes = 0;  // currently mapped bytes per DSA layer
     int x_ik_mapped_groups = 0;    // currently mapped ICR-groups per DSA layer
+    size_t kvw_cap_bytes = 0;      // reserved VMM capacity per DSA layer when !kv_in_ram (aligned to vmm_gran)
+    size_t kvw_base_bytes = 0;     // initially mapped bytes per DSA layer (default covers 8K ctx)
+    size_t kvw_mapped_bytes = 0;   // currently mapped bytes per DSA layer
+    int kvw_mapped_toks = 0;       // currently mapped token rows per DSA layer
     DynLayer dyn[NL];
     int dyn_clock = 0;
     bool graphs_on = true;         // [B2] CUDA Graphs for decode & DFly2 (HY4_GRAPH=0 disables)

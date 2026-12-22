@@ -179,6 +179,48 @@ static void vr_grow(Hy4VRange& v, size_t bytes, cudaStream_t zero_st = nullptr) 
     }
 }
 
+static bool vr_try_grow(Hy4VRange& v, size_t bytes, cudaStream_t zero_st = nullptr) {
+    if (bytes == 0) return true;
+    Hy4VmmDrv& d = hy4_vmm_drv();
+    if (!d.ok || v.reserved == 0 || (bytes % v.gran) != 0 || v.mapped + bytes > v.reserved) return false;
+    CUdevice cd = 0;
+    if (d.dev_get(&cd, v.dev) != CUDA_SUCCESS) return false;
+    CUmemAllocationProp p = {};
+    p.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    p.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    p.location.id = cd;
+    CUmemGenericAllocationHandle hh = 0;
+    if (d.create(&hh, bytes, &p, 0) != CUDA_SUCCESS) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    const CUdeviceptr dst = v.va + v.mapped;
+    if (d.map(dst, bytes, 0, hh, 0) != CUDA_SUCCESS) {
+        d.release(hh);
+        (void)cudaGetLastError();
+        return false;
+    }
+    CUmemAccessDesc a = {};
+    a.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    a.location.id = cd;
+    a.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (d.access(dst, bytes, &a, 1) != CUDA_SUCCESS) {
+        d.unmap(dst, bytes);
+        d.release(hh);
+        (void)cudaGetLastError();
+        return false;
+    }
+    v.h.push_back(hh);
+    v.hsz.push_back(bytes);
+    v.mapped += bytes;
+    if (v.dev >= 0 && v.dev < HY4_MAX_GPUS)
+        g_vram_bytes[v.dev][v.mtag].fetch_add((int64_t)bytes, std::memory_order_relaxed);
+    if (zero_st) {
+        DCK(cudaMemsetAsync((void*)(uintptr_t)dst, 0, bytes, zero_st));
+    }
+    return true;
+}
+
 static void vr_shrink_last(Hy4VRange& v) {
     DCHECK(!v.h.empty(), "vr_shrink_last: empty VRange");
     Hy4VmmDrv& d = hy4_vmm_drv();

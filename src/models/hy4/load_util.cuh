@@ -352,6 +352,7 @@ static void plan_dpool_layout(Engine* E, int max_slots, int min_slots_at_1m, int
     E->active_pool_slots = max_slots;
     E->min_pool_slots_1m = min_slots_at_1m;
     E->nslots_per_layer = max_slots / NLM;
+    E->static_slots_total = 0;
     E->base_slots_total = 0;
     E->pfs_end_slot = 0;
     E->pf_ws_slot0 = 0;
@@ -384,6 +385,7 @@ static void plan_dpool_layout(Engine* E, int max_slots, int min_slots_at_1m, int
     if (E->total_pool_slots <= 0) return;
 
     if (E->all_vram) {
+        E->static_slots_total = NLM * NE;
         E->base_slots_total = NLM * NE;
         E->pfs_end_slot = E->base_slots_total;
         E->pf_ws_slot0 = E->base_slots_total;
@@ -504,7 +506,9 @@ static void plan_dpool_layout(Engine* E, int max_slots, int min_slots_at_1m, int
         }
     }
 
-    // Assign permanent global slot IDs [0 .. base_slots_total - 1]
+    // Assign permanent global slot IDs in two strictly contiguous tiers so static prior-pinned slots
+    // occupy [0 .. static_slots_total) (never evicted or unmapped) and permanent dynamic slots occupy
+    // [static_slots_total .. base_slots_total) (evictable under CUDA vision VRAM lending):
     int gcur = 0;
     for (int li = 0; li < NLM; li++) {
         DynLayer& D_ = E->dyn[li + 1];
@@ -516,7 +520,7 @@ static void plan_dpool_layout(Engine* E, int max_slots, int min_slots_at_1m, int
         D_.h_cold_idx.assign(NE, -1);
         D_.cold_e.clear();
 
-        // Populate static slots [0 .. n_static-1] in ascending expert order
+        // Pass 1: static slots [0 .. static_slots_total) in ascending expert order
         for (int e = 0; e < NE; e++) {
             if (stat_mask[(size_t)li * NE + e]) {
                 const int gs = gcur++;
@@ -529,11 +533,6 @@ static void plan_dpool_layout(Engine* E, int max_slots, int min_slots_at_1m, int
             }
         }
         D_.ncold = (int)D_.cold_e.size();
-        // Populate permanent dynamic slots [n_static .. base_slots-1]
-        for (int k = 0; k < n_bdyn[li]; k++) {
-            D_.slot_ids.push_back(gcur++);
-            D_.dyn_e.push_back(-1);
-        }
         // Seed initial LFU scores softly from prior so decode eviction respects routing skew
         if (has_prior) {
             for (int e = 0; e < NE; e++) {
@@ -541,6 +540,15 @@ static void plan_dpool_layout(Engine* E, int max_slots, int min_slots_at_1m, int
                 D_.score_fast[e] = prior[li][e];
                 D_.score_slow[e] = prior[li][e];
             }
+        }
+    }
+    E->static_slots_total = gcur;
+    // Pass 2: permanent dynamic slots [static_slots_total .. base_slots_total)
+    for (int li = 0; li < NLM; li++) {
+        DynLayer& D_ = E->dyn[li + 1];
+        for (int k = 0; k < n_bdyn[li]; k++) {
+            D_.slot_ids.push_back(gcur++);
+            D_.dyn_e.push_back(-1);
         }
     }
     DCHECK(gcur == E->base_slots_total, "plan_dpool_layout: gcur %d != base_slots_total %d", gcur, E->base_slots_total);
@@ -581,11 +589,16 @@ static void setup_hybrid_pool_and_ws(Engine* E, std::vector<size_t> avail_b, boo
     }
 
     const size_t delta_xik_max = E->xik_vmm_on ? (E->x_ik_cap_bytes - E->x_ik_base_bytes) : 0;
-    std::vector<size_t> xik_loan_b(ngpu, 0);
-    bool can_dpool_vmm = (E->o.dyn != 0) && E->xik_vmm_on && (delta_xik_max > 0) && (E->vmm_gran > 0);
+    const size_t delta_kvw_max = E->kv_vmm_on ? (E->kvw_cap_bytes - E->kvw_base_bytes) : 0;
+    int n_dsa_total = 0;
+    for (int l = 0; l < NL; l++) if (is_dsa(l)) n_dsa_total++;
+    std::vector<size_t> vmm_loan_b(ngpu, 0);
+    // Enable VMM dpool whenever CUDA VMM is supported and dynamic pool is on (supports 1:1 x_ik/kvw handover
+    // AND dynamic per-image VRAM lending for on-demand CUDA vision at any context length).
+    bool can_dpool_vmm = (E->o.dyn != 0) && (E->vmm_gran > 0);
     for (int r = 0; r < ngpu; r++) {
-        xik_loan_b[r] = (size_t)E->R[r].owned_dsa_n * delta_xik_max;
-        if (can_dpool_vmm && vmm_dn(avail_b[r], E->vmm_gran) < xik_loan_b[r] + E->vmm_gran)
+        vmm_loan_b[r] = (size_t)E->R[r].owned_dsa_n * delta_xik_max + (size_t)n_dsa_total * delta_kvw_max;
+        if (can_dpool_vmm && vmm_dn(avail_b[r], E->vmm_gran) < vmm_loan_b[r] + E->vmm_gran)
             can_dpool_vmm = false;
     }
 
@@ -614,7 +627,7 @@ static void setup_hybrid_pool_and_ws(Engine* E, std::vector<size_t> avail_b, boo
             fixed_b.assign(ngpu, 0);
             for (int r = 0; r < ngpu; r++) {
                 total_b[r] = vmm_up((size_t)out_max * E->R[r].rp.sl_bytes, G);
-                fixed_b[r] = (total_b[r] > xik_loan_b[r]) ? (total_b[r] - xik_loan_b[r]) : 0;
+                fixed_b[r] = (total_b[r] > vmm_loan_b[r]) ? (total_b[r] - vmm_loan_b[r]) : 0;
                 const int s1m = (int)std::min<size_t>((size_t)(NL - 1) * NE, fixed_b[r] / E->R[r].rp.sl_bytes);
                 out_min1m = std::min(out_min1m, s1m);
             }
@@ -632,7 +645,7 @@ static void setup_hybrid_pool_and_ws(Engine* E, std::vector<size_t> avail_b, boo
             // Re-check VMM fit after permanent prefill workspace took its share
             bool still_vmm = true;
             for (int r = 0; r < ngpu; r++)
-                if (vmm_dn(avail_b[r], G) < xik_loan_b[r] + G) still_vmm = false;
+                if (vmm_dn(avail_b[r], G) < vmm_loan_b[r] + G) still_vmm = false;
             if (!still_vmm) {
                 can_dpool_vmm = false;
             } else {
@@ -647,17 +660,22 @@ static void setup_hybrid_pool_and_ws(Engine* E, std::vector<size_t> avail_b, boo
                 RankState& c = E->R[rank];
                 const size_t tb = total_b[rank];
                 const size_t fb = fixed_b[rank];
+                const size_t stat_b = std::min(tb, vmm_up((size_t)E->static_slots_total * c.rp.sl_bytes, G));
+                // Keep at least max(vmm_loan_b, 2 GiB) mapped in G-sized (2 MiB) tail chunks (above static_slots_total)
+                // so x_ik/kvw VMM growth AND on-demand CUDA vision lending shrink smoothly in 2 MiB increments.
+                const size_t want_fine = std::max(vmm_loan_b[rank], (size_t)2ULL << 30);
+                const size_t fine_start = std::max(stat_b, (tb > want_fine) ? vmm_dn(tb - want_fine, G) : stat_b);
                 DCHECK(vr_reserve(c.dpool_vmm, tb, c.dev, MT_POOL, G),
                        "hy4-tp: dpool VMM reserve(%zu B, rank %d) failed", tb, rank);
-                // Map permanent prefix [0 .. fb) in coarse 64 MiB chunks for minimal driver overhead
+                // Map lower prefix [0 .. fine_start) in coarse 64 MiB chunks for minimal driver overhead
                 const size_t coarse = std::max(G, vmm_dn((size_t)64 << 20, G));
                 size_t pos = 0;
-                while (pos < fb) {
-                    const size_t ch = std::min(coarse, fb - pos);
+                while (pos < fine_start) {
+                    const size_t ch = std::min(coarse, fine_start - pos);
                     vr_grow(c.dpool_vmm, ch, nullptr);
                     pos += ch;
                 }
-                // Map shrinkable x_ik loan tail [fb .. tb) in G-sized (2 MiB) chunks for exact 1:1 handover
+                // Map shrinkable tail [fine_start .. tb) in G-sized (2 MiB) chunks
                 while (pos < tb) {
                     const size_t ch = std::min(G, tb - pos);
                     vr_grow(c.dpool_vmm, ch, nullptr);
@@ -666,16 +684,18 @@ static void setup_hybrid_pool_and_ws(Engine* E, std::vector<size_t> avail_b, boo
                 c.dpool = (uint8_t*)(uintptr_t)c.dpool_vmm.va;
                 c.dpool_bytes = tb;
                 c.dpool_fixed_bytes = fb;
+                c.dpool_lend_floor_bytes = stat_b;
+                c.vram_lent_bytes = 0;
             });
             return;
         }
     }
 
-    // Fallback without VMM dpool tail (e.g. maxctx <= 32K, HY4_XIK_VMM=0, or --dyn 0):
-    // Keep x_ik_unmapped_bytes free in headroom so lazy x_ik VMM (if on) can still grow to maxctx without OOM.
-    if (E->xik_vmm_on && delta_xik_max > 0) {
+    // Fallback without VMM dpool tail (e.g. VMM unsupported or --dyn 0):
+    // Keep x_ik/kvw unmapped bytes free in headroom so lazy VMM (if on) can still grow to maxctx without OOM.
+    if (delta_xik_max > 0 || delta_kvw_max > 0) {
         for (int r = 0; r < ngpu; r++)
-            avail_b[r] = avail_b[r] > xik_loan_b[r] ? (avail_b[r] - xik_loan_b[r]) : 0;
+            avail_b[r] = avail_b[r] > vmm_loan_b[r] ? (avail_b[r] - vmm_loan_b[r]) : 0;
     }
     int min_slots = E->o.dyn ? ((NL - 1) * NE) : 0;
     for (int r = 0; r < ngpu; r++) {

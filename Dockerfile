@@ -60,7 +60,7 @@ RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache \
     && if [ -f src/models/glm/engine.cu ] || [ -f src/glm/glm.cu ]; then T="$T qglm"; fi \
     && cmake --build build --target $T \
     && ccache -s
-# Tencent Hy4-flash engine (libqhy4.so, distro GCC 13, sm_86 code): built when the source tree has it;
+# Tencent Hy4-flash engine (libqhy4.so, distro GCC 13, multi-arch CUDA_ARCHS + PTX): built when the source tree has it;
 # the library lands in /src/hy4out (empty otherwise) so the runtime stage can copy the directory either way.
 RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir -p /src/hy4out \
     && if [ -f src/models/hy4/CMakeLists.txt ]; then \

@@ -289,7 +289,9 @@ class Generator:
             self.vision.borrow = lambda nbytes: (eng.vram_lend(vdev, nbytes) or 0) >= nbytes
             self.vision.release = lambda: eng.vram_lend(vdev, 0)
             self.vision.reclaim = self.vision.reserve = None
-            print(f"vision encoder: Mistral 5, device memory borrowed from free pages of the KV pool on cuda:{vdev} per image "
+            vtag = "Hy4-flash" if getattr(self.profile, "is_hy4", False) else "Mistral 5"
+            vpool = "dpool VMM tail" if getattr(self.profile, "is_hy4", False) else "free pages of the KV pool"
+            print(f"vision encoder: {vtag}, device memory borrowed from {vpool} on cuda:{vdev} per image "
                   f"(QE_VISION_WAIT_S {self.vision.wait_s:.0f} s at most)", flush=True)
         if self.engine.has("grammar"):
             self.grammars = Grammars(tok_json, self.engine.vocab(), sorted(self.eos))
