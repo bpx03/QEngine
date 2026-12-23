@@ -620,6 +620,7 @@ struct FE {
     Slot& S() { return sl[cs]; }
     // the single-sequence decode of slot cs
     int k = 0;               // drafts of the running sequence (0: plain decoding)
+    bool mtp_k_logged = false;  // the cap line: printed once, on the first request the cap shortens
     int lk_next = 0;         // device lookup drafts for the next step (FLASH_LOOKUP=1; 0: MTP step)
     bool prev_lk = false;    // the last step was a lookup step (only the fill's MTP draft exists)
     // lookahead (qe_set_lookahead): a step launched ahead, not yet returned

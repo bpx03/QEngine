@@ -268,6 +268,8 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     }
     e->ctx = max_t > 0 ? max_t : NATIVE_CTX;
     e->kmax = env_int("FLASH_MTP_K", 3);
+    if (env_set("FLASH_MTP_K"))  // it caps the k a request asks for; it does not set the count
+        fprintf(stderr, "[qflash] MTP drafts: FLASH_MTP_K=%d caps the k a request asks for (the model profile or --mtp-k sets that k)\n", e->kmax);
     // [small-vram] one card below 18 GiB (8 / 12 / 16 GB, flash_pp::small_vram_pick): the slot
     // count first (the most of 4 / 2 / 1 whose part without experts fits at min(context, 32K); KV in host RAM: without the
     // KV term), the context after it (the fit below plans that part with the calibrated tp_fixed_real). FLASH_MAX_SEQS
