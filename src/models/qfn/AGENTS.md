@@ -20,6 +20,7 @@ model dir `src/models/qwen4/`). Namespace `flash`.
 | `kv_seq.cu`, `kv_*.h`, `kv_stream_host.cuh` | sequence state (slots, archive), eviction, KV on disk, KV streaming, admission placement and refill rules (`kv_place.h`) |
 | `drafter_dfl.cuh` | DFlash2 block drafter (Qwen4 default); lookup-draft policy and ring: `src/common/drafter_lookup.h` |
 | `exchange_pp.*`, `exchange_pp_plan.h` | pipeline-parallel driver and its pure-host planner |
+| `drafter_mtp_k.h` | the draft-count law (`flash::mtp_k_eff`: the request's k under the `FLASH_MTP_K` cap), host-only for `tests/mtp_k_unit.cpp` |
 | `format.cuh`, `format_ngram.h` | expert-format branches (`nf4_layer_format`; group sizes and the NF4 / kf kernel levels checked against `src/common/qtypes.h` at compile time); n-gram (PLE) table formats |
 | `steer*.h/.cuh` | activation steering |
 | `capi.cpp` + `capi_*.inc`, `capi_guard.h` | C API for the server (one TU); NaN-guard abort rule |
