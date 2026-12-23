@@ -1,0 +1,103 @@
+# Contributors
+
+Releases land in this repository as single commits, so the history does not show everybody who helped. These people did:
+their code, ideas, reports and tests are in the engine. Both lists are in the order of the first contribution, here or on
+[club-3090](https://github.com/noonghunna/club-3090). Thank you!
+
+**Code**
+
+- [lh2892](https://github.com/lh2892): the 6-bit n-gram table, which saves 12.8 GB of RAM on Flash-Next
+  ([#56](https://github.com/bpx03/QEngine/pull/56)), and the idea of INT8 weights for the 27B
+  ([#1](https://github.com/bpx03/QEngine/pull/1))
+- [noonghunna](https://github.com/noonghunna): the converter for AutoRound exports of Qwen4-35B-A3B, in 2.3.0
+  ([#76](https://github.com/bpx03/QEngine/pull/76)), and many proposals and bug reports, from thinking budgets
+  ([#4](https://github.com/bpx03/QEngine/issues/4)) to corrupted long prompts
+  ([#60](https://github.com/bpx03/QEngine/issues/60))
+- [jorgermp](https://github.com/jorgermp): GLM-5.3-Flash on four cards
+  ([#43](https://github.com/bpx03/QEngine/pull/43)), and the reports behind three fixes
+  ([#3](https://github.com/bpx03/QEngine/issues/3), [#21](https://github.com/bpx03/QEngine/issues/21),
+  [#44](https://github.com/bpx03/QEngine/issues/44))
+- [Hazelhof](https://github.com/Hazelhof): DeepSeek's context in 3.6x less memory
+  ([#194](https://github.com/bpx03/QEngine/pull/194)), the draft limit of Flash-Next made visible ([#166](https://github.com/bpx03/QEngine/pull/166)), and more than twenty
+  reports measured on up to four RTX 5080, from a crash at load ([#11](https://github.com/bpx03/QEngine/issues/11)) to large images on 16 GB
+  cards ([#190](https://github.com/bpx03/QEngine/issues/190))
+- [Berberian007](https://github.com/Berberian007): more W4A16 exports in the Flash-Next converter
+  ([#23](https://github.com/bpx03/QEngine/pull/23)), and the report that NVLink bridges stayed unused
+  ([club-3090 #2000](https://github.com/noonghunna/club-3090/issues/2000))
+- [aarisr](https://github.com/aarisr): a fix in the NaN diagnostics
+  ([#45](https://github.com/bpx03/QEngine/pull/45)), and four bug reports
+  ([#40](https://github.com/bpx03/QEngine/issues/40), [#41](https://github.com/bpx03/QEngine/issues/41),
+  [#47](https://github.com/bpx03/QEngine/issues/47), [#175](https://github.com/bpx03/QEngine/issues/175))
+- [liqlos](https://github.com/liqlos): lookup drafts on pipeline stages
+  ([#124](https://github.com/bpx03/QEngine/pull/124))
+- [zhanmu-tw](https://github.com/zhanmu-tw): dashboard statistics that can be selected and copied
+  ([#143](https://github.com/bpx03/QEngine/pull/143))
+
+**Reports, ideas and tests**
+
+- [paulp83](https://github.com/paulp83): the first runs on RTX 5090, which brought the RTX 4090 and 5090 code into the
+  Docker images ([club-3090 #1826](https://github.com/noonghunna/club-3090/issues/1826))
+- [eddietheengineer](https://github.com/eddietheengineer): faults on long prompts with two cards
+  ([#2](https://github.com/bpx03/QEngine/issues/2), [#62](https://github.com/bpx03/QEngine/issues/62)); the script from
+  the first report became one of my tests
+- [henrykrinkle01](https://github.com/henrykrinkle01): slow links and empty settings
+  ([club-3090 #1841](https://github.com/noonghunna/club-3090/discussions/1841)), and weight files that pushed the n-gram
+  table out of RAM ([#6](https://github.com/bpx03/QEngine/issues/6))
+- [scrugo-labs](https://github.com/scrugo-labs): replies that stopped at a quoted template marker
+  ([#7](https://github.com/bpx03/QEngine/issues/7))
+- [cristianflorett](https://github.com/cristianflorett): slow decode through host memory
+  ([#20](https://github.com/bpx03/QEngine/issues/20)) and arrays too small for six cards
+  ([#157](https://github.com/bpx03/QEngine/issues/157))
+- [tvhdc](https://github.com/tvhdc): what keeps four RTX 3080 with 20 GB from starting
+  ([#9](https://github.com/bpx03/QEngine/issues/9))
+- [chimpera](https://github.com/chimpera): memory placement on boards that do not report their NUMA nodes
+  ([#16](https://github.com/bpx03/QEngine/pull/16))
+- [FurudeErika](https://github.com/FurudeErika): measurements on two cards that made the start-up log clearer
+  ([#22](https://github.com/bpx03/QEngine/issues/22))
+- [dgaglioni](https://github.com/dgaglioni): aborts in long agent runs without P2P
+  ([#25](https://github.com/bpx03/QEngine/issues/25))
+- [gbinka](https://github.com/gbinka): the cause of those aborts ([#34](https://github.com/bpx03/QEngine/pull/34))
+- [pancakeseo](https://github.com/pancakeseo): restore points for agents that change the end of a prompt
+  ([#48](https://github.com/bpx03/QEngine/issues/48))
+- [andrew-d](https://github.com/andrew-d): garbled parallel replies with the bf16 cache, cause included
+  ([#49](https://github.com/bpx03/QEngine/issues/49))
+- [turnavies](https://github.com/turnavies): a transfer path that changed the output of long prompts, and how to fix it
+  ([#50](https://github.com/bpx03/QEngine/issues/50), [#51](https://github.com/bpx03/QEngine/pull/51))
+- [fricwalter](https://github.com/fricwalter): the cause of the start-up fault under WSL2, found independently, and the test of the fix
+  ([#69](https://github.com/bpx03/QEngine/issues/69))
+- [MistyMoonR](https://github.com/MistyMoonR): three bugs with `--replicas`
+  ([#71](https://github.com/bpx03/QEngine/issues/71), [#72](https://github.com/bpx03/QEngine/issues/72),
+  [#127](https://github.com/bpx03/QEngine/issues/127)) and the first numbers from RTX 4090 cards
+  ([#103](https://github.com/bpx03/QEngine/discussions/103))
+- [mdxl](https://github.com/mdxl): a crash behind an old test switch
+  ([#74](https://github.com/bpx03/QEngine/issues/74))
+- [spirkaa](https://github.com/spirkaa): the request for speed and draft counters in every reply
+  ([#82](https://github.com/bpx03/QEngine/issues/82))
+- [NasonZ](https://github.com/NasonZ): the request for a way to convert fine-tunes
+  ([#85](https://github.com/bpx03/QEngine/issues/85))
+- [rboliver70](https://github.com/rboliver70): a hang on two cards without P2P, and the request behind `logit_bias`
+  ([#93](https://github.com/bpx03/QEngine/issues/93))
+- [phuongncn](https://github.com/phuongncn): the request for a 4-bit KV cache on Qwen4-35B-A3B
+  ([#95](https://github.com/bpx03/QEngine/issues/95))
+- [neilitalia](https://github.com/neilitalia): a hand-made conversion that kept every untouched weight, as the converter
+  does now ([#98](https://github.com/bpx03/QEngine/issues/98))
+- [JanTren](https://github.com/JanTren): tool arguments written as Python's `True` and `False`
+  ([#100](https://github.com/bpx03/QEngine/issues/100))
+- [pewu78](https://github.com/pewu78): seven bugs in the Windows panel and launcher, from
+  [#112](https://github.com/bpx03/QEngine/issues/112) to [#134](https://github.com/bpx03/QEngine/issues/134)
+- [hshamilt](https://github.com/hshamilt): a crash with host timing switched on
+  ([#145](https://github.com/bpx03/QEngine/issues/145))
+- [wannagoxuf](https://github.com/wannagoxuf): DeepSeek-V4.1-Flash on four cards, before the engine could do it
+  ([#147](https://github.com/bpx03/QEngine/pull/147))
+- [ben0112](https://github.com/ben0112): the first runs of DeepSeek-V4.1-Flash on four real cards
+  ([#170](https://github.com/bpx03/QEngine/discussions/170))
+- [3dh-de](https://github.com/3dh-de): broken and cut tool calls
+  ([#160](https://github.com/bpx03/QEngine/issues/160)), and the request for a token ban for the whole server
+  ([#162](https://github.com/bpx03/QEngine/issues/162))
+
+And thank you, [club-3090](https://github.com/noonghunna/club-3090)! Around noonghunna's project a great community has
+grown, on GitHub and on Discord. Its members run QEngine on hardware I do not own and write down what they find, and
+the project's benchmark and quality tests are part of my own release tests.
+
+If your work is in the engine and your name is missing here, please open an
+[issue](https://github.com/bpx03/QEngine/issues).

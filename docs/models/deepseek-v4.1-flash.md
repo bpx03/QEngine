@@ -90,10 +90,11 @@ is ready after about 35 s on my machine (files read from NVMe, derived files alr
     DSV4_NC=4 server/run.sh 8080 --model models/DeepSeek-V4.1-Flash-1214-QEngine/UD-IQ2_XXS
 
 The attention, the experts and the output head are split over the first four visible cards, and the fourth card holds more
-experts in VRAM. **This has not been run on a machine with four cards yet.** It was checked with four ranks on three cards
-(two ranks share a card): with the same experts in VRAM the tokens and logits are equal to those of three cards, with and
-without P2P, and 20,000 one-token steps on each way of exchange ran without an error. How four real cards wait for each other
-and how fast they are is untested, so it is off by default. Results are welcome.
+experts in VRAM. [ben0112](https://github.com/bpx03/QEngine/discussions/170) ran it on four RTX 3090 (2.5.0, PCIe 3.0, P2P): with the same
+experts in VRAM 13 of 13 checks were equal to three cards, and 4,000 one-token steps on each way of exchange ran without a
+difference. Against three cards on that machine, decode was 3 to 29 % faster (code 65.4 -> 79.4 tokens per second), a prompt of
+20K tokens about the same and one of 138K 5 % slower. I have no machine with four cards myself, so it stays off by default.
+More results are welcome.
 
 - **GPU P2P between every pair is recommended, not required**, the same as for three cards. When a pair has no P2P, all cards
   exchange through pinned host memory, which is slower; a line at start says which way is used, and `DSV4_NOP2P=1` forces host
@@ -213,7 +214,7 @@ not; activation steering (`QE_STEER*`) does. The full list is in [docs/advanced.
 | `--no-prefix-share` | off | off-switch: no shared copies of system prompts |
 | `--no-dspark` | off | off-switch: decode without the draft model (much slower) |
 | `--engine-args "<flags>"` | – | engine flags, e.g. `--cpu-threads N` (default 24), `--reserve-gb X` (VRAM left free per card, default 0.6) |
-| `DSV4_NC` | `3` | cards: `4` is opt-in and not tested on real four-card hardware ([above](#four-cards)) |
+| `DSV4_NC` | `3` | cards: `4` is opt-in, measured by a user on four RTX 3090 ([above](#four-cards)) |
 | `DSV4_KV_PACKED` | off | `1`: context memory about 3.6x smaller, same values ([below](#packed-kv-rows)) |
 | `DSV4_EGMIRROR` | off | faster long prompts on btrfs / XFS through reflink copies of the two Engram shards ([docs](../advanced.md#deepseek-v41-flash)) |
 

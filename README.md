@@ -366,6 +366,40 @@ See [Troubleshooting](docs/advanced.md#troubleshooting) for more cases. To repor
 - [Checkpoint formats](docs/formats.md): file layouts
 - <a id="changelog"></a>[Releases](https://github.com/bpx03/QEngine/releases): changes by version
 
+## Contributors
+
+I build QEngine on one home machine, but not alone. These people wrote code that is in the engine:
+
+- [lh2892](https://github.com/lh2892): the 6-bit n-gram table ([#56](https://github.com/bpx03/QEngine/pull/56))
+- [noonghunna](https://github.com/noonghunna): the converter for AutoRound exports of Qwen4-35B-A3B ([#76](https://github.com/bpx03/QEngine/pull/76))
+- [jorgermp](https://github.com/jorgermp): GLM-5.3-Flash on four cards ([#43](https://github.com/bpx03/QEngine/pull/43))
+- [Hazelhof](https://github.com/Hazelhof): DeepSeek's context in 3.6x less memory ([#194](https://github.com/bpx03/QEngine/pull/194)), Flash-Next's draft limit ([#166](https://github.com/bpx03/QEngine/pull/166))
+- [Berberian007](https://github.com/Berberian007): more W4A16 exports in the Flash-Next converter ([#23](https://github.com/bpx03/QEngine/pull/23))
+- [aarisr](https://github.com/aarisr): a fix in the NaN diagnostics ([#45](https://github.com/bpx03/QEngine/pull/45))
+- [liqlos](https://github.com/liqlos): lookup drafts on pipeline stages ([#124](https://github.com/bpx03/QEngine/pull/124))
+- [zhanmu-tw](https://github.com/zhanmu-tw): dashboard statistics that can be selected and copied ([#143](https://github.com/bpx03/QEngine/pull/143))
+
+And these people made it better with bug reports, ideas and tests, often on hardware I do not own:
+[paulp83](https://github.com/paulp83), [eddietheengineer](https://github.com/eddietheengineer),
+[henrykrinkle01](https://github.com/henrykrinkle01), [scrugo-labs](https://github.com/scrugo-labs),
+[cristianflorett](https://github.com/cristianflorett), [tvhdc](https://github.com/tvhdc),
+[chimpera](https://github.com/chimpera),
+[FurudeErika](https://github.com/FurudeErika), [dgaglioni](https://github.com/dgaglioni),
+[gbinka](https://github.com/gbinka), [pancakeseo](https://github.com/pancakeseo),
+[andrew-d](https://github.com/andrew-d), [turnavies](https://github.com/turnavies),
+[fricwalter](https://github.com/fricwalter), [MistyMoonR](https://github.com/MistyMoonR),
+[mdxl](https://github.com/mdxl), [spirkaa](https://github.com/spirkaa), [NasonZ](https://github.com/NasonZ),
+[rboliver70](https://github.com/rboliver70), [phuongncn](https://github.com/phuongncn),
+[neilitalia](https://github.com/neilitalia), [JanTren](https://github.com/JanTren),
+[pewu78](https://github.com/pewu78), [hshamilt](https://github.com/hshamilt),
+[wannagoxuf](https://github.com/wannagoxuf), [ben0112](https://github.com/ben0112), [3dh-de](https://github.com/3dh-de).
+
+Thank you also to [club-3090](https://github.com/noonghunna/club-3090): around noonghunna's project a great community has grown,
+on GitHub and on Discord, and its benchmark and quality tests are part of my own release tests.
+
+Who did what is in [docs/contributors.md](docs/contributors.md). If your work is in the engine and your name is missing,
+please open an [issue](https://github.com/bpx03/QEngine/issues).
+
 ## Contributing
 
 Bug reports, benchmark results and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) describes what a pull
