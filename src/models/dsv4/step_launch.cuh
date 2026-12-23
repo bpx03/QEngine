@@ -12,6 +12,11 @@ static void q_fp4(cudaStream_t s, float* x, int ldx, int n, int K, int blk, int 
     size_t warps = (size_t)n * (K / 32);
     k_q_fp4<<<cdiv(warps * 32, 256), 256, 0, s>>>(x, ldx, n, K, blk, e4, ob, ldb);
 }
+// [dsv4-kvpack] the packed writer (k_q_fp4_pk)
+static void q_fp4_pk(cudaStream_t s, float* x, int ldx, int n, int K, int blk, int e4, uint8_t* ob, int ob_rb) {
+    size_t warps = (size_t)n * (K / 32);
+    k_q_fp4_pk<<<cdiv(warps * 32, 256), 256, 0, s>>>(x, ldx, n, K, blk, e4, ob, ob_rb);
+}
 static void rms(cudaStream_t s, const float* x, int ldx, const float* w, float* y, int ldy, int n, int K) {
     if (n > 0) k_rms<<<n, 256, 0, s>>>(x, ldx, w, y, ldy, K);
 }

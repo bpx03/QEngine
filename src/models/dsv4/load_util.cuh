@@ -451,7 +451,7 @@ static void lz_cap_ctx(Engine* E, Card& c, const size_t base[12], size_t keep) {
     size_t fr = 0, to = 0;
     DCK(cudaMemGetInfo(&fr, &to));
     const size_t room = fr > keep ? (fr - keep) / 4 * 3 : 0;
-    const size_t pk = (size_t)KVPG * HD * 2, pi = (size_t)KVPG * IDIM * 2;
+    const size_t pk = kv_page_b(), pi = ik_page_b();
     auto pages = [&](int si, int m) { return ((si == 3 ? m : m / 2 + 1) + KVPG - 1) / KVPG + (E->kvP[si] - E->kvcap[si]); };
     auto caps = [&](int m, size_t cap[12]) {
         for (int si = 0; si < 4; si++) cap[si] = lz_up((size_t)pages(si, m) * pk), cap[4 + si] = lz_up((size_t)pages(si, m) * pi);
@@ -519,8 +519,8 @@ static void lz_sync_base(Engine* E) {
     for (int si = 0; si < 4; si++) {
         size_t b = SIZE_MAX, m = SIZE_MAX;
         for (auto& c : E->cards) {
-            b = std::min({b, c.lzb[si].base / ((size_t)KVPG * HD * 2), c.lzb[4 + si].base / ((size_t)KVPG * IDIM * 2)});
-            m = std::min({m, c.lzb[si].mapped / ((size_t)KVPG * HD * 2), c.lzb[4 + si].mapped / ((size_t)KVPG * IDIM * 2)});
+            b = std::min({b, c.lzb[si].base / kv_page_b(), c.lzb[4 + si].base / ik_page_b()});
+            m = std::min({m, c.lzb[si].mapped / kv_page_b(), c.lzb[4 + si].mapped / ik_page_b()});
         }
         E->kvB[si] = (int)std::min<size_t>(E->kvP[si], b);
         E->kvM[si] = (int)std::min<size_t>(E->kvP[si], m);

@@ -59,19 +59,21 @@ static void compressor(Engine* E, Card& c, const Layer& W, int l, int s, int n) 
     lin32(c, W.i_wk, IDIM, HD, lat, HD, ng, ikf, IDIM);
     rms(c.st, ikf, IDIM, W.i_knorm, ikf, IDIM, ng, IDIM);
     rope(c.st, ikf, IDIM, ng, 1, IDIM, c.cosv[1], c.sinv[1], g0 * r, r, 0);
-    q_fp4(c.st, ikf, IDIM, ng, IDIM, 32, 0, c.src[si].ik + (size_t)g0 * IDIM, IDIM);
+    if (E_kvpk) q_fp4_pk(c.st, ikf, IDIM, ng, IDIM, 32, 0, (uint8_t*)ik_rowp(c.src[si].ik, g0), IKP_RB);
+    else q_fp4(c.st, ikf, IDIM, ng, IDIM, 32, 0, c.src[si].ik + (size_t)g0 * IDIM, IDIM);
     // compressed KV
     rope(c.st, lat, HD, ng, 1, HD, c.cosv[1], c.sinv[1], g0 * r, r, 0);
-    q_fp4(c.st, lat, HD, ng, HD, 16, 1, c.src[si].ckv + (size_t)g0 * HD, HD);
+    if (E_kvpk) q_fp4_pk(c.st, lat, HD, ng, HD, 16, 1, (uint8_t*)kv_rowp(c.src[si].ckv, g0), KVPK_RB);
+    else q_fp4(c.st, lat, HD, ng, HD, 16, 1, c.src[si].ckv + (size_t)g0 * HD, HD);
     E->tc[si] = g0 + ng;
     // broadcast the new rows to the cards that hold later consumers
     for (auto& o2 : E->cards) {
         if (via_x1) break;   // review r10 M2: in attn_split's X1
         if (&o2 == &c || (o2.l1 <= l && !E->asplit)) continue;   // R8 split: every card attends
         // (UVA copies over P2P: capturable in the decode step graph, R10)
-        DCK(cudaMemcpyAsync(o2.src[si].ckv + (size_t)g0 * HD, c.src[si].ckv + (size_t)g0 * HD, (size_t)ng * HD * 2,
+        DCK(cudaMemcpyAsync(kv_rowp(o2.src[si].ckv, g0), kv_rowp(c.src[si].ckv, g0), (size_t)ng * kv_row_b(),
                             cudaMemcpyDefault, c.st));
-        DCK(cudaMemcpyAsync(o2.src[si].ik + (size_t)g0 * IDIM, c.src[si].ik + (size_t)g0 * IDIM, (size_t)ng * IDIM * 2,
+        DCK(cudaMemcpyAsync(ik_rowp(o2.src[si].ik, g0), ik_rowp(c.src[si].ik, g0), (size_t)ng * ik_row_b(),
                             cudaMemcpyDefault, c.st));
     }
 }
@@ -93,6 +95,8 @@ static const bool E_idxc_off = getenv("DSV4_NOIDXC") != nullptr;
 // [dsv4-ctx2-idxf] prefill (hoisted indexer): index scores on tensor cores fused with the head reduce (k_idx_pf, no S
 // tensor; order-only); DSV4_NOIDXPF=1 = cuBLAS score GEMM + k_idx_reduce
 static const bool E_idxpf_off = getenv("DSV4_NOIDXPF") != nullptr;
+// [dsv4-kvpack] the packed index rows are read by k_idx_pf / k_idx_score, not by the cuBLAS GEMM path: packed = fused
+static const bool E_idxpf_on = !E_idxpf_off || E_kvpk;
 static const int IDXSR_MINT = getenv("DSV4_IDXSR_MINT") ? std::max(0, atoi(getenv("DSV4_IDXSR_MINT"))) : 3072;
 // [dsv4-rel2-p1b] ldc_run > 0: the run writes a key tile of ldc_run columns (N's algorithm, Nrun <= ldc_run columns)
 static bool idxh_check(Card& c, int rows, int N, int K, int nref, int Nrun = 0, int ldc_run = 0) {
@@ -122,7 +126,7 @@ static bool indexer_hoist(Engine* E, Card& c, const Layer& W, int l, int s, int 
     const size_t b_qib = al256((size_t)n * NQ * 2), b_wi = al256((size_t)n * IH * 4), b_qi = al256((size_t)QP * NQ * 4);
     const size_t used = b_qib + b_wi + b_qi;
     const int TKh = std::min(T, idx_tk(E->o.maxctx));   // [dsv4-rel2-p1b] score key tile (= T up to IDX_TK keys)
-    const bool fz = !E_idxpf_off;   // [dsv4-ctx2-idxf] fused tensor-core scores: no S
+    const bool fz = E_idxpf_on;   // [dsv4-ctx2-idxf] fused tensor-core scores: no S
     const size_t per = (fz ? 0 : (size_t)IH * TKh * 4) + (size_t)T * 4 + (size_t)nbk * 4;   // S, sc, bs per query row
     if (used + 3 * 256 + per * QB > budget) return false;
     int QBe = (int)std::min<size_t>((budget - used - 3 * 256) / per / QB * QB, (size_t)(n + QB - 1) / QB * QB);
@@ -179,7 +183,7 @@ static bool indexer_hoist(Engine* E, Card& c, const Layer& W, int l, int s, int 
         const int nb = std::min(QBe, n - b0);
         const int nbf = std::min(nb, std::max(0, nfull - b0));
         const int nc = nbf > 0 ? (E_idxt_off ? T : ncols(b0, nbf)) : 0;
-        if (fz) k_idx_pf<<<cdiv(nb, IPF_R), 256, 0, st>>>(qib + (size_t)b0 * NQ, wi + (size_t)b0 * IH, nb, c.src[si].ik, T, s + b0, r, sc, T);
+        if (fz) k_idx_pf<<<cdiv(nb, IPF_R), 256, 0, st>>>(qib + (size_t)b0 * NQ, wi + (size_t)b0 * IH, nb, c.src[si].ik, ikpk_c(c.src[si].ik), T, s + b0, r, sc, T);
         for (int t0 = 0; t0 < T && !fz; t0 += TKh) {   // [dsv4-rel2-p1b] key tiles (one = the old calls)
             const int tn = std::min(TKh, T - t0);
             const bf16* ikt = c.src[si].ik + (size_t)t0 * IDIM;
@@ -240,11 +244,11 @@ static void indexer(Engine* E, Card& c, const Layer& W, int l, int s, int n, int
             float* scc = S;          // [n][NCP]
             DCHECK((size_t)n * NCP <= (size_t)QB * IH * TKm && (size_t)n * CAND_K <= (size_t)QB * E->o.maxctx, "idx cand ws");
             k_cand_list<<<n, 1024, 0, c.st>>>(c.cand, ldc, nbk, blist, CAND_K);
-            k_idx_sr<true><<<dim3(NCP / IDXSR_NT, n), IDXSR_NT, 0, c.st>>>(qib, wi, n, ik, T, s, r, scc, NCP, blist, CAND_K);
+            k_idx_sr<true><<<dim3(NCP / IDXSR_NT, n), IDXSR_NT, 0, c.st>>>(qib, wi, n, ik, ikpk_c(ik), T, s, r, scc, NCP, blist, CAND_K);
             k_topk<<<n, 1024, 0, c.st>>>(scc, NCP, NCP, k, c.sel, ITOPK, nullptr, 0, blist);
             return;
         }
-        k_idx_sr<false><<<cdiv(T, IDXSR_NT), IDXSR_NT, 0, c.st>>>(qib, wi, n, ik, T, s, r, sc, T, nullptr, 0);
+        k_idx_sr<false><<<cdiv(T, IDXSR_NT), IDXSR_NT, 0, c.st>>>(qib, wi, n, ik, ikpk_c(ik), T, s, r, sc, T, nullptr, 0);
         if (l == CAND_SRC) {
             k_cand_blocks<<<cdiv((size_t)n * nbk, 256), 256, 0, c.st>>>(sc, T, n, T, s, r, bs, nbk);
             k_topk<<<n, 1024, 0, c.st>>>(bs, nbk, nbk, CAND_K, nullptr, 0, c.cand, ldc);
@@ -264,13 +268,13 @@ static void indexer(Engine* E, Card& c, const Layer& W, int l, int s, int n, int
         // [dsv4-rel2-p1b] over key tiles of TKm x QB / nb (one tile = the whole T up to TKm keys at QB rows)
         const int tk = (int)std::min<size_t>((size_t)T, (size_t)TKm * QB / nb);
         // review ctx1 M1: prefill rows here (a fallback of the hoist, chunks of 9..64 rows) score as the hoist does
-        if (n > MAXR && !E_idxpf_off)
-            k_idx_pf<<<cdiv(nb, IPF_R), 256, 0, c.st>>>(qib, wi, nb, c.src[si].ik, T, s + b0, r, sc, T);
-        for (int t0 = 0; t0 < T && !(n > MAXR && !E_idxpf_off); t0 += tk) {
+        if (n > MAXR && E_idxpf_on)
+            k_idx_pf<<<cdiv(nb, IPF_R), 256, 0, c.st>>>(qib, wi, nb, c.src[si].ik, ikpk_c(c.src[si].ik), T, s + b0, r, sc, T);
+        for (int t0 = 0; t0 < T && !(n > MAXR && E_idxpf_on); t0 += tk) {
             const int tn = std::min(tk, T - t0);
             const bf16* ikt = c.src[si].ik + (size_t)t0 * IDIM;
             if (n <= MAXR)   // fixed summation order for any row count: a verify pass matches one-row steps exactly
-                k_idx_score<<<cdiv(tn, 8), 256, 0, c.st>>>(qib, nb * IH, ikt, tn, S);
+                k_idx_score<<<cdiv(tn, 8), 256, 0, c.st>>>(qib, nb * IH, ikt, ikpk_c(ikt), tn, S);
             else
                 gemm_bf16(c.blas, qib, IDIM, ikt, IDIM, S, tn, nb * IH, tn, IDIM);
             k_idx_reduce<<<cdiv((size_t)nb * tn, 256), 256, 0, c.st>>>(S, wi, nb, tn, s + b0, r, sc + t0, T, t0);
@@ -459,7 +463,7 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
         const int nsplit = std::max(1, std::min(32, (nk + AT_KT - 1) / AT_KT));
         const SrcCache* sc = W.ratio ? &k.src[src_index(kv_src_of(l))] : nullptr;
         bf16* oq = rf && n == 1 && !E_oq_off ? k.d_obf : nullptr;   // R10: wo_a input quantized by the attention store
-        attn_kern(nk, nsplit)<<<dim3(n, A.ng, nsplit), 256, AT_SMEM, st>>>(q, s, kvw, sc ? sc->ckv : nullptr, nsel ? k.sel : nullptr, nsel,
+        attn_kern(nk, nsplit)<<<dim3(n, A.ng, nsplit), 256, AT_SMEM, st>>>(q, s, kvw, sc ? sc->ckv : nullptr, kvpk_c(sc ? sc->ckv : nullptr), nsel ? k.sel : nullptr, nsel,
                                                            ITOPK, A.sink, o, nsplit, k.part, W.ratio, -1, WIN, A.g0, kmask,
                                                            rf ? k.cosv[kind] : nullptr, rf ? k.sinv[kind] : nullptr, oq);
         if (nsplit > 1)
@@ -542,8 +546,13 @@ static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, 
     const bool cx = is_kv_src(l) && W.ratio;
     const int csi = cx ? src_index(l) : 0, cng = cx && c.cx_l == l ? c.cx_ng : 0, cg0 = cx && c.cx_l == l ? c.cx_g0 : 0;
     if (cx) {
-        xseg_add(g1, c.src[csi].ckv + (size_t)cg0 * HD, HD / 2, HD / 2, cng);
-        xseg_add(g1, c.src[csi].ik + (size_t)cg0 * IDIM, IDIM / 2, IDIM / 2, cng);
+        if (E_kvpk) {
+            xseg_add(g1, kv_rowp(c.src[csi].ckv, cg0), KVPK_RB / 4, KVPK_RB / 4, cng);
+            xseg_add(g1, ik_rowp(c.src[csi].ik, cg0), IKP_RB / 4, IKP_RB / 4, cng);
+        } else {
+            xseg_add(g1, c.src[csi].ckv + (size_t)cg0 * HD, HD / 2, HD / 2, cng);
+            xseg_add(g1, c.src[csi].ik + (size_t)cg0 * IDIM, IDIM / 2, IDIM / 2, cng);
+        }
     }
     PeerDst dst;
     for (int j = 0; j < NC; j++)
@@ -561,8 +570,13 @@ static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, 
                     : nsel ? xseg({{qp, qw1, qw1, 0, -1}, {A.ring, HD / 2, HD / 2, s, ARING - 1}, {k.sel, ITOPK, ITOPK, 0, -1}})
                            : xseg({{qp, qw1, qw1, 0, -1}, {A.ring, HD / 2, HD / 2, s, ARING - 1}});
             if (cx) {
-                xseg_add(gp, k.src[csi].ckv + (size_t)cg0 * HD, HD / 2, HD / 2, cng);
-                xseg_add(gp, k.src[csi].ik + (size_t)cg0 * IDIM, IDIM / 2, IDIM / 2, cng);
+                if (E_kvpk) {
+                    xseg_add(gp, kv_rowp(k.src[csi].ckv, cg0), KVPK_RB / 4, KVPK_RB / 4, cng);
+                    xseg_add(gp, ik_rowp(k.src[csi].ik, cg0), IKP_RB / 4, IKP_RB / 4, cng);
+                } else {
+                    xseg_add(gp, k.src[csi].ckv + (size_t)cg0 * HD, HD / 2, HD / 2, cng);
+                    xseg_add(gp, k.src[csi].ik + (size_t)cg0 * IDIM, IDIM / 2, IDIM / 2, cng);
+                }
             }
             xpull(k, gp, n, k.rx1, tag);
         }
@@ -961,13 +975,13 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
             const int* sp = nsel ? selp + (size_t)b0 * ITOPK : nullptr;
             const bf16* ck = scs[j] ? scs[j]->ckv : nullptr;
             if (E_tc5_off && nh == 16)
-                k_attn_tc3<1, 16><<<m, 256, tc3_smem<1, 16>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
+                k_attn_tc3<1, 16><<<m, 256, tc3_smem<1, 16>(), k.st>>>(q, s + b0, kvp, ck, kvpk_c(ck), sp, nsel, ITOPK, A.sink, o, h0);
             else if (E_tc5_off)
-                k_attn_tc3<2, 24><<<m, 256, tc3_smem<2, 24>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
+                k_attn_tc3<2, 24><<<m, 256, tc3_smem<2, 24>(), k.st>>>(q, s + b0, kvp, ck, kvpk_c(ck), sp, nsel, ITOPK, A.sink, o, h0);
             else if (nh == 16)   // [dsv4-pf13-attnsrc] transposed core, bit-identical to k_attn_tc3
-                k_attn_tc5<16><<<m, 256, tc5_smem<16>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
+                k_attn_tc5<16><<<m, 256, tc5_smem<16>(), k.st>>>(q, s + b0, kvp, ck, kvpk_c(ck), sp, nsel, ITOPK, A.sink, o, h0);
             else
-                k_attn_tc5<24><<<m, 256, tc5_smem<24>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
+                k_attn_tc5<24><<<m, 256, tc5_smem<24>(), k.st>>>(q, s + b0, kvp, ck, kvpk_c(ck), sp, nsel, ITOPK, A.sink, o, h0);
             rope(k.st, o + (size_t)h0 * HD, NH * HD, m, nh, HD, k.cosv[kind], k.sinv[kind], s + b0, 1, 1);
             k_to_bf16s<<<cdiv((size_t)m * nh * HD, 256), 256, 0, k.st>>>(o + (size_t)h0 * HD, NH * HD, m, nh * HD,
                                                                        ob + (size_t)h0 * HD, NH * HD);
@@ -1226,14 +1240,14 @@ static void attention(Engine* E, Card& c, const Layer& W, int l, int s, int n, i
         }
         if (m > MAXR && E->o.attn_tc) {
             if (E_attn2_off)
-                k_attn_tc<<<m, 256, TC_SMEM, st>>>(q, s + b0, kvb, sc ? sc->ckv : nullptr,
+                k_attn_tc<<<m, 256, TC_SMEM, st>>>(q, s + b0, kvb, sc ? sc->ckv : nullptr, kvpk_c(sc ? sc->ckv : nullptr),
                                                nsel ? c.sel + (size_t)b0 * ITOPK : nullptr, nsel, ITOPK, W.sink, o);
             else   // [dsv4-pf-attn2]: the same output, 2.3x faster (bank-conflict-free fragments, ldmatrix.trans for V)
-                k_attn_tc2<<<m, 256, TC2_SMEM, st>>>(q, s + b0, kvb, sc ? sc->ckv : nullptr,
+                k_attn_tc2<<<m, 256, TC2_SMEM, st>>>(q, s + b0, kvb, sc ? sc->ckv : nullptr, kvpk_c(sc ? sc->ckv : nullptr),
                                                nsel ? c.sel + (size_t)b0 * ITOPK : nullptr, nsel, ITOPK, W.sink, o);
         } else
         attn_kern(nk_a, nsplit)<<<dim3(m, NH / AT_HG, nsplit), 256, AT_SMEM, st>>>(
-            q, s + b0, kvb, sc ? sc->ckv : nullptr, nsel ? c.sel + (size_t)b0 * ITOPK : nullptr, nsel, ITOPK, W.sink, o,
+            q, s + b0, kvb, sc ? sc->ckv : nullptr, kvpk_c(sc ? sc->ckv : nullptr), nsel ? c.sel + (size_t)b0 * ITOPK : nullptr, nsel, ITOPK, W.sink, o,
             nsplit, c.part, W.ratio, kend, wlen, 0, kvm, nullptr, nullptr, nullptr);   // (the kernel's defaults: a pointer launch)
         if (nsplit > 1) k_attn_comb<<<dim3(m, NH), 256, 0, st>>>(c.part, nsplit, W.sink, o);
         rope(st, o, NH * HD, m, NH, HD, c.cosv[kind], c.sinv[kind], s + b0, 1, 1);
