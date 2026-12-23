@@ -70,15 +70,12 @@ constexpr int D = 5120, NL = 40, V = 129280, NE = 384, TOPK = 6, INTER = 2304;
 constexpr int NH = 64, HD = 512, RD = 64, QLR = 1280, OLR = 1024, OG = 8, WIN = 128;
 constexpr int HC = 4, NMIX = 24, HC_ITERS = 20;
 constexpr int IH = 32, IDIM = 128, ITOPK = 512, CAND_K = 2048, CAND_BS = 8, CAND_SRC = 20;
-// [dsv4-kvpack] opt-in packed 4-bit K/V rows (DSV4_KV_PACKED=1; 0/unset = the bf16 rows, byte-identical as before).
-// The compressed rows are already FP4-quantized values stored as bf16 (q_fp4): store the E2M1 code + the scale byte
-// and unpack on read (an unpacked value is exact in bf16: the product has at most 6 significant bits).
-//   compressed K/V row (HD=512, blk 16, E4M3 scale): 512 codes (HD/2 = 256 B) + 32 scale bytes = KVPK_RB 288 B
-//   index-key row (IDIM=128, blk 32, UE8M0 scale):   128 codes (IDIM/2 = 64 B) + 4 scale bytes = IKP_RB 68 B
-// (356 B per row together, against 1280 B bf16.)
+// [dsv4-kvpack] DSV4_KV_PACKED=1 (opt-in; 0 / unset = the bf16 rows): the compressed K/V rows and index keys as packed
+// 4-bit rows (format_kvpack.h), 356 B a pair instead of 1,280, the same values. Every address of a row goes through
+// kv_rowp / ik_rowp (state.cuh), every size through kv_row_b / ik_row_b
 constexpr int KVPK_RB = 288, IKP_RB = 68;
 static const bool E_kvpk = [] {
-    const char* v = getenv("DSV4_KV_PACKED");
+    const char* v = getenv("DSV4_KV_PACKED");   // 1 = packed 4-bit K/V rows (format_kvpack.h), 0 / unset = bf16
     if (!v || !*v) return false;
     return atoi(v) != 0 || !strcmp(v, "on") || !strcmp(v, "true");
 }();

@@ -214,7 +214,25 @@ not; activation steering (`QE_STEER*`) does. The full list is in [docs/advanced.
 | `--no-dspark` | off | off-switch: decode without the draft model (much slower) |
 | `--engine-args "<flags>"` | – | engine flags, e.g. `--cpu-threads N` (default 24), `--reserve-gb X` (VRAM left free per card, default 0.6) |
 | `DSV4_NC` | `3` | cards: `4` is opt-in and not tested on real four-card hardware ([above](#four-cards)) |
+| `DSV4_KV_PACKED` | off | `1`: context memory about 3.6x smaller, same values ([below](#packed-kv-rows)) |
 | `DSV4_EGMIRROR` | off | faster long prompts on btrfs / XFS through reflink copies of the two Engram shards ([docs](../advanced.md#deepseek-v41-flash)) |
+
+<a id="packed-kv-rows"></a>**Packed K/V rows (opt-in, `DSV4_KV_PACKED=1`)**
+
+The model rounds its compressed K/V rows to 4-bit values, and the engine stores them as 16-bit numbers. With this switch it
+stores the 4-bit codes and their scales and unpacks them on reading: the same values in 3.6x less memory.
+
+| context (`--max-ctx`) | rows and index keys per card | packed |
+|---|---:|---:|
+| 32,768 | 106 MB | 29 MB |
+| 262,144 | 840 MB | 234 MB |
+| 1,048,576 | 3,356 MB | 934 MB |
+
+With the lazy reservation (P2P) this memory is taken only while a long prompt needs it, so a short chat gains little. It
+matters most for a very long context on small cards, and for a static reservation, where the memory is held from the start.
+Measured on three RTX 3090s on December 23, 2026, one to three runs, with a fixed set of experts in VRAM so that runs can be
+compared: the same text with and without it, a prompt of 40,000 tokens took 11.7 s both ways, one of 100,000 tokens 28.3 s with
+it and 28.2 s without, and the writing speed was level.
 
 ## Quality
 

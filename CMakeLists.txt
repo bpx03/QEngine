@@ -285,6 +285,13 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_uneven_unit.cpp)
     add_test(NAME mistral5_uneven_${ng}c_unit COMMAND mistral5_uneven_${ng}c_unit)
   endforeach()
 endif()
+# packed 4-bit K/V rows of DeepSeek (DSV4_KV_PACKED): the functions its kernels call, on the CPU; needs only the CUDA headers
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/dsv4_kvpack_unit.cpp AND NOT WIN32)
+  add_executable(dsv4_kvpack_unit tests/dsv4_kvpack_unit.cpp)
+  target_include_directories(dsv4_kvpack_unit PRIVATE src)
+  target_include_directories(dsv4_kvpack_unit SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
+  add_test(NAME dsv4_kvpack_unit COMMAND dsv4_kvpack_unit)
+endif()
 # [r5-qtypes] the weight-format table: C++ = its Python twin (tools/qformats/qtypes.py) and the tools/dsv4 GGUF tables;
 # built only where both test files are present
 if(TARGET qtypes_unit AND NOT WIN32 AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qtypes.py)

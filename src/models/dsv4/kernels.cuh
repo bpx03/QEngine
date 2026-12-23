@@ -10,6 +10,7 @@
 #include <cstdint>
 
 #include "engine.h"
+#include "format_kvpack.h"   // [dsv4-kvpack]
 
 namespace dsv4 {
 

@@ -194,10 +194,10 @@
                 c.sv_sc[s] = (float*)dmalloc((size_t)(MAXR + 1) * HD * 4);
             }
         }
-        // [dsv4-kvpack] the arm's own line: which row form the compressed K/V pools hold
-        if (k == 0)
-            logf_("[dsv4-kvpack] compressed K/V rows: %s (%d B packed: 512 E2M1 codes + 32 E4M3 scales; index keys %d B: "
-                  "128 E2M1 codes + 4 UE8M0 scales)\n", E_kvpk ? "PACKED" : "bf16 (DSV4_KV_PACKED unset)", KVPK_RB, IKP_RB);
+        if (k == 0 && E_kvpk)   // [dsv4-kvpack]
+            logf_("compressed K/V rows: packed 4-bit (DSV4_KV_PACKED=1), %zu B per row and index key instead of %d%s\n",
+                  kv_row_b() + ik_row_b(), (HD + IDIM) * 2,
+                  getenv("DSV4_NOIDXPF") ? "; DSV4_NOIDXPF ignored (its cuBLAS path reads bf16 rows only)" : "");
         if (E->lz) {   // [dsv4-ctx-lazy] what the base mapping holds (2 MB multiples: a little above the base context)
             for (int s = 0; s < 4; s++)
                 E->kvB[s] = E->kvM[s] = std::min<int>(E->kvP[s], (int)std::min(c.lzb[s].mapped / kv_page_b(),
@@ -354,12 +354,12 @@
         }
         c.d_tok = (int*)dmalloc(C * 4);
         c.d_nll = (float*)dmalloc(C * 4);
-        DCK(cudaFuncSetAttribute(k_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, AT_SMEM));
-        DCK(cudaFuncSetAttribute(k_attn_s, cudaFuncAttributeMaxDynamicSharedMemorySize, AT_SMEM));   // [dsv4-dec3-atts]
-        DCK(cudaFuncSetAttribute(k_attn_s, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));   // (review atts L1: 2 blocks per SM)
-        DCK(cudaFuncSetAttribute(k_attn_o, cudaFuncAttributeMaxDynamicSharedMemorySize, AT_SMEM));   // [dsv4-dec2-attl] off path
-        DCK(cudaFuncSetAttribute(k_attn_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, TC_SMEM));
-        DCK(cudaFuncSetAttribute(k_attn_tc2, cudaFuncAttributeMaxDynamicSharedMemorySize, TC2_SMEM));   // [dsv4-pf-attn2]
+        DCK(cudaFuncSetAttribute(KR_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, AT_SMEM));
+        DCK(cudaFuncSetAttribute(KR_attn_s, cudaFuncAttributeMaxDynamicSharedMemorySize, AT_SMEM));   // [dsv4-dec3-atts]
+        DCK(cudaFuncSetAttribute(KR_attn_s, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));   // (review atts L1: 2 blocks per SM)
+        DCK(cudaFuncSetAttribute(KR_attn_o, cudaFuncAttributeMaxDynamicSharedMemorySize, AT_SMEM));   // [dsv4-dec2-attl] off path
+        DCK(cudaFuncSetAttribute(KR_attn_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, TC_SMEM));
+        DCK(cudaFuncSetAttribute(KR_attn_tc2, cudaFuncAttributeMaxDynamicSharedMemorySize, TC2_SMEM));   // [dsv4-pf-attn2]
     }
     xgate_init();   // (test hook: two ranks on one card)
     ldtl("cards (streams, cuBLAS, workspaces)");   // R24 [dsv4-r24-load] load timeline

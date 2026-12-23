@@ -14,24 +14,8 @@ __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, const uint
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
-// [dsv4-kvpack] 32 dims (part 0..15) of a key row into kr[4] (64 B): a bf16 row, a packed row, or zeros
-__device__ __forceinline__ void attn_load_kv32(const bf16* src, const uint8_t* psrc, int part, uint4* kr) {
-    if (psrc) {
-        __align__(16) bf16 tmp[32];
-        kvpk_row_unpack(psrc, part * 32, 32, tmp);
-        const uint4* t4 = (const uint4*)tmp;
-#pragma unroll
-        for (int u = 0; u < 4; u++) kr[u] = t4[u];
-    } else if (src) {
-        const uint4* s4 = (const uint4*)(src + part * 32);
-#pragma unroll
-        for (int u = 0; u < 4; u++) kr[u] = s4[u];
-    } else {
-#pragma unroll
-        for (int u = 0; u < 4; u++) kr[u] = make_uint4(0, 0, 0, 0);
-    }
-}
-__global__ void __launch_bounds__(256, 1) k_attn_tc(const float* q, int pos0, const bf16* kvw, const bf16* ckv, const uint8_t* ckvp,
+template <bool PK>
+__global__ void __launch_bounds__(256, 1) k_attn_tc(const float* q, int pos0, const bf16* kvw, const bf16* ckv,
                                                     const int* sel, int nsel, int ldsel, const float* sink, float* o) {
     extern __shared__ __align__(16) char tsm[];
     __half* Qs = (__half*)tsm;                                  // [64][512]
@@ -66,23 +50,24 @@ __global__ void __launch_bounds__(256, 1) k_attn_tc(const float* q, int pos0, co
             int kk = t >> 4, part = t & 15;
             int j = tile * TK + kk;
             const bf16* src = nullptr;
-            const uint8_t* psrc = nullptr;
             if (j < nw) src = kvw + (size_t)(p - nw + 1 + j) * HD;
             else if (j < nk) {
                 int c = si[j - nw];
-                if (c >= 0) { if (ckvp) psrc = ckvp + (size_t)c * KVPK_RB; else src = ckv + (size_t)c * HD; }
+                if (c >= 0) src = PK ? (const bf16*)((const uint8_t*)ckv + (size_t)c * KVPK_RB) : ckv + (size_t)c * HD;
             }
             __half2* dst = (__half2*)(Ks + kk * HD + part * 32);
-            uint4 kr[4];
-            attn_load_kv32(src, psrc, part, kr);
-#pragma unroll
-            for (int u = 0; u < 4; u++) {
-                const bf162* b2 = (const bf162*)&kr[u];
-#pragma unroll
-                for (int z = 0; z < 4; z++) {
-                    float2 f = __bfloat1622float2(b2[z]);
-                    dst[u * 4 + z] = __floats2half2_rn(f.x, f.y);
+            if (PK && j >= nw && src) {
+                kvpk_load32_fp16((const uint8_t*)src, part, (uint4*)dst);
+            } else if (src) {
+                const bf162* s2 = (const bf162*)(src + part * 32);
+#pragma unroll 8
+                for (int u = 0; u < 16; u++) {
+                    float2 f = __bfloat1622float2(s2[u]);
+                    dst[u] = __floats2half2_rn(f.x, f.y);
                 }
+            } else {
+#pragma unroll 8
+                for (int u = 0; u < 16; u++) dst[u] = __floats2half2_rn(0.f, 0.f);
             }
         }
         __syncthreads();
@@ -209,7 +194,8 @@ __global__ void __launch_bounds__(256, 1) k_attn_tc(const float* q, int pos0, co
 // ldmatrix.trans and 16 B key loads; the same tiles, mma sequence and softmax order: bit-identical output
 constexpr int QS2 = HD + 8, PS2 = TK + 8;
 constexpr int TC2_SMEM = NH * QS2 * 2 + TK * QS2 * 2 + NH * PS2 * 2;
-__global__ void __launch_bounds__(256, 1) k_attn_tc2(const float* q, int pos0, const bf16* kvw, const bf16* ckv, const uint8_t* ckvp,
+template <bool PK>
+__global__ void __launch_bounds__(256, 1) k_attn_tc2(const float* q, int pos0, const bf16* kvw, const bf16* ckv,
                                                     const int* sel, int nsel, int ldsel, const float* sink, float* o) {
     extern __shared__ __align__(16) char tsm[];
     __half* Qs = (__half*)tsm;                                  // [64][QS2]
@@ -244,26 +230,31 @@ __global__ void __launch_bounds__(256, 1) k_attn_tc2(const float* q, int pos0, c
             int kk = t >> 4, part = t & 15;
             int j = tile * TK + kk;
             const bf16* src = nullptr;
-            const uint8_t* psrc = nullptr;
             if (j < nw) src = kvw + (size_t)(p - nw + 1 + j) * HD;
             else if (j < nk) {
                 int c = si[j - nw];
-                if (c >= 0) { if (ckvp) psrc = ckvp + (size_t)c * KVPK_RB; else src = ckv + (size_t)c * HD; }
+                if (c >= 0) src = PK ? (const bf16*)((const uint8_t*)ckv + (size_t)c * KVPK_RB) : ckv + (size_t)c * HD;
             }
             uint4* dst = (uint4*)(Ks + kk * QS2 + part * 32);
-            uint4 kr[4];
-            attn_load_kv32(src, psrc, part, kr);
+            if (PK && j >= nw && src) {
+                kvpk_load32_fp16((const uint8_t*)src, part, dst);
+            } else if (src) {
+                const uint4* s4 = (const uint4*)(src + part * 32);
 #pragma unroll
-            for (int u = 0; u < 4; u++) {
-                uint4 o4;
-                const bf162* b2 = (const bf162*)&kr[u];
-                __half2* h2 = (__half2*)&o4;
+                for (int u = 0; u < 4; u++) {
+                    uint4 v = s4[u], o4;
+                    const bf162* b2 = (const bf162*)&v;
+                    __half2* h2 = (__half2*)&o4;
 #pragma unroll
-                for (int z = 0; z < 4; z++) {
-                    float2 f = __bfloat1622float2(b2[z]);
-                    h2[z] = __floats2half2_rn(f.x, f.y);
+                    for (int z = 0; z < 4; z++) {
+                        float2 f = __bfloat1622float2(b2[z]);
+                        h2[z] = __floats2half2_rn(f.x, f.y);
+                    }
+                    dst[u] = o4;
                 }
-                dst[u] = o4;
+            } else {
+#pragma unroll
+                for (int u = 0; u < 4; u++) dst[u] = make_uint4(0, 0, 0, 0);
             }
         }
         __syncthreads();
@@ -406,8 +397,8 @@ __device__ __forceinline__ void ldsm_x2(uint32_t* r, const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
                  : "=r"(r[0]), "=r"(r[1]) : "r"((uint32_t)__cvta_generic_to_shared(p)));
 }
-template <int MT, int NHR>
-__global__ void __launch_bounds__(256, 2) k_attn_tc3(const float* q, int pos0, const bf16* kvw, const bf16* ckv, const uint8_t* ckvp,
+template <int MT, int NHR, bool PK>
+__global__ void __launch_bounds__(256, 2) k_attn_tc3(const float* q, int pos0, const bf16* kvw, const bf16* ckv,
                                                     const int* sel, int nsel, int ldsel, const float* sink, float* o,
                                                     int h0) {
     constexpr int R = 16 * MT, ND = 8 / MT, DW = HD / ND, NT = DW / 8;
@@ -456,16 +447,27 @@ __global__ void __launch_bounds__(256, 2) k_attn_tc3(const float* q, int pos0, c
     // computes (raw bf16; zero rows for masked keys), converted to fp16 and stored at the top of the next tile
     const int kk = t >> 4, part = t & 15;
     uint4 kr[4];
+    bool raw = false;                                           // PK: kr holds a packed row's bytes (kvpk_raw8)
     auto kload = [&](int tile) {
         int j = tile * TK + kk;
         const bf16* src = nullptr;
-        const uint8_t* psrc = nullptr;
         if (j < nw) src = kvw + (size_t)(p - nw + 1 + j) * HD;
         else if (j < nk) {
             int c = si[j - nw];
-            if (c >= 0) { if (ckvp) psrc = ckvp + (size_t)c * KVPK_RB; else src = ckv + (size_t)c * HD; }
+            if (c >= 0) src = PK ? (const bf16*)((const uint8_t*)ckv + (size_t)c * KVPK_RB) : ckv + (size_t)c * HD;
         }
-        attn_load_kv32(src, psrc, part, kr);
+        if constexpr (PK) raw = j >= nw && src;
+        if (PK && raw) {
+#pragma unroll
+            for (int u = 0; u < 4; u++) kvpk_raw8((const uint8_t*)src, part * 4 + u, &kr[u]);
+        } else if (src) {
+            const uint4* s4 = (const uint4*)(src + part * 32);
+#pragma unroll
+            for (int u = 0; u < 4; u++) kr[u] = s4[u];
+        } else {
+#pragma unroll
+            for (int u = 0; u < 4; u++) kr[u] = make_uint4(0, 0, 0, 0);
+        }
     };
     __syncthreads();                                            // Ss
     kload(0);
@@ -483,6 +485,8 @@ __global__ void __launch_bounds__(256, 2) k_attn_tc3(const float* q, int pos0, c
                     float2 f = __bfloat1622float2(b2[z]);
                     h2[z] = __floats2half2_rn(f.x, f.y);
                 }
+                if constexpr (PK)
+                    if (raw) o4 = kvpk_fp16x8(kr[u]);
                 dst[u] = o4;
             }
             if (tile + 1 < ntile) kload(tile + 1);
@@ -613,8 +617,8 @@ __global__ void __launch_bounds__(256, 2) k_attn_tc3(const float* q, int pos0, c
 // barrier passes P and alpha to the PV step: O^T = V^T P^T on all 8 warps (64 dims x NHR heads each).
 template <int NHR>
 constexpr int tc5_smem() { return NHR * QS2 * 2 + TK * QS2 * 2 + NHR * PS2 * 2 + ITOPK * 4; }
-template <int NHR>
-__global__ void __launch_bounds__(256, 2) k_attn_tc5(const float* q, int pos0, const bf16* kvw, const bf16* ckv, const uint8_t* ckvp,
+template <int NHR, bool PK>
+__global__ void __launch_bounds__(256, 2) k_attn_tc5(const float* q, int pos0, const bf16* kvw, const bf16* ckv,
                                                     const int* sel, int nsel, int ldsel, const float* sink, float* o,
                                                     int h0) {
     constexpr int NN = NHR / 8, MW = HD / 8 / 16;               // head columns; m16 dim tiles per PV warp
@@ -652,22 +656,19 @@ __global__ void __launch_bounds__(256, 2) k_attn_tc5(const float* q, int pos0, c
         for (int n = 0; n < NN; n++) acc[m][n][0] = acc[m][n][1] = acc[m][n][2] = acc[m][n][3] = 0.f;
     const int kk = t >> 4, part = t & 15;
     uint4 kr[4];
+    bool raw = false;                                           // PK: kr holds a packed row's bytes (kvpk_raw8)
     auto kload = [&](int tile) {
         int j = tile * TK + kk;
         const bf16* src = nullptr;
-        const uint8_t* psrc = nullptr;
         if (j < nw) src = kvw + (size_t)(p - nw + 1 + j) * HD;
         else if (j < nk) {
             int c = si[j - nw];
-            if (c >= 0) { if (ckvp) psrc = ckvp + (size_t)c * KVPK_RB; else src = ckv + (size_t)c * HD; }
+            if (c >= 0) src = PK ? (const bf16*)((const uint8_t*)ckv + (size_t)c * KVPK_RB) : ckv + (size_t)c * HD;
         }
-        if (psrc) {
+        if constexpr (PK) raw = j >= nw && src;
+        if (PK && raw) {
 #pragma unroll
-            for (int u = 0; u < 4; u++) {
-                __align__(16) bf16 tmp[8];
-                kvpk_row_unpack(psrc, (u * 16 + part) * 8, 8, tmp);
-                kr[u] = *(const uint4*)tmp;
-            }
+            for (int u = 0; u < 4; u++) kvpk_raw8((const uint8_t*)src, u * 16 + part, &kr[u]);
         } else if (src) {
             const uint4* s4 = (const uint4*)src;                // 16 B pieces u * 16 + part: 256 B runs per u
 #pragma unroll
@@ -693,6 +694,8 @@ __global__ void __launch_bounds__(256, 2) k_attn_tc5(const float* q, int pos0, c
                     float2 f = __bfloat1622float2(b2[z]);
                     h2[z] = __floats2half2_rn(f.x, f.y);
                 }
+                if constexpr (PK)
+                    if (raw) o4 = kvpk_fp16x8(kr[u]);
                 dst[u * 16 + part] = o4;
             }
             if (tile + 1 < ntile) kload(tile + 1);

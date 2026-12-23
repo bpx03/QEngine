@@ -3,19 +3,19 @@
 // Piece of kernels.cuh (R5 split), included in namespace dsv4 after kernels/drafter.cuh; not standalone.
 // indexer scores for a few query rows in a fixed order (does not depend on the number of rows, unlike a cuBLAS
 // GEMM): S[q][t] = q_b [q][128] . k [t][128] (bf16 in, fp32 sums); warp per key, lane = 4 dims, tree sum
-__global__ void k_idx_score(const bf16* __restrict__ qb, int nq, const bf16* __restrict__ ik, const uint8_t* __restrict__ ikp, int T, float* S) {
+template <bool PK>
+__global__ void k_idx_score(const bf16* __restrict__ qb, int nq, const bf16* __restrict__ ik, int T, float* S) {
     const int t = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (t >= T) return;
     float k0, k1, k2, k3;
-    if (ikp) {   // [dsv4-kvpack] packed index row: the same values (e2m1 * e8m0 is exact)
+    if constexpr (PK) {   // [dsv4-kvpack]
         float f[4];
-        ikpk_row_unpack(ikp + (size_t)t * IKP_RB, lane * 4, 4, f);
-        k0 = f[0]; k1 = f[1]; k2 = f[2]; k3 = f[3];
+        ikpk_load4((const uint8_t*)ik + (size_t)t * IKP_RB, lane, f);
+        k0 = f[0], k1 = f[1], k2 = f[2], k3 = f[3];
     } else {
         uint2 kv = *(const uint2*)(ik + (size_t)t * IDIM + lane * 4);
         const bf16* kb = (const bf16*)&kv;
-        k0 = __bfloat162float(kb[0]); k1 = __bfloat162float(kb[1]); k2 = __bfloat162float(kb[2]);
-        k3 = __bfloat162float(kb[3]);
+        k0 = __bfloat162float(kb[0]), k1 = __bfloat162float(kb[1]), k2 = __bfloat162float(kb[2]), k3 = __bfloat162float(kb[3]);
     }
     for (int q = 0; q < nq; q++) {
         uint2 qv = *(const uint2*)(qb + (size_t)q * IDIM + lane * 4);
@@ -36,10 +36,9 @@ __global__ void k_idx_score(const bf16* __restrict__ qb, int nq, const bf16* __r
 // [dsv4-ctx1-cand] CAND true: one row per blockIdx.y; entry c of row i is key blist[i][c / 8] * 8 + c % 8 (layer 20's
 // candidate blocks in index order, -1 = none): score [nb][ldb * 8] compact, every entry written.
 constexpr int IDXSR_NT = 128;
-template <bool CAND>
+template <bool CAND, bool PK>
 __global__ void __launch_bounds__(IDXSR_NT) k_idx_sr(const bf16* __restrict__ qb, const float* __restrict__ w, int nb,
-                                                     const bf16* __restrict__ ik, const uint8_t* __restrict__ ikp,
-                                                     int T, int pos0, int r, float* score,
+                                                     const bf16* __restrict__ ik, int T, int pos0, int r, float* score,
                                                      int lds, const int* __restrict__ blist, int ldb) {
     __shared__ __align__(16) float qs[IH * IDIM];
     __shared__ float ws[IH];
@@ -66,17 +65,14 @@ __global__ void __launch_bounds__(IDXSR_NT) k_idx_sr(const bf16* __restrict__ qb
             continue;
         }
         if (have != t) {
-            if (ikp) {   // [dsv4-kvpack]
-                ikpk_row_unpack(ikp + (size_t)t * IKP_RB, 0, IDIM, kf);
-            } else {
-                const uint4* kp = (const uint4*)(ik + (size_t)t * IDIM);
+            if constexpr (PK) ikpk_load128((const uint8_t*)ik + (size_t)t * IKP_RB, kf);
+            const uint4* kp = (const uint4*)(ik + (size_t)t * IDIM);
 #pragma unroll
-                for (int v = 0; v < IDIM / 8; v++) {
-                    uint4 u = kp[v];
-                    const bf16* kb = (const bf16*)&u;
+            for (int v = 0; v < (PK ? 0 : IDIM / 8); v++) {
+                uint4 u = kp[v];
+                const bf16* kb = (const bf16*)&u;
 #pragma unroll
-                    for (int e = 0; e < 8; e++) kf[v * 8 + e] = __bfloat162float(kb[e]);
-                }
+                for (int e = 0; e < 8; e++) kf[v * 8 + e] = __bfloat162float(kb[e]);
             }
             have = t;
         }
@@ -145,11 +141,11 @@ __device__ __forceinline__ void ipf_ldsm_x4(uint32_t* r, const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"((uint32_t)__cvta_generic_to_shared(p)));
 }
+template <bool PK>
 __global__ void __launch_bounds__(256, 2) k_idx_pf(const bf16* __restrict__ qb, const float* __restrict__ w, int nb,
-                                                   const bf16* __restrict__ ik, const uint8_t* __restrict__ ikp,
-                                                   int T, int pos0, int r, float* score,
+                                                   const bf16* __restrict__ ik, int T, int pos0, int r, float* score,
                                                    int lds) {
-    __shared__ __align__(16) bf16 ks[2][IPF_TK * IPF_LD];
+    __shared__ __align__(16) bf16 ks[PK ? 1 : 2][IPF_TK * IPF_LD];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
     const int rb = blockIdx.x * IPF_R, i = rb + (warp >> 1), kh = warp & 1;
     const int last = min(nb, rb + IPF_R) - 1;
@@ -184,24 +180,39 @@ __global__ void __launch_bounds__(256, 2) k_idx_pf(const bf16* __restrict__ qb, 
             const int ch = tid + 256 * u, kr = ch >> 4, c16 = ch & 15, key = tile * IPF_TK + kr;
             bf16* dst = &ks[buf][kr * IPF_LD + c16 * 8];
             if (key < T) {
-                if (ikp) {   // [dsv4-kvpack] unpack into the staging row (no cp.async: the load is transformed)
-                    __align__(16) bf16 tmp[8];
-                    ikpk_row_unpack_bf16(ikp + (size_t)key * IKP_RB, c16 * 8, 8, tmp);
-                    *(uint4*)dst = *(const uint4*)tmp;
-                } else {
-                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned)__cvta_generic_to_shared(dst)),
-                                 "l"(ik + (size_t)key * IDIM + c16 * 8));
-                }
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned)__cvta_generic_to_shared(dst)),
+                             "l"(ik + (size_t)key * IDIM + c16 * 8));
             } else {
                 *(uint4*)dst = make_uint4(0, 0, 0, 0);
             }
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
-    if (ntile > 0) load(0, 0);
+    // [dsv4-kvpack] packed: the thread's 4 x 8 dims of the next tile come into registers while this tile computes and are
+    // unpacked into the one buffer at the top of the next one
+    uint32_t pc[4], ps[4];
+    auto pload = [&](int tile) {
+#pragma unroll
+        for (int u = 0; u < 4; u++) {
+            const int ch = tid + 256 * u, key = tile * IPF_TK + (ch >> 4), c16 = ch & 15;
+            const uint8_t* row = (const uint8_t*)ik + (size_t)key * IKP_RB;
+            pc[u] = key < T ? *(const uint32_t*)(row + c16 * 4) : 0u;
+            ps[u] = key < T ? row[IDIM / 2 + (c16 >> 2)] : 0u;
+        }
+    };
+    if constexpr (PK) {
+        if (ntile > 0) pload(0);
+    } else if (ntile > 0) load(0, 0);
     for (int tile = 0; tile < ntile; tile++) {
-        const int buf = tile & 1;
-        if (tile + 1 < ntile) {
+        const int buf = PK ? 0 : tile & 1;
+        if constexpr (PK) {
+#pragma unroll
+            for (int u = 0; u < 4; u++) {
+                const int ch = tid + 256 * u;
+                *(uint4*)&ks[0][(ch >> 4) * IPF_LD + (ch & 15) * 8] = e2m1_bf16x8(pc[u], ikpk_e8m0(ps[u]));
+            }
+            if (tile + 1 < ntile) pload(tile + 1);
+        } else if (tile + 1 < ntile) {
             load(tile + 1, buf ^ 1);
             asm volatile("cp.async.wait_group 1;\n" ::);
         } else {

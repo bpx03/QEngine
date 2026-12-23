@@ -870,6 +870,7 @@ Environment variables:
 | `DSV4_NOPESNAP` | unset | `1`: no prompt-end snapshot (thinking-on follow-up turns and regenerates then re-process the prompt); for bug reports |
 | `DSV4_NOGRAPH` | unset | set: no CUDA graphs (for bug reports) |
 | `DSV4_CTX_BASE` | `32768` | lazy reservation: positions of the context mapped at load; longer prompts take the rest from the expert pool while they need it |
+| `DSV4_KV_PACKED` | `0` (off) | opt-in: `1` stores the compressed K/V rows and index keys as packed 4-bit rows, 356 instead of 1,280 bytes per row, with the same values; a long context then takes less VRAM from the expert pool ([sizes](models/deepseek-v4.1-flash.md#packed-kv-rows)). Read once at start; a start-up line says when it is on |
 | `DSV4_KVH_CACHE_MIB` | `4096` | pinned host buffers kept for the K/V copies of idle conversations after they are freed (at most half of `MemAvailable` above the archive floor) |
 | `DSV4_KVH_PINNED` | `1` | `0`: the K/V copies of idle conversations in pageable memory (slower switches; for hosts that cannot pin) |
 | `DSV4_LOOKUP` | `0` (off) | experiment, opt-in: prompt-lookup drafts beside DSpark; `N` = the shortest repeat of the recent tokens (in tokens) that proposes drafts |

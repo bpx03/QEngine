@@ -119,7 +119,7 @@ static void kv_evict(Engine* E, int rid) {
     if (it == E->kvres.end()) return;
     Engine::KvRes& r = it->second;
     size_t b = 0;
-    for (int si = 0; si < 4; si++) b += (size_t)r.tc[si] * (HD + IDIM) * 2;
+    for (int si = 0; si < 4; si++) b += (size_t)r.tc[si] * (kv_row_b() + ik_row_b());
     const auto t0 = std::chrono::steady_clock::now();
     // review rel5 L4: a fitting cached buffer costs no new memory (no floor check); else the cache goes first when the
     // new buffer would cross the floor
