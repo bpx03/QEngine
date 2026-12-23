@@ -80,11 +80,12 @@ because short-request throughput is about 12 % lower (the indexer keys and block
 Details: [docs/advanced.md](../advanced.md#kv-cache-in-host-ram-flash-next).
 
 **Draft count on another card class.** Flash-Next has no drafter cost table to calibrate: the number of MTP drafts per
-step follows the draft head's confidence — `FLASH_MTP_CONF_KMIN` (`3`), `FLASH_MTP_TAU` (`0.60`),
-`FLASH_MTP_CONF_KMAX` (`5`) — and that trio is the thing to sweep when a verify row costs differently on your cards.
-Keep the prompt set fixed, sweep the three (or set `FLASH_MTP_CONF=0` and sweep the fixed count with `--mtp-k`;
-`FLASH_MTP_K` only caps what a request asks for), and keep the
-best; greedy text can move at near-ties because the verify width changes. `FLASH_CARD_CAL` is not a drafter table: it
+step follows the draft head's confidence, with `FLASH_MTP_CONF_KMIN` (`3`), `FLASH_MTP_TAU` (`0.60`) and
+`FLASH_MTP_CONF_KMAX` (`5`), and that trio is the thing to sweep when a verify row costs differently on your cards.
+Keep the prompt set fixed, sweep the three (or set `FLASH_MTP_CONF=0` and sweep the fixed count with `--mtp-k`), and
+keep the best. For a fixed count or a `FLASH_MTP_CONF_KMIN` above 3, raise both `--mtp-k` and its cap `FLASH_MTP_K`
+(default `3`) to that number; otherwise every step stays at 3 drafts. Greedy text can move at near-ties because the
+verify width changes. `FLASH_CARD_CAL` is not a drafter table: it
 measures each card's speed at start-up (the `cards:` line) and feeds the pipeline split and the `FLASH_PAR=auto` pick,
 which is what heterogeneous cards need.
 

@@ -1,12 +1,12 @@
 #pragma once
-// The draft count a single-sequence MTP step runs.
+// The MTP draft count of a request (single and batched steps start from it).
 //
 // A request asks for k (the server's --mtp-k, whose default comes from the model profile; the library caller's own
-// argument otherwise). FLASH_MTP_K caps it, and a verify step holds at most MAXP - 1 rows. So FLASH_MTP_K is a CAP,
-// not the count: with the server's Flash-Next profile asking 3, FLASH_MTP_K=5 still runs 3 drafts a step and
-// FLASH_MTP_K=2 runs 2. The CLI's --k is its own channel — flash_run passes it straight to the step and never reads
-// FLASH_MTP_K — so "a fixed number of drafts per step" (docs/advanced.md, FLASH_MTP_CONF=0) describes the CLI, and
-// on the C API the count is the request's k under this cap.
+// argument otherwise). FLASH_MTP_K caps it, and a verify step holds at most MAXP rows: MAXP - 1 drafts. So FLASH_MTP_K
+// is a CAP, not the count: with the server's Flash-Next profile asking 3, FLASH_MTP_K=5 still gives 3 and
+// FLASH_MTP_K=2 gives 2. With FLASH_MTP_CONF=1 (Flash-Next's default) a count of at least FLASH_MTP_CONF_KMIN is only
+// the first step's: the draft head's confidence picks the next ones.
+// The CLI's --k is its own channel: flash_run passes it straight to the step and never reads FLASH_MTP_K.
 //
 // A host-only header of its own, as exchange_pp_plan.h is, so tests/mtp_k_unit.cpp can read the law with no CUDA.
 namespace flash {

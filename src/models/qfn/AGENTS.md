@@ -73,7 +73,7 @@ device code by construction. Also built on Windows.
 
 - CPU units (ctest): `qfn_pp_plan_unit`, `kv_evict_unit`, `kv_disk_unit`, `kv_place_unit`, `guard_rule_unit`,
   `graph_oom_unit`, `ec_seed_unit`, `lk_budget_unit`, `ring_fuzz_unit`, `disk_tier_plan_unit`, `disk_tier_ram_unit`,
-  `ngram_rowcache_unit`, `smem_limit_unit`.
+  `ngram_rowcache_unit`, `smem_limit_unit`, `mtp_k_unit`.
 - Output and speed on 2 or 3 cards: `flash_run`, before and after in one session (`CONTRIBUTING.md`):
   `FLASH_DETERMINISTIC=1 FLASH_LOOKUP=0 build/flash_run --model <dir> --dev 0,1 --ids @ids.txt --gen 384 --k 3`.
 - Image positions (GPU): `QE_LIB=build/libqflash_q35.so DEVICES=0,1 python3 tests/test_mm_tables.py <dir> d3` (Qwen4, 2 cards).

@@ -1007,7 +1007,7 @@ static void decode_calibrate(FE* e, const char* model_dir, const std::string& ex
         for (int i = 0; i < (batched ? nb : 1); i++) {
             std::vector<int> q = ids;
             q[0] += i;  // distinct prompts (no prefix reuse between the slots)
-            if (qe_start3(e, q.data(), (int)q.size(), e->kmax, 0, 0) < 0) return -1.0;  // (returns the first token)
+            if (qe_start3(e, q.data(), (int)q.size(), std::min(e->kmax, MAXP - 1), 0, 0) < 0) return -1.0;  // (returns the first token)
             const int sl = qe_last_slot(e);
             slots.push_back(sl);
             qe_set_no_lookup(e, sl, 1);

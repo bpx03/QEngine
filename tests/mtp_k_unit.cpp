@@ -9,9 +9,10 @@
 #include <cstdio>
 #include <cstring>
 
-static int fails = 0;
+static int fails = 0, checks = 0;
 #define EXPECT(c)                                                                         \
     do {                                                                                  \
+        checks++;                                                                         \
         if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } \
     } while (0)
 
@@ -60,6 +61,6 @@ int main(int argc, char** argv) {
     for (int k = 0; k <= 16; k++) EXPECT(flash::mtp_k_eff(k, k) == k);
 
     if (fails) { fprintf(stderr, "mtp_k_unit: %d failure(s)\n", fails); return 1; }
-    printf("mtp_k_unit: ok (18 cases)\n");
+    printf("mtp_k_unit: ok (%d of %d checks)\n", checks, checks);
     return 0;
 }
