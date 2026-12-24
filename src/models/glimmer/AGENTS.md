@@ -52,7 +52,10 @@ Q/KV/gate/o/MLP/lm_head with NVLink P2P device barriers.
 | `GLIMMER_P2P_BAR` | `1` | `1`: device-side NVLink P2P flag barrier; `0`: host barrier fallback |
 | `GLIMMER_KV_ARCHIVE_GB` (`QE_KV_ARCHIVE_GB`) | `16` | Host-RAM KV archive budget in GiB (`0` disables) |
 | `GLIMMER_ARCHIVE_MIN_TOKENS` / `GLIMMER_DISK_MIN_TOKENS` | `0` | Skip archiving short conversations to RAM / disk below threshold |
-| `GLIMMER_PREFIX_SNAP` / `GLIMMER_PREFIX_MB` | `1` / `512` | Protect shared system-prompt prefix snapshots past SWA-2048 wrap |
+| `GLIMMER_PREFIX_SNAP` / `GLIMMER_PREFIX_MB` | `1` / `1024` | Protect shared system-prompt prefix snapshots (up to 32K) past SWA-2048 wrap |
+| `GLIMMER_CKPT` / `GLIMMER_CKPT_GB` | `1` / auto (`<=8`) | Host-RAM SWA-only ring checkpoints at system end, message starts (`<\|start\|>`), periodic & tail boundaries, and prompt end |
+| `GLIMMER_CKPT_KEEP` / `GLIMMER_ARCH_CKPTS` | `10` / `4` | Max rolling SWA checkpoints per live slot / carried into RAM archive entries |
+| `GLIMMER_CKPT_EVERY` / `GLIMMER_TAIL_CKPT` / `GLIMMER_TAIL_STEP` | `8192` / `16384` / `1024` | Periodic & fine-tail SWA checkpoint spacing (tokens) for prompts `> 2048` |
 | `QE_VISION_ONDEMAND` | `1` | Stream ViT-G/14 layers from pinned RAM on demand (`0 MB` resident VRAM) |
 | `QE_STEER` / `QE_STEER_DIR` / `QE_STEER_DEFAULT` | unset / `off` | Tier 10 activation steering (`add` / `project`, `src/common/steer.h`) |
 

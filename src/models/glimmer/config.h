@@ -6,7 +6,6 @@
 #include <string>
 #include <vector>
 
-#include "../../common/common.h"
 #include "../../common/json.h"
 
 namespace glimmer {
@@ -31,6 +30,7 @@ struct Config {
     double rope_theta = 500000.0;
 
     int bos = 200000;
+    int msg_start_id = 200022;  // <|start|> message boundary token for SWA prefix checkpoints
     std::vector<int> eos_ids;
     std::vector<bool> is_swa;
     std::vector<double> layer_theta;
@@ -56,13 +56,16 @@ struct Config {
 
         std::string mt = root.has("model_type") ? root["model_type"].str :
                          (tc.has("model_type") ? tc["model_type"].str : "");
-        CHECK(mt == "muse_glimmer" || mt == "muse_glimmer_text",
-              "glimmer: unsupported model_type '%s'", mt.c_str());
+        if (mt != "muse_glimmer" && mt != "muse_glimmer_text") {
+            throw std::runtime_error("glimmer: unsupported model_type '" + mt + "'");
+        }
 
         if (root.has("quantization_config")) {
             const Json& qc = root["quantization_config"];
             std::string qm = qc.has("quant_method") ? qc["quant_method"].str : "";
-            CHECK(qm == "fractional_q4", "glimmer: expected fractional_q4 quant_method, got '%s'", qm.c_str());
+            if (qm != "fractional_q4") {
+                throw std::runtime_error("glimmer: expected fractional_q4 quant_method, got '" + qm + "'");
+            }
         }
 
         Config c;
@@ -117,7 +120,7 @@ struct Config {
         c.layer_theta.resize(c.layers, 0.0);
         if (tc.has("layer_types")) {
             const Json& lt = tc["layer_types"];
-            CHECK((int)lt.arr.size() == c.layers, "layer_types size mismatch");
+            if ((int)lt.arr.size() != c.layers) throw std::runtime_error("glimmer: layer_types size mismatch");
             for (int i = 0; i < c.layers; i++) {
                 c.is_swa[i] = (lt.arr[i].str == "sliding_attention");
             }
@@ -126,15 +129,16 @@ struct Config {
         }
         if (tc.has("layer_rope_theta")) {
             const Json& rt = tc["layer_rope_theta"];
-            CHECK((int)rt.arr.size() == c.layers, "layer_rope_theta size mismatch");
+            if ((int)rt.arr.size() != c.layers) throw std::runtime_error("glimmer: layer_rope_theta size mismatch");
             for (int i = 0; i < c.layers; i++) c.layer_theta[i] = rt.arr[i].f();
         } else {
             for (int i = 0; i < c.layers; i++) c.layer_theta[i] = c.is_swa[i] ? c.rope_theta : 0.0;
         }
 
-        CHECK(c.head_dim == 128, "glimmer: expected head_dim 128, got %d", c.head_dim);
-        CHECK(c.hidden % 256 == 0 && c.inter % 256 == 0,
-              "glimmer: hidden (%d) and inter (%d) must be multiples of 256", c.hidden, c.inter);
+        if (c.head_dim != 128) throw std::runtime_error("glimmer: expected head_dim 128");
+        if (c.hidden % 256 != 0 || c.inter % 256 != 0) {
+            throw std::runtime_error("glimmer: hidden and inter must be multiples of 256");
+        }
         return c;
     }
 };

@@ -684,31 +684,39 @@ struct Worker {
 
         // 2. Global NoPE paged layers
         if (src_n_pages > 0) {
-            const int* pt = d_page_table + (size_t)slot * max_pages;
-            const size_t page_bytes = use_kv4 ? ((size_t)kKvPageSize * nkv_l * 160)
-                                              : ((size_t)kKvPageSize * nkv_l * 512);
-            const size_t src_layer_bytes = (size_t)src_n_pages * page_bytes;
-            const int chunk_pages = std::max(1, (int)(std::min(w_scratch_bytes, arch_stage_bytes) / page_bytes));
-            const int use_pages = std::min(src_n_pages, restore_pages);
-            for (int i = 0; i < cfg->layers; i++) {
-                LayerW& L = layers[i];
-                if (L.is_swa) continue;
-                for (int p0 = 0; p0 < use_pages; p0 += chunk_pages) {
-                    const int cnt = std::min(use_pages - p0, chunk_pages);
-                    const size_t bytes = (size_t)cnt * page_bytes;
-                    std::memcpy(h_arch_stage, src + in_off + (size_t)p0 * page_bytes, bytes);
-                    CUDA_CHECK(cudaMemcpyAsync(w_scratch, h_arch_stage, bytes, cudaMemcpyHostToDevice, stream));
-                    if (L.k_q4) {
-                        pack_global_kv_q4(L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta,
-                                          pt, p0, cnt, nkv_l, w_scratch, true, stream);
-                    } else {
-                        pack_global_kv_bf16(L.k_cache, L.v_cache,
-                                            pt, p0, cnt, nkv_l, w_scratch, true, stream);
-                    }
-                    CUDA_CHECK(cudaStreamSynchronize(stream));
+            restore_slot_global_kv(slot, in_off, src_n_pages, restore_pages, src);
+        }
+    }
+
+    // Tier 5: Restore only Global NoPE paged layers from a host shard buffer starting at `in_off`
+    void restore_slot_global_kv(int slot, size_t in_off, int src_n_pages, int restore_pages, const uint8_t* src) {
+        if (src_n_pages <= 0 || restore_pages <= 0) return;
+        CUDA_CHECK(cudaSetDevice(dev));
+        ensure_arch_stage();
+        const int* pt = d_page_table + (size_t)slot * max_pages;
+        const size_t page_bytes = use_kv4 ? ((size_t)kKvPageSize * nkv_l * 160)
+                                          : ((size_t)kKvPageSize * nkv_l * 512);
+        const size_t src_layer_bytes = (size_t)src_n_pages * page_bytes;
+        const int chunk_pages = std::max(1, (int)(std::min(w_scratch_bytes, arch_stage_bytes) / page_bytes));
+        const int use_pages = std::min(src_n_pages, restore_pages);
+        for (int i = 0; i < cfg->layers; i++) {
+            LayerW& L = layers[i];
+            if (L.is_swa) continue;
+            for (int p0 = 0; p0 < use_pages; p0 += chunk_pages) {
+                const int cnt = std::min(use_pages - p0, chunk_pages);
+                const size_t bytes = (size_t)cnt * page_bytes;
+                std::memcpy(h_arch_stage, src + in_off + (size_t)p0 * page_bytes, bytes);
+                CUDA_CHECK(cudaMemcpyAsync(w_scratch, h_arch_stage, bytes, cudaMemcpyHostToDevice, stream));
+                if (L.k_q4) {
+                    pack_global_kv_q4(L.k_q4, L.k_q4_meta, L.v_q4, L.v_q4_meta,
+                                      pt, p0, cnt, nkv_l, w_scratch, true, stream);
+                } else {
+                    pack_global_kv_bf16(L.k_cache, L.v_cache,
+                                        pt, p0, cnt, nkv_l, w_scratch, true, stream);
                 }
-                in_off += src_layer_bytes;
+                CUDA_CHECK(cudaStreamSynchronize(stream));
             }
+            in_off += src_layer_bytes;
         }
     }
 
@@ -882,11 +890,19 @@ struct SlotState {
     std::chrono::steady_clock::time_point last_tp = std::chrono::steady_clock::now();
     std::vector<int> cached_ids;
     std::vector<int> pages;  // physical global KV pages [0 .. ceil(len/64)-1]
+    std::vector<SwaCkpt> swa_ckpts;  // host-RAM SWA-only ring checkpoints sorted by pos
     uint64_t archived_hash = 0;
     size_t archived_len = 0;
 
     // Active chunked prefill state
+    struct PlannedCkpt {
+        int pos = 0;
+        bool pinned = false;
+        bool prefix_snap = false;
+    };
     std::vector<int> pf_ids;
+    std::vector<PlannedCkpt> pf_ckpts;
+    size_t pf_ckpt_cur = 0;
     int pf_pos = 0;
     int pf_target = 0;
     int pf_hint = 0;
@@ -1056,12 +1072,203 @@ struct Engine::Impl {
         for (int p : S.pages) free_pages.push_back(p);
         S.pages.clear();
         S.cached_ids.clear();
+        S.swa_ckpts.clear();
+        S.pf_ckpts.clear();
+        S.pf_ckpt_cur = 0;
         S.prio = 0;
         S.conv_id = 0;
         S.archived_hash = 0;
         S.archived_len = 0;
         S.last_tok = -1;
         if (slot == dfl_owner_slot) dfl_owner_slot = -1;
+    }
+
+    // Drop one SWA checkpoint from idle slots (or RAM archives) to stay within checkpoint budget / host RAM
+    bool evict_one_slot_ckpt(int except_slot = -1) {
+        int best_s = -1, best_c = -1;
+        uint64_t oldest_use = UINT64_MAX;
+        for (int pass = 0; pass < 2 && best_s < 0; pass++) {
+            for (int i = 0; i < num_slots; i++) {
+                if (i == except_slot) continue;
+                const SlotState& S = slots[i];
+                if (S.active || S.prefilling || S.swa_ckpts.empty()) continue;
+                for (int c = 0; c < (int)S.swa_ckpts.size(); c++) {
+                    if (pass == 0 && S.swa_ckpts[c].pinned) continue;
+                    if (S.last_use < oldest_use) {
+                        oldest_use = S.last_use;
+                        best_s = i;
+                        best_c = c;
+                    }
+                }
+            }
+        }
+        if (best_s >= 0) {
+            auto& v = slots[best_s].swa_ckpts;
+            v.erase(v.begin() + best_c);
+            return true;
+        }
+        return archive.evict_one_ram_ckpt();
+    }
+
+    static void prune_ckpts_after(std::vector<SwaCkpt>& v, int max_pos) {
+        v.erase(std::remove_if(v.begin(), v.end(),
+                               [max_pos](const SwaCkpt& ck) { return ck.pos > max_pos; }),
+                v.end());
+    }
+
+    // Save an SWA-only ring checkpoint of `slot` at token position `pos` into host RAM (~40 MB/GPU)
+    bool save_slot_swa_ckpt(int slot, int pos, bool pinned) {
+        if (slot < 0 || slot >= num_slots || cap_active || !archive.ckpt_enabled()) return false;
+        SlotState& S = slots[slot];
+        if (pos <= 0 || pos > (int)S.cached_ids.size()) return false;
+        for (auto& ck : S.swa_ckpts) {
+            if (ck.pos == pos) {
+                if (pinned) ck.pinned = true;
+                return true;
+            }
+        }
+
+        const int ng = (int)workers.size();
+        const int swa_cap = workers[0]->cfg->sliding_window + kDflMaxBlock;
+        const int swa_rows = std::min(pos, swa_cap);
+        const size_t shard_b = archive.swa_shard_bytes(swa_rows);
+        const size_t tot_b = (size_t)ng * shard_b;
+        if (tot_b == 0 || tot_b > archive.ckpt_budget()) return false;
+
+        // Enforce rolling per-slot cap BEFORE allocating to avoid unnecessary global evictions
+        const int keep = archive.ckpt_keep();
+        while ((int)S.swa_ckpts.size() >= keep) {
+            int vic = -1;
+            for (int i = 0; i < (int)S.swa_ckpts.size(); i++) {
+                if (!S.swa_ckpts[i].pinned) { vic = i; break; }
+            }
+            if (vic < 0) {
+                // All pinned: preserve index 0 (system prompt) and drop the next-oldest pinned boundary
+                vic = (S.swa_ckpts.size() > 1) ? 1 : 0;
+            }
+            S.swa_ckpts.erase(S.swa_ckpts.begin() + vic);
+        }
+
+        // Enforce global checkpoint budget and host MemAvailable headroom
+        while ((swa_ckpt_live_bytes().load() + tot_b > archive.ckpt_budget()) ||
+               (qe_hostmem::headroom(false) < tot_b)) {
+            if (!evict_one_slot_ckpt(slot)) break;
+        }
+        if (swa_ckpt_live_bytes().load() + tot_b > archive.ckpt_budget() ||
+            qe_hostmem::headroom(false) < tot_b) {
+            return false;
+        }
+
+        SwaCkpt ck;
+        ck.pos = pos;
+        ck.swa_rows = swa_rows;
+        ck.total_bytes = tot_b;
+        ck.pinned = pinned;
+        for (int r = 0; r < ng; r++) {
+            ck.shards[r] = std::make_shared<SwaCkptBuf>(shard_b);
+        }
+        run_all([&](int r) {
+            workers[r]->extract_slot_kv(slot, swa_rows, 0, ck.shards[r]->data.data());
+        });
+
+        auto it = std::lower_bound(S.swa_ckpts.begin(), S.swa_ckpts.end(), pos,
+                                   [](const SwaCkpt& a, int p) { return a.pos < p; });
+        S.swa_ckpts.insert(it, std::move(ck));
+        return true;
+    }
+
+    // Plan SWA-ring checkpoint positions along [reuse, n] for a prompt of length `n`.
+    void plan_prefill_ckpts(int slot, const Config& cfg, const int* ids, int n, int reuse, int hint) {
+        SlotState& S = slots[slot];
+        S.pf_ckpts.clear();
+        S.pf_ckpt_cur = 0;
+        if (cap_active) return;
+        const bool ck_on = archive.ckpt_enabled();
+        const bool ps_on = archive.prefix_snap_enabled();
+        if (!ck_on && !ps_on) return;
+
+        const int swa_win = cfg.sliding_window;
+        auto add_cp = [&](int pos, bool pinned, bool prefix_snap) {
+            if (pos <= reuse || pos > n) return;
+            for (auto& x : S.pf_ckpts) {
+                if (x.pos == pos) {
+                    x.pinned = x.pinned || pinned;
+                    x.prefix_snap = x.prefix_snap || prefix_snap;
+                    return;
+                }
+            }
+            S.pf_ckpts.push_back({pos, pinned, prefix_snap});
+        };
+
+        // 1. System prompt / prefix hint (any length >= 256, warm prefix_snap up to 32K)
+        if (hint >= 256 && hint < n && n > swa_win + kDflMaxBlock) {
+            add_cp(hint, /*pinned=*/true, /*prefix_snap=*/ps_on && (hint <= 32768));
+        }
+
+        if (ck_on) {
+            // 2. Message boundaries (<|start|> = 200022): first after system prompt + last 2 turns before tail
+            if (n > swa_win) {
+                const int msg_tok = env_int("GLIMMER_MSG_START_ID", cfg.msg_start_id);
+                std::vector<int> msg_pos;
+                for (int i = 24; i < n - 8; i++) {
+                    if (ids[i] == msg_tok) msg_pos.push_back(i);
+                }
+                if (!msg_pos.empty()) {
+                    auto near_pin = [&](int p) {
+                        for (const auto& x : S.pf_ckpts) if (std::abs(x.pos - p) < 32) return true;
+                        for (const auto& c : S.swa_ckpts) if (std::abs(c.pos - p) < 32) return true;
+                        return false;
+                    };
+                    if (msg_pos.front() <= 4096 && !near_pin(msg_pos.front())) {
+                        add_cp(msg_pos.front(), /*pinned=*/true, /*prefix_snap=*/false);
+                    }
+                    const int k_tail_msgs = 2;
+                    for (int k = std::max(0, (int)msg_pos.size() - k_tail_msgs); k < (int)msg_pos.size(); k++) {
+                        if (!near_pin(msg_pos[k])) add_cp(msg_pos[k], /*pinned=*/true, /*prefix_snap=*/false);
+                    }
+                }
+
+                // 3. Periodic & fine-tail checkpoints so mid-message edits recover most of the prompt
+                auto near_existing = [&](int p) {
+                    for (const auto& x : S.pf_ckpts) if (std::abs(x.pos - p) < 128) return true;
+                    for (const auto& c : S.swa_ckpts) if (std::abs(c.pos - p) < 128) return true;
+                    return false;
+                };
+                const int every = archive.ckpt_every();
+                const int tail_win = archive.tail_ckpt();
+                const int fine_step = archive.tail_step();
+                const int tail_lo = std::max(0, n - tail_win);
+                const int fine_lo = std::max(0, n - 8192);
+
+                // Keep up to 2 pre-tail periodic checkpoints (avoids wasted copies on 100K+ prefills)
+                std::vector<int> pre_tail;
+                for (int p = every; p < tail_lo; p += every) {
+                    if (p > reuse && p < n - 128) pre_tail.push_back(p);
+                }
+                for (int k = std::max(0, (int)pre_tail.size() - 2); k < (int)pre_tail.size(); k++) {
+                    if (!near_existing(pre_tail[k])) add_cp(pre_tail[k], false, false);
+                }
+                // Coarse tail [tail_lo, fine_lo) at 2048-token cadence
+                const int coarse_step = std::max(2048, fine_step);
+                int p0 = ((std::max(reuse, tail_lo) / coarse_step) + 1) * coarse_step;
+                for (int p = p0; p < fine_lo && p < n - 128; p += coarse_step) {
+                    if (p > reuse && !near_existing(p)) add_cp(p, false, false);
+                }
+                // Fine tail [fine_lo, n - 128) at tail_step (default 1024)
+                int p1 = ((std::max(reuse, fine_lo) / fine_step) + 1) * fine_step;
+                for (int p = p1; p < n - 128; p += fine_step) {
+                    if (p > reuse && !near_existing(p)) add_cp(p, false, false);
+                }
+            }
+
+            // 4. Prompt-end checkpoint before generation starts (protects against reply wrap / regen / REPLY_CHANGED)
+            if (n >= 1024 && reuse < n) {
+                add_cp(n, /*pinned=*/false, /*prefix_snap=*/false);
+            }
+        }
+
+        std::sort(S.pf_ckpts.begin(), S.pf_ckpts.end(),
+                  [](const SlotState::PlannedCkpt& a, const SlotState::PlannedCkpt& b) { return a.pos < b.pos; });
     }
 
     // Extract a slot's KV (or prefix [0, snap_len)) into the host RAM archive (or warm prefix cache)
@@ -1113,6 +1320,28 @@ struct Engine::Impl {
         entry.steer_key = sk;
         entry.total_bytes = tot_bytes;
         entry.is_prefix_snap = is_prefix_snap;
+
+        // Carry up to arch_ckpts() SWA checkpoints (first pinned + newest) zero-copy into the RAM archive
+        if (!is_prefix_snap && archive.arch_ckpts() > 0 && !S.swa_ckpts.empty()) {
+            const int max_ac = archive.arch_ckpts();
+            std::vector<const SwaCkpt*> eligible;
+            for (const auto& ck : S.swa_ckpts) {
+                if (ck.pos > 0 && ck.pos < n_tok && ck.shards[0]) eligible.push_back(&ck);
+            }
+            if ((int)eligible.size() <= max_ac) {
+                for (const auto* ck : eligible) entry.swa_ckpts.push_back(*ck);
+            } else {
+                const SwaCkpt* first_pin = nullptr;
+                for (const auto* ck : eligible) {
+                    if (ck->pinned) { first_pin = ck; break; }
+                }
+                int take_tail = first_pin ? (max_ac - 1) : max_ac;
+                if (first_pin) entry.swa_ckpts.push_back(*first_pin);
+                for (int k = std::max(0, (int)eligible.size() - take_tail); k < (int)eligible.size(); k++) {
+                    if (eligible[k] != first_pin) entry.swa_ckpts.push_back(*eligible[k]);
+                }
+            }
+        }
 
         for (int r = 0; r < ng; r++) {
             entry.shards[r] = std::make_shared<std::vector<uint8_t>>(shard_bytes);
@@ -3143,8 +3372,8 @@ int Engine::probe_cached(const int* ids, int n) const {
     for (int i = 0; i < impl_->num_slots; i++) {
         const SlotState& S = impl_->slots[i];
         if (S.steer != sel) continue;
-        int lcp = Impl::safe_lcp(S.cached_ids, ids, n, cfg_.sliding_window);
-        if (lcp > best) best = lcp;
+        LcpMatch lm = safe_lcp_ckpts(S.cached_ids, S.swa_ckpts, ids, n, cfg_.sliding_window);
+        if (lm.lcp > best) best = lm.lcp;
     }
     ArchiveMatch am = impl_->archive.find_best_match(ids, n, sk);
     if (am.lcp > best) best = am.lcp;
@@ -3218,12 +3447,16 @@ int Engine::start_begin(const int* ids, int n, uint64_t affinity, int hint,
 
     int pick = -1;
     int best_lcp = -1;
+    int best_ckpt = -1;
     for (int i = 0; i < impl_->num_slots; i++) {
         const SlotState& S = impl_->slots[i];
         if (S.active || S.prefilling) continue;
-        int lcp = (impl_->no_reuse || S.steer != sel) ? 0 : Impl::safe_lcp(S.cached_ids, ids, n, cfg_.sliding_window);
+        LcpMatch lm = (impl_->no_reuse || S.steer != sel)
+                          ? LcpMatch{0, -1}
+                          : safe_lcp_ckpts(S.cached_ids, S.swa_ckpts, ids, n, cfg_.sliding_window);
+        int lcp = lm.lcp;
         if (pick < 0) {
-            pick = i; best_lcp = lcp;
+            pick = i; best_lcp = lcp; best_ckpt = lm.ckpt_idx;
         } else {
             const SlotState& P = impl_->slots[pick];
             bool better = false;
@@ -3236,30 +3469,34 @@ int Engine::start_begin(const int* ids, int n, uint64_t affinity, int hint,
                 else if (S.prio != P.prio) better = (S.prio < P.prio);
                 else better = (S.last_use < P.last_use);
             } else {
-                if ((S.affinity == affinity) != (P.affinity == affinity)) better = (S.affinity == affinity);
+                // Prefer direct live SWA ring (ckpt_idx < 0) over checkpoint restore at equal lcp
+                if ((lm.ckpt_idx < 0) != (best_ckpt < 0)) better = (lm.ckpt_idx < 0);
+                else if ((S.affinity == affinity) != (P.affinity == affinity)) better = (S.affinity == affinity);
                 else better = (S.last_use > P.last_use);
             }
-            if (better) { pick = i; best_lcp = lcp; }
+            if (better) { pick = i; best_lcp = lcp; best_ckpt = lm.ckpt_idx; }
         }
     }
     if (pick < 0) return -1;
 
     int donor = -1;
     int donor_lcp = best_lcp;
+    int donor_ckpt = -1;
     if (!impl_->no_reuse) {
         for (int i = 0; i < impl_->num_slots; i++) {
             if (i == pick) continue;
             const SlotState& D = impl_->slots[i];
             if (D.prefilling || D.cached_ids.empty() || D.steer != sel) continue;
-            int lcp = Impl::safe_lcp(D.cached_ids, ids, n, cfg_.sliding_window);
-            if (lcp > donor_lcp + 32) {
+            LcpMatch lm = safe_lcp_ckpts(D.cached_ids, D.swa_ckpts, ids, n, cfg_.sliding_window);
+            if (lm.lcp > donor_lcp + 32) {
                 donor = i;
-                donor_lcp = lcp;
+                donor_lcp = lm.lcp;
+                donor_ckpt = lm.ckpt_idx;
             }
         }
     }
 
-    // Tier 5: Check host RAM archive, warm system-prefix snapshots, and cold disk index
+    // Tier 5: Check host RAM archive (with SWA checkpoints), warm system-prefix snapshots, and cold disk index
     const int best_vram_lcp = (donor >= 0) ? donor_lcp : best_lcp;
     ArchiveMatch am = impl_->no_reuse ? ArchiveMatch{} : impl_->archive.find_best_match(ids, n, sk);
     bool use_archive = (am.kind != ArchiveMatch::NONE) &&
@@ -3269,11 +3506,14 @@ int Engine::start_begin(const int* ids, int n, uint64_t affinity, int hint,
     int reuse = best_lcp;
     int copied = 0;
     bool from_archive = false;
+    bool used_ckpt = false;
     uint64_t restored_conv_id = 0;
 
     // If overwriting an unrelated or diverging idle conversation in `pick`, archive it to RAM first!
     const int prev_pick_len = (int)S.cached_ids.size();
-    const bool same_conv_in_pick = (!use_archive && donor < 0 && prev_pick_len > 0 && best_lcp >= prev_pick_len - 16);
+    const bool same_conv_in_pick = (!use_archive && donor < 0 && prev_pick_len > 0 &&
+                                    (best_lcp >= prev_pick_len - 16 ||
+                                     (best_lcp > 0 && S.affinity == affinity && best_lcp * 2 >= prev_pick_len)));
     if (!same_conv_in_pick && prev_pick_len > 0) {
         impl_->archive_slot_now(pick, false, 0, use_archive ? am.content_hash : 0);
     }
@@ -3293,11 +3533,27 @@ int Engine::start_begin(const int* ids, int n, uint64_t affinity, int hint,
             impl_->trim_excess_pages(pick, 0);
             if (!impl_->alloc_pages_for_slot(pick, n)) return -1;
             const int restore_pages = (am.lcp + kKvPageSize - 1) / kKvPageSize;
-            const int swa_rows = ae->swa_rows;
             const int src_n_pages = ae->n_pages;
-            impl_->run_all([&](int r) {
-                impl_->workers[r]->restore_slot_kv(pick, swa_rows, src_n_pages, restore_pages, ae->shards[r]->data());
-            });
+            if (am.ckpt_idx >= 0 && am.ckpt_idx < (int)ae->swa_ckpts.size() && ae->swa_ckpts[am.ckpt_idx].shards[0]) {
+                SwaCkpt ck = ae->swa_ckpts[am.ckpt_idx];
+                const size_t swa_skip = impl_->archive.swa_shard_bytes(ae->swa_rows);
+                impl_->run_all([&](int r) {
+                    impl_->workers[r]->restore_slot_kv(pick, ck.swa_rows, 0, 0, ck.shards[r]->data.data());
+                    impl_->workers[r]->restore_slot_global_kv(pick, swa_skip, src_n_pages, restore_pages, ae->shards[r]->data());
+                });
+                used_ckpt = true;
+            } else {
+                const int swa_rows = ae->swa_rows;
+                impl_->run_all([&](int r) {
+                    impl_->workers[r]->restore_slot_kv(pick, swa_rows, src_n_pages, restore_pages, ae->shards[r]->data());
+                });
+            }
+            // Carry over archive SWA checkpoints <= am.lcp (zero-copy shared_ptr)
+            std::vector<SwaCkpt> kept_ck;
+            for (const auto& ck : ae->swa_ckpts) {
+                if (ck.pos <= am.lcp) kept_ck.push_back(ck);
+            }
+            S.swa_ckpts = std::move(kept_ck);
             reuse = am.lcp;
             copied = 0;
             from_archive = true;
@@ -3317,15 +3573,43 @@ int Engine::start_begin(const int* ids, int n, uint64_t affinity, int hint,
             impl_->trim_excess_pages(pick, 0);
             if (!impl_->alloc_pages_for_slot(pick, n)) return -1;
             const int copy_pages = (donor_lcp + kKvPageSize - 1) / kKvPageSize;
-            const int swa_cap = cfg_.sliding_window + kDflMaxBlock;
-            const int swa_rows = std::min((int)impl_->slots[donor].cached_ids.size(), swa_cap);
-            impl_->run_all([&](int r) {
-                impl_->workers[r]->copy_prefix_kv(donor, pick, copy_pages, swa_rows);
-            });
+            const SlotState& D = impl_->slots[donor];
+            if (donor_ckpt >= 0 && donor_ckpt < (int)D.swa_ckpts.size() && D.swa_ckpts[donor_ckpt].shards[0]) {
+                SwaCkpt ck = D.swa_ckpts[donor_ckpt];
+                impl_->run_all([&](int r) {
+                    impl_->workers[r]->copy_prefix_kv(donor, pick, copy_pages, 0);
+                    impl_->workers[r]->restore_slot_kv(pick, ck.swa_rows, 0, 0, ck.shards[r]->data.data());
+                });
+                used_ckpt = true;
+            } else {
+                const int swa_cap = cfg_.sliding_window + kDflMaxBlock;
+                const int swa_rows = std::min((int)D.cached_ids.size(), swa_cap);
+                impl_->run_all([&](int r) {
+                    impl_->workers[r]->copy_prefix_kv(donor, pick, copy_pages, swa_rows);
+                });
+            }
+            std::vector<SwaCkpt> kept_ck;
+            for (const auto& ck : D.swa_ckpts) {
+                if (ck.pos <= donor_lcp) kept_ck.push_back(ck);
+            }
+            S.swa_ckpts = std::move(kept_ck);
             reuse = donor_lcp;
             copied = donor_lcp;
         } else {
-            if (reuse == 0) impl_->trim_excess_pages(pick, 0);
+            if (reuse == 0) {
+                impl_->trim_excess_pages(pick, 0);
+                S.swa_ckpts.clear();
+            } else if (best_ckpt >= 0 && best_ckpt < (int)S.swa_ckpts.size() && S.swa_ckpts[best_ckpt].shards[0]) {
+                SwaCkpt ck = S.swa_ckpts[best_ckpt];
+                impl_->run_all([&](int r) {
+                    impl_->workers[r]->restore_slot_kv(pick, ck.swa_rows, 0, 0, ck.shards[r]->data.data());
+                });
+                Impl::prune_ckpts_after(S.swa_ckpts, reuse);
+                impl_->trim_excess_pages(pick, reuse);
+                used_ckpt = true;
+            } else {
+                Impl::prune_ckpts_after(S.swa_ckpts, reuse);
+            }
             if (!impl_->alloc_pages_for_slot(pick, n)) return -1;
         }
     }
@@ -3347,11 +3631,12 @@ int Engine::start_begin(const int* ids, int n, uint64_t affinity, int hint,
     S.pf_ids.assign(ids, ids + n);
     S.pf_pos = reuse;
     S.pf_target = n;
-    S.pf_hint = (hint >= 256 && hint < n && hint <= cfg_.sliding_window) ? hint : 0;
+    S.pf_hint = (hint >= 256 && hint < n) ? hint : 0;
     S.pf_reused = reuse;
     S.pf_copied = copied;
     S.pf_from_archive = from_archive;
     S.pf_first_tok = -1;
+    impl_->plan_prefill_ckpts(pick, cfg_, ids, n, reuse, S.pf_hint);
     S.pf_img.clear();
     S.pf_img_rows = 0;
     S.pf_img_ord.clear();
@@ -3382,7 +3667,7 @@ int Engine::start_begin(const int* ids, int n, uint64_t affinity, int hint,
     impl_->spec_qpos = 0;
 
     if (impl_->drafter_loaded) {
-        if (active_before == 0 && copied == 0 && !from_archive) {
+        if (active_before == 0 && copied == 0 && !from_archive && !used_ckpt) {
             impl_->dfl_owner_slot = pick;
             impl_->dfl_synced_pos = reuse;
             for (auto& wp : impl_->workers) {
@@ -3404,20 +3689,17 @@ int Engine::prefill_more_slot(int slot, int budget) {
     if (rem <= 0) return 1;
     int take = std::min({rem, std::max(1, budget), impl_->pf_chunk});
 
-    // Warm system-prompt prefix snapshot: if this prompt will wrap past SWA-2048 and its
-    // system prompt (`pf_hint`) isn't snapshotted yet, split once at `pf_hint` and snapshot it!
-    const uint64_t sk = impl_->steer_key_of(S.steer);
-    const bool want_snap =
-        !impl_->cap_active &&
-        impl_->archive.prefix_snap_enabled() &&
-        S.pf_hint >= 256 && S.pf_hint <= cfg_.sliding_window &&
-        S.pf_target > cfg_.sliding_window + kDflMaxBlock &&
-        S.pf_pos < S.pf_hint &&
-        !impl_->archive.has_prefix_snap(S.pf_ids.data(), S.pf_hint, sk);
-    bool do_snap_now = false;
-    if (want_snap && S.pf_pos + take >= S.pf_hint) {
-        take = S.pf_hint - S.pf_pos;
-        do_snap_now = true;
+    // Split chunk at next planned SWA checkpoint / warm system-prefix snapshot boundary
+    const SlotState::PlannedCkpt* next_cp = nullptr;
+    while (S.pf_ckpt_cur < S.pf_ckpts.size() && S.pf_ckpts[S.pf_ckpt_cur].pos <= S.pf_pos) {
+        S.pf_ckpt_cur++;
+    }
+    if (S.pf_ckpt_cur < S.pf_ckpts.size()) {
+        const auto& cp = S.pf_ckpts[S.pf_ckpt_cur];
+        if (S.pf_pos + take >= cp.pos) {
+            take = cp.pos - S.pf_pos;
+            next_cp = &cp;
+        }
     }
 
     bool last = (S.pf_pos + take == S.pf_target);
@@ -3426,8 +3708,13 @@ int Engine::prefill_more_slot(int slot, int budget) {
                         S.pf_ids.begin() + S.pf_pos,
                         S.pf_ids.begin() + S.pf_pos + take);
     S.pf_pos += take;
-    if (do_snap_now) {
-        impl_->archive_slot_now(slot, /*is_prefix_snap=*/true, S.pf_hint);
+    if (next_cp) {
+        const uint64_t sk = impl_->steer_key_of(S.steer);
+        if (next_cp->prefix_snap && !impl_->archive.has_prefix_snap(S.pf_ids.data(), next_cp->pos, sk)) {
+            impl_->archive_slot_now(slot, /*is_prefix_snap=*/true, next_cp->pos);
+        }
+        impl_->save_slot_swa_ckpt(slot, next_cp->pos, next_cp->pinned);
+        S.pf_ckpt_cur++;
     }
     if (last) {
         const bool sampled = (S.samp.temperature > 0.0f);
@@ -3476,16 +3763,11 @@ int Engine::prefill_multi(const int* slot_ids, int n, int budget, int* done) {
             continue;
         }
         int take = std::min(rem, cap - total_m);
-        const uint64_t sk = impl_->steer_key_of(S.steer);
-        const bool want_snap =
-            !impl_->cap_active &&
-            impl_->archive.prefix_snap_enabled() &&
-            S.pf_hint >= 256 && S.pf_hint <= cfg_.sliding_window &&
-            S.pf_target > cfg_.sliding_window + kDflMaxBlock &&
-            S.pf_pos < S.pf_hint &&
-            !impl_->archive.has_prefix_snap(S.pf_ids.data(), S.pf_hint, sk);
-        if (want_snap && S.pf_pos + take >= S.pf_hint) {
-            take = S.pf_hint - S.pf_pos;
+        while (S.pf_ckpt_cur < S.pf_ckpts.size() && S.pf_ckpts[S.pf_ckpt_cur].pos <= S.pf_pos) {
+            S.pf_ckpt_cur++;
+        }
+        if (S.pf_ckpt_cur < S.pf_ckpts.size() && S.pf_pos + take >= S.pf_ckpts[S.pf_ckpt_cur].pos) {
+            take = S.pf_ckpts[S.pf_ckpt_cur].pos - S.pf_pos;
         }
         const bool is_last = (S.pf_pos + take == S.pf_target);
         if (is_last && S.samp.temperature > 0.0f) any_last_sampled = true;
@@ -3518,12 +3800,14 @@ int Engine::prefill_multi(const int* slot_ids, int n, int budget, int* done) {
                             S.pf_ids.begin() + sg.pos0,
                             S.pf_ids.begin() + sg.pos0 + sg.take);
         S.pf_pos += sg.take;
-        const uint64_t sk = impl_->steer_key_of(S.steer);
-        if (S.pf_hint >= 256 && S.pf_pos == S.pf_hint &&
-            S.pf_target > cfg_.sliding_window + kDflMaxBlock &&
-            impl_->archive.prefix_snap_enabled() &&
-            !impl_->archive.has_prefix_snap(S.pf_ids.data(), S.pf_hint, sk)) {
-            impl_->archive_slot_now(sg.slot, /*is_prefix_snap=*/true, S.pf_hint);
+        if (S.pf_ckpt_cur < S.pf_ckpts.size() && S.pf_pos == S.pf_ckpts[S.pf_ckpt_cur].pos) {
+            const auto cp = S.pf_ckpts[S.pf_ckpt_cur];
+            const uint64_t sk = impl_->steer_key_of(S.steer);
+            if (cp.prefix_snap && !impl_->archive.has_prefix_snap(S.pf_ids.data(), cp.pos, sk)) {
+                impl_->archive_slot_now(sg.slot, /*is_prefix_snap=*/true, cp.pos);
+            }
+            impl_->save_slot_swa_ckpt(sg.slot, cp.pos, cp.pinned);
+            S.pf_ckpt_cur++;
         }
         if (sg.is_last) {
             S.pf_first_tok = impl_->pick_token_row(sg.slot, last_idx++, any_last_sampled, kTopKMax);
@@ -3880,6 +4164,7 @@ int Engine::trim(int slot, int pos) {
     if (ring_lo > need_lo) return 0;
 
     S.cached_ids.resize(pos);
+    Impl::prune_ckpts_after(S.swa_ckpts, pos);
     impl_->trim_excess_pages(slot, pos);
     S.last_tok = -1;
     if (slot == impl_->cur_slot) {
@@ -4102,10 +4387,11 @@ int Engine::archive_more(long long budget) {
 
 void Engine::mem_guard() {
     impl_->archive.mem_guard();
+    while (qe_hostmem::deficit(true) > 0 && impl_->evict_one_slot_ckpt(-1)) {}
 }
 
 void Engine::mem_pressure() {
-    impl_->archive.mem_guard();
+    mem_guard();
 }
 
 void Engine::persist() {

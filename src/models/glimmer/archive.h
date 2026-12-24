@@ -98,6 +98,77 @@ inline int arch_safe_lcp(const std::vector<int>& cached, const int* ids, int n, 
     return match;
 }
 
+// Reference-counted host buffer for an SWA-only ring checkpoint (~40 MB/GPU).
+// Automatically tracks total live checkpoint bytes and qe_hostmem::charged() without double-counting
+// when shared across live slots, donor copies, and Tier 5 RAM archive entries.
+inline std::atomic<size_t>& swa_ckpt_live_bytes() {
+    static std::atomic<size_t> bytes{0};
+    return bytes;
+}
+
+struct SwaCkptBuf {
+    std::vector<uint8_t> data;
+    explicit SwaCkptBuf(size_t n) : data(n) {
+        swa_ckpt_live_bytes().fetch_add(n);
+        qe_hostmem::charged().fetch_add((long long)n);
+    }
+    ~SwaCkptBuf() {
+        const size_t n = data.size();
+        swa_ckpt_live_bytes().fetch_sub(n);
+        qe_hostmem::charged().fetch_sub((long long)n);
+    }
+    SwaCkptBuf(const SwaCkptBuf&) = delete;
+    SwaCkptBuf& operator=(const SwaCkptBuf&) = delete;
+};
+
+struct SwaCkpt {
+    int pos = 0;          // exact token count when the 39 SWA rings were captured
+    int swa_rows = 0;     // min(pos, swa_cap)
+    size_t total_bytes = 0;
+    bool pinned = false;  // system prompt / message boundary (kept ahead of periodic checkpoints)
+    std::shared_ptr<SwaCkptBuf> shards[2];
+};
+
+struct LcpMatch {
+    int lcp = 0;        // usable prefix length (<= n - 1)
+    int ckpt_idx = -1;  // -1: live/end SWA ring directly usable; >=0: restore ckpts[ckpt_idx]
+};
+
+// SWA-2048-safe prefix match with fallback to saved SWA-only ring checkpoints when the end ring wrapped.
+inline LcpMatch safe_lcp_ckpts(const std::vector<int>& cached,
+                               const std::vector<SwaCkpt>& ckpts,
+                               const int* ids, int n, int swa_win) {
+    const int clen = (int)cached.size();
+    if (clen == 0 || n <= 1) return {0, -1};
+    int match = 0;
+    const int lim = std::min(clen, n);
+    while (match < lim && cached[match] == ids[match]) match++;
+    if (match == n && match > 0) match--;  // always run at least 1 token for fresh logits
+    if (match == 0) return {0, -1};
+
+    const int kv_cap = swa_win + kArchDflMaxBlock;
+    const int ring_lo = std::max(0, clen - kv_cap);
+    const int need_lo = std::max(0, match - swa_win);
+    if (ring_lo <= need_lo) return {match, -1};
+
+    LcpMatch best{0, -1};
+    int best_ck_pos = 0;
+    for (int i = 0; i < (int)ckpts.size(); i++) {
+        const auto& ck = ckpts[i];
+        if (ck.pos <= 0 || ck.pos > clen || !ck.shards[0]) continue;
+        const int p = std::min(match, ck.pos);
+        if (p <= 0) continue;
+        const int ck_ring_lo = std::max(0, ck.pos - kv_cap);
+        const int p_need_lo = std::max(0, p - swa_win);
+        if (ck_ring_lo > p_need_lo) continue;
+        if (p > best.lcp || (p == best.lcp && ck.pos < best_ck_pos)) {
+            best = {p, i};
+            best_ck_pos = ck.pos;
+        }
+    }
+    return best;
+}
+
 struct DiskHeader {
     char magic[8];            // "GLKV0002"
     uint64_t fingerprint;
@@ -131,6 +202,7 @@ struct ArchiveEntry {
     bool on_disk = false;
     bool is_prefix_snap = false;
     std::shared_ptr<std::vector<uint8_t>> shards[2];
+    std::vector<SwaCkpt> swa_ckpts;
 };
 
 struct DiskEntry {
@@ -155,6 +227,7 @@ struct ArchiveMatch {
     int lcp = 0;
     uint64_t content_hash = 0;
     size_t idx = 0;
+    int ckpt_idx = -1;
 };
 
 class ArchiveManager {
@@ -192,7 +265,26 @@ public:
 
         // Warm system-prompt prefix snapshot cache (protects shared system prompts past SWA wrap)
         prefix_snap_enabled_ = (env_int("GLIMMER_PREFIX_SNAP", 1) != 0);
-        prefix_budget_ = (size_t)std::max(0, env_int("GLIMMER_PREFIX_MB", 512)) * (1ULL << 20);
+        prefix_budget_ = (size_t)std::max(0, env_int("GLIMMER_PREFIX_MB", 1024)) * (1ULL << 20);
+
+        // SWA-only ring prefix checkpoints (host RAM; resumes past SWA-2048 wrap when prompt tail changes)
+        ckpt_enabled_ = (env_int("GLIMMER_CKPT", 1) != 0);
+        double ck_gb = env_double("GLIMMER_CKPT_GB", -1.0);
+        if (ck_gb < 0.0) {
+            const size_t avail = qe_hostmem::available(true);
+            const size_t marg = qe_hostmem::margin();
+            const size_t safe = (avail > marg) ? ((avail - marg) / 4) : 0;
+            const size_t base = (ram_budget_ > 0) ? (ram_budget_ / 2) : (2ULL << 30);
+            ckpt_budget_ = std::min({(size_t)8ULL << 30, base, safe});
+        } else {
+            ckpt_budget_ = (size_t)(std::max(0.0, ck_gb) * (double)(1ULL << 30));
+        }
+        if (ckpt_budget_ == 0) ckpt_enabled_ = false;
+        ckpt_keep_ = std::clamp(env_int("GLIMMER_CKPT_KEEP", 10), 1, 64);
+        arch_ckpts_ = std::clamp(env_int("GLIMMER_ARCH_CKPTS", 4), 0, 16);
+        ckpt_every_ = std::max(2048, env_int("GLIMMER_CKPT_EVERY", 8192));
+        tail_ckpt_ = std::max(0, env_int("GLIMMER_TAIL_CKPT", 16384));
+        tail_step_ = std::clamp(env_int("GLIMMER_TAIL_STEP", 1024), 256, 4096);
 
         // Disk cache settings (--disk-cache sets QE_DISK_CACHE / QE_DISK_CACHE_GB / QE_DISK_EAGER)
         const char* ddir = env_str("GLIMMER_DISK_CACHE");
@@ -216,10 +308,11 @@ public:
         }
 
         fprintf(stderr,
-                "[glimmer] Tier 5 archive: ram_budget=%.2f GiB (min_tok=%d, prefix_snap=%s), "
+                "[glimmer] Tier 5 archive: ram_budget=%.2f GiB (min_tok=%d, prefix_snap=%s, swa_ckpt=%s/%.2f GiB), "
                 "disk=%s (budget=%.1f GiB, min_tok=%d, eager=%s, loaded=%zu files / %.2f GiB)\n",
                 ram_budget_ / (double)(1ULL << 30), archive_min_tokens_,
                 prefix_snap_enabled_ ? "on" : "off",
+                ckpt_enabled_ ? "on" : "off", ckpt_budget_ / (double)(1ULL << 30),
                 disk_enabled_ ? disk_dir_.c_str() : "off",
                 disk_budget_ / (double)(1ULL << 30), disk_min_tokens_,
                 disk_eager_ ? "yes" : "no",
@@ -235,6 +328,10 @@ public:
         return (size_t)swa_rows * nkv_l_ * 128 * sizeof(uint16_t);
     }
 
+    size_t swa_shard_bytes(int swa_rows) const {
+        return (size_t)n_swa_ * 2 * swa_layer_side_bytes(swa_rows);
+    }
+
     size_t glb_page_bytes() const {
         // K+V packed for 1 global layer, 1 page (64 rows)
         return use_kv4_ ? ((size_t)kArchKvPageSize * nkv_l_ * 160)
@@ -244,7 +341,7 @@ public:
     size_t shard_bytes_for(int n_tokens) const {
         const int swa_rows = std::min(n_tokens, swa_cap_);
         const int n_pages = (n_tokens + kArchKvPageSize - 1) / kArchKvPageSize;
-        return (size_t)n_swa_ * 2 * swa_layer_side_bytes(swa_rows) +
+        return swa_shard_bytes(swa_rows) +
                (size_t)n_glb_ * (size_t)n_pages * glb_page_bytes();
     }
 
@@ -256,6 +353,13 @@ public:
     bool disk_enabled() const { return disk_enabled_; }
     bool disk_eager() const { return disk_enabled_ && disk_eager_; }
     bool prefix_snap_enabled() const { return prefix_snap_enabled_ && prefix_budget_ > 0; }
+    bool ckpt_enabled() const { return ckpt_enabled_ && ckpt_budget_ > 0; }
+    size_t ckpt_budget() const { return ckpt_budget_; }
+    int ckpt_keep() const { return ckpt_keep_; }
+    int arch_ckpts() const { return arch_ckpts_; }
+    int ckpt_every() const { return ckpt_every_; }
+    int tail_ckpt() const { return tail_ckpt_; }
+    int tail_step() const { return tail_step_; }
     int archive_min_tokens() const { return archive_min_tokens_; }
     int disk_min_tokens() const { return disk_min_tokens_; }
     size_t ram_budget() const { return ram_budget_; }
@@ -265,7 +369,7 @@ public:
         std::lock_guard<std::mutex> lk(disk_mu_);
         return (int)disk_entries_.size();
     }
-    size_t ram_bytes() const { return ram_bytes_ + prefix_bytes_; }
+    size_t ram_bytes() const { return ram_bytes_ + prefix_bytes_ + swa_ckpt_live_bytes().load(); }
     size_t disk_bytes() const {
         std::lock_guard<std::mutex> lk(disk_mu_);
         return disk_bytes_;
@@ -405,15 +509,38 @@ public:
         }
     }
 
-    // Find best SWA-safe prefix match across RAM archive, warm prefix snapshots, and disk index
+    // Drop oldest checkpoint from RAM archives to free checkpoint budget (returns true if one dropped)
+    bool evict_one_ram_ckpt() {
+        int best_e = -1, best_c = -1;
+        uint64_t oldest_use = UINT64_MAX;
+        for (int pass = 0; pass < 2 && best_e < 0; pass++) {
+            for (int i = 0; i < (int)ram_entries_.size(); i++) {
+                const auto& e = ram_entries_[i];
+                for (int c = 0; c < (int)e.swa_ckpts.size(); c++) {
+                    if (pass == 0 && e.swa_ckpts[c].pinned) continue;
+                    if (e.last_use < oldest_use) {
+                        oldest_use = e.last_use;
+                        best_e = i;
+                        best_c = c;
+                    }
+                }
+            }
+        }
+        if (best_e < 0) return false;
+        auto& vec = ram_entries_[best_e].swa_ckpts;
+        vec.erase(vec.begin() + best_c);
+        return true;
+    }
+
+    // Find best SWA-safe prefix match across RAM archive (with checkpoints), warm prefix snapshots, and disk index
     ArchiveMatch find_best_match(const int* ids, int n, uint64_t steer_key = 0) const {
         ArchiveMatch best;
         for (size_t i = 0; i < ram_entries_.size(); i++) {
             const auto& e = ram_entries_[i];
             if (e.steer_key != steer_key) continue;
-            int lcp = arch_safe_lcp(e.ids, ids, n, swa_win_);
-            if (lcp > best.lcp) {
-                best = {ArchiveMatch::RAM, lcp, e.content_hash, i};
+            LcpMatch lm = safe_lcp_ckpts(e.ids, e.swa_ckpts, ids, n, swa_win_);
+            if (lm.lcp > best.lcp) {
+                best = {ArchiveMatch::RAM, lm.lcp, e.content_hash, i, lm.ckpt_idx};
             }
         }
         for (size_t i = 0; i < prefix_snaps_.size(); i++) {
@@ -421,7 +548,7 @@ public:
             if (e.steer_key != steer_key) continue;
             int lcp = arch_safe_lcp(e.ids, ids, n, swa_win_);
             if (lcp > best.lcp) {
-                best = {ArchiveMatch::PREFIX, lcp, e.content_hash, i};
+                best = {ArchiveMatch::PREFIX, lcp, e.content_hash, i, -1};
             }
         }
         if (disk_enabled_) {
@@ -431,7 +558,7 @@ public:
                 if (d.steer_key != steer_key) continue;
                 int lcp = arch_safe_lcp(d.ids, ids, n, swa_win_);
                 if (lcp > best.lcp) {
-                    best = {ArchiveMatch::DISK, lcp, d.content_hash, i};
+                    best = {ArchiveMatch::DISK, lcp, d.content_hash, i, -1};
                 }
             }
         }
@@ -634,6 +761,14 @@ private:
     size_t prefix_budget_ = 0;
     size_t prefix_bytes_ = 0;
     std::vector<ArchiveEntry> prefix_snaps_;
+
+    bool ckpt_enabled_ = true;
+    size_t ckpt_budget_ = 0;
+    int ckpt_keep_ = 10;
+    int arch_ckpts_ = 4;
+    int ckpt_every_ = 8192;
+    int tail_ckpt_ = 16384;
+    int tail_step_ = 1024;
 
     bool disk_enabled_ = false;
     bool disk_eager_ = false;
