@@ -1,4 +1,10 @@
 // Scalar GEMVs: bf16 rows, the INT8 head screen. Piece of kernels.cuh.
+// One card (GRID14): the inputs of the routed experts' products of a step (w1: the latents, w2: the activations) lie on a fine grid of their block of 32: 2^max(floor(log2 m) - 14, -24) for the
+// block's largest value m (from the exponent bits), ties to even. So the sums of a use are exact in integers of that grid, and the processor lane of a step (moe_lane_step.h) gives the card's bits.
+// The other builds keep bf16 inputs as they come
+constexpr bool GRID14 = ng_pick(true, false, false, false);
+DI float grid14(float m) { const int e = (int)((__float_as_uint(m) >> 23) & 255u); return __uint_as_float((unsigned)max(e - 14, 103) << 23); }
+DI float on14(float v, float g) { return rintf(v * __uint_as_float((254u << 23) - __float_as_uint(g))) * g; }   // v on the grid g; 1 / g = 2^(254 - its exponent bits)
 struct GemvP {
     const char* w; const bf16* x; const float* ssp; void* y;
     const int* ids; const float* ew; u64 estride;     // experts: ids, weights folded into the activation, bytes per expert

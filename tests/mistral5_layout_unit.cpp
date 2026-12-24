@@ -82,8 +82,9 @@ static int __syncthreads_or(int v) { return v; }
 static int __any_sync(unsigned, bool b) { return b; }
 static float __saturatef(float f) { return f; }
 static uint2 make_uint2(unsigned x, unsigned y) { return {x, y}; }
-constexpr int LATR_C = LAT / NG;                         // as in kernels.cuh
+constexpr int LATR_C = LAT / NG, GOR = GHC * GV;         // as in kernels.cuh
 constexpr int DR = 512, DT8 = 8 * DR / 2 + 8 * DR / 32 * 2;   // as in drafter.cuh
+constexpr bool XTAB = ng_pick(true, false, false, false);    // as in kernels/moe_tab.cuh: one card finds its experts through the table of places
 #include "models/mistral5/kernels/prefill_gemm.cuh"
 #include "models/mistral5/kernels/prefill_gemm8.cuh"
 #include "models/mistral5/step_vram.cuh"
@@ -304,11 +305,11 @@ static void config() {
     Config r = c.resolved();
     chk(!r.exp8, "config: gdp8 = false leaves exp8 on"), chk(!r.link16, "config: gdp8 = false leaves link16 on"), chk(!r.gdpx8, "config: gdp8 = false leaves gdpx8 on");
     r = Config().resolved();
-    chk(r.gdp8 && r.exp8 && r.link16 && r.gdpx8, "config: the fast mode");
+    chk(r.gdp8 && r.exp8 && r.link16 == ng_pick(false, true, true, true) && r.gdpx8, "config: the fast mode");
     c.exp8 = true, c.link16 = true, r = c.resolved();
-    chk(r.exp8 && r.link16 && !r.gdpx8, "config: single lossy steps of the original mode");
+    chk(r.exp8 && r.link16 == ng_pick(false, true, true, true) && !r.gdpx8, "config: single lossy steps of the original mode");
     c = Config(), c.exp8 = false, r = c.resolved();
-    chk(!r.exp8 && r.link16 && r.gdpx8, "config: a lossy step switched off");
+    chk(!r.exp8 && r.link16 == ng_pick(false, true, true, true) && r.gdpx8, "config: a lossy step switched off");
     c = Config(), c.gdp8 = false, c.gdpx8 = true;
     bool threw = false;
     try { c.resolved(); } catch (const std::exception&) { threw = true; }
@@ -392,31 +393,86 @@ static void commits() {
 }
 
 // The choice of drafts from measured times (review 5, M3 and L2), on a clock of its own: a round costs the table's time x `speed`, and the time of a fill pass, which nobody waits for, shows in the round
-// after it. The chances of the drafts are the same in all runs. Tokens per ms of `rounds` rounds
+// after it. The chances of the drafts are the same in all runs. Tokens per ms of `rounds` rounds.
 struct Clock {
     BatchCosts b;
     double now = 0., busy = 0.;                            // s; the card is busy with a fill pass until then
     std::mt19937 rnd{5};
-    Clock() : b(true) {}
+    Clock(bool learns = true) : b(true, learns) {}
     double run(int c, float speed, int rounds) {
         double tok = 0, ms = 0;
         for (int i = 0; i < rounds; i++) {
             std::vector<float> P;
             for (int s = 0; s < c; s++) { float p = 1.f; for (int d = 0; d < 5; d++) p *= 0.6f + 0.4f * ((rnd() >> 8) & 1023) / 1023.f, P.push_back(p); }
             std::sort(P.begin(), P.end(), std::greater<float>());
-            const int k = b.plan(c, P, 0.f, MAXR).first;
+            const int k = b.step_size(c, P, MAXR);
             double got = c;
             for (int j = 0; j < SIZES[k] - c && j < (int)P.size(); j++) got += P[j];
             const double t = BATCH_MS[0][k] * speed;
             const double t0 = now;
             now = std::max(now, busy) + t * 1e-3;
             b.stepped(k, t0, now);
+            const double t1 = now;
+            b.round(c, (int)std::lround(got), t0, now, (t1 - t0) * 1e3);
             tok += got, ms += t;
             if (i % 2) b.filled(size_for(c), now), busy = now + b.fill[size_for(c)] * 1e-3;   // every second round without drafts
             if (i % 3 == 0) now += 5e-5;                   // the caller takes its time
         }
         return tok / ms;
     }
+};
+// Whole rounds of c conversations as batch_step() makes them: a step, the passes, the host. Tokens are counted by the chances, so nothing is left to luck. learns = false: the planner of 2.6.2
+struct Rounds {
+    BatchCosts b;
+    int c;
+    float pace = 1.f, dear = 0.f, easy = 0.f, tail = 0.f, host = 0.1f, add = 0.f, share = 0.f;   // pace of the machine; dear: further rows cost that much more than the table says, for every doubling; easy: all drafts have this chance; tail: mean of an exponential delay of a step, ms; add, share: a delay of so many ms on that share of the steps
+    std::vector<std::vector<float>> P;                     // per conversation the chances of its drafts
+    std::vector<float> first;
+    std::mt19937 rnd{7};
+    double now = 1.; int idle = 0; long long n = 0, passes = 0, empty = 0; double tok = 0, ms = 0;
+    Rounds(bool learns, int c_) : b(true, learns), c(c_), P(c_), first(c_, 0.8f) {}
+    float draw() { const float x = ((rnd() >> 8) & 4095) / 4095.f; return easy > 0.f ? easy : x < 0.55f ? 0.97f : 0.1f + 1.3f * (x - 0.55f); }   // more than half of the drafts are nearly certain, as real ones
+    float step_ms(int i) const { return BATCH_MS[0][i] * (1.f + dear * Times::at(i)) * pace; }
+    int step(float late = 0.f) {                           // the size its step had
+        std::vector<float> all;
+        for (auto& p : P) all.insert(all.end(), p.begin(), p.end());
+        std::sort(all.begin(), all.end(), std::greater<float>());
+        const int i = b.step_size(c, all, MAXR);
+        double got = c;
+        for (int k = 0; k < SIZES[i] - c && k < (int)all.size(); k++) got += all[k];
+        const double t0 = now;
+        const float x = ((rnd() >> 8) & 65535) / 65536.f;
+        now += (step_ms(i) - tail * std::log(1.f - x) + (((rnd() >> 8) & 1023) < share * 1024 ? add : 0.f) + late) * 1e-3;
+        const double t1 = now;
+        b.stepped(i, t0, t1);
+        for (auto& p : P) p.clear();
+        std::vector<int> live(c);
+        std::iota(live.begin(), live.end(), 0);
+        std::vector<float> have;
+        float extra = 0.f;
+        int in = (int)std::lround(got);
+        for (int d = 0; d < 5; d++) {
+            std::vector<float> up;
+            for (int s : live) up.push_back(d ? P[s].back() : first[s]);
+            const auto go = b.pass_for(d, c, have, up, in, extra, !d && ++idle >= 64, MAXR);
+            if (go.empty()) { if (!d) { empty++, b.no_pass(); if (b.learns) for (float& f : first) f += b.BACK * (b.NEXT - f); } break; }
+            idle = 0;
+            std::vector<int> l2;
+            for (int k : go) l2.push_back(live[k]);
+            live = l2;
+            if (d) in = (int)live.size();
+            const int z = size_for(in);
+            const double t = (0.15f + 0.022f * SIZES[z]) * pace;
+            now += t * 1e-3, b.passed(z, t), extra += b.pass[z], passes++;
+            for (int s : live) { const float p = draw(); if (!d) first[s] += 0.1f * (p - first[s]); P[s].push_back(d ? P[s].back() * p : p), have.push_back(P[s].back()); }
+            std::sort(have.begin(), have.end(), std::greater<float>());
+        }
+        now += host * 1e-3;
+        b.round(c, (int)std::lround(got), t0, now, (t1 - t0) * 1e3);
+        n++, tok += got, ms += (now - t0) * 1e3;
+        return SIZES[i];
+    }
+    double run(int rounds) { tok = ms = 0, n = passes = empty = 0; for (int k = 0; k < rounds; k++) step(); return tok / ms; }
 };
 static void costs() {
     double worst = 0, sum = 0;
@@ -438,6 +494,72 @@ static void costs() {
     for (int i = 0; i < NSIZES; i++) off = std::max(off, (double)std::fabs(k.b.ms[i] - BATCH_MS[0][i]));
     printf("  a step with the fill pass before it: learned times off by %.3f ms at most\n", off);
     chk(off < 0.02, "drafts: the time of a fill pass counts as time of a step");
+    // ---- whole rounds [m5-plan-round], against the planner of 2.6.2
+    auto speed = [](bool learns, int c, auto set) { Rounds x(learns, c); set(x); x.run(4000); const double v = x.run(12000); return std::pair<double, double>(v, (double)x.passes / x.n); };
+    printf("  tokens per ms of whole rounds, 2.6.2 -> now (passes a round):");
+    for (int k : {2, 3, 4, 6, 9}) {
+        const auto o = speed(false, k, [](Rounds&) {}), w = speed(true, k, [](Rounds&) {});
+        printf(" %d: %.3f -> %.3f (%.1f, %.1f)", k, o.first, w.first, o.second, w.second);
+        chk(w.first > 0.985 * o.first, "planner: slower than that of 2.6.2");
+    }
+    // drafts that nearly all hold: a chain has to go on as long as they do (review: the filter of a pass and its worth used two chances, and every second pass was dropped)
+    const auto eo = speed(false, 4, [](Rounds& x) { x.easy = 0.97f; }), ew = speed(true, 4, [](Rounds& x) { x.easy = 0.97f; });
+    printf("\n  text whose drafts nearly all hold, 4 conversations: %.3f -> %.3f (%.1f, %.1f)\n", eo.first, ew.first, eo.second, ew.second);
+    chk(ew.first > 1.1 * eo.first && ew.second > 1.5, "planner: easy text gets no second pass");
+    // times with a skewed spread, for long: nothing runs away, and it stays ahead (review: level and shape drifted apart up to Inf)
+    for (float tail : {0.5f, 1.f, 4.f}) {
+        Rounds x(true, 4), o(false, 4);
+        x.tail = o.tail = tail;
+        x.run(300000), o.run(20000);
+        const double v = x.run(20000), w = o.run(20000);
+        printf("  a delay of %.1f ms in the mean on every step, after 300,000 rounds: level %.2f, tilt %+.3f; %.3f against %.3f of 2.6.2\n", tail, x.b.st.level, x.b.st.tilt, v, w);
+        chk(x.b.st.level > 0.5f && x.b.st.level < 3.f && std::abs(x.b.st.tilt) <= 0.25f && x.b.pt.level > 0.3f && x.b.pt.level < 3.f, "planner: the learned times run away");
+        chk(v > 0.99 * w, "planner: slower than that of 2.6.2 on a restless machine");
+    }
+    // delays that do not grow with the rows, on a part of the steps (a piece of somebody's prompt in front of them): they must not make further rows look dear (review: down to -42 %)
+    double least = 1e9, mean = 0; int cases = 0;
+    for (int k : {4, 8}) for (float s : {0.25f, 0.5f}) for (float a : {2.f, 5.f, 15.f, 30.f}) {
+        auto set = [&](Rounds& x) { x.add = a, x.share = s; };
+        const double d = 100 * (speed(true, k, set).first / speed(false, k, set).first - 1);
+        least = std::min(least, d), mean += d, cases++;
+    }
+    printf("  delays of 2 to 30 ms on a quarter or half of the steps, against 2.6.2: %+.1f %% in the mean of %d cases, %+.1f %% at worst\n", mean / cases, cases, least);
+    chk(mean > 0 && least > -3, "planner: delays make further rows look dear");
+    // rows that cost more or less than the table says, and a machine twice as fast: against a planner that knows
+    for (float dear : {-0.12f, 0.12f, 0.2f}) {
+        const double v = speed(true, 6, [&](Rounds& x) { x.dear = dear; }).first, o = speed(false, 6, [&](Rounds& x) { x.dear = dear; }).first;
+        static float exact[NSIZES];
+        Rounds k(true, 6);
+        k.dear = dear;
+        for (int i = 0; i < NSIZES; i++) exact[i] = k.step_ms(i), k.b.ms[i] = exact[i];
+        k.b.table = exact;
+        k.run(4000);
+        const double best = k.run(12000);
+        printf("  rows %+.0f %% a doubling against the table: %.3f, %.3f if it is known, %.3f by 2.6.2\n", 100 * dear, v, best, o);
+        chk(v > 0.985 * best, "planner: other prices of rows are not learned");
+    }
+    const auto n1 = speed(true, 4, [](Rounds&) {}), n2 = speed(true, 4, [](Rounds& x) { x.pace = 0.5f, x.host = 0.05f; });
+    chk(std::abs(n1.second - n2.second) < 0.1 * n1.second, "planner: a faster machine gets other drafts");
+    // a slow time of the passes, a single slow step, a graph captured in the first round
+    int back[2] = {}; double moved = 0;
+    for (int now : {0, 1}) {
+        BatchCosts p(true, now);
+        const int z = size_for(8); const float usual = 0.15f + 0.022f * 8;
+        for (int i = 0; i < 300; i++) p.passed(z, usual);
+        const float was = p.pass[z];
+        for (int i = 0; i < 300; i++) p.passed(z, 4 * usual);
+        while (p.pass[z] > 1.33f * was && back[now] < 100000) { if (++back[now] % 64 == 0) p.passed(z, usual); else p.no_pass(); }   // none pays: only every 64th round makes one
+    }
+    Rounds q(true, 6), u(true, 6);
+    q.step(120.f), u.step();
+    for (int part = 0; part < 6; part++) {                 // 40 rounds behind the captured graph, then behind a slow step each
+        double more = 0;
+        for (int i = 0; i < 40; i++) more += q.step(part && !i ? 60.f : 0.f) - u.step();
+        moved = std::max(moved, std::abs(more) / 40);
+    }
+    printf("  rounds until passes have their usual price after 300 slow ones, if only the probes make one: %d by 2.6.2, %d now; a captured graph or a slow step changes the rows of the 40 steps behind it by %.1f in the mean at most\n", back[0], back[1], moved);
+    chk(back[1] <= 64, "planner: slow passes end the drafts for long");
+    chk(moved < 1, "planner: one slow step changes the choice");
     part("choice of the drafts");
 }
 
@@ -556,7 +678,7 @@ static void kvsplit() {
 // Slots and pages: 400 random starts, growths and ends of conversations. No page has two owners, pages that are being copied out are not dealt out, everything comes back; one
 // conversation can have the whole pool; a start that does not fit takes nothing. Row numbers: every position of a sequence has its own row of K/V and of the index, inside its own pages
 static void slots() {
-    const int N = 102;
+    const int N = ng_pick(320, 102, 102, 102);   // (one card: a page has 1,024 positions and a state 16 pages: the same share of starts fits with three times the pages)
     // The spare sequence's state: every one of the SPG state pages a state has lies in the fixed page of its own, in VRAM (sr 1) and with K/V in host RAM (sr 5: state page q = pages q sr ..), never in
     // page 0, whose K/V rows any attention may read, nor in a page that the pool deals out. A list of four ones left 2 cards (SPG 7) with three zeros
     for (int sr : {1, 2, 5}) for (int q : spare_state()) for (int i = q * sr; i < (q + 1) * sr; i++) chk(i > 0 && !pool_page(i, 400, sr), "slots: the spare sequence's state outside its pages");
@@ -864,7 +986,7 @@ static void pieces_of_rows() {
     chk(!row_whole(F8, 1, 8) && !row_whole(I8, 0, 6) && !row_whole(BF, 1, 6), "tiles are not cut");
     part("rows in pieces");
 }
-// step_vram.cuh against what was measured on 3 cards and on 2 (mistral5.md): experts 14.87 and 22.31 GiB a card, the original mode 0.47 GiB more than the fast one, 632 B a token of the context, 192 less with 8 rows
+// step_vram.cuh against what was measured on 3 cards and on 2 (mistral5.md): experts 14.87 and 22.31 GiB a card, the original mode 0.47 GiB more than the fast one; 197 B a token of the context, 32 less with 8 rows (computed)
 static void vram() {
     const Share two{2048, 8, 12, 384, 131072, 2};
     const double e3 = 28. * NEXP * expert_bytes(1365) / GIB, e2 = 28. * NEXP * expert_bytes(2048) / GIB;
@@ -872,7 +994,7 @@ static void vram() {
     const double t3 = tensor_bytes(SHARE3, true, true) / GIB, d = tensor_bytes(SHARE3, false, true) / GIB - t3;
     chk(fabs(d - 0.47) < 0.1, "original mode less fast mode, 3 cards");
     chk(beside_gib(true) > 0.8 && beside_gib(true) < 2.5 && fabs(beside_gib(true) - beside_gib(false)) < 0.1, "what a card holds besides the tensors");
-    chk(grows_bytes(3, 32) == 632 && grows_bytes(3, 32) - grows_bytes(3, 8) == 192, "bytes a token of the context");
+    chk(fabs(grows_bytes(3, 32) - 196.7) < 0.1 && fabs(grows_bytes(3, 32) - grows_bytes(3, 8) - 32) < 0.1, "bytes a token of the context");
     chk(fabs(pool_bytes(3, false) - 1980) < 1 && fabs(pool_bytes(3, true) - 408) < 1, "bytes a position of the pool");
     printf("  tensors of a card, GiB, fast / original: 2 cards %.2f / %.2f, 3 cards %.2f / %.2f, 4 cards %.2f / %.2f; besides them %.2f / %.2f (32 rows)\n", tensor_bytes(two, true, true) / GIB, tensor_bytes(two, false, true) / GIB, t3, t3 + d,
            tensor_bytes(SHARE4, true, true) / GIB, tensor_bytes(SHARE4, false, true) / GIB, beside_gib(true), beside_gib(false));
@@ -880,8 +1002,52 @@ static void vram() {
            beside_gib(true) + tensor_bytes(SHARE4, true, true) / GIB - 16 * ROWS_GIB, beside_gib(true) + tensor_bytes(SHARE4, true, true) / GIB - 24 * ROWS_GIB, pool_bytes(4, false), pool_bytes(4, true), grows_bytes(4, 32), grows_bytes(4, 8), 28 * expert_bytes(1024) / 1e6);
     part("VRAM before the load");
 }
+// The GDP's wo whole on every card (load_own.cuh): the cards' pieces one behind the other, as the loader packs them, read by PfW<I8S> as one matrix: codes and steps of every column of the source. A piece
+// of 4 cards ends in the middle of a chunk of 256 columns
+static void owners() {
+    using W = PfW<I8S>;
+    constexpr int C = 1536, piece = GOR;
+    std::vector<bf16> src((size_t)H * C);
+    for (auto& v : src) v = (bf16)(__float_as_uint(((int)(rng() % 2001) - 1000) * ldexpf(1e-3f, -(int)(rng() % 3))) >> 16);
+    std::vector<char> d(NG * W::PB);
+    std::vector<bf16> gs((size_t)H * (piece / 128));
+    chk(W::NB * 32 == piece && NG * piece == C, "columns of the pieces");
+    for (int g = 0; g < NG; g++) {
+        PackP p{}; p.src = (unsigned char*)(src.data() + g * piece), p.dst = d.data() + g * W::PB, p.gs = gs.data(), p.fmt = I8, p.tc = 1, p.rows = H, p.nb = piece / 32, p.rstr = C * 2;
+        all(H * (piece / 128), 256, [&] { k_pack_steps(p); });
+        all(W::PB / 4, 256, [&] { k_pack(p, W::PB / 4, 1); });
+    }
+    auto val = [&](int r, int c) { return lo(src[(size_t)r * C + c]); };
+    auto stp = [&](int r, int u) { float m = 0; for (int i = 0; i < 128; i++) m = std::max(m, fabsf(val(r, u * 128 + i))); return lo((bf16)((__float_as_uint(std::max(m, 1e-30f) / 127.f) + 0xffffu) >> 16)); };
+    for (int n = 0; n < 200; n++) {
+        const int row0 = (int)(rng() % (H / 64)) * 64, warp = rng() % 4, lane = rng() % 32, r = row0 + warp * 16 + (lane >> 2), t = lane & 3;
+        for (int u = 0; u < C / 128; u++) {
+            const uint4 z = W::scales(d.data(), C / 32, row0, u, warp, lane);
+            float a, b;
+            W::step(z, 0, a, b);
+            chk(a == stp(r, u) && b == stp(r + 8, u), "step of a group of 128 columns");
+        }
+        chk(W::scales(d.data(), C / 32, row0, C / 128, warp, lane).x == 0, "behind the last group");
+        for (int ks = 0; ks < C / 64; ks++) {
+            std::vector<char> st((size_t)(warp + 1) * 2 * W::TB);   // the tile as PfW<I8>::issue copies it
+            const int k = ks % W::HP;
+            memcpy(st.data() + warp * 2 * W::TB, d.data() + ks / W::HP * W::PB + (size_t)(row0 / 16 + warp) * tc_tile(I8, W::NB) + PfW<I8>::chunk(W::NB, k >> 2) + (k & 3) * 2 * W::TB, 2 * W::TB);
+            for (int h = 0; h < 2; h++) {
+                unsigned a[8];
+                W::frag(a, st.data(), h, 2 * ks + h, {}, warp, lane);
+                for (int i = 0; i < 8; i++) for (int e = 0; e < 2; e++) {
+                    const int row = r + 8 * (i & 1), c = ks * 64 + h * 32 + 16 * (i >> 2) + 8 * (i >> 1 & 1) + 2 * t + e;
+                    const float f = lo(e ? a[i] >> 16 : a[i]) * W::fin, q = val(row, c) / stp(row, c / 128);
+                    chk(f == rintf(q), "code of a column");
+                }
+            }
+        }
+    }
+    chk(LT16 == LAT * 2 + LAT / 32 * 2 && LT16 % 16 == 0 && LK16 % 16 == 0, "rows of int16 sums");
+    part("whole wo for the owner of a token");
+}
 int main() {
-    ragged(), pieces_of_rows(), vram();
+    ragged(), pieces_of_rows(), owners(), vram();
     smblocks(), costs(), kvsplit(), slots(), archive(), archive_side(), lend(), pieces(), selections();
     for (int f : {F8, F4}) { std::vector<int> s(128); for (int q = 0; q < 128; q++) { chk(cpos(f, crow(f, q)) == q, "crow/cpos"); s[crow(f, q)]++; } for (int v : s) chk(v == 1, "crow not a permutation"); }
     f8(3072 / 12, 43, 1), f8(256, 42, 1), f8(256, 64, 2), f4(43), f4(42), f4_tiles(1376);

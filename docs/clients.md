@@ -25,6 +25,7 @@ Endpoints and request fields: [API](api.md#api).
 | gpt-oss-120B | `gpt-oss-120b-qengine` |
 | Inkling-2-Mini | `inkling-2-mini-qengine` |
 | Mistral 5 Nano | `mistral-5-nano-qengine` |
+| Muse Glimmer 1.5 | `muse-glimmer-1.5-30b-qengine` |
 
 `--served-name` sets another name.
 
@@ -74,6 +75,6 @@ Configuration for Docker (the switcher stops the container by name):
   (Docker: keep the `qengine-cache` volume), so later starts skip it.
 - The 27B and Flash-Next lock the cards they use. A second one of them that starts while the first is still exiting
   waits up to `QE_GPU_LOCK_WAIT_S` (60 s) and then stops with the first one's pid and command line. GLM-5.3-Flash,
-  DeepSeek-V4.1-Flash, gpt-oss-120b and Inkling-2-Mini take no lock: nothing stops one of them on cards already in
+  DeepSeek-V4.1-Flash, gpt-oss-120b, Inkling-2-Mini, Mistral 5 Nano and Muse Glimmer 1.5 take no lock: nothing stops one of them on cards already in
   use. So the switcher must stop one QEngine model before it starts another on the same GPUs (llama-swap does that by default: one model at a time).
   Two models side by side need separate cards (`QE_DEVICES`, Docker `QE_GPUS`).

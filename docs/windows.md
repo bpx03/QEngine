@@ -1,13 +1,13 @@
 # QEngine on Windows
 
 QEngine runs on 64-bit Windows since 2.0.0. The installer covers Qwen4-35B-A3B (also on one 8-16 GB card, in
-small-VRAM mode), Qwen3.8-Flash-Next, Qwen3.8-27B and, since 2.6.0, [Mistral 5 Nano](#mistral-5-nano) on three or two
-24 GB cards. DeepSeek-V4.1-Flash, GLM-5.3-Flash, gpt-oss-120B and Inkling-2-Mini need Linux for now.
+small-VRAM mode), Qwen3.8-Flash-Next, Qwen3.8-27B and, since 2.6.0, [Mistral 5 Nano](#mistral-5-nano) on two or three
+24 GB cards (or four with 16 GB; one card needs Linux). [Muse Glimmer 1.5](#muse-glimmer-15) is included as an experiment. DeepSeek-V4.1-Flash, GLM-5.3-Flash, gpt-oss-120B and Inkling-2-Mini need Linux for now.
 
-**Download:** [QEngine 2.6.2](https://github.com/bpx03/QEngine/releases/tag/v2.6.2):
-[`QEngine-2.6.2-win-x64-setup.exe`](https://github.com/bpx03/QEngine/releases/download/v2.6.2/QEngine-2.6.2-win-x64-setup.exe)
+**Download:** [QEngine 2.7.0](https://github.com/bpx03/QEngine/releases/tag/v2.7.0):
+[`QEngine-2.7.0-win-x64-setup.exe`](https://github.com/bpx03/QEngine/releases/download/v2.7.0/QEngine-2.7.0-win-x64-setup.exe)
 (installer) and
-[`QEngine-2.6.2-win-x64.sha256`](https://github.com/bpx03/QEngine/releases/download/v2.6.2/QEngine-2.6.2-win-x64.sha256)
+[`QEngine-2.7.0-win-x64.sha256`](https://github.com/bpx03/QEngine/releases/download/v2.7.0/QEngine-2.7.0-win-x64.sha256)
 (checksums). Later versions: the [releases page](https://github.com/bpx03/QEngine/releases); each release with Windows
 support lists `QEngine-<version>-win-x64-setup.exe` and `QEngine-<version>-win-x64.sha256` under its assets. It needs
 an NVIDIA RTX 30, 40 or 50 series card and a current NVIDIA driver (CUDA 13.1 or newer); nothing else to install:
@@ -23,8 +23,8 @@ not supported. Laptops with built-in graphics plus an NVIDIA RTX card work; QEng
    installer. In PowerShell:
 
    ```powershell
-   Get-FileHash .\QEngine-2.6.2-win-x64-setup.exe
-   Get-Content .\QEngine-2.6.2-win-x64.sha256
+   Get-FileHash .\QEngine-2.7.0-win-x64-setup.exe
+   Get-Content .\QEngine-2.7.0-win-x64.sha256
    ```
 
    The `Hash` it prints must equal the setup.exe line of the `.sha256` file (case does not matter). If it does not, delete the file and
@@ -40,7 +40,7 @@ offline, except for model downloads and update checks.
 
 | page | what it does |
 |---|---|
-| Chat | a simple chat with your downloaded models: streaming, stop, code blocks with a copy button, a thinking menu with the levels the model supports (Qwen4: off / low / high / xhigh, default high; Flash-Next and 27B: off / low / medium / xhigh; Mistral 5 Nano: low / high / max), and a line under each reply with tokens in / out, speed and time to the first token. Sending a message starts the server and loads the chosen model if needed (the first load takes a while). Conversations stay in your browser |
+| Chat | a simple chat with your downloaded models: streaming, stop, code blocks with a copy button, a thinking menu with the levels the model supports (Qwen4: off / low / high / xhigh, default high; Flash-Next and 27B: off / low / medium / xhigh; Mistral 5 Nano: low / high / max; Muse Glimmer 1.5: low / medium / high / xhigh), and a line under each reply with tokens in / out, speed and time to the first token. Sending a message starts the server and loads the chosen model if needed (the first load takes a while). Conversations stay in your browser |
 | This computer | driver, graphics cards and their memory, RAM, free disk space, hardware-accelerated GPU scheduling; each problem with a "how to fix" link |
 | Models | every supported model. The ones your computer can run download with one click (progress, speed, pause / resume, also after a lost connection or a restart); the others are greyed out with the reason (too little VRAM or RAM, unsupported card, driver too old, not enough disk space). One model is recommended for your hardware, with the speed I measured for that setup |
 | Server | start / stop, the real status (Stopped / Starting / Loading a model / Ready / Error), logs; errors explained with the log folder |
@@ -73,6 +73,7 @@ card. Set it in the installer or later in Settings (the server restarts with the
   otherwise hold the conversations' context, so fewer conversations leave room for a longer context, and more give more
   parallel work.
 - Mistral 5 Nano: the number costs no graphics memory. All conversations share one pool, and "Automatic" allows 32.
+- Muse Glimmer 1.5: one shared pool too; "Automatic" allows 16.
 
 **Updates.** The panel checks GitHub (new QEngine versions) and Hugging Face (new versions of your downloaded models)
 at start and once a day, and offers a one-click update; your settings and models are kept. The update download is
@@ -83,7 +84,7 @@ told about later previews.
 ## Mistral 5 Nano
 
 The Models page offers it when the computer has two or three RTX 30, 40 or 50 series cards with 24 GB or more, or four with 16 GB
-or more. I could test it on two and three RTX 3090 cards only. The panel downloads Mistral's own checkpoint (59 GB, shown as 63 GB in the panel, which counts in powers
+or more. On one card the model runs [on Linux only](models/mistral-5-nano.md#one-card). I could test it on two and three RTX 3090 cards only. The panel downloads Mistral's own checkpoint (59 GB, shown as 63 GB in the panel, which counts in powers
 of ten), the revision I tested. There is nothing to convert.
 
 | setup | context | what is different | RAM |
@@ -110,7 +111,21 @@ five minutes, and the next message in the same conversation starts after about t
 
 The model itself, its two modes and its settings are on the [model page](models/mistral-5-nano.md).
 
+## Muse Glimmer 1.5
+
+**Experimental:** the engine is built for Windows, but I have not run it there yet. Please tell me how it goes.
+
+The Models page offers it on one RTX 30, 40 or 50 series card with 24 GB, or on two or three with 16 GB or more. It downloads both parts from Meta,
+the model and its assistant (17.8 GB together), at the revisions I tested. The setups appear as profiles for
+[other apps](#the-qengine-panel): `qe-gl-262k`, `qe-gl-2c-262k` and `qe-gl-3c-262k`, all with 262,144 tokens of context. Images and videos
+need none of the steps below. More on the [model page](models/muse-glimmer-1.5.md).
+
+Videos are decoded by OpenCV, which is part of the installer. I have not tried them on Windows either. On the N editions of Windows,
+OpenCV needs Microsoft's Media Feature Pack; without it the server answers a video with an error that asks for OpenCV or `ffmpeg`.
+
 ## Images
+
+Muse Glimmer 1.5 reads images and videos as it is installed; the other models need PyTorch for images.
 
 Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and Mistral 5 Nano can read images. PyTorch is not part of the
 installer, so this takes two steps:
@@ -119,7 +134,7 @@ installer, so this takes two steps:
 
    ```powershell
    cd "$env:LOCALAPPDATA\Programs\QEngine"
-   python\python.exe -m pip install --target python\Lib\site-packages torch pillow safetensors
+   python\python.exe -m pip install --target python\Lib\site-packages torch safetensors
    ```
 
 2. Copy `%LOCALAPPDATA%\QEngine\config.yaml` to `config.user.yaml` in the same folder and add `--vision 1` to the

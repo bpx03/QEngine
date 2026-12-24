@@ -11,14 +11,14 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `QE_ADMIT_BY_LIMIT` | user | 1 | `kv_prefix.inc:156` | `1` |  |
 | `QE_ADMIT_HEADROOM` | user | 1 | `kv_prefix.inc:148` | `8192` | 16384: 22 of 32 seqs on 2 GPUs |
 | `QE_AHEAD_LOG` | internal | 1 | `step_launch.inc:798` | `0` | (q27_1card: why a single step is not queued ahead) |
-| `QE_ARCHIVE_MIN` | internal | 2 | `engine_setup.inc:539` | `archive_min_` |  |
-| `QE_ARCHIVE_PINNED` | internal | 1 | `engine_setup.inc:544` | `1` |  |
-| `QE_ARCHIVE_SLAB_GB` | internal | 2 | `engine_setup.inc:546` | `4.0` |  |
+| `QE_ARCHIVE_MIN` | internal | 2 | `engine_setup.inc:540` | `archive_min_` |  |
+| `QE_ARCHIVE_PINNED` | internal | 1 | `engine_setup.inc:545` | `1` |  |
+| `QE_ARCHIVE_SLAB_GB` | internal | 2 | `engine_setup.inc:547` | `4.0` |  |
 | `QE_ARCHIVE_THP` | user | 1 | `kv_host.inc:179` | `1` | 2 MB pages (THP is madvise-only on this host): 4 KB pages made the registration ~11M pages for 43 GB and sl... |
 | `QE_ARCHIVE_WAIT_S` | user | 1 | `kv_host.inc:119` | `30.0` |  |
 | `QE_ARCH_DEMOTE` | user | 1 | `prefill_start.inc:395` | `1` | [q27-park-arch] the next turn of the archived conversation that replaced its last reply (a client that send... |
 | `QE_ARCH_REPLY` | user | 1 | `prefill_start.inc:269` | `1` | the prompt leaves the slot's content: archive it first. Not when it leaves only inside the reply of the slo... |
-| `QE_ARCH_SUBS` | user | 1 | `engine_setup.inc:540` | `arch_subs_` |  |
+| `QE_ARCH_SUBS` | user | 1 | `engine_setup.inc:541` | `arch_subs_` |  |
 | `QE_AR_CE` | user | 2 | `prefill.inc:37` | `1` | no peer access (3 cards): the copy-engine all-reduce below is the deferred path (its sums land in the local... |
 | `QE_AR_CEOF` | internal | 1 | `prefill.inc:56` | `0` | owner finish on the SM all-reduce (QE_AR_OWNFIN, off: slower) or on the copy-engine one (QE_AR_CEOF) (merge... |
 | `QE_AR_OWNFIN` | internal | 1 | `prefill.inc:56` | `0` | owner finish on the SM all-reduce (QE_AR_OWNFIN, off: slower) or on the copy-engine one (QE_AR_CEOF) (merge... |
@@ -86,13 +86,13 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `QE_GLU` | internal | 2 | `load.inc:251` | `glu_` |  |
 | `QE_GRAPHS_BATCH` | internal | 1 | `load.inc:233` | `24` |  |
 | `QE_GRAPHS_SPEC` | internal | 1 | `load.inc:232` | `64` | ~7 MB of VRAM per decode-step graph; GPU headroom after the slots is ~1 GB on a card that also drives a des... |
-| `QE_GRAPH_RESERVE_MB` | user | 1 | `engine_setup.inc:618` | `128` |  |
+| `QE_GRAPH_RESERVE_MB` | user | 1 | `engine_setup.inc:619` | `128` |  |
 | `QE_GRAPH_STATS` | internal | 1 | `step_rows.inc:405` | `0` |  |
 | `QE_HEAD4R` | user | 1 | `engine_setup.inc:337` | `16` | none (a split would mix exact and INT8 values across the shards), and only when MemAvailable holds them wit... |
 | `QE_HEAD_W8` | internal | 1 | `load.inc:475` | `1` | INT8 (group 128, like GGUF Q8_0) halves the largest per-token read; QE_HEAD_W8=0 keeps bf16 |
-| `QE_HOST_BASE_GB` | user | 1 | `engine_setup.inc:485` | `6.0` |  |
+| `QE_HOST_BASE_GB` | user | 1 | `engine_setup.inc:486` | `6.0` |  |
 | `QE_HOST_CE` | user | 1 | `prefill.inc:37` | `2` | no peer access (3 cards): the copy-engine all-reduce below is the deferred path (its sums land in the local... |
-| `QE_HOST_RESERVE_GB` | user | 2 | `engine_setup.inc:484` | `-1.0` |  |
+| `QE_HOST_RESERVE_GB` | user | 2 | `engine_setup.inc:485` | `-1.0` |  |
 | `QE_KV4_STAGE16` | internal | 2 | `kv_pool.inc:80` | `0` |  |
 | `QE_KVQ_EMU` | internal | 1 | `step_rows.inc:493` | `0` | quality gate only: QE_KVQ_EMU fake-quantises the main layers' K / V at the write (bf16 cache, QE_KV_FP8=0);... |
 | `QE_KVQ_EMU_MTP` | internal | 1 | `step_rows.inc:493` | `0` | quality gate only: QE_KVQ_EMU fake-quantises the main layers' K / V at the write (bf16 cache, QE_KV_FP8=0);... |
@@ -157,7 +157,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `QE_PKP_TRACE` | internal | 2 | `capi.cpp:1002` |  |  |
 | `QE_POOL_GROW_FRAC` | internal | 1 | `kv_plan.inc:403` | `0.25` |  |
 | `QE_POOL_HEADROOM` | internal | 1 | `kv_plan.inc:402` | `4096` | 16384: 32 regions > 2-GPU pool |
-| `QE_POOL_LOG` | internal | 2 | `engine_setup.inc:542` | `0` |  |
+| `QE_POOL_LOG` | internal | 2 | `engine_setup.inc:543` | `0` |  |
 | `QE_POOL_MIN_HEAD` | user | 1 | `kv_plan.inc:413` | `2048` |  |
 | `QE_POOL_TOKENS` | user | 1 | `kv_plan.inc:15` | `SIZE_MAX` |  |
 | `QE_PREFILL_INT8` | internal | 1 | `load.inc:398` | `1` |  |
@@ -165,9 +165,9 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `QE_PREFILL_TAIL` | internal | 1 | `prefill_start.inc:674` | `32` | a chunk just past a multiple of 256 rows costs a whole extra block of the prefill GEMMs (1036 tokens: 309 m... |
 | `QE_PREFIX_GB` | user | 4 | `engine_setup.inc:320` | `8.0` |  |
 | `QE_PROF_AT` | internal | 1 | `prefill_start.inc:677` | `-1` | debug: nsys --capture-range=cudaProfilerApi on one chunk |
-| `QE_RAM_WAIT_S` | user | 1 | `engine_setup.inc:525` | `20.0` |  |
+| `QE_RAM_WAIT_S` | user | 1 | `engine_setup.inc:526` | `20.0` |  |
 | `QE_RESERVE_GB` | user | 3 | `drafter_dfl.inc:93` |  |  |
-| `QE_SHARE_PREFIX` | user | 2 | `engine_setup.inc:541` | `share_prefix_` |  |
+| `QE_SHARE_PREFIX` | user | 2 | `engine_setup.inc:542` | `share_prefix_` |  |
 | `QE_SLOTS` | user | 2 | `drafter_dfl.inc:85` |  |  |
 | `QE_SLOT_FIT_LOG` | user | 1 | `kv_plan.inc:56` | `0` |  |
 | `QE_SLOT_LAZY` | user | 1 | `memory.inc:228` | `1` |  |
@@ -190,7 +190,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `QE_VRAM_CHUNK_MB` | user | 1 | `kv_pool.inc:269` | `64` |  |
 | `QE_VRAM_LOW_MB` | user | 2 | `memory.inc:9` | `384` |  |
 | `QE_VRAM_TARGET_MB` | user | 2 | `memory.inc:9` | `1024` |  |
-| `QE_WIN_PIN_CAP_GB` | user | 2 | `engine_setup.inc:516` | `0.0` |  |
+| `QE_WIN_PIN_CAP_GB` | user | 2 | `engine_setup.inc:517` | `0.0` |  |
 | `QE_YARN` | user | 3 | `engine_setup.inc:86` |  |  |
 
 188 switches (88 user-facing, 100 internal or test), 263 reads.

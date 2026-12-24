@@ -341,7 +341,7 @@ bool Engine::weight_watch(bool end) {
         k.use();
         const Layer& l = k.L[b];
         const struct { const char *name, *p; u64 n; } w[] = {{"gdp", l.gdp.p, l.gdp.bytes()}, {"wo", l.wo.p, l.wo.bytes()}, {"db", l.db.p, l.db.bytes()}, {"iq", l.iq.p, l.iq.p ? l.iq.bytes() : 0}, {"rd", l.rd.p, l.rd.p ? l.rd.bytes() : 0}, {"up", l.up.p, l.up.p ? l.up.bytes() : 0},
-            {"s1", l.s1.p, l.s1.p ? l.s1.bytes() : 0}, {"s2", l.s2.p, l.s2.p ? l.s2.bytes() : 0}, {"ew1", l.ew1.p, l.ew1.p ? l.ew1.bytes() * NEXP : 0}, {"ew2", l.ew2.p, l.ew2.p ? l.ew2.bytes() * NEXP : 0}};
+            {"s1", l.s1.p, l.s1.p ? l.s1.bytes() : 0}, {"s2", l.s2.p, l.s2.p ? l.s2.bytes() : 0}, {"fs1", l.fs1.p, l.fs1.p ? l.fs1.bytes() : 0}, {"fs2", l.fs2.p, l.fs2.p ? l.fs2.bytes() : 0}, {"fup", l.fup, l.fup ? NG * l.up.bytes() : 0}, {"fwo", l.fwo, l.fwo ? NG * l.wo.bytes() : 0}, {"ew1", l.ew1.p, l.ew1.p ? l.ew1.bytes() * NEXP : 0}, {"ew2", l.ew2.p, l.ew2.p ? l.ew2.bytes() * NEXP : 0}};
         for (auto& q : w) {
             if (!q.p || !q.n) continue;
             auto& v = keep[k.r][q.p];

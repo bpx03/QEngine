@@ -19,7 +19,7 @@ constexpr u64 tensor_bytes(const Share& s, bool gdp8, bool mtp) {   // gdp8: the
 constexpr double FIX3[2] = {18.73, 19.20};                // GiB of the fullest card of the 3-card build without the bytes that grow with the context: fast, original mode (context_that_fits, measured with 32 rows and the MTP layer)
 constexpr double beside_gib(bool gdp8) { return FIX3[!gdp8] - tensor_bytes(SHARE3, gdp8, true) / GIB; }   // what a card holds besides the tensors, for 32 rows
 constexpr double ROWS_GIB = 0.35 / 24;                    // of a row's vectors: 32 rows less 8 of the same measurement
-// bytes a position of the context takes on a card. The pool's pages; then what grows with Config::ctx: scores of a row (4 B, also of the 8 rows of a pass), the peers' scores or counts (6 B a row and
-// position of a peer), the peers' index rows in the prefill, its index rows in fp16. 3 cards, 32 rows: 160 + 128 + 88 + 256 = 632 B, as measured
-constexpr double grows_bytes(int ng, int rows) { return (rows + 8) * 4. + (ng - 1.) * rows * 6. / ng + (ng - 1.) * 132. / ng + 256.; }
+// bytes a position of the context takes on a card. The pool's pages; then what grows with Config::ctx: a row's scores of the card's own positions (4 B), the peers' index rows in the prefill, the sample of its
+// selection (66 B, and only above 400K positions). 3 cards, 32 rows: 43 + 88 + 66 = 197 B; 632 until [m5-vram-scores] (every card had room for all scores of all rows)
+constexpr double grows_bytes(int ng, int rows) { return rows * 4. / ng + (ng - 1.) * 132. / ng + 66.; }
 constexpr double pool_bytes(int ng, bool ram) { return 9. * (ram ? 132 + 4 : 660) / ng; }   // 9 layers: index rows (and the map of the row cache), or K/V and index rows

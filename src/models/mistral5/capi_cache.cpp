@@ -6,35 +6,107 @@
 
 namespace m5 {
 
-// ---- the copier: one thread, one queue, so a copy back waits for the copy out it needs
+// ---- the copier: one thread, one queue; which copy goes next: next_copy
 void Handle::post(Job&& j) {
     std::lock_guard<std::mutex> l(mu);
     copies.push_back(std::move(j)), pending++;
+    copy_waits = true, qe_drv::st().cv.notify_all();
     copy_work.notify_one();
+}
+// Host memory ahead of need. Nobody waits for it here: a copy that is asked for meanwhile starts after the piece in work, 0.3 ms for a MB, 2 to 7 ms for a slab that is being pinned. That one waits for
+// 30 ms without a step; when it has waited for a second, over all its tries (turns that follow each other closely leave no such gap), it goes between two steps. A slab of a start that waits (host_goal)
+// goes between the next two steps: 54 slabs for a million tokens
+bool Handle::prepare() {
+    int goal, top;
+    { std::lock_guard<std::mutex> l(mu); goal = host_goal; }
+    if (goal < 0 && HostMem::get().idle()) return true;
+    if (!cfg.kv_ram) return false;
+    { std::lock_guard<std::mutex> l(mu); top = goal < 0 ? pool.nth_free(FREE_AHEAD) : goal; }
+    const int r = e->host_ahead(top, false);
+    if (goal >= 0 && !r) {                                 // all of it is pinned, or the host has no memory for more: the start decides
+        std::lock_guard<std::mutex> l(mu);
+        if (host_goal == goal) host_goal = -1;
+        return true;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (r != 2 || !slab_waits) slab_since = now, slab_waits = r == 2;
+    if (r != 2) return r == 1;
+    const int left = goal >= 0 ? 0 : 1000 - (int)std::chrono::duration<double, std::milli>(now - slab_since).count();
+    qe_drv::Reg g(&copy_waits, left > 0 ? 30 : 0, std::max(left, 0));
+    if (!g.ok() || copy_waits) return true;
+    slab_waits = false;
+    return e->host_ahead(top, true) == 1;
+}
+// Whether a copy back has to wait for that copy out: it writes blobs that come back here, or it still reads the pages that the request goes on in
+static bool needs(const Job& b, const Job& o) {
+    if (!o.out) return false;
+    if (o.warm && o.warm == b.from) return true;
+    for (const Blob& x : b.blobs) if (x->late) for (const Blob& y : o.blobs) if (x == y) return true;
+    return false;
+}
+// The copy to make next, -1: none. A request waits for a copy back, so that goes first, behind only the copies out that it needs: twenty replies that ended just before had 3 GB in the queue, and a prompt that
+// needed one state back stood behind all of it. `now`: a long copy out in work, between two parts of it: a copy back that does not need it either
+int Handle::next_copy(const Job* now) const {
+    int first = -1;                                        // the first copy out that a copy back needs
+    for (int i = 0; i < (int)copies.size(); i++) {
+        const Job& b = copies[i];
+        if (b.out || (now && needs(b, *now))) continue;
+        int k = 0;
+        while (k < i && !needs(b, copies[k])) k++;
+        if (k == i) return k;                              // this one needs nothing
+        if (first < 0) first = k;
+    }
+    if (now || copies.empty()) return -1;
+    // the copies out of a slot keep their order: one before may still read rows in the pages (the shared system part, keep) that are free for the next request when this one is done
+    for (int o = 0; o < first; o++) if (copies[o].out && copies[o].slot == copies[first].slot) return o;
+    return std::max(first, 0);
+}
+void Handle::copy(std::unique_lock<std::mutex>& l, int i) {   // the i-th of the queue; l: mu, given away meanwhile
+    Job j = std::move(copies[i]);
+    copies.erase(copies.begin() + i);
+    l.unlock();
+    const auto t0 = std::chrono::steady_clock::now();
+    double other = 0;
+    try {                                                  // nothing to copy: still behind the work already issued, which writes to the pages that go back
+        const size_t n = j.v.size(), part = j.out ? COPY_PART : std::max<size_t>(n, 1);
+        if (n <= part) { if (n || j.after) e->move(j.v, j.out, j.after.get()); }
+        else for (size_t at = 0; at < n; at += part) {
+            e->move({j.v.begin() + at, j.v.begin() + std::min(n, at + part)}, true, at ? nullptr : j.after.get());
+            const auto t1 = std::chrono::steady_clock::now();
+            l.lock();
+            for (int k; (k = next_copy(&j)) >= 0;) copy(l, k);
+            l.unlock();
+            other += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+        }
+    } catch (const std::exception& x) { exit_broken(x.what()); }
+    if (j.out) for (Blob& b : j.blobs) b->written();
+    static const bool log = getenv("M5_CACHE_LOG");          // a line per conversation that is saved or restored
+    if (j.log && log) fprintf(stderr, "mistral5: slot %d: %s %d tokens, %.1f MB in %.1f ms\n", j.slot, j.out ? "saved" : "restored", j.log, j.bytes / 1e6, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() - other);
+    j.after.reset(), j.blobs.clear(), j.from.reset();
+    l.lock();
+    pool.give(j.pages);
+    if (j.warm) for (Warm& w : warm) if (w.busy && w.c.lock() == j.warm) w.busy = false;
+    j.warm.reset();
+    if (!j.out && s[j.slot].req == j.req) s[j.slot].loading = false;   // a request released before its copy back ended: not the next one's
+    for (Slot& x : s) x.starved = false;
+    pending--;
+    wake(), news.notify_all();
 }
 void Handle::copier() {
     std::unique_lock<std::mutex> l(mu);
     while (true) {
-        copy_work.wait(l, [&] { return quit || !copies.empty(); });
+        if (copies.empty() && !quit) {
+            copy_waits = false;
+            l.unlock();
+            bool more = false;
+            try { more = prepare(); } catch (const std::exception& x) { exit_broken(x.what()); }
+            l.lock();
+            if (more) continue;
+        }
+        copy_work.wait(l, [&] { return quit || !copies.empty() || host_goal >= 0; });
+        if (copies.empty() && !quit) continue;
         if (copies.empty()) return;
-        Job j = std::move(copies.front());
-        copies.pop_front();
-        l.unlock();
-        const auto t0 = std::chrono::steady_clock::now();
-        try { if (!j.v.empty() || j.after) e->move(j.v, j.out, j.after.get()); }   // nothing to copy: still behind the work already issued, which writes to the pages that go back
-        catch (const std::exception& x) { exit_broken(x.what()); }
-        if (j.out) for (Blob& b : j.blobs) b->written();
-        static const bool log = getenv("M5_CACHE_LOG");      // a line per conversation that is saved or restored
-        if (j.log && log) fprintf(stderr, "mistral5: slot %d: %s %d tokens, %.1f MB in %.1f ms\n", j.slot, j.out ? "saved" : "restored", j.log, j.bytes / 1e6, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-        j.after.reset(), j.blobs.clear();
-        l.lock();
-        pool.give(j.pages);
-        if (j.warm) for (Warm& w : warm) if (w.busy && w.c.lock() == j.warm) w.busy = false;
-        j.warm.reset();
-        if (!j.out && s[j.slot].req == j.req) s[j.slot].loading = false;   // a request released before its copy back ended: not the next one's
-        for (Slot& x : s) x.starved = false;
-        pending--;
-        wake(), news.notify_all();
+        copy(l, next_copy(nullptr));
     }
 }
 
@@ -70,9 +142,9 @@ static void state_moves(std::vector<Engine::Move>& v, const std::array<int, SPG>
 // Pages lent to the vision encoder that it has given back, but the driver could not map again then: mapped now, into the pool, the replies that waited go on
 bool Handle::take_back() {
     if (!owed) return true;
-    if (!e->remap_pages(lend_card)) return false;
+    for (int c = lend_c0; c < lend_c1; c++) if (!e->remap_pages(c)) return false;   // (chunks that are mapped again already stay: the next try goes on)
     std::lock_guard<std::mutex> l(mu);
-    pool.unlend(), owed = false, lend_card = -1;
+    pool.unlend(), owed = false, lend_c0 = lend_c1 = 0;
     for (Slot& y : s) y.starved = false;
     wake(), news.notify_all();
     return true;
@@ -90,11 +162,50 @@ void Handle::idle_unpin() {
         while (cool()) {}
         unpinned = true;
     }
-    call([this] { e->host_unpin(0); });   // page 0's slab stays (the spare's rows)
+    call([this] { e->host_unpin(0); });   // as many stay as at the start (RAM_START). Nobody can take a page since the look above: the server makes starts and asks for this from one thread, its scheduler's (not the worker: call would wait for itself)
 }
 
+bool Handle::host_waits(const PageSet* own, int rows, const std::vector<int>& ids) {
+    // nothing to pin: it has its pages
+    if (!cfg.kv_ram || (own && kv_pages(rows) <= (int)own->kv.size())) return false;
+    KvPool p = pool;
+    PageSet q = own ? *own : PageSet{};
+    const auto get = [&] { return own ? p.grow(q, rows) : p.start(q, rows); };
+    std::vector<const Warm*> w;                            // as make_room does it: one conversation after the other goes, in the order of cool(), until there is room; all of them at once would show lower pages
+    for (const bool gone : {true, false}) for (const Warm& x : warm) if (!x.busy && x.c.expired() == gone) w.push_back(&x);
+    for (size_t i = 0; !get(); i++) {
+        if (i == w.size()) return false;                   // (no room: the start says so itself)
+        PageSet x = w[i]->pages;
+        p.give(x);
+    }
+    int top = -1;
+    for (int k : q.kv) top = std::max(top, k);
+    // pinned but for a little (once the copier is at it, it does the last slabs too), or the host is short of memory
+    const bool ready = !e->host_ahead(top - (host_goal < 0 ? HOST_NOW : 0), false);
+    const auto now = std::chrono::steady_clock::now();
+    std::erase_if(host_clocks, [&](const HostClock& x) { return now > x.until; });
+    if (ready && host_clocks.empty()) return false;
+    // every start has its own HOST_WAIT_S, whatever pages others take meanwhile and however seldom the server asks (a round of its own may be long)
+    uint64_t who = ids.size();
+    for (int t : ids) who = (who ^ (uint32_t)t) * 1099511628211ull;
+    const auto c = std::find_if(host_clocks.begin(), host_clocks.end(), [&](const HostClock& x) { return x.who == who; });
+    const bool known = c != host_clocks.end();
+    if (ready) {
+        if (known) host_clocks.erase(c);                   // the copier keeps up: the same prompt has its own time again
+        return false;
+    }
+    if (known && std::chrono::duration<double>(now - c->since).count() > HOST_WAIT_S) {
+        if (!c->gone) c->gone = true, c->until = now + std::chrono::seconds(3);   // it goes; so does the same prompt of another request that has waited with it, once: not every later one
+        return false;
+    }
+    if (known) c->until = now + std::chrono::seconds(30);
+    else host_clocks.push_back({who, now, now + std::chrono::seconds(30), false});
+    host_goal = std::max(host_goal, top), copy_work.notify_one();
+    return true;
+}
 bool Handle::start(Slot& x, int system) {
     take_back();
+    host_soon = false;
     const int n = (int)x.ids.size();
     const Hit hit = ar->on() ? ar->find(x.ids.data(), n, true, x.sel) : Hit{};
     const int c = hit.st.pos;
@@ -120,24 +231,29 @@ bool Handle::start(Slot& x, int system) {
                     if (const auto w = at(); w != warm.end()) mine = std::move(*w), warm.erase(w);
                 }
                 pool.give(mine.pages), mine = Warm{}, kept = false, have = 0;   // it starts anew from its copy
-            } else if (!mine.busy) pool.shrink(mine.pages, std::min(mine.pages.kv.size(), (size_t)kv_pages(rows)));   // a prompt that leaves a long conversation early does not keep its room
+            }
         }
+        // only a reply that is written now would stand; a prompt that is read leaves the copier one turn a chunk, too few for a long start
+        const bool writes = std::any_of(s.begin(), s.end(), [&](const Slot& y) { return &y != &x && !y.ended && (y.state == Slot::ready || y.state == Slot::running); });
+        if (writes && host_waits(kept ? &mine.pages : nullptr, rows, x.ids)) { if (kept) warm.push_back(std::move(mine)); host_soon = true; return false; }
         const size_t had = mine.pages.kv.size();
         const bool ok = make_room([&] {                    // K/V in host RAM: no memory to pin counts as no room, the request waits
             return take_pages([&] { return kept ? pool.grow(mine.pages, rows) : pool.start(x.pages, rows); }, [&] { if (kept) pool.shrink(mine.pages, had); else pool.give(x.pages); }, kept ? mine.pages : x.pages);
         });
         if (!ok) { if (kept) warm.push_back(std::move(mine)); return false; }
+        // a prompt that leaves a long conversation early does not keep its room. Only now: a start that failed gives the conversation back to `warm`, and its entry promises all of its rows
+        if (kept && !mine.busy) pool.shrink(mine.pages, std::min(mine.pages.kv.size(), (size_t)kv_pages(rows)));
         if (kept) x.pages = std::move(mine.pages), warm_hits++;
         x.req++, x.loading = false, x.order = ++nstart;
     }
     e->give(x.id, x.pages), e->begin(x.id, c);
     if (!steer.empty()) e->steer(x.id, x.sel.on() ? Steer{x.sel.vec, x.sel.mode, x.sel.lo, x.sel.hi, x.sel.scale} : Steer{});
-    x.toks = x.ids, x.pos = x.reused = c, x.from = hit.c, x.saved_at = 0;
+    x.toks = x.ids, x.pos = x.reused = c, x.from = hit.c, x.saved_at = 0, x.fit = 0;
     x.base.clear(), x.saved.clear();
     x.system = system / 32 * 32, x.stops = ar->on() ? prompt_stops(n, c, system, hit.common) : std::vector<int>{}, x.part_at = c;
     if (!c) return true;
     Job j;
-    j.slot = x.id, j.out = false, j.log = c, j.req = x.req;
+    j.slot = x.id, j.out = false, j.log = c, j.req = x.req, j.from = hit.c;
     for (int i = kv_pages(have); i < kv_pages(c); i++) j.v.push_back({x.pages.kv[i], held_by(c, i), 0, hit.c->kv[i]->p}), j.blobs.push_back(hit.c->kv[i]), j.bytes += e->kv_bytes() / KVPG * held_by(c, i);
     const bool there = kept && c == (int)hit.c->toks.size() && mine.c.lock() == hit.c;   // the state on the cards is the one after the last row
     if (!there) state_moves(j.v, x.pages.st, c, hit.st.b->p, e->state_bytes()), j.blobs.push_back(hit.st.b), j.bytes += e->state_bytes();
@@ -148,12 +264,31 @@ bool Handle::start(Slot& x, int system) {
     post(std::move(j));
     return true;
 }
-int Handle::rows_for(int budget) const {
+int Handle::rows_for(int budget, const std::vector<Slot*>& v) const {
     if (budget <= 0) return 0;
     std::lock_guard<std::mutex> l(const_cast<std::mutex&>(mu));
-    for (const Slot& x : s) if (x.state == Slot::running && !x.ended && x.lockstep()) return budget;
-    return std::max(budget, BUSY_ROWS);
+    int rows = std::max(budget, BUSY_ROWS);
+    bool writes = false;
+    for (const Slot& x : s) if (x.state == Slot::running && !x.ended) { writes = true; if (x.lockstep()) rows = budget; }
+    // a prompt without a chunk of its own yet (an agent's turn is often a single one): what fitted last, of any prompt, carried over to its own history
+    if (writes && pause_ms) for (const Slot* x : v) if (x && x->state == Slot::prompt) rows = std::min(rows, x->fit ? x->fit : fit_at_history(x->pos));
+    return rows;
 }
+// On three cards a chunk of 4,096 or 8,192 rows takes 1 + h / 1.2M times as long behind h positions as behind none (208.5 and 381.2 ms behind 106K, 282.4 and 518.1 behind 566K). Nothing
+// measured yet: no limit (then nothing was read either, and 8,192 rows behind no history take 353 ms)
+int Handle::fit_at_history(int pos) const {
+    const double f = fit_rows ? fit_rows * (1 + fit_pos / 1.2e6) / (1 + pos / 1.2e6) : 1e6;
+    return std::clamp((int)std::min(f, 1e6) / 32 * 32, BUSY_ROWS, std::max(e->prefill_chunk(), BUSY_ROWS));
+}
+// The time of a chunk grows with its rows and with the history it goes over, and with everything else that slows the cards: so the next one is cut by the time of the last, never under BUSY_ROWS. A short
+// piece says little about a long one: most of its time is the way over the history
+void Handle::chunk_took(const std::vector<Slot*>& v, int rows, double ms) {
+    if (!pause_ms || rows < BUSY_ROWS / 2 || ms <= 0) return;
+    fit_rows = std::clamp((int)std::min(rows * (double)pause_ms / ms, 1e6) / 32 * 32, BUSY_ROWS, std::max(e->prefill_chunk(), BUSY_ROWS));
+    fit_pos = 0;
+    for (Slot* x : v) x->fit = fit_rows, fit_pos = std::max(fit_pos, x->pos.load());
+}
+static double ms_since(std::chrono::steady_clock::time_point t) { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); }
 bool Handle::alone(const Slot* but) const { for (const Slot& x : s) if (&x != but && x.state != Slot::idle) return false; return true; }
 
 // Pages for its next step. False: none are left now: it waits for a copy that gives some back, or the youngest running reply is parked (park, it may be this one), or, when it holds
@@ -170,9 +305,10 @@ bool Handle::grow(Slot& x) {
         // (K/V in host RAM: no memory to pin counts as a full pool; pages the engine was not given go back: the next grow takes them again and gives them, review 7 M3)
         if (!make_room([&] { return take_pages([&] { return pool.grow(x.pages, rows); }, [&] { pool.shrink(x.pages, had); }, x.pages); })) {
             x.in_round = false;
-            if (pending || !pool.lent().empty()) { x.starved = true; return false; }   // pages come back from a copy or from the vision encoder
+            news.notify_all();                               // (Handle::take does not wait for a reply without a page)
+            if (pending || !pool.lent().empty()) { x.starved = x.waits = true; return false; }   // pages come back from a copy or from the vision encoder
             v = victim(x);                               // the youngest running reply waits outside the pool (x itself if it is the youngest); its copy gives the pages back
-            if (v && v != &x) x.starved = true;
+            if (v && v != &x) x.starved = x.waits = true;
         } else ok = true;
     }
     if (ok) { e->give(x.id, x.pages); return true; }
@@ -205,8 +341,9 @@ size_t Handle::new_bytes(const Slot& x, int n) const { return e->kv_bytes() / KV
 // The state after the rows so far, by a copy in other pages of the pool, so that the conversation goes on at once. Left out where the pool or the host has no room
 void Handle::keep(Slot& x, Saved::Kind kind) {
     const int at = e->next_pos(x.id);
-    if (!ar->on() || at < 32 || !ar->fits(e->state_bytes() + (kind == Saved::system ? new_bytes(x, at) : 0))) return;
-    Job j;
+    const bool own = kind == Saved::system || (kind == Saved::prompt && at - x.reused >= OWN_ENTRY);
+    if (!ar->on() || at < 32 || !ar->fits(e->state_bytes() + (own ? new_bytes(x, at) : 0))) return;
+    Job j, rows;                                           // the state, whose pages go back when it is copied; then the K/V rows of an entry of its own
     { std::lock_guard<std::mutex> l(mu); if (!make_room([&] { return pool.take_st(j.pages.st); })) return; j.pages.on = true; }
     try {
         e->snapshot(x.id, j.pages.st);
@@ -215,13 +352,21 @@ void Handle::keep(Slot& x, Saved::Kind kind) {
         j.slot = x.id, j.bytes = e->state_bytes();
         state_moves(j.v, j.pages.st, at, q.b->p, e->state_bytes()), j.blobs.push_back(q.b);
         x.saved.push_back(q), thin_states(x.saved, x.reused);
-        if (kind == Saved::system) {                       // the shared part is an entry of its own: conversations that start while this one runs find it
+        // An entry of its own, so that requests that start while this one still writes find it: the shared system part; and a prompt with much new text, for side requests of the client that branch off here
+        // and for agents that were started together. The conversation's own entry takes the place of that one when the reply is done (Archive::put): its rows are copied once, but for the last page.
+        // The reply writes on while they are copied, also into the last tile of four index rows: safe, as a row has its own bytes and its own scale there (KvPut, IndexPut), and what is copied behind `at` is
+        // written again before anybody reads it. A tile that rows share more closely would need a stop at a whole one
+        if (own) {
+            const bool sys = kind == Saved::system;
+            rows.slot = x.id, rows.after = j.after;
             auto c = std::make_shared<Conv>();
-            c->toks.assign(x.toks.begin(), x.toks.begin() + at), c->kv = save_rows(x, at, j), c->st = {q}, c->system = true, c->prompt = at, c->sel = x.sel;
+            c->toks.assign(x.toks.begin(), x.toks.begin() + at), c->kv = save_rows(x, at, rows), c->st = sys ? std::vector<Saved>{q} : x.saved, c->system = sys, c->prompt = at, c->sel = x.sel;
             ar->put(c);
+            if (!sys) x.entry = c;
         }
     } catch (const std::bad_alloc&) { fprintf(stderr, "mistral5: no host memory for a saved state\n"); }
     post(std::move(j));
+    if (!rows.v.empty()) post(std::move(rows));            // (also without the entry: x.base has these pages now)
 }
 
 // ---- a reply that finds no free page: the youngest running reply waits outside the pool and goes on when pages are free (the 27B's pause through the archive,
@@ -257,10 +402,10 @@ bool Handle::park(Slot& v) {
     }
     {
         std::lock_guard<std::mutex> l(mu);
-        v.parked = true, v.parked_no = ++nparks, v.in_round = false, parks++;
+        v.parked = v.waits = true, v.parked_no = ++nparks, v.in_round = false, parks++;
+        j.pages = std::move(v.pages), v.pages = PageSet{};
         news.notify_all();                                 // Handle::take waits for tokens of it
     }
-    j.pages = std::move(v.pages), v.pages = PageSet{};
     j.after = e->mark();
     e->give(v.id, v.pages);
     post(std::move(j));
@@ -271,6 +416,9 @@ bool Handle::resume(Slot& v) {
     const int n = v.held->st.back().pos;
     {
         std::lock_guard<std::mutex> l(mu);
+        // A copy may have ended since the worker looked who can run: a reply that waited for its page takes it first, in its next round, also one in lockstep, which the server has to ask for. Else v
+        // came back into the page that it had just made free, and was put out again. So between two times that a reply leaves the pool another one has taken a page
+        for (const Slot& y : s) if (y.state == Slot::running && !y.ended && !y.stands() && !y.loading && kv_pages(std::min(e->next_pos(y.id) + 8, cfg.ctx)) > (int)y.pages.kv.size()) return false;
         if (!admits(n, alone(&v))) return false;
         if (!make_room([&] { return take_pages([&] { return pool.start(v.pages, std::min(n + START_ROWS, cfg.ctx)); }, [&] { pool.give(v.pages); }, v.pages); })) return false;
     }
@@ -310,9 +458,9 @@ void Handle::finish(Slot& x) {
     j.slot = x.id;
     const bool good = x.fault.empty() || x.fault.rfind("KV pool full", 0) == 0;
     const int n = x.pages.on ? e->next_pos(x.id) : 0;
-    if (!good && x.from) {                                 // perhaps what it started from is broken: the next try computes it again
-        if (x.fault.find("NaN or Inf") != std::string::npos) ar->drop_all(x.from, x.system);
-        else if (++x.from->failed > 1) ar->drop(x.from);   // another fault, as a graph that could not be made, says nothing about the rows: once it may stay
+    if (!good) for (const auto& c : {x.from, x.entry}) if (c) {   // perhaps what it started from is broken: the next try computes it again
+        if (x.fault.find("NaN or Inf") != std::string::npos) ar->drop_all(c, x.system);
+        else if (++c->failed > 1) ar->drop(c);             // another fault, as a graph that could not be made, says nothing about the rows: once it may stay
     }
     if (good && ar->on() && n >= 32 && n > x.reused && e->alive(x.id)) {
         const bool exact = x.state == Slot::prompt || (x.ended && x.q.empty());   // else the engine is ahead of the text that the client has, and a state before it is needed
@@ -333,14 +481,16 @@ void Handle::finish(Slot& x) {
     }
     if (x.pages.on) {
         if (!keep_warm) j.warm.reset();
-        if (j.warm) { std::lock_guard<std::mutex> l(mu); warm.push_back({j.warm, std::move(x.pages)}); }
-        else j.pages = std::move(x.pages);
-        x.pages = PageSet{};
+        {
+            std::lock_guard<std::mutex> l(mu);             // (qe_slot_info counts them from another thread)
+            if (j.warm) warm.push_back({j.warm, std::move(x.pages)}); else j.pages = std::move(x.pages);
+            x.pages = PageSet{};
+        }
         j.after = e->mark();
         e->give(x.id, x.pages);
         post(std::move(j));
     }
-    x.saved.clear(), x.base.clear(), x.from.reset(), x.toks.clear();
+    x.saved.clear(), x.base.clear(), x.from.reset(), x.entry.reset(), x.toks.clear();
     if (x.parked) { std::lock_guard<std::mutex> l(mu); x.parked = false; }   // its client left while it waited outside the pool
     x.held.reset();
 }
@@ -352,7 +502,10 @@ bool Handle::by_steps(const Slot& x) const {
     return (int)x.ids.size() - 1 - x.pos <= FEED && (x.pos == x.reused || (x.pos == x.system && std::binary_search(x.stops.begin(), x.stops.end(), x.system)));
 }
 // Tokens that are sure to follow a piece that ends at `to` before anybody reads the drafter's rows: none where a state is kept (piece_done), as another prompt may start there.
-// A prompt given up between pieces leaves its last state without these rows (finish): a prompt that goes on there gets worse drafts for up to 2,048 tokens, never another text
+// Known limit (tests/mistral5_prefill_review_rows.sh): a prompt given up where no state is kept (part_here) leaves its last state without these rows (finish); so does, rarely, a kept state
+// behind a piece of under 2,048 tokens that followed one without a kept state (small rests of two chunks beside short prompts: 0 of 529 states in random mixes). A prompt that starts
+// exactly there and ends within 2,048 tokens gets worse drafts until so many are written, never another text. Rows for all would cost every prompt 2 %, a piece more for the one that was given up
+// 70 to 180 ms of everybody, and with whole chunks no earlier state is near
 int Handle::rest_of(const Slot& x, int to, int end) const { return ar->on() && part_here(to, (int)x.ids.size(), x.part_at) ? 0 : end - to; }
 bool Handle::prompt(Slot& x, int budget) {
     const int n = (int)x.ids.size() - 1, at = x.pos;
@@ -364,9 +517,11 @@ bool Handle::prompt(Slot& x, int budget) {
             e->feed(x.id, {x.in() + at, x.in() + to}, x.in()[to]);
         } else {
             const auto stop = std::upper_bound(x.stops.begin(), x.stops.end(), at);
-            const int end = stop == x.stops.end() ? n : *stop, b = budget > 0 ? std::max(rows_for(budget) / 32 * 32, 32) : end;
+            const int end = stop == x.stops.end() ? n : *stop, b = budget > 0 ? std::max(rows_for(budget, {&x}) / 32 * 32, 32) : end;
             to = piece_end(at, end, b);
+            const auto t0 = std::chrono::steady_clock::now();
             e->prefill_more(x.id, x.in() + at, to - at, x.in()[to], rest_of(x, to, end));
+            chunk_took({&x}, to - at, ms_since(t0));
         }
         piece_done(x, to);
     } catch (const std::exception& ex) { x.fault = ex.what(); return true; }
@@ -384,7 +539,7 @@ void Handle::piece_done(Slot& x, int to) {
 // Flash-Next's qe_prefill_multi: the prompts in the server's order take rows of one chunk, up to `budget` (0: a whole chunk). A piece ends at the prompt's next stop; a prompt cut by the budget takes
 // whole 32 rows. A prompt that does not fit beside the others waits for the next call. Fewer than two pieces: none runs here, the caller prefills one prompt alone (0 back), unless rows of steps ran
 int Handle::prompt_multi(const std::vector<Slot*>& v, int budget, int* done) {
-    const int B = budget > 0 ? std::min(rows_for(budget), e->prefill_chunk()) : e->prefill_chunk();
+    const int B = budget > 0 ? std::min(rows_for(budget, v), e->prefill_chunk()) : e->prefill_chunk();
     JointRoom jr(e->prefill_room(), e->split_map());
     std::vector<Engine::Piece> pk;
     std::vector<Engine::Feed> fd;
@@ -424,7 +579,9 @@ int Handle::prompt_multi(const std::vector<Slot*>& v, int budget, int* done) {
     }
     if (!pk.empty()) {
         try {
+            const auto t0 = std::chrono::steady_clock::now();
             const auto bad = e->prefill_multi(pk);
+            chunk_took(who, rows, ms_since(t0));
             for (size_t j = 0; j < pk.size(); j++) {
                 if (bad[j]) who[j]->fault = "NaN or Inf in the prompt; the sequence cannot go on";
                 else piece_done(*who[j], who[j]->pos + pk[j].n);

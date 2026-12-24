@@ -217,13 +217,16 @@ jobs:
               set -e; n=0
               for f in build/libqengine.so build/libqflash.so build/libqflash_q35.so build/libqglm.so \
                        build_dsv4/libqdsv4.so build_gptoss/libqgptoss.so build_srv/libqinkling.so \
-                       build_mistral5/libqmistral5.so build_mistral5_2/libqmistral5.so build_mistral5_4/libqmistral5.so; do
+                       build_mistral5/libqmistral5.so build_mistral5_1/libqmistral5.so build_mistral5_2/libqmistral5.so build_mistral5_4/libqmistral5.so \
+                       build_glimmer/libqglimmer.so; do
                 [ -f "$f" ] || { echo "missing $f"; exit 1; }
                 m=$(ldd "$f" | grep "not found" | grep -v -E "libcuda\.so\.1|libnvidia-ml" || true)
                 [ -z "$m" ] || { echo "$f: $m"; exit 1; }; n=$((n+1))
               done; echo "$n engine libraries link"'
             docker run --rm --entrypoint python3 "$IMG:$t" server/app.py --help > help.txt
             head -3 help.txt; grep -q -- '--model' help.txt
+            # images of Mistral 5 and videos of Muse Glimmer 1.5 need these two in every image
+            docker run --rm --entrypoint python3 "$IMG:$t" -c 'import cv2, PIL; print("cv2", cv2.__version__, "PIL", PIL.__version__)'
           done
           docker run --rm --entrypoint python3 "$IMG:$V-vision" -c 'import torch, PIL, safetensors; print("torch", torch.__version__)'
 

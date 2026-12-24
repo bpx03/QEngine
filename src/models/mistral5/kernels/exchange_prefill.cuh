@@ -5,6 +5,7 @@ struct PfRead { const bf16* nw; bf16* x; float c[3]; int fq; };   // x in fragme
 struct PfOwnP {
     const float* p[NG];                                  // partials [n][H] in card order; 0: the streams start as the embedding (or stay, emb = 0)
     int lk16;                                            // the partials are int16 rows of LK16 bytes (prefill_gemm.cuh)
+    int one;                                             // p[0] is the whole write, fp32: the owner has computed it itself (Prefill::coll, s3_own)
     const bf16* emb; const int* ids;
     float* R;                                            // [n][3][H]
     float ret[3], wc[3];
@@ -35,6 +36,13 @@ __global__ void k_pf_zc(const __grid_constant__ PfZc p) {
     }
     __threadfence_system();
 }
+// Short pieces with P2P (Prefill::small): the pulling card's own kernel loads n16 words of 16 bytes from a peer's memory, in place of a peer copy: the start of a copy engine costs more than a few KB.
+// Loads past the caches: the peer rewrites these rows. No fence: the stores are local, and the event behind the launch orders them
+struct PfZp { char* d; const char* s; u64 n16; };
+__global__ void k_pf_zp(const __grid_constant__ PfZp p) {
+    const u64 nt = (u64)gridDim.x * blockDim.x;
+    for (u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x; i < p.n16; i += nt) ((int4*)p.d)[i] = __ldcv((const int4*)p.s + i);
+}
 // A block per row, 384 threads: four lanes hold 32 columns. Bound by DRAM (105 KB a row), with 16-byte loads and stores of the streams: 43 -> 28 us for 201 rows, 190 -> 163 us for 1,365. Longer-lived
 // blocks, down to one per SM, are not faster (bench/results/mistral5/kbench/own.cu)
 template <bool S> DI void own_row(const PfOwnP& p, const StrP* st) {   // S: with steered rows among them (kernels/steer.cuh)
@@ -52,19 +60,35 @@ template <bool S> DI void own_row(const PfOwnP& p, const StrP* st) {   // S: wit
         }
     }
     if (p.p[0]) {
-        float a[NG][8];
+        float a[NG][8], w8[8];                           // w8: the write, the cards' partials in card order
+        if (p.one) {
+            const float4* q = (const float4*)(p.p[0] + n * H + c0);
+            const float4 x = q[0], y = q[1];
+            w8[0] = x.x, w8[1] = x.y, w8[2] = x.z, w8[3] = x.w, w8[4] = y.x, w8[5] = y.y, w8[6] = y.z, w8[7] = y.w;
+        } else {
 #pragma unroll
-        for (int g = 0; g < NG; g++) {
-            if (p.lk16) {
-                const bf16* q = (const bf16*)((const char*)p.p[g] + n * LK16);
-                const float s = lo(q[H + (c0 >> 5)]);
-                const uint4 z = *(const uint4*)(q + c0);
-                const unsigned w[4] = {z.x, z.y, z.z, z.w};
+            for (int g = 0; g < NG; g++) {
+                if (p.lk16) {
+                    const bf16* q = (const bf16*)((const char*)p.p[g] + n * LK16);
+                    const float s = lo(q[H + (c0 >> 5)]);
+                    const uint4 z = *(const uint4*)(q + c0);
+                    const unsigned w[4] = {z.x, z.y, z.z, z.w};
 #pragma unroll
-                for (int i = 0; i < 8; i++) a[g][i] = lk_val(w[i >> 1] >> (16 * (i & 1)), s);
-            } else
+                    for (int i = 0; i < 8; i++) a[g][i] = lk_val(w[i >> 1] >> (16 * (i & 1)), s);
+                } else
 #pragma unroll
-                for (int i = 0; i < 8; i++) a[g][i] = p.p[g][n * H + c0 + i];
+                    for (int i = 0; i < 8; i++) a[g][i] = p.p[g][n * H + c0 + i];
+            }
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+#if M5_NG == 1                                           // the card's partial is the whole write
+                w8[i] = a[0][i];
+#elif M5_NG == 2 || M5_NG == 3 || M5_NG == 4
+                w8[i] = a[0][i] + a[1][i];
+#endif
+#pragma unroll
+                for (int g = 2; g < NG; g++) w8[i] += a[g][i];
+            }
         }
         float v[8] = {}, c = 0.f;                        // what a steered row's write gets: c v
         bool on = false;
@@ -77,13 +101,7 @@ template <bool S> DI void own_row(const PfOwnP& p, const StrP* st) {   // S: wit
                 if (q.mode) {
                     float d = 0.f;
 #pragma unroll
-#if M5_NG == 3
-                    for (int i = 0; i < 8; i++) d = fmaf((a[0][i] + a[1][i]) + a[2][i], v[i], d);
-#elif M5_NG == 4
-                    for (int i = 0; i < 8; i++) d = fmaf(((a[0][i] + a[1][i]) + a[2][i]) + a[3][i], v[i], d);
-#elif M5_NG == 2
-                    for (int i = 0; i < 8; i++) d = fmaf(a[0][i] + a[1][i], v[i], d);
-#endif
+                    for (int i = 0; i < 8; i++) d = fmaf(w8[i], v[i], d);
                     d = wsum(d);
                     if (lane == 0) sq[0][warp] = d;
                     __syncthreads();
@@ -97,13 +115,7 @@ template <bool S> DI void own_row(const PfOwnP& p, const StrP* st) {   // S: wit
         }
 #pragma unroll
         for (int i = 0; i < 8; i++) {
-#if M5_NG == 3
-            float u = (a[0][i] + a[1][i]) + a[2][i];
-#elif M5_NG == 4
-            float u = ((a[0][i] + a[1][i]) + a[2][i]) + a[3][i];
-#elif M5_NG == 2
-            float u = a[0][i] + a[1][i];
-#endif
+            float u = w8[i];
             if constexpr (S) if (on) u = fmaf(c, v[i], u);
 #pragma unroll
             for (int k = 0; k < 3; k++) r[k][i] = fmaf(old[k][i], p.ret[k], p.wc[k] * u);
@@ -156,7 +168,8 @@ __global__ void k_pf_own(const __grid_constant__ PfOwnP p) { own_row<false>(p, n
 __global__ void k_pf_own_st(const __grid_constant__ PfOwnP p, const __grid_constant__ StrP s) { own_row<true>(p, &s); }
 // Latent sum by column owner: 256 of 768 columns of every row (2 cards: 384, 4 cards: 192), and their share of the row's sum of squares, for every card that ss names (0: not that one). The peers' are
 // written straight into their memory: as copies, 16 KB behind this kernel, they held back every later copy of their pair of cards until it was done (Prefill::lanewise)
-struct PfLatP { const float* p[NG]; const bf16* nw; bf16* x; float* ss[NG]; int T; };   // p: the cards' sums in card order
+constexpr int NPL = NG + EXH - 1;                          // sums that the latent sum adds: the cards'; one card: those of its EXH pieces of the experts' rows (prefill_gemm8.cuh)
+struct PfLatP { const float* p[NPL]; const bf16* nw; bf16* x; float* ss[NG]; int T; };   // p: the cards' sums in card order
 __global__ void k_pf_lat(const __grid_constant__ PfLatP p) {
     const int T = p.T;
     const size_t n = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -169,7 +182,7 @@ __global__ void k_pf_lat(const __grid_constant__ PfLatP p) {
     for (int i = 0; i < 2; i++) {
         const int k = (lane + 32 * i) * 4;
         if (k >= LATR_C) break;
-#elif M5_NG == 2 || M5_NG == 3
+#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3
     static_assert(LATR_C % 128 == 0);                    // whole words of four values per lane
 #pragma unroll
     for (int i = 0; i < LATR_C / 32; i += 4) {
@@ -184,6 +197,10 @@ __global__ void k_pf_lat(const __grid_constant__ PfLatP p) {
         const float s[4] = {((v[0].x + v[1].x) + v[2].x) + v[3].x, ((v[0].y + v[1].y) + v[2].y) + v[3].y, ((v[0].z + v[1].z) + v[2].z) + v[3].z, ((v[0].w + v[1].w) + v[2].w) + v[3].w};
 #elif M5_NG == 2
         const float s[4] = {v[0].x + v[1].x, v[0].y + v[1].y, v[0].z + v[1].z, v[0].w + v[1].w};
+#elif M5_NG == 1                                         // the sums of the two pieces of the experts' rows, added as two cards add their shares
+        static_assert(NPL == 2);
+        const float4 v1 = *(const float4*)(p.p[1] + n * LATR_C + k);
+        const float s[4] = {v[0].x + v1.x, v[0].y + v1.y, v[0].z + v1.z, v[0].w + v1.w};
 #endif
 #pragma unroll
         for (int j = 0; j < 4; j++) q += s[j] * s[j], p.x[n * LATR_C + xperm(k + j)] = f2b(s[j] * lo(p.nw[k + j]));
@@ -192,4 +209,34 @@ __global__ void k_pf_lat(const __grid_constant__ PfLatP p) {
     if (lane == 0)
 #pragma unroll
         for (int g = 0; g < NG; g++) if (p.ss[g]) p.ss[g][n] = q;
+}
+// The same by the owner of a token, whose feed-forward it computes alone (Prefill::latents_own): all 768 latents of its rows, from rows of LT16 bytes; the sum of their squares
+struct PfLatO { const char* p[NG]; const bf16* nw; bf16* x; float* ss; int T; };
+__global__ void k_pf_lat_own(const __grid_constant__ PfLatO p) {   // a warp per token
+    const size_t n = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (n >= (size_t)p.T) return;
+    static_assert(LAT == 3 * 256);
+    float q = 0.f;
+#pragma unroll
+    for (int i = 0; i < 3; i++) {
+        const int k = (lane + 32 * i) * 8;               // eight latents of one step
+        float s[8];
+#pragma unroll
+        for (int g = 0; g < NG; g++) {
+            const char* r = p.p[g] + n * LT16;
+            const float f = lo(((const bf16*)r)[LAT + (k >> 5)]);
+            const uint4 z = *(const uint4*)((const bf16*)r + k);
+            const unsigned w[4] = {z.x, z.y, z.z, z.w};
+#pragma unroll
+            for (int j = 0; j < 8; j++) { const float v = lk_val(w[j >> 1] >> (16 * (j & 1)), f); s[j] = g ? s[j] + v : v; }
+        }
+#pragma unroll
+        for (int j = 0; j < 8; j += 2) {
+            q += s[j] * s[j], q += s[j + 1] * s[j + 1];
+            *(unsigned*)(p.x + n * LAT + xperm(k + j)) = (unsigned)f2b(s[j] * lo(p.nw[k + j])) | (unsigned)f2b(s[j + 1] * lo(p.nw[k + j + 1])) << 16;
+        }
+    }
+    q = wsum(q);
+    if (lane == 0) p.ss[n] = q;
 }

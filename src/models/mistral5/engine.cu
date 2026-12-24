@@ -7,7 +7,17 @@
 #include "kv_split.h"
 #include "kv_plan.h"
 #include "moe_heat.h"
+#include "moe_cold.h"
+#include "moe_place.h"
+#include "memory_one.h"
+#include "moe_swap.h"
+#include "moe_stage.h"
+#include "moe_lane.h"
+#include "moe_lane_step.h"
+#include "moe_lane_words.h"
+#include "moe_lane_pick.h"
 #include "load_pins.h"
+#include "load_own_plan.h"
 #include "exchange_comm.h"
 #if M5_NG == 4
 #include "memory_start.h"
@@ -21,6 +31,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -91,17 +102,25 @@ static void par(int n, const std::function<void(int)>& f) {
 }
 
 #include "kernels.cuh"
+#include "exchange_hop.cuh"
 #include "step_rank.cuh"
 #include "state.cuh"
 #include "load.cuh"
+#include "load_place.cuh"
+#include "moe_placer.cuh"
 #include "step_pool.cuh"
+#include "load_own.cuh"
 #include "step_split.cuh"
 #include "step_launch.cuh"
+#include "step_lane.cuh"
 #include "step_sample.cuh"
 #include "step_rows.cuh"
+#include "step_mtp_stat.cuh"
 #include "step_mtp.cuh"
 #include "step_batch.cuh"
 #include "prefill.cuh"
+#include "prefill_stage.cuh"
+#include "prefill_lane.cuh"
 #include "step_uneven.cuh"
 #include "step_steer.cuh"
 #include "step_taps.cuh"

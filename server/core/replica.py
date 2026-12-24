@@ -99,11 +99,11 @@ OWN = {"--replicas": True, "--devices": True, "--port": True, "--host": True, "-
        "--split": True, "--vision-device": True}
 # [q4-mixrep] review L5: only image data counts as IMAGE_CHARS (an image URL with data, an image source's base64 data);
 # any other long string (hex dumps, sequences, a base64 file sent as text) counts at its length
-DATA_STR = re.compile(r'"data:image/[^"]{64,}"|"data":"[A-Za-z0-9+/=]{512,}"')
+DATA_STR = re.compile(r'"data:(?:image|video)/[^"]{64,}"|"data":"[A-Za-z0-9+/=]{512,}"')
 HOP = {"host", "content-length", "transfer-encoding", "connection", "keep-alive"}
 # [i127-vision-oom] a request with an image part (OpenAI image_url / input_image, Anthropic image): routed only to replicas
 # whose vision encoder works (their /health "vision"), while at least one does
-IMAGE_PART = re.compile(rb'"type"\s*:\s*"(?:image_url|input_image|image)"')
+IMAGE_PART = re.compile(rb'"type"\s*:\s*"(?:image_url|input_image|image|video_url|input_video|video)"')
 
 
 def _canon(x):

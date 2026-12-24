@@ -1,6 +1,7 @@
 // The sampling rule, the same arithmetic on the cards and on the host (no CUDA names: tests/mistral5_layout_unit.cpp compiles it too).
 //   token = argmax over the kept set of z + G(seed, position, token), z = logit / temperature, ties to the lowest id (Gumbel-max: exactly a draw from the softmax over the kept set)
-//   kept set: the top_k largest z; of those the smallest set whose mass reaches top_p; of those z >= largest z + ln(min_p)
+//   kept set: the top_k largest z; of those the smallest set whose mass reaches top_p; of those z >= largest z + ln(min_p). Tokens with the same z stay or go together: a token is in if
+//   fewer than top_k have a larger z, and if those hold less than top_p of the mass, which is what the cards can count (cut by id at the edge, they called a token proven that the host dropped)
 // The noise depends on the seed of the conversation, the position of the token and its id, on nothing else: the text does not depend on drafts, places or batches, and a draft counts if it
 // equals the token that the rule gives. If a larger set contains the kept one and its argmax is in the kept one, that is the kept one's argmax too: the cards search
 // the set with min_p against the best logit they know, then prove that the winner is in the kept set (kernels/head_sample.cuh), else the host applies the rule to all logits.

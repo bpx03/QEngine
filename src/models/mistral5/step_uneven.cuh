@@ -1,13 +1,31 @@
 // The uneven split of the positions over the cards (Config::kv_uneven, M5_KV_SPLIT; K/V rows in host memory, 3 cards): when, which, and the buffers that depend on it. Piece of engine.cu, called by
 // pool_init before anything is captured. The arithmetic: kv_split.h KvMap; the choice: kv_plan.h; the pool's two ends: kv_pool.h KvEnds. The kernels are those with SP 2 (kernels/kv_place.cuh).
 
+// What the cards have for the pool with a split still to be chosen: the buffers whose sizes follow the split are given back. keep: state pages kept free of pages; prompts: the prefill's rows are there (they
+// are before `pf` is: own_plan)
+static u64 kv_rows_of(const Card& k, const KvMap& m) { return (u64)kv_rows_bytes(m, k.r, k.ctx, KWIN, (int)k.kvb(), (int)k.ixb(), true); }
+KvRoom Engine::Impl::kv_room(int nl, int keep, bool prompts) {
+    KvRoom q;
+    q.nl = nl, q.kvb = (int)c[0].kvb(), q.ixb = (int)c[0].ixb(), q.ctx = c[0].ctx, q.win = KWIN, q.rows = c[0].rows, q.cache = cfg.kv_cache, q.rsc = !link.host, q.pf = prompts, q.counts = c[0].counts;
+    q.sb = SLY * (SBYTES + RBYTES), q.keep = keep;
+    for (int r = 0; r < NG; r++)
+        q.free[r] = uneven_free(r) + (q.rsc ? kv_rsc_bytes(km, q.rows, q.ctx, q.counts) : 0) + (q.counts ? kv_isc_bytes(km, r, q.rows, q.ctx) : 0) + (prompts ? (long long)kv_rows_of(c[r], km) : 0);
+    return q;
+}
+long long Engine::Impl::uneven_free(int r) const {         // 0.2 GiB more than the reserve stay free: here every card is filled up, not only one
+    size_t f = 0, t = 0;
+    c[r].use();
+    CU(cudaMemGetInfo(&f, &t));
+    return (long long)f - (long long)((pool_spare(r) + UNEVEN_SPARE) * 1073741824.);
+}
+
 // S sequences, nl layers with K/V, the pages of the equal split (0: Config::pool gives them) and the tokens those are for one conversation; vram: only the cards bound them; tok: host bytes per
 // position. true: km, ends, npages and cache_rows are those of an uneven split, and the buffers have its sizes
 bool Engine::Impl::pool_uneven(int S, int nl, long long even, bool vram, double tok, std::string& bound) {
     const bool set = cfg.kv_uneven == 1;
     KvMap m = set ? kv_map(cfg.kv_blocks) : kv_even();
     if (!cfg.kv_uneven || (set && m.even)) return false;
-    const char* const no = NG != 3 ? ng_pick("needs 3 cards", "", "is not there on 4 cards yet") : !cfg.kv_ram ? "needs the K/V rows in host RAM (M5_KV=ram, --kv ram)" : !cfg.fp8_act ? "needs rounded activations" :
+    const char* const no = NG != 3 ? ng_pick("needs 3 cards", "needs 3 cards", "", "is not there on 4 cards yet") : !cfg.kv_ram ? "needs the K/V rows in host RAM (M5_KV=ram, --kv ram)" : !cfg.fp8_act ? "needs rounded activations" :
 #ifdef _WIN32
         "is not there on Windows";
 #else
@@ -21,14 +39,9 @@ bool Engine::Impl::pool_uneven(int S, int nl, long long even, bool vram, double 
     sync_all();
     const int ctx = c[0].ctx, R = c[0].rows, keep = (cfg.pool ? std::min(S, KV_KEEP_SEQS) : S) * SPG + 1;
     const KvMap was = km;
-    KvRoom q;
-    q.nl = nl, q.kvb = (int)c[0].kvb(), q.ixb = (int)c[0].ixb(), q.ctx = ctx, q.win = KWIN, q.rows = R, q.cache = cfg.kv_cache, q.rsc = !link.host, q.pf = pf != nullptr;
-    q.sb = SLY * (SBYTES + RBYTES), q.keep = keep;
-    auto unused = [&](int r) { size_t f = 0, t = 0; c[r].use(); CU(cudaMemGetInfo(&f, &t)); return (long long)f - (long long)((pool_spare(r) + 0.2) * 1073741824.); };   // 0.2 GiB more: here every card is filled up to its reserve, not only one
-    auto rows_of = [&](const KvMap& x, int r) { return (u64)kv_rows_bytes(x, r, ctx, q.win, q.kvb, q.ixb, true); };
+    const KvRoom q = kv_room(nl, keep, pf != nullptr);
     int np = kv_pages(cfg.ctx), n = cfg.pool > 0 ? cfg.pool : S * np + 1, card = -1;
     if (cfg.pool < 0) {
-        for (int r = 0; r < NG; r++) q.free[r] = unused(r) + (q.rsc ? kv_rsc_bytes(was, R, ctx) : 0) + (q.pf ? (long long)rows_of(was, r) : 0);
         const long long ask = cfg.ram_tokens > 0 ? cfg.ram_tokens : cfg.ram_gib > 0 ? (long long)(cfg.ram_gib * 1073741824. / tok) : 0;
         n = q.pages(set ? m : q.choose(1 << 24));          // the most that the cards allow
         const int most = n;
@@ -41,7 +54,7 @@ bool Engine::Impl::pool_uneven(int S, int nl, long long even, bool vram, double 
         if (!set) {
             if (ask <= 0 && even >= 2ll * cfg.ctx) return false;   // nobody asked for more than two whole contexts: the equal split scans fastest
             const long long got = (n - 1ll) * KVPG;
-            if (n < 2 || (got < KV_UNEVEN_GAIN * even && !(even < cfg.ctx && got > even))) return false;
+            if (n < 2 || !kv_uneven_pays(even, got, cfg.ctx, ask, (long long)SPG * sr * KVPG)) return false;
             m = q.choose(n);
         }
         n = std::min(n, q.pages(m, &card));
@@ -53,18 +66,21 @@ bool Engine::Impl::pool_uneven(int S, int nl, long long even, bool vram, double 
     for (int r = 0; r < NG; r++) {
         Card& k = c[r];
         k.use();
-        k.drop_rx(k.rsc, kv_rsc_bytes(was, R, ctx));
-        if (pf) k.drop(pf->c[r].rows, rows_of(was, r));
+        k.drop_rx(k.rsc, kv_rsc_bytes(was, R, ctx, k.counts));
+        if (k.counts) k.drop(k.isc, kv_isc_bytes(was, r, R, ctx));
+        if (pf) k.drop(pf->c[r].rows, kv_rows_of(k, was));
         cache_rows[r] = kv_cache_rows(km, r, cfg.kv_cache);
-        k.rsc = k.rx(kv_rsc_bytes(km, R, ctx));
-        if (pf) pf->c[r].rows = k.mal<char>(rows_of(km, r));
+        k.rsc = k.rx(kv_rsc_bytes(km, R, ctx, k.counts), true);
+        if (k.counts) k.isc = (float*)k.lone<char>(kv_isc_bytes(km, r, R, ctx), true);
+        if (pf) pf->c[r].rows = k.lone<char>(kv_rows_of(k, km), false, Prefill::hist_seen());
         if (cfg.mtp) mt[r].rsc = mb[r].rsc = k.rsc;
+        if (cfg.mtp && k.counts) mt[r].isc = mb[r].isc = k.isc;
         KvMap g = km;
         g.own = k.pr();
         CU(cudaMemcpyToSymbol(g_kvm, &g, sizeof g));
         if (cfg.pool < 0) {                                // what is really free now: the driver may not have got all of it back
             KvRoom z = q;
-            z.rsc = z.pf = false, z.free[r] = unused(r);
+            z.rsc = z.pf = z.counts = false, z.free[r] = uneven_free(r);
             if (const int x = z.pages(km, r); x < n) n = x, bound = "the VRAM for index rows on card " + std::to_string(r);
         }
     }

@@ -1,5 +1,8 @@
 """Request mapping shared by the OpenAI and Anthropic routes: field checks, reasoning effort and template
 variables, structured output and tool_choice of a request, content parts and input errors."""
+import json
+import re
+
 from features import tool_choice
 from features.grammar import GrammarError, schema_of
 import formats
@@ -188,6 +191,45 @@ def template_kwargs(body, default_think, default_effort=None, anthropic=False, o
     return kw
 
 
+# fields with which a client asks for reasoning, or for a budget of it (think_budget.budget_source), on /v1/messages; Claude Code sends none of them
+OWN_REASONING = ("reasoning_effort", "reasoning", "enable_thinking", "thinking_budget", "thinking_token_budget", "max_thinking_tokens", "custom_params", "chat_template_kwargs")
+CLAUDE_CODE_USER = re.compile(r"user_\w*_account_[\w-]*_session_[0-9a-f-]{8,}")
+
+
+def of_claude_code(body):
+    """metadata.user_id as Claude Code sends it: JSON with a session_id, in older versions user_..._account_..._session_..."""
+    meta = body.get("metadata")
+    uid = meta.get("user_id") if isinstance(meta, dict) else None
+    if not isinstance(uid, str) or len(uid) > 1000:  # (Claude Code's has under 300 characters; the pattern below takes long on a long one made for it)
+        return False
+    try:
+        d = json.loads(uid)
+    except (ValueError, RecursionError):
+        return CLAUDE_CODE_USER.fullmatch(uid) is not None
+    return isinstance(d, dict) and bool(d.get("session_id"))
+
+
+def anthropic_kwargs(body, think, effort, rules, side):
+    """The template variables of a request on /v1/messages; side: the format's SIDE_EFFORT"""
+    kw = template_kwargs(body, think, effort, anthropic=True, off=rules.off)
+    return rules.client_effort(side_effort(body, kw) if side else kw)
+
+
+def side_effort(body, kw):
+    """[srv-side-effort] QE_SIDE_EFFORT (default low; 0 or off: the session's): the effort of a request on /v1/messages that is no agent's turn and does not
+    ask for reasoning: one user message, no tools, no `thinking` field, from Claude Code (metadata.user_id). It reads a web page
+    and names a session like that, at the effort of the session; the reasoning is never shown to anybody (its conversations send
+    `thinking`, also without tools). From another client it may be the first turn of a chat: the effort stands in front of the first message, so the second
+    turn, at its own effort, would read all of it again. A request that asks for reasoning in any other way keeps its own
+    (OWN_REASONING, a model name of QE_EFFORT_BY_MODEL), but for output_config.effort: there Claude Code sends the session's."""
+    e = (env_str("QE_SIDE_EFFORT") or "low").strip().lower()
+    if (e not in KNOWN_EFFORTS + CLIENT_EFFORTS or body.get("tools") or body.get("thinking") is not None or len(body.get("messages") or ()) != 1
+            or any(body.get(k) not in (None, {}) for k in OWN_REASONING) or kw.get("enable_thinking") is False
+            or model_effort(body.get("model")) is not None or not of_claude_code(body)):
+        return kw
+    return dict(kw, reasoning_effort=e)
+
+
 def reasoning_excluded(body):
     """OpenRouter reasoning.exclude: true: the model reasons as usual (same prompt, same budget, reasoning tokens in
     usage), the reply carries no reasoning_content (/v1/chat/completions; streamed reasoning deltas are dropped)."""
@@ -270,13 +312,40 @@ def image_part(p):
     return None
 
 
+def video_part(p):
+    """OpenAI (vLLM's form) / Anthropic-like video part -> {"type": "video", "_src": url or base64, "fps", "max_frames": of the request or None,
+    "_as": its type} or None. Generator.prompt refuses it where the model takes no video."""
+    if not isinstance(p, dict) or UNSUPPORTED_PARTS.get(p.get("type")) != "video":
+        return None
+    v = p.get("video_url") if p["type"] == "video_url" else p.get("source") if isinstance(p.get("source"), dict) else p.get("video") or p.get("input_video")
+    src = v if isinstance(v, str) else (v.get("url") or v.get("data")) if isinstance(v, dict) else None
+    if not isinstance(src, str) or not src:
+        return None
+    how = {k: x for k in ("fps", "max_frames") for x in [v.get(k) if isinstance(v, dict) else None, p.get(k)] if isinstance(x, (int, float)) and not isinstance(x, bool) and 0 < x < 1e6}
+    return {"type": "video", "_src": src, "_as": p["type"], "fps": how.get("fps"), "max_frames": int(how["max_frames"]) if "max_frames" in how else None}
+
+
+def no_video(kind, why=""):
+    """why: what the server is missing for a model that takes videos"""
+    return InputError(f"video input is not available (content part type {kind!r}): {why}" if why else
+                      f"video input is not supported (content part type {kind!r}); only text and images")
+
+
+def no_part(kind, what="part"):
+    """An audio part, or a video part without anything in it"""
+    return InputError(f"a video without a url or data (content {what} type {kind!r})" if UNSUPPORTED_PARTS[kind] == "video" else
+                      f"{UNSUPPORTED_PARTS[kind]} input is not supported (content {what} type {kind!r}); only text, images and, on models that take them, videos")
+
+
 def content_parts(parts):
-    """Content list -> plain string if it has no images, else [text / image parts]."""
+    """Content list -> plain string if it has no images or videos, else [text / image / video parts]."""
     out = []
     for p in parts or []:
+        if video_part(p):
+            out.append(video_part(p))
+            continue
         if isinstance(p, dict) and p.get("type") in UNSUPPORTED_PARTS:
-            raise InputError(f"{UNSUPPORTED_PARTS[p['type']]} input is not supported (content part type {p['type']!r}); "
-                             "only text and images")
+            raise no_part(p["type"])
         if isinstance(p, dict) and p.get("type") in OMITTED_PARTS:
             out.append({"type": "text", "text": OMITTED_NOTE})
             continue
@@ -285,7 +354,7 @@ def content_parts(parts):
             out.append(im)
         elif isinstance(p, dict) and p.get("type") == "text":
             out.append({"type": "text", "text": p.get("text", "")})
-    if not any(p["type"] == "image" for p in out):
+    if not any(p["type"] in ("image", "video") for p in out):
         return "".join(p["text"] for p in out)
     return out
 

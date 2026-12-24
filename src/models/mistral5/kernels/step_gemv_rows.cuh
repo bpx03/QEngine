@@ -101,7 +101,10 @@ template <int FMT, int CH, int NW, int EPI, int IN = IN_RMS, int PS = CH, int LK
     static constexpr int NP = CH / PS;                // partial sums of a warp
     static constexpr int RU = 8 * GR;                 // rows a block works on
     static constexpr int KR = PS == 1 ? 1 : GR;       // groups whose sums stay in registers from chunk to chunk
-    static constexpr int MW = (EPI == E_LIST ? 2 * NW : NW == 12 ? 12 : NW == 4 ? 4 : 6) * NP;   // partial sums of a block
+    // partial sums of a block. NP > 1 (not E_LIST): one tile a block, so its NW warps' (one card's wo of several rows has 3 warps a tile: 6 sums a group, not 12: with 12 the launch of
+    // 32 rows had 25,088 B of shared memory and an SM of sm_120, which keeps 1 KB a block for itself, held 3 of the 4 blocks promised)
+    static constexpr int MW = EPI == E_LIST ? 2 * NW * NP : NP > 1 ? NW * NP : (NW == 12 ? 12 : NW == 4 ? 4 : 6) * NP;
+    static_assert(EPI == E_LIST || NP == 1 || NW * NP <= 12);
     static constexpr int WV = FMT == BF ? 2 : 1;
     static constexpr bool SELF = IN == IN_HEAD || IN == IN_RAW, OUT = !SELF && FMT != F8;
     using T1 = Tc<FMT, CH, NW, EPI, IN>;
@@ -253,7 +256,7 @@ template <int FMT, int CH, int NW, int EPI, int IN = IN_RMS, int PS = CH, int LK
             }
             if (NP > 1 && (c + 1) % PS == 0) {
 #pragma unroll
-                for (int k = 0; k < 4; k++) sm[warp * NP + c / PS][2 * q + (k & 1)][g + 8 * (k >> 1)] = ((r[0][k] + r[1][k]) + (r[2][k] + r[3][k])) * 256.f;
+                for (int k = 0; k < 4; k++) sm[warp * NP + c / PS][2 * q + (k & 1)][g + 8 * (k >> 1)] = ((r[0][k] + r[1][k]) + (r[2][k] + r[3][k])) * (FMT == BF ? 1.f : 256.f);   // (review: 256 is the INT8 / FP8 codes' scale; bf16 sums are whole. One card's wo of several rows is the first bf16 matrix with partial sums)
 #pragma unroll
                 for (int i = 0; i < 4; i++) r[i][0] = r[i][1] = r[i][2] = r[i][3] = 0.f;
             }
@@ -734,6 +737,15 @@ template <bool CHUNK_SUMS, int LK, int AHEAD = 1, bool CTR = false> struct ExS {
     struct Ck { uint2 v[8]; uint4 sc; };
     DI void run(int blk, int, u64*) const {
         const int lane = threadIdx.x & 31, g = lane >> 2, q = lane & 3, per = p.rpe / 16, warps = nblk * (blockDim.x >> 5), N = p.nr * TOPK * per;
+#ifdef M5_XTAB_ON
+        if (p.wc) {                                       // the exchange: the union job found a half in no slot: the host sends copies and the entries' places, then the ready word (as Tc<F4>)
+            const unsigned w = ldv(p.wc);
+            if (w) {
+                const u64 t0 = gtimer();
+                for (unsigned it = 0; ldv(p.wc + 1) != w;) if ((++it & 4095u) == 0 && gtimer() - t0 > WAIT_NS) __trap();
+            }
+        }
+#endif
         auto load = [&](Ck& k, const char* t, int c) {
             const char* cp = t + c * (8 * tc_blk(F4) + tc_sc(F4));
 #pragma unroll
@@ -742,8 +754,12 @@ template <bool CHUNK_SUMS, int LK, int AHEAD = 1, bool CTR = false> struct ExS {
         };
         auto at = [&](int i) -> const char* {         // tile i of the list, or 0 behind its end
             if (i >= N) return nullptr;
+#ifdef M5_XTAB_ON
+            const int id = p.wc ? (int)ldv((const unsigned*)un->id + i / per) : un->id[i / per];   // behind the wait and past L1: the host may have written the place
+#else
             const int id = un->id[i / per];
-            return id < 0 ? nullptr : p.w + (u64)id * p.estride + (u64)(i % per) * tc_tile(F4, 24);
+#endif
+            return id < 0 ? nullptr : w1_from(p, id) + (u64)(i % per) * tc_tile(F4, 24);
         };
         auto claim = [&](int n) { return lane == 0 ? (int)atomicAdd((unsigned*)p.y, (unsigned)n) : 0; };   // on its way until a shuffle asks for it
         int i = (blk * (blockDim.x >> 5) + (threadIdx.x >> 5)) * 2, nc = 0;
@@ -769,11 +785,19 @@ template <bool CHUNK_SUMS, int LK, int AHEAD = 1, bool CTR = false> struct ExS {
 #pragma unroll
             for (int a = 0; a < 4; a++) r[a][0] = r[a][1] = r[a][2] = r[a][3] = 0.f;
             float s[4] = {0.f, 0.f, 0.f, 0.f};
+            unsigned to = 0u;                         // how far behind its place the tile goes besides (moe_keep.cuh)
+            if constexpr (KEEP) to = w1_to(p, un->id[i / per]);
 #pragma unroll 1
             for (int c = 0; c < 3; c++) {
                 const int c2 = c + AHEAD;                 // a tile has three chunks
                 if (c2 < 3) load(nx[AHEAD - 1], w, c2);
                 else if (wn) load(nx[AHEAD - 1], wn, c2 - 3);
+                if constexpr (KEEP) if (to) {             // in front of the products: behind them the weights would stay in registers for it
+                    char* cp = (char*)w + to + c * (8 * tc_blk(F4) + tc_sc(F4));
+#pragma unroll
+                    for (int b = 0; b < 8; b++) ((uint2*)(cp + b * 256))[lane] = cur.v[b];
+                    if (q == 0) *(uint4*)(cp + 8 * tc_blk(F4) + g * 16) = cur.sc;
+                }
 #pragma unroll
                 for (int pr = 0; pr < 4; pr++) {
                     float acc[2][4];
@@ -817,7 +841,15 @@ template <bool CHUNK_SUMS, int LK, int AHEAD = 1, bool CTR = false> struct ExS {
                     float v[4];
                     unsigned on = 0u;
 #pragma unroll
-                    for (int k = 0; k < 4; k++) { v[k] = lo(f2b(act2(a[k]) * e)); on |= (unsigned)(v[k] != 0.f) << (8 * k + g); }
+                    for (int k = 0; k < 4; k++) { v[k] = lo(f2b(act2(a[k]) * e)); if constexpr (!GRID14) on |= (unsigned)(v[k] != 0.f) << (8 * k + g); }
+                    if constexpr (GRID14) {               // w2's inputs on the fine grid of their block of 32 (step_gemv.cuh): a lane's four, then the block's largest. (The other builds keep their one loop)
+                        float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+                        for (int k = 4; k < 32; k <<= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, k));
+                        const float g14 = grid14(m);
+#pragma unroll
+                        for (int k = 0; k < 4; k++) v[k] = on14(v[k], g14), on |= (unsigned)(v[k] != 0.f) << (8 * k + g);
+                    }
 #pragma unroll
                     for (int k = 4; k < 32; k <<= 1) on |= __shfl_xor_sync(0xffffffffu, on, k);
                     if (o < 0) continue;
@@ -930,15 +962,19 @@ template <int FMT, int K, int NW, int UN = 1, int POOL = UN * NW * (K * 32 + 16 
         const int wb = threadIdx.x >> 5, lane = threadIdx.x & 31, unit = blk * UN + wb / NW, warp = wb % NW, f0 = wb - warp, ng = p.rows / 128, g = lane >> 2, q = lane & 3, pa = 2 * q % K;
         if (wb >= UN * NW || unit >= ng * p.nr * (un ? TOPK : parts)) return;
         int rg, part, row, l0;
+        bool sk = false;                                  // XTAB: a lane use (moe_tab.cuh XL_ORD): the processor stores this expert's part of the row: no products, no store
         const char* w = p.w;
         if (un) {
             const int z = un->ord[unit / ng];
-            rg = unit % ng, part = z & 15, row = (z >> 4) & 0xfff, l0 = (row * TOPK + part) * ls.pieces, w += (u64)(z >> 16) * p.estride;
+            rg = unit % ng, part = z & 15, row = (z >> 4) & (XTAB ? 0x7ff : 0xfff), l0 = (row * TOPK + part) * ls.pieces, w += (u64)(XTAB ? (int)((unsigned)z >> 16) : z >> 16) * p.estride;   // (XTAB: a place, up to 65,534)
+#ifdef M5_XTAB_ON
+            sk = (z & XL_ORD) != 0;
+#endif
         } else row = unit % p.nr, part = unit / p.nr % parts, rg = unit / p.nr / parts, l0 = row * ls.pieces;
         const unsigned tag = list_tag(ls, p.ctl, row);
         float s[4] = {0.f, 0.f, 0.f, 0.f};
         unsigned* to = pool.list[wb];
-        const int nu = (p.nb + K - 1) / K, u0 = un ? 0 : part * NW, u1 = un ? nu : min(nu, u0 + NW);
+        const int nu = (p.nb + K - 1) / K, u0 = un ? 0 : part * NW, u1 = sk ? u0 : un ? nu : min(nu, u0 + NW);
 #pragma unroll 1
         for (int u = u0 + warp; u < u1; u += NW) {
             const int k0 = u * K;
@@ -975,7 +1011,7 @@ template <int FMT, int K, int NW, int UN = 1, int POOL = UN * NW * (K * 32 + 16 
             float t = 0.f;
 #pragma unroll
             for (int k = 0; k < NW; k++) t += pool.sm[f0 + k][at];
-            ((float*)p.y)[row * p.yr + part * (un ? LAT : RS) + rg * 128 + at] = t;
+            if (!sk) ((float*)p.y)[row * p.yr + part * (un ? LAT : RS) + rg * 128 + at] = t;
         }
         if (rc) {
             __threadfence();
@@ -1071,9 +1107,12 @@ template <int FMT, int K, int NW, int UN, int POOL = UN * NW * (2 * (K * 32 + 16
         auto ord = [&](int j) { const int u = u0 + j / U * nblk * UN; return u < N ? un->ord[u / ng] : 0; };
         auto fetch = [&](Raw& r, int j, int z) {
             const int k0 = (warp + j % U * NW) * K;
-            r.rg = (u0 + j / U * nblk * UN) % ng, r.part = z & 15, r.row = (z >> 4) & 0xfff;
+            r.rg = (u0 + j / U * nblk * UN) % ng, r.part = z & 15, r.row = (z >> 4) & (XTAB ? 0x7ff : 0xfff);
             const int l0 = (r.row * TOPK + r.part) * ls.pieces + k0;
-            r.b = p.w + (u64)(z >> 16) * p.estride + (u64)(r.rg * p.nb + k0) * CT;
+            r.b = p.w + (u64)(XTAB ? (int)((unsigned)z >> 16) : z >> 16) * p.estride + (u64)(r.rg * p.nb + k0) * CT;
+#ifdef M5_XTAB_ON
+            if (z & XL_ORD) r.rg |= 1 << 20;         // a lane use (moe_tab.cuh): computed like the others, from the slot that UnionJ gave it, and not stored; the mark rides on rg, which only the store reads
+#endif
             r.c = lane < K && k0 + lane < p.nb ? ls.cnt[l0 + lane] & 63u : 0u;
 #pragma unroll
             for (int i = 0; i < K; i++) r.e[i] = k0 + i < p.nb ? ls.ent[(l0 + i) * 32 + lane] : 0u;
@@ -1110,7 +1149,7 @@ template <int FMT, int K, int NW, int UN, int POOL = UN * NW * (2 * (K * 32 + 16
                 float t = 0.f;
 #pragma unroll
                 for (int k = 0; k < NW; k++) t += pool.sm[f0 + k][at];
-                ((float*)p.y)[row * p.yr + part * LAT + rg * 128 + at] = t;
+                if (!XTAB || rg < 1 << 20) ((float*)p.y)[row * p.yr + part * LAT + rg * 128 + at] = t;
             }
             __syncthreads();
         }

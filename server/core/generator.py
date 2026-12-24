@@ -3,6 +3,7 @@ prefix reuse, admission, decode loop, hang monitor). Requests become Jobs (core/
 import array
 import asyncio
 import collections
+import contextlib
 import faulthandler
 import hashlib
 import json
@@ -12,20 +13,22 @@ import sys
 import threading
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 
 import jinja2
 
 from agents import Tracker, head_diff
-from content_markers import Markers, SENT, escape_out, mark, unmark
-from core import job as job_mod
+from content_markers import Markers, SENT, escape_out, mark, text_ids, unmark
+from core import history, job as job_mod, read_ahead
 from core.job import Cancelled, Job
-from core.request import InputError, VisionDown, effort_warning
+from core.request import CLIENT_EFFORTS, InputError, KNOWN_EFFORTS, VisionDown, effort_warning, no_video
 from core.runtime import (LOOP_PROF, LoopProf, STEP_PROF, _NoProf, _pc, diag, hard_exit, hard_exit_guard, native_stacks,
                           run_bounded, version_info)
 from core.detok import Detok
 from core.scheduler import AHEAD_NEAR, Admission, Ids, QaSplit, ReadRate, id_array
 from core.turns import WS, canon_turn, same_reply, turn_key
-from engine import Engine, EngineRefused, SequenceFault, StartRefused
+from engine import Engine, EngineRefused, ImagesFailed, SequenceFault, StartRefused
 import engine_stats
 from features import loop_guard, tool_choice
 from features.grammar import Grammars
@@ -35,8 +38,8 @@ from features.think_budget import BudgetMap, ThinkIds, budget_banner, probe_rule
 import formats
 from formats.template import Template
 from formats.tools import canonical_tools
-from model_profile import (DroppedTurnLog, ParamNotes, Profile, drop_empty_turns, engine_caps, ignored_settings,
-                           merge_leading_system)
+from model_profile import (DroppedTurnLog, ParamNotes, Profile, drop_empty_turns, engine_caps, has_disk_cache,
+                           ignored_settings, merge_leading_system)
 from qe_env import env_float, env_int, env_str
 
 
@@ -49,6 +52,7 @@ from qe_env import env_float, env_int, env_str
 # A sequence that gets no token for QE_NO_PROGRESS_STEPS steps and QE_NO_PROGRESS_S seconds while not paused fails.
 HANG_S = env_float("QE_HANG_S", 180.0)
 START_RETRY_S = env_float("QE_START_RETRY_S", 60.0)
+SOON_S = 0.2  # a start whose host memory the engine prepares beside running replies (StartRefused.SOON) comes again after this
 
 
 NO_ROOM_S = env_float("QE_NO_ROOM_S", 10.0)
@@ -68,6 +72,8 @@ QE_HANG_DIAG_S = env_float("QE_HANG_DIAG_S", 30.0)  # hang monitor: time for the
 
 PROMPTS_KEPT = 24  # prompts kept whole (Generator.encode): the next turn of a conversation starts with one of them
 SEG_BYTES = 256 << 20  # chat segments kept (Generator.encode), text and ids: ten agents of 400K tokens are about 35 MB
+QUIET_S = read_ahead.IDLE_S  # 10 seconds without a request after which work behind the start may go on (Generator.quiet: the weights for images)
+LONG_TEXT = 16384  # characters of new text from which it is tokenized without seg_lock (Generator.read_ahead): about 5 ms
 KEPT_BYTES = 384 << 20  # prompts kept whole: text and ids (a list costs 8 bytes a token, its numbers up to 28, the array 4)
 
 
@@ -123,10 +129,18 @@ def agent_label(sys_txt, messages):
         l = re.sub(r"^you are (an? |the )?", "", l, flags=re.I).rstrip(".")
         if l:
             return l[:40] + ("…" if len(l) > 40 else "")
-    task = " ".join((first_user or "").split())
+    task = " ".join((first_user or "").split(None, 40)[:40])  # (its first 36 characters are asked for, not all of a file)
     if lines and task:  # a subagent without a name: the start of its task
         return task[:36] + ("…" if len(task) > 36 else "")
     return "chat" if not lines else "agent"
+
+
+def system_of(messages):
+    """(text of the system prompt, its hash: the conversation's affinity)"""
+    def make():
+        s = "".join(str(m.get("content")) for m in messages[:1] if m.get("role") == "system")
+        return s, int.from_bytes(hashlib.blake2b(s.encode(), digest_size=8).digest(), "little")
+    return history.once(messages[0], "system", make) if messages else make()
 
 
 def lcp_len(a, b):
@@ -183,9 +197,12 @@ class Generator:
             from dsv4_engine import Dsv4Template
             self.tmpl = Dsv4Template(prof)
         else:
-            self.tmpl = formats.of_profile(prof).template(prof) or Template(args.template)
+            pf = formats.of_profile(prof)
+            self.tmpl = pf.template(prof) or Template(args.template, pf)
+        self.history = history.History() if history.KEEP else None  # the messages of the latest requests, with what was made of them
+        self.readers = ThreadPoolExecutor(2, thread_name_prefix="prompt")  # prompt_async; more of them would only wait for the GIL
         # encode(): the prompt is tokenized segment by segment at this atomic special token
-        self.seg_cut = prof.defaults.get("seg_cut")
+        self.seg_cut, self.seg_opens = prof.defaults.get("seg_cut"), prof.defaults.get("seg_opens")
         self.seg_mark = "<｜User｜>" if prof.defaults.get("renderer") == "dsv4" else prof.defaults.get("seg_mark", "<|im_start|>")
         self.marks = Markers(self.tok, tok_json)  # markers in content stay plain text (issue #7)
         self.marks.plain_tok()  # at start, not on the event loop of the first request that needs it (review M2)
@@ -211,6 +228,7 @@ class Generator:
         # (ids from <|endoftext|> on) and whitespace-only pieces
         self.asst_ids = self.tok.encode("assistant\n", add_special_tokens=False).ids
         self.im_end = self.tok.token_to_id("<|im_end|>")
+        self.turn_end = self.tok.token_to_id(fmt.TURN_END)  # the end token only the model writes (Job.model_ended)
         self.special_min = self.tok.token_to_id("<|endoftext|>") or 1 << 30
         wsch = set("ĠĊĉčĀ \t\n")  # byte-level BPE spellings of whitespace
         self.ws_ids = {i for t, i in self.tok.get_vocab().items() if i < self.special_min and t and set(t) <= wsch}
@@ -238,7 +256,7 @@ class Generator:
                                              ("%.2f" if round(sd["min_p"], 2) == sd["min_p"] else "%g") % sd["min_p"], sd["presence_penalty"]),
                   flush=True)
         self.vision = None
-        if args.vision:  # before the engine, so that its KV cache planning sees the memory used
+        if args.vision and not prof.is_glimmer:  # before the engine, so that its KV cache planning sees the memory used
             if getattr(prof, "is_mistral5", False):  # [m5-vision] Pixtral-form encoder, on demand (features/vision_mistral.py)
                 from features.vision_mistral import MistralVision as VisionEncoder
             else:
@@ -269,7 +287,8 @@ class Generator:
         if getattr(args, "ctx_static", 0) and self.engine.max_t == args.ctx_static:
             asked = args.ctx_static
         print(context_line(asked, self.engine), flush=True)
-        if os.environ.get("M5_KV") == "ram" and getattr(self.profile, "family", None) == "mistral5":
+        # (one card keeps its K/V rows in host RAM by default: qe_kv_in_ram says what the engine did)
+        if (os.environ.get("M5_KV") == "ram" or (not os.environ.get("M5_KV") and getattr(self.engine, "kv_in_ram", False))) and getattr(self.profile, "family", None) == "mistral5":
             short = pool_short_line(os.environ.get("M5_KV_RAM_TOKENS"), self.engine.pool_tokens)
             if short:
                 print(short, flush=True)
@@ -315,6 +334,17 @@ class Generator:
             self.vision.reclaim = self.vision.reserve = None
             print(f"vision encoder: Mistral 5, device memory borrowed from free pages of the KV pool on cuda:{vdev} per image "
                   f"(QE_VISION_WAIT_S {self.vision.wait_s:.0f} s at most)", flush=True)
+        if args.vision and prof.is_glimmer:  # [gl15-srv-img] the tower runs in the engine
+            try:
+                from features.vision_glimmer import EngineVision
+                self.vision, why = EngineVision.open(self.engine, self.tok, args.max_image_pixels)
+            except ImportError as ex:  # (on by default: text must work without Pillow)
+                self.vision, why = None, f"vision: off, images need Pillow (pip install pillow): {ex}"
+            if self.vision is not None: self.vision.too_long = self.too_long  # noqa: E701
+            if self.vision is not None and "qe_vision_work" in self.engine.fns:  # [gl15-video-cards] the tower begins while a video's later frames are decoded
+                self.vision.wake = self.tower_wake
+            self.vision_lock = contextlib.nullcontext()  # (it has locks of its own: requests decode side by side)
+            print(why, flush=True)
         if self.engine.has("grammar"):
             self.grammars = Grammars(tok_json, self.engine.vocab(), sorted(self.eos))
             self.grammars.prepare()
@@ -342,7 +372,13 @@ class Generator:
         self.tool_choice_noted = False  # the first request whose required / named tool_choice is not enforced
         # [tool-choice-ban] tool_choice none through the engine's static token ban (no constrained path); QE_TOOL_BAN=0:
         # the mask path as before (off-switch)
-        self.tool_ban = self.tool_tier is not None and self.engine.has("qe_ban_tokens") and env_int("QE_TOOL_BAN", 1) != 0
+        # (none_ids() empty: no token of its own marks a call, Glimmer: masks)
+        self.tool_ban = (self.tool_tier is not None and self.engine.has("qe_ban_tokens") and env_int("QE_TOOL_BAN", 1) != 0
+                         and bool(self.tool_tier.none_ids()))
+        # [gl15-srv-guide] masks in the message headers only, bodies on the normal path (Job.guide_step); QE_TOOL_GUIDE=0: masks for
+        # the whole forced part
+        self.tool_guide = (getattr(self.tool_tier, "guided", False) and self.engine.has("qe_ban_tokens")
+                           and self.engine.has("qe_cut_after") and env_int("QE_TOOL_GUIDE", 1) != 0)
         # [q4-tc-batch] tool_choice required / named replies that open inside <think>: the thinking under the static ban
         # (the think state's blocked tokens) instead of a constrained slot, the engine cuts a step at the model's own
         # </think> (qe_cut_after), then the call header goes to qe_force; the slot stays in the batched step with its
@@ -362,6 +398,8 @@ class Generator:
         for line in ignored_settings(prof.family, getattr(args, "given", None), getattr(args, "env0", None),
                                      caps=self.caps, args=args):
             print(line, flush=True)
+        if not has_disk_cache(prof.family):
+            args.disk_cache = ""  # (the start has said so: an idle server would wait --persist-idle, 120 s, for a save that saves nothing and not look at the cards' memory meanwhile)
         self.param_notes = ParamNotes(prof.family, self.caps)
         self.engine_bias = getattr(self.engine, "bias_mode", "")
         self.bias_vocab = int(self.engine.vocab() or prof.vocab_size or 0)  # [logit-bias] ids of a request's map are below it
@@ -379,10 +417,14 @@ class Generator:
                   "tokens): budgets are ignored and max_tokens may end inside <think>", flush=True)
         # how the template renders reasoning_effort (the key of a per-effort budget map; issue #4)
         probe = [{"role": "user", "content": "probe"}]
-        self.effort_rules = getattr(self.tmpl, "effort_rules", None) or probe_rules(
+        self.effort_rules = getattr(self.tmpl, "effort_rules", None) or fmt.effort_rules or probe_rules(
             lambda e: self.tmpl.render([dict(m) for m in probe], None, enable_thinking=True, reasoning_effort=e),
             log=lambda m: print(m, flush=True))
         self.budget_map = BudgetMap.parse(getattr(args, "thinking_budget", 0))
+        side = (env_str("QE_SIDE_EFFORT") or "low").strip().lower()
+        if side not in ("0", "off") and formats.of_profile(prof).SIDE_EFFORT:
+            print(f"Claude Code's requests that ask for no reasoning (one message, no tools): effort {side} (QE_SIDE_EFFORT=0: the session's)"
+                  if side in KNOWN_EFFORTS + CLIENT_EFFORTS else f"[server] warning: QE_SIDE_EFFORT={side!r} is no effort: they keep the session's", flush=True)
         w = effort_warning(getattr(args, "reasoning_effort", None), self.effort_rules)
         if w:
             print(w, flush=True)
@@ -429,6 +471,11 @@ class Generator:
                 print(f"vision encoder: WARNING cuda:{self.vision.dev.index or 0} has at most {self.vision.room / 2**20:.0f} MiB for an image, the "
                       f"largest needs {self.vision.most_bytes() / 2**20:.0f}: larger images are refused (free VRAM on that card, or a smaller "
                       "--max-image-pixels)", flush=True)
+        self.jobs_ref, self.starting, self.in_start = ([], []), None, False  # in_start: from the first call of a start or a prompt to the next step of a reply
+        if hasattr(self.vision, "serve") and not prof.is_glimmer:  # [media] Mistral 5: what it does once the engine is there (more cards, the weights read ahead)
+            self.vision.serve(self.engine, len(args.devices.split(",")), self.too_long,
+                              lambda: 2 if self.jobs_ref[0] else 1 if self.jobs_ref[1] or self.starting is not None else 0, self.quiet,
+                              lambda: self.in_start and (any(self.jobs_ref) or self.starting is not None))
         self.engine.set_concurrent(True)
         self.cv = threading.Condition()
         self.queue = []
@@ -442,10 +489,27 @@ class Generator:
         self.retry_q = []  # (time, job, retry_gen): starts refused after admission (see _loop)
         self.retry_gen = 0  # +1 whenever a sequence or a prefill ends: the refused starts try again
         self.starting = None  # the job inside begin_start (hang monitor)
+        self.asked_at = float("-inf")  # the last request that came or was open (quiet)
+        self.decoding = set()  # events of the requests whose files are being decoded (video.LEFT)
         self.engine.set_exit_hook(self._on_engine_exit)
         threading.Thread(target=self._loop, daemon=True).start()
         if HANG_S > 0:
             threading.Thread(target=self._hang_monitor, daemon=True).start()
+        self.heads = None  # [srv-read-ahead] the system parts of the last conversations, read again while nobody asks
+        if prof.defaults.get("read_ahead") and env_str("QE_READ_AHEAD", "1") != "0":
+            self.heads = read_ahead.ReadAhead(self, read_ahead.path_of(args.model, formats.of_profile(prof).name), self.bias_vocab)
+            self.heads.start()
+        if hasattr(self.vision, "serve") and prof.is_glimmer:  # [gl15-video-cards] the tower's weights, read while nobody asks
+            self.vision.serve(self.quiet)
+
+    def quiet(self):
+        """[media] Time for work behind the start: nothing is open, nobody has asked for anything for QUIET_S, and the system parts are read again (Mistral 5, read_ahead)"""
+        try:
+            if self.queue or self.retry_q or any(self.jobs_ref) or self.starting is not None:
+                self.asked_at = time.monotonic()
+            return time.monotonic() - self.asked_at >= QUIET_S and not self.ctrl and not (self.heads is not None and self.heads.todo)
+        except AttributeError:  # (the start is not through)
+            return False
 
     def idle_budget(self, budget, busy, prefills, adm):
         """The rows of the next prefill call: the larger idle chunk when nothing decodes (see the rules below), else
@@ -573,16 +637,100 @@ class Generator:
             time.sleep(max(0.0, min(3.0 - (time.monotonic() - t_hang), left())))
             hard_exit(75)
 
-    async def prompt_async(self, messages, *a, **k):
+    tower_on = False  # [gl15-video-cards] images were handed to the engine's tower: the scheduler gives it slices of time until it says that it has none left
+
+    def tower_slice(self):
+        """A slice of time for the tower: it has more to do"""
+        if self.vision is None or "qe_vision_work" not in self.engine.fns:
+            return False
+        try:
+            return self.engine.lib.qe_vision_work(self.engine.h) == 1
+        except Exception as ex:
+            print(f"vision: no slice for the tower ({ex!r})", flush=True)
+            return False
+
+    def tower_look(self):
+        """Once a second, and when a start finds no room: work of the tower that nobody drives, a pass whose prompt was cancelled, goes on to its end, and its memory goes back"""
+        if not self.tower_on and self.tower_slice():   # (never set to False here: a hand-over during the call sets it)
+            self.tower_on = True
+
+    def tower_wake(self):
+        """Any thread: pairs of a video are in the engine's hands"""
+        self.tower_on = True
+        with self.cv:
+            self.cv.notify()
+
+    async def prompt_async(self, messages, *a, req=None, counts=False, **k):
         """prompt() for the HTTP routes (they run on the event loop): a request with image parts, while vision is on, is
         rendered in a worker thread, since the encode (0.3-1.5 s) and the encoder's wait for pool pages (Mistral 5: up to
-        QE_VISION_WAIT_S) would hold every other stream and /health meanwhile. Text requests stay inline. The state
-        prompt() shares is under its locks (agents.lock, seg_lock, vision_lock), as for the other threads that call it."""
+        QE_VISION_WAIT_S) would hold every other stream and /health meanwhile. So is a text request that brings much new text
+        (200K tokens: 0.3 s), in threads of its own (image requests can wait in the common ones for minutes). A turn of a known
+        conversation stays inline: a few ms, less than the way through a thread can cost while another one has the GIL. The state
+        prompt() shares is under its locks (history.lock, agents.lock, seg_lock, vision_lock, those of the formats)."""
+        messages = Generator.known(self, messages)
         if self.vision is not None and any(isinstance(m.get("content"), list) and
-                                           any(isinstance(p, dict) and p.get("type") == "image" for p in m["content"])
+                                           any(isinstance(p, dict) and p.get("type") in ("image", "video") for p in m["content"])
                                            for m in messages):
-            return await asyncio.to_thread(self.prompt, messages, *a, **k)
+            if req is None:
+                return await asyncio.to_thread(self.prompt, messages, *a, **k)
+            # [gl15-video-cards] a client that leaves while its video is decoded (minutes for a long one): the thread sees it between two frames (features/video.py)
+            from features import video
+            left = threading.Event()
+            self.decoding.add(left)
+            if self.stopping:
+                self.end_decoding()
+
+            async def watch():
+                try:
+                    while True:
+                        if (await req.receive()).get("type") == "http.disconnect":
+                            left.set()
+                            return
+                        await asyncio.sleep(0.05)
+                except Exception:  # (no receive channel: no watch)
+                    return
+            token, only, w = video.LEFT.set(left), video.COUNTS.set(counts), asyncio.ensure_future(watch())
+            try:
+                return await asyncio.to_thread(self.prompt, messages, *a, **k)  # (to_thread takes the context along)
+            finally:
+                self.decoding.discard(left)
+                video.LEFT.reset(token)
+                video.COUNTS.reset(only)
+                w.cancel()
+        if history.THREAD and history.new_text(messages) > history.MUCH_NEW:
+            return await asyncio.get_running_loop().run_in_executor(self.readers, partial(self.prompt, messages, *a, **k))
         return self.prompt(messages, *a, **k)
+
+    def known(self, messages):
+        """The messages with the kept objects for those that came before (core/history.py). Kept ones: as they are"""
+        hist = getattr(self, "history", None)
+        return messages if hist is None or not messages or messages[0].__class__ is history.Msg else hist.known(messages)
+
+    @contextlib.contextmanager
+    def asked(self, messages):
+        """known() for a request of the HTTP routes while its prompt is made. Refused or failed: nothing that it brought is kept (core/history.py forget); HTTP 503 and
+        a client that left: it may come again. Then accept(), or forget() if it is too long"""
+        hist = getattr(self, "history", None)
+        if hist is None or not messages:
+            yield messages
+            return
+        kept = hist.known(messages, wait=True)
+        try:
+            yield kept
+        except BaseException as ex:
+            if isinstance(ex, Exception) and getattr(ex, "status", 400) != 503:
+                hist.forget(kept)
+            else:
+                hist.accept(kept, history.LATER)
+            raise
+
+    def accept(self, kept, ok=history.ACCEPTED):
+        if getattr(self, "history", None) is not None:
+            self.history.accept(kept, ok)
+
+    def forget(self, kept):
+        if getattr(self, "history", None) is not None:
+            self.history.forget(kept)
 
     def prompt(self, messages, tools, kw, meta=None, track=False, guard_on=True, guard_think=True):
         """Returns (ids, affinity): affinity = hash of the system prompt, so the main agent and
@@ -591,46 +739,55 @@ class Generator:
         count): the main-thread tracker sees it (meta: the request's metadata, its session id). guard_think: a guarded
         turn may be generated with reasoning on (kw["enable_thinking"] is then set True: the caller's parser follows
         it; False for structured output, constrained from the first token)."""
-        info = None
+        self.asked_at = time.monotonic()
+        info, hist, ahead = None, getattr(self, "history", None), getattr(self, "heads", None) if track else None
+        if ahead is not None:
+            ahead.request()
+        messages = asked = Generator.known(self, messages)
         if track:
-            sys0 = "".join(str(m.get("content")) for m in messages[:1] if m.get("role") == "system")
-            aff0 = int.from_bytes(hashlib.blake2b(sys0.encode(), digest_size=8).digest(), "little")
             try:
-                info = self.agents.observe(messages, tools, meta, aff0)
+                info = self.agents.observe(messages, tools, meta, system_of(messages)[1])
             except Exception as ex:  # monitoring / priority only: never fail a request for it
                 print(f"agents: {ex!r}", flush=True)
         # (before the images are rewritten: without vision they become one fixed text, not a repeated result)
         guard = self.loop_check(messages, info) if track and guard_on else None
-        images = []
-        for m in messages:  # image parts in prompt order -> placeholders (+ their sources)
-            c = m.get("content")
-            if not isinstance(c, list):
-                continue
-            parts = []
-            for p in c:
-                if p.get("type") != "image":
-                    parts.append(p)
-                elif self.vision is not None:
+        images, again = [], set()  # again: those behind the last reply: a url among them is read, whether it is known or not
+        last = max((i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=-1)
+
+        def shown(m, new):  # image and video parts in prompt order -> placeholders (+ their sources)
+            if not isinstance(m.get("content"), list):
+                return m
+            before = len(images)
+            for p in m["content"]:
+                if p.get("type") == "video":
+                    if not getattr(self.vision, "video", False):
+                        raise no_video(p.get("_as", "video"), getattr(self.vision, "no_video", ""))
+                    images.append((p["_src"], p.get("fps"), p.get("max_frames")))
+                elif p.get("type") == "image" and self.vision is not None:
                     images.append(p["_src"])
-                    parts.append({"type": "image"})
-                else:
-                    parts.append({"type": "text", "text": "[image omitted: this server runs without vision]"})
-            m["content"] = parts
+            again.update(range(before, len(images)) if new else ())
+            return history.once(m, "shown", lambda: dict(m, content=[
+                {"type": "video"} if p.get("type") == "video" else p if p.get("type") != "image" else {"type": "image"} if self.vision is not None else
+                {"type": "text", "text": "[image omitted: this server runs without vision]"} for p in m["content"]]))
+        messages = [shown(m, i > last) for i, m in enumerate(messages)]
         plain, kw0 = messages, dict(kw)  # (a note that would not fit: the turn goes without it, below)
         if guard and self.args.loop_guard_note and not guard["human"]:  # the repeated results tell it it is looping
             messages, guard["note"] = loop_guard.add_note(messages, guard["turns"], guard["distinct"])
 
         def build(messages, tools, kw):
             messages = self.clean_history(messages, info, track)
-            if getattr(self.args, "sort_tools", 1):
-                tools = canonical_tools(tools)
             mk = getattr(self, "marks", None)
-            r_msgs, r_tools = (mk.protect_messages(messages), mk.protect(tools)) if mk is not None else (messages, tools)
+
+            def in_order():
+                t = canonical_tools(tools) if getattr(self.args, "sort_tools", 1) else tools
+                return t, mk.protect(t) if mk is not None else t
+            tools, r_tools = hist.of_tools(tools, in_order) if hist is not None else in_order()
+            r_msgs = mk.protect_messages(messages) if mk is not None else messages
             # the model's own render rules (formats/<format>.py render: efforts, thinking off, the loop guard's thinking turn)
             text = formats.of_profile(self.profile).render(self, r_msgs, r_tools, kw, guard, guard_think)
-            sys_txt = "".join(str(m.get("content")) for m in messages[:1] if m.get("role") == "system")
-            label = "main agent" if info is not None and info.main else agent_label(sys_txt, messages)
-            affinity = int.from_bytes(hashlib.blake2b(sys_txt.encode(), digest_size=8).digest(), "little")
+            sys_txt, affinity = system_of(messages)
+            label = "main agent" if info is not None and info.main else "chat" if not messages else history.once(
+                messages[0], "label", lambda: agent_label(sys_txt, messages), (next((m for m in messages if m.get("role") == "user"), None),))
             if env_str("QE_DUMP_PROMPTS"):
                 d = env_str("QE_DUMP_PROMPTS")
                 os.makedirs(d, exist_ok=True)
@@ -674,24 +831,32 @@ class Generator:
                         pass
             ids.label, ids.agent, ids.guard = label, info, guard
             if images:
-                from features.vision import VisionUnavailable, load_image_bytes
-                t0 = time.time()
+                from features.vision_input import VisionUnavailable, load_image_bytes
+                t0, films = time.time(), sum(isinstance(s, tuple) for s in images)
+                what = "image input" if not films else "video input" if films == len(images) else "image or video input"
                 try:
-                    raw[:] = raw or [load_image_bytes(s) for s in images]
-                    with self.vision_lock:
-                        exp, emb, rope3, delta = self.vision.expand(list(ids), raw)
+                    if getattr(self.vision, "parallel", False):  # [media] it knows its sources
+                        exp, emb, rope3, delta = self.vision.expand_sources(id_array(ids), images, again)
+                        again.clear()  # (rendered a second time: the same pictures)
+                    else:
+                        raw[:] = raw or [load_image_bytes(s) for s in images]
+                        with self.vision_lock:
+                            exp, emb, rope3, delta = self.vision.expand(list(ids), raw)
                 except InputError:
                     raise
                 except VisionUnavailable as ex:  # [i127-vision-oom] the encoder failed on the device and did not recover
-                    raise VisionDown(f"image input: {ex}") from ex
+                    raise VisionDown(f"{what}: {ex}") from ex
                 except Exception as ex:  # undecodable base64 / not an image / URL not reachable / placeholder mismatch
-                    raise InputError(f"image input: {ex}") from ex
+                    raise InputError(f"{what}: {ex}") from ex
                 hint, at, own = ids.hint, ids.at, ids.own
-                ids = Ids(exp)
+                ids = Ids(exp if isinstance(exp, list) else exp.tolist())
+                if not isinstance(exp, list):
+                    ids.keep(exp)
                 ids.hint, ids.mm, ids.label, ids.agent, ids.guard = hint, (emb, rope3, delta), label, info, guard
                 ids.at, ids.own = at, own
                 ids.img = (len(images), emb.shape[0])
-                print(f"{len(images)} image(s): {emb.shape[0]} tokens, encoded in {time.time() - t0:.2f}s", flush=True)
+                told = getattr(self.vision, "told", "")
+                print(f"{len(images)} image(s): {emb.shape[0]} tokens, encoded in {time.time() - t0:.2f}s{told and f' ({told})'}", flush=True)
             return ids
 
         ids = finish(ids, label)
@@ -705,6 +870,11 @@ class Generator:
             print(f"loop guard: the note would make the prompt {len(ids)} tokens, over the context: left out", flush=True)
             ids, label, affinity = build(plain, tools, kw)
             ids = finish(ids, label)
+        for m in asked:  # (history.new_text: until here the same messages in another request are as new as in this one)
+            if m.__class__ is history.Msg:
+                m.made["ready"] = (), True
+        if ahead is not None:
+            ahead.seen(ids)
         return ids, affinity
 
     def loop_check(self, messages, info):
@@ -876,7 +1046,8 @@ class Generator:
                     if b is None:
                         tags = re.compile("|".join(re.escape(unmark(x)) for x in mk.out.values()))
                         b = content(mk.restore(tags.sub(lambda m: mark(m.group()), escape_out(seg))))
-                    same = same_reply(content(Detok(self.tok, mk.out)._dec(list(r.ids)).rstrip("\ufffd")), b, tools)
+                    a = content(Detok(self.tok, mk.out)._dec(list(r.ids)).rstrip("\ufffd"))
+                    same = a is not None and b is not None and same_reply(a, b, tools)
                 r.same[k] = same
             if r.same[k]:
                 r.after.add(n)
@@ -898,7 +1069,7 @@ class Generator:
         kept = getattr(self, "kept_prompts", None)
         with self.seg_lock:
             sm = getattr(self, "seg_mark", "<|im_start|>")
-            cut = getattr(self, "seg_cut", None)
+            cut, opens = getattr(self, "seg_cut", None), getattr(self, "seg_opens", False)
             whole, used, at0 = text, None, 0
             h, h_end, own = hashlib.blake2b(digest_size=16) if cut else None, None, []
             if kept:  # the longest one this text starts with
@@ -922,11 +1093,13 @@ class Generator:
                     # the prompt's last part has no reply yet: cut in front of the reply, else the next turn, which has one,
                     # would tokenize the whole part (a file of 200K tokens: 0.26 s) a second time
                     # (marker texts of the request are sentinels here: what is found is the template's own)
-                    at = max((seg.rfind(c) + len(c) for c in cut if c in seg), default=0) if cut else 0
+                    # (opens: the cut is the head of an assistant turn right behind seg_mark; the turn's later messages have the same head)
+                    at = max((len(sm + c) for c in cut if i and part.startswith(c)) if opens else (seg.rfind(c) + len(c) for c in cut if c in seg), default=0) if cut else 0
                     if at:
                         yield seg[:at]
                     yield seg[at:]
             parts = list(segs())
+            Generator.read_ahead(self, parts, mk)
             for k, seg in enumerate(parts):
                 if pos == end:
                     n_end, h_end = len(ids), h.copy() if cut else None
@@ -953,7 +1126,7 @@ class Generator:
                         self.seg_cache[seg] = t = array.array("i", t)
                         self.seg_bytes += sys.getsizeof(seg) + 4 * len(t)
                 if t is None:
-                    t = array.array("i", mk.encode_segment(seg) if prot else self.tok.encode(seg, add_special_tokens=False).ids)
+                    t = array.array("i", mk.encode_segment(seg) if prot else text_ids(self.tok, seg))
                     self.seg_cache[seg] = t
                     self.seg_bytes += sys.getsizeof(seg) + 4 * len(t)
                     # (ten agents of 400K tokens are 4M: with the former limit of 2M every turn tokenized its whole
@@ -976,8 +1149,8 @@ class Generator:
                     if at in replies:
                         replies.move_to_end(at)
             if kept is not None:
-                if used is not None:
-                    kept.remove(used)
+                if used is not None:  # (gone already: another prompt went on from it while read_ahead had let go of the lock)
+                    kept[:] = [k for k in kept if k is not used]
                 # (the lists themselves with the number of ids that belong to the text: nobody changes a prompt's ids)
                 kept += [(whole[:end], ids, arr, ids.hint, n_end, h_end)] if n_end and end > at0 else [used] if used is not None else []
                 del kept[:-PROMPTS_KEPT]
@@ -985,6 +1158,32 @@ class Generator:
                     del kept[0]
         ids.keep(arr)
         return ids
+
+    def read_ahead(self, parts, mk):
+        """Called by encode() with seg_lock held. Much new text (a file, a conversation that comes for the first time) is tokenized
+        with the lock let go: the scheduler takes it at the end of every reply, and all replies would wait. All pieces in one batch,
+        on several cores and without the GIL (text_ids)."""
+        if not history.THREAD or sum(map(len, parts)) < LONG_TEXT or not hasattr(self.tok, "encode_batch_fast"):
+            return
+        new = [s for s in dict.fromkeys(parts) if s and s not in self.seg_cache]
+        if self.gen_turns:  # (encode() takes the model's own tokens for its replies: the tokenizer's must not stand in seg_cache in front of them)
+            new = [s for s in new if not s.startswith("<|im_start|>assistant") or turn_key(mk.restore(s) if mk is not None and SENT in s else s) not in self.gen_turns]
+        if sum(map(len, new)) < LONG_TEXT:
+            return
+        self.seg_lock.release()
+        try:
+            text = [s for s in new if mk is None or SENT not in s]
+            made = {s: array.array("i", e.ids) for s, e in zip(text, self.tok.encode_batch_fast(text, add_special_tokens=False))}
+            made.update((s, array.array("i", mk.encode_segment(s))) for s in new if s not in made)
+        finally:
+            self.seg_lock.acquire()
+        for s, t in made.items():
+            if s not in self.seg_cache:
+                self.seg_cache[s] = t
+                self.seg_bytes += sys.getsizeof(s) + 4 * len(t)
+        while self.seg_bytes > SEG_BYTES and len(self.seg_cache) > len(made):
+            s, t = self.seg_cache.popitem(last=False)
+            self.seg_bytes -= sys.getsizeof(s) + 4 * len(t)
 
     def remember(self, affinity, prompt, out):
         with self.seg_lock:
@@ -1221,6 +1420,13 @@ class Generator:
             j.fail(Cancelled("cancelled while queued"))
             self.cancel_note(j, "queued")
 
+    def end_decoding(self):
+        """The server ends: a video that is being decoded (up to video.MAX_S) ends between two frames, HTTP 503"""
+        from features.vision_input import VisionUnavailable
+        for left in list(self.decoding):
+            left.why = VisionUnavailable("server is shutting down")
+            left.set()
+
     def stop_requests(self):
         """Shutdown (SIGTERM / SIGINT, before uvicorn waits for the open streams): queued requests fail now, prompts
         being prefilled at the scheduler's next pass, generating ones at their next step; each ends with an error
@@ -1233,6 +1439,7 @@ class Generator:
             for j in q:
                 j.fail(SequenceFault("server is shutting down"))
             self.cv.notify()
+        self.end_decoding()
         if q:
             print(f"shutdown: {len(q)} queued requests ended", flush=True)
 
@@ -1270,7 +1477,7 @@ class Generator:
             # (rel160: Inkling too: its C API is the gpt-oss port and logs "the reply ends with finish_reason length", but
             # the server answered HTTP 500, 1.6.0 stress gate)
             if msg and (getattr(self.profile, "is_gptoss", False) or getattr(self.profile, "is_inkling", False) or
-                        getattr(self.profile, "is_mistral5", False)) \
+                        getattr(self.profile, "is_mistral5", False) or getattr(self.profile, "is_glimmer", False)) \
                     and msg.startswith("KV pool full"):
                 # [gptoss-rel1-full] no room for the reply to grow (or its context is full): the reply ends as at
                 # max_tokens (finish_reason length), not with an error; the engine keeps the conversation's rows
@@ -1297,6 +1504,7 @@ class Generator:
         ts = time.time()
         self.beat("step")
         toks = e.step()
+        self.in_start = False
         if not toks:
             self.cur_slot = -1
         tr("step", ts, 1, len(toks))
@@ -1376,7 +1584,8 @@ class Generator:
         decode_until = 0.0  # while another prompt is prefilled, decode steps run until this time
         # --prefill-turns slices (DSV4's profile default, dsv4_app's policy): after a prompt chunk every decoding request
         # gets one slice of --slice-passes passes before the next chunk, instead of the --prefill-share time split
-        turns = getattr(self.args, "prefill_turns", "time") == "slices"
+        turns = getattr(self.args, "prefill_turns", "time") in ("slices", "rounds")
+        rounds = getattr(self.args, "prefill_turns", "time") == "rounds"  # [gl15-tg-prompt] so many engine calls for all replies together
         dec_left = 0
         bg_done = True  # idle archiving has nothing left (reset only when a request ends without a decode step; else the idle persist)
         # [ink-ctx-arch] Inkling, [gptoss-rearm] gpt-oss: re-armed after every finished reply too (their archive is host RAM
@@ -1417,7 +1626,7 @@ class Generator:
             if self.retry_q:  # refused starts back to the queue (in order): a sequence or prefill ended since the
                 # refusal (retry_gen), the backoff ran out, or nothing runs any more (the last try decides)
                 tn = time.monotonic()
-                idle = not active and not prefills
+                idle = not active and not prefills and not self.tower_on
                 with self.cv:
                     keep = []
                     for r in self.retry_q:
@@ -1437,6 +1646,13 @@ class Generator:
                     e.mem_guard()
                 except Exception:
                     pass
+                self.tower_look()
+            if self.tower_on:  # [gl15-video-cards] images wait in the engine's tower and no prompt waits for them yet: a slice of its work behind the steps so far
+                self.tower_on = False  # (first: a hand-over during the call sets it again)
+                if self.tower_slice():
+                    self.tower_on = True
+                    if not active and not prefills:
+                        time.sleep(0.001)  # (nothing else to do: the slice computes)
             if not active or time.time() - last_snap > 0.5:  # monitoring: KV pool / archives
                 try:
                     pi = e.pool_info()
@@ -1445,9 +1661,11 @@ class Generator:
                     pass
                 last_snap = time.time()
             lp.mark("memsnap")
+            if not active and not prefills:  # [gl15-srv-img] idle: nothing here keeps the last request (its images stay held with it)
+                cur = admit = j = r = long_ = order = ready = finished = others = q0 = None  # noqa: F841
             ctrl = []
             with self.cv:
-                while not self.queue and not active and not self.ctrl and not prefills and not parked:
+                while not self.queue and not active and not self.ctrl and not prefills and not parked and not self.tower_on:
                     self.beat("idle")
                     if self.retry_q:  # (released at the top of the loop when idle)
                         break
@@ -1506,6 +1724,7 @@ class Generator:
                         last_mg = time.time()
                         self.cv.release()
                         try:
+                            self.tower_look()
                             e.mem_guard()
                             tick = getattr(e, "idle_tick", None)  # [dsv4-rel8-giveback] (DSV4) only here: never while queued
                             if tick is not None and not self.queue and not self.ctrl:
@@ -1613,7 +1832,7 @@ class Generator:
                     if i is not None:
                         admit = self.queue.pop(i)
                         long_ = max(prefills, key=lambda j: len(j.ids) - max(0, e.prefill_pos(j.slot))) if prefills else None
-                        if long_ is not None and not getattr(admit, "n_refused", 0) and \
+                        if long_ is not None and not getattr(admit, "n_refused", 0) and not getattr(admit, "asked_soon", False) and \
                                 (not adm.multi or len(long_.ids) - max(0, e.prefill_pos(long_.slot)) +
                                  admit.est > adm.join_cap()):  # a cut-in on the long prompt in progress (once per request)
                             if not any(j is not long_ for j in prefills):
@@ -1629,6 +1848,7 @@ class Generator:
                 try:
                     tb = time.time()
                     self.beat("start")
+                    self.in_start = True
                     self.starting = admit  # (the hang monitor fails it too: out of the queue, not in prefills yet)
                     admit.begin_start()
                     self.starting = None
@@ -1641,7 +1861,8 @@ class Generator:
                 except Exception as ex:
                     # a prompt refused after the engine's checks of its input may have switched the engine's current
                     # slot: the next single-sequence step must resume its own slot first
-                    if not (isinstance(ex, StartRefused) and ex.code != StartRefused.NO_ROOM):
+                    soon = isinstance(ex, StartRefused) and ex.code == StartRefused.SOON  # [m5-pin-slices] no refusal, it comes again at once
+                    if soon or not (isinstance(ex, StartRefused) and ex.code != StartRefused.NO_ROOM):
                         self.cur_slot = -1
                     self.starting = None
                     # admitted (can_admit said yes) but the start found no room, e.g. a donor conversation that is
@@ -1649,13 +1870,21 @@ class Generator:
                     # Only a refusal that can go away (no room, prompts in flight) and only while something runs (idle,
                     # nothing can change: the refusal is final); bad input / too long fail at once with their message
                     t_ref = getattr(admit, "t_refused", None) or time.monotonic()
-                    # (a disk cache read ends by itself, also with nothing running)
-                    retry = isinstance(ex, StartRefused) and ex.retry and (active or prefills or ex.code == StartRefused.DISK) and not self.stopping
-                    if retry and time.monotonic() - t_ref < START_RETRY_S:
-                        admit.t_refused = t_ref
-                        admit.n_refused = getattr(admit, "n_refused", 0) + 1
+                    # (a disk cache read ends by itself, also with nothing running; so does a pass of the image tower, which works in free pages of the pool
+                    # and gives them back when a start has asked for them [gl15-video-cards]: for 1.5 s, so the next try comes before that, beside replies too)
+                    if isinstance(ex, StartRefused) and ex.code == StartRefused.NO_ROOM:
+                        self.tower_look()
+                    tower = self.tower_on
+                    retry = isinstance(ex, StartRefused) and ex.retry and (active or prefills or soon or tower or ex.code == StartRefused.DISK) and not self.stopping
+                    if retry and (soon or time.monotonic() - t_ref < START_RETRY_S):
                         admit.slot = -1
-                        if admit.n_refused == 1:  # logged once per request
+                        admit.asked_soon = soon or getattr(admit, "asked_soon", False)
+                        if not soon:
+                            admit.t_refused = t_ref
+                            admit.n_refused = getattr(admit, "n_refused", 0) + 1
+                        elif not active and not prefills:
+                            time.sleep(0.02)  # (the others ended meanwhile: it is asked again in the next round, no hot spin)
+                        if not soon and admit.n_refused == 1:  # logged once per request
                             try:
                                 pi = e.pool_info(convs=False)
                                 busy = sum(1 for x in pi["slots"] if x["active"])
@@ -1665,7 +1894,7 @@ class Generator:
                             print(f"[sched] start of {len(admit.ids)} tokens refused after admission ({ex}; {note}): "
                                   f"requeued until a running sequence finishes (at most {START_RETRY_S:.0f} s)", flush=True)
                         # back when a sequence or prefill ends (retry_gen), else after a backoff of 0.5 .. 4 s
-                        back = min(4.0, 0.5 * 2 ** (admit.n_refused - 1))
+                        back = SOON_S if soon else (0.5 if active or prefills else 0.05) if tower else min(4.0, 0.5 * 2 ** (admit.n_refused - 1))
                         self.retry_q.append((time.monotonic() + back, admit, self.retry_gen))
                     else:
                         if getattr(admit, "n_refused", 0):
@@ -1726,6 +1955,7 @@ class Generator:
                         tc = time.time()
                         ready = None
                         self.beat("prefill", self.call_limit("prefill"))  # (DSV4: a whole prompt is one call)
+                        self.in_start = True
                         if adm.multi and len(prefills) >= 2:  # one batch over the prompts in flight
                             order = adm.batch_order(tc, prefills, budget)
                             slots = [j.slot for j in order]
@@ -1736,6 +1966,15 @@ class Generator:
                                 self.cur_slot = -1  # a piece prefilled alone binds its own slot: the next step resumes
                                 tr("prefill_multi", tc, len(order))
                                 finished = [j for j in order if j.slot in ready]
+                                # [gl15-srv-multi] prompts the engine gave up in this call end alone, the others go on
+                                for slot, ex in (getattr(e, "multi_failed", None) or {}).items():
+                                    j = next(x for x in order if x.slot == slot)
+                                    order.remove(j)
+                                    prefills.remove(j)
+                                    if isinstance(ex, ImagesFailed) and self.vision is not None:
+                                        self.vision.failed(str(ex))
+                                    j.fail(ex)
+                                    self.retry_gen += 1  # (a slot freed: refused starts try again)
                                 self.sched["multi_batches"] = self.sched.get("multi_batches", 0) + 1
                             else:
                                 cur = order[0]  # no shared batch (layout, image rows ...): the first one alone
@@ -1759,7 +1998,9 @@ class Generator:
                         else:
                             decode_until = time.time() + (tc * share / (1 - share) if 0 < share < 1 else 0)
                         if turns and share > 0:  # (busy, chunked)
-                            dec_left = max(1, int(getattr(self.args, "slice_passes", 16))) * sum(1 for j in active if not j.finished)
+                            # (rounds: the step of this very pass of the loop is the first one)
+                            dec_left = (max(1, int(getattr(self.args, "prompt_rounds", 1))) - 1 if rounds else
+                                        max(1, int(getattr(self.args, "slice_passes", 16))) * sum(1 for j in active if not j.finished))
                     if finished:
                         self.retry_gen += 1  # a prefill ended (in-flight limit, donor done)
                     for cur in finished:
@@ -1807,7 +2048,10 @@ class Generator:
                     self.retry_gen += 1
                     self.cur_slot = -1  # (as above: the engine's bound slot is unknown after a failed prefill)
                     read_rate.given_up()
-                    for j in list(prefills) if adm.multi and len(prefills) >= 2 else [cur]:
+                    if isinstance(ex, ImagesFailed) and self.vision is not None:
+                        self.vision.failed(str(ex))
+                    # (a SequenceFault here is prefill_more's: the engine refused this one prompt, the others in flight are sound)
+                    for j in list(prefills) if adm.multi and len(prefills) >= 2 and not isinstance(ex, SequenceFault) else [cur]:
                         j.fail(ex)
                         prefills.remove(j)
             n_active = len(active)
@@ -1875,6 +2119,7 @@ class Generator:
                     lp.mark("pre")
                     fc = j.tc is not None and j.tc.active()  # [forced-batch] time of the calls with a forced close in flight
                     toks = e.step()
+                    self.in_start = False
                     lp.mark("call")
                     if fc:
                         self.forced_close_time(time.time() - ts)
@@ -1909,6 +2154,7 @@ class Generator:
                     lp.mark("pre")
                     fc = any(j.tc is not None and j.tc.active() for j in others)
                     res = e.step_batch([j.slot for j in others])
+                    self.in_start = False
                     lp.mark("call")
                     if fc:
                         self.forced_close_time(time.time() - ts)
@@ -1941,14 +2187,14 @@ class Generator:
             lp.mark("done")
             if len(active) < n_active:
                 self.retry_gen += 1  # room may have freed: refused starts try again
-                if ink_rearm:  # [ink-ctx-arch] / [gptoss-rearm] a finished reply goes to host RAM while the server idles (no disk files)
+                if ink_rearm:  # [ink-ctx-arch] / [gptoss-rearm], Glimmer: a finished reply goes to host RAM while the server idles (no disk files)
                     bg_done = False
 
 
 def bg_rearm_after_reply(profile, env, args=None):
-    """[ink-ctx-arch] idle archiving re-armed after every finished reply: Inkling and ([gptoss-rearm]) gpt-oss (their
+    """[ink-ctx-arch] idle archiving re-armed after every finished reply: Inkling, ([gptoss-rearm]) gpt-oss and Glimmer (their
     archive is host RAM only; the 27B / Flash-Next / GLM / DSV4 keep the 1.3.5 rule: re-arm only after a reply without
-    decode steps). Off-switches: INK_BG_REARM=0 (Inkling), GPTOSS_BG_REARM=0 (gpt-oss); 0 / false / off / no
+    decode steps). Off-switches: INK_BG_REARM=0 (Inkling), GPTOSS_BG_REARM=0 (gpt-oss), GLIMMER_BG_REARM=0; 0 / false / off / no
     (any case) mean off ([gptoss-rearm] review L3).
     [disk-eager] the 27B and Flash-Next with --disk-cache and the opt-in --disk-eager: re-armed too, so the idle archiver
     copies the conversation after each reply and its file is written right away (the 27B writes a file whenever an
@@ -1960,6 +2206,8 @@ def bg_rearm_after_reply(profile, env, args=None):
         key = "INK_BG_REARM"
     elif getattr(profile, "is_gptoss", False):
         key = "GPTOSS_BG_REARM"
+    elif getattr(profile, "is_glimmer", False):
+        key = "GLIMMER_BG_REARM"
     else:
         return False
     return (env.get(key) or "1").strip().lower() not in ("0", "false", "off", "no")

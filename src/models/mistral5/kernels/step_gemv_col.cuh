@@ -65,6 +65,9 @@ template <int FMT, int K, int NW> struct Col {
         const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, ng = p.rows / 128, rg = blk % ng, part = blk / ng, g = lane >> 2, q = lane & 3;
         if (warp >= NW) return;
         const int nu = (p.nb + K - 1) / K, u0 = p.ids ? 0 : part * NW, u1 = p.ids ? nu : min(nu, u0 + NW);
+#ifdef M5_XTAB_ON
+        if constexpr (FMT == F4) if (p.ids && p.ids[row * ISS + part] & XL_SKIP) return;   // a lane use (moe_tab.cuh): the processor stores this expert's part of the row
+#endif
         const char* wb = p.w + (p.ids ? (u64)p.ids[row * ISS + part] * p.estride : 0);
         const bf16* xb = p.x + row * p.xr + (p.ids ? part * p.xstride / 2 : 0);
         float s[4] = {0.f, 0.f, 0.f, 0.f};
@@ -84,6 +87,8 @@ template <int FMT, int K, int NW> struct Col {
 #pragma unroll
             for (int j = 0; j < K; j++) {
                 float v = k0 + j < p.nb ? lo(x[j * 32 + lane]) : 0.f;
+                if constexpr (GRID14 && FMT == F4) v = on14(v, grid14(wmax(fabsf(v))));   // (step_gemv.cuh; a branch at compile time: the other builds keep their text)
+                else
                 if (FMT == F8 && p.fq) v = fpe(v, fp8_grid(wmax(fabsf(v))));
                 const unsigned on = __ballot_sync(0xffffffffu, v != 0.f);
                 if (v != 0.f) ls[n + __popc(on & ((1u << lane) - 1u))] = h16(v) | (unsigned)(j * 32 + lane) << 16;
@@ -132,5 +137,6 @@ template <int FMT, int K, int NW> struct Col {
         ((float*)p.y)[row * p.yr + part * (p.ids ? LAT : RS) + rg * 128 + threadIdx.x] = t;
     }
 };
-using W2Shared = Col<F8, 2, 6>;                          // 43 pieces, launches of 192 threads
+using W2Shared = Col<F8, 2, 6>;
+                          // 43 pieces, launches of 192 threads
 using W2Dense = Col<F8, 4, 8>;                           // 128 pieces, 256 threads

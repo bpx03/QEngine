@@ -1,10 +1,10 @@
 {
   "schema": 1,
-  "updated": "2026-12-21",
+  "updated": "2026-12-22",
   "_doc": [
     "Model list of the QEngine panel. Update it per release (the panel reads it at start).",
     "Each model: hfRepo + folder (the folder name inside the models folder; for the Windows engines it must match",
-    "the names launcher/qengine.ps1 uses: MODEL_Q4 / MODEL_FN / MODEL_27 / MODEL_M5), launcherKey (which launcher model slot the",
+    "the names launcher/qengine.ps1 uses: MODEL_Q4 / MODEL_FN / MODEL_27 / MODEL_M5 / MODEL_GL), launcherKey (which launcher model slot the",
     "folder fills; models sharing a key are variants, the user picks one), windows (false: not in the Windows package).",
     "setups: in order of preference; the first one this machine meets is the one shown. cards = number of NVIDIA cards,",
     "minVramGB = per card (a card that drives a display counts 1.5 GB less), minRamGB = refuse below, recRamGB = warn",
@@ -18,7 +18,8 @@
     "The panel shows first the setup that uses as many cards as this machine has, the others under 'Also'.",
     "aliases: other folder names the model may already have (the docs' --local-dir names); the repo's own name is always",
     "accepted too. A folder counts as the model by its files (config.json, or params.json + tekken.json, with safetensors, or GGUF); downloads go to folder.",
-    "revision (optional): the Hugging Face revision the engine was tested with; downloads take it, and a newer one is offered as an update only once this list names it."
+    "revision (optional): the Hugging Face revision the engine was tested with; downloads take it, and a newer one is offered as an update only once this list names it.",
+    "with (optional): repositories that belong to the model (a drafter); they are downloaded and deleted with it, into <folder><suffix> beside its folder. sizeGB counts them."
   ],
   "minCuda": "13.1",
   "driverUrl": "https://www.nvidia.com/en-us/drivers/",
@@ -575,6 +576,68 @@
           "prefill10k": null,
           "speedSource": null,
           "note": "Experimental: not yet run on a computer with four cards. On 16 GB cards the conversation memory is in RAM."
+        }
+      ]
+    },
+    {
+      "id": "muse-glimmer-1.5",
+      "name": "Muse Glimmer 1.5 30B",
+      "variant": "Meta's INT4 and its assistant",
+      "summary": "Dense 30B model from Meta with reasoning, tools, images and long context. Runs on one card with 24 GB, or on two or three with 16 GB or more.",
+      "hfRepo": "meta-models/Muse-Glimmer-1.5-30B-INT4",
+      "revision": "a40eef960bfbb0afd41ced4ba1fc168f46d968bf",
+      "with": [
+        {
+          "hfRepo": "meta-models/Muse-Glimmer-1.5-30B-INT4-assistant",
+          "revision": "1966a87abdb368b106ae19d1382667ecf6d0b928",
+          "suffix": "-assistant"
+        }
+      ],
+      "folder": "Muse-Glimmer-1.5-30B-INT4",
+      "launcherKey": "MODEL_GL",
+      "sizeGB": 17.8,
+      "windows": true,
+      "rank": 7,
+      "docs": "https://github.com/bpx03/QEngine/blob/main/docs/models/muse-glimmer-1.5.md",
+      "setups": [
+        {
+          "cards": 3,
+          "minVramGB": 14,
+          "minRamGB": 32,
+          "recRamGB": 64,
+          "profile": "qe-gl-3c-262k",
+          "label": "3 cards, 262K context",
+          "experimental": true,
+          "decode": null,
+          "prefill10k": null,
+          "speedSource": null,
+          "note": "Experimental: not yet run on Windows."
+        },
+        {
+          "cards": 2,
+          "minVramGB": 14,
+          "minRamGB": 32,
+          "recRamGB": 64,
+          "profile": "qe-gl-2c-262k",
+          "label": "2 cards from 16 GB, 262K context",
+          "experimental": true,
+          "decode": null,
+          "prefill10k": null,
+          "speedSource": null,
+          "note": "Experimental: not yet run on Windows. On 16 GB cards long prompts are read in smaller pieces, so they take longer."
+        },
+        {
+          "cards": 1,
+          "minVramGB": 22,
+          "minRamGB": 32,
+          "recRamGB": 64,
+          "profile": "qe-gl-262k",
+          "label": "1 card, 262K context",
+          "experimental": true,
+          "decode": null,
+          "prefill10k": null,
+          "speedSource": null,
+          "note": "Experimental: not yet run on Windows."
         }
       ]
     },

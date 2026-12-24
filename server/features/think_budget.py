@@ -47,7 +47,8 @@ LOOP_WRAP = "I notice I am repeating myself, so I will stop thinking here and gi
 MIN_ANSWER = 16  # room below this after the full wrap-up: only the bare close `\n</think>\n\n`
 # [think-close-step] tokens before a forced close is due from which the reply's engine limit (set_limit) is held at the
 # due point, so no step (MTP / DFlash2 / lookup drafts) runs past it and the close lands at the exact count; above the
-# most tokens one step emits (27B lookup 13, Flash-Next lookup 17) and below near()'s margin (64: no step queued ahead)
+# most tokens one step emits (27B lookup 13, Flash-Next lookup 17) and below near()'s margin (64: no step queued ahead).
+# An engine with longer steps says so (qe_step_tokens, Glimmer: 64; it queues nothing ahead)
 APPROACH = 32
 # [forced-batch] QE_FORCED_CLOSE_BATCH (default 1, all platforms): the forced close goes to the engine as a fixed token
 # sequence (qe_force) where it has the call: batched steps keep the slot in the batch (all-accepted drafts, CUDA graphs,
@@ -489,6 +490,7 @@ class ThinkControl:
         self.n = 0              # thinking tokens so far (the forced wrap-up included)
         self.forced = None      # why the thinking was closed by the server: "budget" / "max_tokens"
         self.fz, self.fi = None, 0  # forced tokens in flight, how many emitted
+        self.then = None        # makes the constraint behind the close (Glimmer), None: decodes freely
         self.n_forced = 0       # forced tokens emitted
         self.capped = False     # the engine limit is held at the due point (APPROACH); restored for the close / after
         self.failed = None      # the engine emitted something else than a forced token (should not happen)
@@ -562,6 +564,10 @@ class ThinkControl:
                     if self.failed:
                         e.force(j.slot, [])
                     return
+                if self.then is not None and not self.failed:
+                    from features.grammar import Constraint
+                    j.constrain_by(Constraint(self.then(), sorted(j.gen.eos)))
+                    return
                 if getattr(j, "grammar", None) is not None:
                     # a tool_choice constraint (server/tool_choice.py) under the close: it stays, and its masks /
                     # drafts for the next step are the ones Job.feed planned just before this call; DSV4: its
@@ -600,14 +606,18 @@ class ThinkControl:
                 e.set_limit(j.slot, 1)  # one token per step until the character is complete
             return
         p = "" if text.endswith("\n\n") else "\n" if text.endswith("\n") else "\n\n"  # a blank line before it
-        wrap = getattr(self.ti, "wrap_loop", self.ti.wrap) if why == "loop" else self.ti.wrap
-        seq = wrap[p] if room >= len(wrap[p]) + MIN_ANSWER else self.ti.bare[p]
+        ti = self.ti.close_for(j) if hasattr(self.ti, "close_for") else self.ti  # (Glimmer: what a close opens depends on the request)
+        wrap = getattr(ti, "wrap_loop", ti.wrap) if why == "loop" else ti.wrap
+        seq = wrap[p] if room >= len(wrap[p]) + MIN_ANSWER else ti.bare[p]
         self._uncap(room)  # the close's tokens (or, without room for them, the rest of the reply) under the reply's limit
         if room < len(seq) + 1:  # not even the bare close and one answer token fit: max_tokens ends the reply
             if why == "loop":
                 self.cyc = None  # (room only shrinks: the guard is done for this reply, near() lets decode-ahead resume)
             return
+        if getattr(j, "guide", None) is not None:  # [gl15-srv-guide] the message body so far ran without masks
+            j.guide_off()
         self.forced, self.fz, self.fi = why, list(seq), 0
+        self.then = getattr(ti, "then", None)  # a constraint takes over behind the close
         if why == "loop":
             c = self.cyc.hit
             rid = str(getattr(j, "p", {}).get("rid") or "-").encode("ascii", "backslashreplace").decode("ascii")
@@ -617,7 +627,8 @@ class ThinkControl:
                       f"a row after {self.n} thinking tokens; thinking closed ({len(seq)} forced tokens)", flush=True)
             except Exception:
                 pass
-        if (FORCE_ENGINE and getattr(j, "grammar", None) is None and j.lp is None and hasattr(e, "force")
+        if (FORCE_ENGINE and getattr(j, "grammar", None) is None and self.then is None
+                and j.lp is None and hasattr(e, "force")
                 and e.has("qe_force") and e.force(j.slot, self.fz)):
             self.eng = True
             return
@@ -628,7 +639,7 @@ class ThinkControl:
         self._plan()
 
     def _cap(self, room):
-        """Not due yet: within APPROACH tokens of the due point, hold the reply's engine limit at it (a step then
+        """Not due yet: within APPROACH tokens (or the engine's longest step) of the due point, hold the reply's engine limit at it (a step then
         verifies at most the drafts that end there), so the close comes at the exact budget / answer-tail count
         whatever the drafts. Drafts are only clamped, nothing is constrained: the step layout elsewhere is unchanged."""
         left = []
@@ -636,7 +647,7 @@ class ThinkControl:
             left.append(self.budget - self.n)
         if self.tail:
             left.append(room - self.ti.wrap_max - self.tail)
-        if not left or min(left) > APPROACH:
+        if not left or min(left) > max(APPROACH, getattr(self.job.gen.engine, "step_most", 0)):
             return
         self.capped = True
         self.job.gen.engine.set_limit(self.job.slot, max(1, min(min(left), room)))

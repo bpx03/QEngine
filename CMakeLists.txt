@@ -233,9 +233,10 @@ if(WIN32)  # [win] the C API of the DLLs exported (a shared object exports every
 endif()
 
 # [win] Mistral 5 Nano: qmistral5.dll (3 cards), qmistral5_2.dll, qmistral5_4.dll (2, 4 cards), its own flags in its directory scope (no fast
-# math); not in `all`. Linux builds it with src/models/mistral5/build.sh
+# math); Muse Glimmer 1.5: qglimmer.dll. Not in `all`. Linux builds them with src/models/<model>/build.sh
 if(WIN32)
   add_subdirectory(src/models/mistral5)
+  add_subdirectory(src/models/glimmer)
 endif()
 
 # DeepSeek-V4.1-Flash engine (dsv4_run, libqdsv4.so): its own flags (sm_86, no fast math) in its directory scope;
@@ -250,7 +251,8 @@ enable_testing()
 foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_order_unit pool_order_unit slot_policy_unit kv_disk_unit disk_eager_unit qfn_pp_plan_unit load_drop_unit host_pressure_unit w4_layout_unit
           env_unit graph_oom_unit guard_rule_unit host_budget_unit kv_evict_unit q8_layout_unit disk_tier_plan_unit disk_tier_ram_unit
           ngram_rowcache_unit lk_budget_unit ring_fuzz_unit gemm_tune_key_unit ec_seed_unit qtypes_unit kv_place_unit smem_limit_unit
-          dsv4_vguard_unit dsv4_plan_unit mistral5_layout_unit lookup_host_unit mistral5_lookup_unit mistral5_jobs_summary_unit mistral5_pin_plan_unit mistral5_start_plan_unit mtp_k_unit)
+          dsv4_vguard_unit dsv4_plan_unit mistral5_layout_unit lookup_host_unit mistral5_lookup_unit mistral5_jobs_summary_unit mistral5_pin_plan_unit mistral5_start_plan_unit mistral5_links_unit mistral5_own_plan_unit mtp_k_unit
+          glimmer_pool_unit glimmer_order_unit glimmer_cards_unit glimmer_store_unit glimmer_vision_unit glimmer_basis_unit glimmer_exit_unit glimmer_together_unit glimmer_stream_unit)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.cpp)  # the Docker build stage has no tests/
     add_executable(${t} tests/${t}.cpp)
     target_include_directories(${t} PRIVATE src)
@@ -258,18 +260,65 @@ foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_ord
     if(t STREQUAL load_drop_unit OR t STREQUAL w4_layout_unit)
       target_sources(${t} PRIVATE src/common/load_safetensors.cpp)
     endif()
+    if(t STREQUAL glimmer_store_unit)  # the conversations of Muse Glimmer over a mock engine
+      target_sources(${t} PRIVATE src/models/glimmer/capi_srv.cpp)
+    endif()
+    if(t STREQUAL glimmer_basis_unit)  # the basis of its drafts' screen
+      target_sources(${t} PRIVATE src/models/glimmer/drafter_basis.cpp)
+    endif()
     # ([disk-tier-r45fix] review N7: the disk-tier units start std::threads too)
     # ([q4-two-small-r2fix] qfn_pp_plan_unit: the two-rank gate rows; [q4-two-small-r3] disk_tier_plan_unit: the ranks' meeting)
     if(t STREQUAL kv_disk_unit OR t STREQUAL drv_gate_unit OR t STREQUAL host_pressure_unit OR t STREQUAL disk_tier_ram_unit OR
-       t STREQUAL ngram_rowcache_unit OR t STREQUAL qfn_pp_plan_unit OR t STREQUAL disk_tier_plan_unit OR t STREQUAL mistral5_pin_plan_unit)
+       t STREQUAL ngram_rowcache_unit OR t STREQUAL qfn_pp_plan_unit OR t STREQUAL disk_tier_plan_unit OR t STREQUAL mistral5_pin_plan_unit OR
+       t STREQUAL glimmer_store_unit OR t STREQUAL glimmer_cards_unit OR t STREQUAL glimmer_vision_unit OR t STREQUAL glimmer_exit_unit)
       find_package(Threads REQUIRED)
       target_link_libraries(${t} PRIVATE Threads::Threads)
     endif()
   endif()
 endforeach()
+# the prompt products of Muse Glimmer, the kernel's own source as fibers on the CPU, with a race check (tests/cuda_host): g++ on x86-64 only
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/glimmer_chunk_host.cpp AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT WIN32)
+  find_package(Threads REQUIRED)
+  add_executable(glimmer_chunk_host tests/glimmer_chunk_host.cpp)
+  target_include_directories(glimmer_chunk_host PRIVATE tests/cuda_host)
+  target_compile_options(glimmer_chunk_host PRIVATE -O1 -g -w -fno-pie -mf16c -mfma -ffp-contract=off -fsanitize=kernel-address "SHELL:--param asan-instrumentation-with-call-threshold=0"
+                         "SHELL:--param asan-stack=0" "SHELL:--param asan-globals=0")
+  target_link_options(glimmer_chunk_host PRIVATE -no-pie)
+  target_link_libraries(glimmer_chunk_host PRIVATE Threads::Threads)
+  add_test(NAME glimmer_chunk_host COMMAND glimmer_chunk_host)
+endif()
+# its attention, the same way
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/glimmer_att_host.cpp AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT WIN32)
+  add_executable(glimmer_att_host tests/glimmer_att_host.cpp)
+  target_include_directories(glimmer_att_host PRIVATE tests/cuda_host)
+  target_compile_options(glimmer_att_host PRIVATE -O2 -g -w -fno-pie -mf16c -mfma -ffp-contract=off -fsanitize=kernel-address "SHELL:--param asan-instrumentation-with-call-threshold=0"
+                         "SHELL:--param asan-stack=0" "SHELL:--param asan-globals=0")
+  target_link_options(glimmer_att_host PRIVATE -no-pie)
+  find_package(Threads REQUIRED)
+  target_link_libraries(glimmer_att_host PRIVATE Threads::Threads)
+  add_test(NAME glimmer_att_host COMMAND glimmer_att_host)
+endif()
+# the window attention of small rounds (k_winzero with its plan) against that attention, the same way
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/glimmer_winzero_host.cpp AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT WIN32)
+  add_executable(glimmer_winzero_host tests/glimmer_winzero_host.cpp)
+  target_include_directories(glimmer_winzero_host PRIVATE tests/cuda_host)
+  target_compile_options(glimmer_winzero_host PRIVATE -O2 -g -w -fno-pie -mf16c -mfma -ffp-contract=off -fsanitize=kernel-address "SHELL:--param asan-instrumentation-with-call-threshold=0"
+                         "SHELL:--param asan-stack=0" "SHELL:--param asan-globals=0")
+  target_link_options(glimmer_winzero_host PRIVATE -no-pie)
+  find_package(Threads REQUIRED)
+  target_link_libraries(glimmer_winzero_host PRIVATE Threads::Threads)
+  add_test(NAME glimmer_winzero_host COMMAND glimmer_winzero_host)
+endif()
+# P2P or host memory for the Mistral 5 prompts: the file of the start-up cache (comm_cache.h needs the CUDA headers and runtime library, the test no card) [m5-link-choice]
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_links_cache_unit.cpp AND NOT WIN32)
+  add_executable(mistral5_links_cache_unit tests/mistral5_links_cache_unit.cpp)
+  target_include_directories(mistral5_links_cache_unit PRIVATE src)
+  target_link_libraries(mistral5_links_cache_unit PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})  # (not the driver's library: the test stage of the Docker image has none)
+  add_test(NAME mistral5_links_cache_unit COMMAND mistral5_links_cache_unit)
+endif()
 # the same layouts for the Mistral 5 builds of two and of four cards (M5_NG, build_mistral5_2, build_mistral5_4)
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_layout_unit.cpp)
-  foreach(ng 2 4)
+  foreach(ng 1 2 4)
     add_executable(mistral5_layout_${ng}c_unit tests/mistral5_layout_unit.cpp)
     target_include_directories(mistral5_layout_${ng}c_unit PRIVATE src)
     target_compile_definitions(mistral5_layout_${ng}c_unit PRIVATE M5_NG=${ng})
@@ -278,11 +327,71 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_layout_unit.cpp)
 endif()
 # which card holds a position, the uneven split and its pool [m5-uneven-index]
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_uneven_unit.cpp)
-  foreach(ng 3 2 4)
+  foreach(ng 3 1 2 4)
     add_executable(mistral5_uneven_${ng}c_unit tests/mistral5_uneven_unit.cpp)
     target_include_directories(mistral5_uneven_${ng}c_unit PRIVATE src/models/mistral5)
     target_compile_definitions(mistral5_uneven_${ng}c_unit PRIVATE M5_NG=${ng})
     add_test(NAME mistral5_uneven_${ng}c_unit COMMAND mistral5_uneven_${ng}c_unit)
+  endforeach()
+endif()
+# Mistral 5 on one card: the places of the routed experts (slots, homes, the table) [m5-one-card]
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_place_unit.cpp)
+  add_executable(mistral5_place_unit tests/mistral5_place_unit.cpp)
+  target_include_directories(mistral5_place_unit PRIVATE src/models/mistral5)
+  add_test(NAME mistral5_place_unit COMMAND mistral5_place_unit)
+endif()
+# Mistral 5 on one card: which experts of a prompt block the CPU lane takes [m5-1c-lane]
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_lane_pick_unit.cpp)
+  add_executable(mistral5_lane_pick_unit tests/mistral5_lane_pick_unit.cpp)
+  target_include_directories(mistral5_lane_pick_unit PRIVATE src/models/mistral5)
+  add_test(NAME mistral5_lane_pick_unit COMMAND mistral5_lane_pick_unit)
+endif()
+# Mistral 5 on one card: a layer's experts copied ahead of it in prompt chunks, the order of the two streams [m5-1c-stage]
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_stage_unit.cpp)
+  add_executable(mistral5_stage_unit tests/mistral5_stage_unit.cpp)
+  target_include_directories(mistral5_stage_unit PRIVATE src/models/mistral5)
+  add_test(NAME mistral5_stage_unit COMMAND mistral5_stage_unit)
+endif()
+# Mistral 5 on one card: the lane of a step (a whole use of an expert as the card stores it), and the exchange's placer with that lane on a stand-in for card and driver
+# (review 12-23: ctest ran neither, and no test compiled the placer). Linux only: threads' affinity, fork [m5-one-card]
+if(NOT WIN32 AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_lane_step_unit.cpp)
+  find_package(Threads REQUIRED)
+  add_executable(mistral5_lane_step_unit tests/mistral5_lane_step_unit.cpp src/models/mistral5/moe_lane_step.cpp src/models/mistral5/moe_lane.cpp)
+  target_include_directories(mistral5_lane_step_unit PRIVATE src/models/mistral5)
+  target_compile_options(mistral5_lane_step_unit PRIVATE -ffp-contract=off)
+  target_link_libraries(mistral5_lane_step_unit PRIVATE Threads::Threads)
+  add_test(NAME mistral5_lane_step_unit COMMAND mistral5_lane_step_unit)
+  add_executable(mistral5_swap_unit tests/mistral5_swap_unit.cpp)
+  target_include_directories(mistral5_swap_unit PRIVATE src/models/mistral5)
+  add_test(NAME mistral5_swap_unit COMMAND mistral5_swap_unit)
+  add_executable(mistral5_placer_mock tests/mistral5_placer_mock.cpp src/models/mistral5/moe_lane_step.cpp src/models/mistral5/moe_lane.cpp)
+  target_include_directories(mistral5_placer_mock PRIVATE src/models/mistral5 src)
+  target_compile_definitions(mistral5_placer_mock PRIVATE M5_NG=1)
+  target_compile_options(mistral5_placer_mock PRIVATE -ffp-contract=off -w)
+  target_link_libraries(mistral5_placer_mock PRIVATE Threads::Threads)
+  # minutes, so only with the checks of a release: ctest -C release -R mistral5_placer_mock
+  add_test(NAME mistral5_placer_mock COMMAND mistral5_placer_mock CONFIGURATIONS release)
+  # the host's request for the card's activations (Impl::lane_act, step_lane.cuh as it is) against a thread that plays the waiting sums: two layers of a step never get each other's answer
+  add_executable(mistral5_lane_act_unit tests/mistral5_lane_act_unit.cpp)
+  target_include_directories(mistral5_lane_act_unit PRIVATE src/models/mistral5)
+  target_link_libraries(mistral5_lane_act_unit PRIVATE Threads::Threads)
+  add_test(NAME mistral5_lane_act_unit COMMAND mistral5_lane_act_unit)
+endif()
+# Mistral 5 on one card: the start plan (slots for the routed experts, pinned host RAM) for cards of 24, 16 and 12 GB [m5-one-card]
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_one_plan_unit.cpp)
+  add_executable(mistral5_one_plan_unit tests/mistral5_one_plan_unit.cpp)
+  target_include_directories(mistral5_one_plan_unit PRIVATE src/models/mistral5)
+  add_test(NAME mistral5_one_plan_unit COMMAND mistral5_one_plan_unit)
+endif()
+# Mistral 5: experts in host RAM in prompt chunks, the order of their units and how many come ahead [m5-2c-order]
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_cold_unit.cpp)
+  foreach(ng 1 2 3 4)
+    add_executable(mistral5_cold_${ng}c_unit tests/mistral5_cold_unit.cpp)
+    target_include_directories(mistral5_cold_${ng}c_unit PRIVATE src/models/mistral5)
+    target_compile_definitions(mistral5_cold_${ng}c_unit PRIVATE M5_NG=${ng})
+    find_package(Threads REQUIRED)
+    target_link_libraries(mistral5_cold_${ng}c_unit PRIVATE Threads::Threads)
+    add_test(NAME mistral5_cold_${ng}c_unit COMMAND mistral5_cold_${ng}c_unit)
   endforeach()
 endif()
 # packed 4-bit K/V rows of DeepSeek (DSV4_KV_PACKED): the functions its kernels call, on the CPU; needs only the CUDA headers
@@ -291,6 +400,17 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/dsv4_kvpack_unit.cpp AND NOT WIN32)
   target_include_directories(dsv4_kvpack_unit PRIVATE src)
   target_include_directories(dsv4_kvpack_unit SYSTEM PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
   add_test(NAME dsv4_kvpack_unit COMMAND dsv4_kvpack_unit)
+endif()
+# Mistral 5: the CPU lane for experts of a prompt in host RAM, every form of this CPU against the scalar one, the flags, the ready word, planted faults [m5-cpu-lane]
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_cpu_lane_unit.cpp)
+  add_executable(mistral5_cpu_lane_unit tests/mistral5_cpu_lane_unit.cpp src/models/mistral5/moe_lane.cpp)
+  target_include_directories(mistral5_cpu_lane_unit PRIVATE src/models/mistral5)
+  if(NOT MSVC)
+    set_source_files_properties(src/models/mistral5/moe_lane.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  endif()
+  find_package(Threads REQUIRED)
+  target_link_libraries(mistral5_cpu_lane_unit PRIVATE Threads::Threads)
+  add_test(NAME mistral5_cpu_lane_unit COMMAND mistral5_cpu_lane_unit)
 endif()
 # [r5-qtypes] the weight-format table: C++ = its Python twin (tools/qformats/qtypes.py) and the tools/dsv4 GGUF tables;
 # built only where both test files are present
@@ -308,9 +428,10 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_events_test.py AND NOT WIN3
   if(Python3_FOUND)
     add_test(NAME mistral5_events COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_events_test.py)
     add_test(NAME mistral5_events_4c COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_events_test.py --cards 4)
+    add_test(NAME mistral5_events_2c COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_events_test.py --cards 2)
     add_test(NAME mistral5_ng_arms COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_ng_arms_test.py)
     add_test(NAME mistral5_cards_lib COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_cards_lib_test.py)
-    foreach(t mistral5_events mistral5_events_4c mistral5_ng_arms mistral5_cards_lib)
+    foreach(t mistral5_events mistral5_events_2c mistral5_events_4c mistral5_ng_arms mistral5_cards_lib)
       add_custom_target(${t})   # nothing to build, but CONTRIBUTING.md and the Docker test stage build every ctest name as a target
     endforeach()
   endif()

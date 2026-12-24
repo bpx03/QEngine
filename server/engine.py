@@ -50,6 +50,7 @@ SIGS = {
     "qe_num_parked": (c_int, [c_void_p]),
     "qe_warmup": (c_double, [c_void_p, c_int]),
     "qe_reset": (None, [c_void_p]),
+    "qe_end": (None, [c_void_p]),  # optional (Mistral 5): the last call before os._exit, large host memory goes back faster than the system does it
     "qe_set_exit_hook": (None, [c_void_p]),
     "qe_start_begin": (c_int, [c_void_p, P_int, c_int, c_int, c_u64, c_int, c_void_p, c_int, P_int, c_int]),
     "qe_prefill_more": (c_int, [c_void_p, c_int]),
@@ -86,6 +87,7 @@ SIGS = {
     "qe_watch_stops": (None, [c_void_p, c_int, c_int]),
     "qe_set_no_ahead": (None, [c_void_p, c_int, c_int]),
     "qe_ahead_tokens": (c_int, [c_void_p]),  # optional (Mistral 5): tokens a slot can have queued beyond those taken
+    "qe_step_tokens": (c_int, [c_void_p]),  # optional (Glimmer): the most tokens one step brings
     "qe_drafts": (c_int, [c_void_p, c_int, P_int]),
     "qe_trim": (c_int, [c_void_p, c_int, c_int]),
     "qe_mask_buffer": (ctypes.POINTER(ctypes.c_uint32), [c_void_p, c_int]),
@@ -101,6 +103,15 @@ SIGS = {
     "qe_logits_batched": (c_int, [c_void_p, c_int]),
     "qe_logits_top": (c_int, [c_void_p, c_int, c_int, P_int, ctypes.POINTER(c_float), P_double]),
     "qe_start_mm": (c_int, [c_void_p, P_int, c_int, c_int, c_u64, c_int, c_void_p, c_int, P_int, c_int]),
+    "qe_vision_init": (c_int, [c_void_p, c_int]),
+    "qe_vision_tokens": (c_int, [c_void_p, c_int, c_int]),
+    "qe_vision_submit": (c_int, [c_void_p, c_int, ctypes.POINTER(ctypes.c_char_p), P_int, P_int, ctypes.POINTER(c_u64)]),
+    "qe_video_tokens": (c_int, [c_void_p, c_int, c_int]),
+    "qe_video_submit": (c_int, [c_void_p, c_int, ctypes.POINTER(ctypes.c_char_p), c_int, c_int, ctypes.POINTER(c_u64)]),
+    "qe_start_vision": (c_int, [c_void_p, P_int, c_int, c_int, c_u64, c_int, c_int]),
+    "qe_vision_release": (None, [c_void_p, c_int]),
+    "qe_vision_work": (c_int, [c_void_p]),  # optional (Glimmer): a slice of time for the image tower while no prompt waits for it yet
+    "qe_vision_read": (c_int, [c_void_p, c_int]),  # optional (Glimmer): the tower's weights behind the start, while nobody asks
     "qe_lookup_corpus": (None, [c_void_p, P_int, c_int]),
     "qe_set_steering": (c_int, [c_void_p, c_int, c_float]),
     "qe_set_steering_ex": (c_int, [c_void_p, c_int, c_float, c_int, c_int, c_int]),
@@ -136,20 +147,27 @@ class SequenceFault(RuntimeError):
     """The engine's NaN guard failed this request (non-finite values in its forward); the server goes on."""
 
 
+class ImagesFailed(SequenceFault):
+    """[gl15-srv-img] the engine's vision tower failed while a prompt waited for its rows: the request ends with HTTP 503 (the client may
+    try again), the server goes on."""
+    status = 503
+
+
 class StartRefused(SequenceFault):
     """qe_start_begin refused a prompt (its return code). retry: the refusal can go away when the running sequences
     finish (no room in the KV pool, prompts in flight); the others are final (bad input, too long)."""
-    NO_ROOM, BAD_INPUT, TOO_LONG, BUSY, DISK = -1, -2, -3, -4, -5
+    NO_ROOM, BAD_INPUT, TOO_LONG, BUSY, DISK, SOON = -1, -2, -3, -4, -5, -6
     MSG = {NO_ROOM: "KV pool full: no room for this prompt next to the running sequences",
            BAD_INPUT: "invalid prompt: a token id outside the vocabulary, or image rows that do not match the images "
                       "(see the server log)",
            TOO_LONG: "prompt is too long for the engine's context",
            BUSY: "too many prompts are being prefilled at once",
-           DISK: "its conversation is being read back from the disk cache"}
+           DISK: "its conversation is being read back from the disk cache",
+           SOON: "host memory for its rows is being prepared"}
 
     def __init__(self, code):
         self.code = code if code in self.MSG else self.NO_ROOM  # an older engine: -1 = no room
-        self.retry = self.code in (self.NO_ROOM, self.BUSY, self.DISK)
+        self.retry = self.code in (self.NO_ROOM, self.BUSY, self.DISK, self.SOON)
         super().__init__(self.MSG[self.code])
 _TEST_REFUSE = [int(x) for x in (env_str("QE_TEST_START_REFUSE") or "").split(",") if x.strip()]
 REQUIRED = ("qe_create", "qe_destroy", "qe_max_context", "qe_set_sampling", "qe_start3", "qe_spec_step",
@@ -167,6 +185,8 @@ GROUPS = {
     "logprobs": ("qe_logits_capture", "qe_logits_read", "qe_mask_buffer", "qe_spec_io", "qe_constrain", "qe_constrained",
                  "qe_vocab"),
     "vision": ("qe_start_mm", "qe_start_begin"),
+    "video": ("qe_video_tokens", "qe_video_submit"),
+    "tower": ("qe_vision_init", "qe_vision_tokens", "qe_vision_submit", "qe_start_vision", "qe_vision_release", "qe_start_begin"),
 }
 SINGLE = ("qe_par_info", "qe_host_mem_info", "qe_graph_info", "qe_set_exit_hook", "qe_vocab", "qe_num_slots", "qe_pool_tokens", "qe_kv_in_ram", "qe_pool_pages", "qe_can_admit", "qe_pause_for", "qe_set_limit", "qe_warmup",
           "qe_reset", "qe_set_lookahead", "qe_ban_tokens", "qe_logit_bias", "qe_force", "qe_cut_after",
@@ -243,6 +263,7 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
             self.max_t = int(self.pool_tokens)
         self.kv_in_ram = bool(L.qe_kv_in_ram(self.h)) if "qe_kv_in_ram" in self.fns else False
         self.ahead = int(L.qe_ahead_tokens(self.h)) if "qe_ahead_tokens" in self.fns else 0  # (think_budget.py near())
+        self.step_most = int(L.qe_step_tokens(self.h)) if "qe_step_tokens" in self.fns else 0  # (think_budget.py _cap())
         # parallel mode of the run (FLASH_PAR / the boot-time pick); PP x TP serves no images: those
         # requests are refused with a clear message instead of reaching the engine
         self.par = {"mode": "tp"}
@@ -343,7 +364,9 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         return True
 
     def missing_optional(self):
-        return [g for g, ok in self.caps.items() if not ok] + [f for f in SINGLE if f not in self.fns]
+        # (images in the engine and videos have no fallback, most models have neither; an engine with a tower of its own takes no rows from the server)
+        none = {"video", "tower"} | ({"vision"} if self.caps.get("tower") else set())
+        return [g for g, ok in self.caps.items() if not ok and g not in none] + [f for f in SINGLE if f not in self.fns]
 
     # activation steering: steer_info / set_steering / capture come from server/steering.py (SteeringMixin)
 
@@ -405,7 +428,9 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
             self._pending[0] = {"args": (list(ids), k, affinity, hint), "tok": None}
             return 0
         arr = c_ints(ids)
-        if mm is not None:
+        if mm is not None and hasattr(mm[0], "job"):  # (features/vision_glimmer.py: the engine has the rows, or makes them)
+            slot = L.qe_start_vision(self.h, arr, len(ids), k, affinity & (2**64 - 1), int(hint), mm[0].job)
+        elif mm is not None:
             if not self.caps["vision"]:
                 raise RuntimeError(self.refused.get("vision", "this engine has no image input (qe_start_mm)"))
             emb, rope3, delta = mm
@@ -441,9 +466,16 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
             if p is not None and p["tok"] is None:
                 p["tok"] = self.start(*p["args"])
             return True
-        if slot is None:
-            return bool(self.lib.qe_prefill_more(self.h, int(budget)))
-        return bool(self.lib.qe_prefill_more_slot(self.h, int(slot), int(budget)))
+        r = self.lib.qe_prefill_more(self.h, int(budget)) if slot is None else self.lib.qe_prefill_more_slot(self.h, int(slot), int(budget))
+        if r < 0:   # (of this prompt alone: Generator._loop)
+            raise self.prompt_fault(self.lib.qe_last_slot(self.h) if slot is None else slot, r)
+        return bool(r)
+
+    def prompt_fault(self, slot, code):
+        """The error of a prompt whose prefill returned a code < 0 (qe_prefill_more, done[] of qe_prefill_multi)"""
+        if code == -3:
+            return ImagesFailed("image input: the vision tower failed; try again later")
+        return SequenceFault(self.slot_fault(slot) or f"the prompt could not be computed (code {code}); see the server log")
 
     def can_prefill_multi(self):
         return "qe_prefill_multi" in self.fns and self.caps["chunked"]
@@ -459,18 +491,22 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
     def prefill_multi(self, slots, budget, caps=None):
         """One batch over several prompts in flight (Flash-Next, batched prefill): rows of the prompts on `slots` (priority
         order) up to `budget` tokens. Returns the slots whose prompts are complete (start_finish next), or None when no
-        shared batch ran (the caller prefills one prompt on its own)."""
+        shared batch ran (the caller prefills one prompt on its own). multi_failed: {slot: error} of the prompts the engine gave up in this
+        call; the others are sound."""
+        self.multi_failed = {}
         if not self.can_prefill_multi() or len(slots) < 2:
             return None
         arr = (ctypes.c_int * len(slots))(*slots)
         done = (ctypes.c_int * len(slots))()
         if caps and any(caps) and "qe_prefill_multi_caps" in self.fns:  # caps[i] > 0: at most that many rows of slots[i]
             ca = (ctypes.c_int * len(slots))(*[int(c or 0) for c in caps])
-            if self.lib.qe_prefill_multi_caps(self.h, arr, len(slots), int(budget), done, ca) <= 0:
-                return None
-        elif self.lib.qe_prefill_multi(self.h, arr, len(slots), int(budget), done) <= 0:
+            n = self.lib.qe_prefill_multi_caps(self.h, arr, len(slots), int(budget), done, ca)
+        else:
+            n = self.lib.qe_prefill_multi(self.h, arr, len(slots), int(budget), done)
+        self.multi_failed = {s: self.prompt_fault(s, d) for s, d in zip(slots, done) if d < 0}
+        if n <= 0 and not self.multi_failed:
             return None
-        return [s for s, d in zip(slots, done) if d]
+        return [s for s, d in zip(slots, done) if d > 0]
 
     def start_finish(self, slot=None):
         """First token; (tok, reused, slot) like start()."""
@@ -929,6 +965,11 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         x = np.empty(self.vocab(), dtype=np.float32)
         n = self.lib.qe_logits_read(self.h, int(slot), int(row), x.ctypes.data_as(ctypes.POINTER(c_float)))
         return x if n > 0 else None
+
+    def end(self):
+        """The process is about to end (os._exit): the engine gives large host memory back now, where it can do so faster than the system would afterwards."""
+        if self.h and "qe_end" in self.fns:
+            self.lib.qe_end(self.h)
 
     def close(self):
         if self.h:

@@ -16,11 +16,31 @@
 // "B <n>" for every call (n banned ids, 0: cleared).
 // -DMOCK_BIAS adds qe_logit_bias ([logit-bias]): a banned script token (<= -100) is skipped, the script goes on with its next
 // one; the log gets "J <n> <id>:<value> ..." (the first 8 entries) for every call.
+// -DMOCK_VOCAB=<tokens> (248320) and -DMOCK_CLOSE=<token that ends the reasoning> (248069): another model's tokenizer.
+// -DMOCK_CUT adds qe_cut_after: a step ends its tokens at the given one; the log gets "X <token>".
+// -DMOCK_STEER2 adds two steering vectors, "calm" and "terse" (no default): the log gets "V <vector>" for every selection, and a
+// start reuses nothing written under another one.
+// -DMOCK_TOWER adds prefill in chunks (one chunk) and the vision tower's calls (TIER 9b): "I <job> <images> pixels|cache <first byte>" per
+// submit, "R <job>" per release; a prompt whose image positions do not fit its job is refused. QE_MOCK_NO_TOWER: none.
+// QE_MOCK_TOWER_FAIL=submit: new images get -3; =wait: a prompt with images gets -3 from qe_prefill_more; =late: only once a second
+// prompt is in flight, it waits until then.
+// -DMOCK_MULTI (with MOCK_TOWER): two slots and shared prompt batches (qe_prefill_multi), a prompt with images is not in them; one sequence
+// decodes at a time. The log gets "M <prompts>" per shared batch.
+// QE_MOCK_PF_FAIL=<code>:<token>:<n> (with MOCK_MULTI): a prompt that holds the token fails with the code, in a shared batch (done[i]) and alone;
+// no prompt gets on before n are in flight.
 // -DMOCK_STEER adds the steering calls (TIER 10) with one vector "v" ([m5-steer2]).
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#ifndef MOCK_VOCAB
+#define MOCK_VOCAB 248320
+#endif
+#ifndef MOCK_CLOSE
+#define MOCK_CLOSE 248069
+#endif
 
 typedef struct {
     int max_t, k, reused, nseq, cap;
@@ -35,11 +55,17 @@ typedef struct {
     int con, ncon, stepc;
 #endif
 #ifdef MOCK_BAN
-    unsigned char ban[248320];
+    unsigned char ban[MOCK_VOCAB];
     int nban;
 #endif
+#ifdef MOCK_CUT
+    int cut;   // token + 1, 0: off
+#endif
+#ifdef MOCK_STEER2
+    int vec, seq_vec;   // vector + 1 of the next start / of seq, 0: off
+#endif
 #ifdef MOCK_BIAS
-    unsigned char skip[248320];
+    unsigned char skip[MOCK_VOCAB];
     int nskip;
 #endif
 } Mock;
@@ -53,7 +79,7 @@ static void push(Mock* m, int t) {
 }
 #ifdef MOCK_BAN
 static int banned(const Mock* m, int t) {
-    return t >= 0 && t < 248320 && m->ban[t];
+    return t >= 0 && t < MOCK_VOCAB && m->ban[t];
 }
 #endif
 
@@ -100,6 +126,10 @@ int qe_start3(void* e, const int* ids, int n, int k, unsigned long long affinity
     if (n <= 0 || n > m->max_t) return -1;
     int l = 0;
     while (l < m->nseq && l < n && m->seq[l] == ids[l]) l++;
+#ifdef MOCK_STEER2
+    if (m->vec != m->seq_vec) l = 0;
+    m->seq_vec = m->vec;
+#endif
     m->reused = l < n ? l : n - 1;
     m->nseq = 0;
     for (int i = 0; i < n; i++) push(m, ids[i]);
@@ -136,7 +166,7 @@ int qe_start3(void* e, const int* ids, int n, int k, unsigned long long affinity
     return m->replies[m->cur][m->rpos - 1];
 }
 #ifdef MOCK_GRAMMAR
-#define MOCK_WORDS ((248320 + 31) / 32)
+#define MOCK_WORDS ((MOCK_VOCAB + 31) / 32)
 static int one_bit(const unsigned* row) {  // the only allowed token of a mask row, else -1
     int t = -1;
     for (int w = 0; w < MOCK_WORDS; w++)
@@ -173,9 +203,9 @@ static int con_step(Mock* m, int* out) {
         int t = mask_pick(m, row);
         out[c++] = t;
         push(m, t);
-        if (t == 248069)  // forced </think>: the scripted reply continues after its own
+        if (t == MOCK_CLOSE && !(m->rpos > 0 && r[m->rpos - 1] == t))  // forced </think>: the scripted reply continues after its own
             for (int i = m->rpos; i < m->rlen[m->cur]; i++)
-                if (r[i] == 248069) { m->rpos = i + 1; break; }
+                if (r[i] == MOCK_CLOSE) { m->rpos = i + 1; break; }
         if (row < kv && t != m->io[17 + row]) break;  // a draft the row did not confirm
     }
     m->io[0] = 0;
@@ -211,18 +241,32 @@ int qe_spec_step(void* e, int* out) {
 #endif
         out[c] = t;
         push(m, t);
+#ifdef MOCK_CUT
+        if (m->cut && t == m->cut - 1) { c++; break; }
+#endif
     }
     if (m->limit > 0) m->limit -= c;
     return c;
 }
 int qe_last_reused(void* e) { return ((Mock*)e)->reused; }
-int qe_last_slot(void* e) { (void)e; return 0; }
+static int last_slot;
+int qe_last_slot(void* e) { (void)e; return last_slot; }
+#ifdef MOCK_TOWER
+static struct { void* e; int n, k, hint, pre, used; unsigned long long aff; int ids[1 << 16]; } pends[2];
+#define pend pends[slot]
+#endif
 void qe_release(void* e, int slot) {
     (void)slot;
+#ifdef MOCK_TOWER
+    pend.pre = pend.used = 0;
+#endif
 #ifdef MOCK_BIAS
     ((Mock*)e)->nskip = 0;
 #endif
 #ifdef MOCK_BAN
+#ifdef MOCK_CUT
+    ((Mock*)e)->cut = 0;
+#endif
     ((Mock*)e)->nban = 0;  // (the engines: qe_release and the next qe_start_begin clear it)
 #endif
 #ifdef MOCK_GRAMMAR
@@ -236,14 +280,187 @@ void qe_release(void* e, int slot) {
 }
 
 #ifndef MOCK_TIER0
-int qe_vocab(void* e) { (void)e; return 248320; }
+int qe_vocab(void* e) { (void)e; return MOCK_VOCAB; }
+#ifdef MOCK_MULTI
+int qe_num_slots(void* e) { (void)e; return 2; }
+#else
 int qe_num_slots(void* e) { (void)e; return 1; }
+#endif
 long long qe_pool_tokens(void* e) { const char* v = getenv("QE_MOCK_POOL_NOW"); return v ? atoll(v) : ((Mock*)e)->max_t; }  // (QE_MOCK_POOL_NOW: the pool has shrunk to this)
 int qe_kv_in_ram(void* e) { (void)e; const char* v = getenv("QE_MOCK_KV_RAM"); return v && *v == '1'; }
 int qe_can_admit(void* e, int n) { return n <= ((Mock*)e)->max_t && !getenv("QE_MOCK_NO_ADMIT"); }  // (QE_MOCK_NO_ADMIT: a pool shrunk under VRAM pressure)
 void qe_set_limit(void* e, int slot, int tokens) { (void)slot; ((Mock*)e)->limit = tokens; }
 double qe_warmup(void* e, int modes) { (void)e, (void)modes; return 0.0; }
 void qe_reset(void* e) { ((Mock*)e)->nseq = 0; }
+#endif
+
+#ifdef MOCK_TOWER
+static unsigned long long tkeys[256][2];
+static int tn, tjobs, tmax, tw[256][2], tjob[1024][256], tjobn[1024];
+static pthread_mutex_t tmu = PTHREAD_MUTEX_INITIALIZER;   // (submit and release: any thread)
+int qe_start_begin(void* e, const int* ids, int n, int k, unsigned long long aff, int hint, const void* img, int rows, const int* r3, int d) {
+    (void)img, (void)rows, (void)r3, (void)d;
+    int slot = 0;
+#ifdef MOCK_MULTI
+    slot = pends[0].used;
+#endif
+    if (n > 1 << 16) return -1;
+    pend.e = e, pend.n = n, pend.k = k, pend.hint = hint, pend.aff = aff, pend.pre = pend.used = 1;
+    memcpy(pend.ids, ids, sizeof(int) * n);
+    return last_slot = slot;
+}
+static int tower_fails(const char* at) { const char* v = getenv("QE_MOCK_TOWER_FAIL"); return v && !strcmp(v, at); }
+static int with_images(int slot) { for (int i = 0; i < pend.n; i++) if (pend.ids[i] >= 1 << 30) return 1; return 0; }
+static char pf_why[2][64];
+static long long pf_faults;
+static int pf_fail(int slot, int flying, int* wait) {   // the code of a prompt that fails, 0: it gets on; *wait: not yet
+    int code, tok, n;
+    const char* v = getenv("QE_MOCK_PF_FAIL");
+    *wait = 0;
+    if (!v || sscanf(v, "%d:%d:%d", &code, &tok, &n) != 3) return 0;
+    if (flying < n) { *wait = 1; return 0; }
+    for (int i = 0; i < pend.n; i++)
+        if (pend.ids[i] == tok) {
+            pend.pre = 0, pf_faults++;
+            snprintf(pf_why[slot], sizeof pf_why[slot], "the reason of slot %d", slot);
+            return code;
+        }
+    return 0;
+}
+long long qe_fault_count(void* e) { (void)e; return pf_faults; }
+int qe_slot_fault(void* e, int slot, char* buf, int n) {   // read once
+    (void)e;
+    if (slot < 0 || slot > 1 || !pf_why[slot][0]) return 0;
+    snprintf(buf, n, "%s", pf_why[slot]), pf_why[slot][0] = 0;
+    return 1;
+}
+int qe_prefill_more_slot(void* e, int slot, int budget) {
+    static int two;   // a second prompt was in flight
+    int wait, code = pf_fail(slot, pends[0].pre + pends[1].pre, &wait);
+    (void)e, (void)budget;
+    if (code) return code;
+    if (wait) { usleep(1000); return 0; }
+    two = tower_fails("late") && (two || (pends[0].pre && pends[1].pre));
+    if (!with_images(slot)) return 1;
+    if (tower_fails("wait") || two) { pend.pre = two = 0; return -3; }
+    if (tower_fails("late")) { usleep(1000); return 0; }
+    return 1;
+}
+int qe_prefill_more(void* e, int budget) { return qe_prefill_more_slot(e, last_slot, budget); }
+int qe_start_finish_slot(void* e, int slot) { pend.pre = 0, last_slot = slot; return qe_start3(e, pend.ids, pend.n, pend.k, pend.aff, pend.hint); }
+int qe_start_finish(void* e) { return qe_start_finish_slot(e, last_slot); }
+int qe_num_prefills(void* e) { (void)e; return pends[0].pre + pends[1].pre; }
+int qe_prefill_pos(void* e, int slot) { (void)e; return pend.pre ? 0 : -1; }
+#ifdef MOCK_MULTI
+int qe_prefill_multi(void* e, const int* slots, int n, int budget, int* done) {
+    int r = 0;
+    (void)budget;
+    if (with_images(slots[0])) return 0;
+    int fail[2], wait = 0;
+    for (int i = 0; i < n; i++) fail[i] = pf_fail(slots[i], n, &wait);
+    for (int i = 0; i < n; i++) done[i] = fail[i] ? fail[i] : !with_images(slots[i]), r += done[i] > 0;
+    if (((Mock*)e)->log) fprintf(((Mock*)e)->log, "M %d\n", r), fflush(((Mock*)e)->log);
+    return r;
+}
+void qe_set_concurrent(void* e, int on) { (void)e, (void)on; }
+void qe_resume(void* e, int slot) { (void)e, (void)slot; }
+int qe_spec_step(void* e, int* out);
+void qe_step_batch(void* e, const int* slots, int n, int* out, int* cnt) { (void)slots; for (int i = 0; i < n; i++) cnt[i] = i ? 0 : qe_spec_step(e, out); }
+#endif
+int qe_vision_init(void* e, int max_tokens) { (void)e; tmax = max_tokens; return getenv("QE_MOCK_NO_TOWER") ? 0 : 1; }
+int qe_vision_tokens(void* e, int w, int h) { (void)e; int n = ((w + 27) / 28) * ((h + 27) / 28); return n < tmax ? n : tmax; }
+static int submit(void* e, int n, const char* const* rgb, const int* w, const int* h, const unsigned long long* key) {
+    Mock* m = e;
+    for (int i = 0; i < n; i++) {
+        int j = 0;
+        while (j < tn && (tkeys[j][0] != key[2 * i] || tkeys[j][1] != key[2 * i + 1])) j++;
+        if (j == tn) {
+            if (!rgb) return -1;
+            if (tower_fails("submit")) return -3;
+            if (w[i] < 2) return -2;
+            tkeys[tn][0] = key[2 * i], tkeys[tn][1] = key[2 * i + 1], tw[tn][0] = w[i], tw[tn][1] = h[i], tn++;
+        }
+        tjob[tjobs][i] = j;
+    }
+    tjobn[tjobs] = n;
+    if (m->log) fprintf(m->log, "I %d %d %s %d\n", tjobs, n, rgb ? "pixels" : "cache", rgb ? (unsigned char)rgb[0][0] : -1), fflush(m->log);
+    return tjobs++;
+}
+#ifdef MOCK_VIDEO   // "F <pairs> <first byte of each first frame>"; its images have a negative width in the table
+// "W 1": a slice of time for the tower, 3 (QE_MOCK_SLICES) a hand-over until it has nothing to do; "R <go>": the weights behind the start, read after QE_MOCK_READS (30) calls with go = 1
+static int twork, tread;
+void mock_tower_work(int n) { pthread_mutex_lock(&tmu), twork = n, pthread_mutex_unlock(&tmu); }
+int qe_vision_work(void* e) {
+    Mock* m = e;
+    pthread_mutex_lock(&tmu);
+    const int r = twork > 0;
+    if (r) { twork--; if (m->log) fprintf(m->log, "W 1\n"), fflush(m->log); }
+    pthread_mutex_unlock(&tmu);
+    return r;
+}
+int qe_vision_read(void* e, int go) {
+    Mock* m = e;
+    pthread_mutex_lock(&tmu);
+    if (m->log) fprintf(m->log, "R %d\n", go), fflush(m->log);
+    tread += go != 0;
+    const int r = tread >= (getenv("QE_MOCK_READS") ? atoi(getenv("QE_MOCK_READS")) : 30);
+    pthread_mutex_unlock(&tmu);
+    return r;
+}
+int qe_video_tokens(void* e, int w, int h) { (void)e; int n = ((w + 55) / 56) * ((h + 55) / 56); return n < 256 ? n : 256; }
+int qe_video_submit(void* e, int n, const char* const* rgb, int w, int h, const unsigned long long* key) {
+    Mock* m = e;
+    pthread_mutex_lock(&tmu);
+    if (m->log) { fprintf(m->log, "F %d", n); for (int i = 0; i < n; i++) fprintf(m->log, " %d", (unsigned char)rgb[2 * i][0]); fprintf(m->log, "\n"), fflush(m->log); }
+    int ws[64], hs[64];
+    for (int i = 0; i < n && i < 64; i++) ws[i] = w, hs[i] = h;
+    const int t0 = tn, r = submit(e, n, rgb, ws, hs, key);
+    for (int j = t0; j < tn; j++) tw[j][0] = -tw[j][0];
+    twork += getenv("QE_MOCK_SLICES") ? atoi(getenv("QE_MOCK_SLICES")) : 3;
+    pthread_mutex_unlock(&tmu);
+    return r;
+}
+#else
+static int qe_video_tokens(void* e, int w, int h) { (void)e, (void)w, (void)h; return -1; }
+#endif
+static int run_of(void* e, const int* s) { return s[0] < 0 ? qe_video_tokens(e, -s[0], s[1]) : qe_vision_tokens(e, s[0], s[1]); }
+int qe_vision_submit(void* e, int n, const char* const* rgb, const int* w, const int* h, const unsigned long long* key) {
+    pthread_mutex_lock(&tmu);
+    const int r = submit(e, n, rgb, w, h, key);
+    pthread_mutex_unlock(&tmu);
+    return r;
+}
+int qe_start_vision(void* e, const int* ids, int n, int k, unsigned long long aff, int hint, int job) {
+    int r = 0;
+    for (int i = 0; i < n; i++)
+        if (ids[i] >= 1 << 30) {
+            int j = i;
+            while (j < n && ids[j] >= 1 << 30) j++;
+            if (r == tjobn[job] || j - i != run_of(e, tw[tjob[job][r]])) return -1;
+            r++, i = j;
+        }
+    return r == tjobn[job] ? qe_start_begin(e, ids, n, k, aff, hint, 0, 0, 0, 0) : -1;
+}
+void qe_vision_release(void* e, int job) {
+    Mock* m = e;
+    if (m->log) fprintf(m->log, "R %d\n", job), fflush(m->log);
+}
+#endif
+
+#ifdef MOCK_STEER2
+int qe_set_steering_ex(void* e, int vec, float scale, int mode, int lo, int hi) {
+    Mock* m = e;
+    if (vec < -2 || vec > 1) return -1;
+    m->vec = vec < 0 ? 0 : vec + 1;
+    if (m->log) fprintf(m->log, "V %d %g %d %d %d\n", vec, scale, mode, lo, hi), fflush(m->log);
+    return 0;
+}
+int qe_set_steering(void* e, int vec, float scale) { return qe_set_steering_ex(e, vec, scale, -1, -1, -1); }
+const char* qe_steer_info(void* e) {
+    (void)e;
+    return "{\"default\": null, \"dropped\": [], \"vectors\": [{\"name\": \"calm\", \"file_layers\": [0, 51]}, "
+           "{\"name\": \"terse\", \"file_layers\": [20, 30]}]}";
+}
 #endif
 
 #ifdef MOCK_STEER
@@ -303,6 +520,15 @@ void qe_ban_tokens(void* e, int slot, const int* ids, int n) {
     if (m->log) fprintf(m->log, "B %d\n", n), fflush(m->log);
 }
 #endif
+#ifdef MOCK_CUT
+int qe_cut_after(void* e, int slot, int tok) {
+    Mock* m = e;
+    (void)slot;
+    m->cut = tok < 0 ? 0 : tok + 1;
+    if (m->log) fprintf(m->log, "X %d\n", tok), fflush(m->log);
+    return 1;
+}
+#endif
 // logprobs: raw logits of a row, fixed pattern around the token the row emitted (tests/test_server_mock.py check_logprobs)
 void qe_logits_capture(void* e, int slot, int on) {
     Mock* m = e;
@@ -314,12 +540,12 @@ int qe_logits_read(void* e, int slot, int row, float* out) {
     (void)slot;
     if (row < 0 || row >= m->stepc) return 0;
     const int t = m->seq[m->nseq - m->stepc + row];
-    for (int i = 0; i < 248320; i++) out[i] = -50.f;
-    for (int i = 0; i < 30; i++) out[(t + i) % 248320] = 3.f - 0.5f * i;
+    for (int i = 0; i < MOCK_VOCAB; i++) out[i] = -50.f;
+    for (int i = 0; i < 30; i++) out[(t + i) % MOCK_VOCAB] = 3.f - 0.5f * i;
     const char* lp = getenv("QE_MOCK_LP");  // nan: one NaN logit; allnan: no finite logit; norow: the read fails
     if (lp && !strcmp(lp, "norow")) return 0;
-    if (lp && !strcmp(lp, "nan")) out[(t + 40) % 248320] = 0.f / 0.f;
-    if (lp && !strcmp(lp, "allnan")) for (int i = 0; i < 248320; i++) out[i] = 0.f / 0.f;
-    return 248320;
+    if (lp && !strcmp(lp, "nan")) out[(t + 40) % MOCK_VOCAB] = 0.f / 0.f;
+    if (lp && !strcmp(lp, "allnan")) for (int i = 0; i < MOCK_VOCAB; i++) out[i] = 0.f / 0.f;
+    return MOCK_VOCAB;
 }
 #endif

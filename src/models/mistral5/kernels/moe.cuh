@@ -3,11 +3,34 @@
 struct LatP { Ex e; const float* part; const bf16* nw; bf16* x; float* ss; };
 struct LatAr {
     LatP p;
+    M5_XW_MEMBER                                         // xw: the layer's words of the exchange; this job leaves its start there (moe_tab.cuh)
     static constexpr int threads = LW;
     DI void run(int blk, int row, u64* pr) const {
         const int w = blk * blockDim.x + threadIdx.x;
         if (w >= LW) return;
         const unsigned tag = ex_tag(p.e, row);
+#ifdef M5_XTAB_ON
+        if (xw && w == 0 && row == 0) xw[5] = (unsigned)gtimer();
+        if (xw) {                                         // the lane of a step (moe_tab.cuh): the layer has uses that the processor computes: their parts of the input stand when the host's second ready word does
+            const unsigned any = ldv(xw + 9);
+            if (any) {
+                const u64 t0 = gtimer();
+                unsigned served = 0u;                     // requests of this wait: word [10] = the step's tag << 8 | a number from 1 on (an older step's word has another tag)
+                for (unsigned it = 0; ldv(xw + 6) != any;) {
+                    if (tin && w == 0 && row == 0) {      // the host asks for activations (moe_tab.cuh XTN)
+                        const unsigned rq = ldv(xw + 10);
+                        if (rq >> 8 == (any & 0xffffffu) && (rq & 255u) != served) {
+                            const int n = min((int)ldv(xw + 11), XTN);
+                            for (int i = 0; i < n; i++) tout[i] = act2(__uint_as_float(ldv((const unsigned*)tin + i)));
+                            __threadfence_system();
+                            *(volatile unsigned*)(tout + XTN) = rq, served = rq & 255u;
+                        }
+                    }
+                    if ((++it & 4095u) == 0 && gtimer() - t0 > WAIT_NS) __trap();
+                }
+            }
+        }
+#endif
         const float* part = p.part + row * W2S;
         float a[3] = {0.f, 0.f, 0.f}, nw[3];
 #pragma unroll
@@ -29,6 +52,8 @@ struct LatAr {
             if (g != p.e.rank) v = ex_of(in, g, p.e.rank);
 #elif M5_NG == 2 || M5_NG == 3
             if (g != p.e.rank) v = ex_recv(p.e, row, LW, w, tag, g);
+#elif M5_NG == 1                                         // the card's own sum is the whole one
+            (void)tag;
 #endif
             PMARK(pr, 3 + g);
             s[0] += v.x, s[1] += v.y, s[2] += v.z;

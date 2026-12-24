@@ -21,7 +21,7 @@ template <int SP> struct IndexPut {                        // one block, its fir
 };
 constexpr int SG_RD = 8, SG_W = 128;                       // rounds at most: keys 16, 24, 16, 8, 0; positions 12, 4, 0. Words of a round, two counts each
 constexpr int SG_OWN = 0, SG_SUM = SG_RD * SG_W * 4, SG_LO = SG_SUM + SG_RD * SG_W * 2, SG_REC = SG_LO + 32;   // words of the row's scratch (SEL_G): the card's words for its own blocks, sums by round (64 bits), first bin, {tag, rows} by block
-struct SgP { const Ctl* ctl; const unsigned* cnt; unsigned *g, *hint; char* wr[NG - 1]; const char* rd[NG - 1]; u64 rstr; int topk, turn, idx; };   // hint: [sequence][64] key of the last cutoff by block; the same on every card
+struct SgP { const Ctl* ctl; const unsigned* cnt; unsigned *g, *hint; char* wr[NPY]; const char* rd[NPY]; u64 rstr; int topk, turn, idx; };   // hint: [sequence][64] key of the last cutoff by block; the same on every card
 DI unsigned sg_key(float v) { const unsigned b = __float_as_uint(v + 0.f); return b ^ ((unsigned)((int)b >> 31) | 0x80000000u); }   // the bits of a score in an order that unsigned numbers have; + 0: -0 is 0
 DI unsigned sg_tag(const SgP& p, int row) { return p.cnt[row] * 256u + (unsigned)p.idx + 1u; }
 // Two counts of a block into the card's, for word w of a round. A sum carries the number of blocks that have added to it (bits 48 up), so the last of nb has the card's counts in hand and sends

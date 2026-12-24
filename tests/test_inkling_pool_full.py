@@ -34,14 +34,14 @@ class Job:
         self.finished = True
 
 
-for fam in ("inkling", "gptoss", "qwen38-27b"):
+for fam in ("inkling", "gptoss", "glimmer", "qwen38-27b"):
     msgs = {0: "KV pool full: no room for this sequence to grow next to the running ones", 1: "non-finite values in the step"}
     eng = types.SimpleNamespace(fault_count=lambda: 2, slot_fault=lambda s: msgs.get(s))
     g = types.SimpleNamespace(engine=eng, n_faults=0,
-                              profile=types.SimpleNamespace(is_gptoss=fam == "gptoss", is_inkling=fam == "inkling"))
+                              profile=types.SimpleNamespace(is_gptoss=fam == "gptoss", is_inkling=fam == "inkling", is_glimmer=fam == "glimmer"))
     a, b = Job(0), Job(1)
     hit = app.Generator.faults(g, [a, b])
-    if fam in ("inkling", "gptoss"):
+    if fam != "qwen38-27b":
         check(f"{fam}: pool full -> finish length, no error", a.finish == "length" and a.err is None and a.max_new == 5, vars(a))
     else:
         check(f"{fam}: pool full stays an error (unchanged)", a.err is not None, vars(a))

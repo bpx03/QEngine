@@ -1,7 +1,7 @@
 """[gptoss-rearm] CPU test of the idle-archive re-arm rule per model (server/app.py bg_rearm_after_reply): after a
-finished reply with decode steps the idle loop archives the conversation to host RAM again on Inkling and gpt-oss
+finished reply with decode steps the idle loop archives the conversation to host RAM again on Inkling, gpt-oss and Glimmer
 (RAM-only archives); the 27B, Flash-Next, GLM and DSV4 keep the 1.3.5 rule (re-arm only after a reply without decode
-steps). Off-switches INK_BG_REARM=0 / GPTOSS_BG_REARM=0, each for its own model only. No GPU; well under a second.
+steps). Off-switches INK_BG_REARM=0 / GPTOSS_BG_REARM=0 / GLIMMER_BG_REARM=0, each for its own model only. No GPU; well under a second.
 
   python3 tests/test_bg_rearm.py
 """
@@ -43,14 +43,14 @@ def main():
               rule(fam_profile(fam), {}, ns(disk_eager=True, disk_cache="")) is False)
         check(f"{fam}: --disk-cache without --disk-eager = default",
               rule(fam_profile(fam), {}, ns(disk_eager=False, disk_cache="/x")) is False)
-    want = {mp.Q27: False, mp.QFN: False, mp.GLM: False, mp.DSV4: False, mp.GPTOSS: True, mp.INK: True}
+    want = {mp.Q27: False, mp.QFN: False, mp.GLM: False, mp.DSV4: False, mp.GPTOSS: True, mp.INK: True, mp.GL: True}
     for fam, w in want.items():
         check(f"{fam}: re-arm after a reply = {w}",
               rule(fam_profile(fam), {}) is w)
     # the families as the server detects them from config.json
     tmp = tempfile.mkdtemp(prefix="qe_rearm_")
     for fam, mt in ((mp.GPTOSS, "gpt_oss"), (mp.INK, "inkling2_loop"), (mp.Q27, "qwen3_5"), (mp.QFN, "qwen4_exp"),
-                    (mp.GLM, "glm5_next")):
+                    (mp.GLM, "glm5_next"), (mp.GL, "muse_glimmer")):
         d = os.path.join(tmp, fam)
         os.makedirs(d)
         with open(os.path.join(d, "config.json"), "w") as f:
@@ -66,8 +66,10 @@ def main():
     check("GPTOSS_BG_REARM=0 leaves Inkling on", rule(i, {"GPTOSS_BG_REARM": "0"}) is True)
     check("INK_BG_REARM=0: Inkling off, gpt-oss on", rule(i, {"INK_BG_REARM": "0"}) is False
           and rule(g, {"INK_BG_REARM": "0"}) is True)
+    check("GLIMMER_BG_REARM=0: Glimmer off, alone", rule(fam_profile(mp.GL), {"GLIMMER_BG_REARM": "0"}) is False
+          and rule(g, {"GLIMMER_BG_REARM": "0"}) is True and rule(fam_profile(mp.GL), {"INK_BG_REARM": "0"}) is True)
     check("switches = 1 never turn it on for the other models",
-          not any(rule(fam_profile(f), {"GPTOSS_BG_REARM": "1", "INK_BG_REARM": "1"}) for f in (mp.Q27, mp.QFN, mp.GLM, mp.DSV4)))
+          not any(rule(fam_profile(f), {"GPTOSS_BG_REARM": "1", "INK_BG_REARM": "1", "GLIMMER_BG_REARM": "1"}) for f in (mp.Q27, mp.QFN, mp.GLM, mp.DSV4)))
     # (the scheduler's use of the rule: tests/test_bg_rearm_sched.py, mock engine, review L4)
     print(f"{len(FAILS)} failed" + (": " + ", ".join(FAILS) if FAILS else ""))
     return 1 if FAILS else 0

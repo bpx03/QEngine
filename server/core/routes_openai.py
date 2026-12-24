@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from core import runtime
 from core.detok import LpText
+from core.history import once
 from core.job import Cancelled
 from core.request import (InputError, bad_param, content_parts, guard_budget, logprob_params, reasoning_excluded,
                           reply_thinking, request_shape_error, structured, template_kwargs, tool_choice_of)
@@ -26,26 +27,28 @@ from formats.dsml import DsmlParser
 
 
 def openai_messages(msgs):
-    out = []
-    for m in msgs:
-        m = dict(m)
-        if m.get("role") == "assistant" and m.get("tool_calls"):
-            calls = []
-            for c in m["tool_calls"]:
-                f = dict(c.get("function", {}))
-                if isinstance(f.get("arguments"), str):
-                    try:
-                        f["arguments"] = json.loads(f["arguments"] or "{}")
-                    except Exception:
-                        pass
-                calls.append({**c, "function": f})
-            m["tool_calls"] = calls
-        if isinstance(m.get("content"), list):  # text and image parts
-            m["content"] = content_parts(m["content"])
-        if m.get("content") is None:
-            m["content"] = ""
-        out.append(m)
-    return out
+    """The messages of a request in the server's form; a kept one (Generator.known) gives the same object every time"""
+    return [once(m, "message", lambda: _message(m)) for m in msgs]
+
+
+def _message(m):
+    m = dict(m)
+    if m.get("role") == "assistant" and m.get("tool_calls"):
+        calls = []
+        for c in m["tool_calls"]:
+            f = dict(c.get("function", {}))
+            if isinstance(f.get("arguments"), str):
+                try:
+                    f["arguments"] = json.loads(f["arguments"] or "{}")
+                except Exception:
+                    pass
+            calls.append({**c, "function": f})
+        m["tool_calls"] = calls
+    if isinstance(m.get("content"), list):  # text and image parts
+        m["content"] = content_parts(m["content"])
+    if m.get("content") is None:
+        m["content"] = ""
+    return m
 
 
 def add_routes(app, gen, args, model_name):
@@ -106,13 +109,15 @@ def add_routes(app, gen, args, model_name):
                                            "param": "steering"}}, status_code=400)
         t_pr0 = time.time()
         try:
-            ids, aff = await gen.prompt_async(openai_messages(body["messages"]), tools, kw, body.get("metadata"), track=True,
-                                              guard_on=body.get("loop_guard") is not False, guard_think=grammar is None)
+            with gen.asked(body["messages"]) as kept:
+                ids, aff = await gen.prompt_async(openai_messages(kept), tools, kw, body.get("metadata"), track=True,
+                                                  guard_on=body.get("loop_guard") is not False, guard_think=grammar is None, req=req)
         except InputError as ex:
             return JSONResponse({"error": {"message": str(ex), "type": ex.etype, "param": "messages"}},
                                 status_code=ex.status)
         t_pr1 = time.time()
         if gen.too_long(ids):
+            gen.forget(kept)
             # OpenAI's wording: harnesses detect an overlong prompt by it (verifiers / AutomationBench end the rollout
             # cleanly and score it instead of aborting it, LiteLLM raises ContextWindowExceededError)
             cap = max(gen.engine.slots) - gen.args.mtp_k - 2
@@ -120,6 +125,7 @@ def add_routes(app, gen, args, model_name):
                                                       f"your messages resulted in {len(ids)} tokens ({gen.too_long(ids)}).",
                                            "type": "invalid_request_error",
                                            "code": "context_length_exceeded"}}, status_code=400)
+        gen.accept(kept)
         if body.get("loop_guard") is False:  # per request off-switch of the cross-turn loop guard
             ids.guard = None
         budget, budget_src = guard_budget(ids, budget, budget_src)
@@ -187,8 +193,8 @@ def add_routes(app, gen, args, model_name):
                             yield "data: " + json.dumps({"error": {"message": str(item), "type": "invalid_request_error",
                                                                    "code": 400}}) + "\n\n"
                         else:
-                            yield "data: " + json.dumps({"error": {"message": f"engine error: {item}",
-                                                                   "type": "server_error", "code": 500}}) + "\n\n"
+                            yield "data: " + json.dumps({"error": {"message": f"engine error: {item}", "type": "server_error",
+                                                                   "code": getattr(item, "status", 500)}}) + "\n\n"
                         yield "data: [DONE]\n\n"
                         return
                     if not started:  # role chunk with the first token: clients measure TTFT on it
@@ -250,7 +256,7 @@ def add_routes(app, gen, args, model_name):
             if bad_input(r):
                 return JSONResponse({"error": {"message": str(r), "type": "invalid_request_error"}}, status_code=400)
             return JSONResponse({"error": {"message": f"engine error: {r}", "type": "server_error"}},
-                                status_code=500)
+                                status_code=getattr(r, "status", 500))
         parser, parts, st, calls = r
         raw = formats.PARSER is DsmlParser or formats.active().VERBATIM  # DSV4 renders the history verbatim: the reply as generated (review M3)
         msg = {"role": "assistant", "content": (parts["content"] if raw else parts["content"].strip()) or (None if calls else "")}

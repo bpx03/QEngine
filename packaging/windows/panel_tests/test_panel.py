@@ -119,12 +119,12 @@ class Panel:
 # ---------------------------------------------------------------- scenarios: hardware probes
 SCEN = {
     # probe: (gpu check status, {model id: runnable}, recommended, text that must be in some reason)
-    "win_3x3090": ("ok", {"qwen4-akf": True, "qwen3.8-27b": True, "qwen3.8-flash-next": True, "mistral-5-nano": True, "glm-5.3-flash": False},
+    "win_3x3090": ("ok", {"qwen4-akf": True, "qwen3.8-27b": True, "qwen3.8-flash-next": True, "mistral-5-nano": True, "muse-glimmer-1.5": True, "glm-5.3-flash": False},
                    "qwen4-akf", "Not in the Windows package"),
     "win_amd": ("fail", {"qwen4-akf": False, "qwen3.8-27b": False}, None, "AMD Radeon RX 7900 XTX"),
     "win_laptop_igpu": ("ok", {"qwen4-akf": True, "qwen3.8-27b": False}, "qwen4-akf", "Too little VRAM: needs 24 GB per card, this computer has 8 GB"),
     "win_8gb": ("ok", {"qwen4-akf": True, "qwen3.8-27b": False}, "qwen4-akf", "Too little VRAM"),
-    "win_16gb": ("ok", {"qwen4-akf": True, "qwen3.8-flash-next": False, "mistral-5-nano": False}, "qwen4-akf", "Needs 2 NVIDIA cards"),
+    "win_16gb": ("ok", {"qwen4-akf": True, "qwen3.8-flash-next": False, "mistral-5-nano": False, "muse-glimmer-1.5": False}, "qwen4-akf", "Needs 2 NVIDIA cards"),
     "win_old_driver": ("ok", {"qwen4-akf": False}, None, "NVIDIA driver too old (supports CUDA 12.3, needs 13.1)"),
     "win_low_disk": ("ok", {"qwen4-akf": False, "qwen3.8-27b": True}, "qwen3.8-27b", "Not enough disk space"),
     "win_gtx1080": ("fail", {"qwen4-akf": False}, None, "GTX 1080 is older than the RTX 30 series"),
@@ -335,11 +335,57 @@ def test_units(work):
         check(downloads.check_update(m5["id"], "b" * 40)[0] == "b" * 40, "a new pin in models.json: offered as an update")
     finally:
         downloads.remote_manifest, downloads._record = real, record
+    glimmer(work, mdir, catalog, cat, app, downloads)
     checks, _ = cat.checks(_pair((12.0, 16.0)), {"modelsDir": mdir}, catalog)
     drv = next(c for c in checks if c["id"] == "driver")
     ram = next(c for c in checks if c["id"] == "ram")
     check(drv["status"] == "ok" and "CUDA 13.5" in drv["detail"], "[#114] driver 621.47 / CUDA 13.5: '%s'" % drv["title"])
     check(ram["status"] == "ok" and "every Windows model" in ram["detail"], "[#115] 127.9 GB of RAM: '%s'" % ram["detail"])
+
+
+def glimmer(work, mdir, catalog, cat, app, downloads):
+    """Muse Glimmer: one card with 24 GB, two or three from 16 GB; a model of two repositories (its assistant lies beside it)"""
+    gl = next(m for m in catalog["models"] if m["id"] == "muse-glimmer-1.5")
+
+    def on(*gb):
+        e = next(m for m in cat.evaluate(_pair(gb, (False,) * len(gb), ("NVIDIA GeForce RTX 3090",) * len(gb)), {"modelsDir": mdir}, catalog, {})[0]
+                 if m["id"] == gl["id"])
+        return e["runnable"] and e["setup"]["profile"]
+    got = {k: on(*k) for k in ((24.0,), (16.0,), (16.0, 16.0), (24.0, 24.0, 24.0), (12.0, 12.0))}
+    check(got == {(24.0,): "qe-gl-262k", (16.0,): False, (16.0, 16.0): "qe-gl-2c-262k", (24.0, 24.0, 24.0): "qe-gl-3c-262k", (12.0, 12.0): False}, "Glimmer by cards: %s" % got)
+    check(app.custom_model({"lib": "C:/q/build/qglimmer.dll"}) == ("MODEL_GL", None) and app.EFFORTS["MODEL_GL"]["levels"] == ["low", "medium", "high", "xhigh"],
+          "Glimmer: slot from QE_LIB, thinking levels low .. xhigh")
+    # a stand-in hub in a folder: <hub>/<repo>/<file>
+    hub, dst = os.path.join(work, "gl-hub"), os.path.join(work, "gl-models", gl["folder"])
+    files = {gl["hfRepo"]: {"config.json": b"{}", "model.safetensors": b"m" * 5000}, gl["with"][0]["hfRepo"]: {"config.json": b"{ }", "model.safetensors": b"a" * 3000}}
+    for repo, fs in files.items():
+        for n, b in fs.items():
+            os.makedirs(os.path.join(hub, repo), exist_ok=True)
+            with open(os.path.join(hub, repo, n), "wb") as f:
+                f.write(b)
+    asked, real, url = [], downloads.remote_manifest, downloads.file_url
+    try:
+        downloads.remote_manifest = lambda repo, revision=None: (asked.append((repo, revision)), (revision, {
+            n: {"size": len(b), "sha256": hashlib.sha256(b).hexdigest()} for n, b in files[repo].items()}))[1]
+        downloads.file_url = lambda repo, revision, name: "file://" + urllib.request.pathname2url(os.path.join(hub, repo, name))
+        r = downloads.start(gl, dst)
+        downloads._jobs[gl["id"]].thread.join(30)
+        have = {os.path.relpath(os.path.join(d, n), os.path.dirname(dst)).replace(os.sep, "/"): os.path.getsize(os.path.join(d, n)) for d, _, ns in os.walk(os.path.dirname(dst)) for n in ns}
+        name = gl["folder"]
+        check(r["ok"] and downloads.load_states()[gl["id"]]["state"] == "done" and have == {
+            name + "/config.json": 2, name + "/model.safetensors": 5000, name + "-assistant/config.json": 3, name + "-assistant/model.safetensors": 3000},
+            "Glimmer: the model and its assistant side by side: %s" % have)
+        check(asked == [(gl["hfRepo"], gl["revision"]), (gl["with"][0]["hfRepo"], gl["with"][0]["revision"])], "both at their pinned revisions")
+        check(downloads.check_update(gl["id"], gl["revision"]) == (None, 0), "no update offered at these revisions")
+        downloads.delete(gl["id"], dst)
+        check(os.listdir(os.path.dirname(dst)) == [], "deleted together")
+        downloads.start(gl, dst)
+        downloads._jobs[gl["id"]].thread.join(30)
+        downloads._save(gl["id"], None)                      # not downloaded by the panel: only the model's own folder goes
+        downloads.delete(gl["id"], dst)
+        check(os.listdir(os.path.dirname(dst)) == [name + "-assistant"], "a folder that the panel has no record of stays")
+    finally:
+        downloads.remote_manifest, downloads.file_url = real, url
 
 
 # ---------------------------------------------------------------- pages + security

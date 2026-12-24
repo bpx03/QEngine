@@ -34,6 +34,8 @@ import json
 import re
 import threading
 
+from core.history import Msg, once
+
 SENT = "﷐"  # Unicode noncharacters: never in real text
 OUT_MARK = "﷑"
 PARSER_TAGS = ("<think>", "</think>", "<tool_call>", "</tool_call>")
@@ -71,6 +73,30 @@ def out_marks(tok):
 KNOWN_CHARS = 48_000_000  # characters of protected strings kept: ten conversations of 400K tokens are about 15M
 
 
+def text_ids(tok, s):
+    """The token ids of a text, special tokens not added. The batch call lets go of the GIL (encode() holds it, 270 ms for 200K tokens
+    in which no thread of the server runs: no reply is sent, no step started) and counts no offsets, which takes half of the time."""
+    batch = getattr(tok, "encode_batch_fast", None)
+    return batch([s], add_special_tokens=False)[0].ids if batch is not None else tok.encode(s, add_special_tokens=False).ids
+
+
+def any_of(names):
+    """A regular expression for the longest of the names that stands at a place, as a tree by their characters: tried one by one, the 1,000
+    names of Mistral 5 take 20 ms per 200K tokens of text, and nothing else runs meanwhile"""
+    tree = {}
+    for n in names:
+        d = tree
+        for c in n:
+            d = d.setdefault(c, {})
+        d[""] = None
+
+    def write(d):
+        ways = [re.escape(c) + write(x) for c, x in d.items() if c]
+        s = "(?:" + "|".join(ways) + ")" if len(ways) > 1 or ways and "" in d else "".join(ways)
+        return s + "?" if ways and "" in d else s
+    return write(tree)
+
+
 class Markers:
     def __init__(self, tok, tok_json=None):
         self.tok, self.tok_json = tok, tok_json
@@ -86,9 +112,9 @@ class Markers:
         self.suffixes = {m[i:] for m in names for i in range(1, len(m))}
         self.plen = max(map(len, names)) - 1 if names else 0
         self.blocks_rx = re.compile(r"(</tool_response>\s*<tool_response>)")
-        self.rx = re.compile("|".join(map(re.escape, [SENT] + names)))
+        self.rx = re.compile(any_of([SENT] + names))
         self.unrx = re.compile(SENT + "(.)", re.S)
-        self.atoms_rx = re.compile("(" + "|".join(map(re.escape, names)) + ")")
+        self.atoms_rx = re.compile("(" + any_of(names) + ")")
         self.out = out_marks(tok)
         self._plain, self._mu = None, threading.Lock()
         self._known, self._known_chars = {}, 0  # protect_str: long strings of earlier turns -> their protected form
@@ -155,25 +181,22 @@ class Markers:
         return x
 
     def protect_messages(self, messages):
-        out = []
-        for m in messages:
-            if not isinstance(m, dict):
-                out.append(m)
-                continue
-            c, wrapped = m.get("content"), None
-            if m.get("role") == "user" and isinstance(c, str):
-                s = c.strip()
-                o, e = "<tool_response>", "</tool_response>"
-                if len(s) >= len(o) + len(e) and s.startswith(o) and s.endswith(e):
-                    i, j = c.index(o) + len(o), c.rindex(e)
-                    parts = self.blocks_rx.split(c[i:j])  # odd: block boundaries, kept as written
-                    wrapped = c[:i] + "".join(x if k % 2 else self.protect_str(x) for k, x in enumerate(parts)) + c[j:]
-            p = {k: (v if k == "role" or (k == "content" and wrapped is not None) else self.protect(v))
-                 for k, v in m.items()}
-            if wrapped is not None:
-                p["content"] = wrapped
-            out.append(p)
-        return out
+        return [once(m, "marked", lambda: self._message(m)) if isinstance(m, dict) else m for m in messages]
+
+    def _message(self, m):
+        c, wrapped = m.get("content"), None
+        if m.get("role") == "user" and isinstance(c, str):
+            s = c.strip()
+            o, e = "<tool_response>", "</tool_response>"
+            if len(s) >= len(o) + len(e) and s.startswith(o) and s.endswith(e):
+                i, j = c.index(o) + len(o), c.rindex(e)
+                parts = self.blocks_rx.split(c[i:j])  # odd: block boundaries, kept as written
+                wrapped = c[:i] + "".join(x if k % 2 else self.protect_str(x) for k, x in enumerate(parts)) + c[j:]
+        p = {k: (v if k == "role" or (k == "content" and wrapped is not None) else self.protect(v))
+             for k, v in m.items()}
+        if wrapped is not None:
+            p["content"] = wrapped
+        return m if m.__class__ is Msg and p == m else p  # (a kept message without markers is its own marked form)
 
     def plain_tok(self):
         """The tokenizer without its added tokens (~0.4 s; the server builds it at start, review M2). The
@@ -198,7 +221,7 @@ class Markers:
             elif piece:
                 if SENT in piece:
                     plain = plain or self.plain_tok()
-                    ids += plain.encode(self.restore(piece), add_special_tokens=False).ids
+                    ids += text_ids(plain, self.restore(piece))
                 else:
-                    ids += self.tok.encode(piece, add_special_tokens=False).ids
+                    ids += text_ids(self.tok, piece)
         return ids

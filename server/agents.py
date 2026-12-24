@@ -30,6 +30,7 @@ import re
 import threading
 import time
 
+from core.history import Msg, once
 from qe_env import env_int, env_str
 
 SPAWN_TOOLS = ("Agent", "Task")
@@ -70,6 +71,10 @@ _seen = {}  # msg_hash: key of a message as it is -> its hash without white spac
 def msg_hash(m):
     """Hash of one message: role + content (+ tool calls / tool result id), whitespace-insensitive; the
     reasoning is left out (clients trim it or the server fills it from its cache)."""
+    return once(m, "hash", lambda: _msg_hash(m))
+
+
+def _msg_hash(m):
     d = {"r": m.get("role"), "c": _strip(m.get("content"))}
     if m.get("tool_calls"):
         d["t"] = _strip(m["tool_calls"])
@@ -89,7 +94,12 @@ def chain(messages):
     """Prefix hashes: chain[i] identifies messages[0..i]."""
     out, h = [], 0
     for m in messages:
-        h = _h(h.to_bytes(8, "little") + msg_hash(m).to_bytes(8, "little"))
+        v = m.made.get("chain") if m.__class__ is Msg else None
+        if v is None or v[0] != h:
+            v = h, _h(h.to_bytes(8, "little") + msg_hash(m).to_bytes(8, "little"))
+            if m.__class__ is Msg:
+                m.made["chain"] = v
+        h = v[1]
         out.append(h)
     return out
 

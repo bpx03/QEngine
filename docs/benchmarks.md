@@ -4,7 +4,7 @@ Back to the [README](../README.md). The numbers of each model are on its page: [
 [Qwen3.8-Flash-Next](models/qwen3.8-flash-next.md#benchmarks), [Qwen3.8-27B](models/qwen3.8-27b.md#benchmarks),
 [DeepSeek-V4.1-Flash](models/deepseek-v4.1-flash.md#benchmarks), [GLM-5.3-Flash](models/glm-5.3-flash.md#benchmarks),
 [gpt-oss-120B](models/gpt-oss-120b.md#benchmarks), [Inkling-2-Mini](models/inkling-2-mini.md#benchmarks),
-[Mistral 5 Nano](models/mistral-5-nano.md#benchmarks).
+[Mistral 5 Nano](models/mistral-5-nano.md#benchmarks), [Muse Glimmer 1.5](models/muse-glimmer-1.5.md#benchmarks).
 
 All numbers were measured by me on one machine: 3× RTX 3090 (24 GB, PCIe 4.0 x16, P2P through
 the patched driver unless noted), one NUMA node; "2 cards" are two of its cards. QEngine runs with its defaults. They
@@ -33,13 +33,17 @@ Single-stream decode (one conversation), prefill and quality of every model:
 | [gpt-oss-120B](models/gpt-oss-120b.md) | 3 | 301 / 301 | 13,280 / 5,055 | next-token KL 0.118 against an fp32 reference of the model, top-1 agreement 86.9 % |
 | [Inkling-2-Mini](models/inkling-2-mini.md) | 2 | 230 / 330 | 9,430 / 8,860 | next-token KL 0.00539 against an fp32 reference of the model, top-1 agreement 97.6 % (the official bf16 forward: 0.00592) |
 | Inkling-2-Mini | 1 | 162 / 223 | 6,186 / 4,945 | the same |
-| [Mistral 5 Nano](models/mistral-5-nano.md) | 3 | 498 / 606 | 14,141 / 12,401 | next-token KLD 0.0059 against an fp32 reference of the published weights, same top token 96.5 % (original mode: 0.0052, 97.4 %) |
-| Mistral 5 Nano | 2 | 256 / 303 | 7,978 / 7,684 | the same weights, near-ties in the router can pick another expert |
+| [Mistral 5 Nano](models/mistral-5-nano.md) | 3 | 535 / 671 | 20,815 / 20,263 | next-token KLD 0.0056 against an fp32 reference of the published weights, same top token 97.0 % (original mode: 0.0052, 97.4 %) |
+| Mistral 5 Nano | 2 | 333 / 379 | 11,592 / 13,092 | the same weights, near-ties in the router can pick another expert |
+| Mistral 5 Nano | 1 | 151 / 151 | 3,766 / 5,158 | next-token KLD 0.0065 against the same reference, same top token at 1,018 of 1,056 places |
+| [Muse Glimmer 1.5](models/muse-glimmer-1.5.md) | 1 | 160 / 288 | 3,683 / 3,054 | next-token KLD 0.036 against an fp32 reference of the published INT4 model, same top token at 807 of 864 places |
+| Muse Glimmer 1.5 | 2 | 243 / 411 | 7,067 / 5,919 | the same bits as on one card |
+| Muse Glimmer 1.5 | 3 | 339 / 590 | 10,232 / 8,631 | the same bits as on one card |
 
 Measured on one machine (3× RTX 3090, 24 GB, PCIe 4.0 x16, GPU P2P on), the QEngine 1.5.0 release-candidate builds
 with their default settings and the club-3090 benchmark tools (November 19, 2026); Qwen4-35B-A3B: A-KF decode with the 2.4.0 release build and its DFlash2 drafter (December 15, 2026), A-INT6 decode with the 1.7.3 build (December 6, 2026), B decode with the 1.7.2 build (December 5, 2026), A prefill with the 1.7.0 pre-release build (December 4, 2026), A-KF prefill with the 1.7.3 candidate build (December 6, 2026); Flash-Next decode with the 2.4.0 release build, 3 cards (December 15, 2026); DeepSeek-V4.1-Flash with a 2.5.0 pre-release build (December 18, 2026; its KL: a separate quantization harness, not the engine); Inkling-2-Mini with the 1.6.0
-release build (November 26, 2026; its KL: a development build, November 25, 2026); Mistral 5 Nano with 2.6.0 (December 21, 2026). Since 2.6.2 Mistral 5 Nano
-reads prompts faster than the table shows, and long conversations are much faster ([numbers](models/mistral-5-nano.md#long-conversations)).
+release build (November 26, 2026; its KL: a development build, November 25, 2026); Mistral 5 Nano and Muse Glimmer 1.5 with the 2.7.0
+release build (night of December 24, 2026; their KLDs: development builds of 2.7, Mistral's original mode: 2.6.0).
 
 Qwen4-35B-A3B on three cards: 956 / 2,123 tok/s in total at 4 / 16 streams; one stream alone 459 tok/s, or 551 with
 `QE_REPLICAS=0` ([details](models/qwen4-35b-a3b.md#three-cards-mixed-replicas)).
@@ -58,7 +62,8 @@ output stays at about one stream's. gpt-oss-120B at 90K: prompts of 86,786 to 89
 builds (Inkling-2-Mini's KL: a development build, November 25, 2026); the [8-pack](#quality) results are below. Inkling-2-Mini: the 1.6.0 release build, November 26, 2026, its
 server defaults (8 slots on 2 cards, GPUs 0 and 2 with P2P; 2 slots on one card, GPU 0), so the stream counts above its
 slots are not measured; greedy with the mix of nine prompt types it decodes about 320 tok/s single-stream on 2
-cards and 214 on one card ([Inkling-2-Mini](models/inkling-2-mini.md)).
+cards and 214 on one card ([Inkling-2-Mini](models/inkling-2-mini.md)). Mistral 5 Nano and Muse Glimmer 1.5: one run of `bench.sh` per card
+count (decode: mean of 5 replies, 10K prefill: mean of 3 prompts), with thinking off, which both models serve as effort `low`.
 
 ## Quality
 
@@ -116,7 +121,9 @@ reasons: reasoning effort low / medium):
 DeepSeek-V4.1-Flash, 1214 checkpoint: the 2.5.0 release build (December 19, 2026), the downloadable UD-IQ2_XXS set, 3 cards, server defaults. It is another checkpoint and another quantization than the 1017 column, so the two do not compare builds.
 
 Mistral 5 Nano: the 2.6.0 release build (December 21, 2026), 3 cards, server defaults (fast mode), one sampled run, reasoning effort low / high
-(the model always reasons). In the original mode (`M5_GDP=bf16`): 128 / 132 of 150.
+(the model always reasons). In the original mode (`M5_GDP=bf16`): 128 / 132 of 150. With 2.7.0, effort high: 134 of 150 (toolcall 12, instructfollow 15, structoutput 13, dataextract 14, reasonmath 15 and bugfind 15 of 15 each, hermesagent 16 of 20, cli 34 of 40).
+
+Muse Glimmer 1.5 with 2.7.0, one sampled run, effort `xhigh` (the model always reasons), 3 cards: 133 of 150 (toolcall 14, instructfollow 15, structoutput 14, dataextract 14, reasonmath 15 and bugfind 15 of 15 each, hermesagent 15 of 20, cli 31 of 40).
 
 Inkling-2-Mini: a QEngine development build (November 25, 2026), 2 cards (GPUs 0 and 2), server defaults; with thinking
 off it runs at reasoning effort `none` and still writes a short thought, so the club tools mark that leg as not

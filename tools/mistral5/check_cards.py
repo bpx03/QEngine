@@ -13,6 +13,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import signal
 import struct
 import subprocess
@@ -117,9 +118,11 @@ def links(t):
             return add('links', False, '%s ended with %s: see %s.log' % (name, r, os.path.join(A.out, name)))
         got.append((v, m[1] if m else '?'))
     (a, x), (b, y) = got
+    pick = next((w for n, _, w in rows if n == 'exchange'), '')   # the way the start chose for the prompts by itself
+    slow = x.isdigit() and y.isdigit() and 'prompts ' in pick and (int(x) < 0.85 * int(y) if 'prompts from card to card' in pick else int(y) < 0.85 * int(x))
     bad_ = next((i[:20] for i, j in zip(a, b) if i != j), None) if len(a) == len(b) else 'number of lines'
-    add('links', bad_ is None, ('P2P and host memory give the same 64 tokens and states' if bad_ is None else 'P2P and host memory differ, first at: %s' % bad_) +
-        '; 40,960 tokens read at %s tok/s with P2P, %s without' % (x, y))
+    add('links', bad_ is None and not slow, ('P2P and host memory give the same 64 tokens and states' if bad_ is None else 'P2P and host memory differ, first at: %s' % bad_) +
+        '; 40,960 tokens read at %s tok/s with P2P, %s without' % (x, y) + ('; THE START CHOSE THE SLOWER WAY for the prompts' if slow else ''))
 
 
 def engine(t):
@@ -171,12 +174,36 @@ def ask(body, limit=300):
     return r['choices'][0]['message'], r.get('usage') or {}, time.time() - t0
 
 
+def page_effort(dump):
+    """[srv-side-effort] a web page as Claude Code asks for it (one message, no tools, no `thinking`, its session in metadata; the session's effort is high) and an agent's turn at the same effort: the effort that stands in the rendered
+    prompt (QE_DUMP_PROMPTS). The page: low, with QE_SIDE_EFFORT=0 the session's; the turn: always the session's"""
+    page = 'Web page content:\n---\nThe harbour museum opens at 9:40 and closes at 17:15. On Mondays it stays closed.\n---\nWhen does the museum open? Answer with the time only.'
+    tool = [{'name': 'get_weather', 'description': 'Weather of a city', 'input_schema': {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'required': ['city']}}]
+    got = []
+    for more in ({}, {'tools': tool}):
+        body = dict({'model': 'm', 'max_tokens': 1500, 'temperature': 0, 'messages': [{'role': 'user', 'content': page}], 'output_config': {'effort': 'high'},
+                     'metadata': {'user_id': json.dumps({'session_id': 'check'})}}, **more)
+        q = urllib.request.Request('http://127.0.0.1:%d/v1/messages' % A.port, json.dumps(body).encode(), {'Content-Type': 'application/json'})
+        t0 = time.time()
+        r = json.load(urllib.request.urlopen(q, timeout=300))
+        s, text = time.time() - t0, ''.join(x.get('text', '') for x in r['content'] if x['type'] == 'text')
+        last = max((x for x in os.listdir(dump) if x.endswith('.txt')), key=lambda x: float(x[:-4]))
+        e = re.findall(r'"reasoning_effort": "(\w+)"', open(os.path.join(dump, last)).read())
+        got.append((e[-1] if e else '?', '9:40' in text, s, r['usage']['output_tokens']))
+    v = os.environ.get('QE_SIDE_EFFORT', '').strip().lower()
+    want = {'': 'low', 'low': 'low', 'minimal': 'low', 'xhigh': 'max', 'max': 'max'}.get(v, 'high')   # (0, off and an unknown word: the session's; medium is high on this model)
+    add('server_page_effort', got[0][:2] == (want, True) and got[1][:2] == ('high', True),
+        "session at high effort: a page's prompt at %s (%s expected; %.1f s, %d tokens), an agent's turn at %s (%.1f s, %d tokens); right answers %d of 2" % (got[0][0], want, got[0][2], got[0][3], got[1][0], got[1][2], got[1][3], got[0][1] + got[1][1]))
+
+
 def server(t):
     if A.only and 'server' not in A.only:
         return
     log = os.path.join(A.out, 'server.log')
     before = smi('memory.used')
-    env = dict(os.environ, QE_DEVICES=A.devices, CUDA_DEVICE_ORDER='PCI_BUS_ID')
+    dump = os.path.join(os.path.abspath(A.out), 'prompts')
+    shutil.rmtree(dump, ignore_errors=True)
+    env = dict(os.environ, QE_DEVICES=A.devices, CUDA_DEVICE_ORDER='PCI_BUS_ID', QE_READ_AHEAD='0', QE_DUMP_PROMPTS=dump)
     with open(log, 'w') as f:
         p = subprocess.Popen(['bash', ROOT + '/server/run.sh', str(A.port), '--host', '127.0.0.1', '--model', A.model, '--vision', '1'], stdout=f, stderr=subprocess.STDOUT, env=env, start_new_session=True)
     try:
@@ -206,6 +233,10 @@ def server(t):
         except ValueError:
             city = '?'
         add('server_tool_call', c.get('name') == 'get_weather' and 'isbon' in city, '%.1f s: %s(%s)' % (s, c.get('name'), city))
+        try:
+            page_effort(dump)
+        except Exception as x:                                                   # (the checks below still run)
+            add('server_page_effort', False, '%s: %s (see %s)' % (type(x).__name__, x, log))
         def chunk(k, d):
             return struct.pack('>I', len(d)) + k + d + struct.pack('>I', zlib.crc32(k + d))
         for name, w in (('server_image', 448), ('server_large_image', 1540)):   # one red square; the largest needs the most room on the encoder's card

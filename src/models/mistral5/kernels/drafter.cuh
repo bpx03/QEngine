@@ -2,6 +2,7 @@
 // sparse MQA + MoE block on a single residual, mtp_norm, the shared head. The block runs on the jobs of the decode step (step_mtp.cuh).
 // A pass has `n` rows, consecutive positions of one sequence: all leave K/V and an index key, the last one becomes a draft.
 constexpr int MTPR = 8;            // rows of a pass at most
+constexpr int PSTW = 40;           // words of a pass in the table of stamps (PST, step_mtp_stat.cuh)
 static_assert(MTPR <= STEP_MAX, "a step gives a slot up to MTPR tokens: raise STEP_MAX (engine.h), the server's run-ahead bound (qe_ahead_tokens)");
 constexpr int MXS = 2 * H;         // input of mtp_linear, from row to row
 // Rows of a pass as the host gives them, a ring of 8 by step tag. src: row of the main step whose head input is read, -1: that of the pass before. n = 0: one row, the draft
@@ -18,6 +19,7 @@ struct MtpBegin {
     Ctl* ctl; const MtpTab* tab; unsigned* sig; int nsig; const bf16* emb;
     const bf16 *x, *hx; const float *ss, *hs;            // head inputs [row][RS] and their sums of squares: of the main step, of the pass before
     const bf16 *ne, *nh; bf16* out; int nr, fq;
+    volatile u64* stamp = nullptr;                       // host memory, [tag & 7][PSTW]: card 0 notes when a pass begins (step_mtp_stat.cuh); 0: off
     static constexpr int RU = MAXR;
     static int blocks(int rows) { return 1 + 2 * rows; }   // of 384 threads
     DI void run(int blk, int, u64*) const {
@@ -26,6 +28,7 @@ struct MtpBegin {
         const MtpTab& a = tab[ctl->step & 7u];           // the tag moves in the last launch of a pass (DraftEnd)
         const unsigned n = a.n;
         if (blk == 0) {
+            if (stamp && t == 0) stamp[(ctl->step & 7u) * PSTW] = gtimer();
             for (int i = t * 4; i < nsig; i += blockDim.x * 4) *(uint4*)(sig + i) = make_uint4(0, 0, 0, 0);
             if (t < nr) ctl->cnt[t] += 1u;
             if (t < MTPR && n) ctl->pos[t] = a.pos[t], ctl->tok[t] = a.tok[t], ctl->seq[t] = a.seq, ctl->seg[t] = 0, ctl->bad[t] = 0;
@@ -223,6 +226,7 @@ DI bool draft_noise(float2 (&v)[DC / 32], const HeadP& p, int row, float& f) {
 // Last job of a pass, one block, after DraftRescore: the draft over all cards and its probability (sum = 0: among the rescored rows). Leaves the next pass its row, and moves the step tag
 struct DraftEnd {
     HeadP p; const float *sum, *hs; int nw, at;          // nw: warps of the screen; at: the row of the draft in this pass
+    volatile u64* stamp = nullptr;
     static constexpr int RU = MAXR;
     DI void run(int, int, u64*) const {
         if (threadIdx.x >= 32) return;
@@ -259,7 +263,7 @@ struct DraftEnd {
             if (g == p.e.rank) continue;
 #if M5_NG == 4
             const float3 v = ex_of(in, g, p.e.rank);
-#elif M5_NG == 2 || M5_NG == 3
+#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3
             const float3 v = ex_recv(p.e, 0, 1, 0, tag, g);
 #endif
             const int i = __float_as_int(v.y);
@@ -273,6 +277,7 @@ struct DraftEnd {
         const float conf = z >= 1.f ? 1.f / z : z > 0.f ? 1.f : 0.f;                     // a NaN becomes 0
         Ctl& c = *p.ctl;
         const unsigned step = c.step, pos = c.pos[at];
+        if (stamp) stamp[(step & 7u) * PSTW + 1] = gtimer();
         if (p.outr) p.outr[step & 7u] = (u64)step << 32 | (u64)(unsigned)(conf * 16383.f) << 18 | (unsigned)(bi & (VOCAB - 1));
         c.tok[0] = (unsigned)(bi & (VOCAB - 1)), c.pos[0] = pos + 1, c.seq[0] = c.seq[at], c.seg[0] = 0, c.bad[0] = 0;
         c.base = step, c.step = step + 1;
@@ -288,9 +293,11 @@ struct CountFull {
 };
 struct MtpInR {                    // MtpBegin's two blocks per row, of 384 threads
     const Ctl* ctl; const MtpSrc* tab; const bf16* emb; const bf16 *x, *hx; const float *ss, *hs; const bf16 *ne, *nh; bf16* out; int fq;
+    volatile u64* stamp = nullptr;
     DI void run(int half, int row, u64*) const {
         __shared__ float sq[12];
         const int t = threadIdx.x, lane = t & 31, src = tab[ctl->step & 7u].src[row], i0 = src < 0 ? -1 - src : src;
+        if (stamp && !half && !row && !t) stamp[(ctl->step & 7u) * PSTW] = gtimer();
         const bf16* in = half ? (src < 0 ? hx : x) + (size_t)i0 * RS : emb_row(emb, (int)ctl->tok[row]);
         const bf16* nw = (half ? nh : ne) + t * 8;
         const uint4 z = *(const uint4*)(in + t * 8);
@@ -406,7 +413,7 @@ struct DraftRescoreR {
     }
 };
 struct DraftEndR {                 // a block per row: the draft over all cards and its probability among the rescored rows
-    HeadP p; const float* hs;
+    HeadP p; const float* hs; volatile u64* stamp = nullptr;
     DI void run(int, int row, u64*) const {
         if (threadIdx.x >= 32) return;
         const int lane = threadIdx.x;
@@ -437,7 +444,7 @@ struct DraftEndR {                 // a block per row: the draft over all cards 
             if (g == p.e.rank) continue;
 #if M5_NG == 4
             const float3 v = ex_of(in, g, p.e.rank);
-#elif M5_NG == 2 || M5_NG == 3
+#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3
             const float3 v = ex_recv(p.e, row, 1, 0, tag, g);
 #endif
             const int i = __float_as_int(v.y);
@@ -449,6 +456,7 @@ struct DraftEndR {                 // a block per row: the draft over all cards 
         for (int g = 0; g < NG; g++) z += sum[g] * expf(fmaxf(oth[g] - top, -80.f));
         const float conf = z >= 1.f ? 1.f / z : z > 0.f ? 1.f : 0.f;   // a NaN becomes 0
         const unsigned step = p.ctl->step;
+        if (stamp) stamp[(step & 7u) * PSTW + 1 + row] = gtimer();
         if (p.outr) p.outr[(step & 7u) * MAXR + row] = (u64)step << 32 | (u64)(unsigned)(conf * 16383.f) << 18 | (unsigned)(bi & (VOCAB - 1));
     }
 };

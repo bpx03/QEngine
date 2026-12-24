@@ -6,7 +6,7 @@
 # Placeholders (a NAME in double curly braces) are filled by launcher/qengine.ps1; a list line whose placeholder is
 # empty is dropped. SLOTS = "Max conversations at once" from the settings (maxConversations; empty = the engine's
 # automatic choice): FLASH_MAX_SEQS for Qwen4 / Flash-Next, QE_MAX_SEQS for the 27B (its 1-card profile: 4 when
-# automatic), M5_SLOTS for Mistral 5 Nano.
+# automatic), M5_SLOTS for Mistral 5 Nano, GLIMMER_SLOTS for Muse Glimmer 1.5.
 # A profile starts at a "# @profile <name> cards=<n>" line and runs to the next one.
 # Paths use forward slashes (llama-swap splits the command line like a shell) and are quoted (spaces).
 # GPU ids are in PCI bus order (CUDA_DEVICE_ORDER=PCI_BUS_ID, the nvidia-smi order). The card that drives a display
@@ -296,6 +296,63 @@ models:
       - "HOME={{DATA}}"
       - "PYTHONUTF8=1"
       - "QE_EFFORT_BY_MODEL=qe-m5-3c-low-1m=low,qe-m5-3c-xhigh-1m=max,qe-m5-3c-off-1m=low"
+    concurrencyLimit: 32
+    filters:
+      stripParams: "${QE_STRIP}"
+    ttl: 31536000
+
+  # @profile qe-gl-262k cards=1
+  qe-gl-262k:
+    # Muse Glimmer 1.5 30B (Meta's INT4 + its assistant), 1 card with 24 GB, context 262K
+    cmd: ${QE_SRV} --model "{{MODEL_GL}}" --served-name qe-gl-262k --devices 0
+    cmdStop: ${QE_STOP}
+    aliases: [qe-gl-low-262k, qe-gl-xhigh-262k, qe-gl-off-262k]
+    env:
+      - "CUDA_DEVICE_ORDER=PCI_BUS_ID"
+      - "CUDA_VISIBLE_DEVICES={{GPU1}}"
+      - "QE_LIB={{ROOT}}/build/qglimmer.dll"
+      - "GLIMMER_SLOTS={{SLOTS}}"
+      - "HOME={{DATA}}"
+      - "PYTHONUTF8=1"
+      - "QE_EFFORT_BY_MODEL=qe-gl-low-262k=low,qe-gl-xhigh-262k=xhigh,qe-gl-off-262k=low"
+    concurrencyLimit: 32
+    filters:
+      stripParams: "${QE_STRIP}"
+    ttl: 31536000
+
+  # @profile qe-gl-2c-262k cards=2
+  qe-gl-2c-262k:
+    # Muse Glimmer 1.5 30B, 2 cards from 16 GB each (no P2P: the cards exchange through pinned host memory), context 262K
+    cmd: ${QE_SRV} --model "{{MODEL_GL}}" --served-name qe-gl-2c-262k --devices 0,1
+    cmdStop: ${QE_STOP}
+    aliases: [qe-gl-2c-low-262k, qe-gl-2c-xhigh-262k, qe-gl-2c-off-262k]
+    env:
+      - "CUDA_DEVICE_ORDER=PCI_BUS_ID"
+      - "CUDA_VISIBLE_DEVICES={{GPU2}}"
+      - "QE_LIB={{ROOT}}/build/qglimmer.dll"
+      - "GLIMMER_SLOTS={{SLOTS}}"
+      - "HOME={{DATA}}"
+      - "PYTHONUTF8=1"
+      - "QE_EFFORT_BY_MODEL=qe-gl-2c-low-262k=low,qe-gl-2c-xhigh-262k=xhigh,qe-gl-2c-off-262k=low"
+    concurrencyLimit: 32
+    filters:
+      stripParams: "${QE_STRIP}"
+    ttl: 31536000
+
+  # @profile qe-gl-3c-262k cards=3
+  qe-gl-3c-262k:
+    # Muse Glimmer 1.5 30B, 3 cards, context 262K (with the display card only when opted in: it then holds only its share of the weights)
+    cmd: ${QE_SRV} --model "{{MODEL_GL}}" --served-name qe-gl-3c-262k --devices 0,1,2
+    cmdStop: ${QE_STOP}
+    aliases: [qe-gl-3c-low-262k, qe-gl-3c-xhigh-262k, qe-gl-3c-off-262k]
+    env:
+      - "CUDA_DEVICE_ORDER=PCI_BUS_ID"
+      - "CUDA_VISIBLE_DEVICES={{GPU3}}"
+      - "QE_LIB={{ROOT}}/build/qglimmer.dll"
+      - "GLIMMER_SLOTS={{SLOTS}}"
+      - "HOME={{DATA}}"
+      - "PYTHONUTF8=1"
+      - "QE_EFFORT_BY_MODEL=qe-gl-3c-low-262k=low,qe-gl-3c-xhigh-262k=xhigh,qe-gl-3c-off-262k=low"
     concurrencyLimit: 32
     filters:
       stripParams: "${QE_STRIP}"

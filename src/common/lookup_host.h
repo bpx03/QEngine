@@ -34,6 +34,10 @@ struct Hist {
         }
     }
     void set(const int* p, int n) { clear(), add(p, n); }
+    void cut(int n) {          // back to the first n tokens: the chains give up their newest ends first
+        for (; known > std::max(0, n - 1); prev.pop_back()) if (--known >= G - 1) head[bucket(&t[known - G + 1])] = prev[known];
+        if (n < (int)t.size()) t.resize(n);
+    }
     int size() const { return (int)t.size(); }
     Match find() const {
         Match b;

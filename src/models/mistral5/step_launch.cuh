@@ -44,6 +44,7 @@ template <class P> static int on_card(const Card& c, int T, bool mr) {
     CU(cudaFuncGetAttributes(&a, mr ? k_stage<P, true> : k_stage<P, false>));
     const int dev = dev_of(c.r);
     CU(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    if (const char* t = getenv("M5_TEST_SMS"); t && *t) sms = std::max(1, atoi(t));   // test only, as in step.cuh: the start's cut of the context as on a card with so many SMs
     CU(cudaDeviceGetAttribute(&s.file, cudaDevAttrMaxRegistersPerMultiprocessor, dev));
     CU(cudaDeviceGetAttribute(&s.threads, cudaDevAttrMaxThreadsPerMultiProcessor, dev));
     CU(cudaDeviceGetAttribute(&s.shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
@@ -92,6 +93,7 @@ template <int G, int B, int U> struct Gi<BfG<G, B, U>> { static constexpr int rp
 template <> struct Gi<BfRow> { static constexpr int rpu = 1, warps = 1; };
 template <class G> static int grid(int rows, int T) {
     const int per = T / 32 / Gi<G>::warps * Gi<G>::rpu;
+    MCHECK(per > 0, "a GEMV of %d warps a tile in blocks of %d threads", Gi<G>::warps, T);   // (one card, steps of several rows: the GDP's wo has 6 warps a tile)
     return (rows + per - 1) / per;
 }
 static GemvP gemv(const Mat& m, const void* x, int xr, void* y, int yr, const float* ss, int n) {
@@ -156,7 +158,19 @@ void Engine::Impl::launch_block(Card& c, int b, int cap) {
         be = (double)TOPK * R;
         up = gemv(l.up, c.latn + LATR * r, LAT, c.pup, RS, c.ssl, LAT);
         gat = Gather<>{{ex(RB1), c.yrd, l.bias, c.lat, c.ids, c.ew, c.kmin, c.kscale}};
+        if (KEEP && l.keep.k && R == 1) {                                // w1 by its own numbers
+            KeepP kp = l.keep;
+            e1.ids = kp.to = c.ids + c.rows * ISS, gat.kp = keep_of(kp);
+        }
+#ifdef M5_XTAB_ON
+        { const TabP tp = xtp(c, l, true); e1.ids = tp.n1, e2.ids = tp.n2, gat.tb = tp; e1.wc = tp.xw; }   // w1 and w2 by their places; the exchange: w1 waits for the layer's ready word
+        xhostrows(gat.p, c, l);
+#endif
         lat = LatAr{{ex(RB2), c.w2p, l.lnw, c.latn, c.ssl}};
+#ifdef M5_XTAB_ON
+        lat.xw = gat.tb.xw;
+        if (xlane_step && lat.xw) lat.tin = xtin, lat.tout = xtout;
+#endif
     }
     if (k.ffn) s1 = gemv(l.s1, c.x1, RS, c.as, ASS, c.ss1, H), s2 = gemv(l.s2, c.as, ASS, c.psh, NPS * RS, nullptr, 1), s1.fq = s2.fq = fq, s2.w = l.s2c;
     const ArP amix = k.ffn ? ar(c, 2 * b, c.pwo, nullptr, &l.wmix, &l.ffn, nullptr, false) : ar(c, 2 * b, c.pwo, nullptr, &l.wmix, nmix, nsc, nln);
@@ -175,7 +189,7 @@ void Engine::Impl::launch_block(Card& c, int b, int cap) {
             const int nd = Delta16<false>::blocks(T), nm = nd + 32;
             if (E) launch(c, "H1 gdp|rd>gat", T1, jobs(dep(Db{rd}, nullptr, 0, cR), n3, dep(gat, cR, n3, nullptr), 1, pS, 6, Db{gdb}, d3, g, ng), l.gdp.bytes() + l.db.bytes() + l.rd.bytes() + bH, n3,
                           {{"rd", 0, n3}, {"gather", n3, 1}, {"gdp", n3 + 7 + d3, ng}});
-            else launch(c, "Q1 gdp", T1, jobs(pS, 6, Db{gdb}, d3, g, ng), l.gdp.bytes() + l.db.bytes() + bH);
+            else launch(c, "Q1 gdp", T1, jobs(pS, 6, Db{gdb}, d3, g, ng), l.gdp.bytes() + l.db.bytes() + bH, -1, {{"db", 6, d3}, {"gdp", 6 + d3, ng}});
             // a block of e1 holds two 16-row tiles of one expert: e2 starts when the w1 of its expert is done
             const Pf pw{l.wo.p, l.wo.bytes(), 32};
             const auto dd = dep(dl, nullptr, 0, cD);
@@ -231,7 +245,7 @@ void Engine::Impl::launch_block(Card& c, int b, int cap) {
             Need nd = sj.need;
             nd.nb = 16;
             const int nn = c.ram ? nd.nb : 0;
-            if (tc) launch(c, "A2b sel>need|kv|e1", T, jobs(dep(sj.sg, nullptr, 0, cD), nsg, Dep<Nop>{{}, nullptr, cD, c.ctl, 0, (unsigned)(SEL_NB - 1 - nsg)}, 1, dep(sj.put, nullptr, 0, cD), 1, dep(nd, cD, SEL_NB, nullptr), nn, Lp<E1>{{e1}, ne1, nb1}, nb1), be1, -1,
+            if (tc) launch<KEEP ? 128 : 0, KEEP ? 4 : 0>(c, "A2b sel>need|kv|e1", T, jobs(dep(sj.sg, nullptr, 0, cD), nsg, Dep<Nop>{{}, nullptr, cD, c.ctl, 0, (unsigned)(SEL_NB - 1 - nsg)}, 1, dep(sj.put, nullptr, 0, cD), 1, dep(nd, cD, SEL_NB, nullptr), nn, Lp<E1>{{e1}, ne1, nb1}, nb1), be1, -1,
                             {{"select", 0, nsg}, {"kv", nsg + 1, 1}, {"need", nsg + 2, nn}, {"e1", nsg + 2 + nn, nb1}}, nsg);
             else if (c.split) launch(c, "A2 sel|e1", T, jobs(dep(sl, nullptr, 0, cD), nsel, Dep<Nop>{{}, nullptr, cD, c.ctl, 0, (unsigned)(SEL_NB - nsel)}, 1, sj.put, 1, dep(sj.own, cD, SEL_NB, nullptr), scan || c.ram ? 1 : 0, Lp<E1>{{e1}, ne1, nb1}, nb1), be1, -1,
                                 {{"select", 0, nsel}, {"kv", nsel + 1, 1}, {"own", nsel + 2, scan}, {"e1", nsel + 2 + scan, nb1}}, nsel);
@@ -256,7 +270,10 @@ void Engine::Impl::launch_block(Card& c, int b, int cap) {
         using S1 = Tc<F8, 2, 6, E_ACT, IN_RMS>; using U = BfG<M5_UPG>;
         const int T = 192, n1 = grid<S1>(Er, T), n2 = S2::blocks(H, s2.nb, 0), nu = grid<U>(H, T), nl = k.mqa ? 0 : (LatAr::threads + T - 1) / T, nb = n1 + nl;
         affn.np = S2::parts_of(s2.nb);
-        unsigned *cP = sig(), *cL = (sig(), sig());                        // cP: a counter per 32 rows of w1 (two slots)
+        unsigned* cP = sig();                                              // cP: a counter per 32 rows of w1 (CPS slots)
+        for (int i = 1; i < CPS; i++) sig();
+        unsigned* cL = sig();
+        MCHECK(ns <= SIGB, "block %d: %d slots of counters, a block has %d", b, ns, SIGB);
         s2.ctl = c.ctl;
         const S2 sh2{s2, affn.np, cP, 2 * R};
         // M + E: the latents are summed beside w1; * + E: in the launch before

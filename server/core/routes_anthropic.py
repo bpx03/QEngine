@@ -15,9 +15,10 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from agents import _key, session_of
 from core import runtime
 from core.detok import LpText
+from core.history import LATER
 from core.job import Cancelled
-from core.request import (InputError, OMITTED_NOTE, OMITTED_PARTS, UNSUPPORTED_PARTS, bad_param, content_parts,
-                          guard_budget, image_part, reply_thinking, request_shape_error, structured, template_kwargs,
+from core.request import (InputError, OMITTED_NOTE, OMITTED_PARTS, UNSUPPORTED_PARTS, anthropic_kwargs, bad_param, content_parts,
+                          guard_budget, image_part, no_part, video_part, reply_thinking, request_shape_error, structured, template_kwargs,
                           tool_choice_of)
 from core.runtime import KEEPALIVE, keepalive_due, stamped
 from core.stats import log_stats, timings
@@ -283,11 +284,12 @@ def anthropic_to_messages(body):
                     texts.append(image_part(b))
                 elif b.get("type") in OMITTED_PARTS:
                     texts.append({"type": "text", "text": OMITTED_NOTE})
+                elif video_part(b):
+                    texts.append(video_part(b))
                 elif b.get("type") in UNSUPPORTED_PARTS:
-                    raise InputError(f"{UNSUPPORTED_PARTS[b['type']]} input is not supported (content block type "
-                                     f"{b['type']!r}); only text and images")
+                    raise no_part(b["type"], "block")
             if texts:
-                if any(t["type"] == "image" for t in texts):  # text blocks joined by newlines
+                if any(t["type"] in ("image", "video") for t in texts):  # text blocks joined by newlines
                     parts = []
                     for t in texts:
                         if t["type"] == "text" and parts and parts[-1]["type"] == "text":
@@ -338,7 +340,12 @@ def add_routes(app, gen, args, model_name):
             kw = gen.effort_rules.client_effort(template_kwargs(body, args.think, args.reasoning_effort,
                                                                 anthropic=True, off=gen.effort_rules.off))
             request_budget(body, kw)  # (budget 0: rendered without thinking, as the request would be)
-            ids, _ = await gen.prompt_async(anthropic_to_messages(body), anthropic_tools(body.get("tools")), kw)
+            with gen.asked(anthropic_to_messages(body)) as kept:
+                ids, _ = await gen.prompt_async(kept, anthropic_tools(body.get("tools")), kw, req=req, counts=True)
+            if gen.too_long(ids):
+                gen.forget(kept)
+            else:   # (an image may be known by its header only)
+                gen.accept(kept, LATER)
         except (InputError, BudgetError) as ex:
             return JSONResponse({"type": "error", "error": {"type": getattr(ex, "etype", "invalid_request_error"),
                                                             "message": str(ex)}},
@@ -353,7 +360,7 @@ def add_routes(app, gen, args, model_name):
             return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": bad[1]}},
                                 status_code=400)
         gen.param_notes.check(body)  # [feature-matrix]
-        bad = bad_param(body, "stop_sequences", ("max_tokens", "temperature", "top_p", "top_k", "presence_penalty", "frequency_penalty"))
+        bad = bad_param(body, "stop_sequences", ("max_tokens", "temperature", "top_p", "top_k", "seed", "presence_penalty", "frequency_penalty"))
         if bad:
             return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": bad[1]}}, status_code=400)
         if env_str("QE_DUMP_PROMPTS"):  # the request as received (prompt() writes the rendered text next to it)
@@ -361,8 +368,7 @@ def add_routes(app, gen, args, model_name):
             with open(os.path.join(env_str("QE_DUMP_PROMPTS"), f"{time.time():.3f}.json"), "w") as f:
                 json.dump(body, f, ensure_ascii=False, indent=1)
         tools = anthropic_tools(body.get("tools"))
-        kw = gen.effort_rules.client_effort(template_kwargs(body, args.think, args.reasoning_effort, anthropic=True,
-                                                                     off=gen.effort_rules.off))
+        kw = anthropic_kwargs(body, args.think, args.reasoning_effort, gen.effort_rules, formats.active().SIDE_EFFORT)
         try:
             budget, budget_src = budget_source(body, kw, gen.budget_map, gen.effort_rules)
         except BudgetError as ex:
@@ -386,21 +392,25 @@ def add_routes(app, gen, args, model_name):
                                 status_code=400)
         try:
             msgs = anthropic_to_messages(body)
-            ids, aff = await gen.prompt_async(msgs, tools, kw, body.get("metadata"), track=True,
-                                              guard_on=body.get("loop_guard") is not False, guard_think=grammar is None)
+            with gen.asked(msgs) as kept:
+                ids, aff = await gen.prompt_async(kept, tools, kw, body.get("metadata"), track=True,
+                                                  guard_on=body.get("loop_guard") is not False, guard_think=grammar is None, req=req)
         except InputError as ex:
             return JSONResponse({"type": "error", "error": {"type": "api_error" if ex.status == 503 else ex.etype,
                                                             "message": str(ex)}},
                                 status_code=ex.status)
         if gen.too_long(ids):
+            gen.forget(kept)
             return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": gen.too_long(ids)}},
                                 status_code=400)
+        gen.accept(kept)
         if body.get("loop_guard") is False:  # per request off-switch of the cross-turn loop guard
             ids.guard = None
         budget, budget_src = guard_budget(ids, budget, budget_src)
         stop = body.get("stop_sequences")
         params = {"temperature": body.get("temperature"), "top_p": body.get("top_p"),
                   "top_k": body.get("top_k"), "max_tokens": body.get("max_tokens"),
+                  "seed": body.get("seed"),  # (not Anthropic's: benchmarks that repeat a sampled reply, as /v1/chat/completions)
                   "ignore_eos": bool(body.get("ignore_eos")),  # benchmarks (as /v1/chat/completions)
                   "stop": [stop] if isinstance(stop, str) else stop, "grammar": grammar, "tool_choice": tchoice,
                   "steering_sel": steer, "think_budget": budget,
@@ -516,7 +526,7 @@ def add_routes(app, gen, args, model_name):
                 return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": str(r)}},
                                     status_code=400)
             return JSONResponse({"type": "error", "error": {"type": "api_error",
-                                                            "message": f"engine error: {r}"}}, status_code=500)
+                                                            "message": f"engine error: {r}"}}, status_code=getattr(r, "status", 500))
         parser, parts, st, calls = r
         content = []
         as_is = formats.active().VERBATIM

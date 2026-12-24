@@ -39,6 +39,7 @@ $ModelDirs = [ordered]@{
     MODEL_FN = @{ name = "Qwen3.8-Flash-Next-QE-INT4"; hf = "bpx03/Qwen3.8-Flash-Next-QEngine"; label = "Qwen3.8-Flash-Next" }
     MODEL_27 = @{ name = "Qwen3.8-27B-INT4"; hf = "RedHatAI/Qwen3.8-27B-INT4"; label = "Qwen3.8-27B" }
     MODEL_M5 = @{ name = "Mistral-5-Nano"; hf = "mistralai/NemoChonk-Nano-95B-A7B-Preview --revision 8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07"; label = "Mistral 5 Nano" }
+    MODEL_GL = @{ name = "Muse-Glimmer-1.5-30B-INT4"; hf = "meta-models/Muse-Glimmer-1.5-30B-INT4 --revision a40eef960bfbb0afd41ced4ba1fc168f46d968bf"; label = "Muse Glimmer 1.5" }
 }
 
 $script:Warnings = 0
@@ -240,6 +241,10 @@ function Invoke-Checks($s) {
         $p = Get-ModelPath $s $k
         if (Test-ModelDir $p) { Ok "$($ModelDirs[$k].label): $p" }
         else { Info "$($ModelDirs[$k].label): not found at $p (hf download $($ModelDirs[$k].hf) --local-dir `"$p`")" }
+        # the drafter of Muse Glimmer lies beside the model; without it replies come one token at a time
+        if ($k -eq "MODEL_GL" -and (Test-ModelDir $p) -and -not (Test-Path -LiteralPath (Join-Path "$p-assistant" "model.safetensors"))) {
+            Info "Muse Glimmer 1.5: its assistant (drafts, faster replies) is not at $p-assistant (hf download meta-models/Muse-Glimmer-1.5-30B-INT4-assistant --revision 1966a87abdb368b106ae19d1382667ecf6d0b928 --local-dir `"$p-assistant`")"
+        }
     }
     return $gpus
 }

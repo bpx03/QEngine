@@ -98,13 +98,15 @@ struct STop {                          // one block
 #pragma unroll
         for (int q = 0; q < NG; q++) g[q] = q == x.rank ? make_float3(L, b, d) : ex_of(in, q, x.rank);
         L = fmaxf(fmaxf(g[0].x, g[1].x), fmaxf(g[2].x, g[3].x));
-#elif M5_NG == 2 || M5_NG == 3
+#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3
 #pragma unroll
         for (int q = 0; q < NG; q++) { g[q] = q == x.rank ? make_float3(L, b, d) : ex_recv(x, row, 1, 0, tag, q); }
 #if M5_NG == 3
         L = fmaxf(fmaxf(g[0].x, g[1].x), g[2].x);
 #elif M5_NG == 2
         L = fmaxf(g[0].x, g[1].x);
+#elif M5_NG == 1
+        L = g[0].x;
 #endif
 #endif
         float P = -INFINITY, w = L;
@@ -181,7 +183,7 @@ struct SWin {                          // one block
             if (g == x.rank) continue;
 #if M5_NG == 4
             const float3 v = ex_of(in, g, x.rank);
-#elif M5_NG == 2 || M5_NG == 3
+#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3
             const float3 v = ex_recv(x, row, 1, 0, tag, g);
 #endif
             const int i = __float_as_int(v.y);
@@ -257,7 +259,7 @@ struct SEnd {                          // one block; the only writer of pos and 
             if (g == x.rank) continue;
 #if M5_NG == 4
             const float3 a = ex_of(in1, g, x.rank), c = ex_of(in2, g, x.rank);
-#elif M5_NG == 2 || M5_NG == 3
+#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3
             x.slot = 1;
             const float3 a = ex_recv(x, row, 1, 0, tag, g);
             x.slot = 2;

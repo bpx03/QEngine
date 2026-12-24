@@ -5,6 +5,7 @@ import re
 from content_markers import OUT_MARK, mark, unmark
 from core.runtime import diag, diag_dump
 from formats.base import ChatFormat
+from formats.settled import Rule
 from formats.tools import _tool_props, coerce_tool_arg, open_tag_nogt
 
 
@@ -273,6 +274,11 @@ class QwenFormat(ChatFormat):
 
     def parse_calls(self, text, tools, ended=False):
         return parse_calls(text, tools, ended)
+
+    def settled(self, template):
+        """Every turn of the history stays as it was written once: unless the client asks to drop old reasoning, or numbers the images"""
+        if template in ("4ea182f215ca6e18", "58b96a97258605e6"):  # qwen38_syssafe.jinja, Qwen4-35B-A3B's own
+            return Rule({"enable_thinking": None, "reasoning_effort": None, "preserve_thinking": lambda v: v is True})
 
     def render(self, gen, r_msgs, r_tools, kw, guard, guard_think):
         text = gen.tmpl.render(r_msgs, r_tools, **kw)

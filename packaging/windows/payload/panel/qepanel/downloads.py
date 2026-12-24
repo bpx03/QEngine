@@ -87,6 +87,29 @@ def remote_manifest(repo, revision=None):
     return info.sha, files
 
 
+def model_manifest(model, folder):
+    """remote_manifest of a model and of the repositories that belong to it (models.json "with": hfRepo, revision, suffix). The files of
+    those lie beside the model's folder, in <folder><suffix>: "../<folder><suffix>/<file>", each with its own repo and revision."""
+    rev, files = remote_manifest(model["hfRepo"], model.get("revision"))
+    for w in model.get("with") or []:
+        r, more = remote_manifest(w["hfRepo"], w.get("revision"))
+        beside = os.path.basename(os.path.normpath(folder)) + w["suffix"]
+        files.update({"../%s/%s" % (beside, n): dict(f, repo=w["hfRepo"], revision=r, file=n) for n, f in more.items()})
+    return rev, files
+
+
+def _folders(folder, files):
+    """{folder: its files}: the model's folder, and those beside it that hold files of the same download"""
+    out = {folder: []}
+    for n in files:
+        if n.startswith("../"):
+            _, d, rest = n.split("/", 2)
+            out.setdefault(os.path.join(os.path.dirname(os.path.normpath(folder)), d), []).append(rest)
+        else:
+            out[folder].append(n)
+    return out
+
+
 def file_url(repo, revision, name):
     from huggingface_hub import hf_hub_url
     return hf_hub_url(repo, name, revision=revision)
@@ -224,7 +247,7 @@ class Job:
                     if self.stop_flag.is_set():
                         return
         self.phase = ""
-        url = file_url(self.repo, self.revision, name)
+        url = file_url(meta.get("repo") or self.repo, meta.get("revision") or self.revision, meta.get("file") or name)
         tries = 0
         while have < meta["size"]:
             req = urllib.request.Request(url, headers={"User-Agent": "qengine-panel/%s" % version()})
@@ -285,7 +308,8 @@ class Job:
         rec = _record(self.mid)
         if not (rec and rec.get("state") == "done"):
             # nothing finished from an earlier download: the folder goes too if only our files are in it
-            _remove_tree_if_ours(self.folder, self.files)
+            for d, names in _folders(self.folder, self.files).items():
+                _remove_tree_if_ours(d, names)
 
 
 def _remove_tree_if_ours(folder, files):
@@ -328,12 +352,12 @@ def start(model, folder, update=False):
             return {"ok": False, "error": "This model is already downloaded."}
         if rec and rec.get("state") == "done" and update:
             old_files = rec.get("files", {})
-            revision, files = remote_manifest(model["hfRepo"], model.get("revision"))
+            revision, files = model_manifest(model, folder)
         elif rec and rec.get("revision") and rec.get("state") in ("paused", "error", "running"):
             revision, files = rec["revision"], rec["files"]          # resume the same revision
             folder = rec.get("folder") or folder
         else:
-            revision, files = remote_manifest(model["hfRepo"], model.get("revision"))   # (models.json may pin one)
+            revision, files = model_manifest(model, folder)   # (models.json may pin a revision)
         need = sum(f["size"] for n, f in files.items() if not _complete_on_disk(folder, n, f, old_files))
         partial = sum(os.path.getsize(os.path.join(folder, *n.split("/")) + ".part") for n in files
                       if os.path.exists(os.path.join(folder, *n.split("/")) + ".part"))
@@ -378,8 +402,11 @@ def delete(mid, folder):
         j = _jobs.get(mid)
         if j and j.thread.is_alive():
             return {"ok": False, "error": "Stop the download first."}
-        if os.path.isdir(folder):
-            shutil.rmtree(folder)
+        rec = _record(mid) or {}
+        ours = rec.get("folder") and os.path.normcase(os.path.abspath(rec["folder"])) == os.path.normcase(os.path.abspath(folder))
+        for d in _folders(folder, (rec.get("files") or {}) if ours else {}):
+            if os.path.isdir(d):
+                shutil.rmtree(d)
         _save(mid, None)
         _jobs.pop(mid, None)
         return {"ok": True}

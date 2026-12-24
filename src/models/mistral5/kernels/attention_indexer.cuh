@@ -1,7 +1,7 @@
 // Indexer of the sparse MQA: score of every cached row, then the top rows. Piece of kernels.cuh.
 //   score = sum_h w_h relu(q_h . k), w = weights_proj(x) / sqrt(512) (signed), q = wq_b(LayerNorm x) as block FP8
 struct ScanP { const char* k; const float *q, *db; const bf16 *iw, *ib; const Ctl* ctl; float* sc; int fq; Pages pg; int cap; };
-struct ScanSP : ScanP { char* wr[NG - 1]; const unsigned* cnt; u64 rstr; int turn, topk, idx; };   // split cache: the peers' buffers for the scores of this card [row][unit of 8 rows][3 words]
+struct ScanSP : ScanP { char* wr[NPY]; const unsigned* cnt; u64 rstr; int turn, topk, idx; };   // split cache: the peers' buffers for the scores of this card [row][unit of 8 rows][3 words]
 template <bool RAW, bool MR = false, int SP = 0, bool LOC = false> struct Scan {   // LOC: the scores stay on this card, by place (Cand, attention_split.cuh)
       // 8 rows per warp (2 tiles); the current token's key comes from registers, MR: those of its sequence in this step before it too. SP: units of the rows that this card holds; their scores go to the peers as well
     std::conditional_t<SP != 0, ScanSP, ScanP> p;

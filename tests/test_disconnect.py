@@ -274,4 +274,6 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    r = main()
+    sys.stdout.flush()
+    os._exit(r)   # (the server's thread may still run: a normal exit frees the interpreter under it, SIGSEGV behind "ALL PASS" once in a while)

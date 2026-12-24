@@ -4,15 +4,21 @@
 #include <cstring>
 
 #include "models/mistral5/memory_start.h"
+#include "models/mistral5/exchange_comm.h"
 
 using namespace m5;
 static int bad = 0, seen = 0;
 static void chk(bool ok, const std::string& what) { seen++; if (!ok && bad++ < 20) printf("FAILED %s\n", what.c_str()); }
-static double grows(int rows) { return (rows + 8) * 4. + 3. * rows * 6. / 4 + 3. * 132 / 4 + 256; }
+static double grows(int rows) { return rows * 4. / 4 + 3. * 132 / 4 + 66; }
 static double pool(bool ram) { return 9. * (ram ? 136 : 660) / 4; }
 static StartNeed card(double free, bool original = false) { return {free, original ? 14.58 : 14.27, 0.35 / 24, 28 * 835584 / 1073741824., 18.25e6 / 1073741824., 9, 512, grows, pool}; }
 
 int main() {
+    // #191, 4 x RTX 3080 20 GB: all experts fit, and memory that three peers map ran out at 10 GB a card
+    chk(experts_own_memory(4, true, true, 512, 512), "4 cards with peer access, whichever way the prompts go: experts that all fit are in memory of their card alone");
+    chk(experts_own_memory(4, true, true, 480, 512) && experts_own_memory(2, false, true, 480, 512), "with experts in host RAM always");
+    chk(!experts_own_memory(4, false, true, 512, 512) && !experts_own_memory(4, true, false, 512, 512), "without peer access, or without VMM, as before");
+    chk(!experts_own_memory(3, true, true, 512, 512) && !experts_own_memory(2, true, true, 512, 512), "2 and 3 cards as before");
     const StartPlan def;
     const StartSet none;
     auto plan = [&](double free, int want, StartPlan p = StartPlan{}, StartSet s = StartSet{}, bool original = false) {

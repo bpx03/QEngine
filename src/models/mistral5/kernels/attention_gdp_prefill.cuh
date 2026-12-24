@@ -421,7 +421,7 @@ __global__ void k_pf_gate(const float* o, const float* y, const bf16* onw, int T
     const size_t i = (size_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
 #if M5_NG == 3
     const int lane = threadIdx.x & 31, n = (int)(i >> 2), b = (int)(i & 3) * 128;
-#elif M5_NG == 2 || M5_NG == 4
+#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 4
     const int lane = threadIdx.x & 31, n = (int)(i / (GHC / 2)), b = (int)(i % (GHC / 2)) * 128;
 #endif
     if (n >= T) return;

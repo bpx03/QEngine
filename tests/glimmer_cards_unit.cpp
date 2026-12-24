@@ -1,0 +1,124 @@
+// Which cards the Glimmer engine takes on machines with 0 to 8 of them (src/models/glimmer/exchange_cards.h), and the threads of exchange_team.h whose card
+// is missing. The machines are made up. And which samples count when the rate of the links is measured beside another program. No GPU:
+//   g++ -std=c++20 -O1 -pthread -o /tmp/gc tests/glimmer_cards_unit.cpp && /tmp/gc
+#include <cmath>
+#include <stdexcept>
+#include "../src/models/glimmer/exchange_cards.h"
+#include "../src/models/glimmer/exchange_team.h"
+
+using namespace gl;
+using V = std::vector<int>;
+static int failed = 0;
+static void res(const std::string& what, bool ok, const std::string& more = "") { printf("%-104s %s%s\n", what.c_str(), ok ? "OK" : "FAILED", ok ? "" : ("  " + more).c_str()), failed += !ok; }
+static std::string str(const V& v) { std::string s; for (int x : v) s += (s.empty() ? "" : ",") + std::to_string(x); return s; }
+
+struct Machine { std::vector<double> free; std::vector<int> sms, arch; };   // GB; 82 SMs and arch 86 where nothing is said
+static Cards on(const Machine& m, const V& asked) {
+    std::vector<Gpu> g;
+    for (int d : asked) {
+        const bool here = d >= 0 && d < (int)m.free.size();
+        g.push_back({d, here && m.free[d] > 0, here && d < (int)m.arch.size() ? m.arch[d] : 86, here && d < (int)m.sms.size() ? m.sms[d] : 82, here ? m.free[d] * 1e9 : 0.});
+    }
+    return choose_cards(g, (int)m.free.size(), 16);
+}
+static void want(const char* what, const Machine& m, const V& asked, const V& use, size_t lines) {
+    const Cards c = on(m, asked);
+    std::string log;
+    for (const auto& l : c.log) log += " | " + l;
+    res(std::string(what) + ": " + str(use), c.use == use && c.log.size() == lines, "got " + str(c.use) + log);
+}
+
+int main() {
+    const double F = 24.9, D = 23.8;                         // free on an empty RTX 3090, on one that shows a desktop
+    want("one card", {{F}}, {0}, {0}, 0);
+    want("two cards", {{F, F}}, {0, 1}, {0, 1}, 0);
+    want("three cards, a desktop on card 1", {{F, D, F}}, {0, 1, 2}, {0, 1, 2}, 0);
+    want("three cards, the third one named only", {{F, D, F}}, {2}, {2}, 0);
+    want("four cards", {{F, F, F, F}}, {0, 1, 2, 3}, {0, 1, 2}, 1);
+    want("eight cards, card 0 in use by another program", {{3., F, F, F, F, F, F, F}}, {0, 1, 2, 3, 4, 5, 6, 7}, {1, 2, 3}, 5);
+    want("one card, app.py's list 0,1,2", {{F}}, {0, 1, 2}, {0}, 2);
+    want("two cards, app.py's list 0,1,2", {{F, F}}, {0, 1, 2}, {0, 1}, 1);
+    want("a card named twice", {{F, F}}, {0, 0, 1}, {0, 1}, 0);
+    want("a number below 0", {{F, F}}, {-1, 1}, {1}, 1);
+    want("no card at all: the start itself says so", {{}}, {0, 1, 2}, {0}, 3);
+    want("a card that does not answer", {{F, 0., F}}, {0, 1, 2}, {0, 2}, 1);
+    want("three cards, 9 GB free on the desktop card: it takes part with its rows", {{F, 9., F}}, {0, 1, 2}, {0, 1, 2}, 0);
+    want("three cards, 9 GB free on card 0: it goes to the middle", {{9., F, F}}, {0, 1, 2}, {1, 0, 2}, 0);
+    want("three cards, 9 GB free on card 2: it goes to the middle", {{F, F, 9.}}, {0, 1, 2}, {0, 2, 1}, 0);
+    want("three cards, 4 GB free on the desktop card: without it", {{F, 4., F}}, {0, 1, 2}, {0, 2}, 1);
+    want("two cards, 4 GB free on the second one", {{F, 4.}}, {0, 1}, {0}, 1);
+    want("two cards, 4 GB free on the first one", {{4., F}}, {0, 1}, {1}, 1);
+    want("two cards, 14 GB free on the second one: takes part, a full context still fits", {{F, 14.}}, {0, 1}, {0, 1}, 0);
+    want("three cards with 12 GB each: together, none could alone", {{11.6, 11.6, 11.6}}, {0, 1, 2}, {0, 1, 2}, 0);
+    want("a small card beside a large one (28 of 82 SMs)", {{F, 11.6}, {82, 28}}, {0, 1}, {0}, 1);
+    want("a card of an older generation", {{F, F}, {}, {86, 75}}, {0, 1}, {0}, 1);
+    want("three cards, all nearly full: one, whose start says what is missing", {{2., 2., 2.}}, {0, 1, 2}, {0}, 2);
+    {   // no choice may shorten the longest conversation, and all of them name cards that exist, once
+        int bad = 0;
+        unsigned x = 1;
+        auto rnd = [&](int n) { x = x * 1664525u + 1013904223u; return (int)((x >> 8) % (unsigned)n); };
+        for (int t = 0; t < 20000; t++) {
+            Machine m;
+            V asked;
+            for (int i = 0, n = 1 + rnd(5); i < n; i++) m.free.push_back(rnd(5) ? rnd(250) / 10. : 0.), m.sms.push_back(rnd(4) ? 82 : 28 + rnd(100)), m.arch.push_back(rnd(9) ? 86 : 75);
+            for (int i = 0, n = 1 + rnd(6); i < n; i++) asked.push_back(rnd(8) - 1);
+            const Cards c = on(m, asked);
+            const int ng = (int)c.use.size();
+            double one = 0, all = 1e18;
+            bool any = false;
+            for (int d : asked) if (d >= 0 && d < (int)m.free.size() && m.free[d] > 0 && m.arch[d] >= 86) any = true, one = std::max(one, positions(1, 0, m.free[d] * 1e9, 16));
+            bool ok = ng >= 1 && ng <= 3;
+            for (int r = 0; r < ng && any; r++) {
+                ok &= c.use[r] >= 0 && c.use[r] < (int)m.free.size() && m.free[c.use[r]] > 0 && std::count(c.use.begin(), c.use.end(), c.use[r]) == 1 && std::count(asked.begin(), asked.end(), c.use[r]);
+                all = std::min(all, positions(ng, r, m.free[c.use[r]] * 1e9, 16));
+            }
+            if (any) ok &= std::min(all, FULL_CONTEXT) >= std::min(one, FULL_CONTEXT);
+            bad += !ok;
+        }
+        res("20,000 random machines: cards that exist, each once, at most three, no shorter context than on the best one", !bad, std::to_string(bad) + " wrong");
+    }
+    {   // the start on several fails
+        Cards c = on({{F, D, F}}, {0, 1, 2});
+        V tried;
+        int lines = 0;
+        const int got = start_on(c, [&](const V& v) { tried.push_back((int)v.size()); if (v.size() > 1) throw std::runtime_error("out of memory"); return v[0]; }, [&](const std::string&) { lines++; });
+        res("a start that fails on three cards is tried once more on one", tried == V{3, 1} && got == c.alone && c.use == V{c.alone} && lines == 1);
+        bool thrown = false;
+        try { start_on(c, [&](const V&) -> int { throw std::runtime_error("no"); }, [&](const std::string&) { lines++; }); } catch (const std::runtime_error&) { thrown = true; }
+        res("a start that fails on one card fails", thrown && lines == 1);
+        res("only a start without enough memory is tried with less: not one with a missing or wrong tensor", short_of_memory("engine.cu:42 out of memory") && !short_of_memory("model.layers.3.mlp.up_proj: unexpected shape") && !short_of_memory("config.json: missing"));
+    }
+    {   // a thread whose card is missing: an error in every round, not the end of the process, and never work on a wrong card
+        Team t;
+        std::atomic<int> done{0};
+        t.start(3, [](int r) { if (r == 2) throw std::runtime_error("no such card"); });
+        int errors = 0;
+        for (int i = 0; i < 3; i++) try { t.run([&](int) { done++; }); } catch (const std::runtime_error&) { errors++; }
+        res("a thread without its card: each of 3 rounds reports it, the other two cards work", errors == 3 && done == 6);
+    }
+    {   // the links give 12 bytes a tick; another program slows them down from sample `from` on, for `many` samples; every sample is off by up to 1.5 %
+        auto rate = [](double slow, int from, int many, unsigned seed) {
+            return link_rate([=](int i) { const double noise = 0.985 + 0.03 * ((seed * 7919u + i * 104729u) % 1000) / 999.; return (i >= from && i < from + many ? 12. / slow : 12.) * noise; });
+        };
+        auto right = [](const LinkRate& r) { return std::abs(r.rate - 12.) < 1.; };
+        int good = 0, all = 0, must = 0, must_all = 0, told = 0;
+        for (double slow : {1.5, 2., 3.}) for (int from = 0; from < 5; from++) for (int many : {1, 2, 3, 5, 10, 20}) {
+            const LinkRate r = rate(slow, from, many, all);
+            const bool lost = (from == 0 && many >= 5) || ((from == 1 || from == 2) && many == 20);   // the first five are all slow, or at most two samples of all 20 are not
+            all++, good += right(r), must_all += !lost, must += !lost && right(r), told += right(r) || !r.quiet;
+        }
+        printf("  (the right rate in %d of %d cases; the right rate or a warning in %d)\n", good, all, told);
+        res("another program beside the links: the right rate in every case in which the samples can show it", must == must_all && must_all == 75, std::to_string(must) + " of " + std::to_string(must_all));
+        bool ok = true;
+        for (int from : {3, 4}) for (int many : {10, 20}) ok &= right(rate(2., from, many, 1));
+        res("it begins at the 4th or 5th sample and stays: the first five count, not the next five, which agree and are slow", ok);
+        const LinkRate calm = rate(1., 0, 0, 1), begin = rate(2., 1, 9, 1), stays = rate(2., 4, 20, 1);
+        res("quiet links: five samples and no warning", right(calm) && calm.samples == 5 && calm.quiet);
+        res("five that agree but are slower than a sample before them do not end the measurement", right(begin) && begin.samples == 15);
+        res("a program that stays: all 20 samples and a warning", stays.samples == 20 && !stays.quiet);
+        const LinkRate fast = link_rate([](int i) { return i % 5 < 2 ? 18. : 12.; });   // two of every five: the cards did not send at the same time
+        res("two samples of every five that are too fast do not count", fast.rate == 12.);
+    }
+    printf(failed ? "%d cases FAILED\n" : "all passed\n", failed);
+    return failed != 0;
+}

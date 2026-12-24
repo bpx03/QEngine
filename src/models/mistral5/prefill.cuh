@@ -48,8 +48,13 @@ struct PfCard {                                          // row-indexed buffers 
     float* ry[NG]; bf16* rz[NG];                         // router rows and latents of every card
     float *lp, *lr, *ss[NG]; bf16* lx;                   // latent partials [3 cards][lane rows][256], the peers' ones, squares, own columns
     char* arena;
+    int* jl = nullptr; int jlT[NLN] = {}, jlat = 0;      // unit lists of launches with units of two sizes (Prefill::listed), the lane lengths they were made for (0: none), the one to replace next
     char* rows = nullptr;                                // split cache: the peers' rows of one layer, see pieces(); K/V in host memory: this card's own K/V rows too
     const unsigned* mask; const float* sc; const int* picked;   // the last mask, scores and expert ids, for the check
+    char* lat8e = nullptr;                               // one card with the processor lane: the int8 latents of a chunk's tokens, made in front of the mixer (plan_early) [chunk][LAT]
+    // Experts in host RAM: the place `at` for the `most` likeliest ones of a layer, w1's slices, then w2's; the stream of the copies; in: w1's, w2's slices are there; done: the kernels are through with
+    // them. first: the first expert that lies in host RAM as a whole; n: experts that the chunk at work brings ahead, b: the block they belong to
+    struct { char* at = nullptr; cudaStream_t s = nullptr; cudaEvent_t in[2] = {}, done = nullptr; int first = NEXP, most = 0, n = 0, b = -1; double gbs = 0, speed = 1; } am;
 };
 constexpr int DBR = 132;                                 // rows of Layer::db: at most (MQA); GDP has 32
 constexpr int SHARE_N = 16384;                           // rows of context from which sharing the selection over the cards pays for its exchange
@@ -57,7 +62,7 @@ constexpr int SHARE_N = 16384;                           // rows of context from
 // tokens still attend under masks the peers' ones too. KWIN: positions of all conversations of a chunk that there is room for; one conversation alone may be longer. What still grows with the context, per
 // token: index rows in fp16 (256 B) and the peers' index rows (88 B)
 #ifndef M5_KWIN                                          // test builds: smaller windows, at least 34,816 rows
-#define M5_KWIN (ng_pick(129, 129, 97) * KVPG)              // 264K, 396K, 397K positions (4 cards with 129: 528K, 70 MB more of the peers' K/V rows on every card)
+#define M5_KWIN (ng_pick(258, 129, 129, 97) * KVPG)              // 264K, 396K, 397K positions (4 cards with 129: 528K, 70 MB more of the peers' K/V rows on every card)
 #endif
 constexpr int KWIN = M5_KWIN;
 static_assert(KWIN % KVPG == 0 && KWIN % 1024 == 0 && KWIN >= 34816);
@@ -70,10 +75,19 @@ constexpr int EX8 = sp_up(ERM, 64);                                       // byt
 struct PfShape { int wb, n; float l, w; };
 // fitted to the choice, not to the time; PF_JOINW: shared w2 with latent up
 constexpr PfShape PF_FP8W[] = {{8, 12, 1.5f, 1.25f}, {8, 8, 1.15f, .95f}, {4, 8, .7f, .5f}, {4, 4, .3f, .3f}}, PF_JOINW[] = {{8, 16, 4.8f, .5f}, {8, 12, 5.3f, .35f}, {4, 8, .1f, .7f}, {4, 4, 1.f, .45f}},
-                  PF_BFW[] = {{8, 8, 1.4f, 1.f}, {4, 8, 1.f, .65f}, {4, 4, .8f, .6f}};
+                  PF_BFW[] = {{8, 8, 1.4f, 1.f}, {4, 8, 1.f, .65f}, {4, 4, .8f, .6f}}, PF_I8W[] = {{16, 16, 3.6f, 3.8f}, {8, 8, 2.f, .74f}, {4, 8, 1.7f, .44f}, {4, 4, 1.6f, .27f}};   // PF_I8W: the owner's wo, from 1,408 and 201 tokens
 constexpr int PF_FEW = 2560;                             // tokens below which the experts take units of 64 rows: three blocks per SM instead of two (600 tokens -21 %, 1,500 -8 %, 3,000 even, 4,096 +5 %)
-constexpr int PFX_DEF = 1 | 2 | 4 | 16 | 32 | 64 | 128 | 256;   // Prefill::xmode
+constexpr int PFX_ORDER = 4096, PFX_AHEAD = 8192;       // experts in host RAM (moe_cold.h): their units spread over the launch; the likeliest ones copied ahead
+constexpr int PFX_SMALL = 1 << 14;                       // short pieces (Prefill::small): pulls by a kernel; measured on three cards only
+constexpr int PFX_UNITS = 1 << 15;                       // the owner's shared w2 + latent up with units of two sizes (Prefill::listed); made for and measured on three cards of 82 SMs, others do without
+constexpr int PFX_LISTS = 1 << 24;                       // attention over a long history with few jobs in a form of its own (Prefill::attend_few), three cards only
+constexpr int PFX_DEF = 1 | 2 | 4 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | PFX_ORDER | PFX_AHEAD | ng_pick(0, 0, PFX_SMALL | PFX_UNITS | PFX_LISTS, 0);   // Prefill::xmode
 bool Engine::Impl::pf_owner() const { return cfg.link16 && cfg.exp8 && cfg.chunk > 0 && env_int("M5_PF_X", PFX_DEF) & 4; }
+// load_own.cuh: whole matrices are of use to this prefill
+bool Engine::Impl::own_can() const {                      // (M5_PF_X without 512, 1024 and 2048 is the old form: it needs the slices and the larger buffers, so nothing whole is loaded for it unless 8 keeps room for both)
+    const int x = env_int("M5_PF_X", PFX_DEF), all = 512 | 1024 | 2048;
+    return pf_owner() && cfg.gdp8 && (x & 8 || (x & all) == all);
+}
 struct Engine::Impl::Prefill {
     Impl& e;
     int chunk, cap, own;                                 // rows of a chunk, of a lane, of a lane on one card
@@ -97,6 +111,12 @@ struct Engine::Impl::Prefill {
     // that is over at the eP of the collective in front, as each compute stream waited for its eG before that eP; and cx waits for eS of all cards, which stand behind those eP.
     // The compute stream does not wait for eD of this collective: nothing on it reads xs. eG, later on the same stream, covers it.
     bool solo = false;                                   // the chunk at work has one lane and goes this way
+    // A piece of one lane and few rows (a turn's new tokens behind a long history) spends a third of its time at its exchanges, the same at 8 and at 64 tokens. With P2P a pull of up to SMALL_KB is
+    // a kernel of the pulling card (k_pf_zp) on the same stream behind the same events. Same bytes: same state bits.
+    // 25 / 64 / 128 / 256 tokens behind 106,000: 21.5 / 25.1 / 28.9 / 34.5 -> 20.1 / 23.9 / 28.2 / 34.2 ms; slower from 512 on, where the copy engines are faster. The original
+    // mode's sums travel in fp32, twice the bytes: with the deep rings of that time 128 tokens 40.3 -> 39.1, 256 51.0 -> 53.3 ms (G1)
+    bool small = false;                                  // the chunk at work goes this way
+    static constexpr int SMALL_ROWS = 256, SMALL_ROWS32 = 128, SMALL_KB = 1024, ZP_BLOCKS = 8;   // rows of a chunk (32: with fp32 sums) and KB of a pull at most; blocks of k_pf_zp (2 lose, 32 as 8)
     // The MTP layer reads the last KSEL rows of its cache only (step_mtp.cuh, mtp_window). A lane whose rows are all older than that at the end of what is to come writes none, and nobody reads what the last
     // block gives for them: it only advances its state there, as without the MTP layer
     bool tail[NLN] = {};                                 // of a lane: it writes MTP rows
@@ -110,7 +130,7 @@ struct Engine::Impl::Prefill {
     // before this card's owner kernel; pkt and db by this card's compute stream before its own eP; xs, xb and rt belong to cx[l] and to the owner's kernel, which waits for that eP as well.
     // The driver has a queue for the copies of each pair of cards (issued on a stream of the target) and serves it strictly in the order of issue, whatever the streams: a copy that waits for its event
     // holds back all that were issued behind it, ready or not. So what is needed first is issued first, and nothing that gets ready late, however small, goes in front of what the next step waits for.
-    int xmode = env_int("M5_PF_X", PFX_DEF);             // bits; 1: index rows in pieces (P2P), 2: solo (P2P), 4: byown; 8 at the start: buffers for every form, so that they can change (test); 16: kernels of the copy streams first, 32: with 1, the K/V rows of the history in pieces too; 64: lanewise, 128: latepk, 256: places of the pieces (slots_to) (P2P)
+    int xmode = env_int("M5_PF_X", PFX_DEF);             // bits; 1: index rows in pieces (P2P), 2: solo (P2P), 4: byown; 8 at the start: buffers for every form, so that they can change (test); 16: kernels of the copy streams first, 32: with 1, the K/V rows of the history in pieces too; 64: lanewise, 128: latepk, 256: places of the pieces (slots_to) (P2P); 4096, 8192: PFX_ORDER, PFX_AHEAD, bits 16 to 23 with it: so many experts whatever the chunk (test); 1 << 24: PFX_LISTS
     const bool flex = xmode & 8, owns = e.pf_owner();
     // Bit 16: the streams of the exchanges' kernels at the highest priority. The cards hand out blocks in the order of the launches over all streams: an owner's kernel waited 1.4 ms (median) behind
     // the 76 waves of an expert GEMM. With priority it gets the next blocks that end; what runs is not stopped.
@@ -121,9 +141,35 @@ struct Engine::Impl::Prefill {
         CU(cudaStreamCreateWithPriority(&s, cudaStreamDefault, top));
     }
     bool byown = false;                                  // the chunk at work goes this way
+    // With the whole matrices (load_own.cuh) the owner of a token also computes, for its tokens alone,
+    // - the output projection of a GDP mixer (ownw): coll() fetches the other cards' values in front of it (GOR per card, where they lie in `pk`), multiplies on the lane's copy stream and writes the streams;
+    // - the feed-forward (ownf, dense ones ownd): its read stays here (xf), every card sends its sums of the experts to the owner alone (latents_own), s3_own() leaves the whole write (own_sums), and the
+    //   collective behind it brings no partials: the owner's kernel waits for its own card only.
+    // The experts themselves stay split by rows, so every card still works on all tokens in s2(). A token's bits do not depend on its owner: the matrices and the order of the sums are the same everywhere.
+    // Every buffer is free when it is written. own_sums of a lane: by its compute stream behind the owner's kernel of the mixer's collective (eS, eD), by cs[l] behind the owner's kernel that read it. Own rows
+    // of xm: the peers' pulls of the block before ended before the eP of the mixer's collective, which this lane waits for in every block. Own rows of pkt: the peers' experts waited for them before the eL
+    // that latents_own() waits for. lp: the peers' pulls stand in their cs[l] before the packets of the next block, which this card's experts wait for
+    bool ownf = false, ownw = false, ownd = false;       // the chunk at work goes this way
+    bool own_ffn(int b) const { return b < (int)e.blocks.size() && (e.blocks[b].ffn == 'E' ? ownf : e.blocks[b].ffn == '-' && ownd); }
+    bool own_wo(int b) const { return ownw && b < (int)e.blocks.size() && !e.blocks[b].mqa; }
+    static constexpr int GOB = GOR * 2;                  // bytes of a card's values of a token in front of wo
+    u64 lrecv() const { return lrecv(e.own); }
+    u64 lrecv(int w) const { return (u64)own * std::max((NG - 1) * pbytes(), w ? (u64)(NG - 1) * GOB + H * 4 : 0); }   // bytes of a lane in `recv`: the peers' partials, or their inputs of wo and the owner's sums behind them
+    float* own_sums(const PfCard& p, int l) const { return (float*)((char*)p.recv + l * lrecv() + (u64)own * (NG - 1) * GOB); }   // fp32 rows of the own tokens of a lane
+    bool xfown = false;                                  // xf holds the own tokens only
+    bf16* xfo(const PfCard& p, const PfLane& n, int r) const { return p.xf + (xfown ? (u64)n.l * own : (u64)n.t0 + lo(n.T, r)) * H; }   // the FFN's read of the own tokens
 
     static int score_rows(int cp) { return std::min(PF_SCORE_ROWS, std::max(64, (int)(PF_SCORE_BYTES / 4 / cp) / 64 * 64)); }
     static int lo(int T, int g) { return (int)((long long)T * g / NG); }
+    // Bytes that a card pulls from each peer for one block with experts, by one of the two lanes of a full chunk or by a lane of `rows` tokens: partials, FFN's read, latents, partials, mixer's read, then the packets or (not owns) the
+    // experts' read, router rows and latents. The start times these copies (link_pick) to choose between P2P and host memory
+    static std::vector<u64> lane_pulls(const Config& f, bool owns, int rows) {
+        if (!f.chunk) return {};
+        const u64 T = std::max(1, std::min(rows, f.chunk / NLN)), n = std::max<u64>(1, T / NG), pb = n * (f.link16 ? LK16 : H * 4);
+        std::vector<u64> v{pb, n * H * 2, T * LATR * 4, pb, n * (f.gdpx8 ? XD8 : H * 2)};
+        if (owns) v.push_back(n * PKB); else v.insert(v.end(), {n * H * 2, T * RTR[0] * 4, T * LATR * 2});
+        return v;
+    }
     Prefill(Impl& i, int rows, std::nullptr_t) : e(i), chunk((rows + 63) / 64 * 64), cap(std::min(chunk, (chunk / NLN + PF_TOK) / PF_TOK * PF_TOK)), own(cap / NG + 1) {}
     Prefill(Impl& i, int rows) : Prefill(i, rows, nullptr) {   // delegating: the destructor runs if this body throws
         const u64 C = chunk, T = cap, N = e.cfg.ctx;
@@ -138,40 +184,58 @@ struct Engine::Impl::Prefill {
         asz = std::max({T * 4 * (YS + 4 * GHC + GOR) + (T + GC) / GC * GHC * PSW * 4 + T * XOS * 2,
                         mqa, T * (DFR * 2 + H * 4),      // the dense FFN with the sums of its first half
                         T * 2 * LAT + T * 4 + T * TOPK * (2 * ER[0] + 4 * LAT + 12 * 4) + 12 * (T * TOPK * 2 / PF_TOK + NEXP),
-                        e.cfg.exp8 ? C * LAT + C * 4 + C * TOPK * (EX8 + 2 * LAT + 16 + 6 * 4) + 12 * (C * TOPK * 2 / PF_TOK + NEXP) + 12 * NEXP * PF_TOK : 0}) + 16 * 256;   // INT8 experts: the whole chunk
-        if (!e.link.p2p) fprintf(stderr, "mistral5: prompt exchanges through host memory by %s (M5_XZC=%d)\n", zc ? "kernels" : "the copy engines", zc);
+                        e.cfg.exp8 ? C * LAT + C * 4 + C * TOPK * (EX8 + EXH * (2 * LAT + 16) + 6 * 4) + 12 * (C * TOPK * 2 / PF_TOK + NEXP) + 12 * NEXP * PF_TOK + (u64)lane_rows((int)C, true) * EXH * 2 * LAT : 0}) + 16 * 256;   // INT8 experts: the whole chunk
+        if (!e.link.p2p) fprintf(stderr, "mistral5: prompt exchanges through host memory by %s (M5_XZC=%d)\n", zk ? "kernels" : "the copy engines", zc);
         for (int r = 0; r < NG; r++) {
             Card& k = e.c[r]; PfCard& p = c[r];
             k.use();
             for (int l = 0; l < NLN; l++) {
                 stream_of(p.cs[l], first);
-                p.so[l] = k.mal<char>(sob = (own + SEL_SPARE) * std::max<u64>(SPK, M / 8));
+                p.so[l] = k.seen<char>(sob = (own + SEL_SPARE) * std::max<u64>(SPK, M / 8));
                 for (cudaEvent_t* v : {&p.eP[l], &p.eS[l], &p.eD[l], &p.eR[l], &p.eG[l], &p.eL[l], &p.eQ[l], &p.eZ[l], &p.eM[l], &p.eB[l], &p.eH[l], &p.eO[l], &p.eU[l], &p.eW[l], &p.eY[l], &p.eN[l]}) CU(cudaEventCreateWithFlags(v, cudaEventDisableTiming));
                 for (cudaEvent_t& v : p.eJ[l]) CU(cudaEventCreateWithFlags(&v, cudaEventDisableTiming));
                 for (cudaEvent_t& v : p.eX[l]) CU(cudaEventCreateWithFlags(&v, cudaEventDisableTiming));
             }
             for (cudaEvent_t& v : eB[r]) CU(cudaEventCreateWithFlags(&v, cudaEventDisableTiming));
-            p.ids = k.mal<int>(C), p.nx = k.mal<int>(C), p.rs = k.mal<int>(C), p.part = e.cfg.link16 && !flex ? nullptr : k.mal<float>(C * H), p.db = k.mal<float>(C * DBR), p.xb = e.cfg.gdpx8 ? k.mal<bf16>(owns && !flex ? (u64)NLN * own * H : C * H) : nullptr, p.pk = e.cfg.link16 ? k.mal<char>(C * LK16) : nullptr, p.recv = k.mal<float>((u64)NLN * (NG - 1) * own * pbytes() / 4), p.R = k.mal<float>((u64)NLN * own * 3 * H);
-            p.xm = k.mal<bf16>(C * H), p.xs = k.mal<bf16>(owns && !flex ? (u64)NLN * own * H : C * H), p.xf = k.mal<bf16>(C * H);
-            for (int g = 0; g < NG; g++) p.ry[g] = owns && !flex ? nullptr : k.mal<float>(C * RTR[g]), p.rz[g] = owns && !flex ? nullptr : k.mal<bf16>(C * LATR), p.ss[g] = k.mal<float>(C);
-            if (owns) p.dq = k.mal<float>((u64)NLN * own * DBR), p.rt = k.mal<char>((u64)NLN * own * RTB), p.pkt = k.mal<char>(C * PKB);
-            if (owns) {
+            p.jl = k.mal<int>((u64)NLN * (3 * PF_UL_MOST + 1));
+            p.ids = k.mal<int>(C), p.nx = k.mal<int>(C), p.rs = k.mal<int>(C), p.part = e.cfg.link16 && !flex ? nullptr : k.seen<float>(C * H), p.db = k.seen<float>(C * DBR), p.xb = e.cfg.gdpx8 ? k.mal<bf16>(owns && !flex ? (u64)NLN * own * H : C * H) : nullptr, p.pk = e.cfg.link16 ? k.seen<char>(C * LK16) : nullptr, p.R = k.mal<float>((u64)NLN * own * 3 * H);
+            p.xm = k.seen<bf16>(C * H), p.xs = k.seen<bf16>(owns && !flex ? (u64)NLN * own * H : C * H);
+            for (int g = 0; g < NG; g++) p.ry[g] = owns && !flex ? nullptr : k.seen<float>(C * RTR[g]), p.rz[g] = owns && !flex ? nullptr : k.seen<bf16>(C * LATR), p.ss[g] = k.seen<float>(C);
+            if (owns) p.dq = k.seen<float>((u64)NLN * own * DBR), p.rt = k.mal<char>((u64)NLN * own * RTB), p.pkt = k.seen<char>(C * PKB);
+            if (!owns && ng_pick(true, false, false, false) && lane_rows((int)C, true) > 0) p.lat8e = k.mal<char>(C * LAT);
+            if (owns || p.lat8e) {
                 const u64 N = C * TOPK;
                 p.pl = {k.mal<int>(N), k.mal<int>(N + NEXP * PF_TOK), k.mal<int>(N), k.mal<int>(3 * (N / (PF_TOK / 2) + NEXP)), k.mal<int>(1), k.mal<float>(N), k.mal<float>(C), k.mal<float2>(N + NEXP * PF_TOK)};
             }
-            p.lp = k.mal<float>(C * LAT), p.lr = k.mal<float>(C * (NG - 1) * LATR), p.lx = k.mal<bf16>(C * LATR);
-            p.arena = k.mal<char>(asz);
+            if (!scratch(r)) p.arena = k.seen<char>(asz);
             if (e.link.p2p) { CU(cudaStreamCreate(&p.cf)); CU(cudaStreamCreate(&p.ci)); for (cudaStream_t& v : p.cx) stream_of(v, first); if (flex) for (cudaStream_t& v : p.other) stream_of(v, !first); }
             else { p.cf = p.ci = p.cs[0]; for (cudaStream_t& v : p.cx) if (owns) stream_of(v, first); else v = p.cs[0]; }   // cx has kernels only, its results travel on cs
             for (cudaEvent_t* v : {&p.eK, &p.eC, &p.eI, &p.eV, &p.eE}) CU(cudaEventCreateWithFlags(v, cudaEventDisableTiming));
-            if (k.split) p.rows = k.mal<char>(kv_rows_bytes(e.km, r, (int)N, KWIN, (int)k.kvb(), (int)k.ixb(), e.cfg.kv_ram));
+            // Where the history's rows arrive no peer looks, and the driver then seems to move them outside the queue in which the exchanges stand (604 tokens behind 200K 58.3 -> 55.3 and 58.7 -> 56.4 ms) [m5-pf-histway]
+            if (k.split) p.rows = k.lone<char>(kv_rows_bytes(e.km, r, (int)N, KWIN, (int)k.kvb(), (int)k.ixb(), e.cfg.kv_ram), false, hist_seen());
         }
         if (owns) load_owner();
+        ahead_init();
+        cards([&](int r, Card&, PfCard&) { keep_init(r); });
+        // what the owner has whole, and the buffers whose sizes follow from it
+        e.load_own(e.own_plan([&](int w) { return form(w).all(); }), flex);
+        xfown = e.own & OWN_FFN && e.own & OWN_DENSE && !flex;
+        cards([&](int, Card& k, PfCard& p) {
+            const Form f = form(e.own);
+            p.xf = (bf16*)(xfown ? k.mal<char>(f.xf) : k.seen<char>(f.xf)), p.recv = (float*)k.seen<char>(f.recv), p.lp = (float*)k.seen<char>(f.lp), p.lr = (float*)k.seen<char>(f.lr), p.lx = (bf16*)k.mal<char>(f.lx);
+        });
     }
+    // Bytes of a card's buffers that depend on what the owner has whole (OWN_*): the FFN's read, `recv`, the experts' sums: with its feed-forward as int16 rows, for the owner alone. flex: room for both forms
+    struct Form { u64 xf, recv, lp, lr, lx; u64 all() const { return xf + recv + lp + lr + lx; } };
+    Form form(int w) const {
+        const u64 C = chunk, O = (u64)NLN * own;
+        const bool lq = w & OWN_FFN, less = lq && !flex;
+        return {(less && w & OWN_DENSE ? O : C) * H * 2, NLN * lrecv(w), less ? C * LT16 : C * LAT * 4, less ? O * (NG - 1) * LT16 : C * (NG - 1 + EXH - 1) * LATR * 4, (lq ? std::max(C * LATR, O * LAT) : C * LATR) * 2};
+    }
+    static bool hist_seen() { return env_int("M5_HIST_SEEN", 0); }   // 1: the peers reach the place of the history's rows (PfCard::rows) too, as before; for a comparison
     u64 pbytes() const { return e.cfg.link16 ? LK16 : H * 4; }   // of a row of partials
-    void need_part() { cards([&](int, Card& k, PfCard& p) { if (!p.part) p.part = k.mal<float>((u64)chunk * H); }); }   // for the checks: fp32 sums of a whole chunk
-    void copy_over(char* d, int r, const char* q, int g, u64 bytes) {   // at the start; without P2P through host memory, never by the driver's peer copy (staged())
-        if (e.link.p2p) { CU(cudaMemcpyPeer(d, r, q, g, bytes)); return; }
+    void need_part() { cards([&](int, Card& k, PfCard& p) { if (!p.part) p.part = k.seen<float>((u64)chunk * H); }); }   // for the checks: fp32 sums of a whole chunk
+    void copy_over(char* d, int r, const char* q, int g, u64 bytes) {   // at the start, through host memory: no card reaches another's matrices
         std::vector<char> h(bytes);
         e.c[g].use(); CU(cudaMemcpy(h.data(), q, bytes, cudaMemcpyDeviceToHost));
         e.c[r].use(); CU(cudaMemcpy(d, h.data(), bytes, cudaMemcpyHostToDevice));
@@ -207,14 +271,12 @@ struct Engine::Impl::Prefill {
             if (e.link.p2p) cudaStreamDestroy(c[r].cf), cudaStreamDestroy(c[r].ci);
             if (e.link.p2p || owns) for (cudaStream_t v : c[r].cx) cudaStreamDestroy(v);
             for (cudaStream_t v : c[r].other) if (v) cudaStreamDestroy(v);
+            if (c[r].am.s) cudaStreamDestroy(c[r].am.s);
+            for (cudaEvent_t v : {c[r].am.in[0], c[r].am.in[1], c[r].am.done}) if (v) cudaEventDestroy(v);
+            sc[r].free_all();                            // (memory that is mapped behind the experts too goes with that)
             for (auto& m : marks[r]) cudaEventDestroy(m.ev);
         }
-        for (auto& x : hops) {                           // idle since the loop above
-            Hop& h = x.second;
-            if (h.s) cudaStreamDestroy(h.s);
-            for (cudaEvent_t v : {h.go, h.in[0], h.in[1], h.in[2], h.in[3], h.out[0], h.out[1], h.out[2], h.out[3]}) if (v) cudaEventDestroy(v);
-            if (h.buf) link_free(h.buf);
-        }
+        for (auto& x : hops) hop_close(x.second);        // idle since the loop above
         for (auto& v : outs) for (Out& o : v) {
             if (!o.s) continue;
             cudaStreamDestroy(o.s);
@@ -223,8 +285,12 @@ struct Engine::Impl::Prefill {
             link_free(o.buf);
         }
     }
-    static constexpr int NSTRM = 2 * NLN + 3;                // streams of a card as mark() numbers them: compute, the lanes' copy streams, the history's K/V rows, its index rows, cx by lane
-    cudaStream_t stream(int r, int s) const { return s > NLN + 2 ? c[r].cx[s - NLN - 3] : s > NLN + 1 ? c[r].ci : s > NLN ? c[r].cf : s ? c[r].cs[s - 1] : e.c[r].s; }
+    static constexpr int NSTRM = 2 * NLN + 4, SAM = NSTRM - 1;   // streams of a card as mark() numbers them: compute, the lanes' copy streams, the history's K/V rows, its index rows, cx by lane, the experts copied ahead
+    static std::string stream_name(int s) {
+        return s == SAM ? "stream of the experts copied ahead" : s > NLN + 2 ? "owner's stream of lane " + std::to_string(s - NLN - 3) : s > NLN + 1 ? std::string("stream of the index rows") : s > NLN ? std::string("stream of the history")
+             : s ? "copy stream of lane " + std::to_string(s - 1) : std::string("compute stream");
+    }
+    cudaStream_t stream(int r, int s) const { return s == SAM ? c[r].am.s : s > NLN + 2 ? c[r].cx[s - NLN - 3] : s > NLN + 1 ? c[r].ci : s > NLN ? c[r].cf : s ? c[r].cs[s - 1] : e.c[r].s; }
     void mark(int r, int strm, const char* name) {       // end of a stage on a stream (profile only)
         if (fault) fault(r, strm, name);
         if (!prof) return;
@@ -242,63 +308,32 @@ struct Engine::Impl::Prefill {
     int sms(int r) { if (!nsm[r]) CU(cudaDeviceGetAttribute(&nsm[r], cudaDevAttrMultiProcessorCount, dev_of(e.c[r].r))); return nsm[r]; }   // SMs of a card
     static void ok() { CU(cudaGetLastError()); }
     static unsigned grid(u64 n, int per) { return (unsigned)((n + per - 1) / per); }
-    // Without P2P: rows of `width` bytes, `pitch` apart on card pr, side by side to card dr, through pinned host memory in pieces: the copy engine of the source fills one while that of the
-    // target empties the one before (the host-staged copies of the other engines, QE_HOST_CE). The rows are read after everything that is on `s` now, and s goes on behind the last piece:
-    // the order of events that the callers rely on is that of one copy on s. Never a peer copy of the driver: after a failed data check peer access may still be on.
-    static constexpr u64 HPIECE = 2u << 20;
-    static constexpr int HSLOTS = 4;
     // M5_XZC >= 1: kernels of the two cards move the pieces instead of their copy engines; same bytes. By itself (1: same streams and events too) as fast as the copies; 2 needs it, see early()
 #ifdef _WIN32
-    static constexpr int ZC_DEF = ng_pick(0, 2, 2);  // (2 cards, 10K prompt: 5,871 tok/s by the copy engines, 5,710 with 2)
+    static constexpr int ZC_DEF = ng_pick(0, 0, 2, 2);  // (2 cards, 10K prompt: 5,871 tok/s by the copy engines, 5,710 with 2)
 #else
     static constexpr int ZC_DEF = 0;
 #endif
     static constexpr int ZC_BLOCKS = 8;                  // of 256 threads (Flash-Next: 16 and 32 were slower)
-    const int zc = e.link.p2p ? 0 : env_int("M5_XZC", ZC_DEF);   // without P2P: prompt exchanges by the copy engines (0), by kernels on pinned host memory (1), these also as early as the rows are there and once for all peers (2, default on Windows with 3 cards)
+    const int zc = e.link.p2p ? 0 : env_int("M5_XZC", ZC_DEF);   // without P2P: prompt exchanges by the copy engines (0), by kernels on pinned host memory (1), these also as early as the rows are there and once for all peers (2, default on Windows with 3 cards), the same by the copy engines (3)
+    const bool zk = zc == 1 || zc == 2;                  // by kernels
     static void zcopy(cudaStream_t s, char* d, const char* p, u64 w, u64 pitch, u64 n) {
         MCHECK((((u64)d | (u64)p | w | pitch) & 3) == 0, "an exchange of %llu bytes that are not whole words", (unsigned long long)w);
         k_pf_zc<<<ZC_BLOCKS, 256, 0, s>>>(PfZc{d, p, w, pitch, (int)n});
         ok();
     }
-    struct Hop { cudaStream_t s = nullptr; char* buf = nullptr; cudaEvent_t go = nullptr, in[HSLOTS] = {}, out[HSLOTS] = {}; u64 n = 0; };
     mutable std::map<std::pair<cudaStream_t, int>, Hop> hops;   // by target stream and source card
-    Hop& hop(cudaStream_t s, int dr, int pr) const {
-        Hop& h = hops[{s, pr}];
-        if (h.s) return h;
-        h.buf = (char*)link_alloc(HPIECE * HSLOTS, dev_of(pr));
-        auto ev = [](cudaEvent_t& v) { CU(cudaEventCreateWithFlags(&v, cudaEventDisableTiming)); };
-        e.c[dr].use(), ev(h.go);
-        for (cudaEvent_t& v : h.out) ev(v);
-        e.c[pr].use();
-        for (cudaEvent_t& v : h.in) ev(v);
-        CU(cudaStreamCreate(&h.s));
-        return h;
-    }
+    // Without P2P: rows of `width` bytes, `pitch` apart on card pr, side by side to card dr, through pinned host memory in pieces (exchange_hop.cuh). Never a peer copy of the driver: after a failed data
+    // check peer access may still be on.
     void staged(cudaStream_t s, char* d, int dr, const char* p, int pr, u64 width, u64 pitch, u64 n) const {
         MCHECK(n == 1 || width <= HPIECE, "rows of %llu bytes", (unsigned long long)width);
-        Hop& h = hop(s, dr, pr);
-        e.c[dr].use();
-        CU(cudaEventRecord(h.go, s));
-        bool first = true;
-        auto piece = [&](const char* q, u64 w, u64 m) {
-            const int i = (int)(h.n % HSLOTS);
-            char* b = h.buf + i * HPIECE;
-            e.c[pr].use();
-            if (first) { CU(cudaStreamWaitEvent(h.s, h.go, 0)); first = false; }
-            if (h.n >= HSLOTS) CU(cudaStreamWaitEvent(h.s, h.out[i], 0));
-            if (zc) zcopy(h.s, b, q, w, m > 1 ? pitch : w, m);
-            else CU(cudaMemcpy2DAsync(b, w, q, m > 1 ? pitch : w, w, m, cudaMemcpyDeviceToHost, h.s));
-            CU(cudaEventRecord(h.in[i], h.s));
-            e.c[dr].use();
-            CU(cudaStreamWaitEvent(s, h.in[i], 0));
-            if (zc) zcopy(s, d, b, w * m, w * m, 1);
-            else CU(cudaMemcpyAsync(d, b, w * m, cudaMemcpyHostToDevice, s));
-            CU(cudaEventRecord(h.out[i], s));
-            d += w * m, h.n++;
-        };
-        if (n == 1) { for (u64 a = 0; a < width; a += HPIECE) piece(p + a, std::min(HPIECE, width - a), 1); return; }
-        const u64 per = HPIECE / width;
-        for (u64 a = 0; a < n; a += per) piece(p + a * pitch, width, std::min(per, n - a));
+        Hop& h = hops[{s, pr}];
+        auto src = [&] { e.c[pr].use(); };
+        auto dst = [&] { e.c[dr].use(); };
+        if (!h.s) hop_open(h, dev_of(pr), src, dst);
+        hop_copy(h, s, d, p, width, pitch, n, src, dst,
+                 [&](char* b, const char* q, u64 w, u64 at, u64 m) { if (zk) zcopy(h.s, b, q, w, at, m); else CU(cudaMemcpy2DAsync(b, w, q, at, w, m, cudaMemcpyDeviceToHost, h.s)); },
+                 [&](char* to, const char* b, u64 bytes) { if (zk) zcopy(s, to, b, bytes, bytes, 1); else CU(cudaMemcpyAsync(to, b, bytes, cudaMemcpyHostToDevice, s)); });
     }
     // M5_XZC=2: the store of an exchange waits for the event `ev` of its source alone, not for what the target's stream did before (staged(): the pulls of a stream one after the other, each a
     // store and then a load, while the compute waited: 0.6 of 1.7 s of a 10K prompt). A stream per source card and lane stores, all exchanges of a lane through one ring of pieces;
@@ -325,14 +360,16 @@ struct Engine::Impl::Prefill {
         e.c[pr].use();
         for (int g = 0; g < NG; g++) if (o.read[i] >> g & 1) CU(cudaStreamWaitEvent(o.s, o.out[i][g], 0));
         o.read[i] = 0, o.open[i] = targets;
-        zcopy(o.s, o.buf + i * opiece(), p, w, pitch, n);
+        if (zk) zcopy(o.s, o.buf + i * opiece(), p, w, pitch, n);
+        else CU(cudaMemcpy2DAsync(o.buf + i * opiece(), w, p, n > 1 ? pitch : w, w, n, cudaMemcpyDeviceToHost, o.s));
         CU(cudaEventRecord(o.in[i], o.s));
         return i;
     }
     void load(Out& o, int i, cudaStream_t s, char* d, int dr, u64 bytes) const {
         e.c[dr].use();
         CU(cudaStreamWaitEvent(s, o.in[i], 0));
-        zcopy(s, d, o.buf + i * opiece(), bytes, bytes, 1);
+        if (zk) zcopy(s, d, o.buf + i * opiece(), bytes, bytes, 1);
+        else CU(cudaMemcpyAsync(d, o.buf + i * opiece(), bytes, cudaMemcpyHostToDevice, s));
         CU(cudaEventRecord(o.out[i][dr], s));
         o.read[i] |= 1u << dr, o.open[i]--;
     }
@@ -366,6 +403,10 @@ struct Engine::Impl::Prefill {
     // ev: the event of the source card behind which the rows are complete (s waits for it too); l: the lane; all: every peer pulls the same rows
     void pull(cudaStream_t s, void* d, int dr, const void* p, int pr, u64 bytes, cudaEvent_t ev = nullptr, int l = 0, bool all = false) const {
         if (bytes && copy) copy(s, d, p, bytes);
+        else if (bytes && small && bytes <= (u64)SMALL_KB << 10 && !(((u64)d | (u64)p | bytes) & 15) && s != c[dr].cf && s != c[dr].ci) {   // (the history's rows keep their copies)
+            k_pf_zp<<<ZP_BLOCKS, 256, 0, s>>>(PfZp{(char*)d, (const char*)p, bytes / 16});
+            ok();
+        }
         else if (bytes && zc > 1 && ev) early(s, (char*)d, dr, (const char*)p, pr, bytes, bytes, 1, ev, l, all);
         else if (bytes && !e.link.p2p) staged(s, (char*)d, dr, (const char*)p, pr, bytes, bytes, 1);
         else if (bytes) CU(cudaMemcpyPeerAsync(d, dr, p, pr, bytes, s));
@@ -404,10 +445,32 @@ struct Engine::Impl::Prefill {
     }
 
     template <int F, int EP, bool JOIN = false> void gemm(Card& k, PfG p, cudaStream_t st = nullptr) {
-        if constexpr (F == F8 && JOIN) shaped_as<F, EP, JOIN, PF_JOINW>(k, p, st, std::make_index_sequence<std::size(PF_JOINW)>());
+        if constexpr (F == F8 && JOIN) { if (!listed<F, EP>(k, p, st)) shaped_as<F, EP, JOIN, PF_JOINW>(k, p, st, std::make_index_sequence<std::size(PF_JOINW)>()); }
         else if constexpr (F == F8) shaped_as<F, EP, JOIN, PF_FP8W>(k, p, st, std::make_index_sequence<std::size(PF_FP8W)>());
         else if constexpr (F == BR) shaped_as<F, EP, JOIN, PF_BFW>(k, p, st, std::make_index_sequence<std::size(PF_BFW)>());
+        else if constexpr (F == I8S) shaped_as<F, EP, JOIN, PF_I8W>(k, p, st, std::make_index_sequence<std::size(PF_I8W)>());
         else gemm_as<F, EP, JOIN, 16, 16>(k, p, st);
+    }
+    // The owner's shared w2 + latent up for a lane's third of 1,281 to 1,408 tokens, i.e. in every full chunk: 11 equal units of 128 tokens are 264 blocks, 18 more than three an SM, and the launch
+    // ends with the SMs that got four. Seven units of 128 and then units of 96, the large ones first: 8 % shorter in the engine, same bits; a fresh prompt of 8,014 tokens
+    // 322.7 -> 321.5 ms, a full chunk behind 20,000 tokens level
+    static constexpr int UL_BIG = 7, UL_SMALL = 96, UL_FROM = 1281, UL_TO = 1408;
+    template <int F, int EP> bool listed(Card& k, PfG p, cudaStream_t st) {
+        if (!(xmode & PFX_UNITS) || !ownf || p.ul || p.T < UL_FROM || p.T > UL_TO || sms(k.r) != 82) return false;   // (264 blocks are 18 too many for 82 SMs; other cards: shaped_as counts)
+        static_assert(pf_units(UL_TO, UL_BIG, 128, UL_SMALL) <= PF_UL_MOST);
+        PfCard& q = c[k.r];
+        int i = 0;                                       // a list a length: the lanes of a chunk differ, and a list made again at every lane costs a launch each time (E1: the gain was gone)
+        while (i < NLN && q.jlT[i] != p.T) i++;
+        constexpr int LW = 3 * PF_UL_MOST + 1;           // words of a list, the last one its length
+        if (i == NLN) {
+            i = q.jlat, q.jlat = (i + 1) % NLN, q.jlT[i] = 0;
+            k_pf_units<<<1, 1, 0, st ? st : k.s>>>(q.jl + i * LW, q.jl + i * LW + LW - 1, p.T, UL_BIG, 128, UL_SMALL);
+            ok();
+            q.jlT[i] = p.T;                              // not before: a launch that failed (no room for its code) would leave the next chunk of this length an old list, and wrong sums without an error
+        }
+        p.ul = q.jl + i * LW, p.nu = p.ul + LW - 1, p.units = pf_units(p.T, UL_BIG, 128, UL_SMALL), p.utok = 128, p.estride = 0;
+        gemm_as<F, EP, true, 8, 16>(k, p, st);           // all launches of a list and all that read it are on one stream: the compute stream
+        return true;
     }
     // the shape whose launch should end first: full waves of the card, then a last one that is as deep as its fullest SM
     template <int F, int EP, bool JOIN, const auto& S, size_t... I> void shaped_as(Card& k, const PfG& p, cudaStream_t st, std::index_sequence<I...>) {
@@ -443,19 +506,40 @@ struct Engine::Impl::Prefill {
     template <int F, int EP> void gemm8(Card& k, PfG p) { if (p.utok == PF_TOK) gemm8_as<F, EP, PF_N>(k, p); else gemm8_as<F, EP, PF_N / 2>(k, p); }
     template <int F, int EP, int N> void gemm8_as(Card& k, PfG p) {   // INT8 tensor cores, units only, of 8 N tokens; w1 (F4, P_EXP) or w2 (F4C, P_RAW)
         p.slabs = (int)grid(p.rows, 128);
+        MCHECK(p.rows <= (EP == P_EXP ? EXR : LAT) && (EP == P_EXP || p.nb <= EXPC), "the experts of a prompt: %d rows, %d blocks of columns in one launch; the kernels hold for %d rows of an expert (one card runs them in pieces of that size)", p.rows, p.nb, EXR);
         const auto go = [&](auto kern, int sm) { smem(k.r, (const void*)kern, sm); kern<<<p.units * p.slabs, 256, sm, k.s>>>(p); ok(); };
         if constexpr (EP == P_EXP) go(k_pf_exp1<N, LAT / 32, EX8, N == PF_N ? 2 : 3>, Exp1S<N, LAT / 32>::END);
-        else go(k_pf_exp2<N, EPC, EX8, N == PF_N ? 2 : 3>, Exp2S<N, EPC>::END);
+        else go(k_pf_exp2<N, EXPC, EX8, N == PF_N ? 2 : 3>, Exp2S<N, EXPC>::END);
     }
-    void experts8(int r, Card& k, PfG g1, PfG g2, const Layer& L, int N, const char* x8, char* y8, unsigned char* ye, bool w1 = true, int ldx = LAT) {   // w1 = false: w2 alone (bench)
+    // ny: rows from a piece of w2's output to the next (0: N; the processor lane's rows lie behind the card's N, prefill_lane.cuh)
+    void experts8(int r, Card& k, PfG g1, PfG g2, const Layer& L, int N, const char* x8, char* y8, unsigned char* ye, bool w1 = true, int ldx = LAT, int ny = 0) {   // w1 = false: w2 alone (bench)
         g1.x8 = x8, g1.ldx8 = ldx, g1.y8 = y8, g1.ldy = EX8, g1.ye = ye, g1.lo = L.lo1;
         g2.x8 = y8, g2.xe = ye, g2.lo = L.lo2;
+        if constexpr (EXH > 1) {                         // one card: an expert's rows in EXH pieces with the shapes and the arithmetic of so many cards' shares (prefill_gemm8.cuh); y of w2: EXH outputs one behind the other
+            const u64 hb = g1.estride / EXH;
+            for (int h = 0; h < EXH && w1; h++) {
+                PfG a = g1;
+                a.w = g1.w + h * hb, a.rows = EXR, a.y8 = y8 + h * EXR, a.ye = ye + (u64)h * N * 16, a.lo = L.lo1 + (u64)h * NEXP * EXR;
+                gemm8<F4, P_EXP>(k, a);
+                k_pf_level<<<grid(N, 8), 256, 0, k.s>>>(a.y8, EX8, a.ye, N, EXR);
+            }
+            ok();
+            mark(r, 0, "expert w1");
+            for (int h = 0; h < EXH; h++) {
+                PfG b = g2;
+                b.x8 = y8 + h * EXR, b.xe = ye + (u64)h * N * 16, b.nb = EXPC, b.an = h, b.lo = L.lo2 + (u64)h * NEXP * LAT, b.y = (bf16*)g2.y + (u64)h * (ny ? ny : N) * LAT;
+                gemm8<F4C, P_RAW>(k, b);
+            }
+            mark(r, 0, "expert w2");
+            return;
+        }
         if (w1) {
             gemm8<F4, P_EXP>(k, g1);
             k_pf_level<<<grid(N, 8), 256, 0, k.s>>>(y8, EX8, ye, N, g1.rows);
         }
         ok();
         mark(r, 0, "expert w1");
+        if (g2.an) here(r, k, 1);
         gemm8<F4C, P_RAW>(k, g2);
         mark(r, 0, "expert w2");
     }
@@ -493,11 +577,12 @@ struct Engine::Impl::Prefill {
         const int l = n.l;
         const bool sc = which == 2 && b < (int)e.blocks.size() && e.blocks[b].ffn == 'E';
         cards([&](int r, Card& k, PfCard& p) { CU(cudaEventRecord(p.eP[l], k.s)); });
-        const u64 pbytes = this->pbytes();
+        const bool ow = w == &Layer::wmix && own_wo(wb), of = w == &Layer::wffn && own_ffn(wb);   // the owner makes the write itself: from what the cards have in front of wo; in s3_own()
+        const u64 pbytes = ow ? GOB : this->pbytes();
         bool st = false;                                 // steered rows in this write; the MTP layer's rows are not steered, as its passes
         if (w && wb < (int)e.blocks.size()) for (const PfSeg& g : n.sg) st |= e.steered(g.row);
-        auto parts = [&](int g, int r) { return (const float*)((const char*)(e.cfg.link16 ? c[g].pk : (char*)c[g].part) + (u64)(n.t0 + lo(n.T, r)) * pbytes); };   // card g's of the rows of card r
-        for (int i = 1; i < NG && w; i++) for (int r = 0; r < NG; r++) offer(parts((r + i) % NG, r), (r + i) % NG, r, (u64)(lo(n.T, r + 1) - lo(n.T, r)) * pbytes, c[(r + i) % NG].eP[l], l);   // in the order of the pulls
+        auto parts = [&](int g, int r) { return (const float*)((const char*)(e.cfg.link16 ? c[g].pk : (char*)c[g].part) + n.t0 * this->pbytes() + (u64)lo(n.T, r) * pbytes); };   // card g's of the rows of card r
+        for (int i = 1; i < NG && w && !of; i++) for (int r = 0; r < NG; r++) offer(parts((r + i) % NG, r), (r + i) % NG, r, (u64)(lo(n.T, r + 1) - lo(n.T, r)) * pbytes, c[(r + i) % NG].eP[l], l);   // in the order of the pulls
         cards([&](int r, Card& k, PfCard& p) {
             const int a = lo(n.T, r), m = lo(n.T, r + 1) - a;
             StrP sp = k.stp;                             // steering: the block of this write as in steer_of()
@@ -512,19 +597,29 @@ struct Engine::Impl::Prefill {
             if (!w) for (int i = 1; i < NG; i++) CU(cudaStreamWaitEvent(p.cs[l], c[(r + i) % NG].eP[l], 0));
             if (w) {
                 q.lk16 = e.cfg.link16, q.p[r] = parts(r, r);
-                for (int i = 1; i < NG; i++) {
+                for (int i = 1; i < NG && !of; i++) {
                     const int g = (r + i) % NG;
-                    float* d = p.recv + (u64)(l * (NG - 1) + i - 1) * own * pbytes / 4;
+                    float* d = p.recv + (l * lrecv() + (u64)(i - 1) * own * pbytes) / 4;
                     CU(cudaStreamWaitEvent(p.cs[l], c[g].eP[l], 0));
                     pull(p.cs[l], d, r, parts(g, r), g, (u64)m * pbytes, c[g].eP[l], l);
                     q.p[g] = d;
+                }
+                if (ow || of) {
+                    if (ow && m) {
+                        PfG z = mk(k.L[wb].wo, nullptr, GOR, m, own_sums(p, l), H);
+                        z.w = k.L[wb].fwo, z.nb = NG * z.nb;
+                        for (int g = 0; g < NG; g++) z.xg[g] = (const bf16*)q.p[g];
+                        gemm<I8S, P_RAW>(k, z, p.cs[l]);
+                        mark(r, 1 + l, "wo of the own tokens");
+                    }
+                    q.one = 1, q.p[0] = own_sums(p, l);
                 }
                 const Write& x = lay(r, wb).*w;
                 for (int i = 0; i < 3; i++) q.ret[i] = x.ret[i], q.wc[i] = x.wc[i];
             }
             const Layer& y = lay(r, b);
             const u64 at = (u64)(n.t0 + a) * H;
-            if (which == 1) q.r[q.nr++] = rd(y.ffn, p.xf + at, e.cfg.fp8_act);
+            if (which == 1) q.r[q.nr++] = rd(y.ffn, own_ffn(b) ? xfo(p, n, r) : p.xf + at, e.cfg.fp8_act);
             else { const bool q8 = mix8(b); q.r[q.nr++] = rd(mix(r, b), q8 ? (bf16*)xm8(p, n, a) : p.xm + at, q8 ? 2 : 0); if (sc) q.r[q.nr++] = rd(y.sc, byown ? p.xs + (u64)l * own * H : p.xs + at, 0); }
             mark(r, 1 + l, "partials in");
             if (m && st) k_pf_own_st<<<m, 384, 0, p.cs[l]>>>(q, sp); else if (m) k_pf_own<<<m, 384, 0, p.cs[l]>>>(q);
@@ -536,8 +631,10 @@ struct Engine::Impl::Prefill {
             auto from = [&](auto f) {                    // f(card, first value, bytes in bf16) for the rows of the other owners
                 for (int i = 1; i < NG; i++) { const int g = (r + i) % NG; f(g, (u64)(n.t0 + lo(n.T, g)) * H, (u64)(lo(n.T, g + 1) - lo(n.T, g)) * H * 2); }
             };
-            for (int i = 1; i < NG; i++) CU(cudaStreamWaitEvent(p.cs[l], c[(r + i) % NG].eS[l], 0));
-            if (which == 1) from([&](int g, u64 a, u64 m) { pull(p.cs[l], p.xf + a, r, c[g].xf + a, g, m, c[g].eS[l], l, true); });
+            const bool home = which == 1 && own_ffn(b);  // the read stays where it is
+            for (int i = 1; i < NG && !home; i++) CU(cudaStreamWaitEvent(p.cs[l], c[(r + i) % NG].eS[l], 0));
+            if (home) {}
+            else if (which == 1) from([&](int g, u64 a, u64 m) { pull(p.cs[l], p.xf + a, r, c[g].xf + a, g, m, c[g].eS[l], l, true); });
             else {                                       // the mixer read first: it can start on it
                 from([&](int g, u64 a, u64 m) {
                     if (mix8(b)) pull(p.cs[l], xm8(p, n, lo(n.T, g)), r, xm8(c[g], n, lo(n.T, g)), g, m / (H * 2) * XD8, c[g].eS[l], l, true);
@@ -586,11 +683,13 @@ struct Engine::Impl::Prefill {
     void s1(const PfLane& n, int b) {
         const Block& B = e.blocks[b];
         const bool first = n.l == 0 && B.ffn == 'E';
+        const bool pe = first && pearly && e.c[0].L[b].lo1;   // one card, a chunk of one lane that the processor lane takes: the experts' lists in front of the mixer (plan_early)
+        if (pe) { ready(n, "idle: experts' read"); route_in(n, b); plan_early(n, b); }
         if (first && !byown) cards([&](int r, Card& k, PfCard& p) { CU(cudaStreamWaitEvent(k.s, p.eM[n.l], 0)); mark(r, 0, "idle: mixer read"); });
         else ready(n, n.l ? "idle: mixer's read, lane 1" : "idle: mixer's read, lane 0");
         if (B.ffn == 'E' && (!first || solo) && !byown) route_in(n, b);
         if (B.mqa) mqa(n, b); else cards([&](int r, Card& k, PfCard& p) { gdp(n, b, r, k, p); });
-        if (first && !solo && !byown) ready(n, "idle: experts' read"), route_in(n, b);
+        if (first && !solo && !byown && !pe) ready(n, "idle: experts' read"), route_in(n, b);
     }
     // byown: what the owner of the tokens makes of the reads of block b for all cards, and its way to them. sc: the block has experts
     void packet(const PfLane& n, int b, bool sc) {
@@ -672,12 +771,36 @@ struct Engine::Impl::Prefill {
             const PfCard::Plan& x = p.pl;
             for (int i = 0; i <= l; i++) CU(cudaStreamWaitEvent(p.cx[l], p.eG[i], 0));
             k_pf_packet<<<grid(T * TOPK, 256), 256, 0, p.cx[l]>>>(p.pkt, T, x.ids, x.ew, x.ls);
-            k_pf_plan<<<1, 1024, 0, p.cx[l]>>>(x.ids, x.ew, T * TOPK, x.row, nullptr, x.inv, x.ul, x.nu, unit(T), x.ls, x.fu);
+            k_pf_plan<<<1, 1024, 0, p.cx[l]>>>(x.ids, x.ew, T * TOPK, x.row, nullptr, x.inv, x.ul, x.nu, unit(T), x.ls, x.fu, from_host(r, b));
             ok();
             CU(cudaEventRecord(p.eK, p.cx[l]));
             mark(r, NLN + 3 + l, "plan");
         });
         planned = {b, T};
+    }
+    // One card, a chunk of one lane, the processor lane on: the routed experts read the streams from BEFORE the block's mixer, so top 10, the int8 latents, the unit lists and the lane's record are
+    // made in front of the mixer, into lists and latents that stay (PfCard::pl, lat8e: the mixer reuses the step's scratch). s2() takes them and issues nothing of this again; the host's wait for the
+    // record in lane_block() then meets a record that is long done, and the lane computes while the card does the mixer. Same kernels on the same inputs: same bits (M5_LANE_EARLY=0: as before).
+    // The lists of the block before are free: its launches were issued on this stream before
+    struct { int b = -1, T = 0; } early_at;
+    bool pearly = false;                                 // the chunk at work goes this way
+    void plan_early(const PfLane& n, int b) {
+        const int T = n.T, N = T * TOPK;
+        cards([&](int r, Card& k, PfCard& p) {
+            const Layer& L = k.L[b];
+            const PfCard::Plan& x = p.pl;
+            CU(cudaStreamWaitEvent(k.s, p.eG[n.l], 0));
+            PfRouteP q{};
+            for (int g = 0; g < NG; g++) q.y[g] = p.ry[g] + (u64)n.t0 * RTR[g], q.ys[g] = RTR[g], q.z[g] = p.rz[g] + (u64)n.t0 * LATR;
+            q.zs = LATR, q.l8s = LAT, q.is = TOPK, q.ss = 1;
+            q.bias = L.bias, q.kmin = k.kmin, q.kscale = k.kscale, q.lat = (bf16*)p.lat8e, q.ids = x.ids, q.ew = x.ew, q.lat8 = p.lat8e, q.ls = x.ls, q.T = T;
+            k_pf_route<<<grid(T, 8), 256, 0, k.s>>>(q);
+            k_pf_plan<<<1, 1024, 0, k.s>>>(x.ids, x.ew, N, x.row, nullptr, x.inv, x.ul, x.nu, unit(T), x.ls, x.fu, from_host(r, b));
+            ok();
+            mark(r, 0, "route");
+            lane_record(r, k, T, x.ids, x.ew, x.inv, x.ls, p.lat8e);
+        });
+        early_at = {b, T};
     }
     void route_in(const PfLane& n, int b) {              // router rows and latents of all cards; solo: on cx, beside the mixer that is issued next
         const int l = n.l, T = n.T;
@@ -709,7 +832,7 @@ struct Engine::Impl::Prefill {
         const bf16* x = p.xm + (u64)n.t0 * H;
         PfCut a = cut(r);
         float *Y = a.get<float>((u64)T * YS), *o = a.get<float>((u64)T * GOR);
-        bf16* xo = a.get<bf16>((u64)T * GOR);
+        bf16* xo = own_wo(b) ? (bf16*)(p.pk + (u64)n.t0 * LK16) : a.get<bf16>((u64)T * GOR);   // where partials travel from
         unsigned* z = a.get<unsigned>((u64)most * GHC * PSW);
         const char* x8 = xm8(p, n, 0);
         const PfG g = mk(L.gdp, x, H, T, Y, YS);
@@ -740,6 +863,7 @@ struct Engine::Impl::Prefill {
             k_pf_gate<<<s.T, GHC / 2 * 32, 0, k.s>>>(o + (u64)o0 * GOR, Y + (u64)o0 * YS, L.onw, s.T, xo + (u64)o0 * GOR, &k.ctl->bad[s.row], bad_at(b, 1));
         }
         ok();
+        if (own_wo(b)) { mark(r, 0, "gate"); return; }   // the rest: coll()
         const PfG w = mk(L.wo, xo, GOR, T, sums(p, n), H);
         if (e.cfg.gdp8) finish<I8, false>(r, k, w, n.t0); else finish<BF, false>(r, k, w, n.t0);
         mark(r, 0, "gate, wo");
@@ -761,7 +885,9 @@ struct Engine::Impl::Prefill {
     void setup(const std::vector<PfSeg>& sg) {
         MCHECK(!sg.empty() && sg[0].t0 == 0, "a chunk without rows");
         if (flex && e.link.p2p && first != !!(xmode & 16)) { first ^= 1; for (PfCard& p : c) for (int l = 0; l < NLN; l++) std::swap(p.cs[l], p.other[l]), std::swap(p.cx[l], p.other[NLN + l]); }   // (test: the streams are idle)
-        cur = sg, cid++, cend = 0, ix.left = 0, solo = false, byown = owns && xmode & 4, lanewise = e.link.p2p && xmode & 64, latepk = e.link.p2p && xmode & 128, held.clear(), planned.b = -1, kvo.clear();
+        cur = sg, cid++, cend = 0, ix.left = 0, solo = false, byown = owns && xmode & 4, ownf = byown && e.own & OWN_FFN && xmode & 512, ownw = byown && e.own & OWN_WO && xmode & 1024, ownd = byown && e.own & OWN_DENSE && xmode & 2048, lanewise = e.link.p2p && xmode & 64, latepk = e.link.p2p && xmode & 128, held.clear(), planned.b = -1, kvo.clear();
+        for (PfCard& p : c) p.am.n = 0, p.am.b = -1;
+        if (kept[0] || kept[NG - 1]) cards([&](int r, Card& k, PfCard&) { if (kept[r]) CU(cudaMemsetAsync(kept[r], 255, nmoe() * sizeof(KeepL), k.s)); });   // the chunk writes over the places of moe_keep.cuh
         std::array<u64, NG> at{};
         for (size_t i = 0; i < sg.size(); i++) {
             const PfSeg& s = sg[i];
@@ -940,7 +1066,29 @@ struct Engine::Impl::Prefill {
         if (k.split) split_pick(k, go); else if (k.raw) go(std::true_type{}, none{}); else go(std::false_type{}, none{});
         ok();
     }
+    template <bool RAW, int R, int J, int TEAM = 1> void attend_as(int r, Card& k, const PfAttnH& p) {
+        constexpr int sm = HcSm<RAW, R, J, TEAM>::WB * J;
+        smem(r, (const void*)k_pf_attn_hl<RAW, R, J, TEAM>, sm);
+        k_pf_attn_hl<RAW, R, J, TEAM><<<sms(r), J * TEAM * 32, sm, k.s>>>(p);
+        ok();
+    }
+    // Few jobs with their lists of rows in shared memory (attention_history_list.cuh): as few at once in a block as give every job a place, for then its ring is deeper, and up to two of them have two warps
+    // each. Same bits as k_pf_attn_h, in any chunk. More than four an SM (bf16: two): no, there the bytes are the bound (level from 512 tokens on: bench/results/mistral5/law_prompts_runs.md L2, E1).
+    // Three cards only (G): on two and four it was neither run nor measured, so it is not in their libraries and the switch does nothing
+    template <int G> bool attend_few(int r, Card& k, const PfAttnH& p) {
+        if constexpr (G == 3) {
+            const int n = grid(p.jobs, sms(r));
+            if (!(xmode & PFX_LISTS) || n > (k.raw ? 2 : 4)) return false;
+            if (k.raw) { if (n <= 1) attend_as<true, 11, 1, 2>(r, k, p); else attend_as<true, 5, 2, 2>(r, k, p); }
+            else if (n <= 1) attend_as<false, 23, 1, 2>(r, k, p);
+            else if (n <= 2) attend_as<false, 11, 2, 2>(r, k, p);
+            else attend_as<false, 5, 4>(r, k, p);
+            return true;
+        }
+        return false;
+    }
     void attend(int r, Card& k, const PfAttnH& p) {
+        if (attend_few<NG>(r, k, p)) return;
         constexpr int f = HSm<false>::W * HSm<false>::WB, w = HSm<true>::W * HSm<true>::WB;
         smem(r, k.raw ? (const void*)k_pf_attn_h<true> : (const void*)k_pf_attn_h<false>, k.raw ? w : f);
         if (k.raw) k_pf_attn_h<true><<<sms(r), HSm<true>::W * 32, w, k.s>>>(p); else k_pf_attn_h<false><<<sms(r), HSm<false>::W * 32, f, k.s>>>(p);
@@ -1243,28 +1391,143 @@ struct Engine::Impl::Prefill {
         });
     }
     static int seg(const PfLane& n, int i) { return n.sg[i].ci; }
+    // Experts in host RAM (moe_cold.h). Copies: w1's slices of the experts first .. first + n - 1 of the next block with experts, then w2's, each half in one copy, as they lie side by side; behind `done`,
+    // when the block before has read the place. s2() waits for each half in front of the launch that reads it: a late copy makes the card wait, never read something else. No kernel waits for anything.
+    // The kernels read the other experts in host RAM where they lie, so a wrong guess costs time only
+    void bring(int b) {
+        const int nb = (int)e.blocks.size();
+        while (b < nb && e.blocks[b].ffn != 'E') b++;
+        if (b < nb) cards([&](int r, Card& k, PfCard& p) {
+            auto& a = p.am;
+            if (!a.n) return;
+            CU(cudaStreamWaitEvent(a.s, a.done, 0));
+            for (int j = 0; j < 2; j++) {
+                const Mat& w = j ? k.L[b].ew2 : k.L[b].ew1;
+                CU(cudaMemcpyAsync(a.at + j * a.most * w.bytes(), w.p + a.first * w.bytes(), a.n * w.bytes(), cudaMemcpyDefault, a.s));
+                CU(cudaEventRecord(a.in[j], a.s));
+                mark(r, SAM, j ? "experts ahead, w2" : "experts ahead, w1");
+            }
+            a.b = b;
+        });
+    }
+    int brought(int r, int b) const { return c[r].am.b == b ? c[r].am.n : 0; }   // experts of block b that bring() copies
+    int from_host(int r, int b) const { return c[r].am.first < NEXP && xmode & PFX_ORDER && cold_on ? c[r].am.first + brought(r, b) : NEXP; }   // the first expert whose units k_pf_plan spreads
+    void here(int r, Card& k, int j) { CU(cudaStreamWaitEvent(k.s, c[r].am.in[j], 0)); mark(r, 0, "idle: experts ahead"); }
+    bool cold_on = true;                                 // M5_COLD_AHEAD is not 0
+    // The place, and what the copies reach: into all cards at once, as in a chunk, the best of three
+    void ahead_init() {
+        const int want = ahead_want();
+        cold_on = want != 0;
+        cards([&](int r, Card& k, PfCard& p) {
+            auto& a = p.am;
+            a.first = e.cold0[r], a.most = xmode & PFX_AHEAD ? ahead_most(NEXP - a.first, want, e.link.p2p) : 0;
+            if (!a.most) return;
+            CU(cudaStreamCreate(&a.s));
+            for (cudaEvent_t* v : {&a.in[0], &a.in[1], &a.done}) CU(cudaEventCreateWithFlags(v, cudaEventDisableTiming));
+            const Layer& L = layer0(r);
+            if (!a.at) a.at = k.mal<char>(a.most * (L.ew1.bytes() + L.ew2.bytes()));
+            int khz = 0;
+            CU(cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, dev_of(r)));
+            a.speed = khz > 0 ? sms(r) / 82. * khz / 1695e3 : 1.;
+        });
+        if (std::none_of(c.begin(), c.end(), [](const PfCard& p) { return p.am.most > 0; })) return;
+        cudaEvent_t v[NG][2];
+        cards([&](int r, Card&, PfCard&) { for (cudaEvent_t& x : v[r]) CU(cudaEventCreate(&x)); });
+        for (int i = 0; i < 3; i++) {
+            u64 n[NG] = {};
+            cards([&](int r, Card&, PfCard& p) {
+                if (!p.am.most) return;
+                const Mat& w = layer0(r).ew1;
+                n[r] = p.am.most * w.bytes();
+                CU(cudaEventRecord(v[r][0], p.am.s));
+                const cudaError_t x = cudaMemcpyAsync(p.am.at, w.p + p.am.first * w.bytes(), n[r], cudaMemcpyDefault, p.am.s);
+                if (x != cudaSuccess) {                  // a driver whose copy engines do not take these ranges: the kernels read all of them where they lie
+                    fprintf(stderr, "mistral5: card %d: no copies of experts in host RAM ahead of their layer: %s\n", r, cudaGetErrorString(x));
+                    p.am.most = 0, cudaGetLastError();   // (or the next check of this thread fails)
+                    return;
+                }
+                CU(cudaEventRecord(v[r][1], p.am.s));
+            });
+            cards([&](int r, Card&, PfCard& p) {
+                if (!p.am.most) return;
+                CU(cudaStreamSynchronize(p.am.s));
+                float ms = 0;
+                CU(cudaEventElapsedTime(&ms, v[r][0], v[r][1]));
+                p.am.gbs = std::max(p.am.gbs, n[r] / (ms * 1e6));
+            });
+        }
+        cards([&](int r, Card&, PfCard& p) {
+            for (cudaEvent_t x : v[r]) cudaEventDestroy(x);
+            if (p.am.most) fprintf(stderr, "mistral5: card %d: prompts copy up to %d of a layer's %d experts in host RAM into VRAM ahead of it (%.0f MB, %.1f GB/s: %d for 8,192 tokens, %d for 1,000; M5_COLD_AHEAD=0: none)\n", r, p.am.most, NEXP - p.am.first,
+                                   p.am.most * (layer0(r).ew1.bytes() + layer0(r).ew2.bytes()) / 1e6, p.am.gbs, ahead_count(8192, p.am.most, p.am.gbs, p.am.speed), ahead_count(1000, p.am.most, p.am.gbs, p.am.speed));
+        });
+    }
+    // Two cards: the scratch (arena, then the place of bring()) in chunks of their own, so that the memory can be mapped a second time, behind the experts of every layer, where the decode steps keep the
+    // w1 slices of experts in host RAM that they have just used (moe_keep.cuh). Never at once: prompt calls start with idle cards, and setup() empties the places. The two addresses of a byte are never
+    // used by the same launch, which is what the driver asks for. With P2P the other card copies out of the arena (queries, partial sums), so it has to reach these chunks
+    qe_vmm::Range sc[NG];
+    KeepL* kept[NG] = {};
+    int nmoe() const { int n = 0; for (const Block& b : e.blocks) n += b.ffn == 'E'; return n; }
+    bool scratch(int r) {
+        if (!KEEP || e.cold0[r] == NEXP || !env_int("M5_COLD_FOLLOW", 1)) return false;   // two cards, experts in host RAM: decode steps keep those they have just used in VRAM, in the scratch of the prompts (+10 to +15 %); 0: they read them from host RAM every time
+        Card& k = e.c[r];
+        const Layer& L = layer0(r);
+        const u64 ch = e.xr[r][0].chunk, A = (asz + 4095) & ~4095ull, P = (xmode & PFX_AHEAD ? ahead_most(NEXP - e.cold0[r], ahead_want(), e.link.p2p) : 0) * (L.ew1.bytes() + L.ew2.bytes());
+        if (L.ew1.bytes() * NEXP % ch) return false;     // the places start with a chunk
+        if (!sc[r].reserve(dev_of(r), A + P, ch, "mistral5 prompt scratch") || sc[r].chunk != ch || !sc[r].map_chunks(0, sc[r].ch.size(), k.s, nullptr, e.link.p2p)) { sc[r].free_all(); return false; }
+        c[r].arena = sc[r].base, c[r].am.at = P ? sc[r].base + A : nullptr, k.used += sc[r].total;
+        return true;
+    }
+    void keep_init(int r) {
+        if (sc[r].empty()) return;
+        Card& k = e.c[r];
+        const u64 one = layer0(r).ew1.bytes(), ch = sc[r].chunk;
+        const int n = nmoe(), per = (int)std::min<u64>(sc[r].ch.size() / n, KEEP_VA / ch), np = std::min<int>(KEEPS, per * ch / one);
+        if (np < 4) return;
+        CUdevice cd;
+        MCHECK(cuDeviceGet(&cd, dev_of(r)) == CUDA_SUCCESS, "card %d", r);
+        CUmemAccessDesc ad{};
+        ad.location.type = CU_MEM_LOCATION_TYPE_DEVICE, ad.location.id = cd, ad.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        for (int i = 0; i < n; i++) for (int j = 0; j < per; j++) {
+            qe_vmm::Range& g = e.xr[r][2 * i];       // w1 of the i-th layer with experts (load_experts)
+            const size_t at = one * NEXP / ch + j;
+            const CUdeviceptr va = (CUdeviceptr)(uintptr_t)g.base + at * ch;
+            CUmemGenericAllocationHandle h;
+            if (cuMemRetainAllocationHandle(&h, sc[r].base + (size_t)(i * per + j) * ch) != CUDA_SUCCESS) { fprintf(stderr, "mistral5: card %d: no places for used experts\n", r); return; }
+            if (cuMemMap(va, ch, 0, h, 0) != CUDA_SUCCESS || cuMemSetAccess(va, ch, &ad, 1) != CUDA_SUCCESS) { cuMemRelease(h); fprintf(stderr, "mistral5: card %d: no places for used experts\n", r); return; }
+            g.ch[at] = (unsigned long long)h;
+        }
+        kept[r] = k.mal<KeepL>(n);
+        CU(cudaMemset(kept[r], 255, n * sizeof(KeepL)));
+        for (int i = 0, b = 0; b < (int)e.blocks.size(); b++) if (e.blocks[b].ffn == 'E') k.L[b].keep = {kept[r] + i++, nullptr, e.cold0[r], np};
+        fprintf(stderr, "mistral5: card %d: decode steps keep the %d experts in host RAM of every layer that they used last in the scratch of the prompts (M5_COLD_FOLLOW)\n", r, np);
+    }
+    const Layer& layer0(int r) const { for (size_t b = 0;; b++) if (e.blocks[b].ffn == 'E') return e.c[r].L[b]; }   // the first one with experts
     // n: the rows the experts take together, a lane or the whole chunk; ln: the lanes in it, each with a latent exchange of its own
     void s2(const PfLane& n, int b) { s2(n, b, {n}); }
     void s2(const PfLane& n, int b, const std::vector<PfLane>& ln) {
         const int T = n.T, N = T * TOPK;
         const bool ahead = byown && planned.b == b && !n.t0 && planned.T == T;
+        const bool erl = pearly && early_at.b == b && !n.t0 && early_at.T == T && ln.size() == 1;   // plan_early() has made the lists, the latents and the lane's record
         cards([&](int r, Card& k, PfCard& p) {
             const Layer& L = k.L[b];
             PfCut a = cut(r);
             const bool i8 = L.lo1 != nullptr;
             const int ut = i8 ? unit(T) : PF_TOK;   // rows of a unit; i8: half the bytes, latents and w1's output in 8 bits, w2's output in bf16
             bf16 *lat = a.get<bf16>((u64)T * LAT / (i8 ? 2 : 1)), *a1 = a.get<bf16>(i8 ? (u64)N * EX8 / 2 : (u64)N * ER[r]);
-            float *o2 = a.get<float>((u64)N * LAT / (i8 ? 2 : 1)), *ew = a.get<float>(N), *w = i8 ? nullptr : a.get<float>(N), *ls = a.get<float>(T);
-            unsigned char* ye = a.get<unsigned char>((u64)N * 16);
+            const int LN = i8 && !ahead ? lane_rows(T) : 0;   // rows of the processor lane behind the card's N in each piece of the experts' output (0: no lane for this chunk)
+            float *o2 = a.get<float>((u64)(N + LN) * LAT / (i8 ? 2 : 1) * (i8 ? EXH : 1)), *ew = a.get<float>(N), *w = i8 ? nullptr : a.get<float>(N), *ls = a.get<float>(T);
+            unsigned char* ye = a.get<unsigned char>((u64)N * 16 * EXH);
             const u64 NU = i8 ? (u64)(N / ut + NEXP) * ut : N;   // places in lists by unit
             int *ids = a.get<int>(N), *row = a.get<int>(NU), *inv = a.get<int>(N), *ul = a.get<int>(3 * (N / ut + NEXP)), *nu = a.get<int>(1);
             float2* fu = i8 ? a.get<float2>(NU) : nullptr;
-            if (ahead) ids = p.pl.ids, row = p.pl.row, inv = p.pl.inv, ul = p.pl.ul, nu = p.pl.nu, ew = p.pl.ew, ls = p.pl.ls, fu = p.pl.fu;
+            if (ahead || erl) ids = p.pl.ids, row = p.pl.row, inv = p.pl.inv, ul = p.pl.ul, nu = p.pl.nu, ew = p.pl.ew, ls = p.pl.ls, fu = p.pl.fu;
+            if (erl) lat = (bf16*)p.lat8e;
             p.picked = ids;
             if (ahead) CU(cudaStreamWaitEvent(k.s, p.eK, 0)); else for (auto& q : ln) CU(cudaStreamWaitEvent(k.s, p.eG[q.l], 0));
             mark(r, 0, "idle: router");
             const char* lat8 = byown ? p.pkt + (u64)n.t0 * PKB : (const char*)lat;
-            if (ahead) {}
+            if (ahead || erl) {}
             else if (byown) k_pf_packet<<<grid(N, 256), 256, 0, k.s>>>(lat8, T, ids, ew, ls);
             else {
                 PfRouteP q{};
@@ -1273,25 +1536,46 @@ struct Engine::Impl::Prefill {
                 q.bias = L.bias, q.kmin = k.kmin, q.kscale = k.kscale, q.lat = lat, q.ids = ids, q.ew = ew, q.lat8 = i8 ? (char*)lat : nullptr, q.ls = ls, q.T = T;
                 k_pf_route<<<grid(T, 8), 256, 0, k.s>>>(q);
             }
-            if (!ahead) k_pf_plan<<<1, 1024, 0, k.s>>>(ids, ew, N, row, w, inv, ul, nu, ut, i8 ? ls : nullptr, fu);
+            if (!ahead && !erl) k_pf_plan<<<1, 1024, 0, k.s>>>(ids, ew, N, row, w, inv, ul, nu, ut, i8 ? ls : nullptr, fu, from_host(r, b));
             ok();
             mark(r, 0, "route");
+            if (LN && !erl) lane_record(r, k, T, ids, ew, inv, ls, lat8);
+            if constexpr (XTAB) stage_before(r, k, b);
+            const int laned = LN ? lane_block(r, k, b, L, T, LN, inv, (bf16*)o2, (u64)(N + LN) * LAT) : 0;
+            // (review A) the layer's table says PF_LANE for the taken experts from here to lane_after: an error between the two must not leave it so for the steps that follow
+            struct LaneBack { Prefill& p; int r; Card& k; int b; bool on; ~LaneBack() { if (on) try { p.lane_after(r, k, b); } catch (...) {} } } lane_back{*this, r, k, b, laned > 0};
             PfG g1 = mk(L.ew1, lat, LAT, 0, a1, ER[r]), g2 = mk(L.ew2, a1, ER[r], 0, o2, LAT);
             g1.estride = L.ew1.bytes(), g2.estride = L.ew2.bytes(), g1.xi = row, g1.ew = w, g1.fu = fu;
             for (PfG* g : {&g1, &g2}) g->ul = ul, g->nu = nu, g->units = N / ut + NEXP, g->utok = ut;
-            if (i8) experts8(r, k, g1, g2, L, N, lat8, (char*)a1, ye, true, byown ? PKB : LAT);
+            if (const int an = brought(r, b)) {
+                for (PfG* g : {&g1, &g2}) g->a0 = p.am.first, g->an = an;
+                g1.am = p.am.at, g2.am = p.am.at + p.am.most * g1.estride;
+                here(r, k, 0);
+            }
+            if constexpr (XTAB) g1.am = g2.am = (const char*)L.xt, g1.a0 = 0, g2.a0 = 1;   // by place (expert_off)
+            if (i8) experts8(r, k, g1, g2, L, N, lat8, (char*)a1, ye, true, byown ? PKB : LAT, N + LN);
             else {
                 gemm<F4, P_EXP>(k, g1);
                 mark(r, 0, "expert w1");
+                if (g2.an) here(r, k, 1);
                 gemm<F4C, P_RAW>(k, g2);
                 mark(r, 0, "expert w2");
             }
+            if (laned) lane_back.on = false, lane_after(r, k, b);
+            if constexpr (XTAB) stage_after(r, k, b);
+            if (g2.an) CU(cudaEventRecord(p.am.done, k.s));   // (once a lane where every lane has its own launch: the last one counts)
             auto sum = [&](int t0, int t1) {
+                if (ownf) { k_pf_sum10q<<<t1 - t0, 192, 0, k.s>>>((const bf16*)o2, inv, (char*)p.lp + (u64)n.t0 * LT16, t0, t1); ok(); return; }   // (the fast mode's experts leave bf16)
                 const unsigned sg = grid((u64)(t1 - t0) * LAT / 4, 256);
                 float* y = p.lp + (u64)n.t0 * LAT;
                 if (i8) k_pf_sum10<<<sg, 256, 0, k.s>>>((const bf16*)o2, inv, T, y, t0, t1); else k_pf_sum10<<<sg, 256, 0, k.s>>>(o2, inv, T, y, t0, t1);
+                if constexpr (EXH > 1) {                 // the second piece's sums, where two cards have the peer's (latents); the original mode's experts run whole: zeros
+                    if (i8) k_pf_sum10<<<sg, 256, 0, k.s>>>((const bf16*)o2 + (u64)(N + LN) * LAT, inv, T, p.lr + (u64)n.t0 * LAT, t0, t1);
+                    else CU(cudaMemsetAsync(p.lr + (u64)(n.t0 + t0) * LAT, 0, (u64)(t1 - t0) * LAT * 4, k.s));
+                }
                 ok();
             };
+            const bool lanewise = this->lanewise || ownf;
             if (!lanewise) sum(0, T);
             for (auto& q : ln) {                         // lanewise: the first lane's sums leave before the other's are made
                 if (lanewise) sum(q.t0 - n.t0, q.t0 - n.t0 + q.T);
@@ -1299,7 +1583,8 @@ struct Engine::Impl::Prefill {
             }
             mark(r, 0, "expert sum");
         });
-        for (auto& q : ln) latents(q, b, p_at(n), T, ln[0].l);
+        for (auto& q : ln) if (ownf) latents_own(q, b, ln[0].l); else latents(q, b, p_at(n), T, ln[0].l);
+        if (n.t0 + T == cur.back().t0 + cur.back().T) bring(b + 1);
     }
     static u64 p_at(const PfLane& n) { return (u64)n.t0 * LAT; }
     void latents(const PfLane& n, int b, u64 base, int all, int first) {   // base, all: where the experts left their sums, and the rows they took together
@@ -1322,6 +1607,7 @@ struct Engine::Impl::Prefill {
             }
             PfLatP z{{}, k.L[b].lnw + r * LATR, p.lx + (u64)n.t0 * LATR, {}, T};
             for (int g = 0; g < NG; g++) { z.p[g] = q[g]; if (g == r || lanewise) z.ss[g] = c[g].ss[r] + n.t0; }
+            if constexpr (EXH > 1) z.p[NPL - 1] = p.lr + base + (u64)t1 * LATR;   // one card: the sums of the second piece (INT8 experts; else zeros)
             k_pf_lat<<<grid(T, 8), 256, 0, p.cs[l]>>>(z);
             ok();
             CU(cudaEventRecord(p.eQ[l], p.cs[l]));
@@ -1340,14 +1626,66 @@ struct Engine::Impl::Prefill {
             mark(r, 1 + l, "latents in");
         });
     }
+    void latents_own(const PfLane& n, int b, int first) {   // the experts' sums of the own tokens, from all cards
+        const int l = n.l, T = n.T;
+        auto from = [&](int g, int r) { return (const char*)c[g].lp + (u64)(n.t0 + lo(T, r)) * LT16; };   // card g's of the rows of card r
+        for (int i = 1; i < NG; i++) for (int r = 0; r < NG; r++) offer(from((r + i) % NG, r), (r + i) % NG, r, (u64)(lo(T, r + 1) - lo(T, r)) * LT16, c[(r + i) % NG].eL[l], l);
+        cards([&](int r, Card& k, PfCard& p) {
+            const int m = lo(T, r + 1) - lo(T, r);
+            PfLatO z{{}, k.L[b].lnw, p.lx + (u64)l * own * LAT, p.ss[r] + l * own, m};
+            CU(cudaStreamWaitEvent(p.cs[l], p.eL[l], 0));
+            if (first != l) CU(cudaStreamWaitEvent(p.cs[l], p.eZ[first], 0));   // one lane after the other: the first one is needed first
+            z.p[r] = from(r, r);
+            for (int i = 1; i < NG; i++) {
+                const int g = (r + i) % NG;
+                char* d = (char*)p.lr + (u64)(l * (NG - 1) + i - 1) * own * LT16;
+                CU(cudaStreamWaitEvent(p.cs[l], c[g].eL[l], 0));
+                pull(p.cs[l], d, r, from(g, r), g, (u64)m * LT16, c[g].eL[l], l);
+                z.p[g] = d;
+            }
+            if (m) k_pf_lat_own<<<grid(m, 8), 256, 0, p.cs[l]>>>(z);
+            ok();
+            CU(cudaEventRecord(p.eZ[l], p.cs[l]));
+            mark(r, 1 + l, "latents in");
+        });
+    }
     // With P2P the kernel that sums a third of the latents writes the squares of its rows into the memory of all cards. As copies of 16 KB they stood in the queue of their pair of cards, and until the
     // sums of the other lane were made nothing behind them could leave: partials for the next mixer waited up to 1.1 ms a block (8,014 tokens). So `up` waits for the kernels of all cards (eZ).
     bool lanewise = false;                               // the chunk at work goes this way, and the sums of the experts are made lane by lane
     void have_latents(int r, Card& k, const PfLane& n) {
-        for (int g = 0; g < NG; g++) if (g == r || lanewise) CU(cudaStreamWaitEvent(k.s, c[g].eZ[n.l], 0));
+        for (int g = 0; g < NG; g++) if (g == r || (lanewise && !ownf)) CU(cudaStreamWaitEvent(k.s, c[g].eZ[n.l], 0));
         mark(r, 0, "idle: latents");
     }
+    void s3_own(const PfLane& n, int b) {                // the owner's feed-forward: its tokens, all rows and columns
+        const bool moe = e.blocks[b].ffn == 'E';
+        ready(n, n.l ? "idle: FFN's read, lane 1" : "idle: FFN's read, lane 0");
+        cards([&](int r, Card& k, PfCard& p) {
+            const Layer& L = k.L[b];
+            const int m = lo(n.T, r + 1) - lo(n.T, r), W = L.fs1.rows;
+            PfCut a = cut(r);
+            bf16* as = a.get<bf16>((u64)m * W);
+            PfG q = mk(L.fs1, xfo(p, n, r), H, m, as, W);
+            q.fq = e.cfg.fp8_act;
+            if (m) gemm<F8, P_FP8>(k, q);
+            mark(r, 0, moe ? "shared w1" : "dense w1");
+            if (moe) have_latents(r, k, n);
+            if (!m) return;
+            PfG u = mk(L.fs2, as, W, m, own_sums(p, n.l), H);
+            if (moe && probe) gemm<F8, P_RAW>(k, u);
+            else if (moe) {
+                u.ts[0] = p.ss[r] + n.l * own, u.tn = LAT, u.w2 = L.fup, u.nb2 = LAT / 32, u.x2 = p.lx + (u64)n.l * own * LAT;
+                gemm<F8, P_RAW, true>(k, u);
+            } else gemm<F8, P_RAW>(k, u);
+            mark(r, 0, moe ? "shared w2, latent up" : "dense w2");
+        });
+        if (!probe || !moe) return;
+        sync();
+        auto f = std::move(probe);                       // the check: the shared expert alone, then all of it
+        probe = nullptr, f();
+        s3_own(n, b);
+    }
     void s3(const PfLane& n, int b) {
+        if (own_ffn(b)) { s3_own(n, b); return; }
         const Block& B = e.blocks[b];
         const int T = n.T;
         ready(n, n.l ? "idle: FFN's read, lane 1" : "idle: FFN's read, lane 0");
@@ -1491,14 +1829,29 @@ struct Engine::Impl::Prefill {
         }
     }
     // one chunk of the conversations set up by start()
+    void stage_chunk(int T); void stage_before(int r, Card& k, int b); void stage_after(int r, Card& k, int b);   // prefill_stage.cuh: where experts are brought onto the card ahead of a block
+    std::shared_ptr<void> stg;                           // prefill_stage.cuh: the policy's streams, events and lists (StageDev), made at the first chunk that wants them
+    cudaError_t stage_query(int r) const;                // is the policy's stream of card r through (cudaErrorNotReady: no)
+    void stage_broke();                                  // a chunk that an error ended: what was brought leaves again
+    // prefill_lane.cuh: routed experts in host RAM that few rows of a block use, computed by the processor
+    int lane_rows(int T, bool most = false); void lane_record(int r, Card& k, int T, const int* ids, const float* ew, const int* inv, const float* ls, const char* x8);
+    int lane_block(int r, Card& k, int b, const Layer& L, int T, int LN, int* inv, bf16* o2, u64 ps); void lane_after(int r, Card& k, int b);
+    std::shared_ptr<void> lnd;                           // its pinned arrays and counters (LaneDev)
     void run_chunk() {
         const int nb = (int)e.blocks.size();
         const auto ln = lanes();
         set_tail(ln);
         const int T = ln.back().t0 + ln.back().T;
+        struct Still { Impl& e; explicit Still(Impl& x) : e(x) { e.placer_pause(); } ~Still() { e.placer_resume(); } } still(e);   // the exchange's thread stands between two steps while a chunk is issued: the staging is the only one that changes the map
+        struct Broke { Prefill& p; bool on; ~Broke() { if (on) p.stage_broke(); } } broke{*this, XTAB};   // (goes in front of `still`: the map is still this thread's)
+        if constexpr (XTAB) stage_chunk(T);
         MCHECK(cur.size() == 1 || !wide(cend), "a chunk above %d positions holds one conversation", KWIN);
         solo = !byown && e.link.p2p && ln.size() == 1 && xmode & 2;
+        pearly = ng_pick(true, false, false, false) && ln.size() == 1 && !byown && !solo && e.cfg.exp8 && c[0].lat8e && lane_early() && lane_rows(T) > 0, early_at.b = -1;
+        small = e.link.p2p && !copy && ln.size() == 1 && T <= (e.cfg.link16 ? SMALL_ROWS : SMALL_ROWS32) && xmode & PFX_SMALL;
+        for (PfCard& p : c) p.am.n = xmode & PFX_AHEAD && p.am.most ? (xmode >> 16 & 255) ? std::min(xmode >> 16 & 255, p.am.most) : ahead_count(T, p.am.most, p.am.gbs, p.am.speed) : 0;
         fetch_next(0, (int)ln.size());
+        bring(0);
         for (auto& n : ln) coll(n, nullptr, 0, 2, 0);
         for (int b = 0; b < nb; b++) {
             if (prof) kind = std::string(" ") + (e.blocks[b].mqa ? '*' : 'M') + (e.blocks[b].ffn ? e.blocks[b].ffn : ' ');
@@ -1518,6 +1871,7 @@ struct Engine::Impl::Prefill {
             }
             beat();
         }
+        broke.on = false;                                // behind the last layer nothing is left on the card
         if (!e.cfg.mtp) return;
         if (prof) kind.clear();
         for (auto& n : ln) if (tail[n.l]) mtp_in(n), coll(n, &Layer::wmix, nb + 1, 2, nb + 1);
@@ -1537,8 +1891,10 @@ struct Engine::Impl::Prefill {
                 if (!x) x = idle(c[r].cf);
                 if (!x) x = idle(c[r].ci);
                 for (int l = 0; l < NLN && !x; l++) x = idle(c[r].cx[l]);
+                if (!x && c[r].am.s) x = idle(c[r].am.s);
                 for (auto h = hops.begin(); zc && h != hops.end() && !x; ++h) if (h->first.second == r) x = idle(h->second.s);   // kernels run there too: their errors, and WDDM submits what is held back
                 for (int l = 0; l < NLN && !x; l++) if (outs[r][l].s) x = idle(outs[r][l].s);
+                if constexpr (XTAB) if (!x) x = stage_query(r) == cudaErrorNotReady ? cudaSuccess : stage_query(r);
                 if (x) err += (err.empty() ? "card " : ", card ") + std::to_string(r) + " stopped: " + cudaGetErrorString(x);
                 if (!done(r)) late += (late.empty() ? "" : ", ") + std::to_string(r);
             }
@@ -1560,6 +1916,10 @@ struct Engine::Impl::Prefill {
             for (cudaStream_t x : c[r].cs) done &= cudaStreamQuery(x) != cudaErrorNotReady;
             done &= cudaStreamQuery(c[r].cf) != cudaErrorNotReady && cudaStreamQuery(c[r].ci) != cudaErrorNotReady;
             for (cudaStream_t x : c[r].cx) done &= cudaStreamQuery(x) != cudaErrorNotReady;
+            if (c[r].am.s) done &= cudaStreamQuery(c[r].am.s) != cudaErrorNotReady;
+            for (const Out& o : outs[r]) if (o.s) done &= cudaStreamQuery(o.s) != cudaErrorNotReady;   // stores that nobody will read, after an error inside a chunk
+            // the staging too: after such an error the wait of the chunk's last layer is missing (moe_stage.h, after), and a step could read a slot that is written again before its table word has gone home
+            if constexpr (XTAB) done &= stage_query(r) != cudaErrorNotReady;
             return done;
         });
     }
@@ -1695,7 +2055,8 @@ void Engine::Impl::Prefill::report(double secs) {        // stage table of the m
                 t[m.name][r] += ms, prev = m.ev;
             }
         }
-        printf("%s, ms per card (total %.1f)\n", (s > NLN + 2 ? "owner's stream of lane " + std::to_string(s - NLN - 3) : s > NLN + 1 ? std::string("stream of the index rows") : s > NLN ? std::string("stream of the history") : s ? "copy stream of lane " + std::to_string(s - 1) : std::string("compute stream")).c_str(), secs * 1e3);
+        if (s == SAM && !c[0].am.s) continue;
+        printf("%s, ms per card (total %.1f)\n", stream_name(s).c_str(), secs * 1e3);
         std::array<double, NG> sum{};
         for (auto& n : order) { printf("  %-24s", n.c_str()); for (int r = 0; r < NG; r++) printf(" %8.2f", t[n][r]), sum[r] += t[n][r]; printf("  %5.1f %%\n", t[n][0] / secs / 10); }
         printf("  %-24s", "sum");

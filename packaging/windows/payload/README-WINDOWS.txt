@@ -28,6 +28,7 @@ Advanced use (console): Start menu > QEngine > Tools has the console commands be
 What is in this folder
   build\          engine libraries: qflash.dll (Qwen3.8-Flash-Next), qflash_q35.dll (Qwen4-35B-A3B),
                   qengine.dll (Qwen3.8-27B), qmistral5.dll / qmistral5_2.dll / qmistral5_4.dll (Mistral 5 Nano on 3 / 2 / 4 cards),
+                  qglimmer.dll (Muse Glimmer 1.5 30B),
                   cudart64_13.dll (CUDA runtime), qe_build.txt (build id)
   python\         embeddable CPython 3.13 with the server's packages (Lib\site-packages)
   server\         the QEngine server (server\app.py), the same code as on Linux
@@ -44,6 +45,8 @@ Models are not included. The panel downloads them; by hand, use the Hugging Face
   hf download bpx03/Qwen3.8-Flash-Next-QEngine --local-dir D:\models\Qwen3.8-Flash-Next-QE-INT4
   hf download RedHatAI/Qwen3.8-27B-INT4 --local-dir D:\models\Qwen3.8-27B-INT4
   hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --revision 8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07 --local-dir D:\models\Mistral-5-Nano
+  hf download meta-models/Muse-Glimmer-1.5-30B-INT4 --revision a40eef960bfbb0afd41ced4ba1fc168f46d968bf --local-dir D:\models\Muse-Glimmer-1.5-30B-INT4
+  hf download meta-models/Muse-Glimmer-1.5-30B-INT4-assistant --revision 1966a87abdb368b106ae19d1382667ecf6d0b928 --local-dir D:\models\Muse-Glimmer-1.5-30B-INT4-assistant
 
 Console use (instead of the panel)
   qengine config -ModelsDir D:\models     (once; checks the machine and writes the llama-swap config;
@@ -68,8 +71,8 @@ logs\). The model server keeps its own log in %USERPROFILE%\.cache\qengine\logs\
 Server > Show logs shows it). Your own llama-swap config
 instead of the generated one: %LOCALAPPDATA%\QEngine\config.user.yaml.
 
-Vision (--vision 1) needs PyTorch and Pillow, which are not in this package:
-  python\python.exe -m pip install --target python\Lib\site-packages torch pillow safetensors
+Vision: Muse Glimmer 1.5 reads images as it is. The other models (--vision 1) need PyTorch, which is not in this package:
+  python\python.exe -m pip install --target python\Lib\site-packages torch safetensors
   (pick the PyTorch CUDA build that matches your driver, see pytorch.org)
 
 Licences of the bundled third-party parts: python\LICENSE.txt (CPython), llama-swap\LICENSE.md, the packages'

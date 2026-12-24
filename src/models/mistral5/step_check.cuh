@@ -135,8 +135,13 @@ void Engine::check(const std::string& dump, bool iso, const std::vector<int>& sp
         MCHECK(total == T, "--split: %d tokens, the dump has %d", total, T);
         auto near = [&](Err& err, bool done, const char* name, int b, const PfLane& n, int at) {   // sum of the partials of a lane; done: as they travel
             std::vector<float> s((size_t)n.T * H, 0.f);
+            const bool own = strcmp(name, "mix") ? pf.own_ffn(b) : pf.own_wo(b);   // the owners' whole sums
             for (int r = 0; r < NG; r++) {
-                if (done && e.cfg.link16) {
+                if (own) {
+                    const int a = pf.lo(n.T, r), m = pf.lo(n.T, r + 1) - a;
+                    const auto v = get(r, pf.own_sums(pf.c[r], n.l), (u64)m * H * 4);
+                    memcpy(s.data() + (size_t)a * H, v.data(), v.size() * 4);
+                } else if (done && e.cfg.link16) {
                     const auto v = get(r, pf.c[r].pk + (size_t)n.t0 * LK16, (u64)n.T * LK16);
                     for (int t = 0; t < n.T; t++) {
                         const short* y = (const short*)((const char*)v.data() + (size_t)t * LK16);
@@ -181,8 +186,9 @@ void Engine::check(const std::string& dump, bool iso, const std::vector<int>& sp
                         }
                     }
                     if (b + 1 == nb) continue;
-                    near(w.mix, true, "mix", b, n, n.pos);
+                    if (!pf.own_wo(b)) near(w.mix, true, "mix", b, n, n.pos);
                     pf.coll(n, &Layer::wmix, b, k.ffn ? 1 : 2, k.ffn ? b : b + 1);
+                    if (pf.own_wo(b)) pf.sync(), near(w.mix, true, "mix", b, n, n.pos);
                     if (k.ffn) {
                         std::vector<float> sh;
                         pf.probe = [&] { sh = near(w.shared, false, "shared", b, n, n.pos); };

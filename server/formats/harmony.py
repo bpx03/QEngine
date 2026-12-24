@@ -673,8 +673,46 @@ class HarmonyThinkIds:
 
 
 # ---- the format behind the ChatFormat interface (formats/base.py); imports here keep the module's head as it was
+from core.history import once  # noqa: E402
 from formats.base import ChatFormat  # noqa: E402
+from formats.settled import USER, Rule  # noqa: E402
 from qe_env import env_str  # noqa: E402
+
+# the template looks through all later messages for a final answer, at every tool call: 16 ms of a request with 402 messages, 52 with 802.
+# Where the last final answer stands is found once, from the back
+_SEARCH = """            {%- set future_final_message = namespace(found=false) %}
+            {%- for future_message in loop_messages[loop.index:] %}
+                {%- if future_message.role == 'assistant' and "tool_calls" not in future_message %}
+                    {%- set future_final_message.found = true %}
+                {%- endif %}
+            {%- endfor %}
+"""
+_FOUND = """            {%- set future_final_message = namespace(found=final_answer.last >= loop.index) %}
+"""
+_LOOP = """{%- set last_tool_call = namespace(name=none) %}
+"""
+_ONCE = """{%- set final_answer = namespace(last=-1) %}
+{%- for message in loop_messages[::-1] %}
+    {%- if message.role == 'assistant' and "tool_calls" not in message %}
+        {%- set final_answer.last = loop_messages|length - loop.index %}
+        {%- break %}
+    {%- endif %}
+{%- endfor %}
+"""
+
+
+class CallsUntilFinal(Rule):
+    """A tool call keeps its reasoning until a final answer stands anywhere behind it"""
+    FINAL = ({"role": "assistant", "content": ""},)
+
+    def later(self, msgs, i):
+        for m in reversed(msgs[:i]):
+            if m.get("role") == "assistant":
+                if "tool_calls" not in m:
+                    break
+                if m.get("content") or m.get("thinking"):
+                    return self.FINAL if any(x.get("role") == "assistant" and "tool_calls" not in x for x in msgs[i:]) else ()
+        return ()
 
 
 class HarmonyFormat(ChatFormat):
@@ -692,7 +730,26 @@ class HarmonyFormat(ChatFormat):
         return gen.tmpl.render(r_msgs, r_tools, **kw)
 
     def prepare(self, messages):
-        return prepare(messages)  # reasoning -> thinking, tool arguments as objects
+        """prepare() above (reasoning -> thinking, tool arguments as objects), a turn at a time: a call with its results"""
+        n, k = len(messages), 0
+        while k < n and messages[k].get("role") in ("system", "developer"):
+            k += 1
+        out = [*once(messages[0], "prepared", lambda: prepare(messages[:k]), messages[1:k])] if k else []
+        while k < n:
+            m, end = messages[k], k + 1
+            if m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list) and len(m["tool_calls"]) > 1:
+                while end < n and messages[end].get("role") == "tool":
+                    end += 1
+            out += once(m, "prepared", lambda: prepare([USER, *messages[k:end]])[1:], messages[k + 1:end])
+            k = end
+        return out
+
+    def tuned(self, src):
+        return src.replace(_LOOP, _LOOP + _ONCE).replace(_SEARCH, _FOUND) if src.count(_LOOP) == src.count(_SEARCH) == 1 else src
+
+    def settled(self, template):
+        if template == "5870c0835b5f5e1f":
+            return CallsUntilFinal({"reasoning_effort": None, "model_identity": None, "builtin_tools": None})
 
     def split_cut(self, parser):
         k = getattr(parser, "open_at", None)  # (the parser closed the open body itself)

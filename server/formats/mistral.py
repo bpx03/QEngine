@@ -21,10 +21,12 @@ import re
 import jinja2
 
 from content_markers import OUT_MARK, mark, unmark
+from core.history import Msg, once
 from core.runtime import diag
 from features import tool_choice
 from features.think_budget import LOOP_WRAP, WRAP, EffortRules
 from formats.base import ChatFormat
+from formats.settled import MIN_CUT, Kept, Texts
 from qe_env import env_str
 
 THINK, END_THINK, CALL, ARGS, CALL_ID = MARKED = tuple(
@@ -111,13 +113,22 @@ def settings(effort="high", json_schema=None):
 
 def render(messages, tools=None, effort="high", json_schema=None):
     """The prompt text of a conversation. A last assistant message is left open: the model continues it."""
-    head = ("[AVAILABLE_TOOLS]" + _dumps([_tool(t) for t in tools]) + "[/AVAILABLE_TOOLS]" if tools else "") + \
+    return "".join(_write(messages, tools, effort, json_schema)[0])
+
+
+def _write(messages, tools, effort, json_schema, start=None):
+    """(the text in pieces, where the last reply begins: (its message, pieces in front of it, what is open there: ids of calls without
+    results, whether tools and settings are written), None without one). start: (message, what is open there): only the text from there on."""
+    i, (calls, headed) = start or (0, ((), False))
+    head = "" if headed else ("[AVAILABLE_TOOLS]" + _dumps([_tool(t) for t in tools]) + "[/AVAILABLE_TOOLS]" if tools else "") + \
         settings(effort, json_schema)
     if not messages:
         _refuse("no messages")
-    out, calls, i, pend = ["<s>"], [], 0, []  # pend: images of tool results, for the next user part [m5-tool-img]
+    out, calls, pend, last = [] if start else ["<s>"], list(calls), [], None  # pend: images of tool results, for the next user part [m5-tool-img]
     while i < len(messages):
         role = messages[i].get("role")
+        if role == "assistant" and i:
+            last = i, len(out), (tuple(calls), not head)  # (no images are open in front of a reply)
         j = i + 1
         while j < len(messages) and messages[j].get("role") == role:
             j += 1
@@ -154,19 +165,39 @@ def render(messages, tools=None, effort="high", json_schema=None):
         else:
             _refuse(f"unknown message role {role!r}")
         i = j
-    return "".join(out)
+    return out, last
 
 
 class MistralTemplate:
-    """render() behind the interface of formats.template.Template"""
+    """render() behind the interface of formats.template.Template. No message is written with a look at the ones behind it, but the
+    end of a reply and of tool results with images depends on the next one: the text in front of the last reply is settled, and
+    the next prompt that brings the messages up to that reply goes on there (formats/settled.py)."""
     effort_rules = RULES
+
+    def __init__(self):
+        self.texts = Texts()
+
+    def _text(self, msgs, tools, effort, schema):
+        if len(msgs) < MIN_CUT or msgs[0].__class__ is not Msg:
+            return render(msgs, tools, effort, schema)
+        key = repr((effort, schema))
+        old, n = self.texts.find(msgs, tools, key)
+        cuts = [c for c in old.cuts if c[0] < n] if old is not None else []
+        i, end, state = cuts[-1] if cuts else (0, 0, None)
+        out, last = _write(msgs, tools, effort, schema, (i, state) if cuts else None)
+        front = old.text[:end] if cuts else ""
+        if last is not None and last[0] >= MIN_CUT and (last[0] > i or not cuts):
+            k, pieces, state = last
+            front, out = front + "".join(out[:pieces]), out[pieces:]
+            self.texts.keep(Kept(msgs[:k + 1], tools, key, front, cuts + [(k, len(front), state)]), old, n)
+        return front + "".join(out)
 
     def render(self, messages, tools=None, reasoning_effort=None, json_schema=None, **_):
         e = "high" if reasoning_effort is None else str(reasoning_effort).strip().lower()
         e = ALIASES.get(e, e)
         if e not in EFFORTS:
             _refuse(f"reasoning_effort must be one of {', '.join(EFFORTS)}, got {reasoning_effort!r}")
-        return render(messages, tools, e, json_schema)
+        return self._text(messages, tools or None, e, json_schema)
 
 
 # ---------------------------------------------------------------- reply
@@ -575,6 +606,7 @@ class MistralFormat(ChatFormat):
     CALL_ENDS = ()      # (stop strings match content only)
     REPLY_TAGS = (*TAGS, "</s>")
     VERBATIM = True     # the history is rendered as sent: the reply goes out as generated
+    SIDE_EFFORT = True  # QE_SIDE_EFFORT applies (core/request.py)
 
     def template(self, prof):
         return MistralTemplate()
@@ -589,21 +621,18 @@ class MistralFormat(ChatFormat):
 
     def prepare(self, messages):
         """Arguments sent as JSON text -> the value (as the vendor: json.loads, then written again)"""
-        out = []
-        for m in messages:
-            if m.get("role") == "assistant" and m.get("tool_calls"):
-                calls = []
-                for c in m["tool_calls"]:
-                    f = dict(c.get("function") or {})
-                    if isinstance(f.get("arguments"), str) and f["arguments"]:
-                        try:
-                            f["arguments"] = json.loads(f["arguments"])
-                        except (ValueError, RecursionError):
-                            pass
-                    calls.append({**c, "function": f})
-                m = dict(m, tool_calls=calls)
-            out.append(m)
-        return out
+        def one(m):
+            calls = []
+            for c in m["tool_calls"]:
+                f = dict(c.get("function") or {})
+                if isinstance(f.get("arguments"), str) and f["arguments"]:
+                    try:
+                        f["arguments"] = json.loads(f["arguments"])
+                    except (ValueError, RecursionError):
+                        pass
+                calls.append({**c, "function": f})
+            return dict(m, tool_calls=calls)
+        return [once(m, "prepared", lambda: one(m)) if m.get("role") == "assistant" and m.get("tool_calls") else m for m in messages]
 
     def message_at(self, tok, ids, i):
         part = ids[:i + 1]

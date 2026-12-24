@@ -16,6 +16,7 @@ HD constexpr int xcol(int p) { return (p & ~31) | (((p >> 1) & 3) << 3) | (((p >
 DI void cp16(void* s, const void* g) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((unsigned)__cvta_generic_to_shared(s)), "l"(g) : "memory"); }
 DI void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
 DI void cp_wait() { asm volatile("cp.async.wait_all;" ::: "memory"); }
+template <int N> DI void cp_wait_grp() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }   // all groups but the last N
 DI void ldm4(unsigned (&r)[4], const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"((unsigned)__cvta_generic_to_shared(p)) : "memory");
 }
@@ -135,12 +136,33 @@ template <> struct PfW<F4C> {
     DI static void step(const uint4&, int, float& a, float& b) { a = b = 1.f; }
 };
 
-#if M5_NG == 3                                           // the cards' sums of squares of a row (PfG::ts), in card order
-#define M5_TSUM(p, i) (p.ts[0][i] + p.ts[1][i] + p.ts[2][i])
+// The output projection of a GDP mixer over the heads of all cards (Layer::fwo: every card's Layer::wo, one behind the other in card order): the owner of a token computes it whole (Prefill::coll).
+// Its inputs come in pieces too, PfG::xg. scales(): of a group of 128 columns, not of a chunk, as a piece of 4 cards ends in the middle of a chunk
+constexpr int I8S = 6;
+template <> struct PfW<I8S> {
+    static constexpr int NB = GOR / 32, HP = NB / 2, TB = tc_blk(I8), WW = TB / 8;   // of a piece: blocks of 32 columns, tiles of 64
+    static constexpr float fin = PfW<I8>::fin;
+    static constexpr u64 PB = (u64)H / 16 * tc_tile(I8, NB);   // bytes of a piece
+    static_assert(NB % 4 == 0, "whole groups of 128 columns per card");
+    DI static void issue(char* s, const char* w, int, int rows, int row0, int ks, int warp, int lane) { PfW<I8>::issue(s, w + ks / HP * PB, NB, rows, row0, ks % HP, warp, lane); }
+    DI static uint4 scales(const char* w, int, int row0, int u, int warp, int lane) {
+        const int g = u / (HP / 2), v = u % (HP / 2);
+        if (g >= NG) return make_uint4(0, 0, 0, 0);
+        const uint4 z = PfW<I8>::scales(w + g * PB, NB, row0, v >> 1, warp, lane);
+        return make_uint4(v & 1 ? z.y : z.x, 0, 0, 0);
+    }
+    DI static void frag(unsigned (&a)[8], const char* s, int b, int kb, const uint4& sc, int warp, int lane) { PfW<I8>::frag(a, s, b, kb, sc, warp, lane); }
+    DI static void step(const uint4& sc, int, float& a, float& b) { PfW<I8>::step(sc, 0, a, b); }
+};
+
+#if M5_NG == 3                                           // the cards' sums of squares of a row (PfG::ts), in card order; ts[1] = 0: ts[0] has the whole sum (Prefill::s3_own)
+#define M5_TSUM(p, i) (p.ts[1] ? p.ts[0][i] + p.ts[1][i] + p.ts[2][i] : p.ts[0][i])
 #elif M5_NG == 4
-#define M5_TSUM(p, i) (p.ts[0][i] + p.ts[1][i] + p.ts[2][i] + p.ts[3][i])
+#define M5_TSUM(p, i) (p.ts[1] ? p.ts[0][i] + p.ts[1][i] + p.ts[2][i] + p.ts[3][i] : p.ts[0][i])
 #elif M5_NG == 2
-#define M5_TSUM(p, i) (p.ts[0][i] + p.ts[1][i])
+#define M5_TSUM(p, i) (p.ts[1] ? p.ts[0][i] + p.ts[1][i] : p.ts[0][i])
+#elif M5_NG == 1
+#define M5_TSUM(p, i) (p.ts[0][i])
 #endif
 struct PfG {
     const char* w; u64 estride; int rows, nb;            // weights; bytes per expert
@@ -156,9 +178,18 @@ struct PfG {
     // INT8 form (prefill_gemm8.cuh): inputs in bytes and their row stride, factors of w1's rows by unit (then xi is by unit too: k_pf_plan), exponents of w2's [row][16]; outputs of
     // w1 and their exponents; row scales of the weights
     const float* add;
-    const char* w2; const bf16* x2; int nb2;             // JOIN: a second matrix (bf16 rows in order) and its inputs [T][32 nb2]; its sums get the row factor of ts
+    const char* w2; const bf16* x2; int nb2;             // JOIN: a second matrix (bf16 rows in order, LATR_C columns of it after LATR_C columns) and its inputs [T][32 nb2]; its sums get the row factor of ts
+    const bf16* xg[NG];                                  // I8S: inputs of the columns of every card, rows of GOR values
     const char* x8; int ldx8; const float2* fu; const unsigned char* xe; char* y8; unsigned char* ye; const unsigned char* lo;
+    const char* am; int a0, an;                          // experts a0 .. a0 + an - 1 lie at `am`: copied there ahead of their layer (Prefill::bring). XTAB (moe_tab.cuh): am is the layer's table, a0 the half (0: w1, 1: w2), an 0; one card: an is the piece of EXH of w2's columns (k_pf_exp2)
 };
+constexpr unsigned PF_LANE = 0xfffe;                     // XTAB, a table word during one block of a prompt: this expert's units are not the card's in this block (the processor lane, prefill_lane.cuh)
+// From p.w to the weights of an expert. Only the build for two cards has the place (ahead_most, moe_cold.h)
+DI u64 expert_off(const PfG& p, unsigned e) {
+    if constexpr (XTAB) return (u64)((const unsigned short*)p.am)[2 * e + p.a0] * p.estride;   // by place: read when the block starts; the host changes the table only between the blocks of a chunk
+    if constexpr (ng_pick(false, true, false, false)) { const unsigned i = e - (unsigned)p.a0; if (i < (unsigned)p.an) return (u64)(p.am - p.w) + (u64)i * p.estride; }
+    return (u64)e * p.estride;
+}
 // The token groups of a tile, four behind one test: the loads of a run first, then its products, first half of a slot before the second. A test, a branch and an address per
 // group were half of the instructions, and the kernels are bound by those. Groups past the last token are zeros in the stage and nobody reads their sums
 template <int STR, int N = PF_N, class A, class B> DI void pf_run4(const uint4* xq, int nt, A&& first, B&& second) {
@@ -182,7 +213,8 @@ HD constexpr int pf_smem(int F, int WB, int TOK = PF_TOK) { return 2 * (TOK * 12
 // P_RAW16, P_ADD16: the finished partials of a token as they travel, int16 with a step per 32 columns (error about 3e-5 of the block): rows of LK16 bytes,
 // H values, then H / 32 steps in bf16. The maximum is taken on the bits, so NaN or Inf makes the step Inf and the owner of the row sees it (also for a value of 0). P_ADD16 adds
 // to the fp32 rows in `add`.
-constexpr int LK16 = H * 2 + H / 32 * 2;
+constexpr int LK16 = H * 2 + H / 32 * 2, LT16 = LAT * 2 + LAT / 32 * 2;   // LT16: the experts' sums of a token, the same way (k_pf_sum10q)
+static_assert(LK16 % 16 == 0 && LT16 % 16 == 0);
 // Also run by tests/mistral5_layout_unit.cpp. The larger magnitude of two values as bits; the step of a block from the bits of its largest one; a value at the owner
 DI unsigned lk_mag(float u, float v) { return min(max(__float_as_uint(u) & 0x7fffffffu, __float_as_uint(v) & 0x7fffffffu), 0x7f800000u); }   // NaN travels as Inf: 0x7fffffff would round up to -0
 DI bf16 lk_step(unsigned bits) { const float m = __uint_as_float(bits); return (bf16)((__float_as_uint((m < 1e-30f ? 1e-30f : m) / 32767.f) + 0xffffu) >> 16); }   // rounded up; Inf stays
@@ -322,7 +354,8 @@ template <int F, int WB, int EP, bool JOIN, int N = PF_N> __global__ void __laun
     const char* w = p.w;
     if (p.ul) {
         if (unit >= *p.nu) return;
-        w += (u64)p.ul[3 * unit] * p.estride, o = p.ul[3 * unit + 1], cnt = p.ul[3 * unit + 2];
+        if constexpr ((XTAB || ng_pick(false, true, false, false)) && (F == F4 || F == F4C)) w += expert_off(p, p.ul[3 * unit]); else w += (u64)p.ul[3 * unit] * p.estride;
+        o = p.ul[3 * unit + 1], cnt = p.ul[3 * unit + 2];
     }
     const int row0 = slab * WB * 16, nt = (cnt + 7) >> 3, NK = (nb + 1) >> 1;
     const bool live = row0 + warp * 16 < p.rows;
@@ -338,7 +371,9 @@ template <int F, int WB, int EP, bool JOIN, int N = PF_N> __global__ void __laun
         const int st = ks & 1, nc = min(8, (nb - 2 * ks) * 4);
         for (int q = threadIdx.x; q < cnt * 8; q += T) {
             const int k = q >> 3, j = q & 7;
-            if (j < nc) cp16(xs + st * XB + (k * 8 + (j ^ ((k & 1) << 2))) * 16, p.x + (size_t)(p.xi ? xr[k] : o + k) * p.ldx + (ks * 8 + j) * 8);
+            char* d = xs + st * XB + (k * 8 + (j ^ ((k & 1) << 2))) * 16;
+            if constexpr (F == I8S) cp16(d, p.xg[ks / W::HP] + (size_t)(o + k) * GOR + (ks % W::HP * 8 + j) * 8);
+            else if (j < nc) cp16(d, p.x + (size_t)(p.xi ? xr[k] : o + k) * p.ldx + (ks * 8 + j) * 8);
         }
         if (live) W::issue(ws + st * SB, w, nb, p.rows, row0, ks, warp, lane);
         cp_commit();
@@ -359,8 +394,9 @@ template <int F, int WB, int EP, bool JOIN, int N = PF_N> __global__ void __laun
         __syncthreads();   // tile ks is in its stage and every warp has left the other one
         if (ks + 1 < NK) issue(ks + 1);
         if (!live) continue;
-        if ((ks & 3) == 0) sc = sn, sn = W::scales(w, nb, row0, (ks >> 2) + 1, warp, lane);
-        if (F == I8 && (ks & 1) == 0) {
+        if constexpr (F == I8S) { if (!(ks & 1)) sc = sn, sn = W::scales(w, nb, row0, (ks >> 1) + 1, warp, lane); }
+        else if ((ks & 3) == 0) sc = sn, sn = W::scales(w, nb, row0, (ks >> 2) + 1, warp, lane);
+        if ((F == I8 || F == I8S) && (ks & 1) == 0) {
             float a, b;
             W::step(sc, 2 * ks, a, b);
             const float ra = qa / a, rb = qb / b;
@@ -390,7 +426,8 @@ template <int F, int WB, int EP, bool JOIN, int N = PF_N> __global__ void __laun
             for (int q = threadIdx.x; q < cnt * 4; q += T) cp16(d + q * 16, p.x2 + (size_t)(o + (q >> 2)) * p.nb2 * 32 + (kb * 4 + (q & 3)) * 8);
             for (int i = lane; i < 64; i += 32) {        // [warp][row][slot of 8 columns, staggered over the banks]
                 const int z = i >> 2, h = i & 3, row = min(row0 + warp * 16 + z, p.rows - 1);
-                cp16(u + (warp * 64 + z * 4 + (h ^ ((z >> 1) & 3))) * 16, p.w2 + (u64)row * p.nb2 * 64 + (kb * 4 + h) * 16);
+                constexpr int UB = LATR_C / 32;          // latent up: a card's columns, then the next card's (Layer::fup), H rows each
+                cp16(u + (warp * 64 + z * 4 + (h ^ ((z >> 1) & 3))) * 16, p.w2 + (u64)(kb / UB * H + row) * UB * 64 + (kb % UB * 4 + h) * 16);
             }
             cp_commit();
         };

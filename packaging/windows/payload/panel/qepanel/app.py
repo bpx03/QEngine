@@ -154,6 +154,7 @@ EFFORTS = {
     "MODEL_27": {"levels": ["none", "low", "medium", "xhigh"], "default": "xhigh"},   # Qwen3.8-27B
     "MODEL_FN": {"levels": ["none", "low", "medium", "xhigh"], "default": "xhigh"},   # Qwen3.8-Flash-Next
     "MODEL_M5": {"levels": ["low", "high", "max"], "default": "high"},                # Mistral 5 Nano (no "off": it is low)
+    "MODEL_GL": {"levels": ["low", "medium", "high", "xhigh"], "default": "xhigh"},   # Muse Glimmer 1.5 (no "off": it is low)
 }
 
 
@@ -200,8 +201,8 @@ def chat_models():
 
 
 # QE_LIB file name (without lib / extension) -> the launcher model slot it serves (launcher/config.template.yaml)
-ENGINE_LIBS = {"qflash_q35": "MODEL_Q4", "qflash": "MODEL_FN", "qengine": "MODEL_27", "qmistral5": "MODEL_M5", "qmistral5_2": "MODEL_M5", "qmistral5_4": "MODEL_M5"}
-ENGINE_NAMES = {"MODEL_Q4": "Qwen4-35B-A3B", "MODEL_FN": "Qwen3.8-Flash-Next", "MODEL_27": "Qwen3.8-27B", "MODEL_M5": "Mistral 5 Nano"}
+ENGINE_LIBS = {"qflash_q35": "MODEL_Q4", "qflash": "MODEL_FN", "qengine": "MODEL_27", "qmistral5": "MODEL_M5", "qmistral5_2": "MODEL_M5", "qmistral5_4": "MODEL_M5", "qglimmer": "MODEL_GL"}
+ENGINE_NAMES = {"MODEL_Q4": "Qwen4-35B-A3B", "MODEL_FN": "Qwen3.8-Flash-Next", "MODEL_27": "Qwen3.8-27B", "MODEL_M5": "Mistral 5 Nano", "MODEL_GL": "Muse Glimmer 1.5 30B"}
 
 
 def _yaml_scalar(v):

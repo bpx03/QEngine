@@ -2,18 +2,54 @@
 // A conversation takes its pages when its request starts and as it grows. After the reply it keeps them (Handle::warm) until somebody needs a page. Pages whose rows are still being
 // copied to the archive belong to the copy (the caller holds the list) until it calls give().
 #pragma once
+#include <sys/mman.h>
+
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstring>
 #include <set>
+#include <thread>
 #include <vector>
 
 #include "kv_split.h"
 
 namespace m5 {
 
+// Fresh host memory, whole pages: the system gives them now (pool: step_pool.cuh, archive: capi_archive.h)
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23
+#endif
+inline void fault_in(char* p, size_t n) {                  // fresh memory, whole pages: the system gives them now
+#ifdef M5_TEST_DIRTY                                      // test builds: garbage as cudaHostAlloc may give it on Windows. 195 is a scale that decodes to infinity
+    memset(p, 195, n);
+    return;
+#endif
+#ifndef _WIN32
+    if (!madvise(p, n, MADV_POPULATE_WRITE)) return;       // (Linux 5.14)
+#endif
+    for (size_t i = 0; i < n; i += 4096) ((volatile char*)p)[i] = 0;
+}
+
+// Memory that nobody has cleared, for the K/V rows in host memory on Windows (cudaHostAlloc promises nothing): the drafter may read rows of its layer that were never written, behind a prompt that
+// was given up (Handle::rest_of), and garbage there could be an infinity that turns its streams into NaN. Zeros are what Linux gives
+inline void zero_host(char* p, size_t n, int threads = 6) {
+    constexpr size_t PIECE = 16 << 20;
+    std::atomic<size_t> at{0};
+    auto f = [&] { for (size_t a; (a = at.fetch_add(PIECE)) < n;) memset(p + a, 0, std::min(PIECE, n - a)); };
+    std::vector<std::thread> t;
+    for (int i = 1; i < threads; i++) t.emplace_back(f);
+    f();
+    for (auto& x : t) x.join();
+}
+
 constexpr int POOL_FIXED = 2;
 constexpr int START_ROWS = 8;          // a request starts with room for so many rows beyond its prompt (capi_cache.cpp start)          // pages of the spare sequence at the front: its K/V rows, its state
 inline int kv_pages(int rows) { return (rows + KVPG - 1) / KVPG; }
+// Pages of a card's pool that the lists of a prompt can name: attention_history.cuh (PfHistRows) keeps a row's place in 31 bits, in units of 16 bytes, so it reaches 32 GiB; behind that it would
+// read the pool's beginning, other conversations' rows (#195, cards of 64 GB). Not with the K/V rows in host memory: there the lists name rows of the prompt's own copy. page: bytes of a page
+constexpr long long KV_LISTED = 1ll << 35;
+constexpr int kv_pages_listed(long long page) { return (int)std::min(KV_LISTED / page, 1ll << 30); }
 // a page that the pool deals out: not page 0 (the spare's K/V rows) nor its state page (1; with sr > 1 the pages sr .. 2 sr - 1)
 inline bool pool_page(int p, int pages, int sr) { return p > 0 && p < pages && (sr == 1 ? p >= POOL_FIXED : p < sr || p >= 2 * sr); }
 
@@ -83,6 +119,10 @@ public:
     }
     int total() const { return total_; }
     int left() const { return e_ ? room(0) : (int)free_.size(); }
+    int nth_free(int n) const {        // the n-th lowest of the pages that can be had now, the last one if there are fewer; -1: none
+        const int k = std::min(n, left());
+        return k > 0 ? *std::next(free_.begin(), k - 1) : -1;
+    }
     int st_pages() const { return e_ ? 0 : SPG * sr_; }    // pages of a recurrent state
     bool take(int n, std::vector<int>& to) {   // the lowest ones, so that neighbours often stay neighbours; nothing if there are not enough
         if (n > left()) return false;

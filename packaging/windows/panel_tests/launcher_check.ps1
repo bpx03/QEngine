@@ -109,7 +109,17 @@ $out = (& pwsh -NoProfile -File $launcher config 2>&1 6>&1 | Out-String)
 $p2 = Get-Profile "qe-m5-2c-262k"
 Check ($out -match "\[ok\]\s+Mistral 5 Nano:") "params.json + tekken.json: the model is found"
 Check ($p2 -match 'CUDA_VISIBLE_DEVICES=0,2"' -and $p2 -match 'build/qmistral5_2\.dll"' -and $p2 -match 'Mistral-5-Nano"' -and (Get-Profile "qe-m5-3c-262k") -eq "") "2 cards: GPU 0,2 with the 2-card DLL, no 3-card profile without the opt-in"
+$gl = Join-Path $mdir "Muse-Glimmer-1.5-30B-INT4"
+New-Item -ItemType Directory -Force -Path $gl | Out-Null
+Set-Content -LiteralPath (Join-Path $gl "config.json") -Value "{}"
+$out = (& pwsh -NoProfile -File $launcher config 2>&1 6>&1 | Out-String)
+$g1 = Get-Profile "qe-gl-262k"; $g2 = Get-Profile "qe-gl-2c-262k"
+Check ($out -match "\[ok\]\s+Muse Glimmer 1\.5:" -and $out -match "its assistant .* is not at") "Muse Glimmer 1.5: found, its missing assistant is named"
+Check ($g1 -match 'CUDA_VISIBLE_DEVICES=0"' -and $g2 -match 'CUDA_VISIBLE_DEVICES=0,2"' -and $g1 -match 'build/qglimmer\.dll"' -and $g2 -match 'build/qglimmer\.dll"' -and $g1 -match '--devices 0\s' -and
+    -not ($g1 -match 'GLIMMER_SLOTS=') -and (Get-Profile "qe-gl-3c-262k") -eq "") "Muse Glimmer 1.5: one DLL on 1 and 2 cards, no 3-card profile without the opt-in"
 & pwsh -NoProfile -File $launcher config -AllowDisplayCard -MaxConversations 4 -Quiet | Out-Null
+$g3 = Get-Profile "qe-gl-3c-262k"
+Check ($g3 -match 'CUDA_VISIBLE_DEVICES=0,1,2"' -and $g3 -match 'GLIMMER_SLOTS=4"') "Muse Glimmer 1.5 on 3 cards: conversations from the settings"
 $p3 = Get-Profile "qe-m5-3c-262k"
 Check ($p3 -match 'CUDA_VISIBLE_DEVICES=0,1,2"' -and $p3 -match 'build/qmistral5\.dll"' -and $p3 -match 'QE_RESERVE_GB=0\.8,1\.5,0\.8"' -and $p3 -match 'M5_SLOTS=4"') "3 cards with the display card: 1.5 GB kept free on it, M5_SLOTS from the settings"
 $p1m = Get-Profile "qe-m5-3c-1m"

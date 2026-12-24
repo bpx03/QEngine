@@ -16,6 +16,11 @@ constexpr int ER[NG] = {2048, 2048}, ER0[NG] = {0, 2048};
 constexpr int NHQ[NG] = {8, 8}, NHQ0[NG] = {0, 8};
 constexpr int RTR[NG] = {256, 256}, RTR0[NG] = {0, 256}, LATR = 384;
 constexpr int VR[NG] = {131072, 131072}, VR0[NG] = {0, 131072};
+#elif M5_NG == 1                                          // one card has everything; nothing is exchanged (the routed experts lie where the expert table says)
+constexpr int ER[NG] = {4096}, ER0[NG] = {0};
+constexpr int NHQ[NG] = {16}, NHQ0[NG] = {0};
+constexpr int RTR[NG] = {512}, RTR0[NG] = {0}, LATR = 768;
+constexpr int VR[NG] = {262144}, VR0[NG] = {0};
 #elif M5_NG == 4
 constexpr int ER[NG] = {1024, 1024, 1024, 1024}, ER0[NG] = {0, 1024, 2048, 3072};
 constexpr int NHQ[NG] = {4, 4, 4, 4}, NHQ0[NG] = {0, 4, 8, 12};

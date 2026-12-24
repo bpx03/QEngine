@@ -1,6 +1,7 @@
 // Steps with several rows: the parts of step() and commit() that only count. No CUDA here: tests/mistral5_layout_unit.cpp compiles it too.
 #pragma once
 #include <algorithm>
+#include <cmath>
 #include <numeric>
 #include <set>
 #include <string>
@@ -29,13 +30,60 @@ inline int rows_alloc(const Config& c) {
     return c.seqs > 1 && n <= MAXR ? SIZES[size_for(n)] : n;
 }
 
-// ms of a step with that many rows of different conversations, and of a pass: first values, the running averages of Batch replace them
-static const float BATCH_MS[2][NSIZES] = {{2.9f, 3.4f, 3.8f, 4.35f, 4.9f, 5.35f, 5.8f, 6.2f, 7.2f, 8.2f, 9.2f, 10.1f, 12.f, 13.8f, 15.6f, 17.2f}, {3.7f, 4.2f, 4.6f, 5.05f, 5.55f, 6.f, 6.4f, 6.8f, 7.9f, 9.f, 10.f, 10.95f, 13.f, 15.f, 17.f, 18.9f}};
+// ms of a step with that many rows of different conversations: first values, Batch measures its own. Three cards, behind 20,000 tokens, 1, 2 or 4 rows a conversation ("Planner"). Above 16
+// rows the kernels are those for 32: from 16 to 20 rows a step grows by 2.7 ms. BATCH_OLD: those of 2.6.2, for M5_PLAN=0
+static const float BATCH_MS[2][NSIZES] = {{2.75f, 3.46f, 3.89f, 4.35f, 4.76f, 5.27f, 5.76f, 6.24f, 7.01f, 7.68f, 8.56f, 9.21f, 11.86f, 13.37f, 15.48f, 16.78f}, {3.51f, 4.23f, 4.56f, 5.01f, 5.47f, 5.91f, 6.39f, 6.85f, 7.94f, 8.67f, 9.55f, 10.31f, 12.97f, 14.63f, 16.94f, 18.3f}};
+static const float BATCH_OLD[2][NSIZES] = {{2.9f, 3.4f, 3.8f, 4.35f, 4.9f, 5.35f, 5.8f, 6.2f, 7.2f, 8.2f, 9.2f, 10.1f, 12.f, 13.8f, 15.6f, 17.2f}, {3.7f, 4.2f, 4.6f, 5.05f, 5.55f, 6.f, 6.4f, 6.8f, 7.9f, 9.f, 10.f, 10.95f, 13.f, 15.f, 17.f, 18.9f}};
+// Learned times by size: level x table x (1 + tilt x log2(size / 8)). The level is the pace of the machine and moves fast; the tilt is what further rows cost against the table and learns from sizes above and
+// below the usual ones only. Both learn from the same steps with the same error, so neither a skewed spread of the times nor delays that do not grow with the rows can pull them apart. A slow pull takes the
+// tilt back to the table: what a change of pace left in it goes away
+struct Times {
+    float level = 1.f, tilt = 0.f, mid = 0.f, spread = 0.1f, often = 0.f;   // mid, spread: running mean and variance of log2(size / 8); often: share of the times that are far off
+    static float at(int i) { return std::log2(SIZES[i] / 8.f); }
+    void set(const float* table, float* ms) const { for (int i = 0; i < NSIZES; i++) ms[i] = level * table[i] * (1.f + tilt * at(i)); }
+    bool learn(const float* table, float* ms, int size, double t) {   // false: a time that is far off teaches nothing as long as such times are rare (a graph captured, the host was elsewhere)
+        const bool far = t > 3 * ms[size];
+        often += 0.05f * (far - often);
+        if (far && often < 0.15f) return false;
+        const float q = std::clamp((float)t / ms[size] - 1.f, -0.5f, 1.f), dx = at(size) - mid;
+        level = std::max(level * (1.f + 0.1f * q), 0.02f);
+        tilt = std::clamp(0.999f * tilt + 0.01f * q * dx / (spread + 0.02f), -0.25f, 0.25f);
+        mid += 0.02f * dx, spread += 0.02f * (dx * dx - spread);
+        set(table, ms);
+        return true;
+    }
+};
+// The choice of rows and passes in batches [m5-plan-round]. A further row or pass has to come at least at the speed, tokens per ms, of the last whole rounds with that many conversations: the passes and the
+// host are part of a round. A size that is never used is never measured: every LOOK-th step takes the next one up or down if there are drafts for it. What only passes can measure (their pace, the chance of a
+// first draft) goes back to a usual value while none is made: a slow time or a hard passage would else end the drafts for long
 struct BatchCosts {
-    const float* table; float ms[NSIZES], pass[NSIZES], fill[NSIZES];
-    explicit BatchCosts(bool gdp8) : table(BATCH_MS[!gdp8]) { for (int i = 0; i < NSIZES; i++) ms[i] = table[i], pass[i] = 0.3f + 0.022f * SIZES[i], fill[i] = 0.04f + 0.0025f * SIZES[i]; }
+    static constexpr int LOOK = 32;
+    static constexpr float NEXT = 0.65f, BACK = 0.05f;     // chance of a draft that is not made yet; the way back, a round
+    static constexpr float LIKELY = 0.95f, DOUBT = 0.35f;  // the two kinds of drafts that a mean chance stands for: nearly certain ones and others
+    const bool learns;                                     // false: the planner of 2.6.2 (M5_PLAN=0)
+    const float* table; float ptable[NSIZES], ms[NSIZES], pass[NSIZES], fill[NSIZES];
+    Times st, pt;                                          // of steps and passes
+    struct Speed { float tok = 0.f, ms = 0.f; } speed[MAXR + 1];   // running sums of the last rounds, by conversations
+    double over = 0.; int steps = 0; bool skip = false;    // end of the last round, s; skip: its step taught nothing
+    explicit BatchCosts(bool gdp8, bool learns_ = true) : learns(learns_), table((learns_ ? BATCH_MS : BATCH_OLD)[!gdp8]) {
+        for (int i = 0; i < NSIZES; i++) ms[i] = table[i], pass[i] = ptable[i] = learns ? 0.15f + 0.03f * SIZES[i] : 0.3f + 0.022f * SIZES[i], fill[i] = 0.04f + 0.0025f * SIZES[i];
+    }
     static void learn(float& m, double ms_) { m += 0.05f * (std::min((float)ms_, 2 * m) - m); }   // an outlier (a graph captured) counts little
-    // The best size of a step for c certain rows and drafts with these chances, best first; its tokens per ms, with `extra` ms beside it
+    // Tokens per ms of whole rounds with c conversations; before the first one a guess
+    Speed guess(int c) const { return {1.7f * c, ms[size_for(std::min(2 * c, MAXR))] + pass[size_for(c)]}; }
+    float rate(int c) const { const Speed& s = speed[std::min(c, MAXR)], g = s.ms > 0.f ? s : guess(c); return g.tok / g.ms; }
+    // The best size of a step for c certain rows and drafts with these chances, best first; what they are worth in it above its price, in tokens
+    std::pair<int, float> worth(int c, const std::vector<float>& P, int most) const {
+        int best = size_for(c); float top = -1e9f, sum = 0.f; size_t n = 0; const float r = rate(c);
+        for (int i = size_for(c); i < NSIZES && SIZES[i] <= most; i++) {
+            for (; n < P.size() && (int)n < SIZES[i] - c; n++) sum += P[n];
+            const float g = sum - r * ms[i];
+            if (g > top) top = g, best = i;
+            if (n == P.size()) break;
+        }
+        return {best, top};
+    }
+    // 2.6.2: the size with the most tokens per ms of the step, with `extra` ms beside it
     std::pair<int, float> plan(int c, const std::vector<float>& P, float extra, int most) const {
         int best = size_for(c); float rate = -1.f, sum = 0.f; size_t n = 0;
         for (int i = size_for(c); i < NSIZES && SIZES[i] <= most; i++) {
@@ -46,12 +94,58 @@ struct BatchCosts {
         }
         return {best, rate};
     }
+    // The size of the next step; P: chances of the drafts, best first
+    int step_size(int c, const std::vector<float>& P, int most) {
+        if (!learns) return plan(c, P, 0.f, most).first;
+        const int i = worth(c, P, most).first;
+        if (++steps % LOOK) return i;
+        const int z = i + (steps / LOOK % 2 ? 1 : -1);
+        return z >= size_for(c) && z < NSIZES && SIZES[z] <= most && SIZES[z] - c <= (int)P.size() ? z : i;
+    }
+    float next() const { return learns ? NEXT : 0.6f; }
+    // Pass number d of a round: for which conversations it makes a next draft; empty: it does not pay. up: per conversation the chance that its drafts so far all hold (d = 0: the running average of its first
+    // draft). have: chances of the drafts that are there, best first. in: rows of the first pass. extra: ms of the passes so far. probe: the first pass runs whatever it is worth
+    std::vector<int> pass_for(int d, int c, const std::vector<float>& have, const std::vector<float>& up, int in, float extra, bool probe, int most) const {
+        std::vector<int> go;
+        std::vector<float> with = have;
+        const float r = learns ? rate(c) : 0.f, least = learns && d ? r * 0.75f * (ms[size_for(8)] - ms[size_for(4)]) / 4 : 0.f;   // three quarters of the price of a row: less can never pay
+        float sure = 0.f;
+        for (int k = 0; k < (int)up.size(); k++) {
+            const float p = d ? up[k] * next() : up[k];
+            if (p < least) continue;
+            go.push_back(k), with.push_back(learns && !d ? DOUBT : p), sure += std::clamp((up[k] - DOUBT) / (LIKELY - DOUBT), 0.f, 1.f);
+        }
+        if (go.empty()) return go;
+        if (learns && !d) for (int k = 0; k < (int)(sure + 0.5f); k++) with[have.size() + k] = LIKELY;   // as many nearly certain ones as the averages promise
+        std::sort(with.begin(), with.end(), std::greater<float>());
+        const int i = size_for(learns && d ? (int)go.size() : in);
+        const bool pays = learns ? worth(c, with, most).second - r * (d ? pass[i] : pass[i] - fill[i]) > worth(c, have, most).second : plan(c, with, extra + pass[i], most).second > plan(c, have, d ? extra : fill[i], most).second;
+        if (!pays && !(probe && !d)) return {};
+        if (d) {                                           // only those whose next draft can win a place
+            const float floor_ = with[std::min((int)with.size(), std::max(most - c, 1)) - 1];
+            std::erase_if(go, [&](int k) { return up[k] * next() < floor_; });
+        }
+        return go;
+    }
+    // A round of c conversations gave that many tokens; its step took step_ms. The time since the round before counts, unless the caller waited for something else
+    void round(int c, int tokens, double t0, double t1, double step_ms) {
+        const float t = (float)((t1 - (over > 0. && t0 - over < 2e-3 ? over : t0)) * 1e3);
+        over = t1;
+        if (skip || t > 3 * step_ms + 3) return;           // a graph of the step or of a pass was captured
+        Speed& s = speed[std::min(c, MAXR)];
+        if (s.ms <= 0.f) s = guess(c);
+        s.tok += 0.03f * (tokens - s.tok), s.ms += 0.03f * (t - s.ms);
+    }
+    void passed(int size, double t) { if (learns) pt.learn(ptable, pass, size, t); else learn(pass[size], t); }
+    void no_pass() { if (learns) pt.level += BACK * (1.f - pt.level), pt.set(ptable, pass); }
     double busy = 0.;                                      // s: until then a fill pass runs, for which nobody waits: the step after it takes that much longer
     void filled(int size, double t) { busy = t + fill[size] * 1e-3; }   // started at t
-    // A step of that size (index) ran from t0 to t1. The other sizes go slowly to the table's shape at the present speed: a size that was slow once would else never be tried again
-    void stepped(int size, double t0, double t1) {
-        learn(ms[size], (t1 - t0 - std::max(busy - t0, 0.)) * 1e3), busy = 0.;
-        for (int i = 0; i < NSIZES; i++) if (i != size) ms[i] += 0.005f * (table[i] * ms[size] / table[size] - ms[i]);
+    void stepped(int size, double t0, double t1) {         // a step of that size (index) ran from t0 to t1
+        const double t = (t1 - t0 - std::max(busy - t0, 0.)) * 1e3;
+        busy = 0.;
+        if (learns) { skip = !st.learn(table, ms, size, t); return; }
+        learn(ms[size], t);
+        for (int i = 0; i < NSIZES; i++) if (i != size) ms[i] += 0.005f * (table[i] * ms[size] / table[size] - ms[i]);   // 2.6.2: to the table's shape at the present speed
     }
 };
 

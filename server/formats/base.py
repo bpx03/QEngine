@@ -7,7 +7,11 @@ Prompt side (formats.of_profile(profile)):
   render(gen, r_msgs, r_tools, kw, guard, guard_think) -> prompt text (Generator.prompt; may set kw["enable_thinking"]
       and guard["think"] for the loop guard's thinking turn, on the caller's dicts)
   message_at(tok, ids, i)    (number, role) of the message that holds token i of a prompt (log lines)
-  prepare(messages) -> messages rewritten for the model's own template (before --merge-system / --drop-empty-turns)
+  prepare(messages) -> messages rewritten for the model's own template (before --merge-system / --drop-empty-turns); a kept
+                             message gives the same object every time (core/history.py once)
+  tuned(src) -> src          the source of the model's template with slow parts written in another way, the text stays the same
+  settled(id) -> Rule        up to where a conversation's text does not change any more with the template of this id
+                             (formats/settled.py; None, the default: not known, every prompt is rendered whole)
 Reply side (formats.active(), TOOL_FORMAT):
   Parser                     streaming split of a reply into reasoning / content / tool text (feed(text, final, promote))
   parse_calls(text, tools, ended)   tool calls [{"name", "arguments"}] of the tool text; ended: the model ended the
@@ -16,6 +20,7 @@ Reply side (formats.active(), TOOL_FORMAT):
   leftover(tool_text)        the calls that did not parse, as client text, when others of the reply did
   stop_spans(text_mk)        (spans where client stop strings match, the end is one) of a marked reply (None: everywhere)
   VERBATIM                   a non-streamed reply keeps its leading and trailing whitespace, as a streamed one
+  SIDE_EFFORT                QE_SIDE_EFFORT applies: another effort for requests that ask for no reasoning (core/request.py side_effort)
   plain(tool_text)           a tool text none of whose calls parsed, as client text
   marks(tok)                 {token id: marked text} of control tokens beyond the tokenizer's tags (Detok)
   think_ids(tok, default)    the thinking-budget token ids (ThinkIds unless the format has its own)
@@ -44,8 +49,11 @@ class ChatFormat:
     VALUE_TAGS = ("<parameter=", "</parameter>")  # around one value in it
     CALL_ENDS = ("</function>", "</tool_call>")  # a client stop string that holds one can end a call (whole_at_stop)
 
+    TURN_END = "<|im_end|>"  # the end token only the model writes: a reply that ends with it was not cut (Job.model_ended)
+    effort_rules = None      # think_budget.EffortRules of the model's template (None: the template's own, or probed)
     REPLY_TAGS = (*PARSER_TAGS, "<|im_end|>", "<|endoftext|>")
     VERBATIM = False
+    SIDE_EFFORT = False
     stop_spans = None
     reply_content = None
 
@@ -64,6 +72,12 @@ class ChatFormat:
 
     def prepare(self, messages):
         return messages
+
+    def tuned(self, src):
+        return src
+
+    def settled(self, template):
+        return None
 
     def message_at(self, tok, ids, i):
         """(number from 1, role) of the message that token i of a prompt (array) lies in, None: not known. For the log, so never

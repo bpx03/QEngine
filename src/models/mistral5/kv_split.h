@@ -14,18 +14,18 @@
 #else
 #define M5_KVFN inline
 #endif
-// Cards of the tensor parallel split: 3, or 2 or 4 in a build with -DM5_NG (libraries of their own, build_mistral5_2 and _4; AGENTS.md "2 and 4 cards"). Who has what: state_split.h
+// Cards of the tensor parallel split: 3, or 1, 2 or 4 in a build with -DM5_NG (libraries of their own, build_mistral5_1, _2 and _4; AGENTS.md "2 and 4 cards"). Who has what: state_split.h
 #ifndef M5_NG
 #define M5_NG 3
 #endif
 namespace m5 {
 constexpr int NG = M5_NG;
-static_assert(NG >= 2 && NG <= 4, "M5_NG: 2, 3 or 4 cards");
-// A value that depends on the number of cards: all three have to be given. The rule for everything that does: no "NG == 3 ? a : b", and every arm behind #if M5_NG names its numbers of cards, no bare
+static_assert(NG >= 1 && NG <= 4, "M5_NG: 1, 2, 3 or 4 cards");
+// A value that depends on the number of cards: all four have to be given. The rule for everything that does: no "NG == 3 ? a : b", and every arm behind #if M5_NG names its numbers of cards, no bare
 // #else (tests/mistral5_ng_arms_test.py): such an else meant "2 cards" and would be taken by 4 as well
-template <class T> M5_KVHD T ng_pick(T two, T three, T four) { return NG == 2 ? two : NG == 3 ? three : four; }
+template <class T> M5_KVHD T ng_pick(T one, T two, T three, T four) { return NG == 1 ? one : NG == 2 ? two : NG == 3 ? three : four; }
 constexpr int KVBL = 32, KVRND = KVBL * NG;               // rows of a block, of a round over the cards
-M5_KVHD int kv_turn(int card) { return card ? NG - card : 0; }                      // cards 0, 2, 1 take turns 0, 1, 2 (2 cards: 0, 1; 4 cards: 0, 3, 2, 1)
+M5_KVHD int kv_turn(int card) { return card ? NG - card : 0; }                      // cards 0, 2, 1 take turns 0, 1, 2 (2 cards: 0, 1; 4 cards: 0, 3, 2, 1; one card: every block is its own)
 M5_KVHD int kv_turn_of(int pos) { return pos / KVBL % NG; }                         // the turn that holds a position
 M5_KVHD int kv_place(int pos) { return pos / KVRND * KVBL + pos % KVBL; }           // its row there
 M5_KVHD int kv_pos(int turn, int row) { return (row / KVBL * NG + turn) * KVBL + row % KVBL; }   // and back
@@ -111,7 +111,7 @@ inline bool kv_split_arg(const char* s, int& mode, int (&h)[NG]) {
     return true;
 }
 // A recurrent state takes SPG pages, each with SLY of its 32 layers. 2 cards: a layer of 12 heads is 0.93 MB, 8 of them do not fit a page of 5.4 MB. 4 cards: one of 6 heads is 0.47 MB, 11 fit;
-// 3 pages instead of 4 are 6 MB less per conversation and card
-constexpr int SPG = ng_pick(7, 4, 3), SLY = ng_pick(5, 8, 11);
+// 3 pages instead of 4 are 6 MB less per conversation and card. One card: a layer of 24 heads is 1.87 MB, 2 fit the smallest page (5.41 MB, 8 layers of K/V), 3 only the one with the MTP layer: 16 pages of 2
+constexpr int SPG = ng_pick(16, 7, 4, 3), SLY = ng_pick(2, 5, 8, 11);
 static_assert(SPG * SLY >= 32, "every recurrent layer has a place");
 }  // namespace m5

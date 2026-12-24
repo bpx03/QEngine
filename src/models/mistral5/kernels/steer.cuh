@@ -11,7 +11,7 @@ DI const float* st_vec(const StrP& s, const Steer& q) { return s.w + ((size_t)(q
 
 constexpr int DOTW = ARW / 32, DOT0 = ARW - DOTW;       // words of an exchange that hold no values: a warp's part of the dot product each
 static_assert(DOT0 >= Hc::NW);
-constexpr int DOTL = ng_pick(2, 2, 3);                   // parts that a lane takes in: those of all cards by one warp
+constexpr int DOTL = ng_pick(1, 2, 2, 3);                   // parts that a lane takes in: those of all cards by one warp
 static_assert(NG * DOTW <= DOTL * 32, "every part of the dot product has a lane that waits for it");
 struct ArS {                                             // Ar for a step with a steered row
     ArP p; StrP s;
@@ -69,8 +69,8 @@ struct ArS {                                             // Ar for a step with a
         if (in) Hc::get(R, r, w);
         const char* q = p.e.rd + base + slot * 16;
         auto part = [&](int i) { return q + (i / DOTW * ARW + DOT0 + i % DOTW) * 16; };
-        uint4 y[NG - 1] = {}, z0 = {}, z1 = {};
-        bool k[NG - 1], k0 = !x.dot, k1 = !x.dot || lane + 32 >= NG * DOTW;
+        uint4 y[NPY] = {}, z0 = {}, z1 = {};
+        bool k[NPY], k0 = !x.dot || lane >= NG * DOTW, k1 = !x.dot || lane + 32 >= NG * DOTW;   // (one card has 20 parts: a lane without one waits for none; 2 to 4 cards: every lane has one)
         const bool n1 = !k1;
 #if M5_NG == 4
         uint4 z2 = {};
@@ -110,6 +110,8 @@ struct ArS {                                             // Ar for a step with a
                 const uint4 v = of_card(y, g, me);
 #elif M5_NG == 2 || M5_NG == 3
                 const uint4 v = g == peer(me, 0) ? y[0] : y[NG - 2];   // no index that depends on the card: it would put y on the stack
+#elif M5_NG == 1                                         // (never reached: there is no g but the card's own)
+                const uint4 v = y[0];
 #endif
                 b[0] = v.x & 0xffffffu, b[1] = (v.x >> 24) | ((v.y & 0xffffu) << 8), b[2] = (v.y >> 16) | ((v.z & 0xffu) << 16), b[3] = v.z >> 8, b[4] = v.w & 0xffffffu;
             }
@@ -120,7 +122,7 @@ struct ArS {                                             // Ar for a step with a
             float c = x.sc;
 #if M5_NG == 4
             if (x.dot) c = -c * wsum((__uint_as_float(z0.x) + (n1 ? __uint_as_float(z1.x) : 0.f)) + (n2 ? __uint_as_float(z2.x) : 0.f));
-#elif M5_NG == 2 || M5_NG == 3
+#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3            // (one card: its own 20 parts, stored into its own receive buffer above; z1 has none)
             if (x.dot) c = -c * wsum(__uint_as_float(z0.x) + (n1 ? __uint_as_float(z1.x) : 0.f));
 #endif
 #pragma unroll

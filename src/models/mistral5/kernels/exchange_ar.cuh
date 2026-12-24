@@ -49,6 +49,7 @@ template <class F> DI void poll2(uint4& a, uint4& b, const void* pa, const void*
     }
 }
 DI int peer(int rank, int i) { return i + (i >= rank); }  // the cards but rank
+constexpr int NPY = ng_pick(1, 1, 2, 3);                 // places for the peers' words in a job: NG - 1 (one card: one place that nobody uses, an array needs one)
 #if M5_NG == 2
 template <class F> DI void poll1(uint4& a, const void* pa, const F& ok) {   // 2 cards: the one peer's word
     const u64 t0 = gtimer();
@@ -126,7 +127,7 @@ struct Ar {
             }
             PMARK(pr, 2);
             if (in) Hc::get(R, r, w);   // in flight while the peers' words travel
-            uint4 y[ng_pick(2, 2, 3)] = {};              // the peers' words (2 cards: one of the two places is not used)
+            uint4 y[ng_pick(1, 2, 2, 3)] = {};              // the peers' words (2 cards: one of the two places is not used)
             if (BOTH && in) {
                 const char* q = p.e.rd + base + ((size_t)p.e.slot * NG * ARW + w) * 16;
 #if M5_NG == 3
@@ -135,6 +136,8 @@ struct Ar {
                 polln<3>(y, {q + peer(p.e.rank, 0) * ARW * 16, q + peer(p.e.rank, 1) * ARW * 16, q + peer(p.e.rank, 2) * ARW * 16}, [&](const uint4& z) { return (z.w >> 24) == tag; });
 #elif M5_NG == 2
                 poll1(y[0], q + peer(p.e.rank, 0) * ARW * 16, [&](const uint4& z) { return (z.w >> 24) == tag; });
+#elif M5_NG == 1                                         // no peer: nothing is stored above, nothing is waited for; the sum below is the card's own rounded partials
+                (void)q;
 #endif
             }
 #pragma unroll
@@ -151,6 +154,8 @@ struct Ar {
                     if (BOTH) x = of_card(y, g, p.e.rank);
 #elif M5_NG == 2 || M5_NG == 3
                     if (BOTH) x = g == peer(p.e.rank, 0) ? y[0] : y[1];
+#elif M5_NG == 1                                         // (never reached: there is no g but the card's own)
+                    if (BOTH) x = y[0];
 #endif
                     else for (;;) {
                         x = ldw(q);

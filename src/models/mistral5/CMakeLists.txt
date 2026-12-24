@@ -3,7 +3,8 @@
 # As build.sh: no --use_fast_math (IEEE exp / division), so this directory starts from the user's CUDA flags and adds only the
 # Windows shims (QE_WIN_CUDA_FLAGS, src/compat/win). The cards: CMAKE_CUDA_ARCHITECTURES, as the other engines.
 set(CMAKE_CUDA_FLAGS "${QE_CUDA_FLAGS_USER} ${QE_WIN_CUDA_FLAGS}")
-set(M5_COMMON ${CMAKE_SOURCE_DIR}/src/common/load_safetensors.cpp ${QE_WIN_SRC})
+# moe_lane.cpp: the CPU lane for experts of a prompt in host RAM; MSVC builds its scalar form only (the vector forms need GCC's target pragma)
+set(M5_COMMON ${CMAKE_SOURCE_DIR}/src/common/load_safetensors.cpp moe_lane.cpp moe_lane_step.cpp ${QE_WIN_SRC})
 foreach(ng 3 2 4)
   if(ng EQUAL 3)
     set(suf "")

@@ -5,6 +5,7 @@
 //    that match has >= 4 tokens, on random texts of small alphabets (many repeats) and on texts with copied spans.
 // 2. With the default candidate cap: never a longer match than the device's, and every match it reports is real.
 // 3. Adding tokens one by one, in pieces or all at once gives the same index.
+// 5. cut: tokens taken back and others added give the index of a history that never had them.
 // 4. lk_len: the device's length rule (k_lk_emit, rp = null): thresholds, the end of the history.
 #include "common/lookup_host.h"
 
@@ -73,6 +74,23 @@ int main() {
                 EXPECT(c.j >= 0 && c.j < k - 1);
                 for (int q = 0; q < c.len; q++) EXPECT(pre[c.j - q] == pre[k - 1 - q]);
             }
+        }
+    }
+    // 5. tokens taken back
+    for (int round = 0; round < 400; round++) {
+        const int alpha = 2 + round % 5;
+        std::vector<int> t;
+        lkb::Hist h;
+        for (int op = 0; op < 60; op++) {
+            if (rng() % 3 == 0) { const int n = (int)(rng() % (t.size() + 1)); t.resize(n), h.cut(n); }
+            std::vector<int> more(rng() % 30);
+            for (int& x : more) x = (int)(rng() % alpha);
+            t.insert(t.end(), more.begin(), more.end()), h.add(more.data(), (int)more.size());
+            lkb::Hist fresh;
+            fresh.set(t.data(), (int)t.size());
+            const lkb::Hist::Match a = h.find(), b = fresh.find();
+            EXPECT(h.t == t && h.prev == fresh.prev && h.head == fresh.head && h.known == fresh.known && a.len == b.len && a.j == b.j);
+            if (fails > 5) return 1;
         }
     }
     // 4. the rule

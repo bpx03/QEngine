@@ -154,6 +154,18 @@ struct Range {
         CUDA_CHECK(cudaStreamSynchronize(zero_on));  // (review N-M1: the legacy-stream memset was not ordered with it)
         return true;
     }
+    // chunks [i0, i1) that lie in host memory (map_chunks with host_numa): readable and writable by the host's own code at their addresses too (the access of this card stays). false: the
+    // driver refuses; then the host must not touch the addresses
+    bool host_access(size_t i0, size_t i1, int host_numa) {
+        CUmemAccessDesc ad[2] = {};
+        ad[0].location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA, ad[0].location.id = host_numa, ad[0].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        ad[1].location.type = CU_MEM_LOCATION_TYPE_DEVICE, ad[1].location.id = dev, ad[1].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        for (size_t i = i0; i < std::min(ch.size(), i1); i++) {
+            if (!ch[i]) continue;
+            if (cuMemSetAccess((CUdeviceptr)(uintptr_t)base + i * chunk, chunk, ad, 2) != CUDA_SUCCESS) { (void)cudaGetLastError(); return false; }
+        }
+        return true;
+    }
     // chunks wholly at / past `bytes` unmapped and released; bytes freed (an unmap failure stops the process: the range would
     // be in an unknown state)
     size_t release_above(size_t bytes) {

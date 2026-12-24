@@ -34,22 +34,64 @@ void Handle::call(const std::function<void()>& f) {
     wake();
     news.wait(l, [&] { return done; });
 }
+bool Handle::starting() const {
+    for (const Slot& x : s) if ((x.state == Slot::prompt && !x.loading) || (x.state == Slot::ready && !x.ended)) return true;
+    return false;
+}
+int Handle::waits_for() const {
+    bool open = false, first = false, lock = false, full = true;
+    for (const Slot& x : s) {
+        if (x.state == Slot::ready && !x.ended) open = first = true;
+        if (x.state != Slot::running || x.ended) continue;
+        open = true;
+        if (x.starved || x.parked || x.loading) full = false;
+        else if (x.lockstep()) lock = true;
+        else if ((int)x.q.size() < AHEAD) full = false;
+    }
+    return !open ? 0 : lock ? 2 : first ? 1 : full ? 3 : 4;
+}
+void Handle::loop_line(int slot) {
+    if (!loop_log) return;
+    fprintf(stderr, "mistral5: loop: slot %d ends: %lld rounds (%lld of several replies, %lld with a reply in lockstep), in them %.1f ms; %lld calls between rounds %.1f ms; waiting with a reply open: "
+                    "first step call %.1f ms, lockstep %.1f ms, queues full %.1f ms, other %.1f ms; for the next call of a start %.1f ms (%lld times in vain)\n", slot, ls.rounds, ls.batches, ls.locked, ls.in_round * 1e3, ls.jobs, ls.in_job * 1e3,
+            ls.w_first * 1e3, ls.w_lock * 1e3, ls.w_full * 1e3, ls.w_other * 1e3, ls.w_linger * 1e3, ls.lingers);
+    ls = LoopStat{};
+}
 void Handle::loop() {
     std::unique_lock<std::mutex> l(mu);
     std::vector<Slot*> r;
     auto retry = std::chrono::steady_clock::now();     // the next try to map lent pages again (owed)
+    const auto now = [] { return std::chrono::steady_clock::now(); };
+    const auto since = [&](std::chrono::steady_clock::time_point a) { return std::chrono::duration<double>(now() - a).count(); };
+    const auto wait = [&](auto&& f) {                    // a wait of the worker, counted by its reason
+        const int why = waits_for();
+        const auto t = now();
+        f();
+        if (why) (why == 1 ? ls.w_first : why == 2 ? ls.w_lock : why == 3 ? ls.w_full : ls.w_other) += since(t);
+    };
     while (!quit) {
         woken = false;
         if (!jobs.empty()) {
             auto [f, done] = jobs.front();
             jobs.pop_front();
+            const bool open = waits_for() != 0;
             l.unlock();
+            const auto t = now();
             { qe_drv::Step g; (*f)(); }
+            if (open) ls.jobs++, ls.in_job += since(t);
             const bool dead = e && e->broken();
             l.lock();
             *done = true;
             news.notify_all();
             if (dead) l.unlock(), exit_broken("in a call");
+            // A request that starts makes several calls in a row (start, prompt, first round, limit). A round begun between two of them makes the next call wait for its end: with
+            // replies running, every call of the start cost a whole round: beside two writers the first token of a short turn came after 79.6 ms, with this wait after 52.7;
+            // the writers stand 0.4 ms a start for it. So the worker waits a moment for the next call
+            if (start_linger_us > 0 && starting()) {
+                const auto t1 = now();
+                work.wait_for(l, std::chrono::microseconds(start_linger_us), [&] { return quit || !jobs.empty() || !starting(); });   // (its first step call ends the wait too: take() wakes)
+                if (open) ls.lingers += jobs.empty(), ls.w_linger += since(t1);
+            }
             continue;
         }
         // lent pages whose mapping failed: again every 100 ms, also while replies run (a reply that waits for a page, starved, is not
@@ -65,11 +107,14 @@ void Handle::loop() {
         for (Slot& x : s) if (x.runnable()) r.push_back(&x), x.in_round = true;
         if (r.empty() && nparks) { l.unlock(); resume_parked(); l.lock(); }   // parked replies go on when the pool has room again
         if (r.empty() && owed) {
-            work.wait_until(l, retry, [&] { return woken; });
+            wait([&] { work.wait_until(l, retry, [&] { return woken; }); });
             continue;
         }
-        if (r.empty()) { work.wait(l, [&] { return woken; }); continue; }
+        if (r.empty()) { wait([&] { work.wait(l, [&] { return woken; }); }); continue; }
+        ls.rounds++, ls.batches += r.size() > 1;
+        for (Slot* x : r) if (x->lockstep()) { ls.locked++; break; }
         l.unlock();
+        const auto t_round = now();
         {
             qe_drv::Step g;
             std::erase_if(r, [&](Slot* x) { return !grow(*x); });
@@ -77,6 +122,7 @@ void Handle::loop() {
             if (nparks) resume_parked();                   // after the running ones took their pages: before, a parked reply came back into the page it had made free for another one, and was parked again
             if (r.size() == 1) round(*r[0]); else if (!r.empty()) batch(r);
         }
+        ls.in_round += since(t_round);
         l.lock();
     }
 }
@@ -231,17 +277,17 @@ int Handle::take(Slot* const* v, int n, int* out, int* cnt) {
     }
     auto have = [&] {
         bool any = false, all = true, on = false;
-        for (int i = 0; i < n; i++) if (Slot* x = v[i]; x && x->state == Slot::running) on = true, any |= x->served(), all &= !x->want || x->served();
+        for (int i = 0; i < n; i++) if (Slot* x = v[i]; x && x->state == Slot::running) on = true, any |= x->served(), all &= !x->want || x->stands() || x->served();
         return !on || (any && all);
     };
     if (!have() || locked) {
         waiting = true;
         wake();
-        // Every reply asked for is parked: only the pages of others bring them back, perhaps those of a prompt that this very thread has to go on with. Not longer than a moment then
-        auto parked = [&] { bool on = false; for (int i = 0; i < n; i++) if (Slot* x = v[i]; x && x->state == Slot::running) { if (!x->parked || x->served()) return false; on = true; } return on; };
+        // No reply asked for has a page: only those of others bring them back, perhaps those of a prompt that this very thread has to go on with. Not longer than a moment then
+        auto stand = [&] { bool on = false; for (int i = 0; i < n; i++) if (Slot* x = v[i]; x && x->state == Slot::running) { if (!x->stands() || x->served()) return false; on = true; } return on; };
         while (!have()) {
-            if (!parked()) news.wait(l, [&] { return have() || parked(); });
-            else if (!news.wait_for(l, std::chrono::milliseconds(20), have)) break;
+            if (!stand()) news.wait(l, [&] { return have() || stand(); });
+            else if (!news.wait_for(l, std::chrono::milliseconds(20), [&] { return have() || !stand(); })) break;
         }
         waiting = false;
     }
@@ -254,7 +300,7 @@ int Handle::take(Slot* const* v, int n, int* out, int* cnt) {
         x->want = false;
         if (x->constrained && x->in_round) continue;
         for (; cnt[i] < OUTMAX && !x->q.empty(); cnt[i]++) out[i * OUTMAX + cnt[i]] = x->q.front(), x->q.pop_front();
-        sum += cnt[i];
+        sum += cnt[i], x->waits &= !cnt[i] || x->stands() || x->loading;   // (what was in its queue before it lost its page does not end the wait)
         if (!cnt[i] && x->ended && !x->told) {             // why there is nothing more: for qe_slot_fault
             if (x->fault.empty() && x->g.stop == Stop::context) x->fault = "KV pool full: this conversation reached its context of " + std::to_string(cfg.ctx) + " rows";
             if (!x->fault.empty()) x->told = true, faults++;

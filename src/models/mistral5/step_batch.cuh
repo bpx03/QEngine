@@ -5,9 +5,9 @@
 //   a fill pass only writes the rows into the MTP cache. After a step every row that counts goes through one of them: else drafts get worse later (the text does not).
 // - Steps and passes have the sizes of SIZES (step_plan.h), and Config::rows is one of them (rows_alloc), so that few graphs exist; places that are left over run rows of the spare sequence.
 // - Tags: exchange 0 counts all passes of a place, the others full passes only (CountFull, cnt()), because a fill pass leaves them out.
-// - What a step gets (Batch::plan): all certain rows, then the drafts with the best chances, as many as raise tokens per ms. The times are measured while decoding.
+// - What a step gets (BatchCosts::worth): all certain rows, then the drafts with the best chances, as many as come at the speed of whole rounds or better. All times are measured while decoding.
 // - Lookup drafts (Config::lookup, step_plan.h): a conversation with a long match gets its copies before the passes and sits out the chain; one with a short match gets them after the
-//   first full pass if its MTP draft is the copy's first token; without a full pass only the long ones. Their chances (LkSeq::p) compete with the MTP drafts' in Batch::plan.
+//   first full pass if its MTP draft is the copy's first token; without a full pass only the long ones. Their chances (LkSeq::p) compete with the MTP drafts'.
 
 void Engine::Impl::batch_init(int r) {
     Card &k = c[r], &d = mb[r];
@@ -28,6 +28,9 @@ void Engine::Impl::batch_init(int r) {
     const std::vector<float2> lowest(R * HWARPS, float2{-1e30f, 0.f});
     CU(cudaMemcpy(d.best, lowest.data(), lowest.size() * 8, cudaMemcpyHostToDevice));
     mx[r].inb = k.mal<bf16>(R * MXS, true), mx[r].z = k.mal<float>(R * DR), mx[r].full = k.mal<unsigned>(MAXR, true);
+#ifdef M5_PROF
+    d.plog = k.mal<u64>((u64)PROF_S * PROF_L * PROF_B * PROF_E, true);
+#endif
     Ctl z{};
     z.step = bstep, z.base = bstep;
     CU(cudaMemcpy(d.ctl, &z, sizeof z, cudaMemcpyHostToDevice));
@@ -42,7 +45,7 @@ void Engine::Impl::batch_pass(Card& d, int cap, bool fill) {
     unsigned *rW = d.sig, *cW = d.sig + 32, *cP = d.sig + 64, *cZ = d.sig + 2 * SIGB * 32, *cH = cZ + 32;
     auto dep = [&](const auto& j, unsigned* wc, int wn, unsigned* dc) { return Dep<std::decay_t<decltype(j)>>{j, wc, dc, d.ctl, wn}; };
     launch(d, "B0 rows", 128, jobs(RowsIn{d.ctl, btab, d.sig, 3 * SIGB * 32, R, !fill}, RowsIn::blocks(3 * SIGB * 32, 128), CountFull{q.full, fill ? 0 : R}, 1), 0);
-    launch(d, "B1 in|pf", 384, jobs(MtpInR{d.ctl, bsrc, emb, c[r].x1, d.x1, c[r].ss1, d.ss1, q.ne, q.nh, q.inb, cfg.fp8_act}, 2, One<Pf>{{q.lin.p, 2 << 20, d.spread(41)}, 0}, d.spread(41)), 0);
+    launch(d, "B1 in|pf", 384, jobs(MtpInR{d.ctl, bsrc, emb, c[r].x1, d.x1, c[r].ss1, d.ss1, q.ne, q.nh, q.inb, cfg.fp8_act, r == 0 ? pass_stamps(1) : nullptr}, 2, One<Pf>{{q.lin.p, 2 << 20, d.spread(41)}, 0}, d.spread(41)), 0);
     {
         using W = TcR<F8, MTL_CH, MTL_NW, E_RAW, IN_RAW>;
         const int T = 128, nw = grid<W>(H, T), nar = ArR::blocks(R, T), uw = units<W>(R);
@@ -88,19 +91,22 @@ void Engine::Impl::batch_pass(Card& d, int cap, bool fill) {
         h.w = c[r].head4, h.x = d.x1, h.xr = RS, h.y = d.best, h.yr = HWARPS, h.rows = VR[r], h.ust = ns * 4, h.nr = R;
         launch(d, "B8 screen", T, jobs(ScreenR<MAXR / 8>{h, d.ub}, ns), (double)VR[r] / 4 * HT4);
     }
-    launch(d, "B9 draft", T, jobs(dep(DraftRescoreR{p, nwarps}, nullptr, 0, cH), DraftRescoreR::blocks, dep(DraftEndR{p, d.ss1}, cH, DraftRescoreR::blocks * R, nullptr), 1), DC * 6144.0 * R);
+    launch(d, "B9 draft", T, jobs(dep(DraftRescoreR{p, nwarps}, nullptr, 0, cH), DraftRescoreR::blocks, dep(DraftEndR{p, d.ss1, r == 0 ? pass_stamps(1) : nullptr}, cH, DraftRescoreR::blocks * R, nullptr), 1), DC * 6144.0 * R);
 }
 
+// key[2]: 1 a fill pass; 2 a full pass with PassForms::form bit 4 (its rows from host memory in the launch of put); 0 a full pass as before
+static int pass_kind(bool fill) { return fill ? 1 : (pass_forms().form & 4) >> 1; }
 void Engine::Impl::batch_capture(int size, int cap, bool fill) {
-    const std::array<int, 3> key{size, cap, fill};
-    if (!made(mb, key)) par(NG, [&](int r) { mb[r].nr = size, make_graph(mb[r], key, [&] { batch_pass(mb[r], key[1], fill); }); });
+    const std::array<int, 3> key{size, cap, pass_kind(fill)};
+    g_pass_need_fold = key[2] == 2;
+    if (!made(mb, key)) par(NG, [&](int r) { mb[r].nr = size, make_graph(mb[r], key, [&] { batch_pass(mb[r], key[1], fill); }); g_plabs[1][r][key] = mb[r].labs; });
 }
 
 // Starts a pass with `size` rows; its tag
 unsigned Engine::Impl::batch_launch(const std::vector<BatchRow>& rows, int size, bool fill) {
     int last = 0;
     for (auto& x : rows) last = std::max(last, x.pos);
-    const std::array<int, 3> key{size, fill ? 0 : pass_bucket(last + 1), fill};
+    const std::array<int, 3> key{size, fill ? 0 : pass_bucket(last + 1), pass_kind(fill)};
     batch_capture(size, key[1], fill);
     const unsigned tag = ++bstep;
     RowTab t{};
@@ -115,6 +121,7 @@ unsigned Engine::Impl::batch_launch(const std::vector<BatchRow>& rows, int size,
         }
     }
     btab[tag & 7] = t, bsrc[tag & 7] = s;
+    pass_slot(1, tag, key, (int)rows.size(), fill);
     std::atomic_thread_fence(std::memory_order_seq_cst);
     try { for (Card& d : mb) { d.use(); CU(cudaGraphLaunch(d.graph.at(key), d.s)); } }
     catch (...) { dead = true; throw; }
@@ -136,7 +143,8 @@ struct Engine::Impl::Batch : BatchCosts {
     std::vector<BatchSeq> s;
     BatchStats st{};
     int idle = 0;                                          // rounds without a draft pass: now and then one shows whether drafts pay again
-    explicit Batch(bool gdp8) : BatchCosts(gdp8) {}
+    static bool plan_on() { static const bool on = !getenv("M5_PLAN") || atoi(getenv("M5_PLAN")); return on; }   // 0: rows and passes of batches chosen as in 2.6.2 (tokens per ms of the step alone, prices that go back to a table)
+    explicit Batch(bool gdp8, bool learns_ = plan_on()) : BatchCosts(gdp8, learns_) {}
 };
 
 void Engine::batch_add(int seq, int tok, int left, int eos) {
@@ -160,7 +168,7 @@ void Engine::batch_add(const Gen& g) {
         q.P.push_back((i ? q.P.back() : 1.f) * draft_chance((int)i, q.conf.back(), m->noisy(g.seq)));
     }
     if (LkSeq* l = m->lks(g.seq)) {
-        if (g.masks) l->n = 0;                             // planned drafts of the caller
+        if (g.masks) l->n = 0, q.planned = true;           // planned drafts of the caller
         else if (l->n) q.P = lk_chances(*l, (int)q.dr.size());   // copies of round()
     }
 }
@@ -171,6 +179,7 @@ BatchSeq* Engine::batch_at(int seq) {
 void Engine::batch_drop(int seq) {
     if (m->batch) std::erase_if(m->batch->s, [&](auto& x) { return x.id == seq; });
 }
+void Engine::batch_plan(bool learns) { MCHECK(!m->batch || m->batch->s.empty(), "conversations are still in the batch"); m->batch.reset(new Impl::Batch(m->cfg.gdp8, learns)); }
 BatchStats Engine::batch_stats(bool clear) {
     if (!m->batch) return {};
     const BatchStats s = m->batch->st;
@@ -219,7 +228,7 @@ std::vector<BatchOut> Engine::batch_step(int depth, const std::function<void(con
     std::stable_sort(cd.begin(), cd.end(), [](const Cand& x, const Cand& y) { return x.p > y.p; });   // a chain's chances fall, so its drafts stay in order
     std::vector<float> P;
     for (auto& x : cd) P.push_back(x.p);
-    const int si = b.plan(c, P, 0.f, e.cfg.rows).first, size = std::min(SIZES[si], e.cfg.rows);
+    int si = b.step_size(c, P, e.cfg.rows), size = std::min(SIZES[si], e.cfg.rows);
     std::vector<int> take(c, 1);
     int n = c;
     for (auto& x : cd) {
@@ -228,9 +237,12 @@ std::vector<BatchOut> Engine::batch_step(int depth, const std::function<void(con
         take[x.s]++;
         if (place_rows(take, size).n) n++; else take[x.s]--;
     }
+    if (b.learns && n < size) si = size_for(place_rows(take, size).n), size = std::min(SIZES[si], e.cfg.rows);   // drafts that found no place in a group
     std::vector<Row> rows;
     for (int i = 0; i < c; i++) for (int k = 0; k < take[i]; k++) rows.push_back({b.s[i].id, e.spos[b.s[i].id] + k, k ? b.s[i].dr[k - 1] : b.s[i].tok, k == 0, b.s[i].masks ? b.s[i].masks + k * (VOCAB / 32) : nullptr});
     const auto a = step_sized(rows, size);
+    const double ts = now_s();                               // the step's tokens are here
+    const volatile u64* pst = pass_stamps(1);
     // ---- what counts
     std::vector<std::pair<int, int>> acc;
     std::vector<BatchRow> pr;                              // the rows that count, for the MTP cache
@@ -264,6 +276,7 @@ std::vector<BatchOut> Engine::batch_step(int depth, const std::function<void(con
     if (ready) ready(out);
     b.st.steps++, b.st.rows += rows.size(), b.st.places += size;
     double t1 = now_s();
+    const double step_ms = (t1 - t0) * 1e3;
     b.stepped(si, t0, t1);
     // ---- drafts for the next step, as deep as they pay
     if (e.cfg.mtp && !pr.empty()) {
@@ -274,11 +287,12 @@ std::vector<BatchOut> Engine::batch_step(int depth, const std::function<void(con
         std::vector<float> have;                           // chances of the drafts so far
         float extra = 0.f;                                 // ms of the passes so far; without any there is a fill pass
         std::vector<BatchRow> in = pr;
+        double tprev = ts;                                 // the result before a pass: the step, then the pass before
         std::vector<LkCand> weak(c);                       // copies of short matches: taken after the first full pass if the MTP draft agrees
         if (D) for (auto& x : live) {
             auto& q = b.s[x.s];
             LkSeq* l = e.lks(q.id);
-            if (!l || !q.depth) continue;
+            if (!l || !q.depth || q.planned) continue;
             LkCand k = lk_cand(*l, e.cfg, std::min({MTPR - 1, e.cfg.rows - 1, q.left - 1}));
             if (k.dr.size() < 2) continue;                 // one copy is no more than the MTP draft
             if (!k.strong) { weak[x.s] = std::move(k); continue; }
@@ -289,38 +303,37 @@ std::vector<BatchOut> Engine::batch_step(int depth, const std::function<void(con
         for (int d = 0; d <= D; d++) {
             const int pi = size_for((int)in.size());
             // would this pass pay? Its drafts hold as often as the last ones of their conversations did
-            std::vector<float> with = have;
-            const float now = b.plan(c1, have, d ? extra : b.fill[pi], e.cfg.rows).second;
-            std::vector<Live> go;
+            std::vector<Live> may;
+            std::vector<float> up;
             for (auto& x : live) {
                 auto& q = b.s[x.s];
-                const float p = d ? q.P.back() * MTP_NEXT : q.first;
                 const LkSeq* l = e.lks(q.id);
-                if (d < std::min(D, q.depth) && d + 1 < q.left && (int)q.dr.size() == d && !(l && l->n)) with.push_back(p), go.push_back(x);   // copies: no chain after them
+                if (d < std::min(D, q.depth) && d + 1 < q.left && (int)q.dr.size() == d && !(l && l->n)) may.push_back(x), up.push_back(d ? q.P.back() : q.first);   // copies: no chain after them
             }
-            std::sort(with.begin(), with.end(), std::greater<float>());
             const bool probe = !d && D && ++b.idle >= 64;
-            const bool pays = !go.empty() && (probe || b.plan(c1, with, extra + b.pass[pi], e.cfg.rows).second > now);
-            if (pays) b.idle = 0;
-            if (!pays) {
-                if (!d) e.batch_launch(in, SIZES[pi], true), b.filled(pi, now_s()), b.st.fills++;
+            std::vector<Live> go;
+            for (int k : b.pass_for(d, c1, have, up, (int)in.size(), extra, probe, e.cfg.rows)) go.push_back(may[k]);
+            if (go.empty()) {
+                if (!d) {
+                    e.batch_launch(in, SIZES[pi], true), b.filled(pi, now_s()), b.st.fills++;
+                    if (b.learns) { b.no_pass(); for (auto& x : live) { float& f = b.s[x.s].first; f += b.BACK * (b.NEXT - f); } }
+                }
                 break;
             }
-            if (d) {                                       // only the conversations whose next draft can win a place
-                std::vector<Live> g2; in.clear();
-                const float floor_ = with[std::min((int)with.size(), std::max(e.cfg.rows - c1, 1)) - 1];
-                for (auto& x : go) if (b.s[x.s].P.back() * MTP_NEXT >= floor_) g2.push_back(x);
-                for (auto& x : g2) { auto& q = b.s[x.s]; in.push_back({q.id, e.spos[q.id] - 1 + d, q.dr.back(), -1 - x.row}); }
-                go = g2;
-                if (go.empty()) break;
+            b.idle = 0;
+            if (d) {
+                in.clear();
+                for (auto& x : go) { auto& q = b.s[x.s]; in.push_back({q.id, e.spos[q.id] - 1 + d, q.dr.back(), -1 - x.row}); }
             }
             const int pj = size_for((int)in.size());
+            const double tl = now_s();
             const unsigned tag = e.batch_launch(in, SIZES[pj], false);
             std::vector<Live> nl;
             for (size_t j = 0; j < go.size(); j++) {
                 auto& q = b.s[go[j].s];
                 const int row = d ? (int)j : go[j].row;
                 const Draft x = e.batch_wait(tag, row);
+                if (g_dlog) g_dlog->push_back({q.id, e.spos[q.id], d, x.tok, (int)lroundf(x.conf * 16383.f)});
                 const float p = draft_chance(d, x.conf, e.noisy(q.id));
                 if (!d) q.first += 0.1f * (p - q.first);
                 if (!d && lk_take(weak[go[j].s], x.tok)) {        // the copy goes on past the MTP draft; the chain leaves it (dr has more than d + 1)
@@ -337,12 +350,22 @@ std::vector<BatchOut> Engine::batch_step(int depth, const std::function<void(con
             live = nl;
             std::sort(have.begin(), have.end(), std::greater<float>());
             const double t2 = now_s();
-            b.learn(b.pass[pj], (t2 - t1) * 1e3), extra += b.pass[pj], t1 = t2, b.st.passes++;
+            {                                              // Engine::pass_stats
+                std::vector<int> rr;
+                for (size_t j = 0; j < go.size(); j++) rr.push_back(d ? (int)j : go[j].row);
+                pass_note(1, d ? 1 : 0, (int)in.size(), (t2 - tl) * 1e3, stamp_ms(pst, tag, rr), (tl - tprev) * 1e3);
+                tprev = t2;
+            }
+            b.passed(pj, (t2 - t1) * 1e3), extra += b.pass[pj], t1 = t2, b.st.passes++;
         }
     }
     std::vector<int> ended;
     for (auto& w : out) if (w.end) ended.push_back(w.seq);
     for (int s : ended) batch_drop(s);
-    b.st.secs += now_s() - t0;
+    const double end_ = now_s();
+    int given = 0;
+    for (auto& w : out) given += (int)w.toks.size();
+    b.round(c, given, t0, end_, step_ms);
+    b.st.secs += end_ - t0;
     return out;
 }

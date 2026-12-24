@@ -1,5 +1,5 @@
 # Build the Windows engine DLLs (qflash.dll Flash-Next, qflash_q35.dll Qwen4, qengine.dll 27B, qmistral5.dll /
-# qmistral5_2.dll / qmistral5_4.dll Mistral 5 Nano on 3 / 2 / 4 cards: pins.env ENGINE_TARGETS) with MSVC + nvcc and Ninja, and collect them
+# qmistral5_2.dll / qmistral5_4.dll Mistral 5 Nano on 3 / 2 / 4 cards, qglimmer.dll Muse Glimmer 1.5: pins.env ENGINE_TARGETS) with MSVC + nvcc and Ninja, and collect them
 # with cudart64_13.dll and qe_build.txt into one directory (the package's build\).
 # Runs on Windows (the GitHub windows runner or a local machine with VS 2022 Build Tools / VS).
 # Usage: pwsh packaging/windows/build_engines.ps1 -Cuda C:\cuda -Out out\engine [-Src .] [-Build build-win]
@@ -54,7 +54,7 @@ $cmakeArgs = @("-S", $Src, "-B", $Build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Rele
 if ($cudaFlags) { $cmakeArgs += "-DCMAKE_CUDA_FLAGS=$cudaFlags" }
 & cmake @cmakeArgs
 if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
-& cmake --build $Build --target @targets
+& cmake --build $Build --target @targets "--" "-k" "0"   # after an error the rest is built too: one run shows every error
 if ($LASTEXITCODE -ne 0) { throw "engine build failed" }
 
 # ---- collect: the DLLs, cudart next to them (ctypes does not search PATH for a DLL's dependencies), the build id

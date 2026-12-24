@@ -39,7 +39,7 @@ struct Top {       // one block
         const ExIn in = ex_take(e, row, 1, 0, tag);
 #pragma unroll
         for (int g = 0; g < NG; g++) if (g != e.rank) b = fmaxf(b, ex_of(in, g, e.rank).x);
-#elif M5_NG == 2 || M5_NG == 3
+#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3
 #pragma unroll
         for (int g = 0; g < NG; g++) if (g != e.rank) b = fmaxf(b, ex_recv(e, row, 1, 0, tag, g).x);
 #endif
@@ -103,7 +103,7 @@ struct Finish {    // one block; the only writer of pos and tok
             if (g == p.e.rank) continue;
 #if M5_NG == 4
             const float3 v = ex_of(in, g, p.e.rank);
-#elif M5_NG == 2 || M5_NG == 3
+#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3
             const float3 v = ex_recv(p.e, row, 1, 0, tag, g);
 #endif
             PMARK(pr, 3 + g);

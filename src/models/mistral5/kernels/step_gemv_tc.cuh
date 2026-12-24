@@ -22,10 +22,35 @@ template <int FMT, int CH, int NW, int EPI, int IN = IN_RAW, bool LATE = false> 
         const char* wb = p.w;
         const char* xb = (const char*)(p.x + row * p.xr);
         int tl = tile;
+        unsigned to = 0u;                                 // experts: how far behind their place the weights go besides (moe_keep.cuh)
+#ifdef M5_XTAB_ON
+        if constexpr (FMT == F4 && !LATE) if (p.rpe && p.wc) {   // [swap] the router found a half in no slot: the host sends copies and place numbers, then the ready word
+            const bool stamp = tile == 0 && threadIdx.x == 0;   // the job's start and the end of its wait into the layer's words: the window behind the router's word (moe_tab.cuh)
+            if (stamp) ((unsigned*)p.wc)[2] = (unsigned)gtimer();
+            const unsigned w = ldv(p.wc);                 // (past L1, as every word that is rewritten inside a launch)
+            // Only the blocks of an expert whose w1 the router saw in no slot wait: the host changes no other expert's place number, and writes no slot that this layer reads. The others compute
+            // meanwhile, so a copy hides behind them and behind the rest of the launch
+            if (w && (ldv(p.wc + 4) >> (tile / (p.rpe / 16)) & 1u)) {
+                const u64 t0 = gtimer();
+                for (unsigned it = 0; ldv(p.wc + 1) != w;) if ((++it & 4095u) == 0 && gtimer() - t0 > WAIT_NS) __trap();   // a ready word that never comes stops the card, as every other wait: never another text
+            }
+            if (stamp) ((unsigned*)p.wc)[3] = (unsigned)gtimer();
+        }
+#endif
         if (p.rpe) {
             const int e = tile / (p.rpe / 16);
             tl -= e * (p.rpe / 16);
-            wb += (u64)p.ids[row * ISS + e] * p.estride, xb += (u64)e * p.xstride;
+            if constexpr (KEEP && FMT == F4) { const int id = p.ids[row * ISS + e]; wb = w1_from(p, id), to = w1_to(p, id); }
+#ifdef M5_XTAB_ON
+            else {
+                const unsigned pl = ldv((const unsigned*)p.ids + row * ISS + e);   // [swap] behind the wait and past L1: the host may have written the number
+                if constexpr (FMT == F4) if (pl & XL_SKIP) return;   // a lane use (moe_tab.cuh): the processor computes this expert for the row
+                wb += (u64)pl * p.estride;
+            }
+#else
+            else wb += (u64)p.ids[row * ISS + e] * p.estride;
+#endif
+            xb += (u64)e * p.xstride;
         }
         wb += (u64)tl * tc_tile(FMT, nb) + (size_t)wt * CH * (8 * tc_blk(FMT) + tc_sc(FMT));
         const int b0 = wt * CH * 8;
@@ -61,7 +86,7 @@ template <int FMT, int CH, int NW, int EPI, int IN = IN_RAW, bool LATE = false> 
 #if M5_NG == 4                                           // the row ends inside a chunk (WOG_NW): what lies behind it is of another layer, and a NaN times a weight of 0 is a NaN
 #pragma unroll
             for (int k = 0; k < 4; k++) cur.xr[k] = b0 + g < nb ? ((const unsigned*)xb)[((b0 + g) * 32) / 2 + q4 + 4 * k] : 0u;
-#elif M5_NG == 2 || M5_NG == 3
+#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3
             static_assert(GOR % 256 == 0);
 #pragma unroll
             for (int k = 0; k < 4; k++) cur.xr[k] = ((const unsigned*)xb)[((b0 + g) * 32) / 2 + q4 + 4 * k];
@@ -89,6 +114,12 @@ template <int FMT, int CH, int NW, int EPI, int IN = IN_RAW, bool LATE = false> 
         float r0 = 0.f, r1 = 0.f;   // rows g and g + 8
 #pragma unroll 1
         for (int c = 0; c < CH; c++) {
+            if constexpr (KEEP && FMT == F4) if (to) {       // in front of the products: behind them the weights would stay in registers for it
+                char* cp = (char*)wb + to + c * (8 * tc_blk(FMT) + tc_sc(FMT));
+#pragma unroll
+                for (int b = 0; b < 8; b++) ((uint2*)(cp + b * 256))[lane] = make_uint2(cur.v[b][0].x, cur.v[b][0].y);
+                ((unsigned*)(cp + 8 * tc_blk(FMT)))[lane] = cur.sc;
+            }
             unsigned xh[4];
             float sx = 0.f;
             if (IN == IN_HEAD) {   // one head per 64 values: the input of block g, the output column pair q4
@@ -107,6 +138,15 @@ template <int FMT, int CH, int NW, int EPI, int IN = IN_RAW, bool LATE = false> 
                     if (IN != IN_RAW) v[2 * k] *= rs, v[2 * k + 1] *= rs;
                     if (IN == IN_LN) v[2 * k] = fmaf((v[2 * k] - ra) * rb, lo(cur.lw[k]), lo(cur.lb[k])), v[2 * k + 1] = fmaf((v[2 * k + 1] - ra) * rb, hi(cur.lw[k]), hi(cur.lb[k]));
                 }
+                // (the grid's arm is a branch of its own at compile time: the other builds keep the text they had, and so their machine code)
+                if constexpr (GRID14 && FMT == F4) {      // the routed experts' latents on the fine grid (step_gemv.cuh); the four lanes of a quad hold one block of 32 values
+                    float m = fmaxf(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))), fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7]))));
+                    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+                    m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+                    const float g14 = grid14(m);
+#pragma unroll
+                    for (int k = 0; k < 8; k++) v[k] = on14(v[k], g14);
+                } else
                 if (FMT == F8 && p.fq) {   // the four lanes of a quad hold one block of 32 values
                     float m = fmaxf(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))), fmaxf(fmaxf(fabsf(v[4]), fabsf(v[5])), fmaxf(fabsf(v[6]), fabsf(v[7]))));
                     m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));

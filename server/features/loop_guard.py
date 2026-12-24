@@ -46,6 +46,8 @@ import collections
 import json
 import re
 
+from core.history import once
+
 WS = re.compile(r"\s+")
 DIGITS = re.compile(r"\d+")
 TOKENS = re.compile(r"\w+|[^\w\s]")  # words and single punctuation marks: compact JSON has no whitespace to split on
@@ -145,23 +147,30 @@ def turns_of(messages, window=None):
         if m.get("role") != "assistant":
             i += 1
             continue
-        sig, call = _reply_sig(m)
-        j, res, human, unknown = i + 1, [], False, False
+        j = i + 1
         while j < n and messages[j].get("role") != "assistant":
-            r = messages[j].get("role")
-            if r == "tool":
-                c = messages[j].get("content")
-                res.append(_text(c))
-                unknown = unknown or _has_non_text(c)
-            elif r == "user":
-                if _is_human(_text(messages[j].get("content"))):
-                    human = True  # the human's words are not part of the result: the call's output is
             j += 1
-        raw = " ".join(" | ".join(res).split())
-        key = (len(raw), hash(raw)) if raw and not unknown else None
-        out.append(Turn(sig, call, human, key, collections.Counter(TOKENS.findall(sig)) if key and not call else None))
+        out.append(once(m, "turn", lambda: _turn(m, messages[i + 1:j]), messages[i + 1:j]))
         i = j
     return out
+
+
+def _turn(m, behind):
+    """behind: the messages between this reply and the next one"""
+    sig, call = _reply_sig(m)
+    res, human, unknown = [], False, False
+    for x in behind:
+        r = x.get("role")
+        if r == "tool":
+            c = x.get("content")
+            res.append(_text(c))
+            unknown = unknown or _has_non_text(c)
+        elif r == "user":
+            if _is_human(_text(x.get("content"))):
+                human = True  # the human's words are not part of the result: the call's output is
+    raw = " ".join(" | ".join(res).split())
+    key = (len(raw), hash(raw)) if raw and not unknown else None
+    return Turn(sig, call, human, key, collections.Counter(TOKENS.findall(sig)) if key and not call else None)
 
 
 def _same_turn(x, y, near, min_chars):

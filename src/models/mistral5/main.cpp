@@ -30,7 +30,8 @@ static const char* USAGE =
     "  --prompt-len N   use only the first N ids of every file\n"
     "  --chunk N     rows of a prefill chunk (default 8192); 0: the prompt goes in token by token\n"
     "  --pf-bench    rates of the prefill GEMMs and the links alone; --pf-profile: stage table of the prefill\n"
-    "  --pf-pieces N,N..  the prompt in pieces: what comes before, then pieces of N tokens, each timed alone, a line each; with --pf-profile a stage table of each; --gen after that\n"
+    "  --pf-pieces N,N..  the prompt in pieces: what comes before, then pieces of N tokens, each timed alone, a line each; with --pf-profile a stage table of each; --gen after that;\n"
+    "                --pf-reply N: N tokens are written behind the history first (a turn of a conversation that has replied before)\n"
     "  --pf-runs N   prefill the prompts N times (warm cards); the last time counts\n"
     "  --pf-turns H,N,X...  chunks of 604 to 8,014 tokens behind H tokens of history (the text of --ids, repeated), N times for every form X of the exchanges (M5_PF_X) in turn (test only)\n"
     "  --check-paths  state and last row after the prompt: prefill against token by token\n"
@@ -39,7 +40,7 @@ static const char* USAGE =
     "  --check-multi N  prompts of --ids through prefill_multi in pieces of N..3N tokens against each alone, also with a NaN in one (test)\n"
     "  --check-cuts N  the state after the prompts of --ids, from token N on (1003; every next one 71 further) behind a reply: the same bits for every budget, in one or two lanes, alone or beside\n"
     "                each other; above 16384 with --ctx for all of them together (test)\n"
-    "  --fault KIND  provoke a fault and check how it ends (test only): late, nan, stop, stall, dstall, graph, leak (step_fault.cuh)\n"
+    "  --fault KIND  provoke a fault and check how it ends (test only): late, nan, stop, stall, dstall, graph, chunk, leak (step_fault.cuh)\n"
     "  --taps JOBS DIR   write the inputs of the offline drafter tests (test only, step_taps.cuh)\n"
     "  --profile     stage table of the last 4 steps (m5_run_prof only)\n"
     "  --rows N[,N..]  speed of a step with N rows of one sequence: the text goes on after --prompt-len, N tokens a step, all accepted (--gen: steps of each N)\n"
@@ -52,6 +53,7 @@ static const char* USAGE =
     "  --mtp-basis weights|full|FILE   the draft head: on 512 directions derived from the weights (default), the full one, or directions from a file (m5_draft.py basis); --draft-log FILE: depth, right or wrong, probability of every draft\n"
     "  --temp T --top-p P --top-k K --min-p P --seed S   sampling, with --mtp and --ids or --jobs, or with --batch or --rows (default: greedy); --check-sample N: the sampler against the rule on the host, N draws a case (test only)\n"
     "  --check-mtp N   N tokens with drafts against plain steps: text, state, stops, NaN (test only)\n"
+    "  --plan-arms N:1,0,1,0   with --batch and --mtp: the choice of rows and drafts of batches and that of 2.6.2 (0) in turn; at most N of the prompts at once, each to its end (test only)\n"
     "  --mtp-dump NP,N,DEPTH[,pf] FILE   drafter passes over the text of --ids, for m5_draft.py check (test only, step_mtp_check.cuh)\n"
     "  --draft-tables JOBS DIR   what the drafter knows at every token of sampled replies, for m5_draft_replay.py (test only, step_mtp_check.cuh)\n"
     "  --check-rows N  steps with 2 .. N rows against one row at a time, bit by bit (test only, step_rows_check.cuh)\n"
@@ -60,6 +62,7 @@ static const char* USAGE =
     "  --churn N     the prompts of --ids, of any lengths, join and leave at random, at most N at once: pauses, texts as alone; --cold: graphs are captured on first use\n"
     "  --check-batch  what batches keep apart: MTP cache, reuse of a sequence, full context, NaN flags, tags of the passes (test only, step_batch_check.cuh)\n"
     "  --max-rows N  with --batch, --churn and --check-batch: most rows of a step (default 32)\n"
+    "  --pass-bench ARMS  forms of the draft passes in turn, arms = M5_PASS_FORM (0,3); --convs C --prompt-len N --gen ROUNDS --blocks K; --pass-bits: drafts and texts of every arm against the first (test only)\n"
     "  --state-hash  hashes of every sequence's state after the prompts and at the end; --watch-weights: are the weights on the cards still the same at the end? (test only: a weak memory cell)\n"
     "  --no-fp8      leave the activations unrounded (test only); --topk K: rows the indexer selects (test only)\n"
     "  --steer FILE[:SCALE]   every conversation with this steering vector (GGUF and its .json, as QE_STEER); --steer-mode add|project, --steer-layers LO,HI: not those of the .json;\n"
@@ -231,6 +234,45 @@ static bool run_jobs(m5::Engine& e, const m5::Config& cfg, const std::string& fi
 // at most 8 conversations (with 16 a 17th row does not pay:, Planner)
 static bool drafts_ok(const m5::BatchStats& s, int most, int rows) { return s.drafts ? 2 * s.held >= s.drafts : most > 8 || 2 * most > rows; }
 
+// --plan-arms N:1,0,..: the planner of batches (1) and that of 2.6.2 (0) in turn. At most N of the prompts at once, each to its end token or `gen` tokens, then the next one joins; the clock runs from the 60th token a conversation on (the same place in the texts for every setting) while N are live
+static bool run_arms(const m5::Config& cfg, const std::vector<std::vector<int>>& prompts, int gen, const m5::Sampling& smp, const std::string& arms) {
+    const int n = (int)prompts.size(), most = atoi(arms.c_str());
+    if (arms.find(':') == std::string::npos || most < 1 || most > n) throw std::runtime_error("--plan-arms N:A,B,.. with at least N prompts");
+    m5::Engine e(cfg);
+    choose_all(e, cfg);
+    std::vector<std::vector<int>> ref;
+    bool ok = true;
+    std::istringstream is(arms.substr(arms.find(':') + 1));
+    for (std::string a; std::getline(is, a, ',');) {
+        e.prefill_prompts(prompts);
+        e.batch_plan(atoi(a.c_str()));
+        std::vector<std::vector<int>> txt(n);
+        int next = 0, live = 0, rounds = 0, given = 0;
+        bool on = false;
+        m5::BatchStats s{};
+        for (;;) {
+            for (; live < most && next < n; next++, live++) {
+                if (smp.temp > 0) { m5::Sampling q = smp; q.seed += next; e.sampling(next, q); }
+                e.lookup(next, prompts[next].data(), (int)prompts[next].size(), true), e.batch_add(next, prompts[next].back(), gen, 2);
+            }
+            if (live < most && !s.steps) s = e.batch_stats();
+            if (!live) break;
+            for (auto& o : e.batch_step(cfg.mtp)) txt[o.seq].insert(txt[o.seq].end(), o.toks.begin(), o.toks.end()), live -= o.end, given += (int)o.toks.size();
+            if (!on && ++rounds >= 8 && given >= 60 * most) e.batch_stats(true), on = true;
+        }
+        if (ref.empty()) ref = txt;
+        int same = 0; size_t all = 0;
+        for (int r = 0; r < n; r++) same += txt[r] == ref[r], all += txt[r].size();
+        ok &= same == n;
+        const double st = std::max(s.steps, 1LL);
+        printf("plan %s, %d of %d conversations at once: %.1f tok/s, %.3f ms a round, %.3f tokens a step, %.2f rows on %.2f places, drafts %.2f in a step, %.0f %% right, %.2f passes, %.2f fills, copies %lld of %lld, %lld tokens of %zu; same text in %d of %d\n", a.c_str(), most, n, s.tokens / s.secs, s.secs * 1e3 / st,
+               s.tokens / st / most, s.rows / st, s.places / st, s.drafts / st / most, 100. * s.held / std::max(s.drafts, 1LL), s.passes / st, s.fills / st, s.lk_held, s.lk_drafts, s.tokens, all, same, n);
+        printf("  %s\n", e.batch_costs().c_str());
+        fflush(stdout);
+    }
+    return ok;
+}
+
 // Every prompt alone in an engine for one conversation, then all of them together: speed, and whether every text is the same
 static bool run_batch(const m5::Config& cfg, const std::vector<std::vector<int>>& prompts, int gen, bool watch, const m5::Sampling& smp) {
     const int n = (int)prompts.size();
@@ -296,6 +338,92 @@ static bool run_batch(const m5::Config& cfg, const std::vector<std::vector<int>>
     }
     const bool mem = !watch || e.weight_watch(true);
     return ok && mem;
+}
+
+// --pass-bench ARMS: the forms of the draft passes (M5_PASS_FORM, e.g. 0,3) in turn in one process on conversations that write together (batch_step), or on one (round).
+// Speed: one prefill, then `blocks` times every arm for `gen` rounds on the text as it goes on. --pass-bits: every arm from the same prompts; texts and every draft (sequence, position, depth)
+// against the first arm's. Times of the passes by kind and rows: M5_PASS_STAMP=1 adds the card's own
+static bool run_pass_bench(const m5::Config& cfg, const std::vector<std::vector<int>>& prompts, int gen, const m5::Sampling& smp, const std::string& arms, int blocks, bool bits, bool prof) {
+    struct Arm { int form; std::string name; m5::BatchStats st{}; m5::SpecStats ss{}; std::string pass; std::vector<std::vector<int>> txt; std::map<std::array<int, 3>, std::pair<int, int>> dr; };
+    std::vector<Arm> A;
+    {
+        std::stringstream ss(arms);
+        for (std::string t; std::getline(ss, t, ',');) { Arm a{}; a.name = t; if (sscanf(t.c_str(), "%d", &a.form) < 1) throw std::runtime_error("--pass-bench: arms as numbers, the bits of M5_PASS_FORM"); A.push_back(a); }
+    }
+    const int n = (int)prompts.size();
+    const bool sampled = smp.temp > 0;
+    m5::Engine e(cfg);
+    choose_all(e, cfg);
+    fputs(e.vram().c_str(), stdout);
+    std::vector<m5::Gen> g(1);
+    auto start = [&] {
+        e.prefill_prompts(prompts);
+        for (int r = 0; r < n; r++) {
+            if (sampled) { m5::Sampling s = smp; s.seed += r; e.sampling(r, s); }
+            e.lookup(r, prompts[r].data(), (int)prompts[r].size(), cfg.lookup != 0);
+            if (n > 1) e.batch_add(r, prompts[r].back(), 1 << 30);
+        }
+        if (n == 1) g[0] = m5::Gen{}, g[0].seq = 0, g[0].tok = prompts[0].back(), g[0].left = 1 << 30, g[0].o.depth = cfg.mtp;
+    };
+    std::vector<std::array<int, 5>> log;
+    auto rounds = [&](Arm& a, int k, bool keep) {
+        e.pass_set(a.form);
+        if (keep) a.txt.resize(n);
+        for (int i = 0; i < k; i++) {
+            if (n > 1) { for (auto& o : e.batch_step(cfg.mtp)) if (keep) a.txt[o.seq].insert(a.txt[o.seq].end(), o.toks.begin(), o.toks.end()); }
+            else { e.round(g[0]); if (keep) a.txt[0].insert(a.txt[0].end(), g[0].out.begin(), g[0].out.end()); g[0].out.clear(); }
+        }
+    };
+    auto add = [](m5::BatchStats& x, const m5::BatchStats& y) { x.steps += y.steps, x.rows += y.rows, x.places += y.places, x.tokens += y.tokens, x.drafts += y.drafts, x.held += y.held, x.passes += y.passes, x.fills += y.fills, x.secs += y.secs; };
+    if (!bits) {
+        start();
+        for (Arm& a : A) rounds(a, 12, false);                 // graphs of every form
+        std::vector<double> secs(A.size(), 0.);
+        std::vector<long long> tok(A.size(), 0), steps(A.size(), 0), rws(A.size(), 0), pss(A.size(), 0);
+        for (int b = 0; b < blocks; b++)
+            for (size_t i = 0; i < A.size(); i++) {
+                e.batch_stats(true), e.pass_stats(true);
+                const m5::SpecStats was = g[0].st;
+                const auto t0 = std::chrono::steady_clock::now();
+                rounds(A[i], gen, false);
+                secs[i] += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                if (n > 1) add(A[i].st, e.batch_stats());
+                else tok[i] += g[0].st.tokens - was.tokens, steps[i] += g[0].st.steps - was.steps, rws[i] += g[0].st.rows - was.rows, pss[i] += g[0].st.passes - was.passes;
+                if (b + 1 == blocks) A[i].pass = e.pass_stats();
+            }
+        printf("pass bench: %d conversations behind %zu tokens, %d x %d rounds an arm in turn, %s, drafts up to %d\n", n, prompts[0].size(), blocks, gen, sampled ? "sampled" : "greedy", cfg.mtp);
+        printf("%-8s %9s %9s %9s %9s %9s %9s %9s\n", "arm", "tok/s", "ms/round", "tok/step", "rows/step", "passes", "fills", "right %");
+        for (size_t i = 0; i < A.size(); i++) {
+            const m5::BatchStats& s = A[i].st;
+            if (n > 1) printf("%-8s %9.1f %9.4f %9.3f %9.3f %9.3f %9.3f %9.1f\n", A[i].name.c_str(), s.tokens / secs[i], secs[i] * 1e3 / s.steps, (double)s.tokens / s.steps, (double)s.rows / s.steps, (double)s.passes / s.steps, (double)s.fills / s.steps, s.drafts ? 100. * s.held / s.drafts : 0.);
+            else printf("%-8s %9.1f %9.4f %9.3f %9.3f %9.3f %9s %9s\n", A[i].name.c_str(), tok[i] / secs[i], secs[i] * 1e3 / steps[i], (double)tok[i] / steps[i], (double)rws[i] / steps[i], (double)pss[i] / steps[i], "-", "-");
+        }
+        for (Arm& a : A) printf("arm %s, last block. %s", a.name.c_str(), a.pass.c_str());
+        printf("%s\n", e.batch_costs().c_str());
+        if (prof && n > 1) for (int i = 0; i < 200; i++) { e.batch_stats(true); rounds(A.back(), 1, false); if (e.batch_stats().passes) break; }   // the tables end on a full pass
+        if (prof) e.profile_passes();
+        return true;
+    }
+    bool ok = true;
+    for (size_t i = 0; i < A.size(); i++) {
+        log.clear();
+        e.pass_log(&log);
+        start();
+        rounds(A[i], gen, true);
+        e.pass_log(nullptr);
+        for (auto& d : log) A[i].dr[{d[0], d[1], d[2]}] = {d[3], d[4]};
+        if (n == 1) A[i].txt.resize(1);
+        size_t both = 0, same = 0, least = ~(size_t)0; int text = 0;
+        for (auto& [k, v] : A[i].dr) if (auto it = A[0].dr.find(k); it != A[0].dr.end()) both++, same += it->second == v;
+        for (int r = 0; r < n; r++) {
+            const size_t m = std::min(A[i].txt[r].size(), A[0].txt[r].size());
+            least = std::min(least, m);
+            text += std::equal(A[i].txt[r].begin(), A[i].txt[r].begin() + m, A[0].txt[r].begin());
+        }
+        printf("pass bits, arm %s against %s: %zu drafts, %zu at a place both have, same token and probability in %zu of %zu; same text in %d of %d conversations (at least %zu tokens each)\n", A[i].name.c_str(), A[0].name.c_str(), A[i].dr.size(), both, same, both, text, n, least);
+        ok &= same == both && text == n && both > 0 && least > 0;
+    }
+    return ok;
 }
 
 // Conversations of any lengths that join and leave between steps, against every one alone: texts, pauses. Every text is alone first (an engine for one conversation)
@@ -370,16 +498,19 @@ int main(int argc, char** argv) try {
     bool plain = true;
     std::string idsf, ref;
     std::string tf, tftag;
-    std::string dlog, dtab;
+    std::string dlog, dtab, arms;
     std::vector<m5::DraftLog> dl;
     std::vector<int> split, turns, pieces;
+    int pfreply = 0;                                         // --pf-reply: tokens written behind the history, in front of the pieces
     int cmtp = 0, gen = 128, plen = 0, pfn = 1, crows = 0, brows = 0, convs = 1;
     bool several = false;
     std::vector<int> brl;                                  // --rows
     std::string tok;
     std::string sfile, slay;                               // --steer
     int smode = -1; bool csteer = false;
-    int churn = 0, mrows = 32, cmulti = 0, ccuts = 0;
+    int churn = 0, mrows = 32, cmulti = 0, ccuts = 0, pblocks = 3;
+    std::string parms;                                     // --pass-bench
+    bool pbits = false;
     bool unsure = false, cbatch = false, batch = false, watch = false, shash = false, pfb = false, paths = false, pfp = false, sel = false, iso = false, prof = false, eos = false;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
@@ -402,6 +533,7 @@ int main(int argc, char** argv) try {
         else if (a == "--prompt-len") plen = atoi(val().c_str());
         else if (a == "--chunk") cfg.chunk = atoi(val().c_str());
         else if (a == "--pf-bench") pfb = true;
+        else if (a == "--pf-reply") pfreply = atoi(val().c_str());
         else if (a == "--pf-pieces") { cfg.rows = std::max(cfg.rows, 2); std::stringstream ss(val()); for (std::string f; std::getline(ss, f, ',');) pieces.push_back(atoi(f.c_str())); }
         else if (a == "--pf-turns") { std::stringstream ss(val()); for (std::string f; std::getline(ss, f, ',');) turns.push_back(atoi(f.c_str())); }
         else if (a == "--pf-runs") pfn = atoi(val().c_str());
@@ -441,6 +573,7 @@ int main(int argc, char** argv) try {
         else if (a == "--check-mtp") cmtp = atoi(val().c_str());
         else if (a == "--mtp-dump") mdump = val(), mfile = val();
         else if (a == "--taps") taps = val(), tapdir = val();
+        else if (a == "--plan-arms") arms = val();
         else if (a == "--draft-tables") dtab = val(), tapdir = val();
         else if (a == "--state-hash") shash = true;
         else if (a == "--batch") batch = true;
@@ -449,6 +582,9 @@ int main(int argc, char** argv) try {
         else if (a == "--check-cuts") ccuts = atoi(val().c_str());
         else if (a == "--churn") churn = atoi(val().c_str());
         else if (a == "--max-rows") mrows = atoi(val().c_str());
+        else if (a == "--pass-bench") parms = val();
+        else if (a == "--pass-bits") pbits = true;
+        else if (a == "--blocks") pblocks = atoi(val().c_str());
         else if (a == "--cold") cfg.warm = false;
         else if (a == "--watch-weights") watch = true;
         else if (a == "--iso") iso = true;
@@ -491,6 +627,13 @@ int main(int argc, char** argv) try {
         }
         if (csteer) prompts.assign(2, prompts.at(0)), cfg.rows = 2;
         const int shift = 977;                                 // --convs: conversation c reads the text from token 977 c on
+        if (!parms.empty() && convs > 1) {                     // conversation c reads the text from token 977 c on, as below
+            const size_t n = prompts.at(0).size();
+            if (text.empty()) text = read_ids(ids);
+            if (text.size() < n + (size_t)(convs - 1) * shift) throw std::runtime_error("--convs: the text is too short");
+            prompts.clear();
+            for (int c = 0; c < convs; c++) prompts.emplace_back(text.begin() + c * shift, text.begin() + c * shift + n);
+        }
         if (brows && convs > 1) {
             cfg.warm = false;
             const size_t n = prompts.at(0).size(), used = n + (size_t)(convs - 1) * shift + (size_t)gen * std::accumulate(brl.begin(), brl.end(), 0) / convs + 1;
@@ -501,7 +644,7 @@ int main(int argc, char** argv) try {
         cfg.seqs = (int)prompts.size();
         if (crows) cfg.rows = crows;
         if (brows) cfg.rows = std::max(brows, 2);
-        if (batch || churn || cbatch || cmulti || ccuts) cfg.rows = mrows;
+        if (batch || churn || cbatch || cmulti || ccuts || !parms.empty()) cfg.rows = mrows;
         for (auto& p : prompts) cfg.ctx = std::max(cfg.ctx, (int)p.size() + gen * std::max(brows ? std::accumulate(brl.begin(), brl.end(), 0) : 1, 1));
     }
     if (fault == "leak") {   // a start that fails for lack of memory has to give everything back
@@ -512,7 +655,9 @@ int main(int argc, char** argv) try {
         if (fits) throw std::runtime_error("the oversized configuration fitted, nothing tested");
     }
     if (churn) return run_churn(cfg, prompts, gen, churn, watch) ? 0 : 1;
+    if (batch && !arms.empty()) return run_arms(cfg, prompts, gen, smp, arms) ? 0 : 1;
     if (batch) return run_batch(cfg, prompts, gen, watch, smp) ? 0 : 1;
+    if (!parms.empty()) return run_pass_bench(cfg, prompts, gen, smp, parms, pblocks, pbits, prof) ? 0 : 1;
     cfg.taps = !taps.empty();
     m5::Engine e(cfg);
     choose_all(e, cfg);
@@ -576,6 +721,7 @@ int main(int argc, char** argv) try {
             printf("steps of %d rows (%d conversations) after %d: %.4f ms per step, median %.4f, fastest tenth %.4f, GDP %s, %d launches, %.0f experts in the last block; argmax = next token of the text in %d of %d rows\n", R, convs, at, sum / t.size(), t[t.size() / 2], t[t.size() / 10], cfg.gdp8 ? "int8" : "bf16", e.launches(), e.step_experts(), same, gen * R);
         }
         fputs(e.vram().c_str(), stdout);
+        if (shash) e.state_hash();
         if (prof) e.profile();
         return 0;
     }
@@ -587,6 +733,13 @@ int main(int argc, char** argv) try {
         e.begin(0);
         const double t0 = e.prefill_more(0, x.data(), at, x[at]);
         printf("history %d tokens in %.1f ms\n", at, t0 * 1e3);
+        if (pfreply > 0) {                                   // a reply behind the history (plain steps, or with drafts if --mtp is set): what the conversation has written lies on the card at its next turn
+            const auto r0 = std::chrono::steady_clock::now();
+            int n = 0;
+            if (cfg.mtp) { m5::SpecOpt o; o.tok = x[at]; n = (int)e.generate(0, pfreply, o).size(); }
+            else for (int t = x[at]; n < pfreply; n++) t = e.step({{0, e.next_pos(0), t}})[0], e.commit({{0, 1}});
+            printf("reply of %d tokens behind it: %.1f ms\n", n, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count());
+        }
         for (int k : pieces) {
             e.prefill_profile(pfp);
             const double t = e.prefill_more(0, x.data() + at, k, x[at + k]);

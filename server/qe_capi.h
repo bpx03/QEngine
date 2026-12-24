@@ -49,6 +49,7 @@ int qe_vocab(void* e);                       // logits width (248320); else conf
 int qe_num_slots(void* e);                   // default 1; > 1 requires tiers 2 + 3
 long long qe_pool_tokens(void* e);           // KV pool size in tokens, all slots together; default max_context
 int qe_ahead_tokens(void* e);                // tokens a slot can hold queued beyond those the server took (Mistral 5: 55); default 0 (the server's lockstep margin before a forced close stays 64)
+int qe_step_tokens(void* e);                 // the most tokens one step brings, if more than 32 (Glimmer: 64): the server holds the limit so far before a forced close
 int qe_kv_in_ram(void* e);                   // 1: the KV cache lives in host RAM (Flash-Next FLASH_KV=ram); default 0 (VRAM)
 int qe_host_mem_info(void* e, char* buf, int n);  // the host-RAM plan at boot as JSON (/api/stats host_memory); -1: too small
 int qe_can_admit(void* e, int n);            // a new n-token sequence fits now; default: a free slot and n <= max_context
@@ -66,18 +67,21 @@ int qe_num_parked(void* e);
 void qe_set_limit(void* e, int slot, int tokens);  // reply ends after `tokens` more tokens: verify only drafts that fit
 double qe_warmup(void* e, int modes);        // pre-build graphs (bit0 greedy, bit1 sampling); seconds
 void qe_reset(void* e);                      // forget all cached prefixes
+void qe_end(void* e);                        // optional: the last call before the process ends without qe_destroy; large host memory goes back
 void qe_set_lookahead(void* e, int on);      // 0 while another prompt's chunks interleave (no step queued ahead)
 // the server's vision encoder launches between engine jobs (1 take, 0 give back the driver gate; Flash-Next, 27B): with
 // --vision CUDA module loading is LAZY and a first launch can synchronize the context while collectives spin
 int qe_drv_gate(int on);
 
 // ======================================================= TIER 2 "chunked": prefill in chunks (all or none)
-// start_begin returns the slot (< 0: no room); then prefill_more[_slot] until it returns 1, then
+// start_begin returns the slot (< 0: no room, or a reason: StartRefused in engine.py; -6: again in a moment); then prefill_more[_slot] until it returns 1, then
 // start_finish[_slot] returns the first token (qe_last_reused / qe_last_slot updated). Up to 2
 // prompts in flight; the _slot variants address one of them, the plain ones the newest.
 // img/img_rows/rope3/delta: image rows (vision), NULL/0 for text.
 int qe_start_begin(void* e, const int* ids, int n, int k, unsigned long long affinity, int hint,
                    const void* img, int img_rows, const int* rope3, int delta);
+// prefill_more: 1 done, 0 not yet, -3 the vision tower failed while the prompt waited for its image rows (tier 9b: the server releases
+// the slot and answers 503); any other value < 0 ends the request with an engine error
 int qe_prefill_more(void* e, int budget);
 int qe_start_finish(void* e);
 int qe_prefill_more_slot(void* e, int slot, int budget);
@@ -87,7 +91,9 @@ int qe_prefill_pos(void* e, int slot);  // prompt rows prefilled so far, -1 if n
 int qe_prefill_piped(void* e, int slot);  // optional: 1 while a pipeline (D3) runs the slot's prompt with no TP work: steps may run ahead beside it
 // several prompts in flight in one batch (batched prefill; Flash-Next): rows of the prompts on slots[] (priority order)
 // up to budget rows; done[i] = 1: prompt i complete (start_finish_slot next). Returns the prompts that got rows, 0: no
-// shared batch (the caller prefills them one by one)
+// shared batch (the caller prefills them one by one). done[i] < 0: prompt i failed, the codes and the reason as for qe_prefill_more_slot; the
+// server ends it alone, the others go on, whatever the call returns. A prompt that still waits for its image rows (tier 9b) gets no rows
+// (done 0) and does not stop the others; when it is slots[0] the call returns 0, and qe_prefill_more_slot waits for it
 int qe_prefill_multi(void* e, const int* slots, int n, int budget, int* done);
 int qe_prefill_multi_caps(void* e, const int* slots, int nslots, int budget, int* done, const int* caps);  // caps[i] > 0: at most that many rows of prompt i (whole 512-row chunks)
 int qe_conv_list(void* e, long long* out, int max);  // known conversations, LRU first: id, tokens, slot (-1 archive), idle ms, tick, generating
@@ -176,6 +182,35 @@ int qe_logits_top(void* e, int slot, int row, int* ids, float* vals, double* lse
 // ======================================================= TIER 9 "vision" (+ qe_start_begin)
 int qe_start_mm(void* e, const int* ids, int n, int k, unsigned long long affinity, int hint,
                 const void* img, int img_rows, const int* rope3, int delta);
+
+// TIER 9b "tower" (+ TIER 2; [gl15-srv-img]): the engine has the vision tower and takes pixels. Any thread but qe_start_vision.
+// qe_vision_init: once, before the first image; max_tokens: most positions of one image. 1 = ready (nothing is loaded yet), 0 = the
+// checkpoint has no tower. qe_vision_tokens: positions of a w x h image under that limit, 0: an unusable size.
+int qe_vision_init(void* e, int max_tokens);
+int qe_vision_tokens(void* e, int w, int h);
+// n decoded images (RGB, no padding, read until the call returns), key[2 * i], key[2 * i + 1]: 128 bits of the content of image i,
+// never 0, 0. Returns a job (>= 0) after the resize on the CPU; the engine computes the rows between its steps. rgb, w, h NULL: from the engine's cache
+// alone, by key; -1 when one of them is not there (the server hands new images over one by one, holds each, then asks for all of the
+// request by key: that job is the prompt's). -2: an unusable image. -3: no host memory, or the tower
+// could not be read (the server answers 503; the engine tries again with a later image).
+int qe_vision_submit(void* e, int n, const char* const* rgb, const int* w, const int* h, const unsigned long long* key);
+// Video (optional; both or none): two frames of it are one image of a job, "Time: 0.0s" and separators stand between them in the prompt. qe_video_tokens: positions
+// of a pair of w x h frames, at most 256. qe_video_submit: n pairs, rgb[2 * i], rgb[2 * i + 1], all w x h, keys and returns as qe_vision_submit; the job
+// of a prompt is then taken by key, images and pairs in the prompt's order.
+int qe_video_tokens(void* e, int w, int h);
+int qe_video_submit(void* e, int n, const char* const* rgb, int w, int h, const unsigned long long* key);
+// qe_vision_work (optional; the scheduler's thread): the server calls it between its steps and while it is idle. 1: images wait for the tower or are in it (it got
+// a slice of time, as inside qe_prefill_more: so a video is computed while its later frames are still decoded); 0: nothing to do.
+// qe_vision_read (optional; any thread): the tower's weights behind the start. Called some times a second with go = 1 while nobody asks for anything, else 0: a piece
+// of the weights is read only after a call with 1. Returns 1 when no more calls are needed (read, failed, or the host has no memory to spare: the first image reads them).
+int qe_vision_work(void* e);
+int qe_vision_read(void* e, int go);
+// qe_start_begin for a prompt with images: the i-th run of ids >= 1 << 30 is image i of the job, qe_vision_tokens long (else -1). The ids
+// of a run come from the content, so prefixes are matched as text. The prompt waits for its rows inside qe_prefill_more.
+int qe_start_vision(void* e, const int* ids, int n, int k, unsigned long long affinity, int hint, int job);
+// The request is over (the job may have started several prompts: a refused start, a retry). Its rows may leave the cache once no prompt
+// reads them.
+void qe_vision_release(void* e, int job);
 
 // ======================================================= TIER 10 "steering": activation steering (each optional)
 // Vectors are loaded at qe_create (QE_STEER=<file.gguf>, QE_STEER_DIR=<dir>, QE_STEER_DEFAULT=<name>).

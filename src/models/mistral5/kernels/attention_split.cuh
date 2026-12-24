@@ -14,7 +14,7 @@ constexpr int QAS = 16 * 256;                            // queries of all heads
 #if M5_NG == 3
 DI int nhq(int g) { return g ? 5 : 6; }                  // NHQ, NHQ0 on the card
 DI int nhq0(int g) { return g ? 5 * g + 1 : 0; }
-#elif M5_NG == 2 || M5_NG == 4
+#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 4
 static_assert(sp_equal(NHQ));
 DI int nhq(int) { return HEADM; }
 DI int nhq0(int g) { return HEADM * g; }
@@ -47,6 +47,8 @@ struct QAll {                                            // queries [row][YS] of
 #elif M5_NG == 2
         uint4 x[1];
         poll1(x[0], e.rd + hx_at(row, 0, 0, h, w), [&](const uint4& z) { return (z.w >> 24) == tag; });
+#elif M5_NG == 1                                         // no peer: the card's own 16 heads, rounded as the words that travel on more cards
+        uint4 x[1] = {};
 #endif
 #pragma unroll
         for (int k = 0; k < NG; k++) {
@@ -60,7 +62,7 @@ struct QAll {                                            // queries [row][YS] of
 };
 // the peers' scores into the row's list: a thread per word of three, dealt out over the rows that need a selection
 template <int SP = 1> struct ScIn {
-    const char* rd[NG - 1]; int turn[NG - 1]; float* sc; const Ctl* ctl; const unsigned* cnt; u64 rstr; int cap, topk, idx, r0, nr, nblk;   // rows r0 .. r0 + nr - 1
+    const char* rd[NPY]; int turn[NPY]; float* sc; const Ctl* ctl; const unsigned* cnt; u64 rstr; int cap, topk, idx, r0, nr, nblk;   // rows r0 .. r0 + nr - 1
     static constexpr int RU = MAXR;
     static int blocks(int rows, int words, int T) { return min((int)(((long long)rows * words + T - 1) / T), 164); }   // words: of a row at most (split_words)
     DI int words(int row, int k) const { const int n = (int)ctl->pos[row] + 1; return n > topk ? (at_held<SP>(turn[k], n) + 7) / 8 * 3 : 0; }
@@ -77,11 +79,14 @@ template <int SP = 1> struct ScIn {
         int at = 0, row = r0, a = words(r0, 0), n = a;
         for (int i = blk * blockDim.x + threadIdx.x;; i += nblk * blockDim.x) {
             while (row < r0 + nr && i >= at + n) { at += n, row++; if (row < r0 + nr) a = words(row, 0), n = a; }
+#elif M5_NG == 1                                         // no peer sends scores: the job is never launched, and would return at once
+        int at = 0, row = r0 + nr, a = 0;
+        for (int i = blk * blockDim.x + threadIdx.x;; i += nblk * blockDim.x) {
 #endif
             if (row >= r0 + nr) return;
 #if M5_NG == 4
             const int k = (i - at >= a) + (i - at >= b), j = i - at - (k == 2 ? b : k ? a : 0), w = j % 3, pos = at_pos<SP>(turn[k], j / 3 * 8) + 3 * w;
-#elif M5_NG == 2 || M5_NG == 3
+#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3
             const int k = i - at >= a, j = i - at - (k ? a : 0), w = j % 3, pos = at_pos<SP>(turn[k], j / 3 * 8) + 3 * w;
 #endif
             const unsigned tag = cnt[row] * 256u + (unsigned)idx + 1u;
@@ -104,7 +109,7 @@ template <int SP = 1> struct ScIn {
 // card beat is not selected. SelectT<1> finds them, CandSend / CandRecv exchange {score, position}, CandMerge puts the lists of the cards together in the order of the positions,
 // SelectT<2> selects from that, CandMap turns its places into positions. The lowest score of each card travels with them, so the keys and the selected rows are those from all scores
 constexpr int PRUNE_CAP = 49152;                         // from this context bucket on
-struct CandP { char* wr[NG - 1]; const char* rd[NG - 1]; int turn, pt[NG - 1]; const float* sc; const int* own; const Ctl* ctl; const unsigned* cnt; u64 rstr; int cap, topk, idx; float* cs; int *cp, *sel; unsigned* g; };   // g: SelP::g
+struct CandP { char* wr[NPY]; const char* rd[NPY]; int turn, pt[NPY]; const float* sc; const int* own; const Ctl* ctl; const unsigned* cnt; u64 rstr; int cap, topk, idx; float* cs; int *cp, *sel; unsigned* g; };   // g: SelP::g
 template <int SP> struct CandSend {
     CandP p;
     static constexpr int NB = 2;
@@ -290,12 +295,12 @@ template <int SP = 1> struct MergeS {                                          /
     AttnSPT<SP> p; HxP e;
     static constexpr int blocks = 16;
     DI void run(int blk, int row, u64* pr) const {
-        struct Sm { float4 sm[2][64]; float f[64], z[64], zs; unsigned in[NG - 1][HXW * 5]; };
+        struct Sm { float4 sm[2][64]; float f[64], z[64], zs; unsigned in[NPY][HXW * 5]; };
         static_assert(sizeof(Sm) <= ATTN_POOL);
         Sm& S = *(Sm*)shared_pool<ATTN_POOL>();
         float4 (&sm)[2][64] = S.sm;
         float (&f)[64] = S.f, (&z)[64] = S.z, &zs = S.zs;
-        unsigned (&in)[NG - 1][HXW * 5] = S.in;
+        unsigned (&in)[NPY][HXW * 5] = S.in;
 #if M5_NG == 3
         const int t = threadIdx.x, r = e.rank, h = (nhq0(r) + nhq(r) + blk) & 15, hg = h < 6 ? 0 : h < 11 ? 1 : 2, j = h - nhq0(hg), K = (p.rows(row) + 31) / 32, i = t & 63, half = t >> 6;
         if (t >= 128) return;
@@ -309,6 +314,11 @@ template <int SP = 1> struct MergeS {                                          /
 #elif M5_NG == 2
         // hg: the card that owns head h, j: its place there; the partials of group h / 4, place jg
         const int t = threadIdx.x, r = e.rank, h = (nhq0(r) + nhq(r) + blk) & 15, hg = h >> 3, j = h & 7, jg = h & 3, K = (p.rows(row) + 31) / 32, i = t & 63, half = t >> 6;
+        if (t >= 128) return;
+        const float4* pt = (const float4*)(p.part + ((size_t)row * NGRP + (h >> 2)) * PTS * 4);
+#elif M5_NG == 1                                         // every head is the card's own: head h, the partials of group h / 4, place jg
+        static_assert(NGRP * 4 == SP_HEADS && HEADM == SP_HEADS && blocks == SP_HEADS);
+        const int t = threadIdx.x, r = e.rank, h = blk, hg = 0, j = h, jg = h & 3, K = (p.rows(row) + 31) / 32, i = t & 63, half = t >> 6;
         if (t >= 128) return;
         const float4* pt = (const float4*)(p.part + ((size_t)row * NGRP + (h >> 2)) * PTS * 4);
 #endif
@@ -357,6 +367,8 @@ template <int SP = 1> struct MergeS {                                          /
 #elif M5_NG == 2
             uint4 x[1];
             poll1(x[0], e.rd + hx_at(row, 1, 0, j, t), [&](const uint4& q) { return (q.w >> 24) == tag; });
+#elif M5_NG == 1                                         // nothing comes in
+            uint4 x[1] = {};
 #endif
 #pragma unroll
             for (int k = 0; k < NG - 1; k++) {
@@ -394,6 +406,13 @@ template <int SP = 1> struct MergeS {                                          /
         float o[4], mx = 0.f;
 #pragma unroll
         for (int k = 0; k < 4; k++) o[k] = (own[k] * c0 + u24(in[0][i * 4 + k]) * c1) * nn, mx = fmaxf(mx, fabsf(o[k]));
+#elif M5_NG == 1                                         // the card's sums are the whole ones: its own largest logit is the reference (factor 1)
+        const float nn = 1.f / zs;
+        const float own[4] = {s.x, s.y, s.z, s.w};
+        float o[4], mx = 0.f;
+#pragma unroll
+        for (int k = 0; k < 4; k++) o[k] = own[k] * nn, mx = fmaxf(mx, fabsf(o[k]));
+        (void)tag, (void)m;
 #endif
         if (!finite_(o[0] + o[1] + o[2] + o[3])) mark_bad((unsigned*)&p.ctl->bad[row], p.where);
         const float gr = fp8_grid(wmax(mx, 8));          // block FP8 over 32 values = 8 lanes

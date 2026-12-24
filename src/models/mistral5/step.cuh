@@ -27,7 +27,7 @@ Engine::Impl::Impl(const Config& x) : Impl(x, nullptr) {
     MCHECK(!cfg.kv_split || !cfg.fp8_act || cfg.topk >= 32 * (NG - 1), "--topk %d: at least %d with the split K/V cache on %d cards", cfg.topk, 32 * (NG - 1), NG);
     MCHECK(cfg.topk >= 1 && cfg.topk <= KSEL, "topk must be 1..%d", KSEL);
     MCHECK(HEADM <= 6 || cfg.kv_split, "a copy of the K/V cache on every card (--kv copy, M5_KV=copy) needs 3 cards or 4: the attention of a card holds at most 6 heads");
-    link = link_pick(NG, H, dev);
+    link = link_pick(NG, H, dev, Prefill::lane_pulls(cfg, pf_owner(), cfg.chunk), Prefill::lane_pulls(cfg, pf_owner(), 600), cfg.prompts_host);   // 600: a turn of an agent
     cudaGetLastError();        // peer access "already enabled" is no error, also not for the next check of this thread
     MCHECK(cfg.ctx <= SEL_NB * 4096, "context of at most %d positions", SEL_NB * 4096);
     int sel = SEL_NB;                                      // the blocks of a selection in a launch of its own that every card holds at once: four per SM, so a card with fewer than 64 SMs lowers the context
@@ -36,6 +36,9 @@ Engine::Impl::Impl(const Config& x) : Impl(x, nullptr) {
         Card k{};
         k.r = r;
         sel = std::min(sel, on_card<Js<Dep<Select>>>(k, 128, true));
+        // (review A M1) one card: the selection's launch in steps of several rows holds 3 blocks an SM (130 to 168 registers), not the 4 of the kernel alone: with 4, a 3090 asked for the
+        // model's full 1,048,576 tokens did not start (246 of 256 blocks fit). 82 SMs: 1,007,616 tokens; 28 SMs: 344,064; the default of 262,144 from 22 SMs on
+        if (ng_pick(true, false, false, false)) { int sms = 0; CU(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev_of(r))); if (const char* t = getenv("M5_TEST_SMS"); t && *t) sms = std::max(1, atoi(t)); sel = std::min(sel, sms * 3); }
     }
     if (cfg.ctx > sel * 4096) fprintf(stderr, "mistral5: WARNING context %d -> %d tokens: the cards hold %d blocks of the selection at once, one per 4,096 tokens\n", cfg.ctx, sel * 4096, sel), cfg.ctx = sel * 4096;
     cfg.ctx = std::max(4096, (cfg.ctx + 4095) / 4096 * 4096);
@@ -64,7 +67,7 @@ Engine::Impl::Impl(const Config& x) : Impl(x, nullptr) {
     }
     par(NG, [&](int r) {
         Card& k = c[r];
-        k.r = r, k.seqs = cfg.seqs, k.rows = cfg.rows, k.ctx = cfg.ctx, k.raw = !cfg.fp8_act, k.split = cfg.kv_split, k.turn = kv_turn(r), k.km = &km, k.hrx = link.host;
+        k.r = r, k.seqs = cfg.seqs, k.rows = cfg.rows, k.ctx = cfg.ctx, k.raw = !cfg.fp8_act, k.split = cfg.kv_split, k.turn = kv_turn(r), k.km = &km, k.hrx = link.host, k.peers = link.peers, k.counts = counts_only(k, cfg);
         k.use();
         CU(cudaDeviceGetAttribute(&k.sm, cudaDevAttrMultiProcessorCount, dev_of(r)));
         if (const char* t = getenv("M5_TEST_SMS"); t && *t) k.sm = std::max(1, atoi(t));   // test only: block counts as on a card with so many SMs; the bits have to stay the same
@@ -76,10 +79,10 @@ Engine::Impl::Impl(const Config& x) : Impl(x, nullptr) {
         k.ss1 = k.mal<float>(R * SSS, true), k.ss2 = k.mal<float>(R * SSS, true), k.ssl = k.mal<float>(R * SSS, true), k.sso = k.mal<float>(R * SSS, true);
         k.y = k.mal<float>(R * YS), k.ydb = k.mal<float>(R * DBS), k.yrd = k.mal<float>(R * RDS + 4, true), k.w2p = k.mal<float>(R * W2S);
         k.pwo = k.mal<float>(R * RS, true), k.psh = k.mal<float>(R * NPS * RS, true), k.pup = k.mal<float>(R * RS, true);   // the all-reduce pads 3,072 to 3,075
-        k.isc = k.mal<float>(R * cfg.ctx, true), k.part = k.mal<float>(R * PTS * 4 * (k.split ? NGRP : 1)), k.ew = k.mal<float>(R * ISS);
+        k.isc = k.counts ? (float*)k.lone<char>(kv_isc_bytes(km, r, (int)R, cfg.ctx), true) : k.mal<float>(R * cfg.ctx, true), k.part = k.mal<float>(R * PTS * 4 * (k.split ? NGRP : 1)), k.ew = k.mal<float>(R * ISS);
         k.x1 = k.mal<bf16>(R * RS, true), k.x2 = k.mal<bf16>(R * RS, true), k.xo = k.mal<bf16>(R * XOS), k.lat = k.mal<bf16>(R * LAT), k.latn = k.mal<bf16>(R * LAT);
         k.a1 = k.mal<bf16>(A1S), k.as = k.mal<bf16>(ASS);   // steps with several rows keep lists instead
-        k.ids = k.mal<int>(R * ISS), k.sel = k.mal<int>((u64)R * KSEL * (M5_CHK + 1)), k.selg = k.mal<unsigned>(R * SEL_G + M5_CHK * 64, true);
+        k.ids = k.mal<int>(XTAB ? 3 * MAXR * ISS : R * ISS + (KEEP ? ISS : 0)), k.sel = k.mal<int>((u64)R * KSEL * (M5_CHK + 1)), k.selg = k.mal<unsigned>(R * SEL_G + M5_CHK * 64, true);
         if (k.split) split_init(k, (int)R);
         k.best = k.mal<float2>(R * HWARPS), k.cand = k.mal<float2>(R * NCAND), k.full = k.mal<float2>(R * HWARPS), k.ub = k.mal<float>(R * HROWS), k.top = k.mal<float>(R);
         const std::vector<float2> lowest(R * HWARPS, float2{-1e30f, 0.f});
@@ -89,6 +92,7 @@ Engine::Impl::Impl(const Config& x) : Impl(x, nullptr) {
             k.xp = k.mal<unsigned>(G * 8 * H / 2), k.xq = k.mal<unsigned>(G * 8 * H / 2), k.xs = k.mal<float>(G * 12 * 32), k.rout = k.mal<float>(R);
             if (cfg.gdp8) k.gpart = k.mal<float>(gdp_part((NCONV + GHC * GV) / 16, 0, 0));
             k.un = k.mal<UnionL>(1);
+            if (rowzero_on()) k.zpart = k.mal<float>(zs1_part(1, ERM / 16, 0, 0));   // ZS1W's partial sums of 8 rows: 264 KB
             k.nz = k.mal<float2>(R * NZW), k.thr = k.mal<float4>(R), k.win = k.mal<float4>(R), k.cs = k.mal<float4>(R * HWARPS), k.ab = k.mal<float4>(R * HWARPS), k.dots = k.mal<float>(HROWS + 1);
             k.le = {k.mal<unsigned>(R * TOPK * EPC * 32), k.mal<unsigned>(R * TOPK * EPC, true), EPC, 0}, k.lf = {k.mal<unsigned>(R * (DFR / 32) * 32), k.mal<unsigned>(R * (DFR / 32), true), DFR / 32, 0};
         }
@@ -101,23 +105,30 @@ Engine::Impl::Impl(const Config& x) : Impl(x, nullptr) {
     if (cfg.mtp) par(NG, [&](int r) { c[r].use(), batch_init(r); });
     MCHECK(cfg.chunk >= 0 && cfg.chunk <= 65536, "chunk of 0..65536 rows");
     if (cfg.chunk) pf.reset(new Prefill(*this, cfg.chunk));
+    ck.reset();
     pool_init();
     par(NG, [&](int r) { c[r].use(), preload_kernels(); });   // behind the pool: it keeps its size, the code goes into what is left free beside it, as before
     if (cfg.taps) tap_init();
     steer_init();
+    placer_start();                                       // in front of the graphs: they hold the addresses of its words
+    if constexpr (XTAB) if (!xw && xrec && env_int("M5_XSTAMP", 0)) c[0].use(), xw = c[0].mal<unsigned>((u64)xlayers * XW, true), xh0 = XP_NONE;   // the stamps of the window without the exchange: no place counts as "no slot", so nothing waits
     for (int b : buckets) capture(cfg.seqs, b, cfg.seqs > 1, false, false, steered(0));
     if (cfg.warm && cfg.seqs > 1) batch_warm();
 }
 Engine::Impl::~Impl() {
+    placer_stop();
+    if constexpr (XTAB) if (env_int("M5_ROUTE_STATS", 1)) fputs(route_stats().c_str(), stderr);   // 0: no line about the routing record at the end
     pf.reset();
     if (dead) return;
     for (auto* v : {&mt, &mb}) for (Card& d : *v) for (auto& g : d.graph) use_rank(d.r), cudaStreamSynchronize(d.s), cudaGraphExecDestroy(g.second);
+    for (const Card& k : c) if (k.s) use_rank(k.r), cudaDeviceSynchronize();   // cuMemUnmap does not wait, as cudaFree does: a start that failed may still clear a buffer
     for (Card& k : c) {
         if (!k.s) continue;
         use_rank(k.r);
-        cudaStreamSynchronize(k.s);
         for (auto& g : k.graph) cudaGraphExecDestroy(g.second);
-        for (void* p : k.mem) cudaFree(p);
+        for (auto& x : k.alone) x.second.close();
+        for (Packed& p : k.sl) p.close();
+        k.sh.close(), k.pk.close();
         for (void* p : k.hmem) link_free(p);
         cudaStreamDestroy(k.s);
     }
@@ -125,6 +136,9 @@ Engine::Impl::~Impl() {
     for (int r = 0; r < NG; r++) { for (char* p : regs[r]) cudaHostUnregister(p); if (hkv[r]) free_kv(hkv[r], hlen[r]); }
     for (int r = 0; r < NG; r++) if (!vr[r].empty()) use_rank(r), vr[r].free_all();
     for (int r = 0; r < NG; r++) for (auto& g : xr[r]) use_rank(r), g.free_all();
+    // (review H2) the routed experts by place: the card's slots and the homes in host memory, and what the card writes for the host: a second engine of this process finds them free
+    for (int r = 0; r < NG; r++) if (!xpr[r].empty()) use_rank(r), xpr[r].free_all();
+    for (void* q : {(void*)xrec, (void*)xun, (void*)xlatr, (void*)xew, (void*)xtout}) if (q) cudaFreeHost(q);
     if (img) cudaFreeHost(img);
     if (emb) cudaFreeHost(emb);
     if (out) cudaFreeHost((void*)out);
@@ -188,7 +202,7 @@ void Engine::reset(const std::vector<std::vector<int>>& prompts) {
         for (size_t b = 0; b < k.L.size(); b++) if (!e.blocks[b].mqa) {
             for (int i = 0; i < k.seqs; i++) CU(cudaMemset(e.gdp_state(k, k.L[b], i), 0, SBYTES + RBYTES));   // the ring lies behind the state
         }
-        if (e.cfg.mtp) CU(cudaMemset(e.mb[k.r].R, 0, (size_t)k.rows * RREC * 4));   // a pass replaces them as 0 x old + new: a NaN would stay
+        if (e.cfg.mtp) for (Card* d : {&e.mt[k.r], &e.mb[k.r]}) CU(cudaMemset(d->R, 0, (size_t)d->rows * RREC * 4));   // a pass replaces them as 0 x old + new: a NaN would stay
         e.sync_ctl(k, pos0, tok0, nf);
         CU(cudaDeviceSynchronize());
     }
@@ -220,7 +234,7 @@ void Engine::begin(int seq, int pos) {
         for (Layer& l : k.L) if (l.S && !pos) {
             CU(cudaMemsetAsync(e.gdp_state(k, l, seq), 0, SBYTES + RBYTES, k.s));
         }
-        if (nan && e.cfg.mtp) CU(cudaMemsetAsync(e.mb[k.r].R, 0, (size_t)k.rows * RREC * 4, k.s));   // as in reset()
+        if (nan && e.cfg.mtp) for (Card* d : {&e.mt[k.r], &e.mb[k.r]}) CU(cudaMemsetAsync(d->R, 0, (size_t)d->rows * RREC * 4, k.s));   // as in reset()
     }
     e.spos[seq] = pos, e.sbad[seq] = 0, e.apart = true;
     if (e.tab) e.samp[seq] = {};
@@ -265,6 +279,7 @@ double Engine::run(int steps) {
             };
             for (int i = from; i < from + steps; i++) {
                 if (i - AHEAD >= from && !seen(i - AHEAD)) break;   // every card stops at the same step: they read the same word
+                e.placer_wake();                             // the exchange's thread sleeps between replies (moe_placer.cuh)
                 CU(cudaGraphLaunch(k.graph.at({R, e.bucket(i + 1), (R > 1) + 8 * st}), k.s));
                 done[r]++;
             }
@@ -289,6 +304,58 @@ int Engine::token(int row, int p) const {
 }
 int Engine::context() const { return m->cfg.ctx; }
 int Engine::launches() const { return (int)m->c[0].labs.size(); }
+// The routing record as it stands (the last XREC steps at most): how many of a row's 280 halves of each kind the kernels read from host RAM, by the map as it is now.
+// M5_ROUTE_LOG=FILE: the record as it is, int32 [XREC][layers][rows][16] (ten ids, the step's tag, 0: never written), written over at every call
+std::string Engine::Impl::route_stats() const {
+    if (!xrec || !xlayers) return "";
+    long long rows = 0, m1 = 0, m2 = 0, steps = 0;
+    for (int s = 0; s < XREC; s++) {
+        bool any = false;
+        for (int r = 0; r < cfg.rows; r++) {
+            const int* q0 = xrec + (size_t)s * xrec_str() + r * ISS;
+            if (!q0[TOPK] || ((unsigned)q0[TOPK] & (XREC - 1)) != (unsigned)s) continue;
+            bool whole = true;
+            for (int i = 0; i < xlayers - (cfg.mtp != 0); i++) whole &= (xrec + (size_t)s * xrec_str() + (size_t)i * cfg.rows * ISS + r * ISS)[TOPK] == q0[TOPK];
+            if (!whole) continue;                          // (a step in flight, or rows of an older step with fewer rows)
+            any = true, rows++;
+            for (int i = 0; i < xlayers - (cfg.mtp != 0); i++) for (int k = 0; k < TOPK; k++) {
+                const int e = (xrec + (size_t)s * xrec_str() + (size_t)i * cfg.rows * ISS + r * ISS)[k];
+                if (e < 0 || e >= NEXP) continue;
+                m1 += xm.kind[xm.at[xhalf(i, e, 0, NEXP)]] == XK_HOME, m2 += xm.kind[xm.at[xhalf(i, e, 1, NEXP)]] == XK_HOME;
+            }
+        }
+        steps += any;
+    }
+    // the exchange's window: from the router's word of a layer (this step's record) to the start of the layer's w1 job and the end of its wait (the next step's record carries them)
+    std::string wl;
+    std::vector<int> kind;                                 // per MoE layer: 1 its block has an attention mixer, 0 a GDP mixer
+    for (const Block& b : blocks) if (b.ffn == 'E') kind.push_back(b.mqa);
+    if (xw) for (int m = 0; m < 2; m++) {
+        std::vector<double> win, lat, wt;
+        for (int s = 0; s < XREC; s++) for (int i = 0; i < xlayers - (cfg.mtp != 0) && i < (int)kind.size(); i++) {
+            if (kind[i] != m) continue;
+            const int *a = xrec + (size_t)s * xrec_str() + (size_t)i * cfg.rows * ISS, *b = xrec + (size_t)((s + 1) % XREC) * xrec_str() + (size_t)i * cfg.rows * ISS;
+            if (!a[TOPK] || (unsigned)b[TOPK] != (unsigned)a[TOPK] + 1u || !b[14]) continue;
+            const double w = (double)(unsigned)(b[14] - a[12]) * 1e-3, q = (double)(unsigned)(b[15] - b[14]) * 1e-3, z = (double)(unsigned)(b[13] - a[12]) * 1e-3;
+            if (w < 1e5 && q < 1e7) win.push_back(w), wt.push_back(q);
+            if (b[13] && z < 1e5) lat.push_back(z);
+        }
+        if (win.empty()) continue;
+        std::sort(win.begin(), win.end()), std::sort(lat.begin(), lat.end());
+        double sum = 0; int n = 0;
+        for (double q : wt) if (q > 2.) sum += q, n++;
+        char b[400];
+        snprintf(b, sizeof b, "window, blocks with %s mixer (%zu layers of steps): from the router's word to the start of the w1 job: median %.0f us, a tenth below %.0f us; to the start of the sum of the ten experts: median %.0f us, a tenth below %.0f us; the first expert's w1 waited in %d, %.0f us on average\n",
+                 m ? "an attention" : "a GDP", win.size(), win[win.size() / 2], win[win.size() / 10], lat.empty() ? 0. : lat[lat.size() / 2], lat.empty() ? 0. : lat[lat.size() / 10], n, n ? sum / n : 0.);
+        wl += b;
+    }
+    if (const char* f = env_str("M5_ROUTE_LOG")) if (FILE* o = fopen(f, "wb")) { fwrite(xrec, 4, (size_t)XREC * xrec_str(), o); fclose(o); }
+    if (!rows) return wl;
+    const int uses = (xlayers - (cfg.mtp != 0)) * TOPK;
+    char b[320];
+    snprintf(b, sizeof b, "routing record: %lld steps, %lld rows; halves read from host RAM a row: w1 %.1f of %d (%.1f %%), w2 %.1f of %d (%.1f %%)\n", steps, rows, (double)m1 / rows, uses, 100. * m1 / rows / uses, (double)m2 / rows, uses, 100. * m2 / rows / uses);
+    return b + wl;
+}
 std::string Engine::vram() const {
     std::string s;
     for (Card& k : m->c) {
@@ -306,6 +373,7 @@ u64 Engine::head_rows() const {
     for (Card& k : m->c) { Ctl x; k.use(); CU(cudaMemcpy(&x, k.ctl, sizeof x, cudaMemcpyDeviceToHost)); n += x.head_rows; }
     return n;
 }
+static double own_asked(const Config& c) { return c.gdp8 && c.chunk ? (double)own_bytes(NG - 1, std::max(own_set(), 0)) : 0.; }   // the whole matrices of the prefill's owner count here only if they are set (M5_OWN_FFN): by themselves they take what the pool can spare (own_plan)
 #if M5_NG == 4
 // Cards of different sizes: all get the same share, so the smallest one sets rows, pool and context (said in the log)
 StartNeed start_need(const Config& c) {
@@ -324,7 +392,7 @@ StartNeed start_need(const Config& c) {
         all += b;
     }
     if (most > least + 1.) fprintf(stderr, "mistral5: the cards differ in size (%s GiB): every card holds the same share, so the smallest sets the context, the pool and the rows of a step\n", all.c_str());
-    n.fixed = beside_gib(c.gdp8) + tensor_bytes(SHARE4, c.gdp8, true) / GIB + 56 / 1024., n.row = ROWS_GIB, n.cold = 28. * expert_bytes(ERM) / GIB;
+    n.fixed = beside_gib(c.gdp8) + tensor_bytes(SHARE4, c.gdp8, true) / GIB + 56 / 1024. + own_asked(c) / GIB, n.row = ROWS_GIB, n.cold = 28. * expert_bytes(ERM) / GIB;
     n.state = SPG * (KVPG / NG) * 9. * 660 / GIB;         // whole pages; with K/V in host RAM five pages of index rows each, the same bytes
     n.grows = [](int rows) { return grows_bytes(NG, rows); }, n.pool = [](bool ram) { return pool_bytes(NG, ram); };
     // cold experts need cards that map host memory (load.cuh), and host RAM for the shares of all cards beside the embeddings, the K/V rows of the target's pool and the 4 GB that the load leaves free
@@ -334,13 +402,13 @@ StartNeed start_need(const Config& c) {
     return n;
 }
 #endif
-// Bytes of a card that do not depend on the context (with the prefill's two windows of K/V rows), and bytes per token of context: 1,956 of the pool's pages and 632 that grow with Config::ctx
-// (index rows of the prefill in fp16, the peers' index rows, the decode steps' scores of 32 rows). Measured with the server's 32 rows and the MTP layer ("Prompts
-// together"); steps of at most 8 rows need 0.35 GiB and 192 B per token less. The rest stays free. The context has to fit the pool once
+// Bytes of a card that do not depend on the context (with the prefill's two windows of K/V rows), and bytes per token of context: 1,956 of the pool's pages and 197 that grow with Config::ctx
+// (grows_bytes, step_vram.cuh). The first measured with the server's 32 rows and the MTP layer ("Prompts
+// together"); steps of at most 8 rows need 0.35 GiB and 32 B per token less. The rest stays free. The context has to fit the pool once
 int context_that_fits(const Config& c) {
 #if M5_NG == 3
     const double FIX[2][NG] = {{18.73, 18.72, 18.35}, {19.20, 19.19, 18.82}};
-    const double ROWS = c.rows > 8 ? 0. : 0.35, TOK = (c.kv_ram ? 1.016 : c.kv_split ? 2.527 : 6.35) - (c.rows > 8 ? 0. : 0.19);   // GiB; KiB per token (K/V in host RAM: 632 + 396 index + 12 map, computed)
+    const double ROWS = c.rows > 8 ? 0. : 0.35, TOK = (c.kv_ram ? 0.591 : c.kv_split ? 2.103 : 6.35) - (c.rows > 8 ? 0. : c.kv_split ? 0.031 : 0.094);   // GiB; KiB per token (K/V in host RAM: 197 + 396 index + 12 map, computed)
     if (c.cold == -2) {   // experts in host RAM as far as VRAM is short (capi.cpp's fallback): they leave M5_COLD_KEEP_GB free beside pool_spare, as on 2 cards (0.68 GiB of buffers measured there)
         const double keep = env_double("M5_COLD_KEEP_GB", COLD_KEEP_GB);
         return (int)std::max((keep - 0.68 + ROWS - (c.kv_ram ? 9. * c.kv_cache * 536 / 1073741824. : 0.)) * 1048576. / TOK - SPG * KVPG, 0.);
@@ -354,17 +422,27 @@ int context_that_fits(const Config& c) {
 #elif M5_NG == 2
     // 2 cards: the experts leave M5_COLD_KEEP_GB free beside pool_spare (load.cuh), whatever the card has; of that 0.68 GiB are buffers that do not depend on the context
     // (measured with the server's 32 rows and the MTP layer: a 655,360 context and a pool of 1,060,864 positions in 4 GiB). Per token 2,970 B of the pool's pages (1,024 rows of
-    // 9 layers per card in a page of 2,048 positions) and 632 that grow with Config::ctx; K/V in host RAM: 632 + 594 index + 12 map, computed. With M5_COLD set: a rough guess
+    // 9 layers per card in a page of 2,048 positions) and 196 that grow with Config::ctx; K/V in host RAM: 196 + 594 index + 12 map, computed. With M5_COLD set: a rough guess
     const double keep = env_double("M5_COLD_KEEP_GB", COLD_KEEP_GB), FIX[2][NG] = {{21.0, 21.0}, {21.0, 21.0}};
-    const double ROWS = c.rows > 8 ? 0. : 0.35, TOK = (c.kv_ram ? 1.209 : 3.518) - (c.rows > 8 ? 0. : 0.19);
-    if (c.cold < 0) return (int)std::max((keep - 0.68 + ROWS - (c.kv_ram ? 9. * c.kv_cache * 536 / 1073741824. : 0.)) * 1048576. / TOK - SPG * KVPG, 0.);
+    const double ROWS = c.rows > 8 ? 0. : 0.35, TOK = (c.kv_ram ? 0.783 : 3.092) - (c.rows > 8 ? 0. : 0.047);
+    // The real memory of the cards does not count here: what the experts leave free holds the largest context there is, so larger cards lose nothing by it; what is free beyond that goes to the pool (pool_init)
+    static_assert((COLD_KEEP_GB - 0.68) * GIB / (grows_bytes(NG, MAXR) + pool_bytes(NG, false)) - SPG * KVPG >= SEL_NB * 4096., "two cards: M5_COLD_KEEP_GB's default is too small for the largest context");
+    if (c.cold < 0) return (int)std::clamp((keep - 0.68 + ROWS - (c.kv_ram ? 9. * c.kv_cache * 536 / 1073741824. : 0.)) * 1048576. / TOK - SPG * KVPG, 0., SEL_NB * 4096.);
+#elif M5_NG == 1
+    // one card: the pool is made for the context first and the slots of the routed experts take what is left (the start plan: B4). The bound of this guess: everything but the routed experts, with no slot at all.
+    // Nothing is measured yet: tensors by step_vram.cuh, the rest as three times a 3-card card's
+    constexpr Share SHARE1{ER[0], NHQ[0], GHC, LATR, VR[0], 1};
+    const double ex = 29. * NEXP * expert_bytes(ERM) / GIB, f8 = beside_gib(true) + tensor_bytes(SHARE1, true, true) / GIB - ex, fb = beside_gib(false) + tensor_bytes(SHARE1, false, true) / GIB - ex;
+    const double FIX[2][NG] = {{f8}, {fb}};
+    const double ROWS = (MAXR - std::min(c.rows, (int)MAXR)) * ROWS_GIB * 3, TOK = (grows_bytes(NG, c.rows) + pool_bytes(NG, c.kv_ram)) / 1024.;
 #endif
     double n = 1 << 20;
+    const double more = own_asked(c) / 1073741824.;
     for (int g = 0; g < NG; g++) {
         size_t f = 0, t = 0;
         CU(use_rank(g));
         CU(cudaMemGetInfo(&f, &t));
-        n = std::min(n, (f / 1073741824. - pool_spare(g) + ROWS - FIX[!c.gdp8][g] - (c.kv_ram ? 9. * c.kv_cache * 536 / 1073741824. : 0.)) * 1048576. / TOK);
+        n = std::min(n, (f / 1073741824. - more - pool_spare(g) + ROWS - FIX[!c.gdp8][g] - (c.kv_ram ? 9. * c.kv_cache * 536 / 1073741824. : 0.)) * 1048576. / TOK);
     }
     return (int)std::max(n, 0.);
 }

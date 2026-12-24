@@ -11,6 +11,12 @@
 // Layout of 8-bit activations (xp8): 32 columns are two slots of 16 bytes (column bit 4), four bytes a lane t (bits 1, 2) in each, in them bit 0, then bit 3: the order of the codes.
 // In shared memory the slots of a token are turned by its number (x8_at): eight neighbouring tokens, one slot each, then lie on different banks
 constexpr int XS8 = 128;                                 // = the rows of a block of w1
+// Two limits of these kernels that hold up to 2,048 rows of an expert (two cards' share): a token has 16 exponent records between w1 and w2, one per slab of XS8 rows; and w2's int32 sums
+// cannot overflow: columns x 255 (input) x 96 (code magnitude, shifted) x 32 (moves of the unit) < 2^31. One card has 4,096 rows: it runs an expert's rows in EXH halves, as two cards
+// run their shares, and adds the halves as they add them (Prefill, one card). EXR: rows of such a piece at most
+constexpr int EXH = ng_pick(2, 1, 1, 1), EXR = ERM / EXH, EXPC = EPC / EXH;
+static_assert((EXR + XS8 - 1) / XS8 <= 16, "16 exponent records a token: at most 16 slabs of an expert's rows in a launch");
+static_assert((long long)EXR * 255 * 96 * 32 < (1ll << 31), "w2's int32 sums: the bound that excludes an overflow");
 HD constexpr int xp8(int c) { return (c & ~15) | ((c >> 1) & 3) << 2 | (c & 1) << 1 | ((c >> 3) & 1); }
 // The latents, w1's inputs, have an order of their own: the slot is bit 0, in a lane's bytes bits 3 and 4. It is the order of w1's codes, in which decode takes both halves of a word alike
 HD constexpr int xl8(int c) { return (c & ~31) | (c & 1) << 4 | ((c >> 1) & 3) << 2 | ((c >> 3) & 3); }
@@ -97,10 +103,11 @@ template <int N, int NB, int LDY, int PER> __global__ void __launch_bounds__(256
             const int* xi = p.xi + (size_t)unit * TOK;
             const unsigned r0 = ldgv(xi + k0), r1 = k1 < TOK ? ldgv(xi + k1) : 0u;
             if (unit >= (int)un) return;
+            if constexpr (XTAB) if (((const unsigned short*)p.am)[2 * ex + p.a0] == PF_LANE) return;   // the processor lane has this expert in this block
             const unsigned s0 = sm32(sm), wo = s0 + q0 * 16, xo = s0 + M::X + x8_at(q0), wr = s0 + warp * 512 + lane * 8, zero = opaque(0);
             const int row = part * XS8 + warp * 16;
             const bool live = row < p.rows, h0 = k0 < cnt, h1 = k1 < cnt;
-            const char *wt = p.w + (u64)ex * p.estride + (u64)(part * WB + warp) * tc_tile(F4, NB), *pc = wt + lane * 16;
+            const char *wt = p.w + expert_off(p, ex) + (u64)(part * WB + warp) * tc_tile(F4, NB), *pc = wt + lane * 16;
             const char *x0 = p.x8 + (size_t)r0 * p.ldx8 + (q0 & 3) * 16, *x1 = p.x8 + (size_t)r1 * p.ldx8 + (q0 & 3) * 16;
             // slots behind the last token stay as they are: nobody stores their sums
             if (live) cp16o<0, 0>(wo, pc), cp16o<SB, 512>(wo, pc), cp16o<2 * SB, 1024>(wo, pc);
@@ -289,14 +296,21 @@ template <int N, int NB, int LDX, int PER> __global__ void __launch_bounds__(256
     constexpr int WB = M::WB, TOK = N * 8, T = WB * 32, XB = M::XB, SB = M::SB, NS = M::NS, PB = 2 * cpiece(F4);
     static_assert(M::END * PER <= 102400);               // PER blocks fit in the shared memory of an SM
     static_assert(NS <= 16 && NB % 4 != 1 && N % 4 == 0);
+    static_assert((long long)NB * 32 * 255 * 96 * 32 < (1ll << 31), "w2's int32 sums cannot overflow");
     const int q0 = threadIdx.x, lane = q0 & 31, warp = q0 >> 5, g = lane >> 2, t = lane & 3, unit = blockIdx.x / p.slabs, part = blockIdx.x % p.slabs, nb = p.nb;   // nb: 4 n + 2, + 3 or + 4
     const unsigned un = ldgv(p.nu), ex = ldgv(p.ul + 3 * unit), o = ldgv(p.ul + 3 * unit + 1);
     const int cnt = ldgv(p.ul + 3 * unit + 2);
     if (unit >= (int)un) return;
+    if constexpr (XTAB) if (((const unsigned short*)p.am)[2 * ex + p.a0] == PF_LANE) return;   // the processor lane has this expert in this block
     const int k0 = q0 >> 2;                              // a thread copies the slots q0 and q0 + T of the activations and 32 rows of column k0 of the weights
     const bool h0 = k0 < cnt, h1 = k0 + T / 4 < cnt;
     const char* x0 = p.x8 + (size_t)(o + k0) * LDX + (q0 & 3) * 16;
-    const char* pc = p.w + (u64)ex * p.estride + (u64)(part * nb + (k0 >> 5)) * cpiece(F4) + 128 + (k0 & 31) * 64 + (q0 & 3) * 16;
+#if M5_NG == 1                                           // a piece of EXH: w2 lies by column over all blocks of the matrix, the piece is p.an (PfG)
+    const int cb = part * (nb * EXH) + p.an * nb;
+#elif M5_NG == 2 || M5_NG == 3 || M5_NG == 4
+    const int cb = part * nb;
+#endif
+    const char* pc = p.w + expert_off(p, ex) + (u64)(cb + (k0 >> 5)) * cpiece(F4) + 128 + (k0 & 31) * 64 + (q0 & 3) * 16;
     const unsigned s0 = sm32(sm), wo = s0 + M::W + (q0 ^ (k0 & 3)) * 16, so = s0 + M::W + 4096 + q0 * 16, xo = s0 + x8_at(q0), zero = opaque(0);
     const unsigned wr = s0 + M::W + (lane * 4 + ((warp >> 1) ^ (lane & 3))) * 16, sr = s0 + M::W + 4096 + cpos(F4, warp * 16 + g), sel = warp & 1 ? 0x7531u : 0x6420u;
     auto weights = [&]<int S>(unsigned at, bool two) {   // the pieces of the tile S behind pc into the stage at `at`
@@ -646,4 +660,22 @@ __global__ void k_pf_low(const char* w, u64 estride, int fmt, int rows, int nb, 
     }
     lo[i] = (unsigned char)max((int)a, (int)m - 3);
     if (fmt != F4C && m > a + 3) atomicAdd((unsigned*)(lo + (size_t)NEXP * rows), 1u);
+}
+// The same for one expert that lies alone at `e` (the experts by place, moe_tab.cuh): its rows of the layer's scales at lo, the count of too wide rows at `wide`
+// nbs, b0 (w2, by column): blocks of columns of the whole matrix, the first of the nb that count (a piece of EXH)
+__global__ void k_pf_low1(const char* e, int fmt, int rows, int nb, int nbs, int b0, unsigned char* lo, unsigned* wide) {
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    unsigned a = 255u, m = 0u;
+    for (int b = 0; b < nb; b++) {
+        unsigned s;
+        if (fmt == F4C) s = ((const unsigned char*)e)[(u64)((r >> 7) * nbs + b0 + b) * cpiece(F4) + cpos(F4, r & 127)];
+        else {
+            const int ch = b >> 3, g = r & 7;
+            s = ((const unsigned char*)e)[(u64)(r >> 4) * tc_tile(F4, nb) + (u64)ch * (8 * tc_blk(F4) + tc_sc(F4)) + min(8, nb - ch * 8) * tc_blk(F4) + (g * 4 + ((b & 7) >> 1)) * 4 + 2 * ((r >> 3) & 1) + (b & 1)];
+        }
+        a = min(a, s), m = max(m, s);
+    }
+    lo[r] = (unsigned char)max((int)a, (int)m - 3);
+    if (fmt != F4C && m > a + 3) atomicAdd(wide, 1u);
 }

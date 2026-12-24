@@ -16,4 +16,4 @@ rich==15.0.0               # server/qetop.py terminal monitor
 torch==2.12.0
 pillow==10.4.0
 safetensors==0.7.0
-opencv-python-headless==4.11.0.86   # Mistral 5 Nano images: the vendor's bicubic resize (without it: PIL's, close but not equal)
+opencv-python-headless==4.11.0.86   # Mistral 5 Nano images: the vendor's bicubic resize (without it: PIL's, close but not equal). Muse Glimmer 1.5: decodes videos (without it: ffmpeg and ffprobe on the PATH), needs no torch

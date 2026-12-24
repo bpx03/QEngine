@@ -2,6 +2,7 @@
 routes), the start-up log and main(). server/app.py is the compatibility entry that runs main()."""
 import asyncio
 import faulthandler
+import gc
 import os
 import signal
 import sys
@@ -16,7 +17,7 @@ from core.generator import Generator
 from core.runtime import ROOT, hard_exit, version_info
 from core.scheduler import seats_of
 from engine import EngineRefused
-from qe_env import env_float, env_str, ready_line, set_env
+from qe_env import env_float, env_int, env_str, ready_line, set_env
 
 
 DISK_FLUSH_S = env_float("QE_DISK_FLUSH_S", 600.0)  # Flash-Next --disk-cache: how long the exit waits for the queued files
@@ -72,7 +73,7 @@ def build_app(gen: Generator, args):
     @app.get("/v1/models")
     async def models():
         return {"object": "list", "data": [{"id": model_name, "object": "model", "owned_by": "qengine",
-                                            "input_modalities": ["text", "image"] if gen.vision is not None else ["text"],
+                                            "input_modalities": ["text", *["image"] * (gen.vision is not None), *["video"] * bool(getattr(gen.vision, "video", False))],
                                             **limits()}]}
 
     @app.get("/props")
@@ -165,6 +166,8 @@ def main():
         pass
     elif getattr(args.profile, "is_mistral5", False):  # Mistral 5: the vendor's checkpoint, no assets
         pass
+    elif getattr(args.profile, "is_glimmer", False):  # Muse Glimmer 1.5: the vendor's checkpoints (the engine finds the drafter), no assets
+        pass
     elif args.profile.is_gptoss:  # [srv-gptoss] gpt-oss: its own MXFP4 checkpoint (the engine checks it), no assets
         # [gptoss-rel1] features the gpt-oss engine does not offer in the server (1.5): said at the start, never a stop
         if env_str("GPTOSS_DFLASH"):  # (blocker 18) the server never drafts with it: loading it would only cost pool rows
@@ -204,6 +207,12 @@ def main():
     except EngineRefused as ex:  # (exit 3 = a refused start, as the engine's own load-time stops; review Flash-Next M7)
         print(f"qengine: {ex}", file=sys.stderr, flush=True)
         hard_exit(3)
+    # what is there now stays: Python's collector must not go through it again and again (25-30 ms in which nothing runs, every
+    # 15 to 50 turns of a long conversation). QE_GC_FREEZE=0: as before
+    if env_int("QE_GC_FREEZE", 1):
+        gc.collect()
+        gc.freeze()
+
     class Server(uvicorn.Server):  # SIGTERM / SIGINT: end the requests first, then uvicorn's wait for the streams
         def handle_exit(self, sig, frame):
             if not gen.stopping:
@@ -247,6 +256,8 @@ def main():
             print(f"shutdown: disk cache writes still running after {DISK_FLUSH_S:.0f}s, not waiting (the unfinished file is dropped at the next start)", flush=True)
         print(f"shutdown: slots saved in {time.time() - t0:.1f}s", flush=True)
     gen.engine.set_exit_hook(None)
+    if hasattr(gen.engine, "end"):
+        gen.engine.end()
     # end here, as the re-raised signal did before: no interpreter / CUDA teardown while engine threads still run
     sys.stdout.flush()
     sys.stderr.flush()

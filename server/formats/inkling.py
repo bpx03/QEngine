@@ -15,6 +15,7 @@ this family), so the same strings written as text by the model are text.
 import json
 
 from content_markers import mark, unmark, OUT_MARK
+from core.history import once
 
 TAGS = ("<|message_model|>", "<|message_user|>", "<|message_system|>", "<|message_tool|>", "<|content_thinking|>",
         "<|content_text|>", "<|content_invoke_tool_json|>", "<|content_invoke_tool_text|>", "<|content_tool_error|>",
@@ -89,43 +90,56 @@ def prepare(messages):
     """OpenAI-shaped history -> what the Inkling template reads: content parts joined into text (it takes strings or
     text parts; images: a text note, this server has no vision), assistant reasoning in reasoning_content (also from
     `reasoning` / `thinking`), tool-call arguments as objects (the template refuses a JSON string: "canonicalize
-    upstream"), the developer role as system."""
-    out = []
+    upstream"), the developer role as system, and the tool's name in every tool result: clients send only the call's id, and the
+    template then goes through all messages for each result (402 messages: 83 ms of CPU per request)."""
+    out, names = [], {}
+    for m in messages:   # (an id used twice: the names behind each other, as the template writes them)
+        for c in (m.get("tool_calls") or ()) if m.get("role") == "assistant" else ():
+            n = (c.get("function") or {}).get("name")
+            if c.get("id") and isinstance(n, str):
+                names[c["id"]] = names.get(c["id"], "") + n
     for m in messages:
-        m = dict(m)
-        if m.get("role") == "developer":
-            m["role"] = "system"
-        if "content" in m:
-            m["content"] = _text(m["content"])
-        if m.get("role") == "assistant":
-            r = m.get("reasoning_content")
-            for k in ("reasoning", "thinking"):
-                v = m.pop(k, None)
-                if r is None and isinstance(v, str):
-                    r = v
-            if r is not None:
-                m["reasoning_content"] = r
-            if m.get("tool_calls"):
-                calls = []
-                for c in m["tool_calls"]:
-                    c = dict(c)
-                    f = dict(c.get("function") or {})
-                    a = f.get("arguments")
-                    if isinstance(a, str):
-                        try:
-                            a = json.loads(a) if a.strip() else {}
-                        except ValueError:
-                            a = {"input": a}   # (not JSON: kept as text under one key; the template needs an object)
-                    if not isinstance(a, dict):
-                        a = {"input": a}
-                    f["arguments"] = a
-                    c["function"] = f
-                    calls.append(c)
-                m["tool_calls"] = calls
-            if m.get("content") is None:
-                m["content"] = ""
-        out.append(m)
+        name = names.get(m.get("tool_call_id")) if m.get("role") == "tool" and not m.get("name") else None
+        out.append(once(m, "prepared", lambda: _message(m, name), (name,)))
     return out
+
+
+def _message(m, name):
+    m = dict(m)
+    if name:
+        m["name"] = name
+    if m.get("role") == "developer":
+        m["role"] = "system"
+    if "content" in m:
+        m["content"] = _text(m["content"])
+    if m.get("role") == "assistant":
+        r = m.get("reasoning_content")
+        for k in ("reasoning", "thinking"):
+            v = m.pop(k, None)
+            if r is None and isinstance(v, str):
+                r = v
+        if r is not None:
+            m["reasoning_content"] = r
+        if m.get("tool_calls"):
+            calls = []
+            for c in m["tool_calls"]:
+                c = dict(c)
+                f = dict(c.get("function") or {})
+                a = f.get("arguments")
+                if isinstance(a, str):
+                    try:
+                        a = json.loads(a) if a.strip() else {}
+                    except ValueError:
+                        a = {"input": a}   # (not JSON: kept as text under one key; the template needs an object)
+                if not isinstance(a, dict):
+                    a = {"input": a}
+                f["arguments"] = a
+                c["function"] = f
+                calls.append(c)
+            m["tool_calls"] = calls
+        if m.get("content") is None:
+            m["content"] = ""
+    return m
 
 
 class InklingParser:
@@ -295,6 +309,7 @@ def answer_start(text_mk):
 
 # ---- the format behind the ChatFormat interface (formats/base.py); the import here keeps the module's head as it was
 from formats.base import ChatFormat  # noqa: E402
+from formats.settled import Rule  # noqa: E402
 
 
 class InklingFormat(ChatFormat):
@@ -312,6 +327,9 @@ class InklingFormat(ChatFormat):
 
     def prepare(self, messages):
         return prepare(messages)  # text parts, reasoning_content, arguments as objects
+
+    def settled(self, template):
+        return Rule({"reasoning_effort": None}) if template == "53a9035f32559457" else None  # (every message for itself)
 
     def split_cut(self, parser):
         k = parser.open_at  # (the parser closed the open body itself)

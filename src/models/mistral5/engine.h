@@ -1,6 +1,7 @@
 // Mistral 5 Nano 95B-A7B on 3 cards (2 or 4 with -DM5_NG): model constants and the engine API used by main.cpp. Layout and rules: AGENTS.md.
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -67,6 +68,7 @@ struct Config {
     int topk = KSEL;       // rows the indexer selects; smaller values: test only
     // pages of the pool (kv_pool.h) that holds K/V rows and recurrent states: 0: every sequence has its whole context; more: that many, dealt out with give(); -1: as many as fit
     int pool = 0;
+    bool prompts_host = false;   // four cards: rows of a prompt go through host memory whatever the start would measure, so the pool is not mapped for the peers (capi.cpp, after a start that failed for PEER_ROOM)
     bool whole = false;    // four cards, pool -1: a pool too small for ctx for lack of VRAM is an error (capi.cpp plans again), not a shorter context
     bool warm = true;      // seqs > 1: the graphs of all sizes of a step and of the passes are captured at the start, else on first use while every conversation waits
     bool taps = false;     // test only: copies of the streams and expert ids for dump_taps
@@ -74,6 +76,7 @@ struct Config {
         Config c = *this;
         if (gdpx8 > 0 && !gdp8) throw std::runtime_error("mistral5: INT8 GDP inputs (gdpx8, --pf-gdp int8) need INT8 GDP weights (gdp8, --gdp int8)");
         for (int* v : {&c.exp8, &c.gdpx8, &c.link16}) if (*v < 0) *v = gdp8;
+        if (ng_pick(true, false, false, false)) c.link16 = 0;   // one card: no link, so no partial is rounded for one; the card computes every token itself and whole (no owner form)
         return c;
     }
 };
@@ -124,6 +127,7 @@ struct BatchSeq {                                      // a conversation of the 
     bool hold = false;                                 // sits out the next steps
     int depth = 7;                                     // most drafts of a step
     const unsigned* masks = nullptr;                   // as Gen::masks, for its next step
+    bool planned = false;                              // it came with masks: the caller plans its drafts, the engine offers only those of the MTP layer (as in round())
 };
 struct BatchStats { long long steps = 0, rows = 0, places = 0, tokens = 0, drafts = 0, held = 0, passes = 0, fills = 0; double secs = 0; long long lk_drafts = 0, lk_held = 0; };   // places: rows with the gaps; held: drafts that were right; lk_*: of them the copied ones (lookup)
 
@@ -176,6 +180,7 @@ public:
     // ready: called as soon as the tokens are certain, before the passes for the next drafts
     std::vector<BatchOut> batch_step(int depth = 7, const std::function<void(const std::vector<BatchOut>&)>& ready = {});
     BatchStats batch_stats(bool clear = false);
+    void batch_plan(bool learns);                               // test: a new planner, once the batch is empty; false: that of 2.6.2 (M5_PLAN=0)
     std::string batch_costs() const;                            // what the choice of drafts works with: ms of a step, a pass and a fill pass by rows
     void sampling(int seq, const Sampling& s, bool go_on = false);
     Sampling sampling_of(int seq) const;                        // the sequence's rule as it is now, its counts included (a reply that waits outside the pool takes it along)   // from the next step of the sequence on; a reset makes it greedy. go_on: what has come so far stays counted
@@ -191,7 +196,8 @@ public:
     const KvMap& split_map() const;                               // which card holds which position, for JointRoom
     const std::string& ram_line() const;
     int host_unpin(int top);                                    // Config::kv_ram: host rows above the slab of page `top` given back (only pages nobody holds, nothing in flight); pages released
-    bool host_room(const PageSet& p);                           // Config::kv_ram: the host rows of these pages pinned; false: the host has no memory for them now                        // Config::kv_ram: the start line of the pool in host memory
+    bool host_room(const PageSet& p);                           // Config::kv_ram: the host rows of these pages pinned; false: the host has no memory for them now
+    int host_ahead(int top, bool pin);                          // Config::kv_ram: a piece of the work that host_room would have for page `top`, while nobody waits: 0 none is left, 1 done, 2 the next one needs the driver: again with pin, behind the driver gate
     // Pages lent to the vision encoder (capi.cpp qe_vram_lend): the card's pool chunks that lie wholly inside them go to the driver; bytes. remap_pages: all such chunks mapped
     // again (zeroed); false: the driver has not got the memory now. page_bytes, pool_chunk: VRAM of a page and of a chunk on a card
     size_t unmap_pages(int card, const std::vector<int>& lent);
@@ -248,6 +254,12 @@ public:
     void prefill_turns(const std::vector<int>& text, int hist, const std::vector<int>& modes, int n);   // times of chunks behind a history by the forms of the exchanges (M5_PF_X), n each (test only)
     void prefill_bench();                                       // rates of the prefill GEMMs and of the links alone
     void profile() const;                                       // stage table of the last 4 steps (M5_PROF builds)
+    // Draft passes, bench and test (step_mtp_stat.cuh): their forms from now on; what every pass took, by kind and rows; a log of every draft read from a batch pass
+    // {sequence, next position, depth, token, probability x 16383} (nullptr: off); stage tables of the last 4 passes (M5_PROF builds)
+    void pass_set(int form);
+    std::string pass_stats(bool clear = false);
+    void pass_log(std::vector<std::array<int, 5>>* log);
+    void profile_passes() const;
     struct Impl;
 
 private:

@@ -36,7 +36,7 @@ else {
     $pkg = (Get-ChildItem -LiteralPath (Join-Path $Work "zip") -Directory | Select-Object -First 1).FullName
 }
 Write-Host "package: $pkg"
-foreach ($f in "build/qflash.dll", "build/qflash_q35.dll", "build/qengine.dll", "build/qmistral5.dll", "build/qmistral5_2.dll", "build/qmistral5_4.dll", "python/python.exe", "server/app.py",
+foreach ($f in "build/qflash.dll", "build/qflash_q35.dll", "build/qengine.dll", "build/qmistral5.dll", "build/qmistral5_2.dll", "build/qmistral5_4.dll", "build/qglimmer.dll", "python/python.exe", "server/app.py",
                "server/qetop.py", "llama-swap/llama-swap.exe", "launcher/qengine.ps1", "launcher/claude-local.ps1",
                "launcher/config.template.yaml", "qengine.bat", "claude-local.bat", "qetop.bat", "VERSION",
                "panel/qengine_panel.py", "panel/models.json", "panel/qengine.ico", "panel/static/index.html",
@@ -60,7 +60,7 @@ if ($onWin) {
     # the engine DLL's imports resolve (cudart next to it) except the driver's nvcuda.dll, absent on a GPU-less runner:
     # load it with ctypes only where a driver is installed
     if (Test-Path -LiteralPath (Join-Path $env:SystemRoot "System32\nvcuda.dll")) {
-        & $py -c "import ctypes,sys; [ctypes.CDLL(sys.argv[1] + '\\' + n) for n in ('qflash.dll','qflash_q35.dll','qengine.dll','qmistral5.dll','qmistral5_2.dll','qmistral5_4.dll')]; print('dll load ok')" (Join-Path $pkg "build")
+        & $py -c "import ctypes,sys; [ctypes.CDLL(sys.argv[1] + '\\' + n) for n in ('qflash.dll','qflash_q35.dll','qengine.dll','qmistral5.dll','qmistral5_2.dll','qmistral5_4.dll','qglimmer.dll')]; print('dll load ok')" (Join-Path $pkg "build")
         Check ($LASTEXITCODE -eq 0) "engine DLLs load (driver present)"
     } else { Write-Host "  SKIP  engine DLL load (no NVIDIA driver on this machine)" }
 }

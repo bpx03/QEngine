@@ -50,6 +50,8 @@ struct Stager {   // one per card: two staging buffers used in turn
     }
 };
 
+constexpr u64 KEEP_VA = 16ull << 20;                     // addresses behind the 512 experts of a layer's w1, for the places of moe_keep.cuh; Prefill::keep_init puts memory there
+static int ahead_want() { return env_int("M5_COLD_AHEAD", -1); }   // prompts with experts in host RAM: how many of a layer are copied into VRAM ahead of it at most (80, two cards only); 0: none, and the kernels read them last
 struct Ckpt {
     const SafeTensors& st;
     const TensorInfo& get(const std::string& n, const char* dtype, std::vector<long long> shape) const {
@@ -65,9 +67,25 @@ struct Ckpt {
         return v;
     }
 };
-// perm: slot -> expert of the checkpoint (moe_heat.h, nullptr: the same order); xr: nullptr: cudaMalloc, else a VMM range per tensor whose first `hot` experts are VRAM and the rest host memory
+// perm: slot -> expert of the checkpoint (moe_heat.h, nullptr: the same order); xr: nullptr: cudaMalloc, else a VMM range per tensor that only this card sees (experts_own_memory), its first `hot` experts in VRAM and the rest, if any, in host memory
 static void load_experts(Stager& sg, const Ckpt& ck, Layer& l, const std::string& f, int r, bool exp8, const unsigned short* perm, std::vector<qe_vmm::Range>* xr, int hot, int numa);
 #include "load_basis.cuh"
+// rows [r0, r0 + rows) and columns [c0, c0 + 32 nb) of a bf16 matrix of C columns at `data` (F8: its scales at `qd`) into the rows of m from `at` on
+static void put_rows(Stager& sg, const Mat& m, int at, const char* data, const char* qd, long long C, int r0, int rows, int c0) {
+    const int tr = m.tc ? 16 : 4, w = m.nb * 64, step = (int)std::min<u64>(rows, (Stager::CAP - 4096) / (w + m.nb * 4) / tr * tr);
+    MCHECK(row_whole(m.fmt, m.tc, at) && row_whole(m.fmt, m.tc, rows) && at + rows <= m.rows, "rows %d .. %d of a matrix of %d are no whole tiles", at, at + rows, m.rows);
+    for (int a = 0; a < rows; a += step) {
+        const int n = std::min(step, rows - a);
+        std::function<Stager::Src(int)> sc;
+        if (qd) sc = [=](int) { return Stager::Src{qd + ((size_t)(r0 + a) * (C / 32) + c0 / 32) * 4, (u64)C / 32 * 4, (u64)m.nb * 4}; };
+        sg.pack(m.fmt, m.tc, m.nb, n, 1, m.p + row_at(m.fmt, m.tc, m.nb, at + a), 0, [=](int) { return Stager::Src{data + ((size_t)(r0 + a) * C + c0) * 2, (u64)C * 2, (u64)w}; }, sc);
+    }
+}
+static void put_tensor(Stager& sg, const Ckpt& ck, const Mat& m, int at, const std::string& name, long long R, long long C, int r0, int rows, int c0) {
+    const TensorInfo& t = ck.get(name + ".weight", "BF16", {R, C});
+    const TensorInfo* q = m.fmt == F8 ? &ck.get(name + ".qscale_weight", "F32", {R, C / 32}) : nullptr;
+    put_rows(sg, m, at, t.data, q ? q->data : nullptr, C, r0, rows, c0);
+}
 static float sigmoidf(double x) { return (float)(1 / (1 + std::exp(-x))); }
 
 void Engine::Impl::load_card(const SafeTensors& st, int r) {
@@ -82,28 +100,20 @@ void Engine::Impl::load_card(const SafeTensors& st, int r) {
         m.p = k.mal<char>(m.bytes() * copies);
         return m;
     };
+    auto slice = [&](int kind, int rows, int nb, int fmt = F8, int tc = 1) {   // that may go: Card::sl; kind -1: alone, at the end of load_card
+        Mat m; m.rows = rows, m.nb = nb, m.fmt = fmt, m.tc = tc;
+        m.p = kind < 0 ? k.lone<char>(m.bytes()) : k.slice(kind, m.bytes());
+        return m;
+    };
     // bf16 rows of a full input, with room behind them for the other cards' rows where the prefill lets the owner of a token compute those too (Prefill::load_owner fills it); the matrix is the card's own rows
     const bool all_rows = pf_owner();
     auto wide = [&](int rows, int all) { Mat m = mat(BF, 0, all_rows && all ? all : rows, 96); m.rows = rows; return m; };
-    // rows [r0, r0 + rows) and columns [c0, c0 + 32 nb) of a bf16 matrix of C columns at `data` (F8: its scales at `qd`) into the rows of m from `at` on
-    auto put_at = [&](Mat& m, int at, const char* data, const char* qd, long long C, int r0, int rows, int c0) {
-        const int tr = m.tc ? 16 : 4, w = m.nb * 64, step = (int)std::min<u64>(rows, (Stager::CAP - 4096) / (w + m.nb * 4) / tr * tr);
-        MCHECK(row_whole(m.fmt, m.tc, at) && row_whole(m.fmt, m.tc, rows) && at + rows <= m.rows, "rows %d .. %d of a matrix of %d are no whole tiles", at, at + rows, m.rows);
-        for (int a = 0; a < rows; a += step) {
-            const int n = std::min(step, rows - a);
-            std::function<Stager::Src(int)> sc;
-            if (qd) sc = [=](int) { return Stager::Src{qd + ((size_t)(r0 + a) * (C / 32) + c0 / 32) * 4, (u64)C / 32 * 4, (u64)m.nb * 4}; };
-            sg.pack(m.fmt, m.tc, m.nb, n, 1, m.p + row_at(m.fmt, m.tc, m.nb, at + a), 0, [=](int) { return Stager::Src{data + ((size_t)(r0 + a) * C + c0) * 2, (u64)C * 2, (u64)w}; }, sc);
-        }
-    };
-    auto put = [&](Mat& m, int at, const std::string& name, long long R, long long C, int r0, int rows, int c0) {
-        const TensorInfo& t = ck.get(name + ".weight", "BF16", {R, C});
-        const TensorInfo* q = m.fmt == F8 ? &ck.get(name + ".qscale_weight", "F32", {R, C / 32}) : nullptr;
-        put_at(m, at, t.data, q ? q->data : nullptr, C, r0, rows, c0);
-    };
+    auto put_at = [&](Mat& m, int at, const char* data, const char* qd, long long C, int r0, int rows, int c0) { put_rows(sg, m, at, data, qd, C, r0, rows, c0); };
+    auto put = [&](Mat& m, int at, const std::string& name, long long R, long long C, int r0, int rows, int c0) { put_tensor(sg, ck, m, at, name, R, C, r0, rows, c0); };
     // Cold experts (Config::cold, moe_heat.h): the routed experts of each MoE layer in the order of moe_heat.h, the least routed last; the gate rows and the bias in the same order,
     // so the router's ids are places in that order. The experts are loaded last: what the other weights leave free decides how many stay in VRAM (cold_hot)
-    const bool heat = cfg.cold > 0 || (cfg.cold < 0 && ng_pick(true, false, false)) || cfg.cold == -2;   // (-1: only two cards of 24 GB are too few for all experts)
+    if (r == 0) heat_room = !XTAB && (cfg.cold == -2 || (cfg.cold < 0 && ng_pick(false, true, false, false)));
+    const bool heat = !XTAB && (cfg.cold > 0 || (cfg.cold < 0 && ng_pick(false, true, false, false)) || cfg.cold == -2);   // (XTAB: the experts keep the checkpoint's ids and lie by place, load_place.cuh)   // (-1: only two cards of 24 GB are too few for all experts)
     struct Later { int li, mi; std::string f; bool low; };
     std::vector<Later> later;
     int nmoe = 0;
@@ -160,11 +170,12 @@ void Engine::Impl::load_card(const SafeTensors& st, int r) {
             put_at(l.rd, 0, g.data(), nullptr, H, 0, RTR[r], 0);
         }
         put(l.rd, RTR[r], f + "routed_expert_down_proj", LAT, H, r * LATR, LATR, 0);
-        l.up = mat(BF, 0, H, LATR / 32);
+        const bool stays = li < 0;                                     // the MTP layer's: never in a whole matrix
+        l.up = stays ? mat(BF, 0, H, LATR / 32) : slice(0, H, LATR / 32, BF, 0);
         put(l.up, 0, f + "routed_expert_up_proj", H, LAT, 0, H, r * LATR);
-        l.s1 = mat(F8, 1, Er, 96);
+        l.s1 = stays ? mat(F8, 1, Er, 96) : slice(0, Er, 96);
         put(l.s1, 0, f + "shared_experts.w1", 4096, H, ER0[r], Er, 0);
-        l.s2 = mat(F8, 1, H, Eb);
+        l.s2 = slice(stays ? -1 : 0, H, Eb);
         put(l.s2, 0, f + "shared_experts.w2", H, 4096, 0, H, ER0[r]);
         l.s2c = by_col(l.s2, 1);
         const TensorInfo& bi = ck.get(f + "router_biases", "F32", {NEXP});
@@ -187,7 +198,7 @@ void Engine::Impl::load_card(const SafeTensors& st, int r) {
             put(l.gdp, GQR, a + "wk", 9216, H, r * 3 * GQR, 3 * GQR, 0);
             put(l.gdp, 4 * GQR, a + "wv", 4608, H, r * 3 * GOR, 3 * GOR, 0);
             put(l.gdp, 4 * GQR + 3 * GOR, a + "wo_gate", 1536, H, r * GOR, GOR, 0);
-            l.wo = mat(hfmt, 1, H, GOR / 32);
+            l.wo = slice(1, H, GOR / 32, hfmt);
             put(l.wo, 0, a + "wo", H, 1536, 0, H, r * GOR);
             l.db = wide(4 * GHC, 4 * GHC * NG);
             put(l.db, 0, a + "w_decay", 24, H, r * GHC, GHC, 0);
@@ -214,9 +225,9 @@ void Engine::Impl::load_card(const SafeTensors& st, int r) {
         l.ffn = read(f + "ffn_connection.reader.read_logit", f + "ffn_norm.weight");
         l.wffn = write(f + "ffn_connection");
         if (b.ffn == '-') {
-            l.s1 = mat(F8, 1, DFR, 96);
+            l.s1 = slice(2, DFR, 96);
             put(l.s1, 0, f + "ffn.ffn.w1", 12288, H, r * DFR, DFR, 0);
-            l.s2 = mat(F8, 1, 2 * H, DFR / 64);   // two column halves, one below the other
+            l.s2 = slice(2, 2 * H, DFR / 64);     // two column halves, one below the other
             for (int h = 0; h < 2; h++) put(l.s2, h * H, f + "ffn.ffn.w2", H, 12288, 0, H, r * DFR + h * DFR / 2);
             l.s2c = by_col(l.s2, 2);
             continue;
@@ -252,6 +263,14 @@ void Engine::Impl::load_card(const SafeTensors& st, int r) {
         k_pack_draft<<<VR[r], DR, 0, k.s>>>((const bf16*)k.head.p, mx[r].u, mx[r].low, VR[r]);
         CU(cudaGetLastError());
     }
+    if constexpr (XTAB) {                                              // by place: the main layers in their order, the MTP layer's last (load_place.cuh)
+        CU(cudaStreamSynchronize(k.s));
+        std::vector<XLater> v;
+        for (const Later& x : later) if (x.li >= 0) v.push_back({x.li, x.f, x.low});
+        for (const Later& x : later) if (x.li < 0) v.push_back({x.li, x.f, x.low});
+        xtab_load(sg, ck, r, v);
+        return;
+    }
     // the routed experts: the MTP layer's in VRAM, then the main layers', the least routed of each layer in host memory as far as VRAM is short
     for (const Later& x : later) if (x.li < 0) load_experts(sg, ck, mt[r].L[0], x.f, r, x.low, nullptr, nullptr, NEXP, 0);
     CU(cudaStreamSynchronize(k.s));
@@ -263,7 +282,10 @@ void Engine::Impl::load_card(const SafeTensors& st, int r) {
         const double keep = env_double("M5_COLD_KEEP_GB", COLD_KEEP_GB) * 1073741824. + pool_spare(r) * 1073741824.;   // GiB a card keeps free after the experts (4): more: a longer context, more experts in host RAM
         u64 fixed = 0;                                                 // INT8 row scales of the prefill, a 2 MB chunk per range at most from rounding
         for (const Later& x : later) if (x.li >= 0) fixed += (x.low ? (u64)NEXP * (ER[r] + LAT) : 0) + (4ull << 20);
-        hot = cfg.cold >= 0 ? NEXP - std::min(cfg.cold, NEXP) : (int)std::clamp(((double)fr - keep - fixed) / ((double)per * nmoe), 0., (double)NEXP);
+        fixed += own_room(r);                              // the owner's whole matrices come later (load_own); experts make room for them
+        auto fit = [&](double more) { return (int)std::clamp(((double)fr - keep - more - fixed) / ((double)per * nmoe), 0., (double)NEXP); };
+        hot = cfg.cold >= 0 ? NEXP - std::min(cfg.cold, NEXP) : fit(0);
+        if (cfg.cold < 0 && cfg.chunk) if (const int a = ahead_most(NEXP - hot, ahead_want(), link.p2p)) hot = fit((double)a * per);   // the experts make room for the place (Prefill::bring), not the K/V pool
     }
     CUdevice cd; int numa = 0;
     if (cuDeviceGet(&cd, dev_of(r)) != CUDA_SUCCESS || cuDeviceGetAttribute(&numa, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, cd) != CUDA_SUCCESS || numa < 0) numa = 0;
@@ -273,9 +295,14 @@ void Engine::Impl::load_card(const SafeTensors& st, int r) {
         MCHECK(pins.take(hb, 4e9), "card %d: %d of %d experts per layer would go to host memory (%.1f GB pinned; the cards together: %.1f GB before it, host RAM headroom %.1f GB "
                "at the start, MemAvailable %.1f GB now): not enough host memory", r, NEXP - hot, NEXP, hb / 1e9, pins.taken / 1e9, pins.room / 1e9, qe_hostmem::available() / 1e9);
     }
-    for (const Later& x : later) if (x.li >= 0) load_experts(sg, ck, k.L[x.li], x.f, r, x.low, heat ? HEAT[x.mi] : nullptr, hot < NEXP ? &xr[r] : nullptr, hot, numa);
+    const bool own = experts_own_memory(NG, link.peers, qe_vmm::supported(dev_of(r)), hot, NEXP);
+    for (const Later& x : later) if (x.li >= 0) load_experts(sg, ck, k.L[x.li], x.f, r, x.low, heat ? HEAT[x.mi] : nullptr, own ? &xr[r] : nullptr, hot, numa);
     CU(cudaStreamSynchronize(k.s));
-    ncold[r] = NEXP - hot, coldb[r] = (u64)(NEXP - hot) * per * nmoe;
+    ncold[r] = NEXP - hot, coldb[r] = (u64)(NEXP - hot) * per * nmoe, cold0[r] = NEXP;
+    if (hot < NEXP) for (const Mat* m : {&k.L[later.front().li].ew1, &k.L[later.front().li].ew2}) {   // whole chunks of the ranges are VRAM: the first experts behind `hot` can lie in one, or across its edge
+        const u64 ch = xr[r].back().chunk, e = m->bytes(), first = ((e * hot + ch - 1) / ch * ch + e - 1) / e;
+        cold0[r] = std::min(NEXP, std::max(cold0[r] == NEXP ? 0 : cold0[r], (int)first));
+    }
     if (heat) fprintf(stderr, "mistral5: card %d: %d of %d routed experts per layer in host RAM (%.2f GiB pinned; the least routed by moe_heat.h; M5_COLD, M5_COLD_KEEP_GB)\n", r, NEXP - hot, NEXP,
                       (double)(NEXP - hot) * per * nmoe / 1073741824.);
 }
@@ -291,11 +318,13 @@ static void load_experts(Stager& sg, const Ckpt& ck, Layer& l, const std::string
         if (!xr) { m->p = k.mal<char>(m->bytes() * NEXP); continue; }
         xr->emplace_back();                                            // the first `hot` experts in VRAM (whole 2 MB chunks), the rest host memory mapped for this card
         qe_vmm::Range& g = xr->back();
-        MCHECK(g.reserve(dev_of(r), m->bytes() * NEXP, 2u << 20, "mistral5 experts"), "card %d: cannot reserve an address range for the experts", r);
-        const size_t nd = std::min(g.ch.size(), (size_t)((m->bytes() * hot + g.chunk - 1) / g.chunk));
-        MCHECK(g.map_chunks(0, nd, k.s, nullptr, false), "card %d: no VRAM for %d experts per layer; set M5_COLD (experts per layer in host RAM) higher", r, hot);
-        MCHECK(g.map_chunks(nd, g.ch.size(), k.s, nullptr, false, numa), "card %d: no host memory (NUMA node %d) for %d experts per layer", r, numa, NEXP - hot);
-        m->p = g.base;
+        MCHECK(g.reserve(dev_of(r), m->bytes() * NEXP + (KEEP && m == &l.ew1 ? KEEP_VA : 0), 2u << 20, "mistral5 experts"), "card %d: cannot reserve an address range for the experts", r);
+        const size_t nx = (m->bytes() * NEXP + g.chunk - 1) / g.chunk, nd = std::min(nx, (size_t)((m->bytes() * hot + g.chunk - 1) / g.chunk));
+        const bool got = g.map_chunks(0, nd, k.s, nullptr, false);
+        MCHECK(got || hot < NEXP, "card %d: cannot allocate the %d experts per layer in VRAM", r, hot);
+        MCHECK(got, "card %d: no VRAM for %d experts per layer; set M5_COLD (experts per layer in host RAM) higher", r, hot);
+        MCHECK(g.map_chunks(nd, nx, k.s, nullptr, false, numa), "card %d: no host memory (NUMA node %d) for %d experts per layer", r, numa, NEXP - hot);
+        m->p = g.base, k.used += nd * g.chunk;
     }
     if (exp8) l.lo1 = k.mal<unsigned char>((u64)NEXP * Er + 4), l.lo2 = k.mal<unsigned char>((u64)NEXP * LAT);
     const int N = 64;
@@ -320,7 +349,8 @@ static void load_experts(Stager& sg, const Ckpt& ck, Layer& l, const std::string
 }
 
 void Engine::Impl::load() {
-    SafeTensors st;
+    ck.reset(new SafeTensors);                             // open until load_own() has what it takes
+    SafeTensors& st = *ck;
     std::vector<std::string> files;
     for (const auto& e : std::filesystem::directory_iterator(cfg.model)) if (e.path().extension() == ".safetensors") files.push_back(e.path().string());
     std::sort(files.begin(), files.end());
@@ -337,5 +367,13 @@ void Engine::Impl::load() {
         MCHECK(f.good() && f.peek() == EOF, "%s: expected %zu bytes, %d directions in bf16", cfg.mtp_basis.c_str(), dirs.size() * 2, DR);
     }
     pins.room = (double)qe_hostmem::headroom(true), pins.taken = 0;   // once for all cards: they pin at once (load_pins.h)
+#ifdef M5_XTAB                                            // the test build of the table: one map for all cards, every half in a slot but M5_XTAB_HOME of them, places shuffled by M5_XTAB_SEED (0: in order)
+    {
+        int nl = cfg.mtp != 0;
+        for (const Block& b : blocks) nl += b.ffn == 'E';
+        const int n = nl * NEXP * 2, home = std::clamp(env_int("M5_XTAB_HOME", 0), 0, n), seed = env_int("M5_XTAB_SEED", 1);
+        xtab_init(nl, cfg.mtp != 0, n - home, env_int("M5_XTAB_COPY", 0), env_int("M5_XSPARE", 0), seed != 0, (unsigned)seed);
+    }
+#endif
     par(NG, [&](int r) { load_card(st, r); });
 }

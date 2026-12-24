@@ -1,7 +1,7 @@
 """CPU test of Mistral 5 image input [m5-vision] (server/formats/mistral.py, server/features/vision_mistral.py). No GPU:
 CUDA is hidden before torch loads, and the test checks that building the encoder touches no card.
 
-  python3 tests/test_mistral_vision.py [group ...]   groups: sizes layout render tokens wait memory pixels encode
+  python3 tests/test_mistral_vision.py [group ...]   groups: sizes small layout render tokens wait memory pixels encode
 
 QE_MISTRAL5_MODEL: tekken.json + params.json + weights (default models/Mistral-5-Nano).
 QE_MISTRAL5_VREF: the CPU reference of tools/mistral5/m5_vision_ref.py (default models/Mistral-5-Nano-ref/vision);
@@ -27,7 +27,7 @@ _nv.nvmlInit = _no_nvml
 sys.modules["pynvml"] = _nv
 MODEL = os.environ.get("QE_MISTRAL5_MODEL", os.path.join(HERE, "..", "models", "Mistral-5-Nano"))
 VREF = os.environ.get("QE_MISTRAL5_VREF", os.path.join(HERE, "..", "models", "Mistral-5-Nano-ref", "vision"))
-GROUPS = sys.argv[1:] or ["sizes", "layout", "render", "tokens", "wait", "memory", "pixels", "encode"]
+GROUPS = sys.argv[1:] or ["sizes", "small", "layout", "render", "tokens", "wait", "memory", "pixels", "encode"]
 
 import jinja2  # noqa: E402
 import numpy as np  # noqa: E402
@@ -64,12 +64,16 @@ def encoder():
 
 class FakeRows(vm.MistralVision):
     """the real preprocessing and layout; the encoder replaced by rows that say which image and row they are"""
-    def encode(self, patches, grid):
-        rows = (grid[0] // 2) * (grid[1] // 2)
-        e = torch.zeros(rows, 3072)
-        e[:, 0] = float(patches.shape[0])
-        e[:, 1] = torch.arange(rows, dtype=torch.float32)
-        return e
+    def encode_pass(self, items):
+        self.passes = getattr(self, "passes", []) + [[p.shape[0] for p, _ in items]]
+        out = []
+        for patches, grid in items:
+            rows = (grid[0] // 2) * (grid[1] // 2)
+            e = torch.zeros(rows, 3072)
+            e[:, 0] = float(patches.shape[0])
+            e[:, 1] = torch.arange(rows, dtype=torch.float32)
+            out.append(e)
+        return out
 
 
 def rows_of(ids, start):
@@ -101,6 +105,18 @@ def g_sizes():
     v2 = vm.MistralVision(MODEL, "cpu", max_pixels=560 * 560)
     check("sizes", "--max-image-pixels lowers the long side", v2.max_side == 560 and vm.grid_of(1000, 500, 560) == (20, 10),
           v2.max_side)
+
+
+def g_small():
+    """Very small and odd sizes: pixels and ids are those of the vendor's processor (mistral_common 1.13.1, ImageEncoder; compared bit for bit on 2026-12-23, 12 of 12 pictures). A red square of
+    8 x 8 is one row of one colour there too: that the model calls it white is the model's own answer"""
+    v = vm.MistralVision(MODEL, "cpu")
+    for (w, h), (ph, pw), ids in (((8, 8), (2, 2), [IMG, END]), ((1, 1), (2, 2), [IMG, END]), ((28, 28), (2, 2), [IMG, END]), ((56, 56), (4, 4), [IMG, IMG, BRK, IMG, IMG, END])):
+        x, grid = v.preprocess(Image.new("RGB", (w, h), (230, 20, 20)))
+        mean = x.reshape(-1, 3, 196).mean((0, 2))
+        check("small", f"{w}x{h} red", grid == (ph, pw) and v.layout(grid) == ids and np.ptp(x.reshape(-1, 3, 196), axis=(0, 2)).max() < 1e-5 and np.allclose(mean, (1.565, -1.452, -1.196), atol=1e-3), (grid, v.layout(grid), mean))
+    x, grid = v.preprocess(Image.new("RGB", (300, 40), (0, 0, 0)))
+    check("small", "300x40", grid == (4, 22) and len(v.layout(grid)) == 24, grid)
 
 
 def g_layout():
@@ -225,7 +241,7 @@ def g_memory():
     check("memory", "building the encoder loads no weights", v.whost is None)
     check("memory", "building the encoder starts no CUDA", not torch.cuda.is_initialized())
     need = {n: v.need_bytes(n) / 2 ** 20 for n in (256, 4144, 12100)}
-    check("memory", "need per encode, BF16 (default), above the measured peaks 378 / 411 / 612 MiB: 532 / 593 / 717 MiB",
+    check("memory", "need per encode, fp16 (default) and BF16: 532 / 593 / 717 MiB",
           [round(x) for x in need.values()] == [532, 593, 717], need)
     v.dt = torch.float32  # (QE_VISION_DTYPE=fp32)
     need = {n: v.need_bytes(n) / 2 ** 20 for n in (256, 4144, 12100)}

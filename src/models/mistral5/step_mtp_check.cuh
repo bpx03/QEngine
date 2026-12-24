@@ -124,6 +124,8 @@ bool Engine::check_mtp(const std::vector<int>& ids, int N) {
         }
         return h;
     };
+    warm(std::min(MTPR, e.cfg.rows), false);                 // as a start does: every graph of a pass is made here, none in a reply (the end of this check)
+    const size_t graphs = e.mt[0].graph.size();
     std::vector<int> want;
     prefill_prompts({ids});
     for (int i = 0; i < N; i++) run(1), want.push_back(token(0, np - 1 + i));
@@ -217,7 +219,16 @@ bool Engine::check_mtp(const std::vector<int>& ids, int N) {
         c.verdict(how + ": a NaN in the state ends the sequence", threw && !alive(0) && !m->dead);
         prefill_prompts({ids});
         c.verdict(how + ": whole again after a reset", same(generate(0, 40, opt(ids.back())), 0));
+        if (!adapt) {                                        // (a fixed number of drafts: the choice does not depend on times)
+            e.sync_all();
+            for (Card& x : e.mt) { x.use(); CU(cudaMemset(x.R, 0xff, (size_t)x.rows * RREC * 4)); CU(cudaDeviceSynchronize()); }
+            prefill_prompts({ids});
+            SpecStats q;
+            const auto b = generate(0, N, opt(ids.back()), &q);
+            c.verdict(how + ": NaN in the streams of the passes: as many drafts hold after a reset", b == want && q.tokens - q.steps == took, std::to_string(q.tokens - q.steps) + " of " + std::to_string(took));
+        }
     }
+    c.verdict("a warm start: no graph of a pass was made later (" + std::to_string(graphs) + ")", e.mt[0].graph.size() == graphs, std::to_string(e.mt[0].graph.size() - graphs) + " made in replies");
     printf("mtp: %d of %d ok\n", c.runs - c.bad, c.runs);
     return !c.bad;
 }

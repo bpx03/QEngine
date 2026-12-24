@@ -18,6 +18,7 @@ void Engine::Impl::Prefill::bench() {
     std::vector<int> ids(chunk + 1);
     for (int i = 0; i <= chunk; i++) ids[i] = (i * 7919) % 100000;
     need_part();
+    if (xfown) cards([&](int, Card& c, PfCard& q) { q.xf = c.seen<bf16>((u64)chunk * H); }), xfown = false;   // the bench puts inputs of whole lanes there
     if (!p.ry[0]) k.use(), p.ry[0] = k.mal<float>((u64)chunk * RTR[0]), p.rz[0] = k.mal<bf16>((u64)chunk * LATR);   // the owner form has none
     start(chunk, ids.data());
     for (auto& n : lanes()) coll(n, nullptr, 0, 2, b);
@@ -49,14 +50,37 @@ void Engine::Impl::Prefill::bench() {
         for (size_t i = 0; i < y0.size(); i++) d += (y1[i] - y0[i]) * (double)(y1[i] - y0[i]), n += (double)y0[i] * y0[i];
         printf("  INT8 against bf16 inputs: relative error %.2e\n", std::sqrt(d / n));
     }
+    const bool of = e.own & OWN_FFN && e.own & OWN_DENSE && e.own & OWN_WO;
+    if (of) for (int m : {T / NG, 604 / NG}) {           // the owner's products: its third of the tokens, whole matrices
+        const double u = m * 1e-9, x = m == T / NG;
+        PfG w = mk(L.wo, nullptr, GOR, m, p.part, H);
+        w.w = L.fwo, w.nb *= NG;
+        for (int i = 0; i < NG; i++) w.xg[i] = p.xm + (u64)i * m * GOR;
+        printf(" the owner's, %d tokens\n", m);
+        [&]<size_t... I>(std::index_sequence<I...>) { (time(("wo in blocks of " + std::to_string(PF_I8W[I].wb) + " x " + std::to_string(PF_I8W[I].n)).c_str(), u * H * 1536, 0, [&] { gemm_as<I8S, P_RAW, false, PF_I8W[I].wb, PF_I8W[I].n>(k, w, nullptr); }), ...); }(std::make_index_sequence<std::size(PF_I8W)>());
+        time("GDP wo", u * H * 1536, 31 * x, [&] { gemm<I8S, P_RAW>(k, w); });
+        time("shared w1", u * 4096 * H, 28 * x, [&] { gemm<F8, P_FP8>(k, mk(L.fs1, p.xm, H, m, as, 4096)); });
+        PfG v = mk(L.fs2, as, 4096, m, p.part, H);
+        v.ts[0] = p.ss[0], v.tn = LAT, v.w2 = L.fup, v.nb2 = LAT / 32, v.x2 = p.lx;
+        time("shared w2, latent up", u * (4096 + LAT) * H, 28 * x, [&] { gemm<F8, P_RAW, true>(k, v); });
+    } else {
+    MCHECK(!(e.own & OWN_FFN), "--pf-bench knows the forms M5_OWN_FFN=0 and 2, this start has %d", e.own);   // (the slices of w2 are gone)
     time("GDP wo", t * H * GOR, 31, [&] { g(mk(L.wo, p.xm, H, T, p.part, H)); });
     time("shared w1", t * ER[0] * H, 28, [&] { gemm<F8, P_FP8>(k, mk(L.s1, p.xf, H, T, as, ER[0])); });
     time("shared w2", t * ER[0] * H, 28, [&] { gemm<F8, P_RAW>(k, mk(L.s2, as, ER[0], T, p.part, H)); });
+    }
     const Layer& D = k.L[0];
-    time("dense w1", t * DFR * H, 3, [&] { gemm<F8, P_FP8>(k, mk(D.s1, p.xf, H, T, as, DFR)); });
-    time("dense w2", t * DFR * H, 3, [&] { PfG q = mk(D.s2, as, DFR, T, p.part, H); q.rows = H; gemm<F8, P_RAW>(k, q); q.w += D.s2.bytes() / 2, q.x += DFR / 2; gemm<F8, P_ADD>(k, q); });
+    if (of) {
+        const int m = T / NG;
+        const double u = m * 1e-9;
+        time("dense w1", u * 12288 * H, 3, [&] { gemm<F8, P_FP8>(k, mk(D.fs1, p.xm, H, m, as, 12288)); });
+        time("dense w2", u * 12288 * H, 3, [&] { gemm<F8, P_RAW>(k, mk(D.fs2, as, 12288, m, p.part, H)); });
+    } else {
+        time("dense w1", t * DFR * H, 3, [&] { gemm<F8, P_FP8>(k, mk(D.s1, p.xf, H, T, as, DFR)); });
+        time("dense w2", t * DFR * H, 3, [&] { PfG q = mk(D.s2, as, DFR, T, p.part, H); q.rows = H; gemm<F8, P_RAW>(k, q); q.w += D.s2.bytes() / 2, q.x += DFR / 2; gemm<F8, P_ADD>(k, q); });
+    }
     time("router, latent down", t * (RTR[0] + LATR) * H, 28, [&] { PfG q = mk(L.rd, p.xf, H, T, p.ry[0], RTR[0]); q.y2 = p.rz[0], q.nr = RTR[0]; gemm<BR, P_RD>(k, q); });
-    time("latent up", t * LATR * H, 28, [&] { gemm<BR, P_ADD>(k, mk(L.up, p.lx, LATR, T, p.part, H)); });
+    if (!of) time("latent up", t * LATR * H, 28, [&] { gemm<BR, P_ADD>(k, mk(L.up, p.lx, LATR, T, p.part, H)); });
     PfCut a2 = cut(0);                                   // experts: every expert as often as any other
     bf16 *lat = a2.get<bf16>((u64)T * LAT), *a1 = a2.get<bf16>((u64)T * TOPK * ER[0]);
     float *o2 = a2.get<float>((u64)T * TOPK * LAT), *w = a2.get<float>(T * TOPK), *ew = a2.get<float>(T * TOPK), *ls = a2.get<float>(T);
@@ -76,9 +100,10 @@ void Engine::Impl::Prefill::bench() {
     CU(cudaMemcpy(ew, we.data(), we.size() * 4, cudaMemcpyHostToDevice));
     CU(cudaMemcpy(lat, la.data(), la.size() * 2, cudaMemcpyHostToDevice));
     CU(cudaMemcpy(ls, mx.data(), mx.size() * 4, cudaMemcpyHostToDevice));
-    k_pf_plan<<<1, 1024, 0, k.s>>>(rid, ew, T * TOPK, row, w, inv, ul, nu, PF_TOK, nullptr, nullptr);
+    k_pf_plan<<<1, 1024, 0, k.s>>>(rid, ew, T * TOPK, row, w, inv, ul, nu, PF_TOK, nullptr, nullptr, NEXP);
     PfG g1 = mk(L.ew1, lat, LAT, 0, a1, ER[0]), g2 = mk(L.ew2, a1, ER[0], 0, o2, LAT);
     g1.estride = L.ew1.bytes(), g2.estride = L.ew2.bytes(), g1.xi = row, g1.ew = w;
+    if constexpr (XTAB) g1.am = g2.am = (const char*)L.xt, g1.a0 = 0, g2.a0 = 1;
     for (PfG* q : {&g1, &g2}) q->ul = ul, q->nu = nu, q->units = T * TOPK / PF_TOK + NEXP;
     time("expert w1", t * TOPK * ER[0] * LAT, 28, [&] { gemm<F4, P_EXP>(k, g1); });
     time("expert w2", t * TOPK * ER[0] * LAT, 28, [&] { gemm<F4C, P_RAW>(k, g2); });
@@ -122,12 +147,13 @@ void Engine::Impl::Prefill::bench8(int b) {
             if (ls) *fu = a.get<float2>(nu8);
             CU(cudaMemcpy(rid, ri.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
             CU(cudaMemcpy(ew, we.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
-            k_pf_plan<<<1, 1024, 0, k.s>>>(rid, ew, n, row, w, inv, ul, nu, PF_TOK, ls, ls ? *fu : nullptr);
+            k_pf_plan<<<1, 1024, 0, k.s>>>(rid, ew, n, row, w, inv, ul, nu, PF_TOK, ls, ls ? *fu : nullptr, NEXP);
             CU(cudaMemcpy(iv.data(), inv, (size_t)n * 4, cudaMemcpyDeviceToHost));
         };
         auto pair = [&](int n, int* row, float* w, int* ul, int* nu) {
             PfG g1 = mk(L.ew1, nullptr, LAT, 0, nullptr, ER[0]), g2 = mk(L.ew2, nullptr, ER[0], 0, nullptr, LAT);
             g1.estride = L.ew1.bytes(), g2.estride = L.ew2.bytes(), g1.xi = row, g1.ew = w;
+    if constexpr (XTAB) g1.am = g2.am = (const char*)L.xt, g1.a0 = 0, g2.a0 = 1;
             for (PfG* q : {&g1, &g2}) q->ul = ul, q->nu = nu, q->units = n / PF_TOK + NEXP;
             return std::pair<PfG, PfG>(g1, g2);
         };
@@ -457,9 +483,15 @@ void Engine::prefill_turns(const std::vector<int>& text, int hist, const std::ve
     ids.resize(hist + 8192);
     reset({ids});
     printf("history of %d tokens: %.1f s\n", hist, prefill(0, std::vector<int>(ids.begin(), ids.begin() + hist), 0, ids[hist]));
-    const std::array<int, 2> cases[] = {{hist, 604}, {hist, 1804}, {hist, 5004}, {0, 8014}};
+    std::vector<std::array<int, 2>> cases = {{hist, 604}, {hist, 1804}, {hist, 5004}, {0, 8014}};
+    if (const char* ts = getenv("M5_PF_TURN_SIZES")) {       // other lengths behind the history, e.g. 25,64,128 (short turns [m5-pf-small])
+        cases.clear();
+        std::stringstream ss(ts);
+        for (std::string f; std::getline(ss, f, ',');) if (const int T = atoi(f.c_str()); T > 0 && T <= 8192) cases.push_back({hist, T});
+    }
     const int was = e.pf->xmode;
-    for (int x : modes) MCHECK(e.pf->flex || !((x ^ was) & 4), "form 4 can be switched only if the start had bit 8 (M5_PF_X=15)");
+    for (int x : modes) MCHECK(e.pf->flex || !((x ^ was) & (4 | 512 | 1024 | 2048)), "forms 4, 512, 1024 and 2048 can be switched only if the start had bit 8 (M5_PF_X=4095)");
+    for (int x : modes) MCHECK(!(x & ~was & PFX_AHEAD), "form %d needs the place that a start with bit %d makes", x, PFX_AHEAD);
     auto wipe = [&](u64* h) {                            // the recurrent states: their hash, then zeros
         for (Card& k : e.c) {
             k.use();

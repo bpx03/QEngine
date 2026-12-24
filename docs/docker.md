@@ -31,13 +31,18 @@ docker run -d --name qengine --restart unless-stopped --gpus all --ipc=host --ul
   (`-e FLASH_PAR=pp`); anything after the image name, or `QE_EXTRA_ARGS`, goes to the server (`--think 0`,
   `--vision 1`).
 - Keep the `qengine-cache` volume: it holds the GEMM tuning table, the downloaded 27B files and the stats.
+- **`--memory` does not count pinned host memory.** Mistral 5 Nano on one card keeps about 46 GiB of experts there; a container with
+  `--memory 64g` ran fine and showed only 4 GiB. The start plans with the free memory of the host, not with the container's limit, so
+  look at the host's memory when other programs run beside it.
 - `--ipc=host` and `--ulimit memlock=-1` are needed for the pinned host memory. On SELinux hosts (Fedora, RHEL) add
   `--security-opt label=disable`.
 - Port 8080: the API. Port 9393: monitoring dashboard, `/api/stats`, Prometheus `/metrics`.
 - `--disk-cache` needs a directory the container can write and that outlives it. Mount one, e.g.
   `-v /path/to/kv-cache:/kv-cache`, and add `--disk-cache /kv-cache` after the image name.
-- DeepSeek-V4.1-Flash, GLM-5.3-Flash, gpt-oss-120B, Inkling-2-Mini and Mistral 5 Nano: the mount and the settings are
+- DeepSeek-V4.1-Flash, GLM-5.3-Flash, gpt-oss-120B, Inkling-2-Mini, Mistral 5 Nano and Muse Glimmer 1.5: the mount and the settings are
   under "Docker" on each model page. The DSV4, GLM, gpt-oss and Inkling engines add cuBLAS to the image.
+- Mistral 5 Nano has a build for each number of cards, one to four, and the image carries all of them. The server takes the one for the
+  number of cards it gets, e.g. `-e QE_GPUS=0` for [one card](models/mistral-5-nano.md#one-card).
 - DeepSeek-V4.1-Flash reads faster with io_uring, which Docker's default seccomp profile blocks: see
   [io_uring and seccomp](#io_uring-and-seccomp).
 
@@ -85,12 +90,12 @@ There are two ways to allow it:
 
 | tag | what it is |
 |---|---|
-| `latest`, `2.6.2` | the current release, text only |
-| `vision`, `2.6.2-vision` | the current release with the image encoder (`--vision 1`) |
+| `latest`, `2.7.0` | the current release without PyTorch: text, and images and videos on Muse Glimmer 1.5 |
+| `vision`, `2.7.0-vision` | the current release with PyTorch, for images on the other models (`--vision 1`) |
 
 Earlier releases stay available under their version tags. Each tag below also exists with `-vision` at the end:
 
-- `2.6.0`, `2.5.0`, `2.4.0`, `2.3.0`, `2.2.0`, `2.1.0`, `2.0.0`
+- `2.6.2`, `2.6.0`, `2.5.0`, `2.4.0`, `2.3.0`, `2.2.0`, `2.1.0`, `2.0.0`
 - `1.7.4`, `1.7.3`, `1.7.2`, `1.7.1`, `1.7.0`, `1.6.2`, `1.6.1`, `1.6.0`, `1.5.1`, `1.5.0`
 - `1.3.6`, `1.3.5.9`, `1.3.5.8`, `1.3.5.7`, `1.3.5.6`, `1.3.5`
 - experimental: `1.3.5.5`, `1.3.5.4`, `1.3.5.3`, `1.3.5.2`, `1.3.5.1`
@@ -104,11 +109,11 @@ from your shell (`QE_DEVICES=0,2 docker compose up -d`); with neither set it use
 Unlike the `docker run` line above, it publishes the API on **all interfaces** (`QE_HOST_PORT`, default 8080) and the monitoring on 127.0.0.1
 (`QE_METRICS_HOST_PORT`, 9393). The server has no API keys, so anyone who can reach that port can use it: set
 `QE_HOST_PORT=127.0.0.1:8080` to keep it on this machine, or put it behind a firewall or an authenticating proxy.
-`QE_VISION_BUILD=0` builds the text-only image, `QE_REVISION` sets the build hash.
+`QE_VISION_BUILD=0` builds the image without PyTorch, `QE_REVISION` sets the build hash.
 
 ## Building the image
 
-`docker build -t qengine .` (with vision), `--build-arg VISION=0` (text only),
+`docker build -t qengine .` (with PyTorch), `--build-arg VISION=0` (without it),
 `--build-arg CUDA_ARCHS=86` (RTX 3090 code only, faster build), `--build-arg REVISION=$(git rev-parse HEAD)` (the
 build hash the monitoring headers show; without it they say `build unknown`). A rebuild on the same machine
 recompiles only the changed engine files (compiler cache in a BuildKit cache mount; `docker builder prune` clears it).

@@ -13,6 +13,7 @@ functions below, in the order of the source. A difference fails the test. What t
 - a buffer or a scratch layout changed (PfCard, the a.get<> calls, sizes such as SPK, LK16, XD8): the byte ranges in the same function.
   ORDER does not see this, nor a changed condition around a call; look at them by hand;
 - constants (chunk, split, block pattern): the lines at the top.
+A pull is one access of its stream whoever carries the bytes: a copy engine, or a kernel of the pulling card (k_pf_zp, short pieces).
 Accesses inside one kernel are not covered. The one wait the replay takes from the source itself is the own card's eH (review 3, H1).
 """
 import argparse
@@ -25,11 +26,12 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, 'src/models/mistral5/prefill.cuh')
 NG = int(sys.argv[sys.argv.index('--cards') + 1]) if '--cards' in sys.argv else 3
 H, PF, GC, TOPK, LAT, KSEL, PG, NHA, PSB = 3072, 128, 32, 10, 768, 2048, 2, 16, 544
-ER, NHQ, RTR = {3: ([1376, 1376, 1344], [6, 5, 5], [172, 172, 168]), 4: ([1024] * 4, [4] * 4, [128] * 4)}[NG]   # state_split.h
+ER, NHQ, RTR = {1: ([4096], [16], [512]), 2: ([2048] * 2, [8] * 2, [256] * 2), 3: ([1376, 1376, 1344], [6, 5, 5], [172, 172, 168]), 4: ([1024] * 4, [4] * 4, [128] * 4)}[NG]   # state_split.h
 NHQ0, LATR, GHC, DFR, MTC = [sum(NHQ[:g]) for g in range(NG)], LAT // NG, 24 // NG, 12288 // NG, 2 * H // NG
 GOR = GHC * 64
 SPK, LK16, XD8, DBR, EX8, YS, PSW = (KSEL + 32) * 2, H * 2 + H // 32 * 2, H + 128, 132, (ER[0] + 63) // 64 * 64, 768 * GHC, 20512
 RTB, PKB = 512 * 4 + LAT * 2, 864                         # router values of a token; its packet for the experts
+GOB, LT16 = GOR * 2, LAT * 2 + LAT // 32 * 2              # a card's values of a token in front of the GDP's wo; the experts' sums of a token as int16
 GATHER = SHARE_N = 16384
 ROUND = 82 * 8 // 2                                        # pairs that fill the workers of a card once
 KW = 36864                                                # KWIN, the positions whose K/V rows have room on a card at once: the engine's are 396,288 (-DM5_KWIN=36864 builds this one); the order of the steps is the same
@@ -46,19 +48,21 @@ for ch in 'M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM
     else:
         BLOCKS[-1][1] = ch
 NB = len(BLOCKS)
-FUNCS = ('coll', 'ready', 's1', 'packet', 'packets_in', 'plan_ahead', 'route_in', 'gdp', 'rows_done', 'after_rows', 'kv_out', 'kv_rows', 'kv_in', 'index_start', 'index_next', 'fetch', 'fetch_next', 'put', 'expand', 'lists', 'attend', 'scores', 'select', 'mqa', 's2', 'latents', 'have_latents', 's3', 'mtp_in', 'mtp_kv', 'start', 'run_chunk')
+FUNCS = ('listed', 'coll', 'ready', 's1', 'packet', 'packets_in', 'plan_ahead', 'plan_early', 'route_in', 'gdp', 'rows_done', 'after_rows', 'kv_out', 'kv_rows', 'kv_in', 'index_start', 'index_next', 'fetch', 'fetch_next', 'put', 'expand', 'lists', 'attend_as', 'attend', 'scores', 'select', 'mqa', 'experts8', 'bring', 'here', 's2', 'latents', 'latents_own', 'have_latents', 's3_own', 's3', 'mtp_in', 'mtp_kv', 'start', 'run_chunk')
 OWN_EH = 'wait p.cs[l] p.eH[l]'
 ORDER = {                                                 # --print shows the source's
-    'coll': ('record p.eP[l] k.s; wait p.cs[l] p.eP[l]; wait p.cs[l] c[g].eP[l]; wait p.cs[l] c[g].eP[l]; pull p.cs[l] d; k_pf_own_st on copy; k_pf_own on copy; record p.eS[l] p.cs[l]; '   # one of the two forms runs, on the same buffers
+    'listed': ('k_pf_units'),                             # on the compute stream, as every launch that reads the list: no access that another stream could meet
+    'coll': ('record p.eP[l] k.s; wait p.cs[l] p.eP[l]; wait p.cs[l] c[g].eP[l]; wait p.cs[l] c[g].eP[l]; pull p.cs[l] d; gemm; k_pf_own_st on copy; k_pf_own on copy; record p.eS[l] p.cs[l]; '   # one of the two forms runs, on the same buffers
         'wait p.cs[l] c[g].eS[l]; pull p.cs[l] p.xf+a; pull p.cs[l] xm8; pull p.cs[l] p.xm+a; record p.eM[l] p.cs[l]; wait p.cx[0] p.eS[l]; '
         'wait p.cx[0] c[g].eS[l]; pull p.cx[0] p.xs+a; record p.eD[l] p.cx[0]; pull p.cs[l] p.xs+a; record p.eD[l] p.cs[l]; packet; packets_in; plan_ahead; '
         'index_next; k_pf_unx8 on copy; gemm; record p.eB[l] p.cs[l]'),
     'ready': ('wait k.s p.eD[n.l]'),
-    's1': ('wait k.s p.eM[n.l]; ready; route_in; mqa; gdp; ready; route_in'),
+    's1': ('ready; route_in; plan_early; wait k.s p.eM[n.l]; ready; route_in; mqa; gdp; ready; route_in'),   # the first three: one card with the processor lane only (plan_early; not replayed here: one stream, no peer)
     'packet': ('wait s p.eS[l]; k_pf_unx8; gemm; gemm; record p.eO[l] s; gemm; k_pf_route; record p.eR[l] s; wait p.cs[l] p.eO[l]; cudaMemcpyAsync; '
         'wait p.cs[l] c[g].eO[l]; pull p.cs[l] d+q*rb; record p.eB[l] p.cs[l]'),
     'packets_in': ('wait p.cs[l] p.eR[l]; wait p.cs[l] c[g].eR[l]; pull p.cs[l] p.pkt+at; record p.eG[l] p.cs[l]'),
     'plan_ahead': ('wait p.cx[l] p.eG[i]; k_pf_packet; k_pf_plan; record p.eK p.cx[l]'),
+    'plan_early': ('wait k.s p.eG[n.l]; k_pf_route; k_pf_plan'),   # one card with the processor lane: the experts' lists in front of the mixer, all on the compute stream
     'route_in': ('gemm; record p.eR[l] st; wait st c[g].eR[l]; pull st p.ry[g]+(u64)n.t0*RTR[g]; pull st p.rz[g]+(u64)n.t0*LATR; record p.eG[l] st'),
     'gdp': ('dense8; gemm; gemm; wait k.s p.eB[n.l]; k_pf_prep; k_pf_scan; k_pf_hist; k_pf_gate; finish; finish'),
     'rows_done': ('record p.eC k.s'),
@@ -73,6 +77,7 @@ ORDER = {                                                 # --print shows the so
     'put': ('k_pf_kv; k_pf_kv'),
     'expand': ('k_pf_kvx; k_pf_kvx'),
     'lists': ('k_pf_lists; k_pf_merge'),
+    'attend_as': ('k_pf_attn_hl'),                        # few jobs: in place of k_pf_attn_h, on the same buffers
     'attend': ('k_pf_attn_h; k_pf_attn_h'),
     'scores': ('k_pf_score'),
     'select': ('expand; scores; k_pf_cut; expand; scores; k_pf_pick; expand; scores; k_pf_selunpack'),
@@ -82,15 +87,20 @@ ORDER = {                                                 # --print shows the so
         'wait p.cs[l] c[g].eH[l]; pull p.cs[l] s.pack?q[r].in[i]+s.fr[g]*s.sb:(char*); record p.eJ[l][j] p.cs[l]; wait k.s p.eJ[l][j]; wait k.s p.eW[l]; '
         'wait k.s p.eV; expand; k_pf_attn; lists; attend; record p.eX[l][x] k.s; k_pf_selunpack; record p.eX[l][0] k.s; wait p.cs[l] p.eH[l]; '
         'wait p.cs[l] c[g].eX[l][x]; pull p.cs[l] q[r].rv[g]+o; record p.eY[l] p.cs[l]; wait k.s c[g].eY[l]; k_pf_attn_s; finish'),
-    's2': ('s2; wait k.s p.eK; wait k.s p.eG[q.l]; k_pf_packet; k_pf_route; k_pf_plan; experts8; gemm; gemm; k_pf_sum10; k_pf_sum10; record p.eL[q.l] k.s; latents'),
+    's2': ('s2; wait k.s p.eK; wait k.s p.eG[q.l]; k_pf_packet; k_pf_route; k_pf_plan; here; experts8; gemm; here; gemm; record p.am.done k.s; k_pf_sum10q; k_pf_sum10; k_pf_sum10; k_pf_sum10; record p.eL[q.l] k.s; latents_own; latents; bring'),
+    'experts8': ('gemm8; k_pf_level; gemm8; gemm8; k_pf_level; here; gemm8'),   # in the text's order: first the arm of one card (two pieces of the experts' rows, no wait: nothing is brought), then the others'
+    'bring': ('wait a.s a.done; cudaMemcpyAsync; record a.in[j] a.s'),
+    'here': ('wait k.s c[r].am.in[j]'),
     'latents': ('wait p.cs[l] p.eL[l]; wait p.cs[l] p.eZ[first]; wait p.cs[l] c[g].eL[l]; pull p.cs[l] d; k_pf_lat on copy; record p.eQ[l] p.cs[l]; '
         'record p.eZ[l] p.cs[l]; wait p.cs[l] c[g].eQ[l]; pull p.cs[l] p.ss[g]+n.t0; record p.eZ[l] p.cs[l]'),
+    'latents_own': ('wait p.cs[l] p.eL[l]; wait p.cs[l] p.eZ[first]; wait p.cs[l] c[g].eL[l]; pull p.cs[l] d; k_pf_lat_own on copy; record p.eZ[l] p.cs[l]'),
     'have_latents': ('wait k.s c[g].eZ[n.l]'),
-    's3': ('ready; gemm; gemm; have_latents; gemm; gemm; gemm; finish; have_latents; finish'),
+    's3_own': ('ready; gemm; have_latents; gemm; gemm; gemm; s3_own'),   # (itself: the check with the shared expert alone)
+    's3': ('s3_own; ready; gemm; gemm; have_latents; gemm; gemm; gemm; finish; have_latents; finish'),
     'mtp_in': ('ready; k_pf_mtp_in; finish'),
     'mtp_kv': ('ready; k_pf_mqa_in; gemm; wait k.s p.eB[n.l]; put'),
     'start': ('cudaMemcpyAsync; cudaMemcpyAsync; cudaMemcpyAsync'),
-    'run_chunk': ('fetch_next; coll; s1; fetch_next; coll; s2; s2; s3; coll; mtp_in; coll; mtp_kv'),
+    'run_chunk': ('fetch_next; bring; coll; s1; fetch_next; coll; s2; s2; s3; coll; mtp_in; coll; mtp_kv'),
 }
 
 
@@ -101,7 +111,7 @@ def order():
     heads = [(m.start(), m.group(1)) for m in re.finditer(r'^    (?=\S)(?:static )?(?:template <[^\n]*> )?[\w:<>\*& ]+ (\w+)\([^\n]*\{', s, re.M)]
     call = re.compile(r'cudaStreamWaitEvent\((?P<ws>[\w.\[\]]+), (?P<we>c\[\(r \+ i\) % NG\]\.\w+(?:\[\w+\])?|[\w.\[\]]+)|cudaEventRecord\((?P<re>[\w.\[\]]+), (?P<rs>[\w.\[\]]+)\)'
                       r'|(?P<pull>\bpull)\((?P<ps>[\w.\[\]]+), (?P<pd>(?:[^,()]|\([^()]*\))+)|(?P<k>k_pf_\w+)(?:<[\w, ]+>)?<<<(?P<ks>.*?)>>>|\b(?P<f>gemm8?|dense8|finish|experts8|cudaMemcpyAsync)(?:<[^;()]*?>)?\((?=\w)'
-                      r'|\b(?P<c>coll|ready|s1|s2|s3|packet|packets_in|have_latents|plan_ahead|route_in|mqa|gdp|latents|start|mtp_in|mtp_kv|fetch|fetch_next|put|expand|lists|attend|scores(?=<)|select|rows_done|after_rows|kv_out|kv_rows|kv_in|index_start|index_next)(?:<\d>)?\((?=[\w-]|PfLane|\))')
+                      r'|\b(?P<c>coll|ready|s1|s2|s3|packet|packets_in|have_latents|plan_ahead|plan_early|route_in|mqa|gdp|latents_own|latents|s3_own|start|mtp_in|mtp_kv|fetch|fetch_next|put|expand|lists|attend|scores(?=<)|select|rows_done|after_rows|kv_out|kv_rows|kv_in|index_start|index_next|bring|here)(?:<\d>)?\((?=[\w-]|PfLane|\))')
     for i, (at, name) in enumerate(heads):
         if name not in FUNCS:
             continue
@@ -122,12 +132,16 @@ def order():
 
 
 class Replay:
-    def __init__(self, fast=True, own_eh=True, peers_ep=True, mtp=False, split=False, own_ec=True, p2p=True, drop='', tile=True, owns=True, ram=False, kvp=True, x2=True):      # x2: M5_PF_X 64, 128, 256 (P2P: squares of the latents by the kernel, late packets, places of the pieces); kvp: the K/V rows in pieces with the index rows (M5_PF_X 32); ram: the K/V rows in host memory, this card's own come over the link too; p2p: K/V rows and index rows of the history on streams of their own, the index rows in pieces; split: the K/V cache split over the cards; mtp: the MTP layer is loaded; blocks NB (head read) and NB + 1 (MTP layer)
+    def __init__(self, fast=True, own_eh=True, peers_ep=True, mtp=False, split=False, own_ec=True, p2p=True, drop='', tile=True, owns=True, ram=False, kvp=True, x2=True, ffn=True, xz=False, cold=False):      # cold: experts of the next block come out of host memory ahead of it (bring()); xz: M5_XZC 2, 3 (without P2P): rows go to host memory on a stream of the source card that waits for the pull's event alone; ffn: the owner of a token computes its feed-forward and the GDP's wo alone (M5_PF_X 512, 1024, 2048); x2: M5_PF_X 64, 128, 256 (P2P: squares of the latents by the kernel, late packets, places of the pieces); kvp: the K/V rows in pieces with the index rows (M5_PF_X 32); ram: the K/V rows in host memory, this card's own come over the link too; p2p: K/V rows and index rows of the history on streams of their own, the index rows in pieces; split: the K/V cache split over the cards; mtp: the MTP layer is loaded; blocks NB (head read) and NB + 1 (MTP layer)
         self.mtp, self.split, self.own_ec, self.p2p = mtp, split, own_ec, p2p
         self.ram, self.kvp = ram, kvp
         self.x2 = x2 and p2p
+        self.cold, self.at = cold, -1                     # at: the block whose experts are in the place
         self.held = []
         self.byown = owns and fast                        # Prefill::byown: the owner of a token makes decay rows and expert packets for all cards; False: every card for itself (M5_PF_X without 4)
+        self.xz, self.seen = xz and not p2p, {}
+        self.ffn = ffn and self.byown                     # Prefill::ownf, ownw, ownd
+        self.lrecv = OWN * (max((NG - 1) * LK16, (NG - 1) * GOB + H * 4) if self.ffn else (NG - 1) * (LK16 if fast else H * 4))   # bytes of a lane in recv
         self.tile = tile                                  # the wait for the index rows before a chunk writes into a tile that another card began
         self.drop = drop                                  # controls: a wait left out ('cx eS': cx behind the owners; 'peers eL', 'peers eS'; of byown: 'own eS', 'peers eO', 'peers eR')
         self.ix = None                                    # index_start(): [layer, next page, pages to come, collectives to come]
@@ -141,6 +155,14 @@ class Replay:
 
     # streams and events. An operation knows all operations that are done before it, as a bit set
     def op(self, st, name, rw):
+        if self.xz and ' pull ' in name:                  # early(): the store on its own, here not even behind the stores issued before it; then the load on the target's stream
+            src = [x for x in rw if x[0] == 'r' and x[1][1] != st[0]]
+            if src:
+                g, out = src[0][1][1], (src[0][1][1], 'out%d' % len(self.info))
+                if self.seen.get((st, g)) is not None:
+                    self.pend[out].append(self.seen[st, g])
+                self.pend[st].append(self.op(out, name.replace(' pull ', ' store '), src))
+                rw = [x for x in rw if x not in src]
         i, p = len(self.info), 0
         for q in self.pend.pop(st, []) + ([self.last[st]] if st in self.last else []):
             p |= self.pred[q] | (1 << q)
@@ -158,6 +180,8 @@ class Replay:
     def wait(self, st, e):
         if e in self.ev:
             self.pend[st].append(self.ev[e])
+            if e[1] != st[0]:
+                self.seen[st, e[1]] = self.ev[e]          # what a pull from that card on this stream waits for
 
     def mix8(self, b):
         return self.fast and b < NB and BLOCKS[b][0] == 'M'
@@ -169,8 +193,24 @@ class Replay:
     def parts(self, r, a, b, m):
         return rows(self.part[0], r, self.part[1], a, b, m)
 
-    def coll(self, n, w, which, b, tag):
+    def sums(self, r, l, m, c):                           # own_sums(): fp32 rows of the own tokens of a lane, m of them
+        a = l * self.lrecv + OWN * (NG - 1) * GOB
+        return (c, ('recv', r), a, a + m * H * 4)
+
+    def xf(self, r, n, g, m):                             # the FFN's read of the tokens of card g on card r
+        if self.ffn:
+            assert r == g
+            return rows('xf', r, H * 2, n['l'] * OWN, n['l'] * OWN + lo(n['T'], r + 1) - lo(n['T'], r), m)
+        return rows('xf', r, H * 2, n['t0'] + lo(n['T'], g), n['t0'] + lo(n['T'], g + 1), m)
+
+    def vals(self, r, n, a, e, m):                        # what a card has in front of wo, rows a .. e of a lane: in the lane's place among the partials
+        at = n['t0'] * LK16
+        return (m, ('pk', r), at + a * GOB, at + e * GOB)
+
+    def coll(self, n, w, which, b, tag, wb=-1):           # w: 'mix' or 'ffn' of block wb
         l, T, t0 = n['l'], n['T'], n['t0']
+        ow, of = self.ffn and w == 'mix' and wb < NB and BLOCKS[wb][0] == 'M', self.ffn and w == 'ffn'
+        home = self.ffn and which == 1
         sc = which == 2 and b < NB and BLOCKS[b][1] == 'E'
         for r in range(NG):
             self.rec(K(r), ('eP', r, l))
@@ -183,17 +223,25 @@ class Replay:
                     for g in peers(r):
                         self.wait(s, ('eP', g, l))
                 A.append(rows('ids', r, 4, t0 + a, t0 + e, 'r'))
-            else:
-                A.append(self.parts(r, t0 + a, t0 + e, 'r'))
+            elif not of:
+                rb = GOB if ow else self.part[1]
+                src = (lambda g: self.vals(g, n, a, e, 'r')) if ow else (lambda g: self.parts(g, t0 + a, t0 + e, 'r'))
+                A.append(src(r))
                 for i, g in enumerate(peers(r)):
-                    self.wait(s, ('eP', g, l))
-                    d = (l * (NG - 1) + i) * OWN * self.part[1]
-                    x = (('recv', r), d, d + (e - a) * self.part[1])
-                    self.op(s, tag + ' pull partial', [self.parts(g, t0 + a, t0 + e, 'r'), ('w',) + x])
+                    if self.drop != 'peers eP':
+                        self.wait(s, ('eP', g, l))
+                    d = l * self.lrecv + i * OWN * rb
+                    x = (('recv', r), d, d + (e - a) * rb)
+                    self.op(s, tag + ' pull partial', [src(g), ('w',) + x])
                     A.append(('r',) + x)
+                if ow:
+                    self.op(s, tag + ' wo of the own tokens', A + [self.sums(r, l, e - a, 'w')])
+                    A = []
+            if ow or of:
+                A.append(self.sums(r, l, e - a, 'r'))
             A.append(('w', ('R', r), l * OWN * 3 * H * 4, (l * OWN + e - a) * 3 * H * 4))
             if which == 1:
-                A.append(rows('xf', r, H * 2, t0 + a, t0 + e, 'w'))
+                A.append(self.xf(r, n, r, 'w'))
             else:
                 A.append(self.xm(r, n, b, a, e, 'w'))
                 if sc:
@@ -202,12 +250,12 @@ class Replay:
             self.rec(s, ('eS', r, l))
         for r in range(NG):
             s = C(r, l)
-            for g in peers(r) if self.drop != 'peers eS' else []:
+            for g in peers(r) if self.drop != 'peers eS' and not home else []:
                 self.wait(s, ('eS', g, l))
-            for g in peers(r):
+            for g in peers(r) if not home else []:
                 a, e = lo(T, g), lo(T, g + 1)
                 if which == 1:
-                    self.op(s, tag + ' pull xf', [rows('xf', g, H * 2, t0 + a, t0 + e, 'r'), rows('xf', r, H * 2, t0 + a, t0 + e, 'w')])
+                    self.op(s, tag + ' pull xf', [self.xf(g, n, g, 'r'), self.xf(r, n, g, 'w')])
                 else:
                     self.op(s, tag + ' pull xm', [self.xm(g, n, b, a, e, 'r'), self.xm(r, n, b, a, e, 'w')])
             if which == 2:
@@ -317,6 +365,9 @@ class Replay:
         self.op(k, tag + ' GDP prep', [ar(r, Y, 'r'), rows('db', r, DBR * 4, t0, t0 + T, 'r'), ('r', st, 0, 4), ar(r, z, 'w')])
         self.op(k, tag + ' GDP scan', [ar(r, z, 'r'), ar(r, o, 'w'), ('w', st, 0, 4)])
         if b + 1 == NB and not self.tail[n['l']]:
+            return
+        if self.ffn:
+            self.op(k, tag + ' GDP gate', [ar(r, Y, 'r'), ar(r, o, 'r'), self.vals(r, n, 0, T, 'w')])
             return
         self.op(k, tag + ' GDP gate', [ar(r, Y, 'r'), ar(r, o, 'r'), ar(r, xo, 'w')])
         self.op(k, tag + ' GDP wo', [ar(r, xo, 'r'), self.parts(r, t0, t0 + T, 'w')])
@@ -630,6 +681,23 @@ class Replay:
             self.ready(n)
             self.route_in(n, b, tag)
 
+    def bring(self, b, tag):                              # the likeliest experts of the next block with experts: w1's slices, then w2's
+        b = next((i for i in range(b, NB) if BLOCKS[i][1] == 'E'), NB)
+        if not self.cold or b == NB:
+            return
+        for r in range(NG):
+            s = (r, 'ahead')
+            if self.drop != 'ahead done':
+                self.wait(s, ('done', r))
+            for j in range(2):
+                self.op(s, tag + ' experts ahead, w%d' % (j + 1), [('w', ('place', r), j, j + 1)])
+                self.rec(s, ('in%d' % j, r))
+        self.at = b
+
+    def here(self, r, j):
+        if self.drop != 'k in%d' % j:
+            self.wait(K(r), ('in%d' % j, r))
+
     def s2(self, n, b, ln, tag):
         T, t0 = n['T'], n['t0']
         N = T * TOPK
@@ -643,15 +711,59 @@ class Replay:
                 self.wait(k, ('eK', r))
             self.op(k, tag + ' experts', ([rows('pkt', r, PKB, t0, t0 + T, 'r'), ('r', ('plan', r), 0, 1)] if self.byown else [rows('ry%d' % g, r, RTR[g] * 4, t0, t0 + T, 'r') for g in range(NG)] + [rows('rz%d' % g, r, LATR * 2, t0, t0 + T, 'r') for g in range(NG)])
                     + [ar(r, A, 'w')])
-            if not self.x2:
+            if self.cold and self.at == b:
+                for j in range(2):
+                    self.here(r, j)
+                    self.op(k, tag + ' experts w%d, from the place' % (j + 1), [('r', ('place', r), j, j + 1), ar(r, A, 'r'), ar(r, A, 'w')])
+                self.rec(k, ('done', r))
+            if not self.x2 and not self.ffn:
                 self.op(k, tag + ' sum of the experts', [ar(r, A, 'r'), rows('lp', r, LAT * 4, t0, t0 + T, 'w')])
             for q in ln:
-                if self.x2:                               # lane by lane, for the three column owners
+                if self.ffn:
+                    self.op(k, tag + ' sum of the experts, a lane', [ar(r, A, 'r'), rows('lp', r, LT16, q['t0'], q['t0'] + q['T'], 'w')])
+                elif self.x2:                             # lane by lane, for the three column owners
                     off = [(t0 * LAT + (g * T + q['t0'] - t0) * LATR) * 4 for g in range(NG)]
                     self.op(k, tag + ' sum of the experts, a lane', [ar(r, A, 'r')] + [('w', ('lp', r), x, x + q['T'] * LATR * 4) for x in off])
                 self.rec(k, ('eL', r, q['l']))
         for q in ln:
-            self.latents(q, t0 * LAT, T, ln[0]['l'], tag)
+            if self.ffn:
+                self.latents_own(q, ln[0]['l'], tag)
+            else:
+                self.latents(q, t0 * LAT, T, ln[0]['l'], tag)
+        if t0 + T == self.rows:
+            self.bring(b + 1, tag)
+
+    def latents_own(self, q, first, tag):
+        l, t, Tq = q['l'], q['t0'], q['T']
+        for r in range(NG):
+            s, a, e = C(r, l), lo(Tq, r), lo(Tq, r + 1)
+            self.wait(s, ('eL', r, l))
+            if first != l:
+                self.wait(s, ('eZ', r, first))
+            A = [rows('lp', r, LT16, t + a, t + e, 'r')]
+            for i, g in enumerate(peers(r)):
+                if self.drop != 'peers eL':
+                    self.wait(s, ('eL', g, l))
+                x = (l * (NG - 1) + i) * OWN
+                self.op(s, tag + ' pull latent sums', [rows('lp', g, LT16, t + a, t + e, 'r'), rows('lr', r, LT16, x, x + e - a, 'w')])
+                A.append(rows('lr', r, LT16, x, x + e - a, 'r'))
+            self.op(s, tag + ' latent sum', A + [rows('lx', r, LAT * 2, l * OWN, l * OWN + e - a, 'w'), rows('ss%d' % r, r, 4, l * OWN, l * OWN + e - a, 'w')])
+            self.rec(s, ('eZ', r, l))
+
+    def s3_own(self, n, b, tag):
+        T, l, moe = n['T'], n['l'], BLOCKS[b][1] == 'E'
+        if self.drop != 'k eD':
+            self.ready(n)
+        for r in range(NG):
+            k, m = K(r), lo(T, r + 1) - lo(T, r)
+            As = Cut().get(m * (4096 if moe else 12288) * 2)
+            self.op(k, tag + ' w1', [self.xf(r, n, r, 'r'), ar(r, As, 'w')])
+            A = [ar(r, As, 'r'), self.sums(r, l, m, 'w')]
+            if moe:
+                if self.drop != 'own eZ':
+                    self.wait(k, ('eZ', r, l))
+                A += [rows('lx', r, LAT * 2, l * OWN, l * OWN + m, 'r'), rows('ss%d' % r, r, 4, l * OWN, l * OWN + m, 'r')]
+            self.op(k, tag + ' w2', A)
 
     def latents(self, q, base, T, first, tag):
         l, t, Tq = q['l'], q['t0'], q['T']
@@ -684,6 +796,9 @@ class Replay:
 
     def s3(self, n, b, tag):
         T, t0, moe = n['T'], n['t0'], BLOCKS[b][1] == 'E'
+        if self.ffn:
+            self.s3_own(n, b, tag)
+            return
         self.ready(n)
         for r in range(NG):
             k = K(r)
@@ -704,11 +819,12 @@ class Replay:
         ln, c = lanes(T, self.pos), self.chunks
         self.tail = {n['l']: self.mtp and (not self.split or n['pos'] + n['T'] > self.pos + T + rest - KSEL) for n in ln}   # set_tail()
         out = lambda n, b: b + 1 < NB or self.tail[n['l']]
-        self.cend, self.rows, self.planned = self.pos + T, T, -1
+        self.cend, self.rows, self.planned, self.at = self.pos + T, T, -1, -1
         self.solo, self.held = self.p2p and len(ln) == 1 and not self.byown, []
         for r in range(NG):
             self.op(K(r), 'c%d ids' % c, [rows('ids', r, 4, 0, T + 1, 'w')])
         self.fetch_next(0, self.pos + T, 'c%d start' % c, len(ln))
+        self.bring(0, 'c%d start' % c)
         for n in ln:
             self.coll(n, False, 2, 0, 'c%d b0 L%d start' % (c, n['l']))
         for b in range(NB):
@@ -721,7 +837,7 @@ class Replay:
                 if BLOCKS[b][0] == '*' and n is ln[-1]:
                     self.fetch_next(b + 1, self.pos + T, tag(n), len(ln))
                 if out(n, b):
-                    self.coll(n, True, 1 if f else 2, b if f else b + 1, tag(n) + ' after mixer')
+                    self.coll(n, 'mix', 1 if f else 2, b if f else b + 1, tag(n) + ' after mixer', b)
             if f:
                 if whole:
                     self.s2(dict(l=0, t0=0, T=T, pos=self.pos), b, ln, 'c%d b%d both' % (c, b))
@@ -731,7 +847,7 @@ class Replay:
                     if moe and not whole:
                         self.s2(n, b, [n], tag(n))
                     self.s3(n, b, tag(n))
-                    self.coll(n, True, 2, b + 1, tag(n) + ' after FFN')
+                    self.coll(n, 'ffn', 2, b + 1, tag(n) + ' after FFN', b)
         for n in [n for n in ln if self.tail[n['l']]]:
             tag = 'c%d b%d MTP L%d' % (c, NB, n['l'])
             t0, t1 = n['t0'], n['t0'] + n['T']
@@ -740,7 +856,7 @@ class Replay:
                 x = Cut().get(n['T'] * MTC * 2)
                 self.op(K(r), tag + ' in', [rows('ids', r, 4, t0 + 1, t1 + 1, 'r'), self.xm(r, n, NB, 0, n['T'], 'r'), ar(r, x, 'w')])
                 self.op(K(r), tag + ' linear', [ar(r, x, 'r'), self.parts(r, t0, t1, 'w')])
-            self.coll(n, True, 2, NB + 1, tag + ' after linear')
+            self.coll(n, 'mix', 2, NB + 1, tag + ' after linear', NB + 1)
         for n in [n for n in ln if self.tail[n['l']]]:
             tag = 'c%d b%d MTP L%d' % (c, NB, n['l'])
             self.ready(n)
@@ -843,7 +959,7 @@ def main():
     ap.add_argument('--chunks')
     ap.add_argument('--pos', type=int, default=0)
     ap.add_argument('--mode', choices=['fast', 'original'], default='fast')
-    ap.add_argument('--cards', type=int, choices=[3, 4], default=3, help='cards of the build that is replayed (read above, with the constants)')
+    ap.add_argument('--cards', type=int, choices=[1, 2, 3, 4], default=3, help='cards of the build that is replayed (read above, with the constants)')
     a = ap.parse_args()
     src = order()
     if a.print:
@@ -855,6 +971,9 @@ def main():
 
     def verdict(ok, text):
         nonlocal good, total
+        if NG == 1 and not ok and text.startswith('control'):   # one card: a wait for a peer orders nothing, and the forms with an owner or with rows split over cards do not exist. Said, not counted
+            print('%-6s %s (one card: this wait orders nothing in the replay)' % ('none', text), flush=True)
+            return
         good, total = good + ok, total + 1
         print('%-6s %s' % ('ok' if ok else 'FAILED', text), flush=True)
 
@@ -880,10 +999,20 @@ def main():
     for pos, chunks in CASES:                             # M5_PF_X=3
         bad, n = replay(chunks, pos, fast=True, own_eh=own, mtp=True, split=True, owns=False)
         verdict(not n, 'fast     from position %5d, chunks %s, MTP, split cache, router rows from all cards: %d unordered pairs' % (pos, chunks, n))
+    for pos, chunks in CASES:                             # M5_OWN_FFN=0: every card has a part of the feed-forward
+        for p2p in (True, False):
+            for ram in (True, False):
+                bad, n = replay(chunks, pos, one=ram, fast=True, own_eh=own, mtp=True, split=True, ram=ram, p2p=p2p, ffn=False)
+                verdict(not n, 'fast     from position %5d, chunks %s, MTP, split cache%s, feed-forward by all cards%s: %d unordered pairs' % (pos, chunks, ', K/V in host memory' if ram else '', '' if p2p else ', no P2P', n))
     for pos, chunks in CASES:                             # without P2P: no streams of their own for the history, no pieces, no chunk of one lane beside the mixer
         for owns in (True, False):
             bad, n = replay(chunks, pos, fast=True, own_eh=own, mtp=True, split=True, p2p=False, owns=owns)
             verdict(not n, 'fast     from position %5d, chunks %s, MTP, split cache, no P2P%s: %d unordered pairs' % (pos, chunks, '' if owns else ', router rows from all cards', n))
+        for ffn in (True, False):                         # M5_XZC 2, 3
+            bad, n = replay(chunks, pos, one=True, fast=True, own_eh=own, mtp=True, split=True, ram=True, p2p=False, xz=True, ffn=ffn)
+            verdict(not n, 'fast     from position %5d, chunks %s of one prompt, MTP, K/V in host memory, no P2P, stores ahead%s: %d unordered pairs' % (pos, chunks, '' if ffn else ', feed-forward by all cards', n))
+            for k, v in bad.most_common(3):
+                print('        %5d  %s: %s | %s' % ((v,) + k))
         bad, n = replay(chunks, pos, fast=True, own_eh=own, mtp=True, split=True, ram=True, kvp=False)
         verdict(not n, 'fast     from position %5d, chunks %s, MTP, K/V in host memory, in one go: %d unordered pairs' % (pos, chunks, n))
         for p2p in (True, False):
@@ -912,6 +1041,8 @@ def main():
         verdict(n > 0, "control, without the attention's wait for K/V rows%s: %d unordered pairs" % (', K/V in host memory' if ram else '', n))
     global GATHER
     for d in ('own eU', 'own eH', 'peers eU', 'k eW', 'k eJ', 'last eJ', 'peers eX', 'last eX', 'own eY', 'peers eY'):
+        if d == 'last eJ' and NG == 2:                    # one peer: the first one's event is the last one's
+            continue
         GATHER = 8192 if d in ('own eU', 'own eH') else SHARE_N       # behind a selection that the cards share the own card's eH says the same: here tokens above GATHER, chunk end below SHARE_N
         ok = not replay([4000, 4000], 6016, own_eh=True, split=True, ram=True)[1]
         n = replay([4000, 4000] if GATHER == 8192 else [8192, 604, 604], 6016 if GATHER == 8192 else 32768, own_eh=True, split=True, ram=True, drop=d)[1]
@@ -923,13 +1054,32 @@ def main():
     for pos, chunks in CASES:                             # M5_PF_X without 64 to 256
         bad, n = replay(chunks, pos, fast=True, own_eh=own, mtp=True, split=True, ram=True, x2=False)
         verdict(not n, 'fast     from position %5d, chunks %s, MTP, K/V in host memory, copies as before M5_PF_X 64 to 256: %d unordered pairs' % (pos, chunks, n))
+    for pos, chunks in CASES if NG == 2 else []:          # experts in host memory: only the build for two cards copies them ahead of their layer
+        for fast, p2p, ffn, xz in ((True, True, True, False), (True, True, False, False), (True, False, True, False), (True, False, False, False), (True, False, True, True), (True, False, False, True), (False, True, False, False), (False, False, False, False)):
+            bad, n = replay(chunks, pos, one=True, fast=fast, own_eh=own, mtp=True, split=True, ram=True, p2p=p2p, cold=True, ffn=ffn, xz=xz)
+            verdict(not n, '%-8s from position %5d, chunks %s of one prompt, MTP, K/V in host memory, experts ahead%s%s%s: %d unordered pairs' % ('fast' if fast else 'original', pos, chunks, ", the owner's feed-forward" if ffn else '', '' if p2p else ', no P2P', ', stores ahead' if xz else '', n))
+            for k, v in bad.most_common(3):
+                print('        %5d  %s: %s | %s' % ((v,) + k))
+    for d in ('ahead done', 'k in0', 'k in1') if NG == 2 else []:
+        for chunks in ([8192, 8192], [604, 604]):
+            for ffn in (True, False):
+                n = replay(chunks, 32768, own_eh=True, split=True, mtp=True, ram=True, cold=True, drop=d, ffn=ffn)[1]
+                verdict(n > 0, "control, experts ahead%s without the wait '%s', chunks %s: %d unordered pairs" % (", the owner's feed-forward" if ffn else '', d, chunks, n))
     for d in ('own eZ', 'peers eZ'):                      # the squares of the latents come from the kernels of all cards
         for chunks in ([8192, 8192], [604, 604]):
-            n = replay(chunks, 32768, own_eh=True, split=True, mtp=True, ram=True, drop=d)[1]
+            n = replay(chunks, 32768, own_eh=True, split=True, mtp=True, ram=True, drop=d, ffn=False)[1]
             verdict(n > 0, "control, without the wait '%s', chunks %s: %d unordered pairs" % (d, chunks, n))
     for d in ('cx eS', 'peers eL', 'peers eS', 'own eS', 'peers eO', 'peers eR', 'all eG'):
         n = replay([8192, 604, 604], 32768, own_eh=True, split=True, mtp=True, drop=d, owns=d in ('own eS', 'peers eO', 'peers eR', 'all eG'))[1]
         verdict(n > 0, "control, without the wait '%s': %d unordered pairs" % (d, n))
+    for d in ('own eZ', 'k eD', 'peers eL', 'peers eP'):  # the owner's feed-forward
+        for chunks in ([8192, 8192], [604, 604]):
+            for p2p in (True, False):
+                n = replay(chunks, 32768, own_eh=True, split=True, mtp=True, ram=True, drop=d, p2p=p2p)[1]
+                verdict(n > 0, "control, the owner's feed-forward without the wait '%s', chunks %s%s: %d unordered pairs" % (d, chunks, '' if p2p else ', no P2P', n))
+    for d in ('peers eL', 'peers eP', 'peers eS'):
+        n = replay([8192, 604], 32768, own_eh=True, split=True, mtp=True, ram=True, drop=d, p2p=False, xz=True)[1]
+        verdict(n > 0, "control, stores ahead without the wait '%s': %d unordered pairs" % (d, n))
     print('%d of %d ok' % (good, total))
     return 0 if good == total else 1
 

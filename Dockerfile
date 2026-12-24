@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # QEngine: one inference server image for Qwen3.8-27B, Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash,
-# gpt-oss-120B, Inkling-2-Mini and Mistral 5 Nano (tuned on 3x RTX 3090). The 27B, Flash-Next, GLM and Mistral 5 engines carry GPU code (SASS)
+# gpt-oss-120B, Inkling-2-Mini, Mistral 5 Nano and Muse Glimmer 1.5 (tuned on 3x RTX 3090). The 27B, Flash-Next, GLM, Mistral 5 and Glimmer engines carry GPU code (SASS)
 # for sm_86 (RTX 3000 series, tuned on the 3090), sm_89 (RTX 4000) and sm_120 (RTX 5000): see CUDA_ARCHS below; the DSV4,
 # gpt-oss and Inkling engines sm_86.
 # The model is NOT baked in: mount it and point QE_MODEL at it (default /app/models/Qwen3.8-27B-INT4; see
@@ -8,7 +8,7 @@
 # Mistral 5 Nano: params.json + tekken.json).
 #
 #   docker build -t qengine .                       # with vision (torch, ~+4 GB)
-#   docker build -t qengine --build-arg VISION=0 .  # text only, no torch
+#   docker build -t qengine --build-arg VISION=0 .  # no torch: text, and images and videos on Muse Glimmer 1.5
 #   docker build -t qengine --build-arg CUDA_ARCHS=86 .  # RTX 3090 code only (faster build)
 
 ARG CUDA_VERSION=13.1.1
@@ -91,17 +91,27 @@ RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir -p /src/inklingou
        fi \
     && ccache -s
 # Mistral 5 Nano engine (libqmistral5.so; src/models/mistral5/build.sh with the distro GCC 13, code for CUDA_ARCHS, links
-# only libcuda): built when the source tree has it, the 3-card library and those for 2 and 4 cards (NG=2, NG=4: builds of
-# their own, the server loads the one for the number of cards in QE_DEVICES); they land in /src/mistral5out, /src/mistral5out2
-# and /src/mistral5out4 (empty otherwise)
-RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir -p /src/mistral5out /src/mistral5out2 /src/mistral5out4 \
+# only libcuda): built when the source tree has it, the 3-card library and those for 1, 2 and 4 cards (NG=1, 2, 4: builds of
+# their own, the server loads the one for the number of cards in QE_DEVICES); they land in /src/mistral5out, /src/mistral5out1,
+# /src/mistral5out2 and /src/mistral5out4 (empty otherwise)
+RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir -p /src/mistral5out /src/mistral5out1 /src/mistral5out2 /src/mistral5out4 \
     && if [ -f src/models/mistral5/build.sh ]; then \
          PATH=/opt/ccache/bin:$PATH CXX=g++ ARCHS="${CUDA_ARCHS}" OUT=/src/build_mistral5 bash src/models/mistral5/build.sh \
          && cp /src/build_mistral5/libqmistral5.so /src/mistral5out/ \
+         && PATH=/opt/ccache/bin:$PATH CXX=g++ ARCHS="${CUDA_ARCHS}" NG=1 OUT=/src/build_mistral5_1 bash src/models/mistral5/build.sh \
+         && cp /src/build_mistral5_1/libqmistral5.so /src/mistral5out1/ \
          && PATH=/opt/ccache/bin:$PATH CXX=g++ ARCHS="${CUDA_ARCHS}" NG=2 OUT=/src/build_mistral5_2 bash src/models/mistral5/build.sh \
          && cp /src/build_mistral5_2/libqmistral5.so /src/mistral5out2/ \
          && PATH=/opt/ccache/bin:$PATH CXX=g++ ARCHS="${CUDA_ARCHS}" NG=4 OUT=/src/build_mistral5_4 bash src/models/mistral5/build.sh \
          && cp /src/build_mistral5_4/libqmistral5.so /src/mistral5out4/; \
+       fi \
+    && ccache -s
+# Muse Glimmer 1.5 engine (libqglimmer.so; src/models/glimmer/build.sh with the distro GCC 13, code for CUDA_ARCHS, links only
+# libcuda; one library for one to three cards): built when the source tree has it; it lands in /src/glimmerout (empty otherwise)
+RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache mkdir -p /src/glimmerout \
+    && if [ -f src/models/glimmer/build.sh ]; then \
+         PATH=/opt/ccache/bin:$PATH CXX=g++ ARCHS="${CUDA_ARCHS}" OUT=/src/build_glimmer bash src/models/glimmer/build.sh \
+         && cp /src/build_glimmer/libqglimmer.so /src/glimmerout/; \
        fi \
     && ccache -s
 # GLM-5.3-Flash engine (libqglm.so): the CMake build above makes it when the source tree has the GLM engine (portable CPU
@@ -141,7 +151,7 @@ RUN grep -vE '^torch==' requirements.txt > /tmp/req-core.txt \
     && grep -vE '^(torch|torchvision)==' requirements-dev.txt | sed 's#^-r requirements.txt#-r /tmp/req-core.txt#' \
        > /tmp/req-dev.txt \
     && pip install -r /tmp/req-dev.txt
-# (server: ctest runs mistral5_cards_lib, which asks the server for the library of 2, 3 and 4 cards)
+# (server: ctest runs mistral5_cards_lib, which asks the server for the library of 1, 2, 3 and 4 cards)
 COPY tests ./tests
 COPY server ./server
 RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache \
@@ -154,6 +164,7 @@ COPY tools/qengine_convert.py tools/import_checkpoint.py ./tools/
 COPY tools/dsv4/gguf_set.py ./tools/dsv4/
 RUN set -u; n=0; ok=0; failed=""; \
     for t in test_agents test_assets test_bg_rearm test_content_markers test_dsv4_card_arrays test_dsv4_gguf_set test_dsv4_qetop \
+             glimmer_close_unit test_glimmer_format \
              test_inkling_ctx test_inkling_pool_full test_inkling_toolcall \
              test_loop_guard test_lsa_map test_parser_chunks test_protect_ids test_qformats test_reasoning_effort \
              test_sched test_tool_arg_coerce test_tool_order test_toolcall_parse test_turn_key; do \
@@ -174,12 +185,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 python3
 ENV VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
 RUN python3 -m venv /opt/venv
 COPY requirements.txt /tmp/requirements.txt
-# server deps first (small), then the vision-only packages in their own layer
-RUN grep -vE '^(torch|pillow|safetensors|opencv-python-headless)==' /tmp/requirements.txt > /tmp/req-core.txt \
+# server deps first (Pillow and OpenCV with them: Muse Glimmer 1.5 reads images and decodes videos without torch), then the
+# packages that only the PyTorch encoders need, in their own layer
+RUN grep -vE '^(torch|safetensors)==' /tmp/requirements.txt > /tmp/req-core.txt \
     && pip install -r /tmp/req-core.txt
 RUN if [ "$VISION" = "1" ]; then \
       pip install --index-url "$TORCH_INDEX" $(grep -E '^torch==' /tmp/requirements.txt | sed 's/ *#.*//') \
-      && pip install $(grep -E '^(pillow|safetensors|opencv-python-headless)==' /tmp/requirements.txt | sed 's/ *#.*//'); \
+      && pip install $(grep -E '^safetensors==' /tmp/requirements.txt | sed 's/ *#.*//'); \
     fi
 
 WORKDIR /app
@@ -209,13 +221,16 @@ COPY --from=build /src/gptossout/ ./build_gptoss/
 COPY --from=build /src/glmout/ ./
 # Inkling-2-Mini engine (server default path build_srv/libqinkling.so); it links cuBLAS too
 COPY --from=build /src/inklingout/ ./build_srv/
-# Mistral 5 Nano engine (server default paths build_mistral5/libqmistral5.so, on two cards build_mistral5_2/, on four build_mistral5_4/); no cuBLAS
+# Mistral 5 Nano engine (server default paths build_mistral5/libqmistral5.so, on one card build_mistral5_1/, on two build_mistral5_2/, on four build_mistral5_4/); no cuBLAS
 COPY --from=build /src/mistral5out/ ./build_mistral5/
+COPY --from=build /src/mistral5out1/ ./build_mistral5_1/
 COPY --from=build /src/mistral5out2/ ./build_mistral5_2/
 COPY --from=build /src/mistral5out4/ ./build_mistral5_4/
+# Muse Glimmer 1.5 engine (server default path build_glimmer/libqglimmer.so); no cuBLAS
+COPY --from=build /src/glimmerout/ ./build_glimmer/
 # the build hash next to every engine library (server/app.py reads qe_build.txt beside the loaded library; without it
 # the DSV4 / gpt-oss / Inkling start-up line and /api/stats said 'build unknown')
-RUN for d in build_dsv4 build_gptoss build_srv build_mistral5 build_mistral5_2 build_mistral5_4; do [ -d "$d" ] && cp build/qe_build.txt "$d/"; done; true
+RUN for d in build_dsv4 build_gptoss build_srv build_mistral5 build_mistral5_1 build_mistral5_2 build_mistral5_4 build_glimmer; do [ -d "$d" ] && cp build/qe_build.txt "$d/"; done; true
 RUN if [ -f build_dsv4/libqdsv4.so ] || [ -f build_gptoss/libqgptoss.so ] || [ -f build/libqglm.so ] \
        || [ -f build_srv/libqinkling.so ]; then \
       apt-get update && apt-get install -y --no-install-recommends \
@@ -373,7 +388,7 @@ ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/usr/local/bin/qengine-entrypoint"]
 ARG REVISION=unknown
 ARG VERSION=dev
 LABEL org.opencontainers.image.source="https://github.com/bpx03/QEngine" \
-      org.opencontainers.image.description="QEngine: Qwen3.8-27B, Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash, gpt-oss-120B and Inkling-2-Mini inference server for RTX 3090 (sm_86; sm_89 and sm_120 built in for the Qwen and GLM engines, not tuned), OpenAI/Anthropic-compatible API; models not included" \
+      org.opencontainers.image.description="QEngine: Qwen3.8-27B, Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash, gpt-oss-120B, Inkling-2-Mini, Mistral 5 Nano and Muse Glimmer 1.5 inference server for RTX 3090 (sm_86; sm_89 and sm_120 built in for the Qwen, GLM, Mistral and Glimmer engines, not tuned), OpenAI/Anthropic-compatible API; models not included" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.version="${VERSION}"

@@ -3,6 +3,7 @@
 #include "capi_srv.h"
 #if M5_NG == 4
 #include "memory_start.h"
+#include "exchange_comm.h"
 #endif
 #include "../../common/drv_gate.h"
 #include "../../common/memory_budget.h"
@@ -29,7 +30,7 @@ static void clear(Handle& h, Slot& s) {                    // on the worker
     h.leave(s);
     try { h.finish(s); } catch (const std::exception& x) { exit_broken(x.what()); }
     std::lock_guard<std::mutex> l(h.mu);
-    s.fault.clear(), s.starved = false, s.pre = false;
+    s.fault.clear(), s.starved = s.waits = false, s.pre = false;
     s.state = Slot::idle, s.q.clear(), s.ended = s.constrained = s.want = s.no_lookup = false, s.no_ahead = false, s.pos = 0, s.first = -1;
     s.ids.clear(), s.dev.clear(), s.img0 = s.img_n = 0;
 }
@@ -45,10 +46,12 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
         Config& c = h->cfg;
         if (model_dir && *model_dir) c.model = model_dir;
         std::string dev = devices ? devices : "";
-        if (!dev.empty() && dev != ng_pick("0,1", "0,1,2", "0,1,2,3"))   // (each number of cards has its own library: build_mistral5_2, build_mistral5, build_mistral5_4)
-            throw std::runtime_error(ng_pick("mistral5: this build runs on exactly two cards, --devices 0,1; choose and order them with CUDA_VISIBLE_DEVICES (3 cards: build_mistral5, 4: build_mistral5_4)",
+        if (!dev.empty() && dev != ng_pick("0", "0,1", "0,1,2", "0,1,2,3"))   // (each number of cards has its own library: build_mistral5_2, build_mistral5, build_mistral5_4)
+            throw std::runtime_error(ng_pick("mistral5: this build runs on exactly one card, --devices 0; choose it with CUDA_VISIBLE_DEVICES (2 cards: build_mistral5_2, 3: build_mistral5, 4: build_mistral5_4)",
+                                             "mistral5: this build runs on exactly two cards, --devices 0,1; choose and order them with CUDA_VISIBLE_DEVICES (3 cards: build_mistral5, 4: build_mistral5_4)",
                                              "mistral5: this build runs on exactly three cards, --devices 0,1,2; choose and order them with CUDA_VISIBLE_DEVICES (2 cards: build_mistral5_2, 4: build_mistral5_4)",
                                              "mistral5: this build runs on exactly four cards, --devices 0,1,2,3; choose and order them with CUDA_VISIBLE_DEVICES (3 cards: build_mistral5, 2: build_mistral5_2)"));
+        if (const char* t = getenv("M5_XALIAS"); t && atoi(t)) throw std::runtime_error("mistral5: M5_XALIAS is a timing test of m5_run (it gives wrong text): not in a server");
         if (const char* t = getenv("M5_COLD"); t && *t) c.cold = atoi(t);   // routed experts per MoE layer in host RAM (the least routed); unset: 3 cards none, 2 cards what VRAM needs
         const char* g = getenv("M5_GDP");                  // int8 (default, the fast mode) or bf16 (the original mode): how the projections of the recurrent layers are stored
         if (g && *g) {
@@ -59,7 +62,9 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
         if (v && *v) {
             if (strcmp(v, "copy") && strcmp(v, "split") && strcmp(v, "ram")) throw std::runtime_error("mistral5: M5_KV must be split, copy or ram");
             c.kv_split = strcmp(v, "copy") != 0, c.kv_ram = !strcmp(v, "ram");
-        }
+        } else if (ng_pick(true, false, false, false)) c.kv_ram = true;
+        if (ng_pick(true, false, false, false))                // switches of the builds for several cards that do nothing here: said, not silent
+            for (const char* n : {"M5_COLD", "M5_KV_SPLIT", "M5_COLD_FOLLOW"}) if (const char* q = getenv(n); q && *q) fprintf(stderr, "mistral5: %s has no effect on one card (the routed experts lie by place: M5_XCOPY, M5_SWAP; the K/V rows of all heads on the one card)\n", n);   // one card: the K/V rows in host RAM unless M5_KV says otherwise: on the card a position costs 5,940 B that the routed experts' slots lose (memory_one.h), in host RAM 1,224
         if (const char* t = getenv("M5_KV_RAM_TOKENS"); t && *t) {   // M5_KV=ram: the pool of all conversations together, in positions (4M, 500K) or host memory (20G); default: what host RAM and VRAM give
             char* e = nullptr;
             const double x = strtod(t, &e);
@@ -101,7 +106,7 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
 #if M5_NG == 4
         // What gives way when the cards are small (memory_start.h). A start that still fails for lack of VRAM is planned again with 0.3 GiB less, the doubt of the reckoning
         const Config asked = c;
-        double lack = 0;
+        double lack = 0; bool asked_host = false;
         auto plan = [&] {
             StartPlan first;
             first.ram = asked.kv_ram, first.rows = asked.rows, first.cache = asked.kv_cache, first.cold = std::max(asked.cold, 0);
@@ -114,23 +119,28 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
             const std::string line = start_line(need, p, first, want);
             if (!p.ok) throw std::runtime_error(line);
             fprintf(stderr, "%s\n", line.c_str());
-            c = asked, c.kv_ram = p.ram, c.rows = p.rows, c.seqs = std::min(asked.seqs, p.rows), c.kv_cache = p.cache, c.cold = p.cold > 0 ? p.cold : asked.cold, c.ctx = p.ctx;
+            c = asked, c.prompts_host = asked_host, c.kv_ram = p.ram, c.rows = p.rows, c.seqs = std::min(asked.seqs, p.rows), c.kv_cache = p.cache, c.cold = p.cold > 0 ? p.cold : asked.cold, c.ctx = p.ctx;
             c.whole = lack < 0.8;   // a guess that was a little too low costs experts, not most of the context: 0.25 GiB are 800,000 positions with K/V in host RAM. After three tries the context gives way
         };
         const bool planned = c.kv_split && c.cold != -2;   // --kv copy holds four times the rows, -2 fills the cards by itself: both as asked
         if (planned) plan();
         for (c.ctx = planned ? c.ctx : fit_context(c, want);;) {
-#elif M5_NG == 2 || M5_NG == 3
+#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3            // (one card: its start plan is B4 of)
         for (c.ctx = fit_context(c, want);;) {
 #endif
             try { h->e = std::make_unique<Engine>(c); break; }
             catch (const std::exception& x) {
 #if M5_NG == 4
                 if (!strstr(x.what(), "cannot allocate") && !(planned && strstr(x.what(), "no VRAM for"))) throw;   // the latter: the experts' own range (load.cuh)
-#elif M5_NG == 2 || M5_NG == 3
+#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3
                 if (!strstr(x.what(), "cannot allocate")) throw;
 #endif
 #if M5_NG == 4
+                if (strstr(x.what(), PEER_ROOM) && !c.prompts_host) {   // less memory would not help: the pool takes what is free again
+                    fprintf(stderr, "mistral5: this start does not fit (%s): once more with the prompts' rows through host memory, so that the other cards need not reach the pool (QE_P2P=0 starts at once)\n", x.what());
+                    c.prompts_host = asked_host = true;
+                    continue;
+                }
                 if (planned && !strstr(x.what(), "host RAM") && !strstr(x.what(), "M5_KV_RAM_TOKENS")) {
                     if ((lack += 0.3) > 2.) throw;
                     fprintf(stderr, "mistral5: this start does not fit (%s): planning again with %.1f GiB less a card\n", x.what(), lack);
@@ -151,7 +161,7 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
                     continue;
                 }
                 // not when the host RAM or M5_KV_RAM_TOKENS bounds the pool (M5_KV=ram): experts in host RAM cannot help there (review of a87960862, L1)
-                if (NG != 2 && c.cold == -1 && !strstr(x.what(), "host RAM") && !strstr(x.what(), "M5_KV_RAM_TOKENS")) {   // VRAM taken by others before the start: not even a 4,096 context beside all experts; degrade instead of refusing (2.6.0 release stress, hog of 3 GB per card)
+                if (ng_pick(false, false, true, true) && c.cold == -1 && !strstr(x.what(), "host RAM") && !strstr(x.what(), "M5_KV_RAM_TOKENS")) {   // VRAM taken by others before the start: not even a 4,096 context beside all experts; degrade instead of refusing (2.6.0 release stress, hog of 3 GB per card)
                     fprintf(stderr, "mistral5: WARNING not even a context of %d tokens fits beside all routed experts in VRAM (%s): the least routed of each layer go to host RAM as far as VRAM needs "
                                     "(as M5_COLD; decode is slower)\n", c.ctx, x.what());
                     c.cold = -2, c.ctx = fit_context(c, want);
@@ -194,6 +204,16 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
             if (!(a && *a)) arch_gib = o.archive / 1073741824.;
         }
         h->ar = std::make_unique<Archive>(arch_gib);
+        HostMem::get().ready({{h->e->kv_bytes(), 8}, {h->e->state_bytes(), 4}});   // memory for two turns that end together, 0.27 GB: a turn writes one or two pages of rows and two states
+        if (const char* w = getenv("M5_LOOP_LOG")) h->loop_log = atoi(w) != 0;   // 1: where the worker's time went, a line at the end of every request (capi_srv.h LoopStat)
+        if (const char* w = getenv("M5_START_LINGER_US"); w && *w) {   // microseconds the worker waits for the next call of a request that starts, before a round of the other replies (300; 0: off)
+            if (!isdigit((unsigned char)*w)) throw std::runtime_error("mistral5: M5_START_LINGER_US must be a number of microseconds, 0 to 5000");
+            h->start_linger_us = std::clamp(atoi(w), 0, 5000);
+        }
+        if (const char* w = getenv("M5_PAUSE_MS"); w && *w) {   // milliseconds that a prompt chunk lasts at most while a reply is written (350 on three cards; 0: no limit, chunks of 8,192 tokens as in 2.6.2)
+            if (!isdigit((unsigned char)*w)) throw std::runtime_error("mistral5: M5_PAUSE_MS must be a number of milliseconds, 0 to 10000");
+            h->pause_ms = std::clamp(atoi(w), 0, 10000);
+        }
         if (const char* w = getenv("M5_WARM")) h->keep_warm = atoi(w) != 0;   // 0: a conversation gives its pages back after every reply and comes back from the archive (1: it keeps them until others need them)
         fprintf(stderr, "mistral5: K/V pool of %lld tokens for all slots, archive of at most %.1f GiB in host memory%s\n", h->pool.tokens(), arch_gib,
                 a && *a ? " (QE_KV_ARCHIVE_GB)" : " (host-RAM plan)");
@@ -207,10 +227,11 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
 API void qe_destroy(void* p) {
     Handle* h = (Handle*)p;
     if (!h) return;
-    { std::lock_guard<std::mutex> l(h->mu); h->quit = true; h->wake(), h->copy_work.notify_one(); }
+    { std::lock_guard<std::mutex> l(h->mu); h->quit = true, h->copy_waits = true; h->wake(), h->copy_work.notify_one(); }
     h->th.join(), h->th2.join();
     delete h;
 }
+API void qe_end(void* p) { ((Handle*)p)->ar->end(); }      // the last call before the process ends without qe_destroy: the archive's memory goes back (Archive::end)
 API void qe_set_exit_hook(void (*f)(const char*)) { exit_hook = f; }
 API int qe_max_context(void* p) { return ((Handle*)p)->cfg.ctx; }
 API long long qe_pool_tokens(void* p) { return ((Handle*)p)->pool.tokens(); }
@@ -273,9 +294,10 @@ API int qe_logit_bias(void* p, int i, const int* ids, const float* vals, int n) 
     return 1;
 }
 
-// ---- a prompt. Codes: -1 no free slot, -2 bad input, -3 too long
+// ---- a prompt. Codes: -1 no free slot or no room, -2 bad input, -3 too long, -6 the host memory of its rows is being pinned beside running replies: again in a moment (Handle::host_waits)
 // img: the image rows of the prompt, bf16 [img_rows][3072] in host memory, in prompt order; one per id >= IMG_TOKEN (content ids: the archive matches them). No positions: the model has no
-// RoPE, rope3 and delta are ignored. The rows are copied into the image table before the call returns
+// RoPE, rope3 and delta are ignored. The rows behind what the archive has of the prompt are copied into the image table before the call returns, the others are not read: a turn of a
+// conversation with 93 images copied 0.7 GB otherwise, while every running reply waited [m5-img-behind]
 API int qe_start_begin(void* p, const int* ids, int n, int k, u64, int system, const void* img, int img_rows, const int*, int) {
     Handle* h = (Handle*)p;
     if (!ids || n < 1) return -2;
@@ -298,19 +320,21 @@ API int qe_start_begin(void* p, const int* ids, int n, int k, u64, int system, c
         h->newest = (int)i;
         l.unlock();
         bool ok = true;
+        bool soon = false;
         h->call([&] {
-            if (rows) try {                                // in the first gap the other image prompts in flight leave
+            try { ok = h->start(s, system), soon = !ok && h->host_soon; } catch (const std::exception& x) { s.fault = x.what(); }
+            const int known = (int)std::count_if(ids, ids + (ok ? s.pos.load() : 0), [](int t) { return t >= IMG_TOKEN; }), fresh = rows - known;   // (start only finds where the prompt goes on: nothing has read an id yet)
+            if (ok && fresh) try {                         // in the first gap the other image prompts in flight leave
                 std::vector<std::pair<int, int>> used;
                 for (Slot& y : h->s) if (&y != &s && y.state == Slot::prompt && y.img_n) used.push_back({y.img0, y.img_n});
-                const int base = qe_img::first_gap(std::move(used), rows);
-                h->e->image_rows(base, img, rows);
-                s.img0 = base, s.img_n = rows, s.dev.assign(ids, ids + n);
-                for (int q = 0, j = 0; q < n; q++) if (ids[q] >= IMG_TOKEN) s.dev[q] = IMG_TOKEN + base + j++;
+                const int base = qe_img::first_gap(std::move(used), fresh);
+                h->e->image_rows(base, (const char*)img + (size_t)known * H * 2, fresh);
+                s.img0 = base, s.img_n = fresh, s.dev.assign(ids, ids + n);
+                for (int q = s.pos, j = 0; q < n; q++) if (ids[q] >= IMG_TOKEN) s.dev[q] = IMG_TOKEN + base + j++;
             } catch (const std::exception& x) { exit_broken(x.what()); }   // (a CUDA error: the cards cannot go on)
-            if (ok) try { ok = h->start(s, system); } catch (const std::exception& x) { s.fault = x.what(); }
             if (!ok) clear(*h, s);
         });
-        return ok ? (int)i : -1;
+        return ok ? (int)i : soon ? -6 : -1;
     }
     return -1;
 }
@@ -423,7 +447,7 @@ API void qe_set_no_lookup(void* p, int i, int off) {       // no copied drafts f
 }
 API void qe_release(void* p, int i) {
     Handle* h = (Handle*)p;
-    if (Slot* s = slot(p, i)) h->call([&] { clear(*h, *s); });
+    if (Slot* s = slot(p, i)) h->call([&] { clear(*h, *s); h->loop_line(i); });
 }
 API void qe_reset(void* p) {
     Handle* h = (Handle*)p;
@@ -472,35 +496,41 @@ API int qe_logits_read(void* p, int i, int row, float* out) {
 // ---- room for the vision encoder (server/features/vision_mistral.py): pages of the pool lent to it on card dev, the same contract as Flash-Next's. bytes > 0: free pages from the pool
 // whose chunks cover `bytes` are given to the driver, all or nothing, at most once until they are back; a page per request in flight stays free for its growth. Returns the card's free
 // bytes after it: >= bytes when the room is there; less: nothing was lent, the encoder waits and asks again. bytes 0: the pages come back (after the encoder's empty_cache).
-// Runs on the worker between two jobs. Text requests never wait for it: only free pages are lent, and a reply that finds none waits until they are back
+// Runs on the worker between two jobs. Text requests never wait for it: only free pages are lent, and a reply that finds none waits until they are back.
+// dev -1: the room on every card [m5-img-cards]. A page lies on all cards, so the pages of one loan give it everywhere, no page more is taken; the free bytes are those of the card with the
+// least. A library without it answers 0 to (-1, 0)
 API long long qe_vram_lend(void* p, int dev, long long bytes) {
     Handle* h = (Handle*)p;
-    if (dev < 0 || dev >= NG) return 0;
+    if (dev < -1 || dev >= NG) return 0;
+    const int c0 = std::max(dev, 0), c1 = dev < 0 ? NG : dev + 1;
     long long free = 0;
     h->call([&] {
         try {
             if (bytes <= 0) {
-                if (h->lend_card >= 0) {
-                    h->owed = true;
+                if (h->lend_c1 > h->lend_c0) {
+                    { std::lock_guard<std::mutex> l(h->mu); h->owed = true; }   // (idle_unpin reads it on another thread)
                     if (!h->take_back()) fprintf(stderr, "mistral5: %zu pages lent to the vision encoder cannot be mapped again yet (card %d: %.0f MiB free); retried\n",
-                                                 h->pool.lent().size(), h->lend_card, h->e->free_bytes(h->lend_card) / 1048576.);
+                                                 h->pool.lent().size(), h->lend_c0, h->e->free_bytes(h->lend_c0) / 1048576.);
                 }
-            } else if (h->lend_card < 0) {
+            } else if (h->lend_c1 <= h->lend_c0) {
                 std::vector<int> v;
                 {
                     std::lock_guard<std::mutex> l(h->mu);
                     int keep = 0;
                     for (Slot& s : h->s) keep += s.state != Slot::idle;
-                    const auto lend = [&](KvPool& q) { return q.lend(bytes, (long long)h->e->page_bytes(dev), (long long)h->e->pool_chunk(), h->cfg.kv_ram, keep); };
+                    long long pb = (long long)h->e->page_bytes(c0);   // of the card whose part of a page is smallest
+                    for (int c = c0; c < c1; c++) pb = std::min(pb, (long long)h->e->page_bytes(c));
+                    const auto lend = [&](KvPool& q) { return q.lend(bytes, pb, (long long)h->e->pool_chunk(), h->cfg.kv_ram, keep); };
                     KvPool all = h->if_cool();              // more than the pool can ever give: no conversation loses its pages for it
-                    if (lend(all) && h->make_room([&] { return lend(h->pool); })) v = h->pool.lent(), h->lend_card = dev;
+                    if (lend(all) && h->make_room([&] { return lend(h->pool); })) v = h->pool.lent(), h->lend_c0 = c0, h->lend_c1 = c1;
                 }
-                if (!v.empty()) {
-                    const size_t got = h->e->unmap_pages(dev, v);
-                    fprintf(stderr, "mistral5: %zu pages of the pool lent to the vision encoder on card %d: %.0f MiB (%.0f MiB asked)\n", v.size(), dev, got / 1048576., bytes / 1048576.);
+                for (int c = c0; c < c1 && !v.empty(); c++) {
+                    const size_t got = h->e->unmap_pages(c, v);
+                    fprintf(stderr, "mistral5: %zu pages of the pool lent to the vision encoder on card %d: %.0f MiB (%.0f MiB asked)\n", v.size(), c, got / 1048576., bytes / 1048576.);
                 }
             }
-            free = h->e->free_bytes(dev);
+            free = h->e->free_bytes(c0);
+            for (int c = c0 + 1; c < c1; c++) free = std::min(free, h->e->free_bytes(c));
         } catch (const std::exception& x) { exit_broken(x.what()); }
     });
     return free;
@@ -551,7 +581,7 @@ API void qe_slot_info(void* p, int i, long long* b) {      // {0, room, rows, a 
     Slot* s = slot(p, i);
     if (!s) return;
     std::lock_guard<std::mutex> l(h->mu);
-    if (s->state != Slot::idle) b[1] = (long long)s->pages.kv.size() * KVPG, b[2] = s->state == Slot::prompt ? s->pos.load() : (long long)s->ids.size() + s->given, b[3] = 1, b[6] = s->starved || s->parked;
+    if (s->state != Slot::idle) b[1] = (long long)s->pages.kv.size() * KVPG, b[2] = s->state == Slot::prompt ? s->pos.load() : (long long)s->ids.size() + s->given, b[3] = 1, b[6] = s->waits && !s->ended;
 }
 API void qe_archive_info(void* p, double* a) { std::fill(a, a + 6, 0.), a[0] = ((Handle*)p)->ar->size(), a[1] = (double)HostBlob::held(); }
 API void qe_pool_counters(void* p, long long* c) { std::fill(c, c + 6, 0ll), c[2] = ((Handle*)p)->ar->dropped; }

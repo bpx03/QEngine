@@ -53,6 +53,7 @@ class Job:
     answer_at = 0  # stop sequences match from here; None: a guard-opened thinking turn whose answer has not begun (stop_from)
     answer_max = None  # a guard-opened thinking turn: the client's max_tokens, for the answer alone
     tool_banned = False  # [tool-choice-ban] tool_choice none through the engine's static ban (begin_start)
+    guide = None  # [gl15-srv-guide] the constraint while a message body runs without masks (guide_step)
     tool_hold = False  # tool_choice required / named: client stops wait until the forced call is complete (stop_from)
     cut_think = (False, True)  # tool_choice none, no grammar tier, no ThinkControl: (inside <think>, no answer yet)
     bias = None  # [logit-bias] the reply's logit_bias.BiasMap (the request's on top of the server default), None: none
@@ -165,6 +166,7 @@ class Job:
         tcs = self.p.get("tool_choice")
         self.tool_banned = False
         self.tcb, self.tcb_left = None, None
+        self.guide = None
         if self.grammar is None and tcs and not tcs.get("cut") and g.tool_tier is not None:
             if tcs["mode"] == tool_choice.NONE and g.tool_ban and self.lp is None:
                 # tool_choice none: the engine never picks <tool_call> for this reply (static ban, set per start after
@@ -381,7 +383,13 @@ class Job:
         gdone = False
         if self.tcb is not None and pending:  # [q4-tc-batch] the host-tracked tool_choice automaton
             pending, gdone = self.tcb_feed(pending)
-        if self.grammar is not None and pending:  # advance the grammar, then the next step's mask
+        if self.guide is not None and pending:  # [gl15-srv-guide] in a message body, no masks
+            pending, gdone = self.guide_feed(pending)
+        elif self.grammar is not None and pending and self.guided():  # its headers
+            tg = time.perf_counter()
+            pending, gdone = self.guide_step(pending)
+            self.grammar_s += time.perf_counter() - tg
+        elif self.grammar is not None and pending:  # advance the grammar, then the next step's mask
             tg = time.perf_counter()
             c, ok = self.grammar, []
             for t in pending:
@@ -519,14 +527,14 @@ class Job:
                 self.prof_emit += _pc() - q0
         if gdone and not stop_now:
             self.finish, stop_now = "stop", True
-        c = self.grammar if self.grammar is not None else self.tcb
+        c = self.grammar if self.grammar is not None else self.tcb if self.tcb is not None else self.guide
         if stop_now and c is not None and not self.cut and (c.error is not None or not (
                 c.done() or (self.finish == "stop" and c.accepting()))):
             # structured output ended before its grammar was complete (loop guard, rejected token):
             # the JSON is cut off, so say "length" (clients retry / raise) and never "stop"
             why = c.error.splitlines()[0] if c.error else "loop guard" if self.finish == "stop" else self.finish
-            what = "tool_choice: the required call was not made" if isinstance(getattr(c, "m", None),
-                                                                               tool_choice.ToolMatcher) \
+            m = getattr(c, "m", None)
+            what = "tool_choice: the required call was not made" if getattr(m, "forces_call", isinstance(m, tool_choice.ToolMatcher)) \
                 else "structured output: incomplete"
             print(f"{what} after {self.n} tokens ({why}), finish_reason length", flush=True)
             self.finish = "length"
@@ -601,6 +609,71 @@ class Job:
         e.constrain(self.slot, True)
         c.plan(e.spec_io(self.slot), e.mask_buffer(self.slot), g.args.mtp_k, self.glk)
 
+    # [gl15-srv-guide] tool_choice of a format whose messages have headers (formats/glimmer_masks.py): the headers go through masks,
+    # the bodies run on the normal path under a ban of a few tokens, and the engine ends a step at the token that closes a body.
+    # self.grammar holds the constraint inside a header, self.guide inside a body.
+    def guided(self):
+        return (self.lp is None and getattr(self.gen, "tool_guide", False) and getattr(self.grammar.m, "state", None) in ("hdr", "body")
+                and not (self.tc is not None and self.tc.active()))
+
+    def guide_off(self):
+        """Out of a body before its end (a forced close is about to write it): the constraint owns the slot again"""
+        e, c = self.gen.engine, self.guide
+        self.guide, self.tool_banned = None, False
+        e.ban_tokens(self.slot, [])
+        e.cut_after(self.slot, -1)
+        self.grammar = c
+
+    def guide_take(self, c, pending):
+        """The step's tokens through the automaton: (tokens kept, the reply ends here)"""
+        ok = []
+        for i, t in enumerate(pending):
+            if t in self.gen.eos:
+                return ok + [t], False
+            if not c.consume(t):
+                print(f"tool_choice: the reply ends: {c.error}", flush=True)
+                return ok, True
+            ok.append(t)
+            if c.done():
+                return ok, True
+            if c.released():  # (the call's header is complete: the rest of the step is free text)
+                return ok + list(pending[i + 1:]), False
+        return ok, False
+
+    def guide_step(self, pending):
+        """A step inside a header: the next masks, or a body without them, or done"""
+        c, e = self.grammar, self.gen.engine
+        pending, end = self.guide_take(c, pending)
+        self.gsteps += 1
+        if end or (pending and pending[-1] in self.gen.eos):
+            return pending, end
+        if c.released():
+            self.release_grammar()
+        elif c.m.idle() and e.cut_after(self.slot, c.m.ids.eom):
+            e.constrain(self.slot, False)
+            e.ban_tokens(self.slot, sorted(c.m.body_ban()))
+            self.grammar, self.guide, self.tool_banned = None, c, True
+        else:
+            c.plan(e.spec_io(self.slot), e.mask_buffer(self.slot), self.gen.args.mtp_k, None)
+        return pending, end
+
+    def guide_feed(self, pending):
+        """A step inside a body; behind its last token the next header is masked again"""
+        c = self.guide
+        pending, end = self.guide_take(c, pending)
+        if not end and not c.m.idle():
+            self.guide_off()
+            self.constrain_by(c)
+        return pending, end
+
+    def constrain_by(self, c):
+        """From the next step on the reply is constrained by c"""
+        e = self.gen.engine
+        self.grammar = c
+        c.fill(e.mask_buffer(self.slot)[0])
+        e.constrain(self.slot, True)
+        c.plan(e.spec_io(self.slot), e.mask_buffer(self.slot), self.gen.args.mtp_k, None)
+
     def release_grammar(self):
         """Drop a tool_choice constraint whose forced part is done (Constraint.released): the slot decodes freely again;
         a logprobs reply stays constrained for its logits with every token allowed (as ThinkControl after its close)."""
@@ -642,7 +715,7 @@ class Job:
         with a made-up config end token (<|endoftext|>), which is a cut. Only a reply the model ended may have a broken
         closer repaired by the tool-call parser ([tc-close-cut])."""
         return bool(self.eos_end and not self.cut and self.finish == "stop" and self.end_tok is not None
-                    and self.end_tok == getattr(self.gen, "im_end", None))
+                    and self.end_tok == getattr(self.gen, "turn_end", getattr(self.gen, "im_end", None)))
 
     def reply_cut(self):
         """[tc-truncated] Something else than the model ended the reply: max_tokens, the context or KV end, a stop string, the
@@ -820,7 +893,7 @@ class Job:
         """[q27-park-c] A reply the engine can park and resume bit-identically: no grammar / logprobs / token ban / images,
         not finished (the engine refuses steering, LSA and the rest itself)."""
         return (not self.finished and self.grammar is None and self.lp is None and not self.tool_banned and
-                self.tcb is None and
+                self.tcb is None and self.guide is None and
                 # [logit-bias] (qe_logit_bias is kept over park / unpark, the ban of bias_mode "ban" is not)
                 (self.bias is None or self.gen.engine.bias_mode == "full") and
                 not getattr(self.ids, "mm", None) and not (getattr(self, "tc", None) is not None and self.tc.active()))  # (forced close in flight)
@@ -932,6 +1005,8 @@ class Job:
                 self.gen.cancel_note(self, f"it generated ({getattr(self, 'n', 0)} tokens out)")
             if keep_out is not None:
                 self.gen.engine.add_corpus(keep_out)
+            if tc is not None and getattr(self.ids, "mm", None) is not None:
+                tc.job = None  # [gl15-srv-img] job and control hold each other: the images would stay until the garbage collector comes by
         return True
 
     def fail(self, ex):

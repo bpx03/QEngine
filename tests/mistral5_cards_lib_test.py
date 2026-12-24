@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Which engine library the server takes for Mistral 5 Nano: a build of its own for 2, 3 and 4 cards, a clear message for any other number and for a build that is missing. No cards.
+"""Which engine library the server takes for Mistral 5 Nano: a build of its own for 1, 2, 3 and 4 cards, a clear message for any other number and for a build that is missing. No cards.
 python3 tests/mistral5_cards_lib_test.py"""
 import json
 import os
@@ -41,16 +41,16 @@ with tempfile.TemporaryDirectory() as d:
     os.makedirs(model)
     json.dump({'gdp': {}, 'max_position_embeddings': 1048576}, open(os.path.join(model, 'params.json'), 'w'))
     json.dump({}, open(os.path.join(model, 'tekken.json'), 'w'))
-    libs = {2: 'build_mistral5_2', 3: 'build_mistral5', 4: 'build_mistral5_4'}
+    libs = {1: 'build_mistral5_1', 2: 'build_mistral5_2', 3: 'build_mistral5', 4: 'build_mistral5_4'}
     for n in libs.values():
         os.makedirs(os.path.join(d, n))
         open(os.path.join(d, n, 'libqmistral5.so'), 'w').close()
     for n, name in libs.items():
         got = choose(d, model, ','.join(map(str, range(n))))
         chk(got == name + '/libqmistral5.so', '%d cards take %s, got %s' % (n, name, got))
-    for n in (1, 5, 6):
+    for n in (5, 6):
         got = choose(d, model, ','.join(map(str, range(n))))
-        chk('2, 3 or 4 cards' in got and 'lists %d' % n in got, '%d cards: %s' % (n, got))
+        chk('1 to 4 cards' in got and 'lists %d' % n in got, '%d cards: %s' % (n, got))
     for n, name in libs.items():
         os.remove(os.path.join(d, name, 'libqmistral5.so'))
         got = choose(d, model, ','.join(map(str, range(n))))

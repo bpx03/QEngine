@@ -157,22 +157,29 @@ def resolve_model_args(args):
     if args.prefill_chunk_idle is None:
         args.prefill_chunk_idle = d.get("prefill_chunk_idle", 0)
     args.prefill_chunk_auto = args.prefill_chunk is None
+    own = d.get("by_cards", {}).get(len([x for x in args.devices.split(",") if x.strip()]), {})   # Glimmer: queue defaults for this number of cards
     if args.prefill_chunk is None:
-        args.prefill_chunk = d.get("prefill_chunk", 2048)
+        args.prefill_chunk = own.get("prefill_chunk", d.get("prefill_chunk", 2048))
+    if getattr(args, "prefill_share_min", None) is None:   # (None: core/scheduler.py takes the profile's or the family's)
+        args.prefill_share_min = own.get("prefill_share_min")
     for k in ("drop_empty_turns", "merge_system"):
         v = getattr(args, k)
         setattr(args, k, bool(d[k]) if v is None else bool(v))
     if not args.engine_lib and not env_str("QE_LIB"):
         cards = len([x for x in args.devices.split(",") if x.strip()])
-        own = d.get("libs", {}).get(cards)   # Mistral 5 on two or four cards: a build of its own
+        own = d.get("libs", {}).get(cards)   # Mistral 5 on one, two or four cards: a build of its own
         if d.get("libs") and not own and cards != 3:
-            sys.exit(f"Mistral 5 Nano runs on 2, 3 or 4 cards; --devices {args.devices} lists {cards} (QE_DEVICES, for example 0,1,2)")
+            sys.exit(f"Mistral 5 Nano runs on 1 to 4 cards; --devices {args.devices} lists {cards} (QE_DEVICES, for example 0,1,2)")
+        if d.get("libs") and cards == 1 and os.name == "nt":   # (the one-card engine keeps its routed experts in host-located card memory, which the Windows driver does not offer)
+            sys.exit(f"Mistral 5 Nano on one card runs on Linux only in this release; on Windows give it two cards or more (--devices 0,1; QE_DEVICES)")
         lib = os.path.join(ROOT, own or d["lib"])
         if not os.path.exists(lib) and prof.family == "inkling":
             sys.exit(f"Inkling engine library not built: {lib} is missing (run OUT={os.path.normpath(os.path.dirname(lib))} "
                      f"{os.path.normpath(os.path.join(ROOT, 'src', 'models', 'inkling', 'build.sh'))})")
         if not os.path.exists(lib) and prof.family == "mistral5":
             sys.exit(f"Mistral 5 engine library not built: {lib} is missing (run {f'NG={cards} ' if own else ''}src/models/mistral5/build.sh)")
+        if not os.path.exists(lib) and prof.family == "glimmer":
+            sys.exit(f"Muse Glimmer engine library not built: {lib} is missing (run src/models/glimmer/build.sh)")
         if not os.path.exists(lib) and prof.family == "gptoss":
             # [gptoss-rel1-lib] the 27B library cannot run this model: stop with the reason instead of a later failure
             sys.exit(f"gpt-oss engine library not built: {lib} is missing (run src/models/gptoss/build.sh)")
@@ -182,6 +189,8 @@ def resolve_model_args(args):
         if os.path.exists(own) and (args.template is None or os.path.basename(args.template) == "qwen38_syssafe.jinja"):
             args.template = own
     formats.select(d.get("tool_format", "qwen"))  # TOOL_FORMAT and its reply parser (formats/__init__.py)
+    if args.vision is None:
+        args.vision = int(d.get("vision_on", 0))
     if args.vision and not d["vision"]:  # (logged by the feature table: ignored_settings)
         args.vision = 0
     return args
@@ -256,10 +265,14 @@ def dsv4_flags(ap):
                         "prompt that shares it is kept once and reused by later prompts)")
     g.add_argument("--serial", action="store_true",
                    help="DSV4 off-switch: one request at a time to its end (also with --tier-reset or --archive-gib 0)")
-    g.add_argument("--prefill-turns", choices=("auto", "time", "slices"), default="auto",
+    g.add_argument("--prefill-turns", choices=("auto", "time", "slices", "rounds"), default="auto",
                    help="prompt chunks beside decoding requests: slices = every decoder gets one --slice-passes slice "
-                        "between two chunks (DSV4's default, as its old server); time = --prefill-share of the time; auto = "
+                        "between two chunks (DSV4's default, as its old server); time = --prefill-share of the time; rounds = "
+                        "the prompt is read first, all running replies together get --prompt-rounds steps between two chunks "
+                        "([gl15-tg-prompt]: the replies end no later, the prompt's first token comes sooner); auto = "
                         "the model profile's (other models: time)")
+    g.add_argument("--prompt-rounds", type=int, default=1,
+                   help="--prefill-turns rounds: steps of the running replies between two prompt chunks (default 1)")
     g.add_argument("--max-active", type=int, default=8,
                    help="DSV4: requests in service at once (time-sliced; more wait in the queue)")
 
@@ -364,8 +377,8 @@ def parse_args(argv=None):
     ap.add_argument("--merge-system", type=int, default=None,
                     help="1: merge several leading system messages into one before the template "
                          "(default per model: Flash-Next 1, 27B 0; qwen38_syssafe.jinja merges them anyway)")
-    ap.add_argument("--vision", type=int, default=0,
-                    help="1: load the vision encoder (images in prompts; 27B: ~1.3 GB on one GPU, less KV cache; "
+    ap.add_argument("--vision", type=int, default=None,   # (None: 0, or the model's "vision_on")
+                    help="0 / 1 (default 0; Muse Glimmer 1.5: 1, it costs nothing before the first image). 1: load the vision encoder (images in prompts; 27B: ~1.3 GB on one GPU, less KV cache; "
                          "Flash-Next: ~0.6 GB, weights streamed from host RAM; Qwen4-35B-A3B: weights in pinned host "
                          "RAM, ~0.9 GB, device memory only while an image is encoded, lent by the engine)")
     ap.add_argument("--vision-device", default="", help="torch device of the encoder (default: last GPU)")

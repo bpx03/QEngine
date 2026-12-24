@@ -28,19 +28,22 @@ template <class X> inline int pick_rule(const X& x, float f, const SmpRow& r, co
     auto all_from = [&](float z0) { c.clear(); each([&](int i, float v) { if (v * ff >= z0 && on(i)) c.push_back({-(v * ff), i}); }); };
     const float zt = top * ff;
     double above = 0;
-    auto nucleus = [&](double Z) {                         // of c in order: the fewest whose mass reaches top_p
+    auto nucleus = [&](double Z) {                         // of c in order: the fewest whose mass reaches top_p, with all that equal the last one
         size_t n = 0;
-        for (above = 0; n < c.size() && (n == 0 || above < (double)r.top_p * Z); n++) above += std::exp((double)(-c[n].first - zt));
+        for (above = 0; n < c.size() && (n == 0 || above < (double)r.top_p * Z || c[n].first == c[n - 1].first); n++) above += std::exp((double)(-c[n].first - zt));
         return n;
     };
     if (r.flags & SF_TOPK) {                               // one pass; c is a heap, the worst kept token in front (a sort of the whole vocabulary took 18 ms)
+        float left = INFINITY;                             // -z of the best token that found no place
         each([&](int i, float v) {
             const std::pair<float, int> q{-(v * ff), i};
             const bool full = (int)c.size() == r.top_k;
-            if (v != v || (full && !(q < c.front())) || !on(i)) return;
-            if (full) std::pop_heap(c.begin(), c.end()), c.back() = q; else c.push_back(q);
+            if (full && !(q < c.front())) { left = std::min(left, q.first); return; }
+            if (v != v || !on(i)) return;
+            if (full) std::pop_heap(c.begin(), c.end()), left = std::min(left, c.back().first), c.back() = q; else c.push_back(q);
             std::push_heap(c.begin(), c.end());
         });
+        if (left == c.front().first) all_from(-left);      // as good as the worst kept one: they stay too
         std::sort(c.begin(), c.end());
         if (r.flags & SF_TOPP) { double Z = 0; for (auto& q : c) Z += std::exp((double)(-q.first - zt)); c.resize(nucleus(Z)); }
     } else if (r.flags & SF_TOPP) {

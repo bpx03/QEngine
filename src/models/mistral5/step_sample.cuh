@@ -58,6 +58,10 @@ int Engine::Impl::host_pick(int at, int pos, const Sampling& s, const unsigned* 
     if (adj.on()) adj.each([&](int id, float x) { const int g = id < VR0[1] ? 0 : 1; float* q = hdots[g] + (id - VR0[g]); was.push_back({q, *q}), *q += x / f; });
     const float *a = hdots[0], *b = hdots[1] - VR0[1];
     auto x = [=](int i) { return i < VR0[1] ? a[i] : b[i]; };
+#elif M5_NG == 1
+    if (adj.on()) adj.each([&](int id, float x) { float* q = hdots[0] + id; was.push_back({q, *q}), *q += x / f; });
+    const float* a = hdots[0];
+    auto x = [=](int i) { return a[i]; };
 #endif
     int t = pick_rule(x, f, smp_row(s, pos, mask), mask, s);
     if (t < 0 && mask && (!s.ban.empty() || adj.on())) {    // the mask allows only tokens that are banned: the mask wins

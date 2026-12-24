@@ -195,7 +195,7 @@ class Admission:
         self.share_min = min(max(0.0, smin), smax)
         self.short = max(1, int(getattr(a, "prefill_short", 4096)))
         self.qa = (self.share_min < smax and getattr(a, "prefill_chunk", 0) > 0 and
-                   getattr(a, "prefill_turns", "time") != "slices")
+                   getattr(a, "prefill_turns", "time") not in ("slices", "rounds"))
         # (the cut-in rule between the chunks of a long prompt: engines that prefill one prompt per pass only)
         self.qa_cut = self.qa and not self.multi
         if self.qa:

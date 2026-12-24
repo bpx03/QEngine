@@ -157,6 +157,25 @@ static void plan() {
     printf("  4,1,4 there: %d pages = %lld tokens\n", q.pages(f), (q.pages(f) - 1ll) * KVPG);
     room(2.5, 2.5, 2.5);
     chk(q.choose(q.pages(e)).even, "plan: equal cards, equal split");
+    // the buffers of the scores with the selection by a cutoff (KvRoom::counts): a card's own positions, whole blocks of 4,096; counts from a peer. Every row that a launch can write or read has its place
+    for (const KvMap& m : {e, f}) for (int r = 0; r < NG; r++) for (int ctx : {4096, 16384, 262144, 1 << 20}) {
+        const int s = kv_score_rows(m, r, ctx), own = m.held(kv_turn(r), ctx);
+        chk(s >= (own + 15) / 16 * 16 && s % 4096 == 0 && s <= std::max(own, m.even ? kv_held(0, ctx) : 0) + 4095, "scores: a card's own positions");
+        chk(kv_isc_bytes(m, r, 32, ctx) == 32ll * 4 * s && kv_rsc_bytes(m, 32, ctx, true) == 32ll * (NG - 1) * 16384, "scores: bytes");
+        chk(kv_isc_bytes(m, r, 32, ctx) + kv_rsc_bytes(m, 32, ctx, true) <= 32ll * 4 * ctx + kv_rsc_bytes(m, 32, ctx), "scores: never more than all of them");
+    }
+    const int before = q.pages(f);
+    q.counts = true;                                       // (the same free memory, which a start would have more of)
+    printf("  buffers of the scores, 1M context, 32 rows, 4,1,4: %.0f / %.0f / %.0f MB instead of %.0f and %.0f for all positions; %d -> %d pages\n", (kv_isc_bytes(f, 0, 32, 1 << 20) + kv_rsc_bytes(f, 32, 1 << 20, true)) / 1e6,
+           (kv_isc_bytes(f, 1, 32, 1 << 20) + kv_rsc_bytes(f, 32, 1 << 20, true)) / 1e6, (kv_isc_bytes(f, 2, 32, 1 << 20) + kv_rsc_bytes(f, 32, 1 << 20, true)) / 1e6, 32 * 4. * (1 << 20) / 1e6, kv_rsc_bytes(f, 32, 1 << 20) / 1e6, before, q.pages(f));
+    chk(q.pages(f) > before, "scores: a larger pool");
+    // when an uneven split pays
+    chk(!kv_uneven_pays(2000000, 2400000, 262144, 0) && kv_uneven_pays(2000000, 2500000, 262144, 0), "pays: a quarter more");
+    chk(kv_uneven_pays(200000, 210000, 262144, 0), "pays: a context that fits");
+    chk(kv_uneven_pays(2700000, 3000000, 262144, 3000000) && !kv_uneven_pays(2800000, 3000000, 262144, 3000000), "pays: what was asked for, if the equal split misses it by more than 8 %");
+    chk(!kv_uneven_pays(2000000, 2050000, 262144, 3000000), "pays: not for a few");
+    chk(!kv_uneven_pays(979968 - 61440, 1001472, 262144, 1000000, 61440), "pays: not where the equal pool holds 98 % of what was asked for (one conversation's state pages are part of it)");
+    chk(kv_uneven_pays(900000 - 61440, 1001472, 262144, 1000000, 61440), "pays: at 90 % of it");
 #endif
 }
 
@@ -173,7 +192,7 @@ int main() {
     for (auto& m : v) layout(m), archive(m);
     int splits = 0;
     KvRoom::each([&](const int (&h)[NG]) { splits++; for (int x : h) if (x < 1) splits = -1 << 30; });
-    chk(splits == ng_pick(KVBP - 1, (KVBP - 1) * (KVBP - 2) / 2, 4495), "every split once, with a block on every card");
+    chk(splits == ng_pick(1, KVBP - 1, (KVBP - 1) * (KVBP - 2) / 2, 4495), "every split once, with a block on every card");
     KvRoom::each([](const int (&h)[NG]) { const KvMap m = kv_map(h); for (int t = 0; t < NG; t++) { chk(m.held(t, KVPG) == m.pr(t), "every split: a page"); for (int i = 0; i < m.pr(t); i += KVBL) chk(m.turn_of(m.pos(t, i)) == t && m.place(m.pos(t, i)) == i, "every split: there and back"); } });
     shares();
     for (auto& m : v) if (std::min_element(m.h, m.h + NG)[0] > 4) pool(m, 400, 4), pool(m, 1300, 8);
@@ -186,6 +205,20 @@ int main() {
         for (int t = 0; t < NG; t++) chk(n < 2 || at[t] <= kv_ring(m, t, room), "joint chunk: rows of a peer");
     }
     plan();
+    {   // #195: the place of a row as the lists of a prompt keep it (attention_history.cuh, PfHistRows::at and ptr): 31 bits of 16 bytes and a flag. Right for every row of a pool that
+        // kv_pages_listed allows, wrong for the first row behind 32 GiB
+        long long looked = 0, wrong = 0;
+        auto there = [](long long row, long long kvb) { const unsigned a = 0x80000000u | (unsigned)row * (unsigned)(kvb / 16); return (long long)(a & 0x7fffffffu) * 16; };
+        for (long long kvb : {528ll, 1024ll}) for (int nl : {8, 9}) for (int ng : {1, 2, 3, 4}) {
+            const long long pr = KVPG / ng, page = pr * nl * (kvb + kvb / 4), step = page / kvb;   // rows of a page; its bytes with the index rows; rows from page to page
+            const int n = kv_pages_listed(page);
+            for (int p : {0, 1, n / 2, n - 2, n - 1}) for (long long x : {0ll, pr - 1}) looked++, wrong += there(p * step + x, kvb) != (p * step + x) * kvb;
+            const long long far = (KV_LISTED + kvb - 1) / kvb;
+            chk(there(far, kvb) != far * kvb, "pool: the first row behind 32 GiB is read right: the limit is not needed any more");
+        }
+        chk(wrong == 0, "pool: a row that the limit allows is read at another place");
+        printf("  pool of a card: %lld rows of the largest pools looked at, %lld at another place\n", looked, wrong);
+    }
     printf("%s: %d of %d checks failed\n", bad ? "FAILED" : "ok", bad, seen);
     return bad != 0;
 }

@@ -105,8 +105,8 @@ a default ([how to build a list](advanced.md#ban-a-script-or-other-tokens-logit_
   token banned, the reply runs to `max_tokens` (`finish_reason` `length`), or until the repetition guard stops a reply that repeats itself.
 - `logprobs` report the model's own values, without the bias.
 - A wrong id or value gets HTTP 400. Ids belong to the model's tokenizer, so a list for one model does not fit another.
-- Qwen4-35B-A3B and Flash-Next take every value, Qwen3.8-27B only bans (`-100`; other values are ignored). The other models ignore the field; the
-  log says so once.
+- Qwen4-35B-A3B, Flash-Next, Mistral 5 Nano and Muse Glimmer 1.5 take every value, Qwen3.8-27B only bans (`-100`; other values are ignored). The
+  other models ignore the field; the log says so once.
 
 **`logprobs` / `top_logprobs`** on `/v1/chat/completions` (`top_logprobs` 0-20, streamed too; since 1.3.5.4, experimental). The numbers
 are the target model's own next-token distribution: raw logits through log-softmax over the full vocabulary, before
@@ -139,6 +139,8 @@ the same as `enable_thinking: false`, also when the same request sets `enable_th
 The OpenRouter switches are read last: `reasoning: {"enabled": false}` is thinking off when the request sends no other
 thinking setting or effort; `"enabled": true` turns thinking on over the server default (`--think 0`,
 `--reasoning-effort none`) at the effort the request names, unless the same request turns thinking off.
+Mistral 5 Nano (`low`, `high`, `max`) and Muse Glimmer 1.5 (`low`, `medium`, `high`, `xhigh`) have levels of their own and always reason:
+thinking off is served as `low`. The names of other models go to the nearest level, and an unknown one gets HTTP 400.
 `reasoning: {"exclude": true}` on `/v1/chat/completions`: the model reasons as usual (the reasoning tokens are in
 `usage`), but the reply carries no `reasoning_content`, streamed or not.
 
@@ -231,16 +233,18 @@ had it), for every model, on both APIs:
 
 The numbers are the ones the server already logs per request (the `[chat]` / `[messages]` line and the `[stats]`
 lines); nothing extra is measured. `draft_n` / `draft_n_accepted` appear only when the engine reports draft counters
-(27B, Flash-Next, Qwen4, Inkling) and the request drafted something; GLM, gpt-oss and DeepSeek-V4.1-Flash leave them
+(27B, Flash-Next, Qwen4, Inkling, Mistral 5 Nano, Muse Glimmer 1.5) and the request drafted something; GLM, gpt-oss and DeepSeek-V4.1-Flash leave them
 out. Mean tokens per decode step is not in the block; `[stats] SpecDecoding` in the log has it.
 
 ### Images
 
-`--vision 1` (Qwen4-35B-A3B, Flash-Next and the 27B; Docker: the `vision` image) accepts images in OpenAI (`image_url`, data URLs or http(s))
+`--vision 1` (Qwen4-35B-A3B, Flash-Next, the 27B and Mistral 5 Nano; Docker: the `vision` image) accepts images in OpenAI (`image_url`, data URLs or http(s))
 and Anthropic (`image` blocks) messages. The vision encoder runs in PyTorch on the last GPU (Flash-Next: ~0.6 GB of
-VRAM there, weights streamed from host RAM; 27B: ~1.3 GB). Image tokens take part in prefix caching, keyed on the image
+VRAM there, weights streamed from host RAM; 27B: ~1.3 GB; Mistral 5 Nano: larger images on several GPUs). Image tokens take part in prefix caching, keyed on the image
 content. A 1600×900 screenshot is encoded in about 0.14 s on Flash-Next. Unreadable images and video / audio parts get
-HTTP 400. No vision quality benchmark yet. Details: [docs/advanced.md](advanced.md#image-input).
+HTTP 400 ([videos](#videos) work on Muse Glimmer 1.5). No vision quality benchmark yet. Details: [docs/advanced.md](advanced.md#image-input).
+
+Muse Glimmer 1.5 takes the same messages without `--vision 1`: its encoder is part of the engine, needs no PyTorch and works in the standard Docker image.
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d '{
@@ -251,11 +255,48 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
 }'
 ```
 
-For a file on your computer, put `data:image/jpeg;base64,...` in `url`.
+For a file on your computer, put `data:image/jpeg;base64,...` in `url`. The formats are JPEG, PNG, GIF,
+BMP, WebP and TIFF; any other file gets HTTP 400. An image behind an http(s) URL can have up to 512 MB and has
+to arrive within 120 seconds.
+
+### Videos
+
+Muse Glimmer 1.5 also takes videos, with nothing to turn on. The other models answer a video with HTTP 400. On
+`/v1/chat/completions` a video is a `video_url` part. This sends the file `clip.mp4`:
+
+```bash
+printf '{"model": "muse-glimmer-1.5-30b-qengine", "messages": [{"role": "user", "content": [
+    {"type": "text", "text": "What happens in this video?"},
+    {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,%s"}}]}]}' "$(base64 -w0 clip.mp4)" |
+  curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' -d @-
+```
+
+On `/v1/messages` it is a `video` block with a `source` like that of an `image` block:
+
+```bash
+printf '{"model": "muse-glimmer-1.5-30b-qengine", "max_tokens": 4000, "messages": [{"role": "user", "content": [
+    {"type": "text", "text": "What happens in this video?"},
+    {"type": "video", "source": {"type": "base64", "media_type": "video/mp4", "data": "%s"}}]}]}' "$(base64 -w0 clip.mp4)" |
+  curl http://127.0.0.1:8080/v1/messages -H 'Content-Type: application/json' -d @-
+```
+
+For a video on the web, put its http(s) address in `url`, or use `"source": {"type": "url", "url": "https://..."}`. The server downloads
+it, so it has to reach that address.
+
+Two optional fields set how many frames the model sees. They stand next to `url` or in `source`, or next to `type`:
+
+| field | default | meaning |
+|---|---|---|
+| `fps` | `2` | frames taken per second of video |
+| `max_frames` | `600` | at most this many frames, 2 to 600, spread evenly over the whole video. Two frames take up to 264 prompt tokens, so `60` keeps a video below 8,000 |
+
+Videos work in tool results too. Their sound is ignored, and audio parts get HTTP 400. A video that cannot be read or is over a limit gets
+HTTP 400 with the reason; the limits and file types are on the [model page](models/muse-glimmer-1.5.md#videos). `/v1/models` lists `video`
+under `input_modalities`.
 
 ### Activation steering
 
-Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Inkling-2-Mini and Mistral 5 Nano can steer the model with control vectors in the llama.cpp
+Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Inkling-2-Mini, Mistral 5 Nano and Muse Glimmer 1.5 can steer the model with control vectors in the llama.cpp
 control-vector GGUF format (plus a JSON sidecar), in `add` or `project` mode, chosen per request with a `steering`
 field (`"ablate": true / false` is an alias of `"steering": true / false`). DeepSeek-V4.1-Flash, GLM-5.3-Flash and Inkling-2-Mini also take a single
 direction for all layers (sidecar `"dir": "shared"`) and project it out of every attention and MoE output. QEngine ships one vector for

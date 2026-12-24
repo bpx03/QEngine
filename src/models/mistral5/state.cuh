@@ -1,4 +1,5 @@
 // Host state: one Card per GPU (weights, per-row state, work vectors, captured steps). Piece of engine.cu.
+#include "state_pack.cuh"
 
 // hybrid_layer_pattern: M GDP mixer, * sparse MQA mixer, - dense FFN, E MoE. A block is a mixer and the FFN after it.
 static const char* const PATTERN = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
@@ -28,11 +29,16 @@ struct Layer {
     Mat iq;                           // MQA: index query
     char* s2c = nullptr;              // s2 by column for the decode step (the prefill reads the tiles)
     Mat rd, ew1, ew2, up, s1, s2;     // router + latent down; experts (512 copies); latent up; shared or dense FFN
+    // Whole matrices for the owner of a token in the prefill (load_own), the same bytes on every card: shared or dense FFN (s1 is then this card's rows of fs1, and s2 has no tiles any more: the steps read
+    // s2c), latent up and the GDP's wo in the cards' pieces one behind the other (up, wo: this card's one among them)
+    Mat fs1, fs2; char *fup = nullptr, *fwo = nullptr;
     float4* cw = nullptr; float *ea = nullptr, *dt = nullptr; bf16* onw = nullptr;   // GDP: conv taps, exp(A_log), dt_bias, output norm
     bf16 *qw = nullptr, *qb = nullptr, *kw = nullptr, *kb = nullptr;                 // indexer LayerNorms
     unsigned char *lo1 = nullptr, *lo2 = nullptr;                                    // row scales of the experts for the INT8 prefill [512][rows]
     float *y = nullptr, *ydb = nullptr;                                              // GDP, steps with several rows: the rows of the last step until commit
     float* bias = nullptr; bf16* lnw = nullptr;                                      // router bias, latent norm
+    KeepP keep{};                     // experts of the decode steps that stay in VRAM (moe_keep.cuh)
+    unsigned short* xt = nullptr;     // XTAB: the layer's table of places [512][w1, w2] (moe_tab.cuh); ew1.p and ew2.p are then the base of the places, and an expert's number its place
     KvC kc;                           // Config::kv_ram: the layer's cache of K/V rows; kv then points into host memory
     float *S = nullptr, *hist = nullptr; int g = 0; char *kv = nullptr, *ik = nullptr;   // state of the sequences: its place in page 0 of the pool (kv_split.h, Pages); g: which page of a recurrent state
     Read mix, sc, ffn; Write wmix, wffn;
@@ -53,6 +59,7 @@ struct Card {
     bool solo = false;                // Config::seqs > 1, but all its rows are of one sequence: the kernels for few rows, its state fetched ahead
     bool split = false; int turn = 0; // Config::kv_split: the card holds the positions of its turn (kv_split.h)
     const KvMap* km = nullptr;        // which ones: Impl::km
+    bool counts = false;               // the buffers of the scores have the size that the selection by a cutoff needs (step_split.cuh, counts_only)
     bool lastk = false;                // the MTP layer: attends to the last Config::topk positions and scores nothing (M5_MTP_WIN)
     char *rsc = nullptr, *hx = nullptr; float* qa = nullptr; int *own = nullptr, *nown = nullptr; float* csc = nullptr; int* cpo = nullptr; unsigned* hint = nullptr;   // of it (attention_split.cuh): received scores, received queries and sums; queries of all heads; selected rows held here; hint: SgP
     bool st = false;                  // the step being captured has steered rows: its launches take the kernels of steer.cuh
@@ -60,7 +67,11 @@ struct Card {
     bool raw = false;                 // unrounded activations: K/V and index keys in bf16
     cudaStream_t s = nullptr;
     u64 used = 0;
-    std::vector<void*> mem;
+    Packed pk, sh;                    // what stays: seen by this card alone, by its peers too. peers: they can
+    bool peers = false;
+    // The slices of the matrices that the owner of a token may get whole for the prefill (load_own.cuh), by kind: 0 shared experts and latent up, 1 the GDP's wo, 2 dense FFNs. They go as a whole then
+    Packed sl[3];
+    std::map<void*, Packed> alone;    // of lone()
     std::vector<Layer> L;
     Mat head;
     char* head4 = nullptr;            // the 4-bit screen of the head
@@ -72,40 +83,62 @@ struct Card {
     float *R, *ss1, *ss2, *ssl, *sso, *y, *ydb, *yrd, *w2p, *pwo, *psh, *pup, *isc, *part, *ew;
     bf16 *x1, *x2, *xo, *lat, *latn, *a1, *as;
     int *ids, *sel; unsigned* selg; float2 *best, *cand, *full; float *ub, *top;
+    int* xn(int half) const { return ids + (half + 1) * MAXR * ISS; }   // XTAB: the places of a row's experts for the w1 (0) and the w2 (1) job, behind the ids (Gather)
     // steps with several rows (step_rows.cuh): converted inputs of the GEMVs (the indexer's query of its own), their sums and norms, expert list
     unsigned *xp = nullptr, *xq = nullptr; float *xs = nullptr, *rout = nullptr, *gpart = nullptr;   // gpart: GdpW
     UnionL* un = nullptr;
+    float* zpart = nullptr;                                 // the shared w1's partial sums of ZS1W (kernels/step_gemv_zero.cuh), where rowzero_on()
     float2* nz = nullptr; float4 *thr = nullptr, *win = nullptr, *cs = nullptr, *ab = nullptr; float* dots = nullptr;   // head_sample.cuh; all logits of a row for the host
     ListP le{}, lf{};                 // non-zero columns of w2: of the experts, [row * TOPK + slot]; of the shared expert or dense FFN, [row]
     std::map<std::array<int, 3>, cudaGraphExec_t> graph;                  // per number of rows, context bucket and kernels: 1 those for several rows, + 2 with sampled rows, + 4 all of one sequence of several, + 8 with steered rows
     std::vector<Lab> labs; u64* plog = nullptr;
 
     void use() const { CU(use_rank(r)); }
-    template <class T> T* mal(u64 n, bool zero = false) {
-        void* p = nullptr;
-        const u64 b = (n * sizeof(T) + 255) & ~255ull;
-        const cudaError_t e = cudaMalloc(&p, b);
-        MCHECK(e == cudaSuccess, "card %d: cannot allocate %.2f GiB (%.2f GiB in use by the engine): %s", r, b / 1073741824., used / 1073741824., cudaGetErrorString(e));
-        mem.push_back(p), used += b;
+    static std::string peer_room(u64 need) {   // after a failed allocation on the current card: the VRAM was there, so the peers' room was not (four cards, exchange_comm.h PEER_ROOM)
+        size_t f = 0, t = 0;
+        char b[160] = "";
+        if (NG == 4 && cudaMemGetInfo(&f, &t) == cudaSuccess && f >= need + (256ull << 20)) snprintf(b, sizeof b, "; %.1f GiB are free: %s", f / 1073741824., PEER_ROOM);
+        return b;
+    }
+    static u64 whole(u64 b) { return (b + 255) & ~255ull; }
+    template <class T> T* take(Packed& m, u64 n, bool zero, bool seen) {
+        const u64 b = whole(n * sizeof(T));
+        void* p = m.take(b, dev_of(r), seen && peers);
+        if (!p) cudaGetLastError();
+        MCHECK(p, "card %d: cannot allocate %.2f GiB (%.2f GiB in use by the engine): out of memory%s", r, b / 1073741824., used / 1073741824., seen || m.off ? peer_room(b).c_str() : "");   // (off: a cudaMalloc, which every peer maps)
+        used += b;
         if (zero) CU(cudaMemset(p, 0, b));
         return (T*)p;
+    }
+    // Memory that stays until the engine ends. mal(): for this card alone. seen(): a peer copies out of it (Prefill::pull, offer: the source) or its kernels store into it; also the places where a prompt's
+    // exchanges arrive: with these for the card alone the driver copies in another way, 3 % slower with two lanes (2.6.2's form, 8,014 tokens 347 -> 361 ms)
+    template <class T> T* mal(u64 n, bool zero = false) { return take<T>(pk, n, zero, false); }
+    template <class T> T* seen(u64 n, bool zero = false) { if (n * sizeof(T) > 1 << 20) sh.align(2 << 20); return take<T>(sh, n, zero, true); }   // (large ones begin as with a cudaMalloc)
+    char* slice(int kind, u64 n) { return take<char>(sl[kind], n, false, false); }
+    void drop_slices(int kind) { CU(cudaStreamSynchronize(s)); used -= sl[kind].at, sl[kind].close(); }
+    template <class T> T* lone(u64 n, bool zero = false, bool seen = false) {   // memory of its own: drop() gives it back
+        Packed m;
+        T* p;
+        try { p = take<T>(m, n, zero, seen); } catch (...) { m.close(); throw; }   // (its addresses too)
+        alone[p] = std::move(m);
+        return p;
     }
     // A receive buffer of the tagged-word exchanges, zeroed: peers write it, only this card polls it. With P2P in its own memory; without (hrx) in pinned host memory, which every card
     // reaches at the same address: the kernels, their order and the tags are the same. A 16-byte word is one aligned store and one aligned load over PCIe too, so it never arrives in parts
     bool hrx = false; std::vector<void*> hmem;
-    char* rx(u64 n) {
-        if (!hrx) return mal<char>(n, true);
+    char* rx(u64 n, bool alone = false) {   // alone: drop_rx() can give it back
+        if (!hrx) return alone ? lone<char>(n, true, true) : seen<char>(n, true);
         hmem.push_back(link_alloc(n, dev_of(r)));
         return (char*)hmem.back();
     }
-    void drop_rx(void* p, u64 n) {    // gives a buffer of rx(n) back
+    void drop_rx(void* p, u64 n) {    // gives a buffer of rx(n, true) back
         if (!hrx) { drop(p, n); return; }
         hmem.erase(std::find(hmem.begin(), hmem.end(), p));
         link_free(p);
     }
-    void drop(void* p, u64 n) {       // gives a buffer of mal<char>(n) back
-        CU(cudaFree(p));
-        mem.erase(std::find(mem.begin(), mem.end(), p)), used -= (n + 255) & ~255ull;
+    void drop(void* p, u64 n) {       // gives a buffer of lone<char>(n) back
+        alone.at(p).close();
+        alone.erase(p), used -= whole(n);
     }
     u64 kvb() const { return raw ? KvF<true>::kvb : KvF<false>::kvb; }   // bytes of a K/V row, of an index row
     u64 ixb() const { return raw ? KvF<true>::ixb : KvF<false>::ixb; }
@@ -119,6 +152,8 @@ struct Card {
     u64 ss() const { return sb / 4; }                                    // floats between two state pages
 };
 
+// [m5-rowzero] the FFN launch of steps of 5 to 8 rows from kernels/step_gemv_zero.cuh: -0.5 to -1.8 % of a step on three cards; two and four cards are not measured
+static bool rowzero_on() { static const bool v = getenv("M5_ROWZERO") ? atoi(getenv("M5_ROWZERO")) : ng_pick(false, false, true, false); return v; }   // 0: the FFN launch of 5 to 8 rows as in 2.6.2 (default 1 on three cards, 0 on two and four)
 constexpr int ROWS_FEW = 8;            // steps with more rows take the kernels that walk over the weights (GdpW, BfW, ColW, UpW): 6 rows of 2 conversations 5.3 % slower with them, 8 rows of 2, 4, 8 conversations 4.7, 4.1, 3.5 % [m5-rows-few]
 struct Mtp { Mat lin; unsigned* full = nullptr; bf16 *inb = nullptr; float* z = nullptr; bf16 *ne = nullptr, *nh = nullptr, *in = nullptr, *h = nullptr, *u = nullptr; char* low = nullptr; };   // u, low: the draft head's directions and its rows on them (0: the 4-bit screen of the full head). MTP: this card's input columns of mtp_linear, its input norms, inputs [row][MXS]; the head input of a draft
 struct BatchRow { int seq, pos, tok, src; };   // a row of a pass over many sequences; src: MtpSrc
@@ -157,6 +192,8 @@ static void free_kv(char* p, u64) { cudaFreeHost(p); }
 static void free_kv(char* p, u64 n) { munmap(p, n); }
 #endif
 struct RowAdj;                         // step_sample.cuh
+struct Stager; struct Ckpt;            // load.cuh
+struct XLater { int li; std::string f; bool low; };   // an MoE layer whose routed experts are loaded by place (load_place.cuh): its block (-1: the MTP layer's), tensor prefix, with the INT8 row scales
 struct Engine::Impl {
     Config cfg;
     std::vector<Block> blocks = make_blocks();
@@ -182,20 +219,101 @@ struct Engine::Impl {
     std::vector<std::vector<int>> pages; std::vector<std::array<int, SPG>> spages; int npages = 0;
     // Config::kv_ram (step_pool.cuh): pages of a state (1 without), the cards' host arrays of K/V rows, pages registered from 0 on, the start line
     int sr = 1; char* hkv[NG] = {}; int* kmap[NG] = {}; std::vector<char*> regs[NG]; u64 hlen[NG] = {}; int pinned = 0; std::mutex pin_mu; std::string ram_line;
+    u64 slab_in[NG] = {}; std::chrono::steady_clock::time_point ahead_at;   // bytes of the card's next slab that are faulted in; no try to pin ahead before
     const unsigned short* heat_ids[64] = {};   // block b: checkpoint id of each expert place (moe_heat.h) when the experts are in heat order, else null (places = ids)
     int ck_id(int b, int place) const { return heat_ids[b] ? heat_ids[b][place] : place; }   // test output (--check, --taps) names checkpoint ids (review 8 N-L2)
     bool ram_pin(int top);            // host rows of pages below top+1 registered (slabs of RAM_SLAB pages)
     int ram_unpin(int top);           // host rows above the slab of page top given back (no page there held, nothing in flight); pages released
+    int ram_ahead(int top, bool pin);   // a piece of the same ahead of time, on the copier's thread
+    bool slab_reg(int r); void slabs_done(const char* how, double ms); void ram_drop(int from, int to);
     // the pool's VRAM per card: one address range (memory_vmm.h) mapped in chunks; chunks that lie wholly in pages lent to the vision encoder are given to the driver (step_pool.cuh, unmap_pages)
     qe_vmm::Range vr[NG];
     PinPlan pins;                                       // host RAM for the cold experts of all cards (load_pins.h), read once before the cards load
     std::vector<qe_vmm::Range> xr[NG]; int ncold[NG] = {}; u64 coldb[NG] = {};   // Config::cold: per card the ranges of the routed experts (VRAM, then host memory), experts per layer in host memory
+    int cold0[NG] = {};               // the first expert of a layer whose slices lie in host memory as a whole (NEXP: none)
+    // XTAB (moe_place.h, load_place.cuh): the routed experts by place. The map (one for all cards), per card the range of places, bytes of a place, the table [layer][512][2]
+    XMap xm; qe_vmm::Range xpr[NG]; u64 xpb[NG] = {}; unsigned short* xtab[NG] = {}; int xlayers = 0;
+    static u64 xplace_bytes(int r) { return (u64)ER[r] * (LAT / 2 + LAT / 32); }   // of w1's rows of a card; w2's columns have the same
+    void xtab_init(int nl, bool mtp, int slots, int copies, int spare, bool shuffle, unsigned seed);
+    void xtab_load(Stager& sg, const Ckpt& ck, int r, const std::vector<XLater>& v);
+    void tab_send(cudaStream_t* s = nullptr);
+    static bool home_readable(const char* p);
+    // The lane of a step (moe_placer.cuh, M5_LANE_STEP): the rows' latents and expert weights of every layer in host memory that the router's job writes ([layer][Config::rows][LAT] bf16 by column,
+    // [layer][Config::rows][TOPK]); xlane_step: the placer runs it (set at its start: then the kernels leave lane uses out, and the placer answers every layer that has one)
+    bf16* xlatr = nullptr; float* xew = nullptr; bool xlane_step = false;
+    // The defaults of one card's steps behind the base (each a switch that turns it off): the exchange of experts, also in steps of several rows; prompts: the staging and the processor lane
+    // (not on Windows: host access to the homes is not measured there). The staging keeps no slots free (that cost every reply 10 %): when a chunk of M5_STAGE_MIN tokens or more begins it borrows 960 from the exchange (placer_lend: the least recently used experts that keep their homes), and the exchange takes them again behind the prompt. Without the exchange, or with M5_XFREE set, as before
+#ifdef _WIN32
+    static constexpr int SWAP_DEF = 1, STAGE_DEF = 1, LANE_DEF = 0;
+#else
+    static constexpr int SWAP_DEF = 1, STAGE_DEF = 1, LANE_DEF = 1;
+#endif
+    // (review M2) The processors this process may use: its affinity mask (taskset, a container's cpuset) and its cgroup's cpu.max, not the machine's count: a pool sized by the
+    // machine's 48 under a mask of 12 made a layer of the step lane take 2,408 us in place of 190
+    static int lane_cpus() {
+        static const int v = [] {
+            int n = (int)std::thread::hardware_concurrency();
+#ifdef __linux__
+            cpu_set_t s;
+            CPU_ZERO(&s);
+            if (!sched_getaffinity(0, sizeof s, &s) && CPU_COUNT(&s) > 0) n = std::min(n > 0 ? n : 1 << 20, (int)CPU_COUNT(&s));
+            const qe_hostmem::detail::CgDirs& d = qe_hostmem::detail::cg_dirs();
+            for (const std::string& dir : d.dirs) {
+                if (!d.v2) break;                         // (cgroup v1: cpu.cfs_quota_us lies in another hierarchy; the mask is what a container sets there too)
+                if (FILE* f = fopen((dir + "/cpu.max").c_str(), "r")) {
+                    double q = 0, per = 0;
+                    if (fscanf(f, "%lf %lf", &q, &per) == 2 && q > 0 && per > 0) n = std::min(n, std::max(1, (int)(q / per + 0.999)));   // ("max 100000": no number, no bound)
+                    fclose(f);
+                }
+            }
+#endif
+            return std::max(n, 1);
+        }();
+        return v;
+    }
+    // The lane of a step: on where the prompts' lane is and the process has 16 processors or more (half of them compute its parts while a reply is written); M5_LANE_STEP=0: off
+    static int lane_step_env() { static const int v = env_int("M5_LANE_STEP", LANE_DEF && lane_cpus() >= 16 ? 1 : 0); return v; }
+    static bool lane_step_wanted() { static const bool v = XTAB && ng_pick(true, false, false, false) && lane_step_env() && env_int("M5_SWAP", SWAP_DEF) && !env_int("M5_XALIAS", 0); return v; }
+    void lane_pool();                 // makes xlane if it is not there (prefill_lane.cuh)
+    // The card's own activation act2 (kernels/step_gemv.cuh: its tanhf) of n floats, for the lane of a step: asked of the sum of the ten of `layer`, which stands at its wait for the second
+    // ready word of the step in work (moe.cuh; only then, and only from the placer's thread). Blocks until the answer is there (about a round trip); throws if none comes
+    void lane_act(int layer, unsigned tag, const float* s, float* a, int n, cudaStream_t st);
+    float *xtin = nullptr, *xtout = nullptr; unsigned xtreq = 0, xttag = 0; int xtlayer = -1;   // card memory [XTN] that the host writes; host memory [XTN + 1] that the card writes (the last word: the request served)
+#ifdef M5_XTAB_ON                     // (GatherP has the two pointers only in builds with the table: review, the other builds did not compile)
+    void xhostrows(GatherP& g, const Card& c, const Layer& l) const {   // the router's job of a main step on card 0 stores the rows' latents and weights for the host
+        const size_t i = (l.xt - xtab[0]) / (NEXP * 2);
+        if (xlane_step && xlatr && !c.pass && &c == &this->c[0] && (int)i < xlayers - (cfg.mtp != 0)) g.xl = xlatr + i * cfg.rows * LAT, g.xe = xew + i * cfg.rows * TOPK;
+    }
+#endif
+    bool xhost[NG] = {};              // the homes of card r can be read by the host's own code at their addresses (load_place.cuh: asked for with M5_LANE, checked against a copy)
+    std::shared_ptr<lane::Lane> xlane;   // the processor lane (moe_lane.h): one pool of workers for the prompts' lane (prefill_lane.cuh) and the steps'
+    // 1: prompts on one card let the processor compute routed experts in host RAM that few rows of a block use (prefill_lane.cuh). 0 until its checks are through. Not with M5_XALIAS (the table is not the map's)
+    static bool lane_wanted() { static const bool v = XTAB && ng_pick(true, false, false, false) && env_int("M5_LANE", LANE_DEF) && !env_int("M5_XALIAS", 0); return v; }
+    static bool lane_early() { static const bool v = env_int("M5_LANE_EARLY", 1); return v; }   // 0: prompts on one card make the experts' lists behind the block's mixer, as before the processor lane computed beside it
+    int* xun = nullptr;               // the exchange, steps of several rows: the list of a step's experts per layer (moe_tab.cuh XUN), pinned host memory that card 0 writes
+    int* xrec = nullptr;              // the routing record of the steps (moe_tab.cuh), pinned host memory that card 0 writes: [XREC][layers][Config::rows][ISS]
+    int xrec_str() const { return xlayers * cfg.rows * ISS; }
+    // what a job needs of the table: lists for the one-row kernels (the card's own, behind its ids), the record for the main steps
+    TabP xtp(const Card& c, const Layer& l, bool lists) const {
+        TabP p{l.xt, lists ? c.xn(0) : nullptr, lists ? c.xn(1) : nullptr, nullptr, nullptr, 0};
+        if (xrec && !c.pass && c.r == 0 && &c == &this->c[0]) p.rec = xrec + (l.xt - xtab[0]) / (NEXP * 2) * cfg.rows * ISS, p.step = &c.ctl->step, p.rstr = xrec_str();
+        if (xw && p.rec && lists && (l.xt - xtab[0]) / (NEXP * 2) < xlayers - (cfg.mtp != 0)) p.h0 = xh0, p.xw = xw + (l.xt - xtab[0]) / (NEXP * 2) * XW;
+        if (xw && xun && p.rec && !lists && (l.xt - xtab[0]) / (NEXP * 2) < xlayers - (cfg.mtp != 0)) p.h0 = xh0, p.xw = xw + (l.xt - xtab[0]) / (NEXP * 2) * XW, p.xun = xun + (l.xt - xtab[0]) / (NEXP * 2) * XUN;   // steps of several rows   // steps of one row for now
+        if (p.xw && xlane_step) p.lane = 1;
+        return p;
+    }
+    std::string route_stats() const;  // step.cuh
+    // the exchange of experts (moe_placer.cuh, M5_SWAP): the placer; per layer two device words, [0] waits (the router's job), [1] ready (the placer); the first place that is no slot
+    struct Placer; Placer* placer = nullptr; unsigned* xw = nullptr; int xh0 = 0;
+    void placer_start(); void placer_stop(); void placer_wake(); void placer_pause(); void placer_resume(); int placer_lend(int need);
     ::bf16* img = nullptr; size_t img_cap = 0;   // image table (img_table.h), rows; mapped host memory read by emb_row
     bool tok_ok(int t) const;         // a token id, or a row of the image table
     void pool_init();
     // an uneven split of the positions (kv_plan.h): the split (the equal one until pool_init), its two-ended pool, rows of a layer's cache per card
     KvMap km = kv_even(); KvEnds ends; int cache_rows[NG] = {};
     bool pool_uneven(int S, int nl, long long even, bool vram, double tok, std::string& bound);   // step_uneven.cuh
+    KvRoom kv_room(int nl, int keep, bool prompts);
+    long long uneven_free(int r) const;
     double host_page() const { double n = 0; for (const Card& k : c) n += (double)k.kpb; return n; }   // host bytes of a page, all cards
     bool page_ok(int p) const { return ends ? p > 0 && p < npages : pool_page(p, npages, sr); }
     std::array<int, SPG> spare() const { return spare_state(ends ? ends.nst - 1 : 1); }
@@ -236,8 +354,8 @@ struct Engine::Impl {
     unsigned batch_launch(const std::vector<BatchRow>& rows, int size, bool fill);
     Draft batch_wait(unsigned tag, int row);
     void mtp_init(int r);
-    void mtp_pass(Card& d, int rows, int cap);
-    void mtp_capture(int rows, int bucket);
+    void mtp_pass(Card& d, int rows, int cap, int form);       // form: PassForms::form & 3
+    void mtp_capture(int rows, int bucket);                    // in the form that mtp_launch takes: Engine::warm makes the graphs with it before the first reply
     bool noisy(int seq) const;             // its drafts are chosen with the sampler's noise
     unsigned mtp_launch(const std::vector<MtpRow>& rows, int seq, int last);
     Draft mtp_wait(unsigned tag);
@@ -255,6 +373,9 @@ struct Engine::Impl {
     explicit Impl(const Config& x);   // delegates to the one above, so ~Impl runs if it throws
     ~Impl();
     bool pf_owner() const;            // prefill.cuh: the owner of a token computes its router and decay rows for all cards
+    // load_own.cuh: it computes its feed-forward and the GDP's output projection alone. own: what of it is loaded, OWN_* bits; ck: the checkpoint, open until that is decided
+    int own = 0; bool heat_room = false; std::unique_ptr<SafeTensors> ck;   // heat_room: as many experts lie in host RAM as everything else needs room, own_room() included
+    bool own_can() const; u64 own_room(int r) const; int own_plan(const std::function<u64(int)>& later); void load_own(int what, bool keep);
     void load();
     void load_card(const SafeTensors& st, int r);
     // step_launch.cuh: the launches of one step on a card

@@ -26,8 +26,10 @@ the `[qflash] parallel mode` line and the `host RAM plan` line are the parts nee
 |---|---|---|
 | 3 cards (tuned) | `server/run.sh 8080 --model <dir>` | the default: every GPU present (`nvidia-smi -L`); on a machine with more cards, `QE_DEVICES=0,1,2` picks three |
 | 2 cards | `QE_DEVICES=0,2 server/run.sh 8080 --model <dir>` | Flash-Next keeps about half of its experts in host RAM; the 27B serves 16 slots, as on 3 cards (`QE_MAX_SEQS=32` for 32) |
-| 1 card (27B only, experimental) | `QE_DEVICES=0 server/run.sh 8080` | since 2.1 the [DFlash2](models/qwen3.8-27b.md#dflash2-block-drafter-27b-on-when-it-fits) drafter with the largest context that fits next to it (166,912 tokens on a 24 GB card); `--max-ctx 204800` gives the whole 204,800 tokens with MTP drafts (`QE_DRAFTER=mtp` too); `QE_MAX_SEQS` takes 1 to 32 (default 16; a slot's state is taken from the KV pool only while it is used, so the max costs no context) |
-| a card also drives a desktop | Flash-Next `FLASH_EC_MARGIN_MB=256,2048,256`; 27B `QE_RESERVE_GB=1.5,3,1.5`; Mistral 5 Nano `QE_RESERVE_GB=0.8,2,0.8` | more free VRAM on that card (values in GPU order) |
+| 1 card, Mistral 5 Nano (Linux) | `QE_DEVICES=0 server/run.sh 8080 --model <dir>` | since 2.7, with the [one-card build](models/mistral-5-nano.md#one-card): part of the experts in host RAM, a computer with 64 GB of RAM or more |
+| 1 card, Muse Glimmer 1.5 | `QE_DEVICES=0 server/run.sh 8080 --model <dir>` | everything in VRAM; without `QE_DEVICES` it takes up to three cards |
+| 1 card, Qwen3.8-27B (experimental) | `QE_DEVICES=0 server/run.sh 8080` | since 2.1 the [DFlash2](models/qwen3.8-27b.md#dflash2-block-drafter-27b-on-when-it-fits) drafter with the largest context that fits next to it (166,912 tokens on a 24 GB card); `--max-ctx 204800` gives the whole 204,800 tokens with MTP drafts (`QE_DRAFTER=mtp` too); `QE_MAX_SEQS` takes 1 to 32 (default 16; a slot's state is taken from the KV pool only while it is used, so the max costs no context) |
+| a card also drives a desktop | Flash-Next `FLASH_EC_MARGIN_MB=256,2048,256`; 27B `QE_RESERVE_GB=1.5,3,1.5`; Mistral 5 Nano `QE_RESERVE_GB=0.8,2,0.8`; Muse Glimmer 1.5 a smaller `GLIMMER_POOL_GB` | more free VRAM on that card (values in GPU order) |
 | 4 or more cards (Flash-Next) | `QE_DEVICES=0,1,2,3 server/run.sh 8080 --model <dir>` | exactly 4 equal cards with verified P2P: `tp`, otherwise a pipeline (`pp`); see [4 or more cards](#4-or-more-cards) |
 | long documents, short answers (Flash-Next) | `FLASH_PAR=pp` | pipeline mode: faster long prompts, slower single-stream decode |
 | many long conversations (Flash-Next) | `FLASH_KV=ram FLASH_KV_RAM_TOKENS=4M` | KV cache in host RAM, ~74K tokens per GB |
@@ -71,6 +73,8 @@ How many cards each model runs on:
 | gpt-oss-120B | 3 × 24 GB; compute capability 8.6 (8.9 runs, untested) | all in VRAM |
 | Inkling-2-Mini | 1 × 24 GB, or 2 with GPU P2P; compute capability 8.6 only | all in VRAM |
 | Mistral 5 Nano | 3 × 24 GB, or 2 with the [two-card build](models/mistral-5-nano.md#two-cards) (part of the experts in host RAM), or 4 × 16 GB and more with the [four-card build](models/mistral-5-nano.md#four-cards) (experimental); RTX 3000, 4000 and 5000 series (I test on RTX 3090 only) | tensor parallel, all in VRAM (K/V optionally in host RAM) |
+| Mistral 5 Nano | 1 × 24 GB plus 64 GB of host RAM or more, Linux only, with the [one-card build](models/mistral-5-nano.md#one-card); 12 and 16 GB cards calculated, never run | part of the experts and the K/V cache in host RAM; the processor computes some of the experts |
+| Muse Glimmer 1.5 | 1 × 24 GB, or 2 or 3 from 16 GB; RTX 3000, 4000 and 5000 series (I test on RTX 3090 only) | all in VRAM; the cards share every layer, with or without P2P |
 
 **Smaller cards** (Flash-Next; measured on my 3090s with all but 12 GB or 8 GB of each card taken by another process
 before the start, November 3, 2026; defaults otherwise, 16 conversation slots; c=1 / c=4: greedy decode of 400-token
@@ -135,7 +139,7 @@ GPU selection: `QE_DEVICES=0,2` (physical ids; Docker `QE_GPUS`), or `--devices`
 `CUDA_VISIBLE_DEVICES`). With neither `QE_DEVICES` nor `CUDA_VISIBLE_DEVICES` set, `server/run.sh` uses every GPU
 present (counted with `nvidia-smi -L`; `0,1,2` when `nvidia-smi` is missing); Inkling-2-Mini still takes one card,
 GLM-5.3-Flash takes up to four (of more, the first four; I have not tested four myself), and DeepSeek-V4.1-Flash needs
-three (four with `DSV4_NC=4`, opt-in, not tested on four real cards). On a machine with more than 3 cards, set `QE_DEVICES` to pick them. The 27B and Flash-Next lock the GPUs they use: a second one of them on a card in use stops
+three (four with `DSV4_NC=4`, opt-in; a user has run it on [four RTX 3090](models/deepseek-v4.1-flash.md#four-cards)). On a machine with more than 3 cards, set `QE_DEVICES` to pick them. The 27B and Flash-Next lock the GPUs they use: a second one of them on a card in use stops
 at start with the first one's pid and command line (`QE_ALLOW_SHARED_GPU=1` skips the check). The other engines take
 no lock.
 
@@ -157,7 +161,7 @@ x16), with P2P forced off (`QE_P2P=0`) against P2P on (November 1, 2026):
 | 27B prefill, 16K-token prompt | 2.68 | 2.59 | 3.94 |
 
 The 27B's decode speed does not depend on P2P. Without P2P the 27B uses a smaller KV pool (its position-split KV
-layout needs P2P). Mistral 5 Nano also works without P2P, with the same text as with it, but slower; the choice at start and
+layout needs P2P). Muse Glimmer 1.5 gives the same text with and without P2P, on one, two or three cards. Mistral 5 Nano also works without P2P, with the same text as with it, but slower; the choice at start and
 the settings (`QE_P2P=0`, `QE_COMM`, `QE_DECODE_COMM`) are the 27B's. Inside Docker, P2P works exactly when it works on the host (check the `P2P:` / `[comm]` lines of the
 start-up log).
 
@@ -431,6 +435,6 @@ kernel's OOM killer gets, and it would end the server.
 ## Operating system
 
 Linux (developed on Fedora 44) and 64-bit Windows. On Windows the installer ([Windows](windows.md)) covers
-Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and Mistral 5 Nano; DeepSeek-V4.1-Flash, GLM-5.3-Flash, gpt-oss-120B and
+Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B, Mistral 5 Nano (two cards or more) and, experimental, Muse Glimmer 1.5; DeepSeek-V4.1-Flash, GLM-5.3-Flash, gpt-oss-120B and
 Inkling-2-Mini are Linux only. **Docker Desktop / WSL2 is untested**: WSL2 has no GPU P2P and limits pinned host
 memory, which the archive and Flash-Next's host-resident parts rely on.
