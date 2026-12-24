@@ -72,6 +72,15 @@ check(canon_turn(plain) is plain, "no tool call: text untouched")
 open_call = H + "<tool_call>\n<function=f>\n<parameter=b>\n1\n</parameter>\n<parameter=a>\n2\n" + E
 check(canon_turn(open_call) == open_call, "unclosed call: text unchanged")
 
+# [tc-open-repair] the opening tag without its '>': the client got the call and sends it back whole, keys in any order
+for head in ("<function=create_issue\n", "<function=create_issue", "<function=create_issue\n</parameter>\n"):
+    b = a.replace("<function=create_issue>\n", head)
+    check(K(b) == K(a) == K(qx(("title", "Bug"), ("body", "Line one.\nLine two."))), f"{head!r}: same key as the whole call")
+    check(K(b) != K(a.replace("Bug", "Bugs")) and K(b) != K(a.replace("create_issue", "create_pr")), f"{head!r}: another value or name differs")
+for half in ("<function=create_issue", "<function=create_issue\n", "<function=create_issue\n<parameter=bo"):
+    t = H + "<tool_call>\n" + half + "\n</tool_call>" + E
+    check(canon_turn(t) == t, f"{half!r}: text unchanged")
+
 # off-switch: the text as sent
 app.TURN_KEY_CANON = False
 try:

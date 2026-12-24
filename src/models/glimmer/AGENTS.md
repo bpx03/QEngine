@@ -2,7 +2,7 @@
 
 Meta Muse Glimmer 1.5 (30B dense VLM text decoder + ViT-G/14 vision encoder, `fractional_q4` g256 QAT checkpoint
 `meta-models/Muse-Glimmer-1.5-30B-INT4`) plus optional **DFlash-2 Assistant**
-(`meta-models/Muse-Glimmer-1.5-30B-INT4-Assistant`) on 1–2 × NVIDIA GPUs (`sm_86+`), tensor parallel over
+(`meta-models/Muse-Glimmer-1.5-30B-INT4-assistant`) on 1–2 × NVIDIA GPUs (`sm_86+`), tensor parallel over
 Q/KV/gate/o/MLP/lm_head with NVLink P2P device barriers.
 
 ## Architecture & Kernels

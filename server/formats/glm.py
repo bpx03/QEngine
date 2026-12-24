@@ -2,7 +2,7 @@
 render rules. Exported only with the GLM family (tools/release/manifest.json families)."""
 import re
 
-from content_markers import OUT_MARK, mark, unmark
+from content_markers import PARSER_TAGS, OUT_MARK, mark, unmark
 from features import tool_choice
 from formats.base import ChatFormat
 from formats.qwen import Parser
@@ -39,6 +39,7 @@ class GlmFormat(ChatFormat):
     Parser = Parser
     VALUE_TAGS = ("<arg_value>", "</arg_value>")
     CALL_ENDS = ("</tool_call>",)
+    REPLY_TAGS = (*PARSER_TAGS, "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>")  # (its end tokens <|user|>, <|observation|> open turns)
 
     def parse_calls(self, text, tools, ended=False):
         return parse_tool_calls_glm(text, tools)

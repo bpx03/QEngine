@@ -81,9 +81,11 @@ SIGS = {
     "qe_archive_info": (None, [c_void_p, P_double]),
     "qe_conv_list": (c_int, [c_void_p, P_i64, c_int]),
     "qe_pool_counters": (None, [c_void_p, P_i64]),
+    "qe_pool_pages": (c_int, [c_void_p, P_i64, c_int]),
     "qe_slot_counters": (c_int, [c_void_p, P_i64, c_int]),  # optional (Qwen4 / Flash-Next): dynamic slots
     "qe_watch_stops": (None, [c_void_p, c_int, c_int]),
     "qe_set_no_ahead": (None, [c_void_p, c_int, c_int]),
+    "qe_ahead_tokens": (c_int, [c_void_p]),  # optional (Mistral 5): tokens a slot can have queued beyond those taken
     "qe_drafts": (c_int, [c_void_p, c_int, P_int]),
     "qe_trim": (c_int, [c_void_p, c_int, c_int]),
     "qe_mask_buffer": (ctypes.POINTER(ctypes.c_uint32), [c_void_p, c_int]),
@@ -115,6 +117,16 @@ SIGS = {
     "qe_drv_gate": (c_int, [c_int]),
 }
 
+
+
+def mm_rows(emb):
+    """Image rows as the engines read them: bf16 [rows][hidden], contiguous. An encoder on the CPU (--vision-device cpu,
+    Mistral 5) gives float32 rows; passed as they are, the engine would read their bytes as bf16 (other numbers, no
+    error). A no-op for rows that are bf16 already."""
+    import torch
+    if emb.dim() != 2:
+        raise ValueError(f"image rows must be [rows, hidden], got {tuple(emb.shape)}")
+    return emb.to(torch.bfloat16).contiguous()
 
 class EngineRefused(RuntimeError):
     """qe_create refused the start (it printed the reason): the server exits with code 3, no traceback."""
@@ -156,7 +168,7 @@ GROUPS = {
                  "qe_vocab"),
     "vision": ("qe_start_mm", "qe_start_begin"),
 }
-SINGLE = ("qe_par_info", "qe_host_mem_info", "qe_graph_info", "qe_set_exit_hook", "qe_vocab", "qe_num_slots", "qe_pool_tokens", "qe_kv_in_ram", "qe_can_admit", "qe_pause_for", "qe_set_limit", "qe_warmup",
+SINGLE = ("qe_par_info", "qe_host_mem_info", "qe_graph_info", "qe_set_exit_hook", "qe_vocab", "qe_num_slots", "qe_pool_tokens", "qe_kv_in_ram", "qe_pool_pages", "qe_can_admit", "qe_pause_for", "qe_set_limit", "qe_warmup",
           "qe_reset", "qe_set_lookahead", "qe_ban_tokens", "qe_logit_bias", "qe_force", "qe_cut_after",
           "qe_logits_batched", "qe_logits_top")
 
@@ -184,6 +196,12 @@ def drain_logs():
             f()
         except Exception:
             pass
+
+
+def c_ints(ids):
+    """ids as a C int array: the one that a prompt keeps (core.scheduler.Ids.c_ints), else a new one. The engine only reads it."""
+    f = getattr(ids, "c_ints", None)
+    return f() if f is not None else (ctypes.c_int * len(ids))(*ids)
 
 
 class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/steering.py)
@@ -224,6 +242,7 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         if 0 < self.pool_tokens < self.max_t:
             self.max_t = int(self.pool_tokens)
         self.kv_in_ram = bool(L.qe_kv_in_ram(self.h)) if "qe_kv_in_ram" in self.fns else False
+        self.ahead = int(L.qe_ahead_tokens(self.h)) if "qe_ahead_tokens" in self.fns else 0  # (think_budget.py near())
         # parallel mode of the run (FLASH_PAR / the boot-time pick); PP x TP serves no images: those
         # requests are refused with a clear message instead of reaching the engine
         self.par = {"mode": "tp"}
@@ -353,13 +372,13 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         conversation key (e.g. system-prompt hash). mm = (image embeddings [rows, hidden] bf16
         tensor, M-RoPE positions int32 [n, 3], position shift) for prompts with image rows.
         Returns (first token, reused, slot)."""
-        arr = (ctypes.c_int * len(ids))(*ids)
+        arr = c_ints(ids)
         if mm is not None:
             if not self.caps["vision"]:
                 raise RuntimeError(self.refused.get("vision", "this engine has no image input (qe_start_mm)"))
             emb, rope3, delta = mm
-            emb = emb.contiguous()
-            r3 = rope3.ctypes.data_as(ctypes.POINTER(ctypes.c_int))
+            emb = mm_rows(emb)
+            r3 = rope3.ctypes.data_as(ctypes.POINTER(ctypes.c_int)) if rope3 is not None else None  # (no positions: Mistral 5)
             tok = self.lib.qe_start_mm(self.h, arr, len(ids), k, affinity & (2**64 - 1), int(hint),
                                        ctypes.c_void_p(emb.data_ptr()), emb.shape[0], r3, int(delta))
         else:
@@ -385,16 +404,16 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
                 raise RuntimeError("this engine has no image input (qe_start_mm)")
             self._pending[0] = {"args": (list(ids), k, affinity, hint), "tok": None}
             return 0
-        arr = (ctypes.c_int * len(ids))(*ids)
+        arr = c_ints(ids)
         if mm is not None:
             if not self.caps["vision"]:
                 raise RuntimeError(self.refused.get("vision", "this engine has no image input (qe_start_mm)"))
             emb, rope3, delta = mm
-            emb = emb.contiguous()
+            emb = mm_rows(emb)
             self._mm_keep = (emb, rope3)  # alive until the prefill is done
             slot = L.qe_start_begin(self.h, arr, len(ids), k, affinity & (2**64 - 1), int(hint),
                                     ctypes.c_void_p(emb.data_ptr()), emb.shape[0],
-                                    rope3.ctypes.data_as(ctypes.POINTER(ctypes.c_int)), int(delta))
+                                    rope3.ctypes.data_as(ctypes.POINTER(ctypes.c_int)) if rope3 is not None else None, int(delta))
         else:
             slot = L.qe_start_begin(self.h, arr, len(ids), k, affinity & (2**64 - 1), int(hint),
                                     None, 0, None, 0)
@@ -407,7 +426,7 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
     def add_corpus(self, ids):
         """A finished reply (token ids) into the engine's global lookup corpus (drafts across requests)."""
         if "qe_lookup_corpus" in self.fns and len(ids):
-            arr = (ctypes.c_int * len(ids))(*ids)
+            arr = c_ints(ids)
             self.lib.qe_lookup_corpus(self.h, arr, len(ids))
 
     def set_lookahead(self, on):
@@ -576,7 +595,7 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         if "qe_protect_ids" in self.fns and ids:
             c = getattr(owner, "_prot_arr", None)
             if c is None or c[0] is not ids or c[1] != len(ids):
-                c = (ids, len(ids), (ctypes.c_int * len(ids))(*ids))
+                c = (ids, len(ids), c_ints(ids))
                 if owner is not None:
                     owner._prot_arr = c
             self.lib.qe_protect_ids(self.h, c[2], c[1])
@@ -693,8 +712,7 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         """Prompt tokens a start() of ids would resume from now (no side effects)."""
         if "qe_probe_cached" not in self.fns:
             return 0
-        arr = (ctypes.c_int * len(ids))(*ids)
-        return self.lib.qe_probe_cached(self.h, arr, len(ids))
+        return self.lib.qe_probe_cached(self.h, c_ints(ids), len(ids))
 
     def num_pinned(self):
         return self.lib.qe_num_pinned(self.h) if "qe_num_pinned" in self.fns else 0
@@ -736,7 +754,15 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
                 r = cb[6 * k:6 * k + 6]
                 cl.append({"id": r[0], "tokens": r[1], "where": "slot %d" % r[2] if r[2] >= 0 else "archive",
                               "idle_s": round(r[3] / 1000.0, 1) if r[3] >= 0 else None, "generating": bool(r[5])})
+        pp = None
+        if "qe_pool_pages" in self.fns:  # (Mistral 5) the page pool: pages, free, lent, replies waiting for a page, positions per page, host RAM
+            q = (ctypes.c_longlong * 6)()
+            k = L.qe_pool_pages(h, q, 6)
+            pp = dict(zip(("pages", "free", "lent", "waiting", "page_tokens", "host_ram"), (int(x) for x in q[:k])))
+            if "host_ram" in pp:
+                pp["host_ram"] = bool(pp["host_ram"])
         return {"pool_tokens": self.pool_tokens, "max_context": self.max_t, "slots": slots, "conversations": cl,
+                "pool_pages": pp,
                 "archives": {"ram": int(a[0]), "ram_bytes": a[1], "disk": int(a[2]), "disk_bytes": a[3],
                              "pinned_bytes": a[4], "pinned_used": a[5]},
                 "events": {"grow": c[0], "move": c[1], "evict": c[2], "pause": c[3], "resume": c[4]},

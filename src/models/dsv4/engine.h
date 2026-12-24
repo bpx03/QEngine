@@ -16,6 +16,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -69,6 +70,17 @@ constexpr int D = 5120, NL = 40, V = 129280, NE = 384, TOPK = 6, INTER = 2304;
 constexpr int NH = 64, HD = 512, RD = 64, QLR = 1280, OLR = 1024, OG = 8, WIN = 128;
 constexpr int HC = 4, NMIX = 24, HC_ITERS = 20;
 constexpr int IH = 32, IDIM = 128, ITOPK = 512, CAND_K = 2048, CAND_BS = 8, CAND_SRC = 20;
+// [dsv4-kvpack] DSV4_KV_PACKED=1 (opt-in; 0 / unset = the bf16 rows): the compressed K/V rows and index keys as packed
+// 4-bit rows (format_kvpack.h), 356 B a pair instead of 1,280, the same values. Every address of a row goes through
+// kv_rowp / ik_rowp (state.cuh), every size through kv_row_b / ik_row_b
+constexpr int KVPK_RB = 288, IKP_RB = 68;
+static const bool E_kvpk = [] {
+    const char* v = getenv("DSV4_KV_PACKED");   // 1 = packed 4-bit K/V rows (format_kvpack.h), 0 / unset = bf16
+    if (!v || !*v) return false;
+    return atoi(v) != 0 || !strcmp(v, "on") || !strcmp(v, "true");
+}();
+static inline size_t kv_row_b() { return E_kvpk ? (size_t)KVPK_RB : (size_t)HD * 2; }
+static inline size_t ik_row_b() { return E_kvpk ? (size_t)IKP_RB : (size_t)IDIM * 2; }
 constexpr int EG_ROWS = 24, EG_HD = 256, EG_DIM = EG_ROWS * EG_HD;   // 6144
 constexpr float EPS = 1e-20f, HC_EPS = 1e-6f, RSF = 1.5f, CLAMP = 10.f;
 constexpr int EOS = 1;

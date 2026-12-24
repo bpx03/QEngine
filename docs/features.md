@@ -2,43 +2,43 @@
 
 Back to the [README](../README.md).
 
-This table lists what each of the seven engines supports (✅ yes, 🟡 partly, ❌ no).
+This table lists what each of the eight engines supports (✅ yes, 🟡 partly, ❌ no).
 
-| feature | Qwen3.8-27B | Qwen4-35B-A3B | Qwen3.8-Flash-Next | DeepSeek-V4.1-Flash | GLM-5.3-Flash | gpt-oss-120B | Inkling-2-Mini |
-|---|---| --- |---|---|---|---|---|
-| Tool calls, streaming, OpenAI + Anthropic APIs | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Structured output (`response_format`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ HTTP 400 |
-| `tool_choice` required / named / none | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 none only (the reply ends at its first call) |
-| `logprobs` | ✅ | ✅ | ✅ | ❌ HTTP 400 | ✅ | ❌ HTTP 400 | ❌ HTTP 400 |
-| Presence / frequency penalty | ✅ | ✅ | ✅ | ❌ ignored | ❌ ignored | ✅ | ✅ |
-| `logit_bias`, server-wide default list ([API](api.md#api), since 2.5) | 🟡 bans (-100) only | ✅ | ✅ | ❌ ignored | ❌ ignored | ❌ ignored | ❌ ignored |
-| Thinking budget | ✅ | 🟡 approximate (a budget of 64 used 90 reasoning tokens) | ✅ | ✅ | ✅ | ✅ | ❌ ignored |
-| Thinking off | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 always reasons (effort low) | 🟡 effort `none`: a short thought remains |
-| Images (`--vision 1`) | ✅ | ✅ (weights in host RAM until an image comes) | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Activation steering | ✅ | 🟡 path present, no vector shipped (untested) | ✅ | ✅ | ✅ | ❌ | ✅ |
-| Per-request `timings` in responses ([API](api.md#per-request-timings), since 2.2) | ✅ + draft counters | ✅ + draft counters | ✅ + draft counters | ✅ | ✅ | ✅ | ✅ + draft counters |
-| Thinking loop guard (a short token cycle inside the thinking gets the thinking closed; [API](api.md#serving-behaviour), since 2.2) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ (no thinking budget) |
-| Prefix cache, shared system prompt | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Idle conversations in host RAM | ✅ | ✅ | ✅ | ✅ | ✅ (8 at once, one decodes at a time) | ✅ | ✅ |
-| [Dynamic conversation slots](api.md#conversations-at-once-dynamic-slots) (set only a max, since 2.1) | ✅ (with the VMM KV pool, `QE_VRAM_ADAPT`; Linux only, Windows keeps fixed slots) | ✅ (not with `FLASH_PAR=pp`) | ✅ (not with `FLASH_PAR=pp` / `pptp`) | not needed (virtual slots, almost no VRAM each) | not needed (virtual slots, almost no VRAM each) | ❌ fixed slot count | ✅ one card (on 2-3 cards every slot is reserved; a slot costs little there) |
-| Disk cache (`--disk-cache`) | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Write after every reply (`--disk-eager`, opt-in) | ✅ | 🟡 untested | ✅ | ❌ | ❌ | ❌ | ❌ |
-| KV cache in host RAM (`FLASH_KV=ram`) | ❌ | 🟡 tested in small-VRAM mode (one 8 GB card); not with `FLASH_PAR=pp` | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Smaller K/V formats (opt-in) | ✅ 4-bit | ✅ 4-bit (`FLASH_KV_BITS=4`) | ✅ 4-bit | ❌ | ❌ | ✅ FP8, 12-bit K | ❌ |
-| Dense weight form choice (`--dense-weights`) | ❌ | 🟡 by checkpoint (A INT8 / B INT4) | ❌ | ❌ | ❌ | ❌ | ✅ `int8` (GPTQ) / `g15` (original weights, lossless) |
-| Max context (default) | 256K, 1M with YaRN | 262K, up to 1M with `--max-ctx 1M` (2 cards) | 256K, 1M with YaRN + KV in RAM | 256K, up to 1M with `--max-ctx 1M` | 256K | 128K | 1M, served up to the KV pool (~565K on 2 cards with INT8 dense weights, ~544K lossless; ~126K on one card, ~117K lossless) |
-| Parked replies beyond the seats (`--park`) | ✅ | ❌ (needs 3+ cards) | ✅ (3+ cards) | ❌ | ❌ | ❌ | ✅ opt-in (`--park 1`) |
-| Drafts | MTP, DFlash2 (drafters with their own config.json, BF16 ones too, since 2.3), lookup | DFlash2 (default; downloaded on the first start when the model folder has none, since 2.4; 0-7 drafts per step from the drafter's confidence since 2.3) + MTP, lookup | MTP, lookup | DSpark | MTP | prompt lookup | DSpark |
-| Lookup drafts with `FLASH_PAR=pp` (`FLASH_PP_LOOKUP=1`, opt-in, since 2.3) | ❌ | ✅ | 🟡 same code, untested | ❌ | ❌ | ❌ | ❌ |
-| Low-bit n-gram table (`FLASH_NGRAM=q6`, opt-in, since 2.3; [advanced](advanced.md#low-bit-n-gram-table)) | ❌ | 🟡 decoder unit-tested, no server run here | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Sparse attention for long prompts | ✅ LSA (opt-in) | built in | built in | built in | built in | ❌ | ❌ (sliding window on most layers) |
-| Cards | 3 (tuned), 2, 1 (experimental); 4 accepted, untested | 1, or 2 (TP2 + D3 prefill; `--replicas 2`), or 3 (default: TP2 + a one-card engine, faster with several conversations, one stream alone about 18 % slower; `--replicas 0`: TP3); one 8-16 GB card or two cards whose smaller one has 8-12 GB (TP2) in small-VRAM mode | 2-4 TP, more in PP | 3 (4 opt-in, untested on four real cards) | 3 (2 with fewer expert slots; 4 since 2.2, untested) | 3 (2-4 accepted, untested) | 1 by default, 2-3 TP with `QE_DEVICES` (needs P2P) |
-| Without GPU P2P | ✅ | ✅ (plain TP2; D3 prefill needs P2P) | ✅ | ✅ | ✅ | ✅ | 🟡 one card only |
-| One 8-16 GB card | ❌ | ✅ small-VRAM mode (automatic, slower) | ❌ | ❌ | ❌ | ❌ | ❌ |
-| Experts from disk when host RAM is short (since 2.2) | ❌ | ✅ small-VRAM mode, 1 or 2 cards (automatic; NVMe recommended; tested on Linux) | ❌ | ❌ | ❌ | ❌ | ❌ |
-| Windows (installer, [docs/windows.md](windows.md)) | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
-| Docker image | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| [Bring your own model](convert.md) (`qengine_convert.py`) | 🟡 W4A16 imports (exact) | ✅ BF16 fine-tunes + LoRA adapters (fast / quality), quality report, W4A16 imports (exact) | 🟡 AutoRound W4A16 imports (exact) | ❌ | ❌ | ❌ | ❌ |
+| feature | Qwen3.8-27B | Qwen4-35B-A3B | Qwen3.8-Flash-Next | DeepSeek-V4.1-Flash | GLM-5.3-Flash | gpt-oss-120B | Inkling-2-Mini | Mistral 5 Nano |
+|---|---| --- |---|---|---|---|---|---|
+| Tool calls, streaming, OpenAI + Anthropic APIs | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Structured output (`response_format`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ HTTP 400 | ✅ |
+| `tool_choice` required / named / none | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 none only (the reply ends at its first call) | ✅ |
+| `logprobs` | ✅ | ✅ | ✅ | ❌ HTTP 400 | ✅ | ❌ HTTP 400 | ❌ HTTP 400 | ✅ |
+| Presence / frequency penalty | ✅ | ✅ | ✅ | ❌ ignored | ❌ ignored | ✅ | ✅ | ✅ (decoded more slowly) |
+| `logit_bias`, server-wide default list ([API](api.md#api), since 2.5) | 🟡 bans (-100) only | ✅ | ✅ | ❌ ignored | ❌ ignored | ❌ ignored | ❌ ignored | ✅ |
+| Thinking budget | ✅ | 🟡 approximate (a budget of 64 used 90 reasoning tokens) | ✅ | ✅ | ✅ | ✅ | ❌ ignored | ✅ |
+| Thinking off | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 always reasons (effort low) | 🟡 effort `none`: a short thought remains | 🟡 always reasons (effort low) |
+| Images (`--vision 1`) | ✅ | ✅ (weights in host RAM until an image comes) | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ (the encoder borrows free K/V pages per image) |
+| Activation steering | ✅ | 🟡 path present, no vector shipped (untested) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ since 2.6.2, no vector included |
+| Per-request `timings` in responses ([API](api.md#per-request-timings), since 2.2) | ✅ + draft counters | ✅ + draft counters | ✅ + draft counters | ✅ | ✅ | ✅ | ✅ + draft counters | ✅ + draft counters |
+| Thinking loop guard (a short token cycle inside the thinking gets the thinking closed; [API](api.md#serving-behaviour), since 2.2; on by default for Qwen4-35B-A3B only since 2.6.0) | 🟡 opt-in (`QE_THINK_LOOP_GUARD=1`) | ✅ | 🟡 opt-in (`QE_THINK_LOOP_GUARD=1`) | 🟡 opt-in (`QE_THINK_LOOP_GUARD=1`) | 🟡 opt-in (`QE_THINK_LOOP_GUARD=1`) | 🟡 opt-in (`QE_THINK_LOOP_GUARD=1`) | ❌ (no thinking budget) | 🟡 opt-in (`QE_THINK_LOOP_GUARD=1`) |
+| Prefix cache, shared system prompt | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Idle conversations in host RAM | ✅ | ✅ | ✅ | ✅ | ✅ (8 at once, one decodes at a time) | ✅ | ✅ | ✅ |
+| [Dynamic conversation slots](api.md#conversations-at-once-dynamic-slots) (set only a max, since 2.1) | ✅ (with the VMM KV pool, `QE_VRAM_ADAPT`; Linux only, Windows keeps fixed slots) | ✅ (not with `FLASH_PAR=pp`) | ✅ (not with `FLASH_PAR=pp` / `pptp`) | not needed (virtual slots, almost no VRAM each) | not needed (virtual slots, almost no VRAM each) | ❌ fixed slot count | ✅ one card (on 2-3 cards every slot is reserved; a slot costs little there) | not needed (one page pool; an idle conversation gives its pages up when another one needs them) |
+| Disk cache (`--disk-cache`) | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Write after every reply (`--disk-eager`, opt-in) | ✅ | 🟡 untested | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| KV cache in host RAM (`FLASH_KV=ram`) | ❌ | 🟡 tested in small-VRAM mode (one 8 GB card); not with `FLASH_PAR=pp` | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ opt-in (`M5_KV=ram`) |
+| Smaller K/V formats (opt-in) | ✅ 4-bit | ✅ 4-bit (`FLASH_KV_BITS=4`) | ✅ 4-bit | ❌ | ❌ | ✅ FP8, 12-bit K | ❌ | ❌ |
+| Dense weight form choice (`--dense-weights`) | ❌ | 🟡 by checkpoint (A INT8 / B INT4) | ❌ | ❌ | ❌ | ❌ | ✅ `int8` (GPTQ) / `g15` (original weights, lossless) | 🟡 `M5_GDP=int8` (fast) / `bf16` (original): the recurrent layers' projections |
+| Max context (default) | 256K, 1M with YaRN | 262K, up to 1M with `--max-ctx 1M` (2 cards) | 256K, 1M with YaRN + KV in RAM | 256K, up to 1M with `--max-ctx 1M` | 256K | 128K | 1M, served up to the KV pool (~565K on 2 cards with INT8 dense weights, ~544K lossless; ~126K on one card, ~117K lossless) | 262K, up to 1M with `--max-ctx 1M` (about 750K with a desktop on one card, about 1.04M without; the full 1M with `M5_KV=ram`) |
+| Parked replies beyond the seats (`--park`) | ✅ | ❌ (needs 3+ cards) | ✅ (3+ cards) | ❌ | ❌ | ❌ | ✅ opt-in (`--park 1`) | 🟡 no `--park`; a reply that finds no free pool page waits in host memory and goes on when pages are free |
+| Drafts | MTP, DFlash2 (drafters with their own config.json, BF16 ones too, since 2.3), lookup | DFlash2 (default; downloaded on the first start when the model folder has none, since 2.4; 0-7 drafts per step from the drafter's confidence since 2.3) + MTP, lookup | MTP, lookup | DSpark | MTP | prompt lookup | DSpark | MTP, lookup |
+| Lookup drafts with `FLASH_PAR=pp` (`FLASH_PP_LOOKUP=1`, opt-in, since 2.3) | ❌ | ✅ | 🟡 same code, untested | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Low-bit n-gram table (`FLASH_NGRAM=q6`, opt-in, since 2.3; [advanced](advanced.md#low-bit-n-gram-table)) | ❌ | 🟡 decoder unit-tested, no server run here | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Sparse attention for long prompts | ✅ LSA (opt-in) | built in | built in | built in | built in | ❌ | ❌ (sliding window on most layers) | built in (the model's own indexer) |
+| Cards | 3 (tuned), 2, 1 (experimental); 4 accepted, untested | 1, or 2 (TP2 + D3 prefill; `--replicas 2`), or 3 (default: TP2 + a one-card engine, faster with several conversations, one stream alone about 18 % slower; `--replicas 0`: TP3); one 8-16 GB card or two cards whose smaller one has 8-12 GB (TP2) in small-VRAM mode | 2-4 TP, more in PP | 3 (4 opt-in, untested on four real cards) | 3 (2 with fewer expert slots; 4 since 2.2, untested) | 3 (2-4 accepted, untested) | 1 by default, 2-3 TP with `QE_DEVICES` (needs P2P) | 3; 2 with a separate build (`NG=2`), part of the experts in host RAM (decode about 51 % of three cards with MTP drafts, 58 % without) |
+| Without GPU P2P | ✅ | ✅ (plain TP2; D3 prefill needs P2P) | ✅ | ✅ | ✅ | ✅ | 🟡 one card only | ✅ |
+| One 8-16 GB card | ❌ | ✅ small-VRAM mode (automatic, slower) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Experts from disk when host RAM is short (since 2.2) | ❌ | ✅ small-VRAM mode, 1 or 2 cards (automatic; NVMe recommended; tested on Linux) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Windows (installer, [docs/windows.md](windows.md)) | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ (3 or 2 cards) |
+| Docker image | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| [Bring your own model](convert.md) (`qengine_convert.py`) | 🟡 W4A16 imports (exact) | ✅ BF16 fine-tunes + LoRA adapters (fast / quality), quality report, W4A16 imports (exact) | 🟡 AutoRound W4A16 imports (exact) | ❌ | ❌ | ❌ | ❌ | ❌ |
 
 `n > 1` and `parallel_tool_calls: false` are ignored on every model.
 

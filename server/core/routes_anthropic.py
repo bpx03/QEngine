@@ -1,14 +1,18 @@
 """Anthropic /v1/messages and /v1/messages/count_tokens, and the request conversion to chat messages."""
-import hashlib
+import array
+import collections
 import json
+import operator
 import os
 import re
+import sys
 import time
 import uuid
 
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from agents import _key, session_of
 from core import runtime
 from core.detok import LpText
 from core.job import Cancelled
@@ -28,35 +32,212 @@ import formats
 from qe_env import env_str
 
 
-class ReasoningMemory:
-    """Claude Code sends our thinking back empty (display: omitted). Re-inserting the reasoning we
-    generated makes the rendered history identical to what the engine processed, so the live
-    state is reused instead of rolling back to the previous prompt's snapshot. Replies with tool
-    calls are keyed by their unique tool id; others by the message they answered plus their full
-    text, so a short or empty reply never picks up another conversation's reasoning."""
+EMPTY = array.array("q")
 
-    def __init__(self, cap=512):
-        self.d, self.cap = {}, cap
+
+class Answer:
+    """One reply of this server, for ReasoningMemory. reasoning: "" the model wrote none, None not known (the client left while it
+    ran, or it was dropped). seq, near: see Place. past: the reply in front of it that had come back without reasoning, as its own
+    prompt showed it, and so on back: (hash of its tool id or text, its Answer or None: shown without, its past). after: hashes of
+    the messages that stood behind it when a client sent it back."""
+    __slots__ = ("key", "near", "text", "reasoning", "seq", "past", "after")
+
+    def __init__(self, key, near, text, reasoning, seq, past):
+        self.key, self.near, self.text, self.reasoning, self.seq, self.past, self.after = key, near, text, reasoning, seq, past, ()
+
+    def cost(self):
+        """Bytes, with what the indexes hold for it (measured)"""
+        return 1000 + sys.getsizeof(self.text) + sys.getsizeof(self.reasoning) + 8 * len(self.seq)
+
+
+class Place(collections.namedtuple("Place", "front seq past")):
+    """What stands in front of a reply. front: hash of the session id and every message, exactly. seq: the same loosely, a hash per
+    element: the last tool call (its id) and the messages since that are no tool results; without a call 0, the session id and
+    every message (odd: the model's, even: the others). past: as in Answer."""
+    __slots__ = ()
+
+    def alike(self, seq):
+        """How well another reply's seq fits here (more is better), None: another conversation. Clients change system prompts, user
+        messages and tool results or put a summary for the beginning, not what the model said: every message of it that is still in
+        front here must be there too, at the same distance; of a history of the same length also the other way round."""
+        k, n = 1 if self.seq[0] else 2, len(self.seq)
+        there, here = seq[k:], self.seq[k:]
+        there.reverse(), here.reverse()
+        same = sum(map(operator.eq, there, here))
+        if same < min(len(there), len(here)):
+            odd = 1 if len(seq) == n else 0
+            if any(x != y and (y | x & odd) & 1 for x, y in zip(there, here)):
+                return None
+        if k == 2 and 2 * same < n - k:
+            return None
+        return same, -abs(len(seq) - n), seq[1:k] == self.seq[1:k]
+
+    def near(self, text):
+        """The loose key: the tool call, the message right in front, the text (None: replies whose client left, whatever they said)"""
+        return hash((self.seq[0], self.seq[-1], text))
+
+
+class ReasoningMemory:
+    """Claude Code sends our thinking back empty (display: omitted). Re-inserting the reasoning we generated makes the rendered
+    history identical to what the engine processed, so the live state is reused instead of rolling back to the previous prompt.
+    A reply gets its own reasoning back or none:
+    - With tool calls: by the id, which no other reply has.
+    - As a later reply of the same conversation knows it: a reply that is found remembers what its prompt showed for the replies in
+      front of it. They are told apart by their order between tool ids, so it holds whatever the client changed further up
+      (tool results cleared, a command shortened, another date, a summary instead of the beginning), and what a conversation got
+      stays: an agent that starts alike later changes nothing in it.
+    - Else by the whole history in front of it, exactly, and its text.
+    - Else (the client changed something, or the session goes on under a new id) by the message before it and its text: behind the
+      same tool call or, without one, with the same replies of the model in front; the most alike one.
+    Where several fit equally well (agents that start alike and answer alike, a request asked again) only what all agree on is given.
+    What can still go wrong: a branch of the same conversation behind the same tool call; and a history without a tool call that
+    the client changed until it is another conversation's, word for word up to the message behind the reply (or a reply of such a
+    twin when this process never saw the own one: a restart, another replica). Random runs count them: tests/test_reply_ids.py.
+    Bounded in bytes, the longest unused go first; a place that lost a reply gives none any more (gone)."""
+    ALIKE, NEAR, GONE = 64, 256, 100_000  # replies in one exact place, in one loose place, places remembered as gone
+
+    def __init__(self, cap=150_000_000):  # bytes, and up to 25 MB for the places that are gone
+        self.d, self.cap, self.size = collections.OrderedDict(), cap, 0  # tool id or front -> Answers
+        self.near, self.gone = {}, collections.OrderedDict()  # Place.near -> Answers; fronts and nears
+
+    def fill(self, msgs, session=None):
+        """Puts the reasoning into the assistant messages that came without. -> the Place of this request's reply, for put()"""
+        front = hash(("session", session))
+        seq, replies, marks, keys = array.array("q", [0, front]), [], [], []
+        for i, m in enumerate(msgs):
+            c, calls, ours = m.get("content"), m.get("tool_calls"), m["role"] == "assistant"
+            tid = calls[0].get("id") if calls and ours else None
+            if ours and "reasoning_content" in m and not m["reasoning_content"].strip():
+                text = (c or "").strip()
+                replies.append((i, tid, text, front, seq, len(seq)))
+                marks.append(hash(("text", text) if tid is None else ("id", tid)))
+            k = hash((m["role"], c if type(c) is str else _key(c), _key(calls) if calls else None, m.get("tool_call_id")))
+            front = hash((front, k))
+            k = k | 1 if ours else k & ~1
+            keys.append(k)
+            if tid is not None:
+                seq = array.array("q", [hash(("id", tid))])
+            elif m["role"] != "tool":
+                seq.append(k)
+        known, base = {}, None
+        for j in range(len(replies) - 1, -1, -1):
+            if j in known:
+                continue
+            i, *at = replies[j]
+            found = self._find(*at, keys[i + 1] if i + 1 < len(keys) else None)
+            known[j] = self._agree(found)
+            shown = [self._shown(a.past, marks, replies, j) for a in found]
+            if base is None and len(found) == 1 and shown[0][1] and not any(q > j and known[q] is not None for q in known):
+                base = j, found[0].past
+            for q in set(shown[0][0]).intersection(*(s for s, _ in shown[1:])) if shown else ():
+                known.setdefault(q, self._agree([s[q] for s, _ in shown]))
+        for j, r in enumerate(replies):
+            a = known[j]
+            if a is not None and a.reasoning:
+                msgs[r[0]]["reasoning_content"] = a.reasoning
+                self.d.move_to_end(a.key)
+        first, past = base if base is not None else (0, None)  # (the chain of the reply that knew all in front of it goes on)
+        for j in range(first, len(replies)):
+            past = marks[j], known[j], past
+        return Place(front, seq, past)
+
+    def _find(self, tool_id, text, front, seq, n, nxt):
+        if tool_id is not None:
+            return self.d.get(("id", tool_id), [])
+        if front in self.gone:
+            return []
+
+        def fits(a):  # (a client that left holds the beginning of what was sent)
+            return a.text == text or a.reasoning is None and a.text.startswith(text)
+
+        def went_on(answers):
+            for a in answers:
+                if nxt not in a.after:
+                    a.after = (*a.after[-15:], nxt)
+            return answers
+        found = [a for a in self.d.get(front, ()) if fits(a)]
+        if found and all(nxt in a.after or not a.after for a in found):  # (it goes on as before, or for the first time)
+            return went_on(found)
+        here = Place(front, seq[:n], None)
+        near = here.near(text)
+        if near in self.gone and not found:
+            return []
+        fit = [(a, here.alike(a.seq)) for a in (*self.near.get(near, ()), *self.near.get(here.near(None), ())) if fits(a) and a not in found]
+        fit = [(a, s) for a, s in fit if s is not None and (not found or not a.after)]
+        if found:  # another way on: a branch, or a history that the client changed until it looks like this one. When a reply that
+            # nobody has claimed yet fits too, all of them have to agree
+            return found + [a for a, _ in fit]
+        top = max((s for _, s in fit), default=None)
+        return went_on([a for a, s in fit if s == top])
 
     @staticmethod
-    def key(prev, text, tool_ids):
-        if tool_ids:
-            return tool_ids[0]
-        c = (prev or {}).get("content")
-        if isinstance(c, list):
-            c = [p.get("text", p.get("type")) for p in c]
-        ctx = json.dumps([(prev or {}).get("role"), (prev or {}).get("tool_call_id"), c], ensure_ascii=False)
-        return "t:" + hashlib.sha1((ctx + "\0" + (text or "").strip()).encode()).hexdigest()
+    def _shown(past, marks, replies, j):
+        """({number of a reply in front of reply j: what the prompt of j showed for it}, whether these are all replies of both).
+        Backwards from j: a tool id says where we are in that prompt, a text must stand directly in front of what was matched."""
+        out, by_id, p, whole = {}, None, past, True
+        for q in range(j - 1, -1, -1):
+            if p is None or p[0] != marks[q]:
+                whole = False
+                if by_id is None and replies[q][1] is not None:
+                    by_id, x = {}, past
+                    while x is not None:
+                        by_id[x[0]], x = x, x[2]
+                p = by_id.get(marks[q]) if replies[q][1] is not None else None
+            if p is not None:
+                out[q], p = p[1], p[2]
+        return out, whole and p is None
 
-    def put(self, prev, text, tool_ids, reasoning):
-        if not (reasoning or "").strip():
+    @staticmethod
+    def _agree(answers):
+        a = answers[0] if answers else None
+        return a if a is not None and all(x is not None and x.reasoning is not None and x.reasoning == a.reasoning for x in answers) else None
+
+    def put(self, place, text, tool_ids, reasoning):
+        """A reply went out. place: fill() of its request (None: it failed); reasoning None: the client left before its end."""
+        if place is None:
             return
-        if len(self.d) >= self.cap:
-            self.d.pop(next(iter(self.d)))
-        self.d[self.key(prev, text, tool_ids)] = reasoning
+        text, r = (text or "").strip(), reasoning if reasoning is None or reasoning.strip() else ""
+        key = ("id", tool_ids[0]) if tool_ids else place.front
+        l = self.d.setdefault(key, [])
+        if not any(a.text == text and a.reasoning == r and a.past is place.past for a in l):
+            new = Answer(key, None if tool_ids else place.near(None if r is None else text), text, r, EMPTY if tool_ids else place.seq, place.past)
+            l.append(new)
+            self.size += new.cost()
+            if new.near is not None:
+                near = self.near.setdefault(new.near, [])
+                near.append(new)
+                if len(near) > self.NEAR:
+                    del self.near[new.near]
+                    self._forget(new.near)
+        self.d.move_to_end(key)
+        if len(l) > self.ALIKE:
+            self._drop(self.d.pop(key))
+        while self.size > self.cap and len(self.d) > 1:
+            self._drop(self.d.popitem(last=False)[1])
 
-    def get(self, prev, text, tool_ids):
-        return self.d.get(self.key(prev, text, tool_ids))
+    def _drop(self, l):
+        for a in l:
+            self.size -= a.cost()
+            if a.near is not None:  # (else a reply that comes there later would be the only one, whoever asks)
+                near = self.near.get(a.near, [])
+                if a in near:
+                    near.remove(a)
+                    if not near:
+                        del self.near[a.near]
+                self._forget(a.near)
+                self._forget(a.key)
+            a.text, a.reasoning, a.seq, a.past, a.after = "", None, EMPTY, None, ()
+
+    def _forget(self, place):
+        self.gone[place] = None
+        self.gone.move_to_end(place)
+        while len(self.gone) > self.GONE:
+            self.gone.popitem(last=False)
+
+
+class Messages(list):
+    """The chat messages of a request; asked: ReasoningMemory.fill of it"""
+    asked = None
 
 
 REASONING = ReasoningMemory()
@@ -64,7 +245,7 @@ BILLING_RE = re.compile(r"^x-anthropic-billing-header:.*$\n?", re.M)
 
 
 def anthropic_to_messages(body):
-    msgs = []
+    msgs = Messages()
     sys = body.get("system")
     if isinstance(sys, list):
         sys = "\n".join(b.get("text", "") for b in sys if b.get("type") == "text")
@@ -130,11 +311,11 @@ def anthropic_to_messages(body):
                                   "function": {"name": b.get("name"), "arguments": b.get("input") or {}}})
             if calls:
                 a["tool_calls"] = calls
-            if not a["reasoning_content"].strip():
-                r = REASONING.get(msgs[-1] if msgs else None, a["content"], [c["id"] for c in calls])
-                if r:
-                    a["reasoning_content"] = r
             msgs.append(a)
+    try:
+        msgs.asked = REASONING.fill(msgs, session_of(body.get("metadata"), 0))
+    except Exception as ex:  # (arguments nested hundreds of levels deep; never fail a request for it, never print what it was about)
+        print(f"reasoning of earlier replies: {type(ex).__name__}, the history is read as the client sent it", flush=True)
     return msgs
 
 
@@ -157,7 +338,7 @@ def add_routes(app, gen, args, model_name):
             kw = gen.effort_rules.client_effort(template_kwargs(body, args.think, args.reasoning_effort,
                                                                 anthropic=True, off=gen.effort_rules.off))
             request_budget(body, kw)  # (budget 0: rendered without thinking, as the request would be)
-            ids, _ = gen.prompt(anthropic_to_messages(body), anthropic_tools(body.get("tools")), kw)
+            ids, _ = await gen.prompt_async(anthropic_to_messages(body), anthropic_tools(body.get("tools")), kw)
         except (InputError, BudgetError) as ex:
             return JSONResponse({"type": "error", "error": {"type": getattr(ex, "etype", "invalid_request_error"),
                                                             "message": str(ex)}},
@@ -205,9 +386,8 @@ def add_routes(app, gen, args, model_name):
                                 status_code=400)
         try:
             msgs = anthropic_to_messages(body)
-            prev = dict(msgs[-1]) if msgs else None  # before prompt() rewrites image parts
-            ids, aff = gen.prompt(msgs, tools, kw, body.get("metadata"), track=True,
-                                  guard_on=body.get("loop_guard") is not False, guard_think=grammar is None)
+            ids, aff = await gen.prompt_async(msgs, tools, kw, body.get("metadata"), track=True,
+                                              guard_on=body.get("loop_guard") is not False, guard_think=grammar is None)
         except InputError as ex:
             return JSONResponse({"type": "error", "error": {"type": "api_error" if ex.status == 503 else ex.etype,
                                                             "message": str(ex)}},
@@ -240,6 +420,17 @@ def add_routes(app, gen, args, model_name):
                     "output_tokens": st["completion_tokens"]}
 
         if body.get("stream"):
+            state = {"idx": -1, "kind": None, "whole": False}
+            seen = {"reasoning": "", "content": ""}
+
+            async def watched(events):
+                try:
+                    async for x in events:
+                        yield x
+                finally:  # the client holds a reply that is not in ReasoningMemory, or not whole: known as such
+                    if not state["whole"] and (seen["reasoning"] or seen["content"]):
+                        REASONING.put(msgs.asked, seen["content"], [], None)
+
             async def sse():
                 def ev(name, data):
                     return f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
@@ -247,9 +438,6 @@ def add_routes(app, gen, args, model_name):
                     "id": mid, "type": "message", "role": "assistant", "model": model_name, "content": [],
                     "stop_reason": None, "stop_sequence": None,
                     "usage": {"input_tokens": len(ids), "output_tokens": 0}}})
-                state = {"idx": -1, "kind": None}
-                seen = {"reasoning": "", "content": ""}
-
                 def emit(kind, text):
                     seen[kind] += text
                     out = []
@@ -295,7 +483,7 @@ def add_routes(app, gen, args, model_name):
                         if state["kind"] is not None:
                             yield ev("content_block_stop", {"type": "content_block_stop", "index": state["idx"]})
                         ids_out = ["toolu_" + uuid.uuid4().hex[:24] for _ in calls]
-                        REASONING.put(prev, seen["content"], ids_out, seen["reasoning"])
+                        REASONING.put(msgs.asked, seen["content"], ids_out, seen["reasoning"])
                         for c, tid in zip(calls, ids_out):
                             state["idx"] += 1
                             yield ev("content_block_start", {"type": "content_block_start", "index": state["idx"],
@@ -309,6 +497,7 @@ def add_routes(app, gen, args, model_name):
                         md = {"type": "message_delta", "delta": {"stop_reason": reason, "stop_sequence": None},
                               "usage": usage(st), "timings": timings(st)}  # [api-timings] (unknown key: clients skip it)
                         yield ev("message_delta", md)
+                        state["whole"] = True
                         yield ev("message_stop", {"type": "message_stop"})
                         log_stats("messages", st)
                         return
@@ -316,7 +505,7 @@ def add_routes(app, gen, args, model_name):
                         for x in emit(kind, t):
                             yield x
             last_w = [time.monotonic()]
-            return StreamingResponse(stamped(sse(), last_w), media_type="text/event-stream")
+            return StreamingResponse(stamped(watched(sse()), last_w), media_type="text/event-stream")
 
         r = await complete(gen, ids, params, aff, reply_thinking(gen, ids, kw), tools, tchoice, req)
         if isinstance(r, Cancelled):  # [srv-disconnect] the client left
@@ -330,12 +519,13 @@ def add_routes(app, gen, args, model_name):
                                                             "message": f"engine error: {r}"}}, status_code=500)
         parser, parts, st, calls = r
         content = []
+        as_is = formats.active().VERBATIM
         if parts["reasoning"].strip():
-            content.append({"type": "thinking", "thinking": parts["reasoning"].strip(), "signature": ""})
+            content.append({"type": "thinking", "thinking": parts["reasoning"] if as_is else parts["reasoning"].strip(), "signature": ""})
         if parts["content"].strip():
-            content.append({"type": "text", "text": parts["content"].strip()})
+            content.append({"type": "text", "text": parts["content"] if as_is else parts["content"].strip()})
         ids_out = ["toolu_" + uuid.uuid4().hex[:24] for _ in calls]
-        REASONING.put(prev, parts["content"].strip(), ids_out, parts["reasoning"])
+        REASONING.put(msgs.asked, parts["content"], ids_out, parts["reasoning"])
         for c, tid in zip(calls, ids_out):
             content.append({"type": "tool_use", "id": tid, "name": c["name"], "input": c["arguments"]})
         log_stats("messages", st)

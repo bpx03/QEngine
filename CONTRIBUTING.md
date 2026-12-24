@@ -5,9 +5,9 @@ coding agents.
 
 ## How a change reaches the repository
 
-The public repository is generated from my development tree: one commit per release. So a PR is not merged with the
-merge button. I review it here, then either re-apply it in the development tree, build the idea in my own way, or ask you
-to rebase onto the next release. It arrives with a release.
+The public repository is generated from my development tree: one commit per release. That makes merging a PR with the
+merge button difficult. I review it here, then either merge it, re-apply it in the development tree, build the idea in my
+own way, or ask you to rebase onto the next release.
 
 ## Before you start
 

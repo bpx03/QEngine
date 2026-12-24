@@ -288,7 +288,13 @@ static int start_begin(void* p, const int* ids, int n, int k, unsigned long long
     const double ts_drain = FE::now_ms();
     e->no_ahead = false;
     const long long sk = e->steer_key();  // qe_set_steering before the start (the server sets it for every request)
-    e->k = std::max(0, std::min(k, std::min(e->kmax, MAXP - 1)));  // (a verify step holds <= MAXP rows: re-review R3)
+    // the request asks for k, FLASH_MTP_K caps it, a verify step holds <= MAXP rows (re-review R3)
+    const int mtp_cap = std::min(e->kmax, MAXP - 1);
+    e->k = flash::mtp_k_eff(k, mtp_cap);
+    if (k > 0 && e->k < k && !e->mtp_k_logged) {  // say it once when the env is quietly costing drafts
+        e->mtp_k_logged = true;
+        fprintf(stderr, "[qflash] MTP drafts: k=%d requested, k=%d used (the cap: FLASH_MTP_K=%d, at most %d)\n", k, e->k, e->kmax, MAXP - 1);
+    }
     if (e->k > 0) for (int r = 0; r < e->ng; r++) e->W[r]->dfl_set_mtp_k(e->k);  // [q35-dflash-build] (host-side value)
     FE::Pf pf;
     pf.t_begin = FE::now_ms();
@@ -550,31 +556,24 @@ static int start_begin(void* p, const int* ids, int n, int k, unsigned long long
     pf.n = n;
     pf.i = L;
     pf.hint = hint;
-    // multimodal prompt: image rows into the image table (after the rows of other image prompts in flight), device
+    // multimodal prompt: image rows into the image table (in the first gap the other image prompts in flight leave), device
     // ids, positions; the slot's RoPE shift (0: text) and no chunk table of an earlier prompt
     if (img_cnt) {
-        int base = 0;
+        std::vector<std::pair<int, int>> used;
         for (auto& x : e->pfs)
-            if (x.img_n) base = std::max(base, x.img0 + x.img_n);
+            if (x.img_n) used.push_back({x.img0, x.img_n});
+        const int base = qe_img::first_gap(std::move(used), img_cnt);
         if ((size_t)(base + img_cnt) > e->img_cap) {
             // (mode B: the micro-batches of other prompts in the stage queues read the old table until it is replaced)
             if (e->ppb)
                 for (auto& x : e->pfs) e->ppb_quiesce(x.slot, false);
-            const size_t cap = std::max<size_t>(base + img_cnt, 2 * e->img_cap);
-            bf16* t = nullptr;
-            CUDA_CHECK(cudaSetDevice(e->devs[0]));
-            CUDA_CHECK(cudaHostAlloc((void**)&t, cap * H * sizeof(bf16), cudaHostAllocMapped | cudaHostAllocPortable));
-            if (base) memcpy(t, e->img, (size_t)base * H * sizeof(bf16));
-            e->job = [&](int r) { e->W[r]->set_image_table(t); };
-            e->run("acquire_slot");
-            if (e->img) CUDA_CHECK(cudaFreeHost(e->img));
-            e->img = t;
-            e->img_cap = cap;
+            qe_img::grow(e->img, e->img_cap, base + img_cnt, base, H, e->devs[0], [&](bf16* t) {
+                e->job = [&](int r) { e->W[r]->set_image_table(t); };
+                e->run("acquire_slot");
+            });
         }
         memcpy(e->img + (size_t)base * H, img, (size_t)img_cnt * H * sizeof(bf16));
-        pf.dev.assign(ids, ids + n);
-        for (int i = 0, j = 0; i < n; i++)
-            if (ids[i] >= kImgToken) pf.dev[i] = kImgToken + base + j++;
+        qe_img::dev_ids(ids, n, base, pf.dev);
         pf.r3.assign(rope3, rope3 + 3 * (size_t)n);
         pf.img0 = base;
         pf.img_n = img_cnt;

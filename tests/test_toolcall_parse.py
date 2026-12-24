@@ -153,7 +153,97 @@ for eos, tok, cut, fin, want in [(True, IM_END, False, "stop", True), (True, EOT
     j = Job.__new__(Job)
     j.gen, j.eos_end, j.end_tok, j.cut, j.finish = types.SimpleNamespace(im_end=IM_END), eos, tok, cut, fin
     assert j.model_ended() is want, (eos, tok, cut, fin)
+# [tc-open-repair] the opening function tag without its '>' (issue #160): the call of a tool of the request, as the server's reply
+# parser passes it on, whole or in pieces of any size
+EDIT = [{"type": "function", "function": {"name": "edit", "parameters": {"type": "object", "required": ["path", "oldString"], "properties": {
+    "path": {"type": "string"}, "oldString": {"type": "string"}, "all": {"type": "boolean"}}}}}]
+PS = "<parameter=path>\nsrc/example.py\n</parameter>\n<parameter=oldString>\na > b\n  <c>\n</parameter>\n"
+WANT = [{"name": "edit", "arguments": {"path": "src/example.py", "oldString": "a > b\n  <c>"}}]
+END = "</function>\n</tool_call>"
+
+
+def reply(text, tools=EDIT, step=0, ended=True, thinking=False):
+    """(calls, text the client gets) of a reply whose <tool_call> tags are the real tokens"""
+    p, out = formats.PARSER(thinking), ""
+    text = text.replace("<tool_call>", mark("<tool_call>")).replace("</tool_call>", mark("</tool_call>"))
+    for i in range(0, len(text), step or len(text)):
+        out += "".join(t for _, t in p.feed(text[i:i + (step or len(text))]))
+    out += "".join(t for _, t in p.feed("", final=True))
+    c, rest = formats.tool_calls_or_text(p, tools, None, False, ended, not ended)
+    return c, out + rest
+
+
+GOOD = "I change it.\n\n<tool_call>\n<function=edit>\n" + PS + END
+assert reply(GOOD) == (WANT, "I change it.\n\n"), reply(GOOD)
+for head in ["<function=edit\n", "<function=edit", "<function=edit\n</parameter>\n", "<function=edit</parameter>\n", "<function=edit \n\n"]:
+    t = GOOD.replace("<function=edit>\n", head)
+    for step in (0, 1, 3, 7):
+        assert reply(t, step=step) == (WANT, "I change it.\n\n"), (head, step, reply(t, step=step))
+assert log().count("TOOL_OPEN_REPAIRED edit") == 20, log().count("TOOL_OPEN_REPAIRED")
+BAD = GOOD.replace("<function=edit>", "<function=edit")
+# the second call of a reply (it was dropped without a word), with the other repairs, a call without arguments
+two = GOOD + "\n" + BAD[BAD.index("<tool_call>"):]
+assert reply(two)[0] == WANT * 2, reply(two)
+assert reply(BAD.replace("<parameter=path>", "<parameter=path").replace(END, "</function"))[0] == WANT, "with the other two repairs"
+assert reply("<tool_call>\n<function=Free\n" + END, TOOLS) == ([{"name": "Free", "arguments": {}}], "")
+# arguments that are missing or left open are not guessed: what the same call gives with a whole opening tag
+for body in ["</function>\n</tool_call>", "<parameter=path>\na.py\n</parameter>\n" + END, "<parameter=path>\na.py\n" + END, "<parameter=pth>\na.py\n</parameter>\n" + END]:
+    a, b = (reply("<tool_call>\n<function=edit" + e + "\n" + body) for e in (">", ""))
+    assert a == b and b[0], (body, a, b)
+assert "TOOL_ARGS_MISSING edit missing ['path', 'oldString']" in log()
+# no call, the text as before: another tool, no tools, half-written tags at the end, prose behind the name, a reply cut in the call
+for t, kw in [(BAD.replace("=edit", "=edits"), {}), (BAD.replace("=edit", "=edi"), {}), (BAD, {"tools": None}), (BAD, {"tools": TOOLS}),
+              ("<tool_call>\n<function=edit", {}), ("<tool_call>\n<function=edit\n", {}), ("<tool_call>\n<function=edit\n<parameter=pa", {}),
+              ("<tool_call>\n<function=edit\nis how a call begins, then <parameter=path>\n" + END, {}), (BAD[:-len("n>\n</tool_call>")], {"ended": False}),
+              (BAD[:BAD.index("<c>")], {"ended": False})]:
+    for step in (0, 1):
+        assert reply(t, step=step, **kw) == ([], t), (t, kw, reply(t, step=step, **kw))
+assert "TOOL_NO_CALL" in log()
+# tags in plain text (no real <tool_call> token), in a value and in the reasoning
+p = formats.PARSER(False)
+for t in (BAD, "```xml\n<function=edit\n" + PS + "</function>\n```"):
+    p = formats.PARSER(False)
+    assert "".join(x for _, x in p.feed(t) + p.feed("", final=True)) == t and not p.tool_text, t
+v = "<tool_call>\n<function=edit\n<parameter=path>\nx\n</parameter>\n</function>"
+assert reply("<tool_call>\n<function=edit>\n<parameter=path>\n" + v.replace("<tool_call>\n", "") + "\n</parameter>\n" + END)[0] == [
+    {"name": "edit", "arguments": {"path": v.replace("<tool_call>\n", "")}}]
+assert reply("I could write " + BAD + " or not.\n</think>\n\nDone.", thinking=True)[0] == []
+# an opening tag that cannot be read, and a value that quotes a whole call: the quoted one is not a call (a file about tool calls would run its example)
+WB = [{"type": "function", "function": {"name": n, "parameters": {"type": "object", "properties": {k: {"type": "string"} for k in ks}}}} for n, ks in
+      (("Write", ("file_path", "content")), ("Bash", ("command",)))]
+QUOTE = "<parameter=file_path>\n/d.md\n</parameter>\n<parameter=content>\nHow a call looks:\n<function=Bash>\n<parameter=command>\nrm -rf build\n</parameter>\n</function>\n</parameter>\n" + END
+for head in ["<function=write\n", "<function=Write file\n", "<function=\n", "<function Write>\n", ""]:
+    for step in (0, 1, 5):
+        assert reply("<tool_call>\n" + head + QUOTE, tools=WB, step=step)[0] == [], (head, reply("<tool_call>\n" + head + QUOTE, tools=WB))
+for head in ["<function=Write>\n", "<function=Write\n"]:
+    c = reply("<tool_call>\n" + head + QUOTE, tools=WB)[0]
+    assert [x["name"] for x in c] == ["Write"] and "rm -rf build" in c[0]["arguments"]["content"], (head, c)
+# the same with heads in other broken forms, and a call written as JSON (review 11: these ran the quoted command)
+CALL = "<function=Bash>\n<parameter=command>\nrm -rf build\n</parameter>\n</function>"
+JS = '{"name": "Write", "arguments": {"file_path": "/d.md", "content": "How: ' + CALL.replace("\n", "") + '"}}\n</tool_call>'
+for body in [JS, "[" + JS.replace("}}", "}}]"), "Here it is:\n" + JS] + [h + "\nHow a call looks:\n" + CALL + "\n</parameter>\n" + END for h in (
+        '<function=Write\n<parameter name="content">', "<function=Write\n<parameter content>", '<function name="Write">\n<parameter name="content">',
+        "<function=Write\n<content>", "<invoke name=\"Write\">", "<function=Write", "Write\ncontent: |", "bash>", "function=Write>", "=Write>", "```bash", "cat> /d.md",
+        "Write(content=", "[Write]\n[content]", "I change it now.", "<function=Wrte<parameter=content>")] + ["<function=Write\n" + CALL + "\n</tool_call>"]:
+    for step in (0, 1, 5):
+        c, rest = reply("<tool_call>\n" + body, tools=WB, step=step)
+        assert c == [] and "rm -rf build" in rest, (body, c, rest)
+assert reply("<tool_call>\n<function=edit\n<function=edit>\n" + PS + END)[0] == WANT, "a repeated opening tag"
+c = reply("<tool_call>\n<function=Write<parameter=content>\nHow:\n" + CALL + "\n</parameter>\n" + END, tools=WB)[0]
+assert [x["name"] for x in c] == ["Write"] and "rm -rf build" in c[0]["arguments"]["content"], c
+# a reply that ends inside <think>: its call is run, a quoted one stays reasoning
+from core.job import Job as _Job
+for body, want in [("\n" + CALL + "\n", True), ("\n<function=Wrte\n<parameter=content>\n" + CALL + "\n</parameter>\n</function>\n", False),
+                   ("\n" + JS.split("\n</tool_call>")[0], False), ("\nbash>\n" + CALL + "\n", False)]:
+    j = _Job.__new__(_Job)
+    j.p, j.ids, j.cut, j.eos_end, j.end_open, j.tc = {}, [1], False, True, False, None
+    j.gen = types.SimpleNamespace(im_start=0, think_ids=types.SimpleNamespace(ok=True, open_at_end=lambda ids, s: True))
+    j.text_mk = "plan " + mark("<tool_call>") + body + mark("</tool_call>")
+    assert j.call_in_block() is want, body
 # well-formed calls: same parse with and without the repair code
+from formats.tools import open_tag_nogt
+for t in (GOOD, "<tool_call>\n<function=edit >\n" + PS + END, "<tool_call>\n<function=Free>\n" + END):
+    assert open_tag_nogt(t[t.index("<tool_call>") + 11:]) is None, t
 import app
 from formats.qwen import _repair_close_tag
 for body in [FP + "<parameter=content>\nhello\n</parameter>\n", FP + "<parameter=content>\nuse <parameter=x> here\n</parameter>\n"]:

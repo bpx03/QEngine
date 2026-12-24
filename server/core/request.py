@@ -197,14 +197,14 @@ def reasoning_excluded(body):
 
 def structured(gen, body, kw):
     """Grammar of a structured-output request (None if unconstrained). The grammar applies from
-    the first generated token, so such requests run without thinking (enable_thinking=false)."""
+    the first generated token, so such requests run without thinking (enable_thinking=false), unless the format says otherwise."""
     schema = schema_of(body)
     if schema is None:
         return None
     if gen.grammars is None:
         why = getattr(gen.engine, "refused", {}).get("grammar")
         raise GrammarError(why or "structured output is not supported by this engine (no grammar C API)")
-    kw["enable_thinking"] = False
+    formats.active().schema_kw(kw, schema, body)  # (most formats: no thinking)
     c = gen.grammars.matcher(schema)
     # [srv-gptoss] gpt-oss: its analysis first (free), then the final header, then the schema's body (forcing the
     # final header at once broke the JSON on the GPU: city " Warsaw\xa0?...")

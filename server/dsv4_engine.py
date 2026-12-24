@@ -191,7 +191,7 @@ class CLib:
         return bool(self.L.dsv4_resume(self.h, a, len(ids)))
 
     def reusable(self, ids):   # [dsv4-rel6-sched] tokens a start of ids would reuse (requests in service excluded)
-        a = (ctypes.c_int * len(ids))(*ids)
+        a = ids.c_ints() if hasattr(ids, "c_ints") else (ctypes.c_int * len(ids))(*ids)
         return self.L.dsv4_reusable(self.h, a, len(ids))
 
     def prefix_hint(self, n):   # [dsv4-rel6-xprefix] the next prompt's first n tokens are a part other prompts may share

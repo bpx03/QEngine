@@ -3,7 +3,8 @@
 Back to the [README](../README.md). The numbers of each model are on its page: [Qwen4-35B-A3B](models/qwen4-35b-a3b.md#benchmarks),
 [Qwen3.8-Flash-Next](models/qwen3.8-flash-next.md#benchmarks), [Qwen3.8-27B](models/qwen3.8-27b.md#benchmarks),
 [DeepSeek-V4.1-Flash](models/deepseek-v4.1-flash.md#benchmarks), [GLM-5.3-Flash](models/glm-5.3-flash.md#benchmarks),
-[gpt-oss-120B](models/gpt-oss-120b.md#benchmarks), [Inkling-2-Mini](models/inkling-2-mini.md#benchmarks).
+[gpt-oss-120B](models/gpt-oss-120b.md#benchmarks), [Inkling-2-Mini](models/inkling-2-mini.md#benchmarks),
+[Mistral 5 Nano](models/mistral-5-nano.md#benchmarks).
 
 All numbers were measured by me on one machine: 3× RTX 3090 (24 GB, PCIe 4.0 x16, P2P through
 the patched driver unless noted), one NUMA node; "2 cards" are two of its cards. QEngine runs with its defaults. They
@@ -32,10 +33,13 @@ Single-stream decode (one conversation), prefill and quality of every model:
 | [gpt-oss-120B](models/gpt-oss-120b.md) | 3 | 301 / 301 | 13,280 / 5,055 | next-token KL 0.118 against an fp32 reference of the model, top-1 agreement 86.9 % |
 | [Inkling-2-Mini](models/inkling-2-mini.md) | 2 | 230 / 330 | 9,430 / 8,860 | next-token KL 0.00539 against an fp32 reference of the model, top-1 agreement 97.6 % (the official bf16 forward: 0.00592) |
 | Inkling-2-Mini | 1 | 162 / 223 | 6,186 / 4,945 | the same |
+| [Mistral 5 Nano](models/mistral-5-nano.md) | 3 | 498 / 606 | 14,141 / 12,401 | next-token KLD 0.0059 against an fp32 reference of the published weights, same top token 96.5 % (original mode: 0.0052, 97.4 %) |
+| Mistral 5 Nano | 2 | 256 / 303 | 7,978 / 7,684 | the same weights, near-ties in the router can pick another expert |
 
 Measured on one machine (3× RTX 3090, 24 GB, PCIe 4.0 x16, GPU P2P on), the QEngine 1.5.0 release-candidate builds
 with their default settings and the club-3090 benchmark tools (November 19, 2026); Qwen4-35B-A3B: A-KF decode with the 2.4.0 release build and its DFlash2 drafter (December 15, 2026), A-INT6 decode with the 1.7.3 build (December 6, 2026), B decode with the 1.7.2 build (December 5, 2026), A prefill with the 1.7.0 pre-release build (December 4, 2026), A-KF prefill with the 1.7.3 candidate build (December 6, 2026); Flash-Next decode with the 2.4.0 release build, 3 cards (December 15, 2026); DeepSeek-V4.1-Flash with a 2.5.0 pre-release build (December 18, 2026; its KL: a separate quantization harness, not the engine); Inkling-2-Mini with the 1.6.0
-release build (November 26, 2026; its KL: a development build, November 25, 2026).
+release build (November 26, 2026; its KL: a development build, November 25, 2026); Mistral 5 Nano with 2.6.0 (December 21, 2026). Since 2.6.2 Mistral 5 Nano
+reads prompts faster than the table shows, and long conversations are much faster ([numbers](models/mistral-5-nano.md#long-conversations)).
 
 Qwen4-35B-A3B on three cards: 956 / 2,123 tok/s in total at 4 / 16 streams; one stream alone 459 tok/s, or 551 with
 `QE_REPLICAS=0` ([details](models/qwen4-35b-a3b.md#three-cards-mixed-replicas)).
@@ -97,19 +101,22 @@ club-3090 8-pack (benchlocal, 150 scenarios, 4,096-token answer budget per scena
 and the club's launch settings, reasoning effort low). Scenarios passed, thinking off / on (gpt-oss-120B always
 reasons: reasoning effort low / medium):
 
-| pack | N | Qwen3.8-27B | Qwen3.8-Flash-Next | DeepSeek-V4.1-Flash (1017 checkpoint) | DeepSeek-V4.1-Flash (1214 checkpoint, 2.5.0) | GLM-5.3-Flash | gpt-oss-120B | Inkling-2-Mini |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| toolcall | 15 | 12 / 13 | 13 / 14 | 12 / 13 | 13 / 13 | 13 / 13 | 11 / 13 | 13 / 14 |
-| instructfollow | 15 | 11 / 15 | 13 / 14 | 12 / 15 | 13 / 15 | 9 / 15 | 14 / 14 | 15 / 15 |
-| structoutput | 15 | 12 / 12 | 14 / 14 | 12 / 14 | 14 / 14 | 12 / 14 | 13 / 14 | 15 / 14 |
-| dataextract | 15 | 10 / 13 | 10 / 12 | 12 / 13 | 12 / 14 | 13 / 14 | 11 / 9 | 13 / 14 |
-| reasonmath | 15 | 13 / 15 | 13 / 14 | 12 / 14 | 13 / 14 | 14 / 15 | 12 / 13 | 13 / 15 |
-| bugfind | 15 | 14 / 15 | 15 / 14 | 15 / 15 | 14 / 15 | 15 / 15 | 11 / 12 | 15 / 15 |
-| hermesagent | 20 | 15 / 14 | 12 / 12 | 15 / 14 | 16 / 14 | 15 / 15 | 12 / 13 | 15 / 13 |
-| cli | 40 | 27 / 31 | 30 / 31 | 32 / 35 | 33 / 36 | 30 / 32 | 26 / 28 | 23 / 24 |
-| **total** | 150 | **114 / 128** | **120 / 125** | **122 / 133** | **128 / 135** | **121 / 133** | **110 / 116** | **122 / 124** |
+| pack | N | Qwen3.8-27B | Qwen3.8-Flash-Next | DeepSeek-V4.1-Flash (1017 checkpoint) | DeepSeek-V4.1-Flash (1214 checkpoint, 2.5.0) | GLM-5.3-Flash | gpt-oss-120B | Inkling-2-Mini | Mistral 5 Nano (2.6.0) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| toolcall | 15 | 12 / 13 | 13 / 14 | 12 / 13 | 13 / 13 | 13 / 13 | 11 / 13 | 13 / 14 | 13 / 13 |
+| instructfollow | 15 | 11 / 15 | 13 / 14 | 12 / 15 | 13 / 15 | 9 / 15 | 14 / 14 | 15 / 15 | 15 / 15 |
+| structoutput | 15 | 12 / 12 | 14 / 14 | 12 / 14 | 14 / 14 | 12 / 14 | 13 / 14 | 15 / 14 | 13 / 13 |
+| dataextract | 15 | 10 / 13 | 10 / 12 | 12 / 13 | 12 / 14 | 13 / 14 | 11 / 9 | 13 / 14 | 12 / 14 |
+| reasonmath | 15 | 13 / 15 | 13 / 14 | 12 / 14 | 13 / 14 | 14 / 15 | 12 / 13 | 13 / 15 | 14 / 15 |
+| bugfind | 15 | 14 / 15 | 15 / 14 | 15 / 15 | 14 / 15 | 15 / 15 | 11 / 12 | 15 / 15 | 14 / 15 |
+| hermesagent | 20 | 15 / 14 | 12 / 12 | 15 / 14 | 16 / 14 | 15 / 15 | 12 / 13 | 15 / 13 | 15 / 16 |
+| cli | 40 | 27 / 31 | 30 / 31 | 32 / 35 | 33 / 36 | 30 / 32 | 26 / 28 | 23 / 24 | 32 / 34 |
+| **total** | 150 | **114 / 128** | **120 / 125** | **122 / 133** | **128 / 135** | **121 / 133** | **110 / 116** | **122 / 124** | **128 / 135** |
 
 DeepSeek-V4.1-Flash, 1214 checkpoint: the 2.5.0 release build (December 19, 2026), the downloadable UD-IQ2_XXS set, 3 cards, server defaults. It is another checkpoint and another quantization than the 1017 column, so the two do not compare builds.
+
+Mistral 5 Nano: the 2.6.0 release build (December 21, 2026), 3 cards, server defaults (fast mode), one sampled run, reasoning effort low / high
+(the model always reasons). In the original mode (`M5_GDP=bf16`): 128 / 132 of 150.
 
 Inkling-2-Mini: a QEngine development build (November 25, 2026), 2 cards (GPUs 0 and 2), server defaults; with thinking
 off it runs at reasoning effort `none` and still writes a short thought, so the club tools mark that leg as not

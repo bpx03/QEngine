@@ -681,6 +681,7 @@ class HarmonyFormat(ChatFormat):
     """[srv-gptoss] gpt-oss: the model's harmony template, channels and message headers (this module)."""
     name = "harmony"
     CALL_ENDS = ()  # (stop strings match the final channel only)
+    REPLY_TAGS = TAGS  # (a reply is several messages, each with its <|start|>)
     Parser = HarmonyParser
 
     def render(self, gen, r_msgs, r_tools, kw, guard, guard_think):

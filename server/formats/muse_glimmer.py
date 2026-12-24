@@ -540,6 +540,7 @@ class MuseGlimmerFormat(ChatFormat):
     CALL_TEXT = True
     VALUE_TAGS = ("<atem:parameter", "</atem:parameter>")
     CALL_ENDS = ("</atem:invoke>", "</atem:function_calls>")
+    stop_spans = staticmethod(stop_spans)
 
     def tier(self):
         return MuseGlimmerTier

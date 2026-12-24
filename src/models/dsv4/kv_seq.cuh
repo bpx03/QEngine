@@ -186,8 +186,8 @@ void seq_pieces(Engine* E, const SeqHdr& h, std::vector<SeqPiece>& v) {
         const int k = E->L[srcs[si]].card;
         Card& c = E->cards[k];
         if (h.tc[si] > 0 && !h.parked) {
-            v.push_back({k, c.src[si].ckv, (size_t)h.tc[si] * HD * 2});
-            v.push_back({k, c.src[si].ik, (size_t)h.tc[si] * IDIM * 2});
+            v.push_back({k, c.src[si].ckv, (size_t)h.tc[si] * kv_row_b()});
+            v.push_back({k, c.src[si].ik, (size_t)h.tc[si] * ik_row_b()});
         }
         v.push_back({k, c.tail_kv[si], (size_t)HD * 4});
         v.push_back({k, c.tail_sc[si], (size_t)HD * 4});
@@ -323,10 +323,10 @@ static int kv_take(Engine* E, int rid) {
                 DevGuard dg(c.dev);
                 for (size_t i = 0; i < (size_t)r.tc[si]; i += d) {
                     const size_t m = std::min(d, (size_t)r.tc[si] - i);
-                    DCK(cudaMemcpyAsync(c.src[si].pck + ((size_t)b * KVPG + i) * HD, c.src[si].pck + ((size_t)r.base[si] * KVPG + i) * HD,
-                                        m * HD * 2, cudaMemcpyDeviceToDevice, c.st));
-                    DCK(cudaMemcpyAsync(c.src[si].pik + ((size_t)b * KVPG + i) * IDIM,
-                                        c.src[si].pik + ((size_t)r.base[si] * KVPG + i) * IDIM, m * IDIM * 2,
+                    DCK(cudaMemcpyAsync(kv_rowp(c.src[si].pck, (size_t)b * KVPG + i), kv_rowp(c.src[si].pck, (size_t)r.base[si] * KVPG + i),
+                                        m * kv_row_b(), cudaMemcpyDeviceToDevice, c.st));
+                    DCK(cudaMemcpyAsync(ik_rowp(c.src[si].pik, (size_t)b * KVPG + i),
+                                        ik_rowp(c.src[si].pik, (size_t)r.base[si] * KVPG + i), m * ik_row_b(),
                                         cudaMemcpyDeviceToDevice, c.st));
                 }
             }
@@ -351,7 +351,7 @@ static int kv_take(Engine* E, int rid) {
         const uint8_t* s = r.host.p;
         for (int si = 0; si < 4; si++) {
             if (r.tc[si] <= 0) continue;
-            const size_t bk = (size_t)r.tc[si] * HD * 2, bi = (size_t)r.tc[si] * IDIM * 2;
+            const size_t bk = (size_t)r.tc[si] * kv_row_b(), bi = (size_t)r.tc[si] * ik_row_b();
             if (r.host.pin) {
                 for (auto& c : E->cards) {
                     DevGuard dg(c.dev);
@@ -442,7 +442,7 @@ void seq_res_info(Engine* E, int* nvram, double* vram_mb, double* host_mb, long 
         bool in = false;
         for (int si = 0; si < 4; si++) {
             in |= r.np[si] > 0;
-            vb += (double)r.np[si] * KVPG * (HD + IDIM) * 2;
+            vb += (double)r.np[si] * KVPG * (kv_row_b() + ik_row_b());
         }
         n += in;
     }
@@ -507,8 +507,8 @@ static int seq_load_i(Engine* E, const std::vector<uint8_t>& in, int rid) {
         Card& c = E->cards[E->L[srcs[si]].card];
         for (auto& o2 : E->cards) {
             if (&o2 == &c) continue;
-            DCK(cudaMemcpyPeer(o2.src[si].ckv, o2.dev, c.src[si].ckv, c.dev, (size_t)h.tc[si] * HD * 2));
-            DCK(cudaMemcpyPeer(o2.src[si].ik, o2.dev, c.src[si].ik, c.dev, (size_t)h.tc[si] * IDIM * 2));
+            DCK(cudaMemcpyPeer(o2.src[si].ckv, o2.dev, c.src[si].ckv, c.dev, (size_t)h.tc[si] * kv_row_b()));
+            DCK(cudaMemcpyPeer(o2.src[si].ik, o2.dev, c.src[si].ik, c.dev, (size_t)h.tc[si] * ik_row_b()));
         }
     }
     seq_sync_all(E);   // review rel1 H1: cudaMemcpyPeer runs on the legacy stream, the engine's streams do not wait on it

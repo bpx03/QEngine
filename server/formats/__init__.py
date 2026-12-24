@@ -27,6 +27,7 @@ _REGISTRY = {  # name -> "module:class"
     "dsml": "formats.dsml:DsmlFormat",
     "harmony": "formats.harmony:HarmonyFormat",
     "inkling": "formats.inkling:InklingFormat",
+    "mistral": "formats.mistral:MistralFormat",
     "muse_glimmer": "formats.muse_glimmer:MuseGlimmerFormat",
 }
 _LOADED = {}
@@ -48,7 +49,7 @@ def active():
 
 
 def of_profile(prof):
-    """The prompt side of a model profile's format: GLM, Qwen4-35B-A3B, gpt-oss (harmony), Inkling, DSV4 (dsml), else
+    """The prompt side of a model profile's format: GLM, Qwen4-35B-A3B, gpt-oss (harmony), Inkling, Mistral 5, DSV4 (dsml), else
     Qwen (27B, Flash-Next); the families are exclusive."""
     if getattr(prof, "is_glm", False):
         return get("glm")
@@ -58,6 +59,8 @@ def of_profile(prof):
         return get("harmony")
     if getattr(prof, "is_inkling", False):
         return get("inkling")
+    if getattr(prof, "is_mistral5", False):
+        return get("mistral")
     if getattr(prof, "is_dsv4", False):
         return get("dsml")
     if getattr(prof, "is_glimmer", False):
@@ -96,11 +99,13 @@ def tool_calls_or_text(parser, tools, tchoice, no_calls, ended=False, cut=False)
             parser.call_cut = True
             diag("TOOL_CALL_CUT", f"the reply was cut inside a tool call ({len(part)} chars): not returned as a call; "
                                   f"starts {unmark(part)[:80]!r}")
+    if ended and not no_calls and text:
+        text = active().mend(text, tools)
     parsed = [] if no_calls or not text else parse_tool_calls(text, tools, ended)
     calls = tool_choice.filter_calls(tchoice, parsed) if not no_calls else []
     # review r17 L10: calls that parse but tool_choice filters out also leave the reply empty otherwise
     if calls:
-        return calls, ""
+        return calls, active().leftover(text)
     # (Inkling: never the control tokens of a call body that did not parse as text, rel160)
     return calls, active().plain(parser.tool_text)
 

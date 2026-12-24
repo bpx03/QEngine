@@ -11,7 +11,7 @@ card (or 8-16 GB in small-VRAM mode), 2 or 3 cards.
 | `config.h` | the Qwen4 dims (H 2048, 40 layers, 256 experts, top-8, ...), included by `qfn/engine.h` under `QE_Q35` |
 | `SWITCHES.md` | generated pointer to the qfn switch list (same code) |
 
-From common: head (`src/common/head.cuh`), sample (`src/common/sample.cuh`).
+From common: head (`src/common/head.cuh`), sample (`src/common/sample.cuh`), image rows (`src/common/img_table.h`, `src/common/kernels/img_rows.cuh`).
 Not used: state (the engine structs are in `engine.h`).
 The other `QE_Q35` differences (HC low rank, PLE dims, prefill chunk 2048, 1M native context, DFlash2 on, fp16 slot
 state, INT6 / NF4 expert groups, Windows CP partition off) stay as `#ifdef QE_Q35` at their use in the qfn code.
@@ -23,7 +23,7 @@ OBJECT library `qwen4_obj` that both targets link. Also built on Windows (`qflas
 
 ## Flags
 
-Same switches as qfn: `docs/models/qwen4-35b-a3b.md`, `docs/advanced.md`; every switch: `../qfn/SWITCHES.md`. A default
+Same switches as qfn (the archive's default too, `../qfn/AGENTS.md`): `docs/models/qwen4-35b-a3b.md`, `docs/advanced.md`; every switch: `../qfn/SWITCHES.md`. A default
 can differ where the read sits in an `#ifdef QE_Q35` branch (e.g. `FLASH_STATE16` 1). Where the larger ones live:
 
 | Switch | Default | What it does | Code |

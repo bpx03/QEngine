@@ -255,7 +255,7 @@ For a file on your computer, put `data:image/jpeg;base64,...` in `url`.
 
 ### Activation steering
 
-Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash and Inkling-2-Mini can steer the model with control vectors in the llama.cpp
+Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Inkling-2-Mini and Mistral 5 Nano can steer the model with control vectors in the llama.cpp
 control-vector GGUF format (plus a JSON sidecar), in `add` or `project` mode, chosen per request with a `steering`
 field (`"ablate": true / false` is an alias of `"steering": true / false`). DeepSeek-V4.1-Flash, GLM-5.3-Flash and Inkling-2-Mini also take a single
 direction for all layers (sidecar `"dir": "shared"`) and project it out of every attention and MoE output. QEngine ships one vector for
@@ -330,10 +330,10 @@ and again) gets the forced close of the thinking (a wrap-up sentence of its own 
 text also stands in the request's prompt (a hash, a masked key or a sequence the model quotes) is not counted while the
 prompt holds as many copies. Brackets, operators, digits, rules such as `----` and one-letter repeats such as `%s%s%s%s`
 never count, the answer and tool calls are never checked, and `forced close (loop, ...)` shows in the request's log line
-(with a `[think] loop guard` line; `/api/stats` counts them as `thinking.forced_loop`; `QE_THINK_LOOP_GUARD=0` turns it off). A reply whose last 600 tokens are one short fragment repeated is ended (`--loop-guard-tokens`). When an
+(with a `[think] loop guard` line; `/api/stats` counts them as `thinking.forced_loop`; on by default for Qwen4-35B-A3B only; `QE_THINK_LOOP_GUARD=1` turns it on for the other models, `0` off). A reply whose last 600 tokens are one short fragment repeated is ended (`--loop-guard-tokens`). When an
 agent keeps repeating earlier turns, whether one call or a short cycle of a few calls (same tool, exactly the same
 arguments apart from the `description` of a shell call), each getting exactly the same result as before, for 3 turns
-(`--loop-guard-turns`; calls that differ only in an id, such as a batch of deletes, and polls whose output changes are
+(`--loop-guard-turns`, on by default for Qwen4-35B-A3B only, `--loop-guard-turns 3` on the other models; calls that differ only in an id, such as a batch of deletes, and polls whose output changes are
 not a loop), the next turn is generated with reasoning on even when thinking is off (at most 2048 reasoning tokens,
 `--loop-guard-think`; the cached prompt is kept), with a short note on the tool result, a presence penalty on the
 repeated reply and no lookup drafts. The reasoning comes on top of the request's `max_tokens`, and stop sequences apply
@@ -429,8 +429,8 @@ monitor `server/qetop.py`. Both show the running version and build in the header
   sized from free VRAM. The served context is never larger than the pool: when the pool is smaller than `--max-ctx`,
   the server still starts, serves at most the pool's length (`max_model_len` in `/v1/models`, the length check) and
   says so in one start-up line (27B on 2 cards with `--max-ctx 1M`, a log of 1.3.5.4): `context: requested 1048576 tokens, KV pool 659456 tokens, served 659456 tokens per conversation`.
-- Conversations that leave VRAM go to a **host-RAM archive** (`FLASH_KV_ARCHIVE_GB` 48, `QE_KV_ARCHIVE_GB` 32; smaller
-  on machines with less RAM, see [Host memory](hardware.md#host-memory-flash-next)): returning to a 50K-token conversation is a
+- Conversations that leave VRAM go to a **host-RAM archive** (`FLASH_KV_ARCHIVE_GB` / `QE_KV_ARCHIVE_GB`; by default a third
+  of the RAM left after the model, at least 48 / 32 GB where that fits, see [Host memory](hardware.md#host-memory-flash-next)): returning to a 50K-token conversation is a
   copy, not a recompute.
 - **Restore points at message starts** (Flash-Next): the model carries a recurrent
   state that cannot be cut back to an arbitrary token, so a conversation resumes only where a state was saved. Each

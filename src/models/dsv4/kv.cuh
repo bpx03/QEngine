@@ -8,8 +8,8 @@ static void seq_quiesce(Engine* E);
 static void kv_bind(Engine* E) {
     for (auto& c : E->cards)
         for (int si = 0; si < 4; si++) {
-            c.src[si].ckv = c.src[si].pck + (size_t)E->ab[si] * KVPG * HD;
-            c.src[si].ik = c.src[si].pik + (size_t)E->ab[si] * KVPG * IDIM;
+            c.src[si].ckv = kv_rowp(c.src[si].pck, (size_t)E->ab[si] * KVPG);
+            c.src[si].ik = ik_rowp(c.src[si].pik, (size_t)E->ab[si] * KVPG);
         }
 }
 // a base page for a sequence of source si that may grow to kvcap pages: the window [b, b + kvcap) with the fewest pages
@@ -119,7 +119,7 @@ static void kv_evict(Engine* E, int rid) {
     if (it == E->kvres.end()) return;
     Engine::KvRes& r = it->second;
     size_t b = 0;
-    for (int si = 0; si < 4; si++) b += (size_t)r.tc[si] * (HD + IDIM) * 2;
+    for (int si = 0; si < 4; si++) b += (size_t)r.tc[si] * (kv_row_b() + ik_row_b());
     const auto t0 = std::chrono::steady_clock::now();
     // review rel5 L4: a fitting cached buffer costs no new memory (no floor check); else the cache goes first when the
     // new buffer would cross the floor
@@ -141,12 +141,12 @@ static void kv_evict(Engine* E, int rid) {
             if (r.tc[si] <= 0) continue;
             Card& c = E->cards[E->L[KV_SRCS[si]].card];
             DevGuard dg(c.dev);
-            DCK(cudaMemcpyAsync(o, c.src[si].pck + (size_t)r.base[si] * KVPG * HD, (size_t)r.tc[si] * HD * 2,
+            DCK(cudaMemcpyAsync(o, kv_rowp(c.src[si].pck, (size_t)r.base[si] * KVPG), (size_t)r.tc[si] * kv_row_b(),
                                 cudaMemcpyDeviceToHost, c.st));
-            o += (size_t)r.tc[si] * HD * 2;
-            DCK(cudaMemcpyAsync(o, c.src[si].pik + (size_t)r.base[si] * KVPG * IDIM, (size_t)r.tc[si] * IDIM * 2,
+            o += (size_t)r.tc[si] * kv_row_b();
+            DCK(cudaMemcpyAsync(o, ik_rowp(c.src[si].pik, (size_t)r.base[si] * KVPG), (size_t)r.tc[si] * ik_row_b(),
                                 cudaMemcpyDeviceToHost, c.st));
-            o += (size_t)r.tc[si] * IDIM * 2;
+            o += (size_t)r.tc[si] * ik_row_b();
         }
         kv_dev_sync(E);   // the pages are free for others after this
         if (g_kvh_log)
@@ -185,10 +185,10 @@ static void kv_move_out(Engine* E, int rid, int si, int lo, int hi) {
     }
     for (auto& c : E->cards) {
         DevGuard dg(c.dev);
-        DCK(cudaMemcpyAsync(c.src[si].pck + (size_t)to * KVPG * HD, c.src[si].pck + (size_t)r.base[si] * KVPG * HD,
-                            (size_t)r.tc[si] * HD * 2, cudaMemcpyDeviceToDevice, c.st));
-        DCK(cudaMemcpyAsync(c.src[si].pik + (size_t)to * KVPG * IDIM, c.src[si].pik + (size_t)r.base[si] * KVPG * IDIM,
-                            (size_t)r.tc[si] * IDIM * 2, cudaMemcpyDeviceToDevice, c.st));
+        DCK(cudaMemcpyAsync(kv_rowp(c.src[si].pck, (size_t)to * KVPG), kv_rowp(c.src[si].pck, (size_t)r.base[si] * KVPG),
+                            (size_t)r.tc[si] * kv_row_b(), cudaMemcpyDeviceToDevice, c.st));
+        DCK(cudaMemcpyAsync(ik_rowp(c.src[si].pik, (size_t)to * KVPG), ik_rowp(c.src[si].pik, (size_t)r.base[si] * KVPG),
+                            (size_t)r.tc[si] * ik_row_b(), cudaMemcpyDeviceToDevice, c.st));
     }
     kv_dev_sync(E);   // review rel4 H1 / H2: later writes to the vacated pages (other streams, X1, sync copies) after it
     for (int p = r.base[si]; p < r.base[si] + n; p++)
@@ -205,7 +205,7 @@ static size_t vram_floor() {
     return flo;
 }
 static const double E_lz_hold = getenv("DSV4_CTX_HOLD_S") ? atof(getenv("DSV4_CTX_HOLD_S")) : 30.0;
-static size_t lz_pgb(int j) { return j < 4 ? (size_t)KVPG * HD * 2 : (size_t)KVPG * IDIM * 2; }
+static size_t lz_pgb(int j) { return j < 4 ? kv_page_b() : ik_page_b(); }
 // chunks of zone l on card c that can be lent now (inside its evicted tail slots), counted from the region end
 static int lz_avail(Engine* E, const Card& c, int l) {
     if (!c.lz_nmax[l]) return 0;

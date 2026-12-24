@@ -16,6 +16,7 @@ One device translation unit, `engine.cu`: it includes the top-level `.cuh` piece
 | `state.cuh` | `Engine`, `Card`, `Layer` and the other runtime structs |
 | `load.cuh`, `load_cards.cuh`, `load_layers.cuh`, `load_slots.cuh`, `load_host.cuh`, `load_util.cuh` | `create()` (one function: its head, then body pieces in order); load helpers |
 | `load_gguf.cpp/.h`, `load_gguf_model.h`, `load_gguf_hooks.h` | GGUF reader; model from a GGUF split set + DSpark container; GGUF expert-mode hooks (setup, pool layout, host copies, gq8 repack) |
+| `format_kvpack.h` | packed 4-bit rows of the compressed K/V pool (`DSV4_KV_PACKED`): sizes, codes, unpack; host and device |
 | `format_gguf_iq.h`, `format_gguf_xfmt.h`, `format_m23.h` | weight formats: GGUF i-quant engine layout (type table from `src/common/qtypes.h`, grids and scalar decode from `src/common/qtypes_gguf.h`), per-layer expert format, FP4 -> M23 load conversion |
 | `step_launch.cuh`, `step_layer.cuh`, `step_graph.cuh`, `step_engram.cuh`, `step.cuh` | launch helpers and profile names (`LPN`); layer forward; whole-step decode graph; dump / mHC mixes / Engram; decode entry points and setters |
 | `attention.cuh`, `moe_prefill.cuh`, `moe_decode.cuh`, `head.cuh`, `prefill.cuh` | attention + indexer host side; routed experts (prefill / decode); LM head; `prefill()` |
@@ -54,7 +55,7 @@ CMake targets `dsv4_run` and `qdsv4` (`libqdsv4.so`), defined in `CMakeLists.txt
 
 ## Checks before a PR
 
-- CPU unit (ctest): `dsv4_vguard_unit` (VRAM guard), `dsv4_plan_unit` (split plan); `tests/test_dsv4_card_arrays.py` (finds
+- CPU unit (ctest): `dsv4_vguard_unit` (VRAM guard), `dsv4_plan_unit` (split plan), `dsv4_kvpack_unit` (packed K/V rows); `tests/test_dsv4_card_arrays.py` (finds
   arrays with a literal size that are indexed or filled by card). The engine must build (`build.sh`).
 - 3 against 4 cards: `tools/dsv4/cards_compare.py` (equal tokens and logits with the same experts in VRAM, a soak, then speed).
 - A kernel that polls for another card's words or stores them runs on the card's main stream (`c.st`), the push before the pull; else cards can hang.
@@ -73,4 +74,7 @@ CMake targets `dsv4_run` and `qdsv4` (`libqdsv4.so`), defined in `CMakeLists.txt
 - The CPU lane code depends on the host compiler: build both sides with the same one.
 - A card index (`Layer::card`, position in `Engine::cards`) is not a CUDA device number (`Card::dev`): compare cards by index.
 - The exchange kernels for two peers (3 cards) and for more (`*_n`) carry the same words: change both.
+- The compressed K/V rows and index keys have two forms (bf16, or packed with `DSV4_KV_PACKED=1`): take addresses from
+  `kv_rowp` / `ik_rowp`, sizes from `kv_row_b` / `ik_row_b`, never `HD * 2`. A kernel that reads them is a template on the
+  form (`PK`) with its instance picked in `step_launch.cuh` (`KR_*`), so the flag-off machine code stays as it is.
 - `create()` stays one function: `load_cards.cuh` .. `load_host.cuh` are body pieces using its locals.

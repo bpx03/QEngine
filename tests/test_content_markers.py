@@ -103,7 +103,7 @@ def make_gen(model):
     g.tok, tj, _ = prof.tokenizer()
     g.tmpl = app.Template(TMPL)
     g.marks = Markers(g.tok, tj)
-    g.seg_cache, g.seg_tokens = collections.OrderedDict(), 0
+    g.seg_cache, g.seg_bytes = collections.OrderedDict(), 0
     g.gen_turns, g.turns, g.seg_lock = collections.OrderedDict(), collections.OrderedDict(), threading.Lock()
     g.im_start = g.tok.token_to_id("<|im_start|>")
     g.im_start_user = g.tok.encode("<|im_start|>user", add_special_tokens=False).ids
@@ -272,7 +272,7 @@ def check_model(model):
 
     def turn_ids(gen):
         gen.seg_cache.clear()
-        gen.seg_tokens = 0
+        gen.seg_bytes = 0
         return new_ids(gen, t3, TOOLS, {})
     g3 = make_gen(model)
     g3.remember_turn(p1, out2[:-1])

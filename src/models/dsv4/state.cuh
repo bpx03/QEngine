@@ -149,6 +149,11 @@ struct SrcCache {
     bf16* pik = nullptr;
 };
 constexpr int KVPG = 256;   // [dsv4-rel4-p2] rows per page of the compressed K/V pool
+// [dsv4-kvpack] row / page addressing for the compressed pools (the pitch follows E_kvpk)
+static inline size_t kv_page_b() { return (size_t)KVPG * kv_row_b(); }
+static inline size_t ik_page_b() { return (size_t)KVPG * ik_row_b(); }
+static inline bf16* kv_rowp(bf16* base, size_t row) { return (bf16*)((uint8_t*)base + row * kv_row_b()); }
+static inline bf16* ik_rowp(bf16* base, size_t row) { return (bf16*)((uint8_t*)base + row * ik_row_b()); }
 
 // [dsv4-pf-nst] prefill expert stage ring depth: 8 measured no gain over 3 (round 1, i3) and costs ~92 MB of VRAM per
 // card (review pf M3): 3

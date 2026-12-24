@@ -24,6 +24,7 @@ Endpoints and request fields: [API](api.md#api).
 | GLM-5.3-Flash | `glm-5.3-flash-qengine` |
 | gpt-oss-120B | `gpt-oss-120b-qengine` |
 | Inkling-2-Mini | `inkling-2-mini-qengine` |
+| Mistral 5 Nano | `mistral-5-nano-qengine` |
 
 `--served-name` sets another name.
 

@@ -35,7 +35,7 @@ EN = {"dekoduje": "decoding", "czeka": "waiting", "działa": "up", "start nr": "
       "pętla między turami": "cross-turn loop", "rozmowa": "conversation", "ta sama tura": "same turn",
       "bez lookup": "no lookup", "razem": "total", "wstrzymane": "paused", "wstrzymania": "preempted", "wznowienia": "resumed", "od startu": "since start", "łącznie": "all time", "czas pracy": "uptime",
       "zapytania": "requests", "wygenerowane tokeny": "generated tokens", "tokeny promptów": "prompt tokens",
-      "trafienia cache": "cache hits", "śr. tok/s przy pracy": "avg tok/s busy", "energia": "energy",
+      "trafienia cache": "cache hits", "śr. tok/s przy pracy": "avg tok/s busy", "śr. prefill tok/s przy pracy": "avg prefill tok/s busy", "energia": "energy",
       "tokenów / dżul": "tokens / joule", "rekord tok/s (10 s)": "record tok/s (10 s)",
       "rekord agentów naraz": "record agents at once", "najdłuższy kontekst": "longest context",
       "dekodowanie": "decode", "przepustowość (3 min)": "throughput (3 min)", "agenci i kolejka": "agents and queue",
@@ -56,6 +56,7 @@ def _(pl):
 
 SPARK = "▁▂▃▄▅▆▇█"
 SLOT_COLORS = ["blue", "green", "dark_orange", "magenta", "red", "cyan", "yellow", "orchid"]
+PF_LINE_S = 1.0  # s: from here on a running prefill is named in the top panel
 STATE = {"decode": ("dekoduje", "green"), "prefill": ("prefill", "dark_orange"), "queued": ("czeka", "grey62")}  # _()
 
 
@@ -112,16 +113,50 @@ def dsv4_view(d):
     return Group(*out)
 
 
+_seen = {"tok": None, "s": 0.0, "last": []}
+
+
+def prompt_rate(se, keep=20, min_tok=512):
+    """Older servers: the rate of the last large prompt that finished, from the counters of two polls; without a large one the
+    middle one by tokens; with its size. Their seconds include waiting, so no average: 100 tokens that waited 10 s must not hide 60,000"""
+    tok, sec = se.get("prefill_tokens", 0), se.get("prefill_s", 0.0)
+    if _seen["tok"] is None or tok < _seen["tok"]:  # the first poll, or a new session
+        _seen.update(tok=0, s=0.0, last=[])
+    if tok - _seen["tok"] >= min_tok and sec > _seen["s"]:
+        _seen["last"] = _seen["last"][1 - keep:] + [(tok - _seen["tok"], sec - _seen["s"])]
+    _seen.update(tok=tok, s=sec)
+    for t, d in reversed(_seen["last"]):
+        if t >= 4096:
+            return t / d, t
+    half = sum(t for t, _d in _seen["last"]) / 2
+    for r, n in sorted((t / d, t) for t, d in _seen["last"]):
+        half -= n
+        if half <= 0:
+            return r, n
+    return None, 0
+
+
+def live_rate(pfl, min_s=0.5, min_tok=512):
+    """What the prompts being read have so far: their rows over the time of the longest one up to its last pass (one prompt: the
+    rate in its line), and the rows. Not up to now: the number would sink between two passes"""
+    run = [j for j in pfl if j.get("prefill_tok") and j.get("prefill_tps") and j["elapsed_s"] >= min_s]
+    tok = sum(j["prefill_tok"] for j in run)
+    return (tok / max(j["prefill_tok"] / j["prefill_tps"] for j in run), tok) if tok >= min_tok else (None, 0)
+
+
 def view(s, width=140, note=None):
     r, se, gl, en, rec = s["rate"], s["session"], s["global"], s.get("engine") or {}, s["records"]
     jobs = s["jobs"]
     act = [j for j in jobs if j["state"] != "queued"]
     queued = [j for j in jobs if j["state"] == "queued"]
-    # prompts being prefilled now: their live rate (rows so far / time since their start, per chunk: app.pf_progress)
-    # leads the headline, summed when several share the passes; else the last finished prompt's rate
     pfl = [j for j in act if j["state"] == "prefill"]
-    live_pre = sum(j.get("prefill_tps") or 0 for j in pfl)
-    last_pre = live_pre if live_pre else next((j.get("prefill_tps") for j in act + s["recent"] if j.get("prefill_tps")), None)
+    # the headline's reading speed: the server's average over its last 10 s of prompt passes; it stands still while nothing
+    # is read. Without it (older servers, or nothing finished yet): the prompt that is read now, else the last one
+    # In brackets: from how many tokens the number comes
+    done_pre = prompt_rate(se)
+    last_pre, pre_n = (en["read_tok_s"], en.get("read_win")) if en.get("read_tok_s") else live_rate(pfl)
+    if not last_pre and "read_tok_s" not in en:
+        last_pre, pre_n = done_pre
     power = sum(g["power"] for g in s["gpus"])
 
     ver = f"{s['version']} (build {s.get('build', 'unknown')}) " if s.get("version") else ""  # older servers: none
@@ -140,22 +175,26 @@ def view(s, width=140, note=None):
         head = Group(head, Text(f"⚠ {_('pętla między turami')}: {_('rozmowa')} {g['conversation']} "
                                 f"({g['turns']}× {_('ta sama tura')}) · presence {g['presence']:.1f}, "
                                 f"{_('bez lookup')} · {_('razem')} {s['loop_guard']['triggers']}", style="bold yellow"))
-    pf_lines = []
-    for j in pfl[:2]:  # the top bar: a prefill is running, rows done / to compute, its live rate
+    # the prefill line always has its row, so the panels below never move; it speaks only for prompts that take longer than
+    # PF_LINE_S (agents send short ones all the time: those are in the table and in the headline's rate)
+    slow = sorted((j for j in pfl if j["elapsed_s"] >= PF_LINE_S), key=lambda j: -j["elapsed_s"])
+    if slow:
+        j = slow[0]
         tot, done = j.get("prefill_total"), j.get("prefill_tok")
         prog = (f"{big(done)} / {big(tot)} ({100 * done / max(tot, 1):.0f} %) · {fmt(j.get('prefill_tps'))} tok/s · "
                 if tot else "")
-        pf_lines.append(Text(f"▶ prefill {j['label'][:24]}: {prog}{j['elapsed_s']:.1f} s · ctx {big(j['prompt'])}"
-                             f"{' · +' + str(len(pfl) - 2) if len(pfl) > 2 and j is pfl[1] else ''}", style="bold dark_orange",
-                             no_wrap=True, overflow="ellipsis"))  # one row each (the panel size counts them)
-    if pf_lines:
-        head = Group(head, *pf_lines)
+        pf_line = Text(f"prefill {j['label'][:24]}: {prog}{j['elapsed_s']:.1f} s · ctx {big(j['prompt'])}"
+                       f"{' · +' + str(len(slow) - 1) if len(slow) > 1 else ''}", style="dark_orange",
+                       no_wrap=True, overflow="ellipsis")
+    else:
+        pf_line = Text("prefill –", style="grey35")
+    head = Group(head, pf_line)
     kpi = Table.grid(expand=True, padding=(0, 2))
-    for _col in range(7):
-        kpi.add_column(justify="center")
+    for col in range(7):  # (the third one has room for its brackets, so the others do not move with them)
+        kpi.add_column(justify="center", min_width=17 if col == 2 and width >= 120 else None)
     cell = lambda v, l, st="bold": Text.assemble((v + "\n", st), (l, "grey62"))
     kpi.add_row(cell(fmt(r["tok_s_10"]), "tok/s (10 s)", "bold bright_blue"), cell(fmt(r["tok_s_1"]), _("tok/s teraz")),
-                cell(fmt(last_pre), "prefill tok/s" + (" ▶" if live_pre else ""), "bold dark_orange"), cell(str(len(act)), _("aktywnych"), "bold green"),
+                Text.assemble((fmt(last_pre), "bold dark_orange"), (f" ({big(pre_n)})" if last_pre and pre_n else "", "grey62"), ("\nprefill tok/s", "grey62")), cell(str(len(act)), _("aktywnych"), "bold green"),
                 cell(str(len(queued)), _("w kolejce")), cell(fmt(r["tokens_per_step"], 2), _("tok/krok MTP")),
                 cell(fmt(power), _("W na GPU")))
 
@@ -246,10 +285,13 @@ def view(s, width=140, note=None):
     st.add_column(_("łącznie"), justify="right", no_wrap=True)
     hit = lambda x: f"{100 * x['cached_tokens'] / x['prompt_tokens']:.0f} %" if x["prompt_tokens"] else "–"
     avg = lambda x: fmt(x["gen_tokens"] / x["decode_s"]) if x["decode_s"] else "–"
+    # reading time only (this server keeps it since its start); older servers: per prompt, with its waiting
+    read = lambda x: ((fmt(en["read_tokens"] / en["read_s"]) if x is se and en["read_s"] else "–") if "read_s" in en else
+                      fmt(x["prefill_tokens"] / x["prefill_s"]) if x.get("prefill_s") else "–")
     tpj = lambda x: fmt(x["gen_tokens"] / x["energy_j"], 2) if x["energy_j"] else "–"
     for k, f in (("czas pracy", lambda x: dur(x["uptime_s"])), ("zapytania", lambda x: fmt(x["requests"])),
                  ("wygenerowane tokeny", lambda x: big(x["gen_tokens"])), ("tokeny promptów", lambda x: big(x["prompt_tokens"])),
-                 ("trafienia cache", hit), ("śr. tok/s przy pracy", avg),
+                 ("trafienia cache", hit), ("śr. tok/s przy pracy", avg), ("śr. prefill tok/s przy pracy", read),
                  ("energia", lambda x: f"{x['energy_j'] / 3.6e6:.3f} kWh"), ("tokenów / dżul", tpj)):
         st.add_row(_(k), f(se), f(gl))
     srec = s.get("session_records") or dict.fromkeys(rec, 0)
@@ -258,7 +300,7 @@ def view(s, width=140, note=None):
     st.add_row(_("najdłuższy kontekst"), big(srec["longest_context"]), big(rec["longest_context"]))
 
     lay = Layout()
-    lay.split_column(Layout(Panel(Group(head, kpi), box=box.ROUNDED), size=5 + bool(al) + lg_on + len(pf_lines)),
+    lay.split_column(Layout(Panel(Group(head, kpi), box=box.ROUNDED), size=6 + bool(al) + lg_on),
                      Layout(Panel(chart, title=_("przepustowość (3 min)"), box=box.ROUNDED), size=4),
                      Layout(name="mid"), Layout(name="bot", size=15))
     lay["mid"].split_row(Layout(Panel(t, title=_("agenci i kolejka"), box=box.ROUNDED), ratio=5),

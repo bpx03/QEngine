@@ -1070,6 +1070,9 @@ def merge_stats(snaps, names, tags, peak=0.0):
             eng["pool_tokens"] += e.get("pool_tokens") or 0
             eng["max_context"] = max(eng["max_context"], e.get("max_context") or 0)
             eng["paused"] += e.get("paused") or 0
+            for k in ("read_tok_s", "read_win", "read_tokens", "read_s"):
+                if k in e:
+                    eng[k] = eng.get(k, 0) + e[k]
             for k in ("archives", "events"):
                 for kk, v in (e.get(k) or {}).items():
                     if isinstance(v, (int, float)):

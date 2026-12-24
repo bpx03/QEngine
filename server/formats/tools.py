@@ -1,5 +1,6 @@
 """Tool schema helpers shared by every format: canonical tool order, parameter schemas, typed arguments."""
 import json
+import re
 
 
 _TOOL_HEAD = {"type": 0, "function": 1, "name": 2, "description": 3, "parameters": 4}
@@ -40,6 +41,20 @@ def _tool_props(tools):
         props = (f.get("parameters") or {}).get("properties")
         schemas[f.get("name")] = props if isinstance(props, dict) and props else None
     return schemas
+
+
+# [tc-open-repair] a Qwen call whose opening tag lost its '>' (issue #160: "<function=edit\n<parameter=path>\n..."), also with a
+# stray '</parameter>' behind the name. Only at the start of the call and only in front of a finished parameter tag or
+# </function>: a tag still being written, or prose behind the name, is no call. A whole tag ('<function=NAME>') never matches.
+_TC_OPEN_NOGT = re.compile(r"\s*<function=([^<>\s]+)\s*(?:</parameter>\s*)?(?=<parameter=[^<>\n]+[>\n]|</function>)")
+
+
+def open_tag_nogt(block):
+    """(NAME, the function body) of a <tool_call> body that begins with '<function=NAME' without its '>', else None. The
+    caller checks NAME. Used by the reply parser (formats/qwen.py) and the turn key (core/turns.py): the client gets such a
+    call and sends it back whole, so both must read it alike, or the reply's tokens are not found again."""
+    m = _TC_OPEN_NOGT.match(block)
+    return (m.group(1), block[m.end():]) if m else None
 
 
 def _schema_types(sch):

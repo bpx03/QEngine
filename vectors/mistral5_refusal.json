@@ -1,0 +1,23 @@
+{
+ "name": "mistral5_refusal",
+ "kind": "activation-steering-vector",
+ "description": "Refusal direction for Mistral 5 Nano: one shared direction, projected out of the residual of every block. The vector itself is not in this repository, see README.md here for the download. It removes a safety behaviour; you are responsible for what the model writes with it on. Off by default.",
+ "mode": "project",
+ "dir": "shared",
+ "scale": 1.75,
+ "layer_range": [0, 39],
+ "vector_file": "mistral5_refusal.gguf",
+ "vector_file_sha256": "502dd87404ffc754d2e7d418f63ceea8adf38dff20f167abfcd49f09917d82de",
+ "hidden_size": 3072,
+ "direction": "One unit direction over 3072 channels, from mean(residual | harmful) - mean(residual | harmless) at one layer (AdvBench and Alpaca prompts, thinking off and on), measured by its publisher on their own quantization of the same model.",
+ "provenance": "https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF, file refusal-directions/NemoChonk-Nano-95B-A7B-Preview-refusal-direction.bin: a GGUF file with the ending .bin. The bytes are used unchanged; only the file name and this sidecar are QEngine's.",
+ "credit": "peasantsmith, https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF",
+ "compatibility": {
+  "model": ["Mistral-5-Nano", "NemoChonk-Nano-95B-A7B-Preview", "mistral5"]
+ },
+ "effects": {
+  "intended": "far fewer refusals",
+  "side_effects": "removes a safety behaviour",
+  "measured": "QEngine 2.6.2, 3 x RTX 3090, one run: 2 of 2 requests answered that the model refuses without it; 20 ordinary prompts kept their length (1,205 against 1,246 tokens in the mean) and 5 of 5 tool calls; writing about 3 % slower"
+ }
+}

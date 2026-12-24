@@ -1,0 +1,309 @@
+# Mistral 5 Nano
+
+Back to the [README](../../README.md). Settings for every model: [common settings](../advanced.md#common-settings).
+
+**Mistral 5 Nano**, run from Mistral's own checkpoint
+[mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) as it is
+published, with no conversion and no extra files: a sparse mixture-of-experts model (95B parameters, 7B active) with
+recurrent and sparse-attention layers, on three 24 GB cards, or on two with part of the experts in
+host RAM. MTP drafts, up to 32 conversations at once, contexts up to 1M tokens and image input.
+
+## How it runs
+
+The model has 40 blocks: 32 recurrent (GDP) layers and 8 sparse attention layers, in which an indexer picks the 2,048
+most relevant earlier tokens for each new one. 28 blocks have a mixture of experts with a shared expert, 4 a dense
+feed-forward layer. The routed experts are stored in MXFP4, as published. QEngine runs it with its own engine
+(`src/models/mistral5`), tensor parallel over three cards, or over [two](#two-cards) or [four](#four-cards) with builds of their own.
+
+**Two modes:**
+
+- **Fast mode** (default): the projections of the 32 recurrent layers in INT8 (one scale per 128 inputs), computed at
+  load from the checkpoint, and 8-bit activations in some prompt-reading steps. Decode with drafts is 20 % faster than
+  in the original mode (540 against 448 tok/s, one conversation, 8 kinds of text), prompts about 17 %.
+- **Original mode** (`M5_GDP=bf16`): the recurrent layers' projections as published (bf16).
+
+The checkpoint's FP8 layers are rounded once at load, so both modes compute from the weights Mistral published.
+
+**How close the fast mode is.** The engine's next-token probabilities were compared with a CPU reference that computes
+Mistral's published weights in fp32, with the FP8 layers rounded at load the way Mistral's own code does (a run of
+Mistral's own code was not available), on 768 next-token positions over 8 kinds of text. The difference is given as KLD
+(0 = the same probabilities):
+
+| mode | mean KLD | 99th percentile | same top token |
+|---|---:|---:|---:|
+| fast (default) | 0.0059 | 0.0675 | 96.5 % |
+| original (`M5_GDP=bf16`) | 0.0052 | 0.0468 | 97.4 % |
+
+The INT8 recurrent layers of the fast mode add about 13 % to a difference that is small already. The original mode is
+not at zero either, because the cards compute in lower precision than the fp32 reference, as Mistral's own code does.
+The club-3090 8-pack agrees: 128 / 135 of 150 in fast mode, 128 / 132 in the original mode (reasoning effort low / high).
+For that difference the fast mode decodes about 20-25 % faster, so it is the default.
+
+**Model files.** The checkpoint, read as it is (tested with revision `8b1fcd46`, 59 GB):
+
+```bash
+hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --revision 8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07 \
+  --local-dir models/Mistral-5-Nano
+```
+
+The server recognises the model from `params.json` and `tekken.json` (the checkpoint has no `config.json` and no chat
+template; the server writes the prompt format itself) and loads `build_mistral5/libqmistral5.so`.
+
+**From source:**
+
+```bash
+bash QEngine/src/models/mistral5/build.sh            # -> QEngine/build_mistral5/
+NG=2 bash QEngine/src/models/mistral5/build.sh       # two cards -> QEngine/build_mistral5_2/
+NG=4 bash QEngine/src/models/mistral5/build.sh       # four cards -> QEngine/build_mistral5_4/
+QEngine/server/run.sh 8080 --model "$PWD/models/Mistral-5-Nano"
+```
+
+**What it needs**
+
+- **Three NVIDIA cards with 24 GB or more** (or [two](#two-cards)), or [four with 16 GB or more](#four-cards), RTX 3000, 4000 or
+  5000 series. I can test on RTX 3090 cards only. With more cards, pick the ones to use with `QE_DEVICES`, e.g. `QE_DEVICES=0,1,2`.
+- **GPU P2P is optional.** It is detected at start and needs no setting. Without it the cards exchange their data through
+  host RAM: same text, slower ([with and without GPU P2P](../hardware.md#with-and-without-gpu-p2p)).
+- **Host RAM:** about 12 GB for the server, plus the archive of idle conversations (below), 3.3 GB for the image encoder
+  with `--vision 1`, and with `M5_KV=ram` the K/V cache (about 4.75 GB per million tokens).
+- Linux or [Windows](#windows), and an NVIDIA driver with CUDA 13.1 support, as for the other models.
+
+**What works**
+
+- The same server and API as the other models: OpenAI `POST /v1/chat/completions` (streaming or not), Anthropic
+  `POST /v1/messages`, `GET /v1/models`, `GET /health`. The model name is `mistral-5-nano-qengine`.
+- **Tool calls** in the OpenAI and Anthropic formats, `tool_choice` (`required`, a named tool), structured output
+  (`response_format` with a JSON schema).
+- **Reasoning effort** `low`, `high` (default) or `max`. The model has no mode without reasoning: thinking off is
+  served as effort `low`, with one log line. Thinking budgets work as on the other models. The loop guards are off by default
+  (the model has not looped); `QE_THINK_LOOP_GUARD=1` and `--loop-guard-turns 3` turn them on.
+- **Sampling** on the cards, with the model card's defaults: temperature 1.0, top_p 1.0, min_p 0.005. Mistral warns that
+  a lower top_p makes endless replies more likely. Presence and frequency penalties, `logit_bias` and `logprobs` work;
+  requests that use penalties or a bias are decoded more slowly.
+- **MTP drafts** from the checkpoint's own MTP layer: 0 to 5 drafts per step, chosen by the drafter's confidence.
+  Drafts never change the text: every drafted token is checked against the model's own choice.
+- **Lookup drafts** beside the MTP drafts: where the reply repeats text from earlier in the conversation (file edits,
+  quoted code), what followed there is proposed as drafts; `M5_LOOKUP=0` turns them off.
+- **Up to 32 conversations at once.** The K/V rows and recurrent states of all conversations come from one shared pool
+  of pages, so one conversation can use nearly all of it. Since 2.6.2 a conversation keeps its pages between two messages
+  and gives them up only when another one needs the room (`M5_WARM`). Several prompts are read in
+  the same step, and a new prompt beside running replies does not stall them. A reply that finds no free page waits in
+  host memory and goes on when pages are free.
+- **Prefix reuse and RAM archive.** At the end of every request a copy of the conversation goes to host RAM. The next
+  request goes on in the pages it still has, or from the longest saved prefix: a message of 604 tokens in a conversation of
+  200,000 tokens has its first token after 0.09 s, while reading all of it takes 10.8 s ([numbers](#long-conversations)).
+- **Images** with `--vision 1` (below).
+
+[Steering vectors](../advanced.md#activation-steering) work since 2.6.2, in `add` and `project` mode, on two and three
+cards. Writing is about 3 % slower for a conversation with a vector and unchanged for one without. Load your own with `QE_STEER`,
+or the published refusal direction that I tested: [download and command](../../vectors/README.md#mistral5_refusal-mistral-5-nano-since-262).
+
+Not supported: the disk cache (`--disk-cache`).
+
+### Two cards
+
+Two 24 GB cards work too, with or without P2P. They need their own build (`NG=2 bash src/models/mistral5/build.sh`, into
+`build_mistral5_2/`); the server loads it by itself when `QE_DEVICES` lists two cards, e.g. `QE_DEVICES=0,2`. The Docker
+image carries both builds (`-e QE_GPUS=0,2`).
+
+Two cards cannot hold all the experts, so the least-used experts of each layer stay in host RAM and the cards read them
+over PCIe. Which ones is fixed: they were picked from how often the model routes to each expert over a mix of code,
+JSON, agent turns, prose in two languages and reasoning. How many follows the free VRAM: each card keeps 4 GiB beside the
+K/V pool (`M5_COLD_KEEP_GB`), which put 38 % of the experts in host RAM here
+(8.4 GiB per card; in the original mode 41 %, 9.2 GiB per card). About 10 % of the expert reads of a generated token then come from host RAM. Everything
+else works as on three cards: tools, images, MTP drafts, `M5_KV=ram`, both modes; only `M5_KV=copy` needs three cards.
+The text is not bit-identical to three cards (the sums run in a different order, and near-ties in the router can pick
+another expert), just as the split and the copied K/V cache differ on three cards.
+
+| 2 × RTX 3090, cards 0 and 2, fast mode | |
+|---|---:|
+| one conversation, engine, 8 kinds of text, no drafts / drafts (tok/s) | 237 / 295 |
+| 8 / 32 conversations, server, all tokens (tok/s) | 604 / 794 |
+| prefill, engine, 8K / 32K / 128K-token prompt (tok/s) | 9,098 / 8,701 / 7,698 |
+| context with `--max-ctx 1M` | 974,848 tokens |
+| a 122K-token message / the next message, first token | 16.6 s / 0.26 s |
+
+### Four cards
+
+**Experimental since 2.6.2.** I own three cards, so I checked this build with four processes on three RTX 3090: up to 16 conversations at
+once give the same text as each one alone, and the distance from the original model is that of three cards.
+
+It has also run on four real cards, RTX 5080 with 16 GB each and direct links between them
+([#190](https://github.com/bpx03/QEngine/issues/190)). The texts match the official model, an 8K prompt is read at 31,622 tok/s, one
+conversation writes at 711 tok/s and nine together at 2,130. The largest images (1540 x 1540) were refused there. The start now keeps more
+room for them on 16 GB cards; I worked that out from the numbers in the report and have not seen it on such cards yet.
+
+Four cards need their own build too (`NG=4 bash src/models/mistral5/build.sh`, into `build_mistral5_4/`; the Docker image and the
+Windows installer carry it). The server loads it when `QE_DEVICES` lists four cards.
+
+If you have four cards, one script checks them and measures the speed. Nothing else should use the cards meanwhile:
+
+1. Get the source of the release and the model.
+2. Build for four cards: `NG=4 bash src/models/mistral5/build.sh`
+3. Run `bash tools/mistral5/check_cards.sh --model /path/to/Mistral-5-Nano --devices 0,1,2,3`
+4. It prints a table and saves it as `check_cards/table.md`. Every line should say `ok` or `-`.
+5. Please send me the table. For a line that says `FAILED`, add the log with that name from the same folder (for the `server_` lines
+   it is `server.log`).
+
+In the Docker image, without the build, the script checks only the server.
+
+On cards with 24 GB everything stays in VRAM and the fourth card mostly adds room for conversations. On cards with 16 GB the start
+makes room by itself, in this order: K/V rows in host RAM, 16 or 8 rows per step instead of 32 (`M5_ROWS`; that many conversations run
+at once, the others wait), a smaller row cache, and at last a few of the least-used experts in host RAM. The log says what it chose.
+Whatever you set yourself stays as you set it.
+
+## Context and memory
+
+The default context is 262,144 tokens per conversation. `--max-ctx` takes up to 1,048,576, the model's limit.
+
+**K/V cache split over the cards** (default): each card holds the K/V rows of a third of the positions, so contexts are
+about 75 % longer than with a full copy on every card, and decode at 128K is 9.5 % faster. With 8 or 32 conversations at
+once it is 2.5 to 2.9 % slower than the copy. `M5_KV=copy` keeps a full copy on every card.
+
+| `--max-ctx` (desktop on one card) | context served | pool for all conversations |
+|---|---:|---:|
+| 262,144 (default) | 262,144 | 992,256 tokens |
+| `512K` | 524,288 | 909,312 tokens |
+| `1M` | 749,568 | 752,640 tokens |
+
+Measured on the 2.6.0 release build; the pool is what the free VRAM holds at the start, so it is smaller when the
+desktop holds more (755,712 tokens at the default in another start). The card that drives a desktop keeps 1.25 GiB free (the others 0.75 GiB, `QE_RESERVE_GB`), which costs about a quarter
+of the 1M context: without a desktop, `--max-ctx 1M` serves about 1,040,000 tokens. A context that does not fit is lowered
+at start with a warning; the `ready` line shows what is served.
+
+**K/V cache in host RAM** (`M5_KV=ram`, opt-in): the K/V rows live in host memory, the cards keep the index rows and a
+cache of recently used rows. The pool grows to millions of tokens, so many long conversations fit at once: with
+`M5_KV_RAM_TOKENS=4M`, `--max-ctx 1M` and a desktop on one card it holds all of the 4 million tokens asked for (3.27 million
+on 2.6.1), and the full 1,048,576 tokens of context are served. It costs 2.9 % of
+decode speed at 32K tokens and 4.8 % at 128K (measured on 2.6.0); the text is the same as in the default mode. A prompt of 965,552 tokens
+was answered correctly in this mode.
+
+The pool takes 4.75 GB of host RAM per million tokens, 19 GB when 4 million are in use. On Linux the server takes it as the
+pool fills and gives it back after 30 seconds without requests; on Windows it takes all of it at the start.
+`M5_KV_RAM_TOKENS` limits the pool, `M5_KV_CACHE_ROWS` sets the cache on the cards
+([settings](../advanced.md#mistral-5-nano)). The index rows need VRAM on every card, so the card with the least free memory
+limits the pool; when equal shares would hold too little, the cards get shares by their free VRAM (`M5_KV_SPLIT`). If the
+host has too little RAM for the context asked, the context is lowered
+instead.
+
+**Archive of idle conversations:** its size follows the host's RAM: a third of what is left after the rest of the
+server, at least 128 GiB where that fits (137.4 GB on a 256 GB machine, about 45 GB on a 64 GB one;
+[archive size](../advanced.md#archive-default)). It never takes the host below its safety margin of free memory.
+`QE_KV_ARCHIVE_GB` sets a size in GiB, `0` turns it off (nothing is reused).
+
+## Images
+
+`--vision 1` turns image input on (Docker: the `vision` image). The image encoder (1.67 billion parameters, kept in
+host RAM) runs on the last card for each image and takes its GPU memory from free pages of the K/V pool only for that
+image, then gives them back. With vision on, text-only use runs at the same speed and keeps the same pool; the first
+image leaves less than 0.1 GB per card in use for the life of the server.
+
+- An image takes up to 3,080 prompt tokens (the largest, 1540 × 1540; larger images are scaled down).
+- Encoding takes 0.14 s at 224 × 224, 0.31 s at 1024 × 768 and 1.13 s at 1540 × 1540 (one RTX 3090, bf16).
+- When the pool has no free pages, an image request waits for them, up to `QE_VISION_WAIT_S` (600 s), then gets
+  HTTP 503. Text requests never wait for the encoder.
+- Images are accepted in user messages. An image in a tool result is moved into the next user part.
+- `QE_VISION_DTYPE=fp32` computes the encoder in fp32: closer to the reference, the same facts in the tested answers,
+  about 4.5 times slower.
+
+## Docker
+
+- Mount the checkpoint directory and point `QE_MODEL` at it, e.g.
+  `-v /path/to/Mistral-5-Nano:/app/models/mistral5:ro -e QE_MODEL=/app/models/mistral5`. `-e QE_GPUS=0,1,2`
+  picks three cards on a machine with more; two or four cards run the builds for [two](#two-cards) and [four](#four-cards). Add `--vision 1`
+  at the end and use the `vision` image for images. The image carries the engine for the RTX 3000, 4000 and 5000 series (tested on RTX 3090 only).
+
+## Windows
+
+The Windows installer includes this model, for three or two cards. The panel downloads the checkpoint and sets up a
+profile with 262,144 tokens of context on three or two cards, and one with 1M tokens on three. Cards on Windows have no GPU P2P, so it is
+slower there than the numbers below. [Speeds and details](../windows.md#mistral-5-nano)
+
+## Settings
+
+The [common settings](../advanced.md#common-settings) apply (`--max-ctx`, `--reasoning-effort`, `--thinking-budget`,
+`--temperature`, `--top-p`, `--top-k`, `--min-p`, `--presence-penalty`, `--frequency-penalty`, `--logit-bias-file`,
+`--vision`, `--served-name`, `--host`, `--port`, `--metrics-port`). `--think 0` is served as effort `low`.
+
+| setting | default | what it does |
+|---|---|---|
+| `--model <dir>` (Docker `QE_MODEL`) | – | the checkpoint directory (`params.json`, `tekken.json`, `consolidated-*.safetensors`) |
+| `QE_DEVICES` | every GPU | three cards, e.g. `0,1,2`; [two](#two-cards) (e.g. `0,2`) or [four](#four-cards) use builds of their own |
+| `M5_GDP` | `int8` | `int8`: fast mode; `bf16`: original mode |
+| `M5_KV` | `split` | `split`: K/V rows split over the cards; `copy`: a full copy on every card; `ram`: K/V rows in host RAM ([above](#context-and-memory)) |
+| `M5_SLOTS` | `32` | conversations served at once (1-32, at most `M5_ROWS`); more wait in the queue |
+| `M5_ROWS` | `32` | rows a decode step can have: `8`, `16` or `32`. Fewer need less VRAM (`8`: about 0.35 GB and 200 bytes per token of context less on each card) and run at most that many conversations at once |
+| `M5_LOOKUP` | `1` | lookup drafts beside the MTP drafts; `0`: off |
+| `QE_RESERVE_GB` | `0.75` GiB per card, `1.25` on a card that drives a display | GB each card keeps free beside the K/V pool; one value or one per card, e.g. `0.8,2,0.8` |
+| `QE_KV_ARCHIVE_GB` | by host RAM, at least `128` where it fits | host RAM for idle conversations, in GiB; `0` = off |
+| `QE_VISION_WAIT_S` | `600` | how long an image request waits for free pool pages before HTTP 503 |
+| `QE_VISION_DTYPE` | `bf16` | `fp32`: encoder in fp32 |
+
+All engine settings: [docs/advanced.md](../advanced.md#mistral-5-nano).
+
+## Benchmarks
+
+Release build of 2.6.0 (December 21, 2026), RTX 3090 cards with GPU P2P, stock clocks, one run per point (club-3090 decode:
+mean of 5 runs). Server points go through the HTTP API with greedy decoding; for several conversations the numbers are the
+tokens of all of them together while every reply runs. Engine points use the engine's own tool, no server. The club-3090
+points use its `bench.sh` with thinking off (this model then reasons at effort `low`). 2 cards: cards 0 and 2 with the
+[two-card build](#two-cards). The totals above 1,000 tok/s are for many short conversations at once. Since 2.6.2 long prompts
+and [long conversations](#long-conversations) are faster than in this table; a short conversation writes at the same speed.
+
+| point | 3 cards, fast | 3 cards, original | 2 cards, fast | 2 cards, original |
+|---|---:|---:|---:|---:|
+| one conversation, server: Python / JSON / English prose (tok/s) | 672 / 730 / 452 | 572 / 649 / 381 | 339 / 307 / 270 | 283 / 262 / 214 |
+| 4 conversations, server, all tokens (tok/s) | 1,057 | 956 | 493 | 406 |
+| 8 conversations | 1,416 | 1,284 | 604 | 520 |
+| 16 conversations | 1,775 | 1,636 | 709 | 602 |
+| 32 conversations | 2,065 | 1,886 | 794 | 676 |
+| one conversation, engine, 8 kinds of text: no drafts / MTP and lookup drafts (tok/s) | 393 / 540 | 306 / 448 | 237 / 295 | 182 / 242 |
+| club-3090, one conversation: narrative / code (tok/s) | 498 / 606 | 451 / 524 | 256 / 303 | 205 / 251 |
+| prompt reading, engine: 8K / 32K / 128K tokens (tok/s) | 16,784 / 15,122 / 13,148 | 14,335 / 12,917 / 11,521 | 9,098 / 8,701 / 7,698 | 6,657 / 6,426 / 5,820 |
+| club-3090 prompt reading: 10K / 90K tokens (tok/s) | 14,141 / 12,401 | 12,196 / 10,863 | 7,978 / 7,684 | 6,532 / 6,273 |
+| context of one conversation with `--max-ctx 1M` (tokens) | 749,568 | 573,440 | 974,848 | 974,848 |
+| experts in host RAM (server defaults) | none | none | 38 % (8.4 GiB per card) | 41 % (9.2 GiB per card) |
+
+### Long conversations
+
+The table above is for short prompts. This one is for agents and long chats: 3 cards, fast mode, `M5_KV=ram`,
+`M5_KV_RAM_TOKENS=4M`, `--max-ctx 1M`, greedy, one run per number, December 22, 2026.
+
+| point | 2.6.1 | 2.6.2 |
+|---|---:|---:|
+| first token, 604 new tokens in a conversation of 200K tokens (ms) | 346 | 85 |
+| first token, mean of eight messages of 604 to 7,004 tokens in that conversation (ms) | 756 | 281 |
+| reading 202,015 / 314,601 tokens for the first time (s) | 18.8 / 31.1 | 10.6 / 17.2 |
+| six agents, 315K tokens each, 3 turns: whole session / one turn, mean (s) | 25.4 / 7.85 | 15.1 / 4.61 |
+| four agents, 242K tokens each, 5 turns: whole session / one turn, mean (s) | 26.0 / 4.61 | 15.8 / 2.75 |
+| one coding agent, 10 turns from 60K tokens on: whole session / one turn, mean (s) | 14.2 / 1.40 | 8.5 / 0.83 |
+
+Fresh prompts, engine alone, at the points of 2.6.0 (tok/s):
+
+| prompt | 2.6.0 | 2.6.2 |
+|---|---:|---:|
+| 10,604 tokens | 15,282 | 21,890 |
+| 32,768 tokens | 15,122 | 20,619 |
+| 131,072 tokens | 13,148 | 20,503 |
+| 10,604 tokens, original mode | 12,800 | 13,676 |
+| 10,604 tokens, two cards | 7,756 | 9,431 |
+
+Beside three running replies, a prompt of 1,007,336 tokens got its first token after 192 s; the longest pause of a reply was 2.2 s.
+
+Writing speed hardly depends on the length of the history any more (2.6.2, same setup, tok/s of all conversations together):
+
+| history of each conversation | 1 conversation | 4 conversations |
+|---|---:|---:|
+| 62K tokens | 428 | 959 |
+| 202K tokens | 432 | 900 |
+| 332K tokens | 439 | 897 |
+
+When several agents branch off one long conversation at the same moment, the first reply can take up to 5 s to start, because
+each of them copies the conversation first.
+
+Texts of long conversations can differ slightly from 2.6.1, because the attention over the history is rounded in another way:
+from 16,384 tokens on for prompts, and for the writing sometimes earlier (seen after 8,193 tokens). I measured the quality as
+equal within the noise.
+
+Measured on an earlier build of 2.6.0, 3 cards, fast mode: 8 prompts of 6,674 tokens sent at once are read at 13,087 tok/s
+until the last first token.

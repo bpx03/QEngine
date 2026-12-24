@@ -4,7 +4,8 @@ Back to the [README](../README.md). For a first start, see the [Quick start](../
 
 Requirements on the host: an NVIDIA driver with CUDA 13.1 support and the
 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/). One image serves all
-models; it picks the engine from the model's `config.json` (DeepSeek-V4.1-Flash: from the GGUF files).
+models; it picks the engine from the model's `config.json` (DeepSeek-V4.1-Flash: from the GGUF files; Mistral 5 Nano:
+from `params.json` and `tekken.json`).
 
 <a id="run-it"></a>
 ## Running the server
@@ -35,11 +36,48 @@ docker run -d --name qengine --restart unless-stopped --gpus all --ipc=host --ul
 - Port 8080: the API. Port 9393: monitoring dashboard, `/api/stats`, Prometheus `/metrics`.
 - `--disk-cache` needs a directory the container can write and that outlives it. Mount one, e.g.
   `-v /path/to/kv-cache:/kv-cache`, and add `--disk-cache /kv-cache` after the image name.
-- DeepSeek-V4.1-Flash, GLM-5.3-Flash, gpt-oss-120B and Inkling-2-Mini: the mount and the settings are under
-  "Docker" on each model page. The DSV4, GLM, gpt-oss and Inkling engines add cuBLAS to the image.
+- DeepSeek-V4.1-Flash, GLM-5.3-Flash, gpt-oss-120B, Inkling-2-Mini and Mistral 5 Nano: the mount and the settings are
+  under "Docker" on each model page. The DSV4, GLM, gpt-oss and Inkling engines add cuBLAS to the image.
+- DeepSeek-V4.1-Flash reads faster with io_uring, which Docker's default seccomp profile blocks: see
+  [io_uring and seccomp](#io_uring-and-seccomp).
 
 To change a setting, remove the container with `docker rm -f qengine` and start a new one. The models and the
 `qengine-cache` volume are not affected.
+
+<a id="io_uring-and-seccomp"></a>
+## io_uring and seccomp (DeepSeek-V4.1-Flash)
+
+DeepSeek-V4.1-Flash reads its Engram rows from the GGUF files with io_uring. Docker's default seccomp profile blocks
+the io_uring system calls, so in a container started with the commands above the engine falls back to plain reads.
+The only sign is one line in the log at start:
+
+```
+engram: io_uring unavailable (Operation not permitted): sync preads
+```
+
+With io_uring the line reads `engram: Q6_K rows read from the GGUF with O_DIRECT (io_uring: ...)`. On typical prose
+the fallback costs next to nothing. Prompts that read many Engram rows, such as text of random words, lose around 10 %
+of prefill speed with it (measured on three RTX 5080 cards with the 1017 checkpoint). The other models do not use
+io_uring.
+
+There are two ways to allow it:
+
+- **A profile that adds only the io_uring calls** to Docker's default one. Build it once with `jq`, then add
+  `--security-opt seccomp=$PWD/qengine-seccomp.json` to the `docker run` command:
+
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/moby/profiles/main/seccomp/default.json \
+    | jq '.syscalls += [{"names": ["io_uring_setup", "io_uring_enter", "io_uring_register"], "action": "SCMP_ACT_ALLOW"}]' \
+    > qengine-seccomp.json
+  ```
+
+  The download is Docker's current default profile with the three io_uring calls added (checked with Docker 29.9: the
+  call fails with the default profile and succeeds with this one).
+- **`--security-opt seccomp=unconfined`** turns the whole system-call filter off for the container. It is simpler,
+  but it removes more protection than io_uring needs, which is why the commands in these docs do not use it.
+
+`DSV4_EGURING=0` turns io_uring off on purpose; the ring settings are in
+[advanced settings](advanced.md#deepseek-v41-flash).
 
 ## Images
 
@@ -47,12 +85,12 @@ To change a setting, remove the container with `docker rm -f qengine` and start 
 
 | tag | what it is |
 |---|---|
-| `latest`, `2.5.0` | the current release, text only |
-| `vision`, `2.5.0-vision` | the current release with the image encoder (`--vision 1`) |
+| `latest`, `2.6.2` | the current release, text only |
+| `vision`, `2.6.2-vision` | the current release with the image encoder (`--vision 1`) |
 
 Earlier releases stay available under their version tags. Each tag below also exists with `-vision` at the end:
 
-- `2.4.0`, `2.3.0`, `2.2.0`, `2.1.0`, `2.0.0`
+- `2.6.0`, `2.5.0`, `2.4.0`, `2.3.0`, `2.2.0`, `2.1.0`, `2.0.0`
 - `1.7.4`, `1.7.3`, `1.7.2`, `1.7.1`, `1.7.0`, `1.6.2`, `1.6.1`, `1.6.0`, `1.5.1`, `1.5.0`
 - `1.3.6`, `1.3.5.9`, `1.3.5.8`, `1.3.5.7`, `1.3.5.6`, `1.3.5`
 - experimental: `1.3.5.5`, `1.3.5.4`, `1.3.5.3`, `1.3.5.2`, `1.3.5.1`

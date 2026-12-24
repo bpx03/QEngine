@@ -26,6 +26,16 @@ from qe_env import env_int, env_str
 IMG_TOKEN = 1 << 30  # engine: ids >= this are image rows (kImgToken)
 
 
+def content_ids(dg, n):
+    """The prompt ids of an image's n rows (>= IMG_TOKEN): row j = word j of shake_256(digest), 30 bits. The engines take
+    image rows by position; these ids only key prefix matching (archive, cached-prefix probes). Each row's id comes from
+    the whole digest, so two different images share their ids only if every row collides; one 30-bit base for all rows
+    (base + j) made any two images with the same 30 bits identical prompts (the second answered from the first's K/V)."""
+    b = hashlib.shake_256(dg).digest(4 * n)
+    m = IMG_TOKEN - 1
+    return [IMG_TOKEN | (int.from_bytes(b[4 * j:4 * j + 4], "little") & m) for j in range(n)]
+
+
 class VisionUnavailable(RuntimeError):
     """[i127-vision-oom] the encoder failed on the device (a CUDA error, e.g. out of memory next to a full expert cache) and
     did not recover: a server-side failure (the server answers HTTP 503), not a bad input."""
@@ -336,10 +346,11 @@ class VisionEncoder:
         patches, grid = self.preprocess(Image.open(io.BytesIO(data)))
         e = self.encode_safe(patches, grid)
         self.cache[dg] = (e, grid)
-        self.cache_bytes += e.numel() * 2
+        self.cache_bytes += e.numel() * e.element_size()
         while self.cache_bytes > self.cache_limit and len(self.cache) > 1:
             old = next(iter(self.cache))
-            self.cache_bytes -= self.cache.pop(old)[0].numel() * 2
+            e0 = self.cache.pop(old)[0]
+            self.cache_bytes -= e0.numel() * e0.element_size()
         return dg, e, grid
 
     # ------------------------------------------------------------------ device failures ([i127-vision-oom])
@@ -501,8 +512,7 @@ class VisionEncoder:
             cur += len(text)
             dg, e, (t, gh, gw) = self.embed(data)
             lh, lw = gh // self.merge, gw // self.merge
-            base = int.from_bytes(dg[:4], "little") & (IMG_TOKEN - 1)
-            out += [IMG_TOKEN | ((base + j) & (IMG_TOKEN - 1)) for j in range(lh * lw)]
+            out += content_ids(dg, lh * lw)
             pos += [(cur, cur + r, cur + c) for r in range(lh) for c in range(lw)]
             cur += max(lh, lw)
             embs.append(e)

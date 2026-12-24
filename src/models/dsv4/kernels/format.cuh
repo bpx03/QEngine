@@ -1,5 +1,5 @@
 // DSV4 kernels: formats: scalar helpers, activation quantizers; also norms / RoPE (by the order).
-// Holds: pow2ceil_f, e4m3_rne, e8m0f, rne_fp4_mag, warp_*, sigmoidf_ etc., k_q_fp8*, k_q_fp4, k_fp8_unpk, k_rms, k_rope.
+// Holds: pow2ceil_f, e4m3_rne, e8m0f, rne_fp4_mag, warp_*, sigmoidf_ etc., k_q_fp8*, k_q_fp4, k_q_fp4_pk, k_fp8_unpk, k_rms, k_rope.
 // Piece of kernels.cuh (R5 split), included in namespace dsv4, first; not standalone.
 // ---------------------------------------------------------------- scalar helpers
 
@@ -84,6 +84,40 @@ __global__ void k_fp8_unpk(const uint8_t* pc, const int8_t* pe, int n, int K, bf
         o[j] = __float2bfloat16(__half2float(__half(h)) * s);
     }
     *(uint4*)(ob + i0) = *(const uint4*)o;
+}
+// [dsv4-kvpack] k_q_fp4's arithmetic (in place on x; the same rounding) into a packed row
+// (format_kvpack.h). ob: packed rows, ob_rb bytes each
+__global__ void k_q_fp4_pk(float* x, int ldx, int n, int K, int blk, int e4m3s, uint8_t* ob, int ob_rb) {
+    int gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    int nb = K / 32;
+    if (gw >= n * nb) return;
+    int r = gw / nb, b = gw % nb;
+    float* p = x + (size_t)r * ldx + b * 32;
+    float v = p[lane];
+    float am = fabsf(v);
+    for (int o = blk / 2; o; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    float s;
+    uint8_t sb = 0;
+    if (e4m3s) {
+        am = fmaxf(am, 6.f * 0.001953125f);
+        __nv_fp8_storage_t qs = __nv_cvt_float_to_fp8(am / 6.0f, __NV_SATFINITE, __NV_E4M3);
+        s = __half2float(__half(__nv_cvt_fp8_to_halfraw(qs, __NV_E4M3)));
+        sb = (uint8_t)qs;
+    } else {
+        am = fmaxf(am, 6.f * 1.1754943508222875e-38f);
+        s = pow2ceil_f(am * (1.f / 6.f));
+        sb = ikpk_scale(s);
+    }
+    float q = fminf(fmaxf(v / s, -6.f), 6.f);
+    float mq = rne_fp4_mag(fabsf(q));
+    float y = (q > 0.f ? 1.f : q < 0.f ? -1.f : 0.f) * mq * s;
+    p[lane] = y;
+    int code = e2m1_code(q, mq);
+    int c2 = __shfl_down_sync(0xffffffffu, code, 1);
+    uint8_t* row = ob + (size_t)r * ob_rb;
+    if ((lane & 1) == 0) row[((size_t)b * 32 + lane) >> 1] = (uint8_t)(code | (c2 << 4));
+    const int per32 = 32 / blk;   // scale byte index within this warp's 32 dims
+    if (lane % blk == 0) row[K / 2 + b * per32 + lane / blk] = sb;
 }
 // q_fp4 per blk (16 or 32) along K, UE8M0 scale (e4m3s = 0) or E4M3 scale (compressed KV); in place on x;
 // optional bf16 copy

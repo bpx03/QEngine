@@ -27,7 +27,7 @@ the `[qflash] parallel mode` line and the `host RAM plan` line are the parts nee
 | 3 cards (tuned) | `server/run.sh 8080 --model <dir>` | the default: every GPU present (`nvidia-smi -L`); on a machine with more cards, `QE_DEVICES=0,1,2` picks three |
 | 2 cards | `QE_DEVICES=0,2 server/run.sh 8080 --model <dir>` | Flash-Next keeps about half of its experts in host RAM; the 27B serves 16 slots, as on 3 cards (`QE_MAX_SEQS=32` for 32) |
 | 1 card (27B only, experimental) | `QE_DEVICES=0 server/run.sh 8080` | since 2.1 the [DFlash2](models/qwen3.8-27b.md#dflash2-block-drafter-27b-on-when-it-fits) drafter with the largest context that fits next to it (166,912 tokens on a 24 GB card); `--max-ctx 204800` gives the whole 204,800 tokens with MTP drafts (`QE_DRAFTER=mtp` too); `QE_MAX_SEQS` takes 1 to 32 (default 16; a slot's state is taken from the KV pool only while it is used, so the max costs no context) |
-| a card also drives a desktop | Flash-Next `FLASH_EC_MARGIN_MB=256,2048,256`; 27B `QE_RESERVE_GB=1.5,3,1.5` | more free VRAM on that card (values in GPU order) |
+| a card also drives a desktop | Flash-Next `FLASH_EC_MARGIN_MB=256,2048,256`; 27B `QE_RESERVE_GB=1.5,3,1.5`; Mistral 5 Nano `QE_RESERVE_GB=0.8,2,0.8` | more free VRAM on that card (values in GPU order) |
 | 4 or more cards (Flash-Next) | `QE_DEVICES=0,1,2,3 server/run.sh 8080 --model <dir>` | exactly 4 equal cards with verified P2P: `tp`, otherwise a pipeline (`pp`); see [4 or more cards](#4-or-more-cards) |
 | long documents, short answers (Flash-Next) | `FLASH_PAR=pp` | pipeline mode: faster long prompts, slower single-stream decode |
 | many long conversations (Flash-Next) | `FLASH_KV=ram FLASH_KV_RAM_TOKENS=4M` | KV cache in host RAM, ~74K tokens per GB |
@@ -70,6 +70,7 @@ How many cards each model runs on:
 | GLM-5.3-Flash | 3 × 24 GB plus about 192 GB of host RAM | tensor parallel |
 | gpt-oss-120B | 3 × 24 GB; compute capability 8.6 (8.9 runs, untested) | all in VRAM |
 | Inkling-2-Mini | 1 × 24 GB, or 2 with GPU P2P; compute capability 8.6 only | all in VRAM |
+| Mistral 5 Nano | 3 × 24 GB, or 2 with the [two-card build](models/mistral-5-nano.md#two-cards) (part of the experts in host RAM), or 4 × 16 GB and more with the [four-card build](models/mistral-5-nano.md#four-cards) (experimental); RTX 3000, 4000 and 5000 series (I test on RTX 3090 only) | tensor parallel, all in VRAM (K/V optionally in host RAM) |
 
 **Smaller cards** (Flash-Next; measured on my 3090s with all but 12 GB or 8 GB of each card taken by another process
 before the start, November 3, 2026; defaults otherwise, 16 conversation slots; c=1 / c=4: greedy decode of 400-token
@@ -156,7 +157,8 @@ x16), with P2P forced off (`QE_P2P=0`) against P2P on (November 1, 2026):
 | 27B prefill, 16K-token prompt | 2.68 | 2.59 | 3.94 |
 
 The 27B's decode speed does not depend on P2P. Without P2P the 27B uses a smaller KV pool (its position-split KV
-layout needs P2P). Inside Docker, P2P works exactly when it works on the host (check the `P2P:` / `[comm]` lines of the
+layout needs P2P). Mistral 5 Nano also works without P2P, with the same text as with it, but slower; the choice at start and
+the settings (`QE_P2P=0`, `QE_COMM`, `QE_DECODE_COMM`) are the 27B's. Inside Docker, P2P works exactly when it works on the host (check the `P2P:` / `[comm]` lines of the
 start-up log).
 
 ## Parallel mode (Flash-Next, `FLASH_PAR`)
@@ -324,7 +326,7 @@ message naming the shortfall, before it pins anything.
 |---|---|
 | host-resident experts (what VRAM cannot hold) | about 12 GB (3 cards), about 31 GB (2 cards) |
 | n-gram embedding table (INT8, pinned) | 51.8 GB (39.0 GB with `FLASH_NGRAM=q6`) |
-| conversation archive (`FLASH_KV_ARCHIVE_GB`) | 48 GB, filled as conversations leave VRAM |
+| conversation archive (`FLASH_KV_ARCHIVE_GB`) | a third of what is left, at least 48 GB where it fits (50.6 GB on 256 GB), filled as conversations leave VRAM |
 | pinned system prompts (`FLASH_PREFIX_GB`) | 8 GB, as agent kinds appear |
 | server process (Python, vision encoder, CUDA) | about 5 GB |
 | `FLASH_KV=ram` (opt-in) | 13.5 GB per 1M tokens of KV, pinned at start; smaller when the host is short (see below) |
@@ -337,7 +339,8 @@ and the desktop: max(8 GB, 8 % of RAM). The rest goes, in this order, to:
 2. the n-gram table. It is pinned when it fits next to an 8 GB minimum archive. Otherwise it is read through the page
    cache (as with `FLASH_NGRAM_PIN=0`, below), and part of the remaining RAM stays free for the page cache to hold
    its rows;
-3. the archive and the pinned system prompts, which get what is left, up to 48 + 8 GB.
+3. the pinned system prompts (up to 8 GB) and the archive: a third of what is left, at least 48 GB where that fits, all
+   that is left on a small machine ([archive size](advanced.md#archive-default)).
 
 With `FLASH_KV=ram` the KV pool in host RAM (`FLASH_KV_RAM_TOKENS`, 13,520 bytes per token, 13.5 GB at the default 1M;
 7,488 bytes and 7.5 GB with `FLASH_KV_BITS=4`) is in the plan as well. It is pinned at start, like the experts and the n-gram table, so these three together must fit
@@ -421,12 +424,13 @@ kernel's OOM killer gets, and it would end the server.
   October 25, 2026). After the load the engine drops the page cache of the weight files (it never reads them again),
   so they don't push the table out of the page cache (`FLASH_WEIGHTS_COLD=0` keeps it). Details:
   [docs/advanced.md](advanced.md#disk-mode-for-the-n-gram-table).
-- The 27B needs much less: its archive defaults to 32 GB (`QE_KV_ARCHIVE_GB`) plus 8 GB of pinned prompts
-  (`QE_PREFIX_GB`), sized the same way. Its defaults fit from 64 GB of RAM.
+- The 27B needs much less (no experts or n-gram table in RAM). Its archive (`QE_KV_ARCHIVE_GB`) is sized the same way,
+  at least 32 GiB where that fits (64.5 GB on 256 GB), plus 8 GiB of pinned prompts (`QE_PREFIX_GB`). It fits from 64 GB
+  of RAM.
 
 ## Operating system
 
 Linux (developed on Fedora 44) and 64-bit Windows. On Windows the installer ([Windows](windows.md)) covers
-Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B; DeepSeek-V4.1-Flash, GLM-5.3-Flash, gpt-oss-120B and
+Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and Mistral 5 Nano; DeepSeek-V4.1-Flash, GLM-5.3-Flash, gpt-oss-120B and
 Inkling-2-Mini are Linux only. **Docker Desktop / WSL2 is untested**: WSL2 has no GPU P2P and limits pinned host
 memory, which the archive and Flash-Next's host-resident parts rely on.

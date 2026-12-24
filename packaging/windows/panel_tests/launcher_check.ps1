@@ -88,6 +88,44 @@ foreach ($c in $cases) {
 }
 Remove-Item Env:QE_GPU_NAMES, Env:QE_NVIDIA_SMI
 
+Write-Host "== launcher: config for 3 cards with a display card, Mistral 5 (params.json + tekken.json)"
+$env:QE_NVIDIA_SMI = New-FakeSmi "smi-3x" "$sep`n| NVIDIA-SMI 610.88   KMD Version: 610.88   CUDA UMD Version: 13.4 |`n$sep" (@(
+    "00000000:41:00.0, NVIDIA GeForce RTX 3090, 24576, Disabled, 610.88", "00000000:81:00.0, NVIDIA GeForce RTX 3090, 24576, Enabled, 610.88",
+    "00000000:82:00.0, NVIDIA GeForce RTX 3090, 24576, Disabled, 610.88") -join "`n")
+$mdir = Join-Path $Work "models"
+$m5 = Join-Path $mdir "Mistral-5-Nano"
+New-Item -ItemType Directory -Force -Path $m5 | Out-Null
+Set-Content -LiteralPath (Join-Path $m5 "params.json") -Value "{}"
+$out = (& pwsh -NoProfile -File $launcher config -ModelsDir $mdir -Listen "127.0.0.1:19293" 2>&1 6>&1 | Out-String)
+Check ($out -match "Mistral 5 Nano: not found") "params.json alone is not the model"
+Set-Content -LiteralPath (Join-Path $m5 "tekken.json") -Value "{}"
+$cfgFile = Join-Path $env:LOCALAPPDATA "QEngine/config.yaml"
+function Get-Profile([string]$name) {   # the lines of one profile of the generated config
+    $t = Get-Content -LiteralPath $cfgFile -Raw
+    if ($t -match "(?ms)^  $([regex]::Escape($name)):\r?\n(.*?)(?=^  \S|\z)") { return $Matches[1] }
+    return ""
+}
+$out = (& pwsh -NoProfile -File $launcher config 2>&1 6>&1 | Out-String)
+$p2 = Get-Profile "qe-m5-2c-262k"
+Check ($out -match "\[ok\]\s+Mistral 5 Nano:") "params.json + tekken.json: the model is found"
+Check ($p2 -match 'CUDA_VISIBLE_DEVICES=0,2"' -and $p2 -match 'build/qmistral5_2\.dll"' -and $p2 -match 'Mistral-5-Nano"' -and (Get-Profile "qe-m5-3c-262k") -eq "") "2 cards: GPU 0,2 with the 2-card DLL, no 3-card profile without the opt-in"
+& pwsh -NoProfile -File $launcher config -AllowDisplayCard -MaxConversations 4 -Quiet | Out-Null
+$p3 = Get-Profile "qe-m5-3c-262k"
+Check ($p3 -match 'CUDA_VISIBLE_DEVICES=0,1,2"' -and $p3 -match 'build/qmistral5\.dll"' -and $p3 -match 'QE_RESERVE_GB=0\.8,1\.5,0\.8"' -and $p3 -match 'M5_SLOTS=4"') "3 cards with the display card: 1.5 GB kept free on it, M5_SLOTS from the settings"
+$p1m = Get-Profile "qe-m5-3c-1m"
+Check ($p1m -match 'max-ctx 1M' -and $p1m -match '"M5_KV=ram"' -and $p1m -match 'QE_RESERVE_GB=0\.8,1\.5,0\.8"' -and $p1m -match 'build/qmistral5\.dll"' -and -not ($p3 -match 'M5_KV=')) "3 cards, 1M: K/V rows in host RAM, the same reserve; the 262K profile keeps them in VRAM"
+Check ((Get-Profile "qe-m5-4c-262k") -eq "") "3 cards: no 4-card profile"
+$env:QE_NVIDIA_SMI = New-FakeSmi "smi-4x" "$sep`n| NVIDIA-SMI 610.88   KMD Version: 610.88   CUDA UMD Version: 13.4 |`n$sep" (@(
+    "00000000:41:00.0, NVIDIA GeForce RTX 5080, 16303, Disabled, 610.88", "00000000:42:00.0, NVIDIA GeForce RTX 5080, 16303, Enabled, 610.88",
+    "00000000:43:00.0, NVIDIA GeForce RTX 5080, 16303, Disabled, 610.88", "00000000:44:00.0, NVIDIA GeForce RTX 5080, 16303, Disabled, 610.88") -join "`n")
+& pwsh -NoProfile -File $launcher config -AllowDisplayCard -Quiet | Out-Null
+$p4 = Get-Profile "qe-m5-4c-262k"
+Check ($p4 -match 'CUDA_VISIBLE_DEVICES=0,1,2,3"' -and $p4 -match '--devices 0,1,2,3' -and $p4 -match 'build/qmistral5_4\.dll"' -and $p4 -match 'QE_RESERVE_GB=0\.8,1\.5,0\.8,0\.8"') "4 cards with the display card: the 4-card DLL on all four, 1.5 GB kept free on the display card"
+Check ((Get-Profile "qe-m5-3c-262k") -match 'CUDA_VISIBLE_DEVICES=0,2,3"') "4 cards, one with the display: the 3-card profile takes the other three"
+& pwsh -NoProfile -File $launcher config -NoDisplayCard -Quiet | Out-Null
+Check ((Get-Profile "qe-m5-4c-262k") -eq "") "4 cards without the opt-in: no 4-card profile"
+Remove-Item Env:QE_NVIDIA_SMI
+
 Write-Host "== launcher: RAM warning with 1.5 GB of slack"
 $tok = $null; $err = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $launcher).Path, [ref]$tok, [ref]$err)

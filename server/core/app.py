@@ -165,6 +165,8 @@ def main():
         pass
     elif getattr(args.profile, "is_glimmer", False):  # Muse Glimmer 1.5: sharded fractional_q4 checkpoint, no 27B assets
         pass
+    elif getattr(args.profile, "is_mistral5", False):  # Mistral 5: the vendor's checkpoint, no assets
+        pass
     elif args.profile.is_gptoss:  # [srv-gptoss] gpt-oss: its own MXFP4 checkpoint (the engine checks it), no assets
         # [gptoss-rel1] features the gpt-oss engine does not offer in the server (1.5): said at the start, never a stop
         if env_str("GPTOSS_DFLASH"):  # (blocker 18) the server never drafts with it: loading it would only cost pool rows

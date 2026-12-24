@@ -10,6 +10,10 @@
 #   claude-local 27 | 27-xhigh | 27-off | 27-effort        Qwen3.8-27B, 1 card, 4 conversations, context 121K
 #   claude-local 27-2c | 27-2c-xhigh | ...                 Qwen3.8-27B, 2 cards, context 262K
 #   claude-local 27-3c | 27-3c-xhigh | ...                 Qwen3.8-27B, 3 cards, context 262K
+#   claude-local m5-3c | m5-3c-xhigh | ...                 Mistral 5 Nano, 3 cards, context 262K (off = low, xhigh = max)
+#   claude-local m5-1m | m5-1m-xhigh | ...                 Mistral 5 Nano, 3 cards, K/V rows in host RAM, context 1M
+#   claude-local m5-2c | m5-2c-xhigh | ...                 Mistral 5 Nano, 2 cards, context 262K
+#   claude-local m5-4c | m5-4c-xhigh | ...                 Mistral 5 Nano, 4 cards from 16 GB, context 262K
 #   claude-local low -p "prompt" [other claude args]       (a profile first, then Claude Code's own arguments)
 # In the session, /model switches the thinking level without restarting the server:
 #   Opus (and Fable) = effort from /model's effort setting, Sonnet = thinking low, Haiku = thinking off.
@@ -37,11 +41,15 @@ $servers = @{
     "27"    = @{ base = "qe-27b";    ctx = 121856;  tag = "120k"; desc = "Qwen3.8-27B, 1 card, 4 conversations, context 121K" }
     "27-2c" = @{ base = "qe-27b-2c"; ctx = 262144;  tag = "262k"; desc = "Qwen3.8-27B, 2 cards, context 262K" }
     "27-3c" = @{ base = "qe-27b-3c"; ctx = 262144;  tag = "262k"; desc = "Qwen3.8-27B, 3 cards, context 262K" }
+    "m5-3c" = @{ base = "qe-m5-3c";  ctx = 262144;  tag = "262k"; desc = "Mistral 5 Nano, 3 cards, context 262K" }
+    "m5-1m" = @{ base = "qe-m5-3c";  ctx = 1048576; tag = "1m";   desc = "Mistral 5 Nano, 3 cards, K/V rows in host RAM, context 1M" }
+    "m5-2c" = @{ base = "qe-m5-2c";  ctx = 262144;  tag = "262k"; desc = "Mistral 5 Nano, 2 cards, context 262K" }
+    "m5-4c" = @{ base = "qe-m5-4c";  ctx = 262144;  tag = "262k"; desc = "Mistral 5 Nano, 4 cards from 16 GB, context 262K" }
 }
 $modes = @("low", "xhigh", "off", "effort")
 function Parse-Profile([string]$p) {
     $p = $p.ToLower()
-    foreach ($s in "2c", "1m", "rep", "fn2", "fn3", "27-2c", "27-3c", "27") {
+    foreach ($s in "2c", "1m", "rep", "fn2", "fn3", "27-2c", "27-3c", "27", "m5-3c", "m5-1m", "m5-2c", "m5-4c") {
         if ($p -eq $s) { return @($s, "low") }
         foreach ($m in $modes) { if ($p -eq "$s-$m") { return @($s, $m) } }
     }
@@ -64,7 +72,7 @@ $prof = $null
 if ($rest.Count -gt 0) { $prof = Parse-Profile ([string]$rest[0]); if ($prof) { $rest = @($rest | Select-Object -Skip 1) } }
 if (-not $prof) {
     $printMode = ($rest -contains "-p") -or ($rest -contains "--print")
-    $menu = @(foreach ($k in "", "2c", "1m", "rep", "fn2", "fn3", "27", "27-2c", "27-3c") {
+    $menu = @(foreach ($k in "", "2c", "1m", "rep", "fn2", "fn3", "27", "27-2c", "27-3c", "m5-3c", "m5-1m", "m5-2c", "m5-4c") {
         if (Has $k) { foreach ($m in "low", "xhigh", "off") { , @($k, $m) } }
     })
     if (-not $menu.Count) { Write-Error "llama-swap lists none of the QEngine profiles (run qengine config)"; exit 1 }

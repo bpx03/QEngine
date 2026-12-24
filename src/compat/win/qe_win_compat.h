@@ -46,6 +46,7 @@ typedef long long off_t;
 #include <atomic>
 #include <type_traits>
 #include <fstream>  // (before the open() macro below: basic_filebuf::open and the streams keep their names)
+#include <filesystem>  // (before the rename() macro below: std::filesystem::rename has more overloads; Mistral 5 uses it)
 #endif
 
 typedef long long ssize_t;
@@ -64,6 +65,8 @@ typedef int mode_t_qe;
 #if !defined(__CUDA_ARCH__)
 #include <immintrin.h>
 #define __builtin_ia32_pause() _mm_pause()
+#define __builtin_ctz(x) ((int)_tzcnt_u32(x))
+#define __builtin_popcount(x) ((int)__popcnt(x))
 #else  // (the device pass parses host functions too)
 #define __builtin_ia32_pause() ((void)0)
 #endif
@@ -122,6 +125,7 @@ template <class T, class U> inline std::remove_cv_t<T> qe_atomic_add_fetch(T* p,
 // ---- signals: the UCRT has signal() for SIGINT/ILL/FPE/SEGV/TERM/ABRT only; the engine's sigaction() crash handlers
 // (native backtraces) are not installed on Windows: a no-op that reports success
 #include <signal.h>
+#undef NSIG  // (a name of the Mistral 5 engine; no engine uses the CRT's)
 #define SIGKILL 9
 #define SIGBUS 7
 #define SIGPIPE 13
@@ -227,7 +231,7 @@ void qe_win_mem_diag(char* buf, size_t n);
 #endif
 #define ftruncate ftruncate_qe
 #define gettid gettid_qe
-// (function-like, after <stdio.h> / <io.h>: their declarations stay; <filesystem> would clash, no Windows TU uses it)
+// (function-like, after <stdio.h> / <io.h> / <filesystem>: their declarations stay)
 #define rename(a, b) qe_rename(a, b)
 #define unlink(p) qe_unlink(p)
 // (variadic: open(path, flags) and open(path, flags, mode); a member named open() (SafeTensors) is renamed consistently

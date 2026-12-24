@@ -58,6 +58,7 @@ class DsmlFormat(ChatFormat):
     Parser = DsmlParser
     CALL_TAGS = ("<｜DSML｜ invoke", "</｜DSML｜ invoke>")  # (a block's calls close one by one)
     CALL_TEXT = True
+    REPLY_TAGS = ("<think>", "</think>", "｜DSML｜", "<｜end▁of▁sentence｜>")
     VALUE_TAGS = ("<｜DSML｜ parameter", "</｜DSML｜ parameter>")
     CALL_ENDS = ()  # (stop strings never match inside a block: Job.dsml_spans)
 

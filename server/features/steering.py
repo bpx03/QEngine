@@ -118,8 +118,12 @@ def resolve_steering(info, body):
         raise ValueError('unknown steering vector "%s"; loaded: %s%s' % (name, ", ".join(names) or "(none)", _dropped_note(info, name)))
     v = vecs[names.index(name)]
     scale = st.get("scale", 1.0)
-    if isinstance(scale, bool) or not isinstance(scale, (int, float)) or scale != scale or abs(scale) == float("inf"):
-        raise ValueError('"steering.scale" must be a finite number')
+    try:  # as the engine gets it, in fp32: 1e39 is infinite there, and 10 ** 400 is no float at all
+        f = ctypes.c_float(float("nan") if isinstance(scale, bool) or not isinstance(scale, (int, float)) else float(scale)).value
+    except OverflowError:
+        f = float("inf")
+    if f != f or abs(f) == float("inf"):
+        raise ValueError('"steering.scale" must be a finite number (32-bit float)')
     mode = st.get("mode")
     if mode is None:
         mi = -1

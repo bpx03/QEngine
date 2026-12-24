@@ -79,12 +79,23 @@ from 455 to 580 tok/s on 3 cards and from 233 to 332 tok/s on 2 cards (October 3
 because short-request throughput is about 12 % lower (the indexer keys and block cache take VRAM from the experts).
 Details: [docs/advanced.md](../advanced.md#kv-cache-in-host-ram-flash-next).
 
+**Draft count on another card class.** Flash-Next has no drafter cost table to calibrate: the number of MTP drafts per
+step follows the draft head's confidence, with `FLASH_MTP_CONF_KMIN` (`3`), `FLASH_MTP_TAU` (`0.60`) and
+`FLASH_MTP_CONF_KMAX` (`5`), and that trio is the thing to sweep when a verify row costs differently on your cards.
+Keep the prompt set fixed, sweep the three (or set `FLASH_MTP_CONF=0` and sweep the fixed count with `--mtp-k`), and
+keep the best. For a fixed count or a `FLASH_MTP_CONF_KMIN` above 3, raise both `--mtp-k` and its cap `FLASH_MTP_K`
+(default `3`) to that number; otherwise every step stays at 3 drafts. Greedy text can move at near-ties because the
+verify width changes. `FLASH_CARD_CAL` is not a drafter table: it
+measures each card's speed at start-up (the `cards:` line) and feeds the pipeline split and the `FLASH_PAR=auto` pick,
+which is what heterogeneous cards need.
+
 ## Settings
 
 | setting | default | what it does |
 |---|---|---|
 | `FLASH_PAR` | `auto` | `auto`, `tp`, `pp`, `pptp` (experimental), `pp_prefill` (pipelined prefill, `tp` decode; 58 GB or more per card); see [Parallel mode](../hardware.md#parallel-mode-flash-next-flash_par) |
 | `FLASH_PAR_AUTO_P` | `8192` | prompt length `auto` weighs; `32768` favours long-prompt work |
+| `FLASH_CARD_CAL` | `1` | per-card speed calibration at start-up (the `cards:` line): feeds the pipeline split and the `FLASH_PAR=auto` pick on heterogeneous cards; `0` off |
 | `QE_COMM` (or `FLASH_COMM`) | `auto` | prefill transfer path: `auto`, `p2p`, `ce`, `host` (also `pull` / `push`) |
 | `QE_DECODE_COMM` | `auto` | decode collectives: `auto` (timed on real decode steps at start-up, cached; keeps P2P or the host path per mode), `remeasure`, `p2p` (SM stores into the peers), `host` (the no-peer host path, the `QE_P2P=0` kernels, with peer access kept for prefill); also for the 27B |
 | `QE_COMM_CACHE` | `1` | start-up cache of the link probe and decode calibration: `0` off, `refresh` measure again |
@@ -98,7 +109,7 @@ Details: [docs/advanced.md](../advanced.md#kv-cache-in-host-ram-flash-next).
 | `FLASH_KV` | `vram` | `ram`: KV cache in pinned host RAM |
 | `FLASH_KV_RAM_TOKENS` | `1M` | with `FLASH_KV=ram`: KV tokens of all conversations together (`K` / `M` / `G`); the host-RAM plan lowers it when the host is short (at least one window) |
 | `QE_KV_BITS` (or `FLASH_KV_BITS`) | `8` | `4`: 4-bit KV cache (opt-in, not lossless against FP8): 7,488 instead of 13,520 bytes per token, about 1.8x the tokens with `FLASH_KV=ram`; see [Host memory](../hardware.md#host-memory-flash-next) |
-| `QE_KV_ARCHIVE_GB` (or `FLASH_KV_ARCHIVE_GB`) | `48` (less on smaller machines) | host-RAM archive of conversations; `0` = off, which on Flash-Next also turns off the pinned prompts and prefix reuse across slots, with `FLASH_KV=ram` too; a set value wins over the [host-RAM plan](../hardware.md#host-memory-flash-next). The archive's memory is pinned in the background, 1 GB at a time, only while the engine is idle and the host has at least 8 GB to spare above `QE_MEM_MARGIN_GB` (never next to a running step: [#32](https://github.com/bpx03/QEngine/issues/32)); a registration slower than 1 s, which is a sign of host memory pressure, pauses pinning for 30 s, and the pause doubles each time it repeats, up to 8 min. Until the pool has grown, new archive copies use plain memory (slower copies, same result) |
+| `QE_KV_ARCHIVE_GB` (or `FLASH_KV_ARCHIVE_GB`) | by host RAM: at least `48` where it fits (50.6 GB on 256 GB; [archive size](../advanced.md#archive-default)) | host-RAM archive of conversations; `0` = off, which on Flash-Next also turns off the pinned prompts and prefix reuse across slots, with `FLASH_KV=ram` too; a set value wins over the [host-RAM plan](../hardware.md#host-memory-flash-next). The archive's memory is pinned in the background, 1 GB at a time, only while the engine is idle and the host has at least 8 GB to spare above `QE_MEM_MARGIN_GB` (never next to a running step: [#32](https://github.com/bpx03/QEngine/issues/32)); a registration slower than 1 s, which is a sign of host memory pressure, pauses pinning for 30 s, and the pause doubles each time it repeats, up to 8 min. Until the pool has grown, new archive copies use plain memory (slower copies, same result) |
 | `FLASH_PREFIX_GB` | `8` (less on smaller machines) | host RAM for pinned system prompts; `0` = off |
 | `FLASH_NGRAM_PIN` | set by the host-RAM plan (`1` when it fits) | `1`: pin the n-gram table; `0`: read it through the page cache |
 | `FLASH_WEIGHTS_COLD` | `1` | after the load, drop the page cache of the model files the engine no longer reads (all but the n-gram table in page-cache mode); `0` = keep it, and also turns off the load-time drop (`QE_LOAD_DROP`) |
@@ -151,7 +162,7 @@ one run per point). Median / 95th percentile time to first token, total output:
 At 32 and 64 agents the 16 decode seats are full. Without parking a prompt got a seat only when a reply ended; now
 it is prefilled on one of four seats kept for prompts, sends its first token and waits parked in host memory (greedy
 replies resume bit-identical). At 64 parked replies may hold up to 3/4 of the host archive (`FLASH_KV_ARCHIVE_GB`,
-48 GB): past that a reply waits for a seat as before, so a larger archive parks more. Since 2.5, 3 cards
+48 GB in that run): past that a reply waits for a seat as before, so a larger archive parks more. Since 2.5, 3 cards
 start with 32 seats (`FLASH_MAX_SEQS`) that decode in one batched launch: 32 concurrent requests 1,331 instead of
 1,119 tok/s total.
 

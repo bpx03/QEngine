@@ -9,9 +9,10 @@ import time
 from core.runtime import ROOT
 from core.scheduler import PARK_RESERVE, PARK_RESERVE_MULTI, PAUSE_WAIT
 from features import loop_guard
+from features import think_budget
 from features.think_budget import BudgetMap
 import formats
-from model_profile import Profile, common_settings, ignored_settings
+from model_profile import MODEL_NAMES, Profile, common_settings, ignored_settings
 from qe_env import env_float, env_int, env_str
 
 
@@ -113,13 +114,13 @@ def resolve_model_args(args):
         if args.stats_file == STATS_DEFAULT:
             args.stats_file = d["stats_file"]
     args.ink_lines = []
-    if d.get("max_ctx") == "model":  # [ink-ctx-cap] Inkling: the model's limit (capped at the KV pool)
+    if d.get("max_ctx") in ("model", "cap"):  # [ink-ctx-cap] Inkling: the model's limit (capped at the KV pool); cap: only a larger --max-ctx is cut to it
         mx = model_ctx_limit(prof.max_position)
-        if not getattr(args, "max_ctx_given", True):
+        if d["max_ctx"] == "model" and not getattr(args, "max_ctx_given", True):
             args.max_ctx = mx or args.max_ctx
             args.max_ctx_model = True  # (review L1: the start-up context line says nothing is "lowered")
         elif mx and args.max_ctx > mx:  # (review L2)
-            args.ink_lines.append(f"[settings] --max-ctx {args.max_ctx} is above what Inkling-2-Mini serves: "
+            args.ink_lines.append(f"[settings] --max-ctx {args.max_ctx} is above what {MODEL_NAMES[prof.family]} serves: "
                                   f"capped at its {mx:,} tokens (and the KV pool)")
             args.max_ctx = mx
     if getattr(args, "prefill_turns", "auto") == "auto":
@@ -128,6 +129,12 @@ def resolve_model_args(args):
         args.served_name = d["served_name"]
     if args.mtp_k is None:
         args.mtp_k = d["mtp_k"]
+    # [loop-guards-def] the loop guards' defaults come from the profile: on for the Qwen4 family only (user 2026-12-21: only
+    # Qwen4 ever looped), off for every other model; a set --loop-guard-turns / QE_LOOP_GUARD_TURNS / QE_THINK_LOOP_GUARD wins
+    if getattr(args, "loop_guard_turns", 0) is None:
+        args.loop_guard_turns = d.get("loop_guard_turns", 0)
+    tg = env_int("QE_THINK_LOOP_GUARD", None)
+    think_budget.CYCLE_GUARD = bool(d.get("think_loop_guard", False)) if tg is None else tg != 0
     if prof.family == "inkling":  # [ink-ctx-dev] review H1 / M1 / M2 / L4 / L5
         try:
             args.devices, lines = inkling_devices(args.devices if "devices" in getattr(args, "given", {}) else None, os.environ)
@@ -151,15 +158,21 @@ def resolve_model_args(args):
         args.prefill_chunk_idle = d.get("prefill_chunk_idle", 0)
     args.prefill_chunk_auto = args.prefill_chunk is None
     if args.prefill_chunk is None:
-        args.prefill_chunk = 2048
+        args.prefill_chunk = d.get("prefill_chunk", 2048)
     for k in ("drop_empty_turns", "merge_system"):
         v = getattr(args, k)
         setattr(args, k, bool(d[k]) if v is None else bool(v))
     if not args.engine_lib and not env_str("QE_LIB"):
-        lib = os.path.join(ROOT, d["lib"])
+        cards = len([x for x in args.devices.split(",") if x.strip()])
+        own = d.get("libs", {}).get(cards)   # Mistral 5 on two or four cards: a build of its own
+        if d.get("libs") and not own and cards != 3:
+            sys.exit(f"Mistral 5 Nano runs on 2, 3 or 4 cards; --devices {args.devices} lists {cards} (QE_DEVICES, for example 0,1,2)")
+        lib = os.path.join(ROOT, own or d["lib"])
         if not os.path.exists(lib) and prof.family == "inkling":
             sys.exit(f"Inkling engine library not built: {lib} is missing (run OUT={os.path.normpath(os.path.dirname(lib))} "
                      f"{os.path.normpath(os.path.join(ROOT, 'src', 'models', 'inkling', 'build.sh'))})")
+        if not os.path.exists(lib) and prof.family == "mistral5":
+            sys.exit(f"Mistral 5 engine library not built: {lib} is missing (run {f'NG={cards} ' if own else ''}src/models/mistral5/build.sh)")
         if not os.path.exists(lib) and prof.family == "gptoss":
             # [gptoss-rel1-lib] the 27B library cannot run this model: stop with the reason instead of a later failure
             sys.exit(f"gpt-oss engine library not built: {lib} is missing (run src/models/gptoss/build.sh)")
@@ -443,11 +456,11 @@ def parse_args(argv=None):
                     help="JSON file {token id: bias} in the form of the OpenAI logit_bias field (-100 bans, 100 forces): the "
                          "default of every request, on both APIs; a request's logit_bias overrides it token by token; "
                          "env QE_LOGIT_BIAS_FILE")
-    ap.add_argument("--loop-guard-turns", type=int, default=env_int("QE_LOOP_GUARD_TURNS", 3),
+    ap.add_argument("--loop-guard-turns", type=int, default=env_int("QE_LOOP_GUARD_TURNS", None),
                     help="cross-turn loop guard: after N turns that repeat earlier (reply, tool result) turns of a "
                          "conversation the next turn runs with --loop-guard-penalty on the repeated reply's tokens "
-                         "and no lookup drafts, again at 2N and 4N turns, then every 24 turns (0 = off, else 2 to 24); "
-                         "env QE_LOOP_GUARD_TURNS")
+                         "and no lookup drafts, again at 2N and 4N turns, then every 24 turns (0 = off, else 2 to 24; "
+                         "default: 3 on Qwen4-35B-A3B, 0 on the other models); env QE_LOOP_GUARD_TURNS")
     ap.add_argument("--loop-guard-penalty", type=float,
                     default=env_float("QE_LOOP_GUARD_PENALTY", 1.5),
                     help="presence penalty of a guarded turn (2.0 from 2N repeated turns); env QE_LOOP_GUARD_PENALTY")
@@ -496,14 +509,14 @@ def parse_args(argv=None):
     # (argparse also takes an unambiguous abbreviation: --max-c, --max-ct; review shared_server L9)
     args.max_ctx_given = any((lambda k: k.startswith("--max-c") and "--max-ctx".startswith(k))(x.split("=", 1)[0])
                              for x in (argv or sys.argv[1:]))
-    if args.loop_guard_turns > 0 and not 2 <= args.loop_guard_turns <= loop_guard.WINDOW:
+    if args.loop_guard_turns is not None and args.loop_guard_turns > 0 and not 2 <= args.loop_guard_turns <= loop_guard.WINDOW:
         # 1 flags every reply with a call (a reply that repeats nothing is a stretch of one), above the window nothing
         # ever fires (review 2 L7). The flag is refused; the env value warns and keeps the default (as qe_env does)
         if any(x == "--loop-guard-turns" or x.startswith("--loop-guard-turns=") for x in (argv or sys.argv[1:])):
             ap.error(f"--loop-guard-turns {args.loop_guard_turns}: 0 (off) or 2 to {loop_guard.WINDOW}")
         print(f"[env] warning: QE_LOOP_GUARD_TURNS={args.loop_guard_turns} is not 0 (off) or 2 to {loop_guard.WINDOW}, "
-              f"using the default 3", file=sys.stderr, flush=True)
-        args.loop_guard_turns = 3
+              f"using the model's default", file=sys.stderr, flush=True)
+        args.loop_guard_turns = None  # (resolve_model_args: the profile's default)
     if args.logit_bias_file:  # [logit-bias] absolute (replica workers run in another directory: replica.worker_argv)
         args.logit_bias_file = os.path.abspath(os.path.expanduser(args.logit_bias_file))
     if args.main_bonus is not None:  # (review M2: old command lines keep starting)

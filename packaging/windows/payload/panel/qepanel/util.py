@@ -11,6 +11,9 @@ import sys
 import threading
 
 IS_WIN = os.name == "nt"
+# the user's registry (the installed QEngine's models folder, the start-up entry); QE_PANEL_NO_REGISTRY=1 (the panel tests):
+# never read or written, so a test run on a machine with QEngine installed does not change its settings
+USE_REG = IS_WIN and os.environ.get("QE_PANEL_NO_REGISTRY") != "1"
 PANEL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))      # .../panel
 STATIC_DIR = os.path.join(PANEL_DIR, "static")
 ROOT = os.environ.get("QE_PANEL_ROOT") or os.path.dirname(PANEL_DIR)        # the install folder
@@ -105,7 +108,7 @@ def settings_path():
 
 def _registry_models_dir():
     """The models folder the installer asked for (HKCU\\Software\\QEngine ModelsDir), or ''."""
-    if not IS_WIN:
+    if not USE_REG:
         return ""
     try:
         import winreg
@@ -116,7 +119,7 @@ def _registry_models_dir():
 
 
 def _registry(name):
-    if not IS_WIN:
+    if not USE_REG:
         return ""
     try:
         import winreg
@@ -127,7 +130,7 @@ def _registry(name):
 
 
 def _write_registry(name, value):
-    if not IS_WIN:
+    if not USE_REG:
         return
     try:
         import winreg
@@ -216,7 +219,7 @@ def swap_base(s):
 
 def set_start_with_windows(on, command):
     """HKCU Run entry 'QEngine panel' (no admin). Returns (ok, message)."""
-    if not IS_WIN:
+    if not USE_REG:
         return False, "Starting with the system is only available on Windows."
     try:
         import winreg

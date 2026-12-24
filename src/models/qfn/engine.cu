@@ -8,7 +8,7 @@
 #include "engine.h"
 #include "exchange_pp_plan.h"
 #include "../../common/kv_slots.h"
-#include "drafter_lookup.h"
+#include "../../common/drafter_lookup.h"
 #include <cuda.h>
 #include <cudaTypedefs.h>
 #include <cerrno>

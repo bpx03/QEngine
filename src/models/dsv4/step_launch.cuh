@@ -12,6 +12,25 @@ static void q_fp4(cudaStream_t s, float* x, int ldx, int n, int K, int blk, int 
     size_t warps = (size_t)n * (K / 32);
     k_q_fp4<<<cdiv(warps * 32, 256), 256, 0, s>>>(x, ldx, n, K, blk, e4, ob, ldb);
 }
+// [dsv4-kvpack] the packed writer (k_q_fp4_pk)
+static void q_fp4_pk(cudaStream_t s, float* x, int ldx, int n, int K, int blk, int e4, uint8_t* ob, int ob_rb) {
+    size_t warps = (size_t)n * (K / 32);
+    k_q_fp4_pk<<<cdiv(warps * 32, 256), 256, 0, s>>>(x, ldx, n, K, blk, e4, ob, ob_rb);
+}
+// [dsv4-kvpack] the kernels that read the compressed rows, in the form the pool holds (launches and function attributes)
+static const auto KR_attn_o = E_kvpk ? k_attn_o<true> : k_attn_o<false>;
+static const auto KR_attn = E_kvpk ? k_attn<true> : k_attn<false>;
+static const auto KR_attn_s = E_kvpk ? k_attn_s<true> : k_attn_s<false>;
+static const auto KR_attn_tc = E_kvpk ? k_attn_tc<true> : k_attn_tc<false>;
+static const auto KR_attn_tc2 = E_kvpk ? k_attn_tc2<true> : k_attn_tc2<false>;
+static const auto KR_attn_tc3_16 = E_kvpk ? k_attn_tc3<1, 16, true> : k_attn_tc3<1, 16, false>;
+static const auto KR_attn_tc3_24 = E_kvpk ? k_attn_tc3<2, 24, true> : k_attn_tc3<2, 24, false>;
+static const auto KR_attn_tc5_16 = E_kvpk ? k_attn_tc5<16, true> : k_attn_tc5<16, false>;
+static const auto KR_attn_tc5_24 = E_kvpk ? k_attn_tc5<24, true> : k_attn_tc5<24, false>;
+static const auto KR_idx_score = E_kvpk ? k_idx_score<true> : k_idx_score<false>;
+static const auto KR_idx_sr_all = E_kvpk ? k_idx_sr<false, true> : k_idx_sr<false, false>;
+static const auto KR_idx_sr_cand = E_kvpk ? k_idx_sr<true, true> : k_idx_sr<true, false>;
+static const auto KR_idx_pf = E_kvpk ? k_idx_pf<true> : k_idx_pf<false>;
 static void rms(cudaStream_t s, const float* x, int ldx, const float* w, float* y, int ldy, int n, int K) {
     if (n > 0) k_rms<<<n, 256, 0, s>>>(x, ldx, w, y, ldy, K);
 }

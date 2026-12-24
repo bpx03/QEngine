@@ -216,7 +216,8 @@ jobs:
             docker run --rm --entrypoint bash "$IMG:$t" -c '
               set -e; n=0
               for f in build/libqengine.so build/libqflash.so build/libqflash_q35.so build/libqglm.so \
-                       build_dsv4/libqdsv4.so build_gptoss/libqgptoss.so build_srv/libqinkling.so; do
+                       build_dsv4/libqdsv4.so build_gptoss/libqgptoss.so build_srv/libqinkling.so \
+                       build_mistral5/libqmistral5.so build_mistral5_2/libqmistral5.so build_mistral5_4/libqmistral5.so; do
                 [ -f "$f" ] || { echo "missing $f"; exit 1; }
                 m=$(ldd "$f" | grep "not found" | grep -v -E "libcuda\.so\.1|libnvidia-ml" || true)
                 [ -z "$m" ] || { echo "$f: $m"; exit 1; }; n=$((n+1))
@@ -329,11 +330,21 @@ jobs:
         run: |
           set -euo pipefail
           echo "$TOKEN" | docker login ghcr.io -u "$GH_ACTOR" --password-stdin
-          docker push "$IMG:$V"
-          docker push "$IMG:$V-vision"
+          # ghcr.io now and then answers "unknown blob" after every layer was pushed (2.6.0, 2.6.1): try again, the layers
+          # that are there are skipped. Before, that one answer failed the job and everything was built again
+          push() {
+            local i
+            for i in 1 2 3 4 5; do
+              docker push "$1" && return 0
+              [ "$i" = 5 ] || { echo "::warning::push of $1 failed (try $i of 5)"; sleep $((i * 20)); }
+            done
+            echo "::error::push of $1 failed 5 times"; return 1
+          }
+          push "$IMG:$V"
+          push "$IMG:$V-vision"
           if [ "$MOVE" = true ]; then
-            docker tag "$IMG:$V" "$IMG:latest" && docker push "$IMG:latest"
-            docker tag "$IMG:$V-vision" "$IMG:vision" && docker push "$IMG:vision"
+            docker tag "$IMG:$V" "$IMG:latest"; push "$IMG:latest"
+            docker tag "$IMG:$V-vision" "$IMG:vision"; push "$IMG:vision"
           else
             echo "latest / vision not moved (pre-release, or not a release tag)"
           fi

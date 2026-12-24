@@ -55,7 +55,8 @@ APPROACH = 32
 # step as before. 0: the close is always planned here with masks and drafts (qe_constrain), as before. Not with a
 # tool_choice constraint or logprobs on the reply (those keep the constrained path)
 FORCE_ENGINE = env_int("QE_FORCED_CLOSE_BATCH", 1) != 0
-# [think-cycle-guard] QE_THINK_LOOP_GUARD (default 1; 0 = off): a reply whose thinking falls into a short token cycle
+# [think-cycle-guard] QE_THINK_LOOP_GUARD (1 = on, 0 = off; unset: the model profile decides at start, core/args.py [loop-guards-def]:
+# on for the Qwen4 family only): a reply whose thinking falls into a short token cycle
 # (CycleGuard) gets the same forced close as a budget, so it answers instead of repeating to max_tokens
 CYCLE_GUARD = env_int("QE_THINK_LOOP_GUARD", 1) != 0
 CYCLE_MAX = 3      # longest cycle in tokens
@@ -255,6 +256,9 @@ HARMONY_RULES = EffortRules("harmony (gpt-oss)", ("low", "medium", "high"), "med
 # the same) and off to enable_thinking=false before rendering
 QWEN4_RULES = EffortRules("qwen4", ("low", "high", "xhigh"), "high", None,
                           client={"medium": "high", "max": "xhigh", "minimal": "low"}, off=("off",), refuses=True)
+# Muse Glimmer 1.5 chat_template.jinja: efforts low / medium / high / xhigh, unset = xhigh, any other value raises
+GLIMMER_RULES = EffortRules("muse-glimmer", ("low", "medium", "high", "xhigh"), "xhigh", None,
+                            client={"max": "xhigh", "minimal": "low", "none": "low"}, refuses=True)
 # a template whose rendering fits none: the effort as sent; a request with no effort uses the xhigh entry (the
 # Qwen3.8 default), so a map with an xhigh entry still bounds clients that send none
 RAW_RULES = EffortRules("not recognised (efforts as sent)", EFFORT_NAMES, "xhigh", None)
@@ -283,7 +287,7 @@ def probe_rules(render, log=None):
 
 
 def _fit(out):
-    for rules in (QWEN_RULES, GLM_RULES, HARMONY_RULES, QWEN4_RULES):
+    for rules in (QWEN_RULES, GLM_RULES, HARMONY_RULES, QWEN4_RULES, GLIMMER_RULES):
         seen, ok = {}, True
         for e, text in out.items():
             if rules is HARMONY_RULES and e is not None and e not in rules.levels:
@@ -669,13 +673,19 @@ class ThinkControl:
             io[17 + i] = t
         io[16] = len(d)
 
-    def near(self, margin=64):
+    def near(self, margin=None):
         """A forced close may be due within `margin` tokens: the engine should not decode ahead of what the server has
         seen (QFN mode B's persistent pipeline runs up to a few steps past the last returned tokens; a close planned
-        from the seen reply must not land after tokens it never saw)."""
+        from the seen reply must not land after tokens it never saw). Default margin: 64, or twice the tokens an engine
+        can hold queued beyond those taken (qe_ahead_tokens, Mistral 5: 55): when near() first holds, the queue already
+        has up to that many, and up to that many came with the take before; with less the server jumps over the
+        APPROACH window and the close comes late (a reply then differs from the same request alone,
+        tests/mistral5_ahead_unit.py)."""
         if self.fz is not None or not self.open or not self.can_force or self.failed:
             return False
         j = self.job
+        if margin is None:
+            margin = max(64, 2 * int(getattr(j.gen.engine, "ahead", 0) or 0))
         if self.budget is not None and self.n + margin >= self.budget:
             return True
         if self.cyc is not None and (self.cyc.warm or self.cyc.hit is not None):

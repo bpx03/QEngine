@@ -1,14 +1,21 @@
 """ChatFormat: the interface every chat format implements (formats/__init__.py looks them up).
 
 Prompt side (formats.of_profile(profile)):
+  template(prof)             the renderer behind gen.tmpl (None: the jinja template of --template)
+  system_end(tok, ids)       where the part shared by conversations ends (None: Generator's own rules)
+  schema_kw(kw, schema, body)   template variables of a structured-output request
   render(gen, r_msgs, r_tools, kw, guard, guard_think) -> prompt text (Generator.prompt; may set kw["enable_thinking"]
       and guard["think"] for the loop guard's thinking turn, on the caller's dicts)
+  message_at(tok, ids, i)    (number, role) of the message that holds token i of a prompt (log lines)
   prepare(messages) -> messages rewritten for the model's own template (before --merge-system / --drop-empty-turns)
 Reply side (formats.active(), TOOL_FORMAT):
   Parser                     streaming split of a reply into reasoning / content / tool text (feed(text, final, promote))
   parse_calls(text, tools, ended)   tool calls [{"name", "arguments"}] of the tool text; ended: the model ended the
                              reply itself (not max_tokens, a stop string, ...), so broken closers may be repaired
   split_cut(parser)          (the complete calls, the call left open) of the tool text of a reply that was cut
+  leftover(tool_text)        the calls that did not parse, as client text, when others of the reply did
+  stop_spans(text_mk)        (spans where client stop strings match, the end is one) of a marked reply (None: everywhere)
+  VERBATIM                   a non-streamed reply keeps its leading and trailing whitespace, as a streamed one
   plain(tool_text)           a tool text none of whose calls parsed, as client text
   marks(tok)                 {token id: marked text} of control tokens beyond the tokenizer's tags (Detok)
   think_ids(tok, default)    the thinking-budget token ids (ThinkIds unless the format has its own)
@@ -16,9 +23,15 @@ Reply side (formats.active(), TOOL_FORMAT):
   tier()                     the tool_choice mask tier class
   structured(tok, c)         a format's change to a structured-output constraint (default: none)
   answer_call(job)           (answer text, made a tool call) of a whole marked reply (Job.answer_call)
+  REPLY_TAGS                 the control tokens its replies are made of, and the end token (inside a reply with ignore_eos) unless it
+                             opens a turn too: a reply with any other one never goes back into a prompt as tokens (Generator.own_tokens)
+  cut_open(text_mk)          whether a marked reply that was cut ends inside its reasoning or a call (it is not remembered)
+  reply_content(text_mk)     (reasoning, text, calls) of a whole marked reply as the client gets it: a reply sent back with the
+                             same content keeps its tokens (Generator.own_ids; None: only with the very same text). It works for
+                             a family whose profile has seg_cut, which makes every reply of the history a segment of its own
 The defaults below are the Qwen / <tool_call>-token behaviour the server had for every format without its own rule.
 """
-from content_markers import OUT_MARK, mark, unmark
+from content_markers import OUT_MARK, PARSER_TAGS, mark, unmark
 from features import tool_choice
 
 
@@ -31,12 +44,36 @@ class ChatFormat:
     VALUE_TAGS = ("<parameter=", "</parameter>")  # around one value in it
     CALL_ENDS = ("</function>", "</tool_call>")  # a client stop string that holds one can end a call (whole_at_stop)
 
+    REPLY_TAGS = (*PARSER_TAGS, "<|im_end|>", "<|endoftext|>")
+    VERBATIM = False
+    stop_spans = None
+    reply_content = None
+
     # ---- prompt side
+    def template(self, prof):
+        return None
+
+    def system_end(self, tok, ids):
+        return None
+
+    def schema_kw(self, kw, schema, body):
+        kw["enable_thinking"] = False  # (constrained from the first token: no thinking)
+
     def render(self, gen, r_msgs, r_tools, kw, guard, guard_think):
         raise NotImplementedError
 
     def prepare(self, messages):
         return messages
+
+    def message_at(self, tok, ids, i):
+        """(number from 1, role) of the message that token i of a prompt (array) lies in, None: not known. For the log, so never
+        text of the message. Here the formats that write <|im_start|>role or <|start|>role."""
+        part = ids[:i + 1]
+        for m in map(tok.token_to_id, ("<|im_start|>", "<|start|>")):
+            if m is not None and m in part:
+                k = i - part[::-1].index(m)
+                return part.count(m), tok.decode(list(ids[k + 1:k + 2])).strip()
+        return None
 
     # ---- reply side
     def parse_calls(self, text, tools, ended=False):
@@ -69,6 +106,10 @@ class ChatFormat:
             if not self.call_follows(rest, call):
                 return t[:s], t[s:]
 
+    def cut_open(self, text_mk):
+        """(open reasoning needs no rule here: the template closes it, so such a reply is another text when it comes back)"""
+        return mark(self.CALL_TAGS[0]) in text_mk and bool(self.split_open(text_mk)[1])
+
     def call_follows(self, rest, call):
         """After a call's closing token (rest: without leading whitespace): nothing more, or the next call."""
         return rest.startswith(call) or not rest
@@ -84,6 +125,13 @@ class ChatFormat:
         part = self.split_open(text_mk.rsplit(mark("</think>"), 1)[-1])[1]
         return (bool(part) and stop.lstrip().startswith("</") and any(x in stop for x in self.CALL_ENDS)
                 and self.values_closed(part + stop))
+
+    def mend(self, tool_text, tools):
+        """The tool text of a reply that the model ended itself, with calls that cannot be read made readable"""
+        return tool_text
+
+    def leftover(self, tool_text):
+        return ""
 
     def plain(self, tool_text):
         return unmark(tool_text)

@@ -16,10 +16,13 @@ __device__ __forceinline__ void q8_pair(float a, float b, bf16* out) {
     out[0] = __float2bfloat16(e4m3_rne(fminf(fmaxf(a / s8, -448.f), 448.f)) * s8);
     out[1] = __float2bfloat16(e4m3_rne(fminf(fmaxf(b / s8, -448.f), 448.f)) * s8);
 }
+// [dsv4-kvpack] PK (every kernel that reads the compressed rows): ckv holds packed rows (format_kvpack.h); false = the
+// bf16 rows, the same machine code as without the template
 constexpr int AT_KT = 32, AT_HG = 8;
 constexpr int AT_SMEM = AT_HG * HD * 4 + AT_KT * HD * 2;
 // [dsv4-dec2-attl] k_attn_o = the R10 kernel (DSV4_NOATTL=1, attn_kern() in engine.cu); k_attn below: same arithmetic and order, fewer
 // shared-memory loads (q pairs as float2, P of 4 keys as float4): bit-identical
+template <bool PK>
 __global__ void __launch_bounds__(256) k_attn_o(const float* q, int pos0, const bf16* kvw, const bf16* ckv,
                                               const int* sel, int nsel, int ldsel, const float* sink, float* o,
                                               int nsplit, float* part, int ratio, int kend, int wlen, int hg0 = 0,
@@ -77,10 +80,12 @@ __global__ void __launch_bounds__(256) k_attn_o(const float* q, int pos0, const 
             if (j < nw) src = kvw + (size_t)((pe - nw + 1 + j) & kmask) * HD;
             else if (j < nk) {
                 int c = si[j - nw];
-                if (c >= 0) src = ckv + (size_t)c * HD;
+                if (c >= 0) src = PK ? (const bf16*)((const uint8_t*)ckv + (size_t)c * KVPK_RB) : ckv + (size_t)c * HD;
             }
             uint4* dst = (uint4*)&ks[kk][part8 * 64];
-            if (src) {
+            if (PK && j >= nw && src) {
+                kvpk_load64((const uint8_t*)src, part8, dst);
+            } else if (src) {
                 const uint4* s4 = (const uint4*)(src + part8 * 64);
 #pragma unroll
                 for (int u = 0; u < 8; u++) dst[u] = s4[u];
@@ -167,6 +172,7 @@ __global__ void __launch_bounds__(256) k_attn_o(const float* q, int pos0, const 
     }
 }
 
+template <bool PK>
 __global__ void __launch_bounds__(256) k_attn(const float* q, int pos0, const bf16* kvw, const bf16* ckv,
                                               const int* sel, int nsel, int ldsel, const float* sink, float* o,
                                               int nsplit, float* part, int ratio, int kend, int wlen, int hg0 = 0,
@@ -224,10 +230,12 @@ __global__ void __launch_bounds__(256) k_attn(const float* q, int pos0, const bf
             if (j < nw) src = kvw + (size_t)((pe - nw + 1 + j) & kmask) * HD;
             else if (j < nk) {
                 int c = si[j - nw];
-                if (c >= 0) src = ckv + (size_t)c * HD;
+                if (c >= 0) src = PK ? (const bf16*)((const uint8_t*)ckv + (size_t)c * KVPK_RB) : ckv + (size_t)c * HD;
             }
             uint4* dst = (uint4*)&ks[kk][part8 * 64];
-            if (src) {
+            if (PK && j >= nw && src) {
+                kvpk_load64((const uint8_t*)src, part8, dst);
+            } else if (src) {
                 const uint4* s4 = (const uint4*)(src + part8 * 64);
 #pragma unroll
                 for (int u = 0; u < 8; u++) dst[u] = s4[u];
@@ -323,6 +331,7 @@ __global__ void __launch_bounds__(256) k_attn(const float* q, int pos0, const bf
 
 // [dsv4-dec3-atts] k_attn_s: k_attn with no static shared memory (P / alpha / m / l in the dead q region, q staged per
 // tile), so two blocks fit an SM (k_attn: 48 KB dynamic + 1.1 KB static + 1 KB reserve = one block); same arithmetic
+template <bool PK>
 __global__ void __launch_bounds__(256, 2) k_attn_s(const float* q, int pos0, const bf16* kvw, const bf16* ckv,
                                               const int* sel, int nsel, int ldsel, const float* sink, float* o,
                                               int nsplit, float* part, int ratio, int kend, int wlen, int hg0 = 0,
@@ -382,10 +391,12 @@ __global__ void __launch_bounds__(256, 2) k_attn_s(const float* q, int pos0, con
             if (j < nw) src = kvw + (size_t)((pe - nw + 1 + j) & kmask) * HD;
             else if (j < nk) {
                 int c = si[j - nw];
-                if (c >= 0) src = ckv + (size_t)c * HD;
+                if (c >= 0) src = PK ? (const bf16*)((const uint8_t*)ckv + (size_t)c * KVPK_RB) : ckv + (size_t)c * HD;
             }
             uint4* dst = (uint4*)&ks[kk][part8 * 64];
-            if (src) {
+            if (PK && j >= nw && src) {
+                kvpk_load64((const uint8_t*)src, part8, dst);
+            } else if (src) {
                 const uint4* s4 = (const uint4*)(src + part8 * 64);
 #pragma unroll
                 for (int u = 0; u < 8; u++) dst[u] = s4[u];

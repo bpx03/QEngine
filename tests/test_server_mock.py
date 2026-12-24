@@ -233,6 +233,8 @@ def run(tier0):
     assert len(prompts()) == n0 + 7 and gen.think["empty_retried"] == 4, prompts()[n0:]
     st = gen.metrics.snapshot()
     th = st["thinking"]  # /api/stats thinking
+    if st.get("engine"):  # reading speed over the prompt passes only (qetop, dashboard)
+        assert st["engine"]["read_tok_s"] == 0, st["engine"]  # (prompts of a few tokens say nothing about it)
     # /api/stats version + build (qetop and web dashboard header): the VERSION file at the tree root, the build hash
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "VERSION")) as f:
         assert st["version"] == f.read().strip(), st["version"]
@@ -743,7 +745,67 @@ def check_seat_cap():
     print("  QE_MAX_SEQS=1 on 4 slots: 4 of 4 parallel requests answered, one at a time; limits and ready line show 1")
 
 
+def check_steering_refused():
+    """A steering that the engine refuses ends its own request, not the scheduler's thread. "scale": 1e39 is finite in Python and infinite in the fp32 of the C API: it hung every request
+    of the server until the monitor ended the process (review of [m5-steer2], M1). 13: a value that only this mock refuses, for whatever only an engine can check."""
+    import threading
+    import time
+    so = os.path.join(TMP, "mock_steer.so")
+    subprocess.check_call(["gcc", "-O2", "-shared", "-fPIC", "-DMOCK_STEER", "-o", so, os.path.join(HERE, "mock_engine.c")])
+    args = app.parse_args(["--model", FLASH, "--engine-lib", so, "--metrics-port", "0", "--stats-file", os.path.join(TMP, "stats_steer.json")])
+    tok, _, _ = args.profile.tokenizer()
+    script = os.path.join(TMP, "script_steer.txt")
+    with open(script, "w") as f:
+        f.write(",".join(map(str, tok.encode("One two three.<|im_end|>", add_special_tokens=False).ids)) + "\n")
+    env = dict(os.environ)
+    try:
+        os.environ.update(QE_MOCK_SCRIPT=script, QE_MOCK_LOG=os.path.join(TMP, "log_steer.txt"), QE_MOCK_STEP_MS="5")
+        gen = app.Generator(args)
+        c = TestClient(app.build_app(gen, args), raise_server_exceptions=False)
+        out = {}
+
+        def ask(name, body):
+            try:
+                r = c.post("/v1/chat/completions", content=body, headers={"Content-Type": "application/json"})
+                out[name] = (r.status_code, r.json() if r.headers["content-type"].startswith("application/json") else {"error": {"message": r.text}})
+            except Exception as ex:
+                out[name] = (0, {"error": {"message": repr(ex)}})
+
+        def one(name, scale):
+            b = ('{"model": "x", "max_tokens": 50, "reasoning_effort": "none", "messages": [{"role": "user", "content": "hi"}], '
+                 '"steering": {"vector": "v", "scale": %s}}' % scale)
+            t = threading.Thread(target=ask, args=(name, b), daemon=True)
+            t.start()
+            return t
+        for scale in ("1e39", "-1e39", "1" + "0" * 400, "true", '"1"'):
+            one(scale[:6], scale).join(20)
+            code, d = out.get(scale[:6], (None, None))
+            assert code == 400 and "finite" in d["error"]["message"], (scale[:6], code, d)
+        ok = lambda n: out.get(n, (None,))[0] == 200 and out[n][1]["choices"][0]["message"]["content"] == "One two three."  # noqa: E731
+        no = lambda n: out.get(n, (None,))[0] not in (None, 0, 200) and "refused" in str(out[n][1])  # noqa: E731
+        one("before", "3.4e38").join(20)
+        assert ok("before"), out.get("before")
+        one("refused", "13").join(20)                       # alone in the queue: the wait for a burst sees an empty queue afterwards
+        assert no("refused"), out.get("refused")
+        os.environ["QE_MOCK_STEP_MS"] = "300"                # beside a running reply (the mock runs one at a time)
+        starts = lambda: open(os.environ["QE_MOCK_LOG"]).read().count("P ")  # noqa: E731
+        k = starts()
+        t0 = one("n0", "0.5")
+        for _ in range(1000):
+            if starts() > k:
+                break
+            time.sleep(0.01)
+        one("n1", "13").join(20)
+        t0.join(20), one("n2", "0.5").join(20), one("n3", "1").join(20)
+        assert no("n1") and ok("n0") and ok("n2") and ok("n3"), {k: (v[0], str(v[1])[:300]) for k, v in out.items() if k[0] == "n"}
+    finally:
+        os.environ.clear()
+        os.environ.update(env)
+    print("  steering: a scale beyond fp32 is HTTP 400 (5 of 5); one that the engine refuses ends its request alone, 4 of 4 others answered")
+
+
 def main():
+    check_steering_refused()
     check_seat_cap()
     check_ngram_file()
     check_window_pool()
