@@ -16,6 +16,13 @@ examples](#usage-examples) · [Documentation](#documentation) · [Buy me a coffe
 
 QEngine runs large language models on your own NVIDIA cards (RTX 3000, 4000 and 5000 series), on Linux and Windows.
 
+<p align="center">
+  <a href="https://youtu.be/p_ROGwewRIw"><img src="docs/img/film-mistral-vs-glimmer.jpg" alt="Video: Mistral 5 Nano and Muse Glimmer 1.5 on one, two and three RTX 3090" width="640"></a>
+  <br>
+  <sub><b><a href="https://youtu.be/p_ROGwewRIw">Watch it run</a></b> (2:26): Mistral 5 Nano and Muse Glimmer 1.5 build a pagoda garden from the same prompt,<br>
+  on one, two and three RTX 3090. Which one would you choose?</sub>
+</p>
+
 **Models by the cards they need:**
 
 - **One 24 GB card:** [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) (also on 8 to 16 GB, slower), [Muse Glimmer
