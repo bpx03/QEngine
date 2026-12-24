@@ -14,11 +14,22 @@ examples](#usage-examples) · [Documentation](#documentation) · [Buy me a coffe
   Hazelhof, bolhaskutya, Predictor Andrzej (also known as Jensen Huang and Sam Altman), HenryK, paul, voidwalker, cristianflorett, eddietheengineer, Jun, L2892, shaxs, zhanmu-tw and an anonymous supporter</sub>
 </p>
 
-QEngine is an inference server for large language models on consumer NVIDIA GPUs (RTX 3000, 4000 and 5000 series), for
-Linux and Windows.
+QEngine runs large language models on your own NVIDIA cards (RTX 3000, 4000 and 5000 series), on Linux and Windows.
+
+**Models by the cards they need:**
+
+- **One 24 GB card:** [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) (also on 8 to 16 GB, slower), [Muse Glimmer
+  1.5](docs/models/muse-glimmer-1.5.md), [Mistral 5 Nano](docs/models/mistral-5-nano.md#one-card) (with 64 GB of RAM, Linux)
+  and [Inkling-2-Mini](docs/models/inkling-2-mini.md)
+- **Two 24 GB cards:** [Qwen3.8-27B](docs/models/qwen3.8-27b.md) and [Qwen3.8-Flash-Next](docs/models/qwen3.8-flash-next.md)
+- **Three 24 GB cards:** [DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md), [GLM-5.3-Flash](docs/models/glm-5.3-flash.md)
+  and [gpt-oss-120B](docs/models/gpt-oss-120b.md)
+
+Speeds, memory and download sizes are under [Supported models](#supported-models).
+
+**What you get:**
 
 - **Fast on one card:** about 490 tokens per second on code with Qwen4-35B-A3B on a single RTX 3090
-- **Nine models,** for setups from one 8 GB card to three 24 GB cards
 - **OpenAI and Anthropic APIs,** with streaming, tool calls and, on most models, structured output
 - **Automatic setup:** context, number of conversations and memory use are fitted to the cards, the links between them
   and the free memory

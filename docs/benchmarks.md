@@ -27,7 +27,9 @@ Single-stream decode (one conversation), prefill and quality of every model:
 | Qwen4-35B-A3B, A | 2 | - | ~17,000 / ~18,300 (D3; time to first token 0.54-0.62 / 4.71-5.20 s) | KL 0.088 |
 | Qwen4-35B-A3B, B | 2 | 442 / 659 | - | KL 0.131 |
 | [Qwen3.8-Flash-Next](models/qwen3.8-flash-next.md) | 3 | 315 / 480 | 8,254 / 8,390 | next-token KL 0.114 against BF16, top-1 agreement 89.6 % |
+| Qwen3.8-Flash-Next | 2 | 222 / 285 | - | the same |
 | [Qwen3.8-27B](models/qwen3.8-27b.md) | 3 | 275 / 524 | 6,188 / 4,994 | next-token KL 0.0154 against BF16, top-1 agreement 95.3 % |
+| Qwen3.8-27B | 2 | 211 / 401 | 4,462 / 3,604 | the same |
 | [DeepSeek-V4.1-Flash](models/deepseek-v4.1-flash.md) (1214) | 3 | 96 / 123 | 4,136 / 4,886 | next-token KL against the original weights, experts only: 0.058 on model replies, 0.150 on WikiText-2 |
 | [GLM-5.3-Flash](models/glm-5.3-flash.md) | 3 | 110 / 92 | 2,920 / 3,572 | next-token KL 0.59 against the official FP8 model (three prompts: 0.45-0.77) |
 | [gpt-oss-120B](models/gpt-oss-120b.md) | 3 | 301 / 301 | 13,280 / 5,055 | next-token KL 0.118 against an fp32 reference of the model, top-1 agreement 86.9 % |
@@ -42,7 +44,8 @@ Single-stream decode (one conversation), prefill and quality of every model:
 
 Measured on one machine (3× RTX 3090, 24 GB, PCIe 4.0 x16, GPU P2P on), the QEngine 1.5.0 release-candidate builds
 with their default settings and the club-3090 benchmark tools (November 19, 2026); Qwen4-35B-A3B: A-KF decode with the 2.4.0 release build and its DFlash2 drafter (December 15, 2026), A-INT6 decode with the 1.7.3 build (December 6, 2026), B decode with the 1.7.2 build (December 5, 2026), A prefill with the 1.7.0 pre-release build (December 4, 2026), A-KF prefill with the 1.7.3 candidate build (December 6, 2026); Flash-Next decode with the 2.4.0 release build, 3 cards (December 15, 2026); DeepSeek-V4.1-Flash with a 2.5.0 pre-release build (December 18, 2026; its KL: a separate quantization harness, not the engine); Inkling-2-Mini with the 1.6.0
-release build (November 26, 2026; its KL: a development build, November 25, 2026); Mistral 5 Nano and Muse Glimmer 1.5 with the 2.7.0
+release build (November 26, 2026; its KL: a development build, November 25, 2026); Qwen3.8-Flash-Next on two cards: 2.4.0
+(December 15, 2026); Qwen3.8-27B on two cards: a development build (December 7, 2026); Mistral 5 Nano and Muse Glimmer 1.5 with the 2.7.0
 release build (night of December 24, 2026; their KLDs: development builds of 2.7, Mistral's original mode: 2.6.0).
 
 Qwen4-35B-A3B on three cards: 956 / 2,123 tok/s in total at 4 / 16 streams; one stream alone 459 tok/s, or 551 with
