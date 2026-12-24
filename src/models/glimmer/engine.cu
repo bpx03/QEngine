@@ -85,34 +85,70 @@ void Engine::Impl::start() {
     if (att_set.segs != SEG_N || !att_set.shared) fprintf(stderr, "[glimmer] attention: %d key segments, branches %s\n", att_set.segs, att_set.shared ? "share their keys" : "apart");
     was.screen = c.d.screened, was.segs = att_set.segs, was.shared = att_set.shared, was.chunk = 1, was.ranges = RANGE_MIN, now = was;
     each([&](Card& k) { alloc(k); });
+    open_routes();
     if (ng > 1 && p2p && (streams || halves)) was.space = now.space = link_pace();
     open_fronts();
     synced.assign(cfg.slots, 0);
 }
 
+// How fast the cards store into those of `to`, all at once: bytes a tick. The places written to are set to EMPTY again
+void Engine::Impl::store_rates(bool first, const bool (&to)[NG_MAX][NG_MAX], double* rate) {
+    int n[NG_MAX] = {};
+    for (int r = 0; r < ng; r++) {                           // (launched by one thread, one behind the other: they overlap, for each first does nothing for some ms)
+        Card& k = cards[r];
+        on(k);
+        char* at[2] = {};
+        for (int g = 0; g < ng; g++) if (g != r && to[r][g]) at[n[r]++] = cards[g].words[X_FFN];
+        GL_CK(cudaMemset(k.ctr, 0, 8));
+        k_link_rate<<<PACE_BLOCKS, 416, 0, k.s>>>(at[0], at[1], first ? 12000000ll : 3000000ll, reinterpret_cast<long long*>(k.ctr));
+    }
+    for (int r = 0; r < ng; r++) {
+        Card& k = cards[r];
+        on(k);
+        long long t = 0;
+        GL_CK(cudaStreamSynchronize(k.s)), GL_CK(cudaMemcpy(&t, k.ctr, 8, cudaMemcpyDeviceToHost)), GL_CK(cudaMemset(k.ctr, 0, 8));
+        rate[r] = (double)PACE_BLOCKS * PACE_ROUNDS * 416 * 16 * n[r] / (double)std::max(1ll, t);
+    }
+    for (int r = 0; r < ng; r++) on(cards[r]), GL_CK(cudaMemset(cards[r].words[X_FFN], 0x80, (size_t)PACE_BLOCKS * 416 * 16));
+}
+// Three cards with P2P, GLIMMER_ROUTE=1: no card stores into two others if that is much slower than into one (choose_routes); 2: a ring in any case; else every card stores into both.
+// No word waits for one that is passed on already, so nothing waits in a circle; and a word still comes only after its reader has told its sender that the one before is read
+void Engine::Impl::open_routes() {
+    const char* e = getenv("GLIMMER_ROUTE");
+    const int set = e ? atoi(e) : 0;
+    if (ng != 3 || !p2p || set < 1) return;
+    double both[NG_MAX] = {}, one[NG_MAX] = {}, v[NG_MAX];
+    bool all[NG_MAX][NG_MAX] = {}, next[NG_MAX][NG_MAX] = {};
+    for (int r = 0; r < ng; r++) for (int g = 0; g < ng; g++) all[r][g] = g != r, next[r][g] = g == (r + 1) % ng;
+    for (int i = 0; i < 3; i++) {                            // the best of three: a disturbance only slows
+        store_rates(!i, all, v);
+        for (int r = 0; r < ng; r++) both[r] = std::max(both[r], v[r]);
+        store_rates(false, next, v);
+        for (int r = 0; r < ng; r++) one[r] = std::max(one[r], v[r]);
+    }
+    via = choose_routes(ng, both, one, set > 1);
+    for (int r = 0; r < ng; r++) {
+        fprintf(stderr, "[glimmer] card %d stores %.1f bytes a tick into two cards at once, %.1f into one: ", cards[r].dev, both[r], one[r]);
+        if (via[r] < 0) fprintf(stderr, "into both\n");
+        else fprintf(stderr, "into card %d, which passes them on to card %d\n", cards[via[r]].dev, cards[third_card(r, via[r])].dev);
+    }
+    on(c);
+}
 // Cycles between two stores of an SM for each row of a step (stream_h_send), so that all rows together keep to seven eighths of what the links take: at the full rate everything else that the card
 // loads stands still, at three quarters the columns come later than the product wants them. All cards send at once, as in a step; the slowest one counts. 512 bytes go to
 // every other card at a time. The places written to are set to EMPTY again
 int Engine::Impl::link_pace() {
+    bool to[NG_MAX][NG_MAX] = {};
+    int leave[NG_MAX] = {};                                  // stores that leave a card for each of its own words: to the others, and those it passes on
+    for (int r = 0; r < ng; r++) for (int g = 0; g < ng; g++) if (g != r) {
+        to[r][g] = via[r] < 0 || via[r] == g;
+        leave[r] += to[r][g] + (via[g] == r);
+    }
     const LinkRate link = link_rate([&](int sample) {         // of every sample the slowest card's; which samples count: exchange_cards.h
-        std::vector<double> rate(ng, 0.);                        // bytes a tick
-        for (int r = 0; r < ng; r++) {                           // (launched by one thread, one behind the other: they overlap, for each first does nothing for some ms)
-            Card& k = cards[r];
-            on(k);
-            char* to[2] = {};
-            for (int g = 0, n = 0; g < ng; g++) if (g != r) to[n++] = cards[g].words[X_FFN];
-            GL_CK(cudaMemset(k.ctr, 0, 8));
-            k_link_rate<<<PACE_BLOCKS, 416, 0, k.s>>>(to[0], to[1], sample ? 3000000ll : 12000000ll, reinterpret_cast<long long*>(k.ctr));
-        }
-        for (int r = 0; r < ng; r++) {
-            Card& k = cards[r];
-            on(k);
-            long long t = 0;
-            GL_CK(cudaStreamSynchronize(k.s)), GL_CK(cudaMemcpy(&t, k.ctr, 8, cudaMemcpyDeviceToHost)), GL_CK(cudaMemset(k.ctr, 0, 8));
-            rate[r] = (double)PACE_BLOCKS * PACE_ROUNDS * 416 * 16 * (ng - 1) / (double)std::max(1ll, t);
-        }
-        for (int r = 0; r < ng; r++) on(cards[r]), GL_CK(cudaMemset(cards[r].words[X_FFN], 0x80, (size_t)PACE_BLOCKS * 416 * 16));
-        return *std::min_element(rate.begin(), rate.end());
+        double rate[NG_MAX], least = 1e30;
+        store_rates(!sample, to, rate);
+        for (int r = 0; r < ng; r++) least = std::min(least, rate[r] * (ng - 1) / leave[r]);
+        return least;
     });
     on(c);
     const double least = link.rate;
@@ -182,7 +218,12 @@ Link Engine::Impl::link(const Card& k, int kind, int layer, const int* at, bool 
     const int n = X_INST[p2p ? 0 : drafter ? 2 : 1][kind], i = layer % n;
     const size_t one = (drafter && !p2p ? D_ROWS : X_ROWS) * X_ROW_B[kind];
     char* const host = drafter ? draft_words[kind] : host_words[kind];
-    if (p2p) { for (int g = 0; g < ng; g++) l.out[g] = cards[g].words[kind] + i * one; l.in = k.words[kind] + i * one; }
+    if (p2p) {
+        for (int g = 0; g < ng; g++) l.out[g] = cards[g].words[kind] + i * one;
+        l.in = k.words[kind] + i * one;
+        for (int s = 0; s < ng; s++) if (via[s] == k.rank) l.from = s, l.pass = l.out[third_card(s, k.rank)];
+        if (via[k.rank] >= 0) l.out[third_card(k.rank, via[k.rank])] = nullptr;
+    }
     else l.in = host + i * one, l.out[k.rank] = l.in, l.old = host + (i + n / 2) % n * one;
     if (at) for (int g = 0; g <= ng; g++) l.at[g] = at[g];
     return l;
@@ -196,7 +237,9 @@ Engine::Impl::RawForm Engine::Impl::raw_form(const Card& c, bool gated) const {
 }
 char* Engine::Impl::gate_words(const Card& at, int layer, bool old) const {
     const int n = X_INST[p2p ? 0 : 1][X_GATE], i = (layer + (old ? n / 2 : 0)) % n;
-    return (p2p ? at.words[X_GATE] : host_words[X_GATE]) + i * X_ROWS * X_ROW_B[X_GATE];
+    // a card 1 that stores into one card only keeps the other's words, which are not the same, in its own memory; they are read and set back there
+    const Card& m = p2p && via[1] >= 0 && at.rank == third_card(1, via[1]) ? cards[1] : at;
+    return (p2p ? m.words[X_GATE] : host_words[X_GATE]) + i * X_ROWS * X_ROW_B[X_GATE];
 }
 Clear Engine::Impl::own_words(const Card& k, int layer, Whose w, Part part) const {
     Clear c{};

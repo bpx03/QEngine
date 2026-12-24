@@ -74,13 +74,14 @@ __global__ void k_quant_halves(const bf16* __restrict__ x0, const bf16* __restri
 DI float top_of_all(const Link& m, int row, uint32_t own) {
     const size_t r = (size_t)row * NG_MAX * 4;
     if (m.host) st1v(m.out[m.rank] + r + m.rank * 4, own);
-    else for (int g = 0; g < m.ng; g++) if (g != m.rank) st1v(m.out[g] + r + m.rank * 4, own);
+    else for (int g = 0; g < m.ng; g++) if (g != m.rank && m.out[g]) st1v(m.out[g] + r + m.rank * 4, own);
     float v = __uint_as_float(own);
     for (int g = 0; g < m.ng; g++) {
         if (g == m.rank) continue;
         char* p = m.in + r + g * 4;
         uint32_t w = ld1v(p);
         for (Patience wait; w == EMPTY16; w = ld1v(p)) wait();
+        if (m.pass && g == m.from) st1v(m.pass + r + g * 4, w);
         if (!m.host) st1v(p, EMPTY16);
         v = fmaxf(v, __uint_as_float(w));
     }
@@ -93,13 +94,14 @@ DI void quant8_row(const bf16* x, int K, const Link& l, const Link& m, int8_t* x
         const uint32_t own = __float_as_uint(amax[row]);
         const size_t r = (size_t)row * NG_MAX * 4;
         if (m.host) st1v(m.out[m.rank] + r + m.rank * 4, own);
-        else for (int g = 0; g < m.ng; g++) if (g != m.rank) st1v(m.out[g] + r + m.rank * 4, own);
+        else for (int g = 0; g < m.ng; g++) if (g != m.rank && m.out[g]) st1v(m.out[g] + r + m.rank * 4, own);
         float v = __uint_as_float(own);
         for (int g = 0; g < m.ng; g++) {
             if (g == m.rank) continue;
             char* p = m.in + r + g * 4;
             uint32_t w = ld1v(p);
             for (Patience wait; w == EMPTY16; w = ld1v(p)) wait();
+            if (m.pass && g == m.from) st1v(m.pass + r + g * 4, w);
             if (!m.host) st1v(p, EMPTY16);
             v = fmaxf(v, __uint_as_float(w));
         }
@@ -131,6 +133,7 @@ DI void quant8_row(const bf16* x, int K, const Link& l, const Link& m, int8_t* x
         if (!mine(l, j)) {
             q[i] = ld4v(l.in + base + j * 16);
             for (Patience wait; !arrived(q[i], EMPTY8); q[i] = ld4v(l.in + base + j * 16)) wait();
+            if (passed(l, j)) st4v(l.pass + base + j * 16, q[i]);
             if (!l.host) st4v(l.in + base + j * 16, make_uint4(EMPTY8, EMPTY8, EMPTY8, EMPTY8));
             const uint32_t w[4] = {q[i].x, q[i].y, q[i].z, q[i].w};
 #pragma unroll

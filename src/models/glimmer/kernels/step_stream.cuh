@@ -95,7 +95,7 @@ DI void stream_send(const StreamJob& J, int tile, int row, int T, uint4 a, uint4
         if (travels && l.host) st4v(l.out[l.rank] + at, v), st4v(l.old + at, make_uint4(EMPTY16, EMPTY16, EMPTY16, EMPTY16));
         else if (travels)
 #pragma unroll
-            for (int g = 0; g < NG_MAX; g++) if (g < l.ng && g != l.rank) st4v(l.out[g] + at, v);
+            for (int g = 0; g < NG_MAX; g++) if (g < l.ng && g != l.rank && l.out[g]) st4v(l.out[g] + at, v);
         st4v(J.own_out + at, v);
     };
     if (J.to == TO_H) { if (row < T) put(((size_t)(J.at + tile) * H_ROWS + row) * 16, a); return; }
@@ -142,6 +142,7 @@ template <bool STEER> DI void stream_norm(const StreamJob& J, int row, int T, fl
             if (!u) a = ld4v(in);
             if (!v) b = ld4v(in + 16);
         }
+        if (real && passed(J.in, tid)) st4v(J.in.pass + at, a), st4v(J.in.pass + at + 16, b);
         if (real && tid == 0) clock_at(kind, 0, T);
         float n[16];
 #pragma unroll
@@ -222,12 +223,13 @@ DI void stream_h(const StreamJob& J, int row, int T, float* sm, int kind) {
         const size_t r = (size_t)row * NG_MAX * 4;
         const uint32_t mine_ = __float_as_uint(v);
         if (m.host) st1v(m.out[m.rank] + r + m.rank * 4, mine_);
-        else for (int g = 0; g < m.ng; g++) if (g != m.rank) st1v(m.out[g] + r + m.rank * 4, mine_);
+        else for (int g = 0; g < m.ng; g++) if (g != m.rank && m.out[g]) st1v(m.out[g] + r + m.rank * 4, mine_);
         for (int g = 0; g < m.ng; g++) {
             if (g == m.rank) continue;
             char* p = m.in + r + g * 4;
             uint32_t w = ld1v(p);
             for (Patience wait; w == EMPTY16; w = ld1v(p)) wait();
+            if (m.pass && g == m.from) st1v(m.pass + r + g * 4, w);
             if (!m.host) st1v(p, EMPTY16);
             v = fmaxf(v, __uint_as_float(w));
         }
@@ -254,6 +256,7 @@ DI void stream_h(const StreamJob& J, int row, int T, float* sm, int kind) {
             char* const p = l.in + base + j * 16;
             q[i] = ld4v(p);
             for (Patience wait; !arrived(q[i], EMPTY8); q[i] = ld4v(p)) wait();
+            if (passed(l, j)) st4v(l.pass + base + j * 16, q[i]);
             if (!l.host) st4v(p, make_uint4(EMPTY8, EMPTY8, EMPTY8, EMPTY8));
             sum[i] = sum16(q[i]);
         }

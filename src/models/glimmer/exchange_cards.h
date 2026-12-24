@@ -2,6 +2,7 @@
 // can help are used, at most three. Host code, no CUDA: tests/glimmer_cards_unit.cpp
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <exception>
 #include <string>
@@ -104,6 +105,23 @@ template <class Sample> LinkRate link_rate(Sample sample) {
         r.quiet = 1.1 * five[0] >= r.high;
     }
     return r;
+}
+
+// Which card passes the words of card r on to the third one ([r]); -1: r stores into both others itself. On some boards (EPYC, each card behind a root complex of its own) a card whose stores are on
+// their way to two others over PCIe at the same time gets 2 GB/s, to one of them 26. Such a card stores into the next one only, which passes the words on as it takes them. If more than one card is
+// so, all do that: a ring, in which every card still stores into one. both, one: bytes a tick of each card into the two others at once and into the next one
+using Routes = std::array<int, NG_MAX>;
+constexpr double SLOW_BOTH = 0.4;                             // of the rate into one card. Two cards behind one way give about 1, one over NVLink and one over PCIe 0.5; a slow card 0.07
+inline int third_card(int a, int b) { return 3 - a - b; }
+inline bool slow_both(double both, double one) { return both < SLOW_BOTH * one; }
+inline Routes choose_routes(int ng, const double* both, const double* one, bool ring = false) {
+    Routes via;
+    via.fill(-1);
+    if (ng != 3) return via;
+    int slow = 0;
+    for (int r = 0; r < ng; r++) slow += ring || slow_both(both[r], one[r]);
+    for (int r = 0; r < ng; r++) if (slow > 1 || (slow && slow_both(both[r], one[r]))) via[r] = (r + 1) % ng;
+    return via;
 }
 
 }  // namespace gl

@@ -57,10 +57,15 @@ DI void travel_rest(const Link& l, const int* first, const Int8Rows& x, unsigned
             q[i] = make_uint4(0, 0, 0, 0);
             if (gr[i] >= 0) q[i] = ld4v(l.in + base + gr[i] * GRP + in);
         }
+        unsigned gone = 0;                                   // passed on already: each as it comes, not behind the others of its batch: around a ring those may wait for this very word
         for (Patience wait;; wait()) {
             bool all = true;
 #pragma unroll
-            for (int i = 0; i < M; i++) if (gr[i] >= 0 && !arrived(q[i], EMPTY8)) all = false, q[i] = ld4v(l.in + base + gr[i] * GRP + in);
+            for (int i = 0; i < M; i++) {
+                if (gr[i] < 0) continue;
+                if (!arrived(q[i], EMPTY8)) all = false, q[i] = ld4v(l.in + base + gr[i] * GRP + in);
+                else if (!(gone >> i & 1) && passed(l, gr[i] * 16)) gone |= 1u << i, st4v(l.pass + base + gr[i] * GRP + in, q[i]);
+            }
             if (all) break;
         }
         __syncwarp();

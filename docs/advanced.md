@@ -1397,6 +1397,7 @@ The [model page](models/muse-glimmer-1.5.md#settings) has the settings most peop
 | `QE_TOOL_GUIDE` | `1` | a forced tool call (`tool_choice` required or named): the grammar holds only the head of the call, and the arguments are written at full speed with drafts; `0` = the grammar holds the whole call |
 | `QE_VRAM_ADAPT` | `1` | the K/V pool gives memory back when another program on the card needs it, and grows again later; `0` = the pool keeps its size |
 | `QE_P2P` | auto | `0`: the cards exchange everything through host RAM. The text is the same |
+| `GLIMMER_ROUTE` | off | three cards with GPU P2P, for boards on which a card is far slower at storing into two other cards at once than into one (start-up log without it: `stores to the other cards: 1.0 bytes a tick`; seen on EPYC boards). `1` = measured at the start; such a card stores into one card, which passes the data on to the third. Nothing changes where no card is slow. `2` = all cards do so in any case, for tests. The text is the same |
 | `QE_WIN_PIN_CAP_GB` | 85 % of the driver's shared-memory budget, divided by the cards | Windows: pinned host memory per card. Copies of idle conversations stay below it |
 | `QE_EXIT_HOOK_S` | `5` | seconds the open requests get to receive their error before the process exits after a device fault (exit code 75, for a restart) |
 
