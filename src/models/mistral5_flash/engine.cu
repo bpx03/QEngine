@@ -302,6 +302,8 @@ struct Engine {
     int check_pool = 0;                // M5_CHECK_POOL=1|2 opt-in pool integrity verifier (0 in production)
     double ram_floor_gib = 8.0;        // M5_RAM_FLOOR_GIB: MemAvailable guard floor for archive_pressure()
     std::mutex vram_mu;                // serializes vram_reserve / vram_release C API calls
+    size_t vram_hold_bytes = 0;        // active VRAM loan held by vision encoder (protects pool_grow / kv_fit / lend)
+    std::mutex arch_mu;                // protects ram_arch list against concurrent probe_cached (m5c_archive_reusable)
     CpuCoreMap cpu_map;
     int admit_core = -1;
     std::vector<Block> blocks;
@@ -773,8 +775,12 @@ static void load_rank(Engine* e, int r) {
             CK(cudaMemsetAsync(tg, 0xff, (size_t)e->u_nc * 4, st));
             K.utag.push_back(tg);
             VRange a, b;
-            vr_reserve(a, (size_t)std::min(e->u_irep, e->cfg.max_ctx) * IHD * 2, K.dev);
-            const int splr = e->cfg.max_ctx > e->u_irep ? std::max(0, e->lds - e->u_irep / R) : 0;
+            const int rep_res = (std::min(e->u_irep, e->cfg.max_ctx) + 8191) / 8192 * 8192;
+            vr_reserve(a, (size_t)rep_res * IHD * 2, K.dev);
+            const int splr_fit = e->cfg.max_ctx > e->u_irep
+                ? (((e->cfg.max_ctx - e->u_irep + KB * R - 1) / (KB * R) * KB + 8191) / 8192 * 8192)
+                : 0;
+            const int splr = e->cfg.max_ctx > e->u_irep ? std::max(std::max(0, e->lds - e->u_irep / R), splr_fit) : 0;
             if (splr > 0) vr_reserve(b, (size_t)splr * IHD * 2, K.dev);
             K.ikrr.push_back(a);
             K.iksr.push_back(b);
@@ -2423,14 +2429,14 @@ static void allreduce_pf(Engine* e, Rank& K, int r, const float* part, float* ou
 }
 // returns true when ep (the wide write of the result) ran inside the all-reduce kernel; out is then not written
 static bool allreduce(Engine* e, Rank& K, int r, const float* part, float* out, int n, int has_cpu, const WideEp* ep = nullptr,
-                      const int* ncpu = nullptr, bool ar_bf = true) {
+                      const int* ncpu = nullptr, bool ar_bf = true, bool allow_pf = false) {
     static const bool noar = getenv("M5_EXP_NOAR") != nullptr;  // timing experiment only (wrong results)
     if (noar && !has_cpu) {
         if (out != part) CK(cudaMemcpyAsync(out, part, (size_t)n * 4, cudaMemcpyDeviceToDevice, K.st));
         return false;
     }
     // Single-GPU (TP=1) prefill fast path: zero host PCIe round-trip; fuse CPU tail experts if hybrid prefill ran.
-    if (e->R == 1 && !has_cpu && n > VMAX * D) {
+    if (e->R == 1 && !has_cpu && allow_pf) {
         if (!ar_bf && (K.pf_has_cpu_moe || K.pf_t_moe0 > 0.0)) {
             const bool had_cpu = K.pf_has_cpu_moe;
             K.pf_has_cpu_moe = false;
@@ -2455,7 +2461,7 @@ static bool allreduce(Engine* e, Rank& K, int r, const float* part, float* out, 
         if (out != part) CK(cudaMemcpyAsync(out, part, (size_t)n * 4, cudaMemcpyDeviceToDevice, K.st));
         return false;
     }
-    if (!has_cpu && e->ar_dec && n <= VMAX * D) {
+    if (!has_cpu && ar_bf && e->ar_dec && n <= VMAX * D) {
         if (ep && (e->fuse_wide > 1 || (e->fuse_wide == 1 && n == D)) &&
             k_allreduce_dec(part, out, n, r, e->R, K.dseq, e->ll_dev[r], 1024, e->bfb_dev[r], VMAX * D / 8, e->arfl_dev[r], K.st, ep))
             return true;
@@ -2466,8 +2472,9 @@ static bool allreduce(Engine* e, Rank& K, int r, const float* part, float* out, 
         else k_allreduce_cpu32(part, out, n, r, e->R, K.dseq, e->llf_dev[r], 2048, e->hb_dev[r], e->fl_dev[r], e->maxn, K.st);
         return false;
     }
-    // Prefill (T > td, K.ar_bf lent & CPU lane idle when gpu_pf): full-duplex pipelined DMA + AVX2 host reduce!
-    if (!has_cpu && e->pf_ar && e->R > 1 && K.ar_bf && e->rk[0].stg[0] && n > VMAX * D) {
+    // Prefill (T > dec_rows, K.ar_bf lent & CPU lane idle when gpu_pf): full-duplex pipelined DMA + AVX2 host reduce!
+    // Must never trigger for T <= dec_rows (when a CPU decode job owns e->lane and expects K.dseq to increment!).
+    if (!has_cpu && allow_pf && e->pf_ar && e->R > 1 && K.ar_bf && e->rk[0].stg[0]) {
         const float* add_cpu = (!ar_bf && K.pf_has_cpu_moe) ? e->pf_lat_cpu : nullptr;
         if (!ar_bf) K.pf_has_cpu_moe = false;
         allreduce_pf(e, K, r, part, out, n, ar_bf && e->ar_dec, add_cpu);
@@ -2492,7 +2499,8 @@ static void ar_wide(Engine* e, Rank& K, int r, int T, const float* wr, const flo
     ep.oa = oa;
     ep.wb = wb;
     ep.ob = ob;
-    if (!allreduce(e, K, r, K.part, K.upd, T * D, 0, &ep)) k_wide_write_read(K.streams, T, K.upd, wr, rt, nr, fa, wa, oa, fb, wb, ob, K.st);
+    if (!allreduce(e, K, r, K.part, K.upd, T * D, 0, &ep, nullptr, true, T > e->dec_rows))
+        k_wide_write_read(K.streams, T, K.upd, wr, rt, nr, fa, wa, oa, fb, wb, ob, K.st);
 }
 
 struct Prof {
@@ -2587,7 +2595,10 @@ static void attn_block(Engine* e, Rank& K, int r, const Block& B, const BlockW& 
                                  e->isc_ld, K.isc, st);
                     k_topk_cand(K.isc, e->isc_ld, tc, pos0 + t0, dp, xch ? r : 0, xch ? R : 1, K.s1, st);
                     if (xch) {
-                        if (!dp && T > VMAX && e->pf_ar && R > 1 && e->pf_in[0][0]) {
+                        // Use host-merged prefill exchange ONLY when T > e->dec_rows (gpu_pf, CPU lane idle).
+                        // For T <= e->dec_rows (incl. T=5..8), k_route_decode already accounted for +1 K.dseq in 'plus'
+                        // and dispatched a decode job to e->lane; skipping k_xchg would deadlock allreduce(..., has_cpu=1)!
+                        if (!dp && T > e->dec_rows && e->pf_ar && R > 1 && e->pf_in[0][0]) {
                             xchg_merge_pf(e, K, r, tc, st);
                         } else {
                             k_xchg(K.s1, K.g1, tc, CW, 0, CW, 0, CW, r, R, K.dseq, e->hb_dev[r], e->fl_dev[r], e->maxn, K.ctr, st);
@@ -2788,7 +2799,7 @@ static void rank_forward(Engine* e, int r, int T, int pos0, FILE* dump, bool gra
                 M("moe_gpu");
                 // During GPU prefill (gpu_pf) or CPU-lane-disabled decode, 100% of experts ran on GPU: skip CPU wait!
                 // Keep exact FP32 (ar_bf=false) on MoE latent all-reduce for zero accuracy loss!
-                allreduce(e, K, r, K.lat, K.lat, T * LAT, (gpu_pf || e->decode_no_cpu) ? 0 : 1, nullptr, nullptr, false);
+                allreduce(e, K, r, K.lat, K.lat, T * LAT, (gpu_pf || e->decode_no_cpu) ? 0 : 1, nullptr, nullptr, false, gpu_pf);
                 M("ar_lat_cpu");
                 k_rms_bf(K.lat, W.lnorm, T, LAT, EPS, K.latb, st);
                 lin(K, K.latb + K.nl0, LAT, W.up, W.qup, D, nl, K.part, D, T, 1.f);
@@ -2848,7 +2859,7 @@ static void rank_mtp(Engine* e, int r, int T, int pos0, bool graph, int ffn = 1)
         CK(cudaMemcpy2DAsync(K.ab + K.dc, (size_t)kc * 2, K.lnb + K.dc0, (size_t)D * 2, (size_t)K.dc * 2, T, cudaMemcpyDeviceToDevice, st));
         lin(K, K.ab, kc, K.mtpl, K.qmtpl, D, kc, K.part, D, T);
     }
-    allreduce(e, K, r, K.part, K.mx, T * D, 0);
+    allreduce(e, K, r, K.part, K.mx, T * D, 0, nullptr, nullptr, true, T > e->dec_rows);
     M("m_in");
     k_rms_bf(K.mx, W.anorm, T, D, EPS, K.hb_, st);
     attn_block(e, K, r, B, W, T, pos0, dp, L, st, !ffn);
@@ -2858,7 +2869,7 @@ static void rank_mtp(Engine* e, int r, int T, int pos0, bool graph, int ffn = 1)
         if (P) g_prof.flush();
         return;
     }
-    allreduce(e, K, r, K.part, K.upd, T * D, 0);
+    allreduce(e, K, r, K.part, K.upd, T * D, 0, nullptr, nullptr, true, T > e->dec_rows);
     M("m_ar_attn");
     // only the last row's output is read (the next draft): experts, shared expert and head on that row alone
     float* x1 = K.mx + (size_t)(T - 1) * D;
@@ -2971,6 +2982,7 @@ static size_t free_min(Engine* e) {
     }
     return fmin;
 }
+static size_t eff_margin(const Engine* e) { return e->vmargin + e->vram_hold_bytes; }
 static void archive_pressure(Engine* e, size_t upcoming_bytes = 0);
 // Hand at least 'bytes' (whole chunks) of the expert pool's tail back to CUDA on every rank (supports heterogeneous M5_TP_GROUPS).
 static void pool_shrink(Engine* e, size_t bytes) {
@@ -2996,6 +3008,8 @@ static void pool_shrink(Engine* e, size_t bytes) {
         Rank& K = e->rk[r];
         CK(cudaMemcpyAsync(K.smap, e->res_slot.data(), sizeof(int) * e->res_slot.size(), cudaMemcpyHostToDevice, K.st));
         CK(cudaStreamSynchronize(K.st));
+        if (K.pst) CK(cudaStreamSynchronize(K.pst));
+        if (K.cst) CK(cudaStreamSynchronize(K.cst));
         const size_t keep_b = ((size_t)ns * K.expr + CH - 1) / CH * CH;
         while (K.poolr.mapped > keep_b && !K.poolr.h.empty()) vr_shrink_last(K.poolr);
     });
@@ -3003,14 +3017,16 @@ static void pool_shrink(Engine* e, size_t bytes) {
 }
 // Map pool chunks into the free VRAM above the margin (supports heterogeneous M5_TP_GROUPS; next rebalance fills empty slots).
 static void pool_grow(Engine* e) {
+    if (e->vram_hold_bytes > 0) return;  // vision encoder holds a VRAM loan: never steal borrowed pages back until vram_release()!
     const size_t CH = e->pool_chunk;
+    const size_t margin = eff_margin(e);
     int ns_max = e->nmoe * NE;
     for (int r = 0; r < e->R; r++) {
         Rank& K = e->rk[r];
         CK(cudaSetDevice(K.dev));
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
-        const size_t add_ch = std::min(fr > e->vmargin ? (fr - e->vmargin) / CH : 0, (K.poolr.reserved - K.poolr.mapped) / CH);
+        const size_t add_ch = std::min(fr > margin ? (fr - margin) / CH : 0, (K.poolr.reserved - K.poolr.mapped) / CH);
         const size_t tot_mapped = K.poolr.mapped + add_ch * CH;
         ns_max = std::min(ns_max, (int)std::min<size_t>((size_t)e->nmoe * NE, tot_mapped / K.expr));
     }
@@ -3059,7 +3075,8 @@ static void kv_fit_uni(Engine* e, int need, bool allow_lc = true) {
     const size_t bytes = ((size_t)(rep_t - e->u_rep) + (size_t)(spl_t - e->u_spl)) * IHD * 2 * e->natt + 2 * lc_delta_b * e->natt;
     if (bytes && e->nslots > 0) {
         const size_t fmin = free_min(e);
-        if (fmin < bytes + e->vmargin) pool_shrink(e, bytes + e->vmargin - fmin);
+        const size_t margin = eff_margin(e);
+        if (fmin < bytes + margin) pool_shrink(e, bytes + margin - fmin);
     }
     pool_run(e, [&](int r) {
         Rank& K = e->rk[r];
@@ -3147,7 +3164,8 @@ static void kv_fit(Engine* e, int need, bool allow_lc) {
     const size_t bytes = (size_t)pages * e->natt * PL * ((e->kv_ring ? 0 : 2 * HD) + IHD) * 2;
     if (e->nslots > 0) {
         const size_t fmin = free_min(e);
-        if (fmin < bytes + e->vmargin) pool_shrink(e, bytes + e->vmargin - fmin);
+        const size_t margin = eff_margin(e);
+        if (fmin < bytes + margin) pool_shrink(e, bytes + margin - fmin);
     }
     pool_run(e, [&](int r) {
         Rank& K = e->rk[r];
@@ -3253,7 +3271,8 @@ static void lend(Engine* e, int T) {
     bytes = (bytes + g - 1) / g * g;
     if (e->nslots > 0) {
         const size_t fmin = free_min(e);
-        if (fmin < bytes + e->vmargin) pool_shrink(e, bytes + e->vmargin - fmin);
+        const size_t margin = eff_margin(e);
+        if (fmin < bytes + margin) pool_shrink(e, bytes + margin - fmin);
     }
     pool_run(e, [&](int r) {
         Rank& K = e->rk[r];
@@ -3294,8 +3313,10 @@ static void copy_embs(Engine* e, const int* tokens, int base_idx, int count,
     }
 }
 void vram_reserve(Engine* e, size_t bytes) {
-    if (!e || !e->kv_dyn || e->nslots <= 0 || bytes == 0) return;
+    if (!e || bytes == 0) return;
     std::lock_guard<std::mutex> lk(e->vram_mu);
+    e->vram_hold_bytes = std::max(e->vram_hold_bytes, bytes);
+    if (!e->kv_dyn || e->nslots <= 0) return;
     admit_poll(e, true);
     const size_t fmin = free_min(e);
     const size_t margin = std::min(e->vmargin, e->vmargin_rt);
@@ -3303,8 +3324,10 @@ void vram_reserve(Engine* e, size_t bytes) {
     if (e->check_pool > 0) verify_pool_integrity(e, "vram_reserve");
 }
 void vram_release(Engine* e) {
-    if (!e || !e->kv_dyn) return;
+    if (!e) return;
     std::lock_guard<std::mutex> lk(e->vram_mu);
+    e->vram_hold_bytes = 0;
+    if (!e->kv_dyn) return;
     if (e->nslots > 0 || e->rk[0].poolr.reserved) pool_grow(e);
     if (e->check_pool > 0) verify_pool_integrity(e, "vram_release");
 }
@@ -3319,6 +3342,12 @@ size_t vram_lend(Engine* e, int dev, size_t bytes) {
     size_t f = 0, tot = 0;
     CK(cudaSetDevice(d));
     CK(cudaMemGetInfo(&f, &tot));
+    if (bytes > 0 && f < bytes) {
+        // Borrow could not be satisfied: release hold so pool_grow() is not left blocked while caller retries or aborts
+        vram_release(e);
+        CK(cudaSetDevice(d));
+        CK(cudaMemGetInfo(&f, &tot));
+    }
     return f;
 }
 int forward(Engine* e, const int* tokens, int T, float* logits) {
@@ -3344,7 +3373,11 @@ int forward_embeds(Engine* e, const int* tokens, int T, const int* img_pos, cons
             return -5;
         }
         const int n = std::min(T - done, e->cfg.max_chunk);
-        if (e->pos + n > e->cfg.max_ctx) { fprintf(stderr, "[m5] context full (%d)\n", e->cfg.max_ctx); return -1; }
+        if (e->pos + n > e->cfg.max_ctx) {
+            if (lend_now) unlend(e);
+            fprintf(stderr, "[m5] context full (%d)\n", e->cfg.max_ctx);
+            return -1;
+        }
         kv_fit(e, e->pos + n);
         copy_embs(e, tokens, done, n, img_pos, img_emb, n_img);
         FILE* dump = nullptr;
@@ -3962,7 +3995,7 @@ static void arch_recount(Engine* e) {
 
 // /proc/meminfo MemAvailable guard: evicts oldest idle RAM KV archives (spilling to NVMe disk first if enabled)
 // whenever free host memory drops below ram_floor_gib (guarantees 0 B swap on constrained hosts).
-static void archive_pressure(Engine* e, size_t upcoming_bytes) {
+static void archive_pressure_locked(Engine* e, size_t upcoming_bytes) {
     if (!e || e->ram_arch.empty() || e->ram_floor_gib <= 0.0) return;
     double av = mem_avail_gib();
     if (av < 0.0) return;
@@ -3985,10 +4018,17 @@ static void archive_pressure(Engine* e, size_t upcoming_bytes) {
     if (dropped) arch_recount(e);
 }
 
+static void archive_pressure(Engine* e, size_t upcoming_bytes) {
+    if (!e) return;
+    std::lock_guard<std::mutex> lk(e->arch_mu);
+    archive_pressure_locked(e, upcoming_bytes);
+}
+
 static void arch_insert_ram(Engine* e, std::vector<int> toks, std::shared_ptr<const std::vector<uint8_t>> blob, bool queued_disk) {
+    std::lock_guard<std::mutex> lk(e->arch_mu);
     const uint64_t cap = (uint64_t)(std::max(0.0, e->arch_cap_gib) * (double)(1ull << 30));
     if (cap == 0 || !blob || blob->size() > cap) return;
-    archive_pressure(e, blob->size());
+    archive_pressure_locked(e, blob->size());
     const double av = mem_avail_gib();
     const double blob_gib = (double)blob->size() / (double)(1ULL << 30);
     if (av >= 0.0 && e->ram_floor_gib > 0.0 && (av - blob_gib) < e->ram_floor_gib) {
@@ -4037,13 +4077,16 @@ bool archive_save(Engine* e, const int* toks, int n, int computed_toks) {
     if (!want_ram && !want_disk) return false;
     e->disk.reap();
     // Skip if exact token sequence is already in RAM (and disk if desired)
-    for (auto& en : e->ram_arch) {
-        if ((int)en.toks.size() == n && memcmp(en.toks.data(), toks, (size_t)n * 4) == 0) {
-            en.last_s = m5_disk::wall_s();
-            if (want_disk && !en.queued_disk) {
-                if (e->disk.enqueue(en.toks, en.blob, false)) en.queued_disk = true;
+    {
+        std::lock_guard<std::mutex> lk(e->arch_mu);
+        for (auto& en : e->ram_arch) {
+            if ((int)en.toks.size() == n && memcmp(en.toks.data(), toks, (size_t)n * 4) == 0) {
+                en.last_s = m5_disk::wall_s();
+                if (want_disk && !en.queued_disk) {
+                    if (e->disk.enqueue(en.toks, en.blob, false)) en.queued_disk = true;
+                }
+                return true;
             }
-            return true;
         }
     }
     const bool has_hp = e->mtp && e->hprev_pos >= 0 && e->rk[0].hprev != nullptr;
@@ -4062,10 +4105,13 @@ int archive_reusable(Engine* e, const int* prompt, int n, bool allow_exact) {
     if (!e || !e->kv_uni || !prompt || n <= (allow_exact ? 0 : 1)) return 0;
     e->disk.reap();
     int kr = 0;
-    for (auto& en : e->ram_arch) {
-        const int k = (int)en.toks.size();
-        if (k > kr && (allow_exact ? k <= n : k < n) && memcmp(en.toks.data(), prompt, (size_t)k * 4) == 0) {
-            kr = k;
+    {
+        std::lock_guard<std::mutex> lk(e->arch_mu);
+        for (auto& en : e->ram_arch) {
+            const int k = (int)en.toks.size();
+            if (k > kr && (allow_exact ? k <= n : k < n) && memcmp(en.toks.data(), prompt, (size_t)k * 4) == 0) {
+                kr = k;
+            }
         }
     }
     auto [_bd, kd] = e->disk.best_prefix(prompt, n, allow_exact);
@@ -4075,23 +4121,30 @@ int archive_reusable(Engine* e, const int* prompt, int n, bool allow_exact) {
 int archive_restore_ex(Engine* e, const int* prompt, int n, bool allow_exact) {
     if (!e || !e->kv_uni || !prompt || n <= (allow_exact ? 0 : 1)) return 0;
     e->disk.reap();
-    // 1. Best prefix match in RAM archive
-    Engine::RamArchEntry* best_ram = nullptr;
+    // 1. Best prefix match in RAM archive (grab shared_ptr under arch_mu so seq_load never holds arch_mu)
+    std::shared_ptr<const std::vector<uint8_t>> best_blob;
     int kr = 0;
-    for (auto& en : e->ram_arch) {
-        const int k = (int)en.toks.size();
-        if (k > kr && (allow_exact ? k <= n : k < n) && memcmp(en.toks.data(), prompt, (size_t)k * 4) == 0) {
-            kr = k;
-            best_ram = &en;
+    {
+        std::lock_guard<std::mutex> lk(e->arch_mu);
+        Engine::RamArchEntry* best_ram = nullptr;
+        for (auto& en : e->ram_arch) {
+            const int k = (int)en.toks.size();
+            if (k > kr && (allow_exact ? k <= n : k < n) && memcmp(en.toks.data(), prompt, (size_t)k * 4) == 0) {
+                kr = k;
+                best_ram = &en;
+            }
+        }
+        if (best_ram) {
+            best_ram->last_s = m5_disk::wall_s();
+            best_blob = best_ram->blob;
         }
     }
     // 2. Best prefix match on NVMe disk cache
     auto [best_disk, kd] = e->disk.best_prefix(prompt, n, allow_exact);
     if (kr == 0 && kd == 0) return 0;
     // Pick longest reused prefix (tie-break: RAM is instant!)
-    if (kr >= kd && best_ram) {
-        if (seq_load(e, *best_ram->blob)) {
-            best_ram->last_s = m5_disk::wall_s();
+    if (kr >= kd && best_blob) {
+        if (seq_load(e, *best_blob)) {
             e->arch_loaded_ram.fetch_add(1, std::memory_order_relaxed);
             e->arch_last_src.store(2, std::memory_order_relaxed);
             e->lk_hist.set(prompt, kr);
@@ -4164,6 +4217,7 @@ bool kv_in_ram(Engine* e) { return e ? e->kv_uni : false; }
 void disk_persist(Engine* e) {
     if (!e || !e->disk.active()) return;
     e->disk.reap();
+    std::lock_guard<std::mutex> lk(e->arch_mu);
     for (auto& en : e->ram_arch) {
         if (!en.queued_disk && (int)en.toks.size() >= e->disk.min_tokens) {
             if (e->disk.enqueue(en.toks, en.blob, true)) en.queued_disk = true;

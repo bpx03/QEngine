@@ -134,7 +134,8 @@ FAMILIES = {
         adapter="m5flash_engine:M5FlashEngine",
         seg_mark="</s>",
         seg_cut=("[/INST]", "[/TOOL_RESULTS]", "[/SYSTEM_PROMPT]"),
-        max_ctx="model",          # 1,048,576 native context (unified host-RAM KV + lazy line cache)
+        max_ctx="model",          # 1,048,576 default native context (unified host-RAM KV + lazy line cache)
+        max_ctx_hard=4 << 20,     # explicit --max-ctx allowed up to 4M (NoPE attention, lazy unified KV)
         prefill_turns="slices",
         stats_file="~/.cache/qengine/m5flash_stats.json",
     ),

@@ -3,6 +3,7 @@
 COMMON env mapping, and M5FlashEngine adapter contract (prefix reuse, chunked prefill,
 content-hashed multimodal vision embeddings, vram_lend, time-sliced concurrency, grammar
 masking, and cancel/abort). No GPU or model checkpoint required."""
+import contextlib
 import ctypes
 import json
 import os
@@ -74,6 +75,26 @@ def test_profile_detection_and_args():
                 assert ns.prefill_chunk == 8192
                 assert ns.vision == 1
                 assert ns.mtp_k == 3
+            # Explicit --max-ctx above 1M (NoPE lazy unified KV): allowed up to 4M, capped above 4M
+            for req_ctx, exp_ctx in ((2097152, 2097152), (4194304, 4194304), (8388608, 4194304)):
+                ns2 = types.SimpleNamespace(
+                    model=flash_dir, devices="0,1,2,3", split=None, served_name=None, mtp_k=None,
+                    prefill_chunk=None, prefill_chunk_idle=None, engine_lib=None, max_ctx=req_ctx,
+                    max_ctx_given=True, drop_empty_turns=None, merge_system=None, template=None,
+                    vision=1, stats_file=A.STATS_DEFAULT, given={"max_ctx": req_ctx},
+                )
+                A.resolve_model_args(ns2)
+                assert ns2.max_ctx == exp_ctx, (req_ctx, ns2.max_ctx, exp_ctx)
+                assert ns2.ink_lines, f"expected informational note for --max-ctx {req_ctx}"
+            # Mistral 5 Nano stays capped at 1M
+            ns_nano = types.SimpleNamespace(
+                model=nano_dir, devices="0,1,2", split=None, served_name=None, mtp_k=None,
+                prefill_chunk=None, prefill_chunk_idle=None, engine_lib=lib_path, max_ctx=2097152,
+                max_ctx_given=True, drop_empty_turns=None, merge_system=None, template=None,
+                vision=1, stats_file=A.STATS_DEFAULT, given={"max_ctx": 2097152},
+            )
+            A.resolve_model_args(ns_nano)
+            assert ns_nano.max_ctx == 1048576, ns_nano.max_ctx
             # Missing library produces clear build hint
             os.remove(lib_path)
             ns = types.SimpleNamespace(
@@ -127,6 +148,7 @@ class _MockCLib:
         self.arch = {}  # tuple(toks) -> list(toks)
         self.embeds_calls = []
         self.lend_calls = []
+        self.gate_events = []
         self.spec_tok = 42
         self.last_src = ""
 
@@ -218,6 +240,14 @@ class _MockCLib:
         self.lend_calls.append((dev, nbytes))
         return 4 * (1 << 30)
 
+    @contextlib.contextmanager
+    def driver_gate(self):
+        self.gate_events.append(1)
+        try:
+            yield
+        finally:
+            self.gate_events.append(0)
+
     def stats_dict(self):
         return {"vram_slots": 6643, "lane_gb_s": 110.0}
 
@@ -274,10 +304,19 @@ def test_adapter_contract():
     assert f_g == 88, f"expected masked token 88 (77 banned), got {f_g}"
     eng.release(s2)
 
-    # 3. Vision VRAM lending hook (MistralVision.borrow / release)
+    # 3. Vision VRAM lending hook (MistralVision.borrow / release) + driver_gate enter/exit/exception safety
     assert eng.vram_lend(0, 1 << 30) == 4 * (1 << 30)
     assert eng.vram_lend(0, 0) == 4 * (1 << 30)
     assert mock.lend_calls == [(0, 1 << 30), (0, 0)]
+    with eng.driver_gate():
+        assert mock.gate_events == [1]
+    assert mock.gate_events == [1, 0]
+    try:
+        with eng.driver_gate():
+            raise RuntimeError("simulated vision launch failure")
+    except RuntimeError:
+        pass
+    assert mock.gate_events == [1, 0, 1, 0], mock.gate_events
 
     # 4. Abort flag stops prefill cleanly
     s3 = eng.start_begin(list(range(10, 40)))

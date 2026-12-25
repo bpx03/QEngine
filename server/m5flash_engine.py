@@ -15,6 +15,7 @@ RAM + NVMe .m5k conversation archiving:
     and preserved in RAM/NVMe archive keys for 0 ms image prefix reuse.
 """
 import bisect
+import contextlib
 import ctypes
 import json
 import os
@@ -109,6 +110,10 @@ class M5FlashCLib:
         if self.has_vram_lend:
             L.m5c_vram_lend.restype = ctypes.c_size_t
             L.m5c_vram_lend.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+        self.has_drv_gate = hasattr(L, "m5c_drv_gate")
+        if self.has_drv_gate:
+            L.m5c_drv_gate.restype = ctypes.c_int
+            L.m5c_drv_gate.argtypes = [ctypes.c_int]
         L.m5c_logits.restype = ctypes.POINTER(ctypes.c_float)
         L.m5c_logits.argtypes = [ctypes.c_void_p]
         self.has_logits = hasattr(L, "m5c_step_logits")
@@ -328,6 +333,17 @@ class M5FlashCLib:
             return int(nbytes)
         self.L.m5c_vram_release(self.h)
         return 0
+
+    @contextlib.contextmanager
+    def driver_gate(self):
+        if not self.has_drv_gate:
+            yield
+            return
+        self.L.m5c_drv_gate(1)
+        try:
+            yield
+        finally:
+            self.L.m5c_drv_gate(0)
 
     def stats_dict(self):
         raw = self.L.m5c_stats(self.h)
@@ -559,6 +575,10 @@ class M5FlashEngine(SteeringMixin):
 
     def vram_lend(self, dev, nbytes):
         return self.c.vram_lend(dev, nbytes)
+
+    def driver_gate(self):
+        """Serialize PyTorch vision launches / empty_cache between engine steps (m5c_drv_gate -> qe_drv::hold)."""
+        return self.c.driver_gate()
 
     def num_disk_archives(self):
         return int(self.c.archive_stats()[2])

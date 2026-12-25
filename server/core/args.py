@@ -127,9 +127,18 @@ def resolve_model_args(args):
     args.ink_lines = []
     if d.get("max_ctx") in ("model", "cap"):  # [ink-ctx-cap] Inkling: the model's limit (capped at the KV pool); cap: only a larger --max-ctx is cut to it
         mx = model_ctx_limit(prof.max_position)
+        hard = d.get("max_ctx_hard")  # optional profile ceiling for explicit --max-ctx above trained max_position_embeddings
         if d["max_ctx"] == "model" and not getattr(args, "max_ctx_given", True):
             args.max_ctx = mx or args.max_ctx
             args.max_ctx_model = True  # (review L1: the start-up context line says nothing is "lowered")
+        elif hard and mx and args.max_ctx > mx:
+            if args.max_ctx > hard:
+                args.ink_lines.append(f"[settings] --max-ctx {args.max_ctx:,} is above the {MODEL_NAMES[prof.family]} engine cap: "
+                                      f"capped at {hard:,} tokens")
+                args.max_ctx = hard
+            else:
+                args.ink_lines.append(f"[settings] --max-ctx {args.max_ctx:,} exceeds {MODEL_NAMES[prof.family]} trained "
+                                      f"max_position_embeddings ({mx:,}): allowed up to {hard:,}")
         elif mx and args.max_ctx > mx:  # (review L2)
             args.ink_lines.append(f"[settings] --max-ctx {args.max_ctx} is above what {MODEL_NAMES[prof.family]} serves: "
                                   f"capped at its {mx:,} tokens (and the KV pool)")
