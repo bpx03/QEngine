@@ -4111,7 +4111,13 @@ bool archive_save_ex(Engine* e, const int* toks, int n, int computed_toks, int s
     } else {
         if (e->pos != n) return false;
     }
-    const bool want_ram = e->arch_cap_gib > 0.0;
+    const bool has_hp = snap_slot >= 0
+        ? (e->mtp && snap_slot < (int)e->snap_hpos.size() && e->snap_hpos[snap_slot] >= 0 &&
+           snap_slot < (int)e->rk[0].hsnap.size() && e->rk[0].hsnap[snap_slot] != nullptr)
+        : (e->mtp && e->hprev_pos >= 0 && e->rk[0].hprev != nullptr);
+    const size_t blob_b = seq_blob_bytes(n, e->ngdp, e->natt, has_hp);
+    const uint64_t ram_cap = (uint64_t)(std::max(0.0, e->arch_cap_gib) * (double)(1ull << 30));
+    const bool want_ram = ram_cap > 0 && blob_b <= ram_cap;
     const bool want_disk = disk_eligible && e->disk.active() && n >= e->disk.min_tokens &&
                            (e->disk_eager || (e->disk_eager_min > 0 && computed_toks >= e->disk_eager_min) || !want_ram);
     if (!want_ram && !want_disk) return false;
@@ -4130,11 +4136,7 @@ bool archive_save_ex(Engine* e, const int* toks, int n, int computed_toks, int s
             }
         }
     }
-    const bool has_hp = snap_slot >= 0
-        ? (e->mtp && snap_slot < (int)e->snap_hpos.size() && e->snap_hpos[snap_slot] >= 0 &&
-           snap_slot < (int)e->rk[0].hsnap.size() && e->rk[0].hsnap[snap_slot] != nullptr)
-        : (e->mtp && e->hprev_pos >= 0 && e->rk[0].hprev != nullptr);
-    archive_pressure(e, seq_blob_bytes(n, e->ngdp, e->natt, has_hp));
+    archive_pressure(e, blob_b);
     auto blob = std::make_shared<std::vector<uint8_t>>();
     if (!seq_save_impl(e, snap_slot, *blob)) return false;
     std::vector<int> tv(toks, toks + n);
