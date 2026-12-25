@@ -1,8 +1,12 @@
-"""Prefix reuse of generated replies: keys of assistant turns (canonical tool-call arguments, QE_TURN_KEY_CANON), the same reply sent back."""
+"""Prefix reuse of generated replies: keys of assistant turns (canonical tool-call arguments, QE_TURN_KEY_CANON),
+the same reply sent back, and compact disk persistence of generated reply token IDs alongside --disk-cache."""
+import array
 import hashlib
 import json
 import os
 import re
+import struct
+import sys
 
 from formats.tools import _canon_json, _tool_props, open_tag_nogt
 
@@ -121,3 +125,215 @@ def turn_key(text):
 
 
 TURN_KEY_CANON = os.environ.get("QE_TURN_KEY_CANON", "1") != "0"
+
+# ----------------------------------------------------------------------------- disk persistence of generated reply IDs
+# Compact, tokenizer-scoped binary cache saved inside --disk-cache so restarts reproduce non-canonical BPE splits
+# (Generator.replies / Generator.gen_turns) and hit persisted KV archives instead of re-prefilling from scratch.
+# Format (little-endian):
+#   8B magic "QEREP001" | 1B mode (1=replies, 2=gen_turns) | 3B pad | 4B payload_len | 16B blake2b(payload) | payload
+# Mode 1 payload: uint32 n_entries, then LRU->MRU: 16B key | uint16 n_replies | n_replies * (uint32 n_tok | n_tok*4B int32)
+# Mode 2 payload: uint32 n_entries, then LRU->MRU: 16B key | uint32 n_tok | n_tok*4B int32
+_REP_MAGIC = b"QEREP001"
+_REP_HDR = struct.Struct("<8sB3xI16s")
+_REP_MODE_REPLIES = 1
+_REP_MODE_GENTURNS = 2
+
+
+def reply_cache_path(disk_dir, family, seg_cut, seg_mark, tok_json):
+    """Tokenizer- and format-scoped hidden filename inside --disk-cache (ignored by .m5k/.qfk/.hy4k scanners)."""
+    if not disk_dir:
+        return ""
+    h = hashlib.blake2b(digest_size=8)
+    h.update(f"{family}\0{seg_cut or ''}\0{seg_mark or ''}\0".encode("utf-8", "replace"))
+    h.update((tok_json or "").encode("utf-8", "replace"))
+    return os.path.join(disk_dir, f".qe_replies_{h.hexdigest()}.bin")
+
+
+def _arr_to_le_bytes(arr):
+    if sys.byteorder == "little" and arr.itemsize == 4:
+        return arr.tobytes()
+    out = array.array("i", arr)
+    if sys.byteorder != "little":
+        out.byteswap()
+    return out.tobytes()
+
+
+def _le_bytes_to_arr(buf, off, n):
+    end = off + 4 * n
+    arr = array.array("i")
+    arr.frombytes(buf[off:end])
+    if sys.byteorder != "little":
+        arr.byteswap()
+    return arr, end
+
+
+def save_reply_ids(path, entries, segmented, max_bytes):
+    """Atomically write generated reply token IDs to `path`, bounded by `max_bytes` (keeping MRU entries).
+    `entries`: list of (16B key, [array('i'), ...]) if segmented else list of (16B key, array('i')), in LRU->MRU order.
+    Returns (n_entries, n_tokens, file_bytes)."""
+    if not path or max_bytes <= _REP_HDR.size + 4:
+        return 0, 0, 0
+    mode = _REP_MODE_REPLIES if segmented else _REP_MODE_GENTURNS
+    budget = int(max_bytes) - _REP_HDR.size - 4
+    picked = []
+    used = 0
+    total_toks = 0
+    # Walk newest -> oldest (MRU first) so the most recent conversations always survive the size cap.
+    for key, val in reversed(entries):
+        if not isinstance(key, (bytes, bytearray)) or len(key) != 16:
+            continue
+        if segmented:
+            # Keep newest replies under this prompt key up to uint16 max
+            recs = [a for a in val if len(a) > 0][-0xFFFF:]
+            if not recs:
+                continue
+            sz = 16 + 2 + sum(4 + 4 * len(a) for a in recs)
+            if used + sz > budget:
+                # If a single prompt key has many replies, still fit its newest replies if possible
+                if used + 16 + 2 + 4 + 4 * len(recs[-1]) <= budget:
+                    fit = []
+                    sub = 16 + 2
+                    for a in reversed(recs):
+                        if used + sub + 4 + 4 * len(a) > budget:
+                            break
+                        fit.append(a)
+                        sub += 4 + 4 * len(a)
+                    if fit:
+                        fit.reverse()
+                        picked.append((bytes(key), fit))
+                        used += sub
+                        total_toks += sum(len(a) for a in fit)
+                if picked:
+                    break
+                continue
+            picked.append((bytes(key), recs))
+            used += sz
+            total_toks += sum(len(a) for a in recs)
+        else:
+            if not len(val):
+                continue
+            sz = 16 + 4 + 4 * len(val)
+            if used + sz > budget:
+                if picked:
+                    break
+                continue
+            picked.append((bytes(key), val))
+            used += sz
+            total_toks += len(val)
+    picked.reverse()  # restore LRU -> MRU order
+    parts = [struct.pack("<I", len(picked))]
+    if segmented:
+        for key, recs in picked:
+            parts.append(key)
+            parts.append(struct.pack("<H", len(recs)))
+            for a in recs:
+                parts.append(struct.pack("<I", len(a)))
+                parts.append(_arr_to_le_bytes(a))
+    else:
+        for key, a in picked:
+            parts.append(key)
+            parts.append(struct.pack("<I", len(a)))
+            parts.append(_arr_to_le_bytes(a))
+    payload = b"".join(parts)
+    digest = hashlib.blake2b(payload, digest_size=16).digest()
+    hdr = _REP_HDR.pack(_REP_MAGIC, mode, len(payload), digest)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = f"{path}.part.{os.getpid()}"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(hdr)
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return len(picked), total_toks, len(hdr) + len(payload)
+
+
+def load_reply_ids(path, segmented, max_bytes, vocab_size=0):
+    """Load and validate generated reply token IDs from `path` (bounded by `max_bytes`, keeping MRU entries).
+    Returns (entries_list_lru_to_mru, total_tokens) or ([], 0) if missing. Raises ValueError on corruption."""
+    if not path or max_bytes <= _REP_HDR.size + 4 or not os.path.exists(path):
+        return [], 0
+    with open(path, "rb") as f:
+        raw = f.read()
+    if len(raw) < _REP_HDR.size:
+        raise ValueError("truncated header")
+    magic, mode, plen, digest = _REP_HDR.unpack_from(raw, 0)
+    if magic != _REP_MAGIC:
+        raise ValueError("bad magic")
+    want_mode = _REP_MODE_REPLIES if segmented else _REP_MODE_GENTURNS
+    if mode != want_mode:
+        raise ValueError(f"mode mismatch ({mode} != {want_mode})")
+    if _REP_HDR.size + plen != len(raw) or plen < 4:
+        raise ValueError("truncated payload")
+    payload = memoryview(raw)[_REP_HDR.size:]
+    if hashlib.blake2b(payload, digest_size=16).digest() != digest:
+        raise ValueError("checksum mismatch")
+    (n_entries,) = struct.unpack_from("<I", payload, 0)
+    off = 4
+    entries = []
+    max_toks = max(1, int(max_bytes) // 4)
+    for _ in range(n_entries):
+        if off + 16 > plen:
+            raise ValueError("truncated key")
+        key = bytes(payload[off:off + 16])
+        off += 16
+        if segmented:
+            if off + 2 > plen:
+                raise ValueError("truncated reply count")
+            (nr,) = struct.unpack_from("<H", payload, off)
+            off += 2
+            recs = []
+            for _ in range(nr):
+                if off + 4 > plen:
+                    raise ValueError("truncated token count")
+                (nt,) = struct.unpack_from("<I", payload, off)
+                off += 4
+                if nt == 0 or off + 4 * nt > plen:
+                    raise ValueError("invalid token slice")
+                arr, off = _le_bytes_to_arr(payload, off, nt)
+                if vocab_size > 0 and any(t < 0 or t >= vocab_size for t in arr):
+                    raise ValueError("token id out of vocab range")
+                recs.append(arr)
+            if recs:
+                entries.append((key, recs))
+        else:
+            if off + 4 > plen:
+                raise ValueError("truncated token count")
+            (nt,) = struct.unpack_from("<I", payload, off)
+            off += 4
+            if nt == 0 or off + 4 * nt > plen:
+                raise ValueError("invalid token slice")
+            arr, off = _le_bytes_to_arr(payload, off, nt)
+            if vocab_size > 0 and any(t < 0 or t >= vocab_size for t in arr):
+                raise ValueError("token id out of vocab range")
+            entries.append((key, arr))
+    if off != plen:
+        raise ValueError("trailing bytes in payload")
+    # Enforce max_bytes cap on load too (e.g. if user lowered --disk-replies-mb between restarts), keeping MRU tail.
+    budget = int(max_bytes) - _REP_HDR.size - 4
+    kept = []
+    used = 0
+    total_toks = 0
+    for key, val in reversed(entries):
+        if segmented:
+            sz = 16 + 2 + sum(4 + 4 * len(a) for a in val)
+            nt = sum(len(a) for a in val)
+        else:
+            sz = 16 + 4 + 4 * len(val)
+            nt = len(val)
+        if used + sz > budget or total_toks + nt > max_toks:
+            if kept:
+                break
+            continue
+        kept.append((key, val))
+        used += sz
+        total_toks += nt
+    kept.reverse()
+    return kept, total_toks

@@ -117,8 +117,10 @@ def test_profile_detection_and_args():
         warns = MP.ignored_settings(
             MP.M5F,
             given={"archive_gib": 32.0, "disk_cache": "/tmp/kv", "disk_cache_gb": 200.0,
-                   "persist_idle": 15.0, "cpu_lane": "auto", "kv_ram": "auto", "vision": 1, "max_ctx": 1048576},
-            env={"QE_MAX_SEQS": "8", "QE_KV_ARCHIVE_GB": "32", "QE_DISK_CACHE": "/tmp/kv", "M5_DF_OPT": "1"},
+                   "disk_replies_mb": 64.0, "persist_idle": 15.0, "cpu_lane": "auto",
+                   "kv_ram": "auto", "vision": 1, "max_ctx": 1048576},
+            env={"QE_MAX_SEQS": "8", "QE_KV_ARCHIVE_GB": "32", "QE_DISK_CACHE": "/tmp/kv",
+                 "QE_DISK_REPLIES_MB": "64", "M5_DF_OPT": "1"},
         )
         assert warns == [], f"unexpected ignored_settings warnings: {warns}"
     print("PASS test_profile_detection_and_args")
@@ -146,6 +148,9 @@ class _MockCLib:
         self.toks = []
         self.snap0 = []
         self.arch = {}  # tuple(toks) -> list(toks)
+        self.arch_disk = set()  # tuple(toks) that are disk-eligible
+        self.snap_save_calls = []
+        self.ram_save_calls = []
         self.embeds_calls = []
         self.lend_calls = []
         self.gate_events = []
@@ -200,7 +205,26 @@ class _MockCLib:
     def archive_save(self, ids, computed_toks):
         if len(ids) != len(self.toks):
             return False
-        self.arch[tuple(int(x) for x in ids)] = list(self.toks)
+        k = tuple(int(x) for x in ids)
+        self.arch[k] = list(self.toks)
+        self.arch_disk.add(k)
+        return True
+
+    def archive_save_snap(self, slot, ids, computed_toks):
+        if slot != 0 or len(ids) != len(self.snap0) or len(self.snap0) > len(self.toks):
+            return False
+        k = tuple(int(x) for x in ids)
+        self.arch[k] = list(self.snap0)
+        self.arch_disk.add(k)
+        self.snap_save_calls.append((slot, len(ids), computed_toks))
+        return True
+
+    def archive_save_ram(self, ids):
+        if len(ids) != len(self.toks):
+            return False
+        k = tuple(int(x) for x in ids)
+        self.arch[k] = list(self.toks)
+        self.ram_save_calls.append(len(ids))
         return True
 
     def archive_reusable(self, ids, allow_exact=False):
@@ -329,10 +353,91 @@ def test_adapter_contract():
     assert eng.archive_more() is True
     pi = eng.pool_info()
     assert pi["max_context"] == 4096 and "m5flash" in pi and pi["m5flash"]["engine"]["vram_slots"] == 6643
+
+    # 6. Deferred clean prompt-snapshot archiving (>=64K follow-up never persists [THINK] tail to disk!)
+    eng.reset()
+    mock.arch.clear()
+    mock.arch_disk.clear()
+    mock.snap_save_calls.clear()
+    mock.ram_save_calls.clear()
+    # Pretend a 70,000-token prompt was previously archived, then a +10-token follow-up runs (<65536 delta -> deferred)
+    eng._archived_len = 70000
+    long_prompt = [1] + [20 + (i % 50) for i in range(70009)]  # 70,010 tokens
+    s_long = eng.start_begin(long_prompt)
+    assert eng.prefill_more(100000, s_long) is True
+    assert eng._unarchived and eng._pending_snap
+    # Simulate decode appending [THINK]... tokens to live_ids
+    eng.set_limit(s_long, 10)
+    eng.step_batch([s_long])
+    assert len(eng.live_ids) == len(long_prompt) + 2
+    assert len(eng.snap_ids) == len(long_prompt)
+    eng.release(s_long)
+    # Clean prompt snapshot (70,010 tok) was archived via archive_save_snap, NOT the 70,012-tok [THINK] live_ids!
+    assert len(mock.snap_save_calls) == 1 and mock.snap_save_calls[0][1] == len(long_prompt), mock.snap_save_calls
+    assert tuple(long_prompt) in mock.arch_disk
+    assert tuple(eng.live_ids) not in mock.arch_disk
+    # Live state was NOT rewound (thinking-retaining clients still get live hit!)
+    assert len(eng.live_ids) == len(long_prompt) + 2 and mock.pos() == len(long_prompt) + 2
     print("PASS test_adapter_contract")
+
+
+def test_reply_ids_disk_persistence():
+    import array
+    from core import turns as T
+
+    with tempfile.TemporaryDirectory() as d:
+        p1 = T.reply_cache_path(d, "mistral5-flash", ("[/INST]", "[/TOOL_RESULTS]"), "[INST]", '{"v":1}')
+        p2 = T.reply_cache_path(d, "qwen38-27b", None, "<|im_start|>", '{"v":2}')
+        assert os.path.basename(p1).startswith(".qe_replies_") and p1 != p2
+
+        # 1. Segmented mode (Mistral replies): round-trip + LRU->MRU order preserved + exact byte cap
+        k1 = b"\x01" * 16
+        k2 = b"\x02" * 16
+        k3 = b"\x03" * 16
+        entries = [
+            (k1, [array.array("i", [10, 20, 30])]),
+            (k2, [array.array("i", [2229, 135719]), array.array("i", [40, 50, 60, 70])]),
+            (k3, [array.array("i", [2246, 1903])]),
+        ]
+        ne, nt, nb = T.save_reply_ids(p1, entries, segmented=True, max_bytes=64 << 20)
+        assert (ne, nt) == (3, 11) and nb > 32
+        loaded, ntok = T.load_reply_ids(p1, segmented=True, max_bytes=64 << 20, vocab_size=262144)
+        assert ntok == 11 and [k for k, _ in loaded] == [k1, k2, k3]
+        assert [list(a) for a in loaded[1][1]] == [[2229, 135719], [40, 50, 60, 70]]
+
+        # Tight cap keeps newest (MRU) entries only
+        # Header(32) + n_entries(4) + k3(16+2+4+8=30) = 66 bytes; k2 needs 16+2+12+20=50 bytes -> cap=100 fits k3 only
+        ne_s, nt_s, nb_s = T.save_reply_ids(p1, entries, segmented=True, max_bytes=100)
+        assert nb_s <= 100 and ne_s >= 1
+        loaded_s, _ = T.load_reply_ids(p1, segmented=True, max_bytes=100, vocab_size=262144)
+        assert loaded_s[-1][0] == k3 and all(k != k1 for k, _ in loaded_s)
+
+        # Lowering cap on load trims oldest cleanly
+        T.save_reply_ids(p1, entries, segmented=True, max_bytes=64 << 20)
+        loaded_trim, _ = T.load_reply_ids(p1, segmented=True, max_bytes=80, vocab_size=262144)
+        assert [k for k, _ in loaded_trim] == [k3]
+
+        # Corruption detection (flipped byte -> ValueError)
+        raw = bytearray(open(p1, "rb").read())
+        raw[-1] ^= 0xFF
+        open(p1, "wb").write(raw)
+        try:
+            T.load_reply_ids(p1, segmented=True, max_bytes=64 << 20)
+            raise AssertionError("expected ValueError on corrupted reply cache")
+        except ValueError as ex:
+            assert "checksum" in str(ex)
+
+        # 2. Non-segmented mode (Qwen gen_turns): round-trip
+        gt = [(k1, array.array("i", [100, 101, 102])), (k2, array.array("i", [200, 201]))]
+        ne2, nt2, _ = T.save_reply_ids(p2, gt, segmented=False, max_bytes=1 << 20)
+        assert (ne2, nt2) == (2, 5)
+        ld2, nt2_l = T.load_reply_ids(p2, segmented=False, max_bytes=1 << 20, vocab_size=1000)
+        assert nt2_l == 5 and [(k, list(a)) for k, a in ld2] == [(k1, [100, 101, 102]), (k2, [200, 201])]
+    print("PASS test_reply_ids_disk_persistence")
 
 
 if __name__ == "__main__":
     test_profile_detection_and_args()
     test_adapter_contract()
+    test_reply_ids_disk_persistence()
     print("ALL MISTRAL 5 FLASH PROFILE & ADAPTER TESTS PASSED")

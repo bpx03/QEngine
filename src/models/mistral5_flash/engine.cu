@@ -351,6 +351,7 @@ struct Engine {
         std::shared_ptr<const std::vector<uint8_t>> blob;
         double last_s = 0.0;
         bool queued_disk = false;
+        bool disk_eligible = true;
     };
     double arch_cap_gib = 32.0;
     bool disk_eager = false;
@@ -3503,6 +3504,7 @@ void reset(Engine* e) {
     e->u_lc_contig = 0;
     e->lk_hist.clear();
     e->lk_adapt = {};
+    for (auto& sp : e->snap_pos) sp = -1;
     kv_trim(e);
 }
 int position(Engine* e) { return e->pos; }
@@ -3791,10 +3793,26 @@ size_t seq_blob_bytes(int pos, int ngdp, int natt, bool has_hprev) {
 }
 }  // namespace
 
-bool seq_save(Engine* e, std::vector<uint8_t>& blob) {
-    if (!e || !e->kv_uni || e->pos <= 0) return false;
-    const int pos = e->pos, ngdp = e->ngdp, natt = e->natt, R = e->R;
-    const bool has_hp = e->mtp && e->hprev_pos >= 0 && e->rk[0].hprev != nullptr;
+static bool seq_save_impl(Engine* e, int slot, std::vector<uint8_t>& blob) {
+    if (!e || !e->kv_uni) return false;
+    const bool from_snap = slot >= 0;
+    int pos = 0;
+    if (from_snap) {
+        if (slot >= (int)e->snap_pos.size() || e->snap_pos[slot] <= 0 || e->snap_pos[slot] > e->pos) return false;
+        if (slot >= (int)e->rk[0].snap.size() || (int)e->rk[0].snap[slot].size() < 2 * e->ngdp) return false;
+        pos = e->snap_pos[slot];
+    } else {
+        if (e->pos <= 0) return false;
+        pos = e->pos;
+    }
+    const int ngdp = e->ngdp, natt = e->natt, R = e->R;
+    const int hp_pos = from_snap
+        ? (slot < (int)e->snap_hpos.size() ? e->snap_hpos[slot] : -1)
+        : e->hprev_pos;
+    const bf16* hp_ptr = from_snap
+        ? (slot < (int)e->rk[0].hsnap.size() ? e->rk[0].hsnap[slot] : nullptr)
+        : e->rk[0].hprev;
+    const bool has_hp = e->mtp && hp_pos >= 0 && hp_ptr != nullptr;
     const size_t total = seq_blob_bytes(pos, ngdp, natt, has_hp);
     try {
         blob.resize(total);
@@ -3803,12 +3821,12 @@ bool seq_save(Engine* e, std::vector<uint8_t>& blob) {
     }
     madvise(blob.data(), blob.size(), MADV_HUGEPAGE);
     uint8_t* p = blob.data();
-    SeqBlobHdr hdr{SEQ_BLOB_MAGIC, pos, ngdp, natt, has_hp ? e->hprev_pos : -1, has_hp ? 1 : 0, 0, 0};
+    SeqBlobHdr hdr{SEQ_BLOB_MAGIC, pos, ngdp, natt, has_hp ? hp_pos : -1, has_hp ? 1 : 0, 0, 0};
     memcpy(p, &hdr, sizeof hdr);
     p += sizeof hdr;
     if (has_hp) {
         CK(cudaSetDevice(e->rk[0].dev));
-        CK(cudaMemcpyAsync(p, e->rk[0].hprev, (size_t)D * 2, cudaMemcpyDeviceToHost, e->rk[0].st));
+        CK(cudaMemcpyAsync(p, hp_ptr, (size_t)D * 2, cudaMemcpyDeviceToHost, e->rk[0].st));
         CK(cudaStreamSynchronize(e->rk[0].st));
         p += (size_t)D * 2;
     }
@@ -3826,9 +3844,11 @@ bool seq_save(Engine* e, std::vector<uint8_t>& blob) {
         const int gq = gh * GK, gk = gh * NHH * GK, gv = gh * NHH * GV, cc = gq + gk + gv;
         std::vector<float> tmp((size_t)(CONVW - 1) * cc);
         for (int i = 0; i < ngdp; i++) {
+            const float* src_ssm = from_snap ? K.snap[slot][2 * i + 1] : K.ssm[i];
+            const float* src_conv = from_snap ? K.snap[slot][2 * i] : K.conv[i];
             uint8_t* ds = ssm_base + (size_t)i * ssm_layer_b + (size_t)gh0 * GV * GK * 4;
-            CK(cudaMemcpyAsync(ds, K.ssm[i], (size_t)gh * GV * GK * 4, cudaMemcpyDeviceToHost, K.st));
-            CK(cudaMemcpyAsync(tmp.data(), K.conv[i], tmp.size() * 4, cudaMemcpyDeviceToHost, K.st));
+            CK(cudaMemcpyAsync(ds, src_ssm, (size_t)gh * GV * GK * 4, cudaMemcpyDeviceToHost, K.st));
+            CK(cudaMemcpyAsync(tmp.data(), src_conv, tmp.size() * 4, cudaMemcpyDeviceToHost, K.st));
             CK(cudaStreamSynchronize(K.st));
             float* dc = reinterpret_cast<float*>(conv_base) + (size_t)i * conv_layer_f;
             for (int j = 0; j < CONVW - 1; j++) {
@@ -3885,6 +3905,14 @@ bool seq_save(Engine* e, std::vector<uint8_t>& blob) {
         });
     }
     return true;
+}
+
+bool seq_save(Engine* e, std::vector<uint8_t>& blob) {
+    return seq_save_impl(e, -1, blob);
+}
+
+bool seq_save_snapshot(Engine* e, int slot, std::vector<uint8_t>& blob) {
+    return slot >= 0 && seq_save_impl(e, slot, blob);
 }
 
 bool seq_load(Engine* e, const std::vector<uint8_t>& blob) {
@@ -4007,7 +4035,7 @@ static void archive_pressure_locked(Engine* e, size_t upcoming_bytes) {
             if (it->last_s < lru->last_s) lru = it;
         }
         const double freed_gib = (double)lru->blob->size() / (double)(1ULL << 30);
-        if (e->disk.active() && !lru->queued_disk && (int)lru->toks.size() >= e->disk.min_tokens) {
+        if (e->disk.active() && lru->disk_eligible && !lru->queued_disk && (int)lru->toks.size() >= e->disk.min_tokens) {
             e->disk.enqueue(lru->toks, lru->blob, false);
         }
         e->ram_arch.erase(lru);
@@ -4024,7 +4052,8 @@ static void archive_pressure(Engine* e, size_t upcoming_bytes) {
     archive_pressure_locked(e, upcoming_bytes);
 }
 
-static void arch_insert_ram(Engine* e, std::vector<int> toks, std::shared_ptr<const std::vector<uint8_t>> blob, bool queued_disk) {
+static void arch_insert_ram(Engine* e, std::vector<int> toks, std::shared_ptr<const std::vector<uint8_t>> blob,
+                            bool queued_disk, bool disk_eligible = true) {
     std::lock_guard<std::mutex> lk(e->arch_mu);
     const uint64_t cap = (uint64_t)(std::max(0.0, e->arch_cap_gib) * (double)(1ull << 30));
     if (cap == 0 || !blob || blob->size() > cap) return;
@@ -4037,9 +4066,14 @@ static void arch_insert_ram(Engine* e, std::vector<int> toks, std::shared_ptr<co
                     toks.size(), blob_gib, av, e->ram_floor_gib);
         return;
     }
-    // Remove superseded shorter prefix (or duplicate) of the same conversation in RAM
+    // Remove superseded shorter prefix (or duplicate) of the same conversation in RAM.
+    // A RAM-only mid-decode park entry (disk_eligible == false) never erases a clean disk-eligible prompt checkpoint!
     for (auto it = e->ram_arch.begin(); it != e->ram_arch.end();) {
         if (it->toks.size() <= toks.size() && memcmp(it->toks.data(), toks.data(), it->toks.size() * 4) == 0) {
+            if (!disk_eligible && it->disk_eligible) {
+                ++it;
+                continue;
+            }
             it = e->ram_arch.erase(it);
         } else {
             ++it;
@@ -4052,8 +4086,8 @@ static void arch_insert_ram(Engine* e, std::vector<int> toks, std::shared_ptr<co
         for (auto it = e->ram_arch.begin(); it != e->ram_arch.end(); ++it) {
             if (it->last_s < lru->last_s) lru = it;
         }
-        // Spill to NVMe disk cache before evicting from RAM!
-        if (e->disk.active() && !lru->queued_disk && (int)lru->toks.size() >= e->disk.min_tokens) {
+        // Spill clean prompt checkpoints to NVMe disk cache before evicting from RAM
+        if (e->disk.active() && lru->disk_eligible && !lru->queued_disk && (int)lru->toks.size() >= e->disk.min_tokens) {
             e->disk.enqueue(lru->toks, lru->blob, false);
         }
         used -= std::min(used, (uint64_t)lru->blob->size());
@@ -4065,40 +4099,54 @@ static void arch_insert_ram(Engine* e, std::vector<int> toks, std::shared_ptr<co
     en.blob = std::move(blob);
     en.last_s = m5_disk::wall_s();
     en.queued_disk = queued_disk;
+    en.disk_eligible = disk_eligible;
     e->ram_arch.push_back(std::move(en));
     arch_recount(e);
 }
 
-bool archive_save(Engine* e, const int* toks, int n, int computed_toks) {
-    if (!e || !e->kv_uni || !toks || n <= 0 || e->pos != n) return false;
+bool archive_save_ex(Engine* e, const int* toks, int n, int computed_toks, int snap_slot, bool disk_eligible) {
+    if (!e || !e->kv_uni || !toks || n <= 0) return false;
+    if (snap_slot >= 0) {
+        if (snap_slot >= (int)e->snap_pos.size() || e->snap_pos[snap_slot] != n || n > e->pos) return false;
+    } else {
+        if (e->pos != n) return false;
+    }
     const bool want_ram = e->arch_cap_gib > 0.0;
-    const bool want_disk = e->disk.active() && n >= e->disk.min_tokens &&
+    const bool want_disk = disk_eligible && e->disk.active() && n >= e->disk.min_tokens &&
                            (e->disk_eager || (e->disk_eager_min > 0 && computed_toks >= e->disk_eager_min) || !want_ram);
     if (!want_ram && !want_disk) return false;
     e->disk.reap();
-    // Skip if exact token sequence is already in RAM (and disk if desired)
+    // Skip if exact token sequence is already in RAM (upgrading disk_eligible / enqueueing if needed)
     {
         std::lock_guard<std::mutex> lk(e->arch_mu);
         for (auto& en : e->ram_arch) {
             if ((int)en.toks.size() == n && memcmp(en.toks.data(), toks, (size_t)n * 4) == 0) {
                 en.last_s = m5_disk::wall_s();
-                if (want_disk && !en.queued_disk) {
+                if (disk_eligible) en.disk_eligible = true;
+                if (want_disk && en.disk_eligible && !en.queued_disk) {
                     if (e->disk.enqueue(en.toks, en.blob, false)) en.queued_disk = true;
                 }
                 return true;
             }
         }
     }
-    const bool has_hp = e->mtp && e->hprev_pos >= 0 && e->rk[0].hprev != nullptr;
+    const bool has_hp = snap_slot >= 0
+        ? (e->mtp && snap_slot < (int)e->snap_hpos.size() && e->snap_hpos[snap_slot] >= 0 &&
+           snap_slot < (int)e->rk[0].hsnap.size() && e->rk[0].hsnap[snap_slot] != nullptr)
+        : (e->mtp && e->hprev_pos >= 0 && e->rk[0].hprev != nullptr);
     archive_pressure(e, seq_blob_bytes(n, e->ngdp, e->natt, has_hp));
     auto blob = std::make_shared<std::vector<uint8_t>>();
-    if (!seq_save(e, *blob)) return false;
+    if (!seq_save_impl(e, snap_slot, *blob)) return false;
     std::vector<int> tv(toks, toks + n);
     bool qd = false;
     if (want_disk) qd = e->disk.enqueue(tv, blob, false);
-    if (want_ram) arch_insert_ram(e, std::move(tv), std::move(blob), qd);
+    if (want_ram) arch_insert_ram(e, std::move(tv), std::move(blob), qd, disk_eligible);
     e->arch_saved.fetch_add(1, std::memory_order_relaxed);
     return true;
+}
+
+bool archive_save(Engine* e, const int* toks, int n, int computed_toks) {
+    return archive_save_ex(e, toks, n, computed_toks, -1, true);
 }
 
 int archive_reusable(Engine* e, const int* prompt, int n, bool allow_exact) {
@@ -4219,7 +4267,7 @@ void disk_persist(Engine* e) {
     e->disk.reap();
     std::lock_guard<std::mutex> lk(e->arch_mu);
     for (auto& en : e->ram_arch) {
-        if (!en.queued_disk && (int)en.toks.size() >= e->disk.min_tokens) {
+        if (en.disk_eligible && !en.queued_disk && (int)en.toks.size() >= e->disk.min_tokens) {
             if (e->disk.enqueue(en.toks, en.blob, true)) en.queued_disk = true;
         }
     }

@@ -491,6 +491,7 @@ FLAGS = {
     "disk_cache": Knob(QWEN | {M5F}, note="no disk cache: conversations live in VRAM and host RAM only",
                        when=lambda v, a: bool(v)),
     "disk_cache_gb": Knob(QWEN | {M5F}, note="no disk cache"),
+    "disk_replies_mb": Knob(QWEN | {M5F}, note="no disk cache"),
     "persist_idle": Knob(QWEN | {M5F}, note="no disk cache"),
     "disk_eager": Knob(QWEN | {M5F}, note="no disk cache", when=lambda v, a: bool(v)),
     "presence_penalty": Knob(cap="penalty", note="the sampler has no presence / frequency penalty",
@@ -555,6 +556,7 @@ ENV = {
     "QE_STEER": Knob(QWEN | {DSV4, GLM, INK, M5}, note="activation steering is for Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash, GLM-5.3-Flash, Inkling-2-Mini and Mistral 5 Nano"),
     "QE_STEER_DIR": Knob(QWEN | {DSV4, GLM, INK, M5}), "QE_STEER_DEFAULT": Knob(QWEN | {DSV4, GLM, INK, M5}),
     "QE_DISK_CACHE": Knob(QWEN | {M5F}, note="no disk cache on this engine"),
+    "QE_DISK_REPLIES_MB": Knob(QWEN | {M5F}, note="no disk cache on this engine"),
     "QE_GLM_MODEL": Knob({GLM}),
     # server defaults that need an engine capability
     "QE_VRAM_LOW_MB": Knob({Q27}), "QE_VRAM_TARGET_MB": Knob({Q27}), "QE_SNAP_ASYNC": Knob({Q27}), "QE_SNAP_DEMOTE": Knob({Q27}), "QE_ARCHIVE_WAIT_S": Knob({Q27}),

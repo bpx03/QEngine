@@ -222,8 +222,10 @@ void snapshot(Engine* e, int slot);          // save recurrent state + position 
 bool restore(Engine* e, int slot);
 // TP-independent conversation state archive (RAM --archive-gib + NVMe --disk-cache / --disk-cache-gb / --disk-eager)
 bool seq_save(Engine* e, std::vector<uint8_t>& blob);
+bool seq_save_snapshot(Engine* e, int slot, std::vector<uint8_t>& blob);
 bool seq_load(Engine* e, const std::vector<uint8_t>& blob);
 bool archive_save(Engine* e, const int* toks, int n, int computed_toks);
+bool archive_save_ex(Engine* e, const int* toks, int n, int computed_toks, int snap_slot, bool disk_eligible);
 int archive_restore(Engine* e, const int* prompt, int n);
 int archive_restore_ex(Engine* e, const int* prompt, int n, bool allow_exact);
 int archive_reusable(Engine* e, const int* prompt, int n, bool allow_exact = false);

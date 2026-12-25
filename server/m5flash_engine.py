@@ -135,6 +135,15 @@ class M5FlashCLib:
         L.m5c_restore.argtypes = [ctypes.c_void_p, ctypes.c_int]
         L.m5c_archive_save.restype = ctypes.c_int
         L.m5c_archive_save.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
+        self.has_arch_snap = hasattr(L, "m5c_archive_save_snap")
+        if self.has_arch_snap:
+            L.m5c_archive_save_snap.restype = ctypes.c_int
+            L.m5c_archive_save_snap.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+                                                ctypes.c_int, ctypes.c_int]
+        self.has_arch_ram = hasattr(L, "m5c_archive_save_ram")
+        if self.has_arch_ram:
+            L.m5c_archive_save_ram.restype = ctypes.c_int
+            L.m5c_archive_save_ram.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
         L.m5c_archive_restore.restype = ctypes.c_int
         L.m5c_archive_restore.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
         self.has_arch_ex = hasattr(L, "m5c_archive_restore_ex")
@@ -287,6 +296,18 @@ class M5FlashCLib:
     def archive_save(self, ids, computed_toks):
         _arr, ptr, n = self._cint_buf(ids)
         return bool(self.L.m5c_archive_save(self.h, ptr, n, int(computed_toks)))
+
+    def archive_save_snap(self, slot, ids, computed_toks):
+        if not self.has_arch_snap:
+            return False
+        _arr, ptr, n = self._cint_buf(ids)
+        return bool(self.L.m5c_archive_save_snap(self.h, int(slot), ptr, n, int(computed_toks)))
+
+    def archive_save_ram(self, ids):
+        _arr, ptr, n = self._cint_buf(ids)
+        if self.has_arch_ram:
+            return bool(self.L.m5c_archive_save_ram(self.h, ptr, n))
+        return bool(self.L.m5c_archive_save(self.h, ptr, n, 0))
 
     def archive_restore(self, ids, allow_exact=False):
         _arr, ptr, n = self._cint_buf(ids)
@@ -478,6 +499,8 @@ class M5FlashEngine(SteeringMixin):
         self.snap_ids = []      # exact tokens stored in engine snapshot slot 0
         self._archived_len = 0
         self._unarchived = False
+        self._pending_snap = False
+        self._unarchived_computed = 0
         self._idle_dirty = False
         self._last_done_t = 0.0
         self._persist_idle = float(getattr(a, "persist_idle", 30.0) or 0.0)
@@ -621,6 +644,9 @@ class M5FlashEngine(SteeringMixin):
         self.held = None
         self.live_ids = []
         self.snap_ids = []
+        self._unarchived = False
+        self._pending_snap = False
+        self._unarchived_computed = 0
 
     def close(self):
         self._flush_pending_archive()
@@ -690,10 +716,27 @@ class M5FlashEngine(SteeringMixin):
             s.abort = flag
 
     def _flush_pending_archive(self, computed=0):
-        if self._unarchived and self.live_ids and self.c.pos() == len(self.live_ids):
-            self.c.archive_save(self.live_ids, computed)
+        if not self._unarchived:
+            return
+        comp = computed or self._unarchived_computed
+        # Prefer saving the clean pre-[THINK] prompt snapshot (slot 0) without disturbing live_ids:
+        # survives Open WebUI [THINK]-stripping AND supersedes older .m5k files cleanly (1 file/chat).
+        if (self._pending_snap and self.snap_ids and self.live_ids
+                and len(self.snap_ids) <= len(self.live_ids)
+                and self.live_ids[:len(self.snap_ids)] == self.snap_ids):
+            if self.c.archive_save_snap(0, self.snap_ids, comp):
+                self._archived_len = len(self.snap_ids)
+                self._unarchived = False
+                self._pending_snap = False
+                self._unarchived_computed = 0
+                self._idle_dirty = True
+                return
+        if self.live_ids and self.c.pos() == len(self.live_ids):
+            self.c.archive_save(self.live_ids, comp)
             self._archived_len = len(self.live_ids)
             self._unarchived = False
+            self._pending_snap = False
+            self._unarchived_computed = 0
             self._idle_dirty = True
 
     def _save_archive_now(self, computed=0):
@@ -701,7 +744,21 @@ class M5FlashEngine(SteeringMixin):
             self.c.archive_save(self.live_ids, computed)
             self._archived_len = len(self.live_ids)
             self._unarchived = False
+            self._pending_snap = False
+            self._unarchived_computed = 0
             self._idle_dirty = True
+
+    def _park_held(self):
+        """Park an active slot into RAM before switching away: flush clean prompt snapshot first,
+        then save mid-decode state as RAM-only so [THINK] tails never overwrite clean disk checkpoints."""
+        if self._unarchived and self._pending_snap:
+            self._flush_pending_archive()
+        if self.live_ids and self.c.pos() == len(self.live_ids):
+            hs = self.seqs.get(self.held)
+            if hs is not None and hs.first is None:
+                self.c.archive_save(self.live_ids, 0)
+            else:
+                self.c.archive_save_ram(self.live_ids)
 
     def _forward_slice(self, s, p0, p1):
         """Feed s.ids[p0:p1] into the engine, passing any BF16 vision embeddings in [p0, p1)."""
@@ -724,7 +781,7 @@ class M5FlashEngine(SteeringMixin):
     def _prepare_prefix(self, s, end_len):
         """Restore the longest cached prefix < end_len (from live KV, snapshot 0, RAM archive, or NVMe disk)."""
         if self.held is not None and self.held in self.seqs and self.live_ids:
-            self._save_archive_now(0)
+            self._park_held()
         if not s.cache or end_len <= 1:
             self.c.reset()
             self.live_ids = []
@@ -776,6 +833,11 @@ class M5FlashEngine(SteeringMixin):
                 pos = self.c.pos()
                 self.live_ids = list(s.ids[:pos])
                 s.fed = max(s.fed, min(len(s.ids), pos))
+                if pos > (s.reuse or 0):
+                    self._unarchived = True
+                    self._pending_snap = False
+                    self._unarchived_computed = pos - (s.reuse or 0)
+                    self._idle_dirty = True
             return False
         finally:
             self._in_pf = False
@@ -826,6 +888,16 @@ class M5FlashEngine(SteeringMixin):
                 self._forward_slice(s, s.fed, n_total - 1)
             s.fed = n_total
             t = self._masked_step_tok(s, int(s.safe_ids[-1]), real_tok=s.ids[-1])
+            self.c.snapshot(0)
+            self.snap_ids = list(s.ids)
+            computed = n_total - (s.reuse or 0)
+            if n_total < 65536 or (n_total - self._archived_len) >= 65536:
+                self._save_archive_now(computed)
+            else:
+                self._unarchived = True
+                self._pending_snap = True
+                self._unarchived_computed = computed
+                self._idle_dirty = True
             s.spec_armed = False
         else:
             self._forward_slice(s, s.fed, n_total)
@@ -838,6 +910,8 @@ class M5FlashEngine(SteeringMixin):
                 self._save_archive_now(computed)
             else:
                 self._unarchived = True
+                self._pending_snap = True
+                self._unarchived_computed = computed
                 self._idle_dirty = True
             t = self.c.spec_begin(s.samp)
             s.spec_armed = True
@@ -883,7 +957,7 @@ class M5FlashEngine(SteeringMixin):
         s = self.seqs[slot]
         # Park the currently held slot cleanly before switching
         if self.held is not None and self.held in self.seqs and self.live_ids:
-            self._save_archive_now(0)
+            self._park_held()
         self.counters["switches"] += 1
         s.sw += 1
         self.held = slot

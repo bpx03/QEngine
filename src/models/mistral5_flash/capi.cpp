@@ -103,6 +103,14 @@ int m5c_archive_save(void* h, const int* toks, int n, int computed_toks) {
     M5C_STEP;
     return m5::archive_save((m5::Engine*)h, toks, n, computed_toks) ? 1 : 0;
 }
+int m5c_archive_save_snap(void* h, int slot, const int* toks, int n, int computed_toks) {
+    M5C_STEP;
+    return m5::archive_save_ex((m5::Engine*)h, toks, n, computed_toks, slot, true) ? 1 : 0;
+}
+int m5c_archive_save_ram(void* h, const int* toks, int n) {
+    M5C_STEP;
+    return m5::archive_save_ex((m5::Engine*)h, toks, n, 0, -1, false) ? 1 : 0;
+}
 int m5c_archive_restore(void* h, const int* prompt, int n) {
     M5C_STEP;
     return m5::archive_restore((m5::Engine*)h, prompt, n);

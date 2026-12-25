@@ -24,7 +24,7 @@ from core.runtime import (LOOP_PROF, LoopProf, STEP_PROF, _NoProf, _pc, diag, ha
                           run_bounded, version_info)
 from core.detok import Detok
 from core.scheduler import AHEAD_NEAR, Admission, Ids, QaSplit, ReadRate, id_array
-from core.turns import WS, canon_turn, same_reply, turn_key
+from core.turns import WS, canon_turn, load_reply_ids, reply_cache_path, same_reply, save_reply_ids, turn_key
 from engine import Engine, EngineRefused, SequenceFault, StartRefused
 import engine_stats
 from features import loop_guard, tool_choice
@@ -217,6 +217,14 @@ class Generator:
         self.guards = {"triggers": 0, "recent": []}  # /api/stats loop_guard
         self.guard_seen = collections.OrderedDict()  # loop guard: stretch -> (total, repeats) for guard_total
         self.seg_lock = threading.Lock()
+        _rep_mb = float(getattr(args, "disk_replies_mb", 64.0) or 0.0)
+        self._reply_disk_bytes = int(max(0.0, _rep_mb) * (1 << 20)) if getattr(args, "disk_cache", "") and _rep_mb > 0 else 0
+        self._reply_disk_path = (reply_cache_path(args.disk_cache, prof.family, self.seg_cut, self.seg_mark, tok_json)
+                                 if self._reply_disk_bytes > 0 else "")
+        self._disk_reply_tok_cap = (self._reply_disk_bytes // 4) if self._reply_disk_bytes > 0 else 0
+        self._replies_gen = 0
+        self._replies_saved_gen = 0
+        self.load_replies()
         # end of turn: generation_config.json eos_token_id ([<|im_end|>, <|endoftext|>] for both
         # models) plus those two tokens by name
         self.eos = set(prof.eos_ids) | {self.tok.token_to_id(t) for t in ("<|im_end|>", "<|endoftext|>")
@@ -1105,6 +1113,7 @@ class Generator:
             except Exception as ex:  # (on the scheduler's thread)
                 print(f"look-up of own replies: {type(ex).__name__}, a cut reply is not kept", flush=True)
                 return
+        tok_cap = max(GEN_TURNS_TOKENS, getattr(self, "_disk_reply_tok_cap", 0))
         if getattr(self, "seg_cut", None):
             at = getattr(prompt, "at", None)
             if at is None or not len(out):
@@ -1114,12 +1123,13 @@ class Generator:
                 made.append(Reply(array.array("i", out)))
                 self.replies.move_to_end(at)
                 self.gen_turn_tokens += len(out)
+                self._replies_gen = getattr(self, "_replies_gen", 0) + 1
                 while len(made) > REPLIES_KEPT:  # the oldest that never came back; no such one: the oldest of far too many
                     i = next((i for i, r in enumerate(made[:-1]) if not r.after), None if len(made) <= 4 * REPLIES_KEPT else 0)
                     if i is None:
                         break
                     self.gen_turn_tokens -= len(made.pop(i).ids)
-                while self.gen_turn_tokens > GEN_TURNS_TOKENS and len(self.replies) > 1:
+                while self.gen_turn_tokens > tok_cap and len(self.replies) > 1:
                     self.gen_turn_tokens -= sum(len(r.ids) for r in self.replies.popitem(last=False)[1])
             return
         if self.im_start not in prompt[-16:]:
@@ -1131,10 +1141,66 @@ class Generator:
             old = self.gen_turns.pop(k, None)
             n = getattr(self, "gen_turn_tokens", 0) - (len(old) if old is not None else 0) + len(t)
             self.gen_turns[k] = t
-            while n > GEN_TURNS_TOKENS and len(self.gen_turns) > 1:
+            self._replies_gen = getattr(self, "_replies_gen", 0) + 1
+            while n > tok_cap and len(self.gen_turns) > 1:
                 _, x = self.gen_turns.popitem(last=False)
                 n -= len(x)
             self.gen_turn_tokens = n
+
+    def load_replies(self):
+        """Restore persisted generated reply token IDs from --disk-cache so restarts reproduce exact BPE splits."""
+        path = getattr(self, "_reply_disk_path", "")
+        cap = getattr(self, "_reply_disk_bytes", 0)
+        if not path or cap <= 0 or not os.path.exists(path):
+            return
+        try:
+            vocab = self.tok.get_vocab_size() if getattr(self, "tok", None) is not None else 0
+            entries, ntok = load_reply_ids(path, bool(self.seg_cut), cap, vocab_size=vocab)
+            sz_mb = os.path.getsize(path) / (1 << 20)
+        except (OSError, ValueError) as ex:
+            print(f"[disk-cache] reply IDs ignored ({os.path.basename(path)}: {ex})", flush=True)
+            return
+        if not entries:
+            return
+        with self.seg_lock:
+            if self.seg_cut:
+                self.replies.clear()
+                for k, recs in entries:
+                    self.replies[k] = [Reply(a) for a in recs]
+            else:
+                self.gen_turns.clear()
+                for k, a in entries:
+                    self.gen_turns[k] = a
+            self.gen_turn_tokens = ntok
+        print(f"[disk-cache] restored {len(entries)} reply-ID key(s), {ntok:,} tokens "
+              f"({sz_mb:.2f} MB, cap {cap / (1 << 20):.0f} MB)", flush=True)
+
+    def save_replies(self, force=False):
+        """Atomically persist generated reply token IDs to --disk-cache (lock-free disk I/O)."""
+        path = getattr(self, "_reply_disk_path", "")
+        cap = getattr(self, "_reply_disk_bytes", 0)
+        if not path or cap <= 0:
+            return
+        with self.seg_lock:
+            gen = getattr(self, "_replies_gen", 0)
+            if not force and gen == getattr(self, "_replies_saved_gen", 0):
+                return
+            if self.seg_cut:
+                snap = [(k, [r.ids for r in v]) for k, v in self.replies.items()]
+            else:
+                snap = list(self.gen_turns.items())
+        if not snap:
+            return
+        try:
+            n_ent, n_tok, n_bytes = save_reply_ids(path, snap, bool(self.seg_cut), cap)
+        except OSError as ex:
+            print(f"[disk-cache] reply IDs save failed ({ex})", flush=True)
+            return
+        with self.seg_lock:
+            self._replies_saved_gen = max(getattr(self, "_replies_saved_gen", 0), gen)
+        if n_ent:
+            print(f"[disk-cache] saved {n_ent} reply-ID key(s), {n_tok:,} tokens "
+                  f"({n_bytes / (1 << 20):.2f} MB / {cap / (1 << 20):.0f} MB cap)", flush=True)
 
     def system_end(self, ids):
         """Position of the first user turn: a snapshot there lets new sessions / subagents with
@@ -1510,6 +1576,8 @@ class Generator:
                             tick = getattr(e, "idle_tick", None)  # [dsv4-rel8-giveback] (DSV4) only here: never while queued
                             if tick is not None and not self.queue and not self.ctrl:
                                 tick()
+                            if getattr(self.args, "disk_eager", False) and not self.queue and not self.ctrl:
+                                self.save_replies()
                         except Exception:
                             pass
                         finally:
@@ -1529,6 +1597,7 @@ class Generator:
                               max(HANG_S, HANG_PERSIST_S) if fn == e.persist else None)
                     fn()
                     if fn == e.persist:
+                        self.save_replies()
                         print(f"persisted slots to the disk cache in {time.time() - t0:.1f}s "
                               f"({e.num_disk_archives()} archives on disk)", flush=True)
                 finally:

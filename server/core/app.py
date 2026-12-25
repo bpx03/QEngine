@@ -236,6 +236,7 @@ def main():
     # uvicorn returns after SIGTERM / SIGINT: save the live conversations before exiting
     if args.disk_cache:
         t0 = time.time()
+        gen.save_replies()
         gen.run_on_engine(gen.engine.persist)
         # Flash-Next queues its files: wait for them (bounded: a hung disk must not hold the exit), then what a full archive
         # could not take before those writes let go of their memory

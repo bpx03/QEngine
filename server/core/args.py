@@ -528,6 +528,10 @@ def parse_args(argv=None):
     ap.add_argument("--stats-file", default=STATS_DEFAULT,
                     help="all-time monitoring totals (dashboard)")
     ap.add_argument("--disk-cache-gb", type=float, default=200)
+    ap.add_argument("--disk-replies-mb", type=float, default=env_float("QE_DISK_REPLIES_MB", 64.0),
+                    help="with --disk-cache: max MB of generated reply token IDs persisted to disk so restarts "
+                         "reproduce the model's exact BPE splits and hit disk KV archives (0 = off; default 64 MB; "
+                         "env QE_DISK_REPLIES_MB)")
     ap.add_argument("--persist-idle", type=float, default=120,
                     help="seconds idle before live conversations are saved to the disk cache")
     ap.add_argument("--disk-eager", action="store_true",
@@ -555,6 +559,8 @@ def parse_args(argv=None):
         print(f"[env] warning: QE_LOOP_GUARD_TURNS={args.loop_guard_turns} is not 0 (off) or 2 to {loop_guard.WINDOW}, "
               f"using the model's default", file=sys.stderr, flush=True)
         args.loop_guard_turns = None  # (resolve_model_args: the profile's default)
+    if args.disk_replies_mb < 0:
+        ap.error(f"--disk-replies-mb {args.disk_replies_mb}: must be >= 0 (0 = off)")
     if args.logit_bias_file:  # [logit-bias] absolute (replica workers run in another directory: replica.worker_argv)
         args.logit_bias_file = os.path.abspath(os.path.expanduser(args.logit_bias_file))
     if args.main_bonus is not None:  # (review M2: old command lines keep starting)
