@@ -12,7 +12,7 @@ namespace gl {
 constexpr int EARLY_TH = 416, EARLY_DRY = 1 << 16;           // bytes of scratch of a block
 GL_HD constexpr int early_tiles_of(int nt) { return nt == 1 ? 2 : 3; }   // tiles of a block, by 12 of its 13 warps (the last one looks at the gate): measured
 struct Gate { unsigned* n; unsigned need; };
-struct Tiles { Mat m; int blocks, deep, late, help = 0; };    // help: the warp without a tile asks for the rows and their sums (Helper). deep: groups of each warp's columns that go to L2 while it waits, behind those in registers; late: cycles before the first load,
+struct Tiles { Mat m; int blocks, deep, late, help = 0, tile0 = 0, tile1 = 0; };    // help: the warp without a tile asks for the rows and their sums (Helper). deep: groups of each warp's columns that go to L2 while it waits, behind those in registers; late: cycles before the first load,
                                                              // so that the loads of whoever opens the gate go first
 DI void gate_open(const Gate& g, unsigned by) {               // by every thread of a block, behind its last write
     __threadfence();
@@ -62,12 +62,12 @@ template <int NT> struct Helper {
 
 // Block `block` of the tiles of q.m over the rows x (NT x 8 of them or fewer), 13 warps. It starts whenever it likes: x is not read before the gate opens. scratch: [EARLY_DRY] of this block.
 // out(tile, values [row][16] in shared memory, real, scratch): what becomes of a tile's 16 output columns, called by one warp; real = false in the dry pass
-// GATES: of the first product's matrix only the attention's gates, tiles 0 .. GATE_TILES - 1: a stretch at each end of it
+// GATES: of the first product's matrix only the attention's gates, tiles 0 .. GATE_TILES - 1: a stretch at each end of it. Of them those from Tiles::tile0 to tile1 - 1
 constexpr int GATE_TILES = KV_HEADS * GATE_H / 16, GATE_GAP = (RAW - KV_HEADS * GATE_H) / 16;
 template <int NT, bool GATES = false, class Out> DI void early_tiles(const Tiles& q, const Act& x, const Gate& gate, int block, EarlyShared<NT>& sh, char* scratch, const Out& out, int ck = 0) {
     constexpr int TILES = EarlyShared<NT>::TILES, NW = EarlyShared<NT>::WARPS, HOLD = 2;   // groups of columns in registers
     const Mat& m = q.m;
-    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, i = w / NW, warp = w % NW, tile = block * TILES + i;
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, i = w / NW, warp = w % NW, tile = block * TILES + i + (GATES ? q.tile0 : 0);
     const int g = lane >> 2, t = lane & 3, G = m.K / GRP;
     volatile int* const flag = &sh.go;
     if (tid == 0) *flag = 0;
@@ -93,7 +93,7 @@ template <int NT, bool GATES = false, class Out> DI void early_tiles(const Tiles
         __syncthreads();
         return;
     }
-    if (tile >= (GATES ? GATE_TILES : m.N / 16)) { if (!late) __syncthreads(); __syncthreads(); return; }
+    if (tile >= (GATES ? q.tile1 : m.N / 16)) { if (!late) __syncthreads(); __syncthreads(); return; }
     const int gb = warp * G / NW, ge = (warp + 1) * G / NW, mt = GATES && tile >= GATE_TILES / 2 ? tile + GATE_GAP : tile;   // mt: in the matrix
     const uint4* wp = m.w + ((size_t)mt * G + gb) * 128 + lane;
     const uint2* sp = m.sc + ((size_t)mt * G + gb) * 8 + g;

@@ -27,7 +27,7 @@ static FrontSet front_switch() {
 
 void Engine::Impl::open_fronts() {
     front.set = front_switch();
-    if (!(front.set.chunks || front.set.steps) || ng != 3 || whole_cards() != 3) return;
+    if (!(front.set.chunks || front.set.steps) || ng < 3 || whole_cards() != ng) return;
     Card& k = cards[1];
     on(k);
     size_t fr = 0, tot = 0;
@@ -64,7 +64,7 @@ bool Engine::Impl::more_copies() {
     front.copies.resize((uint32_t)(front.vm.mapped_bytes() / PAGE_B));
     return true;
 }
-void Engine::Impl::sync_copies() { for (cudaStream_t s : {cards[0].xs, cards[2].xs, cards[1].s}) { GL_CK(cudaStreamSynchronize(s)); joined(s); } }   // who writes them, who reads them
+void Engine::Impl::sync_copies() { for (cudaStream_t s : {key_card(0).xs, key_card(1).xs, cards[1].s}) { GL_CK(cudaStreamSynchronize(s)); joined(s); } }   // who writes them, who reads them
 // Asked about once a second: another program wants memory of card 1, or nobody has used the copies for a while (a program that asks for much in one piece is refused and
 // never shows here). The copies go, nothing else changes
 void Engine::Impl::give_copies() {

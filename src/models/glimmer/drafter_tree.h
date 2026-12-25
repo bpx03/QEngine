@@ -113,12 +113,16 @@ constexpr StepPrice STEP_PRICE[] = {
     // million tokens for each conversation's max(rows, 6).
     // The launches of the fifth common build are faster (9 to 12 / 13 to 16 / 17 to 20 / 21 to 24 / 25 to 28 / 29 to 32 rows 8.5 / 8.9 / 9.9 / 10.4 / 11.05 / 11.6 ms), but with
     // those times the planners take up to 3 rows more a round and gain nothing by it (46 texts, -0.6 to +0.6 %, "Build 5"): the table stays
-    {{7.45, 7.65, 7.9, 8.8, 9.25, 10.5, 10.9, 11.75, 12.2, 13.5, 13.9, 14.3, 14.7, 16.2, 16.7, 17.0, 17.4}, {0., 1.5, 1.85, 2.25, 2.7, 2.7, 2.4, 2.6, 2.8}, 0.0011, 0.00084, 6}};
+    {{7.45, 7.65, 7.9, 8.8, 9.25, 10.5, 10.9, 11.75, 12.2, 13.5, 13.9, 14.3, 14.7, 16.2, 16.7, 17.0, 17.4}, {0., 1.5, 1.85, 2.25, 2.7, 2.7, 2.4, 2.6, 2.8}, 0.0011, 0.00084, 6},
+    // four cards: those of three times what glimmer_run --speed gave on four over three, both on one machine (4 x RTX 3090 at 275 W, PCIe 4.0 x16, relaxed ordering), behind 12K:
+    // 0.84 to 0.90 up to 16 rows, 0.93 to 0.95 up to 32, the same beyond. The planner has not been tuned with them
+    {{6.45, 6.45, 6.7, 7.85, 8.35, 9.7, 10.25, 11.1, 11.55, 13.3, 13.9, 14.3, 14.7, 16.0, 16.5, 17.0, 17.4}, {0., 1.43, 1.8, 2.15, 2.6, 2.6, 2.3, 2.5, 2.7}, 0.0011, 0.00084, 6}};
 // Three cards, a reply that writes alone: 1 to 32 rows as they are since the new window attention, the helper warp and gates from the first row on.
 // With the planner before it brought +1.1 % tok/s; with the one that a lone reply has here nothing: -0.07 % (32 texts, standard error 0.20, "Build 6"). It stays because it says what a step costs.
 // Several replies keep the table above: with these prices four at once took 24.8 rows a step, not 28.6, and were 3.4 % slower, two were level (C99). The times are right for them too; what a
 // further row brings them is not measured
 constexpr StepPrice STEP_ALONE3 = {{6.8, 6.95, 7.2, 8.05, 8.4, 9.75, 10.2, 10.9, 11.5, 13.5, 13.9, 14.3, 14.7, 16.2, 16.7, 17.0, 17.4}, {0., 1.5, 1.85, 2.25, 2.7, 2.7, 2.4, 2.6, 2.8}, 0.0011, 0.00084, 6};
+constexpr StepPrice STEP_ALONE4 = {{5.9, 5.9, 6.1, 7.15, 7.6, 9.0, 9.6, 10.3, 10.9, 13.3, 13.9, 14.3, 14.7, 16.0, 16.5, 17.0, 17.4}, {0., 1.43, 1.8, 2.15, 2.6, 2.6, 2.3, 2.5, 2.7}, 0.0011, 0.00084, 6};   // the same way
 // The drafter's pass: rows of a block by the conversations that draft. A pass has 64 rows, so from nine conversations on there are two with 8 rows a block. pack: nine to twelve in one, with
 // 7, 6, 5, 5 rows: the second pass costs more than the last places of a block bring beside so many others (9 / 10 / 12 at once: one card +6.6 / 3.2 / 3.0 %, three +8.1 / 6.2 / 5.3 %)
 constexpr int PASS_ROWS = 64, PACK_FROM = 9, PACK_TO = 12;
@@ -165,7 +169,7 @@ struct Together {
     int on = -1;                                             // -1: by the number of cards, the replies in the round and their mean history (uses())
     static constexpr double LONG = 100.;                     // thousands of tokens: between 57K (4 at once -0.7 %) and 152K (+3.3 %), the two histories measured
     static constexpr double LONG3 = 40.;                     // three cards
-    bool uses(int cards, int replies, double depth) const { return on < 0 ? (cards == 3 && (replies == 1 || (replies >= 3 && depth >= LONG3))) || (cards == 1 && (replies == 1 || depth >= LONG)) : on != 0; }
+    bool uses(int cards, int replies, double depth) const { return on < 0 ? (cards >= 3 && (replies == 1 || (replies >= 3 && depth >= LONG3))) || (cards == 1 && (replies == 1 || depth >= LONG)) : on != 0; }
     double deep = -1;                                        // below 0: StepPrice::deep of the cards
     int least = -1;
     double gain = 1.;                                        // tests: the rate is multiplied by it
@@ -176,7 +180,7 @@ struct Together {
     int again = 0;                                           // measurements (--together-many): the learned prices start from the table once more
 };
 inline const bool round_off = [] { const char* e = getenv("GLIMMER_ROUND"); return e && !atoi(e); }();   // the kernels of before
-inline const StepPrice& step_table(int cards, bool old, int replies) { return (old || round_off) && cards == 1 ? STEP_OLD : cards == 3 && replies == 1 && !old ? STEP_ALONE3 : STEP_PRICE[cards - 1]; }
+inline const StepPrice& step_table(int cards, bool old, int replies) { return (old || round_off) && cards == 1 ? STEP_OLD : cards >= 3 && replies == 1 && !old ? cards == 3 ? STEP_ALONE3 : STEP_ALONE4 : STEP_PRICE[cards - 1]; }
 inline Together together_of(const char* e) {                  // "1,deep=0.86,least=13"
     Together t;
     if (!e) return t;

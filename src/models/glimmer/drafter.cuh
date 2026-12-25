@@ -16,7 +16,7 @@ void Engine::Impl::load_drafter(Card& c, Packer& pk) {
     SafeTensors st;
     st.open(file);
     Drafter& d = c.d;
-    const int r = c.rank, cut[2][NG_MAX + 1] = {{0, 4, 8, 8}, {0, 2, 5, 8}};   // K/V heads by card; card 0 also selects
+    const int r = c.rank, cut[3][NG_MAX + 1] = {{0, 4, 8, 8, 8}, {0, 2, 5, 8, 8}, {0, 2, 4, 6, 8}};   // K/V heads by card; card 0 also selects
     if (ng > 1) d.kv0 = cut[ng - 2][r], d.nkv = cut[ng - 2][r + 1] - d.kv0;
     const int o0 = ng > 1 ? shares.o[r] * 16 : 0, on = ng > 1 ? shares.o[r + 1] * 16 - o0 : HID, g0 = ng > 1 ? shares.glu[r] * 16 : 0, gn = ng > 1 ? shares.glu[r + 1] * 16 - g0 : FFN;
     const int w0 = ng > 1 ? shares.down[r] * 16 : 0, wn = ng > 1 ? shares.down[r + 1] * 16 - w0 : HID;

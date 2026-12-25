@@ -162,7 +162,7 @@ quickly: in a run of ten minutes before this version's queue settings it was 170
 time while more prompts wait than replies run, so the replies are written more slowly then (32 instead of 58 tok/s each in that test);
 `--prefill-share-min 0.5` turns that off. With a few conversations at once none of this matters.
 
-Not supported: audio (the sound of a video is ignored), the disk cache (`--disk-cache`), K/V in host RAM, and more than three cards.
+Not supported: audio (the sound of a video is ignored), the disk cache (`--disk-cache`), K/V in host RAM, and more than four cards (four: `GLIMMER_CARDS=4`).
 
 ## Context and memory
 

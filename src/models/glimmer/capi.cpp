@@ -78,7 +78,7 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
         say(kv_set.text());
         int present = 0;
         const std::vector<Gpu> asked = gpus(c.devices, present);
-        Cards cards = choose_cards(asked, present, c.slots, embedding_on_cards);
+        Cards cards = choose_cards(asked, present, c.slots, env_int("GLIMMER_CARDS", 3), embedding_on_cards);   // the most cards to use, up to 4
         for (const std::string& s : cards.log) say(s);
         if (std::none_of(asked.begin(), asked.end(), [](const Gpu& g) { return g.code; })) throw std::runtime_error("card " + std::to_string(asked[0].dev) + ": " + no_code(asked[0]));
         auto others = [&] { std::vector<int> v; for (const Gpu& g : asked) if (g.ok && g.arch >= 86 && std::find(cards.use.begin(), cards.use.end(), g.dev) == cards.use.end()) v.push_back(g.dev); return v; };

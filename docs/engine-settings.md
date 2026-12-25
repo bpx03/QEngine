@@ -822,7 +822,7 @@ The main ones (until 2.7.2 this table was on the [model page](models/muse-glimme
 | setting | default | what it does |
 |---|---|---|
 | `--model <dir>` (Docker `QE_MODEL`) | – | the model's folder; the assistant lies beside it |
-| `QE_DEVICES` | every GPU | cards to choose from, e.g. `0` or `0,2`; at most three are used |
+| `QE_DEVICES` | every GPU | cards to choose from, e.g. `0` or `0,2`; at most three are used (four with `GLIMMER_CARDS=4`) |
 | `QE_MAX_SEQS` (or `GLIMMER_SLOTS`) | `16` | conversations served at once, 1 to 32; more wait in the queue |
 | `QE_KV_ARCHIVE_GB` | 35 % of the RAM | host RAM for idle conversations, in GiB; `0` = none |
 | `GLIMMER_POOL_GB` | what is free, less 0.6 GB | card memory for the K/V pool, in GB per card. A smaller value leaves room for other programs |
@@ -836,6 +836,7 @@ The [model page](models/muse-glimmer-1.5.md#settings) has the settings most peop
 | `GLIMMER_SLOTS` | `QE_MAX_SEQS`, else `16` | conversations served at once, 1 to 32; more wait in the queue. Each one keeps room for its last 2,048 tokens on the cards (about 0.1 GB), so fewer leave more for long histories |
 | `GLIMMER_HOST_GB` | 35 % of the RAM | host RAM for copies of idle conversations, in GB of 10^9 bytes (`QE_KV_ARCHIVE_GB` sets the same in GiB); `0` = none. It is given back when the machine runs low |
 | `GLIMMER_POOL_GB` | what is free, less 0.6 GB | card memory for the K/V pool, in GB per card. The pool holds all conversations; a smaller one leaves room for other programs. Without this setting the engine takes the memory of its recorded steps into account, and with a [steering vector](advanced.md#activation-steering) those of steered steps too: the log's `K/V pool … with room for the graphs` line has the final size |
+| `GLIMMER_CARDS` | `3` | the most cards the engine uses. `4`: all four of a machine with four, for faster replies to a few conversations. With P2P it needs links that store into three other cards at once at full speed: where that collapses, start the driver with `NVreg_EnablePCIERelaxedOrderingMode=1` |
 | `GLIMMER_KV` | `8` | as above. `16` and `4` also change the arithmetic of the attention in these layers, so a greedy reply can differ from that of `8`. Another value stops the start |
 | `GLIMMER_KEEP_GB` | 0.6 on every card | card memory left free for other programs, in GB, one value per card in the order in which `--devices` names them (e.g. `0.6,1.5,0.6`; not given: 0, 1, 2). The value stays with its card, also when the engine puts the cards in another order or leaves one out. Values below 0.6, and cards without a value, count as 0.6. The K/V pool and, on the middle one of three cards, the copies of old keys and the image tower stop there. The Windows launcher sets 1.5 on a card that drives a display (3-card profile) |
 | `GLIMMER_TOWER_AHEAD` | 1; on Windows 1 with 64 GB of RAM or more, else 0 | `1`: the image tower's weights (1.7 GB of pinned RAM) are read behind the start; `0`: by the first image, which then waits for them |

@@ -161,7 +161,7 @@ template <bool STEER> DI void stream_norm(const StreamJob& J, int row, int T, fl
 // How fast stores leave for the other cards: bytes a tick of the SMs' clock, both halves of the answer in the unit in which travel_send waits. As many blocks as a step has rows, every one 512
 // contiguous bytes a warp to each of two places. First some ms of nothing: a card that has been idle counts slower ticks. ticks: of the slowest block, its stores through the link
 constexpr int PACE_BLOCKS = 24, PACE_ROUNDS = 24;
-__global__ void __launch_bounds__(416) k_link_rate(char* __restrict__ a, char* __restrict__ b, long long warm, long long* ticks) {
+__global__ void __launch_bounds__(416) k_link_rate(char* __restrict__ a, char* __restrict__ b, char* __restrict__ c, long long warm, long long* ticks) {
     const long long c0 = clock64();
     while (clock64() - c0 < warm) {}
     __syncthreads();
@@ -172,6 +172,7 @@ __global__ void __launch_bounds__(416) k_link_rate(char* __restrict__ a, char* _
         const uint4 v = make_uint4(i, 0, 0, 0);
         if (a) st4v(a + at, v);
         if (b) st4v(b + at, v);
+        if (c) st4v(c + at, v);
     }
     __threadfence();
     __syncthreads();

@@ -16,7 +16,7 @@ constexpr int kind_index(int l) { return is_global(l) ? l / 4 : l - l / 4; }   /
 // others. So the part of one K/V head (RAW_H rows from h * RAW_H), the same without its gate (RAW_Q rows) and k, v of both (KV_ROWS rows from KV_AT) are one range each
 constexpr int RAW = (2 * HEADS + 2 * KV_HEADS) * 128, RAW_H = RAW / 2, KV_AT = HEADS * 128, KV_ROWS = 2 * KV_HEADS * 128, GATE_H = HEADS / KV_HEADS * 128, RAW_Q = RAW_H - GATE_H;
 static_assert(RAW_Q >= 0 && RAW % 16 == 0 && GATE_H % 16 == 0, "tiles of the first product");
-constexpr int NG_MAX = 3;                                     // cards
+constexpr int NG_MAX = 4;                                     // cards
 
 // the drafter (DFlash-2, checkpoint "-assistant"): reads the residual behind these layers
 constexpr int TAPS = 5, TAP_LAYER[TAPS] = {1, 13, 25, 37, 49};

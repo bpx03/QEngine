@@ -1,5 +1,5 @@
 // Which of the machine's cards the engine runs on, and in which place. Several cards are faster than one in everything measured, so all that
-// can help are used, at most three. Host code, no CUDA: tests/glimmer_cards_unit.cpp
+// can help are used, at most three; four with GLIMMER_CARDS=4 (`most`). Host code, no CUDA: tests/glimmer_cards_unit.cpp
 #pragma once
 #include <algorithm>
 #include <array>
@@ -14,6 +14,9 @@ namespace gl {
 
 constexpr int DRAFT_RINGS = 40;                               // rings of the drafter: layers x K/V heads
 constexpr double FULL_CONTEXT = 1 << 20;                      // positions of the longest conversation
+
+// Cards with a K/V head of the global layers when there are several: both of two, the first and the last one of more. The ones between compute only
+inline bool holds_kv(int ng, int r) { return ng < 3 || r == 0 || r == ng - 1; }
 
 constexpr double KEEP_LEAST = 6e8;                            // bytes of a card that stay free for other programs in any case
 struct Gpu { int dev; bool ok; int arch, sms; double free, keep = KEEP_LEAST; bool code = true; };  // as asked for by number; ok: it exists and can be used; arch: 86 = Ampere; free bytes, those that stay free; code: this build has machine code for it
@@ -33,18 +36,18 @@ inline int waiting_blocks(int rows, int sms) { return std::min(rows, sms); }
 // Bytes a card needs beside its global pages: weights, drafter (card 0 also logits and samples), buffers, the rings of all slots.
 // whole: all weights, for prompt chunks of its own; else its rows of the matrices only
 inline double card_need(int ng, int r, bool whole, int slots) {
-    const bool kv = ng < 3 || r != 1;
+    const bool kv = holds_kv(ng, r);
     const double rings = (double)slots * ((whole || kv ? kv_set.rings() : 0) + DRAFT_RINGS / ng) * PAGE_B;
     return (whole ? 13.0e9 : 13.0e9 / ng) + 0.9e9 + (whole ? 1.6e9 : 0.5e9) + (r ? 0. : 0.7e9) + rings;
 }
 constexpr double PAGES_LEAST = 0.55e9;                        // a card holds all weights only if pages for 256K positions fit beside them
-inline bool fits_whole(int ng, int r, double free, int slots) { return free >= card_need(ng, r, true, slots) + (ng < 3 || r != 1 ? PAGES_LEAST : 0.); }
+inline bool fits_whole(int ng, int r, double free, int slots) { return free >= card_need(ng, r, true, slots) + (holds_kv(ng, r) ? PAGES_LEAST : 0.); }
 // free bytes as card_need, fits_whole and positions count them: they know of KEEP_LEAST and of an embedding in host memory. embed: it lies on the card (GLIMMER_EMBED_VRAM)
 inline double plan_free(double free, double keep, bool embed) { return free - (keep - KEEP_LEAST) - (embed ? 0.7e9 : 0.); }
 // positions its pool holds; a card without a K/V head: any number, if the card can take part at all
 inline double positions(int ng, int r, double free, int slots) {
     const double left = free - KEEP_LEAST - card_need(ng, r, ng == 1 || fits_whole(ng, r, free, slots), slots);
-    if (ng == 3 && r == 1) return left > 0 ? 1e18 : 0.;
+    if (!holds_kv(ng, r)) return left > 0 ? 1e18 : 0.;
     return std::max(0., left) / PAGE_B / (ng == 1 ? KV_HEADS : 1) * PAGE_POS;
 }
 
@@ -52,8 +55,12 @@ struct Cards { std::vector<int> use; int alone = 0; std::vector<std::string> log
 
 inline std::string no_code(const Gpu& x) { return "this build has no code for it: run ./build.sh glimmer without ARCHS, or with " + std::to_string(x.arch) + " in it"; }
 
-// asked: the cards in the order the user gave. Never empty: with nothing better the first one, whose start then says what is missing. embed(cards): do so many have the embedding?
+// asked: the cards in the order the user gave. Never empty: with nothing better the first one, whose start then says what is missing. embed(cards): do so many have the embedding? most: the most cards to use, up to four
+inline Cards choose_cards(const std::vector<Gpu>& asked, int present, int slots, int most_cards, bool (*embed)(int) = nullptr);
 inline Cards choose_cards(const std::vector<Gpu>& asked, int present, int slots, bool (*embed)(int) = nullptr) {
+    return choose_cards(asked, present, slots, 3, embed);
+}
+inline Cards choose_cards(const std::vector<Gpu>& asked, int present, int slots, int most_cards, bool (*embed)(int)) {
     Cards c;
     auto say = [&](int dev, const std::string& why) { c.log.push_back("card " + std::to_string(dev) + " is not used: " + why); };
     auto gb = [](double b) { char s[32]; snprintf(s, sizeof s, "%.1f GB", b / 1e9); return std::string(s); };
@@ -78,13 +85,18 @@ inline Cards choose_cards(const std::vector<Gpu>& asked, int present, int slots,
     });
     c.alone = best().dev;
     const double least = std::max(4096., alone(best()));     // more cards must not shorten the longest conversation
-    for (int ng = std::min(NG_MAX, (int)g.size()); ng > 1; ng--) {
+    most_cards = std::clamp(most_cards, 1, NG_MAX);
+    for (int ng = std::min(most_cards, (int)g.size()); ng > 1; ng--) {
         // the ones with more free memory (in steps of 2 GB), in the order given; of three the one with the least in the middle, if it is clearly less
         std::vector<int> i(g.size());
         for (size_t k = 0; k < i.size(); k++) i[k] = (int)k;
         std::stable_sort(i.begin(), i.end(), [&](int a, int b) { return (int)(g[a].free / 2e9) > (int)(g[b].free / 2e9); });
         i.resize(ng), std::sort(i.begin(), i.end());
         if (ng == 3) for (int k : {0, 2}) if (g[i[k]].free < std::min(g[i[1]].free, g[i[2 - k]].free) - 2e9) { std::swap(i[k], i[1]); break; }
+        if (ng == 4) for (int k : {0, 3}) {                  // of four the two with the least
+            const int m = g[i[1]].free > g[i[2]].free ? 1 : 2;
+            if (g[i[k]].free < g[i[m]].free - 2e9) std::swap(i[k], i[m]);
+        }
         double most = 1e18;
         for (int r = 0; r < ng; r++) most = std::min(most, positions(ng, r, room(g[i[r]], ng), slots));
         if (std::min(most, FULL_CONTEXT) < least) continue;
@@ -93,7 +105,7 @@ inline Cards choose_cards(const std::vector<Gpu>& asked, int present, int slots,
     }
     if (c.use.empty()) c.use = {c.alone};
     for (const Gpu& x : g) if (std::find(c.use.begin(), c.use.end(), x.dev) == c.use.end())
-        say(x.dev, c.use.size() == NG_MAX ? "the engine runs on at most three" : "with its " + gb(x.free) + " of free memory the others would hold less than card " + std::to_string(c.alone) + " alone");
+        say(x.dev, (int)c.use.size() == most_cards ? most_cards == 3 ? std::string("the engine runs on at most three (four: GLIMMER_CARDS=4)") : "the engine runs on at most " + std::to_string(most_cards) : "with its " + gb(x.free) + " of free memory the others would hold less than card " + std::to_string(c.alone) + " alone");
     return c;
 }
 

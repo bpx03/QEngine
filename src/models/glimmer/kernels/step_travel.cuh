@@ -38,22 +38,24 @@ DI void put_turned(bool write, const uint4& q, int sum, int j, int row, int K, i
 DI void travel_rest(const Link& l, const int* first, const Int8Rows& x, unsigned* rest, int row, int c) {
     const int lane = threadIdx.x & 31, half = lane >> 4, in = (lane & 15) * 16;
     const size_t base = (size_t)row * FFN;
-    int g0[2] = {}, n[2] = {};                               // groups of 256 columns of the two others
+    int g0[NG_MAX - 1] = {}, n[NG_MAX - 1] = {};              // groups of 256 columns of the others
 #pragma unroll
     for (int g = 0; g < NG_MAX; g++) {
         if (g >= l.ng || g == l.rank) continue;
         const int k = g < l.rank ? g : g - 1, a = first[g] >> 4, e = l.at[g + 1] >> 4;
         g0[k] = part_at(a, e, c), n[k] = part_at(a, e, c + 1) - g0[k];
     }
+    static_assert(NG_MAX == 4, "three others");
+    const int n1 = n[0] + n[1], all_n = n1 + n[2];
     constexpr int M = 8;                                     // words of a lane at a time
 #pragma unroll 1
-    for (int p0 = 0; p0 < n[0] + n[1]; p0 += 2 * M) {
+    for (int p0 = 0; p0 < all_n; p0 += 2 * M) {
         uint4 q[M];
         int gr[M];
 #pragma unroll
         for (int i = 0; i < M; i++) {                        // a group for each half of the warp
             const int p = p0 + 2 * i + half;
-            gr[i] = p < n[0] ? g0[0] + p : p < n[0] + n[1] ? g0[1] + p - n[0] : -1;
+            gr[i] = p < n[0] ? g0[0] + p : p < n1 ? g0[1] + p - n[0] : p < all_n ? g0[2] + p - n1 : -1;
             q[i] = make_uint4(0, 0, 0, 0);
             if (gr[i] >= 0) q[i] = ld4v(l.in + base + gr[i] * GRP + in);
         }
