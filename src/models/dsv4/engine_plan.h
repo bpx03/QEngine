@@ -1,8 +1,8 @@
 #pragma once
 // Split plan of the DSV4 engine: what each card holds for a given card count (attention heads by wo_a group, wo_b rows,
 // output head rows, the layer cut). Pure host arithmetic, no CUDA: tests/dsv4_plan_unit.cpp runs it on the CPU.
-// 3 cards give the numbers the engine always had; the arithmetic is general up to MAXCARDS, the engine runs 3 and 4
-// (card_count).
+// 3 cards give the numbers the engine always had; the arithmetic is general up to MAXCARDS, the engine runs 2, 3
+// and 4 (card_count; 2 and 4 are opt-in).
 #include <algorithm>
 #include <cstdlib>
 #include <string>
@@ -12,8 +12,6 @@ namespace dsv4 {
 
 constexpr int MAXCARDS = 8;   // size of every array indexed by a card
 constexpr int WOB_UNIT = 32;  // wo_b rows go in blocks of 32 (the weight's scale blocks)
-constexpr int WOB_MAX = 1728; // the largest wo_b share for 3 and more cards (row stride of d_ysl, X3 words per row)
-constexpr int WOA_MAX = 3;    // the largest wo_a share in groups for 3 and more cards (X2 words per row)
 
 // Shares by position: position 0 = the layer's owner, then the other cards in ascending order.
 struct AttnShares {
@@ -37,6 +35,33 @@ inline AttnShares attn_shares(int nc, int groups, int rows) {
     }
     return s;
 }
+
+// [dsv4-nc2] The largest share any card can get for nc cards, from attn_shares' own formulas (one source of
+// truth). The LL12 / GEMV row strides and the exchange buffers must fit the widest share of the card count that
+// runs, not one card count's share hardcoded as if universal: NC=2's shares are wider than NC=3's (wo_b 2560 rows
+// > 1728, wo_a 4 groups > 3), so sizing by the 3-card owner's share overflows them. NC=3 reproduces the historical
+// constants exactly (its widest share IS 1728 rows / 3 groups); NC=4 shrinks (1280 / 2, the extra slot capacity is
+// never read); NC=2 is the fix (2560 / 4). rows and groups are the model's (D rows, OG groups); the engine passes
+// them from engine.h.
+constexpr int att_max_rows(int nc, int rows) {   // max_i nn[i]: cut(i) = round(u * i / nc) * WOB_UNIT
+    const int u = rows / WOB_UNIT;
+    int m = 0;
+    for (int i = 0; i < nc; i++) {
+        const int c0 = (2 * u * i + nc) / (2 * nc) * WOB_UNIT, c1 = (2 * u * (i + 1) + nc) / (2 * nc) * WOB_UNIT;
+        m = std::max(m, c1 - c0);
+    }
+    return m;
+}
+constexpr int att_max_groups(int nc, int groups) {   // max_i ng[i], mirroring attn_shares' split
+    const int base = groups / nc, spare = groups % nc;
+    int m = 0;
+    for (int i = 0; i < nc; i++) m = std::max(m, base + (i >= nc - spare ? 1 : 0));
+    return m;
+}
+// [dsv4-nc2] compile-time proof of the non-regression: NC=3 keeps the historical share maxima bit for bit
+static_assert(att_max_rows(3, 5120) == 1728 && att_max_groups(3, 8) == 3, "NC=3 share maxima must not change");
+static_assert(att_max_rows(2, 5120) == 2560 && att_max_groups(2, 8) == 4, "NC=2 share maxima (the fix)");
+static_assert(att_max_rows(4, 5120) == 1280 && att_max_groups(4, 8) == 2, "NC=4 share maxima (shrinks, safe)");
 // cards in share order: the owner, then the others ascending
 inline void share_order(int nc, int owner, int* order) {
     int q = 0;
@@ -92,14 +117,15 @@ double layer_cut(int nc, int nl, int last_max, F value, std::vector<int>& cut) {
     return best;
 }
 
-// DSV4_NC: unset / empty = 3 (whatever the box has), "3", "4"; anything else is refused. Returns the card count, or 0
-// with the reason in err.
+// DSV4_NC: unset / empty = 3 (whatever the box has), "2", "3", "4"; anything else is refused. Returns the card
+// count, or 0 with the reason in err.
 inline int card_count(const char* v, int visible, std::string& err) {
     if (!v || !*v) return 3;
     char* end = nullptr;
     const long n = strtol(v, &end, 10);
-    if (end == v || *end || (n != 3 && n != 4)) {
-        err = std::string("DSV4_NC=") + v + ": DeepSeek runs on 3 cards (the default) or 4 (DSV4_NC=4)";
+    if (end == v || *end || (n != 2 && n != 3 && n != 4)) {
+        err = std::string("DSV4_NC=") + v +
+              ": DeepSeek runs on 3 cards (the default), 2 (DSV4_NC=2, opt-in) or 4 (DSV4_NC=4)";
         return 0;
     }
     if (visible < n) {

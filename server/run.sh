@@ -61,7 +61,8 @@ if [ "$_uniq" -gt "$_avail" ] || [ "${_max:-0}" -ge "$_avail" ]; then
   exit 1
 fi
 # DeepSeek-V4.1-Flash (a GGUF split set, general.architecture deepseek41) runs on the first 3 visible cards, with
-# DSV4_NC=4 on the first 4: with fewer, stop here instead of failing in the engine's load
+# DSV4_NC=2 on the first 2 or DSV4_NC=4 on the first 4 (both opt-in): with fewer, stop here instead of failing in the
+# engine's load
 _gg=""
 if [ -n "${_model:-}" ] && [ -d "$_model" ]; then
   for f in "$_model"/*-00001-of-*.gguf "$_model"/*.gguf; do [ -f "$f" ] && { _gg=$f; break; }; done
@@ -70,14 +71,18 @@ _ds4=0
 if [ -n "$_gg" ] && LC_ALL=C grep -qa deepseek41 < <(head -c 65536 "$_gg"); then
   [ "${DSV4_NC:-3}" = 4 ] && _ds4=1
   case "${DSV4_NC:-3}" in
-    3|4) ;;
-    *) echo "QEngine: DSV4_NC=$DSV4_NC: DeepSeek-V4.1-Flash runs on 3 cards (the default) or 4 (DSV4_NC=4)" >&2; exit 1 ;;
+    2|3|4) ;;
+    *) echo "QEngine: DSV4_NC=$DSV4_NC: DeepSeek-V4.1-Flash runs on 3 cards (the default), 2 (DSV4_NC=2, opt-in) or 4 (DSV4_NC=4)" >&2; exit 1 ;;
   esac
+  if [ "${DSV4_NC:-3}" = 2 ] && [ "$_avail" -lt 2 ]; then
+    echo "QEngine: DSV4_NC=2 needs 2 GPUs (24 GB each), but only $_avail GPU(s) visible (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES). Unset DSV4_NC for 3 cards" >&2
+    exit 1
+  fi
   if [ "${DSV4_NC:-3}" = 4 ] && [ "$_avail" -lt 4 ]; then
     echo "QEngine: DSV4_NC=4 needs 4 GPUs (24 GB each), but only $_avail GPU(s) visible (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES). Unset DSV4_NC for 3 cards" >&2
     exit 1
   fi
-  if [ "$_avail" -lt 3 ]; then
+  if [ "${DSV4_NC:-3}" != 2 ] && [ "$_avail" -lt 3 ]; then
     echo "QEngine: DeepSeek-V4.1-Flash needs 3 GPUs (24 GB each), but only $_avail GPU(s) visible (CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES). Select three cards with QE_DEVICES, e.g. QE_DEVICES=0,1,2 server/run.sh $PORT --model $_model" >&2
     exit 1
   fi

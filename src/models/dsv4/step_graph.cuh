@@ -105,8 +105,10 @@ static void cap_step(Engine* E, int s, bool async) {
             const int N = V - E->hr[last];
             if (E->head_qk[last].sq) linq(c, E->head_qk[last], xx, D, 1, c.d_logits + E->hr[last], V);
             else k_gemv_bf16<1><<<cdiv(N, 8), 256, 0, c.st>>>(E->head_k[last], N, D, xx, D, c.d_logits + E->hr[last], V);
-            if (last <= 2)
-                k_argmax_comb<<<1, 1024, 0, c.st>>>(c.d_logits, E->hr[last], V, c.rxx + 1, c.rxx + 2, tag + 1, c.d_tok);
+            if (last <= 2) {   // [dsv4-pd2] NC=2 (last == 1): one peer; c.rxx + 2 is never written then, and ll_wait
+                               // on it would never return -- pass nullptr (the kernel skips it)
+                k_argmax_comb<<<1, 1024, 0, c.st>>>(c.d_logits, E->hr[last], V, c.rxx + 1, last > 1 ? c.rxx + 2 : nullptr, tag + 1, c.d_tok);
+            }
             else for (int k = 0; k < last; k++) xgate_pull(c, c.rxx + 1 + k, tag + 1);
             if (last > 2) k_argmax_comb_n<<<1, 1024, 0, c.st>>>(c.d_logits, E->hr[last], V, c.rxx + 1, last, tag + 1, c.d_tok);
         } else {

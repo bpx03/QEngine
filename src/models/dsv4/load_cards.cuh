@@ -249,7 +249,10 @@
             c.ones = (float*)dmalloc(C * 4);
             DCK(cudaMemcpy(c.ones, one.data(), C * 4, cudaMemcpyHostToDevice));
         }
-        c.deq_elems = (size_t)4096 * 8192;
+        // [dsv4-pd2] NC=2 shares are 32 heads per card: wq_b (5120x1280) + wo_a (4x1024x5120) dequantized together
+        // need 33,554,560 > 33,554,432 (4096x8192) -- 128 elements short. 4096x16384 (as the 1214 engine's NC=2
+        // work) covers every card count with room; +64 MB per card.
+        c.deq_elems = (size_t)4096 * 16384;
         if (!bw) {   // prefill only
             c.deq = (bf16*)dmalloc(c.deq_elems * 2);
             c.w13 = (bf16*)dmalloc((size_t)2 * INTER * D * 2);
@@ -302,13 +305,13 @@
             c.rx1a = xalloc_shared(E, Engine::XB_X1A, (size_t)MAXR * X1AW * 16);
             c.d_cpflag = (int*)dmalloc((size_t)NL * 16 * 4);
             DCK(cudaMemset(c.d_cpflag, 0, (size_t)NL * 16 * 4));
-            c.rx2 = xalloc_shared(E, Engine::XB_X2, (size_t)NC * MAXR * X2W * 16);
-            c.rx3 = (uint4*)xalloc(E, (size_t)NC * MAXR * X3W * 16);
+            c.rx2 = xalloc_shared(E, Engine::XB_X2, (size_t)NC * MAXR * x2w_of(NC) * 16);
+            c.rx3 = (uint4*)xalloc(E, (size_t)NC * MAXR * x3w_of(NC) * 16);
             xzero(E, c.rx1, (size_t)MAXR * X1W * 16);
             xzero(E, c.rx1a, (size_t)MAXR * X1AW * 16);
-            xzero(E, c.rx2, (size_t)NC * MAXR * X2W * 16);
-            xzero(E, c.rx3, (size_t)NC * MAXR * X3W * 16);
-            c.d_ysl = (float*)dmalloc((size_t)MAXR * WOB_MAX * 4);
+            xzero(E, c.rx2, (size_t)NC * MAXR * x2w_of(NC) * 16);
+            xzero(E, c.rx3, (size_t)NC * MAXR * x3w_of(NC) * 16);
+            c.d_ysl = (float*)dmalloc((size_t)MAXR * wob_max(NC) * 4);   // [dsv4-nc2] was MAXR * 1728 * 4
             c.rxh = (uint4*)xalloc(E, (size_t)7008 * 16);   // (20480 + 4 + 512 + 2) / 3 words
             c.rxc = (uint4*)xalloc(E, (size_t)((o.maxctx / CAND_BS + 1 + 3) / 4 + 3) / 3 * 16 + 64);
             c.rxx = (uint4*)xalloc(E, (size_t)((D + 2) / 3) * 16);

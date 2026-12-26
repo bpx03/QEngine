@@ -440,8 +440,8 @@ def _card_ids(v):
 
 
 def dsv4_cards():
-    """The cards the DSV4 engine uses: the first 3 visible ones, 4 with DSV4_NC=4 (it refuses any other value)."""
-    return 4 if os.environ.get("DSV4_NC", "").strip() == "4" else 3
+    """The cards the DSV4 engine uses: the first 3 visible ones, 2 with DSV4_NC=2, 4 with DSV4_NC=4 (it refuses any other value)."""
+    return {"2": 2, "4": 4}.get(os.environ.get("DSV4_NC", "").strip(), 3)
 
 
 class Knob:
@@ -470,7 +470,7 @@ FLAGS = {
     # the first 4 of more, unless GLM_NGPU is set)
     # (feature_matrix_review L2: DSV4, the only engine without the flag, runs on the first 3 visible cards, or the
     # first 4 with DSV4_NC=4, so a leading subset or a longer list is ignored too)
-    "devices": Knob(ALL - {DSV4}, note="the engine uses the first 3 visible cards (4 with DSV4_NC=4); choose them with CUDA_VISIBLE_DEVICES",
+    "devices": Knob(ALL - {DSV4}, note="the engine uses the first 3 visible cards (2 with DSV4_NC=2, 4 with DSV4_NC=4); choose them with CUDA_VISIBLE_DEVICES",
                     when=lambda v, a: _card_ids(v) != [str(i) for i in range(dsv4_cards())]),
     "max_ctx": Knob(QWEN | {DSV4, INK, M5, GL}, when=lambda v, a: v is not None and v > 262144,
                     note="the engine serves its own maximum: GLM-5.3-Flash 262,144 (GLM_MAX_CTX sets it), gpt-oss-120B "

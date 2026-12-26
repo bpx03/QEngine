@@ -750,9 +750,11 @@
         // review r10 H2: the graph's hand-off and head are LL12 words, allocated only with the attention split
         // R17: DSV4_DSGRAPH=1: DSpark keeps the graph for its one-row steps (verify passes stay eager); opt-in: R17-3
         // measured the mix slower (verify passes' lane +12-30 %, unexplained)
+        // [dsv4-pd2] two cards: the graph's one-peer head split needs the step_graph NC >= 2 fix; without it the
+        // graph would combine a peer word no peer writes (ll_wait never returns)
         E->graph = getenv("DSV4_NOGRAPH") == nullptr && E->enq_thread && E->eg_nvme &&
                    (!E->dspark || getenv("DSV4_DSGRAPH") != nullptr) && o.dump.empty() &&
-                   E->asplit && E->cards.size() >= 3;
+                   E->asplit && E->cards.size() >= (E_pd2 ? 2 : 3);
         if (getenv("DSV4_NOGRAPH") == nullptr && !E->graph)
             logf_("step graph off (needs the enqueue thread, NVMe Engram rows, the attention split over the cards)\n");
         if (E->graph) logf_("decode step as one CUDA graph over the cards (captured one step ahead)\n");
@@ -803,7 +805,7 @@
           getenv("DSV4_CPU_ISA") ? " (DSV4_CPU_ISA)" : "");
     // [dsv4-pf2-cpu]: workers on the lane's CPUs 1 .. t - 1 (idle during a prefill; they block between runs: review cpu
     // H1), DSV4_CPUPF_SMT=1: + their siblings; only where moe_prefill can use them (distributed prefill)
-    if (pfcpu_on(E) && o.pdist && E->asplit && E->cards.size() >= 3 && o.chunk > MAXR) {
+    if (pfcpu_on(E) && o.pdist && E->asplit && E->cards.size() >= (E_pd2 ? 2 : 3) && o.chunk > MAXR) {   // [dsv4-pd2] workers where moe_prefill can use them (E_pd2)
         const int t = o.cpu_threads, np = (int)sysconf(_SC_NPROCESSORS_ONLN);
         std::vector<int> cpus;
         for (int k = 1; k < t && k < np; k++) cpus.push_back(k);

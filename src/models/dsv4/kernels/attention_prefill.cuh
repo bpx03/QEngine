@@ -623,6 +623,9 @@ __global__ void __launch_bounds__(256, 2) k_attn_tc5(const float* q, int pos0, c
                                                     int h0) {
     constexpr int NN = NHR / 8, MW = HD / 8 / 16;               // head columns; m16 dim tiles per PV warp
     static_assert(NHR % 8 == 0 && NN <= 8, "heads");
+    // [dsv4-pd2] 32 heads per card (NC=2's attention shares: 4 groups of AT_HG = 8): 4 S-role warps + the PV warps'
+    // 64 dims; tc5_smem<32>() = 52.25 KB dynamic (fits the 99 KB opt-in ceiling, attention.cuh raises it)
+    static_assert(NHR == 32 ? NN == 4 : true, "32 heads: 4 S-role warps");
     extern __shared__ __align__(16) char tsm[];
     __half* Qs = (__half*)tsm;                                  // [NHR][QS2]
     __half* Ks = Qs + NHR * QS2;                                // [16][QS2]

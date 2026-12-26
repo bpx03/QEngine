@@ -476,7 +476,7 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
         // X2: my o2 columns to the other cards
         PeerDst dst;
         for (int j = 0; j < NC; j++)
-            if (j != ki) dst.add(E->cards[j].rx2 + (size_t)ki * MAXR * X2W);
+            if (j != ki) dst.add(E->cards[j].rx2 + (size_t)ki * MAXR * x2w_of(NC));
         if (x2q_on(E, W, n)) {   // [dsv4-dec2-x2q]: my columns as wo_b's int8 input (k_q8r's values), sent int8 + scales
             int8_t* q = k.d_di8 + (size_t)A.g0 * OLR;
             float* qs = k.d_di8s + (size_t)A.g0 * OLR / 32;
@@ -497,16 +497,16 @@ static void attn_share(Engine* E, Card& k, int ki, const Layer& W, int l, int s,
             return xseg({{k.d_di8 + (size_t)B.g0 * OLR, OG * OLR / 4, B.ng * OLR / 4, 0, -1},
                          {k.d_di8s + (size_t)B.g0 * OLR / 32, OG * OLR / 32, B.ng * OLR / 32, 0, -1}});
         return xseg({{o2 + (size_t)B.g0 * OLR, OG * OLR, B.ng * OLR, 0, -1}});
-    }, [&](int j) { return k.rx2 + (size_t)j * MAXR * X2W; });
+    }, [&](int j) { return k.rx2 + (size_t)j * MAXR * x2w_of(NC); });
     const bool own = ki == W.card;
     float* y = own ? k.ao + A.n0 : k.d_ysl;
     if (x2q)   // the whole int8 input is in place: the GEMV without its k_q8r (same values)
-        i8_linear(st, (const int8_t*)A.wo_b.w, A.wo_b.sq, A.wo_b.N, A.wo_b.K, 0, nullptr, 0, n, y, own ? D : WOB_MAX, k.d_di8,
+        i8_linear(st, (const int8_t*)A.wo_b.w, A.wo_b.sq, A.wo_b.N, A.wo_b.K, 0, nullptr, 0, n, y, own ? D : wob_max(NC), k.d_di8,
                   k.d_di8s, (size_t)MAXR * NH * HD, true);
     else
-    linq(k, A.wo_b, o2, OG * OLR, n, y, own ? D : WOB_MAX);
+    linq(k, A.wo_b, o2, OG * OLR, n, y, own ? D : wob_max(NC));
     if (!own)   // X3: my wo_b rows to the owner
-        xpush(k, xseg({{k.d_ysl, WOB_MAX, A.nn, 0, -1}}), n, E->cards[W.card].rx3 + (size_t)ki * MAXR * X3W, nullptr, tag + 2);
+        xpush(k, xseg({{k.d_ysl, wob_max(NC), A.nn, 0, -1}}), n, E->cards[W.card].rx3 + (size_t)ki * MAXR * x3w_of(NC), nullptr, tag + 2);
 }
 static bool E_astage_off = getenv("DSV4_NOASTAGE") != nullptr;   // R9: old order (each card's whole share in turn)
 // [dsv4-200-chainA] X1a: the owner's bf16 qr to the peers (tag + 5), then each peer's stage 0 (pull, wq_b share)
@@ -597,7 +597,7 @@ static void attn_split(Engine* E, Card& c, const Layer& W, int l, int s, int n, 
     DCK(cudaSetDevice(c.dev));
     // X3: the other cards' wo_b rows into c.ao (R10: one launch)
     xpull_all(c, NC, oi, n, tag + 2, [&](int j) { return xseg({{c.ao + W.ash[j].n0, D, W.ash[j].nn, 0, -1}}); },
-              [&](int j) { return c.rx3 + (size_t)j * MAXR * X3W; });
+              [&](int j) { return c.rx3 + (size_t)j * MAXR * x3w_of(NC); });
 }
 // [dsv4-rel2-p1] (see kv_bytes)
 static void kv_alloc(Engine* E, Layer& W, bool main) {
@@ -791,14 +791,16 @@ static bool pfas_gemm(Card& k, const F8& Wsh, const bf16* wd, int grow0, int Nfu
     return true;
 }
 static bool pfas_ok(Engine* E, const Layer& W, int n) {
+    // [dsv4-pd2] NC = 2 (DSV4_PD2=0: not): 2 cards' shares are 32 heads (4 groups); without tc5<32> they would fall
+    // through the dispatch's tc5<24> and compute the wrong head range
     if (E_pfas_off || !E->asplit || E->hostx || W.dspark || n < E_pfas_min || n > 64 * 512 || !E->o.attn_tc || E_attn2_off ||
-        E->cards.size() < 3)   // (review pf4 M1: not in the no-P2P host-exchange mode)
+        E->cards.size() < (E_pd2 ? 2 : 3))   // (review pf4 M1: not in the no-P2P host-exchange mode)
         return false;
     const int NC = (int)E->cards.size();
     for (int j = 0; j < NC; j++) {
         const Layer::AShare& A = W.ash[j];
         if (!A.wq_b.sq || !A.wo_a.sq || !A.wo_b.sq || !E->cards[j].big) return false;
-        if (A.ng * AT_HG != 16 && A.ng * AT_HG != 24) return false;   // the k_attn_tc3 / tc5 instances
+        if (A.ng * AT_HG != 16 && A.ng * AT_HG != 24 && A.ng * AT_HG != 32) return false;   // the k_attn_tc3 / tc5 instances ([dsv4-pd2] 32: NC=2)
     }
     for (auto& k : E->cards) {
         if (k.as_init) continue;
@@ -815,6 +817,7 @@ static bool pfas_ok(Engine* E, const Layer& W, int n) {
         ok = ok && cudaFuncSetAttribute(KR_attn_tc3_24, cudaFuncAttributeMaxDynamicSharedMemorySize, tc3_smem<2, 24>()) == cudaSuccess;
         ok = ok && cudaFuncSetAttribute(KR_attn_tc5_16, cudaFuncAttributeMaxDynamicSharedMemorySize, tc5_smem<16>()) == cudaSuccess;
         ok = ok && cudaFuncSetAttribute(KR_attn_tc5_24, cudaFuncAttributeMaxDynamicSharedMemorySize, tc5_smem<24>()) == cudaSuccess;
+        ok = ok && cudaFuncSetAttribute(KR_attn_tc5_32, cudaFuncAttributeMaxDynamicSharedMemorySize, tc5_smem<32>()) == cudaSuccess;   // [dsv4-pd2] 52.25 KB < 99 KB
         if (!ok) {   // review pf4 L5: degrade (the split stays off; what was created is kept, a few MB)
             cudaGetLastError();
             logf_("prefill attention split: no cublasLt / workspace / events on card %d: off\n", k.dev);
@@ -980,8 +983,10 @@ static void attn_pfsplit(Engine* E, Card& c, const Layer& W, int l, int s, int n
                 KR_attn_tc3_24<<<m, 256, tc3_smem<2, 24>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
             else if (nh == 16)   // [dsv4-pf13-attnsrc] transposed core, bit-identical to k_attn_tc3
                 KR_attn_tc5_16<<<m, 256, tc5_smem<16>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
-            else
+            else if (nh == 24)
                 KR_attn_tc5_24<<<m, 256, tc5_smem<24>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
+            else   // [dsv4-pd2] nh == 32 (two cards' shares: no tc3 instance for 32 heads; still tc5)
+                KR_attn_tc5_32<<<m, 256, tc5_smem<32>(), k.st>>>(q, s + b0, kvp, ck, sp, nsel, ITOPK, A.sink, o, h0);
             rope(k.st, o + (size_t)h0 * HD, NH * HD, m, nh, HD, k.cosv[kind], k.sinv[kind], s + b0, 1, 1);
             k_to_bf16s<<<cdiv((size_t)m * nh * HD, 256), 256, 0, k.st>>>(o + (size_t)h0 * HD, NH * HD, m, nh * HD,
                                                                        ob + (size_t)h0 * HD, NH * HD);

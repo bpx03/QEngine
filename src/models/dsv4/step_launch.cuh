@@ -27,6 +27,7 @@ static const auto KR_attn_tc3_16 = E_kvpk ? k_attn_tc3<1, 16, true> : k_attn_tc3
 static const auto KR_attn_tc3_24 = E_kvpk ? k_attn_tc3<2, 24, true> : k_attn_tc3<2, 24, false>;
 static const auto KR_attn_tc5_16 = E_kvpk ? k_attn_tc5<16, true> : k_attn_tc5<16, false>;
 static const auto KR_attn_tc5_24 = E_kvpk ? k_attn_tc5<24, true> : k_attn_tc5<24, false>;
+static const auto KR_attn_tc5_32 = E_kvpk ? k_attn_tc5<32, true> : k_attn_tc5<32, false>;
 static const auto KR_idx_score = E_kvpk ? k_idx_score<true> : k_idx_score<false>;
 static const auto KR_idx_sr_all = E_kvpk ? k_idx_sr<false, true> : k_idx_sr<false, false>;
 static const auto KR_idx_sr_cand = E_kvpk ? k_idx_sr<true, true> : k_idx_sr<true, false>;
@@ -457,8 +458,8 @@ static void xring_dump(const Engine* E) {
         one(k, "X1", c.rx1, (size_t)MAXR * X1W);
         for (int j = 0; j < nc; j++) {
             const std::string f = " from " + std::to_string(j);
-            if (c.rx2) one(k, ("X2" + f).c_str(), c.rx2 + (size_t)j * MAXR * X2W, (size_t)MAXR * X2W);
-            if (c.rx3) one(k, ("X3" + f).c_str(), c.rx3 + (size_t)j * MAXR * X3W, (size_t)MAXR * X3W);
+            if (c.rx2) one(k, ("X2" + f).c_str(), c.rx2 + (size_t)j * MAXR * x2w_of(nc), (size_t)MAXR * x2w_of(nc));
+            if (c.rx3) one(k, ("X3" + f).c_str(), c.rx3 + (size_t)j * MAXR * x3w_of(nc), (size_t)MAXR * x3w_of(nc));
             if (c.rx5h) one(k, ("X5 headers" + f).c_str(), c.rx5h + (size_t)j * MAXR * TOPK, (size_t)MAXR * TOPK);
             if (c.rx5) one(k, ("X5 rows" + f).c_str(), c.rx5 + (size_t)j * MAXR * TOPK * YW, (size_t)MAXR * TOPK * YW);
         }
