@@ -63,5 +63,7 @@ script checks `k_q8tc` / `k_q8w` / `k_dec8` for register spills: a spill warning
 
 ## Pitfalls
 
+- `logprobs`: `qe_logits_capture` goes behind `qe_start_begin`; such a slot steps one row without drafts and `qe_logits_read` has row 0 only.
+  Penalties change `h.logits`, so the kept row is read before them.
 - `*.inc` pieces are members of `Engine::Impl`: code moved out of the struct (or into it) changes meaning.
 - `kernels/prefill.cuh` must stay self-contained: include nothing but `engine.h`.

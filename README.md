@@ -46,7 +46,7 @@ Speeds, memory and download sizes are under [Supported models](#supported-models
 - **Image input** on six models, **video input** on one (Muse Glimmer 1.5) and **steering vectors** on seven
 - **Windows installer** with a chat page and model downloads
 
-The [feature matrix](docs/features.md) lists what each model supports. The current release is 2.7.0
+The [feature matrix](docs/features.md) lists what each model supports. The current release is 2.7.1
 ([release notes](https://github.com/bpx03/QEngine/releases)).
 
 ## Quick start
@@ -64,7 +64,7 @@ Requirements:
 ### Windows
 
 1. Download and run the
-   [installer](https://github.com/bpx03/QEngine/releases/download/v2.7.0/QEngine-2.7.0-win-x64-setup.exe). It is not
+   [installer](https://github.com/bpx03/QEngine/releases/download/v2.7.1/QEngine-2.7.1-win-x64-setup.exe). It is not
    signed. If Windows shows a warning, select "More info", then "Run anyway".
 2. Open QEngine from the desktop and download the recommended model on the Models page.
 3. Open the Chat page and send a message. The first reply takes longer, because the model has to load.

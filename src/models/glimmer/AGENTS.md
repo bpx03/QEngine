@@ -33,7 +33,7 @@
 | `kernels/step_quant.cuh`, `step_rows.cuh` | INT8 rows; one card: by columns |
 | `vision_work.cuh` | the tower between steps, in lent memory |
 | `memory_guard.cuh`, `memory_slab.h` | pool memory for others; host slabs |
-| `vision.h` | the image tower's interface |
+| `vision.h` | the image tower's interface and rules |
 | `vision.cu`, `vision_kernels.cuh`, `vision_video.cuh` | weights, batches, launches; kernels; video |
 | `vision_layout.h`, `vision_resize.h`, `vision_cache.h` | host only: layouts; resize; places of rows |
 
@@ -44,7 +44,7 @@ Not used: moe, router, tier, hc.
 ## Build
 
 - `bash src/models/glimmer/build.sh` -> `build_glimmer/glimmer_run`, `build_glimmer/libqglimmer.so`. Windows: `CMakeLists.txt` -> `qglimmer.dll`.
-- Variables: `SWITCHES.md`; a user's own: `GLIMMER_SLOTS` (default `QE_MAX_SEQS`, else 16; at most 32), `GLIMMER_HOST_GB` (host copies; default 35 % of the RAM; given back under pressure), `GLIMMER_POOL_GB` (default: what is free), `QE_VRAM_ADAPT=0` (the pool never gives way), `GLIMMER_DRAFTER` (directory, `off`; off by itself with too little memory), `GLIMMER_FRONT=0` (no copies of old keys on card 1), `GLIMMER_ROUTE=0` (three cards: every card stores into two others, also where that is slow), `QE_VISION_CARDS=1` (videos on card 0), `QE_VISION_LOG=1` (its passes), `QE_EXIT_HOOK_S`.
+- Variables: `SWITCHES.md`; a user's own: `GLIMMER_SLOTS` (default `QE_MAX_SEQS`, else 16; at most 32), `GLIMMER_HOST_GB` (host copies; default 35 % of the RAM), `GLIMMER_POOL_GB` (default: what is free), `QE_VRAM_ADAPT=0` (the pool never gives way), `GLIMMER_DRAFTER` (directory, `off`), `GLIMMER_FRONT=0` (no copies of old keys on card 1), `GLIMMER_ROUTE=0` (three cards: each stores into both others, also where that is slow), `QE_VISION_CARDS=1` (videos on card 0), `QE_VISION_LOG=1` (its passes), `QE_EXIT_HOOK_S`.
 - The image tower alone: `tools/glimmer/vision_test.sh build`; without `-use_fast_math`, with `--expt-relaxed-constexpr`.
 
 ## Without P2P
@@ -55,9 +55,9 @@ Not used: moe, router, tier, hc.
 
 - No GPU: `tools/glimmer/win_check.sh` (MSVC refuses); `tests/glimmer_*_unit.cpp` (pages, order check, choice of cards, conversations); `tests/glimmer_close_unit.py`; `python3 tests/test_glimmer_vision.py` (resize, layouts, cache; with nvcc also `vision.cu` on a CUDA stand-in).
 - Benches in `tools/glimmer/`: `go_test.sh`, `pf_test.sh` (products; chunks), `round_test.sh`, `att_test.sh` (attention; `GL_BITS=1`: same bits).
-- Tuning: `glimmer_run --arms "-;kp4=0;pick=128;segs=24"`: settings in turn, one table.
+- Tuning: `glimmer_run --arms "-;kp4=0;pick=128;segs=24"`: settings in turn.
 - Engine: `tests/glimmer_start_test.py`; `glimmer_run --nll` (`tools/glimmer/gl_ref.py`), `--bits`, `--turns`, `--arms "A;B" --twin 2` (real rounds).
-- Several cards: `--devices 0,1,2 --bits --ref FILE` gives the bits of one card (its run wrote FILE). After a change of an exchange or a launch also with `GLIMMER_STALL=N` (cards late at random) and `GLIMMER_ORDER=1` (bits can be right by luck).
+- Several cards: `--devices 0,1,2 --bits --ref FILE` gives the bits of one card. After a change of an exchange or a launch also with `GLIMMER_STALL=N` (cards late at random) and `GLIMMER_ORDER=1`.
 - Server: `tests/glimmer_live_test.py`, `tests/glimmer_image_live_test.py`, `tests/glimmer_video_live_test.py`, `tests/glimmer_params_live_test.py` (start the server with its vector), `tests/glimmer_long_test.py` (long histories; also with `GLIMMER_POOL_GB=0.9`), `tests/glimmer_vram_test.py`.
 - Images: `vision_test.sh run one --contract IMG` (the interface), `run one IMG` (rows against `gl_vref.py`; also one of fewer than 224 tokens, no multiple of 16); after a change to streams, events or memory `run all --cards 3 [--no-peer] --jitter IMG`: every bit must stay; pairs: `--cards 3 --deal VID..`.
 
@@ -84,7 +84,5 @@ Not used: moe, router, tier, hc.
 - `Conv::ids` name an image's positions by its content (ids from `IMG_TOKEN` on, compared as tokens are); only the ids of a run name rows.
 - Pages of the pool can move (`Engine::Impl::clear`): page numbers live in `Slot` and its device tables only.
 - Writers of a pool page call `KvPool::written`: card 1 may have a copy.
-- Image rows are normalized already.
 - Image tower: q, k, v and the wide activations share one region of the work block: a writer waits for its last user.
 - Image tower: up to 64 patches behind a list's end are multiplied with 0: keep them finite.
-- Its rules: head of `vision.h`.
