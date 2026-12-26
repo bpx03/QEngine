@@ -13,7 +13,7 @@ void Engine::Impl::steer_init() {                        // before any step is c
         Steer* t = k.mal<Steer>(str.size());
         CU(cudaMemcpy(w, cfg.steer.data(), cfg.steer.size() * 4, cudaMemcpyHostToDevice));
         CU(cudaMemcpy(t, str.data(), str.size() * sizeof(Steer), cudaMemcpyHostToDevice));
-        k.stp = {t, w, (int)nb, 0, 0};
+        k.stp = {t, w, (int)nb, 0, 0, k.hrx ? k.mal<uint4>((size_t)k.rows * NSL * (DOTW + 1), true) : nullptr};
     }
 }
 void Engine::steer(int seq, const Steer& s) {

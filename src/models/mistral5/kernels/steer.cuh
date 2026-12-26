@@ -5,12 +5,14 @@
 // - Prefill: the owner of a token has the whole write (k_pf_own_st).
 // - The passes of the drafter are not steered: with the vector they gave 1 % more tokens per step and cost 2 % (bench/results/mistral5/steer_runs.md).
 // - Steps and chunks without a steered sequence run the kernels without all this (StOf in step_launch.cuh picks them): they do not even test for it.
-struct StrP { const Steer* st; const float* w; int nb, blk, last; };   // st: of every sequence; w [vector][2 modes][nb blocks][H]; the block of this write, whether it is the block's last write
+struct StrP { const Steer* st; const float* w; int nb, blk, last; uint4* own; };   // own: [row][NSL][DOTW + 1] in the card's memory where the exchange goes through host memory, else 0; st: of every sequence; w [vector][2 modes][nb blocks][H]; the block of this write, whether it is the block's last write
 DI bool st_on(const StrP& s, const Steer& q) { return q.vec >= 0 && s.blk >= q.lo && s.blk <= q.hi && (q.mode || s.last); }
 DI const float* st_vec(const StrP& s, const Steer& q) { return s.w + ((size_t)(q.vec * 2 + q.mode) * s.nb + s.blk) * H; }
 
 constexpr int DOTW = ARW / 32, DOT0 = ARW - DOTW;       // words of an exchange that hold no values: a warp's part of the dot product each
 static_assert(DOT0 >= Hc::NW);
+// Through host memory (StrP::own) one warp of a card reads the parts and hands the sum to the others in the card's memory; the parts of the card itself stay there too. Else every warp asks for the
+// NG * DOTW words of all cards over PCIe, again and again until they are there: a third of the speed of a reply and more (issue #193). The sum is the same one in the same order: the same bits
 constexpr int DOTL = ng_pick(1, 2, 2, 3);                   // parts that a lane takes in: those of all cards by one warp
 static_assert(NG * DOTW <= DOTL * 32, "every part of the dot product has a lane that waits for it");
 struct ArS {                                             // Ar for a step with a steered row
@@ -42,6 +44,8 @@ struct ArS {                                             // Ar for a step with a
         float* R = p.R + row * RREC;
         const unsigned tag = ar_tag(p.e.cnt[row], p.e.idx), t32 = ex_tag(p.e, row);   // of the parts: 32 bits, as they are sent in steered steps only, any number of steps apart
         const size_t base = row * RBT, slot = (size_t)p.e.slot * NG * ARW;
+        uint4* const own = x.dot && s.own ? s.own + ((size_t)row * NSL + p.e.slot) * (DOTW + 1) : nullptr;
+        const bool reads = !own || w < 32;               // this warp reads the parts; the others wait for their sum
         unsigned a[ARV] = {};
         if (in) {
             float z = 0.f;
@@ -63,18 +67,19 @@ struct ArS {                                             // Ar for a step with a
             d = wsum(d);
             if (lane == 0)
 #pragma unroll
-                for (int g = 0; g < NG; g++) stw(p.e.wr[g] + base + (slot + me * ARW + DOT0 + (w >> 5)) * 16, __float_as_uint(d), 0u, 0u, t32);   // to this card too
+                for (int g = 0; g < NG; g++) stw(own && g == me ? (char*)(own + (w >> 5)) : p.e.wr[g] + base + (slot + me * ARW + DOT0 + (w >> 5)) * 16, __float_as_uint(d), 0u, 0u, t32);   // to this card too
         }
         PMARK(pr, 2);
         if (in) Hc::get(R, r, w);
         const char* q = p.e.rd + base + slot * 16;
-        auto part = [&](int i) { return q + (i / DOTW * ARW + DOT0 + i % DOTW) * 16; };
+        auto part = [&](int i) { return own && i / DOTW == me ? (const char*)(own + i % DOTW) : q + (i / DOTW * ARW + DOT0 + i % DOTW) * 16; };
+        const char* p0 = reads ? part(lane) : (const char*)(own + DOTW);
         uint4 y[NPY] = {}, z0 = {}, z1 = {};
-        bool k[NPY], k0 = !x.dot || lane >= NG * DOTW, k1 = !x.dot || lane + 32 >= NG * DOTW;   // (one card has 20 parts: a lane without one waits for none; 2 to 4 cards: every lane has one)
+        bool k[NPY], k0 = !x.dot || (reads && lane >= NG * DOTW), k1 = !x.dot || !reads || lane + 32 >= NG * DOTW;   // (one card has 20 parts: a lane without one waits for none; 2 to 4 cards: every lane has one)
         const bool n1 = !k1;
 #if M5_NG == 4
         uint4 z2 = {};
-        bool k2 = !x.dot || lane + 64 >= NG * DOTW;
+        bool k2 = !x.dot || !reads || lane + 64 >= NG * DOTW;
         const bool n2 = !k2;
 #endif
 #pragma unroll
@@ -83,7 +88,7 @@ struct ArS {                                             // Ar for a step with a
         for (unsigned it = 1;; it++) {
 #pragma unroll
             for (int i = 0; i < NG - 1; i++) if (!k[i]) y[i] = ldw(q + (peer(me, i) * ARW + w) * 16);
-            if (!k0) z0 = ldw(part(lane));
+            if (!k0) z0 = ldw(p0);
             if (!k1) z1 = ldw(part(lane + 32));
 #if M5_NG == 4
             if (!k2) z2 = ldw(part(lane + 64));
@@ -97,6 +102,18 @@ struct ArS {                                             // Ar for a step with a
 #endif
             if (all && k0 && k1) break;
             if ((it & 4095u) == 0 && gtimer() - t0 > WAIT_NS) __trap();
+        }
+        float dot = 0.f;
+        if (x.dot) {
+            dot = __uint_as_float(z0.x);
+            if (reads) {
+#if M5_NG == 4
+                dot = wsum((dot + (n1 ? __uint_as_float(z1.x) : 0.f)) + (n2 ? __uint_as_float(z2.x) : 0.f));
+#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3            // (one card: its own 20 parts, stored into its own receive buffer above; z1 has none)
+                dot = wsum(dot + (n1 ? __uint_as_float(z1.x) : 0.f));
+#endif
+                if (own && lane == 0) stw(own + DOTW, __float_as_uint(dot), 0u, 0u, t32);
+            }
         }
         PMARK(pr, 3);
         float s_[ARV] = {};
@@ -119,12 +136,7 @@ struct ArS {                                             // Ar for a step with a
             for (int j = 0; j < ARV; j++) s_[j] += u24(b[j]);
         }
         if (x.on) {
-            float c = x.sc;
-#if M5_NG == 4
-            if (x.dot) c = -c * wsum((__uint_as_float(z0.x) + (n1 ? __uint_as_float(z1.x) : 0.f)) + (n2 ? __uint_as_float(z2.x) : 0.f));
-#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3            // (one card: its own 20 parts, stored into its own receive buffer above; z1 has none)
-            if (x.dot) c = -c * wsum(__uint_as_float(z0.x) + (n1 ? __uint_as_float(z1.x) : 0.f));
-#endif
+            const float c = x.dot ? -x.sc * dot : x.sc;
 #pragma unroll
             for (int j = 0; j < ARV; j++) s_[j] = fmaf(c, x.v[j], s_[j]);
         }
