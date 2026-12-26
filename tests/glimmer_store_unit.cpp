@@ -135,7 +135,44 @@ static void clients() {
     client("host memory for 12 windows: the prompt's and the reply's end go before the newest message's begin", 1, 12, 3000, 3000, 1, 400, 12.1, 99, 65000);
 }
 
+// The next turn goes on behind the reply. The drafter's context has to hold the rows of the reply's last step too, whether it ended at its limit or with an end token, alone or beside another one
+static void last_step() {
+    for (int late = 0; late < 2; late++) for (int how = 0; how < 4; how++) {   // at the limit; with an end token; beside another reply; back from host memory
+        LAZY = late;
+        long long stale = 0;
+        int n = 0, bad = 0, short_of = 0;
+        for (int limit : {2, 3, 9, 16, 31, 64, 97}) for (int seed = 0; seed < 3; seed++, n++) {
+            Env v(3, 6000, 4);
+            M.rnd.seed(seed);
+            const auto p = text(400 + seed, 900 + 37 * seed);
+            const int beside = how == 2 ? v.start(text(1, 700), 0) : -1, i = v.start(p, 0);
+            ENDS = how == 1 ? 20 : 0;
+            v.s.set_limit(i, limit - 1);
+            std::vector<int> told{v.s.running(i)->first};
+            while ((int)told.size() < limit && told.back() != END_OF_TURN) {
+                std::vector<std::vector<int>> o;
+                if (beside >= 0) v.s.step({beside, i}, o); else v.s.step({i}, o);
+                told.insert(told.end(), o.back().begin(), o.back().end());
+            }
+            ENDS = 0, v.s.release(i);
+            if (beside >= 0) v.s.release(beside);
+            if (how == 3) for (int k = 0; k < 3; k++) v.talk(text(50 + k, 3000), 0, 5);   // it has left the card
+            M.dstale = 0;
+            const auto next = cat(cat(p, told), text(500 + seed, 30));
+            const int j = v.start(next, 0);
+            short_of += v.s.reused(j) < (int)(p.size() + told.size()) - 1;
+            v.reply(j, 20), v.s.release(j);
+            stale += M.dstale, bad += M.bad != 0;
+        }
+        LAZY = false;
+        const std::vector<std::string> what = {"at its limit", "with an end token", "beside another one", "at its limit, back from host memory"};
+        res("a reply that ended " + what[how] + (late ? ", late copies" : "") + ": the next turn's drafts have the context of its last step", !stale && !bad && !short_of,
+            std::to_string(stale) + " looks at rows never computed in " + std::to_string(n) + " turns");
+    }
+}
+
 static void cases() {
+    last_step();
     const double unit = Engine::UNIT_AT;
     { LAZY = false; Env v(8, 6000, 20);
       const auto sys = text(1, 3000);
