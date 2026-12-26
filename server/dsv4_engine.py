@@ -27,10 +27,12 @@ import time
 
 import numpy as np
 
-from engine import SequenceFault  # (CtxNoRoom: an engine fault, a stream ends with its error event; review kb M1)
+from engine import Engine, SequenceFault  # (CtxNoRoom: an engine fault, a stream ends with its error event; review kb M1)
 from features.steering import SteeringMixin
+from features.vision_input import IMG_TOKEN
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 GIB = 1 << 30
 # [dsv4-rel8-optgram] a constrained slot with a grammar checker (app.py: Constraint.legal_prefix) decodes on DSpark passes:
 # the pass's tokens are checked in order on the host, the first illegal one is redone through the mask (greedy only: the
@@ -84,6 +86,10 @@ class CLib:
             L.dsv4_reusable.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
             L.dsv4_set_live.argtypes = [ctypes.c_void_p, ctypes.c_int]
             L.dsv4_end_live.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.has_images = hasattr(L, "dsv4_images") and bool(os.environ.get("DSV4_IMAGES"))   # [dsv4-images]
+        if self.has_images:
+            L.dsv4_images.restype = None
+            L.dsv4_images.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_void_p, ctypes.c_int]
         self.has_abort = hasattr(L, "dsv4_set_abort")   # [srv-disconnect] a client gone stops the prefill at a chunk
         if self.has_abort:
             L.dsv4_set_abort.restype = None
@@ -152,6 +158,8 @@ class CLib:
             self._lost()
         if t == -5:
             self._cancelled()
+        if t == -6:
+            raise RuntimeError("an image of this prompt has no rows in the engine")
         return t, reuse.value
 
     abort = None   # [srv-disconnect] the cancel flag (ctypes.c_int) of the prompt being prefilled (Dsv4Engine.prefill_more)
@@ -308,7 +316,7 @@ class _Seq:
     """One virtual slot: a request in service."""
     __slots__ = ("ids", "jid", "hint", "fed", "reuse", "first", "out", "samp", "sw", "limit", "done", "served",
                  "cache", "mask", "sio", "constrained", "ban", "pf_s", "trim_ok", "rng", "banmask", "trim_lost", "check",
-                 "gbuf", "abort", "steer")
+                 "gbuf", "abort", "steer", "rows")
 
     def __init__(self, ids, jid, hint, limit):
         self.ids, self.jid, self.hint = list(ids), jid, hint
@@ -321,6 +329,7 @@ class _Seq:
         self.trim_lost = False   # [dsv4-rel8-hang] a banned-token redo's trim failed once (its hold may go again)
         self.abort = None        # [srv-disconnect] the request's cancel flag (ctypes.c_int; set_abort_flag)
         self.check, self.gbuf = None, None   # [dsv4-rel8-optgram] the grammar checker; its mask scratch
+        self.rows = None         # [dsv4-images] (ids, rows) of its image positions
         self.steer = None        # [dsv4-steer] the request's steering selection (set_steering before start_begin)
 
 
@@ -369,9 +378,11 @@ class Dsv4Engine(SteeringMixin):
         self.refused = {}
         # [dsv4-steer] activation steering (QE_STEER / QE_STEER_DIR / QE_STEER_DEFAULT, read by dsv4_create)
         self.fns = {"qe_set_steering"} if hasattr(c.L, "qe_set_steering_ex") else set()
+        if hasattr(c.L, "qe_drv_gate"):   # [dsv4-lazyload] (engine.Engine.driver_gate reads fns and lib)
+            self.fns.add("qe_drv_gate")
         self._sel = self._c_sel = None   # the next start's selection; the one the C API holds now
         self.caps = {"chunked": True, "batch": True, "cache": True, "archive": True, "monitor": True, "stops": True,
-                     "grammar": c.has_logits, "logprobs": False, "vision": False,
+                     "grammar": c.has_logits, "logprobs": False, "vision": c.has_images,
                      "qe_ban_tokens": c.has_logits}   # tool_choice none: DSpark steps, a banned token redone masked
         self.seqs = {}         # slot -> _Seq (in service)
         self.jid = 0
@@ -389,6 +400,8 @@ class Dsv4Engine(SteeringMixin):
         self.refill_new = []   # [dsv4-rel8-refill] (slot, tokens, seconds, in a prompt's prefill) since take_refills
         self._in_pf = False    # prefill_more is running (its redo's time is already in the prompt's prefill time)
         self.rng = np.random.default_rng()
+
+    driver_gate = Engine.driver_gate   # the image encoder launches between two calls of the engine
 
     # ------------------------------------------------------------------ capabilities (engine.Engine's interface)
     def has(self, feature):
@@ -524,9 +537,11 @@ class Dsv4Engine(SteeringMixin):
         if s.steer is not None and s.steer != self._c_sel and "qe_set_steering" in self.fns:
             SteeringMixin.set_steering(self, *s.steer)
             self._c_sel = s.steer
+        if s.rows is not None:   # [dsv4-images] any of these calls may compute the prompt again; the engine copies only what it does not have
+            self.c.L.dsv4_images(self.h, s.rows[0], s.rows[1].data_ptr(), len(s.rows[0]))
 
     def start_begin(self, ids, k=3, affinity=0, hint=0, mm=None):
-        if mm is not None:
+        if mm is not None and not self.caps["vision"]:
             raise RuntimeError("this engine has no image input")
         from engine import StartRefused
         if len(ids) + 16 > self.max_t:
@@ -537,6 +552,11 @@ class Dsv4Engine(SteeringMixin):
         self.jid += 1
         self.seqs[slot] = _Seq(ids, self.jid, int(hint or 0), self.max_t)
         self.seqs[slot].steer = self._sel
+        if mm is not None:   # [dsv4-images] the image positions' ids and their rows [n, 5120] bf16
+            at = [t for t in ids if t >= IMG_TOKEN]
+            if len(at) != mm[0].shape[0]:
+                raise RuntimeError(f"{len(at)} image positions, {mm[0].shape[0]} rows")
+            self.seqs[slot].rows = ((ctypes.c_int * len(at))(*at), mm[0])
         self.bound = slot
         return slot
 

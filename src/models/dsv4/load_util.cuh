@@ -51,6 +51,32 @@ static int idx_tk(int maxctx) { return g_idxtile ? std::min(maxctx, IDX_TK) : ma
 static size_t idx_ws(int maxctx) {
     return (size_t)64 * 32 * idx_tk(maxctx) * 4 + (size_t)64 * maxctx * 4 * 2 + (size_t)64 * 4096 * 6;
 }
+// [dsv4-lazyload] every kernel of this library onto every card now; else the driver loads each at its first launch, in the middle of a pass (capi.cpp). Only our own:
+// CUDA_MODULE_LOADING=EAGER would load all of PyTorch's too
+static void preload_kernels(Engine* E) {
+    const auto t0 = clk::now();
+    unsigned n = 0;
+    int bad = 0;
+    void* const drv = dlopen("libcuda.so.1", RTLD_NOW);   // (this library is not linked with the driver's)
+#define QE_DRV(f) const auto p_##f = (decltype(&f))(drv ? dlsym(drv, #f) : nullptr)
+    QE_DRV(cuKernelGetLibrary); QE_DRV(cuLibraryGetKernelCount); QE_DRV(cuLibraryEnumerateKernels); QE_DRV(cuKernelGetFunction);
+#undef QE_DRV
+    if (!p_cuKernelGetLibrary || !p_cuLibraryGetKernelCount || !p_cuLibraryEnumerateKernels || !p_cuKernelGetFunction) bad = -1;   // (a driver before 560)
+    for (auto& c : E->cards) {
+        if (bad) break;
+        DevGuard dg(c.dev);
+        cudaKernel_t k;
+        CUlibrary lib;
+        auto ok = [&](int x) { if (!bad) bad = x; return !bad; };
+        if (!ok(cudaGetKernel(&k, k_embed)) || !ok(p_cuKernelGetLibrary(&lib, k)) || !ok(p_cuLibraryGetKernelCount(&n, lib))) break;
+        std::vector<CUkernel> v(n);
+        if (!ok(p_cuLibraryEnumerateKernels(v.data(), n, lib))) break;
+        for (CUkernel q : v) { CUfunction f; if (!ok(p_cuKernelGetFunction(&f, q))) break; }
+    }
+    cudaGetLastError();
+    if (bad) logf_("warning: not all GPU programs could be loaded at the start (driver error %d): they load at their first use\n", bad);
+    else logf_("%u GPU programs on every card in %.2f s\n", n, ms_since(t0) / 1000);
+}
 static float* up_f32(const TensorInfo& t) {   // BF16 / F32 tensor -> fp32 device
     size_t n = t.nbytes / (t.dtype == "BF16" ? 2 : 4);
     std::vector<float> h(n);
@@ -814,7 +840,8 @@ static void load_hash(Engine* E) {
 static void eg_hash(const Engine* E, const std::vector<int>& toks, int i, int li, int64_t* out) {
     const HashTabs& H = E->hash;
     int64_t tk[4];
-    for (int sh = 0; sh < 4; sh++) tk[sh] = i - sh >= 0 ? (int64_t)H.tmap[toks[i - sh]] : H.pad;
+    bool gone = false;   // the look back ends at the start and at an image: no n-gram reaches over one
+    for (int sh = 0; sh < 4; sh++) gone = gone || i - sh < 0 || toks[i - sh] >= IMG_TOKEN, tk[sh] = gone ? H.pad : (int64_t)H.tmap[toks[i - sh]];
     int64_t roll = tk[0] * H.mult[li][0];
     for (int k = 1; k < 4; k++) {
         roll ^= tk[k] * H.mult[li][k];
@@ -1325,6 +1352,7 @@ static void xzero(Engine* E, void* p, size_t b) {
 // the embedding row of token t as bf16 (the checkpoint's BF16 as is; [dsv4-rel-q8] a GGUF Q8_0 row decoded: int8 x fp16
 // rounded once to bf16, as the prefill GEMM's weights)
 static void emb_row(const Engine* E, int t, bf16* dst) {
+    if (t >= IMG_TOKEN) { memcpy(dst, E->images.row(t), (size_t)D * 2); return; }   // [dsv4-images] (prefill() has looked that it is there)
     if (!E->embed_q) { memcpy(dst, E->embed + (size_t)t * D, (size_t)D * 2); return; }
     const uint8_t* r = E->embed_q + (size_t)t * (D / 32) * 34;
     for (int b = 0; b < D / 32; b++) {

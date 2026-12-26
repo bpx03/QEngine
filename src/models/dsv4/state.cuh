@@ -92,6 +92,7 @@ struct Layer {
     float* i_knorm = nullptr;
     const bf16* gate_w = nullptr;
     float* gate_b = nullptr;
+    float* gate_bv = nullptr;                 // [dsv4-images] the router's bias at positions of an image
     float* e_qk = nullptr;
     bf16* kvw = nullptr;                      // window KV: [ARING][512] ring (row p & kmask) or [maxctx][512] (DSV4_NOKVRING=1)
     int kmask = -1;                           // [dsv4-rel2-p1] ARING - 1 with the ring, -1 = absolute rows
@@ -291,6 +292,7 @@ struct Card {
     std::vector<cudaEvent_t> ev_ab;   // (owb: owner [3 b + 1] = its o2 pulls of block b) v2 per sub-block b: [3 b] o2 rows ready, [3 b + 1] pulls done, [3 b + 2] wo_b rows ready
     cudaStream_t ass = nullptr;       // v2: the exchange stream (o2 pulls; the owner's ao pulls)
     long sel_tag = -1;
+    uint8_t* d_img = nullptr;                    // [dsv4-images] [chunk] 1: the row is a position of an image
     float* d_ysl = nullptr;                      // R8: this card's wo_b rows [MAXR][wob_max(NC)] before the push to the owner
     int* h_upd = nullptr;                        // pinned ring of table values for device updates
     unsigned upd_i = 0;
@@ -1040,6 +1042,11 @@ public:
     std::vector<int> prev_ids;       // [NL][TOPK] last decode token's experts (statistics)
     int* d_yflag = nullptr;           // dynamic-tier token clock: never reset (review r2 M2)
     std::vector<int> toks;
+    // [dsv4-images] (vision_rows.h, step_vision.cuh)
+    std::unique_ptr<SafeTensors> img_st;   // the image weights' file; none: this start takes no images
+    ImageRows images{D};
+    std::vector<uint8_t> img_mask;         // of the rows of the running forward
+    bool img_on = false;                   // one of them is a position of an image
     int tail_n[4] = {};          // ratio-2 compressor tail rows (0 / 1) per source
     int tc[4] = {};              // compressed rows per source
     // [dsv4-rel4-p2] compressed K/V pool (per source: pages of KVPG rows, the same page ids on every card). The active

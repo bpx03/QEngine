@@ -38,7 +38,7 @@ static int lookup_find(Engine* E, int t, int* out, int maxd) {
     if (bl < Lmin) return 0;
     const int nd = std::min(maxd, std::max(2, bl));
     int k = 0;
-    for (int i = bj + 1; i < N - 1 && k < nd; i++) out[k++] = h[i];
+    for (int i = bj + 1; i < N - 1 && k < nd && h[i] < IMG_TOKEN; i++) out[k++] = h[i];
     return k;
 }
 // R8 adaptive DSpark after 8 passes: plain steps when the passes' running ms/token loses; R19: no plain rate yet (spec

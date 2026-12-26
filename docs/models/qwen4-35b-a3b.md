@@ -175,7 +175,7 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir <model dir>/dflash2
   history in one step; with long histories it asks for a longer match and pauses after a copy that did not hold.
   `FLASH_LK_DFL=0` turns these copied steps off (since 2.5), `FLASH_LOOKUP=0` every copied draft.
 - **Output:** verification is unchanged (greedy and sampled), so the drafter changes speed, not the output
-  distribution.
+  distribution. Greedy text can still differ at near-ties when another number of drafts is checked in a step (another setting, another card).
 - **Settings:** `FLASH_DFLASH=0` turns it off (nothing is downloaded); `FLASH_DFLASH_MODEL=<file>` points to the drafter file.
 
 Same server session, 2 × RTX 3090, checkpoint A, club-3090 benchmark tools (sampled), December 5, 2026:

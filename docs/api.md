@@ -238,7 +238,7 @@ out. Mean tokens per decode step is not in the block; `[stats] SpecDecoding` in 
 
 ### Images
 
-`--vision 1` (Qwen4-35B-A3B, Flash-Next, the 27B and Mistral 5 Nano; Docker: the `vision` image) accepts images in OpenAI (`image_url`, data URLs or http(s))
+`--vision 1` (Qwen4-35B-A3B, Flash-Next, the 27B, Mistral 5 Nano and [DeepSeek-V4.1-Flash](models/deepseek-v4.1-flash.md#images); Docker: the `vision` image) accepts images in OpenAI (`image_url`, data URLs or http(s))
 and Anthropic (`image` blocks) messages. The vision encoder runs in PyTorch on the last GPU (Flash-Next: ~0.6 GB of
 VRAM there, weights streamed from host RAM; 27B: ~1.3 GB; Mistral 5 Nano: larger images on several GPUs). Image tokens take part in prefix caching, keyed on the image
 content. A 1600×900 screenshot is encoded in about 0.14 s on Flash-Next. Unreadable images and video / audio parts get

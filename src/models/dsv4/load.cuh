@@ -487,7 +487,13 @@ Engine* create(const Options& opt) {
     if (o.hsplit && !E->hsplit) logf_("output head split off (needs P2P between every pair)\n");
     ldtl("peer setup");   // R24 [dsv4-r24-load] load timeline
     g_mtag = 1;
+    if (const char* f = getenv("DSV4_IMAGES"); f && *f) {   // [dsv4-images] step_vision.cuh
+        E->img_st = std::make_unique<SafeTensors>();
+        E->img_st->open(f);
+        logf_("images: on (%s)\n", f);
+    }
 #include "load_cards.cuh"   // per card: streams, cuBLAS, rope tables, caches, workspaces; context reservation
+    preload_kernels(E);   // [dsv4-lazyload] (capi.cpp); in front of the plan of the expert pool, which sees the memory they take
 #include "load_layers.cuh"   // layer split over the cards, layer weights
 #include "load_slots.cuh"   // expert slots and pools on each card, hot set, dynamic tier
 #include "load_host.cuh"   // host tiers (Engram tables, pinned host experts), lanes, graphs, the end of the load

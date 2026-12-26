@@ -313,6 +313,7 @@ static void forward(Engine* E, int s, int n) {
     const bool dyn_was_early = E->dyn_early;
     E->dyn_early = false;   // eager forwards apply the tier themselves   // R10: invalidates a step graph captured ahead
     E->xseq++;
+    img_begin(E, s, n);   // [dsv4-images]
     const auto pf_te = clk::now();
     if (E->eg_nvme) eg_prefetch(E, s, n);
     if (pf_on() && n > MAXR) { g_pf.egsub += ms_since(pf_te); g_pf.egrows += (long)E->egr.njobs.load(); }

@@ -65,7 +65,7 @@ int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std
         // experts would go to the CPU lane: inexact vs no borrowing, and slower)
         if (n <= MAXR && E->borrow_rows && (E->borrow || E->gborrow)) borrow_ws(E, false);
         DCHECK(E->pos + n <= E->o.maxctx, "context %d > maxctx %d", E->pos + n, E->o.maxctx);
-        for (int i = 0; i < n; i++) DCHECK(ids[s0 + i] >= 0 && ids[s0 + i] < V, "token id %d", ids[s0 + i]);
+        for (int i = 0; i < n; i++) DCHECK((ids[s0 + i] >= 0 && ids[s0 + i] < V) || E->images.row(ids[s0 + i]), "token id %d (of an image: its rows are not here)", ids[s0 + i]);
         E->toks.insert(E->toks.end(), ids.begin() + s0, ids.begin() + s0 + n);
         auto tf = clk::now();
         if (pf_on()) g_pf.nchunk++;

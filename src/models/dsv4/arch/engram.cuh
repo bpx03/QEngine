@@ -28,9 +28,11 @@ __global__ void k_eg_decode_fp8(const uint8_t* rows, int nrows, float* emb) {
 }
 // gate: kv [n][25600] (keys 4 x 5120, value 5120); h [n][4][5120] += sigmoid(ssqrt(dot)) * value
 // block per (row, stream)
-__global__ void k_eg_gate(const float* kv, const float* qk, float* h) {
+// img: 1 for a position of an image, which takes nothing from the table
+__global__ void k_eg_gate(const float* kv, const float* qk, float* h, const uint8_t* img = nullptr) {
     __shared__ float red[3][32];
     int i = blockIdx.x, s = blockIdx.y, t = threadIdx.x;
+    if (img && img[i]) return;
     const float* key = kv + (size_t)i * (HC + 1) * D + (size_t)s * D;
     const float* val = kv + (size_t)i * (HC + 1) * D + (size_t)HC * D;
     float* hs = h + ((size_t)i * HC + s) * D;

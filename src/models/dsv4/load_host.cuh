@@ -847,6 +847,21 @@
               E->o.maxctx, E->ctx_cap);
         E->o.maxctx = E->ctx_cap;
     }
+    {   // [dsv4-lazyload] the sampler is a library of its own (sample.cu): its kernels load now too, by one draw and one verify pass over zeros
+        Card& c = E->cards.back();
+        DevGuard dg(c.dev);
+        char* d = (char*)dmalloc(samp_bytes() + 64);
+        float* lg = (float*)dmalloc((size_t)2 * V * 4);
+        int *h = nullptr, in[2] = {0, 0};
+        DCK(cudaHostAlloc((void**)&h, 64, cudaHostAllocPortable));
+        DCK(cudaMemsetAsync(lg, 0, (size_t)2 * V * 4, c.st));
+        samp_set(d, 1.f, 1.f, 0, 0.f, 1, c.st);
+        samp_rows(d, lg, V, 1, (int*)(d + samp_bytes()), c.st);
+        samp_accept(d, lg, V, in, 1, 0, EOS, EOS, h, c.st);
+        DCK(cudaStreamSynchronize(c.st));
+        cudaFreeHost(h);
+        dfree(lg, (size_t)2 * V * 4), dfree(d, samp_bytes() + 64);
+    }
     logf_("engine ready in %.1f s\n", ms_since(t0) / 1e3);
     log_mem("at ready");
     mem_guard(E, true);

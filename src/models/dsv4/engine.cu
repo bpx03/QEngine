@@ -42,9 +42,11 @@
 #include "kernels/format_gguf_fx.cuh"   // [dsv4-pf2-fx]
 #include "kernels/format_gguf_fxl.cuh"  // [dsv4-pf10-fxl]
 #include "kernels/format_gguf_gq8_pack.cuh"   // [d14-200-i2a-wire] (opt-in DSV4_GQ8)
+#include "vision_rows.h"
 #include "tier_seed.h"         // [d14-200-seedtier] (DSV4_SEEDTIER, default on)
 #include "tier_seed_cuda.h"    // [d14-200-seedtier] the W13 stream order (shared with tests/test_seedtier_gpu.cu)
 #include <deque>
+#include <dlfcn.h>
 #include <thread>
 #include "kernels/tier_link.cuh"       // [d14-200-i1-link] link lane kernels + tier_link.h (opt-in DSV4_LINKLANE; tier_link_engine.h below)
 #include "kernels/drafter_i8.cuh"  // R22 [dsv4-r22-dmoe8]
@@ -91,6 +93,7 @@ static void logf_(const char* fmt, ...) {
 #include "state.cuh"
 #include "step_launch.cuh"
 #include "load_util.cuh"
+#include "step_vision.cuh"
 #include "load.cuh"
 #include "tier.cuh"
 #include "kv.cuh"

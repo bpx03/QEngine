@@ -1,3 +1,4 @@
+#include "../../common/drv_gate.h"
 #include <thread>
 // Release prep [dsv4-rel-capi]: C API of the DSV4 engine for the server (ctypes): one sequence (one KV cache).
 // The defaults are the measured best GGUF-only configuration (DSpark on, confidence gate 0.5, cache-aware routing off,
@@ -277,7 +278,15 @@ void arch_prune(H* h) {
 void apply(H* h, const SteerSel& s) { set_steer(h->e, s.vec, s.mode, s.lo, s.hi, s.scale); }
 }  // namespace
 
+// [dsv4-lazyload] One driver call can stop the engine: loading a kernel (CUDA's default is to load it at its first launch) and taking card memory may wait until the card is idle, and
+// while a kernel of a pass on that card waits for a word of another card or of the host, whose launches queue behind that very call, neither goes on. The kernel's time limit ends it
+// after 20 to 60 s: "unspecified launch failure" at whatever call comes next, seen right behind a start. So the engine puts its own kernels on the cards before the first request
+// (preload_kernels, load.cuh), and whoever else uses these cards (the server's image encoder: torch loads kernels too) does it between two calls of the engine: qe_drv_gate
+void qe_wd_slow(int) {}   // (drv_gate.h: the other engines' watchdog; here the kernels have their own time limits)
+#define ENGINE_CALL qe_drv::Step engine_call
 extern "C" {
+int qe_drv_gate(int on) { qe_drv::hold(on != 0); return 0; }
+
 // args: "--gguf DIR [--ctx N] [--dspark 0|1] ..."; null on a bad argument (message on stderr)
 void* dsv4_create(const char* args) {
     qe_diag::install_fatal_handler();  // a native backtrace on SIGSEGV & co. (issue #3, #83), then Python's faulthandler
@@ -604,6 +613,7 @@ static void hold_check(H* h) {
     h->snap.clear();
 }
 static int start_safe(H* h, const int* ids, int n, int* reuse_out, bool part) {
+    if (images_missing(h->e, ids, n) != -1) return -6;   // [dsv4-images] (nothing has moved)
     try {
         return start_impl(h, ids, n, reuse_out, part);
     } catch (const CtxNoRoom& ex) {
@@ -642,11 +652,14 @@ static int start_safe(H* h, const int* ids, int n, int* reuse_out, bool part) {
 // [srv-disconnect] the cancel flag of the prompt the next dsv4_start / dsv4_prefill_part prefills (nullptr = none): read
 // before every prefill chunk; non-zero stops the prefill there and the call returns -5 (the engine holds the prefix done)
 void dsv4_set_abort(void* p, const int* flag) { set_prefill_abort(((H*)p)->e, flag); }
-int dsv4_start(void* p, const int* ids, int n, int* reuse_out) { return start_safe((H*)p, ids, n, reuse_out, false); }
+int dsv4_start(void* p, const int* ids, int n, int* reuse_out) { ENGINE_CALL; return start_safe((H*)p, ids, n, reuse_out, false); }
+// [dsv4-images] rows [n][5120] bf16 for the image positions ids[0, n) (>= 1 << 30) of the prompts that follow; a start whose prompt has an id without a row returns -6.
+// Before every start / part of a prompt with images: the engine keeps the rows of the last ones only (1 GiB)
+void dsv4_images(void* p, const int* ids, const void* rows, int n) { ((H*)p)->wait(); images_add(((H*)p)->e, ids, (const uint16_t*)rows, n); }
 // [dsv4-rel6-sched] chunked prefill: feed the prompt prefix ids[0, n) (reusing what the engine or the archive holds, as
 // dsv4_start) without a pending token and without the prompt-end snapshot; a later dsv4_start / dsv4_prefill_part of a
 // longer prompt continues it. 0 = done, -1 = context overflow
-int dsv4_prefill_part(void* p, const int* ids, int n, int* reuse_out) { return start_safe((H*)p, ids, n, reuse_out, true); }
+int dsv4_prefill_part(void* p, const int* ids, int n, int* reuse_out) { ENGINE_CALL; return start_safe((H*)p, ids, n, reuse_out, true); }
 // [dsv4-xcall] the next dsv4_prefill_part's prompt goes on for n more tokens, all fed by later dsv4_prefill_part /
 // dsv4_start calls (not by a step): its tail may skip layers 21-39 (the cone across chunks, order-only as within one
 // call). A wrong count costs a re-prefill of the held tokens, never a wrong state. DSV4_NOXCALL=1 off
@@ -656,6 +669,7 @@ void dsv4_prefill_follow(void* p, int n) { ((H*)p)->pf_follow = std::max(0, n); 
 // left (the held one goes to the archive). 1 = active (held already, or restored from the archive), 0 = not there
 // (the caller continues with dsv4_start(ids), a re-prefill of what is not reusable)
 int dsv4_resume(void* p, const int* ids, int n) {
+    ENGINE_CALL;
     H* h = (H*)p;
     h->wait();
     auto same = [&](const std::vector<int>& t, int nx) {
@@ -710,6 +724,7 @@ int dsv4_resume(void* p, const int* ids, int n) {
 // back exactly, 0 when it could not: then the hold is dropped (the next prompt continues from the snapshot or
 // re-prefills)
 int dsv4_trim(void* p, int keep) {
+    ENGINE_CALL;
     H* h = (H*)p;
     h->wait();
     std::vector<int> seq = h->toks;
@@ -731,6 +746,7 @@ int dsv4_snap_pos(void* p) { return ((H*)p)->snap.empty() ? -1 : (int)((H*)p)->s
 // count (0 = the context is full). [dsv4-dec3-cap]: the pass itself accepts at most cap tokens, so the held sequence
 // never runs past what the caller keeps at max_tokens (it broke the next turn's prefix reuse)
 int dsv4_step(void* p, int* out, int cap) {
+    ENGINE_CALL;
     H* h = (H*)p;
     h->wait();
     if (cap <= 0) return 0;   // (review dec3 L2: nothing fed, toks stays in step with the engine)
@@ -763,6 +779,7 @@ int dsv4_step(void* p, int* out, int cap) {
 // writes the step's logits [V] to out (returns V; 0 = nothing pending or the context is full); the caller picks the
 // next token from them (its mask, its sampling) and sets it with dsv4_set_next
 int dsv4_step_logits(void* p, float* out) {
+    ENGINE_CALL;
     H* h = (H*)p;
     h->wait();
     if (++h->steps % 32 == 0) arch_pressure(h);
@@ -811,6 +828,7 @@ static void park_for_giveback(H* h, const char* why) {
 // [dsv4-rel-tierreset]: the end of a request (after its last step): with --tier-reset 1 the dynamic tier goes back to
 // its post-load state in the background (off the response; the next call waits for it). Returns the previous reset's ms
 double dsv4_end_request(void* p) {
+    ENGINE_CALL;
     H* h = (H*)p;
     h->wait();
     arch_pressure(h);   // [dsv4-rel1-arch]
@@ -846,6 +864,7 @@ void dsv4_archive_pressure(void* p) { arch_pressure((H*)p); }
 // [dsv4-rel8-giveback] between requests (no request in service): a stale lazy-context loan goes back to the pool with
 // the experts restored, off any request's TTFT. 1 = the context buffers are at their base
 int dsv4_ctx_idle(void* p) {
+    ENGINE_CALL;
     H* h = (H*)p;
     h->wait();
     // rel8 open item: the idle give-back could not run while the long conversation was still the held one; after the hold
@@ -856,6 +875,7 @@ int dsv4_ctx_idle(void* p) {
 // the next dsv4_start reuses nothing (a fresh prefill; the held conversation goes to the archive first)
 void dsv4_set_nocache(void* p) { ((H*)p)->nocache = 1; }
 void dsv4_reset(void* p) {
+    ENGINE_CALL;
     H* h = (H*)p;
     h->wait();
     reset(h->e);

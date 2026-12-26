@@ -335,6 +335,9 @@ void set_fuse(Engine* E, int on);
 void set_lookup(Engine* E, int n);   // R17: prompt lookup beside DSpark (min match; 0 = off)
 void set_dspark(Engine* E, int n, float tau);   // n < 0 / tau < 0: unchanged
 void reset(Engine* E);
+// [dsv4-images] rows [n][D] bf16 of image positions, by their ids; images_missing: the first id of ids[0, n) whose row is not here (-1: none), -2: this start takes no images
+void images_add(Engine* E, const int* ids, const uint16_t* rows, int n);
+int images_missing(const Engine* E, const int* ids, int n);
 // [srv-disconnect] flag (nullptr = none): read before every prefill chunk (another thread may set it); non-zero ->
 // PrefillAborted. The pointer is the caller's per call (the server sets it around one start and clears it after)
 void set_prefill_abort(Engine* E, const int* flag);

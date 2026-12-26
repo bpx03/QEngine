@@ -721,6 +721,11 @@ static void kv_release(Engine* E) {
     }
 }
 
+void images_add(Engine* E, const int* ids, const uint16_t* rows, int n) { if (E->img_st) E->images.add(ids, rows, n); }
+int images_missing(const Engine* E, const int* ids, int n) {
+    const int i = E->images.missing(ids, n);
+    return i >= 0 && !E->img_st ? -2 : i;
+}
 void reset(Engine* E) {
     E->cap_cancel.store(true, std::memory_order_release);   // review r19 L2: cancel a pending capture, do not finish it
     cap_wait(E);

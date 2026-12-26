@@ -4,7 +4,7 @@ Own implementation of the format DeepSeek documents for V4.1 (the model reposito
 <｜User｜> ... <｜Assistant｜> (reasoning</think>)answer<｜end▁of▁sentence｜>; thinking mode ends the prompt with
 <think> and starts with a numeric reasoning-effort line; chat mode ends it with </think>; tool results are
 <tool_result> blocks of a user turn; tool calls are "<｜DSML｜ calls>" blocks; the tool schemas sit in the system turn;
-earlier turns lose their reasoning unless tools are given. Text only (no image blocks, no internal task tokens).
+earlier turns lose their reasoning unless tools are given. No internal task tokens.
 Checked against the model repository's golden cases (tools/dsv4/chat_golden.py).
 """
 import json
@@ -43,6 +43,9 @@ Otherwise, output directly after </think> with tool calls or final response.
 
 You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.
 """
+
+
+IMAGE = "<｜deepseek_image｜>"   # [dsv4-images] one token; the server puts the rows of the image in its place (features/vision_deepseek.py)
 
 
 def _json(v):
@@ -100,6 +103,8 @@ def _text(content):
     for b in content:
         if isinstance(b, dict) and b.get("type") == "text":
             parts.append(b.get("text") or "")
+        elif isinstance(b, dict) and b.get("type") == "image":
+            parts.append(IMAGE)
         elif isinstance(b, dict):
             parts.append(f"[Unsupported {b.get('type')}]")
     return "\n\n".join(parts)
@@ -219,6 +224,8 @@ def encode(messages, tools=None, thinking=True, effort=None, drop_thinking=True,
                 t = b.get("type")
                 if t == "text":
                     parts.append(b.get("text") or "")
+                elif t == "image":
+                    parts.append(IMAGE)
                 elif t == "tool_result":
                     parts.append("<tool_result>" + _text(b.get("content")) + "</tool_result>")
                 else:

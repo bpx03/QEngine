@@ -25,7 +25,7 @@ Per-model facts (family, library, defaults, which switches apply): `model_profil
 | `core/history.py`, `formats/settled.py`, `core/read_ahead.py` | kept between turns: known messages, the text in front of the last reply; system parts, for a new start (Mistral 5) |
 | `core/detok.py`, `core/stats.py`, `core/runtime.py`, `core/replica.py` | detokenizer; statistics; version, profiling, diagnostics log; replica front |
 | `formats/` | chat formats: `base.py` (the `ChatFormat` interface), `__init__.py` (registry), `qwen.py` (27B, Flash-Next, Qwen4), `glm.py`, `dsml.py` (DeepSeek), `harmony.py` (gpt-oss), `inkling.py`, `mistral.py`, `glimmer.py` with `glimmer_masks.py`, `template.py`, `tools.py` |
-| `features/` | `think_budget`, `loop_guard`, `tool_choice`, `grammar`, `logit_bias`, `vision_input`, `vision`, `vision_mistral*`, `vision_glimmer` (the tower is in the engine), `video`, `image_*`, `steering` |
+| `features/` | `think_budget`, `loop_guard`, `tool_choice`, `grammar`, `logit_bias`, `vision_input`, `vision`, `vision_{mistral*,deepseek}`, `vision_glimmer` (tower in the engine), `video`, `image_*`, `steering` |
 | `engine.py`, `qe_capi.h`, `engine_stats.py` | ctypes wrapper; the C API contract; statistics line |
 | `model_profile.py`, `qe_env.py` | per-model defaults and knob table; env helpers |
 | `dsv4_*.py` | DeepSeek GGUF detection, chat, engine wrapper (`dsv4_app.py`: older, `QE_DSV4_LEGACY=1`) |
@@ -51,7 +51,7 @@ starting (one warning line). `QE_MAX_SEQS` below the engine's own slot count is 
 
 Command line: `python3 server/app.py --help`. User settings: `docs/advanced.md`, `docs/api.md`. Env switches read in
 `core/`: `QE_LOGIT_BIAS_FILE` (default `logit_bias`), `QE_STOP_ROLLBACK`, `QE_SSE_KEEPALIVE`, `QE_NO_ROOM_S`, `QE_GEN_TURNS_TOKENS`, `QE_TURN_KEY_CANON`,
-`QE_PROMPT_KEEP`, `QE_PROMPT_THREAD`, `QE_GC_FREEZE` (0: off), `QE_READ_AHEAD` (benchmarks: 0), `QE_SIDE_EFFORT` (Mistral 5, web pages: low; 0: off), `QE_EMPTY_RETRY`, `QE_DIAG_LOG`, `QE_DSV4_LEGACY`, `DSV4_NC` (3 or 4), `QE_TOOL_GUIDE=0` (Glimmer: masks in the whole call), `GPTOSS_BG_REARM=0` / `INK_BG_REARM=0` / `GLIMMER_BG_REARM=0` (no host copy behind each reply); profiling `QE_STEP_PROF`, `QE_REQ_PROF`, `QE_LOOP_PROF`. `M5_KV`, `M5_KV_RAM_TOKENS`, `QE_RESERVE_GB` (the engine's): pool warning, kept image weights. A model profile may set `prefill_share_min`, `long_share`, `preempt_max`; the flags win. Mistral 5: `QE_VISION_WAIT_S` (600, then 503), `QE_VISION_CARDS`, `QE_VISION_DTYPE`, `QE_VISION_KEEP_S`.
+`QE_PROMPT_KEEP`, `QE_PROMPT_THREAD`, `QE_GC_FREEZE` (0: off), `QE_READ_AHEAD` (benchmarks: 0), `QE_SIDE_EFFORT` (Mistral 5, web pages: low; 0: off), `QE_EMPTY_RETRY`, `QE_DIAG_LOG`, `QE_DSV4_LEGACY`, `DSV4_NC` (2 to 4), `DSV4_VISION_DIR`, `DSV4_IMAGES` (set here), `QE_TOOL_GUIDE=0` (Glimmer), `GPTOSS_BG_REARM=0` / `INK_BG_REARM=0` / `GLIMMER_BG_REARM=0` (no host copy); profiling `QE_STEP_PROF`, `QE_REQ_PROF`, `QE_LOOP_PROF`. `M5_KV`, `M5_KV_RAM_TOKENS`, `QE_RESERVE_GB` (the engine's): pool warning, kept image weights. A model profile may set `prefill_share_min`, `long_share`, `preempt_max`; the flags win. Mistral 5: `QE_VISION_WAIT_S` (600, then 503), `QE_VISION_CARDS`, `QE_VISION_DTYPE`, `QE_VISION_KEEP_S`.
 
 ## Checks before a PR
 

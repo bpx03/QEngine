@@ -8,9 +8,10 @@
 // slot / margin (R7 cache-aware routing, decode): a chosen expert without a VRAM slot (slot[e] < 0) is replaced by the
 // best resident expert not chosen yet if its choice score (score + bias) is within `margin` of the chosen one's
 __global__ void k_route(const float* logits, const float* bias, int n, int* ids, float* w, const int* slot = nullptr,
-                        float margin = -1.f, const int* dslot = nullptr, float dropw = 0.f) {
+                        float margin = -1.f, const int* dslot = nullptr, float dropw = 0.f, const uint8_t* img = nullptr, const float* bias_img = nullptr) {
     int i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
     if (i >= n) return;
+    if (img && img[i]) bias = bias_img;   // [dsv4-images] positions of an image choose their experts with a bias of their own (the vendor's bias_vl)
     float sv[NE / 32], cv[NE / 32];
     for (int j = 0; j < NE / 32; j++) {
         int e = j * 32 + lane;

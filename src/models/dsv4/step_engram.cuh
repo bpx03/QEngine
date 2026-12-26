@@ -94,7 +94,7 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
             k_eg_decode_q6k_h<<<n * 24, 256, 0, c.st>>>(stg, n * 24, emb);
             DCK(cudaEventRecord(ev, c.st));
             linq(c, W.e_wkv, emb, EG_DIM, n, kv, (HC + 1) * D);
-            k_eg_gate<<<dim3(n, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h);
+            k_eg_gate<<<dim3(n, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h, img_mask(E, c, 0));
             return;
         }
         for (int i0 = 0; i0 < n; i0 += SUB) {
@@ -115,7 +115,7 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
             if (E->eg_q6k) k_eg_decode_q6k<<<m * 24, 256, 0, c.st>>>(c.d_egrows, m * 24, emb);
             else k_eg_decode_fp8<<<m * 24, 256, 0, c.st>>>(c.d_egrows, m * 24, emb);
             linq(c, W.e_wkv, emb, EG_DIM, m, kv, (HC + 1) * D);
-            k_eg_gate<<<dim3(m, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h + (size_t)i0 * HC * D);
+            k_eg_gate<<<dim3(m, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h + (size_t)i0 * HC * D, img_mask(E, c, i0));
         }
         return;
     }
@@ -160,7 +160,7 @@ static void engram(Engine* E, Card& c, const Layer& W, int l, int s, int n) {
         k_eg_decode<<<m * 24, 256, 0, c.st>>>(c.d_egrows, c.d_egoff, c.d_egbits, m * 24, c.d_cb + 2 * 16,
                                                c.d_cb + 3 * 16, c.d_cb + 4 * 16, emb);
         linq(c, W.e_wkv, emb, EG_DIM, m, kv, (HC + 1) * D);
-        k_eg_gate<<<dim3(m, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h + (size_t)i0 * HC * D);
+        k_eg_gate<<<dim3(m, HC), 256, 0, c.st>>>(kv, W.e_qk, c.h + (size_t)i0 * HC * D, img_mask(E, c, i0));
     }
 }
 

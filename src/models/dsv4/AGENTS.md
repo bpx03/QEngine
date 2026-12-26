@@ -18,6 +18,7 @@ One device translation unit, `engine.cu`: it includes the top-level `.cuh` piece
 | `load.cuh`, `load_cards.cuh`, `load_layers.cuh`, `load_slots.cuh`, `load_host.cuh`, `load_util.cuh` | `create()` (one function: its head, then body pieces in order); load helpers |
 | `load_gguf.cpp/.h`, `load_gguf_model.h`, `load_gguf_hooks.h` | GGUF reader; model from a GGUF split set + DSpark container; GGUF expert-mode hooks (setup, pool layout, host copies, gq8 repack) |
 | `format_kvpack.h` | packed 4-bit rows of the compressed K/V pool (`DSV4_KV_PACKED`): sizes, codes, unpack; host and device |
+| `vision_rows.h`, `step_vision.cuh` | rows of images by the ids of their positions (>= 2^30, made of the content); what is different at such a position (embedding, `bias_vl`, no Engram, no copied draft) |
 | `format_gguf_iq.h`, `format_gguf_xfmt.h`, `format_m23.h` | weight formats: GGUF i-quant engine layout (type table from `src/common/qtypes.h`, grids and scalar decode from `src/common/qtypes_gguf.h`), per-layer expert format, FP4 -> M23 load conversion |
 | `step_launch.cuh`, `step_layer.cuh`, `step_graph.cuh`, `step_engram.cuh`, `step.cuh` | launch helpers and profile names (`LPN`); layer forward; whole-step decode graph; dump / mHC mixes / Engram; decode entry points and setters |
 | `attention.cuh`, `moe_prefill.cuh`, `moe_decode.cuh`, `head.cuh`, `prefill.cuh` | attention + indexer host side; routed experts (prefill / decode); LM head; `prefill()` |
@@ -72,6 +73,10 @@ CMake targets `dsv4_run` and `qdsv4` (`libqdsv4.so`), defined in `CMakeLists.txt
 
 - The text depends on which experts sit in VRAM (another sum order): compare builds only with the same free VRAM on
   every card, from a fresh start. A card that also drives a display holds fewer experts.
+- No first launch of a kernel, no allocation on a card inside a pass: the driver may wait for a card whose kernel waits for this thread (20 s, then `unspecified launch failure`).
+  Own kernels load at the start (`preload_kernels`; the sampler's by a dry run), others on these cards (the image encoder) launch inside `qe_drv_gate`.
+- Token ids can be >= 2^30 (rows of an image): never index a table of the vocabulary with `toks` unchecked.
+- `deq_elems` also decides how many experts of a prompt are summed together: another size is another text (runner: compare the ids with the last release).
 - The CPU lane code depends on the host compiler: build both sides with the same one.
 - A card index (`Layer::card`, position in `Engine::cards`) is not a CUDA device number (`Card::dev`): compare cards by index.
 - The exchange kernels for two peers (3 cards) and for more (`*_n`) carry the same words: change both.

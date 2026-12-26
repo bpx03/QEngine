@@ -9,7 +9,7 @@ static void moe_prefill(Engine* E, Card& c, Layer& W, int l, int n) {
     // routing
     float* logits = (float*)c.phase;
     lin32(c, W.gate_w, NE, D, c.x, D, n, logits, NE);
-    k_route<<<cdiv((size_t)n * 32, 256), 256, 0, st>>>(logits, W.gate_b, n, c.ids, c.rw);
+    k_route<<<cdiv((size_t)n * 32, 256), 256, 0, st>>>(logits, W.gate_b, n, c.ids, c.rw, nullptr, -1.f, nullptr, 0.f, img_mask(E, c, 0), W.gate_bv);
     // xq (bf16, FP8-rounded) of all rows
     bf16* xq = (bf16*)c.phase;   // overwrites logits after the route (stream order)
     // copy ids / weights to the host (route reads logits before q_fp8 writes xq: same stream)

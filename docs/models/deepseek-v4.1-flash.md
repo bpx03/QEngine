@@ -99,9 +99,9 @@ Two cards hold fewer experts, so the processor and the host RAM do more of the w
 | two cards, P2P | 98 tok/s | 65 tok/s | 2,900 tok/s |
 | two cards, no P2P | 82 tok/s | 53 tok/s | 1,920 tok/s |
 
-- **A crash that is not explained yet.** On two RTX 5080 an earlier version of this stopped twice right after a start, with `unspecified launch failure`. It did not come
-  back there with a later version, and I could not get it on two RTX 3090 (13 starts, about 230 requests, 8 of the starts with only 16 GB free on each
-  card). If you see it, please open an issue with the log. A restart brings the server back.
+- **A crash right after a start is fixed.** On two RTX 5080 an earlier version stopped twice with `unspecified launch failure`. I could make the same failure happen on
+  my cards: a GPU program was loaded in the middle of a pass while another card waited for it. All of them are loaded at the start now. I have not
+  seen it on two RTX 5080 myself, so if it comes back, please open an issue with the log.
 - `DSV4_PD2=0` reads prompts without the split over both cards, which is slower (42,000 tokens: 2,400 instead of 3,730 tok/s). It is for comparisons.
 
 <a id="four-cards"></a>**Four cards (opt-in, since 2.5)**
@@ -131,6 +131,26 @@ More results are welcome.
   numbers, hardware names and, after a failure, how far each card got.
 - Greedy text can differ from three cards after a while, as with another amount of free VRAM (see Known limits).
 - One card, or more than four, are not supported.
+
+<a id="images"></a>**Images (in `main` since December 2026)**
+
+The GGUF files hold the text model only. The weights for images (0.97 GB) come from DeepSeek's own repository, once:
+
+    python3 tools/dsv4/get_vision.py models/DeepSeek-V4.1-Flash-1214-QEngine/vision
+    server/run.sh 8080 --model models/DeepSeek-V4.1-Flash-1214-QEngine/UD-IQ2_XXS --vision 1
+
+The server looks for `vision/vision.safetensors` in the model's directory and beside it; `DSV4_VISION_DIR` names another place. From source it needs PyTorch,
+as for the Qwen models; with Docker take the `vision` image. Requests are the same as for the other models ([API](../api.md)): several images in one
+message, images in earlier turns and in tool results.
+
+- An image takes up to 1,024 tokens, larger ones are scaled down to that as in the original, very small ones up. A new image is computed in about 0.1 s
+  (0.2 s for a full screenshot), the last ones are kept.
+- The encoder follows DeepSeek's published code and is compared with it number by number: its rows are 2 to 10 times nearer to a run in fp32 than
+  those of the published bf16 code. The text model treats an image as the original does, including the separate choice of experts for image positions.
+- It keeps about 0.7 GB of the first card (`--vision-device` picks another one), so a few experts fewer fit there. The speed of text was the same in
+  my runs, and without `--vision` nothing changes.
+- Tested on three and on two RTX 3090: 14 of 14 questions about numbers, shapes, a chart, photos and small print, and eight conversations side by
+  side, each with its own picture.
 
 **What works**
 
@@ -170,7 +190,7 @@ More results are welcome.
 
 **Known limits**
 
-- Text only: no images. No logprobs, no presence / frequency penalty (the DSV4 sampler has none). Activation
+- [Images](#images) with `--vision 1`, in `main` since December 2026. No logprobs, no presence / frequency penalty (the DSV4 sampler has none). Activation
   steering works with your own vectors (`QE_STEER` / `QE_STEER_DIR`: hidden size 5120, layers 0..39, or one shared
   direction; see [Activation steering](../advanced.md#activation-steering)); no vector is included for this model.
 - **Constrained replies**: structured output and `tool_choice` `required` / a named tool decode greedy replies
@@ -219,7 +239,7 @@ Maya-S files, revision `c33d87b8`): nothing to convert or download again, the sa
 ## Settings
 
 The [common settings](../advanced.md#common-settings) apply (`--max-ctx`, `--think`, `--reasoning-effort`, `--thinking-budget`, `--temperature`,
-`--top-p`, `--served-name`, `--host`, `--port`, `--metrics-port`); presence / frequency penalties and `--vision` do
+`--top-p`, `--served-name`, `--host`, `--port`, `--metrics-port`); presence / frequency penalties do
 not; activation steering (`QE_STEER*`) does. The full list is in [docs/advanced.md](../advanced.md#deepseek-v41-flash).
 
 | setting | default | what it does |

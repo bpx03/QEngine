@@ -259,7 +259,7 @@ static void pfx_predict(Engine* E, Card& c, const Layer& W, int n) {
     k_hc_pre_rms<<<n, 1024, 0, st>>>(c.h, c.apre, W.ffn_norm, n, xp);
     k_to_bf16s<<<cdiv((size_t)n * D, 256), 256, 0, st>>>(xp, D, n, D, xb, D);
     gemm_bf16(c.blas, xb, D, W.gate_w, D, lg, NE, n, NE, D);
-    k_route<<<cdiv((size_t)n * 32, 256), 256, 0, st>>>(lg, W.gate_b, n, pid, pw);
+    k_route<<<cdiv((size_t)n * 32, 256), 256, 0, st>>>(lg, W.gate_b, n, pid, pw, nullptr, -1.f, nullptr, 0.f, img_mask(E, c, 0), W.gate_bv);
     DCK(cudaMemsetAsync(cnt, 0, NE * 4, st));
     k_pfx_count<<<cdiv((size_t)n * TOPK, 256), 256, 0, st>>>(pid, n * TOPK, cnt);
     DCK(cudaMemcpyAsync(E->h_pfcnt, cnt, NE * 4, cudaMemcpyDeviceToHost, st));

@@ -14,7 +14,7 @@ This table lists what each of the nine engines supports (✅ yes, 🟡 partly, �
 | `logit_bias`, server-wide default list ([API](api.md#api), since 2.5) | 🟡 bans (-100) only | ✅ | ✅ | ❌ ignored | ❌ ignored | ❌ ignored | ❌ ignored | ✅ | ✅ |
 | Thinking budget | ✅ | 🟡 approximate (a budget of 64 used 90 reasoning tokens) | ✅ | ✅ | ✅ | ✅ | ❌ ignored | ✅ | ✅ |
 | Thinking off | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 always reasons (effort low) | 🟡 effort `none`: a short thought remains | 🟡 always reasons (effort low) | 🟡 always reasons (effort low) |
-| Images (`--vision 1`) | ✅ | ✅ (weights in host RAM until an image comes) | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ (the encoder borrows free K/V pages per image) | ✅ on by default, no PyTorch needed |
+| Images (`--vision 1`) | ✅ | ✅ (weights in host RAM until an image comes) | ✅ | ✅ ([weights](models/deepseek-v4.1-flash.md#images) from DeepSeek's repository) | ❌ | ❌ | ❌ | ✅ (the encoder borrows free K/V pages per image) | ✅ on by default, no PyTorch needed |
 | Videos ([API](api.md#videos)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ on by default, up to 600 frames, no sound |
 | Activation steering | ✅ | 🟡 path present, no vector shipped (untested) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ since 2.6.2, no vector included | ✅ no vector included |
 | Per-request `timings` in responses ([API](api.md#per-request-timings), since 2.2) | ✅ + draft counters | ✅ + draft counters | ✅ + draft counters | ✅ | ✅ | ✅ | ✅ + draft counters | ✅ + draft counters | ✅ + draft counters |

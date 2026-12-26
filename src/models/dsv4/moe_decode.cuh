@@ -29,7 +29,7 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
     float* xq = rw + MAXR * TOPK;
     const bool ra = E->ra_on;
     char* hrp = ra ? E->h_rp[l] : c.h_rpack;
-    if (ra && !E_rp_off) {   // R10: routing + q_fp8 + the host pack (mapped writes) + flag in one launch (bit-identical)
+    if (ra && !E_rp_off && !E->img_on) {   // ([dsv4-images]: k_route knows the bias of images) R10: routing + q_fp8 + the host pack (mapped writes) + flag in one launch (bit-identical)
         char* drp = E->d_rp[l];
         k_route_pub<<<route_pub_grid(R, true), 384, 0, st>>>(
             logits, W.gate_b, R, c.x, rids, rw, xq, (int*)drp, (float*)(drp + (size_t)MAXR * TOPK * 4),
@@ -37,7 +37,7 @@ static void moe_decode(Engine* E, Card& c, Layer& W, int l, int R) {
             (c.ndyn || E->psplit) ? W.d_dslot : nullptr, E->o.drop_w, g_xh16, nullptr, nullptr, nullptr);
     } else {
     k_route<<<cdiv((size_t)R * 32, 256), 256, 0, st>>>(logits, W.gate_b, R, rids, rw, W.d_slot, E->o.car_margin,
-                                                        (c.ndyn || E->psplit) ? W.d_dslot : nullptr, E->o.drop_w);
+                                                        (c.ndyn || E->psplit) ? W.d_dslot : nullptr, E->o.drop_w, img_mask(E, c, 0), W.gate_bv);
     q_fp8(st, c.x, D, R, D, xq, D, nullptr, 0);
     DCK(cudaMemcpyAsync(hrp, c.d_rpack, (size_t)MAXR * TOPK * 8 + (size_t)R * D * 4, cudaMemcpyDeviceToHost, st));
     if (ra || pred_on(E, R))   // routing pack landed (run-ahead: host wakes; else the prefetch stops)
