@@ -395,7 +395,7 @@ I build QEngine on one home machine, but not alone. These people wrote code that
 <table>
   <tr>
     <td align="center" valign="top" width="25%"><a href="https://github.com/lh2892"><img src="https://github.com/lh2892.png?size=144" width="72" height="72" alt="lh2892" title="lh2892"></a><br><a href="https://github.com/lh2892"><b>lh2892</b></a><br><sub>the 6-bit n-gram table (<a href="https://github.com/bpx03/QEngine/pull/56">#56</a>)</sub></td>
-    <td align="center" valign="top" width="25%"><a href="https://github.com/noonghunna"><img src="https://github.com/noonghunna.png?size=144" width="72" height="72" alt="noonghunna" title="noonghunna"></a><br><a href="https://github.com/noonghunna"><b>noonghunna</b></a><br><sub>the converter for AutoRound exports of Qwen4-35B-A3B (<a href="https://github.com/bpx03/QEngine/pull/76">#76</a>)</sub></td>
+    <td align="center" valign="top" width="25%"><a href="https://github.com/noonghunna"><img src="https://github.com/noonghunna.png?size=144" width="72" height="72" alt="noonghunna" title="noonghunna"></a><br><a href="https://github.com/noonghunna"><b>noonghunna</b></a><br><sub>the converter for AutoRound exports of Qwen4-35B-A3B (<a href="https://github.com/bpx03/QEngine/pull/76">#76</a>), slow links on three cards (<a href="https://github.com/bpx03/QEngine/pull/199">#199</a>)</sub></td>
     <td align="center" valign="top" width="25%"><a href="https://github.com/jorgermp"><img src="https://github.com/jorgermp.png?size=144" width="72" height="72" alt="jorgermp" title="jorgermp"></a><br><a href="https://github.com/jorgermp"><b>jorgermp</b></a><br><sub>GLM-5.3-Flash on four cards (<a href="https://github.com/bpx03/QEngine/pull/43">#43</a>)</sub></td>
     <td align="center" valign="top" width="25%"><a href="https://github.com/Hazelhof"><img src="https://github.com/Hazelhof.png?size=144" width="72" height="72" alt="Hazelhof" title="Hazelhof"></a><br><a href="https://github.com/Hazelhof"><b>Hazelhof</b></a><br><sub>DeepSeek's context in 3.6x less memory (<a href="https://github.com/bpx03/QEngine/pull/194">#194</a>), Flash-Next's draft limit (<a href="https://github.com/bpx03/QEngine/pull/166">#166</a>)</sub></td>
   </tr>
@@ -404,6 +404,9 @@ I build QEngine on one home machine, but not alone. These people wrote code that
     <td align="center" valign="top" width="25%"><a href="https://github.com/aarisr"><img src="https://github.com/aarisr.png?size=144" width="72" height="72" alt="aarisr" title="aarisr"></a><br><a href="https://github.com/aarisr"><b>aarisr</b></a><br><sub>a fix in the NaN diagnostics (<a href="https://github.com/bpx03/QEngine/pull/45">#45</a>)</sub></td>
     <td align="center" valign="top" width="25%"><a href="https://github.com/liqlos"><img src="https://github.com/liqlos.png?size=144" width="72" height="72" alt="liqlos" title="liqlos"></a><br><a href="https://github.com/liqlos"><b>liqlos</b></a><br><sub>lookup drafts on pipeline stages (<a href="https://github.com/bpx03/QEngine/pull/124">#124</a>)</sub></td>
     <td align="center" valign="top" width="25%"><a href="https://github.com/zhanmu-tw"><img src="https://github.com/zhanmu-tw.png?size=144" width="72" height="72" alt="zhanmu-tw" title="zhanmu-tw"></a><br><a href="https://github.com/zhanmu-tw"><b>zhanmu-tw</b></a><br><sub>dashboard statistics that can be selected and copied (<a href="https://github.com/bpx03/QEngine/pull/143">#143</a>)</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="25%"><a href="https://github.com/auggiesoft"><img src="https://github.com/auggiesoft.png?size=144" width="72" height="72" alt="auggiesoft" title="auggiesoft"></a><br><a href="https://github.com/auggiesoft"><b>auggiesoft</b></a><br><sub>long conversations stay in the archive (<a href="https://github.com/bpx03/QEngine/pull/167">#167</a>)</sub></td>
   </tr>
 </table>
 
@@ -436,6 +439,9 @@ And these people made it better with bug reports, ideas and tests, often on hard
 <a href="https://github.com/wannagoxuf"><img src="https://github.com/wannagoxuf.png?size=96" width="48" height="48" alt="wannagoxuf" title="wannagoxuf"></a>
 <a href="https://github.com/ben0112"><img src="https://github.com/ben0112.png?size=96" width="48" height="48" alt="ben0112" title="ben0112"></a>
 <a href="https://github.com/3dh-de"><img src="https://github.com/3dh-de.png?size=96" width="48" height="48" alt="3dh-de" title="3dh-de"></a>
+<a href="https://github.com/q8atnight"><img src="https://github.com/q8atnight.png?size=96" width="48" height="48" alt="q8atnight" title="q8atnight"></a>
+<a href="https://github.com/Vicovac"><img src="https://github.com/Vicovac.png?size=96" width="48" height="48" alt="Vicovac" title="Vicovac"></a>
+<a href="https://github.com/ppgsew"><img src="https://github.com/ppgsew.png?size=96" width="48" height="48" alt="ppgsew" title="ppgsew"></a>
 
 Thank you also to [club-3090](https://github.com/noonghunna/club-3090): around noonghunna's project a great community has grown,
 on GitHub and on Discord, and its benchmark and quality tests are part of my own release tests.

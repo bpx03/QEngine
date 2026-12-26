@@ -10,7 +10,8 @@ their code, ideas, reports and tests are in the engine. Both lists are in the or
   ([#56](https://github.com/bpx03/QEngine/pull/56)), and the idea of INT8 weights for the 27B
   ([#1](https://github.com/bpx03/QEngine/pull/1))
 - [noonghunna](https://github.com/noonghunna): the converter for AutoRound exports of Qwen4-35B-A3B, in 2.3.0
-  ([#76](https://github.com/bpx03/QEngine/pull/76)), and many proposals and bug reports, from thinking budgets
+  ([#76](https://github.com/bpx03/QEngine/pull/76)), Muse Glimmer 1.5 on three cards where one link is slow
+  ([#199](https://github.com/bpx03/QEngine/pull/199), [#203](https://github.com/bpx03/QEngine/pull/203)), and many proposals and bug reports, from thinking budgets
   ([#4](https://github.com/bpx03/QEngine/issues/4)) to corrupted long prompts
   ([#60](https://github.com/bpx03/QEngine/issues/60))
 - [jorgermp](https://github.com/jorgermp): GLM-5.3-Flash on four cards
@@ -32,6 +33,8 @@ their code, ideas, reports and tests are in the engine. Both lists are in the or
   ([#124](https://github.com/bpx03/QEngine/pull/124))
 - [zhanmu-tw](https://github.com/zhanmu-tw): dashboard statistics that can be selected and copied
   ([#143](https://github.com/bpx03/QEngine/pull/143))
+- [auggiesoft](https://github.com/auggiesoft): long conversations that stay in the archive beside many short requests
+  ([#167](https://github.com/bpx03/QEngine/pull/167), [#183](https://github.com/bpx03/QEngine/pull/183))
 
 **Reports, ideas and tests**
 
@@ -41,15 +44,17 @@ their code, ideas, reports and tests are in the engine. Both lists are in the or
   ([#2](https://github.com/bpx03/QEngine/issues/2), [#62](https://github.com/bpx03/QEngine/issues/62)); the script from
   the first report became one of my tests
 - [henrykrinkle01](https://github.com/henrykrinkle01): slow links and empty settings
-  ([club-3090 #1841](https://github.com/noonghunna/club-3090/discussions/1841)), and weight files that pushed the n-gram
-  table out of RAM ([#6](https://github.com/bpx03/QEngine/issues/6))
+  ([club-3090 #1841](https://github.com/noonghunna/club-3090/discussions/1841)), weight files that pushed the n-gram
+  table out of RAM ([#6](https://github.com/bpx03/QEngine/issues/6)), and wrong rows in a pool above 32 GiB, cause included
+  ([#195](https://github.com/bpx03/QEngine/issues/195))
 - [scrugo-labs](https://github.com/scrugo-labs): replies that stopped at a quoted template marker
   ([#7](https://github.com/bpx03/QEngine/issues/7))
 - [cristianflorett](https://github.com/cristianflorett): slow decode through host memory
   ([#20](https://github.com/bpx03/QEngine/issues/20)) and arrays too small for six cards
   ([#157](https://github.com/bpx03/QEngine/issues/157))
 - [tvhdc](https://github.com/tvhdc): what keeps four RTX 3080 with 20 GB from starting
-  ([#9](https://github.com/bpx03/QEngine/issues/9))
+  ([#9](https://github.com/bpx03/QEngine/issues/9), [#191](https://github.com/bpx03/QEngine/issues/191)), and why a steering vector was slow without P2P
+  ([#193](https://github.com/bpx03/QEngine/issues/193))
 - [chimpera](https://github.com/chimpera): memory placement on boards that do not report their NUMA nodes
   ([#16](https://github.com/bpx03/QEngine/pull/16))
 - [FurudeErika](https://github.com/FurudeErika): measurements on two cards that made the start-up log clearer
@@ -84,7 +89,8 @@ their code, ideas, reports and tests are in the engine. Both lists are in the or
 - [JanTren](https://github.com/JanTren): tool arguments written as Python's `True` and `False`
   ([#100](https://github.com/bpx03/QEngine/issues/100))
 - [pewu78](https://github.com/pewu78): seven bugs in the Windows panel and launcher, from
-  [#112](https://github.com/bpx03/QEngine/issues/112) to [#134](https://github.com/bpx03/QEngine/issues/134)
+  [#112](https://github.com/bpx03/QEngine/issues/112) to [#134](https://github.com/bpx03/QEngine/issues/134),
+  and cards of unequal size that waited for each other for ever ([#201](https://github.com/bpx03/QEngine/issues/201))
 - [hshamilt](https://github.com/hshamilt): a crash with host timing switched on
   ([#145](https://github.com/bpx03/QEngine/issues/145))
 - [wannagoxuf](https://github.com/wannagoxuf): DeepSeek-V4.1-Flash on four cards, before the engine could do it
@@ -94,6 +100,12 @@ their code, ideas, reports and tests are in the engine. Both lists are in the or
 - [3dh-de](https://github.com/3dh-de): broken and cut tool calls
   ([#160](https://github.com/bpx03/QEngine/issues/160)), and the request for a token ban for the whole server
   ([#162](https://github.com/bpx03/QEngine/issues/162))
+- [q8atnight](https://github.com/q8atnight): why long prompts were slow with the KV cache in host RAM, and the setting that
+  fixes it ([#198](https://github.com/bpx03/QEngine/issues/198))
+- [Vicovac](https://github.com/Vicovac): Mistral 5 Nano on one card with a desktop processor, where it was too slow
+  ([#164](https://github.com/bpx03/QEngine/discussions/164))
+- [ppgsew](https://github.com/ppgsew): the first numbers of Muse Glimmer 1.5 on an RTX 4090, and a steering vector that was
+  loaded twice ([#200](https://github.com/bpx03/QEngine/issues/200))
 
 And thank you, [club-3090](https://github.com/noonghunna/club-3090)! Around noonghunna's project a great community has
 grown, on GitHub and on Discord. Its members run QEngine on hardware I do not own and write down what they find, and
