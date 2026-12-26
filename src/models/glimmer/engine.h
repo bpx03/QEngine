@@ -12,6 +12,7 @@ namespace gl {
 struct Config {
     std::string model;                                       // directory of the INT4 checkpoint
     std::string drafter;                                     // directory of the drafter; empty: <model>-assistant, "off": none
+    std::string ablate;                                      // optional OpenUncensored abliteration_edit.safetensors (empty: off)
     bool raw_embedding = true;                               // the drafter reads token embeddings without the target's norm
     int block = 0;                                           // tests: rows of a drafter's block (8, 12, 16), 0: by the number of conversations
     std::vector<int> devices{0};

@@ -382,6 +382,7 @@ def parse_args(argv=None):
                          "Flash-Next: ~0.6 GB, weights streamed from host RAM; Qwen4-35B-A3B: weights in pinned host "
                          "RAM, ~0.9 GB, device memory only while an image is encoded, lent by the engine)")
     ap.add_argument("--vision-device", default="", help="torch device of the encoder (default: last GPU)")
+    ap.add_argument("--ablate", default="", help="Muse Glimmer 1.5: path to OpenUncensored abliteration_edit.safetensors (also GLIMMER_ABLATE)")
     ap.add_argument("--max-image-pixels", type=int, default=4 * 1024 * 1024,
                     help="larger images are downscaled (1 token per 32x32 pixels)")
     ap.add_argument("--min-image-pixels", type=int, default=None,
@@ -537,6 +538,12 @@ def parse_args(argv=None):
         args.loop_guard_turns = None  # (resolve_model_args: the profile's default)
     if args.logit_bias_file:  # [logit-bias] absolute (replica workers run in another directory: replica.worker_argv)
         args.logit_bias_file = os.path.abspath(os.path.expanduser(args.logit_bias_file))
+    raw_argv = sys.argv[1:] if argv is None else argv
+    if any(x == "--ablate" or x.startswith("--ablate=") for x in raw_argv) and not args.ablate.strip():
+        ap.error("--ablate needs a file path")
+    if args.ablate.strip():
+        args.ablate = os.path.abspath(os.path.expanduser(args.ablate.strip()))
+        os.environ["GLIMMER_ABLATE"] = args.ablate
     if args.main_bonus is not None:  # (review M2: old command lines keep starting)
         print("[sched] --main-bonus is ignored: no main-thread priority since 2026-11-12 (every conversation alike)", flush=True)
     resolve_model_args(args)

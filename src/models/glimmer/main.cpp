@@ -152,6 +152,7 @@ int main(int argc, char** argv) try {
         else if (a == "--no-copies") copies = false;
         else if (a == "--block") c.block = atoi(val());
         else if (a == "--drafter") c.drafter = val();
+        else if (a == "--ablate") c.ablate = val();
         else if (a == "--temp") smp.temperature = atof(val());
         else if (a == "--seed") smp.seed = strtoull(val(), nullptr, 10);
         else if (a == "--stops") stops = true;

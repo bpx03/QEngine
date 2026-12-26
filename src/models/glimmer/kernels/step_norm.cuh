@@ -123,12 +123,26 @@ __global__ void __launch_bounds__(N_TH) k_embed(const EmbedTable e, const int* _
 // Steering (src/common/steer.h): dir [slot][mode][layer][HID], the folded w of steer_pack. Per row of a step a selection, -1: none
 struct Steer { const SteerRow* row; const float* dir; int layers; };
 
-// The pieces of a residual row, each by the 416 threads of a block. x += the norm of the product row in a, b (bf16)
-template <int PART = 0> DI void add_row(float (&x)[16], const uint4& a, const uint4& b, const float (&post)[16], float* sm) {
+// The pieces of a residual row, each by the 416 threads of a block. x += the norm of the product row in a, b (bf16).
+// With abl_v != null: projects u away from unit direction abl_v (u <- u - abl_s * (u . abl_v) * abl_v) in fp32 before the post-norm.
+template <int PART = 0> DI void add_row(float (&x)[16], const uint4& a, const uint4& b, const float (&post)[16], float* sm,
+                                        const float* abl_v = nullptr, float abl_s = 0.f) {
     const uint32_t v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
     float u[16], n = 0.f;
 #pragma unroll
-    for (int i = 0; i < 8; i++) { const float2 f = b2(v[i]); u[2 * i] = f.x, u[2 * i + 1] = f.y, n += f.x * f.x, n += f.y * f.y; }
+    for (int i = 0; i < 8; i++) { const float2 f = b2(v[i]); u[2 * i] = f.x, u[2 * i + 1] = f.y; }
+    if (abl_v) {
+        float dv[16], dot = 0.f;
+        ld16(abl_v, dv);
+#pragma unroll
+        for (int i = 0; i < 16; i++) dot += u[i] * dv[i];
+        const float c = row_sum<PART>(dot, sm) * abl_s;
+        row_sync<PART>();
+#pragma unroll
+        for (int i = 0; i < 16; i++) u[i] -= c * dv[i];
+    }
+#pragma unroll
+    for (int i = 0; i < 16; i++) n += u[i] * u[i];
     const float r = rsqrtf(row_sum<PART>(n, sm) * (1.f / HID) + 1e-8f);
     row_sync<PART>();
 #pragma unroll
@@ -167,7 +181,8 @@ template <int PART = 0> DI void norm_row(float (&x)[16], const float (&pre)[16],
 // CARDS: the columns of y were computed on several cards (exchange_link.cuh)
 template <bool POST, bool STEER, bool CARDS = false> __global__ void __launch_bounds__(N_TH)
 k_residual(const bf16* __restrict__ y, float* __restrict__ h, const int* __restrict__ sel, int T, const float* __restrict__ wpost, const float* __restrict__ wpre, const Int8Rows o, const Steer st, int layer, const __grid_constant__ Link lk,
-           const Warm warm = {} /* by the blocks behind the rows' */, float* __restrict__ zero = nullptr /* [T] set to 0: largest values of the next product */) {
+           const Warm warm = {} /* by the blocks behind the rows' */, float* __restrict__ zero = nullptr /* [T] set to 0: largest values of the next product */,
+           const float* __restrict__ abl_v = nullptr, float abl_s = 0.f) {
     __shared__ float sm[N_TH / 32];
     const int tid = threadIdx.x;
     if (blockIdx.x >= T) { warm_up(warm, blockIdx.x - T, gridDim.x - T, reinterpret_cast<uint32_t*>(sm)); return; }
@@ -182,7 +197,7 @@ k_residual(const bf16* __restrict__ y, float* __restrict__ h, const int* __restr
             const uint4* p = reinterpret_cast<const uint4*>(y + (size_t)row * HID) + 2 * tid;
             uint4 a, b;
             if (CARDS) bf_unit(lk, y, HID, row, N_TH, tid, a, b); else a = p[0], b = p[1];
-            add_row(x, a, b, post, sm);
+            add_row(x, a, b, post, sm, abl_v, abl_s);
             if (STEER) steer_row(x, st, row, layer, sm);
             st16(hr, x);
             if (zero && tid == 0) zero[row] = 0.f;

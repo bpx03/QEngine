@@ -125,8 +125,79 @@ static void check_config(const std::string& file) {
     for (int l = 0; l < LAYERS; l++) if ((t["layer_types"][l].str == "full_attention") != is_global(l)) throw std::runtime_error(file + ": layer " + std::to_string(l) + " is of the other attention type");
 }
 
+// OpenUncensored abliteration_edit.safetensors: V.layers.<l>.{attn,mlp}.{V,s} -> per-layer unit FP32 vectors in f32_at order
+struct AblationSpec {
+    std::vector<float> att[LAYERS], ffn[LAYERS];
+    float att_s[LAYERS] = {}, ffn_s[LAYERS] = {};
+    int att_active = 0, ffn_active = 0;
+};
+static AblationSpec load_ablation_spec(const std::string& path) {
+    std::string why;
+    if (!SafeTensors::usable(path, &why)) throw std::runtime_error("ablation " + path + ": " + why);
+    SafeTensors ab;
+    ab.open(path);
+    static constexpr const char kPre[] = "V.layers.";
+    constexpr size_t kPreLen = sizeof(kPre) - 1;
+    for (const auto& [name, _] : ab.tensors()) {
+        if (name.compare(0, kPreLen, kPre) != 0) continue;
+        const size_t d1 = name.find('.', kPreLen), d2 = d1 == std::string::npos ? d1 : name.find('.', d1 + 1);
+        if (d1 == std::string::npos || d1 == kPreLen || d2 == std::string::npos || d2 == d1 + 1 || d2 + 1 >= name.size())
+            throw std::runtime_error("ablation " + path + ": unexpected tensor name '" + name + "'");
+        if (d1 - kPreLen > 1 && name[kPreLen] == '0')
+            throw std::runtime_error("ablation " + path + ": non-canonical layer index in '" + name + "'");
+        long l = 0;
+        for (size_t i = kPreLen; i < d1; i++) {
+            if (name[i] < '0' || name[i] > '9') throw std::runtime_error("ablation " + path + ": bad layer index in '" + name + "'");
+            l = l * 10 + (name[i] - '0');
+            if (l >= LAYERS) throw std::runtime_error("ablation " + path + ": layer out of range in '" + name + "'");
+        }
+        const std::string sub = name.substr(d1 + 1, d2 - d1 - 1), fld = name.substr(d2 + 1);
+        if ((sub != "attn" && sub != "mlp") || (fld != "V" && fld != "s"))
+            throw std::runtime_error("ablation " + path + ": unexpected tensor name '" + name + "'");
+    }
+    AblationSpec out;
+    auto read_sub = [&](int l, const char* kind, std::vector<float>& dst, float& sc) -> bool {
+        const std::string pre = "V.layers." + std::to_string(l) + "." + kind;
+        const bool hv = ab.has(pre + ".V"), hs = ab.has(pre + ".s");
+        if (!hv && !hs) return false;
+        if (hv != hs) throw std::runtime_error("ablation " + path + ": " + pre + " missing matching " + (hv ? ".s" : ".V"));
+        const TensorInfo& ts = ab.get(pre + ".s");
+        const bool s_ok = ts.dtype == "F32" && (ts.shape.empty() || (ts.shape.size() == 1 && ts.shape[0] == 1)) && ts.nbytes == 4;
+        if (!s_ok) throw std::runtime_error("ablation " + path + ": " + pre + ".s must be scalar F32");
+        float sv = 0.f;
+        memcpy(&sv, ts.data, 4);
+        if (!std::isfinite(sv)) throw std::runtime_error("ablation " + path + ": " + pre + ".s is not finite");
+        const TensorInfo& tv = ab.get(pre + ".V");
+        const bool v_ok = tv.dtype == "F32" && ((tv.shape.size() == 1 && tv.shape[0] == HID) || (tv.shape.size() == 2 && tv.shape[0] == HID && tv.shape[1] == 1)) && tv.nbytes == (size_t)HID * 4;
+        if (!v_ok) throw std::runtime_error("ablation " + path + ": " + pre + ".V must be F32 [" + std::to_string(HID) + "] or [" + std::to_string(HID) + ", 1]");
+        std::vector<float> raw(HID);
+        memcpy(raw.data(), tv.data, (size_t)HID * 4);
+        double n2 = 0.0;
+        for (int i = 0; i < HID; i++) {
+            if (!std::isfinite(raw[i])) throw std::runtime_error("ablation " + path + ": " + pre + ".V has non-finite value");
+            n2 += (double)raw[i] * (double)raw[i];
+        }
+        if (sv == 0.f) return false;
+        const double nrm = std::sqrt(n2);
+        if (!(nrm > 0.0) || !std::isfinite(nrm)) throw std::runtime_error("ablation " + path + ": " + pre + ".V has zero norm");
+        dst.resize(HID);
+        for (int i = 0; i < HID; i++) dst[f32_at(i)] = (float)((double)raw[i] / nrm);
+        sc = sv;
+        return true;
+    };
+    for (int l = 0; l < LAYERS; l++) {
+        if (read_sub(l, "attn", out.att[l], out.att_s[l])) out.att_active++;
+        if (read_sub(l, "mlp", out.ffn[l], out.ffn_s[l])) out.ffn_active++;
+    }
+    if (!out.att_active && !out.ffn_active)
+        throw std::runtime_error("ablation " + path + ": no active V.layers.<l>.{attn,mlp} entries");
+    return out;
+}
+
 void Engine::Impl::load(Card& c) {
     check_config(cfg.model + "/config.json");
+    std::unique_ptr<AblationSpec> abl;
+    if (!cfg.ablate.empty()) abl = std::make_unique<AblationSpec>(load_ablation_spec(cfg.ablate));
     SafeTensors st;
     for (int i = 1; i <= 3; i++) st.open(cfg.model + "/model-0000" + std::to_string(i) + "-of-00004.safetensors");
     const std::string P = "model.language_model.";
@@ -150,8 +221,23 @@ void Engine::Impl::load(Card& c) {
         }
         y.in = norm_weight(st, b + "input_layernorm.weight", HID, 1.f), y.post_att = norm_weight(st, b + "post_attention_layernorm.weight", HID, 1.f);
         y.pre_ffn = norm_weight(st, b + "pre_feedforward_layernorm.weight", HID, 1.f), y.post_ffn = norm_weight(st, b + "post_feedforward_layernorm.weight", HID, 1.f);
+        if (abl) {
+            if (!abl->att[l].empty()) {
+                float* d = dev_alloc<float>(HID);
+                GL_CK(cudaMemcpy(d, abl->att[l].data(), (size_t)HID * 4, cudaMemcpyHostToDevice));
+                y.abl_att = d, y.abl_att_s = abl->att_s[l];
+            }
+            if (!abl->ffn[l].empty()) {
+                float* d = dev_alloc<float>(HID);
+                GL_CK(cudaMemcpy(d, abl->ffn[l].data(), (size_t)HID * 4, cudaMemcpyHostToDevice));
+                y.abl_ffn = d, y.abl_ffn_s = abl->ffn_s[l];
+            }
+        }
         c.layers.push_back(y);
     }
+    if (abl && !c.rank)
+        fprintf(stderr, "[glimmer] ablation: %d attn, %d mlp layers active (%.2f MB)\n",
+                abl->att_active, abl->ffn_active, (double)(abl->att_active + abl->ffn_active) * HID * 4 / 1e6);
     const Mod head = mod("lm_head", VOCAB, HID);
     const int h0 = ng > 1 ? shares.head[c.rank] : 0, hn = ng > 1 ? shares.head[c.rank + 1] - h0 : VOCAB;
     c.head = rows_from(pk.matrix({some(head, h0, hn, HID)}, HID, false), h0, VOCAB);   // its slice of the vocabulary
