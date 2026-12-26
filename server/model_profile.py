@@ -477,6 +477,7 @@ FLAGS = {
                     note="the engine serves its own maximum: GLM-5.3-Flash 262,144 (GLM_MAX_CTX sets it), gpt-oss-120B "
                          "131,072 (start-up 'context:' line)"),
     "dense_weights": Knob({INK}, note="the dense weight form (g15 / int8) is an Inkling-2-Mini option"),
+    "ablate": Knob({GL}, when=lambda v, a: bool(v), note="OpenUncensored directional ablation is for Muse Glimmer 1.5 only"),
     "template": Knob(ALL - {DSV4, M5}, note="DeepSeek-V4.1-Flash renders its own prompt format", notes={M5: "the server renders this model's prompt format itself"}),
     "park": Knob(cap="park", when=lambda v, a: bool(v), note="the engine cannot park a reply in host memory; requests beyond the seats wait"),
     "park_reserve": Knob(cap="park", note="no parking on this engine"),

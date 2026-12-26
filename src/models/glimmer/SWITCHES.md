@@ -7,6 +7,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `GLIMMER_APART` | internal | 1 | `engine.cu:55` |  |  |
 | `GLIMMER_CLOCKS` | internal | 3 | `engine.cu:71` |  |  |
 | `GLIMMER_DEPTH_PRICE` | internal | 1 | `drafter_tree.h:102` |  |  |
+| `GLIMMER_ABLATE` | user | 1 | `capi.cpp:71` | | OpenUncensored `abliteration_edit.safetensors` path (empty: off) |
 | `GLIMMER_DRAFTER` | user | 1 | `capi.cpp:68` |  | directory of the drafter, or off (default: <model>-assistant) |
 | `GLIMMER_DRAFT_EXACT` | internal | 1 | `engine.cu:54` |  |  |
 | `GLIMMER_DRAFT_PICK` | internal | 1 | `engine.cu:54` |  |  |

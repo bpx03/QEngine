@@ -60,6 +60,8 @@ inline void pin_free(void* p) { lose(&Memory::pin, p); cudaFreeHost(p); }
 struct Layer {
     Mat qkvg, o, glu, down;
     const float *in, *post_att, *pre_ffn, *post_ffn;         // 1 + norm weight
+    const float *abl_att = nullptr, *abl_ffn = nullptr;      // optional OpenUncensored ablation unit vectors (f32_at order)
+    float abl_att_s = 0.f, abl_ffn_s = 0.f;                  // ablation strengths
 };
 
 static_assert(TREE_BRANCHES == TAIL_COPIES, "a private copy per branch");

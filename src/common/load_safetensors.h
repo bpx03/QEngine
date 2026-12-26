@@ -48,6 +48,7 @@ public:
     bool open_scanned(const std::string& path, const char* tag);
     ~SafeTensors();
     bool has(const std::string& name) const { return tensors_.count(name) != 0; }
+    const std::map<std::string, TensorInfo>& tensors() const { return tensors_; }
     const TensorInfo& get(const std::string& name) const;
     // a tensor that lives elsewhere (another container mapped by the caller, which keeps the memory alive), e.g. the
     // DSV4 engine's GGUF mode; replaces an entry of the same name

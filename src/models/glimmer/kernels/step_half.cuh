@@ -32,6 +32,7 @@ struct Half {
     Warm warm;                                               // weights of the kernel behind this one, by the blocks that are done first
     char* gate[2];                                           // the next product is the gates of both K/V heads: the words of the cards that have the heads (AttP::gate_tiles)
     Late late; int space = 0;                                // (FFN; rest is set back by the attention's half) down begins with this card's columns of h; pace of what travels (travel_send)
+    const float* abl_v = nullptr; float abl_s = 0.f;
 };
 // A row of h whose other columns come late: this card's are INT8 when the first gate opens, then they leave and the others come, part by part
 DI void late_row(const Half& p, int row, float* sm) {
@@ -120,7 +121,7 @@ template <bool STEER> DI void half_residual(const Half& p, int row, bool signal,
         if (real && tid == 0) clock_at(ck, 0, 0);
 #pragma unroll
         for (int i = 0; i < 16; i++) z[i] = x[i];
-        add_row(z, a, b, post, sm);
+        add_row(z, a, b, post, sm, p.abl_v, p.abl_s);
         if (STEER) steer_row(z, p.st, row, p.layer, sm);
         float n[16];
 #pragma unroll

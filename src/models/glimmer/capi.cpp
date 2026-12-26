@@ -66,6 +66,7 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
         if (c.devices.empty()) c.devices.push_back(0);
         c.slots = std::clamp(env_int("GLIMMER_SLOTS", env_int("QE_MAX_SEQS", 16)), 1, 32);   // conversations on the cards at once, 1 to 32
         if (const char* d = env_str("GLIMMER_DRAFTER")) c.drafter = d;   // directory of the drafter, or off (default: <model>-assistant)
+        if (const char* ab = env_str("GLIMMER_ABLATE")) c.ablate = ab;   // optional OpenUncensored abliteration_edit.safetensors
         c.pool_gb = env_double("GLIMMER_POOL_GB", 0);           // K/V pool of a card, GB; 0: what is free
         // vectors first: a refused setting fails before the long load
         h->vectors = qsteer::steer_load_env(HID, LAYERS, c.model, &h->vector_def);

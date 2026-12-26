@@ -40,7 +40,7 @@ struct RoundP {
     unsigned* gate = nullptr; int word = 0;                  // PRO: [RD_GATES] counters; this launch's. A launch clears the others: launches in a row take different ones, the first of a
                                                              // chain 0 and no other one 0 (round_word)
 #ifndef GL_ROUND_PRODUCTS_ONLY
-    const bf16* ry = nullptr; float* h = nullptr; const int* sel = nullptr; const float *wpost = nullptr, *wpre = nullptr; Steer st = {}; int layer = 0; float* zero = nullptr;   // PRO 1: as k_residual
+    const bf16* ry = nullptr; float* h = nullptr; const int* sel = nullptr; const float *wpost = nullptr, *wpre = nullptr; const float* abl_v = nullptr; float abl_s = 0.f; Steer st = {}; int layer = 0; float* zero = nullptr;   // PRO 1: as k_residual
 #endif
     const bf16* f = nullptr;                                 // PRO 2: the bf16 rows [row][K]; their largest values are in x.amax
     RoundNext next = {};
@@ -103,12 +103,13 @@ template <bool STEER> DI void round_residual_row(const RoundP& p, const Int8Rows
         ld16(hr, v);
         const uint4* q = reinterpret_cast<const uint4*>(p.ry + (size_t)row * HID) + 2 * tid;
         const uint4 a = q[0], b = q[1];
-        add_row(v, a, b, post, sm);
+        add_row(v, a, b, post, sm, p.abl_v, p.abl_s);
         if (STEER) steer_row(v, p.st, row, p.layer, sm);
         st16(hr, v);
         if (p.zero && tid == 0) p.zero[row] = 0.f;
         norm_row(v, pre, o, row, sm);
     } else {
+        if (p.abl_v) __syncthreads(), __syncthreads();       // add_row ablation
         __syncthreads(), __syncthreads();                    // add_row
         if (STEER) { const SteerRow s = p.st.row[row]; if (s.vec >= 0 && p.layer >= s.lo && p.layer <= s.hi && s.mode != 0) __syncthreads(), __syncthreads(); }
         __syncthreads(), __syncthreads(), __syncthreads();   // norm_row, int8_row

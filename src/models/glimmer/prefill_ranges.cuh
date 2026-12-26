@@ -330,7 +330,7 @@ void Engine::Impl::forward_ranges(const Step& st) {
         k_quant_halves<<<n, 256, 0, c.s>>>(a + t * ld, b + t * ld, ld, c.ao8 + t * 4096, c.ao_s + t, R, c.amax_o + t);
         product(c, y.o, {c.ao8 + t * 4096, c.ao_s + t, R, nullptr, c.amax_o + t, n}, E_BF, c.y + t * HID, HID, nullptr);
         res();
-        k_residual<true, false><<<grid(c, n), N_TH, 0, c.s>>>(c.y + t * HID, c.h + t * HID, nullptr, n, y.post_att, y.pre_ffn, x, Steer{}, l, Link{});
+        k_residual<true, false><<<grid(c, n), N_TH, 0, c.s>>>(c.y + t * HID, c.h + t * HID, nullptr, n, y.post_att, y.pre_ffn, x, Steer{}, l, Link{}, Warm{}, nullptr, y.abl_att, y.abl_att_s);
         GL_CK(cudaMemsetAsync(c.amax_f + t, 0, n * sizeof(float), c.s));
         product(c, y.glu, act_of(x, n), E_GLU, c.ffn + t * FFN, FFN, c.amax_f + t);
         if (order) note(c.s, "down's input", {rect(c.ffn + t * FFN, FFN * 2, FFN * 2, m, false), rect(c.ffn8 + t * FFN, FFN, FFN, m, true), rect(c.ffn_s + t, m * 4, (size_t)R * 4, FFN / GRP, true), rect(c.amax_f + t, m * 4, 0, 1, true)});
@@ -338,8 +338,8 @@ void Engine::Impl::forward_ranges(const Step& st) {
         product(c, y.down, {c.ffn8 + t * FFN, c.ffn_s + t, R, nullptr, c.amax_f + t, n}, E_BF, c.y + t * HID, HID, nullptr);
         const float* next = c.layers[l + 1].in;
         res();
-        if (st.steered) k_residual<true, true><<<grid(c, n), N_TH, 0, c.s>>>(c.y + t * HID, c.h + t * HID, nullptr, n, y.post_ffn, next, x, Steer{tb[c.rank].steer + t, c.vectors, LAYERS}, l, Link{});
-        else k_residual<true, false><<<grid(c, n), N_TH, 0, c.s>>>(c.y + t * HID, c.h + t * HID, nullptr, n, y.post_ffn, next, x, Steer{}, l, Link{});
+        if (st.steered) k_residual<true, true><<<grid(c, n), N_TH, 0, c.s>>>(c.y + t * HID, c.h + t * HID, nullptr, n, y.post_ffn, next, x, Steer{tb[c.rank].steer + t, c.vectors, LAYERS}, l, Link{}, Warm{}, nullptr, y.abl_ffn, y.abl_ffn_s);
+        else k_residual<true, false><<<grid(c, n), N_TH, 0, c.s>>>(c.y + t * HID, c.h + t * HID, nullptr, n, y.post_ffn, next, x, Steer{}, l, Link{}, Warm{}, nullptr, y.abl_ffn, y.abl_ffn_s);
         if (tap_of(l) >= 0 && this->c.d.on) note(c.s, "drafter's input", {rect(c.h + t * HID, m * HID * 4, 0, 1, false), rect(c.tap + (t * TAPS + tap_of(l)) * HID, HID * 2, TAPS * HID * 2, m, true)});
         if (tap_of(l) >= 0 && this->c.d.on) k_tap<<<grid(c, n), N_TH, 0, c.s>>>(c.h + t * HID, n, tap_of(l), c.tap + t * TAPS * HID);
     };

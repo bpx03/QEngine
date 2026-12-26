@@ -287,7 +287,7 @@ void Engine::Impl::stream_layer(Card& c, int l, const Rows& r, const float* next
     }
     {
         StreamJob& j = job(1, pg, c.x, ROWS_NORM, TO_H);
-        j.in = lo, j.own = own_o, j.h = r.h, j.sel = r.src, j.wpost = y.post_att, j.wpre = y.pre_ffn, j.layer = l;
+        j.in = lo, j.own = own_o, j.h = r.h, j.sel = r.src, j.wpost = y.post_att, j.wpre = y.pre_ffn, j.abl_v = y.abl_att, j.abl_s = y.abl_att_s, j.layer = l;
         j.out.ng = ng, j.out.rank = k, j.own_out = c.hwords, j.at = sh.glu[k] * 2;
         if (p2p) for (int g = 0; g < ng; g++) j.out.out[g] = this->cards[g].hwords;
     }
@@ -312,7 +312,7 @@ void Engine::Impl::stream_layer(Card& c, int l, const Rows& r, const float* next
     const Mat after = r.into && (c.nkv || r.gated) ? c.layers[l + 1].qkvg : Mat{};   // (its waves name the rows)
     {
         StreamJob& j = job(3, after, c.x, ROWS_NORM, TO_ROWS);
-        j.in = ld, j.own = own_d, j.h = r.h, j.sel = r.src, j.wpost = y.post_ffn, j.wpre = next, j.layer = l;
+        j.in = ld, j.own = own_d, j.h = r.h, j.sel = r.src, j.wpost = y.post_ffn, j.wpre = next, j.abl_v = y.abl_ffn, j.abl_s = y.abl_ffn_s, j.layer = l;
         if (r.steer) j.st = Steer{r.steer, c.vectors, LAYERS};
         j.y = c.raw, j.ldy = c.nkv ? raw.n : 2 * GATE_H;
     }
@@ -392,7 +392,9 @@ void Engine::Impl::block(Card& c, int l, const Rows& r, const float* next) {
     if (half) {                                              // the gathering, o and the residual behind it in one launch
         const Link lr = link(c, X_O, l, sh.o);
         const Tiles to = tiles(po);
-        run_half<false, false, false>(c, Half{rows, l, c.ao, link(c, X_ATT, l, att_at), Link{}, c.ao8, c.ao_s, c.amax_o, R, to, lr, lr.in, r.h, r.src, y.post_att, y.pre_ffn, c.x, Steer{}, c.amax_f, Tiles{}, nullptr, c.scratch, Gate{c.ready, (unsigned)rows}, Gate{c.ready + 1, (unsigned)rows}, c.ready + 2, behind(pg, warm_o, 16, to.blocks), {}, apart});
+        Half hp{rows, l, c.ao, link(c, X_ATT, l, att_at), Link{}, c.ao8, c.ao_s, c.amax_o, R, to, lr, lr.in, r.h, r.src, y.post_att, y.pre_ffn, c.x, Steer{}, c.amax_f, Tiles{}, nullptr, c.scratch, Gate{c.ready, (unsigned)rows}, Gate{c.ready + 1, (unsigned)rows}, c.ready + 2, behind(pg, warm_o, 16, to.blocks), {}, apart};
+        hp.abl_v = y.abl_att, hp.abl_s = y.abl_att_s;
+        run_half<false, false, false>(c, hp);
         note_product(c, po, act8(c.ao8, c.ao_s, c.amax_o), E_BF, c.y + oc, HID, nullptr), res();
     } else {
     if (cards) k_quant_rows<<<rows + idle, 256, 0, c.s>>>(c.ao, 4096, link(c, X_ATT, l, att_at), c.ao8, c.ao_s, R, c.amax_o, rows, part_warm(po, 32));
@@ -400,8 +402,8 @@ void Engine::Impl::block(Card& c, int l, const Rows& r, const float* next) {
     product(c, po, act8(c.ao8, c.ao_s, c.amax_o), E_BF, c.y + oc, HID, nullptr);
     maybe_late(c);
     res();
-    if (cards) k_residual<true, false, true><<<g + idle, N_TH, 0, c.s>>>(c.y, r.h, r.src, rows, y.post_att, y.pre_ffn, c.x, Steer{}, l, link(c, X_O, l, sh.o), part_warm(pg, 16), c.amax_f);
-    else k_residual<true, false><<<g + more, N_TH, 0, c.s>>>(c.y, r.h, r.src, rows, y.post_att, y.pre_ffn, c.x, Steer{}, l, Link{}, warm(&y.glu, p1), c.amax_f);
+    if (cards) k_residual<true, false, true><<<g + idle, N_TH, 0, c.s>>>(c.y, r.h, r.src, rows, y.post_att, y.pre_ffn, c.x, Steer{}, l, link(c, X_O, l, sh.o), part_warm(pg, 16), c.amax_f, y.abl_att, y.abl_att_s);
+    else k_residual<true, false><<<g + more, N_TH, 0, c.s>>>(c.y, r.h, r.src, rows, y.post_att, y.pre_ffn, c.x, Steer{}, l, Link{}, warm(&y.glu, p1), c.amax_f, y.abl_att, y.abl_att_s);
     }
     product(c, pg, act_of(c.x, rows), E_GLU, c.ffn + gc, FFN, c.amax_f);
     maybe_late(c);
@@ -415,7 +417,8 @@ void Engine::Impl::block(Card& c, int l, const Rows& r, const float* next) {
         const Mat then = l + 1 == LAYERS || after.N || gates ? Mat{} : c.nkv ? rows_of(c.layers[l + 1].qkvg, raw.row0, raw.n) : r.gated ? rows_of(c.layers[l + 1].qkvg, 0, GATE_H) : part(c.layers[l + 1].o, sh.o, 16);   // without a next product here
         const int per = early_tiles_of((rows + 7) / 8);
         const Tiles td = tiles(pd), tn = gates ? Tiles{c.layers[l + 1].qkvg, (GATE_TILES + per - 1) / per, 2, late, now.help} : after.N ? tiles(after) : Tiles{};   // (2: L2 does not hold all of the gates' weights)
-        const Half p{rows, l, c.ffn, link(c, X_FFN, l, sh.glu), link(c, X_TOP, l, nullptr), c.ffn8, c.ffn_s, c.amax_f, R, td, lr, lr.in, r.h, r.src, y.post_ffn, next, c.x, sr, nullptr, tn, c.raw, c.scratch, Gate{c.ready + 2, (unsigned)rows}, Gate{c.ready + 3, (unsigned)rows}, c.ready, then.N ? behind(then, warm_d, c.nkv || r.gated ? 24 : 32, td.blocks) : Warm{}, {gates ? gate_words(this->cards[0], l + 1) : nullptr, gates ? gate_words(this->cards[2], l + 1) : nullptr}, apart, now.space};
+        Half p{rows, l, c.ffn, link(c, X_FFN, l, sh.glu), link(c, X_TOP, l, nullptr), c.ffn8, c.ffn_s, c.amax_f, R, td, lr, lr.in, r.h, r.src, y.post_ffn, next, c.x, sr, nullptr, tn, c.raw, c.scratch, Gate{c.ready + 2, (unsigned)rows}, Gate{c.ready + 3, (unsigned)rows}, c.ready, then.N ? behind(then, warm_d, c.nkv || r.gated ? 24 : 32, td.blocks) : Warm{}, {gates ? gate_words(this->cards[0], l + 1) : nullptr, gates ? gate_words(this->cards[2], l + 1) : nullptr}, apart, now.space};
+        p.abl_v = y.abl_ffn, p.abl_s = y.abl_ffn_s;
         if (gates && order) note(c.s, "gates of the next layer", {rect(c.x.q, HID, HID, n, false), rect(c.x.xs, n * 4, (size_t)R * 4, HID / GRP, false), rect(c.x.amax, n * 4, 0, 1, false)});
         if (r.steer) { if (after.N) run_half<true, true, true>(c, p); else run_half<true, true, false>(c, p); }
         else if (gates) run_half<true, false, 2>(c, p);
@@ -435,10 +438,10 @@ void Engine::Impl::block(Card& c, int l, const Rows& r, const float* next) {
         // what this card reads next: its part of qkvg; without a K/V head its part of o
         const Mat after = l + 1 == LAYERS ? Mat{} : c.nkv ? rows_of(c.layers[l + 1].qkvg, raw_form(c, r.gated).row0, raw_form(c, r.gated).n) : r.gated ? rows_of(c.layers[l + 1].qkvg, 0, GATE_H) : part(c.layers[l + 1].o, sh.o, 16);
         const Warm wm = part_warm(after, c.nkv || r.gated ? 24 : 32);
-        if (r.steer) k_residual<true, true, true><<<g + idle, N_TH, 0, c.s>>>(c.y, r.h, r.src, rows, y.post_ffn, next, c.x, sr, l, lk, wm);
-        else k_residual<true, false, true><<<g + idle, N_TH, 0, c.s>>>(c.y, r.h, r.src, rows, y.post_ffn, next, c.x, sr, l, lk, wm);
-    } else if (r.steer) k_residual<true, true><<<g, N_TH, 0, c.s>>>(c.y, r.h, r.src, rows, y.post_ffn, next, c.x, sr, l, Link{});
-    else k_residual<true, false><<<g + more, N_TH, 0, c.s>>>(c.y, r.h, r.src, rows, y.post_ffn, next, c.x, sr, l, Link{}, l + 1 < LAYERS ? warm(&c.layers[l + 1].qkvg, rows > 8 ? 1 : 2) : warm(&c.head, p1));
+        if (r.steer) k_residual<true, true, true><<<g + idle, N_TH, 0, c.s>>>(c.y, r.h, r.src, rows, y.post_ffn, next, c.x, sr, l, lk, wm, nullptr, y.abl_ffn, y.abl_ffn_s);
+        else k_residual<true, false, true><<<g + idle, N_TH, 0, c.s>>>(c.y, r.h, r.src, rows, y.post_ffn, next, c.x, sr, l, lk, wm, nullptr, y.abl_ffn, y.abl_ffn_s);
+    } else if (r.steer) k_residual<true, true><<<g, N_TH, 0, c.s>>>(c.y, r.h, r.src, rows, y.post_ffn, next, c.x, sr, l, Link{}, Warm{}, nullptr, y.abl_ffn, y.abl_ffn_s);
+    else k_residual<true, false><<<g + more, N_TH, 0, c.s>>>(c.y, r.h, r.src, rows, y.post_ffn, next, c.x, sr, l, Link{}, l + 1 < LAYERS ? warm(&c.layers[l + 1].qkvg, rows > 8 ? 1 : 2) : warm(&c.head, p1), nullptr, y.abl_ffn, y.abl_ffn_s);
 }
 // The head over INT8 rows x: logits on card 0, from its row `first` on. Several cards: each computes its slice, card 0 gets the best tokens of the others
 // (kernels/sample_cards.cuh)

@@ -45,7 +45,7 @@ struct StreamJob {
     char* own;
     const bf16* ao;                                           // ROWS_GATHER: this card's columns as rows
     int split[NG_MAX];                                        // ROWS_H: units of 16 columns: card g's columns before split[g] travel as bf16
-    float* h; const int* sel; const float *wpost, *wpre; Steer st; int layer;   // ROWS_NORM, as in k_residual
+    float* h; const int* sel; const float *wpost, *wpre; const float* abl_v; float abl_s; Steer st; int layer;   // ROWS_NORM, as in k_residual
     // columns
     Link out; char* own_out; int at;                          // at: this card's first unit of 16 columns (TO_H: of 8)
     bf16* y; int ldy;
@@ -147,7 +147,7 @@ template <bool STEER> DI void stream_norm(const StreamJob& J, int row, int T, fl
         float n[16];
 #pragma unroll
         for (int i = 0; i < 16; i++) n[i] = x[i];
-        add_row<SR_ROW>(n, a, b, post, sm);
+        add_row<SR_ROW>(n, a, b, post, sm, J.abl_v, J.abl_s);
         if (STEER && J.st.row) steer_row<SR_ROW>(n, J.st, row, J.layer, sm);
 #pragma unroll
         for (int i = 0; i < 16; i++) x[i] = real ? n[i] : x[i];

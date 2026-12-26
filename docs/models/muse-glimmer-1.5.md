@@ -190,6 +190,7 @@ The [common settings](../advanced.md#common-settings) apply (`--max-ctx`, `--rea
 | `QE_KV_ARCHIVE_GB` | 35 % of the RAM | host RAM for idle conversations, in GiB; `0` = none |
 | `GLIMMER_POOL_GB` | what is free, less 0.6 GB | card memory for the K/V pool, in GB per card. A smaller value leaves room for other programs |
 | `GLIMMER_DRAFTER` | `<model folder>-assistant` | folder of the assistant; `off`: no drafts, about 1.6 GB more for conversations |
+| `--ablate <file>` (or `GLIMMER_ABLATE`) | off | OpenUncensored `abliteration_edit.safetensors` runtime directional ablation (fused in residual add; ~2.8 MB VRAM) |
 
 All engine settings: [docs/advanced.md](../advanced.md#muse-glimmer-15).
 
