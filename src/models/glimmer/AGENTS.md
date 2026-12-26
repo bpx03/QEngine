@@ -79,6 +79,7 @@ Not used: moe, router, tier, hc.
 - A step brings up to 64 tokens (`qe_step_tokens`: the server holds the limit that long before a forced close).
 - Attention: a row's keys are cut by its own position only (`seg_tiles`), never by the launch: else a batch has other bits.
 - Products: every kernel rounds a group's term by `term` (`kernels/format.cuh`) and adds it as int32: a row's bits do not depend on kernel, row count or grid.
+- Launches whose blocks wait row by row for other cards: never more blocks than fit on the card (`waiting_blocks`), else unequal cards stand.
 - Attention kernels wait for all their blocks: one block per SM, no second one on the card. `attention_zero.cuh` repeats the other's arithmetic: change both.
 - `Conv::ids` name an image's positions by its content (ids from `IMG_TOKEN` on, compared as tokens are); only the ids of a run name rows.
 - Pages of the pool can move (`Engine::Impl::clear`): page numbers live in `Slot` and its device tables only.

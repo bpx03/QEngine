@@ -17,6 +17,11 @@ constexpr double FULL_CONTEXT = 1 << 20;                      // positions of th
 
 struct Gpu { int dev; bool ok; int arch, sms; double free; };  // as asked for by number; ok: it exists and can be used; arch: 86 = Ampere; free bytes
 
+// Blocks of a launch whose blocks take rows b, b + blocks, .. one after the other and wait in each row for the other cards: never more than the card holds at once. A block that waits for its place
+// on the card has sent nothing, and another card may stand in front of just that row, in a block that must end before ours can start: with 2 blocks an SM, of which one fits, cards of 66 and 28 SMs
+// stood from 198 rows on (issue #201). One block of 416 threads fits an SM with any number of registers
+inline int waiting_blocks(int rows, int sms) { return std::min(rows, sms); }
+
 // Bytes a card needs beside its global pages: weights, drafter (card 0 also logits and samples), buffers, the rings of all slots.
 // whole: all weights, for prompt chunks of its own; else its rows of the matrices only
 inline double card_need(int ng, int r, bool whole, int slots) {

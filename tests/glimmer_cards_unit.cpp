@@ -1,5 +1,6 @@
 // Which cards the Glimmer engine takes on machines with 0 to 8 of them (src/models/glimmer/exchange_cards.h), and the threads of exchange_team.h whose card
-// is missing. The machines are made up. And which samples count when the rate of the links is measured beside another program, and which card passes on whose words. No GPU:
+// is missing. The machines are made up. Which samples count when the rate of the links is measured beside another program, and which card passes on whose words. And whether launches that wait for other cards
+// end on cards of any size. No GPU:
 //   g++ -std=c++20 -O1 -pthread -o /tmp/gc tests/glimmer_cards_unit.cpp && /tmp/gc
 #include <cmath>
 #include <stdexcept>
@@ -118,6 +119,41 @@ int main() {
         res("a program that stays: all 20 samples and a warning", stays.samples == 20 && !stays.quiet);
         const LinkRate fast = link_rate([](int i) { return i % 5 < 2 ? 18. : 12.; });   // two of every five: the cards did not send at the same time
         res("two samples of every five that are too fast do not count", fast.rate == 12.);
+    }
+    {   // launches whose blocks take rows b, b + blocks, .. and wait in each row for the other cards (issue #201). fit: blocks of the kernel on the card at once, started by their number
+        struct Side { int blocks, fit; };
+        auto ends = [](int rows, const std::vector<Side>& cards) {
+            const int n = (int)cards.size();
+            std::vector<std::vector<int>> at(n);             // [card][block]: the row it stands in; -1: not started, rows and more: done
+            std::vector<V> seen(n, V(rows, 0));
+            V next(n, 0), live(n, 0);
+            for (int c = 0; c < n; c++) at[c].assign(cards[c].blocks, -1);
+            for (bool moved = true; moved;) {
+                moved = false;
+                for (int c = 0; c < n; c++) while (live[c] < cards[c].fit && next[c] < cards[c].blocks) at[c][next[c]] = next[c], seen[c][next[c]] = 1, next[c]++, live[c]++, moved = true;
+                for (int c = 0; c < n; c++) for (int& r : at[c]) {
+                    if (r < 0 || r >= rows) continue;
+                    bool all = true;
+                    for (int o = 0; o < n; o++) all &= seen[o][r] == 1;
+                    if (!all) continue;
+                    r += cards[c].blocks, moved = true;
+                    if (r < rows) seen[c][r] = 1; else live[c]--;
+                }
+            }
+            for (int c = 0; c < n; c++) if (live[c] || next[c] < cards[c].blocks) return false;
+            return true;
+        };
+        const V sms{28, 34, 36, 46, 48, 56, 60, 66, 68, 70, 76, 80, 82, 84, 128, 170};
+        auto two = [&](int rows, const V& c) { std::vector<Side> s; for (int x : c) s.push_back({std::min(rows, 2 * x), x}); return ends(rows, s); };       // before: two blocks an SM, one fits
+        auto now = [&](int rows, const V& c) { std::vector<Side> s; for (int x : c) s.push_back({waiting_blocks(rows, x), x}); return ends(rows, s); };
+        res("control: two blocks an SM of which one fits, 66 and 28 SMs: 192 rows end, 224 stand (as reported)", two(192, {66, 28}) && !two(224, {66, 28}));
+        res("control: the same on equal cards ends", two(256, {82, 82}) && two(256, {82, 82, 82}));
+        int stood = 0, n = 0;
+        for (size_t a = 0; a < sms.size(); a++) for (size_t b = a; b < sms.size(); b++) for (int rows = 1; rows <= 256; rows++) n++, stood += !now(rows, {sms[a], sms[b]});
+        res("two cards of any size, 1 to 256 rows: every launch ends", !stood, std::to_string(stood) + " of " + std::to_string(n) + " stand");
+        stood = n = 0;
+        for (int a : sms) for (int b : sms) for (int c : sms) for (int rows : {29, 57, 113, 129, 170, 199, 225, 256}) n++, stood += !now(rows, {a, b, c});
+        res("three cards of any size and order: every launch ends", !stood, std::to_string(stood) + " of " + std::to_string(n) + " stand");
     }
     {   // the words of three cards: into both others, or into one that passes them on
         auto routes = [](const std::array<double, 3>& both, const std::array<double, 3>& one, bool ring = false) { return choose_routes(3, both.data(), one.data(), ring); };

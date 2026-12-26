@@ -331,8 +331,8 @@ void Engine::Impl::stream_layer(Card& c, int l, const Rows& r, const float* next
 }
 void Engine::Impl::block(Card& c, int l, const Rows& r, const float* next) {
     const Layer& y = c.layers[l];
-    const int R = c.R, rows = r.rows, g = std::min(rows, 2 * c.sms);
     const bool cards = ng > 1;
+    const int R = c.R, rows = r.rows, g = cards ? waiting_blocks(rows, c.sms) : std::min(rows, 2 * c.sms);
     const Shares& sh = shares;
     // one card, few rows: SMs without a row load weights of the next product (Warm): what the blocks of its kernel ask for first
     const bool few = r.dec && rows <= 16;
