@@ -946,6 +946,18 @@ inline SmallPick small_vram_pick(bool qwen4, bool env_on, int ng, bool kv_ram, d
     if (slots_env <= 0) p.slots = small_card_slots(free, ctx, kv_ram, ng);
     return p;
 }
+// [q4-pool-1card] (PR #146) FLASH_KV_AUTO_1CARD=1 (opt-in): one card with more than 24 GiB sizes its K / V pool from the VRAM left after
+// every routed expert is resident, as 2 and more cards do (Worker::alloc_state, [q35-kvauto]), so several long conversations stay in
+// VRAM; every request is still limited to the context. A card of 24 GiB has nothing to spare: its experts leave one context's pool.
+// alone: the only worker of its card, with own weights (not a context-parallel worker or a stage)
+constexpr double kPool1CardMinBytes = 24.0 * 1073741824.0;
+inline bool pool_from_vram(int ng, bool one_card, bool alone, double vram_total) {
+    return ng >= 2 || (ng == 1 && one_card && alone && vram_total > kPool1CardMinBytes);
+}
+// MB kept free for what the load allocates after the pool (FLASH_KV_AUTO_RESERVE_MB sets it). One card holds the whole slot state and
+// every buffer; measured by the PR's author on an RTX 4090D with 48 GiB, context 1M: 4,096 left 0.43 GiB and 0.8 GB of the experts in
+// host memory, 8,192 keeps them all on the card with 3.8 GiB free
+inline double pool_reserve_mb(int ng) { return ng >= 2 ? 4096.0 : 8192.0; }
 // [dyn-slots-r3fix] (dyn_slots_r3_review M1 / L9) the context fit of qe_create, pure: the largest context <= ctx (steps of 1/8,
 // at least 8,192 tokens, down to min(8192, ctx)) whose need(c) fits fmin. qe_create waits for the free VRAM against the FULL
 // plan (every slot's block) first, then fits both plans on that one free value (M1: waiting on the one-block need ended a

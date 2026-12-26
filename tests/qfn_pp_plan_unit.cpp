@@ -27,6 +27,18 @@ static std::vector<int> balanced(int n, double ctx, const CostModel& cm, bool he
     });
 }
 
+// [q4-pool-1card] (PR #146) who sizes the K / V pool from the VRAM left, and what stays free for the rest of the load
+static void pool_1card_rows() {
+    const double GiB = 1073741824.0;
+    for (bool f : {false, true})  // 2 and more cards: always, whatever the switch and the size say, with the reserve they had
+        EXPECT(pool_from_vram(2, f, true, 23.6 * GiB) && pool_from_vram(2, f, false, 48 * GiB) && pool_from_vram(3, f, true, 0));
+    EXPECT(pool_reserve_mb(2) == 4096 && pool_reserve_mb(3) == 4096 && pool_reserve_mb(1) == 8192);
+    EXPECT(!pool_from_vram(1, false, true, 48 * GiB));  // one card: off by default
+    EXPECT(pool_from_vram(1, true, true, 47.99 * GiB) && pool_from_vram(1, true, true, 31.8 * GiB));
+    EXPECT(!pool_from_vram(1, true, true, 24 * GiB) && !pool_from_vram(1, true, true, 23.6 * GiB) && !pool_from_vram(1, true, true, 0));
+    EXPECT(!pool_from_vram(1, true, false, 48 * GiB));  // a second worker of the card (D3) or a stage keeps one context
+}
+
 static void table() {
     const ModelBytes mb;
     const CostModel cm;
@@ -822,6 +834,7 @@ int main(int argc, char** argv) {
             EXPECT(smaller_card({24 * GiB}) == 0);
             EXPECT(small_plain_tp(Par::TP, false) && small_plain_tp(Par::AUTO, false) && !small_plain_tp(Par::PP_PREFILL, false));
             EXPECT(!small_plain_tp(Par::PP, false) && !small_plain_tp(Par::TP, true));
+            pool_1card_rows();
             // [scale-wide] 32 slots: Qwen4, 2 cards >= 22 GiB, TP decode, no FLASH_MAX_SEQS
             EXPECT(wide_slots(true, 2, 23.6, true, false) == 32 && wide_slots(true, 3, 23.6, true, false) == 0);
             EXPECT(!wide_slots(false, 2, 23.6, true, false) && wide_slots(true, 1, 23.6, true, false) == 24 && !wide_slots(true, 1, 15.6, true, false));  // ([scale-c1-24] 1 card of 24 GB: 24)
