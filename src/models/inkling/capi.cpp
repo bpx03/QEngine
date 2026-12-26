@@ -575,6 +575,17 @@ int snap_min() {
     return v;
 }
 
+// [ink-logprobs] row `row` of the engine's last step / prefill into the slot's own buffer
+static void lp_keep(Handle& h, Slot& s, int row) {
+    s.lp_x.resize(V);
+    h.e->row_logits(row, s.lp_x.data());
+    s.lp_ok = true;
+}
+static void lp_off(Slot& s) {
+    s.lp = s.lp_ok = false;
+    std::vector<float>().swap(s.lp_x);
+}
+
 // one prefill call of slot i: up to `budget` rows of its prompt (all: budget <= 0); true when the prompt is complete
 bool prefill_some(Handle& h, int i, int budget) {
     Slot& s = h.s[i];
@@ -598,7 +609,7 @@ bool prefill_some(Handle& h, int i, int budget) {
     if (prof_on()) t2 = now_ms();
     if (last) {
         int t;
-        if (s.sp.host()) {
+        if (s.sp.host()) {   // (penalties change h.logits: a captured row is read again below)
             if ((int)h.logits.size() != V) h.logits.assign(V, 0.f);
             h.e->row_logits(0, h.logits.data());
             t = srv_pick_host(h, s, h.logits.data());
@@ -606,6 +617,7 @@ bool prefill_some(Handle& h, int i, int budget) {
             t = h.e->sample_last();   // the slot's sampling (greedy at T 0)
         }
         if (t < 0 || t >= V) throw std::runtime_error("the logits are not finite (prompt end)");
+        if (s.lp) lp_keep(h, s, 0);
         s.pf_first = t;
         if (prof_on()) t3 = now_ms();
         // the prompt-end snapshot: the next turn of the conversation starts here when its history is re-rendered
@@ -1115,6 +1127,22 @@ void qe_set_penalty(void* p, float presence, float frequency, const int* seed, i
     }
 } QE_CATCH(-1)
 
+// [ink-logprobs] OpenAI logprobs without the grammar tier (qe_capi.h): after qe_start_begin, before the prompt's end; the slot
+// then steps one row without drafts and keeps that row's full logits.
+void qe_logits_capture(void* p, int slot, int on) try {
+    Handle* h = (Handle*)p;
+    if (slot < 0 || slot >= (int)h->s.size()) return;
+    lp_off(h->s[slot]);
+    h->s[slot].lp = on != 0;
+} QE_CATCH(slot)
+// row 0 only (one token a step): V, or 0 (no such row, not captured)
+int qe_logits_read(void* p, int slot, int row, float* out) {
+    Handle* h = (Handle*)p;
+    if (slot < 0 || slot >= (int)h->s.size() || row != 0 || !h->s[slot].lp_ok) return 0;
+    std::copy(h->s[slot].lp_x.begin(), h->s[slot].lp_x.end(), out);
+    return V;
+}
+
 // a free slot and room for n rows (+ reply room when others run) next to the running sequences
 int qe_can_admit(void* p, int n) {
     Handle* h = (Handle*)p;
@@ -1239,6 +1267,7 @@ int qe_start_begin(void* p, const int* ids, int n, int k, unsigned long long aff
         s.pf_first = -1;
         s.sp = h->pending;
         eng_samp(*h->e, i, s.sp);
+        lp_off(s);
         s.pen_from = -1;
         s.limit = -1;
         s.fault.clear();
@@ -1369,7 +1398,8 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) try {
         for (int z = 0; z < m; z++) {
             sl[z] = slots[ok[g + z]];
             an[z] = h->s[sl[z]].next;
-            nd[z] = h->s[sl[z]].sp.host() ? 1 : 0;
+            nd[z] = h->s[sl[z]].sp.host() || h->s[sl[z]].lp ? 1 : 0;
+            h->s[sl[z]].lp_ok = false;
             any_host = any_host || nd[z];
         }
         try {
@@ -1390,8 +1420,12 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) try {
             if (prof_on()) eng_ms += now_ms() - te;
             for (int z = 0, f = 0; z < m; f += 1 + kd[z], z++) {   // host-sampled rows: f = the slot's first row
                 if (!nd[z] || o[(size_t)z * VR] < 0 || o[(size_t)z * VR] >= V) continue;   // (a bad row: faulted in take)
-                h->e->row_logits(f, h->logits.data());
-                o[(size_t)z * VR] = srv_pick_host(*h, h->s[sl[z]], h->logits.data());
+                Slot& s = h->s[sl[z]];
+                if (s.lp) lp_keep(*h, s, f);   // [ink-logprobs] (the token stays the engine's own pick)
+                if (!s.sp.host()) continue;
+                if (s.lp) h->logits = s.lp_x;
+                else h->e->row_logits(f, h->logits.data());
+                o[(size_t)z * VR] = srv_pick_host(*h, s, h->logits.data());
                 no[z] = 1;
             }
         } catch (const std::exception& ex) {
@@ -1432,6 +1466,7 @@ void qe_release(void* p, int slot) try {
     Slot& s = h->s[slot];
     if (s.paused) end_paused(*h, s);   // released while paused (finished / cancelled)
     s.gen = false;
+    lp_off(s);
     if (s.pf_done >= 0) {   // a prompt dropped mid-prefill: the rows done so far stay (the state is at their end)
         s.pf.clear();
         s.pf_done = -1;

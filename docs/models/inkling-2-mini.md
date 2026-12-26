@@ -83,7 +83,8 @@ server is ready about 9 s (one card) or 15 s (2 cards) after start with the file
 **Known limits**
 
 - Text only: an image part is answered with `[image omitted: this server runs without vision]` in its place.
-- No structured output and no logprobs (HTTP 400); `tool_choice` `required` / named are not supported (`none` works:
+- `logprobs` work without drafts: such a reply gets one token per step, in a step of its own.
+- No structured output (HTTP 400); `tool_choice` `required` / named are not supported (`none` works:
   the reply ends at its first call); the thinking budget is ignored.
 - Without GPU P2P only one card.
 - One card at the default max of 8 conversations: 122,848 tokens per conversation, a little below 2.0's one-card

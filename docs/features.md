@@ -9,7 +9,7 @@ This table lists what each of the nine engines supports (✅ yes, 🟡 partly, �
 | Tool calls, streaming, OpenAI + Anthropic APIs | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Structured output (`response_format`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ HTTP 400 | ✅ | ✅ |
 | `tool_choice` required / named / none | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 none only (the reply ends at its first call) | ✅ | ✅ |
-| `logprobs` | ✅ | ✅ | ✅ | ❌ HTTP 400 | ✅ | ❌ HTTP 400 | ❌ HTTP 400 | ✅ | ✅ |
+| `logprobs` | ✅ | ✅ | ✅ | ❌ HTTP 400 | ✅ | ❌ HTTP 400 | ✅ (without drafts) | ✅ | ✅ |
 | Presence / frequency penalty | ✅ | ✅ | ✅ | ❌ ignored | ❌ ignored | ✅ | ✅ | ✅ (decoded more slowly) | ✅ |
 | `logit_bias`, server-wide default list ([API](api.md#api), since 2.5) | 🟡 bans (-100) only | ✅ | ✅ | ❌ ignored | ❌ ignored | ❌ ignored | ❌ ignored | ✅ | ✅ |
 | Thinking budget | ✅ | 🟡 approximate (a budget of 64 used 90 reasoning tokens) | ✅ | ✅ | ✅ | ✅ | ❌ ignored | ✅ | ✅ |

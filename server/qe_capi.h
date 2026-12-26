@@ -167,6 +167,8 @@ int qe_logit_bias(void* e, int slot, const int* ids, const float* vals, int n);
 int qe_cut_after(void* e, int slot, int tok);
 
 // ======================================================= TIER "logprobs" (both, + the grammar tier): OpenAI logprobs
+// An engine without the grammar tier may have the two alone (Inkling): qe_logits_capture after qe_start_begin, the slot steps
+// one token at a time until its release, qe_logits_read has row 0 only. With the tier:
 // A constrained slot (qe_constrain first; off with it) keeps the target head's raw logits, before the mask, in a per-slot
 // host buffer. qe_logits_read: row of the slot's last step in token order (row i: what emitted token i was chosen from;
 // after a start: row 0, the prompt end); returns the vocabulary size, 0: bad row.

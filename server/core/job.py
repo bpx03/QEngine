@@ -197,7 +197,7 @@ class Job:
                 e.set_check(self.slot, self.grammar.legal_prefix)
             self.grammar_s += time.perf_counter() - tg
         if self.lp is not None:  # the raw logits per token: a constrained slot with every token allowed (engine.capture_logits)
-            if self.grammar is None:
+            if self.grammar is None and e.has("grammar"):
                 e.mask_buffer(self.slot).fill(0xFFFFFFFF)
                 e.constrain(self.slot, True)
             e.capture_logits(self.slot)

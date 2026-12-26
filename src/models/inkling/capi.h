@@ -95,6 +95,9 @@ struct Slot {
     int pen_from = -1;
     long limit = -1;         // qe_set_limit: tokens the reply may still emit (-1 none)
     bool watch = false;
+    bool lp = false;         // [ink-logprobs] qe_logits_capture: one row a step, its logits kept in lp_x (off at a start / release)
+    bool lp_ok = false;      // lp_x belongs to the slot's last step (or to its prompt's end)
+    std::vector<float> lp_x; // [V] capped logits the slot's last token was chosen from, before penalties
     std::string fault;
     // [ink-archfix] H1 / review2 L1: an idle archive of this slot the store refused: not tried again while its rows stay
     // the same (arch_fail_n), MemAvailable has not grown by 1 GiB and less than 60 s passed; arch_fail_t < 0: none

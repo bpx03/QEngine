@@ -242,6 +242,9 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         if miss:
             raise RuntimeError(f"{self.lib_path}: required engine functions missing: {', '.join(miss)}")
         self.caps = {g: all(f in self.fns for f in fs) for g, fs in GROUPS.items()}
+        # [ink-logprobs] an engine without masks (Inkling) that keeps a captured slot's logits itself, one token per step
+        self.caps["logprobs"] = self.caps["logprobs"] or (not self.caps["grammar"] and all(
+            f in self.fns for f in ("qe_logits_capture", "qe_logits_read", "qe_vocab")))
         self._vocab = vocab
         self._bout = (ctypes.c_int * (32 * 64))()  # kMaxSegs sequences per batched step
         self._bcnt = (ctypes.c_int * 32)()

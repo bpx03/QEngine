@@ -307,6 +307,23 @@ def answer_start(text_mk):
     return spans[0][0] if spans else None
 
 
+class Track:
+    """[ink-logprobs] Where a reply is, token by token (Job.lp_token): last_final = the last token is text the client gets as
+    content. By the control tokens' ids, as InklingParser: a body runs to its end or the next header."""
+
+    def __init__(self, tok):
+        kinds = dict(OPENS, **dict.fromkeys(HEADS + (END, EOS)))
+        self.kinds = {i: kinds[m] for i, m in marks(tok).items() if m in kinds}
+        self.kind, self.last_final = None, False
+
+    def feed(self, toks):
+        for t in toks:
+            k = self.kinds.get(t, "")
+            self.last_final = self.kind == "content" and k is not None
+            if k is None or (k and self.kind is None):  # (an opening inside a body is part of its text)
+                self.kind = k
+
+
 # ---- the format behind the ChatFormat interface (formats/base.py); the import here keeps the module's head as it was
 from formats.base import ChatFormat  # noqa: E402
 from formats.settled import Rule  # noqa: E402
@@ -324,6 +341,10 @@ class InklingFormat(ChatFormat):
         # [ink-srv-capi] Inkling 2: thinking is the template's reasoning_effort (none / minimal / low / medium /
         # high / xhigh / max or a number in [0, 0.99]); thinking off = none (0); no effort = its default 0.9
         return gen.tmpl.render(r_msgs, r_tools, **effort(kw))
+
+    def think_ids(self, tok, default):
+        default.harmony, default.tracker = True, lambda ids=(): Track(tok)  # (logprobs go by the tracker: Job.lp_token)
+        return default
 
     def prepare(self, messages):
         return prepare(messages)  # text parts, reasoning_content, arguments as objects
