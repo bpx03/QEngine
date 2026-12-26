@@ -294,7 +294,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_KV_AUTO` | internal | 1 | `load_alloc.cuh:275` | `1` |  |
 | `FLASH_KV_AUTO_RESERVE_MB` | internal | 1 | `load_alloc.cuh:280` | `4096.0` |  |
 | `FLASH_KV_BITS` | user | 1 | `load_weights.cuh:1091` | `8` |  |
-| `FLASH_KV_CACHE_BLOCKS` | user | 1 | `load_alloc.cuh:338` | `16384` | 16384 (was 8192): a lone 262K prompt on 2 GPUs 111-139 s -> 57 s (VRAM mode 58 s); entries beyond the activ... |
+| `FLASH_KV_CACHE_BLOCKS` | user | 1 | `load_alloc.cuh:339` | `65536` | Room for one conversation of the whole context (srows_), at most 65536 blocks (3 GB a card, Qwen4). With les... |
 | `FLASH_KV_LAZY` | internal | 1 | `tier_cache.cuh:339` |  | [q4-ondemand] the lazy KV pool (E1) is gone: its gain was the placement, which admission-time placement and... |
 | `FLASH_KV_LAZY_CTX` | internal | 1 | `tier_cache.cuh:339` |  | [q4-ondemand] the lazy KV pool (E1) is gone: its gain was the placement, which admission-time placement and... |
 | `FLASH_KV_RAM_LAZY` | user | 1 | `load_alloc.cuh:354` | `0` |  |

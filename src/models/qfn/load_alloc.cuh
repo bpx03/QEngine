@@ -333,9 +333,10 @@ void Worker::alloc_state() {
         static const long long cap_tok = (long long)(0.75 * std::max(0.0, (double)qe_hostmem::headroom(true) -
                                                                        (double)qe_hostmem::pin_untouched().load()) / p_.ngpu / per_tok);
         long long pc = std::max<long long>(max_ctx_, std::min(want, cap_tok));
-        // 16384 (was 8192): a lone 262K prompt on 2 GPUs 111-139 s -> 57 s (VRAM mode 58 s); entries beyond the active
-        // contexts stay with the expert cache (set_kv_active), so the size costs VRAM only while long contexts run
-        kvs_P_ = std::min(srows_ / IDX_R, env_int("FLASH_KV_CACHE_BLOCKS", 16384));
+        // Room for one conversation of the whole context (srows_), at most 65536 blocks (3 GB a card, Qwen4). With less than a prompt needs its blocks are copied from the host again and again (issue #198,
+        // Qwen4, 208,869 tokens: 2 cards 16384 / 32768 blocks 60.0 / 16.6 s; 1 card 16384 / 65536 over 420 / 25.8 s). Entries beyond the active contexts stay with the expert cache (set_kv_active), so the
+        // size costs VRAM only while long contexts run
+        kvs_P_ = std::min(srows_ / IDX_R, env_int("FLASH_KV_CACHE_BLOCKS", 65536));
         if (pc < want && p_.rank == 0)
             plog_add(plog, "[flash] KV in RAM: %.2fM tokens (%.1f GB) requested, %.2fM tokens (%.1f GB) fit the host (MemAvailable %.1f GB, margin %.1f GB): pool capped\n",
                     want / 1e6, want * kv_ram_tok_bytes() / 1e9, pc / 1e6, pc * kv_ram_tok_bytes() / 1e9, qe_hostmem::available() / 1e9, qe_hostmem::margin() / 1e9);
