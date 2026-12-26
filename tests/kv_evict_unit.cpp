@@ -1183,6 +1183,11 @@ int main() {
     guard::test_slabset();
     guard::test_drop_rows();
     test_drop_source();
+    {   // a pin with another steering, another text or more tokens than the conversation is not its prefix (then its whole length counts)
+        const std::vector<int> pin{1, 2, 3}, hist{1, 2, 3, 4}, other{1, 2, 4, 4}, shorter{1, 2};
+        EXPECT(kve::pin_counts(pin, 7, hist, 7) && kve::pin_counts(pin, 7, pin, 7));
+        EXPECT(!kve::pin_counts(pin, 7, hist, 8) && !kve::pin_counts(pin, 7, other, 7) && !kve::pin_counts(pin, 7, shorter, 7));
+    }
     // FLASH_ARCHIVE_MIN_TOKENS policy (length counted past pinned system prefix)
     EXPECT(!kve::skip_archive(0, 100, 0, false, false));
     EXPECT(!kve::skip_archive(-1, 100, 0, false, false));

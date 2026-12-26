@@ -779,17 +779,15 @@ struct FE {
     long long n_pin = 0, n_pin_hit = 0, n_pin_drop = 0;
     int pinned_prefix_len(const Slot& q) const {
         if (!q.conv || pins.empty()) return 0;
-        const int n = (int)q.hist.size();
         int best = 0;
         for (const auto& x : pins) {
             const int P = (int)x.toks.size();
-            if (x.steer != q.conv->steer || P <= best || P > n) continue;
-            if (std::equal(x.toks.begin(), x.toks.end(), q.hist.begin())) best = P;
+            if (kve::pin_counts(x.toks, x.steer, q.hist, q.conv->steer) && P > best) best = P;
         }
         return best;
     }
     bool arch_skip(const Slot& q) const {
-        return q.conv && kve::skip_archive(archive_min, (int)q.hist.size(), pinned_prefix_len(q), q.paused, q.conv->parked > 0);
+        return archive_min > 0 && q.conv && kve::skip_archive(archive_min, (int)q.hist.size(), pinned_prefix_len(q), q.paused, q.conv->parked > 0);
     }
     // archive bytes in use: the host pool minus the pinned prefixes (their own budget)
     size_t aused() const { const size_t u = hpool.used(); return u > pin_used ? u - pin_used : 0; }

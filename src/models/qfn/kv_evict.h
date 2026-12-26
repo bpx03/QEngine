@@ -355,4 +355,9 @@ inline bool skip_archive(int min_tokens, int tokens, int pin_tokens, bool paused
     return min_tokens > 0 && !paused && !parked && tail < min_tokens;
 }
 
+// A pinned prefix is a conversation's own if the conversation begins with it and has the same steering
+template <class T, class K, class H> bool pin_counts(const T& pin, const K& pin_steer, const H& hist, const K& steer) {
+    return pin_steer == steer && pin.size() <= hist.size() && std::equal(pin.begin(), pin.end(), hist.begin());
+}
+
 }  // namespace kve

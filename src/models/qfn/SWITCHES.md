@@ -5,12 +5,13 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | switch | kind | reads | first site | default | meaning (comment at the site) |
 |---|---|---:|---|---|---|
 | `FLASH_ARCHIVE_CHECK` | user | 1 | `capi_state.inc:292` | `0` | [q4-archive-nan] FLASH_ARCHIVE_CHECK=1 (debug, off by default): every archive blob gets a checksum when its... |
-| `FLASH_ARCHIVE_COMPACT` | user | 1 | `capi_kv.inc:862` | `1` |  |
-| `FLASH_ARCHIVE_COMPACT_MB` | user | 1 | `capi_kv.inc:863` | `2048` |  |
+| `FLASH_ARCHIVE_COMPACT` | user | 1 | `capi_kv.inc:872` | `1` |  |
+| `FLASH_ARCHIVE_COMPACT_MB` | user | 1 | `capi_kv.inc:873` | `2048` |  |
 | `FLASH_ARCHIVE_EARLY` | user | 1 | `capi_state.inc:13` | `kv_ram_mode` | [win-arch-early] WDDM + FLASH_KV=ram: the archive's slabs are pinned synchronously BEFORE the model load (F... |
-| `FLASH_ARCHIVE_FAULT_TEST` | test | 1 | `capi_prefill.inc:1088` | `0` | its forward were non-finite (the fault path and the source drop without a real NaN) |
-| `FLASH_ARCHIVE_GUARD_BOUND` | user | 1 | `capi_kv.inc:926` | `1` | FLASH_ARCHIVE_GUARD_BOUND=0: no limit (evict until MemAvailable moved); with FLASH_ARCHIVE_COMPACT=0 too th... |
-| `FLASH_ARCHIVE_HEADROOM_GB` | user | 1 | `capi_load.inc:1593` |  | the whole budget pinned ahead from the start (issue #25 data: pinned right after the load, before the traff... |
+| `FLASH_ARCHIVE_FAULT_TEST` | test | 1 | `capi_prefill.inc:1094` | `0` | its forward were non-finite (the fault path and the source drop without a real NaN) |
+| `FLASH_ARCHIVE_GUARD_BOUND` | user | 1 | `capi_kv.inc:936` | `1` | FLASH_ARCHIVE_GUARD_BOUND=0: no limit (evict until MemAvailable moved); with FLASH_ARCHIVE_COMPACT=0 too th... |
+| `FLASH_ARCHIVE_HEADROOM_GB` | user | 1 | `capi_load.inc:1594` |  | the whole budget pinned ahead from the start (issue #25 data: pinned right after the load, before the traff... |
+| `FLASH_ARCHIVE_MIN_TOKENS` | user | 1 | `capi_load.inc:1587` | `0` |  |
 | `FLASH_ARCHIVE_PINNED` | internal | 2 | `capi_load.inc:962` | `1` |  |
 | `FLASH_ARCHIVE_REG_DELAY_TEST_MS` | test | 1 | `capi_state.inc:88` | `0` | (test: FLASH_ARCHIVE_REG_DELAY_TEST_MS makes the first registration that long, the slow start-up case) |
 | `FLASH_ARCHIVE_SLAB_MB` | user | 2 | `capi_load.inc:970` | `128` |  |
@@ -21,16 +22,16 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_AROV_SPINC` | internal | 1 | `prefill_batch.cuh:1065` | `0` | debug: lag the comm stream (ns) |
 | `FLASH_AROV_SPINM` | internal | 1 | `prefill_batch.cuh:1094` | `0` | debug: lag compute |
 | `FLASH_ARU` | internal | 2 | `prefill_batch.cuh:417` | `ARU_MAX` |  |
-| `FLASH_ATTN_CHUNK` | user | 5 | `capi_prefill.inc:925` | `0` | FLASH_PF_MULTI_MIN: a piece of fewer rows is prefilled on its own, now, not in the shared batch. Alone a pi... |
-| `FLASH_ATTN_DEC` | user | 2 | `load_alloc.cuh:794` | `1` | GQA-tile decode attention (0: tc2 / old) |
+| `FLASH_ATTN_CHUNK` | user | 5 | `capi_prefill.inc:931` | `0` | FLASH_PF_MULTI_MIN: a piece of fewer rows is prefilled on its own, now, not in the shared batch. Alone a pi... |
+| `FLASH_ATTN_DEC` | user | 2 | `load_alloc.cuh:795` | `1` | GQA-tile decode attention (0: tc2 / old) |
 | `FLASH_ATTN_DMIN` | user | 1 | `load.cuh:360` | `16` |  |
-| `FLASH_ATTN_DSPLIT` | internal | 2 | `load_alloc.cuh:798` | `8` |  |
+| `FLASH_ATTN_DSPLIT` | internal | 2 | `load_alloc.cuh:799` | `8` |  |
 | `FLASH_ATTN_DSPLIT_PF` | internal | 2 | `step_layer.cuh:853` | `1` | prefill rows (a chunk with block selection): enough blocks from the rows, keys not split (no merge) |
 | `FLASH_ATTN_PFS` | internal | 2 | `step_layer.cuh:858` | `2` |  |
 | `FLASH_ATTN_PFSEL` | user | 1 | `step_layer.cuh:857` | `1` | prefill rows with block selection: 8 rows per block over the union of their blocks (prefill-r3, FLASH_ATTN_... |
 | `FLASH_ATTN_ROWS` | internal | 1 | `step_layer.cuh:834` | `1` |  |
-| `FLASH_ATTN_SPLIT` | internal | 1 | `load_alloc.cuh:792` | `4` | decode attention key splits (1: old kernel) |
-| `FLASH_ATTN_TC` | user | 6 | `load_alloc.cuh:1192` | `2` |  |
+| `FLASH_ATTN_SPLIT` | internal | 1 | `load_alloc.cuh:793` | `4` | decode attention key splits (1: old kernel) |
+| `FLASH_ATTN_TC` | user | 6 | `load_alloc.cuh:1193` | `2` |  |
 | `FLASH_BATCH` | internal | 1 | `capi_load.inc:1584` | `1` |  |
 | `FLASH_BATCH_K` | internal | 1 | `capi_step.inc:879` | `64` | drafts per sequence: as the single path, at most rmax rows in all ([scale-m64] brows_max) (FLASH_BATCH_K ca... |
 | `FLASH_BATCH_K1_N` | internal | 2 | `capi_step.inc:891` | `4` | [q35-bk1] Qwen4-35B on 1 card: one draft per sequence from 4 decoding sequences (n=4 k=1 +3.2 %, n=8 +1.6 %... |
@@ -54,18 +55,18 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_CKPT_KEEP` | user | 2 | `capi_load.inc:1568` | `e` |  |
 | `FLASH_CKPT_MARK` | internal | 1 | `capi_load.inc:1570` | `e` |  |
 | `FLASH_CKPT_MIN` | user | 1 | `capi_load.inc:1550` | `e` |  |
-| `FLASH_CKPT_NEAR` | user | 1 | `capi_prefill.inc:594` | `0` | ([qfn-ck-near]) not one within ckpt_min rows past a resumed start L > 0: L is a checkpoint already (the liv... |
-| `FLASH_CKPT_PE` | user | 1 | `capi_prefill.inc:604` | `1` | [qfn-ttft-pe] the prompt end itself: the state after all n rows is the slot's state when the prefill ends (... |
+| `FLASH_CKPT_NEAR` | user | 1 | `capi_prefill.inc:600` | `0` | ([qfn-ck-near]) not one within ckpt_min rows past a resumed start L > 0: L is a checkpoint already (the liv... |
+| `FLASH_CKPT_PE` | user | 1 | `capi_prefill.inc:610` | `1` | [qfn-ttft-pe] the prompt end itself: the state after all n rows is the slot's state when the prefill ends (... |
 | `FLASH_CKPT_TAIL` | user | 1 | `capi_load.inc:1569` | `e` |  |
 | `FLASH_CKPT_TAIL_SKIP` | internal | 1 | `capi_load.inc:1571` | `e` |  |
 | `FLASH_CKPT_TAIL_SNAP` | user | 1 | `capi_load.inc:1572` | `0` |  |
 | `FLASH_COLD` | internal | 2 | `capi_load.inc:933` |  |  |
 | `FLASH_CON_BATCH` | user | 1 | `capi_step.inc:902` | `1` | [q4-grammar-batch] grammar-constrained slots step in the batched launch: their segment verifies the caller'... |
-| `FLASH_CORPUS` | user | 2 | `load_alloc.cuh:977` | `0` |  |
+| `FLASH_CORPUS` | user | 2 | `load_alloc.cuh:978` | `0` |  |
 | `FLASH_CORPUS_FILE` | internal | 1 | `main.cpp:1594` |  | lookup corpus: one answer (comma-separated ids) per line |
 | `FLASH_CORPUS_MIN` | user | 2 | `step_rows.cuh:837` | `12` |  |
-| `FLASH_CORPUS_SCAN` | user | 1 | `load_alloc.cuh:991` | `1` |  |
-| `FLASH_CP` | internal | 2 | `load_alloc.cuh:409` | `0` | [q4cp-tp-bug1] a context-parallel worker (views, full layers) whose TP rank could not lend it a band runs t... |
+| `FLASH_CORPUS_SCAN` | user | 1 | `load_alloc.cuh:992` | `1` |  |
+| `FLASH_CP` | internal | 2 | `load_alloc.cuh:410` | `0` | [q4cp-tp-bug1] a context-parallel worker (views, full layers) whose TP rank could not lend it a band runs t... |
 | `FLASH_CP_AUTO_CTX` | user | 1 | `capi_load.inc:40` | `786432` |  |
 | `FLASH_CP_BAND_ROWS` | internal | 2 | `capi_pp_prefill.inc:129` | `4096` |  |
 | `FLASH_CP_BLOCKS` | internal | 2 | `prefill_batch_cp.cuh:599` | `16` |  |
@@ -79,7 +80,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_CP_HOST` | user | 2 | `capi_load.inc:26` | `cp_host_def` |  |
 | `FLASH_CP_HOST_EXCL` | user | 1 | `capi_pp_prefill.inc:25` | `1` |  |
 | `FLASH_CP_LEND` | internal | 1 | `main.cpp:524` | `1` | [q4cp-tp] FLASH_CP_LEND=1 (default): the C worker's K / V, batch rows, staging ring (and resident copies wi... |
-| `FLASH_CP_LEND_TAILS` | user | 1 | `load_alloc.cuh:505` | `1` |  |
+| `FLASH_CP_LEND_TAILS` | user | 1 | `load_alloc.cuh:506` | `1` |  |
 | `FLASH_CP_MAX_CTX` | user | 1 | `load.cuh:1115` | `262144` |  |
 | `FLASH_CP_MIN_TOKENS` | user | 1 | `capi_pp_prefill.inc:229` | `6144` | (review M5; [q35-pf2c2-xo] 1.7.2 server, empty: TP2 / D3 5.6K 423-436 / 456, 6.1K 433-516 / 459, 6.7K 471-5... |
 | `FLASH_CP_MIN_TOKENS_BUSY` | user | 1 | `capi_pp_prefill.inc:237` | `2` |  |
@@ -94,13 +95,13 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_CP_STALL_MS` | internal | 1 | `exchange_pp.cpp:2116` | `0` | workers' per-layer push flags (host memory) and every registered stream's state (C workers and TP ranks) |
 | `FLASH_CP_VRES_OWN` | internal | 1 | `memory_lend.cuh:424` | `1` | (pf2c only the env part static) |
 | `FLASH_CP_YIELD_BATCHES` | user | 1 | `capi_pp_prefill.inc:73` | `1` |  |
-| `FLASH_CST_PRIO` | internal | 1 | `load_alloc.cuh:663` | `1` | compute kernels they overlap (default priority: an all-reduce waited for MoE / GEMM blocks to retire) |
+| `FLASH_CST_PRIO` | internal | 1 | `load_alloc.cuh:664` | `1` | compute kernels they overlap (default priority: an all-reduce waited for MoE / GEMM blocks to retire) |
 | `FLASH_CSUM` | internal | 1 | `main.cpp:964` |  |  |
 | `FLASH_CTX_FIT` | user | 1 | `capi_load.inc:981` | `1` | the context the cards hold (TP, KV in VRAM): the fixed part per card (dense weights, recurrent state of the... |
 | `FLASH_CUT_AFTER` | user | 1 | `capi_control.inc:346` | `1` |  |
 | `FLASH_CUT_LOG` | internal | 1 | `capi_control.inc:370` | `0` | (checks: which cuts undid rows) |
 | `FLASH_D3_AHEAD` | user | 1 | `capi_pp_prefill.inc:40` | `1` |  |
-| `FLASH_D3_OFF_RESTART_GB` | user | 1 | `capi_load.inc:1710` | `1.0` | [q4-d3off-kvgrow] what the expert cache could not take (every expert resident, 2 x 24 GB: all of it, ~4.5 G... |
+| `FLASH_D3_OFF_RESTART_GB` | user | 1 | `capi_load.inc:1713` | `1.0` | [q4-d3off-kvgrow] what the expert cache could not take (every expert resident, 2 x 24 GB: all of it, ~4.5 G... |
 | `FLASH_DBGHASH` | internal | 5 | `load.cuh:1266` | `0` |  |
 | `FLASH_DBGHASH_OUT` | internal | 1 | `main.cpp:1443` |  | cross-process comparison |
 | `FLASH_DBG_GU2X` | internal | 3 | `load.cuh:1267` | `0` |  |
@@ -108,7 +109,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_DEC_INV` | user | 1 | `step_layer.cuh:611` | `1` | decode / verify rows (not prefill): m > 8 rows (lookup drafts) take the m <= 8 kernels (k_qsa_dec, fp32 par... |
 | `FLASH_DEC_NOPF` | user | 5 | `load_weights.cuh:1101` |  |  |
 | `FLASH_DET` | internal | 1 | `main.cpp:1155` |  | determinism: the prompt twice, residuals of every layer compared (rank 0) |
-| `FLASH_DETERMINISTIC` | user | 3 | `load_alloc.cuh:927` | `0` | fixed-order / exact float sums |
+| `FLASH_DETERMINISTIC` | user | 3 | `load_alloc.cuh:928` | `0` | fixed-order / exact float sums |
 | `FLASH_DFLASH` | user | 9 | `capi_load.inc:350` | `dfl_default` | ([q4-small-drafter] issue #121: on a 16 GB-class card the line names where FLASH_DFLASH=1 pays) |
 | `FLASH_DFLASH_ADAPT` | user | 1 | `drafter_dfl.cuh:1040` | `1` |  |
 | `FLASH_DFLASH_ATTN_MMA` | internal | 1 | `drafter_dfl.cuh:1136` | `1` |  |
@@ -159,7 +160,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_DISK_LOAD_S` | user | 1 | `capi_kv_disk.inc:473` | `dk_load_ms` |  |
 | `FLASH_DISK_MIN_S` | user | 1 | `capi_kv_disk.inc:470` | `dk_min_ms` |  |
 | `FLASH_DISK_MIN_TOKENS` | user | 1 | `capi_kv_disk.inc:469` | `dk_min` |  |
-| `FLASH_DISK_PFB` | user | 4 | `load_alloc.cuh:424` | `8192` |  |
+| `FLASH_DISK_PFB` | user | 4 | `load_alloc.cuh:425` | `8192` |  |
 | `FLASH_DISK_PF_AHEAD` | user | 1 | `tier_disk.cuh:1519` | `1` |  |
 | `FLASH_DISK_PF_AHEAD_ROWS` | user | 1 | `tier_disk.cuh:1522` | `256` |  |
 | `FLASH_DISK_PF_PRED_K` | user | 1 | `tier_disk.cuh:1558` | `8` |  |
@@ -191,7 +192,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_DRAFT_BAL` | user | 2 | `load_weights.cuh:522` | `1` |  |
 | `FLASH_DRAFT_V` | internal | 1 | `main.cpp:433` | `65536` |  |
 | `FLASH_DUMP` | internal | 2 | `main.cpp:1224` |  | residual after every layer of the first prompt chunk (rank 0) |
-| `FLASH_DYN_KVRAM` | user | 3 | `capi_kv.inc:530` | `1` | [dyn-slots-r2] KV in RAM: the rows live in the host pool, so an idle conversation costs the expert cache on... |
+| `FLASH_DYN_KVRAM` | user | 3 | `capi_kv.inc:537` | `1` | [dyn-slots-r2] KV in RAM: the rows live in the host pool, so an idle conversation costs the expert cache on... |
 | `FLASH_DYN_PREARCHIVE` | user | 1 | `capi_kv_preempt.inc:248` | `1` |  |
 | `FLASH_DYN_PREARCHIVE_MB` | user | 1 | `capi_kv_preempt.inc:251` | `32` |  |
 | `FLASH_DYN_PREARCHIVE_MS` | user | 1 | `capi_kv_preempt.inc:250` | `30.0` |  |
@@ -216,12 +217,12 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_EC_PF_N` | user | 1 | `step_layer.cuh:1395` | `epf_n_` |  |
 | `FLASH_EC_PF_STATS` | user | 1 | `step_layer.cuh:1410` | `0` |  |
 | `FLASH_EC_PRIOR` | internal | 4 | `capi_load.inc:949` |  |  |
-| `FLASH_EC_RECLAIM_ABOVE_MIN` | user | 1 | `capi_kv.inc:579` | `0` |  |
-| `FLASH_EC_RECLAIM_ABOVE_S` | user | 1 | `capi_kv.inc:578` | `0.5` | 0.5 s: best turn time of 0 / 0.5 / min size |
-| `FLASH_EC_RECLAIM_FAST_S` | user | 1 | `capi_kv.inc:526` | `2.0` |  |
-| `FLASH_EC_RECLAIM_S` | user | 2 | `capi_kv.inc:525` |  |  |
-| `FLASH_EC_RECLAIM_SS` | user | 1 | `capi_kv.inc:558` | `1` | [i86-vision-decode] the cache is short (cold groups read from host memory even with every state block lent)... |
-| `FLASH_EC_RECLAIM_SS_S` | user | 3 | `capi_kv.inc:559` | `10.0` |  |
+| `FLASH_EC_RECLAIM_ABOVE_MIN` | user | 1 | `capi_kv.inc:586` | `0` |  |
+| `FLASH_EC_RECLAIM_ABOVE_S` | user | 1 | `capi_kv.inc:585` | `0.5` | 0.5 s: best turn time of 0 / 0.5 / min size |
+| `FLASH_EC_RECLAIM_FAST_S` | user | 1 | `capi_kv.inc:533` | `2.0` |  |
+| `FLASH_EC_RECLAIM_S` | user | 2 | `capi_kv.inc:532` |  |  |
+| `FLASH_EC_RECLAIM_SS` | user | 1 | `capi_kv.inc:565` | `1` | [i86-vision-decode] the cache is short (cold groups read from host memory even with every state block lent)... |
+| `FLASH_EC_RECLAIM_SS_S` | user | 3 | `capi_kv.inc:566` | `10.0` |  |
 | `FLASH_EC_REFILL` | user | 1 | `tier_cache.cuh:586` | `1` | (=0: off, 2.4.0 behaviour) |
 | `FLASH_EC_REFILL_GAP_MB` | user | 1 | `tier_cache.cuh:1268` | `256` |  |
 | `FLASH_EC_REFILL_MB` | user | 1 | `tier_cache.cuh:1267` | `64` |  |
@@ -243,15 +244,15 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_GREEN_SPLIT` | internal | 1 | `load.cuh:612` | `1` |  |
 | `FLASH_GSUM` | internal | 2 | `main.cpp:958` | `0` |  |
 | `FLASH_GSUM_OUT` | internal | 2 | `tier_cache.cuh:1851` |  |  |
-| `FLASH_GUARD` | user | 2 | `load_alloc.cuh:1016` | `1` |  |
-| `FLASH_GUARD_MAX` | user | 1 | `capi_kv.inc:418` | `4` |  |
+| `FLASH_GUARD` | user | 2 | `load_alloc.cuh:1017` | `1` |  |
+| `FLASH_GUARD_MAX` | user | 1 | `capi_kv.inc:419` | `4` |  |
 | `FLASH_GUARD_TEST` | test | 1 | `step_spec.cuh:446` | `0` | test: as if it fired |
 | `FLASH_GUARD_TEST_AT` | test | 1 | `step_spec.cuh:450` |  |  |
 | `FLASH_HC16` | internal | 1 | `load_weights.cuh:207` | `0` | bit 0: down bf16, bit 1: up bf16 |
 | `FLASH_HCDX` | internal | 1 | `step_layer.cuh:148` | `9` | staged-x HC down from m rows (0: off) |
 | `FLASH_HCD_KS` | user | 3 | `prefill_batch.cuh:1267` | `2` |  |
 | `FLASH_HCF` | internal | 1 | `load_weights.cuh:157` | `1` |  |
-| `FLASH_HCL2` | internal | 1 | `load_alloc.cuh:684` | `2` |  |
+| `FLASH_HCL2` | internal | 1 | `load_alloc.cuh:685` | `2` |  |
 | `FLASH_HCL2B` | user | 1 | `step_layer.cuh:189` | `1` | [qfn-bdec5-hcl2b] FLASH_HCL2B (default 1; 0 off): batched steps of >= 9 rows prefetch too (trunk_b sets nex... |
 | `FLASH_HCPF` | internal | 3 | `prefill_batch.cuh:1266` | `2` |  |
 | `FLASH_HCU1` | internal | 1 | `prefill_batch.cuh:1298` | `22` | [q4pf-hcu1] FLASH_HCU1 = NT x 10 + MINB (default 22: 16-row stages, 2 blocks per SM, 2 row splits; 0: k_hcu... |
@@ -270,16 +271,16 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_IDX_LT` | internal | 1 | `step_layer.cuh:449` | `512` |  |
 | `FLASH_IDX_PAR` | internal | 1 | `step_layer.cuh:546` | `1` | decode: the indexer projection + key prep on a graph side branch (only the block selection and later steps... |
 | `FLASH_IDX_SB` | internal | 1 | `step_layer.cuh:783` | `16` | P2P: several blocks per peer, 16-byte stores (FLASH_IDX_SB blocks per peer, 0 = one block, perf F.2) |
-| `FLASH_IDX_SEG` | user | 1 | `load_alloc.cuh:1124` | `1` | [q35-idxseg] FLASH_IDX_SEG (default 1; 0: one k_idx_local block per decode row): decode rows' top-512 in se... |
+| `FLASH_IDX_SEG` | user | 1 | `load_alloc.cuh:1125` | `1` | [q35-idxseg] FLASH_IDX_SEG (default 1; 0: one k_idx_local block per decode row): decode rows' top-512 in se... |
 | `FLASH_IDX_SEG1` | internal | 1 | `step_layer.cuh:761` | `1` | one launch (last block merges); 0: two kernels |
-| `FLASH_IDX_SEG_GM` | user | 1 | `load_alloc.cuh:1137` | `1` |  |
+| `FLASH_IDX_SEG_GM` | user | 1 | `load_alloc.cuh:1138` | `1` |  |
 | `FLASH_IDX_SEL1` | internal | 2 | `step_layer.cuh:723` | `1` |  |
 | `FLASH_IDX_SEL1S` | user | 1 | `step_layer.cuh:733` | `1` | [pfs-sel1s] one pass over the scores (top 16 key bits in shared memory, rows of <= 49,152 blocks = ~196K po... |
 | `FLASH_IDX_SELSEG` | internal | 2 | `step_layer.cuh:799` | `1` | [q35-idxsel] 0: k_idx_select |
 | `FLASH_IDX_SELSEG256` | internal | 1 | `step_layer.cuh:806` | `0` | [q4-idx-tc-dec] a grid past the 512-thread residency (8 rows x 32 segments at a 262,144 context = 256 > 246... |
 | `FLASH_IDX_SELSEG_TP` | user | 1 | `step_layer.cuh:516` | `1` |  |
 | `FLASH_IDX_TC` | user | 1 | `step_layer.cuh:707` | `1` | [fp-idxtc] tensor-core scores (bf16 MMA, q hi + lo) for every prefill row, whatever its chunk size, so a po... |
-| `FLASH_IDX_TC_DEC` | internal | 2 | `load_alloc.cuh:811` | `0` | [q4-idx-tc-dec] (as step_layer.cuh idx_tc_dec) decode tensor-core |
+| `FLASH_IDX_TC_DEC` | internal | 2 | `load_alloc.cuh:812` | `0` | [q4-idx-tc-dec] (as step_layer.cuh idx_tc_dec) decode tensor-core |
 | `FLASH_IDX_TILE` | internal | 1 | `step_layer.cuh:700` | `1` |  |
 | `FLASH_IDX_TILE_DEC` | user | 1 | `step_layer.cuh:501` | `1` |  |
 | `FLASH_JOBCHK` | internal | 3 | `main.cpp:1741` | `0` |  |
@@ -294,27 +295,27 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_KV_AUTO` | internal | 1 | `load_alloc.cuh:275` | `1` |  |
 | `FLASH_KV_AUTO_RESERVE_MB` | internal | 1 | `load_alloc.cuh:280` | `4096.0` |  |
 | `FLASH_KV_BITS` | user | 1 | `load_weights.cuh:1091` | `8` |  |
-| `FLASH_KV_CACHE_BLOCKS` | user | 1 | `load_alloc.cuh:339` | `65536` | Room for one conversation of the whole context (srows_), at most 65536 blocks (3 GB a card, Qwen4). With les... |
+| `FLASH_KV_CACHE_BLOCKS` | user | 1 | `load_alloc.cuh:339` | `65536` | Room for one conversation of the whole context (srows_), at most 65536 blocks (3 GB a card, Qwen4). With le... |
 | `FLASH_KV_LAZY` | internal | 1 | `tier_cache.cuh:339` |  | [q4-ondemand] the lazy KV pool (E1) is gone: its gain was the placement, which admission-time placement and... |
 | `FLASH_KV_LAZY_CTX` | internal | 1 | `tier_cache.cuh:339` |  | [q4-ondemand] the lazy KV pool (E1) is gone: its gain was the placement, which admission-time placement and... |
-| `FLASH_KV_RAM_LAZY` | user | 1 | `load_alloc.cuh:354` | `0` |  |
+| `FLASH_KV_RAM_LAZY` | user | 1 | `load_alloc.cuh:355` | `0` |  |
 | `FLASH_KV_RAM_LOG` | internal | 1 | `kv_stream_host.cuh:69` | `1` |  |
 | `FLASH_KV_RAM_TOKENS` | user | 1 | `load_weights.cuh:1133` |  |  |
 | `FLASH_KV_STREAM` | internal | 2 | `load_weights.cuh:1080` | `kKvRamDefault` |  |
 | `FLASH_KV_TOP_LOG` | internal | 1 | `capi_kv.inc:24` | `0` |  |
 | `FLASH_LEND_CHECK` | internal | 1 | `prefill_batch_cp.cuh:630` | `0` | debug: lend_audit / lend_use |
-| `FLASH_LK_DFL` | user | 1 | `load_alloc.cuh:865` | `1` | [q4-lk-dfl] beside the DFlash2 drafter (was off, [q35-dfl-rev] M1): single-sequence lookup steps from a his... |
-| `FLASH_LK_DFL_CTX` | internal | 1 | `load_alloc.cuh:868` | `8192` |  |
-| `FLASH_LK_DFL_HI` | internal | 1 | `load_alloc.cuh:866` | `16` |  |
-| `FLASH_LK_DFL_HILONG` | internal | 1 | `load_alloc.cuh:869` | `32` | (k_lk_scan caps matches at 32) |
-| `FLASH_LK_DFL_MIN` | internal | 1 | `load_alloc.cuh:867` | `8` | (fewer drafts -> the block's step) |
-| `FLASH_LK_DFL_OFF` | internal | 1 | `load_alloc.cuh:870` | `16` |  |
-| `FLASH_LK_DFL_OFFMAX` | internal | 1 | `load_alloc.cuh:871` | `256` |  |
-| `FLASH_LK_HI` | internal | 2 | `load_alloc.cuh:971` | `16` | [q35-lookup] Qwen4-35B: 16 drafts from a 16-token match (c=1, 1 card: explain30k 398 -> 406 tok/s, T 0.7 38... |
-| `FLASH_LK_LMAX` | internal | 2 | `load_alloc.cuh:975` | `16` |  |
-| `FLASH_LK_LO` | internal | 1 | `load_alloc.cuh:967` | `8` |  |
+| `FLASH_LK_DFL` | user | 1 | `load_alloc.cuh:866` | `1` | [q4-lk-dfl] beside the DFlash2 drafter (was off, [q35-dfl-rev] M1): single-sequence lookup steps from a his... |
+| `FLASH_LK_DFL_CTX` | internal | 1 | `load_alloc.cuh:869` | `8192` |  |
+| `FLASH_LK_DFL_HI` | internal | 1 | `load_alloc.cuh:867` | `16` |  |
+| `FLASH_LK_DFL_HILONG` | internal | 1 | `load_alloc.cuh:870` | `32` | (k_lk_scan caps matches at 32) |
+| `FLASH_LK_DFL_MIN` | internal | 1 | `load_alloc.cuh:868` | `8` | (fewer drafts -> the block's step) |
+| `FLASH_LK_DFL_OFF` | internal | 1 | `load_alloc.cuh:871` | `16` |  |
+| `FLASH_LK_DFL_OFFMAX` | internal | 1 | `load_alloc.cuh:872` | `256` |  |
+| `FLASH_LK_HI` | internal | 2 | `load_alloc.cuh:972` | `16` | [q35-lookup] Qwen4-35B: 16 drafts from a 16-token match (c=1, 1 card: explain30k 398 -> 406 tok/s, T 0.7 38... |
+| `FLASH_LK_LMAX` | internal | 2 | `load_alloc.cuh:976` | `16` |  |
+| `FLASH_LK_LO` | internal | 1 | `load_alloc.cuh:968` | `8` |  |
 | `FLASH_LK_LOG` | internal | 1 | `main.cpp:1657` | `0` |  |
-| `FLASH_LK_MIN` | internal | 1 | `load_alloc.cuh:966` | `6` | policy (offline sweep over agent / code / edit traces): a match of >= 24 tokens -> 16 drafts, >= 6 -> 8 dra... |
+| `FLASH_LK_MIN` | internal | 1 | `load_alloc.cuh:967` | `6` | policy (offline sweep over agent / code / edit traces): a match of >= 24 tokens -> 16 drafts, >= 6 -> 8 dra... |
 | `FLASH_LK_STATS` | user | 1 | `capi_step.inc:363` | `0` |  |
 | `FLASH_LK_STATS_EVERY` | user | 1 | `capi_step.inc:362` | `256` |  |
 | `FLASH_LL` | internal | 2 | `prefill_batch.cuh:1024` | `1` |  |
@@ -328,7 +329,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_LP_CHECK` | user | 1 | `kv_seq.cu:248` | `0` |  |
 | `FLASH_MAX_PREFILLS` | user | 1 | `capi_load.inc:1585` | `8` |  |
 | `FLASH_MAX_SEQS` | user | 11 | `capi_load.inc:312` | `16` |  |
-| `FLASH_MEM_SPLIT` | internal | 1 | `load_alloc.cuh:1185` | `0` |  |
+| `FLASH_MEM_SPLIT` | internal | 1 | `load_alloc.cuh:1186` | `0` |  |
 | `FLASH_MOE_1WIN` | user | 2 | `load_alloc.cuh:105` | `1` |  |
 | `FLASH_MOE_DN2` | user | 2 | `step_layer.cuh:1620` | `1` |  |
 | `FLASH_MOE_DN_1W` | internal | 1 | `step_rows.cuh:698` | `0` |  |
@@ -346,23 +347,23 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_MTPB_KV` | user | 2 | `prefill_batch.cuh:882` | `1` | [qfn-mtp-1row] a batch whose MTP block feeds no draft (not the prompt's last batch; several prompts: no pro... |
 | `FLASH_MTPCONF` | internal | 1 | `step.cuh:786` |  |  |
 | `FLASH_MTP_1ROW` | user | 2 | `prefill_batch.cuh:885` | `1` | [qfn-mtp-1row] step 2: the prompt's last batch: K/V + indexer keys for every row but the last, then the who... |
-| `FLASH_MTP_CHAIN` | internal | 1 | `load_alloc.cuh:889` |  |  |
-| `FLASH_MTP_CHAIN_B` | internal | 1 | `load_alloc.cuh:896` |  | [q35-rev-m2] batched steps: their own switch FLASH_MTP_CHAIN_B (default pre: main measured -3.1 % at n=2 k=... |
-| `FLASH_MTP_CONF` | user | 2 | `load_alloc.cuh:884` | `0` | [q35-conf] Qwen4-35B on 1 card: fixed k (server mtp_k 2) beats the confidence chain (code 371.4 vs 369.5 to... |
-| `FLASH_MTP_CONF_KMAX` | user | 1 | `load_alloc.cuh:924` | `5` | (the kept drafts are the next verify rows: <= MAXP, review H1) |
-| `FLASH_MTP_CONF_KMIN` | user | 1 | `load_alloc.cuh:925` | `3` |  |
+| `FLASH_MTP_CHAIN` | internal | 1 | `load_alloc.cuh:890` |  |  |
+| `FLASH_MTP_CHAIN_B` | internal | 1 | `load_alloc.cuh:897` |  | [q35-rev-m2] batched steps: their own switch FLASH_MTP_CHAIN_B (default pre: main measured -3.1 % at n=2 k=... |
+| `FLASH_MTP_CONF` | user | 2 | `load_alloc.cuh:885` | `0` | [q35-conf] Qwen4-35B on 1 card: fixed k (server mtp_k 2) beats the confidence chain (code 371.4 vs 369.5 to... |
+| `FLASH_MTP_CONF_KMAX` | user | 1 | `load_alloc.cuh:925` | `5` | (the kept drafts are the next verify rows: <= MAXP, review H1) |
+| `FLASH_MTP_CONF_KMIN` | user | 1 | `load_alloc.cuh:926` | `3` |  |
 | `FLASH_MTP_FT` | internal | 1 | `engine.h:46` |  |  |
 | `FLASH_MTP_K` | user | 2 | `capi_load.inc:270` | `3` |  |
-| `FLASH_MTP_TAU` | user | 1 | `load_alloc.cuh:923` | `0.60` |  |
-| `FLASH_NF_LAYERS` | internal | 2 | `load_alloc.cuh:1006` | `0` |  |
-| `FLASH_NF_SITES` | user | 1 | `load_alloc.cuh:1011` | `0` | [i73-sm120] |
+| `FLASH_MTP_TAU` | user | 1 | `load_alloc.cuh:924` | `0.60` |  |
+| `FLASH_NF_LAYERS` | internal | 2 | `load_alloc.cuh:1007` | `0` |  |
+| `FLASH_NF_SITES` | user | 1 | `load_alloc.cuh:1012` | `0` | [i73-sm120] |
 | `FLASH_NF_SITES_TEST` | test | 1 | `step_spec.cuh:406` | `-1` | (test: poison layer*64+site once, to check the report) |
 | `FLASH_NGRAM` | user | 2 | `capi_load.inc:436` |  | the INT8 n-gram table (ngram_int8.safetensors, tools/convert_ngram_int8.py) is pinned instead of the BF16 o... |
 | `FLASH_NGRAM_FD` | user | 2 | `capi_load.inc:544` | `-1` |  |
 | `FLASH_NGRAM_FD_WAIT_S` | internal | 1 | `load.cuh:226` | `900.0` |  |
-| `FLASH_NGRAM_HMM` | user | 5 | `capi_kv.inc:984` | `0` |  |
+| `FLASH_NGRAM_HMM` | user | 5 | `capi_kv.inc:994` | `0` |  |
 | `FLASH_NGRAM_PIN` | user | 5 | `capi_load.inc:531` | `1` |  |
-| `FLASH_NGRAM_RANDOM` | internal | 3 | `capi_kv.inc:1022` | `1` |  |
+| `FLASH_NGRAM_RANDOM` | internal | 3 | `capi_kv.inc:1032` | `1` |  |
 | `FLASH_NGRAM_READ_THREADS` | user | 2 | `step.cuh:508` | `16` |  |
 | `FLASH_NGRAM_ROWCACHE` | user | 3 | `capi_load.inc:592` | `1` | [disk-tier-r45fix] the disk tier's n-gram row cache (table not pinned), before the RAM tier is sized |
 | `FLASH_NGRAM_ROWCACHE_MB` | user | 3 | `capi_load.inc:593` | `512` |  |
@@ -379,12 +380,12 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_PAR_TP_XSTEP` | internal | 1 | `capi_load.inc:780` | `-1.0` |  |
 | `FLASH_PF` | internal | 1 | `main.cpp:1230` | `1` |  |
 | `FLASH_PF1R` | user | 4 | `prefill_batch.cuh:1262` | `1` |  |
-| `FLASH_PFB` | internal | 8 | `capi_load.inc:1782` | `1` | (pinned rows for base batches now) |
-| `FLASH_PFB_ALIAS` | user | 1 | `load_alloc.cuh:371` | `1` | (a stage on the band: no alias of its own) |
-| `FLASH_PFB_ALIAS_FRAC` | internal | 1 | `load_alloc.cuh:460` | `0.5` | a small pool: no alias, no rows past mid. FLASH_PFB_ALIAS_FRAC (default 0.5): the share of each K / V array... |
+| `FLASH_PFB` | internal | 8 | `capi_load.inc:1785` | `1` | (pinned rows for base batches now) |
+| `FLASH_PFB_ALIAS` | user | 1 | `load_alloc.cuh:372` | `1` | (a stage on the band: no alias of its own) |
+| `FLASH_PFB_ALIAS_FRAC` | internal | 1 | `load_alloc.cuh:461` | `0.5` | a small pool: no alias, no rows past mid. FLASH_PFB_ALIAS_FRAC (default 0.5): the share of each K / V array... |
 | `FLASH_PFB_BIG` | user | 7 | `capi_pp.inc:302` |  | ([disk-tier-r5bfix] set prefill batch sizes are not lowered by the retry: named. FLASH_DISK_PFB is not amon... |
 | `FLASH_PFB_LEND` | internal | 1 | `tier_cache.cuh:502` | `1` | the big-batch buffer tails (bt): after the KV slots (filled last), taken back for every big prefill batch |
-| `FLASH_PFB_SLOW_GBPS` | internal | 1 | `load_alloc.cuh:388` | `8.0` | (pipeline stages: 8192 too; the driver picks the micro-batch up to it, exchange_pp_plan.h pick_microbatch)... |
+| `FLASH_PFB_SLOW_GBPS` | internal | 1 | `load_alloc.cuh:389` | `8.0` | (pipeline stages: 8192 too; the driver picks the micro-batch up to it, exchange_pp_plan.h pick_microbatch)... |
 | `FLASH_PFGRAPH_CAP` | internal | 3 | `step.cuh:973` | `4` | LRU bound (FLASH_PFGRAPH_CAP, default 4 per cache): every prompt length is its own key, so a server that se... |
 | `FLASH_PFGRAPH_WINDOW` | user | 1 | `engine.h:1267` | `64` | 0 = off |
 | `FLASH_PFM_LEND` | user | 1 | `engine.h:1878` | `1` |  |
@@ -392,18 +393,18 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_PFSEL_MAX` | user | 2 | `prefill_batch_cp.cuh:737` |  |  |
 | `FLASH_PFS_GRAPH` | internal | 2 | `prefill_batch_cp.cuh:774` | `1` |  |
 | `FLASH_PFS_SMCOPY` | user | 1 | `tier_cache.cuh:270` | `8` |  |
-| `FLASH_PFT` | internal | 7 | `capi_prefill.inc:1139` |  |  |
+| `FLASH_PFT` | internal | 7 | `capi_prefill.inc:1145` |  |  |
 | `FLASH_PFT_HOST` | internal | 2 | `main.cpp:1350` |  |  |
 | `FLASH_PFX` | internal | 5 | `load.cuh:1266` | `0` |  |
 | `FLASH_PF_AHEAD` | user | 1 | `prefill_ngram.h:138` |  |  |
 | `FLASH_PF_CACHEPREF` | user | 1 | `prefill_batch_cp.cuh:707` | `1` |  |
 | `FLASH_PF_CARVE` | user | 1 | `kv_seq.cu:761` | `100` |  |
 | `FLASH_PF_CHUNK_LOG` | internal | 1 | `prefill_batch.cuh:683` | `0` | debug: the chunk rows of every batch (rank 0) |
-| `FLASH_PF_MULTI` | user | 1 | `capi_prefill.inc:904` | `1` |  |
-| `FLASH_PF_MULTI_LOG` | internal | 3 | `capi_prefill.inc:966` | `0` |  |
-| `FLASH_PF_MULTI_MIN` | user | 1 | `capi_prefill.inc:925` | `env_int` | FLASH_PF_MULTI_MIN: a piece of fewer rows is prefilled on its own, now, not in the shared batch. Alone a pi... |
+| `FLASH_PF_MULTI` | user | 1 | `capi_prefill.inc:910` | `1` |  |
+| `FLASH_PF_MULTI_LOG` | internal | 3 | `capi_prefill.inc:972` | `0` |  |
+| `FLASH_PF_MULTI_MIN` | user | 1 | `capi_prefill.inc:931` | `env_int` | FLASH_PF_MULTI_MIN: a piece of fewer rows is prefilled on its own, now, not in the shared batch. Alone a pi... |
 | `FLASH_PF_PACK` | user | 1 | `capi_kv.inc:99` | `1` |  |
-| `FLASH_PF_PASS_LOG` | user | 3 | `capi_prefill.inc:697` | `0` |  |
+| `FLASH_PF_PASS_LOG` | user | 3 | `capi_prefill.inc:703` | `0` |  |
 | `FLASH_PF_SP_MIN` | user | 2 | `prefill_batch.cuh:388` | `kPfSpMin` |  |
 | `FLASH_PF_STAGE_LOG` | internal | 1 | `tier_cache.cuh:62` |  |  |
 | `FLASH_PF_STAGE_MB` | internal | 2 | `memory_lend.cuh:418` | `512` |  |
@@ -412,8 +413,8 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_PF_STAGE_XMB` | user | 4 | `capi_load.inc:1220` | `2048` |  |
 | `FLASH_PF_TAIL_MERGE` | user | 1 | `prefill_batch.cuh:384` | `1` |  |
 | `FLASH_PF_TRACE` | internal | 4 | `prefill_batch.cuh:453` | `0` |  |
-| `FLASH_PF_UNIT_IN` | user | 1 | `load_alloc.cuh:636` | `1` |  |
-| `FLASH_PF_UNIT_OUT` | user | 1 | `load_alloc.cuh:640` | `1` | [pfs-uout] (FLASH_PF_UNIT_OUT, default 1; needs the unit in-projection) |
+| `FLASH_PF_UNIT_IN` | user | 1 | `load_alloc.cuh:637` | `1` |  |
+| `FLASH_PF_UNIT_OUT` | user | 1 | `load_alloc.cuh:641` | `1` | [pfs-uout] (FLASH_PF_UNIT_OUT, default 1; needs the unit in-projection) |
 | `FLASH_PIN_THP` | user | 2 | `load.cuh:138` | `0` | 4 KB pages by default (as cudaHostAlloc gives): 2 MB pages (FLASH_PIN_THP=1) fault with direct compaction u... |
 | `FLASH_PIN_VRAM_MB_PER_GB` | user | 2 | `memory.cuh:362` | `2.0` | host memory registered after load (archive slabs + pinned prefixes, in the background): its GPU page tables... |
 | `FLASH_PIN_WAIT_S` | user | 1 | `load.cuh:24` | `60` |  |
@@ -461,7 +462,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_PP_PRIME_X` | internal | 1 | `exchange_pp.cpp:1866` | `1.65` | (all device weights: an upper bound of the per-batch read) + priming the staging ring at every batch start... |
 | `FLASH_PP_RANK_SPIN_US` | internal | 2 | `exchange_pp.cpp:106` | `5000` |  |
 | `FLASH_PP_REAL_GBPS` | internal | 1 | `step_spec.cuh:586` | `24.0` |  |
-| `FLASH_PP_RX_ROWS` | internal | 1 | `load_alloc.cuh:573` |  | P2P receive buffers (the previous stage copies its rows straight here), before the expert budget takes the... |
+| `FLASH_PP_RX_ROWS` | internal | 1 | `load_alloc.cuh:574` |  | P2P receive buffers (the previous stage copies its rows straight here), before the expert budget takes the... |
 | `FLASH_PP_SEQS` | internal | 2 | `main.cpp:627` | `1` | stage slots: each holds full-head DeltaNet state of the stage's layers (~3x a TP card's per slot); sized to... |
 | `FLASH_PP_SEQS_AB` | internal | 1 | `main.cpp:804` | `0` | FLASH_PP_SEQS_AB=1: odd sequences take a different prompt (B: the prompt without its last 7 tokens), so a s... |
 | `FLASH_PP_SPIN_US` | internal | 1 | `exchange_pp.cpp:31` | `200` |  |
@@ -475,7 +476,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_PREFIX_GB` | user | 3 | `capi_load.inc:536` | `8.0` |  |
 | `FLASH_PRELOAD` | user | 1 | `load_probe.cu:370` | `1` |  |
 | `FLASH_PROF_BATCHES` | user | 1 | `main.cpp:1375` |  |  |
-| `FLASH_PROF_PF` | user | 1 | `capi_prefill.inc:672` |  |  |
+| `FLASH_PROF_PF` | user | 1 | `capi_prefill.inc:678` |  |  |
 | `FLASH_PROF_STEPS` | internal | 1 | `capi_step.inc:617` |  |  |
 | `FLASH_QD_KV1` | user | 1 | `step_layer.cuh:460` | `1` |  |
 | `FLASH_QD_KV1_DEC` | user | 1 | `load.cuh:346` | `1` |  |
@@ -514,7 +515,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_RUN_CUTS` | internal | 2 | `main.cpp:1317` |  |  |
 | `FLASH_RUN_TIMEOUT_S` | user | 3 | `capi_load.inc:720` | `120.0` |  |
 | `FLASH_SEED` | internal | 1 | `main.cpp:1546` | `1234` |  |
-| `FLASH_SELWIN` | internal | 2 | `load_alloc.cuh:586` | `0` | KV streaming gate counters (k_sel_win) |
+| `FLASH_SELWIN` | internal | 2 | `load_alloc.cuh:587` | `0` | KV streaming gate counters (k_sel_win) |
 | `FLASH_SEL_SUB` | internal | 2 | `step_layer.cuh:601` | `0` | old: selection per 32 rows |
 | `FLASH_SLOT_LAZY` | user | 4 | `capi_load.inc:1021` | `1` | ([dyn-slots-r3fix] Windows: lazy needs host-NUMA VMM chunks, a Linux driver feature: every block at load, a... |
 | `FLASH_SLOT_LOG` | user | 4 | `capi_load.inc:1583` | `0` |  |
@@ -526,7 +527,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_SS_LEND` | user | 2 | `kv_seq.cu:408` | `1` |  |
 | `FLASH_SS_SEED` | user | 1 | `tier_cache.cuh:525` | `1` | [dyn-slots-r3] the lent blocks (backed, not the bound slot) are live from the start and seeded with the oth... |
 | `FLASH_STACK_RESERVE` | internal | 1 | `memory_lend.cuh:397` | `1` | per-thread stack (local memory) for the largest kernel frame, reserved here before the budget. The context... |
-| `FLASH_START_SLOW_MS` | user | 1 | `capi_prefill.inc:640` | `200.0` |  |
+| `FLASH_START_SLOW_MS` | user | 1 | `capi_prefill.inc:646` | `200.0` |  |
 | `FLASH_STATE16` | user | 2 | `engine.h:224` | `1` |  |
 | `FLASH_STATS` | user | 6 | `load.cuh:1266` |  |  |
 | `FLASH_STEER_FUSE` | internal | 1 | `step_layer.cuh:111` | `1` | 0: separate kernel (check) |
@@ -582,7 +583,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_W4PF8` | user | 2 | `load_weights.cuh:424` | `1` |  |
 | `FLASH_W4PF8_CHK` | internal | 1 | `load.cuh:410` | `0` | debug: GEMV of the expansion vs the INT4 GEMV on one bf16 row |
 | `FLASH_W8V` | internal | 1 | `load.cuh:1292` | `0` | engine 5.21 -> 5.24 ms: default off |
-| `FLASH_WAIT_SLEEP` | user | 2 | `load_alloc.cuh:687` | `0` |  |
+| `FLASH_WAIT_SLEEP` | user | 2 | `load_alloc.cuh:688` | `0` |  |
 | `FLASH_WEIGHTS_COLD` | user | 2 | `capi_load.inc:1291` | `1` | load-time page cache (QE_LOAD_DROP=0 off; also off with FLASH_WEIGHTS_COLD=0, which keeps the files' cache)... |
 | `FLASH_WIN_PF_EAGER` | user | 1 | `step.cuh:918` | `1` | [e-fnhang] Flash-Next on Windows without peer access (host-staged prefill exchanges): prefill batches run e... |
 | `FLASH_WIN_SHARED_CARD` | user | 1 | `load.cuh:577` | `0` | (FLASH_GREEN_SPLIT=0): the watchdog traps it after 20 s (unspecified launch failure). Refused up front. |
@@ -607,11 +608,11 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `QE_DNF_CHECK` | internal | 1 | `step_layer.cuh:252` | `0` |  |
 | `QE_DNF_PREP2` | user | 2 | `step_layer.cuh:246` | `3` |  |
 | `QE_HOST_BASE_GB` | user | 4 | `capi_load.inc:478` | `6.0` |  |
-| `QE_HOST_DEVFLAG` | internal | 1 | `load_alloc.cuh:1056` | `1` |  |
-| `QE_HOST_DEVSLOT` | internal | 2 | `load_alloc.cuh:1047` | `1` | (the test switch QE_HOST_DEVSLOT=0, host-mapped receive slots, is gone: host -> host copy nodes in the pref... |
+| `QE_HOST_DEVFLAG` | internal | 1 | `load_alloc.cuh:1057` | `1` |  |
+| `QE_HOST_DEVSLOT` | internal | 2 | `load_alloc.cuh:1048` | `1` | (the test switch QE_HOST_DEVSLOT=0, host-mapped receive slots, is gone: host -> host copy nodes in the pref... |
 | `QE_HOST_RESERVE_GB` | user | 5 | `capi_load.inc:477` | `-1.0` |  |
-| `QE_HOST_STAGED` | internal | 1 | `load_alloc.cuh:1053` | `1` |  |
-| `QE_HOST_XPULL` | internal | 2 | `load_alloc.cuh:1081` | `1` | their device pull slots (xpull, bpx03#21), outside allocs_: free_dhost frees them |
+| `QE_HOST_STAGED` | internal | 1 | `load_alloc.cuh:1054` | `1` |  |
+| `QE_HOST_XPULL` | internal | 2 | `load_alloc.cuh:1082` | `1` | their device pull slots (xpull, bpx03#21), outside allocs_: free_dhost frees them |
 | `QE_HOST_XPULL_IDX` | internal | 1 | `step_layer.cuh:1103` | `1` | kind 2 (indexer keys): flags only. Each row block of k_idx_select reads its peers' rows once (no redundant... |
 | `QE_LOAD_DROP` | user | 1 | `capi_load.inc:1291` | `1` | load-time page cache (QE_LOAD_DROP=0 off; also off with FLASH_WEIGHTS_COLD=0, which keeps the files' cache)... |
 | `QE_P2P` | user | 6 | `capi_load.inc:916` | `1` | (variables, not setenv: the n-gram thread is running, issue #11) |
@@ -627,4 +628,4 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `QE_STEER_VEC` | user | 1 | `main.cpp:681` |  |  |
 | `QE_WIN_PIN_CAP_GB` | user | 2 | `capi_load.inc:517` | `0.0` |  |
 
-622 switches (317 user-facing, 305 internal or test), 1034 reads.
+623 switches (318 user-facing, 305 internal or test), 1035 reads.
