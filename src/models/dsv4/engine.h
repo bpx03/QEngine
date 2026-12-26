@@ -247,6 +247,10 @@ struct Options {
                                  // (plain / pass order -> admission ages -> residency) and cost 2-14 % tok/s
     int dspark_cb3 = 1;          // R8: drafter experts as cb3g128 from PACK/draft_cb3.bin when present (5.3 instead of
                                  // 7.2 GB on the last card; only the acceptance can change, never the output); 0 = FP4
+    int dspark_iq = 0;           // the drafter's routed experts are native IQ i-quants (store the XFmt: XF_IQ2XXS = 4
+                                 // ..; 1214's dspark-xs2 ships IQ2_XXS): load_dspark gg_repacks them into the planar
+                                 // pool layout; moe_draft runs gg_moe_launch_q2 (the main model's GGUF expert kernel,
+                                 // no dequant-requant). 0 = the cb3 / FP4 drafter paths
     float dspark_tau = 0.f;      // > 0: verify the leading drafts while the product of their confidences
                                  // (sigmoid of the confidence head) stays >= tau
     std::string placement_in;    // resident set to load (json of placement_out), for runs that must match

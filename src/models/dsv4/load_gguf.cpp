@@ -289,4 +289,33 @@ static bool arr_get(const std::vector<GgFile>& fs, const std::string& key, std::
 bool GgufModel::arr_i64(const std::string& key, std::vector<int64_t>* v) const { return arr_get(f_, key, v); }
 bool GgufModel::arr_f64(const std::string& key, std::vector<double>* v) const { return arr_get(f_, key, v); }
 
+// see the declaration in load_gguf.h
+bool gg_find_dspark(const std::string& dir, std::string* jp, std::string* bp) {
+    *jp = dir + "/dspark.json";
+    *bp = dir + "/dspark.bin";
+    struct stat sj, sb;
+    if (stat(jp->c_str(), &sj) == 0 && stat(bp->c_str(), &sb) == 0) return true;   // the plain dspark.{json,bin}
+    // no plain container: look for a dspark-<tag>.json / dspark-<tag>.bin pair (1214's dspark-xs2.*)
+    DIR* d = opendir(dir.c_str());
+    if (!d) return false;
+    std::vector<std::string> jsons;
+    while (dirent* e = readdir(d)) {
+        const std::string n = e->d_name;
+        if (n.size() > 12 && n.compare(0, 7, "dspark-") == 0 && n.compare(n.size() - 5, 5, ".json") == 0)
+            jsons.push_back(n);
+    }
+    closedir(d);
+    std::sort(jsons.begin(), jsons.end());
+    for (const std::string& jn : jsons) {
+        const std::string stem = jn.substr(0, jn.size() - 5);   // dspark-<tag>
+        const std::string cj = dir + "/" + jn, cb = dir + "/" + stem + ".bin";
+        if (stat(cj.c_str(), &sj) == 0 && stat(cb.c_str(), &sb) == 0) {
+            *jp = cj;
+            *bp = cb;
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace dsv4

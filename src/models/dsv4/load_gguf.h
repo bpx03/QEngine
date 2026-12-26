@@ -66,4 +66,9 @@ private:
     std::map<std::string, size_t> idx_;
 };
 
+// resolve the DSpark drafter container in dir: dspark.json + dspark.bin when both are present, else the first
+// dspark-<tag>.json that has a matching dspark-<tag>.bin (DeepSeek-V4.1-Flash-1214 ships dspark-xs2.*). On success
+// *jp / *bp get the json / bin paths; false when no container is present (the caller then runs without the drafter)
+bool gg_find_dspark(const std::string& dir, std::string* jp, std::string* bp);
+
 }  // namespace dsv4
