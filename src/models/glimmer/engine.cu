@@ -111,11 +111,11 @@ void Engine::Impl::store_rates(bool first, const bool (&to)[NG_MAX][NG_MAX], dou
     }
     for (int r = 0; r < ng; r++) on(cards[r]), GL_CK(cudaMemset(cards[r].words[X_FFN], 0x80, (size_t)PACE_BLOCKS * 416 * 16));
 }
-// Three cards with P2P, GLIMMER_ROUTE=1: no card stores into two others if that is much slower than into one (choose_routes); 2: a ring in any case; else every card stores into both.
+// Three cards with P2P: no card stores into two others if that is much slower than into one (choose_routes). GLIMMER_ROUTE=0: every card stores into both; 2: a ring in any case.
 // No word waits for one that is passed on already, so nothing waits in a circle; and a word still comes only after its reader has told its sender that the one before is read
 void Engine::Impl::open_routes() {
     const char* e = getenv("GLIMMER_ROUTE");
-    const int set = e ? atoi(e) : 0;
+    const int set = e && *e ? atoi(e) : 1;
     if (ng != 3 || !p2p || set < 1) return;
     double both[NG_MAX] = {}, one[NG_MAX] = {}, v[NG_MAX];
     bool all[NG_MAX][NG_MAX] = {}, next[NG_MAX][NG_MAX] = {};
