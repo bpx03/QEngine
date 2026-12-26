@@ -74,6 +74,10 @@ The model name in requests is `muse-glimmer-1.5-30b-qengine`.
   `QE_DEVICES=0,2` picks them yourself.
 - **GPU P2P is optional.** It is found at the start. Without it the cards exchange their data through host RAM: the same text, but
   slower: one conversation writes 430 instead of 526 tok/s on three cards (18 % less) ([with and without GPU P2P](../hardware.md#with-and-without-gpu-p2p)).
+- **Three cards on a board with one slow link.** On some boards a card is very slow when it sends to two others at once. The start measures
+  this (a line `stores ... bytes a tick into two cards at once` for each card), and such a card then sends to one card only, which passes the
+  data on. On the machine it was written for, one conversation went from 190 to 401 tok/s. Where no card is slow, nothing changes.
+  `GLIMMER_ROUTE=0` turns it off. In `main` since December 26, 2026. In 2.7.0 such a board writes the slow way; `QE_P2P=0` is faster there.
 - **Host RAM:** 32 GB is enough to run it. More RAM keeps more idle conversations (below).
 - Linux or [Windows](#windows), and an NVIDIA driver with CUDA 13.1 support, as for the other models.
 

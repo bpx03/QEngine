@@ -18,25 +18,26 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `GLIMMER_KP4` | internal | 1 | `engine.cu:51` |  |  |
 | `GLIMMER_ONE` | internal | 1 | `engine.cu:55` |  |  |
 | `GLIMMER_ORDER` | internal | 1 | `engine.cu:39` |  |  |
-| `GLIMMER_PART` | internal | 1 | `engine.cu:130` |  |  |
+| `GLIMMER_PART` | internal | 1 | `engine.cu:166` |  |  |
 | `GLIMMER_POOL_GB` | user | 1 | `capi.cpp:69` | `0` | K/V pool of a card, GB; 0: what is free |
 | `GLIMMER_ROUND` | internal | 3 | `drafter_tree.h:166` |  | the kernels of before |
+| `GLIMMER_ROUTE` | user | 1 | `engine.cu:117` |  |  |
 | `GLIMMER_ROWS` | internal | 1 | `engine.cu:45` |  |  |
 | `GLIMMER_SCREEN` | internal | 1 | `drafter.cuh:80` |  |  |
-| `GLIMMER_SEGMENTS` | internal | 1 | `attention_plan.h:133` |  | 20: as every card had it before. Changes bits |
-| `GLIMMER_SHARED_KEYS` | internal | 1 | `attention_plan.h:134` |  |  |
-| `GLIMMER_SHARES` | internal | 1 | `engine.cu:168` |  | measurements |
+| `GLIMMER_SEGMENTS` | internal | 1 | `attention_plan.h:134` |  | 20: as every card had it before. Changes bits |
+| `GLIMMER_SHARED_KEYS` | internal | 1 | `attention_plan.h:135` |  |  |
+| `GLIMMER_SHARES` | internal | 1 | `engine.cu:204` |  | measurements |
 | `GLIMMER_SLOTS` | user | 1 | `capi.cpp:67` | `env_int` | conversations on the cards at once, 1 to 32 |
-| `GLIMMER_STALL` | internal | 1 | `engine.cu:269` |  |  |
+| `GLIMMER_STALL` | internal | 1 | `engine.cu:312` |  |  |
 | `GLIMMER_TEST_SMS` | test | 1 | `engine.cu:63` |  | tests: smaller cards, unequal ones |
 | `GLIMMER_TOGETHER` | internal | 1 | `drafter_tree.h:183` |  |  |
 | `GLIMMER_ZERO` | internal | 1 | `engine.cu:47` |  | rows[,row tiles a piece[,form in hex]]: the last two for measurements |
 | `QE_EXIT_HOOK_S` | user | 1 | `capi_exit.h:22` | `5.` | seconds the open requests get to receive their error |
 | `QE_MAX_SEQS` | user | 1 | `capi.cpp:67` | `16` | conversations on the cards at once, 1 to 32 |
-| `QE_P2P` | user | 2 | `engine.cu:153` |  |  |
+| `QE_P2P` | user | 2 | `engine.cu:189` |  |  |
 | `QE_VISION_CARDS` | user | 1 | `vision_work.cuh:92` |  | its cards: card 0 (images), then every other one that has memory to lend. QE_VISION_CARDS=1: card 0 alone,... |
 | `QE_VISION_LOG` | internal | 1 | `vision.cu:133` | `0` | a line per pass |
 | `QE_VRAM_ADAPT` | user | 1 | `memory_guard.cuh:43` |  |  |
-| `QE_WIN_PIN_CAP_GB` | user | 1 | `engine.cu:586` |  | host memory that a card may map, GB; 0: no limit |
+| `QE_WIN_PIN_CAP_GB` | user | 1 | `engine.cu:629` |  | host memory that a card may map, GB; 0: no limit |
 
-34 switches (11 user-facing, 23 internal or test), 39 reads.
+35 switches (12 user-facing, 23 internal or test), 40 reads.
