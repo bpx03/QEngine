@@ -752,7 +752,7 @@ void Sessions::step(const std::vector<int>& slots, std::vector<std::vector<int>>
             if (alone) look(r), alone = (int)r.copy.size() > DRAFTS;
             (alone ? ctx : blocks).push_back({u.slot, c.done, alone ? -1 : c.ids.back(), 0, a, paths[j].data()});
             if (alone) r.said.assign(1, Choices{}), r.said[0].places = 0; else drafting_.push_back(u.slot);
-        }
+        } else if (e_.can_draft()) ctx.push_back({u.slot, c.done, -1, 0, a, paths[j].data()});   // the reply ends here: the drafts of the next turn look at these rows too
         told |= r.constrained || r.tell_drafts;
     }
     const double t_walk = seconds();
