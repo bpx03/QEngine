@@ -44,7 +44,7 @@ Not used: moe, router, tier, hc.
 ## Build
 
 - `bash src/models/glimmer/build.sh` -> `build_glimmer/glimmer_run`, `build_glimmer/libqglimmer.so`. Windows: `CMakeLists.txt` -> `qglimmer.dll`.
-- Variables: `SWITCHES.md`; a user's own: `GLIMMER_SLOTS` (default `QE_MAX_SEQS`, else 16; at most 32), `GLIMMER_HOST_GB` (host copies; default 35 % of the RAM; given back under pressure), `GLIMMER_POOL_GB` (default: what is free), `QE_VRAM_ADAPT=0` (the pool never gives way), `GLIMMER_DRAFTER` (directory, `off`; off by itself with too little memory), `GLIMMER_FRONT=0` (no copies of old keys on card 1), `QE_VISION_CARDS=1` (videos on card 0), `QE_VISION_LOG=1` (its passes), `QE_EXIT_HOOK_S`.
+- Variables: `SWITCHES.md`; a user's own: `GLIMMER_SLOTS` (default `QE_MAX_SEQS`, else 16; at most 32), `GLIMMER_HOST_GB` (host copies; default 35 % of the RAM; given back under pressure), `GLIMMER_POOL_GB` (default: what is free), `QE_VRAM_ADAPT=0` (the pool never gives way), `GLIMMER_DRAFTER` (directory, `off`; off by itself with too little memory), `GLIMMER_FRONT=0` (no copies of old keys on card 1), `GLIMMER_ROUTE=1` (three cards: none stores into two others where that is slow), `QE_VISION_CARDS=1` (videos on card 0), `QE_VISION_LOG=1` (its passes), `QE_EXIT_HOOK_S`.
 - The image tower alone: `tools/glimmer/vision_test.sh build`; without `-use_fast_math`, with `--expt-relaxed-constexpr`.
 
 ## Without P2P

@@ -303,6 +303,9 @@ struct Engine::Impl {
     // part: of the target's layers only those sent before a layer's largest values (EARLY: attention, gates, o), or the others (LATE)
     enum Part { ALL, EARLY, LATE };
     Clear own_words(const Card& k, int layer, Whose w = TARGET, Part part = ALL) const;
+    Routes via = choose_routes(1, nullptr, nullptr);         // GLIMMER_ROUTE: the card that passes a card's words on to the third one; -1: they go to both directly
+    void store_rates(bool first, const bool (&to)[NG_MAX][NG_MAX], double* rate);   // bytes a tick, all cards at once
+    void open_routes();
     int link_pace();                                         // Tune::space by the measured rate of the links
     void each(const std::function<void(Card&)>& f) { team.run([&](int r) { f(cards[r]), submit(cards[r]); }); }   // on every card, by its own host thread
     // Windows (WDDM) keeps launches back until a batch of them is full: a card would wait for rows that another one has not been told to compute. Asking for a stream's state sends them

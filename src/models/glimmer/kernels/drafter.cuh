@@ -62,7 +62,10 @@ template <bool CARDS> __global__ void __launch_bounds__(N_TH) k_ctx_sum(const bf
             for (int i = 0; i < 8; i++) { const __nv_bfloat162 z = __floats2bfloat162_rn(x[2 * i], x[2 * i + 1]); v[i] = filled(*reinterpret_cast<const uint32_t*>(&z)); }
             a = make_uint4(v[0], v[1], v[2], v[3]), b = make_uint4(v[4], v[5], v[6], v[7]);
             if (CARDS) send4(l, p, a), send4(l, q, b);
-        } else take4x2(l, p, q, a, b, EMPTY16);
+        } else {
+            take4x2(l, p, q, a, b, EMPTY16);
+            if (passed(l, tid)) st4v(l.pass + p, a), st4v(l.pass + q, b);
+        }
         uint4* r = reinterpret_cast<uint4*>(o + (size_t)row * HID) + 2 * tid;
         r[0] = a, r[1] = b;
     }

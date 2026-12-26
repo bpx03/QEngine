@@ -22,10 +22,12 @@ struct Link {
     char* in;                                                 // where this card reads
     char* old;                                                // host memory: this card's words of the use before the last one, to be cleared
     int at[NG_MAX + 1];                                       // card g has the units at[g] .. at[g + 1] - 1 of 16 columns
+    int from; char* pass;                                     // P2P: words of card `from` go on to there, by whoever takes them here (Impl::via); null: none. out[g] is null at `from` then
 };
 // Gates of the attention as the tiles of the product send them: bytes from the start of the words to 16 columns (tile: K/V head, query head, 16 dims) of a row of the step
 GL_HD constexpr size_t gate_at(int tile, int row) { return ((size_t)tile * X_ROWS + row) * 32; }
 DI bool mine(const Link& l, int unit) { return unit >= l.at[l.rank] && unit < l.at[l.rank + 1]; }
+DI bool passed(const Link& l, int unit) { return l.pass && unit >= l.at[l.from] && unit < l.at[l.from + 1]; }
 #ifndef GL_ON_HOST
 DI void st4v(char* p, const uint4& v) { asm volatile("st.volatile.global.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory"); }
 DI void st4e(uint4* p, uint32_t v) { st4v(reinterpret_cast<char*>(p), make_uint4(v, v, v, v)); }
@@ -50,7 +52,7 @@ DI uint32_t filled(uint32_t w) { return w == EMPTY16 ? 0x7fff7fffu : w; }   // N
 DI void send4(const Link& l, size_t at, const uint4& v) {    // to all other cards
     if (l.host) { st4v(l.out[l.rank] + at, v); return; }
 #pragma unroll
-    for (int g = 0; g < NG_MAX; g++) if (g < l.ng && g != l.rank) st4v(l.out[g] + at, v);
+    for (int g = 0; g < NG_MAX; g++) if (g < l.ng && g != l.rank && l.out[g]) st4v(l.out[g] + at, v);
 }
 DI void clear4(const Link& l, size_t at, uint32_t empty) { if (l.host) st4v(l.old + at, make_uint4(empty, empty, empty, empty)); }   // by the sender, of a word it sent two uses ago
 // two words of a thread at once: two polls one after the other would be two trips
@@ -74,6 +76,9 @@ DI void bf_unit(const Link& l, const bf16* y, int ldy, int row, int U, int u, ui
         a = make_uint4(filled(a.x), filled(a.y), filled(a.z), filled(a.w)), b = make_uint4(filled(b.x), filled(b.y), filled(b.z), filled(b.w));
         send4(l, p, a), send4(l, q, b);
         clear4(l, p, EMPTY16), clear4(l, q, EMPTY16);
-    } else take4x2(l, p, q, a, b, EMPTY16);
+    } else {
+        take4x2(l, p, q, a, b, EMPTY16);
+        if (passed(l, u)) st4v(l.pass + p, a), st4v(l.pass + q, b);
+    }
 }
 }  // namespace gl

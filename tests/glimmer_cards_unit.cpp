@@ -1,5 +1,5 @@
 // Which cards the Glimmer engine takes on machines with 0 to 8 of them (src/models/glimmer/exchange_cards.h), and the threads of exchange_team.h whose card
-// is missing. The machines are made up. And which samples count when the rate of the links is measured beside another program. No GPU:
+// is missing. The machines are made up. And which samples count when the rate of the links is measured beside another program, and which card passes on whose words. No GPU:
 //   g++ -std=c++20 -O1 -pthread -o /tmp/gc tests/glimmer_cards_unit.cpp && /tmp/gc
 #include <cmath>
 #include <stdexcept>
@@ -118,6 +118,33 @@ int main() {
         res("a program that stays: all 20 samples and a warning", stays.samples == 20 && !stays.quiet);
         const LinkRate fast = link_rate([](int i) { return i % 5 < 2 ? 18. : 12.; });   // two of every five: the cards did not send at the same time
         res("two samples of every five that are too fast do not count", fast.rate == 12.);
+    }
+    {   // the words of three cards: into both others, or into one that passes them on
+        auto routes = [](const std::array<double, 3>& both, const std::array<double, 3>& one, bool ring = false) { return choose_routes(3, both.data(), one.data(), ring); };
+        const std::array<double, 3> one{26., 26., 26.};
+        res("links that share their way, or are apart: every card stores into both others", routes({26., 26., 26.}, one) == Routes{-1, -1, -1} && routes({52., 52., 52.}, one) == Routes{-1, -1, -1});
+        res("half the rate into two cards is not slow yet", routes({13., 13., 13.}, one) == Routes{-1, -1, -1});
+        res("one slow card, in every place: the next one passes its words on, the others store into both", routes({2., 26., 26.}, one) == Routes{1, -1, -1} && routes({26., 2., 26.}, one) == Routes{-1, 2, -1} && routes({26., 26., 2.}, one) == Routes{-1, -1, 0});
+        res("two or three slow cards: a ring", routes({2., 2., 26.}, one) == Routes{1, 2, 0} && routes({2., 26., 2.}, one) == Routes{1, 2, 0} && routes({2., 2., 2.}, one) == Routes{1, 2, 0});
+        res("the ring asked for, links as they may be", routes({52., 52., 52.}, one, true) == Routes{1, 2, 0});
+        const double slow[3] = {2., 2., 2.};
+        res("one or two cards: nothing to pass on", choose_routes(1, slow, one.data(), true) == Routes{-1, -1, -1} && choose_routes(2, slow, one.data(), true) == Routes{-1, -1, -1});
+        int bad = 0;
+        for (int m = 0; m < 8; m++) {                        // every set of slow cards: each word reaches both others once, and no slow card stores into two
+            std::array<double, 3> both;
+            for (int r = 0; r < 3; r++) both[r] = m >> r & 1 ? 2. : 26.;
+            const Routes via = routes(both, one);
+            int got[3][3] = {}, into[3][3] = {};             // [card][whose words], [from][to]
+            for (int r = 0; r < 3; r++) for (int g = 0; g < 3; g++) if (g != r && (via[r] < 0 || via[r] == g)) {
+                got[g][r]++, into[r][g]++;
+                if (via[r] == g) got[third_card(r, g)][r]++, into[g][third_card(r, g)]++;
+            }
+            for (int r = 0; r < 3; r++) {
+                for (int g = 0; g < 3; g++) bad += got[r][g] != (r != g);
+                bad += (m >> r & 1) && (into[r][0] > 0) + (into[r][1] > 0) + (into[r][2] > 0) != 1;
+            }
+        }
+        res("every set of slow cards: each word arrives once at both others, and a slow card stores into one", !bad, std::to_string(bad) + " wrong");
     }
     printf(failed ? "%d cases FAILED\n" : "all passed\n", failed);
     return failed != 0;

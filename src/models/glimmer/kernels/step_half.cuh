@@ -74,7 +74,7 @@ DI void send_tile(const Half& p, int unit, const bf16* v, int rows, bool real, c
         if (p.lr.host) st4v(real ? p.lr.out[p.lr.rank] + at : dry + d, a), st4v(real ? p.lr.old + at : dry + d, make_uint4(EMPTY16, EMPTY16, EMPTY16, EMPTY16));
         else
 #pragma unroll
-            for (int g = 0; g < NG_MAX; g++) if (g < p.lr.ng && g != p.lr.rank) st4v(real ? p.lr.out[g] + at : dry + d, a);
+            for (int g = 0; g < NG_MAX; g++) if (g < p.lr.ng && g != p.lr.rank && p.lr.out[g]) st4v(real ? p.lr.out[g] + at : dry + d, a);
         st4v(real ? p.own + at : dry + d, a);
     }
 }
@@ -102,7 +102,8 @@ template <bool STEER> DI void half_residual(const Half& p, int row, bool signal,
     float* hr = p.h + (size_t)(p.sel ? p.sel[row] : row) * HID;
     ld16(hr, x), ld16(p.wpost, post), ld16(p.wpre, pre);
     const bool here = mine(p.lr, tid);
-    char* const in = (here ? p.own : p.lr.in) + (size_t)(tid * X_ROWS + row) * 32;
+    const size_t at = (size_t)(tid * X_ROWS + row) * 32;
+    char* const in = (here ? p.own : p.lr.in) + at;
     char* const s = p.scratch + (size_t)blockIdx.x * EARLY_DRY;
     const Int8Rows dry{reinterpret_cast<int8_t*>(s), reinterpret_cast<float*>(s) + 4096, reinterpret_cast<float*>(s) + 8192, 1};
 #pragma unroll 1
@@ -115,6 +116,7 @@ template <bool STEER> DI void half_residual(const Half& p, int row, bool signal,
             if (!u) a = ld4v(in);
             if (!v) b = ld4v(in + 16);
         }
+        if (real && passed(p.lr, tid)) st4v(p.lr.pass + at, a), st4v(p.lr.pass + at + 16, b);
         if (real && tid == 0) clock_at(ck, 0, 0);
 #pragma unroll
         for (int i = 0; i < 16; i++) z[i] = x[i];
