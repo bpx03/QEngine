@@ -605,6 +605,7 @@ size_t Worker::release_failed_load(bool tp_rank) {
     ss_host_ = 0;
     oom_reserve_free();  // (review L3: its graph-instantiate reserve, if alloc_state ran; outside allocs_)
     free_head_host();    // (review L3: the two-stage head's pinned rows, if its load got that far)
+    std::unique_lock<std::mutex> vlk(vmm_mu_);
     for (auto& [p, n] : allocs_) {
         const uintptr_t a = (uintptr_t)p;
         auto it = std::find_if(vmm_ranges_.begin(), vmm_ranges_.end(), [&](const auto& r) { return r.first == a; });
@@ -617,6 +618,7 @@ size_t Worker::release_failed_load(bool tp_rank) {
     }
     allocs_.clear();
     vmm_ranges_.clear();
+    grants_.peers.clear();
     bt_lazy_.clear();
     bt_gran_ = 0;
     for (unsigned long long h : al_pool_) cuMemRelease((CUmemGenericAllocationHandle)h);
@@ -625,6 +627,7 @@ size_t Worker::release_failed_load(bool tp_rank) {
     lend_pool_.clear();
     for (auto& c : vch_) cuMemRelease((CUmemGenericAllocationHandle)(c.host ? c.hhost : c.hdev));
     vch_.clear();
+    vlk.unlock();
     for (size_t k = 0; k < cp_kvva_.size(); k++) {  // [q4cp-tp] dynamic K / V: VA only (mapped per prompt, TP rank's chunks)
         if (k < cp_kvmap_.size() && cp_kvmap_[k]) cuMemUnmap((CUdeviceptr)cp_kvva_[k], cp_kvmap_[k]);
         cuMemAddressFree((CUdeviceptr)cp_kvva_[k], cp_kvres_);
@@ -791,7 +794,7 @@ int Worker::ec_add_free(const char* why) {
     const long long piece = std::max<long long>(1, (256LL << 20) / (long long)GRP_BYTES);  // (pieces: no single huge block needed)
     while ((long long)addrs.size() < want) {
         const long long n = std::min<long long>(piece, want - (long long)addrs.size());
-        char* q = (char*)dalloc_try((size_t)n * GRP_BYTES);
+        char* q = (char*)dalloc_try_local((size_t)n * GRP_BYTES);
         if (!q) break;
         fx_pieces_.push_back({q, (int)n, (int)(ec_slots_.size() + addrs.size()), true});
         lend_own_.push_back({(uintptr_t)q, 0});  // (review L6, FLASH_LEND_CHECK: the whole block is lent to the cache)
@@ -881,12 +884,11 @@ size_t Worker::ec_fx_shed(size_t need) {
     for (size_t i : pick) {
         FxPiece& pc = fx_pieces_[i];
         const size_t b = (size_t)pc.n * GRP_BYTES;
-        CUDA_CHECK(cudaFree(pc.base));
+        dfree_buf(pc.base);  // ([pr97-vmm-peer] cudaMalloc or VMM)
         for (size_t j = 0; j < allocs_.size(); j++)
-            if (allocs_[j].first == pc.base) { allocs_.erase(allocs_.begin() + j); break; }
+            if (allocs_[j].first == pc.base) { wbytes_ -= allocs_[j].second; allocs_.erase(allocs_.begin() + j); break; }
         for (size_t j = 0; j < lend_own_.size(); j++)
             if (lend_own_[j].first == (uintptr_t)pc.base) { lend_own_.erase(lend_own_.begin() + j); break; }
-        wbytes_ -= b;
         fx_off_bytes_ += b;
         pc.held = false;
         pc.base = nullptr;
@@ -910,7 +912,7 @@ size_t Worker::ec_fx_regrow(size_t max_bytes) {
         const size_t b = (size_t)pc.n * GRP_BYTES;
         if (b > max_bytes) return 0;
         CUDA_CHECK(cudaSetDevice(dev_));
-        char* q = (char*)dalloc_try(b);
+        char* q = (char*)dalloc_try_local(b);
         if (!q) return 0;
         pc.base = q;
         pc.held = true;

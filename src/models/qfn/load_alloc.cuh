@@ -90,7 +90,7 @@ char* Worker::bt_lazy_alloc(int kind, int base_rows, int big_rows, size_t rb, si
     }
     wbytes_ += head;
     allocs_.push_back({(void*)z.va, head});  // (the backed bytes: checksums / lend checks read only those; release frees tot_b)
-    vmm_ranges_.push_back({(uintptr_t)z.va, z.segs});
+    vmm_note((uintptr_t)z.va, z.segs);
     bt_lazy_.push_back(z);
     return z.va;
 }
@@ -143,7 +143,10 @@ bool Worker::bt_lazy_map(int rows) {
         z.segs.push_back(d.sz);
         wbytes_ += d.sz;
         for (auto& a : allocs_) if (a.first == (void*)z.va) a.second = z.map_b;
-        for (auto& v : vmm_ranges_) if (v.first == (uintptr_t)z.va) v.second = z.segs;
+        {
+            std::lock_guard<std::mutex> lk(vmm_mu_);
+            for (auto& v : vmm_ranges_) if (v.first == (uintptr_t)z.va) v.second = z.segs;
+        }
         const size_t end = std::min(z.map_b, (size_t)r * z.rb);  // (the region ends at the rows the batch uses, as bt_buf's)
         if (z.reg >= 0) bt_regs_[z.reg].second = end - z.reg0;
         else if (z.reg == -2 && end > z.reg0) { z.reg = (int)bt_regs_.size(); bt_regs_.push_back({z.va + z.reg0, end - z.reg0}); }

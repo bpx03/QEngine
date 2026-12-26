@@ -873,17 +873,22 @@ int plan_groups(const Plan& p) {
 namespace {
 const std::string P = "model.language_model.";
 
+// [pr97-vmm-peer] a buffer that only card dev reads (memory_own.h). FLASH_TEST_VMM_FALLBACK=1, test only: every one takes the fallback
+static cudaError_t own_malloc(int dev, size_t bytes, qe_vmm::OwnBuf& o) {
+    static const bool on = env_int("FLASH_VMM_FALLBACK", 1) != 0, force = env_int("FLASH_TEST_VMM_FALLBACK", 0) != 0;
+    return qe_vmm::own_malloc(dev, bytes, o, on, force);
+}
+
 struct Scratch {  // device scratch for loading (freed after load)
-    void* p = nullptr;
+    qe_vmm::OwnBuf o;
     size_t n = 0;
-    void* get(size_t b) {
-        if (b > n) {
-            if (p) CUDA_CHECK(cudaFree(p));
-            p = nullptr;
-            n = 0;
-            if (const cudaError_t r = cudaMalloc(&p, b); r == cudaErrorMemoryAllocation && g_load_oom_throw) {  // [q4-i59 M2] a D3 C worker: TP2 fallback
+    int dev = -1;
+    void* get(int d, size_t b) {
+        if (b > n || d != dev) {
+            release();
+            dev = d;
+            if (const cudaError_t r = own_malloc(dev, b, o); r == cudaErrorMemoryAllocation && g_load_oom_throw) {  // [q4-i59 M2] a D3 C worker: TP2 fallback
                 (void)cudaGetLastError();
-                p = nullptr;
                 throw QeDevOom();
             } else if (r == cudaErrorMemoryAllocation) {  // [small-vram] a clear stop at load, as dalloc (was a CUDA_CHECK abort + core dump)
                 (void)cudaGetLastError();
@@ -901,18 +906,18 @@ struct Scratch {  // device scratch for loading (freed after load)
             }
             n = b;
         }
-        return p;
+        return o.p;
     }
     void release() {
-        if (p) CUDA_CHECK(cudaFree(p));
-        p = nullptr;
+        qe_vmm::own_free(dev, o);
         n = 0;
     }
     // [q35-dfl-rev M2] at least b bytes without the fatal check (false: no memory; later get(<= n) never allocates)
-    bool reserve(size_t b) {
-        if (b <= n) return true;
+    bool reserve(int d, size_t b) {
+        if (b <= n && d == dev) return true;
         release();
-        if (cudaMalloc(&p, b) != cudaSuccess) { (void)cudaGetLastError(); p = nullptr; return false; }
+        dev = d;
+        if (own_malloc(dev, b, o) != cudaSuccess) { (void)cudaGetLastError(); return false; }
         n = b;
         return true;
     }
@@ -950,10 +955,31 @@ struct RowSel {
 }  // namespace
 LoadDrop g_load_drop;  // load-time page cache of the layer files (engine.h)
 
-void* Worker::dalloc_try(size_t bytes) {
+void Worker::vmm_note(uintptr_t base, std::vector<size_t> segs) {
+    std::lock_guard<std::mutex> lk(vmm_mu_);
+    vmm_ranges_.push_back({base, std::move(segs)});
+}
+void Worker::dfree_buf(void* p) {
+    qe_vmm::OwnBuf o;
+    o.p = p;
+    {
+        std::lock_guard<std::mutex> lk(vmm_mu_);
+        auto it = std::find_if(vmm_ranges_.begin(), vmm_ranges_.end(), [&](const auto& r) { return r.first == (uintptr_t)p; });
+        if (it != vmm_ranges_.end()) {
+            o.segs = std::move(it->second);
+            vmm_ranges_.erase(it);
+            grants_.peers.erase((uintptr_t)p);
+        }
+    }
+    qe_vmm::own_free(dev_, o);
+}
+
+void* Worker::dalloc_try(size_t bytes) { return dalloc_try_impl(bytes, false); }
+void* Worker::dalloc_try_local(size_t bytes) { return dalloc_try_impl(bytes, true); }
+void* Worker::dalloc_try_impl(size_t bytes, bool local) {
     if (!bytes) return nullptr;  // ([small-vram] review L9: a zero-size buffer is no allocation, never an out-of-memory stop)
-    void* p;
-    if (const cudaError_t r = cudaMalloc(&p, bytes); r == cudaErrorMemoryAllocation) {
+    qe_vmm::OwnBuf o;
+    if (const cudaError_t r = local ? own_malloc(dev_, bytes, o) : cudaMalloc(&o.p, bytes); r == cudaErrorMemoryAllocation) {
         (void)cudaGetLastError();
         return nullptr;
     } else {
@@ -961,6 +987,15 @@ void* Worker::dalloc_try(size_t bytes) {
     }
     // on the work stream + wait: a legacy-stream cudaMemset is asynchronous and does not order with the
     // non-blocking stream, so it could land after the repack kernels that fill the buffer
+    void* const p = o.p;
+    if (!o.segs.empty()) {  // (the whole mapped range counts: the weight checksums read it)
+        bytes = o.bytes();
+        if (!own_logged_)
+            fprintf(stderr, "[flash] GPU%d: weights and expert buffers mapped for this card alone where cudaMalloc has no room for them (from "
+                    "%.1f MB after %.2f GB, %.1f GB free; FLASH_VMM_FALLBACK=0: off)\n", dev_, bytes / 1048576.0, wbytes_ / 1e9, free_bytes() / 1e9);
+        own_logged_ = true;
+        vmm_note((uintptr_t)p, std::move(o.segs));
+    }
     CUDA_CHECK(cudaMemsetAsync(p, 0, bytes, st_));
     CUDA_CHECK(cudaStreamSynchronize(st_));
     wbytes_ += bytes;
@@ -974,27 +1009,30 @@ void Worker::set_load_oom_throw(bool on) {
 }
 bool Worker::load_oom_throw_on() { return g_load_oom_throw; }
 
-void* Worker::dalloc(size_t bytes) {
+void* Worker::dalloc(size_t bytes) { return dalloc_impl(bytes, false); }
+void* Worker::dalloc_local(size_t bytes) { return dalloc_impl(bytes, true); }
+void* Worker::dalloc_impl(size_t bytes, bool local) {
     if (!bytes) return nullptr;  // ([small-vram] review L9; readers of such buffers are count-gated)
-    void* p = dalloc_try(bytes);
+    void* p = dalloc_try_impl(bytes, local);
+    auto undo = [&] {  // (tests: as a real failure leaves it, review L4: not in allocs_, not counted)
+        wbytes_ -= allocs_.back().second;
+        allocs_.pop_back();
+        dfree_buf(p);
+        p = nullptr;
+    };
     // (FLASH_TEST_TP_LOAD_OOM=<GB>, test only: the armed auto fallback, #9, with that much on this card already)
     static const int test_oom_gb = env_int("FLASH_TEST_TP_LOAD_OOM", 0);
-    if (test_oom_gb && !vready_ && wbytes_ >= test_oom_gb * 1e9 && qe_load_oom_fallback_armed()) { if (p) cudaFree(p); p = nullptr; }
+    if (test_oom_gb && !vready_ && wbytes_ >= test_oom_gb * 1e9 && qe_load_oom_fallback_armed() && p) undo();
     // [q4-i59] (FLASH_TEST_CP_LOAD_OOM=<MB>, test only: a D3 C worker runs out of memory at load once it holds that many MB,
     // the 2 x 16 GB case of issue #59 on larger cards)
     static const long long test_cp_oom_mb = env_ll("FLASH_TEST_CP_LOAD_OOM", 0);
-    if (test_cp_oom_mb > 0 && g_load_oom_throw && p && (long long)wbytes_ >= (test_cp_oom_mb << 20)) {
-        allocs_.pop_back();  // (review L4: undone as a real failure leaves it: not in allocs_, not counted)
-        wbytes_ -= bytes;
-        cudaFree(p);
-        p = nullptr;
-    }
+    if (test_cp_oom_mb > 0 && g_load_oom_throw && p && (long long)wbytes_ >= (test_cp_oom_mb << 20)) undo();
     // serving (lazily sized buffers): the cached graphs first, then resident expert groups to host memory (in steps) until
     // the buffer fits or nothing more moves
-    if (!p && vready_ && drop_all_graphs(nullptr) > 0) p = dalloc_try(bytes);
+    if (!p && vready_ && drop_all_graphs(nullptr) > 0) p = dalloc_try_impl(bytes, local);
     for (int i = 0; !p && vready_ && i < 64; i++) {
         if (!vram_reclaim(bytes + ((size_t)64 << 20), "a buffer allocated while serving")) break;
-        if (free_bytes() >= bytes) p = dalloc_try(bytes);
+        if (free_bytes() >= bytes) p = dalloc_try_impl(bytes, local);
     }
     if (!p) dalloc_oom(bytes);
     return p;
@@ -1072,7 +1110,7 @@ char* Worker::vmm_map(size_t own_bytes, size_t al_chunks, bool to_pool) {
         std::vector<size_t> segs;
         if (head) segs.push_back(head);
         segs.insert(segs.end(), al_chunks, g);
-        vmm_ranges_.push_back({(uintptr_t)va, segs});
+        vmm_note((uintptr_t)va, std::move(segs));
     }
     return (char*)p;
 }

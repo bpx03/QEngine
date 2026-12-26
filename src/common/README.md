@@ -22,6 +22,7 @@ common:").
 | `idle_probe.cuh` | per-block SM occupancy probe (`QE_IDLE_PROBE` builds) | |
 | `memory_budget.h`, `memory_host.h`, `memory_pressure.h` | host-RAM budget at boot; KV archive host guard; runtime host-memory pressure | `host_budget_unit`, `host_pressure_unit` |
 | `memory_others.h`, `memory_vmm.h` | VRAM other processes took; lazily mapped device address ranges | `vmm_range_unit` (needs a card) |
+| `memory_own.h` | device memory that only its own card maps, access for single peers on demand | `vmm_own_unit` |
 | `vram_reserve.h` | VRAM kept free per card: `QE_RESERVE_GB` list, more on a card that drives a display (NVML) (Mistral 5) | |
 | `smem_limit.h` | a kernel's shared-memory limit per card, only ever raised (several workers on a card) | `smem_limit_unit` |
 | `kv_order.h`, `kv_slots.h` | KV pool sequence orders (pause / resume); dynamic conversation slots | `pool_order_unit`, `slot_policy_unit` |

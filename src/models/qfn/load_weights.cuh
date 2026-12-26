@@ -26,8 +26,8 @@ W4 load_w4(const SafeTensors& st, const std::vector<RowSel>& rows, int c0, int c
             memcpy(&hs[(size_t)off * kl / 128], sc.data + ((size_t)i * (K / 128) + c0 / 128) * 2, kl / 128 * 2);
         }
     }
-    int32_t* dq0 = (int32_t*)g_s1.get(hq.size() * 4);
-    bf16* ds0 = (bf16*)g_s2.get(hs.size() * 2);
+    int32_t* dq0 = (int32_t*)g_s1.get(w->device(), hq.size() * 4);
+    bf16* ds0 = (bf16*)g_s2.get(w->device(), hs.size() * 2);
     // H2D on the stream of the repack below (qfn_prefill_r4): a plain cudaMemcpy from pageable memory runs on the legacy
     // stream and may return before its DMA lands, and st_ is non-blocking (not ordered after the legacy stream): the
     // repack could read the reused scratch while it still held the previous tensor (weights loaded wrong at random)
@@ -46,7 +46,7 @@ W4 load_w4(const SafeTensors& st, const std::vector<RowSel>& rows, int c0, int c
     uint4* dq = (uint4*)(w->*alloc)(w4_qbytes(n, kl));
     bf16* ds = (bf16*)(w->*alloc)(w4_sbytes(n, kl));
     if (glu) {
-        int32_t* gq = (int32_t*)g_s3.get(hq.size() * 4 + hs.size() * 2);
+        int32_t* gq = (int32_t*)g_s3.get(w->device(), hq.size() * 4 + hs.size() * 2);
         bf16* gs = (bf16*)((char*)gq + hq.size() * 4);
         glu_interleave_rows(dq0, ds0, n, kl, gq, gs, s);
         repack_w4(gq, gs, n, kl, dq, ds, s);
@@ -68,7 +68,7 @@ W8 load_w8(int n, int k, const std::vector<Bf16Block>& blocks, Worker* w, void* 
     std::vector<bf16> h((size_t)n * k, __float2bfloat16(0.f));
     for (auto& b : blocks)
         for (int i = 0; i < b.rows; i++) memcpy(&h[(size_t)(b.dr + i) * k + b.dc], b.src + (size_t)i * b.ld, b.cols * 2);
-    bf16* d = (bf16*)g_s1.get(h.size() * 2);
+    bf16* d = (bf16*)g_s1.get(w->device(), h.size() * 2);
     // H2D ordered with the conversion kernel on s (see load_w4: a plain cudaMemcpy raced the kernel on the non-blocking st_)
     static const bool lrace = env_int("FLASH_LOAD_RACE", 0);  // debug: the old racy copy
     if (lrace) CUDA_CHECK(cudaMemcpy(d, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
@@ -99,8 +99,8 @@ W8 load_w8i(int n, int k, const std::vector<I8Block>& blocks, Worker* w, void* (
             memcpy(&hs[(size_t)(b.dr + i) * (k / 128) + b.dc / 128], b.s + (size_t)i * (b.ld / 128), b.cols / 128 * 2);
         }
     }
-    int8_t* dq = (int8_t*)g_s1.get(hq.size());
-    bf16* ds = (bf16*)g_s2.get(hs.size() * 2);
+    int8_t* dq = (int8_t*)g_s1.get(w->device(), hq.size());
+    bf16* ds = (bf16*)g_s2.get(w->device(), hs.size() * 2);
     CUDA_CHECK(cudaMemcpyAsync(dq, hq.data(), hq.size(), cudaMemcpyHostToDevice, s));
     CUDA_CHECK(cudaMemcpyAsync(ds, hs.data(), hs.size() * 2, cudaMemcpyHostToDevice, s));
     W8 out;
@@ -116,7 +116,7 @@ W16 load_w16(int n, int k, const std::vector<Bf16Block>& blocks, Worker* w, void
     std::vector<bf16> h((size_t)n * k, __float2bfloat16(0.f));
     for (auto& b : blocks)
         for (int i = 0; i < b.rows; i++) memcpy(&h[(size_t)(b.dr + i) * k + b.dc], b.src + (size_t)i * b.ld, b.cols * 2);
-    bf16* d = (bf16*)g_s1.get(h.size() * 2);
+    bf16* d = (bf16*)g_s1.get(w->device(), h.size() * 2);
     // H2D ordered with the conversion kernel on s (see load_w4: a plain cudaMemcpy raced the kernel on the non-blocking st_)
     static const bool lrace = env_int("FLASH_LOAD_RACE", 0);  // debug: the old racy copy
     if (lrace) CUDA_CHECK(cudaMemcpy(d, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
@@ -136,7 +136,7 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
     // dynamic expert budget (default with the expert cache): device-resident groups = what fits after everything else
     ec_defer_ = !(env_int("FLASH_EC", 1) == 0) && !(env_int("FLASH_EC_BUDGET", 1) == 0);
     CUDA_CHECK(cudaSetDevice(dev_));
-    auto A = &Worker::dalloc;
+    auto A = &Worker::dalloc_local;
     embed_ = nullptr;
     CUDA_CHECK(cudaHostGetDevicePointer((void**)&embed_, (void*)ht.embed, 0));
     auto bf_dev = [&](const bf16* src, size_t n) {
@@ -198,8 +198,8 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
                         }
                     }
                 }
-            w.uq = (uint4*)dalloc(qb.size());
-            w.us = (__half*)dalloc(sb.size() * 2);
+            w.uq = (uint4*)dalloc_local(qb.size());
+            w.us = (__half*)dalloc_local(sb.size() * 2);
             CUDA_CHECK(cudaMemcpy(w.uq, qb.data(), qb.size(), cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy(w.us, sb.data(), sb.size() * 2, cudaMemcpyHostToDevice));
             return w;
@@ -430,7 +430,7 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
             for (const W4* w : {&L.dn_in, &L.dn_out, &L.qkv4, &L.o4, &L.qx4})
                 if (w->q && !w->glu && w->bits == 4) mx = std::max(mx, w8_qbytes(w->n, w->k));
         if (on && mx) {
-            w48_ = (uint4*)dalloc(mx);
+            w48_ = (uint4*)dalloc_local(mx);
             if (p_.rank == 0) fprintf(stderr, "[flash] dense INT4: prefill expands each matrix to INT8 (%.1f MB scratch; FLASH_W4PF8=0: INT4 GEMM)\n", mx / 1e6);
         }
     }
@@ -493,8 +493,8 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
                 lm4_.n = nv;
                 lm4_.k = H;
                 try {
-                    lm4_.q = (const uint4*)dalloc(w4_qbytes(nv, H));
-                    lm4_.s = (const bf16*)dalloc(w4_sbytes(nv, H));
+                    lm4_.q = (const uint4*)dalloc_local(w4_qbytes(nv, H));
+                    lm4_.s = (const bf16*)dalloc_local(w4_sbytes(nv, H));
                 } catch (const std::bad_alloc&) {  // [q4-i59 M2] (the temporaries back first)
                     (void)cudaStreamSynchronize(st_);
                     cudaFree(tq);
@@ -698,6 +698,7 @@ void Worker::view_groups(Layer& L, int li, const SafeTensors& st, const std::str
             peer = e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled;
             (void)cudaGetLastError();
         }
+        if (peer) peer = vtp_[r]->grant_group_peer(dev_, T.groups);  // [pr97-vmm-peer] (mapped for their own card until now)
         const char* hbase = nullptr;
         if (!peer) {
             std::lock_guard<std::mutex> lk(hmu);
@@ -794,8 +795,8 @@ char* Worker::load_sh8(const SafeTensors& st, const std::string& pre, int g) {
             memcpy(&hg[(size_t)(16 * t + 8 + i) * H], up + (size_t)(g * GRP + 8 * t + i) * H, (size_t)H * 2);
         }
     for (int r = 0; r < H; r++) memcpy(&hd[(size_t)r * GRP], dp + (size_t)r * INTER + g * GRP, (size_t)GRP * 2);
-    char* rec = (char*)dalloc(SH8_BYTES);
-    bf16* d = (bf16*)g_s1.get(hg.size() * 2 + hd.size() * 2);
+    char* rec = (char*)dalloc_local(SH8_BYTES);
+    bf16* d = (bf16*)g_s1.get(dev_, hg.size() * 2 + hd.size() * 2);
     CUDA_CHECK(cudaMemcpyAsync(d, hg.data(), hg.size() * 2, cudaMemcpyHostToDevice, st_));
     CUDA_CHECK(cudaMemcpyAsync(d + hg.size(), hd.data(), hd.size() * 2, cudaMemcpyHostToDevice, st_));
     quantize_w8(d, 2 * GRP, H, (uint4*)rec, (bf16*)(rec + SH8_GQ), st_);
@@ -847,7 +848,7 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
         // [small-vram] nl = 0 (one small card, INT8 shared-expert records: no routed group of this layer resident) is no
         // allocation: cudaMalloc(0) gives a null pointer, which dalloc took for out of memory (A-KF on an 8 GB card: exit 3
         // at load with 2 GB free). No kernel reads L.groups without a resident group (gm < ndev = 0)
-        if (!L.groups && nl) L.groups = (char*)dalloc((size_t)nl * GRP_BYTES);
+        if (!L.groups && nl) L.groups = (char*)dalloc_local((size_t)nl * GRP_BYTES);
     }
     L.ndev = nl;
     if (nh && !dt) {
@@ -865,7 +866,7 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
         // (load_sh8 stages in g_s1: sized here for the group staging below too, so it is allocated once per layer)
         const size_t SG8 = ((size_t)2 * GRP * (H / 8) * 4 + (size_t)2 * GRP * (H / 128) * 2 + (size_t)H * (GRP / 8) * 4 + (size_t)H * 2 +
                             (i6 ? (size_t)2 * GRP * (H / 16) * 4 + (size_t)H * (GRP / 16) * 4 : 0) + 255) / 256 * 256;
-        g_s1.get(2 * 64 * SG8);
+        g_s1.get(dev_, 2 * 64 * SG8);
         const char* ptr[NGRP] = {};
         for (int g = 0; g < NGRP; g++)
             if (gm[NE * NGRP + g] >= 0) ptr[g] = L.sh8[g] = load_sh8(st, pre, g);
@@ -920,8 +921,8 @@ void Worker::load_groups(const SafeTensors& st, Layer& L, const std::string& pre
     if (ks.empty() && probe.empty()) { g_s1.release(); return; }
     const int dt_li = (int)(&L - L_.data());
     char* hbuf = g_hs.get(2 * CH * SG);
-    char* dbuf = (char*)g_s1.get(2 * CH * SG);
-    char* tmp = (char*)g_s2.get(gqw * 4 + gsw * 2);
+    char* dbuf = (char*)g_s1.get(dev_, 2 * CH * SG);
+    char* tmp = (char*)g_s2.get(dev_, gqw * 4 + gsw * 2);
     cudaEvent_t ev[2];
     for (auto& x : ev) CUDA_CHECK(cudaEventCreateWithFlags(&x, cudaEventDisableTiming));
     bool rec[2] = {false, false};

@@ -73,7 +73,7 @@ device code by construction. Also built on Windows.
 
 - CPU units (ctest): `qfn_pp_plan_unit`, `kv_evict_unit`, `kv_disk_unit`, `kv_place_unit`, `guard_rule_unit`,
   `graph_oom_unit`, `ec_seed_unit`, `lk_budget_unit`, `ring_fuzz_unit`, `disk_tier_plan_unit`, `disk_tier_ram_unit`,
-  `ngram_rowcache_unit`, `smem_limit_unit`, `mtp_k_unit`.
+  `ngram_rowcache_unit`, `smem_limit_unit`, `mtp_k_unit`, `vmm_own_unit`.
 - Output and speed on 2 or 3 cards: `flash_run`, before and after in one session (`CONTRIBUTING.md`):
   `FLASH_DETERMINISTIC=1 FLASH_LOOKUP=0 build/flash_run --model <dir> --dev 0,1 --ids @ids.txt --gen 384 --k 3`.
 - Image positions (GPU): `QE_LIB=build/libqflash_q35.so DEVICES=0,1 python3 tests/test_mm_tables.py <dir> d3` (Qwen4, 2 cards).
@@ -83,6 +83,9 @@ device code by construction. Also built on Windows.
 
 - One TU: pieces are `.cuh` included by `engine.cu` in a fixed order; they are not standalone headers.
 - `QE_FLASH_DEV_TU`: the device group size (`c_grp_bytes`) is set only in `engine.cu` (`kernels.cuh` defines the macro for microbenchmarks); other engine TUs must not launch those kernels.
+- Memory another card reads or writes (K/V, state, exchange buffers) comes from `dalloc`; weights, expert slots and rings from
+  `dalloc_local`, which may map it for this card alone (freed with `dfree_buf`, never `cudaFree`). A stage that reads another
+  card's `L.groups` asks for access first (`grant_group_peer`).
 - `#include "kernels/x.cuh"` resolves from this dir first; never name a piece like a file in `src/common/kernels/`.
 - Token bans (`qe_ban_tokens`) and `logit_bias` (`qe_logit_bias`) hook into every target head (`step.cuh` `ban_apply`,
   `bias_apply`; on the two-stage head also `bias_trim`, `bias_cand`; `bias_floor` before the sampler). Their kernels

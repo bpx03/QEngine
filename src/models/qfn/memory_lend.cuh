@@ -69,7 +69,7 @@ char* Worker::vmm_map3(size_t head_bytes, size_t lend_chunks, size_t al_chunks) 
         std::vector<size_t> segs;
         if (head_bytes) segs.push_back(head_bytes);
         segs.insert(segs.end(), lend_chunks + al_chunks, g);
-        vmm_ranges_.push_back({(uintptr_t)va, segs});
+        vmm_note((uintptr_t)va, std::move(segs));
     }
     return (char*)p;
 }
@@ -126,7 +126,7 @@ char* Worker::arena_map(size_t bytes, bool clear) {
     char* p = (char*)(uintptr_t)va;
     if (clear) arena_clear_.push_back({p, bytes});
     allocs_.push_back({p, n * g});
-    vmm_ranges_.push_back({(uintptr_t)va, std::vector<size_t>(n, g)});  // [q4-i59] (the TP rank's chunks: unmapped only)
+    vmm_note((uintptr_t)va, std::vector<size_t>(n, g));  // [q4-i59] (the TP rank's chunks: unmapped only)
     return p;
 }
 static long long lend_rows_of(long long pos, int period, int own) { return (pos + period - 1) / period * own + 256; }
@@ -263,7 +263,7 @@ int Worker::view_resident(long long keep_b, bool own) {
         vres_ = arena_map((size_t)n * GRP_BYTES, false);
     } else
         for (;;) {
-            if ((vres_ = (char*)dalloc_try((size_t)n * GRP_BYTES))) break;
+            if ((vres_ = (char*)dalloc_try_local((size_t)n * GRP_BYTES))) break;
             if (++x >= mx) return mx;
             n = need(x) - 2LL * x;
         }
@@ -306,12 +306,12 @@ void Worker::pfs_alloc_fit(int cap, int cap0, long long keep_b) {
     // the ring proper: what fits (keep_b 0: the budget reserved it, so the first try fits), then a few smaller tries
     if (keep_b > 0 && arena_.empty()) cap0 = (int)std::min<long long>(cap0, room());
     if (!arena_.empty() && cap0 > 0) pfs_ring_ = arena_map((size_t)2 * cap0 * GRP_BYTES, false);  // [q4pp-lend] in the band
-    while (cap0 > 0 && !pfs_ring_ && !(pfs_ring_ = (char*)dalloc_try((size_t)2 * cap0 * GRP_BYTES))) cap0 = std::min<long long>(cap0 * 7 / 8, room());
+    while (cap0 > 0 && !pfs_ring_ && !(pfs_ring_ = (char*)dalloc_try_local((size_t)2 * cap0 * GRP_BYTES))) cap0 = std::min<long long>(cap0 * 7 / 8, room());
     if (cap0 < want0) cap = cap0;  // (the extension continues the ring's positions: no extension past a shorter ring)
     if (cap > cap0) {  // the extension: a bt region (expert-cache slots outside big batches)
         int nx = cap - cap0;
         if (keep_b > 0) nx = (int)std::min<long long>(nx, room());
-        while (nx > 0 && !(pfs_ext_ = (char*)dalloc_try((size_t)2 * nx * GRP_BYTES))) nx = std::min<long long>(nx * 7 / 8, room());
+        while (nx > 0 && !(pfs_ext_ = (char*)dalloc_try_local((size_t)2 * nx * GRP_BYTES))) nx = std::min<long long>(nx * 7 / 8, room());
         cap = cap0 + nx;
         if (pfs_ext_) {
             const size_t xb = (size_t)2 * nx * GRP_BYTES;
@@ -636,7 +636,10 @@ void Worker::load_deferred_groups() {
     if (dt_) dt_init();  // [disk-tier-r3] the RAM tier (seeded), the gate, the service thread
     else dt_verify_file();  // [disk-tier-r2] FLASH_DISK_VERIFY=2: this load's groups against the group file
     if (!vch_.empty()) {  // coldest chunks move first; the shared expert's last
-        std::stable_sort(vch_.begin(), vch_.end(), [](const VChunk& a, const VChunk& b) { return a.hot < b.hot; });
+        {
+            std::lock_guard<std::mutex> lk(vmm_mu_);
+            std::stable_sort(vch_.begin(), vch_.end(), [](const VChunk& a, const VChunk& b) { return a.hot < b.hot; });
+        }
         vadapt_ = true;  // (several workers on a card, mode A: moves only between pipelined prompts, vmove_begin)
         // (vready_: set by qe_create once the whole load is done, set_serving; a load-time dalloc still stops cleanly)
         if (p_.rank == 0)

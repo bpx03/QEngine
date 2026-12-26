@@ -53,24 +53,12 @@ char* Worker::vmm_groups(size_t bytes, const std::vector<double>& hot) {
         const size_t g0 = off / GRP_BYTES, g1 = std::min(hot.size(), (off + sz + GRP_BYTES - 1) / GRP_BYTES);
         double hs = 0;
         for (size_t i = g0; i < g1; i++) hs = std::max(hs, hot[i]);  // a chunk is as hot as its hottest group
-        made.push_back({(char*)(uintptr_t)(va + off), sz, (unsigned long long)h, 0, hs, false});
+        made.push_back({(char*)(uintptr_t)(va + off), sz, (unsigned long long)h, 0, hs, false, (uintptr_t)va});
     }
-    // read by this card; in mode A also by the stages of the other cards (shared expert views)
-    std::vector<CUmemAccessDesc> ad;
-    int nd = 0;
-    cudaGetDeviceCount(&nd);
-    for (int d = 0; d < nd; d++) {
-        int can = d == dev_;
-        if (!can) cudaDeviceCanAccessPeer(&can, d, dev_);
-        if (!can) continue;
-        if (!vmm_host_ok(d)) return undo();  // (a moved chunk is host memory every reader maps: all must support it, L5)
-        CUmemAccessDesc x = {};
-        x.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        x.location.id = d;
-        x.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-        ad.push_back(x);
-    }
-    if (cuMemSetAccess(va, total, ad.data(), ad.size()) != CUDA_SUCCESS) return undo();
+    // [pr97-vmm-peer] (PR #97) for this card alone: what the peers map takes room that can be smaller than the card's memory (memory_own.h).
+    // The stages of the other cards that read these groups (mode A, D3) get access in view_groups (grant_group_peer)
+    const CUmemAccessDesc me = qe_vmm::access_rw(cd);
+    if (cuMemSetAccess(va, total, &me, 1) != CUDA_SUCCESS) return undo();
     CUDA_CHECK(cudaMemsetAsync((void*)(uintptr_t)va, 0, total, st_));
     CUDA_CHECK(cudaStreamSynchronize(st_));
     wbytes_ += total;
@@ -78,10 +66,24 @@ char* Worker::vmm_groups(size_t bytes, const std::vector<double>& hot) {
     {  // [q4-i59] its mappings (the chunks; their handles stay in vch_)
         std::vector<size_t> segs;
         for (auto& c : made) segs.push_back(c.bytes);
-        vmm_ranges_.push_back({(uintptr_t)va, segs});
+        vmm_note((uintptr_t)va, std::move(segs));
+        std::lock_guard<std::mutex> lk(vmm_mu_);
+        vch_.insert(vch_.end(), made.begin(), made.end());
     }
-    vch_.insert(vch_.end(), made.begin(), made.end());
     return (char*)(uintptr_t)va;
+}
+
+bool Worker::grant_group_peer(int peer, const char* groups) const {
+    const uintptr_t a = (uintptr_t)groups;
+    if (!groups || peer == dev_) return true;
+    std::lock_guard<std::mutex> lk(vmm_mu_);  // (never beside a move: vram_move maps the chunks again under it)
+    auto it = std::find_if(vmm_ranges_.begin(), vmm_ranges_.end(), [&](const auto& r) { return r.first == a; });
+    if (it == vmm_ranges_.end()) return true;  // (cudaMalloc: every card with peer access reads it)
+    // (a moved chunk is host memory every reader maps: all must support it, L5)
+    if (std::any_of(vch_.begin(), vch_.end(), [&](const VChunk& c) { return c.base == a; }) && !vmm_host_ok(peer)) return false;
+    size_t n = 0;
+    for (size_t s : it->second) n += s;
+    return grants_.grant(a, n, peer);
 }
 
 void Worker::set_serving() {
@@ -155,21 +157,7 @@ size_t Worker::vram_move(bool to_host, size_t want) {
         if (cuMemAddressReserve(&v, vtmp_bytes, 0, 0, 0) != CUDA_SUCCESS) { vtmp_bytes = 0; (void)cudaGetLastError(); return 0; }
         vtmp = (unsigned long long)v;
     }
-    CUmemAccessDesc me = {};
-    me.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    me.location.id = cd;
-    me.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    std::vector<CUmemAccessDesc> all;
-    int nd = 0;
-    cudaGetDeviceCount(&nd);
-    for (int d = 0; d < nd; d++) {
-        int can = d == dev;
-        if (!can) cudaDeviceCanAccessPeer(&can, d, dev);
-        if (!can) continue;
-        CUmemAccessDesc x = me;
-        x.location.id = d;
-        all.push_back(x);
-    }
+    const CUmemAccessDesc me = qe_vmm::access_rw(cd);
     QeWdSlow slow;  // (driver calls that may take a while: the peers' watchdogs wait instead of trapping)
     std::vector<unsigned long long> nh;
     size_t off = 0;
@@ -199,8 +187,10 @@ size_t Worker::vram_move(bool to_host, size_t want) {
     vram_quiesce();
     size_t moved = 0;
     off = 0;
+    std::unique_lock<std::mutex> vlk(vmm_mu_);  // [pr97-vmm-peer] (no grant while a chunk is unmapped)
     for (size_t j = 0; j < nh.size(); j++) {
         auto& c = vch[pick[j]];
+        const std::vector<CUmemAccessDesc> all = grants_.access(c.base, cd);  // this card and the cards whose stages read the layer
         const CUdeviceptr va = (CUdeviceptr)(uintptr_t)c.va;
         CHECK(cuMemUnmap(va, c.bytes) == CUDA_SUCCESS, "flash: VRAM move: unmap failed");
         CHECK(cuMemMap(va, c.bytes, 0, (CUmemGenericAllocationHandle)nh[j], 0) == CUDA_SUCCESS, "flash: VRAM move: map failed");
@@ -213,6 +203,7 @@ size_t Worker::vram_move(bool to_host, size_t want) {
         moved += c.bytes;
         off += c.bytes;
     }
+    vlk.unlock();
     vmove_end();
     return moved;
 }

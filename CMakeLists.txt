@@ -458,6 +458,14 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/vmm_range_unit.cpp AND NOT WIN32)
   set_tests_properties(vmm_range_unit PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
+# [pr97-vmm-peer] (PR #97) memory of one card alone and access for single peers (src/common/memory_own.h) over a driver in the test: no card, no
+# CUDA library. Not on Windows (the CUDA headers import their functions there)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/vmm_own_unit.cpp AND NOT WIN32)
+  add_executable(vmm_own_unit tests/vmm_own_unit.cpp)
+  target_include_directories(vmm_own_unit PRIVATE src ${CUDAToolkit_INCLUDE_DIRS})
+  add_test(NAME vmm_own_unit COMMAND vmm_own_unit)
+endif()
+
 # (issue #157) the QSA partial combine k_qsa_comb2_ll with 2..8 ranks on one card (exchange arrays raised to 8 ranks
 # by QE_XCHG_RANKS, this target only); exit 77 = skipped without a CUDA card. Not on Windows (no QFN tests there)
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/xchg_ranks_unit.cu AND NOT WIN32)

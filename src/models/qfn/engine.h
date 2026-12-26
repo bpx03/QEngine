@@ -5,6 +5,7 @@
 // residual 4 x 2560 replicated in fp32.
 #include "../../common/memory_others.h"
 #include "../../common/memory_vmm.h"
+#include "../../common/memory_own.h"
 #include <string>
 #include <vector>
 #include <array>
@@ -842,6 +843,9 @@ public:
     double lend_line_frac() const { return lend_arr_ ? (double)lend_off_ / (double)(lend_off_ + lend_arr_ + al_arr_) : 1.0; }
     bool views() const { return !vtp_.empty(); }
     const Layer* layer_ptr(int li) const { return li == LAYERS ? &mtp_ : &L_[li]; }
+    // [pr97-vmm-peer] card `peer` may read this worker's resident groups at `groups` (a layer's L.groups, mapped for its own card until a stage
+    // needs them); false: the driver refuses, or a chunk moved to host memory would not be readable there (view_groups: a host copy)
+    bool grant_group_peer(int peer, const char* groups) const;
     void set_pp_rx(bool on) { pp_rx_want_ = on; }  // before alloc_state: P2P receive buffers (2 x the batch rows)
     void* pp_rx(int par) const { return pp_rx_[par & 1]; }
     int pp_rx_rows() const { return pp_rx_rows_; }
@@ -1625,11 +1629,23 @@ private:
     void* dalloc(size_t bytes);
     void dalloc_oom(size_t bytes);   // dalloc's out-of-memory stop (message, then throw / exit 3 at load)
     void* dalloc_try(size_t bytes);  // as dalloc, but nullptr when the card is out of memory (an optional buffer)
+    // [pr97-vmm-peer] (PR #97) for buffers that no other card reads or writes (weights, expert slots and rings; never K / V, state or exchange
+    // buffers): where cudaMalloc fails, memory mapped for this card alone (memory_own.h OwnBuf). FLASH_VMM_FALLBACK=0: off
+    void* dalloc_local(size_t bytes);
+    void* dalloc_try_local(size_t bytes);
+    void* dalloc_impl(size_t bytes, bool local);
+    void* dalloc_try_impl(size_t bytes, bool local);
+    void dfree_buf(void* p);  // frees a dalloc* buffer of either kind (the caller takes it out of allocs_ / wbytes_)
+    void vmm_note(uintptr_t base, std::vector<size_t> segs);  // a range into vmm_ranges_
     // VRAM taken by other processes while serving (vram_*, engine.cu; club-3090 #1918): the resident expert groups
     // (L.groups) live in VMM chunks that move to host-pinned VMM memory at the same address when the card's free memory
     // falls below FLASH_VRAM_LOW_MB (kernels, gmap tables and captured graphs keep their addresses and read those
     // groups zero-copy, as cold groups) and come back when it stays above the target. FLASH_VRAM_ADAPT=0: off
-    struct VChunk { char* va; size_t bytes; unsigned long long hdev, hhost; double hot; bool host; };
+    struct VChunk { char* va; size_t bytes; unsigned long long hdev, hhost; double hot; bool host; uintptr_t base; };  // base: its range (L.groups)
+    // [pr97-vmm-peer] vmm_ranges_, vch_ and grants_: written by this worker, read by grant_group_peer from a stage's thread
+    mutable std::mutex vmm_mu_;
+    mutable qe_vmm::Grants grants_;      // the cards that read a layer's groups (shared expert views)
+    bool own_logged_ = false;            // (the fallback's line, once)
     std::vector<VChunk> vch_;            // every layer's chunks; coldest first once the load is done
     bool vadapt_ = false;                // chunks exist and the moves are allowed (one worker per card)
     bool vready_ = false;                // serving: the check runs, a failed serving-time dalloc reclaims and retries
