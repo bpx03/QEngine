@@ -737,7 +737,7 @@ int qe_archive_more(void* p, long long budget) {
     if (qe_hostmem::deficit() || qe_memp::holding()) return 2;  // (or host memory pressure: memory_pressure.h stage >= 1)
     for (int s = 0; s < (int)e->sl.size(); s++) {
         Slot& q = e->sl[s];
-        if (!q.conv || q.synced || q.active) continue;
+        if (!q.conv || q.synced || q.active || e->arch_skip(q)) continue;
         if (s == e->cs) e->drain();
         const int hn = q.hist.size();
         if (q.conv->kv_n < hn) {

@@ -347,4 +347,12 @@ bool ck_usable(const C& c, const S& s, int M, bool resident) {
     return s.pos <= M && (resident || c.kv_n >= s.pos);
 }
 
+// FLASH_ARCHIVE_MIN_TOKENS (> 0): skip archiving idle conversations whose tail past their
+// pinned system prefix is shorter than this (paused / parked ones are never skipped; pinned prefixes in
+// FLASH_PREFIX_GB stay independent).
+inline bool skip_archive(int min_tokens, int tokens, int pin_tokens, bool paused, bool parked) {
+    const int tail = tokens > pin_tokens ? tokens - pin_tokens : 0;
+    return min_tokens > 0 && !paused && !parked && tail < min_tokens;
+}
+
 }  // namespace kve

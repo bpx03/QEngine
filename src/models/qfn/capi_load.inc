@@ -1584,6 +1584,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         e->batch_api = env_int("FLASH_BATCH", 1);
         e->max_pf = e->batch_api ? std::max(1, std::min(Worker::PFSEG_MAX, env_int("FLASH_MAX_PREFILLS", 8))) : 1;
         const bool pin = env_int("FLASH_ARCHIVE_PINNED", 1);
+        e->archive_min = std::max(0, env_int("FLASH_ARCHIVE_MIN_TOKENS", 0));
         // pinned system prefixes: their own host budget next to the archive's (0: off)
         const double pgb = e->pref_gb();  // (host-RAM plan; default 8, FLASH_PREFIX_GB wins)
         e->pin_budget = e->budget && pgb > 0 ? (size_t)(pgb * 1e9) : 0;
@@ -1619,9 +1620,11 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
                         "can differ from an uncached one; end states and parked replies stay exact\n", s16 ? "with fp16 state" : "", s16 && rows ? " and " : "",
                         rows ? "without the drafter's context" : "");
         }
-        fprintf(stderr, "[qflash] %zu sequence slots over a pool of %d periods; archive: %.1f GB host budget%s, checkpoints every %d tokens, "
+        char amin_s[48] = "";
+        if (e->archive_min > 0) snprintf(amin_s, sizeof amin_s, ", min %d tokens", e->archive_min);
+        fprintf(stderr, "[qflash] %zu sequence slots over a pool of %d periods; archive: %.1f GB host budget%s%s, checkpoints every %d tokens, "
                 "pinned system prefixes %.1f GB\n", e->sl.size(), e->np, e->budget / 1e9, pin ? " (pinning in the background)" : " (pageable)",
-                e->ckpt_every, e->pin_budget / 1e9);
+                amin_s, e->ckpt_every, e->pin_budget / 1e9);
         if (e->batch_api && e->sl.size() > 1)  // [dyn-slots-r1]
             fprintf(stderr, "[qflash] dynamic slots: max %zu, %d claimed at start%s\n", e->sl.size(), e->claimed_n(),
                     env_int("FLASH_DYN_SLOTS", 1) == 0 ? " (FLASH_DYN_SLOTS=0: a new conversation takes a fresh slot first, as 2.0)"
