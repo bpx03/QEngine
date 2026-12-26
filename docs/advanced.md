@@ -472,7 +472,10 @@ With `--vision 1` (the Qwen3.8 models):
 | `QE_VISION_RETRY_S` | `60` | Seconds between retries of an encoder that failed on the GPU. A CUDA error or out-of-memory in the encoder first frees its memory, has the engine lend room and retries once (one `vision: encoder CUDA error` log line). Only if that fails too is the encoder marked unavailable: image requests get HTTP 503 while text is served as usual, `/health` says `degraded` with `vision: broken`, and the encoder is tried again at most this often. |
 
 `--vision-device` picks the GPU of the encoder (default: the last one), `--max-image-pixels` the largest image
-(default 4.2 MPix = 4,096 image tokens; larger images are downscaled).
+(default 4.2 MPix = 4,096 image tokens; larger images are downscaled). `--min-image-pixels` (Qwen models; default: the
+checkpoint's own minimum, 65,536) scales smaller images up to that area before they are encoded, for screenshots whose
+details are too small to be read: `--min-image-pixels 2359296` turns a 963 x 547 screenshot from 510 image tokens into
+2,368. It never goes past `--max-image-pixels`; `/api/stats` counts the enlarged images in `vision.floored`.
 
 How it works on Flash-Next: the same 27-block vision tower as the 27B, fp16 matrix products with an fp32 residual
 stream. The block weights stay in pinned host memory (~0.8 GB) and are copied to the GPU block by block while the

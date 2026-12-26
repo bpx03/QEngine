@@ -384,6 +384,9 @@ def parse_args(argv=None):
     ap.add_argument("--vision-device", default="", help="torch device of the encoder (default: last GPU)")
     ap.add_argument("--max-image-pixels", type=int, default=4 * 1024 * 1024,
                     help="larger images are downscaled (1 token per 32x32 pixels)")
+    ap.add_argument("--min-image-pixels", type=int, default=None,
+                    help="smaller images are upscaled to this area floor (default: pack preprocessor "
+                         "value; clamped to --max-image-pixels)")
     ap.add_argument("--prefill-chunk", type=int, default=None,
                     help="prompt chunk (tokens) between decode bursts of the running sequences "
                          "(0: a prompt is prefilled at once, the others wait; default 2048, Flash-Next with passes bound "
@@ -522,6 +525,8 @@ def parse_args(argv=None):
     # (argparse also takes an unambiguous abbreviation: --max-c, --max-ct; review shared_server L9)
     args.max_ctx_given = any((lambda k: k.startswith("--max-c") and "--max-ctx".startswith(k))(x.split("=", 1)[0])
                              for x in (argv or sys.argv[1:]))
+    if args.min_image_pixels is not None and args.min_image_pixels < 0:
+        ap.error(f"--min-image-pixels {args.min_image_pixels}: must be >= 0 (0 disables upscaling)")
     if args.loop_guard_turns is not None and args.loop_guard_turns > 0 and not 2 <= args.loop_guard_turns <= loop_guard.WINDOW:
         # 1 flags every reply with a call (a reply that repeats nothing is a stretch of one), above the window nothing
         # ever fires (review 2 L7). The flag is refused; the env value warns and keeps the default (as qe_env does)

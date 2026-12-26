@@ -38,7 +38,7 @@ class VisionEncoder:
     broken_at = None  # time of the last failed recovery: the encoder is unavailable until a retry succeeds
     retry_s = 60.0  # QE_VISION_RETRY_S: a broken encoder is tried again at most this often (a request or the /health probe)
 
-    def __init__(self, model_dir, device="cuda:0", max_pixels=4 * 1024 * 1024, res32=None):
+    def __init__(self, model_dir, device="cuda:0", max_pixels=4 * 1024 * 1024, res32=None, min_pixels=None):
         cfg = json.load(open(os.path.join(model_dir, "config.json")))
         v = cfg["vision_config"]
         self.cfg = cfg
@@ -76,6 +76,11 @@ class VisionEncoder:
         self.std = np.array(pp["image_std"], np.float32)
         self.min_pixels = pp["size"]["shortest_edge"]
         self.max_pixels = min(pp["size"]["longest_edge"], max_pixels)
+        # [vision-floor] CLI override for the upscale floor; clamped to the cap so a min>max stamp
+        # cannot upscale past it (smart_resize checks the cap branch first).
+        if min_pixels is not None:
+            self.min_pixels = min(int(min_pixels), self.max_pixels)
+        self.n_floored = 0  # [vision-floor] images upscaled to the floor so far (/api/stats vision.floored)
         rp = (v.get("rope_parameters") or {})
         theta = rp.get("rope_theta", 10000.0)
         hd = self.dim // self.heads
@@ -181,8 +186,12 @@ class VisionEncoder:
             beta = math.sqrt(h * w / self.max_pixels)
             hb, wb = max(f, math.floor(h / beta / f) * f), max(f, math.floor(w / beta / f) * f)
         elif hb * wb < self.min_pixels:
+            self.n_floored += 1  # [vision-floor] this image upscales to the floor: counted in /api/stats
             beta = math.sqrt(self.min_pixels / (h * w))
             hb, wb = math.ceil(h * beta / f) * f, math.ceil(w * beta / f) * f
+            if hb * wb > self.max_pixels:  # [vision-floor] the cap is the hard limit: when the floor's patch
+                # rounding (ceil) would pass it, round down instead — a slightly smaller upscale beats a cap breach
+                hb, wb = max(f, math.floor(h * beta / f) * f), max(f, math.floor(w * beta / f) * f)
         return hb, wb
 
     def preprocess(self, img):

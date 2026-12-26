@@ -462,6 +462,7 @@ FLAGS = {
                    when=lambda v, a: bool(v)),
     "vision_device": Knob(QWEN | {DSV4, M5}, note="no image input", notes={GL: "the engine runs the vision tower on its own cards"}),
     "max_image_pixels": Knob(QWEN | {M5, GL}, note="no image input"),
+    "min_image_pixels": Knob(QWEN, note="no floor for small images on this model"),
     "mtp_k": Knob(ALL - {DSV4, GPTOSS, INK, GL}, note="the engine ignores the draft count: DSV4's and Inkling's DSpark drafters plan their own, gpt-oss drafts by prompt lookup (GPTOSS_LOOKUP)",
                   notes={GL: "the DFlash2 drafter plans its own"}),
     "mtp_file": Knob({Q27}, note="the engine loads its own MTP head (Flash-Next: mtp*.safetensors in the model directory)"),

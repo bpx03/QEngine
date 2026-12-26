@@ -265,8 +265,9 @@ class Generator:
                 from features.vision import VisionEncoder
             dev = args.vision_device or ("cuda:0" if prof.is_dsv4 else f"cuda:{len(args.devices.split(',')) - 1}")
             t0 = time.time()
+            floor = {} if prof.is_dsv4 or prof.is_mistral5 else {"min_pixels": args.min_image_pixels}  # (the Qwen encoder only)
             try:
-                self.vision = VisionEncoder(args.model, dev, args.max_image_pixels)
+                self.vision = VisionEncoder(args.model, dev, args.max_image_pixels, **floor)
             except FileNotFoundError as ex:  # DeepSeek: its image weights are a file of their own
                 from engine import EngineRefused
                 raise EngineRefused(f"--vision 1: {ex}") from None
@@ -275,8 +276,10 @@ class Generator:
                 os.environ["DSV4_IMAGES"] = self.vision.path
             elif hasattr(self.vision, "most_bytes") and self.vision.cuda:  # Mistral 5 on four small cards keeps this free (state.cuh)
                 os.environ["M5_VISION_ROOM"] = f"{self.vision.dev.index or 0}:{self.vision.room_bytes()}"
+            floor_s = (f", floor {self.vision.min_pixels / 1e6:.2f} MPix"
+                       if floor.get("min_pixels") is not None else "")
             print(f"vision encoder on {dev} in {time.time() - t0:.1f}s "
-                  f"(max {args.max_image_pixels / 1e6:.1f} MPix per image)", flush=True)
+                  f"(max {args.max_image_pixels / 1e6:.1f} MPix per image{floor_s})", flush=True)
         if prof.defaults.get("adapter"):  # [shared-srv] an engine with its own Python adapter (DSV4: server/dsv4_engine.py)
             import importlib
             mod, cls = prof.defaults["adapter"].split(":")
@@ -596,6 +599,7 @@ class Generator:
             return {}
         h = dict(self.vision._health())
         h["mode"] = "on demand" if getattr(self.vision, "ondemand", False) else "resident"
+        h["floored"] = getattr(self.vision, "n_floored", 0)  # [vision-floor] images upscaled to the floor (review point 2)
         return h
 
     def _on_engine_exit(self, reason):
