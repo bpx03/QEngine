@@ -203,6 +203,7 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
             fprintf(stderr, "%s\n", hb::line(in, o).c_str());
             if (!(a && *a)) arch_gib = o.archive / 1073741824.;
         }
+        h->archive_min = std::max(0, env_int("M5_ARCHIVE_MIN_TOKENS", 0));   // conversations with fewer tokens behind their shared system prompt are not kept: many short requests do not push out the long ones (0: all are kept)
         h->ar = std::make_unique<Archive>(arch_gib);
         HostMem::get().ready({{h->e->kv_bytes(), 8}, {h->e->state_bytes(), 4}});   // memory for two turns that end together, 0.27 GB: a turn writes one or two pages of rows and two states
         if (const char* w = getenv("M5_LOOP_LOG")) h->loop_log = atoi(w) != 0;   // 1: where the worker's time went, a line at the end of every request (capi_srv.h LoopStat)

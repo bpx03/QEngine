@@ -341,6 +341,7 @@ size_t Handle::new_bytes(const Slot& x, int n) const { return e->kv_bytes() / KV
 // The state after the rows so far, by a copy in other pages of the pool, so that the conversation goes on at once. Left out where the pool or the host has no room
 void Handle::keep(Slot& x, Saved::Kind kind) {
     const int at = e->next_pos(x.id);
+    if (kind != Saved::system && too_short(x, at)) return;
     const bool own = kind == Saved::system || (kind == Saved::prompt && at - x.reused >= OWN_ENTRY);
     if (!ar->on() || at < 32 || !ar->fits(e->state_bytes() + (own ? new_bytes(x, at) : 0))) return;
     Job j, rows;                                           // the state, whose pages go back when it is copied; then the K/V rows of an entry of its own
@@ -462,7 +463,9 @@ void Handle::finish(Slot& x) {
         if (x.fault.find("NaN or Inf") != std::string::npos) ar->drop_all(c, x.system);
         else if (++c->failed > 1) ar->drop(c);             // another fault, as a graph that could not be made, says nothing about the rows: once it may stay
     }
-    if (good && ar->on() && n >= 32 && n > x.reused && e->alive(x.id)) {
+    const bool save = good && ar->on() && n >= 32 && n > x.reused && e->alive(x.id), brief = save && too_short(x, n);
+    if (brief && getenv("M5_CACHE_LOG")) fprintf(stderr, "mistral5: slot %d: %d tokens, %d of them its system prompt: not kept (M5_ARCHIVE_MIN_TOKENS=%d)\n", x.id, n, std::min(n, x.system), archive_min);
+    if (save && !brief) {
         const bool exact = x.state == Slot::prompt || (x.ended && x.q.empty());   // else the engine is ahead of the text that the client has, and a state before it is needed
         if (exact) std::erase_if(x.saved, [&](const Saved& q) { return q.kind == Saved::reply && q.pos != x.reused; });   // (thin_states)
         const bool last = x.saved.empty() || (exact && x.saved.back().pos < n);   // the state as it is now, too

@@ -133,6 +133,8 @@ struct Handle {
     std::thread th;
     KvPool pool;                       // under mu
     std::unique_ptr<Archive> ar;
+    int archive_min = 0;               // M5_ARCHIVE_MIN_TOKENS
+    bool too_short(const Slot& x, int n) const { return skip_archive(archive_min, n, x.system >= CK_MIN ? x.system : 0); }   // the system part has an entry of its own from CK_MIN on
     std::deque<Warm> warm; bool keep_warm = true; long long warm_hits = 0, warm_out = 0;   // under mu; the least recently used first. M5_WARM=0: off
     bool cool();                       // the pages of one of them back to the pool: false: none can go now (under mu)
     // the pages in which a request goes on behind the first `rows` of c: its own; else those of a short side request that went on in them and has ended: all but its last pages still

@@ -30,6 +30,9 @@
 
 namespace m5 {
 
+// M5_ARCHIVE_MIN_TOKENS: a conversation whose part behind the shared system prompt is shorter than this is not kept (0: every one is)
+inline bool skip_archive(int min_tokens, int tokens, int sys_tokens) { return min_tokens > 0 && std::max(0, tokens - sys_tokens) < min_tokens; }
+
 // Host memory of the archive. Rules
 // - 4 KB pages, never MADV_HUGEPAGE. When the host has no free blocks of 2 MB left (a page cache that fills the memory: every day) the kernel compacts memory inside every first write to such a page: saving 45 MB
 //   took 50 to 800 ms instead of 3 to 10, and the next turn of the conversation waits for it. Copies are as fast with 4 KB pages; only the first write costs more, about 8 ms for the 80 MB of a turn

@@ -770,6 +770,8 @@ static void archive() {
     chk((prompt_stops(90000, 0, 0, 5000) == std::vector<int>{4992}), "archive: stop where a known conversation is left");
     std::vector<Saved> st; for (int i = 1; i <= 20; i++) st.push_back({i, (Saved::Kind)(i == 1 ? 0 : 1 + i % 3), nullptr});
     thin_states(st); chk(st.size() == 1 + CK_PARTS + CK_PROMPTS + CK_REPLY && st[0].pos == 1 && st.back().pos == 20, "archive: states that stay");
+    chk(!skip_archive(0, 100, 0) && skip_archive(4096, 1500, 0) && !skip_archive(4096, 4096, 0), "archive: least tokens, no system prompt");
+    chk(skip_archive(4096, 4695, 600) && !skip_archive(4096, 4696, 600) && skip_archive(4096, 500, 600), "archive: least tokens count behind the system prompt");
     part("archive");
 }
 
