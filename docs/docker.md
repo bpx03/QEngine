@@ -20,7 +20,10 @@ docker run -d --name qengine --restart unless-stopped --gpus all --ipc=host --ul
 
 - Without `QE_MODEL` the container serves `/app/models/Qwen3.8-27B-INT4`.
 - The API listens on 127.0.0.1 only, as the source start does. To reach it from other machines, publish it as
-  `-p 8080:8080` (all interfaces) and put a firewall or an authenticating proxy in front: the server has no API keys.
+  `-p 8080:8080` (all interfaces) and set `-e QE_API_KEY=<secret>` (clients send `Authorization: Bearer <secret>` or
+  `x-api-key: <secret>`), or put a firewall or an authenticating proxy in front. The monitoring port (`9393`) is not
+  protected by `QE_API_KEY` and includes `POST /api/reset`, so publish it on loopback only
+  (`-p 127.0.0.1:9393:9393`) or turn it off (`-e QE_METRICS_PORT=0`).
 - `--restart unless-stopped` matters: after a stalled GPU the server exits with code 75 and relies on a restart (see
   [Failure handling](api.md#serving-behaviour)).
 - The image has its own init (tini), so the server is not PID 1: `docker stop` ends it cleanly, its exit code is the
@@ -106,9 +109,13 @@ Earlier releases stay available under their version tags. Each tag below also ex
 from this checkout (it does not pull `ghcr.io/bpx03/qengine`) and serves the 27B; for Flash-Next add
 `QE_MODEL: /app/models/Qwen3.8-Flash-Next-QE-INT4` under `environment:`. It passes `QE_GPUS` and `QE_DEVICES`
 from your shell (`QE_DEVICES=0,2 docker compose up -d`); with neither set it uses every GPU, as `docker run` does.
+It also passes `QE_API_KEY` from your shell (empty or unset: off): `QE_API_KEY=<secret> QE_MODELS_DIR=/path/to/models docker compose up -d`
+requires `Authorization: Bearer <secret>` or `x-api-key: <secret>` on the API.
 Unlike the `docker run` line above, it publishes the API on **all interfaces** (`QE_HOST_PORT`, default 8080) and the monitoring on 127.0.0.1
-(`QE_METRICS_HOST_PORT`, 9393). The server has no API keys, so anyone who can reach that port can use it: set
-`QE_HOST_PORT=127.0.0.1:8080` to keep it on this machine, or put it behind a firewall or an authenticating proxy.
+(`QE_METRICS_HOST_PORT`, 9393). Anyone who can reach the API port without a key can use it, so set
+`QE_API_KEY=<secret>`, `QE_HOST_PORT=127.0.0.1:8080` to keep it on this machine, or put it behind a firewall or an
+authenticating proxy. The monitoring port is not protected by `QE_API_KEY` and includes `POST /api/reset`;
+`docker-compose.yml` binds it to `127.0.0.1` only (`QE_METRICS_HOST_PORT`, default `9393`).
 `QE_VISION_BUILD=0` builds the image without PyTorch, `QE_REVISION` sets the build hash.
 
 ## Building the image

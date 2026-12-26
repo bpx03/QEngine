@@ -405,7 +405,7 @@
                  q.conv && q.conv->steer >= 0 ? "on" : "off");
         std::string env;
         for (char** v = environ; v && *v; v++)
-            if (!strncmp(*v, "FLASH_", 6) || !strncmp(*v, "QE_", 3)) env += std::string(" ") + *v;
+            if ((!strncmp(*v, "FLASH_", 6) || !strncmp(*v, "QE_", 3)) && strncmp(*v, "QE_API_KEY=", 11)) env += std::string(" ") + *v;
         // the settings decided at start (variables since issue #11, no longer in the environment): a repro from this
         // line needs them too (fix_11_env_race review L3)
         char dec[160];

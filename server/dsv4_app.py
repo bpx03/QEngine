@@ -529,10 +529,12 @@ class StopMatch:
 
 
 def build_app(s):
+    from api_key import add_auth
     from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse, StreamingResponse
     from core.request import json_body, request_shape_error
     app = FastAPI()
+    add_auth(app)
     name = s.a.served_name
 
     @app.get("/health")
@@ -698,6 +700,11 @@ def main(argv, version_info=None):
     ap.add_argument("--temperature", type=float, default=None)
     ap.add_argument("--top-p", type=float, default=None)
     a, _unknown = ap.parse_known_args(argv)
+    from api_key import api_key
+    try:
+        api_key()
+    except ValueError as ex:
+        sys.exit(f"QEngine: {ex}")
     s = Server(a, version_info)
     import uvicorn
     from qe_env import ready_line

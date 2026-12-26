@@ -385,7 +385,7 @@ Model names, llama-swap and more: [Clients](docs/clients.md).
 
 - <a id="monitoring"></a>**Dashboard:** `http://127.0.0.1:9393` shows speed, conversations and the use of the cards. Prometheus metrics are at `/metrics` on the same port.
 - <a id="access-from-other-computers"></a>**From other computers:** add `--host 0.0.0.0` (with Docker, `-p 8080:8080` instead of `-p 127.0.0.1:8080:8080`). They then use `http://ADDRESS:8080/v1`, where `ADDRESS` is what `hostname -I` prints on the
-  server. The server does not check API keys, so do this only in a network you trust, or put an authenticating proxy in front.
+  server. By default the server does not check API keys: set [`QE_API_KEY`](docs/advanced.md#common-settings), use this only in a network you trust, or put an authenticating proxy in front.
 - <a id="image-input"></a>**Images:** `--vision 1` on the three Qwen models, Mistral 5 Nano and DeepSeek-V4.1-Flash; Muse Glimmer 1.5 reads images and videos without it. How to send them: [API](docs/api.md#images). With Docker, all but Muse
   Glimmer 1.5 need the image `ghcr.io/bpx03/qengine:vision`.
 - <a id="long-context"></a>**Up to 1M tokens in one conversation:** `--max-ctx 1M` works on Qwen4-35B-A3B (two cards), Muse Glimmer 1.5 (one), Mistral 5 Nano (one to three), DeepSeek-V4.1-Flash (three), Qwen3.8-27B (three) and
