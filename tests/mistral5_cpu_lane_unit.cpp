@@ -362,6 +362,11 @@ int main(int argc, char** argv) {
             verdict(ok, "a list of calls with `first` runs in front of one that waits, its parts in order");
         }
     }
+    {   // the pool leaves half of the processors to the threads that write the reply (before: all but four, at most 32: 16 of 20)
+        bool ok = pool_threads(20) == 10 && pool_threads(48) == 16 && pool_threads(1) == 1;
+        for (int n = 1; n <= 256; n++) ok &= pool_threads(n) >= 1 && pool_threads(n) <= 16 && (n < 2 || 2 * pool_threads(n) <= n);
+        verdict(ok, "threads of the pool on 1 to 256 processors: at least one, at most half of them and 16");
+    }
     if (!forms) printf("       no vector form on this CPU or in this build: only the scalar form was tested\n");
     printf("%d of %d ok\n", runs - bad, runs);
     return bad != 0;

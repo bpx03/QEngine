@@ -63,7 +63,7 @@ void Engine::Impl::lane_pool() {
     if (xlane) return;
     lane::Cfg c;
     const int cores = lane_cpus();                        // (what this process may use: state.cuh)
-    c.workers = std::clamp(env_int("M5_LANE_WORKERS", 32), 0, std::max(cores - 4, 0));   // threads of the processor lane (32, measured best on 24 cores: 604 tokens 568 / 367 / 300 ms with 8 / 20 / 32; at most the cores less 4; 0: the thread that issues the prompt computes alone)
+    c.workers = std::clamp(env_int("M5_LANE_WORKERS", lane::pool_threads(cores)), 0, std::max(cores - 4, 0));   // threads of the processor lane; unset: half of the processors, at most 16; 0: the thread that issues the work computes alone
     c.spins = env_int("M5_LANE_SPINS", 200000);   // empty looks of a lane's worker at its queue before it sleeps (200000: awake across the blocks of a chunk, asleep between prompts)
     xlane = std::make_shared<lane::Lane>(c);
     fprintf(stderr, "mistral5: the processor lane: %d workers, %s\n", c.workers, lane::form_name(xlane->form()));

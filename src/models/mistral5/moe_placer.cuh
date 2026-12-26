@@ -253,7 +253,7 @@ void Engine::Impl::placer_start() {
             CU(cudaStreamCreate(&p.s2)); CU(cudaEventCreateWithFlags(&p.ev, cudaEventDisableTiming));
             CU(cudaMallocHost(&p.res, sizeof(float) * Placer::RES_RING * lstep::Batch::MAXU * LAT));
             p.works = std::vector<lstep::Work>(lstep::Batch::MAXU), p.batch.w = p.works.data();   // (a Work is not copied: no resize)
-            p.form = lstep::form_best(), p.workers = std::clamp(std::min(env_int("M5_LANE_WORKERS", 32), lane_cpus() / 2), 1, 16);   // (review M2: half of the processors this process may use: the reply's own threads and the card's need the others)   // the parts are cut for so many of the pool's workers (16: more parts than cores gain nothing, the sums wait for memory)
+            p.form = lstep::form_best(), p.workers = std::clamp(env_int("M5_LANE_WORKERS", lane::pool_threads(lane_cpus())), 1, std::clamp(lane_cpus() / 2, 1, 16));   // the parts are cut for so many (16: more parts than cores gain nothing, the sums wait for memory)
             for (const Block& b : blocks) if (b.ffn == 'E') p.arm.push_back(b.mqa ? lstep::MQA : lstep::GDP);
             while ((int)p.arm.size() < p.layers) p.arm.push_back(lstep::MQA);
         } else fprintf(stderr, "mistral5: M5_LANE_STEP is off: it needs the host's access to the homes of the routed experts (see the line of the load) and at least one slot\n");

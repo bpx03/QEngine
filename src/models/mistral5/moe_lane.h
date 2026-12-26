@@ -100,6 +100,9 @@ private:
     struct Impl;
     Impl* p;
 };
+// The pool's threads for a process that may use `cpus` processors: half of them, at most 16. They spin while a reply is written, and the threads that write it and drive the card need the rest (discussion
+// #164). One RTX 3090, code / prose tok/s with 16 of 20 processors (AVX2) 92 / 76, with 10 119 / 120; with 32 of 48 (AVX-512) 153 / 139, with 16 158 / 145, and a prompt of 521 tokens 296 -> 313 ms
+inline int pool_threads(int cpus) { return cpus / 2 < 1 ? 1 : cpus / 2 > 16 ? 16 : cpus / 2; }
 bool form_has(Form f);                                     // this build and this CPU can run it
 Form form_best();                                          // chosen once: M5_LANE_FORM if it names a form that can run, else the widest one
 const char* form_name(Form f);

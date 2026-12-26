@@ -271,8 +271,9 @@ struct Engine::Impl {
         }();
         return v;
     }
-    // The lane of a step: on where the prompts' lane is and the process has 16 processors or more (half of them compute its parts while a reply is written); M5_LANE_STEP=0: off
-    static int lane_step_env() { static const int v = env_int("M5_LANE_STEP", LANE_DEF && lane_cpus() >= 16 ? 1 : 0); return v; }
+    // The lane of a step: on where the prompts' lane is and the process has 16 processors or more with AVX-512, 20 with AVX2 (8 cores, 16 threads, tok/s with it / without, code: 144 / 113 and
+    // 102 / 114); M5_LANE_STEP=0: off
+    static int lane_step_env() { static const int v = env_int("M5_LANE_STEP", LANE_DEF && lane_cpus() >= (lstep::form_best() == lstep::AVX512 ? 16 : 20) ? 1 : 0); return v; }
     static bool lane_step_wanted() { static const bool v = XTAB && ng_pick(true, false, false, false) && lane_step_env() && env_int("M5_SWAP", SWAP_DEF) && !env_int("M5_XALIAS", 0); return v; }
     void lane_pool();                 // makes xlane if it is not there (prefill_lane.cuh)
     // The card's own activation act2 (kernels/step_gemv.cuh: its tanhf) of n floats, for the lane of a step: asked of the sum of the ten of `layer`, which stands at its wait for the second

@@ -100,7 +100,8 @@ QEngine/server/run.sh 8080 --model "$PWD/models/Mistral-5-Nano"
 - **Images** with `--vision 1` (below).
 
 [Steering vectors](../advanced.md#activation-steering) work since 2.6.2, in `add` and `project` mode, on two and three
-cards, and since 2.7 on one card too. Writing is about 3 % slower for a conversation with a vector and unchanged for one without. Load your own with `QE_STEER`,
+cards, and since 2.7 on one card too. Writing is about 3 % slower for a conversation with a vector and unchanged for one without. Without GPU P2P 2.7.0 lost
+about a third in `project` mode; `main` since December 26, 2026 loses 5 to 6 %. Load your own with `QE_STEER`,
 or the published refusal direction that I tested: [download and command](../../vectors/README.md#mistral5_refusal-mistral-5-nano-since-262).
 
 Not supported: the disk cache (`--disk-cache`).
@@ -126,8 +127,10 @@ computes it.
   and the archive come on top. With less memory the server keeps fewer of the experts in both places: on a 64 GB machine it works and is
   slower: 93 instead of 142 tok/s for one conversation, 173 instead of 238 for four. I tried that by letting the server count only 58 GiB as free, not on a real 64 GB machine. If even that does not fit, the start
   prints a warning and goes on, but the system may then swap or end the server.
-- **A processor with AVX2.** It helps with short pieces of a prompt (below 4,096 tokens) and, if it has 16 threads or more, also while a
-  reply is written. Without AVX2 the card does all the work, which is slower.
+- **A processor with AVX2.** It helps with short pieces of a prompt (below 4,096 tokens) and, if it has 16 threads or more with AVX-512 or
+  20 with AVX2, also while a reply is written. Half of its threads do this, at most 16. Without AVX2 the card does all the work, which is
+  slower. If replies are slower than you expect, try fewer threads (`M5_LANE_WORKERS=8`) or none while a reply is written (`M5_LANE_STEP=0`).
+  2.7.0 kept nearly all threads of a desktop processor busy; bound to 20 threads and AVX2, my computer wrote 89 tok/s with it and 120 now.
 
 **What is different from more cards**
 
@@ -149,6 +152,8 @@ card about 3 %, so nearly all of them are used from host RAM, about 45 to 53 GiB
 server does not refuse such a card. If you try one, please tell me how it goes.
 
 Release build of 2.7.0 (night of December 24, 2026), one run per number; the replies of 1,000 tokens are the second of two runs.
+The computer has a Threadripper 7960X (24 cores, AVX-512) and 256 GB of DDR5-4800 in four channels. On one card the processor and the host
+RAM take part in every reply, so a desktop processor with two memory channels can be slower.
 
 | 1 × RTX 3090, card 2, fast mode, every expert also in host RAM | |
 |---|---:|
