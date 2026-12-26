@@ -1098,6 +1098,12 @@ int qe_start_finish_slot(void* p, int slot) {
             nf = true;
         }
     }
+    if (pf.pp_no_room) {  // [pause-room] rows are missing: this request fails, and not as a NaN fault (no FLASH_GUARD_MAX count); its conversation stays in the archive (qe_release evicts the slot without a write), so the retry resumes from it
+        e->fail_slot(pf.slot, "no room in the KV pool for a prefill batch of the prompt; send the request again", true);  // (keep: the archive keeps its earlier state, the retry resumes from it)
+        e->last_pf_slot = pf.slot;
+        e->pfs.remove_if([&](const FE::Pf& x) { return &x == pp; });
+        return -2;
+    }
     if (nf) {  // the prompt's forward is garbage: this request fails (qe_slot_fault), the slot is freed on release
         fprintf(stderr, "[qflash] FAULT source: the prompt resumed at %d of %d tokens (%s, conversation %d, state %s pos %d kind %d%s, "
                 "%zu segments)\n", pf.reused, n, pf.src_kind, pf.src_conv, pf.src_st ? "at" : "none", pf.src_st ? pf.src_st->pos : -1,

@@ -1,0 +1,17 @@
+# extract_src(<out> <file> <from> <to>): appends the text of <file> from the first <from> up to the next <to> (not
+# included) to <out>, so a CPU test runs an engine function whose file needs CUDA. A marker that is gone stops the configure.
+function(extract_src out file from to)
+  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/${file}" src)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${file}")
+  string(FIND "${src}" "${from}" a)
+  if(a EQUAL -1)
+    message(FATAL_ERROR "extract_src: '${from}' not found in ${file}")
+  endif()
+  string(SUBSTRING "${src}" ${a} -1 src)
+  string(FIND "${src}" "${to}" b)
+  if(b EQUAL -1)
+    message(FATAL_ERROR "extract_src: '${to}' not found after '${from}' in ${file}")
+  endif()
+  string(SUBSTRING "${src}" 0 ${b} src)
+  file(APPEND "${out}" "${src}\n")
+endfunction()

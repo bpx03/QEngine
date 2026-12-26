@@ -676,10 +676,13 @@ PpEngine::DecodeStats PpEngine::decode_batched(std::vector<Seq>& seqs, int k, co
 // s + 1 finished entry g - 2 (the boundary buffer g & 1 is free again), the same protocol as prefill_many, but event
 // driven: a task is posted to a stage queue only when it can run, so it never blocks the stage's thread and the decode
 // steps queued next to it wait for at most the micro-batch in progress.
+// [pause-room] sized against the whole pool, not the job's end: its micro-batches run later, and until then a resumed or
+// growing slot may raise the pool top (kv_top_) over the big-batch line (a batch cut before hit prefill_batch's CHECK)
+// FLASH_PP_POOL_CAP=0 (default): the job's context end, as upstream; then only srv_run's no-room check stands behind it
 int PpEngine::srv_cap(int base, int n) const {
     int cap = max_rows_;
     for (auto& g : G_)
-        for (Worker* w : g) cap = std::min(cap, w->pf_batch((long long)base * w->plan().period + n + 64));
+        for (Worker* w : g) cap = std::min(cap, w->pf_batch(pool_cap() ? (long long)w->periods() * w->plan().period : (long long)base * w->plan().period + n + 64));
     for (int bd = 0; bd + 1 < nstage(); bd++)
         if (bd_[bd].p2p)
             for (Worker* w : G_[bd + 1]) cap = std::min(cap, w->pp_rx_rows());
@@ -734,7 +737,17 @@ void PpEngine::srv_run(int s, long long g) {
         cn = jb.cancel.load();
         cg = jb.cut_g.load();
     }
-    if (!cn || (cg >= 0 && g < cg)) {  // [srv-disconnect] (a cut cancel: the taken micro-batches complete)
+    const bool go = !cn || (cg >= 0 && g < cg);  // [srv-disconnect] (a cut cancel: the taken micro-batches complete)
+    // [pause-room] prefill_batch / prefill_batch_mtp CHECK that a big batch leaves the KV rows in use alone, which would end
+    // every request: ask before any rank of the stage starts (the pool top only moves on this thread), and give up this job
+    if (go)
+        for (Worker* w : G_[s]) {
+            const long long end = (long long)jb.base * w->plan().period + e.i + e.m;
+            if (e.m > w->pf_rows().second && e.m > w->pf_batch(end) && !jb.no_room.exchange(true))
+                fprintf(stderr, "[qflash] PP: slot %d: no room for a micro-batch of %d rows at context %lld next to the KV rows in use: "
+                        "its request fails\n", jb.slot, e.m, end);
+        }
+    if (go && !jb.no_room.load()) {
         std::vector<bf16> rows;
         if (s == sple_) {
             rows.resize((size_t)e.m * H);
@@ -780,7 +793,7 @@ void PpEngine::srv_run(int s, long long g) {
             jb.draft = jb.mtp ? d : -1;
         }
     }
-    // (cancelled: nothing runs; a producer's overlapped hop may still write the consumer's buffer (never read))
+    // (cancelled or no room: nothing runs; a producer's overlapped hop may still write the consumer's buffer (never read))
     std::lock_guard<std::mutex> lk(fmu_);
     if (s == 0) fwave_ms_ = fwave_ms_ > 0 ? 0.7 * fwave_ms_ + 0.3 * (pp_now_ms() - tw0) : pp_now_ms() - tw0;
     fdone_[s] = g + 1;

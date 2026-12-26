@@ -1126,14 +1126,20 @@ void qe_release(void* p, int slot) {
     int ppb_row = -1, ppb_i0 = -1;
     if (e->ppb)
         for (auto& x : e->pfs)
-            if (x.slot == sid && x.job) {
+            if (x.slot == sid && (x.job || x.pp_no_room)) {
+                if (!x.job) {  // its job is gone, its rows are missing and are no history: the slot has no live end (the
+                    // same end qe_start_finish_slot fails the request with)
+                    ppb_row = -2;
+                    break;
+                }
                 ppb_i0 = x.i;
                 int row = x.n;  // (a job done in the stage threads, not filed yet: all its rows ran; review2 H1)
                 if (!x.job->done.load()) {
                     row = e->ppb->srv_cancel(x.job.get());
                     e->ppb_quiesce(sid, false);  // (waits for the taken micro-batches)
                 }
-                if (row >= x.n && x.job->nf.load()) {  // its last row had non-finite values: no live end (review2 L1)
+                if ((row >= x.n && x.job->nf.load()) || x.job->no_room.load()) {  // its last row had non-finite values (review2
+                                                                                  // L1), or rows are missing: no live end
                     ppb_row = -2;
                 } else if (row >= x.n) {
                     ppb_finish(e, x);  // the whole prompt: rows into hist, its checkpoints registered
@@ -1167,6 +1173,23 @@ void qe_release(void* p, int slot) {
     }
     if (ppb_row >= 0 && e->log)
         fprintf(stderr, "[qflash] PP: slot %d prompt cancelled in the pipeline at row %d (from %d)\n", sid, ppb_row, ppb_i0);
+    if (q.fault && q.fault_keep) {  // [pause-room] a prefill batch had no room: the request fails, but its rows are missing and not wrong, so its conversation stays in the archive with its earlier state and the slot goes without a write (as for a prompt cut in the pipeline): the client's retry resumes from it
+        q.active = false;
+        if (q.con) {
+            q.con = false;
+            e->job = [&](int r) { e->W[r]->set_constrained(sid, false); };
+            e->run("qe_release");
+        }
+        if (q.ban) {
+            q.ban = false;
+            e->each([&](Worker* w) { w->set_ban(sid, nullptr, 0); }, "qe_release");
+        }
+        if (q.bias) bias_set(e, sid, nullptr);
+        e->evict_slot(sid, false, "no room in the KV pool for a prefill batch (the archive keeps its rows)");
+        e->update_top();
+        e->rebind();
+        return;
+    }
     if (q.fault) {  // failed by the NaN guard: its conversation is gone, the slot and its region are freed
         q.active = false;
         if (q.con) {

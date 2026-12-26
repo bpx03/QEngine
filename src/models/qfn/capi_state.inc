@@ -405,6 +405,7 @@ struct Slot {
     int blk_last = 0;         // drafts of its last batched step when that step verified long lookup drafts (else 0)
     bool blk_full = false;    // ... and all of them were accepted
     bool fault = false;       // the NaN guard failed this reply (FE::fault): its conversation is dropped, qe_release frees it
+    bool fault_keep = false;  // [pause-room] the request failed for no room (FE::fail_slot's keep): the rows that ran are not the conversation's end, so its archive keeps its earlier state and qe_release evicts the slot without a write (the client's retry resumes from it) instead of forgetting the conversation
     // [q4-archive-nan] a prompt that faulted after resuming from a state / archived or pinned KV: what it read, dropped on its
     // release (FE::drop_source) so a retry does not resume from the same bytes again
     std::shared_ptr<State> f_st;
@@ -840,6 +841,7 @@ struct FE {
         std::vector<int> ckpos;
         std::vector<int> ckk;     // [q35-d3-ckpt] their kinds (D3: periodic ones moved to a batch end stay periodic)
         bool pp_nf = false;       // its last row had non-finite values (the pipeline's guard of the prompt)
+        bool pp_no_room = false;  // [pause-room] a micro-batch had no room next to the KV rows in use (SrvJob::no_room)
         // [q4-archive-nan] where the start resumed: the state and archived / pinned KV segments it read, the source
         // conversation (-1: none) and kind (slow-start names); a prefill fault drops them (FE::drop_source)
         std::shared_ptr<State> src_st;

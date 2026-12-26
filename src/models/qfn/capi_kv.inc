@@ -432,13 +432,17 @@
             qe_log::drain();
             abort();
         }
-        // its conversation (KV, states, archive) is forgotten on qe_release (here a caller may hold pointers into
-        // convs); until then the slot emits nothing
+        fail_slot(s, b);
+    }
+    // slot s's request fails with msg (qe_slot_fault), the others go on. keep: the failure lost rows, it did not corrupt them (a prefill batch without room): its conversation stays in the archive with its earlier state and qe_release evicts the slot without a write, so the client's retry resumes from it. Without keep (the NaN guard) its conversation (KV, states, archive) is forgotten on qe_release (here a caller may hold pointers into convs); until then the slot emits nothing either way
+    void fail_slot(int s, const std::string& msg, bool keep = false) {
+        Slot& q = sl[s];
         q.pending = -1;
         q.fault = true;
+        q.fault_keep = keep;
         q.synced = true;
         if ((int)fault_msg.size() < (int)sl.size()) fault_msg.resize(sl.size());
-        fault_msg[s] = b;
+        fault_msg[s] = msg;
     }
     // [q4-archive-nan] a prompt whose prefill faulted resumed from st (a checkpoint / end state) and the KV segments segs: every
     // holder lets go of them (a fork shares its parent's blobs, so dropping only the faulted conversation left the source to

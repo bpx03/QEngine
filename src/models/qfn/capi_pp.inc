@@ -32,7 +32,7 @@ static void ppb_submit(FE* e, FE::Pf& pf) {
     int b = env_set("FLASH_PPB_MB") ? env_int("FLASH_PPB_MB", 4096) : pp_microbatch(e->W, e->ppb_bounds, pf.n - pf.i, nullptr, pf.i, ux, mbmin);
     if (busy) b = std::min(b, env_int("FLASH_PPB_MB_BUSY", 2048));
     const int cap = pp.srv_cap(j->base, pf.n);
-    b = std::max(PFM, std::min(b, cap - PFM) / PFM * PFM);
+    b = std::max(PFM, std::min(b, pp.pool_cap() ? cap : cap - PFM) / PFM * PFM);
     // cuts: the checkpoints, then between two of them as few batches as b allows, of equal rows (multiples of PFM; a
     // checkpoint inside the prompt no longer leaves a short batch behind it: on 2 cards every batch restages the
     // host-backed experts, so a batch costs about the same whatever its rows)
@@ -130,6 +130,15 @@ static void ppb_submit(FE* e, FE::Pf& pf) {
 // the prompt's job is done: its tokens, first token, MTP draft (chain row saved per slot), checkpoints
 static void ppb_finish(FE* e, FE::Pf& pf) {
     PpEngine::SrvJob& j = *pf.job;
+    if (j.no_room.load()) {  // [pause-room] not all rows ran: no history, no checkpoints; qe_start_finish_slot fails the request
+        pf.i = pf.n;
+        pf.pp_no_room = true;
+        pf.cks.clear();
+        pf.ckst.clear();
+        pf.ckpos.clear();
+        pf.job.reset();
+        return;
+    }
     auto& hist = e->sl[pf.slot].hist;
     for (int t = pf.i; t < pf.n; t++) hist.push_back(pf.ids[t]);
     e->ppb_jobs++;

@@ -170,6 +170,7 @@ class PpEngine {
         long long g0 = 0;                  // [srv-disconnect] queue index of its first micro-batch (srv_submit)
         std::atomic<long long> cut_g{-1};  // [srv-disconnect] srv_cancel: micro-batches from this queue index on are skipped
         std::atomic<bool> nf{false};   // the prompt's last row had non-finite values (Worker::nf_check on the last stage)
+        std::atomic<bool> no_room{false};  // [pause-room] a micro-batch had no room next to the KV rows: the rest did not run
     };
     // queue the job's micro-batches (in submission order after the jobs already queued); the job object must live until done
     void srv_submit(SrvJob* j);
@@ -180,8 +181,12 @@ class PpEngine {
     int srv_cancel(SrvJob* j);
     int srv_inflight() const;  // micro-batches queued and not finished on the last stage
     // micro-batch rows for a job: the planner's (pp_microbatch) capped by the batch buffers of every stage at the job's
-    // context end, and by the receive buffers on peer-to-peer boundaries
+    // context end, or with FLASH_PP_POOL_CAP=1 at any pool top (the job's batches stay queued while it may rise), and by
+    // the receive buffers on peer-to-peer boundaries
     int srv_cap(int base, int n) const;
+    static bool pool_cap() {
+        return env_int("FLASH_PP_POOL_CAP", 0) != 0;
+    }
     // decode: the slots in min(n, N + 1) groups, each group one batched step (k drafts) per round through every stage, up to
     // `rounds` rounds; after a group's step on the last stage cont(i, tokens, cnt, &lim) gets slot i's tokens and returns
     // whether it steps again (lim: its next accept limit). The per-slot speculative state of the last stage is relayed to
