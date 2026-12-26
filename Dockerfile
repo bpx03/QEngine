@@ -204,6 +204,8 @@ COPY --from=build /src/build/libqflash_q35.so ./build/libqflash_q35.so
 # next-token KL against the BF16 reference set (`docker run ... qengine kl --ref /ref --work /work`, README "Quality")
 COPY --from=build /src/build/flash_run ./build/flash_run
 COPY tools/flash_kl_ref.py ./tools/flash_kl_ref.py
+# DeepSeek's image weights: python3 tools/dsv4/get_vision.py DIR
+COPY tools/dsv4/get_vision.py ./tools/dsv4/
 # the checkpoint converter, CPU modes (`docker run ... qengine-convert <command> ...`, docs/convert.md)
 COPY tools/qengine_convert.py tools/import_checkpoint.py ./tools/
 COPY tools/qformats ./tools/qformats
