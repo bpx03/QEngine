@@ -29,6 +29,7 @@
 #include <functional>
 #include <algorithm>
 #include <dirent.h>
+#include <filesystem>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -575,7 +576,14 @@ inline std::vector<SteerSpec> steer_load_env(int hidden, int layers, const std::
             steer_drop(dir, "cannot open QE_STEER_DIR");
         }
         std::sort(files.begin(), files.end());
-        for (auto& f : files) load(f, "");
+        // the QE_STEER file may lie in this directory: it is loaded already (issue #200: it was reported as a second vector of that name). By the file, not by its path: Windows has
+        // two slashes and no case, and a path can go through a link
+        const std::string first = v.empty() ? "" : v[0].file;
+        for (auto& f : files) {
+            std::error_code ec;
+            if (!first.empty() && std::filesystem::equivalent(first, f, ec) && !ec) continue;
+            load(f, "");
+        }
     }
     if (const char* dn = env_str("QE_STEER_DEFAULT"); dn && *dn) {
         for (size_t a = 0; a < v.size(); a++)
@@ -593,6 +601,8 @@ inline std::vector<SteerSpec> steer_load_env(int hidden, int layers, const std::
         }
     } else if (one && *one && v.size() == 1) {
         *def = 0;
+    } else if (one && *one) {
+        fprintf(stderr, "[steering] %zu vectors are loaded and QE_STEER_DEFAULT is not set: requests without \"steering\" run without a vector (QE_STEER_DEFAULT=%s makes that one the default)\n", v.size(), v[0].name.c_str());
     }
     return v;
 }
