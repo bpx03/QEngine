@@ -411,6 +411,10 @@ I build QEngine on one home machine, but not alone. These people wrote code that
     <td align="center" valign="top" width="25%"><a href="https://github.com/ben0112"><img src="https://github.com/ben0112.png?size=144" width="72" height="72" alt="ben0112" title="ben0112"></a><br><a href="https://github.com/ben0112"><b>ben0112</b></a><br><sub>DeepSeek's processor code for older Xeons (<a href="https://github.com/bpx03/QEngine/pull/168">#168</a>)</sub></td>
     <td align="center" valign="top" width="25%"><a href="https://github.com/s1arsky"><img src="https://github.com/s1arsky.png?size=144" width="72" height="72" alt="s1arsky" title="s1arsky"></a><br><a href="https://github.com/s1arsky"><b>s1arsky</b></a><br><sub>small screenshots enlarged before they are read (<a href="https://github.com/bpx03/QEngine/pull/144">#144</a>)</sub></td>
   </tr>
+  <tr>
+    <td align="center" valign="top" width="25%"><a href="https://github.com/tvhdc"><img src="https://github.com/tvhdc.png?size=144" width="72" height="72" alt="tvhdc" title="tvhdc"></a><br><a href="https://github.com/tvhdc"><b>tvhdc</b></a><br><sub>expert groups that the other cards map only when they read them (<a href="https://github.com/bpx03/QEngine/pull/97">#97</a>)</sub></td>
+    <td align="center" valign="top" width="25%"><a href="https://github.com/hshamilt"><img src="https://github.com/hshamilt.png?size=144" width="72" height="72" alt="hshamilt" title="hshamilt"></a><br><a href="https://github.com/hshamilt"><b>hshamilt</b></a><br><sub>a larger K/V pool on one big card (<a href="https://github.com/bpx03/QEngine/pull/146">#146</a>)</sub></td>
+  </tr>
 </table>
 
 And these people made it better with bug reports, ideas and tests, often on hardware I do not own:
@@ -420,7 +424,6 @@ And these people made it better with bug reports, ideas and tests, often on hard
 <a href="https://github.com/henrykrinkle01"><img src="https://github.com/henrykrinkle01.png?size=96" width="48" height="48" alt="henrykrinkle01" title="henrykrinkle01"></a>
 <a href="https://github.com/scrugo-labs"><img src="https://github.com/scrugo-labs.png?size=96" width="48" height="48" alt="scrugo-labs" title="scrugo-labs"></a>
 <a href="https://github.com/cristianflorett"><img src="https://github.com/cristianflorett.png?size=96" width="48" height="48" alt="cristianflorett" title="cristianflorett"></a>
-<a href="https://github.com/tvhdc"><img src="https://github.com/tvhdc.png?size=96" width="48" height="48" alt="tvhdc" title="tvhdc"></a>
 <a href="https://github.com/chimpera"><img src="https://github.com/chimpera.png?size=96" width="48" height="48" alt="chimpera" title="chimpera"></a>
 <a href="https://github.com/FurudeErika"><img src="https://github.com/FurudeErika.png?size=96" width="48" height="48" alt="FurudeErika" title="FurudeErika"></a>
 <a href="https://github.com/dgaglioni"><img src="https://github.com/dgaglioni.png?size=96" width="48" height="48" alt="dgaglioni" title="dgaglioni"></a>
@@ -438,7 +441,6 @@ And these people made it better with bug reports, ideas and tests, often on hard
 <a href="https://github.com/neilitalia"><img src="https://github.com/neilitalia.png?size=96" width="48" height="48" alt="neilitalia" title="neilitalia"></a>
 <a href="https://github.com/JanTren"><img src="https://github.com/JanTren.png?size=96" width="48" height="48" alt="JanTren" title="JanTren"></a>
 <a href="https://github.com/pewu78"><img src="https://github.com/pewu78.png?size=96" width="48" height="48" alt="pewu78" title="pewu78"></a>
-<a href="https://github.com/hshamilt"><img src="https://github.com/hshamilt.png?size=96" width="48" height="48" alt="hshamilt" title="hshamilt"></a>
 <a href="https://github.com/3dh-de"><img src="https://github.com/3dh-de.png?size=96" width="48" height="48" alt="3dh-de" title="3dh-de"></a>
 <a href="https://github.com/q8atnight"><img src="https://github.com/q8atnight.png?size=96" width="48" height="48" alt="q8atnight" title="q8atnight"></a>
 <a href="https://github.com/Vicovac"><img src="https://github.com/Vicovac.png?size=96" width="48" height="48" alt="Vicovac" title="Vicovac"></a>

@@ -43,6 +43,12 @@ their code, ideas, reports and tests are in the engine. Both lists are in the or
   ([#170](https://github.com/bpx03/QEngine/discussions/170))
 - [s1arsky](https://github.com/s1arsky): small screenshots enlarged before the model reads them
   ([#144](https://github.com/bpx03/QEngine/pull/144))
+- [tvhdc](https://github.com/tvhdc): expert groups that the other cards map only when they read them, and memory of a card's own where
+  the shared part runs out ([#97](https://github.com/bpx03/QEngine/pull/97)), after finding what keeps four RTX 3080 with 20 GB from starting
+  ([#9](https://github.com/bpx03/QEngine/issues/9), [#191](https://github.com/bpx03/QEngine/issues/191)), and why a steering vector was slow
+  without P2P ([#193](https://github.com/bpx03/QEngine/issues/193))
+- [hshamilt](https://github.com/hshamilt): a larger K/V pool on one big card ([#146](https://github.com/bpx03/QEngine/pull/146)), and a crash
+  with host timing switched on ([#145](https://github.com/bpx03/QEngine/issues/145))
 
 **Reports, ideas and tests**
 
@@ -60,9 +66,6 @@ their code, ideas, reports and tests are in the engine. Both lists are in the or
 - [cristianflorett](https://github.com/cristianflorett): slow decode through host memory
   ([#20](https://github.com/bpx03/QEngine/issues/20)) and arrays too small for six cards
   ([#157](https://github.com/bpx03/QEngine/issues/157))
-- [tvhdc](https://github.com/tvhdc): what keeps four RTX 3080 with 20 GB from starting
-  ([#9](https://github.com/bpx03/QEngine/issues/9), [#191](https://github.com/bpx03/QEngine/issues/191)), and why a steering vector was slow without P2P
-  ([#193](https://github.com/bpx03/QEngine/issues/193))
 - [chimpera](https://github.com/chimpera): memory placement on boards that do not report their NUMA nodes
   ([#16](https://github.com/bpx03/QEngine/pull/16))
 - [FurudeErika](https://github.com/FurudeErika): measurements on two cards that made the start-up log clearer
@@ -99,8 +102,6 @@ their code, ideas, reports and tests are in the engine. Both lists are in the or
 - [pewu78](https://github.com/pewu78): seven bugs in the Windows panel and launcher, from
   [#112](https://github.com/bpx03/QEngine/issues/112) to [#134](https://github.com/bpx03/QEngine/issues/134),
   and cards of unequal size that waited for each other for ever ([#201](https://github.com/bpx03/QEngine/issues/201))
-- [hshamilt](https://github.com/hshamilt): a crash with host timing switched on
-  ([#145](https://github.com/bpx03/QEngine/issues/145))
 - [3dh-de](https://github.com/3dh-de): broken and cut tool calls
   ([#160](https://github.com/bpx03/QEngine/issues/160)), and the request for a token ban for the whole server
   ([#162](https://github.com/bpx03/QEngine/issues/162))
