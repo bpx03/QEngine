@@ -1,6 +1,6 @@
 #pragma once
 // DSV4 CPU expert lane: the cold routed experts of a decode step (rows R <= 8) on the host cores.
-// [dsv4-rel3-isa] two builds of the kernels (tier_lane_isa.cpp, compiled twice): AVX-512 (the Zen 4 set: VNNI, VBMI,
+// [dsv4-rel3-isa] three builds of the kernels (tier_lane_isa.cpp): AVX-512BW only with DSV4_CPU_ISA=skx, AVX-512 (the Zen 4 set: VNNI, VBMI,
 // BITALG, BF16) and AVX2 (x86-64-v3: AVX2, FMA, F16C), picked at start from cpuid (cpu_isa()); DSV4_CPU_ISA=avx2
 // forces the AVX2 kernels. The AVX2 kernels keep the AVX-512 kernels' per-lane integer sums, float operations and
 // reduction order, so both give the same bits. The rest of this unit (tier_lane.cpp) is plain x86-64.
@@ -18,9 +18,14 @@
 
 namespace dsv4 {
 
-// [dsv4-rel3-isa] 1 = AVX-512 kernels (the CPU has every extension of -march=znver4 and the OS saves the zmm state),
-// 0 = AVX2 kernels (x86-64-v3), -1 = neither (the lane cannot run). DSV4_CPU_ISA=avx2 forces 0 (=avx512 asks for 1
-// and falls back to 0 when the CPU lacks it). Read once.
+// [dsv4-rel3-isa] 1 = Zen 4 AVX-512 (every extension of -march=znver4 and OS zmm state, unchanged),
+// 2 = AVX-512BW (Skylake-SP / Cascade Lake / Cooper Lake, opt-in via DSV4_CPU_ISA=skx),
+// 0 = AVX2 (x86-64-v3), -1 = neither (the lane cannot run).
+// DSV4_CPU_ISA unset/auto/avx512 keeps the default (1 on Zen 4, else 0). Read once.
+// Tier numbers are opaque IDs, not a capability order: use cpu_isa_supported() / cpu_isa_has_sparse().
+int cpu_isa_select(const char* env, bool has_v3, bool has_skx, bool has_z4, bool* unknown_env = nullptr);
+bool cpu_isa_supported(int isa);
+inline bool cpu_isa_has_sparse(int isa) { return isa == 1; }
 int cpu_isa();
 const char* cpu_isa_name(int isa);
 
@@ -71,7 +76,7 @@ public:
     std::atomic<long> stolen1{0}, stolen3{0};   // R24 [dsv4-r24-steal]: units taken from other threads' ranges
     // [dsv4-rel3-isa] kernels of this lane (cpu_isa() at start); set_isa between runs only (tests)
     int isa() const { return isa_; }
-    void set_isa(int v) { isa_ = v == 1 && cpu_isa() == 1 ? 1 : 0; }   // (review rel3 L1)
+    void set_isa(int v) { isa_ = cpu_isa_supported(v) ? v : 0; }
     // [d14-200-s1t7-wire] sparse jobs (CpuJob::w2t) run only in the AVX-512 kernels (tier_lane_colform.h); the AVX2 build
     // takes their dense path. Statistics: bytes of the expert matrices the last run did not read (skipped w3 rows and
     // w2T neurons, per distinct expert: the lane GB / pass stat subtracts it), cumulative counts of sparse groups and of
@@ -88,8 +93,9 @@ public:
 
 private:
     void worker(int id);
-    void work(int id, uint64_t g) { isa_ == 1 ? work_avx512(id, g) : work_avx2(id, g); }
+    void work(int id, uint64_t g) { isa_ == 1 ? work_avx512(id, g) : isa_ == 2 ? work_skx(id, g) : work_avx2(id, g); }
     void work_avx512(int id, uint64_t g);   // tier_lane_isa.cpp, one per build
+    void work_skx(int id, uint64_t g);
     void work_avx2(int id, uint64_t g);
     int isa_ = 0;
 public:
@@ -116,8 +122,9 @@ private:
     uint64_t runs_ = 0;
     // prefetch parameters (2-slot ring by generation parity)
     struct Pf { int n = 0; CpuJob xs[2 * MAXR * TOPK]; const volatile int* stop = nullptr; int stopval = 0; } pf_[2];
-    void prefetch_work(int id, uint64_t g) { isa_ == 1 ? prefetch_work_avx512(id, g) : prefetch_work_avx2(id, g); }
+    void prefetch_work(int id, uint64_t g) { isa_ == 1 ? prefetch_work_avx512(id, g) : isa_ == 2 ? prefetch_work_skx(id, g) : prefetch_work_avx2(id, g); }
     void prefetch_work_avx512(int id, uint64_t g);
+    void prefetch_work_skx(int id, uint64_t g);
     void prefetch_work_avx2(int id, uint64_t g);
     // job state
     int R_ = 0, nj_ = 0;
@@ -191,6 +198,10 @@ private:
 // [dsv4-rel3-isa] one prefill job (row gather + the expert) in each kernel build (tier_lane_isa.cpp); scratch xg [8][D],
 // h13 [8][2 INTER] floats, hq [8][INTER]
 namespace cpu_avx512 {
+void pf_job(const PfCpu::Job& J, const uint16_t* xq, const int8_t* xe, uint16_t* xg, float* h13, uint16_t* hq);
+void pf_init();
+}
+namespace cpu_skx {
 void pf_job(const PfCpu::Job& J, const uint16_t* xq, const int8_t* xe, uint16_t* xg, float* h13, uint16_t* hq);
 void pf_init();
 }

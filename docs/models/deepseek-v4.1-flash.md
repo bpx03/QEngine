@@ -80,7 +80,8 @@ is ready after about 35 s on my machine (files read from NVMe, derived files alr
 - **A CPU with AVX-512 is recommended; AVX2 is the minimum** (x86-64-v3: AVX2, FMA, F16C, BMI2). The experts that are
   not in VRAM run on the CPU. The engine picks its CPU kernels at start: the AVX-512 kernels need the Zen 4 set
   (AVX-512 with VNNI, VBMI, BITALG, BF16: AMD Zen 4 / Zen 5, Intel Sapphire Rapids and later); other CPUs get the AVX2
-  kernels, with the same output but slower decode. The start-up line
+  kernels, with the same output but slower decode. Skylake-SP, Cascade Lake and Cooper Lake Xeons can try the AVX-512BW
+  kernels with `DSV4_CPU_ISA=skx` (opt-in, the same output; measured by a user on two Xeon Platinum 8163). The start-up line
   `CPU lane: N threads, AVX-512 kernels` shows which. The CPU part uses 24 threads by default
   (`--engine-args "--cpu-threads N"`).
 - Linux and an NVIDIA driver with CUDA 13.1 support, as for the other models.

@@ -437,6 +437,17 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_events_test.py AND NOT WIN3
   endif()
 endif()
 
+# DSV4 3-tier CPU ISA dispatch and AVX-512BW kernel bit-exactness (no GPU, no libcuda).
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/dsv4_skx_unit.cpp AND NOT WIN32 AND TARGET dsv4_lane_skx)
+  find_package(Threads REQUIRED)
+  add_executable(dsv4_skx_unit tests/dsv4_skx_unit.cpp src/models/dsv4/tier_lane.cpp
+                 $<TARGET_OBJECTS:dsv4_lane_avx512> $<TARGET_OBJECTS:dsv4_lane_skx> $<TARGET_OBJECTS:dsv4_lane_avx2>)
+  target_include_directories(dsv4_skx_unit PRIVATE src ${CUDAToolkit_INCLUDE_DIRS})
+  target_compile_options(dsv4_skx_unit PRIVATE -O3)
+  target_link_libraries(dsv4_skx_unit PRIVATE Threads::Threads)
+  add_test(NAME dsv4_skx_unit COMMAND dsv4_skx_unit)
+endif()
+
 # [dyn-slots-r3fix] (dyn_slots_r3_review L9) qe_vmm::Range on a real card (src/common/memory_vmm.h); exit 77 = skipped without a CUDA card.
 # Not on Windows (the 2.1 Windows build stays as it was; lazy slot memory is off there)
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/vmm_range_unit.cpp AND NOT WIN32)

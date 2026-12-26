@@ -1,5 +1,5 @@
 // DSV4 CPU expert lane kernels (see tier_lane.h). Kernels adapted from bench/cpu_moe/cpu_moe.cpp (gate (a')).
-// [dsv4-rel3-isa] compiled twice: DSV4_ISA_AVX512=1 (the Zen 4 set, the kernels as before) and DSV4_ISA_AVX512=0
+// [dsv4-rel3-isa] compiled three times (DSV4_ISA_SKX=1: AVX-512BW, tier_lane_*_skx.h): DSV4_ISA_AVX512=1 (the Zen 4 set, the kernels as before) and DSV4_ISA_AVX512=0
 // (x86-64-v3: the same kernels on 256-bit vectors, tier_lane_gguf_avx2.h / tier_lane_pfcpu_avx2.h / the #else branches here).
 // Every header with inline (shared) functions is included BEFORE the target pragma, so their out-of-line copies are
 // plain x86-64 code in both objects (the linker keeps one of them for every caller); what follows the pragma is static
@@ -33,7 +33,14 @@
 // review rel3 H1 / M1: ISA lists, no arch= / tune= (GCC 13 refuses to inline the F16C intrinsic and the plain helpers
 // into functions of another arch / tune); tuning comes from -mtune on the command line (build.sh), the same for the
 // whole unit. The lists = cpu_isa()'s checks (tier_lane.cpp)
-#if DSV4_ISA_AVX512
+#ifndef DSV4_ISA_SKX
+#define DSV4_ISA_SKX 0
+#endif
+#if DSV4_ISA_AVX512 && DSV4_ISA_SKX
+#pragma GCC target("avx512f,avx512dq,avx512cd,avx512bw,avx512vl,avx2,avx,fma,f16c,bmi,bmi2,lzcnt,movbe,popcnt")
+#define ISA_FN(n) n##_skx
+#define ISA_NS cpu_skx
+#elif DSV4_ISA_AVX512
 #pragma GCC target("avx512f,avx512dq,avx512cd,avx512bw,avx512vl,avx512ifma,avx512vbmi,avx512vbmi2,avx512vnni,avx512bitalg,avx512vpopcntdq,avx512bf16,gfni,vaes,vpclmulqdq,avx2,avx,fma,f16c,bmi,bmi2,lzcnt,movbe,popcnt")
 #define ISA_FN(n) n##_avx512
 #define ISA_NS cpu_avx512
@@ -43,7 +50,11 @@
 #define ISA_NS cpu_avx2
 #endif
 
-#if DSV4_ISA_AVX512
+#if DSV4_ISA_AVX512 && DSV4_ISA_SKX
+#include "tier_lane_gguf_skx.h"
+#include "tier_lane_pfcpu_skx.h"
+namespace dsv4 { namespace pfc = pfc_skx; }
+#elif DSV4_ISA_AVX512
 #include "tier_lane_gguf.h"   // R16 [dsv4-gguf-iq]
 #include "tier_lane_pfcpu.h"   // [dsv4-pf2-cpu]
 #include "tier_lane_colform.h"   // [d14-200-s1t7-wire] S1 / T7 (AVX-512 only)
@@ -69,7 +80,24 @@ static inline void bf16_to_f32(const uint16_t* xb, int K, float* tmp) {
                                        _mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(xb + k))), 16)));
 }
 using LutV = __m512i;
+#if DSV4_ISA_SKX
+static inline LutV lut_load(const uint8_t* l) { return _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*)l)); }
+// Exact for 7-bit unsigned FP4 LUT values (<= 121).
+static inline __m512i dpbusd_u7(__m512i acc, __m512i u, __m512i s) {
+    return _mm512_add_epi32(acc, _mm512_madd_epi16(_mm512_maddubs_epi16(u, s), _mm512_set1_epi16(1)));
+}
+// Exact for all uint8 x int8 pairs (splits u into u0 + u1 <= 128 to avoid int16 saturation in pmaddubsw).
+static inline __m512i dpbusd_u8_full(__m512i acc, __m512i u, __m512i s) {
+    const __m512i ones = _mm512_set1_epi16(1);
+    const __m512i u0 = _mm512_and_si512(_mm512_srli_epi16(u, 1), _mm512_set1_epi8(0x7f));
+    const __m512i u1 = _mm512_sub_epi8(u, u0);
+    const __m512i d0 = _mm512_madd_epi16(_mm512_maddubs_epi16(u0, s), ones);
+    const __m512i d1 = _mm512_madd_epi16(_mm512_maddubs_epi16(u1, s), ones);
+    return _mm512_add_epi32(acc, _mm512_add_epi32(d0, d1));
+}
+#else
 static inline LutV lut_load(const uint8_t* l) { return _mm512_loadu_si512(l); }
+#endif
 
 static inline __mmask16 tailmask(int n) { return n >= 16 ? (__mmask16)0xFFFF : (__mmask16)((1u << n) - 1); }
 static inline float hsum(__m512 v) { return _mm512_reduce_add_ps(v); }
@@ -116,8 +144,13 @@ static void k_fp4v(const uint8_t* q, const uint8_t* s, int K, int r0, int r1, co
             __m512 sc = _mm512_permutexvar_ps(pidx[b & 3], sv);
             for (int i = 0; i < M; i++) {
                 const int8_t* ag = a + (size_t)i * K + b * 128;
+#if DSV4_ISA_SKX
+                __m512i d = dpbusd_u7(_mm512_setzero_si512(), lo, _mm512_loadu_si512(ag));
+                d = dpbusd_u7(d, hi, _mm512_loadu_si512(ag + 64));
+#else
                 __m512i d = _mm512_dpbusd_epi32(_mm512_setzero_si512(), lo, _mm512_loadu_si512(ag));
                 d = _mm512_dpbusd_epi32(d, hi, _mm512_loadu_si512(ag + 64));
+#endif
                 acc[i] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d), _mm512_mul_ps(sc, _mm512_set1_ps(ascl[(size_t)i * NB + b])), acc[i]);
             }
         }
@@ -168,12 +201,22 @@ static void k_cbv(const uint8_t* q, const uint16_t* s, int K, int r0, int r1, co
                 lo = _mm512_mask_add_epi8(lo, (__mmask64)b0, lo, four);
                 hi = _mm512_mask_add_epi8(hi, (__mmask64)b1, hi, four);
             }
+#if DSV4_ISA_SKX
+            lo = _mm512_shuffle_epi8(lut, lo);
+            hi = _mm512_shuffle_epi8(lut, hi);
+#else
             lo = _mm512_permutexvar_epi8(lo, lut);
             hi = _mm512_permutexvar_epi8(hi, lut);
+#endif
             for (int i = 0; i < M; i++) {
                 const int8_t* ag = a + (size_t)i * K + g * 128;
+#if DSV4_ISA_SKX
+                __m512i d = dpbusd_u8_full(_mm512_setzero_si512(), lo, _mm512_loadu_si512(ag));
+                d = dpbusd_u8_full(d, hi, _mm512_loadu_si512(ag + 64));
+#else
                 __m512i d = _mm512_dpbusd_epi32(_mm512_setzero_si512(), lo, _mm512_loadu_si512(ag));
                 d = _mm512_dpbusd_epi32(d, hi, _mm512_loadu_si512(ag + 64));
+#endif
                 acc[i] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d), _mm512_set1_ps(sf[g] * ascl[(size_t)i * G + g]), acc[i]);
             }
         }
@@ -464,7 +507,7 @@ void CpuLane::ISA_FN(prefetch_work)(int id, uint64_t g) {
         const int fm = P.xs[x].fmt;   // read once
         expert_views((XFmt)fm, P.xs[x].base, mv);
         for (int m = 0; m < 3; m++) {
-#if DSV4_ISA_AVX512
+#if DSV4_ISA_AVX512 && !DSV4_ISA_SKX
             // [d14-200-s1t7-wire] a sparse job reads w2T (not this copy's w2) and, with T7, a row subset of w3 that is
             // known only after w1: neither is prefetched
             if (P.xs[x].w2t && (m == 2 || (m == 1 && P.xs[x].t3 >= 0.f))) continue;
@@ -726,7 +769,7 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
     // (runs of consecutive rows; bit-identical per row to the dense kernel). The group's m = 1 units do nothing
     long long sv1 = 0, nw3 = 0;
     auto unit1 = [&](int gm, int b, int gb1) {
-#if DSV4_ISA_AVX512
+#if DSV4_ISA_AVX512 && !DSV4_ISA_SKX
         const CpuJob& J0 = jobs_[gj_[gs_[gm / 2]]];
         if (J0.w2t && J0.t3 >= 0.f) {
             if (gm % 2) return;
@@ -803,7 +846,7 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
             m3[wd] = b3;
         }
     };
-#if DSV4_ISA_AVX512
+#if DSV4_ISA_AVX512 && !DSV4_ISA_SKX
     constexpr bool spk = true;
 #else
     constexpr bool spk = false;
@@ -866,7 +909,7 @@ void CpuLane::ISA_FN(work)(int id, uint64_t g) {
     long long sv3 = 0, nw2 = 0, ngp = 0;
     static const int tpu = std::clamp(getenv("DSV4_CFTPU") ? atoi(getenv("DSV4_CFTPU")) : 4, 1, D / 256);
     auto unit3_sp = [&](int gg, int t, int t1) {
-#if DSV4_ISA_AVX512
+#if DSV4_ISA_AVX512 && !DSV4_ISA_SKX
         static thread_local int ul[INTER];
         static thread_local int unl = 0, ugg = -1;
         static thread_local uint64_t ugen = ~0ull;

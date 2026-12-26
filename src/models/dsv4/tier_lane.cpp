@@ -35,6 +35,15 @@ static bool has_znver4_set() {
            __builtin_cpu_supports("avx512vpopcntdq") && __builtin_cpu_supports("avx512bf16") &&
            __builtin_cpu_supports("gfni") && __builtin_cpu_supports("vaes") && __builtin_cpu_supports("vpclmulqdq");
 }
+static bool has_skx_avx512_set() {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("avx") && __builtin_cpu_supports("fma") &&
+           __builtin_cpu_supports("f16c") && __builtin_cpu_supports("bmi") && __builtin_cpu_supports("bmi2") &&
+           __builtin_cpu_supports("lzcnt") && __builtin_cpu_supports("movbe") && __builtin_cpu_supports("popcnt") &&
+           __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq") &&
+           __builtin_cpu_supports("avx512cd") && __builtin_cpu_supports("avx512bw") &&
+           __builtin_cpu_supports("avx512vl");
+}
 static bool has_x86_64_v3() {
     __builtin_cpu_init();
     return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("avx") && __builtin_cpu_supports("fma") &&
@@ -42,18 +51,35 @@ static bool has_x86_64_v3() {
            __builtin_cpu_supports("lzcnt") && __builtin_cpu_supports("movbe") && __builtin_cpu_supports("popcnt") &&
            __builtin_cpu_supports("sse4.2") && __builtin_cpu_supports("ssse3");
 }
+int cpu_isa_select(const char* env, bool has_v3, bool has_skx, bool has_z4, bool* unknown_env) {
+    if (unknown_env) *unknown_env = false;
+    if (env && !strcmp(env, "avx2")) return has_v3 ? 0 : -1;
+    if (env && !strcmp(env, "skx")) return has_skx ? 2 : has_v3 ? 0 : -1;
+    if (env && *env && strcmp(env, "avx512") && strcmp(env, "auto") && unknown_env) *unknown_env = true;
+    // Flag off / auto / avx512 keeps the default: Zen 4 AVX-512 (tier 1) when present, else AVX2 (tier 0).
+    return has_z4 ? 1 : has_v3 ? 0 : -1;
+}
+bool cpu_isa_supported(int isa) {
+    static const bool v3 = has_x86_64_v3();
+    static const bool skx = v3 && has_skx_avx512_set();
+    static const bool z4 = skx && has_znver4_set();
+    if (isa == 0) return v3;
+    if (isa == 1) return z4;
+    if (isa == 2) return skx;
+    return false;
+}
 int cpu_isa() {
     static const int v = [] {
         const char* e = getenv("DSV4_CPU_ISA");
-        const bool v3 = has_x86_64_v3(), v4 = v3 && has_znver4_set();
-        if (e && !strcmp(e, "avx2")) return v3 ? 0 : -1;
-        if (e && *e && strcmp(e, "avx512") && strcmp(e, "auto"))
-            fprintf(stderr, "DSV4_CPU_ISA=%s not known (avx2, avx512, auto): auto\n", e);
-        return v4 ? 1 : v3 ? 0 : -1;
+        const bool v3 = has_x86_64_v3(), skx = v3 && has_skx_avx512_set(), z4 = skx && has_znver4_set();
+        bool unknown = false;
+        const int sel = cpu_isa_select(e, v3, skx, z4, &unknown);
+        if (unknown) fprintf(stderr, "DSV4_CPU_ISA=%s not known (avx2, skx, avx512, auto): auto\n", e);
+        return sel;
     }();
     return v;
 }
-const char* cpu_isa_name(int isa) { return isa == 1 ? "AVX-512" : isa == 0 ? "AVX2" : "none"; }
+const char* cpu_isa_name(int isa) { return isa == 1 ? "AVX-512" : isa == 2 ? "AVX-512BW" : isa == 0 ? "AVX2" : "none"; }
 
 // ---------------------------------------------------------------- lane
 void CpuLane::set_codebooks(const float* cb3, const float* cb2) {
@@ -234,7 +260,7 @@ void PfCpu::start(const std::vector<int>& cpus) {
         fprintf(stderr, "DSV4 CPU prefill workers need an x86-64-v3 CPU (AVX2, FMA, F16C, BMI2)\n");
         abort();
     }
-    isa_ == 1 ? cpu_avx512::pf_init() : cpu_avx2::pf_init();
+    isa_ == 1 ? cpu_avx512::pf_init() : isa_ == 2 ? cpu_skx::pf_init() : cpu_avx2::pf_init();
     for (size_t i = 0; i < cpus.size(); i++) th_.emplace_back([this, i, c = cpus[i]] {
         cpu_set_t cs;
         CPU_ZERO(&cs);
@@ -244,8 +270,8 @@ void PfCpu::start(const std::vector<int>& cpus) {
     });
 }
 void PfCpu::set_isa(int v) {
-    isa_ = v == 1 && cpu_isa() == 1 ? 1 : 0;   // (review rel3 L1: never above what the CPU has)
-    isa_ == 1 ? cpu_avx512::pf_init() : cpu_avx2::pf_init();   // (each build has its own tables)
+    isa_ = cpu_isa_supported(v) ? v : 0;
+    isa_ == 1 ? cpu_avx512::pf_init() : isa_ == 2 ? cpu_skx::pf_init() : cpu_avx2::pf_init();
 }
 void PfCpu::stop() {
     quit_ = true;
@@ -300,7 +326,8 @@ void PfCpu::worker(int id) {
         for (int j; (j = next_.fetch_add(1, std::memory_order_relaxed)) < nj_;) {
             const auto t0 = std::chrono::steady_clock::now();
             const Job& J = jobs_[j];
-            if (isa_ == 1) cpu_avx512::pf_job(J, xq_, xe_, xg.data(), h13.data(), hq.data());   // [dsv4-rel3-isa]
+            if (isa_ == 1) cpu_avx512::pf_job(J, xq_, xe_, xg.data(), h13.data(), hq.data());
+            else if (isa_ == 2) cpu_skx::pf_job(J, xq_, xe_, xg.data(), h13.data(), hq.data());
             else cpu_avx2::pf_job(J, xq_, xe_, xg.data(), h13.data(), hq.data());
             dn_[j].store(1, std::memory_order_release);
             ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
