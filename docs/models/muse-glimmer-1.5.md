@@ -63,13 +63,13 @@ The model name in requests is `muse-glimmer-1.5-30b-qengine`.
 
 ## What it needs
 
-- **One card with 24 GB, or two or three with 16 GB or more**, RTX 3000, 4000 or 5000 series. I can test on RTX 3090 cards only. The code for
-  the RTX 4000 and 5000 series is built in, but I know of nobody who has run it there yet.
+- **One card with 24 GB, or two or three with 16 GB or more**, RTX 3000, 4000 or 5000 series. I can test on RTX 3090 cards only. Users
+  have run it on one RTX 4090 ([#200](https://github.com/bpx03/QEngine/issues/200)) and on one to three RTX 5080 ([#196](https://github.com/bpx03/QEngine/issues/196)).
 - **On two cards with 16 GB** prompts are read in smaller pieces, because the cards do not hold all the weights twice. That takes longer; I have
   not measured it.
-- **One card with 16 GB** should start too, without the assistant and with a shorter context. I tried that on a 3090 with the rest of its
-  memory taken by another program: 120,832 tokens of context with about 16 GB free, 57,344 with 15.5 GB. I have not seen it on a real 16 GB
-  card.
+- **One card with 16 GB** starts too, without the assistant, so it writes one token per step. How much context fits depends on what is free. On a
+  3090 with the rest of its memory taken by another program I saw 120,832 tokens with about 16 GB free and 57,344 with 15.5 GB; an RTX 5080 with
+  16.4 GB free served the default 262,144 ([#196](https://github.com/bpx03/QEngine/issues/196)).
 - The engine takes all the cards that help, at most three, and the log says which ones and why another was left out. `QE_DEVICES=0` or
   `QE_DEVICES=0,2` picks them yourself.
 - **GPU P2P is optional.** It is found at the start. Without it the cards exchange their data through host RAM: the same text, but
@@ -77,7 +77,9 @@ The model name in requests is `muse-glimmer-1.5-30b-qengine`.
 - **Three cards on a board with one slow link.** On some boards a card is very slow when it sends to two others at once. The start measures
   this (a line `stores ... bytes a tick into two cards at once` for each card), and such a card then sends to one card only, which passes the
   data on. On the machine it was written for, one conversation went from 190 to 401 tok/s. Where no card is slow, nothing changes.
-  `GLIMMER_ROUTE=0` turns it off. In `main` since December 26, 2026. In 2.7.0 such a board writes the slow way; `QE_P2P=0` is faster there.
+  `GLIMMER_ROUTE=0` turns it off. Since 2.7.1; on 2.7.0 set `QE_P2P=0` on such a board.
+- **Two or three cards of different size** (another number of cores, for example an RTX 4070 Ti SUPER and an RTX 3060) work since 2.7.1. In 2.7.0
+  a prompt of about 200 tokens or more could end the server there with `unspecified launch failure`.
 - **Host RAM:** 32 GB is enough to run it. More RAM keeps more idle conversations (below).
 - Linux or [Windows](#windows), and an NVIDIA driver with CUDA 13.1 support, as for the other models.
 
@@ -169,7 +171,8 @@ The standard image and the `vision` image both run this model, with images and v
 
 ## Windows
 
-**Experimental, and not yet tested on a real Windows computer.** The installer has the engine, and the panel downloads both parts of the
+**Experimental: I have not run it on Windows myself.** Users have, on one RTX 4090 ([#200](https://github.com/bpx03/QEngine/issues/200)) and on two cards of different size
+([#201](https://github.com/bpx03/QEngine/issues/201)). The installer has the engine, and the panel downloads both parts of the
 model and sets up profiles for one, two and three cards. Cards on Windows have no GPU P2P, so several cards are slower there than on
 Linux. [More about Windows](../windows.md)
 

@@ -57,7 +57,7 @@ keep-alive and the log file are under [Failure handling](#failure-handling-and-h
 |---|---|---|
 | `server/run.sh <port>` | - | starts the server on `127.0.0.1:<port>`; extra arguments go to `server/app.py` |
 | `--model <dir>` (Docker `QE_MODEL`) | `models/Qwen3.8-27B-INT4` | the model directory; the engine is picked from its `config.json` (DeepSeek-V4.1-Flash: the GGUF files; Mistral 5 Nano: `params.json` and `tekken.json`) |
-| `QE_DEVICES` (Docker and compose: `QE_DEVICES`, else `QE_GPUS`) | `CUDA_VISIBLE_DEVICES` if set, else every GPU present (`nvidia-smi -L`; `0,1,2` without `nvidia-smi`); Inkling-2-Mini: one card unless set; GLM-5.3-Flash uses up to 4 (of more, the first 4; 4 cards are untested by me); DeepSeek-V4.1-Flash needs 3; Mistral 5 Nano one to four, each number with a [build of its own](build.md#build) ([one card](models/mistral-5-nano.md#one-card): Linux only); Muse Glimmer 1.5 takes those of the listed cards that help, at most 3 | physical GPU ids, e.g. `0,2` |
+| `QE_DEVICES` (Docker and compose: `QE_DEVICES`, else `QE_GPUS`) | `CUDA_VISIBLE_DEVICES` if set, else every GPU present (`nvidia-smi -L`; `0,1,2` without `nvidia-smi`); Inkling-2-Mini: one card unless set; GLM-5.3-Flash uses up to 4 (of more, the first 4; 4 cards are untested by me); DeepSeek-V4.1-Flash takes 3, or 2 or 4 with [`DSV4_NC`](#deepseek-v41-flash); Mistral 5 Nano one to four, each number with a [build of its own](build.md#build) ([one card](models/mistral-5-nano.md#one-card): Linux only); Muse Glimmer 1.5 takes those of the listed cards that help, at most 3 | physical GPU ids, e.g. `0,2` |
 | `--max-ctx` | `262144` | context per conversation (`256K`, `512K`, `1M` accepted); above 262,144 turns on YaRN RoPE scaling (factor context / 262,144; Flash-Next also needs `FLASH_KV=ram`; 27B: up to what the VRAM pool holds, 1,232,896 tokens on 3 cards and 623,616 on 2 with the defaults (16 slots; with `QE_MAX_SEQS=32` 1,075,200 and 417,792); `QE_KV_BITS=4` raises it) |
 | `--lsa` / `QE_LSA=auto` | off | 27B: sparse attention for long prompts (opt-in, lossy): 512K prompts about 2x faster, 1M about 3x, decode at 1M 2x. The released index map (Prefrontal AI, Apache-2.0) is downloaded on the first start into `~/.cache/qengine/lsa` (Docker: the `qengine-cache` volume); offline without it the server runs with full attention. `--lsa MAP` / `QE_LSA=MAP` takes a map file ([docs](#sparse-attention-for-long-prompts-opt-in)) |
 | `--think` | `1` | thinking on by default (a request's `chat_template_kwargs.enable_thinking`, or a top-level `enable_thinking`, wins) |
@@ -246,7 +246,7 @@ write Chinese sends those ids with `0`, or goes to a server without the list.
 | `FLASH_VRAM_LOW_MB` / `FLASH_VRAM_TARGET_MB` | `128` / `256` | Free memory per card below which resident expert groups move to host memory / up to which they move. They come back as soon as the other programs give the memory back (keeping 16 MB above the low mark free). | When another program on the cards needs more headroom. |
 | `FLASH_VRAM_CHUNK_MB` | `32` | Resident expert groups are held in chunks of this size, so they can move to host memory and back at the same address when another program takes VRAM. | Rarely. |
 | `FLASH_VRAM_STEP_MB` | `256` | The most memory one such move handles at a time, which bounds the host time per step. | Rarely. |
-| `FLASH_VMM_FALLBACK` | `1` | Flash-Next and Qwen4: where a normal allocation fails although the card has free memory (with P2P some cards let the others map only part of it, e.g. about 10.5 GB of a 20 GB RTX 3080), weights and expert buffers get memory mapped for their own card alone. `0` turns it off |
+| `FLASH_VMM_FALLBACK` | `1` | Flash-Next and Qwen4: where a normal allocation fails although the card has free memory (with P2P some cards let the others map only part of it, e.g. about 10.5 GB of a 20 GB RTX 3080), weights and expert buffers get memory mapped for their own card alone (since 2.7.1). The K/V cache still needs the shared part, so Qwen4 on two such cards may not start with its default pool. | `0` turns it off, to compare. |
 | `FLASH_ATTN_DMIN` | `16` | Decode attention of batched steps (launches of more than one wave of blocks): a row uses one key split per this many key tiles (at most 8 splits), so short contexts do not pay for 8 splits. Single-conversation steps keep every split. | `0`: always 8 splits. |
 | `FLASH_K0_SINGLE` | `0` | Without drafts (`--mtp-k 0`), several conversations decode in one batched step. `1` steps each conversation on its own, as before 1.7.0, which is slower (1.7.0 release, Qwen4-35B-A3B on one card, 4 conversations: 156 tok/s stepped one by one vs 481 tok/s batched). Also Qwen4-35B-A3B. | Only to compare with an older build. |
 | `FLASH_PRELOAD` | `1` | When CUDA was started before the engine (the vision encoder) with lazy module loading, the engine's kernels are loaded at start instead of at their first use. | `0`: off. |
@@ -462,7 +462,7 @@ went to the archive (19.2 -> 30.2 GB) and pinned prefixes (3.2 -> 5.0 GB).
 
 ### Image input
 
-With `--vision 1` (the Qwen3.8 models):
+With `--vision 1` (the Qwen models; the other models follow below):
 
 | variable | default | what it does |
 |---|---|---|
@@ -472,8 +472,8 @@ With `--vision 1` (the Qwen3.8 models):
 | `QE_VISION_CACHE_MB` | `2048` | Host-RAM cache of encoded images, so an image repeated in a conversation is encoded once. Raise it when conversations carry many distinct images. |
 | `QE_VISION_RETRY_S` | `60` | Seconds between retries of an encoder that failed on the GPU. A CUDA error or out-of-memory in the encoder first frees its memory, has the engine lend room and retries once (one `vision: encoder CUDA error` log line). Only if that fails too is the encoder marked unavailable: image requests get HTTP 503 while text is served as usual, `/health` says `degraded` with `vision: broken`, and the encoder is tried again at most this often. |
 
-`--vision-device` picks the GPU of the encoder (default: the last one), `--max-image-pixels` the largest image
-(default 4.2 MPix = 4,096 image tokens; larger images are downscaled). `--min-image-pixels` (Qwen models; default: the
+`--vision-device` picks the GPU of the encoder (default: the last one; DeepSeek-V4.1-Flash: the first), `--max-image-pixels` the largest image
+(default 4.2 MPix = 4,096 image tokens; larger images are downscaled). `--min-image-pixels` (Qwen models, since 2.7.1; default: the
 checkpoint's own minimum, 65,536) scales smaller images up to that area before they are encoded, for screenshots whose
 details are too small to be read: `--min-image-pixels 2359296` turns a 963 x 547 screenshot from 510 image tokens into
 2,368. It never goes past `--max-image-pixels`; `/api/stats` counts the enlarged images in `vision.floored`.
@@ -503,6 +503,10 @@ none stay on a card that drives a display. Images from earlier turns are not dec
 [Mistral 5 Nano table](#mistral-5-nano). `QE_VISION_CACHE_MB`, `QE_VISION_RETRY_S` and `--vision-device` work as above; `QE_VISION_STREAM` and
 `QE_VISION_RES32` do not apply. The long side of an image is scaled down to 1540 pixels, or to the square root of
 `--max-image-pixels` if that is smaller; an image of 1540 x 1540 takes 3,080 prompt tokens.
+
+**DeepSeek-V4.1-Flash** (since 2.7.1) has its own encoder too, with weights that are [a download of their own](models/deepseek-v4.1-flash.md#images).
+`QE_VISION_DTYPE`, `QE_VISION_CACHE_MB`, `QE_VISION_RETRY_S` and `--vision-device` work ([defaults](#deepseek-v41-flash)); `QE_VISION_STREAM`,
+`QE_VISION_RES32`, `--max-image-pixels` and `--min-image-pixels` do not apply. An image takes at most 1,024 prompt tokens.
 
 **Muse Glimmer 1.5** has its encoder inside the engine. Images and [videos](models/muse-glimmer-1.5.md#videos) are on without
 `--vision 1` and need no PyTorch. Images need Pillow. Videos need OpenCV (`opencv-python-headless`) or, where that is missing, the programs
@@ -551,8 +555,8 @@ Memory for one 1M-token conversation:
   (`FLASH_KV_RAM_TOKENS`, at least the context), pinned at start. It comes on top of the usual host memory (the
   52 GB n-gram table and the archive). The host-RAM plan counts it: on a host that is short of RAM the pool gets
   smaller first (never below one window), before the n-gram table leaves pinned memory.
-- **VRAM per card (3 cards):** 291 MB of indexer keys, plus a block cache of up to 886 MB while the long context
-  runs. The per-position buffers sized for 1M also cut the expert cache by about 3.5 GB per card, though their
+- **VRAM per card (3 cards):** 291 MB of indexer keys, plus a block cache of up to 3.5 GB (calculated; 886 MB up to 2.7.0,
+  with which the speeds here were measured) while the long context runs. The per-position buffers sized for 1M also cut the expert cache by about 3.5 GB per card, though their
   unused part is lent back to it. Short-request decode on such a server was about 1 % slower (347 vs 351 tok/s).
 - **VRAM per card (2 cards):** each card holds half of the positions, so it needs 436 MB of indexer keys plus the
   same block cache, and the expert cache shrinks by about 5.6 GB per card (from 15.8 to 10.1 GB). Short-request
@@ -871,9 +875,9 @@ Environment variables:
 | variable | default | what it does |
 |---|---|---|
 | `DSV4_NC` | `3` | cards the engine runs on, taken from the first visible ones: `3`, `2` (opt-in, experimental, see [two cards](models/deepseek-v4.1-flash.md#two-cards)), or `4` (opt-in since 2.5; P2P recommended, not required; measured by a user on four RTX 3090, see the [model page](models/deepseek-v4.1-flash.md#four-cards)). The exchange between the cards is tested at start. Any other value, too few cards or a failed test stops the start with the reason |
-| `DSV4_PD2` | `1` | two cards: a prompt is split over both, as on three. `0`: slower, for comparisons |
+| `DSV4_PD2` | `1` | two cards (since 2.7.1): a prompt is split over both, as on three. `0`: slower, for comparisons |
 | `DSV4_VISION_DIR` | `vision/` in or beside the model's directory | `--vision 1`: the directory with `vision.safetensors` ([images](models/deepseek-v4.1-flash.md#images)). `QE_VISION_DTYPE` (`fp16`; `bf16`, `fp32`), `QE_VISION_CACHE_MB` (`512` here) and `QE_VISION_RETRY_S` work as for the Qwen models. The server hands the file to the engine as `DSV4_IMAGES`, which nobody has to set |
-| `DSV4_ARCH_FLOOR_GIB` | by the host's RAM | GiB of host RAM that stay free before the archive drops idle conversations; at least 12, else the engine gives up expert copies first, which slows down replies |
+| `DSV4_ARCH_FLOOR_GIB` | 12 + 3 % of the RAM, at least 16 | GiB of host RAM that stay free before the archive drops idle conversations; at least 12, else the engine gives up expert copies first, which slows down replies |
 | `DSV4_XRING` | `vram` | four cards with P2P only: `host` sends the decode exchanges through pinned host memory instead of card to card, to compare the two |
 | `DSV4_EGMIRROR` | unset (off) | `<mirror of the first Engram file>,<mirror of the second>` (files 6 and 7 of the 1214 set): reflink copies of the two Engram shards, read beside the originals for faster long prompts. Only on btrfs or XFS, made with `cp --reflink=always` on the same filesystem (no extra disk space). Checked at start (same size, not older, same data blocks, sampled pages equal); anything else is logged and ignored, and a mirror that changes while the server runs is dropped |
 | `DSV4_EGURING` | `1` | Engram rows are read with io_uring (a few threads with deep queues); `0`: plain reads. If io_uring cannot start, the engine falls back to plain reads and logs `engram: io_uring unavailable (...): sync preads`; in Docker that is the default seccomp profile ([io_uring and seccomp](docker.md#io_uring-and-seccomp)) |
@@ -1836,7 +1840,7 @@ server/           run.sh, app.py (entry); core/ (routes, request checks, schedul
                   qetop.py (monitoring), templates/ (chat template)
 tests/            regression tests (engines, server, kernels)
 tools/            model conversion (convert_flash_next.py, convert_ngram_int8.py, convert_ngram_lowbit.py, convert_ngram_fp8.py), KL against BF16 (flash_kl_ref.py, flash_kl_compare.py), reference dumps, draft vocabulary,
-                  GLM-5.3-Flash data files (tools/glm/)
+                  GLM-5.3-Flash data files (tools/glm/), DeepSeek-V4.1-Flash file set and image weights (tools/dsv4/)
 bench/            serving_suite.py and the benchmark harness
 docs/             advanced.md: common settings, more settings, measurements, steering, troubleshooting;
                   models/ (one page per model), hardware.md, docker.md, build.md, clients.md, features.md (feature matrix),

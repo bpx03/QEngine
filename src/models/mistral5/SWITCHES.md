@@ -26,8 +26,8 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `M5_LANE_PARTS` | internal | 1 | `prefill_lane.cuh:32` | `4` | the parts of such an expert (4) |
 | `M5_LANE_ROWS` | internal | 1 | `prefill_lane.cuh:29` | `LANE_ROWS` | prompts on one card: an expert in host RAM that at most so many rows of a block use is computed by the proc... |
 | `M5_LANE_SPINS` | internal | 1 | `prefill_lane.cuh:67` | `200000` | empty looks of a lane's worker at its queue before it sleeps (200000: awake across the blocks of a chunk, a... |
-| `M5_LANE_STEP` | internal | 1 | `state.cuh:276` | `LANE_DEF` | The lane of a step: on where the prompts' lane is and the process has 16 processors or more with AVX-512, 2... |
-| `M5_LANE_WORKERS` | internal | 2 | `moe_placer.cuh:256` | `lane` | the parts are cut for so many (16: more parts than cores gain nothing, the sums wait for memory) |
+| `M5_LANE_STEP` | user | 1 | `state.cuh:276` | `LANE_DEF` | The lane of a step: on where the prompts' lane is and the process has 16 processors or more with AVX-512, 2... |
+| `M5_LANE_WORKERS` | user | 2 | `moe_placer.cuh:256` | `lane` | the parts are cut for so many (16: more parts than cores gain nothing, the sums wait for memory) |
 | `M5_LINKS` | user | 1 | `exchange_comm.cu:163` | `1` | 0: the exchanges of a prompt are not timed, the common choice stands, as in 2.6.2; off switch for a comparison |
 | `M5_LK_HI` | internal | 1 | `capi.cpp:96` |  | lookup drafts: a match this long drafts at once (12) |
 | `M5_LK_LMAX` | internal | 1 | `capi.cpp:97` |  | lookup drafts: drafts of a long match (7) |
@@ -93,4 +93,4 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `QE_P2P` | user | 2 | `step_rank.cuh:15` |  |  |
 | `QE_RESERVE_GB` | user | 1 | `state.cuh:166` |  | GB kept free per card beside the K/V pool, "0.8,2,0.8"; default 0.75 GiB, 1.25 on a card that drives a display |
 
-88 switches (25 user-facing, 63 internal or test), 122 reads.
+88 switches (27 user-facing, 61 internal or test), 122 reads.

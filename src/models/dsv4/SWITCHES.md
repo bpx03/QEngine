@@ -12,7 +12,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `DSV4_CFJP` | internal | 2 | `tier_lane_colform.h:517` | `0` | planes per pass by NR (DSV4_CFJP=1/2/4 forces one; outputs are identical for any JP) |
 | `DSV4_CFPFD` | internal | 2 | `tier_lane_colform.h:271` | `unset` | >= 0 |
 | `DSV4_CFSPF` | internal | 2 | `tier_lane_colform.h:279` | `unset` |  |
-| `DSV4_CFTPU` | internal | 2 | `tier_lane_isa.cpp:867` | `4` |  |
+| `DSV4_CFTPU` | internal | 2 | `tier_lane_isa.cpp:910` | `4` |  |
 | `DSV4_CKPT` | internal | 2 | `load.cuh:264` |  | (no private default path) |
 | `DSV4_CONE` | internal | 2 | `step_layer.cuh:267` |  | [dsv4-pf15-cone] causal cone at prefill: layers > CAND_SRC (20) read far positions only through layer 20's... |
 | `DSV4_CONELOG` | internal | 1 | `moe_prefill.cuh:140` | `unset` | [dsv4-pf15-cone] gate (DSV4_CONELOG=1, diagnostic only): this layer's host experts with all rows vs only th... |
@@ -50,9 +50,9 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `DSV4_FXMAX` | internal | 2 | `step_launch.cuh:191` | `unset` | [dsv4-pf10-fxl]: default 448 (k_fxm above DSV4_FXLMIN rows; cuBLAS wins beyond ~450 rows), clamped to 0 ..... |
 | `DSV4_FXMNT` | internal | 1 | `kernels/format_gguf_fxl.cuh:655` |  |  |
 | `DSV4_GDBG` | internal | 1 | `step_graph.cuh:201` | `unset` |  |
-| `DSV4_GGPFD` | internal | 4 | `tier_lane_gguf.h:760` | `0` |  |
+| `DSV4_GGPFD` | internal | 6 | `tier_lane_gguf.h:760` | `0` |  |
 | `DSV4_GG_FP32` | internal | 2 | `moe_decode_gguf.cuh:6` |  |  |
-| `DSV4_GG_GATHER` | internal | 2 | `tier_lane_gguf.h:86` | `unset` | 1 = planes where available (R16 default) |
+| `DSV4_GG_GATHER` | internal | 3 | `tier_lane_gguf.h:86` | `unset` | 1 = planes where available (R16 default) |
 | `DSV4_GQ8` | internal | 1 | `load_gguf_hooks.h:71` |  | [d14-200-i2a-wire] DSV4_GQ8=1 (opt-in, default off): the decode pool GEMV k_moe_gq8 (int8 x, format_gguf_i2... |
 | `DSV4_GQ8CHK` | internal | 2 | `load_gguf_hooks.h:74` |  | DSV4_GQ8CHK=1 (debug, synchronous): after every repack of an admitted slot, the slot is read back, unpacked... |
 | `DSV4_GQ8PACK_GRID` | internal | 2 | `kernels/format_gguf_gq8_pack.cuh:99` | `0` |  |
@@ -74,8 +74,8 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `DSV4_KVH_LOG` | internal | 2 | `kv.cuh:40` |  | timing lines per copy |
 | `DSV4_KVH_PINNED` | user | 2 | `kv.cuh:94` |  | off-switch: pageable |
 | `DSV4_KV_PACKED` | user | 1 | `engine.h:79` |  | 1 = packed 4-bit K/V rows (format_kvpack.h), 0 / unset = bf16 |
-| `DSV4_LANEPROF` | internal | 2 | `tier_lane_isa.cpp:600` |  | R24 [dsv4-r24-laneprof] |
-| `DSV4_LANESTEAL` | internal | 2 | `tier_lane.cpp:93` | `unset` | R24 [dsv4-r24-steal]: default, =0 off |
+| `DSV4_LANEPROF` | internal | 2 | `tier_lane_isa.cpp:643` |  | R24 [dsv4-r24-laneprof] |
+| `DSV4_LANESTEAL` | internal | 2 | `tier_lane.cpp:119` | `unset` | R24 [dsv4-r24-steal]: default, =0 off |
 | `DSV4_LCHECK` | internal | 1 | `kernels/drafter_i8.cuh:425` | `unset` | R23: DSV4_LCHECK=1 checks the drafter's own launches (debug; any earlier error is cleared first) |
 | `DSV4_LDSYNC` | internal | 2 | `load_host.cuh:274` |  | R24 [dsv4-r24-load]: GGUF host copies: the read of a layer overlaps the next layer's pinning (one read in f... |
 | `DSV4_LINKLANE` | internal | 2 | `tier_link_engine.h:33` |  | R8 "dev" only |
@@ -145,10 +145,10 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `DSV4_NOILV` | internal | 1 | `tier_plan.cuh:113` | `unset` | [dsv4-pf-ilv] staged / resident interleave: a card's processing order in which the staged experts keep thei... |
 | `DSV4_NOKVRING` | internal | 1 | `load_util.cuh:39` | `unset` | [dsv4-rel2-p1] window K/V layout: a ring of ARING rows per layer on the owner (row p & (ARING - 1), the pee... |
 | `DSV4_NOKVT` | internal | 1 | `step_launch.cuh:166` | `unset` | R10: fused window-KV tail off |
-| `DSV4_NOLANEPAR` | internal | 1 | `tier_lane_isa.cpp:622` | `unset` | phase 0: activation prep. R13: (row, 128-column group) units over the threads; quant_row works per group of... |
+| `DSV4_NOLANEPAR` | internal | 1 | `tier_lane_isa.cpp:665` | `unset` | phase 0: activation prep. R13: (row, 128-column group) units over the threads; quant_row works per group of... |
 | `DSV4_NOLB` | internal | 2 | `load.cuh:475` | `unset` |  |
 | `DSV4_NOLLGATE` | internal | 2 | `load.cuh:422` | `unset` |  |
-| `DSV4_NOLMR` | internal | 2 | `tier_lane_isa.cpp:527` |  |  |
+| `DSV4_NOLMR` | internal | 2 | `tier_lane_isa.cpp:570` |  |  |
 | `DSV4_NOMK8` | internal | 1 | `load_util.cuh:883` | `unset` | R22 [dsv4-r22-mk8]: Markov bias + argmax fused, int8 head; DSV4_NOMK8=1 = the R8 kernels (at load) |
 | `DSV4_NOMTQ` | internal | 1 | `tier_plan.cuh:116` | `unset` | [dsv4-pf-mtq] the remote cards' prefill expert work enqueued by helper threads (the one host thread fed ~12... |
 | `DSV4_NOOQ` | internal | 1 | `step_launch.cuh:170` | `unset` | R10: wo_a input quantized by the attention store off |
@@ -156,7 +156,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `DSV4_NOP2P` | user | 1 | `load.cuh:375` | `unset` | release prep: DSV4_NOP2P=1 = a stock driver (no peer access enabled at all; the driver stages cross-card co... |
 | `DSV4_NOPESNAP` | user | 2 | `capi.cpp:593` |  | off-switch |
 | `DSV4_NOPFAS` | internal | 1 | `attention.cuh:681` | `unset` | ---- [dsv4-pf4-asplit] prefill attention split over the cards (n > MAXR, Q8_0 shares). The owner computes q... |
-| `DSV4_NOPFORD` | internal | 1 | `tier_lane.cpp:152` | `unset` |  |
+| `DSV4_NOPFORD` | internal | 1 | `tier_lane.cpp:178` | `unset` |  |
 | `DSV4_NOPFWOB` | internal | 1 | `attention.cuh:692` | `unset` | [dsv4-pf14-owb] owner-side wo_b from DSV4_PFWOB_MIN rows (DSV4_NOPFWOB=1 off: every card its wo_b rows + fp... |
 | `DSV4_NOPFX` | internal | 2 | `load.cuh:474` | `unset` | only where the prefetch can run (pfx_on's static conditions); E_pfx_max = DSV4_PFX_MAX > 0 |
 | `DSV4_NOPFXD` | internal | 1 | `attention.cuh:682` | `unset` | [dsv4-pf4-pfxd] off: the predictor before the attention |
@@ -168,7 +168,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `DSV4_NOROUTEPUB` | internal | 2 | `step_launch.cuh:122` | `unset` | R20 [dsv4-r20-xh16]: bf16 xq in the run-ahead pack; only the fused routing tail writes bf16, so one predica... |
 | `DSV4_NORPQ` | internal | 1 | `kernels/router.cuh:241` | `unset` |  |
 | `DSV4_NOSHS` | internal | 1 | `step_launch.cuh:150` | `unset` | R17: shared expert on the side stream off |
-| `DSV4_NOSWPF` | internal | 1 | `tier_lane_isa.cpp:623` | `unset` | R13: software prefetch in the FP4 kernel |
+| `DSV4_NOSWPF` | internal | 1 | `tier_lane_isa.cpp:666` | `unset` | R13: software prefetch in the FP4 kernel |
 | `DSV4_NOTAILRA` | internal | 1 | `tier.cuh:56` |  |  |
 | `DSV4_NOTC5` | internal | 1 | `attention.cuh:689` | `unset` | [dsv4-pf13-attnsrc] off: k_attn_tc3 (same values) |
 | `DSV4_NOVGPOOL` | internal | 1 | `load_util.cuh:597` | `unset` | the plain cudaMalloc pool (no give-back) |
@@ -181,6 +181,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `DSV4_NOXH16` | internal | 1 | `step_launch.cuh:122` | `unset` | R20 [dsv4-r20-xh16]: bf16 xq in the run-ahead pack; only the fused routing tail writes bf16, so one predica... |
 | `DSV4_NOXPULL2` | internal | 1 | `attention.cuh:360` | `unset` | R10: one launch for the two peers' pulls |
 | `DSV4_NOXQH` | internal | 1 | `tier_plan.cuh:117` | `unset` | [dsv4-pf8-xqh] (in moe_prefill) |
+| `DSV4_NO_ROW4` | user | 2 | `tier_lane_gguf_skx.h:735` |  |  |
 | `DSV4_NSYS` | internal | 1 | `step_launch.cuh:608` |  |  |
 | `DSV4_PD2` | user | 1 | `engine.h:94` |  | [dsv4-pd2] on two cards the R11 distributed prefill runs as on three (its card gates are NC >= 2, DSV4_PD2=... |
 | `DSV4_PDCHK` | internal | 5 | `load.cuh:476` | `unset` |  |
@@ -213,9 +214,9 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `DSV4_SEEDTIER_MAX` | internal | 2 | `step_launch.cuh:142` | `unset` |  |
 | `DSV4_SEEDTIER_MIN` | internal | 2 | `step_launch.cuh:141` | `unset` |  |
 | `DSV4_SPARSE` | internal | 1 | `load_util.cuh:1183` |  |  |
-| `DSV4_SPARSE_DIR` | internal | 1 | `load_util.cuh:1196` |  |  |
-| `DSV4_SPARSE_GIB` | internal | 1 | `load_util.cuh:1212` |  |  |
-| `DSV4_SPARSE_T0` | internal | 2 | `load_util.cuh:1192` |  |  |
+| `DSV4_SPARSE_DIR` | internal | 1 | `load_util.cuh:1197` |  |  |
+| `DSV4_SPARSE_GIB` | internal | 1 | `load_util.cuh:1213` |  |  |
+| `DSV4_SPARSE_T0` | internal | 2 | `load_util.cuh:1193` |  |  |
 | `DSV4_SPECLOG` | internal | 1 | `main.cpp:609` | `unset` |  |
 | `DSV4_SPIN_US` | internal | 2 | `step_launch.cuh:123` | `0` | R20 diagnostic: delay per layer (verify passes) |
 | `DSV4_STATS` | user | 2 | `capi.cpp:71` |  | [dsv4-rel6-sched] DSV4_STATS=1 (benches): decode pass statistics summed over dsv4_step calls (as dsv4_run's... |
@@ -233,11 +234,11 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `DSV4_TIERRESET` | internal | 2 | `main.cpp:479` | `unset` |  |
 | `DSV4_VRAM_FLOOR_MB` | user | 1 | `kv.cuh:203` |  | free VRAM per card the guard keeps (MB, 128; 0 = off) |
 | `DSV4_VRAM_STEAL_MB` | internal | 1 | `load_util.cuh:1101` |  |  |
-| `DSV4_X1A` | user | 2 | `attention.cuh:425` |  | [dsv4-200-chainA] X1a (default on since [d14-defaults], DSV4_X1A=0 = off; T4): in a decode / verify pass th... |
+| `DSV4_X1A` | user | 2 | `attention.cuh:425` |  | [dsv4-200-chainA] X1a (default on since [d14-defaults], DSV4_X1A=0 = off): in a decode / verify pass the ow... |
 | `DSV4_XLOG` | internal | 2 | `step_launch.cuh:382` |  | DSV4_XLOG=1 (debug): an event behind every exchange launch of an eager pass, so a pass that waits for more... |
 | `DSV4_XQH_EW` | internal | 1 | `tier_plan.cuh:118` | `unset` |  |
 | `DSV4_XQH_PULL` | internal | 1 | `tier_plan.cuh:119` | `unset` | the helpers pull the packed rows after c.ev (any n) |
 | `DSV4_XQH_PUSH_MIN` | internal | 2 | `moe_prefill.cuh:39` | `4096` | pushed early from the owner (beside the shared expert) for chunks of >= DSV4_XQH_PUSH_MIN rows (default 409... |
 | `DSV4_XRING` | user | 1 | `load.cuh:395` |  | 4 cards with peer access: the decode rings in card (vram, default) or host memory |
 
-235 switches (28 user-facing, 207 internal or test), 350 reads.
+236 switches (29 user-facing, 207 internal or test), 355 reads.

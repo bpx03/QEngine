@@ -100,8 +100,8 @@ QEngine/server/run.sh 8080 --model "$PWD/models/Mistral-5-Nano"
 - **Images** with `--vision 1` (below).
 
 [Steering vectors](../advanced.md#activation-steering) work since 2.6.2, in `add` and `project` mode, on two and three
-cards, and since 2.7 on one card too. Writing is about 3 % slower for a conversation with a vector and unchanged for one without. Without GPU P2P 2.7.0 lost
-about a third in `project` mode; `main` since December 26, 2026 loses 5 to 6 %. Load your own with `QE_STEER`,
+cards, and since 2.7 on one card too. Writing is about 3 % slower for a conversation with a vector and unchanged for one without. Without GPU P2P
+a vector in `project` mode costs 5 to 6 % since 2.7.1; in 2.7.0 it cost about a third. Load your own with `QE_STEER`,
 or the published refusal direction that I tested: [download and command](../../vectors/README.md#mistral5_refusal-mistral-5-nano-since-262).
 
 Not supported: the disk cache (`--disk-cache`).
@@ -130,7 +130,8 @@ computes it.
 - **A processor with AVX2.** It helps with short pieces of a prompt (below 4,096 tokens) and, if it has 16 threads or more with AVX-512 or
   20 with AVX2, also while a reply is written. Half of its threads do this, at most 16. Without AVX2 the card does all the work, which is
   slower. If replies are slower than you expect, try fewer threads (`M5_LANE_WORKERS=8`) or none while a reply is written (`M5_LANE_STEP=0`).
-  2.7.0 kept nearly all threads of a desktop processor busy; bound to 20 threads and AVX2, my computer wrote 89 tok/s with it and 120 now.
+  2.7.0 kept nearly all threads of a desktop processor busy: bound to 20 threads and AVX2, my computer wrote 89 tok/s on code with it, and 125
+  since 2.7.1.
 
 **What is different from more cards**
 

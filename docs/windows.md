@@ -113,7 +113,8 @@ The model itself, its two modes and its settings are on the [model page](models/
 
 ## Muse Glimmer 1.5
 
-**Experimental:** the engine is built for Windows, but I have not run it there yet. Please tell me how it goes.
+**Experimental:** I have not run it on Windows myself. Users have, on one RTX 4090 ([#200](https://github.com/bpx03/QEngine/issues/200)) and on two cards of different size
+([#201](https://github.com/bpx03/QEngine/issues/201)). Please tell me how it goes on yours.
 
 The Models page offers it on one RTX 30, 40 or 50 series card with 24 GB, or on two or three with 16 GB or more. It downloads both parts from Meta,
 the model and its assistant (17.8 GB together), at the revisions I tested. The setups appear as profiles for

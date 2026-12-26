@@ -118,8 +118,8 @@ each of its rows to the top 64 tokens per card and the log-sum-exp over the voca
 over the full row). On Qwen4 the tokens its INT4-screen head rescores (the screen's best candidates, among them the
 greedy pick) carry their exact BF16 logits, as on the 27B, so a greedy reply's top entry is the emitted token. Like a greedy reply's text the values follow the batched step's kernels, so they can change in
 the low digits with the other conversations in the batch (`FLASH_LP_BATCH=0`: the old path). With structured output or a
-`tool_choice` constraint, in `pp`, and on the 27B, such a request decodes one token per step without draft speedup,
-about 3x slower, and while it runs a normal reply beside it drops to about 0.4-0.45 of its speed alone. In `pp` the numbers carry the mode's own
+`tool_choice` constraint, in `pp`, on the 27B and on Inkling-2-Mini (since 2.7.1), such a request decodes one token per step without draft speedup
+(about 3x slower on the 27B and in `pp`; Inkling-2-Mini: about 88 tok/s for one conversation on one RTX 3090), and while it runs a normal reply beside it drops to about 0.4-0.45 of its speed alone. In `pp` the numbers carry the mode's own
 rounding, so use `tp` for KL-grade measurements. On the 27B the top 64 values of each row are exact BF16 logits; the
 normaliser also sums the INT4 screen's values for the rest of the vocabulary (log-prob error about 0.01 at most).
 Prompt logprobs and `/v1/completions` are not available.
@@ -239,8 +239,8 @@ out. Mean tokens per decode step is not in the block; `[stats] SpecDecoding` in 
 ### Images
 
 `--vision 1` (Qwen4-35B-A3B, Flash-Next, the 27B, Mistral 5 Nano and [DeepSeek-V4.1-Flash](models/deepseek-v4.1-flash.md#images); Docker: the `vision` image) accepts images in OpenAI (`image_url`, data URLs or http(s))
-and Anthropic (`image` blocks) messages. The vision encoder runs in PyTorch on the last GPU (Flash-Next: ~0.6 GB of
-VRAM there, weights streamed from host RAM; 27B: ~1.3 GB; Mistral 5 Nano: larger images on several GPUs). Image tokens take part in prefix caching, keyed on the image
+and Anthropic (`image` blocks) messages. The vision encoder runs in PyTorch on the last GPU, on DeepSeek-V4.1-Flash on the first (Flash-Next: ~0.6 GB of
+VRAM there, weights streamed from host RAM; 27B: ~1.3 GB; DeepSeek-V4.1-Flash: ~0.7 GB; Mistral 5 Nano: larger images on several GPUs). Image tokens take part in prefix caching, keyed on the image
 content. A 1600×900 screenshot is encoded in about 0.14 s on Flash-Next. Unreadable images and video / audio parts get
 HTTP 400 ([videos](#videos) work on Muse Glimmer 1.5). No vision quality benchmark yet. Details: [docs/advanced.md](advanced.md#image-input).
 
@@ -488,7 +488,7 @@ monitor `server/qetop.py`. Both show the running version and build in the header
 - **Pinned system prompts**: the KV and state at the end of each agent kind's system prompt and tools are kept apart
   from the archive (`FLASH_PREFIX_GB` / `QE_PREFIX_GB`, 8 GB), so a new agent of that kind starts after its system
   prompt even when the archive is full.
-- There is no disk cache by default. With `--disk-cache DIR` (Qwen3.8-27B, Flash-Next and Qwen4; not Mistral 5 Nano or Muse Glimmer 1.5, 200 GB at most, `--disk-cache-gb`) conversations
+- There is no disk cache by default. With `--disk-cache DIR` (Qwen3.8-27B, Flash-Next and Qwen4 only; 200 GB at most, `--disk-cache-gb`) conversations
   are also written to files and survive a restart: a conversation that returns is read back instead of recomputed. Flash-Next
   has it since 1.3.5.3, experimental; details in
   [docs/advanced.md](advanced.md#disk-cache). A failing disk costs only the cache; the server keeps serving. Files are

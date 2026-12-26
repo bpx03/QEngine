@@ -15,13 +15,14 @@ their code, ideas, reports and tests are in the engine. Both lists are in the or
   ([#4](https://github.com/bpx03/QEngine/issues/4)) to corrupted long prompts
   ([#60](https://github.com/bpx03/QEngine/issues/60))
 - [jorgermp](https://github.com/jorgermp): GLM-5.3-Flash on four cards
-  ([#43](https://github.com/bpx03/QEngine/pull/43)), and the reports behind three fixes
+  ([#43](https://github.com/bpx03/QEngine/pull/43)), the reports behind three fixes
   ([#3](https://github.com/bpx03/QEngine/issues/3), [#21](https://github.com/bpx03/QEngine/issues/21),
-  [#44](https://github.com/bpx03/QEngine/issues/44))
+  [#44](https://github.com/bpx03/QEngine/issues/44)), and numbers from four cards that made Mistral 5 Nano choose the faster way for prompts ([#188](https://github.com/bpx03/QEngine/issues/188))
 - [Hazelhof](https://github.com/Hazelhof): DeepSeek's context in 3.6x less memory
   ([#194](https://github.com/bpx03/QEngine/pull/194)), the draft limit of Flash-Next made visible ([#166](https://github.com/bpx03/QEngine/pull/166)), and more than twenty
   reports measured on up to four RTX 5080, from a crash at load ([#11](https://github.com/bpx03/QEngine/issues/11)) to large images on 16 GB
-  cards ([#190](https://github.com/bpx03/QEngine/issues/190))
+  cards ([#190](https://github.com/bpx03/QEngine/issues/190)) and Muse Glimmer 1.5 on RTX 5080 ([#196](https://github.com/bpx03/QEngine/issues/196)); also tests of other people's pull requests, which found two
+  mistakes in DeepSeek on two cards ([#172](https://github.com/bpx03/QEngine/pull/172), [#174](https://github.com/bpx03/QEngine/pull/174))
 - [Berberian007](https://github.com/Berberian007): more W4A16 exports in the Flash-Next converter
   ([#23](https://github.com/bpx03/QEngine/pull/23)), and the report that NVLink bridges stayed unused
   ([club-3090 #2000](https://github.com/noonghunna/club-3090/issues/2000))
@@ -30,12 +31,12 @@ their code, ideas, reports and tests are in the engine. Both lists are in the or
   ([#40](https://github.com/bpx03/QEngine/issues/40), [#41](https://github.com/bpx03/QEngine/issues/41),
   [#47](https://github.com/bpx03/QEngine/issues/47), [#175](https://github.com/bpx03/QEngine/issues/175))
 - [liqlos](https://github.com/liqlos): lookup drafts on pipeline stages
-  ([#124](https://github.com/bpx03/QEngine/pull/124))
+  ([#124](https://github.com/bpx03/QEngine/pull/124)), and the proposal behind drafts from earlier replies, now on by default ([#125](https://github.com/bpx03/QEngine/pull/125))
 - [zhanmu-tw](https://github.com/zhanmu-tw): dashboard statistics that can be selected and copied
   ([#143](https://github.com/bpx03/QEngine/pull/143))
 - [wannagoxuf](https://github.com/wannagoxuf): DeepSeek-V4.1-Flash on two cards ([#172](https://github.com/bpx03/QEngine/pull/172),
   [#174](https://github.com/bpx03/QEngine/pull/174)) and with a smaller drafter ([#173](https://github.com/bpx03/QEngine/pull/173)), and before that on four, before the engine could do it
-  ([#147](https://github.com/bpx03/QEngine/pull/147))
+  ([#147](https://github.com/bpx03/QEngine/pull/147)); and a first version of its image input, whose way into the engine mine follows ([#176](https://github.com/bpx03/QEngine/pull/176))
 - [auggiesoft](https://github.com/auggiesoft): long conversations that stay in the archive beside many short requests
   ([#167](https://github.com/bpx03/QEngine/pull/167), [#183](https://github.com/bpx03/QEngine/pull/183))
 - [ben0112](https://github.com/ben0112): DeepSeek's processor code for Xeons from Skylake-SP to Cooper Lake
@@ -64,21 +65,23 @@ their code, ideas, reports and tests are in the engine. Both lists are in the or
 - [scrugo-labs](https://github.com/scrugo-labs): replies that stopped at a quoted template marker
   ([#7](https://github.com/bpx03/QEngine/issues/7))
 - [cristianflorett](https://github.com/cristianflorett): slow decode through host memory
-  ([#20](https://github.com/bpx03/QEngine/issues/20)) and arrays too small for six cards
-  ([#157](https://github.com/bpx03/QEngine/issues/157))
+  ([#20](https://github.com/bpx03/QEngine/issues/20)), arrays too small for six cards
+  ([#157](https://github.com/bpx03/QEngine/issues/157)), and the idea of DeepSeek's packed context ([#151](https://github.com/bpx03/QEngine/issues/151))
 - [chimpera](https://github.com/chimpera): memory placement on boards that do not report their NUMA nodes
   ([#16](https://github.com/bpx03/QEngine/pull/16))
 - [FurudeErika](https://github.com/FurudeErika): measurements on two cards that made the start-up log clearer
   ([#22](https://github.com/bpx03/QEngine/issues/22))
 - [dgaglioni](https://github.com/dgaglioni): aborts in long agent runs without P2P
-  ([#25](https://github.com/bpx03/QEngine/issues/25))
+  ([#25](https://github.com/bpx03/QEngine/issues/25)), and the idea of preparing a long prompt in a thread of its own ([#186](https://github.com/bpx03/QEngine/pull/186))
 - [gbinka](https://github.com/gbinka): the cause of those aborts ([#34](https://github.com/bpx03/QEngine/pull/34))
+- [long4994](https://github.com/long4994): the request for DeepSeek-V4.1-Flash on two cards ([#38](https://github.com/bpx03/QEngine/issues/38))
 - [pancakeseo](https://github.com/pancakeseo): restore points for agents that change the end of a prompt
   ([#48](https://github.com/bpx03/QEngine/issues/48))
 - [andrew-d](https://github.com/andrew-d): garbled parallel replies with the bf16 cache, cause included
   ([#49](https://github.com/bpx03/QEngine/issues/49))
 - [turnavies](https://github.com/turnavies): a transfer path that changed the output of long prompts, and how to fix it
-  ([#50](https://github.com/bpx03/QEngine/issues/50), [#51](https://github.com/bpx03/QEngine/pull/51))
+  ([#50](https://github.com/bpx03/QEngine/issues/50), [#51](https://github.com/bpx03/QEngine/pull/51)),
+  and the request for `logprobs` on Inkling-2-Mini ([#52](https://github.com/bpx03/QEngine/issues/52))
 - [fricwalter](https://github.com/fricwalter): the cause of the start-up fault under WSL2, found independently, and the test of the fix
   ([#69](https://github.com/bpx03/QEngine/issues/69))
 - [MistyMoonR](https://github.com/MistyMoonR): three bugs with `--replicas`

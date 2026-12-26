@@ -173,7 +173,8 @@ hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir <model dir>/dflash2
   `FLASH_DFLASH_ADAPT=0` restores the fixed 5-draft steps of 2.2.0. When the reply copies a long run of earlier text
   (a function signature, a file being edited), a single conversation also verifies up to 16 tokens copied from its
   history in one step; with long histories it asks for a longer match and pauses after a copy that did not hold.
-  `FLASH_LK_DFL=0` turns these copied steps off (since 2.5), `FLASH_LOOKUP=0` every copied draft.
+  `FLASH_LK_DFL=0` turns these copied steps off (since 2.5), `FLASH_LOOKUP=0` every copied draft. Since 2.7.1 drafts are
+  also copied from the last replies to other conversations ([`FLASH_CORPUS`](../advanced.md#qwen38-flash-next)).
 - **Output:** verification is unchanged (greedy and sampled), so the drafter changes speed, not the output
   distribution. Greedy text can still differ at near-ties when another number of drafts is checked in a step (another setting, another card).
 - **Settings:** `FLASH_DFLASH=0` turns it off (nothing is downloaded); `FLASH_DFLASH_MODEL=<file>` points to the drafter file.

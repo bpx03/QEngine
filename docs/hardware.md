@@ -47,8 +47,8 @@ and a source build targets the GPUs it finds (`-DCMAKE_CUDA_ARCHITECTURES` sets 
 | series | code | what has run on it |
 |---|---|---|
 | RTX 3000 | sm_86 | 3090: all tuning (82 SMs, tile shapes, split counts, memory budgets) targets it, and everything published here was measured on it. Community: 4× modded 3080 20 GB ([#9](https://github.com/bpx03/QEngine/issues/9)) |
-| RTX 4000 | sm_89 | community: 2× 4090 with Qwen4-35B-A3B ([#103](https://github.com/bpx03/QEngine/discussions/103)) |
-| RTX 5000 | sm_120 | community: 2× 5090 ([club-3090 #1826](https://github.com/noonghunna/club-3090/issues/1826)), 4× 5080 16 GB ([#13](https://github.com/bpx03/QEngine/issues/13)) |
+| RTX 4000 | sm_89 | community: 2× 4090 with Qwen4-35B-A3B ([#103](https://github.com/bpx03/QEngine/discussions/103)) and with DeepSeek-V4.1-Flash ([#172](https://github.com/bpx03/QEngine/pull/172)), 1× 4090 with Muse Glimmer 1.5 on Windows ([#200](https://github.com/bpx03/QEngine/issues/200)) |
+| RTX 5000 | sm_120 | community: 2× 5090 ([club-3090 #1826](https://github.com/noonghunna/club-3090/issues/1826)), 4× 5080 16 GB ([#13](https://github.com/bpx03/QEngine/issues/13)), the same cards with Mistral 5 Nano ([#190](https://github.com/bpx03/QEngine/issues/190)), Muse Glimmer 1.5 on one to three ([#196](https://github.com/bpx03/QEngine/issues/196)) and DeepSeek-V4.1-Flash on two ([#172](https://github.com/bpx03/QEngine/pull/172)) |
 
 The 4000 and 5000 series use the settings tuned for the 3090, so they may have speed left unused. What limits a card
 is its memory; see below.
@@ -68,7 +68,7 @@ How many cards each model runs on:
 | Qwen4-35B-A3B | 2 | tensor parallel; P2P not needed |
 | Qwen4-35B-A3B | 3 | [mixed replicas](models/qwen4-35b-a3b.md#three-cards-mixed-replicas) (two cards + one card behind one port); `QE_REPLICAS=0`: tensor parallel over all three, for one user |
 | Qwen4-35B-A3B | one 8-16 GB card, or two cards whose smaller one has 8-12 GB | small-VRAM mode (slower) |
-| DeepSeek-V4.1-Flash | 3 × 24 GB plus about 170 GB of host RAM; RTX 3000 / 4000 series only | tensor parallel |
+| DeepSeek-V4.1-Flash | 3 × 24 GB plus about 170 GB of host RAM; [2](models/deepseek-v4.1-flash.md#two-cards) (experimental) and [4](models/deepseek-v4.1-flash.md#four-cards) are opt-in; RTX 3000 and 4000 series, RTX 5000 only run by users | tensor parallel |
 | GLM-5.3-Flash | 3 × 24 GB plus about 192 GB of host RAM | tensor parallel |
 | gpt-oss-120B | 3 × 24 GB; compute capability 8.6 (8.9 runs, untested) | all in VRAM |
 | Inkling-2-Mini | 1 × 24 GB, or 2 with GPU P2P; compute capability 8.6 only | all in VRAM |
@@ -139,7 +139,7 @@ GPU selection: `QE_DEVICES=0,2` (physical ids; Docker `QE_GPUS`), or `--devices`
 `CUDA_VISIBLE_DEVICES`). With neither `QE_DEVICES` nor `CUDA_VISIBLE_DEVICES` set, `server/run.sh` uses every GPU
 present (counted with `nvidia-smi -L`; `0,1,2` when `nvidia-smi` is missing); Inkling-2-Mini still takes one card,
 GLM-5.3-Flash takes up to four (of more, the first four; I have not tested four myself), and DeepSeek-V4.1-Flash needs
-three (two with `DSV4_NC=2`, experimental, or four with `DSV4_NC=4`, both opt-in; a user has run it on [four RTX 3090](models/deepseek-v4.1-flash.md#four-cards)). On a machine with more than 3 cards, set `QE_DEVICES` to pick them. The 27B and Flash-Next lock the GPUs they use: a second one of them on a card in use stops
+three ([two](models/deepseek-v4.1-flash.md#two-cards) with `DSV4_NC=2`, experimental, or [four](models/deepseek-v4.1-flash.md#four-cards) with `DSV4_NC=4`, run by a user; both opt-in). On a machine with more than 3 cards, set `QE_DEVICES` to pick them. The 27B and Flash-Next lock the GPUs they use: a second one of them on a card in use stops
 at start with the first one's pid and command line (`QE_ALLOW_SHARED_GPU=1` skips the check). The other engines take
 no lock.
 

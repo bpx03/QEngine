@@ -30,7 +30,8 @@ server/run.sh 8080 --model models/Qwen3.8-Flash-Next-QE-INT4      # Docker: -e Q
 - attention KV in FP8, split by position over the cards, with the indexer's top-512 block selection beyond 2K
   tokens; 262,144 tokens of context per conversation;
 - MTP drafts plus lookup drafts (one conversation decoding alone: 3 to 5 drafts per step, picked from the draft head's
-  confidence; batched steps: up to 3), steps launched ahead, CUDA graphs;
+  confidence; batched steps: up to 3), since 2.7.1 also copied from the last replies to other conversations
+  ([`FLASH_CORPUS`](../advanced.md#qwen38-flash-next)); steps launched ahead, CUDA graphs;
 - up to 16 conversations at once by default, 32 on 3 cards of 24 GB (`FLASH_MAX_SEQS`, 1 to 32), with batched decoding
   (above 16 decoding conversations one launch of up to 64 rows); since 2.1 the slots are
   dynamic: the server starts with one, takes more as conversations need them and gives idle ones' memory back to the

@@ -4,8 +4,8 @@ Back to the [README](../../README.md). Settings for every model: [common setting
 
 **DeepSeek-V4.1-Flash-1214** (the December 14, 2026 checkpoint): a large sparse
 mixture-of-experts model (384 routed experts per layer, Engram n-gram memory, compressed sparse attention) on three
-24 GB cards plus about 170 GB of host RAM, with a DSpark draft model, 262K context. RTX 3000 / 4000 series only. Needs
-QEngine 2.5.0 or later.
+24 GB cards plus about 170 GB of host RAM, with a DSpark draft model, 262K context. It reads text and [images](#images), and runs on
+[two cards](#two-cards) as an experiment. Needs QEngine 2.5.0 or later; images and two cards need 2.7.1.
 
 **Weights**: [bpx03/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-QEngine](https://huggingface.co/bpx03/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-QEngine), 343.7 GB:
 Unsloth's UD-IQ2_XXS routed experts, and my conversion of the other weights (dense Q8_0, Engram tables Q6_K, the drafter);
@@ -15,7 +15,7 @@ Headline speed and quality: the [headline numbers](../benchmarks.md#headline-num
 ## How it runs
 
 DeepSeek-V4.1-Flash-1214: 40 layers, 384 routed experts per layer plus a shared expert, Engram n-gram memory tables and
-compressed sparse attention. QEngine runs it on three 24 GB cards plus host RAM, with the DSpark draft model for
+compressed sparse attention. QEngine runs it on three 24 GB cards (or [two](#two-cards) or [four](#four-cards), opt-in) plus host RAM, with the DSpark draft model for
 speculative decoding. It runs in the same server and API as the other models, with the
 limits listed below.
 
@@ -56,9 +56,10 @@ is ready after about 35 s on my machine (files read from NVMe, derived files alr
 
 **What it needs**
 
-- **Three NVIDIA cards with 24 GB each** (two and four are opt-in, [below](#two-cards)), compute capability 8.6 or 8.9 (RTX 3090 / 3090 Ti, RTX 4090; tuned
+- **Three NVIDIA cards with 24 GB each** ([two](#two-cards) and [four](#four-cards) are opt-in), compute capability 8.6 or 8.9 (RTX 3090 / 3090 Ti, RTX 4090; tuned
   on the 3090). The DSV4 engine is built for sm_86 only, which runs on RTX 4000 (sm_89) cards as is; RTX 5000 cards
-  (sm_120) are not supported in 1.6. The engine uses the first three visible cards (`QE_DEVICES`); a fourth is
+  (sm_120) have no code of their own: the driver translates the engine's code for them. I have none; a user has run the model on
+  RTX 5080 cards with 16 GB ([#172](https://github.com/bpx03/QEngine/pull/172)). The engine uses the first three visible cards (`QE_DEVICES`); a fourth is
   ignored unless `DSV4_NC=4` is set, and two need `DSV4_NC=2` (without it `server/run.sh` and the image stop at start with a message when fewer than three are visible). The expert pool on each card is sized from its free VRAM, so a card that drives a
   desktop works, with fewer experts in VRAM.
 - **GPU P2P between every pair of cards is recommended, not required.** With it, the context reservation is lazy:
@@ -86,7 +87,7 @@ is ready after about 35 s on my machine (files read from NVMe, derived files alr
   (`--engine-args "--cpu-threads N"`).
 - Linux and an NVIDIA driver with CUDA 13.1 support, as for the other models.
 
-<a id="two-cards"></a>**Two cards (opt-in, experimental, in `main` since December 2026)**
+<a id="two-cards"></a>**Two cards (opt-in, experimental, since 2.7.1)**
 
     DSV4_NC=2 server/run.sh 8080 --model models/DeepSeek-V4.1-Flash-1214-QEngine/UD-IQ2_XXS
 
@@ -99,9 +100,9 @@ Two cards hold fewer experts, so the processor and the host RAM do more of the w
 | two cards, P2P | 98 tok/s | 65 tok/s | 2,900 tok/s |
 | two cards, no P2P | 82 tok/s | 53 tok/s | 1,920 tok/s |
 
-- **A crash right after a start is fixed.** On two RTX 5080 an earlier version stopped twice with `unspecified launch failure`. I could make the same failure happen on
-  my cards: a GPU program was loaded in the middle of a pass while another card waited for it. All of them are loaded at the start now. I have not
-  seen it on two RTX 5080 myself, so if it comes back, please open an issue with the log.
+- **A crash right after a start is fixed, as far as I can tell.** On two RTX 5080 a development version stopped twice with `unspecified launch failure`.
+  I could make the same failure happen on my cards: a GPU program was loaded in the middle of a pass while another card waited for it. All of them
+  are loaded at the start now. I have no RTX 5080 to check it on, so if it comes back, please open an issue with the log.
 - `DSV4_PD2=0` reads prompts without the split over both cards, which is slower (42,000 tokens: 2,400 instead of 3,730 tok/s). It is for comparisons.
 
 <a id="four-cards"></a>**Four cards (opt-in, since 2.5)**
@@ -132,15 +133,16 @@ More results are welcome.
 - Greedy text can differ from three cards after a while, as with another amount of free VRAM (see Known limits).
 - One card, or more than four, are not supported.
 
-<a id="images"></a>**Images (in `main` since December 2026)**
+<a id="images"></a>**Images (since 2.7.1)**
 
-The GGUF files hold the text model only. The weights for images (0.97 GB) come from DeepSeek's own repository, once:
+The GGUF files hold the text model only. The weights for images (0.97 GB) come from DeepSeek's own repository, once. The script is in the
+source tree, not in the Docker images, and needs only Python 3:
 
     python3 tools/dsv4/get_vision.py models/DeepSeek-V4.1-Flash-1214-QEngine/vision
     server/run.sh 8080 --model models/DeepSeek-V4.1-Flash-1214-QEngine/UD-IQ2_XXS --vision 1
 
 The server looks for `vision/vision.safetensors` in the model's directory and beside it; `DSV4_VISION_DIR` names another place. From source it needs PyTorch,
-as for the Qwen models; with Docker take the `vision` image. Requests are the same as for the other models ([API](../api.md)): several images in one
+as for the Qwen models; with Docker take the [`vision` image](#docker). Requests are the same as for the other models ([API](../api.md)): several images in one
 message, images in earlier turns and in tool results.
 
 - An image takes up to 1,024 tokens, larger ones are scaled down to that as in the original, very small ones up. A new image is computed in about 0.1 s
@@ -149,8 +151,8 @@ message, images in earlier turns and in tool results.
   those of the published bf16 code. The text model treats an image as the original does, including the separate choice of experts for image positions.
 - It keeps about 0.7 GB of the first card (`--vision-device` picks another one), so a few experts fewer fit there. The speed of text was the same in
   my runs, and without `--vision` nothing changes.
-- Tested on three and on two RTX 3090: 14 of 14 questions about numbers, shapes, a chart, photos and small print, and eight conversations side by
-  side, each with its own picture.
+- Tested on three and on two RTX 3090: 14 of 14 questions about numbers, shapes, a chart, photos and small print on each, and on three cards eight
+  conversations side by side, each with its own picture. I have not run it on cards with 16 GB.
 
 **What works**
 
@@ -161,6 +163,7 @@ message, images in earlier turns and in tool results.
   `max` / `xhigh`, or a number 1-100 (default 75); `none` turns thinking off. The reasoning comes back in
   `reasoning_content` (OpenAI) or thinking blocks (Anthropic). The thinking budget (`--thinking-budget`, a request's
   `thinking.budget_tokens` / `thinking_budget`) closes the reasoning at its count.
+- **[Images](#images)** with `--vision 1`, since 2.7.1.
 - **Tool calls** in the OpenAI and Anthropic formats (the model's own DSML call blocks are parsed into tool calls),
   `tool_choice` (`auto`, `none`, `required`, a named tool) and **structured output** (`response_format` `json_object`
   / `json_schema`).
@@ -190,7 +193,7 @@ message, images in earlier turns and in tool results.
 
 **Known limits**
 
-- [Images](#images) with `--vision 1`, in `main` since December 2026. No logprobs, no presence / frequency penalty (the DSV4 sampler has none). Activation
+- No logprobs, no presence / frequency penalty (the DSV4 sampler has none). Activation
   steering works with your own vectors (`QE_STEER` / `QE_STEER_DIR`: hidden size 5120, layers 0..39, or one shared
   direction; see [Activation steering](../advanced.md#activation-steering)); no vector is included for this model.
 - **Constrained replies**: structured output and `tool_choice` `required` / a named tool decode greedy replies
@@ -231,6 +234,8 @@ Maya-S files, revision `c33d87b8`): nothing to convert or download again, the sa
   Symbolic links inside the mount must resolve inside the container (mount their targets at the same paths). The
   image carries the DSV4 engine built for sm_86 only (it runs on sm_89 cards as is). Engine settings go in with `-e`
   (`-e DSV4_EGMIRROR=...`), server flags in `QE_EXTRA_ARGS` (`--route-margin 0.05`).
+- **Images:** fetch the weights on the host into `vision/` beside `UD-IQ2_XXS/` ([above](#images)), take `ghcr.io/bpx03/qengine:vision` and add
+  `--vision 1` after the image name. The mount above holds the folder already.
 - Docker's default seccomp profile blocks io_uring, so the engine reads its Engram rows with plain reads and logs
   `engram: io_uring unavailable (Operation not permitted): sync preads` at start. Typical prose is barely affected;
   prompts with many Engram reads lose around 10 % of prefill speed. [io_uring and seccomp](../docker.md#io_uring-and-seccomp)
@@ -238,7 +243,7 @@ Maya-S files, revision `c33d87b8`): nothing to convert or download again, the sa
 
 ## Settings
 
-The [common settings](../advanced.md#common-settings) apply (`--max-ctx`, `--think`, `--reasoning-effort`, `--thinking-budget`, `--temperature`,
+The [common settings](../advanced.md#common-settings) apply (`--max-ctx`, `--think`, `--reasoning-effort`, `--thinking-budget`, `--vision`, `--vision-device`, `--temperature`,
 `--top-p`, `--served-name`, `--host`, `--port`, `--metrics-port`); presence / frequency penalties do
 not; activation steering (`QE_STEER*`) does. The full list is in [docs/advanced.md](../advanced.md#deepseek-v41-flash).
 

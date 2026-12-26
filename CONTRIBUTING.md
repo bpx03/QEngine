@@ -106,8 +106,8 @@ prompt. Runners print prefill time and decode tok/s; every server reply carries 
 | You have | You can check on the GPU |
 |---|---|
 | 1 card, 8-16 GB | Qwen4-35B-A3B in small-VRAM mode |
-| 1 card, 24 GB | Qwen4-35B-A3B; Qwen3.8-27B; Inkling-2-Mini (RTX 3090 class) |
-| 2 cards | the above and Qwen3.8-Flash-Next |
+| 1 card, 24 GB | Qwen4-35B-A3B; Qwen3.8-27B; Muse Glimmer 1.5; Inkling-2-Mini (RTX 3090 class); with 64 GB of RAM on Linux also Mistral 5 Nano |
+| 2 cards | the above and Qwen3.8-Flash-Next; with enough host RAM also DeepSeek-V4.1-Flash (`DSV4_NC=2`) |
 | 3 x 24 GB | the above and gpt-oss-120B (RTX 3090 class); with enough host RAM also DeepSeek-V4.1-Flash and GLM-5.3-Flash |
 
 Otherwise build the engine, run the CPU tests, and write in the PR what you could not run. I run the missing GPU checks.
