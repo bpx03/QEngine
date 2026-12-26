@@ -314,6 +314,7 @@ static void forward(Engine* E, int s, int n) {
     E->dyn_early = false;   // eager forwards apply the tier themselves   // R10: invalidates a step graph captured ahead
     E->xseq++;
     img_begin(E, s, n);   // [dsv4-images]
+    const ImgEnd img_end{E};
     const auto pf_te = clk::now();
     if (E->eg_nvme) eg_prefetch(E, s, n);
     if (pf_on() && n > MAXR) { g_pf.egsub += ms_since(pf_te); g_pf.egrows += (long)E->egr.njobs.load(); }
@@ -326,7 +327,8 @@ static void forward(Engine* E, int s, int n) {
     const int nt = n > MAXR && !emb_mt_off ? std::min(8, std::max(1, n / 256)) : 1;
     auto emb_slice = [E, s, n, nt](int t) {
         for (int i = (int)((long)n * t / nt); i < (int)((long)n * (t + 1) / nt); i++)
-            emb_row(E, E->toks[s + i], E->h_emb + (size_t)i * D);
+            if (E->toks[s + i] >= IMG_TOKEN) memcpy(E->h_emb + (size_t)i * D, E->images.row(E->toks.data(), s + i), (size_t)D * 2);   // [dsv4-images] (prefill() has looked that it is there)
+            else emb_row(E, E->toks[s + i], E->h_emb + (size_t)i * D);
     };
     std::vector<std::thread> embt;
     int ns = 1;   // slices handed to threads: 1..ns-1
@@ -502,6 +504,7 @@ static void forward(Engine* E, int s, int n) {
                     }
                 }
             }
+            E->img_a = a;   // [dsv4-images] cone_shift moved the rows, the mask stays
             layer_fwd(E, l, s + a, n - a, &selk);
             if (n > MAXR) kv_out(E, l, s, n);   // [dsv4-rel2-p1]
         }

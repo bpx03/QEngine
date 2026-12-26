@@ -990,7 +990,7 @@ void Worker::alloc_state() {
 #endif
     lk_lmax_ = env_set("FLASH_LK_LMAX") ? std::min(MAXP - 1, env_int("FLASH_LK_LMAX", 16)) : 16;
     lk_llo_ = std::min(lk_llo_, lk_lmax_);
-    if (lk_avail_ || (p_.pp() && env_int("FLASH_CORPUS", 0) > 0)) {
+    if (lk_avail_ || (p_.pp() && getenv("FLASH_CORPUS") && atoi(getenv("FLASH_CORPUS")) > 0)) {
         hd_ = (int*)dalloc((size_t)(max_ctx_ + 64) * 4);
         hn_d_ = (int*)dalloc(4);
         lkbest_ = (unsigned long long*)dalloc(8);

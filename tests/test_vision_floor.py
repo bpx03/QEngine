@@ -69,5 +69,10 @@ v.smart_resize(1600, 1600)
 v.smart_resize(8000, 8000)
 check(v.n_floored == 2, f"floor counter: the 2 floor-upscales counted, got {v.n_floored}")
 
+# 7. very thin images: the shorter side is one patch already, so the longer one gives way (both branches)
+for fl, hw in ((FLOOR, (1, 20000)), (FLOOR, (20000, 1)), (256 * 256, (1, 1000000))):
+    h, w = enc(fl, CAP).smart_resize(*hw)
+    check(h * w <= CAP and min(h, w) >= 32, f"thin image: {hw[0]}x{hw[1]} -> {h}x{w} = {h * w} <= cap {CAP}")
+
 print("test_vision_floor:", "ALL-PASS" if not fails else f"{len(fails)} FAILURES")
 sys.exit(1 if fails else 0)

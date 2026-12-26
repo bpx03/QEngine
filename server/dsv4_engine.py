@@ -382,7 +382,7 @@ class Dsv4Engine(SteeringMixin):
             self.fns.add("qe_drv_gate")
         self._sel = self._c_sel = None   # the next start's selection; the one the C API holds now
         self.caps = {"chunked": True, "batch": True, "cache": True, "archive": True, "monitor": True, "stops": True,
-                     "grammar": c.has_logits, "logprobs": False, "vision": c.has_images,
+                     "grammar": c.has_logits, "logprobs": False, "vision": getattr(c, "has_images", False),
                      "qe_ban_tokens": c.has_logits}   # tool_choice none: DSpark steps, a banned token redone masked
         self.seqs = {}         # slot -> _Seq (in service)
         self.jid = 0
@@ -546,6 +546,8 @@ class Dsv4Engine(SteeringMixin):
         from engine import StartRefused
         if len(ids) + 16 > self.max_t:
             raise StartRefused(StartRefused.TOO_LONG)
+        if mm is not None and sum(t >= IMG_TOKEN for t in ids) != mm[0].shape[0]:   # (before a slot is taken)
+            raise RuntimeError(f"{sum(t >= IMG_TOKEN for t in ids)} image positions, {mm[0].shape[0]} rows")
         slot = next((i for i in range(len(self.slots)) if i not in self.seqs), None)
         if slot is None:
             raise StartRefused(StartRefused.NO_ROOM)
@@ -553,10 +555,8 @@ class Dsv4Engine(SteeringMixin):
         self.seqs[slot] = _Seq(ids, self.jid, int(hint or 0), self.max_t)
         self.seqs[slot].steer = self._sel
         if mm is not None:   # [dsv4-images] the image positions' ids and their rows [n, 5120] bf16
-            at = [t for t in ids if t >= IMG_TOKEN]
-            if len(at) != mm[0].shape[0]:
-                raise RuntimeError(f"{len(at)} image positions, {mm[0].shape[0]} rows")
-            self.seqs[slot].rows = ((ctypes.c_int * len(at))(*at), mm[0])
+            k = [t if t >= IMG_TOKEN else 0 for i, t in enumerate(ids) if t >= IMG_TOKEN or i and ids[i - 1] >= IMG_TOKEN]   # (0: text behind an image)
+            self.seqs[slot].rows = ((ctypes.c_int * len(k))(*k), mm[0])
         self.bound = slot
         return slot
 

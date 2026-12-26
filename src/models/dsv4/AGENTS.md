@@ -1,8 +1,8 @@
 # DSV4 engine (DeepSeek-V4.1-Flash, 2 to 4 x 24 GB + host RAM): agent notes
 
 MoE model from a GGUF split set: hot experts in VRAM, the rest in host RAM on a CPU expert lane; DSpark drafts.
-Namespace `dsv4`. Needs 3 x 24 GB cards and about 170 GB of host RAM; 2 and 4 cards are
-opt-in (`DSV4_NC=2` / `DSV4_NC=4`). Without peer access the cards exchange through pinned host memory (slower).
+Namespace `dsv4`. Needs 3 x 24 GB cards and about 170 GB of host RAM; 2 and 4 cards are opt-in (`DSV4_NC=2` / `DSV4_NC=4`).
+Without peer access 3 and 4 cards exchange through pinned host memory (slower); 2 run with the attention unsplit.
 
 ## Layout
 

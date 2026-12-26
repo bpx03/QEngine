@@ -3,6 +3,7 @@
   python3 tools/dsv4/get_vision.py DIR          writes DIR/vision.safetensors
 The server looks for it in vision/ inside the model's directory (the one with the .gguf files) and beside it; another place: DSV4_VISION_DIR=DIR. The file holds the image
 encoder, the vectors that mark an image's start, lines and end, and the router's bias for positions of an image (bias_vl), which GGUF files do not have."""
+import http.client
 import json
 import os
 import struct
@@ -23,7 +24,7 @@ def get(name, a=None, b=None):
             if a is not None and len(d) != b - a:
                 raise OSError(f"{name}: {len(d)} bytes instead of {b - a} (does the server give parts of a file?)")
             return d
-        except OSError:
+        except (OSError, http.client.HTTPException):   # (IncompleteRead: cut in the middle)
             if not left:
                 raise
 

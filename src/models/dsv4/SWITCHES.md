@@ -4,7 +4,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 
 | switch | kind | reads | first site | default | meaning (comment at the site) |
 |---|---|---:|---|---|---|
-| `DSV4_ADMLOG` | internal | 1 | `state.cuh:1129` | `unset` | R11: admission issue / apply log (M1 diagnosis) |
+| `DSV4_ADMLOG` | internal | 1 | `state.cuh:1130` | `unset` | R11: admission issue / apply log (M1 diagnosis) |
 | `DSV4_AODUMP` | internal | 1 | `moe_prefill.cuh:1200` |  | [dsv4-pf9-hsum] debug DSV4_AODUMP=PREFIX: the FFN output (shared + routed) of layers 0 / 1 of every chunk t... |
 | `DSV4_ARCH_FLOOR_GIB` | user | 1 | `capi.cpp:156` |  |  |
 | `DSV4_BLASLOG` | internal | 1 | `step_launch.cuh:43` | `unset` | [dsv4-pf3-lazy] debug DSV4_BLASLOG=1: cuBLAS calls whose host enqueue took > 5 ms (lazy kernel loads), logged |
@@ -41,7 +41,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `DSV4_EGURING` | internal | 2 | `state.cuh:391` | `1` | [dsv4-pf5-egu] Engram reads by io_uring: a few threads with deep queues (990 PRO random 4 KB O_DIRECT: 32 s... |
 | `DSV4_EGUTHREADS` | internal | 2 | `state.cuh:396` | `unset` |  |
 | `DSV4_EGWAITALL` | internal | 1 | `state.cuh:387` | `unset` | off-switch: layer 1 waits for the whole batch |
-| `DSV4_FUTREC` | internal | 1 | `state.cuh:1135` |  | dsv4-fut [dsv4-fut-rec]: routing records of every pass (DSV4_FUTREC=PREFIX, off = no work): int32 words, ta... |
+| `DSV4_FUTREC` | internal | 1 | `state.cuh:1136` |  | dsv4-fut [dsv4-fut-rec]: routing records of every pass (DSV4_FUTREC=PREFIX, off = no work): int32 words, ta... |
 | `DSV4_FX16` | internal | 1 | `kernels/format_gguf_fx.cuh:369` | `unset` | m > 32: 16 token tiles per pass |
 | `DSV4_FXCHK` | internal | 2 | `moe_prefill.cuh:815` | `unset` | [dsv4-pf8-ovl] the owner's early experts (own arena rows) run on a second stream (sxc, own cuBLAS handle) w... |
 | `DSV4_FXLMIN` | internal | 1 | `kernels/format_gguf_fxl.cuh:715` |  |  |
@@ -67,7 +67,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `DSV4_HSRED_NCH` | internal | 2 | `tier_plan.cuh:130` | `8` |  |
 | `DSV4_HSUM_TAIL` | internal | 2 | `tier_plan.cuh:131` | `0.12` |  |
 | `DSV4_HSUM_TMAXN` | internal | 2 | `tier_plan.cuh:132` | `4096` |  |
-| `DSV4_HTRACE` | internal | 2 | `state.cuh:1144` | `-1` | R10: per-layer hashes at this decode pos |
+| `DSV4_HTRACE` | internal | 2 | `state.cuh:1145` | `-1` | R10: per-layer hashes at this decode pos |
 | `DSV4_IDXSR_MINT` | internal | 2 | `attention.cuh:100` | `unset` |  |
 | `DSV4_IMAGES` | user | 1 | `load.cuh:490` |  | [dsv4-images] step_vision.cuh |
 | `DSV4_KVH_CACHE_MIB` | user | 2 | `kv.cuh:42` | `4096.0` |  |
@@ -113,7 +113,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `DSV4_NOEAPP` | internal | 1 | `step_launch.cuh:169` | `unset` | R10: next step's tier apply in the head-wait window off |
 | `DSV4_NOEGZ` | internal | 1 | `step_engram.cuh:33` | `unset` | [dsv4-dec5-egz] decode Engram rows read in place by the decode kernel from a mapped staging buffer per Engr... |
 | `DSV4_NOEMBM` | internal | 1 | `step_launch.cuh:148` | `unset` | R17: decode embedding rows read in place off |
-| `DSV4_NOEMBMT` | internal | 1 | `step_layer.cuh:325` |  | [dsv4-pf10-embra] a prefill chunk's embedding rows (host Q8_0 decode, ~58 ms per 10K rows on one thread) de... |
+| `DSV4_NOEMBMT` | internal | 1 | `step_layer.cuh:326` |  | [dsv4-pf10-embra] a prefill chunk's embedding rows (host Q8_0 decode, ~58 ms per 10K rows on one thread) de... |
 | `DSV4_NOEMBRA` | internal | 1 | `load_host.cuh:839` |  | [dsv4-pf10-embra] the Q8_0 embedding's rows are read on use from the file mapping: a prompt's first touch o... |
 | `DSV4_NOENQT` | internal | 2 | `load_host.cuh:713` | `unset` | R9 default (R9-5); DSV4_NOENQT=1: one host thread |
 | `DSV4_NOF32K` | internal | 1 | `step_launch.cuh:155` | `unset` | split-K fp32 GEMV off (old kernel) |
@@ -188,7 +188,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `DSV4_PERT` | internal | 1 | `moe_prefill.cuh:1191` |  | [dsv4-pf2-klfloor] quality-gate noise band (debug): DSV4_PERT=eps:layer scales the layer's FFN output (shar... |
 | `DSV4_PFAS_MIN` | internal | 2 | `attention.cuh:687` | `unset` |  |
 | `DSV4_PFCOV` | internal | 2 | `main.cpp:660` |  | [dsv4-dec1-pfmr] |
-| `DSV4_PFHASH` | internal | 1 | `prefill.cuh:117` | `unset` | [dsv4-pf] exactness check: prompt-end state hash |
+| `DSV4_PFHASH` | internal | 1 | `prefill.cuh:118` | `unset` | [dsv4-pf] exactness check: prompt-end state hash |
 | `DSV4_PFHOSTLOG` | internal | 1 | `moe_prefill.cuh:125` | `unset` | [dsv4-pf9-lm] debug: host experts per layer and chunk |
 | `DSV4_PFTL` | internal | 2 | `prefill_prof.h:161` |  | [dsv4-pf5-bal] debug: the events of one layer in GPU time order (card 0's clock base each) |
 | `DSV4_PFWOB_MIN` | internal | 2 | `attention.cuh:693` | `2048` |  |
@@ -201,7 +201,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `DSV4_POOL_BPL_MB` | internal | 1 | `load_slots.cuh:462` |  | R19 test knob DSV4_POOL_BPL_MB=a,b,c: cap each card's pool bytes per layer (an exactness check across days... |
 | `DSV4_PPROF` | internal | 2 | `prefill_prof.h:11` | `0` |  |
 | `DSV4_PREDLATE` | internal | 2 | `tier_plan.cuh:21` |  | [dsv4-dec1-plate] DSV4_PREDLATE=1: the same-layer predictor joins the main stream only after its input read... |
-| `DSV4_PREDREC` | internal | 1 | `state.cuh:1124` |  |  |
+| `DSV4_PREDREC` | internal | 1 | `state.cuh:1125` |  |  |
 | `DSV4_PTIME` | internal | 1 | `step_launch.cuh:158` | `unset` | prefill: per-layer timing log (syncs each layer) |
 | `DSV4_RAMPIN` | internal | 2 | `load_host.cuh:129` | `1.0` | ram3 ❌ at 0.5: default 1 (ram2) |
 | `DSV4_RAM_RESERVE_GIB` | internal | 2 | `load_host.cuh:247` | `0.0` | DSV4_RAM_RESERVE_GIB: test hook, pretends that much less is available (checks the refusal paths) |
@@ -213,10 +213,10 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `DSV4_SEEDTIER_LOG` | internal | 1 | `step_launch.cuh:145` |  |  |
 | `DSV4_SEEDTIER_MAX` | internal | 2 | `step_launch.cuh:142` | `unset` |  |
 | `DSV4_SEEDTIER_MIN` | internal | 2 | `step_launch.cuh:141` | `unset` |  |
-| `DSV4_SPARSE` | internal | 1 | `load_util.cuh:1183` |  |  |
-| `DSV4_SPARSE_DIR` | internal | 1 | `load_util.cuh:1197` |  |  |
-| `DSV4_SPARSE_GIB` | internal | 1 | `load_util.cuh:1213` |  |  |
-| `DSV4_SPARSE_T0` | internal | 2 | `load_util.cuh:1193` |  |  |
+| `DSV4_SPARSE` | internal | 1 | `load_util.cuh:1184` |  |  |
+| `DSV4_SPARSE_DIR` | internal | 1 | `load_util.cuh:1198` |  |  |
+| `DSV4_SPARSE_GIB` | internal | 1 | `load_util.cuh:1214` |  |  |
+| `DSV4_SPARSE_T0` | internal | 2 | `load_util.cuh:1194` |  |  |
 | `DSV4_SPECLOG` | internal | 1 | `main.cpp:609` | `unset` |  |
 | `DSV4_SPIN_US` | internal | 2 | `step_launch.cuh:123` | `0` | R20 diagnostic: delay per layer (verify passes) |
 | `DSV4_STATS` | user | 2 | `capi.cpp:71` |  | [dsv4-rel6-sched] DSV4_STATS=1 (benches): decode pass statistics summed over dsv4_step calls (as dsv4_run's... |
@@ -233,8 +233,8 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `DSV4_THP` | internal | 2 | `load_util.cuh:245` |  |  |
 | `DSV4_TIERRESET` | internal | 2 | `main.cpp:479` | `unset` |  |
 | `DSV4_VRAM_FLOOR_MB` | user | 1 | `kv.cuh:203` |  | free VRAM per card the guard keeps (MB, 128; 0 = off) |
-| `DSV4_VRAM_STEAL_MB` | internal | 1 | `load_util.cuh:1101` |  |  |
-| `DSV4_X1A` | user | 2 | `attention.cuh:425` |  | [dsv4-200-chainA] X1a (default on since [d14-defaults], DSV4_X1A=0 = off): in a decode / verify pass the ow... |
+| `DSV4_VRAM_STEAL_MB` | internal | 1 | `load_util.cuh:1102` |  |  |
+| `DSV4_X1A` | user | 2 | `attention.cuh:425` |  | [dsv4-200-chainA] X1a (default on since [d14-defaults], DSV4_X1A=0 = off; T4): in a decode / verify pass th... |
 | `DSV4_XLOG` | internal | 2 | `step_launch.cuh:382` |  | DSV4_XLOG=1 (debug): an event behind every exchange launch of an eager pass, so a pass that waits for more... |
 | `DSV4_XQH_EW` | internal | 1 | `tier_plan.cuh:118` | `unset` |  |
 | `DSV4_XQH_PULL` | internal | 1 | `tier_plan.cuh:119` | `unset` | the helpers pull the packed rows after c.ev (any n) |

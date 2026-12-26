@@ -1046,7 +1046,8 @@ public:
     std::unique_ptr<SafeTensors> img_st;   // the image weights' file; none: this start takes no images
     ImageRows images{D};
     std::vector<uint8_t> img_mask;         // of the rows of the running forward
-    bool img_on = false;                   // one of them is a position of an image
+    bool img_on = false;                   // one of them is a position of an image (only inside forward())
+    int img_a = 0;                         // rows of the chunk that forward() has dropped: row 0 of a layer is img_mask[img_a]
     int tail_n[4] = {};          // ratio-2 compressor tail rows (0 / 1) per source
     int tc[4] = {};              // compressed rows per source
     // [dsv4-rel4-p2] compressed K/V pool (per source: pages of KVPG rows, the same page ids on every card). The active

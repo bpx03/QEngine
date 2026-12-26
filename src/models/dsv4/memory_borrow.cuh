@@ -100,7 +100,7 @@ static bool borrow_ws(Engine* E, bool on, int C = 0) {
             c.xb_n = std::max({Cs * 8192, std::min<size_t>(Cs, 512) * 32768, (size_t)MAXR * (32768 + D)});
             c.sel = (int*)take(Cs * ITOPK * 4);
             c.cand = take(Cs * (size_t)(E->o.maxctx / CAND_BS + 1));
-            c.deq = (bf16*)take((size_t)4096 * 8192 * 2);
+            c.deq = (bf16*)take(c.deq_elems * 2);
             c.w13 = (bf16*)take((size_t)2 * INTER * D * 2);
             c.w2 = (bf16*)take((size_t)D * INTER * 2);
             for (int i = 0; i < NST; i++) c.stage[i] = take(XB);
@@ -171,7 +171,7 @@ static void ws_carve(Card& c, uint8_t* p, size_t C, int maxctx, size_t arena) {
     c.xb_n = std::max({C * 8192, std::min<size_t>(C, 512) * 32768, (size_t)MAXR * (32768 + D)});
     c.sel = (int*)take(C * ITOPK * 4);
     c.cand = take(C * (size_t)(maxctx / CAND_BS + 1));
-    c.deq = (bf16*)take((size_t)4096 * 8192 * 2);
+    c.deq = (bf16*)take(c.deq_elems * 2);
     c.w13 = (bf16*)take((size_t)2 * INTER * D * 2);
     c.w2 = (bf16*)take((size_t)D * INTER * 2);
     for (int i = 0; i < NST; i++) c.stage[i] = take(expert_bytes(XF_FP4));

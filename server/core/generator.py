@@ -269,7 +269,6 @@ class Generator:
             try:
                 self.vision = VisionEncoder(args.model, dev, args.max_image_pixels, **floor)
             except FileNotFoundError as ex:  # DeepSeek: its image weights are a file of their own
-                from engine import EngineRefused
                 raise EngineRefused(f"--vision 1: {ex}") from None
             self.vision_lock = threading.Lock()
             if prof.is_dsv4:  # read by the engine at its start: the file with the experts' bias for images

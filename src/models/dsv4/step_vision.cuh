@@ -9,6 +9,7 @@ static float* img_bias(Engine* E, int l) {
 // before the first layer of the tokens at s .. s + n - 1: which of them are positions of an image, on every card, in the order of its stream
 static void img_begin(Engine* E, int s, int n) {
     E->img_on = false;
+    E->img_a = 0;
     if (E->images.empty()) return;
     E->img_mask.assign(n, 0);
     for (int i = 0; i < n; i++) if (E->toks[s + i] >= IMG_TOKEN) E->img_mask[i] = 1, E->img_on = true;
@@ -18,4 +19,5 @@ static void img_begin(Engine* E, int s, int n) {
         DCK(cudaMemcpyAsync(c.d_img, E->img_mask.data(), n, cudaMemcpyHostToDevice, c.st));   // (pageable: the driver has the bytes when the call returns)
     }
 }
-static const uint8_t* img_mask(const Engine* E, const Card& c, int i0) { return E->img_on ? c.d_img + i0 : nullptr; }
+static const uint8_t* img_mask(const Engine* E, const Card& c, int i0) { return E->img_on ? c.d_img + E->img_a + i0 : nullptr; }
+struct ImgEnd { Engine* E; ~ImgEnd() { E->img_on = false; } };   // behind forward(): steps of the graph and of the drafter have no row of an image

@@ -91,7 +91,7 @@ class DeepseekVision(VisionEncoder):
             self.copy_stream = torch.cuda.Stream(self.dev)
             self.wbuf = [{k: torch.empty_like(t, device=self.dev) for k, t in self.hw[0].items()} for _ in range(2)]
             for size in ((2950, 1180), (1290, 1290), (1180, 2950), (600, 600)):   # the largest number of patches (9,000) and other shapes
-                self.rows(*self.preprocess(Image.new("RGB", size)))
+                torch.isfinite(self.rows(*self.preprocess(Image.new("RGB", size)))).all()
             torch.cuda.synchronize(self.dev)
 
     # ---- device memory: what the largest image takes stays with torch from the start on, in front of the engine's plan. Taken and given back for every image it cost 1.3 s of 1.4:
@@ -112,13 +112,14 @@ class DeepseekVision(VisionEncoder):
     def _encode_dev(self, patches, grid):
         with self.gate():
             e = self.rows(patches, grid)
-        if self.dt == torch.float16 and not bool(torch.isfinite(e).all()):
+            fin = torch.isfinite(e).all() if self.dt == torch.float16 else None   # (in the gate as every launch: a kernel's first one loads it)
+        if fin is not None and not bool(fin):
             print("vision: a value beyond fp16 in the encoder, the image once more in bf16", flush=True)
             kept = self.dt, self.hw, self.w, self.wbuf
             to = lambda d: {k: t.to(torch.bfloat16) if t.dtype == torch.float16 else t for k, t in d.items()}   # noqa: E731
             try:
-                self.dt, self.hw, self.w, self.wbuf = torch.bfloat16, [to(d) for d in kept[1]], to(kept[2]), [to(d) for d in kept[3]]
                 with self.gate():
+                    self.dt, self.hw, self.w, self.wbuf = torch.bfloat16, [to(d) for d in kept[1]], to(kept[2]), [to(d) for d in kept[3]]
                     e = self.rows(patches, grid)
                 e = e.cpu()
             finally:

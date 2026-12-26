@@ -192,6 +192,9 @@ class VisionEncoder:
             if hb * wb > self.max_pixels:  # [vision-floor] the cap is the hard limit: when the floor's patch
                 # rounding (ceil) would pass it, round down instead — a slightly smaller upscale beats a cap breach
                 hb, wb = max(f, math.floor(h * beta / f) * f), max(f, math.floor(w * beta / f) * f)
+        if hb * wb > self.max_pixels:  # a very thin image: its shorter side is one patch already, the longer one gives way
+            n = max(f, self.max_pixels // min(hb, wb) // f * f)
+            hb, wb = (n, wb) if hb > wb else (hb, n)
         return hb, wb
 
     def preprocess(self, img):

@@ -62,7 +62,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_CKPT_TAIL_SNAP` | user | 1 | `capi_load.inc:1572` | `0` |  |
 | `FLASH_COLD` | internal | 2 | `capi_load.inc:933` |  |  |
 | `FLASH_CON_BATCH` | user | 1 | `capi_step.inc:902` | `1` | [q4-grammar-batch] grammar-constrained slots step in the batched launch: their segment verifies the caller'... |
-| `FLASH_CORPUS` | user | 2 | `load_alloc.cuh:993` | `0` |  |
+| `FLASH_CORPUS` | user | 3 | `load_alloc.cuh:993` |  |  |
 | `FLASH_CORPUS_FILE` | internal | 1 | `main.cpp:1594` |  | lookup corpus: one answer (comma-separated ids) per line |
 | `FLASH_CORPUS_MIN` | user | 2 | `step_rows.cuh:837` | `12` |  |
 | `FLASH_CORPUS_SCAN` | user | 1 | `load_alloc.cuh:1008` | `1` |  |
@@ -631,4 +631,4 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `QE_STEER_VEC` | user | 1 | `main.cpp:681` |  |  |
 | `QE_WIN_PIN_CAP_GB` | user | 2 | `capi_load.inc:517` | `0.0` |  |
 
-626 switches (320 user-facing, 306 internal or test), 1038 reads.
+626 switches (320 user-facing, 306 internal or test), 1039 reads.

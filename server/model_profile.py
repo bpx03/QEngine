@@ -461,7 +461,7 @@ FLAGS = {
     "vision": Knob(QWEN | {DSV4, M5, GL}, note="no image input; images in requests are replaced by a text note",
                    when=lambda v, a: bool(v)),
     "vision_device": Knob(QWEN | {DSV4, M5}, note="no image input", notes={GL: "the engine runs the vision tower on its own cards"}),
-    "max_image_pixels": Knob(QWEN | {M5, GL}, note="no image input"),
+    "max_image_pixels": Knob(QWEN | {M5, GL}, note="no such limit on this model (DeepSeek: 1,024 tokens per image, fixed)"),
     "min_image_pixels": Knob(QWEN, note="no floor for small images on this model"),
     "mtp_k": Knob(ALL - {DSV4, GPTOSS, INK, GL}, note="the engine ignores the draft count: DSV4's and Inkling's DSpark drafters plan their own, gpt-oss drafts by prompt lookup (GPTOSS_LOOKUP)",
                   notes={GL: "the DFlash2 drafter plans its own"}),

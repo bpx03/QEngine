@@ -218,6 +218,7 @@
         const bool bw = E->borrow || E->gborrow;   // R19: either borrowing
         const size_t CB = bw ? (size_t)MAXR : C;
         const size_t XBR = std::max({CB * 8192, std::min<size_t>(CB, 512) * 32768, (size_t)MAXR * (32768 + D)});
+        g_deq_elems = (size_t)4096 * (NC == 2 ? 16384 : 8192);   // [dsv4-pd2] (below)
         if (bw) E->borrow_bytes = borrow_need(C, o.maxctx);
         c.h = (float*)dmalloc(CB * HC * D * 4);
         for (float** p : {&c.pre, &c.apre, &c.apost, &c.fpre, &c.fpost}) *p = (float*)dmalloc(C * HC * 4);
@@ -249,10 +250,10 @@
             c.ones = (float*)dmalloc(C * 4);
             DCK(cudaMemcpy(c.ones, one.data(), C * 4, cudaMemcpyHostToDevice));
         }
-        // [dsv4-pd2] two cards' shares are 32 heads: wq_b (5120x1280) + wo_a (4x1024x5120) dequantized together need
-        // 33,554,560 elements, 128 more than 4096x8192. Only there: the size also sets how many experts of a prompt are
+        // [dsv4-pd2] two cards' shares are 32 heads: wq_b + wo_a dequantized together need
+        // 37.7 M elements, more than 4096x8192. Only there: the size also sets how many experts of a prompt are
         // summed together, so a larger one changes the text of three and four cards (and takes 64 MB of each)
-        c.deq_elems = (size_t)4096 * (NC == 2 ? 16384 : 8192);
+        c.deq_elems = g_deq_elems;
         if (!bw) {   // prefill only
             c.deq = (bf16*)dmalloc(c.deq_elems * 2);
             c.w13 = (bf16*)dmalloc((size_t)2 * INTER * D * 2);

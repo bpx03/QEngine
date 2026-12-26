@@ -65,8 +65,9 @@ int prefill(Engine* E, const std::vector<int>& ids, std::vector<float>* nll, std
         // experts would go to the CPU lane: inexact vs no borrowing, and slower)
         if (n <= MAXR && E->borrow_rows && (E->borrow || E->gborrow)) borrow_ws(E, false);
         DCHECK(E->pos + n <= E->o.maxctx, "context %d > maxctx %d", E->pos + n, E->o.maxctx);
-        for (int i = 0; i < n; i++) DCHECK((ids[s0 + i] >= 0 && ids[s0 + i] < V) || E->images.row(ids[s0 + i]), "token id %d (of an image: its rows are not here)", ids[s0 + i]);
+        for (int i = 0; i < n; i++) DCHECK((ids[s0 + i] >= 0 && ids[s0 + i] < V) || ids[s0 + i] >= IMG_TOKEN, "token id %d", ids[s0 + i]);
         E->toks.insert(E->toks.end(), ids.begin() + s0, ids.begin() + s0 + n);
+        for (int i = (int)E->toks.size() - n; i < (int)E->toks.size(); i++) DCHECK(E->toks[i] < IMG_TOKEN || E->images.row(E->toks.data(), i), "position %d is of an image whose rows are not here", i);   // [dsv4-images]
         auto tf = clk::now();
         if (pf_on()) g_pf.nchunk++;
         E->cone_ok = !nll && E->o.dump.empty();   // [dsv4-pf15-cone] teacher-forced rows / layer dumps need every row (review L3)

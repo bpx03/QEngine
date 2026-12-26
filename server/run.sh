@@ -3,7 +3,7 @@
 # usage: server/run.sh <port> [extra args for server/app.py]
 #
 # GPU selection (default: every GPU present (nvidia-smi -L; 0,1,2 without nvidia-smi); Inkling-2-Mini: one card;
-# DeepSeek-V4.1-Flash: 3 cards, or 4 with DSV4_NC=4):
+# DeepSeek-V4.1-Flash: 3 cards, or 2 / 4 with DSV4_NC=2 / DSV4_NC=4):
 #   QE_DEVICES=0,2 server/run.sh 8080     # physical GPU ids; sets CUDA_VISIBLE_DEVICES=0,2, --devices 0,1
 #   CUDA_VISIBLE_DEVICES=0,2 server/run.sh 8080   # same, all visible GPUs are used
 #   server/run.sh 8080 --devices 0,1      # explicit --devices (indices within CUDA_VISIBLE_DEVICES) is passed through

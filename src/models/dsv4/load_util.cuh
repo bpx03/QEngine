@@ -1063,12 +1063,13 @@ static const int E_pfxb_min = getenv("DSV4_PFXB_MIN") ? std::max(MAXR + 1, atoi(
 static size_t pfxa_need(size_t C) { return C >= (size_t)E_pfxb_min ? (g_pfxa_bytes + 255) & ~(size_t)255 : 0; }
 // R9 borrowing: bytes of the chunk-sized prefill buffers for C rows (the carve in borrow_ws, same order / alignment);
 // arena: + the prefetch arena of a borrowed carve ([dsv4-pf12-pfxb]; not in the separate no-borrow allocation)
+static size_t g_deq_elems = (size_t)4096 * 8192;   // Card::deq_elems of this start (load_cards.cuh), the same for every card
 static size_t borrow_need(size_t C, int maxctx, bool arena = true) {
     auto al = [](size_t b) { return (b + 255) & ~(size_t)255; };
     const size_t XB = expert_bytes(XF_FP4);
     return al(C * HC * D * 4) + 2 * al(C * D * 4) + al(C * QLR * 4) +
            al(std::max({C * 8192, std::min<size_t>(C, 512) * 32768, (size_t)MAXR * (32768 + D)}) * 2) + al(C * ITOPK * 4) +
-           al(C * (size_t)(maxctx / CAND_BS + 1)) + al((size_t)4096 * 8192 * 2) + al((size_t)2 * INTER * D * 2) +
+           al(C * (size_t)(maxctx / CAND_BS + 1)) + al(g_deq_elems * 2) + al((size_t)2 * INTER * D * 2) +
            al((size_t)D * INTER * 2) + NST * al(XB) + (arena ? pfxa_need(C) : 0);
 }
 // FP4 bytes of expert (l, e) from the mapped checkpoint into dst (device), slot layout w1 w3 w2 (weight, scale each)
@@ -1352,7 +1353,7 @@ static void xzero(Engine* E, void* p, size_t b) {
 // the embedding row of token t as bf16 (the checkpoint's BF16 as is; [dsv4-rel-q8] a GGUF Q8_0 row decoded: int8 x fp16
 // rounded once to bf16, as the prefill GEMM's weights)
 static void emb_row(const Engine* E, int t, bf16* dst) {
-    if (t >= IMG_TOKEN) { memcpy(dst, E->images.row(t), (size_t)D * 2); return; }   // [dsv4-images] (prefill() has looked that it is there)
+    DCHECK(t >= 0 && t < IMG_TOKEN, "embedding row of token %d", t);   // [dsv4-images] (an image's: forward(), by its position)
     if (!E->embed_q) { memcpy(dst, E->embed + (size_t)t * D, (size_t)D * 2); return; }
     const uint8_t* r = E->embed_q + (size_t)t * (D / 32) * 34;
     for (int b = 0; b < D / 32; b++) {

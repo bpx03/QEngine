@@ -7,11 +7,11 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `FLASH_DYN_SLOTS` | user | 2 | `capi.cpp:151` |  |  |
 | `INK_1C8` | internal | 2 | `load.inc:110` | `unset` | [ink-1c8] one card: the decode GEMVs and prefill (k_dec8) read INT8 planes of the full matrices (same bits... |
 | `INK_AB` | internal | 1 | `exchange_tp_engine.cuh:77` |  | development: run a variant everywhere |
-| `INK_ADMIT_REPLY_ROWS` | user | 3 | `capi.cpp:791` | `2048` |  |
+| `INK_ADMIT_REPLY_ROWS` | user | 3 | `capi.cpp:803` | `2048` |  |
 | `INK_ARCHIVE_GB` | internal | 2 | `prefill_impl.inc:328` | `64.0` |  |
 | `INK_ARCHIVE_SYNC_ROWS` | user | 1 | `capi.cpp:71` |  |  |
 | `INK_ATTN_CMP` | internal | 1 | `step_views.inc:115` | `unset` |  |
-| `INK_BATCH` | user | 1 | `capi.cpp:1311` | `1` |  |
+| `INK_BATCH` | user | 1 | `capi.cpp:1340` | `1` |  |
 | `INK_BCUT` | internal | 2 | `main.cpp:340` |  |  |
 | `INK_BDIV` | internal | 1 | `main.cpp:317` |  | [ink-tp-tcx] tokens until the first batch != alone token |
 | `INK_BF16KEEP` | internal | 1 | `exchange_tp_engine.cuh:55` | `unset` |  |
@@ -40,7 +40,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `INK_DENSE8` | user | 1 | `load.inc:21` |  |  |
 | `INK_DENSE8_FILE` | user | 3 | `load.inc:23` | `o.model_dir` |  |
 | `INK_DENSE8_RTN` | user | 1 | `load.inc:22` |  |  |
-| `INK_DRAFTER` | user | 1 | `capi.cpp:951` | `1` |  |
+| `INK_DRAFTER` | user | 1 | `capi.cpp:963` | `1` |  |
 | `INK_DRAFTER_FILE` | user | 1 | `step_rows.inc:91` |  |  |
 | `INK_DRAFT_MIN_CTX` | user | 2 | `memory.inc:97` |  |  |
 | `INK_DRATT` | internal | 2 | `drafter.inc:299` | `unset` | [ink-tp-dra] the drafter attention by heads: the rank's q heads [q0, q1) and KV heads [kv0, kv1) (the targe... |
@@ -62,12 +62,12 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `INK_HEAD2` | internal | 2 | `load.inc:233` |  |  |
 | `INK_HHCHK` | internal | 2 | `exchange_tp.inc:415` |  |  |
 | `INK_HHOP` | internal | 2 | `exchange_tp.inc:414` | `unset` | [ink-n4-hosthop] the split drafter ends every layer with a rank-order all-reduce and its drafts / probabili... |
-| `INK_HINT_MIN` | internal | 1 | `capi.cpp:1232` | `256` |  |
+| `INK_HINT_MIN` | internal | 1 | `capi.cpp:1260` | `256` |  |
 | `INK_KMIN` | internal | 1 | `exchange_tp_engine.cuh:62` |  |  |
 | `INK_KPS` | internal | 1 | `exchange_tp_engine.cuh:76` |  |  |
 | `INK_LK` | internal | 1 | `exchange_tp_engine.cuh:72` |  |  |
 | `INK_LNDBG` | internal | 1 | `step_verify.inc:280` | `unset` | row steps: eager / captured / replayed (INK_RGSTAT=1 prints them at exit) |
-| `INK_MAX_CTX` | user | 1 | `capi.cpp:953` | `1` | the context of one conversation: what the caller asks for (INK_MAX_CTX caps it; the model's own limit 1M) |
+| `INK_MAX_CTX` | user | 1 | `capi.cpp:965` | `1` | the context of one conversation: what the caller asks for (INK_MAX_CTX caps it; the model's own limit 1M) |
 | `INK_MINP` | internal | 4 | `main.cpp:38` | `unset` |  |
 | `INK_MIXED` | internal | 1 | `main.cpp:42` | `unset` |  |
 | `INK_NOBRESP` | internal | 1 | `step_ops.inc:77` | `unset` | review3 L4 |
@@ -95,26 +95,26 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `INK_POL` | internal | 2 | `drafter_policy.inc:11` | `unset` | [ink-dpol] depth-aware fallback: measured costs (host ms, EMAs) of a plain step, verify per k, drafter bloc... |
 | `INK_POLFIT` | internal | 2 | `step_rows.inc:117` | `unset` | step ms by rows: the measured EMA; [ink-pol-fit] an unmeasured row count from the nearest measured counts o... |
 | `INK_POLMIN` | internal | 2 | `drafter_policy.inc:12` | `0` | [ink-tp-polmin] active from this depth (11-24: 0 = every depth, any N; TP2 chat 256 capital 152.6 -> 180.1,... |
-| `INK_POOL` | user | 1 | `capi.cpp:959` | `0` |  |
-| `INK_POOL_MIN` | internal | 1 | `capi.cpp:960` | `32768` |  |
-| `INK_PREEMPT` | user | 1 | `capi.cpp:816` | `1` |  |
+| `INK_POOL` | user | 1 | `capi.cpp:971` | `0` |  |
+| `INK_POOL_MIN` | internal | 1 | `capi.cpp:972` | `32768` |  |
+| `INK_PREEMPT` | user | 1 | `capi.cpp:828` | `1` |  |
 | `INK_PROF` | user | 1 | `capi.cpp:514` | `0` |  |
 | `INK_Q8TC` | user | 2 | `load_upload.inc:115` | `unset` | [ink-f52-q8occ] INK_Q8TC=0: k_g12tc |
 | `INK_Q8W` | user | 2 | `load_upload.inc:141` | `unset` | [ink-1c8] INK_Q8W=0: the k_g12tc INT8 forms |
 | `INK_QFUSE_CHK` | internal | 1 | `prefill_impl.inc:249` | `unset` | review3 L2: fused vs k_qpost + plain kernel, bitwise |
 | `INK_QSQ` | internal | 4 | `load_upload.inc:24` |  | [ink-vp-qs] INK_QSQ=3: the qkv planes in 3 K parts (opt-in: c = 4 / 8 -2 %); only with tcr_S<H> == 1 |
-| `INK_RESUME_ROOM` | user | 1 | `capi.cpp:782` |  |  |
+| `INK_RESUME_ROOM` | user | 1 | `capi.cpp:794` |  |  |
 | `INK_RGSTAT` | internal | 1 | `exchange_tp_engine.cuh:240` |  |  |
 | `INK_RPW` | internal | 2 | `step_views.inc:121` | `5` | [ink-bres-rpw] verify router bres with 2 experts per warp from this k |
-| `INK_SAMP_DEV` | user | 3 | `capi.cpp:1092` | `1` | [ink-samp-dev] INK_SAMP_DEV=0: filters on the host |
+| `INK_SAMP_DEV` | user | 3 | `capi.cpp:1104` | `1` | [ink-samp-dev] INK_SAMP_DEV=0: filters on the host |
 | `INK_SCR8` | internal | 4 | `drafter.inc:552` |  | review5 L4 |
 | `INK_SCR_CHK` | internal | 1 | `step_verify.inc:423` | `unset` | [ink-scrtc] bound check (INK_SCR_CHK=1, uncaptured: INK_NOGRAPH=1): exact G15 logits of every vocab row vs... |
 | `INK_SEED` | internal | 6 | `main.cpp:48` | `1` |  |
 | `INK_SEGCAP` | internal | 2 | `step_verify.inc:473` | `unset` | INK_SEGCAP=0: eager first sightings |
-| `INK_SLOTS` | user | 5 | `capi.cpp:958` |  | [ink-pf8-1c2] |
+| `INK_SLOTS` | user | 5 | `capi.cpp:970` |  | [ink-pf8-1c2] |
 | `INK_SLOT_GROW` | user | 1 | `capi.cpp:289` | `2048` |  |
 | `INK_SLOT_LAZY` | user | 2 | `kv_pool.inc:46` |  |  |
-| `INK_SNAP` | user | 1 | `capi.cpp:613` | `1` | the prompt-end snapshot: the next turn of the conversation starts here when its history is re-rendered (the... |
+| `INK_SNAP` | user | 1 | `capi.cpp:625` | `1` | the prompt-end snapshot: the next turn of the conversation starts here when its history is re-rendered (the... |
 | `INK_SNAP_MIN` | internal | 1 | `capi.cpp:574` | `16` |  |
 | `INK_SNAP_SYNC` | internal | 1 | `kv_slots.inc:289` |  |  |
 | `INK_SPEC_ALL` | internal | 1 | `main.cpp:446` | `unset` |  |
@@ -138,7 +138,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `INK_TCX_PARTS` | user | 2 | `step_views.inc:125` | `15` | bits: 1 NVFP4 gate/up, 2 NVFP4 down, 4 MXFP8 gate/up, 8 MXFP8 down (down needs its gate/up) |
 | `INK_TCX_V` | user | 2 | `step_views.inc:127` | `2` | NVFP4 gate/up stage form (2: NS3 SUB2, 3 blocks / SM: best of 0-5 at 16 / 32 rows) |
 | `INK_TEMP` | internal | 15 | `main.cpp:43` | `unset` |  |
-| `INK_TEST_ROOM_FAIL` | test | 1 | `capi.cpp:1202` | `0` | INK_TEST_ROOM_FAIL=K (tests): the room check of the K-th start (counted from 1) fails (the server's retry p... |
+| `INK_TEST_ROOM_FAIL` | test | 1 | `capi.cpp:1230` | `0` | INK_TEST_ROOM_FAIL=K (tests): the room check of the K-th start (counted from 1) fails (the server's retry p... |
 | `INK_TEST_SLOT_MAP_FAIL` | test | 1 | `kv_pool.inc:136` |  |  |
 | `INK_TOPK` | internal | 4 | `main.cpp:37` | `0` |  |
 | `INK_TOPP` | internal | 4 | `main.cpp:37` | `unset` |  |
@@ -155,7 +155,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `INK_VSEEN` | internal | 2 | `step_verify.inc:161` | `unset` | (A/B 11-24: 4 >= 2 at c = 1 / 2 / 4) |
 | `INK_VSTAT` | internal | 1 | `main.cpp:184` |  |  |
 | `INK_X8SH` | internal | 2 | `step_views.inc:123` | `64` | [ink-tp-x8sh] shared-decode MXFP8 gate / up above this many entries (INK_X8SH=-1: the old k_gu8) |
-| `QE_DEVICES` | user | 3 | `capi.cpp:910` |  |  |
+| `QE_DEVICES` | user | 3 | `capi.cpp:922` |  |  |
 | `QE_EXIT_HOOK_S` | user | 2 | `capi.cpp:371` | `5.0` |  |
 | `QE_KV_ARCHIVE_GB` | user | 2 | `capi_cache.cpp:145` | `128.0` |  |
 | `QE_KV_ARCHIVE_MARGIN_GB` | user | 1 | `capi_cache.cpp:114` | `8.0` |  |
