@@ -97,7 +97,7 @@ def run(tier0):
         os.remove(log)
     gen = app.Generator(args)
     c = TestClient(app.build_app(gen, args))
-    name = "qwen3.8-flash-next-qengine" if args.profile.is_flash else "qwen3.8-27b-qengine"
+    name = args.profile.defaults["served_name"] if args.profile.is_flash else "qwen3.8-27b-qengine"
     m = c.get("/v1/models").json()["data"][0]
     assert m["id"] == name
     # limits a client needs (club-3090#1846): context, slots, prompt cap, KV pool and where it lives

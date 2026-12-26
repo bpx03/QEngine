@@ -183,6 +183,8 @@ def resolve_model_args(args):
         if not os.path.exists(lib) and prof.family == "gptoss":
             # [gptoss-rel1-lib] the 27B library cannot run this model: stop with the reason instead of a later failure
             sys.exit(f"gpt-oss engine library not built: {lib} is missing (run src/models/gptoss/build.sh)")
+        if not os.path.exists(lib) and getattr(prof, "qfn_w8", False):
+            sys.exit(f"Flash-Next W8A16 engine library not built: {lib} is missing (build CMake target qflash_w8)")
         args.engine_lib = lib if os.path.exists(lib) else os.path.join(ROOT, "build", "libqengine.so")
     if d.get("own_template"):  # GLM: the model's own template unless one was given explicitly
         own = os.path.join(args.model, "chat_template.jinja")
@@ -311,7 +313,8 @@ def parse_args(argv=None):
         return int(float(m.group(1)) * {"": 1, "k": 1024, "m": 1024 * 1024}[m.group(2).lower()])
     ap.add_argument("--max-ctx", type=ctx_arg, default=262144,
                     help="context per conversation (default 262144; Inkling-2-Mini: the model's 1,048,576); Qwen4-35B-A3B: native up to 1M "
-                         "(no YaRN; 2 cards: above 786432 plain TP2 instead of D3); the Qwen3.8 models: above 262144 (up to 1M) turns on YaRN RoPE "
+                         "(no YaRN; 2 cards: above 786432 plain TP2 instead of D3); the Qwen3.8 models: above 262144 (up to 1M for 27B, "
+                         "up to 4M for Flash-Next with --kv-ram 1) turns on YaRN RoPE "
                          "scaling, factor context / 262144 (27B: QE_YARN, Flash-Next: FLASH_YARN, and needs FLASH_KV=ram). "
                          "Never above the KV pool: a smaller pool lowers it and the server starts anyway (start-up line "
                          "'context: requested ..., KV pool ..., served ...')")
@@ -516,6 +519,64 @@ def parse_args(argv=None):
                          "~/.cache/qengine/logs/<served-name>.log; '' or 0: off); env QE_LOG_FILE (0: off, empty: unset)")
     ap.add_argument("--log-mb", type=float, default=env_float("QE_LOG_MB", 64.0),
                     help="size of the persistent log before it is rotated (3 old files are kept); env QE_LOG_MB")
+    ap.add_argument("--engram-ram", choices=["0", "1"], default=None,
+                    help="Flash-Next n-gram table placement: 1 = pin in host RAM, 0 = NVMe / page-cache staged (overrides FLASH_NGRAM_PIN)")
+    ap.add_argument("--kv-ram", choices=["0", "1"], default=None,
+                    help="Flash-Next KV pool placement: 1 = host RAM (FLASH_KV=ram), 0 = VRAM (FLASH_KV=vram)")
+    ap.add_argument("--kv-ram-tokens", default=None,
+                    help="Flash-Next host RAM KV pool token capacity (e.g. 4M; overrides FLASH_KV_RAM_TOKENS)")
+    ap.add_argument("--pcie-bal", choices=["0", "1"], default=None,
+                    help="Flash-Next W8A16: auto-balance expert split across asymmetric PCIe host links (overrides FLASH_PCIE_BAL, default 1)")
+    ap.add_argument("--kv-dec-blocks", type=int, default=None,
+                    help="Flash-Next W8A16: active KV RAM block-cache cap during decode (overrides FLASH_KV_CACHE_DEC_BLOCKS, default 2048)")
+    ap.add_argument("--kv-idle-s", type=float, default=None,
+                    help="Flash-Next W8A16: idle cooldown seconds before shrinking KV RAM block cache (overrides FLASH_KV_CACHE_IDLE_S, default 30)")
+    ap.add_argument("--idx-tc-dec", choices=["0", "1"], default=None,
+                    help="Flash-Next W8A16: Tensor Core BF16 indexer scoring during decode (overrides FLASH_IDX_TC_DEC, default 1)")
+    ap.add_argument("--mtp-win", type=int, default=None,
+                    help="Flash-Next W8A16: optional local MTP attention window in tokens (0 = full exact indexer, overrides FLASH_MTP_WIN)")
+    ap.add_argument("--idx-lend", choices=["0", "1"], default=None,
+                    help="Flash-Next W8A16: lend unused indexer scratch rows [64..512) to expert cache (overrides FLASH_IDX_LEND, default 1)")
+    ap.add_argument("--disk-pause", choices=["0", "1"], default=None,
+                    help="Flash-Next W8A16: pause background disk-cache writes while decode is active (overrides FLASH_DISK_PAUSE_BUSY, default 1)")
+    ap.add_argument("--kv-pf-expand-toks", type=int, default=None,
+                    help="Flash-Next W8A16: min new prefill tokens to expand KV RAM block cache past mid-turn cap (overrides FLASH_KV_PF_EXPAND_TOKS, default 8192)")
+    ap.add_argument("--kv-ec-restore", choices=["0", "1"], default=None,
+                    help="Flash-Next W8A16: immediately restore/reseed streaming-KV EC slots after prefill (overrides FLASH_KV_EC_RESTORE, default 1)")
+    ap.add_argument("--cpu-lane", choices=["auto", "0", "1"], default=None,
+                    help="Flash-Next W8A16: hybrid AVX2 CPU cold-expert decode lane (overrides FLASH_CPU_LANE, default auto)")
+    ap.add_argument("--no-cpu-lane", action="store_true", default=False,
+                    help="Flash-Next W8A16: alias for --cpu-lane 0")
+    ap.add_argument("--cpu-threads", type=int, default=None,
+                    help="Flash-Next W8A16: worker threads for CPU cold-expert lane (0 = auto, overrides FLASH_CPU_THREADS)")
+    ap.add_argument("--os-cpus", type=int, default=None,
+                    help="Flash-Next W8A16: unpinned OS cores reserved off TP/CPU-lane (auto: 4 if P>=28, 2 if P>=12, else 1; overrides FLASH_OS_CPUS)")
+    ap.add_argument("--cpu-isa", choices=["auto", "avx2", "scalar"], default=None,
+                    help="Flash-Next W8A16: CPU cold-expert lane ISA dispatch (overrides FLASH_CPU_ISA, default auto)")
+    ap.add_argument("--cpu-pct", type=int, default=None,
+                    help="Flash-Next W8A16: %% of uncached cold groups offloaded to CPU on single-seq decode (overrides FLASH_CPU_PCT)")
+    ap.add_argument("--cpu-pct-b", type=int, default=None,
+                    help="Flash-Next W8A16: %% of uncached cold groups offloaded to CPU on batched decode (overrides FLASH_CPU_PCT_B)")
+    ap.add_argument("--cpu-min-cold", type=int, default=None,
+                    help="Flash-Next W8A16: min uncached cold groups per rank/layer to trigger CPU offload (overrides FLASH_CPU_MIN_COLD, default 2)")
+    ap.add_argument("--cpu-max-single", type=int, default=None,
+                    help="Flash-Next W8A16: max cold groups offloaded to CPU per rank/layer on single-seq decode (0 = uncapped, overrides FLASH_CPU_MAX_SINGLE, default 2)")
+    ap.add_argument("--cpu-pin", choices=["0", "1"], default=None,
+                    help="Flash-Next W8A16: pin TP GPU + CPU lane threads 1:1 across L3/CCD domains while keeping OS/CUDA/bg unpinned (overrides FLASH_CPU_PIN, default 1)")
+    ap.add_argument("--ar-host-fast", choices=["0", "1"], default=None,
+                    help="Flash-Next W8A16: dedicated single-flag host-RAM BF16 allreduce on non-P2P / host-collective rigs (overrides FLASH_AR_HOST_FAST, default 1)")
+    ap.add_argument("--ec-adapt", choices=["0", "1"], default=None,
+                    help="Flash-Next W8A16: adaptive expert-cache admission rate under decode misses (overrides FLASH_EC_ADAPT, default 1)")
+    ap.add_argument("--cpu-pcie-aware", choices=["0", "1"], default=None,
+                    help="Flash-Next W8A16: PCIe-aware per-rank CPU cold-expert offload on heterogeneous PCIe rigs (overrides FLASH_CPU_PCIE_AWARE, default auto: 0 when --pcie-bal 1, else 1)")
+    ap.add_argument("--kv-pf-mid-blocks", type=int, default=None,
+                    help="Flash-Next W8A16: mid-turn streaming-KV prefill block cap below expand threshold (overrides FLASH_KV_PF_MID_BLOCKS, default 4096)")
+    ap.add_argument("--idx-lend-sub", choices=["0", "1"], default=None,
+                    help="Flash-Next W8A16: MAXM-row QSA sub-chunking on <=base continuation turns to avoid bt EC evictions (overrides FLASH_IDX_LEND_SUB, default 1)")
+    ap.add_argument("--cpu-m1-first", choices=["0", "1"], default=None,
+                    help="Flash-Next W8A16: offload single-row (m=1) cold experts to CPU before multi-row (overrides FLASH_CPU_M1_FIRST, default 1)")
+    ap.add_argument("--cpu-btouch", choices=["0", "1"], default=None,
+                    help="Flash-Next W8A16: Phase-1 barrier pre-touch of Phase-2 down_proj tiles (overrides FLASH_CPU_BTOUCH, default 0)")
     env0 = dict(os.environ)  # [feature-matrix] the environment as started (before the server sets its own variables)
     args = ap.parse_args(argv)
     args.given = given_flags(ap, argv)
@@ -615,6 +676,64 @@ def parse_args(argv=None):
         print("[settings] --disk-eager has no effect without --disk-cache DIR", flush=True)
     elif args.disk_eager and not args.bg_archive:  # (review L3: the copy after a reply is the idle archiver's)
         print("[settings] --disk-eager has no effect with --bg-archive 0 (the idle archiver makes the copy it writes)", flush=True)
+    if args.engram_ram is not None:
+        os.environ["FLASH_NGRAM_PIN"] = args.engram_ram
+    if args.kv_ram is not None:
+        os.environ["FLASH_KV"] = "ram" if args.kv_ram == "1" else "vram"
+    if args.kv_ram_tokens is not None:
+        os.environ["FLASH_KV_RAM_TOKENS"] = str(args.kv_ram_tokens)
+    if args.pcie_bal is not None:
+        os.environ["FLASH_PCIE_BAL"] = args.pcie_bal
+    if args.kv_dec_blocks is not None:
+        os.environ["FLASH_KV_CACHE_DEC_BLOCKS"] = str(args.kv_dec_blocks)
+    if args.kv_idle_s is not None:
+        os.environ["FLASH_KV_CACHE_IDLE_S"] = str(args.kv_idle_s)
+    if args.idx_tc_dec is not None:
+        os.environ["FLASH_IDX_TC_DEC"] = args.idx_tc_dec
+    if args.mtp_win is not None:
+        os.environ["FLASH_MTP_WIN"] = str(args.mtp_win)
+    if args.idx_lend is not None:
+        os.environ["FLASH_IDX_LEND"] = args.idx_lend
+    if args.disk_pause is not None:
+        os.environ["FLASH_DISK_PAUSE_BUSY"] = args.disk_pause
+    if args.kv_pf_expand_toks is not None:
+        os.environ["FLASH_KV_PF_EXPAND_TOKS"] = str(args.kv_pf_expand_toks)
+    if args.kv_ec_restore is not None:
+        os.environ["FLASH_KV_EC_RESTORE"] = args.kv_ec_restore
+    if args.no_cpu_lane:
+        os.environ["FLASH_CPU_LANE"] = "0"
+    elif args.cpu_lane is not None:
+        os.environ["FLASH_CPU_LANE"] = args.cpu_lane
+    if args.cpu_threads is not None:
+        os.environ["FLASH_CPU_THREADS"] = str(args.cpu_threads)
+    if args.os_cpus is not None:
+        os.environ["FLASH_OS_CPUS"] = str(args.os_cpus)
+    if args.cpu_isa is not None:
+        os.environ["FLASH_CPU_ISA"] = args.cpu_isa
+    if args.cpu_pct is not None:
+        os.environ["FLASH_CPU_PCT"] = str(args.cpu_pct)
+    if args.cpu_pct_b is not None:
+        os.environ["FLASH_CPU_PCT_B"] = str(args.cpu_pct_b)
+    if args.cpu_min_cold is not None:
+        os.environ["FLASH_CPU_MIN_COLD"] = str(args.cpu_min_cold)
+    if args.cpu_max_single is not None:
+        os.environ["FLASH_CPU_MAX_SINGLE"] = str(args.cpu_max_single)
+    if args.cpu_pin is not None:
+        os.environ["FLASH_CPU_PIN"] = args.cpu_pin
+    if args.ar_host_fast is not None:
+        os.environ["FLASH_AR_HOST_FAST"] = args.ar_host_fast
+    if args.ec_adapt is not None:
+        os.environ["FLASH_EC_ADAPT"] = args.ec_adapt
+    if args.cpu_pcie_aware is not None:
+        os.environ["FLASH_CPU_PCIE_AWARE"] = args.cpu_pcie_aware
+    if args.kv_pf_mid_blocks is not None:
+        os.environ["FLASH_KV_PF_MID_BLOCKS"] = str(args.kv_pf_mid_blocks)
+    if args.idx_lend_sub is not None:
+        os.environ["FLASH_IDX_LEND_SUB"] = args.idx_lend_sub
+    if args.cpu_m1_first is not None:
+        os.environ["FLASH_CPU_M1_FIRST"] = args.cpu_m1_first
+    if args.cpu_btouch is not None:
+        os.environ["FLASH_CPU_BTOUCH"] = args.cpu_btouch
     return args
 
 

@@ -23,12 +23,16 @@ ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDe
 ap.add_argument("--model", required=True)
 ap.add_argument("--ref", required=True, help="the downloaded dataset directory")
 ap.add_argument("--work", required=True, help="scratch directory (~64 GB)")
-ap.add_argument("--flash-run", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "flash_run"))
+ap.add_argument("--flash-run", default="")
 ap.add_argument("--devices", default="0,1,2")
 ap.add_argument("--keep", action="store_true", help="keep the engine output and candidate files")
 ap.add_argument("--cases", default="", help="comma-separated case ids: score only these (a quick check; the full-set "
                 "numbers need every case)")
 a = ap.parse_args()
+if not a.flash_run:
+    bdir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build")
+    is_w8 = os.path.isfile(os.path.join(a.model, "qfn-int8-manifest.json"))
+    a.flash_run = os.path.join(bdir, "flash_w8_run" if is_w8 else "flash_run")
 os.makedirs(a.work, exist_ok=True)
 man_ref = {x["path"]: x["sha256"] for x in json.load(open(os.path.join(a.ref, "manifest.json")))["files"]}
 need = ["compare.py", "vocab.json", "corpus/all-cases.json", "reference/manifest.json"]

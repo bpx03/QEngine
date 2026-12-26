@@ -31,8 +31,10 @@ CTOR = "__attribute__((constructor)) static void qe_process_env"
 
 
 def env_write_problems(src):
-    """Environment writes under `src`, against the two allowed: the Flash-Next constructor and the 27B bench entry."""
+    """Environment writes under `src`, against the allowed constructors and the 27B bench entry."""
     want = {("models/qfn/engine.cu", '"CUDA_MODULE_LOADING"'): 1, ("models/q27/capi.cpp", '"QE_DN_CHUNK"'): 1}
+    if os.path.isfile(os.path.join(src, "models", "qfn_w8", "engine.cu")):
+        want[("models/qfn_w8/engine.cu", '"CUDA_MODULE_LOADING"')] = 1
     got, problems = {}, []
     for root, _, names in os.walk(src):
         for name in names:
@@ -42,10 +44,10 @@ def env_write_problems(src):
                 continue
             with open(path, encoding="utf-8", errors="replace") as f:
                 text = f.read()
-            if rel == "models/qfn/engine.cu":  # (the constructor counts, the rest of the file has no write at all)
+            if rel in ("models/qfn/engine.cu", "models/qfn_w8/engine.cu"):  # (the constructor counts, the rest of the file has no write at all)
                 at = text.find(CTOR)
                 if at < 0:
-                    problems.append("models/qfn/engine.cu: no qe_process_env")
+                    problems.append(f"{rel}: no qe_process_env")
                     continue
                 end = text.index("\n}\n", at)
                 ctor, text = text[at:end], text[:at] + text[end:]

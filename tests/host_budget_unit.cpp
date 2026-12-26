@@ -484,6 +484,10 @@ int main() {
         // JSON is well-formed enough for the server (quotes in reasons replaced)
         const std::string j = json(a, plan(a), 30e9);
         EXPECT(j.front() == '{' && j.back() == '}' && j.find("\"ngram_pinned\": false") != std::string::npos);
+        // W8A16 expert host estimate uses the passed group size (998,400 B vs 506,880 B INT4)
+        const double est4 = qfn_expert_host_est(4, cards_free(4, false));
+        const double est8 = qfn_expert_host_est(4, cards_free(4, false), 998400.0);
+        EXPECT(est8 > est4 + 40e9 && est8 < 100e9);
     }
     if (fails) {
         fprintf(stderr, "%d failure(s)\n", fails);

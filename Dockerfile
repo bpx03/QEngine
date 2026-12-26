@@ -19,6 +19,7 @@ FROM nvidia/cuda:${CUDA_VERSION}-devel-${UBUNTU} AS build
 # 86 = RTX 3000 series (tuned on the 3090), 89 = RTX 4000 series (not tested by us, not tuned), 120 = RTX 5000 series
 # (community-tested, not tuned). A source build without -DCMAKE_CUDA_ARCHITECTURES builds for the GPUs of its machine, plus sm_86.
 ARG CUDA_ARCHS="86;89;120"
+ARG CPU_TUNE=generic
 # the build's git hash for the start-up log (the build context has no .git): --build-arg REVISION=$(git rev-parse HEAD)
 ARG REVISION=unknown
 RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build g++ ccache \
@@ -55,10 +56,14 @@ COPY src ./src
 RUN --mount=type=cache,id=qe-ccache,target=/root/.ccache \
     ccache -z \
     && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHS}" \
+      "-DQE_CPU_TUNE=${CPU_TUNE}" \
       "-DQE_GIT_HASH=${REVISION}" -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
     && T="qengine qflash flash_run qflash_q35" \
+    && if [ -f src/models/qfn_w8/engine.cu ]; then T="$T qflash_w8 flash_w8_run"; fi \
     && if [ -f src/models/glm/engine.cu ] || [ -f src/glm/glm.cu ]; then T="$T qglm"; fi \
     && cmake --build build --target $T \
+    && mkdir -p /src/qfnw8out \
+    && if [ -f /src/build/libqflash_w8.so ]; then cp /src/build/libqflash_w8.so /src/build/flash_w8_run /src/qfnw8out/; fi \
     && ccache -s
 # DeepSeek-V4.1-Flash engine (libqdsv4.so, distro GCC 13, sm_86 code whatever CUDA_ARCHS says): built when the source
 # tree has it; the library lands in /src/dsv4out (empty otherwise) so the runtime stage can copy the directory either
@@ -199,6 +204,8 @@ COPY server ./server
 COPY --from=build /src/build/libqengine.so ./build/libqengine.so
 # Qwen3.8-Flash-Next engine: picked by the server when QE_MODEL points to a Flash-Next directory
 COPY --from=build /src/build/libqflash.so ./build/libqflash.so
+# Qwen3.8-Flash-Next W8A16 engine (libqflash_w8.so + flash_w8_run): picked when qfn-int8-manifest.json is present
+COPY --from=build /src/qfnw8out/ ./build/
 # Qwen4-35B-A3B engine (the Flash-Next sources compiled with its dims): picked when QE_MODEL points to a Qwen4 directory
 COPY --from=build /src/build/libqflash_q35.so ./build/libqflash_q35.so
 # next-token KL against the BF16 reference set (`docker run ... qengine kl --ref /ref --work /work`, README "Quality")

@@ -162,6 +162,10 @@ Q35_DEFAULTS = dict(served_name="qwen4-35b-a3b-qengine", lib="build/libqflash_q3
                     # (as in 2.5.0); every other model starts with them off (core/args.py resolve_model_args)
                     think_loop_guard=True, loop_guard_turns=3)
 
+# Standalone Qwen3.8-Flash-Next W8A16 + zero-FP8 INT8 KV engine (src/models/qfn_w8 -> build/libqflash_w8.so):
+# activated automatically when a qwen4_exp checkpoint carries qfn-int8-manifest.json, leaving W4A16 on libqflash.so untouched.
+QFN_W8_DEFAULTS = dict(served_name="qwen3.8-flash-next-w8a16", lib="build/libqflash_w8.so", split="")
+
 
 class Profile:
     def __init__(self, model_dir):
@@ -208,6 +212,8 @@ class Profile:
         self.q35 = self.model_type.startswith("qwen4_moe")
         if self.q35:
             self.family = "qwen38-flash-next"
+        self.qfn_w8 = (self.family == "qwen38-flash-next" and not self.q35 and
+                       os.path.isfile(os.path.join(model_dir, "qfn-int8-manifest.json")))
         self.vocab_size = text.get("vocab_size")
         # (Inkling: model_max_length, 1,048,576; the server default context of that family, [ink-ctx-cap])
         self.max_position = text.get("max_position_embeddings") or text.get("model_max_length")
@@ -222,6 +228,8 @@ class Profile:
             qq = cfg.get("qengine_quant") or {}
             if qq.get("dense_gptq_int4_trunk") or qq.get("dense_rtn_int4_trunk"):  # ([q4int2-review L9] RTN too)
                 self.defaults["served_name"] = Q35_DEFAULTS["served_name"] + "-int4"
+        elif self.qfn_w8:
+            self.defaults.update(QFN_W8_DEFAULTS)
 
     @property
     def is_glm(self):
@@ -504,6 +512,36 @@ FLAGS = {
     "engine_args": Knob({DSV4}), "cache_dir": Knob({DSV4}), "no_dspark": Knob({DSV4}), "archive_gib": Knob({DSV4}),
     "kv_pool_mib": Knob({DSV4}), "route_margin": Knob({DSV4}), "drop_w": Knob({DSV4}), "serial": Knob({DSV4}),
     "max_active": Knob({DSV4}), "tier_reset": Knob({DSV4, GPTOSS}), "no_prefix_share": Knob({DSV4, GPTOSS}),
+    # Flash-Next / QFN3.8-W8A16 engine options (server/core/args.py -> FLASH_* env vars)
+    "engram_ram": Knob({QFN}, when=lambda v, a: v is not None, note="N-gram table RAM pinning is a Flash-Next option"),
+    "kv_ram": Knob({QFN}, when=lambda v, a: v is not None, note="host-RAM KV streaming is a Flash-Next option"),
+    "kv_ram_tokens": Knob({QFN}, when=lambda v, a: v is not None, note="host-RAM KV token budget is a Flash-Next option"),
+    "pcie_bal": Knob({QFN}, when=lambda v, a: v is not None, note="PCIe-balanced expert split is a Flash-Next W8A16 option"),
+    "kv_dec_blocks": Knob({QFN}, when=lambda v, a: v is not None, note="streaming-KV decode block cap is a Flash-Next W8A16 option"),
+    "kv_idle_s": Knob({QFN}, when=lambda v, a: v is not None, note="streaming-KV idle shrink cooldown is a Flash-Next W8A16 option"),
+    "idx_tc_dec": Knob({QFN}, when=lambda v, a: v is not None, note="Tensor-Core decode indexer is a Flash-Next W8A16 option"),
+    "mtp_win": Knob({QFN}, when=lambda v, a: v is not None, note="MTP local attention window is a Flash-Next W8A16 option"),
+    "idx_lend": Knob({QFN}, when=lambda v, a: v is not None, note="indexer scratch lending is a Flash-Next W8A16 option"),
+    "disk_pause": Knob({QFN}, when=lambda v, a: v is not None, note="busy-aware disk-cache pausing is a Flash-Next W8A16 option"),
+    "kv_pf_expand_toks": Knob({QFN}, when=lambda v, a: v is not None, note="streaming-KV prefill expand threshold is a Flash-Next W8A16 option"),
+    "kv_ec_restore": Knob({QFN}, when=lambda v, a: v is not None, note="post-prefill EC restore is a Flash-Next W8A16 option"),
+    "cpu_lane": Knob({QFN}, when=lambda v, a: v is not None, note="CPU cold-expert decode lane is a Flash-Next W8A16 option"),
+    "no_cpu_lane": Knob({QFN}, when=lambda v, a: bool(v), note="CPU cold-expert decode lane is a Flash-Next W8A16 option"),
+    "cpu_threads": Knob({QFN}, when=lambda v, a: v is not None, note="CPU cold-expert lane threads is a Flash-Next W8A16 option"),
+    "os_cpus": Knob({QFN}, when=lambda v, a: v is not None, note="reserved OS cores is a Flash-Next W8A16 option"),
+    "cpu_isa": Knob({QFN}, when=lambda v, a: v is not None, note="CPU cold-expert ISA dispatch is a Flash-Next W8A16 option"),
+    "cpu_pct": Knob({QFN}, when=lambda v, a: v is not None, note="CPU cold-expert offload %% is a Flash-Next W8A16 option"),
+    "cpu_pct_b": Knob({QFN}, when=lambda v, a: v is not None, note="batched CPU cold-expert offload %% is a Flash-Next W8A16 option"),
+    "cpu_min_cold": Knob({QFN}, when=lambda v, a: v is not None, note="CPU cold-expert min-cold threshold is a Flash-Next W8A16 option"),
+    "cpu_max_single": Knob({QFN}, when=lambda v, a: v is not None, note="CPU cold-expert single-seq cap is a Flash-Next W8A16 option"),
+    "cpu_pin": Knob({QFN}, when=lambda v, a: v is not None, note="CPU lane / TP thread pinning is a Flash-Next W8A16 option"),
+    "ar_host_fast": Knob({QFN}, when=lambda v, a: v is not None, note="single-flag host-RAM allreduce is a Flash-Next W8A16 option"),
+    "ec_adapt": Knob({QFN}, when=lambda v, a: v is not None, note="adaptive expert-cache admission is a Flash-Next W8A16 option"),
+    "cpu_pcie_aware": Knob({QFN}, when=lambda v, a: v is not None, note="PCIe-aware CPU offload is a Flash-Next W8A16 option"),
+    "kv_pf_mid_blocks": Knob({QFN}, when=lambda v, a: v is not None, note="mid-turn streaming-KV prefill cap is a Flash-Next W8A16 option"),
+    "idx_lend_sub": Knob({QFN}, when=lambda v, a: v is not None, note="MAXM QSA sub-chunking is a Flash-Next W8A16 option"),
+    "cpu_m1_first": Knob({QFN}, when=lambda v, a: v is not None, note="m=1-first CPU offload is a Flash-Next W8A16 option"),
+    "cpu_btouch": Knob({QFN}, when=lambda v, a: v is not None, note="Phase-1 barrier pre-touch is a Flash-Next W8A16 option"),
 }
 
 # environment variables of an engine's own namespace: set for another model, they have no effect
@@ -513,7 +551,7 @@ ENV_OWNERS = (("QE_DSV4_", DSV4), ("FLASH_", QFN), ("GLM_", GLM), ("GPTOSS_", GP
 ENV_SERVER = frozenset({"FLASH_PAR_FALLBACK", "FLASH_DISK_CACHE", "FLASH_DISK_CACHE_GB", "QE_DSV4_LEGACY", "FLASH_FATAL_BT"})
 
 _SEATS = "QE_MAX_SEQS sets the conversations at once on every model"
-_KVF = "K/V format: Qwen3.8-27B, Flash-Next and Qwen4-35B-A3B QE_KV_BITS, gpt-oss GPTOSS_KV (Inkling: BF16, fixed)"
+_KVF = "K/V format: Qwen3.8-27B, Flash-Next and Qwen4-35B-A3B QE_KV_BITS (Flash-Next W8: FLASH_KV_FMT), gpt-oss GPTOSS_KV (Inkling: BF16, fixed)"
 _ARCH = "QE_KV_ARCHIVE_GB sets the host-RAM archive on every model"
 ENV = {
     # rows with a note of their own (the prefix rule covers the rest of each namespace)
@@ -523,6 +561,7 @@ ENV = {
     "M5_SLOTS": Knob({M5}, note=_SEATS), "GLIMMER_SLOTS": Knob({GL}, note=_SEATS),
     "M5_ROWS": Knob({M5}, note=_SEATS),
     "FLASH_KV_BITS": Knob({QFN}, note=_KVF),
+    "FLASH_KV_FMT": Knob({QFN}, note=_KVF),
     "FLASH_KV_ARCHIVE_GB": Knob({QFN}, note=_ARCH),
     "FLASH_COMM": Knob({QFN}, note="QE_COMM is the common name: Qwen3.8-27B, Flash-Next, Qwen4-35B-A3B, Mistral 5 Nano"),
     "FLASH_PIN_WAIT_S": Knob(QWEN),  # (the 27B's fallback for QE_GPU_LOCK_WAIT_S)

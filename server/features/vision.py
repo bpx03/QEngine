@@ -47,30 +47,38 @@ class VisionEncoder:
         # precision defaults (fp32 residual, fp16 GEMMs) apply, checked against an HF fp32 forward
         flashlike = mt.startswith("qwen4_exp") or mt.startswith("qwen4_moe")
         self.q35 = mt.startswith("qwen4_moe")
+        self.qfn_w8 = (mt.startswith("qwen4_exp") and not self.q35 and
+                       os.path.isfile(os.path.join(model_dir, "qfn-int8-manifest.json")))
         # fp32 residual stream (GEMMs stay bf16): Qwen3.8-Flash-Next's tower is more sensitive to the bf16 residual
         # than the 27B one (vs HF fp32, test_screen.png: cos min 0.81 -> 0.88, mean 0.9981 -> 0.9992; 27B: already
         # 0.992 / 0.9997 in bf16, unchanged). Default: on for Flash-Next only (QE_VISION_RES32=0/1 overrides).
         if res32 is None:
             res32 = bool(env_int("QE_VISION_RES32", int(flashlike)))
         self.res32 = res32
-        # GEMM dtype: fp16 for Flash-Next (vs HF fp32 on test_screen.png: cos min 0.998 / mean 0.99998 / rel err 0.008,
-        # bf16 0.88 / 0.9992 / 0.050 at the same speed; the largest GEMM output, MLP fc2, stays ~10.6K < 65504 on
-        # screenshots, photos, flat / noise images up to 4 MPix; a non-finite output falls back to bf16), bf16 for
-        # the 27B (unchanged). QE_VISION_DTYPE=bf16|fp16 overrides.
-        dt_def = "fp16" if flashlike else "bf16"
-        dt = env_str("QE_VISION_DTYPE", dt_def).strip().lower()
-        if dt not in ("fp16", "bf16"):
-            print(f"[env] warning: QE_VISION_DTYPE={dt!r} is not fp16 or bf16, using the default", flush=True)
-            dt = dt_def
-        self.dt = {"fp16": torch.float16, "bf16": torch.bfloat16}[dt]
         self.dev = torch.device(device)
+        # GEMM dtype: on CPU default to native FP32 (avoids ~10x PyTorch emulated-FP16/BF16 slowdown on non-AVX512-BF16
+        # CPUs; QE_VISION_CPU_BF16=1 or explicit QE_VISION_DTYPE opts into BF16; outputs still return BF16).
+        # On CUDA: fp16 for Flash-Next/Qwen4 (cos min 0.998 / mean 0.99998 vs HF fp32, non-finite falls back to bf16),
+        # bf16 for 27B (unchanged). QE_VISION_DTYPE=fp32|bf16|fp16 overrides.
+        if self.dev.type == "cpu":
+            cpu_bf16 = bool(env_int("QE_VISION_CPU_BF16", 0))
+            dt_def = "bf16" if cpu_bf16 else "fp32"
+        else:
+            dt_def = "fp16" if flashlike else "bf16"
+        dt = env_str("QE_VISION_DTYPE", dt_def).strip().lower()
+        valid_dts = ("fp32", "fp16", "bf16") if self.dev.type == "cpu" else ("fp16", "bf16")
+        if dt not in valid_dts:
+            print(f"[env] warning: QE_VISION_DTYPE={dt!r} is not {' or '.join(valid_dts)}, using the default ({dt_def})", flush=True)
+            dt = dt_def
+        self.dt = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}[dt]
         self.patch, self.merge, self.tps = v["patch_size"], v["spatial_merge_size"], v["temporal_patch_size"]
         self.dim, self.heads, self.depth = v["hidden_size"], v["num_heads"], v["depth"]
         self.side = int(v["num_position_embeddings"] ** 0.5)
         self.image_token = cfg["image_token_id"]
         self.vstart, self.vend = cfg["vision_start_token_id"], cfg["vision_end_token_id"]
-        pp = json.load(open(os.path.join(model_dir, "processor_config.json"))).get("image_processor")
-        if pp is None:  # [q35-vision] Qwen4: the image processor settings live in preprocessor_config.json
+        pcp = os.path.join(model_dir, "processor_config.json")
+        pp = json.load(open(pcp)).get("image_processor") if os.path.isfile(pcp) else None
+        if pp is None:  # [q35-vision] Qwen4 / QFN W8A16: the image processor settings live in preprocessor_config.json
             pp = json.load(open(os.path.join(model_dir, "preprocessor_config.json")))
         self.mean = np.array(pp["image_mean"], np.float32)
         self.std = np.array(pp["image_std"], np.float32)
@@ -79,26 +87,31 @@ class VisionEncoder:
         rp = (v.get("rope_parameters") or {})
         theta = rp.get("rope_theta", 10000.0)
         hd = self.dim // self.heads
-        self.inv_freq = 1.0 / (theta ** (torch.arange(0, hd // 2, 2, dtype=torch.float32) / (hd // 2)))
-        self.inv_freq = self.inv_freq.to(self.dev)
+        self.inv_freq_cpu = 1.0 / (theta ** (torch.arange(0, hd // 2, 2, dtype=torch.float32) / (hd // 2)))
+        self.inv_freq = self.inv_freq_cpu
 
         # QE_VISION_STREAM=1: the 27 blocks' weights stay in pinned host memory and are copied to the GPU block by
         # block (one block ahead, on a side stream) during each encode: less resident VRAM next to the Flash-Next
         # expert cache, ~30 MB copied per block
         self.stream = self.dev.type == "cuda" and bool(
             env_int("QE_VISION_STREAM", int(flashlike)))
-        # [q35-vision] QE_VISION_ONDEMAND=1 (Qwen4 default): no resident VRAM at all. Every weight (the blocks and the
+        # [q35-vision] QE_VISION_ONDEMAND=1 (Qwen4 & QFN W8A16 default): no resident VRAM at all. Every weight (the blocks and the
         # small rest: patch embedding, position table, merger) stays in pinned host memory; an encode allocates its
         # device buffers, streams the weights in and gives everything back to the driver afterwards (torch's cached
         # pool emptied). Before an encode the server may make room on the card (self.reserve(bytes), the engine's
         # VRAM lending); a text-only request never touches the encoder.
-        self.ondemand = self.stream and bool(env_int("QE_VISION_ONDEMAND", int(self.q35)))
+        self.ondemand = self.stream and bool(env_int("QE_VISION_ONDEMAND", int(self.q35 or self.qfn_w8)))
+        if not self.ondemand:
+            self.inv_freq = self.inv_freq_cpu.to(self.dev)
         self.reserve = None  # callable(bytes): the server's VRAM lending hook (ondemand)
         self.retry_s = float(env_int("QE_VISION_RETRY_S", 60))
         self.hw = None
         ip = os.path.join(model_dir, "model.safetensors.index.json")
+        mp = os.path.join(model_dir, "qfn-int8-manifest.json")
         if os.path.exists(ip):
             idx = json.load(open(ip))["weight_map"]
+        elif os.path.exists(mp):
+            idx = json.load(open(mp))["tensors"]["preserved"]["body"]
         else:  # single-file checkpoint (e.g. tools/quant_int8.py output): no index
             with safe_open(os.path.join(model_dir, "model.safetensors"), "pt") as st:
                 idx = {k: "model.safetensors" for k in st.keys()}
@@ -131,17 +144,18 @@ class VisionEncoder:
         # before the engine exists: no gate needed
         self.gate = contextlib.nullcontext
         self.cache_bytes, self.cache_limit = 0, env_int("QE_VISION_CACHE_MB", 2048) << 20
-        # largest image once: PyTorch's pool then already holds the encoder's peak memory, so a
-        # KV cache planned afterwards (engine start) leaves room for it
-        if not self.ondemand:
-            side = int(math.sqrt(self.max_pixels))
-            self.encode(*self.preprocess(Image.new("RGB", (side, side))))
-            if self.dev.type == "cuda":
+        # largest image once (CUDA only): PyTorch's pool then already holds the encoder's peak memory, so a
+        # KV cache planned afterwards (engine start) leaves room for it. CPU mode has no VRAM pool to reserve
+        # and stays lazy (0 CUDA context, instant boot).
+        if self.dev.type == "cuda":
+            if not self.ondemand:
+                side = int(math.sqrt(self.max_pixels))
+                self.encode(*self.preprocess(Image.new("RGB", (side, side))))
                 torch.cuda.synchronize(self.dev)
-        else:  # [i71-vision-lend] one small encode before the engine plans: what torch keeps after its first encode (cuBLAS
-            # handles, lazily loaded kernels, ~60 MB) is then part of the plan instead of taking that much of the experts
-            # back from every later lend (host-backed for good, slower decode), and the first image is not slower
-            self.encode(*self.preprocess(Image.new("RGB", (1344, 768))))
+            else:  # [i71-vision-lend] one small encode before the engine plans: what torch keeps after its first encode (cuBLAS
+                # handles, lazily loaded kernels, ~60 MB) is then part of the plan instead of taking that much of the experts
+                # back from every later lend (host-backed for good, slower decode), and the first image is not slower
+                self.encode(*self.preprocess(Image.new("RGB", (1344, 768))))
 
     # ------------------------------------------------------------------ on-demand device memory ([q35-vision])
     def need_bytes(self, n):
@@ -161,12 +175,14 @@ class VisionEncoder:
         self.wbuf = [{k: torch.empty_like(t, device=self.dev) for k, t in self.hw[0].items()} for _ in range(2)]
         self.wfree = [None, None]
         self.pe_w = self.w["patch_embed.proj.weight"].reshape(self.dim, -1)
+        self.inv_freq = self.inv_freq_cpu.to(self.dev, non_blocking=True)
 
     def _dev_free(self):
         torch.cuda.current_stream(self.dev).synchronize()
         self.copy_stream.synchronize()
         self.w, self.wbuf, self.wfree = self.whost, None, [None, None]
         self.pe_w = self.w["patch_embed.proj.weight"].reshape(self.dim, -1)
+        self.inv_freq = self.inv_freq_cpu
         try:  # cuBLAS keeps a workspace per stream in torch's pool: released too
             torch._C._cuda_clearCublasWorkspaces()
         except Exception:
@@ -403,6 +419,9 @@ class VisionEncoder:
         """after a device failure: the encoder's device memory of the failed encode back (on demand: all of it, as
         _dev_free; resident: torch keeps its pool, the lending makes the room). The encoder's own streams only, never a
         device-wide sync (the engine's collectives may spin on this card), inside the gate as _dev_free"""
+        dev = getattr(self, "dev", None)
+        if dev is not None and dev.type != "cuda":
+            return
         with self.gate():
             for f in (lambda: torch.cuda.current_stream(self.dev).synchronize(),
                       lambda: self.copy_stream.synchronize() if getattr(self, "copy_stream", None) is not None else None):
