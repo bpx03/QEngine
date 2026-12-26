@@ -982,8 +982,9 @@ void Worker::alloc_state() {
         lk_ = (int*)dalloc(64 * 4);
         lkrg_ = (int*)dalloc(2 * 4);
         mkstream(&lkst_, cudaStreamNonBlocking, 0);
-        // FLASH_CORPUS=1048576 (tokens) turns it on: server measurements were inconclusive
-        ccap_ = env_int("FLASH_CORPUS", 0);
+        // Tokens of the replies written last, a second source of lookup drafts (4 MB). Qwen4, 2 x RTX 3090, code asked for again in a new conversation: with one change 710 -> 735 tok/s, unchanged
+        // 716 -> 811; other text and four at once the same. A ring of 32M tokens gave no more. Stages (FLASH_PAR=pp): only if asked for, their lookup drafts are off
+        ccap_ = env_int("FLASH_CORPUS", p_.pp() ? 0 : 1 << 20);
         if (ccap_ > 0) {
             cd_ = (int*)dalloc((size_t)(ccap_ + 64) * 4);
             CUDA_CHECK(cudaMemset(cd_, 0xff, (size_t)(ccap_ + 64) * 4));  // -1: separator / empty
