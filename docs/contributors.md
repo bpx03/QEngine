@@ -38,6 +38,11 @@ their code, ideas, reports and tests are in the engine. Both lists are in the or
   ([#147](https://github.com/bpx03/QEngine/pull/147))
 - [auggiesoft](https://github.com/auggiesoft): long conversations that stay in the archive beside many short requests
   ([#167](https://github.com/bpx03/QEngine/pull/167), [#183](https://github.com/bpx03/QEngine/pull/183))
+- [ben0112](https://github.com/ben0112): DeepSeek's processor code for Xeons from Skylake-SP to Cooper Lake
+  ([#168](https://github.com/bpx03/QEngine/pull/168)), and the first runs of DeepSeek-V4.1-Flash on four real cards
+  ([#170](https://github.com/bpx03/QEngine/discussions/170))
+- [s1arsky](https://github.com/s1arsky): small screenshots enlarged before the model reads them
+  ([#144](https://github.com/bpx03/QEngine/pull/144))
 
 **Reports, ideas and tests**
 
@@ -96,8 +101,6 @@ their code, ideas, reports and tests are in the engine. Both lists are in the or
   and cards of unequal size that waited for each other for ever ([#201](https://github.com/bpx03/QEngine/issues/201))
 - [hshamilt](https://github.com/hshamilt): a crash with host timing switched on
   ([#145](https://github.com/bpx03/QEngine/issues/145))
-- [ben0112](https://github.com/ben0112): the first runs of DeepSeek-V4.1-Flash on four real cards
-  ([#170](https://github.com/bpx03/QEngine/discussions/170))
 - [3dh-de](https://github.com/3dh-de): broken and cut tool calls
   ([#160](https://github.com/bpx03/QEngine/issues/160)), and the request for a token ban for the whole server
   ([#162](https://github.com/bpx03/QEngine/issues/162))
