@@ -161,7 +161,7 @@ QEngine/server/run.sh 8080 --model "$PWD/models/Qwen4-35B-A3B-KF4-DenseINT8-QEng
 | [Qwen3.8-Flash-Next](docs/models/qwen3.8-flash-next.md) | 2 or more × 24 GB, 140 GB RAM recommended | 129 GB | 315 / 480 |
 | [gpt-oss-120B](docs/models/gpt-oss-120b.md) | 3 × 24 GB, RTX 3000 (4000 untested) | 65 GB | 301 / 301 |
 | [GLM-5.3-Flash](docs/models/glm-5.3-flash.md) | 3 × 24 GB, 192 GB RAM | 186 GB | 110 / 92 |
-| [DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md) | 3 × 24 GB (not RTX 5000), 170 GB free RAM | 344 GB | 96 / 123 |
+| [DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md) | 3 × 24 GB, or [2](docs/models/deepseek-v4.1-flash.md#two-cards), experimental (not RTX 5000), 170 GB free RAM | 344 GB | 96 / 123 |
 | [Mistral 5 Nano](docs/models/mistral-5-nano.md) | 3 × 24 GB, or [2](docs/models/mistral-5-nano.md#two-cards) × 24 GB, or [1](docs/models/mistral-5-nano.md#one-card) × 24 GB with 64 GB RAM (Linux), or, experimental, [4](docs/models/mistral-5-nano.md#four-cards) × 16 GB; RTX 5000 only seen with 4 cards, RTX 4000 untested | 59 GB | 535 / 671 (2 cards: 333 / 379, 1 card: 151 / 151) |
 
 Decode speed of a single conversation, measured on RTX 3090 cards: one card for the first three models, three cards
@@ -406,6 +406,7 @@ I build QEngine on one home machine, but not alone. These people wrote code that
     <td align="center" valign="top" width="25%"><a href="https://github.com/zhanmu-tw"><img src="https://github.com/zhanmu-tw.png?size=144" width="72" height="72" alt="zhanmu-tw" title="zhanmu-tw"></a><br><a href="https://github.com/zhanmu-tw"><b>zhanmu-tw</b></a><br><sub>dashboard statistics that can be selected and copied (<a href="https://github.com/bpx03/QEngine/pull/143">#143</a>)</sub></td>
   </tr>
   <tr>
+    <td align="center" valign="top" width="25%"><a href="https://github.com/wannagoxuf"><img src="https://github.com/wannagoxuf.png?size=144" width="72" height="72" alt="wannagoxuf" title="wannagoxuf"></a><br><a href="https://github.com/wannagoxuf"><b>wannagoxuf</b></a><br><sub>DeepSeek-V4.1-Flash on two cards (<a href="https://github.com/bpx03/QEngine/pull/172">#172</a>)</sub></td>
     <td align="center" valign="top" width="25%"><a href="https://github.com/auggiesoft"><img src="https://github.com/auggiesoft.png?size=144" width="72" height="72" alt="auggiesoft" title="auggiesoft"></a><br><a href="https://github.com/auggiesoft"><b>auggiesoft</b></a><br><sub>long conversations stay in the archive (<a href="https://github.com/bpx03/QEngine/pull/167">#167</a>)</sub></td>
   </tr>
 </table>
@@ -436,7 +437,6 @@ And these people made it better with bug reports, ideas and tests, often on hard
 <a href="https://github.com/JanTren"><img src="https://github.com/JanTren.png?size=96" width="48" height="48" alt="JanTren" title="JanTren"></a>
 <a href="https://github.com/pewu78"><img src="https://github.com/pewu78.png?size=96" width="48" height="48" alt="pewu78" title="pewu78"></a>
 <a href="https://github.com/hshamilt"><img src="https://github.com/hshamilt.png?size=96" width="48" height="48" alt="hshamilt" title="hshamilt"></a>
-<a href="https://github.com/wannagoxuf"><img src="https://github.com/wannagoxuf.png?size=96" width="48" height="48" alt="wannagoxuf" title="wannagoxuf"></a>
 <a href="https://github.com/ben0112"><img src="https://github.com/ben0112.png?size=96" width="48" height="48" alt="ben0112" title="ben0112"></a>
 <a href="https://github.com/3dh-de"><img src="https://github.com/3dh-de.png?size=96" width="48" height="48" alt="3dh-de" title="3dh-de"></a>
 <a href="https://github.com/q8atnight"><img src="https://github.com/q8atnight.png?size=96" width="48" height="48" alt="q8atnight" title="q8atnight"></a>

@@ -56,10 +56,10 @@ is ready after about 35 s on my machine (files read from NVMe, derived files alr
 
 **What it needs**
 
-- **Three NVIDIA cards with 24 GB each** (four are opt-in, [below](#four-cards)), compute capability 8.6 or 8.9 (RTX 3090 / 3090 Ti, RTX 4090; tuned
+- **Three NVIDIA cards with 24 GB each** (two and four are opt-in, [below](#two-cards)), compute capability 8.6 or 8.9 (RTX 3090 / 3090 Ti, RTX 4090; tuned
   on the 3090). The DSV4 engine is built for sm_86 only, which runs on RTX 4000 (sm_89) cards as is; RTX 5000 cards
   (sm_120) are not supported in 1.6. The engine uses the first three visible cards (`QE_DEVICES`); a fourth is
-  ignored unless `DSV4_NC=4` is set, two are not enough (`server/run.sh` and the image stop at start with a message when fewer than three are visible). The expert pool on each card is sized from its free VRAM, so a card that drives a
+  ignored unless `DSV4_NC=4` is set, and two need `DSV4_NC=2` (without it `server/run.sh` and the image stop at start with a message when fewer than three are visible). The expert pool on each card is sized from its free VRAM, so a card that drives a
   desktop works, with fewer experts in VRAM.
 - **GPU P2P between every pair of cards is recommended, not required.** With it, the context reservation is lazy:
   `--max-ctx` defaults to 262,144 and short chats run as fast as at 32K, because the long-context memory is taken from
@@ -84,6 +84,24 @@ is ready after about 35 s on my machine (files read from NVMe, derived files alr
   `CPU lane: N threads, AVX-512 kernels` shows which. The CPU part uses 24 threads by default
   (`--engine-args "--cpu-threads N"`).
 - Linux and an NVIDIA driver with CUDA 13.1 support, as for the other models.
+
+<a id="two-cards"></a>**Two cards (opt-in, experimental, in `main` since December 2026)**
+
+    DSV4_NC=2 server/run.sh 8080 --model models/DeepSeek-V4.1-Flash-1214-QEngine/UD-IQ2_XXS
+
+Two cards hold fewer experts, so the processor and the host RAM do more of the work. The RAM it needs is the same as with three cards.
+[wannagoxuf](https://github.com/bpx03/QEngine/pull/172) wrote this and runs it on two RTX 4090. My numbers, `UD-IQ2_XXS`, replies of 256 tokens, greedy, second of two runs:
+
+| RTX 3090 | code | prose | prompt of 6,800 tokens |
+|---|---:|---:|---:|
+| three cards, P2P | 125 tok/s | 75 tok/s | 3,430 tok/s |
+| two cards, P2P | 98 tok/s | 65 tok/s | 2,900 tok/s |
+| two cards, no P2P | 82 tok/s | 53 tok/s | 1,920 tok/s |
+
+- **A crash that is not explained yet.** On two RTX 5080 an earlier version of this stopped twice right after a start, with `unspecified launch failure`. It did not come
+  back there with a later version, and I could not get it on two RTX 3090 (13 starts, about 230 requests, 8 of the starts with only 16 GB free on each
+  card). If you see it, please open an issue with the log. A restart brings the server back.
+- `DSV4_PD2=0` reads prompts without the split over both cards, which is slower (42,000 tokens: 2,400 instead of 3,730 tok/s). It is for comparisons.
 
 <a id="four-cards"></a>**Four cards (opt-in, since 2.5)**
 
@@ -111,7 +129,7 @@ More results are welcome.
   can exchange data, then measures both. `--no-p2p` runs everything through host memory. It uploads nothing; the result file holds
   numbers, hardware names and, after a failure, how far each card got.
 - Greedy text can differ from three cards after a while, as with another amount of free VRAM (see Known limits).
-- Two, or more than four cards are not supported.
+- One card, or more than four, are not supported.
 
 **What works**
 
@@ -214,7 +232,7 @@ not; activation steering (`QE_STEER*`) does. The full list is in [docs/advanced.
 | `--no-prefix-share` | off | off-switch: no shared copies of system prompts |
 | `--no-dspark` | off | off-switch: decode without the draft model (much slower) |
 | `--engine-args "<flags>"` | – | engine flags, e.g. `--cpu-threads N` (default 24), `--reserve-gb X` (VRAM left free per card, default 0.6) |
-| `DSV4_NC` | `3` | cards: `4` is opt-in, measured by a user on four RTX 3090 ([above](#four-cards)) |
+| `DSV4_NC` | `3` | cards: `2` is opt-in and experimental ([above](#two-cards)), `4` is opt-in, measured by a user on four RTX 3090 ([above](#four-cards)) |
 | `DSV4_KV_PACKED` | off | `1`: context memory about 3.6x smaller, same values ([below](#packed-kv-rows)) |
 | `DSV4_EGMIRROR` | off | faster long prompts on btrfs / XFS through reflink copies of the two Engram shards ([docs](../advanced.md#deepseek-v41-flash)) |
 

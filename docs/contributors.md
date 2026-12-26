@@ -33,6 +33,9 @@ their code, ideas, reports and tests are in the engine. Both lists are in the or
   ([#124](https://github.com/bpx03/QEngine/pull/124))
 - [zhanmu-tw](https://github.com/zhanmu-tw): dashboard statistics that can be selected and copied
   ([#143](https://github.com/bpx03/QEngine/pull/143))
+- [wannagoxuf](https://github.com/wannagoxuf): DeepSeek-V4.1-Flash on two cards ([#172](https://github.com/bpx03/QEngine/pull/172),
+  [#174](https://github.com/bpx03/QEngine/pull/174)) and with a smaller drafter ([#173](https://github.com/bpx03/QEngine/pull/173)), and before that on four, before the engine could do it
+  ([#147](https://github.com/bpx03/QEngine/pull/147))
 - [auggiesoft](https://github.com/auggiesoft): long conversations that stay in the archive beside many short requests
   ([#167](https://github.com/bpx03/QEngine/pull/167), [#183](https://github.com/bpx03/QEngine/pull/183))
 
@@ -93,8 +96,6 @@ their code, ideas, reports and tests are in the engine. Both lists are in the or
   and cards of unequal size that waited for each other for ever ([#201](https://github.com/bpx03/QEngine/issues/201))
 - [hshamilt](https://github.com/hshamilt): a crash with host timing switched on
   ([#145](https://github.com/bpx03/QEngine/issues/145))
-- [wannagoxuf](https://github.com/wannagoxuf): DeepSeek-V4.1-Flash on four cards, before the engine could do it
-  ([#147](https://github.com/bpx03/QEngine/pull/147))
 - [ben0112](https://github.com/ben0112): the first runs of DeepSeek-V4.1-Flash on four real cards
   ([#170](https://github.com/bpx03/QEngine/discussions/170))
 - [3dh-de](https://github.com/3dh-de): broken and cut tool calls
