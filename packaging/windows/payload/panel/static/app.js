@@ -460,7 +460,7 @@ function msgHtml(m) {
   if (m.role === "user") return '<div class="msg user"><div class="who">You</div><div class="body">' + esc(m.content) + "</div></div>";
   let h = '<div class="msg assistant"><div class="who">' + esc(m.modelLabel || "QEngine") + '</div><div class="body">';
   if (m.reasoning) h += '<details class="think"' + (m.thinkingOpen ? " open" : "") + "><summary>Thinking" + (m.thinkingOpen ? "..." : "") + "</summary><div>" + esc(m.reasoning) + "</div></details>";
-  if (m.content) h += window.QEMarkdown.render(m.content);
+  if (m.content) h += window.QEMarkdown.render(m.content, { math: true });
   else if (m.waiting) h += '<div class="wait">' + esc(m.waiting) + "</div>";
   if (m.error) h += '<div class="err">' + esc(m.error) + "</div>";
   if (m.stopped) h += '<div class="small muted">(stopped)</div>';

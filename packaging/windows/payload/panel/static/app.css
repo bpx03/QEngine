@@ -134,6 +134,7 @@ pre.example { background: var(--code-bg); padding: 12px; border-radius: 8px; ove
 .msg .body .code-head button { padding: 2px 10px; font-size: 12px; }
 .msg .body pre { margin: 0; padding: 10px 12px; overflow-x: auto; background: var(--code-bg); }
 .msg .body pre code { background: none; padding: 0; font-size: 13px; }
+.msg .body .katex-display { overflow-x: auto; overflow-y: hidden; margin: 10px 0; padding: 2px 0; }
 .msg details.think { margin-bottom: 8px; color: var(--muted); font-size: 14px; }
 .msg details.think summary { cursor: pointer; }
 .msg details.think div { white-space: pre-wrap; border-left: 3px solid var(--line); padding-left: 10px; margin-top: 4px; }

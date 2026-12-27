@@ -395,9 +395,15 @@ def test_pages(py, work):
     check(p.start({"modelsDir": os.path.join(work, "models-pages")}), "panel starts")
     try:
         for path, needle in (("/", b"<title>QEngine</title>"), ("/app.js", b"pageChat"), ("/md.js", b"QEMarkdown"),
-                             ("/app.css", b".chat"), ("/icon.svg", b"<svg")):
+                             ("/app.css", b".chat"), ("/icon.svg", b"<svg"),
+                             ("/vendor/katex/katex.min.js", b"renderToString"),
+                             ("/vendor/katex/katex.min.css", b".katex")):
             code, b = req(p.port, path, raw=True)
             check(code == 200 and needle in b, "GET %s" % path)
+        with urllib.request.urlopen("http://127.0.0.1:%d/vendor/katex/fonts/KaTeX_Main-Regular.woff2" % p.port,
+                                    timeout=30) as resp:
+            check(resp.status == 200 and resp.headers.get("Content-Type") == "font/woff2" and len(resp.read()) > 1000,
+                  "GET /vendor/katex/fonts/KaTeX_Main-Regular.woff2 (font/woff2)")
         for path in ("/api/ping", "/api/system", "/api/models", "/api/server", "/api/server/logs", "/api/chat/models",
                      "/api/connect", "/api/updates", "/api/settings"):
             code, j = req(p.port, path)
