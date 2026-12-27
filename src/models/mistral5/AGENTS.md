@@ -82,6 +82,8 @@ The vendor's formats but `--gdp`: `int8` (default, "fast": GDP projections in IN
 
 ## Build and run
 
+- Windows: `-MistralOneOnly` in `packaging/windows/build_engines.ps1` builds just the experimental one-card DLL. Check target selection with `tests/mistral5_win_targets.ps1`.
+
 - `bash src/models/mistral5/build.sh` (Windows: `CMakeLists.txt`): `build_mistral5/m5_run`, `libqmistral5.so`; `PROF=1`: `m5_run_prof`; `OUT=`, `CXX=`, `EXTRA=`, `NG=`, `ARCHS=`.
 - `m5_run --ids FILE --gen N`; `--mtp 5`: drafts; `--help`.
 - Server: `server/run.sh PORT --model DIR` (`QE_DEVICES` of 2 cards: `build_mistral5_2`); `M5_GDP=bf16`: original mode; `SWITCHES.md`.

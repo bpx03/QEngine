@@ -3,7 +3,7 @@
 # with cudart64_13.dll and qe_build.txt into one directory (the package's build\).
 # Runs on Windows (the GitHub windows runner or a local machine with VS 2022 Build Tools / VS).
 # Usage: pwsh packaging/windows/build_engines.ps1 -Cuda C:\cuda -Out out\engine [-Src .] [-Build build-win]
-#        [-Archs "86;89;120"] [-VcvarsVer 14.44] [-AllowUnsupportedCompiler]
+#        [-Archs "86;89;120"] [-VcvarsVer 14.44] [-AllowUnsupportedCompiler] [-MistralOneOnly]
 param(
     [Parameter(Mandatory = $true)][string]$Cuda,
     [Parameter(Mandatory = $true)][string]$Out,
@@ -11,7 +11,8 @@ param(
     [string]$Build = "",
     [string]$Archs = "",
     [string]$VcvarsVer = "",
-    [switch]$AllowUnsupportedCompiler
+    [switch]$AllowUnsupportedCompiler,
+    [switch]$MistralOneOnly
 )
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "common.ps1")
@@ -19,6 +20,11 @@ $pins = Read-Pins (Join-Path $PSScriptRoot "pins.env")
 if (-not $Archs) { $Archs = $pins.CUDA_ARCHS }
 if (-not $Build) { $Build = Join-Path $Src "build-win" }
 $targets = $pins.ENGINE_TARGETS -split ','
+$m5One = "OFF"  # reset a reused CMake cache on a normal build
+if ($MistralOneOnly) {
+    $targets = @("qmistral5_1")
+    $m5One = "ON"
+}
 
 # ---- MSVC x64 environment: run vcvars64.bat once and import its variables into this process
 $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
@@ -48,7 +54,7 @@ $env:PATH = "$Cuda\bin;$Cuda\bin\x64;$env:PATH"
 
 # ---- configure + build only the engine libraries
 $cudaFlags = if ($AllowUnsupportedCompiler) { "-allow-unsupported-compiler" } else { "" }
-$cmakeArgs = @("-S", $Src, "-B", $Build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+$cmakeArgs = @("-S", $Src, "-B", $Build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release", "-DQE_BUILD_M5_ONE=$m5One",
     "-DCMAKE_CUDA_ARCHITECTURES=$Archs", "-DCMAKE_CUDA_COMPILER=$($nvcc -replace '\\', '/')",
     "-DCUDAToolkit_ROOT=$($Cuda -replace '\\', '/')")
 if ($cudaFlags) { $cmakeArgs += "-DCMAKE_CUDA_FLAGS=$cudaFlags" }

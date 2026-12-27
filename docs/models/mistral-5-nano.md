@@ -64,7 +64,7 @@ QEngine/server/run.sh 8080 --model "$PWD/models/Mistral-5-Nano"
 
 **What it needs**
 
-- **Three NVIDIA cards with 24 GB or more** (or [two](#two-cards), or on Linux [one](#one-card)), or [four with 16 GB or more](#four-cards),
+- **Three NVIDIA cards with 24 GB or more** (or [two](#two-cards), or [one](#one-card) with a separate build), or [four with 16 GB or more](#four-cards),
   RTX 3000, 4000 or 5000 series. I can test on RTX 3090 cards only. With more cards, pick the ones to use with `QE_DEVICES`, e.g. `QE_DEVICES=0,1,2`.
 - **GPU P2P is optional.** It is detected at start and needs no setting. Without it the cards exchange their data through
   host RAM: same text, slower ([with and without GPU P2P](../hardware.md#with-and-without-gpu-p2p)).
@@ -111,10 +111,9 @@ reply can be written more slowly (up to 2,048 tokens), because the drafts are le
 
 ### One card
 
-**New in 2.7, Linux only.** One 24 GB card runs the model if the computer has enough RAM. It needs a build of its own
-(`NG=1 bash src/models/mistral5/build.sh`, into `build_mistral5_1/`); the server loads it by itself when `QE_DEVICES` lists one card,
-e.g. `QE_DEVICES=0`. The Docker image carries it (`-e QE_GPUS=0`). On Windows the model needs two cards or more: this build uses a kind
-of memory that the Windows driver does not offer, so the installer has no library for one card.
+**New in 2.7.** One 24 GB card runs the model if the computer has enough RAM. It needs a build of its own
+(Linux: `NG=1 bash src/models/mistral5/build.sh`, into `build_mistral5_1/`); the server loads it by itself when `QE_DEVICES` lists one card,
+e.g. `QE_DEVICES=0`. The Docker image carries it (`-e QE_GPUS=0`). On Windows see the [experimental source build](#windows).
 
 Some of the experts lie on the card and the others in host RAM, and while the model writes they are exchanged, so that the ones in use
 are on the card as often as possible. The processor computes some of those that are not there. The text does not depend on where an expert lies or on who
@@ -293,7 +292,26 @@ image leaves less than 0.1 GB per card in use for the life of the server.
 
 ## Windows
 
-The Windows installer includes this model, for two, three or four cards; [one card](#one-card) needs Linux. The panel downloads the
+For an experimental [one-card](#one-card) build, use the [Windows build tools](../windows.md) and a separate output
+directory. From the repository root in PowerShell, with the CUDA toolkit in `$cuda` and the original checkpoint in `$model`
+(example for an RTX 3090 with ample free host memory):
+
+```powershell
+./packaging/windows/build_engines.ps1 -MistralOneOnly -Cuda $cuda -Archs 86 -Build build-m5-one -Out out-m5-one
+$env:M5_LANE = "0"
+$env:M5_LANE_STEP = "0"
+$env:QE_MAX_SEQS = "1"
+$env:M5_KV_RAM_TOKENS = "196608"
+python server/app.py --engine-lib out-m5-one/qmistral5_1.dll --model $model --devices 0 --max-ctx 65536 --host 127.0.0.1
+```
+
+Use a fresh shell for other profiles. This path requires driver support for GPU access to host NUMA allocations.
+Check host and device memory before loading. The test system had 128 GiB of RAM. Windows allocates the RAM KV
+pool up front. The example leaves the CPU expert lanes off and caps concurrency and pool size. If allocation fails,
+stop and check the driver and available memory. Use explicit DLL selection because automatic Windows selection
+still requires at least two cards.
+
+The Windows installer includes this model for two, three or four cards. The panel downloads the
 checkpoint and sets up a profile with 262,144 tokens of context for each number of cards, and one with 1M tokens on three. Cards on
 Windows have no GPU P2P, so it is slower there than the numbers below. [Speeds and details](../windows.md#mistral-5-nano)
 
