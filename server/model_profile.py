@@ -478,6 +478,7 @@ FLAGS = {
                          "131,072 (start-up 'context:' line)"),
     "dense_weights": Knob({INK}, note="the dense weight form (g15 / int8) is an Inkling-2-Mini option"),
     "template": Knob(ALL - {DSV4, M5}, note="DeepSeek-V4.1-Flash renders its own prompt format", notes={M5: "the server renders this model's prompt format itself"}),
+    "cutin_images": Knob({M5}, note="the shared prefill batches of this engine take text prompts only", when=lambda v, a: bool(v)),
     "park": Knob(cap="park", when=lambda v, a: bool(v), note="the engine cannot park a reply in host memory; requests beyond the seats wait"),
     "park_reserve": Knob(cap="park", note="no parking on this engine"),
     "long_share": Knob(cap="multi", note="no shared prefill batches on this engine"),

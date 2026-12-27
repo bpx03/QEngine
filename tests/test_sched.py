@@ -7,6 +7,7 @@ import types
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server"))
 import app  # noqa: E402
+from features.vision_input import IMG_TOKEN  # noqa: E402
 
 
 class FakeEngine:
@@ -328,6 +329,46 @@ for what, big in (("a 20K prompt", job(20000, prio=1, waited=300.0)), ("an image
           adm.pick_next(NOW, [inflight(6000, 1, 0, prio=1)]), [1])
 g, adm = gen(e, [job(20000, prio=1, waited=300.0)], **K)
 check("with nothing in flight it starts", adm.pick_next(NOW, []), [0])
+
+print("--cutin-images 1 (Mistral 5): a request whose images are all in the caches is no image request")
+
+
+class FakeM5(FakeMulti):  # the caches hold `ids.held` tokens of a prompt
+    def probe_cached(self, ids):
+        return ids.held
+
+
+def chat(new, *img):  # 60,000 tokens, the last `new` not in the caches, an image row at each position of img
+    j = job(60000)
+    j.ids.held = 60000 - new
+    for p in img:
+        j.ids[p] = IMG_TOKEN + p
+    j.ids.mm = ("rows", None, 0) if img else None
+    return j
+
+
+def m5(on, queue, left, family="mistral5", **kw):  # what may start beside a prompt with `left` tokens to go
+    e = FakeM5(10 ** 6, bound=False)
+    e.pos = {0: 780000 - left}
+    g, _ = gen(e, queue)
+    g.args.cutin_images, g.args.long_share = on, None
+    g.args.prefill_chunk = g.args.prefill_chunk_idle = 8192
+    for k, v in kw.items():
+        setattr(g.args, k, v)
+    g.profile = types.SimpleNamespace(family=family, defaults={"prefill_share_min": 0.10})
+    return app.Admission(g).pick_next(NOW, [inflight(780000, 0, 0)])
+
+
+for on in (0, 1):
+    want = [0] if on else []
+    for what, left, kw in (("a long prompt", 700000, {}), ("one that ends within the batch", 4000, {}), ("a long prompt, --long-share 0.5", 700000, {"long_share": 0.5})):
+        check(f"{on}: 19 new text tokens behind an old image, beside {what}", m5(on, [chat(19, 5000)], left, **kw), want)
+        check(f"{on}: a new image waits", m5(on, [chat(900, 59500)], left, **kw), [])
+        check(f"{on}: text joins", m5(on, [chat(19)], left, **kw), [0])
+    check(f"{on}: the last token in the caches is an image row", m5(on, [chat(19, 59980)], 700000), want)
+    check(f"{on}: the first one not in them is", m5(on, [chat(19, 59981)], 700000), [])
+    check(f"{on}: above --preempt-max", m5(on, [chat(1025, 5000)], 700000), [])
+    check(f"{on}: Flash-Next, whose shared batches take text only", m5(on, [chat(19, 5000)], 700000, "qwen38-flash-next"), [])
 
 print("accounting edges")
 L, C = inflight(50000, 0, 0), inflight(2000, 1, 0)

@@ -9,6 +9,7 @@ import time
 
 from engine import SequenceFault
 from features.steering import DEFAULT as STEER_DEFAULT
+from features.vision_input import IMG_TOKEN
 from qe_env import env_int
 
 
@@ -184,6 +185,8 @@ class Admission:
         # shared batches keep their own cut-in rules); an explicit --prefill-share-min applies to any such engine
         smin = getattr(a, "prefill_share_min", None)
         fam = getattr(getattr(gen, "profile", None), "family", None)
+        # (Mistral 5 alone: its shared batches read image rows as they read tokens; Flash-Next's leave out prompts with images)
+        self.cutin_images = bool(getattr(a, "cutin_images", 0)) and fam == "mistral5"
         smax = getattr(a, "prefill_share", 0.5)
         if smin is None:
             smin = prof_d.get("prefill_share_min")
@@ -280,6 +283,14 @@ class Admission:
         # (cached behind its system part: several new subagents with one large system part are a burst)
         return any(len(j.ids) >= 4096 and 2 * j.est <= len(j.ids) and len(j.ids) - j.est > (getattr(j.ids, "hint", 0) or 0) + 64 for j in self.g.queue)
 
+    def img_waits(self, j):
+        """A request with images starts only when no other prompt is being read. With --cutin-images 1 that holds only while image
+        rows are among the tokens the caches do not hold (asked after the size: it goes over these tokens)."""
+        mm = getattr(j.ids, "mm", None)
+        if not mm or not self.cutin_images:
+            return bool(mm)
+        return any(t >= IMG_TOKEN for t in j.ids[len(j.ids) - j.est:])
+
     def pick_next(self, now, prefills):
         """The queued requests that may be prefilled next, best first (empty: keep waiting): the
         least left to compute, aged so that nothing starves (every second of waiting is worth
@@ -302,7 +313,7 @@ class Admission:
             # gains nothing from sharing and admitting it early only claims its KV region ahead); else the cut-in rule
             cap = self.join_cap()
             left = sum(len(j.ids) - max(0, self.e.prefill_pos(j.slot)) for j in prefills)
-            join = [i for i in order if not getattr(q[i].ids, "mm", None) and left + q[i].est <= cap]
+            join = [i for i in order if left + q[i].est <= cap and not self.img_waits(q[i])]
             if join:
                 return join
         left_of = lambda j: len(j.ids) - max(0, self.e.prefill_pos(j.slot))
@@ -319,7 +330,7 @@ class Admission:
             cap = self.join_cap()
             left = sum(left_of(j) for j in prefills)
             # (by size and age only, no main-thread rule: user decision 2026-11-12, every conversation alike)
-            elig = lambda i: not getattr(q[i].ids, "mm", None) and (q[i].est <= self.pre_max or left + q[i].est <= cap)
+            elig = lambda i: (q[i].est <= self.pre_max or left + q[i].est <= cap) and not self.img_waits(q[i])
             # nothing starves: once the best queued request by the aged order cannot join (too large, images) and has
             # waited backfill_wait, nothing more joins, the prompts in flight drain and it starts next (before: shorts
             # arriving every few seconds kept the batch busy and a 20K prompt or an image turn waited without bound)
@@ -336,7 +347,7 @@ class Admission:
             left_long = len(long_.ids) - pos
             if long_.cut_at is not None and pos <= long_.cut_at:
                 return []
-            return [i for i in order if not getattr(q[i].ids, "mm", None) and q[i].est <= self.short and q[i].est < left_long]
+            return [i for i in order if q[i].est <= self.short and q[i].est < left_long and not self.img_waits(q[i])]
         if len(long_.ids) - pos < self.pre_min:
             return []
         cuts = [j for j in prefills if j is not long_]
@@ -348,13 +359,13 @@ class Admission:
             if len(prefills) >= MULTI_MAX:
                 return []
             room = self.join_cap() - long_.round_tok
-            return [i for i in order if not getattr(q[i].ids, "mm", None) and q[i].est <= min(self.pre_max, room)]
+            return [i for i in order if q[i].est <= min(self.pre_max, room) and not self.img_waits(q[i])]
         # fairness: between cut-in rounds the long prompt advances preempt_min tokens per join-cap batch of cut-in tokens
         # in the last round (a full round: preempt_min; a lone 600-token cut-in: ~1K), so cut-ins take at most
         # join_cap / (join_cap + preempt_min) of the prompt rows (~36 % with the defaults) and the long one finishes
         if long_.cut_at is not None and pos - long_.cut_at < min(self.pre_min, long_.round_tok * self.pre_min / self.join_cap()):
             return []
-        return [i for i in order if not getattr(q[i].ids, "mm", None) and q[i].est <= self.pre_max]
+        return [i for i in order if q[i].est <= self.pre_max and not self.img_waits(q[i])]
 
     def join_cap(self):  # prompt rows in flight that still share one prefill batch (the idle batch + a tail chunk)
         # (the idle batch only where prompts share batches: gpt-oss's idle chunk is one prompt's call, review pfidle M1)

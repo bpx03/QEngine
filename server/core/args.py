@@ -433,6 +433,10 @@ def parse_args(argv=None):
     ap.add_argument("--preempt-min", type=int, default=8192,
                     help="only a prefill with at least this many tokens left is cut in on, and "
                          "at most once per this many tokens of its progress (27B; Flash-Next with --long-share 0)")
+    ap.add_argument("--cutin-images", type=int, default=0,
+                    help="Mistral 5: 1 = a request whose images are all in the caches counts as text for --preempt-max and "
+                         "shared prefill batches (default 0: a request with an image anywhere in its conversation waits "
+                         "until no other prompt is being read)")
     ap.add_argument("--long-share", type=float, default=None,
                     help="Flash-Next shared prefill batches: a request up to --preempt-max tokens joins the next batch "
                          "at once and the longest prompt in flight keeps this share of the batch rows (default 0.5 where "
