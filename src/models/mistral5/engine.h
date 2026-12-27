@@ -62,6 +62,12 @@ struct Config {
     // routed experts per MoE layer whose slices live in host RAM, read over PCIe (the least routed: moe_heat.h); -1: 3 cards none, 2 cards as many as VRAM needs (M5_COLD_KEEP_GB);
     // -2: as many as VRAM needs on 3 cards too (the server's fallback when not even a 4,096 context fits beside all experts, capi.cpp)
     int cold = -1;
+    // online dynamic hot-expert promotion when cold experts exist (2 cards, M5_PROMOTE=1, default off): swaps hot host-RAM experts into VRAM symmetrically between decode steps
+    bool promote = false;
+    int promote_every = 256;
+    int promote_max = 32;
+    int promote_margin = 2;
+    bool promote_log = false;
     bool fp8_act = true;   // the vendor's dynamic FP8 rounding of activations; false: test only
     int chunk = 8192;      // rows of a prefill chunk; 0: no prefill buffers, the prompt goes in token by token
     int gather = 16384;    // prefill: tokens from this position on attend to the gathered union of their selections, earlier ones to all rows under a mask
@@ -260,6 +266,8 @@ public:
     std::string pass_stats(bool clear = false);
     void pass_log(std::vector<std::array<int, 5>>* log);
     void profile_passes() const;
+    int promote_hot_experts(bool force = false);                // online hot-expert promotion pass (cold experts in host RAM)
+    void maybe_promote(int n_toks, bool force = false);
     struct Impl;
 
 private:

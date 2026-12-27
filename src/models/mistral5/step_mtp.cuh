@@ -392,6 +392,7 @@ bool Engine::round(Gen& g) {
     }
     rc.round(n, (int)rows.size(), pos, (now_s() - t0) * 1e3);
     if (g.o.adapt && !(lk && lk->n)) dr.resize(dp.use);
+    e.maybe_promote(n - lost);
     return true;
 }
 

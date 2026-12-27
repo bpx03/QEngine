@@ -142,7 +142,7 @@ computes it.
   only 10 GB of host memory left, I saw 2.7 s.
 - `--max-ctx 1M` is lowered to about 1,007,616 tokens. The default is 262,144, as with more cards.
 - The K/V cache lies in host RAM by default (`M5_KV=ram`). `M5_KV=split` puts it on the card, which then holds fewer experts.
-- `M5_COLD`, `M5_COLD_FOLLOW` and `M5_KV_SPLIT` do nothing on one card, and the log says so.
+- `M5_COLD`, `M5_COLD_FOLLOW`, `M5_PROMOTE` and `M5_KV_SPLIT` do nothing on one card, and the log says so.
 - In the original mode the processor does not help with prompts.
 - The text is not bit-identical to that of more cards, for the reasons given under [two cards](#two-cards).
 
@@ -182,7 +182,7 @@ over PCIe. Which ones is fixed: they were picked from how often the model routes
 JSON, agent turns, prose in two languages and reasoning. How many follows the free VRAM: each card keeps 4 GiB beside the
 K/V pool (`M5_COLD_KEEP_GB`), which put 38 % of the experts in host RAM here
 (8.4 GiB per card; in the original mode 41 %, 9.2 GiB per card). About 10 % of the expert reads of a generated token then come from host RAM.
-Since 2.7 the experts from host RAM that were used last stay on the cards while a reply is written. Everything
+Since 2.7 the experts from host RAM that were used last stay on the cards while a reply is written (`M5_COLD_FOLLOW=1`). Optional online hot-expert promotion (`M5_PROMOTE=1`, off by default) can also swap frequently routed host-RAM experts into VRAM between decode steps. Everything
 else works as on three cards: tools, images, MTP drafts, `M5_KV=ram`, both modes; only `M5_KV=copy` needs three cards.
 The text is not bit-identical to three cards (the sums run in a different order, and near-ties in the router can pick
 another expert), just as the split and the copied K/V cache differ on three cards.

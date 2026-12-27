@@ -37,6 +37,8 @@ struct Layer {
     unsigned char *lo1 = nullptr, *lo2 = nullptr;                                    // row scales of the experts for the INT8 prefill [512][rows]
     float *y = nullptr, *ydb = nullptr;                                              // GDP, steps with several rows: the rows of the last step until commit
     float* bias = nullptr; bf16* lnw = nullptr;                                      // router bias, latent norm
+    unsigned* hits = nullptr;                                                        // card 0: live expert routing counters [NEXP] (online hot-expert promotion)
+    unsigned short *tie = nullptr, *inv_tie = nullptr;                               // M5_PROMOTE=1: original moe_heat slot id & inverse map for bit-exact router tie-breaks across swaps
     KeepP keep{};                     // experts of the decode steps that stay in VRAM (moe_keep.cuh)
     unsigned short* xt = nullptr;     // XTAB: the layer's table of places [512][w1, w2] (moe_tab.cuh); ew1.p and ew2.p are then the base of the places, and an expert's number its place
     KvC kc;                           // Config::kv_ram: the layer's cache of K/V rows; kv then points into host memory
@@ -220,8 +222,19 @@ struct Engine::Impl {
     // Config::kv_ram (step_pool.cuh): pages of a state (1 without), the cards' host arrays of K/V rows, pages registered from 0 on, the start line
     int sr = 1; char* hkv[NG] = {}; int* kmap[NG] = {}; std::vector<char*> regs[NG]; u64 hlen[NG] = {}; int pinned = 0; std::mutex pin_mu; std::string ram_line;
     u64 slab_in[NG] = {}; std::chrono::steady_clock::time_point ahead_at;   // bytes of the card's next slab that are faulted in; no try to pin ahead before
-    const unsigned short* heat_ids[64] = {};   // block b: checkpoint id of each expert place (moe_heat.h) when the experts are in heat order, else null (places = ids)
-    int ck_id(int b, int place) const { return heat_ids[b] ? heat_ids[b][place] : place; }   // test output (--check, --taps) names checkpoint ids (review 8 N-L2)
+    std::array<unsigned short, NEXP> perm_ids[64] = {}; bool has_perm[64] = {};      // block b: checkpoint id of each expert place (initialized from moe_heat.h, updated by promote.cuh)
+    int ck_id(int b, int place) const { return has_perm[b] ? perm_ids[b][place] : place; }   // test output (--check, --taps) names checkpoint ids (review 8 N-L2)
+    int hot_vram = NEXP;                                                             // experts [0..hot_vram) are 100% VRAM-resident on all cards
+    char* promo_tmp[NG] = {};                                                        // reusable per-card expert swap scratch buffer
+    std::vector<bf16> rd_host[64];                                                   // host mirror of router gate rows [NEXP][H] (when hot_vram < NEXP)
+    std::array<float, NEXP> bias_host[64] = {};                                      // host mirror of router bias [NEXP]
+    std::array<unsigned short, NEXP> tie_host[64] = {}, inv_tie_host[64] = {};       // host mirrors of original slot order & inverse map for bit-exact router tie-breaks
+    std::array<unsigned, NEXP> hits_host[64] = {};                                   // host staging buffer for per-layer routing counters
+    bool promo_blocked = false;                                                      // disabled under weight_watch()
+    long long promo_toks = 0, promo_swaps = 0, promo_passes = 0;
+    void promo_init();
+    int promote_hot_experts(bool force = false);
+    void maybe_promote(int n_toks, bool force = false);
     bool ram_pin(int top);            // host rows of pages below top+1 registered (slabs of RAM_SLAB pages)
     int ram_unpin(int top);           // host rows above the slab of page top given back (no page there held, nothing in flight); pages released
     int ram_ahead(int top, bool pin);   // a piece of the same ahead of time, on the copier's thread

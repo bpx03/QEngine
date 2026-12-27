@@ -105,6 +105,7 @@ Engine::Impl::Impl(const Config& x) : Impl(x, nullptr) {
     if (cfg.mtp) par(NG, [&](int r) { c[r].use(), batch_init(r); });
     MCHECK(cfg.chunk >= 0 && cfg.chunk <= 65536, "chunk of 0..65536 rows");
     if (cfg.chunk) pf.reset(new Prefill(*this, cfg.chunk));
+    promo_init();
     ck.reset();
     pool_init();
     par(NG, [&](int r) { c[r].use(), preload_kernels(); });   // behind the pool: it keeps its size, the code goes into what is left free beside it, as before
@@ -296,6 +297,7 @@ double Engine::run(int steps) {
     const int p0 = std::max(from, e.pos - AHEAD);
     for (int p = p0; p < e.pos; p++) for (int row = 0; row < R; row++) if (!e.sbad[row]) e.sbad[row] = bad(word(row, p));
     for (int p = p0; p < e.pos; p++) for (int row = 0; row < R; row++) check_bad(bad(word(row, p)), row, "position " + std::to_string(p));
+    e.maybe_promote(done[0] * R);
     return t;
 }
 int Engine::token(int row, int p) const {

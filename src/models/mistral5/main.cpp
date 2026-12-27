@@ -23,6 +23,7 @@ static const char* USAGE =
     "                    the K/V rows in host RAM and their index rows and a row cache on the cards\n"
     "  --kv-cache N      --kv ram: K/V rows per layer that each card keeps (32768)\n"
     "  --cold N          routed experts per MoE layer in host RAM, the least routed (moe_heat.h); default: none on 3 and 4 cards, on 2 cards what VRAM needs (M5_COLD_KEEP_GB)\n"
+    "  --promote         enable online dynamic hot-expert promotion when cold experts exist (default off; M5_PROMOTE=1, --promote-log)\n"
     "  --pf-exp int8|bf16   expert inputs in the prefill: rounded to INT8 (default with --gdp int8) or bf16 (default with --gdp bf16)\n"
     "  --pf-gdp int8|bf16   with --gdp int8: GDP inputs in the prefill, rounded to INT8 (default) or bf16\n"
     "  --pf-link 16|32   partial sums on the links of the prefill: int16 with block steps (default with --gdp int8) or fp32\n"
@@ -586,6 +587,9 @@ int main(int argc, char** argv) try {
         else if (a == "--pass-bits") pbits = true;
         else if (a == "--blocks") pblocks = atoi(val().c_str());
         else if (a == "--cold") cfg.warm = false;
+        else if (a == "--promote") cfg.promote = true;
+        else if (a == "--no-promote") cfg.promote = false;
+        else if (a == "--promote-log") cfg.promote_log = true;
         else if (a == "--watch-weights") watch = true;
         else if (a == "--iso") iso = true;
         else if (a == "--check-select") sel = true;
@@ -597,6 +601,11 @@ int main(int argc, char** argv) try {
         else if (a == "--check-steer") csteer = true;
         else { fputs(USAGE, a == "--help" ? stdout : stderr); return a == "--help" ? 0 : 2; }
     }
+    if (const char* t = getenv("M5_PROMOTE"); t && *t) cfg.promote = atoi(t) != 0;
+    if (const char* t = getenv("M5_PROMOTE_EVERY"); t && *t) cfg.promote_every = std::max(16, atoi(t));
+    if (const char* t = getenv("M5_PROMOTE_MAX"); t && *t) cfg.promote_max = std::clamp(atoi(t), 1, m5::NEXP / 2);
+    if (const char* t = getenv("M5_PROMOTE_MARGIN"); t && *t) cfg.promote_margin = std::max(0, atoi(t));
+    if (const char* t = getenv("M5_PROMOTE_LOG"); t && *t) cfg.promote_log = atoi(t) != 0;
     if (prof) cfg.warm = false;                            // the stage table names the launches of the graph that was captured last
     if (ids.empty() && check.empty() && !pfb && taps.empty() && dtab.empty() && jobs.empty() && tf.empty()) { fputs(USAGE, stderr); return 2; }
     if (!sfile.empty()) {

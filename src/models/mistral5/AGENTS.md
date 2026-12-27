@@ -32,6 +32,7 @@ FFN (28 MoE with a shared expert, 4 dense, 8 none). Three residual streams; rout
 | `prefill.cuh` | prefill: lanes, collectives, history |
 | `*_check.cuh`, `step_{fault,taps,profile}.cuh` | test only; `M5_PROF_BLOCKS` |
 | `moe_heat.h`, `moe_cold.h`, `moe_lane*` | experts by routing; cold ones; on CPU |
+| `moe_promote.h`, `promote.cuh` | opt-in online hot-expert promotion (`M5_PROMOTE=1`) |
 | `main.cpp`, `build.sh` | `m5_run` |
 
 | `kernels/` | |

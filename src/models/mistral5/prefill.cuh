@@ -723,6 +723,7 @@ struct Engine::Impl::Prefill {
                 PfRouteP z{};
                 for (int g = 0; g < NG; g++) z.y[g] = (const float*)rt + RTR0[g], z.ys[g] = RTB / 4, z.z[g] = (const bf16*)(rt + NEXP * 4) + g * LATR;
                 z.zs = RTB / 2, z.bias = L.bias, z.kmin = k.kmin, z.kscale = k.kscale, z.T = m;
+                z.tie = L.tie, z.inv_tie = L.inv_tie;
                 z.lat8 = pk, z.ids = (int*)(pk + PK_IDS), z.ew = (float*)(pk + PK_EW), z.ls = (float*)(pk + PK_LS), z.l8s = PKB, z.is = z.ss = PKB / 4;
                 k_pf_route<<<grid(m, 8), 256, 0, s>>>(z);
                 ok();
@@ -767,11 +768,11 @@ struct Engine::Impl::Prefill {
     struct { int b = -1, T = 0; } planned;
     static int unit(int T) { return T < PF_FEW ? PF_TOK / 2 : PF_TOK; }   // rows of an expert unit, INT8 experts
     void plan_ahead(int l, int b, int T) {
-        cards([&](int r, Card&, PfCard& p) {
+        cards([&](int r, Card& k, PfCard& p) {
             const PfCard::Plan& x = p.pl;
             for (int i = 0; i <= l; i++) CU(cudaStreamWaitEvent(p.cx[l], p.eG[i], 0));
             k_pf_packet<<<grid(T * TOPK, 256), 256, 0, p.cx[l]>>>(p.pkt, T, x.ids, x.ew, x.ls);
-            k_pf_plan<<<1, 1024, 0, p.cx[l]>>>(x.ids, x.ew, T * TOPK, x.row, nullptr, x.inv, x.ul, x.nu, unit(T), x.ls, x.fu, from_host(r, b));
+            k_pf_plan<<<1, 1024, 0, p.cx[l]>>>(x.ids, x.ew, T * TOPK, x.row, nullptr, x.inv, x.ul, x.nu, unit(T), x.ls, x.fu, from_host(r, b), r == 0 ? k.L[b].hits : nullptr);
             ok();
             CU(cudaEventRecord(p.eK, p.cx[l]));
             mark(r, NLN + 3 + l, "plan");
@@ -794,8 +795,9 @@ struct Engine::Impl::Prefill {
             for (int g = 0; g < NG; g++) q.y[g] = p.ry[g] + (u64)n.t0 * RTR[g], q.ys[g] = RTR[g], q.z[g] = p.rz[g] + (u64)n.t0 * LATR;
             q.zs = LATR, q.l8s = LAT, q.is = TOPK, q.ss = 1;
             q.bias = L.bias, q.kmin = k.kmin, q.kscale = k.kscale, q.lat = (bf16*)p.lat8e, q.ids = x.ids, q.ew = x.ew, q.lat8 = p.lat8e, q.ls = x.ls, q.T = T;
+            q.tie = L.tie, q.inv_tie = L.inv_tie;
             k_pf_route<<<grid(T, 8), 256, 0, k.s>>>(q);
-            k_pf_plan<<<1, 1024, 0, k.s>>>(x.ids, x.ew, N, x.row, nullptr, x.inv, x.ul, x.nu, unit(T), x.ls, x.fu, from_host(r, b));
+            k_pf_plan<<<1, 1024, 0, k.s>>>(x.ids, x.ew, N, x.row, nullptr, x.inv, x.ul, x.nu, unit(T), x.ls, x.fu, from_host(r, b), r == 0 ? L.hits : nullptr);
             ok();
             mark(r, 0, "route");
             lane_record(r, k, T, x.ids, x.ew, x.inv, x.ls, p.lat8e);
@@ -1534,9 +1536,10 @@ struct Engine::Impl::Prefill {
                 for (int g = 0; g < NG; g++) q.y[g] = p.ry[g] + (u64)n.t0 * RTR[g], q.ys[g] = RTR[g], q.z[g] = p.rz[g] + (u64)n.t0 * LATR;
                 q.zs = LATR, q.l8s = LAT, q.is = TOPK, q.ss = 1;
                 q.bias = L.bias, q.kmin = k.kmin, q.kscale = k.kscale, q.lat = lat, q.ids = ids, q.ew = ew, q.lat8 = i8 ? (char*)lat : nullptr, q.ls = ls, q.T = T;
+                q.tie = L.tie, q.inv_tie = L.inv_tie;
                 k_pf_route<<<grid(T, 8), 256, 0, k.s>>>(q);
             }
-            if (!ahead && !erl) k_pf_plan<<<1, 1024, 0, k.s>>>(ids, ew, N, row, w, inv, ul, nu, ut, i8 ? ls : nullptr, fu, from_host(r, b));
+            if (!ahead && !erl) k_pf_plan<<<1, 1024, 0, k.s>>>(ids, ew, N, row, w, inv, ul, nu, ut, i8 ? ls : nullptr, fu, from_host(r, b), r == 0 ? L.hits : nullptr);
             ok();
             mark(r, 0, "route");
             if (LN && !erl) lane_record(r, k, T, ids, ew, inv, ls, lat8);

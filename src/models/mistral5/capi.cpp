@@ -53,6 +53,11 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
                                              "mistral5: this build runs on exactly four cards, --devices 0,1,2,3; choose and order them with CUDA_VISIBLE_DEVICES (3 cards: build_mistral5, 2: build_mistral5_2)"));
         if (const char* t = getenv("M5_XALIAS"); t && atoi(t)) throw std::runtime_error("mistral5: M5_XALIAS is a timing test of m5_run (it gives wrong text): not in a server");
         if (const char* t = getenv("M5_COLD"); t && *t) c.cold = atoi(t);   // routed experts per MoE layer in host RAM (the least routed); unset: 3 cards none, 2 cards what VRAM needs
+        if (const char* t = getenv("M5_PROMOTE"); t && *t) c.promote = atoi(t) != 0;   // online dynamic hot-expert promotion when cold experts exist (0, off by default; 1: on)
+        if (const char* t = getenv("M5_PROMOTE_EVERY"); t && *t) c.promote_every = std::max(16, atoi(t));   // decode tokens between promotion passes (256)
+        if (const char* t = getenv("M5_PROMOTE_MAX"); t && *t) c.promote_max = std::clamp(atoi(t), 1, NEXP / 2);   // max swaps per MoE layer per pass (32)
+        if (const char* t = getenv("M5_PROMOTE_MARGIN"); t && *t) c.promote_margin = std::max(0, atoi(t));   // minimum hit advantage hits[cold] > hits[hot] + margin (2)
+        if (const char* t = getenv("M5_PROMOTE_LOG"); t && *t) c.promote_log = atoi(t) != 0;   // log promotion passes and VRAM hit rate (0)
         const char* g = getenv("M5_GDP");                  // int8 (default, the fast mode) or bf16 (the original mode): how the projections of the recurrent layers are stored
         if (g && *g) {
             if (strcmp(g, "int8") && strcmp(g, "bf16")) throw std::runtime_error("mistral5: M5_GDP must be int8 or bf16");
@@ -64,7 +69,7 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
             c.kv_split = strcmp(v, "copy") != 0, c.kv_ram = !strcmp(v, "ram");
         } else if (ng_pick(true, false, false, false)) c.kv_ram = true;
         if (ng_pick(true, false, false, false))                // switches of the builds for several cards that do nothing here: said, not silent
-            for (const char* n : {"M5_COLD", "M5_KV_SPLIT", "M5_COLD_FOLLOW"}) if (const char* q = getenv(n); q && *q) fprintf(stderr, "mistral5: %s has no effect on one card (the routed experts lie by place: M5_XCOPY, M5_SWAP; the K/V rows of all heads on the one card)\n", n);   // one card: the K/V rows in host RAM unless M5_KV says otherwise: on the card a position costs 5,940 B that the routed experts' slots lose (memory_one.h), in host RAM 1,224
+            for (const char* n : {"M5_COLD", "M5_KV_SPLIT", "M5_COLD_FOLLOW", "M5_PROMOTE"}) if (const char* q = getenv(n); q && *q) fprintf(stderr, "mistral5: %s has no effect on one card (the routed experts lie by place: M5_XCOPY, M5_SWAP; the K/V rows of all heads on the one card)\n", n);   // one card: the K/V rows in host RAM unless M5_KV says otherwise: on the card a position costs 5,940 B that the routed experts' slots lose (memory_one.h), in host RAM 1,224
         if (const char* t = getenv("M5_KV_RAM_TOKENS"); t && *t) {   // M5_KV=ram: the pool of all conversations together, in positions (4M, 500K) or host memory (20G); default: what host RAM and VRAM give
             char* e = nullptr;
             const double x = strtod(t, &e);

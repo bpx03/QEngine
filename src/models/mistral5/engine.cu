@@ -119,6 +119,8 @@ static void par(int n, const std::function<void(int)>& f) {
 #include "step_mtp.cuh"
 #include "step_batch.cuh"
 #include "prefill.cuh"
+#include "moe_promote.h"
+#include "promote.cuh"
 #include "prefill_stage.cuh"
 #include "prefill_lane.cuh"
 #include "step_uneven.cuh"

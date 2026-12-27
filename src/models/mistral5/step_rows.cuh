@@ -73,6 +73,8 @@ void Engine::Impl::rows_block(Card& c, int b, int cap) {
 #endif
         up = mat(l.up, c.latn + LATR * r, LAT, c.pup, RS, c.ssl, LAT);
         gat = {{ex(RB1), c.yrd, l.bias, c.lat, c.ids, c.ew, c.kmin, c.kscale}};
+        gat.p.hits = (!c.pass && r == 0) ? l.hits : nullptr;
+        gat.p.tie = l.tie, gat.p.inv_tie = l.inv_tie;
         lat = LatAr{{ex(RB2), c.w2p, l.lnw, c.latn, c.ssl}};
 #ifdef M5_XTAB_ON
         xhostrows(gat.p, c, l);

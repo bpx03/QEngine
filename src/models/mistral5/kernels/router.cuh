@@ -1,7 +1,7 @@
 // Router: gather the cards' router rows and latents, top 10 of 512, expert weights. Piece of kernels.cuh.
 // Selection by sigmoid(logit) + bias, weights sigmoid / sum * 3.16 without the bias. The key is taken in fixed point: 23
 // bits over the model's key range (2.4e-7 steps) and the index below them, so ties go to the lowest id. One block.
-struct GatherP { Ex e; const float* y; const float* bias; bf16* lat; int* ids; float* ew; float kmin, kscale; M5_GX_MEMBER };
+struct GatherP { Ex e; const float* y; const float* bias; bf16* lat; int* ids; float* ew; float kmin, kscale; unsigned* hits = nullptr; const unsigned short* tie = nullptr; const unsigned short* inv_tie = nullptr; M5_GX_MEMBER };
 template <bool HALF = false, int POOL = 6320> struct Gather {   // HALF: the latents in fp16 and fragment order, as ExS reads them
     GatherP p; int part = 0;                             // 0 all, 1 sends the card's words only, 2 takes the words in and selects: a later launch, beside other work
     KeepOf kp{};                                         // steps of one row: numbers for w1 (moe_keep.cuh); of several: UnionJ
@@ -120,8 +120,9 @@ template <bool HALF = false, int POOL = 6320> struct Gather {   // HALF: the lat
             k[i] = 0;
             if (i < n) {
                 const int e = n * t + i;
+                const int te = p.tie ? (int)p.tie[e] : e;
                 const float key = (1.f / (1.f + expf(-sc[e])) + bias[i] - p.kmin) * p.kscale;
-                k[i] = (min((unsigned)fmaxf(key, 0.f), 0x7fffffu) << 9) | (unsigned)(511 - e);
+                k[i] = (min((unsigned)fmaxf(key, 0.f), 0x7fffffu) << 9) | (unsigned)(511 - te);
             }
         }
         for (int r = 0; r < TOPK; r++) {
@@ -141,13 +142,19 @@ template <bool HALF = false, int POOL = 6320> struct Gather {   // HALF: the lat
                 const uint4 c = ((const uint4*)cand)[i];
                 q += (c.x > m) + (c.y > m) + (c.z > m) + (c.w > m);
             }
-            if (q < TOPK) id10[q] = 511 - (int)(m & 511u);
+            if (q < TOPK) {
+                const int win = 511 - (int)(m & 511u);
+                id10[q] = p.inv_tie ? (int)p.inv_tie[win] : win;
+            }
         }
         __syncthreads();
         if (warp == 0) {
             const float v = lane < TOPK ? 1.f / (1.f + expf(-sc[id10[lane]])) : 0.f;
             const float s = wsum(v);
-            if (lane < TOPK) p.ids[row * ISS + lane] = id10[lane], p.ew[row * ISS + lane] = v / s * RSCALE;
+            if (lane < TOPK) {
+                p.ids[row * ISS + lane] = id10[lane], p.ew[row * ISS + lane] = v / s * RSCALE;
+                if (p.hits) atomicAdd(&p.hits[id10[lane]], 1u);
+            }
 #ifdef M5_XTAB_ON
             if (p.xe && lane < TOPK) p.xe[row * TOPK + lane] = v / s * RSCALE;   // the host's copy, in front of the row's record
             if (p.xe && !tb.t) __threadfence_system();   // (steps of several rows: UnionJ tells the host later, and its fence does not order another job's stores)
