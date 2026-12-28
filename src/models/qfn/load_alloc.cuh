@@ -813,6 +813,39 @@ void Worker::alloc_state() {
                         "splits live in the default decode kernel)\n");
     dec_split_ = env_set("FLASH_ATTN_DSPLIT") ? std::max(1, std::min(8, env_int("FLASH_ATTN_DSPLIT", 8))) : 8;
     if (dec_k_) attn_split_ = std::max(attn_split_, dec_split_);
+#ifdef QE_Q35
+    if (env_int("FLASH_Q35_SM86_DECODE", 0) && !sm86_pack_ && p_.ngpu == 1 && p_.rank == 0 &&
+        !p_.pp() && p_.first() && p_.last() && p_.own0 == 0 && p_.own == p_.period &&
+        p_.q0 == 0 && p_.q1 == NQ && p_.k0 == 0 && p_.k1 == 16 && p_.v0 == 0 && p_.v1 == 32 &&
+        card_workers_ == 1 && !views() && !kvs_ && !kv4_ && !dn_fx_ && !env_int("FLASH_MOE_DN_1W", 0) &&
+        state16_mode() == 1 && dec_k_ && dec_split_ == 8 && env_int("FLASH_QSA_MCOMB", 1)) {
+        cudaDeviceProp prop{};
+        CUDA_CHECK(cudaGetDeviceProperties(&prop, dev_));
+        bool supported = prop.major == 8 && prop.minor == 6 && L_.size() == LAYERS &&
+                         pick_warps(576, 16, true, true) == 4 && pick_warps(768, 16, true, true) == 3 &&
+                         pick_warps(128, 32, true, true) == 5 && pick_warps(4, 128) == 8 && pick_warps(40, 128) == 8;
+        // The expert budget loads the groups after scratch allocation. Check their tags now.
+        for (const auto& d : ec_defer_l_) {
+            bool sh8 = false;
+            supported &= nf4_layer_format(*d.st, d.pre, sh8) == 5 && sh8;
+        }
+        for (const Layer& l : L_) {
+            if (!supported) break;
+            supported = l.here && (!ec_defer_l_.empty() || (l.wf == 5 && l.shr));
+            if (l.full)
+                supported &= l.qkv.q && l.qkv.s && !l.qkv4.q && l.qkv.n == 9216 && l.qkv.k == H &&
+                             l.idx.w && l.idx.n == (IDX_NH + 1) * IDX_HD && l.idx.k == H && l.iq_norm && l.ik_norm && l.ikb;
+            else
+                supported &= l.dn_in8.q && l.dn_in8.s && l.dn_in8.n == 12288 && l.dn_in8.k == H &&
+                             l.dn_ab.w && l.dn_ab.n == dn_ab_ld(32) && l.dn_ab.k == H && l.dn_norm &&
+                             l.dn_out8.q && l.dn_out8.s && l.dn_out8.n == H && l.dn_out8.k == 4096;
+        }
+        if (supported) {
+            sm86_pack_ = (uint4*)dalloc_local((size_t)4096 * 8 * sizeof(__half));
+            fprintf(stderr, "[flash] Qwen4 SM86 single-row decode enabled\n");
+        }
+    }
+#endif
     CUDA_CHECK(cudaFuncSetAttribute(k_qsa_dec<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)QD_SMEM));
     CUDA_CHECK(cudaFuncSetAttribute(k_qsa_dec<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)QD_SMEM1));
     // 2 KV1 blocks per SM need the 100 KB carveout (1 block fits the 64 KB one): ask for it (review L1)

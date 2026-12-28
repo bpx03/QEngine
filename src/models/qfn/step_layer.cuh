@@ -104,7 +104,8 @@ static void hcu_rows(const HcW& w, const __half* hh, const float* rinv, const fl
     k_hcu_pf2<<<dim3((HCU_TILES + 7) / 8, 1), 256, 0, s>>>(w.uq, w.us, hh, rinv, R, w.norm, x, xh, m);
 }
 
-void Worker::hc_read(const HcW& w, int m, bool inject) {
+void Worker::hc_read(const HcW& w, int m, bool inject, bool joined, __half* packed, bool* produced) {
+    if (produced) *produced = false;
     const bool hcs = w.uq && m <= DECM;  // split decode HC down: the pending residual update is fused in
     SteerArg sfa;  // a pending layer-output steering fused into the mid kernel, else applied separately first
     if (steer_pend_ >= 0) {
@@ -146,6 +147,19 @@ void Worker::hc_read(const HcW& w, int m, bool inject) {
         if (hcs) {  // split by groups (no wave tail) + one mid kernel (h, rinv, inj once, not per hcu block)
             const float* yp = ypend_ ? y_ : nullptr;
             static const int hcx = env_int("FLASH_HCDX", 9);  // staged-x HC down from m rows (0: off)
+#ifdef QE_Q35
+            if (joined && m == 1 && inject && yp && !sfa.w && R2_ && w.fd.q && w.fd.s && w.us && w.norm) {
+                k_hc_joined_down<<<HC * (HCD_ROWS / 16 + 1), 512, 0, st_>>>(w.fd.q, w.fd.s, R_, R2_, yp, inj_, rinv_pf_, hcp_);
+                std::swap(R_, R2_);
+                k_hcu_joined<<<H / 4, 128, 0, st_>>>(w.uq, w.us, w.norm, R_, hcp_, rinv_pf_, x_, xh_, y_, inj_, packed);
+                if (produced) *produced = packed != nullptr;
+                ypend_ = false;
+                tpf_p_ = nullptr; tpf_b_ = 0;
+                KCHK("joined HC");
+                return;
+            }
+#endif
+
             if (hcx > 0 && m >= hcx)
                 NT_LAUNCH(m, k_hcd_x, dim3(HC * HCD_GPS / HCD_GPW, (HCD_ROWS / 16 + HCDX_TW - 1) / HCDX_TW), 32 * HCDX_TW, w.fd.q, w.fd.s, R_, hcp_, m, yp, inj_);
             else
@@ -605,10 +619,19 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
     static const bool ipar = env_int("FLASH_IDX_PAR", 1);
     const bool ip = ipar && !pf_ && m <= 8 && !dbgh_;
     cudaStream_t ist = ip ? pfs_ : st_;
+    auto idx_project = [&](cudaStream_t stream) {
+#ifdef QE_Q35
+        if (sm86_row(m) && li >= 0 && li < LAYERS && &L != &mtp_) {
+            k_bf16_row_sm86<<<(IDX_NH + 1) * IDX_HD / 16, 256, 0, stream>>>(L.idx.w, x_, proj2_);
+            return;
+        }
+#endif
+        gemv_w16_rows(L.idx, x_, H, proj2_, (IDX_NH + 1) * IDX_HD, m, stream);
+    };
     if (ip) {
         CUDA_CHECK(cudaEventRecord(pfe0_, st_));
         CUDA_CHECK(cudaStreamWaitEvent(pfs_, pfe0_, 0));
-        gemv_w16_rows(L.idx, x_, H, proj2_, (IDX_NH + 1) * IDX_HD, m, ist);
+        idx_project(ist);
         k_idx_prep<<<1, IDX_HD, 0, ist>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, curpos_, gates_, L.ik_tail, L.ikb, p_, m, mm_, rbcur_);
         CUDA_CHECK(cudaEventRecord(pfe1_, pfs_));
     }
@@ -616,7 +639,7 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
     // (KEEP IN SYNC: qsa_kv repeats the K/V + indexer-key launches below for MTP rows that feed no draft)
     qsa_proj(L.qkv, L.qkv4, x_, xh_, H, proj_, ld, m);
     if (!pf_) nfs(proj_, (size_t)m * ld, 0, 21);  // [i73-sm120] FLASH_NF_SITES
-    if (!ip) gemv_w16_rows(L.idx, x_, H, proj2_, (IDX_NH + 1) * IDX_HD, m, st_);
+    if (!ip) idx_project(st_);
     const int nqp = qsa_a_ ? NQ : ql, qh0 = qsa_a_ ? 0 : p_.q0;
     // [q35-xll] the q send fused into k_qsa_prep (2 ranks, decode, the tagged-word path of the q exchange below)
     static const bool qx16_dec0 = env_int("FLASH_QX16_DEC", 1), qxprep = env_int("FLASH_QXPREP", 1);
@@ -663,6 +686,10 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
         const int mr = std::min(sub, m - t0);
         const int* pp = t0 > 0 ? possub_ + t0 / DECM : curpos_;
         float* qb = qbuf_ + (size_t)t0 * (NQ + 4) * HD;
+        bool cohort = false;
+#ifdef QE_Q35
+        AttnDst cohort_dst{};
+#endif
         static const bool tc_on = env_int("FLASH_ATTN_TC", 2) == 2;
         static const bool x16_on = env_int("FLASH_X16", 1);  // fp16 exchanges (prefill)
         // decode / verify rows (not prefill): m > 8 rows (lookup drafts) take the m <= 8 kernels (k_qsa_dec, fp32 partial
@@ -981,6 +1008,8 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
                 // [q4pf2c-rowtp] TP ranks too: the peers' q rows from the q exchange (as k_qsa_dec); FLASH_QSA_ROWT_TP=0: TP
                 // ranks keep k_qsa_dec
                 static const bool rowt_tp = env_int("FLASH_QSA_ROWT_TP", 1) != 0;
+                cohort = qsa_cohort_ok(li, m, kv1) && !qll_cur_ && !dh &&
+                         !(qsa_split_ && qsa_defers(m, sel_on_)) && qd_mint(mr, S) == 0;
                 if (rowt_on && kv1 && pf_ && mr > DECM && S == 1 && !kv4_ && !kvs_ && (p_.ngpu == 1 || rowt_tp)) {
                     if (!rowt_attr_) {
                         CUDA_CHECK(cudaFuncSetAttribute(k_qsa_rowt<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)QD_SMEM1));
@@ -1000,6 +1029,10 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
                     } else
                     k_qsa_rowt<0><<<dim3(NKV, mr), 128, QD_SMEM1, st_>>>(qb, L.kc, L.vc, L.ks, L.vs, pp, d, p_, xq, sel_on_ ? isel_ : nullptr, insel_,
                                                                      lbmax, rbcur_, kvmap(L), q16);
+                } else if (cohort) {
+                    cohort_dst = d;
+                    sm86_qd_tiles<5><<<dim3(NKV, 4, 8), 160, 0, st_>>>(qb, L.kc, L.vc, L.ks, L.vs, pp, d, xq,
+                                                                      sel_on_ ? isel_ : nullptr, insel_, nullptr, rbcur_);
                 } else
 #endif
                 {
@@ -1026,8 +1059,8 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
 #else
                 static const bool mcomb = env_int("FLASH_QSA_MCOMB", 0) != 0;  // [q4int2-review M5] QFN: as before
 #endif
-                if (S > 1 && mcomb && p_.ngpu == 1 && !pf_ && mr <= DECM) { for (int z = 0; z < 8; z++) mld_[z] = d.o[z]; mls_ = S; }
-                else if (S > 1) k_attn_merge<<<dim3(NQ, mr), HD, 0, st_>>>(d, S, ps);
+                if (!cohort && S > 1 && mcomb && p_.ngpu == 1 && !pf_ && mr <= DECM) { for (int z = 0; z < 8; z++) mld_[z] = d.o[z]; mls_ = S; }
+                else if (!cohort && S > 1) k_attn_merge<<<dim3(NQ, mr), HD, 0, st_>>>(d, S, ps);
                 static const bool qcmp = env_int("FLASH_QPF_CMP", 0);
                 if (qcmp && !kv4_ && pf_ && sel_on_ && mr > DECM && attnB_ && S == 1) {  // debug: k_qsa_pfsel shadow vs k_qsa_dec (eager)
                     const size_t smem = qpf_smem(lbmax);
@@ -1111,6 +1144,12 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
                 q.L = &L; q.prow = prow; q.ax = attn_x_; q.mr = mr; q.ld = ld; q.ql = ql; q.nqp = nqp; q.ce = cstg;
                 qsa_deferred_ = true;
                 return;
+#ifdef QE_Q35
+            } else if (cohort) {
+                sm86_qd_end<2><<<dim3(NQ, 4), 256, 0, st_>>>(cohort_dst, prow + nqp * HD, abr, xc);
+                mls_ = 0;
+                psendf_ = false;
+#endif
             } else if (x16o) {
                 CHECK(!psendf_, "fused partial send outside the tagged-word exchange");
                 if (p_.ngpu > 1) k_xsend16<<<dim3(p_.ngpu - 1, std::min(16, (mr + 3) / 4)), 256, 0, st_>>>(attn_x_, mr, xcs, p_);

@@ -412,6 +412,170 @@ __global__ void __launch_bounds__(128, NT == 1 ? 1 : 0) k_hcd_s(const uint4* __r
     }
     if (ELC && elc_done) elc_signal(elc_done);
 }
+#ifdef QE_Q35
+// The first 68 blocks produce compact HC down sums. The last four update the
+// alternate residual buffer and compute norms using k_hc_mid_dec's reduction.
+__global__ void __launch_bounds__(512, 2) k_hc_joined_down(const uint4* __restrict__ q, const bf16* __restrict__ s,
+        const float* __restrict__ R, float* __restrict__ dst, const float* __restrict__ y,
+        const float* __restrict__ inj, float* __restrict__ rinv, float* __restrict__ sums) { QE_IDLE_PROBE_SITE;
+    static_assert(H == 2048 && HC == 4 && HCD_GPS == 16 && HCD_NP == 8, "joined HC shape");
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    if (blockIdx.x >= HC * (HCD_ROWS / 16)) {
+        const int br = blockIdx.x - HC * (HCD_ROWS / 16);
+        const float f = inj[br];
+        float ss = 0.f;
+#pragma unroll
+        for (int j = 0; j < H / 512; ++j) {
+            const int d = tid + j * 512, off = br * H + d;
+            const float v = R[off] + f * y[d];
+            dst[off] = v;
+            ss += v * v;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+        __shared__ float red[16];
+        if (!lane) red[warp] = ss;
+        __syncthreads();
+        if (!tid) {
+            float a = 0.f;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) a += red[i];
+            rinv[br] = rsqrtf(a / H + EPS);
+        }
+        return;
+    }
+    const int r = blockIdx.x % (HCD_ROWS / 16), br = blockIdx.x / (HCD_ROWS / 16);
+    const int g = lane >> 2, t4 = lane & 3, pair = warp & 7, half = warp >> 3;
+    const int gi = br * HCD_GPS + pair * 2 + half;
+    const uint4* qp = q + (size_t)r * (RW >> 5) * 32 + lane;
+    const bf16* sp = s + (size_t)r * (RW >> 7) * 16;
+    const float sg = __bfloat162float(sp[gi * 16 + g]), sg8 = __bfloat162float(sp[gi * 16 + g + 8]);
+    float c[4] = {};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint4 w = __ldg(qp + (gi * 4 + i) * 32);
+        const uint32_t ws[4] = {w.x, w.y, w.z, w.w};
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int k = gi * 128 + (i * 2 + h) * 16;
+            uint32_t aa[4];
+            a_from_w8(ws[h * 2], ws[h * 2 + 1], aa);
+            float2 x0 = make_float2(0.f, 0.f), x1 = make_float2(0.f, 0.f);
+            if (!g) {
+                x0 = *reinterpret_cast<const float2*>(R + k + 2 * t4);
+                x1 = *reinterpret_cast<const float2*>(R + k + 8 + 2 * t4);
+                const float2 y0 = *reinterpret_cast<const float2*>(y + (k - br * H + 2 * t4));
+                const float2 y1 = *reinterpret_cast<const float2*>(y + (k - br * H + 8 + 2 * t4));
+                x0.x += inj[br] * y0.x; x0.y += inj[br] * y0.y;
+                x1.x += inj[br] * y1.x; x1.y += inj[br] * y1.y;
+            }
+            mma16(c, aa, f2h2(x0.x, x0.y), f2h2(x1.x, x1.y));
+        }
+    }
+    __shared__ float first[8][16];
+    __shared__ float2 second[8][16];
+    if (!t4) {
+        if (!half) {
+            first[pair][g] = __fmaf_rn(c[0], sg, 0.f);
+            first[pair][g + 8] = __fmaf_rn(c[2], sg8, 0.f);
+        } else {
+            second[pair][g] = make_float2(c[0], sg);
+            second[pair][g + 8] = make_float2(c[2], sg8);
+        }
+    }
+    __syncthreads();
+    if (tid < 16) {
+        float u = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float2 v = second[i][tid];
+            u += __fmaf_rn(v.x, v.y, first[i][tid]);
+        }
+        sums[br * HCD_ROWS + r * 16 + tid] = u;
+    }
+}
+
+static __device__ __forceinline__ float hc_joined_z(const float* p, const float* ri, int d) {
+    float z = 0.f;
+#pragma unroll
+    for (int br = 0; br < HC; ++br) z = __fmaf_rn(p[br * HCD_ROWS + d], ri[br], z);
+    return z;
+}
+
+// Each warp computes the hidden pairs it needs and produces four output columns.
+__global__ void __launch_bounds__(128) k_hcu_joined(const uint4* __restrict__ q, const __half* __restrict__ scales,
+        const bf16* __restrict__ norm, const float* __restrict__ R, const float* __restrict__ p,
+        const float* __restrict__ ri, bf16* __restrict__ x, __half* __restrict__ xh,
+        float* y, float* inj, __half* packed) { QE_IDLE_PROBE_SITE;
+    const int tile = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int t = lane & 3, g = lane >> 2, br = g & 3, d0 = tile * 4 + (g >> 2);
+    __shared__ float4 result[4][8];
+    float rv[2] = {}, nv[2] = {};
+    if (!warp) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            rv[j] = R[br * H + d0 + 2 * j];
+            nv[j] = 1.f + __bfloat162float(norm[br * H + d0 + 2 * j]);
+        }
+    }
+    uint4 w[2];
+    const float s0 = __half2float(scales[tile * 64 + warp * 16 + g]);
+    const float s8 = __half2float(scales[tile * 64 + warp * 16 + g + 8]);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const uint4* src = q + tile * 256 + warp * 64 + i * 32 + lane;
+        asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+            : "=r"(w[i].x), "=r"(w[i].y), "=r"(w[i].z), "=r"(w[i].w) : "l"(src));
+    }
+    const int col = warp * 64 + lane * 2;
+    const float z0 = hc_joined_z(p, ri, col) / HC, z1 = hc_joined_z(p, ri, col + 1) / HC;
+    const __half2 h2 = __floats2half2_rn(silu(z0), silu(z1));
+    const unsigned h = *reinterpret_cast<const unsigned*>(&h2);
+    float c[4] = {};
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        unsigned u[4];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) u[l] = i || l ? __shfl_down_sync(0xffffffffu, h, i * 16 + l * 4) : h;
+        uint32_t aa[4];
+        a_from_w8(w[i].x, w[i].y, aa);
+        mma16(c, aa, u[0], u[1]);
+        a_from_w8(w[i].z, w[i].w, aa);
+        mma16(c, aa, u[2], u[3]);
+    }
+    if (!t) result[warp][g] = make_float4(c[0], c[2], s0, s8);
+    if (!blockIdx.x && threadIdx.x < HC) inj[threadIdx.x] = 2.f * sigm(hc_joined_z(p, ri, LOWRANK + threadIdx.x) / HC);
+    if (!blockIdx.x)
+        for (int d = threadIdx.x; d < H; d += blockDim.x) y[d] = 0.f;
+    __syncthreads();
+    if (warp || t) return;
+    float acc[2] = {};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float4 v = result[j][g];
+        acc[0] = __fmaf_rn(v.x, v.z, acc[0]);
+        acc[1] = __fmaf_rn(v.y, v.w, acc[1]);
+    }
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        float v = sigm(acc[j]) * rv[j] * ri[br] * nv[j];
+        v += __shfl_xor_sync(0x11111111u, v, 4);
+        v += __shfl_xor_sync(0x11111111u, v, 8);
+        if (!br) {
+            const int d = d0 + 2 * j;
+            const float value = v * (1.f / HC);
+            const bf16 b = __float2bfloat16(value);
+            x[d] = b;
+            if (xh) store_xh(xh, d, value);
+            if (packed) {
+                const int off = (d / 32) * 256 + (d / 2 % 4) * 8 + (d / 8 % 4) * 2 + (d & 1);
+                packed[off] = __float2half_rn(__bfloat162float(b));
+            }
+        }
+    }
+}
+#endif
+
 // k_hcd_s for batched steps (m > 8): block = (group pair wi, 7 of the 21 row tiles), one warp per tile. The pair's
 // 256 inputs of every row (R + inj * y, fp16) are staged in shared memory once per block instead of being loaded and
 // converted by each of the 21 tile warps. Per-warp arithmetic and outputs as k_hcd_s (bit-identical).

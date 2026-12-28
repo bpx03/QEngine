@@ -58,6 +58,7 @@ __device__ __forceinline__ float block_max(float v, float* sh) {
 // original order, so every translation unit sees the same code as before the R4 split.
 #include "kernels/attention_rope.cuh"
 #include "kernels/hc.cuh"
+#include "kernels/hc_proj.cuh"
 #include "kernels/attention_dn.cuh"
 #include "kernels/attention_qsa.cuh"
 #include "kernels/exchange.cuh"
@@ -67,6 +68,10 @@ __device__ __forceinline__ float block_max(float v, float* sh) {
 #include "kernels/exchange_h16.cuh"
 #include "kernels/attention_qsa_prefill.cuh"
 #include "kernels/attention_qsa_dec.cuh"
+#ifdef QE_Q35
+#include "kernels/attention_qsa_cohort.cuh"
+#include "kernels/attention_index_sm86.cuh"
+#endif
 #include "kernels/prefill_gemm.cuh"
 #include "kernels/router.cuh"
 #include "kernels/moe.cuh"

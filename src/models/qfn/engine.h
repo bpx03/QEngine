@@ -1622,9 +1622,9 @@ private:
     void sv_stash();
     // (srow: device row starts of the nsg segments, [nsg + 1])
     void ple_b(Layer& L, int li, int m, const int* srow, int nsg);
-    void gdn_b(Layer& L, int li, int m, const int* srow, int nsg);
-    void qsa_b(Layer& L, int li, int m, const int* rp, const int* rb, const int* rs, const int* srow, int nsg);
-    void trunk_b(int m, const int* toks, int nseg, const int* srow);
+    void gdn_b(Layer& L, int li, int m, const int* srow, int nsg, bool packed = false);
+    void qsa_b(Layer& L, int li, int m, const int* rp, const int* rb, const int* rs, const int* srow, int nsg, bool packed = false);
+    void trunk_b(int m, const int* toks, int nseg, const int* srow, bool joined);
     void bdump(int li, int part, int m, int rps);
   public:
     void moe_dn_1w();
@@ -2169,7 +2169,7 @@ private:  // block unions of the prefill attention row groups (kernels/prefill_q
   private:
     int *pfh_tok_ = nullptr, *pfh_mt_ = nullptr, *pfh_pos_ = nullptr, *pfh_out_ = nullptr;
     bf16* pfh_ple_ = nullptr;
-    void hc_read(const HcW& w, int m, bool inject);
+    void hc_read(const HcW& w, int m, bool inject, bool joined = false, __half* packed = nullptr, bool* produced = nullptr);
     void hc_write(int m);
     void flush_y(int m);
     bool ypend_ = false;
@@ -2292,6 +2292,14 @@ private:
   private:
     static D3Gate s_d3_gate_;
     static void* s_d3_ctx_;
+    // One scratch allocation doubles as the opt-in after the layout checks in alloc_state.
+    uint4* sm86_pack_ = nullptr;
+    bool sm86_row(int m) const {
+        return sm86_pack_ && m == 1 && !pf_ && !cp_on() && !views() && card_workers_ == 1 && !gctx_ && !gpart_;
+    }
+    bool qsa_cohort_ok(int li, int m, bool kv1) const {
+        return sm86_row(m) && li >= 0 && li < LAYERS && !kv1;
+    }
     bool kv_auto_ = false;  // [q4-d3off-kvgrow] the KV pool sizing from the VRAM left ran (alloc_state, [q35-kvauto])
     int dev_, max_ctx_, rows_ = 0;  // owned KV rows per card (the pool: logical rows when streaming)
     // KV streaming (FLASH_KV_STREAM): rows_ = logical pool rows (FLASH_KV_STREAM_CTX positions, host memory), srows_ =
