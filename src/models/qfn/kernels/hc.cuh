@@ -415,6 +415,7 @@ __global__ void __launch_bounds__(128, NT == 1 ? 1 : 0) k_hcd_s(const uint4* __r
 #ifdef QE_Q35
 // The first 68 blocks produce compact HC down sums. The last four update the
 // alternate residual buffer and compute norms using k_hc_mid_dec's reduction.
+template<bool Pending>
 __global__ void __launch_bounds__(512, 2) k_hc_joined_down(const uint4* __restrict__ q, const bf16* __restrict__ s,
         const float* __restrict__ R, float* __restrict__ dst, const float* __restrict__ y,
         const float* __restrict__ inj, float* __restrict__ rinv, float* __restrict__ sums) { QE_IDLE_PROBE_SITE;
@@ -422,12 +423,12 @@ __global__ void __launch_bounds__(512, 2) k_hc_joined_down(const uint4* __restri
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     if (blockIdx.x >= HC * (HCD_ROWS / 16)) {
         const int br = blockIdx.x - HC * (HCD_ROWS / 16);
-        const float f = inj[br];
+        const float f = Pending ? inj[br] : 0.f;
         float ss = 0.f;
 #pragma unroll
         for (int j = 0; j < H / 512; ++j) {
             const int d = tid + j * 512, off = br * H + d;
-            const float v = R[off] + f * y[d];
+            const float v = Pending ? R[off] + f * y[d] : R[off];
             dst[off] = v;
             ss += v * v;
         }
@@ -464,10 +465,12 @@ __global__ void __launch_bounds__(512, 2) k_hc_joined_down(const uint4* __restri
             if (!g) {
                 x0 = *reinterpret_cast<const float2*>(R + k + 2 * t4);
                 x1 = *reinterpret_cast<const float2*>(R + k + 8 + 2 * t4);
-                const float2 y0 = *reinterpret_cast<const float2*>(y + (k - br * H + 2 * t4));
-                const float2 y1 = *reinterpret_cast<const float2*>(y + (k - br * H + 8 + 2 * t4));
-                x0.x += inj[br] * y0.x; x0.y += inj[br] * y0.y;
-                x1.x += inj[br] * y1.x; x1.y += inj[br] * y1.y;
+                if constexpr (Pending) {
+                    const float2 y0 = *reinterpret_cast<const float2*>(y + (k - br * H + 2 * t4));
+                    const float2 y1 = *reinterpret_cast<const float2*>(y + (k - br * H + 8 + 2 * t4));
+                    x0.x += inj[br] * y0.x; x0.y += inj[br] * y0.y;
+                    x1.x += inj[br] * y1.x; x1.y += inj[br] * y1.y;
+                }
             }
             mma16(c, aa, f2h2(x0.x, x0.y), f2h2(x1.x, x1.y));
         }

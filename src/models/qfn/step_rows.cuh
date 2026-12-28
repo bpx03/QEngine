@@ -843,9 +843,10 @@ void Worker::trunk_b(int m, const int* toks, int nseg, const int* srow, bool joi
         hc_write(m);
         if (nfs_d_) { flush_y(m); nfs(R_, (size_t)m * RW, 0, 6); }
         bdump(li, 0, m, rps);
-        hc_read(L.hcm, m, true, joined);
+        bool moe_packed = false;
+        hc_read(L.hcm, m, true, joined, sm86_row(m) && joined ? reinterpret_cast<__half*>(sm86_pack_) : nullptr, &moe_packed);
         nfs(x_, (size_t)m * H, 1, 7);
-        moe(L, m);
+        moe(L, m, moe_packed ? sm86_pack_ : nullptr);
         nfs(part_, (size_t)m * H, 0, 9);
         next_hc_ = m <= 8 ? nullptr : li + 1 < p_.l1 ? &L_[li + 1].hca : p_.last() ? &mixer_ : nullptr;
         hc_write(m);

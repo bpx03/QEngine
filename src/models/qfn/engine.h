@@ -2178,7 +2178,7 @@ private:  // block unions of the prefill attention row groups (kernels/prefill_q
     void qsa(Layer& L, int li, int pos, int m);
     int probe_chunk_pos() const;  // [pr45] the debug probes' chunk position (-1: not in the chunk table)
     void qsa_kv(Layer& L, int m);  // prefill rows that feed no draft: K/V + indexer keys only ([qfn-mtp-1row])
-    void moe(Layer& L, int m);
+    void moe(Layer& L, int m, const uint4* packed = nullptr);
     // [disk-tier-r1] routing trace (FLASH_RTRACE=<file>, flash_run): per decode routing (m <= 8 rows) one record in a
     // host-mapped ring: layer, rows, the experts each row uses, and the next layer's router logits on this layer's MoE input
     // (the lookahead a disk tier could prefetch from). Debug / measurement only: nothing reads the ring on the GPU

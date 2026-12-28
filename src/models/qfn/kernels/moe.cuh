@@ -193,6 +193,142 @@ __global__ void __launch_bounds__(128, NT == 1 ? (WF == 4 ? 5 : 8) : 0) k_moe_gu
         if (n1 < m) store_xh(ab + (size_t)n1 * GRP, col, silu(acc[j][1]) * acc[j][3] * jw[job * MAXM + n1]);
     }
 }
+#ifdef QE_Q35
+// Interleave four routed jobs in the grid so their weight tiles reach the SMs together.
+__global__ void __launch_bounds__(128, 6) k_moe_gu_kf_single(
+        const MoeJob* __restrict__ jobs, const int* __restrict__ njobs, const float* __restrict__ jw,
+        const __half* __restrict__ x, __half* __restrict__ acth, const float* __restrict__ shared_tmp) {
+    static_assert(H == 2048 && GRP == 128 && NGRP == 4 && TOPK == 8);
+    const int r = blockIdx.x;
+    if (r >= TOPK * NGRP * (2 * GRP / 16)) {
+        const int g = r - TOPK * NGRP * (2 * GRP / 16), d = threadIdx.x, job = *njobs - NGRP + g;
+        store_xh(acth + (size_t)job * MAXM * GRP, d, shared_tmp[g * GRP + d] * jw[job * MAXM]);
+        return;
+    }
+    const int job = (r & 3) + (r / 64) * 4, tile = (r / 4) & 15;
+    if (job >= *njobs - NGRP) return;
+    const MoeJob jb = jobs[job];
+    const int lane = threadIdx.x & 31, g = lane >> 2, warp = threadIdx.x >> 5;
+    const int first = tile * 16 + warp * 4;
+    const uint4* w = jb.gq + first * (H / 32) + lane;
+    const uint4* b = reinterpret_cast<const uint4*>(x + (lane & 3) * 16 + warp * 512);
+    uint4 weights[8];
+    float scales[4][2];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        uint4& v = weights[i];
+        asm("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(w + i * 32));
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        scales[i][0] = __half2float(jb.gs[(first + i) * 16 + g]) * kXhScale;
+        scales[i][1] = __half2float(jb.gs[(first + i) * 16 + g + 8]) * kXhScale;
+    }
+    float a[4] = {};
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        const uint4 b0 = b[8 * c], b1 = b[8 * c + 1], v = weights[c];
+        const uint32_t words[4] = {v.x, v.y, v.z, v.w};
+        uint32_t h[2] = {};
+#pragma unroll
+        for (int f = 0; f < 4; ++f) {
+            uint32_t u[4];
+            xh_dequant_kf(words[f], u);
+            const uint4 input = f < 2 ? b0 : b1;
+            xh_mma(h, u, f & 1 ? input.z : input.x, f & 1 ? input.w : input.y);
+        }
+        xh_flush(a, h, scales[c / 2][0], scales[c / 2][1]);
+    }
+    __shared__ float4 parts[4][32];
+    parts[warp][lane] = make_float4(a[0], a[1], a[2], a[3]);
+    __syncthreads();
+    if (warp) return;
+    const float4 v = parts[0][lane];
+    float gate = v.x, up = v.z;
+#pragma unroll
+    for (int w2 = 1; w2 < 4; ++w2) {
+        const float4 p = parts[w2][lane];
+        gate += p.x; up += p.z;
+    }
+    const unsigned word = (lane & 3) ? 0u : __half_as_ushort(to_xh(silu(gate) * up * jw[job * MAXM]));
+    const unsigned other = __shfl_xor_sync(0xffffffffu, word, 4);
+    const int col = tile * 8 + g;
+    if (!(lane & 3) && !(col & 1)) {
+        auto* dst = reinterpret_cast<unsigned*>(acth + (size_t)job * MAXM * GRP + xh_pos(col));
+        *dst = __byte_perm(word, other, 0x5410);
+    }
+}
+
+// The shared gate can run while the router constructs the routed job list.
+struct KfShared4 {
+    const char* p[NGRP];
+};
+constexpr int kKfSharedTmpJob = (TOPK + 1) * NGRP;
+static_assert(MAXJOB >= kKfSharedTmpJob + NGRP);
+
+__global__ void __launch_bounds__(256) k_moe_gu_shared_pre(
+        KfShared4 groups, const __half* __restrict__ x, float* __restrict__ tmp) {
+    static_assert(H == 2048 && GRP == 128 && NGRP == 4);
+    const char* p = groups.p[blockIdx.y];
+    const auto* q = reinterpret_cast<const uint4*>(p);
+    const auto* s = reinterpret_cast<const bf16*>(p + SH8_GQ);
+    const int lane = threadIdx.x & 31, g = lane >> 2, warp = threadIdx.x >> 5;
+    const int wi = warp & 3, z = warp >> 2, first = blockIdx.x * 16 + wi * 4;
+    const uint4* w = q + first * 128 + lane;
+    const uint4* b = reinterpret_cast<const uint4*>(x + (lane & 3) * 16 + wi * 512);
+    uint4 weights[8], inputs[8];
+    float scales[4][2];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int k = (i / 2 * 2 + z) * 2 + i % 2;
+        weights[i] = __ldg(w + k * 32);
+        inputs[i] = __ldg(b + (k / 2) * 8 + k % 2);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        scales[i][0] = __bfloat162float(s[(first + i) * 16 + g]) * (16.f * kXhScale);
+        scales[i][1] = __bfloat162float(s[(first + i) * 16 + g + 8]) * (16.f * kXhScale);
+    }
+    __shared__ uint2 carry[4 * 8 * 32];
+    __shared__ float4 red[4][32];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        uint32_t h[2] = {};
+#pragma unroll
+        for (int f = 0; f < 4; ++f) {
+            const uint4 v = weights[c * 2 + f / 2], a = inputs[c * 2 + f / 2];
+            uint32_t u[4];
+            xh_dequant_w8(f & 1 ? v.z : v.x, f & 1 ? v.w : v.y, u);
+            xh_mma(h, u, f & 1 ? a.z : a.x, f & 1 ? a.w : a.y);
+        }
+        carry[(wi * 8 + c * 2 + z) * 32 + lane] = make_uint2(h[0], h[1]);
+    }
+    __syncthreads();
+    if (!z) {
+        float a[4] = {};
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const uint2 v = carry[(wi * 8 + c) * 32 + lane];
+            uint32_t h[2] = {v.x, v.y};
+            xh_flush(a, h, scales[c / 2][0], scales[c / 2][1]);
+        }
+        red[wi][lane] = make_float4(a[0], a[1], a[2], a[3]);
+    }
+    __syncthreads();
+    if (warp || (lane & 3)) return;
+    const float4 v = red[0][lane];
+    float gate = v.x, up = v.z;
+#pragma unroll
+    for (int w2 = 1; w2 < 4; ++w2) {
+        const float4 a = red[w2][lane];
+        gate += a.x; up += a.z;
+    }
+    tmp[blockIdx.y * GRP + blockIdx.x * 8 + g] = silu(gate) * up;
+}
+
+#endif
+
 // decode MoE down sums in exact fixed point ([qfn-boot-det] M1): every job's per-row term (h x sg, as xh_flush) is
 // rounded once to a multiple of 2^-30 and added as an integer, so the sum of a row is independent of the job order and of
 // how the jobs are split over warps (the job list is the union of all rows' experts); one conversion back at the end
@@ -471,6 +607,104 @@ __global__ void __launch_bounds__(256, NT == 1 ? 2 : 0) k_moe_dn(const MoeJob* _
     }
     if constexpr (PUSH && NT == 1) { if (fz.tail) fz_tail(fz, m); else if (fz.sig) fz_signal(fz); }  // [q35-arl] / [q35-ear]
 }
+
+#ifdef QE_Q35
+// The KF small-row path uses the same two MMA flushes and warp reduction as k_moe_dn.
+template<bool Shared>
+struct KfDownFrag {
+    uint4 w[Shared ? 4 : 2], x[4];
+    float s0, s8;
+
+    __device__ __forceinline__ void load(const uint4* dq, const __half* row, int r, int lane) {
+        const int g = lane >> 2;
+        const uint4* q = dq + r * (Shared ? 128 : 64) + lane;
+#pragma unroll
+        for (int i = 0; i < (Shared ? 4 : 2); ++i) {
+            w[i] = __ldg(q + i * 32);
+        }
+        if constexpr (Shared) {
+            const bf16* s = reinterpret_cast<const bf16*>(dq + SH8_DQ / 16) + r * 16 + g;
+            s0 = __bfloat162float(s[0]) * (16.f * kXhScale);
+            s8 = __bfloat162float(s[8]) * (16.f * kXhScale);
+        } else {
+            const __half* s = reinterpret_cast<const __half*>(dq + GD_Q / 16) + r * 16 + g;
+            s0 = __half2float(s[0]) * kXhScale;
+            s8 = __half2float(s[8]) * kXhScale;
+        }
+        const uint4* a = reinterpret_cast<const uint4*>(row + (lane & 3) * 16);
+        x[0] = a[0]; x[1] = a[1]; x[2] = a[8]; x[3] = a[9];
+    }
+
+    __device__ __forceinline__ void accumulate(float sum[4]) const {
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            uint32_t h[2] = {};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                uint32_t a[4];
+                if constexpr (Shared) {
+                    const uint4 p = w[2 * c + i / 2];
+                    xh_dequant_w8(i % 2 ? p.z : p.x, i % 2 ? p.w : p.y, a);
+                } else {
+                    const uint4 p = w[c];
+                    const uint32_t q[4] = {p.x, p.y, p.z, p.w};
+                    xh_dequant_kf(q[i], a);
+                }
+                const uint4 b = x[2 * c + i / 2];
+                xh_mma(h, a, i % 2 ? b.z : b.x, i % 2 ? b.w : b.y);
+            }
+            xh_flush(sum, h, s0, s8);
+        }
+    }
+};
+
+template<int Depth, bool Shared>
+__device__ __forceinline__ void kf_down_span(const MoeJob* jobs, const __half* act, int begin, int end,
+                                            int r, int lane, float sum[4]) {
+    for (int j = begin; j < end; j += Depth) {
+        KfDownFrag<Shared> f[Depth];
+#pragma unroll
+        for (int i = 0; i < Depth; ++i)
+            if (j + i < end) f[i].load(jobs[j + i].dq, act + (size_t)(j + i) * MAXM * GRP, r, lane);
+#pragma unroll
+        for (int i = 0; i < Depth; ++i)
+            if (j + i < end) f[i].accumulate(sum);
+    }
+}
+
+// A full, single-rank route has 8 * 4 KF jobs followed by 4 shared INT8 jobs.
+__global__ void __launch_bounds__(256, 3) k_moe_dn_kf_sm86(
+        const MoeJob* __restrict__ jobs, const int* __restrict__ count,
+        const __half* __restrict__ act, float* __restrict__ out) { QE_IDLE_PROBE_SITE;
+    static_assert(H == 2048 && GRP == 128 && NGRP == 4 && TOPK == 8);
+    const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2;
+    float sum[4] = {};
+    const int n = *count;
+    if (n == 36) {
+        const int begin = warp * 36 / 8;
+        const int end = warp == 7 ? 32 : (warp + 1) * 36 / 8;
+        kf_down_span<2, false>(jobs, act, begin, end, r, lane, sum);
+        if (warp == 7) kf_down_span<1, true>(jobs, act, 32, 36, r, lane, sum);
+    } else {
+        // The router coalesces repeated picks. Keep the ordinary warp boundaries on a short list.
+        const int begin = warp * n / 8, end = (warp + 1) * n / 8;
+        const int split = min(end, max(begin, n - NGRP));
+        kf_down_span<2, false>(jobs, act, begin, split, r, lane, sum);
+        kf_down_span<1, true>(jobs, act, split, end, r, lane, sum);
+    }
+    __shared__ float2 part[8][8];
+    if (!(lane & 3)) part[warp][g] = make_float2(sum[0], sum[2]);
+    __syncthreads();
+    if (warp || (lane & 3)) return;
+#pragma unroll
+    for (int w = 1; w < 8; ++w) {
+        const float2 v = part[w][g];
+        sum[0] += v.x; sum[2] += v.y;
+    }
+    out[r * 16 + g] = sum[0] + 0.f;
+    out[r * 16 + g + 8] = sum[2] + 0.f;
+}
+#endif
 
 #ifdef QE_Q35
 __device__ __forceinline__ int ld_nc_opaque(const int* p) {  // [q35-gug-spill] a load the compiler cannot hoist or CSE

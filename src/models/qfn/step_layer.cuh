@@ -148,8 +148,9 @@ void Worker::hc_read(const HcW& w, int m, bool inject, bool joined, __half* pack
             const float* yp = ypend_ ? y_ : nullptr;
             static const int hcx = env_int("FLASH_HCDX", 9);  // staged-x HC down from m rows (0: off)
 #ifdef QE_Q35
-            if (joined && m == 1 && inject && yp && !sfa.w && R2_ && w.fd.q && w.fd.s && w.us && w.norm) {
-                k_hc_joined_down<<<HC * (HCD_ROWS / 16 + 1), 512, 0, st_>>>(w.fd.q, w.fd.s, R_, R2_, yp, inj_, rinv_pf_, hcp_);
+            if (joined && m == 1 && inject && (yp || packed) && !sfa.w && R2_ && w.fd.q && w.fd.s && w.us && w.norm) {
+                const auto down = yp ? k_hc_joined_down<true> : k_hc_joined_down<false>;
+                down<<<HC * (HCD_ROWS / 16 + 1), 512, 0, st_>>>(w.fd.q, w.fd.s, R_, R2_, yp, inj_, rinv_pf_, hcp_);
                 std::swap(R_, R2_);
                 k_hcu_joined<<<H / 4, 128, 0, st_>>>(w.uq, w.us, w.norm, R_, hcp_, rinv_pf_, x_, xh_, y_, inj_, packed);
                 if (produced) *produced = packed != nullptr;
@@ -1583,7 +1584,7 @@ void Worker::epf_end(Layer& L) {
 
 #include "tier_disk.cuh"  // [disk-tier-r2 / r3]
 
-void Worker::moe(Layer& L, int m) {
+void Worker::moe(Layer& L, int m, const uint4* packed) {
     static const int pfx = env_int("FLASH_PFX", 0);
     // [scale-m64] batched steps of more than DECM rows take this path too (the decode job lists hold DECM rows)
     if ((pf_ || m > DECM) && !(pfx & 2)) {  // prefill: router GEMM, per-expert row lists, each expert group read once for its rows
@@ -1774,13 +1775,41 @@ void Worker::moe(Layer& L, int m) {
     // grouped MoE: from FLASH_MOE_G rows (default 9; 0 off) each job computes only the rows that picked its expert
     static const int gmin = env_int("FLASH_MOE_G", 9);
     const bool grouped = gmin > 0 && m >= gmin && m > 1 && !(L.router8.q && m <= 8 && (rv == 0 || rv == 5)) && rv != 2;
+#ifdef QE_Q35
+    const bool overlap = sm86_row(m) && in_batch_ && bnseg_ == 1 && &L != &mtp_ && !dt_ &&
+                         L.wf == 5 && L.shr && L.router8.q && (rv == 0 || rv == 5) &&
+                         L.sh8[0] && L.sh8[1] && L.sh8[2] && L.sh8[3];
+    float* shared_tmp = nullptr;
+    if (overlap) {
+        CUDA_CHECK(cudaEventRecord(pfe0_, st_));
+        CUDA_CHECK(cudaStreamWaitEvent(pfs_, pfe0_, 0));
+    }
+#endif
     bool sel_ok = false;  // [disk-tier-r01fix] (review M4) this path wrote gsel_ (k_route2 does not)
     if (L.router8.q && m <= 8 && (rv == 0 || rv == 5)) {  // router v5: GEMV + top-10 + jobs in one kernel
         sel_ok = true;
-        k_route_f<<<dim3((RF_TILES + 3) / 4, RF_SPLIT), 512, 0, st_>>>(L.router8.q, L.router8.s, x_, m, rfpart_, rfcnt_, rlog_, gsel_, gw_,
-                                                     gsh_, L.stats, L.gmap, L.groups, ctab(L), L.ndev, jobs_, jw_, njobs_,
-                                                     coldcnt_);
+#ifdef QE_Q35
+        if (overlap && packed)
+            k_route_f<true, true><<<RF_TILES, 512, 0, st_>>>(L.router8.q, L.router8.s, x_, m, rfpart_, rfcnt_, rlog_, gsel_, gw_,
+                                                      gsh_, L.stats, L.gmap, L.groups, ctab(L), L.ndev, jobs_, jw_, njobs_, coldcnt_, packed);
+        else if (sm86_row(m) && &L != &mtp_)
+            k_route_f<true><<<RF_TILES, 512, 0, st_>>>(L.router8.q, L.router8.s, x_, m, rfpart_, rfcnt_, rlog_, gsel_, gw_,
+                                                      gsh_, L.stats, L.gmap, L.groups, ctab(L), L.ndev, jobs_, jw_, njobs_, coldcnt_, nullptr);
+        else
+#endif
+            k_route_f<><<<dim3((RF_TILES + 3) / 4, RF_SPLIT), 512, 0, st_>>>(L.router8.q, L.router8.s, x_, m, rfpart_, rfcnt_, rlog_, gsel_, gw_,
+                                                                          gsh_, L.stats, L.gmap, L.groups, ctab(L), L.ndev, jobs_, jw_, njobs_, coldcnt_, nullptr);
         KCHK("k_route_f");
+#ifdef QE_Q35
+        if (overlap) {
+            // One row has at most (TOPK + 1) * NGRP jobs. Use the next unused activation slot until the join.
+            shared_tmp = reinterpret_cast<float*>(acth_ + (size_t)kKfSharedTmpJob * MAXM * GRP);
+            KfShared4 sh{{L.sh8[0], L.sh8[1], L.sh8[2], L.sh8[3]}};
+            k_moe_gu_shared_pre<<<dim3(2 * GRP / 16, NGRP), 256, 0, pfs_>>>(sh, xh_, shared_tmp);
+            KCHK("k_moe_gu_shared_pre");
+            CUDA_CHECK(cudaEventRecord(pfe1_, pfs_));
+        }
+#endif
     } else {
     int RS = 4;  // router K split (33 row tiles alone would leave most SMs idle)
     // [qfn-bdec-rks] batched steps of FLASH_KS_MIN_ROWS (17)..32 rows: the router's K over FLASH_ROUTER_KS blocks per tile
@@ -1845,17 +1874,34 @@ void Worker::moe(Layer& L, int m) {
             return;
         }
         const int nt = (m + 7) / 8;
-        if (nt == 1) k_moe_gu<1, WF><<<dim3(2 * GRP / 16, maxj), 128, 0, st_>>>(jobs_, njobs_, jw_, xh_, acth_, m);
-        else if (nt == 2) k_moe_gu<2, WF><<<dim3(2 * GRP / 16, maxj), 128, 0, st_>>>(jobs_, njobs_, jw_, xh_, acth_, m);
-        else if (nt == 3) k_moe_gu<3, WF><<<dim3(2 * GRP / 16, maxj), 128, 0, st_>>>(jobs_, njobs_, jw_, xh_, acth_, m);
-        else k_moe_gu<4, WF><<<dim3(2 * GRP / 16, maxj), 128, 0, st_>>>(jobs_, njobs_, jw_, xh_, acth_, m);
-        KCHK("k_moe_gu");
+        if constexpr (WF == 5) {
+            if (overlap) {
+                CUDA_CHECK(cudaStreamWaitEvent(st_, pfe1_, 0));
+                k_moe_gu_kf_single<<<TOPK * NGRP * (2 * GRP / 16) + NGRP, 128, 0, st_>>>(
+                    jobs_, njobs_, jw_, xh_, acth_, shared_tmp);
+                KCHK("k_moe_gu_kf_single");
+            }
+        }
+        if (!overlap) {
+            if (nt == 1) k_moe_gu<1, WF><<<dim3(2 * GRP / 16, maxj), 128, 0, st_>>>(jobs_, njobs_, jw_, xh_, acth_, m);
+            else if (nt == 2) k_moe_gu<2, WF><<<dim3(2 * GRP / 16, maxj), 128, 0, st_>>>(jobs_, njobs_, jw_, xh_, acth_, m);
+            else if (nt == 3) k_moe_gu<3, WF><<<dim3(2 * GRP / 16, maxj), 128, 0, st_>>>(jobs_, njobs_, jw_, xh_, acth_, m);
+            else k_moe_gu<4, WF><<<dim3(2 * GRP / 16, maxj), 128, 0, st_>>>(jobs_, njobs_, jw_, xh_, acth_, m);
+            KCHK("k_moe_gu");
+        }
         if (dn_fx_) {
             if (nt == 1) k_moe_dn<1, true, false, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_, m);
             else if (nt == 2) k_moe_dn<2, true, false, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_, m);
             else if (nt == 3) k_moe_dn<3, true, false, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_, m);
             else k_moe_dn<4, true, false, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_, m);
         } else {
+            if constexpr (WF == 5) {
+                if (sm86_row(m) && &L != &mtp_ && L.router8.q && (rv == 0 || rv == 5)) {
+                    k_moe_dn_kf_sm86<<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_);
+                    KCHK("k_moe_dn_kf_sm86");
+                    return;
+                }
+            }
             if (nt == 1) k_moe_dn<1, false, false, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_, m);
             else if (nt == 2) k_moe_dn<2, false, false, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_, m);
             else if (nt == 3) k_moe_dn<3, false, false, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, acth_, part_, m);
