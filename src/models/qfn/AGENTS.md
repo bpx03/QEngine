@@ -36,8 +36,8 @@ model dir `src/models/qwen4/`). Namespace `flash`.
 | `attention_indexer.cuh`, `_live.cuh` | QSA block selection (score / select) |
 | `attention_qsa.cuh` | QSA KV reads, q / k prep, first attention form |
 | `attention_qsa_dec.cuh` | QSA decode / verify form; transposed prefill forms (Qwen4) |
-| `attention_qsa_retain.cuh` | Qwen4 SM86 paired prefill with staged FP8 K/V |
 | `attention_qsa_prefill.cuh` | QSA prefill forms, split merge (block-selection form: `prefill_quant.cuh`) |
+| `attention_qsa_retain.cuh` | Qwen4 SM86 paired prefill with staged FP8 K/V |
 | `attention_rope.cuh` | RoPE, M-RoPE, YaRN, image rows |
 | `drafter_lookup.cuh` | lookup drafts in the step graph; `k_nonfinite` (lm_head input guard) |
 | `drafter_verify.cuh` | speculative verify: acceptance, confidence, n-gram rows |
