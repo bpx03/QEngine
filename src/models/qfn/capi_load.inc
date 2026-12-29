@@ -295,6 +295,10 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
             cudaDeviceProp pr{};
             const bool okp = cudaGetDeviceProperties(&pr, e->devs[i]) == cudaSuccess;
             (void)cudaGetLastError();
+#if defined(QE_Q35) && defined(__linux__)
+            e->archive_prefault = okp && e->ng == 1 && pr.major == 8 && pr.minor == 6 && e->kmax == 0 &&
+                                  !kv_ram_mode() && env_int("FLASH_ARCHIVE_PREFAULT", 0);
+#endif
             tots.push_back(vram_total_for_mode(okp ? (double)pr.totalGlobalMem : 0.0, i));
         }
         const int ism = flash_pp::smaller_card(tots);
