@@ -7,6 +7,9 @@ services:
     image: ghcr.io/bpx03/qengine:2.7.2
     container_name: qengine-deepseek-v4.1-flash
     restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
     gpus: all
     ipc: host            # pinned host buffers / shared memory
     ulimits:

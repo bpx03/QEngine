@@ -7,6 +7,9 @@ services:
     image: ghcr.io/bpx03/qengine:2.7.2
     container_name: qengine-glm-5.3-flash
     restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
     gpus: all
     ipc: host            # pinned host buffers / shared memory
     ulimits:

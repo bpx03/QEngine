@@ -7,6 +7,9 @@ services:
     image: ghcr.io/bpx03/qengine:2.7.2-vision
     container_name: qengine-qwen4-35b-a3b
     restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
     gpus: all
     ipc: host            # pinned host buffers / shared memory
     ulimits:
