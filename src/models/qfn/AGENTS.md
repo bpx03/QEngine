@@ -36,6 +36,7 @@ model dir `src/models/qwen4/`). Namespace `flash`.
 | `attention_indexer.cuh`, `_live.cuh` | QSA block selection (score / select) |
 | `attention_qsa.cuh` | QSA KV reads, q / k prep, first attention form |
 | `attention_qsa_dec.cuh` | QSA decode / verify form; transposed prefill forms (Qwen4) |
+| `attention_qsa_retain.cuh` | Qwen4 SM86 paired prefill with staged FP8 K/V |
 | `attention_qsa_prefill.cuh` | QSA prefill forms, split merge (block-selection form: `prefill_quant.cuh`) |
 | `attention_rope.cuh` | RoPE, M-RoPE, YaRN, image rows |
 | `drafter_lookup.cuh` | lookup drafts in the step graph; `k_nonfinite` (lm_head input guard) |
@@ -46,6 +47,7 @@ model dir `src/models/qwen4/`). Namespace `flash`.
 | `moe.cuh` | MoE expert GEMV (decode) |
 | `moe_prefill.cuh` | MoE prefill: jobs, fp16 expert GEMMs (`k_moe_gu_pf2`, `k_moe_dn_pf`), slot sums |
 | `moe_prefill_quant.cuh` | MoE prefill W4A8 GEMMs: `k_moe_gu_q`, `k_act_to_q`, `k_moe_dn_q`, `k_moe_dn_q2` (included by `prefill_quant.cuh`) |
+| `moe_prefill_rows.cuh` | Qwen4 SM86 prefill gate/up with fused activation quantization (included by `engine.cu`) |
 | `prefill_gemm.cuh` | many-row GEMV / GEMM of prefill chunks (+ `k_qsa_comb`) |
 | `prefill_quant.cuh` | own header: INT8 activation quant + dequant helpers, AGQ pack, W8A8 row GEMMs (`k_rows_qt` / `_qm`), DeltaNet out + R8 quant (`k_dn_out_r8*`), QSA prefill attention with block selection (`k_qsa_pfsel`, `k_qpf_*`) |
 | `router.cuh` | router, top-k, job lists |
