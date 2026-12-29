@@ -23,7 +23,7 @@ hf download meta-models/Muse-Glimmer-1.5-30B-INT4-assistant --revision 1966a87ab
   --local-dir models/Muse-Glimmer-1.5-30B-INT4-assistant
 ```
 
-Keep the two folders side by side: the server looks for the assistant in the model's folder name plus `-assistant`. Without it the model still works, but writes one token per step. The plain `2.7.2` image already handles images and videos for this model, so no `vision` image is needed. Requests use the model name `muse-glimmer-1.5-30b-qengine`.
+The weights come from Meta (its own INT4 checkpoint, read as published), not from bpx03. Keep the two folders side by side: the server looks for the assistant in the model's folder name plus `-assistant`. Without it the model still works, but writes one token per step. The plain `2.7.2` image already handles images and videos for this model, so no `vision` image is needed. Requests use the model name `muse-glimmer-1.5-30b-qengine`.
 
 ## 2. Start
 

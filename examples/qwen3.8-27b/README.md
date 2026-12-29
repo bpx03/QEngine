@@ -20,7 +20,7 @@ Then download the checkpoint into a `models/` folder next to this README:
 hf download RedHatAI/Qwen3.8-27B-INT4 --local-dir models/Qwen3.8-27B-INT4
 ```
 
-Two small tuned files (the MTP head and the draft ranking) are fetched automatically on the first start. This example uses the `vision` image and `--vision 1` for image input; drop both to use the plain `2.7.2` image for text only.
+The weights come from RedHatAI (a W4A16 INT4 pack), not from bpx03. Two small tuned files (the MTP head and the draft ranking) are fetched automatically on the first start. This example uses the `vision` image and `--vision 1` for image input; drop both to use the plain `2.7.2` image for text only.
 
 ## 2. Start
 
