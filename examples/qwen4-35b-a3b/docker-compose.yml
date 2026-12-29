@@ -1,0 +1,28 @@
+# QEngine Qwen4-35B-A3B on ghcr.io/bpx03/qengine:2.7.2-vision.
+# Download the model first (see README.md in this folder), then:
+#   docker compose up -d
+# Override the defaults with a .env file: cp .env.example .env
+services:
+  qengine:
+    image: ghcr.io/bpx03/qengine:2.7.2-vision
+    container_name: qengine-qwen4-35b-a3b
+    restart: unless-stopped
+    gpus: all
+    ipc: host            # pinned host buffers / shared memory
+    ulimits:
+      memlock: -1
+    security_opt:
+      - label=disable    # SELinux hosts (Fedora/RHEL)
+    environment:
+      QE_MODEL: /app/models/Qwen4-35B-A3B-KF4-DenseINT8-QEngine
+      QE_GPUS: "${QE_GPUS:-0,1}"   # GPU ids to use; empty: every GPU in the container
+      QE_EXTRA_ARGS: "${QE_EXTRA_ARGS:---vision 1}"   # server flags, e.g. --vision 1
+    ports:
+      - "${QE_HOST_PORT:-127.0.0.1:8080}:8080"   # API; the server has no API keys, so 127.0.0.1 by default
+      - "127.0.0.1:${QE_METRICS_HOST_PORT:-9393}:9393"   # monitoring dashboard / metrics
+    volumes:
+      - "${MODELS_DIR:-./models}:/app/models:ro"
+      - qengine-qwen4-35b-a3b-cache:/root/.cache/qengine
+
+volumes:
+  qengine-qwen4-35b-a3b-cache:
