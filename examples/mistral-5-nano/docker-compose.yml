@@ -4,7 +4,7 @@
 # Override the defaults with a .env file: cp .env.example .env
 services:
   qengine:
-    image: ghcr.io/bpx03/qengine:2.7.2-vision
+    image: ghcr.io/bpx03/qengine:${QENGINE_VERSION:-2.7.2}-vision
     container_name: qengine-mistral-5-nano
     restart: unless-stopped
     env_file:

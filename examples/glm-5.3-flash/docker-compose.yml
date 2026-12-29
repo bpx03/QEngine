@@ -4,7 +4,7 @@
 # Override the defaults with a .env file: cp .env.example .env
 services:
   qengine:
-    image: ghcr.io/bpx03/qengine:2.7.2
+    image: ghcr.io/bpx03/qengine:${QENGINE_VERSION:-2.7.2}
     container_name: qengine-glm-5.3-flash
     restart: unless-stopped
     env_file:

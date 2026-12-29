@@ -24,6 +24,6 @@ docker compose up -d
 curl http://127.0.0.1:8080/v1/models
 ```
 
-Every example mounts the model folder read-only (`${MODELS_DIR:-./models}:/app/models:ro`), uses `gpus: all` with `QE_GPUS` picking the cards, publishes the API on `127.0.0.1:8080` by default (the server has no API keys), and keeps its own `qengine-cache` volume for GEMM tuning. The examples use the published `ghcr.io/bpx03/qengine` image, not a build from this checkout; the root `docker-compose.yml` builds from source instead.
+Every example mounts the model folder read-only (`${MODELS_DIR:-./models}:/app/models:ro`), uses `gpus: all` with `QE_GPUS` picking the cards, publishes the API on `127.0.0.1:8080` by default (the server has no API keys), and keeps its own `qengine-cache` volume for GEMM tuning. The examples use the published `ghcr.io/bpx03/qengine` image, not a build from this checkout; the root `docker-compose.yml` builds from source instead. The image version is the `QENGINE_VERSION` variable in `.env` (default `2.7.2`; vision examples get the matching `-vision` tag automatically).
 
 Model pages with the full settings for each engine: [docs/models/](../../../docs/models/).
