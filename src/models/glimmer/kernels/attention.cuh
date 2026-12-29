@@ -20,6 +20,7 @@
 #include "../attention_plan.h"
 #include "exchange_link.cuh"
 #include "format.cuh"
+#include "kv_rows.cuh"
 
 namespace gl {
 
@@ -50,18 +51,20 @@ struct AttP {
 };
 constexpr int A_W = UTILES, A_LD = 4;                        // warps with rows; in global layers: warps that only load key tiles
 constexpr int A_KEEP = 4;                                    // DEC: row tiles of a block that wait for stage 3: a plan has at most so many splits a block
-template <bool GLOB> constexpr int A_TH = (A_W + (GLOB ? A_LD : 0)) * 32;   // threads of a block
+template <bool LOADS> constexpr int A_TH = (A_W + (LOADS ? A_LD : 0)) * 32;   // threads of a block; LOADS: with warps that only load key tiles (4-bit tiles read as INT8)
 constexpr int A_S = 4, A_LA = 2, A_JG = 4, A_NAP = 200;   // slots, tiles a warp fills ahead, groups of 8 keys scored at once; ns between two questions of a loading warp (50 to 500: the same time)
 struct Yes { static constexpr bool value = true; };
 struct No { static constexpr bool value = false; };
 constexpr int A_Q = A_S * T8_B, A_BAR = A_Q + UROWS * HD, A_MQ = A_BAR + 2 * A_S * 8, A_LO = A_MQ + 16;   // A_LO (global layers): {L, off} of a lane between two tiles
-template <bool GLOB> constexpr int A_SMEM = A_LO + (GLOB ? UROWS * 32 : 0);   // of a block
+template <bool LOADS> constexpr int A_SMEM = A_LO + (LOADS ? UROWS * 32 : 0);   // of a block
 static_assert(A_SMEM<true> <= 101376, "shared memory of an SM");
+template <int F> constexpr bool F_LOADS = KV_FORM[F].bits == 4 && !KV_FORM[F].wide;   // a format whose tiles are widened to INT8 by the loading warps
+constexpr int W_QB = 4096, W_Q0 = T16_B, W_SMEM = A_SMEM<true>;   // the wide formats (attention_wide.cuh): bytes of a row tile of Q, their place behind the one slot; shared memory (stage 2 needs more than stage 1)
+static_assert(W_Q0 + A_W * W_QB <= W_SMEM);
+template <int F> constexpr int F_TH = A_TH<F_LOADS<F>>;      // threads and shared memory of a kernel by the format of its keys
+template <int F> constexpr int F_SMEM = KV_FORM[F].wide ? W_SMEM : A_SMEM<F_LOADS<F>>;
 constexpr float A_LOG = 0.08838834764831845f * 1.4426950408889634f;   // log2(e) / sqrt(128)
 
-// pairs of fp16 values in a register
-DI uint32_t hu(__half2 v) { return *reinterpret_cast<const uint32_t*>(&v); }
-DI __half2 uh(uint32_t v) { return *reinterpret_cast<const __half2*>(&v); }
 #ifndef GL_ON_HOST
 DI void mma_u8(uint32_t (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
@@ -114,20 +117,22 @@ DI void grid_barrier(unsigned* s, int grid) {                // counts arrivals;
 #endif
 DI __half2 dup(float x) { return __float2half2_rn(x); }
 DI float hmaxf(__half2 v) { const float2 f = __half22float2(v); return fmaxf(f.x, f.y); }
-template <int N> DI float shmax(float v, int from = 1) { for (int o = from; o < N; o <<= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o)); return v; }
-template <int N> DI float shadd(float v) { for (int o = 1; o < N; o <<= 1) v += __shfl_xor_sync(0xffffffffu, v, o); return v; }
-DI float up5(float m) {                                      // rounded up to 5 significant bits: a product with MAGIC is exact
-    return __uint_as_float((__float_as_uint(fmaxf(m, 1e-30f)) + 0x0007ffffu) & 0xfff80000u);
+// A window tile in the pool, by the conversation's table of ring pages; a global one, by its page; tile i of a tail in private copy `copy` (from 1)
+template <int F = KV_I8> DI char* ring_tile(uint64_t win, const AttP& a, int kv, int tile) {
+    constexpr KvForm f = KV_FORM[F];
+    const uint32_t* const rt = reinterpret_cast<const uint32_t*>(win);
+    if (f.layers == 1 && f.tiles == RING_TILES) return a.pool + rt[a.layer * a.nkv + a.kv0 + kv] * PAGE_B + (size_t)(tile & (RING_TILES - 1)) * f.tile_b;
+    const int r = a.layer * a.nkv + a.kv0 + kv;
+    return a.pool + rt[ring_page(f, r, tile)] * PAGE_B + ring_byte(f, r, tile);
 }
-DI float half_r(float x) { return __half2float(__float2half_rn(x)); }
-constexpr int T8_K = 16384, T8_V = 16896;                 // the scales in a tile T8
-DI __half v_scale(float s) { return __float2half_rn(s * 256.f); }
-DI char* t8_at(uint64_t win, const AttP& a, int kv, int tile) { return a.pool + reinterpret_cast<const uint32_t*>(win)[a.layer * a.nkv + a.kv0 + kv] * PAGE_B + (size_t)(tile & (RING_TILES - 1)) * T8_B; }
-// tile i of a tail in private copy `copy` (from 1)
-template <bool GLOB> DI char* tail_at(const AttP& a, int layer, int copy, int kv, int i) {
-    return a.tail + (size_t)((copy - 1) * a.d.nk + kv) * TAIL_KV_B + (GLOB ? (size_t)TAIL_TILES * WINDOW_LAYERS * T8_B + (size_t)(layer * TAIL_TILES + i) * T4_B : (size_t)(layer * TAIL_TILES + i) * T8_B);
+template <int F = KV_K4> DI char* page_tile(uint32_t page, const AttP& a, int tile) { return a.pool + page * PAGE_B + ((size_t)a.layer * PAGE_TILES + (tile & (PAGE_TILES - 1))) * KV_FORM[F].tile_b; }
+template <bool GLOB, int F = GLOB ? KV_K4 : KV_I8> DI char* tail_at(const AttP& a, int layer, int copy, int kv, int i) {
+    constexpr bool WIDE = KV_FORM[F].wide;
+    return a.tail + (size_t)((copy - 1) * a.d.nk + kv) * tail_bytes(WIDE) + (GLOB ? (size_t)TAIL_TILES * WINDOW_LAYERS * tail_place(WIDE) + (size_t)(layer * TAIL_TILES + i) * T4_B : (size_t)(layer * TAIL_TILES + i) * tail_place(WIDE));
 }
-DI char* t4_at(uint32_t page, const AttP& a, int tile) { return a.pool + page * PAGE_B + ((size_t)a.layer * PAGE_TILES + (tile & (PAGE_TILES - 1))) * T4_B; }
+
+// The wide formats: word of the values dim, dim + 1 of row rr in a row tile of Q: register `half of 16 dims, rows 0-7 / 8-15` of lane 4 (rr & 7) + t, for 8 steps of 16 dims
+GL_HD constexpr int wide_q_at(int rr, int dim) { return ((dim >> 4) * 4 + (dim >> 3 & 1) * 2 + (rr >> 3)) * 32 + (rr & 7) * 4 + (dim >> 1 & 3); }
 
 // The page of a key tile: of a conversation, by K/V head of the model; of the copies that fronts are made from, by page, the two heads side by side
 template <int KEYS> DI const uint32_t* page_of(const AttP& a, const AttSeg* s, int tile) {
@@ -142,7 +147,7 @@ DI void rope_turn(float (&f)[4], float x0, float x1, float y0, float y1, const f
     f[0] = fmaf(x0, c.x, -(y0 * c.y)), f[1] = fmaf(x1, c.z, -(y1 * c.w)), f[2] = fmaf(y0, c.x, x0 * c.y), f[3] = fmaf(y1, c.z, x1 * c.w);
 }
 // ---- stage 0. A warp takes a head's 128 values: lane i dims 2 i, 2 i + 1, 64 + 2 i, 65 + 2 i
-template <bool GLOB, int KEYS = KEYS_ALL> DI void att_prep(const AttP& a, int T, int again) {   // again: K and V rows stored once more (AttP::twice)
+template <bool GLOB, int KEYS, int F> DI void att_prep(const AttP& a, int T, int again) {   // again: K and V rows stored once more (AttP::twice)
     constexpr bool ONLYQ = KEYS == KEYS_FRONT;               // rows of q, nothing is stored
     const int lane = threadIdx.x & 31, nq = a.d.nq, nk = a.d.nk, per = ONLYQ ? nq : nq + 2 * nk, d0 = 2 * lane;
     const int G = d0 >> 5, b = (d0 >> 4) & 1, t = (d0 >> 2) & 3, e = d0 & 3;
@@ -181,6 +186,11 @@ template <bool GLOB, int KEYS = KEYS_ALL> DI void att_prep(const AttP& a, int T,
         if (isq) {                                           // the A fragment of row rr of its tile
             const int nh = a.d.nh, kv = hr / nh, row = k.idx * nh + hr % nh, rr = row & 15;
             const size_t tile = (size_t)kv * a.qcap + k.rt + (row >> 4);
+            if (KV_FORM[F].wide) {
+                uint32_t* const w = reinterpret_cast<uint32_t*>(a.q8 + tile * W_QB);
+                w[wide_q_at(rr, d0)] = hu(fp16_pair(f[0], f[1])), w[wide_q_at(rr, d0 + 64)] = hu(fp16_pair(f[2], f[3]));
+                continue;
+            }
             const float s = fmaxf(am, 1e-30f) * (1.f / 127.f), inv = 1.f / s;
             uint16_t* o = reinterpret_cast<uint16_t*>(a.q8 + tile * 2048 + G * 512 + ((rr & 7) * 4 + t) * 16 + (b * 2 + (rr >> 3)) * 4 + e);
             o[0] = (uint16_t)bytes4(a8(f[0], inv), a8(f[1], inv), 0, 0), o[512] = (uint16_t)bytes4(a8(f[2], inv), a8(f[3], inv), 0, 0);
@@ -188,104 +198,7 @@ template <bool GLOB, int KEYS = KEYS_ALL> DI void att_prep(const AttP& a, int T,
             continue;
         }
         const int kv = (hr - nq) % nk, key = k.pos & (KT - 1), kt = k.pos / KT;
-        if (!GLOB) {
-            const float s = up5(fmaxf(am * (1.f / 127.f), isv ? 0x1p-14f : 0.f)), inv = 1.f / s;
-            char* o = tail ? tail_at<false>(a, a.layer, tail & 255, kv, kt - (tail >> 8)) : t8_at(k.win, a, kv, kt);
-            const int c0 = a8(f[0], inv), c1 = a8(f[1], inv), c2 = a8(f[2], inv), c3 = a8(f[3], inv);
-            if (!isv) {
-                char* w = o + key * HD + t * 16 + (G & 1) * 8 + b * 4 + e;   // G = 0, 1; the second pair of values: G + 2
-                *reinterpret_cast<uint16_t*>(w + (key & 1) * 64) = (uint16_t)bytes4(c0, c1, 0, 0);
-                *reinterpret_cast<uint16_t*>(w + (~key & 1) * 64) = (uint16_t)bytes4(c2, c3, 0, 0);
-            } else {
-                char* w = o + 8192 + (d0 * 4 + ((key >> 1) & 3)) * 16 + (key >> 4) * 4 + ((key >> 3) & 1) * 2 + (key & 1);
-                w[0] = (char)c0, w[64] = (char)c1, w[4096] = (char)c2, w[4096 + 64] = (char)c3;
-            }
-            if (lane == 0) {
-                if (isv) reinterpret_cast<__half*>(o + T8_V)[rec_at(key)] = v_scale(s);
-                else reinterpret_cast<float2*>(o + T8_K)[key] = make_float2(s, -MAGIC * s);
-            }
-            continue;
-        }
-        // the published 4-bit format: groups of 32 dims = lanes 0..15 / 16..31, two groups per lane
-        float s[2], of[2], big = 0.f;
-        uint32_t w[2];
-#pragma unroll
-        for (int i = 0; i < 2; i++) {
-            const float u = f[2 * i], v = f[2 * i + 1], hi = shmax<16>(fmaxf(u, v)), lo = -shmax<16>(-fminf(u, v));
-            const float span = hi - lo > 0.f ? hi - lo : fabsf(hi);
-            s[i] = half_r(fmaxf(__fdiv_rn(span, 15.f), 0x1p-24f)), of[i] = half_r(__fdiv_rn(lo, s[i]));
-            const int cu = max(0, min(15, __float2int_rn(__fdiv_rn(u, s[i]) - of[i]))), cv = max(0, min(15, __float2int_rn(__fdiv_rn(v, s[i]) - of[i])));
-            w[i] = cu | cv << 8;
-            big = fmaxf(big, fmaxf(fabsf(of[i] * s[i]), fabsf((of[i] + 15.f) * s[i])));
-        }
-        const float S = up5(fmaxf(shmax<32>(big, 16) * (1.f / 127.f), isv ? 0x1p-14f : 0.f));
-        char* o = tail ? tail_at<true>(a, a.layer, tail & 255, kv, kt - (tail >> 8)) : t4_at(k.page[kv], a, kt);
-#pragma unroll
-        for (int i = 0; i < 2; i++) {
-            const uint32_t both = w[i] | __shfl_xor_sync(0xffffffffu, w[i], 8) << 4;
-            const int grp = G + 2 * i;
-            if (!b) *reinterpret_cast<uint16_t*>(o + isv * 4096 + key * 64 + t * 16 + grp * 4 + e) = (uint16_t)both;
-            if ((lane & 15) == 0) {
-                const float z = 256.f / S;
-                const uint32_t m = __float2int_rn(s[i] * z), c = __float2int_rn(of[i] * s[i] * z) + 128, sb = (__float_as_uint(S) >> 19) >> (3 * grp) & 7;
-                reinterpret_cast<uint32_t*>(o + 8192 + isv * 1024)[key * 4 + grp] = m | sb << 13 | c << 16;
-            }
-        }
-    }
-}
-
-// ---- 4-bit to INT8, 16 shares of 32 lanes per tile. Shares 0..7 (u < 256): K of key u >> 2, word t; 8..15: V of 4 keys x 8 dims
-struct Raw { uint4 a, b, c; };
-// V of a widened tile lies as in T8, but the 16-byte places of a line of 128 bytes are swapped, by dims that differ between the lanes of a store: a lane
-// stores one word of a place, so the 32 lanes of a store met in 2 of the 32 banks. Now each has a bank of its own, and a fragment still is four whole lines.
-// quad: d * 4 + t of the keys, or fragment * 32 + lane
-GL_HD constexpr int v_place(int quad) { return quad ^ ((quad >> 4 & 1) | (quad >> 7 & 3) << 1); }
-// The same for a V fragment n of a lane, in bytes: one of four bases, then a constant step. (v_place at every fragment is four dependent instructions in front of its load)
-GL_HD constexpr int v_base(int n, int lane) { return (lane ^ (lane >> 4 & 1)) * 16 ^ (n >> 2) << 5; }
-constexpr bool v_bases_right() { for (int n = 0; n < 16; n++) for (int l = 0; l < 32; l++) if (v_place(n * 32 + l) * 16 != v_base(n, l) + n * 512) return false; return true; }
-static_assert(v_bases_right(), "v_base");
-struct VShare { int q, tk, t, G; };                           // word of a place, t of the keys, t and group of the dims
-GL_HD constexpr VShare v_share(int u) { return {u & 3, u >> 5 & 3, (u >> 2 & 1) | (u >> 7 & 1) << 1, u >> 3 & 3}; }
-DI Raw t4_load_k(const char* g, int u) {
-    return {ld_stream(reinterpret_cast<const uint4*>(g) + u), ld_stream(reinterpret_cast<const uint4*>(g + 8192) + (u >> 2)), ld_stream(reinterpret_cast<const uint4*>(g + 9216) + (u >> 2))};
-}
-DI Raw t4_load_v(const char* g, int u) {
-    const VShare s = v_share(u);
-    const int k0 = s.q * 16 + s.tk * 2, c = s.t * 4 + s.G;    // keys k0 + {0, 1, 8, 9}
-    const uint32_t *w = reinterpret_cast<const uint32_t*>(g + 4096) + k0 * 16 + c, *r = reinterpret_cast<const uint32_t*>(g + 9216) + k0 * 4 + (c & 3);
-    return {make_uint4(w[0], w[16], w[128], w[144]), make_uint4(r[0], r[4], r[32], r[36]), make_uint4(0, 0, 0, 0)};
-}
-DI void widen(uint32_t w, uint32_t r, uint32_t (&o)[4]) {    // 8 codes -> INT8 in the high bytes of 16-bit halves: (e0, e2), (e1, e3) of the low nibbles, then of the high ones
-    const uint32_t m = r & 0x1fffu, c = (uint32_t)((int)r >> 16) * 0x10001u;
-    o[0] = (w & 0x000f000fu) * m + c, o[1] = (w >> 8 & 0x000f000fu) * m + c, o[2] = (w >> 4 & 0x000f000fu) * m + c, o[3] = (w >> 12 & 0x000f000fu) * m + c;
-}
-DI float rec_scale(uint4 r) {
-    const uint32_t s = (r.x >> 13 & 7) | (r.y >> 13 & 7) << 3 | (r.z >> 13 & 7) << 6 | (r.w >> 13 & 7) << 9;
-    return __uint_as_float(s << 19);
-}
-DI void t4_store_k(const Raw& v, char* sm, char* sk, char* sv, int u) {   // to K, its scales, the V scales of a tile
-    const int key = u >> 2, t = u & 3;
-    const uint32_t w[4] = {v.a.x, v.a.y, v.a.z, v.a.w}, r[4] = {v.b.x, v.b.y, v.b.z, v.b.w};
-#pragma unroll
-    for (int h = 0; h < 2; h++) {
-        uint32_t p[4], q[4];
-        widen(w[2 * h], r[2 * h], p), widen(w[2 * h + 1], r[2 * h + 1], q);
-        *reinterpret_cast<uint4*>(sm + key * HD + (h ^ (key & 1)) * 64 + t * 16) =
-            make_uint4(__byte_perm(p[0], p[1], 0x7351), __byte_perm(p[2], p[3], 0x7351), __byte_perm(q[0], q[1], 0x7351), __byte_perm(q[2], q[3], 0x7351));
-    }
-    if (t == 0) { const float s = rec_scale(v.b); reinterpret_cast<float2*>(sk)[key] = make_float2(s, -MAGIC * s); }
-    if (t == 1) reinterpret_cast<__half*>(sv)[rec_at(key)] = v_scale(rec_scale(v.c));
-}
-DI void t4_store_v(const Raw& v, char* sm, int u) {           // to V of a tile
-    const auto [q, tk, t, G] = v_share(u);
-    uint32_t p[4][4];
-    widen(v.a.x, v.b.x, p[0]), widen(v.a.y, v.b.y, p[1]), widen(v.a.z, v.b.z, p[2]), widen(v.a.w, v.b.w, p[3]);
-#pragma unroll
-    for (int i = 0; i < 4; i++) {                            // i & 1: dims e, e + 2 for e = i & 1; i >> 1: + 16
-        const uint32_t lo = __byte_perm(p[0][i], p[1][i], 0x7351), hi = __byte_perm(p[2][i], p[3][i], 0x7351);   // dim e of two keys, dim e + 2 of both
-        const int d = 32 * G + 16 * (i >> 1) + 4 * t + (i & 1);
-        uint32_t* o = reinterpret_cast<uint32_t*>(sm + v_place(d * 4 + tk) * 16 + q * 4);   // (dim d + 2: the next line, the same place)
-        o[0] = __byte_perm(lo, hi, 0x5410), o[32] = __byte_perm(lo, hi, 0x7632);
+        kv_pack<F>([&] { return tail ? tail_at<GLOB, F>(a, a.layer, tail & 255, kv, kt - (tail >> 8)) : GLOB ? page_tile<F>(k.page[kv], a, kt) : ring_tile<F>(k.win, a, kv, kt); }, isv, key, f, am, {lane, d0, G, b, t, e});
     }
 }
 
@@ -309,32 +222,37 @@ DI uint32_t gated(uint32_t v, uint32_t g, bool gate, float& am) {   // fp16 pair
     return *reinterpret_cast<const uint32_t*>(&y);
 }
 
+struct WideRows { int tile, nh, at, last; float qscale; };   // key tile; query heads of a K/V head; position of the warp's first row; AttSeg::last; A_LOG x the model's scale of Q
+template <bool GLOB> DI void wide_tile(const char* slot, const char* q, const WideRows& r, float (&M)[2], float (&L)[2], float (&o)[16][4]);   // attention_wide.cuh
+
 // GIN: the gates come from another card, 1: in the order of the threads, 2: of the tiles (AttP). A form of its own: the code costs long chunks 1.5 % even where it is skipped
 // KEYS (global, not DEC): KEYS_FRONT computes the fronts of both K/V heads for other cards, KEYS_REST goes on from those of its head
-template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void __launch_bounds__(A_TH<GLOB>, 1) k_attention(const __grid_constant__ AttP a) {
+template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL, int F = GLOB ? KV_K4 : KV_I8> __global__ void __launch_bounds__(F_TH<F>, 1) k_attention(const __grid_constant__ AttP a) {
     extern __shared__ __align__(128) char sm[];
+    constexpr KvForm FORM = KV_FORM[F];
+    constexpr bool LOADS = F_LOADS<F>, WIDE = FORM.wide;   // (default formats: LOADS = GLOB)
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, grid = gridDim.x;
     const int s0 = a.off[blockIdx.x], s1 = a.off[blockIdx.x + 1], nsplit = a.off[grid + 1], T = a.off[grid + 2];
-    att_prep<GLOB, KEYS>(a, T, KEYS == KEYS_FRONT ? 0 : a.off[grid + 3]);
+    att_prep<GLOB, KEYS, F>(a, T, KEYS == KEYS_FRONT ? 0 : a.off[grid + 3]);
     const unsigned sb = sma(sm), bar = sb + A_BAR;            // barriers full[4], empty[4]
     if (tid == 0) *reinterpret_cast<uint4*>(sm + A_MQ) = make_uint4(MAGIC_BITS, MAGIC_BITS, MAGIC_BITS, MAGIC_BITS);   // start of the integer sums
     if (tid == 0)
         for (int i = 0; i < A_S; i++) {
-            bar_init(bar + i * 8, GLOB ? A_LD : A_TH<false>);
+            bar_init(bar + i * 8, LOADS ? A_LD : A_TH<false>);
             bar_init(bar + (A_S + i) * 8, A_W);
         }
     // the first entries of the work lists into L1 while the other blocks finish: behind the barrier every round trip counts
-    if (s0 < s1) { const AttSeg* e = a.seg + s0; touch(e), touch(e + 1); if (GLOB) touch(page_of<KEYS>(a, e, e->a)); else touch(reinterpret_cast<const uint32_t*>(e->win) + a.layer * a.nkv); }
+    if (s0 < s1) { const AttSeg* e = a.seg + s0; touch(e), touch(e + 1); if (GLOB) touch(page_of<KEYS>(a, e, e->a)); else touch(reinterpret_cast<const uint32_t*>(e->win) + (F == KV_I8 ? a.layer * a.nkv : ring_page(FORM, a.layer * a.nkv + a.kv0 + e->kv, e->a))); }
     if (blockIdx.x < nsplit) touch(a.split + blockIdx.x);
     grid_barrier(a.sync, grid);
 
     // ---- stage 1
     auto key_tile = [&](const AttSeg* s, int tile) {
         const int copy = -1 - s->last, i = tile - s->pos / KT;
-        if (copy > 0 && i >= 0) return tail_at<GLOB>(a, a.layer, copy, s->kv, i);
-        return GLOB ? t4_at(*page_of<KEYS>(a, s, tile), a, tile) : t8_at(s->win, a, s->kv, tile);
+        if (copy > 0 && i >= 0) return tail_at<GLOB, F>(a, a.layer, copy, s->kv, i);
+        return GLOB ? page_tile<F>(*page_of<KEYS>(a, s, tile), a, tile) : ring_tile<F>(s->win, a, s->kv, tile);
     };
-    if (GLOB && warp >= A_W)                                 // the loading warps: four of the 16 shares of every tile in the block's list, two of K and two of V
+    if (LOADS && warp >= A_W)                                // the loading warps: four of the 16 shares of every tile in the block's list, two of K and two of V
 #pragma unroll 1
         for (int is = s0, fi = 0; is < s1; is++) {
             const AttSeg* const s = a.seg + is;
@@ -342,7 +260,8 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
             const char* src = nullptr;
 #pragma unroll 1
             for (int tile = from; tile < to; tile++, fi++) {
-                src = tile == from || tile == own || !(tile & (PAGE_TILES - 1)) ? key_tile(s, tile) : src + T4_B;
+                // (a window tile of a private copy has a place of tail_place bytes, more than its own: each is asked for. Global ones lie side by side there too)
+                src = tile == from || tile == own || (!GLOB && own >= 0 && tile > own) || !(tile & (PAGE_TILES - 1)) ? key_tile(s, tile) : src + T4_B;
                 const int sl = fi & (A_S - 1), u = (warp - A_W) * 32 + lane;
                 const Raw k0 = t4_load_k(src, u), k1 = t4_load_k(src, u + 128), v0 = t4_load_v(src, u), v1 = t4_load_v(src, u + 128);
                 if (fi >= A_S) bar_wait_asleep(bar + (A_S + sl) * 8, (fi / A_S - 1) & 1);   // every warp has read what the slot held
@@ -351,10 +270,10 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
                 bar_arrive(bar + sl * 8);
             }
         }
-    // window layers: every thread copies its bytes of the next tile. The place in the stream of tiles; it runs A_LA tiles ahead of the warp's own (ci)
+    // INT8 tiles: every thread copies its bytes of the next tile. The place in the stream of tiles; it runs A_LA tiles ahead of the warp's own (ci)
     int fs = s0, ft = s0 < s1 ? a.seg[s0].a : 0, ci = 0;
     auto fill = [&](int fi) {
-        if (GLOB || fs == s1) return;
+        if (LOADS || WIDE || fs == s1) return;
         const int sl = fi & (A_S - 1), rnd = fi / A_S;
         const AttSeg* s = a.seg + fs;
         if (rnd) bar_wait(bar + (A_S + sl) * 8, (rnd - 1) & 1);
@@ -376,12 +295,12 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
     float M[2], L[2], off[2], o[16][4];                  // the sum
     auto zero = [&] {
         M[0] = M[1] = -1e37f, L[0] = L[1] = off[0] = off[1] = 0.f;
-        if (GLOB) reinterpret_cast<float4*>(sm + A_LO)[tid] = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (LOADS) reinterpret_cast<float4*>(sm + A_LO)[tid] = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
         for (int n = 0; n < 16; n++) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
     };
 #pragma unroll 1
-    for (int is = GLOB && warp >= A_W ? s1 : s0; is < s1; is++) {
+    for (int is = LOADS && warp >= A_W ? s1 : s0; is < s1; is++) {
         const AttSeg* const sg = a.seg + is;
         const bool on = warp >= sg->w0 && warp < sg->w1 && warp * 16 < sg->nrow;
         if (!(sg->fold & GOES_ON)) part = sg->part, FM[0] = FM[1] = -1e37f, FL[0] = FL[1] = 0.f, zero();
@@ -390,10 +309,14 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
             at = a.tok[sg->tok + (sg->row0 + warp * 16) / nh].pos;
             span = ((sg->last >= 0 ? sg->last : at) + 1) / KT | (GLOB ? 0 : (max(0, at + 15 / nh - WINDOW + 1) + KT - 1) / KT) << 16;
             const size_t qt = (size_t)sg->kv * a.qcap + sg->rt + warp;
-            const uint4* q = reinterpret_cast<const uint4*>(a.q8 + qt * 2048) + lane;
+            const uint4* q = reinterpret_cast<const uint4*>(a.q8 + qt * (WIDE ? W_QB : 2048)) + lane;
+            if (WIDE)
+#pragma unroll
+                for (int i = 0; i < W_QB / 512; i++) reinterpret_cast<uint4*>(sm + W_Q0 + warp * W_QB)[i * 32 + lane] = __ldcg(q + i * 32);
+            else
 #pragma unroll
             for (int i = 0; i < 4; i++) const_cast<uint4*>(qp)[i * 32] = __ldcg(q + i * 32);
-            sq[0] = dup(__ldcg(a.qs + qt * 16 + g)), sq[1] = dup(__ldcg(a.qs + qt * 16 + g + 8));
+            if (!WIDE) sq[0] = dup(__ldcg(a.qs + qt * 16 + g)), sq[1] = dup(__ldcg(a.qs + qt * 16 + g + 8));
         }
         int tile = sg->a;
         uint32_t* const fv = reinterpret_cast<uint32_t*>(a.fold + (size_t)blockIdx.x * PART_B + PART_O + warp * 4096) + lane;
@@ -404,8 +327,17 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
             const int end = min(goal(tile), sg->b);
             uint32_t old[16][2];
             unsigned run = (unsigned)tile | (unsigned)(end - tile) << 16;   // global layers: this tile, and how many are left, in one register (a bound of its own is spilled: 100 cycles a tile)
+            auto wide_step = [&] {                       // the wide formats: one slot, filled by all warps, read by all, in turn
+                if constexpr (WIDE) {
+                    __syncthreads();
+                    wide_load<F>(key_tile(sg, tile), sm, tid, F_TH<F>);
+                    __syncthreads();
+                    if (on) wide_tile<GLOB>(sm, sm + W_Q0 + warp * W_QB, WideRows{tile, a.d.nh, at, sg->last, a.qscale}, M, L, o);
+                    tile++;
+                }
+            };
             auto tile_step = [&](auto early) {           // early: the last tile of a segment, whose folded values are asked for beside its P x V
-                const int now = GLOB ? (int)(run & 0xffffu) : tile;
+                const int now = LOADS ? (int)(run & 0xffffu) : tile;
                 const char* sl = sm + (ci & (A_S - 1)) * T8_B;
                 bar_wait(bar + (ci & (A_S - 1)) * 8, (ci / A_S) & 1);
                 if (on) {
@@ -452,7 +384,7 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
                     if (GLOB || all)                         // (a V scale is 2^-14 x 256 at least: the bound is for a tile without a visible key)
                         sv = fmaxf(sv, hmaxf(__hmax2(__hmax2(__hmax2(uh(vz[0]), uh(vz[1])), __hmax2(uh(vz[2]), uh(vz[3]))), __hmax2(__hmax2(uh(vz[4]), uh(vz[5])), __hmax2(uh(vz[6]), uh(vz[7]))))));
                     else {                               // keys that a row must not see; the V scale counts visible keys only
-                        const int nh = a.d.nh, r0 = at + g / nh, r1 = at + (g + 8) / nh, d0 = tile * KT + 2 * t;
+                        const int nh = a.d.nh, r0 = at + g / nh, r1 = at + (g + 8) / nh, d0 = now * KT + 2 * t;
                         const int p[2] = {d0 - r0, d0 - r1};     // first key of the lane minus the row's position
                         const int ah[2] = {sg->last < 0 ? 0 : sg->last - r0, sg->last < 0 ? 0 : sg->last - r1};   // how far ahead it may look
 #pragma unroll
@@ -516,7 +448,7 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
                     float f[2], al[2];
                     bool move = false;
                     float4* const lo = reinterpret_cast<float4*>(sm + A_LO) + tid;   // global layers: these four are in the way of the scores, and wait in shared memory
-                    if (GLOB) { const float4 x = *lo; L[0] = x.x, L[1] = x.y, off[0] = x.z, off[1] = x.w; }
+                    if (LOADS) { const float4 x = *lo; L[0] = x.x, L[1] = x.y, off[0] = x.z, off[1] = x.w; }
 #pragma unroll
                     for (int r = 0; r < 2; r++) {
                         const float m = fmaxf(M[r], ref[r]), be = ex2(ref[r] - m);
@@ -532,14 +464,14 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
                         off[0] = off[1] = 0.f;
                     }
                     const uint4 mq = lds4(sb + A_MQ);
-                    constexpr int G = GLOB ? 2 : 1;          // fragments at a time
+                    constexpr int G = LOADS ? 2 : 1;          // fragments at a time
 #pragma unroll
                     for (int n = 0; n < 16; n += G) {
                         uint4 v[G];
                         uint32_t c[G][4];
 #pragma unroll
-                        for (int i = 0; i < G; i++) v[i] = *reinterpret_cast<const uint4*>(sl + 8192 + (GLOB ? v_base(n, lane) : lane * 16) + (n + i) * 512);
-                        if (GLOB && n + G == 16) bar_arrive_flat(bar + (A_S + (ci & (A_S - 1))) * 8);   // the slot has been read: room for the next tile
+                        for (int i = 0; i < G; i++) v[i] = *reinterpret_cast<const uint4*>(sl + 8192 + (LOADS ? v_base(n, lane) : lane * 16) + (n + i) * 512);
+                        if (LOADS && n + G == 16) bar_arrive_flat(bar + (A_S + (ci & (A_S - 1))) * 8);   // the slot has been read: room for the next tile
 #pragma unroll
                         for (int i = 0; i < G; i++) mma_u8_0(c[i], P[0], v[i].x, v[i].y, mq);
 #pragma unroll
@@ -550,20 +482,20 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
                             for (int e = 0; e < 4; e++) o[n + i][e] = fmaf(__uint_as_float(c[i][e]), f[e >> 1], o[n + i][e]);
                     }
                     off[0] = fmaf(MAGIC, f[0], off[0]), off[1] = fmaf(MAGIC, f[1], off[1]);
-                    if (GLOB) *lo = make_float4(L[0], L[1], off[0], off[1]);
+                    if (LOADS) *lo = make_float4(L[0], L[1], off[0], off[1]);
                 }
-                if (!GLOB || !on) bar_arrive(bar + (A_S + (ci & (A_S - 1))) * 8);
+                if (!LOADS || !on) bar_arrive(bar + (A_S + (ci & (A_S - 1))) * 8);
                 fill(ci + A_LA);
-                if (GLOB) run -= 0xffffu; else tile++;
+                if (LOADS) run -= 0xffffu; else tile++;
                 ci++;
             };
             const bool again = (sg->fold & 1) && (tile / sg->st) * sg->st > sg->t0;   // there are folded values
-            constexpr bool EARLY = !DEC && !GLOB;        // (a second copy of the loop's body: too much code for the global kernel, whose segments are long)
+            constexpr bool EARLY = !DEC && F == KV_I8;        // (a second copy of the loop's body: too much code for the global kernel, whose segments are long)
             const bool ask = EARLY && again && sg->b == sg->t1 && !(sg->fold & (GOES_ON | SAME_TILE));
 #pragma unroll 1
-            while (GLOB ? run > 0xffffu : tile < end - ask) tile_step(No());
-            if (GLOB) tile = (int)(run & 0xffffu);
-            if (EARLY && ask) tile_step(Yes());
+            while (LOADS ? run > 0xffffu : tile < end - ask) if constexpr (WIDE) wide_step(); else tile_step(No());
+            if (LOADS) tile = (int)(run & 0xffffu);
+            if constexpr (EARLY) if (ask) tile_step(Yes());
             if (tile < goal(tile - 1) || (sg->fold & SAME_TILE)) break;   // the next entry goes on with it
             if (warp * 16 >= sg->nrow) continue;
             // ---- end of the segment (or half): its mean in fp16, then folded, or left as a part. All that this needs is worked out here, and both folds
@@ -575,7 +507,7 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
                 if (tile <= base + half) hold = !last, open = last && tile == base + half && (sg->fold & 2);
                 else second = sg->t0 < base + half;
             }
-            if (GLOB) { const float4 x = reinterpret_cast<const float4*>(sm + A_LO)[tid]; L[0] = x.x, L[1] = x.y, off[0] = x.z, off[1] = x.w; }
+            if (LOADS) { const float4 x = reinterpret_cast<const float4*>(sm + A_LO)[tid]; L[0] = x.x, L[1] = x.y, off[0] = x.z, off[1] = x.w; }
             uint32_t v[16][2];
 #pragma unroll
             for (int r = 0; r < 2; r++) {
@@ -648,7 +580,7 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
     // ---- stage 2: a block takes a row tile of a split unit, each of its first 8 warps 2 x 8 dims (n = 2 warp, + 1) of its 16 rows
     constexpr int KEEP = A_KEEP;
     uint32_t kept[KEEP][2][2];
-    float* rowmax = reinterpret_cast<float*>(sm + A_SMEM<GLOB> - 1024);   // [warp][16]
+    float* rowmax = reinterpret_cast<float*>(sm + F_SMEM<F> - 1024);   // [warp][16]
 #pragma unroll 1
     for (int it = blockIdx.x, k = 0; it < nsplit; it += grid, k++) {
         const AttSplit s = a.split[it];
@@ -664,7 +596,7 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
 #pragma unroll
             for (int i = 0; i < 2; i++) if (i < s.front) fx[i] = ld4v(fr + i * a.front_half + tid * 16), fy[i] = ld4v(fr + i * a.front_half + 4096 + g * 16);
         constexpr int SLOT = 4096 + 128, AHEAD = 21;          // bytes of a part: values, then {max, weight} of 16 rows
-        static_assert(AHEAD * SLOT <= A_SMEM<GLOB> - 1024, "the rows' largest values lie behind the staged parts");
+        static_assert(AHEAD * SLOT <= F_SMEM<F> - 1024, "the rows' largest values lie behind the staged parts");
         uint32_t gt[2][2] = {};                               // the gate's rows, asked for together with the parts
         if (warp < 8)
 #pragma unroll
@@ -820,8 +752,10 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
 }
 
 #ifndef GL_ON_HOST
-// The launch of a form of it on a card's SMs (attention.cu, compiled with an option of its own)
-void att_launch(cudaStream_t st, int dev, int sms, const AttP& a, bool global, bool dec, int keys);
+// The launch of a form of it on a card's SMs (attention.cu, compiled with an option of its own). format: of the keys, KvFormat; those that are not the default's: attention_small.cu, attention_wide.cu
+void att_launch(cudaStream_t st, int dev, int sms, const AttP& a, bool global, bool dec, int keys, int format);
+void att_launch_small(cudaStream_t st, int dev, int sms, const AttP& a, bool dec);
+void att_launch_wide(cudaStream_t st, int dev, int sms, const AttP& a, bool global, bool dec, int keys);
 #endif
 
 }  // namespace gl

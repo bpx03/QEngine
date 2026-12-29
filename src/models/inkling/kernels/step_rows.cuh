@@ -309,7 +309,8 @@ struct A_qkv1R {
     float* vh;
     const int* sko = nullptr;   // [ink-srv-pool] K / V offset of a slot in HD-rows (null: slot x NKV x cap)
 };
-__global__ void __launch_bounds__(128) k_qkv1R(const __grid_constant__ A_qkv1R A_) {
+template <class F>   // (as b_qkv1)
+__device__ __forceinline__ void b_qkv1R(const A_qkv1R& A_, uint8_t* Sc) {
     const A_qkv1& a = A_.a;
     __shared__ float red[8];
     const int b = blockIdx.x, i = threadIdx.x, j = blockIdx.y;
@@ -325,7 +326,11 @@ __global__ void __launch_bounds__(128) k_qkv1R(const __grid_constant__ A_qkv1R A
         __syncthreads();
         const float nrm = sqrtf(red[0] + red[1] + red[2] + red[3]);
         q = q * fminf(QK_CLIP / (nrm + 1e-6f), 1.f);
-        a.Q[(size_t)j * QD + h * HD + i] = q * tau;
+        if constexpr (F::PACKED) {
+            __shared__ float xq[1][HD];
+            a.Q[(size_t)j * QD + h * HD + i] = kv_rotate(q * tau, i, xq);
+        } else
+            a.Q[(size_t)j * QD + h * HD + i] = q * tau;
         if (i < 32) {
             float r = i < DREL ? P[OFF_R + h * DREL + i] * a.rs[h * DREL + i] : 0.f;
             const float rn = sqrtf(warp_sum(r * r));
@@ -361,8 +366,15 @@ __global__ void __launch_bounds__(128) k_qkv1R(const __grid_constant__ A_qkv1R A
     if (isK) o = o * fminf(QK_CLIP / (sqrtf(ssum) + 1e-6f), 1.f);
     else o = o * rsqrtf(ssum / HD + 1e-6f);
     const int slot = a.ring ? pos % a.cap : pos;
-    (isK ? a.Kc : a.Vc)[((A_.sko ? (size_t)A_.sko[sq] : (size_t)sq * NKV * a.cap) + (size_t)h * a.cap + slot) * HD + i] = __float2bfloat16(o);
+    if constexpr (F::PACKED) {
+        __shared__ float xs[1][HD];
+        kv_put<F>(o, i, isK ? a.Kc : a.Vc, Sc, (A_.sko ? (size_t)A_.sko[sq] : (size_t)sq * NKV * a.cap) + (size_t)h * a.cap + slot, !isK, xs);
+    } else
+        (isK ? a.Kc : a.Vc)[((A_.sko ? (size_t)A_.sko[sq] : (size_t)sq * NKV * a.cap) + (size_t)h * a.cap + slot) * HD + i] = __float2bfloat16(o);
 }
+__global__ void __launch_bounds__(128) k_qkv1R(const __grid_constant__ A_qkv1R A_) { b_qkv1R<KvBf16>(A_, nullptr); }
+template <class F>
+__global__ void __launch_bounds__(128) k_qkv1R_f(const __grid_constant__ A_qkv1R A_, uint8_t* Sc) { b_qkv1R<F>(A_, Sc); }
 
 // conv-state commit after a verify step: state = last 3 of [old state, hist rows 0..acc] (in place, ascending)
 struct CommitEnt {

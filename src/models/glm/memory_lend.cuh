@@ -143,7 +143,7 @@ int Engine::mla_page_rows(int rows) const {
 std::vector<char> Engine::mla_mask(int rows) const {
     std::vector<char> m(slot_owner.size(), 0);
     if (!mla_pos || rows <= 0) return m;
-    const size_t kb = (size_t)rows * mla_nl * KVLR * 2, pb = (size_t)(rows / POOL + 1) * mla_nl * ID * 4;
+    const size_t kb = (size_t)rows * mla_nl * kvf.lat_b, pb = (size_t)(rows / POOL + 1) * mla_nl * kvf.key_b;
     for (auto& w : W) {
         const size_t sb = w->sl.bytes, base = w->mla_off;
         auto mark = [&](size_t a, size_t b) {  // bytes [a, b) of the slab

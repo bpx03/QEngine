@@ -3,6 +3,7 @@
 // The text goes in row by row (pf: the first np tokens through the prefill), and every row's pass gets the text's next token. From position np on, n anchors: a chain of `depth` passes
 // with the text's tokens. File: int32 {np, n, depth, H}, then per anchor and pass {draft, probability (fp32), head input fp32 [H]}.
 void Engine::dump_mtp(const std::vector<int>& ids, int np, int n, int depth, bool pf, const std::string& path) {
+    const Shape& sh = m->sh;
     Impl& e = *m;
     MCHECK(e.cfg.mtp && np > 0 && np + n + depth <= (int)ids.size(), "a text of %zu tokens, %d + %d + %d needed", ids.size(), np, n, depth);
     std::ofstream f(path, std::ios::binary);
@@ -26,9 +27,9 @@ void Engine::dump_mtp(const std::vector<int>& ids, int np, int n, int depth, boo
             e.sync_all();
             e.c[0].use();
             std::vector<bf16> h(H);
-            std::vector<float> q(SSS), v(H);
+            std::vector<float> q(sh.SSS), v(H);
             CU(cudaMemcpy(h.data(), e.mx[0].h, H * 2, cudaMemcpyDeviceToHost));
-            CU(cudaMemcpy(q.data(), e.mt[0].sso, SSS * 4, cudaMemcpyDeviceToHost));
+            CU(cudaMemcpy(q.data(), e.mt[0].sso, sh.SSS * 4, cudaMemcpyDeviceToHost));
             double s = 0;
             for (int i = 0; i < 32; i++) s += q[i];
             const float k = (float)(1 / std::sqrt(s / H + 1e-5));
@@ -45,6 +46,7 @@ void Engine::dump_mtp(const std::vector<int>& ids, int np, int n, int depth, boo
 // stands for, its depth, draft, probability (fp32), DTK ids, DTK logits (fp32)}: the best of the rows that DraftRescore gives exact logits, all cards
 constexpr int DTK = 32;
 void Engine::dump_drafts(const std::string& jobs, const std::string& dir, int depth) {
+    const Shape& sh = m->sh;
     Impl& e = *m;
     std::ifstream f(jobs);
     MCHECK(f.good() && e.cfg.mtp && e.tab, "cannot open %s, or no drafter (--mtp)", jobs.c_str());
@@ -81,14 +83,14 @@ void Engine::dump_drafts(const std::string& jobs, const std::string& dir, int de
                 std::vector<std::pair<float, int>> c;
                 for (const Card& k : e.mt) {
                     std::vector<float2> v(DC);
-                    std::vector<float> q(SSS);
+                    std::vector<float> q(sh.SSS);
                     k.use();
                     CU(cudaMemcpy(v.data(), k.cand, DC * 8, cudaMemcpyDeviceToHost));
-                    CU(cudaMemcpy(q.data(), k.sso, SSS * 4, cudaMemcpyDeviceToHost));
+                    CU(cudaMemcpy(q.data(), k.sso, sh.SSS * 4, cudaMemcpyDeviceToHost));
                     double z = 0;
                     for (int i = 0; i < 32; i++) z += q[i];
                     const float g = (float)(1 / std::sqrt(z / H + 1e-5));
-                    for (auto& x : v) { int i; memcpy(&i, &x.y, 4), c.push_back({-x.x * g, VR0[k.r] + i}); }
+                    for (auto& x : v) { int i; memcpy(&i, &x.y, 4), c.push_back({-x.x * g, sh.VR0[k.r] + i}); }
                 }
                 std::partial_sort(c.begin(), c.begin() + DTK, c.end());
                 auto put = [&](float x) { int i; memcpy(&i, &x, 4), out.push_back(i); };
@@ -110,6 +112,7 @@ void Engine::dump_drafts(const std::string& jobs, const std::string& dir, int de
 // `--check-mtp N`: N tokens after a prompt with drafts against plain steps: the text and, bit by bit, the state; stops inside the rows that a step has accepted (number of tokens, end token) and
 // going on from there; the rows of the MTP cache against passes over single rows; run() and step() in turn; the end of the context; a NaN. adapt: adaptive number of drafts, else always the most
 bool Engine::check_mtp(const std::vector<int>& ids, int N) {
+    const int ng = m->ng;
     MCHECK(N >= 48, "--check-mtp: at least 48 tokens");
     RowsCheck c{*this, *m};
     Impl& e = *m;
@@ -211,9 +214,9 @@ bool Engine::check_mtp(const std::vector<int>& ids, int N) {
         c.verdict(how + ": run() after step() is refused until a reset", note.empty(), note);
         prefill_prompts({ids});
         generate(0, 20, opt(ids.back()));
-        m->sync_all(), m->c[NG - 1].use();
+        m->sync_all(), m->c[ng - 1].use();
         const float nan = std::nanf("");
-        CU(cudaMemcpy(m->gdp_state(m->c[NG - 1], m->c[NG - 1].L[5], 0) + 777, &nan, 4, cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(m->gdp_state(m->c[ng - 1], m->c[ng - 1].L[5], 0) + 777, &nan, 4, cudaMemcpyHostToDevice));
         bool threw = false;
         try { generate(0, 20, opt(want[19])); } catch (const std::exception& x) { threw = strstr(x.what(), "NaN") != nullptr; }
         c.verdict(how + ": a NaN in the state ends the sequence", threw && !alive(0) && !m->dead);

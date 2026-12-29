@@ -1,4 +1,4 @@
-// The head of steps with sampled rows: the rule of sample_rule.h with the certified screen. Piece of kernels.cuh. Greedy rows of the same step go through it without noise and get their argmax.
+// The head of steps with sampled rows: the rule of sample_rule.h with the certified screen. Piece of engine_cards.cuh. Greedy rows of the same step go through it without noise and get their argmax.
 // The noise of a token moves its bound and its exact value alike, so the screen rules out as many rows as in a greedy step, also where the distribution is flat.
 //   1. rescore: as in a greedy step; noise: every warp of 41 blocks takes the exact logit of the row with its largest bound + noise
 //   2. top: L, the largest exact logit known; P, the largest exact value + noise of a row that min_p would keep against L (w: its logit)
@@ -7,9 +7,6 @@
 //   6. end: is the winner in the kept set? If that is not proven, the host takes all logits (HeadAll) and applies the rule itself.
 // Exact logits are written over the bounds in `ub`, which is therefore only read past L1 (ldw) here. The logits are sums without the common norm factor; z = sum * f.
 struct SmpP { HeadP h; const float* ss; float2* nz; float4 *thr, *win, *cs, *ab; volatile u64* outt; };   // nz [row][NZW]; thr, win [row]; cs, ab [row][HWARPS]; outt: {step, best token} of a row for the host
-constexpr int NZB = 41, NZW = NZB * 4, ABB = 41;          // blocks of `noise` (a warp, a row) and of `above`
-constexpr int SMP_OPEN = 1 << 23;                          // in the host's word beside the token: not proven, the host decides
-constexpr u64 RB4 = RB3 + 2 * NG * 16;                     // receive slots of their own: win, end (2)
 DI float head_f(const float* ss, int row, int lane) { return rsqrtf(wsum(ss[row * SSS + lane]) / H + 1e-5f); }
 struct SmpV { float f, it, lnp; u64 key; unsigned flags; };
 DI SmpV smp_of(const SmpP& p, int row, int lane) {
@@ -93,22 +90,12 @@ struct STop {                          // one block
         const unsigned tag = ex_tag(x, row);
         ex_send(x, row, 1, 0, tag, L, b, d);
         float3 g[NG];
-#if M5_NG == 4
         const ExIn in = ex_take(x, row, 1, 0, tag);
 #pragma unroll
         for (int q = 0; q < NG; q++) g[q] = q == x.rank ? make_float3(L, b, d) : ex_of(in, q, x.rank);
-        L = fmaxf(fmaxf(g[0].x, g[1].x), fmaxf(g[2].x, g[3].x));
-#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3
+        L = g[0].x;                                      // pairs of cards, then the pairs
 #pragma unroll
-        for (int q = 0; q < NG; q++) { g[q] = q == x.rank ? make_float3(L, b, d) : ex_recv(x, row, 1, 0, tag, q); }
-#if M5_NG == 3
-        L = fmaxf(fmaxf(g[0].x, g[1].x), g[2].x);
-#elif M5_NG == 2
-        L = fmaxf(g[0].x, g[1].x);
-#elif M5_NG == 1
-        L = g[0].x;
-#endif
-#endif
+        for (int q = 1; q < NG; q += q == 1 ? 1 : 2) L = fmaxf(L, q > 1 && q + 1 < NG ? fmaxf(g[q].x, g[q + 1].x) : g[q].x);
         float P = -INFINITY, w = L;
 #pragma unroll
         for (int q = 0; q < NG; q++) if (g[q].z * v.f >= fmaf(L, v.f, v.lnp) && g[q].y > P) P = g[q].y, w = g[q].z;
@@ -175,17 +162,11 @@ struct SWin {                          // one block
         const unsigned tag = ex_tag(x, row);
         bi += p.h.base;
         ex_send(x, row, 1, 0, tag, b, __int_as_float(bi), d);
-#if M5_NG == 4
         const ExIn in = ex_take(x, row, 1, 0, tag);
-#endif
 #pragma unroll
         for (int g = 0; g < NG; g++) {
             if (g == x.rank) continue;
-#if M5_NG == 4
             const float3 v = ex_of(in, g, x.rank);
-#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3
-            const float3 v = ex_recv(x, row, 1, 0, tag, g);
-#endif
             const int i = __float_as_int(v.y);
             if (v.x > b || (v.x == b && i < bi)) b = v.x, bi = i, d = v.z;
         }
@@ -248,23 +229,14 @@ struct SEnd {                          // one block; the only writer of pos and 
         ex_send(x, row, 1, 0, tag, b, __int_as_float(bi), __uint_as_float(bad));
         x.slot = 2;
         ex_send(x, row, 1, 0, tag, mass, __int_as_float(n), known);
-#if M5_NG == 4
         x.slot = 1;
         const ExIn in1 = ex_take(x, row, 1, 0, tag);
         x.slot = 2;
         const ExIn in2 = ex_take(x, row, 1, 0, tag);
-#endif
 #pragma unroll
         for (int g = 0; g < NG; g++) {
             if (g == x.rank) continue;
-#if M5_NG == 4
             const float3 a = ex_of(in1, g, x.rank), c = ex_of(in2, g, x.rank);
-#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3
-            x.slot = 1;
-            const float3 a = ex_recv(x, row, 1, 0, tag, g);
-            x.slot = 2;
-            const float3 c = ex_recv(x, row, 1, 0, tag, g);
-#endif
             const int i = __float_as_int(a.y);
             if (!bad) bad = __float_as_uint(a.z);
             if (a.x > b || (a.x == b && i < bi)) b = a.x, bi = i;
@@ -285,7 +257,7 @@ struct SEnd {                          // one block; the only writer of pos and 
     }
 };
 // All exact logits of a row of the last step for the host, with the factor of z in front of the temperature: a launch of its own, for rows that are not proven and for masks
-__global__ void k_head_all(const char* head, const bf16* x, const float* ss, int rows, float* out) {
+template <int = 0> __global__ void k_head_all(const char* head, const bf16* x, const float* ss, int rows, float* out) {
     const int lane = threadIdx.x & 31, nw = gridDim.x * (blockDim.x >> 5), wi = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (wi == 0) { const float f = head_f(ss, 0, lane); if (lane == 0) out[HROWS] = f; }
     for (int r = wi; r < rows; r += nw) {

@@ -22,9 +22,15 @@ import types  # noqa: E402
 
 # numpy at the top level: imported deep inside the package imports (features/tool_choice.py under core.app) it took
 # about 17 ms longer (numpy._typing; measured: `import app` median 192 ms vs 175 ms for the single file, same session)
-import numpy  # noqa: E402,F401
+try:
+    import numpy  # noqa: E402,F401
 
-import core.app  # noqa: E402,F401  (loads the whole server, as importing the single file did)
+    import core.app  # noqa: E402,F401  (loads the whole server, as importing the single file did)
+except ModuleNotFoundError as ex:   # the usual reason: a new terminal without the environment of the setup
+    if __name__ != "__main__" or (ex.name or "").split(".")[0] not in ("numpy", "fastapi", "uvicorn", "jinja2", "tokenizers", "httpx", "starlette", "llguidance"):
+        raise
+    sys.exit(f"QEngine: the Python package {ex.name} is missing in {sys.executable}.\nActivate the environment of the setup first (source .venv/bin/activate), "
+             "or install the packages: pip install -r requirements.txt")
 
 _MODULES = {  # old module-level names that were imported modules
     'argparse': 'argparse',
@@ -58,7 +64,7 @@ _ALIASES = {  # old names that are an attribute of another module (or imported u
     'datetime': ('datetime', 'datetime'),  # (the class: `from datetime import datetime`)
 }
 _OWNERS = {  # module -> the old app.py names it holds now
-    'core.app': ('build_app', 'DISK_FLUSH_S', 'main', 'ready_line_of', 'start_log',),
+    'core.app': ('build_app', 'DISK_FLUSH_S', 'main', 'ready_line_of', 'serve', 'start_log',),
     'core.args': ('_c_atoi', 'dsv4_flags', 'given_flags', 'INK_CTX_MAX', 'ink_dense8_lines', 'inkling_devices',
         'mixed_default', 'MIXED_MIN_GB', 'model_ctx_limit', 'parse_args', 'replica_count', 'replica_layout',
         'resolve_model_args', 'STATS_DEFAULT',),

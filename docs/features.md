@@ -1,51 +1,195 @@
-# Feature matrix
+# What each model can do
 
 Back to the [README](../README.md).
 
-This table lists what each of the nine engines supports (✅ yes, 🟡 partly, ❌ no).
+**First:** [Every model has](#every-model-has) · [Compare the models](#compare-the-models)
 
-| feature | Qwen3.8-27B | Qwen4-35B-A3B | Qwen3.8-Flash-Next | DeepSeek-V4.1-Flash | GLM-5.3-Flash | gpt-oss-120B | Inkling-2-Mini | Mistral 5 Nano | Muse Glimmer 1.5 |
-|---|---| --- |---|---|---|---|---|---|---|
-| Tool calls, streaming, OpenAI + Anthropic APIs | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Structured output (`response_format`) | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ HTTP 400 | ✅ | ✅ |
-| `tool_choice` required / named / none | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 none only (the reply ends at its first call) | ✅ | ✅ |
-| `logprobs` | ✅ | ✅ | ✅ | ❌ HTTP 400 | ✅ | ❌ HTTP 400 | ✅ since 2.7.1 (without drafts) | ✅ | ✅ |
-| Presence / frequency penalty | ✅ | ✅ | ✅ | ❌ ignored | ❌ ignored | ✅ | ✅ | ✅ (decoded more slowly) | ✅ |
-| `logit_bias`, server-wide default list ([API](api.md#api), since 2.5) | 🟡 bans (-100) only | ✅ | ✅ | ❌ ignored | ❌ ignored | ❌ ignored | ❌ ignored | ✅ | ✅ |
-| Thinking budget | ✅ | 🟡 approximate (a budget of 64 used 90 reasoning tokens) | ✅ | ✅ | ✅ | ✅ | ❌ ignored | ✅ | ✅ |
-| Thinking off | ✅ | ✅ | ✅ | ✅ | ✅ | 🟡 always reasons (effort low) | 🟡 effort `none`: a short thought remains | 🟡 always reasons (effort low) | 🟡 always reasons (effort low) |
-| Images (`--vision 1`) | ✅ | ✅ (weights in host RAM until an image comes) | ✅ | ✅ since 2.7.1 ([weights](models/deepseek-v4.1-flash.md#images) from DeepSeek's repository) | ❌ | ❌ | ❌ | ✅ (the encoder borrows free K/V pages per image) | ✅ on by default, no PyTorch needed |
-| Videos ([API](api.md#videos)) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ on by default, up to 600 frames, no sound |
-| Activation steering | ✅ | 🟡 path present, no vector shipped (untested) | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ since 2.6.2, no vector included | ✅ no vector included |
-| Per-request `timings` in responses ([API](api.md#per-request-timings), since 2.2) | ✅ + draft counters | ✅ + draft counters | ✅ + draft counters | ✅ | ✅ | ✅ | ✅ + draft counters | ✅ + draft counters | ✅ + draft counters |
-| Thinking loop guard (a short token cycle inside the thinking gets the thinking closed; [API](api.md#serving-behaviour), since 2.2; on by default for Qwen4-35B-A3B only since 2.6.0) | 🟡 opt-in (`QE_THINK_LOOP_GUARD=1`) | ✅ | 🟡 opt-in (`QE_THINK_LOOP_GUARD=1`) | 🟡 opt-in (`QE_THINK_LOOP_GUARD=1`) | 🟡 opt-in (`QE_THINK_LOOP_GUARD=1`) | 🟡 opt-in (`QE_THINK_LOOP_GUARD=1`) | ❌ (no thinking budget) | 🟡 opt-in (`QE_THINK_LOOP_GUARD=1`) | 🟡 opt-in (`QE_THINK_LOOP_GUARD=1`) |
-| Prefix cache, shared system prompt | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Idle conversations in host RAM | ✅ | ✅ | ✅ | ✅ | ✅ (8 at once, one decodes at a time) | ✅ | ✅ | ✅ | ✅ |
-| [Dynamic conversation slots](api.md#conversations-at-once-dynamic-slots) (set only a max, since 2.1) | ✅ (with the VMM KV pool, `QE_VRAM_ADAPT`; Linux only, Windows keeps fixed slots) | ✅ (not with `FLASH_PAR=pp`) | ✅ (not with `FLASH_PAR=pp` / `pptp`) | not needed (virtual slots, almost no VRAM each) | not needed (virtual slots, almost no VRAM each) | ❌ fixed slot count | ✅ one card (on 2-3 cards every slot is reserved; a slot costs little there) | not needed (one page pool; an idle conversation gives its pages up when another one needs them) | not needed (one page pool; an idle conversation gives its pages up when another one needs them) |
-| Disk cache (`--disk-cache`) | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| Write after every reply (`--disk-eager`, opt-in) | ✅ | 🟡 untested | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| KV cache in host RAM (`FLASH_KV=ram`) | ❌ | 🟡 tested in small-VRAM mode (one 8 GB card); not with `FLASH_PAR=pp` | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ opt-in (`M5_KV=ram`), on one and two cards the default | ❌ |
-| Smaller K/V formats (opt-in) | ✅ 4-bit | ✅ 4-bit (`FLASH_KV_BITS=4`) | ✅ 4-bit | ❌ | ❌ | ✅ FP8, 12-bit K | ❌ | ❌ | no choice: 4-bit in the global layers, as the model was trained, INT8 in the local ones (trained with BF16) |
-| Dense weight form choice (`--dense-weights`) | ❌ | 🟡 by checkpoint (A INT8 / B INT4) | ❌ | ❌ | ❌ | ❌ | ✅ `int8` (GPTQ) / `g15` (original weights, lossless) | 🟡 `M5_GDP=int8` (fast) / `bf16` (original): the recurrent layers' projections | ❌ (INT4 as published) |
-| Max context (default) | 256K, 1M with YaRN | 262K, up to 1M with `--max-ctx 1M` (2 cards) | 256K, 1M with YaRN + KV in RAM | 256K, up to 1M with `--max-ctx 1M` | 256K | 128K | 1M, served up to the KV pool (~565K on 2 cards with INT8 dense weights, ~544K lossless; ~126K on one card, ~117K lossless) | 262K, up to 1M with `--max-ctx 1M` (about 750K with a desktop on one card, about 1.04M without; the full 1M with `M5_KV=ram`; one card: 1,007,616) | 262K, up to 1M with `--max-ctx 1M` (one 24 GB card) |
-| Parked replies beyond the seats (`--park`) | ✅ | ❌ (needs 3+ cards) | ✅ (3+ cards) | ❌ | ❌ | ❌ | ✅ opt-in (`--park 1`) | 🟡 no `--park`; a reply that finds no free pool page waits in host memory and goes on when pages are free | 🟡 no `--park`; a reply that finds no free page waits in host memory and goes on when pages are free |
-| Drafts | MTP, DFlash2 (drafters with their own config.json, BF16 ones too, since 2.3), lookup | DFlash2 (default; downloaded on the first start when the model folder has none, since 2.4; 0-7 drafts per step from the drafter's confidence since 2.3) + MTP, lookup | MTP, lookup | DSpark | MTP | prompt lookup | DSpark | MTP, lookup | the assistant model (DFlash2) |
-| Lookup drafts with `FLASH_PAR=pp` (`FLASH_PP_LOOKUP=1`, opt-in, since 2.3) | ❌ | ✅ | 🟡 same code, untested | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| Low-bit n-gram table (`FLASH_NGRAM=q6`, opt-in, since 2.3; [advanced](advanced.md#low-bit-n-gram-table)) | ❌ | 🟡 decoder unit-tested, no server run here | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| Sparse attention for long prompts | ✅ LSA (opt-in) | built in | built in | built in | built in | ❌ | ❌ (sliding window on most layers) | built in (the model's own indexer) | ❌ (a window of 2,048 tokens in 39 of 52 layers) |
-| Cards | 3 (tuned), 2, 1 (experimental); 4 accepted, untested | 1, or 2 (TP2 + D3 prefill; `--replicas 2`), or 3 (default: TP2 + a one-card engine, faster with several conversations, one stream alone about 18 % slower; `--replicas 0`: TP3); one 8-16 GB card or two cards whose smaller one has 8-12 GB (TP2) in small-VRAM mode | 2-4 TP, more in PP | 3; 2 (`DSV4_NC=2`, experimental, since 2.7.1) and 4 (`DSV4_NC=4`, run by a user on four RTX 3090) are opt-in | 3 (2 with fewer expert slots; 4 since 2.2, untested) | 3 (2-4 accepted, untested) | 1 by default, 2-3 TP with `QE_DEVICES` (needs P2P) | 3; 1 (Linux), 2 and 4 (experimental) with builds of their own (`NG=1`, `2`, `4`); on 1 and 2 cards part of the experts in host RAM (2 cards on 2.7.0: one conversation 338 tok/s, three cards 546; 2.7.2 is [faster on two](models/mistral-5-nano.md#two-cards)) | 1, 2 or 3 with one library, picked at the start |
-| Without GPU P2P | ✅ | ✅ (plain TP2; D3 prefill needs P2P) | ✅ | ✅ | ✅ | ✅ | 🟡 one card only | ✅ | ✅ |
-| One 8-16 GB card | ❌ | ✅ small-VRAM mode (automatic, slower) | ❌ | ❌ | ❌ | ❌ | ❌ | 🟡 12 and 16 GB: [calculated, never run](models/mistral-5-nano.md#one-card) (Linux, 64 GB of RAM or more) | 🟡 16 GB: without the assistant, slower (run by a user on an RTX 5080) |
-| Experts from disk when host RAM is short (since 2.2) | ❌ | ✅ small-VRAM mode, 1 or 2 cards (automatic; NVMe recommended; tested on Linux) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ (no experts) |
-| Windows (installer, [docs/windows.md](windows.md)) | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ | ✅ (2, 3 or 4 cards; one card needs Linux) | 🟡 experimental, run by users, not by me |
-| Docker image | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| [Bring your own model](convert.md) (`qengine_convert.py`) | 🟡 W4A16 imports (exact) | ✅ BF16 fine-tunes + LoRA adapters (fast / quality), quality report, W4A16 imports (exact) | 🟡 AutoRound W4A16 imports (exact) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+**Then what is special about each model:**
 
-`n > 1` and `parallel_tool_calls: false` are ignored on every model.
+- [Qwen4-35B-A3B](#qwen4-35b-a3b)
+- [Muse Glimmer 1.5](#muse-glimmer-15)
+- [Mistral 5 Nano](#mistral-5-nano)
+- [Qwen3.8-27B](#qwen38-27b)
+- [Inkling-2-Mini](#inkling-2-mini)
+- [Qwen3.8-Flash-Next](#qwen38-flash-next)
+- [gpt-oss-120B](#gpt-oss-120b)
+- [DeepSeek-V4.1-Flash](#deepseek-v41-flash)
+- [GLM-5.3-Flash](#glm-53-flash)
 
-Inkling-2-Mini with thinking off, its dense weight forms and its slots: [model page](models/inkling-2-mini.md#thinking-off-dense-weights-and-slots).
+## Every model has
 
-At start the server logs one `[settings]` line for every flag or environment variable that is set but does nothing for
-the loaded model, e.g. `FLASH_KV=ram is set but has no effect for gpt-oss-120B (KV stays in VRAM ...)`. A request
-parameter the model doesn't support gets one `[api]` line the first time it shows up; the request is then served as
-the table says (ignored, or HTTP 400).
+- a chat API like that of OpenAI and of Anthropic, with streaming ([API](api.md))
+- a memory for conversations: what was read once is not read again, and a system prompt that many conversations share is kept once
+- idle conversations in RAM, so that the cards are free for those that run ([more](kv-cache.md))
+- drafts for faster writing, which you can switch off (`--drafts off`)
+- a choice of bits for the K/V cache (`--kv-bits`, [what each costs](kv-speeds.md))
+- its own speed in every answer ([`timings`](api.md#per-request-timings))
+- a [Docker image](docker.md)
+
+## Compare the models
+
+✅ yes · 🟡 partly, or only when you switch it on: see the notes of the model · ❌ no
+
+### Chat
+
+| | [Qwen4](#qwen4-35b-a3b) | [Glimmer](#muse-glimmer-15) | [Mistral](#mistral-5-nano) | [27B](#qwen38-27b) | [Inkling](#inkling-2-mini) | [Flash-Next](#qwen38-flash-next) | [gpt-oss](#gpt-oss-120b) | [DeepSeek](#deepseek-v41-flash) | [GLM](#glm-53-flash) |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| Tool calls | ✅ | ✅ | ✅ | ✅ | 🟡 | ✅ | ✅ | ✅ | ✅ |
+| Answers in a fixed form, such as JSON (`response_format`) | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ |
+| Thinking can be switched off | ✅ | 🟡 | 🟡 | ✅ | 🟡 | ✅ | 🟡 | ✅ | ✅ |
+| Limit for the thinking (`thinking_budget`) | 🟡 | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ |
+| Reads images | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ | ✅ | ❌ |
+| Watches videos | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+
+### Conversations
+
+| | [Qwen4](#qwen4-35b-a3b) | [Glimmer](#muse-glimmer-15) | [Mistral](#mistral-5-nano) | [27B](#qwen38-27b) | [Inkling](#inkling-2-mini) | [Flash-Next](#qwen38-flash-next) | [gpt-oss](#gpt-oss-120b) | [DeepSeek](#deepseek-v41-flash) | [GLM](#glm-53-flash) |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| Longest conversation | 1M | 1M | 1M | 1M | 1M | 1M | 131K | 1M | 262K |
+| Longest one if you set nothing | 262K | 262K | 262K | 262K | 1M | 262K | 131K | 262K | 262K |
+| Conversations that write at the same time, at most | 32 | 32 | 32 | 32 | 8 | 32 | 8 | 1 | 1 |
+| Formats of the K/V cache, in bits (`--kv-bits`) | 8, 4 | 8, 4, 16 | 8, 4, 16 | 8, 4, 16 | 8, 4, 16 | 8, 4 | 16, 12, 8 | 16, 4 | 16, 8, 4 |
+| Running conversations in RAM (`--kv-place ram`) | 🟡 | ❌ | ✅ | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ |
+| Idle conversations on disk (`--disk-cache`) | ✅ | ❌ | ❌ | ✅ | ❌ | ✅ | ❌ | ❌ | ❌ |
+
+### Speed
+
+| | [Qwen4](#qwen4-35b-a3b) | [Glimmer](#muse-glimmer-15) | [Mistral](#mistral-5-nano) | [27B](#qwen38-27b) | [Inkling](#inkling-2-mini) | [Flash-Next](#qwen38-flash-next) | [gpt-oss](#gpt-oss-120b) | [DeepSeek](#deepseek-v41-flash) | [GLM](#glm-53-flash) |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| Drafts, the guesses that speed up writing | DFlash2 | DFlash2 | MTP | DFlash2 | DSpark | MTP | lookup | DSpark | MTP |
+| Weights as published instead of the fast form (`--weights original`) | 🟡 | ❌ | ✅ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Reads very long prompts without looking at everything | ✅ | ❌ | ✅ | 🟡 | ❌ | ✅ | ❌ | ✅ | ✅ |
+
+### Your computer
+
+| | [Qwen4](#qwen4-35b-a3b) | [Glimmer](#muse-glimmer-15) | [Mistral](#mistral-5-nano) | [27B](#qwen38-27b) | [Inkling](#inkling-2-mini) | [Flash-Next](#qwen38-flash-next) | [gpt-oss](#gpt-oss-120b) | [DeepSeek](#deepseek-v41-flash) | [GLM](#glm-53-flash) |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| Number of cards | 1–3 | 1–3 | 1–4 | 1–3 | 1–2 | 2–4 | 3 | 2–4 | 3 |
+| RTX 4000 series | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | 🟡 | ✅ | ✅ |
+| RTX 5000 series | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ❌ | 🟡 | ✅ |
+| One card with 8 to 16 GB | ✅ | 🟡 | 🟡 | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Several cards without P2P | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ | ✅ | ✅ |
+| Windows | ✅ | 🟡 | ✅ | ✅ | ❌ | ✅ | ❌ | ❌ | ❌ |
+| Your own version of the model ([how](convert.md)) | ✅ | ❌ | ❌ | 🟡 | ❌ | 🟡 | ❌ | ❌ | ❌ |
+
+### For developers
+
+| | [Qwen4](#qwen4-35b-a3b) | [Glimmer](#muse-glimmer-15) | [Mistral](#mistral-5-nano) | [27B](#qwen38-27b) | [Inkling](#inkling-2-mini) | [Flash-Next](#qwen38-flash-next) | [gpt-oss](#gpt-oss-120b) | [DeepSeek](#deepseek-v41-flash) | [GLM](#glm-53-flash) |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| `logprobs` | ✅ | ✅ | ✅ | ✅ | 🟡 | ✅ | ❌ | ❌ | ✅ |
+| Presence and frequency penalty | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ |
+| `logit_bias` | ✅ | ✅ | ✅ | 🟡 | ❌ | ✅ | ❌ | ❌ | ❌ |
+| Steering vectors (`--steer`) | 🟡 | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ |
+| Closes a thinking that goes in circles | ✅ | 🟡 | 🟡 | 🟡 | ❌ | 🟡 | 🟡 | 🟡 | 🟡 |
+| Replies beyond the seats wait half written (`--park`) | ❌ | 🟡 | 🟡 | ✅ | 🟡 | ✅ | ❌ | ❌ | ❌ |
+
+<sub>A thinking that goes in circles: 🟡 is off until you set `QE_THINK_LOOP_GUARD=1` ([more](api.md#serving-behaviour)).</sub>
+
+## Qwen4-35B-A3B
+
+[About the model](models/qwen4-35b-a3b.md) · [Speeds](benchmarks.md#qwen4-35b-a3b)
+
+- **Thinking limit:** about right, not exact. With a limit of 64 it used 90 tokens.
+- **Weights:** you choose among four versions when you download it ([compared](benchmarks.md#qwen4-35b-a3b)).
+- **Small cards:** one card with 8 to 16 GB works by itself, but more slowly. When the RAM is short too, a part of the model stays on the SSD ([more](models/qwen4-35b-a3b.md)).
+- **Running conversations in RAM:** only tried on one 8 GB card.
+- **Three cards:** a two-card engine and a one-card engine side by side. `--split tp` makes one engine of all three.
+- **Drafts:** DFlash2, MTP and lookup. DFlash2 is downloaded at the first start if it is missing.
+- **Steering vectors:** possible, but there is none for it and I have not tested it.
+- **Your own version:** fine-tunes and LoRA adapters too.
+
+## Muse Glimmer 1.5
+
+[About the model](models/muse-glimmer-1.5.md) · [Speeds](benchmarks.md#muse-glimmer-15)
+
+- **Thinking:** it always thinks; `low` is the least.
+- **Images and videos:** on from the start. A video can have up to 600 frames, without sound.
+- **K/V cache:** the choice of bits is for the 39 layers that see the last 2,048 tokens. The 13 others always have the 4 bits that they were trained with.
+- **One card with 16 GB:** without drafts, so more slowly. A user runs it on an RTX 5080.
+- **Windows:** experimental ([what I tried](windows.md#muse-glimmer-15)).
+- **RTX 4000 and 5000:** run by users; I test on RTX 3090.
+- **`--park`:** not needed. A reply that finds no room waits in RAM and goes on by itself.
+
+## Mistral 5 Nano
+
+[About the model](models/mistral-5-nano.md) · [Speeds](benchmarks.md#mistral-5-nano)
+
+- **Thinking:** it always thinks; `low` is the least.
+- **Running conversations in RAM:** the default on one and two cards, a choice on three.
+- **One million tokens:** all of it with `--kv-place ram`. On three cards that are free they fit there, too. If one of them also draws your desktop, about 500,000 to 900,000 fit, by what the desktop takes; the setup then offers the RAM.
+- **One card:** a part of the model lies in RAM. 12 and 16 GB are only calculated, nobody has tried them. On Windows one card works [only by hand](models/mistral-5-nano.md#one-card-on-windows).
+- **Four cards:** experimental.
+- **Penalties:** they make writing slower.
+- **Steering vectors:** there is one to download.
+- **`--park`:** not needed. A reply that finds no room waits in RAM and goes on by itself.
+- **Drafts:** MTP and lookup.
+
+## Qwen3.8-27B
+
+[About the model](models/qwen3.8-27b.md) · [Speeds](benchmarks.md#qwen38-27b)
+
+- **One card:** experimental, with a context of about 165,000 tokens and at most six conversations at once.
+- **Very long prompts:** `--sparse-prompts 1` reads them much faster from 512,000 tokens on.
+- **`logit_bias`:** can only forbid tokens (-100).
+- **Drafts:** DFlash2, MTP and lookup.
+- **Weights:** there is an [INT8 version](models/qwen3.8-27b.md#int8-weights-27b-opt-in-experimental) that is nearer to the original.
+- **Your own version:** 4-bit checkpoints (W4A16).
+
+## Inkling-2-Mini
+
+[About the model](models/inkling-2-mini.md) · [Speeds](benchmarks.md#inkling-2-mini)
+
+- **Tool calls:** they work, but you cannot force one (`tool_choice` knows only `none`).
+- **JSON:** a request with `response_format` is refused with an error.
+- **Thinking:** switched off, a short thought remains. A limit is ignored.
+- **Longest conversation:** as far as the memory goes. In 8 bits about 1 million tokens on two cards and 229,000 on one; in 4 bits 393,000 on one.
+- **Cards:** one is the default. Two need P2P.
+- **`logprobs`:** the reply is then written without drafts.
+- **`--park`:** off until you set `--park 1`.
+- **Weights:** the attention weights in 8 bits or as published.
+
+## Qwen3.8-Flash-Next
+
+[About the model](models/qwen3.8-flash-next.md) · [Speeds](benchmarks.md#qwen38-flash-next)
+
+- **More than 262,000 tokens:** needs `--kv-place ram`.
+- **Four cards or more:** possible ([how](hardware.md)).
+- **Idle conversations on disk:** experimental.
+- **Drafts:** MTP and lookup.
+- **Steering vectors:** one is included.
+- **Less RAM:** a smaller [n-gram table](engine-settings.md#low-bit-n-gram-table).
+- **Your own version:** AutoRound checkpoints.
+
+## gpt-oss-120B
+
+[About the model](models/gpt-oss-120b.md) · [Speeds](benchmarks.md#gpt-oss-120b)
+
+- **Thinking:** it always thinks; `low` is the least.
+- **Conversations at once:** 8, and room for each is set aside at the start. 16 with `GPTOSS_SLOTS=16`.
+- **RTX 4000:** should work, but nobody has tried it.
+- **K/V cache:** 12 bits means the keys only.
+
+## DeepSeek-V4.1-Flash
+
+[About the model](models/deepseek-v4.1-flash.md) · [Speeds](benchmarks.md#deepseek-v41-flash)
+
+- **Conversations at once:** several can be open, and they answer in turns.
+- **Images:** one more download, from DeepSeek ([how](models/deepseek-v4.1-flash.md#images)).
+- **Cards:** three is the default; [two](models/deepseek-v4.1-flash.md#two-cards) and [four](models/deepseek-v4.1-flash.md#four-cards) on request.
+- **RTX 5000:** the driver translates the engine for these cards. A user runs it on RTX 5080.
+- **K/V cache:** 4 bits hold the same values as 16, only packed.
+- **Penalties and `logit_bias`:** ignored. `logprobs` is refused with an error.
+
+## GLM-5.3-Flash
+
+[About the model](models/glm-5.3-flash.md) · [Speeds](benchmarks.md#glm-53-flash)
+
+- **Conversations at once:** up to 8 can be open, and they answer in turns.
+- **Two or four cards:** the engine starts, but I do not test it.
+- **Penalties and `logit_bias`:** ignored.
+
+## If you set something that a model does not have
+
+The server says so and goes on. For an option there is one line at the start that begins with `[settings]`, for example `--kv-place ram has no effect on gpt-oss-120B`. For a part of a request there is one line with `[api]`; it is ignored, or answered with an error (HTTP 400) where the notes say so.
+
+`n > 1` and `parallel_tool_calls: false` are ignored on every model. What each option does: [Common options](advanced.md#what-an-option-means-on-each-model).

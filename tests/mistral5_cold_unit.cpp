@@ -1,8 +1,9 @@
 // CPU test of what the Mistral 5 engine does with experts in host RAM. moe_cold.h, prompt chunks: the order of the units of an expert launch, the lists that k_pf_plan writes with it, and how many
 // experts come ahead of their layer. kernels/moe_keep.cuh, decode steps: which of the used ones stay in VRAM, the kernel's own code with a thread per thread of the block, against a plain list.
-// Built for 2, 3 and 4 cards (CMakeLists.txt); by hand:
-//   g++ -std=c++20 -O2 -pthread -DM5_NG=2 -Isrc/models/mistral5 tests/mistral5_cold_unit.cpp -o cold_unit && ./cold_unit
+// By hand:
+//   g++ -std=c++20 -O2 -pthread -Isrc/models/mistral5 tests/mistral5_cold_unit.cpp -o cold_unit && ./cold_unit
 #include "moe_cold.h"
+#include "state_split.h"
 
 #include <barrier>
 #include <cstdio>
@@ -17,14 +18,16 @@
 // the few CUDA names of moe_keep.cuh
 #define DI inline
 typedef unsigned long long u64;
+typedef unsigned short bf16;
 struct D3 { int x = 0; };
 static thread_local D3 threadIdx;
 static D3 blockDim;
 static std::unique_ptr<std::barrier<>> bar;
 static void __syncthreads() { bar->arrive_and_wait(); }
 namespace m5 {
-constexpr int NEXP = 512;
+constexpr Shape S = shape_of(2);                          // the kernels that keep experts are those for two cards (Shape::swaps)
 struct GemvP { const char* w; u64 estride; };
+#include "kernels/moe_params.cuh"
 #include "kernels/moe_keep.cuh"
 }
 
@@ -171,10 +174,12 @@ int main() {
     verdict(rows, "lists: every entry once, in a unit of its expert, output where the sums look for it");
     verdict(outs, "lists: the output rows are the same in every order");
 
-    const int two = NG == 2;
-    verdict(ahead_most(171, -1, true) == two * AHEAD_MOST && ahead_most(171, 0, true) == 0 && ahead_most(171, 40, true) == two * 40 && ahead_most(171, 500, true) == two * 171, "place: 80 experts by itself, none with 0, never more than there are");
-    verdict(ahead_most(31, -1, true) == 0 && ahead_most(0, -1, true) == 0 && ahead_most(48, -1, true) == two * 48, "place: none for few experts in host RAM");
-    verdict(ahead_most(171, -1, false) == 0 && ahead_most(171, 40, false) == two * 40, "place: without P2P only if it is asked for");
+    for (int ng = 1; ng <= 4; ng++) {
+    const int two = ng == 2;
+    verdict(ahead_most(ng, 171, -1, true) == two * AHEAD_MOST && ahead_most(ng, 171, 0, true) == 0 && ahead_most(ng, 171, 40, true) == two * 40 && ahead_most(ng, 171, 500, true) == two * 171, "place: 80 experts by itself, none with 0, never more than there are");
+    verdict(ahead_most(ng, 31, -1, true) == 0 && ahead_most(ng, 0, -1, true) == 0 && ahead_most(ng, 48, -1, true) == two * 48, "place: none for few experts in host RAM");
+    verdict(ahead_most(ng, 171, -1, false) == 0 && ahead_most(ng, 171, 40, false) == two * 40, "place: without P2P only if it is asked for");
+    }
     verdict(ahead_count(8192, 80, 25.5, 1) == 80 && ahead_count(604, 80, 25.5, 1) == 12 && ahead_count(1804, 80, 25.5, 1) == 40 && ahead_count(2, 80, 25.5, 1) == 0, "ahead: by the length of the chunk");
     verdict(ahead_count(4096, 80, 12.7, 1) == 44 && ahead_count(604, 80, 12.7, 1) == 0 && ahead_count(4096, 80, 25.5, 2) == 44, "ahead: fewer over a slower link and on a faster card");
     bool mono = true;

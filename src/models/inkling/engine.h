@@ -34,6 +34,7 @@ struct Opts {
     int slots = 1;          // sequence slots (batched decoding); max_ctx is per slot
     int pool = 0;           // [ink-srv-pool] full-attention K / V rows of all slots together (0: slots x max_ctx); slot
                             // intervals [base, base + lim) by bind() (default slot i: [i max_ctx, (i + 1) max_ctx))
+    std::string pool_ask;   // INK_POOL as given: rows, or GiB of every card ("5.5G"); the engine turns it into `pool` once it knows the form of the rows (kv_form.h kv_start)
     int pool_auto = 0;      // [ink-srv-capi] > 0 (pool 0, drafter on): pool = every row that fits with the drafter (at
                             // most slots x max_ctx); slots halved while that is below pool_auto rows (slots() tells)
     // [ink-tp-dec1] tensor parallelism over these CUDA devices (empty: QE_DEVICES, else the one-card engine). One rank

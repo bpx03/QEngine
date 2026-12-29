@@ -5,6 +5,22 @@
     // (its position sl's spos); the drafter's global layer the same interval of its own pool. Device tables of slot
     // offsets in HD-rows for the row-step kernels: rings (sl x NKV x RING), pool (sbase), drafter rings (sl x NKV x dcap)
     int POOL = 0;
+    // [ink-kv-bits] the form of the pool's rows (INK_KV, kv_form.h): read once before the memory fit, the same on every rank. The
+    // sliding layers' rings stay BF16 (a fixed size per slot). A packed form needs the tensor-core attention in decode and
+    // prefill: with a check or an old form switched on the rows stay BF16 (one line says so)
+    KvForm kf = KV_DEFAULT;
+    void kv_form_init() {
+        const char* v = getenv("INK_KV");   // K/V cache form: bf16, int8, k4, or the bits 16 / 8 / 4 (default: kv_form.h KV_DEFAULT, 8 bits)
+        const KvForm* f = kv_form_find(v);
+        std::string all;
+        for (const KvForm& x : KV_FORMS) all += (all.empty() ? "" : ", ") + std::string(x.name) + " (" + std::to_string(x.bits) + ")";
+        ICHECK(f, "INK_KV=%s is not known; the K / V formats are %s", v, all.c_str());
+        const char* no = !f->packed() ? nullptr : tps && !tpc->pf_ok ? "the row-by-row prompt reading of this split of the cards" : !pfx || !pfat ? "INK_PFX=0 / INK_PFATT=0" : pcmp ? "INK_PATTN_CMP" : cmp_on ? "INK_ATTN_CMP" : ab ? "INK_AB" : nullptr;
+        if (no && sh.rank == 0) fprintf(stderr, "[ink] WARNING: INK_KV=%s does not work with %s: the K / V cache stays BF16\n", f->name, no);
+        const KvStart ks = kv_start(*f, no, o.pool_ask.c_str(), tpc ? tp_kv_heads(tpc->plan) : NKV);
+        kf = ks.form;
+        if (ks.rows > 0) o.pool = ks.rows;
+    }
     std::vector<int> sbase, slim;
     int *SKO_R = nullptr, *SKO_G = nullptr, *SKO_DR = nullptr;
     // [dyn-slots-r4] lazy ring sets (dynamic slots; one card, the server's pool fit, INK_DYN_SLOTS / INK_SLOT_LAZY): every
@@ -55,9 +71,9 @@
         size_t g = 0;
         if (cuMemGetAllocationGranularity(&g, &pr, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || !g) return false;
         const size_t piece = (size_t)nkvA() * RING * HD * 2;
-        if (piece % g || g % ((size_t)HD * 2)) return false;
+        if (piece % g || g % kf.cb) return false;
         lz_gran = g;
-        lz_pg = (int)(g / ((size_t)HD * 2));
+        lz_pg = (int)(g / kf.cb);   // (packed forms: the scale plane, 2 to 11 % of a row, is allocated whole: its chunks would be 4 times as many rows)
         lz_piece = piece;
         int nring = 0, nfull = 0;
         for (int a = 0; a < NAPP; a++) (L[a < NL ? a : LOOP0 + (a - NL) % (LOOP1 - LOOP0)].full ? nfull : nring)++;

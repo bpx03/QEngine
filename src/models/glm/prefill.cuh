@@ -66,7 +66,7 @@ void Engine::forward(const int* tok, int T, float* lout, std::vector<int>* am, c
         w.stv = steer_on();  // [glm-steer] this sequence's selection (prefill passes run eagerly)
         // round 18: a forward resuming at a cut / restored snapshot also writes the MTP cache row n0 - 1 (its hidden in
         // mh, the next token tok[0]): a split prefill never writes that row otherwise
-        if (mtp && mtp_prev && n0 > 0) w.mtp_prev_row(tok[0], n0 - 1);
+        if (mtp && !mtp_off && mtp_prev && n0 > 0) w.mtp_prev_row(tok[0], n0 - 1);
         if (keep) {  // [glm-rel3-cancel] the state a stop in window 0 goes back to
             const auto ts = std::chrono::steady_clock::now();
             w.ck_io(pf_ws[r], n0, true, false);
@@ -232,6 +232,11 @@ void Worker::mtp_prefill(const int* tok, int T, int c0, int nt, int n0) {
     if (c0 + nt == T) CUDA_CHECK(cudaMemcpyAsync(mh, sum + (size_t)(nt - 1) * H, H * 4, cudaMemcpyDeviceToDevice, st));
     const int nr = c0 + nt == T ? nt - 1 : nt;
     if (nr <= 0) return;
+    // GLM_MTP=0: only a draft pass reads these rows, and no reply of this process can have one (spec_start: k = 0; a parked reply keeps its k). Snapshots, the archive and parking copy what lies there
+    if (E->mtp_off) {
+        CUDA_CHECK(cudaStreamSynchronize(st));  // (as below: the window's work is done)
+        return;
+    }
     CUDA_CHECK(cudaMemcpyAsync(d_tok, tok + c0 + 1, (size_t)nr * 4, cudaMemcpyHostToDevice, st));
     bf16* xc = (bf16*)R;
     float* xr = R + (size_t)nr * H;

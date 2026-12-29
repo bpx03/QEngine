@@ -249,7 +249,7 @@ models:
     env:
       - "CUDA_DEVICE_ORDER=PCI_BUS_ID"
       - "CUDA_VISIBLE_DEVICES={{GPU2}}"
-      - "QE_LIB={{ROOT}}/build/qmistral5_2.dll"
+      - "QE_LIB={{ROOT}}/build/qmistral5.dll"
       - "M5_SLOTS={{SLOTS}}"
       - "HOME={{DATA}}"
       - "PYTHONUTF8=1"
@@ -294,7 +294,7 @@ models:
       - "CUDA_DEVICE_ORDER=PCI_BUS_ID"
       - "CUDA_VISIBLE_DEVICES={{GPU4}}"
       - "QE_RESERVE_GB={{M5_4C_RESERVE}}"
-      - "QE_LIB={{ROOT}}/build/qmistral5_4.dll"
+      - "QE_LIB={{ROOT}}/build/qmistral5.dll"
       - "M5_SLOTS={{SLOTS}}"
       - "HOME={{DATA}}"
       - "PYTHONUTF8=1"

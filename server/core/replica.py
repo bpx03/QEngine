@@ -58,6 +58,9 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
+from core import start_file
+from core.options import shares
+from core.start_page import start_page
 from qe_env import env_float, env_int, env_str, ready_line
 
 ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "..")  # the repository / install root (<server>/.., as before the move)
@@ -562,13 +565,14 @@ class Router:
         self.restarts = [0] * n
         self.signaled = set()
         self.up_since = [0.0] * n
+        self.shared = 0  # bytes of the table that every worker maps
         self.vision_ok = [True] * n  # [i127-vision-oom] the worker's /health "vision" is not "broken"
 
     # ---- workers
     def spawn(self):
         ng = ngram_memfd(self.args.model, (getattr(self.args, "env0", None) or os.environ).get("FLASH_NGRAM"))
         if ng is not None:
-            self.ngfd = ng[0]
+            self.ngfd, self.shared = ng[0], ng[2]
             threading.Thread(target=fill_memfd, args=ng, daemon=True).start()
         for i in range(self.n):
             self.spawn_one(i)
@@ -852,6 +856,9 @@ class Router:
         big = max(ms, key=lambda m: m.get("max_model_len") or 0)
         print(ready_line(self.args.served_name, big.get("max_model_len"), sum(m.get("max_num_seqs") or 0 for m in ms),
                          big.get("kv_cache") == "ram", self.args.host, self.args.port), flush=True)
+        start_file.ready({"context": big.get("max_model_len"), "max_seqs": sum(m.get("max_num_seqs") or 0 for m in ms), "pool_tokens": sum(m.get("kv_pool_tokens") or 0 for m in ms),
+                          "kv_place": "RAM" if big.get("kv_cache") == "ram" else "cards", "split": "+".join(str(n) for n in self.sizes),
+                          "shared_twice_gb": self.shared / 1e9 * max(sum(1 for p in self.procs if p) - 1, 0)}, [p.pid for p in self.procs if p])
 
     def set_vision(self, i, ok, why=None):
         """[i127-vision-oom] a worker's vision encoder broke (its /health) or works again: image requests avoid it meanwhile"""
@@ -1322,6 +1329,10 @@ def build_router_app(rt: Router):
                     "vision_down": vdown}
         return JSONResponse({"status": "loading" if not rt.ready else "down"}, status_code=503)
 
+    @app.get("/")
+    async def start(req: Request):   # (not a worker's: its ports are its own)
+        return start_page(req, rt.args)
+
     @app.get("/replicas")
     async def replicas():
         return rt.status()
@@ -1538,7 +1549,7 @@ def main(args, sizes, why=""):
         print(f"[replica] replica mode: {n} one-card engines on GPUs {', '.join(rt.cards)} behind port {args.port} "
               f"(--replicas 0: tensor parallel over the cards)", flush=True)
     for flag, what in (("--split", "per-card split of one engine"), ("--vision-device", "encoder card")):  # review L6
-        if any(a == flag or a.startswith(flag + "=") for a in sys.argv[1:]):
+        if any(a == flag or a.startswith(flag + "=") for a in sys.argv[1:]) and (flag != "--split" or shares(getattr(args, "given", {}).get("split"))):   # (--split 2+1: that is this)
             print(f"[replica] {flag} ignored: the {what} does not apply to the workers (each uses its own cards; the "
                   f"encoder goes on a worker's last card)", flush=True)
     rt.spawn()

@@ -110,7 +110,7 @@ Quality mode has two sources of Hessians:
   a successful conversion.
 
 Measured on the base itself (the BF16 base converted to A-KF, every routed expert quantized again, next-token KL
-against the BF16 model on my 10-case KL set, December 10, 2026):
+against the BF16 model on my 10-case KL set, a development build of 2.2):
 
 | how the 20,480 expert units were made | KL vs BF16 |
 |---|---:|
@@ -177,7 +177,7 @@ Some compressed-tensors exports store the MTP experts in groups of 32 or 64. The
 are rounded a second time, and the plan marks that row LOSSY. It touches MTP drafts only: the text stays the same, and
 the DFlash2 drafter does not read them. Routed experts in another group size than 128 are refused by name.
 
-Then serve the output like any checkpoint (`server/run.sh 8080 --model models/Qwen4-A-KF-my-lora`: the port first).
+Then serve the output like any checkpoint (`server/run.sh --port 8080 --model models/Qwen4-A-KF-my-lora`).
 `verify DIR` checks any directory against [the format page](formats.md); `--full` decodes every tensor.
 
 ## Before anything is written

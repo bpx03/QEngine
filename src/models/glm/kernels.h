@@ -40,7 +40,8 @@ void kda_commit(float* const* S, float* const* snap, float* const* hist, float* 
                 const int* acc, cudaStream_t st, bool ptr = false);
 void kda_materialize(float* const* S, float* const* snap, int nl, int nst, int* acc, cudaStream_t st);
 void kda_out(const float* o, const float* gate, const float* w, bf16* out, int T, int nh, cudaStream_t st);
-void mla_set_strides(int kst, int pst);  // round 26: kc / pk row strides of the current card (elements)
+void mla_set_strides(int kst, int pst);  // round 26: kc / pk row strides of the current card (units of the row form)
+void kv_set_form(KvId id);  // [glm-kv-bits] row form of kc / pk below (format_kv.h; the pointer types are bf16's), once per process
 void kernel_env_init();  // review r27 L4: GLM_SEL2 / GLM_IDX_DEC read once on the host at load
 void idx_dec_init();  // round 26: shared-memory attribute of the row-shared decode indexer (per card at load)
 extern int g_sel2;  // round 27: 1 = k_select2 for decode steps (GLM_SEL2), 0 = k_select
@@ -140,6 +141,7 @@ void mla_union(const int* sel, const int* nsel, int t0, int nb, int n0, int ctxm
 void mla_union_all(const int* sel, const int* nsel, int T, int qb, int n0, int nw, int uw, unsigned* bits, int* pre,
                    int* dU, cudaStream_t st);
 void mla_ukeys(const unsigned* bits, const int* pre, int nw, int* keys, cudaStream_t st);
+void mla_gather(const bf16* kc, const int* keys, int U, bf16* kb, cudaStream_t st);  // rows of the cache -> bf16 rows
 void mla_union_rest(const bf16* kc, const int* sel, const int* nsel, const unsigned* bits, const int* pre, const int* keys,
                     int U, int t0, int nb, int n0, bf16* kb, unsigned char* mask, cudaStream_t st);
 void usoftmax(const float* S, const unsigned char* mask, int U, int nh, int rows, bf16* P, cudaStream_t st);

@@ -217,6 +217,8 @@ static int spec_step_impl(void* p, int* out) {
             e->run("spec_step_impl");
         }
         q.pending = t;
+        q.rb_pos = -1;   // no undo of an older batched step from here on (as in the pipeline's step above)
+        if (q.remain >= 0) q.remain = std::max(0, q.remain - 1);
         out[0] = t;
         q.count_step(false, 0, 1);
         return 1;

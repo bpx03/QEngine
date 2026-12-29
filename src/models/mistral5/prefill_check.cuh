@@ -19,7 +19,7 @@ void Engine::Impl::Prefill::bench() {
     for (int i = 0; i <= chunk; i++) ids[i] = (i * 7919) % 100000;
     need_part();
     if (xfown) cards([&](int, Card& c, PfCard& q) { q.xf = c.seen<bf16>((u64)chunk * H); }), xfown = false;   // the bench puts inputs of whole lanes there
-    if (!p.ry[0]) k.use(), p.ry[0] = k.mal<float>((u64)chunk * RTR[0]), p.rz[0] = k.mal<bf16>((u64)chunk * LATR);   // the owner form has none
+    if (!p.ry[0]) k.use(), p.ry[0] = k.mal<float>((u64)chunk * sh.RTR[0]), p.rz[0] = k.mal<bf16>((u64)chunk * sh.LATR);   // the owner form has none
     start(chunk, ids.data());
     for (auto& n : lanes()) coll(n, nullptr, 0, 2, b);
     for (auto& n : lanes()) coll(n, nullptr, 0, 1, b);
@@ -28,11 +28,11 @@ void Engine::Impl::Prefill::bench() {
     const Layer& L = k.L[b];
     printf("GEMMs alone, card 0, %d tokens\n", T);
     PfCut a = cut(0);
-    float* Y = a.get<float>((u64)T * YS);
-    bf16* as = a.get<bf16>((u64)T * std::max(DFR, ER[0]));
+    float* Y = a.get<float>((u64)T * sh.YS);
+    bf16* as = a.get<bf16>((u64)T * std::max(sh.DFR, sh.ER[0]));
     const double t = T * 1e-9;
     auto g = [&](const PfG& q) { if (e.cfg.gdp8) gemm<I8, P_RAW>(k, q); else gemm<BF, P_RAW>(k, q); };
-    time("GDP q k v gate", t * (4 * GQR + 4 * GOR) * H, 32, [&] { g(mk(L.gdp, p.xm, H, T, Y, YS)); });
+    time("GDP q k v gate", t * (4 * sh.GQR + 4 * sh.GOR) * H, 32, [&] { g(mk(L.gdp, p.xm, H, T, Y, sh.YS)); });
     if (e.cfg.gdp8) {                                    // normal inputs, the error against the bf16 form
         std::mt19937 rng(1);
         std::normal_distribution<float> nd;
@@ -41,23 +41,23 @@ void Engine::Impl::Prefill::bench() {
         CU(cudaMemcpy(p.xf, v.data(), v.size() * 2, cudaMemcpyHostToDevice));
         char* x8 = (char*)p.part;
         k_pf_x8<<<T, 384, 0, k.s>>>(p.xf, x8);
-        std::vector<float> y0((size_t)T * YS), y1(y0.size());
-        gemm<I8, P_RAW>(k, mk(L.gdp, p.xf, H, T, Y, YS));
+        std::vector<float> y0((size_t)T * sh.YS), y1(y0.size());
+        gemm<I8, P_RAW>(k, mk(L.gdp, p.xf, H, T, Y, sh.YS));
         CU(cudaMemcpy(y0.data(), Y, y0.size() * 4, cudaMemcpyDeviceToHost));
-        time("GDP q k v gate, INT8 inputs", t * (4 * GQR + 4 * GOR) * H, 0, [&] { dense8(k, mk(L.gdp, nullptr, H, T, Y, YS), x8); });
+        time("GDP q k v gate, INT8 inputs", t * (4 * sh.GQR + 4 * sh.GOR) * H, 0, [&] { dense8(k, mk(L.gdp, nullptr, H, T, Y, sh.YS), x8); });
         CU(cudaMemcpy(y1.data(), Y, y1.size() * 4, cudaMemcpyDeviceToHost));
         double d = 0, n = 0;
         for (size_t i = 0; i < y0.size(); i++) d += (y1[i] - y0[i]) * (double)(y1[i] - y0[i]), n += (double)y0[i] * y0[i];
         printf("  INT8 against bf16 inputs: relative error %.2e\n", std::sqrt(d / n));
     }
     const bool of = e.own & OWN_FFN && e.own & OWN_DENSE && e.own & OWN_WO;
-    if (of) for (int m : {T / NG, 604 / NG}) {           // the owner's products: its third of the tokens, whole matrices
-        const double u = m * 1e-9, x = m == T / NG;
-        PfG w = mk(L.wo, nullptr, GOR, m, p.part, H);
-        w.w = L.fwo, w.nb *= NG;
-        for (int i = 0; i < NG; i++) w.xg[i] = p.xm + (u64)i * m * GOR;
+    if (of) for (int m : {T / ng, 604 / ng}) {           // the owner's products: its third of the tokens, whole matrices
+        const double u = m * 1e-9, x = m == T / ng;
+        PfG w = mk(L.wo, nullptr, sh.GOR, m, p.part, H);
+        w.w = L.fwo, w.nb *= ng;
+        for (int i = 0; i < ng; i++) w.xg[i] = p.xm + (u64)i * m * sh.GOR;
         printf(" the owner's, %d tokens\n", m);
-        [&]<size_t... I>(std::index_sequence<I...>) { (time(("wo in blocks of " + std::to_string(PF_I8W[I].wb) + " x " + std::to_string(PF_I8W[I].n)).c_str(), u * H * 1536, 0, [&] { gemm_as<I8S, P_RAW, false, PF_I8W[I].wb, PF_I8W[I].n>(k, w, nullptr); }), ...); }(std::make_index_sequence<std::size(PF_I8W)>());
+        [&]<size_t... I>(std::index_sequence<I...>) { (time(("wo in blocks of " + std::to_string(PF_I8W[I].wb) + " x " + std::to_string(PF_I8W[I].n)).c_str(), u * H * 1536, 0, [&] { run->wo_shape((int)I, k, w); }), ...); }(std::make_index_sequence<std::size(PF_I8W)>());
         time("GDP wo", u * H * 1536, 31 * x, [&] { gemm<I8S, P_RAW>(k, w); });
         time("shared w1", u * 4096 * H, 28 * x, [&] { gemm<F8, P_FP8>(k, mk(L.fs1, p.xm, H, m, as, 4096)); });
         PfG v = mk(L.fs2, as, 4096, m, p.part, H);
@@ -65,24 +65,24 @@ void Engine::Impl::Prefill::bench() {
         time("shared w2, latent up", u * (4096 + LAT) * H, 28 * x, [&] { gemm<F8, P_RAW, true>(k, v); });
     } else {
     MCHECK(!(e.own & OWN_FFN), "--pf-bench knows the forms M5_OWN_FFN=0 and 2, this start has %d", e.own);   // (the slices of w2 are gone)
-    time("GDP wo", t * H * GOR, 31, [&] { g(mk(L.wo, p.xm, H, T, p.part, H)); });
-    time("shared w1", t * ER[0] * H, 28, [&] { gemm<F8, P_FP8>(k, mk(L.s1, p.xf, H, T, as, ER[0])); });
-    time("shared w2", t * ER[0] * H, 28, [&] { gemm<F8, P_RAW>(k, mk(L.s2, as, ER[0], T, p.part, H)); });
+    time("GDP wo", t * H * sh.GOR, 31, [&] { g(mk(L.wo, p.xm, H, T, p.part, H)); });
+    time("shared w1", t * sh.ER[0] * H, 28, [&] { gemm<F8, P_FP8>(k, mk(L.s1, p.xf, H, T, as, sh.ER[0])); });
+    time("shared w2", t * sh.ER[0] * H, 28, [&] { gemm<F8, P_RAW>(k, mk(L.s2, as, sh.ER[0], T, p.part, H)); });
     }
     const Layer& D = k.L[0];
     if (of) {
-        const int m = T / NG;
+        const int m = T / ng;
         const double u = m * 1e-9;
         time("dense w1", u * 12288 * H, 3, [&] { gemm<F8, P_FP8>(k, mk(D.fs1, p.xm, H, m, as, 12288)); });
         time("dense w2", u * 12288 * H, 3, [&] { gemm<F8, P_RAW>(k, mk(D.fs2, as, 12288, m, p.part, H)); });
     } else {
-        time("dense w1", t * DFR * H, 3, [&] { gemm<F8, P_FP8>(k, mk(D.s1, p.xf, H, T, as, DFR)); });
-        time("dense w2", t * DFR * H, 3, [&] { PfG q = mk(D.s2, as, DFR, T, p.part, H); q.rows = H; gemm<F8, P_RAW>(k, q); q.w += D.s2.bytes() / 2, q.x += DFR / 2; gemm<F8, P_ADD>(k, q); });
+        time("dense w1", t * sh.DFR * H, 3, [&] { gemm<F8, P_FP8>(k, mk(D.s1, p.xf, H, T, as, sh.DFR)); });
+        time("dense w2", t * sh.DFR * H, 3, [&] { PfG q = mk(D.s2, as, sh.DFR, T, p.part, H); q.rows = H; gemm<F8, P_RAW>(k, q); q.w += D.s2.bytes() / 2, q.x += sh.DFR / 2; gemm<F8, P_ADD>(k, q); });
     }
-    time("router, latent down", t * (RTR[0] + LATR) * H, 28, [&] { PfG q = mk(L.rd, p.xf, H, T, p.ry[0], RTR[0]); q.y2 = p.rz[0], q.nr = RTR[0]; gemm<BR, P_RD>(k, q); });
-    if (!of) time("latent up", t * LATR * H, 28, [&] { gemm<BR, P_ADD>(k, mk(L.up, p.lx, LATR, T, p.part, H)); });
+    time("router, latent down", t * (sh.RTR[0] + sh.LATR) * H, 28, [&] { PfG q = mk(L.rd, p.xf, H, T, p.ry[0], sh.RTR[0]); q.y2 = p.rz[0], q.nr = sh.RTR[0]; gemm<BR, P_RD>(k, q); });
+    if (!of) time("latent up", t * sh.LATR * H, 28, [&] { gemm<BR, P_ADD>(k, mk(L.up, p.lx, sh.LATR, T, p.part, H)); });
     PfCut a2 = cut(0);                                   // experts: every expert as often as any other
-    bf16 *lat = a2.get<bf16>((u64)T * LAT), *a1 = a2.get<bf16>((u64)T * TOPK * ER[0]);
+    bf16 *lat = a2.get<bf16>((u64)T * LAT), *a1 = a2.get<bf16>((u64)T * TOPK * sh.ER[0]);
     float *o2 = a2.get<float>((u64)T * TOPK * LAT), *w = a2.get<float>(T * TOPK), *ew = a2.get<float>(T * TOPK), *ls = a2.get<float>(T);
     unsigned char* ye = a2.get<unsigned char>((u64)T * TOPK * 8);
     std::vector<char> x8((size_t)T * LAT);
@@ -100,20 +100,20 @@ void Engine::Impl::Prefill::bench() {
     CU(cudaMemcpy(ew, we.data(), we.size() * 4, cudaMemcpyHostToDevice));
     CU(cudaMemcpy(lat, la.data(), la.size() * 2, cudaMemcpyHostToDevice));
     CU(cudaMemcpy(ls, mx.data(), mx.size() * 4, cudaMemcpyHostToDevice));
-    k_pf_plan<<<1, 1024, 0, k.s>>>(rid, ew, T * TOPK, row, w, inv, ul, nu, PF_TOK, nullptr, nullptr, NEXP M5_PROMO_HITS(1, k.L[0]));
-    PfG g1 = mk(L.ew1, lat, LAT, 0, a1, ER[0]), g2 = mk(L.ew2, a1, ER[0], 0, o2, LAT);
+    plan(k.s, rid, ew, T * TOPK, row, w, inv, ul, nu, PF_TOK, nullptr, nullptr, NEXP, nullptr);
+    PfG g1 = mk(L.ew1, lat, LAT, 0, a1, sh.ER[0]), g2 = mk(L.ew2, a1, sh.ER[0], 0, o2, LAT);
     g1.estride = L.ew1.bytes(), g2.estride = L.ew2.bytes(), g1.xi = row, g1.ew = w;
-    if constexpr (XTAB) g1.am = g2.am = (const char*)L.xt, g1.a0 = 0, g2.a0 = 1;
+    if (e.places) g1.am = g2.am = (const char*)L.xt, g1.a0 = 0, g2.a0 = 1;
     for (PfG* q : {&g1, &g2}) q->ul = ul, q->nu = nu, q->units = T * TOPK / PF_TOK + NEXP;
-    time("expert w1", t * TOPK * ER[0] * LAT, 28, [&] { gemm<F4, P_EXP>(k, g1); });
-    time("expert w2", t * TOPK * ER[0] * LAT, 28, [&] { gemm<F4C, P_RAW>(k, g2); });
+    time("expert w1", t * TOPK * sh.ER[0] * LAT, 28, [&] { gemm<F4, P_EXP>(k, g1); });
+    time("expert w2", t * TOPK * sh.ER[0] * LAT, 28, [&] { gemm<F4C, P_RAW>(k, g2); });
     if (L.lo1) bench8(b);
     printf("all GEMMs (without the 8 MQA blocks' own): %.2f us per token and card = %.0f tok/s\n", ms_tok * 1e3, 1e3 / ms_tok);
     const u64 bytes = std::min<u64>((u64)cap * H * 2, 64 << 20);
     const auto link = [&](bool both) {
         sync();
         const double t0 = now_s();
-        for (int i = 0; i < 8; i++) cards([&](int r, Card&, PfCard& q) { for (int j = 1; j < NG; j++) { const int s = (r + (both ? j : 1)) % NG; pull(q.cs[0], q.xm, r, c[s].xf, s, bytes); } });
+        for (int i = 0; i < 8; i++) cards([&](int r, Card&, PfCard& q) { for (int j = 1; j < ng; j++) { const int s = (r + (both ? j : 1)) % ng; pull(q.cs[0], q.xm, r, c[s].xf, s, bytes); } });
         sync();
         return 16 * bytes / (now_s() - t0) * 1e-9;
     };
@@ -147,20 +147,20 @@ void Engine::Impl::Prefill::bench8(int b) {
             if (ls) *fu = a.get<float2>(nu8);
             CU(cudaMemcpy(rid, ri.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
             CU(cudaMemcpy(ew, we.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
-            k_pf_plan<<<1, 1024, 0, k.s>>>(rid, ew, n, row, w, inv, ul, nu, PF_TOK, ls, ls ? *fu : nullptr, NEXP M5_PROMO_HITS(1, k.L[0]));
+            this->plan(k.s, rid, ew, n, row, w, inv, ul, nu, PF_TOK, ls, ls ? *fu : nullptr, NEXP, nullptr);
             CU(cudaMemcpy(iv.data(), inv, (size_t)n * 4, cudaMemcpyDeviceToHost));
         };
         auto pair = [&](int n, int* row, float* w, int* ul, int* nu) {
-            PfG g1 = mk(L.ew1, nullptr, LAT, 0, nullptr, ER[0]), g2 = mk(L.ew2, nullptr, ER[0], 0, nullptr, LAT);
+            PfG g1 = mk(L.ew1, nullptr, LAT, 0, nullptr, sh.ER[0]), g2 = mk(L.ew2, nullptr, sh.ER[0], 0, nullptr, LAT);
             g1.estride = L.ew1.bytes(), g2.estride = L.ew2.bytes(), g1.xi = row, g1.ew = w;
-    if constexpr (XTAB) g1.am = g2.am = (const char*)L.xt, g1.a0 = 0, g2.a0 = 1;
+    if (e.places) g1.am = g2.am = (const char*)L.xt, g1.a0 = 0, g2.a0 = 1;
             for (PfG* q : {&g1, &g2}) q->ul = ul, q->nu = nu, q->units = n / PF_TOK + NEXP;
             return std::pair<PfG, PfG>(g1, g2);
         };
         int *row, *ul, *nu; float* w;
         {
             PfCut a = cut(0);
-            bf16 *lat = a.get<bf16>((u64)B * LAT), *a1 = a.get<bf16>((u64)M * ER[0]);
+            bf16 *lat = a.get<bf16>((u64)B * LAT), *a1 = a.get<bf16>((u64)M * sh.ER[0]);
             float* o2 = a.get<float>((u64)M * LAT);
             plan(a, M, row, w, ul, nu, inv0);
             CU(cudaMemcpy(lat, la.data(), (size_t)B * LAT * 2, cudaMemcpyHostToDevice));
@@ -171,7 +171,7 @@ void Engine::Impl::Prefill::bench8(int b) {
             CU(cudaMemcpy(y0.data(), o2, y0.size() * 4, cudaMemcpyDeviceToHost));
         }
         PfCut a = cut(0);
-        char *l8 = a.get<char>((u64)Q * LAT), *a8 = a.get<char>((u64)N * EX8);
+        char *l8 = a.get<char>((u64)Q * LAT), *a8 = a.get<char>((u64)N * sh.EX8);
         bf16* o2 = a.get<bf16>((u64)N * LAT);
         float* ls = a.get<float>(Q);
         unsigned char* ye = a.get<unsigned char>((u64)N * 16);
@@ -189,7 +189,7 @@ void Engine::Impl::Prefill::bench8(int b) {
             CU(cudaStreamSynchronize(k.s));
             ms[both] = (now_s() - t0) / 8 * 1e3;
         }
-        const double t = 2e-9 * N * ER[0] * LAT;
+        const double t = 2e-9 * N * sh.ER[0] * LAT;
         std::vector<bf16> y1((size_t)N * LAT);
         CU(cudaMemcpy(y1.data(), o2, y1.size() * 2, cudaMemcpyDeviceToHost));
         double d = 0, n = 0;
@@ -242,7 +242,7 @@ bool Engine::Impl::Prefill::check_select(int n) {
             CU(cudaMemcpy(g0.data(), e.c[0].L[3].ik, gb, cudaMemcpyDeviceToHost));
             cards([&](int, Card& c, PfCard&) { for (int i = c.split && c.turn ? 0 : 1; i < c.held(pos) / 4; i++) CU(cudaMemcpyAsync(c.L[3].ik + i * gb, g0.data(), gb, cudaMemcpyHostToDevice, c.s)); });
         }
-        std::vector<unsigned> m[2][NG];
+        std::vector<unsigned> m[2][MAXCARDS];
         for (int sh = 0; sh < 2; sh++) {
             share = sh;
             have.b = -1;
@@ -252,16 +252,17 @@ bool Engine::Impl::Prefill::check_select(int n) {
         }
         share = true;
         int good = 0, bits = 0;
-        for (int r = 0; r < NG; r++) good += m[1][r] == m[0][0];
+        for (int r = 0; r < ng; r++) good += m[1][r] == m[0][0];
         for (int w = 0; w < cp / 32; w++) bits += __builtin_popcount(m[0][0][w]);
-        printf("shared selection%s, %d tokens, %s: mask bytes of %d of %d cards equal to a card's own selection, %d rows of the first token\n", ties ? " with ties" : "", T, pos >= gs ? "packed" : "masks", good, NG, bits);
-        ok &= good == NG && bits == K;
+        printf("shared selection%s, %d tokens, %s: mask bytes of %d of %d cards equal to a card's own selection, %d rows of the first token\n", ties ? " with ties" : "", T, pos >= gs ? "packed" : "masks", good, ng, bits);
+        ok &= good == ng && bits == K;
     }
     look = false;
     return ok;
 }
 
 static std::vector<u64> state_words(Engine::Impl& e, int s) {   // hashes of what sequence s holds, per card and layer, the MTP layer last
+    const Shape& sh = e.sh;
     std::vector<u64> v;
     u64 h = 1469598103934665603ull;
     e.sync_all();
@@ -271,8 +272,8 @@ static std::vector<u64> state_words(Engine::Impl& e, int s) {   // hashes of wha
     for (Card& k : e.c) {
         for (const Layer& l : k.L) {
             if (l.S) {                               // of the ring only the rows that the conv reads: the others depend on the split
-                add(k, e.gdp_state(k, l, s), SBYTES);
-                for (int i = 1; i <= 3 && n - i >= 0; i++) add(k, e.ring(k, l, s) + (size_t)((n - i) & (HRING - 1)) * NCONV, NCONV * 4);
+                add(k, e.gdp_state(k, l, s), sh.SBYTES);
+                for (int i = 1; i <= 3 && n - i >= 0; i++) add(k, e.ring(k, l, s) + (size_t)((n - i) & (HRING - 1)) * sh.NCONV, sh.NCONV * 4);
             } else addv(e.rows(k, l, s, k.held(n), false)), addv(e.rows(k, l, s, k.held(n) / 4 * 4, true));
             v.push_back(h), h = 1469598103934665603ull;
         }
@@ -407,6 +408,7 @@ bool Engine::check_cuts(const std::vector<std::vector<int>>& ids, int hist) {
 
 // State after the same prompt on two ways in: token by token, in chunks, and in smaller chunks (what another split alone does)
 void Engine::check_paths(const std::vector<int>& ids) {
+    const Shape& sh = m->sh;
     Impl& e = *m;
     MCHECK(e.pf && e.cfg.seqs == 1 && ids.size() > 1, "one prompt of at least two tokens and prefill buffers");
     const int n = (int)ids.size(), nb = (int)e.blocks.size();
@@ -418,20 +420,17 @@ void Engine::check_paths(const std::vector<int>& ids) {
         for (int b = 0; b < nb; b++) {
             std::vector<float> x, y;
             if (!e.blocks[b].mqa) for (Card& k : e.c) {
-                const auto S = get(k, e.gdp_state(k, k.L[b], 0), SBYTES), h = get(k, e.ring(k, k.L[b], 0), RBYTES);
+                const auto S = get(k, e.gdp_state(k, k.L[b], 0), sh.SBYTES), h = get(k, e.ring(k, k.L[b], 0), sh.RBYTES);
                 x.insert(x.end(), (const float*)S.data(), (const float*)(S.data() + S.size()));
-                for (int o = std::max(0, n - 3); o < n; o++) { const float* f = (const float*)h.data() + (size_t)(o & (HRING - 1)) * NCONV; y.insert(y.end(), f, f + NCONV); }   // all the conv needs
+                for (int o = std::max(0, n - 3); o < n; o++) { const float* f = (const float*)h.data() + (size_t)(o & (HRING - 1)) * sh.NCONV; y.insert(y.end(), f, f + sh.NCONV); }   // all the conv needs
             } else {
                 Card& k = e.c[0];
                 const u64 rb = k.kvb(), ib = k.ixb();
                 const auto a = e.cache(e.c, b, 0, n, false), i = e.cache(e.c, b, 0, n, true);
-                auto f8 = [](unsigned char c, int s) { const int ex = c >> 3 & 15, mn = c & 7; const float v = ex ? std::ldexp(1 + mn / 8.f, ex - 7) : std::ldexp(mn / 8.f, -6); return (c & 128 ? -v : v) * std::ldexp(1.f, s - 127); };
-                auto bf = [](const char* p, int j) { uint16_t u; memcpy(&u, p + 2 * j, 2); const uint32_t z = (uint32_t)u << 16; float v; memcpy(&v, &z, 4); return v; };
                 for (int t = 0; t < n; t++) {
                     const char *p = a.data() + t * rb, *q = i.data() + (u64)(t / 4) * 4 * ib;
-                    const unsigned char *u = (const unsigned char*)p, *w = (const unsigned char*)q;
-                    for (int j = 0; j < 512; j++) x.push_back(k.raw ? bf(p, j) : f8(u[j], u[512 + (j % 256) / 128 * 4 + j / 256]));
-                    for (int j = 0; j < 128; j++) y.push_back(k.raw ? bf(q, (t & 3) * 128 + j) : f8(w[(t & 3) * 128 + j], w[512 + (t & 3) * 4]));
+                    for (int j = 0; j < 512; j++) x.push_back(kv_row_value(k.form, p, j));
+                    for (int j = 0; j < 128; j++) y.push_back(kv_key_value(q, t & 3, j));
                 }
             }
             s.push_back(std::move(x)), s.push_back(std::move(y));
@@ -476,6 +475,7 @@ void Engine::check_paths(const std::vector<int>& ids) {
 // Chunks behind `hist` tokens of history, and one of 8,014 without, by the forms of the exchanges (Prefill::xmode), in turn, so that all forms see the same machine. Every chunk starts from an
 // empty recurrent state and writes the same rows: the state behind it has to be the same in every form, bit for bit
 void Engine::prefill_turns(const std::vector<int>& text, int hist, const std::vector<int>& modes, int n) {
+    const Shape& sh = m->sh;
     Impl& e = *m;
     MCHECK(e.pf && e.cfg.seqs == 1 && hist >= 1024 && !text.empty(), "one prompt, prefill buffers and a history");
     std::vector<int> ids;
@@ -496,8 +496,8 @@ void Engine::prefill_turns(const std::vector<int>& text, int hist, const std::ve
         for (Card& k : e.c) {
             k.use();
             for (int b = 0; b < (int)e.blocks.size(); b++) if (!e.blocks[b].mqa) {
-                if (h) { std::vector<u64> v(SBYTES / 8); CU(cudaMemcpy(v.data(), e.gdp_state(k, k.L[b], 0), SBYTES, cudaMemcpyDeviceToHost)); for (u64 x : v) *h = (*h ^ x) * 1099511628211ull, *h ^= *h >> 29; }
-                CU(cudaMemset(e.gdp_state(k, k.L[b], 0), 0, SBYTES + RBYTES));
+                if (h) { std::vector<u64> v(sh.SBYTES / 8); CU(cudaMemcpy(v.data(), e.gdp_state(k, k.L[b], 0), sh.SBYTES, cudaMemcpyDeviceToHost)); for (u64 x : v) *h = (*h ^ x) * 1099511628211ull, *h ^= *h >> 29; }
+                CU(cudaMemset(e.gdp_state(k, k.L[b], 0), 0, sh.SBYTES + sh.RBYTES));
             }
         }
     };

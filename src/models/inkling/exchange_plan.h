@@ -128,6 +128,13 @@ static inline std::vector<TpShard> tp_plan(int N, std::vector<double> w = {}, in
     return r;
 }
 
+// the most K / V heads that a rank of the plan holds: whole heads are dealt out, so 3 ranks have 3, 3 and 2. What a token takes "of every card" counts with it
+static inline int tp_kv_heads(const std::vector<TpShard>& p) {
+    int m = 0;
+    for (const TpShard& s : p) m = std::max(m, s.nkv());
+    return m;
+}
+
 static inline std::string tp_plan_str(const std::vector<TpShard>& p) {
     std::string o;
     char b[256];

@@ -112,10 +112,12 @@ void Engine::fake_depth(int n) {   // bench only: decode as if n tokens were in 
         if (q.tpc) {   // [ink-tp-dec1] the rank's K / V allocation
             CU(cudaMemsetAsync(q.A0[a].K0, 0, q.A0[a].kvb, q.st));
             CU(cudaMemsetAsync(q.A0[a].V0, 0, q.A0[a].kvb, q.st));
+            if (q.A0[a].scb) CU(cudaMemsetAsync(q.A0[a].Sc0, 0, (size_t)q.nkvA() * q.A0[a].cap * q.A0[a].scb, q.st));
             continue;
         }
-        CU(cudaMemsetAsync(q.A[a].K, 0, (size_t)NKV * q.A[a].cap * HD * 2, q.st));
-        CU(cudaMemsetAsync(q.A[a].V, 0, (size_t)NKV * q.A[a].cap * HD * 2, q.st));
+        CU(cudaMemsetAsync(q.A[a].K, 0, NKV * q.A[a].plane(), q.st));
+        CU(cudaMemsetAsync(q.A[a].V, 0, NKV * q.A[a].plane(), q.st));
+        if (q.A[a].scb) CU(cudaMemsetAsync(q.A[a].Sc, 0, (size_t)NKV * q.A[a].cap * q.A[a].scb, q.st));
     }
     if (q.dr_on)
         for (int i = 0; i < 3; i++) {
@@ -384,6 +386,7 @@ int Engine::step(int id) {
 // development: counts of V cache values outside fp16's normal range (|v| < 2^-14, nonzero; |v| > 65504)
 void Engine::v_stats(long long* tot, long long* sub, long long* zero, long long* big) {
     TP_NOT("v_stats");   // review tp H1 (walks NKV heads)
+    ICHECK(!p_->kf.packed(), "v_stats reads BF16 rows (INK_KV=%s)", p_->kf.name);
     for (int ap = 0; ap < NAPP; ap++) {
         const AppState& s = p_->A[ap];
         const int n = s.ring ? std::min(p_->pos, s.cap) : p_->pos;
@@ -425,6 +428,7 @@ void Engine::sync() {
 }
 void Engine::set_ab(int v) {
     if (TP_OUTER) return tp_all_v(p_->tpc, [v](Engine& e, int) { e.set_ab(v); });   // review tp H1
+    ICHECK(!p_->kf.packed() || !v, "A/B variants run on BF16 K / V rows (INK_KV=%s)", p_->kf.name);
     p_->ab = v;
     if (p_->gstep) {
         CU(cudaGraphExecDestroy(p_->gstep));

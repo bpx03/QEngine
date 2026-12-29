@@ -2,7 +2,7 @@
 # library for 1 to 3 cards. The device files have flags of their own: the engine with fast math, the attention with one more option for the assembler, the image tower with IEEE arithmetic (its checks look for NaN). So this
 # directory starts from the user's CUDA flags and adds only the Windows shims (QE_WIN_CUDA_FLAGS, src/compat/win). The cards: CMAKE_CUDA_ARCHITECTURES, as the other engines.
 set(CMAKE_CUDA_FLAGS "${QE_CUDA_FLAGS_USER} ${QE_WIN_CUDA_FLAGS}")
-add_library(gl_obj OBJECT EXCLUDE_FROM_ALL engine.cu attention.cu step_round.cu vision.cu capi_srv.cpp drafter_basis.cpp ${CMAKE_SOURCE_DIR}/src/common/load_safetensors.cpp ${QE_WIN_SRC})
+add_library(gl_obj OBJECT EXCLUDE_FROM_ALL engine.cu attention.cu attention_small.cu attention_wide.cu step_round.cu vision.cu capi_srv.cpp drafter_basis.cpp ${CMAKE_SOURCE_DIR}/src/common/load_safetensors.cpp ${QE_WIN_SRC})
 add_executable(glimmer_run EXCLUDE_FROM_ALL main.cpp $<TARGET_OBJECTS:gl_obj>)
 add_library(qglimmer SHARED EXCLUDE_FROM_ALL capi.cpp $<TARGET_OBJECTS:gl_obj>)
 target_link_libraries(gl_obj PRIVATE CUDA::cudart CUDA::cuda_driver)
@@ -13,7 +13,8 @@ endforeach()
 # the C API exported (a shared object exports everything on Linux)
 set_target_properties(qglimmer PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 set_source_files_properties(engine.cu step_round.cu PROPERTIES COMPILE_OPTIONS "-use_fast_math;-w")
-set_source_files_properties(attention.cu PROPERTIES COMPILE_OPTIONS "-use_fast_math;-Xptxas=--register-usage-level=6;-w")
+set_source_files_properties(attention.cu attention_small.cu PROPERTIES COMPILE_OPTIONS "-use_fast_math;-Xptxas=--register-usage-level=6;-w")
+set_source_files_properties(attention_wide.cu PROPERTIES COMPILE_OPTIONS "-ftz=true;-prec-div=false;-prec-sqrt=false;-fmad=false;-w")
 if(MSVC)
   set(GL_AVX2 "-Xcompiler=/arch:AVX2")
 else()

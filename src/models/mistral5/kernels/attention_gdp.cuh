@@ -1,4 +1,4 @@
-// GDP delta rule, one token: decay, three Householder writes, read, output gate. Piece of kernels.cuh.
+// GDP delta rule, one token: decay, three Householder writes, read, output gate. Piece of engine_cards.cuh.
 // Two forms with the same sums: Delta16, a warp for 2 value rows of a head, 16 lanes for the 128 keys of each (one-row steps, and several rows where its blocks find places); DeltaR, a warp for 4 rows,
 // 8 lanes each. The per-head output norm leaves as 16 partial sums of squares, one per 4 value rows; wo applies it.
 //   S *= exp(-exp(A_log) softplus(w_decay x + dt_bias));  S += beta_h (v_h - S k_h) k_h^T, h = 0..2;  o = S q
@@ -194,7 +194,7 @@ template <bool MR> struct Delta16 {
 };
 // Rows [from, to) of the last step into the recurrent state of their sequence, all GDP layers. Grid: ranges x layers x 32 blocks of 4 warps
 struct CommitP { int n, seq[MAXR], from[MAXR], to[MAXR], layers; DeltaP l[32]; };
-__global__ void k_commit(const __grid_constant__ CommitP p) {
+template <int = 0> __global__ void k_commit(const __grid_constant__ CommitP p) {
     const int b = blockIdx.x / Delta::blocks, i = b / p.layers;
     delta_rows<true>(p.l[b % p.layers], blockIdx.x % Delta::blocks * 4 + (threadIdx.x >> 5), threadIdx.x & 31, state_of(p.l[b % p.layers], p.seq[i]), p.from[i], p.to[i], true);
 }

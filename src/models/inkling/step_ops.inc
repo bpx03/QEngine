@@ -97,24 +97,34 @@
     // one layer application. hin: input (partial block sum); bs: block states before this layer (boundary layers
     // append hin for the MLP input); msg: messages (q, k, v, mlp) or null; hout: output.
     // K / V rows of a prefill application from P (conv taps, cache / staging writes, conv states)
+    // [ink-kv-bits] k_kv in the form of the application's rows (sg: into the BF16 staging rows of a sliding layer)
+    template <class... X>
+    void kv_go(const AppState& s, int T, int h0, X... x) {
+        const dim3 g(T, nkvA());
+        if (s.scb) kv_dispatch(kf, [&](auto F) {
+            using FT = decltype(F);
+            if constexpr (FT::PACKED) k_kv_f<FT><<<g, 128, 0, st>>>(x..., h0, s.Sc);
+        });
+        else k_kv<<<g, 128, 0, st>>>(x..., h0);
+    }
     void kv_rows(const Layer& y, const AppState& s, int T) {
             const bool sg = pf_stage(s);   // sliding layers: the chunk's K / V go to the staging rows ([ink-pf-chunk])
             if (!nkvA()) return;   // [ink-tp-pf] a TP rank without K / V heads; else the rank's heads (kv0 offset)
             if (pcP(T, y)) {   // [ink-pf3-qkv] compact layout: the rank's K / V blocks (column = block + (h - kv0) x HD)
                 const int k0 = kv0A();
-                k_kv<<<dim3(T, nkvA()), 128, 0, st>>>(P, y.NPr, y.cK - k0 * HD, y.full ? y.cKt - k0 * 4 : -1, s.kst, y.kw, 1, sg ? pKs : s.K,
-                                                   sg ? ch : s.cap, sg ? 0 : s.ring, sg ? pZero : dpos, k0);
-                k_kv<<<dim3(T, nkvA()), 128, 0, st>>>(P, y.NPr, y.cV - k0 * HD, y.full ? y.cVt - k0 * 4 : -1, s.vst, y.vw, 0, sg ? pVs : s.V,
-                                                   sg ? ch : s.cap, sg ? 0 : s.ring, sg ? pZero : dpos, k0);
+                kv_go(s, T, k0, P, y.NPr, y.cK - k0 * HD, y.full ? y.cKt - k0 * 4 : -1, s.kst, y.kw, 1, sg ? pKs : s.K,
+                      sg ? ch : s.cap, sg ? 0 : s.ring, sg ? pZero : dpos);
+                kv_go(s, T, k0, P, y.NPr, y.cV - k0 * HD, y.full ? y.cVt - k0 * 4 : -1, s.vst, y.vw, 0, sg ? pVs : s.V,
+                      sg ? ch : s.cap, sg ? 0 : s.ring, sg ? pZero : dpos);
                 const int c0 = k0 * HD, nc = nkvA() * HD;
                 k_cstate<<<(nc + 255) / 256, 256, 0, st>>>(P + y.cK, y.NPr, T, nc, s.kst + c0, KVD);
                 k_cstate<<<(nc + 255) / 256, 256, 0, st>>>(P + y.cV, y.NPr, T, nc, s.vst + c0, KVD);
                 return;
             }
-            k_kv<<<dim3(T, nkvA()), 128, 0, st>>>(P, y.NP, y.offK, y.full ? y.offK + KVD : -1, s.kst, y.kw, 1, sg ? pKs : s.K, sg ? ch : s.cap,
-                                               sg ? 0 : s.ring, sg ? pZero : dpos, kv0A());
-            k_kv<<<dim3(T, nkvA()), 128, 0, st>>>(P, y.NP, y.offV, y.full ? y.offV + KVD : -1, s.vst, y.vw, 0, sg ? pVs : s.V, sg ? ch : s.cap,
-                                               sg ? 0 : s.ring, sg ? pZero : dpos, kv0A());
+            kv_go(s, T, kv0A(), P, y.NP, y.offK, y.full ? y.offK + KVD : -1, s.kst, y.kw, 1, sg ? pKs : s.K, sg ? ch : s.cap,
+                  sg ? 0 : s.ring, sg ? pZero : dpos);
+            kv_go(s, T, kv0A(), P, y.NP, y.offV, y.full ? y.offV + KVD : -1, s.vst, y.vw, 0, sg ? pVs : s.V, sg ? ch : s.cap,
+                  sg ? 0 : s.ring, sg ? pZero : dpos);
             if (tps) {   // review tp2 L3: the rank's K / V head columns only (the others are not computed here)
                 const int c0 = kv0A() * HD, nc = nkvA() * HD;
                 k_cstate<<<(nc + 255) / 256, 256, 0, st>>>(P + y.offK + c0, y.NP, T, nc, s.kst + c0, KVD);

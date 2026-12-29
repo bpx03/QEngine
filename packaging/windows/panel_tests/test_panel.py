@@ -398,6 +398,7 @@ def test_units(work):
 
 def glimmer(work, mdir, catalog, cat, app, downloads):
     """Muse Glimmer: one card with 24 GB, two or three from 16 GB; a model of two repositories (its assistant lies beside it)"""
+    hub_module = downloads.hub
     gl = next(m for m in catalog["models"] if m["id"] == "muse-glimmer-1.5")
 
     def on(*gb):
@@ -437,6 +438,34 @@ def glimmer(work, mdir, catalog, cat, app, downloads):
         downloads._save(gl["id"], None)                      # not downloaded by the panel: only the model's own folder goes
         downloads.delete(gl["id"], dst)
         check(os.listdir(os.path.dirname(dst)) == [name + "-assistant"], "a folder that the panel has no record of stays")
+        # names that lead out of the folder: from a list, and from a record that somebody changed
+        out = os.path.join(work, "gl-outside")
+        os.makedirs(out)
+        body, right = b"owned", downloads.remote_manifest
+        for bad in ("../../gl-outside/x", "..\\..\\gl-outside\\x", "C:/x", "../%s-other/x" % name, "../%s-assistant/../../gl-outside/x" % name):
+            shutil.rmtree(os.path.dirname(dst), ignore_errors=True)
+            meta = {"size": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+            downloads.remote_manifest = lambda repo, revision=None: (revision, {"config.json": dict(meta), bad: dict(meta)})
+            try:
+                downloads.start(gl, dst)
+                said = ""
+            except hub_module.Problem as e:
+                said = str(e)
+            downloads._save(gl["id"], {"repo": gl["hfRepo"], "revision": gl["revision"], "folder": dst, "state": "paused", "files": {bad: dict(meta)}})
+            try:
+                downloads.start(gl, dst)
+                downloads._jobs[gl["id"]].thread.join(30)
+                again = downloads._jobs[gl["id"]].error
+            except hub_module.Problem as e:
+                again = str(e)
+            for call in (lambda: downloads.stop(gl["id"], discard=True), lambda: downloads.delete(gl["id"], dst)):
+                try:
+                    call()
+                except hub_module.Problem:
+                    pass
+            check("does not belong" in said and "does not belong" in again and os.listdir(out) == [] and not os.path.exists(dst), "a name that leads out of the folder is refused: %s" % ascii(bad))
+            downloads._save(gl["id"], None)
+        downloads.remote_manifest = right
     finally:
         downloads.remote_manifest, downloads.file_url = real, url
 
@@ -494,7 +523,7 @@ def test_pages(py, work):
 
 # ---------------------------------------------------------------- downloads
 def _catalog(work, size_gb=0.0125):
-    cat = json.load(open(os.path.join(HERE, "..", "payload", "panel", "models.json")))
+    cat = json.load(open(os.path.join(HERE, "..", "..", "..", "tools", "setup", "models.json")))
     cat["models"].insert(0, {"id": "tiny", "name": "Tiny test model", "variant": "test", "summary": "test",
                              "hfRepo": TINY, "folder": "tiny-random-gpt2", "launcherKey": "MODEL_TINY", "sizeGB": size_gb,
                              "windows": True, "rank": 0, "docs": "https://huggingface.co/" + TINY,

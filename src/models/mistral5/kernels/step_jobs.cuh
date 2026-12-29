@@ -1,38 +1,15 @@
-// Jobs of a launch: control block, dependencies inside a launch, profile marks, L2 prefetch. Piece of kernels.cuh.
+// Jobs of a launch: control block, dependencies inside a launch, profile marks, L2 prefetch. Piece of engine_cards.cuh.
 // A job has run(blk, row, pr). Blocks are dispatched in index order and wait only on lower indices, so every block that
 // is waited for is resident or done.
 // - A trip to memory beside a job that reads weights takes 1 to 3 us: a job asks for what it needs from Ctl in one trip (ldv: the compiler does not move it), for its weights before it waits
 //   (GemvP::wc, BfGR::wc), and for the page of a row's state through Ctl::rst.
 // - A launch finds its code gone from the SMs (they keep about 64 KB, a launch has 60 to 190): a chain of jobs pays for it at every link [m5-cold-code].
-struct Ctl {                       // one per card, device memory
-    unsigned step, base;           // step tag (never reset); tag at the last counter reset
-    unsigned pos[MAXR];            // index of the current token of a row
-    unsigned tok[MAXR];            // the current token
-    unsigned nforce[MAXR];         // prompt length: positions below it take their token from `forced`
-    u64 head_rows;                 // rows whose bound reached the best logit (their exact logits were computed)
-    unsigned bad[MAXR];            // the first place a row's values stopped being finite, see bad_at (0: none)
-    unsigned seq[MAXR];            // multi-row steps: the sequence of a row, the first row of that sequence in this step, and whether the
-    unsigned seg[MAXR], keep[MAXR];   // state takes the row at once (its token is certain; only a first row)
+struct Ctl : CtlHead {              // one per card, device memory
     int st[SPG][MAXR + 1];         // pages of a sequence's recurrent state, from the host (Impl::pages)
     int rst[SPG][MAXR];            // the same by row of the step, written by its first launch: a job gets to a row's state in two trips to memory instead of three
     unsigned cnt[MAXR];            // multi-row steps: the steps that a row took part in, for tags (exchange_ar.cuh)
     SmpRow smp[MAXR];              // steps with sampled rows: how each row gets its token
 };
-// Rows of a step as the host gives them, read by the first launch. n = 0: the step goes on with the rows, positions and tokens on the card
-struct RowTab { unsigned n, pos[MAXR], tok[MAXR], seq[MAXR], seg[MAXR], keep[MAXR]; SmpRow smp[MAXR]; };
-// NaN and Inf do not survive the stores: bf16, the 24-bit exchange words, FP8 and the squared ReLU turn them into ordinary
-// numbers. So the sums that see every value (stream reads, partials, normalisers) are tested in fp32 and leave a code here;
-// Finish hands it to the host with the token. kind 0: streams on the way into a block, 1: the mixer, 2: the FFN. Weights are not tested. Scratch that
-// enters a product with weight 0 has to be finite.
-HD constexpr unsigned bad_at(int block, int kind) { return (unsigned)(block * 3 + kind + 1); }
-constexpr int BAD_SHIFT = 24;      // of the code in the low word of a step's output; the token below it
-HD constexpr unsigned ar_tag(unsigned cnt, int idx) { return (cnt * 137u + (unsigned)idx + 1u) & 255u; }   // 8-bit tag of an all-reduce: rules in exchange_ar.cuh
-DI bool finite_(float v) { return fabsf(v) <= 3.40282347e38f; }
-DI void mark_bad(unsigned* bad, unsigned where) { atomicCAS(bad, 0u, where); }
-constexpr u64 WAIT_NS = 4000000000ull;   // a peer that never arrives traps instead of spinning
-constexpr int PROF_B = 4096, PROF_S = 4, PROF_L = 512, PROF_E = 8;   // profile log: blocks per launch, ring of steps
-DI u64 gtimer() { u64 t; asm volatile("mov.u64 %0, %globaltimer;" : "=l"(t)); return t; }
-DI unsigned ldv(const unsigned* p) { unsigned v; asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v; }
 #ifdef M5_PROF
 #define PMARK(pr, k) do { if ((pr) && threadIdx.x == 0) (pr)[k] = gtimer(); } while (0)
 #else

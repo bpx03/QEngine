@@ -9,11 +9,10 @@
 // words behind them on the same stream (Impl::tab_send). Slots: the free ones of the map (M5_XFREE at the start); every brought half is a copy and leaves with no write-back.
 // One card only: with several cards the launches of a block are issued card by card, and the map is one for all. Off (M5_STAGE=0, the default until its checks are through): the base as it was,
 // every half read where the table says, a half at home by the kernels through the link.
-#ifdef M5_XTAB_ON
 struct StageDev {
     Engine::Impl& e;
     Stage st;
-    cudaStream_t s[NG] = {};
+    cudaStream_t s[MAXCARDS] = {};
     std::vector<cudaEvent_t> ev; size_t at = 0;           // a ring: a wait takes the record that was issued last before it
     int least = STAGE_MIN; bool told = false;
     unsigned short* wb = nullptr; size_t wat = 0;         // pinned ring of WR table snapshots of a layer: one copy a layer instead of a 2-byte copy a word out of pageable memory (which may hold the host)
@@ -24,7 +23,7 @@ struct StageDev {
         int nl = 0;
         for (const Block& b : e.blocks) nl += b.ffn == 'E';
         st.init(&e.xm, std::min(nl, e.xlayers), NEXP, &HEAT[0][0], HEAT_LAYERS);
-        for (int r = 0; r < NG; r++) {
+        for (int r = 0; r < e.ng; r++) {
             e.c[r].use();
             CU(cudaStreamCreateWithFlags(&s[r], cudaStreamNonBlocking));
         }
@@ -37,14 +36,14 @@ struct StageDev {
     ~StageDev() {
         if (st.copied) fprintf(stderr, "mistral5: prompts: %lld halves of routed experts were copied onto the card ahead of their layers, %lld left it again\n", st.copied, st.left);
         if (e.dead) return;                               // (after a stopped card nothing may wait or free)
-        for (int r = 0; r < NG; r++) { e.c[r].use(); cudaStreamSynchronize(s[r]); cudaStreamDestroy(s[r]); }
+        for (int r = 0; r < e.ng; r++) { e.c[r].use(); cudaStreamSynchronize(s[r]); cudaStreamDestroy(s[r]); }
         for (cudaEvent_t v : ev) cudaEventDestroy(v);
         cudaFreeHost(wb);
     }
     cudaEvent_t next() { return ev[at++ % ev.size()]; }
     // ---- what Stage asks of the streams (S = s[r], K = the card's own stream, on which the experts' launches go)
     void copies(const std::vector<XCopy>& v) {
-        for (int r = 0; r < NG; r++) {
+        for (int r = 0; r < e.ng; r++) {
             e.c[r].use();
             const u64 pb = e.xpb[r];
             for (const XCopy& c : v) CU(cudaMemcpyAsync(e.xpr[r].base + (u64)c.to * pb, e.xpr[r].base + (u64)c.from * pb, pb, cudaMemcpyDeviceToDevice, s[r]));
@@ -59,27 +58,19 @@ struct StageDev {
             seen[l] = 1;
             unsigned short* b = wb + (wat++ % WR) * (size_t)NEXP * 2;
             memcpy(b, &e.xm.at[(size_t)l * NEXP * 2], (size_t)NEXP * 2 * sizeof(unsigned short));
-            for (int r = 0; r < NG; r++) { e.c[r].use(); CU(cudaMemcpyAsync(e.xtab[r] + (size_t)l * NEXP * 2, b, (size_t)NEXP * 2 * sizeof(unsigned short), cudaMemcpyHostToDevice, s[r])); }
+            for (int r = 0; r < e.ng; r++) { e.c[r].use(); CU(cudaMemcpyAsync(e.xtab[r] + (size_t)l * NEXP * 2, b, (size_t)NEXP * 2 * sizeof(unsigned short), cudaMemcpyHostToDevice, s[r])); }
         }
     }
-    void k_waits_s() { for (int r = 0; r < NG; r++) { e.c[r].use(); const cudaEvent_t v = next(); CU(cudaEventRecord(v, s[r])); CU(cudaStreamWaitEvent(e.c[r].s, v, 0)); } }
-    void s_waits_k() { for (int r = 0; r < NG; r++) { e.c[r].use(); const cudaEvent_t v = next(); CU(cudaEventRecord(v, e.c[r].s)); CU(cudaStreamWaitEvent(s[r], v, 0)); } }
+    void k_waits_s() { for (int r = 0; r < e.ng; r++) { e.c[r].use(); const cudaEvent_t v = next(); CU(cudaEventRecord(v, s[r])); CU(cudaStreamWaitEvent(e.c[r].s, v, 0)); } }
+    void s_waits_k() { for (int r = 0; r < e.ng; r++) { e.c[r].use(); const cudaEvent_t v = next(); CU(cudaEventRecord(v, e.c[r].s)); CU(cudaStreamWaitEvent(s[r], v, 0)); } }
 };
-static bool stage_wanted() { static const bool v = ng_pick(true, false, false, false) && XTAB && env_int("M5_STAGE", Engine::Impl::STAGE_DEF); return v; }   // 1: prompts on one card copy a layer's routed experts from host RAM onto the card ahead of its products (0: the kernels read them where they lie)
+static bool stage_wanted(const Engine::Impl& e) { return e.sh.places && env_int("M5_STAGE", Engine::Impl::STAGE_DEF); }   // 1: prompts on one card copy a layer's routed experts from host RAM onto the card ahead of its products (0: the kernels read them where they lie)
 static StageDev& stage_dev(Engine::Impl& e, std::shared_ptr<void>& keep) {
     if (!keep) keep = std::shared_ptr<void>(new StageDev(e), [](void* q) { delete (StageDev*)q; });
     return *(StageDev*)keep.get();
 }
-#else
-void Engine::Impl::Prefill::stage_chunk(int) {}
-void Engine::Impl::Prefill::stage_before(int, Card&, int) {}
-void Engine::Impl::Prefill::stage_after(int, Card&, int) {}
-cudaError_t Engine::Impl::Prefill::stage_query(int) const { return cudaSuccess; }
-void Engine::Impl::Prefill::stage_broke() {}
-#endif
-#ifdef M5_XTAB_ON
 void Engine::Impl::Prefill::stage_chunk(int T) {
-    if (!stage_wanted()) return;
+    if (!stage_wanted(e)) return;
     StageDev& d = stage_dev(e, stg);
     if (T >= d.least) e.placer_lend(env_int("M5_STAGE_SLOTS", 960));   // slots that the staging borrows from the exchange when a chunk of M5_STAGE_MIN tokens or more begins (960: what it was measured with; the placer is paused here: prefill.cuh Still)
     d.st.chunk(d, T, d.least, 0);
@@ -101,15 +92,14 @@ void Engine::Impl::Prefill::stage_broke() {               // nothing is thrown f
 }
 static int stage_layer(const Engine::Impl& e, const Card& k, int r, int b) { return (int)((k.L[b].xt - e.xtab[r]) / (NEXP * 2)); }
 void Engine::Impl::Prefill::stage_before(int r, Card& k, int b) {
-    if (!stage_wanted() || r) return;
+    if (!stage_wanted(e) || r) return;
     StageDev& d = stage_dev(e, stg);
     const int l = stage_layer(e, k, r, b);
     if (l < d.st.layers) d.st.before(d, l, l + 1 < d.st.layers ? l + 1 : -1);
 }
 void Engine::Impl::Prefill::stage_after(int r, Card& k, int b) {
-    if (!stage_wanted() || r) return;
+    if (!stage_wanted(e) || r) return;
     StageDev& d = stage_dev(e, stg);
     const int l = stage_layer(e, k, r, b);
     if (l < d.st.layers) d.st.after(d, l, l + 1 < d.st.layers ? l + 1 : -1);
 }
-#endif

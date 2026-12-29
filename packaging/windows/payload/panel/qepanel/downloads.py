@@ -1,25 +1,22 @@
-"""Model downloads from Hugging Face: file list, sizes and hashes from huggingface_hub (pinned to one revision), the
-bytes by HTTP range requests, so a download shows progress and speed, can be paused / cancelled at any moment and
-resumes where it stopped (also after a restart or a lost connection). Every file is checked (SHA-256 for large files,
-the git blob hash for small ones) before it gets its final name.
+"""Model downloads from Hugging Face: file list, sizes and hashes of one revision and the bytes come from hub.py, which the setup wizard of
+Linux uses too; here: progress and speed, pause / cancel at any moment, resume (also after a restart or a lost connection), updates. Every
+file is checked (SHA-256 for large files, the git blob hash for small ones) before it gets its final name.
 
 State per model in <data>/downloads.json: repo, revision, folder, files {name: {size, sha256|blob}}, state.
+Names of files become paths in hub.path_of() and hub.for_writing() only: no name of a list leads out of the model's folder.
 Partial files: <folder>/<name>.part. Requests go only to the Hugging Face hub; nothing about the machine is sent.
 """
 import collections
-import hashlib
 import os
 import shutil
 import threading
 import time
-import urllib.error
-import urllib.request
 
-from . import hw
+from . import hub, hw
+from .hub import file_url
 from .util import data_dir, read_json, version, write_json
 
-CHUNK = 1 << 20
-READ = 256 << 10
+hub.AGENT = "qengine-panel/%s" % version()
 _lock = threading.RLock()
 _jobs = {}            # model id -> Job (running or finished in this session)
 
@@ -61,70 +58,27 @@ def _record(mid):
         return (read_json(_state_path(), {}) or {}).get(mid)
 
 
-def _hf_api():
-    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
-    from huggingface_hub import HfApi
-    return HfApi(headers={"user-agent": "qengine-panel/%s" % version()})
-
-
-def _lfs_sha(sib):
-    lfs = getattr(sib, "lfs", None)
-    if not lfs:
-        return None
-    return getattr(lfs, "sha256", None) or (lfs.get("sha256") if isinstance(lfs, dict) else None)
-
-
 def remote_manifest(repo, revision=None):
     """(revision sha, {file: {size, sha256 | blob}}) of a repo at a revision (None = the newest)."""
-    info = _hf_api().model_info(repo, revision=revision, files_metadata=True)
-    files = {}
-    for s in info.siblings:
-        if s.rfilename in (".gitattributes",) or s.rfilename.endswith("/.gitattributes"):
-            continue
-        sha = _lfs_sha(s)
-        files[s.rfilename] = {"size": int(s.size or 0), "sha256": sha} if sha else {"size": int(s.size or 0),
-                                                                                     "blob": s.blob_id}
-    return info.sha, files
+    return hub.remote_files(repo, revision)
 
 
 def model_manifest(model, folder):
-    """remote_manifest of a model and of the repositories that belong to it (models.json "with": hfRepo, revision, suffix). The files of
-    those lie beside the model's folder, in <folder><suffix>: "../<folder><suffix>/<file>", each with its own repo and revision."""
-    rev, files = remote_manifest(model["hfRepo"], model.get("revision"))
-    for w in model.get("with") or []:
-        r, more = remote_manifest(w["hfRepo"], w.get("revision"))
-        beside = os.path.basename(os.path.normpath(folder)) + w["suffix"]
-        files.update({"../%s/%s" % (beside, n): dict(f, repo=w["hfRepo"], revision=r, file=n) for n, f in more.items()})
-    return rev, files
+    """remote_manifest of a model and of the repositories that belong to it (models.json "with"; hub.manifest)"""
+    return hub.manifest(model, folder, remote_manifest)
 
 
 def _folders(folder, files):
     """{folder: its files}: the model's folder, and those beside it that hold files of the same download"""
     out = {folder: []}
     for n in files:
+        hub.path_of(folder, n)
         if n.startswith("../"):
             _, d, rest = n.split("/", 2)
             out.setdefault(os.path.join(os.path.dirname(os.path.normpath(folder)), d), []).append(rest)
         else:
             out[folder].append(n)
     return out
-
-
-def file_url(repo, revision, name):
-    from huggingface_hub import hf_hub_url
-    return hf_hub_url(repo, name, revision=revision)
-
-
-def _hasher(meta):
-    if meta.get("sha256"):
-        return hashlib.sha256()
-    h = hashlib.sha1()
-    h.update(b"blob %d\0" % meta["size"])
-    return h
-
-
-def _digest_ok(meta, h):
-    return h.hexdigest() == (meta.get("sha256") or meta.get("blob"))
 
 
 class Job:
@@ -177,7 +131,7 @@ class Job:
                     break
                 meta = self.files[name]
                 self.current = name
-                final = os.path.join(self.folder, *name.split("/"))
+                final = hub.for_writing(self.folder, name)
                 if self._already_have(name, meta, final):
                     done_before += meta["size"]
                     self.done = done_before
@@ -199,7 +153,7 @@ class Job:
             # files of the previous revision that the new one no longer has (update): removed; other files stay
             for name in self.old_files:
                 if name not in self.files:
-                    p = os.path.join(self.folder, *name.split("/"))
+                    p = hub.for_writing(self.folder, name)
                     if os.path.isfile(p):
                         os.remove(p)
             self.state, self.phase, self.current, self.speed = "done", "", "", 0.0
@@ -217,92 +171,35 @@ class Job:
         if old and (old.get("sha256") or old.get("blob")) == (meta.get("sha256") or meta.get("blob")):
             return True          # unchanged since the last finished download
         self.phase = "checking %s" % name
-        h = _hasher(meta)
+        h = hub.hasher(meta)
         with open(final, "rb") as f:
-            for b in iter(lambda: f.read(CHUNK * 8), b""):
+            for b in iter(lambda: f.read(hub.CHUNK), b""):
                 if self.stop_flag.is_set():
                     return False
                 h.update(b)
         self.phase = ""
-        return _digest_ok(meta, h)
+        return hub.digest_ok(meta, h)
 
     def _fetch(self, name, meta, final, base, throttle):
-        part = final + ".part"
-        os.makedirs(os.path.dirname(final), exist_ok=True)
-        h = _hasher(meta)
-        have = os.path.getsize(part) if os.path.exists(part) else 0
-        if have > meta["size"]:
-            os.remove(part)
-            have = 0
-        if have:
-            self.phase = "checking the partial file"
-            with open(part, "rb") as f:
-                left = have
-                while left:
-                    b = f.read(min(CHUNK * 8, left))
-                    if not b:
-                        break
-                    h.update(b)
-                    left -= len(b)
-                    if self.stop_flag.is_set():
-                        return
-        self.phase = ""
         url = file_url(meta.get("repo") or self.repo, meta.get("revision") or self.revision, meta.get("file") or name)
-        tries = 0
-        while have < meta["size"]:
-            req = urllib.request.Request(url, headers={"User-Agent": "qengine-panel/%s" % version()})
-            if have:
-                req.add_header("Range", "bytes=%d-" % have)
-            try:
-                with urllib.request.urlopen(req, timeout=60) as r:
-                    if have and r.status != 206:      # the server ignored the range: start the file again
-                        have = 0
-                        h = _hasher(meta)
-                        open(part, "wb").close()
-                    with open(part, "ab") as out:
-                        t0 = time.time()
-                        got0 = have
-                        while True:
-                            if self.stop_flag.is_set():
-                                return
-                            b = r.read(READ)
-                            if not b:
-                                break
-                            out.write(b)
-                            h.update(b)
-                            have += len(b)
-                            self.done = base + have
-                            self.samples.append((time.time(), self.done))
-                            if throttle:
-                                lag = (have - got0) / throttle - (time.time() - t0)
-                                if lag > 0:
-                                    time.sleep(min(lag, 1.0))
-                tries = 0
-            except (urllib.error.URLError, OSError, TimeoutError) as e:
-                if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403, 404):
-                    raise
-                tries += 1
-                if tries > 5:
-                    raise
-                self.phase = "connection lost, retrying (%d of 5)" % tries
-                for _ in range(int(2 ** tries)):
-                    if self.stop_flag.is_set():
-                        return
-                    time.sleep(1)
-                self.phase = ""
-                continue
-            if have < meta["size"]:
-                tries += 1
-                if tries > 5:
-                    raise IOError("the download of %s keeps stopping early" % name)
-        if not _digest_ok(meta, h):
-            os.remove(part)
-            raise IOError("%s did not match its checksum (removed; press Resume to fetch it again)" % name)
-        os.replace(part, final)
+        first = []                       # (time, bytes) of the first read of this file
+
+        def on_bytes(have):
+            self.done = base + have
+            self.samples.append((time.time(), self.done))
+            if throttle:
+                first[:] = first or [(time.time(), have)]
+                lag = (have - first[0][1]) / throttle - (time.time() - first[0][0])
+                if lag > 0:
+                    time.sleep(min(lag, 1.0))
+
+        def say(text):
+            self.phase = text
+        hub.fetch(url, final, meta, on_bytes, self.stop_flag.is_set, say)
 
     def _remove_partials(self):
         for name in self.files:
-            p = os.path.join(self.folder, *name.split("/")) + ".part"
+            p = hub.for_writing(self.folder, name) + ".part"
             if os.path.exists(p):
                 os.remove(p)
         rec = _record(self.mid)
@@ -315,7 +212,8 @@ class Job:
 def _remove_tree_if_ours(folder, files):
     if not os.path.isdir(folder):
         return
-    ours = {os.path.normcase(os.path.join(folder, *n.split("/"))) for n in files}
+    folder = os.path.abspath(folder)
+    ours = {os.path.normcase(hub.path_of(folder, n)) for n in files}
     for dp, _, fns in os.walk(folder):
         for fn in fns:
             p = os.path.normcase(os.path.join(dp, fn))
@@ -325,18 +223,7 @@ def _remove_tree_if_ours(folder, files):
 
 
 def _plain_error(e):
-    if isinstance(e, urllib.error.HTTPError):
-        if e.code in (401, 403):
-            return "Hugging Face refused the download (HTTP %d). The model may need you to accept its terms on its " \
-                   "Hugging Face page." % e.code
-        if e.code == 404:
-            return "The file is no longer on Hugging Face (HTTP 404). Check for a model update."
-        return "Hugging Face answered HTTP %d. Try again later." % e.code
-    if isinstance(e, urllib.error.URLError):
-        return "No connection to Hugging Face (%s). Check the internet connection, then press Resume." % e.reason
-    if isinstance(e, OSError) and getattr(e, "errno", None) == 28:
-        return "The disk is full. Free some space or choose another models folder, then press Resume."
-    return str(e) or e.__class__.__name__
+    return hub.plain_error(e, "press Resume")
 
 
 # ---------------------------------------------------------------- the panel's calls
@@ -359,8 +246,7 @@ def start(model, folder, update=False):
         else:
             revision, files = model_manifest(model, folder)   # (models.json may pin a revision)
         need = sum(f["size"] for n, f in files.items() if not _complete_on_disk(folder, n, f, old_files))
-        partial = sum(os.path.getsize(os.path.join(folder, *n.split("/")) + ".part") for n in files
-                      if os.path.exists(os.path.join(folder, *n.split("/")) + ".part"))
+        partial = sum(os.path.getsize(p) for p in (hub.path_of(folder, n) + ".part" for n in files) if os.path.exists(p))
         need_gb = (need - partial) / 1e9
         free = hw.free_gb_at(folder)
         if free is not None and free < need_gb + 1:
@@ -373,7 +259,7 @@ def start(model, folder, update=False):
 
 
 def _complete_on_disk(folder, name, meta, old_files):
-    p = os.path.join(folder, *name.split("/"))
+    p = hub.path_of(folder, name)
     old = old_files.get(name)
     return (os.path.isfile(p) and os.path.getsize(p) == meta["size"] and old is not None and
             (old.get("sha256") or old.get("blob")) == (meta.get("sha256") or meta.get("blob")))
@@ -417,9 +303,9 @@ def busy():
         return [m for m, j in _jobs.items() if j.thread.is_alive()]
 
 
-def check_update(mid, pinned=None):
+def check_update(mid, pinned=None, model=None):
     """For a finished download with a known revision: (newer revision or None, bytes to fetch). pinned: the revision that
-    models.json names for the model; then only that one counts as newer."""
+    models.json names for the model; then only that one counts as newer. model: its entry there (the files it leaves out)."""
     rec = _record(mid)
     if not rec or rec.get("state") != "done" or not rec.get("revision"):
         return None, 0
@@ -428,7 +314,7 @@ def check_update(mid, pinned=None):
     rev, files = remote_manifest(rec["repo"], pinned)
     if rev == rec["revision"]:
         return None, 0
-    old = rec.get("files", {})
+    old, files = rec.get("files", {}), hub.wanted(files, model or {})
     size = sum(f["size"] for n, f in files.items()
                if (old.get(n, {}).get("sha256") or old.get(n, {}).get("blob")) != (f.get("sha256") or f.get("blob")))
     return rev, size

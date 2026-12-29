@@ -2,6 +2,15 @@
 
 Back to the [README](../README.md). What each model supports: [Feature matrix](features.md).
 
+## A first request
+
+The server answers at `http://127.0.0.1:8080` when you did not choose another port. Any text works as the API key, and the name of the model may be anything:
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model": "any", "messages": [{"role": "user", "content": "Write a haiku about graphics cards."}]}'
+```
+
 ## API
 
 - **OpenAI**: `POST /v1/chat/completions` (streaming or not), `GET /v1/models`.
@@ -12,7 +21,7 @@ With `--vision 1`, `/health` also reports the image encoder: `{"status": "ok", "
 `{"status": "degraded", "vision": "broken", "error": ...}` (still HTTP 200, because text is still served) when the encoder
 failed on the GPU and did not recover. Image requests then get HTTP 503 (`server_error`) instead of 400. The live
 statistics (`/api/stats` on the metrics port) carry a `vision` block: encodes, CUDA errors, recoveries, refused image
-requests and the current state. With `--replicas N`, the router sends image requests only to replicas whose encoder works
+requests and the current state. With separate copies (`--split copies`), the router sends image requests only to replicas whose encoder works
 (when none does, it routes them as usual). Its `/health` then says `degraded` with `vision_down` (the replica numbers), and
 `/replicas` lists `vision_ok`.
 
@@ -87,7 +96,7 @@ unknown name, or a forcing choice without tools or together with `response_forma
 **Structured output**: `response_format` with `json_object` or `json_schema`, enforced in the engine (llguidance
 grammars) together with speculative decoding. Stop sequences are supported.
 
-**Sampling**: values a request doesn't send come from the Qwen3.8 model cards, per reply mode. Thinking: temperature 1.0,
+**Sampling**: values a request doesn't send come from the card of the model that runs; the first lines of the log name them ("sampling defaults"). For the Qwen3.8 models, thinking: temperature 1.0,
 top_p 0.95, top_k 20, min_p 0, presence penalty 0. Non-thinking: temperature 0.7, top_p 0.80, top_k 20, min_p 0, presence
 penalty 1.5. `--temperature`, `--top-p`, `--top-k`, `--min-p` and `--presence-penalty` set one value for both modes, and a
 value in the request wins. Only a missing value takes the default; `0` is a value (also in the Anthropic API):
@@ -95,7 +104,7 @@ value in the request wins. Only a missing value takes the default; `0` is a valu
 other engines: the full vocabulary), and `top_p: 0` keeps only the most likely token, so the reply is greedy, as with
 temperature 0. `seed: 0` is a seed like any other (a request without `seed` gets a time-based one). On Flash-Next and Qwen4-35B-A3B the same seed can give another text when a different part of the prompt comes from the cache: reading a prompt draws random numbers too, and a cached prompt draws fewer. Greedy requests (temperature 0) get no penalty. The cards warn that a higher presence penalty may
 occasionally mix languages and slightly lower quality: `--presence-penalty 0`, or `presence_penalty: 0` in a request, turns
-it off. The speed cost of presence 1.5 was measured on Flash-Next (3 cards, 8 agents at once, November 15, 2026):
+it off. The speed cost of presence 1.5 was measured on Flash-Next (3 cards, 8 agents at once):
 with a step's verify rows sampled one after another it took 17-20 % of the throughput; since 1.3.6 they are sampled
 in parallel (`QE_SAMPLE_PAR`), which gave +16 % on that test (697 → 808 tok/s). Its effect on answer quality and
 tool calls has not been measured here.
@@ -311,7 +320,7 @@ direction for all layers (sidecar `"dir": "shared"`) and project it out of every
 Flash-Next, **off by default**: `refusal_projection`, which projects a refusal direction out of the residual stream so
 the model declines far fewer requests. Removing refusals removes a safety behaviour of the model; you are responsible
 for what it outputs. Turn it on in Docker with `-e QE_STEERING=1`, from source with
-`QE_STEER=vectors/refusal_projection.gguf QE_STEER_DEFAULT=refusal_projection`. Vector format, loading your own
+`--steer vectors/refusal_projection.gguf`. Vector format, loading your own
 vectors, per-request selection and credits: [docs/advanced.md](advanced.md#activation-steering).
 
 ## Serving behaviour
@@ -349,8 +358,8 @@ On Flash-Next every slot release, archive drop and restore from the archive prin
 seconds idle, where it went and why), and `/api/stats` (`engine.conversations`, also in `qetop`) lists the known
 conversations least recently used first, in a slot or in the archive, so the next one to leave is the first.
 
-**Dynamic slots** (Qwen4-35B-A3B and Flash-Next, since 2.1; not in the pipeline modes `FLASH_PAR=pp` / `pptp`).
-`FLASH_MAX_SEQS` is the most conversations held in VRAM at once; the engine starts with one active slot. A slot that
+**Dynamic slots** (Qwen4-35B-A3B and Flash-Next, since 2.1; not when the cards work one after the other, `--split pp`).
+`--max-seqs` is the most conversations held in VRAM at once; the engine starts with one active slot. A slot that
 holds no conversation lends its recurrent-state memory to the expert cache. A new conversation takes a fresh slot
 while the expert cache has memory to spare, while every resident conversation is busy (generating, prefilling,
 paused or parked), or while an idle one is likely to come back soon: it had two or more requests or holds 4,096
@@ -366,7 +375,7 @@ reason; `/props` shows `slots_active` and `slots_peak`, `/api/stats` the counter
 small card in small-VRAM mode on Linux the slots beyond the first are only reserved at start and get their memory,
 from the expert cache, the first time they are used, so the context fit counts one slot (one 8 GB card: 57,344
 tokens instead of 40,960; `FLASH_SLOT_LAZY`). `FLASH_DYN_SLOTS=0` restores 2.0's order (a never-used slot first).
-All switches: [Advanced settings](advanced.md#qwen38-flash-next).
+All switches: [Settings of single engines](engine-settings.md#qwen38-flash-next).
 
 **Speculative decoding.** MTP drafts plus lookup drafts (when recent tokens repeat an earlier part of the
 conversation, as in file edits); on the 27B the [DFlash2 block drafter](models/qwen3.8-27b.md#dflash2-block-drafter-27b-on-when-it-fits)
@@ -430,7 +439,7 @@ without such strings in their content are tokenized exactly as before.
 - Both engines keep serving when another process (a browser, the desktop, another application) takes GPU memory
   while they run, and take the memory back once it is free again (log lines `VRAM pressure` / `VRAM free again`):
   Flash-Next moves its least-used resident expert groups to host memory (they are read from there, as the other
-  host-resident experts; with the pipeline of `FLASH_PAR=pp_prefill`, between pipelined prompts); 27B shrinks its KV
+  host-resident experts; with prompts in a [pipeline](engine-settings.md#parallel-modes-flash_par), between pipelined prompts); 27B shrinks its KV
   cache (idle conversations go to the host-RAM archive; a reply that needs more room pauses with its KV in the archive,
   or waits, until the memory is free again; after `QE_PAUSE_TIMEOUT_S` (900 s) of waiting for memory another process
   holds, it ends with an error that says so; a queued request that fits nowhere with nothing running ends after
@@ -450,11 +459,11 @@ without such strings in their content are tokenized exactly as before.
 - Every model (since 2.2) prints `[server] ready: model <name>, context N, max seats S, kv vram|ram, listening on
   host:port` once the HTTP port is listening and requests are served: the served model name, the context per
   conversation, the most conversations at once (`max_num_seqs` in `/v1/models`), where the KV cache lives and the
-  address. With `--replicas N` the router prints it once every replica serves (seats summed). Scripts and supervisors
+  address. With separate copies the router prints it once every one of them serves (seats summed). Scripts and supervisors
   can wait for the `[server] ready:` prefix instead of polling `/health`. Before this line a start is still loading;
   long loads (large models, a slow disk or a busy host) can sit on their last start-up line for a while.
 - Qwen4-35B-A3B and Flash-Next also end their engine start-up with `[qflash Ns] ready, context N, max seats S, kv vram` (or
-  `kv ram` with `FLASH_KV=ram`): the context per conversation, the most conversations at once (the dynamic-slot max,
+  `kv ram` with `--kv-place ram`): the context per conversation, the most conversations at once (the dynamic-slot max,
   the same as `max_num_seqs` in `/v1/models`) and where the KV cache lives. Before 2.1 the line ended after the
   context.
 - After every request: one line in vLLM's `SpecDecoding metrics` format and llama.cpp's `prompt eval time` /
@@ -478,7 +487,7 @@ monitor `server/qetop.py`. Both show the running version and build in the header
   sized from free VRAM. The served context is never larger than the pool: when the pool is smaller than `--max-ctx`,
   the server still starts, serves at most the pool's length (`max_model_len` in `/v1/models`, the length check) and
   says so in one start-up line (27B on 2 cards with `--max-ctx 1M`, a log of 1.3.5.4): `context: requested 1048576 tokens, KV pool 659456 tokens, served 659456 tokens per conversation`.
-- Conversations that leave VRAM go to a **host-RAM archive** (`FLASH_KV_ARCHIVE_GB` / `QE_KV_ARCHIVE_GB`; by default a third
+- Conversations that leave VRAM go to a **host-RAM archive** (`--idle-ram`; by default a third
   of the RAM left after the model, at least 48 / 32 GB where that fits, see [Host memory](hardware.md#host-memory-flash-next)): returning to a 50K-token conversation is a
   copy, not a recompute.
 - **Restore points at message starts** (Flash-Next): the model carries a recurrent
@@ -496,7 +505,7 @@ monitor `server/qetop.py`. Both show the running version and build in the header
 - **Pinned system prompts**: the KV and state at the end of each agent kind's system prompt and tools are kept apart
   from the archive (`FLASH_PREFIX_GB` / `QE_PREFIX_GB`, 8 GB), so a new agent of that kind starts after its system
   prompt even when the archive is full.
-- There is no disk cache by default. With `--disk-cache DIR` (Qwen3.8-27B, Flash-Next and Qwen4 only; 200 GB at most, `--disk-cache-gb`) conversations
+- There is no disk cache by default, because it [wears out the SSD](advanced.md#disk-cache): each save writes the whole conversation again. With `--disk-cache DIR` (Qwen3.8-27B, Flash-Next and Qwen4 only; 200 GB at most, `--disk-cache-gb`) conversations
   are also written to files and survive a restart: a conversation that returns is read back instead of recomputed. Flash-Next
   has it since 1.3.5.3, experimental; details in
   [docs/advanced.md](advanced.md#disk-cache). A failing disk costs only the cache; the server keeps serving. Files are
@@ -507,7 +516,7 @@ monitor `server/qetop.py`. Both show the running version and build in the header
 ## Conversations at once (dynamic slots)
 
 Since 2.1, Qwen4-35B-A3B and Qwen3.8-Flash-Next use dynamic conversation slots. You set only the most conversations
-that run at once (`FLASH_MAX_SEQS`, on Windows the panel's "Max conversations at once"); the rest is automatic:
+that run at once (`--max-seqs`, on Windows the panel's "Max conversations at once"); the rest is automatic:
 
 - The server starts with one active slot. A new conversation gets another slot only when it needs one: when every
   other conversation is busy, when an idle one is likely to come back soon (an agent between tool calls), or when the
@@ -528,24 +537,24 @@ that run at once (`FLASH_MAX_SEQS`, on Windows the panel's "Max conversations at
   and first-token time are unchanged. Over 8,192-token generations the fp16 state differs from fp32 less than two fp32
   runs with a different batch size differ from each other.
 - Qwen3.8-Flash-Next holds up to 32 conversations by default on three 24 GB cards (16 on one or two cards, in the
-  pipeline modes `pp` / `pptp` / `pp_prefill` and in a `--replicas` worker), and above 16 they decode in one batched step of up to 64
-  rows (`FLASH_BATCH_ROWS`). Total output at 32 concurrent requests on three RTX 3090: 1,331 tok/s, 1,119 in
-  2.4.0 (December 18, 2026); at 48 requests 1,032 with 32 slots instead of 842 with 16, at 64 1,231 instead of 1,043;
+  modes in which they work one after the other, and in each of several copies), and above 16 they decode in one batched step of up to 64
+  rows (`FLASH_BATCH_ROWS`). Total output at 32 concurrent requests on three RTX 3090: 1,331 tok/s with a development build of 2.5, 1,119 in
+  2.4.0; at 48 requests 1,032 with 32 slots instead of 842 with 16, at 64 1,231 instead of 1,043;
   one request, 16 requests and a 32K-token prompt keep their speed, and the 262,144-token context is unchanged (idle
   slots lend their memory to the expert cache). Its conversation state stays fp32 (`FLASH_STATE16=0`).
-- Inkling-2-Mini on one card works the same way with `INK_SLOTS` as the max (8 by default now): a slot's fixed state
+- Inkling-2-Mini on one card works the same way with `--max-seqs` as the max (8 by default now): a slot's fixed state
   (~0.34 GB) is taken from the KV pool only while the slot is used, so one conversation keeps 122,848 tokens of context
-  at the max of 8 instead of 62,432 (`INK_DYN_SLOTS=0`: the fixed slots of 2.0).
-- Qwen3.8-27B works the same way with `QE_MAX_SEQS` as the max: a slot's recurrent state is taken from the KV pool's top
+  (stored in 16 bits; about 229K in 8 bits, the default since 2.7.3) at the max of 8 instead of 62,432 (`INK_DYN_SLOTS=0`: the fixed slots of 2.0).
+- Qwen3.8-27B works the same way with `--max-seqs` as the max: a slot's recurrent state is taken from the KV pool's top
   only while the slot is used, so the KV pool at the default max of 16 holds 1,374,208 tokens on 3 cards (2.0: 1,229,824),
   815,104 on 2 (623,616), and one card serves 204,800 tokens per conversation instead of 57,344 (`QE_SLOT_LAZY=0`: 2.0). On one card the
   default since 2.1 is the DFlash2 drafter with the context that fits next to it (166,912 tokens; one conversation
   +21-22 % faster); `--max-ctx 204800` gives the whole 204,800 with MTP.
 
-Measured gains (one RTX 3090 limited to 16 or 8 GB, December 8-9, 2026, against the 2.0 behaviour):
+Measured gains (one RTX 3090 limited to 16 or 8 GB, a development build of 2.1 against the 2.0 behaviour):
 after 16 one-shot conversations on 16 GB, the expert cache keeps 11,327 slots instead of 9,618 (decode about 3 %
-faster), and 15,040 instead of 10,650 with the KV cache in host RAM (`FLASH_KV=ram`, decode 9-11 % faster); one 8 GB
-card with `FLASH_KV=ram` decodes one conversation at 86.4-86.6 instead of 76.4 tok/s; on 8 GB (Linux) the context at
+faster), and 15,040 instead of 10,650 with the KV cache in host RAM (`--kv-place ram`, decode 9-11 % faster); one 8 GB
+card with `--kv-place ram` decodes one conversation at 86.4-86.6 instead of 76.4 tok/s; on 8 GB (Linux) the context at
 start is 57,344 tokens instead of 40,960, also with the max at 16, which did not start before. The switches are under
-[Advanced settings](advanced.md#qwen38-flash-next) (`FLASH_DYN_SLOTS`, `FLASH_SLOT_LAZY`); details in
+[Settings of single engines](engine-settings.md#qwen38-flash-next) (`FLASH_DYN_SLOTS`, `FLASH_SLOT_LAZY`); details in
 [Serving behaviour](#serving-behaviour).

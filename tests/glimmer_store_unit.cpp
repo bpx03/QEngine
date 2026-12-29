@@ -7,6 +7,8 @@
 #include <chrono>
 #include "glimmer_store_mock.h"
 #include <cstring>
+#include <map>
+#include <numeric>
 
 using namespace gl;
 static int failed = 0;
@@ -707,6 +709,58 @@ static void look_at_points(Env& v) {
         }
     }
 }
+// More conversations than the pool has room for (GLIMMER_KV=16: 98 pages of rings a conversation and K/V head, 800 pages): those that fit run, a start that does not is refused and takes
+// nothing, qe_can_admit says so before, and it runs when another one has ended. All texts are those of a run alone
+static void fewer_at_once() {
+    for (int more : {0, 78}) {
+        MORE_RINGS = more, WINDOW_UNITS = more ? 192 : Engine::SLAB_UNITS, LAZY = false;
+        Env v(16, 800, 4);
+        std::vector<std::vector<int>> p;
+        for (int i = 0; i < 8; i++) p.push_back(text(20 + i, 900 + 200 * i));
+        std::vector<int> waits(8), run;
+        std::iota(waits.begin(), waits.end(), 0);
+        std::map<int, int> slot;
+        int most = 0, refused = 0;
+        bool ok = true;
+        for (int round = 0; round < 40 && (!waits.empty() || !run.empty()); round++) {
+            for (size_t k = 0; k < waits.size();) {
+                const int i = waits[k], free = v.e.pages_free();
+                const bool said = v.s.room_for((int)p[i].size());
+                const int s = v.begin(p[i], 0);
+                if (s < 0) { refused++, ok &= !said && v.e.pages_free() >= free; break; }   // (idle conversations may have made room)
+                ok &= said && v.s.prefill(s, 1 << 30) == 1, v.s.first(s), slot[i] = s, run.push_back(i), waits.erase(waits.begin() + k);
+            }
+            most = std::max(most, (int)run.size());
+            if (run.empty()) { ok = false; break; }
+            const int i = run.front();
+            const auto t = v.reply(slot[i], 40);
+            u64 h = 1;
+            for (int x : p[i]) h = hstep(h, x);
+            for (int x : t) ok &= x == next_token(h), h = hstep(h, x);
+            v.s.release(slot[i]), run.erase(run.begin());
+        }
+        res("8 conversations in 800 pages, " + std::to_string((NR + more) / 2) + " of rings a K/V head: fewer at once, all are served", ok && waits.empty() && run.empty() && refused > 0 && !M.bad && most == 800 / (NR + more + 6),
+            std::to_string(most) + " at once, " + std::to_string(refused) + " starts refused");
+    }
+    MORE_RINGS = 0, WINDOW_UNITS = Engine::SLAB_UNITS;
+}
+// GLIMMER_SPARE_SLABS=1: the thread that keeps host memory free keeps room for a whole window, which takes 192 units with GLIMMER_KV=16 and a slab has 118. Copies never wait for a slab themselves
+static void spare_room() {
+#ifndef _WIN32
+    setenv("GLIMMER_SPARE_SLABS", "1", 1);
+    for (int window : {Engine::SLAB_UNITS, 192}) {
+        WINDOW_UNITS = window;
+        Engine e(config(1, 100));
+        HostUnits u(e, (size_t)1e9, true);
+        std::vector<char*> v;
+        bool got = false;
+        for (int i = 0; i < 400 && !got; i++) if (!(got = u.take(window, v, false))) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        res("one spare slab: a window of " + std::to_string(window) + " units finds room without waiting for one", got, std::to_string(v.size()) + " units");
+        u.give(v);
+    }
+    unsetenv("GLIMMER_SPARE_SLABS"), WINDOW_UNITS = Engine::SLAB_UNITS;
+#endif
+}
 static void random_runs(long runs, long seed0) {
     long badruns = 0, refused = 0, begins = 0, idle_refused = 0, full = 0, stuck = 0;
     long long reused = 0, prompts = 0, back = 0, stood_in = 0;
@@ -720,11 +774,12 @@ static void random_runs(long runs, long seed0) {
         const int every = std::vector<int>{40, 300, 1500, 4000}[run / 2 % 4];   // one token in so many ends a turn
         ROWS = std::vector<int>{2048, 512, 4096, 256}[run / 8 % 4];
         LAZY = r() & 1, LOOP = run % 3 == 0, SWITCH = run % 6 ? 60 : 0;   // every third run with texts that copy themselves
+        WINDOW_UNITS = run % 5 == 4 ? 192 : Engine::SLAB_UNITS, MORE_RINGS = run % 5 == 4 ? 78 : 0;   // every fifth run: windows larger than a slab, rings of two pages (GLIMMER_KV=16)
         std::string why;
         const int sys = run % 2 ? 0 : 200 + (int)(run * 7919 % 3800);   // every second run: four system messages of this length that differ in one token
         auto system = [&](int which) { std::vector<int> v(base.begin(), base.begin() + sys); if (which) v[sys - 1 - (run * 31 * which) % std::min(sys, 1500)] += which; return v; };
         try {
-            Env v(slots, 2 * (59 * slots + R(20, 160)), host / 1e9);
+            Env v(slots, 2 * ((NR + MORE_RINGS) / 2 * slots + R(20, 160)), host / 1e9);
             Sessions& s = v.s;
             s.keep_distinct = run / 32 % 2;
             struct Live { std::vector<int> p, out, want; int state = 0, left = 0; };
@@ -804,12 +859,13 @@ static void random_runs(long runs, long seed0) {
     LOOP = false, SWITCH = 0, ROWS = 2048;
     res("kept windows hold their conversation's tokens", !WRONG && !STALE && (runs < 100 || AT_HEAD > 100), std::to_string(POINTS) + " looked at, " + std::to_string(AT_HEAD) + " of them at a newest message's begin, " + std::to_string(WRONG) + " wrong, " + std::to_string(STALE) + " of those without the drafter's rows");
     res("in random runs with keep_distinct another one than the least recently used gives up its slot", runs < 100 || stood_in > 0, std::to_string(stood_in) + " times");
+    WINDOW_UNITS = Engine::SLAB_UNITS, MORE_RINGS = 0;
     res(std::to_string(runs) + " random runs", !badruns && !idle_refused, std::to_string(badruns) + " bad; " + std::to_string(begins) + " prompts, " + std::to_string(refused) + " told to wait, " + std::to_string(idle_refused) + " of them with nothing running; " +
         std::to_string(reused) + " of " + std::to_string(prompts) + " tokens reused, " + std::to_string(back) + " returns from host memory, pool full " + std::to_string(full));
 }
 
 int main(int argc, char** argv) {
-    cases(), same_length(), moving_note(), clients(), trees(), steps(), random_runs(argc > 1 ? atol(argv[1]) : 200, argc > 2 ? atol(argv[2]) : 1);
+    cases(), same_length(), moving_note(), clients(), trees(), steps(), fewer_at_once(), spare_room(), random_runs(argc > 1 ? atol(argv[1]) : 200, argc > 2 ? atol(argv[2]) : 1);
     printf(failed ? "%d failed\n" : "all passed\n", failed);
     return failed != 0;
 }

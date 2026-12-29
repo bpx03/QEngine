@@ -1,4 +1,4 @@
-// k_pf_attn_h (attention_history.cuh) for few jobs: a short prompt piece behind a long history [m5-pf-attn-lists]. Piece of kernels.cuh.
+// k_pf_attn_h (attention_history.cuh) for few jobs: a short prompt piece behind a long history [m5-pf-attn-lists]. Piece of kernels_base.cuh.
 // There a block has 4 or 8 warps and a warp a ring of three pieces, so a job (a pair of tokens x half of the heads) has one piece of its rows on the way while it works. Here a block has as few jobs at
 // once as give every job a place, each with a ring of R pieces (odd: K, V, K ..), R - 2 of them on the way.
 // The addresses and the token bits of a tile are copies themselves, asked for so early that the wait for the rows covers them, and stay in shared memory until they are used. A load that misses L1 comes
@@ -7,15 +7,15 @@
 // TEAM 2: once nobody waits for rows, a tile is as long as the instructions of its warp. Two warps halve them: each takes 128 of the 256 columns, of K for the logits, whose two halves are then added up
 // by both, and of V for the outputs. The step between (softmax) both do.
 // The same rows in the same order, the same products and sums, lane by lane: same bits. Only what differs from k_pf_attn_h is commented.
-template <bool RAW, int R, int J, int TEAM = 1> struct HcSm {
-    static constexpr int VB = RAW ? 512 : 256, PC = 16 * VB, A = (R - 1) / 2, NS = A + 1;   // A: a tile's K is asked for A tiles ahead; NS: tiles whose scales and token bits are held
-    static constexpr int SC = R * PC, TM = SC + NS * 128, AD = TM + NS * 16, LG = AD + NS * 64, JB = LG + (TEAM > 1 ? 2048 : 0), WB = JB + (TEAM > 1 ? 16 : 0);   // LG: logits [half][rows / 8][lane][4]; JB: numbers of jobs
+template <int F, int R, int J, int TEAM = 1> struct HcSm {
+    static constexpr int SB = HSm<F>::SB, VB = HSm<F>::VB, PC = 16 * VB, A = (R - 1) / 2, NS = A + 1;   // A: a tile's K is asked for A tiles ahead; NS: tiles whose scales and token bits are held
+    static constexpr int SC = R * PC, TM = SC + NS * 16 * SB, AD = TM + NS * 16, LG = AD + NS * 64, JB = LG + (TEAM > 1 ? 2048 : 0), WB = JB + (TEAM > 1 ? 16 : 0);   // LG: logits [half][rows / 8][lane][4]; JB: numbers of jobs
     DI static int ad(int k) { return AD + (int)((unsigned)k % NS) * 64; }
 };
-DI void bar_team(int team, int warps) { asm volatile("bar.sync %0, %1;" ::"r"(team), "r"(warps * 32) : "memory"); }
 // Groups of copies, the same in every tile (empty ones count too), so that the number of younger ones is a constant: {K of tile j, its scales and token bits, the addresses of tile j + A}, {V of j}
-template <bool RAW, int R, int J, int TEAM = 1> __global__ void __launch_bounds__(J * TEAM * 32) k_pf_attn_hl(const __grid_constant__ PfAttnH p) {   // a block per SM
-    using S = HcSm<RAW, R, J, TEAM>;
+template <int F, int R, int J, int TEAM = 1> __global__ void __launch_bounds__(J * TEAM * 32) k_pf_attn_hl(const __grid_constant__ PfAttnH p) {   // a block per SM
+    constexpr bool RAW = KvF<F>::RAW, K4 = KvF<F>::K4;
+    using S = HcSm<F, R, J, TEAM>;
     static_assert(R % 2 == 1 && R >= 3 && S::WB * J <= 101376 && (TEAM == 1 || TEAM == 2));
     extern __shared__ __align__(16) char smem[];
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, warp = threadIdx.x >> 5, team = warp / TEAM, me = warp % TEAM;
@@ -37,28 +37,35 @@ template <bool RAW, int R, int J, int TEAM = 1> __global__ void __launch_bounds_
         const __half* hq = h < p.nh ? p.q[h] : nullptr;
         const int hs = h < p.nh ? p.qs[h] : 0;
         auto list = [&](int k) { if (k < nt && lane < 4 && !me) cp16(sm + S::ad(k) + lane * 16, ad + k * 16 + lane * 4); };   // the addresses of tile k
-        constexpr int NA = 8 / TEAM;                     // rows that a lane copies its 16 bytes of
+        constexpr int NA = (K4 ? 4 : 8) / TEAM;          // rows that a lane copies its 16 bytes of
         struct Rows { unsigned a[NA]; };                 // their addresses
         auto rows = [&](int k) {
             const uint4* w = (const uint4*)(sm + S::ad(k)) + (lane >> 4) * 2 + me;
             Rows r;
+            if constexpr (K4) {                          // four or two rows a lane, a piece of 8 lanes
+                const unsigned* u = (const unsigned*)(sm + S::ad(k)) + (lane >> 3) * 4 + me * NA;
+                if constexpr (NA == 4) { const uint4 v = *(const uint4*)u; r.a[0] = v.x, r.a[1] = v.y, r.a[2] = v.z, r.a[3] = v.w; }
+                else { const uint2 v = *(const uint2*)u; r.a[0] = v.x, r.a[1] = v.y; }
+                return r;
+            }
 #pragma unroll
             for (int i = 0; i < NA; i += 4) { const uint4 v = w[i >> 2]; r.a[i] = v.x, r.a[i + 1] = v.y, r.a[i + 2] = v.z, r.a[i + 3] = v.w; }
             return r;
         };
         auto copy = [&](int k, int half, const Rows& r) {   // half 0: K of tile k with its scales and token bits, 1: V
             if (k >= nt) return;
-            char* d = sm + (int)((unsigned)(k * 2 + half) % R) * S::PC + ((lane >> 4) * 8 + me * NA) * S::VB + (lane & 15) * 16;
+            char* d = sm + (int)((unsigned)(k * 2 + half) % R) * S::PC + (K4 ? (lane >> 3) * 4 + me * NA : (lane >> 4) * 8 + me * NA) * S::VB + (lane & (K4 ? 7 : 15)) * 16;
 #pragma unroll
             for (int i = 0; i < NA; i++) {
-                const char* a = p.rows.ptr(r.a[i]) + half * S::VB + (lane & 15) * 16;
+                const char* a = p.rows.ptr(r.a[i]) + half * S::VB + (lane & (K4 ? 7 : 15)) * 16;
 #pragma unroll
-                for (int x = 0; x < S::VB / 256; x++) cp16(d + i * S::VB + x * 256, a + x * 256);
+                for (int x = 0; x < (K4 ? 1 : S::VB / 256); x++) cp16(d + i * S::VB + x * 256, a + x * 256);
             }
             if (half) return;
             const int at = (int)((unsigned)k % S::NS);
             if (lane == 8 && !me) cp16(sm + S::TM + at * 16, tm + k * 16);
-            if (!RAW && (lane & 8) == 0 && me == TEAM - 1) { const int row = (lane >> 4) * 8 + (lane & 7); cp8(sm + S::SC + at * 128 + row * 8, p.rows.ptr(*(const unsigned*)(sm + S::ad(k) + row * 4)) + 512); }   // (a variable index into Rows would put it on the stack)
+            if (K4 && (lane & 8) == 0 && me == TEAM - 1) { const int row = (lane >> 4) * 8 + (lane & 7); cp16(sm + S::SC + at * 256 + row * 16, p.rows.ptr(*(const unsigned*)(sm + S::ad(k) + row * 4)) + K4_SC); }
+            if (F == KV_FP8 && (lane & 8) == 0 && me == TEAM - 1) { const int row = (lane >> 4) * 8 + (lane & 7); cp8(sm + S::SC + at * 128 + row * 8, p.rows.ptr(*(const unsigned*)(sm + S::ad(k) + row * 4)) + 512); }   // (a variable index into Rows would put it on the stack)
         };
         auto commit = [&] { __syncwarp(); cp_commit(); };   // groups count by warp: a warp still split by a lane's branch would close two
         auto keys = [&](int k) {                         // K of tile k
@@ -80,7 +87,7 @@ template <bool RAW, int R, int J, int TEAM = 1> __global__ void __launch_bounds_
 #pragma unroll
             for (int r = 0; r < 4; r++) {
                 const int row = (r & 1) ? rB : rA;
-                qf[k][r] = row >= 0 && row < p.T && hq ? *(const unsigned*)(hq + (size_t)row * hs + half_of(k >> 3) * 128 + t * 32 + (k & 7) * 4 + (r >> 1) * 2) : 0u;
+                qf[k][r] = row >= 0 && row < p.T && hq ? *(const unsigned*)(hq + (size_t)row * hs + (K4 ? k4_qcol(half_of(k >> 3) * 8 + (k & 7), t) : half_of(k >> 3) * 128 + t * 32 + (k & 7) * 4) + (r >> 1) * 2) : 0u;
             }
         struct { float o[16 * NC][4], xA, xB, zA, zB; } s;
         cp_wait();
@@ -102,6 +109,19 @@ template <bool RAW, int R, int J, int TEAM = 1> __global__ void __launch_bounds_
             float l[2][2][4], L[2][4], fV[2][2][2];      // l [rows][half of the columns]; in a team the own half comes first
 #pragma unroll
             for (int i = 0; i < 16; i++) l[i >> 3][i >> 2 & 1][i & 3] = 0.f;
+            uint4 s4[2][2];                              // 4 bits: the scale bytes of rows n * 8 + 2 t + i
+            if constexpr (K4) {
+                uint4 z[2][2];
+#pragma unroll
+                for (int i = 0; i < 4; i++) z[i >> 1][i & 1] = *(const uint4*)(kp + ((i >> 1) * 8 + g) * S::VB + ((i & 1) * 4 + t) * 16), s4[i >> 1][i & 1] = *(const uint4*)(sm + S::SC + at * 256 + ((i >> 1) * 8 + 2 * t + (i & 1)) * 16);
+#pragma unroll
+                for (int c = 0; c < NC; c++) {
+                    float x[2][4] = {};
+                    k4_logits(x, z, qf + c * 8, s4, half_of(c));
+#pragma unroll
+                    for (int i = 0; i < 8; i++) l[i >> 2][c][i & 3] = x[i >> 2][i & 3];
+                }
+            } else
 #pragma unroll
             for (int y = 0; y < (RAW ? 4 : 2); y++) {
                 uint4 z[2][NC];
@@ -139,7 +159,8 @@ template <bool RAW, int R, int J, int TEAM = 1> __global__ void __launch_bounds_
                 for (int i = 0; i < 2; i++) {
                     float f0 = 1.f, f1 = 1.f;
                     fV[0][n][i] = fV[1][n][i] = 1.f;
-                    if (!RAW) {
+                    if (K4) f0 = f1 = 0x1p112f;
+                    else if (!RAW) {
                         const uint2 sc = *(const uint2*)(sm + S::SC + at * 128 + (n * 8 + 2 * t + i) * 8);
                         f0 = e8(sc.x & 255u, 8), f1 = e8(sc.y & 255u, 8), fV[0][n][i] = e8(sc.x >> 8 & 255u, 8), fV[1][n][i] = e8(sc.y >> 8 & 255u, 8);
                     }
@@ -176,6 +197,15 @@ template <bool RAW, int R, int J, int TEAM = 1> __global__ void __launch_bounds_
                 __syncwarp();
                 values(k + S::A);
             }
+            if constexpr (K4) {
+                uint4 z[4];
+#pragma unroll
+                for (int i = 0; i < 4; i++) z[i] = *(const uint4*)(vp + ((i >> 1) * 8 + 2 * t + (i & 1)) * S::VB + g * 16);
+                const unsigned w[2][2] = {{pf[0][0], pf[0][1]}, {pf[0][2], pf[0][3]}};
+#pragma unroll
+                for (int c = 0; c < NC; c++) k4_values(s.o + c * 16, z, w, s4, half_of(c));
+                continue;
+            }
 #pragma unroll
             for (int c = 0; c < NC; c++)
 #pragma unroll
@@ -198,6 +228,10 @@ template <bool RAW, int R, int J, int TEAM = 1> __global__ void __launch_bounds_
         for (int r = 0; r < 2; r++) {
             if (rA + r < 0 || rA + r >= p.T) continue;
             char* d = p.out[h] + (size_t)(rA + r) * p.os[h];
+            if constexpr (K4) {
+#pragma unroll
+                for (int c = 0; c < NC; c++) k4_partial(d, s.o + c * 16, r, half_of(c), t);
+            } else
 #pragma unroll
             for (int c = 0; c < NC; c++) {
                 unsigned m = 0u;

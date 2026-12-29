@@ -1,4 +1,4 @@
-// The FFN launch of a step with 5 to 8 rows, written from zero [m5-rowzero]. Piece of kernels.cuh, behind step_gemv_rows.cuh. The forms that lost (the inputs by cp.async, two groups of
+// The FFN launch of a step with 5 to 8 rows, written from zero [m5-rowzero]. Piece of engine_cards.cuh, behind step_gemv_rows.cuh. The forms that lost (the inputs by cp.async, two groups of
 // rows, a dry pass, the routed w2 from a counter) stand on perf/mistral5-rowzero.
 // What was measured first (K0): a launch is the sum of its blocks' lives over its places, and a block's life is two to four times its instructions, because its
 // trips to memory follow each other while it holds a place. So here a block stays, and the trips of its next unit are under way while this unit's products run.
@@ -14,7 +14,6 @@ constexpr int ZPOOL = 9600;                              // ColL's lists and sum
 // whole converted input (49 KB a group of 8 rows) through its SM's port, on 43 or 86 SMs. Here a block has ONE of the six partial sums (two chunks: 8.2 KB of inputs, read once
 // into shared memory) for six tiles, a tile a warp: 58 KB a block, on 90 blocks. The six partial sums of a tile meet in `part` ([group][tile][6][8 rows][16]); ZS1F adds them in
 // their order, rounds the piece and writes its lists.
-HD constexpr size_t zs1_part(int unit, int nt, int tile, int k) { return ((size_t)(unit * nt + tile) * 6 + k) * 128; }
 template <int POOL = ZPOOL> struct ZS1W {
     GemvP p; const unsigned* xp; float* part;
     static constexpr int RU = 8, NW = 6;

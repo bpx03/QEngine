@@ -82,7 +82,7 @@ k_window(const __grid_constant__ AttP a, long long* stamp = nullptr) {
     auto key_tile = [&](const AttSeg* s, int tile) {
         const int copy = -1 - s->last, i = tile - s->pos / KT;
         if (copy > 0 && i >= 0) return tail_at<false>(a, a.layer, copy, s->kv, i);
-        return t8_at(s->win, a, s->kv, tile);
+        return ring_tile(s->win, a, s->kv, tile);
     };
     // every thread copies its bytes of the next tile of the block's stream. must: wait for the slot; else only if it is free
     int fs = s0, ft = s0 < s1 ? a.seg[s0].a : 0, fi = 0, ci = 0;

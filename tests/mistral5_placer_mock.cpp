@@ -12,7 +12,7 @@
 //     loses its processor in front of the list of layer 5, where nothing misses from there on, and gets it back when the card is one step further at the same layer: 1: that step's list
 //     stands there whole (before the cure: a wait without an end, then "TRAP"); 2: it is half written, still under the old step's tag, and says "miss" (before the cure: the policy gave
 //     up slots of a layer at which the card did not stand: "WRONG ORDER", exit 4)
-// Build: g++ -std=c++20 -O2 -w -pthread -ffp-contract=off -DM5_NG=1 -Isrc/models/mistral5 -Isrc tests/mistral5_placer_mock.cpp src/models/mistral5/moe_lane.cpp src/models/mistral5/moe_lane_step.cpp
+// Build: g++ -std=c++20 -O2 -w -pthread -ffp-contract=off -Isrc/models/mistral5 -Isrc tests/mistral5_placer_mock.cpp src/models/mistral5/moe_lane.cpp src/models/mistral5/moe_lane_step.cpp
 #include <array>
 #include <functional>
 #include <sys/mman.h>
@@ -24,7 +24,7 @@
 #include "moe_lane.h"
 #include "moe_lane_step.h"
 #include "moe_lane_words.h"
-#include "kv_split.h"
+#include "state_split.h"
 #include <chrono>
 #include <condition_variable>
 #include <cstdarg>
@@ -89,13 +89,14 @@ static double now_s() { return std::chrono::duration<double>(std::chrono::steady
 static int env_int(const char* n, int d) { const char* v = getenv(n); return v && *v ? atoi(v) : d; }
 static const char* env_str(const char* n) { return getenv(n); }
 namespace m5 {
-constexpr int TOPK = 10, ISS = 16, LAT = 768, W2S = TOPK * LAT, NEXP = 512, XREC = 256, XW = 12, XUN0 = 16, XUN = XUN0 + TOPK * 32, XTN = 16384, A1S = TOPK * 4096;
+constexpr int ISS = 16, W2S = TOPK * LAT, XREC = 256, XW = 12, XUN0 = 16, XUN = XUN0 + TOPK * 32, XTN = 16384, A1S = TOPK * 4096;
 constexpr bool XTAB = true;
 struct Block { char ffn; bool mqa; };
 struct UnL { int id[320]; };
 struct Card { cudaStream_t s = (cudaStream_t)1; float* w2p; UnL* un; int* ids; void use() const {} int* xn(int) const { return ids; } template <class T> T* mal(u64 n, bool = false) { return (T*)calloc(n, sizeof(T)); } };
 struct Engine { struct Impl; };
 struct Engine::Impl {
+    Shape sh = shape_of(1);
     struct { int rows = 1, mtp = 0; } cfg;
     std::vector<Block> blocks;
     Card c[1];

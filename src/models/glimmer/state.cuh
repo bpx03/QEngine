@@ -384,7 +384,7 @@ struct Engine::Impl {
     void page(int slot, int page, char* const* units, bool save);
     char* next_tables(Card& c);
     void upload(Card& c, char* host, char* card, size_t bytes);
-    void attention_launch(Card& c, bool global, bool dec, const AttP& a, int keys = KEYS_ALL);
+    void attention_launch(Card& c, bool global, bool dec, const AttP& a, int format, int keys = KEYS_ALL);   // format: KvFormat of the keys
     void alloc(Card& c);
     void alloc_pool(Card& c);                                // its K/V pool: behind alloc of every card (Windows: by the commit that is left)
     double commit_cap = 0, commit_seen = 0;                  // Windows: bytes of K/V pool a card may take by the commit left (0: no such limit); the commit left then

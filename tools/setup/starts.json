@@ -1,0 +1,4246 @@
+{
+ "mistral5_need": {
+  "_doc": "m5_run --need of branch refactor/mistral5-cards: cards, mode, place of the K/V rows, then of the fullest card: GiB in front of the pool, GiB of tensors that are no routed experts, bytes a token of the context, bytes a position of the pool",
+  "rows": [
+   [
+    1,
+    "fast",
+    "split",
+    54.139,
+    5.999,
+    194.0,
+    5940.0
+   ],
+   [
+    1,
+    "fast",
+    "ram",
+    54.654,
+    5.999,
+    194.0,
+    1224.0
+   ],
+   [
+    1,
+    "original",
+    "split",
+    55.815,
+    7.732,
+    194.0,
+    5940.0
+   ],
+   [
+    1,
+    "original",
+    "ram",
+    56.331,
+    7.732,
+    194.0,
+    1224.0
+   ],
+   [
+    2,
+    "fast",
+    "split",
+    27.612,
+    3.138,
+    196.0,
+    2970.0
+   ],
+   [
+    2,
+    "fast",
+    "ram",
+    27.805,
+    3.138,
+    196.0,
+    612.0
+   ],
+   [
+    2,
+    "original",
+    "split",
+    28.423,
+    3.884,
+    196.0,
+    2970.0
+   ],
+   [
+    2,
+    "original",
+    "ram",
+    28.616,
+    3.884,
+    196.0,
+    612.0
+   ],
+   [
+    3,
+    "fast",
+    "split",
+    19.017,
+    2.197,
+    196.7,
+    1980.0
+   ],
+   [
+    3,
+    "fast",
+    "ram",
+    19.082,
+    2.197,
+    196.7,
+    408.0
+   ],
+   [
+    3,
+    "original",
+    "split",
+    19.53,
+    2.614,
+    196.7,
+    1980.0
+   ],
+   [
+    3,
+    "original",
+    "ram",
+    19.595,
+    2.614,
+    196.7,
+    408.0
+   ],
+   [
+    4,
+    "fast",
+    "split",
+    14.518,
+    1.708,
+    197.0,
+    1485.0
+   ],
+   [
+    4,
+    "fast",
+    "ram",
+    14.567,
+    1.708,
+    197.0,
+    306.0
+   ],
+   [
+    4,
+    "original",
+    "split",
+    14.882,
+    1.961,
+    197.0,
+    1485.0
+   ],
+   [
+    4,
+    "original",
+    "ram",
+    14.93,
+    1.961,
+    197.0,
+    306.0
+   ]
+  ],
+  "forms": {
+   "_doc": "m5_run --kv-bits BITS --need 23.2, fast mode, 32 rows. need: cards, place of the K/V rows, GiB in front of the pool on card 0, bytes a position of the pool; slots, one card, K/V in RAM: context, GiB in front of the experts, behind them, slots; keep, two cards, K/V in RAM, 262,144 tokens: GiB that the experts leave free",
+   "8": {
+    "need": [
+     [
+      1,
+      "split",
+      54.089,
+      5940.0
+     ],
+     [
+      1,
+      "ram",
+      54.604,
+      1224.0
+     ],
+     [
+      2,
+      "split",
+      27.362,
+      2970.0
+     ],
+     [
+      2,
+      "ram",
+      27.555,
+      612.0
+     ],
+     [
+      3,
+      "split",
+      18.767,
+      1980.0
+     ],
+     [
+      3,
+      "ram",
+      18.832,
+      408.0
+     ],
+     [
+      4,
+      "split",
+      14.268,
+      1485.0
+     ],
+     [
+      4,
+      "ram",
+      14.317,
+      306.0
+     ]
+    ],
+    "slots": [
+     [
+      65536,
+      6.197,
+      1.377,
+      8676
+     ],
+     [
+      262144,
+      6.221,
+      1.474,
+      8456
+     ]
+    ],
+    "keep": 2.18
+   },
+   "4": {
+    "need": [
+     [
+      1,
+      "split",
+      54.089,
+      3636.0
+     ],
+     [
+      1,
+      "ram",
+      54.354,
+      1224.0
+     ],
+     [
+      2,
+      "split",
+      27.33,
+      1818.0
+     ],
+     [
+      2,
+      "ram",
+      27.43,
+      612.0
+     ],
+     [
+      3,
+      "split",
+      18.704,
+      1212.0
+     ],
+     [
+      3,
+      "ram",
+      18.738,
+      408.0
+     ],
+     [
+      4,
+      "split",
+      14.197,
+      909.0
+     ],
+     [
+      4,
+      "ram",
+      14.222,
+      306.0
+     ]
+    ],
+    "slots": [
+     [
+      65536,
+      6.197,
+      1.362,
+      8732
+     ],
+     [
+      262144,
+      6.221,
+      1.412,
+      8540
+     ]
+    ],
+    "keep": 2.047
+   },
+   "16": {
+    "need": [
+     [
+      1,
+      "split",
+      54.089,
+      10404.0
+     ],
+     [
+      1,
+      "ram",
+      55.089,
+      1224.0
+     ],
+     [
+      2,
+      "split",
+      27.423,
+      5202.0
+     ],
+     [
+      2,
+      "ram",
+      27.797,
+      612.0
+     ],
+     [
+      3,
+      "split",
+      18.889,
+      3468.0
+     ],
+     [
+      3,
+      "ram",
+      19.015,
+      408.0
+     ],
+     [
+      4,
+      "split",
+      14.406,
+      2601.0
+     ],
+     [
+      4,
+      "ram",
+      14.5,
+      306.0
+     ]
+    ],
+    "slots": [
+     [
+      65536,
+      6.197,
+      1.408,
+      8570
+     ],
+     [
+      262144,
+      6.221,
+      1.595,
+      8290
+     ]
+    ],
+    "keep": 2.438
+   }
+  }
+ },
+ "_doc": "Starts of real servers: what tools/setup/sizing.py is held against, and what the setup counts when it says what an estimate is based on (starts.py). Without \"issue\": the test computer (3 x 24 GB, RTX 3090, MemTotal 269.7 GB = 251.2 GiB), copied from the logs. With \"issue\": sent in by a user with ./start.sh --share, added by tools/setup/add_result.py, not checked by us; its computer stands in the start itself. free_mb null: nobody looked; the card with display true draws a desktop; held: a 24 GB card that was told to have less.",
+ "ram_total_gb": 251.2,
+ "card": "RTX 3090",
+ "starts": [
+  {
+   "model": "qwen27",
+   "version": "2.1.0",
+   "date": "2026-12-09",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {},
+   "real": {
+    "pool": 166912,
+    "ctx": 166912,
+    "idle_ram": 43.0
+   },
+   "log": [
+    "dynamic slots: KV pool 166912 tokens with 1 slot backed, 18432 with all 16",
+    "KV pool: 166912 tokens shared by 16 sequence slots (max context 166912)",
+    "GPU0: weights 14.74 GB, cache+act 8.14 GB",
+    "host RAM plan: MemTotal 269.7 GB, MemAvailable 252.7 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 26.4 GB; KV archive 34.4 GB + pinned prefixes 8.6 GB; reduced: nothing",
+    "context: requested 262144 tokens, KV pool 166912 tokens, served 166912 tokens per conversation (lowered: by the engine (KV pool, GPU memory or the YaRN factor; see its start-up lines); longer requests"
+   ]
+  },
+  {
+   "model": "qwen27",
+   "version": "2.0.0",
+   "date": "2026-12-09",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "max_ctx": 204800
+   },
+   "real": {
+    "pool": 204800,
+    "ctx": 204800,
+    "idle_ram": 43.0
+   },
+   "log": [
+    "dynamic slots: KV pool 204800 tokens with 1 slot backed, 57344 with all 16",
+    "KV pool: 204800 tokens shared by 16 sequence slots (max context 204800)",
+    "GPU0: weights 13.78 GB, cache+act 9.23 GB",
+    "host RAM plan: MemTotal 269.7 GB, MemAvailable 252.2 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 26.4 GB; KV archive 34.4 GB + pinned prefixes 8.6 GB; reduced: nothing",
+    "context: requested 204800 tokens, KV pool 204800 tokens, served 204800 tokens per conversation"
+   ]
+  },
+  {
+   "model": "qwen27",
+   "version": "2.0.0",
+   "date": "2026-12-09",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "max_ctx": 131072,
+    "drafts": "mtp"
+   },
+   "note": "QE_DRAFTER=mtp",
+   "real": {
+    "pool": 204800,
+    "ctx": 131072,
+    "idle_ram": 43.0
+   },
+   "log": [
+    "dynamic slots: KV pool 204800 tokens with 1 slot backed, 57344 with all 16",
+    "KV pool: 204800 tokens shared by 16 sequence slots (max context 131072)",
+    "GPU0: weights 13.78 GB, cache+act 9.23 GB",
+    "host RAM plan: MemTotal 269.7 GB, MemAvailable 252.2 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 26.4 GB; KV archive 34.4 GB + pinned prefixes 8.6 GB; reduced: nothing",
+    "context: requested 131072 tokens, KV pool 204800 tokens, served 131072 tokens per conversation"
+   ]
+  },
+  {
+   "model": "qwen27",
+   "version": "2.6.0",
+   "date": "2026-12-21",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {},
+   "real": {
+    "pool": 817152,
+    "ctx": 262144,
+    "idle_ram": 73.1
+   },
+   "log": [
+    "dynamic slots: KV pool 817152 tokens with 1 slot backed, 666624 with all 16",
+    "KV pool: 817152 tokens shared by 16 sequence slots (max context 262144)",
+    "GPU0: weights 7.51 GB, cache+act 15.57 GB",
+    "GPU1: weights 7.51 GB, cache+act 15.57 GB",
+    "host RAM plan: MemTotal 269.7 GB, MemAvailable 243.6 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 26.4 GB; KV archive 64.5 GB (33 % of the 193.6 GB left: follows the host RAM",
+    "context: requested 262144 tokens, KV pool 817152 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "qwen27",
+   "version": "2.6.1",
+   "date": "2026-12-22",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "max_ctx": 65536
+   },
+   "real": {
+    "pool": 1372160,
+    "ctx": 65536,
+    "idle_ram": 73.1
+   },
+   "log": [
+    "KV split: GPU0 holds 0.375 of kv1, GPU2 0.375 of kv2 (free past the reserve 15.49 / 14.51 / 15.51 GB, pool 1287084 tokens, fresh choice 1288481) [shares kept from the previous run]",
+    "dynamic slots: KV pool 1372160 tokens with 1 slot backed, 1218560 with all 16",
+    "KV pool: 1372160 tokens shared by 16 sequence slots (max context 65536) (kv heads split by position)",
+    "GPU0: weights 5.31 GB, cache+act 17.74 GB",
+    "GPU1: weights 5.25 GB, cache+act 16.33 GB",
+    "GPU2: weights 5.25 GB, cache+act 17.73 GB",
+    "host RAM plan: MemTotal 269.7 GB, MemAvailable 199.2 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 26.5 GB; KV archive 64.5 GB (33 % of the 193.5 GB left: follows the host RAM",
+    "context: requested 65536 tokens, KV pool 1372160 tokens, served 65536 tokens per conversation"
+   ]
+  },
+  {
+   "model": "qwen27",
+   "version": "2.1.0",
+   "date": "2026-12-09",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "free_vram": "1.5,3,1.5"
+   },
+   "real": {
+    "pool": 1291264,
+    "ctx": 262144,
+    "idle_ram": 43.0
+   },
+   "log": [
+    "KV split: GPU0 holds 0.469 of kv1, GPU2 0.312 of kv2 (free past the reserve 15.50 / 12.99 / 14.09 GB, pool 1207701 tokens, fresh choice 1207701)",
+    "dynamic slots: KV pool 1291264 tokens with 1 slot backed, 1129472 with all 16",
+    "KV pool: 1291264 tokens shared by 16 sequence slots (max context 262144) (kv heads split by position)",
+    "GPU0: weights 5.31 GB, cache+act 17.74 GB",
+    "GPU1: weights 5.25 GB, cache+act 15.05 GB",
+    "GPU2: weights 5.25 GB, cache+act 16.06 GB",
+    "host RAM plan: MemTotal 269.7 GB, MemAvailable 251.6 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 26.5 GB; KV archive 34.4 GB + pinned prefixes 8.6 GB; reduced: nothing",
+    "context: requested 262144 tokens, KV pool 1291264 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "qwen27",
+   "version": "2.6.0",
+   "date": "2026-12-21",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "max_ctx": 524288,
+    "free_vram": "1.5,3,1.5",
+    "checkpoint": "int8",
+    "idle_ram": 137.4
+   },
+   "note": "INT8",
+   "real": {
+    "pool": 962560,
+    "ctx": 524288,
+    "idle_ram": 146.0
+   },
+   "log": [
+    "KV split: GPU0 holds 0.438 of kv1, GPU2 0.469 of kv2 (free past the reserve 11.33 / 8.79 / 11.35 GB, pool 886332 tokens, fresh choice 886332)",
+    "dynamic slots: KV pool 962560 tokens with 1 slot backed, 786432 with all 16",
+    "KV pool: 962560 tokens shared by 16 sequence slots (max context 524288) (kv heads split by position)",
+    "GPU0: weights 9.57 GB, cache+act 13.27 GB",
+    "GPU1: weights 9.44 GB, cache+act 10.58 GB",
+    "GPU2: weights 9.45 GB, cache+act 13.53 GB",
+    "host RAM plan: MemTotal 269.7 GB, MemAvailable 250.6 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 26.5 GB; KV archive 137.4 GB (QE_KV_ARCHIVE_GB) + pinned prefixes 8.6 GB; re"
+   ]
+  },
+  {
+   "model": "gpt-oss",
+   "version": "2.6.0",
+   "date": "2026-12-21",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {},
+   "real": {
+    "pool": 146128,
+    "ctx": 131072
+   },
+   "log": [
+    "gptoss: ready in 13.2 s, context 146128 rows",
+    "gptoss: K/V pool 146128 rows for 8 slots (every row that fits; GPTOSS_POOL_ROWS=N pins it), context per conversation 131072 rows",
+    "context: requested 131072 tokens, KV pool 146128 tokens, served 131072 tokens per conversation"
+   ]
+  },
+  {
+   "model": "inkling",
+   "version": "2.7.0",
+   "date": "2026-12-26",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "max_ctx": 1048576,
+    "kv_bits": "16"
+   },
+   "note": "the server asks for 1M by default",
+   "real": {
+    "pool": 122880,
+    "ctx": 122848,
+    "vram": [
+     24.32
+    ]
+   },
+   "log": [
+    "[ink] server pool: 8 slots (dynamic: one ring set at load, the others backed on use from the pool's top rows, 0.34 GB each), 122880 rows (7.30 GB free after the weights; drafter on; every ring set at ",
+    "[ink] device total 24.32 GB (max_ctx 122880, pool 122880 rows, 8 slots)",
+    "inkling: K/V pool 122880 rows for 8 slots (every row that fits), context per conversation 122848 tokens, drafter on, 34.1 KB per row",
+    "context: requested 122848 tokens, KV pool 122880 tokens, served 122848 tokens per conversation"
+   ]
+  },
+  {
+   "model": "inkling",
+   "version": "2.7.0",
+   "date": "2026-12-26",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "max_ctx": 1048576,
+    "kv_bits": "16"
+   },
+   "real": {
+    "pool": 565248,
+    "ctx": 565216,
+    "vram": [
+     24.31,
+     24.31
+    ]
+   },
+   "log": [
+    "[ink] server pool: 8 slots, 566272 rows (16.07 GB free after the weights; drafter on)",
+    "[ink] server pool: 8 slots, 565248 rows (16.05 GB free after the weights; drafter on)",
+    "[ink] device total 24.31 GB (max_ctx 565248, pool 565248 rows, 8 slots)",
+    "inkling: K/V pool 565248 rows for 8 slots (every row that fits), context per conversation 565216 tokens, drafter on, 36.1 KB per row",
+    "context: requested 565216 tokens, KV pool 565248 tokens, served 565216 tokens per conversation"
+   ]
+  },
+  {
+   "model": "inkling",
+   "version": "1.5.1",
+   "date": "2026-11-25",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "max_ctx": 1048576,
+    "weights": "original",
+    "kv_bits": "16"
+   },
+   "note": "an old version (1.5.1)",
+   "real": {
+    "pool": 543744,
+    "ctx": 543712,
+    "vram": [
+     24.24,
+     24.24
+    ]
+   },
+   "log": [
+    "[ink] server pool: 8 slots, 544768 rows (15.67 GB free after the weights; drafter on)",
+    "[ink] server pool: 8 slots, 543744 rows (15.65 GB free after the weights; drafter on)",
+    "[ink] device total 24.24 GB (max_ctx 543744, pool 543744 rows, 8 slots)",
+    "inkling: K/V pool 543744 rows for 8 slots (every row that fits), context per conversation 543712 tokens, drafter on, 36.1 KB per row",
+    "context: requested 543712 tokens, KV pool 543744 tokens, served 543712 tokens per conversation"
+   ]
+  },
+  {
+   "model": "glimmer",
+   "version": "2.7.0",
+   "date": "2026-12-26",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {},
+   "real": {
+    "pool": 1924608,
+    "ctx": 262144
+   },
+   "log": [
+    "[glimmer] runs on card 0",
+    "[glimmer] weights on card 0: 13.68 GB, drafter 1.46 GB",
+    "[glimmer] card 0: K/V pool 8.32 GB, 7637 pages: 1471488 positions beside 16 window rings",
+    "[glimmer] 16 slots, host memory for idle conversations up to 94 GB",
+    "context: requested 262144 tokens, KV pool 1924608 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "glimmer",
+   "version": "2.7.2",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "drafts": "off"
+   },
+   "note": "without the assistant model",
+   "real": {
+    "pool": 2297856,
+    "ctx": 262144
+   },
+   "log": [
+    "[glimmer] runs on card 0",
+    "[glimmer] weights on card 0: 13.68 GB, drafter 0.00 GB",
+    "[glimmer] card 0: K/V pool 10.00 GB, 9177 pages: 2029568 positions beside 16 window rings",
+    "[glimmer] card 0: K/V pool 9.87 GB with room for the graphs, 9054 pages",
+    "[glimmer] 16 slots, host memory for idle conversations up to 94 GB",
+    "context: requested 262144 tokens, KV pool 2297856 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "glimmer",
+   "version": "2.6.1",
+   "date": "2026-12-22",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "max_ctx": 131072,
+    "max_seqs": 8,
+    "vision": 0
+   },
+   "real": {
+    "pool": 1946624,
+    "ctx": 131072
+   },
+   "log": [
+    "[glimmer] runs on card 0",
+    "[glimmer] weights on card 0: 13.68 GB, drafter 1.44 GB",
+    "[glimmer] card 0: K/V pool 8.41 GB, 7723 pages: 1735168 positions beside 8 window rings",
+    "[glimmer] 8 slots, host memory for idle conversations up to 12 GB",
+    "context: requested 131072 tokens, KV pool 1946624 tokens, served 131072 tokens per conversation"
+   ]
+  },
+  {
+   "model": "glimmer",
+   "version": "2.7.2",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {},
+   "real": {
+    "pool": 4270080,
+    "ctx": 262144
+   },
+   "log": [
+    "[glimmer] runs on cards 0, 1",
+    "[glimmer] weights on card 1: 13.34 GB, drafter 0.82 GB",
+    "[glimmer] weights on card 0: 13.33 GB, drafter 0.82 GB",
+    "[glimmer] card 0: K/V pool 9.19 GB, 8438 pages: 3517440 positions beside 16 window rings",
+    "[glimmer] card 1: K/V pool 9.19 GB, 8438 pages: 3517440 positions beside 16 window rings",
+    "[glimmer] 16 slots, host memory for idle conversations up to 94 GB",
+    "context: requested 262144 tokens, KV pool 4270080 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "glimmer",
+   "version": "2.7.0",
+   "date": "2026-12-26",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {},
+   "real": {
+    "pool": 4398592,
+    "ctx": 262144
+   },
+   "log": [
+    "[glimmer] runs on cards 0, 1, 2",
+    "[glimmer] weights on card 2: 13.22 GB, drafter 0.61 GB",
+    "[glimmer] weights on card 1: 13.22 GB, drafter 0.61 GB",
+    "[glimmer] weights on card 0: 13.22 GB, drafter 0.60 GB",
+    "[glimmer] card 2: K/V pool 9.46 GB, 8684 pages: 3684352 positions beside 16 window rings",
+    "[glimmer] card 0: K/V pool 9.46 GB, 8684 pages: 3725312 positions beside 16 window rings",
+    "[glimmer] 16 slots, host memory for idle conversations up to 94 GB",
+    "context: requested 262144 tokens, KV pool 4398592 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "glimmer",
+   "version": "2.7.1",
+   "date": "2026-12-28",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "max_ctx": 1048576,
+    "idle_ram": 68.7
+   },
+   "real": {
+    "pool": 4398592,
+    "ctx": 1048576
+   },
+   "log": [
+    "[glimmer] runs on cards 0, 1, 2",
+    "[glimmer] weights on card 1: 13.22 GB, drafter 0.61 GB",
+    "[glimmer] weights on card 2: 13.22 GB, drafter 0.61 GB",
+    "[glimmer] weights on card 0: 13.22 GB, drafter 0.60 GB",
+    "[glimmer] card 0: K/V pool 9.46 GB, 8684 pages: 3725312 positions beside 16 window rings",
+    "[glimmer] card 2: K/V pool 9.46 GB, 8684 pages: 3684352 positions beside 16 window rings",
+    "[glimmer] 16 slots, host memory for idle conversations up to 69 GB",
+    "context: requested 1048576 tokens, KV pool 4398592 tokens, served 1048576 tokens per conversation"
+   ]
+  },
+  {
+   "model": "qwen4",
+   "version": "2.7.0",
+   "date": "2026-12-26",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {},
+   "real": {
+    "pool": 262144,
+    "ctx": 262144,
+    "experts_ram": 4.0,
+    "idle_ram": 71.5,
+    "pinned": 24.8,
+    "vram": [
+     24.9
+    ]
+   },
+   "log": [
+    "[flash] GPU0 expert budget: 12.78 GiB free -> 31167 of 40960 routed groups on the device, 9793 host-backed (3.97 GB)",
+    "[qflash] GPU0: 24.00 GB weights+state, 3.97 GB cold experts in host memory, 0.45 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 259.4 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 2.6 GB; experts in host memory 4.0 GB (estimate 6.7 GB), n-gram tab",
+    "[qflash] 32 sequence slots over a pool of 512 periods; archive: 63.5 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 262144 tokens, KV pool 262144 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "qwen4",
+   "version": "2.7.0",
+   "date": "2026-12-26",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "max_ctx": 32768,
+    "max_seqs": 4
+   },
+   "real": {
+    "pool": 32768,
+    "ctx": 32768,
+    "experts_ram": 0.0,
+    "idle_ram": 71.6,
+    "pinned": 20.8,
+    "vram": [
+     23.0
+    ]
+   },
+   "log": [
+    "[flash] GPU0 expert budget: 17.88 GiB free -> 40960 of 40960 routed groups on the device, 0 host-backed (0.00 GB)",
+    "[qflash] GPU0: 22.14 GB weights+state, 0.00 GB cold experts in host memory, 2.20 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 258.5 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 2.3 GB; experts in host memory 0.0 GB (estimate 6.7 GB), n-gram tab",
+    "[qflash] 4 sequence slots over a pool of 64 periods; archive: 63.6 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 32768 tokens, KV pool 32768 tokens, served 32768 tokens per conversation"
+   ]
+  },
+  {
+   "model": "qwen4",
+   "version": "2.7.2",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {},
+   "real": {
+    "pool": 834560,
+    "ctx": 262144,
+    "experts_ram": 0.0,
+    "idle_ram": 73.6,
+    "pinned": 20.8,
+    "vram": [
+     24.0,
+     24.0
+    ]
+   },
+   "log": [
+    "[flash] GPU0 expert budget: 9.12 GiB free -> 20480 of 20480 routed groups on the device, 0 host-backed (0.00 GB)",
+    "[flash] GPU1 expert budget: 9.09 GiB free -> 20480 of 20480 routed groups on the device, 0 host-backed (0.00 GB)",
+    "[qflash] GPU0: 18.48 GB weights+state, 0.00 GB cold experts in host memory, 1.25 GiB free",
+    "[qflash] GPU1: 18.53 GB weights+state, 0.00 GB cold experts in host memory, 1.22 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 259.7 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 3.0 GB; experts in host memory 0.0 GB (estimate 0.0 GB), n-gram tab",
+    "[qflash] 32 sequence slots over a pool of 815 periods; archive: 65.6 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 262144 tokens, KV pool 834560 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "qwen4",
+   "version": "2.7.2",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "split": "tp"
+   },
+   "note": "D3 off by FLASH_DETERMINISTIC=1",
+   "real": {
+    "pool": 1575936,
+    "ctx": 262144,
+    "experts_ram": 0.0,
+    "idle_ram": 73.6,
+    "pinned": 20.8,
+    "vram": [
+     24.3,
+     24.3
+    ]
+   },
+   "log": [
+    "[flash] GPU0 expert budget: 8.87 GiB free -> 20480 of 20480 routed groups on the device, 0 host-backed (0.00 GB)",
+    "[flash] GPU1 expert budget: 8.88 GiB free -> 20480 of 20480 routed groups on the device, 0 host-backed (0.00 GB)",
+    "[qflash] GPU0: 23.21 GB weights+state, 0.00 GB cold experts in host memory, 0.99 GiB free",
+    "[qflash] GPU1: 23.21 GB weights+state, 0.00 GB cold experts in host memory, 1.00 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 259.6 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 3.0 GB; experts in host memory 0.0 GB (estimate 0.0 GB), n-gram tab",
+    "[qflash] 32 sequence slots over a pool of 1539 periods; archive: 65.6 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 262144 tokens, KV pool 1575936 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "qwen4",
+   "version": "2.7.2",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {},
+   "note": "three cards: a pair and a single one",
+   "real": {
+    "pool": 1111040,
+    "ctx": 262144,
+    "experts_ram": 3.3,
+    "idle_ram": 63.8,
+    "pinned": 44.9,
+    "vram": [
+     23.4,
+     23.4,
+     25.0
+    ]
+   },
+   "log": [
+    "[r1] QEngine 2.7.2 (build q4onecard, tree fb8a1cf-dirty)",
+    "[r0] QEngine 2.7.2 (build q4onecard, tree fb8a1cf-dirty)",
+    "[r0] [flash] GPU1 expert budget: 9.73 GiB free -> 20480 of 20480 routed groups on the device, 0 host-backed (0.00 GB)",
+    "[r0] [flash] GPU0 expert budget: 9.71 GiB free -> 20480 of 20480 routed groups on the device, 0 host-backed (0.00 GB)",
+    "[r0] [qflash] GPU0: 17.86 GB weights+state, 0.00 GB cold experts in host memory, 1.84 GiB free",
+    "[r0] [qflash] GPU1: 17.86 GB weights+state, 0.00 GB cold experts in host memory, 1.85 GiB free",
+    "[r0] [qflash] host RAM plan: MemTotal 156.0 GB, MemAvailable 128.9 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 2.6 GB; experts in host memory 0.0 GB (estimate 0.0 GB), n-gra",
+    "[r0] [qflash] 16 sequence slots over a pool of 829 periods; archive: 29.1 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 4.0 GB",
+    "[r1] [flash] GPU0 expert budget: 13.24 GiB free -> 32717 of 40960 routed groups on the device, 8243 host-backed (3.34 GB)",
+    "[r1] [qflash] GPU0: 23.19 GB weights+state, 3.34 GB cold experts in host memory, 0.37 GiB free",
+    "[r1] [qflash] host RAM plan: MemTotal 156.0 GB, MemAvailable 128.9 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 2.5 GB; experts in host memory 3.3 GB (estimate 7.6 GB), n-gra",
+    "[r1] [qflash] 16 sequence slots over a pool of 512 periods; archive: 26.7 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 4.0 GB",
+    "[r1] context: requested 262144 tokens, KV pool 262144 tokens, served 262144 tokens per conversation",
+    "[r0] context: requested 262144 tokens, KV pool 848896 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "qwen4",
+   "version": "2.2.0",
+   "date": "2026-12-11",
+   "cards": [
+    {
+     "total_mb": 8192,
+     "free_mb": 7502,
+     "display": false
+    }
+   ],
+   "choice": {},
+   "note": "a 24 GB card that says it has 8 GB",
+   "real": {
+    "pool": 57344,
+    "ctx": 57344,
+    "experts_ram": 16.3,
+    "idle_ram": 56.0,
+    "pinned": 37.1
+   },
+   "log": [
+    "[qflash] context 262144 -> 57344 tokens to fit the cards' memory (GPU0 7.5 GB free; the fit plans about 9.8 GB per card at 262144 with 4 slots, 7.3 GB at 57344). For more context: (FLASH_CTX_FIT=0 doe",
+    "[flash] GPU0 expert budget: 1.74 GiB free -> 757 of 40960 routed groups on the device, 40203 host-backed (16.30 GB)",
+    "[qflash] GPU0: 6.53 GB weights+state, 16.30 GB cold experts in host memory, 0.39 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 258.8 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 2.0 GB; experts in host memory 16.3 GB (estimate 16.6 GB), n-gram t",
+    "[qflash] 4 sequence slots over a pool of 112 periods; archive: 48.0 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 262144 tokens, KV pool 57344 tokens, served 57344 tokens per conversation (lowered: by the engine (KV pool, GPU memory or the YaRN factor; see its start-up lines); longer requests g"
+   ],
+   "held": true
+  },
+  {
+   "model": "qwen4",
+   "version": "2.2.0",
+   "date": "2026-12-12",
+   "cards": [
+    {
+     "total_mb": 8192,
+     "free_mb": 7502,
+     "display": false
+    }
+   ],
+   "choice": {
+    "kv_bits": 4
+   },
+   "note": "a 24 GB card that says it has 8 GB",
+   "real": {
+    "pool": 106496,
+    "ctx": 106496,
+    "experts_ram": 16.4,
+    "idle_ram": 56.0,
+    "pinned": 37.2
+   },
+   "log": [
+    "[qflash] context 262144 -> 106496 tokens to fit the cards' memory (GPU0 7.5 GB free; the fit plans about 8.4 GB per card at 262144 with 4 slots, 7.3 GB at 106496). For more context: (FLASH_CTX_FIT=0 d",
+    "[flash] GPU0 expert budget: 1.61 GiB free -> 421 of 40960 routed groups on the device, 40539 host-backed (16.44 GB)",
+    "[qflash] GPU0: 6.50 GB weights+state, 16.44 GB cold experts in host memory, 0.40 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 259.4 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 2.0 GB; experts in host memory 16.4 GB (estimate 16.6 GB), n-gram t",
+    "[qflash] 4 sequence slots over a pool of 208 periods; archive: 48.0 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 262144 tokens, KV pool 106496 tokens, served 106496 tokens per conversation (lowered: by the engine (KV pool, GPU memory or the YaRN factor; see its start-up lines); longer requests"
+   ],
+   "held": true
+  },
+  {
+   "model": "qwen4",
+   "version": "2.2.0",
+   "date": "2026-12-12",
+   "cards": [
+    {
+     "total_mb": 8192,
+     "free_mb": 7502,
+     "display": false
+    }
+   ],
+   "choice": {
+    "kv_bits": 4,
+    "kv_place": "ram"
+   },
+   "note": "a 24 GB card that says it has 8 GB",
+   "real": {
+    "pool": 417280,
+    "ctx": 90112,
+    "experts_ram": 16.5,
+    "idle_ram": 56.0,
+    "pinned": 39.9
+   },
+   "log": [
+    "[qflash] context 262144 -> 90112 tokens to fit the cards' memory (GPU0 7.5 GB free; the fit plans about 9.0 GB per card at 262144 with 4 slots, 7.4 GB at 90112). For more context: (FLASH_CTX_FIT=0 doe",
+    "[flash] KV in RAM: 1.00M tokens asked, 0.42M tokens planned (host RAM plan: next to the experts and the n-gram table within MemAvailable - margin)",
+    "[flash] KV in RAM: 0.42M tokens = ~2.6 GB pinned (all conversations together), max 90112 per conversation; VRAM: 294 MB indexer keys + 415 MB block cache per card",
+    "[flash] GPU0 expert budget: 1.55 GiB free -> 261 of 40960 routed groups on the device, 40699 host-backed (16.50 GB)",
+    "[qflash] GPU0: 6.51 GB weights+state, 16.50 GB cold experts in host memory, 0.40 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 259.3 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 2.0 GB; experts in host memory 16.5 GB (estimate 16.6 GB), n-gram t",
+    "[qflash] 4 sequence slots over a pool of 815 periods; archive: 48.0 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 262144 tokens, KV pool 417280 tokens, served 90112 tokens per conversation (lowered: by the engine (KV pool, GPU memory or the YaRN factor; see its start-up lines); longer requests "
+   ],
+   "held": true
+  },
+  {
+   "model": "qwen4",
+   "version": "2.2.0",
+   "date": "2026-12-11",
+   "cards": [
+    {
+     "total_mb": 12288,
+     "free_mb": 11598,
+     "display": false
+    }
+   ],
+   "choice": {},
+   "note": "a 24 GB card that says it has 12 GB",
+   "real": {
+    "pool": 262144,
+    "ctx": 262144,
+    "experts_ram": 15.0,
+    "idle_ram": 56.0,
+    "pinned": 35.8
+   },
+   "log": [
+    "[flash] GPU0 expert budget: 2.90 GiB free -> 3859 of 40960 routed groups on the device, 37101 host-backed (15.04 GB)",
+    "[qflash] GPU0: 10.83 GB weights+state, 15.04 GB cold experts in host memory, 0.40 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 258.6 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 2.0 GB; experts in host memory 15.0 GB (estimate 16.6 GB), n-gram t",
+    "[qflash] 4 sequence slots over a pool of 512 periods; archive: 48.0 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 262144 tokens, KV pool 262144 tokens, served 262144 tokens per conversation"
+   ],
+   "held": true
+  },
+  {
+   "model": "qwen4",
+   "version": "2.2.0",
+   "date": "2026-12-11",
+   "cards": [
+    {
+     "total_mb": 16384,
+     "free_mb": 15694,
+     "display": false
+    }
+   ],
+   "choice": {},
+   "note": "a 24 GB card that says it has 16 GB",
+   "real": {
+    "pool": 262144,
+    "ctx": 262144,
+    "experts_ram": 10.5,
+    "idle_ram": 56.0,
+    "pinned": 31.3
+   },
+   "log": [
+    "[flash] GPU0 expert budget: 6.90 GiB free -> 15042 of 40960 routed groups on the device, 25918 host-backed (10.51 GB)",
+    "[qflash] GPU0: 15.13 GB weights+state, 10.51 GB cold experts in host memory, 0.40 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 258.9 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 2.0 GB; experts in host memory 10.5 GB (estimate 15.6 GB), n-gram t",
+    "[qflash] 4 sequence slots over a pool of 512 periods; archive: 48.0 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 262144 tokens, KV pool 262144 tokens, served 262144 tokens per conversation"
+   ],
+   "held": true
+  },
+  {
+   "model": "qwen4",
+   "version": "2.2.0",
+   "date": "2026-12-12",
+   "cards": [
+    {
+     "total_mb": 8192,
+     "free_mb": 7502,
+     "display": false
+    },
+    {
+     "total_mb": 8192,
+     "free_mb": 7502,
+     "display": false
+    }
+   ],
+   "choice": {
+    "checkpoint": "int6"
+   },
+   "note": "24 GB cards that say they have 8 GB; 6-bit experts",
+   "real": {
+    "pool": 262144,
+    "ctx": 262144,
+    "experts_ram": 23.8,
+    "idle_ram": 56.0,
+    "pinned": 44.6
+   },
+   "log": [
+    "[flash] GPU0 expert budget: 1.58 GiB free -> 682 of 20480 routed groups on the device, 19798 host-backed (11.92 GB)",
+    "[flash] GPU1 expert budget: 1.58 GiB free -> 677 of 20480 routed groups on the device, 19803 host-backed (11.92 GB)",
+    "[qflash] GPU0: 6.38 GB weights+state, 11.92 GB cold experts in host memory, 0.40 GiB free",
+    "[qflash] GPU1: 6.37 GB weights+state, 11.92 GB cold experts in host memory, 0.40 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 258.7 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 2.0 GB; experts in host memory 23.8 GB (estimate 24.7 GB), n-gram t",
+    "[qflash] 4 sequence slots over a pool of 256 periods; archive: 48.0 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 262144 tokens, KV pool 262144 tokens, served 262144 tokens per conversation"
+   ],
+   "held": true
+  },
+  {
+   "model": "qwen4",
+   "version": "2.2.0",
+   "date": "2026-12-12",
+   "cards": [
+    {
+     "total_mb": 12288,
+     "free_mb": 11598,
+     "display": false
+    },
+    {
+     "total_mb": 12288,
+     "free_mb": 11598,
+     "display": false
+    }
+   ],
+   "choice": {
+    "checkpoint": "int6"
+   },
+   "note": "24 GB cards that say they have 12 GB; 6-bit experts",
+   "real": {
+    "pool": 262144,
+    "ctx": 262144,
+    "experts_ram": 17.0,
+    "idle_ram": 56.0,
+    "pinned": 37.8
+   },
+   "log": [
+    "[flash] GPU0 expert budget: 4.63 GiB free -> 6368 of 20480 routed groups on the device, 14112 host-backed (8.50 GB)",
+    "[flash] GPU1 expert budget: 4.62 GiB free -> 6363 of 20480 routed groups on the device, 14117 host-backed (8.50 GB)",
+    "[qflash] GPU0: 10.64 GB weights+state, 8.50 GB cold experts in host memory, 0.41 GiB free",
+    "[qflash] GPU1: 10.64 GB weights+state, 8.50 GB cold experts in host memory, 0.41 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 259.0 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 2.6 GB; experts in host memory 17.0 GB (estimate 20.8 GB), n-gram t",
+    "[qflash] 16 sequence slots over a pool of 256 periods; archive: 48.0 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 262144 tokens, KV pool 262144 tokens, served 262144 tokens per conversation"
+   ],
+   "held": true
+  },
+  {
+   "model": "qwen4",
+   "version": "2.2.0",
+   "date": "2026-12-12",
+   "cards": [
+    {
+     "total_mb": 16384,
+     "free_mb": 15694,
+     "display": false
+    },
+    {
+     "total_mb": 16384,
+     "free_mb": 15694,
+     "display": false
+    }
+   ],
+   "choice": {
+    "checkpoint": "int6"
+   },
+   "note": "24 GB cards that say they have 16 GB; 6-bit experts",
+   "real": {
+    "pool": 262144,
+    "ctx": 262144,
+    "experts_ram": 8.0,
+    "idle_ram": 56.0,
+    "pinned": 28.8
+   },
+   "log": [
+    "[flash] GPU1 expert budget: 8.64 GiB free -> 13828 of 20480 routed groups on the device, 6652 host-backed (4.01 GB)",
+    "[flash] GPU0 expert budget: 8.63 GiB free -> 13805 of 20480 routed groups on the device, 6675 host-backed (4.02 GB)",
+    "[qflash] GPU0: 14.93 GB weights+state, 4.02 GB cold experts in host memory, 0.43 GiB free",
+    "[qflash] GPU1: 14.95 GB weights+state, 4.01 GB cold experts in host memory, 0.43 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 259.0 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 2.6 GB; experts in host memory 8.0 GB (estimate 12.2 GB), n-gram ta",
+    "[qflash] 16 sequence slots over a pool of 256 periods; archive: 48.0 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 262144 tokens, KV pool 262144 tokens, served 262144 tokens per conversation"
+   ],
+   "held": true
+  },
+  {
+   "model": "qwen4",
+   "version": "2.3.0",
+   "date": "2026-12-13",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 17405,
+     "display": false,
+     "stays": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 21124,
+     "display": false,
+     "stays": true
+    }
+   ],
+   "choice": {
+    "max_ctx": 1048576,
+    "vision": 1,
+    "checkpoint": "int6",
+    "idle_ram": 128,
+    "max_seqs": 16
+   },
+   "note": "another program held memory of both cards; 6-bit experts",
+   "real": {
+    "pool": 802816,
+    "ctx": 802816,
+    "experts_ram": 8.1,
+    "idle_ram": 136.0,
+    "pinned": 28.9,
+    "vram": [
+     24.7,
+     24.7
+    ]
+   },
+   "log": [
+    "[qflash] context 1048576 -> 802816 tokens to fit the cards' memory (GPU0 17.8 GB free; the fit plans about 19.8 GB per card at 1048576 with 16 slots, 16.7 GB at 802816). For more context: 1) fewer slo",
+    "[flash] GPU1 expert budget: 10.57 GiB free -> 17166 of 20480 routed groups on the device, 3314 host-backed (2.00 GB)",
+    "[flash] GPU0 expert budget: 6.96 GiB free -> 10415 of 20480 routed groups on the device, 10065 host-backed (6.06 GB)",
+    "[qflash] GPU0: 16.59 GB weights+state, 6.06 GB cold experts in host memory, 0.58 GiB free",
+    "[qflash] GPU1: 20.45 GB weights+state, 2.00 GB cold experts in host memory, 0.59 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 241.5 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 2.6 GB; experts in host memory 8.1 GB (estimate 4.6 GB), n-gram tab",
+    "[qflash] 16 sequence slots over a pool of 784 periods; archive: 128.0 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 1048576 tokens, KV pool 802816 tokens, served 802816 tokens per conversation (lowered: by the engine (KV pool, GPU memory or the YaRN factor; see its start-up lines); longer request"
+   ]
+  },
+  {
+   "model": "qwen4",
+   "version": "2.5.0",
+   "date": "2026-12-18",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 16165,
+     "display": false,
+     "stays": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 16165,
+     "display": false,
+     "stays": true
+    }
+   ],
+   "choice": {
+    "max_ctx": 786432
+   },
+   "note": "another program held memory of the cards",
+   "real": {
+    "pool": 688128,
+    "ctx": 688128,
+    "experts_ram": 5.4,
+    "idle_ram": 56.0,
+    "pinned": 26.2,
+    "vram": [
+     24.9,
+     24.9
+    ]
+   },
+   "log": [
+    "[qflash] context 786432 -> 688128 tokens to fit the cards' memory (GPU1 16.5 GB free; the fit plans about 17.7 GB per card at 786432 with 32 slots, 16.4 GB at 688128). For more context: 1) FLASH_MAX_S",
+    "[flash] GPU0 expert budget: 6.02 GiB free -> 13832 of 20480 routed groups on the device, 6648 host-backed (2.70 GB)",
+    "[flash] GPU1 expert budget: 6.02 GiB free -> 13824 of 20480 routed groups on the device, 6656 host-backed (2.70 GB)",
+    "[qflash] GPU0: 15.39 GB weights+state, 2.70 GB cold experts in host memory, 0.44 GiB free",
+    "[qflash] GPU1: 15.39 GB weights+state, 2.70 GB cold experts in host memory, 0.44 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 259.5 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 3.0 GB; experts in host memory 5.4 GB (estimate 3.1 GB), n-gram tab",
+    "[qflash] 32 sequence slots over a pool of 672 periods; archive: 48.0 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 786432 tokens, KV pool 688128 tokens, served 688128 tokens per conversation (lowered: by the engine (KV pool, GPU memory or the YaRN factor; see its start-up lines); longer requests"
+   ]
+  },
+  {
+   "model": "qwen4",
+   "version": "2.3.0",
+   "date": "2026-12-15",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "max_ctx": 1048576
+   },
+   "real": {
+    "pool": 524288,
+    "ctx": 524288,
+    "experts_ram": 6.6,
+    "idle_ram": 56.0,
+    "pinned": 27.4,
+    "vram": [
+     24.9
+    ]
+   },
+   "log": [
+    "[qflash] context 1048576 -> 524288 tokens to fit the cards' memory (GPU0 25.0 GB free; the fit plans about 37.0 GB per card at 1048576 with 16 slots, 24.0 GB at 524288). For more context: 1) fewer slo",
+    "[flash] GPU0 expert budget: 10.38 GiB free -> 24611 of 40960 routed groups on the device, 16349 host-backed (6.63 GB)",
+    "[qflash] GPU0: 24.03 GB weights+state, 6.63 GB cold experts in host memory, 0.41 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 254.3 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 2.5 GB; experts in host memory 6.6 GB (estimate 6.7 GB), n-gram tab",
+    "[qflash] 16 sequence slots over a pool of 1024 periods; archive: 48.0 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 1048576 tokens, KV pool 524288 tokens, served 524288 tokens per conversation (lowered: by the engine (KV pool, GPU memory or the YaRN factor; see its start-up lines); longer request"
+   ]
+  },
+  {
+   "model": "qwen4",
+   "version": "2.4.0",
+   "date": "2026-12-17",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "max_ctx": 1048576
+   },
+   "real": {
+    "pool": 1582080,
+    "ctx": 1048576,
+    "experts_ram": 0.0,
+    "idle_ram": 56.0,
+    "pinned": 20.8,
+    "vram": [
+     24.6,
+     24.6
+    ]
+   },
+   "log": [
+    "[flash] GPU0 expert budget: 8.54 GiB free -> 20480 of 20480 routed groups on the device, 0 host-backed (0.00 GB)",
+    "[flash] GPU1 expert budget: 8.55 GiB free -> 20480 of 20480 routed groups on the device, 0 host-backed (0.00 GB)",
+    "[qflash] GPU0: 23.57 GB weights+state, 0.00 GB cold experts in host memory, 0.66 GiB free",
+    "[qflash] GPU1: 23.57 GB weights+state, 0.00 GB cold experts in host memory, 0.68 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 247.2 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 3.0 GB; experts in host memory 0.0 GB (estimate 0.0 GB), n-gram tab",
+    "[qflash] 32 sequence slots over a pool of 1545 periods; archive: 48.0 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 1048576 tokens, KV pool 1582080 tokens, served 1048576 tokens per conversation"
+   ]
+  },
+  {
+   "model": "flash",
+   "version": "2.7.1",
+   "date": "2026-12-28",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {},
+   "real": {
+    "pool": 262144,
+    "ctx": 262144,
+    "experts_ram": 32.6,
+    "idle_ram": 56.0,
+    "pinned": 84.5,
+    "vram": [
+     24.9,
+     24.9
+    ]
+   },
+   "log": [
+    "[flash] GPU0 expert budget: 15.27 GiB free -> 29225 of 61440 routed groups on the device, 32215 host-backed (16.33 GB)",
+    "[flash] GPU1 expert budget: 15.29 GiB free -> 29316 of 61440 routed groups on the device, 32124 host-backed (16.28 GB)",
+    "[qflash] GPU0: 23.90 GB weights+state, 16.33 GB cold experts in host memory, 0.41 GiB free",
+    "[qflash] GPU1: 23.92 GB weights+state, 16.28 GB cold experts in host memory, 0.41 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 243.8 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 1.3 GB; experts in host memory 32.6 GB (estimate 31.9 GB), n-gram t",
+    "[qflash] 16 sequence slots over a pool of 256 periods; archive: 48.0 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 262144 tokens, KV pool 262144 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "flash",
+   "version": "2.5.0",
+   "date": "2026-12-19",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "max_seqs": 8
+   },
+   "real": {
+    "pool": 262144,
+    "ctx": 262144,
+    "experts_ram": 30.8,
+    "idle_ram": 56.0,
+    "pinned": 82.7,
+    "vram": [
+     24.9,
+     24.9
+    ]
+   },
+   "log": [
+    "[flash] GPU0 expert budget: 16.07 GiB free -> 31005 of 61440 routed groups on the device, 30435 host-backed (15.43 GB)",
+    "[flash] GPU1 expert budget: 16.08 GiB free -> 31072 of 61440 routed groups on the device, 30368 host-backed (15.39 GB)",
+    "[qflash] GPU0: 23.92 GB weights+state, 15.43 GB cold experts in host memory, 0.41 GiB free",
+    "[qflash] GPU1: 23.94 GB weights+state, 15.39 GB cold experts in host memory, 0.41 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 260.0 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 1.3 GB; experts in host memory 30.8 GB (estimate 31.9 GB), n-gram t",
+    "[qflash] 8 sequence slots over a pool of 256 periods; archive: 48.0 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 262144 tokens, KV pool 262144 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "flash",
+   "version": "2.7.0",
+   "date": "2026-12-26",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {},
+   "real": {
+    "pool": 262656,
+    "ctx": 262144,
+    "experts_ram": 15.2,
+    "idle_ram": 58.7,
+    "pinned": 67.0,
+    "vram": [
+     24.9,
+     24.9,
+     24.9
+    ]
+   },
+   "log": [
+    "[flash] GPU1 expert budget: 14.69 GiB free -> 29165 of 38400 routed groups on the device, 9235 host-backed (4.68 GB)",
+    "[flash] GPU0 expert budget: 16.02 GiB free -> 31888 of 42240 routed groups on the device, 10352 host-backed (5.25 GB)",
+    "[flash] GPU2 expert budget: 16.03 GiB free -> 31927 of 42240 routed groups on the device, 10313 host-backed (5.23 GB)",
+    "[qflash] GPU0: 23.77 GB weights+state, 5.25 GB cold experts in host memory, 0.45 GiB free",
+    "[qflash] GPU1: 22.30 GB weights+state, 4.68 GB cold experts in host memory, 0.45 GiB free",
+    "[qflash] GPU2: 23.79 GB weights+state, 5.23 GB cold experts in host memory, 0.44 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 258.9 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 1.3 GB; experts in host memory 15.2 GB (estimate 13.0 GB), n-gram t",
+    "[qflash] 32 sequence slots over a pool of 171 periods; archive: 50.7 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 262144 tokens, KV pool 262656 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "flash",
+   "version": "2.6.1",
+   "date": "2026-12-22",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "max_ctx": 65536
+   },
+   "real": {
+    "pool": 66048,
+    "ctx": 65536,
+    "experts_ram": 11.3,
+    "idle_ram": 59.6,
+    "pinned": 63.2,
+    "vram": [
+     24.9,
+     24.9,
+     24.9
+    ]
+   },
+   "log": [
+    "[flash] GPU1 expert budget: 16.13 GiB free -> 32370 of 38400 routed groups on the device, 6030 host-backed (3.06 GB)",
+    "[flash] GPU0 expert budget: 17.01 GiB free -> 34063 of 42240 routed groups on the device, 8177 host-backed (4.14 GB)",
+    "[flash] GPU2 expert budget: 17.02 GiB free -> 34060 of 42240 routed groups on the device, 8180 host-backed (4.15 GB)",
+    "[qflash] GPU0: 23.78 GB weights+state, 4.14 GB cold experts in host memory, 0.46 GiB free",
+    "[qflash] GPU1: 22.81 GB weights+state, 3.06 GB cold experts in host memory, 0.45 GiB free",
+    "[qflash] GPU2: 23.80 GB weights+state, 4.15 GB cold experts in host memory, 0.46 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 205.2 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 1.3 GB; experts in host memory 11.3 GB (estimate 12.5 GB), n-gram t",
+    "[qflash] 32 sequence slots over a pool of 43 periods; archive: 51.6 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 65536 tokens, KV pool 66048 tokens, served 65536 tokens per conversation"
+   ]
+  },
+  {
+   "model": "flash",
+   "version": "2.6.0",
+   "date": "2026-12-21",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "max_ctx": 1048576,
+    "kv_place": "ram",
+    "kv_pool": 2000000,
+    "idle_ram": 128,
+    "free_vram": "0.25,1,0.25"
+   },
+   "real": {
+    "pool": 2001408,
+    "ctx": 1048576,
+    "experts_ram": 29.9,
+    "idle_ram": 128.0,
+    "pinned": 108.8,
+    "vram": [
+     24.7,
+     23.9,
+     24.7
+    ]
+   },
+   "log": [
+    "[flash] KV in RAM: 2.00M tokens = ~27.0 GB pinned (all conversations together), max 1048576 per conversation; VRAM: 555 MB indexer keys + 886 MB block cache per card",
+    "[flash] GPU0 expert budget: 11.89 GiB free -> 22441 of 42240 routed groups on the device, 19799 host-backed (10.04 GB)",
+    "[flash] GPU1 expert budget: 10.96 GiB free -> 18944 of 38400 routed groups on the device, 19456 host-backed (9.86 GB)",
+    "[flash] GPU2 expert budget: 11.90 GiB free -> 22459 of 42240 routed groups on the device, 19781 host-backed (10.03 GB)",
+    "[qflash] GPU0: 23.55 GB weights+state, 10.04 GB cold experts in host memory, 0.56 GiB free",
+    "[qflash] GPU1: 21.70 GB weights+state, 9.86 GB cold experts in host memory, 1.31 GiB free",
+    "[qflash] GPU2: 23.56 GB weights+state, 10.03 GB cold experts in host memory, 0.57 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 255.3 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 1.3 GB; experts in host memory 29.9 GB (estimate 12.6 GB), n-gram t",
+    "[qflash] 32 sequence slots over a pool of 1303 periods; archive: 128.0 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 0.0 GB",
+    "context: requested 1048576 tokens, KV pool 2001408 tokens, served 1048576 tokens per conversation"
+   ]
+  },
+  {
+   "model": "glm",
+   "version": "2.6.0",
+   "date": "2026-12-21",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {},
+   "real": {
+    "pool": 262144,
+    "ctx": 262144,
+    "experts_ram": 158.5
+   },
+   "log": [
+    "[glm] MLA cache position-major in the slab from slot 3441 (3.62 GB per card at 262144 positions; pages of 4096 positions, 18 slots under the first)",
+    "[glm] ready: 4245 expert slots per card (19.1 GB on rank 0), 54.6 s",
+    "context: requested 262144 tokens, KV pool 262144 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "deepseek",
+   "version": "2.7.0",
+   "date": "2026-12-26",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {},
+   "real": {
+    "pool": 262144,
+    "ctx": 262144,
+    "experts_ram": 156.9,
+    "ram": 165.3
+   },
+   "log": [
+    "expert split off (needs P2P, FP4 dynamic tier or --dyn 0, no --band-cb3)",
+    "context: 262144 positions, the default with the lazy context reservation (memory for the base context, the rest lent by the expert pool on demand); --max-ctx sets the context",
+    "context reservation: lazy, K/V and rope tables mapped for 32768 of 262144 positions; up to 851 MB per card come from the expert pool when a longer context arrives (DSV4_NOCTXLAZY=1: static)",
+    "card 0: dynamic tier 1977 GGUF slots (46 per layer of all 40 at the mid layers, 19.70 GB)",
+    "card 1: dynamic tier 1887 GGUF slots (44 per layer of all 40 at the mid layers, 18.80 GB)",
+    "card 2: dynamic tier 1443 GGUF slots (34 per layer of all 40 at the mid layers, 14.39 GB)",
+    "host experts: 146.11 GiB in 23.6 s",
+    "memory at ready: RSS 153.93 GiB (shmem 0.97), peak RSS 156.11 GiB, MemTotal 251.16 GiB, MemAvailable 91.77 GiB",
+    "[dsv4] max context 262144 (default without --max-ctx: 262144 with either context reservation; the engine's 'context:' line names the one this start uses); --max-ctx N sets it",
+    "context: requested 262144 tokens, KV pool 262144 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "deepseek",
+   "version": "2.7.0",
+   "date": "2026-12-26",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "vision": 1
+   },
+   "real": {
+    "pool": 262144,
+    "ctx": 262144,
+    "experts_ram": 156.9,
+    "ram": 166.6
+   },
+   "log": [
+    "expert split off (needs P2P, FP4 dynamic tier or --dyn 0, no --band-cb3)",
+    "context: 262144 positions, the default with the lazy context reservation (memory for the base context, the rest lent by the expert pool on demand); --max-ctx sets the context",
+    "context reservation: lazy, K/V and rope tables mapped for 32768 of 262144 positions; up to 851 MB per card come from the expert pool when a longer context arrives (DSV4_NOCTXLAZY=1: static)",
+    "card 0: dynamic tier 1741 GGUF slots (41 per layer of all 40 at the mid layers, 17.35 GB)",
+    "card 1: dynamic tier 1313 GGUF slots (31 per layer of all 40 at the mid layers, 13.08 GB)",
+    "host experts: 146.11 GiB in 21.8 s",
+    "memory at ready: RSS 155.15 GiB (shmem 1.85), peak RSS 156.13 GiB, MemTotal 251.16 GiB, MemAvailable 90.48 GiB",
+    "[dsv4] max context 262144 (default without --max-ctx: 262144 with either context reservation; the engine's 'context:' line names the one this start uses); --max-ctx N sets it",
+    "context: requested 262144 tokens, KV pool 262144 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "mistral5",
+   "version": "2.7.0",
+   "date": "2026-12-26",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {},
+   "real": {
+    "pool": 1044480,
+    "ctx": 262144,
+    "idle_ram": 137.4,
+    "vram": [
+     24.9
+    ],
+    "experts_ram": 51.2
+   },
+   "log": [
+    "mistral5: VRAM kept free beside the K/V pool: card 0 0.75 GiB (default)",
+    "mistral5: one card: 16.99 GiB free behind the other tensors; 3.43 GiB are kept for what follows (context 262144, 32 conversations on one pool, K/V rows in host RAM, steps of 32 rows, prompt chunks of ",
+    "mistral5: K/V in host RAM: a pool of 1106944 positions for all conversations together (bound by the VRAM for index rows), 5.3 GB of host RAM pinned as it fills (4752 B per position); VRAM per card 1.3",
+    "card 0: engine 22.48 GiB, free 0.43 of 23.61 GiB",
+    "mistral5: host RAM plan: MemTotal 269.7 GB, MemAvailable 202.7 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 58.1 GB; KV archive 137.4 GB + pinned prefixes 0.0 GB; reduced: no",
+    "mistral5: K/V pool of 1044480 tokens for all slots, archive of at most 128.0 GiB in host memory (host-RAM plan)",
+    "context: requested 262144 tokens, KV pool 1044480 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "mistral5",
+   "version": "2.7.0",
+   "date": "2026-12-26",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "max_seqs": 2,
+    "free_vram": 1.5
+   },
+   "real": {
+    "pool": 705536,
+    "ctx": 262144,
+    "idle_ram": 137.4,
+    "vram": [
+     24.2
+    ],
+    "experts_ram": 50.8
+   },
+   "log": [
+    "mistral5: VRAM kept free beside the K/V pool: card 0 1.40 GiB (QE_RESERVE_GB)",
+    "mistral5: one card: 16.99 GiB free behind the other tensors; 3.69 GiB are kept for what follows (context 262144, 2 conversations on one pool, K/V rows in host RAM, steps of 32 rows, prompt chunks of 8",
+    "mistral5: K/V in host RAM: a pool of 768000 positions for all conversations together (bound by the VRAM for index rows), 3.6 GB of host RAM pinned as it fills (4752 B per position); VRAM per card 0.95",
+    "card 0: engine 21.83 GiB, free 1.08 of 23.61 GiB",
+    "mistral5: host RAM plan: MemTotal 269.7 GB, MemAvailable 202.5 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 56.1 GB; KV archive 137.4 GB + pinned prefixes 0.0 GB; reduced: no",
+    "mistral5: K/V pool of 705536 tokens for all slots, archive of at most 128.0 GiB in host memory (host-RAM plan)",
+    "context: requested 262144 tokens, KV pool 705536 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "mistral5",
+   "version": "2.7.2",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {},
+   "real": {
+    "pool": 2037760,
+    "ctx": 262144,
+    "experts_ram": 13.5,
+    "idle_ram": 137.4,
+    "vram": [
+     24.9,
+     24.9
+    ]
+   },
+   "log": [
+    "mistral5: VRAM kept free beside the K/V pool: card 0 0.75 GiB (default), card 1 0.75 GiB (default)",
+    "mistral5: card 0: 144 of 512 routed experts per layer in host RAM (6.28 GiB pinned; the least routed by moe_heat.h; M5_COLD, M5_COLD_KEEP_GB)",
+    "mistral5: card 1: 144 of 512 routed experts per layer in host RAM (6.28 GiB pinned; the least routed by moe_heat.h; M5_COLD, M5_COLD_KEEP_GB)",
+    "mistral5: K/V in host RAM: a pool of 2088960 positions for all conversations together (bound by the VRAM for index rows), 9.9 GB of host RAM pinned as it fills (4752 B per position); VRAM per card 1.2",
+    "card 0: engine 22.52 GiB, free 0.43 of 23.61 GiB",
+    "card 1: engine 22.52 GiB, free 0.45 of 23.61 GiB",
+    "mistral5: host RAM plan: MemTotal 269.7 GB, MemAvailable 239.1 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 27.6 GB; KV archive 137.4 GB + pinned prefixes 0.0 GB; reduced: no",
+    "mistral5: K/V pool of 2037760 tokens for all slots, archive of at most 128.0 GiB in host memory (host-RAM plan)",
+    "context: requested 262144 tokens, KV pool 2037760 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "mistral5",
+   "version": "2.7.0",
+   "date": "2026-12-26",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "kv_place": "vram"
+   },
+   "note": "2.7.0, where this was the rule",
+   "real": {
+    "pool": 1202176,
+    "ctx": 262144,
+    "experts_ram": 17.8,
+    "idle_ram": 137.4,
+    "vram": [
+     24.9,
+     24.9
+    ]
+   },
+   "log": [
+    "mistral5: VRAM kept free beside the K/V pool: card 0 0.75 GiB (default), card 1 0.75 GiB (default)",
+    "mistral5: card 0: 190 of 512 routed experts per layer in host RAM (8.28 GiB pinned; the least routed by moe_heat.h; M5_COLD, M5_COLD_KEEP_GB)",
+    "mistral5: card 1: 190 of 512 routed experts per layer in host RAM (8.28 GiB pinned; the least routed by moe_heat.h; M5_COLD, M5_COLD_KEEP_GB)",
+    "card 0: engine 22.52 GiB, free 0.44 of 23.61 GiB",
+    "card 1: engine 22.52 GiB, free 0.45 of 23.61 GiB",
+    "mistral5: host RAM plan: MemTotal 269.7 GB, MemAvailable 235.1 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 19.4 GB; KV archive 137.4 GB + pinned prefixes 0.0 GB; reduced: no",
+    "mistral5: K/V pool of 1202176 tokens for all slots, archive of at most 128.0 GiB in host memory (host-RAM plan)",
+    "context: requested 262144 tokens, KV pool 1202176 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "mistral5",
+   "version": "2.7.2",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "max_ctx": 1048576,
+    "kv_place": "vram"
+   },
+   "real": {
+    "pool": 1196032,
+    "ctx": 1048576,
+    "experts_ram": 17.9,
+    "idle_ram": 137.4,
+    "vram": [
+     25.0,
+     24.9
+    ]
+   },
+   "log": [
+    "mistral5: VRAM kept free beside the K/V pool: card 0 0.75 GiB (default), card 1 0.75 GiB (default)",
+    "mistral5: card 0: 191 of 512 routed experts per layer in host RAM (8.32 GiB pinned; the least routed by moe_heat.h; M5_COLD, M5_COLD_KEEP_GB)",
+    "mistral5: card 1: 191 of 512 routed experts per layer in host RAM (8.32 GiB pinned; the least routed by moe_heat.h; M5_COLD, M5_COLD_KEEP_GB)",
+    "card 0: engine 22.52 GiB, free 0.37 of 23.61 GiB",
+    "card 1: engine 22.52 GiB, free 0.38 of 23.61 GiB",
+    "mistral5: host RAM plan: MemTotal 269.7 GB, MemAvailable 238.4 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 19.5 GB; KV archive 137.4 GB + pinned prefixes 0.0 GB; reduced: no",
+    "mistral5: K/V pool of 1196032 tokens for all slots, archive of at most 128.0 GiB in host memory (host-RAM plan)",
+    "context: requested 1048576 tokens, KV pool 1196032 tokens, served 1048576 tokens per conversation"
+   ]
+  },
+  {
+   "model": "mistral5",
+   "version": "2.7.0",
+   "date": "2026-12-26",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 22774,
+     "display": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {},
+   "note": "free memory of the card with the screen worked out from the end of the start",
+   "real": {
+    "pool": 1069056,
+    "ctx": 262144,
+    "idle_ram": 137.4,
+    "vram": [
+     22.9,
+     24.4,
+     22.5
+    ]
+   },
+   "log": [
+    "mistral5: VRAM kept free beside the K/V pool: card 0 0.75 GiB (default), card 1 1.25 GiB (default, drives a display: monitor connected), card 2 0.75 GiB (default)",
+    "card 0: engine 20.68 GiB, free 2.29 of 23.61 GiB",
+    "card 1: engine 20.67 GiB, free 0.93 of 23.61 GiB",
+    "card 2: engine 20.30 GiB, free 2.68 of 23.61 GiB",
+    "mistral5: host RAM plan: MemTotal 269.7 GB, MemAvailable 253.2 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 1.6 GB; KV archive 137.4 GB + pinned prefixes 0.0 GB; reduced: not",
+    "mistral5: K/V pool of 1069056 tokens for all slots, archive of at most 128.0 GiB in host memory (host-RAM plan)",
+    "context: requested 262144 tokens, KV pool 1069056 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "mistral5",
+   "version": "2.7.1",
+   "date": "2026-12-28",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 23285,
+     "display": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "weights": "original"
+   },
+   "note": "free memory of the card with the screen worked out from the end of the start",
+   "real": {
+    "pool": 1108992,
+    "ctx": 262144,
+    "idle_ram": 137.4,
+    "vram": [
+     23.4,
+     24.3,
+     23.0
+    ]
+   },
+   "log": [
+    "mistral5: VRAM kept free beside the K/V pool: card 0 0.75 GiB (default), card 1 1.25 GiB (default, drives a display: monitor connected), card 2 0.75 GiB (default)",
+    "card 0: engine 21.17 GiB, free 1.79 of 23.61 GiB",
+    "card 1: engine 21.16 GiB, free 0.94 of 23.61 GiB",
+    "card 2: engine 20.79 GiB, free 2.19 of 23.61 GiB",
+    "mistral5: host RAM plan: MemTotal 269.7 GB, MemAvailable 242.1 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 1.6 GB; KV archive 137.4 GB + pinned prefixes 0.0 GB; reduced: not",
+    "mistral5: K/V pool of 1108992 tokens for all slots, archive of at most 128.0 GiB in host memory (host-RAM plan)",
+    "context: requested 262144 tokens, KV pool 1108992 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "mistral5",
+   "version": "2.7.1",
+   "date": "2026-12-28",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "max_ctx": 1048576,
+    "kv_place": "ram",
+    "kv_pool": 1100000,
+    "idle_ram": 68.7
+   },
+   "real": {
+    "pool": 1050624,
+    "ctx": 1036288,
+    "idle_ram": 68.7,
+    "vram": [
+     22.4,
+     23.4,
+     22.0
+    ]
+   },
+   "log": [
+    "mistral5: VRAM kept free beside the K/V pool: card 0 0.75 GiB (default), card 1 1.25 GiB (default, drives a display: monitor connected), card 2 0.75 GiB (default)",
+    "mistral5: K/V in host RAM: a pool of 1099776 positions for all conversations together (bound by the setting (M5_KV_RAM_TOKENS)), 5.2 GB of host RAM pinned as it fills (4752 B per position); VRAM per c",
+    "card 0: engine 20.17 GiB, free 2.71 of 23.61 GiB",
+    "card 1: engine 20.16 GiB, free 1.86 of 23.61 GiB",
+    "card 2: engine 19.79 GiB, free 3.10 of 23.61 GiB",
+    "mistral5: host RAM plan: MemTotal 269.7 GB, MemAvailable 252.3 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 8.3 GB; KV archive 68.7 GB (QE_KV_ARCHIVE_GB) + pinned prefixes 0.",
+    "mistral5: K/V pool of 1050624 tokens for all slots, archive of at most 64.0 GiB in host memory (QE_KV_ARCHIVE_GB)",
+    "context: requested 1048576 tokens, KV pool 1050624 tokens, served 1036288 tokens per conversation (lowered: by the engine (KV pool, GPU memory or the YaRN factor; see its start-up lines); longer reque"
+   ]
+  },
+  {
+   "model": "mistral5",
+   "version": "2.6.2",
+   "date": "2026-12-23",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "max_ctx": 1048576,
+    "kv_place": "ram",
+    "kv_pool": 3000000,
+    "vision": 1,
+    "idle_ram": 137.4
+   },
+   "real": {
+    "pool": 2949120,
+    "ctx": 1048576,
+    "idle_ram": 137.4,
+    "vram": [
+     23.2,
+     24.1,
+     22.8
+    ]
+   },
+   "log": [
+    "mistral5: VRAM kept free beside the K/V pool: card 0 0.75 GiB (default), card 1 1.25 GiB (default, drives a display: display active), card 2 0.75 GiB (default)",
+    "mistral5: K/V in host RAM: a pool of 2998272 positions for all conversations together (bound by the setting (M5_KV_RAM_TOKENS)), 14.2 GB of host RAM pinned as it fills (4752 B per position); VRAM per ",
+    "card 0: engine 20.89 GiB, free 2.00 of 23.61 GiB",
+    "card 1: engine 20.88 GiB, free 1.14 of 23.61 GiB",
+    "card 2: engine 20.51 GiB, free 2.39 of 23.61 GiB",
+    "mistral5: host RAM plan: MemTotal 269.7 GB, MemAvailable 253.9 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 19.6 GB; KV archive 137.4 GB (QE_KV_ARCHIVE_GB) + pinned prefixes ",
+    "mistral5: K/V pool of 2949120 tokens for all slots, archive of at most 128.0 GiB in host memory (QE_KV_ARCHIVE_GB)",
+    "context: requested 1048576 tokens, KV pool 2949120 tokens, served 1048576 tokens per conversation"
+   ]
+  },
+  {
+   "model": "mistral5",
+   "version": "2.6.2",
+   "date": "2026-12-23",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 23255,
+     "display": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "kv_place": "ram",
+    "vision": 1,
+    "idle_ram": 34.4
+   },
+   "note": "bound by the cards",
+   "real": {
+    "pool": 4168704,
+    "ctx": 262144,
+    "idle_ram": 34.4,
+    "vram": [
+     23.4,
+     24.4,
+     23.0
+    ]
+   },
+   "log": [
+    "mistral5: VRAM kept free beside the K/V pool: card 0 0.75 GiB (default), card 1 1.25 GiB (default, drives a display: monitor connected), card 2 0.75 GiB (default)",
+    "mistral5: K/V in host RAM: a pool of 4217856 positions for all conversations together (bound by the VRAM for index rows), 20.0 GB of host RAM pinned as it fills (4752 B per position); VRAM per card 1.",
+    "card 0: engine 21.16 GiB, free 1.81 of 23.61 GiB",
+    "card 1: engine 21.14 GiB, free 0.93 of 23.61 GiB",
+    "card 2: engine 20.78 GiB, free 2.20 of 23.61 GiB",
+    "mistral5: host RAM plan: MemTotal 269.7 GB, MemAvailable 132.8 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 26.8 GB; KV archive 34.4 GB (QE_KV_ARCHIVE_GB) + pinned prefixes 0",
+    "mistral5: K/V pool of 4168704 tokens for all slots, archive of at most 32.0 GiB in host memory (QE_KV_ARCHIVE_GB)",
+    "context: requested 262144 tokens, KV pool 4168704 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "qwen27",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "kv_bits": 4
+   },
+   "real": {
+    "pool": 257024,
+    "ctx": 257024,
+    "idle_ram": 73.1
+   },
+   "log": [
+    "dynamic slots: KV pool 257024 tokens with 1 slot backed, 6144 with all 16",
+    "KV pool: 257024 tokens shared by 16 sequence slots (max context 257024)",
+    "GPU0: weights 14.74 GB, cache+act 8.13 GB",
+    "host RAM plan: MemTotal 269.7 GB, MemAvailable 229.0 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 26.4 GB; KV archive 64.5 GB (33 % of the 193.6 GB left: follows the host RAM",
+    "context: requested 262144 tokens, KV pool 257024 tokens, served 257024 tokens per conversation (lowered: by the engine (KV pool, GPU memory or the YaRN factor; see its start-up lines); longer requests"
+   ]
+  },
+  {
+   "model": "qwen27",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "kv_bits": 4,
+    "max_ctx": 1048576
+   },
+   "real": {
+    "pool": 1274880,
+    "ctx": 1048576,
+    "idle_ram": 73.1
+   },
+   "log": [
+    "dynamic slots: KV pool 1274880 tokens with 1 slot backed, 1021952 with all 16",
+    "KV pool: 1274880 tokens shared by 16 sequence slots (max context 1048576)",
+    "GPU0: weights 7.51 GB, cache+act 15.57 GB",
+    "GPU1: weights 7.51 GB, cache+act 15.57 GB",
+    "host RAM plan: MemTotal 269.7 GB, MemAvailable 247.5 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 26.4 GB; KV archive 64.5 GB (33 % of the 193.6 GB left: follows the host RAM",
+    "context: requested 1048576 tokens, KV pool 1274880 tokens, served 1048576 tokens per conversation"
+   ]
+  },
+  {
+   "model": "qwen27",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "checkpoint": "int8"
+   },
+   "real": {
+    "pool": 463872,
+    "ctx": 262144,
+    "idle_ram": 73.1
+   },
+   "log": [
+    "dynamic slots: KV pool 463872 tokens with 1 slot backed, 315392 with all 16",
+    "KV pool: 463872 tokens shared by 16 sequence slots (max context 262144)",
+    "GPU0: weights 13.59 GB, cache+act 9.46 GB",
+    "GPU1: weights 13.59 GB, cache+act 9.46 GB",
+    "host RAM plan: MemTotal 269.7 GB, MemAvailable 247.7 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 26.4 GB; KV archive 64.5 GB (33 % of the 193.6 GB left: follows the host RAM",
+    "context: requested 262144 tokens, KV pool 463872 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "qwen27",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "free_vram": "10.1"
+   },
+   "note": "as much kept free as 16 GB cards lack",
+   "real": {
+    "pool": 322560,
+    "ctx": 262144,
+    "idle_ram": 73.1
+   },
+   "log": [
+    "dynamic slots: KV pool 322560 tokens with 1 slot backed, 173056 with all 16",
+    "KV pool: 322560 tokens shared by 16 sequence slots (max context 262144)",
+    "GPU0: weights 7.51 GB, cache+act 6.98 GB",
+    "GPU1: weights 7.51 GB, cache+act 6.98 GB",
+    "host RAM plan: MemTotal 269.7 GB, MemAvailable 242.3 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 26.4 GB; KV archive 64.5 GB (33 % of the 193.6 GB left: follows the host RAM",
+    "context: requested 262144 tokens, KV pool 322560 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "gpt-oss",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 22090,
+     "display": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "kv_bits": 12
+   },
+   "note": "2.2 GB of desktop on the card with the screen",
+   "real": {
+    "pool": 13800,
+    "ctx": 13800
+   },
+   "log": [
+    "gptoss: ready in 14.1 s, context 13800 rows",
+    "gptoss: K/V pool 13800 rows for 8 slots (every row that fits; GPTOSS_POOL_ROWS=N pins it), context per conversation 13800 rows",
+    "context: requested 262144 tokens, KV pool 13800 tokens, served 13800 tokens per conversation (lowered: by the engine (KV pool, GPU memory or the YaRN factor; see its start-up lines); longer requests g"
+   ]
+  },
+  {
+   "model": "gpt-oss",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 22090,
+     "display": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "kv_bits": 8
+   },
+   "note": "2.2 GB of desktop on the card with the screen",
+   "real": {
+    "pool": 26622,
+    "ctx": 26622
+   },
+   "log": [
+    "gptoss: ready in 8.7 s, context 26622 rows",
+    "gptoss: K/V pool 26622 rows for 8 slots (every row that fits; GPTOSS_POOL_ROWS=N pins it), context per conversation 26622 rows",
+    "context: requested 262144 tokens, KV pool 26622 tokens, served 26622 tokens per conversation (lowered: by the engine (KV pool, GPU memory or the YaRN factor; see its start-up lines); longer requests g"
+   ]
+  },
+  {
+   "model": "inkling",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "weights": "original",
+    "kv_bits": "16"
+   },
+   "real": {
+    "pool": 114688,
+    "ctx": 114656,
+    "vram": [
+     24.3
+    ]
+   },
+   "log": [
+    "[ink] server pool: 8 slots (dynamic: one ring set at load, the others backed on use from the pool's top rows, 0.34 GB each), 114688 rows (6.96 GB free after the weights; drafter on; every ring set at ",
+    "[ink] device total 24.30 GB (max_ctx 114688, pool 114688 rows, 8 slots)",
+    "inkling: K/V pool 114688 rows for 8 slots (every row that fits), context per conversation 114656 tokens, drafter on, 34.1 KB per row",
+    "context: requested 114656 tokens, KV pool 114688 tokens, served 114656 tokens per conversation"
+   ]
+  },
+  {
+   "model": "inkling",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "kv_bits": "8"
+   },
+   "note": "before the release; the server asks for 1M by default",
+   "real": {
+    "pool": 229376,
+    "ctx": 229344,
+    "vram": [
+     24.32
+    ]
+   },
+   "log": [
+    "[ink] server pool: 8 slots (dynamic: one ring set at load, the others backed on use from the pool's top rows, 0.34 GB each), 229376 rows (7.30 GB free after the weights; drafter on; every ring set at ",
+    "[ink] device total 24.32 GB (max_ctx 229376, pool 229376 rows, 8 slots)",
+    "[ink] K/V cache int8: 8 bits, a scale a row, rotated; 18752 bytes a token on this card (BF16 34880), the pool holds 229376 tokens. Sliding layers BF16",
+    "inkling: K/V pool 229376 rows for 8 slots (every row that fits), context per conversation 229344 tokens, drafter on, 18.3 KB per row",
+    "context: requested 229344 tokens, KV pool 229376 tokens, served 229344 tokens per conversation"
+   ]
+  },
+  {
+   "model": "inkling",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "kv_bits": "8"
+   },
+   "note": "before the release; the server asks for 1M by default",
+   "real": {
+    "pool": 1002496,
+    "ctx": 1002464,
+    "vram": [
+     24.32,
+     24.32
+    ]
+   },
+   "log": [
+    "[ink] server pool: 8 slots, 1002496 rows (16.05 GB free after the weights; drafter on)",
+    "[ink] server pool: 8 slots, 1004544 rows (16.07 GB free after the weights; drafter on)",
+    "[ink] device total 24.32 GB (max_ctx 1002496, pool 1002496 rows, 8 slots)",
+    "[ink] K/V cache int8: 8 bits, a scale a row, rotated; 10432 bytes a token on this card (BF16 18496), the pool holds 1002496 tokens. Sliding layers BF16",
+    "inkling: K/V pool 1002496 rows for 8 slots (every row that fits), context per conversation 1002464 tokens, drafter on, 20.4 KB per row",
+    "context: requested 1002464 tokens, KV pool 1002496 tokens, served 1002464 tokens per conversation"
+   ]
+  },
+  {
+   "model": "inkling",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "kv_bits": "4"
+   },
+   "note": "before the release; the server asks for 1M by default",
+   "real": {
+    "pool": 393216,
+    "ctx": 393184,
+    "vram": [
+     24.33
+    ]
+   },
+   "log": [
+    "[ink] server pool: 8 slots (dynamic: one ring set at load, the others backed on use from the pool's top rows, 0.34 GB each), 393216 rows (7.30 GB free after the weights; drafter on; every ring set at ",
+    "[ink] device total 24.33 GB (max_ctx 393216, pool 393216 rows, 8 slots)",
+    "[ink] K/V cache k4: 4 bits, a scale per 32 values, rotated; 11328 bytes a token on this card (BF16 34880), the pool holds 393216 tokens. Sliding layers BF16",
+    "inkling: K/V pool 393216 rows for 8 slots (every row that fits), context per conversation 393184 tokens, drafter on, 11.1 KB per row",
+    "context: requested 393184 tokens, KV pool 393216 tokens, served 393184 tokens per conversation"
+   ]
+  },
+  {
+   "model": "inkling",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "kv_bits": "4"
+   },
+   "note": "before the release; the server asks for 1M by default",
+   "real": {
+    "pool": 1557504,
+    "ctx": 1048576,
+    "vram": [
+     24.27,
+     24.27
+    ]
+   },
+   "log": [
+    "[ink] server pool: 8 slots, 1557504 rows (16.05 GB free after the weights; drafter on)",
+    "[ink] server pool: 8 slots, 1559552 rows (16.07 GB free after the weights; drafter on)",
+    "[ink] device total 24.27 GB (max_ctx 1048576, pool 1557504 rows, 8 slots)",
+    "[ink] K/V cache k4: 4 bits, a scale per 32 values, rotated; 6720 bytes a token on this card (BF16 18496), the pool holds 1557504 tokens. Sliding layers BF16",
+    "inkling: K/V pool 1557504 rows for 8 slots (every row that fits), context per conversation 1048576 tokens, drafter on, 13.1 KB per row",
+    "context: requested 1048576 tokens, KV pool 1557504 tokens, served 1048576 tokens per conversation"
+   ]
+  },
+  {
+   "model": "glimmer",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "free_vram": "9.2"
+   },
+   "note": "as much kept free as a 16 GB card lacks",
+   "real": {
+    "pool": 294912,
+    "ctx": 262144
+   },
+   "log": [
+    "[glimmer] runs on card 0, counted from 0 in CUDA_VISIBLE_DEVICES=0",
+    "[glimmer] weights on card 0: 13.68 GB, drafter 1.46 GB",
+    "[glimmer] card 0: K/V pool 0.00 GB, 1 pages: 0 positions beside 16 window rings",
+    "[glimmer] weights on card 0: 13.68 GB, drafter 0.00 GB",
+    "[glimmer] card 0: K/V pool 1.34 GB, 1231 pages: 0 positions beside 16 window rings",
+    "[glimmer] 16 slots, host memory for idle conversations up to 94 GB",
+    "context: requested 262144 tokens, KV pool 294912 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "glimmer",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "free_vram": "9.2"
+   },
+   "note": "as much kept free as 16 GB cards lack",
+   "real": {
+    "pool": 3449856,
+    "ctx": 262144
+   },
+   "log": [
+    "[glimmer] runs on cards 0, 1, counted from 0 in CUDA_VISIBLE_DEVICES=0,2",
+    "[glimmer] weights on card 1: 6.84 GB, drafter 0.82 GB",
+    "[glimmer] weights on card 0: 6.84 GB, drafter 0.82 GB",
+    "[glimmer] card 0: K/V pool 7.45 GB, 6836 pages: 2697216 positions beside 16 window rings",
+    "[glimmer] card 1: K/V pool 7.52 GB, 6898 pages: 2728960 positions beside 16 window rings",
+    "[glimmer] 16 slots, host memory for idle conversations up to 94 GB",
+    "context: requested 262144 tokens, KV pool 3449856 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "qwen4",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "kv_bits": 4,
+    "max_ctx": 1048576
+   },
+   "real": {
+    "pool": 2719744,
+    "ctx": 1048576,
+    "experts_ram": 0.0,
+    "idle_ram": 73.6,
+    "pinned": 20.8,
+    "vram": [
+     24.5,
+     24.6
+    ]
+   },
+   "log": [
+    "[flash] GPU0 expert budget: 8.64 GiB free -> 20480 of 20480 routed groups on the device, 0 host-backed (0.00 GB)",
+    "[flash] GPU1 expert budget: 8.61 GiB free -> 20480 of 20480 routed groups on the device, 0 host-backed (0.00 GB)",
+    "[qflash] GPU0: 23.50 GB weights+state, 0.00 GB cold experts in host memory, 0.77 GiB free",
+    "[qflash] GPU1: 23.55 GB weights+state, 0.00 GB cold experts in host memory, 0.74 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 252.7 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 3.0 GB; experts in host memory 0.0 GB (estimate 0.0 GB), n-gram tab",
+    "[qflash] 32 sequence slots over a pool of 2656 periods; archive: 65.6 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 1048576 tokens, KV pool 2719744 tokens, served 1048576 tokens per conversation"
+   ]
+  },
+  {
+   "model": "qwen4",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "kv_place": "ram",
+    "kv_pool": 3000000,
+    "max_ctx": 1048576
+   },
+   "real": {
+    "pool": 3000320,
+    "ctx": 1048576,
+    "experts_ram": 14.9,
+    "idle_ram": 57.3,
+    "pinned": 70.0,
+    "vram": [
+     24.9
+    ]
+   },
+   "log": [
+    "[flash] KV in RAM: 3.00M tokens = ~34.3 GB pinned (all conversations together), max 1048576 per conversation; VRAM: 2112 MB indexer keys + 2999 MB block cache per card",
+    "[flash] GPU0 expert budget: 3.04 GiB free -> 4224 of 40960 routed groups on the device, 36736 host-backed (14.90 GB)",
+    "[qflash] GPU0: 23.94 GB weights+state, 14.90 GB cold experts in host memory, 0.40 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 252.2 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 2.5 GB; experts in host memory 14.9 GB (estimate 6.7 GB), n-gram ta",
+    "[qflash] 16 sequence slots over a pool of 5860 periods; archive: 49.3 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 1048576 tokens, KV pool 3000320 tokens, served 1048576 tokens per conversation"
+   ]
+  },
+  {
+   "model": "flash",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "kv_place": "ram",
+    "max_ctx": 1048576,
+    "kv_pool": 1048576
+   },
+   "real": {
+    "pool": 1048576,
+    "ctx": 1048576,
+    "experts_ram": 45.1,
+    "idle_ram": 56.0,
+    "pinned": 111.2,
+    "vram": [
+     24.9,
+     24.9
+    ]
+   },
+   "log": [
+    "[flash] KV in RAM: 1.05M tokens = ~14.2 GB pinned (all conversations together), max 1048576 per conversation; VRAM: 436 MB indexer keys + 3544 MB block cache per card",
+    "[flash] GPU0 expert budget: 9.57 GiB free -> 16862 of 61440 routed groups on the device, 44578 host-backed (22.60 GB)",
+    "[flash] GPU1 expert budget: 9.59 GiB free -> 16951 of 61440 routed groups on the device, 44489 host-backed (22.55 GB)",
+    "[qflash] GPU0: 23.87 GB weights+state, 22.60 GB cold experts in host memory, 0.38 GiB free",
+    "[qflash] GPU1: 23.88 GB weights+state, 22.55 GB cold experts in host memory, 0.39 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 250.7 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 1.3 GB; experts in host memory 45.1 GB (estimate 31.9 GB), n-gram t",
+    "[qflash] 16 sequence slots over a pool of 1024 periods; archive: 48.0 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 1048576 tokens, KV pool 1048576 tokens, served 1048576 tokens per conversation"
+   ]
+  },
+  {
+   "model": "flash",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 22090,
+     "display": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "kv_place": "ram",
+    "max_ctx": 1048576,
+    "kv_pool": 4000000
+   },
+   "real": {
+    "pool": 4001280,
+    "ctx": 1048576,
+    "experts_ram": 31.9,
+    "idle_ram": 56.0,
+    "pinned": 137.8,
+    "vram": [
+     24.9,
+     24.9,
+     24.9
+    ]
+   },
+   "log": [
+    "[flash] KV in RAM: 4.00M tokens = ~54.1 GB pinned (all conversations together), max 1048576 per conversation; VRAM: 1109 MB indexer keys + 3544 MB block cache per card",
+    "[flash] GPU1 expert budget: 9.23 GiB free -> 17138 of 38400 routed groups on the device, 21262 host-backed (10.78 GB)",
+    "[flash] GPU0 expert budget: 11.28 GiB free -> 21426 of 42240 routed groups on the device, 20814 host-backed (10.55 GB)",
+    "[flash] GPU2 expert budget: 11.29 GiB free -> 21447 of 42240 routed groups on the device, 20793 host-backed (10.54 GB)",
+    "[qflash] GPU0: 23.67 GB weights+state, 10.55 GB cold experts in host memory, 0.41 GiB free",
+    "[qflash] GPU1: 21.43 GB weights+state, 10.78 GB cold experts in host memory, 0.41 GiB free",
+    "[qflash] GPU2: 23.68 GB weights+state, 10.54 GB cold experts in host memory, 0.41 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 253.5 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 1.3 GB; experts in host memory 31.9 GB (estimate 13.8 GB), n-gram t",
+    "[qflash] 32 sequence slots over a pool of 2605 periods; archive: 48.0 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 1048576 tokens, KV pool 4001280 tokens, served 1048576 tokens per conversation"
+   ]
+  },
+  {
+   "model": "flash",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 22090,
+     "display": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "kv_place": "ram",
+    "max_ctx": 1048576,
+    "kv_pool": 4000000,
+    "kv_bits": 4
+   },
+   "real": {
+    "pool": 4001280,
+    "ctx": 1048576,
+    "experts_ram": 24.9,
+    "idle_ram": 56.0,
+    "pinned": 106.7,
+    "vram": [
+     24.9,
+     24.9,
+     24.9
+    ]
+   },
+   "log": [
+    "[flash] KV in RAM: 4.00M tokens = ~30.0 GB pinned (all conversations together), max 1048576 per conversation; VRAM: 1109 MB indexer keys + 1963 MB block cache per card",
+    "[flash] GPU1 expert budget: 11.31 GiB free -> 21723 of 38400 routed groups on the device, 16677 host-backed (8.45 GB)",
+    "[flash] GPU0 expert budget: 13.35 GiB free -> 26052 of 42240 routed groups on the device, 16188 host-backed (8.21 GB)",
+    "[flash] GPU2 expert budget: 13.36 GiB free -> 26061 of 42240 routed groups on the device, 16179 host-backed (8.20 GB)",
+    "[qflash] GPU0: 23.73 GB weights+state, 8.21 GB cold experts in host memory, 0.42 GiB free",
+    "[qflash] GPU1: 21.50 GB weights+state, 8.45 GB cold experts in host memory, 0.42 GiB free",
+    "[qflash] GPU2: 23.74 GB weights+state, 8.20 GB cold experts in host memory, 0.42 GiB free",
+    "[qflash] host RAM plan: MemTotal 269.7 GB, MemAvailable 242.4 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 1.3 GB; experts in host memory 24.9 GB (estimate 13.8 GB), n-gram t",
+    "[qflash] 32 sequence slots over a pool of 2605 periods; archive: 48.0 GB host budget (pinning in the background), checkpoints every 8192 tokens, pinned system prefixes 8.0 GB",
+    "context: requested 1048576 tokens, KV pool 4001280 tokens, served 1048576 tokens per conversation"
+   ]
+  },
+  {
+   "model": "mistral5",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "free_vram": "9.4"
+   },
+   "note": "as much kept free as a 16 GB card lacks",
+   "real": {
+    "pool": 1045504,
+    "ctx": 262144,
+    "idle_ram": 137.4,
+    "vram": [
+     16.3
+    ],
+    "experts_ram": 51.2
+   },
+   "log": [
+    "mistral5: VRAM kept free beside the K/V pool: card 0 8.75 GiB (QE_RESERVE_GB)",
+    "mistral5: one card: 16.99 GiB free behind the other tensors; 11.43 GiB are kept for what follows (context 262144, 32 conversations on one pool, K/V rows in host RAM, steps of 32 rows, prompt chunks of",
+    "mistral5: K/V in host RAM: a pool of 1107968 positions for all conversations together (bound by the VRAM for index rows), 5.3 GB of host RAM pinned as it fills (4752 B per position); VRAM per card 1.3",
+    "card 0: engine 14.48 GiB, free 8.44 of 23.61 GiB",
+    "mistral5: host RAM plan: MemTotal 269.7 GB, MemAvailable 199.5 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 58.1 GB; KV archive 137.4 GB + pinned prefixes 0.0 GB; reduced: no",
+    "mistral5: K/V pool of 1045504 tokens for all slots, archive of at most 128.0 GiB in host memory (host-RAM plan)",
+    "context: requested 262144 tokens, KV pool 1045504 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "mistral5",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "kv_pool": 4000000
+   },
+   "real": {
+    "pool": 3948544,
+    "ctx": 262144,
+    "experts_ram": 16.0,
+    "idle_ram": 137.4,
+    "vram": [
+     24.8,
+     24.9
+    ]
+   },
+   "log": [
+    "mistral5: VRAM kept free beside the K/V pool: card 0 0.75 GiB (default), card 1 0.75 GiB (default)",
+    "mistral5: card 0: 171 of 512 routed experts per layer in host RAM (7.45 GiB pinned; the least routed by moe_heat.h; M5_COLD, M5_COLD_KEEP_GB)",
+    "mistral5: card 1: 170 of 512 routed experts per layer in host RAM (7.41 GiB pinned; the least routed by moe_heat.h; M5_COLD, M5_COLD_KEEP_GB)",
+    "mistral5: K/V in host RAM: a pool of 3999744 positions for all conversations together (bound by the setting (M5_KV_RAM_TOKENS)), 19.0 GB of host RAM pinned as it fills (4752 B per position); VRAM per ",
+    "card 0: engine 22.41 GiB, free 0.55 of 23.61 GiB",
+    "card 1: engine 22.52 GiB, free 0.45 of 23.61 GiB",
+    "mistral5: host RAM plan: MemTotal 269.7 GB, MemAvailable 224.3 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 41.4 GB; KV archive 137.4 GB + pinned prefixes 0.0 GB; reduced: no",
+    "mistral5: K/V pool of 3948544 tokens for all slots, archive of at most 128.0 GiB in host memory (host-RAM plan)",
+    "context: requested 262144 tokens, KV pool 3948544 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "mistral5",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "max_ctx": 1048576
+   },
+   "real": {
+    "pool": 1783808,
+    "ctx": 1048576,
+    "experts_ram": 13.9,
+    "idle_ram": 137.4,
+    "vram": [
+     25.0,
+     24.9
+    ]
+   },
+   "log": [
+    "mistral5: VRAM kept free beside the K/V pool: card 0 0.75 GiB (default), card 1 0.75 GiB (default)",
+    "mistral5: card 0: 148 of 512 routed experts per layer in host RAM (6.45 GiB pinned; the least routed by moe_heat.h; M5_COLD, M5_COLD_KEEP_GB)",
+    "mistral5: card 1: 148 of 512 routed experts per layer in host RAM (6.45 GiB pinned; the least routed by moe_heat.h; M5_COLD, M5_COLD_KEEP_GB)",
+    "mistral5: K/V in host RAM: a pool of 1835008 positions for all conversations together (bound by the VRAM for index rows), 8.7 GB of host RAM pinned as it fills (4752 B per position); VRAM per card 1.1",
+    "card 0: engine 22.53 GiB, free 0.36 of 23.61 GiB",
+    "card 1: engine 22.53 GiB, free 0.38 of 23.61 GiB",
+    "mistral5: host RAM plan: MemTotal 269.7 GB, MemAvailable 234.6 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 26.5 GB; KV archive 137.4 GB + pinned prefixes 0.0 GB; reduced: no",
+    "mistral5: K/V pool of 1783808 tokens for all slots, archive of at most 128.0 GiB in host memory (host-RAM plan)",
+    "context: requested 1048576 tokens, KV pool 1783808 tokens, served 1048576 tokens per conversation"
+   ]
+  },
+  {
+   "model": "mistral5",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "free_vram": "9.4"
+   },
+   "note": "as much kept free as 16 GB cards lack",
+   "real": {
+    "pool": 1976320,
+    "ctx": 262144,
+    "experts_ram": 30.7,
+    "idle_ram": 137.4,
+    "vram": [
+     16.3,
+     16.3
+    ]
+   },
+   "log": [
+    "mistral5: VRAM kept free beside the K/V pool: card 0 8.75 GiB (QE_RESERVE_GB), card 1 8.75 GiB (QE_RESERVE_GB, last value repeated)",
+    "mistral5: card 0: 328 of 512 routed experts per layer in host RAM (14.29 GiB pinned; the least routed by moe_heat.h; M5_COLD, M5_COLD_KEEP_GB)",
+    "mistral5: card 1: 328 of 512 routed experts per layer in host RAM (14.29 GiB pinned; the least routed by moe_heat.h; M5_COLD, M5_COLD_KEEP_GB)",
+    "mistral5: K/V in host RAM: a pool of 2027520 positions for all conversations together (bound by the VRAM for index rows), 9.6 GB of host RAM pinned as it fills (4752 B per position); VRAM per card 1.2",
+    "card 0: engine 14.50 GiB, free 8.44 of 23.61 GiB",
+    "card 1: engine 14.50 GiB, free 8.45 of 23.61 GiB",
+    "mistral5: host RAM plan: MemTotal 269.7 GB, MemAvailable 207.0 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 44.4 GB; KV archive 137.4 GB + pinned prefixes 0.0 GB; reduced: no",
+    "mistral5: K/V pool of 1976320 tokens for all slots, archive of at most 128.0 GiB in host memory (host-RAM plan)",
+    "context: requested 262144 tokens, KV pool 1976320 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "mistral5",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 22090,
+     "display": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "max_ctx": 1048576
+   },
+   "note": "2.2 GB of desktop on the card with the screen",
+   "real": {
+    "pool": 660480,
+    "ctx": 618496,
+    "idle_ram": 137.4,
+    "vram": [
+     22.2,
+     24.4,
+     21.7
+    ]
+   },
+   "log": [
+    "mistral5: VRAM kept free beside the K/V pool: card 0 0.75 GiB (default), card 1 1.25 GiB (default, drives a display: display active), card 2 0.75 GiB (default)",
+    "card 0: engine 19.93 GiB, free 2.97 of 23.61 GiB",
+    "card 1: engine 19.91 GiB, free 0.87 of 23.61 GiB",
+    "card 2: engine 19.54 GiB, free 3.37 of 23.61 GiB",
+    "mistral5: host RAM plan: MemTotal 269.7 GB, MemAvailable 239.9 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 1.6 GB; KV archive 137.4 GB + pinned prefixes 0.0 GB; reduced: not",
+    "mistral5: K/V pool of 660480 tokens for all slots, archive of at most 128.0 GiB in host memory (host-RAM plan)",
+    "context: requested 1048576 tokens, KV pool 660480 tokens, served 618496 tokens per conversation (lowered: by the engine (KV pool, GPU memory or the YaRN factor; see its start-up lines); longer request"
+   ]
+  },
+  {
+   "model": "mistral5",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 22090,
+     "display": true
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false
+    }
+   ],
+   "choice": {
+    "free_vram": "9.4"
+   },
+   "note": "as much kept free as 16 GB cards lack",
+   "real": {
+    "pool": 1858560,
+    "ctx": 262144,
+    "experts_ram": 26.3,
+    "idle_ram": 137.4,
+    "vram": [
+     16.3,
+     16.3,
+     16.2
+    ]
+   },
+   "log": [
+    "mistral5: VRAM kept free beside the K/V pool: card 0 8.75 GiB (QE_RESERVE_GB), card 1 8.75 GiB (QE_RESERVE_GB, last value repeated), card 2 8.75 GiB (QE_RESERVE_GB, last value repeated)",
+    "mistral5: WARNING not even a context of 4096 tokens fits beside all routed experts in VRAM (mistral5: cannot allocate the K/V pool: 0 pages fit (the VRAM), a context of 4096 tokens needs 8 (step_pool.",
+    "mistral5: card 0: 260 of 512 routed experts per layer in host RAM (7.61 GiB pinned; the least routed by moe_heat.h; M5_COLD, M5_COLD_KEEP_GB)",
+    "mistral5: card 2: 252 of 512 routed experts per layer in host RAM (7.21 GiB pinned; the least routed by moe_heat.h; M5_COLD, M5_COLD_KEEP_GB)",
+    "mistral5: card 1: 331 of 512 routed experts per layer in host RAM (9.69 GiB pinned; the least routed by moe_heat.h; M5_COLD, M5_COLD_KEEP_GB)",
+    "card 0: engine 14.48 GiB, free 8.47 of 23.61 GiB",
+    "card 1: engine 12.39 GiB, free 8.44 of 23.61 GiB",
+    "card 2: engine 14.45 GiB, free 8.52 of 23.61 GiB",
+    "mistral5: host RAM plan: MemTotal 269.7 GB, MemAvailable 220.7 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 27.9 GB; KV archive 137.4 GB + pinned prefixes 0.0 GB; reduced: no",
+    "mistral5: K/V pool of 1858560 tokens for all slots, archive of at most 128.0 GiB in host memory (host-RAM plan)",
+    "context: requested 262144 tokens, KV pool 1858560 tokens, served 262144 tokens per conversation"
+   ]
+  },
+  {
+   "model": "mistral5",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": null,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "max_ctx": 1048576
+   },
+   "note": "the selection of one RTX 3090 holds 246 blocks of 4,096 tokens",
+   "real": {
+    "pool": 1589248,
+    "ctx": 1007616,
+    "vram": [
+     25.1
+    ]
+   },
+   "log": [
+    "mistral5: VRAM kept free beside the K/V pool: card 0 0.75 GiB (default)",
+    "mistral5: WARNING context 1048576 -> 1007616 tokens: the cards hold 246 blocks of the selection at once, one per 4,096 tokens",
+    "mistral5: one card: 16.90 GiB free behind the other tensors; 4.41 GiB are kept for what follows (context 1007616, 32 conversations on one pool, K/V rows in host RAM, steps of 32 rows, prompt chunks of",
+    "mistral5: host RAM plan: MemTotal 269.7 GB, MemAvailable 110.7 GB, reserve 21.6 GB (OS + desktop), server base 6.0 GB, engine buffers 61.3 GB; KV archive 137.4 GB + pinned prefixes 0.0 GB; reduced: no",
+    "mistral5: K/V pool of 1589248 tokens for all slots, archive of at most 128.0 GiB in host memory (host-RAM plan)",
+    "context: requested 1048576 tokens, KV pool 1589248 tokens, served 1007616 tokens per conversation (lowered: by the engine (KV pool, GPU memory or the YaRN factor; see its start-up lines); longer reque"
+   ]
+  },
+  {
+   "model": "qwen4",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "kv_bits": "4",
+    "max_ctx": 1048576,
+    "drafts": "off",
+    "vision": 1,
+    "max_seqs": 4
+   },
+   "case": "all other settings, 1 card",
+   "real": {
+    "pool": 802816,
+    "ctx": 802816,
+    "vram": [
+     24.8
+    ],
+    "ram": 30.8,
+    "idle_ram": 71.6
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "qwen4",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 24176,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "max_ctx": 131072,
+    "max_seqs": 4
+   },
+   "case": "128K, 2 cards",
+   "real": {
+    "pool": 834560,
+    "ctx": 131072,
+    "vram": [
+     24.2,
+     24.2
+    ],
+    "ram": 27.3,
+    "idle_ram": 73.8
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "qwen4",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 22970,
+     "display": true,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 24176,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "free_vram": "0.25,1.5,0.25",
+    "max_seqs": 4
+   },
+   "case": "recommended, 3 cards",
+   "real": {
+    "pool": 1113088,
+    "ctx": 262144,
+    "vram": [
+     24.3,
+     22.4,
+     24.3
+    ],
+    "ram": 34.5,
+    "idle_ram": 63.8
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "glimmer",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "kv_bits": "16",
+    "max_ctx": 1048576,
+    "drafts": "off",
+    "vision": 1,
+    "max_seqs": 4
+   },
+   "case": "all other settings, 1 card",
+   "real": {
+    "pool": 2293248,
+    "ctx": 1048576,
+    "vram": [
+     25.0
+    ],
+    "ram": 4.7,
+    "idle_ram": 94.0
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "glimmer",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 24176,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "max_ctx": 131072,
+    "max_seqs": 4
+   },
+   "case": "128K, 2 cards",
+   "real": {
+    "pool": 4270080,
+    "ctx": 131072,
+    "vram": [
+     25.0,
+     25.0
+    ],
+    "ram": 4.8,
+    "idle_ram": 94.0
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "glimmer",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 22299,
+     "display": true,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 24176,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "free_vram": "0.6,1.5,0.6",
+    "max_seqs": 4
+   },
+   "case": "recommended, 3 cards",
+   "real": {
+    "pool": 4398592,
+    "ctx": 262144,
+    "vram": [
+     25.0,
+     15.9,
+     25.0
+    ],
+    "ram": 5.2,
+    "idle_ram": 94.0
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "mistral5",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "max_seqs": 4
+   },
+   "case": "recommended, 1 card",
+   "real": {
+    "pool": 752640,
+    "ctx": 262144,
+    "vram": [
+     24.9
+    ],
+    "ram": 58.2,
+    "idle_ram": 137.4
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "mistral5",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "kv_bits": "4",
+    "max_ctx": 1048576,
+    "drafts": "off",
+    "weights": "original",
+    "vision": 1,
+    "kv_place": "ram",
+    "kv_pool": 2097152,
+    "max_seqs": 4
+   },
+   "case": "all other settings, 1 card",
+   "real": {
+    "pool": 2034688,
+    "ctx": 1007616,
+    "vram": [
+     24.3
+    ],
+    "ram": 61.2,
+    "idle_ram": 137.4
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "mistral5",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 24176,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "max_ctx": 131072,
+    "max_seqs": 4
+   },
+   "case": "128K, 2 cards",
+   "real": {
+    "pool": 2371584,
+    "ctx": 131072,
+    "vram": [
+     24.9,
+     24.9
+    ],
+    "ram": 30.0,
+    "idle_ram": 137.4
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "mistral5",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 22044,
+     "display": true,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 24176,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "free_vram": "0.8,1.5,0.8",
+    "max_seqs": 4
+   },
+   "case": "recommended, 3 cards",
+   "real": {
+    "pool": 626688,
+    "ctx": 262144,
+    "vram": [
+     22.1,
+     22.0,
+     21.6
+    ],
+    "ram": 5.5,
+    "idle_ram": 137.4
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "qwen27",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "max_seqs": 4
+   },
+   "case": "recommended, 1 card",
+   "real": {
+    "pool": 166912,
+    "ctx": 166912,
+    "vram": [
+     24.5
+    ],
+    "ram": 12.1,
+    "idle_ram": 78.4
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "qwen27",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "kv_bits": "4",
+    "max_ctx": 1048576,
+    "drafts": "off",
+    "vision": 1,
+    "max_seqs": 4
+   },
+   "case": "all other settings, 1 card",
+   "real": {
+    "pool": 253952,
+    "ctx": 252928,
+    "vram": [
+     24.5
+    ],
+    "ram": 12.5,
+    "idle_ram": 78.4
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "qwen27",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 24176,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "max_ctx": 131072,
+    "max_seqs": 4
+   },
+   "case": "128K, 2 cards",
+   "real": {
+    "pool": 818176,
+    "ctx": 131072,
+    "vram": [
+     24.5,
+     24.5
+    ],
+    "ram": 12.8,
+    "idle_ram": 78.4
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "qwen27",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 23145,
+     "display": true,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 24176,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "max_seqs": 4
+   },
+   "case": "recommended, 3 cards",
+   "real": {
+    "pool": 1374208,
+    "ctx": 262144,
+    "vram": [
+     24.5,
+     23.1,
+     24.5
+    ],
+    "ram": 13.5,
+    "idle_ram": 78.4
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "flash",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 24176,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "max_ctx": 131072,
+    "max_seqs": 4
+   },
+   "case": "128K, 2 cards",
+   "real": {
+    "pool": 131072,
+    "ctx": 131072,
+    "vram": [
+     24.7,
+     24.7
+    ],
+    "ram": 82.4,
+    "idle_ram": 56.0
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "flash",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 24176,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "kv_bits": "4",
+    "max_ctx": 1048576,
+    "drafts": "off",
+    "links": "host",
+    "vision": 1,
+    "kv_place": "ram",
+    "kv_pool": 2097152,
+    "max_seqs": 4
+   },
+   "case": "all other settings, 2 cards",
+   "real": {
+    "pool": 2097152,
+    "ctx": 1048576,
+    "vram": [
+     24.7,
+     24.7
+    ],
+    "ram": 110.3,
+    "idle_ram": 56.0
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "flash",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 23104,
+     "display": true,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 24176,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "free_vram": "0.25,1.5,0.25",
+    "max_seqs": 4
+   },
+   "case": "recommended, 3 cards",
+   "real": {
+    "pool": 262656,
+    "ctx": 262144,
+    "vram": [
+     24.7,
+     22.3,
+     24.7
+    ],
+    "ram": 64.1,
+    "idle_ram": 59.6
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "gpt-oss",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 23101,
+     "display": true,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 24176,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "max_seqs": 4,
+    "max_ctx": 119552
+   },
+   "case": "recommended, 3 cards",
+   "real": {
+    "pool": 136135,
+    "ctx": 119552,
+    "vram": [
+     24.5,
+     23.5,
+     24.5
+    ],
+    "ram": 1.7
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "gpt-oss",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 23101,
+     "display": true,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 24176,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "kv_bits": "12",
+    "drafts": "off",
+    "links": "host",
+    "max_seqs": 4
+   },
+   "case": "all other settings, 3 cards",
+   "real": {
+    "pool": 213594,
+    "ctx": 131072,
+    "vram": [
+     24.5,
+     23.5,
+     24.5
+    ],
+    "ram": 2.1
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "inkling",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "kv_bits": "16",
+    "drafts": "off",
+    "weights": "original",
+    "max_seqs": 4
+   },
+   "case": "all other settings, 1 card",
+   "real": {
+    "pool": 163840,
+    "ctx": 163808,
+    "vram": [
+     24.9
+    ],
+    "ram": 1.3
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "inkling",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 24176,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "max_seqs": 4
+   },
+   "case": "recommended, 2 cards",
+   "real": {
+    "pool": 1143808,
+    "ctx": 1048576,
+    "vram": [
+     24.9,
+     24.9
+    ],
+    "ram": 2.2
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "inkling",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 24176,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "max_ctx": 131072,
+    "max_seqs": 4
+   },
+   "case": "128K, 2 cards",
+   "real": {
+    "pool": 1002496,
+    "ctx": 131072,
+    "vram": [
+     24.9,
+     24.9
+    ],
+    "ram": 2.3
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "glm",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 23145,
+     "display": true,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 24176,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "free_vram": "0.3,1.5,0.3",
+    "max_seqs": 4
+   },
+   "case": "recommended, 3 cards",
+   "real": {
+    "pool": 262144,
+    "ctx": 262144,
+    "vram": [
+     23.6,
+     22.2,
+     23.5
+    ],
+    "ram": 162.6,
+    "idle_ram": 32.0
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "glm",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 23145,
+     "display": true,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 24176,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "kv_bits": "8",
+    "drafts": "off",
+    "links": "host",
+    "free_vram": "0.3,1.5,0.3",
+    "max_seqs": 4
+   },
+   "case": "all other settings, 3 cards",
+   "real": {
+    "pool": 262144,
+    "ctx": 262144,
+    "vram": [
+     23.5,
+     21.9,
+     23.5
+    ],
+    "ram": 162.7,
+    "idle_ram": 32.0
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "deepseek",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 24176,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "max_ctx": 131072,
+    "max_seqs": 4
+   },
+   "case": "128K, 2 cards",
+   "real": {
+    "pool": 131072,
+    "ctx": 131072,
+    "vram": [
+     24.5,
+     24.6
+    ],
+    "ram": 158.9
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "deepseek",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 24176,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "kv_bits": "4",
+    "max_ctx": 1048576,
+    "drafts": "off",
+    "links": "host",
+    "vision": 1,
+    "max_seqs": 4
+   },
+   "case": "all other settings, 2 cards",
+   "real": {
+    "pool": 1048576,
+    "ctx": 1048576,
+    "vram": [
+     24.6,
+     24.7
+    ],
+    "ram": 161.1
+   },
+   "log": [],
+   "audit": true
+  },
+  {
+   "model": "deepseek",
+   "version": "2.7.3",
+   "date": "2026-12-29",
+   "cards": [
+    {
+     "total_mb": 24576,
+     "free_mb": 24163,
+     "display": false,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 23145,
+     "display": true,
+     "sms": 82
+    },
+    {
+     "total_mb": 24576,
+     "free_mb": 24176,
+     "display": false,
+     "sms": 82
+    }
+   ],
+   "choice": {
+    "free_vram": "0.6,1.5,0.6",
+    "max_seqs": 4
+   },
+   "case": "recommended, 3 cards",
+   "real": {
+    "pool": 262144,
+    "ctx": 262144,
+    "vram": [
+     24.6,
+     22.6,
+     24.6
+    ],
+    "ram": 159.2
+   },
+   "log": [],
+   "audit": true
+  }
+ ]
+}

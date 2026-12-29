@@ -1,4 +1,4 @@
-// The GEMMs of a prefill chunk on INT8 tensor cores (m16n8k32): lossy, the activations are rounded to 8 bits. Piece of kernels.cuh.
+// The GEMMs of a prefill chunk on INT8 tensor cores (m16n8k32): lossy, the activations are rounded to 8 bits. Piece of kernels_base.cuh.
 // Three kernels of one form (described at k_pf_exp1): routed experts w1 (k_pf_exp1) and w2 (k_pf_exp2), GDP projections (k_pf_dense8). Block: 8 warps x 16 rows x 8 N tokens.
 // - MXFP4 codes times 2 are integers 0..12. The power-of-two scales of a row's blocks of 32 differ by at most 3 bits, so they go
 //   into the integer as a shift and one scale per row is left (lo: the smallest scale byte of every row, k_pf_low). The sums stay int32 over
@@ -13,10 +13,12 @@
 constexpr int XS8 = 128;                                 // = the rows of a block of w1
 // Two limits of these kernels that hold up to 2,048 rows of an expert (two cards' share): a token has 16 exponent records between w1 and w2, one per slab of XS8 rows; and w2's int32 sums
 // cannot overflow: columns x 255 (input) x 96 (code magnitude, shifted) x 32 (moves of the unit) < 2^31. One card has 4,096 rows: it runs an expert's rows in EXH halves, as two cards
-// run their shares, and adds the halves as they add them (Prefill, one card). EXR: rows of such a piece at most
-constexpr int EXH = ng_pick(2, 1, 1, 1), EXR = ERM / EXH, EXPC = EPC / EXH;
-static_assert((EXR + XS8 - 1) / XS8 <= 16, "16 exponent records a token: at most 16 slabs of an expert's rows in a launch");
-static_assert((long long)EXR * 255 * 96 * 32 < (1ll << 31), "w2's int32 sums: the bound that excludes an overflow");
+// run their shares, and adds the halves as they add them (Prefill, one card). Shape::EXH, EXR, EXPC: pieces, rows of one at most, its pieces of 32 rows
+constexpr bool exp8_holds() {
+    for (int n = 1; n <= MAXCARDS; n++) { const Shape s = shape_of(n); if ((s.EXR + XS8 - 1) / XS8 > 16 || (long long)s.EXR * 255 * 96 * 32 >= (1ll << 31)) return false; }
+    return true;
+}
+static_assert(exp8_holds(), "16 exponent records a token: at most 16 slabs of an expert's rows in a launch; w2's int32 sums: the bound that excludes an overflow");
 HD constexpr int xp8(int c) { return (c & ~15) | ((c >> 1) & 3) << 2 | (c & 1) << 1 | ((c >> 3) & 1); }
 // The latents, w1's inputs, have an order of their own: the slot is bit 0, in a lane's bytes bits 3 and 4. It is the order of w1's codes, in which decode takes both halves of a word alike
 HD constexpr int xl8(int c) { return (c & ~31) | (c & 1) << 4 | ((c >> 1) & 3) << 2 | ((c >> 3) & 3); }
@@ -85,7 +87,7 @@ template <int J> DI void mx_piece(Codes& u, unsigned D, unsigned (&b)[2][2]) {
 template <int N, int NB> struct Exp1S {                  // shared memory: codes, activations, block scales [warp][8][NC + 1 words], maxima [warp][token], factors
     static constexpr int WB = 8, NC = NB / 8, X = 3 * WB * 512, D = X + 3 * N * 8 * 64, M = D + WB * 8 * (NC + 1) * 16, F = M + WB * N * 8 * 4, END = F + N * 8 * 8;
 };
-template <int N, int NB, int LDY, int PER> __global__ void __launch_bounds__(256, PER) k_pf_exp1(const __grid_constant__ PfG p) {
+template <int C, int N, int NB, int LDY, int PER> __global__ void __launch_bounds__(256, PER) k_pf_exp1(const __grid_constant__ PfG p) {
     extern __shared__ __align__(16) char sm[];
     using M = Exp1S<N, NB>;
     constexpr int WB = M::WB, TOK = N * 8, T = WB * 32, XB = TOK * 64, SB = WB * 512, NK = NB / 2, NC = M::NC;
@@ -103,11 +105,11 @@ template <int N, int NB, int LDY, int PER> __global__ void __launch_bounds__(256
             const int* xi = p.xi + (size_t)unit * TOK;
             const unsigned r0 = ldgv(xi + k0), r1 = k1 < TOK ? ldgv(xi + k1) : 0u;
             if (unit >= (int)un) return;
-            if constexpr (XTAB) if (((const unsigned short*)p.am)[2 * ex + p.a0] == PF_LANE) return;   // the processor lane has this expert in this block
+            if constexpr (PF_PLACES<C>) if (((const unsigned short*)p.am)[2 * ex + p.a0] == PF_LANE) return;   // the processor lane has this expert in this block
             const unsigned s0 = sm32(sm), wo = s0 + q0 * 16, xo = s0 + M::X + x8_at(q0), wr = s0 + warp * 512 + lane * 8, zero = opaque(0);
             const int row = part * XS8 + warp * 16;
             const bool live = row < p.rows, h0 = k0 < cnt, h1 = k1 < cnt;
-            const char *wt = p.w + expert_off(p, ex) + (u64)(part * WB + warp) * tc_tile(F4, NB), *pc = wt + lane * 16;
+            const char *wt = p.w + expert_off<C>(p, ex) + (u64)(part * WB + warp) * tc_tile(F4, NB), *pc = wt + lane * 16;
             const char *x0 = p.x8 + (size_t)r0 * p.ldx8 + (q0 & 3) * 16, *x1 = p.x8 + (size_t)r1 * p.ldx8 + (q0 & 3) * 16;
             // slots behind the last token stay as they are: nobody stores their sums
             if (live) cp16o<0, 0>(wo, pc), cp16o<SB, 512>(wo, pc), cp16o<2 * SB, 1024>(wo, pc);
@@ -290,7 +292,7 @@ template <int J, int B> DI void mxc_piece(CodesC& u, unsigned D, unsigned sel, u
 template <int N, int NB> struct Exp2S {                  // NB: most blocks of 32 columns a card has. Shared memory: activations in 3 stages; 4 stages of two pieces (codes [64 columns][4 slots of 32 rows], block scales [2][128 rows]); moves [slab][token]
     static constexpr int WB = 8, XB = N * 8 * 64, SB = 4096 + 256, NS = (NB * 32 + XS8 - 1) / XS8, W = 3 * XB, E = W + 4 * SB, END = E + (NS + 1) * N * 8;
 };
-template <int N, int NB, int LDX, int PER> __global__ void __launch_bounds__(256, PER) k_pf_exp2(const __grid_constant__ PfG p) {
+template <int C, int N, int NB, int LDX, int PER> __global__ void __launch_bounds__(256, PER) k_pf_exp2(const __grid_constant__ PfG p) {
     extern __shared__ __align__(16) char sm[];
     using M = Exp2S<N, NB>;
     constexpr int WB = M::WB, TOK = N * 8, T = WB * 32, XB = M::XB, SB = M::SB, NS = M::NS, PB = 2 * cpiece(F4);
@@ -301,16 +303,13 @@ template <int N, int NB, int LDX, int PER> __global__ void __launch_bounds__(256
     const unsigned un = ldgv(p.nu), ex = ldgv(p.ul + 3 * unit), o = ldgv(p.ul + 3 * unit + 1);
     const int cnt = ldgv(p.ul + 3 * unit + 2);
     if (unit >= (int)un) return;
-    if constexpr (XTAB) if (((const unsigned short*)p.am)[2 * ex + p.a0] == PF_LANE) return;   // the processor lane has this expert in this block
+    if constexpr (PF_PLACES<C>) if (((const unsigned short*)p.am)[2 * ex + p.a0] == PF_LANE) return;   // the processor lane has this expert in this block
     const int k0 = q0 >> 2;                              // a thread copies the slots q0 and q0 + T of the activations and 32 rows of column k0 of the weights
     const bool h0 = k0 < cnt, h1 = k0 + T / 4 < cnt;
     const char* x0 = p.x8 + (size_t)(o + k0) * LDX + (q0 & 3) * 16;
-#if M5_NG == 1                                           // a piece of EXH: w2 lies by column over all blocks of the matrix, the piece is p.an (PfG)
-    const int cb = part * (nb * EXH) + p.an * nb;
-#elif M5_NG == 2 || M5_NG == 3 || M5_NG == 4
-    const int cb = part * nb;
-#endif
-    const char* pc = p.w + expert_off(p, ex) + (u64)(cb + (k0 >> 5)) * cpiece(F4) + 128 + (k0 & 31) * 64 + (q0 & 3) * 16;
+    // a piece of EXH: w2 lies by column over all blocks of the matrix, the piece is p.an (PfG)
+    const int cb = SHAPE<C>.EXH > 1 ? part * (nb * SHAPE<C>.EXH) + p.an * nb : part * nb;
+    const char* pc = p.w + expert_off<C>(p, ex) + (u64)(cb + (k0 >> 5)) * cpiece(F4) + 128 + (k0 & 31) * 64 + (q0 & 3) * 16;
     const unsigned s0 = sm32(sm), wo = s0 + M::W + (q0 ^ (k0 & 3)) * 16, so = s0 + M::W + 4096 + q0 * 16, xo = s0 + x8_at(q0), zero = opaque(0);
     const unsigned wr = s0 + M::W + (lane * 4 + ((warp >> 1) ^ (lane & 3))) * 16, sr = s0 + M::W + 4096 + cpos(F4, warp * 16 + g), sel = warp & 1 ? 0x7531u : 0x6420u;
     auto weights = [&]<int S>(unsigned at, bool two) {   // the pieces of the tile S behind pc into the stage at `at`
@@ -432,7 +431,7 @@ template <int N, int NB, int LDX, int PER> __global__ void __launch_bounds__(256
     }
 }
 // Between w1 and w2: steps more than 5 bits below the largest one of a token are raised to that, their values shifted. A warp per row
-__global__ void k_pf_level(char* y, int ld, unsigned char* ye, int n, int cols) {
+template <int = 0> __global__ void k_pf_level(char* y, int ld, unsigned char* ye, int n, int cols) {
     const int r = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31, ns = (cols + XS8 - 1) / XS8;
     if (r >= n) return;
     unsigned char* e = ye + (size_t)r * 16;
@@ -623,7 +622,7 @@ DI void x8_row(const float (&v)[8], char* y, float* s) {     // v: the 8 columns
     __syncthreads();
     if (t < XG) ((float*)(y + H))[t] = t ? s[XG + t - 1] / s[XG + t] : s[XG + XG - 1];
 }
-__global__ void k_pf_x8(const bf16* x, char* y) {        // bf16 -> x8 (bench, checks)
+template <int = 0> __global__ void k_pf_x8(const bf16* x, char* y) {        // bf16 -> x8 (bench, checks)
     __shared__ float s[2 * XG];
     const size_t n = blockIdx.x;
     float v[8];
@@ -631,7 +630,7 @@ __global__ void k_pf_x8(const bf16* x, char* y) {        // bf16 -> x8 (bench, c
     for (int i = 0; i < 8; i++) v[i] = lo(x[n * H + xperm(threadIdx.x * 8 + i)]);
     x8_row(v, y + n * XD8, s);
 }
-__global__ void k_pf_unx8(const char* x, bf16* y) {      // x8 -> bf16
+template <int = 0> __global__ void k_pf_unx8(const char* x, bf16* y) {      // x8 -> bf16
     __shared__ float s[XG];
     const size_t n = blockIdx.x;
     const int t = threadIdx.x;
@@ -643,7 +642,7 @@ __global__ void k_pf_unx8(const char* x, bf16* y) {      // x8 -> bf16
 }
 // row scales of the experts: the smallest scale byte of a row, but at most 3 below the largest. A thread per row
 // w1 has room for 3 bits between the blocks of a row: rows with more are counted behind lo[NEXP * rows], the load refuses them (load_experts)
-__global__ void k_pf_low(const char* w, u64 estride, int fmt, int rows, int nb, unsigned char* lo) {
+template <int = 0> __global__ void k_pf_low(const char* w, u64 estride, int fmt, int rows, int nb, unsigned char* lo) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)NEXP * rows) return;
     const char* e = w + i / rows * estride;
@@ -663,7 +662,7 @@ __global__ void k_pf_low(const char* w, u64 estride, int fmt, int rows, int nb, 
 }
 // The same for one expert that lies alone at `e` (the experts by place, moe_tab.cuh): its rows of the layer's scales at lo, the count of too wide rows at `wide`
 // nbs, b0 (w2, by column): blocks of columns of the whole matrix, the first of the nb that count (a piece of EXH)
-__global__ void k_pf_low1(const char* e, int fmt, int rows, int nb, int nbs, int b0, unsigned char* lo, unsigned* wide) {
+template <int = 0> __global__ void k_pf_low1(const char* e, int fmt, int rows, int nb, int nbs, int b0, unsigned char* lo, unsigned* wide) {
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= rows) return;
     unsigned a = 255u, m = 0u;

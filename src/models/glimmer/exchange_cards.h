@@ -16,7 +16,7 @@ constexpr int DRAFT_RINGS = 40;                               // rings of the dr
 constexpr double FULL_CONTEXT = 1 << 20;                      // positions of the longest conversation
 
 constexpr double KEEP_LEAST = 6e8;                            // bytes of a card that stay free for other programs in any case
-struct Gpu { int dev; bool ok; int arch, sms; double free, keep = KEEP_LEAST; };  // as asked for by number; ok: it exists and can be used; arch: 86 = Ampere; free bytes, those that stay free
+struct Gpu { int dev; bool ok; int arch, sms; double free, keep = KEEP_LEAST; bool code = true; };  // as asked for by number; ok: it exists and can be used; arch: 86 = Ampere; free bytes, those that stay free; code: this build has machine code for it
 
 // GLIMMER_KEEP_GB belongs to the card the user named: its values stand in the order of `named` (--devices; the list of QE_RESERVE_GB goes the same way), whatever place the card
 // gets below and whichever cards are left out. A card without a value, or with less: KEEP_LEAST
@@ -34,7 +34,7 @@ inline int waiting_blocks(int rows, int sms) { return std::min(rows, sms); }
 // whole: all weights, for prompt chunks of its own; else its rows of the matrices only
 inline double card_need(int ng, int r, bool whole, int slots) {
     const bool kv = ng < 3 || r != 1;
-    const double rings = (double)slots * ((whole || kv ? WINDOW_LAYERS * KV_HEADS : 0) + DRAFT_RINGS / ng) * PAGE_B;
+    const double rings = (double)slots * ((whole || kv ? kv_set.rings() : 0) + DRAFT_RINGS / ng) * PAGE_B;
     return (whole ? 13.0e9 : 13.0e9 / ng) + 0.9e9 + (whole ? 1.6e9 : 0.5e9) + (r ? 0. : 0.7e9) + rings;
 }
 constexpr double PAGES_LEAST = 0.55e9;                        // a card holds all weights only if pages for 256K positions fit beside them
@@ -50,6 +50,8 @@ inline double positions(int ng, int r, double free, int slots) {
 
 struct Cards { std::vector<int> use; int alone = 0; std::vector<std::string> log; };   // alone: the card to run on if the start on several fails
 
+inline std::string no_code(const Gpu& x) { return "this build has no code for it: run ./build.sh glimmer without ARCHS, or with " + std::to_string(x.arch) + " in it"; }
+
 // asked: the cards in the order the user gave. Never empty: with nothing better the first one, whose start then says what is missing. embed(cards): do so many have the embedding?
 inline Cards choose_cards(const std::vector<Gpu>& asked, int present, int slots, bool (*embed)(int) = nullptr) {
     Cards c;
@@ -61,6 +63,7 @@ inline Cards choose_cards(const std::vector<Gpu>& asked, int present, int slots,
         if (x.dev < 0 || x.dev >= present) say(x.dev, "there are " + std::to_string(present) + " cards, numbered from 0");
         else if (!x.ok) say(x.dev, "it does not answer or has no free memory");
         else if (x.arch < 86) say(x.dev, "the engine needs an RTX 30 card or a newer one");
+        else if (!x.code) say(x.dev, no_code(x));
         else g.push_back(x);
     }
     if (g.empty()) { c.use = {asked.empty() ? 0 : asked[0].dev}, c.alone = c.use[0]; return c; }

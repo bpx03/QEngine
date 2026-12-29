@@ -1,46 +1,139 @@
 // Engine construction, reset, captured steps and the decode loop. Piece of engine.cu.
-// Puts every kernel of this library on the card now (about 40 MB, 0.1 s). Else the driver loads each one at its first use and waits for the card then: behind a card that hangs the host would stand in
-// that call, where nobody watches (await() and the decode loop do), until the server's hang monitor ends the process. Only our own: CUDA_MODULE_LOADING=EAGER would load all of PyTorch's, too
-static void preload_kernels() {
-    cudaKernel_t k;
-    CUlibrary lib;
-    unsigned n = 0;
-    int bad = cudaGetKernel(&k, k_pf_packet);                // any one of them
-    auto ok = [&](CUresult x) { if (!bad) bad = x; return !bad; };
-    if (!bad && ok(cuKernelGetLibrary(&lib, k)) && ok(cuLibraryGetKernelCount(&n, lib))) {
-        std::vector<CUkernel> v(n);
-        if (ok(cuLibraryEnumerateKernels(v.data(), n, lib))) for (CUkernel q : v) { CUfunction f; if (!ok(cuKernelGetFunction(&f, q))) break; }
-    }
-    if (!bad) return;                                      // only a help: without it the driver loads each one at its first use, as before
-    cudaGetLastError();
-    fprintf(stderr, "mistral5: WARNING not all GPU programs could be loaded at the start (driver error %d; 2: no GPU memory left, QE_RESERVE_GB keeps more free): they load at their first use\n", bad);
-}
-Engine::Impl::Impl(const Config& x) : Impl(x, nullptr) {
+int engine_cards(int asked) {                                // asked several times a start: what it has to say, once
     int n = 0;
+    static std::atomic<bool> many{false};
     CU(cudaGetDeviceCount(&n));
-    int dev[NG];
-    for (int r = 0; r < NG; r++) { dev[r] = dev_of(r); MCHECK(dev[r] < n, "%d cards needed, %d visible", NG, n); }
+#ifdef M5_TEST_MAP
+    if (rank_map().n) n = rank_map().n;                    // (ranks, some of them on one card)
+#endif
+    MCHECK(n > 0, "no NVIDIA card is visible (CUDA_VISIBLE_DEVICES, --devices)");
+    MCHECK(asked >= 0 && asked <= MAXCARDS, "%d cards asked for: the engine runs on 1 to %d", asked, MAXCARDS);
+    if (!asked && n > MAXCARDS && !many.exchange(true)) fprintf(stderr, "mistral5: WARNING %d cards are visible, the first %d are used; CUDA_VISIBLE_DEVICES (the server: --devices) chooses others\n", n, MAXCARDS);
+    const int ng = asked ? asked : std::min(n, MAXCARDS);
+    MCHECK(ng <= n, "%d cards needed, %d visible (CUDA_VISIBLE_DEVICES)", ng, n);
+#ifdef _WIN32
+    static std::atomic<bool> one{false};
+    if (ng == 1 && !one.exchange(true)) fprintf(stderr, "mistral5: WARNING one card is not supported on Windows: most routed experts lie in host memory there, and that is hardly tried (#220). Give it 2 to %d cards, or run it on Linux\n", MAXCARDS);
+#endif
+    return ng;
+}
+static Config with_cards(Config c) { c.cards = engine_cards(c.cards); return c.resolved(); }
+Engine::Impl::Impl(const Config& x) : ng(x.cards), sh(shape_of(x.cards)), places(by_place(sh)), cfg(x) {}   // x: with_cards()
+// What a card is told before anything is allocated on it
+void Engine::Impl::card_set(int r) {
+    Card& k = c[r];
+    k.shape = &sh, k.r = r, k.seqs = cfg.seqs, k.rows = cfg.rows, k.ctx = cfg.ctx, k.form = cfg.kv_form, k.split = cfg.kv_split, k.turn = kv_turn(r, ng), k.km = &km, k.hrx = link.host, k.peers = link.peers, k.counts = counts_only(k, cfg);
+}
+// The vectors of the steps. Allocations alone: memory_need.cuh runs this on a card on paper (Card::dry)
+void Engine::Impl::step_buffers(Card& k) {
+    const u64 R = k.rows;
+    k.ctl = (CtlHead*)k.mal<char>(ctl_bytes(sh.SPG), true), k.sig = k.mal<unsigned>(NSIG, true), k.recv = k.rx(R * sh.RBT);
+    k.fstr = cfg.pool ? 1 : cfg.ctx, k.forced = k.mal<unsigned>(R * k.fstr);   // prompts of reset(): with a pool the sequences begin()
+    k.R = k.mal<float>(R * RREC, true);
+    k.ss1 = k.mal<float>(R * sh.SSS, true), k.ss2 = k.mal<float>(R * sh.SSS, true), k.ssl = k.mal<float>(R * sh.SSS, true), k.sso = k.mal<float>(R * sh.SSS, true);
+    k.y = k.mal<float>(R * sh.YS), k.ydb = k.mal<float>(R * DBS), k.yrd = k.mal<float>(R * sh.RDS + 4, true), k.w2p = k.mal<float>(R * W2S);
+    k.pwo = k.mal<float>(R * RS, true), k.psh = k.mal<float>(R * sh.NPS * RS, true), k.pup = k.mal<float>(R * RS, true);   // the all-reduce pads 3,072 to 3,075
+    k.isc = k.counts ? (float*)k.lone<char>(kv_isc_bytes(km, k.r, (int)R, cfg.ctx), true) : k.mal<float>(R * cfg.ctx, true), k.part = k.mal<float>(R * PTS * 4 * (k.split ? sh.NGRP : 1)), k.ew = k.mal<float>(R * ISS);
+    k.x1 = k.mal<bf16>(R * RS, true), k.x2 = k.mal<bf16>(R * RS, true), k.xo = k.mal<bf16>(R * sh.XOS), k.lat = k.mal<bf16>(R * LAT), k.latn = k.mal<bf16>(R * LAT);
+    k.a1 = k.mal<bf16>(sh.A1S), k.as = k.mal<bf16>(sh.ASS);   // steps with several rows keep lists instead
+    k.ids = k.mal<int>(places ? 3 * MAXR * ISS : R * ISS + (sh.swaps ? ISS : 0)), k.sel = k.mal<int>((u64)R * KSEL * (M5_CHK + 1)), k.selg = k.mal<unsigned>(R * SEL_G + M5_CHK * 64, true);
+    if (k.split) split_init(k, (int)R);
+    k.best = k.mal<float2>(R * HWARPS), k.cand = k.mal<float2>(R * NCAND), k.full = k.mal<float2>(R * HWARPS), k.ub = k.mal<float>(R * sh.VRM), k.top = k.mal<float>(R);
+    if (R > 1) {
+        const u64 G = R > 16 ? 4 : (R + 7) / 8;          // GdpW<4> computes four groups from 17 rows on
+        k.xp = k.mal<unsigned>(G * 8 * H / 2), k.xq = k.mal<unsigned>(G * 8 * H / 2), k.xs = k.mal<float>(G * 12 * 32), k.rout = k.mal<float>(R);
+        if (cfg.gdp8) k.gpart = k.mal<float>(gdp_part((sh.NCONV + sh.GHC * GV) / 16, 0, 0));
+        k.un = k.mal<UnionL>(1);
+        if (rowzero_on(ng)) k.zpart = k.mal<float>(zs1_part(1, sh.ERM / 16, 0, 0));   // ZS1W's partial sums of 8 rows: 264 KB
+        k.nz = k.mal<float2>(R * NZW), k.thr = k.mal<float4>(R), k.win = k.mal<float4>(R), k.cs = k.mal<float4>(R * HWARPS), k.ab = k.mal<float4>(R * HWARPS), k.dots = k.mal<float>(sh.VRM + 1);
+        k.le = {k.mal<unsigned>(R * TOPK * sh.EPC * 32), k.mal<unsigned>(R * TOPK * sh.EPC, true), sh.EPC, 0}, k.lf = {k.mal<unsigned>(R * (sh.DFR / 32) * 32), k.mal<unsigned>(R * (sh.DFR / 32), true), sh.DFR / 32, 0};
+    }
+#ifdef M5_PROF
+    k.plog = k.mal<u64>((u64)PROF_S * PROF_L * PROF_B * PROF_E, true);
+#endif
+}
+// The longest context up to `asked` whose selections every card holds at once (step_plan.h SelProbe). Not a number of blocks an SM that is written down: the launches of the attention layers and of the drafter's
+// passes are gone through on cards on paper (Card::dry, as memory_need.cuh does), for all numbers of rows that a step can have, and each that carries a selection says what its registers and shared memory allow on
+// this card. So a kernel that grows, another form of the K/V rows or another card changes the limit by itself. A launch always finds a block an SM: a context that needs no more is not looked at.
+// One card selects among all rows of a conversation, more cards among their shares
+static std::unique_ptr<Engine::Impl> cards_new(const Config& c);
+int Engine::Impl::longest_context(int asked) {
+    int sm[MAXCARDS] = {}, least = 1 << 30;
+    for (int r = 0; r < ng; r++) {
+        CU(cudaDeviceGetAttribute(&sm[r], cudaDevAttrMultiProcessorCount, dev_of(r)));
+        if (const char* t = getenv("M5_TEST_SMS"); t && *t) sm[r] = std::max(1, atoi(t));   // test only: the limit as on a card with so many SMs (as Card::sm)
+        least = std::min(least, sm[r]);
+    }
+    if ((asked + SEL_ROWS - 1) / SEL_ROWS <= least) return asked;
+    Config q = cfg;
+    q.ctx = asked;
+    const std::unique_ptr<Engine::Impl> e = cards_new(q);
+    e->dead = true;                                        // (nothing of it is on a card)
+    e->link = {true, false, true};
+    for (int r = 0; r < ng; r++) {
+        Card& k = e->c[r];
+        k.dry = true;
+        e->card_set(r), k.sm = sm[r];
+        k.ram = q.kv_ram;                                  // (pool_init sets it for a real start: it picks other launches of the passes)
+        e->step_buffers(k);
+        k.L.resize(blocks.size());
+        if (q.mtp) e->mtp_buffers(r), e->batch_buffers(r), e->mt[r].ram = e->mb[r].ram = q.kv_ram;
+    }
+    int first = 0;                                         // the first attention layer: all of them have the same launches
+    while (!blocks[first].mqa) first++;
+    auto look = [&](int ctx, const KvMap& m) {
+        SelProbe p;
+        e->km = m, e->buckets = {ctx};
+        for (int r = 0; r < ng; r++) {
+            CU(use_rank(r));
+            Card& k = e->c[r];
+            k.probe = &p;
+            auto step = [&](int rows, bool mr, bool solo) { k.nr = rows, k.mr = mr, k.solo = solo, k.labs.clear(); if (mr) e->rows_block(k, first, ctx); else e->launch_block(k, first, ctx); };
+            for (int n = 1; n <= std::min(cfg.rows, MAXR); n++) for (bool solo : {false, true}) {
+                if (n > 8 && (solo || SIZES[size_for(n)] != n)) continue;   // steps of one conversation have 8 rows at most, those of several the sizes of batches
+                if (n == 1) step(1, false, solo);
+                if (cfg.rows > 1) step(n, true, solo);
+            }
+            if (!q.mtp) continue;
+            const int b = e->pass_bucket(ctx);
+            Card &d = e->mt[r], &w = e->mb[r];
+            d.probe = w.probe = &p;
+            for (int n = 1; n <= std::min(MTPR, cfg.rows); n++) e->mtp_pass(d, n, b, pass_key(ng, n, b)[2]);
+            for (int s : SIZES) if (s <= cfg.rows) w.nr = s, e->batch_pass(w, b, false);
+        }
+        return p;
+    };
+    const bool given = cfg.kv_uneven == 1 && uneven_can(ng) && cfg.kv_ram && kv_uneven_can(cfg.kv_form);
+    const KvMap m = given ? kv_map(cfg.kv_blocks, ng) : kv_even(ng);
+    const SelProbe p = look(asked, m);
+    if (cfg.kv_uneven < 0 && uneven_can(ng) && cfg.kv_ram && kv_uneven_can(cfg.kv_form)) {   // a split that the start chooses later must not give a card more rows than its kernels can select among
+        int h[MAXCARDS];
+        for (int t = 0; t < ng; t++) h[t] = KVCB + (t == 0) - (t == ng - 1);
+        sel_most = look(asked, kv_map(h, ng)).holds;
+        sel_most = sel_most < SEL_NB ? sel_most * SEL_ROWS : 0;
+    }
+    if (p.fits) return asked;
+    const int ctx = longest_that_fits(asked, [&](int n) { return look(n, m).fits; });
+    fprintf(stderr, "mistral5: WARNING context %d -> %d tokens: with %d-bit K/V rows a card holds %d blocks of a selection at once (launch %s), one for every %d tokens of a conversation that lie on it\n", asked, ctx,
+            KV_FORMS[cfg.kv_form].bits, p.holds, p.name, SEL_ROWS);
+    return ctx;
+}
+void Engine::Impl::start() {
+    int dev[MAXCARDS], n = 0;
+    CU(cudaGetDeviceCount(&n));
+    for (int r = 0; r < ng; r++) { dev[r] = dev_of(r); MCHECK(dev[r] < n, "card %d needed, %d visible", dev[r], n); }
     MCHECK(cfg.mtp >= 0 && cfg.mtp < MTPR, "0..%d drafts", MTPR - 1);
     cfg.rows = rows_alloc(cfg);
     MCHECK(cfg.seqs >= 1 && cfg.rows <= MAXR, "1..%d sequences and rows", MAXR);
     // the cards count their rows for each other: one that holds none at topk + 1 positions sends no counts, and the others wait for them (SelectG). The first 32 positions are the first card's, and so on
-    MCHECK(!cfg.kv_split || !cfg.fp8_act || cfg.topk >= 32 * (NG - 1), "--topk %d: at least %d with the split K/V cache on %d cards", cfg.topk, 32 * (NG - 1), NG);
+    MCHECK(!cfg.kv_split || cfg.topk >= 32 * (ng - 1), "--topk %d: at least %d with the split K/V cache on %d cards", cfg.topk, 32 * (ng - 1), ng);
+    MCHECK(cfg.kv_form == KV_FP8 || !cfg.kv_split || !getenv("M5_SCAN_TC") || atoi(getenv("M5_SCAN_TC")), "K/V rows of %d bits need the selection by a cutoff: not with M5_SCAN_TC=0", KV_FORMS[cfg.kv_form].bits);
     MCHECK(cfg.topk >= 1 && cfg.topk <= KSEL, "topk must be 1..%d", KSEL);
-    MCHECK(HEADM <= 6 || cfg.kv_split, "a copy of the K/V cache on every card (--kv copy, M5_KV=copy) needs 3 cards or 4: the attention of a card holds at most 6 heads");
-    link = link_pick(NG, H, dev, Prefill::lane_pulls(cfg, pf_owner(), cfg.chunk), Prefill::lane_pulls(cfg, pf_owner(), 600), cfg.prompts_host);   // 600: a turn of an agent
+    MCHECK(sh.HEADM <= 6 || cfg.kv_split, "a copy of the K/V cache on every card (--kv copy, M5_KV=copy) needs 3 cards or 4: the attention of a card holds at most 6 heads");
+    link = link_pick(ng, H, dev, Prefill::lane_pulls(sh, cfg, pf_owner(), cfg.chunk), Prefill::lane_pulls(sh, cfg, pf_owner(), 600), cfg.prompts_host);   // 600: a turn of an agent
     cudaGetLastError();        // peer access "already enabled" is no error, also not for the next check of this thread
     MCHECK(cfg.ctx <= SEL_NB * 4096, "context of at most %d positions", SEL_NB * 4096);
-    int sel = SEL_NB;                                      // the blocks of a selection in a launch of its own that every card holds at once: four per SM, so a card with fewer than 64 SMs lowers the context
-    for (int r = 0; r < NG; r++) {
-        CU(use_rank(r));
-        Card k{};
-        k.r = r;
-        sel = std::min(sel, on_card<Js<Dep<Select>>>(k, 128, true));
-        // (review A M1) one card: the selection's launch in steps of several rows holds 3 blocks an SM (130 to 168 registers), not the 4 of the kernel alone: with 4, a 3090 asked for the
-        // model's full 1,048,576 tokens did not start (246 of 256 blocks fit). 82 SMs: 1,007,616 tokens; 28 SMs: 344,064; the default of 262,144 from 22 SMs on
-        if (ng_pick(true, false, false, false)) { int sms = 0; CU(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev_of(r))); if (const char* t = getenv("M5_TEST_SMS"); t && *t) sms = std::max(1, atoi(t)); sel = std::min(sel, sms * 3); }
-    }
-    if (cfg.ctx > sel * 4096) fprintf(stderr, "mistral5: WARNING context %d -> %d tokens: the cards hold %d blocks of the selection at once, one per 4,096 tokens\n", cfg.ctx, sel * 4096, sel), cfg.ctx = sel * 4096;
+    cfg.ctx = longest_context(cfg.ctx);
     cfg.ctx = std::max(4096, (cfg.ctx + 4095) / 4096 * 4096);
     for (int b = cfg.topk == KSEL ? KSEL : 4096; b < cfg.ctx; b *= 2) buckets.push_back(b);
     buckets.push_back(cfg.ctx);
@@ -53,7 +146,7 @@ Engine::Impl::Impl(const Config& x) : Impl(x, nullptr) {
         memset((void*)tab, 0, 8 * sizeof(RowTab)), memset((void*)outr, 0, cfg.rows * 8);
         CU(cudaHostAlloc((void**)&outt, cfg.rows * 8, cudaHostAllocPortable | cudaHostAllocMapped));
         memset((void*)outt, 0, cfg.rows * 8);
-        for (float*& d : hdots) CU(cudaHostAlloc((void**)&d, (HROWS + 1) * 4, cudaHostAllocPortable));
+        for (int r = 0; r < ng; r++) CU(cudaHostAlloc((void**)&hdots[r], (sh.VRM + 1) * 4, cudaHostAllocPortable));
         samp.resize(cfg.seqs);
     }
     if (cfg.mtp) {
@@ -65,60 +158,36 @@ Engine::Impl::Impl(const Config& x) : Impl(x, nullptr) {
         CU(cudaHostAlloc((void**)&bout, 8 * MAXR * 8, cudaHostAllocPortable | cudaHostAllocMapped));
         memset((void*)btab, 0, 8 * sizeof(RowTab)), memset((void*)bout, 0, 8 * MAXR * 8);
     }
-    par(NG, [&](int r) {
+    par(ng, [&](int r) {
         Card& k = c[r];
-        k.r = r, k.seqs = cfg.seqs, k.rows = cfg.rows, k.ctx = cfg.ctx, k.raw = !cfg.fp8_act, k.split = cfg.kv_split, k.turn = kv_turn(r), k.km = &km, k.hrx = link.host, k.peers = link.peers, k.counts = counts_only(k, cfg);
+        card_set(r);
         k.use();
         CU(cudaDeviceGetAttribute(&k.sm, cudaDevAttrMultiProcessorCount, dev_of(r)));
         if (const char* t = getenv("M5_TEST_SMS"); t && *t) k.sm = std::max(1, atoi(t));   // test only: block counts as on a card with so many SMs; the bits have to stay the same
         CU(cudaStreamCreate(&k.s));
-        const u64 R = k.rows;
-        k.ctl = k.mal<Ctl>(1, true), k.sig = k.mal<unsigned>(NSIG, true), k.recv = k.rx(R * RBT);
-        k.fstr = cfg.pool ? 1 : cfg.ctx, k.forced = k.mal<unsigned>(R * k.fstr);   // prompts of reset(): with a pool the sequences begin()
-        k.R = k.mal<float>(R * RREC, true);
-        k.ss1 = k.mal<float>(R * SSS, true), k.ss2 = k.mal<float>(R * SSS, true), k.ssl = k.mal<float>(R * SSS, true), k.sso = k.mal<float>(R * SSS, true);
-        k.y = k.mal<float>(R * YS), k.ydb = k.mal<float>(R * DBS), k.yrd = k.mal<float>(R * RDS + 4, true), k.w2p = k.mal<float>(R * W2S);
-        k.pwo = k.mal<float>(R * RS, true), k.psh = k.mal<float>(R * NPS * RS, true), k.pup = k.mal<float>(R * RS, true);   // the all-reduce pads 3,072 to 3,075
-        k.isc = k.counts ? (float*)k.lone<char>(kv_isc_bytes(km, r, (int)R, cfg.ctx), true) : k.mal<float>(R * cfg.ctx, true), k.part = k.mal<float>(R * PTS * 4 * (k.split ? NGRP : 1)), k.ew = k.mal<float>(R * ISS);
-        k.x1 = k.mal<bf16>(R * RS, true), k.x2 = k.mal<bf16>(R * RS, true), k.xo = k.mal<bf16>(R * XOS), k.lat = k.mal<bf16>(R * LAT), k.latn = k.mal<bf16>(R * LAT);
-        k.a1 = k.mal<bf16>(A1S), k.as = k.mal<bf16>(ASS);   // steps with several rows keep lists instead
-        k.ids = k.mal<int>(XTAB ? 3 * MAXR * ISS : R * ISS + (KEEP ? ISS : 0)), k.sel = k.mal<int>((u64)R * KSEL * (M5_CHK + 1)), k.selg = k.mal<unsigned>(R * SEL_G + M5_CHK * 64, true);
-        if (k.split) split_init(k, (int)R);
-        k.best = k.mal<float2>(R * HWARPS), k.cand = k.mal<float2>(R * NCAND), k.full = k.mal<float2>(R * HWARPS), k.ub = k.mal<float>(R * HROWS), k.top = k.mal<float>(R);
-        const std::vector<float2> lowest(R * HWARPS, float2{-1e30f, 0.f});
+        step_buffers(k);
+        const std::vector<float2> lowest((size_t)k.rows * HWARPS, float2{-1e30f, 0.f});
         CU(cudaMemcpy(k.best, lowest.data(), lowest.size() * 8, cudaMemcpyHostToDevice));
-        if (R > 1) {
-            const u64 G = R > 16 ? 4 : (R + 7) / 8;          // GdpW<4> computes four groups from 17 rows on
-            k.xp = k.mal<unsigned>(G * 8 * H / 2), k.xq = k.mal<unsigned>(G * 8 * H / 2), k.xs = k.mal<float>(G * 12 * 32), k.rout = k.mal<float>(R);
-            if (cfg.gdp8) k.gpart = k.mal<float>(gdp_part((NCONV + GHC * GV) / 16, 0, 0));
-            k.un = k.mal<UnionL>(1);
-            if (rowzero_on()) k.zpart = k.mal<float>(zs1_part(1, ERM / 16, 0, 0));   // ZS1W's partial sums of 8 rows: 264 KB
-            k.nz = k.mal<float2>(R * NZW), k.thr = k.mal<float4>(R), k.win = k.mal<float4>(R), k.cs = k.mal<float4>(R * HWARPS), k.ab = k.mal<float4>(R * HWARPS), k.dots = k.mal<float>(HROWS + 1);
-            k.le = {k.mal<unsigned>(R * TOPK * EPC * 32), k.mal<unsigned>(R * TOPK * EPC, true), EPC, 0}, k.lf = {k.mal<unsigned>(R * (DFR / 32) * 32), k.mal<unsigned>(R * (DFR / 32), true), DFR / 32, 0};
-        }
-#ifdef M5_PROF
-        k.plog = k.mal<u64>((u64)PROF_S * PROF_L * PROF_B * PROF_E, true);
-#endif
     });
-    if (cfg.mtp) par(NG, [&](int r) { c[r].use(), mtp_init(r); });
+    if (cfg.mtp) par(ng, [&](int r) { c[r].use(), mtp_init(r); });
     load();
-    if (cfg.mtp) par(NG, [&](int r) { c[r].use(), batch_init(r); });
+    if (cfg.mtp) par(ng, [&](int r) { c[r].use(), batch_init(r); });
     MCHECK(cfg.chunk >= 0 && cfg.chunk <= 65536, "chunk of 0..65536 rows");
     if (cfg.chunk) pf.reset(new Prefill(*this, cfg.chunk));
     promo_init();
     ck.reset();
     pool_init();
-    par(NG, [&](int r) { c[r].use(), preload_kernels(); });   // behind the pool: it keeps its size, the code goes into what is left free beside it, as before
+    par(ng, [&](int r) { c[r].use(), preload_kernels(k_pf_packet<>), preload(); });   // behind the pool: it keeps its size, the code goes into what is left free beside it, as before
     if (cfg.taps) tap_init();
     steer_init();
     placer_start();                                       // in front of the graphs: they hold the addresses of its words
-    if constexpr (XTAB) if (!xw && xrec && env_int("M5_XSTAMP", 0)) c[0].use(), xw = c[0].mal<unsigned>((u64)xlayers * XW, true), xh0 = XP_NONE;   // the stamps of the window without the exchange: no place counts as "no slot", so nothing waits
+    if (places) if (!xw && xrec && env_int("M5_XSTAMP", 0)) c[0].use(), xw = c[0].mal<unsigned>((u64)xlayers * XW, true), xh0 = XP_NONE;   // the stamps of the window without the exchange: no place counts as "no slot", so nothing waits
     for (int b : buckets) capture(cfg.seqs, b, cfg.seqs > 1, false, false, steered(0));
     if (cfg.warm && cfg.seqs > 1) batch_warm();
 }
 Engine::Impl::~Impl() {
     placer_stop();
-    if constexpr (XTAB) if (env_int("M5_ROUTE_STATS", 1)) fputs(route_stats().c_str(), stderr);   // 0: no line about the routing record at the end
+    if (places) if (env_int("M5_ROUTE_STATS", 1)) fputs(route_stats().c_str(), stderr);   // 0: no line about the routing record at the end
     pf.reset();
     if (dead) return;
     for (auto* v : {&mt, &mb}) for (Card& d : *v) for (auto& g : d.graph) use_rank(d.r), cudaStreamSynchronize(d.s), cudaGraphExecDestroy(g.second);
@@ -133,12 +202,12 @@ Engine::Impl::~Impl() {
         for (void* p : k.hmem) link_free(p);
         cudaStreamDestroy(k.s);
     }
-    for (int r = 0; r < NG; r++) { use_rank(r); if (xs[r]) cudaStreamDestroy(xs[r]); for (char* p : stage[r]) if (p) cudaFreeHost(p); }
-    for (int r = 0; r < NG; r++) { for (char* p : regs[r]) cudaHostUnregister(p); if (hkv[r]) free_kv(hkv[r], hlen[r]); }
-    for (int r = 0; r < NG; r++) if (!vr[r].empty()) use_rank(r), vr[r].free_all();
-    for (int r = 0; r < NG; r++) for (auto& g : xr[r]) use_rank(r), g.free_all();
+    for (int r = 0; r < ng; r++) { use_rank(r); if (xs[r]) cudaStreamDestroy(xs[r]); for (char* p : stage[r]) if (p) cudaFreeHost(p); }
+    for (int r = 0; r < ng; r++) { for (char* p : regs[r]) cudaHostUnregister(p); if (hkv[r]) free_kv(hkv[r], hlen[r]); }
+    for (int r = 0; r < ng; r++) if (!vr[r].empty()) use_rank(r), vr[r].free_all();
+    for (int r = 0; r < ng; r++) for (auto& g : xr[r]) use_rank(r), g.free_all();
     // (review H2) the routed experts by place: the card's slots and the homes in host memory, and what the card writes for the host: a second engine of this process finds them free
-    for (int r = 0; r < NG; r++) if (!xpr[r].empty()) use_rank(r), xpr[r].free_all();
+    for (int r = 0; r < ng; r++) if (!xpr[r].empty()) use_rank(r), xpr[r].free_all();
     for (void* q : {(void*)xrec, (void*)xun, (void*)xlatr, (void*)xew, (void*)xtout}) if (q) cudaFreeHost(q);
     if (img) cudaFreeHost(img);
     if (emb) cudaFreeHost(emb);
@@ -159,7 +228,7 @@ void Engine::Impl::capture(int rows, int b, bool mr, bool smp, bool solo, bool s
     const int p = pos;
     pos = b - 1;   // bytes in the labels: a full bucket
     struct Back { int &x, v; ~Back() { x = v; } } back{pos, p};
-    par(NG, [&](int r) {
+    par(ng, [&](int r) {
         Card& k = c[r];
         k.nr = rows, k.mr = mr, k.smp = smp, k.solo = solo;
         make_graph(k, {rows, b, kind}, [&] {
@@ -173,19 +242,32 @@ void Engine::Impl::capture(int rows, int b, bool mr, bool smp, bool solo, bool s
 }
 // control block and dependency counters from the host (the card is idle)
 void Engine::Impl::sync_ctl(Card& k, const unsigned* pos0, const unsigned* tok0, const unsigned* nforce) {
-    Ctl x;
-    CU(cudaMemcpy(&x, k.ctl, sizeof x, cudaMemcpyDeviceToHost));
+    std::vector<u64> buf(ctl_bytes(sh.SPG) / 8);
+    CtlHead& x = *(CtlHead*)buf.data();
+    CU(cudaMemcpy(&x, k.ctl, ctl_bytes(sh.SPG), cudaMemcpyDeviceToHost));
     x.step = x.base = step;
     for (int i = 0; i < MAXR; i++) x.pos[i] = pos0[i], x.tok[i] = tok0[i], x.nforce[i] = nforce[i], x.bad[i] = 0, x.seq[i] = x.seg[i] = i, x.keep[i] = 1;
-    for (int g = 0; g < SPG; g++) for (int i = 0; i < MAXR; i++) x.rst[g][i] = x.st[g][i];
-    CU(cudaMemcpy(k.ctl, &x, sizeof x, cudaMemcpyHostToDevice));
+    for (int g = 0; g < sh.SPG; g++) for (int i = 0; i < MAXR; i++) memcpy((char*)&x + ctl_rst(sh.SPG, g, i), (char*)&x + ctl_st(g, i), 4);
+    CU(cudaMemcpy(k.ctl, &x, ctl_bytes(sh.SPG), cudaMemcpyHostToDevice));
     CU(cudaMemset(k.sig, 0, NSIG * 4));
 }
 
-Engine::Engine(const Config& c) : m(new Impl(c)) {}
+// The one place where the kernels of a number of cards are chosen (engine_cards.cuh)
+static std::unique_ptr<Engine::Impl> cards_new(const Config& c) {
+    switch (c.cards) {
+    case 1: return cards_new1(c);
+    case 2: return cards_new2(c);
+    case 3: return cards_new3(c);
+    default: return cards_new4(c);
+    }
+}
+Engine::Engine(const Config& c) : m(cards_new(with_cards(c))) { m->start(); }
+int Engine::cards() const { return m->ng; }
+const Shape& Engine::shape() const { return m->sh; }
 Engine::~Engine() = default;
 
 void Engine::reset(const std::vector<std::vector<int>>& prompts) {
+    const Shape& sh = m->sh;
     Impl& e = *m;
     e.alive();
     MCHECK((int)prompts.size() == e.cfg.seqs, "%zu prompts for %d rows", prompts.size(), e.cfg.seqs);
@@ -201,7 +283,7 @@ void Engine::reset(const std::vector<std::vector<int>>& prompts) {
         k.use();
         for (int i = 0; i < e.cfg.seqs; i++) CU(cudaMemcpy(k.forced + (size_t)i * k.fstr, prompts[i].data(), prompts[i].size() * 4, cudaMemcpyHostToDevice));
         for (size_t b = 0; b < k.L.size(); b++) if (!e.blocks[b].mqa) {
-            for (int i = 0; i < k.seqs; i++) CU(cudaMemset(e.gdp_state(k, k.L[b], i), 0, SBYTES + RBYTES));   // the ring lies behind the state
+            for (int i = 0; i < k.seqs; i++) CU(cudaMemset(e.gdp_state(k, k.L[b], i), 0, sh.SBYTES + sh.RBYTES));   // the ring lies behind the state
         }
         if (e.cfg.mtp) for (Card* d : {&e.mt[k.r], &e.mb[k.r]}) CU(cudaMemset(d->R, 0, (size_t)d->rows * RREC * 4));   // a pass replaces them as 0 x old + new: a NaN would stay
         e.sync_ctl(k, pos0, tok0, nf);
@@ -215,6 +297,7 @@ void Engine::reset(const std::vector<std::vector<int>>& prompts) {
 }
 
 void Engine::begin(int seq, int pos) {
+    const Shape& sh = m->sh;
 #ifdef M5_SELCHK
     for (auto& k : this->m->c) { int o[10]; k.use(); cudaDeviceSynchronize(); cudaMemcpy(o, (int*)k.selg + (size_t)k.rows * SEL_G, 40, cudaMemcpyDeviceToHost); fprintf(stderr, "SELCHK card %d: %d differ, %d rows compared; first: layer %d row %d n %d place %d new %d old %d, scores %.9g %.9g\n", k.r, o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], *(float*)(o + 8), *(float*)(o + 9)); }
 #endif
@@ -233,7 +316,7 @@ void Engine::begin(int seq, int pos) {
     for (Card& k : e.c) {
         k.use();
         for (Layer& l : k.L) if (l.S && !pos) {
-            CU(cudaMemsetAsync(e.gdp_state(k, l, seq), 0, SBYTES + RBYTES, k.s));
+            CU(cudaMemsetAsync(e.gdp_state(k, l, seq), 0, sh.SBYTES + sh.RBYTES, k.s));
         }
         if (nan && e.cfg.mtp) for (Card* d : {&e.mt[k.r], &e.mb[k.r]}) CU(cudaMemsetAsync(d->R, 0, (size_t)d->rows * RREC * 4, k.s));   // as in reset()
     }
@@ -243,6 +326,7 @@ void Engine::begin(int seq, int pos) {
 }
 
 double Engine::run(int steps) {
+    const int ng = m->ng;
     Impl& e = *m;
     e.alive();
     if (steps <= 0) return 0;
@@ -258,10 +342,10 @@ double Engine::run(int steps) {
     if (!e.str.empty()) for (int b : e.buckets) if (b >= e.bucket(from + 1) && b <= e.bucket(from + steps)) e.capture(R, b, R > 1, false, false, st);   // only one of the two forms was captured at the start
     auto word = [&](int row, int p) { return (u64)e.out[(size_t)row * OUTN + p % OUTN]; };
     auto bad = [&](u64 w) { return (unsigned)w >> BAD_SHIFT; };
-    int done[NG] = {};
+    int done[MAXCARDS] = {};
     if (e.tab) for (int i = 0; i < 8; i++) e.tab[i].n = 0;   // the rows go on from what is on the cards
     try {
-        par(NG, [&](int r) {
+        par(ng, [&](int r) {
             Card& k = e.c[r];
             k.use();
             auto seen = [&](int p) {   // the tokens of position p are out; are all rows still finite?
@@ -372,93 +456,6 @@ std::string Engine::vram() const {
 }
 u64 Engine::head_rows() const {
     u64 n = 0;
-    for (Card& k : m->c) { Ctl x; k.use(); CU(cudaMemcpy(&x, k.ctl, sizeof x, cudaMemcpyDeviceToHost)); n += x.head_rows; }
+    for (Card& k : m->c) { CtlHead x; k.use(); CU(cudaMemcpy(&x, k.ctl, sizeof x, cudaMemcpyDeviceToHost)); n += x.head_rows; }
     return n;
-}
-static double own_asked(const Config& c) { return c.gdp8 && c.chunk ? (double)own_bytes(NG - 1, std::max(own_set(), 0)) : 0.; }   // the whole matrices of the prefill's owner count here only if they are set (M5_OWN_FFN): by themselves they take what the pool can spare (own_plan)
-#if M5_NG == 4
-// Cards of different sizes: all get the same share, so the smallest one sets rows, pool and context (said in the log)
-StartNeed start_need(const Config& c) {
-    StartNeed n;
-    double least = 1e9, most = 0;
-    std::string all;
-    n.free = 1e9;
-    for (int g = 0; g < NG; g++) {
-        size_t f = 0, t = 0;
-        CU(use_rank(g));
-        CU(cudaMemGetInfo(&f, &t));
-        n.free = std::min(n.free, f / GIB - pool_spare(g));
-        least = std::min(least, t / GIB), most = std::max(most, t / GIB);
-        char b[24];
-        snprintf(b, sizeof b, "%s%.1f", g ? " / " : "", t / GIB);
-        all += b;
-    }
-    if (most > least + 1.) fprintf(stderr, "mistral5: the cards differ in size (%s GiB): every card holds the same share, so the smallest sets the context, the pool and the rows of a step\n", all.c_str());
-    n.fixed = beside_gib(c.gdp8) + tensor_bytes(SHARE4, c.gdp8, true) / GIB + 56 / 1024. + own_asked(c) / GIB, n.row = ROWS_GIB, n.cold = 28. * expert_bytes(ERM) / GIB;
-    n.state = SPG * (KVPG / NG) * 9. * 660 / GIB;         // whole pages; with K/V in host RAM five pages of index rows each, the same bytes
-    n.grows = [](int rows) { return grows_bytes(NG, rows); }, n.pool = [](bool ram) { return pool_bytes(NG, ram); };
-    // cold experts need cards that map host memory (load.cuh), and host RAM for the shares of all cards beside the embeddings, the K/V rows of the target's pool and the 4 GB that the load leaves free
-    const double room = (double)qe_hostmem::headroom(true) - 4e9 - (double)VOCAB * H * 2 - (double)PLAN_POOL * 4752;
-    n.most = (int)std::clamp(room / (28. * expert_bytes(ERM) * NG), 0., (double)NEXP);
-    for (int g = 0; g < NG; g++) if (!qe_vmm::supported_host(dev_of(g))) n.most = 0;
-    return n;
-}
-#endif
-bool rows_to_host(Config& c, int ctx, double image) {
-    bool all = true;
-    for (int g = 0; g < NG; g++) { size_t f = 0, t = 0; CU(use_rank(g)); CU(qe_mem_info(&f, &t)); all &= f / GIB - pool_spare(g) >= all2_gib(c.gdp8); }
-    if (all) return false;
-    const double tok = c.ram_tokens > 0 ? (double)c.ram_tokens : c.ram_gib * 1073741824. / (9. * 528);   // (bytes of the K/V rows of a position)
-    c.kv_ram = true, c.cold_keep = keep2_ram(ctx, rows_alloc(c), c.kv_cache, tok, image);
-    c.ram_most = (long long)(1.25 * pool2_ram(c.cold_keep, ctx, rows_alloc(c), c.kv_cache));   // what lies free beside all experts does not become a pool of many millions, whose rows the host would have to hold
-    return true;
-}
-// Bytes of a card that do not depend on the context (with the prefill's two windows of K/V rows), and bytes per token of context: 1,956 of the pool's pages and 197 that grow with Config::ctx
-// (grows_bytes, step_vram.cuh). The first measured with the server's 32 rows and the MTP layer ("Prompts
-// together"); steps of at most 8 rows need 0.35 GiB and 32 B per token less. The rest stays free. The context has to fit the pool once
-int context_that_fits(const Config& c) {
-#if M5_NG == 3
-    const double FIX[2][NG] = {{18.73, 18.72, 18.35}, {19.20, 19.19, 18.82}};
-    const double ROWS = c.rows > 8 ? 0. : 0.35, TOK = (c.kv_ram ? 0.591 : c.kv_split ? 2.103 : 6.35) - (c.rows > 8 ? 0. : c.kv_split ? 0.031 : 0.094);   // GiB; KiB per token (K/V in host RAM: 197 + 396 index + 12 map, computed)
-    if (c.cold == -2) {   // experts in host RAM as far as VRAM is short (capi.cpp's fallback): they leave M5_COLD_KEEP_GB free beside pool_spare, as on 2 cards (0.68 GiB of buffers measured there)
-        const double keep = cold_keep_gb(c);
-        return (int)std::max((keep - 0.68 + ROWS - (c.kv_ram ? 9. * c.kv_cache * 536 / 1073741824. : 0.)) * 1048576. / TOK - SPG * KVPG, 0.);
-    }
-#elif M5_NG == 4
-    // nothing is measured on four cards: tensors and buffers by step_vram.cuh; pool_init takes what is really free then
-    const double f8 = beside_gib(true) + tensor_bytes(SHARE4, true, true) / GIB, fb = beside_gib(false) + tensor_bytes(SHARE4, false, true) / GIB, cold = c.cold > 0 ? 28. * c.cold * expert_bytes(ERM) / GIB : 0.;
-    const double FIX[2][NG] = {{f8, f8, f8, f8}, {fb, fb, fb, fb}};
-    const double ROWS = (MAXR - std::min(c.rows, (int)MAXR)) * ROWS_GIB + cold, TOK = (grows_bytes(NG, c.rows) + pool_bytes(NG, c.kv_ram)) / 1024.;
-    if (c.cold == -2) return (int)std::max((cold_keep_gb(c) - 0.68 + ROWS - (c.kv_ram ? 9. * c.kv_cache * 536 / 1073741824. : 0.)) * 1048576. / TOK - SPG * KVPG, 0.);
-#elif M5_NG == 2
-    // 2 cards: the experts leave M5_COLD_KEEP_GB free beside pool_spare (load.cuh), whatever the card has; of that 0.68 GiB are buffers that do not depend on the context
-    // (measured with the server's 32 rows and the MTP layer: a 655,360 context and a pool of 1,060,864 positions in 4 GiB). Per token 2,970 B of the pool's pages (1,024 rows of
-    // 9 layers per card in a page of 2,048 positions) and 196 that grow with Config::ctx; K/V in host RAM: 196 + 594 index + 12 map, computed. With M5_COLD set: context2 (step_vram.cuh)
-    const int place = ahead_most(c.cold, ahead_want(), true);   // (whether the cards reach each other is not known yet)
-    const double keep = cold_keep_gb(c);
-    // The real memory of the cards does not count here: what the experts leave free holds the largest context there is, so larger cards lose nothing by it; what is free beyond that goes to the pool (pool_init)
-    static_assert((COLD_KEEP_GB - 0.68) * GIB / (grows_bytes(NG, MAXR) + pool_bytes(NG, false)) - SPG * KVPG >= SEL_NB * 4096., "two cards: M5_COLD_KEEP_GB's default is too small for the largest context");
-    if (c.cold < 0) return (int)std::clamp((keep - 0.68 + rows2_gib(c.rows) - cache2_gib(c.kv_ram, c.kv_cache)) * 1048576. / token2_kib(c.rows, c.kv_ram) - SPG * KVPG, 0., SEL_NB * 4096.);
-#elif M5_NG == 1
-    // one card: the pool is made for the context first and the slots of the routed experts take what is left (the start plan: B4). The bound of this guess: everything but the routed experts, with no slot at all.
-    // Nothing is measured yet: tensors by step_vram.cuh, the rest as three times a 3-card card's
-    constexpr Share SHARE1{ER[0], NHQ[0], GHC, LATR, VR[0], 1};
-    const double ex = 29. * NEXP * expert_bytes(ERM) / GIB, f8 = beside_gib(true) + tensor_bytes(SHARE1, true, true) / GIB - ex, fb = beside_gib(false) + tensor_bytes(SHARE1, false, true) / GIB - ex;
-    const double FIX[2][NG] = {{f8}, {fb}};
-    const double ROWS = (MAXR - std::min(c.rows, (int)MAXR)) * ROWS_GIB * 3, TOK = (grows_bytes(NG, c.rows) + pool_bytes(NG, c.kv_ram)) / 1024.;
-#endif
-    double n = 1 << 20;
-    const double more = own_asked(c) / 1073741824.;
-    for (int g = 0; g < NG; g++) {
-        size_t f = 0, t = 0;
-        CU(use_rank(g));
-        CU(qe_mem_info(&f, &t));                             // (as pool_init)
-        const double room = f / 1073741824. - more - pool_spare(g);
-#if M5_NG == 2
-        n = std::min(n, context2(room, c.gdp8, c.rows, c.cold, place, c.kv_ram, c.kv_cache));
-#elif M5_NG == 1 || M5_NG == 3 || M5_NG == 4
-        n = std::min(n, (room + ROWS - FIX[!c.gdp8][g] - (c.kv_ram ? 9. * c.kv_cache * 536 / 1073741824. : 0.)) * 1048576. / TOK);
-#endif
-    }
-    return (int)std::max(n, 0.);
 }

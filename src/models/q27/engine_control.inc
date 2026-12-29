@@ -95,8 +95,10 @@ int Engine::capture(const int* ids, int n, int r0, float* out) {
     const float ss = steer_scale_;
     set_steering(-1, 1.f, -1, -1, -1);  // unsteered: the point the vectors will act on
     no_reuse_ = true;
+    const bool off = k_ == 0;  // (no drafts: the replies that run go on without them)
     const int slot = start_begin(ids, n, has_mtp() ? 1 : 0, 0, 0, nullptr, 0, nullptr, 0);
     no_reuse_ = false;
+    if (off) k_ = 0;
     steer_vec_ = sv, steer_mode_ = sm, steer_lo_ = sl, steer_hi_ = sh, steer_scale_ = ss;
     if (slot < 0) return -1;
     pool_->run([&](int r) { workers_[r]->cap_begin(r0); });

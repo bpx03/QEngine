@@ -28,6 +28,7 @@ Engine::Impl::Impl(const Config& g) : cfg(g) {
     try { start(); } catch (...) { for (Card& k : cards) if (!k.vm.empty()) cudaSetDevice(k.dev), k.vm.free_all(); front.vm.free_all(), mem.free_all(), memory() = nullptr; throw; }
 }
 void Engine::Impl::start() {
+    if (const std::string e = kv_switches(); !e.empty()) throw std::runtime_error(e);
     ng = (int)cfg.devices.size();
     if (ng < 1 || ng > NG_MAX) throw std::runtime_error("this engine runs on 1 to 3 cards");
     for (int r = 0; r < ng; r++) {
@@ -54,6 +55,7 @@ void Engine::Impl::start() {
         was.zero = std::clamp(atoi(e), 0, WZ_TOK);
         if (const char* q = strchr(e, ',')) { zero_rt = (atoi(q + 1) & WZ_SPLIT) | std::min(atoi(q + 1) & (WZ_SPLIT - 1), 4); if ((q = strchr(q + 1, ','))) { zero_ga = (int)strtol(q + 1, nullptr, 16); if ((q = strchr(q + 1, ','))) { zero_lo = atoi(q + 1); if ((q = strchr(q + 1, ','))) zero_hi = atoi(q + 1); } } }
     }
+    if (kv_set.window != KV_I8) was.zero = 0;                 // k_winzero reads and builds INT8 tiles only: these rounds go to k_attention
     const char* k4 = getenv("GLIMMER_KP4");
     was.kp4 = !(k4 && !strcmp(k4, "0")), was.pick = pick_of(ng);
     auto num = [](const char* e, int v) { return e ? atoi(e) : v; };
@@ -102,7 +104,7 @@ void Engine::Impl::start() {
         for (int r = 0; r < ng; r++) {
             const Card& k = cards[r];
             if (k.nkv) kv++;
-            else rings += (double)cfg.slots * ((k.rings() ? WINDOW_LAYERS * KV_HEADS : 0) + (k.d.on ? D_LAYERS * k.d.nkv : 0)) * PAGE_B;
+            else rings += (double)cfg.slots * ((k.rings() ? kv_set.rings() : 0) + (k.d.on ? D_LAYERS * k.d.nkv : 0)) * PAGE_B;
         }
         unsigned long long grows = 0;
         commit_seen = (double)qe_win_commit_free(&grows);
@@ -339,20 +341,20 @@ void Engine::Impl::alloc(Card& c) {
     if (p2p) for (int k = 0; k < X_KINDS; k++) { const size_t b = X_INST[0][k] * X_ROWS * X_ROW_B[k]; c.words[k] = dev_alloc<char>(b); GL_CK(cudaMemset(c.words[k], k == X_FFN ? 0x80 : 0xff, b)); }
     if (const char* s = getenv("GLIMMER_STALL")) c.stall = (unsigned)atoi(s) * 7919u + c.rank * 104729u + 1u;
     AttP& a = c.att;
-    a.d = {HEADS / KV_HEADS * c.nkv, c.nkv, HEADS / KV_HEADS}, a.kv0 = c.kv0, a.nkv = KV_HEADS, a.q8 = dev_alloc<char>(2 * R * 2048), a.qs = dev_alloc<float>(2 * R * 16), a.qcap = (int)R, c.qtiles = 2 * (int)R;
+    a.d = {HEADS / KV_HEADS * c.nkv, c.nkv, HEADS / KV_HEADS}, a.kv0 = c.kv0, a.nkv = KV_HEADS, a.q8 = dev_alloc<char>(2 * R * (kv_set.win().wide ? W_QB : 2048)), a.qs = dev_alloc<float>(2 * R * 16), a.qcap = (int)R, c.qtiles = 2 * (int)R;
     a.part = dev_alloc<char>((size_t)MAX_PARTS * PART_B + R * FFN * sizeof(bf16)), c.ffn = reinterpret_cast<bf16*>(a.part + (size_t)MAX_PARTS * PART_B);   // side by side: front_parts
     a.fold = dev_alloc<char>(fold_bytes(c.sms)), a.sync = dev_alloc<unsigned>(1);
     GL_CK(cudaMemset(a.sync, 0, 4));
     a.y = c.ao, a.ldy = 4096, a.amax = c.amax_o, a.yq = c.ao8, a.ys = c.ao_s, a.lds = (int)R;
     a.qscale = QK_SCALE * A_LOG, a.gate = true, a.qn = a.kn = nullptr;
-    a.tail = dev_alloc<char>((size_t)TREE_BRANCHES * c.nkv * TAIL_KV_B), a.twice = nullptr;
+    a.tail = dev_alloc<char>((size_t)TREE_BRANCHES * c.nkv * tail_bytes(kv_set.win().wide)), a.twice = nullptr;
     c.slots.resize(cfg.slots);
-    for (Slot& s : c.slots) s.pt = dev_alloc<uint32_t>((size_t)KV_HEADS * PT_N), s.rt = dev_alloc<uint32_t>(WINDOW_LAYERS * KV_HEADS), s.drt = dev_alloc<uint32_t>(D_LAYERS * D_KV);
+    for (Slot& s : c.slots) s.pt = dev_alloc<uint32_t>((size_t)KV_HEADS * PT_N), s.rt = dev_alloc<uint32_t>(kv_set.rings()), s.drt = dev_alloc<uint32_t>(D_LAYERS * D_KV);
 }
 void Engine::Impl::alloc_pool(Card& c) {
     size_t fr, tot;
     GL_CK(qe_mem_info(&fr, &tot));
-    const int rings = (c.rings() ? WINDOW_LAYERS * KV_HEADS : 0) + (c.d.on ? D_LAYERS * c.d.nkv : 0);
+    const int rings = (c.rings() ? kv_set.rings() : 0) + (c.d.on ? D_LAYERS * c.d.nkv : 0);
     double want = cfg.pool_gb > 0 ? cfg.pool_gb * 1e9 : (double)fr - c.keep;   // (0.6 GB, or GLIMMER_KEEP_GB)
     if (!c.nkv) want = (double)cfg.slots * rings * PAGE_B;   // window rings only, of every slot
     else if (commit_cap > 0 && commit_cap < std::min(want, (double)fr - 3e8)) {
@@ -364,8 +366,8 @@ void Engine::Impl::alloc_pool(Card& c) {
     const uint32_t pages = map_pool(c, (size_t)std::max((double)PAGE_B, std::min(want, (double)fr - 3e8)));
     c.pool.resize(pages);
     if (!c.nkv) fprintf(stderr, "[glimmer] card %d: %.2f GB, %u pages for %d window rings of %d pages\n", c.dev, pages * (double)PAGE_B / 1e9, pages, cfg.slots, rings);
-    else fprintf(stderr, "[glimmer] card %d: K/V pool %.2f GB, %u pages: %lld positions beside %d window rings\n", c.dev, pages * (double)PAGE_B / 1e9, pages,
-            std::max(0ll, (long long)pages - (long long)cfg.slots * rings) / c.nkv * PAGE_POS, cfg.slots);
+    else fprintf(stderr, "[glimmer] card %d: K/V pool %.2f GB, %u pages: %lld positions beside the window rings of %d conversations, %.0f MB each\n", c.dev, pages * (double)PAGE_B / 1e9, pages,
+            std::max(0ll, (long long)pages - (long long)cfg.slots * rings) / c.nkv * PAGE_POS, cfg.slots, rings * (double)PAGE_B / 1e6);
 }
 
 std::vector<Gpu> gpus(const std::vector<int>& asked, int& present) {
@@ -380,6 +382,9 @@ std::vector<Gpu> gpus(const std::vector<int>& asked, int& present) {
             g.arch = pr.major * 10 + pr.minor, g.sms = pr.multiProcessorCount;
             g.ok = g.arch < 86 || (cudaSetDevice(d) == cudaSuccess && qe_mem_info(&fr, &tot) == cudaSuccess);   // (the figure that the pools go by)
             g.free = (double)fr;
+            cudaFuncAttributes fa;
+            g.code = g.arch < 86 || !g.ok || cudaFuncGetAttributes(&fa, k_embed) == cudaSuccess;   // else the start would seem to work and every request fail
+            if (!g.code) cudaGetLastError();   // (the error stays set and would stop the first launch on another card)
         }
         v.push_back(g);
     }
@@ -534,7 +539,7 @@ bool Engine::grow(int slot, int n) {
     if (n > PT_N * PAGE_POS) return false;
     const int need = (n + PAGE_POS - 1) / PAGE_POS;
     auto have = [&](const Card& c) { return (int)c.slots.at(slot).pages[c.kv0].size(); };
-    auto ring = [&](const Card& c) { return c.rings() && c.slots[slot].ring.empty() ? WINDOW_LAYERS * KV_HEADS : 0; };
+    auto ring = [&](const Card& c) { return c.rings() && c.slots[slot].ring.empty() ? kv_set.rings() : 0; };
     auto dring = [&](const Card& c) { return c.d.on && c.slots[slot].dring.empty() ? D_LAYERS * c.d.nkv : 0; };
     for (int r = 0; r < p->ng; r++) {
         const Card& c = p->cards[r];
@@ -571,7 +576,7 @@ void Engine::truncate(int slot, int n) {
         s.n = std::min(s.n, n);
     });
 }
-static void copy_page(Card& c, uint32_t from, uint32_t to) { GL_CK(cudaMemcpyAsync(c.att.pool + to * PAGE_B, c.att.pool + from * PAGE_B, (size_t)GLOBAL_LAYERS * PAGE_TILES * T4_B, cudaMemcpyDeviceToDevice, c.s)); }
+static void copy_page(Card& c, uint32_t from, uint32_t to) { GL_CK(cudaMemcpyAsync(c.att.pool + to * PAGE_B, c.att.pool + from * PAGE_B, kv_set.page_bytes(), cudaMemcpyDeviceToDevice, c.s)); }
 bool Engine::fork(int from, int to, int n) {
     if (n > p->c.slots.at(from).n || !p->c.slots.at(to).pages[0].empty()) throw std::runtime_error("fork: positions without pages, or a slot in use");
     const int full = n / PAGE_POS, part = n % PAGE_POS != 0;
@@ -613,11 +618,12 @@ int Engine::pages_free() const {                             // of the fuller ca
 }
 int Engine::pages_of_rings() const {
     int n = 0;
-    for (int r = 0; r < p->ng; r++) if (const Card& c = p->cards[r]; c.nkv) n = std::max(n, (WINDOW_LAYERS * KV_HEADS + (c.d.on ? D_LAYERS * c.d.nkv : 0)) / c.nkv);
+    for (int r = 0; r < p->ng; r++) if (const Card& c = p->cards[r]; c.nkv) n = std::max(n, (kv_set.rings() + (c.d.on ? D_LAYERS * c.d.nkv : 0)) / c.nkv);
     return n;
 }
-static_assert(Engine::WIN_UNITS == WINDOW_LAYERS * KV_HEADS + D_LAYERS * D_KV && Engine::UNIT_B == (size_t)(WINDOW / KT + 1) * T8_B, "a unit holds the tiles of one ring's window");
+static_assert(WIN_TILES == WINDOW / KT + 1 && Engine::UNIT_B == HOST_UNIT_B && Engine::SLAB_UNITS == WINDOW_LAYERS * KV_HEADS + D_LAYERS * D_KV, "a unit holds the tiles of one INT8 ring's window, a slab those of a conversation");
 static_assert(Engine::PAGE_UNITS / KV_HEADS * Engine::UNIT_B >= (size_t)GLOBAL_LAYERS * PAGE_TILES * T4_B, "two units hold a page");
+int Engine::win_units() { return host_units(kv_set.win(), WINDOW_LAYERS * KV_HEADS) + D_LAYERS * D_KV; }
 
 void Engine::Impl::after(Card& c, cudaStream_t s, cudaEvent_t e, cudaStream_t first) {
     GL_CK(cudaEventRecord(e, first));
@@ -626,29 +632,33 @@ void Engine::Impl::after(Card& c, cudaStream_t s, cudaEvent_t e, cudaStream_t fi
 }
 // Saved from the card whose steps write a ring, loaded into every card that has it
 void Engine::Impl::window(int slot, int pos, const std::vector<char*>& units, bool save) {
-    if (units.size() < Engine::WIN_UNITS) throw std::runtime_error("window: too few units");
-    const int t0 = std::max(0, pos - WINDOW) / KT, t1 = (pos + KT - 1) / KT, a = t0 % RING_TILES, n = t1 - t0, first = std::min(n, RING_TILES - a);   // a ring's tiles in one or two pieces
+    if ((int)units.size() < Engine::win_units()) throw std::runtime_error("window: too few units");
+    const int t0 = std::max(0, pos - WINDOW) / KT, t1 = (pos + KT - 1) / KT, n = t1 - t0;
     if (!save) synced[slot] = pos;
     if (n <= 0) return;
     in_turn(*this, [&](Card& c) {
         const Slot& s = c.slots.at(slot);
         after(c, c.copies, c.step_ev, c.s);   // behind the steps; loads too: the tower may have had these pages
-        const int nr = WINDOW_LAYERS * KV_HEADS, has = (int)s.ring.size();
-        for (size_t i = 0; i < s.ring.size() + s.dring.size(); i++) {
-            const int kv = (int)i % KV_HEADS, j = (int)i - has;
-            const size_t u = i < s.ring.size() ? i : nr + j / c.d.nkv * D_KV + c.d.kv0 + j % c.d.nkv;   // the place in the copy does not depend on the cards
-            if (save && i < s.ring.size() && (kv < c.kv0 || kv >= c.kv0 + c.nkv)) continue;
-            char* ring = c.att.pool + (i < s.ring.size() ? s.ring[i] : s.dring[j]) * PAGE_B;
-            // (a tile that is not full yet: the steps behind write other keys of it than those the copy is for)
-            auto seen = [&](size_t b, bool end) { return save && end && pos % KT ? b - T8_B : b; };
-            auto go = [&](char* d, char* h, size_t b, bool end) { if (b && order && seen(b, end)) note(c.copies, save ? "window to host memory" : "window from host memory", {{d, seen(b, end), !save}}); if (b) GL_CK(save ? cudaMemcpyAsync(h, d, b, cudaMemcpyDeviceToHost, c.copies) : cudaMemcpyAsync(d, h, b, cudaMemcpyHostToDevice, c.copies)); };
-            go(ring + (size_t)a * T8_B, units[u], (size_t)first * T8_B, n == first), go(ring, units[u] + (size_t)first * T8_B, (size_t)(n - first) * T8_B, true);
+        auto go = [&](char* d, char* h, size_t b, size_t seen) {   // seen: without a tile that is not full yet: the steps behind write other keys of it than those the copy is for
+            if (order && seen) note(c.copies, save ? "window to host memory" : "window from host memory", {{d, seen, !save}});
+            GL_CK(save ? cudaMemcpyAsync(h, d, b, cudaMemcpyDeviceToHost, c.copies) : cudaMemcpyAsync(d, h, b, cudaMemcpyHostToDevice, c.copies));
+        };
+        const bool half = save && pos % KT;                  // the last tile is not full
+        const KvForm &f = kv_set.win(), &fd = KV_FORM[KV_I8];
+        for (int r = 0; !s.ring.empty() && r < WINDOW_LAYERS * KV_HEADS; r++) {
+            const int kv = r % KV_HEADS;
+            if (save && (kv < c.kv0 || kv >= c.kv0 + c.nkv)) continue;
+            host_pieces(f, r, t0, n, [&](int p, size_t at, int u, size_t in, int m, bool end) { go(c.att.pool + s.ring[p] * PAGE_B + at, units[u] + in, (size_t)m * f.tile_b, (size_t)(m - (half && end)) * f.tile_b); });
+        }
+        for (int j = 0; j < (int)s.dring.size(); j++) {      // the drafter's: INT8, a unit each. The place in the copy does not depend on the cards
+            char* const h = units[host_units(f, WINDOW_LAYERS * KV_HEADS) + j / c.d.nkv * D_KV + c.d.kv0 + j % c.d.nkv];
+            ring_stretches(fd, t0, n, [&](int t, int m) { go(c.att.pool + s.dring[j] * PAGE_B + ring_byte(fd, 0, t), h + (size_t)(t - t0) * fd.tile_b, (size_t)m * fd.tile_b, (size_t)(m - (half && t + m == t1)) * fd.tile_b); });
         }
         if (!save) { after(c, c.s, c.copy_ev, c.copies); }   // the next step reads them
     });
 }
 void Engine::Impl::page(int slot, int page, char* const* units, bool save) {
-    const size_t b = (size_t)GLOBAL_LAYERS * PAGE_TILES * T4_B;
+    const size_t b = kv_set.page_bytes();
     in_turn(*this, [&](Card& c) {
         if (!c.nkv) return;
         const Slot& s = c.slots.at(slot);
@@ -665,13 +675,18 @@ void Engine::Impl::page(int slot, int page, char* const* units, bool save) {
     });
 }
 void Engine::copy_window(int from, int to, int pos) {
-    const int t0 = std::max(0, pos - WINDOW) / KT, t1 = (pos + KT - 1) / KT, at = t0 % RING_TILES, first = std::min(t1 - t0, RING_TILES - at);
+    const int t0 = std::max(0, pos - WINDOW) / KT, t1 = (pos + KT - 1) / KT;
     in_turn(*p, [&](Card& c) {
         const Slot &a = c.slots.at(from), &b = c.slots.at(to);
         if (a.ring.size() != b.ring.size() || a.dring.size() != b.dring.size()) throw std::runtime_error("copy_window: a slot without rings");
-        auto go = [&](uint32_t x, uint32_t y, int tile, int n) { if (n > 0) GL_CK(cudaMemcpyAsync(c.att.pool + y * PAGE_B + (size_t)tile * T8_B, c.att.pool + x * PAGE_B + (size_t)tile * T8_B, (size_t)n * T8_B, cudaMemcpyDeviceToDevice, c.s)); };
-        for (size_t i = 0; i < a.ring.size(); i++) go(a.ring[i], b.ring[i], at, first), go(a.ring[i], b.ring[i], 0, t1 - t0 - first);
-        for (size_t i = 0; i < a.dring.size(); i++) go(a.dring[i], b.dring[i], at, first), go(a.dring[i], b.dring[i], 0, t1 - t0 - first);
+        auto go = [&](const KvForm& f, const std::vector<uint32_t>& x, const std::vector<uint32_t>& y, int rings) {
+            for (int r = 0; r < rings; r++) ring_stretches(f, t0, t1 - t0, [&](int t, int m) {
+                const int p = ring_page(f, r, t);
+                const size_t at = ring_byte(f, r, t);
+                GL_CK(cudaMemcpyAsync(c.att.pool + y[p] * PAGE_B + at, c.att.pool + x[p] * PAGE_B + at, (size_t)m * f.tile_b, cudaMemcpyDeviceToDevice, c.s));
+            });
+        };
+        go(kv_set.win(), a.ring, b.ring, a.ring.empty() ? 0 : WINDOW_LAYERS * KV_HEADS), go(KV_FORM[KV_I8], a.dring, b.dring, (int)a.dring.size());
     });
     p->synced[to] = std::min(p->synced[from], pos);
 }
@@ -680,7 +695,7 @@ void Engine::load_window(int slot, int pos, const std::vector<char*>& u) { p->wi
 void Engine::save_page(int slot, int page, char* const* u) { p->page(slot, page, u, true); }
 void Engine::load_page(int slot, int page, char* const* u) { p->page(slot, page, u, false); }
 void Engine::copies_done() { in_turn(*p, [&](Card& c) { GL_CK(cudaStreamSynchronize(c.copies)); p->joined(c.copies); }); }
-constexpr size_t HOST_SLAB = Engine::WIN_UNITS * Engine::UNIT_AT, HOST_PIECE = 3 * Engine::UNIT_AT;   // no copy crosses a unit
+constexpr size_t HOST_SLAB = Engine::SLAB_UNITS * Engine::UNIT_AT, HOST_PIECE = 3 * Engine::UNIT_AT;   // no copy crosses a unit
 char* Engine::host_slab(bool aside) { return commit_short((double)HOST_SLAB) ? nullptr : slab_alloc(HOST_SLAB, HOST_PIECE, aside); }   // (Windows: none while RAM + pagefile are short)
 double Engine::host_most() const {
     double most = 1e18;

@@ -39,6 +39,10 @@ int main() {
     want("eight cards, card 0 in use by another program", {{3., F, F, F, F, F, F, F}}, {0, 1, 2, 3, 4, 5, 6, 7}, {1, 2, 3}, 5);
     want("one card, app.py's list 0,1,2", {{F}}, {0, 1, 2}, {0}, 2);
     want("two cards, app.py's list 0,1,2", {{F, F}}, {0, 1, 2}, {0, 1}, 1);
+    {   // built with ARCHS=120 on a computer with an RTX 3090 beside an RTX 5080
+        const Cards c = choose_cards({{0, true, 86, 82, F * 1e9, KEEP_LEAST, false}, {1, true, 120, 84, F * 1e9}}, 2, 16);
+        res("a card this build has no code for is left out, with the build that has it", c.use == V{1} && c.log.size() == 1 && c.log[0].find("with 86 in it") != std::string::npos, c.log.empty() ? "" : c.log[0]);
+    }
     want("a card named twice", {{F, F}}, {0, 0, 1}, {0, 1}, 0);
     want("a number below 0", {{F, F}}, {-1, 1}, {1}, 1);
     want("no card at all: the start itself says so", {{}}, {0, 1, 2}, {0}, 3);

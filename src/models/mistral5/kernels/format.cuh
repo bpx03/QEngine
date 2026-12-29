@@ -1,4 +1,4 @@
-// Number formats of the weights and activations, in registers. Piece of kernels.cuh.
+// Number formats of the weights and activations, in registers. Piece of kernels_base.cuh.
 DI float lo(unsigned p) { return __uint_as_float(p << 16); }
 DI float hi(unsigned p) { return __uint_as_float(p & 0xffff0000u); }
 DI bf16 f2b(float v) { return (bf16)((__float_as_uint(v) + 0x8000u) >> 16); }

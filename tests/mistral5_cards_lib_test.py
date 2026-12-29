@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Which engine library the server takes for Mistral 5 Nano: a build of its own for 1, 2, 3 and 4 cards, a clear message for any other number and for a build that is missing. No cards.
+"""Mistral 5 Nano has one engine library for every number of cards: the server takes the same one for 1, 2, 3 and 4 cards, refuses any other number with a clear message, and says so if the library is not built. No cards.
 python3 tests/mistral5_cards_lib_test.py"""
 import json
 import os
@@ -27,8 +27,8 @@ def choose(root, model, devices, extra=()):
     """the library's path below root, or the message of the refusal"""
     A.ROOT = root
     ap = type('Args', (), {})()
-    ap.__dict__.update(model=model, devices=devices, split=None, served_name=None, mtp_k=None, prefill_chunk=None, prefill_chunk_idle=None, engine_lib=None, max_ctx=262144, max_ctx_given=False,
-                       drop_empty_turns=None, merge_system=None, template=None, vision=0, stats_file=None, given={}, **dict(extra))
+    ap.__dict__.update({**dict(model=model, devices=devices, split=None, served_name=None, mtp_k=None, prefill_chunk=None, prefill_chunk_idle=None, engine_lib=None, max_ctx=262144, max_ctx_given=False,
+                               drop_empty_turns=None, merge_system=None, template=None, vision=0, stats_file=None, given={}), **dict(extra)})
     try:
         A.resolve_model_args(ap)
     except SystemExit as x:
@@ -41,19 +41,37 @@ with tempfile.TemporaryDirectory() as d:
     os.makedirs(model)
     json.dump({'gdp': {}, 'max_position_embeddings': 1048576}, open(os.path.join(model, 'params.json'), 'w'))
     json.dump({}, open(os.path.join(model, 'tekken.json'), 'w'))
-    libs = {1: 'build_mistral5_1', 2: 'build_mistral5_2', 3: 'build_mistral5', 4: 'build_mistral5_4'}
-    for n in libs.values():
-        os.makedirs(os.path.join(d, n))
-        open(os.path.join(d, n, 'libqmistral5.so'), 'w').close()
-    for n, name in libs.items():
+    lib = 'build_mistral5/libqmistral5.so'
+    os.makedirs(os.path.join(d, 'build_mistral5'))
+    open(os.path.join(d, lib), 'w').close()
+    for n in (1, 2, 3, 4):
         got = choose(d, model, ','.join(map(str, range(n))))
-        chk(got == name + '/libqmistral5.so', '%d cards take %s, got %s' % (n, name, got))
+        chk(got == lib, '%d cards take %s, got %s' % (n, lib, got))
     for n in (5, 6):
         got = choose(d, model, ','.join(map(str, range(n))))
         chk('1 to 4 cards' in got and 'lists %d' % n in got, '%d cards: %s' % (n, got))
-    for n, name in libs.items():
-        os.remove(os.path.join(d, name, 'libqmistral5.so'))
+    # profiles of 2.7.2 and older name the library of a number of cards
+    for old in ('build_mistral5_2/libqmistral5.so', 'build_mistral5_4/libqmistral5.so', 'build_mistral5_1/libqmistral5.so'):
+        got = choose(d, model, '0,1', {'engine_lib': os.path.join(d, old)})
+        chk(got == lib, 'a profile with %s takes the one library, got %s' % (old, got))
+    os.makedirs(os.path.join(d, 'build'))
+    open(os.path.join(d, 'build/qmistral5.dll'), 'w').close()
+    chk(choose(d, model, '0,1', {'engine_lib': os.path.join(d, 'build/qmistral5_2.dll')}) == 'build/qmistral5.dll', 'and one with qmistral5_2.dll')
+    os.makedirs(os.path.join(d, 'build_mistral5_2'))
+    open(os.path.join(d, 'build_mistral5_2/libqmistral5.so'), 'w').close()
+    chk(choose(d, model, '0,1', {'engine_lib': os.path.join(d, 'build_mistral5_2/libqmistral5.so')}) == 'build_mistral5_2/libqmistral5.so', 'an old library that is still there is taken as named')
+    # one card on Windows: refused, unless the library is named by hand (#220)
+    was, A.os.name = A.os.name, 'nt'
+    try:
+        got = choose(d, model, '0')
+        chk('one card' in got and '--engine-lib' in got, 'one card on Windows: refused with the way out, got %s' % got)
+        chk(choose(d, model, '0', {'engine_lib': os.path.join(d, lib)}) == lib, 'one card on Windows with a library named by hand')
+        chk(choose(d, model, '0,1') == lib, 'two cards on Windows')
+    finally:
+        A.os.name = was
+    os.remove(os.path.join(d, lib))
+    for n in (1, 2, 3, 4):
         got = choose(d, model, ','.join(map(str, range(n))))
-        chk('not built' in got and name in got and ('NG=%d ' % n in got) == (n != 3), 'no build for %d cards: %s' % (n, got))
+        chk('not built' in got and 'build_mistral5' in got and 'NG=' not in got, 'no build, %d cards: %s' % (n, got))
 print('%s: %d of %d checks failed' % ('FAILED' if bad else 'ok', bad, seen))
 sys.exit(bad != 0)

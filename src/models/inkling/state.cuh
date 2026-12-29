@@ -52,6 +52,16 @@ struct AppState {   // one layer application (48): K/V cache + conv states
     float *kh = nullptr, *vh = nullptr, *ah = nullptr, *mh = nullptr;   // verify: raw conv inputs of the rows [VR][C]
     bf16 *K0 = nullptr, *V0 = nullptr;   // [ink-tp-dec1] the allocations (K / V are based so that KV head kv0 is in place)
     size_t kvb = 0;                      // their bytes
+    // [ink-kv-bits] bytes of a K (or V) row of this application (rings: BF16; pool: the engine's form, kv_form.h) and the pool's
+    // scale plane of the packed forms [KV head][POOL][scb], based as K / V are
+    int cb = HD * 2, scb = 0;
+    uint8_t *Sc = nullptr, *Sc0 = nullptr;
+    void shift(ptrdiff_t rows) {   // K / V / scales moved by whole rows
+        K = (bf16*)((uint8_t*)K + rows * cb);
+        V = (bf16*)((uint8_t*)V + rows * cb);
+        if (Sc) Sc += rows * scb;
+    }
+    size_t plane() const { return (size_t)cap * cb; }   // bytes of a KV head's rows of K (or V)
 };
 struct DLayer {   // drafter layer (BF16 as stored)
     bf16 *dn, *iln, *pln, *qn, *kn, *knc, *Wqkv, *Wkvc, *Wo, *Wgu, *Wd;

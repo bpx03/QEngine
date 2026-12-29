@@ -26,6 +26,7 @@
 
 #include "../../common/common.h"
 #include "../../common/kernels/comm.cuh"
+#include "format_kv.h"
 #include "../../common/steer.h"
 
 namespace glm {
@@ -244,8 +245,8 @@ struct Layer {
     float *wuk = nullptr, *wuv = nullptr;  // [nh][256][512]
     bf16 *wuk_b = nullptr, *wuv_b = nullptr;  // round 8: bf16 copies for the decode up projections (GLM_MLA_UBF)
     W8 mo;                   // [4096][nh 256]
-    bf16* kc = nullptr;      // latent cache [ctx][512]
-    float *ki = nullptr, *gsc = nullptr, *pk = nullptr;  // index keys / gate scores: ring [kring][128]; pooled keys [ctx/4][128]
+    bf16* kc = nullptr;      // latent cache [ctx][512] (rows of Engine::kvf: address them with kc_row)
+    float *ki = nullptr, *gsc = nullptr, *pk = nullptr;  // index keys / gate scores: ring [kring][128]; pooled keys [ctx/4][128] (kvf: pk_row)
     // MLP
     W8 dw_gu, dw_d;          // dense: [2 nd][4096], [4096][nd]
     float* router = nullptr; // [288][4096] fp32
@@ -794,6 +795,7 @@ struct Engine {
     void coord_loop();
     void coord_start();
     bool mtp = false;          // MTP drafter loaded
+    bool mtp_off = false;      // GLM_MTP=0: every reply starts with k = 0
     bool mtp_count = false;    // count the MTP routing of draft passes (prior for the resident MTP subset)
     std::vector<float> mtp_rbias;  // original MTP router bias (host); the device copy is masked to the resident subset
     std::vector<int> mtp_slot;     // MTP expert -> index in mtp_slab or -1 (draft routing is steered to resident ones)
@@ -960,6 +962,14 @@ struct Engine {
     int mla_pg = 4096;         // page (positions, GLM_MLA_PAGE)
     int mla_rows = 0;          // rows the held pages cover
     size_t mla_kcb = 0, mla_pkb = 0;  // region bytes per card: latents, pooled keys (256-aligned)
+    // [glm-kv-bits] the row form of the cache (GLM_KV, format_kv.h), taken once at the load. Layer::kc / pk keep their bf16
+    // pointer types; the bytes behind them are this form's, so rows are only reached through these helpers and the kernels
+    KvForm kvf = kv_form<RowBf16>();
+    void mla_size() { mla_kcb = kv_lat_region(kvf, ctx, mla_nl), mla_pkb = kv_key_region(kvf, ctx, mla_nl, POOL); }
+    size_t kc_pitch() const { return (mla_pos ? (size_t)mla_nl : 1) * kvf.lat_b; }   // bytes from a position to the next
+    size_t pk_pitch() const { return (mla_pos ? (size_t)mla_nl : 1) * kvf.key_b; }
+    char* kc_row(bf16* kc, size_t row) const { return (char*)kc + row * kc_pitch(); }
+    char* pk_row(float* pk, size_t pool) const { return (char*)pk + pool * pk_pitch(); }
     std::vector<char> slot_mla;       // per slot: under the rows in use (owner -1, never free / sampled)
     unsigned long long st_mla_take = 0, st_mla_rel = 0;  // slots taken / released (statistics)
     int mla_li(int l) const { return l == MTP_L ? NL / 4 : l / 4; }  // MLA index of layer l (3, 7, .., 43, MTP)
@@ -1015,6 +1025,7 @@ struct Engine {
         int g = -1, k = -1, s = 0, e = 0;  // generation, window, logical rows [s, e) held
         unsigned long long used = 0;
         char* buf = nullptr;
+        KvId form = KV_BF16;  // row form of the bytes in buf: a page of another form is never restored
     };
     std::vector<ArcPg> arc;
     std::vector<char*> arc_free;       // allocated blocks not in use

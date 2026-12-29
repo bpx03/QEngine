@@ -5,6 +5,12 @@
 // rule of capi_cache.cpp at 765befc5b, copied. The engine's checks below are prefill.cuh setup() (kv / ix sums) and
 // run_chunk (several conversations never wide), copied; the fix did not change them.
 #include "kv_pool.h"
+#ifdef M5_SHAPE                                          // the number of cards is a value of the engine
+#include "mistral5_cards.h"
+#define M5_KWIN TS.KWIN
+#else
+namespace m5 { constexpr int MAXCARDS = NG; }
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <vector>
@@ -13,6 +19,7 @@ using namespace m5;
 #define M5_KWIN (129 * KVPG)                               // prefill.cuh: the default window
 #endif
 constexpr int KWIN = M5_KWIN;
+struct { int KWIN = M5_KWIN; } const sh;
 struct Pf {                                             // the members of Prefill that the extracted lines read
 #ifdef M5_MAP
     struct { struct { int ctx; bool kv_split; } cfg; KvMap km = kv_even(); } e;
@@ -39,7 +46,7 @@ static bool engine_ok(const Pf& p, const std::vector<Seg>& sg, const char** why)
     }
     if (!(sg.size() == 1 || (kv <= (unsigned long long)p.ring() && ix <= (unsigned long long)kv_held(0, p.e.cfg.ctx)))) { *why = "setup: conversations do not fit together"; return false; }
 #endif
-    if (!(sg.size() == 1 || !Pf::wide(cend))) { *why = "run_chunk: a chunk above KWIN positions holds one conversation"; return false; }
+    if (!(sg.size() == 1 || !p.wide(cend))) { *why = "run_chunk: a chunk above KWIN positions holds one conversation"; return false; }
     return true;
 }
 static std::vector<Seg> admit(const Pf& p, const std::vector<Seg>& want, int B) {   // prompt_multi's loop for whole pieces
@@ -47,7 +54,7 @@ static std::vector<Seg> admit(const Pf& p, const std::vector<Seg>& want, int B) 
 #ifdef M5_OLD_ADMIT
     const int room = p.room(); int held = 0;
 #else
-    JointRoom jr(p.room());
+    JointRoom jr(p.room(), kv_even());
 #endif
     for (const Seg& w : want) {
         const int at = w.pos, m = rows + w.T <= B ? w.T : (B - rows) / 32 * 32;

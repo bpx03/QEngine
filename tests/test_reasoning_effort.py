@@ -215,7 +215,7 @@ def parse(argv, env=None):
     try:
         out = io.StringIO()
         with redirect_stdout(out):
-            a = app.parse_args(["--model", FLASH, "--metrics-port", "0"] + argv)
+            a = app.parse_args(["--model", FLASH, "--engine-lib", "none.so", "--metrics-port", "0"] + argv)
         return a.reasoning_effort, out.getvalue()
     finally:
         if old is None:

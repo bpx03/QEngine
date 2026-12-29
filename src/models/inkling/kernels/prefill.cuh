@@ -1,5 +1,5 @@
 // Inkling 2 Mini prefill kernels ([ink-pf-*], branch inkling-prefill).
-// Self-contained (only engine.h constants), so the kernel bench (tests/test_pf_kbench.cu) builds it without the engine.
+// Self-contained (only engine.h constants and kv_form.h), so the kernel bench (tests/test_pf_kbench.cu) builds it without the engine.
 //
 // Grouped expert GEMM (item 1). Slots = (token, k) routing entries sorted by expert (stable by entry index); an expert's
 // slots are cut into units of <= 128. One block = 128 weight rows x one unit (128 slots), K in steps of 64, cp.async
@@ -17,6 +17,7 @@
 #include <cstdint>
 
 #include "../engine.h"
+#include "../kv_form.h"
 
 namespace ink {
 namespace pf {
@@ -419,8 +420,30 @@ __device__ __forceinline__ void ldm4t(uint32_t& r0, uint32_t& r1, uint32_t& r2, 
     const unsigned a = (unsigned)__cvta_generic_to_shared(p);
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
 }
-template <bool LOC, bool QF = false>   // [ink-pf-attn-tmpl] LOC: sliding layer (window, ring + staging rows); global layers compile without them; QF: [ink-pf-qfuse]
-__global__ void __launch_bounds__(384, 1) k_pattn(const __grid_constant__ A_pattn a) {
+// F ([ink-kv-bits]): the form of the rows. A packed form (global layers, q rotated by k_qpost_rot) is widened to fp16 values where
+// the BF16 rows are converted (sstore), so the tile loop is the same; the end turns the output rows back. What a form needs of
+// its own (arguments, a thread's part of the tile in flight, counts) sits in PaF<F>: the BF16 kernel then declares nothing more
+// than before and compiles to the same code (one more local of any kind swaps two of its registers).
+struct A_pattn_f : A_pattn {
+    const uint8_t* Sc = nullptr;   // the scale plane
+};
+template <class F>
+struct PaF {   // a tile has NC 16 B units of codes, NL per thread, each with its group's scale
+    static constexpr int UR = F::CB / 16, NC = 2 * PA_KT * UR, NL = (NC + 383) / 384;
+    typedef A_pattn_f Args;
+    struct Stage {
+        uint4 c[NL];
+        uint32_t s[NL];
+    };
+};
+template <>
+struct PaF<KvBf16> {
+    typedef A_pattn Args;
+    typedef uint4 Stage[3];
+};
+template <bool LOC, bool QF = false, class F = KvBf16>   // [ink-pf-attn-tmpl] LOC: sliding layer (window, ring + staging rows); global layers compile without them; QF: [ink-pf-qfuse]
+__global__ void __launch_bounds__(384, 1) k_pattn(const __grid_constant__ typename PaF<F>::Args a) {
+    static_assert(!F::PACKED || (!LOC && !QF), "packed rows: global layers, q posted by k_qpost_rot");
     extern __shared__ __align__(16) uint8_t pasm[];
     __half* kvs = (__half*)pasm;   // [buf][K|V][PA_KT][PA_LD]
     float* Gs = (float*)(pasm + PA_NB * 2 * PA_KT * PA_LD * 2);
@@ -501,7 +524,7 @@ __global__ void __launch_bounds__(384, 1) k_pattn(const __grid_constant__ A_patt
     const int ntile = (qlast - kbeg) / PA_KT + 1;
     const int wq0 = a.pos + rq, wq1 = min(wq0 + 15, a.pos + a.T - 1);   // the warp's live query positions
     // staging: 1,024 16 B chunks per tile (K then V, 32 keys x 16 chunks), 3 per thread
-    uint4 stg[3];
+    typename PaF<F>::Stage stg;
     // [ink-pf-attn-ld] straight-line loads: every thread issues its 3 chunk loads (chunk index clamped to 1,023: the
     // third chunk of threads >= 256 re-reads a valid chunk and is not stored), source picked by selects, the ring slot
     // by a mask (cap is a power of two when ring): no divergent blocks, so the 3 loads are not serialised by the
@@ -510,6 +533,16 @@ __global__ void __launch_bounds__(384, 1) k_pattn(const __grid_constant__ A_patt
     const int kvrow = kvh * a.cap;
     auto gload = [&](int it) {
         const int K0 = kbeg + it * PA_KT;
+        if constexpr (F::PACKED) {   // (index clamped as below)
+            constexpr int UR = PaF<F>::UR, NC = PaF<F>::NC;
+#pragma unroll
+            for (int j = 0; j < PaF<F>::NL; j++) {
+                const int i = min(tid + 384 * j, NC - 1), kv = i / (NC / 2), u = i % UR;
+                const size_t row = (size_t)kvh * a.cap + min(K0 + i % (NC / 2) / UR, qlast);
+                stg.c[j] = __ldg((const uint4*)((const uint8_t*)(kv ? a.Vc : a.Kc) + row * F::CB) + u);
+                stg.s[j] = __ldg((const uint16_t*)(a.Sc + row * F::SCB) + kv * F::GROUPS + u * F::GROUPS / UR);
+            }
+        } else {
 #pragma unroll
         for (int j = 0; j < 3; j++) {
             const int i = min(tid + 384 * j, 1023);
@@ -526,8 +559,25 @@ __global__ void __launch_bounds__(384, 1) k_pattn(const __grid_constant__ A_patt
                 src = (i < 512 ? a.Kc : a.Vc) + (size_t)((kvrow + key) * HD + ch * 8);
             stg[j] = __ldg((const uint4*)src);
         }
+        }
     };
     auto sstore = [&](int buf) {
+        if constexpr (F::PACKED) {
+            constexpr int UR = PaF<F>::UR, NC = PaF<F>::NC;
+#pragma unroll
+            for (int j = 0; j < PaF<F>::NL; j++) {
+                const int i = tid + 384 * j;
+                if (i < NC) {
+                    const int kv = i / (NC / 2), key = i % (NC / 2) / UR, u = i % UR;
+                    const uint32_t s2 = stg.s[j] | stg.s[j] << 16;
+                    uint4* d = (uint4*)(kvs + ((buf * 2 + kv) * PA_KT + key) * PA_LD) + u * F::PW;
+#pragma unroll
+                    for (int k = 0; k < F::PW; k++)
+                        d[k] = make_uint4(hmul2u(F::pair(stg.c[j].x, k), s2), hmul2u(F::pair(stg.c[j].y, k), s2), hmul2u(F::pair(stg.c[j].z, k), s2),
+                                          hmul2u(F::pair(stg.c[j].w, k), s2));
+                }
+            }
+        } else {
 #pragma unroll
         for (int j = 0; j < 3; j++) {
             const int i = tid + 384 * j;
@@ -540,6 +590,7 @@ __global__ void __launch_bounds__(384, 1) k_pattn(const __grid_constant__ A_patt
                 v.w = bf2h2(v.w);
                 *(uint4*)(kvs + ((buf * 2 + kv) * PA_KT + key) * PA_LD + ch * 8) = v;
             }
+        }
         }
     };
 #if PA_PIPE
@@ -729,6 +780,38 @@ __global__ void __launch_bounds__(384, 1) k_pattn(const __grid_constant__ A_patt
     for (int h = 0; h < 2; h++) {
         l[h] += __shfl_xor_sync(0xffffffffu, l[h], 1);
         l[h] += __shfl_xor_sync(0xffffffffu, l[h], 2);
+    }
+    if constexpr (F::PACKED) {   // rows from the rotated basis: dim d = 8 nd + 2 t + e (nd, e in registers, t = lanes of the quad)
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+#pragma unroll
+            for (int nd = 0; nd < 16; nd++) {
+                float x = o[nd][2 * h] + o[nd][2 * h + 1], y = o[nd][2 * h] - o[nd][2 * h + 1];
+#pragma unroll
+                for (int b = 1; b < 4; b <<= 1) {
+                    const float ox = __shfl_xor_sync(0xffffffffu, x, b), oy = __shfl_xor_sync(0xffffffffu, y, b);
+                    x = (t & b) ? ox - x : x + ox;
+                    y = (t & b) ? oy - y : y + oy;
+                }
+                o[nd][2 * h] = x;
+                o[nd][2 * h + 1] = y;
+            }
+#pragma unroll
+            for (int b = 1; b < 16; b <<= 1)
+#pragma unroll
+                for (int nd = 0; nd < 16; nd++)
+                    if (!(nd & b))
+#pragma unroll
+                        for (int e = 0; e < 2; e++) {
+                            const float x = o[nd][2 * h + e], y = o[nd | b][2 * h + e];
+                            o[nd][2 * h + e] = x + y;
+                            o[nd | b][2 * h + e] = x - y;
+                        }
+#pragma unroll
+            for (int nd = 0; nd < 16; nd++)
+#pragma unroll
+                for (int e = 0; e < 2; e++) o[nd][2 * h + e] *= KV_ROT * kv_sign(nd * 8 + 2 * t + e);
+        }
     }
 #pragma unroll
     for (int h = 0; h < 2; h++) {

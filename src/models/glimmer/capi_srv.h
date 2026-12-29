@@ -28,7 +28,7 @@
 
 namespace gl {
 
-// Pinned host memory in units of Engine::UNIT_B, allocated in slabs of one window. A new slab takes tens of ms: with `ahead` a thread of its own
+// Pinned host memory in units of Engine::UNIT_B, allocated in slabs of one window (in the default K/V format). A new slab takes tens of ms: with `ahead` a thread of its own
 // keeps SPARE slabs free, so that no request waits for one
 class HostUnits {
 public:
@@ -43,7 +43,7 @@ public:
 private:
     // slabs kept free (GLIMMER_SPARE_SLABS): 8; Windows: one for every 8 GB of RAM, 2 to 8 (each 66 MB pinned, which the system never pages out)
     const int SPARE = [] {
-        const char* e = getenv("GLIMMER_SPARE_SLABS");        // host slabs of 66 MB kept free for copies of idle conversations, at least 1
+        const char* e = getenv("GLIMMER_SPARE_SLABS");        // host slabs of 66 MB kept free for copies of idle conversations, at least 1 and never less than a window
         if (e && *e) return std::max(1, atoi(e));
 #ifdef _WIN32
         return std::clamp((int)(qe_hostmem::total() / (size_t)8e9), 2, 8);
@@ -51,6 +51,7 @@ private:
         return 8;
 #endif
     }();
+    size_t spare() const { return std::max(SPARE * Engine::SLAB_UNITS, Engine::win_units()); }   // units kept free: at least a window, which is more than a slab with GLIMMER_KV=16, else no copy ever finds room
     bool grow(std::unique_lock<std::mutex>& l, bool aside);
     Engine& e_;
     mutable std::mutex m_;

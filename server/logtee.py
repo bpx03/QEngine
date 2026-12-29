@@ -11,10 +11,11 @@ pipe closes the tee appends the server's exit status (when it can still read it)
 kernel's lines about it (OOM kill, Xid) from the last minutes. When the tee is killed together with the server
 (Windows: taskkill /T, a shutdown) that line is missing: the next start says so (unclosed()).
 
-usage (internal): python3 -I server/logtee.py <path> <max MB> <rotations> <server pid>
+usage (internal): python3 -I server/logtee.py <path> <max MB> <rotations> <server pid> [JSON: folders to leave out of the file of the start]
 """
 import ctypes
 import faulthandler
+import json
 import mmap
 import os
 import re
@@ -30,7 +31,7 @@ def default_path(name):
     return os.path.join(os.path.expanduser("~/.cache/qengine/logs"), re.sub(r"[^\w.-]+", "_", name) + ".log")
 
 
-def install(path, max_mb=64, keep=3, header=""):
+def install(path, max_mb=64, keep=3, header="", private=()):
     """Tee fd 1 / fd 2 into `path` (rotated at max_mb, `keep` old files). Returns the tee's pid."""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     sys.stdout.flush()
@@ -40,7 +41,7 @@ def install(path, max_mb=64, keep=3, header=""):
     # own session: a SIGINT / SIGTERM to the server's process group does not end the tee before the server's
     # last lines (it ends at the pipe's EOF, i.e. when the server and everything that inherited its fds exit)
     child = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), path, str(max_mb), str(keep),
-                              str(os.getpid())], stdin=r, stdout=out, stderr=out, close_fds=True,
+                              str(os.getpid()), json.dumps(list(private))], stdin=r, stdout=out, stderr=out, close_fds=True,
                              start_new_session=True)
     os.close(r)
     os.dup2(w, 1)
@@ -229,7 +230,19 @@ def _kernel_lines(pid, since):
     return [x for x in r.stdout.splitlines() if pat.search(x)][-20:]
 
 
-def main(path, max_mb, keep, pid):
+def start_failed(pid, status, recent, private):
+    """A server that ended before it was ready: the reason into the file of the start (core/start_file.py, loaded alone: this process runs with -I)"""
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("start_file", os.path.join(os.path.dirname(os.path.abspath(__file__)), "core", "start_file.py"))
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        m.from_log(pid, status, [x.decode("utf-8", "replace") for x in recent], json.loads(private))
+    except Exception:   # (only the log matters here)
+        pass
+
+
+def main(path, max_mb, keep, pid, private="[]"):
     for name in ("SIGINT", "SIGTERM", "SIGHUP"):  # [win] no SIGHUP on Windows
         s = getattr(signal, name, None)
         if s is not None:
@@ -313,10 +326,11 @@ def main(path, max_mb, keep, pid):
     else:
         st = _exit_status(pid) or "exit status not available (already reaped)"
     put([closing_line(pid, st, recent)])
+    start_failed(pid, st, recent, private)
     for x in _kernel_lines(pid, max(t_start, time.time() - 600)):
         put([b"[kernel] " + x.encode(errors="replace")])
     f.close()
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:5])
+    main(*sys.argv[1:6])

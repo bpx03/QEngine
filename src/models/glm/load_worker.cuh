@@ -230,8 +230,8 @@ void Worker::init(Engine* e, const Plan& pl, int device) {
             const size_t C = E->ctx;
             g_tag = "MLA cache (latent, ring, pools)";
             if (!E->mla_pos) {  // round 26: else position-major in the slab (Engine::load, after the slot count)
-                Y.kc = dalloc<bf16>(C * KVLR);
-                Y.pk = dalloc<float>(C / POOL * ID + ID);
+                Y.kc = (bf16*)dalloc<char>(C * E->kvf.lat_b);
+                Y.pk = (float*)dalloc<char>((C / POOL + 1) * E->kvf.key_b);
             }
             Y.ki = dalloc<float>((size_t)E->kring * ID);
             Y.gsc = dalloc<float>((size_t)E->kring * ID);

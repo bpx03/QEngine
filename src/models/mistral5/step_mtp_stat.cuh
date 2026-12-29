@@ -4,19 +4,22 @@
 // - Stamps (M5_PASS_STAMP=1 at the start): card 0 writes its clock at the start of a pass's inputs and at every draft into host memory, [tag & 7][PST]. Off: no pointer in the graphs.
 // - One engine a process uses these tables (they are static): m5_run and the server's library both do.
 constexpr int PST = PSTW;                                    // words per tag: [0] the inputs' launch began, [1 + row] the row's draft is done (ns of card 0's globaltimer)
-constexpr int PASS_FORM = ng_pick(0, 0, 7, 0);               // measured on three cards only
+constexpr int pass_form(int ng) { return ng == 3 ? 7 : 0; }  // measured on three cards only
 struct PassForms {
     // M5_PASS_FORM, bits. A pass of one conversation: 1 the rows from host memory (Need) in the launch of put and routed w1, not in one of their own; 2 a pass of one row computes q, k, v with the
     // one-row kernel (no conversion of the inputs in front). Passes over several conversations, up to 8 rows: 4 as 1
-    int form = PASS_FORM;
+    int form = 0;
 };
 static int env_form(const char* n, int d) { const char* v = getenv(n); return v ? atoi(v) : d; }
-static PassForms first_forms() {
+static PassForms first_forms(int ng) {
     PassForms f;
-    f.form = env_form("M5_PASS_FORM", PASS_FORM);          // bits of a draft pass (7 on three cards, else 0): 1 one conversation: its rows from host memory in the launch of put and routed w1, 2 q / k / v of a one-row pass by the one-row kernel, 4 as 1 for passes over several conversations; 0: all as before
+    f.form = env_form("M5_PASS_FORM", pass_form(ng));          // bits of a draft pass (7 on three cards, else 0): 1 one conversation: its rows from host memory in the launch of put and routed w1, 2 q / k / v of a one-row pass by the one-row kernel, 4 as 1 for passes over several conversations; 0: all as before
     return f;
 }
-static PassForms& pass_forms() { static PassForms f = first_forms(); return f; }
+static PassForms& pass_forms(int ng) {                       // by number of cards: a process may start one engine after another
+    static std::array<PassForms, MAXCARDS + 1> f = [] { std::array<PassForms, MAXCARDS + 1> a; for (int n = 0; n <= MAXCARDS; n++) a[n] = first_forms(n); return a; }();
+    return f[ng];
+}
 static bool pass_stamp_on() {
     static const bool on = env_form("M5_PASS_STAMP", 0) != 0;   // 1: card 0 notes the start and the end of every draft pass in host memory, for the times of Engine::pass_stats
     return on;
@@ -67,12 +70,12 @@ std::string Engine::pass_stats(bool clear) {
     if (clear) for (auto& a : g_pstat) for (auto& b : a) for (auto& c : b) c = PassStat{};
     return s;
 }
-void Engine::pass_set(int form) { pass_forms().form = form; }
+void Engine::pass_set(int form) { pass_forms(m->ng).form = form; }
 void Engine::pass_log(std::vector<std::array<int, 5>>* log) { g_dlog = log; }
 
 // ---- stage tables (M5_PROF): the launches of each of the last PROF_S passes with the blocks that its own graph had
 struct PassSlot { std::array<int, 3> key{}; unsigned tag = 0; int rows = 0; bool fill = false, set = false; };
-static std::map<std::array<int, 3>, std::vector<Lab>> g_plabs[2][NG];
+static std::map<std::array<int, 3>, std::vector<Lab>> g_plabs[2][MAXCARDS];
 static PassSlot g_pslot[2][PROF_S];
 static void pass_slot(int which, unsigned tag, const std::array<int, 3>& key, int rows, bool fill) {
 #ifdef M5_PROF
@@ -80,10 +83,11 @@ static void pass_slot(int which, unsigned tag, const std::array<int, 3>& key, in
 #endif
 }
 #ifdef M5_PROF
-static void pass_table(const std::array<Card, NG>& C, int which) {
+static void pass_table(const std::vector<Card>& C, int which) {
     constexpr double CEIL = 892.7;
-    std::vector<std::vector<u64>> lg(NG);
-    for (int r = 0; r < NG; r++) {
+    const int ng = (int)C.size();
+    std::vector<std::vector<u64>> lg(ng);
+    for (int r = 0; r < ng; r++) {
         if (!C[r].plog) return;
         C[r].use();
         lg[r].resize((size_t)PROF_S * PROF_L * PROF_B * PROF_E);
@@ -95,17 +99,17 @@ static void pass_table(const std::array<Card, NG>& C, int which) {
     for (const PassSlot& x : sl) {
         const int s = x.tag % PROF_S;
         auto at = [&](int r, size_t i, int b, int k) { return lg[r][(((size_t)s * PROF_L + i) * PROF_B + b) * PROF_E + k]; };
-        const std::vector<Lab>* L[NG];
+        const std::vector<Lab>* L[MAXCARDS];
         bool have = true;
-        for (int r = 0; r < NG; r++) { auto it = g_plabs[which][r].find(x.key); have &= it != g_plabs[which][r].end(); if (have) L[r] = &it->second; }
+        for (int r = 0; r < ng; r++) { auto it = g_plabs[which][r].find(x.key); have &= it != g_plabs[which][r].end(); if (have) L[r] = &it->second; }
         if (!have) continue;
         printf("\npass %u (%s), %d rows%s: us per launch on card 0: span, gap before it, MB, floor = MB / %.1f GB/s, over = span + gap - floor | spans of the cards | exchange: sent, received after the launch's start\n",
                x.tag, which ? "many conversations" : "one conversation", x.rows, x.fill ? ", fill" : "", CEIL);
-        double pe[NG] = {}, first[NG] = {}, sp[NG] = {}, gp[NG] = {}, fl0 = 0;
+        double pe[MAXCARDS] = {}, first[MAXCARDS] = {}, sp[MAXCARDS] = {}, gp[MAXCARDS] = {}, fl0 = 0;
         const size_t i0 = which ? 1 : 0;                   // many: the first launch moves the tag while it runs, its marks lie in two slots
         for (size_t i = i0; i < L[0]->size(); i++) {
-            double span[NG], gap[NG], snt = 0, rcv = 0;
-            for (int r = 0; r < NG; r++) {
+            double span[MAXCARDS], gap[MAXCARDS], snt = 0, rcv = 0;
+            for (int r = 0; r < ng; r++) {
                 const Lab& l = (*L[r])[i];
                 u64 a = ~0ull, b = 0;
                 for (int k = 0; k < std::min(l.blocks, PROF_B); k++) if (at(r, i, k, 0)) a = std::min(a, at(r, i, k, 0)), b = std::max(b, at(r, i, k, 1));
@@ -124,7 +128,7 @@ static void pass_table(const std::array<Card, NG>& C, int which) {
             const double fl = l.bytes * 1e-6 / CEIL * 1e3;
             fl0 += fl;
             printf("  %-28s %5d blocks %7.2f %6.2f %7.3f MB %6.2f %7.2f |", l.name.c_str(), l.blocks, span[0], gap[0], l.bytes * 1e-6, fl, span[0] + gap[0] - fl);
-            for (int r = 0; r < NG; r++) printf(" %7.2f", span[r]);
+            for (int r = 0; r < ng; r++) printf(" %7.2f", span[r]);
             if (snt > 0 || rcv > 0) printf(" | %.2f %.2f", snt, rcv);
             printf("\n");
             for (const Sub& q : l.sub) {                   // a job's blocks: first start, first ready (its wait is over), last ready, last end, after the launch's first start
@@ -136,7 +140,7 @@ static void pass_table(const std::array<Card, NG>& C, int which) {
             }
         }
         printf("  pass %u: card 0 first start to last end %.2f us = spans %.2f + gaps %.2f; bytes at the rate %.2f us; the other cards, us:", x.tag, (pe[0] - first[0]) * 1e-3, sp[0], gp[0], fl0);
-        for (int r = 1; r < NG; r++) printf(" %.2f", (pe[r] - first[r]) * 1e-3);
+        for (int r = 1; r < ng; r++) printf(" %.2f", (pe[r] - first[r]) * 1e-3);
         printf("\n");
     }
 }

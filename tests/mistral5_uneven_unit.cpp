@@ -1,11 +1,11 @@
 // The uneven split of the positions over the cards (kv_split.h KvMap, kv_plan.h, kv_pool.h KvEnds; M5_KV_SPLIT, [m5-uneven-index]). No cards.
-// Build: g++ -std=c++20 -I src/models/mistral5 [-DM5_NG=2|4] tests/mistral5_uneven_unit.cpp -o /tmp/un && /tmp/un
+// Build: g++ -std=c++20 -I src/models/mistral5 [-DCARDS=1|2|4] tests/mistral5_uneven_unit.cpp -o /tmp/un && /tmp/un
 #include <cstdio>
 #include <cstring>
 #include <set>
 #include <vector>
 
-#include "kv_plan.h"
+#include "mistral5_cards.h"
 
 using namespace m5;
 static int bad = 0, seen = 0;
@@ -14,7 +14,7 @@ static unsigned rs = 1;
 static int rnd(int n) { rs = rs * 1664525u + 1013904223u; return (int)((rs >> 8) % n); }
 
 static KvMap by_card(std::array<double, NG> s) {
-    double x[NG]; int h[NG];
+    double x[MAXCARDS]; int h[MAXCARDS];
     std::copy(s.begin(), s.end(), x);
     chk(kv_shares(x, h), "shares");
     return kv_map(h);
@@ -44,10 +44,10 @@ static void even() {                                       // the equal pattern 
         for (int t = 0; t < NG; t++) chk(m.held(t, p) == kv_held(t, p) && m.pos(t, p) == kv_pos(t, p) && kv_ring(m, t, p) == kv_held(0, p), "even: held, pos, ring");
         chk(m.most(p) == kv_held(0, p), "even: most");
     }
-    for (int t = 0; t < NG; t++) chk(m.pr(t) == kv_pr(true), "even: rows of a page");
+    for (int t = 0; t < NG; t++) chk(m.pr(t) == kv_pr(true, NG), "even: rows of a page");
 }
 static void shares() {
-    int h[NG], mode;
+    int h[MAXCARDS], mode;
     if constexpr (NG == 3) {
         chk(kv_split_arg("4,1,4", mode, h) && mode == 1 && h[kv_turn(0)] == 43 && h[kv_turn(1)] == 10 && h[kv_turn(2)] == 43, "4,1,4");
         chk(kv_split_arg("1,1,1", mode, h) && kv_map(h).even, "1,1,1 is the equal split");
@@ -61,12 +61,12 @@ static void shares() {
 // The pool with two ends: 600 random starts, growths, snapshots, ends and loans; no page and no state has two owners, and on no card a state's bytes reach a held page's
 static void pool(const KvMap& m, int np, int keepn) {
     const long long sb = 4980736;
-    long long pb[NG];
+    long long pb[MAXCARDS];
     for (int r = 0; r < NG; r++) pb[r] = (long long)m.pr(kv_turn(r)) * 9 * 132;
     const KvEnds e = kv_ends(np, keepn * SPG + 1, sb, pb, true);
     chk(e.nst >= e.keep && e.below(e.nst - e.keep) == np && e.below(0) >= 1, "ends: room of the kept states");
     for (int r = 0; r < NG; r++) chk(e.bytes(r) == np * pb[r] + e.keep * sb, "ends: bytes");
-    KvPool p(e);
+    KvPool p(TS, e);
     chk(p.total() == np - 1 && p.left() == p.total() && p.tokens() == (np - 1ll) * KVPG, "ends: counts");
     std::vector<PageSet> run(32);
     std::vector<int> rows(32);
@@ -104,7 +104,7 @@ static void pool(const KvMap& m, int np, int keepn) {
     chk(p.admits((int)p.tokens() - START_ROWS, 1 << 30, true) && p.start(all, (int)p.tokens()) && !p.left(), "ends: one conversation with the whole pool");
     PageSet two;
     chk(!p.start(two, 1) && !two.on, "ends: a start in a full pool");
-    std::array<int, SPG> st{};
+    StPages st{};
     if (keepn > 1) { chk(p.take_st(st), "ends: a snapshot beside a full pool"); p.give_st(st); }
     p.give(all);
     chk(p.left() == p.total(), "ends: all back again");
@@ -136,9 +136,9 @@ static void archive(const KvMap& m) {
 
 // The choice: three cards of 24 GB with a desktop on card 1, and that an equal machine keeps the equal split
 static void plan() {
-#if M5_NG == 3
+#if CARDS == 3
     KvRoom q;
-    q.nl = 9, q.kvb = 528, q.ixb = 132, q.ctx = 1 << 20, q.win = 129 * KVPG, q.rows = 32, q.cache = 32768, q.sb = 4980736, q.keep = KV_KEEP_SEQS * SPG + 1;
+    q.ng = NG, q.nl = 9, q.kvb = 528, q.ixb = 132, q.ctx = 1 << 20, q.win = 129 * KVPG, q.rows = 32, q.cache = 32768, q.sb = 4980736, q.keep = KV_KEEP_SEQS * SPG + 1;
     const KvMap e = kv_even();
     auto room = [&](double g0, double g1, double g2) { const double g[3] = {g0, g1, g2}; for (int r = 0; r < 3; r++) q.free[r] = (long long)(g[r] * 1073741824.) + kv_rsc_bytes(e, 32, q.ctx) + kv_rows_bytes(e, r, q.ctx, q.win, 528, 132, true); };
     room(2.34, 0.66, 2.85);
@@ -151,7 +151,7 @@ static void plan() {
         chk(m.h[kv_turn(1)] < m.h[0] && m.h[kv_turn(1)] < m.h[kv_turn(2)], "plan: the desktop card holds the least");
         if (want == 700) chk(n >= want, "plan: what was asked for, with no more on one card than needed");
     }
-    int hs[3]; double four[3] = {4, 1, 4};
+    int hs[MAXCARDS]; double four[MAXCARDS] = {4, 1, 4};
     kv_shares(four, hs);
     const KvMap f = kv_map(hs);
     printf("  4,1,4 there: %d pages = %lld tokens\n", q.pages(f), (q.pages(f) - 1ll) * KVPG);
@@ -182,18 +182,18 @@ static void plan() {
 int main() {
     even();
     std::vector<KvMap> v{kv_even()};
-#if M5_NG == 3
+#if CARDS == 3
     for (std::array<double, NG> s : {std::array<double, NG>{4, 1, 4}, {45, 7, 44}, {1, 1, 94}, {94, 1, 1}, {39, 7, 50}, {3, 2, 3}, {2, 3, 1}}) v.push_back(by_card(s));
-#elif M5_NG == 2
+#elif CARDS == 2
     for (std::array<double, NG> s : {std::array<double, NG>{4, 1}, {1, 63}, {33, 31}}) v.push_back(by_card(s));
-#elif M5_NG == 4
+#elif CARDS == 4
     for (std::array<double, NG> s : {std::array<double, NG>{4, 1, 4, 4}, {45, 7, 44, 32}, {1, 1, 1, 125}, {125, 1, 1, 1}, {33, 31, 33, 31}, {4, 3, 2, 1}}) v.push_back(by_card(s));
 #endif
     for (auto& m : v) layout(m), archive(m);
     int splits = 0;
-    KvRoom::each([&](const int (&h)[NG]) { splits++; for (int x : h) if (x < 1) splits = -1 << 30; });
-    chk(splits == ng_pick(1, KVBP - 1, (KVBP - 1) * (KVBP - 2) / 2, 4495), "every split once, with a block on every card");
-    KvRoom::each([](const int (&h)[NG]) { const KvMap m = kv_map(h); for (int t = 0; t < NG; t++) { chk(m.held(t, KVPG) == m.pr(t), "every split: a page"); for (int i = 0; i < m.pr(t); i += KVBL) chk(m.turn_of(m.pos(t, i)) == t && m.place(m.pos(t, i)) == i, "every split: there and back"); } });
+    for (const KvMap& m : KvRoom::splits(NG)) { splits++; for (int t = 0; t < NG; t++) if (m.h[t] < 1) splits = -1 << 30; }
+    chk(splits == (NG == 1 ? 1 : NG == 2 ? KVBP - 1 : NG == 3 ? (KVBP - 1) * (KVBP - 2) / 2 : 4495), "every split once, with a block on every card");
+    for (const KvMap& m : KvRoom::splits(NG)) { for (int t = 0; t < NG; t++) { chk(m.held(t, KVPG) == m.pr(t), "every split: a page"); for (int i = 0; i < m.pr(t); i += KVBL) chk(m.turn_of(m.pos(t, i)) == t && m.place(m.pos(t, i)) == i, "every split: there and back"); } }
     shares();
     for (auto& m : v) if (std::min_element(m.h, m.h + NG)[0] > 4) pool(m, 400, 4), pool(m, 1300, 8);
     // what a joint chunk takes stays within every peer's rows

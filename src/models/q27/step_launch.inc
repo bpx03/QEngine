@@ -248,12 +248,18 @@ static constexpr int kMaxBatch = kMaxSegs;  // sequences per batched step
 void Engine::launch_batch(int buf, bool ahead) {
     lk_slot_ = -1;  // batched steps do not keep the lookup history
     const int n = bslots_.size();
+    // no drafts (--mtp-k 0, no MTP file): one row a sequence, no lookup rows, no MTP pass (run_spec_batch: kd < 0)
+    const bool off = k_ == 0;
+    boff_[buf] = off;
+    if (off && lkb_on_)  // the cards' histories do not follow such a step: uploaded whole before the next lookup
+        for (int s : bslots_) lkb_inval(s);
+    const int vcap = off ? 0 : bcap_;
     int kvs[kMaxBatch];
     // grammar-constrained sequences: (index, masks, spec_io) - the caller's drafts and masks
     std::vector<std::tuple<int, const unsigned*, int*>> con;
     for (int i = 0; i < n; i++) {
         Seq& q = seqs_[bslots_[i]];
-        const int kv0 = q.constrained ? con_kv(bslots_[i], bcap_) : std::min(q.k_avail, bcap_);
+        const int kv0 = q.constrained ? con_kv(bslots_[i], vcap) : std::min(q.k_avail, vcap);
         // a step queued ahead runs after the one in flight: the slot's position then is at most
         // q.pos + that step's drafts + 1 (step_batch keeps a slot out unless a token fits)
         int base = q.pos;
@@ -271,7 +277,7 @@ void Engine::launch_batch(int buf, bool ahead) {
     // step (on the cards: no host round trip, the step queued ahead keeps its lookahead) within a row budget
     int lkr[kMaxBatch] = {}, kav[kMaxBatch] = {};
     bool any_lkr = false;
-    if (lkb_on_) {
+    if (lkb_on_ && !off) {
         // histories of the slots not in the step in flight: the host's tokens are exact, upload what the cards lack
         // the tail goes through a pinned per-slot buffer: a pageable copy may block the host thread behind the
         // step in flight (no blocking host calls in a unit whose cards run collectives)
@@ -459,7 +465,7 @@ void Engine::launch_batch(int buf, bool ahead) {
                 w.dfl_ring_select(dring[i]);
                 w.dfl_ring_inval(dinv[i]);
             }
-        w.run_spec_batch(bslots_, kv, kd, any_lkr ? &lkv : nullptr, any_lkr ? &kavv : nullptr, any_blk ? &dring : nullptr);
+        w.run_spec_batch(bslots_, kv, off ? -1 : kd, any_lkr ? &lkv : nullptr, any_lkr ? &kavv : nullptr, any_blk ? &dring : nullptr);
         if (r == 0) {
             for (int i = 0; i < n; i++)
                 CUDA_CHECK(cudaMemcpyAsync(batch_host_ + (buf * kMaxBatch + i) * 64,
@@ -481,7 +487,7 @@ void Engine::launch_batch(int buf, bool ahead) {
 
 void Engine::step_batch(const int* slots, int n, int* out, int* cnt) {
     vram_tick();
-    CHECK(n >= 1 && n <= kMaxBatch && k_ > 0, "step_batch n=%d k=%d", n, k_);
+    CHECK(n >= 1 && n <= kMaxBatch, "step_batch n=%d", n);
     finish_single();  // the single-sequence step queued ahead, if any
     // batched steps draft with MTP (QE_DF_BATCH: up to that many sequences with the block drafter, launch_batch): the
     // rings of MTP-drafting slots fall behind from here
@@ -511,7 +517,7 @@ void Engine::step_batch(const int* slots, int n, int* out, int* cnt) {
     // [q27-bdfl] block-drafting steps verify the whole block per sequence (8 rows) up to QE_DF_BROWS rows (GEMV path)
     static const int df_brows = env_int("QE_DF_BROWS", 32);
     if (bdf) brows = std::max(brows, std::min(n * (kDflDrafts + 1), std::min(df_brows, maxrows)));
-    const int cap = std::max(0, std::min(kMaxSpecK, brows / n - 1));
+    const int cap = k_ == 0 ? 0 : std::max(0, std::min(kMaxSpecK, brows / n - 1));  // (k_ 0: no drafts, one row each)
     // index of each sequence in the step queued ahead (-1: not in it). The set changed: the queued
     // step stays if every sequence still in it is in the new set (released ones were undone alone
     // in release(), new ones get their first tokens from the next step); else it is undone.
@@ -673,7 +679,7 @@ void Engine::step_batch(const int* slots, int n, int* out, int* cnt) {
         const bool bstep = bblk_[bbuf_][from[i]] && !lkstep;
         if (!q.constrained && !bclamp_[bbuf_][from[i]] && !lkstep && !bstep) observe(bkvs_[bbuf_][from[i]], c - 1);
         if (bstep) df_steps_++, df_tok_ += c;
-        if (lkb_on_) {
+        if (lkb_on_ && !boff_[bbuf_]) {
             const int s = sl[i];
             if (lkb_len_[s] >= 0) lkb_len_[s] += c;
             static const float ema_min = env_double("QE_LKB_EMA_MIN", 2.f);
@@ -730,16 +736,6 @@ int Engine::spec_step(int* out) {
         if (!unpause_slot(cur_)) return 0;
         resync(q, cur_);
     }
-    if (k_ == 0) {  // plain decoding
-        q.seq.push_back(q.pending);
-        out[0] = q.last_tok = q.pending = decode(q.last_tok);
-        if (q.pen) {
-            const int t = out[0], at = q.pos;  // decode advanced pos to the new token's
-            pool_->run([&](int r) { workers_[r]->pen_host(&t, 1, at); });
-        }
-        q.count_step(false, 0, 1);
-        return 1;
-    }
     const int kr = std::max(k_, use_block(cur_) ? kDflDrafts : 0);  // drafts a step may verify (room)
     if (binflight_) {  // switching from batched steps: undo the queued one
         finish_batch();
@@ -766,6 +762,20 @@ int Engine::spec_step(int* out) {
     }
     q.vwait = false;
     CHECK(q.pos + kr + 1 <= q.max_t, "context full");
+    if (k_ == 0) {  // no drafts: one row from the host's token and position
+        q.seq.push_back(q.pending);
+        out[0] = q.last_tok = q.pending = decode(q.pending);
+        if (q.pen) {
+            const int t = out[0], at = q.pos;  // decode advanced pos to the new token's
+            pool_->run([&](int r) { workers_[r]->pen_host(&t, 1, at); });
+        }
+        q.count_step(false, 0, 1);
+        q.stale = true;  // a batched step reads token and position on the cards: written before it (resync)
+        q.k_avail = 0, q.k_blk = false;
+        epoch_++;
+        q.rb_epoch = -1;  // trim: the rows of an earlier batched step are not the last ones any more
+        return 1;
+    }
     // lookup drafts (QE_LOOKUP): the device history must be this sequence's; a lookup step is launched once the
     // previous step's result is known (no step queued ahead while the text is being copied)
     const bool lk_ok = lk_on_ && !q.constrained && !q.want_drafts && !q.no_lookup;

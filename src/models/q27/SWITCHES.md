@@ -10,7 +10,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `QE_AB_PAR` | internal | 1 | `step.inc:45` | `1` |  |
 | `QE_ADMIT_BY_LIMIT` | user | 1 | `kv_prefix.inc:156` | `1` |  |
 | `QE_ADMIT_HEADROOM` | user | 1 | `kv_prefix.inc:148` | `8192` | 16384: 22 of 32 seqs on 2 GPUs |
-| `QE_AHEAD_LOG` | internal | 1 | `step_launch.inc:798` | `0` | (q27_1card: why a single step is not queued ahead) |
+| `QE_AHEAD_LOG` | internal | 1 | `step_launch.inc:808` | `0` | (q27_1card: why a single step is not queued ahead) |
 | `QE_ARCHIVE_MIN` | internal | 2 | `engine_setup.inc:540` | `archive_min_` |  |
 | `QE_ARCHIVE_PINNED` | internal | 1 | `engine_setup.inc:545` | `1` |  |
 | `QE_ARCHIVE_SLAB_GB` | internal | 2 | `engine_setup.inc:547` | `4.0` |  |
@@ -24,8 +24,8 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `QE_AR_OWNFIN` | internal | 1 | `prefill.inc:56` | `0` | owner finish on the SM all-reduce (QE_AR_OWNFIN, off: slower) or on the copy-engine one (QE_AR_CEOF) (merge... |
 | `QE_ATTN_DEC8` | internal | 2 | `load.inc:601` | `1` |  |
 | `QE_ATTN_DEC8D` | internal | 1 | `load.inc:601` | `2` |  |
-| `QE_BATCH_MAXROWS` | internal | 1 | `step_launch.inc:507` | `64` | drafts per sequence. More than 8 sequences: as many rows per sequence as at 8 (rows / 8, at least 2 = one d... |
-| `QE_BATCH_ROWS` | internal | 1 | `step_launch.inc:500` | `24` | rows per batched step (up to 8 sequences): 24 = 2 MTP drafts each at 8 sequences, +14% tok/s over 16 rows (... |
+| `QE_BATCH_MAXROWS` | internal | 1 | `step_launch.inc:513` | `64` | drafts per sequence. More than 8 sequences: as many rows per sequence as at 8 (rows / 8, at least 2 = one d... |
+| `QE_BATCH_ROWS` | internal | 1 | `step_launch.inc:506` | `24` | rows per batched step (up to 8 sequences): 24 = 2 MTP drafts each at 8 sequences, +14% tok/s over 16 rows (... |
 | `QE_BENCH_G0` | internal | 2 | `capi.cpp:461` | `6` | the real per-GPU grouping: 6 + 2 q heads (24 q heads / 4 kv heads split over 3 GPUs) QE_BENCH_G0=4: GPU1's... |
 | `QE_BENCH_H` | internal | 1 | `capi.cpp:392` | `5120` | hidden size (QFN: 2560) |
 | `QE_BENCH_NONORM` | internal | 1 | `capi.cpp:393` | `0` | QFN decode: plain add, no fused norm |
@@ -35,8 +35,8 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `QE_CTX_AUTO` | user | 1 | `drafter_dfl.inc:104` | `0` |  |
 | `QE_D8_GLUQ` | user | 1 | `arch/gemm_d8.cu:534` | `1` |  |
 | `QE_D8_MAX` | user | 1 | `arch/gemm_d8.cu:469` | `kD8MaxRows` |  |
-| `QE_DBG_SKIP` | internal | 1 | `step_rows.inc:552` | `0` | QE_DBG_SKIP (timing experiments only, the results are wrong): bit 1 = deferred AR tail (one row kept, it ze... |
-| `QE_DEC38_MAX` | internal | 1 | `step_rows.inc:476` | `kD8RsMax` |  |
+| `QE_DBG_SKIP` | internal | 1 | `step_rows.inc:554` | `0` | QE_DBG_SKIP (timing experiments only, the results are wrong): bit 1 = deferred AR tail (one row kept, it ze... |
+| `QE_DEC38_MAX` | internal | 1 | `step_rows.inc:478` | `kD8RsMax` |  |
 | `QE_DECODE_CAL_K` | user | 1 | `step_calibrate.inc:55` | `3` |  |
 | `QE_DECODE_CAL_MARGIN` | user | 1 | `step_calibrate.inc:43` | `0.05` |  |
 | `QE_DECODE_CAL_PAUSE_MS` | user | 2 | `kv_host.inc:110` | `3000` | the slab in flight (a 4 GB memset + register: 0.6-2.4 s), at most QE_DECODE_CAL_PAUSE_MS (3000) |
@@ -44,12 +44,12 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `QE_DECODE_CAL_STEPS` | user | 1 | `step_calibrate.inc:42` | `12` |  |
 | `QE_DECODE_CAL_WARM` | user | 1 | `step_calibrate.inc:42` | `3` |  |
 | `QE_DEC_CHUNK_MIN` | internal | 2 | `load.inc:276` | `-1` |  |
-| `QE_DEC_D8` | user | 1 | `engine_worker.h:797` | `17` |  |
-| `QE_DEC_GEMM` | user | 1 | `engine_worker.h:790` | `33` |  |
+| `QE_DEC_D8` | user | 1 | `engine_worker.h:798` | `17` |  |
+| `QE_DEC_GEMM` | user | 1 | `engine_worker.h:791` | `33` |  |
 | `QE_DFLASH` | user | 1 | `drafter_dfl.inc:15` |  |  |
 | `QE_DF_ATTN_MMA` | user | 1 | `drafter_dflash.cu:695` | `1` | [q27-dfl-attn-mma] 0: the per-key warp loop |
 | `QE_DF_BATCH` | user | 1 | `drafter_dfl.inc:37` | `workers_.size` | [q27-bdfl] QE_DF_BATCH = n: batched steps of up to n sequences draft with the block too (each needs its own... |
-| `QE_DF_BROWS` | internal | 1 | `step_launch.inc:512` | `32` | [q27-bdfl] block-drafting steps verify the whole block per sequence (8 rows) up to QE_DF_BROWS rows (GEMV p... |
+| `QE_DF_BROWS` | internal | 1 | `step_launch.inc:518` | `32` | [q27-bdfl] block-drafting steps verify the whole block per sequence (8 rows) up to QE_DF_BROWS rows (GEMV p... |
 | `QE_DF_MTPKV` | internal | 2 | `drafter.cpp:542` | `1` | [q27-mtpkv-defer] the ring of deferred MTP KV rows (QE_DF_MTPKV_DEFER=0: block steps fill every step, as be... |
 | `QE_DF_MTPKV_DEFER` | user | 1 | `drafter.cpp:542` | `1` | [q27-mtpkv-defer] the ring of deferred MTP KV rows (QE_DF_MTPKV_DEFER=0: block steps fill every step, as be... |
 | `QE_DF_PLAIN` | user | 1 | `engine_setup.inc:7` | `1` |  |
@@ -87,16 +87,16 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `QE_GRAPHS_BATCH` | internal | 1 | `load.inc:233` | `24` |  |
 | `QE_GRAPHS_SPEC` | internal | 1 | `load.inc:232` | `64` | ~7 MB of VRAM per decode-step graph; GPU headroom after the slots is ~1 GB on a card that also drives a des... |
 | `QE_GRAPH_RESERVE_MB` | user | 1 | `engine_setup.inc:619` | `128` |  |
-| `QE_GRAPH_STATS` | internal | 1 | `step_rows.inc:405` | `0` |  |
+| `QE_GRAPH_STATS` | internal | 1 | `step_rows.inc:407` | `0` |  |
 | `QE_HEAD4R` | user | 1 | `engine_setup.inc:337` | `16` | none (a split would mix exact and INT8 values across the shards), and only when MemAvailable holds them wit... |
 | `QE_HEAD_W8` | internal | 1 | `load.inc:475` | `1` | INT8 (group 128, like GGUF Q8_0) halves the largest per-token read; QE_HEAD_W8=0 keeps bf16 |
 | `QE_HOST_BASE_GB` | user | 1 | `engine_setup.inc:486` | `6.0` |  |
 | `QE_HOST_CE` | user | 1 | `prefill.inc:37` | `2` | no peer access (3 cards): the copy-engine all-reduce below is the deferred path (its sums land in the local... |
 | `QE_HOST_RESERVE_GB` | user | 2 | `engine_setup.inc:485` | `-1.0` |  |
 | `QE_KV4_STAGE16` | internal | 2 | `kv_pool.inc:80` | `0` |  |
-| `QE_KVQ_EMU` | internal | 1 | `step_rows.inc:493` | `0` | quality gate only: QE_KVQ_EMU fake-quantises the main layers' K / V at the write (bf16 cache, QE_KV_FP8=0);... |
-| `QE_KVQ_EMU_MTP` | internal | 1 | `step_rows.inc:493` | `0` | quality gate only: QE_KVQ_EMU fake-quantises the main layers' K / V at the write (bf16 cache, QE_KV_FP8=0);... |
-| `QE_KVQ_SINK` | internal | 1 | `step_rows.inc:495` | `0` |  |
+| `QE_KVQ_EMU` | internal | 1 | `step_rows.inc:495` | `0` | quality gate only: QE_KVQ_EMU fake-quantises the main layers' K / V at the write (bf16 cache, QE_KV_FP8=0);... |
+| `QE_KVQ_EMU_MTP` | internal | 1 | `step_rows.inc:495` | `0` | quality gate only: QE_KVQ_EMU fake-quantises the main layers' K / V at the write (bf16 cache, QE_KV_FP8=0);... |
+| `QE_KVQ_SINK` | internal | 1 | `step_rows.inc:497` | `0` |  |
 | `QE_KV_ARCHIVE_GB` | user | 4 | `engine_setup.inc:320` | `32.0` |  |
 | `QE_KV_BITS` | user | 1 | `load.inc:247` | `8` |  |
 | `QE_KV_FP8` | user | 3 | `engine_setup.inc:142` | `1` | KV or a bf16 MTP cache (QE_KV_FP8=0 / QE_MTP_FP8=0) go through attention() per sequence |
@@ -107,14 +107,14 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `QE_KV_XDIV` | internal | 2 | `load.inc:277` | `ash_.xdiv` |  |
 | `QE_KV_XSKIP` | internal | 2 | `load.inc:278` | `ash_.xskip` |  |
 | `QE_LKB` | internal | 1 | `drafter_spec.inc:18` | `1` | batched steps: a history per slot (QE_LKB=0: off) |
-| `QE_LKB_CHECK` | internal | 1 | `step_launch.inc:289` | `0` |  |
-| `QE_LKB_EMA_MIN` | internal | 1 | `step_launch.inc:679` | `2.f` |  |
+| `QE_LKB_CHECK` | internal | 1 | `step_launch.inc:295` | `0` |  |
+| `QE_LKB_EMA_MIN` | internal | 1 | `step_launch.inc:685` | `2.f` |  |
 | `QE_LKB_HOLD` | internal | 1 | `kv_plan.inc:274` | `lkb_hold_` | steps without a find before MTP again |
 | `QE_LKB_MIN` | internal | 1 | `kv_plan.inc:275` | `lkb_min_` | fewest lookup drafts worth a step |
-| `QE_LKB_MUL` | internal | 1 | `step_launch.inc:358` | `1.5f` |  |
-| `QE_LKB_Q` | internal | 1 | `step_launch.inc:359` | `1` |  |
+| `QE_LKB_MUL` | internal | 1 | `step_launch.inc:364` | `1.5f` |  |
+| `QE_LKB_Q` | internal | 1 | `step_launch.inc:365` | `1` |  |
 | `QE_LKB_ROWS` | internal | 1 | `kv_plan.inc:273` | `lkb_rows_` | rows a batched step may grow to |
-| `QE_LKB_STATS` | internal | 1 | `step_launch.inc:704` | `0` |  |
+| `QE_LKB_STATS` | internal | 1 | `step_launch.inc:710` | `0` |  |
 | `QE_LK_LMAX` | internal | 2 | `kv_plan.inc:270` | `kMaxLookupK` |  |
 | `QE_LK_MIN` | user | 1 | `kv_plan.inc:269` | `24` | shorter matches: MTP drafts as well (k up to 7) |
 | `QE_LL` | internal | 2 | `load.inc:642` | `use_ll_` |  |
@@ -127,7 +127,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `QE_LSA_CHECK` | internal | 1 | `attention_lsa.inc:132` | `0` | debug: every card's device counts = the host ones |
 | `QE_LSA_DEC_MIN` | user | 1 | `attention_lsa.inc:59` | `196608` |  |
 | `QE_LSA_DUMP` | internal | 2 | `attention_lsa.inc:240` |  |  |
-| `QE_LSA_DUMP_LAYERS` | internal | 1 | `step_rows.inc:563` |  |  |
+| `QE_LSA_DUMP_LAYERS` | internal | 1 | `step_rows.inc:565` |  |  |
 | `QE_LSA_DUMP_POS` | internal | 2 | `attention_lsa.inc:241` | `-1` |  |
 | `QE_LSA_FASTSEL` | user | 1 | `attention_lsa.cu:1439` | `1` |  |
 | `QE_LSA_FB_NSPLIT` | internal | 1 | `attention_lsa.cu:1460` | `kLsaFbSplit` | (bench: slices per row) |
@@ -143,7 +143,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `QE_MTP_ADAPT` | internal | 2 | `engine_setup.inc:171` | `adapt_` |  |
 | `QE_MTP_FILE` | user | 4 | `engine_setup.inc:154` |  | QE_MTP_FILE: another MTP head (e.g. a fine-tuned one), same tensor names |
 | `QE_MTP_FP8` | internal | 3 | `engine_setup.inc:143` | `1` |  |
-| `QE_MTP_SCALE` | internal | 1 | `engine_worker.h:589` | `1.f` |  |
+| `QE_MTP_SCALE` | internal | 1 | `engine_worker.h:590` | `1.f` |  |
 | `QE_MTP_VOCAB` | user | 1 | `engine_setup.inc:253` | `65536` |  |
 | `QE_MTP_W4` | internal | 1 | `load.inc:173` | `1` |  |
 | `QE_MTP_WINDOW` | internal | 1 | `drafter_mtp.inc:8` | `-1` |  |
@@ -172,9 +172,9 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `QE_SLOT_FIT_LOG` | user | 1 | `kv_plan.inc:56` | `0` |  |
 | `QE_SLOT_LAZY` | user | 1 | `memory.inc:228` | `1` |  |
 | `QE_SNAPSHOTS` | user | 2 | `engine_setup.inc:395` | `max_snaps_` |  |
-| `QE_SNAP_ASYNC` | user | 2 | `engine_control.inc:210` | `1` | [q27-snapasync] the copy runs beside the next step of this slot (QE_SNAP_ASYNC=0: synchronous, as before) |
+| `QE_SNAP_ASYNC` | user | 2 | `engine_control.inc:212` | `1` | [q27-snapasync] the copy runs beside the next step of this slot (QE_SNAP_ASYNC=0: synchronous, as before) |
 | `QE_SNAP_CKPT_RESERVE` | internal | 2 | `engine_setup.inc:399` | `snap_reserve0_` |  |
-| `QE_SNAP_DEMOTE` | user | 1 | `engine_control.inc:226` | `1` |  |
+| `QE_SNAP_DEMOTE` | user | 1 | `engine_control.inc:228` | `1` |  |
 | `QE_SPEC_COST` | internal | 1 | `engine_setup.inc:172` |  |  |
 | `QE_SPLIT` | user | 3 | `engine_setup.inc:111` |  | relative per-GPU work, e.g. "1,1.04,0.98" |
 | `QE_TAIL_CKPT` | internal | 2 | `engine_setup.inc:181` | `tail_ckpt_` | tail checkpoints: in the last QE_TAIL_CKPT tokens of a prompt, a checkpoint at chunk boundaries at least kC... |

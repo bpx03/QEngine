@@ -212,7 +212,7 @@ struct Conv {
     qsteer::SteerSel sel;              // the steering its rows were computed with
 };
 // Rows that both have as the same pages in host memory. Such a page came from a conversation that both started from, so all tokens up to its end are the same too
-inline int same_rows(const Conv& a, const Conv& b) { size_t i = 0; while (i < a.kv.size() && i < b.kv.size() && a.kv[i] == b.kv[i]) i++; return (int)std::min({i * KVPG, a.toks.size(), b.toks.size()}); }
+inline int same_rows(const Conv& a, const Conv& b, int page) { size_t i = 0; while (i < a.kv.size() && i < b.kv.size() && a.kv[i] == b.kv[i]) i++; return (int)std::min({i * page, a.toks.size(), b.toks.size()}); }
 struct Hit { std::shared_ptr<Conv> c; Saved st; int common = 0; };   // common: tokens in common with any entry
 
 constexpr int CK_EVERY = 8192, CK_MIN = 512, CK_PARTS = 3, CK_PROMPTS = 4, CK_REPLY = 2, CK_REPLY_EVERY = 256;   // states: Flash-Next's rules (src/models/qfn/capi_prefill.inc), and two in the reply, see capi_srv.h
@@ -252,6 +252,7 @@ class Archive {
         return room > 0 ? (size_t)room : 0;
     }
 public:
+    int page = 0;                                          // positions of a page (Shape::KVPG), set before the first conversation
     std::atomic<long long> dropped{0}; long long refused = 0;   // dropped: qe_pool_counters reads it on another thread
     explicit Archive(double gb) : cap((size_t)(std::max(gb, 0.) * 1073741824.)) { HostMem::get().limit(cap); }
     ~Archive() { v.clear(), HostMem::get().limit(0); }
@@ -263,7 +264,7 @@ public:
         const Conv* r = nullptr;                           // the entry with the most tokens in common so far: many entries are branches of one conversation, their tokens are compared once
         for (auto& c : v) {
             if (c->sel != sel) continue;
-            const int same = r ? same_rows(*r, *c) : 0, m = same > h.common ? h.common : common(c->toks, ids, n, same);
+            const int same = r ? same_rows(*r, *c, page) : 0, m = same > h.common ? h.common : common(c->toks, ids, n, same);
             if (!r || m > h.common) r = c.get(), h.common = m;
             for (const Saved& s : c->st) if (s.pos <= std::min(m, n - 1) && s.pos > h.st.pos) h.c = c, h.st = s;
         }
@@ -285,7 +286,7 @@ public:
         std::erase_if(v, [&](const std::shared_ptr<Conv>& o) {
             if (o->system != c->system || o->sel != c->sel) return false;
             const int n = (int)o->toks.size(), end = o->st.empty() ? 0 : o->st.back().pos;
-            if (n > (int)c->toks.size() || common(o->toks, c->toks.data(), n, same_rows(*o, *c)) < n) return false;
+            if (n > (int)c->toks.size() || common(o->toks, c->toks.data(), n, same_rows(*o, *c, page)) < n) return false;
             return o->system || !end || std::any_of(c->st.begin(), c->st.end(), [&](const Saved& q) { return q.pos == end; });
         });
         c->use = ++tick;
@@ -296,7 +297,7 @@ public:
     // part are other conversations and stay
     void drop_all(const std::shared_ptr<Conv>& c, int system) {
         std::lock_guard<std::mutex> l(mu);
-        std::erase_if(v, [&](const std::shared_ptr<Conv>& o) { return o == c || same_rows(*o, *c) > system; });
+        std::erase_if(v, [&](const std::shared_ptr<Conv>& o) { return o == c || same_rows(*o, *c, page) > system; });
     }
     void clear() { { std::lock_guard<std::mutex> l(mu); v.clear(); } HostMem::get().trim(~(size_t)0); }
     // The process ends: the memory goes back by a few threads, 24 ms a GiB; the system's own way, one thread after the process has gone, takes 60 to 90, 11 s for 128 GiB, and who starts the next model waits for it. Only

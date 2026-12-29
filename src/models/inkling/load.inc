@@ -2,6 +2,7 @@
 // Holds: Impl::load (checkpoint, layers, drafter, memory fit).
 // A piece of engine.cu, included there inside struct Engine::Impl (namespace ink) after load_tp.inc; not a standalone header.
     void load() {
+        kv_form_init();   // [ink-kv-bits] before the weights: a wrong INK_KV ends the start at once
         if (tpc) f = tpc->file;   // [ink-tp-dec1] one mapping for every rank
         else f.open(o.model_dir + "/model-00001-of-00001.safetensors");
         const std::string pf = "model.llm.";

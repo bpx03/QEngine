@@ -26,10 +26,9 @@ docker run -d --name qengine --restart unless-stopped --gpus all --ipc=host --ul
 - The image has its own init (tini), so the server is not PID 1: `docker stop` ends it cleanly, its exit code is the
   container's (an abort is 134), and `-e QE_CORE_DUMP=1` keeps a core dump of a crash. `--init` is not needed (it
   does no harm).
-- `QE_GPUS=0,2` picks the GPUs (host ids with `--gpus all`; default: every GPU in the container, Inkling-2-Mini one;
-  `QE_DEVICES`, if set, wins over `QE_GPUS`). Settings are environment variables
-  (`-e FLASH_PAR=pp`); anything after the image name, or `QE_EXTRA_ARGS`, goes to the server (`--think 0`,
-  `--vision 1`).
+- **Settings go after the image name,** with the same names as everywhere: `ghcr.io/bpx03/qengine:latest --max-ctx 1M --max-seqs 4 --think 0`. [Common options](advanced.md#common-options) lists them. `QE_EXTRA_ARGS` holds
+  the same as an environment variable, for Compose. The [settings of single engines](engine-settings.md) go in front of the image name with `-e`.
+- `--cards 0,2` picks the GPUs (host ids with `--gpus all`; default: every GPU in the container, Inkling-2-Mini one). `-e QE_GPUS=0,2` does the same.
 - Keep the `qengine-cache` volume: it holds the GEMM tuning table, the downloaded 27B files and the stats.
 - **`--memory` does not count pinned host memory.** Mistral 5 Nano on one card keeps about 46 GiB of experts there; a container with
   `--memory 64g` ran fine and showed only 4 GiB. The start plans with the free memory of the host, not with the container's limit, so
@@ -37,14 +36,15 @@ docker run -d --name qengine --restart unless-stopped --gpus all --ipc=host --ul
 - `--ipc=host` and `--ulimit memlock=-1` are needed for the pinned host memory. On SELinux hosts (Fedora, RHEL) add
   `--security-opt label=disable`.
 - Port 8080: the API. Port 9393: monitoring dashboard, `/api/stats`, Prometheus `/metrics`.
-- `--disk-cache` needs a directory the container can write and that outlives it. Mount one, e.g.
+- `--disk-cache` [wears out the SSD](advanced.md#disk-cache): each save writes the whole conversation again. It needs a directory the container can write and that outlives it. Mount one, e.g.
   `-v /path/to/kv-cache:/kv-cache`, and add `--disk-cache /kv-cache` after the image name.
 - DeepSeek-V4.1-Flash, GLM-5.3-Flash, gpt-oss-120B, Inkling-2-Mini, Mistral 5 Nano and Muse Glimmer 1.5: the mount and the settings are
   under "Docker" on each model page. The DSV4, GLM, gpt-oss and Inkling engines add cuBLAS to the image.
-- Mistral 5 Nano has a build for each number of cards, one to four, and the image carries all of them. The server takes the one for the
-  number of cards it gets, e.g. `-e QE_GPUS=0` for [one card](models/mistral-5-nano.md#one-card).
+- Mistral 5 Nano runs on one to four cards, e.g. `--cards 0` for [one card](models/mistral-5-nano.md#one-card).
 - DeepSeek-V4.1-Flash reads faster with io_uring, which Docker's default seccomp profile blocks: see
   [io_uring and seccomp](#io_uring-and-seccomp).
+
+The setup of `./start.sh` is for a clone, not for the image. Its summary prints the options that fit your computer, so `./start.sh NAME --dry-run` in a clone is a quick way to find them.
 
 To change a setting, remove the container with `docker rm -f qengine` and start a new one. The models and the
 `qengine-cache` volume are not affected.
@@ -81,8 +81,8 @@ There are two ways to allow it:
 - **`--security-opt seccomp=unconfined`** turns the whole system-call filter off for the container. It is simpler,
   but it removes more protection than io_uring needs, which is why the commands in these docs do not use it.
 
-`DSV4_EGURING=0` turns io_uring off on purpose; the ring settings are in
-[advanced settings](advanced.md#deepseek-v41-flash).
+Turning io_uring off on purpose, and its ring settings:
+[Settings of single engines](engine-settings.md#deepseek-v41-flash).
 
 ## Images
 
@@ -90,12 +90,12 @@ There are two ways to allow it:
 
 | tag | what it is |
 |---|---|
-| `latest`, `2.7.2` | the current release without PyTorch: text, and images and videos on Muse Glimmer 1.5 |
-| `vision`, `2.7.2-vision` | the current release with PyTorch, for images on the other models (`--vision 1`) |
+| `latest`, `2.7.3` | the current release without PyTorch: text, and images and videos on Muse Glimmer 1.5 |
+| `vision`, `2.7.3-vision` | the current release with PyTorch, for images on the other models (`--vision 1`) |
 
 Earlier releases stay available under their version tags. Each tag below also exists with `-vision` at the end:
 
-- `2.7.1`, `2.7.0`, `2.6.2`, `2.6.0`, `2.5.0`, `2.4.0`, `2.3.0`, `2.2.0`, `2.1.0`, `2.0.0`
+- `2.7.2`, `2.7.1`, `2.7.0`, `2.6.2`, `2.6.0`, `2.5.0`, `2.4.0`, `2.3.0`, `2.2.0`, `2.1.0`, `2.0.0`
 - `1.7.4`, `1.7.3`, `1.7.2`, `1.7.1`, `1.7.0`, `1.6.2`, `1.6.1`, `1.6.0`, `1.5.1`, `1.5.0`
 - `1.3.6`, `1.3.5.9`, `1.3.5.8`, `1.3.5.7`, `1.3.5.6`, `1.3.5`
 - experimental: `1.3.5.5`, `1.3.5.4`, `1.3.5.3`, `1.3.5.2`, `1.3.5.1`

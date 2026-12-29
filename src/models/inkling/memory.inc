@@ -3,14 +3,14 @@
 // A piece of engine.cu, included there inside struct Engine::Impl (namespace ink) after load.inc; not a standalone header.
     // Memory fit (rule: the engine never fails on memory; it shrinks what it must, warns and keeps serving). Called
     // after the target weights are on the card, before the drafter weights and the state. Estimates of what is still to
-    // come: per-token K / V of the full-attention applications (BF16) and of the drafter's global layer (E4M3 + fp32
+    // come: per-token K / V of the full-attention applications (the form's bytes, kv_form.h) and of the drafter's global layer (E4M3 + fp32
     // scale), plus fixed state (measured 11-23: rings, chunk buffers, verify scratch ~0.97 GB at any max_ctx; drafter
     // weights 0.61 GB + fixed drafter state 0.08 GB) and a margin for graphs / allocator rounding. Policy: keep the
     // requested context if possible (drafter off when only that fits), else the largest context that fits.
     size_t ctx_tok_bytes(bool dr) const {
         int nfull = 0;
         for (int a = 0; a < NAPP; a++) nfull += L[a < NL ? a : LOOP0 + (a - NL) % (LOOP1 - LOOP0)].full ? 1 : 0;
-        size_t b = (size_t)nfull * 2 * nkvA() * HD * 2;
+        size_t b = (size_t)nfull * nkvA() * kf.row();
         if (dr) b += 2 * (size_t)NKV * (HD + 4) + (getenv("INK_DR_TEST") ? (size_t)H * 2 + 4 * (size_t)NKV * (HD + 4) : 0);
         return b;
     }
@@ -60,6 +60,9 @@
         dr_on = tpc->R[0]->tp_dr;   // every rank runs the same drafter or none
         if (dr_on && tps) tp_dr_screen();
     }
+    // [ink-kv-bits] the most pool rows the fit takes: the kernels index (KV head x rows + key) x HD in int (checked in alloc_state).
+    // BF16 rows never came near it; 4-bit rows on several cards can
+    static constexpr int POOL_MAX = INT_MAX / (NKV * HD) / 1024 * 1024 - 1024;
     void fit_memory() {
         size_t fr = 0, tot = 0;
         CU(cudaMemGetInfo(&fr, &tot));
@@ -86,7 +89,7 @@
             // slots x max_ctx), the fit charges one ring set and keeps every slot (no halving); the others are backed on
             // use from the pool's top rows (back_slot). INK_SLOT_LAZY=2: always; 0 / INK_DYN_SLOTS=0: 2.0's fit below
             if (lazy_possible()) {
-                const int want = (int)std::min<long long>((long long)S0 * o.max_ctx, 1 << 30);
+                const int want = (int)std::min<long long>((long long)S0 * o.max_ctx, POOL_MAX);
                 // [dyn-slots-r45fix] (review L2) the conv states of the slots without a ring set are allocated at load too
                 const size_t conv_b = (size_t)NAPP * 6 * (KVD + H) * 4;
                 auto rows = [&](bool dr, int nring) -> long long {
@@ -102,6 +105,9 @@
                     for (int pass = dr_on ? 0 : 1; pass < 2; pass++) {
                         const bool dr = pass == 0;
                         const long long c0 = std::min<long long>(rows(dr, 0), want), c = c0 / lz_pg * lz_pg;
+                        // [ink-kv-bits] a pool chunk of packed rows is 16K or 32K rows: a pool that is large enough but smaller than
+                        // one chunk goes to the ordinary fit below (steps of 1,024 rows) instead of giving up the drafter
+                        if (kf.packed() && dr && c < lz_pg && c0 >= std::min(dmin_l, want)) break;
                         if (dr && c >= 1024 && c < std::min(dmin_l, want)) {
                             fprintf(stderr, "[ink] WARNING: %.2f GB free after the weights: with the drafter the pool would be %lld rows (< %d): "
                                             "drafter OFF (plain decoding) to keep the context\n", fr / 1e9, c, std::min(dmin_l, want));
@@ -141,7 +147,7 @@
                 const bool dr = pass == 0;
                 int c = 0;
                 for (S = S1;;) {
-                    const int want = (int)std::min<long long>((long long)S * o.max_ctx, 1 << 30);
+                    const int want = (int)std::min<long long>((long long)S * o.max_ctx, POOL_MAX);
                     const size_t fx = fixed_bytes(dr) + extra(dr) + (size_t)(S - 1) * ring_b;
                     const size_t m = fr > fx ? (fr - fx) / ctx_tok_bytes(dr) : 0;
                     c = m >= (size_t)want ? want : (int)(m / 1024 * 1024);
@@ -155,7 +161,7 @@
                     const char* v = getenv("INK_DRAFT_MIN_CTX");
                     return std::max(1024, v && *v ? atoi(v) : 16384);
                 }();
-                const int floor_dr = std::min(dmin, (int)std::min<long long>((long long)S0 * o.max_ctx, 1 << 30));
+                const int floor_dr = std::min(dmin, (int)std::min<long long>((long long)S0 * o.max_ctx, POOL_MAX));
                 if (dr && c >= 1024 && c < floor_dr) {
                     fprintf(stderr, "[ink] WARNING: %.2f GB free after the weights: with the drafter the pool would be %d rows (< %d): drafter OFF "
                                     "(plain decoding) to keep the context\n", fr / 1e9, c, floor_dr);
@@ -175,7 +181,9 @@
             S = 1;   // nothing fits: the policy below says why
         }
         // [ink-srv-pool] c = rows of the pool (all slots); one slot's context max_ctx <= the pool
-        const int reqp = POOL = o.pool > 0 ? o.pool : S * o.max_ctx;
+        const long long ask = o.pool > 0 ? o.pool : (long long)S * o.max_ctx;
+        if (ask > POOL_MAX) fprintf(stderr, "[ink] WARNING: a pool of %lld rows was asked for, the most is %d\n", ask, POOL_MAX);
+        const int reqp = POOL = (int)std::min<long long>(ask, POOL_MAX);
         auto need = [&](int c, bool dr) { return fixed_bytes(dr) + extra(dr) + (size_t)(S - 1) * ring_b + (size_t)c * ctx_tok_bytes(dr); };
         auto fit = [&](bool dr) -> int {
             const size_t fx = fixed_bytes(dr) + extra(dr) + (size_t)(S - 1) * ring_b;
@@ -211,7 +219,7 @@
         // (the reserve rounded up to whole chunks per KV-head region)
         if (!lazy && o.pool_auto <= 0 && lazy_forced() && lazy_possible()) {
             lazy = true;
-            POOL = (POOL + lz_pg - 1) / lz_pg * lz_pg;
+            POOL = std::min((POOL + lz_pg - 1) / lz_pg, POOL_MAX / lz_pg) * lz_pg;
         }
         // review2 L6: k_pattn<false> forms the global K / V element index (kv head x cap + key) x HD in int
         ICHECK((size_t)NKV * POOL * HD < (size_t)INT_MAX, "pool %d too large for the int K / V index", POOL);
@@ -253,7 +261,8 @@
             s.ring = !L[l].full;
             s.cap = s.ring ? RING : POOL;
             // rings [slot][KV head][RING][HD]; full layers one pool [KV head][POOL][HD] ([ink-srv-pool])
-            const size_t kvb = std::max<size_t>((s.ring ? (size_t)S : 1) * nkvA() * s.cap * HD * 2, 256);
+            if (!s.ring) s.cb = kf.cb, s.scb = kf.scb;
+            const size_t kvb = std::max<size_t>((s.ring ? (size_t)S : 1) * nkvA() * s.cap * s.cb, 256);
             if (lazy) {   // [dyn-slots-r4] reserved only; mapped below (chunks are zeroed when mapped)
                 for (int kv = 0; kv < 2; kv++) {
                     qe_vmm::Range R;
@@ -268,9 +277,14 @@
                 CU(cudaMemset(s.V0, 0, kvb));
             }
             s.kvb = kvb;
-            // [ink-tp-dec1] a rank holds KV heads [kv0, kv0 + nkv): the kernels index head h at (h x cap + key) x HD
-            s.K = s.K0 - (ptrdiff_t)kv0A() * s.cap * HD;
-            s.V = s.V0 - (ptrdiff_t)kv0A() * s.cap * HD;
+            // [ink-tp-dec1] a rank holds KV heads [kv0, kv0 + nkv): the kernels index head h at row h x cap + key
+            s.K = s.K0;
+            s.V = s.V0;
+            if (s.scb) {   // [ink-kv-bits] zeroed: a scale of 0 reads as a row of zeros
+                s.Sc = s.Sc0 = (uint8_t*)dmalloc(std::max<size_t>((size_t)nkvA() * s.cap * s.scb, 256), &dev_bytes);
+                CU(cudaMemset(s.Sc0, 0, std::max<size_t>((size_t)nkvA() * s.cap * s.scb, 256)));
+            }
+            s.shift(-(ptrdiff_t)kv0A() * s.cap);
             s.kst = (float*)dmalloc((size_t)S * 3 * KVD * 4, &dev_bytes);
             s.vst = (float*)dmalloc((size_t)S * 3 * KVD * 4, &dev_bytes);
             s.ast = (float*)dmalloc((size_t)S * 3 * H * 4, &dev_bytes);
@@ -484,4 +498,7 @@
         }
         sko_upload();
         fprintf(stderr, "[ink] device total %.2f GB (max_ctx %d, pool %d rows, %d slots)\n", dev_bytes / 1e9, o.max_ctx, POOL, S);
+        if (kf.packed() && sh.rank == 0)
+            fprintf(stderr, "[ink] K/V cache %s: %s; %zu bytes a token on this card (BF16 %zu), the pool holds %d tokens. Sliding layers BF16\n", kf.name, kf.text,
+                    ctx_tok_bytes(dr_on), ctx_tok_bytes(dr_on) + (size_t)8 * nkvA() * (KV_FORMS[KvBf16::ID].row() - kf.row()), POOL);
     }

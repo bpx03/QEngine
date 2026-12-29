@@ -6,15 +6,18 @@
 //       V, key = 16 q + 8 h + 2 t + e:     (d * 4 + t) * 16 + q * 4 + 2 h + e
 //       V scales, key = 8 j + 2 t + e: place 16 t + 2 j + e; K scales in key order
 //       = the fragments of the tensor operations: the kernel copies a tile to shared memory as it is
-//   T4, global layers, 4-bit, 10,240 B: K codes 4,096 | V codes 4,096 | K records 1,024 | V records 1,024
+//   T16, window layers of GLIMMER_KV=16, BF16, 32,768 B: K 16,384 | V 16,384, both as the fragments of the fp16 tensor operations (k16_at, v16_at)
+//   T4, global layers (GLIMMER_KV=4: window layers too), 4-bit, 10,240 B: K codes 4,096 | V codes 4,096 | K records 1,024 | V records 1,024
 //       codes: byte key * 64 + t * 16 + G * 4 + e = dim 32 G + 4 t + e (low nibble), 32 G + 16 + 4 t + e (high)
 //       record of a key: a word per group G of 32 dims: m (13 bits) | 3 bits of the row's scale S | c << 16;
 //       INT8 value of a code n = (n m + c) >> 8 = (n + offset) * scale / S to 1/16 of a step. Same size as the published
-//       fp16 scale and offset per group
+//       fp16 scale and offset per group. GLIMMER_KV=16 keeps those themselves: scale | offset << 16
+// Which format a layer has: kv_form.h.
 // All K/V memory of a card is one pool of pages of PAGE_B bytes, addressed by number:
 //   global page: 512 positions of one conversation and one K/V head, [global layer][8 tiles T4]; found by pt[K/V head][position / 512]
 //   ring page:   one window layer and K/V head of a conversation, [64 tiles T8] = 4,096 positions (a chunk of up to 2,048 tokens is
-//                written in place; up to 2,048 tokens can be taken back); found by rt[window layer * 2 + K/V head]
+//                written in place; up to 2,048 tokens can be taken back); found by rt[window layer * 2 + K/V head]. In the other formats a ring has
+//                two pages (T16), or 13 rings share 8 of them (T4): ring_page, ring_byte in kv_form.h
 //
 // A step's tokens come in runs (consecutive tokens of one conversation). Rows of a K/V head = (token of the run, query
 // head), 16 to a row tile. Unit = up to 192 rows of one run and K/V head: what one SM can hold.
@@ -45,15 +48,14 @@
 #include <queue>
 #include <utility>
 #include <vector>
-#include "format.h"
+#include "kv_form.h"
 
 namespace gl {
 
 constexpr int HD = 128, KT = 64, WINDOW = 2048;
-constexpr int T8_B = 17024, T4_B = 10240, RING_TILES = 64, PAGE_TILES = 8, GLOBAL_LAYERS = 13, WINDOW_LAYERS = 39;
 constexpr int PAGE_POS = PAGE_TILES * KT, RING_POS = RING_TILES * KT, PT_N = 2048;   // positions of a page, of a ring; pages of the longest conversation
-constexpr size_t PAGE_B = (size_t)RING_TILES * T8_B;
-static_assert((size_t)GLOBAL_LAYERS * PAGE_TILES * T4_B <= PAGE_B, "both kinds fit a page");
+GL_HD constexpr int k16_at(int key, int dim) { return ((((key >> 3) * 8 + (dim >> 4)) * 2 + (dim >> 3 & 1)) * 8 + (key & 7)) * 16 + (dim & 7) * 2; }   // T16: byte of a value of K; of V, behind the 16,384 of K
+GL_HD constexpr int v16_at(int key, int dim) { return ((((dim >> 3) * 4 + (key >> 4)) * 2 + (key >> 3 & 1)) * 8 + (dim & 7)) * 16 + (key & 7) * 2; }
 GL_HD constexpr int rec_at(int key) { return ((key >> 1) & 3) * 16 + (key >> 3) * 2 + (key & 1); }   // place of a key's scales
 constexpr int UTILES = 12, UROWS = UTILES * 16;              // row tiles and rows of a unit: a block's warps
 constexpr int PART_O = UROWS * 8, PART_B = PART_O + UROWS * HD * 2;   // a part: UROWS x {max, sum}, then fp16 rows
@@ -88,7 +90,10 @@ struct AttSplit { int kv, row0, nrow, tok, part, nparts, w, part2, nparts2, w2, 
 static_assert(sizeof(AttTok) == 32 && sizeof(AttSeg) == 64 && sizeof(AttSplit) == 48, "device layouts");
 constexpr int OFF_X = 4;                                     // AttPlan::off: entries beyond the blocks': end of the last one, splits, tokens, rows stored twice
 constexpr int TAIL_TILES = 2;                                // a tail: positions pos .. pos + 63 at most
-constexpr size_t TAIL_KV_B = (size_t)TAIL_TILES * (WINDOW_LAYERS * T8_B + GLOBAL_LAYERS * T4_B);   // a private copy, one K/V head: window layers, then global ones
+// a private copy, one K/V head: window layers, then global ones. A window tile has a place of T8_B bytes, or of T16_B where the formats are wide
+GL_HD constexpr size_t tail_place(bool wide) { return wide ? T16_B : T8_B; }
+GL_HD constexpr size_t tail_bytes(bool wide) { return (size_t)TAIL_TILES * (WINDOW_LAYERS * tail_place(wide) + GLOBAL_LAYERS * T4_B); }
+constexpr size_t TAIL_KV_B = tail_bytes(false);
 GL_HD constexpr int tail_word(int copy, int tile) { return copy ? copy | tile << 8 : 0; }   // where a row's K and V go: 0: the conversation's own tiles
 
 struct AttBranch { int row, n; };                            // rows [row, row + n) of a run, at consecutive positions

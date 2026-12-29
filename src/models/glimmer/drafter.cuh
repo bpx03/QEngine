@@ -2,13 +2,14 @@
 // Several cards: a block is a gathered step (step.cuh): each card has the attention of its own K/V heads and its rows of qkv, o, glu and down only. The
 // small kernel projections and the feature projection lie on every card. The selection runs on card 0.
 #pragma once
+#include "drafter_dir.h"
 
 namespace gl {
 
 void Engine::Impl::load_drafter(Card& c, Packer& pk) {
-    const std::string file = (cfg.drafter.empty() ? cfg.model + "-assistant" : cfg.drafter) + "/model.safetensors";
-    std::string why;
-    if (cfg.drafter == "off" || !SafeTensors::usable(file, &why)) {
+    const std::string file = (cfg.drafter.empty() ? beside_model(cfg.model) : cfg.drafter) + "/model.safetensors";
+    std::string why = "not there";
+    if (cfg.drafter == "off" || (cfg.drafter.empty() && !std::filesystem::exists(file)) || !SafeTensors::usable(file, &why)) {   // (a named one that is missing: open() stops the start)
         if (!c.rank) fprintf(stderr, "[glimmer] no drafter (%s): one token per step\n", cfg.drafter == "off" ? "off" : (file + ": " + why).c_str());
         return;
     }
@@ -184,7 +185,7 @@ void Engine::Impl::draft_attend(Card& c, int l, const bf16* raw, bool store, con
     a.qcap = c.qtiles / nk, a.qscale = A_LOG, a.gate = false, a.qn = d.layers[l].qn, a.kn = d.layers[l].kn;
     if (!dec) a.y = c.ao + d.kv0 * per * HD;
     maybe_late(c);
-    attention_launch(c, false, dec, a);
+    attention_launch(c, false, dec, a, KV_I8);                 // its rings are INT8 whatever the model's are
 }
 
 // The memory of this card's rings that these rows write, and with `read` the window they see (for the check of the order)
@@ -390,6 +391,7 @@ void Engine::tune(const Tune& t) {
     auto set = [](int& to, int v, int was) { to = v < 0 ? was : v; };
     set(e.now.kp4, t.kp4, e.was.kp4), set(e.now.screen, t.screen, e.was.screen), set(e.now.pick, t.pick, e.was.pick), set(e.now.segs, t.segs, e.was.segs), set(e.now.shared, t.shared, e.was.shared), set(e.now.chunk, t.chunk, e.was.chunk), set(e.now.ranges, t.ranges, e.was.ranges), set(e.now.one, t.one, e.was.one), set(e.now.from, t.from, e.was.from), set(e.now.waves, t.waves, e.was.waves), set(e.now.pace, t.pace, e.was.pace), set(e.now.ahead, t.ahead, e.was.ahead), set(e.now.far, t.far, e.was.far), set(e.now.hold, t.hold, e.was.hold), set(e.now.shape, t.shape, e.was.shape), set(e.now.apart, t.apart, e.was.apart), set(e.now.gates, t.gates, e.was.gates), set(e.now.help, t.help, e.was.help), set(e.now.near, t.near, e.was.near), set(e.now.wo, t.wo, e.was.wo), set(e.now.wd, t.wd, e.was.wd), set(e.now.space, t.space, e.was.space);
     set(e.now.dpick, t.dpick, e.was.dpick), set(e.now.dexact, t.dexact, e.was.dexact), set(e.now.zero, std::min(t.zero, WZ_TOK), e.was.zero);
+    if (kv_set.window != KV_I8) e.now.zero = 0;               // (as at the start, engine.cu: k_winzero reads INT8 tiles only)
     if (e.now.one > 0 && !e.streams) throw std::runtime_error("tune: one launch: not on these cards");
     if ((e.now.kp4 != e.was.kp4 && !e.cfg.arms) || (e.now.screen && !e.was.screen) || e.now.kp4 > 1) throw std::runtime_error("tune: not loaded");
     e.now.pick = std::clamp(e.now.pick, CANDS, PICK_MOST), e.now.ranges = std::max(e.now.ranges, GRAPH_ROWS + 1);   // trees of drafts are no chunks

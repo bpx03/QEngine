@@ -74,10 +74,13 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
         h->vector_info = qsteer::steer_info_json(h->vectors, h->vector_def);
         if (qsteer::steer_select(h->vectors, h->vector_def, -2, 1.f, -1, -1, -1, &h->sel) != 0) h->sel = {};
         auto say = [](const std::string& s) { fprintf(stderr, "[glimmer] %s\n", s.c_str()); };
+        if (const std::string e = kv_switches(); !e.empty()) throw std::runtime_error(e);   // before the cards are chosen: what a conversation takes depends on it
+        say(kv_set.text());
         int present = 0;
         const std::vector<Gpu> asked = gpus(c.devices, present);
         Cards cards = choose_cards(asked, present, c.slots, embedding_on_cards);
         for (const std::string& s : cards.log) say(s);
+        if (std::none_of(asked.begin(), asked.end(), [](const Gpu& g) { return g.code; })) throw std::runtime_error("card " + std::to_string(asked[0].dev) + ": " + no_code(asked[0]));
         auto others = [&] { std::vector<int> v; for (const Gpu& g : asked) if (g.ok && g.arch >= 86 && std::find(cards.use.begin(), cards.use.end(), g.dev) == cards.use.end()) v.push_back(g.dev); return v; };
         const auto context = [&] { return std::min<long long>({max_t > 0 ? max_t : 1 << 20, h->e->pool_positions() - (long long)h->e->pages_of_rings() * 512 - 1024, 1 << 20}); };
         auto start = [&] {
@@ -86,7 +89,8 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
                 leave(others());
                 std::string s;
                 for (int d : use) s += (s.empty() ? "" : ", ") + std::to_string(d);
-                say((use.size() > 1 ? "runs on cards " : "runs on card ") + s);
+                const char* seen = env_str("CUDA_VISIBLE_DEVICES");
+                say((use.size() > 1 ? "runs on cards " : "runs on card ") + s + (seen && *seen ? std::string(", counted from 0 in CUDA_VISIBLE_DEVICES=") + seen : ""));
                 c.devices = use;
                 return std::make_unique<Engine>(c);
             }, say);
@@ -94,7 +98,7 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
         auto too_small = [&](const std::string& what) {
             std::string s = "not enough free memory (" + what + "). The model needs one card of 24 GB or two of 16 GB; free before the start:";
             for (const Gpu& g : asked) { char b[48]; snprintf(b, sizeof b, " card %d %.1f GB", g.dev, g.free / 1e9), s += b; }
-            return s;
+            return s + ". nvidia-smi shows which programs hold the rest";
         };
         // Too little free memory for everything: first without the drafter (1.6 GB; replies are slower), then with small buffers too (prompts are slower)
         for (int less = 0;; less++) {

@@ -10,7 +10,11 @@ RAM_SLACK = 1.5     # a "32 GB" machine reports 31.7-31.9 GB
 
 
 def load_catalog():
-    path = os.environ.get("QE_PANEL_CATALOG") or os.path.join(PANEL_DIR, "models.json")
+    path = os.environ.get("QE_PANEL_CATALOG")
+    if not path:
+        path = os.path.join(PANEL_DIR, "models.json")
+        if not os.path.exists(path):    # (run from the source tree)
+            path = os.path.join(os.path.dirname(os.path.abspath(hw.__file__)), "models.json")
     cat = read_json(path, None)
     if not cat or "models" not in cat:
         raise RuntimeError("model list not readable: %s" % path)

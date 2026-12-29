@@ -21,7 +21,7 @@
 
 namespace m5 {
 namespace lane {
-constexpr int ROWS = SP_ROWS / 2, LATS = SP_LAT;           // a share: rows of w1 = columns of w2; rows of w2 = columns of w1
+constexpr int ROWS = XROWS / 2, LATS = LAT;           // a share: rows of w1 = columns of w2; rows of w2 = columns of w1
 constexpr int SLAB = 128, NSLAB = ROWS / SLAB;             // XS8 of the kernels: a step of w2's input per token and slab
 constexpr int NB1 = LATS / 32, NB2 = ROWS / 32;            // blocks of 32 columns of w1, of w2
 constexpr int W1_CHUNK = 8 * 256 + 128, W1_TILE = NB1 / 8 * W1_CHUNK, W2_PIECE = 128 + 32 * 64;

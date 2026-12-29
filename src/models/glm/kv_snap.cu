@@ -65,7 +65,8 @@ void Worker::ck_io(char* host, int q, bool save, bool hid) {
 void Worker::arc_io(char* blk, int k, int s, int e, bool save, bool all) {
     CUDA_CHECK(cudaSetDevice(dev));
     const int P = E->arc_page;
-    const size_t kcb = (size_t)P * KVLR * 2, lb = kcb + (size_t)(P / POOL + 1) * ID * 4;
+    const size_t rb = E->kvf.lat_b, kb = E->kvf.key_b;  // bytes of a latent row / an index key in the cache's form
+    const size_t kcb = (size_t)P * rb, lb = kcb + (size_t)(P / POOL + 1) * kb;
     int li = -1;
     for (int l = 0; l < (int)L.size(); l++) {
         Layer& Y = L[l];
@@ -81,11 +82,10 @@ void Worker::arc_io(char* blk, int k, int s, int e, bool save, bool all) {
             if (save) CUDA_CHECK(cudaMemcpy2DAsync(hp, w, d, dp, w, n, cudaMemcpyDeviceToHost, st));
             else CUDA_CHECK(cudaMemcpy2DAsync(d, dp, hp, w, w, n, cudaMemcpyHostToDevice, st));
         };
-        const size_t kst = E->mla_pos ? (size_t)E->mla_nl * KVLR : KVLR, pst = E->mla_pos ? (size_t)E->mla_nl * ID : ID;
-        cp(Y.kc + (size_t)ps * kst, h + (size_t)(ps - b0) * KVLR * 2, KVLR * 2, kst * 2, (size_t)(pe - ps));
+        cp(E->kc_row(Y.kc, ps), h + (size_t)(ps - b0) * rb, rb, E->kc_pitch(), (size_t)(pe - ps));
         // pool j is written with its last row 4j + 3 (pool_keys): pools [ps/4, pe/4) belong to these rows
         const int j0 = ps / POOL, j1 = pe / POOL, jb = b0 >= 0 ? b0 / POOL : -1;
-        if (j1 > j0) cp(Y.pk + (size_t)j0 * pst, h + kcb + (size_t)(j0 - jb) * ID * 4, ID * 4, pst * 4, (size_t)(j1 - j0));
+        if (j1 > j0) cp(E->pk_row(Y.pk, j0), h + kcb + (size_t)(j0 - jb) * kb, kb, E->pk_pitch(), (size_t)(j1 - j0));
     }
 }
 
@@ -160,7 +160,7 @@ void Engine::ck_init() {
     {
         int nmla = 0;
         for (auto& Y : W[0]->L) nmla += Y.kc != nullptr;
-        arc_blk = (size_t)nmla * ((size_t)arc_page * KVLR * 2 + (size_t)(arc_page / POOL + 1) * ID * 4);
+        arc_blk = (size_t)nmla * ((size_t)arc_page * kvf.lat_b + (size_t)(arc_page / POOL + 1) * kvf.key_b);
     }
     if (arc_on && arc_cap < arc_blk) arc_on = false;
     if (arc_on)
@@ -317,7 +317,7 @@ template <class F> bool Engine::ck_missing(const Ckpt& c, F f) const {
 
 int Engine::arc_find(int g, int k) const {
     for (size_t i = 0; i < arc.size(); i++)
-        if (arc[i].g == g && arc[i].k == k) return (int)i;
+        if (arc[i].g == g && arc[i].k == k && arc[i].form == kvf.id) return (int)i;
     return -1;
 }
 
@@ -472,7 +472,7 @@ void Engine::arc_save(int x, unsigned long long floor) {
             char* b = arc_block(floor ? std::min(floor, hold) : hold);
             if (!b) { full = true; return false; }
             ArcPg pg;
-            pg.g = v[2]; pg.k = k; pg.s = xs; pg.e = ys; pg.used = hold; pg.buf = b;
+            pg.g = v[2]; pg.k = k; pg.s = xs; pg.e = ys; pg.used = hold; pg.buf = b; pg.form = kvf.id;
             arc.push_back(pg);
             jobs.push_back({b, k, xs, ys});
             rows += ys - xs;
@@ -809,12 +809,11 @@ static void mtp_row_io(Worker& w, std::vector<char>& b, int r, bool save) {
     CUDA_CHECK(cudaSetDevice(w.dev));
     Layer& Y = w.L[MTP_L];
     const Engine& E = *w.E;
-    const size_t kst = E.mla_pos ? (size_t)E.mla_nl * KVLR : KVLR, pst = E.mla_pos ? (size_t)E.mla_nl * ID : ID;
-    const size_t kb = (size_t)KVLR * 2, pb = (size_t)ID * 4;
+    const size_t kb = E.kvf.lat_b, pb = E.kvf.key_b;
     if (save) b.resize(kb + pb);
     else if (b.size() != kb + pb) return;
-    char* d0 = (char*)(Y.kc + (size_t)r * kst);
-    char* d1 = (char*)(Y.pk + (size_t)(r / POOL) * pst);
+    char* d0 = E.kc_row(Y.kc, r);
+    char* d1 = E.pk_row(Y.pk, r / POOL);
     if (save) {
         CUDA_CHECK(cudaMemcpyAsync(b.data(), d0, kb, cudaMemcpyDeviceToHost, w.st));
         CUDA_CHECK(cudaMemcpyAsync(b.data() + kb, d1, pb, cudaMemcpyDeviceToHost, w.st));

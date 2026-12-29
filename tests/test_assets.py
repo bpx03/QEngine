@@ -254,6 +254,9 @@ def main():
     assert set(used) == {"token_rank.bin"} and "QE_MTP_FILE" not in env, (used, env, log)
     assert "model_mtp_ft.safetensors: not fetched" in log and "model_mtp_ft.safetensors" not in Handler.hits, log
     print("imported checkpoint extras decision: pass")
+    # the address is that of a release that has the files: "latest" lost them with 2.5.0, and nobody noticed until 2.7.2
+    assert assets.DEFAULT_URL.endswith("/releases/download/v2.4.0"), assets.DEFAULT_URL
+    print("pinned release: pass")
     srv.shutdown()
     print("ALL PASS")
 

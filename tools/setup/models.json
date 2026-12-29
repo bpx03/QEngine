@@ -1,8 +1,11 @@
 {
   "schema": 1,
-  "updated": "2026-12-26",
+  "updated": "2026-12-29",
   "_doc": [
-    "Model list of the QEngine panel. Update it per release (the panel reads it at start).",
+    "Model list of the setup wizard of Linux (tools/setup) and of the QEngine panel of Windows, which gets a copy in its package. Update it per release.",
+    "The wizard reads only what a download needs: engine (the model's name for build.sh), hfRepo, revision, exclude, with, folder, aliases, sub, images, sizeGB.",
+    "exclude, include (optional): patterns of files, as in hf download. sub: the folder inside the download that --model takes. more: versions that only the wizard offers.",
+    "images: a download of its own that only images need: script (gets the folder), folder (in the model's folder), file, sizeGB.",
     "Each model: hfRepo + folder (the folder name inside the models folder; for the Windows engines it must match",
     "the names launcher/qengine.ps1 uses: MODEL_Q4 / MODEL_FN / MODEL_27 / MODEL_M5 / MODEL_GL), launcherKey (which launcher model slot the",
     "folder fills; models sharing a key are variants, the user picks one), windows (false: not in the Windows package).",
@@ -19,7 +22,7 @@
     "aliases: other folder names the model may already have (the docs' --local-dir names); the repo's own name is always",
     "accepted too. A folder counts as the model by its files (config.json, or params.json + tekken.json, with safetensors, or GGUF); downloads go to folder.",
     "revision (optional): the Hugging Face revision the engine was tested with; downloads take it, and a newer one is offered as an update only once this list names it.",
-    "with (optional): repositories that belong to the model (a drafter); they are downloaded and deleted with it, into <folder><suffix> beside its folder. sizeGB counts them."
+    "with (optional): repositories that belong to the model (a drafter); they are downloaded and deleted with it, into <folder><suffix> beside its folder, without a suffix into the folder itself. sizeGB counts them."
   ],
   "minCuda": "13.1",
   "driverUrl": "https://www.nvidia.com/en-us/drivers/",
@@ -32,7 +35,9 @@
       "name": "Qwen4-35B-A3B",
       "variant": "A-KF (recommended checkpoint)",
       "summary": "Fast all-round model with thinking, tools and long context. Runs on one or two 24 GB cards, or on one or two 8-16 GB cards in small-VRAM mode (slower).",
+      "engine": "qwen4",
       "hfRepo": "bpx03/Qwen4-35B-A3B-KF4-DenseINT8-QEngine",
+      "exclude": ["qengine-assets/*"],
       "folder": "Qwen4-35B-A3B-KF4-DenseINT8-QEngine",
       "launcherKey": "MODEL_Q4",
       "sizeGB": 46.2,
@@ -170,7 +175,8 @@
       "name": "Qwen3.8-27B",
       "variant": "INT4",
       "summary": "Dense 27B model with drafts for fast decode. Best on 2 or 3 cards; one 24 GB card works as an experiment.",
-      "hfRepo": "RedHatAI/Qwen3.8-27B-INT4",
+      "engine": "qwen3.8-27b",
+      "hfRepo": "RedHatAI/Qwen3.8-27B-INT4", "revision": "23af0959d2c3a48290e57392f450dfcdce98246f",
       "folder": "Qwen3.8-27B-INT4",
       "launcherKey": "MODEL_27",
       "sizeGB": 19.5,
@@ -249,6 +255,7 @@
       "name": "Qwen3.8-Flash-Next",
       "variant": "QEngine checkpoint",
       "summary": "The largest model here (80B mixture of experts). Needs 2 or 3 cards and a lot of RAM.",
+      "engine": "flash-next",
       "hfRepo": "bpx03/Qwen3.8-Flash-Next-QEngine",
       "folder": "Qwen3.8-Flash-Next-QE-INT4",
       "aliases": ["Qwen3.8-Flash-Next-QEngine"],
@@ -326,7 +333,9 @@
       "name": "Qwen4-35B-A3B",
       "variant": "B (fastest, lower quality)",
       "summary": "All-INT4 checkpoint of Qwen4: the fastest, with a little less quality than A-KF. Runs on one or two 24 GB cards, or on one or two 8-16 GB cards in small-VRAM mode (slower).",
+      "engine": "qwen4",
       "hfRepo": "bpx03/Qwen4-35B-A3B-INT4-DenseINT4-QEngine",
+      "exclude": ["qengine-assets/*"],
       "folder": "Qwen4-35B-A3B-INT4-DenseINT4-QEngine",
       "launcherKey": "MODEL_Q4",
       "sizeGB": 44.0,
@@ -449,7 +458,9 @@
       "name": "Qwen4-35B-A3B",
       "variant": "A-INT6 (highest quality, 2 cards)",
       "summary": "6-bit experts: the highest quality of the Qwen4 checkpoints. Needs 2 cards (24 GB, or 8-16 GB each in small-VRAM mode, slower).",
+      "engine": "qwen4",
       "hfRepo": "bpx03/Qwen4-35B-A3B-INT6-DenseINT8-QEngine",
+      "exclude": ["qengine-assets/*"],
       "folder": "Qwen4-35B-A3B-INT6-DenseINT8-QEngine",
       "launcherKey": "MODEL_Q4",
       "sizeGB": 54.2,
@@ -513,6 +524,7 @@
       "name": "Mistral 5 Nano",
       "variant": "original checkpoint",
       "summary": "95B mixture of experts from Mistral with tools, reasoning and long context. Needs 3 cards with 24 GB, 4 with 16 GB, or 2 with 24 GB and part of the experts in RAM (slower).",
+      "engine": "mistral5",
       "hfRepo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
       "revision": "8b1fcd46eae2d962c3ccdab0d1dc929990ac2a07",
       "folder": "Mistral-5-Nano",
@@ -584,6 +596,7 @@
       "name": "Muse Glimmer 1.5 30B",
       "variant": "Meta's INT4 and its assistant",
       "summary": "Dense 30B model from Meta with reasoning, tools, images and long context. Runs on one card with 24 GB, or on two or three with 16 GB or more.",
+      "engine": "glimmer",
       "hfRepo": "meta-models/Muse-Glimmer-1.5-30B-INT4",
       "revision": "a40eef960bfbb0afd41ced4ba1fc168f46d968bf",
       "with": [
@@ -644,13 +657,15 @@
     {
       "id": "deepseek-v4.1-flash",
       "name": "DeepSeek-V4.1-Flash",
-      "variant": "Maya-S GGUF",
+      "variant": "UD-IQ2_XXS",
       "summary": "Needs 3 x 24 GB cards and about 170 GB of RAM.",
-      "hfRepo": "peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF",
-      "folder": "DeepSeek-V4.1-Flash",
-      "aliases": ["DeepSeek-V4.1-Flash-1017-GGUF", "DeepSeek-V4.1-Flash-1017-Maya-GGUF"],
+      "engine": "deepseek",
+      "hfRepo": "bpx03/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-QEngine",
+      "folder": "DeepSeek-V4.1-Flash-1214-QEngine",
+      "sub": "UD-IQ2_XXS",
+      "images": {"script": "tools/dsv4/get_vision.py", "folder": "vision", "file": "vision.safetensors", "sizeGB": 0.97},
       "launcherKey": null,
-      "sizeGB": null,
+      "sizeGB": 343.7,
       "windows": false,
       "rank": 10,
       "docs": "https://github.com/bpx03/QEngine/blob/main/docs/models/deepseek-v4.1-flash.md",
@@ -672,6 +687,7 @@
       "name": "GLM-5.3-Flash",
       "variant": "INT4",
       "summary": "Needs 3 x 24 GB cards and about 192 GB of RAM.",
+      "engine": "glm",
       "hfRepo": "bpx03/GLM-5.3-Flash-INT4-QEngine",
       "folder": "GLM-5.3-Flash-INT4-QEngine",
       "launcherKey": null,
@@ -697,10 +713,13 @@
       "name": "gpt-oss-120B",
       "variant": "original checkpoint",
       "summary": "Needs 3 x 24 GB cards (all in VRAM).",
+      "engine": "gpt-oss",
       "hfRepo": "openai/gpt-oss-120b",
+      "revision": "b5c939de8f754692c1647ca79fbf85e8c1e70f8a",
+      "exclude": ["original/*", "metal/*"],
       "folder": "gpt-oss-120b",
       "launcherKey": null,
-      "sizeGB": 195.8,
+      "sizeGB": 65.3,
       "windows": false,
       "rank": 12,
       "docs": "https://github.com/bpx03/QEngine/blob/main/docs/models/gpt-oss-120b.md",
@@ -722,10 +741,18 @@
       "name": "Inkling-2-Mini",
       "variant": "original checkpoint",
       "summary": "Runs on one 24 GB card (RTX 30 series only).",
+      "engine": "inkling",
       "hfRepo": "thinkingmachines/Inkling-2-Mini",
+      "revision": "b85c3cfa615fc413cc9af3379f491b963f3b586a",
+      "with": [
+        {
+          "hfRepo": "bpx03/Inkling-2-Mini-QEngine",
+          "include": ["dense8.safetensors", "mtp_qe.safetensors"]
+        }
+      ],
       "folder": "Inkling-2-Mini",
       "launcherKey": null,
-      "sizeGB": 20.2,
+      "sizeGB": 21.5,
       "windows": false,
       "rank": 13,
       "docs": "https://github.com/bpx03/QEngine/blob/main/docs/models/inkling-2-mini.md",
@@ -741,6 +768,27 @@
           "speedSource": null
         }
       ]
+    }
+  ],
+  "more": [
+    {
+      "id": "qwen4-a",
+      "name": "Qwen4-35B-A3B",
+      "variant": "A (first version)",
+      "engine": "qwen4",
+      "hfRepo": "bpx03/Qwen4-35B-A3B-INT4-DenseINT8-QEngine",
+      "exclude": ["qengine-assets/*"],
+      "folder": "Qwen4-35B-A3B-INT4-DenseINT8-QEngine",
+      "sizeGB": 45.9
+    },
+    {
+      "id": "qwen3.8-27b-int8",
+      "name": "Qwen3.8-27B",
+      "variant": "INT8",
+      "engine": "qwen3.8-27b",
+      "hfRepo": "bpx03/Qwen3.8-27B-INT8-QEngine",
+      "folder": "Qwen3.8-27B-INT8",
+      "sizeGB": 31.7
     }
   ]
 }

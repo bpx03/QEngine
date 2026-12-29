@@ -6,8 +6,9 @@
 
 namespace m5 {
 struct OwnRoom {
+    int ng = 0;                        // cards
     KvRoom q;                          // for an uneven split: Impl::kv_room()
-    double free[NG] = {};              // bytes that the equal split's pool can have on a card
+    double free[MAXCARDS] = {};              // bytes that the equal split's pool can have on a card
     double page = 1; int fixed = 0, state = 0;   // equal split: bytes of a page on a card, pages of the spare sequence, of a conversation's state
     bool uneven = false;               // M5_KV_SPLIT=auto, where the cards can do it
     bool given = false; KvMap map;     // shares set by hand (M5_KV_SPLIT=4,1,4), where the cards can do it
@@ -23,26 +24,27 @@ constexpr long long OWN_POOL = 1000000;   // without P2P the pool keeps at least
 constexpr double OWN_SLACK = 64 << 20;    // the driver's rounding and what comes later: a start that fails for a few MB loads the model again
 
 // the pool with `more` bytes in use on every card, as pool_init and pool_uneven will find it
-inline OwnPool own_pool(const OwnRoom& r, const double (&more)[NG]) {
+inline OwnPool own_pool(const OwnRoom& r, const double (&more)[MAXCARDS]) {
     KvRoom q = r.q;
-    for (int g = 0; g < NG; g++) q.free[g] -= (long long)more[g];
-    auto uneven = [&](const KvMap& m, int u) { return OwnPool{(u - 1ll) * KVPG, (u - 1ll) * KVPG, r.vis >= 0 ? (double)u * q.page(m, r.vis) : 0., false}; };
+    const int ng = r.ng, pg = kv_page(ng);
+    for (int g = 0; g < ng; g++) q.free[g] -= (long long)more[g];
+    auto uneven = [&](const KvMap& m, int u) { return OwnPool{(u - 1ll) * pg, (u - 1ll) * pg, r.vis >= 0 ? (double)u * q.page(m, r.vis) : 0., false}; };
     auto bound = [&](int u) {
-        if (r.ask) u = std::min<long long>(u, (r.ask + KVPG - 1) / KVPG + 1);
-        return r.host ? (int)std::min<long long>(u, r.host / KVPG + 1) : u;
+        if (r.ask) u = std::min<long long>(u, (r.ask + pg - 1) / pg + 1);
+        return r.host ? (int)std::min<long long>(u, r.host / pg + 1) : u;
     };
     if (r.given) return uneven(r.map, std::max(bound(q.pages(r.map)), 1));
     double least = 1e30;
-    for (int g = 0; g < NG; g++) least = std::min(least, r.free[g] - more[g]);
+    for (int g = 0; g < ng; g++) least = std::min(least, r.free[g] - more[g]);
     const int most = (int)std::clamp(least / r.page, 0., 1e9);
     int n = most;
-    if (r.ask) n = std::min<long long>(n, r.ask / KVPG + r.fixed);
-    if (r.host) n = std::min<long long>(n, r.host / KVPG + r.fixed);
-    const long long even = (long long)std::max(n - r.fixed - r.state, 0) * KVPG;
-    OwnPool p{(long long)std::max(n - r.fixed, 0) * KVPG, even, n * r.page};
+    if (r.ask) n = std::min<long long>(n, r.ask / pg + r.fixed);
+    if (r.host) n = std::min<long long>(n, r.host / pg + r.fixed);
+    const long long even = (long long)std::max(n - r.fixed - r.state, 0) * pg;
+    OwnPool p{(long long)std::max(n - r.fixed, 0) * pg, even, n * r.page};
     if (!r.uneven || n < most || (!r.ask && even >= 2ll * r.ctx)) return p;
     const int u = bound(q.pages(q.choose(1 << 24)));
-    if (u < 2 || !kv_uneven_pays(even, (u - 1ll) * KVPG, r.ctx, r.ask, p.n - even)) return p;
+    if (u < 2 || !kv_uneven_pays(even, (u - 1ll) * pg, r.ctx, r.ask, p.n - even)) return p;
     const KvMap m = q.choose(u);
     return uneven(m, std::min(u, q.pages(m)));
 }

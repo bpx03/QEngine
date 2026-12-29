@@ -6,7 +6,6 @@
 // The word that says "answered" is ONE for all layers, and a request's number is the step's tag and a count from 1 in its layer: two layers of one step ask with the same number. So the
 // host clears that word in front of every request; without that the second layer's wait ended at once on the first one's answer and took its activations (found 12-23 as one text of four
 // that changed from run to run on the server, more often with few homes kept: row 57).
-#ifdef M5_XTAB_ON
 void Engine::Impl::lane_act(int layer, unsigned tag, const float* s, float* a, int n, cudaStream_t st) {
     MCHECK(xtin && xtout && n >= 0, "lane_act: not set up");
     if (layer != xtlayer || tag != xttag) xtlayer = layer, xttag = tag, xtreq = 0;   // the requests of one wait are numbered from 1
@@ -27,6 +26,3 @@ void Engine::Impl::lane_act(int layer, unsigned tag, const float* s, float* a, i
         memcpy(a + at, xtout, (size_t)m * 4);
     }
 }
-#else
-void Engine::Impl::lane_act(int, unsigned, const float*, float*, int, cudaStream_t) {}
-#endif

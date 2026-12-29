@@ -1,4 +1,4 @@
-// GEMM of a prefill chunk: many token rows times a weight matrix as the decode step stores it. Piece of kernels.cuh.
+// GEMM of a prefill chunk: many token rows times a weight matrix as the decode step stores it. Piece of kernels_base.cuh.
 // Block = WB warps x 16 weight rows x up to 128 tokens; m16n8k16, m = weight rows, n = tokens. 64 columns at a time go
 // through shared memory, weights and activations ahead of the products (cp.async, one barrier per tile). FP8 weights: the
 // woven loop pf_weave_f8; the other formats unpack a tile and then multiply it.
@@ -14,8 +14,10 @@ enum { P_RAW = 0, P_ADD = 1, P_EXP = 2, P_FP8 = 3, P_RD = 4, P_RAW16 = 5, P_ADD1
 HD constexpr int xperm(int c) { return (c & ~31) | (((c >> 1) & 3) << 3) | (((c >> 3) & 3) << 1) | (c & 1); }
 HD constexpr int xcol(int p) { return (p & ~31) | (((p >> 1) & 3) << 3) | (((p >> 3) & 3) << 1) | (p & 1); }
 DI void cp16(void* s, const void* g) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((unsigned)__cvta_generic_to_shared(s)), "l"(g) : "memory"); }
+DI void cp8(void* s, const void* g) { asm volatile("cp.async.ca.shared.global [%0], [%1], 8;" ::"r"((unsigned)__cvta_generic_to_shared(s)), "l"(g) : "memory"); }
 DI void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
 DI void cp_wait() { asm volatile("cp.async.wait_all;" ::: "memory"); }
+DI void bar_team(int team, int warps) { asm volatile("bar.sync %0, %1;" ::"r"(team), "r"(warps * 32) : "memory"); }   // (warps of a block that work together)
 template <int N> DI void cp_wait_grp() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }   // all groups but the last N
 DI void ldm4(unsigned (&r)[4], const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"((unsigned)__cvta_generic_to_shared(p)) : "memory");
@@ -139,15 +141,15 @@ template <> struct PfW<F4C> {
 // The output projection of a GDP mixer over the heads of all cards (Layer::fwo: every card's Layer::wo, one behind the other in card order): the owner of a token computes it whole (Prefill::coll).
 // Its inputs come in pieces too, PfG::xg. scales(): of a group of 128 columns, not of a chunk, as a piece of 4 cards ends in the middle of a chunk
 constexpr int I8S = 6;
-template <> struct PfW<I8S> {
-    static constexpr int NB = GOR / 32, HP = NB / 2, TB = tc_blk(I8), WW = TB / 8;   // of a piece: blocks of 32 columns, tiles of 64
+template <int C> struct PfWS {                             // C: cards
+    static constexpr int NB = SHAPE<C>.GOR / 32, HP = NB / 2, TB = tc_blk(I8), WW = TB / 8;   // of a piece: blocks of 32 columns, tiles of 64
     static constexpr float fin = PfW<I8>::fin;
     static constexpr u64 PB = (u64)H / 16 * tc_tile(I8, NB);   // bytes of a piece
     static_assert(NB % 4 == 0, "whole groups of 128 columns per card");
     DI static void issue(char* s, const char* w, int, int rows, int row0, int ks, int warp, int lane) { PfW<I8>::issue(s, w + ks / HP * PB, NB, rows, row0, ks % HP, warp, lane); }
     DI static uint4 scales(const char* w, int, int row0, int u, int warp, int lane) {
         const int g = u / (HP / 2), v = u % (HP / 2);
-        if (g >= NG) return make_uint4(0, 0, 0, 0);
+        if (g >= C) return make_uint4(0, 0, 0, 0);
         const uint4 z = PfW<I8>::scales(w + g * PB, NB, row0, v >> 1, warp, lane);
         return make_uint4(v & 1 ? z.y : z.x, 0, 0, 0);
     }
@@ -155,15 +157,13 @@ template <> struct PfW<I8S> {
     DI static void step(const uint4& sc, int, float& a, float& b) { PfW<I8>::step(sc, 0, a, b); }
 };
 
-#if M5_NG == 3                                           // the cards' sums of squares of a row (PfG::ts), in card order; ts[1] = 0: ts[0] has the whole sum (Prefill::s3_own)
-#define M5_TSUM(p, i) (p.ts[1] ? p.ts[0][i] + p.ts[1][i] + p.ts[2][i] : p.ts[0][i])
-#elif M5_NG == 4
-#define M5_TSUM(p, i) (p.ts[1] ? p.ts[0][i] + p.ts[1][i] + p.ts[2][i] + p.ts[3][i] : p.ts[0][i])
-#elif M5_NG == 2
-#define M5_TSUM(p, i) (p.ts[1] ? p.ts[0][i] + p.ts[1][i] : p.ts[0][i])
-#elif M5_NG == 1
-#define M5_TSUM(p, i) (p.ts[0][i])
-#endif
+// The cards' sums of squares of a row (PfG::ts), in card order; ts[1] = 0: ts[0] has the whole sum (Prefill::s3_own)
+template <int C, class P> DI float ts_sum(const P& p, int i) {
+    if constexpr (C == 1) return p.ts[0][i];
+    else if constexpr (C == 2) return p.ts[1] ? p.ts[0][i] + p.ts[1][i] : p.ts[0][i];
+    else if constexpr (C == 3) return p.ts[1] ? p.ts[0][i] + p.ts[1][i] + p.ts[2][i] : p.ts[0][i];
+    else { static_assert(C == 4); return p.ts[1] ? p.ts[0][i] + p.ts[1][i] + p.ts[2][i] + p.ts[3][i] : p.ts[0][i]; }
+}
 struct PfG {
     const char* w; u64 estride; int rows, nb;            // weights; bytes per expert
     const bf16* x; int ldx; const int* xi;               // activations, elements per row; xi: row of x of a sorted row (or 0)
@@ -171,23 +171,26 @@ struct PfG {
     const int *ul, *nu; int utok = PF_TOK;               // experts: unit list {expert, first sorted row, rows}, its length, most rows of a unit
     void* y; int ldy, c0;                                // output rows; first column
     const float* ew;                                     // P_EXP: weight of a sorted row
-    const float* ts[NG]; float tn;                        // P_ADD, ts != 0: row factor 1 / sqrt(sum ts / tn + 1e-5)
+    float tn;                                            // P_ADD, ts != 0: row factor 1 / sqrt(sum ts / tn + 1e-5)
     bf16* y2; int nr;                                    // P_RD: rows from nr on go to y2 in bf16 fragment layout
     const unsigned* map;                                 // P_MAP: where every row goes, in bytes from the token's place y + ldy bytes x token; 0x80000000: as bf16, else fp32
     int fq;
     // INT8 form (prefill_gemm8.cuh): inputs in bytes and their row stride, factors of w1's rows by unit (then xi is by unit too: k_pf_plan), exponents of w2's [row][16]; outputs of
     // w1 and their exponents; row scales of the weights
     const float* add;
-    const char* w2; const bf16* x2; int nb2;             // JOIN: a second matrix (bf16 rows in order, LATR_C columns of it after LATR_C columns) and its inputs [T][32 nb2]; its sums get the row factor of ts
-    const bf16* xg[NG];                                  // I8S: inputs of the columns of every card, rows of GOR values
+    const char* w2; const bf16* x2; int nb2;             // JOIN: a second matrix (bf16 rows in order, LATR columns of it after LATR columns) and its inputs [T][32 nb2]; its sums get the row factor of ts
     const char* x8; int ldx8; const float2* fu; const unsigned char* xe; char* y8; unsigned char* ye; const unsigned char* lo;
     const char* am; int a0, an;                          // experts a0 .. a0 + an - 1 lie at `am`: copied there ahead of their layer (Prefill::bring). XTAB (moe_tab.cuh): am is the layer's table, a0 the half (0: w1, 1: w2), an 0; one card: an is the piece of EXH of w2's columns (k_pf_exp2)
+    // by card, at the end: the places of all others are the same for any number of them
+    const float* ts[MAXCARDS];                           // sums of squares of the rows, see tn
+    const bf16* xg[MAXCARDS];                            // I8S: inputs of the columns of every card, rows of GOR values
 };
 constexpr unsigned PF_LANE = 0xfffe;                     // XTAB, a table word during one block of a prompt: this expert's units are not the card's in this block (the processor lane, prefill_lane.cuh)
-// From p.w to the weights of an expert. Only the build for two cards has the place (ahead_most, moe_cold.h)
-DI u64 expert_off(const PfG& p, unsigned e) {
-    if constexpr (XTAB) return (u64)((const unsigned short*)p.am)[2 * e + p.a0] * p.estride;   // by place: read when the block starts; the host changes the table only between the blocks of a chunk
-    if constexpr (ng_pick(false, true, false, false)) { const unsigned i = e - (unsigned)p.a0; if (i < (unsigned)p.an) return (u64)(p.am - p.w) + (u64)i * p.estride; }
+// From p.w to the weights of an expert. places: the experts lie by a table (moe_tab.cuh). ahead: a run of them may have been copied to p.am in front of their layer (two cards: ahead_most, moe_cold.h)
+template <int C> constexpr bool PF_PLACES = by_place(SHAPE<C>);
+template <int C> DI u64 expert_off(const PfG& p, unsigned e) {
+    if constexpr (PF_PLACES<C>) return (u64)((const unsigned short*)p.am)[2 * e + p.a0] * p.estride;   // by place: read when the block starts; the host changes the table only between the blocks of a chunk
+    if constexpr (SHAPE<C>.swaps) { const unsigned i = e - (unsigned)p.a0; if (i < (unsigned)p.an) return (u64)(p.am - p.w) + (u64)i * p.estride; }
     return (u64)e * p.estride;
 }
 // The token groups of a tile, four behind one test: the loads of a run first, then its products, first half of a slot before the second. A test, a branch and an address per
@@ -344,9 +347,13 @@ HD constexpr unsigned rt_latent(int c) { return 0x80000000u | (NEXP * 4 + xperm(
 DI void map_put(char* y, unsigned m, float v) { if (m >> 31) *(bf16*)(y + (m & 0x7fffffffu)) = f2b(v); else *(float*)(y + m) = v; }
 // Blocks an SM shall hold, a bound on the registers: the woven loops lose more with one block than they win with free registers
 HD constexpr int pf_per(int F, int WB, bool JOIN, int N) { return F != F8 || N * 256 % (WB * 128) ? 1 : N == 4 ? 24 / WB : 16 / WB; }
-template <int F, int WB, int EP, bool JOIN, int N = PF_N> __global__ void __launch_bounds__(WB * 32, pf_per(F, WB, JOIN, N)) k_pf_gemm(const __grid_constant__ PfG p) {
+// C: the number of cards; 0: this form does not depend on it (pf_free), it is compiled once, with the host code
+HD constexpr bool pf_free(int F, int EP, bool JOIN) { return !JOIN && F != I8S && F != F4 && F != F4C && (EP == P_RAW || EP == P_FP8 || EP == P_RAW16 || EP == P_MAP); }
+template <int C, int F, int WB, int EP, bool JOIN, int N = PF_N> __global__ void __launch_bounds__(WB * 32, pf_per(F, WB, JOIN, N)) k_pf_gemm(const __grid_constant__ PfG p) {
     extern __shared__ __align__(16) char sm[];
-    using W = PfW<F>;
+    static_assert(!C == pf_free(F, EP, JOIN));
+    using W = std::conditional_t<F == I8S, PfWS<C ? C : 1>, PfW<F == I8S ? I8 : F>>;
+    constexpr int GOR = C ? SHAPE<C ? C : 1>.GOR : 0, LATR_C = C ? SHAPE<C ? C : 1>.LATR : 32;
     constexpr int TOK = N * 8, T = WB * 32, XB = TOK * 128, SB = WB * 2 * W::TB;
     const int bi = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3, nb = p.nb;
     const int unit = p.ul ? bi / p.slabs : bi % p.units, slab = p.ul ? bi % p.slabs : bi / p.units;
@@ -354,7 +361,7 @@ template <int F, int WB, int EP, bool JOIN, int N = PF_N> __global__ void __laun
     const char* w = p.w;
     if (p.ul) {
         if (unit >= *p.nu) return;
-        if constexpr ((XTAB || ng_pick(false, true, false, false)) && (F == F4 || F == F4C)) w += expert_off(p, p.ul[3 * unit]); else w += (u64)p.ul[3 * unit] * p.estride;
+        if constexpr ((PF_PLACES<C> || SHAPE<C>.swaps) && (F == F4 || F == F4C)) w += expert_off<C>(p, p.ul[3 * unit]); else w += (u64)p.ul[3 * unit] * p.estride;
         o = p.ul[3 * unit + 1], cnt = p.ul[3 * unit + 2];
     }
     const int row0 = slab * WB * 16, nt = (cnt + 7) >> 3, NK = (nb + 1) >> 1;
@@ -432,7 +439,7 @@ template <int F, int WB, int EP, bool JOIN, int N = PF_N> __global__ void __laun
             cp_commit();
         };
         __syncthreads();                                 // the stages are free
-        for (int k = threadIdx.x; k < TOK; k += T) { const float q = M5_TSUM(p, o + min(k, cnt - 1)) / p.tn + 1e-5f, f = rsqrtf(q); rf[k] = make_float2(q * f, f); }
+        for (int k = threadIdx.x; k < TOK; k += T) { const float q = ts_sum<C>(p, o + min(k, cnt - 1)) / p.tn + 1e-5f, f = rsqrtf(q); rf[k] = make_float2(q * f, f); }
         more(0);
         for (int kb = 0; kb < p.nb2; kb++) {
             cp_wait();
@@ -501,9 +508,9 @@ template <int F, int WB, int EP, bool JOIN, int N = PF_N> __global__ void __laun
                     y0[i] = y[0], y8[i] = y[8];
                 }
             }
-            if (EP == P_ADD16 && p.ts[0]) {
+            if constexpr (EP == P_ADD16) if (p.ts[0]) {
 #pragma unroll
-                for (int i = 0; i < 8; i++) f[i] = M5_TSUM(p, o + min((q + (i >> 1)) * 8 + 2 * t + (i & 1), cnt - 1));
+                for (int i = 0; i < 8; i++) f[i] = ts_sum<C>(p, o + min((q + (i >> 1)) * 8 + 2 * t + (i & 1), cnt - 1));
 #pragma unroll
                 for (int i = 0; i < 8; i++) f[i] = rsqrtf(f[i] / p.tn + 1e-5f);
             }
@@ -580,8 +587,8 @@ template <int F, int WB, int EP, bool JOIN, int N = PF_N> __global__ void __laun
                 continue;
             }
             float* y = (float*)p.y + (size_t)(o + k) * p.ldy + p.c0 + r;
-            if (EP == P_ADD) {
-                if (p.ts[0]) { const float f = rsqrtf(M5_TSUM(p, o + k) / p.tn + 1e-5f); u *= f, v *= f; }
+            if constexpr (EP == P_ADD) {
+                if (p.ts[0]) { const float f = rsqrtf(ts_sum<C>(p, o + k) / p.tn + 1e-5f); u *= f, v *= f; }
                 u += y[0];
                 if (r + 8 < p.rows) v += y[8];
             }

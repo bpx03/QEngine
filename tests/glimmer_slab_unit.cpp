@@ -17,7 +17,7 @@
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || !n) { printf("SKIP: no CUDA card\n"); return 77; }
-    constexpr size_t UNIT = 565248, UNITS = 118, SLAB = UNIT * UNITS, PIECE = 3 * UNIT;   // Engine::UNIT_AT, WIN_UNITS, HOST_PIECE (engine.h, engine.cu)
+    constexpr size_t UNIT = 565248, UNITS = 118, SLAB = UNIT * UNITS, PIECE = 3 * UNIT;   // Engine::UNIT_AT, SLAB_UNITS, HOST_PIECE (engine.h, engine.cu)
     constexpr int SLABS = 6;
     constexpr double MOST_MS = 3.;                            // the old way: 4 to 5 ms on an RTX 3090 under WDDM
     cudaSetDevice(0);

@@ -217,7 +217,7 @@ jobs:
               set -e; n=0
               for f in build/libqengine.so build/libqflash.so build/libqflash_q35.so build/libqglm.so \
                        build_dsv4/libqdsv4.so build_gptoss/libqgptoss.so build_srv/libqinkling.so \
-                       build_mistral5/libqmistral5.so build_mistral5_1/libqmistral5.so build_mistral5_2/libqmistral5.so build_mistral5_4/libqmistral5.so \
+                       build_mistral5/libqmistral5.so \
                        build_glimmer/libqglimmer.so; do
                 [ -f "$f" ] || { echo "missing $f"; exit 1; }
                 m=$(ldd "$f" | grep "not found" | grep -v -E "libcuda\.so\.1|libnvidia-ml" || true)

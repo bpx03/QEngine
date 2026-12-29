@@ -101,6 +101,7 @@ float* pf_big(size_t C, int npmax) {
 static constexpr int QF_GMAX = 16384;
 bool pqfuse(const Layer& y, int T) const {
     static const bool off = getenv("INK_NOQFUSE") != nullptr;
+    if (y.full && kf.packed()) return false;   // [ink-kv-bits] q is rotated by k_qpost_rot
     return pfx && pfat && !pcmp && !off && (!y.full || pos + T <= QF_GMAX);
 }
 bool pf_psplit() const { return !(pfx && pfat && !pcmp); }   // the CUDA-core prefill attention (PSPLIT partials) can run
@@ -153,6 +154,10 @@ void pf_alloc(int C) {
     CU(cudaFuncSetAttribute(pf::k_pattn<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf::PA_SMEM));
     CU(cudaFuncSetAttribute(pf::k_pattn<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf::PA_SMEM));
     CU(cudaFuncSetAttribute(pf::k_pattn<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, pf::PA_SMEM));
+    kv_dispatch(kf, [&](auto F) {
+        using FT = decltype(F);
+        if constexpr (FT::PACKED) CU(cudaFuncSetAttribute((pf::k_pattn<false, false, FT>), cudaFuncAttributeMaxDynamicSharedMemorySize, pf::PA_SMEM));
+    });
     {   // projT (fp16 [REL][DREL]) per layer; bf16 -> fp16 is exact for normal fp16 magnitudes (count the others)
         long long inex = 0;
         for (int l = 0; l < NL; l++) {
@@ -244,6 +249,13 @@ void pf_attn(const Layer& y, const AppState& s, int l, int T) {
                         sg ? pKs : nullptr, sg ? pVs : nullptr, ch, pqfuse(y, T) ? y.qs : nullptr, y.rs, y.full, kv0A(),
                         pcP(T, y) ? y.dq : 0, pcP(T, y) ? y.dr : 0, pcP(T, y) ? y.dg : 0, pcP(T, y) ? y.ds : 0};
     if (!nkvA()) return;   // [ink-tp-pf] a TP rank without attention heads
+    if (s.scb) {   // [ink-kv-bits] a global layer with packed rows
+        kv_dispatch(kf, [&](auto F) {
+            using FT = decltype(F);
+            if constexpr (FT::PACKED) pf::k_pattn<false, false, FT><<<dim3((T + 63) / 64, nkvA()), 384, pf::PA_SMEM, st>>>(pf::A_pattn_f{a, s.Sc});
+        });
+        return;
+    }
     if (a.qs) (y.full ? pf::k_pattn<false, true> : pf::k_pattn<true, true>)<<<dim3((T + 63) / 64, nkvA()), 384, pf::PA_SMEM, st>>>(a);
     else (y.full ? pf::k_pattn<false> : pf::k_pattn<true>)<<<dim3((T + 63) / 64, nkvA()), 384, pf::PA_SMEM, st>>>(a);
     static const bool qchk = getenv("INK_QFUSE_CHK") != nullptr;   // review3 L2: fused vs k_qpost + plain kernel, bitwise
@@ -336,8 +348,8 @@ void pf_state_ranges(int p, F&& f) {
         for (int kv = 0; kv < 2; kv++) {
             bf16* base = kv ? s.V : s.K;
             for (int h = 0; h < NKV; h++) {
-                bf16* hb = base + (size_t)h * s.cap * HD;
-                if (!s.ring) f((uint8_t*)hb, (size_t)p * HD * 2);
+                bf16* hb = (bf16*)((uint8_t*)base + h * s.plane());
+                if (!s.ring) f((uint8_t*)hb, (size_t)p * s.cb);
                 else {   // positions [max(0, p - WIN), p) in slot space (wraps once at most)
                     const int lo = std::max(0, p - WIN), n = p - lo, s0 = lo % s.cap, n1 = std::min(n, s.cap - s0);
                     f((uint8_t*)(hb + (size_t)s0 * HD), (size_t)n1 * HD * 2);
@@ -345,6 +357,7 @@ void pf_state_ranges(int p, F&& f) {
                 }
             }
         }
+        for (int h = 0; s.scb && h < NKV; h++) f(s.Sc + (size_t)h * s.cap * s.scb, (size_t)p * s.scb);   // [ink-kv-bits]
         f((uint8_t*)s.kst, 3 * KVD * 4);
         f((uint8_t*)s.vst, 3 * KVD * 4);
         f((uint8_t*)s.ast, 3 * H * 4);
@@ -442,8 +455,9 @@ void pf_warm() {
     cut = 0;
     CU(cudaStreamSynchronize(st));
     for (int a = 0; a < NAPP; a++) {   // review L6: defined (zero) cache contents again, as after alloc_state
-        CU(cudaMemsetAsync(A[a].K, 0, (size_t)NKV * A[a].cap * HD * 2, st));
-        CU(cudaMemsetAsync(A[a].V, 0, (size_t)NKV * A[a].cap * HD * 2, st));
+        CU(cudaMemsetAsync(A[a].K, 0, NKV * A[a].plane(), st));
+        CU(cudaMemsetAsync(A[a].V, 0, NKV * A[a].plane(), st));
+        if (A[a].scb) CU(cudaMemsetAsync(A[a].Sc, 0, (size_t)NKV * A[a].cap * A[a].scb, st));
     }
     if (dr_on)
         for (int i = 0; i < 3; i++) {

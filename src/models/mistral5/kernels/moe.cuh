@@ -1,5 +1,5 @@
 // Latent all-reduce: sum of the 10 expert partials of this card, all-reduce over the cards (768 values), RMS norm
-// (weight applied here, the factor as 8 partials for latent up). The expert GEMVs are Tc<F4> (w1) and Col<F4> (w2). Piece of kernels.cuh.
+// (weight applied here, the factor as 8 partials for latent up). The expert GEMVs are Tc<F4> (w1) and Col<F4> (w2). Piece of engine_cards.cuh.
 struct LatP { Ex e; const float* part; const bf16* nw; bf16* x; float* ss; };
 struct LatAr {
     LatP p;
@@ -42,19 +42,11 @@ struct LatAr {
         ex_send(p.e, row, LW, w, tag, a[0], a[1], a[2]);
         PMARK(pr, 2);
         float s[3] = {0.f, 0.f, 0.f};
-#if M5_NG == 4
         const ExIn in = ex_take(p.e, row, LW, w, tag);
-#endif
 #pragma unroll
         for (int g = 0; g < NG; g++) {
             float3 v = make_float3(a[0], a[1], a[2]);
-#if M5_NG == 4
-            if (g != p.e.rank) v = ex_of(in, g, p.e.rank);
-#elif M5_NG == 2 || M5_NG == 3
-            if (g != p.e.rank) v = ex_recv(p.e, row, LW, w, tag, g);
-#elif M5_NG == 1                                         // the card's own sum is the whole one
-            (void)tag;
-#endif
+            if constexpr (NG > 1) if (g != p.e.rank) v = ex_of(in, g, p.e.rank);   // one card: its own sum is the whole one
             PMARK(pr, 3 + g);
             s[0] += v.x, s[1] += v.y, s[2] += v.z;
         }

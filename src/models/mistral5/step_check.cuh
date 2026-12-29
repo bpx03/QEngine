@@ -5,6 +5,7 @@
 struct Err { double d = 0, n = 0; void add(double y, double r) { d += (y - r) * (y - r), n += r * r; } double rel() const { return n > 0 ? std::sqrt(d / n) : 0; } };
 
 void Engine::check(const std::string& dump, bool iso, const std::vector<int>& split) {
+    const Shape& sh = m->sh; const int ng = m->ng;
     Impl& e = *m;
     MCHECK(e.cfg.seqs == 1, "the check runs one row");
     SafeTensors st;
@@ -16,7 +17,7 @@ void Engine::check(const std::string& dump, bool iso, const std::vector<int>& sp
     auto get = [&](int r, const void* p, u64 bytes) { e.c[r].use(); std::vector<float> v(bytes / 4); CU(cudaMemcpy(v.data(), p, bytes, cudaMemcpyDeviceToHost)); return v; };
     auto sum3 = [&](auto member, int n) {
         std::vector<float> s(n, 0.f);
-        for (int r = 0; r < NG; r++) { const auto v = get(r, e.c[r].*member, (u64)n * 4); for (int i = 0; i < n; i++) s[i] += v[i]; }
+        for (int r = 0; r < ng; r++) { const auto v = get(r, e.c[r].*member, (u64)n * 4); for (int i = 0; i < n; i++) s[i] += v[i]; }
         return s;
     };
     struct Row { Err mix, shared, routed, ffn, streams, state, conv, kv, ik, score; int route = 0, sel = 0; };
@@ -29,30 +30,27 @@ void Engine::check(const std::string& dump, bool iso, const std::vector<int>& sp
         const Block& k = e.blocks[b];
         if (!k.mqa) {
             const float *S = ref(b, "state"), *cv = ref(b, "conv");
-            for (int r = 0; r < NG; r++) {
-                const auto v = get(r, e.gdp_state(e.c[r], e.c[r].L[b], 0), SBYTES), h = get(r, e.ring(e.c[r], e.c[r].L[b], 0), RBYTES);
-                for (size_t i = 0; i < v.size(); i++) w.state.add(v[i], S[(size_t)r * GHC * GV * GK + i]);
-                for (int o = 0; o < 3; o++) for (int i = 0; i < NCONV; i++) {
-                    const int c = i < GQR ? r * GQR + i : i < 4 * GQR ? 3072 + r * 3 * GQR + i - GQR : 12288 + r * 3 * GOR + i - 4 * GQR;
-                    w.conv.add(h[(size_t)((T - 3 + o) & (HRING - 1)) * NCONV + i], cv[(size_t)o * 16896 + c]);
+            for (int r = 0; r < ng; r++) {
+                const auto v = get(r, e.gdp_state(e.c[r], e.c[r].L[b], 0), sh.SBYTES), h = get(r, e.ring(e.c[r], e.c[r].L[b], 0), sh.RBYTES);
+                for (size_t i = 0; i < v.size(); i++) w.state.add(v[i], S[(size_t)r * sh.GHC * GV * GK + i]);
+                for (int o = 0; o < 3; o++) for (int i = 0; i < sh.NCONV; i++) {
+                    const int c = i < sh.GQR ? r * sh.GQR + i : i < 4 * sh.GQR ? 3072 + r * 3 * sh.GQR + i - sh.GQR : 12288 + r * 3 * sh.GOR + i - 4 * sh.GQR;
+                    w.conv.add(h[(size_t)((T - 3 + o) & (HRING - 1)) * sh.NCONV + i], cv[(size_t)o * 16896 + c]);
                 }
             }
         } else {
             const float *K = ref(b, "k"), *V = ref(b, "v"), *I = ref(b, "index_k");
-            const bool raw = e.c[0].raw;
-            const u64 rb = raw ? KvF<true>::kvb : KvF<false>::kvb, ib = raw ? KvF<true>::ixb : KvF<false>::ixb;
+            const int form = e.c[0].form;
+            const u64 rb = e.c[0].kvb(), ib = e.c[0].ixb();
             const auto a = e.cache(e.c, b, 0, T, false), x = e.cache(e.c, b, 0, T, true);
-            auto f8 = [](uint8_t c, int s) { const int ex = c >> 3 & 15, mn = c & 7; const double v = ex ? std::ldexp(1 + mn / 8., ex - 7) : std::ldexp(mn / 8., -6); return (c & 128 ? -v : v) * std::ldexp(1., s - 127); };
-            auto bf = [](const char* p, int i) { uint16_t u; memcpy(&u, p + 2 * i, 2); const uint32_t z = (uint32_t)u << 16; float v; memcpy(&v, &z, 4); return (double)v; };
             for (int t2 = 0; t2 < T; t2++) {
                 const char* p = (const char*)a.data() + t2 * rb;
-                const uint8_t* u = (const uint8_t*)p;
                 for (int i = 0; i < 256; i++) {
-                    w.kv.add(raw ? bf(p, i) : f8(u[i], u[512 + i / 128 * 4]), K[t2 * 256 + i]);
-                    w.kv.add(raw ? bf(p, 256 + i) : f8(u[256 + i], u[513 + i / 128 * 4]), V[t2 * 256 + i]);
+                    w.kv.add(kv_row_value(form, p, i), K[t2 * 256 + i]);
+                    w.kv.add(kv_row_value(form, p, 256 + i), V[t2 * 256 + i]);
                 }
                 const char* z = (const char*)x.data() + (t2 / 4) * 4 * ib;
-                for (int i = 0; i < 128; i++) w.ik.add(raw ? bf(z, (t2 & 3) * 128 + i) : f8(((const uint8_t*)z)[(t2 & 3) * 128 + i], ((const uint8_t*)z)[512 + (t2 & 3) * 4]), I[t2 * 128 + i]);
+                for (int i = 0; i < 128; i++) w.ik.add(kv_key_value(z, t2 & 3, i), I[t2 * 128 + i]);
             }
         }
     };
@@ -64,10 +62,10 @@ void Engine::check(const std::string& dump, bool iso, const std::vector<int>& sp
         q = ref(b, "mix") + (size_t)t * H;
         for (int i = 0; i < H; i++) w.mix.add(mx[i], q[i]);
         if (k.ffn) {
-            const auto ps = sum3(&Card::psh, NPS * RS);
+            const auto ps = sum3(&Card::psh, sh.NPS * RS);
             auto u = sum3(&Card::pup, H);
             std::vector<double> a(H, 0.);
-            for (int i = 0; i < H * (k.ffn == 'E' ? W2Shared::parts_of(e.c[0].L[b].s2.nb) : W2Dense::parts_of(DFR / 32)); i++) a[i % H] += ps[(size_t)(i / H) * RS + i % H];
+            for (int i = 0; i < H * (k.ffn == 'E' ? w2_shared_parts(e.c[0].L[b].s2.nb) : w2_dense_parts(sh.DFR / 32)); i++) a[i % H] += ps[(size_t)(i / H) * RS + i % H];
             if (k.ffn == '-') std::fill(u.begin(), u.end(), 0.f);
             const float *f = ref(b, "ffn") + (size_t)t * H, *sh = ref(b, "shared"), *ro = ref(b, "routed");
             for (int i = 0; i < H; i++) {
@@ -120,11 +118,11 @@ void Engine::check(const std::string& dump, bool iso, const std::vector<int>& sp
             CU(cudaMemcpy(&k.ctl->step, &e.step, 4, cudaMemcpyHostToDevice));
             CU(cudaMemcpy(&k.ctl->pos[0], &p, 4, cudaMemcpyHostToDevice));
             unsigned n;                                  // the count behind the tags (Impl::cnt): no RowsIn moves it here
-            CU(cudaMemcpy(&n, &k.ctl->cnt[0], 4, cudaMemcpyDeviceToHost));
+            CU(cudaMemcpy(&n, (void*)e.ctl_counts(k), 4, cudaMemcpyDeviceToHost));
             n++;
-            CU(cudaMemcpy(&k.ctl->cnt[0], &n, 4, cudaMemcpyHostToDevice));
+            CU(cudaMemcpy((void*)e.ctl_counts(k), &n, 4, cudaMemcpyHostToDevice));
             k.labs.clear();
-            launch(k, "read", 128, jobs(Ar{e.ar(k, 0, nullptr, nullptr, nullptr, &k.L[b].mix, e.blocks[b].ffn == 'E' ? &k.L[b].sc : nullptr, e.blocks[b].mqa)}, Ar::blocks), 0);
+            e.launch_reads(k, b);
         });
     };
     if (!split.empty()) {
@@ -136,7 +134,7 @@ void Engine::check(const std::string& dump, bool iso, const std::vector<int>& sp
         auto near = [&](Err& err, bool done, const char* name, int b, const PfLane& n, int at) {   // sum of the partials of a lane; done: as they travel
             std::vector<float> s((size_t)n.T * H, 0.f);
             const bool own = strcmp(name, "mix") ? pf.own_ffn(b) : pf.own_wo(b);   // the owners' whole sums
-            for (int r = 0; r < NG; r++) {
+            for (int r = 0; r < ng; r++) {
                 if (own) {
                     const int a = pf.lo(n.T, r), m = pf.lo(n.T, r + 1) - a;
                     const auto v = get(r, pf.own_sums(pf.c[r], n.l), (u64)m * H * 4);
@@ -165,7 +163,7 @@ void Engine::check(const std::string& dump, bool iso, const std::vector<int>& sp
                 for (const PfLane& n : pf.lanes()) {
                     const float *q = b ? ref(b - 1, "streams") : nullptr, *em = (const float*)st.get("emb").data;
                     auto row0 = [&](int r) { return n.pos + pf.lo(n.T, r); };
-                    for (int r = 0; r < NG; r++) {
+                    for (int r = 0; r < ng; r++) {
                         const int m = row0(r + 1) - row0(r);
                         std::vector<float> R((size_t)m * 3 * H);
                         for (int i = 0; i < m; i++) for (int s = 0; s < 3; s++) memcpy(&R[((size_t)i * 3 + s) * H], q ? q + ((size_t)(row0(r) + i) * 3 + s) * H : em + (size_t)(row0(r) + i) * H, H * 4);
@@ -211,7 +209,7 @@ void Engine::check(const std::string& dump, bool iso, const std::vector<int>& sp
                         pf.coll(n, &Layer::wffn, b, 2, b + 1);
                     }
                     pf.sync();
-                    for (int r = 0; r < NG; r++) {
+                    for (int r = 0; r < ng; r++) {
                         const int m = row0(r + 1) - row0(r);
                         if (!m) continue;
                         const auto R = get(r, pf.c[r].R + (size_t)n.l * pf.own * 3 * H, (u64)m * 3 * H * 4);

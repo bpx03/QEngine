@@ -269,7 +269,7 @@ def check(d, full, out=print):
             out(f"If you have the original expert files already: {PROG} assemble {q} --from <their directory>")
     elif not extra:
         out(f"\n{n} of {n} files ok ({'every byte' if full else 'sizes, first and last MiB; --full reads every byte'}). "
-            f"Start: server/run.sh 8080 --model {shlex.quote(os.path.abspath(md))}")
+            f"Start: server/run.sh --port 8080 --model {shlex.quote(os.path.abspath(md))}")
     return not wrong and not extra
 
 

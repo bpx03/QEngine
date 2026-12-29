@@ -4,21 +4,14 @@ struct Engine::Impl::Taps {
     static constexpr int N = 5, at[N] = {0, 10, 19, 29, 39};
     float* R = nullptr;                // card 0: [N][RREC]
     int* ids = nullptr;                // card 0: [blocks][TOPK]
-    float* logits[NG] = {};            // pinned, the rows of each card's part of the head
+    float* logits[MAXCARDS] = {};            // pinned, the rows of each card's part of the head
 };
-// exact bf16 logits of all rows, without the common norm factor
-template <int = 0> __global__ void k_tap_logits(const char* head, const bf16* x, float* out, int rows) {
-    const int lane = threadIdx.x & 31, r = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-    if (r >= rows) return;
-    const float s = dot_bf(head + (size_t)r * H * 2, x, lane);
-    if (lane == 0) out[r] = s;
-}
 void Engine::Impl::tap_init() {
     MCHECK(cfg.seqs == 1, "--taps runs one row");
     taps.reset(new Taps);
     c[0].use();
     taps->R = c[0].mal<float>((u64)Taps::N * RREC, true), taps->ids = c[0].mal<int>(blocks.size() * TOPK, true);
-    for (int r = 0; r < NG; r++) CU(cudaHostAlloc((void**)&taps->logits[r], (size_t)VR[r] * 4, cudaHostAllocPortable | cudaHostAllocMapped));
+    for (int r = 0; r < ng; r++) CU(cudaHostAlloc((void**)&taps->logits[r], (size_t)sh.VR[r] * 4, cudaHostAllocPortable | cudaHostAllocMapped));
 }
 void Engine::Impl::tap_block(Card& k, int b) {   // captured after the launches of block b
     if (k.r) return;
@@ -29,6 +22,7 @@ void Engine::Impl::tap_block(Card& k, int b) {   // captured after the launches 
 // jobs: lines "NAME IDS_FILE GEN TEMPERATURE MIN_P SEED" (temperature 0: greedy). Writes to dir: NAME.tok (int32, prompt and
 // new tokens), NAME.R (fp32 [steps][5][3][H], the streams after the blocks Taps::at), NAME.ids (int32 [steps][blocks][10]).
 void Engine::dump_taps(const std::string& jobs, const std::string& dir) {
+    const Shape& sh = m->sh; const int ng = m->ng;
     Impl& e = *m;
     MCHECK(e.taps, "the engine was built without taps");
     std::ifstream f(jobs);
@@ -60,13 +54,13 @@ void Engine::dump_taps(const std::string& jobs, const std::string& dir) {
             if (t + 1 < np) continue;
             int next = token(0, (int)t);
             if (T > 0) {
-                for (Card& k : e.c) { k.use(); k_tap_logits<><<<(VR[k.r] + 3) / 4, 128, 0, k.s>>>(k.head.p, k.x1, e.taps->logits[k.r], VR[k.r]); }
+                for (Card& k : e.c) { k.use(); e.tap_logits(k, e.taps->logits[k.r]); }
                 e.sync_all();
                 double ss = 0, best = -1e30, sum = 0;
                 const float* s = out.data() + (size_t)(Impl::Taps::N - 1) * 3 * H;
                 for (int i = 0; i < H; i++) { double v = 0; for (int j = 0; j < 3; j++) v += (double)e.c[0].out.c[j] * s[j * H + i]; ss += v * v; }
                 const double scale = 1 / std::sqrt(ss / H + 1e-5) / T;
-                for (int r = 0, i = 0; r < NG; r++) for (int j = 0; j < VR[r]; j++, i++) p[i] = e.taps->logits[r][j] * scale, best = std::max(best, p[i]);
+                for (int r = 0, i = 0; r < ng; r++) for (int j = 0; j < sh.VR[r]; j++, i++) p[i] = e.taps->logits[r][j] * scale, best = std::max(best, p[i]);
                 for (double& x : p) { x = std::exp(x - best); if (x < min_p) x = 0; sum += x; }   // min_p: relative to the largest probability
                 double u = std::uniform_real_distribution<double>(0, sum)(rng);
                 for (int i = 0; i < VOCAB; i++) if (p[i] > 0) { next = i; if ((u -= p[i]) < 0) break; }

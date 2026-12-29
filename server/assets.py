@@ -3,7 +3,7 @@
 model_mtp_ft.safetensors and token_rank.bin are GitHub release assets of QEngine, not part of the RedHatAI
 checkpoint nor of the Docker image. Without them the engine runs the checkpoint's own MTP head over the full
 vocabulary (~8-9 % fewer accepted tokens). When the model dir lacks them (and no --mtp-file / QE_MTP_FILE is
-given), the missing ones are fetched from the latest release into ~/.cache/qengine/assets (the Docker volume
+given), the missing ones are fetched from the release v2.4.0 into ~/.cache/qengine/assets (the Docker volume
 qengine-cache), checked against the release's SHA256SUMS, renamed into place atomically and handed to the engine
 through QE_MTP_FILE / QE_TOKEN_RANK_FILE. The model dir is never written (Docker mounts it read-only). Valid cached
 files are reused without network. Any failure only logs a warning: the engine starts with the stock head.
@@ -19,7 +19,7 @@ import urllib.request
 
 from qe_env import env_int, env_str, fetch_open, set_env
 
-DEFAULT_URL = "https://github.com/bpx03/QEngine/releases/latest/download"
+DEFAULT_URL = "https://github.com/bpx03/QEngine/releases/download/v2.4.0"   # the release that carries them; not "latest": the later ones do not
 DEFAULT_DIR = "~/.cache/qengine/assets"
 MTP_FT = "model_mtp_ft.safetensors"
 TOKEN_RANK = "token_rank.bin"

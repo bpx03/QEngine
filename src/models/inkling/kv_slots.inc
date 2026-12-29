@@ -57,11 +57,12 @@
     template <class F>
     void pool_parts(F&& f) {   // f(device base, row bytes, head pitch bytes, heads)
         // [ink-tp-srv] a TP rank: its K / V heads [kv0, kv0 + nkv) (the drafter is replicated: all heads)
-        const size_t ho = (size_t)kv0A() * POOL * HD * 2;
         for (int a = 0; a < NAPP && nkvA(); a++)
             if (!A0[a].ring) {
-                f((uint8_t*)A0[a].K + ho, (size_t)HD * 2, (size_t)POOL * HD * 2, nkvA());
-                f((uint8_t*)A0[a].V + ho, (size_t)HD * 2, (size_t)POOL * HD * 2, nkvA());
+                const AppState& s = A0[a];   // (K0 / V0 / Sc0: the rank's first KV head)
+                f((uint8_t*)s.K0, (size_t)s.cb, s.plane(), nkvA());
+                f((uint8_t*)s.V0, (size_t)s.cb, s.plane(), nkvA());
+                if (s.scb) f(s.Sc0, (size_t)s.scb, (size_t)s.cap * s.scb, nkvA());   // [ink-kv-bits]
             }
         if (dr_on && dsko(1) == SKO_G) {
             f(DK[1], (size_t)HD, (size_t)dcap[1] * HD, NKV);

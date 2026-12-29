@@ -68,7 +68,7 @@ bool Engine::Impl::pool_leaves(bool all) {
             if (!all && f < VRAM_LOW) fprintf(stderr, "[glimmer] card %d: GLIMMER_POOL_GB leaves %.2f GB free behind the graphs, less than the %.2f that the engine keeps for other programs: the pool will give some back\n", k.dev, f / 1e9, VRAM_LOW / 1e9);
             continue;
         }
-        const double had = (double)k.vm.mapped_bytes(), least = ((double)cfg.slots * (WINDOW_LAYERS * KV_HEADS + (k.d.on ? D_LAYERS * k.d.nkv : 0)) + 34000. / PAGE_POS * k.nkv) * PAGE_B;
+        const double had = (double)k.vm.mapped_bytes(), least = ((double)cfg.slots * (kv_set.rings() + (k.d.on ? D_LAYERS * k.d.nkv : 0)) + 34000. / PAGE_POS * k.nkv) * PAGE_B;
         const size_t stays = pool_stays(least, had, std::ceil((aim - f) / k.vm.chunk) * k.vm.chunk, k.vm.chunk);
         if (stays >= had) continue;
         k.pool.resize((uint32_t)(stays / PAGE_B));

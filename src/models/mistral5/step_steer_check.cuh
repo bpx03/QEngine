@@ -3,6 +3,7 @@
 // stream's ret of every write: known in advance, for the steps and for the prefill. Vector 1 has a direction per block: added in the last block alone, it changes the streams by wc x scale x w and
 // nothing else. A row without a vector beside a steered one keeps its bits.
 bool Engine::check_steer(const std::vector<int>& ids) {
+    const int ng = m->ng;
     Impl& e = *m;
     const int nb = (int)e.blocks.size(), n = (int)ids.size() - 1;
     MCHECK(e.cfg.seqs == 2 && e.tab && e.pf && !e.cfg.mtp && n > 64 && e.cfg.steer.size() >= (size_t)4 * nb * H, "--check-steer: two sequences, a prefill, no drafter, two vectors");
@@ -43,8 +44,8 @@ bool Engine::check_steer(const std::vector<int>& ids) {
         double worst = 0, most = 0;
         int rows = 0;
         const int first = n - (ln.back().t0 + ln.back().T);
-        for (int r = 0; r < NG; r++) for (const PfLane& l : ln) {
-            const int a = Impl::Prefill::lo(l.T, r), z = Impl::Prefill::lo(l.T, r + 1);
+        for (int r = 0; r < ng; r++) for (const PfLane& l : ln) {
+            const int a = e.pf->lo(l.T, r), z = e.pf->lo(l.T, r + 1);
             std::vector<float> x((size_t)(z - a) * 3 * H);
             if (x.empty()) continue;
             e.c[r].use();
@@ -58,7 +59,7 @@ bool Engine::check_steer(const std::vector<int>& ids) {
         if (on) say(worst < 2e-4, "prefill, %d tokens: along the direction the streams differ from the embedding's part by %.1e of their length at most", rows, worst);
         else say(worst > 2e-3, "prefill without the vector: %.1e at most, so the test sees it", worst);
         trial({0});
-        for (int g = 0; g < NG; g++) {
+        for (int g = 0; g < ng; g++) {
             const Streams s = streams(g, 0);
             worst = 0;
             for (int k = 0; k < 3; k++) worst = std::max(worst, std::fabs(along(s[k].data()) - kept(k, nb) * emb(ids[n])) / norm(s[k].data()));
@@ -76,7 +77,7 @@ bool Engine::check_steer(const std::vector<int>& ids) {
     undo({1}), trial({0, 1});
     say(streams(0, 0) == a0 && streams(0, 1) == a1, "a row without a vector and a steered one in one step: as alone, bit for bit");
     bool eq = true;
-    for (int g = 1; g < NG; g++) eq &= streams(g, 0) == streams(0, 0) && streams(g, 1) == streams(0, 1);
+    for (int g = 1; g < ng; g++) eq &= streams(g, 0) == streams(0, 0) && streams(g, 1) == streams(0, 1);
     say(eq, "their streams are the same on all cards");
     undo({0, 1});
 
@@ -89,8 +90,8 @@ bool Engine::check_steer(const std::vector<int>& ids) {
             if (j) prefill_multi({{0, ids.data(), n, ids[n]}, {1, ids.data(), n, ids[n]}});
             else for (int q = 0; q < 2; q++) prefill_more(q, ids.data(), n, ids[n]);
             for (int q = 0; q < 2; q++) h[j][q] = state_words(e, q);
-            if (j) { trial({0, 1}); for (int q = 0; q < 2; q++) s[j][q] = streams(NG - 1, q); undo({0, 1}); }
-            else for (int q = 0; q < 2; q++) { trial({q}), s[j][q] = streams(NG - 1, 0), undo({q}); }
+            if (j) { trial({0, 1}); for (int q = 0; q < 2; q++) s[j][q] = streams(ng - 1, q); undo({0, 1}); }
+            else for (int q = 0; q < 2; q++) { trial({q}), s[j][q] = streams(ng - 1, 0), undo({q}); }
         }
         say(h[0][0] == h[1][0] && h[0][1] == h[1][1] && h[0][0] != h[0][1], "%s, one chunk: the states as alone, bit for bit, and not the same", what);
         say(s[0][0] == s[1][0] && s[0][1] == s[1][1] && s[0][0] != s[0][1], "%s, one step: the streams as alone, bit for bit, and not the same", what);

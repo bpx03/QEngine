@@ -41,7 +41,7 @@ this name:
 
 ```bash
 curl -L -o vectors/mistral5_refusal.gguf https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF/resolve/main/refusal-directions/NemoChonk-Nano-95B-A7B-Preview-refusal-direction.bin
-QE_STEER=vectors/mistral5_refusal.gguf server/run.sh 8080 --model /path/to/Mistral-5-Nano
+QE_STEER=vectors/mistral5_refusal.gguf server/run.sh --port 8080 --model /path/to/Mistral-5-Nano
 ```
 
 In Docker put both files into a folder and mount it at `/vectors`. The bytes are used as they are; the server checks the sha256 at start.

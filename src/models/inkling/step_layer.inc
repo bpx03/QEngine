@@ -7,6 +7,16 @@
         else layer_(l, p, T, hin, std::move(bs), msg, hout);
         if (pf_half >= 0 && pf_half < pfk - 1) CU(cudaEventRecord(pfEv[pf_half][app(l, p)], st));
     }
+    // [ink-kv-bits] the decode attention over packed rows (merge lanes by the grid, as the BF16 launches)
+    void tb3_packed(const A_attn_tb& at, const AppState& s, dim3 g, bool one) {
+        kv_dispatch(kf, [&](auto F) {
+            using FT = decltype(F);
+            if constexpr (FT::PACKED) {
+                if (one) (g.y <= 128 ? k_attn_tb3_f<FT, true, 4> : k_attn_tb3_f<FT, true>)<<<g, 128, 0, st>>>(at, s.Sc);
+                else (g.y <= 128 ? k_attn_tb3_f<FT, false, 4> : k_attn_tb3_f<FT, false>)<<<g, 128, 0, st>>>(at, s.Sc);
+            }
+        });
+    }
     void layer_(int l, int p, int T, const float* hin, std::vector<const float*> bs, float* const* msg, float* hout) {
         Layer& y = L[l];
         const bool dec = T == 1 || vR;   // decode form (one step, or the verify rows with the one-step arithmetic)
@@ -145,7 +155,14 @@
                 qr.a.kv0 = sh.kv0;
                 qr.a.nkv = sh.nkv();
             }
-            if (qr.a.nq + qr.a.nkv) k_qkv1R<<<dim3(qr.a.nq + 2 * qr.a.nkv, vR), 128, 0, st>>>(qr);
+            if (qr.a.nq + qr.a.nkv) {
+                const dim3 gr(qr.a.nq + 2 * qr.a.nkv, vR);
+                if (s.scb) kv_dispatch(kf, [&](auto F) {   // [ink-kv-bits]
+                    using FT = decltype(F);
+                    if constexpr (FT::PACKED) k_qkv1R_f<FT><<<gr, 128, 0, st>>>(qr, s.Sc);
+                });
+                else k_qkv1R<<<gr, 128, 0, st>>>(qr);
+            }
         }
         else if (T == 1) {
             A_qkv1 q1{P, y.NP, y.offK, y.offV, y.full, y.qs, y.rs, y.kw, y.vw, s.kst, s.vst, s.K, s.V, s.cap, s.ring, dpos, Qf, Rf, Sf};
@@ -155,11 +172,17 @@
                 q1.kv0 = sh.kv0;
                 q1.nkv = sh.nkv();
             }
-            if (q1.nq + q1.nkv) go(k_qkv1, 0, dim3(q1.nq + 2 * q1.nkv), 128, q1);
+            if (q1.nq + q1.nkv) {
+                if (s.scb) kv_dispatch(kf, [&](auto F) {
+                    using FT = decltype(F);
+                    if constexpr (FT::PACKED) k_qkv1_f<FT><<<dim3(q1.nq + 2 * q1.nkv), 128, 0, st>>>(q1, s.Sc);
+                });
+                else go(k_qkv1, 0, dim3(q1.nq + 2 * q1.nkv), 128, q1);
+            }
         }
         else {
             if (!pqfuse(y, T) && (tps ? sh.nq() : NQ))   // [ink-pf-qfuse]; [ink-tp-pf] the rank's q heads
-                k_qpost<<<dim3(T, tps ? sh.nq() : NQ), 128, 0, st>>>(P, pcP(T, y) ? y.NPr : y.NP, y.qs, y.rs, y.full, dpos, Qf, Rf, Sf, tps ? sh.q0 : 0,
+                (s.scb ? k_qpost_rot : k_qpost)<<<dim3(T, tps ? sh.nq() : NQ), 128, 0, st>>>(P, pcP(T, y) ? y.NPr : y.NP, y.qs, y.rs, y.full, dpos, Qf, Rf, Sf, tps ? sh.q0 : 0,
                                                                    pcP(T, y) ? y.dq : 0, pcP(T, y) ? y.dr : 0, pcP(T, y) ? y.ds : 0);
             if (!kv_skip) kv_rows(y, s, T);
         }
@@ -211,12 +234,14 @@
                     at.projT = y.projT;
                     at.tbo = RT_TB + 4 * MROW * (y.full ? 1 : 0);
                     const int ny = S.ny;
-                    if (S.one) go(ny <= 128 && ab != 129 ? k_attn_tb3<true, 4> : k_attn_tb3<true>, 0, dim3(nkvA(), ny, vR), 128, at);   // A/B 129: 9-lane merge
+                    if (s.scb) tb3_packed(at, s, dim3(nkvA(), ny, S.one ? vR : S.nz), S.one);   // [ink-kv-bits]
+                    else if (S.one) go(ny <= 128 && ab != 129 ? k_attn_tb3<true, 4> : k_attn_tb3<true>, 0, dim3(nkvA(), ny, vR), 128, at);   // A/B 129: 9-lane merge
                     else go(ny <= 128 && ab != 129 ? k_attn_tb3<false, 4> : k_attn_tb3<false>, 0, dim3(nkvA(), ny, S.nz), 128, at);
                 }
             }
         } else {
             const int ns = attn_splits(T, !y.full);
+            ICHECK(!s.scb || T == 1 || (pfx && pfat), "packed K / V rows need the tensor-core prefill attention");   // [ink-kv-bits] (kv_form_init)
             ICHECK(!tps || ((T == 1 || pfx) && (ab == 0 || ab == 80)), "TP: attention form (T %d, A/B %d)", T, ab);
             if (tps && !sh.nkv()) {   // [ink-tp-dec1] a rank without attention heads
             } else if (T == 1 && ab != 15 && ab != 1 && tbOn(pos, !y.full)) {   // [ink-attn-tb] (A/B 80 / short: k_attn_tc below)
@@ -227,7 +252,8 @@
                 if (ab == 125) go(k_attn_tb<true>, 0, dim3(NKV, 2 * splits1(pos, !y.full) + 3, 1), 128, at);   // A/B 125: old kernel
                 else {
                     const int ny = tbY(splits1(pos, !y.full), at.C, !y.full);
-                    go(ny <= 128 && ab != 129 ? k_attn_tb3<true, 4> : k_attn_tb3<true>, 0, dim3(nkvA(), ny, 1), 128, at);
+                    if (s.scb) tb3_packed(at, s, dim3(nkvA(), ny, 1), true);
+                    else go(ny <= 128 && ab != 129 ? k_attn_tb3<true, 4> : k_attn_tb3<true>, 0, dim3(nkvA(), ny, 1), 128, at);
                 }
             } else if (T == 1 && ab != 15 && ab != 1) {   // tensor-core decode attention (A/B 15: the CUDA-core kernel)
                 A_attn_tc at{Qf, Rf, y.proj, s.K, s.V, s.cap, s.ring, !y.full, dpos, PM, PL, PA, ACNT + NQ, Sf, P, AO, nullptr, ab != 22, 0, {}, y.projT};

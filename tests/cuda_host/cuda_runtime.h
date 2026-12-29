@@ -378,6 +378,27 @@ inline void mma0(uint32_t (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t
 inline void mma(uint32_t (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) { mma_host<int8_t>(c, a, b0, b1, {c[0], c[1], c[2], c[3]}); }
 inline void mma_u8_0(uint32_t (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, const uint4& m) { mma_host<uint8_t>(c, a, b0, b1, {m.x, m.y, m.z, m.w}); }
 inline void mma_u8(uint32_t (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) { mma_host<uint8_t>(c, a, b0, b1, {c[0], c[1], c[2], c[3]}); }
+// m16n8k16, fp16 x fp16 -> fp32: rows of a [16][16], columns of b [8][16]; lane 4 g + t holds rows g, g + 8 and the values 2 t, 2 t + 1 of both halves. The order of a card's sum is not
+// documented: here ascending, in fp64, rounded once
+ONHOST_RAW inline void mma_h(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    uint32_t in[10] = {a[0], a[1], a[2], a[3], b0, b1}, out[4];
+    memcpy(in + 6, c, 16);
+    onhost::meet(in, 10, out, 4, [](auto& x) {
+        static thread_local float ra[16][16], cb[8][16];
+        for (int l = 0; l < 32; l++) for (int e = 0; e < 2; e++) {
+            const int g = l >> 2, k = (l & 3) * 2 + e, s = 16 * e;
+            for (int h = 0; h < 2; h++) for (int r = 0; r < 2; r++) ra[g + 8 * r][k + 8 * h] = __half2float({(uint16_t)(x.in[l][2 * h + r] >> s)});
+            for (int h = 0; h < 2; h++) cb[g][k + 8 * h] = __half2float({(uint16_t)(x.in[l][4 + h] >> s)});
+        }
+        for (int l = 0; l < 32; l++) for (int i = 0; i < 4; i++) {
+            const int row = (l >> 2) + 8 * (i >> 1), col = (l & 3) * 2 + (i & 1);
+            double z = __uint_as_float(x.in[l][6 + i]);
+            for (int k = 0; k < 16; k++) z += (double)ra[row][k] * cb[col][k];
+            x.out[l][i] = __float_as_uint((float)z);
+        }
+    });
+    memcpy(c, out, 16);
+}
 inline __half2 h2ex2(__half2 x) { return __floats2half2_rn(exp2f(__half2float(x.x)), exp2f(__half2float(x.y))); }
 inline float ex2(float x) { return exp2f(x); }
 inline uint4 lds4(unsigned s) { return *reinterpret_cast<const uint4*>(sm + s); }

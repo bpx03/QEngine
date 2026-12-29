@@ -47,7 +47,7 @@ typedef unsigned long long u64;
 constexpr int EOS = 2;
 constexpr double UNPIN_IDLE_S = 30;   // K/V in host RAM: seconds of an idle server before its pinned host rows go back to the system (pinned again as the pool fills)
 constexpr size_t COPY_PART = 16;      // pages of a copy to the archive (3 cards: 0.29 GB, 5 to 25 ms) between two looks for a request that waits for a copy back
-constexpr int PAUSE_MS = ng_pick(0, 0, 350, 0);   // (one card, review M6, measured 12-23 with a writer and a prompt of 8K beside it: no limit: one gap of 1.43 s, the prompt in 1.45 s; least chunk 4,096: two gaps up to 1.16 s, 2.35 s; 1,024: seven gaps up to 0.77 s, 4.85 s. No limit stops a writer least in all: 0 stays) M5_PAUSE_MS: ms that a prompt chunk lasts at most while a reply is written; 0: no limit. Only 3 cards were measured: 8,192 rows take 0.35 s behind
+constexpr int pause_def(int ng) { return ng == 3 ? 350 : 0; }   // (one card, review M6, measured 12-23 with a writer and a prompt of 8K beside it: no limit: one gap of 1.43 s, the prompt in 1.45 s; least chunk 4,096: two gaps up to 1.16 s, 2.35 s; 1,024: seven gaps up to 0.77 s, 4.85 s. No limit stops a writer least in all: 0 stays) M5_PAUSE_MS: ms that a prompt chunk lasts at most while a reply is written; 0: no limit. Only 3 cards were measured: 8,192 rows take 0.35 s behind
                                        // no history and 0.53 s behind 600K positions, 5,300 rows 0.35 s; prompts beside a writer take 0.1 to 2.6 % longer. The limit is never set under BUSY_ROWS rows, so a shorter one than their time is not kept [m5-chunk-pause]
 constexpr int HOST_NOW = 32;           // K/V in host RAM: up to so many pages that are not pinned yet (two slabs, 60 ms) a start beside others pins itself: the copier may have copies to make first
 constexpr double HOST_WAIT_S = 5;      // K/V in host RAM: so long a start beside others waits for the copier to pin the memory of its pages; then it pins the rest itself, in one call
@@ -59,7 +59,7 @@ constexpr int BUSY_ROWS = 4096;        // rows of a prompt call at least while r
                                        // the replies as much time afterwards (--prefill-share), so they lose no tokens on average
 constexpr int FEED = 24;               // so many new prompt tokens or fewer go in as rows of steps, up to 8 each, not as a chunk (Handle::by_steps)
 constexpr int OWN_ENTRY = 2048;         // a prompt with so many new tokens is found in the archive as soon as it is in, not only when its reply is done (Handle::keep)
-constexpr int SIDE_ROWS = 2 * KVPG;    // a conversation takes its pages back from one that branched off it and has no more rows of its own than this (Handle::warm_for)
+constexpr int SIDE_PAGES = 2;             // a conversation takes its pages back from one that branched off it and has no more rows of its own than so many pages hold (Handle::warm_for)
 constexpr int MASKW = VOCAB / 32, IO = 32, OUTMAX = 64;
 
 struct Handle;
@@ -120,6 +120,7 @@ struct Warm {
 struct Handle {
     std::unique_ptr<Engine> e;
     Config cfg;
+    Shape sh{};                        // of the start's number of cards: positions of a page (KVPG), pages of a state (SPG)
     std::deque<Slot> s;
     std::vector<qsteer::SteerSpec> steer; int steer_def = -1; std::string steer_info;   // the steering vectors, the server's default (-1: none), qe_steer_info
     qsteer::SteerSel steer_next;       // qe_set_steering_ex: of the next start and of qe_probe_cached
@@ -199,7 +200,7 @@ struct Handle {
     bool alone(const Slot* but) const; // no other slot has a request
     // rows of a prompt call for the server's budget: at least BUSY_ROWS unless a running reply is in lockstep; while a reply is written no more than take pause_ms (v: the prompts of the call); 0: all
     int rows_for(int budget, const std::vector<Slot*>& v) const;
-    int pause_ms = PAUSE_MS, fit_rows = 0, fit_pos = 0;   // Slot::fit of the last chunk that was measured, of any prompt, and the history behind it (on the worker)
+    int pause_ms = 0, fit_rows = 0, fit_pos = 0;   // Slot::fit of the last chunk that was measured, of any prompt, and the history behind it (on the worker)
     int fit_at_history(int pos) const;   // rows that would fit behind `pos` positions, by that chunk
     void chunk_took(const std::vector<Slot*>& v, int rows, double ms);   // a chunk of these prompts, in now (on the worker)
     bool prompt(Slot& s, int budget);  // the next chunk of its prompt; true: all rows but the last token's are in, or it failed

@@ -6,6 +6,7 @@
 //   tags     a full pass 256 passes after the last one does not take the words of that one for new
 //   NaN      in the streams of a pass: gone after a reset
 bool Engine::check_batch(const std::vector<std::vector<int>>& ids) {
+    const Shape& sh = m->sh; const int ng = m->ng;
     Impl& e = *m;
     const int S = e.cfg.seqs, N = 60, D = e.cfg.mtp;
     MCHECK(S >= 3 && D && e.pf && (int)ids.size() == S, "--check-batch: three prompts, --mtp and a prefill");
@@ -16,7 +17,7 @@ bool Engine::check_batch(const std::vector<std::vector<int>>& ids) {
         for (Card& k : e.c) {
             k.use();
             for (const Layer& l : k.L) if (l.S) {
-                CU(cudaMemset(e.gdp_state(k, l, s), 0, SBYTES + RBYTES));
+                CU(cudaMemset(e.gdp_state(k, l, s), 0, sh.SBYTES + sh.RBYTES));
             }
             CU(cudaDeviceSynchronize());
         }
@@ -124,11 +125,11 @@ bool Engine::check_batch(const std::vector<std::vector<int>>& ids) {
         e.sync_all();
         const double t1 = now_s();
         int old = 0, words = 0;
-        for (Card& d : e.mb) for (int idx : {2, 3}) for (int g = 0; g < NG; g++) if (g != d.r) {
+        for (Card& d : e.mb) for (int idx : {2, 3}) for (int g = 0; g < ng; g++) if (g != d.r) {
             unsigned cnt;
             memcpy(&cnt, c.get(d, e.cnt(d), 4).data(), 4);
-            const auto v = c.get(d, d.recv + (size_t)(idx % NSL * NG + g) * ARW * 16, ARW * 16);
-            for (int w = 0; w < Hc::NW; w++) { unsigned z; memcpy(&z, v.data() + w * 16 + 12, 4), words++, old += z >> 24 == ar_tag(cnt + 1, idx); }
+            const auto v = c.get(d, d.recv + (size_t)(idx % NSL * ng + g) * ARW * 16, ARW * 16);
+            for (int w = 0; w < HCW; w++) { unsigned z; memcpy(&z, v.data() + w * 16 + 12, 4), words++, old += z >> 24 == ar_tag(cnt + 1, idx); }
         }
         c.verdict("old words with the tag of the next full pass", !old, std::to_string(old) + " of " + std::to_string(words));
         const std::vector<BatchRow> y(std::min(S, 8), x[0]);

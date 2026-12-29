@@ -1,4 +1,4 @@
-// Sparse MQA, split K/V cache: the scan of the index on tensor cores and the selection by a cutoff that the cards agree on. Piece of kernels.cuh.
+// Sparse MQA, split K/V cache: the scan of the index on tensor cores and the selection by a cutoff that the cards agree on. Piece of engine_cards.cuh.
 //   IndexPut: the index keys of the step's rows into memory, before the scan: it reads every key from there. ScanT: one walk over a conversation's keys for all its rows in the step.
 //   SelectG: histograms of the cards' scores are added up over the cards, round by round, until the last row taken is known; every card then lists its own rows of the selection. The scan
 //   counts and sends the first round, in bins around the cutoff of the conversation's last step (SgP::hint): that only makes rounds fewer, never another selection.
@@ -12,7 +12,7 @@ template <int SP> struct IndexPut {                        // one block, its fir
         const int t = threadIdx.x, pos = (int)p.ctl->pos[row];
         if (t >= 32 || at_turn<SP>(pos) != p.turn) return;
         const int pl = at_place<SP>(pos);
-        char* ix = p.ik + (size_t)at_row<SP>(p.pg, (int)p.ctl->seq[row], pl & ~3, p.pg.ix) * KvF<false>::ixb;
+        char* ix = p.ik + (size_t)at_row<SP>(p.pg, (int)p.ctl->seq[row], pl & ~3, p.pg.ix) * KvI::ixb;
         float v[4];
         const float s = index_key<32, 4>(p.db + row * DBS, p.iw, p.ib, t * 4, 1, v), is = s > 0.f ? 1.f / s : 0.f;
         *(unsigned*)(ix + (pl & 3) * 128 + t * 4) = enc8(v[0] * is) | enc8(v[1] * is) << 8 | enc8(v[2] * is) << 16 | enc8(v[3] * is) << 24;
@@ -85,7 +85,7 @@ template <int SP, int RM> struct ScanT {
             while (r0 < p.nr && i >= at + n) { at += n, r0 += m; if (r0 < p.nr) m = rows(r0), n = units(r0, m), seq = (int)p.ctl->seq[r0]; }
             if (r0 >= p.nr) break;
             const int pl = (i - at) * 16;
-            const char* tp = p.k + (size_t)at_row<SP>(p.pg, seq, pl, p.pg.ix) * KvF<false>::ixb;
+            const char* tp = p.k + (size_t)at_row<SP>(p.pg, seq, pl, p.pg.ix) * KvI::ixb;
             unsigned a[16][2];
             float sc[2];
 #pragma unroll

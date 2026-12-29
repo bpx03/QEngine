@@ -1,10 +1,10 @@
-// Sparse MQA over a chunk as dense masked attention. Piece of kernels.cuh.
+// Sparse MQA over a chunk as dense masked attention. Piece of kernels_base.cuh.
 // The selected rows of a token are a bit mask over all cached rows (attention_select.cuh); the attention goes over every row with the mask applied
 // to the logits. All 16 heads share K and V (one KV head), so a block streams them once for eight (16 tokens, head) items.
 // K, V and index keys are expanded from the cache to fp16 operand layout once per layer and lane (exact for FP8 values). Tokens of long histories: attention_history.cuh.
 
 // inputs of the MQA GEMMs from the bf16 read: block FP8 of x, and LayerNorm(x) for the index query, both in fragment layout
-__global__ void k_pf_mqa_in(const bf16* x, const bf16* w, const bf16* b, int fq, bf16* xq, bf16* xi) {   // 384 threads, a block per row
+template <int = 0> __global__ void k_pf_mqa_in(const bf16* x, const bf16* w, const bf16* b, int fq, bf16* xq, bf16* xi) {   // 384 threads, a block per row
     __shared__ float2 q[12];
     const size_t n = blockIdx.x;
     const int t = threadIdx.x;
@@ -32,31 +32,41 @@ __global__ void k_pf_mqa_in(const bf16* x, const bf16* w, const bf16* b, int fq,
 // split cache: the rows of every card, by turn (kv_split.h): this card's cache, and copies of the peers' ones. A row goes to its place in both; 0: nobody here reads it
 // its own cache lies in pages, the copies in one piece each. own: the turn of this card (a copied cache: 0)
 // K/V in host memory: ko: this card's rows too have a copy, in one piece, for whoever reads them during the chunk, and new rows go only there; inv: the map of the layer's row cache (KvC): rows written leave it
-struct PfPieces { char *kv[NG], *ik[NG]; Pages pg; int seq, own; char* ko = nullptr; int* inv = nullptr; };
+template <int N> struct PfPiecesOf { char *kv[N], *ik[N]; Pages pg; int seq, own; char* ko = nullptr; int* inv = nullptr; };
+struct PfPieces : PfPiecesOf<MAXCARDS> {
+    template <int N> PfPiecesOf<N> of() const {           // for the kernels of N cards
+        PfPiecesOf<N> q;
+        for (int t = 0; t < N; t++) q.kv[t] = kv[t], q.ik[t] = ik[t];
+        q.pg = pg, q.seq = seq, q.own = own, q.ko = ko, q.inv = inv;
+        return q;
+    }
+};
 struct PfKvP { const float *y, *db; const bf16 *iw, *ib; int nh, ldy, pos, part; };   // part: 1 index key, 2 K and V; y: rows q, k, v
-template <bool RAW, int SP = 0> __global__ void k_pf_kv(const PfKvP p, const PfPieces s_) {   // KvPut for a block per token, 160 threads: K halves, V halves, index key
-    const int n = blockIdx.x, lane = threadIdx.x & 31, u = threadIdx.x >> 5, at = p.pos + n, pos = SP ? at_place<SP>(at) : at;
-    const int turn = SP ? at_turn<SP>(at) : 0;
+template <int C, int F, int SP> __global__ void k_pf_kv(const PfKvP p, const PfPiecesOf<C> s_) {   // KvPut for a block per token, 160 threads: K halves, V halves, index key
+    const int n = blockIdx.x, lane = threadIdx.x & 31, u = threadIdx.x >> 5, at = p.pos + n, pos = SP ? at_place<C, SP>(at) : at;
+    const int turn = SP ? at_turn<C, SP>(at) : 0;
+    constexpr bool RAW = KvF<F>::RAW, K4 = KvF<F>::K4;
     char *kv = s_.kv[turn], *ix = s_.ik[turn];
     float v[4], s;
     if (u < 4 ? !(p.part & 2) : !(p.part & 1)) return;
     if (SP && !(u < 4 ? kv : ix)) return;
     const bool mine = turn == s_.own;
     const bool out = mine && s_.ko;                      // the row goes to its copy in VRAM, a copy engine takes it to host memory (Prefill::kv_out): written from here, over a link full of exchanges, a lane took 0.7 ms
-    kv = out ? s_.ko + (size_t)pos * KvF<RAW>::kvb : kv + (size_t)(mine ? at_row<SP>(s_.pg, s_.seq, pos, s_.pg.kv) : pos) * KvF<RAW>::kvb, ix +=(size_t)(mine ? at_row<SP>(s_.pg, s_.seq, pos & ~3, s_.pg.ix) : pos & ~3) * KvF<RAW>::ixb;
-    if (mine && s_.inv && u == 0 && lane == 0) s_.inv[at_row<SP>(s_.pg, s_.seq, pos, s_.pg.kv)] = -1;
+    kv = out ? s_.ko + (size_t)pos * KvF<F>::kvb : kv + (size_t)(mine ? at_row<C, SP>(s_.pg, s_.seq, pos, s_.pg.kv) : pos) * KvF<F>::kvb, ix +=(size_t)(mine ? at_row<C, SP>(s_.pg, s_.seq, pos & ~3, s_.pg.ix) : pos & ~3) * KvI::ixb;
+    if (mine && s_.inv && u == 0 && lane == 0) s_.inv[at_row<C, SP>(s_.pg, s_.seq, pos, s_.pg.kv)] = -1;
     if (u < 4) {
         float m = 0.f;
 #pragma unroll
         for (int i = 0; i < 4; i++) v[i] = p.y[(size_t)n * p.ldy + p.nh * 256 + u * 128 + lane * 4 + i], m = fmaxf(m, fabsf(v[i]));
-        s = RAW ? 1.f : fp8_scale(wmax(m));
-    } else s = index_key<32, 4>(p.db + (size_t)n * 132, p.iw, p.ib, lane * 4, !RAW, v);
-    if (RAW) {
-        bf16* o = (u < 4 ? (bf16*)kv + u * 128 : (bf16*)ix + (pos & 3) * 128) + lane * 4;
+        if constexpr (K4) { k4_put(v, lane, u & 1, u >> 1, kv); return; }
+        if constexpr (RAW) {
+            bf16* o = (bf16*)kv + u * 128 + lane * 4;
 #pragma unroll
-        for (int i = 0; i < 4; i++) o[i] = f2b(v[i]);
-        return;
-    }
+            for (int i = 0; i < 4; i++) o[i] = f2b(v[i]);
+            return;
+        }
+        s = fp8_scale(wmax(m));
+    } else s = index_key<32, 4>(p.db + (size_t)n * 132, p.iw, p.ib, lane * 4, 1, v);
     const float is = s > 0.f ? 1.f / s : 0.f;
     const unsigned w = enc8(v[0] * is) | enc8(v[1] * is) << 8 | enc8(v[2] * is) << 16 | enc8(v[3] * is) << 24;
     *(unsigned*)((u < 4 ? kv + u * 128 : ix + (pos & 3) * 128) + lane * 4) = w;
@@ -79,13 +89,14 @@ DI void kvx_perm(unsigned* o, int at, const unsigned (&h)[8]) {   // 16 values f
 }
 // step > 1 (index keys): row r of the output is row pf_nth(r, step) of the cache, a sample in runs of 16
 HD constexpr int pf_nth(int r, int step) { return ((r >> 4) * step + (r >> 4) * 5 % step) * 16 + (r & 15); }
-template <bool RAW, int SP = 0> __global__ void k_pf_kvx(int n0, int n, __half* K, __half* V, __half* I, int part, const PfPieces s_, int step) {   // part: 1 index keys, 2 K and V; 256 threads
+template <int C, int F, int SP> __global__ void k_pf_kvx(int n0, int n, __half* K, __half* V, __half* I, int part, const PfPiecesOf<C> s_, int step) {   // part: 1 index keys, 2 K and V; 256 threads
+    constexpr bool RAW = KvF<F>::RAW, K4 = KvF<F>::K4;
     const int lane = threadIdx.x & 31, wn = gridDim.x * 8, end = part == 1 ? n : (n + 31) & ~31;
     for (int a = n0 + (blockIdx.x * 8 + (threadIdx.x >> 5)) * 4; a < end; a += wn * 4) {
-        const int ps = step > 1 ? pf_nth(a, step) : a, turn = SP ? at_turn<SP>(ps) : 0, ra = SP ? at_place<SP>(ps) : ps;
+        const int ps = step > 1 ? pf_nth(a, step) : a, turn = SP ? at_turn<C, SP>(ps) : 0, ra = SP ? at_place<C, SP>(ps) : ps;
         const bool mine = turn == s_.own;
-        const char* base = part == 1 ? s_.ik[turn] + (size_t)(mine ? at_row<SP>(s_.pg, s_.seq, ra, s_.pg.ix) : ra) * KvF<RAW>::ixb
-                         : mine && s_.ko ? s_.ko + (size_t)ra * KvF<RAW>::kvb : s_.kv[turn] + (size_t)(mine ? at_row<SP>(s_.pg, s_.seq, ra, s_.pg.kv) : ra) * KvF<RAW>::kvb;
+        const char* base = part == 1 ? s_.ik[turn] + (size_t)(mine ? at_row<C, SP>(s_.pg, s_.seq, ra, s_.pg.ix) : ra) * KvI::ixb
+                         : mine && s_.ko ? s_.ko + (size_t)ra * KvF<F>::kvb : s_.kv[turn] + (size_t)(mine ? at_row<C, SP>(s_.pg, s_.seq, ra, s_.pg.kv) : ra) * KvF<F>::kvb;
         for (int j = 0; j < (part == 1 ? 1 : 4); j++) {
             const int r = part == 1 ? a + lane / 8 : a + j, q = r - n0, at = (part == 1 ? lane % 8 : lane % 16) * 16, w = part == 1 ? 2 : lane / 16;   // w 0: K, 1: V, 2: index key
             unsigned h[8];
@@ -94,9 +105,18 @@ template <bool RAW, int SP = 0> __global__ void k_pf_kvx(int n0, int n, __half* 
 #pragma unroll
                 for (int k = 0; k < 8; k++) h[k] = 0u;
             } else {
-                const char* rp = base + j * KvF<RAW>::kvb;
+                const char* rp = base + j * KvF<F>::kvb;
                 float v[16];
-                if (RAW) {
+                if (K4 && w < 2) {                       // the 16 values lie in one group and in four neighbouring pieces
+                    const int g = at >> 5, sh = (g & 1) * 8;
+                    const float f = k4_value(((const unsigned*)(rp + K4_SC))[(g >> 2) * 2 + w] >> (g & 3) * 8);
+#pragma unroll
+                    for (int q4 = 0; q4 < 4; q4++) {
+                        const unsigned c = ((const unsigned*)(rp + w * 128))[k4_word(at + q4 * 4)] >> sh;
+#pragma unroll
+                        for (int k = 0; k < 4; k++) v[q4 * 4 + k] = (k4_16(c, k4_bit(k)) - 23.5f) * f;
+                    }
+                } else if (RAW && w < 2) {
 #pragma unroll
                     for (int m = 0; m < 2; m++) {
                         const uint4 z = ((const uint4*)rp)[lane * 2 + m];
@@ -153,7 +173,7 @@ DI void attn_out(const PfAttnP& p, float (&o)[32][4], float zA, float zB, int rA
     }
     if (nf != 0.f && rA < p.T) mark_bad(p.bad, p.where);
 }
-__global__ void __launch_bounds__(256) k_pf_attn(const __grid_constant__ PfAttnP p) {
+template <int = 0> __global__ void __launch_bounds__(256) k_pf_attn(const __grid_constant__ PfAttnP p) {
     extern __shared__ __align__(16) char sm[];           // 64 KB: two stages of K [32][256] and V [256][32]
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
     const int ng = (p.T + 15) / 16, item = blockIdx.x * 8 + warp, grp = ng - 1 - item / p.nh, h = item % p.nh, top = ng - 1 - (int)(blockIdx.x * 8) / p.nh;

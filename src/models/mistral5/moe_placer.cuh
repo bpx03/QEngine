@@ -220,7 +220,7 @@ struct Engine::Impl::Placer {
     }
 };
 void Engine::Impl::placer_start() {
-    if (!XTAB || !ng_pick(true, false, false, false) || !xrec || !xlayers || !env_int("M5_SWAP", SWAP_DEF)) return;
+    if (!sh.places || !xrec || !xlayers || !env_int("M5_SWAP", SWAP_DEF)) return;
     c[0].use();
     // (review H1: the layers' words exist only where the placer runs: with them and no placer the router's job would store "waits" and the w1 job would wait for a word that nobody writes)
     // The victims are slots whose halves keep a home (XS_COPY); the slots without one stay what the start put there (the most used experts). With too few of them there is nothing to exchange
@@ -242,7 +242,7 @@ void Engine::Impl::placer_start() {
     // [lane] the lane of a step: needs the pool and the host's access to the homes (M5_LANE), every half with a home (as the exchange), and a build with the fine grid
     if (lane_step_env()) {
         lane_pool();
-        if (xlane && xhost[0] && xlatr && xew && xh0 > 0) {   // (the grid is a constant of the one-card build: nothing to refuse; xh0 > 0: place 0 is a slot, which the list forms read for a lane use)
+        if (xlane && xhost[0] && xlatr && xew && xh0 > 0) {   // (the grid is a constant of the kernels for one card: nothing to refuse; xh0 > 0: place 0 is a slot, which the list forms read for a lane use)
             p.lane = sc.lane = xlane_step = true, sc.nums = false, sc.ring = 0;
             // No write-back of a half into a spare home while the lane runs (12-23, found on the server as one text of four that changed in two of three starts with few homes kept): the
             // PROCESSOR reads a home where it lies, at once, and no stream orders that read behind a copy into the home that is still on its way. The card's own reads are ordered by the stream

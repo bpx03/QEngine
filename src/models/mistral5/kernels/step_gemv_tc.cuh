@@ -1,4 +1,4 @@
-// GEMVs on tensor cores (weights in fragment order, kernels/format.cuh "Layouts"). Piece of kernels.cuh.
+// GEMVs on tensor cores (weights in fragment order, kernels/format.cuh "Layouts"). Piece of engine_cards.cuh.
 // Column j of the mma's n = 8 carries only block j of the input (the other columns are zero), so one accumulator keeps
 // the 8 partial sums of a row apart and each takes its own scale afterwards. A warp owns CH chunks of one tile (16
 // rows), NW warps share a tile and meet in shared memory.
@@ -83,14 +83,9 @@ template <int FMT, int CH, int NW, int EPI, int IN = IN_RAW, bool LATE = false> 
         if (LATE) {
             wait_count(p.wc, p.ctl, p.wn);
             PMARK(prof, 6);
-#if M5_NG == 4                                           // the row ends inside a chunk (WOG_NW): what lies behind it is of another layer, and a NaN times a weight of 0 is a NaN
+            constexpr bool PART = GOR % 256;             // (4 cards) the row ends inside a chunk (WOG_NW): what lies behind it is of another layer, and a NaN times a weight of 0 is a NaN
 #pragma unroll
-            for (int k = 0; k < 4; k++) cur.xr[k] = b0 + g < nb ? ((const unsigned*)xb)[((b0 + g) * 32) / 2 + q4 + 4 * k] : 0u;
-#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3
-            static_assert(GOR % 256 == 0);
-#pragma unroll
-            for (int k = 0; k < 4; k++) cur.xr[k] = ((const unsigned*)xb)[((b0 + g) * 32) / 2 + q4 + 4 * k];
-#endif
+            for (int k = 0; k < 4; k++) cur.xr[k] = !PART || b0 + g < nb ? ((const unsigned*)xb)[((b0 + g) * 32) / 2 + q4 + 4 * k] : 0u;
         }
         float hv[4] = {0.f, 0.f, 0.f, 0.f}, cv[4] = {0.f, 0.f, 0.f, 0.f};
         unsigned ring = 0;

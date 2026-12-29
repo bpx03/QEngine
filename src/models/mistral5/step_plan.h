@@ -23,6 +23,23 @@ inline int sm_blocks(int regs, int shared, int T, const SmLimits& s = {}) {
     return std::min({s.file / 32 / a / w, s.threads / (w * 32), s.shared / std::max(1, shared)});
 }
 
+// The blocks of a row's selection wait for each other, so a card has to hold all of them at once: one for every 4,096 rows that it selects among (its share of the positions). How many it holds follows from the
+// launches that carry a selection, which differ by the form of the K/V rows, the number of cards and the rows of a step: Engine::Impl::longest_context (step.cuh) goes through those that will run and leaves
+// here what the tightest one said
+struct SelProbe {
+    int holds = 1 << 30, most = 0; const char* name = "";   // blocks that the card holds at once in the tightest launch, its name; the most blocks that a launch asked for
+    bool fits = true;
+    void see(const char* n, int blocks, int h) { fits &= blocks <= h, most = std::max(most, blocks); if (h < holds) holds = h, name = n; }
+};
+constexpr int SEL_ROWS = 4096;                            // rows of a block of a selection
+// the longest context up to `asked` (whole steps of 4,096, at least one) for which fits() holds; fits: true up to some context and false from there on
+template <class F> int longest_that_fits(int asked, const F& fits) {
+    int lo = 1, hi = std::max(1, (asked + 4095) / 4096);
+    if (fits(hi * 4096)) return hi * 4096;
+    while (lo + 1 < hi) { const int m = (lo + hi) / 2; if (fits(m * 4096)) lo = m; else hi = m; }
+    return lo * 4096;
+}
+
 // Batches: the sizes of their steps and passes. size_for: index of the smallest one that holds n rows
 constexpr int SIZES[] = {1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32}, NSIZES = sizeof SIZES / 4;
 inline int size_for(int n) { int i = 0; while (i + 1 < NSIZES && SIZES[i] < n) i++; return i; }

@@ -104,9 +104,10 @@ public:
     int pages_free() const;                                  // global pages (both K/V heads) that could be taken now
     int pages_of_rings() const;                             // what the rings of a slot cost, in global pages
     void copy_window(int from, int to, int pos);             // the last 2,048 positions before pos of all rings, on the card
-    // Host copies, on a stream of their own behind the steps launched so far. A window: the last 2,048 positions before `pos` of all rings, WIN_UNITS
+    // Host copies, on a stream of their own behind the steps launched so far. A window: the last 2,048 positions before `pos` of all rings, win_units()
     // units; a global page: PAGE_UNITS. Units are UNIT_B bytes of pinned memory (host_unit). The rings may move on by 2,048 positions meanwhile
-    static constexpr int WIN_UNITS = 118, PAGE_UNITS = 4;
+    static constexpr int SLAB_UNITS = 118, PAGE_UNITS = 4;   // of a slab: a window in the default format of the K/V cache
+    static int win_units();                                  // of a window: 118, GLIMMER_KV=16: 192, 4: 88
     static constexpr size_t UNIT_B = 33 * 17024, UNIT_AT = (UNIT_B + 4095) / 4096 * 4096;   // bytes of a unit; from one to the next in a slab: whole pages, pinned in pieces
     void save_window(int slot, int pos, const std::vector<char*>& units);
     void load_window(int slot, int pos, const std::vector<char*>& units);
@@ -117,7 +118,7 @@ public:
     int memory_short();                                      // free global pages that memory_give would need to give such a program its memory, 0: nobody is short
     double memory_give(int spare);                           // shrinks the pool by free pages, but for so many global ones; those in use move; bytes
     double memory_take();                                    // grows it again, up to its size at the start, once memory has been free for a while; bytes
-    char* host_slab(bool aside);                             // pinned memory for WIN_UNITS units, null: refused. Any thread; aside: while another one launches steps, which must not wait (memory_slab.h)
+    char* host_slab(bool aside);                             // pinned memory for SLAB_UNITS units, null: refused. Any thread; aside: while another one launches steps, which must not wait (memory_slab.h)
     void host_free(char* slab);
     double host_most() const;                                // bytes of host memory that may be pinned in all (Windows; elsewhere: no such limit)
     long long pool_positions() const;                        // of all conversations together

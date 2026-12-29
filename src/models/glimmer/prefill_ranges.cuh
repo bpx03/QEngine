@@ -57,8 +57,8 @@ std::vector<Order::Use> Engine::Impl::kv_uses(const Card& c, int l, const Step& 
         for (int w = 1; w >= (read ? 0 : 1); w--) {
             const int t0 = (w ? a : is_global(l) ? 0 : std::max(0, a - WINDOW + 1)) / KT, t1 = (b - 1) / KT + 1;
             for (int t = t0; t < t1; t++) {
-                if (!is_global(l)) for (int h = 0; h < KV_HEADS; h++) u.push_back({c.att.pool + s.ring[kind_index(l) * KV_HEADS + h] * PAGE_B + (size_t)(t % RING_TILES) * T8_B, T8_B, w == 1});
-                else for (int h = c.kv0; h < c.kv0 + c.nkv; h++) u.push_back({c.att.pool + s.pages[h][t / PAGE_TILES] * PAGE_B + ((size_t)kind_index(l) * PAGE_TILES + t % PAGE_TILES) * T4_B, T4_B, w == 1});
+                if (!is_global(l)) for (int h = 0; h < KV_HEADS; h++) { const KvForm& f = kv_set.win(); const int r = kind_index(l) * KV_HEADS + h; u.push_back({c.att.pool + s.ring[ring_page(f, r, t)] * PAGE_B + ring_byte(f, r, t), (size_t)f.tile_b, w == 1}); }
+                else for (int h = c.kv0; h < c.kv0 + c.nkv; h++) u.push_back({c.att.pool + s.pages[h][t / PAGE_TILES] * PAGE_B + ((size_t)kind_index(l) * PAGE_TILES + t % PAGE_TILES) * kv_set.glob().tile_b, (size_t)kv_set.glob().tile_b, w == 1});
             }
         }
     }
@@ -159,7 +159,8 @@ std::vector<Range> Engine::Impl::cut_ranges(const Step& st, const std::vector<in
 void Engine::Impl::sync_window(int slot, int pos, std::vector<cudaEvent_t>& arrived) {
     const int from = std::max(synced[slot], pos - WINDOW + 1);
     if (from >= pos) return;
-    const int t0 = from / KT, n = (pos + KT - 1) / KT - t0, a = t0 % RING_TILES, first = std::min(n, RING_TILES - a);
+    const int t0 = from / KT, n = (pos + KT - 1) / KT - t0;
+    const KvForm& f = kv_set.win();
     for (int r = 0; r < ng; r++) {
         Card& k = cards[r];
         if (!k.nkv) continue;
@@ -168,13 +169,13 @@ void Engine::Impl::sync_window(int slot, int pos, std::vector<cudaEvent_t>& arri
             Card& b = cards[g];
             if (g == r || !b.rings()) continue;
             for (int l = 0; l < WINDOW_LAYERS; l++) {
-                const uint32_t p = k.slots[slot].ring[l * KV_HEADS + k.kv0], q = b.slots[slot].ring[l * KV_HEADS + k.kv0];
-                auto go = [&](int tile, int m) {
-                    if (!m) return;
-                    if (order) note(k.xs, "window tiles to another card", {{k.att.pool + p * PAGE_B + (size_t)tile * T8_B, (size_t)m * T8_B, false}, {b.att.pool + q * PAGE_B + (size_t)tile * T8_B, (size_t)m * T8_B, true}});
-                    GL_CK(cudaMemcpyPeerAsync(b.att.pool + q * PAGE_B + (size_t)tile * T8_B, b.dev, k.att.pool + p * PAGE_B + (size_t)tile * T8_B, k.dev, (size_t)m * T8_B, k.xs));
-                };
-                go(a, first), go(0, n - first);
+                const int r = l * KV_HEADS + k.kv0;
+                ring_stretches(f, t0, n, [&](int t, int m) {
+                    const int i = ring_page(f, r, t);
+                    char *const from = k.att.pool + k.slots[slot].ring[i] * PAGE_B + ring_byte(f, r, t), *const to = b.att.pool + b.slots[slot].ring[i] * PAGE_B + ring_byte(f, r, t);
+                    if (order) note(k.xs, "window tiles to another card", {{from, (size_t)m * f.tile_b, false}, {to, (size_t)m * f.tile_b, true}});
+                    GL_CK(cudaMemcpyPeerAsync(to, b.dev, from, k.dev, (size_t)m * f.tile_b, k.xs));
+                });
             }
         }
         arrived.push_back(mark(k, k.xs));

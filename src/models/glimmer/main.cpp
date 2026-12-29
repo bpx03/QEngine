@@ -353,8 +353,7 @@ int main(int argc, char** argv) try {
             else if (moved) {
                 feed(0, 0, to, e.max_rows(), 0);
                 std::vector<char*> u;
-                char* p = e.host_slab(false);
-                for (int i = 0; i < Engine::WIN_UNITS; i++) u.push_back(p + i * Engine::UNIT_AT);
+                while ((int)u.size() < Engine::win_units()) { char* p = e.host_slab(false); for (int i = 0; i < Engine::SLAB_UNITS; i++) u.push_back(p + i * Engine::UNIT_AT); }
                 e.save_window(0, at, u);
                 if (!e.fork(0, 1, at) || !e.grow(1, n)) throw std::runtime_error("no room");
                 e.load_window(1, at, u);
@@ -516,14 +515,15 @@ int main(int argc, char** argv) try {
         std::vector<std::vector<int>> text[2];                // [reuse][conversation]: all tokens of the replies
         double ttft = 0, dec = 0;
         long long toks = 0, reusedn = 0, promptn = 0;
+        int fewest = group;                                   // conversations at once where the pool had no room for the whole group
         for (int reuse = 0; reuse < 2; reuse++) {
             Sessions s(e, c.slots, (size_t)8 << 30);
             std::vector<std::vector<int>> hist(N);
             text[reuse].assign(N, {});
             for (int i = 0; i < N; i++) hist[i].assign(ids.begin(), ids.begin() + sys), hist[i].insert(hist[i].end(), ids.begin() + 800 + 211 * i, ids.begin() + 800 + 211 * i + 900 + 300 * i);
             for (int t = 0; t < turns; t++)
-                for (int g0 = 0; g0 < N; g0 += reuse ? group : 1) {   // the conversations g0 .. g1 - 1 run at once
-                    const int g1 = std::min(N, g0 + (reuse ? group : 1));
+                for (int g0 = 0, g1; g0 < N; g0 = g1) {       // the conversations g0 .. g1 - 1 run at once
+                    g1 = std::min(N, g0 + (reuse ? group : 1));
                     if (!reuse) s.forget();
                     std::vector<int> slots(N), left(N, reply);
                     const double tg = now();
@@ -533,7 +533,8 @@ int main(int argc, char** argv) try {
                     for (int i = g0; i < g1; i++) {
                         const double t1 = now();
                         slots[i] = s.begin(hist[i].data(), (int)hist[i].size(), sys, {}, smp);
-                        if (slots[i] < 0) throw std::runtime_error("no slot");
+                        if (slots[i] < 0 && i > g0) { fewest = std::min(fewest, i - g0), g1 = i; break; }   // no room beside the others: it waits until they have ended, as in the server's queue
+                        if (slots[i] < 0) throw std::runtime_error("no room for a single conversation");
                         if (reuse) reusedn += s.reused(slots[i]), promptn += hist[i].size();
                         if (mix) continue;
                         if (s.prefill(slots[i], 1 << 30) != 1) throw std::runtime_error("pool full");
@@ -568,6 +569,7 @@ int main(int argc, char** argv) try {
             if (reuse) printf("slots opened %lld, brought back from host memory %lld, given up %lld; host memory %.2f GB\n", s.counters[0], s.counters[1], s.counters[2], s.host_used() / 1e9);
             s.forget();
         }
+        if (fewest < group) printf("the pool has no room for %d conversations at once: down to %d, the others waited\n", group, fewest);
         int bad = 0;
         for (int i = 0; i < N; i++) if (text[0][i] != text[1][i]) {
             size_t k = 0;

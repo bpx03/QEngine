@@ -24,7 +24,7 @@ void Engine::Impl::xtab_init(int nl, bool mtp, int slots, int copies, int spare,
     const int n = nl * NEXP * 2;
     slots = std::min(slots, n), copies = std::min(copies, slots);
     int gap = 0;
-    for (int r = 0; r < NG; r++) {
+    for (int r = 0; r < ng; r++) {
         const u64 pb = xplace_bytes(r), ch = 2ull << 20, top = ((u64)slots * pb + ch - 1) / ch * ch;
         gap = std::max(gap, (int)((top + pb - 1) / pb) - slots);
     }
@@ -37,9 +37,10 @@ void Engine::Impl::xtab_init(int nl, bool mtp, int slots, int copies, int spare,
     for (int i = n - 1; i >= 0 && nfree > 0; i--) if (xm.slot[ord[i]] >= 0 && xm.drop(ord[i])) nfree--;
     xm.take_changed();
 }
+static double later_need(const Config& c, int r);           // memory_need.cuh
 void Engine::Impl::xtab_load(Stager& sg, const Ckpt& ck, int r, const std::vector<XLater>& v) {
     Card& k = c[r];
-    const int Er = ER[r], Eb = Er / 32, nl = (int)v.size(), n = nl * NEXP * 2;
+    const int Er = sh.ER[r], Eb = Er / 32, nl = (int)v.size(), n = nl * NEXP * 2;
     const u64 PB = xplace_bytes(r);
     const bool mtp = nl && v.back().li < 0;
     int XPACK = 64;                                        // experts packed at once, as load_experts; as many as the staging buffer holds (one card: 32)
@@ -55,12 +56,22 @@ void Engine::Impl::xtab_load(Stager& sg, const Ckpt& ck, int r, const std::vecto
         // what comes behind the experts on the card (memory_one.h: buffers of the rows and of a prompt chunk, the pool for the context that was asked for, states, the reserve): the slots are the rest.
         // M5_COLD_KEEP_GB set: that many GiB and the reserve instead, as two cards keep them
         OneAsk ask;
-        ask.ctx = cfg.ctx, ask.seqs = cfg.seqs, ask.rows = cfg.rows, ask.chunk = cfg.chunk, ask.cache = cfg.kv_cache, ask.ram = cfg.kv_ram, ask.gdp8 = cfg.gdp8, ask.mtp = mtp, ask.spare = pool_spare(r), ask.shared = cfg.pool;
+        ask.ctx = cfg.ctx, ask.seqs = cfg.seqs, ask.rows = cfg.rows, ask.chunk = cfg.chunk, ask.cache = cfg.kv_cache, ask.ram = cfg.kv_ram, ask.kvb = kv_row_bytes(cfg.kv_form), ask.gdp8 = cfg.gdp8, ask.mtp = mtp, ask.spare = pool_spare(r, ng), ask.shared = cfg.pool, ask.later = later_need(cfg, r);
         const char* kg = env_str("M5_COLD_KEEP_GB");           // GiB a card keeps free after the experts; unset: one card what the context needs, two cards what context and pool need (about 2), or 4 with M5_KV or M5_COLD set
-        const double keep = kg && *kg ? atof(kg) * GIBF + pool_spare(r) * GIBF : one_after(ask) * GIBF, fixed = (low ? (double)nl * NEXP * (Er + LAT) : 0.) + (double)own_room(r) + 2. * XPACK * PB + (4 << 20);
+        double keep = kg && *kg ? atof(kg) * GIBF + pool_spare(r, ng) * GIBF : one_after(ask) * GIBF;
+        const double fixed = (low ? (double)nl * NEXP * (Er + LAT) : 0.) + (double)own_room(r) + 2. * XPACK * PB + (4 << 20);
         int slots = (int)std::clamp(((double)fr - keep - fixed) / (double)PB, 0., (double)n) & ~1;   // pairs: an expert's w1 and w2 side by side
+        const long long asked = cfg.pool >= 0 || (kg && *kg) ? 0 : cfg.ram_tokens > 0 ? cfg.ram_tokens : cfg.ram_gib > 0 ? (long long)(cfg.ram_gib * GIBF / one_host_row(ask.kvb)) : 0;   // M5_KV_RAM_TOKENS: the pool's room comes first
+        if (ask.tokens = asked; asked > 0 && one_more(ask, asked) > 0) {
+            const int all = slots;
+            const double host = pins.room - pins.taken - (double)(n - all + XSPARE_DEF) * PB - (double)VOCAB * H * 2 - (cfg.kv_ram ? (double)cfg.ctx * one_host_row(ask.kvb) : 0.) - (ONE_HOST_FREE + 0.0625) * GIBF;
+            ask.tokens = one_grant(ask, all, host / GIBF), keep = one_after(ask) * GIBF;
+            slots = std::min(all, (int)std::clamp(((double)fr - keep - fixed) / (double)PB, 0., (double)n) & ~1);
+            fprintf(stderr, "mistral5: one card: a K/V pool of %lld tokens was asked for (M5_KV_RAM_TOKENS)%s: %.2f GiB of the card more for its rows, %d slots for halves of routed experts fewer (%d instead of %d, about %.0f %% of the experts instead of %.0f %%)\n", asked,
+                    ask.tokens < asked ? (", " + std::to_string(ask.tokens) + " are kept room for, as the experts need the rest of the card and of the host RAM").c_str() : "", one_more(ask, ask.tokens), all - slots, slots, all, 100. * slots / n, 100. * all / n);
+        }
         fprintf(stderr, "mistral5: one card: %.2f GiB free behind the other tensors; %.2f GiB are kept for what follows (context %d, %d conversations%s, K/V rows %s, steps of %d rows, prompt chunks of %d, %.2f GiB reserve): %d slots for halves of routed experts\n",
-                fr / GIBF, keep / GIBF, cfg.ctx, cfg.seqs, cfg.pool ? " on one pool" : " with a context each", cfg.kv_ram ? "in host RAM" : "on the card", cfg.rows, cfg.chunk, pool_spare(r), slots);
+                fr / GIBF, keep / GIBF, cfg.ctx, cfg.seqs, cfg.pool ? " on one pool" : " with a context each", cfg.kv_ram ? "in host RAM" : "on the card", cfg.rows, cfg.chunk, pool_spare(r, ng), slots);
         if (const int s = env_int("M5_XSLOTS", -1); s >= 0) slots = std::min(s, n) & ~1;   // test: so many slots (in pairs: an odd number would split an expert)
         // Slots that keep a home (M5_XCOPY): the exchange takes its victims among them and the staging its free slots, and they can be given back at once. As many as the host has room
         // for behind what a start pins anyway (the homes of every half in no slot, the embeddings, the K/V rows of the context, 4 GiB that stay free); at least XCOPY_DEF
@@ -68,7 +79,7 @@ void Engine::Impl::xtab_load(Stager& sg, const Ckpt& ck, int r, const std::vecto
         if (copies < 0 && !env_int("M5_SWAP", SWAP_DEF)) copies = std::min(XCOPY_DEF, slots);   // (without the exchange: the slots that can be given back at once, as before)
         int spare = env_int("M5_XSPARE", XSPARE_DEF);
         if (copies < 0) {
-            const double must = (double)(n - slots + XSPARE_DEF) * PB + (double)VOCAB * H * 2 + (cfg.kv_ram ? (double)cfg.ctx * (cfg.pool ? 1 : cfg.seqs) * 4752. : 0.) + (ONE_HOST_FREE + 0.0625) * GIBF;
+            const double must = (double)(n - slots + XSPARE_DEF) * PB + (double)VOCAB * H * 2 + (cfg.kv_ram ? std::max((double)cfg.ctx * (cfg.pool ? 1 : cfg.seqs), (double)ask.tokens) * one_host_row(ask.kvb) : 0.) + (ONE_HOST_FREE + 0.0625) * GIBF;
             const double room = (pins.room - pins.taken - must) / (double)PB;   // places that the host has room for beyond what must be pinned
             // (review M4) a host with little memory keeps no home that it does not need (and no spare ones): what loads may run
             copies = (int)std::clamp(room, room < XCOPY_DEF ? 0. : (double)std::min(XCOPY_DEF, slots), (double)slots);
@@ -149,20 +160,20 @@ void Engine::Impl::xtab_load(Stager& sg, const Ckpt& ck, int r, const std::vecto
         for (Mat* m : {&l.ew1, &l.ew2}) m->fmt = F4, m->tc = m == &l.ew2 ? 2 : 1, m->p = g.base;   // for the products an expert is a number: its place
         MCHECK(l.ew1.bytes() == PB && l.ew2.bytes() == PB, "a half of an expert has %llu and %llu bytes, a place %llu", (unsigned long long)l.ew1.bytes(), (unsigned long long)l.ew2.bytes(), (unsigned long long)PB);
         // the INT8 row scales of the prompt's products, per piece of EXH (prefill_gemm8.cuh): lo1 [piece][expert][rows of the piece], lo2 [piece][expert][LAT] over the piece's columns
-        if (v[i].low) l.lo1 = k.mal<unsigned char>((u64)NEXP * Er + 4), l.lo2 = k.mal<unsigned char>((u64)EXH * NEXP * LAT);
+        if (v[i].low) l.lo1 = k.mal<unsigned char>((u64)NEXP * Er + 4), l.lo2 = k.mal<unsigned char>((u64)sh.EXH * NEXP * LAT);
         for (int e0 = 0; e0 < NEXP; e0 += XPACK) {
             auto T = [&](int e, const char* w, const char* what, long long a, long long b) { return ck.get(f + "experts." + std::to_string(e0 + e) + "." + w + "." + what, "U8", {a, b}).data; };
             std::vector<std::array<const char*, 4>> t(XPACK);
             for (int e = 0; e < XPACK; e++) t[e] = {T(e, "w1", "weight", 4096, 384), T(e, "w1", "weight_scale", 4096, 24), T(e, "w2", "weight", 768, 2048), T(e, "w2", "weight_scale", 768, 128)};
-            sg.pack(F4, 1, LAT / 32, Er, XPACK, tmp[0], PB, [&](int e) { return Stager::Src{t[e][0] + (size_t)ER0[r] * 384, 384, 384}; }, [&](int e) { return Stager::Src{t[e][1] + (size_t)ER0[r] * 24, 24, 24}; });
-            sg.pack(F4, 2, Eb, LAT, XPACK, tmp[1], PB, [&](int e) { return Stager::Src{t[e][2] + ER0[r] / 2, 2048, (u64)Er / 2}; }, [&](int e) { return Stager::Src{t[e][3] + ER0[r] / 32, 128, (u64)Eb}; });
+            sg.pack(F4, 1, LAT / 32, Er, XPACK, tmp[0], PB, [&](int e) { return Stager::Src{t[e][0] + (size_t)sh.ER0[r] * 384, 384, 384}; }, [&](int e) { return Stager::Src{t[e][1] + (size_t)sh.ER0[r] * 24, 24, 24}; });
+            sg.pack(F4, 2, Eb, LAT, XPACK, tmp[1], PB, [&](int e) { return Stager::Src{t[e][2] + sh.ER0[r] / 2, 2048, (u64)Er / 2}; }, [&](int e) { return Stager::Src{t[e][3] + sh.ER0[r] / 32, 128, (u64)Eb}; });
             for (int e = 0; e < XPACK; e++) for (int h = 0; h < 2; h++) {
                 const int x = xhalf(i, e0 + e, h, NEXP);
                 const char* src = tmp[h] + (u64)e * PB;
                 for (int p : {xm.slot[x], xm.home[x]}) if (p >= 0) CU(cudaMemcpyAsync(g.base + (u64)p * PB, src, PB, cudaMemcpyDeviceToDevice, k.s));
-                if (v[i].low) for (int q = 0; q < EXH; q++) {
-                    if (h) k_pf_low1<<<(LAT + 255) / 256, 256, 0, k.s>>>(src, F4C, LAT, Eb / EXH, Eb, q * (Eb / EXH), l.lo2 + ((u64)q * NEXP + e0 + e) * LAT, wide);
-                    else k_pf_low1<<<(Er / EXH + 255) / 256, 256, 0, k.s>>>(src + (u64)q * (PB / EXH), F4, Er / EXH, LAT / 32, 0, 0, l.lo1 + ((u64)q * NEXP + e0 + e) * (Er / EXH), wide);
+                if (v[i].low) for (int q = 0; q < sh.EXH; q++) {
+                    if (h) k_pf_low1<<<(LAT + 255) / 256, 256, 0, k.s>>>(src, F4C, LAT, Eb / sh.EXH, Eb, q * (Eb / sh.EXH), l.lo2 + ((u64)q * NEXP + e0 + e) * LAT, wide);
+                    else k_pf_low1<<<(Er / sh.EXH + 255) / 256, 256, 0, k.s>>>(src + (u64)q * (PB / sh.EXH), F4, Er / sh.EXH, LAT / 32, 0, 0, l.lo1 + ((u64)q * NEXP + e0 + e) * (Er / sh.EXH), wide);
                 }
             }
             CU(cudaGetLastError());
@@ -206,7 +217,7 @@ bool Engine::Impl::home_readable(const char* p) {
 // The table words of the halves that changed since the last call, to every card, on stream s of each (nullptr: the card's own): the caller has put that stream behind the copies
 // that made the new places complete, and puts the writes of the old places behind it
 void Engine::Impl::tab_send(cudaStream_t* s) {
-    for (int x : xm.take_changed()) for (int r = 0; r < NG; r++) {
+    for (int x : xm.take_changed()) for (int r = 0; r < ng; r++) {
         if (!xtab[r]) continue;
         c[r].use();
         CU(cudaMemcpyAsync(xtab[r] + x, &xm.at[x], 2, cudaMemcpyHostToDevice, s ? s[r] : c[r].s));   // (2 bytes of pageable memory: the driver copies them before it returns)

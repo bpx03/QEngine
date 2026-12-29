@@ -51,11 +51,14 @@ Not used: hc, moe, router, tier, main, state (the engine structs are in `engine.
 - User settings: `docs/models/qwen3.8-27b.md` (`QE_PREFIX_GB` and the other 27B settings) and `docs/advanced.md`.
 - The host archive's default (`QE_KV_ARCHIVE_GB` unset) comes from the shared host-RAM plan (`../../common/memory_budget.h` [arch-host],
   `engine_setup.inc`): a third of what the host has left, at least 32 GiB where that fits; the pool pins it after the load.
+- No drafts: `--mtp-k 0` or a model folder without an MTP file. One row a conversation, alone (`spec_step`) and in batched steps
+  (`run_spec_batch` with kd < 0: no MTP pass, no lookup histories). The drafters stay loaded; `QE_DRAFTER=mtp` leaves DFlash2 out.
 - Every env switch with its read site and default: `SWITCHES.md` (grep it). `kind` `user`, `internal` (A/B, debug) or `test` (test hooks).
 
 ## Checks before a PR
 
-- CPU units (ctest): `archive_order_unit`, `disk_eager_unit`, `w4_layout_unit`, `gemm_tune_key_unit`, `xchg_seq_unit`.
+- CPU units (ctest): `archive_order_unit`, `disk_eager_unit`, `w4_layout_unit`, `gemm_tune_key_unit`, `xchg_seq_unit`,
+  `q27_drafts_off_unit` (the step code without drafts over fake cards).
   On one card: `d8_unit` (links the engine).
 - Output and speed: through the server, before and after in one session (`CONTRIBUTING.md`). Set `QE_TUNE_FILE=<file>`
   to the same file for both builds: the GEMM tile choices in it decide near-tied tokens.

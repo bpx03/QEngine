@@ -1,4 +1,4 @@
-// Scores and selection of a prefill chunk: which rows every token attends to. Piece of kernels.cuh. The scores are products on tensor cores, the exact top rows have the decode step's keys and tie
+// Scores and selection of a prefill chunk: which rows every token attends to. Piece of kernels_base.cuh. The scores are products on tensor cores, the exact top rows have the decode step's keys and tie
 // rule (attention_indexer.cuh). Two ways, the same rows:
 // - Masks, for the first positions: k_pf_score<0> writes all scores, k_pf_select a bit mask per token.
 // - Lists, for a long history, where a score matrix was most of the time and of the scratch memory:
@@ -234,7 +234,7 @@ template <class S> DI void pf_select(S s, unsigned* mask, int n, int topk, int w
         __syncthreads();
     }
 }
-__global__ void __launch_bounds__(256) k_pf_select(const PfSelP p) { const int q = blockIdx.x; pf_select(p.sc + (size_t)q * p.cap, p.mask + (size_t)q * p.words, p.pos + q + 1, p.topk, p.words); }
+template <int = 0> __global__ void __launch_bounds__(256) k_pf_select(const PfSelP p) { const int q = blockIdx.x; pf_select(p.sc + (size_t)q * p.cap, p.mask + (size_t)q * p.words, p.pos + q + 1, p.topk, p.words); }
 // The cards share the selection by tokens. A selection travels as its mask, or packed (SPK)
 template <class M> DI void pf_pack(M m, int words, unsigned short* y) {   // 256 threads
     __shared__ int ws[8], cnt[SPN];
@@ -260,8 +260,8 @@ template <class M> DI void pf_pack(M m, int words, unsigned short* y) {   // 256
     }
     if (t < SPN) y[t] = (unsigned short)cnt[t];
 }
-__global__ void __launch_bounds__(256) k_pf_selpack(const unsigned* mask, int words, char* out) { const size_t q = blockIdx.x; pf_pack(mask + q * words, words, (unsigned short*)(out + q * SPK)); }   // a block per token
-__global__ void __launch_bounds__(256) k_pf_selunpack(const char* in, int r0, int words, unsigned* mask) {   // the bits of rows [r0, r0 + 32 words)
+template <int = 0> __global__ void __launch_bounds__(256) k_pf_selpack(const unsigned* mask, int words, char* out) { const size_t q = blockIdx.x; pf_pack(mask + q * words, words, (unsigned short*)(out + q * SPK)); }   // a block per token
+template <int = 0> __global__ void __launch_bounds__(256) k_pf_selunpack(const char* in, int r0, int words, unsigned* mask) {   // the bits of rows [r0, r0 + 32 words)
     __shared__ int end[SPN];
     const int t = threadIdx.x;
     unsigned* m = mask + (size_t)blockIdx.x * words;
@@ -276,7 +276,7 @@ __global__ void __launch_bounds__(256) k_pf_selunpack(const char* in, int r0, in
         if (r < (unsigned)words * 32u) atomicOr(m + (r >> 5), 1u << (r & 31));
     }
 }
-__global__ void __launch_bounds__(256) k_pf_cut(const bf16* sc, int ns, float aim0, float less, int nc, const PfCand c) {   // a block per token; sc [token][ns]; token q: aim0 - less q rows of the sample; nc: counters at c.nf
+template <int = 0> __global__ void __launch_bounds__(256) k_pf_cut(const bf16* sc, int ns, float aim0, float less, int nc, const PfCand c) {   // a block per token; sc [token][ns]; token q: aim0 - less q rows of the sample; nc: counters at c.nf
     __shared__ unsigned hist[256];
     __shared__ float mx[8], mn[8];
     const int q = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -301,7 +301,7 @@ __global__ void __launch_bounds__(256) k_pf_cut(const bf16* sc, int ns, float ai
 }
 struct SfSm { float cs[SF_CAP], mx[8]; int cr[SF_CAP], er[SF_EQ], above, ne, found[2], ws[8], cnt[SPN]; unsigned hist[256]; };   // shared memory of k_pf_pick
 static_assert(2 * sizeof(SfSm) <= 101376);               // two blocks on an SM
-__global__ void __launch_bounds__(256) k_pf_pick(const PfCand c, int topk, char* out) {   // a block per token; out [token][SPK]
+template <int = 0> __global__ void __launch_bounds__(256) k_pf_pick(const PfCand c, int topk, char* out) {   // a block per token; out [token][SPK]
     extern __shared__ __align__(16) char sm[];
     SfSm& S = *(SfSm*)sm;
     float *cs = S.cs, *mx = S.mx;
@@ -402,7 +402,7 @@ DI void sf_wait(int* c, int n) {
     if (threadIdx.x == 0) while (atomicAdd(c, 0) < n) {}
     __syncthreads();
 }
-template <bool RAW, int SP> __global__ void __launch_bounds__(256) k_pf_rest(const __grid_constant__ PfRestP p) {
+template <int C, int SP> __global__ void __launch_bounds__(256) k_pf_rest(const __grid_constant__ PfRestP p) {
     __shared__ int next;
     const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, t = lane & 3, nf = *p.s.c.nf, lim = p.s.pos + p.s.T, R = (lim + 1023) / 1024;
     float* sc = (float*)p.s.sc;
@@ -418,17 +418,17 @@ template <bool RAW, int SP> __global__ void __launch_bounds__(256) k_pf_rest(con
             j = __shfl_sync(0xffffffffu, j, 0);
             if (j >= R) break;
             for (int y = j * 1024; y < j * 1024 + 1024; y += 8) {
-                const int r = y + g, a = r & ~3, turn = SP ? at_turn<SP>(a) : 0, ra = SP ? at_place<SP>(a) : a;
+                const int r = y + g, a = r & ~3, turn = SP ? at_turn<C, SP>(a) : 0, ra = SP ? at_place<C, SP>(a) : a;
                 float s[4] = {0.f, 0.f, 0.f, 0.f};
                 unsigned x[8][2];
-                const char* kp = p.ix.ik[turn] + (size_t)(turn == p.ix.own ? at_row<SP>(p.ix.pg, p.ix.seq, ra, p.ix.pg.ix) : ra) * KvF<RAW>::ixb;
-                const float f = RAW || r >= lim ? 1.f : e8(((const unsigned*)(kp + 512))[r & 3] & 255u, 60) * 0x1p60f;
+                const char* kp = p.ix.ik[turn] + (size_t)(turn == p.ix.own ? at_row<C, SP>(p.ix.pg, p.ix.seq, ra, p.ix.pg.ix) : ra) * KvI::ixb;
+                const float f = r >= lim ? 1.f : e8(((const unsigned*)(kp + 512))[r & 3] & 255u, 60) * 0x1p60f;
 #pragma unroll
                 for (int b = 0; b < 16; b++) {
                     const int at = (r & 3) * 128 + b * 8 + 2 * t;
                     unsigned w = 0u;
-                    if (r < lim) w = RAW ? ((const unsigned*)kp)[at / 2] : ((const unsigned short*)kp)[at / 2];
-                    x[b >> 1][b & 1] = RAW ? hp(lo(w), hi(w)) : hp(dec8(w, 0) * f, dec8(w, 1) * f);
+                    if (r < lim) w = ((const unsigned short*)kp)[at / 2];
+                    x[b >> 1][b & 1] = hp(dec8(w, 0) * f, dec8(w, 1) * f);
                 }
 #pragma unroll
                 for (int h = 0; h < 4; h++) {

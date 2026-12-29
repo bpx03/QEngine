@@ -318,6 +318,7 @@ public:
     // drafts made by the last step (the fallback when the history has no match)
     // dring[i] >= 0 ([q27-bdfl]): sequence i drafts its next step with the DFlash2 block drafter from context ring dring[i]
     // (its verify rows' taps go to that ring; the engine selected / invalidated the ring eagerly before), else with MTP
+    // kd < 0: decoding without drafts: kvs all 0, no MTP pass (the model may have none), no lookup histories
     void run_spec_batch(const std::vector<int>& slots, const std::vector<int>& kvs, int kd,
                         const std::vector<int>* lkr = nullptr, const std::vector<int>* kav = nullptr,
                         const std::vector<int>* dring = nullptr);

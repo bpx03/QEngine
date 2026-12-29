@@ -33,9 +33,8 @@ struct RowAdj {
 void Engine::Impl::row_logits(int at) {                    // of the place `at` of the last step, into hdots
     for (Card& k : c) {
         k.use();
-        k_head_all<<<k.spread(164), 384, 0, k.s>>>(k.head.p, k.x1 + (size_t)at * RS, k.ss1 + (size_t)at * SSS, VR[k.r], k.dots);
-        CU(cudaGetLastError());
-        CU(cudaMemcpyAsync(hdots[k.r], k.dots, (HROWS + 1) * 4, cudaMemcpyDeviceToHost, k.s));
+        head_all(k, k.x1 + (size_t)at * RS, k.ss1 + (size_t)at * sh.SSS);
+        CU(cudaMemcpyAsync(hdots[k.r], k.dots, (sh.VRM + 1) * 4, cudaMemcpyDeviceToHost, k.s));
     }
     sync_all();
 }
@@ -43,26 +42,14 @@ int Engine::Impl::host_pick(int at, int pos, const Sampling& s, const unsigned* 
     const double t0 = now_s();
     row_logits(at);
     host_picks++;
-    const float f = hdots[0][HROWS];
+    const float f = hdots[0][sh.VRM];
     std::vector<std::pair<float*, float>> was;
-#if M5_NG == 3
-    if (adj.on()) adj.each([&](int id, float x) { const int g = id < VR0[1] ? 0 : id < VR0[2] ? 1 : 2; float* q = hdots[g] + (id - VR0[g]); was.push_back({q, *q}), *q += x / f; });
-    const float *a = hdots[0], *b = hdots[1] - VR0[1], *d = hdots[2] - VR0[2];
-    auto x = [=](int i) { return i < VR0[1] ? a[i] : i < VR0[2] ? b[i] : d[i]; };
-#elif M5_NG == 4                                          // 65,536 rows a card
-    static_assert(sp_equal(VR) && VRM == 65536);
-    if (adj.on()) adj.each([&](int id, float x) { float* q = hdots[id >> 16] + (id & 65535); was.push_back({q, *q}), *q += x / f; });
-    const std::array<const float*, NG> a = {hdots[0], hdots[1], hdots[2], hdots[3]};
-    auto x = [=](int i) { return a[i >> 16][i & 65535]; };
-#elif M5_NG == 2
-    if (adj.on()) adj.each([&](int id, float x) { const int g = id < VR0[1] ? 0 : 1; float* q = hdots[g] + (id - VR0[g]); was.push_back({q, *q}), *q += x / f; });
-    const float *a = hdots[0], *b = hdots[1] - VR0[1];
-    auto x = [=](int i) { return i < VR0[1] ? a[i] : b[i]; };
-#elif M5_NG == 1
-    if (adj.on()) adj.each([&](int id, float x) { float* q = hdots[0] + id; was.push_back({q, *q}), *q += x / f; });
-    const float* a = hdots[0];
-    auto x = [=](int i) { return a[i]; };
-#endif
+    auto of = [this](int id) { int g = ng - 1; while (id < sh.VR0[g]) g--; return hdots[g] + (id - sh.VR0[g]); };
+    if (adj.on()) adj.each([&](int id, float x) { float* q = of(id); was.push_back({q, *q}), *q += x / f; });
+    const float* a[MAXCARDS];                              // card g's rows, from the vocabulary's first
+    for (int g = 0; g < MAXCARDS; g++) a[g] = g < ng ? hdots[g] - sh.VR0[g] : nullptr;
+    const int v1 = ng > 1 ? sh.VR0[1] : VOCAB, v2 = ng > 2 ? sh.VR0[2] : VOCAB, v3 = ng > 3 ? sh.VR0[3] : VOCAB;
+    auto x = [=](int i) { return i < v1 ? a[0][i] : i < v2 ? a[1][i] : i < v3 ? a[2][i] : a[3][i]; };
     int t = pick_rule(x, f, smp_row(s, pos, mask), mask, s);
     if (t < 0 && mask && (!s.ban.empty() || adj.on())) {    // the mask allows only tokens that are banned: the mask wins
         for (auto& q : was) *q.first = q.second;
@@ -95,13 +82,14 @@ Sampling Engine::sampling_of(int seq) const {
     return m->samp[seq];
 }
 float Engine::logits(int row, std::vector<float>& out) {
+    const Shape& sh = m->sh; const int ng = m->ng;
     Impl& e = *m;
     e.alive();
     MCHECK(row >= 0 && row < (int)e.last.at.size(), "row %d of %zu", row, e.last.at.size());
     e.row_logits(e.last.at[row]);
     out.resize(VOCAB);
-    for (int g = 0; g < NG; g++) std::copy(e.hdots[g], e.hdots[g] + VR[g], out.begin() + VR0[g]);
-    return e.hdots[0][HROWS];
+    for (int g = 0; g < ng; g++) std::copy(e.hdots[g], e.hdots[g] + sh.VR[g], out.begin() + sh.VR0[g]);
+    return e.hdots[0][sh.VRM];
 }
 long long Engine::host_picks() const { return m->host_picks; }
 void Engine::warm(int rows, bool sampled) {

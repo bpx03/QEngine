@@ -252,7 +252,9 @@ void Worker::run_spec_batch(const std::vector<int>& slots, const std::vector<int
             M += ms[i];
             r1[i] = i;
         }
-        CHECK(M <= kMaxBatchRows && kd <= kMaxSpecK, "batch rows %d", M);
+        const bool off = kd < 0;  // no drafts
+        const bool lkb = lkb_on() && !off;
+        CHECK(M <= kMaxBatchRows && kd <= kMaxSpecK && (!off || M == n), "batch rows %d", M);
         for (int i = 0; i < n; i++) CHECK(ms[i] <= kPendRows, "rows %d of sequence %d", ms[i], i);
         cudaStream_t st = stream;
         cudaGraph_t g;
@@ -266,7 +268,7 @@ void Worker::run_spec_batch(const std::vector<int>& slots, const std::vector<int
             for (int sidx : slots) copy_int(slots_[sidx].dn_save, slots_[sidx].dn_cur, st);
         LkBatch lb;  // lookup drafts (lkb_on): fill at the start, history + scan at the end
         bool any_lk = false, any8 = false;
-        if (lkb_on()) {
+        if (lkb) {
             lb.n = n;
             for (int i = 0; i < n; i++) {
                 SeqSlot& sl = slots_[slots[i]];
@@ -282,7 +284,7 @@ void Worker::run_spec_batch(const std::vector<int>& slots, const std::vector<int
             }
             lookup_fill_batch(lb, st);  // (always: the same topology with or without lookup rows - graph updates)
         }
-        CHECK(!any8 || lkb_on(), "batch rows > 8 per sequence need QE_LKB");
+        CHECK(!any8 || lkb, "batch rows > 8 per sequence need QE_LKB");
         // [q27-bdfl] sequences drafting with the DFlash2 block: their verify rows' taps feed their context rings
         std::vector<int> dr(n, -1);
         bool any_blk = false;
@@ -355,7 +357,7 @@ void Worker::run_spec_batch(const std::vector<int>& slots, const std::vector<int
             }
         std::vector<const bf16*> hs(n);
         for (int i = 0; i < n; i++) hs[i] = xn_ + (size_t)r0[i] * H;
-        if (lkb_on()) {  // the MTP pass's second segments: mtp_pos (set by accept) + 8 (always: same topology)
+        if (lkb) {  // the MTP pass's second segments: mtp_pos (set by accept) + 8 (always: same topology)
             LkBatch pb = lb;
             for (int i = 0; i < n; i++) {
                 pb.pos[i] = slots_[slots[i]].spec.mtp_pos;
@@ -365,11 +367,11 @@ void Worker::run_spec_batch(const std::vector<int>& slots, const std::vector<int
         }
         // [q27-bdfl] every sequence drafts with the block: the MTP pass only keeps their MTP caches (K / V) current
         const bool all_blk = any_blk && std::count(dr.begin(), dr.end(), -1) == 0;
-        mtp_batch(slots, r0, ms, hs, all_blk);
+        if (!off) mtp_batch(slots, r0, ms, hs, all_blk);
         // (review L4) with all_blk the MTP head did not run, so bmout_ holds no drafts of this step: no select, and the
         // finish only takes the anchor and advances the position (dfl_block below writes tokens[1..7]; the next accept
         // rewrites the MTP fields that select would set)
-        const int kmtp = all_blk ? 0 : kd;
+        const int kmtp = all_blk || off ? 0 : kd;
         SpecBatch sbt;
         for (int i = 0; i < n && kmtp > 0; i++) {
             v[i].mtp_out = bmout_ + r0[i];
@@ -393,7 +395,7 @@ void Worker::run_spec_batch(const std::vector<int>& slots, const std::vector<int
                 dfl_ring_select(dr[i]);
                 dfl_block(&slots_[slots[i]].spec);
             }
-        if (lkb_on()) lookup_step_batch(lb, st);  // drafts for the next step (count at emit[31])
+        if (lkb) lookup_step_batch(lb, st);  // drafts for the next step (count at emit[31])
         CUDA_CHECK(cudaStreamEndCapture(st, &g));
         const auto tcap1 = std::chrono::steady_clock::now();
         // (the batched step and the conditional lookup chain of run_spec need their graph: the reserve is what keeps them going)

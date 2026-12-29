@@ -61,12 +61,21 @@ static unsigned atomicCAS(unsigned*, unsigned, unsigned) { return 0; }
 #include "models/mistral5/sample_rule.h"
 #include "models/mistral5/kv_split.h"
 #include "models/mistral5/capi_archive.h"
+#include "mistral5_cards.h"
 using namespace m5;
-enum { I8 = 0, F8 = 1, F4 = 2, BF = 3 };                 // as in kernels.cuh
+// as in kernels_base.cuh and engine_cards.cuh
+template <int C> constexpr Shape SHAPE = C ? shape_of(C) : Shape{};
+constexpr bool PLACES_TEST = false;
+constexpr bool by_place(const Shape& s) { return s.places; }
+constexpr Shape S = TS;
+constexpr int LATR = S.LATR, ERM = S.ERM, HEADM = S.HEADM, RTRM = S.RTRM, VRM = S.VRM, EPC = S.EPC, GHC = S.GHC, GQR = S.GQR, GOR = S.GOR, DFR = S.DFR, NPS = S.NPS;
+constexpr u64 RB3 = S.RB3;
+enum { I8 = 0, F8 = 1, F4 = 2, BF = 3 };                 // as in kernels_base.cuh
 enum { E_RAW = 0, E_CONV = 1, E_ACT = 2 };
 enum { IN_RAW = 0, IN_RMS = 1, IN_LN = 2, IN_HEAD = 3 };
-constexpr int RS = 3088, SSS = 128, ISS = 16;
+constexpr int RS = 3088, DBS = 160, SSS = S.SSS, ISS = 16;
 #include "models/mistral5/kernels/format.cuh"
+#include "models/mistral5/kernels/step_params.cuh"
 #include "models/mistral5/kernels/step_jobs.cuh"
 #include "models/mistral5/kernels/step_gemv.cuh"
 #include "models/mistral5/kernels/step_gemv_col.cuh"
@@ -82,9 +91,7 @@ static int __syncthreads_or(int v) { return v; }
 static int __any_sync(unsigned, bool b) { return b; }
 static float __saturatef(float f) { return f; }
 static uint2 make_uint2(unsigned x, unsigned y) { return {x, y}; }
-constexpr int LATR_C = LAT / NG, GOR = GHC * GV;         // as in kernels.cuh
-constexpr int DR = 512, DT8 = 8 * DR / 2 + 8 * DR / 32 * 2;   // as in drafter.cuh
-constexpr bool XTAB = ng_pick(true, false, false, false);    // as in kernels/moe_tab.cuh: one card finds its experts through the table of places
+constexpr int LATR_C = LAT / NG;
 #include "models/mistral5/kernels/prefill_gemm.cuh"
 #include "models/mistral5/kernels/prefill_gemm8.cuh"
 #include "models/mistral5/step_vram.cuh"
@@ -299,18 +306,19 @@ static void units() {                                    // |c r| up to 2^28; th
     printf("largest error of rescale: %.0f\n", worst);
     part("change of unit of the INT8 sums");
 }
+static Config with(Config c) { c.cards = NG; return c; }
 static void config() {
     Config c;
-    c.gdp8 = false;
+    c.gdp8 = false, c.cards = NG;
     Config r = c.resolved();
     chk(!r.exp8, "config: gdp8 = false leaves exp8 on"), chk(!r.link16, "config: gdp8 = false leaves link16 on"), chk(!r.gdpx8, "config: gdp8 = false leaves gdpx8 on");
-    r = Config().resolved();
-    chk(r.gdp8 && r.exp8 && r.link16 == ng_pick(false, true, true, true) && r.gdpx8, "config: the fast mode");
+    r = with(Config()).resolved();
+    chk(r.gdp8 && r.exp8 && r.link16 == (NG > 1) && r.gdpx8, "config: the fast mode");
     c.exp8 = true, c.link16 = true, r = c.resolved();
-    chk(r.exp8 && r.link16 == ng_pick(false, true, true, true) && !r.gdpx8, "config: single lossy steps of the original mode");
-    c = Config(), c.exp8 = false, r = c.resolved();
-    chk(!r.exp8 && r.link16 == ng_pick(false, true, true, true) && r.gdpx8, "config: a lossy step switched off");
-    c = Config(), c.gdp8 = false, c.gdpx8 = true;
+    chk(r.exp8 && r.link16 == (NG > 1) && !r.gdpx8, "config: single lossy steps of the original mode");
+    c = with(Config()), c.exp8 = false, r = c.resolved();
+    chk(!r.exp8 && r.link16 == (NG > 1) && r.gdpx8, "config: a lossy step switched off");
+    c = with(Config()), c.gdp8 = false, c.gdpx8 = true;
     bool threw = false;
     try { c.resolved(); } catch (const std::exception&) { threw = true; }
     chk(threw, "config: INT8 inputs with bf16 weights are not refused");
@@ -678,11 +686,11 @@ static void kvsplit() {
 // Slots and pages: 400 random starts, growths and ends of conversations. No page has two owners, pages that are being copied out are not dealt out, everything comes back; one
 // conversation can have the whole pool; a start that does not fit takes nothing. Row numbers: every position of a sequence has its own row of K/V and of the index, inside its own pages
 static void slots() {
-    const int N = ng_pick(320, 102, 102, 102);   // (one card: a page has 1,024 positions and a state 16 pages: the same share of starts fits with three times the pages)
+    const int N = NG == 1 ? 320 : 102;   // (one card: a page has 1,024 positions and a state 16 pages: the same share of starts fits with three times the pages)
     // The spare sequence's state: every one of the SPG state pages a state has lies in the fixed page of its own, in VRAM (sr 1) and with K/V in host RAM (sr 5: state page q = pages q sr ..), never in
     // page 0, whose K/V rows any attention may read, nor in a page that the pool deals out. A list of four ones left 2 cards (SPG 7) with three zeros
-    for (int sr : {1, 2, 5}) for (int q : spare_state()) for (int i = q * sr; i < (q + 1) * sr; i++) chk(i > 0 && !pool_page(i, 400, sr), "slots: the spare sequence's state outside its pages");
-    KvPool p(N);
+    for (int sr : {1, 2, 5}) for (int q : spare_state(SPG)) for (int i = q * sr; i < (q + 1) * sr; i++) chk(i > 0 && !pool_page(i, 400, sr), "slots: the spare sequence's state outside its pages");
+    KvPool p(TS, N);
     std::vector<PageSet> run(32), copying;
     std::vector<int> rows(32);
     unsigned r = 1;
@@ -713,11 +721,11 @@ static void slots() {
     chk(p.admits((int)p.tokens() - START_ROWS, 1 << 20, true) && !p.admits((int)p.tokens() - START_ROWS + 1, 1 << 20, true) && p.start(all, (int)p.tokens()) && !p.left(), "slots: one conversation with the whole pool (its start takes START_ROWS more)");
     chk(!p.admits(1, 1 << 20, false), "slots: a start in a full pool");
     for (bool sp : {false, true}) {
-        const int nl = 9, pr = kv_pr(sp), T[2 * 5] = {7, 3, 9, 2, 5, 1, 4, 6, 8, 10};
+        const int nl = 9, pr = kv_pr(sp, NG), T[2 * 5] = {7, 3, 9, 2, 5, 1, 4, 6, 8, 10};
         const Pages g{T, 5, pr * nl * 5 / 4, pr * nl * 5};   // a K/V row has 4 times the bytes of an index row
         std::set<int> kv, ix;
         for (int s = 0; s < 2; s++) for (int x = 0; x < 5 * pr; x++) {
-            const int a = sp ? g.at<true>(s, x, g.kv) : g.at<false>(s, x, g.kv), b = sp ? g.at<true>(s, x, g.ix) : g.at<false>(s, x, g.ix);
+            const int a = g.at_pr(s, x, g.kv, pr), b = g.at_pr(s, x, g.ix, pr);
             chk(kv.insert(a).second && ix.insert(b).second && a / g.kv == T[s * 5 + x / pr] && a % g.kv < pr && b % g.ix < pr, "slots: row numbers");
         }
     }
@@ -853,7 +861,7 @@ static void archive_side() {
 // [m5-vision] pages lent to the vision encoder: whole 2 MB chunks inside runs of free pages, all or nothing, `keep` pages stay free, back with unlend
 static void lend() {
     const long long pb = 6377472, C = 2 << 20;                 // a page of the VRAM mode is no multiple of a chunk
-    KvPool p(40);
+    KvPool p(TS, 40);
     const int left = p.left();
     chk(KvPool::covered({5}, pb, C) == 2 * C && KvPool::covered({5, 6}, pb, C) == 5 * C && KvPool::covered({5, 7}, pb, C) == 4 * C, "lend: chunks inside runs");
     chk(p.lend(20 * C, pb, C, false, 2) && !p.lent().empty() && p.left() == left - (int)p.lent().size(), "lend: from the top");
@@ -865,7 +873,7 @@ static void lend() {
     chk(p.left() == left && p.lent().empty(), "lend: all back");
     chk(!p.lend(1000 * C, pb, C, false, 0) && p.left() == left, "lend: all or nothing");
     chk(!p.lend(C, pb, C, false, left), "lend: keep");
-    KvPool r(400, 5);                                          // K/V in host RAM: index pages of 1.22 MB, from the bottom
+    KvPool r(TS, 400, 5);                                          // K/V in host RAM: index pages of 1.22 MB, from the bottom
     const int rl = r.left();
     chk(r.lend(300LL << 20, 1277952, C, true, 0) && *std::max_element(r.lent().begin(), r.lent().end()) < 2 * rl / 3, "lend: ram mode from the bottom");
     bool all = true;                                           // what the engine checks before it unmaps them (step_pool.cuh): the ram mode lends pages 1 .. 4 first
@@ -988,50 +996,61 @@ static void pieces_of_rows() {
     chk(!row_whole(F8, 1, 8) && !row_whole(I8, 0, 6) && !row_whole(BF, 1, 6), "tiles are not cut");
     part("rows in pieces");
 }
-// step_vram.cuh against what was measured on 3 cards and on 2 (mistral5.md): experts 14.87 and 22.31 GiB a card, the original mode 0.47 GiB more than the fast one; 197 B a token of the context, 32 less with 8 rows (computed)
+// The shares of 1 to 4 cards as they were written down by number until 2.7.2 (state_split.h ER, NHQ, RTR, VR, LATR; kv_split.h, engine.h, prefill.cuh for the pages and the window): shape_of gives the same
+static void shares() {
+    struct Old { int ng, er[4], nhq[4], rtr[4], vr[4], latr, kvpg, spg, sly, kwin, ngrp; };
+    const Old old[] = {{1, {4096}, {16}, {512}, {262144}, 768, 1024, 16, 2, 264192, 4},
+                       {2, {2048, 2048}, {8, 8}, {256, 256}, {131072, 131072}, 384, 2048, 7, 5, 264192, 4},
+                       {3, {1376, 1376, 1344}, {6, 5, 5}, {172, 172, 168}, {87380, 87380, 87384}, 256, 3072, 4, 8, 396288, 3},
+                       {4, {1024, 1024, 1024, 1024}, {4, 4, 4, 4}, {128, 128, 128, 128}, {65536, 65536, 65536, 65536}, 192, 4096, 3, 11, 397312, 4}};
+    for (const Old& o : old) {
+        const Shape s = shape_of(o.ng);
+        int e = 0, h = 0, r = 0, v = 0;
+        for (int g = 0; g < 4; g++) {
+            chk(s.ER[g] == o.er[g] && s.NHQ[g] == o.nhq[g] && s.RTR[g] == o.rtr[g] && s.VR[g] == o.vr[g], "shares: as until 2.7.2");
+            if (g < o.ng) chk(s.ER0[g] == e && s.NHQ0[g] == h && s.RTR0[g] == r && s.VR0[g] == v, "shares: side by side");
+            e += o.er[g], h += o.nhq[g], r += o.rtr[g], v += o.vr[g];
+        }
+        chk(s.LATR == o.latr && s.KVPG == o.kvpg && s.SPG == o.spg && s.SLY == o.sly && s.KWIN == o.kwin && s.NGRP == o.ngrp, "sizes that follow from the shares: as until 2.7.2");
+        chk(s.EVEN == (o.ng != 3) && s.GHC == 24 / o.ng && s.DFR == 12288 / o.ng && s.MTC == 6144 / o.ng && s.ERM == o.er[0] && s.VRM == o.vr[o.ng - 1], "shares: the most of a card");
+        chk(s.places == (o.ng == 1) && s.swaps == (o.ng == 2), "how the routed experts lie");
+    }
+    part("shares of the cards");
+}
+// step_vram.cuh against what was measured on 3 cards and on 2 (mistral5.md): experts 14.87 and 22.31 GiB a card, the original mode 0.47 GiB more than the fast one; 197 B a token of the context, 32 less with
+// 8 rows. The buffers beside the tensors and the contexts that fit: tests/mistral5_need_test.py (memory_need.cuh runs the engine's own allocations on paper, so it needs the engine)
 static void vram() {
-    const Share two = SHARE2;
+    constexpr Shape two = shape_of(2), three = shape_of(3), four = shape_of(4);
     const double e3 = 28. * NEXP * expert_bytes(1365) / GIB, e2 = 28. * NEXP * expert_bytes(2048) / GIB;
     chk(fabs(e2 - 22.31) < 0.01 && fabs(e3 - 14.87) < 0.02, "experts of a card");
-    const double t3 = tensor_bytes(SHARE3, true, true) / GIB, d = tensor_bytes(SHARE3, false, true) / GIB - t3;
+    const double t3 = tensor_bytes(three, 0, true, true) / GIB, d = tensor_bytes(three, 0, false, true) / GIB - t3;
     chk(fabs(d - 0.47) < 0.1, "original mode less fast mode, 3 cards");
-    chk(beside_gib(true) > 0.8 && beside_gib(true) < 2.5 && fabs(beside_gib(true) - beside_gib(false)) < 0.1, "what a card holds besides the tensors");
+    chk(tensor_bytes(three, 0, true, true) > tensor_bytes(three, 1, true, true) && tensor_bytes(three, 1, true, true) > tensor_bytes(three, 2, true, true), "3 cards: the first has the most, the last the least");
     chk(fabs(grows_bytes(3, 32) - 196.7) < 0.1 && fabs(grows_bytes(3, 32) - grows_bytes(3, 8) - 32) < 0.1, "bytes a token of the context");
     chk(fabs(pool_bytes(3, false) - 1980) < 1 && fabs(pool_bytes(3, true) - 408) < 1, "bytes a position of the pool");
-    // [m5-cold-context] issue #222: 2 cards of 16 and 12 GB with all experts in host RAM have the context that was asked for, not 4,096. Free before the load, less the reserve, 8 rows, K/V in VRAM
-    // or index rows and a row cache of 8,192. context2 is what the engine calls (context_that_fits, step.cuh)
-    auto ctx2 = [](double room, int cold, bool ram) { return context2(room, true, 8, cold, cold < 32 ? 0 : 80, ram, 8192); };
-    chk(fabs(token2_kib(32, false) * 1024 - grows_bytes(2, 32) - pool_bytes(2, false)) < 1 && fabs(token2_kib(32, true) * 1024 - grows_bytes(2, 32) - pool_bytes(2, true)) < 7 && fabs((token2_kib(32, false) - token2_kib(8, false)) * 1024 - 48) < 1, "bytes a token of the context, 2 cards");
-    chk(ctx2(10.5 - 0.47, 512, false) >= 262144 && ctx2(10.5 - 0.47, 512, true) >= 262144, "context of a 12 GB card, all experts in host RAM");
-    chk(ctx2(10.5 - 0.47, 480, false) >= 262144 && ctx2(14.4 - 0.93, 373, false) >= 262144, "context of 12 and 16 GB cards, some experts in VRAM");
-    chk(ctx2(10.5 - 0.47, 300, false) < 4096, "a card that is too small for the experts it is to hold");
-    chk(fabs(fixed2_gib(true, 512, 80) - 0.35 - 5.0) < 0.15, "fixed bytes of a card of two, all experts in host RAM: measured 5.0 GiB with 8 rows");
-    // [m5-2c-kvram] two cards, K/V rows in host RAM by default: what the experts leave free serves the context that is asked for by the reckoning of the start (context_that_fits), a pool with more room for 8
-    // conversations than the one on the cards had, and for 32 short ones (1,202,176 positions, a state 14,336), the largest image beside a whole conversation, and what M5_KV_RAM_TOKENS asks for, up to the 4 GiB of before. Measured on
-    // two 3090 with 2.07 GiB: 2,281,472 positions, 8.6 % more than reckoned (qengine Q50)
-    chk(fabs(pool2_ram(2.0705, 262144, 32, 32768) / 2281472 - 0.92) < 0.01, "two cards: the pool against the measured one");
-    if (NG == 2)                                           // (KVPG is that of the build)
-    for (int rows : {8, 32}) for (int cache : {8192, 32768}) for (int ctx = 8192; ctx <= 1 << 20; ctx += 8192) {
-        const double k = keep2_ram(ctx, rows, cache, 0, 0), i = keep2_ram(ctx, rows, cache, 0, 750e6), big = keep2_ram(ctx, rows, cache, 2e6, 0), huge = keep2_ram(ctx, rows, cache, 1e9, 0);
-        chk((k - 0.68 + rows2_gib(rows) - cache2_gib(true, cache)) * 1048576. / token2_kib(rows, true) - SPG * KVPG >= ctx * 0.998, "two cards: the context that is asked for");
-        chk(pool2_ram(k, ctx, rows, cache) - 8 * ST2 >= 1202176 - 8 * 14336, "two cards: 8 conversations have more room than with the rows on the cards");
-        chk(pool2_ram(k, ctx, rows, cache) >= 32 * (ST2 + 2 * KVPG) * (ctx <= 1 << 18), "two cards: 32 short conversations at once");
-        chk(pool2_ram(big, ctx, rows, cache) >= 2e6 - 1 && huge <= std::max(4., k), "two cards: the pool that is asked for, within 4 GiB");
-        chk(pool2_ram(i, ctx, rows, cache) * pool_bytes(2, true) - 750e6 >= ctx * pool_bytes(2, true) - 1, "two cards: an image beside a whole conversation");
-        chk(k < 2.2, "two cards: nearly half of the 4 GiB holds experts");
+    // [m5-2c-kvram] two cards, K/V rows in host RAM by default: what the experts leave free (keep2_ram) serves the context that is asked for, a pool with more room for 8 conversations than the one on the cards had,
+    // and for 32 short ones (1,202,176 positions, a state 14,336), the largest image beside a whole conversation, and what M5_KV_RAM_TOKENS asks for, up to the 4 GiB of before. later: what `m5_run --need` prints
+    // for two cards, and more
+    for (double later : {0.6, 0.865, 1.0}) for (int rows : {8, 32}) for (int cache : {8192, 32768}) for (int ctx = 8192; ctx <= 1 << 20; ctx += 8192) {
+        auto keep = [&](double tokens, double image) { return keep2_ram(later, ctx, rows, cache, tokens, image); };
+        auto pool = [&](double k) { return pool2_ram(later, k, ctx, rows, cache); };
+        const double k = keep(0, 0), i = keep(0, 750e6), big = keep(2e6, 0), huge = keep(1e9, 0), st = 28. * two.KVPG;
+        chk(pool(k) - st >= ctx * 0.998, "two cards: the context that is asked for");
+        chk(pool(k) - 8 * st >= 1202176 - 8 * 14336, "two cards: 8 conversations have more room than with the rows on the cards");
+        chk(pool(k) >= 32 * (st + 2 * two.KVPG) * (ctx <= 1 << 18), "two cards: 32 short conversations at once");
+        chk(pool(big) >= 2e6 - 1 && huge <= std::max(4., k), "two cards: the pool that is asked for, within 4 GiB");
+        chk(pool(i) * pool_bytes(2, true) - 750e6 >= ctx * pool_bytes(2, true) - 1, "two cards: an image beside a whole conversation");
+        chk(k < later + 1.6, "two cards: more than a third of the 4 GiB holds experts");
     }
-    chk(all2_gib(true) > 30 && all2_gib(true) < 33 && all2_gib(false) < 34, "cards of 48 GB hold all experts: their rows stay there");
-    for (int cold = 0; cold <= 512; cold++) for (bool g : {true, false}) chk(fixed2_gib(g, cold, cold < 32 ? 0 : 80) <= 21.0 && fixed2_gib(g, cold + 1, 80) <= fixed2_gib(g, cold, 80), "never less context than before, never less for more experts in host RAM");
-    printf("  tensors of a card, GiB, fast / original: 2 cards %.2f / %.2f, 3 cards %.2f / %.2f, 4 cards %.2f / %.2f; besides them %.2f / %.2f (32 rows)\n", tensor_bytes(two, true, true) / GIB, tensor_bytes(two, false, true) / GIB, t3, t3 + d,
-           tensor_bytes(SHARE4, true, true) / GIB, tensor_bytes(SHARE4, false, true) / GIB, beside_gib(true), beside_gib(false));
-    printf("  4 cards before the pool: 32 rows %.2f, 16 rows %.2f, 8 rows %.2f GiB; a position of the pool %.0f B, %.0f with K/V in host RAM; a token of the context %.0f B, %.0f with 8 rows; one cold expert a layer %.1f MB\n", beside_gib(true) + tensor_bytes(SHARE4, true, true) / GIB,
-           beside_gib(true) + tensor_bytes(SHARE4, true, true) / GIB - 16 * ROWS_GIB, beside_gib(true) + tensor_bytes(SHARE4, true, true) / GIB - 24 * ROWS_GIB, pool_bytes(4, false), pool_bytes(4, true), grows_bytes(4, 32), grows_bytes(4, 8), 28 * expert_bytes(1024) / 1e6);
+    printf("  tensors of a card, GiB, fast / original: 2 cards %.2f / %.2f, 3 cards %.2f / %.2f, 4 cards %.2f / %.2f\n", tensor_bytes(two, 0, true, true) / GIB, tensor_bytes(two, 0, false, true) / GIB, t3, t3 + d,
+           tensor_bytes(four, 0, true, true) / GIB, tensor_bytes(four, 0, false, true) / GIB);
+    printf("  4 cards: a position of the pool %.0f B, %.0f with K/V in host RAM; a token of the context %.0f B, %.0f with 8 rows; one cold expert a layer %.1f MB\n", pool_bytes(4, false), pool_bytes(4, true), grows_bytes(4, 32), grows_bytes(4, 8), 28 * expert_bytes(1024) / 1e6);
     part("VRAM before the load");
 }
 // The GDP's wo whole on every card (load_own.cuh): the cards' pieces one behind the other, as the loader packs them, read by PfW<I8S> as one matrix: codes and steps of every column of the source. A piece
 // of 4 cards ends in the middle of a chunk of 256 columns
 static void owners() {
-    using W = PfW<I8S>;
+    using W = PfWS<NG>;
     constexpr int C = 1536, piece = GOR;
     std::vector<bf16> src((size_t)H * C);
     for (auto& v : src) v = (bf16)(__float_as_uint(((int)(rng() % 2001) - 1000) * ldexpf(1e-3f, -(int)(rng() % 3))) >> 16);
@@ -1073,7 +1092,7 @@ static void owners() {
     part("whole wo for the owner of a token");
 }
 int main() {
-    ragged(), pieces_of_rows(), owners(), vram();
+    ragged(), pieces_of_rows(), owners(), shares(), vram();
     smblocks(), costs(), kvsplit(), slots(), archive(), archive_side(), lend(), pieces(), selections();
     for (int f : {F8, F4}) { std::vector<int> s(128); for (int q = 0; q < 128; q++) { chk(cpos(f, crow(f, q)) == q, "crow/cpos"); s[crow(f, q)]++; } for (int v : s) chk(v == 1, "crow not a permutation"); }
     f8(3072 / 12, 43, 1), f8(256, 42, 1), f8(256, 64, 2), f4(43), f4(42), f4_tiles(1376);

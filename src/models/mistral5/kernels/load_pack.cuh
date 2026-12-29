@@ -1,4 +1,4 @@
-// Loader kernels: checkpoint rows as uploaded -> the engine's weight layouts (kernels/format.cuh). Piece of kernels.cuh.
+// Loader kernels: checkpoint rows as uploaded -> the engine's weight layouts (kernels/format.cuh). Piece of kernels_base.cuh.
 // Sources: MXFP4 codes (low nibble = even column) with E8M0 bytes; bf16 rows, for FP8 with the float scales of the
 // checkpoint (powers of two): the vendor rounds w / scale to E4M3 at load, ties to even, clamped to 448. INT8 g128 is
 // ours: step = max|w| / 127 rounded up to bf16.
@@ -11,7 +11,7 @@ struct PackP {
 // other layouts are cut at whole tiles only (row_whole). On 4 cards the decays of a card are 6 rows and the betas behind them begin at row 6: counted in tiles of 4 they went to row 4
 constexpr bool row_whole(int fmt, int tc, int row) { return tc ? row % 16 == 0 : fmt == BF || row % 4 == 0; }
 constexpr u64 row_at(int fmt, int tc, int nb, int row) { return tc ? (u64)(row / 16) * tc_tile(fmt, nb) : fmt == BF ? (u64)row * nb * 64 : (u64)(row / 4) * row_tile(fmt, nb); }
-__global__ void k_pack_steps(const PackP p) {
+template <int = 0> __global__ void k_pack_steps(const PackP p) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x, ng = p.nb / 4;
     if (i >= p.rows * ng) return;
     const bf16* w = (const bf16*)(p.src + (size_t)(i / ng) * p.rstr) + i % ng * 128;
@@ -25,7 +25,7 @@ __global__ void k_pack_steps(const PackP p) {
 // B * |x| a bound of |exact - screened logit| for every x, both as computed in fp32 (u = 2^-24, |x|_1 <= sqrt(3072) |x|):
 //   |error row| for the weights; 130 u * sqrt(3072) * largest scale for the screen's sums (terms up to 2 |x|, chains of 32 + 10);
 //   24 u * |row| for the exact sum; 1e-4 relative for B itself, |x| and their product.
-__global__ void k_pack_head4(const bf16* src, char* dst, int rows) {
+template <int = 0> __global__ void k_pack_head4(const bf16* src, char* dst, int rows) {
     __shared__ float er[4][24], ww[4][24], sm[4][24];
     const int u = threadIdx.x / 24, g = threadIdx.x % 24, r = blockIdx.x * 4 + u;
     if (threadIdx.x >= 96 || blockIdx.x * 4 >= rows) return;
@@ -73,7 +73,7 @@ DI unsigned pack_sc(const PackP& p, size_t c, int r, int b) {      // E8M0 byte
     const unsigned char* s = p.sc + c * p.scstr + (size_t)r * p.sstr;
     return p.fmt == F4 ? s[b] : (__float_as_uint(((const float*)s)[b]) >> 23) & 255u;
 }
-__global__ void k_pack(const PackP p, u64 words, int copies) {   // words of 4 bytes per copy
+template <int = 0> __global__ void k_pack(const PackP p, u64 words, int copies) {   // words of 4 bytes per copy
     const int nb = p.nb, tb = p.tc ? tc_tile(p.fmt, nb) : row_tile(p.fmt, nb), TR = p.tc ? 16 : 4;
     const u64 i0 = (u64)blockIdx.x * blockDim.x + threadIdx.x, c = i0 / words, i = i0 % words;
     if (c >= (u64)copies) return;
@@ -128,7 +128,7 @@ __global__ void k_pack(const PackP p, u64 words, int copies) {   // words of 4 b
 }
 // FP8 fragment tiles -> by column (step_gemv_col.cuh); `halves` column halves of nb blocks, one below the other in the tiles. A thread per
 // pair of rows r, r + 8
-__global__ void k_colpack8(const char* tiles, int rows, int nb, int halves, char* dst) {
+template <int = 0> __global__ void k_colpack8(const char* tiles, int rows, int nb, int halves, char* dst) {
     const u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x, one = cpiece(F8) / 2;
     const int NB = nb * halves;
     if (i >= one * NB * (rows / 128)) return;

@@ -471,6 +471,7 @@ private:
     // [q27-bdfl] DFlash2 block drafts in batched steps (QE_DF_BATCH): the drafts each sequence of the step in each buffer
     // made (block: kDflDrafts, else the MTP count)
     int bkdn_[2][kMaxSegs] = {};
+    bool boff_[2] = {false, false};      // the step in each buffer ran without drafts (k_ 0): no lookup history either
     bool bblk_[2][kMaxSegs] = {};        // the sequence's drafts for that step came from the block drafter
     int df_batch_ = 0;                   // QE_DF_BATCH: up to this many sequences in a batched step draft with the block
     std::vector<int> lkb_len_, lkb_miss_;

@@ -28,6 +28,7 @@ import time
 import numpy as np
 
 from engine import Engine, SequenceFault  # (CtxNoRoom: an engine fault, a stream ends with its error event; review kb M1)
+from core import options
 from features.steering import SteeringMixin
 from features.vision_input import IMG_TOKEN
 
@@ -282,6 +283,9 @@ class CLib:
         return self.L.dsv4_set_next(self.h, int(t))
 
 
+CPU_THREADS = 24   # src/models/dsv4/engine.h cpu_threads
+
+
 def engine_args(a):
     """The dsv4_create argument string of the server flags (as dsv4_app.Server built it)."""
     args = f"--gguf {a.model} --ctx {a.max_ctx} --dspark {0 if a.no_dspark else 1}"
@@ -304,6 +308,9 @@ def engine_args(a):
         args += f" --drop-w {a.drop_w}"
     if a.engine_args:
         args += " " + a.engine_args
+    here = options.processors()
+    if here < CPU_THREADS and "--cpu-threads" not in (a.engine_args or ""):   # the engine's own number is for a processor with as many threads or more
+        args += f" --cpu-threads {here}"
     # a fixed expert ranking at every start (greedy text = f(prompt, settings, files)); --engine-args "--profile
     # learned" opts in to the persisted learned profile
     prof = os.path.join(ROOT, "data", "dsv4", "expert_profile_maya_s.txt")

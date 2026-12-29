@@ -41,7 +41,8 @@
     int tb_n1 = getenv("INK_TBN1") ? atoi(getenv("INK_TBN1")) : 640;   // [ink-tp-tb1] ... or at any rows while a row has <= this many keys
     int tb_nkv = getenv("INK_TBNKV") ? atoi(getenv("INK_TBNKV")) : 1;   // [ink-tp-tb1] 0: the latency test counts NKV (old)
     int tbl_min = getenv("INK_TBLMIN") ? atoi(getenv("INK_TBLMIN")) : 1;   // local layers: shared-row form from this n (0: never)
-    bool tbOn(int p, bool local) const { return ab != 80 && (ab == 124 || ab == 128 || (local ? tbl_min > 0 && p + 1 >= tbl_min : p + 1 >= tb_min)); }   // A/B 124: tb at every position
+    // (packed K / V rows, kv_form.h: k_attn_tb3_f is their only decode form)
+    bool tbOn(int p, bool local) const { return (!local && kf.packed()) || (ab != 80 && (ab == 124 || ab == 128 || (local ? tbl_min > 0 && p + 1 >= tbl_min : p + 1 >= tb_min))); }   // A/B 124: tb at every position
     int tbK(int p, bool local) const { return tbOn(p, local) ? tbC(p, local) : 0; }   // graph keys
     int tbC(int p, bool local) const {
         const int n = local ? std::min(p + 1, WIN) : p + 1, ns = splits1(p, local);

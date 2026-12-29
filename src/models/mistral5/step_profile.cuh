@@ -1,14 +1,15 @@
 // Stage table from the per-block timestamps of an M5_PROF build: the last PROF_S steps. Piece of engine.cu.
 void Engine::profile() const {
+    const int ng = m->ng;
 #ifdef M5_PROF
     constexpr double CEIL = 892.7;   // GB/s per card, measured read ceiling
     struct Acc { double span = 0, gap = 0, wait = 0, excess = 0, mb = 0; int n = 0, blocks = 0; };
-    std::map<std::string, std::array<Acc, NG>> acc;
+    std::map<std::string, std::array<Acc, MAXCARDS>> acc;
     std::vector<std::string> order;
     const auto& C = m->c;
     const size_t NL = C[0].labs.size();
-    std::vector<std::vector<u64>> lg(NG);
-    for (int r = 0; r < NG; r++) {
+    std::vector<std::vector<u64>> lg(ng);
+    for (int r = 0; r < ng; r++) {
         C[r].use();
         lg[r].resize((size_t)PROF_S * PROF_L * PROF_B * PROF_E);
         CU(cudaMemcpy(lg[r].data(), C[r].plog, lg[r].size() * 8, cudaMemcpyDeviceToHost));
@@ -21,8 +22,8 @@ void Engine::profile() const {
         const u64 t = at(r, s, i, a, 2), v = std::max({at(r, s, i, a, 3), at(r, s, i, a, 4), at(r, s, i, a, 5)});
         return v > t ? (v - t) * 1e-3 : 0.;
     };
-    double tot[NG] = {}, gaps[NG] = {}, waits[NG] = {}, exc[NG] = {};
-    for (int r = 0; r < NG; r++)
+    double tot[MAXCARDS] = {}, gaps[MAXCARDS] = {}, waits[MAXCARDS] = {}, exc[MAXCARDS] = {};
+    for (int r = 0; r < ng; r++)
         for (int s = 0; s < PROF_S; s++) {
             u64 pe = 0;
             for (size_t i = 1; i < NL; i++) {
@@ -32,7 +33,7 @@ void Engine::profile() const {
                 if (!acc.count(l.name)) order.push_back(l.name);
                 Acc& q = acc[l.name][r];
                 double mn = wait(0, s, i);
-                for (int c = 1; c < NG; c++) mn = std::min(mn, wait(c, s, i));
+                for (int c = 1; c < ng; c++) mn = std::min(mn, wait(c, s, i));
                 const double w = wait(r, s, i), g = pe ? ((double)a - (double)pe) * 1e-3 : 0;
                 q.span += (b - a) * 1e-3, q.gap += g, q.wait += w, q.excess += w - mn, q.mb += l.bytes * 1e-6, q.n++, q.blocks = l.blocks;
                 gaps[r] += g, tot[r] += (b - a) * 1e-3, waits[r] += w, exc[r] += w - mn;
@@ -41,7 +42,7 @@ void Engine::profile() const {
         }
     printf("\nprofile of %d steps. us per launch: span, idle gap before it, floor = MB / %.1f GB/s; ms over = (span + gap - floor) per step, card 0\n", PROF_S, CEIL);
     printf("%-20s %4s %6s %8s %7s %6s %7s %8s |", "launch", "n", "blocks", "MB", "span", "gap", "floor", "ms over");
-    for (int r = 0; r < NG; r++) printf("   span%d", r);
+    for (int r = 0; r < ng; r++) printf("   span%d", r);
     printf(" | wait on the other cards above the fastest, by card\n");
     for (auto& n : order) {
         auto& a = acc[n];
@@ -95,6 +96,6 @@ void Engine::profile() const {
             printf("    %-10s %4d blocks  %s | %s | %s\n", sub[j].name, sub[j].n, qs(a).c_str(), qs(b).c_str(), qs(e).c_str());
         }
     }
-    for (int r = 0; r < NG; r++) printf("card %d: spans %.3f ms + gaps %.3f ms per step; exchange waits %.3f ms, of it %.3f ms above the fastest card\n", r, tot[r] / PROF_S * 1e-3, gaps[r] / PROF_S * 1e-3, waits[r] / PROF_S * 1e-3, exc[r] / PROF_S * 1e-3);
+    for (int r = 0; r < ng; r++) printf("card %d: spans %.3f ms + gaps %.3f ms per step; exchange waits %.3f ms, of it %.3f ms above the fastest card\n", r, tot[r] / PROF_S * 1e-3, gaps[r] / PROF_S * 1e-3, waits[r] / PROF_S * 1e-3, exc[r] / PROF_S * 1e-3);
 #endif
 }

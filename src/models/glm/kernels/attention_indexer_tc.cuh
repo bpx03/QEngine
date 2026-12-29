@@ -5,7 +5,8 @@
 // pooled keys, bf16 mma with fp32 accumulators, epilogue s[p] = sum_h w_h relu(acc / sqrt(128)) reduced in the warp.
 // grid (pool tiles, ceil(T / 8)), 256 threads. Values for p >= vis of a query are not written (never read).
 constexpr int IXQ = 8, IXP = 64, IXLD = ID + 8;
-__global__ void __launch_bounds__(256) k_idx_tc(const float* qi, int ldq, const float* wi, const float* pk, float* sc,
+template <class F>
+__global__ void __launch_bounds__(256) k_idx_tc(const float* qi, int ldq, const float* wi, const typename F::key_t* pk, float* sc,
                                                int ld, int n0, int T) {
     extern __shared__ __align__(16) unsigned char smem[];
     bf16* Qs = reinterpret_cast<bf16*>(smem);          // [IXQ * 32][IXLD]
@@ -18,9 +19,18 @@ __global__ void __launch_bounds__(256) k_idx_tc(const float* qi, int ldq, const 
         const int r = i / ID, d = i % ID, t = tq0 + r / IH, h = r % IH;
         Qs[r * IXLD + d] = __float2bfloat16(t < T ? qi[(size_t)t * ldq + h * ID + d] : 0.f);
     }
-    for (int i = threadIdx.x; i < IXP * ID; i += 256) {
-        const int r = i / ID, d = i % ID, p = p0 + r;
-        Ks[r * IXLD + d] = __float2bfloat16(p < ld ? pk[(size_t)p * c_pst + d] : 0.f);
+    if constexpr (F::ID_ == KV_BF16) {
+        for (int i = threadIdx.x; i < IXP * ID; i += 256) {
+            const int r = i / ID, d = i % ID, p = p0 + r;
+            Ks[r * IXLD + d] = __float2bfloat16(p < ld ? pk[(size_t)p * c_pst + d] : 0.f);
+        }
+    } else {
+        for (int i = threadIdx.x; i < IXP * ID / 4; i += 256) {   // four values a thread
+            const int r = i / (ID / 4), d4 = i % (ID / 4), p = p0 + r;
+            const float4 v = p < ld ? F::key4(pk + (size_t)p * c_pst, d4) : make_float4(0.f, 0.f, 0.f, 0.f);
+            *reinterpret_cast<uint2*>(Ks + r * IXLD + d4 * 4) =
+                make_uint2(pack2(__float2bfloat16(v.x), __float2bfloat16(v.y)), pack2(__float2bfloat16(v.z), __float2bfloat16(v.w)));
+        }
     }
     __syncthreads();
     const int t = tq0 + w;
@@ -79,12 +89,15 @@ __global__ void __launch_bounds__(256) k_idx_tc(const float* qi, int ldq, const 
 void idx_score_tc(const float* qi, int ldq, const float* wi, const float* pk, float* sc, int ld, int n0, int T,
                   cudaStream_t st) {
     const size_t sm = (size_t)(IXQ * IH + IXP) * IXLD * 2;
-    static bool init[16] = {};   // per device
+    static bool init[KV_IDS][16] = {};   // per device
     int dev = 0;
     CUDA_CHECK(cudaGetDevice(&dev));
-    if (!init[dev]) { CUDA_CHECK(cudaFuncSetAttribute(k_idx_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm)); init[dev] = true; }
     const int vmax = (n0 + T) / POOL;
-    k_idx_tc<<<dim3((vmax + IXP - 1) / IXP, (T + IXQ - 1) / IXQ), 256, sm, st>>>(qi, ldq, wi, pk, sc, ld, n0, T);
+    kv_launch([&](auto x) {
+        using F = decltype(x);
+        if (!init[F::ID_][dev]) { CUDA_CHECK(cudaFuncSetAttribute(k_idx_tc<F>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm)); init[F::ID_][dev] = true; }
+        k_idx_tc<F><<<dim3((vmax + IXP - 1) / IXP, (T + IXQ - 1) / IXQ), 256, sm, st>>>(qi, ldq, wi, (const typename F::key_t*)pk, sc, ld, n0, T);
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 

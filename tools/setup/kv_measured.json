@@ -1,0 +1,772 @@
+{
+ "what": "Room, speed and distance of each K/V format of each model. speed: measured on RTX 3090 cards; kld: the distance, compared with what \"to\" says",
+ "models": {
+  "qwen4": {
+   "kld": {
+    "to": "Compared with the original model without any rounding.",
+    "at": {
+     "8": "0.072",
+     "4": "0.074"
+    }
+   },
+   "cards": "0,1,2",
+   "date": "2026-12-29",
+   "build": "qengine-ca036d3",
+   "speed": {
+    "8": {
+     "ctx": 262144,
+     "pool": 1159168,
+     "short": {
+      "tokens": 4968,
+      "read": 14249.2,
+      "write": 231.1,
+      "spread": 0.0085
+     },
+     "long": {
+      "tokens": 107804,
+      "read": 18615.5,
+      "write": 223.2,
+      "spread": 0.0005
+     }
+    },
+    "4": {
+     "ctx": 262144,
+     "pool": 1809408,
+     "short": {
+      "tokens": 4968,
+      "read": 14238.5,
+      "write": 233.4,
+      "spread": 0.0065
+     },
+     "long": {
+      "tokens": 107804,
+      "read": 19524.4,
+      "write": 223.8,
+      "spread": 0.0051
+     }
+    }
+   },
+   "room": {
+    "8": {
+     "pool": 1113088,
+     "ctx": 262144,
+     "choice": {
+      "kv_bits": "8",
+      "cards": "0,1,2",
+      "free_vram": "0.25,1.5,0.25",
+      "max_seqs": 4
+     }
+    },
+    "4": {
+     "pool": 1729536,
+     "ctx": 262144,
+     "choice": {
+      "kv_bits": "4",
+      "cards": "0,1,2",
+      "free_vram": "0.25,1.5,0.25",
+      "max_seqs": 4
+     }
+    }
+   }
+  },
+  "glimmer": {
+   "kld": {
+    "to": "Compared with the original model without any rounding; Meta's own scheme has 0.070.",
+    "at": {
+     "8": "0.072",
+     "16": "0.077",
+     "4": "0.081"
+    }
+   },
+   "cards": "0,1,2",
+   "date": "2026-12-29",
+   "build": "qengine-eb6b933",
+   "speed": {
+    "8": {
+     "ctx": 262144,
+     "pool": 4784640,
+     "short": {
+      "tokens": 4383,
+      "read": 10484.6,
+      "write": 165.1,
+      "spread": 0.0014
+     },
+     "long": {
+      "tokens": 96570,
+      "read": 8635.5,
+      "write": 147.4,
+      "spread": 0.0028
+     }
+    },
+    "16": {
+     "ctx": 262144,
+     "pool": 4713472,
+     "short": {
+      "tokens": 4383,
+      "read": 9899.5,
+      "write": 142.6,
+      "spread": 0.0007
+     },
+     "long": {
+      "tokens": 96570,
+      "read": 6423.2,
+      "write": 116.1,
+      "spread": 0.0046
+     }
+    },
+    "4": {
+     "ctx": 262144,
+     "pool": 4800000,
+     "short": {
+      "tokens": 4383,
+      "read": 10475.1,
+      "write": 154.7,
+      "spread": 0.0019
+     },
+     "long": {
+      "tokens": 96570,
+      "read": 8608.2,
+      "write": 139.3,
+      "spread": 0.0014
+     }
+    }
+   },
+   "room": {
+    "8": {
+     "pool": 4398592,
+     "ctx": 262144,
+     "choice": {
+      "kv_bits": "8",
+      "cards": "0,1,2",
+      "free_vram": "0.6,1.5,0.6",
+      "max_seqs": 4
+     }
+    },
+    "16": {
+     "pool": 4327424,
+     "ctx": 262144,
+     "choice": {
+      "kv_bits": "16",
+      "cards": "0,1,2",
+      "free_vram": "0.6,1.5,0.6",
+      "max_seqs": 4
+     }
+    },
+    "4": {
+     "pool": 4413952,
+     "ctx": 262144,
+     "choice": {
+      "kv_bits": "4",
+      "cards": "0,1,2",
+      "free_vram": "0.6,1.5,0.6",
+      "max_seqs": 4
+     }
+    }
+   }
+  },
+  "mistral5": {
+   "kld": {
+    "to": "Compared with the published model.",
+    "at": {
+     "8": "0.0056",
+     "4": "0.0086",
+     "16": "0.0056"
+    }
+   },
+   "cards": "0,1,2",
+   "date": "2026-12-29",
+   "build": "qengine-eb6b933",
+   "speed": {
+    "8": {
+     "ctx": 262144,
+     "pool": 1585152,
+     "short": {
+      "tokens": 4446,
+      "read": 23179.2,
+      "write": 367.2,
+      "spread": 0.0065
+     },
+     "long": {
+      "tokens": 99802,
+      "read": 20833.2,
+      "write": 364.2,
+      "spread": 0.0062
+     }
+    },
+    "4": {
+     "ctx": 262144,
+     "pool": 2113536,
+     "short": {
+      "tokens": 4446,
+      "read": 23965.6,
+      "write": 367.1,
+      "spread": 0.0199
+     },
+     "long": {
+      "tokens": 99802,
+      "read": 22619.5,
+      "write": 360.3,
+      "spread": 0.004
+     }
+    },
+    "16": {
+     "ctx": 262144,
+     "pool": 866304,
+     "short": {
+      "tokens": 4446,
+      "read": 22496.6,
+      "write": 367.3,
+      "spread": 0.012
+     },
+     "long": {
+      "tokens": 99802,
+      "read": 20605.5,
+      "write": 362.9,
+      "spread": 0.0038
+     }
+    }
+   },
+   "room": {
+    "8": {
+     "pool": 1050624,
+     "ctx": 262144,
+     "choice": {
+      "kv_bits": "8",
+      "cards": "0,1,2",
+      "free_vram": "0.8,1.5,0.8",
+      "max_seqs": 4
+     }
+    },
+    "4": {
+     "pool": 1751040,
+     "ctx": 262144,
+     "choice": {
+      "kv_bits": "4",
+      "cards": "0,1,2",
+      "free_vram": "0.8,1.5,0.8",
+      "max_seqs": 4
+     }
+    },
+    "16": {
+     "pool": 565248,
+     "ctx": 262144,
+     "choice": {
+      "kv_bits": "16",
+      "cards": "0,1,2",
+      "free_vram": "0.8,1.5,0.8",
+      "max_seqs": 4
+     }
+    }
+   }
+  },
+  "qwen27": {
+   "kld": {
+    "to": "Compared with 16 bits.",
+    "at": {
+     "8": "0.0015",
+     "4": "0.0044",
+     "16": "reference"
+    }
+   },
+   "cards": "0,1,2",
+   "date": "2026-12-29",
+   "build": "qengine-ca036d3",
+   "speed": {
+    "8": {
+     "ctx": 262144,
+     "pool": 1440768,
+     "short": {
+      "tokens": 4998,
+      "read": 6536.0,
+      "write": 124.2,
+      "spread": 0.0049
+     },
+     "long": {
+      "tokens": 107792,
+      "read": 4841.0,
+      "write": 105.9,
+      "spread": 0.0021
+     }
+    },
+    "4": {
+     "ctx": 262144,
+     "pool": 2392064,
+     "short": {
+      "tokens": 4998,
+      "read": 6471.2,
+      "write": 123.4,
+      "spread": 0.0071
+     },
+     "long": {
+      "tokens": 107792,
+      "read": 4606.7,
+      "write": 105.3,
+      "spread": 0.0015
+     }
+    },
+    "16": {
+     "ctx": 262144,
+     "pool": 459776,
+     "short": {
+      "tokens": 4998,
+      "read": 6619.1,
+      "write": 126.2,
+      "spread": 0.0121
+     },
+     "long": {
+      "tokens": 107792,
+      "read": 4345.1,
+      "write": 84.5,
+      "spread": 0.0007
+     }
+    }
+   },
+   "room": {
+    "8": {
+     "pool": 1360896,
+     "ctx": 262144,
+     "choice": {
+      "kv_bits": "8",
+      "cards": "0,1,2",
+      "max_seqs": 4
+     }
+    },
+    "4": {
+     "pool": 2280448,
+     "ctx": 262144,
+     "choice": {
+      "kv_bits": "4",
+      "cards": "0,1,2",
+      "max_seqs": 4
+     }
+    },
+    "16": {
+     "pool": 434176,
+     "ctx": 262144,
+     "choice": {
+      "kv_bits": "16",
+      "cards": "0,1,2",
+      "max_seqs": 4
+     }
+    }
+   }
+  },
+  "flash": {
+   "kld": {
+    "to": "Compared with 8 bits. Two runs with 8 bits already differ by 0.025.",
+    "at": {
+     "8": "reference",
+     "4": "0.05"
+    }
+   },
+   "cards": "0,1,2",
+   "date": "2026-12-29",
+   "build": "qengine-ca036d3",
+   "speed": {
+    "8": {
+     "ctx": 262144,
+     "pool": 262656,
+     "short": {
+      "tokens": 4998,
+      "read": 8530.2,
+      "write": 164.4,
+      "spread": 0.0366
+     },
+     "long": {
+      "tokens": 107834,
+      "read": 9001.8,
+      "write": 157.9,
+      "spread": 0.0056
+     }
+    },
+    "4": {
+     "ctx": 262144,
+     "pool": 262656,
+     "short": {
+      "tokens": 4998,
+      "read": 8496.7,
+      "write": 165.2,
+      "spread": 0.0413
+     },
+     "long": {
+      "tokens": 107834,
+      "read": 9238.3,
+      "write": 159.0,
+      "spread": 0.0019
+     }
+    }
+   },
+   "room": {
+    "8": {
+     "pool": 262656,
+     "ctx": 262144,
+     "choice": {
+      "kv_bits": "8",
+      "cards": "0,1,2",
+      "free_vram": "0.25,1.5,0.25",
+      "max_seqs": 4
+     }
+    },
+    "4": {
+     "pool": 262656,
+     "ctx": 262144,
+     "choice": {
+      "kv_bits": "4",
+      "cards": "0,1,2",
+      "free_vram": "0.25,1.5,0.25",
+      "max_seqs": 4
+     }
+    }
+   }
+  },
+  "gpt-oss": {
+   "kld": {
+    "to": "Compared with the model computed in 32 bits, on short texts. In texts of 32K and 64K tokens 12 and 8 bits are only 0.001 to 0.003 from 16 bits.",
+    "at": {
+     "16": "0.112",
+     "12": "0.119",
+     "8": "0.174"
+    }
+   },
+   "cards": "0,1,2",
+   "date": "2026-12-29",
+   "build": "qengine-ca036d3",
+   "speed": {
+    "16": {
+     "ctx": 101994,
+     "pool": 101994,
+     "short": {
+      "tokens": 4486,
+      "read": 12264.4,
+      "write": 303.8,
+      "spread": 0.031
+     },
+     "long": {
+      "tokens": 68694,
+      "read": 6237.0,
+      "write": 216.8,
+      "spread": 0.0015
+     }
+    },
+    "12": {
+     "ctx": 131072,
+     "pool": 159147,
+     "short": {
+      "tokens": 4486,
+      "read": 13566.0,
+      "write": 314.5,
+      "spread": 0.0383
+     },
+     "long": {
+      "tokens": 68694,
+      "read": 6229.2,
+      "write": 239.6,
+      "spread": 0.012
+     }
+    },
+    "8": {
+     "ctx": 131072,
+     "pool": 197743,
+     "short": {
+      "tokens": 4486,
+      "read": 13490.6,
+      "write": 314.6,
+      "spread": 0.0348
+     },
+     "long": {
+      "tokens": 68694,
+      "read": 6237.5,
+      "write": 248.3,
+      "spread": 0.0094
+     }
+    }
+   },
+   "room": {
+    "16": {
+     "pool": 88462,
+     "ctx": 73216,
+     "choice": {
+      "kv_bits": "16",
+      "cards": "0,1,2",
+      "max_seqs": 4,
+      "max_ctx": 73216
+     }
+    },
+    "12": {
+     "pool": 138023,
+     "ctx": 114432,
+     "choice": {
+      "kv_bits": "12",
+      "cards": "0,1,2",
+      "max_seqs": 4,
+      "max_ctx": 114432
+     }
+    },
+    "8": {
+     "pool": 171499,
+     "ctx": 131072,
+     "choice": {
+      "kv_bits": "8",
+      "cards": "0,1,2",
+      "max_seqs": 4
+     }
+    }
+   }
+  },
+  "inkling": {
+   "kld": {
+    "to": "Compared with 16 bits. Two computations with 16 bits already differ by 0.0045.",
+    "at": {
+     "16": "reference",
+     "8": "0.0042",
+     "4": "0.0099"
+    }
+   },
+   "cards": "0,2",
+   "date": "2026-12-29",
+   "build": "qengine-ca036d3",
+   "speed": {
+    "16": {
+     "ctx": 729056,
+     "pool": 729088,
+     "short": {
+      "tokens": 4853,
+      "read": 9809.9,
+      "write": 182.7,
+      "spread": 0.0162
+     },
+     "long": {
+      "tokens": 108834,
+      "read": 8608.8,
+      "write": 128.0,
+      "spread": 0.0038
+     }
+    },
+    "8": {
+     "ctx": 1048576,
+     "pool": 1435648,
+     "short": {
+      "tokens": 4853,
+      "read": 9661.2,
+      "write": 183.9,
+      "spread": 0.0081
+     },
+     "long": {
+      "tokens": 108834,
+      "read": 8232.2,
+      "write": 149.3,
+      "spread": 0.0028
+     }
+    },
+    "4": {
+     "ctx": 1048576,
+     "pool": 2095104,
+     "short": {
+      "tokens": 4853,
+      "read": 10857.9,
+      "write": 183.5,
+      "spread": 0.0111
+     },
+     "long": {
+      "tokens": 108834,
+      "read": 8892.9,
+      "write": 159.6,
+      "spread": 0.0002
+     }
+    }
+   },
+   "room": {
+    "8": {
+     "pool": 1143808,
+     "ctx": 1048576,
+     "choice": {
+      "kv_bits": "8",
+      "cards": "0,2",
+      "max_seqs": 4
+     }
+    },
+    "16": {
+     "pool": 645120,
+     "ctx": 645088,
+     "choice": {
+      "kv_bits": "16",
+      "cards": "0,2",
+      "max_seqs": 4
+     }
+    },
+    "4": {
+     "pool": 1776640,
+     "ctx": 1048576,
+     "choice": {
+      "kv_bits": "4",
+      "cards": "0,2",
+      "max_seqs": 4
+     }
+    }
+   }
+  },
+  "glm": {
+   "kld": {
+    "to": "Compared with 16 bits, which themselves are 0.15 from numbers without rounding. The lower value is from the texts of that comparison, the higher one from all texts.",
+    "at": {
+     "16": "reference",
+     "8": "0.24 to 0.35",
+     "4": "0.32 to 0.49"
+    }
+   },
+   "cards": "0,1,2",
+   "date": "2026-12-29",
+   "build": "qengine-ca036d3",
+   "speed": {
+    "16": {
+     "ctx": 262144,
+     "pool": 262144,
+     "short": {
+      "tokens": 4521,
+      "read": 2084.4,
+      "write": 67.2,
+      "spread": 0.0259
+     },
+     "long": {
+      "tokens": 100560,
+      "read": 3619.3,
+      "write": 62.6,
+      "spread": 0.0189
+     }
+    },
+    "8": {
+     "ctx": 262144,
+     "pool": 262144,
+     "short": {
+      "tokens": 4521,
+      "read": 2123.8,
+      "write": 67.9,
+      "spread": 0.0156
+     },
+     "long": {
+      "tokens": 100560,
+      "read": 3967.5,
+      "write": 65.4,
+      "spread": 0.0031
+     }
+    },
+    "4": {
+     "ctx": 262144,
+     "pool": 262144,
+     "short": {
+      "tokens": 4521,
+      "read": 2124.4,
+      "write": 66.2,
+      "spread": 0.0021
+     },
+     "long": {
+      "tokens": 100560,
+      "read": 3968.0,
+      "write": 64.8,
+      "spread": 0.0093
+     }
+    }
+   },
+   "room": {
+    "16": {
+     "pool": 262144,
+     "ctx": 262144,
+     "choice": {
+      "kv_bits": "16",
+      "cards": "0,1,2",
+      "free_vram": "0.3,1.5,0.3",
+      "max_seqs": 4
+     }
+    },
+    "8": {
+     "pool": 262144,
+     "ctx": 262144,
+     "choice": {
+      "kv_bits": "8",
+      "cards": "0,1,2",
+      "free_vram": "0.3,1.5,0.3",
+      "max_seqs": 4
+     }
+    },
+    "4": {
+     "pool": 262144,
+     "ctx": 262144,
+     "choice": {
+      "kv_bits": "4",
+      "cards": "0,1,2",
+      "free_vram": "0.3,1.5,0.3",
+      "max_seqs": 4
+     }
+    }
+   }
+  },
+  "deepseek": {
+   "kld": {
+    "to": "Compared with 16 bits. Both formats hold the same values.",
+    "at": {
+     "16": "reference",
+     "4": "0"
+    }
+   },
+   "cards": "0,1,2",
+   "date": "2026-12-29",
+   "build": "qengine-ca036d3",
+   "speed": {
+    "16": {
+     "ctx": 262144,
+     "pool": 262144,
+     "short": {
+      "tokens": 4526,
+      "read": 2510.2,
+      "write": 74.4,
+      "spread": 0.0863
+     },
+     "long": {
+      "tokens": 101172,
+      "read": 4141.6,
+      "write": 71.7,
+      "spread": 0.0076
+     }
+    },
+    "4": {
+     "ctx": 262144,
+     "pool": 262144,
+     "short": {
+      "tokens": 4526,
+      "read": 2539.0,
+      "write": 74.8,
+      "spread": 0.0824
+     },
+     "long": {
+      "tokens": 101172,
+      "read": 4126.7,
+      "write": 71.4,
+      "spread": 0.0221
+     }
+    }
+   },
+   "room": {
+    "16": {
+     "pool": 262144,
+     "ctx": 262144,
+     "choice": {
+      "kv_bits": "16",
+      "cards": "0,1,2",
+      "free_vram": "0.6,1.5,0.6",
+      "max_seqs": 4
+     }
+    },
+    "4": {
+     "pool": 262144,
+     "ctx": 262144,
+     "choice": {
+      "kv_bits": "4",
+      "cards": "0,1,2",
+      "free_vram": "0.6,1.5,0.6",
+      "max_seqs": 4
+     }
+    }
+   }
+  }
+ }
+}

@@ -1,5 +1,6 @@
 // GLM-5.3-Flash kernels (our own code; math of tools/glm/glm_model.py)
 #include "kernels.h"
+#include "format_kv.h"
 
 #include <cfloat>
 
@@ -8,8 +9,14 @@ namespace glm {
 // round 26 ([glm-p3-mlapos]): row strides (elements) of the MLA latent cache kc and the pooled index keys pk. Default:
 // one array per layer (KVLR / ID). Position-major (GLM_MLA_POS): the rows of every MLA layer at one position side by
 // side ([pos][layer][512], [pool][layer][128]); a layer's pointer is base + layer * 512 (128). Set per card at load.
+// [glm-kv-bits] The strides count units of the row form (format_kv.h: lat_t / key_t); the kernels that touch rows are
+// templates on the form, launched through kv_launch with the form of the process (kv_set_form, before the first launch).
 __constant__ int c_kst = KVLR;
 __constant__ int c_pst = ID;
+static_assert(KV_LAT == KVLR && KV_KEY == ID, "row sizes of format_kv.h");
+static KvId g_kv = KV_BF16;
+void kv_set_form(KvId id) { g_kv = id; }
+template <class Fn> static void kv_launch(Fn&& f) { kv_dispatch(g_kv, f); }
 void mla_set_strides(int kst, int pst) {
     CUDA_CHECK(cudaMemcpyToSymbol(c_kst, &kst, sizeof(int)));
     CUDA_CHECK(cudaMemcpyToSymbol(c_pst, &pst, sizeof(int)));

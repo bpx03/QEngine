@@ -7,8 +7,14 @@
 // Tiles: blockIdx.z = tile; tile = rows tj0 .. tj0 + tnt - 1 of ONE segment with the same chunk keys (host rule).
 // Included from engine.cu after kernels/attention_tc3.cuh.
 
-template <bool ONE, int NJ = 9>   // NJ: merge lanes x 32 >= the row's chunks (padding terms add exact zeros)
-__global__ void __launch_bounds__(128, 3) k_attn_tb3(const __grid_constant__ A_attn_tb A) {
+//
+// F ([ink-kv-bits], kv_form.h): the form of the K / V rows. Packed forms (full-attention layers) differ in four places only:
+// the copies bring codes + the keys' scales; S = sum over the scale groups of (q . levels) x K scale; P x V scale is the
+// A fragment of P V, a factor KVP above the value so that small weights stay normal fp16 numbers; the merged output is
+// turned back from the rotated basis. A 32-bit word of codes gives PW fragments (2 or 3 instructions each).
+constexpr float KVP = 4096.f;   // P <= 1, V scale <= sqrt(HD) / 7.5: products <= 6,200 (fp16)
+template <class F, bool ONE, int NJ>   // NJ: merge lanes x 32 >= the row's chunks (padding terms add exact zeros)
+__device__ __forceinline__ void b_attn_tb3(const A_attn_tb& A, const uint8_t* Sc) {
     __shared__ __align__(128) unsigned char kvb[2][4][16 * HD * 2];   // [K | V][warp][16 rows x 256 B, swizzled]
     __shared__ int lastv[5];
     // after the key loop: per-warp partials [4][15][HD] (rows 3 t + q < 15) then sm / sl [4][16] in the tile space
@@ -44,15 +50,38 @@ __global__ void __launch_bounds__(128, 3) k_attn_tb3(const __grid_constant__ A_a
     int s0 = (klo - kb0) >> 4;
     s0 += (w - s0 % 4 + 4) % 4;
     const int bfirst = kb0 + 16 * s0;
+    // packed rows: codes in the first half of the 256 B shared rows, the scales of two tiles (sbuf 0 / 1: the next K comes in
+    // while P V still reads this tile's) in the second; keys 2 tq (and 2 tq + 1) of a fragment lie in different banks
+    auto scat = [&](int key, int sbuf) { return ksb + (uint32_t)(key * 256 + 128 + sbuf * 64 + (key >> 1 & 3) * 16); };
+    auto issue_f = [&](int base, uint32_t sb, const void* plane, int sbuf) {   // sbuf >= 0: with the keys' scales
+        if constexpr (F::PACKED) {
+            const int rI = lane >> 1, hh = lane & 1;
+            const size_t row = sqo / HD + (size_t)kvh * A.cap + min(base + rI, khi);
+            constexpr int UL = F::CB / 32;   // 16 B units of a lane
+            const char* sp = (const char*)plane + row * F::CB + hh * UL * 16;
+#pragma unroll
+            for (int i = 0; i < UL; i++) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(sb + sw16(rI, hh * UL + i)), "l"(sp + 16 * i));
+            if (sbuf >= 0 && hh == 0) asm volatile("cp.async.ca.shared.global [%0], [%1], %2;" ::"r"(scat(rI, sbuf)), "l"(Sc + row * F::SCB), "n"(F::SCB));
+            __syncwarp();   // (a warp split by the lane test above would close the group twice: wait_group returns early)
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        }
+    };
+    int sbuf = 0;
     if (bfirst <= khi) {   // the first K / V tiles in flight before the Q / rel-bias loads
+        if constexpr (F::PACKED) {
+            issue_f(bfirst, ksb, A.Kc, 0);
+            issue_f(bfirst, vsb, A.Vc, -1);
+        } else {
         issue(bfirst, ksb, Kc_);
         issue(bfirst, vsb, Vc_);
+        }
     }
     const int rA = g, rB = g + 8;
     const bool vA = rA < 3 * nt_, vB = !ONE && rB < 3 * nt_;
     const int tA = j0 + (vA ? rA / 3 : 0), qA = rA % 3, tB = j0 + (vB ? rB / 3 : 0), qB = rB % 3;
     uint32_t qa0[8], qa2[8], qa1[8], qa3[8];
     float rrA[DREL], rrB[DREL];
+    auto qpack = [](float x, float y) { return F::PACKED ? pack_h2(x, y) : pack_bf2(x, y); };
     {   // the same values as scalar loads: float2 / float4 loads
         const float* qr = A.Q + (size_t)tA * QD + (size_t)(kvh * GQ + qA) * HD;
         const float* qs = A.Q + (size_t)tB * QD + (size_t)(kvh * GQ + qB) * HD;
@@ -60,12 +89,12 @@ __global__ void __launch_bounds__(128, 3) k_attn_tb3(const __grid_constant__ A_a
         for (int s = 0; s < 8; s++) {
             const int c = s * 16 + 2 * tq;
             const float2 a0 = vA ? *(const float2*)(qr + c) : make_float2(0.f, 0.f), a2 = vA ? *(const float2*)(qr + c + 8) : make_float2(0.f, 0.f);
-            qa0[s] = vA ? pack_bf2(a0.x, a0.y) : 0u;
-            qa2[s] = vA ? pack_bf2(a2.x, a2.y) : 0u;
+            qa0[s] = vA ? qpack(a0.x, a0.y) : 0u;
+            qa2[s] = vA ? qpack(a2.x, a2.y) : 0u;
             if (!ONE) {
                 const float2 b0 = vB ? *(const float2*)(qs + c) : make_float2(0.f, 0.f), b2 = vB ? *(const float2*)(qs + c + 8) : make_float2(0.f, 0.f);
-                qa1[s] = vB ? pack_bf2(b0.x, b0.y) : 0u;
-                qa3[s] = vB ? pack_bf2(b2.x, b2.y) : 0u;
+                qa1[s] = vB ? qpack(b0.x, b0.y) : 0u;
+                qa3[s] = vB ? qpack(b2.x, b2.y) : 0u;
             } else
                 qa1[s] = qa3[s] = 0u;
         }
@@ -92,6 +121,37 @@ __global__ void __launch_bounds__(128, 3) k_attn_tb3(const __grid_constant__ A_a
         asm volatile("cp.async.wait_group 1;" ::: "memory");
         __syncwarp();
         float s[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+        if constexpr (F::PACKED) {
+            constexpr int SG = 8 / F::GROUPS, NF = F::PW / 2;   // k16 steps of a scale group, steps in a unit
+#pragma unroll
+            for (int gr = 0; gr < F::GROUPS; gr++) {
+                float c[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+#pragma unroll
+                for (int u = gr * SG / NF; u < (gr + 1) * SG / NF; u++)
+#pragma unroll
+                    for (int nt = 0; nt < 2; nt++) {
+                        uint32_t cw;
+                        asm volatile("ld.shared.u32 %0, [%1];" : "=r"(cw) : "r"(ksb + sw16(nt * 8 + g, u) + 4 * tq));
+#pragma unroll
+                        for (int f = 0; f < NF; f++) {
+                            const int st = u * NF + f;
+                            const uint32_t b0 = F::pair(cw, 2 * f), b1 = F::pair(cw, 2 * f + 1);
+                            if (ONE) mma_f16(c[nt], qa0[st], 0u, qa2[st], 0u, b0, b1);
+                            else mma_f16(c[nt], qa0[st], qa1[st], qa2[st], qa3[st], b0, b1);
+                        }
+                    }
+#pragma unroll
+                for (int nt = 0; nt < 2; nt++)
+#pragma unroll
+                    for (int e = 0; e < 2; e++) {   // the K scale of key (nt, tq, e)
+                        uint16_t h;
+                        asm volatile("ld.shared.u16 %0, [%1];" : "=h"(h) : "r"(scat(nt * 8 + 2 * tq + e, sbuf) + 2 * gr));
+                        const float k = __half2float(*(const __half*)&h);
+                        s[nt][e] += c[nt][e] * k;
+                        if (!ONE) s[nt][2 + e] += c[nt][2 + e] * k;
+                    }
+            }
+        } else
 #pragma unroll
         for (int nt = 0; nt < 2; nt++)
 #pragma unroll
@@ -104,6 +164,9 @@ __global__ void __launch_bounds__(128, 3) k_attn_tb3(const __grid_constant__ A_a
                 else mma_bf16(s[nt], qa0[st], qa1[st], qa2[st], qa3[st], b0, b1);
             }
         __syncwarp();
+        if constexpr (F::PACKED) {
+            if (nxt) issue_f(base + 64, ksb, A.Kc, sbuf ^ 1);
+        } else
         if (nxt) issue(base + 64, ksb, Kc_);
         float mxA = -INFINITY, mxB = -INFINITY;
 #pragma unroll
@@ -184,6 +247,42 @@ __global__ void __launch_bounds__(128, 3) k_attn_tb3(const __grid_constant__ A_a
         if (nxt) asm volatile("cp.async.wait_group 1;" ::: "memory");
         else asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncwarp();
+        if constexpr (F::PACKED) {
+            constexpr int NU = 16 / F::PW, HG = 16 / F::GROUPS;   // units of a row, half-steps of a scale group
+            uint32_t pf[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) pf[i] = ONE && (i & 1) ? 0u : pack_h2(p[i >> 1][2 * (i & 1)] * KVP, p[i >> 1][2 * (i & 1) + 1] * KVP);
+            uint32_t pg[4] = {0u, 0u, 0u, 0u};
+            int have = -1;
+#pragma unroll
+            for (int u = 0; u < NU; u += 2) {
+                uint32_t b[2][2];
+                const int mrow = (lane & 7) + ((lane >> 3) & 1) * 8, mu = u + (lane >> 4);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(b[0][0]), "=r"(b[0][1]), "=r"(b[1][0]), "=r"(b[1][1])
+                             : "r"(vsb + sw16(mrow, mu)));
+#pragma unroll
+                for (int f = 0; f < 2 * F::PW; f++) {
+                    const int hs = u * F::PW + f, gr = hs / HG;
+                    if (gr != have) {   // (compile time) P x the V scales of this group: keys 2 tq, 2 tq + 1 of each half tile
+                        have = gr;
+#pragma unroll
+                        for (int nt = 0; nt < 2; nt++) {
+                            uint16_t h0, h1;
+                            asm volatile("ld.shared.u16 %0, [%1];" : "=h"(h0) : "r"(scat(nt * 8 + 2 * tq, sbuf) + 2 * (F::GROUPS + gr)));
+                            asm volatile("ld.shared.u16 %0, [%1];" : "=h"(h1) : "r"(scat(nt * 8 + 2 * tq + 1, sbuf) + 2 * (F::GROUPS + gr)));
+                            const uint32_t vs2 = (uint32_t)h0 | (uint32_t)h1 << 16;
+                            pg[2 * nt] = pf::hmul2u(pf[2 * nt], vs2);
+                            if (!ONE) pg[2 * nt + 1] = pf::hmul2u(pf[2 * nt + 1], vs2);
+                        }
+                    }
+                    mma_f16(o[hs], pg[0], pg[1], pg[2], pg[3], F::pair(b[f / F::PW][0], f % F::PW), F::pair(b[f / F::PW][1], f % F::PW));
+                }
+            }
+            __syncwarp();
+            if (nxt) issue_f(base + 64, vsb, A.Vc, -1);
+            sbuf ^= 1;
+        } else {
         const uint32_t pa0 = pack_h2(p[0][0], p[0][1]), pa2 = pack_h2(p[1][0], p[1][1]);
         const uint32_t pa1 = ONE ? 0u : pack_h2(p[0][2], p[0][3]), pa3 = ONE ? 0u : pack_h2(p[1][2], p[1][3]);
 #pragma unroll
@@ -198,7 +297,13 @@ __global__ void __launch_bounds__(128, 3) k_attn_tb3(const __grid_constant__ A_a
         }
         __syncwarp();
         if (nxt) issue(base + 64, vsb, Vc_);
+        }
     }
+    if constexpr (F::PACKED)
+#pragma unroll
+        for (int j = 0; j < 16; j++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) o[j][e] *= 1.f / KVP;
     asm volatile("cp.async.wait_group 0;" ::: "memory");
     __syncthreads();   // K / V tiles dead: their space holds the per-warp partials [4][16][HD] fp32 (32 KB)
     float (*sacc)[15][HD] = (float (*)[15][HD])&kvb[0][0][0];
@@ -317,6 +422,7 @@ __global__ void __launch_bounds__(128, 3) k_attn_tb3(const __grid_constant__ A_a
 #pragma unroll 8
             for (int zz = 0; zz < NS; zz++) o3[q] += we[q][zz] * __ldcg(A.pa + (b0 + zz) * HD + dd);
         }
+        if constexpr (F::PACKED) kv_unrotate<GQ>(o3, dd, (float (*)[HD])(&kvb[0][0][0] + GQ * TB_NSX * 4));   // (behind we[]: free here)
 #pragma unroll
         for (int q = 0; q < GQ; q++) {
             const int h = kvh * GQ + q;
@@ -328,3 +434,7 @@ __global__ void __launch_bounds__(128, 3) k_attn_tb3(const __grid_constant__ A_a
         __syncthreads();   // we[] reuse by the next token
     }
 }
+template <bool ONE, int NJ = 9>
+__global__ void __launch_bounds__(128, 3) k_attn_tb3(const __grid_constant__ A_attn_tb A) { b_attn_tb3<KvBf16, ONE, NJ>(A, nullptr); }
+template <class F, bool ONE, int NJ = 9>
+__global__ void __launch_bounds__(128, 3) k_attn_tb3_f(const __grid_constant__ A_attn_tb A, const uint8_t* Sc) { b_attn_tb3<F, ONE, NJ>(A, Sc); }

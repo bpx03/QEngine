@@ -3,10 +3,8 @@
 // - Captured graphs hold addresses inside page 0 (Layer::kv, ik, S, hist) and the tables, never a sequence's pages: a conversation that joins needs no new graph.
 // - The tables change on the cards' main stream, in order with the steps: pages can be added while a pass is still running.
 // - Page 0 holds the K/V rows of the spare sequence and is always valid: places of an attention that select nothing read row 0 of the pool. Page 1 is the spare's state.
-constexpr u64 SBYTES = (u64)GHC * GV * GK * 4, RBYTES = (u64)HRING * NCONV * 4;   // of a layer: state, ring of raw projections
-// SLY layers fit a page in every form (kv_split.h): with 8 layers of K/V (without the MTP layer, the smallest page). 2 / 3 / 4 cards: 4.67, 4.98, 5.14 of 5.41 MB. The original mode has the same state and
-// K/V rows, unrounded K/V rows (test) are larger; with K/V in host memory a state page takes `sr` pages of index rows (pool_init)
-static_assert(SLY * (SBYTES + RBYTES) <= (u64)kv_pr(true) * 8 * (KvF<false>::kvb + KvF<false>::ixb) && KvF<true>::kvb >= KvF<false>::kvb, "a page of the pool holds SLY layers of a recurrent state");
+// A page holds SLY layers of a recurrent state in every form (shape_of): with 8 layers of K/V (without the MTP layer, the smallest page). 2 / 3 / 4 cards: 4.67, 4.98, 5.14 of 5.41 MB. The original mode has
+// the same state and K/V rows, unrounded K/V rows (test) are larger; with K/V in host memory a state page takes `sr` pages of index rows (pool_init)
 
 constexpr int RAM_SLAB = 16;          // Config::kv_ram: pages of host rows registered at a time (0.23 GB on all cards)
 constexpr int RAM_START = 64;          // so many are pinned from the start on, also while the server is idle (0.93 GB, 190K positions)
@@ -15,9 +13,9 @@ constexpr size_t RAM_PIECE = 1 << 20;  // of that memory, at a time
 
 // The host-RAM plan of memory_budget.h (Flash-Next's rules) for the K/V pool in host memory, as for Flash-Next's KV pool in RAM; the archive's budget stays capi.cpp's.
 // kv_one: one conversation's context; tok: host bytes per position
-static qe_hostbudget::Out host_plan(double kv_want, double kv_one, double kv_seats, double tok) {
+static qe_hostbudget::Out host_plan(int ng, double kv_want, double kv_one, double kv_seats, double tok) {
     qe_hostbudget::In in;
-    in.tag = "mistral5: ", in.qfn = kv_want > 0, in.cards = NG;   // (qfn: only the plan's KV-pool step; no experts, no n-gram table)
+    in.tag = "mistral5: ", in.qfn = kv_want > 0, in.cards = ng;   // (qfn: only the plan's KV-pool step; no experts, no n-gram table)
     in.total = (double)qe_hostmem::total(), in.avail = (double)qe_hostmem::available(true);
     const qe_hostmem::CgroupMem cg = qe_hostmem::cgroup_mem();
     in.cg_limit = cg.limit, in.cg_anon = cg.anon;
@@ -27,21 +25,21 @@ static qe_hostbudget::Out host_plan(double kv_want, double kv_one, double kv_sea
 }
 
 void Engine::Impl::pool_init() {
-    const int S = cfg.seqs, pr = kv_pr(cfg.kv_split);      // (rows of a page with the equal split)
+    const int S = cfg.seqs, pr = kv_pr(cfg.kv_split, ng);      // (rows of a page with the equal split)
     const bool ram = cfg.kv_ram;
     MCHECK(!ram || cfg.kv_split, "K/V rows in host memory need the split cache (--kv ram, M5_KV=ram)");
-    int nl = cfg.mtp ? 1 : 0, np = kv_pages(cfg.ctx);
+    int nl = cfg.mtp ? 1 : 0, np = kv_pages(cfg.ctx, sh.KVPG);
     for (const Block& b : blocks) nl += b.mqa;
-    const u64 kb = c[0].kvb(), ib = c[0].ixb(), rb = kb + ib, pbf = (u64)pr * nl * rb, ST = SLY * (SBYTES + RBYTES);
+    const u64 kb = c[0].kvb(), ib = c[0].ixb(), rb = kb + ib, ST = sh.state_page(), pbf = ram ? (u64)pr * nl * rb : (u64)kv_page_bytes((long long)pr * nl, (int)kb, (int)ib, ST);
     const u64 pb = ram ? (u64)pr * nl * ib : pbf, kpb = ram ? (u64)pr * nl * kb : pbf;   // VRAM of a page; its K/V rows (host memory with ram)
-    sr = ram ? (int)((ST + pb - 1) / pb) : 1;
+    sr = (int)((ST + pb - 1) / pb);                        // FP8 and BF16 rows on the cards: 1; 4 bits: 2, on one card 1 (kv_page_bytes)
     const u64 sb = (u64)sr * pb, mapb = ram ? (u64)pr * nl * 4 : 0, cacheb = ram ? (u64)nl * cfg.kv_cache * (kb + 8) : 0;
-    const double tok = (double)NG * kpb / KVPG;          // host bytes per position with ram, all cards
+    const double tok = (double)ng * kpb / sh.KVPG;          // host bytes per position with ram, all cards
     long long even = 0;                                    // positions that the equal split has for one conversation
     bool vram = false, un = false;                         // only the cards bound them; an uneven split
-    MCHECK(pbf % kb == 0 && pbf % ib == 0 && sb >= ST && (!ram || cfg.kv_cache >= 256), "a page of %llu bytes, a cache of %d rows", pb, cfg.kv_cache);
-    const int fixed = ram ? 2 * sr : POOL_FIXED;           // page 0: the spare's K/V rows; state page 1 (with ram the pages sr .. 2 sr - 1): its state
-    npages = cfg.pool > 0 ? cfg.pool : S * (np + SPG * sr + (sr > 1 ? sr : 0)) + fixed;   // (sr: room to align the states)
+    MCHECK(kpb % kb == 0 && pb % ib == 0 && sb >= ST && (!ram || cfg.kv_cache >= 256), "a page of %llu bytes, a cache of %d rows", pb, cfg.kv_cache);
+    const int fixed = sr > 1 ? 2 * sr : POOL_FIXED;        // page 0: the spare's K/V rows; state page 1 (where a state takes several pages: sr .. 2 sr - 1): its state
+    npages = cfg.pool > 0 ? cfg.pool : S * seat_pages(sh, cfg.ctx, sr) + fixed;
     std::string bound = cfg.pool > 0 ? "M5_TEST_POOL" : "every conversation's whole context";
     if (cfg.pool < 0) {
         npages = 1 << 30;
@@ -49,42 +47,42 @@ void Engine::Impl::pool_init() {
             size_t f = 0, t = 0;
             k.use();
             CU(qe_mem_info(&f, &t));
-            npages = std::min(npages, (int)std::max(0., (f - pool_spare(k.r) * 1073741824. - cacheb) / (pb + mapb)));
+            npages = std::min(npages, (int)std::max(0., (f - pool_spare(k.r, ng) * 1073741824. - cacheb) / (pb + mapb)));
         }
         bound = ram ? "the VRAM for index rows" : "the VRAM";
         if (const int x = kv_pages_listed((long long)pbf); !ram && npages > x) npages = x, bound = "32 GiB on a card, as far as a prompt can read";
-        if (ram && cfg.ram_most > 0) npages = std::min<long long>(npages, cfg.ram_most / KVPG + fixed);
+        if (ram && cfg.ram_most > 0) npages = std::min<long long>(npages, cfg.ram_most / sh.KVPG + fixed);
         const int most = npages;
-        const double one = (double)np * KVPG * tok, seats = (double)S * one;
+        const double one = (double)np * sh.KVPG * tok, seats = (double)S * one;
         if (ram) {                                         // the host's share: the setting, else the plan with as much as the VRAM allows
             const long long set = cfg.ram_tokens > 0 ? cfg.ram_tokens : cfg.ram_gib > 0 ? (long long)(cfg.ram_gib * 1073741824. / tok) : 0;
-            const double want = (double)(set > 0 ? std::min<long long>(set, (long long)(npages - fixed) * KVPG) : (long long)(npages - fixed) * KVPG) * tok;
-            const qe_hostbudget::Out o = host_plan(want, std::min(one, 65536. * tok), seats, tok);   // below one context's pool the context shrinks (below)
-            const int hp = (int)std::min<double>(o.kv / tok / KVPG + fixed, 1 << 30);
-            if (set > 0 && set < (long long)(npages - fixed) * KVPG) bound = "the setting (M5_KV_RAM_TOKENS)";
+            const double want = (double)(set > 0 ? std::min<long long>(set, (long long)(npages - fixed) * sh.KVPG) : (long long)(npages - fixed) * sh.KVPG) * tok;
+            const qe_hostbudget::Out o = host_plan(ng, want, std::min(one, 65536. * tok), seats, tok);   // below one context's pool the context shrinks (below)
+            const int hp = (int)std::min<double>(o.kv / tok / sh.KVPG + fixed, 1 << 30);
+            if (set > 0 && set < (long long)(npages - fixed) * sh.KVPG) bound = "the setting (M5_KV_RAM_TOKENS)";
             if (hp < npages) npages = hp;
-            if (o.kv < want - tok * KVPG) bound = "the host RAM (memory_budget.h plan: room and MemAvailable - margin)";
+            if (o.kv < want - tok * sh.KVPG) bound = "the host RAM (memory_budget.h plan: room and MemAvailable - margin)";
             for (const std::string& w : o.warn) fprintf(stderr, "mistral5: WARNING %s\n", w.c_str());
         }
-        even = std::max(npages - SPG * sr - fixed, 0) * (long long)KVPG, vram = npages == most;
-        un = pool_uneven(S, nl, even, vram, tok, bound), np = kv_pages(cfg.ctx);
-        MCHECK(!cfg.whole || un || !vram || npages >= np + SPG * sr + fixed, "cannot allocate the whole K/V pool: %d pages fit (%s), a context of %d tokens needs %d", npages, bound.c_str(), cfg.ctx,
-               np + SPG * sr + fixed);
-        MCHECK(!cfg.ram_must || un || vram || npages >= np + SPG * sr + fixed, "the K/V rows of a context of %d tokens do not fit: %d pages (%s), %d needed", cfg.ctx, npages, bound.c_str(), np + SPG * sr + fixed);
+        even = std::max(npages - sh.SPG * sr - fixed, 0) * (long long)sh.KVPG, vram = npages == most;
+        un = pool_uneven(S, nl, even, vram, tok, bound), np = kv_pages(cfg.ctx, sh.KVPG);
+        MCHECK(!cfg.whole || un || !vram || npages >= np + sh.SPG * sr + fixed, "cannot allocate the whole K/V pool: %d pages fit (%s), a context of %d tokens needs %d", npages, bound.c_str(), cfg.ctx,
+               np + sh.SPG * sr + fixed);
+        MCHECK(!cfg.ram_must || un || vram || npages >= np + sh.SPG * sr + fixed, "the K/V rows of a context of %d tokens do not fit: %d pages (%s), %d needed", cfg.ctx, npages, bound.c_str(), np + sh.SPG * sr + fixed);
         if (un) {}
-        else if (const int fit = (npages - SPG * sr - fixed) * KVPG / 4096 * 4096; fit >= 4096 && npages < np + SPG * sr + fixed) {   // the context gets what is there; the buffers made for a longer one stay
-            cfg.ctx = fit, np = kv_pages(fit);
+        else if (const int fit = (npages - sh.SPG * sr - fixed) * sh.KVPG / 4096 * 4096; fit >= 4096 && npages < np + sh.SPG * sr + fixed) {   // the context gets what is there; the buffers made for a longer one stay
+            cfg.ctx = fit, np = kv_pages(fit, sh.KVPG);
             while (!buckets.empty() && buckets.back() >= fit) buckets.pop_back();
             buckets.push_back(fit);
         }
-        MCHECK(un || npages >= np + SPG * sr + fixed, "cannot allocate the K/V pool: %d pages fit (%s), a context of %d tokens needs %d", npages, bound.c_str(), cfg.ctx, np + SPG * sr + fixed);
+        MCHECK(un || npages >= np + sh.SPG * sr + fixed, "cannot allocate the K/V pool: %d pages fit (%s), a context of %d tokens needs %d", npages, bound.c_str(), cfg.ctx, np + sh.SPG * sr + fixed);
     }
     else un = pool_uneven(S, nl, 0, false, tok, bound);
     MCHECK(ram || npages <= kv_pages_listed((long long)pbf), "a K/V pool of %.1f GiB on a card: a prompt can read 32 GiB of it; fewer sequences or a shorter context", npages * (double)pbf / 1073741824.);
     pages.assign(S + 1, {}), spages.assign(S + 1, spare());
     if (cfg.pool == 0 && un) for (int s = 0; s < S; s++) {
         for (int i = 0; i < np; i++) pages[s].push_back(1 + s * np + i);
-        for (int g = 0; g < SPG; g++) spages[s][g] = s * SPG + g;
+        for (int g = 0; g < sh.SPG; g++) spages[s][g] = s * sh.SPG + g;
     } else if (cfg.pool == 0) for (int s = 0, at = fixed; s < S; s++) {   // every sequence has its whole context from the start
         for (int i = 0; i < np; i++) pages[s].push_back(at++);
         for (int& x : spages[s]) { const int q = (at + sr - 1) / sr; x = q, at = (q + 1) * sr; }
@@ -96,21 +94,21 @@ void Engine::Impl::pool_init() {
         MCHECK(ok, "K/V rows in host memory: the cards cannot use host pointers of registered memory");
 #endif
     }
-    double vb[NG] = {}, cb[NG] = {};                       // for the start line: index rows and map, row cache
-    for (int r = 0, before = 0; r < NG; before += c[r++].pr()) {
+    double vb[MAXCARDS] = {}, cb[MAXCARDS] = {};                       // for the start line: index rows and map, row cache
+    for (int r = 0, before = 0; r < ng; before += c[r++].pr()) {
         Card& k = c[r];
         k.use();
-        const u64 pr = k.pr(), pbf = pr * nl * rb, pb = ram ? pr * nl * ib : pbf, kpb = ram ? pr * nl * kb : pbf, sb = un ? (u64)ends.sb : sr * pb, pool = un ? (u64)ends.bytes(r) : npages * pb;
+        const u64 pr = k.pr(), pbf = ram ? pr * nl * rb : (u64)kv_page_bytes((long long)pr * nl, (int)kb, (int)ib, ST), pb = ram ? pr * nl * ib : pbf, kpb = ram ? pr * nl * kb : pbf, sb = un ? (u64)ends.sb : sr * pb, pool = un ? (u64)ends.bytes(r) : npages * pb;
         const int P = un ? cache_rows[r] : cfg.kv_cache;
         MCHECK(!ram || RAM_SLAB * kpb % 4096 == 0, "card %d: a slab of %d pages of %llu bytes does not end where a page of the host ends", r, RAM_SLAB, kpb);
         hlen[r] = ram ? npages * kpb : 0, vb[r] = npages * (double)(pb + pr * nl * 4), cb[r] = (double)nl * P * (kb + 8);
         // the pool: an address range of the card mapped in chunks of 2 MB (qe_vmm::Range, as the 27B pool), zeroed; with P2P the other cards read it too.
         // Same bytes as one cudaMalloc; chunks of pages lent to the vision encoder go to the driver and come back (unmap_pages, remap_pages)
         MCHECK(vr[r].reserve(dev_of(r), pool, (size_t)2 << 20, "mistral5 pool"), "card %d: cannot reserve %.2f GiB of addresses for the pool (VMM)", r, pool / 1073741824.);
-        MCHECK(vr[r].map_upto(pool, k.s, nullptr, link.p2p), "card %d: cannot allocate the pool, %.2f GiB%s", r, pool / 1073741824., Card::peer_room(pool - std::min<u64>(pool, vr[r].mapped_bytes())).c_str());
+        MCHECK(vr[r].map_upto(pool, k.s, nullptr, link.p2p), "card %d: cannot allocate the pool, %.2f GiB%s", r, pool / 1073741824., k.peer_room(pool - std::min<u64>(pool, vr[r].mapped_bytes())).c_str());
         k.used += vr[r].total;
         k.pool = vr[r].base, k.pgt = k.mal<int>((u64)(S + 1) * np, true), k.pb = pb, k.np = np;
-        k.kpb = kpb, k.sb = sb, k.pbf = pbf, k.pbo = k.split ? before * (u64)nl * rb : r * pbf, k.spool = un ? k.pool + ends.top[r] : k.pool, k.ram = ram;
+        k.kpb = kpb, k.sb = sb, k.pbf = pbf, k.pbo = ram ? before * (u64)nl * rb : r * pbf, k.spool = un ? k.pool + ends.top[r] : k.pool, k.ram = ram;
         int* map = nullptr;
         if (ram) {
 #ifdef _WIN32
@@ -143,9 +141,9 @@ void Engine::Impl::pool_init() {
         for (size_t b = 0; b < blocks.size(); b++) {
             Layer& l = k.L[b];
             if (blocks[b].mqa) kv(l);
-            else l.S = (float*)(k.spool + g % SLY * (SBYTES + RBYTES)), l.hist = l.S + SBYTES / 4, l.g = g++ / SLY;
+            else l.S = (float*)(k.spool + g % sh.SLY * (sh.SBYTES + sh.RBYTES)), l.hist = l.S + sh.SBYTES / 4, l.g = g++ / sh.SLY;
         }
-        MCHECK(g <= SPG * SLY, "%d recurrent layers", g);
+        MCHECK(g <= sh.SPG * sh.SLY, "%d recurrent layers", g);
         if (cfg.mtp) {
             kv(mt[r].L[0]);
             mb[r].L[0].kv = mt[r].L[0].kv, mb[r].L[0].ik = mt[r].L[0].ik, mb[r].L[0].kc = mt[r].L[0].kc;
@@ -157,7 +155,7 @@ void Engine::Impl::pool_init() {
 #endif
     if (ram) {
         MCHECK(ram_pin(cfg.pool == 0 ? npages - 1 : std::min(npages, RAM_START) - 1), "cannot pin host memory for the K/V rows");
-        const long long pos = (long long)(npages - (un ? 1 : fixed)) * KVPG;
+        const long long pos = (long long)(npages - (un ? 1 : fixed)) * sh.KVPG;
         char b[512];
 #ifdef _WIN32
         const char* const when = "from the start";
@@ -167,8 +165,8 @@ void Engine::Impl::pool_init() {
         snprintf(b, sizeof b, "mistral5: K/V in host RAM: a pool of %lld positions for all conversations together (bound by %s), %.1f GB of host RAM pinned %s (%.0f B per position); "
                  "VRAM per card %.2f GB of index rows + %.0f MB row cache (%d rows per layer)", pos, bound.c_str(), pos * tok / 1e9, when, tok, npages * (double)(pb + mapb) / 1e9, cacheb / 1e6, cfg.kv_cache);
         if (un) snprintf(b, sizeof b, "mistral5: K/V in host RAM: a pool of %lld positions for all conversations together (bound by %s), %.1f GB of host RAM pinned %s (%.0f B per position); "
-                         "VRAM on cards 0 / 1 / 2: %.2f / %.2f / %.2f GB of index rows + %.0f / %.0f / %.0f MB row cache", pos, bound.c_str(), pos * tok / 1e9, when, tok, vb[0] / 1e9, vb[1] / 1e9, vb[NG - 1] / 1e9,
-                         cb[0] / 1e6, cb[1] / 1e6, cb[NG - 1] / 1e6);
+                         "VRAM on cards 0 / 1 / 2: %.2f / %.2f / %.2f GB of index rows + %.0f / %.0f / %.0f MB row cache", pos, bound.c_str(), pos * tok / 1e9, when, tok, vb[0] / 1e9, vb[1] / 1e9, vb[ng - 1] / 1e9,
+                         cb[0] / 1e6, cb[1] / 1e6, cb[ng - 1] / 1e6);
         ram_line = b;
         fprintf(stderr, "%s\n", b);
     }
@@ -194,7 +192,7 @@ bool Engine::Impl::slab_reg(int r) {      // the card's next slab, under pin_mu;
 }
 void Engine::Impl::slabs_done(const char* how, double ms) {   // pages below `pinned`: registered on every card
     size_t n = regs[0].size();
-    for (const auto& v : regs) n = std::min(n, v.size());
+    for (int r = 0; r < ng; r++) n = std::min(n, regs[r].size());
     const int now = std::min(npages, (int)n * RAM_SLAB);
     if (now != pinned) fprintf(stderr, "mistral5: K/V in host RAM: pages %d -> %d pinned (%.2f GB)%s, %.0f ms\n", pinned, now, (double)now * host_page() / 1e9, how, ms);
     pinned = now;
@@ -207,15 +205,15 @@ bool Engine::Impl::ram_pin(int top) {   // false: the host has no memory to pin 
     const auto t0 = std::chrono::steady_clock::now();
     const size_t had = (pinned + RAM_SLAB - 1) / RAM_SLAB, slabs = (want + RAM_SLAB - 1) / RAM_SLAB;
     std::vector<std::pair<char*, size_t>> v;               // fresh memory, in pieces
-    for (int r = 0; r < NG; r++) {
+    for (int r = 0; r < ng; r++) {
         const u64 to = (u64)want * c[r].kpb;
         for (u64 a = ((u64)regs[r].size() * RAM_SLAB * c[r].kpb + slab_in[r]) / 4096 * 4096; a < to; a += RAM_PIECE) v.push_back({hkv[r] + a, (size_t)((std::min<u64>(RAM_PIECE, to - a) + 4095) / 4096 * 4096)});
     }
     std::atomic<size_t> at{0};
     if (!v.empty()) par(std::min<int>(RAM_FAULT, (int)v.size()), [&](int) { for (size_t i; (i = at++) < v.size();) fault_in(v[i].first, v[i].second); });
-    for (int r = 0; r < NG; r++) while (regs[r].size() < slabs) if (!slab_reg(r)) {
+    for (int r = 0; r < ng; r++) while (regs[r].size() < slabs) if (!slab_reg(r)) {
         for (auto& g : regs) while (g.size() > had) cudaHostUnregister(g.back()), g.pop_back();
-        for (int g = 0; g < NG; g++) slab_in[g] = 0;
+        for (int g = 0; g < ng; g++) slab_in[g] = 0;
         ram_drop(pinned, want);
         return false;
     }
@@ -223,7 +221,7 @@ bool Engine::Impl::ram_pin(int top) {   // false: the host has no memory to pin 
     return true;
 }
 void Engine::Impl::ram_drop(int from, int to) {            // the memory of pages [from, to) back to the system
-    for (int r = 0; r < NG; r++) {
+    for (int r = 0; r < ng; r++) {
         const u64 a = ((u64)from * c[r].kpb + 4095) / 4096 * 4096, b = ((u64)to * c[r].kpb) / 4096 * 4096;
         if (b > a) madvise(hkv[r] + a, b - a, MADV_DONTNEED);
     }
@@ -236,7 +234,7 @@ int Engine::Impl::ram_ahead(int top, bool pin) {
     const int want = std::min(npages, (top + RAM_SLAB) / RAM_SLAB * RAM_SLAB);
     if (want <= pinned) return 0;
     int r = 0;
-    for (int g = 1; g < NG; g++) if (regs[g].size() < regs[r].size()) r = g;
+    for (int g = 1; g < ng; g++) if (regs[g].size() < regs[r].size()) r = g;
     const int a = (int)regs[r].size() * RAM_SLAB;
     const u64 len = (u64)(std::min(npages, a + RAM_SLAB) - a) * c[r].kpb;
     const auto now = std::chrono::steady_clock::now();
@@ -266,7 +264,7 @@ int Engine::Impl::ram_unpin(int top) {
     if (keep >= pinned && (int)most * RAM_SLAB <= keep) return 0;
     sync_all();
     const size_t slabs = (keep + RAM_SLAB - 1) / RAM_SLAB;
-    for (int r = 0; r < NG; r++) {
+    for (int r = 0; r < ng; r++) {
         while (regs[r].size() > slabs) cudaHostUnregister(regs[r].back()), regs[r].pop_back();
         slab_in[r] = 0;
     }
@@ -283,7 +281,7 @@ void Engine::Impl::set_pages(int s) {
     for (Card& k : c) {
         k.use();
         CU(cudaMemcpyAsync(k.pgt + (size_t)s * k.np, t.data(), t.size() * 4, cudaMemcpyHostToDevice, k.s));
-        for (int g = 0; g < SPG; g++) CU(cudaMemcpyAsync(&k.ctl->st[g][s], &spages[s][g], 4, cudaMemcpyHostToDevice, k.s));
+        for (int g = 0; g < sh.SPG; g++) CU(cudaMemcpyAsync((char*)k.ctl + ctl_st(g, s), &spages[s][g], 4, cudaMemcpyHostToDevice, k.s));
     }
 }
 std::vector<char> Engine::Impl::rows(const Card& k, const Layer& l, int seq, int n, bool index) {
@@ -300,9 +298,10 @@ std::vector<char> Engine::Impl::rows(const Card& k, const Layer& l, int seq, int
 size_t Engine::page_bytes(int card) const { return m->c[card].pb; }
 size_t Engine::pool_chunk() const { return m->vr[0].chunk; }
 size_t Engine::unmap_pages(int card, const std::vector<int>& lent) {
+    const int ng = m->ng;
     Impl& e = *m;
     e.alive();
-    MCHECK(card >= 0 && card < NG, "card %d", card);
+    MCHECK(card >= 0 && card < ng, "card %d", card);
     qe_vmm::Range& v = e.vr[card];
     const u64 pb = e.c[card].pb, C = v.chunk;
     std::vector<int> p(lent);
@@ -321,9 +320,10 @@ size_t Engine::unmap_pages(int card, const std::vector<int>& lent) {
     return freed;
 }
 bool Engine::remap_pages(int card) {
+    const int ng = m->ng;
     Impl& e = *m;
     e.alive();
-    MCHECK(card >= 0 && card < NG, "card %d", card);
+    MCHECK(card >= 0 && card < ng, "card %d", card);
     e.c[card].use();
     return e.vr[card].map_chunks(0, e.vr[card].ch.size(), e.c[card].s, nullptr, e.link.p2p);   // (the released ones only, zeroed; false: the driver has not got the memory now)
 }
@@ -342,7 +342,7 @@ void Engine::image_rows(int base, const void* rows, int n) {
         e.sync_all();
         qe_img::grow(e.img, e.img_cap, base + n, base, H, 0, [&](::bf16* t) {
             const bf16* d = (const bf16*)t;
-            for (Card& k : e.c) { k.use(); CU(cudaMemcpyToSymbol(g_img, &d, sizeof d)); }
+            for (Card& k : e.c) { k.use(); e.symbols(d, nullptr); }
         });
     }
     memcpy(e.img + (size_t)base * H, rows, (size_t)n * H * 2);
@@ -382,24 +382,26 @@ void Engine::give(int seq, const PageSet& p) {
 // ---- copies between pages and host memory
 // In host memory a page of K/V looks as on the cards, card after card. A page of a state is the states of its layers, then of the ring only the three rows that the next token's conv reads.
 struct Engine::Mark {
-    cudaEvent_t ev[NG] = {};
-    ~Mark() { for (int r = 0; r < NG; r++) if (ev[r]) use_rank(r), cudaEventDestroy(ev[r]); }
+    cudaEvent_t ev[MAXCARDS] = {};
+    ~Mark() { for (int r = 0; r < MAXCARDS; r++) if (ev[r]) use_rank(r), cudaEventDestroy(ev[r]); }
 };
 constexpr int RKEEP = 3;
-constexpr u64 RROW = NCONV * 4, SPIECE = SLY * (SBYTES + RKEEP * RROW);   // of a card
+constexpr u64 rrow(const Shape& s) { return s.NCONV * 4; }   // bytes of a row of the ring
+constexpr u64 spiece(const Shape& s) { return s.SLY * (s.SBYTES + RKEEP * rrow(s)); }   // of a page of a state in host memory, of a card
 std::shared_ptr<Engine::Mark> Engine::mark() {
     auto k = std::make_shared<Mark>();
     for (Card& c : m->c) { c.use(); CU(cudaEventCreateWithFlags(&k->ev[c.r], cudaEventDisableTiming)); CU(cudaEventRecord(k->ev[c.r], c.s)); }
     return k;
 }
-size_t Engine::kv_bytes() const { const Card& k = m->c[NG - 1]; return k.pbo + k.pbf; }
+size_t Engine::kv_bytes() const { const Card& k = m->c[m->ng - 1]; return k.pbo + k.pbf; }
 size_t Engine::cold_bytes() const { size_t b = 0; for (u64 x : m->coldb) b += x; return b; }
-size_t Engine::state_bytes() const { return NG * SPG * SPIECE; }
-void Engine::snapshot(int seq, const std::array<int, SPG>& to) {
+size_t Engine::state_bytes() const { return m->ng * m->sh.SPG * spiece(m->sh); }
+void Engine::snapshot(int seq, const StPages& to) {
+    const Shape& sh = m->sh;
     Impl& e = *m;
     for (Card& k : e.c) {
         k.use();
-        for (int g = 0; g < SPG; g++) CU(cudaMemcpyAsync(k.spool + to[g] * k.sb, k.spool + e.spages[seq][g] * k.sb, SLY * (SBYTES + RBYTES), cudaMemcpyDeviceToDevice, k.s));
+        for (int g = 0; g < sh.SPG; g++) CU(cudaMemcpyAsync(k.spool + to[g] * k.sb, k.spool + e.spages[seq][g] * k.sb, sh.SLY * (sh.SBYTES + sh.RBYTES), cudaMemcpyDeviceToDevice, k.s));
     }
 }
 // Big host copies past the caches: a plain copy reads every line of the target before it writes it, and the memory is the bound (332K tokens back on 3 cards: 51 ms, so 33 ms, with a second thread per
@@ -417,13 +419,14 @@ static void copy_past(char* d, const char* s, size_t n) {
     memcpy(d, s, n);
 }
 void Engine::move(const std::vector<Move>& v, bool out, const Mark* after) {
+    const Shape& sh = m->sh; const int ng = m->ng;
     Impl& e = *m;
-    par(NG, [&](int r) {
+    par(ng, [&](int r) {
         Card& k = e.c[r];
         k.use();
         if (!e.xs[r]) {
             CU(cudaStreamCreate(&e.xs[r]));
-            for (char*& p : e.stage[r]) CU(cudaHostAlloc((void**)&p, std::max(k.pbf, SPIECE), cudaHostAllocDefault));
+            for (char*& p : e.stage[r]) CU(cudaHostAlloc((void**)&p, std::max(k.pbf, spiece(sh)), cudaHostAllocDefault));
         }
         cudaStream_t s = e.xs[r];
         struct Ev {
@@ -445,11 +448,11 @@ void Engine::move(const std::vector<Move>& v, bool out, const Mark* after) {
                 else if (h == pr) f(0, 0, k.pb, 1, k.pb, k.pb);
                 else if (h) f(0, 0, h * kb, nl, pr * rb, pr * rb), f(pr * kb, pr * kb, (h + 3) / 4 * 4 * k.ixb(), nl, pr * rb, pr * rb);
             } else {
-                f(0, 0, SBYTES, SLY, SBYTES + RBYTES, SBYTES);
-                for (int i = 0; i < RKEEP; i++) f(SBYTES + ((x.pos - 1 - i) & (HRING - 1)) * RROW, SLY * SBYTES + i * SLY * RROW, RROW, SLY, SBYTES + RBYTES, RROW);
+                f(0, 0, sh.SBYTES, sh.SLY, sh.SBYTES + sh.RBYTES, sh.SBYTES);
+                for (int i = 0; i < RKEEP; i++) f(sh.SBYTES + ((x.pos - 1 - i) & (HRING - 1)) * rrow(sh), sh.SLY * sh.SBYTES + i * sh.SLY * rrow(sh), rrow(sh), sh.SLY, sh.SBYTES + sh.RBYTES, rrow(sh));
             }
         };
-        auto host = [&](const Move& x) { return x.host + (x.rows ? k.pbo : r * SPIECE); };
+        auto host = [&](const Move& x) { return x.host + (x.rows ? k.pbo : r * spiece(sh)); };
         auto kvh = [&](const Move& x) {
             if (!k.ram || !x.rows) return;
             const u64 h = k.held(x.rows);

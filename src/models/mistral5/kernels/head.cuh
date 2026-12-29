@@ -1,9 +1,8 @@
-// Certified two-stage greedy head. Piece of kernels.cuh.
+// Certified two-stage greedy head. Piece of engine_cards.cuh.
 // 1. Screen: an upper bound of every row's exact logit from a 4-bit copy of the head (step_gemv.cuh). 2. Rescore: 32 groups of warps, each
 //    takes the exact bf16 logit of the row with its largest bound. 3. Top: the largest exact logit over the cards. 4. Cand: every row whose
 //    bound reaches it gets its exact logit. 5. Finish: best of the cards -> token. The result is the argmax of the bf16 head, ties to the
 //    lowest id. Few rows pass 4 (a median of 3 over the cards on generated text); if all do, it is the full head.
-constexpr int NCAND = 32, HWARPS = 1024;   // screen table, padded with -1e30. Logits here are without the common norm factor
 struct HeadP { Ex e; const float2* best; const float* ub; int base, rows, ncand; const char* head; const bf16* x; float2* sc; float* top; float2* full; Ctl* ctl; const unsigned* forced; int fstr; volatile u64* out; int outn; volatile u64* outr; };   // outr: multi-row steps, {step, bad_at of any card, argmax} of a row
 DI void max_row(float& b, int& bi) {   // over the warp: the larger logit, then the lower row
 #pragma unroll
@@ -35,14 +34,9 @@ struct Top {       // one block
         e.idx = 254, e.slot = 1;   // a slot of its own: a fast card may send its Finish word before this one is read
         const unsigned tag = ex_tag(e, row);
         ex_send(e, row, 1, 0, tag, b, 0.f, 0.f);
-#if M5_NG == 4
         const ExIn in = ex_take(e, row, 1, 0, tag);
 #pragma unroll
         for (int g = 0; g < NG; g++) if (g != e.rank) b = fmaxf(b, ex_of(in, g, e.rank).x);
-#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3
-#pragma unroll
-        for (int g = 0; g < NG; g++) if (g != e.rank) b = fmaxf(b, ex_recv(e, row, 1, 0, tag, g).x);
-#endif
         p.top[row] = b;
     }
 };
@@ -95,17 +89,11 @@ struct Finish {    // one block; the only writer of pos and tok
         unsigned bad = p.ctl->bad[row];
         ex_send(p.e, row, 1, 0, tag, b, __int_as_float(bi), __uint_as_float(bad));
         PMARK(pr, 2);
-#if M5_NG == 4
         const ExIn in = ex_take(p.e, row, 1, 0, tag);
-#endif
 #pragma unroll
         for (int g = 0; g < NG; g++) {
             if (g == p.e.rank) continue;
-#if M5_NG == 4
             const float3 v = ex_of(in, g, p.e.rank);
-#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3
-            const float3 v = ex_recv(p.e, row, 1, 0, tag, g);
-#endif
             PMARK(pr, 3 + g);
             const int i = __float_as_int(v.y);
             if (!bad) bad = __float_as_uint(v.z);

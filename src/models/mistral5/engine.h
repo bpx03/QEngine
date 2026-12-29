@@ -1,4 +1,4 @@
-// Mistral 5 Nano 95B-A7B on 3 cards (2 or 4 with -DM5_NG): model constants and the engine API used by main.cpp. Layout and rules: AGENTS.md.
+// Mistral 5 Nano 95B-A7B on 1 to 4 cards, as many as the start is given (Config::cards): the engine API used by main.cpp and the server library. Layout and rules: AGENTS.md.
 #pragma once
 #include <algorithm>
 #include <array>
@@ -15,16 +15,9 @@
 
 namespace m5 {
 
-constexpr int H = 3072, VOCAB = 262144;
-constexpr int NEXP = 512, TOPK = 10, LAT = 768;         // routed experts, selected per token, latent width
-static_assert(NEXP == SP_EXPERTS && LAT == SP_LAT && VOCAB == SP_VOCAB, "the tables of state_split.h are those of this model");
 constexpr float RSCALE = 3.16f;                         // sum of the expert weights
-constexpr int GHC = 24 / NG, GK = 128, GV = 64;          // GDP heads per card (NG in kv_split.h), key and value size
-constexpr int NCONV = GHC * (4 * GK + 3 * GV);          // q, k x 3, v x 3 rows per card: projections with a conv
-constexpr int HRING = 16;                               // tokens in the ring of raw projections: rows of a step that are taken back do not overwrite what the conv needs
 constexpr int STEP_MAX = 8;                             // tokens a slot gets from one step at most (a pass of MTPR rows: kernels/drafter.cuh asserts it); the server's run-ahead bound (capi_srv.h)
 constexpr int KSEL = 2048;                              // rows the sparse MQA attends to
-constexpr int ARW = 640, ARV = 5;                       // residual records (threads of the all-reduce), values per record
 // prefill: the first position whose token attends to gathered rows, from Config::gather: a whole unit of tokens
 inline int gather_start(int gather, int ctx, int unit) { return (std::min(std::max(gather, 0), ctx) + unit - 1) / unit * unit; }
 constexpr int OUTN = 4096;                              // tokens that are kept per row, in host memory
@@ -46,6 +39,7 @@ struct Config {
     std::string model = "models/Mistral-5-Nano";
     std::vector<float> steer;   // steering vectors [vector][add, project][blocks][H] (qsteer::steer_pack); empty: none, and Engine::steer does nothing
     Steer steer0;               // what every sequence starts with; the graphs that are captured ahead are those for it
+    int cards = 0;         // cards of the split, the first ones that the process sees; 0: all of them, at most MAXCARDS (engine_cards)
     int ctx = 16384;       // K/V rows per conversation
     int seqs = 1;          // conversations with a state of their own; run() decodes all of them together, one row each
     int rows = 1;          // most rows of a step(), at least seqs; with seqs > 1 rounded up to a size of step_plan.h; 1: plain decoding only, no buffers for steps with several rows
@@ -61,19 +55,20 @@ struct Config {
     // the 512 directions of the cheap draft head: "weights": derived at load (load_basis.cuh); a file made from texts of the model (tools/mistral5/m5_draft.py basis), about 1 % faster;
     // "full": drafts read the 4-bit screen of the full head
     std::string mtp_basis = "weights";
+    int kv_form = KV_FP8;  // the K/V rows (kv_form.h): 8 bits as published, 16, 4
     bool kv_split = true;  // K/V and index rows split over the cards by position (kv_split.h): a third of the bytes per token; false: a copy on each card, up to 3 % faster with 8 and more conversations
     // K/V rows in host memory (needs kv_split): index rows and a cache of kv_cache rows per layer on the cards (step_pool.cuh). ram_tokens: the pool's positions at most (0: what the host-RAM
     // plan and the VRAM give); ram_gib: the same in GiB of host memory
     bool kv_ram = false; long long ram_tokens = 0; double ram_gib = 0; int kv_cache = 32768;
-    int kv_uneven = -1, kv_blocks[NG] = {};   // kv_ram on 3 cards: blocks of 32 positions that the cards hold of every page (kv_split.h KvMap): 0 equal; 1 kv_blocks, by turn; -1 uneven where that makes the pool clearly larger (kv_plan.h). kv_split_arg() reads them
+    int kv_uneven = -1, kv_blocks[MAXCARDS] = {};   // kv_ram on 3 cards: blocks of 32 positions that the cards hold of every page (kv_split.h KvMap): 0 equal; 1 kv_blocks, by turn; -1 uneven where that makes the pool clearly larger (kv_plan.h). kv_split_arg() reads them
     // routed experts per MoE layer whose slices live in host RAM, read over PCIe (the least routed: moe_heat.h); -1: 3 cards none, 2 cards as many as VRAM needs (M5_COLD_KEEP_GB);
     // -2: as many as VRAM needs on 3 cards too (the server's fallback when not even a 4,096 context fits beside all experts, capi.cpp)
     int cold = -1;
     double cold_keep = 0;  // two cards, K/V rows in host RAM by default: GiB that the experts leave free on a card (M5_COLD_KEEP_GB goes before it; 0: COLD_KEEP_GB)
     long long ram_most = 0;   // positions of the pool at most (0: what fits)
     bool ram_must = false; // the start fails where the host has no room for the rows of one whole context, instead of a shorter one (the server then tries the cards)
-    bool promote = ng_pick(false, true, false, false); PromoCfg promo;   // two cards: experts in host RAM that the router picks often change places with rarely picked ones in VRAM (moe_promote.cuh; same text)
-    bool fp8_act = true;   // the vendor's dynamic FP8 rounding of activations; false: test only
+    bool promote = true; PromoCfg promo;   // where the kernels can (Shape::swaps, two cards): experts in host RAM that the router picks often change places with rarely picked ones in VRAM (moe_promote.cuh; same text)
+    bool fp8_act = true;   // the vendor's dynamic FP8 rounding of activations; false: test only, with K/V rows in BF16
     int chunk = 8192;      // rows of a prefill chunk; 0: no prefill buffers, the prompt goes in token by token
     int gather = 16384;    // prefill: tokens from this position on attend to the gathered union of their selections, earlier ones to all rows under a mask
     int topk = KSEL;       // rows the indexer selects; smaller values: test only
@@ -86,8 +81,9 @@ struct Config {
     Config resolved() const {
         Config c = *this;
         if (gdpx8 > 0 && !gdp8) throw std::runtime_error("mistral5: INT8 GDP inputs (gdpx8, --pf-gdp int8) need INT8 GDP weights (gdp8, --gdp int8)");
+        if (!fp8_act && c.kv_form == KV_FP8) c.kv_form = KV_BF16;   // (nothing rounded: only the index keys and queries still are, they select)
         for (int* v : {&c.exp8, &c.gdpx8, &c.link16}) if (*v < 0) *v = gdp8;
-        if (ng_pick(true, false, false, false)) c.link16 = 0;   // one card: no link, so no partial is rounded for one; the card computes every token itself and whole (no owner form)
+        if (c.cards == 1) c.link16 = 0;   // one card: no link, so no partial is rounded for one; the card computes every token itself and whole (no owner form)
         return c;
     }
 };
@@ -200,9 +196,11 @@ public:
     long long host_picks() const;                               // tokens that the host chose from all logits
     void warm(int rows, bool sampled);                          // captures the graphs of generate() ahead: steps of 1 .. rows rows
     bool check_sample(const std::vector<int>& ids, int draws);  // step_sample_check.cuh
+    int cards() const;                                          // of the split
+    const Shape& shape() const;                                 // what each of them holds, and the sizes that follow
     int context() const;                                        // Config::ctx, or less where the pool of Config::pool -1 has no room for it
     int pool_pages() const;                                     // Config::pool: how many there are, the spare sequence's included
-    int state_span() const;                                     // pages that a page of a recurrent state takes (Config::kv_ram: 5, else 1; KvPool's sr)
+    int state_span() const;                                     // pages that a page of a recurrent state takes (Config::kv_ram: 3 to 5; 4-bit rows on the cards: 2; else 1; KvPool's sr)
     const KvEnds& pool_ends() const;                            // the pool of an uneven split, for KvPool; empty: state_span() counts
     const KvMap& split_map() const;                               // which card holds which position, for JointRoom
     const std::string& ram_line() const;
@@ -222,10 +220,10 @@ public:
     // Pages to host memory and back, for the archive (step_pool.cuh). mark: a point in the work issued so far; move waits for it, then copies on streams of its own and returns when all is done.
     // move may run on one thread beside the engine's; snapshot puts a copy of the sequence's recurrent state into other pages, in order with the steps
     struct Mark;
-    struct Move { int page, rows, pos; char* host; };           // rows: positions of K/V in the page; 0: a page of a state after `pos` tokens. host: kv_bytes() or state_bytes() / SPG
+    struct Move { int page, rows, pos; char* host; };           // rows: positions of K/V in the page; 0: a page of a state after `pos` tokens. host: kv_bytes() or state_bytes() / Shape::SPG
     std::shared_ptr<Mark> mark();
     void move(const std::vector<Move>& v, bool out, const Mark* after);
-    void snapshot(int seq, const std::array<int, SPG>& to);
+    void snapshot(int seq, const StPages& to);
     // The steering of a sequence from its next prompt token or step on, until the next call; begin() and reset() leave it. The rows of one conversation all have to be computed with the same one
     void steer(int seq, const Steer& s);
     static int model_blocks();                                  // the layers of a steering vector
@@ -279,11 +277,11 @@ private:
     std::unique_ptr<Impl> m;
 };
 
+std::string need_table(double free, int form = KV_FP8);                             // m5_run --need: what a start reckons with on 1 to 4 cards of so many free GiB; touches no card
 int context_that_fits(const Config& c);                         // a first guess from the free memory of the cards, for one conversation with the MTP layer
 bool rows_to_host(Config& c, int ctx, double image);   // two cards: K/V rows in host RAM for a context of ctx (kv_ram, cold_keep, ram_most); image: bytes of the largest image, 0: none. false: the cards have room for all experts, c stays as it is
-#if M5_NG == 4
 struct StartNeed;
 StartNeed start_need(const Config& c);                          // what the start plan (memory_start.h) reckons with: the free memory of the card with the least, bytes of the parts
-#endif
+int engine_cards(int asked);                                    // cards of a start that asks for so many (Config::cards): 0: all that the process sees, at most MAXCARDS. Throws, with what to do, where they are not there or the system cannot run that number
 
 }  // namespace m5

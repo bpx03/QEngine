@@ -1,4 +1,4 @@
-// GEMVs of a step with several rows: the weights are read once for up to 8 rows. Piece of kernels.cuh.
+// GEMVs of a step with several rows: the weights are read once for up to 8 rows. Piece of engine_cards.cuh.
 // The one-row kernels (step_gemv*.cuh) keep the 8 blocks of 32 inputs of a chunk apart by giving each a column of the mma. Here a column is a
 // row of the step and every block starts from zero accumulators, so a row goes through the same products, scales and sums, in the same order, as
 // alone: its result is bitwise the same for every number of rows.
@@ -16,7 +16,6 @@ DI float quad_sum32(const float* v, int q) {
     return a[0] + __shfl_xor_sync(0xffffffffu, a[0], 1);
 }
 
-HD constexpr int frag32(int c) { return (c & ~31) | (((c >> 1) & 3) << 3) | (((c >> 3) & 3) << 1) | (c & 1); }   // value c of a row -> its place when the 16 B of a lane lie together
 // Inputs of a GEMV for all rows of the step, converted once per launch: the values Tc makes in its registers (norm, FP8 rounding, fp16), in the order of
 // the tensor-core fragments: [group of 8 rows][block of 32 values][row][lane q] 16 B. INT8 also needs the sums of the inputs over two blocks:
 // [group][chunk of 8 blocks][4 row pairs][2 rows][4 pairs of blocks]. rout: the part of the norm that the output takes.
@@ -82,7 +81,6 @@ template <int FMT, int IN> struct Prep {
 // Non-zero columns of a w2 for one row, as the w1 epilogue leaves them: per piece of 32 columns a list of words {value in fp16, place << 16} in column order and a count
 // {tag, count}. place: offset of the column inside a warp's K pieces of the tile (step_gemv_col.cuh) in units of a column, the number of the piece from bit 12 on.
 // A reader waits for the count of its step and layer, so the list is its own signal.
-struct ListP { unsigned *ent, *cnt; int pieces; unsigned tag; };   // of a row or a user: [pieces][32], [pieces]; tag: layer
 DI unsigned list_tag(const ListP& l, const Ctl* ctl, int row) { return (ctl->cnt[row] * 64u + l.tag) << 6; }
 template <int FMT, int K> DI unsigned list_word(float v, int piece, int col) {
     const unsigned h = h16(v), j = piece % K, unit = ccol(FMT);   // a value that is zero only in fp16 keeps its place: -0
@@ -92,7 +90,6 @@ template <int FMT, int K> DI unsigned list_word(float v, int piece, int col) {
 // Tc for rows 8 grp .. 8 grp + 7 of the p.nr rows of a step; lanes 4 n .. 4 n + 3 hold the inputs of the n-th of them. IN_HEAD, IN_RAW: converted here, else by a Prep in
 // the same launch: the block has its first weights under way before it waits for that.
 // The routed experts of a step, one entry for up to 8 users (UnionJ)
-struct UnionL { int id[TOPK * MAXR], user[TOPK * MAXR][8], ord[TOPK * MAXR]; };   // expert (-1: no entry), row << 4 | slot (-1: none); all users by expert: user | expert << 16
 // E_LIST: squared ReLU, rounded, as lists for a ColL of LK pieces per warp; a block holds the two tiles of a piece. PS: chunks per partial sum, as many as a warp of Tc has
 enum { E_LIST = 3 };
 // GR: groups of 8 rows that a block takes one after the other on the weights in its registers
@@ -1227,7 +1224,6 @@ template <int POOL> struct UpW {
 // The GDP projections (INT8) of 9 to 32 rows. GdpW: a block keeps the converted inputs of one of the 4 parts of the columns (3 chunks, all rows) in shared memory and its warps walk
 // over the tiles, so weights are read once and nothing else is read twice. The parts' sums meet in GdpS: the sums of TcR<I8, 3, 4, E_CONV> in the same order
 struct GdpWP { GemvP g; const unsigned* xp; const float *xs, *rout; float* part; const unsigned* wc; int wn, nblk; };   // part: [tile][group][part][8 rows][16]
-HD constexpr size_t gdp_part(int tile, int grp, int part) { return ((size_t)(tile * (MAXR / 8) + grp) * 4 + part) * 128; }
 template <int GM, int POOL = GDPW_POOL> struct GdpW {   // GM: groups of 8 rows, all of them computed
     GdpWP p;
     static constexpr int RU = MAXR, CH = 3;

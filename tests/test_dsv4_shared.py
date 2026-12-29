@@ -682,6 +682,16 @@ def main():
           dsv4_engine.engine_args(ae) and af.max_ctx == 262144 and not getattr(af, "ctx_static", 0))
     check("--max-ctx default auto (262144 lazy and static), explicit wins", ok,
           (ad.max_ctx, getattr(ad, "ctx_static", None), ae.max_ctx, getattr(ae, "ctx_static", None), dsv4_engine.engine_args(ad)[:120]))
+    keep = dsv4_engine.options.processors
+    try:
+        dsv4_engine.options.processors = lambda: 12
+        few = dsv4_engine.engine_args(ad), dsv4_engine.engine_args(app.parse_args(base + ["--engine-args", "--cpu-threads 6"]))
+        dsv4_engine.options.processors = lambda: 48
+        many = dsv4_engine.engine_args(ad)
+    finally:
+        dsv4_engine.options.processors = keep
+    check("a processor with 12 threads: 12, not the engine's 24; with 48 the engine's own; a number that was given wins", "--cpu-threads 12" in few[0]
+          and few[1].count("--cpu-threads") == 1 and "--cpu-threads" not in many, (few, many))
     # [dsv4-rel8-ctxcap] rel7 L6: a load that could map less than --max-ctx serves what it mapped (the engine caps its
     # max context instead of aborting; the adapter takes dsv4_max_ctx and says so)
     init0 = FakeCLib.__init__

@@ -19,8 +19,11 @@ static const char* USAGE =
     "m5_run --check DUMP.safetensors [--iso] [--topk K] [--no-fp8]                       per-block error against a reference dump\n"
     "                            [--split N,N...]   the same through the prefill kernels, the prompt in chunks of N tokens\n"
     "  --gdp int8    GDP projections in INT8 g128 (default: the fast mode); bf16: as in the checkpoint (the original mode)\n"
-    "  --kv split|copy|ram  K/V cache of the attention layers: split over the cards by position (default), a copy on every card (NG times the bytes per token), or split with\n"
+    "  --cards N     1 to 4 cards of those that are visible, the first ones (CUDA_VISIBLE_DEVICES chooses); default: all of them, at most 4\n"
+    "  --need GIB    prints the VRAM that a start reckons with on 1 to 4 cards of so many free GiB, and the contexts that fit; touches no card (--kv-bits in front of it)\n"
+    "  --kv split|copy|ram  K/V cache of the attention layers: split over the cards by position (default), a copy on every card (as many times the bytes per token as there are cards), or split with\n"
     "                    the K/V rows in host RAM and their index rows and a row cache on the cards\n"
+    "  --kv-bits 16|8|4  bits of a value of the K/V cache: 8 (default, FP8 as published), 4 (half the bytes) or 16 (BF16); kv_form.h\n"
     "  --kv-cache N      --kv ram: K/V rows per layer that each card keeps (32768)\n"
     "  --cold N          routed experts per MoE layer in host RAM, the least routed (moe_heat.h); default: none on 3 and 4 cards, on 2 cards what VRAM needs (M5_COLD_KEEP_GB)\n"
     "  --promote         2 cards: experts in host RAM that the router picks often change places with rarely picked ones in VRAM (--no-promote; M5_PROMOTE)\n"
@@ -507,7 +510,7 @@ int main(int argc, char** argv) try {
     bool several = false;
     std::vector<int> brl;                                  // --rows
     std::string tok;
-    std::string sfile, slay;                               // --steer
+    std::string kvsplit, sfile, slay;                               // --steer
     int smode = -1; bool csteer = false;
     int churn = 0, mrows = 32, cmulti = 0, ccuts = 0, pblocks = 3;
     std::string parms;                                     // --pass-bench
@@ -524,7 +527,10 @@ int main(int argc, char** argv) try {
         else if (a == "--pf-link") { const std::string v = val(); if (v != "16" && v != "32") throw std::runtime_error("--pf-link 16 or 32"); cfg.link16 = v == "16"; }
         else if (a == "--cold") cfg.cold = std::stoi(val());
         else if (a == "--kv") { const std::string v = val(); if (v != "copy" && v != "split" && v != "ram") throw std::runtime_error("--kv split, copy or ram"); cfg.kv_split = v != "copy", cfg.kv_ram = v == "ram"; }
-        else if (a == "--kv-split") { if (!m5::kv_split_arg(val().c_str(), cfg.kv_uneven, cfg.kv_blocks)) throw std::runtime_error("--kv-split auto, equal or the shares of the cards (4,1,4)"); }
+        else if (a == "--kv-split") kvsplit = val();
+        else if (a == "--kv-bits") { const m5::KvForm* f = m5::kv_form_find(val().c_str()); if (!f) throw std::runtime_error("--kv-bits 16, 8 or 4"); cfg.kv_form = f->id; }
+        else if (a == "--need") { fputs(m5::need_table(atof(val().c_str()), cfg.kv_form).c_str(), stdout); return 0; }   // (--kv-bits in front of it)
+        else if (a == "--cards") cfg.cards = atoi(val().c_str());
         else if (a == "--kv-cache") cfg.kv_cache = atoi(val().c_str());
         else if (a == "--pf-gather") cfg.gather = atoi(val().c_str());
         else if (a == "--topk") cfg.topk = atoi(val().c_str());
@@ -600,6 +606,8 @@ int main(int argc, char** argv) try {
         else if (a == "--check-steer") csteer = true;
         else { fputs(USAGE, a == "--help" ? stdout : stderr); return a == "--help" ? 0 : 2; }
     }
+    cfg.cards = m5::engine_cards(cfg.cards);
+    if (!kvsplit.empty() && !m5::kv_split_arg(kvsplit.c_str(), cfg.kv_uneven, cfg.kv_blocks, cfg.cards)) throw std::runtime_error("--kv-split auto, equal or the shares of the cards (4,1,4)");
     if (prof) cfg.warm = false;                            // the stage table names the launches of the graph that was captured last
     if (ids.empty() && check.empty() && !pfb && taps.empty() && dtab.empty() && jobs.empty() && tf.empty()) { fputs(USAGE, stderr); return 2; }
     if (!sfile.empty()) {

@@ -1,8 +1,8 @@
-// Scalar GEMVs: bf16 rows, the INT8 head screen. Piece of kernels.cuh.
+// Scalar GEMVs: bf16 rows, the INT8 head screen. Piece of engine_cards.cuh.
 // One card (GRID14): the inputs of the routed experts' products of a step (w1: the latents, w2: the activations) lie on a fine grid of their block of 32: 2^max(floor(log2 m) - 14, -24) for the
 // block's largest value m (from the exponent bits), ties to even. So the sums of a use are exact in integers of that grid, and the processor lane of a step (moe_lane_step.h) gives the card's bits.
-// The other builds keep bf16 inputs as they come
-constexpr bool GRID14 = ng_pick(true, false, false, false);
+// With all experts on the cards the inputs stay bf16 as they come
+constexpr bool GRID14 = S.places;
 DI float grid14(float m) { const int e = (int)((__float_as_uint(m) >> 23) & 255u); return __uint_as_float((unsigned)max(e - 14, 103) << 23); }
 DI float on14(float v, float g) { return rintf(v * __uint_as_float((254u << 23) - __float_as_uint(g))) * g; }   // v on the grid g; 1 / g = 2^(254 - its exponent bits)
 struct GemvP {
@@ -16,7 +16,6 @@ struct GemvP {
     const unsigned* wc; int wn;                           // a counter that the GEMV itself waits for
 };
 DI float rms_scale(const GemvP& p, int row, int lane) { return rsqrtf(wsum(p.ssp[row * SSS + lane]) * p.ssn + 1e-5f); }
-DI float act2(float s) { const float a = fmaxf(0.f, 16.f * tanhf(s * 0.0625f)); return a * a; }
 // the activation of a w1 row as w2 reads it: expert weight folded in (bf16), or 4 significant bits (w2 adds the FP8 grid)
 DI bf16 act_out(const GemvP& p, float s, int r, int row) {
     float a = act2(s);
@@ -113,7 +112,6 @@ struct BfRow {
 // 4 bf16 scales, then per row the bound of k_pack_head4. A warp takes every ust-th tile (the next tile's loads are issued
 // before the current arithmetic) and writes for every row an upper bound of its exact logit (without the common norm factor):
 // screened sum + bound * |x| (Cauchy-Schwarz). It also keeps the row with the largest bound.
-constexpr int HT4 = 4 * H / 2 + 24 * 8 + 32;             // bytes of a tile
 constexpr int HROWS = VRM;                               // stride of the bounds: the most rows of a card
 struct Screen {
     GemvP p; float* ub;

@@ -165,7 +165,7 @@ Function GpuPageCreate
   ${If} $GpuStatus == "OK  "
     ${NSD_CreateLabel} 0 0 100% 20u "Your computer is ready for QEngine."
   ${ElseIf} $GpuStatus == "WARN"
-    ${NSD_CreateLabel} 0 0 100% 20u "QEngine can run here after one fix:"
+    ${NSD_CreateLabel} 0 0 100% 20u "QEngine can run here. Please check:"
   ${Else}
     ${NSD_CreateLabel} 0 0 100% 20u "QEngine will not run on this computer:"
   ${EndIf}

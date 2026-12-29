@@ -115,6 +115,13 @@ void Engine::load(const std::string& d, int ctx_tokens) {
     mla_pos = env_int("GLM_MLA_POS", 1) != 0 && env_int("GLM_SEQS", 1) <= 1;  // round 26 ([glm-p3-mlapos]); the
     // pages follow one sequence's position: GLM_SEQS=2 keeps the per-layer arrays
     mla_pg = std::max(256, env_int("GLM_MLA_PAGE", mla_pg) / 256 * 256);
+    {
+        char nm[64];
+        kv_names(nm, sizeof nm);
+        const char* v = getenv("GLM_KV");  // [glm-kv-bits] row form of the K/V cache: bf16, fp8, k4, or the bits 16 / 8 / 4 (default: bf16); an unknown one ends the start
+        CHECK(kv_parse(v, &kvf), "GLM_KV=%s is not known; the K/V formats are %s", v, nm);
+    }
+    kv_set_form(kvf.id);
     const char* cvd = getenv("GLM_NGPU");
     int nd = 0;
     CUDA_CHECK(cudaGetDeviceCount(&nd));
@@ -292,7 +299,10 @@ void Engine::load(const std::string& d, int ctx_tokens) {
         W[r]->dev = devs[r];
         W[r]->p = plans[r];
     }
-    mtp = nl == NL && env_int("GLM_MTP", 1);
+    mtp = nl == NL;
+    // GLM_MTP=0: no reply drafts (spec_start), and a prompt does not write the MTP layer's rows. The server sets it with --mtp-k 0. The layer stays loaded: the snapshots and the parking of replies have its rows in their layout
+    mtp_off = env_int("GLM_MTP", 1) == 0;
+    if (mtp_off) fprintf(stderr, "[glm] MTP drafts off (GLM_MTP=0): one token per step\n");
     mtp_count = env_int("GLM_MTP_COUNT", 0) != 0;
     if (mtp) mtp_rbias = host_f32(P + "layers." + std::to_string(MTP_L) + ".mlp.gate.e_score_correction_bias");
     pf_pn = env_int("GLM_PF_PN", 1) != 0;
@@ -338,12 +348,11 @@ void Engine::load(const std::string& d, int ctx_tokens) {
         fprintf(stderr, "[glm] GLM_PF_MOEN=0: W4A8 prefill expert kernels in the round-6 form (round-23 kernels off)\n");
     kring = (pf_pn ? std::min(chunk, pf_part) : chunk) + 64;  // index-key ring: rows of one MLA call (+ a pool's tail)
     mla_nl = NL / 4 + 1;  // round 26: MLA layers 3, 7, .., 43 and the MTP layer
-    mla_kcb = ((size_t)ctx * mla_nl * KVLR * 2 + 255) & ~(size_t)255;
-    mla_pkb = ((size_t)(ctx / POOL + 1) * mla_nl * ID * 4 + 255) & ~(size_t)255;
+    mla_size();
     run_all([&](Worker& w) {
         w.init(this, w.p, w.dev);
         // review r26 L4: always set (a second engine in the process may use the other layout)
-        mla_set_strides(mla_pos ? mla_nl * KVLR : KVLR, mla_pos ? mla_nl * ID : ID);
+        mla_set_strides((mla_pos ? mla_nl : 1) * kvf.lat_u, (mla_pos ? mla_nl : 1) * kvf.key_u);
     });
     if (mtp) {  // MTP experts: packed once, resident on every card (its slices), host copy dropped
         HxLayout hxm;  // the MTP experts stay INT4 (AutoRound) in every checkpoint
@@ -470,8 +479,7 @@ void Engine::load(const std::string& d, int ctx_tokens) {
         };
         while (ctx > 8192 && !fits()) {
             ctx = std::max(8192, ctx - 16384);
-            mla_kcb = ((size_t)ctx * mla_nl * KVLR * 2 + 255) & ~(size_t)255;
-            mla_pkb = ((size_t)(ctx / POOL + 1) * mla_nl * ID * 4 + 255) & ~(size_t)255;
+            mla_size();
         }
         if (ctx != want)
             fprintf(stderr, "[glm] WARNING: context lowered %d -> %d (the MLA cache of %d positions does not fit next to the "
@@ -504,12 +512,12 @@ void Engine::load(const std::string& d, int ctx_tokens) {
         // review r26-6: the region is not cleared: rows past the positions written so far hold whatever expert bytes the
         // slots under them held (NaN patterns included). Every reader bounds its rows by the position (attention, pooled
         // keys, the archive / snapshot copies), so an unwritten row is never read.
-        char* base = w.slab + w.mla_off;  // [pos][layer][512] bf16, then [pool][layer][128] fp32
+        char* base = w.slab + w.mla_off;  // [pos][layer][latent row], then [pool][layer][index key]
         for (int l = 0; l < (int)w.L.size(); l++) {
             Layer& Y = w.L[l];
             if (!Y.mla) continue;
-            Y.kc = (bf16*)base + (size_t)mla_li(l) * KVLR;
-            Y.pk = (float*)(base + mla_kcb) + (size_t)mla_li(l) * ID;
+            Y.kc = (bf16*)(base + (size_t)mla_li(l) * kvf.lat_b);
+            Y.pk = (float*)(base + mla_kcb + (size_t)mla_li(l) * kvf.key_b);
             if (!w.banks.empty()) { w.banks[w.cur_seq].ls[l].kc = Y.kc; w.banks[w.cur_seq].ls[l].pk = Y.pk; }
         }
     });
@@ -544,6 +552,16 @@ void Engine::load(const std::string& d, int ctx_tokens) {
         for (char c : slot_mla) nm += c;
         fprintf(stderr, "[glm] MLA cache position-major in the slab from slot %d (%.2f GB per card at %d positions; "
                 "pages of %d positions, %d slots under the first)\n", mla_s0, (mla_kcb + mla_pkb) / 1e9, ctx, mla_pg, nm);
+    }
+    if (kvf.id != KV_BF16) {  // what the form is and what it leaves free (computed from the regions of this start)
+        const KvForm b = kv_form<RowBf16>();
+        const size_t was = kv_lat_region(b, ctx, mla_nl) + kv_key_region(b, ctx, mla_nl, POOL), now = mla_kcb + mla_pkb;
+        int held = 0;  // slots under a full context
+        for (char c : mla_pos ? mla_mask(ctx) : std::vector<char>()) held += c;
+        fprintf(stderr, "[glm] K/V cache: %d-bit latents (GLM_KV=%s), %.2f KB per token and card instead of %.2f (bf16, the default): "
+                "a full context of %d tokens takes %.2f GB per card instead of %.2f and leaves %d of %d expert slots, about %d more\n",
+                kvf.bits, kvf.name, kvf.pos_b(POOL) * mla_nl / 1e3, b.pos_b(POOL) * mla_nl / 1e3, ctx, now / 1e9, was / 1e9,
+                ns - held, ns, (int)((was - now) / W[0]->sl.bytes));
     }
     coord_start();  // cache seeded at load: the prefill already finds the prior's experts resident
     policy_init();

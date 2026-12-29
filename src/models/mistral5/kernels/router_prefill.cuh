@@ -1,18 +1,18 @@
 // Routing of a prefill chunk on the card: top 10 per token, rows grouped by expert, units of the expert GEMMs, sum of a
-// token's ten outputs. Every card routes for itself from the same bits. Piece of kernels.cuh.
+// token's ten outputs. Every card routes for itself from the same bits. Piece of kernels_base.cuh.
 struct PfRouteP {
-    const float* y[NG]; const bf16* z[NG];               // router rows and latents of the three cards
-    int ys[NG], zs;                                      // values from one token to the next
+    const float* y[MAXCARDS]; const bf16* z[MAXCARDS];   // router rows and latents of the cards
+    int ys[MAXCARDS], zs;                                      // values from one token to the next
     const float* bias; float kmin, kscale;
     bf16* lat; int* ids; float* ew;                      // [T][768] in fragment layout; [T][10]
     char* lat8; float* ls;                               // not 0: the latents in bytes (xl8) instead of lat, and the step of a row
     int T;
     int l8s, is, ss;                                     // from one token to the next: bytes of lat8, values of ids and ew, of ls
-    M5_PROMO_PF
+    const unsigned short *tie, *inv;                     // Shape::swaps, else not read: the first number of the expert of a place, the place of a first number (moe_promote.cuh); 0: they never moved
 };
 // What the owner of a token sends for the experts (Prefill::packet), a row of PKB bytes: latents in bytes, ten experts, their weights, the step of the latents
 constexpr int PK_IDS = LAT, PK_EW = PK_IDS + TOPK * 4, PK_LS = PK_EW + TOPK * 4, PKB = (PK_LS + 4 + 15) / 16 * 16;
-__global__ void k_pf_packet(const char* pk, int T, int* ids, float* ew, float* ls) {   // side by side again, but the latents: the experts read those where they are
+template <int = 0> __global__ void k_pf_packet(const char* pk, int T, int* ids, float* ew, float* ls) {   // side by side again, but the latents: the experts read those where they are
     const int i = blockIdx.x * blockDim.x + threadIdx.x, n = i / TOPK, k = i % TOPK;
     if (n >= T) return;
     const char* q = pk + (size_t)n * PKB;
@@ -20,67 +20,45 @@ __global__ void k_pf_packet(const char* pk, int T, int* ids, float* ew, float* l
     if (!k) ls[n] = *(const float*)(q + PK_LS);
 }
 DI float amax2(unsigned p) { return fmaxf(fabsf(lo(p)), fabsf(hi(p))); }
-__global__ void k_pf_route(const __grid_constant__ PfRouteP p) {   // a warp per token; keys as in the decode step (router.cuh)
+template <int C> __global__ void k_pf_route(const __grid_constant__ PfRouteP p) {   // a warp per token; keys as in the decode step (router.cuh)
     const int n = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (n >= p.T) return;
-#if M5_NG == 3
-    uint4 z[NG];
+    constexpr int L = SHAPE<C>.LATR, RM = SHAPE<C>.RTRM;
+    // 768 latents are 96 words of 8. 3 cards: a lane takes its word of each; else words s = lane + 32 j of the row, card s / (L / 8)
+    constexpr int NW = 3;
+    static_assert(L * C == LAT && LAT == 3 * 32 * 8 && L % 32 == 0);
+    uint4 z[NW];
 #pragma unroll
-    for (int g = 0; g < NG; g++) z[g] = ((const uint4*)(p.z[g] + (size_t)n * p.zs))[lane];
+    for (int j = 0; j < NW; j++) {
+        if constexpr (L == 256) z[j] = ((const uint4*)(p.z[j] + (size_t)n * p.zs))[lane];
+        else { const int s = lane + 32 * j; z[j] = ((const uint4*)(p.z[s / (L / 8)] + (size_t)n * p.zs))[s % (L / 8)]; }
+    }
     if (p.lat8) {
         float m = 0.f;
 #pragma unroll
-        for (int g = 0; g < NG; g++) m = fmaxf(m, fmaxf(fmaxf(amax2(z[g].x), amax2(z[g].y)), fmaxf(amax2(z[g].z), amax2(z[g].w))));
+        for (int j = 0; j < NW; j++) m = fmaxf(m, fmaxf(fmaxf(amax2(z[j].x), amax2(z[j].y)), fmaxf(amax2(z[j].z), amax2(z[j].w))));
         m = fmaxf(wmax(m), 1e-30f);
         if (lane == 0) p.ls[(size_t)n * p.ss] = m / 127.f;
 #pragma unroll
-        for (int g = 0; g < NG; g++) x8_put(p.lat8 + (size_t)n * p.l8s + g * LATR_C, lane, x8_pack(z[g], 127.f / m));
+        for (int j = 0; j < NW; j++) {
+            if constexpr (L == 256) x8_put(p.lat8 + (size_t)n * p.l8s + j * L, lane, x8_pack(z[j], 127.f / m));
+            else x8_put(p.lat8 + (size_t)n * p.l8s, lane + 32 * j, x8_pack(z[j], 127.f / m));
+        }
     } else
 #pragma unroll
-        for (int g = 0; g < NG; g++) ((uint4*)(p.lat + (size_t)n * LAT + g * LATR_C))[lane] = z[g];
-#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 4
-    // 2 cards: 384 latents (48 words of 8) per card, 4 cards: 192 (24 words), one card: 768 (96 words); a lane takes words s = lane + 32 j of the row, card s / LW8
-    constexpr int LW8 = LATR_C / 8;
-    static_assert(LW8 * 8 * NG == LAT && LAT == 3 * 32 * 8 && LATR_C % 32 == 0);
-    uint4 z[3];
-#pragma unroll
-    for (int j = 0; j < 3; j++) { const int s = lane + 32 * j; z[j] = ((const uint4*)(p.z[s / LW8] + (size_t)n * p.zs))[s % LW8]; }
-    if (p.lat8) {
-        float m = 0.f;
-#pragma unroll
-        for (int j = 0; j < 3; j++) m = fmaxf(m, fmaxf(fmaxf(amax2(z[j].x), amax2(z[j].y)), fmaxf(amax2(z[j].z), amax2(z[j].w))));
-        m = fmaxf(wmax(m), 1e-30f);
-        if (lane == 0) p.ls[(size_t)n * p.ss] = m / 127.f;
-#pragma unroll
-        for (int j = 0; j < 3; j++) x8_put(p.lat8 + (size_t)n * p.l8s, lane + 32 * j, x8_pack(z[j], 127.f / m));
-    } else
-#pragma unroll
-        for (int j = 0; j < 3; j++) ((uint4*)(p.lat + (size_t)n * LAT))[lane + 32 * j] = z[j];
-#endif
+        for (int j = 0; j < NW; j++) {
+            if constexpr (L == 256) ((uint4*)(p.lat + (size_t)n * LAT + j * L))[lane] = z[j];
+            else ((uint4*)(p.lat + (size_t)n * LAT))[lane + 32 * j] = z[j];
+        }
     float sc[16];
     unsigned k[16];
 #pragma unroll
     for (int i = 0; i < 16; i++) {
-#if M5_NG == 3
-        const int e = i * 32 + lane, g = e < 172 ? 0 : e < 344 ? 1 : 2;
-        sc[i] = p.y[g][(size_t)n * p.ys[g] + e - g * 172];
-#elif M5_NG == 2
-        const int e = i * 32 + lane, g = e >> 8;
-        sc[i] = p.y[g][(size_t)n * p.ys[g] + e - g * 256];
-#elif M5_NG == 4
-        static_assert(RTRM == 128 && EVEN);
-        const int e = i * 32 + lane, g = e >> 7;
-        sc[i] = p.y[g][(size_t)n * p.ys[g] + e - g * 128];
-#elif M5_NG == 1
-        const int e = i * 32 + lane;
-        sc[i] = p.y[0][(size_t)n * p.ys[0] + e];
-#endif
+        const int e = i * 32 + lane, g = !SHAPE<C>.EVEN ? e < RM ? 0 : e < 2 * RM ? 1 : 2 : (int)((unsigned)e / RM);   // the card that has expert e's row
+        sc[i] = p.y[g][(size_t)n * p.ys[g] + e - g * RM];
         const float key = (1.f / (1.f + expf(-sc[i])) + p.bias[e] - p.kmin) * p.kscale;
-#if M5_NG == 2                                           // (as Gather: ties by the experts' first numbers)
-        k[i] = (min((unsigned)fmaxf(key, 0.f), 0x7fffffu) << 9) | (unsigned)(511 - (p.tie ? (int)p.tie[e] : e));
-#elif M5_NG == 1 || M5_NG == 3 || M5_NG == 4
-        k[i] = (min((unsigned)fmaxf(key, 0.f), 0x7fffffu) << 9) | (unsigned)(511 - e);
-#endif
+        const int first = SHAPE<C>.swaps && p.tie ? (int)p.tie[e] : e;   // (as Gather: ties by the experts' first numbers)
+        k[i] = (min((unsigned)fmaxf(key, 0.f), 0x7fffffu) << 9) | (unsigned)(511 - first);
     }
     int id[TOPK];
     float w[TOPK], s = 0.f;
@@ -95,16 +73,14 @@ __global__ void k_pf_route(const __grid_constant__ PfRouteP p) {   // a warp per
 #pragma unroll
         for (int i = 0; i < 16; i++) if (k[i] == m) k[i] = 0, v = 1.f / (1.f + expf(-sc[i]));
         id[r] = 511 - (int)(m & 511u), w[r] = wsum(v), s += w[r];
-#if M5_NG == 2
-        if (p.inv) id[r] = p.inv[id[r]];
-#endif
+        if (SHAPE<C>.swaps && p.inv) id[r] = p.inv[id[r]];
     }
     if (lane < TOPK) p.ids[(size_t)n * p.is + lane] = id[lane], p.ew[(size_t)n * p.is + lane] = w[lane] / s * RSCALE;
 }
 // one block: entries (token, k) into expert order; the order inside an expert does not matter to any result. tok: rows of a unit. ls, the steps of the tokens' inputs (INT8 form): row and the
 // factors fu {step / 16, expert weight} by unit, [unit][tok], instead of row and w in the order of the entries. cold: the first expert that the products read from host RAM (NEXP: none); its units and
-// those behind it stand between the others (unit_place, moe_cold.h)
-__global__ void __launch_bounds__(1024) k_pf_plan(const int* ids, const float* ew, int n, int* row, float* w, int* inv, int* ul, int* nu, int tok, const float* ls, float2* fu, int cold M5_PROMO_ARG) {
+// those behind it stand between the others (unit_place, moe_cold.h). HITS: the picks are counted in `hits` (Shape::swaps; 0: not on this card)
+template <bool HITS> __global__ void __launch_bounds__(1024) k_pf_plan(const int* ids, const float* ew, int n, int* row, float* w, int* inv, int* ul, int* nu, int tok, const float* ls, float2* fu, int cold, unsigned* hits) {
     __shared__ int cnt[NEXP], off[NEXP], un[NEXP];
     const int t = threadIdx.x;
     if (t < NEXP) cnt[t] = 0;
@@ -112,9 +88,7 @@ __global__ void __launch_bounds__(1024) k_pf_plan(const int* ids, const float* e
     for (int i = t; i < n; i += 1024) atomicAdd(&cnt[ids[i]], 1);
     __syncthreads();
     if (t < NEXP) off[t] = cnt[t], un[t] = (cnt[t] + tok - 1) / tok;
-#if M5_NG == 2
-    if (hits && t < NEXP) hits[t] += (unsigned)cnt[t];
-#endif
+    if (HITS && hits && t < NEXP) hits[t] += (unsigned)cnt[t];
     for (int o = 1; o < NEXP; o <<= 1) {                 // inclusive prefix sums
         __syncthreads();
         int a = 0, b = 0;
@@ -142,7 +116,8 @@ __global__ void __launch_bounds__(1024) k_pf_plan(const int* ids, const float* e
 DI float4 load4(const float* p) { return *(const float4*)p; }
 DI float4 load4(const bf16* p) { const uint2 v = *(const uint2*)p; return make_float4(lo(v.x), hi(v.x), lo(v.y), hi(v.y)); }
 // y[card][token][256]: the token's ten rows of w2's output, summed in the order of k, by column owner; of the tokens from t0 to t1 of T
-template <class E> __global__ void k_pf_sum10(const E* o, const int* inv, int T, float* y, int t0, int t1) {
+template <int C, class E> __global__ void k_pf_sum10(const E* o, const int* inv, int T, float* y, int t0, int t1) {
+    constexpr int L = SHAPE<C>.LATR;
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)(t1 - t0) * (LAT / 4)) return;
     const int n = t0 + (int)(i / (LAT / 4)), c = (int)(i % (LAT / 4));
@@ -152,11 +127,7 @@ template <class E> __global__ void k_pf_sum10(const E* o, const int* inv, int T,
         const float4 v = load4(o + (size_t)inv[n * TOPK + k] * LAT + 4 * c);
         s.x += v.x, s.y += v.y, s.z += v.z, s.w += v.w;
     }
-#if M5_NG == 3
-    ((float4*)(y + ((size_t)(c >> 6) * T + n) * LATR_C))[c & 63] = s;
-#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 4
-    ((float4*)(y + ((size_t)(c / (LATR_C / 4)) * T + n) * LATR_C))[c % (LATR_C / 4)] = s;
-#endif
+    ((float4*)(y + ((size_t)(c / (L / 4)) * T + n) * L))[c % (L / 4)] = s;
 }
 // The same for the owner of a token, who needs all 768 latents: rows of LT16 bytes, int16 with a step per 32 values as the partials travel (P_RAW16). A block of 192 threads per token
 template <class E> __global__ void k_pf_sum10q(const E* o, const int* inv, char* y, int t0, int t1) {

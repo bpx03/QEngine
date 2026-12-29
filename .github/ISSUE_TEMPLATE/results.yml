@@ -1,0 +1,22 @@
+name: Result
+description: What a model really took on your computer. It makes the estimates of the setup better for others
+title: "Result: "
+labels: ["results"]
+body:
+  - type: textarea
+    id: result
+    attributes:
+      label: Output of ./start.sh --share
+      description: >
+        Start a model, then run `./start.sh --share` in a second terminal and paste everything between the two lines, with the part that starts with three backticks and `json`.
+        It holds your cards, RAM, processor, driver, the settings and what the engine took of the memory; also speeds if you said yes to the measurement. No names, folders, serial numbers or conversations.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else?
+      description: Something special about this computer or this start, for example other programs on the cards, a power limit, risers or slow slots.
+  - type: markdown
+    attributes:
+      value: The result goes into the table of results with the number of this issue, marked as sent in by a user.

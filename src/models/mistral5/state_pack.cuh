@@ -12,7 +12,7 @@ struct Packed {
     std::vector<CUmemAccessDesc> who;
     bool off = false;
     // b bytes, a multiple of 256; null: no memory (or no room for the peers to reach it). On the current card, dev
-    void* take(u64 b, int dev, bool peers) {
+    void* take(u64 b, int dev, int peers) {
         if (!base && !off) off = !open(dev, peers);
         if (off) {
             void* p = nullptr;
@@ -26,7 +26,7 @@ struct Packed {
         return p;
     }
     void align(u64 n) { if (!off) at = (at + n - 1) / n * n; }
-    bool open(int dev, bool peers) {
+    bool open(int dev, int peers) {
         CUdevice cd;
         size_t f = 0, t = 0;
         if (!pack_on(dev) || cuDeviceGet(&cd, dev) != CUDA_SUCCESS || cudaMemGetInfo(&f, &t) != cudaSuccess) return false;
@@ -37,7 +37,7 @@ struct Packed {
         CUdeviceptr x = 0;
         if (cuMemAddressReserve(&x, va, 0, 0, 0) != CUDA_SUCCESS) return false;
         base = (char*)(uintptr_t)x;
-        for (int g = -1; g < (peers ? NG : 0); g++) {        // the engine's own cards, no other visible one
+        for (int g = -1; g < peers; g++) {        // the engine's own cards, no other visible one
             const int d = g < 0 ? dev : dev_of(g);
             int can = g < 0;
             if (std::any_of(who.begin(), who.end(), [&](const CUmemAccessDesc& x) { return x.location.id == d; })) continue;   // (tests: several ranks on a card)

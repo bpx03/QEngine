@@ -90,11 +90,11 @@ device code by construction. Also built on Windows.
 - `#include "kernels/x.cuh"` resolves from this dir first; never name a piece like a file in `src/common/kernels/`.
 - Token bans (`qe_ban_tokens`) and `logit_bias` (`qe_logit_bias`) hook into every target head (`step.cuh` `ban_apply`,
   `bias_apply`; on the two-stage head also `bias_trim`, `bias_cand`; `bias_floor` before the sampler). Their kernels
-  are in the heads only after the first use in the process (all graphs are dropped once then). A new target head needs all of
+  are in the heads only after the first use in the process (graphs dropped once). A new target head needs all of
   them. A banned token is -1e4, not -inf: grammar masks win.
 - `FLASH_PAR=pp`: a prompt's micro-batches are cut when it is queued, but the K/V rows in use can rise before they run. A
   stage asks `Worker::pf_fits` before each one and runs it in pieces that always fit (`flash_pp::batch_pieces`).
-- `flash_run` never loads the C API (`capi.cpp`, `capi_*.inc`): test a change there through the server.
+- `flash_run` never loads the C API (`capi.cpp`, `capi_*.inc`): test there through the server. A single step sets `rb_pos` and `remain`.
 - Two workers can share a card (Qwen4 on 2 cards: TP rank + context-parallel prefill worker). `__device__` variables and
   kernel attributes are one per card and process: pass a worker's pointers as kernel arguments (`MmPos`), and set a
   shared-memory limit that depends on the worker with `smem_raise` (`src/common/smem_limit.h`), never directly.

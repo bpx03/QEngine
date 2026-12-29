@@ -1,5 +1,6 @@
 # build output
 build/
+build_*/
 *.so
 *.o
 *.a
@@ -12,6 +13,10 @@ refs/
 bench/data/
 bench/compare/stage/
 third_party_ref/
+
+# written by the setup: conversations on disk (--disk-cache kv-cache), a steering vector that is downloaded
+/kv-cache/
+vectors/mistral5_refusal.gguf
 
 # tests that need local-only data
 tests/private/

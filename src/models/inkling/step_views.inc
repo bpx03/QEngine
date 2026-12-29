@@ -22,9 +22,7 @@
     int* HTOK = nullptr;       // host copy: row positions, segments of the current row step
     AppState view(int a, int sl) const {
         AppState v = A0[a];
-        const size_t ko = v.ring ? (size_t)sl * nkvA() * v.cap * HD : (size_t)sbase[sl] * HD;   // [ink-srv-pool] global rows: the slot's interval
-        v.K += ko;
-        v.V += ko;
+        v.shift(v.ring ? (ptrdiff_t)sl * nkvA() * v.cap : (ptrdiff_t)sbase[sl]);   // [ink-srv-pool] global rows: the slot's interval
         v.kst += (size_t)sl * 3 * KVD;
         v.vst += (size_t)sl * 3 * KVD;
         v.ast += (size_t)sl * 3 * H;

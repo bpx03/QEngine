@@ -123,8 +123,8 @@ std::deque<Warm>::iterator Handle::warm_for(const Conv& c, int rows, int& have) 
     for (auto w = warm.begin(); w != warm.end(); ++w) {
         const auto o = w->c.lock();
         if (o.get() == &c) { have = rows; return w; }
-        const int same = o && !w->busy ? std::min(same_rows(*o, c), rows) / KVPG * KVPG : 0;
-        if (same > have && (int)o->toks.size() - same <= SIDE_ROWS) v = w, have = same;
+        const int same = o && !w->busy ? std::min(same_rows(*o, c, sh.KVPG), rows) / sh.KVPG * sh.KVPG : 0;
+        if (same > have && (int)o->toks.size() - same <= SIDE_PAGES * sh.KVPG) v = w, have = same;
     }
     return v;
 }
@@ -134,9 +134,9 @@ KvPool Handle::if_cool(const Conv* mine) const {
     return p;
 }
 
-static int held_by(int rows, int page) { return std::min(KVPG, rows - page * KVPG); }   // of the first `rows` positions, those in that page
-static void state_moves(std::vector<Engine::Move>& v, const std::array<int, SPG>& pages, int pos, char* host, size_t bytes) {
-    for (int g = 0; g < SPG; g++) v.push_back({pages[g], 0, pos, host + g * (bytes / SPG)});
+static int held_by(int pg, int rows, int page) { return std::min(pg, rows - page * pg); }   // of the first `rows` positions, those in that page of pg positions
+static void state_moves(std::vector<Engine::Move>& v, const StPages& pages, int pos, char* host, size_t bytes) {
+    for (int g = 0; g < pages.size(); g++) v.push_back({pages[g], 0, pos, host + g * (bytes / pages.size())});
 }
 
 // Pages lent to the vision encoder that it has given back, but the driver could not map again then: mapped now, into the pool, the replies that waited go on
@@ -167,7 +167,7 @@ void Handle::idle_unpin() {
 
 bool Handle::host_waits(const PageSet* own, int rows, const std::vector<int>& ids) {
     // nothing to pin: it has its pages
-    if (!cfg.kv_ram || (own && kv_pages(rows) <= (int)own->kv.size())) return false;
+    if (!cfg.kv_ram || (own && kv_pages(rows, sh.KVPG) <= (int)own->kv.size())) return false;
     KvPool p = pool;
     PageSet q = own ? *own : PageSet{};
     const auto get = [&] { return own ? p.grow(q, rows) : p.start(q, rows); };
@@ -242,12 +242,12 @@ bool Handle::start(Slot& x, int system) {
         });
         if (!ok) { if (kept) warm.push_back(std::move(mine)); return false; }
         // a prompt that leaves a long conversation early does not keep its room. Only now: a start that failed gives the conversation back to `warm`, and its entry promises all of its rows
-        if (kept && !mine.busy) pool.shrink(mine.pages, std::min(mine.pages.kv.size(), (size_t)kv_pages(rows)));
+        if (kept && !mine.busy) pool.shrink(mine.pages, std::min(mine.pages.kv.size(), (size_t)kv_pages(rows, sh.KVPG)));
         if (kept) x.pages = std::move(mine.pages), warm_hits++;
         x.req++, x.loading = false, x.order = ++nstart;
     }
     const bool warm_rows = !getenv("M5_WARM_ROWS") || atoi(getenv("M5_WARM_ROWS"));   // M5_KV=ram, 0: a conversation that kept its pages leaves the row cache of the cards at every turn, as in 2.7.1 (1: its rows stay there)
-    x.pages.same = kept && warm_rows ? kv_pages(have) : 0;
+    x.pages.same = kept && warm_rows ? kv_pages(have, sh.KVPG) : 0;
     e->give(x.id, x.pages), e->begin(x.id, c);
     if (!steer.empty()) e->steer(x.id, x.sel.on() ? Steer{x.sel.vec, x.sel.mode, x.sel.lo, x.sel.hi, x.sel.scale} : Steer{});
     x.toks = x.ids, x.pos = x.reused = c, x.from = hit.c, x.saved_at = 0, x.fit = 0;
@@ -256,10 +256,10 @@ bool Handle::start(Slot& x, int system) {
     if (!c) return true;
     Job j;
     j.slot = x.id, j.out = false, j.log = c, j.req = x.req, j.from = hit.c;
-    for (int i = kv_pages(have); i < kv_pages(c); i++) j.v.push_back({x.pages.kv[i], held_by(c, i), 0, hit.c->kv[i]->p}), j.blobs.push_back(hit.c->kv[i]), j.bytes += e->kv_bytes() / KVPG * held_by(c, i);
+    for (int i = kv_pages(have, sh.KVPG); i < kv_pages(c, sh.KVPG); i++) j.v.push_back({x.pages.kv[i], held_by(sh.KVPG, c, i), 0, hit.c->kv[i]->p}), j.blobs.push_back(hit.c->kv[i]), j.bytes += e->kv_bytes() / sh.KVPG * held_by(sh.KVPG, c, i);
     const bool there = kept && c == (int)hit.c->toks.size() && mine.c.lock() == hit.c;   // the state on the cards is the one after the last row
     if (!there) state_moves(j.v, x.pages.st, c, hit.st.b->p, e->state_bytes()), j.blobs.push_back(hit.st.b), j.bytes += e->state_bytes();
-    x.base.assign(hit.c->kv.begin(), hit.c->kv.begin() + c / KVPG);
+    x.base.assign(hit.c->kv.begin(), hit.c->kv.begin() + c / sh.KVPG);
     for (const Saved& q : hit.c->st) if (q.pos <= c) x.saved.push_back(q);
     if (there && !mine.busy) return true;                  // nothing to copy; else the job waits its turn behind the copy to the archive that still reads the pages
     { std::lock_guard<std::mutex> l(mu); x.loading = true; }
@@ -298,7 +298,7 @@ bool Handle::alone(const Slot* but) const { for (const Slot& x : s) if (&x != bu
 bool Handle::grow(Slot& x) {
     if (x.parked) return false;                          // by another one's grow in this round: pages that it took now would be lost when it resumes
     const int rows = std::min(e->next_pos(x.id) + 8, cfg.ctx);
-    if (kv_pages(rows) <= (int)x.pages.kv.size()) return true;
+    if (kv_pages(rows, sh.KVPG) <= (int)x.pages.kv.size()) return true;
     Slot* v = nullptr;
     bool ok = false;
     {
@@ -328,17 +328,17 @@ bool Handle::grow(Slot& x) {
 // K/V of the first n tokens for the archive: full pages that it has already are shared, the others join the job
 std::vector<Blob> Handle::save_rows(Slot& x, int n, Job& j) {
     std::vector<Blob> kv;
-    const size_t row = e->kv_bytes() / KVPG;
-    for (int i = 0; i < kv_pages(n); i++) {
-        const int h = held_by(n, i);
-        if (i < (int)x.base.size() && h == KVPG) { kv.push_back(x.base[i]); continue; }
+    const size_t row = e->kv_bytes() / sh.KVPG;
+    for (int i = 0; i < kv_pages(n, sh.KVPG); i++) {
+        const int h = held_by(sh.KVPG, n, i);
+        if (i < (int)x.base.size() && h == sh.KVPG) { kv.push_back(x.base[i]); continue; }
         kv.push_back(std::make_shared<HostBlob>(e->kv_bytes(), row * h));
         j.v.push_back({x.pages.kv[i], h, 0, kv.back()->p}), j.blobs.push_back(kv.back()), j.bytes += row * h;
-        if (h == KVPG && i == (int)x.base.size()) x.base.push_back(kv.back());
+        if (h == sh.KVPG && i == (int)x.base.size()) x.base.push_back(kv.back());
     }
     return kv;
 }
-size_t Handle::new_bytes(const Slot& x, int n) const { return e->kv_bytes() / KVPG * (size_t)std::max(0, n - (int)x.base.size() * KVPG); }
+size_t Handle::new_bytes(const Slot& x, int n) const { return e->kv_bytes() / sh.KVPG * (size_t)std::max(0, n - (int)x.base.size() * sh.KVPG); }
 
 // The state after the rows so far, by a copy in other pages of the pool, so that the conversation goes on at once. Left out where the pool or the host has no room
 void Handle::keep(Slot& x, Saved::Kind kind) {
@@ -421,7 +421,7 @@ bool Handle::resume(Slot& v) {
         std::lock_guard<std::mutex> l(mu);
         // A copy may have ended since the worker looked who can run: a reply that waited for its page takes it first, in its next round, also one in lockstep, which the server has to ask for. Else v
         // came back into the page that it had just made free, and was put out again. So between two times that a reply leaves the pool another one has taken a page
-        for (const Slot& y : s) if (y.state == Slot::running && !y.ended && !y.stands() && !y.loading && kv_pages(std::min(e->next_pos(y.id) + 8, cfg.ctx)) > (int)y.pages.kv.size()) return false;
+        for (const Slot& y : s) if (y.state == Slot::running && !y.ended && !y.stands() && !y.loading && kv_pages(std::min(e->next_pos(y.id) + 8, cfg.ctx), sh.KVPG) > (int)y.pages.kv.size()) return false;
         if (!admits(n, alone(&v))) return false;
         if (!make_room([&] { return take_pages([&] { return pool.start(v.pages, std::min(n + START_ROWS, cfg.ctx)); }, [&] { pool.give(v.pages); }, v.pages); })) return false;
     }
@@ -429,7 +429,7 @@ bool Handle::resume(Slot& v) {
     const Conv& c = *v.held;
     Job j;
     j.slot = v.id, j.out = false, j.log = n, j.req = v.req;
-    for (int i = 0; i < kv_pages(n); i++) j.v.push_back({v.pages.kv[i], held_by(n, i), 0, c.kv[i]->p}), j.blobs.push_back(c.kv[i]), j.bytes += e->kv_bytes() / KVPG * held_by(n, i);
+    for (int i = 0; i < kv_pages(n, sh.KVPG); i++) j.v.push_back({v.pages.kv[i], held_by(sh.KVPG, n, i), 0, c.kv[i]->p}), j.blobs.push_back(c.kv[i]), j.bytes += e->kv_bytes() / sh.KVPG * held_by(sh.KVPG, n, i);
     state_moves(j.v, v.pages.st, n, c.st.back().b->p, e->state_bytes()), j.blobs.push_back(c.st.back().b), j.bytes += e->state_bytes();
     std::string err;
     try { e->sampling(v.id, v.held_sp); } catch (const std::exception& ex) { err = ex.what(); }   // the rule with its counts: penalties go on as before

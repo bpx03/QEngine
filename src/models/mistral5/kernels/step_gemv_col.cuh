@@ -1,4 +1,4 @@
-// w2 GEMV over the columns whose input is not exactly zero (a squared ReLU leaves many). Piece of kernels.cuh.
+// w2 GEMV over the columns whose input is not exactly zero (a squared ReLU leaves many). Piece of engine_cards.cuh.
 // Weights by column, `nb` pieces of 32 columns per tile of 128 rows: 128 scale bytes, then 32 columns of 128 codes (FP8 bytes, MXFP4
 // nibbles, in the halves that format.cuh, pair8 and pair4, take apart). Lane group g of the decode step reads the positions 16 g .. 16 g + 15 of
 // the tile; position <-> row: crow, cpos. FP8: the rows g and g + 8 of the eight 16-row tiles. MXFP4: 16 bytes of a column are the rows of two
@@ -7,16 +7,6 @@
 // time through the tensor cores. Column n of the mma carries only piece n, so its sums stay apart until their scales are applied.
 // The NW warps of a block share the rows and add up. `parts` partial sums of all rows leave the kernel (RS or LAT apart in y): the consumer adds them.
 // FFN: a part is a run of NW x K pieces. Experts (p.ids): a part is an expert.
-HD constexpr int ccol(int f) { return f == F8 ? 128 : 64; }          // bytes of a column in a tile
-HD constexpr int cpiece(int f) { return 128 + 32 * ccol(f); }        // bytes of a piece
-HD constexpr int cpos(int f, int r) {
-    const int t = (r >> 4) & 7, i = r & 7, h = (r >> 3) & 1;
-    return f == F8 ? i * 16 + t * 2 + h : (2 * (t >> 1) + (i >> 2)) * 16 + (i & 3) * 4 + 2 * (t & 1) + h;
-}
-HD constexpr int crow(int f, int p) {
-    const int g = p >> 4, k = p & 15;
-    return f == F8 ? (k >> 1) * 16 + (k & 1) * 8 + g : ((g & ~1) + ((k >> 1) & 1)) * 16 + (k & 1) * 8 + 4 * (g & 1) + (k >> 2);
-}
 DI unsigned h16(float v) { const __half h = __float2half_rn(v); return *(const unsigned short*)&h; }
 template <int FMT, int K, int NW> struct Col {
     GemvP p; int parts; const unsigned* wp = nullptr; int wn = 0;   // wp: a counter per piece (experts: per expert) that must reach wn per step

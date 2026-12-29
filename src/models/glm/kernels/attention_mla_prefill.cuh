@@ -109,9 +109,21 @@ void mla_union_all(const int* sel, const int* nsel, int T, int qb, int n0, int n
 void mla_ukeys(const unsigned* bits, const int* pre, int nw, int* keys, cudaStream_t st) {
     k_ukeys<<<(nw + 255) / 256, 256, 0, st>>>(bits, pre, nw, keys);
 }
-__global__ void k_ugather(const bf16* kc, const int* keys, int U, bf16* kb) {
+template <class F>
+__global__ void k_ugather(const typename F::lat_t* kc, const int* keys, int U, bf16* kb) {
     const int j = blockIdx.x;
     if (j >= U) return;
+    if constexpr (F::ID_ != KV_BF16) {   // [glm-kv-bits] a row is unpacked once here for the 64 queries of the block
+        if (threadIdx.x >= KVLR / 16) return;
+        typename F::Raw r;
+        uint4 o[2];
+        F::load16(kc + (size_t)keys[j] * c_kst, threadIdx.x, r);
+        F::bf16x16(r, o);
+        uint4* d = reinterpret_cast<uint4*>(kb + (size_t)j * KVLR) + threadIdx.x * 2;
+        d[0] = o[0];
+        d[1] = o[1];
+        return;
+    }
     const uint4* s = reinterpret_cast<const uint4*>(kc + (size_t)keys[j] * c_kst);
     uint4* d = reinterpret_cast<uint4*>(kb + (size_t)j * KVLR);
     for (int i = threadIdx.x; i < KVLR / 8; i += blockDim.x) d[i] = s[i];
@@ -166,9 +178,15 @@ void mla_union(const int* sel, const int* nsel, int t0, int nb, int n0, int ctxm
     k_uscan<<<1, 1024, 0, st>>>(bits, nw, pre, keys, dU);
     (void)ctxmax;
 }
+void mla_gather(const bf16* kc, const int* keys, int U, bf16* kb, cudaStream_t st) {
+    kv_launch([&](auto x) {
+        using F = decltype(x);
+        k_ugather<F><<<U, 64, 0, st>>>((const typename F::lat_t*)kc, keys, U, kb);
+    });
+}
 void mla_union_rest(const bf16* kc, const int* sel, const int* nsel, const unsigned* bits, const int* pre, const int* keys,
                     int U, int t0, int nb, int n0, bf16* kb, unsigned char* mask, cudaStream_t st) {
-    k_ugather<<<U, 64, 0, st>>>(kc, keys, U, kb);
+    mla_gather(kc, keys, U, kb, st);
     k_umask<<<nb, 256, 0, st>>>(sel, nsel, bits, pre, keys, U, (U + 7) & ~7, t0, n0, mask);
 }
 void usoftmax(const float* S, const unsigned char* mask, int U, int nh, int rows, bf16* P, cudaStream_t st) {

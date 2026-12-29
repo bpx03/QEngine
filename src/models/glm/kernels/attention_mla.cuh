@@ -4,7 +4,8 @@
 // absorbed MLA attention: ctx[t][h] = softmax(q_lat . c / 16) c over the token list (dense: 0..pos)
 // grid (T, ceil(nh / HG)), 256 threads (8 warps), lane holds 16 of the 512 latent dims
 constexpr int HG = 4;
-__global__ void __launch_bounds__(256) k_mla_attn(const float* qlat, const bf16* kc, const int* sel, const int* nsel,
+template <class F>
+__global__ void __launch_bounds__(256) k_mla_attn(const float* qlat, const typename F::lat_t* kc, const int* sel, const int* nsel,
                                                   float* ctx, int nh, int n0, float scale, const int* dp) {
     if (dp) n0 += *dp;
     __shared__ float m_s[8][HG], l_s[8][HG];
@@ -22,7 +23,10 @@ __global__ void __launch_bounds__(256) k_mla_attn(const float* qlat, const bf16*
     const int* sl = sel + (size_t)t * MAXSEL;
     for (int j = w; j < n; j += 8) {
         const int tok = ns < 0 ? j : sl[j];
-        const uint4* c4 = reinterpret_cast<const uint4*>(kc + (size_t)tok * c_kst + ln * 16);
+        typename F::Raw raw;
+        uint4 c4[2];
+        F::load16(kc + (size_t)tok * c_kst, ln, raw);
+        F::bf16x16(raw, c4);
         float c[16];
 #pragma unroll
         for (int i = 0; i < 2; i++) {
@@ -76,7 +80,8 @@ __global__ void __launch_bounds__(256) k_mla_attn(const float* qlat, const bf16*
 // its contiguous share of the token list and writes (max, sum, unnormalised acc) per head; k_mla_comb merges the splits
 // in split order (deterministic)
 constexpr int MSPL = 8;
-__global__ void __launch_bounds__(256) k_mla_attn_sk(const float* qlat, const bf16* kc, const int* sel, const int* nsel,
+template <class F>
+__global__ void __launch_bounds__(256) k_mla_attn_sk(const float* qlat, const typename F::lat_t* kc, const int* sel, const int* nsel,
                                                      float* pm, float* pl, float* pacc, int nh, int n0, float scale,
                                                      const int* dp) {
     if (dp) n0 += *dp;
@@ -95,16 +100,20 @@ __global__ void __launch_bounds__(256) k_mla_attn_sk(const float* qlat, const bf
     const int ch = (n + MSPL - 1) / MSPL, j0 = sp * ch, j1 = min(n, j0 + ch);
     const int* sl = sel + (size_t)t * MAXSEL;
     // software-pipelined: the next token's latents are loaded before this token's math (latency-bound otherwise)
-    auto ldc = [&](int j, uint4* u) {
+    auto ldc = [&](int j, typename F::Raw& u) {
         const int tok = ns < 0 ? j : sl[j];
-        const uint4* c4 = reinterpret_cast<const uint4*>(kc + (size_t)tok * c_kst + ln * 16);
-        u[0] = c4[0];
-        u[1] = c4[1];
+        F::load16(kc + (size_t)tok * c_kst, ln, u);
     };
-    uint4 un[2] = {};
+    typename F::Raw un = {};
     if (j0 + w < j1) ldc(j0 + w, un);
     for (int j = j0 + w; j < j1; j += 8) {
-        const uint4 u0 = un[0], u1 = un[1];
+        uint4 u0, u1;
+        if constexpr (F::ID_ == KV_BF16) u0 = un[0], u1 = un[1];
+        else {
+            uint4 uv[2];
+            F::bf16x16(un, uv);
+            u0 = uv[0], u1 = uv[1];
+        }
         if (j + 8 < j1) ldc(j + 8, un);
         float c[16];
         {
@@ -176,12 +185,19 @@ void mla_attn_split(const float* qlat, const bf16* kc, const int* sel, const int
     float* pm = scr;
     float* pl = pm + (size_t)T * nh * MSPL;
     float* pacc = pl + (size_t)T * nh * MSPL;
-    k_mla_attn_sk<<<dim3(T, (nh + HG - 1) / HG, MSPL), 256, 0, st>>>(qlat, kc, sel, nsel, pm, pl, pacc, nh, n0, scale, dp);
+    kv_launch([&](auto x) {
+        using F = decltype(x);
+        k_mla_attn_sk<F><<<dim3(T, (nh + HG - 1) / HG, MSPL), 256, 0, st>>>(qlat, (const typename F::lat_t*)kc, sel, nsel, pm, pl, pacc,
+                                                                            nh, n0, scale, dp);
+    });
     k_mla_comb<<<T * nh, 128, 0, st>>>(pm, pl, pacc, ctx);
 }
 void mla_attn(const float* qlat, const bf16* kc, const int* sel, const int* nsel, float* ctx, int nh, int n0, int T,
               float scale, cudaStream_t st, const int* dp) {
-    k_mla_attn<<<dim3(T, (nh + HG - 1) / HG), 256, 0, st>>>(qlat, kc, sel, nsel, ctx, nh, n0, scale, dp);
+    kv_launch([&](auto x) {
+        using F = decltype(x);
+        k_mla_attn<F><<<dim3(T, (nh + HG - 1) / HG), 256, 0, st>>>(qlat, (const typename F::lat_t*)kc, sel, nsel, ctx, nh, n0, scale, dp);
+    });
 }
 
 
@@ -197,7 +213,19 @@ __device__ __forceinline__ void mma16816(float* c, const unsigned* a, const unsi
 __device__ __forceinline__ unsigned pack2(bf16 lo, bf16 hi) {
     return (unsigned)__bfloat16_as_ushort(lo) | ((unsigned)__bfloat16_as_ushort(hi) << 16);
 }
-__global__ void __launch_bounds__(128) k_mla_tc(const float* qlat, const bf16* kc, const int* sel, const int* nsel,
+// a thread's 128 values of key row threadIdx.x >> 2 of a tile, unpacked into shared memory (zeros past the last key)
+template <class F> __device__ __forceinline__ void kv_unpack_tile(const typename F::Raw* rw, bf16* Ks, bool live) {
+    uint4* d = reinterpret_cast<uint4*>(Ks + (threadIdx.x >> 2) * TCLD + (threadIdx.x & 3) * 128);
+#pragma unroll
+    for (int c = 0; c < 8; c++) {
+        uint4 o[2] = {};
+        if (live) F::bf16x16(rw[c], o);
+        d[2 * c] = o[0];
+        d[2 * c + 1] = o[1];
+    }
+}
+template <class F>
+__global__ void __launch_bounds__(128) k_mla_tc(const float* qlat, const typename F::lat_t* kc, const int* sel, const int* nsel,
                                                float* ctx, int nh, int n0, int t0, float scale) {
     extern __shared__ __align__(16) unsigned char smem[];
     bf16* Qs = reinterpret_cast<bf16*>(smem);                 // [24][TCLD] (heads <= 22; rows 24..31 of the mma are 0)
@@ -234,13 +262,26 @@ __global__ void __launch_bounds__(128) k_mla_tc(const float* qlat, const bf16* k
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
-    fetch(0, Kb);
+    // [glm-kv-bits] packed rows: a thread holds 128 values of one key; the raw words of the next tile come into registers
+    // while this tile computes and are unpacked into shared memory at its start (one buffer)
+    typename F::Raw rw[8];
+    auto raw_load = [&](int k0) {
+        const int j = k0 + (threadIdx.x >> 2);
+        const typename F::lat_t* row = kc + (size_t)(j < n ? (ns < 0 ? j : sl[j]) : 0) * c_kst;
+#pragma unroll
+        for (int c = 0; c < 8; c++) F::load16(row, (threadIdx.x & 3) * 8 + c, rw[c]);
+    };
+    if constexpr (F::ID_ == KV_BF16) fetch(0, Kb);
+    else raw_load(0);
     int buf = 0;
     for (int k0 = 0; k0 < n; k0 += TCK, buf ^= 1) {
         const int nk = min(TCK, n - k0);
         bf16* Ks = Kb + buf * TCK * TCLD;
         __syncthreads();   // the other buffer's readers (previous tile) are done
-        if (k0 + TCK < n) {
+        if constexpr (F::ID_ != KV_BF16) {
+            kv_unpack_tile<F>(rw, Ks, threadIdx.x >> 2 < nk);
+            if (k0 + TCK < n) raw_load(k0 + TCK);
+        } else if (k0 + TCK < n) {
             fetch(k0 + TCK, Kb + (buf ^ 1) * TCK * TCLD);
             asm volatile("cp.async.wait_group 1;\n" ::);
         } else {
@@ -366,11 +407,14 @@ __global__ void __launch_bounds__(128) k_mla_tc(const float* qlat, const bf16* k
 void mla_attn_tc(const float* qlat, const bf16* kc, const int* sel, const int* nsel, float* ctx, int nh, int n0, int t0,
                  int T, float scale, cudaStream_t st) {
     const size_t sm = (size_t)(24 * TCLD + 2 * TCK * TCLD + 32 * TCPL) * 2 + (4 * 32 + 3 * 32) * 4;
-    static bool init[16] = {};   // the attribute is per device
+    static bool init[KV_IDS][16] = {};   // the attribute is per device
     int dev = 0;
     CUDA_CHECK(cudaGetDevice(&dev));
-    if (!init[dev]) { CUDA_CHECK(cudaFuncSetAttribute(k_mla_tc, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm)); init[dev] = true; }
-    k_mla_tc<<<T, 128, sm, st>>>(qlat, kc, sel, nsel, ctx, nh, n0, t0, scale);
+    kv_launch([&](auto x) {
+        using F = decltype(x);
+        if (!init[F::ID_][dev]) { CUDA_CHECK(cudaFuncSetAttribute(k_mla_tc<F>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm)); init[F::ID_][dev] = true; }
+        k_mla_tc<F><<<T, 128, sm, st>>>(qlat, (const typename F::lat_t*)kc, sel, nsel, ctx, nh, n0, t0, scale);
+    });
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -379,8 +423,8 @@ void mla_attn_tc(const float* qlat, const bf16* kc, const int* sel, const int* n
 // Q and P are carried as bf16 hi + lo pairs (two mma each), so scores and weights keep ~fp32 precision; the row sums
 // use the fp32 p. Writes (max, sum, unnormalised acc) per head and split; k_mla_comb_n merges in split order.
 constexpr int TDSP = 32;   // splits at most (scratch)
-template <bool QLO, bool PLO>
-__global__ void __launch_bounds__(128) k_mla_tc_dec(const float* qlat, const bf16* kc, const int* sel, const int* nsel,
+template <bool QLO, bool PLO, class F>
+__global__ void __launch_bounds__(128) k_mla_tc_dec(const float* qlat, const typename F::lat_t* kc, const int* sel, const int* nsel,
                                                    float* pm, float* pl, float* pacc, int nh, int n0, float scale,
                                                    const int* dp, int nsp) {
     if (dp) n0 += *dp;
@@ -422,7 +466,14 @@ __global__ void __launch_bounds__(128) k_mla_tc_dec(const float* qlat, const bf1
     for (int k0 = j0; k0 < j1; k0 += TCK) {
         const int nk = min(TCK, j1 - k0);
         __syncthreads();   // previous tile's readers are done
-        {   // thread -> one key row (one index load), 16 chunks of 16 bytes
+        if constexpr (F::ID_ != KV_BF16) {   // [glm-kv-bits] the same thread -> key row map, unpacked on the way
+            const int r = threadIdx.x >> 2, j = k0 + r;
+            const typename F::lat_t* row = kc + (size_t)(r < nk ? (ns < 0 ? j : sl[j]) : 0) * c_kst;
+            typename F::Raw rw[8];
+#pragma unroll
+            for (int c = 0; c < 8; c++) F::load16(row, (threadIdx.x & 3) * 8 + c, rw[c]);
+            kv_unpack_tile<F>(rw, Ks, r < nk);
+        } else {   // thread -> one key row (one index load), 16 chunks of 16 bytes
             const int r = threadIdx.x >> 2, c0 = (threadIdx.x & 3) * 128;
             const int j = k0 + r;
             const int tk = r < nk ? (ns < 0 ? j : sl[j]) : 0;
@@ -434,8 +485,10 @@ __global__ void __launch_bounds__(128) k_mla_tc_dec(const float* qlat, const bf1
                 asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(src + c), "r"(r < nk ? 16 : 0));
             }
         }
-        asm volatile("cp.async.commit_group;\n" ::);
-        asm volatile("cp.async.wait_group 0;\n" ::);
+        if constexpr (F::ID_ == KV_BF16) {
+            asm volatile("cp.async.commit_group;\n" ::);
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        }
         __syncthreads();
         float s[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
 #pragma unroll 4
@@ -589,18 +642,21 @@ void mla_attn_tc_dec(const float* qlat, const bf16* kc, const int* sel, const in
     float* pl = pm + (size_t)T * nh * nsp;
     float* pacc = pl + (size_t)T * nh * nsp;
     const size_t sm = (size_t)(48 * TCLD + TCK * TCLD + 64 * TCPL) * 2 + (4 * 32 + 3 * 32) * 4;
-    static bool init[16] = {};
+    static bool init[KV_IDS][16] = {};
     int dev = 0;
     CUDA_CHECK(cudaGetDevice(&dev));
     static const int prec = getenv("GLM_MLA_TC_PREC") ? atoi(getenv("GLM_MLA_TC_PREC")) : 3;  // bit 0: Q lo, bit 1: P lo
-    auto kf = prec == 3 ? k_mla_tc_dec<true, true> : prec == 1 ? k_mla_tc_dec<true, false>
-            : prec == 2 ? k_mla_tc_dec<false, true> : k_mla_tc_dec<false, false>;
-    if (!init[dev]) {
-        for (auto f : {k_mla_tc_dec<true, true>, k_mla_tc_dec<true, false>, k_mla_tc_dec<false, true>, k_mla_tc_dec<false, false>})
-            CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm));
-        init[dev] = true;
-    }
-    kf<<<dim3(T, nsp), 128, sm, st>>>(qlat, kc, sel, nsel, pm, pl, pacc, nh, n0, scale, dp, nsp);
+    kv_launch([&](auto x) {
+        using F = decltype(x);
+        auto kf = prec == 3 ? k_mla_tc_dec<true, true, F> : prec == 1 ? k_mla_tc_dec<true, false, F>
+                : prec == 2 ? k_mla_tc_dec<false, true, F> : k_mla_tc_dec<false, false, F>;
+        if (!init[F::ID_][dev]) {
+            for (auto f : {k_mla_tc_dec<true, true, F>, k_mla_tc_dec<true, false, F>, k_mla_tc_dec<false, true, F>, k_mla_tc_dec<false, false, F>})
+                CUDA_CHECK(cudaFuncSetAttribute(f, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm));
+            init[F::ID_][dev] = true;
+        }
+        kf<<<dim3(T, nsp), 128, sm, st>>>(qlat, (const typename F::lat_t*)kc, sel, nsel, pm, pl, pacc, nh, n0, scale, dp, nsp);
+    });
     k_mla_comb_n<<<T * nh, 128, 0, st>>>(pm, pl, pacc, ctx, nsp);
 }
 

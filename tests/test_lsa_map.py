@@ -135,7 +135,7 @@ def app_cases(model, tmp, ref, pt):
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out):
-                a = app.parse_args(["--model", model, "--metrics-port", "0"] + argv)
+                a = app.parse_args(["--model", model, "--engine-lib", "none.so", "--metrics-port", "0"] + argv)
             return a.lsa, os.environ.get("QE_LSA"), out.getvalue()
         finally:
             os.environ.clear()

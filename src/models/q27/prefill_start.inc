@@ -738,6 +738,7 @@ int Engine::start_finish_slot(int slot) {
     if (q.pen) pool_->run([&](int r) { workers_[r]->pen_host(&tok, 1, n); });  // the first token sits at n
     q.k_avail = pf.dfl && !q.constrained && dring_of_[pf.slot] >= 0 ? kDflDrafts : pf.kstart;
     q.k_blk = false;  // ([q27-bdfl] set only by a block-drafting batched launch)
+    if (pf.kstart == 0) q.stale = true;  // no drafts: the prompt's end left no token and position on the cards (resync)
     if (pf.dfl && q.constrained) dfl_gap(pf.slot, n);
     lk_slot_ = -1;
     lkb_inval(pf.slot);

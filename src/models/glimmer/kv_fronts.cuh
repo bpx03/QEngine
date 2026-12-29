@@ -9,7 +9,7 @@
 
 namespace gl {
 
-constexpr size_t COPY_B = (size_t)GLOBAL_LAYERS * PAGE_TILES * T4_B;   // what a global page holds
+#define COPY_B kv_set.page_bytes()                           // what a global page holds
 
 // GLIMMER_FRONT: not set: prompt chunks; 0: off; 1: steps of 17 to 64 rows too, which costs every step of so many rows another form of its launches and pays only for many long conversations at once;
 // or name=number,.. in place of the usual values of 1
@@ -274,10 +274,10 @@ void Engine::Impl::front_launch(Card& k, int l, const PlanAt& p, const bf16* q, 
     if (order) {
         std::vector<Order::Use> u;
         if (q) for (int h = 0; h < KV_HEADS; h++) u.push_back(rect(a.front_q[h] + a.at.q[h] * HD, GATE_H * 2, RAW_H * 2, T, false)), u.push_back({out[h], (size_t)T * FRONT_B, true}), u.push_back({out[h] + half, (size_t)T * FRONT_B, true});
-        for (const FrontRun& r : fr) for (uint32_t i : r.at) u.push_back({a.pool + i * PAGE_B + (size_t)a.layer * PAGE_TILES * T4_B, PAGE_TILES * T4_B, false});
+        for (const FrontRun& r : fr) for (uint32_t i : r.at) u.push_back({a.pool + i * PAGE_B + (size_t)a.layer * PAGE_TILES * kv_set.glob().tile_b, (size_t)PAGE_TILES * kv_set.glob().tile_b, false});
         order->launch(k.s, "fronts", u);
     }
-    attention_launch(k, true, false, a, KEYS_FRONT);
+    attention_launch(k, true, false, a, kv_set.global, KEYS_FRONT);
 }
 
 // ---- for measurements and tests

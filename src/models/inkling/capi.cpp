@@ -5,6 +5,7 @@
 // stops group (trim only at an exact saved point), faults and the slot pool. See capi.h; the prompt cache and the
 // host-RAM archive are in capi_cache.cpp.
 #include "capi.h"
+#include "kv_form.h"
 #include "../../common/gpu_diag.h"
 #include "../../common/kv_slots.h"
 
@@ -966,9 +967,8 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         const int seq = std::max(1024, max_t > 0 && max_t < cap ? max_t : cap);
         o.max_ctx = seq;
         // slots (INK_SLOTS, 1..16; default qe_ink_default_slots: 8 on 2+ cards, 2 on one card; halved by the engine while the pool would be below INK_POOL_MIN rows,
-        // default 32768); the pool: every row that fits with the drafter (INK_POOL=N pins N rows)
+        // default 32768); the pool: every row that fits with the drafter
         o.slots = qe_ink_slots(devices, getenv("INK_SLOTS"));   // [ink-pf8-1c2]
-        o.pool = std::max(0, ink_env_int("INK_POOL", 0));
         o.pool_auto = getenv("INK_SLOTS") && *getenv("INK_SLOTS") ? 1024 : std::max(1024, ink_env_int("INK_POOL_MIN", 32768));
         // [ink-tp-srv] several cards: tensor parallelism (every engine call dispatched to the ranks). [ink-ctx-dev] the
         // cards are the server's `devices` (indices within CUDA_VISIBLE_DEVICES, as every other engine takes them;
@@ -985,6 +985,8 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
                 if (*c++ != ',') throw std::runtime_error(std::string("devices '") + devices + "': a comma list of GPU indices (0,1)");
             }
         }
+        const char* pool = getenv("INK_POOL");   // the pool of all conversations: rows (65536) or GiB of every card (5.5G); unset: every row that fits with the drafter
+        if (pool) o.pool_ask = pool;
         h = new Handle;
         {   // [ink-steer] activation steering vectors (layer index = layer visit 0..47), before the load (a refused QE_STEER /
             // QE_STEER_DEFAULT fails the start at once: the exception below)
@@ -1018,7 +1020,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         if (h->seq_max < seq)
             fprintf(stderr, "inkling: context per conversation %d tokens (asked %d): what the pool of %d rows holds\n", h->seq_max, seq, h->pool);
         fprintf(stderr, "inkling: K/V pool %d rows for %d slots (%s), context per conversation %d tokens, drafter %s, %.1f KB per row\n",
-                h->pool, (int)h->s.size(), o.pool ? "INK_POOL" : "every row that fits", h->seq_max, h->e->drafter_on() ? "on" : "off",
+                h->pool, (int)h->s.size(), kv_pool_rows(pool, KV_DEFAULT, NKV) ? "INK_POOL" : "every row that fits", h->seq_max, h->e->drafter_on() ? "on" : "off",
                 h->row_bytes / 1024.0);
         if (!dyn_env_on())
             fprintf(stderr, "inkling: dynamic slots off (INK_DYN_SLOTS=0 / FLASH_DYN_SLOTS=0): %d fixed slots, as 2.0\n", (int)h->s.size());

@@ -4,8 +4,9 @@
 // ---------------------------------------------------------------- MLA + DSA indexer
 
 // per token: proj [qa 1536][kva 512][wk 128][wp 32][gate 128] -> qr bf16, cache rows (c, ki, gs), wi
+template <class F>
 __global__ void k_mla_prep(const float* proj, const float* qaln, const float* kvln, const float* ikw, const float* ikb,
-                           bf16* qr, bf16* kc, float* ki, float* gsc, float* wi, int n0, const int* dp, int ring) {
+                           bf16* qr, typename F::lat_t* kc, float* ki, float* gsc, float* wi, int n0, const int* dp, int ring) {
     __shared__ float sh[32];
     if (dp) n0 += *dp;
     const int t = blockIdx.x;
@@ -20,7 +21,7 @@ __global__ void k_mla_prep(const float* proj, const float* qaln, const float* kv
     s = block_sum(s, sh);
     iv = rsqrtf(s / KVLR + EPS);
     const size_t row = (size_t)(n0 + t);
-    for (int i = threadIdx.x; i < KVLR; i += blockDim.x) kc[row * c_kst + i] = __float2bfloat16(p[QLR + i] * iv * kvln[i]);
+    for (int i = threadIdx.x; i < KVLR; i += blockDim.x) F::put_lat(kc + row * c_kst, i, p[QLR + i] * iv * kvln[i]);
     const size_t rr = row % ring;  // index keys / gate scores: ring (they only feed the pooled keys)
     // LayerNorm of wk x (eps 1e-6, weight + bias)
     const float* kx = p + QLR + KVLR;
@@ -39,11 +40,15 @@ __global__ void k_mla_prep(const float* proj, const float* qaln, const float* kv
 }
 void mla_prep(const float* proj, const float* qaln, const float* kvln, const float* ikw, const float* ikb, bf16* qr,
               bf16* kc, float* ki, float* gsc, float* wi, int n0, int T, cudaStream_t st, const int* dp, int ring) {
-    k_mla_prep<<<T, 256, 0, st>>>(proj, qaln, kvln, ikw, ikb, qr, kc, ki, gsc, wi, n0, dp, ring);
+    kv_launch([&](auto x) {
+        using F = decltype(x);
+        k_mla_prep<F><<<T, 256, 0, st>>>(proj, qaln, kvln, ikw, ikb, qr, (typename F::lat_t*)kc, ki, gsc, wi, n0, dp, ring);
+    });
 }
 
 // pooled keys of pools [p0, p1): per channel softmax over the 4 positions of (gs + ape)
-__global__ void k_pool(const float* ki, const float* gsc, const float* ape, float* pk, int p0, int ring) {
+template <class F>
+__global__ void k_pool(const float* ki, const float* gsc, const float* ape, typename F::key_t* pk, int p0, int ring) {
     const int p = p0 + blockIdx.x, c = threadIdx.x;
     float gv[POOL], mx = -FLT_MAX;
 #pragma unroll
@@ -51,13 +56,17 @@ __global__ void k_pool(const float* ki, const float* gsc, const float* ape, floa
     float s = 0.f, acc = 0.f;
 #pragma unroll
     for (int j = 0; j < POOL; j++) { const float e = expf(gv[j] - mx); s += e; acc += e * ki[(size_t)((p * POOL + j) % ring) * ID + c]; }
-    pk[(size_t)p * c_pst + c] = acc / s;
+    F::put_key(pk + (size_t)p * c_pst, c, acc / s);
 }
 void pool_keys(const float* ki, const float* gsc, const float* ape, float* pk, int p0, int p1, cudaStream_t st, int ring) {
-    if (p1 > p0) k_pool<<<p1 - p0, ID, 0, st>>>(ki, gsc, ape, pk, p0, ring);
+    if (p1 > p0) kv_launch([&](auto x) {
+        using F = decltype(x);
+        k_pool<F><<<p1 - p0, ID, 0, st>>>(ki, gsc, ape, (typename F::key_t*)pk, p0, ring);
+    });
 }
 // decode: the pool completed by the token at position *dp (if any)
-__global__ void k_pool_dec(const float* ki, const float* gsc, const float* ape, float* pk, const int* dp, int ring) {
+template <class F>
+__global__ void k_pool_dec(const float* ki, const float* gsc, const float* ape, typename F::key_t* pk, const int* dp, int ring) {
     const int pos = *dp + blockIdx.x;  // row blockIdx.x of the step
     if ((pos + 1) % POOL) return;
     const int p = (pos + 1) / POOL - 1, c = threadIdx.x;
@@ -67,17 +76,21 @@ __global__ void k_pool_dec(const float* ki, const float* gsc, const float* ape, 
     float s = 0.f, acc = 0.f;
 #pragma unroll
     for (int j = 0; j < POOL; j++) { const float e = expf(gv[j] - mx); s += e; acc += e * ki[(size_t)((p * POOL + j) % ring) * ID + c]; }
-    pk[(size_t)p * c_pst + c] = acc / s;
+    F::put_key(pk + (size_t)p * c_pst, c, acc / s);
 }
 void pool_keys_dec(const float* ki, const float* gsc, const float* ape, float* pk, const int* dp, int T, cudaStream_t st,
                    int ring) {
-    k_pool_dec<<<T, ID, 0, st>>>(ki, gsc, ape, pk, dp, ring);
+    kv_launch([&](auto x) {
+        using F = decltype(x);
+        k_pool_dec<F><<<T, ID, 0, st>>>(ki, gsc, ape, (typename F::key_t*)pk, dp, ring);
+    });
 }
 
 // indexer scores of query t over its visible pools: s[p] = sum_h w_h relu(qi_h . pk_p / sqrt(128)); grid (tiles, T)
 // decode / prefill indexer scores: 4 consecutive threads per pool, each 8 of the 32 heads (the per-pool head loop was
 // 4,096 serial FMAs per thread with ~vis threads in flight); the 4 partial sums are added in lane order
-__global__ void k_idx_score(const float* qi, int ldq, const float* wi, const float* pk, float* sc, int ld, int n0,
+template <class F>
+__global__ void k_idx_score(const float* qi, int ldq, const float* wi, const typename F::key_t* pk, float* sc, int ld, int n0,
                             const int* dp, int vlim = 0) {
     __shared__ float sq[IH][ID + 1];  // padded: the 4 head groups of a pool read different banks
     __shared__ float sw[IH];
@@ -107,9 +120,9 @@ __global__ void k_idx_score(const float* qi, int ldq, const float* wi, const flo
         float s = 0.f;
         if (p < vis) {
             float kv[ID];
-            const float4* k4 = reinterpret_cast<const float4*>(pk + (size_t)p * c_pst);
+            const typename F::key_t* k4 = pk + (size_t)p * c_pst;
 #pragma unroll
-            for (int i = 0; i < ID / 4; i++) { const float4 x = k4[i]; kv[4 * i] = x.x; kv[4 * i + 1] = x.y; kv[4 * i + 2] = x.z; kv[4 * i + 3] = x.w; }
+            for (int i = 0; i < ID / 4; i++) { const float4 x = F::key4(k4, i); kv[4 * i] = x.x; kv[4 * i + 1] = x.y; kv[4 * i + 2] = x.z; kv[4 * i + 3] = x.w; }
             for (int hh = g * (IH / 4); hh < (g + 1) * (IH / 4); hh++) {
                 float d = 0.f;
 #pragma unroll
@@ -130,8 +143,8 @@ __global__ void k_idx_score(const float* qi, int ldq, const float* wi, const flo
 // ((s0 + s1) + s2) + s3: the same bits as k_idx_score.
 int g_idx_dec = -1;  // GLM_IDX_DEC (-1: not read yet; the kernel bench sets it)
 constexpr int IXG = 8 * ID + 4;  // floats per (row, group) in shared memory (+4: the 4 groups start in other banks)
-template <int RT, int PP>
-__global__ void __launch_bounds__(256) k_idx_dec(const float* qi, int ldq, const float* wi, const float* pk, float* sc,
+template <int RT, int PP, class F>
+__global__ void __launch_bounds__(256) k_idx_dec(const float* qi, int ldq, const float* wi, const typename F::key_t* pk, float* sc,
                                                  int ld, const int* dp, int vlim) {
     extern __shared__ __align__(16) float ism[];
     float* sq = ism;                   // [RT][4][IXG]
@@ -157,14 +170,14 @@ __global__ void __launch_bounds__(256) k_idx_dec(const float* qi, int ldq, const
             for (int t = 0; t < RT; t++)
 #pragma unroll
                 for (int h = 0; h < 8; h++) d[a][t][h] = 0.f;
-        const float4* k4[PP];
+        const typename F::key_t* k4[PP];
 #pragma unroll
-        for (int a = 0; a < PP; a++) k4[a] = reinterpret_cast<const float4*>(pk + (size_t)min(pb + a * 64 + pl, vmax - 1) * c_pst);
+        for (int a = 0; a < PP; a++) k4[a] = pk + (size_t)min(pb + a * 64 + pl, vmax - 1) * c_pst;
 #pragma unroll 2
         for (int i4 = 0; i4 < ID / 4; i4++) {
             float4 kv[PP];
 #pragma unroll
-            for (int a = 0; a < PP; a++) kv[a] = k4[a][i4];
+            for (int a = 0; a < PP; a++) kv[a] = F::key4(k4[a], i4);
 #pragma unroll
             for (int t = 0; t < RT; t++)
 #pragma unroll
@@ -199,18 +212,24 @@ __global__ void __launch_bounds__(256) k_idx_dec(const float* qi, int ldq, const
 template <int RT, int PP> static void idx_dec_launch(const float* qi, int ldq, const float* wi, const float* pk, float* sc,
                                                      int ld, const int* dp, int gx, int vlim, cudaStream_t st) {
     const size_t sm = ((size_t)RT * 4 * IXG + RT * IH) * 4;  // (attribute set per card by idx_dec_init at load)
-    k_idx_dec<RT, PP><<<gx, 256, sm, st>>>(qi, ldq, wi, pk, sc, ld, dp, vlim);
+    kv_launch([&](auto x) {
+        using F = decltype(x);
+        k_idx_dec<RT, PP, F><<<gx, 256, sm, st>>>(qi, ldq, wi, (const typename F::key_t*)pk, sc, ld, dp, vlim);
+    });
 }
 void sel2_init();
 void idx_dec_init() {  // the shared-memory attribute on the current card (called per card at load)
     if (g_idx_dec < 0) { const char* e = getenv("GLM_IDX_DEC"); g_idx_dec = e ? atoi(e) : 1; }  // review r26b L4: at load
-    for (int r = 1; r <= 4; r++) {
-        const int sm = (r * 4 * IXG + r * IH) * 4;
-        if (r == 1) CUDA_CHECK(cudaFuncSetAttribute(k_idx_dec<1, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
-        if (r == 2) CUDA_CHECK(cudaFuncSetAttribute(k_idx_dec<2, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
-        if (r == 3) CUDA_CHECK(cudaFuncSetAttribute(k_idx_dec<3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
-        if (r == 4) CUDA_CHECK(cudaFuncSetAttribute(k_idx_dec<4, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
-    }
+    kv_launch([&](auto x) {
+        using F = decltype(x);
+        for (int r = 1; r <= 4; r++) {
+            const int sm = (r * 4 * IXG + r * IH) * 4;
+            if (r == 1) CUDA_CHECK(cudaFuncSetAttribute(k_idx_dec<1, 2, F>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
+            if (r == 2) CUDA_CHECK(cudaFuncSetAttribute(k_idx_dec<2, 2, F>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
+            if (r == 3) CUDA_CHECK(cudaFuncSetAttribute(k_idx_dec<3, 2, F>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
+            if (r == 4) CUDA_CHECK(cudaFuncSetAttribute(k_idx_dec<4, 2, F>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm));
+        }
+    });
     sel2_init();
 }
 void idx_score(const float* qi, int ldq, const float* wi, const float* pk, float* sc, int ld, int n0, int T,
@@ -234,6 +253,9 @@ void idx_score(const float* qi, int ldq, const float* wi, const float* pk, float
     }
     int gx = (ld + 63) / 64;
     if (dp && cap > 0) gx = std::min(gx, cap);
-    k_idx_score<<<dim3(gx, T), 256, 0, st>>>(qi, ldq, wi, pk, sc, ld, n0, dp, vl);
+    kv_launch([&](auto x) {
+        using F = decltype(x);
+        k_idx_score<F><<<dim3(gx, T), 256, 0, st>>>(qi, ldq, wi, (const typename F::key_t*)pk, sc, ld, n0, dp, vl);
+    });
 }
 

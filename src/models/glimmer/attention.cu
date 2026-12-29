@@ -26,7 +26,9 @@ template <bool DEC> static void launch_zero(cudaStream_t st, int dev, int sms, c
     ck(cudaGetLastError());
 }
 
-void att_launch(cudaStream_t st, int dev, int sms, const AttP& a, bool global, bool dec, int keys) {
+void att_launch(cudaStream_t st, int dev, int sms, const AttP& a, bool global, bool dec, int keys, int format) {
+    if (KV_FORM[format].wide) return att_launch_wide(st, dev, sms, a, global, dec, keys);
+    if (!global && format != KV_I8) return att_launch_small(st, dev, sms, a, dec);
     if (global && a.d.nq && a.d.nh != 16) throw std::runtime_error("attention: a global layer with other than 16 query heads a K/V head");   // rows of a tile are one token
     const bool gin = a.gate_in;                              // several cards: never in decode form
     if (gin && a.gate_tiles) {                               // few rows: without fronts

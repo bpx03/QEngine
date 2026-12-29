@@ -9,104 +9,50 @@
 // - Lookup drafts (Config::lookup, step_plan.h): a conversation with a long match gets its copies before the passes and sits out the chain; one with a short match gets them after the
 //   first full pass if its MTP draft is the copy's first token; without a full pass only the long ones. Their chances (LkSeq::p) compete with the MTP drafts'.
 
-void Engine::Impl::batch_init(int r) {
+void Engine::Impl::batch_buffers(int r) {
     Card &k = c[r], &d = mb[r];
     const Card& t = mt[r];
     const u64 R = k.rows;
     d.pass = d.mr = true;
-    d.r = r, d.sm = k.sm, d.seqs = k.seqs, d.rows = k.rows, d.ctx = k.ctx, d.raw = k.raw, d.s = k.s, d.L = t.L, d.out = t.out, d.kmin = t.kmin, d.kscale = t.kscale;
-    if ((d.split = k.split)) d.turn = k.turn, d.km = k.km, d.rsc = k.rsc, d.hx = k.rx(R * HXB), d.lastk = t.lastk;
+    d.shape = &sh, d.r = r, d.sm = k.sm, d.seqs = k.seqs, d.rows = k.rows, d.ctx = k.ctx, d.form = k.form, d.s = k.s, d.L = t.L, d.out = t.out, d.kmin = t.kmin, d.kscale = t.kscale;
+    if ((d.split = k.split)) d.turn = k.turn, d.km = k.km, d.rsc = k.rsc, d.hx = k.rx(R * sh.HXB), d.lastk = t.lastk;
     d.head4 = mx[r].u ? (char*)mx[r].u : k.head4;
     // with tags or read by a later pass: own memory
-    d.ctl = k.mal<Ctl>(1, true), d.sig = k.mal<unsigned>(3 * SIGB * 32, true), d.recv = k.rx(R * RBT), d.selg = k.mal<unsigned>(R * SEL_G + M5_CHK * 64, true);
-    d.R = k.mal<float>(R * RREC, true), d.x1 = k.mal<bf16>(R * RS, true), d.ss1 = k.mal<float>(R * SSS, true);
-    d.le = {k.le.ent, k.mal<unsigned>(R * TOPK * EPC, true), EPC, 0}, d.lf = {k.lf.ent, k.mal<unsigned>(R * (DFR / 32), true), DFR / 32, 0};
+    d.ctl = (CtlHead*)k.mal<char>(ctl_bytes(sh.SPG), true), d.sig = k.mal<unsigned>(3 * SIGB * 32, true), d.recv = k.rx(R * sh.RBT), d.selg = k.mal<unsigned>(R * SEL_G + M5_CHK * 64, true);
+    d.R = k.mal<float>(R * RREC, true), d.x1 = k.mal<bf16>(R * RS, true), d.ss1 = k.mal<float>(R * sh.SSS, true);
+    d.le = {k.le.ent, k.mal<unsigned>(R * TOPK * sh.EPC, true), sh.EPC, 0}, d.lf = {k.lf.ent, k.mal<unsigned>(R * (sh.DFR / 32), true), sh.DFR / 32, 0};
     // scratch of the main step
     d.x2 = k.x2, d.ss2 = k.ss2, d.ssl = k.ssl, d.sso = k.sso, d.y = k.y, d.ydb = k.ydb, d.yrd = k.yrd, d.w2p = k.w2p, d.pwo = k.pwo, d.psh = k.psh, d.pup = k.pup, d.isc = k.isc, d.part = k.part, d.ew = k.ew;
     d.xo = k.xo, d.lat = k.lat, d.latn = k.latn, d.ids = k.ids, d.sel = k.sel, d.xp = k.xp, d.xq = k.xq, d.xs = k.xs, d.rout = k.rout, d.un = k.un, d.full = k.full, d.ub = k.ub, d.top = k.top;
     d.best = k.mal<float2>(R * HWARPS), d.cand = k.mal<float2>(R * DC);
-    const std::vector<float2> lowest(R * HWARPS, float2{-1e30f, 0.f});
-    CU(cudaMemcpy(d.best, lowest.data(), lowest.size() * 8, cudaMemcpyHostToDevice));
     mx[r].inb = k.mal<bf16>(R * MXS, true), mx[r].z = k.mal<float>(R * DR), mx[r].full = k.mal<unsigned>(MAXR, true);
 #ifdef M5_PROF
     d.plog = k.mal<u64>((u64)PROF_S * PROF_L * PROF_B * PROF_E, true);
 #endif
-    Ctl z{};
+}
+void Engine::Impl::batch_init(int r) {
+    batch_buffers(r);
+    Card& d = mb[r];
+    const std::vector<float2> lowest((size_t)d.rows * HWARPS, float2{-1e30f, 0.f});
+    CU(cudaMemcpy(d.best, lowest.data(), lowest.size() * 8, cudaMemcpyHostToDevice));
+    CtlHead z{};
     z.step = bstep, z.base = bstep;
     CU(cudaMemcpy(d.ctl, &z, sizeof z, cudaMemcpyHostToDevice));
 }
 
-void Engine::Impl::batch_pass(Card& d, int cap, bool fill) {
-    const Layer& l = d.L[0];
-    const Mtp& q = mx[d.r];
-    const int R = d.nr, r = d.r;
-    static const Write fresh{{0.f, 0.f, 0.f}, {1.f, 0.f, 0.f}};
-    d.labs.clear();
-    unsigned *rW = d.sig, *cW = d.sig + 32, *cP = d.sig + 64, *cZ = d.sig + 2 * SIGB * 32, *cH = cZ + 32;
-    auto dep = [&](const auto& j, unsigned* wc, int wn, unsigned* dc) { return Dep<std::decay_t<decltype(j)>>{j, wc, dc, d.ctl, wn}; };
-    launch(d, "B0 rows", 128, jobs(RowsIn{d.ctl, btab, d.sig, 3 * SIGB * 32, R, !fill}, RowsIn::blocks(3 * SIGB * 32, 128), CountFull{q.full, fill ? 0 : R}, 1), 0);
-    launch(d, "B1 in|pf", 384, jobs(MtpInR{d.ctl, bsrc, emb, c[r].x1, d.x1, c[r].ss1, d.ss1, q.ne, q.nh, q.inb, cfg.fp8_act, r == 0 ? pass_stamps(1) : nullptr}, 2, One<Pf>{{q.lin.p, 2 << 20, d.spread(41)}, 0}, d.spread(41)), 0);
-    {
-        using W = TcR<F8, MTL_CH, MTL_NW, E_RAW, IN_RAW>;
-        const int T = 128, nw = grid<W>(H, T), nar = ArR::blocks(R, T), uw = units<W>(R);
-        W w{};
-        w.p = gemv(q.lin, q.inb + r * MTC, MXS, d.pwo, RS, nullptr, 1), w.p.nr = R, w.p.fq = cfg.fp8_act, w.p.ctl = d.ctl, w.rc = rW;
-        ArP a0 = ar(d, 0, d.pwo, nullptr, &fresh, &l.mix, fill ? nullptr : &l.sc, true);
-        a0.e.cnt = d.ctl->cnt;                             // the one exchange that fill passes run too
-        launch(d, "B2 lin>ar|pf", T, jobs(dep(w, nullptr, 0, cW), nw, ArR{a0, R, rW, 8 * uw}, nar, dep(One<Pf>{{l.gdp.p, 2 << 20, d.spread(82)}, 0}, cW, nw * uw, nullptr), d.spread(82)), q.lin.bytes(), nw * uw,
-               {{"lin", 0, nw * uw}, {"ar", nw * uw, nar}});
-    }
-    if (fill) {                                            // q, k, v and the index key of every row, as in rows_block
-        auto kv = [&](auto raw, auto spl) {
-            constexpr bool RAW = decltype(raw)::value;
-            using P = Prep<F8, IN_RMS>; using Q = TcR<F8, 1, 12, E_RAW>;
-            GemvP g1 = gemv(l.gdp, d.x1, RS, d.y, YS, d.ss1, H), gdb = gemv(l.db, d.x1, RS, d.ydb, DBS, d.ss1, H);
-            for (GemvP* g : {&g1, &gdb}) g->nr = R, g->fq = cfg.fp8_act, g->ctl = d.ctl;
-            P p; p.p = {g1, d.xp, d.xs, d.rout};
-            Q z{}; z.p = g1, z.xp = d.xp, z.xs = d.xs, z.rout = d.rout, z.wc = cP, z.wn = P::blocks(R, 96, 384);
-            launch(d, "F1 kv", 384, jobs(dep(p, nullptr, 0, cP), z.wn, BfRowR{gdb}, grid<BfRowR>(l.db.rows, 384), z, grid<Q>(l.gdp.rows, 384)), l.gdp.bytes() + l.db.bytes());
-            if (d.split) launch(d, "F2 put", 128, jobs(split_jobs<RAW, decltype(spl)::value>(mb, d, c[r], l, NHQ[r], cfg.topk, cfg, cnt(d), 251, -1, 1).put, 1), 0);
-            else launch(d, "F2 put", 128, jobs(KvPut<RAW>{{l.kv, l.ik, d.y, d.ydb, l.kw, l.kb, d.ctl, NHQ[r], d.pages()}}, 1), 0);
-        };
-        split_pick(d, kv);
-        return;
-    }
-    rows_block(d, 1, cap);
-    HeadP p{};
-    for (int g = 0; g < NG; g++) p.e.wr[g] = mb[g].recv + RB3;
-    p.e.rd = d.recv + RB3, p.e.ctl = d.ctl, p.e.cnt = d.ctl->cnt, p.e.rank = r, p.e.idx = 200;
-    p.best = d.best, p.base = VR0[r], p.rows = VR[r], p.head = c[r].head.p, p.x = d.x1, p.sc = d.cand, p.ctl = d.ctl, p.outr = r == 0 ? bout : nullptr;
-    const int ns = d.spread(164, HWARPS / 4);
-    const int T = 128;
-    int nwarps = ns * 4;
-    if (q.u) {
-        Mat u; u.p = (char*)q.u, u.rows = DR, u.nb = H / 32, u.fmt = BF;
-        GemvP g = gemv(u, d.x1, RS, q.z, DR, d.ss1, H);
-        g.nr = R, g.ctl = d.ctl;
-        const int nz = d.spread(82);
-        launch(d, "B7 proj>screen", 256, jobs(dep(BfW<>{g, nz}, nullptr, 0, cZ), nz), DR * 6144.0);
-        launch(d, "B8 screen", T, jobs(DraftScreenR{q.low, q.z, d.best, d.ctl, cH + 32, 0, VR[r], R, ns}, ns), (double)VR[r] / 8 * DT8);
-    } else {                                               // the full head's screen, with the bounds as scores
-        GemvP h{};
-        h.w = c[r].head4, h.x = d.x1, h.xr = RS, h.y = d.best, h.yr = HWARPS, h.rows = VR[r], h.ust = ns * 4, h.nr = R;
-        launch(d, "B8 screen", T, jobs(ScreenR<MAXR / 8>{h, d.ub}, ns), (double)VR[r] / 4 * HT4);
-    }
-    launch(d, "B9 draft", T, jobs(dep(DraftRescoreR{p, nwarps}, nullptr, 0, cH), DraftRescoreR::blocks, dep(DraftEndR{p, d.ss1, r == 0 ? pass_stamps(1) : nullptr}, cH, DraftRescoreR::blocks * R, nullptr), 1), DC * 6144.0 * R);
-}
-
 // key[2]: 1 a fill pass; 2 a full pass with PassForms::form bit 4 (its rows from host memory in the launch of put); 0 a full pass as before
-static int pass_kind(bool fill) { return fill ? 1 : (pass_forms().form & 4) >> 1; }
+static int pass_kind(int ng, bool fill) { return fill ? 1 : (pass_forms(ng).form & 4) >> 1; }
 void Engine::Impl::batch_capture(int size, int cap, bool fill) {
-    const std::array<int, 3> key{size, cap, pass_kind(fill)};
-    g_pass_need_fold = key[2] == 2;
-    if (!made(mb, key)) par(NG, [&](int r) { mb[r].nr = size, make_graph(mb[r], key, [&] { batch_pass(mb[r], key[1], fill); }); g_plabs[1][r][key] = mb[r].labs; });
+    const std::array<int, 3> key{size, cap, pass_kind(ng, fill)};
+    pass_need_fold = key[2] == 2;
+    if (!made(mb, key)) par(ng, [&](int r) { mb[r].nr = size, make_graph(mb[r], key, [&] { batch_pass(mb[r], key[1], fill); }); g_plabs[1][r][key] = mb[r].labs; });
 }
 
 // Starts a pass with `size` rows; its tag
 unsigned Engine::Impl::batch_launch(const std::vector<BatchRow>& rows, int size, bool fill) {
     int last = 0;
     for (auto& x : rows) last = std::max(last, x.pos);
-    const std::array<int, 3> key{size, fill ? 0 : pass_bucket(last + 1), pass_kind(fill)};
+    const std::array<int, 3> key{size, fill ? 0 : pass_bucket(last + 1), pass_kind(ng, fill)};
     batch_capture(size, key[1], fill);
     const unsigned tag = ++bstep;
     RowTab t{};

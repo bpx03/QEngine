@@ -1,21 +1,27 @@
 """Command line (parse_args), per-model defaults from the model profile (resolve_model_args) and the replica
 layout of a Qwen4-35B-A3B start."""
 import argparse
+import glob
+import json
 import os
 import re
+import shlex
 import sys
 import time
 
+from core import options
 from core.runtime import ROOT
 from core.scheduler import PARK_RESERVE, PARK_RESERVE_MULTI, PAUSE_WAIT
 from features import loop_guard
 from features import think_budget
 from features.think_budget import BudgetMap
 import formats
-from model_profile import MODEL_NAMES, Profile, common_settings, ignored_settings
+from model_profile import INK, MODEL_NAMES, Profile, common_settings, has_disk_cache, ignored_settings
 from qe_env import env_float, env_int, env_str
 
 
+BUILD_NAMES = {"qwen38-27b": "qwen3.8-27b", "qwen38-flash-next": "flash-next", "glm53-flash": "glm", "dsv4": "deepseek", "gptoss": "gpt-oss",
+               "inkling": "inkling", "mistral5": "mistral5", "glimmer": "glimmer"}   # as build.sh calls them
 INK_CTX_MAX = 1 << 20  # the Inkling engine's own cap (qe_create)
 
 
@@ -90,6 +96,93 @@ def inkling_devices(given, env):
     return ",".join(map(str, ids)), lines
 
 
+def model_folder(path):
+    """--model as a full path without a slash at the end: other names are made from it (<model>-assistant)."""
+    path = os.path.expanduser(path)
+    full = os.path.abspath(path)
+    if os.path.exists(path) and not (os.path.exists(full) and os.path.samefile(path, full)):   # link/../x: the text of the path leads elsewhere
+        full = os.path.realpath(path)
+    return full if os.path.exists(full) else path
+
+
+def model_there(path):
+    """Stops the start when the folder holds no model this server knows, and says what is near it."""
+    full = os.path.abspath(model_folder(path))
+
+    def known(d):
+        c = os.path.join(d, "config.json")
+        if os.path.isfile(c):
+            try:
+                with open(c) as f:
+                    return "assistant" if "DFlash2DraftModel" in (json.load(f).get("architectures") or []) else "model"
+            except (OSError, ValueError, AttributeError):
+                return "model"   # (the profile says what is wrong with it)
+        return "model" if os.path.isfile(os.path.join(d, "params.json")) or glob.glob(os.path.join(glob.escape(d), "*.gguf")) else ""
+
+    def near(d):
+        try:
+            return [x for x in sorted(os.listdir(d)) if known(os.path.join(d, x)) == "model"][:12]
+        except OSError:
+            return []
+    if not os.path.isdir(full):
+        up = os.path.dirname(full)
+        there = near(up)
+        sys.exit(f"QEngine: model folder not found: {full}" + (f"\nModels in {up}: {', '.join(there)}" if there else "") +
+                 "\nThe model pages have the download commands: https://github.com/bpx03/QEngine#supported-models")
+    kind = known(full)
+    if kind == "assistant":
+        sys.exit(f"QEngine: {full} is a draft model (an assistant), which cannot run alone. --model takes the folder of the model itself")
+    if not kind:
+        there = near(full)
+        sys.exit(f"QEngine: no model in {full}: there is no config.json, params.json or .gguf file" +
+                 (f"\nModels in its subfolders: {', '.join(there)}" if there else "\nIs the download complete?"))
+
+
+def engine_there(prof, lib):
+    """Stops the start when the engine of this model is not built, with the command that builds it: no other engine can run the model."""
+    if os.path.exists(lib):
+        return
+    if os.name == "nt":   # (the packaged profiles name their library; the engines of CMake have other names there)
+        if prof.family in ("inkling", "mistral5", "glimmer", "gptoss"):
+            sys.exit(f"QEngine: the engine of this model is missing: {os.path.normpath(lib)} (name it with --engine-lib or QE_LIB)")
+        return
+    name = "qwen4" if getattr(prof, "q35", False) else BUILD_NAMES[prof.family]
+    sys.exit(f"QEngine: the engine of this model is not built: {os.path.normpath(lib)} is missing. Build it with: {os.path.normpath(os.path.join(ROOT, 'build.sh'))} {name}")
+
+
+def one_library(lib):
+    """Profiles written for 2.7.2 or older may name the Mistral library of one number of cards (build_mistral5_2/libqmistral5.so, qmistral5_2.dll). There is one for all now: it is taken where the named one is gone.
+    One that is still on the disk is an old build: it runs as named, and the log says so."""
+    now = re.sub(r"build_mistral5_[124](?=[/\\\\])", "build_mistral5", re.sub(r"qmistral5_[124](?=\.(?:dll|so)$)", "qmistral5", lib or ""))
+    if not lib or now == lib or not os.path.exists(now):
+        return lib
+    if os.path.exists(lib):
+        print(f"QEngine: WARNING {lib} is an older build, for one number of cards, and stays as it is with an update. The engine of this version is {now}: name that one in the profile, or none", flush=True)
+        return lib
+    print(f"QEngine: {lib} is not there: Mistral 5 Nano has one library for every number of cards now, {now} (change the profile)", flush=True)
+    return now
+
+
+def glimmer_assistant(args, env=os.environ):
+    """Muse Glimmer: the folder of the assistant (--assistant, GLIMMER_DRAFTER, else <model>-assistant), told to the engine.
+    A missing one that was asked for stops the start; without the usual one the model runs, slower, and the log says what to do."""
+    asked = args.assistant or (env.get("GLIMMER_DRAFTER") or "").strip()
+    if asked == "off":
+        env["GLIMMER_DRAFTER"] = "off"
+        return []
+    path = model_folder(asked or args.model + "-assistant")
+    if os.path.isfile(os.path.join(path, "model.safetensors")):
+        env["GLIMMER_DRAFTER"] = path
+        return []
+    if asked:
+        sys.exit(f"Muse Glimmer: no assistant model in {os.path.abspath(path)} (no model.safetensors there); it was named with {'--assistant' if args.assistant else 'GLIMMER_DRAFTER'}")
+    env["GLIMMER_DRAFTER"] = "off"
+    args.no_assistant = True
+    return [f"[server] WARNING: the assistant model of Muse Glimmer is missing, so replies are much slower. It is a second download (1.75 GB), expected in {path}:",
+            f"[server]   hf download meta-models/Muse-Glimmer-1.5-30B-INT4-assistant --revision 1966a87abdb368b106ae19d1382667ecf6d0b928 --local-dir {shlex.quote(path)}",
+            "[server]   (in another folder: --drafts FOLDER; to run without it: --drafts off)"]
+
+
 def resolve_model_args(args):
     """Fill the per-model defaults (None on the command line) from the model profile."""
     if args.model in ("glm", "glm53-flash"):  # the GLM engine's default checkpoint (model_profile.py default_dir)
@@ -99,8 +192,11 @@ def resolve_model_args(args):
             sys.exit(f"GLM-5.3-Flash checkpoint not found at {args.model}. Download the QEngine quant "
                      f"({FAMILIES['glm53-flash']['hf_repo']}, e.g. `hf download {FAMILIES['glm53-flash']['hf_repo']} "
                      f"--local-dir <dir>`) and start with --model <dir> (or set QE_GLM_MODEL=<dir>).")
+    args.model = model_folder(args.model)
     prof = args.profile = Profile(args.model)
     d = prof.defaults
+    if isinstance(getattr(args, "given", None), dict):   # the common options -> what this model's engine reads (WAYS)
+        options.apply(args, os.environ, lambda: common_host(args, os.environ)["gib"]())
     if prof.family == "dsv4":  # [shared-srv] the DSV4 server's own defaults (dsv4_app): context, chunk, library, stats
         if not getattr(args, "max_ctx_given", True):
             if d["max_ctx"] == "auto":  # [dsv4-rel8-ctxdef] 262144 with the lazy and the static reservation (user 11-19): the engine knows at load
@@ -110,7 +206,10 @@ def resolve_model_args(args):
         if args.prefill_chunk is None:
             args.prefill_chunk = d["prefill_chunk"]
         if not args.engine_lib:
-            args.engine_lib = os.environ.get("QE_DSV4_LIB") or os.path.join(ROOT, d["lib"])
+            args.engine_lib = os.environ.get("QE_DSV4_LIB")
+            if not args.engine_lib:
+                args.engine_lib = os.path.join(ROOT, d["lib"])
+                engine_there(prof, args.engine_lib)
         if args.stats_file == STATS_DEFAULT:
             args.stats_file = d["stats_file"]
     args.ink_lines = []
@@ -127,8 +226,16 @@ def resolve_model_args(args):
         args.prefill_turns = d.get("prefill_turns", "time")
     if args.served_name is None:
         args.served_name = d["served_name"]
+    if prof.is_mistral5:  # the engine takes the number at its start: with 0 it does not load the MTP layer
+        if args.mtp_k is None:
+            args.mtp_k = env_int("M5_MTP", None)
+        if args.mtp_k is not None:
+            args.mtp_k = min(max(args.mtp_k, 0), d["mtp_k"])
+            os.environ["M5_MTP"] = str(args.mtp_k)
     if args.mtp_k is None:
         args.mtp_k = d["mtp_k"]
+    if prof.is_glm and args.mtp_k <= 0:  # the engine gets the number with every request; told at its start, prompts leave out the MTP layer
+        os.environ["GLM_MTP"] = "0"
     # [loop-guards-def] the loop guards' defaults come from the profile: on for the Qwen4 family only (user 2026-12-21: only
     # Qwen4 ever looped), off for every other model; a set --loop-guard-turns / QE_LOOP_GUARD_TURNS / QE_THINK_LOOP_GUARD wins
     if getattr(args, "loop_guard_turns", 0) is None:
@@ -165,25 +272,19 @@ def resolve_model_args(args):
     for k in ("drop_empty_turns", "merge_system"):
         v = getattr(args, k)
         setattr(args, k, bool(d[k]) if v is None else bool(v))
+    named = args.engine_lib or env_str("QE_LIB")
+    if prof.family == "mistral5" and named and (now := one_library(named)) != named:
+        args.engine_lib = now
     if not args.engine_lib and not env_str("QE_LIB"):
         cards = len([x for x in args.devices.split(",") if x.strip()])
-        own = d.get("libs", {}).get(cards)   # Mistral 5 on one, two or four cards: a build of its own
-        if d.get("libs") and not own and cards != 3:
-            sys.exit(f"Mistral 5 Nano runs on 1 to 4 cards; --devices {args.devices} lists {cards} (QE_DEVICES, for example 0,1,2)")
-        if d.get("libs") and cards == 1 and os.name == "nt":   # (the package has no such library: it needs card memory that lies in host RAM, which not every Windows driver offers; an own build is named with --engine-lib)
-            sys.exit(f"Mistral 5 Nano on one card: the Windows package has no library for it. Give it two cards or more (--devices 0,1; QE_DEVICES), or build one "
-                     f"(packaging/windows/build_engines.ps1 -MistralOneOnly) and name it with --engine-lib")
-        lib = os.path.join(ROOT, own or d["lib"])
-        if not os.path.exists(lib) and prof.family == "inkling":
-            sys.exit(f"Inkling engine library not built: {lib} is missing (run OUT={os.path.normpath(os.path.dirname(lib))} "
-                     f"{os.path.normpath(os.path.join(ROOT, 'src', 'models', 'inkling', 'build.sh'))})")
-        if not os.path.exists(lib) and prof.family == "mistral5":
-            sys.exit(f"Mistral 5 engine library not built: {lib} is missing (run {f'NG={cards} ' if own else ''}src/models/mistral5/build.sh)")
-        if not os.path.exists(lib) and prof.family == "glimmer":
-            sys.exit(f"Muse Glimmer engine library not built: {lib} is missing (run src/models/glimmer/build.sh)")
-        if not os.path.exists(lib) and prof.family == "gptoss":
-            # [gptoss-rel1-lib] the 27B library cannot run this model: stop with the reason instead of a later failure
-            sys.exit(f"gpt-oss engine library not built: {lib} is missing (run src/models/gptoss/build.sh)")
+        lo, hi = d.get("cards", (0, 99))
+        if not lo <= cards <= hi:
+            sys.exit(f"Mistral 5 Nano runs on {lo} to {hi} cards; --devices {args.devices} lists {cards} (QE_DEVICES, for example 0,1,2)")
+        if prof.family == "mistral5" and cards == 1 and os.name == "nt":   # (it needs card memory that lies in host RAM, which not every Windows driver offers; #220: it ran with a library that was named by hand, and still does)
+            sys.exit("Mistral 5 Nano on one card is not supported on Windows: only tried by hand there. Give it two cards or more (--devices 0,1; QE_DEVICES), or run it on Linux. "
+                     f"To try it all the same, name the library: --engine-lib {os.path.normpath(os.path.join(ROOT, 'build', 'qmistral5.dll'))}")
+        lib = os.path.join(ROOT, d["lib"])
+        engine_there(prof, lib)
         args.engine_lib = lib if os.path.exists(lib) else os.path.join(ROOT, "build", "libqengine.so")
     if d.get("own_template"):  # GLM: the model's own template unless one was given explicitly
         own = os.path.join(args.model, "chat_template.jinja")
@@ -228,6 +329,9 @@ def common_host(args, env):
     ctx, cap = args.max_ctx, (env.get("GPTOSS_MAX_CTX") or "").strip()
     if args.profile.family == "gptoss" and cap.isdigit():
         ctx = min(ctx, int(cap))
+    own = (env.get("INK_MAX_CTX") or "").strip()
+    if args.profile.family == INK and own.isdigit() and int(own) > 0:
+        ctx = min(ctx, int(own))
     share = (env.get("QE_REPLICA_SHARE") or "").strip()
     kv_ram = (env.get("FLASH_KV") or "").strip() == "ram"
     return dict(q35=bool(getattr(args.profile, "q35", False)), cards=len(set(devs)), max_ctx=ctx, gib=gib, ram_gib=ram_gib,
@@ -294,10 +398,81 @@ def given_flags(ap, argv=None):
     return {k: v for k, v in vars(ns).items() if k != "help"}
 
 
+class Help(argparse.HelpFormatter):
+    """--help: the paragraphs of the last part stay apart"""
+
+    def _fill_text(self, text, width, indent):
+        return "\n\n".join(argparse.HelpFormatter._fill_text(self, x, width, indent) for x in text.split("\n\n"))
+
+
+class Parser(argparse.ArgumentParser):
+    said = ""   # the last refusal, for the file of the start (core/start_file.py)
+
+    def error(self, message):
+        Parser.said = message
+        super().error(message)
+
+
+DETAILS = """Details
+
+--max-ctx: 262144, 256K or 1M (K = 1024 tokens). Default 262144; Inkling-2-Mini: the model's 1,048,576. Qwen4-35B-A3B: native up to 1M (no YaRN; 2 cards: above 786432
+plain TP2 instead of D3). The Qwen3.8 models: above 262144 (up to 1M) turns on YaRN RoPE scaling, factor context / 262144 (27B: QE_YARN, Flash-Next: FLASH_YARN, and
+needs --kv-place ram). Never above the memory of all conversations (--kv-pool): a smaller one lowers it and the server starts anyway (start-up line 'context: requested ..., KV
+pool ..., served ...').
+
+--reasoning-effort: for requests that send none: xhigh, high = xhigh, max = xhigh, medium, low, minimal = low, none = thinking off unless a request turns it on or names
+an effort. A request's reasoning_effort, chat_template_kwargs.reasoning_effort or reasoning.effort wins, and a request's none turns thinking off (as
+enable_thinking=false, also over its own enable_thinking=true); OpenRouter reasoning.enabled false / true is read last; other values render as medium. Env
+QE_REASONING_EFFORT; default: unset = the template's own.
+
+--thinking-budget: for requests that send none (0 = off): at the budget the server closes the thinking with a short wrap-up and the model answers. One number for every
+request, or a budget per reasoning effort, e.g. low:4096,medium:16384,xhigh:32768 with an optional default:N (or *:N) for the rest; the effort is the one the prompt is
+rendered with (Qwen3.8: high / max = xhigh, minimal = low, unknown = medium; none = thinking off, no server budget; an entry < 0 = no budget for that effort). A
+malformed value stops the start-up. A request's thinking.budget_tokens (Anthropic) / thinking_budget (OpenAI, also in chat_template_kwargs; aliases
+thinking_token_budget, max_thinking_tokens, custom_params.thinking_budget, reasoning.max_tokens) wins, a negative one turns it off. Env QE_THINKING_BUDGET.
+
+--vision: 27B: about 1.3 GB on one card, less room for conversations; Flash-Next: about 0.6 GB, weights streamed from RAM; Qwen4-35B-A3B: weights in pinned RAM, about 0.9 GB,
+card memory only while an image is read, lent by the engine; Muse Glimmer 1.5: on by default, it costs nothing before the first image.
+
+--split also takes the share of every card, as before: Flash-Next 176,160,176 expert groups (its default on three cards), GLM-5.3-Flash expert columns, Qwen3.8-27B.
+
+--drafts: mtp, dflash: Qwen4-35B-A3B and Qwen3.8-27B have both. Gives greedy replies the same text. A folder: where the draft model lies (Muse Glimmer 1.5: its assistant).
+Older names that only tune the drafts (--mtp-k, how many at most) work beside it.
+
+--links host: what cards without P2P do, for prompts and replies. It is slower on most boards; try it when long prompts come out wrong or the start warns about the links.
+
+An option that the loaded model cannot follow gets one line at the start ("has no effect on ...") and never stops it. The older names of single engines (environment
+variables, --dense-weights, --max-active and others) still work; a common option on the command line wins over them."""
+
+
+def common_flags(ap):
+    """The options that mean the same on every model, first in --help. Those with a translation: core/options.py"""
+    g = ap.add_argument_group("Common options, the same for every model")
+    g.add_argument("--model", metavar="FOLDER", default=os.path.join(ROOT, "models/Qwen3.8-27B-INT4"), help="folder of the model")
+    g.add_argument("--port", type=int, default=8080, help="port of the API (default 8080)")
+    g.add_argument("--host", default="127.0.0.1", help="address of the API (default 127.0.0.1: this computer only; 0.0.0.0: also for others)")
+    options.add(g, "cards", "free_vram", "split", "links")
+    g.add_argument("--max-ctx", type=options.tokens, default=262144, metavar="TOKENS",
+                   help="the longest conversation, for example 200K or 1M (default 262144; more in the details below). Twice as long: twice the memory once it is full")
+    options.add(g, "kv_place", "kv_pool", "kv_bits", "max_seqs", "idle_ram", "free_ram")
+    g.add_argument("--disk-cache", default="", metavar="FOLDER", help="keep conversations also in this folder on disk, so that they survive a restart (default off: cards and RAM only). WARNING: wears out an SSD, each save writes the whole conversation again (2 to 4 GB for 100K tokens)")
+    g.add_argument("--vision", type=int, default=None, metavar="{0,1}",   # (None: 0, or the model's "vision_on")
+                   help="1: the model reads images (default 0; Muse Glimmer 1.5: 1). The encoder takes up to 1.5 GB of one card, or up to 3.5 GB of RAM")
+    g.add_argument("--think", type=int, default=1, metavar="{0,1}", help="0: no thinking, for requests that do not say (default 1)")
+    g.add_argument("--reasoning-effort", default=env_str("QE_REASONING_EFFORT"), metavar="LEVEL",
+                   help="how much the model thinks, for requests that do not say: low, medium, high, xhigh, max, as far as the model knows them; none: off")
+    g.add_argument("--thinking-budget", default=env_str("QE_THINKING_BUDGET"), metavar="TOKENS",
+                   help="the most tokens of thinking, for requests that do not say (0: no limit), or one for every level: low:4096,xhigh:32768")
+    options.add(g, "drafts", "weights", "sparse_prompts", "steer", "cpu_threads")
+    return g
+
+
 def parse_args(argv=None):
-    ap = argparse.ArgumentParser()
+    prog = "python server/app.py" if os.name == "nt" else "server/run.sh"
+    ap = Parser(prog=prog, usage=prog + " --model FOLDER [options]", formatter_class=Help, epilog=DETAILS)
+    common = common_flags(ap)
     dsv4_flags(ap)
-    ap.add_argument("--model", default=os.path.join(ROOT, "models/Qwen3.8-27B-INT4"))
+    ap.add_argument("--assistant", default="", help="Muse Glimmer 1.5: folder of its assistant model, or off (default: the model's folder name + -assistant)")
     default_tmpl = os.path.join(ROOT, "server/templates/qwen38_syssafe.jinja")
     ap.add_argument("--template", default=default_tmpl if os.path.exists(default_tmpl) else None,
                     help="chat template (default: server/templates/qwen38_syssafe.jinja, else the model's own)")
@@ -305,17 +480,6 @@ def parse_args(argv=None):
                     help="GPU indices within CUDA_VISIBLE_DEVICES (default: every visible GPU, else 0,1,2); "
                          "Flash-Next: 2 or 3 cards: tp; 4 cards: tp with peer access between all of them, else pp; "
                          "5+ cards: pp (pipeline stages; see the README)")
-    def ctx_arg(v):  # 262144, 256K, 1M (K = 1024 tokens)
-        m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([kKmM]?)\s*", v)
-        if not m:
-            raise argparse.ArgumentTypeError("a token count (262144, 512K, 1M)")
-        return int(float(m.group(1)) * {"": 1, "k": 1024, "m": 1024 * 1024}[m.group(2).lower()])
-    ap.add_argument("--max-ctx", type=ctx_arg, default=262144,
-                    help="context per conversation (default 262144; Inkling-2-Mini: the model's 1,048,576); Qwen4-35B-A3B: native up to 1M "
-                         "(no YaRN; 2 cards: above 786432 plain TP2 instead of D3); the Qwen3.8 models: above 262144 (up to 1M) turns on YaRN RoPE "
-                         "scaling, factor context / 262144 (27B: QE_YARN, Flash-Next: FLASH_YARN, and needs FLASH_KV=ram). "
-                         "Never above the KV pool: a smaller pool lowers it and the server starts anyway (start-up line "
-                         "'context: requested ..., KV pool ..., served ...')")
     ap.add_argument("--dense-weights", choices=("int8", "g15"), default=None,
                     help="Inkling-2-Mini: form of the dense attention weights, on any card count. "
                          "g15 = original weights (lossless, bit-exact to the checkpoint; set-2 KL vs the FP32 reference "
@@ -325,7 +489,8 @@ def parse_args(argv=None):
                          "at start). Default: int8 on any card count when dense8.safetensors is present, else g15. "
                          "Env: INK_DENSE8=1 (int8) / 0 (g15); the flag wins")
     ap.add_argument("--mtp-k", type=int, default=None,
-                    help="max MTP drafts per step (adaptive; default per model: 27B 7, Flash-Next 3)")
+                    help="max MTP drafts per step (adaptive; default per model: 27B 7, Flash-Next 3, Mistral 5 Nano 5). Mistral 5 Nano: "
+                         "0 to 5; 0 = no drafts of any kind, also none copied from the text, and the MTP layer is not loaded")
     ap.add_argument("--temperature", type=float, default=None,
                     help="default when request has none, both modes (model card: thinking 1.0, non-thinking 0.7)")
     ap.add_argument("--top-p", type=float, default=None, help="default when request has none, both modes (model card: thinking 0.95, non-thinking 0.80)")
@@ -333,7 +498,7 @@ def parse_args(argv=None):
     ap.add_argument("--min-p", type=float, default=None, help="default when request has none, both modes (model card: 0)")
     ap.add_argument("--mtp-file", default=None,
                     help="MTP head weights for the engine (sets $QE_MTP_FILE; default: the engine's own choice, "
-                         "for 27B model_mtp_ft.safetensors when present, else downloaded once from the latest "
+                         "for 27B model_mtp_ft.safetensors when present, else downloaded once from a QEngine "
                          "release into ~/.cache/qengine/assets; QE_FETCH_ASSETS=0: no download)")
     ap.add_argument("--lsa", nargs="?", const="auto", default=None, metavar="MAP",
                     help="27B: Latent Sparse Attention for long contexts (opt-in, lossy). --lsa (or QE_LSA=auto): "
@@ -343,26 +508,6 @@ def parse_args(argv=None):
                          "the released .pt (converted into the cache). Sets $QE_LSA ($QE_LSA_MODE block / dlsa: default block below "
                          "--max-ctx 1M, dlsa from 1M on). Rows at positions >= $QE_LSA_PF_MIN (prefill) / "
                          "$QE_LSA_DEC_MIN (decode) attend sparsely")
-    ap.add_argument("--think", type=int, default=1, help="default enable_thinking")
-    ap.add_argument("--reasoning-effort", default=env_str("QE_REASONING_EFFORT"),
-                    help="default reasoning effort for requests that send none (xhigh, high = xhigh, max = xhigh, "
-                         "medium, low, minimal = low, none = thinking off unless a request turns it on or names an "
-                         "effort; "
-                         "a request's reasoning_effort, chat_template_kwargs.reasoning_effort or reasoning.effort "
-                         "wins, and a "
-                         "request's none turns thinking off (as enable_thinking=false, also over its own "
-                         "enable_thinking=true); OpenRouter reasoning.enabled false / true is read last; other values "
-                         "render as medium); env QE_REASONING_EFFORT; default: unset = the template's own (xhigh)")
-    ap.add_argument("--thinking-budget", default=env_str("QE_THINKING_BUDGET"),
-                    help="default thinking budget in tokens for requests that send none (0 = off): at the budget the "
-                         "server closes <think> with a short wrap-up and the model answers. One number for every "
-                         "request, or a budget per reasoning effort, e.g. low:4096,medium:16384,xhigh:32768 with an "
-                         "optional default:N (or *:N) for the rest; the effort is the one the prompt is rendered with "
-                         "(Qwen3.8: high / max = xhigh, minimal = low, unknown = medium; none = thinking off, no "
-                         "server budget; an entry < 0 = no budget for that effort). A malformed value stops the start-up. A request's thinking.budget_tokens (Anthropic) / "
-                         "thinking_budget (OpenAI, also in chat_template_kwargs; aliases thinking_token_budget, "
-                         "max_thinking_tokens, custom_params.thinking_budget, reasoning.max_tokens) wins, a negative "
-                         "one turns it off; env QE_THINKING_BUDGET")
     ap.add_argument("--served-name", default=None,
                     help="model id in the API (default per model: qwen3.8-27b-qengine / qwen3.8-flash-next-qengine)")
     ap.add_argument("--tokenizer", default=None,
@@ -370,18 +515,12 @@ def parse_args(argv=None):
     ap.add_argument("--engine-lib", default=None,
                     help="engine shared library (default: $QE_LIB, else build/libqengine.so for 27B, "
                          "build/libqflash.so for Flash-Next if present)")
-    ap.add_argument("--split", default=None,
-                    help="per-GPU weight split passed to qe_create (Flash-Next default 176,160,176 expert groups)")
     ap.add_argument("--drop-empty-turns", type=int, default=None,
                     help="1: drop earlier assistant turns with only reasoning from the history "
                          "(default per model: Flash-Next 1, 27B 0)")
     ap.add_argument("--merge-system", type=int, default=None,
                     help="1: merge several leading system messages into one before the template "
                          "(default per model: Flash-Next 1, 27B 0; qwen38_syssafe.jinja merges them anyway)")
-    ap.add_argument("--vision", type=int, default=None,   # (None: 0, or the model's "vision_on")
-                    help="0 / 1 (default 0; Muse Glimmer 1.5: 1, it costs nothing before the first image). 1: load the vision encoder (images in prompts; 27B: ~1.3 GB on one GPU, less KV cache; "
-                         "Flash-Next: ~0.6 GB, weights streamed from host RAM; Qwen4-35B-A3B: weights in pinned host "
-                         "RAM, ~0.9 GB, device memory only while an image is encoded, lent by the engine)")
     ap.add_argument("--vision-device", default="", help="torch device of the encoder (default: last GPU)")
     ap.add_argument("--max-image-pixels", type=int, default=4 * 1024 * 1024,
                     help="larger images are downscaled (1 token per 32x32 pixels)")
@@ -494,8 +633,6 @@ def parse_args(argv=None):
     ap.add_argument("--metrics-port", type=int, default=9393,
                     help="live monitoring (dashboard, qetop, /metrics) on this port; 0 = off")
     ap.add_argument("--metrics-host", default="127.0.0.1")
-    ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=8080)
     # [qwen4-replica] one engine replica per card behind a router (server/replica.py)
     ap.add_argument("--replicas", default=env_str("QE_REPLICAS", ""),
                     help="Qwen4-35B-A3B on 2+ cards: independent engines behind one port (every conversation runs on "
@@ -505,9 +642,6 @@ def parse_args(argv=None):
                          "engines on the others; a layout like 2+1 = engines of 2 and 1 cards. Default: mixed on 3 "
                          "cards of 22+ GB, else off. Env QE_REPLICAS")
     ap.add_argument("--uds", default="", help=argparse.SUPPRESS)  # (replica workers: serve on this Unix socket)
-    ap.add_argument("--disk-cache", default="",
-                    help="directory of a persistent prompt cache surviving restarts (default off: "
-                         "conversations live in GPU slots and host memory only)")
     ap.add_argument("--stats-file", default=STATS_DEFAULT,
                     help="all-time monitoring totals (dashboard)")
     ap.add_argument("--disk-cache-gb", type=float, default=200)
@@ -524,9 +658,11 @@ def parse_args(argv=None):
                          "~/.cache/qengine/logs/<served-name>.log; '' or 0: off); env QE_LOG_FILE (0: off, empty: unset)")
     ap.add_argument("--log-mb", type=float, default=env_float("QE_LOG_MB", 64.0),
                     help="size of the persistent log before it is rotated (3 old files are kept); env QE_LOG_MB")
+    ap._optionals.title = "More options, for special cases and tests"
+    ap._action_groups.sort(key=lambda x: x is not common)   # (the common ones first in --help)
     env0 = dict(os.environ)  # [feature-matrix] the environment as started (before the server sets its own variables)
     args = ap.parse_args(argv)
-    args.given = given_flags(ap, argv)
+    args.given, args.env0 = given_flags(ap, argv), env0
     # (argparse also takes an unambiguous abbreviation: --max-c, --max-ct; review shared_server L9)
     args.max_ctx_given = any((lambda k: k.startswith("--max-c") and "--max-ctx".startswith(k))(x.split("=", 1)[0])
                              for x in (argv or sys.argv[1:]))
@@ -544,18 +680,24 @@ def parse_args(argv=None):
         args.logit_bias_file = os.path.abspath(os.path.expanduser(args.logit_bias_file))
     if args.main_bonus is not None:  # (review M2: old command lines keep starting)
         print("[sched] --main-bonus is ignored: no main-thread priority since 2026-11-12 (every conversation alike)", flush=True)
+    if args.model not in ("glm", "glm53-flash"):
+        model_there(args.model)
     resolve_model_args(args)
     # [common-names] QE_MAX_SEQS & co. -> the loaded model's own names. env0 stays as started: a replica worker gets it
     # and maps for itself
-    own, common_lines, args.seats_wish = common_settings(args.profile.family, args.given, env0, common_host(args, env0))
+    own, common_lines, args.seats_wish = common_settings(args.profile.family, args.given, args.common_env, common_host(args, args.common_env))
+    common_lines = args.common_lines + [options.by_option(x, args.given) for x in common_lines]
     for k, v in own.items():
         if k.startswith("--"):
             setattr(args, k[2:].replace("-", "_"), v)
+        elif v is None:
+            os.environ.pop(k, None)
         else:
             os.environ[k] = str(v)
     # [feature-matrix] flags / variables that have no effect for this model: logged by main() after the log starts
-    args.ignored_start = common_lines + ignored_settings(args.profile.family, args.given, env0, args=args) + getattr(args, "ink_lines", [])
-    args.env0 = env0
+    args.ignored_start = common_lines + ignored_settings(args.profile.family, args.given, args.common_env, args=args) + getattr(args, "ink_lines", [])
+    if args.profile.family == "glimmer":
+        args.ignored_start = args.ignored_start + glimmer_assistant(args)
     if not args.template:
         args.template = os.path.join(args.model, "chat_template.jinja")
     args.think = bool(args.think)
@@ -606,6 +748,9 @@ def parse_args(argv=None):
         import assets  # 27B INT8 checkpoints keep their own head unless QE_INT8_MTP_FT=1 (Flash-Next's D2 has INT8 groups too: unchanged)
         if args.profile.is_flash or assets.use_mtp_ft(args.model):
             os.environ["QE_MTP_FILE"] = ft
+    if args.disk_cache and has_disk_cache(args.profile.family):
+        print("[settings] WARNING: --disk-cache wears out an SSD: each save writes the whole conversation again, 2 to 4 GB for 100K tokens"
+              + (", and --disk-eager does so after every reply" if args.disk_eager else "") + ". Without it conversations wait in RAM and are lost only at a restart", flush=True)
     if args.disk_cache:  # (also the directory of the start-up cache, comm_cache.h: on Flash-Next too)
         os.environ["QE_DISK_CACHE"] = args.disk_cache
         os.environ["QE_DISK_CACHE_GB"] = str(args.disk_cache_gb)

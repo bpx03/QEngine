@@ -7,6 +7,7 @@
 struct RowsCheck {
     Engine& g; Engine::Impl& e;
     int bad = 0, runs = 0;
+    const Shape& sh = e.sh; const int ng = e.ng;
     void verdict(const std::string& name, bool ok, const std::string& note = "") { runs++, bad += !ok; printf("  %-72s %s%s\n", name.c_str(), ok ? "ok" : "FAILED", note.empty() ? "" : (": " + note).c_str()); fflush(stdout); }
     static u64 mix(u64 h, const void* p, size_t n) { const u64* v = (const u64*)p; for (size_t i = 0; i < n / 8; i++) h = (h ^ v[i]) * 1099511628211ull, h ^= h >> 29; return h; }
     std::vector<char> get(Card& k, const void* p, u64 n) { k.use(); std::vector<char> v(n); CU(cudaMemcpy(v.data(), p, n, cudaMemcpyDefault)); return v; }
@@ -17,14 +18,14 @@ struct RowsCheck {
         for (Card& k : e.c) for (size_t b = 0; b < k.L.size(); b++) {
             const Layer& l = k.L[b];
             if (l.S) {
-                const u64 sb = (u64)GHC * GV * GK * 4;
+                const u64 sb = (u64)sh.GHC * GV * GK * 4;
                 h[0] = mix(h[0], get(k, e.gdp_state(k, l, s), sb).data(), sb);
-                for (int o = std::max(0, n - 3); o < n; o++) h[1] = mix(h[1], get(k, e.ring(k, l, s) + (size_t)(o & (HRING - 1)) * NCONV, NCONV * 4).data(), NCONV * 4);
+                for (int o = std::max(0, n - 3); o < n; o++) h[1] = mix(h[1], get(k, e.ring(k, l, s) + (size_t)(o & (HRING - 1)) * sh.NCONV, sh.NCONV * 4).data(), sh.NCONV * 4);
             } else {
                 const u64 rb = k.kvb(), ib = k.ixb(), m = k.held(n);
                 h[2] = mix(h[2], e.rows(k, l, s, (int)m, false).data(), rb * m);
                 auto x = e.rows(k, l, s, (int)m, true);
-                if (m & 3) for (int r = m & 3; r < 4; r++) { char* t = x.data() + (m / 4) * 4 * ib; if (k.raw) memset(t + r * ib, 0, ib); else memset(t + r * 128, 0, 128), memset(t + 512 + r * 4, 0, 4); }   // places of later positions
+                if (m & 3) for (int r = m & 3; r < 4; r++) { char* t = x.data() + (m / 4) * 4 * ib; memset(t + r * 128, 0, 128), memset(t + 512 + r * 4, 0, 4); }   // places of later positions
                 h[3] = mix(h[3], x.data(), x.size());
             }
         }
@@ -38,9 +39,9 @@ struct RowsCheck {
         for (Card& k : e.c) {
             auto v = get(k, k.pool, (u64)e.sr * k.pb);
             auto clear = [&](const char* p, u64 n) { memset(v.data() + (p - k.pool), 0, n); };
-            bool nan = false;                                // bf16 rows (raw): a NaN or Inf in the row that attention reads is one in every conversation
-            auto finite = [&](const char* p, u64 n) { const unsigned short* q = (const unsigned short*)(v.data() + (p - k.pool)); for (u64 i = 0; k.raw && i < n / 2; i++) nan |= (q[i] & 0x7F80) == 0x7F80; };
-            auto own = [&](const Layer& l) { if (!k.ram) finite(l.kv, k.kvb()), clear(l.kv, k.kvb()); finite(l.ik, 4 * k.ixb()), clear(l.ik, 4 * k.ixb()); };   // a tile of four index rows
+            bool nan = false;                                // bf16 rows: a NaN or Inf in the row that attention reads is one in every conversation
+            auto finite = [&](const char* p, u64 n) { const unsigned short* q = (const unsigned short*)(v.data() + (p - k.pool)); for (u64 i = 0; k.form == KV_BF16 && i < n / 2; i++) nan |= (q[i] & 0x7F80) == 0x7F80; };
+            auto own = [&](const Layer& l) { if (!k.ram) finite(l.kv, k.kvb()), clear(l.kv, k.kvb()); clear(l.ik, 4 * k.ixb()); };   // a tile of four index rows
             for (size_t b = 0; b < k.L.size(); b++) if (e.blocks[b].mqa) own(k.L[b]);
             if (e.cfg.mtp) own(e.mt[k.r].L[0]);
             const size_t n = v.size() - std::count(v.begin(), v.end(), 0);
@@ -68,7 +69,7 @@ struct RowsCheck {
         const int cap = e.bucket(rows.back().pos + 1);
         // A thread per card: the first use of a kernel loads it, which can wait until the card is idle, and a card waits for the launches of the others. From one thread that
         // was a deadlock, and the waiting kernel gave up after WAIT_NS
-        auto all = [&](auto f) { par(NG, [&](int r) { Card& k = e.c[r]; k.use(); k.nr = R, k.mr = mr; f(k); }); };
+        auto all = [&](auto f) { par(ng, [&](int r) { Card& k = e.c[r]; k.use(); k.nr = R, k.mr = mr; f(k); }); };
         all([&](Card& k) { e.launch_begin(k); });
         for (int b = 0; b < (int)e.blocks.size(); b++) {
             all([&](Card& k) { mr ? e.rows_block(k, b, cap) : e.launch_block(k, b, cap); });
@@ -97,7 +98,7 @@ struct RowsCheck {
         for (int i = 0; i < R; i++) rows.push_back({0, n + i, ids[0][n + i]});
         const Trace t = trace(rows, true);
         std::string note;
-        for (int b = 0; b < (int)e.blocks.size() && note.empty(); b++) for (int i = 0; i < R; i++) if (memcmp(t.streams[b][i].data(), one[i].streams[b][0].data(), (size_t)Hc::NW * 64)) {
+        for (int b = 0; b < (int)e.blocks.size() && note.empty(); b++) for (int i = 0; i < R; i++) if (memcmp(t.streams[b][i].data(), one[i].streams[b][0].data(), (size_t)HCW * 64)) {
             double d = 0, q = 0;
             const float *x = (const float*)t.streams[b][i].data(), *y = (const float*)one[i].streams[b][0].data();
             for (int j = 0; j < RREC; j++) d += ((double)x[j] - y[j]) * ((double)x[j] - y[j]), q += (double)y[j] * y[j];
@@ -169,7 +170,7 @@ struct RowsCheck {
         std::vector<int> held((cap + 7) / 8);                        // most sequences that a group of 8 places had in a step
         int steps = 0, most = 0, places = 0, ended = -1;
         while (note.empty() && steps < 400) {
-            if (kill >= 0 && steps == 2) { e.sync_all(); e.c[NG - 1].use(); const float nan = std::nanf(""); CU(cudaMemcpy(e.gdp_state(e.c[NG - 1], e.c[NG - 1].L[5], kill) + 777, &nan, 4, cudaMemcpyHostToDevice)); }
+            if (kill >= 0 && steps == 2) { e.sync_all(); e.c[ng - 1].use(); const float nan = std::nanf(""); CU(cudaMemcpy(e.gdp_state(e.c[ng - 1], e.c[ng - 1].L[5], kill) + 777, &nan, 4, cudaMemcpyHostToDevice)); }
             std::vector<Row> rows;
             std::vector<std::pair<int, int>> acc;
             std::vector<int> size;
@@ -247,8 +248,8 @@ struct RowsCheck {
         for (int i = 0; i < N; i++) want.push_back(g.token(0, n + i));
         g.prefill_prompts(heads(ids, n));
         const float nan = std::nanf("");
-        e.sync_all(), e.c[NG - 1].use();
-        CU(cudaMemcpy(e.gdp_state(e.c[NG - 1], e.c[NG - 1].L[5], kill) + 777, &nan, 4, cudaMemcpyHostToDevice));
+        e.sync_all(), e.c[ng - 1].use();
+        CU(cudaMemcpy(e.gdp_state(e.c[ng - 1], e.c[ng - 1].L[5], kill) + 777, &nan, 4, cudaMemcpyHostToDevice));
         std::string note;
         if (!throws([&] { g.run(8); }, "NaN")) note += " no error";
         if (g.alive(kill)) note += " the broken sequence counts as alive";
@@ -306,21 +307,23 @@ bool Engine::check_rows(const std::vector<std::vector<int>>& ids, int R, bool se
 }
 
 void Engine::poison(int seq) {
+    const int ng = m->ng;
     Impl& e = *m;
     e.sync_all();
-    e.c[NG - 1].use();
+    e.c[ng - 1].use();
     const float nan = std::nanf("");
-    CU(cudaMemcpy(e.gdp_state(e.c[NG - 1], e.c[NG - 1].L[5], seq) + 777, &nan, 4, cudaMemcpyHostToDevice));
+    CU(cudaMemcpy(e.gdp_state(e.c[ng - 1], e.c[ng - 1].L[5], seq) + 777, &nan, 4, cudaMemcpyHostToDevice));
 }
 // One line per sequence and card: a hash of every layer's state, GDP state or K/V. Tells in which block two runs part
 void Engine::state_hash() {
+    const Shape& sh = m->sh;
     Impl& e = *m;
     e.sync_all();
     for (int s = 0; s < e.cfg.seqs; s++) for (Card& k : e.c) {
         k.use();
         printf("state %d card %d:", s, k.r);
         for (const Layer& l : k.L) {
-            const u64 n = l.S ? (u64)GHC * GV * GK * 4 : k.held(e.spos[s]) * k.kvb();
+            const u64 n = l.S ? (u64)sh.GHC * GV * GK * 4 : k.held(e.spos[s]) * k.kvb();
             std::vector<char> v(l.S ? n : 0);
             if (l.S) CU(cudaMemcpy(v.data(), e.gdp_state(k, l, s), n, cudaMemcpyDeviceToHost)); else v = e.rows(k, l, s, k.held(e.spos[s]), false);
             printf(" %04x", (unsigned)(RowsCheck::mix(1, v.data(), n) & 0xffff));
@@ -330,19 +333,20 @@ void Engine::state_hash() {
 }
 // Memory of the cards: a copy of all block weights in host memory (about 50 GB), later compared word by word. A cell that has changed before the copy shows in the hash, which is the same in every good run
 bool Engine::weight_watch(bool end) {
+    const int ng = m->ng;
     Impl& e = *m;
-    static std::map<const char*, std::vector<char>> keep[NG];
+    static std::map<const char*, std::vector<char>> keep[MAXCARDS];
     if (!end) for (auto& k : keep) k.clear();
     e.sync_all();
     if (!end) e.promo.reset();                             // (the copy goes by place)
     int bad = 0;
-    u64 sum[NG];
+    u64 sum[MAXCARDS];
     for (u64& x : sum) x = 1;
     for (Card& k : e.c) for (size_t b = 0; b < k.L.size(); b++) {
         k.use();
         const Layer& l = k.L[b];
         const struct { const char *name, *p; u64 n; } w[] = {{"gdp", l.gdp.p, l.gdp.bytes()}, {"wo", l.wo.p, l.wo.bytes()}, {"db", l.db.p, l.db.bytes()}, {"iq", l.iq.p, l.iq.p ? l.iq.bytes() : 0}, {"rd", l.rd.p, l.rd.p ? l.rd.bytes() : 0}, {"up", l.up.p, l.up.p ? l.up.bytes() : 0},
-            {"s1", l.s1.p, l.s1.p ? l.s1.bytes() : 0}, {"s2", l.s2.p, l.s2.p ? l.s2.bytes() : 0}, {"fs1", l.fs1.p, l.fs1.p ? l.fs1.bytes() : 0}, {"fs2", l.fs2.p, l.fs2.p ? l.fs2.bytes() : 0}, {"fup", l.fup, l.fup ? NG * l.up.bytes() : 0}, {"fwo", l.fwo, l.fwo ? NG * l.wo.bytes() : 0}, {"ew1", l.ew1.p, l.ew1.p ? l.ew1.bytes() * NEXP : 0}, {"ew2", l.ew2.p, l.ew2.p ? l.ew2.bytes() * NEXP : 0}};
+            {"s1", l.s1.p, l.s1.p ? l.s1.bytes() : 0}, {"s2", l.s2.p, l.s2.p ? l.s2.bytes() : 0}, {"fs1", l.fs1.p, l.fs1.p ? l.fs1.bytes() : 0}, {"fs2", l.fs2.p, l.fs2.p ? l.fs2.bytes() : 0}, {"fup", l.fup, l.fup ? ng * l.up.bytes() : 0}, {"fwo", l.fwo, l.fwo ? ng * l.wo.bytes() : 0}, {"ew1", l.ew1.p, l.ew1.p ? l.ew1.bytes() * NEXP : 0}, {"ew2", l.ew2.p, l.ew2.p ? l.ew2.bytes() * NEXP : 0}};
         for (auto& q : w) {
             if (!q.p || !q.n) continue;
             auto& v = keep[k.r][q.p];
@@ -353,7 +357,7 @@ bool Engine::weight_watch(bool end) {
             for (u64 i = 0; i < q.n / 4; i++) if (x[i] != y[i] && bad++ < 20) printf("weights changed: card %d block %zu %s word %llu: %08x -> %08x, bits %08x\n", k.r, b, q.name, i, y[i], x[i], x[i] ^ y[i]);
         }
     }
-    if (!end) { printf("weights as loaded, a hash per card (the same in every run of a mode):"); for (u64 x : sum) printf(" %016llx", x); printf("\n"); }
+    if (!end) { printf("weights as loaded, a hash per card (the same in every run of a mode):"); for (int r = 0; r < m->ng; r++) printf(" %016llx", sum[r]); printf("\n"); }
     if (end) printf("weights compared: %d words changed\n", bad);
     return !bad;
 }

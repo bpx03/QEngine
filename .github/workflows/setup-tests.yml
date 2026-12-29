@@ -1,0 +1,32 @@
+# The tests of the setup (./start.sh, ./build.sh), of the settings and of the documentation, for every model, on a plain computer:
+# no card, no model, no CUDA, no PyTorch. They run side by side; the log of a test that fails is printed.
+name: setup-tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tests
+        run: |
+          set -u
+          grep -vE '^(torch|torchvision)==' requirements.txt > /tmp/requirements.txt
+          python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q -r /tmp/requirements.txt && PATH="/tmp/venv/bin:$PATH" || exit 1
+          tests="test_every_model test_docs_commands test_setup_wizard test_setup_sizing test_setup_prereq test_setup_share test_setup_report cards_at_start_test qfn_plain_step_test"
+          for t in $tests; do (python3 "tests/$t.py" > "/tmp/$t.log" 2>&1; echo $? > "/tmp/$t.exit") & done; wait
+          bad=0
+          for t in $tests; do
+            if [ "$(cat "/tmp/$t.exit")" = 0 ]; then echo "ok      $t: $(grep -v '^$' "/tmp/$t.log" | tail -1)"
+            else bad=1; echo "FAILED  $t"; grep -v '^ok' "/tmp/$t.log" | tail -40; fi
+          done
+          exit $bad

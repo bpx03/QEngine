@@ -25,7 +25,9 @@ struct A_qkv1 {
     float* S;
     int q0 = 0, nq = NQ, kv0 = 0, nkv = NKV;   // [ink-tp-dec1] the rank's q heads [q0, q0 + nq), K / V heads [kv0, kv0 + nkv)
 };
-__device__ __forceinline__ void b_qkv1(const A_qkv1& A_, const dim3 bid_, const dim3 gdim_) {
+// F: the form of the K / V rows (kv_form.h; packed: full-attention layers only, q in the rotated basis), Sc: the scale plane
+template <class F>
+__device__ __forceinline__ void b_qkv1(const A_qkv1& A_, const dim3 bid_, const dim3 gdim_, uint8_t* Sc) {
     const auto& P = A_.P;
     const auto& ldp = A_.ldp;
     const auto& offK = A_.offK;
@@ -58,7 +60,11 @@ __device__ __forceinline__ void b_qkv1(const A_qkv1& A_, const dim3 bid_, const 
         BSYNC(128);
         const float nrm = sqrtf(red[0] + red[1] + red[2] + red[3]);
         q = q * fminf(QK_CLIP / (nrm + 1e-6f), 1.f);
-        Q[h * HD + i] = q * tau;
+        if constexpr (F::PACKED) {
+            __shared__ float xq[1][HD];
+            Q[h * HD + i] = kv_rotate(q * tau, i, xq);
+        } else
+            Q[h * HD + i] = q * tau;
         if (i < 32) {
             float r = i < DREL ? P[OFF_R + h * DREL + i] * rs[h * DREL + i] : 0.f;
             const float rn = sqrtf(warp_sum(r * r));
@@ -94,9 +100,15 @@ __device__ __forceinline__ void b_qkv1(const A_qkv1& A_, const dim3 bid_, const 
     if (isK) o = o * fminf(QK_CLIP / (sqrtf(ssum) + 1e-6f), 1.f);
     else o = o * rsqrtf(ssum / HD + 1e-6f);
     const int slot = ring ? pos % cap : pos;
-    (isK ? Kc : Vc)[((size_t)h * cap + slot) * HD + i] = __float2bfloat16(o);
+    if constexpr (F::PACKED) {
+        __shared__ float xs[1][HD];
+        kv_put<F>(o, i, isK ? Kc : Vc, Sc, (size_t)h * cap + slot, !isK, xs);
+    } else
+        (isK ? Kc : Vc)[((size_t)h * cap + slot) * HD + i] = __float2bfloat16(o);
 }
-__global__ void __launch_bounds__(128) k_qkv1(const __grid_constant__ A_qkv1 A_) { b_qkv1(A_, blockIdx, gridDim); }
+__global__ void __launch_bounds__(128) k_qkv1(const __grid_constant__ A_qkv1 A_) { b_qkv1<KvBf16>(A_, blockIdx, gridDim, nullptr); }
+template <class F>
+__global__ void __launch_bounds__(128) k_qkv1_f(const __grid_constant__ A_qkv1 A_, uint8_t* Sc) { b_qkv1<F>(A_, blockIdx, gridDim, Sc); }
 
 // static conv over hidden for one token, state shift and residual: out = add + (conv(x) + x) / sqrt(5)
 __device__ __forceinline__ float conv1(float x0, int c, float* st, const float* w, const float* add) {

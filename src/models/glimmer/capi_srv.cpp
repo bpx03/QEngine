@@ -25,7 +25,7 @@ HostUnits::HostUnits(Engine& e, size_t bytes, bool ahead) : e_(e), limit_(bytes 
     if (ahead) ahead_ = std::thread([this] {
         std::unique_lock<std::mutex> l(m_);
         while (!stop_) {
-            if (free_.size() >= (size_t)SPARE * Engine::WIN_UNITS || !grow(l, true)) wake_.wait_for(l, std::chrono::seconds(1));
+            if (free_.size() >= spare() || !grow(l, true)) wake_.wait_for(l, std::chrono::seconds(1));
         }
     });
 }
@@ -36,21 +36,21 @@ HostUnits::~HostUnits() {
     for (auto& s : slabs_) e_.host_free(s.first);
 }
 bool HostUnits::grow(std::unique_lock<std::mutex>& l, bool aside) {   // one slab, without the lock while the system works on it
-    if (total_ + Engine::WIN_UNITS > limit_) return false;
-    total_ += Engine::WIN_UNITS;
+    if (total_ + Engine::SLAB_UNITS > limit_) return false;
+    total_ += Engine::SLAB_UNITS;
     l.unlock();
     char* p = e_.host_slab(aside);
     l.lock();
-    if (!p) { total_ -= Engine::WIN_UNITS; return false; }
-    slabs_[p] = Engine::WIN_UNITS;
-    for (int i = 0; i < Engine::WIN_UNITS; i++) free_.push_back(p + i * Engine::UNIT_AT);
+    if (!p) { total_ -= Engine::SLAB_UNITS; return false; }
+    slabs_[p] = Engine::SLAB_UNITS;
+    for (int i = 0; i < Engine::SLAB_UNITS; i++) free_.push_back(p + i * Engine::UNIT_AT);
     return true;
 }
 bool HostUnits::take(int n, std::vector<char*>& out, bool now) {
     std::unique_lock<std::mutex> l(m_);
     while (free_.size() < (size_t)n) if (!(now || !ahead_.joinable()) || !grow(l, false)) { wake_.notify_one(); return false; }
     out.insert(out.end(), free_.end() - n, free_.end()), free_.resize(free_.size() - n);
-    if (free_.size() < (size_t)SPARE * Engine::WIN_UNITS) wake_.notify_one();
+    if (free_.size() < spare()) wake_.notify_one();
     return true;
 }
 void HostUnits::give(std::vector<char*>& v) {
@@ -213,7 +213,7 @@ Units Sessions::host_take(int units, const Conv* except, Host how) {
 bool Sessions::keep(Conv& c, int pos, Host how) {
     if (pos <= 0 || !c.holds(pos)) return false;
     for (const Kept& k : c.kept) if (k.pos == pos) return true;
-    Kept k{pos, host_take(Engine::WIN_UNITS, &c, how)};
+    Kept k{pos, host_take(Engine::win_units(), &c, how)};
     // free host memory is short: the last prompt's end and the reply's end are worth more than the newest message's begin
     if (!k.b && how == SPARE_ONLY) for (size_t i = 0; i < c.kept.size(); i++) {
         Kept& h = c.kept[i];

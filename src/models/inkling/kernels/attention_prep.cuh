@@ -40,9 +40,10 @@ __device__ __forceinline__ float log_tau(int pos) {
 }
 
 // q / rel post: grid (T, NQ), 128 threads. q = clip_L2(scale * q, 22.63) [* tau]; r = clip_L2(rscale * r, 8) [* tau].
-__global__ void __launch_bounds__(128) k_qpost(const float* P, int ldp, const float* qs, const float* rs, int full,
-                                               const int* posp, float* Q, float* R, float* S, int h0 = 0, int dq = 0,
-                                               int dr = 0, int ds = 0) {   // [ink-pf3-qkv] dX: compact-layout shifts
+template <bool ROT>   // ROT: q in the rotated basis of the packed K / V forms (kv_form.h)
+__device__ __forceinline__ void b_qpost(const float* P, int ldp, const float* qs, const float* rs, int full,
+                                               const int* posp, float* Q, float* R, float* S, int h0, int dq,
+                                               int dr, int ds) {   // [ink-pf3-qkv] dX: compact-layout shifts
     __shared__ float red[8];
     const int t = blockIdx.x, h = h0 + blockIdx.y, i = threadIdx.x;   // [ink-tp-pf] h0: a TP rank's first q head
     const float* p = P + (size_t)t * ldp;
@@ -53,7 +54,11 @@ __global__ void __launch_bounds__(128) k_qpost(const float* P, int ldp, const fl
     __syncthreads();
     const float nrm = sqrtf(red[0] + red[1] + red[2] + red[3]);
     q = q * fminf(QK_CLIP / (nrm + 1e-6f), 1.f);
-    Q[((size_t)t * NQ + h) * HD + i] = q * tau;
+    if constexpr (ROT) {
+        __shared__ float xs[1][HD];
+        Q[((size_t)t * NQ + h) * HD + i] = kv_rotate(q * tau, i, xs);
+    } else
+        Q[((size_t)t * NQ + h) * HD + i] = q * tau;
     if (i < 32) {
         float r = i < DREL ? p[OFF_R - dr + h * DREL + i] * rs[h * DREL + i] : 0.f;
         float rn = sqrtf(warp_sum(r * r));
@@ -62,13 +67,24 @@ __global__ void __launch_bounds__(128) k_qpost(const float* P, int ldp, const fl
         if (i == 0) S[(size_t)t * NQ + h] = p[OFF_S - ds + h];
     }
 }
+__global__ void __launch_bounds__(128) k_qpost(const float* P, int ldp, const float* qs, const float* rs, int full,
+                                               const int* posp, float* Q, float* R, float* S, int h0 = 0, int dq = 0,
+                                               int dr = 0, int ds = 0) {
+    b_qpost<false>(P, ldp, qs, rs, full, posp, Q, R, S, h0, dq, dr, ds);
+}
+__global__ void __launch_bounds__(128) k_qpost_rot(const float* P, int ldp, const float* qs, const float* rs, int full,
+                                               const int* posp, float* Q, float* R, float* S, int h0 = 0, int dq = 0,
+                                               int dr = 0, int ds = 0) {
+    b_qpost<true>(P, ldp, qs, rs, full, posp, Q, R, S, h0, dq, dr, ds);
+}
 
 // K or V: short conv over the linear output (static 4 taps on local layers, static + per-token dynamic taps per KV head
 // on full layers), residual, then K: L2 clip 22.63 / V: unweighted RMSNorm, per head -> bf16 cache. grid (T, NKV), 128.
 // Y = P + offY (row stride ldp); dyn = P + offDyn ([NKV][4] per token) or -1; st [3][KVD] (oldest first);
 // w: local [KVD][4] (conv1d, w[3] = current token), full [4][KVD] (static_w, lag-major, lag 0 = current token).
-__global__ void __launch_bounds__(128) k_kv(const float* P, int ldp, int offY, int offDyn, const float* st,
-                                            const float* w, int isK, bf16* cache, int cap, int ring, const int* posp, int h0 = 0) {
+template <class F>   // the form of the rows (kv_form.h), Sc: its scale plane
+__device__ __forceinline__ void b_kv(const float* P, int ldp, int offY, int offDyn, const float* st,
+                                            const float* w, int isK, bf16* cache, int cap, int ring, const int* posp, int h0, uint8_t* Sc) {
     __shared__ float red[4];
     const int t = blockIdx.x, h = h0 + blockIdx.y, c = h * HD + threadIdx.x;   // [ink-tp-pf] h0: a TP rank's first KV head
     float x[4];   // x[j] = input j tokens back
@@ -93,7 +109,20 @@ __global__ void __launch_bounds__(128) k_kv(const float* P, int ldp, int offY, i
     else o = o * rsqrtf(ssum / HD + 1e-6f);
     const int pos = *posp + t;
     const int slot = ring ? pos % cap : pos;
-    cache[((size_t)h * cap + slot) * HD + threadIdx.x] = __float2bfloat16(o);
+    if constexpr (F::PACKED) {
+        __shared__ float xs[1][HD];
+        kv_put<F>(o, threadIdx.x, cache, Sc, (size_t)h * cap + slot, !isK, xs);
+    } else
+        cache[((size_t)h * cap + slot) * HD + threadIdx.x] = __float2bfloat16(o);
+}
+__global__ void __launch_bounds__(128) k_kv(const float* P, int ldp, int offY, int offDyn, const float* st,
+                                            const float* w, int isK, bf16* cache, int cap, int ring, const int* posp, int h0 = 0) {
+    b_kv<KvBf16>(P, ldp, offY, offDyn, st, w, isK, cache, cap, ring, posp, h0, nullptr);
+}
+template <class F>
+__global__ void __launch_bounds__(128) k_kv_f(const float* P, int ldp, int offY, int offDyn, const float* st,
+                                            const float* w, int isK, bf16* cache, int cap, int ring, const int* posp, int h0, uint8_t* Sc) {
+    b_kv<F>(P, ldp, offY, offDyn, st, w, isK, cache, cap, ring, posp, h0, Sc);
 }
 
 // conv state update: new state = last 3 of [state, X rows]. one thread per channel.

@@ -100,7 +100,7 @@ def profile():
             app.parse_args(["--model", MODEL])
             check("profile", "a missing library is named", False)
         except SystemExit as ex:
-            check("profile", "a missing library is named", "Muse Glimmer engine library not built" in str(ex), ex)
+            check("profile", "a missing library is named", "build.sh glimmer" in str(ex), ex)
     lines = mp.ignored_settings("glimmer", {"think": 0, "mtp_k": 3}, {"QE_LSA": "1", "GPTOSS_SLOTS": "4"})
     check("profile", "start-up notes", len(lines) == 4 and all("Muse-Glimmer-1.5-30B" in x for x in lines), lines)
     r = F.effort_rules

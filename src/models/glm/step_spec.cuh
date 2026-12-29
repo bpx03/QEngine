@@ -480,6 +480,7 @@ int Engine::spec_draft(int a, const int* toks, int pos0, int src) {
 }
 
 int Engine::spec_start(const int* ids, int n, int k) {
+    if (mtp_off) k = 0;
     CHECK(mtp || k == 0, "spec_start: no MTP layer");
     if (!coord.joinable()) {
         coord_start();

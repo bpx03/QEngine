@@ -12,6 +12,7 @@ fixed order inside `namespace glm`; pieces are not standalone headers.
 | File | Holds |
 |---|---|
 | `engine.h` | constants, `Plan`, slice layouts, `Worker` / `Engine` structs and the API (`capi.cpp` uses it) |
+| `format_kv.h` | row forms of the K/V cache (`GLM_KV`: `bf16`, `fp8`, `k4`): size, pack, unpack, name; host and device |
 | `kernels.h` | declarations of the kernel launchers of `kernels.cu` |
 | `engine.cu` (TU) | head: includes, timers, `CUBLAS_CHECK`; pieces below |
 | `load_util.cuh`, `load_worker.cuh`, `load.cuh` | checkpoint access + upload helpers; `Worker::init` (one card); `Engine::host_barrier`, `run_all`, `load` |
@@ -58,13 +59,35 @@ lane kernels are built twice (`glm_cpu_avx512`, `glm_cpu_avx2`, picked from cpui
 ## Flags
 
 - User settings: `docs/models/glm-5.3-flash.md` and `docs/advanced.md`.
+- `GLM_MARGIN_MB` (card memory left free, MiB, one value for all cards): the server sets it for `--free-vram`.
+- No drafts: the server's `--mtp-k 0`, which sets `GLM_MTP=0`: `spec_start` with k = 0 for every reply, and prompts do not write the MTP
+  layer's rows. k = 0 in `qe_start3` alone still writes them: the next reply on them may draft. The layer stays loaded: snapshots and
+  parked replies (several conversations take turns) have its rows in their layout and are off without it.
 - Every env switch: `SWITCHES.md` (grep it). `kind` `user`, `internal` (A/B, debug, probes) or `test` (test hooks).
 
 ## Checks before a PR
 
-- No ctest unit covers this dir; the engine must build.
+- ctest: `glm_drafts_off` (`GLM_MTP=0`, the start of a reply and a prompt over a mock) and `glm_kvform_unit` (the row forms of the cache, `format_kv.h`). Nothing else covers this dir; the engine must build.
 - Output and speed need 3 cards and the host RAM, through the server (`CONTRIBUTING.md`). `GLM_DET=1` (the default)
   makes a reply independent of the expert-cache state, so a greedy reply must be equal before and after.
+
+## K/V cache
+
+11 MLA layers and the MTP layer keep rows (the KDA layers keep states, no rows): a latent row of 512 values per token and
+an index key of 128 values per 4 tokens, the same on every card, at the end of the expert slab. `GLM_KV` picks their form
+at the start, by name or bits (16, 8, 4); an unknown value ends it:
+
+| `GLM_KV` | latent row + key | KB per token and card | 262,144 tokens, per card |
+|---|---|---:|---:|
+| `bf16` (default) | 1,024 + 512 B | 13.8 | 3.62 GB |
+| `fp8` | 512 + 128 B, 8 bits a value | 6.5 | 1.71 GB |
+| `k4` | 272 + 128 B, 4 bits a latent value, 8 a key value | 3.6 | 0.96 GB |
+
+- What a smaller form frees holds experts, so it pays at long contexts. The start line says how many slots.
+- `Layer::kc` / `pk` keep their old pointer types, the bytes are the form's: reach rows only through `Engine::kc_row`,
+  `pk_row`, `kvf` and the kernel templates. A new form = a struct in `format_kv.h` and its place in `KvForms`.
+- Besides the cache, the buffers that read a prompt grow with the context (`alloc_acts`: index scores of 8,192 rows,
+  2.1 GB at 262,144 tokens; `ukb`, 0.27 GB). They are lent from the slab while a prompt is read.
 
 ## Pitfalls
 

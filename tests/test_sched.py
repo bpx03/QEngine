@@ -690,10 +690,10 @@ check("idle budget: a 500-token request waiting out the fairness gap -> --prefil
 lp.cut_at = None
 FLASH = os.environ.get("QE_MOCK_MODEL", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models", "Qwen3.8-Flash-Next-QE-GDN8"))
 if os.path.exists(os.path.join(FLASH, "config.json")):
-    a = app.parse_args(["--model", FLASH])
+    a = app.parse_args(["--model", FLASH, "--engine-lib", "none.so"])
     check("parse_args: chunk auto, preempt-max and long-share left to the scheduler",
           (a.prefill_chunk, a.prefill_chunk_auto, a.preempt_max, a.long_share), (2048, True, None, None))
-    a = app.parse_args(["--model", FLASH, "--prefill-chunk", "2048", "--preempt-max", "1024"])
+    a = app.parse_args(["--model", FLASH, "--engine-lib", "none.so", "--prefill-chunk", "2048", "--preempt-max", "1024"])
     check("parse_args: explicit values equal to the defaults stay explicit", (a.prefill_chunk_auto, a.preempt_max),
           (False, 1024))
 

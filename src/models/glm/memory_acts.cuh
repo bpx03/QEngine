@@ -171,8 +171,8 @@ void Worker::alloc_seq() {
         }
         if (Y.kc) {  // (GLM_SEQS=2 keeps GLM_MLA_POS off: one ctx-sized array per layer and sequence)
             const size_t C = E->ctx;
-            x.kc = dalloc<bf16>(C * KVLR);
-            x.pk = dalloc<float>(C / POOL * ID + ID);
+            x.kc = (bf16*)dalloc<char>(C * E->kvf.lat_b);
+            x.pk = (float*)dalloc<char>((C / POOL + 1) * E->kvf.key_b);
             x.ki = dalloc<float>((size_t)E->kring * ID);
             x.gsc = dalloc<float>((size_t)E->kring * ID);
         }

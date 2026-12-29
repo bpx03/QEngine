@@ -3,7 +3,7 @@
 
   tools/mistral5/check_cards.sh --model DIR [--devices 0,1,2,3] [--out check_cards] [--only NAME,NAME] [--quick] [--port 18899]
 
-DIR: the model as downloaded (params.json, tekken.json, safetensors). Needs the engine built from source (NG=4 src/models/mistral5/build.sh; build_mistral5_4/m5_run); without m5_run (container image) only the
+DIR: the model as downloaded (params.json, tekken.json, safetensors). Needs the engine built from source (./build.sh mistral5; build_mistral5/m5_run, for 1 to 4 cards); without m5_run (container image) only the
 server part runs. Nothing else may use the cards meanwhile. --quick: without the long history and the sampler. A check that does not fit the cards runs again with some experts in host RAM and says so.
 """
 import argparse
@@ -291,7 +291,7 @@ if __name__ == '__main__':
     if n not in (2, 3, 4):
         sys.exit('2, 3 or 4 cards')
     A.model, A.out = os.path.abspath(A.model), os.path.abspath(A.out)
-    BIN = os.path.join(ROOT, 'build_mistral5' + ('' if n == 3 else '_%d' % n), 'm5_run')
+    BIN = os.path.join(ROOT, 'build_mistral5', 'm5_run')
     os.makedirs(A.out, exist_ok=True)
     print('cards %s: %s; total MiB %s, used %s; driver %s' % (A.devices, ' / '.join(smi('name')), ' / '.join(smi('memory.total')), ' / '.join(smi('memory.used')), (smi('driver_version') or ['?'])[0]))
     if os.path.exists(BIN):

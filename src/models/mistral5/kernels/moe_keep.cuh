@@ -1,13 +1,10 @@
-// Experts in host RAM that a decode step has just used stay in VRAM: a few places a layer hold their w1 slices, the last used go first. Piece of kernels.cuh; tests/mistral5_cold_unit.cpp runs keep_pick
-// with a thread per thread. Only the build for two cards has it (KEEP); the places are the scratch of the prompts, which is idle between them (Prefill::keep_init), so a prompt chunk empties them.
+// Experts in host RAM that a decode step has just used stay in VRAM: a few places a layer hold their w1 slices, the last used go first. Piece of engine_cards.cuh; tests/mistral5_cold_unit.cpp runs keep_pick
+// with a thread per thread. Only the kernels for two cards have it (KEEP, Shape::swaps); the places are the scratch of the prompts, which is idle between them (Prefill::keep_init), so a prompt chunk empties them.
 // Why w1 alone: a step reads all of it, but of w2 only the columns with a non-zero input, 18 %. And the job that reads a slice from host RAM has every byte of it in its registers: it stores them on the
 // way, no second trip over the link.
 // The places lie behind the 512 experts of the layer's w1, at the same stride. So for the products an expert is a number as before: id below 512 where it always lies, 512 + place, or
 // id | (place + 1) << 16: read it where it lies and store it there. w2 keeps the router's numbers
-constexpr bool KEEP = ng_pick(false, true, false, false);
-constexpr int KEEPS = 24;                                // places of a layer at most
-struct KeepL { int at[NEXP], who[KEEPS], last[KEEPS], now; };   // place of an expert, expert of a place (-1: none), when it was used last; calls so far. All bytes 255: empty
-struct KeepP { KeepL* k; int* to; int hot, np; };        // to: where the numbers for w1 go; hot: the first expert that lies in host RAM; np: places of the layer (k = 0: nothing is kept)
+constexpr bool KEEP = S.swaps;
 struct KeepNo { static constexpr KeepL* k = nullptr; static constexpr int* to = nullptr; };
 using KeepOf = std::conditional_t<KEEP, KeepP, KeepNo>;  // (an empty member behind an int does not change the size of a job)
 template <class K = KeepOf> K keep_of(const KeepP& p) { if constexpr (KEEP) return p; else return {}; }

@@ -15,20 +15,19 @@ struct Engine::Impl::Promo {
     int hot = 0, at = 0, toks = 0;
     bool on = false, asked = false;                        // asked: the counts are on their way
     long long passes = 0, swaps = 0;
-    PromoL* tab[NG] = {};
+    PromoL* tab[MAXCARDS] = {};
     PromoPair* pairs = nullptr; bf16* rows = nullptr;      // pinned: a ring of lists; the router's rows by first number
     unsigned *hits = nullptr, *seen = nullptr;             // card 0; pinned
-    cudaEvent_t ev0[NG] = {}, ev[NG] = {};                 // around the last pass
+    cudaEvent_t ev0[MAXCARDS] = {}, ev[MAXCARDS] = {};                 // around the last pass
     int moved = 0; double pair_ms = 0;                     // pairs of the last pass; how long one took, on the slower card
     static constexpr double PAUSE_MS = 4;                  // a pass moves no more pairs than fit into this: 60 on a PCIe 4.0 x16 slot, 15 on x4
     static constexpr int RING = 4;
     explicit Promo(Impl& e_) : e(e_) {}
     ~Promo() {
         if (e.dead) return;
-        for (int r = 0; r < NG; r++) for (cudaEvent_t v : {ev0[r], ev[r]}) if (v) use_rank(r), cudaEventDestroy(v);
+        for (int r = 0; r < e.ng; r++) for (cudaEvent_t v : {ev0[r], ev[r]}) if (v) use_rank(r), cudaEventDestroy(v);
         for (void* p : {(void*)pairs, (void*)rows, (void*)seen}) if (p) cudaFreeHost(p);
     }
-#if M5_NG == 2
     void init() {
         for (size_t b = 0; b < e.blocks.size(); b++) if (e.blocks[b].ffn == 'E') block.push_back((int)b);
         const int n = (int)block.size();
@@ -37,7 +36,7 @@ struct Engine::Impl::Promo {
         first.resize((size_t)n * NEXP);
         for (size_t i = 0; i < first.size(); i++) first[i] = (unsigned short)(i % NEXP);
         const std::vector<unsigned short>& id = first;
-        for (int r = 0; r < NG; r++) {
+        for (int r = 0; r < e.ng; r++) {
             Card& k = e.c[r];
             k.use();
             unsigned short *tie = k.mal<unsigned short>(id.size()), *inv = k.mal<unsigned short>(id.size());
@@ -46,7 +45,7 @@ struct Engine::Impl::Promo {
             std::vector<PromoL> v(n);
             for (int i = 0; i < n; i++) {
                 Layer& l = k.L[block[i]];
-                CU(cudaMemcpy(rows + ((u64)i * NEXP + RTR0[r]) * H, l.rd.p, (u64)RTR[r] * H * 2, cudaMemcpyDeviceToHost));
+                CU(cudaMemcpy(rows + ((u64)i * NEXP + e.sh.RTR0[r]) * H, l.rd.p, (u64)e.sh.RTR[r] * H * 2, cudaMemcpyDeviceToHost));
                 l.tie = tie + i * NEXP, l.inv = inv + i * NEXP, l.hits = r ? nullptr : hits + i * NEXP;
                 v[i] = {l.ew1.p, l.ew2.p, l.lo1, l.lo2, (bf16*)l.rd.p, rows + (u64)i * NEXP * H, l.bias, l.tie, l.inv, l.hits, l.keep.k};
             }
@@ -59,11 +58,11 @@ struct Engine::Impl::Promo {
     // Behind a round that gave n tokens
     void pass(int n) {
         if (!on || e.dead || e.last.open || (toks += n) < cfg.every) return;
-        if (asked) for (int r = 0; r < NG; r++) { e.c[r].use(); const cudaError_t x = cudaEventQuery(ev[r]); if (x == cudaErrorNotReady) return; CU(x); }
+        if (asked) for (int r = 0; r < e.ng; r++) { e.c[r].use(); const cudaError_t x = cudaEventQuery(ev[r]); if (x == cudaErrorNotReady) return; CU(x); }
         toks = 0;
         if (moved) {
             float ms = 0, x = 0;
-            for (int r = 0; r < NG; r++) { e.c[r].use(); CU(cudaEventElapsedTime(&x, ev0[r], ev[r])); ms = std::max(ms, x); }
+            for (int r = 0; r < e.ng; r++) { e.c[r].use(); CU(cudaEventElapsedTime(&x, ev0[r], ev[r])); ms = std::max(ms, x); }
             pair_ms = ms / moved;
         }
         const int nl = (int)block.size();
@@ -91,14 +90,14 @@ struct Engine::Impl::Promo {
         PromoPair* q = pairs + (size_t)(at++ % RING) * cfg.most;
         for (size_t i = 0; i < v.size(); i++) q[i] = {(short)v[i].layer, (short)v[i].hot, (short)v[i].cold, 0};
         try {
-            for (int r = 0; r < NG; r++) {
+            for (int r = 0; r < e.ng; r++) {
                 Card& k = e.c[r];
                 k.use();
                 const Layer& l = k.L[block[0]];
                 CU(cudaEventRecord(ev0[r], k.s));
                 if (!v.empty() || shift) {
-                    const PromoP p{tab[r], q, (int)v.size(), nl, shift, l.ew1.bytes(), l.ew2.bytes(), ER[r], r, e.pf && e.pf_owner()};
-                    k_promote<<<(unsigned)v.size() * (PROMO_B + 1) + nl, PROMO_T, 0, k.s>>>(p);
+                    const PromoP p{tab[r], q, (int)v.size(), nl, shift, l.ew1.bytes(), l.ew2.bytes(), e.sh.ER[r], r, e.pf && e.pf_owner()};
+                    e.promote(k, p, (int)v.size(), nl);
                     CU(cudaGetLastError());
                 }
                 if (!r) CU(cudaMemcpyAsync(seen, hits, (u64)nl * NEXP * 4, cudaMemcpyDeviceToHost, k.s));
@@ -111,14 +110,10 @@ struct Engine::Impl::Promo {
         }
         asked = true, moved = (int)v.size(), passes++, swaps += (long long)v.size();
     }
-#elif M5_NG == 1 || M5_NG == 3 || M5_NG == 4
-    void init() {}
-    void pass(int) {}
-#endif
 };
 void Engine::Impl::promo_init() {
     const bool want = env_int("M5_PROMOTE", cfg.promote);   // two cards: experts in host RAM that the router picks often change places with rarely picked ones in VRAM, between two steps (same text); 0: the places stay as loaded
-    if (!PROMO || !want || cfg.taps) return;               // (the taps name the experts of a step by their places)
+    if (!sh.swaps || !want || cfg.taps) return;               // (the taps name the experts of a step by their places)
     int hot = NEXP;
     for (int n : ncold) hot = std::min(hot, NEXP - n);
     if (hot <= 0 || hot >= NEXP || (cfg.gdp8 && !pf)) return;   // (all of them on one side)

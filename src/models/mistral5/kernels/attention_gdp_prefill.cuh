@@ -1,4 +1,4 @@
-// GDP over a chunk of tokens on tensor cores. Piece of kernels.cuh.
+// GDP over a chunk of tokens on tensor cores. Piece of kernels_base.cuh.
 // A token makes three updates (decay before the first), so 32 tokens are 96 updates j = 3 i + h with decay a_j (1 for h > 0),
 // unit key k_j, value v_j, beta b_j and g_j = a_0 .. a_j. Expanding S_j = a_j S_{j-1} + u_j k_j^T from the state S0 before the
 // 32 tokens gives
@@ -13,7 +13,7 @@ constexpr int GC = 32, GU = 3 * GC;                      // tokens and updates o
 constexpr int PS_M = 32 * 64 * 4, PS_N = 32 * 64 * 4, PS_P = 32 * 16 * 4, PS_O = 32 * 16 * 4;   // words: 64 tiles of 4 words per lane ...
 constexpr int PSW = PS_M + PS_N + PS_P + PS_O + 32;      // ... per (head, chunk), the last 32 hold g_C
 struct PfGdpP {
-    const float *y, *db;                                 // raw projections [T][6144], decay + beta [T][32]
+    const float *y, *db;                                 // raw projections [T][YS], decay + beta [T][32]
     const float4* cw; const float *hist, *ea, *dt;       // taps, ring of raw projections
     unsigned* z; float *S, *o;                           // scratch; state; output [T][512] before the gate
     int T, pos;
@@ -60,7 +60,8 @@ constexpr int TK_BITS = 24;                              // for the tickets of a
 DI void bar_a() { asm volatile("bar.sync 1, %0;" ::"n"(PREP_A * 32) : "memory"); }
 DI void bar_b() { asm volatile("bar.sync 2, %0;" ::"n"(PREP_B * 32) : "memory"); }
 DI float sigm(float x) { return 1.f / (1.f + expf(-x)); }
-__global__ void __launch_bounds__(PREP_T) k_pf_prep(const __grid_constant__ PfGdpP p, u64 tag) {
+template <int C> __global__ void __launch_bounds__(PREP_T) k_pf_prep(const __grid_constant__ PfGdpP p, u64 tag) {
+    constexpr int GHC = SHAPE<C>.GHC, NCONV = SHAPE<C>.NCONV, GQR = SHAPE<C>.GQR, YS = SHAPE<C>.YS;
     extern __shared__ __align__(16) char sm[];
     __half *K = (__half*)sm, *X = K + GU * 128, *Q = X + GU * 192, *L = Q + GC * 128, *Th = L + GU * 96, *A = Th + 6 * 256;   // X = [W | U~]
     float* fac = (float*)(A + GC * 96);                  // factors of two items, by turn
@@ -333,7 +334,8 @@ __global__ void __launch_bounds__(PREP_T) k_pf_prep(const __grid_constant__ PfGd
 // The scan: block = a head x VS of its 64 value rows; warps 0-7 own 16 key columns of S^T each, warps 8, 9 the outputs. The operand has to lie swizzled (hat) and is read
 // by ldmatrix: with plain rows of 256 B the lanes of a read hit 4 of the 32 banks of shared memory, and those conflicts were 60 % of the kernel. VS 16: fewer blocks
 // share the MMAs worse, more blocks read the same maps more often than L2 delivers
-template <int VS> __global__ void __launch_bounds__(320) k_pf_scan(const __grid_constant__ PfGdpP p) {
+template <int C, int VS> __global__ void __launch_bounds__(320) k_pf_scan(const __grid_constant__ PfGdpP p) {
+    constexpr int GHC = SHAPE<C>.GHC;
     __shared__ __align__(16) __half B[2][VS * 128];      // S as fp16 operand, [value][key]
     constexpr int NV = VS / 8;
     static_assert(NV % 2 == 0);                          // an ldmatrix feeds two value tiles
@@ -417,13 +419,10 @@ template <int VS> __global__ void __launch_bounds__(320) k_pf_scan(const __grid_
             for (int j = 0; j < 4; j++) S[(v * 8 + 2 * tq + (j & 1)) * GK + mt * 16 + gq + 8 * (j >> 1)] = s[v][j];
 }
 // gate, RMS norm per head, norm weight: the input of wo in bf16 fragment layout. A warp per two heads, GHC / 2 warps per token
-__global__ void k_pf_gate(const float* o, const float* y, const bf16* onw, int T, bf16* x, unsigned* bad, unsigned where) {
+template <int C> __global__ void k_pf_gate(const float* o, const float* y, const bf16* onw, int T, bf16* x, unsigned* bad, unsigned where) {
+    constexpr int GHC = SHAPE<C>.GHC, NCONV = SHAPE<C>.NCONV, GOR = SHAPE<C>.GOR, YS = SHAPE<C>.YS;
     const size_t i = (size_t)blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-#if M5_NG == 3
-    const int lane = threadIdx.x & 31, n = (int)(i >> 2), b = (int)(i & 3) * 128;
-#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 4
     const int lane = threadIdx.x & 31, n = (int)(i / (GHC / 2)), b = (int)(i % (GHC / 2)) * 128;
-#endif
     if (n >= T) return;
     const int half = lane >> 4, c = b + half * 64 + (lane & 15) * 4;
     float v[4], s = 0.f;
@@ -436,7 +435,8 @@ __global__ void k_pf_gate(const float* o, const float* y, const bf16* onw, int T
     for (int j = 0; j < 4; j++) x[(size_t)n * GOR + xperm(c + j)] = f2b(v[j] * s * lo(onw[c + j]));
 }
 // the last three raw projections into the decode step's ring
-__global__ void k_pf_hist(const float* y, int T, int pos, float* hist) {
+template <int C> __global__ void k_pf_hist(const float* y, int T, int pos, float* hist) {
+    constexpr int NCONV = SHAPE<C>.NCONV, YS = SHAPE<C>.YS;
     const int i = blockIdx.x * blockDim.x + threadIdx.x, k = i / NCONV, r = T - 1 - k;
     if (k < 3 && r >= 0) hist[(size_t)((pos + r) & (HRING - 1)) * NCONV + i % NCONV] = y[(size_t)r * YS + i % NCONV];
 }

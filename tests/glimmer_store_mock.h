@@ -31,12 +31,14 @@ struct Mock {
 inline Mock M;
 inline void (*TAKES)(int rows, int drafts) = nullptr;         // a step of so many rows, or a drafter's pass for so many conversations, takes its time (glimmer_fake_lib.cpp)
 inline bool LAZY = true;
+inline int WINDOW_UNITS = Engine::SLAB_UNITS;                 // host units of a window: more than a slab has with GLIMMER_KV=16 (the mock writes into the first 118)
 inline u64 hstep(u64 h, int id) { return (mix64(h * 0x9E3779B97F4A7C15ull + (u64)id + 77) & ~0xffffull) | (id & 0xffff); }   // the last token in the low bits
 inline bool LOOP = false;                                     // a token follows from the one before it alone: the text soon repeats itself
 inline int ENDS = 0;                                          // one token in so many is an end token, 0: none
 inline int SWITCH = 0, PERIOD = 0;                            // with LOOP: one token in so many leaves the loop; one long loop of so many tokens instead of short ones
 inline int next_token(u64 h) { if (LOOP && SWITCH && mix64(h ^ 0x5157) % SWITCH == 0) return (int)(mix64(h + 3) % 2000) + 10; if (LOOP && PERIOD) return (int)((h & 0xffff) + 77) % PERIOD + 10; if (LOOP) return (int)(mix64((h & 0xffff) + 5) % 2000) + 10; const u64 x = mix64(h ^ 0xabcdef); return ENDS && x / 5000 % ENDS == 0 ? END_OF_TURN : (int)(x % 5000) + 10; }
-struct MSlot { int n = 0; std::vector<uint32_t> pages[2], ring, dring; };
+struct MSlot { int n = 0; std::vector<uint32_t> pages[2], ring, dring, more; };
+inline int MORE_RINGS = 0;                                    // ring pages beside those that hold the hashes: 78 with GLIMMER_KV=16. Taken with the rings and given back with them
 struct Engine::Impl {
     Config cfg; KvPool pool; std::vector<MSlot> slots;
     std::vector<std::vector<u64>> mem;                       // page -> 4096 values
@@ -61,10 +63,11 @@ long long Engine::pool_positions() const { return (long long)p->pool.size() / 2 
 bool Engine::grow(int slot, int n) {
     MSlot& s = p->slots.at(slot);
     const int have = (int)s.pages[0].size(), need = (n + 511) / 512;
-    const int ring = s.ring.empty() ? RINGS : 0, dring = s.dring.empty() ? DRINGS : 0;
-    if (p->pool.free_pages() < (uint32_t)(ring + dring + std::max(0, need - have) * 2)) return false;
+    const int ring = s.ring.empty() ? RINGS : 0, dring = s.dring.empty() ? DRINGS : 0, more = s.ring.empty() ? MORE_RINGS : 0;
+    if (p->pool.free_pages() < (uint32_t)(ring + dring + more + std::max(0, need - have) * 2)) return false;
     for (int i = 0; i < ring; i++) s.ring.push_back(p->pool.take());
     for (int i = 0; i < dring; i++) s.dring.push_back(p->pool.take());
+    for (int i = 0; i < more; i++) s.more.push_back(p->pool.take());
     for (auto& v : s.pages) while ((int)v.size() < need) v.push_back(p->pool.take());
     s.n = std::max(s.n, n); return true;
 }
@@ -74,7 +77,7 @@ void Engine::truncate(int slot, int n) {
     if (n && s.pages[0].size() <= keep) { s.n = std::min(s.n, n); return; }
     p->drain();
     for (auto& v : s.pages) while (v.size() > keep) p->pool.drop(v.back()), v.pop_back();
-    if (!n) for (auto* v : {&s.ring, &s.dring}) { for (uint32_t q : *v) p->pool.drop(q); v->clear(); }
+    if (!n) for (auto* v : {&s.ring, &s.dring, &s.more}) { for (uint32_t q : *v) p->pool.drop(q); v->clear(); }
     s.n = std::min(s.n, n);
 }
 inline bool FORK_FAILS = false;                               // a branch that finds no page
@@ -100,7 +103,7 @@ bool Engine::own(int slot, int n) {
     return true;
 }
 int Engine::pages_free() const { return (int)p->pool.free_pages() / 2; }
-int Engine::pages_of_rings() const { return NR / 2; }
+int Engine::pages_of_rings() const { return (NR + MORE_RINGS) / 2; }
 // another program that wants so many global pages of the card (below 0: gives them back)
 inline int WANTED = 0;
 int Engine::memory_short() { return std::max(0, WANTED); }
@@ -113,7 +116,7 @@ double Engine::memory_give(int spare) {                      // the last pages g
         const uint32_t r = p->pool.take_outside(keep, n);
         if (r == KvPool::NONE) throw std::runtime_error("memory_give: no place for a page");
         p->mem[r] = p->mem[q], p->pool.move(q, r);
-        for (MSlot& s : p->slots) for (auto* v : {&s.pages[0], &s.pages[1], &s.ring, &s.dring}) std::replace(v->begin(), v->end(), q, r);
+        for (MSlot& s : p->slots) for (auto* v : {&s.pages[0], &s.pages[1], &s.ring, &s.dring, &s.more}) std::replace(v->begin(), v->end(), q, r);
     }
     for (uint32_t q = keep; q < size; q++) p->mem[q].assign(4096, 0xdeadull);
     p->pool.resize(keep);
@@ -181,7 +184,8 @@ void pgc(Engine::Impl* p, int slot, int page, char* const* un, bool save) {
 void Engine::save_page(int s, int g, char* const* u) { pgc(p.get(), s, g, u, true); }
 void Engine::load_page(int s, int g, char* const* u) { pgc(p.get(), s, g, u, false); }
 void Engine::copies_done() { p->drain(); }
-char* Engine::host_slab(bool) { return (char*)malloc(WIN_UNITS * UNIT_AT); }
+char* Engine::host_slab(bool) { return (char*)malloc(SLAB_UNITS * UNIT_AT); }
+int Engine::win_units() { return WINDOW_UNITS; }
 void Engine::host_free(char* s) { free(s); }
 uint32_t* Engine::masks(int) { static std::vector<uint32_t> m(32 * 8 * (VOCAB / 32), ~0u); return m.data(); }
 void Engine::use() const {}

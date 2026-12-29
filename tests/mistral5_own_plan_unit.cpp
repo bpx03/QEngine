@@ -1,9 +1,10 @@
 // When the prefill's owner gets whole matrices (src/models/mistral5/load_own_plan.h): what the K/V pool may lose for them. No cards. Three cards of 24 GB
-// Build: g++ -std=c++20 -I src tests/mistral5_own_plan_unit.cpp -o /tmp/op && /tmp/op
+// Build: g++ -std=c++20 -I src -I src/models/mistral5 tests/mistral5_own_plan_unit.cpp -o /tmp/op && /tmp/op
 #include <cstdio>
 #include <string>
 
 #include "models/mistral5/load_own_plan.h"
+#include "mistral5_cards.h"
 
 using namespace m5;
 static int bad = 0, seen = 0;
@@ -18,7 +19,7 @@ static OwnRoom three(double a, double b, double c, int ctx, bool ram = true, int
     const double g[3] = {a, b, c};
     const KvMap e = kv_even();
     KvRoom& q = r.q;
-    q.nl = 9, q.kvb = 528, q.ixb = 132, q.ctx = ctx, q.win = 129 * KVPG, q.rows = rows, q.cache = 32768, q.sb = 4980736, q.keep = KV_KEEP_SEQS * SPG + 1, q.counts = true;
+    r.ng = q.ng = NG, q.nl = 9, q.kvb = 528, q.ixb = 132, q.ctx = ctx, q.win = 129 * KVPG, q.rows = rows, q.cache = 32768, q.sb = 4980736, q.keep = KV_KEEP_SEQS * SPG + 1, q.counts = true;
     for (int i = 0; i < 3; i++) {
         q.free[i] = (long long)((g[i] - UNEVEN_SPARE) * GI) + kv_rsc_bytes(e, rows, ctx, true) + kv_isc_bytes(e, i, rows, ctx) + kv_rows_bytes(e, i, ctx, q.win, 528, 132, true);
         r.free[i] = g[i] * GI - (ram ? 9. * 32768 * 536 : 0.);
@@ -26,7 +27,7 @@ static OwnRoom three(double a, double b, double c, int ctx, bool ram = true, int
     r.page = 1024. * 9 * (ram ? 136 : 660), r.state = ram ? 20 : 4, r.fixed = ram ? 10 : 2, r.uneven = ram, r.ctx = ctx;
     return r;
 }
-static OwnPool pool(const OwnRoom& r, int k, double slack = 0) { double x[NG]; for (double& y : x) y = WHOLE[k] + BUFS[k] + slack; return own_pool(r, x); }
+static OwnPool pool(const OwnRoom& r, int k, double slack = 0) { double x[MAXCARDS]; for (double& y : x) y = WHOLE[k] + BUFS[k] + slack; return own_pool(r, x); }
 static int pick(const OwnRoom& r) { for (int k : {3, 2, 1}) if (own_worth(r, pool(r, 0), pool(r, k)) && own_worth(r, pool(r, 0), pool(r, k, OWN_SLACK))) return k; return 0; }   // as Impl::own_plan
 
 int main() {
@@ -54,7 +55,7 @@ int main() {
     r.image = 400 * MI;
     chk(pick(r) == 3, "a smaller one still finds its room");
     // shares set by hand (M5_KV_SPLIT=4,1,4): the pool is the one of those shares, not of equal ones. Three equal cards: the outer two hold four times as much each
-    int h414[3] = {43, 43, 43};
+    int h414[MAXCARDS] = {43, 43, 43};
     h414[kv_turn(1)] = 10;
     r = three(1.9, 1.9, 1.9, 1 << 20), r.uneven = false, r.given = true, r.map = kv_map(h414), r.ask = 2000000;
     printf("  shares 43 / 10 / 43 set by hand, 1.9 GiB a card: %lld positions, %lld with all of the matrices\n", pool(r, 0).n, pool(r, 3).n);

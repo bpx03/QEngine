@@ -1,4 +1,4 @@
-// Jobs that only a step with several rows has. Piece of kernels.cuh.
+// Jobs that only a step with several rows has. Piece of engine_cards.cuh.
 // The first launch of a step that takes its rows from a table in host memory (a ring of 8 by step tag): rows and step tag, and all dependency counters back to
 // zero, so that graphs for different numbers of rows can follow each other
 struct RowsIn {

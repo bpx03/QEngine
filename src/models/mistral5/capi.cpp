@@ -1,10 +1,9 @@
 // C API of the Mistral 5 engine for the server (server/qe_capi.h): library libqmistral5.so. The worker behind it and its rules: capi_srv.h.
 // Everything per conversation is in Slot and goes by its number. A call that touches the engine runs on the worker (Handle::call).
 #include "capi_srv.h"
-#if M5_NG == 4
 #include "memory_start.h"
 #include "exchange_comm.h"
-#endif
+#include "moe_cold.h"
 #include "../../common/drv_gate.h"
 #include "../../common/memory_budget.h"
 #include "../../common/img_place.h"
@@ -34,6 +33,16 @@ static void clear(Handle& h, Slot& s) {                    // on the worker
     s.state = Slot::idle, s.q.clear(), s.ended = s.constrained = s.want = s.no_lookup = false, s.no_ahead = false, s.pos = 0, s.first = -1;
     s.ids.clear(), s.dev.clear(), s.img0 = s.img_n = 0;
 }
+// The cards of a start by --devices (QE_DEVICES): 0, 0,1 and so on: the first ones that the process sees, 1 to MAXCARDS of them; empty: all that it sees
+static int cards_of(const std::string& dev) {
+    if (dev.empty()) return 0;
+    std::string all;
+    for (int n = 1; n <= MAXCARDS; n++) {
+        all += (n > 1 ? "," : "") + std::to_string(n - 1);
+        if (dev == all) return n;
+    }
+    throw std::runtime_error("mistral5: --devices " + dev + ": the engine runs on the first 1 to " + std::to_string(MAXCARDS) + " cards that it sees, as 0 or 0,1,2; choose and order them with CUDA_VISIBLE_DEVICES");
+}
 // The largest context up to `want` that fits beside the weights: the cards say what is free, the engine what it needs
 static int fit_context(const Config& c, int want) {
     const int n = context_that_fits(c);
@@ -46,11 +55,8 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
         Config& c = h->cfg;
         if (model_dir && *model_dir) c.model = model_dir;
         std::string dev = devices ? devices : "";
-        if (!dev.empty() && dev != ng_pick("0", "0,1", "0,1,2", "0,1,2,3"))   // (each number of cards has its own library: build_mistral5_2, build_mistral5, build_mistral5_4)
-            throw std::runtime_error(ng_pick("mistral5: this build runs on exactly one card, --devices 0; choose it with CUDA_VISIBLE_DEVICES (2 cards: build_mistral5_2, 3: build_mistral5, 4: build_mistral5_4)",
-                                             "mistral5: this build runs on exactly two cards, --devices 0,1; choose and order them with CUDA_VISIBLE_DEVICES (3 cards: build_mistral5, 4: build_mistral5_4)",
-                                             "mistral5: this build runs on exactly three cards, --devices 0,1,2; choose and order them with CUDA_VISIBLE_DEVICES (2 cards: build_mistral5_2, 4: build_mistral5_4)",
-                                             "mistral5: this build runs on exactly four cards, --devices 0,1,2,3; choose and order them with CUDA_VISIBLE_DEVICES (3 cards: build_mistral5, 2: build_mistral5_2)"));
+        const int ng = c.cards = engine_cards(cards_of(dev));
+        h->sh = shape_of(ng), h->pause_ms = pause_def(ng);
         if (const char* t = getenv("M5_XALIAS"); t && atoi(t)) throw std::runtime_error("mistral5: M5_XALIAS is a timing test of m5_run (it gives wrong text): not in a server");
         if (const char* t = getenv("M5_COLD"); t && *t) c.cold = atoi(t);   // routed experts per MoE layer in host RAM (the least routed); unset: 3 cards none, 2 cards what VRAM needs
         const char* g = getenv("M5_GDP");                  // int8 (default, the fast mode) or bf16 (the original mode): how the projections of the recurrent layers are stored
@@ -62,11 +68,16 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
         if (v && *v) {
             if (strcmp(v, "copy") && strcmp(v, "split") && strcmp(v, "ram")) throw std::runtime_error("mistral5: M5_KV must be split, copy or ram");
             c.kv_split = strcmp(v, "copy") != 0, c.kv_ram = !strcmp(v, "ram");
-        } else if (ng_pick(true, false, false, false)) c.kv_ram = true;
-        if (ng_pick(true, false, false, false))                // switches of the builds for several cards that do nothing here: said, not silent
+        } else if (h->sh.places) c.kv_ram = true;
+        if (const char* t = getenv("M5_KV_BITS"); t && *t) {   // bits of a value in the K/V cache: 8 (default: FP8, as Mistral publishes the model), 4 (half the bytes: longer contexts and more conversations, less exact) or 16 (BF16: twice the bytes, no nearer to the published model); the server's --kv-bits
+            const KvForm* f = kv_form_find(t);
+            if (!f) throw std::runtime_error("mistral5: M5_KV_BITS (--kv-bits) must be 16, 8 or 4");
+            c.kv_form = f->id;
+        }
+        if (h->sh.places)                                  // switches for several cards that do nothing here: said, not silent
             for (const char* n : {"M5_COLD", "M5_KV_SPLIT", "M5_COLD_FOLLOW", "M5_PROMOTE"}) if (const char* q = getenv(n); q && *q) fprintf(stderr, "mistral5: %s has no effect on one card (the routed experts lie by place: M5_XCOPY, M5_SWAP; the K/V rows of all heads on the one card)\n", n);   // one card: the K/V rows in host RAM unless M5_KV says otherwise: on the card a position costs 5,940 B that the routed experts' slots lose (memory_one.h), in host RAM 1,224
-        if (const char* q = getenv("M5_PROMOTE"); ng_pick(false, false, true, true) && q && *q) fprintf(stderr, "mistral5: M5_PROMOTE has no effect on three and four cards (the build for two cards alone lets experts change places)\n");   // two cards: experts in host RAM that are picked often change places with rarely picked ones in VRAM (1, on; same text); 0: the places stay as loaded
-        if (const char* t = getenv("M5_KV_RAM_TOKENS"); t && *t) {   // M5_KV=ram: the pool of all conversations together, in positions (4M, 500K) or host memory (20G); default: what host RAM and VRAM give
+        if (const char* q = getenv("M5_PROMOTE"); !h->sh.places && !h->sh.swaps && q && *q) fprintf(stderr, "mistral5: M5_PROMOTE has no effect on three and four cards (on two alone experts change places)\n");   // two cards: experts in host RAM that are picked often change places with rarely picked ones in VRAM (1, on; same text); 0: the places stay as loaded
+        if (const char* t = getenv("M5_KV_RAM_TOKENS"); t && *t) {   // M5_KV=ram: the pool of all conversations together, in positions (4M, 500K) or host memory (20G); default: what host RAM and VRAM give. At most that; one card keeps the room for it before the experts take the rest (memory_one.h one_grant), unless M5_COLD_KEEP_GB is set
             char* e = nullptr;
             const double x = strtod(t, &e);
             const char u = e && *e ? (char)toupper(*e) : 0;
@@ -74,7 +85,7 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
             if (u == 'G') c.ram_gib = x; else c.ram_tokens = (long long)(x * (u == 'K' ? 1e3 : u == 'M' ? 1e6 : 1));
         }
         if (const char* t = getenv("M5_KV_CACHE_ROWS"); t && *t) c.kv_cache = std::max(256, atoi(t));   // M5_KV=ram: K/V rows per layer that each card keeps (32768)
-        if (const char* t = getenv("M5_KV_SPLIT"); t && *t && !kv_split_arg(t, c.kv_uneven, c.kv_blocks))   // M5_KV=ram, 3 cards: equal, the cards' shares of the positions (4,1,4), or auto (default): uneven where one card has little VRAM
+        if (const char* t = getenv("M5_KV_SPLIT"); t && *t && !kv_split_arg(t, c.kv_uneven, c.kv_blocks, ng))   // M5_KV=ram, 3 cards: equal, the cards' shares of the positions (4,1,4), or auto (default): uneven where one card has little VRAM
             throw std::runtime_error("mistral5: M5_KV_SPLIT must be auto, equal or the shares of the cards (4,1,4)");
         if (const char* t = getenv("M5_TEST_NAN")) h->nan_at = atoi(t);     // test only, see Handle
         if (const char* t = getenv("M5_TEST_DEAD")) h->dead_at = atoi(t);   // test only, see Handle
@@ -82,7 +93,12 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
         const char* n = getenv("M5_SLOTS");                // conversations that can run at once, 1..32; the others wait
         const char* pages = getenv("M5_TEST_POOL");        // test only: pages of the pool instead of what is left of every card
         c.pool = pages && *pages ? atoi(pages) : -1;
-        c.mtp = 5, c.seqs = n && *n ? std::min(std::max(atoi(n), 1), MAXR) : MAXR, c.rows = c.seqs > 1 ? MAXR : 8;
+        c.mtp = 5;                                         // drafts of a step from the MTP layer at most; the server's --mtp-k. 0: no drafts of any kind, and the layer is not loaded
+        if (const char* t = getenv("M5_MTP"); t && *t) {   // drafts of a step from the MTP layer at most, 0..5 (5); the server sets it from --mtp-k. 0: no drafts of any kind, also none copied from the text; the MTP layer is not loaded then
+            if (!isdigit((unsigned char)*t)) throw std::runtime_error("mistral5: M5_MTP (--mtp-k) must be a number, 0 to 5");
+            c.mtp = std::min(atoi(t), 5);
+        }
+        c.seqs = n && *n ? std::min(std::max(atoi(n), 1), MAXR) : MAXR, c.rows = c.seqs > 1 ? MAXR : 8;
         const char* rw = getenv("M5_ROWS");                // rows that a decode step can have, 8, 16 or 32 (32): fewer need less VRAM, and no more conversations than that run at once
         if (rw && *rw) {
             const int x = atoi(rw);
@@ -90,8 +106,8 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
             if (n && *n && c.seqs > x) throw std::runtime_error("mistral5: M5_SLOTS is larger than M5_ROWS: every conversation needs a row of the step");
             c.rows = x, c.seqs = std::min(c.seqs, x);
         }
-        c.lookup = 1;
-        if (const char* t = getenv("M5_LOOKUP"); t && *t) c.lookup = atoi(t) != 0;   // lookup drafts beside the MTP drafts: copies of what followed an earlier match in the conversation (1, on: file edits +42 % at c=8; 0: off)
+        c.lookup = c.mtp > 0;
+        if (const char* t = getenv("M5_LOOKUP"); t && *t && c.mtp) c.lookup = atoi(t) != 0;   // lookup drafts beside the MTP drafts: copies of what followed an earlier match in the conversation (1, on: file edits +42 % at c=8; 0: off)
         if (const char* t = getenv("M5_LK_MIN"); t && *t) c.lk_min = std::max(4, atoi(t));   // lookup drafts: shortest match that drafts, if the MTP layer agrees (6)
         if (const char* t = getenv("M5_LK_LO"); t && *t) c.lk_lo = std::clamp(atoi(t), 1, 7);   // lookup drafts: drafts of such a match (4)
         if (const char* t = getenv("M5_LK_HI"); t && *t) c.lk_hi = std::max(4, atoi(t));   // lookup drafts: a match this long drafts at once (12)
@@ -104,7 +120,6 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
         if (qsteer::steer_select(h->steer, h->steer_def, -2, 1.f, -1, -1, -1, &h->steer_next)) throw std::runtime_error("mistral5: the default steering vector cannot be used");
         if (const qsteer::SteerSel& s = h->steer_next; s.on()) c.steer0 = {s.vec, s.mode, s.lo, s.hi, s.scale};
         const int want = std::max(4096, max_t);
-#if M5_NG == 4
         // What gives way when the cards are small (memory_start.h). A start that still fails for lack of VRAM is planned again with 0.3 GiB less, the doubt of the reckoning
         const Config asked = c;
         double lack = 0; bool asked_host = false;
@@ -123,36 +138,26 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
             c = asked, c.prompts_host = asked_host, c.kv_ram = p.ram, c.rows = p.rows, c.seqs = std::min(asked.seqs, p.rows), c.kv_cache = p.cache, c.cold = p.cold > 0 ? p.cold : asked.cold, c.ctx = p.ctx;
             c.whole = lack < 0.8;   // a guess that was a little too low costs experts, not most of the context: 0.25 GiB are 800,000 positions with K/V in host RAM. After three tries the context gives way
         };
-        const bool planned = c.kv_split && c.cold != -2;   // --kv copy holds four times the rows, -2 fills the cards by itself: both as asked
+        const bool planned = start_planned(ng) && c.kv_split && c.cold != -2;   // --kv copy holds four times the rows, -2 fills the cards by itself: both as asked
         if (planned) plan();
-        for (c.ctx = planned ? c.ctx : fit_context(c, want);;) {
-#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3            // (one card: its start plan is B4 of)
         // Two cards, nothing set about it: the K/V rows lie in host RAM, and what they took of the cards holds routed experts [m5-2c-kvram]: an expert in host RAM costs every token, a K/V row there
         // about 3 % of a step. The host pins 4 GB less at the start (46 experts a layer) and the rows as the pool fills, 10 GB for all of it. M5_KV=split: as in 2.7.1
         int rows_out = 0;                                  // 0: as set; 1: in host RAM, with room for a whole context; 2: that did not fit there: on the cards; 3: that neither: in host RAM with the context that fits
         double keep = 0;
-#if M5_NG == 2
-        if (auto set = [](const char* n) { const char* q = getenv(n); return q && *q; }; !set("M5_KV") && !set("M5_COLD") && !set("M5_COLD_KEEP_GB")) {
+        if (auto set = [](const char* n) { const char* q = getenv(n); return q && *q; }; cold_by_room(ng) && !set("M5_KV") && !set("M5_COLD") && !set("M5_COLD_KEEP_GB")) {
             int g = 0; double image = 0;
             if (const char* q = getenv("M5_VISION_ROOM"); !q || sscanf(q, "%d:%lf", &g, &image) != 2) image = 0;   // (the server sets it with --vision 1)
             if (rows_to_host(c, std::min(want, 1 << 20), image)) rows_out = 1, c.ram_must = true, keep = c.cold_keep;
         }
-#endif
-        for (c.ctx = fit_context(c, want);;) {
-#endif
+        for (c.ctx = planned ? c.ctx : fit_context(c, want);;) {
             try { h->e = std::make_unique<Engine>(c); break; }
             catch (const std::exception& x) {
-#if M5_NG == 4
-                if (!strstr(x.what(), "cannot allocate") && !(planned && strstr(x.what(), "no VRAM for"))) throw;   // the latter: the experts' own range (load.cuh)
-#elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3
                 if ((rows_out == 1 && strstr(x.what(), "host") && !strstr(x.what(), "experts per layer")) || (rows_out == 2 && !strstr(x.what(), "cannot allocate"))) {   // host memory that is short, cannot be pinned, or that the cards cannot use (short for the experts: the other way needs more of it)
                     rows_out++, c.kv_ram = rows_out == 3, c.ram_must = false, c.cold_keep = c.kv_ram ? keep : 0, c.ctx = fit_context(c, want);
                     fprintf(stderr, "mistral5: this start does not fit (%s): once more with the K/V rows %s\n", x.what(), c.kv_ram ? "in host RAM and the context that fits" : "on the cards (M5_KV=split)");
                     continue;
                 }
-                if (!strstr(x.what(), "cannot allocate")) throw;
-#endif
-#if M5_NG == 4
+                if (!strstr(x.what(), "cannot allocate") && !(planned && strstr(x.what(), "no VRAM for"))) throw;   // the latter: the experts' own range (load.cuh)
                 if (strstr(x.what(), PEER_ROOM) && !c.prompts_host) {   // less memory would not help: the pool takes what is free again
                     fprintf(stderr, "mistral5: this start does not fit (%s): once more with the prompts' rows through host memory, so that the other cards need not reach the pool (QE_P2P=0 starts at once)\n", x.what());
                     c.prompts_host = asked_host = true;
@@ -164,21 +169,18 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
                     plan();
                     continue;
                 }
-#endif
                 if (c.cold == -2) {   // after the fallback the context hardly changes what fails (the experts already left VRAM as far as it is short): one try at 4,096, then the error (review of a87960862, M1)
                     if (c.ctx > 4096) { fprintf(stderr, "mistral5: a context of %d tokens does not fit with experts in host RAM (%s), trying 4096\n", c.ctx, x.what()); c.ctx = 4096; continue; }
                     throw;
                 }
                 if (c.ctx >= 8192) {
                     fprintf(stderr, "mistral5: a context of %d tokens does not fit (%s), trying less\n", c.ctx, x.what());
-#if M5_NG == 4
                     if (planned) { c.ctx = c.ctx / 2 / 4096 * 4096; continue; }   // host RAM: a load for every sixteenth would take minutes
-#endif
                     c.ctx = c.ctx * 15 / 16 / 4096 * 4096;
                     continue;
                 }
                 // not when the host RAM or M5_KV_RAM_TOKENS bounds the pool (M5_KV=ram): experts in host RAM cannot help there (review of a87960862, L1)
-                if (ng_pick(false, false, true, true) && c.cold == -1 && !strstr(x.what(), "host RAM") && !strstr(x.what(), "M5_KV_RAM_TOKENS")) {   // VRAM taken by others before the start: not even a 4,096 context beside all experts; degrade instead of refusing (2.6.0 release stress, hog of 3 GB per card)
+                if (!h->sh.places && !cold_by_room(ng) && c.cold == -1 && !strstr(x.what(), "host RAM") && !strstr(x.what(), "M5_KV_RAM_TOKENS")) {   // VRAM taken by others before the start: not even a 4,096 context beside all experts; degrade instead of refusing (2.6.0 release stress, hog of 3 GB per card)
                     fprintf(stderr, "mistral5: WARNING not even a context of %d tokens fits beside all routed experts in VRAM (%s): the least routed of each layer go to host RAM as far as VRAM needs "
                                     "(as M5_COLD; decode is slower)\n", c.ctx, x.what());
                     c.cold = -2, c.ctx = fit_context(c, want);
@@ -188,14 +190,16 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
             }
         }
         c.ctx = h->e->context();
-        if (c.ctx < want) fprintf(stderr, "mistral5: WARNING context reduced from %d to %d tokens: that is what fits in the free VRAM%s\n", max_t, c.ctx, c.kv_ram ? " or the host RAM (see the K/V line)" : "");
-        fprintf(stderr, "mistral5: %s mode, at most %d requests at once, context %d tokens, at most %d drafts per step%s\n%s", c.gdp8 ? "fast (GDP INT8)" : "original (GDP bf16)", c.seqs, c.ctx, c.mtp,
+        if (c.ctx < want) fprintf(stderr, "mistral5: WARNING context reduced from %d to %d tokens: the most that this start can serve (free VRAM%s, or what the cards can select among at once: the lines above say which)\n", max_t, c.ctx, c.kv_ram ? ", host RAM" : "");
+        if (!c.mtp) fprintf(stderr, "mistral5: %s mode, at most %d requests at once, context %d tokens, no drafts (--mtp-k 0, M5_MTP=0): one token a step\n%s", c.gdp8 ? "fast (GDP INT8)" : "original (GDP bf16)", c.seqs, c.ctx, h->e->vram().c_str());
+        else fprintf(stderr, "mistral5: %s mode, at most %d requests at once, context %d tokens, at most %d drafts per step%s\n%s", c.gdp8 ? "fast (GDP INT8)" : "original (GDP bf16)", c.seqs, c.ctx, c.mtp,
                 c.lookup ? ", lookup drafts on (M5_LOOKUP=0: off)" : ", lookup drafts off (M5_LOOKUP=0)", h->e->vram().c_str());
+        fprintf(stderr, "mistral5: K/V cache with %s: %d bytes a token in all attention layers, and %d for the index keys (M5_KV_BITS)\n", KV_FORMS[c.kv_form].text, (8 + (c.mtp > 0)) * KV_FORMS[c.kv_form].kvb, (8 + (c.mtp > 0)) * IXB8);
         for (int i = 0; i < c.seqs; i++) {
             Slot& s = h->s.emplace_back();
             s.h = h.get(), s.id = i, s.masks.assign((size_t)8 * MASKW, ~0u);
         }
-        h->pool = h->e->pool_ends() ? KvPool(h->e->pool_ends()) : KvPool(h->e->pool_pages(), h->e->state_span());
+        h->pool = h->e->pool_ends() ? KvPool(h->sh, h->e->pool_ends()) : KvPool(h->sh, h->e->pool_pages(), h->e->state_span());
         const char* a = getenv("QE_KV_ARCHIVE_GB");       // host memory for the conversations that are over (GiB); 0: none is kept; unset: the host-RAM plan
         double arch_gib = a && *a ? std::max(0., atof(a)) : 128.;
         {  // [arch-host] the host-RAM plan (memory_budget.h), as the 27B and Flash-Next: the archive gets a third of what the host has
@@ -204,7 +208,7 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
             // MemAvailable - margin either way, capi_archive.h)
             namespace hb = qe_hostbudget;
             hb::In in;
-            in.tag = "mistral5: ", in.cards = NG;
+            in.tag = "mistral5: ", in.cards = ng;
             in.total = (double)qe_hostmem::total(), in.avail = (double)qe_hostmem::available(true);
             const qe_hostmem::CgroupMem cg = qe_hostmem::cgroup_mem();
             in.cg_limit = cg.limit, in.cg_anon = cg.anon;
@@ -222,6 +226,7 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
         }
         h->archive_min = std::max(0, env_int("M5_ARCHIVE_MIN_TOKENS", 0));   // conversations with fewer tokens behind their shared system prompt are not kept: many short requests do not push out the long ones (0: all are kept)
         h->ar = std::make_unique<Archive>(arch_gib);
+        h->ar->page = h->sh.KVPG;
         HostMem::get().ready({{h->e->kv_bytes(), 8}, {h->e->state_bytes(), 4}});   // memory for two turns that end together, 0.27 GB: a turn writes one or two pages of rows and two states
         if (const char* w = getenv("M5_LOOP_LOG")) h->loop_log = atoi(w) != 0;   // 1: where the worker's time went, a line at the end of every request (capi_srv.h LoopStat)
         if (const char* w = getenv("M5_START_LINGER_US"); w && *w) {   // microseconds the worker waits for the next call of a request that starts, before a round of the other replies (300; 0: off)
@@ -519,8 +524,8 @@ API int qe_logits_read(void* p, int i, int row, float* out) {
 // least. A library without it answers 0 to (-1, 0)
 API long long qe_vram_lend(void* p, int dev, long long bytes) {
     Handle* h = (Handle*)p;
-    if (dev < -1 || dev >= NG) return 0;
-    const int c0 = std::max(dev, 0), c1 = dev < 0 ? NG : dev + 1;
+    if (dev < -1 || dev >= h->sh.ng) return 0;
+    const int c0 = std::max(dev, 0), c1 = dev < 0 ? h->sh.ng : dev + 1;
     long long free = 0;
     h->call([&] {
         try {
@@ -538,7 +543,7 @@ API long long qe_vram_lend(void* p, int dev, long long bytes) {
                     for (Slot& s : h->s) keep += s.state != Slot::idle;
                     long long pb = (long long)h->e->page_bytes(c0);   // of the card whose part of a page is smallest
                     for (int c = c0; c < c1; c++) pb = std::min(pb, (long long)h->e->page_bytes(c));
-                    const auto lend = [&](KvPool& q) { return q.lend(bytes, pb, (long long)h->e->pool_chunk(), h->cfg.kv_ram, keep); };
+                    const auto lend = [&](KvPool& q) { return q.lend(bytes, pb, (long long)h->e->pool_chunk(), h->cfg.kv_ram || h->e->state_span() > 1, keep); };   // from the bottom where the states take runs of pages from the top
                     KvPool all = h->if_cool();              // more than the pool can ever give: no conversation loses its pages for it
                     if (lend(all) && h->make_room([&] { return lend(h->pool); })) v = h->pool.lent(), h->lend_c0 = c0, h->lend_c1 = c1;
                 }
@@ -599,7 +604,7 @@ API void qe_slot_info(void* p, int i, long long* b) {      // {0, room, rows, a 
     Slot* s = slot(p, i);
     if (!s) return;
     std::lock_guard<std::mutex> l(h->mu);
-    if (s->state != Slot::idle) b[1] = (long long)s->pages.kv.size() * KVPG, b[2] = s->state == Slot::prompt ? s->pos.load() : (long long)s->ids.size() + s->given, b[3] = 1, b[6] = s->waits && !s->ended;
+    if (s->state != Slot::idle) b[1] = (long long)s->pages.kv.size() * h->sh.KVPG, b[2] = s->state == Slot::prompt ? s->pos.load() : (long long)s->ids.size() + s->given, b[3] = 1, b[6] = s->waits && !s->ended;
 }
 API void qe_archive_info(void* p, double* a) { std::fill(a, a + 6, 0.), a[0] = ((Handle*)p)->ar->size(), a[1] = (double)HostBlob::held(); }
 API void qe_pool_counters(void* p, long long* c) { std::fill(c, c + 6, 0ll), c[2] = ((Handle*)p)->ar->dropped; }
@@ -613,7 +618,7 @@ API int qe_pool_pages(void* p, long long* out, int n) {
         v[0] = h->pool.total(), v[1] = (h->warm.empty() ? h->pool : h->if_cool()).left(), v[2] = (long long)h->pool.lent().size();
         for (const Slot& x : h->s) v[3] += x.state != Slot::idle && x.starved;
     }
-    v[4] = KVPG, v[5] = h->cfg.kv_ram;
+    v[4] = h->sh.KVPG, v[5] = h->cfg.kv_ram;
     const int k = std::clamp(n, 0, 6);
     std::copy(v, v + k, out);
     return k;

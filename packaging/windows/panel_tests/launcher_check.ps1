@@ -89,6 +89,27 @@ foreach ($c in $cases) {
     else { $ok = $out -match "^OK  \|.*driver for CUDA $([regex]::Escape($c.want))" }
     Check $ok "$($c.name): $out"
 }
+# no list of cards: "not installed" only when nothing speaks for a driver (issue 235)
+$env:QE_NVIDIA_SMI = New-FakeSmi "smi-norows" "$sep`n| NVIDIA-SMI 621.47   CUDA UMD Version: 13.5 |`n$sep" ""
+$env:QE_GPU_DRIVER = "32.0.16.2147"
+$out = (& pwsh -NoProfile -File $gpucheck 2>&1 | Out-String).Trim()
+Check ($out -match "^WARN\|.*driver is there.*32\.0\.16\.2147.*gave no list" -and $out -notmatch "not installed") "nvidia-smi without a list: $out"
+$env:QE_NVIDIA_SMI = "none"
+$out = (& pwsh -NoProfile -File $gpucheck 2>&1 | Out-String).Trim()
+Check ($out -match "^WARN\|.*driver is there.*was not found" -and $out -notmatch "not installed") "no nvidia-smi, but a driver in Windows: $out"
+Remove-Item Env:QE_GPU_DRIVER
+$out = (& pwsh -NoProfile -File $gpucheck 2>&1 | Out-String).Trim()
+Check ($out -match "^WARN\|.*driver is not installed") "no nvidia-smi and no driver: $out"
+if (-not $onWin) {   # as the 32-bit setup sees Windows: nothing in System32, the driver's nvidia-smi in Sysnative
+    $root = Join-Path $Work "winroot"; New-Item -ItemType Directory -Force -Path (Join-Path $root "System32"), (Join-Path $root "Sysnative") | Out-Null
+    $fake = New-FakeSmi "smi-native" "$sep`n| NVIDIA-SMI 621.47   CUDA UMD Version: 13.5 |`n$sep" "NVIDIA GeForce RTX 3060, 12288, 8.6"
+    Set-Content -LiteralPath (Join-Path $root "Sysnative/nvidia-smi.exe") -Value "#!/bin/sh`nexec '$fake' `"`$@`""
+    & chmod +x (Join-Path $root "Sysnative/nvidia-smi.exe")
+    Remove-Item Env:QE_NVIDIA_SMI; $env:SystemRoot = $root
+    $out = (& pwsh -NoProfile -File $gpucheck 2>&1 | Out-String).Trim()
+    Check ($out -match "^OK  \|.*driver for CUDA 13\.5") "nvidia-smi only in Sysnative: $out"
+    Remove-Item Env:SystemRoot; $env:QE_NVIDIA_SMI = "none"
+}
 Remove-Item Env:QE_GPU_NAMES, Env:QE_NVIDIA_SMI
 
 Write-Host "== launcher: config for 3 cards with a display card, Mistral 5 (params.json + tekken.json)"
@@ -111,7 +132,7 @@ function Get-Profile([string]$name) {   # the lines of one profile of the genera
 $out = (& pwsh -NoProfile -File $launcher config 2>&1 6>&1 | Out-String)
 $p2 = Get-Profile "qe-m5-2c-262k"
 Check ($out -match "\[ok\]\s+Mistral 5 Nano:") "params.json + tekken.json: the model is found"
-Check ($p2 -match 'CUDA_VISIBLE_DEVICES=0,2"' -and $p2 -match 'build/qmistral5_2\.dll"' -and $p2 -match 'Mistral-5-Nano"' -and (Get-Profile "qe-m5-3c-262k") -eq "") "2 cards: GPU 0,2 with the 2-card DLL, no 3-card profile without the opt-in"
+Check ($p2 -match 'CUDA_VISIBLE_DEVICES=0,2"' -and $p2 -match 'build/qmistral5\.dll"' -and $p2 -match 'Mistral-5-Nano"' -and (Get-Profile "qe-m5-3c-262k") -eq "") "2 cards: GPU 0,2 with the 2-card DLL, no 3-card profile without the opt-in"
 $gl = Join-Path $mdir "Muse-Glimmer-1.5-30B-INT4"
 New-Item -ItemType Directory -Force -Path $gl | Out-Null
 Set-Content -LiteralPath (Join-Path $gl "config.json") -Value "{}"
@@ -134,7 +155,7 @@ $env:QE_NVIDIA_SMI = New-FakeSmi "smi-4x" "$sep`n| NVIDIA-SMI 610.88   KMD Versi
     "00000000:43:00.0, NVIDIA GeForce RTX 5080, 16303, Disabled, 610.88", "00000000:44:00.0, NVIDIA GeForce RTX 5080, 16303, Disabled, 610.88") -join "`n")
 & pwsh -NoProfile -File $launcher config -AllowDisplayCard -Quiet | Out-Null
 $p4 = Get-Profile "qe-m5-4c-262k"
-Check ($p4 -match 'CUDA_VISIBLE_DEVICES=0,1,2,3"' -and $p4 -match '--devices 0,1,2,3' -and $p4 -match 'build/qmistral5_4\.dll"' -and $p4 -match 'QE_RESERVE_GB=0\.8,1\.5,0\.8,0\.8"') "4 cards with the display card: the 4-card DLL on all four, 1.5 GB kept free on the display card"
+Check ($p4 -match 'CUDA_VISIBLE_DEVICES=0,1,2,3"' -and $p4 -match '--devices 0,1,2,3' -and $p4 -match 'build/qmistral5\.dll"' -and $p4 -match 'QE_RESERVE_GB=0\.8,1\.5,0\.8,0\.8"') "4 cards with the display card: the 4-card DLL on all four, 1.5 GB kept free on the display card"
 Check ((Get-Profile "qe-m5-3c-262k") -match 'CUDA_VISIBLE_DEVICES=0,2,3"') "4 cards, one with the display: the 3-card profile takes the other three"
 & pwsh -NoProfile -File $launcher config -NoDisplayCard -Quiet | Out-Null
 Check ((Get-Profile "qe-m5-4c-262k") -eq "") "4 cards without the opt-in: no 4-card profile"

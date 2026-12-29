@@ -1,11 +1,11 @@
-// The three residual streams (fp32): write of a sublayer output, normalised reads. Piece of kernels.cuh.
+// The three residual streams (fp32): write of a sublayer output, normalised reads. Piece of engine_cards.cuh.
 // A record of 16 floats holds 5 consecutive values of the 3 streams (and a pad); one thread owns one record.
 // A read leaves x = (weighted sum of the streams) * norm weight in bf16 and the sum of squares as per-warp partials:
 // the consumer applies the RMS factor. RD_LN adds the partials of sum x and sum x^2 for the indexer's LayerNorm.
 enum { AR_X = 1, AR_W = 2, AR_R1 = 4, AR_R2 = 8, AR_LN = 16 };
 struct ReadP { const bf16* nw; bf16* x; float* ss; float c[3]; };
 struct Hc {
-    static constexpr int NW = (H + ARV - 1) / ARV;    // records; the arrays are padded to 5 * NW = 3,075 values
+    static constexpr int NW = HCW;    // records; the arrays are padded to 5 * NW = 3,075 values
     DI static void get(const float* R, float (&r)[3][ARV], int w) {
         float t[16];
 #pragma unroll

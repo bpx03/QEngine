@@ -126,9 +126,9 @@ __global__ void k_rope(const AttTok* __restrict__ tok, const float* __restrict__
     }
 }
 
-void Engine::Impl::attention_launch(Card& c, bool global, bool dec, const AttP& a, int keys) {
+void Engine::Impl::attention_launch(Card& c, bool global, bool dec, const AttP& a, int format, int keys) {
     if (a.d.nq && a.d.nk * a.qcap > c.qtiles) throw std::runtime_error("attention: query rows for more K/V heads than the buffers hold");
-    att_launch(c.s, c.dev, c.sms, a, global, dec, keys);
+    att_launch(c.s, c.dev, c.sms, a, global, dec, keys, format);
 }
 
 // The launches of a pass that repeats with the same shapes, as a CUDA graph: captured at its first use
@@ -201,7 +201,7 @@ void Engine::Impl::attend(Card& c, int l, const AttRows& r, bool dec) {
         if (r.keys == KEYS_REST && !r.front_send) u.push_back({r.front_in, n * FRONT_B, false}), u.push_back({r.front_in + r.front_half, n * FRONT_B, false});
         order->launch(c.s, r.d.nq ? "attention" : "K/V rows of others", u);
     }
-    attention_launch(c, is_global(l), dec, a, r.keys);
+    attention_launch(c, is_global(l), dec, a, is_global(l) ? kv_set.global : kv_set.window, r.keys);
 }
 static Act act_of(const Int8Rows& r, int rows) { return {r.q, r.xs, r.lds, nullptr, r.amax, rows}; }
 
@@ -533,15 +533,20 @@ void Engine::Impl::tails(Card& c, const std::vector<RowPlace>& w, bool back) {
         std::vector<Order::Use> u;
         for (const RowPlace& x : w) {
             const Slot& s = c.slots.at(x.slot);
-            u.push_back({c.att.tail + (size_t)(x.copy - 1) * c.nkv * TAIL_KV_B, c.nkv * TAIL_KV_B, !back});
+            const size_t tb = c.nkv * tail_bytes(kv_set.win().wide);
+            const KvForm &fw = kv_set.win(), &fg = kv_set.glob();
+            u.push_back({c.att.tail + (size_t)(x.copy - 1) * tb, tb, !back});
             for (int t = x.first / KT; t <= x.pos / KT; t++) for (int h = c.kv0; h < c.kv0 + c.nkv; h++) {
-                for (int l = 0; l < WINDOW_LAYERS; l++) u.push_back({c.att.pool + s.ring[l * KV_HEADS + h] * PAGE_B + (size_t)(t % RING_TILES) * T8_B, T8_B, back});
-                for (int l = 0; l < GLOBAL_LAYERS; l++) u.push_back({c.att.pool + s.pages[h][t / PAGE_TILES] * PAGE_B + ((size_t)l * PAGE_TILES + t % PAGE_TILES) * T4_B, T4_B, back});
+                for (int l = 0; l < WINDOW_LAYERS; l++) u.push_back({c.att.pool + s.ring[ring_page(fw, l * KV_HEADS + h, t)] * PAGE_B + ring_byte(fw, l * KV_HEADS + h, t), (size_t)fw.tile_b, back});
+                for (int l = 0; l < GLOBAL_LAYERS; l++) u.push_back({c.att.pool + s.pages[h][t / PAGE_TILES] * PAGE_B + ((size_t)l * PAGE_TILES + t % PAGE_TILES) * fg.tile_b, (size_t)fg.tile_b, back});
             }
         }
         order->launch(c.s, back ? "accepted branch into its conversation" : "private copies of branches", u);
     }
-    k_tails<<<std::min(8 * c.sms, q.n * TAIL_TILES * LAYERS * c.nkv), 256, 0, c.s>>>(c.att, q);
+    const int grid = std::min(8 * c.sms, q.n * TAIL_TILES * LAYERS * c.nkv);
+    if (kv_set.window == KV_BF16) k_tails<KV_BF16, KV_K4P><<<grid, 256, 0, c.s>>>(c.att, q);
+    else if (kv_set.window == KV_K4) k_tails<KV_K4, KV_K4><<<grid, 256, 0, c.s>>>(c.att, q);
+    else k_tails<><<<grid, 256, 0, c.s>>>(c.att, q);
 }
 
 // Every card's part of a step. All cards launch the same exchanges in the same order

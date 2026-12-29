@@ -1,4 +1,4 @@
-// The GDP projections of 4 to 8 rows as a walk [m5-prod-walk]. Piece of kernels.cuh, behind step_gemv_rows.cuh.
+// The GDP projections of 4 to 8 rows as a walk [m5-prod-walk]. Piece of engine_cards.cuh, behind step_gemv_rows.cuh.
 // TcR<FMT, CH, NW, EPI, IN_RMS, CH, 2, 1> (a tile of 16 weight rows a block of NW warps, the rows of the step as columns of the mma, inputs from Prep) on nblk blocks
 // that stay: a block takes every nblk-th tile, and the chunks of its next tile are on their way while it ends the one before. So the launch is not rounds of blocks
 // that each start with nothing asked for (384 tiles on 246 places: two rounds, the second 9 us for 8 us of bytes), and with 128 blocks every block has three tiles.

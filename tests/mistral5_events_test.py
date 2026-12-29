@@ -26,7 +26,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(ROOT, 'src/models/mistral5/prefill.cuh')
 NG = int(sys.argv[sys.argv.index('--cards') + 1]) if '--cards' in sys.argv else 3
 H, PF, GC, TOPK, LAT, KSEL, PG, NHA, PSB = 3072, 128, 32, 10, 768, 2048, 2, 16, 544
-ER, NHQ, RTR = {1: ([4096], [16], [512]), 2: ([2048] * 2, [8] * 2, [256] * 2), 3: ([1376, 1376, 1344], [6, 5, 5], [172, 172, 168]), 4: ([1024] * 4, [4] * 4, [128] * 4)}[NG]   # state_split.h
+ER, NHQ, RTR = {1: ([4096], [16], [512]), 2: ([2048] * 2, [8] * 2, [256] * 2), 3: ([1376, 1376, 1344], [6, 5, 5], [172, 172, 168]), 4: ([1024] * 4, [4] * 4, [128] * 4)}[NG]   # as shape_of (state_split.h)
 NHQ0, LATR, GHC, DFR, MTC = [sum(NHQ[:g]) for g in range(NG)], LAT // NG, 24 // NG, 12288 // NG, 2 * H // NG
 GOR = GHC * 64
 SPK, LK16, XD8, DBR, EX8, YS, PSW = (KSEL + 32) * 2, H * 2 + H // 32 * 2, H + 128, 132, (ER[0] + 63) // 64 * 64, 768 * GHC, 20512
@@ -74,13 +74,13 @@ ORDER = {                                                 # --print shows the so
     'index_next': ('wait p.ci c[g].eD[l]; wait p.cf c[g].eD[l]; pull p.ci q.ik[t]+from*e.c[g].ixb(); kv_rows; record p.eI p.ci; record p.eV p.cf'),
     'fetch': ('rows_done; index_start; after_rows; pull p.cf q.ik[t]; record p.eI p.cf; kv_in'),
     'fetch_next': ('fetch'),
-    'put': ('k_pf_kv; k_pf_kv'),
-    'expand': ('k_pf_kvx; k_pf_kvx'),
+    'put': ('k_pf_kv'),                                    # one launch for every form of the cache (CardsRun::by_cache)
+    'expand': ('k_pf_kvx'),
     'lists': ('k_pf_lists; k_pf_merge'),
     'attend_as': ('k_pf_attn_hl'),                        # few jobs: in place of k_pf_attn_h, on the same buffers
-    'attend': ('k_pf_attn_h; k_pf_attn_h'),
+    'attend': ('k_pf_attn_h'),
     'scores': ('k_pf_score'),
-    'select': ('expand; scores; k_pf_cut; expand; scores; k_pf_pick; expand; scores; k_pf_selunpack'),
+    'select': ('expand; scores; k_pf_cut; expand; scores; k_pf_pick; k_pf_rest; expand; scores; k_pf_selunpack'),
     'mqa': ('fetch; index_next; k_pf_mqa_in; gemm; wait k.s p.eE; put; k_pf_qpack; record p.eU[l] k.s; record p.eN[l] k.s; wait p.cf p.eN[l]; kv_out; '
         'record p.eE p.cf; wait p.cs[l] p.eU[l]; wait p.cs[l] c[g].eU[l]; pull p.cs[l] seg_q(r,g); record p.eW[l] p.cs[l]; wait k.s p.eB[l]; wait k.s p.eI; '
         'put; gemm; wait k.s p.eI; select; expand; scores; k_pf_select; k_pf_select; cudaMemcpyAsync; record p.eH[l] k.s; wait p.cs[l] p.eH[l]; '
@@ -104,13 +104,40 @@ ORDER = {                                                 # --print shows the so
 }
 
 
+def launches(s):
+    """The launches that hang on the number of cards (run->name(.., stream), prefill_cards.cuh) as if their kernels stood here."""
+    cards = re.sub(r'//[^\n]*', '', open(os.path.join(os.path.dirname(SRC), 'prefill_cards.cuh')).read())
+    ms = list(re.finditer(r'^    void (\w+)\([^\n]*override \{', cards, re.M))
+    kernels = {}
+    for m, n in zip(ms, ms[1:] + [None]):
+        kernels[m[1]] = re.findall(r'(k_pf_\w+)<[^;]*?<<<', cards[m.end():n.start() if n else len(cards)])
+    kernels = {k: v for k, v in kernels.items() if v}
+    s = s.replace('run->exp8(', 'gemm8(')
+    out, at = '', 0
+    for m in re.finditer(r'run->(\w+)\(', s):
+        if m[1] not in kernels:
+            continue
+        depth, i, comma = 1, m.end(), m.end()
+        while depth:
+            depth += (s[i] in '([{') - (s[i] in ')]}')
+            if s[i] == ',' and depth == 1:
+                comma = i + 1
+            i += 1
+        last = s[comma:i - 1].strip()
+        stream = last if re.fullmatch(r'k\.s|s|p\.c[sx]\[\w+\]', last) else 'k.s'
+        out += s[at:m.start()] + ' '.join('%s<<<%s>>>' % (k, stream) for k in kernels[m[1]]) + '('
+        at = m.end()
+    return out + s[at:]
+
+
 def order():
     """The calls of the source per function: wait STREAM EVENT, record EVENT STREAM, pull, kernel launches and the steps they call."""
-    s = re.sub(r'//[^\n]*', '', open(SRC).read())
+    s = '\n'.join(re.sub(r'//[^\n]*', '', open(x).read()) for x in (SRC, SRC.replace('prefill.cuh', 'prefill_run.cuh')))
+    s = re.sub(r'\bplan\(([\w.\[\]]+), ', r'k_pf_plan<<<1, 1, 0, \1>>>(', launches(s).replace('sh.', ''))
     out = {}
     heads = [(m.start(), m.group(1)) for m in re.finditer(r'^    (?=\S)(?:static )?(?:template <[^\n]*> )?[\w:<>\*& ]+ (\w+)\([^\n]*\{', s, re.M)]
-    call = re.compile(r'cudaStreamWaitEvent\((?P<ws>[\w.\[\]]+), (?P<we>c\[\(r \+ i\) % NG\]\.\w+(?:\[\w+\])?|[\w.\[\]]+)|cudaEventRecord\((?P<re>[\w.\[\]]+), (?P<rs>[\w.\[\]]+)\)'
-                      r'|(?P<pull>\bpull)\((?P<ps>[\w.\[\]]+), (?P<pd>(?:[^,()]|\([^()]*\))+)|(?P<k>k_pf_\w+)(?:<[\w, ]+>)?<<<(?P<ks>.*?)>>>|\b(?P<f>gemm8?|dense8|finish|experts8|cudaMemcpyAsync)(?:<[^;()]*?>)?\((?=\w)'
+    call = re.compile(r'cudaStreamWaitEvent\((?P<ws>[\w.\[\]]+), (?P<we>c\[\(r \+ i\) % ng\]\.\w+(?:\[\w+\])?|[\w.\[\]]+)|cudaEventRecord\((?P<re>[\w.\[\]]+), (?P<rs>[\w.\[\]]+)\)'
+                      r'|(?P<pull>\bpull)\((?P<ps>[\w.\[\]]+), (?P<pd>(?:[^,()]|\([^()]*\))+)|(?P<k>k_pf_\w+)(?:<[\w, ]*>)?<<<(?P<ks>.*?)>>>|\b(?P<f>gemm8?|dense8|finish|experts8|cudaMemcpyAsync)(?:<[^;()]*?>)?\((?=\w)'
                       r'|\b(?P<c>coll|ready|s1|s2|s3|packet|packets_in|have_latents|plan_ahead|plan_early|route_in|mqa|gdp|latents_own|latents|s3_own|start|mtp_in|mtp_kv|fetch|fetch_next|put|expand|lists|attend|scores(?=<)|select|rows_done|after_rows|kv_out|kv_rows|kv_in|index_start|index_next|bring|here)(?:<\d>)?\((?=[\w-]|PfLane|\))')
     for i, (at, name) in enumerate(heads):
         if name not in FUNCS:
@@ -121,7 +148,7 @@ def order():
         for m in call.finditer(body):
             g = m.groupdict()
             if g['ws']:
-                seq.append('wait %s %s' % (g['ws'], g['we'].replace('c[(r + i) % NG]', 'c[g]')))
+                seq.append('wait %s %s' % (g['ws'], g['we'].replace('c[(r + i) % ng]', 'c[g]')))
             elif g['re']:
                 seq.append('record %s %s' % (g['re'], g['rs']))
             elif g['pull']:
@@ -959,7 +986,7 @@ def main():
     ap.add_argument('--chunks')
     ap.add_argument('--pos', type=int, default=0)
     ap.add_argument('--mode', choices=['fast', 'original'], default='fast')
-    ap.add_argument('--cards', type=int, choices=[1, 2, 3, 4], default=3, help='cards of the build that is replayed (read above, with the constants)')
+    ap.add_argument('--cards', type=int, choices=[1, 2, 3, 4], default=3, help='number of cards that is replayed (read above, with the constants)')
     a = ap.parse_args()
     src = order()
     if a.print:
@@ -1054,7 +1081,7 @@ def main():
     for pos, chunks in CASES:                             # M5_PF_X without 64 to 256
         bad, n = replay(chunks, pos, fast=True, own_eh=own, mtp=True, split=True, ram=True, x2=False)
         verdict(not n, 'fast     from position %5d, chunks %s, MTP, K/V in host memory, copies as before M5_PF_X 64 to 256: %d unordered pairs' % (pos, chunks, n))
-    for pos, chunks in CASES if NG == 2 else []:          # experts in host memory: only the build for two cards copies them ahead of their layer
+    for pos, chunks in CASES if NG == 2 else []:          # experts in host memory: only two cards copy them ahead of their layer
         for fast, p2p, ffn, xz in ((True, True, True, False), (True, True, False, False), (True, False, True, False), (True, False, False, False), (True, False, True, True), (True, False, False, True), (False, True, False, False), (False, False, False, False)):
             bad, n = replay(chunks, pos, one=True, fast=fast, own_eh=own, mtp=True, split=True, ram=True, p2p=p2p, cold=True, ffn=ffn, xz=xz)
             verdict(not n, '%-8s from position %5d, chunks %s of one prompt, MTP, K/V in host memory, experts ahead%s%s%s: %d unordered pairs' % ('fast' if fast else 'original', pos, chunks, ", the owner's feed-forward" if ffn else '', '' if p2p else ', no P2P', ', stores ahead' if xz else '', n))

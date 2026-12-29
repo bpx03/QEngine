@@ -1,21 +1,25 @@
 """Server entry: build_app (FastAPI app: health / models / props / steering, then the OpenAI and Anthropic
 routes), the start-up log and main(). server/app.py is the compatibility entry that runs main()."""
 import asyncio
+import errno
 import faulthandler
 import gc
 import os
 import signal
+import socket
+import subprocess
 import sys
 import time
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 import uvicorn
 
-from core import routes_anthropic, routes_openai
-from core.args import parse_args, replica_layout
+from core import routes_anthropic, routes_openai, start_file
+from core.args import Parser, parse_args, replica_layout
 from core.generator import Generator
 from core.runtime import ROOT, hard_exit, version_info
 from core.scheduler import seats_of
+from core.start_page import start_page
 from engine import EngineRefused
 from qe_env import env_float, env_int, env_str, ready_line, set_env
 
@@ -27,6 +31,10 @@ def build_app(gen: Generator, args):
     app = FastAPI()
     model_name = args.served_name
     gen.steer = gen.engine.steer_info()  # activation steering vectors loaded by the engine (server/steering.py)
+
+    @app.get("/")
+    async def start(req: Request):
+        return start_page(req, args)
 
     @app.get("/v1/steering")
     async def steering():
@@ -101,14 +109,20 @@ def ready_line_of(gen, args):
     return ready_line(args.served_name, e.max_t, seats_of(e, args), bool(getattr(e, "kv_in_ram", False)), args.host, args.port)
 
 
+def log_path(args):
+    """The file of the persistent log, None: off"""
+    import logtee
+    lf = args.log_file
+    return None if not lf or lf in ("0", "off", "none") else logtee.default_path(args.served_name or "qengine") if lf == "auto" else os.path.expanduser(lf)
+
+
 def start_log(args):
     """The persistent log (server/logtee.py), before the engine loads; a header with the build and settings."""
-    lf = args.log_file
-    if not lf or lf in ("0", "off", "none"):
+    path = log_path(args)
+    if not path:
         return
     import logtee
     import sys
-    path = logtee.default_path(args.served_name or "qengine") if lf == "auto" else os.path.expanduser(lf)
     version, build = version_info(args.engine_lib or env_str("QE_LIB"))
     env = " ".join(f"{k}={v}" for k, v in sorted(os.environ.items())
                    if k.startswith(("QE_", "FLASH_", "CUDA_VISIBLE", "CUDA_MODULE")))
@@ -118,12 +132,85 @@ def start_log(args):
         if env_str("FLASH_PAR_FALLBACK"):  # (the engine restarted itself in pp: the first start's tee is still running)
             logtee.reattach(header)
         else:
-            logtee.install(path, args.log_mb, 3, header)
+            logtee.install(path, args.log_mb, 3, header, start_file.private_paths())
     except Exception as ex:  # never keep the server from starting
         print(f"persistent log off: {ex}", flush=True)
 
 
+def port_free(host, port, wait=30.0):
+    """Before the model loads: is the port free? A server that is just ending may still hold it, so it waits a little. "" or what is wrong."""
+    end, said = time.monotonic() + wait, False
+    while True:
+        try:
+            info = socket.getaddrinfo(host or None, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)[0]
+            with socket.socket(info[0], socket.SOCK_STREAM) as s:
+                if os.name != "nt":   # (there it would allow a second listener)
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if info[0] == socket.AF_INET6:   # (as asyncio binds: the port of IPv4 is another one)
+                    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                s.bind(info[4])
+            return ""
+        except OSError as ex:
+            if ex.errno != errno.EADDRINUSE:
+                return ""   # (the server itself reports it)
+        if time.monotonic() >= end:
+            return f"QEngine: port {port} is in use by another program (perhaps another QEngine). End that one, or take another port: server/run.sh --port {port + 1} --model ..."
+        if not said:
+            print(f"[server] port {port} is in use, waiting up to {wait:.0f} s for it", flush=True)
+            said = True
+        time.sleep(0.25)
+
+
+def full_cards(args, info=None, apps=None, wait=10):
+    """A line for each chosen card that other programs fill almost completely, with their names: the engines only say "out of memory". Nothing is refused."""
+    from core import replica
+    vis = [v.strip() for v in (os.environ.get("CUDA_VISIBLE_DEVICES") or "").split(",") if v.strip()]
+    ids = [vis[int(d)] if d.isdigit() and int(d) < len(vis) else d for d in (x.strip() for x in (args.devices or "").split(",")) if d]
+    for turn in range(wait + 1):   # (a server that is just ending may still give its memory back)
+        cards = info or replica.gpu_info(fresh=turn > 0)[0]
+        low = [d for d in dict.fromkeys(ids) if (cards.get(d) or {}).get("total") and cards[d]["total"] - cards[d]["used"] < 2048]
+        if getattr(getattr(args, "profile", None), "family", "") == "glimmer" and len(low) < len(set(ids)):
+            low = []   # (its engine leaves full cards out by itself)
+        if not low or turn == wait:
+            break
+        time.sleep(1)
+    if not low:
+        return []
+    if apps is None:
+        try:
+            q = subprocess.run(["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,used_memory,name", "--format=csv,noheader,nounits"], text=True, capture_output=True, timeout=10).stdout
+            apps = [(r[0].strip(), r[1].strip(), int(r[2]), os.path.basename(r[3].strip().split(" ")[0])) for r in (x.split(",", 3) for x in q.splitlines()) if len(r) == 4 and r[2].strip().isdigit()]
+        except (OSError, ValueError, subprocess.SubprocessError):
+            apps = []
+    out = []
+    for d in low:
+        who = ", ".join(f"{n} (pid {p}) {m / 1024:.1f} GB" for u, p, m, n in sorted(apps, key=lambda a: -a[2]) if u == cards[d].get("uuid") and m >= 512)
+        out.append(f"[server] WARNING: card {d} is almost full, {max(0, cards[d]['total'] - cards[d]['used']) / 1024:.1f} of {cards[d]['total'] / 1024:.0f} GB are free" +
+                   (f". In use by: {who}" if who else "") + ". The model will probably not start: end that program or choose other cards with --cards")
+    return out
+
+
+def begin(args, full):
+    """The first lines: the file of the start (core/start_file.py), the log, version and build"""
+    version = version_info(args.engine_lib or env_str("QE_LIB"))
+    start_file.begin(args, *version, log=log_path(args), lines=full)
+    start_log(args)
+    print("\n".join(["QEngine %s (build %s)" % version, *full]), flush=True)
+
+
 def main():
+    """serve() with the reason of a start that failed written down (core/start_file.py)"""
+    try:
+        return serve()
+    except SystemExit as ex:
+        start_file.exited(ex.code, Parser.said)
+        raise
+    except Exception as ex:
+        start_file.failed(f"{type(ex).__name__}: {ex}")
+        raise
+
+
+def serve():
     # DSV4 (DeepSeek-V4.1-Flash from a GGUF split set, e.g. Maya-S): its own server module (one sequence, DeepSeek
     # prompt format); the 27B / Flash-Next path below is unchanged
     # [shared-srv] since 2026-11-18 DSV4 runs in this server (model profile "dsv4", server/dsv4_engine.py);
@@ -138,9 +225,18 @@ def main():
             import dsv4_app
             return dsv4_app.main(sys.argv[1:], version_info)   # (version + build for qetop's header: [dsv4-qetop])
     args = parse_args()
+    full = []
     if args.uds:  # [qwen4-replica] a worker ends with its router (no orphaned engine on a card)
         from core import replica
         replica._pdeathsig()
+    else:
+        busy = port_free(args.host, args.port)
+        if busy:
+            sys.exit(busy)
+        try:
+            full = full_cards(args)
+        except Exception as ex:   # (only a hint)
+            full = [f"[server] the cards' free memory is unknown: {ex!r}"]
     sizes, rwhy = replica_layout(args)
     if len(sizes) >= 2:  # [qwen4-replica] the router process: no engine here, N worker processes (server/core/replica.py)
         from core import replica
@@ -149,17 +245,14 @@ def main():
             p = dflash_fetch.resolve(args.model, "q35", devices=args.devices or env_str("QE_DEVICES"))
             if p and getattr(args, "env0", None) is not None and os.environ.get("FLASH_DFLASH_MODEL") == p:
                 args.env0["FLASH_DFLASH_MODEL"] = p  # (spawn_one copies env0, not os.environ)
-        start_log(args)
-        print("QEngine %s (build %s)" % version_info(args.engine_lib or env_str("QE_LIB")), flush=True)
+        begin(args, full)
         return replica.main(args, sizes, rwhy)
-    start_log(args)
-    print("QEngine %s (build %s)" % version_info(args.engine_lib or env_str("QE_LIB")), flush=True)
+    begin(args, full)
     if not env_str("FLASH_PAR_FALLBACK"):  # (the pp restart: the first start logged them)
         for line in args.ignored_start:
             print(line, flush=True)
-    if args.profile.is_glm:  # GLM (round 18 fix of the master merge): only the assets step it had on its branch; the
-        import assets          # 27B checkpoint-format check refused GLM's sharded checkpoint, DFlash2 / LSA are 27B-only
-        assets.ensure(args.model)
+    if args.profile.is_glm:  # GLM: its own checkpoint; the MTP head and the draft ranking of assets.py are the 27B's
+        pass
     elif getattr(args.profile, "is_dsv4", False):  # DSV4: GGUF weights, no assets
         pass
     elif getattr(args.profile, "is_inkling", False):  # [ink-srv-capi] Inkling 2: its own checkpoint (+ mtp.safetensors), no assets
@@ -185,7 +278,7 @@ def main():
         # the router resolved it once and handed FLASH_DFLASH_MODEL on, so this finds it at once: review M1)
         import dflash_fetch
         dflash_fetch.resolve(args.model, "q35", devices=args.devices or env_str("QE_DEVICES"), fetch=not args.uds)
-    elif not args.profile.is_flash:  # 27B: tuned MTP head + draft vocabulary from the latest release if missing
+    elif not args.profile.is_flash:  # 27B: tuned MTP head + draft vocabulary from the release v2.4.0 if missing
         import assets
         why = assets.check_27b_format(args.model)
         if why:
@@ -206,6 +299,7 @@ def main():
         gen = Generator(args)
     except EngineRefused as ex:  # (exit 3 = a refused start, as the engine's own load-time stops; review Flash-Next M7)
         print(f"qengine: {ex}", file=sys.stderr, flush=True)
+        start_file.failed(str(ex))
         hard_exit(3)
     # what is there now stays: Python's collector must not go through it again and again (25-30 ms in which nothing runs, every
     # 15 to 50 turns of a long conversation). QE_GC_FREEZE=0: as before
@@ -225,6 +319,9 @@ def main():
             await super().startup(sockets=sockets)
             if self.started and not self.should_exit and not args.uds:
                 print(ready_line_of(gen, args), flush=True)
+                start_file.ready(start_file.took_of(gen, args))
+                if getattr(args, "no_assistant", False):   # (said at the start too, but that is many lines up)
+                    print("[server] WARNING: no assistant model, so replies are much slower: see the first lines of this log", flush=True)
 
     # uvicorn (>= 0.29) re-raises the SIGTERM / SIGINT it caught once its run() ends, against the handlers that were
     # in place before it: with the default ones the process died right there, so the conversations were never saved

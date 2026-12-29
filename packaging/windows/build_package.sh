@@ -100,6 +100,8 @@ unzip -q -o -j "$CACHE/llama-swap_${LSV}_windows_amd64.zip" llama-swap.exe LICEN
 
 # ---- launcher, panel, wrappers, readme
 rsync -a --exclude '__pycache__' --exclude '*.pyc' "$HERE/payload/" "$STAGE/"
+cp "$SRC/tools/setup/hw.py" "$SRC/tools/setup/hub.py" "$STAGE/panel/qepanel/"   # shared with the setup wizard of Linux
+cp "$SRC/tools/setup/models.json" "$STAGE/panel/"
 for f in "$STAGE"/*.bat; do sed -i 's/\r$//; s/$/\r/' "$f"; done   # CRLF whatever the checkout did
 sed -i 's/\r$//; s/$/\r/' "$STAGE/README-WINDOWS.txt"
 echo "$VERSION" > "$STAGE/launcher/package_version.txt"

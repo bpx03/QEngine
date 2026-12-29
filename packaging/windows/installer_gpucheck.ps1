@@ -4,7 +4,10 @@
 #   FAIL|<text>   no supported card (AMD, Intel incl. integrated, NVIDIA older than RTX 30): install only if insisted
 # Supported: compute capability 8.6 / 8.9 (RTX 30 / 40 series and workstation cards of those generations) and 12.x
 # (RTX 50 series), the archs the package is built for. The panel (panel/qepanel/catalog.py) applies the same rules.
-# Tests: QE_NVIDIA_SMI = a stand-in nvidia-smi; QE_GPU_NAMES = "name1;name2" instead of the CIM query.
+# "Not installed" is only said when nothing speaks for a driver: no nvidia-smi and no NVIDIA driver version in Windows. An
+# nvidia-smi that is there but gives no list is asked once more, then the text says just that (issue 235).
+# Tests: QE_NVIDIA_SMI = a stand-in nvidia-smi ("none": there is none); QE_GPU_NAMES = "name1;name2" instead of the CIM query,
+# QE_GPU_DRIVER = the driver version that Windows reports for them.
 $ErrorActionPreference = "SilentlyContinue"
 $MinCuda = [version]"13.1"
 
@@ -28,23 +31,36 @@ function Test-Cc([string]$cc) {
     return (($maj -eq 8 -and $min -ge 6) -or $maj -eq 12)
 }
 
-if ($env:QE_GPU_NAMES) { $adapters = @($env:QE_GPU_NAMES.Split(";") | Where-Object { $_ }) }
-else { $adapters = @(Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name } | Where-Object { $_ }) }
+$winDriver = ""   # the NVIDIA driver version as Windows has it, e.g. 32.0.15.9595
+if ($env:QE_GPU_NAMES) { $adapters = @($env:QE_GPU_NAMES.Split(";") | Where-Object { $_ }); $winDriver = "$env:QE_GPU_DRIVER" }
+else {
+    $video = @(Get-CimInstance Win32_VideoController)
+    $adapters = @($video | ForEach-Object { $_.Name } | Where-Object { $_ })
+    $winDriver = "$($video | Where-Object { $_.Name -match 'NVIDIA' } | ForEach-Object { $_.DriverVersion } | Where-Object { $_ } | Select-Object -First 1)"
+}
 $others = @($adapters | Where-Object { $_ -notmatch 'NVIDIA' -and $_ -notmatch 'Microsoft|Hyper-V|Remote|VMware|Virtual' })
 $nvAdapters = @($adapters | Where-Object { $_ -match 'NVIDIA' })
 
 $smi = $env:QE_NVIDIA_SMI
-if (-not $smi) {
+if ($smi -eq "none") { $smi = "" }
+elseif (-not $smi) {
     $c = Get-Command nvidia-smi.exe
     if ($c) { $smi = $c.Source }
     elseif (Test-Path (Join-Path $env:SystemRoot "System32\nvidia-smi.exe")) { $smi = Join-Path $env:SystemRoot "System32\nvidia-smi.exe" }
+    # the setup is a 32-bit program and gets the 32-bit PowerShell, for which System32 is SysWOW64; the real one is Sysnative there
+    elseif (Test-Path (Join-Path $env:SystemRoot "Sysnative\nvidia-smi.exe")) { $smi = Join-Path $env:SystemRoot "Sysnative\nvidia-smi.exe" }
 }
 
 $cards = @()
 $cuda = $null
 if ($smi) {
-    $rows = & $smi --query-gpu=name,memory.total,compute_cap --format=csv,noheader,nounits
-    if ($LASTEXITCODE -ne 0) { $rows = & $smi --query-gpu=name,memory.total --format=csv,noheader,nounits }
+    $rows = @()
+    foreach ($try in 1, 2) {
+        $rows = @(& $smi --query-gpu=name,memory.total,compute_cap --format=csv,noheader,nounits)
+        if ($LASTEXITCODE -ne 0) { $rows = @(& $smi --query-gpu=name,memory.total --format=csv,noheader,nounits) }
+        if (@($rows | Where-Object { $_ -match ',\s*\d' }).Count) { break }
+        if ($try -eq 1) { Start-Sleep -Seconds 2 }
+    }
     foreach ($r in $rows) {
         $f = $r -split ',\s*'
         if ($f.Count -lt 2) { continue }
@@ -61,6 +77,13 @@ $good = @($cards | Where-Object { $_.ok -ne $false })
 if (-not $cards.Count) {
     if ($nvAdapters.Count) {
         $ok = @($nvAdapters | Where-Object { Test-Cc (Get-CcFromName $_) })
+        if ($ok.Count -and ($smi -or $winDriver)) {
+            $why = if ($smi) { "nvidia-smi gave no list of cards" } else { "nvidia-smi was not found" }
+            $ver = if ($winDriver) { " (Windows reports version $winDriver)" } else { "" }
+            Write-Output ("WARN|Found $($ok -join ', '). An NVIDIA driver is there$ver, but its version for CUDA could not be checked: " +
+                          "$why. QEngine needs a driver for CUDA $MinCuda or newer; if yours is current, just continue.$otherNote")
+            exit 0
+        }
         if ($ok.Count) {
             Write-Output ("WARN|Found $($ok -join ', '), but the NVIDIA driver is not installed. Install the current driver " +
                           "from nvidia.com/drivers (before or after QEngine).$otherNote")
