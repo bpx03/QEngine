@@ -1801,6 +1801,8 @@ void Worker::moe(Layer& L, int m) {
             else k_moe_gu_g<WF, 4><<<gg, 128, 0, st_>>>(jobs_, njobs_, jrow_, jw_, xh_, acth_);
             KCHK("k_moe_gu_g");
             if (dn_fx_) k_moe_dn_g<true, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
+            else if (dn_compact_ && WF == 5 && in_batch_ && !pf_ && &L != &mtp_ && L.shr && m >= 9 && m <= 16 && !cp_on())
+                k_moe_dn_g<false, 5, true><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
             else k_moe_dn_g<false, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
             KCHK("k_moe_dn_g");
             return;
