@@ -15,7 +15,7 @@ What it converts today:
 | Qwen4-35B-A3B BF16 base + a PEFT LoRA adapter (`--lora`) | the same | fast or quality |
 | Qwen3.8-27B W4A16 export (GPTQ v1, AutoRound, compressed-tensors; 4-bit symmetric, group 128) | `q27:int4`, `q27:int8` | exact |
 | Qwen3.8-Flash-Next AutoRound W4A16 export (Intel layout) | `qfn:d2`, `qfn:int4` | exact |
-| Qwen4-35B-A3B AutoRound / GPTQ W4A16 export, a quantized MTP layer included | `qwen4:w4a16` (default for such a source) | exact |
+| Qwen4-35B-A3B W4A16 export (AutoRound, GPTQ, compressed-tensors; 4-bit symmetric, experts in groups of 128), a quantized MTP layer included | `qwen4:w4a16` (default for such a source) | exact |
 
 Not yet: BF16 fine-tunes of Qwen3.8-27B and Qwen3.8-Flash-Next, the other engines' models. They are refused by name, before anything is written. `qengine_convert.py targets` lists the targets; it also
 shows `qwen4:a-nf4`, which has no official release: it needs an A-NF4 base you built yourself, with its manifest.
@@ -58,6 +58,11 @@ On Windows, fast mode copies every unchanged file in full (NTFS has no reflinks)
 quality mode, the report and `assets` run under WSL.
 
 ## What you download
+
+Some exports have no `tokenizer.json`, only `tiktoken.model` and a Python class (`ultimaterex/Swift-Qwen4-35B-A3B-W4A16-AutoRound` is
+one). The server cannot read those, so pass `--base DIR` with a checkpoint of the same model that has the file, for example mine. The
+converter checks that both have the same vocabulary and takes only the tokenizer files from there; without `--base` the plan stops and
+says so.
 
 A fast or quality conversion starts from the official checkpoint of the target (`--base`): unchanged tensors keep its
 calibrated bytes, and the MTP head, the n-gram table, the DFlash2 drafter, the tokenizer files and the side files come
@@ -167,6 +172,10 @@ q / k / v / o (trunk and MTP) are dequantized to BF16 and run as INT8, as in the
 expert, which such exports leave in 16 bits, is rounded to INT4 (RTN), because the engine runs it in 4 bits next to
 INT4 experts; PLE key / value stay BF16 (INT8 at load). An FP8 n-gram table is converted to per-row INT8 by
 `tools/convert_ngram_fp8.py` inside the same run. The plan lists all of this per tensor class.
+
+Some compressed-tensors exports store the MTP experts in groups of 32 or 64. The engine reads groups of 128, so these
+are rounded a second time, and the plan marks that row LOSSY. It touches MTP drafts only: the text stays the same, and
+the DFlash2 drafter does not read them. Routed experts in another group size than 128 are refused by name.
 
 Then serve the output like any checkpoint (`server/run.sh 8080 --model models/Qwen4-A-KF-my-lora`: the port first).
 `verify DIR` checks any directory against [the format page](formats.md); `--full` decodes every tensor.

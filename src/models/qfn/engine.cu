@@ -1,6 +1,7 @@
 // Qwen3.8-Flash-Next worker: loading of one card's slice and the decode forward (see engine.h).
 #include <cstdarg>
 #include "../../common/env.h"
+#include "../../common/vram_free.h"
 #include "../../common/idle_probe.cuh"  // [q35-idle] QE_IDLE_PROBE_SITE (empty unless QE_IDLE_PROBE)
 #include "../../common/qe_log.h"
 #include "../../common/drv_gate.h"

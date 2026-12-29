@@ -86,9 +86,10 @@ public:
     enum { GONE = -1, UNUSABLE = -2, NO_ROOM = -3 };              // NO_ROOM: no host memory, or the tower could not be read
     int submit(const std::vector<Image>& images);                 // job, UNUSABLE or NO_ROOM. Returns after the resize (CPU), before any
                                                                   // GPU work; the engine wakes its worker afterwards
-    int submit_cached(const std::vector<Key>& keys);              // job, or GONE if one of them is not in the cache (any more)
+    // absent: images that are not in the cache stay in the job without rows, count() 0: for a prompt whose K/V has their positions already
+    int submit_cached(const std::vector<Key>& keys, bool absent = false);   // job, or GONE if one of them is not in the cache (any more)
     int images(int job) const;                                    // of the job, -1: no such job
-    int count(int job, int image) const;                          // rows of the image
+    int count(int job, int image) const;                          // rows of the image; 0: absent
     bool done(int job) const;                                     // every row of the job is written (or it failed)
     bool failed(int job) const;                                   // its rows will never come; a later submit tries again
     int row(int job, int image) const;                            // cache row of the image's first row
@@ -100,7 +101,8 @@ public:
 
     // The weights before the first image (1.2 s of its wait), gently: one thread, a piece of 30 MB at a time, pinned piece by piece, and a piece begins only
     // while `quiet` was true at the last call (the server calls it some times a second: nobody asks for anything). An image that comes takes the rest
-    // with all threads. Only where the host has the memory to spare. True: nothing more to call for (read, failed, or not to be read ahead)
+    // with all threads. Only where the host has the memory to spare. True: nothing more to call for (read, failed, or not to be read ahead). With
+    // GLIMMER_TOWER_REST_S the same call gives them back after so long without an image (and says false: it wants to be asked on)
     bool read_ahead(bool quiet = true);
     // ---- the engine's worker
     bool busy() const;                                            // images wait for, or are in, GPU work

@@ -392,13 +392,19 @@ bool Engine::round(Gen& g) {
     }
     rc.round(n, (int)rows.size(), pos, (now_s() - t0) * 1e3);
     if (g.o.adapt && !(lk && lk->n)) dr.resize(dp.use);
+    e.promo_pass(n);
     return true;
 }
 
 void Engine::lookup(int seq, const int* toks, int n, bool on) {
+    const bool rest = !getenv("M5_LK_REST") || atoi(getenv("M5_LK_REST"));   // 0: the index of the copied drafts is made anew at every turn, as in 2.7.1 (1: kept between the turns of a conversation)
     Impl& e = *m;
     MCHECK(seq >= 0 && seq < e.cfg.seqs && n >= 0 && (toks || !n), "sequence %d, %d tokens", seq, n);
-    if (LkSeq* l = e.lks(seq)) *l = LkSeq{}, l->h.set(toks, n), l->on = on;
+    LkSeq* l = e.lks(seq);
+    if (!l) return;
+    e.lk_rest.on = rest;
+    if (n) e.lk_rest.begin(e.lk, seq, toks, n); else e.lk_rest.end(e.lk, seq);
+    l->on = on && n;
 }
 
 std::vector<int> Engine::generate(int seq, int gen, const SpecOpt& o, SpecStats* st) {

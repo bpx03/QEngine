@@ -760,6 +760,8 @@ public:
     void pp_io(const void* in, void* out, int par = 0);
     // PP x TP (FLASH_PAR=pptp): this rank's rows go to several ranks of the next stage (outs[0..nout), nout <= 4)
     void pp_io(const void* in, void* const* outs, int nout, int par);
+    // [pp-pieces] the next prefill_batch is a piece of a micro-batch: its hop rows begin at this row of the pp_io buffers
+    void pp_piece(int row) { pp_row0_ = row; }
     // mode A with shared expert views (before load): this stage worker holds no expert weights of its own. Its expert
     // table points at the TP worker tp[own]'s resident groups (the same card: L.groups / ndev / gmap indices shared), the
     // other groups are cold: the TP ranks' pinned host copies (their cold groups) and the other TP ranks' resident
@@ -898,6 +900,9 @@ public:
         return pfbn_;
     }
     mutable bool al_said_ = false;
+    // [pp-pieces] prefill_batch may take n rows ending at ctx_end (absolute) now: its own CHECK as a question. const and
+    // without pf_batch()'s log state: the stage threads ask
+    bool pf_fits(int n, long long ctx_end) const { return n <= pfbn_mid_ || al_room(ctx_end); }
     // [q4-d3-nan-rev M1] the regions packed from row 0 up to position pos (absolute) would leave the big-batch tails free
     // (kv_top_ not counted: the pool top after a compaction)
     bool al_room_below(long long pos) const { return al_arr_ && pf_big_on() && kv_bound_rows(pos) * NKV * kv_hb() <= al_off_; }
@@ -2568,6 +2573,18 @@ private:
     int idx_seg_smem() const;  // k_idx_local_seg1's dynamic shared memory (engine.cu)
     unsigned* icand_ = nullptr;  // [q35-idxseg] decode indexer segment candidates [MAXM][idx_seg_s_][IDX_TOPB]
     int isel_cap_ = 0;  // [q35-rev-m3] blocks of k_idx_select_seg resident at once on this card
+    // [q4-idx-exact] the indexer over the live length (kernels/attention_indexer_live.cuh)
+    bool idx_live_ = false;                                    // FLASH_IDX_LIVE, one rank or (scores only) TP ranks
+    struct IdxHist* ihist_ = nullptr;                          // k_idx_sel_h state [MAXM], zero between launches
+    unsigned* ihcnt_ = nullptr;                                // its counts [MAXM][kIhG]
+    static constexpr int kIhG = 32;                            // blocks of a row at most
+    int ih_g_[MAXM + 1] = {};                                  // blocks per row at m rows (0: the grid would not be resident)
+    int idx_nsm_ = 0;                                          // SMs of the card
+    bool bragged_ = false;                                     // the batched step's sequences have different row counts
+    void idx_live_init();
+    bool idx_score_live(const bf16* ikb, const float* iq, const int* pos0, int m, int lbmax, const int* kvb0);
+    bool idx_score_live_b(const bf16* ikb, const float* iq, const int* rp, const int* rb, const int* srow, int m, int nsg, int lbmax);
+    bool idx_sel_live(const int* pos0, int m, int lbmax, const Xchg& xc, const int* rp);
     int isel_cap256_ = 0;  // [q4-idx-tc-dec] the same at 256 threads per block (FLASH_IDX_SELSEG256)
     int idx_tcb_g_[2] = {0, 0};  // [q4-idx-tc-dec] grid of k_idx_score_tcb<1> / <2>: its resident blocks on this card
     int lbc_ = 0;  // indexer local blocks of one context (score / select row stride; [q35-rev-m1])
@@ -2729,6 +2746,7 @@ private:
     int pp_nxo_ = 0;
     bool pp_skip_out_ = false;               // PP x TP: no rank of the next stage reads this rank's rows
     int pp_par_ = 0;
+    int pp_row0_ = 0;                        // [pp-pieces] pp_piece
     bool pp_in_local_ = false;               // the input is this card's own receive buffer (P2P: no link leg here)
     bool pp_rx_want_ = false;
     std::vector<const Worker*> vtp_;  // shared expert views (set_views)

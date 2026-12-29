@@ -10,17 +10,43 @@ for them), and a conversation can be up to 1M tokens long.
 
 ## How it runs
 
-The model has 52 layers. 39 of them look at the last 2,048 tokens only, the other 13 at the whole conversation. Meta trained it
-for this format: weights in INT4, activations in INT8, and a 4-bit K/V cache in the 13 global layers. QEngine computes in the same
-format, so there is no fast mode and no original mode to choose from. It has an engine of its own (`src/models/glimmer`), one
-library for one, two or three cards.
+The model has 52 layers. 39 of them (the local layers) look at the last 2,048 tokens only, the other 13 (the global layers) at the
+whole conversation. It has an engine of its own (`src/models/glimmer`), one library for one, two or three cards.
+
+**Number formats.** Meta trained the INT4 model for this scheme: weights in INT4, the inputs of all linear layers in INT8, the K/V
+cache of the global layers in 4 bits and that of the local layers in BF16 or FP16. QEngine follows it except in the attention, where
+it rounds more:
+
+- **The K/V cache of the local layers is INT8,** not BF16 or FP16.
+- **The attention is computed in INT8, in all 52 layers.** Queries, keys and values are INT8 (the 4-bit K/V of the global layers is
+  widened to INT8 first), and the attention weights are rounded to 8 bits. Meta's scheme does not round these steps to 8 bits.
+
+No setting turns this off. To see what it costs, I computed the model outside the engine with one rounding at a time (5 short texts)
+and compared the squared error that each adds to the output of a layer. The INT8 attention, with the INT8 K/V, makes up about 1 % of
+the total. Nearly all the rest comes from Meta's own scheme, most of it from the INT8 inputs.
+
+BF16 is not exact either. On 3,072 tokens I computed the model three times outside the engine, with only the attention changed:
+
+| Attention | KLD against fp32 | Same top token | Mean negative log-likelihood |
+|---|---:|---:|---:|
+| fp32 | - | - | 2.1242 |
+| Q, K, V and the result rounded to BF16 | 0.0319 | 2,830 of 3,072 | 2.1285 |
+| INT8 in all layers, as the engine does it | 0.0343 | 2,816 of 3,072 | 2.1273 |
+
+So on this text the INT8 attention moves the model about as far as rounding to BF16 does.
 
 **Drafts.** The assistant proposes the next tokens in blocks of up to 15 and the model checks them all in one step. They never change
 the text: with and without the assistant you get the same tokens, greedy or sampled.
 
-**Quality.** On 3,072 tokens of text the engine gives the same mean log-likelihood as my CPU reference of the published weights (2.127
-against 2.127). The mean next-token KLD against the reference is 0.036, with the same most likely token at 807 of 864 places (9 texts). Both were
-measured on development builds. club-3090 8-pack, effort `xhigh`: 133 of 150.
+**Quality.** The mean next-token KLD is 0.036, with the same most likely token at 807 of 864 places (9 texts). The reference is Meta's
+scheme as published, with BF16 K/V in the local layers and everything Meta does not round in fp32, so the number includes the
+differences above. It is not zero for an exact computation either: on five of these texts, the same reference computed on the CPU and
+on a card differs from itself by 0.043, and the engine from the CPU reference by 0.033. This does not compare with the original BF16
+model; for that step Meta's model card gives an average accuracy loss of 2.0 %.
+
+On 3,072 tokens of another text the mean negative log-likelihood is 2.127 with the engine and 2.124 with a reference that has the
+local K/V and the attention in fp32. The engine's side of all this was measured on development builds. club-3090 8-pack, effort
+`xhigh`: 133 of 150.
 
 ## Model files
 
@@ -100,7 +126,8 @@ without P2P.
 - **Several conversations at once:** 16 by default, up to 32 with `QE_MAX_SEQS`. They share one pool of K/V pages, so a single
   conversation can use nearly all of it. Several prompts are read in the same step, and replies go on while a new prompt is read.
 - **Prefix reuse:** a conversation goes on from where it was, and a new one that begins like another (the same system prompt and tools)
-  starts from the shared part. Idle conversations have a copy in host RAM and come back from there when the cards needed the room.
+  starts from the shared part. The model's template writes the date into the system message; a conversation keeps the date of its first
+  request, so nothing is read again after midnight (`chat_template_kwargs.current_date` sets another one). Idle conversations have a copy in host RAM and come back from there when the cards needed the room.
 - **[Steering vectors](../advanced.md#activation-steering)** in `add` and `project` mode. QEngine includes none for this model.
 - **Memory for other programs:** when a game or another program takes card memory while the server runs, the pool gives way, and grows
   again when the memory is free.
@@ -123,7 +150,8 @@ If a card has too little free memory for everything, the start does without the 
 prompts. The log says so.
 
 **Idle conversations** may take up to 35 % of the RAM. `QE_KV_ARCHIVE_GB` sets another limit in GiB. The server gives this memory back when
-the machine runs low.
+the machine runs low. On Windows with less than 48 GB of RAM they are kept in ordinary RAM that Windows may page out, and on one card
+the token embedding (0.69 GB) is on the card instead of in pinned RAM ([windows.md](../windows.md#ram-and-the-pagefile)).
 
 ## Images
 
@@ -134,8 +162,10 @@ image, not only in the `vision` one. It takes card memory only while it computes
 - Time in the encoder on an RTX 3090: 65 ms for an image of 256 tokens, 144 ms for 736 and 0.90 s for 3,996. An image is computed
   on one card, so it takes as long with two or three.
 - The encoder's weights take 1.7 GB of host RAM. The server reads them after the start, once nobody has asked for anything for 10 seconds;
-  an image that comes earlier waits for them. A cache of up to 2 GB keeps encoded images, so an image that stays in the conversation is
-  encoded once.
+  an image that comes earlier waits for them. A cache of up to 2 GB keeps encoded images. An
+  image that stays in the conversation is encoded once, also when a long conversation (more than about 100 large images) has more of them
+  than the cache holds (an image given as a URL is then fetched and encoded again). On Windows with less than 64 GB of RAM the weights are read by the first image, and the cache is 1/32 of the RAM (at most
+  2 GB; `GLIMMER_IMAGE_CACHE_GB`).
 - Images work in user messages and in tool results.
 - `--vision 0` turns images and videos off.
 
@@ -171,10 +201,19 @@ The standard image and the `vision` image both run this model, with images and v
 
 ## Windows
 
-**Experimental: I have not run it on Windows myself.** Users have, on one RTX 4090 ([#200](https://github.com/bpx03/QEngine/issues/200)) and on two cards of different size
-([#201](https://github.com/bpx03/QEngine/issues/201)). The installer has the engine, and the panel downloads both parts of the
-model and sets up profiles for one, two and three cards. Cards on Windows have no GPU P2P, so several cards are slower there than on
-Linux. [More about Windows](../windows.md)
+**Experimental.** Tested on Windows 11 with three RTX 3090 cards: one, two and three cards, chat, tools and images; users have run it on one
+RTX 4090 ([#200](https://github.com/bpx03/QEngine/issues/200)) and on two cards of different size ([#201](https://github.com/bpx03/QEngine/issues/201)).
+The installer has the engine, and the panel downloads both parts of the model and sets up profiles for one, two and three cards.
+
+| club-3090, one conversation, RTX 3090, Windows | 1 card | 2 cards | 3 cards |
+|---|---:|---:|---:|
+| narrative / code (tok/s) | 158 / 303 | 215 / 365 | 263 / 477 |
+| prompt reading, 10K tokens (tok/s) | 3,967 | 6,758 | 9,850 |
+
+One card matches Linux. Cards on Windows have no GPU P2P, so several cards write 11 to 22 % slower than on Linux with P2P. Without P2P the
+window attention of small rounds (`k_winzero`) is on for two and three cards on Windows, as for one card (`GLIMMER_ZERO=0` turns it off).
+When the 3-card profile includes the card that drives the screen, the launcher sets `GLIMMER_KEEP_GB` so that 1.5 GB stay free on it.
+[More about Windows](../windows.md)
 
 ## Settings
 

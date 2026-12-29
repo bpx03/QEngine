@@ -65,6 +65,7 @@ def _key(x):
     return type(x).__name__, str(x)
 
 
+SEEN = 20_000  # of them, then all go: about 16 MB. The messages of the kept conversations carry their hash themselves (core/history.py)
 _seen = {}  # msg_hash: key of a message as it is -> its hash without white space
 
 
@@ -84,7 +85,7 @@ def _msg_hash(m):
     h = _seen.get(k)
     if h is None:
         b = json.dumps(d, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8", "surrogatepass")
-        if len(_seen) >= 200_000:
+        if len(_seen) >= SEEN:
             _seen.clear()
         h = _seen[k] = _h("".join(b.decode("utf-8", "surrogatepass").split()).encode("utf-8", "surrogatepass"))
     return h

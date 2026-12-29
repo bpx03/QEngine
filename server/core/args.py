@@ -170,8 +170,9 @@ def resolve_model_args(args):
         own = d.get("libs", {}).get(cards)   # Mistral 5 on one, two or four cards: a build of its own
         if d.get("libs") and not own and cards != 3:
             sys.exit(f"Mistral 5 Nano runs on 1 to 4 cards; --devices {args.devices} lists {cards} (QE_DEVICES, for example 0,1,2)")
-        if d.get("libs") and cards == 1 and os.name == "nt":   # (the one-card engine keeps its routed experts in host-located card memory, which the Windows driver does not offer)
-            sys.exit(f"Mistral 5 Nano on one card runs on Linux only in this release; on Windows give it two cards or more (--devices 0,1; QE_DEVICES)")
+        if d.get("libs") and cards == 1 and os.name == "nt":   # (the package has no such library: it needs card memory that lies in host RAM, which not every Windows driver offers; an own build is named with --engine-lib)
+            sys.exit(f"Mistral 5 Nano on one card: the Windows package has no library for it. Give it two cards or more (--devices 0,1; QE_DEVICES), or build one "
+                     f"(packaging/windows/build_engines.ps1 -MistralOneOnly) and name it with --engine-lib")
         lib = os.path.join(ROOT, own or d["lib"])
         if not os.path.exists(lib) and prof.family == "inkling":
             sys.exit(f"Inkling engine library not built: {lib} is missing (run OUT={os.path.normpath(os.path.dirname(lib))} "
@@ -433,6 +434,10 @@ def parse_args(argv=None):
     ap.add_argument("--preempt-min", type=int, default=8192,
                     help="only a prefill with at least this many tokens left is cut in on, and "
                          "at most once per this many tokens of its progress (27B; Flash-Next with --long-share 0)")
+    ap.add_argument("--cutin-images", type=int, default=None,
+                    help="1 = a request whose images are all in the caches (a text message behind an earlier screenshot) counts as "
+                         "text for --preempt-max and shared prefill batches; 0 = a request with an image anywhere in its "
+                         "conversation waits until no other prompt is being read (default 1 on every model with image input)")
     ap.add_argument("--long-share", type=float, default=None,
                     help="Flash-Next shared prefill batches: a request up to --preempt-max tokens joins the next batch "
                          "at once and the longest prompt in flight keeps this share of the batch rows (default 0.5 where "

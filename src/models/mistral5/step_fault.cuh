@@ -5,6 +5,33 @@ __global__ void k_fault_spin(int ms) { u64 a, b; asm volatile("mov.u64 %0, %glob
 __global__ void k_fault_copy(unsigned* d, const unsigned* s, u64 n) { for (u64 i = (u64)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (u64)gridDim.x * blockDim.x) d[i] = s[i]; }
 static void fault_nap(void* ms) { std::this_thread::sleep_for(std::chrono::milliseconds((long long)(intptr_t)ms)); }
 
+// M5_TEST_CACHED=1 (K/V in host RAM): the rows of a conversation's pages that lie in the row caches, all layers and cards, against their host rows. Behind the cards' work, before the turn writes anything
+void Engine::Impl::check_cached(const PageSet& p) {
+    sync_all();
+    long long n = 0, bad = 0;
+    for (int r = 0; r < NG; r++) {
+        Card& k = c[r];
+        k.use();
+        const u64 kb = k.kvb(), pr = k.pr();
+        std::vector<const Layer*> v;
+        for (const Layer& l : k.L) if (l.kc.map) v.push_back(&l);
+        if (cfg.mtp) v.push_back(&mt[r].L[0]);
+        for (const Layer* l : v) {
+            std::vector<char> d(l->kc.P * kb);
+            std::vector<unsigned long long> w(l->kc.P);
+            std::vector<int> map(pr);
+            CU(cudaMemcpy(d.data(), l->kc.d, d.size(), cudaMemcpyDeviceToHost));
+            CU(cudaMemcpy(w.data(), l->kc.w, w.size() * 8, cudaMemcpyDeviceToHost));
+            for (int i = 0; i < p.same; i++) {
+                const u64 row0 = p.kv[i] * (k.kpb / kb);     // (the layers of a page lie one after the other)
+                CU(cudaMemcpy(map.data(), l->kc.map + row0, pr * 4, cudaMemcpyDeviceToHost));
+                for (u64 j = 0; j < pr; j++) if (const int s = map[j]; s != -1) n++, bad += s < 0 || (unsigned)w[s] != (unsigned)(row0 + j) || memcmp(d.data() + s * kb, l->kc.host + (row0 + j) * kb, kb);
+            }
+        }
+    }
+    fprintf(stderr, "mistral5: test: %lld rows of %d kept pages lie in the row caches, %lld of them not as in host memory\n", n, p.same, bad);
+}
+
 // kind  late   every stream of every card in turn lags at each of its stages, with more than SHARE_N tokens every card at single stages: the state after the prompt
 //              and the head input of the last token must not change
 //       nan    broken values in the state must end the sequence with an error, and the next sequence must be clean

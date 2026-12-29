@@ -563,26 +563,28 @@ static int start_begin(void* p, const int* ids, int n, int k, unsigned long long
     pf.i = L;
     pf.hint = hint;
     // multimodal prompt: image rows into the image table (in the first gap the other image prompts in flight leave), device
-    // ids, positions; the slot's RoPE shift (0: text) and no chunk table of an earlier prompt
+    // ids, positions; the slot's RoPE shift (0: text) and no chunk table of an earlier prompt. [img-cutin] only the rows from L on
+    // are ever read: images in the reused part take no place (a table that grows waits for the prompts in the stage queues, mode B)
     if (img_cnt) {
         std::vector<std::pair<int, int>> used;
         for (auto& x : e->pfs)
             if (x.img_n) used.push_back({x.img0, x.img_n});
-        const int base = qe_img::first_gap(std::move(used), img_cnt);
-        if ((size_t)(base + img_cnt) > e->img_cap) {
+        const int old = qe_img::image_rows(ids, L, kImgToken), need = img_cnt - old;
+        const int base = need ? qe_img::first_gap(std::move(used), need) : 0;
+        if (need && (size_t)(base + need) > e->img_cap) {
             // (mode B: the micro-batches of other prompts in the stage queues read the old table until it is replaced)
             if (e->ppb)
                 for (auto& x : e->pfs) e->ppb_quiesce(x.slot, false);
-            qe_img::grow(e->img, e->img_cap, base + img_cnt, base, H, e->devs[0], [&](bf16* t) {
+            qe_img::grow(e->img, e->img_cap, base + need, base, H, e->devs[0], [&](bf16* t) {
                 e->job = [&](int r) { e->W[r]->set_image_table(t); };
                 e->run("acquire_slot");
             });
         }
-        memcpy(e->img + (size_t)base * H, img, (size_t)img_cnt * H * sizeof(bf16));
-        qe_img::dev_ids(ids, n, base, pf.dev);
+        if (need) memcpy(e->img + (size_t)base * H, (const bf16*)img + (size_t)old * H, (size_t)need * H * sizeof(bf16));
+        qe_img::dev_ids(ids, n, L, base, kImgToken, IMAGE_PAD, pf.dev);
         pf.r3.assign(rope3, rope3 + 3 * (size_t)n);
         pf.img0 = base;
-        pf.img_n = img_cnt;
+        pf.img_n = need;
     } else {
         delta = 0;
     }
@@ -864,8 +866,8 @@ int qe_prefill_more(void* p, int budget) { return qe_prefill_more_slot(p, -1, bu
 // end at its next checkpoint, as on its own; a long prompt takes whole PFM chunks of what is left. The mixer runs per
 // prompt, the MoE half once for all (each expert group read once per batch instead of once per prompt). Text prompts
 // only (image rows / a RoPE shift, constrained requests: their own batches). done[i] = 1: prompt i is complete
-// (qe_start_finish_slot next). Returns how many prompts got rows; 0 = no shared batch (fewer than 2 prompts fit, or
-// FLASH_PF_MULTI=0): the caller prefills them one by one.
+// (qe_start_finish_slot next). Returns how many prompts got rows; 0 = no shared batch (fewer than 2 prompts fit, the first one
+// is such a prompt, or FLASH_PF_MULTI=0): the caller prefills the first one alone.
 // 1: prefill passes are bound by copying the host-backed experts (the copies of one pass take longer than a base batch
 // computes: > ~8 GB per card at ~25 GB/s, 2 cards; 3 cards hold <= ~5 GB host-backed): the server then runs the large
 // batch whenever nothing decodes, also while requests wait (2 GPUs, 8 x 16K burst: +45 %; 3 GPUs: -2 % on average)
@@ -921,9 +923,16 @@ int qe_prefill_multi_caps(void* p, const int* slots, int nslots, int budget, int
     const int B = budget > w0.pf_batch_base() - PFM ? pf_batch_all(e->W) : w0.pf_batch_base();
     const int T = std::min(budget, B - PFM);  // nominal rows; a prompt that ends within B may take its tail too
     static const bool bound = qe_prefill_pass_bound(p) != 0;
+    std::vector<pfpick::In> in(nslots);  // (prefill_pick.h)
+    for (int i = 0; i < nslots; i++)
+        if (FE::Pf* pf = e->pf_of(slots[i])) {
+            in[i].i = pf->i;
+            in[i].n = pf->n;
+            in[i].alone = !pf->r3.empty() || pf->img_n || w0.rope_shift(pf->slot) || e->sl[pf->slot].con;
+        }
+    if (pfpick::own_pass(in)) return 0;  // [img-cutin]
     struct Pick { FE::Pf* pf; int idx, m; };
     std::vector<Pick> pk;
-    int used = 0;
     // FLASH_PF_MULTI_MIN: a piece of fewer rows is prefilled on its own, now, not in the shared batch. Alone a piece
     // below FLASH_PF_SP_MIN rows takes the plain trunk, inside a shared batch the sequence-parallel one, so it is computed
     // differently with and without company ([qfn-boot-det] M1). Default 0 (every piece may share a batch: a burst of 8
@@ -943,27 +952,15 @@ int qe_prefill_multi_caps(void* p, const int* slots, int nslots, int budget, int
         nsolo++;
         solo_rows += want;
     }
-    for (int i = 0; i < nslots && (int)pk.size() < Worker::PFSEG_MAX; i++) {
+    for (int i = 0; i < nslots; i++) {
         FE::Pf* pf = e->pf_of(slots[i]);
-        if (solo[i]) continue;
-        if (!pf || pf->i >= pf->n || !pf->r3.empty() || pf->img_n || w0.rope_shift(pf->slot) || e->sl[pf->slot].con) continue;
+        in[i].skip = solo[i] || !pf;
+        if (in[i].skip || in[i].alone || pf->i >= pf->n) continue;
         while (!pf->cks.empty() && pf->cks.front() <= pf->i) pf->cks.erase(pf->cks.begin());
-        int want = pf->n - pf->i;
-        if (!pf->cks.empty() && pf->cks.front() < pf->i + want) want = pf->cks.front() - pf->i;  // ends at the checkpoint
-        if (caps && caps[i] > 0) want = std::min(want, std::max(PFM, caps[i] / PFM * PFM));
-        const bool ends = pf->i + want >= pf->n;
-        int m;
-        if (used + want <= T || (ends && used + want <= B && want <= PFM + std::max(0, T - used))) m = want;
-        else m = std::min(want, (T - used) / PFM * PFM);  // a part of a long prompt: whole chunks
-        // a long prompt cut by the batch budget joins others only where passes are copy-bound (2 cards: packing saves
-        // a whole pass); elsewhere it runs alone on its graph-cached batch (a shared batch with a cut part has a new
-        // layout almost every time and runs eagerly: 3 GPUs 8 x 4K bursts -5..-9 %)
-        if (m < want && !pk.empty() && !bound) continue;
-        if (m <= 0) continue;
-        pk.push_back({pf, i, m});
-        used += m;
-        if (used >= T) break;
+        in[i].ck = pf->cks.empty() ? 0 : pf->cks.front();
+        in[i].cap = caps ? caps[i] : 0;
     }
+    for (auto& x : pfpick::pick(in, T, B, PFM, Worker::PFSEG_MAX, bound)) pk.push_back({e->pf_of(slots[x.idx]), x.idx, x.m});
     // the layout must suit the collectives (units of >= 3 x cards rows ...): drop prompts from the end until it does
     while (pk.size() >= 2) {
         std::vector<int> sn;

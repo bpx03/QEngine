@@ -11,6 +11,8 @@
 # Paths use forward slashes (llama-swap splits the command line like a shell) and are quoted (spaces).
 # GPU ids are in PCI bus order (CUDA_DEVICE_ORDER=PCI_BUS_ID, the nvidia-smi order). The card that drives a display
 # is left out unless the user opts in (qengine config -AllowDisplayCard); it then gets extra free VRAM.
+# QE_LOG_FILE: the model server's own log, beside llama-swap.log; QE_LOG_MB: its size, the server keeps 3 old files
+# (<profile>.log.1 to .3), so 64 MB a profile at most.
 # llama-swap stops a server with taskkill /F /T (the whole process tree): no python keeps a GPU.
 
 healthCheckTimeout: 600     # first start of a model: the files are read from disk
@@ -37,6 +39,8 @@ models:
       - "FLASH_MAX_SEQS={{SLOTS}}"
       - "HOME={{DATA}}"
       - "PYTHONUTF8=1"
+      - "QE_LOG_FILE={{DATA}}/logs/qe-q4-262k.log"
+      - "QE_LOG_MB=16"
       - "QE_EFFORT_BY_MODEL=qe-q4-low-262k=low,qe-q4-xhigh-262k=xhigh,qe-q4-off-262k=none"
       - "QE_SAMPLING_THINKING=temperature=0.6,top_p=0.95,top_k=20"
       - "QE_SAMPLING_NON_THINKING=temperature=0.7,top_p=0.8,top_k=20"
@@ -61,6 +65,8 @@ models:
       - "FLASH_MAX_SEQS={{SLOTS}}"
       - "HOME={{DATA}}"
       - "PYTHONUTF8=1"
+      - "QE_LOG_FILE={{DATA}}/logs/qe-q4-2c-768k.log"
+      - "QE_LOG_MB=16"
       - "QE_EFFORT_BY_MODEL=qe-q4-2c-low-768k=low,qe-q4-2c-xhigh-768k=xhigh,qe-q4-2c-off-768k=none"
       - "QE_SAMPLING_THINKING=temperature=0.6,top_p=0.95,top_k=20"
       - "QE_SAMPLING_NON_THINKING=temperature=0.7,top_p=0.8,top_k=20"
@@ -85,6 +91,8 @@ models:
       - "FLASH_MAX_SEQS={{SLOTS}}"
       - "HOME={{DATA}}"
       - "PYTHONUTF8=1"
+      - "QE_LOG_FILE={{DATA}}/logs/qe-q4-tp2-1m.log"
+      - "QE_LOG_MB=16"
       - "FLASH_PAR=tp"
       - "QE_EFFORT_BY_MODEL=qe-q4-tp2-low-1m=low,qe-q4-tp2-xhigh-1m=xhigh,qe-q4-tp2-off-1m=none"
       - "QE_SAMPLING_THINKING=temperature=0.6,top_p=0.95,top_k=20"
@@ -110,6 +118,8 @@ models:
       - "FLASH_MAX_SEQS={{SLOTS}}"
       - "HOME={{DATA}}"
       - "PYTHONUTF8=1"
+      - "QE_LOG_FILE={{DATA}}/logs/qe-q4-rep-262k.log"
+      - "QE_LOG_MB=16"
       - "QE_EFFORT_BY_MODEL=qe-q4-rep-low-262k=low,qe-q4-rep-xhigh-262k=xhigh,qe-q4-rep-off-262k=none"
       - "QE_SAMPLING_THINKING=temperature=0.6,top_p=0.95,top_k=20"
       - "QE_SAMPLING_NON_THINKING=temperature=0.7,top_p=0.8,top_k=20"
@@ -134,6 +144,8 @@ models:
       - "FLASH_MAX_SEQS={{SLOTS}}"
       - "HOME={{DATA}}"
       - "PYTHONUTF8=1"
+      - "QE_LOG_FILE={{DATA}}/logs/qe-fn-2c-262k.log"
+      - "QE_LOG_MB=16"
       - "QE_EFFORT_BY_MODEL=qe-fn-2c-low-262k=low,qe-fn-2c-xhigh-262k=xhigh,qe-fn-2c-off-262k=none"
       - "FLASH_PFB_BIG=10240"
     concurrencyLimit: 16
@@ -155,6 +167,8 @@ models:
       - "FLASH_MAX_SEQS={{SLOTS}}"
       - "HOME={{DATA}}"
       - "PYTHONUTF8=1"
+      - "QE_LOG_FILE={{DATA}}/logs/qe-fn-3c-262k.log"
+      - "QE_LOG_MB=16"
       - "QE_EFFORT_BY_MODEL=qe-fn-3c-low-262k=low,qe-fn-3c-xhigh-262k=xhigh,qe-fn-3c-off-262k=none"
     concurrencyLimit: 16
     filters:
@@ -175,6 +189,8 @@ models:
       - "QE_DRAFTER=dflash2"
       - "HOME={{DATA}}"
       - "PYTHONUTF8=1"
+      - "QE_LOG_FILE={{DATA}}/logs/qe-27b-120k.log"
+      - "QE_LOG_MB=16"
       - "QE_EFFORT_BY_MODEL=qe-27b-low-120k=low,qe-27b-xhigh-120k=xhigh,qe-27b-off-120k=none"
     concurrencyLimit: 8
     filters:
@@ -194,6 +210,8 @@ models:
       - "QE_MAX_SEQS={{SLOTS}}"
       - "HOME={{DATA}}"
       - "PYTHONUTF8=1"
+      - "QE_LOG_FILE={{DATA}}/logs/qe-27b-2c-262k.log"
+      - "QE_LOG_MB=16"
       - "QE_EFFORT_BY_MODEL=qe-27b-2c-low-262k=low,qe-27b-2c-xhigh-262k=xhigh,qe-27b-2c-off-262k=none"
     concurrencyLimit: 16
     filters:
@@ -214,6 +232,8 @@ models:
       - "QE_MAX_SEQS={{SLOTS}}"
       - "HOME={{DATA}}"
       - "PYTHONUTF8=1"
+      - "QE_LOG_FILE={{DATA}}/logs/qe-27b-3c-262k.log"
+      - "QE_LOG_MB=16"
       - "QE_EFFORT_BY_MODEL=qe-27b-3c-low-262k=low,qe-27b-3c-xhigh-262k=xhigh,qe-27b-3c-off-262k=none"
     concurrencyLimit: 16
     filters:
@@ -233,6 +253,8 @@ models:
       - "M5_SLOTS={{SLOTS}}"
       - "HOME={{DATA}}"
       - "PYTHONUTF8=1"
+      - "QE_LOG_FILE={{DATA}}/logs/qe-m5-2c-262k.log"
+      - "QE_LOG_MB=16"
       - "QE_EFFORT_BY_MODEL=qe-m5-2c-low-262k=low,qe-m5-2c-xhigh-262k=max,qe-m5-2c-off-262k=low"
     concurrencyLimit: 32
     filters:
@@ -253,6 +275,8 @@ models:
       - "M5_SLOTS={{SLOTS}}"
       - "HOME={{DATA}}"
       - "PYTHONUTF8=1"
+      - "QE_LOG_FILE={{DATA}}/logs/qe-m5-3c-262k.log"
+      - "QE_LOG_MB=16"
       - "QE_EFFORT_BY_MODEL=qe-m5-3c-low-262k=low,qe-m5-3c-xhigh-262k=max,qe-m5-3c-off-262k=low"
     concurrencyLimit: 32
     filters:
@@ -274,6 +298,8 @@ models:
       - "M5_SLOTS={{SLOTS}}"
       - "HOME={{DATA}}"
       - "PYTHONUTF8=1"
+      - "QE_LOG_FILE={{DATA}}/logs/qe-m5-4c-262k.log"
+      - "QE_LOG_MB=16"
       - "QE_EFFORT_BY_MODEL=qe-m5-4c-low-262k=low,qe-m5-4c-xhigh-262k=max,qe-m5-4c-off-262k=low"
     concurrencyLimit: 32
     filters:
@@ -295,6 +321,8 @@ models:
       - "M5_SLOTS={{SLOTS}}"
       - "HOME={{DATA}}"
       - "PYTHONUTF8=1"
+      - "QE_LOG_FILE={{DATA}}/logs/qe-m5-3c-1m.log"
+      - "QE_LOG_MB=16"
       - "QE_EFFORT_BY_MODEL=qe-m5-3c-low-1m=low,qe-m5-3c-xhigh-1m=max,qe-m5-3c-off-1m=low"
     concurrencyLimit: 32
     filters:
@@ -314,6 +342,8 @@ models:
       - "GLIMMER_SLOTS={{SLOTS}}"
       - "HOME={{DATA}}"
       - "PYTHONUTF8=1"
+      - "QE_LOG_FILE={{DATA}}/logs/qe-gl-262k.log"
+      - "QE_LOG_MB=16"
       - "QE_EFFORT_BY_MODEL=qe-gl-low-262k=low,qe-gl-xhigh-262k=xhigh,qe-gl-off-262k=low"
     concurrencyLimit: 32
     filters:
@@ -333,6 +363,8 @@ models:
       - "GLIMMER_SLOTS={{SLOTS}}"
       - "HOME={{DATA}}"
       - "PYTHONUTF8=1"
+      - "QE_LOG_FILE={{DATA}}/logs/qe-gl-2c-262k.log"
+      - "QE_LOG_MB=16"
       - "QE_EFFORT_BY_MODEL=qe-gl-2c-low-262k=low,qe-gl-2c-xhigh-262k=xhigh,qe-gl-2c-off-262k=low"
     concurrencyLimit: 32
     filters:
@@ -352,7 +384,10 @@ models:
       - "GLIMMER_SLOTS={{SLOTS}}"
       - "HOME={{DATA}}"
       - "PYTHONUTF8=1"
+      - "QE_LOG_FILE={{DATA}}/logs/qe-gl-3c-262k.log"
+      - "QE_LOG_MB=16"
       - "QE_EFFORT_BY_MODEL=qe-gl-3c-low-262k=low,qe-gl-3c-xhigh-262k=xhigh,qe-gl-3c-off-262k=low"
+      - "GLIMMER_KEEP_GB={{GL_3C_KEEP}}"
     concurrencyLimit: 32
     filters:
       stripParams: "${QE_STRIP}"

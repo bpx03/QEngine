@@ -8,6 +8,7 @@ import sys
 import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server"))
+import agents  # noqa: E402
 from agents import Tracker  # noqa: E402
 import app  # noqa: E402  (anthropic_to_messages, agent_label)
 
@@ -226,6 +227,14 @@ tr = Tracker(override="", max_convs=8)
 for i in range(200):
     tr.observe([{"role": "system", "content": "rag"}, {"role": "user", "content": f"question {i}"}], [], None, affinity=5)
 check("groups bounded", len(tr.sessions["a:5"].groups) <= 9, True)
+
+print("the hashes of messages: 25,000 other ones, then the first again")
+one = [{"role": "user", "content": "the first"}]
+h = agents.chain(one)
+for i in range(25_000):
+    agents.msg_hash({"role": "user", "content": f"message {i}"})
+check("at most 20,000 are kept", len(agents._seen) <= 20_000, True)
+check("one that is no longer known has the same hash", agents.chain(one) == h, True)
 
 print("FAIL: " + ", ".join(FAILS) if FAILS else "all passed")
 sys.exit(1 if FAILS else 0)

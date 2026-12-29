@@ -4,7 +4,8 @@
 // - Lists, for a long history, where a score matrix was most of the time and of the scratch memory:
 //     k_pf_kvx      a sample of the index rows, runs of 16, to fp16 (attention_prefill.cuh)
 //     k_pf_score<1> its scores in bf16
-//     k_pf_cut      per token a cutoff with about SF_AIM rows above it
+//     k_pf_cut      per token a cutoff with about SF_AIM rows above it, fewer by an eighth of the lane's rows that it sees: the sample is from before the lane, and a quarter to a half of the own rows are
+//                   above the cutoff, too. Without that 0.2 to 2 % of the tokens had longer lists than SF_CAP, nearly all late in a lane of 4,096 [m5-pf-aim]
 //     k_pf_score<2> over all rows, a window of index rows after the other: rows above the cutoff go to the token's list, the smallest score to a counter
 //     k_pf_pick     the top rows out of the list, packed
 //     k_pf_rest     the tokens whose list did not hold them for sure, out of all their scores
@@ -275,7 +276,7 @@ __global__ void __launch_bounds__(256) k_pf_selunpack(const char* in, int r0, in
         if (r < (unsigned)words * 32u) atomicOr(m + (r >> 5), 1u << (r & 31));
     }
 }
-__global__ void __launch_bounds__(256) k_pf_cut(const bf16* sc, int ns, int aim, int nc, const PfCand c) {   // a block per token; sc [token][ns]; nc: counters at c.nf
+__global__ void __launch_bounds__(256) k_pf_cut(const bf16* sc, int ns, float aim0, float less, int nc, const PfCand c) {   // a block per token; sc [token][ns]; token q: aim0 - less q rows of the sample; nc: counters at c.nf
     __shared__ unsigned hist[256];
     __shared__ float mx[8], mn[8];
     const int q = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -294,6 +295,7 @@ __global__ void __launch_bounds__(256) k_pf_cut(const bf16* sc, int ns, int aim,
     __syncthreads();
     if (t) return;
     int k = 255;
+    const int aim = (int)(aim0 - less * q);
     for (int n = hist[255]; n < aim && k > 0; n += hist[--k]) {}
     c.cut[q] = f > 0.f ? b + k / f : -1e30f, c.cnt[q] = 0, c.mn[q] = ~0u;   // any value is right, a good one is fast
 }

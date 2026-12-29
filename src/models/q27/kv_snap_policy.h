@@ -42,3 +42,13 @@ size_t snap_victim(const S& snaps, int kind, int reserve0, V value) {
     }
     return best == total ? 0 : best;
 }
+
+// Where the prompt-end state of a prompt of n tokens is saved whose first `from` were in the caches: n - 1, or 0 for "at n"
+// (start_finish). A state at n serves only a prompt that goes on after all n tokens; the identical prompt, and the next turn of
+// a chat whose template writes the last token of the reply's header differently, part from it at n - 1. The last token then has a
+// pass of its own (about a decode step), so only from `cut` (QE_END_CUT) tokens to be read, or when a new image is among them:
+// without the state the next turn reads the image again and, for the server, is a request with a new image, which waits for
+// another conversation's long prompt ([img-cutin-q27]).
+inline int snap_end_cut(int n, int from, int cut, bool new_image) {
+    return cut > 0 && n - 1 > from && (n - from >= cut || new_image) ? n - 1 : 0;
+}

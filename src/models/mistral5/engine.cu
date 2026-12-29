@@ -1,12 +1,14 @@
 // Mistral 5 Nano engine: the single device TU. Pieces are included in a fixed order inside namespace m5; they are not
 // standalone headers. See AGENTS.md.
 #include "engine.h"
+#include "../../common/vram_free.h"
 #include "step_plan.h"
 #include "sample_rule.h"
 #include "sample_pick.h"
 #include "kv_split.h"
 #include "kv_plan.h"
 #include "moe_heat.h"
+#include "moe_promote.h"
 #include "moe_cold.h"
 #include "moe_place.h"
 #include "memory_one.h"
@@ -119,6 +121,7 @@ static void par(int n, const std::function<void(int)>& f) {
 #include "step_mtp.cuh"
 #include "step_batch.cuh"
 #include "prefill.cuh"
+#include "moe_promote.cuh"
 #include "prefill_stage.cuh"
 #include "prefill_lane.cuh"
 #include "step_uneven.cuh"

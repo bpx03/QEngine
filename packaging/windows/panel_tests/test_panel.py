@@ -25,6 +25,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PANEL = os.path.join(HERE, "..", "payload", "panel", "qengine_panel.py")
 PROBES = os.path.join(HERE, "probes")
 TINY = "hf-internal-testing/tiny-random-gpt2"     # public, about 12.5 MB in 9 files
+# the files of static/vendor/katex, one after another: compared with katex-0.19.4.tgz of the npm registry (sha512 A6BFAST8DIJs...) on 2026-12-29
+KATEX = "e35be33911cecf37df11a28c3b957d4362165efcaf621938bc171b5e21b6daf4"
 results = []
 
 
@@ -203,15 +205,66 @@ def _pair(gb, display=(False, False), names=("NVIDIA GeForce RTX 3090", "NVIDIA 
             "drives": []}
 
 
+def server_logs(work):
+    """Where the panel finds the model server's own logs: the data folder's logs, and the place of 2.7.1 and before."""
+    from qepanel import control            # noqa: E402
+    keep = {k: os.environ.get(k) for k in ("HOME", "USERPROFILE", "QE_PANEL_DATA")}
+    home = os.path.join(work, "U\u017cytkownik \u0141ukasz")
+    data = os.path.join(home, "AppData", "Local", "QEngine")
+    os.environ.update(HOME=home, USERPROFILE=home, QE_PANEL_DATA=data)
+    try:
+        now, old = os.path.join(data, "logs"), os.path.join(home, ".cache", "qengine", "logs")
+        os.makedirs(now)
+        os.makedirs(old)
+        t = time.time() - 100
+        for i, p in enumerate((os.path.join(old, "qe-old.log"), os.path.join(now, "qe-new.log"), os.path.join(now, "qe-new.log.1"),
+                               os.path.join(now, "llama-swap.log"), os.path.join(now, "panel.log"), os.path.join(now, "panel-server.log"))):
+            open(p, "w").write("text of %s\n" % os.path.basename(p))
+            os.utime(p, (t + i, t + i))
+        got = [os.path.basename(p) for p in control._server_log_files()]
+        check(got == ["qe-new.log", "qe-old.log"], "server logs: the new place and the old one, newest first, not llama-swap's or the panel's (%s)" % got)
+        lg = control.logs({"listen": "127.0.0.1:%d" % free_port()})
+        check(lg.get("serverLog") == os.path.join(now, "qe-new.log") and any("text of qe-new.log" in x["text"] for x in lg["parts"]),
+              "Show logs: the server log beside llama-swap's is shown and named (%s)" % lg.get("serverLog"))
+        os.utime(os.path.join(old, "qe-old.log"))      # (a config.user.yaml without QE_LOG_FILE: still written there)
+        lg = control.logs({"listen": "127.0.0.1:%d" % free_port()})
+        check(lg.get("serverLog") == os.path.join(old, "qe-old.log"), "Show logs: the old place when the last server wrote there")
+    finally:
+        for k, v in keep.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+
 def test_units(work):
     print("== panel rules in-process: nvidia-smi header, card order, 2-card Qwen4 on smaller cards")
     os.environ["QE_PANEL_DATA"], os.environ["QE_PANEL_NO_REGISTRY"] = os.path.join(work, "data-units"), "1"
     os.environ.pop("QE_PANEL_PROBE", None)
     sys.path.insert(0, os.path.dirname(PANEL))
     from qepanel import catalog as cat, hw     # noqa: E402
+    server_logs(work)
     for name, line, want in SMI_HEADERS:
         got = hw.cuda_from_header("\n".join(["Thu Dec 10 15:53:22 2026", SEP, line, SEP]))
         check(got == want, "[#114] nvidia-smi header %s -> CUDA %s (got %s)" % (name, want, got))
+    # display_active says Disabled on every card while the monitor sleeps (driver 610.88): then display_attached decides, and only then
+    buses = ["00000000:41:00.0", "00000000:81:00.0", "00000000:82:00.0"]
+    for name, active, attached, want in (("the monitor sleeps", "00", "01", "01"), ("a cable in a second card that shows nothing", "10", "11", "10"),
+                                         ("three cards, a cable in the second", "100", "110", "100"), ("one card with its monitor", "1", "1", "1"),
+                                         ("one card, the monitor sleeps", "0", "1", "1"), ("one card without a cable", "0", "0", "0"),
+                                         ("the driver does not know the field", "00", None, "00"), ("the same, a monitor in use", "01", None, "01")):
+        rows = "\n".join("%s, NVIDIA GeForce RTX 3090, 24576, %s, 610.88, 8.6" % (b, "Enabled" if x == "1" else "Disabled") for b, x in zip(buses, active))
+        attached = attached and "\n".join("%s, %s" % (b, "Yes" if x == "1" else "No") for b, x in zip(buses, attached))
+        want = [x == "1" for x in want]
+
+        def fake_run(args, timeout=15, attached=attached, rows=rows):
+            q = " ".join(args)
+            if "display_attached" in q:
+                return (0, attached) if attached is not None else (2, "")
+            return (0, rows) if "--query-gpu" in q else (0, "")
+        real, hw._run = hw._run, fake_run
+        try:
+            got = [g["display"] for g in hw._nvidia("nvidia-smi")["gpus"]]
+        finally:
+            hw._run = real
+        check(got == want, "display card, %s: %s" % (name, got))
     catalog = cat.load_catalog()
     mdir = os.path.join(work, "models-units")
 
@@ -395,9 +448,21 @@ def test_pages(py, work):
     check(p.start({"modelsDir": os.path.join(work, "models-pages")}), "panel starts")
     try:
         for path, needle in (("/", b"<title>QEngine</title>"), ("/app.js", b"pageChat"), ("/md.js", b"QEMarkdown"),
-                             ("/app.css", b".chat"), ("/icon.svg", b"<svg")):
+                             ("/app.css", b".chat"), ("/icon.svg", b"<svg"),
+                             ("/vendor/katex/katex.min.js", b"renderToString"),
+                             ("/vendor/katex/katex.min.css", b".katex")):
             code, b = req(p.port, path, raw=True)
             check(code == 200 and needle in b, "GET %s" % path)
+        with urllib.request.urlopen("http://127.0.0.1:%d/vendor/katex/fonts/KaTeX_Main-Regular.woff2" % p.port,
+                                    timeout=30) as resp:
+            check(resp.status == 200 and resp.headers.get("Content-Type") == "font/woff2" and len(resp.read()) > 1000,
+                  "GET /vendor/katex/fonts/KaTeX_Main-Regular.woff2 (font/woff2)")
+        h = hashlib.sha256()
+        for d, dirs, files in os.walk(os.path.join(os.path.dirname(PANEL), "static", "vendor", "katex")):
+            dirs.sort()
+            for f in sorted(files):
+                h.update(open(os.path.join(d, f), "rb").read())
+        check(h.hexdigest() == KATEX, "the bundled KaTeX is the npm package katex 0.19.4, byte for byte (%s)" % h.hexdigest()[:12])
         for path in ("/api/ping", "/api/system", "/api/models", "/api/server", "/api/server/logs", "/api/chat/models",
                      "/api/connect", "/api/updates", "/api/settings"):
             code, j = req(p.port, path)

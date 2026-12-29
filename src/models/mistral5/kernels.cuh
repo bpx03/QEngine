@@ -50,6 +50,7 @@ constexpr int RREC = 16 * ARW;                           // floats of one row's 
 #include "kernels/step_gemv.cuh"
 #include "kernels/moe_keep.cuh"
 #include "kernels/moe_tab.cuh"
+#include "kernels/moe_promote.cuh"
 #include "kernels/step_gemv_tc.cuh"
 #include "kernels/step_gemv_col.cuh"
 static_assert(Col<F8, 2, 6>::parts_of(EPC) <= NPS && Col<F8, 4, 8>::parts_of(DFR / 32) <= NPS, "psh holds NPS partial sums a row: the all-reduce adds no more, and part NPS would be the next row's");

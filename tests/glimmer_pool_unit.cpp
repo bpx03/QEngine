@@ -592,6 +592,34 @@ static void drafts() {
     CHECK(deep > 1000);
 }
 
+// The drafter's pass: its blocks fit 64 rows, its attention plan the tables, for all cards and shares of the eight K/V heads; every conversation is in one pass up to twelve when they are packed
+static void passes() {
+    using namespace gl;
+    for (int pack : {0, 1}) for (int n = 1; n <= 32; n++) {
+        const int B = block_rows(n, pack), most = PASS_ROWS / B;
+        CHECK(B >= 5 && B <= DRAFTS + 1 && (n + most - 1) / most == (n <= 8 || (pack && n <= 12) ? 1 : (n + 7) / 8));
+        if (!pack && n > 5) CHECK(B == 8);
+        for (int sms : {48, 60, 82, 128, 170}) for (int nk : {8, 4, 3, 2}) for (int pos : {1, 700, 2047, 5000, 150001}) {
+            const int blocks = std::min(n, most);
+            std::vector<AttRun> v;
+            for (int i = 0; i < blocks; i++) v.push_back({0, 0, pos + 37 * i, B, true});
+            const AttPlan p = att_plan(v, {4 * nk, nk, 4}, sms, false, nk == 8, MAX_PARTS);
+            CHECK((int)p.seg.size() <= segs_of(64, sms) && (int)p.split.size() <= 2 * pass_table(blocks) && p.parts <= MAX_PARTS);
+            int rows = 0;                                     // of the split units; one card splits all: every query row of the pass is there once
+            for (const AttSplit& s : p.split) rows += s.nrow;
+            CHECK(nk == 8 ? rows == blocks * B * 4 * nk : rows <= blocks * B * 4 * nk);
+        }
+    }
+    // without the switch the buffers and the prices are those of before it, to the last bit
+    CHECK(draft_pack || (pass_blocks == 8 && pass_table(pass_blocks) == 64));
+    const int was = draft_pack;
+    for (int on : {0, 1}) for (const StepPrice& p : STEP_PRICE) for (int n = 1; n <= 32; n++) for (int r = 1; r <= 64; r++) {
+        draft_pack = on;
+        const double v = p.verify[std::min(16, (r + 3) / 4)], two = v + n / 8 * p.draft[8] + p.draft[n % 8] + p.depth * r * 41.3;
+        CHECK(on && n >= 9 && n <= 12 ? step_ms(r, n, 41.3, p) < two : step_ms(r, n, 41.3, p) == two);
+    }
+    draft_pack = was;
+}
 // The memory of a pool: the card without global pages has the window rings of every slot (review 3: rounded down to chunks the last of 16 slots had none)
 static void memory() {
     const uint64_t page = gl::PAGE_B, chunk = 64u << 20;
@@ -607,7 +635,7 @@ static void memory() {
 }
 
 int main() {
-    pool(), stretches(), copies(), trees(), front_chunks(), cards(), drafts(), memory(), segments();
+    pool(), stretches(), copies(), trees(), front_chunks(), cards(), drafts(), passes(), memory(), segments();
     gl::att_set.shared = false, trees(), gl::att_set = {};    // GLIMMER_SHARED_KEYS=0
     const std::vector<std::vector<gl::AttRun>> steps = {
         {{0, 0, 5000, 16}}, {{0, 0, 0, 1}}, {{0, 0, 200000, 16}, {1, 1, 90000, 9}, {2, 2, 37, 3}}, {{0, 0, 60000, 600}}, {{0, 0, 81900, 2048}},

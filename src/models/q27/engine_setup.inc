@@ -172,7 +172,7 @@ Engine::Engine(const std::string& model_dir, const std::vector<int>& devices, in
     if (const char* e = env_str("QE_SPEC_COST")) sscanf(e, "%lf,%lf", &cost0_, &cost1_);
     // checkpoint spacing of a prompt's prefill (state saved every QE_CKPT tokens, multiple of 256)
     if (env_set("QE_CKPT")) ckpt_every_ = std::max(256, env_int("QE_CKPT", ckpt_every_) / 256 * 256);
-    // prompt-end state one token before the end when at least QE_END_CUT tokens are prefilled
+    // prompt-end state one token before the end when at least QE_END_CUT tokens or a new image are prefilled
     // (an identical prompt then reuses n-1 instead of falling back to a checkpoint); 0 = off
     if (env_set("QE_END_CUT")) end_cut_ = std::max(0, env_int("QE_END_CUT", end_cut_));
     // tail checkpoints: in the last QE_TAIL_CKPT tokens of a prompt, a checkpoint at chunk

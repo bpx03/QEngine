@@ -27,11 +27,5 @@ inline bool grow(bf16*& tab, size_t& cap, size_t need, size_t keep, size_t width
     cap = c;
     return true;
 }
-// the device ids of a prompt whose image rows start at table row `base`: image positions (>= kImgToken) in their order
-inline void dev_ids(const int* ids, int n, int base, std::vector<int>& out) {
-    out.assign(ids, ids + n);
-    for (int i = 0, j = 0; i < n; i++)
-        if (ids[i] >= kImgToken) out[i] = kImgToken + base + j++;
-}
 
 }  // namespace qe_img

@@ -7,9 +7,11 @@
 // host budget FLASH_PREFIX_GB: a full archive never makes the next agent of a known kind prefill its system prompt
 // again (27B QE_PREFIX_GB). Built as libqflash.so.
 #include "../../common/env.h"
+#include "../../common/vram_free.h"
 #include "../../common/qe_log.h"
 #include "../../common/drv_gate.h"
 #include "../../common/img_table.h"
+#include "prefill_pick.h"
 #include "tier_disk.h"
 #include "prefill_ngram.h"
 #include "../../common/kv_order.h"

@@ -72,7 +72,7 @@ How many cards each model runs on:
 | GLM-5.3-Flash | 3 × 24 GB plus about 192 GB of host RAM | tensor parallel |
 | gpt-oss-120B | 3 × 24 GB; compute capability 8.6 (8.9 runs, untested) | all in VRAM |
 | Inkling-2-Mini | 1 × 24 GB, or 2 with GPU P2P; compute capability 8.6 only | all in VRAM |
-| Mistral 5 Nano | 3 × 24 GB, or 2 with the [two-card build](models/mistral-5-nano.md#two-cards) (part of the experts in host RAM), or 4 × 16 GB and more with the [four-card build](models/mistral-5-nano.md#four-cards) (experimental); RTX 3000, 4000 and 5000 series (I test on RTX 3090 only) | tensor parallel, all in VRAM (K/V optionally in host RAM) |
+| Mistral 5 Nano | 3 × 24 GB, or 2 with the [two-card build](models/mistral-5-nano.md#two-cards) (part of the experts and, since 2.7.2, the K/V cache in host RAM; 48 GB of RAM or more recommended), or 4 × 16 GB and more with the [four-card build](models/mistral-5-nano.md#four-cards) (experimental); RTX 3000, 4000 and 5000 series (I test on RTX 3090 only) | tensor parallel, all in VRAM (K/V optionally in host RAM) |
 | Mistral 5 Nano | 1 × 24 GB plus 64 GB of host RAM or more, Linux only, with the [one-card build](models/mistral-5-nano.md#one-card); 12 and 16 GB cards calculated, never run | part of the experts and the K/V cache in host RAM; the processor computes some of the experts |
 | Muse Glimmer 1.5 | 1 × 24 GB, or 2 or 3 from 16 GB; RTX 3000, 4000 and 5000 series (I test on RTX 3090 only) | all in VRAM; the cards share every layer, with or without P2P |
 

@@ -56,7 +56,7 @@ void Engine::Impl::xtab_load(Stager& sg, const Ckpt& ck, int r, const std::vecto
         // M5_COLD_KEEP_GB set: that many GiB and the reserve instead, as two cards keep them
         OneAsk ask;
         ask.ctx = cfg.ctx, ask.seqs = cfg.seqs, ask.rows = cfg.rows, ask.chunk = cfg.chunk, ask.cache = cfg.kv_cache, ask.ram = cfg.kv_ram, ask.gdp8 = cfg.gdp8, ask.mtp = mtp, ask.spare = pool_spare(r), ask.shared = cfg.pool;
-        const char* kg = env_str("M5_COLD_KEEP_GB");
+        const char* kg = env_str("M5_COLD_KEEP_GB");           // GiB a card keeps free after the experts; unset: one card what the context needs, two cards what context and pool need (about 2), or 4 with M5_KV or M5_COLD set
         const double keep = kg && *kg ? atof(kg) * GIBF + pool_spare(r) * GIBF : one_after(ask) * GIBF, fixed = (low ? (double)nl * NEXP * (Er + LAT) : 0.) + (double)own_room(r) + 2. * XPACK * PB + (4 << 20);
         int slots = (int)std::clamp(((double)fr - keep - fixed) / (double)PB, 0., (double)n) & ~1;   // pairs: an expert's w1 and w2 side by side
         fprintf(stderr, "mistral5: one card: %.2f GiB free behind the other tensors; %.2f GiB are kept for what follows (context %d, %d conversations%s, K/V rows %s, steps of %d rows, prompt chunks of %d, %.2f GiB reserve): %d slots for halves of routed experts\n",

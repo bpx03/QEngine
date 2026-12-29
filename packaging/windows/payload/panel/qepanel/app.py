@@ -478,6 +478,12 @@ class Handler(BaseHTTPRequestHandler):
         if not os.path.isfile(f):
             return self._send(404, {"error": "not found"})
         ctype = mimetypes.guess_type(f)[0] or "application/octet-stream"
+        if f.endswith(".woff2"):
+            ctype = "font/woff2"
+        elif f.endswith(".woff"):
+            ctype = "font/woff"
+        elif f.endswith(".ttf"):
+            ctype = "font/ttf"
         if ctype.startswith("text/") or ctype in ("application/javascript",):
             ctype += "; charset=utf-8"
         if f.endswith(".js"):

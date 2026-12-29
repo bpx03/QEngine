@@ -350,11 +350,15 @@ def http():
     call = '[THINK]Need it.\n[/THINK]Looking. [TOOL_CALLS]get_weather[ARGS]{"city": "Łódź"}</s>'
     replies = [call, call, call, call, "[THINK]Short.[/THINK]\nWarsaw.\n</s>", "[THINK]Short. STOP[/THINK]Warsaw STOP there</s>",
                call, "[THINK]a[/THINK]Hi</s>"]
+    broken = '[THINK]a[/THINK]Looking. [TOOL_CALLS]get_weather[ARGS]{"city": "a" b"}</s>'  # (no JSON, ended by the model)
+    good = '[TOOL_CALLS]get_weather[ARGS]{"city": "Łódź"}</s>'
+    alone = broken.replace("Looking. ", "")  # (nothing but that call)
     # the last reply but one in other pieces than the tokenizer's: every character on its own
     odd = [t for p in ("[THINK]", "Need it.\n", "[/THINK]", "Looking. ", "[TOOL_CALLS]", "get_weather", "[ARGS]", '{"city": "Łódź", "days": 3}', "</s>")
            for t in (enc(p) if p[0] in "[<" else [t for c in p for t in enc(c)])]
     with open(script, "w") as f:
-        f.writelines(",".join(map(str, x)) + "\n" for x in [enc(s) for s in replies] + [odd, enc("[THINK]a[/THINK]Hi</s>")])
+        f.writelines(",".join(map(str, x)) + "\n" for x in [enc(s) for s in replies] + [odd, enc("[THINK]a[/THINK]Hi</s>")] + [enc(broken)] * 2
+                     + [enc(s) for s in (alone, call) + (alone,) * 6 + (alone[:-4] + good, )])
     os.environ.update(QE_MOCK_SCRIPT=script, QE_MOCK_LOG=log, QE_MOCK_MASK="2")
     args = app.parse_args(["--model", MODEL, "--engine-lib", so, "--metrics-port", "0", "--max-ctx", "16384", "--log-file", "0",
                            "--stats-file", os.path.join(TMP, "stats.json")])
@@ -422,6 +426,24 @@ def http():
         starts = [line.split() for line in f if line.startswith("P ")]
     n, reused, before = int(starts[-1][1]), int(starts[-1][2]), int(starts[-2][1])
     check("http", "a reply in other pieces and with its arguments in another order is reused", parts(r)[1] == "Hi" and reused >= before + len(odd) - 2, (n, reused, before, len(odd)))
+    for stream in (False, True):  # (the end token is the one of this tokenizer, so the model ended the reply: mend)
+        r = chat(stream)
+        check("http", "a call that is no JSON goes out without arguments", parts(r) == ("a", "Looking. ", [("get_weather", {})], "tool_calls"), r)
+    # [m5-turn-end] nothing but such a call: sampled again while an --empty-retry is left, then without arguments
+    def count(**kw):  # (the reply without its reasoning; replies sampled again, recovered, given up)
+        th = dict(gen.think)
+        x = parts(chat(**kw))
+        return (x[1] or "", *x[2:]), [gen.think[k] - th[k] for k in ("empty_retried", "empty_retry_recovered", "empty_retry_exhausted")]
+    empty = ("get_weather", {})
+    r = count()
+    check("http", "nothing but a call that is no JSON: sampled again", r == (want[1:], [1, 1, 0]), r)
+    r = count()
+    check("http", "no retry left: the call without arguments", r == (("", [empty], "tool_calls"), [2, 0, 1]), r)
+    for name, kw in (("streamed", {"stream": True}), ("greedy", {"temperature": 0}), ("seeded", {"seed": 1})):
+        r = count(**kw)
+        check("http", f"{name}: never sampled again", r == (("", [empty], "tool_calls"), [0, 0, 0]), r)
+    r = count()
+    check("http", "a good call beside it: not sampled again", r == (("", [empty, *want[2]], "tool_calls"), [0, 0, 0]), r)
     lines = []
     chat(tools=tools + [{"type": "function", "function": {"name": "WaitForMcpServers", "description": "w", "parameters": {"type": "object"}}}])
     for _ in range(40):  # (the line comes half a second after the reply's start)

@@ -11,7 +11,7 @@ from core import runtime
 from core.detok import LpText
 from core.history import once
 from core.job import Cancelled
-from core.request import (InputError, bad_param, content_parts, guard_budget, logprob_params, reasoning_excluded,
+from core.request import (InputError, bad_param, content_parts, guard_budget, json_body, logprob_params, reasoning_excluded,
                           reply_thinking, request_shape_error, structured, template_kwargs, tool_choice_of)
 from core.runtime import KEEPALIVE, REQ_PROF, STEP_PROF, _pc, keepalive_due, stamped
 from core.stats import log_stats, timings
@@ -56,7 +56,7 @@ def add_routes(app, gen, args, model_name):
     @app.post("/v1/chat/completions")
     async def chat(req: Request):
         t_in = time.time()  # [ink-srv-gap] QE_REQ_PROF=1: one line of server-side stamps per streamed request
-        body = await req.json()
+        body = await json_body(req)
         t_json = time.time()
         bad = request_shape_error(body)
         if bad:

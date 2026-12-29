@@ -85,6 +85,7 @@ struct PageSet {                       // of one conversation
     std::vector<int> kv;               // in the order of the positions
     std::array<int, SPG> st{};         // recurrent state
     bool on = false;
+    int same = 0;                      // for Engine::give: the first `same` pages have stayed with the conversation, so the rows of them that lie in the row caches (K/V in host RAM) are right
 };
 class KvPool {
     std::set<int> free_;

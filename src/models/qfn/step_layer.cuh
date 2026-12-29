@@ -517,6 +517,65 @@ static bool idx_selseg_tp() {
     return on;
 }
 
+// [q4-idx-exact] FLASH_IDX_LIVE (default 1 in the Qwen4 build, 0 in Flash-Next's; =0 off): the indexer's scores, block lists
+// and prompt selection by the kernels over the live length: the same bits. Lists: one rank, no KV streaming
+void Worker::idx_live_init() {
+#ifdef QE_Q35
+    idx_live_ = env_int("FLASH_IDX_LIVE", 1) != 0;
+#else
+    idx_live_ = env_int("FLASH_IDX_LIVE", 0) != 0;
+#endif
+    if (!idx_live_) return;
+    CUDA_CHECK(cudaDeviceGetAttribute(&idx_nsm_, cudaDevAttrMultiProcessorCount, dev_));
+    if (p_.ngpu > 1 || kvs_) return;
+    ihist_ = (IdxHist*)dalloc((size_t)MAXM * sizeof(IdxHist));
+    ihcnt_ = (unsigned*)dalloc((size_t)MAXM * kIhG * 4);
+    CUDA_CHECK(cudaMemset(ihist_, 0, (size_t)MAXM * sizeof(IdxHist)));
+    CUDA_CHECK(cudaMemset(ihcnt_, 0, (size_t)MAXM * kIhG * 4));
+    // the blocks of a launch wait for each other: every one must be resident at once, on this worker's share of the SMs
+    const int sms = std::max(1, (gsms_ > 0 ? std::min(gsms_, idx_nsm_) : idx_nsm_) / card_workers_);
+    int optin = 0;
+    cudaFuncAttributes fa{};
+    CUDA_CHECK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev_));
+    CUDA_CHECK(cudaFuncGetAttributes(&fa, k_idx_sel_h));
+    for (int m = 1; m <= MAXM; m++) {
+        for (int g = kIhG; g >= 6; g -= 2) {
+            const size_t sb = ih_smem(lbc_, g);
+            if (sb + fa.sharedSizeBytes > (size_t)optin) break;  // (fewer blocks: more keys each)
+            if (smem_raise(dev_, k_idx_sel_h, sb) != cudaSuccess) { cudaGetLastError(); break; }
+            int nb = 0;
+            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&nb, k_idx_sel_h, 256, sb));
+            if (g * m > nb * sms) continue;
+            ih_g_[m] = g;
+            break;
+        }
+    }
+    CUDA_CHECK(smem_raise(dev_, k_idx_sel1c, IC_SMEM));
+}
+bool Worker::idx_score_live(const bf16* ikb, const float* iq, const int* pos0, int m, int lbmax, const int* kvb0) {
+    if (!idx_live_ || m < 1 || m > DECM) return false;
+    // one block an SM; more than one tile of rows: two keys a thread (kernel bench, 150K and 410K tokens, 3 and 8 rows)
+    const int nt = (m + 3) / 4, R = nt > 1 && (m + nt - 1) / nt < 3 ? 3 : (m + nt - 1) / nt, g = std::max(1, idx_nsm_ / nt);
+    (nt > 1 ? (R <= 3 ? k_idx_score_l<3, 2> : k_idx_score_l<4, 2>)
+            : R == 1 ? k_idx_score_l<1, 1> : R == 2 ? k_idx_score_l<2, 1> : R == 3 ? k_idx_score_l<3, 1> : k_idx_score_l<4, 1>)
+        <<<dim3(g, nt), 256, 0, st_>>>(ikb, iq, pos0, p_, lbmax, m, iscore_, kvb0, nullptr, nullptr, nullptr);
+    return true;
+}
+bool Worker::idx_score_live_b(const bf16* ikb, const float* iq, const int* rp, const int* rb, const int* srow, int m, int nsg, int lbmax) {
+    if (!idx_live_ || (bragged_ && m != nsg) || nsg < 1 || m % nsg || m / nsg > 4) return false;  // (graphs of ragged steps: the rows per sequence change)
+    const int R = m / nsg, g = std::max(1, idx_nsm_ / nsg);
+    (R == 1 ? k_idx_score_l<1, 1> : R == 2 ? k_idx_score_l<2, 1> : R == 3 ? k_idx_score_l<3, 1> : k_idx_score_l<4, 1>)
+        <<<dim3(g, nsg), 256, 0, st_>>>(ikb, iq, nullptr, p_, lbmax, m, iscore_, nullptr, rp, rb, srow);
+    return true;
+}
+bool Worker::idx_sel_live(const int* pos0, int m, int lbmax, const Xchg& xc, const int* rp) {
+    if (!ihist_ || m > MAXM || !ih_g_[m] || lbmax > lbc_) return false;
+    const int g = ih_g_[m];
+    k_idx_sel_h<<<dim3(g, m), 256, ih_smem(lbmax, g), st_>>>(iscore_, pos0, p_, lbmax, xc, isel_, insel_, ihist_, ihcnt_, rp);
+    KCHK("k_idx_sel_h");
+    return true;
+}
+
 // [pr45] the chunk position the debug probes (FLASH_QPF_NAN, FLASH_QPF_CMP) print: where the layers' position pointer
 // (curpos_: the trunk's posd_, the MTP block's mposd_ = cposd_ + 2 c in prefill_batch_mtp) points into the chunk table
 // cposd_, the host copy of that entry; -1 where it does not (prefill_body, prefill_mtp: posd_ is its own buffer, no
@@ -705,7 +764,8 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
                 // M2). FLASH_IDX_TC=0: master's fp32 path; FLASH_IDX_TILE=0 turns off both the tile and the tensor-core
                 // kernels (FLASH_IDX_TC / FLASH_IDX_TC_DEC then no-op)
                 static const bool itc = env_int("FLASH_IDX_TC", 1);
-                if (ist && !pf_ && mr <= 8 && idx_tc_dec())  // [q4-idx-tc-dec] decode rows: the live keys over the resident blocks
+                if (ist && !pf_ && !idx_tc_dec() && idx_score_live(L.ikb, iq, pp, mr, lbmax, rbcur_)) {  // [q4-idx-exact]
+                } else if (ist && !pf_ && mr <= 8 && idx_tc_dec())  // [q4-idx-tc-dec] decode rows: the live keys over the resident blocks
                     (mr <= 4 ? k_idx_score_tcb<1> : k_idx_score_tcb<2>)<<<idx_tcb_g_[mr > 4], IT_DNW * 32, k_idx_tcb_smem(mr <= 4 ? 1 : 2), st_>>>(
                         L.ikb, iq, pp, p_, lbmax, mr, iscore_, rbcur_);
                 else if (ist && (pf_ ? itc : idx_tc_dec()))  // (and more than 8 decode rows under FLASH_IDX_TC_DEC)
@@ -748,12 +808,15 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
                         use = (s1s_ok.load() & bit) != 0;
                     }
                     if (use) {
+                        if (ihist_) k_idx_sel1c<<<mr, 1024, IC_SMEM, st_>>>(iscore_, pp, p_, lbmax, xi, isel_, insel_);  // [q4-idx-exact]
+                        else
                         k_idx_sel1s<<<mr, 1024, kCap * 2, st_>>>(iscore_, pp, p_, lbmax, xi, isel_, insel_, kCap);
                         KCHK("k_idx_sel1s");
                     } else {
                         k_idx_sel1<<<mr, 1024, 0, st_>>>(iscore_, pp, p_, lbmax, xi, isel_, insel_);
                     KCHK("k_idx_sel1");
                     }
+                } else if (!pf_ && !xstage_ && idx_sel_live(pp, mr, lbmax, xi, nullptr)) {  // [q4-idx-exact] decode rows (a prompt may run on a part of the SMs)
                 } else {
                 const int ilt = idx_local_threads(mr);
                 const int iseg = (!pf_ && icand_ && mr <= DECM) ? std::max(1, (lbmax + IDX_SEG - 1) / IDX_SEG) : 0;  // [q35-idxseg]
@@ -1724,12 +1787,18 @@ void Worker::moe(Layer& L, int m) {
     if (jobchk_d) { if (!jobchk_) { CUDA_CHECK(cudaHostAlloc((void**)&jobchk_, 32, cudaHostAllocMapped)); memset(jobchk_, 0, 32); }
                     k_jobchk<<<1, 1, 0, st_>>>(njobs_, maxj, maxjob_, 2, m, jobchk_); }
 #ifdef QE_Q35
+    // [q4-gug-nt2] FLASH_MOE_GUG_NT (default 1; 0: always 4 tiles): the grouped gate_up compiled for the tiles of this row count
+    static const bool gnt = env_int("FLASH_MOE_GUG_NT", 1) != 0;
+    const int gt = gnt ? (m + 7) / 8 : 4;
     // [q35-nf4] NF4 routed experts + INT8 shared-expert records (WF 1 kernels); [q35-int6] INT6 groups (WF 4); [q35-kf] kf (WF 5)
     if (L.wf != 0 && jobchk_d) k_jobtail<<<1, 1, 0, st_>>>(jobs_, njobs_, m, L.wf, jobchk_);  // [q35-kf-rev L1]
     auto moe_wf = [&]<int WF>() {
         if (grouped) {
             static const int gy1 = env_int("FLASH_MOE_GY", 320);
-            k_moe_gu_g<WF><<<dim3(2 * GRP / 16, std::min(maxj, gy1 > 0 ? gy1 : maxj)), 128, 0, st_>>>(jobs_, njobs_, jrow_, jw_, xh_, acth_);
+            const dim3 gg(2 * GRP / 16, std::min(maxj, gy1 > 0 ? gy1 : maxj));
+            if (gt <= 2) k_moe_gu_g<WF, 2><<<gg, 128, 0, st_>>>(jobs_, njobs_, jrow_, jw_, xh_, acth_);
+            else if (gt == 3) k_moe_gu_g<WF, 3><<<gg, 128, 0, st_>>>(jobs_, njobs_, jrow_, jw_, xh_, acth_);
+            else k_moe_gu_g<WF, 4><<<gg, 128, 0, st_>>>(jobs_, njobs_, jrow_, jw_, xh_, acth_);
             KCHK("k_moe_gu_g");
             if (dn_fx_) k_moe_dn_g<true, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
             else k_moe_dn_g<false, WF><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
@@ -1761,7 +1830,12 @@ void Worker::moe(Layer& L, int m) {
 #endif
     if (grouped) {
         static const int gy = env_int("FLASH_MOE_GY", 320);  // job blocks (loop past it)
-        k_moe_gu_g<<<dim3(2 * GRP / 16, std::min(maxj, gy > 0 ? gy : maxj)), 128, 0, st_>>>(jobs_, njobs_, jrow_, jw_, xh_, acth_);
+#ifdef QE_Q35
+        (gt <= 2 ? k_moe_gu_g<0, 2> : gt == 3 ? k_moe_gu_g<0, 3> : k_moe_gu_g<0, 4>)
+#else
+        k_moe_gu_g<0, 4>
+#endif
+            <<<dim3(2 * GRP / 16, std::min(maxj, gy > 0 ? gy : maxj)), 128, 0, st_>>>(jobs_, njobs_, jrow_, jw_, xh_, acth_);
         KCHK("k_moe_gu_g");
         if (dn_fx_) k_moe_dn_g<true><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);
         else k_moe_dn_g<false><<<H / 16, 256, 0, st_>>>(jobs_, njobs_, jrow_, acth_, part_, m);

@@ -160,7 +160,7 @@ void Engine::Impl::load_card(const SafeTensors& st, int r) {
         const int mi = li < 0 ? -1 : nmoe++;
         const unsigned short* pm = heat && mi >= 0 ? HEAT[mi] : nullptr;
         MCHECK(mi < HEAT_LAYERS, "MoE layer %d: moe_heat.h has %d", mi, HEAT_LAYERS);
-        if (r == 0 && li >= 0) { MCHECK(li < 64, "block %d", li); heat_ids[li] = pm; }
+        if (r == 0 && li >= 0) { MCHECK(li < 64, "block %d", li); for (int e = 0; e < NEXP; e++) ckid[li][e] = pm ? pm[e] : (unsigned short)e; }
         l.rd = wide(RTR[r] + LATR, li >= 0 ? NEXP + LAT : 0);
         if (!pm) put(l.rd, 0, f + "gate", NEXP, H, RTR0[r], RTR[r], 0);
         else {                                                         // the gate rows of this card's places
@@ -278,8 +278,8 @@ void Engine::Impl::load_card(const SafeTensors& st, int r) {
     int hot = NEXP;
     if (heat) {
         size_t fr = 0, tot = 0;
-        CU(cudaMemGetInfo(&fr, &tot));
-        const double keep = env_double("M5_COLD_KEEP_GB", COLD_KEEP_GB) * 1073741824. + pool_spare(r) * 1073741824.;   // GiB a card keeps free after the experts (4): more: a longer context, more experts in host RAM
+        CU(qe_mem_info(&fr, &tot));
+        const double keep = (cold_keep_gb(cfg) + pool_spare(r)) * 1073741824.;
         u64 fixed = 0;                                                 // INT8 row scales of the prefill, a 2 MB chunk per range at most from rounding
         for (const Later& x : later) if (x.li >= 0) fixed += (x.low ? (u64)NEXP * (ER[r] + LAT) : 0) + (4ull << 20);
         fixed += own_room(r);                              // the owner's whole matrices come later (load_own); experts make room for them

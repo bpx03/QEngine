@@ -478,6 +478,22 @@ inline int pick_microbatch(const std::vector<PfStage>& st, long long P, int lo, 
     }
     return best;
 }
+// [pp-pieces] The pieces a stage runs a queued micro-batch of m rows in: their ends, ascending, the last one m.
+// A prompt's micro-batches are cut once, when it is queued. Rows past `mid` live in the tails of the K / V arrays, which are
+// free only while the K / V rows in use end below them, and those can rise until the batch runs (a paused reply comes back).
+// Up to `mid` rows live in memory of their own: such a piece runs at any fill of the pool, so the cut never comes out empty.
+// One RankRoom per rank of the stage: every rank must run the same pieces. All have room: one piece, the batch as it was cut.
+struct RankRoom { bool fits; int mid; };
+inline std::vector<int> batch_pieces(int m, const std::vector<RankRoom>& ranks, int unit) {
+    int most = m;
+    for (const RankRoom& r : ranks)
+        if (!r.fits) most = std::min(most, std::max(1, r.mid));
+    const int np = (m + most - 1) / most;                                  // as few pieces as fit,
+    const int len = std::min(most, ((m + np - 1) / np + unit - 1) / unit * unit);  // of equal rows (no short one at the end)
+    std::vector<int> ends;
+    for (int at = 0; at < m;) ends.push_back(at = np == 1 ? m : std::min(m, at + len));
+    return ends;
+}
 
 
 // ---------------------------------------------------------------- per-request pick: TP prefill vs pipelined prefill

@@ -327,7 +327,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
                 for (int i = 0; i < e->ng; i++) {
                     size_t f = 0, t = 0;
                     CUDA_CHECK(cudaSetDevice(e->devs[i]));
-                    CUDA_CHECK(cudaMemGetInfo(&f, &t));
+                    CUDA_CHECK(qe_mem_info(&f, &t));
                     frs.push_back((double)f);
                     char b[96];
                     snprintf(b, sizeof b, "%sGPU%d %.1f GiB (%.1f GiB free)", i ? ", " : "", e->devs[i], tots[i] / 1073741824.0, f / 1073741824.0);
@@ -497,7 +497,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
         for (int d : ud) {
             size_t f = 0, t = 0;
             CUDA_CHECK(cudaSetDevice(d));
-            CUDA_CHECK(cudaMemGetInfo(&f, &t));
+            CUDA_CHECK(qe_mem_info(&f, &t));
             fr.push_back((double)f);
         }
         CUDA_CHECK(cudaSetDevice(cur));  // (the current device as before)

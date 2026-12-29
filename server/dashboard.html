@@ -48,7 +48,12 @@ main { display: grid; gap: 14px; padding: 0 20px 24px; grid-template-columns: re
 .agents { grid-column: span 7; } .pool { grid-column: span 5; }
 .stats { grid-column: span 7; } .recent { grid-column: span 5; }
 @media (max-width: 1100px) { .chart, .gpus, .agents, .pool, .stats, .recent { grid-column: span 12; } }
-canvas { width: 100%; height: 220px; display: block; }
+canvas { width: 100%; height: 220px; display: block; touch-action: pan-y pinch-zoom; }
+.plot { position: relative; }
+#tip { position: absolute; top: 12px; pointer-events: none; background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+       padding: 6px 9px; font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; box-shadow: 0 2px 8px rgba(0, 0, 0, .15); }
+#tip i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; }
+#tip span { float: right; margin-left: 14px; font-weight: 600; }
 .legend { display: flex; gap: 14px; color: var(--muted); font-size: 12px; margin-top: 6px; flex-wrap: wrap; }
 .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
 table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
@@ -108,7 +113,7 @@ td.num, th.num { text-align: right; }
 
   <section class="card chart">
     <h2 data-i18n="h_chart">Throughput — last 5 minutes</h2>
-    <canvas id="chart"></canvas>
+    <div class="plot"><canvas id="chart"></canvas><div id="tip" hidden></div></div>
     <div class="legend toggles">
       <button class="tog" data-series="dec"><i style="background:var(--dec)"></i><b data-i18n="lg_dec">decode tok/s</b></button>
       <button class="tog" data-series="pre"><i style="background:var(--pre)"></i><b>prefill tok/s</b></button>
@@ -198,6 +203,7 @@ const esc = s => String(s).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", 
 const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
 const SLOT_COLORS = ["#2f6fde", "#2aa876", "#e0802b", "#9b59d0", "#d94848", "#16a3b8", "#c9a227", "#e05fa0"];
 
+let hover = null;  // x of the pointer over the chart, in CSS pixels; null: not over it
 function drawChart(hist) {
   const c = $("chart"), dpr = window.devicePixelRatio || 1;
   const W = c.clientWidth, H = c.clientHeight;
@@ -234,6 +240,18 @@ function drawChart(hist) {
     g.setLineDash([4, 3]); line("active", css("--act"), amax, false); g.setLineDash([]);
     if (!onlyAgents) { g.fillStyle = css("--act"); g.textAlign = "left"; g.fillText(amax, pad.l + w + 6, pad.t + 10); }
   }
+  // the second under the pointer: a dotted line and its values; the chart moves on below a pointer that rests
+  const tip = $("tip"), at = hover == null ? -1 : Math.round((hover - pad.l) / w * (pts.length - 1));
+  tip.hidden = !(at >= 0 && at < pts.length);
+  if (tip.hidden) return;
+  const p = by.get(pts[at].t) || {t: pts[at].t}, x = X(at), ago = now - p.t;  // a second without data: "–", not 0
+  g.strokeStyle = css("--ink"); g.lineWidth = 1; g.setLineDash([2, 3]);
+  g.beginPath(); g.moveTo(x, pad.t); g.lineTo(x, pad.t + h); g.stroke(); g.setLineDash([]);
+  const row = (color, name, v) => `<div><i style="background:${color}"></i>${name}<span>${v}</span></div>`;
+  tip.innerHTML = `<div>${new Date(p.t * 1000).toLocaleTimeString()}<span>${ago ? `-${Math.floor(ago / 60)}:${String(ago % 60).padStart(2, "0")}` : t("now")}</span></div>` +
+    (VIS.dec ? row("var(--dec)", t("lg_dec"), fmt(p.dec)) : "") + (VIS.pre ? row("var(--pre)", t("k_pre"), fmt(p.pre)) : "") +
+    (VIS.active ? row("var(--act)", t("agents_axis"), fmt(p.active)) : "") + row("transparent", t("k_pow"), fmt(p.power));
+  tip.style.left = x < W / 2 ? `${x + 12}px` : ""; tip.style.right = x < W / 2 ? "" : `${W - x + 12}px`;
 }
 
 // While the user is selecting text in a block, leave that block alone so the highlight (and the
@@ -413,6 +431,10 @@ $("reset").onclick = async () => {
   setTimeout(() => { b.textContent = t("reset"); }, 2000);
 };
 window.addEventListener("resize", () => last && drawChart(last.history));
+$("chart").onpointermove = $("chart").onpointerdown = e => { hover = e.offsetX; if (last) drawChart(last.history); };
+const leaveChart = () => { if (hover != null) { hover = null; if (last) drawChart(last.history); } };
+$("chart").onpointerleave = e => { if (e.pointerType != "touch") leaveChart(); };  // a finger leaves when it lifts: the popup stays until a tap elsewhere
+document.addEventListener("pointerdown", e => { if (e.target != $("chart")) leaveChart(); });
 applyLang();
 connect();
 </script>

@@ -94,8 +94,8 @@ check("a video that waits 1.5 s for its room, with 1 s to decode: decoded", r ==
 video.MAX_S = 180.0
 
 # ---- what is remembered: by the positions it takes
-v.known, v.size_of_known, v.mu, v.too_long, v.engine, v.job = vision_glimmer.collections.OrderedDict(), 0, threading.Lock(), lambda ids: None, None, lambda shown, file: None
-v.pad, v.vid, v.video = 5, 6, False
+v.known, v.size_of_known, v.mu, v.too_long, v.engine, v.job = vision_glimmer.collections.OrderedDict(), 0, threading.Lock(), lambda ids: None, None, lambda shown, file, skip=False, web=(): (None, 0)
+v.pad, v.vid, v.video, v.skips = 5, 6, False, False
 v.picture = lambda dg, data: vision_glimmer.Shown([1 << 30] * 1000, [dg], 1000, (28, 28))
 was, vision_glimmer.KEPT_RUNS = vision_glimmer.KEPT_RUNS, 10_000
 one = vision_glimmer.array.array("i", [5])

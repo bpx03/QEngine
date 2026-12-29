@@ -48,11 +48,12 @@ void Engine::Impl::pool_init() {
         for (Card& k : c) {
             size_t f = 0, t = 0;
             k.use();
-            CU(cudaMemGetInfo(&f, &t));
+            CU(qe_mem_info(&f, &t));
             npages = std::min(npages, (int)std::max(0., (f - pool_spare(k.r) * 1073741824. - cacheb) / (pb + mapb)));
         }
         bound = ram ? "the VRAM for index rows" : "the VRAM";
         if (const int x = kv_pages_listed((long long)pbf); !ram && npages > x) npages = x, bound = "32 GiB on a card, as far as a prompt can read";
+        if (ram && cfg.ram_most > 0) npages = std::min<long long>(npages, cfg.ram_most / KVPG + fixed);
         const int most = npages;
         const double one = (double)np * KVPG * tok, seats = (double)S * one;
         if (ram) {                                         // the host's share: the setting, else the plan with as much as the VRAM allows
@@ -69,6 +70,7 @@ void Engine::Impl::pool_init() {
         un = pool_uneven(S, nl, even, vram, tok, bound), np = kv_pages(cfg.ctx);
         MCHECK(!cfg.whole || un || !vram || npages >= np + SPG * sr + fixed, "cannot allocate the whole K/V pool: %d pages fit (%s), a context of %d tokens needs %d", npages, bound.c_str(), cfg.ctx,
                np + SPG * sr + fixed);
+        MCHECK(!cfg.ram_must || un || vram || npages >= np + SPG * sr + fixed, "the K/V rows of a context of %d tokens do not fit: %d pages (%s), %d needed", cfg.ctx, npages, bound.c_str(), np + SPG * sr + fixed);
         if (un) {}
         else if (const int fit = (npages - SPG * sr - fixed) * KVPG / 4096 * 4096; fit >= 4096 && npages < np + SPG * sr + fixed) {   // the context gets what is there; the buffers made for a longer one stay
             cfg.ctx = fit, np = kv_pages(fit);
@@ -328,7 +330,7 @@ bool Engine::remap_pages(int card) {
 long long Engine::free_bytes(int card) const {
     size_t f = 0, t = 0;
     m->c[card].use();
-    CU(cudaMemGetInfo(&f, &t));
+    CU(qe_mem_info(&f, &t));
     return (long long)f;
 }
 // ---- image rows (kernels/img_rows.cuh): rows [base, base + n) of the table, bf16 [n][H] from host memory; the table grows by doubling (the cards finish their work with the old one first)
@@ -363,11 +365,15 @@ void Engine::give(int seq, const PageSet& p) {
     for (int x : p.kv) { MCHECK(e.page_ok(x), "page %d of %d", x, e.npages); top = std::max(top, x); }
     if (p.on && e.ends) for (int q : p.st) MCHECK(q >= 0 && q < e.ends.nst - 1 && top < e.ends.below(q), "state page %d of %d beside page %d", q, e.ends.nst, top);
     else if (p.on) for (int q : p.st) MCHECK(q > 1 && (q + 1) * e.sr <= e.npages, "state page %d of %d", q, e.npages / e.sr);
-    if (e.cfg.kv_ram) {                                    // host rows registered before a step reads them; pages new to the sequence leave the row caches
+    // Host rows are registered before a step reads them. Pages new to the sequence leave the row caches; those that it kept between two turns (PageSet::same) stay there [m5-warm-cache]. A cached row is
+    // right as long as its host row is: whoever writes that takes the row out of the map (KvPut, k_pf_kv, move() back), a page has its host rows for good, and only pages that nobody holds lose theirs (ram_unpin)
+    if (e.cfg.kv_ram) {
         MCHECK(e.ram_pin(top), "pages %d and below: no host memory pinned for their K/V rows (host_room() first)", top);
         const std::set<int> had(e.pages[seq].begin(), e.pages[seq].end());
-        for (int x : p.kv) if (!had.count(x)) for (Card& k : e.c) { const u64 n = k.kpb / k.kvb(); k.use(); CU(cudaMemsetAsync(e.kmap[k.r] + (u64)x * n, 0xff, n * 4, k.s)); }
+        for (size_t i = 0; i < p.kv.size(); i++) if (const int x = p.kv[i]; (int)i >= p.same && !had.count(x)) for (Card& k : e.c) { const u64 n = k.kpb / k.kvb(); k.use(); CU(cudaMemsetAsync(e.kmap[k.r] + (u64)x * n, 0xff, n * 4, k.s)); }
     }
+    static const bool check = getenv("M5_TEST_CACHED");    // test only: 1: every cached row of the pages that stayed is compared with its host row
+    if (check && e.cfg.kv_ram && p.same) e.check_cached(p);
     e.pages[seq] = p.kv;
     if (p.on) e.spages[seq] = p.st; else e.spages[seq] = e.spare();
     e.set_pages(seq);

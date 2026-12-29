@@ -5,9 +5,12 @@
 // 3. Back-off: a step of copies that keeps fewer than half turns copies off for LK_OFF steps, doubling, up to LK_OFFMAX; one that keeps half ends it.
 // 4. The running chance follows what holds; the chances of a chain fall; the agreeing MTP draft lifts the first one only.
 // 5. Buffers: 8 rows with lookup (7 drafts), as before without.
+// 6. LkRest [m5-turn-index]: over random turns of several conversations (goes on, branches off, goes back, edited or compacted history, a reply given up, another slot, a repeated prompt, a cut in the
+//    middle of a reply) a history taken back has the index and the drafts of one made anew; what the turns add to it, too; never more histories than sequences.
 #include "models/mistral5/step_plan.h"
 
 #include <cstdio>
+#include <random>
 
 #define EXPECT(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 static int fails = 0;
@@ -101,6 +104,84 @@ int main() {
         EXPECT(rows_alloc(a) == 32);
         a.mtp = 0, a.seqs = a.rows = 1;
         EXPECT(rows_alloc(a) == 1);                          // lookup needs the MTP layer
+    }
+    // 6
+    {
+        std::mt19937 rng(11);
+        auto rnd = [&](int n) { return (int)(rng() % (unsigned)n); };
+        auto grow = [&](std::vector<int>& t, int n) {        // new text, a quarter of it copied from before
+            for (const size_t to = t.size() + n; t.size() < to;) {
+                if (t.size() > 100 && !rnd(4)) { const int from = rnd((int)t.size() - 60), len = 5 + rnd(50); for (int i = 0; i < len && t.size() < to; i++) t.push_back(t[from + i]); }
+                else t.push_back(rnd(3) ? rnd(40) : rnd(VOCAB));
+            }
+        };
+        long turns = 0, back = 0, given_up = 0;
+        for (int round = 0; round < 12; round++) {
+            const int S = 1 + round % 5;                     // sequences
+            std::vector<LkSeq> s(S);
+            LkRest rest;
+            std::vector<int> sys;
+            grow(sys, 3000);
+            std::vector<std::vector<int>> conv(S + 2, sys);   // more conversations than sequences
+            for (auto& x : conv) grow(x, 9000 + rnd(9000));
+            auto same = [&](const lkb::Hist& h, const std::vector<int>& t) {
+                lkb::Hist f;
+                f.set(t.data(), (int)t.size());
+                const auto a = h.find(), b = f.find();
+                return h.t == f.t && h.prev == f.prev && h.head == f.head && h.known == f.known && a.len == b.len && a.j == b.j;
+            };
+            std::vector<int> of(S, -1);                      // the conversation a sequence writes
+            for (int turn = 0; turn < 60; turn++) {
+                const int q = rnd(S), c0 = rnd((int)conv.size());
+                if (of[q] >= 0) { rest.end(s, q), of[q] = -1; EXPECT(s[q].h.size() == 0); }
+                if (std::count(of.begin(), of.end(), c0)) continue;
+                std::vector<int>& t = conv[c0];
+                switch (rnd(8)) {
+                    case 0: t.resize(t.size() - rnd((int)t.size() / 2)); break;                                  // back to an earlier place
+                    case 1: t[rnd((int)t.size())] = rnd(VOCAB); break;                                             // edited
+                    case 2: { std::vector<int> x(sys); grow(x, 6000), x.insert(x.end(), t.end() - 2000, t.end()), t = x; break; }   // compacted
+                    case 3: t = conv[rnd((int)conv.size())]; break;                                              // a branch of another one
+                    case 4: break;                                                                              // the same prompt again
+                    default: grow(t, 1 + rnd(400));
+                }
+                if (t.size() < 9000) grow(t, 9000);
+                size_t held = 0;
+                for (auto& h : rest.v) held += h.t.size();
+                rest.begin(s, q, t.data(), (int)t.size()), of[q] = c0, turns++;
+                size_t now = 0;
+                for (auto& h : rest.v) now += h.t.size();
+                back += now < held;
+                EXPECT(same(s[q].h, t));
+                std::vector<int> x(t);                       // the reply; the client may leave before it has all of it
+                const size_t from = x.size();
+                grow(x, 1 + rnd(300));
+                for (size_t i = from; i < x.size();) { const int k = std::min<int>(1 + rnd(8), (int)(x.size() - i)); s[q].h.add(&x[i], k), i += k; }
+                EXPECT(same(s[q].h, x));
+                if (rnd(4)) t = x; else t.assign(x.begin(), x.begin() + from + rnd((int)(x.size() - from))), given_up++;
+                int used = 0;
+                for (auto& y : s) used += y.h.size() > 0;
+                EXPECT((int)rest.v.size() + used <= S && (int)rest.v.size() <= LK_REST);
+            }
+        }
+        EXPECT(turns > 300 && back > 100 && given_up > 50);
+        printf("histories: %ld turns, %ld went on in a kept index, %ld replies given up\n", turns, back, given_up);
+        // the choice: the longest useful one, never one that costs more than a new index; short ones do not wait; off: none does
+        std::vector<LkSeq> s(3);
+        LkRest rest;
+        std::vector<int> a, b;
+        grow(a, 20000), b.assign(a.begin(), a.begin() + 9000), grow(b, 15000);
+        rest.begin(s, 0, a.data(), 20000), rest.begin(s, 1, b.data(), 24000), rest.end(s, 0), rest.end(s, 1);
+        EXPECT(rest.v.size() == 2 && rest.v[0].size() == 24000);
+        rest.begin(s, 2, a.data(), 9000);                    // both would give up more than they bring
+        EXPECT(rest.v.size() == 2 && s[2].h.size() == 9000);
+        rest.begin(s, 0, a.data(), 15000);
+        EXPECT(rest.v.size() == 1 && rest.v[0].size() == 24000);
+        rest.end(s, 0), rest.end(s, 2);
+        rest.begin(s, 0, b.data(), LK_REST_MIN - 1), rest.end(s, 0);
+        for (auto& h : rest.v) EXPECT(h.size() >= LK_REST_MIN);
+        rest.v.clear(), rest.on = false;
+        rest.begin(s, 0, a.data(), 20000), rest.end(s, 0);
+        EXPECT(rest.v.empty() && s[0].h.size() == 0);
     }
     printf("mistral5_lookup_unit: %d failures\n", fails);
     return fails ? 1 : 0;

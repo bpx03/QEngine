@@ -107,6 +107,17 @@ function Get-Gpus([string]$smi) {
         $list += [pscustomobject]@{ bus = $f[0].Trim(); name = $f[1].Trim(); memMiB = [int]$f[2].Trim();
                                    display = ($f[3].Trim() -eq "Enabled"); driver = $f[4].Trim() }
     }
+    # display_active is "Disabled" on every card while the monitor sleeps (driver 610.88): then a card with a monitor plugged in
+    # (display_attached, newer drivers; older ones refuse the field) is the display card. Only then: a cable in a second card, to a
+    # TV that is off, does not make that one a display card too
+    $att = @()
+    if (-not ($list | Where-Object { $_.display })) { $att = & $smi --query-gpu=pci.bus_id,display_attached --format=csv,noheader,nounits 2>$null }
+    if ($att -and $LASTEXITCODE -eq 0) {
+        foreach ($r in $att) {
+            $f = $r -split ',\s*'
+            if ($f.Count -eq 2 -and $f[1].Trim() -eq "Yes") { foreach ($g in $list) { if ($g.bus -eq $f[0].Trim()) { $g.display = $true } } }
+        }
+    }
     $list = @($list | Sort-Object bus)
     for ($i = 0; $i -lt $list.Count; $i++) { $list[$i] | Add-Member -NotePropertyName id -NotePropertyValue $i }
     return $list
@@ -141,12 +152,62 @@ function Get-RamWarning([double]$ram) {
     return ""
 }
 
+# Commit (RAM + pagefile) that is left, GB: WDDM charges every byte of card memory to it, so a profile that fills its cards needs about their
+# VRAM + 4 GB of it, from the start on (Muse Glimmer measured 27.3 / 53.4 / 71.1 GB on 1 / 2 / 3 RTX 3090). A system-managed pagefile grows
+# when it is needed, so its growth counts too. The engine has the same rule (src/compat/win/qe_win_commit.h, with the source of the
+# numbers); both must pass tests/win_commit_cases.txt.
+# Is the pagefile of this drive managed by the system? $entries: PagingFiles of the registry ("?:\pagefile.sys": Windows chooses the drive)
+function Test-PagefileManaged([string[]]$entries, [string]$drive) {
+    foreach ($e in $entries) {
+        if (-not $e -or ($e[0] -ne '?' -and [string]$e[0] -ne $drive)) { continue }
+        $f = @($e.Trim() -split '\s+')
+        return ($f.Count -lt 2 -or @($f[1..($f.Count - 1)] | Where-Object { $_ -ne "0" }).Count -eq 0)
+    }
+    return $false
+}
+# GB by which a managed pagefile can still grow: up to 3 x RAM or 4 GB, whichever is more, and an eighth of its disk; 10 GB of the disk stay free
+function Get-PagefileGrowthGB([double]$ram, [double]$size, [double]$diskTotal, [double]$diskFree) {
+    $most = [math]::Min([math]::Max(3 * $ram, 4.0), $diskTotal / 8)
+    return [math]::Max(0.0, [math]::Min($most - $size, $diskFree - 10))
+}
+# QE_COMMIT_FREE_GB: tests
+function Get-CommitFreeGB {
+    if ($env:QE_COMMIT_FREE_GB) { return [double]$env:QE_COMMIT_FREE_GB }
+    try { $os = Get-CimInstance Win32_OperatingSystem; $free = $os.FreeVirtualMemory / 1MB; $ram = $os.TotalVisibleMemorySize / 1MB } catch { return $null }
+    $grow = 0.0   # of the pagefile that can grow most, if there are several
+    try {
+        $set = @((Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management" -Name PagingFiles).PagingFiles)
+        foreach ($p in @(Get-CimInstance Win32_PageFileUsage)) {
+            $drive = $p.Name.Substring(0, 1)
+            if (-not (Test-PagefileManaged $set $drive)) { continue }
+            $d = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='${drive}:'"
+            $grow = [math]::Max($grow, (Get-PagefileGrowthGB $ram ($p.AllocatedBaseSize / 1024) ($d.Size / 1GB) ($d.FreeSpace / 1GB)))
+        }
+    } catch { }   # not to be told: what is there now
+    return [math]::Round($free + $grow, 1)
+}
+# the warning for the profiles of this card plan whose cards' VRAM + 4 GB is more than the commit left; "" when all fit
+function Get-CommitWarning([double]$free, $plan, $gpus) {
+    $need = @()
+    foreach ($k in "GPU1", "GPU2", "GPU3", "GPU4") {
+        if (-not $plan[$k]) { continue }
+        $ids = @(([string]$plan[$k] -split ',') | ForEach-Object { [int]$_ })
+        $gb = 4 + (($gpus | Where-Object { $ids -contains $_.id } | Measure-Object -Property memMiB -Sum).Sum / 1024)
+        if ($gb -gt $free) { $need += ("{0}-card profiles about {1:N0} GB" -f $ids.Count, $gb) }
+    }
+    if (-not $need) { return "" }
+    return ("Windows counts every byte of graphics memory a model uses against RAM + pagefile, and only {0:N1} GB of it is free: {1}. " -f $free, ($need -join ", ")) +
+           "Make the pagefile system-managed or larger (Settings > System > About > Advanced system settings > Performance > Advanced > Virtual memory; " +
+           "a system-managed one, whose growth is counted here, needs free space on its disk), " +
+           "or the model starts with less context or not at all"
+}
+
 # ---------------------------------------------------------------- card plan
 function Get-CardPlan($s, $gpus) {
     # GPU1 / GPU2 / GPU3 / GPU4: the cards of the 1- / 2- / 3- / 4-card profiles (comma lists of CUDA ids, PCI bus order).
     # Default: cards that drive no display. allowDisplayCard: the 3- and 4-card profiles may also use a display card, which then
     # gets extra free VRAM (the desktop takes 1-1.8 GB and grows). gpus: an explicit list, used as given.
-    $plan = [ordered]@{ GPU1 = ""; GPU2 = ""; GPU3 = ""; GPU4 = ""; FN3_EC_MARGIN = ""; Q27_3C_RESERVE = ""; M5_3C_RESERVE = ""; M5_4C_RESERVE = ""; note = "" }
+    $plan = [ordered]@{ GPU1 = ""; GPU2 = ""; GPU3 = ""; GPU4 = ""; FN3_EC_MARGIN = ""; Q27_3C_RESERVE = ""; M5_3C_RESERVE = ""; M5_4C_RESERVE = ""; GL_3C_KEEP = ""; note = "" }
     if ($s.gpus) {
         $pick = @(([string]$s.gpus -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne "" } | ForEach-Object { [int]$_ })
         foreach ($i in $pick) { if (-not ($gpus | Where-Object { $_.id -eq $i })) { throw "GPU $i does not exist (ids 0..$($gpus.Count - 1))" } }
@@ -176,8 +237,11 @@ function Get-CardPlan($s, $gpus) {
         if ($disp -contains $true) {
             $plan.FN3_EC_MARGIN = (($disp | ForEach-Object { if ($_) { "1536" } else { "256" } }) -join ",")
             $plan.Q27_3C_RESERVE = (($disp | ForEach-Object { if ($_) { "4" } else { "1.5" } }) -join ",")
-            # Mistral 5: with 3 GB on the display card only 36,864 tokens of context fit, with 1.5 GB all 262,144
-            $plan.M5_3C_RESERVE = (($disp | ForEach-Object { if ($_) { "1.5" } else { "0.8" } }) -join ",")
+            # Mistral 5: with 3 GB on the display card only 36,864 tokens of context fit, with 1.5 GB all 262,144. Its reserve holds its own graphs and buffers
+            # behind the pool too (about 0.6 GB): 2.1 leaves 1.5 GB free for the desktop (measured: 1,531 MiB free, 262,144 tokens of context; 1.5 left 955 MiB)
+            $plan.M5_3C_RESERVE = (($disp | ForEach-Object { if ($_) { "2.1" } else { "0.8" } }) -join ",")
+            # Muse Glimmer 1.5: 1.5 GB free on the display card (its copies of old keys and K/V pool stop there), 0.6 GB (the engine's own margin) on the others
+            $plan.GL_3C_KEEP = (($disp | ForEach-Object { if ($_) { "1.5" } else { "0.6" } }) -join ",")
         }
     }
     if ($four.Count -ge 4) {
@@ -236,6 +300,12 @@ function Invoke-Checks($s) {
         $w = Get-RamWarning $ram
         if ($w) { Warn $w }
     }
+    $cf = Get-CommitFreeGB
+    if ($null -ne $cf -and $plan.GPU1) {
+        Info ("RAM + pagefile: {0:N1} GB can still be used, the growth of a system-managed pagefile counted" -f $cf)
+        $w = Get-CommitWarning $cf $plan $gpus
+        if ($w) { Warn $w }
+    }
 
     foreach ($k in $ModelDirs.Keys) {
         $p = Get-ModelPath $s $k
@@ -260,7 +330,7 @@ function Write-Config($s, $gpus) {
     $plan = Get-CardPlan $s $gpus
     $vals = @{ ROOT = (Slash $Root); DATA = (Slash $Data); METRICS_PORT = [string]$s.metricsPort }
     foreach ($k in $ModelDirs.Keys) { $vals[$k] = Slash (Get-ModelPath $s $k) }
-    foreach ($k in "GPU1", "GPU2", "GPU3", "GPU4", "FN3_EC_MARGIN", "Q27_3C_RESERVE", "M5_3C_RESERVE", "M5_4C_RESERVE") { $vals[$k] = $plan[$k] }
+    foreach ($k in "GPU1", "GPU2", "GPU3", "GPU4", "FN3_EC_MARGIN", "Q27_3C_RESERVE", "M5_3C_RESERVE", "M5_4C_RESERVE", "GL_3C_KEEP") { $vals[$k] = $plan[$k] }
     # "Max conversations at once": empty = the engine's own choice (the 27B 1-card profile keeps its 4)
     $slots = Get-Slots $s
     $vals["SLOTS"] = $slots
@@ -311,6 +381,23 @@ function Get-OwnSwap {
     return $null
 }
 
+function Move-OldLogs([string[]]$files, [int]$keep = 3) {
+    # a start empties llama-swap's log: the logs of the last runs stay as <file>.1 (the newest) to .3. All files of a run get the same number
+    if (-not ($files | Where-Object { [IO.File]::Exists($_) })) { return }
+    for ($i = $keep; $i -ge 1; $i--) {
+        foreach ($f in $files) {
+            $src = if ($i -eq 1) { $f } else { "$f.$($i - 1)" }
+            try {
+                [IO.File]::Delete("$f.$i")
+                if ([IO.File]::Exists($src)) {
+                    # (the panel may be reading it: then it cannot be moved, only copied)
+                    try { [IO.File]::Move($src, "$f.$i") } catch { [IO.File]::Copy($src, "$f.$i", $true) }
+                }
+            } catch { Info "$src was not kept: $($_.Exception.Message)" }   # never a reason not to start
+        }
+    }
+}
+
 function Start-Swap($s) {
     if (Test-Swap $s) { Say "llama-swap already answers on $(Get-SwapUrl $s)"; return }
     $cfg = if (Test-Path -LiteralPath $UserConfig) { $UserConfig } else { $ConfigFile }
@@ -320,6 +407,7 @@ function Start-Swap($s) {
     Say "starting llama-swap on $(Get-SwapUrl $s) (config $cfg, log $log)"
     $sp = @{ FilePath = $exe; ArgumentList = @("-config", "`"$cfg`"", "-listen", $s.listen); PassThru = $true
              RedirectStandardOutput = $log; RedirectStandardError = "$log.err" }
+    Move-OldLogs @($log, "$log.err")
     if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $sp.WindowStyle = "Hidden" }   # (tests run it on Linux too)
     $p = Start-Process @sp
     Set-Content -LiteralPath $PidFile -Value $p.Id -Encoding ascii
@@ -395,6 +483,7 @@ switch ($Command.ToLower()) {
         if ($p) { Say "  started by this launcher, PID $($p.Id)" }
         Say "install: $Root"
         Say "data:    $Data (settings.json, config.yaml, logs)"
+        Say "logs:    $LogDir (<profile>.log = the model server, llama-swap.log; .1 to .3 are older)"
         Say "models:  $($s.modelsDir)"
         exit 0
     }

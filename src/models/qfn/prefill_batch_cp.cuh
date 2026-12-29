@@ -801,7 +801,8 @@ void Worker::prefill_batch(const int* tokens, int pos, int n, const bf16* ple_ro
     // pipeline hop overlapped chunk by chunk inside the graph (FLASH_PP_HOP_OV, default on; multi-chunk batches on the
     // overlapped all-reduce path): the graph holds the buffer addresses, so the key has the buffer parity
     static const bool hov = env_int("FLASH_PP_HOP_OV", 1) && env_int("FLASH_AROV", 1) && !g_kchk;
-    pp_hov_ = p_.pp() && hov && nch > 1 && !pf1r_ok(n);  // (the one-rank trunk reads the whole batch at once: hop outside)
+    pp_hov_ = p_.pp() && hov && nch > 1 && !pf1r_ok(n) && !pp_row0_;  // (the one-rank trunk reads the whole batch at once: hop outside;
+    // [pp-pieces] a later piece too: a graph holds the address of the buffers' first row)
     CHECK(!pp_hov_ || ((p_.first() || pp_hin_) && (p_.last() || pp_hout_ || pp_skip_out_)), "flash: pipeline stage %d: no hop buffers (pp_io)", p_.stage);
     const long long key = ((long long)sel << 24) | ((long long)n << 3) | ((long long)sampling_ << 1) | (prev_m_ > 0 ? 1 : 0) |
                           ((long long)pp_hov_ << 57) | ((long long)(pp_hov_ ? pp_par_ : 0) << 60) |
@@ -848,6 +849,7 @@ void Worker::prefill_batch(const int* tokens, int pos, int n, const bf16* ple_ro
     pp_hin_ = nullptr;
     pp_hout_ = nullptr;
     pp_nxo_ = 0;
+    pp_row0_ = 0;
     pp_skip_out_ = false;
     const double th3 = pft_host ? now_s() : 0.0;
     CUDA_CHECK(cudaStreamSynchronize(st_));

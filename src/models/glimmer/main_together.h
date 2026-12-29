@@ -97,13 +97,14 @@ inline int together_many(Engine& e, int slots, const std::vector<std::vector<int
     auto now = [] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     Sessions s(e, slots, (size_t)1 << 30);
     const Together usual = together;
+    const int usual_pack = draft_pack;
     std::map<std::tuple<int, int, int>, std::vector<int>> first_text;   // by first prompt, round and conversation
     int bad = 0, all = 0, turn = 0;
     printf("TM | cards | history | at once | first prompt, round | planner | tok/s together | each | tokens a round | rows a round | ms a round | host ms before a step | behind it: walk + accept + launch of the drafts | texts as before\n");
     // --each-prompt: every prompt of the file is the first one in turn (with one conversation: each prompt alone); a round has its own seeds
     for (int N : Ns) for (int r = 0; r < rounds; r++) for (int o = 0; o < (each_prompt ? (int)prompt.size() : 1); o++, turn++) for (size_t a0 = 0; a0 < arms.size(); a0++) {
         const size_t a = turn & 1 ? arms.size() - 1 - a0 : a0;
-        together = together_of(arms[a].c_str());
+        together = together_of(arms[a].c_str()), draft_pack = together.pack < 0 ? usual_pack : together.pack;
         s.forget_rates();
         if (together.again) s.learn_again(step_table(e.cards(), together.old, 2));
         std::vector<int> slot;
@@ -150,7 +151,7 @@ inline int together_many(Engine& e, int slots, const std::vector<std::vector<int
         printf("TM | %d | %d | %d | %d, %d | %s | %.1f | %.1f | %.2f | %.1f | %.2f | %.3f | %.3f + %.3f + %.3f | %d of %d\n", e.cards(), (int)prefix.size(), N, o, r, arms[a].c_str(), tokens / took * 1e3, tokens / took * 1e3 / N,
                (double)tokens / steps, (double)rows / steps, took / steps, host0 / steps * 1e3, host3 / steps * 1e3, host4 / steps * 1e3, (host1 - host3 - host4) / steps * 1e3, same, N), fflush(stdout);
     }
-    together = usual;
+    together = usual, draft_pack = usual_pack;
     printf("learned price of a step, ms by rows 1, 4, 8, .. 64 (%ld steps taught):", s.learned().taught);
     for (double v : s.learned().verify) printf(" %.2f", v);
     printf("\n");

@@ -25,10 +25,11 @@ Implemented (this version):
            qfn:d2, qfn:int4     Qwen3.8-Flash-Next AutoRound exports (as tools/convert_flash_next.py with the target's
                                 recipe; qfn:d2 stores the GDN projections as INT8 with the engine's own kernel,
                                 build/qe_w8q, needs a GPU; Linux + torch)
-           qwen4:w4a16          Qwen4-35B-A3B AutoRound / GPTQ W4A16 exports, a quantized MTP layer included (the
+           qwen4:w4a16          Qwen4-35B-A3B AutoRound / GPTQ / compressed-tensors W4A16 exports, MTP layer included (the
                                 default for such a source; same backend, Linux + torch): experts and GDN keep the
                                 source grid, QSA q/k/v/o are dequantized to BF16, the shared expert is RTN INT4, PLE k/v
                                 stay BF16; an FP8 n-gram table goes through tools/convert_ngram_fp8.py first
+                                (MTP experts in groups of 32 / 64 are rounded again to 128: named as lossy in the plan)
   fast   BF16 fine-tunes of Qwen4-35B-A3B (qwen4:a-kf default, qwen4:a, qwen4:a-int6, qwen4:b) with delta reuse:
            --base = the official checkpoint of the target, with its release assets in BASE/qengine-assets/
            (qengine_manifest.json; or --manifest FILE);
@@ -104,7 +105,7 @@ def main(argv=None):
                        "(needs --calib: a calibration forward of the source, or --hessians: the base's shipped "
                        "Hessians; a torch Python; CPU or a GPU)")
         p.add_argument("--base", default="", help="(fast) the official checkpoint of the target (layout, reused codes, "
-                       "side files)")
+                       "side files); (exact Flash) the tokenizer files of a source without tokenizer.json")
         p.add_argument("--manifest", default="", help="(fast) the base manifest (default: BASE/qengine-assets/qengine_manifest.json, else "
                        "BASE/qengine_manifest.json)")
         p.add_argument("--no-delta", action="store_true", help="(fast) quantize every unit the source holds again "

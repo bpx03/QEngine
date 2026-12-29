@@ -647,7 +647,10 @@ void Worker::qsa_b(Layer& L, int li, int m, const int* rp, const int* rb, const 
     for (int g = 0; g < p_.ngpu; g++) { xi.recv[g] = xipr_[g]; xi.flags[g] = xipf_[g]; }
     xi.seq = xiseq_;
     xi.done = xidone_;
+    if (!idx_score_live_b(kb.ikb, gates_, rp, rb, srow, m, nsg, lbmax))  // [q4-idx-exact]
     k_idx_score<<<dim3((lbmax + 255) / 256, m), 256, 0, st_>>>(kb.ikb, gates_, posd_, p_, lbmax, iscore_, rp, rb);
+    if (p_.ngpu == 1 && idx_sel_live(posd_, m, lbmax, xi, rp)) {
+    } else {
     const int ilt = idx_local_threads(m);  // (1024 for <= 32 rows, as measured; 512 above)
     // [q35-idxseg] batched rows (one rank, no KV streaming): the segmented top-512 and selection, per-row positions rp
     const int iseg = (icand_ && iscnt_ && p_.ngpu == 1 && !kvs_ && m <= MAXM) ? std::max(1, (lbmax + IDX_SEG - 1) / IDX_SEG) : 0;
@@ -664,6 +667,7 @@ void Worker::qsa_b(Layer& L, int li, int m, const int* rp, const int* rb, const 
     else
     k_idx_select<<<m, 1024, 0, st_>>>(iscore_, iloc_, posd_, p_, lbmax, xi, isel_, insel_, rp, idx_gk_ && !seg, kvs_ ? L.kvp : KvPool(), rb,
                                       kvs_ && m <= MAXM ? psel_ : nullptr);
+    }
     KCHK("qsa_b select");
     if (qsd) CUDA_CHECK(cudaStreamWaitEvent(st_, pfe1_, 0));
     xpull(xq, 0, m, (size_t)qper(p_) * (qx16b ? 2 : 4), qper(p_));  // (no peer access: the peers' q rows into device memory)
@@ -936,6 +940,7 @@ void Worker::batch_launch(const int* slots, const int* bases, const int* lims, i
     bgap_te1_ = bgap_now();
     bnseg_ = nseg;
     brps_ = k + 1;
+    bragged_ = ragged;
     bslots_.assign(slots, slots + nseg);
     // grammar masks: a constrained slot steps alone; its batch of one applies the mask rows (upload_mask, one per row
     // of the segment) in the head of the last stage (mode B: pipeline stages run batched steps only). Otherwise the

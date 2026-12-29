@@ -21,7 +21,7 @@ import time
 
 import numpy as np
 
-from .sources import (Refused, Resolver, exact_check, foreign, load_qconfig, method_of, quantized_modules, read)
+from .sources import (CtAsGptq, Refused, Resolver, exact_check, foreign, load_qconfig, method_of, quantized_modules, read)
 from .st import ESIZE, NP, FormatError, Source, Writer, bf16_to_f32, f32_to_bf16, read_header, to_f32
 from .targets import convert_scales, dequant_bf16, verify_linear, write_linear
 
@@ -146,7 +146,8 @@ class QwenFlashNext:
             if b + ".weight" in S:
                 raise Refused(f"{b}: 16-bit in the source, the Flash-Next engine runs routed experts in INT4 only "
                               "(no RTN of routed experts; give an AutoRound / GPTQ export or --experts-gptq)")
-            raise Refused(f"{b}: missing (no .qweight)")
+            raise Refused(f"{b}: missing (no .qweight" + (" / .weight_packed)" if isinstance(S, CtAsGptq) else ")"))
+        # (a compressed-tensors pack comes through sources.CtAsGptq: the same words under the GPTQ names, issue #208)
         return read(S, b, "gptq_v1", {"bits": 4})
 
 

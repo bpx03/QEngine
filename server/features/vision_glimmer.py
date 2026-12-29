@@ -27,6 +27,7 @@ from features import video
 from features.image_files import as_seen, on_white, open_image
 from features.image_names import Names, places, prompt_ids
 from features.vision_input import VisionUnavailable, content_ids, load_image_bytes
+from qe_env import env_str
 
 MAX_TOKENS = 4096   # of one image (the vendor's processor_config.json)
 CELL = 28 * 28      # pixels of one position
@@ -47,10 +48,19 @@ class Rows:
     """The images of one request in the engine: held while anything holds this object (the prompt's ids do). job None: none, the prompt is
     too long"""
 
-    def __init__(self, engine, job, n):
-        self.job, self.shape = job, (n, None)
+    def __init__(self, engine, job, n, again=None):
+        """again: makes a job with all images, if some are absent from this one"""
+        self.engine, self.shape, self.again = engine, (n, None), again
+        self.take(job)
+
+    def take(self, job):
+        self.job = job
         if job is not None:
-            weakref.finalize(self, engine.lib.qe_vision_release, engine.h, job).atexit = False   # (the engine is gone by then)
+            weakref.finalize(self, self.engine.lib.qe_vision_release, self.engine.h, job).atexit = False   # (the engine is gone by then)
+
+    def bring(self):
+        """The absent images are needed (engine.ImagesDue). The job so far is released with this object. (Never `Changed`: none of them comes from a url)"""
+        self.take(self.again())
 
 
 class Room:
@@ -74,11 +84,11 @@ class Room:
 
 class Shown:
     """An image or a video as it stands in a prompt. run: its ids; keys: of its images in the engine; size: (w, h) of the pixels that are
-    handed over; frames: of a video, two for each key"""
-    __slots__ = ("run", "keys", "rows", "size", "frames")
+    handed over; frames: of a video, two for each key; had: a request had it in the engine"""
+    __slots__ = ("run", "keys", "rows", "size", "frames", "had")
 
     def __init__(self, run, keys, rows, size, frames=None):
-        self.run, self.keys, self.rows, self.size, self.frames = array.array("i", run), keys, rows, size, frames
+        self.run, self.keys, self.rows, self.size, self.frames, self.had = array.array("i", run), keys, rows, size, frames, False
 
 
 class EngineVision:
@@ -99,6 +109,7 @@ class EngineVision:
             self.video, self.no_video = False, video.NO_DECODER
         self.mu, self.room, self.reel = threading.Lock(), Room(MAX_PIXELS), Room(MAX_PIXELS)   # reel: videos, which take long: no picture waits for them
         self.names = Names(lambda s: load_image_bytes(s))
+        self.skips = "qe_vision_job" in engine.fns and env_str("QE_GL_IMAGE_SKIP", "1") != "0"   # QE_GL_IMAGE_SKIP=0: every image the engine no longer has is decoded, as before
         self.known, self.size_of_known = collections.OrderedDict(), 0   # digest, or (digest, frames a second, most of them) -> Shown; their positions
         self.count = {"images": 0, "cached": 0, "unavailable": 0}
         self.failed_at, self.why = None, ""      # the tower's last failure, None: it took a new image since
@@ -152,6 +163,10 @@ class EngineVision:
     @staticmethod
     def words(keys):
         return (ctypes.c_uint64 * (2 * len(keys)))(*[int.from_bytes(d[8 * i:8 * i + 8], "little") for d in keys for i in (0, 1)])
+
+    def known_job(self, keys):
+        """[gl15-img-again] A job, those that the engine does not have are absent"""
+        return self.engine.lib.qe_vision_job(self.engine.h, len(keys), self.words(keys))
 
     def submit(self, keys, pic=None):
         """A job, or a code < 0. pic: (rgb, w, h) of the only key; without it the engine's cache alone"""
@@ -231,11 +246,13 @@ class EngineVision:
                     got = []
 
     # ---- a request
-    def job(self, shown, file):
-        """One job with all images of the request, in its order. Each one the engine does not have is decoded alone and held until all are
-        there. file(i): the bytes of source i"""
+    def job(self, shown, file, skip=False, web=()):
+        """(one job with all images of the request, in its order; how many are absent). Each one the engine does not have is decoded alone and held until
+        all are there. file(i): the bytes of source i. skip [gl15-img-again]: those that an earlier request had there and that are gone are absent, since
+        their K/V is most likely there; if not, the prompt's start says so (Rows.bring). Not those of the sources `web`, urls: they may show something else by now,
+        and only here the prompt can still change"""
         keys = [k for s in shown for k in s.keys]
-        job, held, new = self.submit(keys), [], 0
+        job, held, new, absent = self.submit(keys), [], 0, 0
         try:
             for i, s in enumerate(shown) if job == GONE else ():
                 if s in shown[:i]:
@@ -247,14 +264,16 @@ class EngineVision:
                         gone.append(n)
                     else:
                         held.append(self.taken(j))
-                if gone:
+                if gone and skip and s.had and i not in web:
+                    absent += len(gone)
+                elif gone:
                     new += len(gone)
                     for j in [self.decode(s.keys[0], file(i), s.size)] if s.frames is None else self.roll(s, gone, file(i)):
                         held.append(self.taken(j))
             if new:
                 self.failed_at = None
-            if held:
-                job = self.submit(keys)
+            if job == GONE:
+                job = self.known_job(keys) if absent else self.submit(keys)
             if job < 0:   # (held, and yet not there: the tower failed meanwhile)
                 self.failed("the vision tower failed")
                 raise VisionUnavailable("the vision tower failed; try again later")
@@ -264,8 +283,8 @@ class EngineVision:
             with self.mu:
                 self.count["images"] += len(keys)
                 self.count["cached"] += len(keys) - new if job >= 0 else 0
-        self.told = f"{new} new"
-        return job
+        self.told = f"{new} new" + (f", {absent} not decoded: an earlier request had them" if absent else "")
+        return job, absent
 
     def expand(self, ids, images):
         """expand_sources for files in memory; the ids as a list"""
@@ -278,13 +297,15 @@ class EngineVision:
         base64, of a video (source, frames a second, most of them); known ones are not read again, but for the urls `again` (Names.of).
         (ids as an array('i'), Rows, no positions of their own, 0)"""
         with self.names.request() as read:
-            what, files = [], {}
+            what, files, web = [], {}, set()
             for i, s in enumerate(sources):
                 film = isinstance(s, tuple)
                 try:
                     dg, data = read.of(s[0] if film else s, i in again)
                 except Exception as ex:
                     raise ValueError(f"{'video' if film else 'image'} {i + 1} of {len(sources)}: {ex}") from ex
+                if (s[0] if film else s).startswith(("http://", "https://")):
+                    web.add(i)
                 what.append((dg, s if film else None, *(s[1:] if film else (None, None))))
                 if data is not None:
                     files[i] = data
@@ -301,17 +322,18 @@ class EngineVision:
                 return files[i]
             while True:   # (every source is read again once at most)
                 try:
-                    r = self._expand(ids, what, file)
+                    r = self._expand(ids, what, file, web)
                     break
                 except Changed:
                     pass
+            files.clear()   # (Rows.bring reads them again, if it comes to that)
             if self.too_long(r[0]):   # (the route refuses it)
                 read.drop()
             elif video.COUNTS.get():   # (of a picture only the header was looked at, and the request itself reads the file again)
                 read.drop(but=[s[0] for s in sources if isinstance(s, tuple)])
             return r
 
-    def _expand(self, ids, what, file):
+    def _expand(self, ids, what, file, web=()):
         at = sorted(places(ids, self.pad) + (places(ids, self.vid) if self.video else []))
         if [ids[p] == self.vid for p in at] != [film is not None for _, film, *_ in what]:
             raise ValueError(f"{len(what)} images but {len(at)} image placeholders")
@@ -336,7 +358,10 @@ class EngineVision:
         if video.COUNTS.get():
             self.keep([(x, s) for x, s in zip(what, shown) if x[1] is not None])   # (looking at a video can take minutes, a picture's header nothing)
             return out, Rows(self.engine, None, rows), None, 0
-        rows = Rows(self.engine, self.job(shown, file), rows)
+        job, absent = self.job(shown, file, self.skips, web)
+        for s in shown:
+            s.had = True
+        rows = Rows(self.engine, job, rows, (lambda: self.job(shown, file)[0]) if absent else None)
         self.keep(zip(what, shown))   # (only of files that could be read)
         return out, rows, None, 0
 

@@ -675,6 +675,7 @@ class HarmonyThinkIds:
 # ---- the format behind the ChatFormat interface (formats/base.py); imports here keep the module's head as it was
 from core.history import once  # noqa: E402
 from formats.base import ChatFormat  # noqa: E402
+from formats.dates import Dates  # noqa: E402
 from formats.settled import USER, Rule  # noqa: E402
 from qe_env import env_str  # noqa: E402
 
@@ -699,6 +700,9 @@ _ONCE = """{%- set final_answer = namespace(last=-1) %}
     {%- endif %}
 {%- endfor %}
 """
+# the template knows no date but today's: with this one the date of the conversation (formats/dates.py)
+_TODAY = 'strftime_now("%Y-%m-%d")'
+_DATE = '(current_date if current_date is defined else strftime_now("%Y-%m-%d"))'
 
 
 class CallsUntilFinal(Rule):
@@ -722,11 +726,16 @@ class HarmonyFormat(ChatFormat):
     REPLY_TAGS = TAGS  # (a reply is several messages, each with its <|start|>)
     Parser = HarmonyParser
 
+    def __init__(self):
+        self.dates = Dates()
+
     def render(self, gen, r_msgs, r_tools, kw, guard, guard_think):
         # gpt-oss always reasons: thinking off = the lowest effort (the template has no off switch)
         kw = dict(kw)
         if kw.pop("enable_thinking", True) is False and kw.get("reasoning_effort") is None:
             kw["reasoning_effort"] = gen.profile.defaults.get("no_effort", "low")
+        if kw.get("current_date") is None:   # (a client may set it: chat_template_kwargs)
+            kw["current_date"] = self.dates.of(r_msgs)
         return gen.tmpl.render(r_msgs, r_tools, **kw)
 
     def prepare(self, messages):
@@ -745,11 +754,12 @@ class HarmonyFormat(ChatFormat):
         return out
 
     def tuned(self, src):
+        src = src.replace(_TODAY, _DATE)
         return src.replace(_LOOP, _LOOP + _ONCE).replace(_SEARCH, _FOUND) if src.count(_LOOP) == src.count(_SEARCH) == 1 else src
 
     def settled(self, template):
         if template == "5870c0835b5f5e1f":
-            return CallsUntilFinal({"reasoning_effort": None, "model_identity": None, "builtin_tools": None})
+            return CallsUntilFinal({"current_date": None, "reasoning_effort": None, "model_identity": None, "builtin_tools": None})
 
     def split_cut(self, parser):
         k = getattr(parser, "open_at", None)  # (the parser closed the open body itself)

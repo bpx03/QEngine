@@ -58,13 +58,14 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
             if (strcmp(g, "int8") && strcmp(g, "bf16")) throw std::runtime_error("mistral5: M5_GDP must be int8 or bf16");
             c.gdp8 = !strcmp(g, "int8");
         }
-        const char* v = getenv("M5_KV");                   // split (default): every card holds the K/V rows of a third of the positions; copy: all of them, a third of the context (attention_split.cuh); ram: split, K/V rows in host RAM
+        const char* v = getenv("M5_KV");                   // split (default on three and four cards): every card holds the K/V rows of its share of the positions; copy: all of them, a shorter context (attention_split.cuh); ram (default on one and two cards): split, K/V rows in host RAM
         if (v && *v) {
             if (strcmp(v, "copy") && strcmp(v, "split") && strcmp(v, "ram")) throw std::runtime_error("mistral5: M5_KV must be split, copy or ram");
             c.kv_split = strcmp(v, "copy") != 0, c.kv_ram = !strcmp(v, "ram");
         } else if (ng_pick(true, false, false, false)) c.kv_ram = true;
         if (ng_pick(true, false, false, false))                // switches of the builds for several cards that do nothing here: said, not silent
-            for (const char* n : {"M5_COLD", "M5_KV_SPLIT", "M5_COLD_FOLLOW"}) if (const char* q = getenv(n); q && *q) fprintf(stderr, "mistral5: %s has no effect on one card (the routed experts lie by place: M5_XCOPY, M5_SWAP; the K/V rows of all heads on the one card)\n", n);   // one card: the K/V rows in host RAM unless M5_KV says otherwise: on the card a position costs 5,940 B that the routed experts' slots lose (memory_one.h), in host RAM 1,224
+            for (const char* n : {"M5_COLD", "M5_KV_SPLIT", "M5_COLD_FOLLOW", "M5_PROMOTE"}) if (const char* q = getenv(n); q && *q) fprintf(stderr, "mistral5: %s has no effect on one card (the routed experts lie by place: M5_XCOPY, M5_SWAP; the K/V rows of all heads on the one card)\n", n);   // one card: the K/V rows in host RAM unless M5_KV says otherwise: on the card a position costs 5,940 B that the routed experts' slots lose (memory_one.h), in host RAM 1,224
+        if (const char* q = getenv("M5_PROMOTE"); ng_pick(false, false, true, true) && q && *q) fprintf(stderr, "mistral5: M5_PROMOTE has no effect on three and four cards (the build for two cards alone lets experts change places)\n");   // two cards: experts in host RAM that are picked often change places with rarely picked ones in VRAM (1, on; same text); 0: the places stay as loaded
         if (const char* t = getenv("M5_KV_RAM_TOKENS"); t && *t) {   // M5_KV=ram: the pool of all conversations together, in positions (4M, 500K) or host memory (20G); default: what host RAM and VRAM give
             char* e = nullptr;
             const double x = strtod(t, &e);
@@ -126,6 +127,17 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
         if (planned) plan();
         for (c.ctx = planned ? c.ctx : fit_context(c, want);;) {
 #elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3            // (one card: its start plan is B4 of)
+        // Two cards, nothing set about it: the K/V rows lie in host RAM, and what they took of the cards holds routed experts [m5-2c-kvram]: an expert in host RAM costs every token, a K/V row there
+        // about 3 % of a step. The host pins 4 GB less at the start (46 experts a layer) and the rows as the pool fills, 10 GB for all of it. M5_KV=split: as in 2.7.1
+        int rows_out = 0;                                  // 0: as set; 1: in host RAM, with room for a whole context; 2: that did not fit there: on the cards; 3: that neither: in host RAM with the context that fits
+        double keep = 0;
+#if M5_NG == 2
+        if (auto set = [](const char* n) { const char* q = getenv(n); return q && *q; }; !set("M5_KV") && !set("M5_COLD") && !set("M5_COLD_KEEP_GB")) {
+            int g = 0; double image = 0;
+            if (const char* q = getenv("M5_VISION_ROOM"); !q || sscanf(q, "%d:%lf", &g, &image) != 2) image = 0;   // (the server sets it with --vision 1)
+            if (rows_to_host(c, std::min(want, 1 << 20), image)) rows_out = 1, c.ram_must = true, keep = c.cold_keep;
+        }
+#endif
         for (c.ctx = fit_context(c, want);;) {
 #endif
             try { h->e = std::make_unique<Engine>(c); break; }
@@ -133,6 +145,11 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
 #if M5_NG == 4
                 if (!strstr(x.what(), "cannot allocate") && !(planned && strstr(x.what(), "no VRAM for"))) throw;   // the latter: the experts' own range (load.cuh)
 #elif M5_NG == 1 || M5_NG == 2 || M5_NG == 3
+                if ((rows_out == 1 && strstr(x.what(), "host") && !strstr(x.what(), "experts per layer")) || (rows_out == 2 && !strstr(x.what(), "cannot allocate"))) {   // host memory that is short, cannot be pinned, or that the cards cannot use (short for the experts: the other way needs more of it)
+                    rows_out++, c.kv_ram = rows_out == 3, c.ram_must = false, c.cold_keep = c.kv_ram ? keep : 0, c.ctx = fit_context(c, want);
+                    fprintf(stderr, "mistral5: this start does not fit (%s): once more with the K/V rows %s\n", x.what(), c.kv_ram ? "in host RAM and the context that fits" : "on the cards (M5_KV=split)");
+                    continue;
+                }
                 if (!strstr(x.what(), "cannot allocate")) throw;
 #endif
 #if M5_NG == 4

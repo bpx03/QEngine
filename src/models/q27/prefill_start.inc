@@ -588,14 +588,13 @@ int Engine::start_begin(const int* ids, int n, int k, unsigned long long affinit
     }
     // the prompt-end state is saved at n - 1 (the last token prefilled in a pass of its own): a
     // state at n cannot serve the identical prompt again (at least one token is recomputed for
-    // the logits), so a repeat used to fall back to the last checkpoint. Only for long prefills:
-    // the extra one-token pass costs about one decode step.
+    // the logits), so a repeat used to fall back to the last checkpoint. Only for long prefills and new
+    // images (snap_end_cut): the extra one-token pass costs about one decode step.
     pf.tail_from = tail_ckpt_ > 0 ? n - tail_ckpt_ : n;
     pf.last_ck = from;
-    if (end_cut_ > 0 && n - from >= end_cut_ && n - 1 > from && !img_rows) {
-        marks.push_back(n - 1);
-        pf.end_snap = n - 1;
-    }
+    const bool new_img = img_rows > 0 && std::any_of(ids + from, ids + n, [](int t) { return t >= kImgToken; });
+    pf.end_snap = snap_end_cut(n, from, end_cut_, new_img);
+    if (pf.end_snap) marks.push_back(pf.end_snap);
     {
         int div = 0;
         for (auto& q2 : seqs_) div = std::max(div, lcpk(q2.seq, q2.sk, sk, ids, n));

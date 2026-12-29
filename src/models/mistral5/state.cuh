@@ -37,6 +37,7 @@ struct Layer {
     unsigned char *lo1 = nullptr, *lo2 = nullptr;                                    // row scales of the experts for the INT8 prefill [512][rows]
     float *y = nullptr, *ydb = nullptr;                                              // GDP, steps with several rows: the rows of the last step until commit
     float* bias = nullptr; bf16* lnw = nullptr;                                      // router bias, latent norm
+    unsigned* hits = nullptr; unsigned short *tie = nullptr, *inv = nullptr;         // moe_promote.cuh: picks by place (card 0), the first number of the expert of a place, the place of a first number
     KeepP keep{};                     // experts of the decode steps that stay in VRAM (moe_keep.cuh)
     unsigned short* xt = nullptr;     // XTAB: the layer's table of places [512][w1, w2] (moe_tab.cuh); ew1.p and ew2.p are then the base of the places, and an expert's number its place
     KvC kc;                           // Config::kv_ram: the layer's cache of K/V rows; kv then points into host memory
@@ -179,6 +180,7 @@ inline double pool_spare(int g) {
 }
 // Cold experts (load.cuh): GiB that the experts leave free on a card beside pool_spare, for the buffers after the load, graphs and the K/V pool; M5_COLD_KEEP_GB sets it
 constexpr double COLD_KEEP_GB = 4.0;
+inline double cold_keep_gb(const Config& c) { return env_double("M5_COLD_KEEP_GB", c.cold_keep > 0 ? c.cold_keep : COLD_KEEP_GB); }   // GiB a card keeps free after the experts (4; two cards with the K/V rows in host RAM by default: what context and pool need, about 1.5): more: a longer context, more experts in host RAM
 constexpr double STALL_S = 10;        // host: cards that finish no prefill block or no token for this long have stopped
 // the first non-finite value of a row (bad_at), reported by a card: the row's state is lost
 static void check_bad(unsigned x, int row, const std::string& at) {
@@ -220,8 +222,20 @@ struct Engine::Impl {
     // Config::kv_ram (step_pool.cuh): pages of a state (1 without), the cards' host arrays of K/V rows, pages registered from 0 on, the start line
     int sr = 1; char* hkv[NG] = {}; int* kmap[NG] = {}; std::vector<char*> regs[NG]; u64 hlen[NG] = {}; int pinned = 0; std::mutex pin_mu; std::string ram_line;
     u64 slab_in[NG] = {}; std::chrono::steady_clock::time_point ahead_at;   // bytes of the card's next slab that are faulted in; no try to pin ahead before
-    const unsigned short* heat_ids[64] = {};   // block b: checkpoint id of each expert place (moe_heat.h) when the experts are in heat order, else null (places = ids)
-    int ck_id(int b, int place) const { return heat_ids[b] ? heat_ids[b][place] : place; }   // test output (--check, --taps) names checkpoint ids (review 8 N-L2)
+    std::array<unsigned short, NEXP> ckid[64] = {};        // block b: checkpoint id of each expert place (moe_heat.h; moe_promote.cuh moves them)
+    int ck_id(int b, int place) const { return ckid[b][place]; }   // test output (--check, --taps) names checkpoint ids (review 8 N-L2)
+    struct Promo; std::unique_ptr<Promo> promo;          // moe_promote.cuh: experts change places while the server runs (two cards)
+    void promo_init(); void promo_pass(int n);
+    template <class P> void promo_of(P& p, const Layer& l) const {   // the router's job of a prompt
+#if M5_NG == 2
+        p.tie = l.tie, p.inv = l.inv;
+#endif
+    }
+    void promo_of(GatherP& p, const Card& c, const Layer& l) const {   // of a step; a pass over the drafts has the MTP layer's experts, which stay where they are
+#if M5_NG == 2
+        if (!c.pass) p.hits = l.hits, p.tie = l.tie;
+#endif
+    }
     bool ram_pin(int top);            // host rows of pages below top+1 registered (slabs of RAM_SLAB pages)
     int ram_unpin(int top);           // host rows above the slab of page top given back (no page there held, nothing in flight); pages released
     int ram_ahead(int top, bool pin);   // a piece of the same ahead of time, on the copier's thread
@@ -319,6 +333,7 @@ struct Engine::Impl {
     bool page_ok(int p) const { return ends ? p > 0 && p < npages : pool_page(p, npages, sr); }
     std::array<int, SPG> spare() const { return spare_state(ends ? ends.nst - 1 : 1); }
     void set_pages(int seq);          // the tables on the cards
+    void check_cached(const PageSet& p);   // test (step_fault.cuh)
     cudaStream_t xs[NG] = {}; char* stage[NG][2] = {};   // of move(): a copy stream and two pieces of pinned memory per card
     float* gdp_state(const Card& k, const Layer& l, int seq) const { return l.S + spages[seq][l.g] * k.ss(); }
     float* ring(const Card& k, const Layer& l, int seq) const { return l.hist + spages[seq][l.g] * k.ss(); }
@@ -344,6 +359,7 @@ struct Engine::Impl {
     struct Batch; std::unique_ptr<Batch> batch;
     // lookup drafts (Config::lookup, step_plan.h): per sequence its history, back-off and chance; 0: lookup is off
     std::vector<LkSeq> lk;
+    LkRest lk_rest;                   // of conversations between two turns
     std::unique_ptr<RoundCosts> rcost;   // of Engine::round
     RoundCosts& costs() { if (!rcost) rcost.reset(new RoundCosts(cfg.gdp8)); return *rcost; }
     LkSeq* lks(int seq) { if (!cfg.lookup || !cfg.mtp) return nullptr; if (lk.empty()) lk.resize(cfg.seqs); return &lk[seq]; }

@@ -9,8 +9,10 @@
 // Prompts in flight with a common beginning compute it once: the later ones wait and branch off from the first.
 // Host copies are made behind the reply, so a slot can be given up at once when another conversation needs its pages: the least recently used first.
 #pragma once
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <condition_variable>
 #include <cstdint>
 #include <map>
@@ -20,6 +22,7 @@
 #include <thread>
 #include <vector>
 #include "../../common/lookup_host.h"
+#include "../../common/memory_host.h"
 #include "drafter_tree.h"
 #include "engine.h"
 
@@ -38,7 +41,16 @@ public:
     void set_limit(size_t bytes) { limit_ = bytes / Engine::UNIT_AT; wake_.notify_one(); }
     size_t shrink();                                          // gives slabs without a used unit back to the system; bytes
 private:
-    static constexpr int SPARE = 8;
+    // slabs kept free (GLIMMER_SPARE_SLABS): 8; Windows: one for every 8 GB of RAM, 2 to 8 (each 66 MB pinned, which the system never pages out)
+    const int SPARE = [] {
+        const char* e = getenv("GLIMMER_SPARE_SLABS");        // host slabs of 66 MB kept free for copies of idle conversations, at least 1
+        if (e && *e) return std::max(1, atoi(e));
+#ifdef _WIN32
+        return std::clamp((int)(qe_hostmem::total() / (size_t)8e9), 2, 8);
+#else
+        return 8;
+#endif
+    }();
     bool grow(std::unique_lock<std::mutex>& l, bool aside);
     Engine& e_;
     mutable std::mutex m_;
@@ -88,7 +100,7 @@ struct ImageRun { int pos, n, row; };                          // positions of a
 struct Reply {                                                // a running prompt or reply
     Conv* c = nullptr;
     Sampling smp;
-    bool fresh = true;                                        // no row of the prompt was computed yet
+    bool fresh = true;                                        // no row of the prompt was computed yet: it may still go on from another one's. Never with absent images: that way can fail, and then nothing is reused
     bool computed = false;                                    // the prompt is; its last row's logits are held by the engine
     int job = 0;                                              // its images (Engine::images_submit), 0: none
     bool ready = false;                                       // their rows are there
@@ -124,8 +136,10 @@ public:
     Sessions(Engine& e, int slots, size_t host_bytes, bool ahead = false);   // ahead: host memory is allocated by a thread of its own
     // A prompt: returns its slot, -1: no room now. reused(slot): positions taken from K/V
     // job: of its images; the i-th run of ids from IMG_TOKEN on is image i. Such ids name the content and are compared as tokens are. The prompt holds
-    // the job until its rows are read; begin() refuses with -1 only for want of room
-    int begin(const int* ids, int n, int system_end, const SteerRow& steer, const Sampling& s, int job = 0);
+    // the job until its rows are read; begin() refuses with -1 only for want of room. least: the images before this position may be absent, their K/V has to be reused.
+    // Is less there, now or behind what the start had to give up, it refuses with IMAGES_DUE, and nothing of the prompt stays
+    static constexpr int IMAGES_DUE = -7;                     // qe_start_vision
+    int begin(const int* ids, int n, int system_end, const SteerRow& steer, const Sampling& s, int job = 0, int least = 0);
     int reused(int slot) const { return reused_.at(slot); }
     int prefill(int slot, int budget);                        // up to `budget` prompt tokens; 1: done, 0: more to do, -1: the pool is full, -3: its images failed
     // One forward over several prompts, in the order of their priority, up to `budget` tokens together. done[i] as prefill's result, with
@@ -140,6 +154,9 @@ public:
     void release(int slot);                                   // the reply is over (or the prompt dropped); its K/V stays
     void set_limit(int slot, int tokens) { reply(slot).limit = tokens; }
     void set_no_lookup(int slot, bool off) { Reply& r = reply(slot); r.no_lookup = off; if (off) r.copy.clear(); }
+    bool keep_distinct = false;                               // no free slot: a conversation that another one stands in for goes before the least recently used one
+    long long compare_most = 4 << 20;                         // tokens this may read for a slot (a start compares its prompt with all conversations anyway)
+    long long compared = 0, stood_in = 0;                     // for tests: tokens read so far; slots that another one than the least recently used gave up
     int context = 1 << 30;                                    // positions a conversation may have. The server ends a reply 8 before (job.py): no step goes on behind that
     int probe(const int* ids, int n, const SteerRow& steer) const;     // positions a prompt would reuse now
     // Host copies of idle conversations into free host memory, about so many pages; false: nothing left to do, or no memory for it
@@ -176,7 +193,7 @@ private:
     int needs(const Conv* c, int n) const;                    // global pages (rings included) a conversation still has to get to hold n positions; null: a new one
     int promised(const Conv* except) const;                   // the same of all prompts in flight
     bool make_room(int pages, const Conv* except);            // gives up idle slots until so many global pages are free
-    int free_slot(const Conv* except);
+    int free_slot(const Match& m);                            // for a prompt that goes on from m
     void give_up(Conv& c);                                    // off the card
     void drop(Conv* c);                                       // everything
     bool keep(Conv& c, int pos, Host how = EVICT);            // saves the window at pos

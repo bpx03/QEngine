@@ -33,6 +33,8 @@ can differ where the read sits in an `#ifdef QE_Q35` branch (e.g. `FLASH_STATE16
 | `FLASH_EC_REFILL` | 1 | placement at admission + expert-cache refill from unused KV room | `kv_place.h` |
 | `FLASH_KV_AUTO_1CARD` | 0 | 1: one card with more than 24 GiB sizes its K/V pool from the VRAM left once every routed expert is resident (2 and more cards always do) | `load_alloc.cuh` `alloc_state`, `exchange_pp_plan.h` `pool_from_vram` |
 | `FLASH_LK_DFL` | 1 | copied lookup drafts beside the DFlash2 drafter (needs `FLASH_LOOKUP=1`); `FLASH_LK_DFL_*` = match lengths and back-off | `drafter_lookup.h` (`dfl_hi`, `LkAdapt`), `step_spec.cuh` |
+| `FLASH_IDX_LIVE` | 1 | block selection over the live length: same scores, thresholds and lists, faster from about 16K tokens on; lists on one card, scores on every card | `kernels/attention_indexer_live.cuh`, `step_layer.cuh` `idx_live_init` |
+| `FLASH_MOE_GUG_NT` | 1 | batched MoE gate_up compiled for 2, 3 or 4 tiles of 8 rows; same bits | `kernels/moe.cuh` `k_moe_gu_g` |
 | `FLASH_IDX_TC_DEC` | 0 | decode indexer scores on tensor cores; replies can change at near-ties | `kernels/attention_indexer.cuh` `k_idx_score_tcb` |
 | `FLASH_IDX_SELSEG256` | 0 | segmented block selection for 8-row steps at the 262,144 context | `kernels/attention_indexer.cuh` `k_idx_select_seg` |
 

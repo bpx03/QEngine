@@ -28,20 +28,22 @@ char* Engine::Impl::borrow(Card& k, size_t bytes, uint32_t& first, uint32_t& pag
 }
 
 // ---- card 1 of three. Whole chunks; the copies that lie there are lost (a prompt that wants them sends them again)
-static size_t fresh_chunks(const qe_vmm::Range& vm) {         // bytes that could be mapped now and leave the card's margin free
+static size_t fresh_chunks(const qe_vmm::Range& vm, double keep) {   // bytes that could be mapped now and leave the card's margin free
     size_t f = 0, t = 0;
-    if (cudaMemGetInfo(&f, &t) != cudaSuccess || (double)f <= FRONT_MARGIN) return 0;
-    return std::min((size_t)(((double)f - FRONT_MARGIN) / vm.chunk) * vm.chunk, vm.total - vm.mapped_bytes());
+    if (qe_mem_info(&f, &t) != cudaSuccess || (double)f <= keep) return 0;
+    const double room = std::min((double)f - keep, commit_left() - COMMIT_LEAST);   // (Windows: the commit left too; the tower's own buffers are in the margin of the start)
+    if (room <= 0) return 0;
+    return std::min((size_t)(room / vm.chunk) * vm.chunk, vm.total - vm.mapped_bytes());
 }
 size_t Engine::Impl::copies_room() {
     if (!front.can || front.pause) return tower.copies_bytes;   // (pause: another program took memory of this card a moment ago)
     on(cards[1]);                                            // (a block that the tower has there lies in what is mapped: a larger one takes its place)
-    return std::min(IMG_COPIES_MOST, front.vm.mapped_bytes() + fresh_chunks(front.vm)) / front.vm.chunk * front.vm.chunk;
+    return std::min(IMG_COPIES_MOST, front.vm.mapped_bytes() + fresh_chunks(front.vm, cards[1].keep)) / front.vm.chunk * front.vm.chunk;
 }
 char* Engine::Impl::borrow_copies(size_t bytes) {
     Card& k = cards[1];
     on(k);
-    const size_t ch = front.vm.chunk, want = (bytes + ch - 1) / ch * ch, had = front.vm.mapped_bytes(), fresh = std::min(want, fresh_chunks(front.vm));
+    const size_t ch = front.vm.chunk, want = (bytes + ch - 1) / ch * ch, had = front.vm.mapped_bytes(), fresh = std::min(want, fresh_chunks(front.vm, k.keep));
     if (had + fresh < want) return nullptr;
     sync_copies(), on(k);                                    // nobody writes or reads a copy; the new chunks are zeroed on the stream of the tower's kernels
     if (fresh) front.vm.map_upto(had + fresh, k.s, nullptr, p2p);
@@ -87,6 +89,15 @@ bool Engine::images_init(int max_tokens) {
     if (!glv::Vision::present(p->cfg.model)) return false;
     glv::Options o;
     o.max_tokens = max_tokens > 0 ? max_tokens : glv::MAX_TOKENS, o.peer = false, o.cut_images = false;
+    // GLIMMER_IMAGE_CACHE_GB: the cache of image rows, pinned host memory that grows with use; 2 GB (2^31 bytes). Windows default: a 32nd of the RAM, at most that
+    // (16 GB of RAM: 0.5 GB, 4 slabs of 8,192 rows; images in use may still take more)
+    const char* ce = getenv("GLIMMER_IMAGE_CACHE_GB");
+#ifdef _WIN32
+    const double cache = ce && *ce ? atof(ce) * 1e9 : std::min((double)o.cache_bytes, qe_hostmem::total() / 32.);
+#else
+    const double cache = ce && *ce ? atof(ce) * 1e9 : (double)o.cache_bytes;
+#endif
+    o.cache_bytes = (size_t)std::max(0., cache);
     t.max_tokens = o.max_tokens;
     // its cards: card 0 (images), then every other one that has memory to lend. QE_VISION_CARDS=1: card 0 alone, as up to build 4
     const char* e = getenv("QE_VISION_CARDS");
@@ -106,13 +117,15 @@ bool Engine::images_init(int max_tokens) {
 bool Engine::images_read(bool quiet) { return !p->tower.v || p->tower.v->read_ahead(quiet); }
 bool Engine::images_busy() const { return p->tower.v && p->tower.v->busy(); }
 int Engine::image_tokens(int w, int h) const { return p->tower.v ? glv::Vision::tokens(w, h, p->tower.max_tokens) : 0; }
+static std::vector<glv::Key> keys_of(int n, const unsigned long long* key) {
+    std::vector<glv::Key> k;
+    for (int i = 0; i < n; i++) k.push_back({key[2 * i], key[2 * i + 1]});
+    return k;
+}
+int Engine::images_job(int n, const unsigned long long* key) { return !p->tower.v || n < 1 || !key ? glv::Vision::UNUSABLE : p->tower.v->submit_cached(keys_of(n, key), true); }
 int Engine::images_submit(int n, const char* const* rgb, const int* w, const int* h, const unsigned long long* key) {
     if (!p->tower.v || n < 1) return glv::Vision::UNUSABLE;
-    if (!rgb) {
-        std::vector<glv::Key> k;
-        for (int i = 0; i < n; i++) k.push_back({key[2 * i], key[2 * i + 1]});
-        return p->tower.v->submit_cached(k);
-    }
+    if (!rgb) return p->tower.v->submit_cached(keys_of(n, key));
     std::vector<glv::Image> v;
     for (int i = 0; i < n; i++) v.push_back({reinterpret_cast<const uint8_t*>(rgb[i]), w[i], h[i], key ? glv::Key{key[2 * i], key[2 * i + 1]} : glv::Key{}});
     return p->tower.v->submit(v);

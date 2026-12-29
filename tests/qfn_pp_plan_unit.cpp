@@ -39,6 +39,34 @@ static void pool_1card_rows() {
     EXPECT(!pool_from_vram(1, true, false, 48 * GiB));  // a second worker of the card (D3) or a stage keeps one context
 }
 
+// [pp-pieces] a micro-batch queued before the K / V rows in use reached the big-batch tails: the stage runs it in pieces that fit
+// (before: as it was cut, and prefill_batch's CHECK ended the process with every open request)
+static void batch_pieces_rows() {
+    using V = std::vector<int>;
+    const RankRoom ok{true, 4608}, no{false, 4608};
+    // the crash of 2.7.1, Flash-Next: 8,047 rows, 4,608 of them have memory of their own; Qwen4: 8,192 rows, 6,144
+    EXPECT(batch_pieces(8047, {no}, 512) == V({4096, 8047}));
+    EXPECT(batch_pieces(8192, {RankRoom{false, 6144}}, 2048) == V({4096, 8192}));
+    EXPECT(batch_pieces(8047, {ok}, 512) == V({8047}));   // room: as it was cut
+    EXPECT(batch_pieces(4608, {no}, 512) == V({4608}));   // the middle rows need no room
+    EXPECT(batch_pieces(1, {no}, 512) == V({1}) && batch_pieces(1, {ok}, 512) == V({1}));
+    EXPECT(batch_pieces(4609, {no}, 512) == V({2560, 4609}));  // no piece of one row behind a full one
+    EXPECT(batch_pieces(16384, {no}, 512) == V({4096, 8192, 12288, 16384}));
+    // PP x TP: one answer for all ranks of a stage, the rank with the least room decides
+    EXPECT(batch_pieces(8047, {ok, no}, 512) == V({4096, 8047}) && batch_pieces(8047, {no, ok}, 512) == V({4096, 8047}));
+    EXPECT(batch_pieces(8047, {RankRoom{false, 4608}, RankRoom{false, 2560}}, 512).size() == 4);
+    EXPECT(batch_pieces(8047, {ok, RankRoom{true, 512}}, 512) == V({8047}));  // (a rank with room does not limit)
+    // every size and unit: whole, ascending, no piece over the middle rows of a rank without room, as few as possible
+    for (int unit : {512, 2048})
+        for (int mid : {unit, 3 * unit, 4096 + unit, 1000})
+            for (int m = 1; m <= 12 * unit; m += 37) {
+                const V e = batch_pieces(m, {RankRoom{false, mid}, RankRoom{true, 1}}, unit);
+                bool good = !e.empty() && e.back() == m && (int)e.size() == (m + mid - 1) / mid;
+                for (size_t k = 0, at = 0; k < e.size(); at = e[k++]) good = good && e[k] > (int)at && e[k] - (int)at <= mid;
+                if (!good) { fprintf(stderr, "batch_pieces(%d, mid %d, unit %d)\n", m, mid, unit); EXPECT(good); return; }
+            }
+}
+
 static void table() {
     const ModelBytes mb;
     const CostModel cm;
@@ -910,6 +938,7 @@ int main(int argc, char** argv) {
         EXPECT(!slot_lazy_pick(true, 1, 40960, 57344, true, 2));             // one slot: nothing to defer
     }
     r2fix_common_rows();
+    batch_pieces_rows();
     if (fails) { fprintf(stderr, "%d failures\n", fails); return 1; }
     printf("qfn_pp_plan_unit: all passed\n");
     return 0;

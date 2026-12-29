@@ -653,12 +653,12 @@ void Worker::hop_out(const float* src, size_t off, int rows, cudaStream_t s) {
 void Worker::pp_in_rows(float* dst, int m) {
     if (p_.first() || !p_.pp()) return;
     CHECK(pp_hin_, "flash: pipeline stage %d: no input rows (pp_io) for this call", p_.stage);
-    hop_in(dst, pp_hin_, m, st_);
+    hop_in(dst, pp_hin_ + (size_t)pp_row0_ * pp_rowb(), m, st_);
 }
 void Worker::pp_out_rows(const float* src, int m) {
     if (p_.last() || !p_.pp() || pp_skip_out_) return;
     CHECK(pp_hout_, "flash: pipeline stage %d: no output rows (pp_io) for this call", p_.stage);
-    hop_out(src, 0, m, st_);
+    hop_out(src, (size_t)pp_row0_, m, st_);
 }
 
 Worker::KvArrays Worker::kv_arrays(int li) {

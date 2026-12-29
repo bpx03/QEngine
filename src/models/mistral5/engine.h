@@ -35,6 +35,13 @@ constexpr int MAXR = 32;                                // rows per step the buf
 struct Steer { int vec = -1, mode = 1, lo = 0, hi = -1; float scale = 1.f; };
 constexpr const char* STEER_LAYERS = "a layer is a block here, a mixer with the FFN behind it, 40 in all; params.json counts every mixer and every FFN, 72 in all";
 
+struct PromoCfg {                      // experts that change places (moe_promote.h)
+    int every = 32;                    // tokens between two looks at the counts
+    int most = 32;                     // pairs of a pass
+    int margin = 8;                    // so many more picks than the one that goes (4, 8 and windows of 1,024 and 4,096 rows: the same speed, 8 with a third fewer swaps than 4)
+    int prior = 100;                   // percent, see promo_pick
+    int window = 1024;                 // rows whose picks count: with twice as many the counts are halved
+};
 struct Config {
     std::string model = "models/Mistral-5-Nano";
     std::vector<float> steer;   // steering vectors [vector][add, project][blocks][H] (qsteer::steer_pack); empty: none, and Engine::steer does nothing
@@ -62,6 +69,10 @@ struct Config {
     // routed experts per MoE layer whose slices live in host RAM, read over PCIe (the least routed: moe_heat.h); -1: 3 cards none, 2 cards as many as VRAM needs (M5_COLD_KEEP_GB);
     // -2: as many as VRAM needs on 3 cards too (the server's fallback when not even a 4,096 context fits beside all experts, capi.cpp)
     int cold = -1;
+    double cold_keep = 0;  // two cards, K/V rows in host RAM by default: GiB that the experts leave free on a card (M5_COLD_KEEP_GB goes before it; 0: COLD_KEEP_GB)
+    long long ram_most = 0;   // positions of the pool at most (0: what fits)
+    bool ram_must = false; // the start fails where the host has no room for the rows of one whole context, instead of a shorter one (the server then tries the cards)
+    bool promote = ng_pick(false, true, false, false); PromoCfg promo;   // two cards: experts in host RAM that the router picks often change places with rarely picked ones in VRAM (moe_promote.cuh; same text)
     bool fp8_act = true;   // the vendor's dynamic FP8 rounding of activations; false: test only
     int chunk = 8192;      // rows of a prefill chunk; 0: no prefill buffers, the prompt goes in token by token
     int gather = 16384;    // prefill: tokens from this position on attend to the gathered union of their selections, earlier ones to all rows under a mask
@@ -173,7 +184,7 @@ public:
     void batch_add(int seq, int tok, int left, int eos = -1);
     void batch_add(const Gen& g);                               // goes on where round() stopped, with its drafts and masks; g.o.depth 0: no drafts for it
     // Lookup drafts (Config::lookup): the history a sequence's matches are searched in, its tokens so far with the one it goes on with last; round() and batch_step() add theirs.
-    // on = false: no copied drafts for it. reset() and begin() empty it; a sequence without one gets MTP drafts only
+    // on = false: no copied drafts for it. reset() and begin() empty it; a sequence without one gets MTP drafts only. n = 0: its reply has ended, the history waits for the conversation's next turn
     void lookup(int seq, const int* toks, int n, bool on = true);
     BatchSeq* batch_at(int seq);                                // 0: not in the batch
     void batch_drop(int seq);
@@ -269,6 +280,7 @@ private:
 };
 
 int context_that_fits(const Config& c);                         // a first guess from the free memory of the cards, for one conversation with the MTP layer
+bool rows_to_host(Config& c, int ctx, double image);   // two cards: K/V rows in host RAM for a context of ctx (kv_ram, cold_keep, ram_most); image: bytes of the largest image, 0: none. false: the cards have room for all experts, c stays as it is
 #if M5_NG == 4
 struct StartNeed;
 StartNeed start_need(const Config& c);                          // what the start plan (memory_start.h) reckons with: the free memory of the card with the least, bytes of the parts

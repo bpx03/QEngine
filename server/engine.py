@@ -106,6 +106,7 @@ SIGS = {
     "qe_vision_init": (c_int, [c_void_p, c_int]),
     "qe_vision_tokens": (c_int, [c_void_p, c_int, c_int]),
     "qe_vision_submit": (c_int, [c_void_p, c_int, ctypes.POINTER(ctypes.c_char_p), P_int, P_int, ctypes.POINTER(c_u64)]),
+    "qe_vision_job": (c_int, [c_void_p, c_int, ctypes.POINTER(c_u64)]),  # optional (Glimmer): images whose rows are gone may be absent
     "qe_video_tokens": (c_int, [c_void_p, c_int, c_int]),
     "qe_video_submit": (c_int, [c_void_p, c_int, ctypes.POINTER(ctypes.c_char_p), c_int, c_int, ctypes.POINTER(c_u64)]),
     "qe_start_vision": (c_int, [c_void_p, P_int, c_int, c_int, c_u64, c_int, c_int]),
@@ -151,6 +152,11 @@ class ImagesFailed(SequenceFault):
     """[gl15-srv-img] the engine's vision tower failed while a prompt waited for its rows: the request ends with HTTP 503 (the client may
     try again), the server goes on."""
     status = 503
+
+
+class ImagesDue(SequenceFault):
+    """[gl15-img-again] qe_start_vision returned -7: images that were left out of the job (their K/V was going to be reused) are needed after all.
+    Nothing has begun; the request's thread hands them over and queues it again (Generator.bring_images)"""
 
 
 class StartRefused(SequenceFault):
@@ -433,6 +439,8 @@ class Engine(SteeringMixin):  # + steer_info / set_steering / capture (server/st
         arr = c_ints(ids)
         if mm is not None and hasattr(mm[0], "job"):  # (features/vision_glimmer.py: the engine has the rows, or makes them)
             slot = L.qe_start_vision(self.h, arr, len(ids), k, affinity & (2**64 - 1), int(hint), mm[0].job)
+            if slot == -7:
+                raise ImagesDue("images are needed that were left out")
         elif mm is not None:
             if not self.caps["vision"]:
                 raise RuntimeError(self.refused.get("vision", "this engine has no image input (qe_start_mm)"))

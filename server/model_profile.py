@@ -6,6 +6,7 @@ the engine library and the chat-history cleanups that are on by default for the 
 """
 import json
 import os
+import sys
 
 from core.history import once
 
@@ -37,6 +38,7 @@ FAMILIES = {
     "qwen38-27b": dict(
         served_name="qwen3.8-27b-qengine", mtp_k=7, split="",
         lib="build/libqengine.so", vision=True, prefill_chunk_idle=0,
+        cutin_images=1,           # [img-cutin] the engine keeps the state in front of the last token of a prompt with a new image (snap_end_cut)
         drop_empty_turns=False,   # HF #50 cleanup: off (would change 27B prompts)
         merge_system=False,       # server-side merge of leading system messages (syssafe does it)
     ),
@@ -60,6 +62,7 @@ FAMILIES = {
         served_name="deepseek-v4.1-flash-qengine",
         mtp_k=5,                  # DSpark drafts per pass (at most 5; the engine plans them itself)
         split="", lib="build_dsv4/libqdsv4.so", vision=True, prefill_chunk_idle=0,
+        cutin_images=1,           # [img-cutin] beside a running reply, as text does: first token 26.2 -> 4.6 s; each such turn costs the long prompt 1.4 s, a text turn 1.1. A prompt that starts alone is one engine call: nobody cuts in
         drop_empty_turns=False, merge_system=False,
         tool_format="dsml",       # "\n\n<｜DSML｜ calls>" blocks (dsv4_chat.parse_completion)
         think_close="",           # the forced think close writes "</think>" alone: dsv4_chat renders reasoning + "</think>" + content
@@ -116,6 +119,7 @@ FAMILIES = {
         served_name="mistral-5-nano-qengine",
         mtp_k=5,                  # the most MTP drafts per step; the engine picks the number itself
         split="", lib="build_mistral5/libqmistral5.so", vision=True, prefill_chunk_idle=8192,  # the engine's chunk
+        cutin_images=1,           # [img-cutin]
         prefill_chunk=8192, prefill_share_min=0.10,   # also while replies run: a chunk goes over the whole history, whatever its rows (agents on long conversations, m5-queue)
         libs={1: "build_mistral5_1/libqmistral5.so", 2: "build_mistral5_2/libqmistral5.so", 4: "build_mistral5_4/libqmistral5.so"},   # QE_DEVICES with one, two or four cards: a build of its own (NG=1, NG=2, NG=4 src/models/mistral5/build.sh)
         drop_empty_turns=False, merge_system=False,
@@ -132,6 +136,7 @@ FAMILIES = {
         mtp_k=7,                  # the most drafts of a step with token masks (8 mask rows); free steps: DFlash2 plans its own
         split="", lib="build_glimmer/libqglimmer.so",
         vision=True, vision_on=1,  # (the tower is in the engine and takes no memory before the first image)
+        cutin_images=1,           # [img-cutin]
         prefill_chunk_idle=8192, prefill_chunk=1024,   # beside replies, one card: 0.45 s behind 70K tokens; 512 make agents' turns 4 % longer, 2,048 nothing shorter
         by_cards={2: dict(prefill_chunk=2048, prefill_share_min=0.10), 3: dict(prefill_chunk=2048, prefill_share_min=0.10)},   # more prompts wait than replies run: reading gets more than half of the time
         drop_empty_turns=False, merge_system=False,
@@ -146,6 +151,7 @@ FAMILIES = {
         mtp_k=3,                  # best k 2..4 at c=1 (measured)
         split="176,160,176",      # expert groups per card (the middle card, often the desktop one, less)
         lib="build/libqflash.so", vision=True,
+        cutin_images=1,           # [img-cutin] in a pass of its own between the shared ones (Qwen4 too)
         prefill_chunk_idle=4096,  # a prompt alone on the server: the engine's big batch (prefill-r3)
         preempt_max=8192,         # tool results up to 8K join the shared prefill batches at once
         drop_empty_turns=True, merge_system=True,
@@ -478,6 +484,7 @@ FLAGS = {
                          "131,072 (start-up 'context:' line)"),
     "dense_weights": Knob({INK}, note="the dense weight form (g15 / int8) is an Inkling-2-Mini option"),
     "template": Knob(ALL - {DSV4, M5}, note="DeepSeek-V4.1-Flash renders its own prompt format", notes={M5: "the server renders this model's prompt format itself"}),
+    "cutin_images": Knob(QWEN | {DSV4, M5, GL}, note="no image input", when=lambda v, a: bool(v)),
     "park": Knob(cap="park", when=lambda v, a: bool(v), note="the engine cannot park a reply in host memory; requests beyond the seats wait"),
     "park_reserve": Knob(cap="park", note="no parking on this engine"),
     "long_share": Knob(cap="multi", note="no shared prefill batches on this engine"),
@@ -516,6 +523,8 @@ ENV_SERVER = frozenset({"FLASH_PAR_FALLBACK", "FLASH_DISK_CACHE", "FLASH_DISK_CA
 _SEATS = "QE_MAX_SEQS sets the conversations at once on every model"
 _KVF = "K/V format: Qwen3.8-27B, Flash-Next and Qwen4-35B-A3B QE_KV_BITS, gpt-oss GPTOSS_KV (Inkling: BF16, fixed)"
 _ARCH = "QE_KV_ARCHIVE_GB sets the host-RAM archive on every model"
+_WIN = "Windows only"
+_WIN_GL = frozenset({GL} if sys.platform == "win32" else ())
 ENV = {
     # rows with a note of their own (the prefix rule covers the rest of each namespace)
     "FLASH_KV": Knob({QFN}, note="KV stays in VRAM; KV in host RAM is Flash-Next only"),
@@ -528,6 +537,9 @@ ENV = {
     "FLASH_COMM": Knob({QFN}, note="QE_COMM is the common name: Qwen3.8-27B, Flash-Next, Qwen4-35B-A3B, Mistral 5 Nano"),
     "FLASH_PIN_WAIT_S": Knob(QWEN),  # (the 27B's fallback for QE_GPU_LOCK_WAIT_S)
     "GPTOSS_DFLASH": Knob(frozenset(), note="the server ignores it and does not load the drafter (engine tool only)"),
+    "GLIMMER_HOST_PAGEABLE": Knob(_WIN_GL, note=_WIN + ", a Muse-Glimmer-1.5 engine setting"),
+    "GLIMMER_SLAB_WHOLE": Knob(_WIN_GL, note=_WIN + ", a Muse-Glimmer-1.5 engine setting"),
+    "QE_VRAM_NVML": Knob(QWEN | {M5, GL} if sys.platform == "win32" else (), note=_WIN + ": Qwen3.8-27B, Flash-Next, Qwen4-35B-A3B, Mistral 5 Nano and Muse-Glimmer-1.5"),
     # the 27B engine's variables; the common names among them (COMMON below) work on the other models too
     "QE_MAX_SEQS": Knob(ALL, note=_SEATS),
     "QE_KV_BITS": Knob(QWEN, note=_KVF), "QE_KV_FP8": Knob({Q27}, note=_KVF), "QE_KV_SCALES": Knob({Q27}),

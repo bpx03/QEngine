@@ -334,6 +334,7 @@ bool Engine::weight_watch(bool end) {
     static std::map<const char*, std::vector<char>> keep[NG];
     if (!end) for (auto& k : keep) k.clear();
     e.sync_all();
+    if (!end) e.promo.reset();                             // (the copy goes by place)
     int bad = 0;
     u64 sum[NG];
     for (u64& x : sum) x = 1;

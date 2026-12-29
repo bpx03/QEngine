@@ -1,18 +1,23 @@
 // What a card holds: weights, scratch of a step, K/V pool. Included by engine.cu.
 #pragma once
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "../../common/memory_host.h"
+#include "../../common/vram_free.h"
 #include "attention_plan.h"
 #include "config.h"
 #include "drafter_basis.h"
+#include "drafter_tree.h"
 #include "engine.h"
 #include "kernels/attention.cuh"
 #include "kernels/attention_moves.cuh"
@@ -65,6 +70,47 @@ struct Layer {
 static_assert(TREE_BRANCHES == TAIL_COPIES, "a private copy per branch");
 constexpr int MAX_TWICE = TREE_BRANCHES * D_B;                // a branch has up to 16 ancestors: only the first one goes on behind the drafter's places
 constexpr size_t WS_BYTES = PF_WS;                            // partial units of the chunk products
+// GLIMMER_KEEP_GB="a,b,c": card memory that stays free for other programs (a desktop: the Windows launcher puts 1.5 on a card that drives a display). The K/V pool of a card, the
+// copies of old keys and the image tower's memory on card 1 keep it (Card::keep). Whose value is whose: keep_of, exchange_cards.h
+inline const std::vector<double>& keep_list() {
+    static const std::vector<double> v = [] {
+        std::vector<double> r;
+        const char* p = getenv("GLIMMER_KEEP_GB");            // GB of a card left free for other programs, one value a card in the order of --devices; at least 0.6
+        for (; p && *p; p = strchr(p, ','), p = p ? p + 1 : nullptr) r.push_back(atof(p) * 1e9);
+        return r;
+    }();
+    return v;
+}
+// Windows: commit (RAM + pagefile) that is left: WDDM charges every byte of card memory to it, and past it any allocation fails, also the
+// server's threads. Elsewhere no such limit. What a system-managed pagefile can still grow by is in it (src/compat/win/qe_win_commit.h). commit_margin: left for the server, CUDA graphs, the spare host slabs and the image tower (its pinned
+// weights, its buffers on each card); measured behind the pools at the start: 3.2 / 3.9 / 4.6 GB on 1 / 2 / 3 cards, so the margin is 3 GB + 0.8 GB a card
+inline double commit_left() {
+#ifdef _WIN32
+    return (double)qe_win_commit_free(nullptr);
+#else
+    return 1e30;
+#endif
+}
+inline double commit_margin(int cards) { return 3e9 + 0.8e9 * cards; }
+// Behind the start: host copies of idle conversations stop where 3 GB are left (the image tower's weights, read at the first image, take 1.7 of them), pages that the K/V pool
+// takes back and the tower's chunks, which the start had counted in, where 1 GB is
+constexpr double COMMIT_COPIES = 3e9, COMMIT_LEAST = 1e9;
+inline bool commit_short(double bytes) { return commit_left() < COMMIT_COPIES + bytes; }   // for so much more of host copies
+// GLIMMER_EMBED_VRAM=1: the embedding (0.69 GB) on every card instead of in pinned host memory, which the system can never page out; the K/V pool of each card
+// is smaller by as much (one 24 GB card: 157,696 of 1,329,664 positions). Speed and tokens the same. Windows default: 1 on one card below 48 GB of RAM, else 0
+inline bool embed_on_cards(int cards) {
+    static const int v = [] {
+        const char* e = getenv("GLIMMER_EMBED_VRAM");         // 1: the token embedding (0.69 GB) on every card, 0: in pinned host memory
+        return e && *e ? (atoi(e) != 0 ? 1 : 0) : -1;
+    }();
+    if (v >= 0) return v;
+#ifdef _WIN32
+    return cards == 1 && qe_hostmem::total() < (size_t)48e9;
+#else
+    (void)cards;
+    return false;
+#endif
+}
 constexpr int PLAN_SLOTS = 4;                                 // steps that may be queued: their plans live until the cards have read them
 
 // The step's tables, one block copied to the card before its first kernel
@@ -82,8 +128,8 @@ struct StepTables {
 };
 constexpr size_t COPY_PLACES = 8192;                          // copies that a step of up to 64 rows can name: 2M positions of history
 
-constexpr int D_RAW = (HEADS + 2 * D_KV) * 128, D_BLOCKS = 8, D_ROWS = 64, D_CTX = 512;   // the drafter: q, k, v rows; conversations and rows of a pass; context rows of a pass
-inline int block_rows(int conversations) { return conversations <= 4 ? D_B : conversations == 5 ? 12 : 8; }
+constexpr int D_RAW = (HEADS + 2 * D_KV) * 128, D_ROWS = PASS_ROWS, D_CTX = 512;   // the drafter: q, k, v rows; rows of a pass (its conversations: pass_blocks); context rows of a pass
+static_assert(D_B == DRAFTS + 1);
 
 struct DraftLayer {
     Mat akp[2], mkp[2], qkv, o, glu, down;                   // akp, mkp: kernel projections of the two convolutions, on 8 bits, on 4: one of them, both with Config::arms
@@ -133,6 +179,7 @@ constexpr int X_INST[3][X_KINDS] = {{1, 1, 2, 1, 1, 2, 1}, {2, 2, 4, 2, 2, 4, 2}
 
 struct Card {
     int dev = 0, sms = 82, rank = 0;
+    double keep = KEEP_LEAST;                                // bytes that stay free for other programs (GLIMMER_KEEP_GB)
     int kv0 = 0, nkv = KV_HEADS;                             // K/V heads it holds for the global layers and computes in a gathered step
     bool whole = true;                                       // all weights: it can take ranges of a prompt. Else only its rows of the matrices
     bool rings() const { return whole || nkv; }               // it has window rings
@@ -192,6 +239,7 @@ struct Card {
     KvPool pool;
     qe_vmm::Range vm;                                         // its memory; empty: one block that never changes
     uint32_t pages0 = 0;                                     // of the pool at the start
+    size_t top = 0;                                          // bytes the pool may have mapped, less than its range: the graphs have the rest (0: all)
     int calm = 0, press = 0, eased = 0;                      // looks in a row that found room for the pool to grow; that found too little free memory; enough of it since
     double aim = 0, free0 = 1e18;                            // free bytes wanted now; the least there was beside the whole pool
     std::vector<Slot> slots;
@@ -248,6 +296,7 @@ struct Engine::Impl {
     int ng = 1;
     Card cards[NG_MAX];
     Card& c = cards[0];                                      // drafter, logits, sampling
+    const int blocks = pass_blocks;                          // of a pass of the drafter: its tables and results have room for them
     bool p2p = false;                                        // the cards reach each other's memory
     char *host_words[X_KINDS] = {}, *draft_words[X_KINDS] = {};   // without P2P: [instance][row], for all cards; the drafter's
     struct Shares { int o[NG_MAX + 1], glu[NG_MAX + 1], down[NG_MAX + 1], head[NG_MAX + 1]; } shares{};   // of a gathered step, in units of 16 columns (Link::at); head: tokens
@@ -263,6 +312,7 @@ struct Engine::Impl {
     bool tower_back(int i);
     bool clear(Card& c, uint32_t first, uint32_t n);         // memory_guard.cuh
     uint32_t map_pool(Card& c, size_t bytes);
+    bool pool_leaves(bool all);                              // memory_guard.cuh: at the start, for the graphs
     int nwant = 0;                                           // wanted rows of the last step
     int logit_rows = 0;                                      // rows the logits buffer holds
     float* logits_h = nullptr;
@@ -336,6 +386,8 @@ struct Engine::Impl {
     void upload(Card& c, char* host, char* card, size_t bytes);
     void attention_launch(Card& c, bool global, bool dec, const AttP& a, int keys = KEYS_ALL);
     void alloc(Card& c);
+    void alloc_pool(Card& c);                                // its K/V pool: behind alloc of every card (Windows: by the commit that is left)
+    double commit_cap = 0, commit_seen = 0;                  // Windows: bytes of K/V pool a card may take by the commit left (0: no such limit); the commit left then
     StepTables tables(char* base, int rows, int segs) const;
     void product(Card& c, const Mat& m, const Act& x, int epi, void* y, int ldy, float* amax_out);
     void note_product(const Card& c, const Mat& m, const Act& x, int epi, const void* y, int ldy, const float* amax_out);

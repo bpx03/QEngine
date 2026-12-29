@@ -24,6 +24,9 @@ Flash-Next, since 2.1) `max_num_seqs` and `total_slots` are the max, and `/props
 whose memory is claimed now: holding a conversation or ready for one, not the conversations generating) and
 `slots_peak` (its highest value since the start).
 
+**A body that is not valid JSON**, or is JSON but not an object, gets HTTP 400 (`invalid_request_error`) in the error
+format of the API that was called; the message names the place of the error.
+
 **Too-long prompts** get HTTP 400 before any streaming starts. The Anthropic path says
 `prompt is too long: N tokens > M maximum` (Claude Code compacts the conversation on it). The OpenAI path uses
 OpenAI's wording, `This model's maximum context length is M tokens. However, your messages resulted in N tokens ...`
@@ -47,6 +50,11 @@ after its last complete parameter (`</function` without `>`, a stray `</` before
 or `<parameter`), the parameters before it are kept and the log shows `TOOL_CLOSE_REPAIRED`; before, such a call
 arrived with no arguments. This holds only for a reply the model ended itself: in a reply cut by `max_tokens`, a stop
 string or the context end such a parameter stays missing, so a cut call never runs with a shortened value this way.
+
+On Muse Glimmer 1.5 and (since 2.7.2) Mistral 5 Nano a call whose arguments cannot be read is sent with empty arguments (`{}`) when the
+tool has required ones, so the client refuses it and the model can write it again. A call of a tool without required arguments, or of a
+tool that is not in the request, stays text in `content`. On Mistral 5 Nano a stray quote behind a number, `true`, `false` or `null` is
+taken out first, and a non-streamed, sampled reply that is nothing but such a call is generated again before that (`--empty-retry`).
 
 **A reply cut inside a tool call** (`max_tokens`, the end of the context or of the KV memory, the repetition guard) ends
 with `finish_reason: "length"` (Anthropic `stop_reason: "max_tokens"`), for every model, streamed or not. The unfinished

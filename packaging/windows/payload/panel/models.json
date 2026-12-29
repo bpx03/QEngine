@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-22",
+  "updated": "2026-12-26",
   "_doc": [
     "Model list of the QEngine panel. Update it per release (the panel reads it at start).",
     "Each model: hfRepo + folder (the folder name inside the models folder; for the Windows engines it must match",
@@ -608,10 +608,10 @@
           "profile": "qe-gl-3c-262k",
           "label": "3 cards, 262K context",
           "experimental": true,
-          "decode": null,
-          "prefill10k": null,
-          "speedSource": null,
-          "note": "Experimental: not yet run on Windows."
+          "decode": [263, 477],
+          "prefill10k": 9850,
+          "speedSource": "RTX 3090, Windows",
+          "note": "Tested on RTX 3090 cards only. If one of the cards drives the screen (allowed in Settings), it keeps 1.5 GB free for the desktop, and other programs that use that card slow all three down."
         },
         {
           "cards": 2,
@@ -621,10 +621,10 @@
           "profile": "qe-gl-2c-262k",
           "label": "2 cards from 16 GB, 262K context",
           "experimental": true,
-          "decode": null,
-          "prefill10k": null,
-          "speedSource": null,
-          "note": "Experimental: not yet run on Windows. On 16 GB cards long prompts are read in smaller pieces, so they take longer."
+          "decode": [215, 365],
+          "prefill10k": 6758,
+          "speedSource": "RTX 3090, Windows",
+          "note": "On 16 GB cards long prompts are read in smaller pieces, so they take longer. Tested on RTX 3090 cards only."
         },
         {
           "cards": 1,
@@ -634,10 +634,10 @@
           "profile": "qe-gl-262k",
           "label": "1 card, 262K context",
           "experimental": true,
-          "decode": null,
-          "prefill10k": null,
-          "speedSource": null,
-          "note": "Experimental: not yet run on Windows."
+          "decode": [158, 303],
+          "prefill10k": 3967,
+          "speedSource": "RTX 3090, Windows",
+          "note": "Tested on RTX 3090 cards only."
         }
       ]
     },

@@ -1,6 +1,7 @@
 """CPU unit tests of tools/qformats (the quantization-format layer) on synthetic tensors: no GPU, no checkpoint, a few
 seconds. python3 tests/test_qformats.py (numpy; the save_file byte-layout case also runs safetensors.torch when torch
 and safetensors are installed)."""
+import base64
 import json
 import os
 import sys
@@ -5275,6 +5276,218 @@ def ngram_fp8_refuses_before_writing():
             assert not os.path.exists(out), (layout, scale, "output written before the refusal")
 
 
+CT_SWIFT = {"quant_method": "compressed-tensors", "format": "pack-quantized", "config_groups": {
+    "group_0": {"targets": ["Linear"], "format": "pack-quantized", "weights": {
+        "num_bits": 4, "type": "int", "symmetric": True, "strategy": "group", "group_size": 128}},
+    "group_1": {"targets": ["re:^mtp\\..*\\.experts\\..*"], "format": "pack-quantized", "weights": {
+        "num_bits": 4, "type": "int", "symmetric": True, "strategy": "group", "group_size": 128}}},
+    "ignore": ["lm_head"]}
+
+
+def ct_cfg(mtp_g=128):
+    c = json.loads(json.dumps(CT_SWIFT))
+    c["config_groups"]["group_1"]["weights"]["group_size"] = mtp_g
+    return c
+
+
+def to_ct(src, dst, mtp_g=128, edit=None):
+    """the tiny GPTQ checkpoint src rewritten as compressed-tensors pack-quantized: codes packed again from their values;
+    mtp_g 32 / 64: every MTP expert gets fresh BF16 scales of that group (returned: {module: (codes, scales f32)})"""
+    S = st.Source(src)
+    ts, ref = {}, {}
+    for k in S.where:
+        b, _, part = k.rpartition(".")
+        if part == "qweight":
+            q = np.stack([(S.get(k).view(np.uint32) >> np.uint32(4 * j)) & 15 for j in range(8)], axis=1)  # [K/8, 8, N]
+            u = q.reshape(-1, q.shape[2]).T.astype(np.uint8)
+            ts[b + ".weight_packed"] = sources.pack_rows(u, 4)
+            ts[b + ".weight_shape"] = np.array(u.shape, dtype=np.int64)
+            if mtp_g != 128 and ".experts." in b and b.startswith("mtp."):
+                s = st.f32_to_bf16((RNG.random((u.shape[0], u.shape[1] // mtp_g)) * 0.01 + 0.001).astype(np.float32))
+                ts[b + ".weight_scale"] = (s, "BF16")
+                ref[b] = (u.astype(np.int64) - 8, st.bf16_to_f32(s))
+            else:
+                ts[b + ".weight_scale"] = np.ascontiguousarray(S.get(b + ".scales").T)
+        elif part not in ("qzeros", "scales"):
+            ts[k] = (S.get(k), S.dtype(k))
+    cfg = ct_cfg(mtp_g)
+    if edit:
+        edit(ts, cfg)
+    write_src(dst, ts, json.load(open(os.path.join(src, "config.json"))), qcfg=cfg)
+    return ref
+
+
+@converter_case
+def ct_pack_same_files_as_gptq():
+    """(issue #208) one set of codes and scales as auto_gptq v1 and as compressed-tensors pack-quantized (Swift-Qwen4's
+    layout: g128 trunk): the converter writes the same bytes, for the trunk and for g128 MTP experts"""
+    with tiny_converter() as f, tempfile.TemporaryDirectory() as td:
+        gdn = f"{f.P}layers.0.linear_attn.out_proj"
+        attn = f"{f.P}layers.0.self_attn.q_proj"
+
+        def more(ts):  # a GDN projection (grid kept) and an attention one (dequantized) of the trunk
+            ts.pop(attn + ".weight", None)
+            ts.update({f"{gdn}.{x}": v for x, v in gptq_tensors(256, 256)[0].items()})
+            ts.update({f"{attn}.{x}": v for x, v in gptq_tensors(512, 256)[0].items()})
+        for name, make, run in (
+                ("trunk", lambda d: trunk_src(d, edit=more), lambda s, d: cfn.conv_layer((0, s, d, 4, "", "", (), ()))[3]),
+                ("mtp", lambda d: mtp_src(d, qkvo=("q_proj",)), lambda s, d: (cfn.conv_mtp_bf16((s, d)), cfn.conv_mtp((s, d, 4)))[1][2])):
+            g, c, dg, dc = (os.path.join(td, name + x) for x in ("_g", "_c", "_dg", "_dc"))
+            make(g)
+            to_ct(g, c)
+            assert not any(k.endswith(".qweight") for k in st.Source(c).where)
+            os.makedirs(dg)
+            os.makedirs(dc)
+            sg, sc = run(g, dg), run(c, dc)
+            assert sg.get("experts_bitexact", sg.get("mtp.experts_bitexact")) is True and sc == sg, (name, sg, sc)
+            fs = sorted(os.listdir(dg))
+            assert fs and fs == sorted(os.listdir(dc)), (fs, os.listdir(dc))
+            for fn in fs:
+                assert _sha(os.path.join(dg, fn)) == _sha(os.path.join(dc, fn)), (name, fn)
+        # a GPTQ source is read by the same object as before: no view in between
+        assert type(cfn.Src(os.path.join(td, "trunk_g")).q) is st.Source
+        # the bit-exactness check decodes the source itself: a view that hands out a wrong word is caught
+        real = sources.CtAsGptq.get
+
+        def off(self, k):
+            a = real(self, k)
+            if k.endswith("experts.0.gate_proj.qweight"):
+                a[0, 0] ^= 1
+            return a
+        sources.CtAsGptq.get = off
+        try:
+            os.makedirs(os.path.join(td, "bad"))
+            assert cfn.conv_layer((0, os.path.join(td, "trunk_c"), os.path.join(td, "bad"), 4, "", "", (), ()))[3]["experts_bitexact"] is False
+        finally:
+            sources.CtAsGptq.get = real
+
+
+@converter_case
+def ct_pack_mtp_group32_is_requantized():
+    """MTP experts of group 32 / 64 (BF16 scales): dequantized by the format's formula, then the BF16 path's RTN; named as
+    lossy in the log, config.json and the report"""
+    with tiny_converter() as f, tempfile.TemporaryDirectory() as td:
+        g = os.path.join(td, "g")
+        mtp_src(g)
+        for mg in (32, 64):
+            c, d = os.path.join(td, f"c{mg}"), os.path.join(td, f"d{mg}")
+            ref = to_ct(g, c, mtp_g=mg)
+            assert len(ref) == 3 * f.NE
+            os.makedirs(d)
+            _, _, stats, _ = cfn.conv_mtp((c, d, 4))
+            cfn.conv_mtp_bf16((c, d))
+            assert f"group {mg}" in stats["mtp.experts_source"] and "lossy" in stats["mtp.experts_source"], stats
+            assert 0 < stats["mtp.experts.gate_proj"]["rel_err_mean"] < 0.2, stats
+            O = st.Source(os.path.join(d, "mtp-int4.safetensors"))
+            pre = "mtp.layers.0.mlp.experts."
+            for e in range(f.NE):
+                for m, n, r0 in (("gate_proj", "gate_up_proj", 0), ("up_proj", "gate_up_proj", f.I), ("down_proj", "down_proj", 0)):
+                    q, s = ref[f"{pre}{e}.{m}"]
+                    w = (q * np.repeat(s, mg, axis=1)).astype(np.float32)
+                    wq, ws, _ = cfn.rtn_int4(torch.from_numpy(w), torch.float16)
+                    R = w.shape[0]
+                    assert np.array_equal(O.get(f"{pre}{n}.weight_packed")[e, r0:r0 + R], wq.numpy()), (mg, e, m)
+                    assert np.array_equal(O.get(f"{pre}{n}.weight_scale")[e, r0:r0 + R], ws.numpy()), (mg, e, m)
+            assert not any(".mlp.experts." in k for k in st.Source(os.path.join(d, "mtp.safetensors")).where)
+            msg, log = run_main(c, os.path.join(td, f"cfg{mg}"), "--config-only")
+            qq = json.load(open(os.path.join(td, f"cfg{mg}", "config.json")))["qengine_quant"]
+            assert msg is None and f"groups of {mg}" in log and "lossy" in log, (msg, log)
+            assert f"group {mg} (lossy)" in qq["mtp.experts"], qq["mtp.experts"]
+
+
+@converter_case
+def ct_pack_refusals_before_writing():
+    """what the converter does not take from a compressed-tensors source is named before a byte is written"""
+    with tiny_converter() as f, tempfile.TemporaryDirectory() as td:
+        tg, mg = os.path.join(td, "tg"), os.path.join(td, "mg")
+        trunk_src(tg)
+        mtp_src(mg)
+        ex, mx = f"{f.P}layers.0.mlp.experts.2.up_proj", "mtp.layers.0.mlp.experts.1.down_proj"
+
+        def group(b, g):
+            def edit(ts, cfg):
+                n, w = ts[b + ".weight_packed"].shape
+                ts[b + ".weight_scale"] = np.full((n, w * 8 // g), 0.01, np.float16)
+                cfg["config_groups"]["group_x"] = {"targets": [b], "weights": dict(cfg["config_groups"]["group_0"]["weights"], group_size=g)}
+            return edit
+
+        def config_says(ts, cfg):
+            cfg["config_groups"]["group_0"]["weights"]["group_size"] = 32
+
+        def bits8(ts, cfg):
+            n, w = ts[ex + ".weight_packed"].shape
+            ts[ex + ".weight_shape"] = np.array([n, w * 4], dtype=np.int64)
+            ts[ex + ".weight_scale"] = np.full((n, 1), 0.01, np.float16)
+        for i, (base, edit, needle, extra) in enumerate((
+                (tg, group(ex, 32), f"{ex}: group size 32", ("--skip-mtp",)),
+                (tg, group(ex, 64), f"{ex}: group size 64", ("--skip-mtp",)),
+                (tg, config_says, "config says group 32", ("--skip-mtp",)),
+                (tg, bits8, f"{ex}: 8-bit compressed-tensors", ("--skip-mtp",)),
+                (tg, lambda ts, cfg: ts.__setitem__(ex + ".weight_zero_point", np.zeros((1, 1), np.int8)), f"{ex}: asymmetric", ("--skip-mtp",)),
+                (tg, lambda ts, cfg: ts.__setitem__(ex + ".weight_g_idx", np.arange(256, dtype=np.int32)[::-1] // 128), f"{ex}: act-order", ("--skip-mtp",)),
+                (tg, lambda ts, cfg: cfg.update(format="nvfp4-pack-quantized"), "NVFP4", ("--skip-mtp",)),
+                (tg, lambda ts, cfg: ts.__setitem__(f"{f.P}layers.0.linear_attn.out_proj.weight_scale", (st.f32_to_bf16(np.ones((256, 2), np.float32)), "BF16")),
+                 "out_proj.weight_scale: its .weight_packed is missing", ("--skip-mtp",)),
+                (mg, group(mx, 32), "MTP experts of more than one group size", ()),
+                (mg, group(mx, 16), f"{mx}: group size 16", ()))):
+            s, d = os.path.join(td, f"s{i}"), os.path.join(td, f"d{i}")
+            to_ct(base, s, edit=edit)
+            msg, _ = run_main(s, d, *extra)
+            assert msg and needle in msg, (needle, msg)
+            assert not os.path.exists(d), (needle, "files written before the refusal")
+        # BF16 n-gram shards in a file with packed tensors: linking it would give the engine the packed names twice
+        s, d = os.path.join(td, "ng"), os.path.join(td, "ngd")
+        to_ct(tg, s, edit=lambda ts, cfg: ts.__setitem__(f"{f.P}layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight", bf16_rand(8, 128)))
+        msg, _ = run_main(s, d, "--skip-mtp")
+        assert msg and "in the same file as BF16 n-gram shards" in msg and not os.path.exists(d), msg
+
+
+@case
+def plan_ct_pack_swift_layout():
+    """(issue #208) the plan of a compressed-tensors Qwen4 export: routed experts exact, g32 MTP experts named as lossy;
+    a wrong group size refused with the tensor's name"""
+    _need_flash_backend()
+    with tempfile.TemporaryDirectory() as td:
+        mq = {}
+        for e in range(4):
+            for nm, N, K in (("gate_proj", 128, 256), ("up_proj", 128, 256), ("down_proj", 256, 128)):
+                mq.update({f"mtp.layers.0.mlp.experts.{e}.{nm}.{k}": v for k, v in gptq_tensors(N, K)[0].items()})
+        g = os.path.join(td, "g")
+        tiny_flash_autoround(g, ngram="F8x128", q4=True, extra=mq, mtp16=False)
+        ex = "model.language_model.layers.1.mlp.experts.3.down_proj"
+
+        def bad(ts, cfg):
+            ts[ex + ".weight_scale"] = np.full((256, 4), 0.01, np.float16)
+            cfg["config_groups"]["group_x"] = {"targets": [ex], "weights": dict(cfg["config_groups"]["group_0"]["weights"], group_size=32)}
+
+        def mixed(ts, cfg):
+            b = "mtp.layers.0.mlp.experts.1.up_proj"
+            ts[b + ".weight_scale"] = np.full((128, 2), 0.01, np.float16)
+            cfg["config_groups"]["group_x"] = {"targets": [b], "weights": dict(cfg["config_groups"]["group_0"]["weights"])}
+        plans = {}
+        old = qconv.FAMILY_OF_TYPE
+        qconv.FAMILY_OF_TYPE = (("qwen4_moe", TinyQ4),)
+        try:
+            for name, m, edit in (("g128", 128, None), ("g32", 32, None), ("bad", 128, bad), ("mixed", 32, mixed)):
+                to_ct(g, os.path.join(td, name), mtp_g=m, edit=edit)
+                plans[name] = qconv.make_plan(os.path.join(td, name))
+            plans["gptq"] = qconv.make_plan(g)
+        finally:
+            qconv.FAMILY_OF_TYPE = old
+        P = plans["g128"]
+        assert P.target == "qwen4:w4a16" and P.mode == "exact" and not P.refusals, P.refusals
+        key = lambda p: [(c["class"], c["count"], c["method"], c["target"], c["lossless"]) for c in p.classes]  # noqa: E731
+        assert key(P) == key(plans["gptq"]), (key(P), key(plans["gptq"]))
+        P = plans["g32"]
+        cls = {c["class"]: c for c in P.classes}
+        assert not P.refusals and cls["routed experts"]["lossless"] and cls["routed experts"]["count"] == 24, P.refusals
+        m = cls["MTP routed experts (W4A16)"]
+        assert m["count"] == 12 and not m["lossless"] and m["note"].startswith("LOSSY") and "sym g32" in m["source"], m
+        assert any("rounded a second time" in n for n in P.notes) and any("LOSSY" in x for x in P.lines())
+        assert any(r.startswith(f"{ex}: group size 32") for r in plans["bad"].refusals), plans["bad"].refusals
+        assert any("group sizes [32, 128]" in r for r in plans["mixed"].refusals), plans["mixed"].refusals
+
+
 # pytest entry points (the cases above already ran at import; these report their outcome)
 def test_all_cases():
     assert not FAILS, FAILS
@@ -5284,6 +5497,68 @@ def test_skipped_cases():
     if SKIPS:
         import pytest
         pytest.skip("; ".join(SKIPS))
+
+
+@case
+def flash_exact_source_without_tokenizer_json():
+    """a source with tiktoken.model only (Swift W4A16): refused without --base, the base's files checked and taken"""
+    kept = [*range(33, 127), *range(161, 173), *range(174, 256)]
+    with tempfile.TemporaryDirectory() as td:
+        src, base = os.path.join(td, "src"), os.path.join(td, "base")
+        os.makedirs(src)
+        os.makedirs(base)
+        open(os.path.join(src, "tiktoken.model"), "wb").write(
+            b"".join(base64.b64encode(bytes([b])) + b" %d\n" % n for n, b in enumerate(kept)))
+        json.dump({"added_tokens_decoder": {"200": {"content": "<e>"}}}, open(os.path.join(src, "tokenizer_config.json"), "w"))
+        tj = {"model": {"vocab": {chr(b): n for n, b in enumerate(kept)}}, "added_tokens": [{"content": "<e>", "id": 200}]}
+
+        def plan(opts):
+            P = qconv.Plan(src, "qwen4:w4a16", "exact")
+            return P, qconv.plan_flash_tokenizer(P, src, opts)
+
+        def put(t):
+            json.dump(t, open(os.path.join(base, "tokenizer.json"), "w"))
+
+        P, _ = plan({})
+        assert any("--base" in r for r in P.refusals), P.refusals
+        put(tj)
+        P, _ = plan({"base": base})
+        assert any("chat template" in r for r in P.refusals), P.refusals
+        open(os.path.join(base, "chat_template.jinja"), "w").write("x")
+        P, side = plan({"base": base})
+        assert not P.refusals and {"tokenizer.json", "chat_template.jinja"} <= set(side), (P.refusals, side)
+        put(dict(tj, added_tokens=[{"content": "<e>", "id": 201}]))
+        assert any("added tokens" in r for r in plan({"base": base})[0].refusals)
+        put(dict(tj, model={"vocab": {"a": 0}}))
+        assert any("vocabulary" in r for r in plan({"base": base})[0].refusals)
+        # vocab.json and merges.txt in place of tiktoken.model: the same tokens joined in another order are another tokenizer
+        os.remove(os.path.join(src, "tiktoken.model"))
+        voc = {"a": 0, "b": 1, "c": 2, "ab": 3, "bc": 4}
+        json.dump(voc, open(os.path.join(src, "vocab.json"), "w"))
+        open(os.path.join(src, "merges.txt"), "w", newline="").write("#version: 0.2\r\na b\r\nb c\r\n")
+        for merges, ok in ((["a b", "b c"], True), ([["a", "b"], ["b", "c"]], True), (["b c", "a b"], False), (["a b"], False)):
+            put(dict(tj, model={"vocab": voc, "merges": merges}))
+            P, side = plan({"base": base})
+            assert bool(side) == ok and (not P.refusals if ok else any("merges" in r for r in P.refusals)), (merges, P.refusals)
+        # a source that does not list its added tokens in tokenizer_config.json: added_tokens.json, or the plan says that nobody compared them
+        put(dict(tj, model={"vocab": voc, "merges": ["a b", "b c"]}))
+        json.dump({}, open(os.path.join(src, "tokenizer_config.json"), "w"))
+        assert any("NOT compared" in n for n in plan({"base": base})[0].notes)
+        for i, ok in ((200, True), (201, False)):
+            json.dump({"<e>": i}, open(os.path.join(src, "added_tokens.json"), "w"))
+            P, side = plan({"base": base})
+            assert bool(side) == ok and not any("NOT compared" in n for n in P.notes), (i, P.refusals, P.notes)
+        _need_flash_backend()
+        g = os.path.join(td, "g")
+        tiny_flash_autoround(g, ngram="F8x128", q4=True)
+        open(os.path.join(g, "tiktoken.model"), "wb").write(base64.b64encode(b"a") + b" 0\n")
+        old = qconv.FAMILY_OF_TYPE
+        qconv.FAMILY_OF_TYPE = (("qwen4_moe", TinyQ4),)
+        try:  # the plan itself refuses, before anything is written
+            P = qconv.make_plan(g)
+        finally:
+            qconv.FAMILY_OF_TYPE = old
+        assert not P.backend and any("tokenizer.json" in r for r in P.refusals), P.refusals
 
 
 if __name__ == "__main__":

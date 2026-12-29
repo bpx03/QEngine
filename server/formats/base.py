@@ -144,6 +144,11 @@ class ChatFormat:
         """The tool text of a reply that the model ended itself, with calls that cannot be read made readable"""
         return tool_text
 
+    def unread(self, tool_text):
+        """No call of a reply that the model ended itself can be read, though mend() may send one without arguments: complete()
+        samples a reply of nothing else again. False: what mend() makes of it goes out at once"""
+        return False
+
     def leftover(self, tool_text):
         return ""
 

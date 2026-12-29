@@ -367,5 +367,6 @@ std::vector<BatchOut> Engine::batch_step(int depth, const std::function<void(con
     for (auto& w : out) given += (int)w.toks.size();
     b.round(c, given, t0, end_, step_ms);
     b.st.secs += end_ - t0;
+    e.promo_pass(given);
     return out;
 }

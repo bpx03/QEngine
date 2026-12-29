@@ -33,6 +33,10 @@ Other W4A16 exports (auto_gptq v1 packing, 4 bit, no act-order g_idx; checked, a
   (--mtp-int4 is implied); quantized MTP q/k/v/o are dequantized to BF16 into mtp.safetensors (INT8 at load). Every
   other quantized MTP tensor (shared expert, fused experts, fc_*) is refused by name before anything is written, as are
   GPTQ tensors without their .qweight and quantized MTP matrices of the wrong shape.
+* compressed-tensors pack-quantized exports (symmetric 4-bit): the same words transposed, read under the GPTQ names
+  (qformats/sources.py CtAsGptq), so everything above holds for them: routed experts of group 128 are repacked
+  losslessly, another group size is refused by name. One step is lossy: MTP experts of group 32 or 64 are dequantized
+  and RTN-quantized to group 128, the only grid the engine's expert kernels read (drafts only, never the text).
 * an FP8 n-gram table: convert it first with tools/convert_ngram_fp8.py --out DST/ngram_int8.safetensors, then run
   this converter with QE_NGRAM_EXTERNAL=1 (see the environment variables below).
 
@@ -118,7 +122,11 @@ class Src:
     get() returns torch tensors, q() the layer's view for its readers"""
     def __init__(self, d):
         self.d = d
-        self.q = qst.Source(d, files=qst.tensor_files(d))  # (converter assets qengine_*.safetensors left out)
+        # (converter assets qengine_*.safetensors left out; a compressed-tensors source reads under the GPTQ names)
+        try:
+            self.q = sources.flash_source(qst.Source(d, files=qst.tensor_files(d)), sources.load_qconfig(d))
+        except sources.Refused as ex:
+            raise SystemExit(str(ex))
         self.where = {k: os.path.join(d, f) for k, f in self.q.where.items()}
 
     def get(self, k):
@@ -172,8 +180,11 @@ def check_gidx(S, base, K, gs):
 
 
 def dequant_gptq(S, base):
-    """auto_gptq v1 (zero stored minus 1) -> fp32 [N, K] (nn.Linear orientation); group size from the shapes"""
+    """auto_gptq v1 (zero stored minus 1) -> fp32 [N, K] (nn.Linear orientation); group size from the shapes. A
+    compressed-tensors module is decoded from its own tensors, not through the view the repack reads"""
     try:
+        if sources.ct_group(S.q, base):
+            return torch.from_numpy(S.q.reference(base))
         return torch.from_numpy(sources.read_gptq_v1(S.q, base, None, dequant_only=True).source_dequant())
     except sources.Refused as ex:
         raise SystemExit(str(ex))
@@ -217,6 +228,7 @@ def repack_gptq_sym(S, base):
 QAUX = (".qzeros", ".scales", ".g_idx")  # GPTQ tensors that belong to a .qweight
 MTP_PRE = "mtp.layers.0."
 MTP_FC = ("mtp.fc_embedding", "mtp.fc_hidden")
+MTP_REGRID = (32, 64)  # group sizes of compressed-tensors MTP experts that are re-quantized to group 128 (lossy, drafts only)
 
 
 def src_nk(S, base):
@@ -241,8 +253,8 @@ def orphans(S, keys):
 
 
 def plan_mtp(S):
-    """every mtp.* tensor of the source, checked before anything is written -> {"experts": "gptq" / "fused" / "bf16" /
-    None, "attn_q": the quantized q/k/v/o bases (dequantized to BF16 into mtp.safetensors)}, or None when the source has
+    """every mtp.* tensor of the source, checked before anything is written -> {"experts": "gptq" / "regrid" (group
+    MTP_REGRID of a compressed-tensors source, "group" says which) / "fused" / "bf16" / None, "attn_q": the quantized q/k/v/o bases (dequantized to BF16 into mtp.safetensors)}, or None when the source has
     no mtp.* tensor. Refused by name: a
     quantized shared expert, fused quantized experts, quantized fc_* (no known export ships them), any other quantized
     MTP tensor, GPTQ tensors without their .qweight, incomplete or mixed quantized experts, quantized matrices whose
@@ -269,7 +281,7 @@ def plan_mtp(S):
             m = b.split(".", 4)[-1] if b.count(".") >= 4 else ""
             if m in QSA_PROJS and m not in ref:
                 ref[m] = src_nk(S, b)
-    plan, nq = {"experts": None, "attn_q": []}, 0
+    plan, nq, groups = {"experts": None, "attn_q": []}, 0, {}
     for b in qb:
         rest = b[len(MTP_PRE):] if b.startswith(MTP_PRE) else ""
         m = exp_re.fullmatch(b)
@@ -277,13 +289,15 @@ def plan_mtp(S):
             e, nm = int(m.group(1)), m.group(2)
             if e >= NE or m.group(1) != str(e):
                 raise SystemExit(f"{b}: expert {m.group(1)}, the family has experts 0..{NE - 1}")
+            regrid = sources.ct_group(S.q, b) in MTP_REGRID
+            groups.setdefault(sources.ct_group(S.q, b), b)
             try:
-                ql = sources.read_gptq_v1(S.q, b, 4)
+                ql = sources.read_gptq_v1(S.q, b, 4, dequant_only=regrid)
             except sources.Refused as ex:
                 raise SystemExit(str(ex))
             if (ql.N, ql.K) != want[nm]:
                 raise SystemExit(f"{b}: [N, K] = [{ql.N}, {ql.K}], the MTP experts' {nm} is [{want[nm][0]}, {want[nm][1]}]")
-            if ql.scale_dtype != "F16":
+            if ql.scale_dtype != "F16" and not regrid:
                 raise SystemExit(f"{b}.scales: {ql.scale_dtype}, the expert kernels read fp16 scales")
             nq += 1
         elif rest in QSA_PROJS:
@@ -313,7 +327,10 @@ def plan_mtp(S):
         mixed = [k for k in keys if k.endswith(".weight") and exp_re.fullmatch(k[:-len(".weight")])] + fused
         if mixed:
             raise SystemExit(f"MTP experts both quantized and 16-bit in the source (e.g. {mixed[0]})")
-        plan["experts"] = "gptq"
+        if len(groups) > 1:
+            raise SystemExit("MTP experts of more than one group size: " + ", ".join(f"{b} group {g}" for g, b in groups.items()))
+        plan["group"] = next(iter(groups)) or 128
+        plan["experts"] = "regrid" if plan["group"] in MTP_REGRID else "gptq"
     elif fused:
         for nm, shp in (("gate_up_proj", [NE, 2 * I, H]), ("down_proj", [NE, H, I])):
             k = MTP_PRE + "mlp.experts." + nm
@@ -646,7 +663,9 @@ def conv_mtp(args):
     dn_s = torch.empty(NE, H, I // 128, dtype=torch.float16)
     errs = {"gate_proj": [], "up_proj": [], "down_proj": []}
     errs0 = {"gate_proj": [], "up_proj": [], "down_proj": []}
-    qexp = pre + "mlp.experts.0.gate_proj.qweight" in S.where
+    regrid = sources.ct_group(S.q, pre + "mlp.experts.0.gate_proj")  # (plan_mtp: one group size for all of them)
+    regrid = regrid if regrid in MTP_REGRID else None
+    qexp = pre + "mlp.experts.0.gate_proj.qweight" in S.where and not regrid
     fused = pre + "mlp.experts.gate_up_proj" in S.where
     if qexp:  # W4A16 exports that quantized the MTP experts (auto_gptq v1): the source grid as is, like the trunk
         for e in range(NE):
@@ -674,10 +693,13 @@ def conv_mtp(args):
             ("fused MTP experts: expected gate_up_proj [NE, 2I, H] and down_proj [NE, H, I]", tuple(gu.shape), tuple(dn.shape))
         part = {"gate_proj": lambda e: gu[e, :I], "up_proj": lambda e: gu[e, I:], "down_proj": lambda e: dn[e]}
         stats["mtp.experts_source"] = "fused gate_up_proj / down_proj"
+    elif regrid:
+        stats["mtp.experts_source"] = f"compressed-tensors INT4 group {regrid}, dequantized and RTN-quantized to group 128 (lossy)"
     for e in range(NE if not qexp else 0):
         b = f"{pre}mlp.experts.{e}."
         for nm, qd, sd, r0 in (("gate_proj", gu_q, gu_s, 0), ("up_proj", gu_q, gu_s, I), ("down_proj", dn_q, dn_s, 0)):
-            q, s, st = rtn_int4(part[nm](e) if fused else S.get(b + nm + ".weight"), torch.float16)
+            q, s, st = rtn_int4(part[nm](e) if fused else dequant_gptq(S, b + nm) if regrid else S.get(b + nm + ".weight"),
+                                torch.float16)
             qd[e, r0:r0 + q.shape[0]] = q
             sd[e, r0:r0 + q.shape[0]] = s
             errs[nm].append(st["rel_err"])
@@ -774,9 +796,11 @@ def qengine_config(cfg, a, keep16, int8, dplan, mplan):
     if mplan is not None:
         ex = mplan["experts"]
         if ex:
-            t["mtp.experts"] = ({"gptq": "INT4: the source grid repacked losslessly", "fused": "INT4: RTN from 16-bit (the "
+            t["mtp.experts"] = ({"gptq": "INT4: the source grid repacked losslessly",
+                                 "regrid": f"INT4: RTN to group 128 from the dequantized source INT4 of group {mplan.get('group')} (lossy)",
+                                 "fused": "INT4: RTN from 16-bit (the "
                                  "fused source split per expert)", "bf16": "INT4: RTN from 16-bit"}[ex] +
-                                " (mtp-int4.safetensors, fp16 scales)" + ("" if ex == "gptq" else "; the BF16 experts also in "
+                                " (mtp-int4.safetensors, fp16 scales)" + ("" if ex in ("gptq", "regrid") else "; the BF16 experts also in "
                                                                           "mtp.safetensors")) \
                 if a.mtp_int4 else "BF16 " + ("split per expert" if ex == "fused" else "passed through") + " (mtp.safetensors)"
         t["mtp.shared_expert"] = "BF16 passed through (mtp.safetensors)" + \
@@ -889,7 +913,18 @@ def main():
     dense_q = sorted(k[:-len(".qweight")] for k in S.where if k.startswith(P + "layers.") and k.endswith(".qweight")
                      and k.split(".", 4)[-1][:-len(".qweight")] in GPTQ_DENSE)
     mtp_q = [] if a.skip_mtp else sorted(k[:-len(".qweight")] for k in S.where if k.startswith("mtp.") and k.endswith(".qweight"))
-    if dense_q or mtp_q:
+    if isinstance(S.q, sources.CtAsGptq):
+        try:
+            S.q.check_config(sources.load_qconfig(a.src))
+        except sources.Refused as ex:
+            raise SystemExit(str(ex))
+        for b, (_, _, g) in S.q.ct.items():  # (a GPTQ source's groups are read per layer, in the workers)
+            if g != 128 and b.startswith(P + "layers.") and ".mlp.experts." in b and not a.experts_gptq:
+                raise SystemExit(f"{b}: {sources.REFUSED['group'].format(g=g)}")
+        shared = [] if ng_ext else sources.packed_in_files(S.q, {os.path.basename(f) for f in ngram_files})
+        if shared:  # (a linked shard brings its other tensors along: the engine would find these names twice)
+            raise SystemExit(sources.NGRAM_SHARED.format(k=shared[0]))
+    elif dense_q or mtp_q:
         gptq_v1_format(sources.load_qconfig(a.src), dense_q + mtp_q)
     # the source checks before the first write (16-bit routed experts are refused below; the quantized ones' formats are
     # checked per layer in conv_layer, as before)
@@ -924,10 +959,14 @@ def main():
     if a.mtp_int4 and not a.skip_mtp and (mplan is None or mplan["experts"] is None):
         raise SystemExit("--mtp-int4: the source has no MTP experts" + (" (no mtp.* tensors)" if mplan is None else "") +
                          "; --skip-mtp converts it without an MTP block")
-    if mplan and mplan["experts"] == "gptq" and not a.mtp_int4:
+    if mplan and mplan["experts"] in ("gptq", "regrid") and not a.mtp_int4:
         a.mtp_int4 = True
-        print("the source's MTP experts are quantized: writing mtp-int4.safetensors with their lossless repack (the Qwen4 "
+        print("the source's MTP experts are quantized: writing mtp-int4.safetensors with their " +
+              ("lossless repack" if mplan["experts"] == "gptq" else "INT4") + " (the Qwen4 "
               "server reads MTP experts only from it; --mtp-int4 implied)", flush=True)
+    if mplan and mplan["experts"] == "regrid":
+        print(f"warning: the source's MTP experts are INT4 in groups of {mplan['group']}, the engine reads groups of 128: they are "
+              "dequantized and rounded again (lossy; MTP drafts only: the text and the DFlash2 drafter do not use them)", flush=True)
     dplan = plan_dense(S, keep16, int8, a.dense_gptq)
     os.makedirs(a.dst, exist_ok=True)
     layers = [int(x) for x in a.layers.split(",")] if a.layers else list(range(FAM.LAYERS))

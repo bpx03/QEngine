@@ -38,7 +38,7 @@ set(QE_DSV4_COMMON $<$<COMPILE_LANGUAGE:CUDA>:-arch=sm_86> -O3)
 add_library(dsv4_obj OBJECT engine.cu tier_lane.cpp load_gguf.cpp ../../common/load_safetensors.cpp sample.cu
                             ../../common/kernels/sample.cu)
 set_source_files_properties(engine.cu PROPERTIES COMPILE_OPTIONS "-lineinfo;-Xcompiler=-O3")
-# the CPU lane kernels, three tiers
+# the CPU lane kernels, three tiers (tools/dsv4/isa_check.sh finds them by these target names)
 foreach(isa avx512 skx avx2)
   add_library(dsv4_lane_${isa} OBJECT tier_lane_isa.cpp)
 endforeach()

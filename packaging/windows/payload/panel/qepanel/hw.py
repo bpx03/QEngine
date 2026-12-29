@@ -64,6 +64,13 @@ def _nvidia(smi):
             mem = 0
         rows.append({"bus": f[0], "name": f[1], "vramGB": round(mem / 1024, 1), "display": f[3] == "Enabled",
                      "driver": f[4], "cc": (f[5] if has_cc and len(f) > 5 and re.match(r"^\d+\.\d+$", f[5]) else None)})
+    # display_active is "Disabled" on every card while the monitor sleeps (driver 610.88): then a card with a monitor plugged in (display_attached,
+    # newer drivers; older ones refuse the field) is the display card. Only then: an unused cable in a second card does not count (as qengine.ps1)
+    rc, text = (1, "") if any(r["display"] for r in rows) else _run([smi, "--query-gpu=pci.bus_id,display_attached", "--format=csv,noheader,nounits"])
+    if rc == 0:
+        attached = {f[0]: f[1] for f in ([x.strip() for x in line.split(",")] for line in text.splitlines()) if len(f) == 2}
+        for r in rows:
+            r["display"] = attached.get(r["bus"]) == "Yes"
     rows.sort(key=lambda r: r["bus"])
     for i, r in enumerate(rows):
         r["id"] = i

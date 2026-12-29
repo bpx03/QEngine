@@ -28,6 +28,7 @@ struct Handle {
     long long faults = 0;
     std::vector<int> prio;
     int reused = 0;
+    double warm_s = 0;                                        // seconds of the warm-up
     size_t host_wish = 0;                                     // host memory for copies, if the system has it
     bool concurrent = false;
     std::vector<qsteer::SteerSpec> vectors;                    // steering (src/common/steer.h)
@@ -64,6 +65,7 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
         c.model = model_dir, c.devices.clear();
         for (const char* p = devices ? devices : ""; *p;) { char* q; const long d = strtol(p, &q, 10); if (q == p) { p++; continue; } c.devices.push_back((int)d), p = q; }
         if (c.devices.empty()) c.devices.push_back(0);
+        c.named = c.devices;
         c.slots = std::clamp(env_int("GLIMMER_SLOTS", env_int("QE_MAX_SEQS", 16)), 1, 32);   // conversations on the cards at once, 1 to 32
         if (const char* d = env_str("GLIMMER_DRAFTER")) c.drafter = d;   // directory of the drafter, or off (default: <model>-assistant)
         c.pool_gb = env_double("GLIMMER_POOL_GB", 0);           // K/V pool of a card, GB; 0: what is free
@@ -74,7 +76,7 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
         auto say = [](const std::string& s) { fprintf(stderr, "[glimmer] %s\n", s.c_str()); };
         int present = 0;
         const std::vector<Gpu> asked = gpus(c.devices, present);
-        Cards cards = choose_cards(asked, present, c.slots);
+        Cards cards = choose_cards(asked, present, c.slots, embedding_on_cards);
         for (const std::string& s : cards.log) say(s);
         auto others = [&] { std::vector<int> v; for (const Gpu& g : asked) if (g.ok && g.arch >= 86 && std::find(cards.use.begin(), cards.use.end(), g.dev) == cards.use.end()) v.push_back(g.dev); return v; };
         const auto context = [&] { return std::min<long long>({max_t > 0 ? max_t : 1 << 20, h->e->pool_positions() - (long long)h->e->pages_of_rings() * 512 - 1024, 1 << 20}); };
@@ -111,6 +113,7 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
             if (less) c.max_rows = 512;
         }
         if (!h->vectors.empty()) h->e->set_vectors(qsteer::steer_pack(h->vectors), (int)h->vectors.size());
+        if (env_int("QE_WARMUP", 1)) h->warm_s = guard("warm-up", 0., [&] { return h->e->warmup(); });   // here, not in qe_warmup: the pool gives way for the graphs, and the context below is what then fits
         h->host_wish = (size_t)(env_double("GLIMMER_HOST_GB", 0.35 * qe_hostmem::total() / 1e9) * 1e9);   // host copies of idle conversations, GB
         h->host_wish = (size_t)std::min((double)h->host_wish, std::max(0., h->e->host_most() - 5e9));   // (Windows) beside the embedding, the image tower and its cache
         const size_t host = std::min(h->host_wish, qe_hostmem::headroom(true));   // not more than is there now
@@ -119,6 +122,7 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
         h->max_context = (int)context();
         if (h->max_context < 4096) throw std::runtime_error(too_small("no room for a context of 4,096 tokens"));
         h->s->context = h->max_context;
+        h->s->keep_distinct = env_int("GLIMMER_KEEP_DISTINCT", 0) == 1;   // 1: with all slots taken, one of several near-copies of a prompt goes first
         if (max_t > h->max_context) fprintf(stderr, "[glimmer] context %d instead of %d: what the K/V pool holds\n", h->max_context, max_t);
         fprintf(stderr, "[glimmer] %d slots, host memory for idle conversations up to %.0f GB\n", c.slots, host / 1e9);
         return h.release();
@@ -130,7 +134,7 @@ API int qe_max_context(void* p) { return H(p)->max_context; }
 API int qe_vocab(void*) { return VOCAB; }
 API int qe_num_slots(void* p) { return H(p)->slots; }
 API long long qe_pool_tokens(void* p) { return std::max(1ll, (long long)H(p)->e->pool_positions() - (long long)H(p)->e->pages_of_rings() * 512); }   // now: less while another program has the memory; at the start more than max_context
-API double qe_warmup(void* p, int) { return guard("warm-up", 0., [&] { return H(p)->e->warmup(); }); }   // the graphs of all steps up to 64 rows and of the drafter
+API double qe_warmup(void* p, int) { return H(p)->warm_s; }    // the graphs of all steps up to 64 rows and of the drafter: qe_create has recorded them (QE_WARMUP=0: at first use)
 API void qe_reset(void* p) { guard("reset", [&] { H(p)->s->forget(); }); }
 API void qe_set_lookahead(void*, int) {}
 API int qe_ahead_tokens(void*) { return 0; }
@@ -169,11 +173,11 @@ API int qe_logit_bias(void* p, int i, const int* ids, const float* vals, int n) 
 }
 
 // ---- prompts
-static int start(Handle* h, const int* ids, int n, int hint, int job) {
+static int start(Handle* h, const int* ids, int n, int hint, int job, int least = 0) {
     if (n >= h->max_context) return -3;
     if (!h->concurrent && h->current >= 0 && h->s->running(h->current)) h->s->release(h->current);
-    const int i = h->s->begin(ids, n, hint, h->steer(), h->smp, job);
-    if (i < 0) return -1;
+    const int i = h->s->begin(ids, n, hint, h->steer(), h->smp, job, least);
+    if (i < 0) return i;
     h->current = h->newest = i, h->reused = h->s->reused(i), h->prio[i] = 1;
     return i;
 }
@@ -186,6 +190,7 @@ API int qe_vision_tokens(void* p, int w, int h) { return static_cast<Handle*>(p)
 API int qe_vision_submit(void* p, int n, const char* const* rgb, const int* w, const int* h, const unsigned long long* key) {
     return guard("images", -3, [&] { return static_cast<Handle*>(p)->e->images_submit(n, rgb, w, h, key); });
 }
+API int qe_vision_job(void* p, int n, const unsigned long long* key) { return guard("images", -3, [&] { return static_cast<Handle*>(p)->e->images_job(n, key); }); }
 API int qe_video_tokens(void* p, int w, int h) { return static_cast<Handle*>(p)->e->video_tokens(w, h); }
 API int qe_video_submit(void* p, int n, const char* const* rgb, int w, int h, const unsigned long long* key) {
     return guard("video", -3, [&] { return static_cast<Handle*>(p)->e->video_submit(n, rgb, w, h, key); });
@@ -201,16 +206,18 @@ API void qe_vision_release(void* p, int job) { guard("images", [&] { static_cast
 API int qe_start_vision(void* p, const int* ids, int n, int, unsigned long long, int hint, int job) {
     return guard("start of a prompt with images", -1, [&] {
         Handle* h = H(p);
-        int runs = 0;
+        int runs = 0, least = 0;                              // least: end of the last absent image, so far the K/V has to be there
         for (int i = 0; i < n; i++) {
             if (ids[i] < 0 || (ids[i] >= VOCAB && ids[i] < IMG_TOKEN)) return -2;
             if (ids[i] < IMG_TOKEN || (i && ids[i - 1] >= IMG_TOKEN)) continue;
             int k = i;
             while (k < n && ids[k] >= IMG_TOKEN) k++;
-            if (h->e->image_count(job, runs++) != k - i) return -2;   // not the job of this prompt
+            const int have = h->e->image_count(job, runs++);
+            if (!have) least = k;
+            else if (have != k - i) return -2;                // not the job of this prompt
         }
         if (n < 1 || !runs || h->e->image_count(job, runs) >= 0 || ids[n - 1] >= IMG_TOKEN) return -2;
-        return start(h, ids, n, hint, job);
+        return start(h, ids, n, hint, job, least);
     });
 }
 static int prefill(Handle* h, int i, int budget) {

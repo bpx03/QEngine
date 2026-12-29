@@ -515,6 +515,8 @@ def verify_flash(R, d, fam, t, samples, full):
     R.check(not wrong, f"{len(wrong)} tensors not BF16 where the engine reads BF16, e.g. "
                        f"{[(k, T.dtype(k)) for k in wrong[:3]]}")
     tr = os.path.join(d, "token_rank.bin")
+    if os.path.isfile(os.path.join(d, "tokenizer_config.json")) and not os.path.isfile(os.path.join(d, "tokenizer.json")):
+        R.warn("tokenizer.json missing: the server does not start on this directory")
     if os.path.exists(tr):
         check_token_rank(R, tr, t["vocab_size"], min(65536, t["vocab_size"]))
     else:

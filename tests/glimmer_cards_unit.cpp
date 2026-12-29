@@ -78,6 +78,30 @@ int main() {
         }
         res("20,000 random machines: cards that exist, each once, at most three, no shorter context than on the best one", !bad, std::to_string(bad) + " wrong");
     }
+    {   // GLIMMER_KEEP_GB: the value belongs to the card that was named in its place, wherever that card stands now
+        const std::vector<double> list{1.5e9, 0.7e9, 0.8e9};
+        auto keeps = [&](const Machine& m, const V& asked) { std::vector<double> k; for (int d : on(m, asked).use) k.push_back(keep_of(list, asked, d)); return k; };
+        using D3 = std::vector<double>;
+        res("GLIMMER_KEEP_GB: three equal cards, each its own value", keeps({{F, F, F}}, {0, 1, 2}) == D3{1.5e9, 0.7e9, 0.8e9});
+        res("a 16 GB display card 0 goes to the middle (1,0,2) and keeps its 1.5 GB", keeps({{15., F, F}}, {0, 1, 2}) == D3{0.7e9, 1.5e9, 0.8e9});
+        res("a slow display card 0 is left out (1,2): its value goes with it", keeps({{11.6, F, F}, {28, 82, 82}}, {0, 1, 2}) == D3{0.7e9, 0.8e9});
+        res("the order is that of --devices: with 2,0 the first value is card 2's", keeps({{F, F, F}}, {2, 0}) == D3{1.5e9, 0.7e9});
+        res("the start on one card alone: that card's value", keep_of(list, {0, 1, 2}, on({{11.6, F, F}, {28, 82, 82}}, {0, 1, 2}).alone) == 0.7e9);
+        res("no list, a short list, a value below 0.6: 0.6", keep_of({}, {0}, 0) == KEEP_LEAST && keep_of({1.5e9}, {0, 1}, 1) == KEEP_LEAST && keep_of({0.1e9}, {0}, 0) == KEEP_LEAST && keep_of(list, {0}, 7) == KEEP_LEAST);
+    }
+    {   // all weights on a card: only if its pool still has room beside the memory that stays free and the embedding
+        res("a reserve of 0.6 GB and the embedding in host memory change no sum", plan_free(18.8e9, KEEP_LEAST, false) == 18.8e9);
+        const double raw = 18.8e9, kept = plan_free(raw, 1.5e9, false), with = plan_free(raw, KEEP_LEAST, true);
+        res("18.8 GB free on card 0 of three: all weights fit, not beside 1.5 GB kept free", fits_whole(3, 0, raw, 16) && !fits_whole(3, 0, kept, 16) && positions(3, 0, kept, 16) > FULL_CONTEXT);
+        res("nor beside the embedding on the card", !fits_whole(3, 0, with, 16) && positions(3, 0, with, 16) > FULL_CONTEXT);
+        std::vector<Gpu> g{{0, true, 86, 82, 19.2e9, 1.5e9}, {1, true, 86, 82, 20.3e9}, {2, true, 86, 82, 20.3e9}};
+        const Cards c = choose_cards(g, 3, 16);
+        double least = 1e18;
+        for (int r = 0; r < (int)c.use.size(); r++) least = std::min(least, positions((int)c.use.size(), r, plan_free(g[c.use[r]].free, g[c.use[r]].keep, false), 16));
+        res("three cards, 19.2 GB free on the display card: it takes part, a full context fits", c.use == V{0, 1, 2} && least > FULL_CONTEXT, str(c.use));
+        const std::vector<Gpu> one{{0, true, 86, 82, 23e9}, {1, true, 86, 82, 14e9}};
+        res("the embedding counts for the number of cards that has it", choose_cards(one, 2, 16, [](int n) { return n == 2; }).use.size() == 2 && choose_cards(one, 2, 16).use.size() == 2);
+    }
     {   // the start on several fails
         Cards c = on({{F, D, F}}, {0, 1, 2});
         V tried;

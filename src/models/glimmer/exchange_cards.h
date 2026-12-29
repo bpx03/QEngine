@@ -15,7 +15,15 @@ namespace gl {
 constexpr int DRAFT_RINGS = 40;                               // rings of the drafter: layers x K/V heads
 constexpr double FULL_CONTEXT = 1 << 20;                      // positions of the longest conversation
 
-struct Gpu { int dev; bool ok; int arch, sms; double free; };  // as asked for by number; ok: it exists and can be used; arch: 86 = Ampere; free bytes
+constexpr double KEEP_LEAST = 6e8;                            // bytes of a card that stay free for other programs in any case
+struct Gpu { int dev; bool ok; int arch, sms; double free, keep = KEEP_LEAST; };  // as asked for by number; ok: it exists and can be used; arch: 86 = Ampere; free bytes, those that stay free
+
+// GLIMMER_KEEP_GB belongs to the card the user named: its values stand in the order of `named` (--devices; the list of QE_RESERVE_GB goes the same way), whatever place the card
+// gets below and whichever cards are left out. A card without a value, or with less: KEEP_LEAST
+inline double keep_of(const std::vector<double>& list, const std::vector<int>& named, int dev) {
+    const size_t at = std::find(named.begin(), named.end(), dev) - named.begin();
+    return std::max(KEEP_LEAST, at < named.size() && at < list.size() ? list[at] : 0.);
+}
 
 // Blocks of a launch whose blocks take rows b, b + blocks, .. one after the other and wait in each row for the other cards: never more than the card holds at once. A block that waits for its place
 // on the card has sent nothing, and another card may stand in front of just that row, in a block that must end before ours can start: with 2 blocks an SM, of which one fits, cards of 66 and 28 SMs
@@ -31,17 +39,19 @@ inline double card_need(int ng, int r, bool whole, int slots) {
 }
 constexpr double PAGES_LEAST = 0.55e9;                        // a card holds all weights only if pages for 256K positions fit beside them
 inline bool fits_whole(int ng, int r, double free, int slots) { return free >= card_need(ng, r, true, slots) + (ng < 3 || r != 1 ? PAGES_LEAST : 0.); }
+// free bytes as card_need, fits_whole and positions count them: they know of KEEP_LEAST and of an embedding in host memory. embed: it lies on the card (GLIMMER_EMBED_VRAM)
+inline double plan_free(double free, double keep, bool embed) { return free - (keep - KEEP_LEAST) - (embed ? 0.7e9 : 0.); }
 // positions its pool holds; a card without a K/V head: any number, if the card can take part at all
 inline double positions(int ng, int r, double free, int slots) {
-    const double left = free - 0.6e9 - card_need(ng, r, ng == 1 || fits_whole(ng, r, free, slots), slots);
+    const double left = free - KEEP_LEAST - card_need(ng, r, ng == 1 || fits_whole(ng, r, free, slots), slots);
     if (ng == 3 && r == 1) return left > 0 ? 1e18 : 0.;
     return std::max(0., left) / PAGE_B / (ng == 1 ? KV_HEADS : 1) * PAGE_POS;
 }
 
 struct Cards { std::vector<int> use; int alone = 0; std::vector<std::string> log; };   // alone: the card to run on if the start on several fails
 
-// asked: the cards in the order the user gave. Never empty: with nothing better the first one, whose start then says what is missing
-inline Cards choose_cards(const std::vector<Gpu>& asked, int present, int slots) {
+// asked: the cards in the order the user gave. Never empty: with nothing better the first one, whose start then says what is missing. embed(cards): do so many have the embedding?
+inline Cards choose_cards(const std::vector<Gpu>& asked, int present, int slots, bool (*embed)(int) = nullptr) {
     Cards c;
     auto say = [&](int dev, const std::string& why) { c.log.push_back("card " + std::to_string(dev) + " is not used: " + why); };
     auto gb = [](double b) { char s[32]; snprintf(s, sizeof s, "%.1f GB", b / 1e9); return std::string(s); };
@@ -54,7 +64,8 @@ inline Cards choose_cards(const std::vector<Gpu>& asked, int present, int slots)
         else g.push_back(x);
     }
     if (g.empty()) { c.use = {asked.empty() ? 0 : asked[0].dev}, c.alone = c.use[0]; return c; }
-    auto alone = [&](const Gpu& x) { return std::min(positions(1, 0, x.free, slots), FULL_CONTEXT); };
+    auto room = [&](const Gpu& x, int ng) { return plan_free(x.free, x.keep, embed && embed(ng)); };
+    auto alone = [&](const Gpu& x) { return std::min(positions(1, 0, room(x, 1), slots), FULL_CONTEXT); };
     auto best = [&] { return *std::max_element(g.begin(), g.end(), [&](const Gpu& a, const Gpu& b) { return alone(a) < alone(b); }); };   // the first of equals
     // every card gets the same part of a step, so a much slower one would make all wait
     if (const Gpu b = best(); alone(b) >= 4096) std::erase_if(g, [&](const Gpu& x) {
@@ -72,7 +83,7 @@ inline Cards choose_cards(const std::vector<Gpu>& asked, int present, int slots)
         i.resize(ng), std::sort(i.begin(), i.end());
         if (ng == 3) for (int k : {0, 2}) if (g[i[k]].free < std::min(g[i[1]].free, g[i[2 - k]].free) - 2e9) { std::swap(i[k], i[1]); break; }
         double most = 1e18;
-        for (int r = 0; r < ng; r++) most = std::min(most, positions(ng, r, g[i[r]].free, slots));
+        for (int r = 0; r < ng; r++) most = std::min(most, positions(ng, r, room(g[i[r]], ng), slots));
         if (std::min(most, FULL_CONTEXT) < least) continue;
         for (int k : i) c.use.push_back(g[k].dev);
         break;

@@ -316,7 +316,7 @@ async function pageServer() {
     const box = $("#logs");
     if (!box.classList.contains("hidden")) { box.classList.add("hidden"); $("#st-logs").textContent = "Show logs"; return; }
     const lg = await api("/api/server/logs");
-    box.textContent = "Log folder: " + lg.logDir + "\n\n" + (lg.parts.length ? lg.parts.map((p) => "===== " + p.name + "\n" + p.text).join("\n\n") : "No logs yet.");
+    box.textContent = "Log folder: " + lg.logDir + (lg.serverLog ? "\nModel server's log (attach this file to a problem report): " + lg.serverLog : "") + "\n\n" + (lg.parts.length ? lg.parts.map((p) => "===== " + p.name + "\n" + p.text).join("\n\n") : "No logs yet.");
     box.classList.remove("hidden"); $("#st-logs").textContent = "Hide logs";
     box.scrollTop = box.scrollHeight;
   };
@@ -427,7 +427,7 @@ async function pageSettings() {
 
 // ------------------------------------------------------------------ Chat
 const CHAT_KEY = "qe.chats.v1";
-const chatState = { chats: [], cur: null, ctrl: null, models: [] };
+const chatState = { chats: [], cur: null, ctrl: null, models: [], stickBottom: true };
 
 function loadChats() { try { chatState.chats = JSON.parse(localStorage.getItem(CHAT_KEY) || "[]"); } catch (e) { chatState.chats = []; } }
 function saveChats() {
@@ -451,17 +451,17 @@ function drawChatList() {
         saveChats(); drawChatList(); drawMsgs(); return;
       }
       if (chatState.ctrl) return;
-      chatState.cur = el.dataset.id; drawChatList(); drawMsgs();
+      chatState.cur = el.dataset.id; drawChatList(); drawMsgs(true);
     };
   });
 }
 
-function msgHtml(m) {
-  if (m.role === "user") return '<div class="msg user"><div class="who">You</div><div class="body">' + esc(m.content) + "</div></div>";
-  let h = '<div class="msg assistant"><div class="who">' + esc(m.modelLabel || "QEngine") + '</div><div class="body">';
-  if (m.reasoning) h += '<details class="think"' + (m.thinkingOpen ? " open" : "") + "><summary>Thinking" + (m.thinkingOpen ? "..." : "") + "</summary><div>" + esc(m.reasoning) + "</div></details>";
-  if (m.content) h += window.QEMarkdown.render(m.content);
-  else if (m.waiting) h += '<div class="wait">' + esc(m.waiting) + "</div>";
+function msgHtml(m, idx) {
+  if (m.role === "user") return '<div class="msg user" data-idx="' + idx + '"><div class="who">You</div><div class="body">' + esc(m.content) + "</div></div>";
+  let h = '<div class="msg assistant" data-idx="' + idx + '"><div class="who">' + esc(m.modelLabel || "QEngine") + '</div><div class="body">';
+  if (m.reasoning) h += '<details class="think" data-idx="' + idx + '"' + (m.thinkingOpen ? " open" : "") + "><summary>Thinking" + (m.thinkingActive ? "..." : "") + "</summary><div>" + esc(m.reasoning) + "</div></details>";
+  h += '<div class="ans">' + (m.content ? window.QEMarkdown.render(m.content, { math: true }) : "") + "</div>";
+  if (!m.content && m.waiting) h += '<div class="wait">' + esc(m.waiting) + "</div>";
   if (m.error) h += '<div class="err">' + esc(m.error) + "</div>";
   if (m.stopped) h += '<div class="small muted">(stopped)</div>';
   h += "</div>";
@@ -488,17 +488,147 @@ function replyStats(usage, timings, t) {
   return p.length ? p.join(" · ") : "";
 }
 
-function drawMsgs() {
+function bindScroll(box) {
+  if (box._scrollBound) return;
+  box._scrollBound = true;
+  box.addEventListener("wheel", (e) => {   // (Ctrl and the wheel is the zoom)
+    if (e.deltaY < 0 && !e.ctrlKey && box.scrollTop > 0) chatState.stickBottom = false;
+  }, { passive: true });
+  box.addEventListener("scroll", () => {
+    const gap = box.scrollHeight - box.scrollTop - box.clientHeight;
+    const prev = box._lastTop || 0;
+    if (box.scrollTop < prev - 1) { if (gap > 2) chatState.stickBottom = false; }   // (up, and yet at the end: the text became shorter, as Thinking was closed)
+    else if (gap <= 12 && box.scrollTop > prev) chatState.stickBottom = true;   // (a smooth scroll ends in steps below one pixel)
+    box._lastTop = box.scrollTop;
+  }, { passive: true });
+}
+
+function scrollToBottom(box) {
+  box.scrollTop = box.scrollHeight;
+  box._lastTop = box.scrollTop;
+}
+
+// The answer so far: the blocks that are the same as before stay on the page, with what is selected or scrolled in them
+function showAnswer(ans, text) {
+  const html = window.QEMarkdown.blocks(text, { math: true }), old = ans._blocks || [];
+  let n = 0;
+  if (ans.childNodes.length === old.length) while (n < old.length && n < html.length && old[n] === html[n]) n++;
+  while (ans.childNodes.length > n) ans.lastChild.remove();
+  ans.insertAdjacentHTML("beforeend", html.slice(n).join(""));
+  ans._blocks = html;
+}
+
+// Update the streaming reply in place so <details class="think"> and its <summary> are never
+// destroyed mid-click, text selection stays intact, and earlier messages are untouched.
+function patchActiveMsg(el, m, idx) {
+  const body = el.querySelector(".body");
+  if (!body) return false;
+  let ans = body.querySelector(".ans");
+  if (!ans) return false;
+  let visibleChanged = false;
+
+  if (m.reasoning) {
+    let det = body.querySelector("details.think");
+    if (!det) {
+      det = document.createElement("details");
+      det.className = "think";
+      det.dataset.idx = String(idx);
+      const sum = document.createElement("summary");
+      const content = document.createElement("div");
+      det.appendChild(sum);
+      det.appendChild(content);
+      det.open = !!m.thinkingOpen;
+      body.insertBefore(det, ans);
+      visibleChanged = true;
+    }
+    const sum = det.querySelector("summary");
+    const wantLabel = "Thinking" + (m.thinkingActive ? "..." : "");
+    if (sum.textContent !== wantLabel) sum.textContent = wantLabel;
+    if (m.thinkingAutoClose) {
+      det.open = false;
+      m.thinkingAutoClose = false;
+    }
+    m.thinkingOpen = det.open;
+    const div = det.querySelector("div");
+    if (div._msg !== m) {
+      div.textContent = m.reasoning;
+      div._msg = m;
+      div._len = m.reasoning.length;
+      if (det.open) visibleChanged = true;
+    } else if (m.reasoning.length > div._len) {
+      div.appendChild(document.createTextNode(m.reasoning.slice(div._len)));
+      div._len = m.reasoning.length;
+      if (det.open) visibleChanged = true;
+    } else if (m.reasoning.length !== div._len) {
+      div.textContent = m.reasoning;
+      div._len = m.reasoning.length;
+      if (det.open) visibleChanged = true;
+    }
+  }
+
+  const text = m.content || "";
+  const ansLen = ans._len != null ? ans._len : -1;
+  if (text.length !== ansLen && (text || ans.innerHTML)) {
+    showAnswer(ans, text);
+    ans._len = text.length;
+    visibleChanged = true;
+  }
+
+  let wait = body.querySelector(".wait");
+  if (!text && m.waiting) {
+    if (!wait) { wait = document.createElement("div"); wait.className = "wait"; body.appendChild(wait); visibleChanged = true; }
+    if (wait.textContent !== m.waiting) { wait.textContent = m.waiting; visibleChanged = true; }
+  } else if (wait) {
+    wait.remove();
+    visibleChanged = true;
+  }
+
+  return visibleChanged;
+}
+
+function drawMsgs(forceScroll) {
   const box = $("#c-msgs");
   if (!box) return;
+  bindScroll(box);
   const c = curChat();
   if (!c || !c.messages.length) {
+    box.dataset.chatId = "";
+    chatState.stickBottom = true;
     box.innerHTML = '<div class="msgs-inner"><div class="empty-chat"><h2>Ask anything</h2><p>Your chats stay in this browser on this computer.</p></div></div>';
     return;
   }
-  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  const lastIdx = c.messages.length - 1;
+  const lastMsg = c.messages[lastIdx];
+  const canPatch = !forceScroll && box.dataset.chatId === c.id && lastMsg.role === "assistant" &&
+    !lastMsg.error && !lastMsg.stopped && !lastMsg.stats &&
+    box.querySelectorAll(".msg").length === c.messages.length;
+  if (canPatch) {
+    const el = box.querySelector('.msg.assistant[data-idx="' + lastIdx + '"]');
+    if (el) {
+      const changed = patchActiveMsg(el, lastMsg, lastIdx);
+      if (changed && chatState.stickBottom) scrollToBottom(box);
+      return;
+    }
+  }
+  if (box.dataset.chatId === c.id) {
+    box.querySelectorAll("details.think").forEach((el) => {
+      const m = c.messages[+el.dataset.idx];
+      if (!m) return;
+      if (m.thinkingAutoClose) { m.thinkingOpen = false; m.thinkingAutoClose = false; }
+      else m.thinkingOpen = el.open;
+    });
+  }
+  const prevTop = box.scrollTop;
+  if (forceScroll) chatState.stickBottom = true;
+  const pin = chatState.stickBottom;
+  box.dataset.chatId = c.id;
   box.innerHTML = '<div class="msgs-inner">' + c.messages.map(msgHtml).join("") + "</div>";
-  if (atBottom || chatState.ctrl) box.scrollTop = box.scrollHeight;
+  const lastAns = box.querySelector('.msg.assistant[data-idx="' + lastIdx + '"] .ans');
+  if (lastAns) lastAns._len = (lastMsg.content || "").length;
+  const lastDiv = box.querySelector('.msg.assistant[data-idx="' + lastIdx + '"] details.think div');
+  if (lastDiv) { lastDiv._msg = lastMsg; lastDiv._len = (lastMsg.reasoning || "").length; }
+  if (pin) scrollToBottom(box);
+  else { box.scrollTop = prevTop; box._lastTop = box.scrollTop; }
 }
 
 // thinking levels: exactly the reasoning_effort values the server honours for the chosen model (/api/chat/models
@@ -573,7 +703,7 @@ async function send() {
   c.messages.push(reply);
   c.updated = Date.now();
   chatState.chats.sort((a, b) => b.updated - a.updated);
-  saveChats(); drawChatList(); drawMsgs();
+  saveChats(); drawChatList(); drawMsgs(true);
   const ctrl = new AbortController();
   chatState.ctrl = ctrl;
   setBusy(true);
@@ -624,8 +754,21 @@ async function send() {
         if (j.choices && j.choices.length) { const now = performance.now(); if (t.first == null) t.first = now; t.last = now; }
         const d = (j.choices && j.choices[0] && j.choices[0].delta) || {};
         const rs = d.reasoning_content || d.reasoning || "";
-        if (rs) { reply.reasoning += rs; reply.thinkingOpen = true; }
-        if (d.content) { reply.content += d.content; reply.thinkingOpen = false; }
+        if (rs) {
+          reply.reasoning += rs;
+          if (!reply.thinkingActive) {
+            reply.thinkingActive = true;
+            if (reply.thinkingOpen === undefined) reply.thinkingOpen = true;
+          }
+        }
+        if (d.content) {
+          reply.content += d.content;
+          if (reply.thinkingActive) {
+            reply.thinkingActive = false;
+            reply.thinkingOpen = false;
+            reply.thinkingAutoClose = true;
+          }
+        }
         reply.waiting = "";
         redraw();
       }
@@ -635,21 +778,29 @@ async function send() {
     else reply.error = e.message === "Failed to fetch" ? "The panel is not reachable." : e.message;
   } finally {
     if (usage) reply.stats = replyStats(usage, timings, t);
-    reply.waiting = ""; reply.thinkingOpen = false;
+    reply.waiting = "";
+    if (reply.thinkingActive) {
+      reply.thinkingActive = false;
+      reply.thinkingOpen = false;
+      reply.thinkingAutoClose = true;
+    }
     chatState.ctrl = null;
     setBusy(false);
-    saveChats(); drawMsgs();
+    drawMsgs();
+    delete reply.thinkingAutoClose;   // (nothing is left to be closed when the chat is read again)
+    saveChats();
   }
 }
 
 function setBusy(b) {
+  if (!$("#c-send")) return;   // (another page is open)
   $("#c-send").classList.toggle("hidden", b);
   $("#c-stop").classList.toggle("hidden", !b);
 }
 function autoGrow() { const ta = $("#c-input"); if (!ta) return; ta.style.height = "auto"; ta.style.height = Math.min(240, ta.scrollHeight + 2) + "px"; }
 
 async function pageChat() {
-  loadChats();
+  if (!chatState.ctrl) loadChats();   // (a reply that is being written belongs to the chats in memory)
   view().innerHTML = '<div class="page wide"><div class="chat"><div class="chat-list"><div class="head"><button class="primary" id="c-new" style="width:100%">+ New chat</button></div><div class="items" id="c-items"></div></div>' +
     '<div class="chat-main"><div class="chat-top"><label class="small muted" for="c-model">Model</label><select id="c-model"></select>' +
     '<span id="c-effort-wrap" class="row-inline"><label class="small muted" for="c-effort">Thinking</label><select id="c-effort" title="reasoning_effort sent to the server"></select></span>' +
@@ -676,7 +827,8 @@ async function pageChat() {
   if (!chatState.models.length) $("#c-status").innerHTML = '<a href="#models">Download a model</a>';
   else paintState(cm.server || {});
   if (chatState.cur && !curChat()) chatState.cur = null;
-  drawChatList(); drawMsgs();
+  setBusy(!!chatState.ctrl);
+  drawChatList(); drawMsgs(true);
   ta.focus();
 }
 

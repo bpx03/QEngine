@@ -67,7 +67,9 @@ about 11 s after start with the files in the page cache.
 - **Prompt cache**: a follow-up turn reuses its conversation's K/V; a shared system prompt (tools included) is kept
   once for all conversations that start with it; idle conversations move to host RAM (`QE_KV_ARCHIVE_GB`, default
   128 GiB, never closer than `QE_KV_ARCHIVE_MARGIN_GB` = 8 GiB to `MemAvailable`; least recently used out first) and
-  come back with a copy. `cache_prompt: false` forces a full prefill.
+  come back with a copy. `cache_prompt: false` forces a full prefill. The date in the system message is that of the
+  conversation's first request (since 2.7.2), so a conversation is not read again after midnight;
+  `chat_template_kwargs.current_date` sets another one.
 - **Lookup drafts** for greedy replies (`GPTOSS_LOOKUP`): tokens that repeat earlier text (edits, code) are checked
   in one multi-row step; the text is exactly the plain greedy text.
 - **Sampling**: `temperature` (default 1.0, OpenAI's recommendation), `top_p` (default 1.0), `top_k`, `min_p`, `seed`.

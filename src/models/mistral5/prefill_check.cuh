@@ -100,7 +100,7 @@ void Engine::Impl::Prefill::bench() {
     CU(cudaMemcpy(ew, we.data(), we.size() * 4, cudaMemcpyHostToDevice));
     CU(cudaMemcpy(lat, la.data(), la.size() * 2, cudaMemcpyHostToDevice));
     CU(cudaMemcpy(ls, mx.data(), mx.size() * 4, cudaMemcpyHostToDevice));
-    k_pf_plan<<<1, 1024, 0, k.s>>>(rid, ew, T * TOPK, row, w, inv, ul, nu, PF_TOK, nullptr, nullptr, NEXP);
+    k_pf_plan<<<1, 1024, 0, k.s>>>(rid, ew, T * TOPK, row, w, inv, ul, nu, PF_TOK, nullptr, nullptr, NEXP M5_PROMO_HITS(1, k.L[0]));
     PfG g1 = mk(L.ew1, lat, LAT, 0, a1, ER[0]), g2 = mk(L.ew2, a1, ER[0], 0, o2, LAT);
     g1.estride = L.ew1.bytes(), g2.estride = L.ew2.bytes(), g1.xi = row, g1.ew = w;
     if constexpr (XTAB) g1.am = g2.am = (const char*)L.xt, g1.a0 = 0, g2.a0 = 1;
@@ -147,7 +147,7 @@ void Engine::Impl::Prefill::bench8(int b) {
             if (ls) *fu = a.get<float2>(nu8);
             CU(cudaMemcpy(rid, ri.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
             CU(cudaMemcpy(ew, we.data(), (size_t)n * 4, cudaMemcpyHostToDevice));
-            k_pf_plan<<<1, 1024, 0, k.s>>>(rid, ew, n, row, w, inv, ul, nu, PF_TOK, ls, ls ? *fu : nullptr, NEXP);
+            k_pf_plan<<<1, 1024, 0, k.s>>>(rid, ew, n, row, w, inv, ul, nu, PF_TOK, ls, ls ? *fu : nullptr, NEXP M5_PROMO_HITS(1, k.L[0]));
             CU(cudaMemcpy(iv.data(), inv, (size_t)n * 4, cudaMemcpyDeviceToHost));
         };
         auto pair = [&](int n, int* row, float* w, int* ul, int* nu) {

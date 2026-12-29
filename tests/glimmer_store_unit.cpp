@@ -127,15 +127,161 @@ static void leaves_the_card() {
     LAZY = false;
     res("an agent whose conversation leaves the card between two turns goes on behind its last reply, " + std::to_string(n) + " cases", !bad, std::to_string(bad) + " bad; " + what);
 }
+// Questions about two long documents, each with an ending of its own, more of them about the second one than there are slots. Then the first one again. The least recently used
+// conversation is the only one that can be taken back to the first document's end; keep_distinct gives up one of the many about the second one instead
+static void two_documents() {
+    for (int late = 0; late < 2; late++) for (int distinct = 0; distinct < 2; distinct++) {
+        LAZY = late;
+        int bad = 0, n = 0, least_a = 1 << 30, least_b = 1 << 30;
+        for (int slots : {4, 8}) for (int more : {0, 1, 2}) {
+            Env v(slots, 6000, 4);
+            v.s.keep_distinct = distinct;
+            const auto a = text(1, 12000), b = text(2, 6000);
+            const auto ask = [&](const std::vector<int>& doc, int q) { auto p = cat(doc, text(100 + q, 40)); p.push_back(END_OF_TURN), p = cat(p, text(99, 3)); const int i = v.start(p, 0), at = i < 0 ? -1 : v.s.reused(i); if (i >= 0) v.reply(i, 60), v.s.release(i); return at; };
+            ask(a, 0);
+            for (int q = 0; q < slots + more; q++) ask(b, 1 + q);
+            const int at_a = ask(a, 50), at_b = ask(b, 51);
+            least_a = std::min(least_a, at_a), least_b = std::min(least_b, at_b);
+            n++, bad += M.bad || (distinct && (at_a < 12000 || at_b < 6000));
+        }
+        LAZY = false;
+        res(std::string("another question about a document, behind more about another one than there are slots") + (distinct ? ", keep_distinct" : "") + (late ? ", late copies" : ""), !bad,
+            "at least " + std::to_string(least_a) + " of 12000 and " + std::to_string(least_b) + " of 6000 reused, " + std::to_string(n) + " cases");
+    }
+}
+// A stand-in has to stay. Four slots: another conversation (the least recently used one), two questions about a document of 12,000 tokens, the second one branched off from the first. The first one can be
+// taken back to the document's end, but it is no stand-in for the second one when it runs and its reply is going to be long, when the start that needs a slot goes on from its end, or when
+// somebody has gone on from there before. In all three the next question finds the document, as with the least recently used order
+static void stand_in_stays() {
+    const auto doc = text(1, 12000), other = text(2, 9000);
+    const auto turn = [](std::vector<int> p) { p.push_back(END_OF_TURN); return cat(p, text(99, 3)); };
+    const auto ask = [&](int q) { return turn(cat(doc, text(100 + q, 40))); };
+    const char* const what[] = {"it is running, a long reply", "the start goes on from its end", "another one has gone on from its end, the start parts from its question"};
+    for (int kind = 0; kind < 3; kind++) for (int distinct = 0; distinct < 2; distinct++) {
+        int bad = 0, least = 1 << 30;
+        for (int late = 0; late < 2; late++) {
+            LAZY = late;
+            Env v(4, 6000, 4);
+            v.s.keep_distinct = distinct;
+            bool ok = v.talk(other, 0, 20);
+            if (!kind) {
+                const int one = v.start(ask(1), 0);
+                v.reply(one, 500), ok &= v.talk(ask(2), 0, 20);
+                const int two = v.start(text(3, 3000), 0);
+                ok &= v.talk(text(4, 3000), 0, 20);           // needs a slot
+                v.reply(one, 2500), v.s.release(one), v.s.release(two);
+            } else {
+                ok &= v.talk(ask(1), 0, 20) && v.talk(ask(2), 0, 20);
+                if (kind == 1) ok &= v.talk(text(3, 3000), 0, 20);
+                ok &= v.talk(turn(cat(ask(1), text(50, 60))), 0, 20);   // the first one's next turn, without its reply. kind 1: needs a slot
+                if (kind == 2) ok &= v.talk(turn(cat(cat(doc, text(101, 30)), text(51, 40))), 0, 20);   // the first question, its end changed: needs a slot
+                ok &= v.talk(text(4, 3000), 0, 20);           // needs a slot: the first one goes
+            }
+            const int i = v.start(ask(5), 0), at = i < 0 ? -1 : v.s.reused(i);
+            least = std::min(least, at), bad += !ok || M.bad || at < 12000;
+        }
+        LAZY = false;
+        res(std::string("no stand-in: ") + what[kind] + (distinct ? ", keep_distinct" : ""), !bad, "at least " + std::to_string(least) + " of 12000 reused");
+    }
+}
+// What the search for a stand-in may cost: tokens compared for one slot. Agents that part 3,000 tokens before their prompts' end: none. Near-copies: one prompt. Prompts that differ in one
+// token far in front, with the same end: every pair is looked at, up to the limit
+static void stand_in_cost() {
+    for (int kind = 0; kind < 3; kind++) {
+        Env v(6, 12000, 4);
+        v.s.keep_distinct = true;
+        if (kind == 2) v.s.compare_most = 50000;
+        const auto base = text(1, 20000);
+        long long most = 0, all = 0;
+        int bad = 0;
+        for (int q = 0; q < 14; q++) {
+            auto p = base;
+            if (kind == 0) p.resize(17000), p = cat(p, text(100 + q, 3000)); else if (kind == 1) p = cat(p, text(100 + q, 40)); else p[10000 + q] = 5100 + q, p = cat(p, text(9, 40));
+            p.push_back(END_OF_TURN), p = cat(p, text(99, 3));
+            const long long had = v.s.compared;
+            bad += !v.talk(p, 0, 5);
+            most = std::max(most, v.s.compared - had), all += v.s.compared - had;
+        }
+        const long long limit = kind == 0 ? 0 : kind == 1 ? 20044 : 50000;
+        res(std::string("the search for a stand-in, ") + (kind == 0 ? "agents with one system message" : kind == 1 ? "near-copies" : "one other token far in front"), !bad && !M.bad && most <= limit && (kind == 0 || all > 0),
+            std::to_string(most) + " tokens compared for a slot at most, " + std::to_string(limit) + " allowed");
+    }
+}
+// Random questions about four documents, most about the first one, and next turns behind some replies, in four slots
+static void questions() {
+    long long rows[2] = {0, 0}, all = 0;
+    long bad = 0;
+    for (int seed = 1; seed <= 4; seed++) for (int distinct = 0; distinct < 2; distinct++) {
+        LAZY = seed & 1;
+        std::mt19937 r(seed);
+        auto R = [&](int a, int b) { return a + (int)(r() % (unsigned)(b - a + 1)); };
+        Env v(4, 6000, 4);
+        v.s.keep_distinct = distinct;
+        std::vector<std::vector<int>> told;
+        for (int k = 0; k < 30; k++) {
+            auto p = !told.empty() && !R(0, 4) ? told[told.size() - 1 - R(0, std::min<int>((int)told.size(), 6) - 1)] : text(900 + (R(0, 1) ? 0 : R(1, 3)), 5000);
+            p = cat(p, text(1000 * seed + k, R(5, 300))), p.push_back(END_OF_TURN), p = cat(p, text(99, 3));
+            const int i = v.start(p, 0);
+            if (i < 0) { bad++; continue; }
+            rows[distinct] += (long long)p.size() - v.s.reused(i), all += distinct * (long long)p.size();
+            u64 h = 1;
+            for (int x : p) h = hstep(h, x);
+            auto t = v.reply(i, R(2, 100));
+            for (int x : t) bad += x != next_token(h), h = hstep(h, x);
+            v.s.release(i), t.pop_back(), p = cat(p, t), p.push_back(END_OF_TURN), told.push_back(p);
+        }
+        bad += M.bad;
+    }
+    LAZY = false;
+    res("random questions about four documents in four slots: keep_distinct computes less again", !bad && rows[1] < rows[0], std::to_string(rows[0]) + " prompt tokens computed without it, " + std::to_string(rows[1]) + " with it, of " + std::to_string(all));
+}
 static void clients() {
     leaves_the_card();
+    two_documents(), stand_in_stays(), stand_in_cost(), questions();
     client("a chat that goes on in place saves two windows a turn", 0, 12, 300, 400, 1, 0, 90, 2.2, 1 << 20);
     client("an agent with three tool results a turn saves no more", 0, 12, 300, 1000, 3, 0, 90, 2.2, 1 << 20);
     client("a client that leaves the reasoning out saves no more", 1, 30, 1000, 400, 1, 400, 90, 2.1, 1 << 20);
     client("host memory for 12 windows: the prompt's and the reply's end go before the newest message's begin", 1, 12, 3000, 3000, 1, 400, 12.1, 99, 65000);
 }
 
+// The next turn goes on behind the reply. The drafter's context has to hold the rows of the reply's last step too, whether it ended at its limit or with an end token, alone or beside another one
+static void last_step() {
+    for (int late = 0; late < 2; late++) for (int how = 0; how < 4; how++) {   // at the limit; with an end token; beside another reply; back from host memory
+        LAZY = late;
+        long long stale = 0;
+        int n = 0, bad = 0, short_of = 0;
+        for (int limit : {2, 3, 9, 16, 31, 64, 97}) for (int seed = 0; seed < 3; seed++, n++) {
+            Env v(3, 6000, 4);
+            M.rnd.seed(seed);
+            const auto p = text(400 + seed, 900 + 37 * seed);
+            const int beside = how == 2 ? v.start(text(1, 700), 0) : -1, i = v.start(p, 0);
+            ENDS = how == 1 ? 20 : 0;
+            v.s.set_limit(i, limit - 1);
+            std::vector<int> told{v.s.running(i)->first};
+            while ((int)told.size() < limit && told.back() != END_OF_TURN) {
+                std::vector<std::vector<int>> o;
+                if (beside >= 0) v.s.step({beside, i}, o); else v.s.step({i}, o);
+                told.insert(told.end(), o.back().begin(), o.back().end());
+            }
+            ENDS = 0, v.s.release(i);
+            if (beside >= 0) v.s.release(beside);
+            if (how == 3) for (int k = 0; k < 3; k++) v.talk(text(50 + k, 3000), 0, 5);   // it has left the card
+            M.dstale = 0;
+            const auto next = cat(cat(p, told), text(500 + seed, 30));
+            const int j = v.start(next, 0);
+            short_of += v.s.reused(j) < (int)(p.size() + told.size()) - 1;
+            v.reply(j, 20), v.s.release(j);
+            stale += M.dstale, bad += M.bad != 0;
+        }
+        LAZY = false;
+        const std::vector<std::string> what = {"at its limit", "with an end token", "beside another one", "at its limit, back from host memory"};
+        res("a reply that ended " + what[how] + (late ? ", late copies" : "") + ": the next turn's drafts have the context of its last step", !stale && !bad && !short_of,
+            std::to_string(stale) + " looks at rows never computed in " + std::to_string(n) + " turns");
+    }
+}
+
 static void cases() {
+    last_step();
     const double unit = Engine::UNIT_AT;
     { LAZY = false; Env v(8, 6000, 20);
       const auto sys = text(1, 3000);
@@ -310,6 +456,37 @@ static void cases() {
       const bool why = !v.s.running(a)->fault.empty();
       v.s.release(a);
       res("images that fail end their prompt only", r == -3 && bdone && why && JOBS[4].holds == 1 && v.s.first(b) >= 0 && !M.bad); }
+    // [gl15-img-again] images that are absent: the start wants their K/V, or it refuses and leaves nothing behind
+    { LAZY = true; Env v(4, 6000, 2);
+      JOBS[11] = {{3000, 200}, 2, 1, false}, JOBS[12] = {{0, 200}, 0, 1, false};
+      const auto p = cat(cat(cat(text(1, 700), image(1, 3000)), text(2, 50)), cat(image(2, 200), text(3, 80)));
+      const int end = 3700, a = v.begin(p, 700, 11);
+      int r = 0;
+      for (int k = 0; k < 50 && !r; k++) r = v.s.prefill(a, 4096);
+      bool ok = r == 1 && v.s.first(a) >= 0;
+      v.reply(a, 30), v.s.release(a);
+      const auto go = [&](const std::vector<int>& q, int least, int job) { return v.s.begin(q.data(), (int)q.size(), 700, {}, {}, job, least); };
+      const auto done = [&](int b) { const bool g = b >= 0 && v.s.reused(b) >= end && v.s.prefill(b, 4096) == 1 && v.s.first(b) >= 0; v.reply(b, 20), v.s.release(b); return g; };
+      ok &= done(go(cat(p, text(6, 100)), end, 12));
+      res("an absent image whose K/V is there: the prompt starts and is right", ok && !M.bad && JOBS[12].holds == 1);
+      const int had = v.s.conversations(), free = v.e.pages_free();
+      auto other = p;
+      other[5]++;
+      const int no = go(cat(other, text(6, 100)), end, 12);
+      FORK_FAILS = true;                                     // the beginning is there, and the way to it fails behind the choice
+      auto side = cat(p, text(8, 100));
+      const int late = go(side, end, 12);
+      FORK_FAILS = false;
+      res("its K/V is not there, or is lost at the start: refused, no conversation, page or hold stays", no == Sessions::IMAGES_DUE && late == Sessions::IMAGES_DUE && v.s.conversations() == had && v.e.pages_free() == free && JOBS[12].holds == 1 && !v.s.active(),
+          std::to_string(no) + " " + std::to_string(late) + ", " + std::to_string(v.s.conversations() - had) + " conversations, " + std::to_string(free - v.e.pages_free()) + " pages");
+      // beside a prompt that is further on in the same text it does not leave what it has for a branch that could fail
+      const auto more = cat(p, text(9, 3000));
+      const int x = v.begin(more, 700), y = go(cat(more, text(10, 90)), end, 12);
+      std::vector<int> d;
+      FORK_FAILS = true;
+      for (int k = 0; k < 50 && !(v.s.running(x)->computed && v.s.running(y)->computed); k++) v.s.prefill_multi({x, y}, 1024, d);
+      FORK_FAILS = false;
+      res("beside another prompt with the same text: both are right", v.s.running(x)->computed && v.s.running(y)->computed && v.s.first(x) >= 0 && v.s.first(y) >= 0 && !M.bad); }
     // a prompt with a long video waits as long as its images come, not 180 s in all; a tower that brings nothing ends it
     { LAZY = true; Env v(4, 6000, 2);
       v.s.image_wait = .15;
@@ -532,7 +709,7 @@ static void look_at_points(Env& v) {
 }
 static void random_runs(long runs, long seed0) {
     long badruns = 0, refused = 0, begins = 0, idle_refused = 0, full = 0, stuck = 0;
-    long long reused = 0, prompts = 0, back = 0;
+    long long reused = 0, prompts = 0, back = 0, stood_in = 0;
     auto base = text(1, 30000);
     for (int i = 700; i < 30000; i += 700 + i % 900) base[i] = END_OF_TURN;
     for (long run = seed0; run < seed0 + runs; run++) {
@@ -549,6 +726,7 @@ static void random_runs(long runs, long seed0) {
         try {
             Env v(slots, 2 * (59 * slots + R(20, 160)), host / 1e9);
             Sessions& s = v.s;
+            s.keep_distinct = run / 32 % 2;
             struct Live { std::vector<int> p, out, want; int state = 0, left = 0; };
             std::map<int, Live> live;
             std::vector<std::vector<int>> hist;
@@ -559,10 +737,12 @@ static void random_runs(long runs, long seed0) {
                 const int k = R(0, 99);
                 if (k < 22) {
                     std::vector<int> p;
-                    if (!hist.empty() && R(0, 9) < 7) { p = hist[R(0, (int)hist.size() - 1)]; const int m = R(0, 9); if (m < 3) p.resize(R(1, (int)p.size())); else if (m < 5) p.resize(std::max(1, (int)p.size() - R(1, 60))); }
+                    const bool about = s.keep_distinct && R(0, 1);   // a question about one document: near-copies, which the other prompts of these runs never are
+                    if (about) p.assign(base.begin(), base.begin() + 4500 + run % 4 * 700);
+                    else if (!hist.empty() && R(0, 9) < 7) { p = hist[R(0, (int)hist.size() - 1)]; const int m = R(0, 9); if (m < 3) p.resize(R(1, (int)p.size())); else if (m < 5) p.resize(std::max(1, (int)p.size() - R(1, 60))); }
                     else if (sys) p = system(R(0, 3));
                     else p.assign(base.begin(), base.begin() + R(1, 3000));
-                    for (int i = R(0, 3) ? R(0, 900) : R(0, 7000); i > 0; i--) p.push_back(r() % every ? 10 + r() % 5000 : END_OF_TURN);
+                    for (int i = about ? R(5, 300) : R(0, 3) ? R(0, 900) : R(0, 7000); i > 0; i--) p.push_back(r() % every ? 10 + r() % 5000 : END_OF_TURN);
                     p.resize(std::min<size_t>(p.size(), 20000));
                     if (!R(0, 5)) { int& x = p[R(0, (int)p.size() - 1)]; if (x != END_OF_TURN) x = 10 + (x + 1) % 5000; }   // one token is another one, the length stays
                     const bool room = s.room_for((int)p.size());
@@ -616,13 +796,14 @@ static void random_runs(long runs, long seed0) {
                 else s.forget();
             }
             for (auto& x : live) s.release(x.first);
-            back += s.counters[1], s.forget(), WANTED = -100000, s.share_memory();
+            back += s.counters[1], stood_in += s.stood_in, s.forget(), WANTED = -100000, s.share_memory();
             if (why.empty() && (v.e.pages_free() != total || s.host_used())) why = "pages or host memory lost";
         } catch (const std::exception& x) { why = x.what(); }
         if (M.bad || !why.empty()) { badruns++; if (badruns < 6) printf("  run %ld: %ld bad steps; %s\n", run, M.bad, why.c_str()); }
     }
     LOOP = false, SWITCH = 0, ROWS = 2048;
     res("kept windows hold their conversation's tokens", !WRONG && !STALE && (runs < 100 || AT_HEAD > 100), std::to_string(POINTS) + " looked at, " + std::to_string(AT_HEAD) + " of them at a newest message's begin, " + std::to_string(WRONG) + " wrong, " + std::to_string(STALE) + " of those without the drafter's rows");
+    res("in random runs with keep_distinct another one than the least recently used gives up its slot", runs < 100 || stood_in > 0, std::to_string(stood_in) + " times");
     res(std::to_string(runs) + " random runs", !badruns && !idle_refused, std::to_string(badruns) + " bad; " + std::to_string(begins) + " prompts, " + std::to_string(refused) + " told to wait, " + std::to_string(idle_refused) + " of them with nothing running; " +
         std::to_string(reused) + " of " + std::to_string(prompts) + " tokens reused, " + std::to_string(back) + " returns from host memory, pool full " + std::to_string(full));
 }

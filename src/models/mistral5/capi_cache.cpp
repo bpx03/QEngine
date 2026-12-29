@@ -246,6 +246,8 @@ bool Handle::start(Slot& x, int system) {
         if (kept) x.pages = std::move(mine.pages), warm_hits++;
         x.req++, x.loading = false, x.order = ++nstart;
     }
+    const bool warm_rows = !getenv("M5_WARM_ROWS") || atoi(getenv("M5_WARM_ROWS"));   // M5_KV=ram, 0: a conversation that kept its pages leaves the row cache of the cards at every turn, as in 2.7.1 (1: its rows stay there)
+    x.pages.same = kept && warm_rows ? kv_pages(have) : 0;
     e->give(x.id, x.pages), e->begin(x.id, c);
     if (!steer.empty()) e->steer(x.id, x.sel.on() ? Steer{x.sel.vec, x.sel.mode, x.sel.lo, x.sel.hi, x.sel.scale} : Steer{});
     x.toks = x.ids, x.pos = x.reused = c, x.from = hit.c, x.saved_at = 0, x.fit = 0;
@@ -496,6 +498,7 @@ void Handle::finish(Slot& x) {
     x.saved.clear(), x.base.clear(), x.from.reset(), x.entry.reset(), x.toks.clear();
     if (x.parked) { std::lock_guard<std::mutex> l(mu); x.parked = false; }   // its client left while it waited outside the pool
     x.held.reset();
+    e->lookup(x.id, nullptr, 0);                           // its history of the copied drafts waits for the next turn, whatever slot that gets
 }
 
 // The rest of a prompt goes in as rows of steps if it is short. Steps round otherwise than a chunk, so this must not depend on how the prompt was cut, by the budget, the other prompts or a stop where
@@ -531,7 +534,7 @@ bool Handle::prompt(Slot& x, int budget) {
     return to == n;
 }
 void Handle::piece_done(Slot& x, int to) {
-    static const bool log = getenv("M5_CACHE_LOG");          // where a prompt was cut: texts can differ with the cuts (AGENTS.md, "Prefill: chunks start anywhere")
+    static const bool log = getenv("M5_CACHE_LOG");          // where a prompt was cut: texts can differ with the cuts (AGENTS.md, "Prefill: chunks end at multiples of 32")
     if (log) fprintf(stderr, "mistral5: slot %d: prompt rows %d..%d of %d\n", x.id, x.pos.load(), to, (int)x.ids.size() - 1);
     x.pos = to;
     if (std::binary_search(x.stops.begin(), x.stops.end(), to)) keep(x, to == x.system ? Saved::system : Saved::part);

@@ -6,6 +6,7 @@
 #include <atomic>
 #include <unistd.h>
 #include "../../common/env.h"
+#include "../../common/vram_free.h"
 #include <unistd.h>
 #include <chrono>
 #include "engine_worker.h"

@@ -67,9 +67,13 @@ Requirements and checks (qengine check)
     about 200 GB of pinned memory over all its cards, and the engines stay below that by themselves.
 
 Files the launcher and the panel write: %LOCALAPPDATA%\QEngine (settings.json, config.yaml, downloads.json,
-logs\). The model server keeps its own log in %USERPROFILE%\.cache\qengine\logs\<profile>.log (the panel's
-Server > Show logs shows it). Your own llama-swap config
-instead of the generated one: %LOCALAPPDATA%\QEngine\config.user.yaml.
+logs\). Your own llama-swap config instead of the generated one: %LOCALAPPDATA%\QEngine\config.user.yaml.
+
+Logs: %LOCALAPPDATA%\QEngine\logs (the panel's Server > Show logs shows their ends)
+  <profile>.log    the model server and its engine, for example qe-gl-262k.log. It goes on over restarts; .1 to .3 are older
+                   (16 MB each). Its last line says how the server ended. Attach this file to a problem report.
+  llama-swap.log   starts and stops of the model servers; .1 to .3 are the three runs before
+QEngine 2.7.1 and before, and a config.user.yaml without QE_LOG_FILE: %USERPROFILE%\.cache\qengine\logs\<profile>.log.
 
 Vision: Muse Glimmer 1.5 reads images as it is. The other models (--vision 1) need PyTorch, which is not in this package:
   python\python.exe -m pip install --target python\Lib\site-packages torch safetensors

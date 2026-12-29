@@ -8,6 +8,7 @@ struct PfRouteP {
     char* lat8; float* ls;                               // not 0: the latents in bytes (xl8) instead of lat, and the step of a row
     int T;
     int l8s, is, ss;                                     // from one token to the next: bytes of lat8, values of ids and ew, of ls
+    M5_PROMO_PF
 };
 // What the owner of a token sends for the experts (Prefill::packet), a row of PKB bytes: latents in bytes, ten experts, their weights, the step of the latents
 constexpr int PK_IDS = LAT, PK_EW = PK_IDS + TOPK * 4, PK_LS = PK_EW + TOPK * 4, PKB = (PK_LS + 4 + 15) / 16 * 16;
@@ -75,7 +76,11 @@ __global__ void k_pf_route(const __grid_constant__ PfRouteP p) {   // a warp per
         sc[i] = p.y[0][(size_t)n * p.ys[0] + e];
 #endif
         const float key = (1.f / (1.f + expf(-sc[i])) + p.bias[e] - p.kmin) * p.kscale;
+#if M5_NG == 2                                           // (as Gather: ties by the experts' first numbers)
+        k[i] = (min((unsigned)fmaxf(key, 0.f), 0x7fffffu) << 9) | (unsigned)(511 - (p.tie ? (int)p.tie[e] : e));
+#elif M5_NG == 1 || M5_NG == 3 || M5_NG == 4
         k[i] = (min((unsigned)fmaxf(key, 0.f), 0x7fffffu) << 9) | (unsigned)(511 - e);
+#endif
     }
     int id[TOPK];
     float w[TOPK], s = 0.f;
@@ -90,13 +95,16 @@ __global__ void k_pf_route(const __grid_constant__ PfRouteP p) {   // a warp per
 #pragma unroll
         for (int i = 0; i < 16; i++) if (k[i] == m) k[i] = 0, v = 1.f / (1.f + expf(-sc[i]));
         id[r] = 511 - (int)(m & 511u), w[r] = wsum(v), s += w[r];
+#if M5_NG == 2
+        if (p.inv) id[r] = p.inv[id[r]];
+#endif
     }
     if (lane < TOPK) p.ids[(size_t)n * p.is + lane] = id[lane], p.ew[(size_t)n * p.is + lane] = w[lane] / s * RSCALE;
 }
 // one block: entries (token, k) into expert order; the order inside an expert does not matter to any result. tok: rows of a unit. ls, the steps of the tokens' inputs (INT8 form): row and the
 // factors fu {step / 16, expert weight} by unit, [unit][tok], instead of row and w in the order of the entries. cold: the first expert that the products read from host RAM (NEXP: none); its units and
 // those behind it stand between the others (unit_place, moe_cold.h)
-__global__ void __launch_bounds__(1024) k_pf_plan(const int* ids, const float* ew, int n, int* row, float* w, int* inv, int* ul, int* nu, int tok, const float* ls, float2* fu, int cold) {
+__global__ void __launch_bounds__(1024) k_pf_plan(const int* ids, const float* ew, int n, int* row, float* w, int* inv, int* ul, int* nu, int tok, const float* ls, float2* fu, int cold M5_PROMO_ARG) {
     __shared__ int cnt[NEXP], off[NEXP], un[NEXP];
     const int t = threadIdx.x;
     if (t < NEXP) cnt[t] = 0;
@@ -104,6 +112,9 @@ __global__ void __launch_bounds__(1024) k_pf_plan(const int* ids, const float* e
     for (int i = t; i < n; i += 1024) atomicAdd(&cnt[ids[i]], 1);
     __syncthreads();
     if (t < NEXP) off[t] = cnt[t], un[t] = (cnt[t] + tok - 1) / tok;
+#if M5_NG == 2
+    if (hits && t < NEXP) hits[t] += (unsigned)cnt[t];
+#endif
     for (int o = 1; o < NEXP; o <<= 1) {                 // inclusive prefix sums
         __syncthreads();
         int a = 0, b = 0;

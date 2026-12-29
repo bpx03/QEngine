@@ -34,6 +34,17 @@ BOXES = (b"ftyp", b"moov", b"mdat", b"wide", b"free")  # the first one of an MP4
 # between two frames then: nobody waits for the rest
 LEFT = contextvars.ContextVar("qe_video_client_left", default=None)
 
+class Left(threading.Event):
+    """LEFT of a request that is in the scheduler already: `cancelled` says that its client is gone"""
+
+    def __init__(self, cancelled):
+        super().__init__()
+        self.cancelled = cancelled
+
+    def is_set(self):
+        return super().is_set() or self.cancelled()
+
+
 COUNTS = contextvars.ContextVar("qe_video_only_counted", default=False)  # the request only counts tokens: no picture of a file is decoded for the engine. (A video that
 # does not say how many frames it has is gone through once, Clip; what came out is kept for the request behind it, EngineVision._expand)
 

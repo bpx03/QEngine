@@ -7,6 +7,7 @@ import types
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server"))
 import app  # noqa: E402
+from features.vision_input import IMG_TOKEN  # noqa: E402
 
 
 class FakeEngine:
@@ -328,6 +329,181 @@ for what, big in (("a 20K prompt", job(20000, prio=1, waited=300.0)), ("an image
           adm.pick_next(NOW, [inflight(6000, 1, 0, prio=1)]), [1])
 g, adm = gen(e, [job(20000, prio=1, waited=300.0)], **K)
 check("with nothing in flight it starts", adm.pick_next(NOW, []), [0])
+
+print("[img-cutin] --cutin-images: a request whose images are all in the caches is no image request")
+FAMILIES = __import__("model_profile").FAMILIES
+
+
+class FakeM5(FakeMulti):  # the caches hold `ids.held` tokens of a prompt
+    def probe_cached(self, ids):
+        return ids.held
+
+
+class FakeOne(FakeEngine):  # the same, one prompt a pass (27B)
+    pos = {}
+
+    def probe_cached(self, ids):
+        return ids.held
+
+    def prefill_pos(self, slot):
+        return self.pos.get(slot, -1)
+
+
+def chat(new, *img):  # 60,000 tokens, the last `new` not in the caches, an image row at each position of img
+    j = job(60000)
+    j.ids.held = 60000 - new
+    for p in img:
+        j.ids[p] = IMG_TOKEN + p
+    j.ids.mm = ("rows", None, 0) if img else None
+    return j
+
+
+def m5(on, queue, left, family="mistral5", bound=False, **kw):  # what may start beside a prompt with `left` tokens to go, with the family's own defaults
+    e = FakeOne(10 ** 6) if family in ("qwen38-27b", "dsv4") else FakeM5(10 ** 6, bound=bound)
+    e.pos = {0: 780000 - left}
+    g, _ = gen(e, queue)
+    g.args.cutin_images, g.args.long_share = on, None
+    g.args.prefill_chunk = g.args.prefill_chunk_idle = 8192
+    for k, v in kw.items():
+        setattr(g.args, k, v)
+    g.profile = types.SimpleNamespace(family=family, defaults=dict(FAMILIES[family]))
+    return app.Admission(g).pick_next(NOW, [inflight(780000, 0, 0)])
+
+
+for on in (0, 1):
+    want = [0] if on else []
+    for what, left, kw in (("a long prompt", 700000, {}), ("one that ends within the batch", 4000, {}), ("a long prompt, --long-share 0.5", 700000, {"long_share": 0.5})):
+        check(f"{on}: 19 new text tokens behind an old image, beside {what}", m5(on, [chat(19, 5000)], left, **kw), want)
+        check(f"{on}: a new image waits", m5(on, [chat(900, 59500)], left, **kw), [])
+        check(f"{on}: text joins", m5(on, [chat(19)], left, **kw), [0])
+    check(f"{on}: the last token in the caches is an image row", m5(on, [chat(19, 59980)], 700000), want)
+    check(f"{on}: the first one not in them is", m5(on, [chat(19, 59981)], 700000), [])
+    check(f"{on}: above --preempt-max", m5(on, [chat(1025, 5000)], 700000), [])
+# every family with images: what holds without the flag (None) is 1: such a request starts exactly where a text one does
+for fam, bound in (("mistral5", False), ("glimmer", False), ("qwen38-27b", False), ("qwen38-flash-next", False), ("qwen38-flash-next", True), ("dsv4", False)):
+    name = fam + (", two cards" if bound else "")
+    for on in (None, 0, 1):
+        for left in (700000, 5000):
+            text = m5(on, [chat(19)], left, fam, bound)
+            if left == 700000:
+                check(f"{name}, flag {on}: text joins a long prompt", text, [0])
+            check(f"{name}, flag {on}, {left} rows left: text behind an old image", m5(on, [chat(19, 5000)], left, fam, bound), text if (True if on is None else on) else [])
+        check(f"{name}, flag {on}: a new image waits", m5(on, [chat(900, 59500)], 700000, fam, bound), [])
+for fam in ("glm53-flash", "gptoss", "inkling"):
+    check(f"{fam} has no image input and no switch", (FAMILIES[fam]["vision"], "cutin_images" in FAMILIES[fam]), (False, False))
+check("--fill-passes 1: it joins too", m5(None, [chat(19, 5000)], 700000, "qwen38-flash-next", True, fill_passes=1), [0])
+check("the same, text", m5(None, [chat(19)], 700000, "qwen38-flash-next", True, fill_passes=1), [0])
+
+print("[img-cutin] Flash-Next, Qwen4: a prompt with images is read alone when batch_order puts it first (pfpick::own_pass)")
+
+
+def passes(share, n, stream):  # who gets rows, pass by pass: the long prompt in slot 0, image turns (30 rows) in the others; stream: a new one for each that ends
+    e = FakeMulti(10 ** 7)
+    L = inflight(400000, 0, 0, waited=60)
+    turns = [inflight(60030, 1 + i, 0) for i in range(2)]
+    e.pos = {0: 100000, 1: 60000, 2: 60000}
+    g, adm = gen(e, [], **dict(K, long_share=share))
+    seq = []
+    for k in range(n):
+        live = [j for j in [L] + turns if e.pos[j.slot] < len(j.ids)]
+        order = adm.batch_order(NOW + k, live, 4096) if len(live) > 1 else live
+        first = order[0]  # (the image turns share no batch, and the long prompt leads or is alone: always one prompt a pass)
+        e.pos[first.slot] = min(len(first.ids), e.pos[first.slot] + 4096)
+        if len(live) > 1:
+            adm.account(live, 4096)
+        seq.append(first.slot)
+        if stream and first is not L:
+            e.pos[first.slot], first.t_enq = 60000, NOW + k
+    return seq
+
+
+check("--long-share 0 (three cards): both turns, then the long prompt", passes(0.0, 4, False), [1, 2, 0, 0])
+check("--long-share 0.5 (two cards): every other pass is the long prompt's", passes(0.5, 5, False), [1, 0, 2, 0, 0])
+seq = passes(0.5, 40, True)
+check("the same with turns without end: the long prompt keeps its half", seq.count(0) >= 20, True)
+
+
+def qfn(queue, share, bound, **kw):
+    e = FakeM5(10 ** 7, bound=bound)
+    g, _ = gen(e, queue, **dict(K, long_share=share, **kw))
+    g.profile = types.SimpleNamespace(family="qwen38-flash-next", defaults=dict(FAMILIES["qwen38-flash-next"]))
+    return e, g, app.Admission(g)
+
+
+def one_pass(e, adm, order, T=4096):  # the server and qe_prefill_multi_caps: the first prompt alone when it has no place in a batch or fewer than two others have
+    share = [j for j in order if not adm.reads_alone(j)]
+    if len(share) > 1 and share[0] is order[0]:
+        batch(e, share, T, caps=adm.caps)
+    else:
+        e.pos[order[0].slot] = min(len(order[0].ids), e.pos[order[0].slot] + T)
+
+
+for what, mark in (("images", lambda j: setattr(j.ids, "mm", ("rows", None, 0))), ("a forced format", lambda j: setattr(j, "grammar", "g"))):
+    e, g, adm = qfn([], 0.5, True, fill_passes=1)
+    L, A, B2 = inflight(200000, 0, 0), inflight(5000, 1, 0), inflight(5000, 2, 0)
+    L.ids = app.Ids(L.ids)
+    mark(L)
+    e.pos = {0: 0, 1: 0, 2: 0}
+    n = 0
+    while n < 40 and (e.pos[1] < 5000 or e.pos[2] < 5000):
+        live = [j for j in (L, A, B2) if e.pos[j.slot] < len(j.ids)]
+        one_pass(e, adm, adm.batch_order(NOW + n, live, 4096))
+        adm.account(live, 4096)
+        n += 1
+    check(f"--fill-passes 1, a long prompt with {what}: two text turns of 5,000 are through in 8 passes, it had some of them", (n <= 8, e.pos[0] > 0), (True, True))
+
+# --long-share 0, two image turns arrive before every pass, without end: how many passes in a row the long prompt gets nothing (admission as Generator._loop does it)
+e, g, adm = qfn([], 0.0, False)
+L, live, n_new, dry, longest = inflight(400000, 0, 0), [], 0, 0, 0
+e.pos = {0: 100000}
+for k in range(200):
+    while len(g.queue) < 8 and n_new < 2 * (k + 1):
+        j = job(530)
+        j.ids.held, j.ids.mm, j.ids[5], j.t_enq = 500, ("rows", None, 0), IMG_TOKEN + 5, NOW + k
+        g.queue.append(j)
+        n_new += 1
+    while True:
+        i = adm.admit_next(NOW + k, [L] + live)
+        if i is None:
+            break
+        j = g.queue.pop(i)
+        if not live:
+            L.round_tok = 0
+        L.round_tok += adm.cut_tokens(j)
+        L.cut_at = e.pos[0]
+        j.slot = next(s for s in range(1, 9) if s not in [x.slot for x in live])
+        e.pos[j.slot] = 500
+        live.append(j)
+    before = e.pos[0]
+    one_pass(e, adm, adm.batch_order(NOW + k, [L] + live, 4096) if live else [L])
+    live = [j for j in live if e.pos[j.slot] < len(j.ids)]
+    dry = dry + 1 if e.pos[0] == before else 0
+    longest = max(longest, dry)
+check("--long-share 0, image turns without end: at most 8 passes in a row without the long prompt", (longest <= 8, longest > 1), (True, True))
+check("nothing in the caches: all of its images are new", m5(None, [chat(60000, 5000)], 4000), [])
+q2 = [chat(19, 5000), chat(900, 59500), chat(300)]
+check("in one queue: the old image and the text start, the new image waits", m5(None, q2, 700000), [0, 2])
+j = chat(19, 5000)
+check("the estimate said cached", m5(None, [j], 700000), [0])
+j.ids.held, j.t_est = 0, NOW - 1.0  # the archive let the conversation go
+check("the cached part is gone at the next look: it waits", m5(None, [j], 700000), [])
+L2 = inflight(780000, 0, 0)
+L2.cut_at, L2.round_tok = 80000, 8704  # a full round of cut-ins has just been in: the long prompt has its turn first
+e = FakeM5(10 ** 6, bound=False)
+g, _ = gen(e, [chat(19, 5000)])
+g.args.prefill_chunk = g.args.prefill_chunk_idle = 8192
+g.profile = types.SimpleNamespace(family="mistral5", defaults=FAMILIES["mistral5"])
+for at, want in ((80000 + 4096, []), (80000 + 8192, [0])):
+    e.pos = {0: at}
+    check(f"fairness as for text: {at - 80000} rows of the long prompt after a full round", app.Admission(g).pick_next(NOW, [L2]), want)
+
+for waited, want in ((31.0, []), (5.0, [1])):  # (--backfill-wait 30; everything in flight fits one batch: short turns kept it full for ever)
+    new, turn = chat(900, 59500), chat(19, 5000)
+    new.t_enq, turn.t_enq = NOW - waited, NOW
+    check(f"a new image has waited {waited:.0f} s, 4,000 tokens to go: a turn behind an old image {'joins' if want else 'does not join'}", m5(1, [new, turn], 4000), want)
+new, turn = chat(900, 59500), chat(19, 5000)
+new.t_enq, turn.t_enq = NOW - 31.0, NOW
+check("the same beside a long prompt: the turn cuts in", m5(1, [new, turn], 700000), [1])
 
 print("accounting edges")
 L, C = inflight(50000, 0, 0), inflight(2000, 1, 0)

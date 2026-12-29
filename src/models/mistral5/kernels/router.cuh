@@ -1,7 +1,7 @@
 // Router: gather the cards' router rows and latents, top 10 of 512, expert weights. Piece of kernels.cuh.
 // Selection by sigmoid(logit) + bias, weights sigmoid / sum * 3.16 without the bias. The key is taken in fixed point: 23
 // bits over the model's key range (2.4e-7 steps) and the index below them, so ties go to the lowest id. One block.
-struct GatherP { Ex e; const float* y; const float* bias; bf16* lat; int* ids; float* ew; float kmin, kscale; M5_GX_MEMBER };
+struct GatherP { Ex e; const float* y; const float* bias; bf16* lat; int* ids; float* ew; float kmin, kscale; M5_GX_MEMBER M5_PROMO_MEMBER };
 template <bool HALF = false, int POOL = 6320> struct Gather {   // HALF: the latents in fp16 and fragment order, as ExS reads them
     GatherP p; int part = 0;                             // 0 all, 1 sends the card's words only, 2 takes the words in and selects: a later launch, beside other work
     KeepOf kp{};                                         // steps of one row: numbers for w1 (moe_keep.cuh); of several: UnionJ
@@ -17,6 +17,11 @@ template <bool HALF = false, int POOL = 6320> struct Gather {   // HALF: the lat
         float a[2][3], bias[4];
 #pragma unroll
         for (int i = 0; i < 4; i++) bias[i] = i < n ? p.bias[n * t + i] : 0.f;   // beside a GEMV a trip to memory is long
+#if M5_NG == 2                                           // experts that changed places (moe_promote.cuh): ties go by their first numbers
+        int tie[4];
+#pragma unroll
+        for (int i = 0; i < 4; i++) tie[i] = i >= n ? 0 : p.tie ? p.tie[n * t + i] : n * t + i;
+#endif
 #if M5_NG == 1                                           // one card: the row of yrd is whole (512 router rows, 768 latents), nothing travels; part 1 has no work
         (void)tag, (void)a;
         if (part == 1) return;
@@ -114,6 +119,10 @@ template <bool HALF = false, int POOL = 6320> struct Gather {   // HALF: the lat
 #endif
         // every warp extracts its 10 best keys, then the sorted lists merge by rank
         unsigned* cd = (unsigned*)cand;
+#if M5_NG == 2
+        static_assert(sizeof(sm.sc) >= NEXP * 6);         // behind the scores: the place of a first number
+        unsigned short* inv = (unsigned short*)(sc + NEXP);
+#endif
         unsigned k[4];
 #pragma unroll
         for (int i = 0; i < 4; i++) {
@@ -121,7 +130,12 @@ template <bool HALF = false, int POOL = 6320> struct Gather {   // HALF: the lat
             if (i < n) {
                 const int e = n * t + i;
                 const float key = (1.f / (1.f + expf(-sc[e])) + bias[i] - p.kmin) * p.kscale;
+#if M5_NG == 2
+                k[i] = (min((unsigned)fmaxf(key, 0.f), 0x7fffffu) << 9) | (unsigned)(511 - tie[i]);
+                inv[tie[i]] = (unsigned short)e;
+#elif M5_NG == 1 || M5_NG == 3 || M5_NG == 4
                 k[i] = (min((unsigned)fmaxf(key, 0.f), 0x7fffffu) << 9) | (unsigned)(511 - e);
+#endif
             }
         }
         for (int r = 0; r < TOPK; r++) {
@@ -141,13 +155,20 @@ template <bool HALF = false, int POOL = 6320> struct Gather {   // HALF: the lat
                 const uint4 c = ((const uint4*)cand)[i];
                 q += (c.x > m) + (c.y > m) + (c.z > m) + (c.w > m);
             }
+#if M5_NG == 2
+            if (q < TOPK) id10[q] = inv[511 - (int)(m & 511u)];
+#elif M5_NG == 1 || M5_NG == 3 || M5_NG == 4
             if (q < TOPK) id10[q] = 511 - (int)(m & 511u);
+#endif
         }
         __syncthreads();
         if (warp == 0) {
             const float v = lane < TOPK ? 1.f / (1.f + expf(-sc[id10[lane]])) : 0.f;
             const float s = wsum(v);
             if (lane < TOPK) p.ids[row * ISS + lane] = id10[lane], p.ew[row * ISS + lane] = v / s * RSCALE;
+#if M5_NG == 2
+            if (p.hits && lane < TOPK) atomicAdd(p.hits + id10[lane], 1u);
+#endif
 #ifdef M5_XTAB_ON
             if (p.xe && lane < TOPK) p.xe[row * TOPK + lane] = v / s * RSCALE;   // the host's copy, in front of the row's record
             if (p.xe && !tb.t) __threadfence_system();   // (steps of several rows: UnionJ tells the host later, and its fence does not order another job's stores)

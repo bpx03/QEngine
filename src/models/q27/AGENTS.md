@@ -63,6 +63,9 @@ Not used: hc, moe, router, tier, main, state (the engine structs are in `engine.
 ## Pitfalls
 
 - One TU per umbrella: the order of the `.inc` pieces matters; they are not standalone headers.
+- A prompt's end state is saved in front of its last token (`snap_end_cut`: long prompts, new images), since the next turn parts from it there. The last token then has a pass of
+  its own, whose rounding can change a near-tied first token (`QE_END_CUT=0`: no such pass).
+- Free card memory for a reserve or a pool: `qe_mem_info` (`src/common/vram_free.h`), not `cudaMemGetInfo`, which on Windows misses other programs.
 - `KERNELS` compile into `qengine` AND into `qkernels` (linked by Flash-Next, Qwen4, GLM, `qe_w8q`): a change to a
   shared kernel touches those engines too.
 - The GEMM tuning table is keyed by a hash of `src/common/kernels/gemm.cu` (with its `//@piece` files), `gemv.cuh` and

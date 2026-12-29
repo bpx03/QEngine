@@ -24,6 +24,8 @@
 // submit, "R <job>" per release; a prompt whose image positions do not fit its job is refused. QE_MOCK_NO_TOWER: none.
 // QE_MOCK_TOWER_FAIL=submit: new images get -3; =wait: a prompt with images gets -3 from qe_prefill_more; =late: only once a second
 // prompt is in flight, it waits until then.
+// -DMOCK_KNOWN (with MOCK_TOWER) adds qe_vision_job ("I <job> <images> known -1"): images the tower has forgotten (mock_tower_forget) are absent; a prompt whose
+// reuse ends before the last of them gets -7 ("D <job>").
 // -DMOCK_MULTI (with MOCK_TOWER): two slots and shared prompt batches (qe_prefill_multi), a prompt with images is not in them; one sequence
 // decodes at a time. The log gets "M <prompts>" per shared batch.
 // QE_MOCK_PF_FAIL=<code>:<token>:<n> (with MOCK_MULTI): a prompt that holds the token fails with the code, in a shared batch (done[i]) and alone;
@@ -369,13 +371,15 @@ void qe_step_batch(void* e, const int* slots, int n, int* out, int* cnt) { (void
 #endif
 int qe_vision_init(void* e, int max_tokens) { (void)e; tmax = max_tokens; return getenv("QE_MOCK_NO_TOWER") ? 0 : 1; }
 int qe_vision_tokens(void* e, int w, int h) { (void)e; int n = ((w + 27) / 28) * ((h + 27) / 28); return n < tmax ? n : tmax; }
+static int known;   // qe_vision_job
 static int submit(void* e, int n, const char* const* rgb, const int* w, const int* h, const unsigned long long* key) {
     Mock* m = e;
     for (int i = 0; i < n; i++) {
         int j = 0;
         while (j < tn && (tkeys[j][0] != key[2 * i] || tkeys[j][1] != key[2 * i + 1])) j++;
         if (j == tn) {
-            if (!rgb) return -1;
+            if (!rgb && !known) return -1;
+            if (!rgb) { tjob[tjobs][i] = -1; continue; }
             if (tower_fails("submit")) return -3;
             if (w[i] < 2) return -2;
             tkeys[tn][0] = key[2 * i], tkeys[tn][1] = key[2 * i + 1], tw[tn][0] = w[i], tw[tn][1] = h[i], tn++;
@@ -383,7 +387,7 @@ static int submit(void* e, int n, const char* const* rgb, const int* w, const in
         tjob[tjobs][i] = j;
     }
     tjobn[tjobs] = n;
-    if (m->log) fprintf(m->log, "I %d %d %s %d\n", tjobs, n, rgb ? "pixels" : "cache", rgb ? (unsigned char)rgb[0][0] : -1), fflush(m->log);
+    if (m->log) fprintf(m->log, "I %d %d %s %d\n", tjobs, n, rgb ? "pixels" : known ? "known" : "cache", rgb ? (unsigned char)rgb[0][0] : -1), fflush(m->log);
     return tjobs++;
 }
 #ifdef MOCK_VIDEO   // "F <pairs> <first byte of each first frame>"; its images have a negative width in the table
@@ -430,13 +434,28 @@ int qe_vision_submit(void* e, int n, const char* const* rgb, const int* w, const
     pthread_mutex_unlock(&tmu);
     return r;
 }
+#ifdef MOCK_KNOWN
+int qe_vision_job(void* e, int n, const unsigned long long* key) {
+    pthread_mutex_lock(&tmu), known = 1;
+    const int r = submit(e, n, NULL, NULL, NULL, key);
+    known = 0, pthread_mutex_unlock(&tmu);
+    return r;
+}
+void mock_tower_forget(void) { pthread_mutex_lock(&tmu); for (int j = 0; j < tn; j++) tkeys[j][0] = tkeys[j][1] = 0; pthread_mutex_unlock(&tmu); }
+#endif
 int qe_start_vision(void* e, const int* ids, int n, int k, unsigned long long aff, int hint, int job) {
     int r = 0;
     for (int i = 0; i < n; i++)
         if (ids[i] >= 1 << 30) {
             int j = i;
             while (j < n && ids[j] >= 1 << 30) j++;
-            if (r == tjobn[job] || j - i != run_of(e, tw[tjob[job][r]])) return -1;
+            if (r == tjobn[job]) return -1;
+            if (tjob[job][r] < 0) {   // absent: all of it has to be in the K/V
+                const Mock* m = e;
+                int l = 0;
+                while (l < m->nseq && l < j && m->seq[l] == ids[l]) l++;
+                if (l < j) { if (m->log) fprintf(m->log, "D %d\n", job), fflush(m->log); return -7; }
+            } else if (j - i != run_of(e, tw[tjob[job][r]])) return -1;
             r++, i = j;
         }
     return r == tjobn[job] ? qe_start_begin(e, ids, n, k, aff, hint, 0, 0, 0, 0) : -1;

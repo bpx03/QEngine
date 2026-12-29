@@ -16,7 +16,7 @@ model dir `src/models/qwen4/`). Namespace `flash`.
 | `tier_cache.cuh`, `tier_disk.cuh`, `tier_seed.h` | expert cache, disk tier, expert-cache prior seeds |
 | `tier_disk_*.h`, `tier_disk.h` | disk tier host side (unit-tested on CPU): plan, group file, RAM tier, gate, hints, staging, cold groups, n-gram rows |
 | `step*.cuh`, `step_rows.cuh` | layer forward, decode / spec steps, batched slots (`step_rows` outside the namespace) |
-| `prefill_*.cuh`, `prefill_ngram.h` | batched / CP / multi-prompt prefill; next batch's n-gram rows built ahead |
+| `prefill_*.cuh`, `prefill_ngram.h`, `prefill_pick.h` | batched / CP / multi-prompt prefill; next batch's n-gram rows built ahead; who shares a batch |
 | `kv_seq.cu`, `kv_*.h`, `kv_stream_host.cuh` | sequence state (slots, archive), eviction, KV on disk, KV streaming, admission placement and refill rules (`kv_place.h`) |
 | `drafter_dfl.cuh` | DFlash2 block drafter (Qwen4 default); lookup-draft policy and ring: `src/common/drafter_lookup.h` |
 | `exchange_pp.*`, `exchange_pp_plan.h` | pipeline-parallel driver and its pure-host planner |
@@ -25,7 +25,7 @@ model dir `src/models/qwen4/`). Namespace `flash`.
 | `steer*.h/.cuh` | activation steering |
 | `capi.cpp` + `capi_*.inc`, `capi_guard.h` | C API for the server (one TU); NaN-guard abort rule |
 | `main.cpp` | stand-alone runner `flash_run` |
-| `kernels.cuh` + `kernels/*.cuh` | device kernels by role, one line each below |
+| `kernels.cuh` + `kernels/*.cuh` | device kernels by role, below |
 | `SWITCHES.md` | generated: every env switch |
 
 `kernels/` (pieces of `kernels.cuh` unless noted):
@@ -33,7 +33,7 @@ model dir `src/models/qwen4/`). Namespace `flash`.
 | File | Holds |
 |---|---|
 | `attention_dn.cuh` | Gated DeltaNet: conv, recurrence, out |
-| `attention_indexer.cuh` | QSA block selection (indexer score / select) |
+| `attention_indexer.cuh`, `_live.cuh` | QSA block selection (score / select) |
 | `attention_qsa.cuh` | QSA KV reads, q / k prep, first attention form |
 | `attention_qsa_dec.cuh` | QSA decode / verify form; transposed prefill forms (Qwen4) |
 | `attention_qsa_prefill.cuh` | QSA prefill forms, split merge (block-selection form: `prefill_quant.cuh`) |
@@ -62,7 +62,7 @@ device code by construction. Also built on Windows.
 ## Flags
 
 - User settings: `docs/models/qwen3.8-flash-next.md` and `docs/advanced.md`.
-- Every env switch with its read site and default: `SWITCHES.md` (grep it, do not read it whole). `kind` `user`,
+- Every env switch with its read site and default: `SWITCHES.md` (grep it). `kind` `user`,
   `internal` (A/B, debug, probes) or `test` (test hooks).
 - A default can differ between Flash-Next and Qwen4: look for `#ifdef QE_Q35` at the read site.
 - The host archive's default (`FLASH_KV_ARCHIVE_GB` unset) comes from the shared host-RAM plan (`../../common/memory_budget.h`
@@ -71,7 +71,7 @@ device code by construction. Also built on Windows.
 
 ## Checks before a PR
 
-- CPU units (ctest): `qfn_pp_plan_unit`, `kv_evict_unit`, `kv_disk_unit`, `kv_place_unit`, `guard_rule_unit`,
+- CPU units (ctest): `qfn_pp_plan_unit`, `kv_evict_unit`, `kv_disk_unit`, `kv_place_unit`, `prefill_pick_unit`, `guard_rule_unit`,
   `graph_oom_unit`, `ec_seed_unit`, `lk_budget_unit`, `ring_fuzz_unit`, `disk_tier_plan_unit`, `disk_tier_ram_unit`,
   `ngram_rowcache_unit`, `smem_limit_unit`, `mtp_k_unit`, `vmm_own_unit`.
 - Output and speed on 2 or 3 cards: `flash_run`, before and after in one session (`CONTRIBUTING.md`):
@@ -82,6 +82,7 @@ device code by construction. Also built on Windows.
 ## Pitfalls
 
 - One TU: pieces are `.cuh` included by `engine.cu` in a fixed order; they are not standalone headers.
+- Free card memory for a reserve or a pool: `qe_mem_info` (`src/common/vram_free.h`), not `cudaMemGetInfo`, which on Windows misses other programs.
 - `QE_FLASH_DEV_TU`: the device group size (`c_grp_bytes`) is set only in `engine.cu` (`kernels.cuh` defines the macro for microbenchmarks); other engine TUs must not launch those kernels.
 - Memory another card reads or writes (K/V, state, exchange buffers) comes from `dalloc`; weights, expert slots and rings from
   `dalloc_local`, which may map it for this card alone (freed with `dfree_buf`, never `cudaFree`). A stage that reads another
@@ -91,6 +92,8 @@ device code by construction. Also built on Windows.
   `bias_apply`; on the two-stage head also `bias_trim`, `bias_cand`; `bias_floor` before the sampler). Their kernels
   are in the heads only after the first use in the process (all graphs are dropped once then). A new target head needs all of
   them. A banned token is -1e4, not -inf: grammar masks win.
+- `FLASH_PAR=pp`: a prompt's micro-batches are cut when it is queued, but the K/V rows in use can rise before they run. A
+  stage asks `Worker::pf_fits` before each one and runs it in pieces that always fit (`flash_pp::batch_pieces`).
 - `flash_run` never loads the C API (`capi.cpp`, `capi_*.inc`): test a change there through the server.
 - Two workers can share a card (Qwen4 on 2 cards: TP rank + context-parallel prefill worker). `__device__` variables and
   kernel attributes are one per card and process: pass a worker's pointers as kernel arguments (`MmPos`), and set a

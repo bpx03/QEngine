@@ -196,6 +196,10 @@ int qe_vision_tokens(void* e, int w, int h);
 // request by key: that job is the prompt's). -2: an unusable image. -3: no host memory, or the tower
 // could not be read (the server answers 503; the engine tries again with a later image).
 int qe_vision_submit(void* e, int n, const char* const* rgb, const int* w, const int* h, const unsigned long long* key);
+// qe_vision_job (optional): the job of a prompt by key, as qe_vision_submit without rgb, but an image that is not in the cache is absent instead of -1: right for a
+// prompt whose K/V holds all positions of the absent ones. If it does not when the prompt starts, qe_start_vision returns -7 and nothing has begun: the server hands
+// the images over and starts again with the job of qe_vision_submit.
+int qe_vision_job(void* e, int n, const unsigned long long* key);
 // Video (optional; both or none): two frames of it are one image of a job, "Time: 0.0s" and separators stand between them in the prompt. qe_video_tokens: positions
 // of a pair of w x h frames, at most 256. qe_video_submit: n pairs, rgb[2 * i], rgb[2 * i + 1], all w x h, keys and returns as qe_vision_submit; the job
 // of a prompt is then taken by key, images and pairs in the prompt's order.

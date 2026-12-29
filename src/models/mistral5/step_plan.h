@@ -2,6 +2,8 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <deque>
 #include <numeric>
 #include <set>
 #include <string>
@@ -238,6 +240,40 @@ struct LkSeq {                                             // of a sequence
     float p = LK_P0;                                       // running chance that a copied draft holds, given the ones before it held
     int n = 0;                                             // its planned drafts are copies: how many
     bool on = false;
+};
+// The histories of replies that have ended, the last used first. The next turn of a conversation takes its own back, gives up what it does not share and adds what is new: made anew at every turn
+// the index took 1.3 ms at 187K tokens and 3.1 at 450K, on the worker, before the first token [m5-turn-index]. The tokens alone decide which one fits, whatever slot, branch or edit they come from.
+// Index and drafts are those of a history made anew (Hist::cut)
+constexpr int LK_REST = 8, LK_REST_MIN = 8192;            // so many at most; a shorter one is made anew in no time
+inline int lk_same(const int* a, const int* b, int n) {    // how many tokens are the same from the start on
+    int i = 0;
+    while (i + 1024 <= n && !memcmp(a + i, b + i, 1024 * sizeof(int))) i += 1024;
+    while (i < n && a[i] == b[i]) i++;
+    return i;
+}
+struct LkRest {
+    std::deque<lkb::Hist> v;
+    bool on = true;
+    void trim(const std::vector<LkSeq>& s) {               // with those in use never more than there are sequences
+        const int used = (int)std::count_if(s.begin(), s.end(), [](const LkSeq& x) { return x.h.size() > 0; });
+        while ((int)v.size() > std::clamp((int)s.size() - used, 0, LK_REST)) v.pop_back();
+    }
+    void end(std::vector<LkSeq>& s, int seq) {             // the sequence's history rests, it gets an empty one
+        if (on && s[seq].h.size() >= LK_REST_MIN) v.push_front(std::move(s[seq].h));
+        s[seq] = LkSeq{};
+        trim(s);
+    }
+    void begin(std::vector<LkSeq>& s, int seq, const int* t, int n) { end(s, seq), take(s[seq].h, t, n), trim(s); }
+    void take(lkb::Hist& h, const int* t, int n) {         // h: the history of t [n]
+        int best = -1, same = 0, won = 0;
+        for (int i = 0; i < (int)v.size(); i++) {          // a token given up costs as much as one added
+            const int s = lk_same(v[i].t.data(), t, std::min(v[i].size(), n)), w = s - (v[i].size() - s);
+            if (w > won) best = i, same = s, won = w;
+        }
+        if (best < 0) { h.set(t, n); return; }
+        h = std::move(v[best]), v.erase(v.begin() + best);
+        h.cut(same), h.add(t + same, n - same);
+    }
 };
 struct LkCand { std::vector<int> dr; bool strong = false; };
 // The copies a sequence may get for its next step, at most `most`; empty: none

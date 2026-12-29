@@ -1,5 +1,5 @@
 // The host side of Glimmer's image tower (src/models/glimmer/vision.cu) on a stand-in for the CUDA runtime: jobs, the cache's memory, batches,
-// order between streams. No GPU, kernels do nothing. Built and run by test_glimmer_vision.py:  glimmer_vision_host MODEL all|race
+// order between streams. No GPU, kernels do nothing. Built and run by test_glimmer_vision.py:  glimmer_vision_host MODEL all|race|rest
 // MODEL: any directory with the checkpoint's headers (the test makes one of zeros). race: two submits at once, for the thread sanitizer.
 #include <cuda_runtime.h>
 #include <unistd.h>
@@ -219,6 +219,49 @@ static void ahead(const char* model) {
     host_memory(1000);
     is(e.finish(e.v.submit({img(280)})) && fake::registered == ALL && fake::largest_reg == SEG && fake::together == 1 && !fake::pinned(WEIGHTS), "the first image reads them: pinned in blocks, one at a time, never in one piece (it would stop every launch for 0.65 s)");
     fake::no_host = [](size_t) { return false; };
+}
+
+// GLIMMER_TOWER_REST_S (test_glimmer_vision.py sets 0.2): the weights go back when nobody has sent an image for so long, and the next one reads them again. Also one that is on its way at that moment
+static void rest(const char* model) {
+    constexpr size_t ALL = (size_t)SEGS * SEG;
+    auto pause = [] { std::this_thread::sleep_for(std::chrono::milliseconds(300)); };
+    Engine e(model, 1, {});
+    int j = e.v.submit({img(280)});
+    is(e.finish(j) && fake::registered == ALL, "an image: the weights are there");
+    pause();
+    e.v.read_ahead(true);
+    is(fake::registered == ALL, "its request is still open: they stay, however long ago it came");
+    e.v.release(j);
+    e.v.read_ahead(true);
+    is(fake::registered == ALL, "it ends: they stay for a while");
+    pause();
+    e.v.read_ahead(false);
+    is(fake::registered == ALL, "somebody asks for something: they stay");
+    is(!e.v.read_ahead(true) && !fake::registered && !fake::pinned(WEIGHTS), "nobody for so long: the weights go back, and the server is to go on asking");
+    e.v.read_ahead(true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    is(!fake::registered, "and are not read ahead again");
+    j = e.v.submit({img(280)});
+    is(j > 0 && e.finish(j) && fake::registered == ALL, "the next image reads them again and is computed");
+    e.v.release(j);
+    pause();                                                 // the case of the review: the lock is open while a slab is pinned (or the image resized), and rest comes just then
+    std::atomic<bool> open{false}, asked{false};
+    auto until = [](std::atomic<bool>& x) { for (int i = 0; !x && i < 3000; i++) std::this_thread::sleep_for(std::chrono::milliseconds(1)); };
+    fake::no_host = [&](size_t n) { if (n == SLAB_B) { open = true; until(asked); } return false; };
+    std::thread server([&] { until(open); e.v.read_ahead(true); asked = true; });
+    j = e.v.submit({img(FULL), img(FULL), img(FULL)});       // (more than a slab)
+    server.join();
+    is(open && j > 0 && fake::registered == ALL, "images on their way into the queue: the weights do not go");
+    is(e.finish(j), "and the images are computed");
+    e.v.release(j);
+    pause();
+    open = false, asked = false;                             // the same with a submit that takes longer than the time itself
+    std::thread late([&] { until(open); pause(); e.v.read_ahead(true); asked = true; });
+    j = e.v.submit({img(FULL), img(FULL), img(FULL)});
+    late.join();
+    fake::no_host = [](size_t) { return false; };
+    is(open && j > 0 && e.finish(j) && fake::registered == ALL, "a submit longer than that time: they go, and its images read them again");
+    e.v.release(j);
 }
 
 // the pairs of a video over three cards: whole pairs a card, nothing travels, an image stays on the first card when the engine says so
@@ -449,6 +492,22 @@ static void video(const char* model) {
     e.v.release(j);
 }
 
+// a prompt whose K/V has the oldest images: they need no rows (submit_cached, absent)
+static void absent(const char* model) {
+    Engine e(model, 1, {});
+    const Image a = img(560), b = img(280), c = img(280);
+    const int j = e.v.submit({b});
+    const bool ok = e.finish(j);
+    const long made = e.v.made();
+    const int k = e.v.submit_cached({a.key, b.key, c.key}, true);
+    is(ok && e.v.submit_cached({a.key, b.key}) == Vision::GONE && k > 0 && e.v.images(k) == 3 && !e.v.count(k, 0) && e.v.count(k, 1) == 100 && !e.v.count(k, 2) && e.v.row(k, 1) == e.v.row(j, 0), "a job with absent images: count 0, the others have their rows");
+    is(e.v.done(k) && !e.v.failed(k) && !e.v.busy(), "it is done when the others are, the tower has nothing to do for it");
+    e.v.release(j), e.v.release(k);
+    const int l = e.v.submit({a});
+    is(l > 0 && e.v.images(k) == -1 && e.finish(l) && e.v.made() == made + 1 && e.v.count(l, 0) == 400, "released; an absent image that comes later is computed");
+    e.v.release(l);
+}
+
 static void order(const char* model) {
     Engine e(model, 1, {});
     const int j = e.v.submit({img(FULL)});
@@ -511,7 +570,8 @@ int main(int ac, char** av) {
     setenv("QE_MEMAVAIL_GB", ("@" + gb_file).c_str(), 1);
     host_memory(1000);
     if (only == "race") race(av[1]);
-    for (auto& [name, f] : std::vector<std::pair<std::string, void (*)(const char*)>>{{"memory", cache_memory}, {"lock", lock}, {"planning", planning}, {"video", video}, {"order", order}, {"links", links}, {"dealt", dealt}, {"broken", broken}, {"ahead", ahead}, {"shortage", shortage}})
+    if (only == "rest") rest(av[1]);
+    for (auto& [name, f] : std::vector<std::pair<std::string, void (*)(const char*)>>{{"memory", cache_memory}, {"lock", lock}, {"planning", planning}, {"video", video}, {"absent", absent}, {"order", order}, {"links", links}, {"dealt", dealt}, {"broken", broken}, {"ahead", ahead}, {"shortage", shortage}})
         if (only == "all" || only == name) f(av[1]);
     printf("%d failed\n", bad);
     fflush(stdout);

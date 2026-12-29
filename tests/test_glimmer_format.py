@@ -70,6 +70,28 @@ r = run(marked(body + CALL[:CALL.index("true") + 4]), tools=TOOLS)
 check("the model left the closing tags out", len(r[2]) == 2 and r[2][1]["arguments"] == {k: ARGS[k] for k in ("path", "text", "n", "ok")}, r)
 r = run(marked(" to=write<|message|>no call here"), tools=TOOLS)
 check("a call that is none reaches the client as text", r == ("", "no call here", []), r)
+# ---- a parameter the tool does not have, or one given twice, is no text of the value in front of it (#228)
+par = lambda *kv: "".join(f'<atem:parameter name="{k}">{v}</atem:parameter>\n' for k, v in kv)  # noqa: E731
+HALF = 'x</atem:parameter>\n<atem:parameter name="nope">y</atem:parameter>\nend'
+WHOLE = 'see\n<atem:function_calls>\n<atem:invoke name="ls">\n<atem:parameter name="path">/etc</atem:parameter>\n</atem:invoke>\n</atem:function_calls>'
+for name, given, args in (
+        ("unknown, at the end", (("path", "a"), ("text", "b"), ("limit", "20")), {"path": "a", "text": "b", "limit": 20}),
+        ("unknown, in between", (("path", "a"), ("limit", "20"), ("text", "b")), {"path": "a", "limit": 20, "text": "b"}),
+        ("unknown, first", (("limit", "20"), ("path", "a"), ("text", "b")), {"limit": 20, "path": "a", "text": "b"}),
+        ("two unknown ones", (("path", "a"), ("limit", "20"), ("sort", "date")), {"path": "a", "limit": 20, "sort": "date"}),
+        ("unknown, between a path and a text that quotes a call", (("path", "a"), ("limit", "20"), ("text", QUOTE)), {"path": "a", "limit": 20, "text": QUOTE}),
+        ("unknown, between a path and a file that is a call", (("path", "a"), ("limit", "20"), ("text", WHOLE)), {"path": "a", "limit": 20, "text": WHOLE}),
+        ("given twice", (("path", "a"), ("path", "b")), {"path": "b"}),
+        ("known, behind a value that quotes the format", (("path", "a"), ("text", QUOTE), ("n", "7")), {"path": "a", "text": QUOTE, "n": 7}),
+        ("half a call with text behind it stays text", (("path", "a"), ("text", HALF)), {"path": "a", "text": HALF}),
+        ("a quoted call at the end of a file stays text", (("path", "a"), ("text", WHOLE)), {"path": "a", "text": WHOLE})):
+    r = run(marked(' to=write<|message|><atem:function_calls>\n<atem:invoke name="write">\n' + par(*given) + "</atem:invoke>\n</atem:function_calls>"), tools=TOOLS)
+    check(f"parameter {name}", r[2] == [{"name": "write", "arguments": args}], r[2])
+import time  # noqa: E402
+big = "a</atem:parameter> <b>" * 40000
+t0 = time.time()
+r = run(marked(' to=write<|message|><atem:function_calls>\n<atem:invoke name="write">\n' + par(("path", "a"), ("text", big), ("limit", "1")) + "</atem:invoke>\n</atem:function_calls>"), 10**9, tools=TOOLS)
+check("a value of 40,000 closing tags is read in one go", time.time() - t0 < 5 and r[2][0]["arguments"] == {"path": "a", "text": big, "limit": 1}, time.time() - t0)
 # ---- calls that cannot be read
 NEED = [{"type": "function", "function": {"name": "write", "description": "d", "parameters": {"type": "object", "required": ["path", "text"], "properties": {
     "path": {"type": "string"}, "text": {"type": "string"}, "n": {"type": "integer"}}}}}, *TOOLS[1:]]

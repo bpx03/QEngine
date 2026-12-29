@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 #include "attention_plan.h"
 #include "config.h"
@@ -140,6 +141,27 @@ int Sessions::spared() const {
 }
 // Who gives up its memory first: a conversation that another one has gone on from (its last reply is lost with it, no more), then the least recently used
 static bool sooner(const Conv& a, const Conv& b) { return a.left != b.left ? a.left : a.used < b.used; }
+// Another conversation of those that stay on the card has the same prompt but for its last page, and can be taken back at least as far: without c, a prompt that parts from it near its
+// end still goes on from there. Only c's own last reply is lost with it. left: tokens that may still be read; a pair for which they may not do is not looked at
+static bool covered(const Conv& c, const std::vector<Conv*>& stay, long long& left) {
+    constexpr int TAIL = 64;
+    const auto back_to = [](const Conv& x) { return std::max(x.high - BACK, x.low ? x.low + WIN : 0); };   // the earliest position its rings hold a window for
+    const int first = back_to(c);
+    if (c.prompt < 2 * WIN || first >= c.prompt) return false;
+    for (const Conv* o : stay) {
+        if (o == &c || !same(c.steer, o->steer) || back_to(*o) > first) continue;
+        const int pos = std::max({2 * WIN, first, c.prompt - PAGE, o->prompt - PAGE});
+        if (pos > std::min({c.done, c.prompt, o->done, o->prompt}) || !o->holds(pos) || !c.holds(pos)) continue;
+        const int *a = c.ids.data(), *b = o->ids.data();
+        if (memcmp(a + pos - TAIL, b + pos - TAIL, TAIL * sizeof(int))) continue;   // they part further in front (agents with one system message): known without a look at all of it
+        if (left < pos) continue;
+        int i = 0;
+        while (i < pos && !memcmp(a + i, b + i, std::min(PAGE, pos - i) * sizeof(int))) i += PAGE;
+        left -= std::min(i + PAGE, pos);
+        if (i >= pos) return true;
+    }
+    return false;
+}
 bool Sessions::make_room(int pages, const Conv* except) {
     while (e_.pages_free() < pages) {
         if (e_.images_pages_back()) continue;                 // the tower's block costs nothing to give up
@@ -153,11 +175,22 @@ bool Sessions::make_room(int pages, const Conv* except) {
     }
     return true;
 }
-int Sessions::free_slot(const Conv* except) {
+// The stand-in is safe from this choice, not from make_room behind it: when pages are short too, the least recently used one goes, whoever it stands in for
+int Sessions::free_slot(const Match& m) {
     for (size_t i = 0; i < slots_.size(); i++) if (!slots_[i]) return (int)i;
-    Conv* v = nullptr;
-    for (Conv* c : slots_) if (!c->busy && c != except && c != source_ && (!v || sooner(*c, *v))) v = c;
-    if (!v) return -1;
+    std::vector<Conv*> idle;
+    for (Conv* c : slots_) if (!c->busy && c != m.c && c != source_) idle.push_back(c);
+    if (idle.empty()) return -1;
+    std::sort(idle.begin(), idle.end(), [](const Conv* a, const Conv* b) { return sooner(*a, *b); });
+    Conv* v = idle[0];
+    if (keep_distinct && !v->left) {                          // rather one that another one stands in for, the least recently used of them
+        // who stays: not a running one, its rings move on with every token; not one that is the next to go (Conv::left), as the source is when the prompt goes on from its end (branch)
+        std::vector<Conv*> stay;
+        for (Conv* c : slots_) if (!c->busy && !c->left && !(c == m.c && m.pos >= c->turn())) stay.push_back(c);
+        long long left = compare_most;
+        for (Conv* c : idle) if (covered(*c, stay, left)) { stood_in += c != v, v = c; break; }
+        compared += compare_most - left;
+    }
     const int s = v->slot;
     save_pages(*v, 1 << 30, EVICT);
     if (v->kept.empty() || v->kept.back().pos < v->done) keep(*v, v->done);
@@ -314,7 +347,7 @@ Conv* Sessions::ahead(const Conv& c) const {
     return nullptr;
 }
 
-int Sessions::begin(const int* ids, int n, int system_end, const SteerRow& steer, const Sampling& s, int job) {
+int Sessions::begin(const int* ids, int n, int system_end, const SteerRow& steer, const Sampling& s, int job, int least) {
     if (n < 1) return -1;
     collect();                                                // pages may move below: no pass may read them
     Match m;
@@ -326,8 +359,9 @@ int Sessions::begin(const int* ids, int n, int system_end, const SteerRow& steer
     Units window;                                             // of a prompt that takes a conversation's place at a kept point
     for (bool again = false;; again = true) {
         m = best(ids, n, steer), source_ = m.c;
+        if (m.pos < least) return IMAGES_DUE;
         if (m.c && !m.branch) { if (room(needs(m.c, n), m.c)) break; return -1; }
-        slot = free_slot(m.c);
+        slot = free_slot(m);
         if (slot >= 0 && room(needs(nullptr, n) - (m.c && m.c->slot >= 0 ? m.pos / PAGE : 0), m.c)) break;
         if (again || !m.c || m.c->slot < 0 || m.c->busy) return -1;
         // the conversation it would branch from is itself in the way: to host memory with it, or (no room there) its place is taken
@@ -335,6 +369,7 @@ int Sessions::begin(const int* ids, int n, int system_end, const SteerRow& steer
         if (!stow(*m.c)) {
             if (!m.c->holds(m.pos)) window = kept;
             m = {m.c, m.c->holds(m.pos) || window ? m.pos : 0, false, nullptr};
+            if (m.pos < least) return IMAGES_DUE;
             if (!room(needs(m.c, n), m.c)) return -1;
             break;
         }
@@ -349,6 +384,7 @@ int Sessions::begin(const int* ids, int n, int system_end, const SteerRow& steer
         c->slot = slot, c->steer = steer, c->born = c->line = ++clock_, slots_[slot] = c, counters[0]++;
         c->ids.assign(ids, ids + n), c->system = system_end > 0 && system_end < n ? system_end : 0, c->head = newest(c->ids, n);
         if (m.c && !branch(m, *c)) m.pos = 0;
+        if (m.pos < least) { drop(c); return IMAGES_DUE; }
     }
     const int at = m.pos;
     c->ids.assign(ids, ids + n), c->same = std::min(c->same, at);
@@ -358,7 +394,7 @@ int Sessions::begin(const int* ids, int n, int system_end, const SteerRow& steer
     c->mark = c->head > at && !(c->system && beside(c->system)) && std::none_of(c->kept.begin(), c->kept.end(), [&](const Kept& k) { return beside(k.pos); });
     thin(*c);
     replies_[c->slot] = std::make_unique<Reply>();
-    replies_[c->slot]->c = c, replies_[c->slot]->smp = s, replies_[c->slot]->io = io(c->slot);
+    replies_[c->slot]->c = c, replies_[c->slot]->smp = s, replies_[c->slot]->io = io(c->slot), replies_[c->slot]->fresh = !least;
     io_[c->slot].fill(0);
     if (job) {
         Reply& r = *replies_[c->slot];
@@ -752,7 +788,7 @@ void Sessions::step(const std::vector<int>& slots, std::vector<std::vector<int>>
             if (alone) look(r), alone = (int)r.copy.size() > DRAFTS;
             (alone ? ctx : blocks).push_back({u.slot, c.done, alone ? -1 : c.ids.back(), 0, a, paths[j].data()});
             if (alone) r.said.assign(1, Choices{}), r.said[0].places = 0; else drafting_.push_back(u.slot);
-        }
+        } else if (e_.can_draft()) ctx.push_back({u.slot, c.done, -1, 0, a, paths[j].data()});   // the reply ends here: the drafts of the next turn look at these rows too
         told |= r.constrained || r.tell_drafts;
     }
     const double t_walk = seconds();

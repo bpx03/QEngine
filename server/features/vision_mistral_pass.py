@@ -123,9 +123,11 @@ class Pass:
     def run(self):
         """[rows of each image, on the host]"""
         cards, v = self.cards, self.v
-        for c in cards:
-            if c.cuda and c.enc is None:
-                c.enc, c.copy = torch.cuda.Stream(c.dev), torch.cuda.Stream(c.dev)
+        new = [c for c in cards if c.cuda and c.enc is None]
+        if new:
+            with v.gate():  # [m5-1c-first-image-stop] never beside a step: PyTorch makes 32 streams at once, the driver may wait for an idle card and hold its lock meanwhile
+                for c in new:
+                    c.enc, c.copy = torch.cuda.Stream(c.dev), torch.cuda.Stream(c.dev)
         with contextlib.ExitStack() as st:
             for c in cards:
                 if c.cuda:

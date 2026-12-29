@@ -77,11 +77,12 @@ void Engine::truncate(int slot, int n) {
     if (!n) for (auto* v : {&s.ring, &s.dring}) { for (uint32_t q : *v) p->pool.drop(q); v->clear(); }
     s.n = std::min(s.n, n);
 }
+inline bool FORK_FAILS = false;                               // a branch that finds no page
 bool Engine::fork(int from, int to, int n) {
     const MSlot& a = p->slots.at(from); MSlot& b = p->slots.at(to);
     if (n > a.n || !b.pages[0].empty()) throw std::runtime_error("fork: positions without pages, or a slot in use");
     const int full = n / 512, part = n % 512 != 0;
-    if (part && p->pool.free_pages() < 2) return false;
+    if ((part && p->pool.free_pages() < 2) || FORK_FAILS) return false;
     for (int k = 0; k < 2; k++) {
         for (int i = 0; i < full; i++) p->pool.share(a.pages[k][i]), b.pages[k].push_back(a.pages[k][i]);
         if (part) { b.pages[k].push_back(p->pool.take()); p->mem[b.pages[k][full]] = p->mem[a.pages[k][full]]; }

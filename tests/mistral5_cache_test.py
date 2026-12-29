@@ -3,11 +3,14 @@
 the reply; the text stays the one of a server without it as far as it can be told; memory of 24 conversations goes through the pool. Needs the server with the model, under the GPU lock:
 
   python3 tests/mistral5_cache_test.py [PORT]
-  python3 tests/mistral5_cache_test.py PORT off     the server was started with QE_KV_ARCHIVE_GB=0: nothing is reused, every request is served"""
-import http.client, json, sys, time
+  python3 tests/mistral5_cache_test.py PORT off     the server was started with QE_KV_ARCHIVE_GB=0: nothing is reused, every request is served
+  python3 tests/mistral5_cache_test.py PORT LOG     the server was started with M5_KV=ram M5_TEST_CACHED=1 and writes to LOG: also, at no start did a cached K/V row of a kept page differ from its
+                                                    host row [m5-warm-cache]. A kernel that writes host rows and leaves the row cache's map alone shows here"""
+import http.client, json, re, sys, time
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
 import mistral5_multi_test as m
 OFF = len(sys.argv) > 2 and sys.argv[2] == "off"
+LOG = sys.argv[2] if len(sys.argv) > 2 and not OFF else None
 say, post, together = m.say, m.post, m.together
 def words(tag, n): return " ".join(f"{tag}{i} stone river" for i in range(n))
 def ask(msgs, **k): return post(dict({"model": "m", "messages": msgs, "temperature": 0, "max_tokens": 300, "reasoning_effort": "low"}, **k))
@@ -48,5 +51,8 @@ if __name__ == "__main__":
     t0 = time.time(); r = together(q); say("24 long conversations at once", all(x.get("choices") for x in r), f"{sum(bool(x.get('choices')) for x in r)} of 24 in {time.time() - t0:.1f} s, {sum(use(x)[0] for x in r)} prompt tokens")
     r = together([dict(x, messages=x["messages"] + [back(y), user("Which number was it?")]) for x, y in zip(q, r)])
     say("their second messages", all(x.get("choices") for x in r) and (OFF or all(use(x)[0] - use(x)[1] < 100 for x in r)) and sum(str(i) in str(m.msg(x)) for i, x in enumerate(r)) >= 22, f"{sum(use(x)[1] for x in r)} of {sum(use(x)[0] for x in r)} tokens from the archive, {sum(str(i) in str(m.msg(x)) for i, x in enumerate(r))} of 24 know their number")
+    if LOG:
+        v = [tuple(map(int, x)) for x in re.findall(r"mistral5: test: (\d+) rows of (\d+) kept pages lie in the row caches, (\d+) of them not as", open(LOG, errors="replace").read())]
+        say("cached rows of kept pages as in host memory", v and max(x[0] for x in v) > 0 and not any(x[2] for x in v), f"{len(v)} starts, {sum(x[0] for x in v)} rows, {sum(x[2] for x in v)} differ")
     print(f"{m.good} of {m.n} checks as expected")
     sys.exit(m.good != m.n)

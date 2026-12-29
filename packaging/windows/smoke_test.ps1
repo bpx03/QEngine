@@ -98,7 +98,7 @@ Check (-not (($cfg -split "`n" | Where-Object { $_ -notmatch '^\s*#' }) -join "`
 Check (-not ($cfg -match 'FLASH_MAX_SEQS=') -and ($cfg -match 'QE_MAX_SEQS=4"')) "max conversations automatic: no slot line (27B 1 card keeps 4)"
 & $launcher config -AllowDisplayCard -Quiet
 $cfg = Get-Content -LiteralPath $cfgPath -Raw
-Check ($cfg -match 'qe-fn-3c-262k:' -and $cfg -match 'FLASH_EC_MARGIN_MB=256,1536,256"' -and $cfg -match 'QE_RESERVE_GB=1.5,4,1.5"' -and $cfg -match 'QE_RESERVE_GB=0.8,1.5,0.8"') "display-card opt-in: 3-card profiles with its VRAM margins"
+Check ($cfg -match 'qe-fn-3c-262k:' -and $cfg -match 'FLASH_EC_MARGIN_MB=256,1536,256"' -and $cfg -match 'QE_RESERVE_GB=1.5,4,1.5"' -and $cfg -match 'QE_RESERVE_GB=0.8,2.1,0.8"' -and $cfg -match 'GLIMMER_KEEP_GB=0.6,1.5,0.6"') "display-card opt-in: 3-card profiles with its VRAM margins"
 & $launcher config -MaxConversations 4 -Quiet
 $cfg = Get-Content -LiteralPath $cfgPath -Raw
 $nf = ([regex]::Matches($cfg, 'FLASH_MAX_SEQS=4"')).Count

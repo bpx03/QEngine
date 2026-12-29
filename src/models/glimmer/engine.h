@@ -15,6 +15,7 @@ struct Config {
     bool raw_embedding = true;                               // the drafter reads token embeddings without the target's norm
     int block = 0;                                           // tests: rows of a drafter's block (8, 12, 16), 0: by the number of conversations
     std::vector<int> devices{0};
+    std::vector<int> named;                                  // the cards as the user named them, where `devices` is a choice of them in another order (choose_cards): GLIMMER_KEEP_GB goes by these. Empty: devices
     int slots = 16;                                          // conversations with K/V on the cards
     int max_rows = 2048;                                     // rows of a step (prompt tokens and drafts of all conversations)
     double pool_gb = 0;                                      // K/V pool per card, 0: what is free, less a margin
@@ -84,6 +85,7 @@ struct FrontSet {
 
 struct Gpu;
 std::vector<Gpu> gpus(const std::vector<int>& asked, int& present);   // what CUDA says about these cards (exchange_cards.h)
+bool embedding_on_cards(int cards);                          // does the embedding lie on the cards if the engine runs on so many (GLIMMER_EMBED_VRAM)
 void leave(const std::vector<int>& cards);                    // gives back what CUDA itself holds on cards that no engine uses
 
 class Engine {
@@ -125,9 +127,9 @@ public:
     void displace();                                         // tests: all pages in use move together, as for the tower's block; their old places are overwritten
     void repeat(int slot, int have, int n);                  // tests: a deep history from positions [0, have), both multiples of 512: their pages again and again up to n
     void tune(const Tune& t);                                // between two replies; the drafter's pass is recorded anew. The rest of Tune needs Config::arms
-    double warmup();                                         // records the graphs of all steps up to GRAPH_ROWS rows and of the drafter; seconds. Slot 0 must be empty
+    double warmup();                                         // records the graphs of all steps up to GRAPH_ROWS rows, with vectors both forms, and of the drafter; seconds. Slot 0 must be empty. The pool may get smaller
     int max_rows() const;
-    void set_vectors(const std::vector<float>& w, int n);    // steering: [n][2 modes][LAYERS][HID] (steer_pack). Graphs recorded before stay valid: they are of steps without vectors
+    void set_vectors(const std::vector<float>& w, int n);    // steering: [n][2 modes][LAYERS][HID] (steer_pack). Once, before warmup()
     const float* logits(int first, int n);                   // host copy of rows [first, first + n) of the last step, [n][VOCAB], before the soft cap
     void accept(const std::vector<int>& rows);               // of the last step, one per tree: the path that ends in this row is the text; before the next step or context
     // Tokens by the rule of sample_rule.h; -1: the row's logits are not finite. For the first wanted rows of the last step. bias and count of a row are
@@ -151,9 +153,10 @@ public:
     bool images_init(int max_tokens);                        // once, before the first image; false: the checkpoint has no tower
     int image_tokens(int w, int h) const;                    // * positions of an image, 0: unusable
     int images_submit(int n, const char* const* rgb, const int* w, const int* h, const unsigned long long* key);   // * as qe_vision_submit (server/qe_capi.h)
+    int images_job(int n, const unsigned long long* key);    // * as qe_vision_job: those that are not in the cache are absent, image_count 0
     int video_tokens(int w, int h) const;                    // * positions of a pair of frames, 0: unusable
     int video_submit(int n, const char* const* rgb, int w, int h, const unsigned long long* key);   // * as qe_video_submit: every pair is an image of the job
-    int image_count(int job, int i) const;                   // * positions of image i, -1: no such image or job
+    int image_count(int job, int i) const;                   // * positions of image i, 0: absent, -1: no such image or job
     bool images_hold(int job);                               // * its rows stay until images_release; false: no such job
     void images_release(int job);                            // * after the last kernel that reads them has ended
     int images_state(int job) const;                         // 1: all rows are there, 0: not yet, -1: failed
@@ -183,6 +186,7 @@ public:
     double copies_bytes() const;                             // memory of card 1 they have now
     struct Impl;
 private:
+    void record(const SteerRow& steer);                      // the graphs of all steps up to GRAPH_ROWS rows, with this selection or none
     std::unique_ptr<Impl> p;
 };
 

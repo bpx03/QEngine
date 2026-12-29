@@ -226,6 +226,14 @@ double qe_win_gpu_sysmem_budget(const char luid[8]);
 // [win-reg-diag] one line: the process's working set and its min / max quota, commit (private bytes), the system's
 // commit and available memory, GetLastError (for a failed host registration)
 void qe_win_mem_diag(char* buf, size_t n);
+// [glimmer-commit] commit that is left, bytes: the system's (RAM + pagefile, GlobalMemoryStatusEx), with what a system-managed pagefile can still
+// grow by (qe_win_commit.h; *grows, may be null), and, when the process runs in a job with a per-process commit limit, that limit less the
+// process's private bytes. WDDM charges every byte of card memory to it. Not read: a limit for all processes of a job together
+// (JOB_OBJECT_LIMIT_JOB_MEMORY, Windows containers): there nothing is cut, and a start that is too large fails
+unsigned long long qe_win_commit_free(unsigned long long* grows);
+// [vram-others] free memory of the card with this PCI bus id ("0000:81:00.0", cudaDeviceGetPCIBusId) as NVML sees it: what all programs left, the desktop's
+// too. Under WDDM cudaMemGetInfo counts against this process's budget and misses them. -1: no NVML (nvml.dll of the driver), or it failed
+long long qe_win_vram_free(const char* pci_bus_id);
 #ifdef __cplusplus
 }
 #endif

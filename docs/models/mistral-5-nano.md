@@ -69,7 +69,8 @@ QEngine/server/run.sh 8080 --model "$PWD/models/Mistral-5-Nano"
 - **GPU P2P is optional.** It is detected at start and needs no setting. Without it the cards exchange their data through
   host RAM: same text, slower ([with and without GPU P2P](../hardware.md#with-and-without-gpu-p2p)).
 - **Host RAM:** about 12 GB for the server, plus the archive of idle conversations (below), 3.3 GB for the image encoder
-  with `--vision 1`, and with `M5_KV=ram` the K/V cache (about 4.75 GB per million tokens). [One card](#one-card) needs much more:
+  with `--vision 1`, and with `M5_KV=ram`, the default on [two cards](#two-cards), the K/V cache (about 4.75 GB per million tokens). Two cards
+  also keep 12.6 GiB of the model there. [One card](#one-card) needs much more:
   a computer with 64 GB or more.
 - Linux or [Windows](#windows), and an NVIDIA driver with CUDA 13.1 support, as for the other models.
 
@@ -111,10 +112,10 @@ reply can be written more slowly (up to 2,048 tokens), because the drafts are le
 
 ### One card
 
-**New in 2.7, Linux only.** One 24 GB card runs the model if the computer has enough RAM. It needs a build of its own
+**New in 2.7.** One 24 GB card runs the model if the computer has enough RAM. It needs a build of its own
 (`NG=1 bash src/models/mistral5/build.sh`, into `build_mistral5_1/`); the server loads it by itself when `QE_DEVICES` lists one card,
-e.g. `QE_DEVICES=0`. The Docker image carries it (`-e QE_GPUS=0`). On Windows the model needs two cards or more: this build uses a kind
-of memory that the Windows driver does not offer, so the installer has no library for one card.
+e.g. `QE_DEVICES=0`. The Docker image carries it (`-e QE_GPUS=0`). The Windows installer has no
+library for one card, so there the model needs two or more, or [a build of your own](#one-card-on-windows).
 
 Some of the experts lie on the card and the others in host RAM, and while the model writes they are exchanged, so that the ones in use
 are on the card as often as possible. The processor computes some of those that are not there. The text does not depend on where an expert lies or on who
@@ -142,7 +143,7 @@ computes it.
   only 10 GB of host memory left, I saw 2.7 s.
 - `--max-ctx 1M` is lowered to about 1,007,616 tokens. The default is 262,144, as with more cards.
 - The K/V cache lies in host RAM by default (`M5_KV=ram`). `M5_KV=split` puts it on the card, which then holds fewer experts.
-- `M5_COLD`, `M5_COLD_FOLLOW` and `M5_KV_SPLIT` do nothing on one card, and the log says so.
+- `M5_COLD`, `M5_COLD_FOLLOW`, `M5_PROMOTE` and `M5_KV_SPLIT` do nothing on one card, and the log says so.
 - In the original mode the processor does not help with prompts.
 - The text is not bit-identical to that of more cards, for the reasons given under [two cards](#two-cards).
 
@@ -178,17 +179,37 @@ Two 24 GB cards work too, with or without P2P. They need their own build (`NG=2 
 image carries this build too (`-e QE_GPUS=0,2`).
 
 Two cards cannot hold all the experts, so the least-used experts of each layer stay in host RAM and the cards read them
-over PCIe. Which ones is fixed: they were picked from how often the model routes to each expert over a mix of code,
-JSON, agent turns, prose in two languages and reasoning. How many follows the free VRAM: each card keeps 4 GiB beside the
-K/V pool (`M5_COLD_KEEP_GB`), which put 38 % of the experts in host RAM here
-(8.4 GiB per card; in the original mode 41 %, 9.2 GiB per card). About 10 % of the expert reads of a generated token then come from host RAM.
-Since 2.7 the experts from host RAM that were used last stay on the cards while a reply is written. Everything
-else works as on three cards: tools, images, MTP drafts, `M5_KV=ram`, both modes; only `M5_KV=copy` needs three cards.
+over PCIe. The start picks them from how often the model routes to each expert over a mix of code,
+JSON, agent turns, prose in two languages and reasoning. Since 2.7 the experts from host RAM that were used last stay on the cards while a
+reply is written.
+
+2.7.2 has two changes that keep more of the experts in use on the cards. The text stays the same, bit for bit:
+
+- **The K/V cache lies in host RAM,** as on [one card](#one-card), and experts take its place on the cards: 28 % of them are in host RAM now,
+  6.3 GiB per card, instead of 37 % and 8.3 GiB. The pool of all conversations together grew from 1,202,176 to 2,037,760 tokens. With the cache in host RAM
+  each running conversation takes 57,344 of them for its recurrent state, before it was 14,336; 32 conversations still run at once. A full pool takes
+  9.9 GB of host RAM (on Linux as it fills), while the experts take 4.4 GB less than before, so 2.7.2 needs at most about 5.5 GB more. I
+  recommend 48 GB of RAM or more; with a limit of 28 GiB the server still started, without an archive of idle conversations. `M5_KV=split` puts the cache back on the cards. If you had set `M5_KV`, `M5_COLD` or `M5_COLD_KEEP_GB`, nothing changes for you.
+- **Experts change places while the server runs.** One in host RAM that the model uses often goes to the cards, and one that it hardly uses
+  goes to host RAM. So the cards follow what you work on. `M5_PROMOTE=0` turns it off.
+
+| two RTX 3090, tok/s | before | 2.7.2 |
+|---|---:|---:|
+| one conversation: code / prose, mean of three texts each | 381 / 306 | 410 / 343 |
+| 4 / 8 / 16 / 32 conversations, all tokens | 511 / 574 / 629 / 663 | 654 / 814 / 913 / 962 |
+| one conversation without GPU P2P: code / prose | 373 / 297 | 411 / 343 |
+| 4 / 8 conversations without GPU P2P | 488 / 543 | 662 / 800 |
+| first token of a message of 38,804 / 96,790 tokens (s) | 3.36 / 7.82 | 3.01 / 7.23 |
+
+Development build, December 29, 2026, greedy, one run per number, over HTTP; four conversations: mean of two groups. The text was the same in all
+of them. Not measured on Windows, where the pool is planned with 1.3 million tokens and its host RAM, about 6 GB, is taken at the start.
+
+Everything else works as on three cards: tools, images, MTP drafts, both modes; only `M5_KV=copy` needs three cards.
 The text is not bit-identical to three cards (the sums run in a different order, and near-ties in the router can pick
 another expert), just as the split and the copied K/V cache differ on three cards.
 
-The speeds are under [Benchmarks](#benchmarks). The message that follows one of 121,940 tokens gets its first token after 0.04 s (2.7.0), and
-`--max-ctx 1M` serves 974,848 tokens (measured on 2.6.0).
+More speeds of 2.7.0 are under [Benchmarks](#benchmarks). The message that follows one of 121,940 tokens gets its first token after 0.04 s (2.7.0), and
+`--max-ctx 1M` serves 1,048,576 tokens (974,848 in 2.6.0).
 
 ### Four cards
 
@@ -244,7 +265,7 @@ of the 1M context: without a desktop, `--max-ctx 1M` serves about 1,040,000 toke
 at start with a warning; the `ready` line shows what is served. On cards with 64 GB or more the pool uses at most 32 GiB of each card (about
 11.5 million tokens on two cards): a prompt cannot read further than that yet.
 
-**K/V cache in host RAM** (`M5_KV=ram`, opt-in; on [one card](#one-card) the default): the K/V rows live in host memory, the cards keep the index rows and a
+**K/V cache in host RAM** (`M5_KV=ram`; the default on [one](#one-card) and [two cards](#two-cards), opt-in on more): the K/V rows live in host memory, the cards keep the index rows and a
 cache of recently used rows. The pool grows to millions of tokens, so many long conversations fit at once: with
 `M5_KV_RAM_TOKENS=4M`, `--max-ctx 1M` and a desktop on one card it holds all of the 4 million tokens asked for (3.27 million
 on 2.6.1), and the full 1,048,576 tokens of context are served. It costs 2.9 % of
@@ -293,9 +314,32 @@ image leaves less than 0.1 GB per card in use for the life of the server.
 
 ## Windows
 
-The Windows installer includes this model, for two, three or four cards; [one card](#one-card) needs Linux. The panel downloads the
+The Windows installer includes this model, for two, three or four cards; for one card see [below](#one-card-on-windows). The panel downloads the
 checkpoint and sets up a profile with 262,144 tokens of context for each number of cards, and one with 1M tokens on three. Cards on
 Windows have no GPU P2P, so it is slower there than the numbers below. [Speeds and details](../windows.md#mistral-5-nano)
+
+### One card on Windows
+
+Experimental, since 2.7.2: you build the library for [one card](#one-card) yourself. I have not run it. NightKnight64, who wrote this build, ran it
+on an RTX 3090 with 128 GB of RAM and driver 610.88, with prompts up to 61,138 tokens
+([#220](https://github.com/bpx03/QEngine/pull/220)). It needs Visual Studio 2022 or its Build Tools, the CUDA toolkit (13.3.1 in that test), CMake,
+Ninja, and Python with the packages of `requirements.txt`. In PowerShell, in the QEngine folder, with the toolkit's folder in `$cuda` and the model's in `$model`:
+
+```powershell
+./packaging/windows/build_engines.ps1 -MistralOneOnly -Cuda $cuda -Archs 86 -Build build-m5-one -Out out-m5-one
+$env:M5_LANE = "0"
+$env:M5_LANE_STEP = "0"
+$env:QE_MAX_SEQS = "1"
+$env:M5_KV_RAM_TOKENS = "196608"
+python server/app.py --engine-lib out-m5-one/qmistral5_1.dll --model $model --devices 0 --max-ctx 65536 --host 127.0.0.1
+```
+
+- `-Archs 86` is the RTX 3000 series; `89` is the 4000 and `120` the 5000 series.
+- The driver must let the card use memory that lies in host RAM. If it does not, the start stops with a message that names
+  `HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED`.
+- Windows takes all of the K/V cache in host RAM at the start, so the example keeps it small: one conversation, 196,608 tokens. The two `M5_LANE`
+  settings leave the processor out of the computing. These are the settings of that test, not the fastest ones.
+- Without `--engine-lib` the server asks for two cards or more. Use a new PowerShell window for other models, because the settings stay in this one.
 
 ## Settings
 
@@ -308,7 +352,7 @@ The [common settings](../advanced.md#common-settings) apply (`--max-ctx`, `--rea
 | `--model <dir>` (Docker `QE_MODEL`) | – | the checkpoint directory (`params.json`, `tekken.json`, `consolidated-*.safetensors`) |
 | `QE_DEVICES` | every GPU | three cards, e.g. `0,1,2`; [one](#one-card) (e.g. `0`), [two](#two-cards) (e.g. `0,2`) or [four](#four-cards) use builds of their own |
 | `M5_GDP` | `int8` | `int8`: fast mode; `bf16`: original mode |
-| `M5_KV` | `split`; on one card `ram` | `split`: K/V rows split over the cards (one card: all on it); `copy`: a full copy on every card (three or four cards); `ram`: K/V rows in host RAM ([above](#context-and-memory)) |
+| `M5_KV` | `split`; on one and two cards `ram` | `split`: K/V rows split over the cards (one card: all on it); `copy`: a full copy on every card (three or four cards); `ram`: K/V rows in host RAM ([above](#context-and-memory)) |
 | `M5_SLOTS` | `32` | conversations served at once (1-32, at most `M5_ROWS`; [one card](#one-card): 16 fit with the default context); more wait in the queue |
 | `M5_ROWS` | `32` | rows a decode step can have: `8`, `16` or `32`. Fewer need less VRAM (`8`: about 0.35 GB and 200 bytes per token of context less on each card) and run at most that many conversations at once |
 | `M5_LOOKUP` | `1` | lookup drafts beside the MTP drafts; `0`: off |
@@ -324,14 +368,16 @@ All engine settings: [docs/advanced.md](../advanced.md#mistral-5-nano).
 
 **2.7.0** (night of December 24, 2026), fast mode, RTX 3090 cards with GPU P2P, stock clocks, one run per number (club-3090 decode: mean of 5 replies):
 
+The column of two cards is older than the changes of 2.7.2; the numbers since then are under [Two cards](#two-cards).
+
 | point | 3 cards | 2 cards |
 |---|---:|---:|
 | one conversation, server: Python / JSON / English prose, mean of two texts each (tok/s) | 700 / 744 / 466 | 405 / 397 / 303 |
 | 4 / 8 / 16 / 32 conversations, server, all tokens (tok/s) | 1,114 / 1,506 / 1,928 / 2,203 | 623 / 771 / 920 / 1,016 |
 | one conversation, engine, 8 kinds of text: no drafts / drafts (tok/s) | 393 / 546 | 263 / 338 |
-| club-3090, one conversation: narrative / code (tok/s) | 535 / 671 | 333 / 379 |
+| club-3090, one conversation: narrative / code (tok/s) | 535 / 671 | 381 / 458 (2.7.2) |
 | prompt reading, engine: 10,604 / 32,768 / 131,072 tokens (tok/s) | 23,014 / 21,973 / 21,537 | 11,981 / 13,405 / 12,772 |
-| club-3090 prompt reading: 10K / 90K tokens (tok/s) | 20,815 / 20,263 | 11,592 / 13,092 |
+| club-3090 prompt reading: 10K / 90K tokens (tok/s) | 20,815 / 20,263 | 13,148 / 14,261 (2.7.2) |
 | first token, a message of 7,652 / 30,512 / 121,940 tokens (s) | 0.35 / 1.53 / 6.04 | 0.58 / 2.41 / 9.75 |
 
 Original mode on three cards (2.7.0, engine): 306 / 467 tok/s without / with drafts, a prompt of 10,604 tokens at 13,698 tok/s.

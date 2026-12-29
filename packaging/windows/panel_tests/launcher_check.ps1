@@ -36,10 +36,13 @@ function New-FakeSmi([string]$name, [string]$header, [string]$rows) {
     Set-Content -LiteralPath (Join-Path $d "rows.txt") -Value $rows
     if ($onWin) {
         $smi = Join-Path $d "nvidia-smi.cmd"
-        Set-Content -LiteralPath $smi -Encoding ascii -Value "@echo off`r`nif `"%~1`"==`"`" (type `"%~dp0header.txt`") else (type `"%~dp0rows.txt`")"
+        # (display_attached: from attached.txt when there is one, else the exit code of a driver that does not know the field)
+        Set-Content -LiteralPath $smi -Encoding ascii -Value ("@echo off`r`nif `"%~1`"==`"`" goto hdr`r`necho %*| findstr /c:display_attached >nul && goto att`r`n" +
+            "type `"%~dp0rows.txt`"`r`nexit /b 0`r`n:hdr`r`ntype `"%~dp0header.txt`"`r`nexit /b 0`r`n:att`r`nif not exist `"%~dp0attached.txt`" exit /b 2`r`ntype `"%~dp0attached.txt`"`r`n")
     } else {
         $smi = Join-Path $d "nvidia-smi"
-        Set-Content -LiteralPath $smi -Value "#!/bin/sh`nd=`$(dirname `"`$0`")`nif [ -z `"`$1`" ]; then cat `"`$d/header.txt`"; else cat `"`$d/rows.txt`"; fi"
+        Set-Content -LiteralPath $smi -Value ("#!/bin/sh`nd=`$(dirname `"`$0`")`nif [ -z `"`$1`" ]; then cat `"`$d/header.txt`"; " +
+            "elif [ `"`$1`" = `"--query-gpu=pci.bus_id,display_attached`" ]; then [ -f `"`$d/attached.txt`" ] || exit 2; cat `"`$d/attached.txt`"; else cat `"`$d/rows.txt`"; fi")
         & chmod +x $smi
     }
     return $smi
@@ -120,10 +123,11 @@ Check ($g1 -match 'CUDA_VISIBLE_DEVICES=0"' -and $g2 -match 'CUDA_VISIBLE_DEVICE
 & pwsh -NoProfile -File $launcher config -AllowDisplayCard -MaxConversations 4 -Quiet | Out-Null
 $g3 = Get-Profile "qe-gl-3c-262k"
 Check ($g3 -match 'CUDA_VISIBLE_DEVICES=0,1,2"' -and $g3 -match 'GLIMMER_SLOTS=4"') "Muse Glimmer 1.5 on 3 cards: conversations from the settings"
+Check ($g3 -match 'GLIMMER_KEEP_GB=0\.6,1\.5,0\.6"' -and -not ((Get-Profile "qe-gl-2c-262k") -match 'GLIMMER_KEEP_GB') -and -not ((Get-Profile "qe-gl-262k") -match 'GLIMMER_KEEP_GB')) "Muse Glimmer 1.5 on 3 cards with the display card: 1.5 GB kept free on it, nothing set without it"
 $p3 = Get-Profile "qe-m5-3c-262k"
-Check ($p3 -match 'CUDA_VISIBLE_DEVICES=0,1,2"' -and $p3 -match 'build/qmistral5\.dll"' -and $p3 -match 'QE_RESERVE_GB=0\.8,1\.5,0\.8"' -and $p3 -match 'M5_SLOTS=4"') "3 cards with the display card: 1.5 GB kept free on it, M5_SLOTS from the settings"
+Check ($p3 -match 'CUDA_VISIBLE_DEVICES=0,1,2"' -and $p3 -match 'build/qmistral5\.dll"' -and $p3 -match 'QE_RESERVE_GB=0\.8,2\.1,0\.8"' -and $p3 -match 'M5_SLOTS=4"') "3 cards with the display card: 2.1 GB reserve there (1.5 GB free for the desktop beside Mistral's own buffers), M5_SLOTS from the settings"
 $p1m = Get-Profile "qe-m5-3c-1m"
-Check ($p1m -match 'max-ctx 1M' -and $p1m -match '"M5_KV=ram"' -and $p1m -match 'QE_RESERVE_GB=0\.8,1\.5,0\.8"' -and $p1m -match 'build/qmistral5\.dll"' -and -not ($p3 -match 'M5_KV=')) "3 cards, 1M: K/V rows in host RAM, the same reserve; the 262K profile keeps them in VRAM"
+Check ($p1m -match 'max-ctx 1M' -and $p1m -match '"M5_KV=ram"' -and $p1m -match 'QE_RESERVE_GB=0\.8,2\.1,0\.8"' -and $p1m -match 'build/qmistral5\.dll"' -and -not ($p3 -match 'M5_KV=')) "3 cards, 1M: K/V rows in host RAM, the same reserve; the 262K profile keeps them in VRAM"
 Check ((Get-Profile "qe-m5-4c-262k") -eq "") "3 cards: no 4-card profile"
 $env:QE_NVIDIA_SMI = New-FakeSmi "smi-4x" "$sep`n| NVIDIA-SMI 610.88   KMD Version: 610.88   CUDA UMD Version: 13.4 |`n$sep" (@(
     "00000000:41:00.0, NVIDIA GeForce RTX 5080, 16303, Disabled, 610.88", "00000000:42:00.0, NVIDIA GeForce RTX 5080, 16303, Enabled, 610.88",
@@ -135,6 +139,114 @@ Check ((Get-Profile "qe-m5-3c-262k") -match 'CUDA_VISIBLE_DEVICES=0,2,3"') "4 ca
 & pwsh -NoProfile -File $launcher config -NoDisplayCard -Quiet | Out-Null
 Check ((Get-Profile "qe-m5-4c-262k") -eq "") "4 cards without the opt-in: no 4-card profile"
 Remove-Item Env:QE_NVIDIA_SMI
+
+Write-Host "== launcher: commit (RAM + pagefile) warning"
+# four 16 GB cards without the display card: 1 card needs about 20 GB of commit, 2 about 36, 3 about 52 (VRAM + 4 GB)
+$env:QE_NVIDIA_SMI = Join-Path (Join-Path $Work "smi-4x") $(if ($onWin) { "nvidia-smi.cmd" } else { "nvidia-smi" })
+$env:QE_COMMIT_FREE_GB = "40"
+$out = (& pwsh -NoProfile -File $launcher check 2>&1 6>&1 | Out-String)
+Check ($out -match "only 40[.,]0 GB of it is free: 3-card profiles about 52 GB" -and $out -notmatch "1-card profiles about" -and $out -match "pagefile system-managed or larger") "40 GB of commit free: the 3-card profile is named, the 1- and 2-card ones are not"
+$env:QE_COMMIT_FREE_GB = "500"
+$out = (& pwsh -NoProfile -File $launcher check 2>&1 6>&1 | Out-String)
+Check ($out -notmatch "graphics memory a model uses against RAM") "500 GB of commit free: no warning"
+Remove-Item Env:QE_COMMIT_FREE_GB
+
+Write-Host "== launcher: the display card while the monitor sleeps (display_active Disabled, display_attached Yes)"
+$env:QE_NVIDIA_SMI = New-FakeSmi "smi-3x-asleep" "$sep`n| NVIDIA-SMI 610.88   KMD Version: 610.88   CUDA UMD Version: 13.4 |`n$sep" (@(
+    "00000000:41:00.0, NVIDIA GeForce RTX 3090, 24576, Disabled, 610.88", "00000000:81:00.0, NVIDIA GeForce RTX 3090, 24576, Disabled, 610.88",
+    "00000000:82:00.0, NVIDIA GeForce RTX 3090, 24576, Disabled, 610.88") -join "`n")
+Set-Content -LiteralPath (Join-Path (Split-Path $env:QE_NVIDIA_SMI) "attached.txt") -Value "00000000:41:00.0, No`n00000000:81:00.0, Yes`n00000000:82:00.0, No"
+& pwsh -NoProfile -File $launcher config -AllowDisplayCard -Quiet | Out-Null
+Check ((Get-Profile "qe-gl-2c-262k") -match 'CUDA_VISIBLE_DEVICES=0,2"' -and (Get-Profile "qe-gl-3c-262k") -match 'GLIMMER_KEEP_GB=0\.6,1\.5,0\.6"' -and (Get-Profile "qe-m5-3c-262k") -match 'QE_RESERVE_GB=0\.8,2\.1,0\.8"') "a monitor plugged into GPU 1 makes it the display card although display_active says Disabled"
+Remove-Item -LiteralPath (Join-Path (Split-Path $env:QE_NVIDIA_SMI) "attached.txt")
+& pwsh -NoProfile -File $launcher config -NoDisplayCard -Quiet | Out-Null
+Check ((Get-Profile "qe-gl-2c-262k") -match 'CUDA_VISIBLE_DEVICES=0,1"') "a driver without display_attached: as before (display_active only)"
+
+Write-Host "== launcher: a cable in a second card (display_attached Yes) while another card shows the desktop: as if it were not there"
+function Set-Cards([string]$name, [string]$active, [string]$attached) {   # one 1 / 0 per card; $attached "": a driver that does not know the field
+    $bus = "00000000:41:00.0", "00000000:81:00.0", "00000000:82:00.0"
+    $rows = @(for ($i = 0; $i -lt $active.Length; $i++) { "{0}, NVIDIA GeForce RTX 3090, 24576, {1}, 610.88" -f $bus[$i], $(if ($active[$i] -eq '1') { "Enabled" } else { "Disabled" }) })
+    $env:QE_NVIDIA_SMI = New-FakeSmi $name "$sep`n| NVIDIA-SMI 610.88   KMD Version: 610.88   CUDA UMD Version: 13.4 |`n$sep" ($rows -join "`n")
+    if ($attached) { Set-Content -LiteralPath (Join-Path (Split-Path $env:QE_NVIDIA_SMI) "attached.txt") -Value (@(for ($i = 0; $i -lt $attached.Length; $i++) { "{0}, {1}" -f $bus[$i], $(if ($attached[$i] -eq '1') { "Yes" } else { "No" }) }) -join "`n") }
+    return (& pwsh -NoProfile -File $launcher config 2>&1 6>&1 | Out-String)
+}
+$out = Set-Cards "smi-cable-3" "100" "110"
+Check ((Get-Profile "qe-gl-262k") -match 'CUDA_VISIBLE_DEVICES=1"' -and (Get-Profile "qe-gl-2c-262k") -match 'CUDA_VISIBLE_DEVICES=1,2"') "3 cards, desktop on GPU 0, a cable in GPU 1: 1 card on GPU 1, 2 cards on 1,2"
+$out = Set-Cards "smi-cable-2" "10" "11"
+Check ((Get-Profile "qe-gl-262k") -match 'CUDA_VISIBLE_DEVICES=1"' -and (Get-Profile "qe-gl-2c-262k") -eq "") "2 cards, desktop on GPU 0, a cable in GPU 1: 1 card on GPU 1, no 2-card profile"
+$out = Set-Cards "smi-one" "1" "1"
+Check ((Get-Profile "qe-gl-262k") -match 'CUDA_VISIBLE_DEVICES=0"' -and $out -match "every card drives a display: using it anyway") "one card with its monitor: used, with the note"
+$out = Set-Cards "smi-one-asleep" "0" "1"
+Check ((Get-Profile "qe-gl-262k") -match 'CUDA_VISIBLE_DEVICES=0"' -and $out -match "every card drives a display: using it anyway") "one card, its monitor asleep: the same"
+$out = Set-Cards "smi-one-bare" "0" "0"
+Check ((Get-Profile "qe-gl-262k") -match 'CUDA_VISIBLE_DEVICES=0"' -and $out -notmatch "every card drives a display") "one card without a cable (a laptop): used, no note"
+$out = Set-Cards "smi-old" "10" ""
+Check ((Get-Profile "qe-gl-262k") -match 'CUDA_VISIBLE_DEVICES=1"') "a driver without the field, desktop on GPU 0: 1 card on GPU 1"
+Remove-Item Env:QE_NVIDIA_SMI
+
+Write-Host "== launcher: every profile's server log lies beside llama-swap's (a user name with a space and letters outside ASCII)"
+$oldData = $env:LOCALAPPDATA
+$env:LOCALAPPDATA = Join-Path $Work ("U" + [char]0x017C + "ytkownik " + [char]0x0141 + "ukasz")
+$env:QE_NVIDIA_SMI = Join-Path (Join-Path $Work "smi-4x") $(if ($onWin) { "nvidia-smi.cmd" } else { "nvidia-smi" })
+$inst = Join-Path $Work "inst"   # a copy of the launcher: a stand-in llama-swap beside it
+New-Item -ItemType Directory -Force -Path (Join-Path $inst "llama-swap") | Out-Null
+Copy-Item -LiteralPath (Split-Path $launcher) -Destination (Join-Path $inst "launcher") -Recurse
+$launcher2 = Join-Path $inst "launcher/qengine.ps1"
+& pwsh -NoProfile -File $launcher2 config -AllowDisplayCard -Listen "127.0.0.1:19294" -Quiet | Out-Null
+$logs = Join-Path $env:LOCALAPPDATA "QEngine/logs"
+$text = [IO.File]::ReadAllText((Join-Path $env:LOCALAPPDATA "QEngine/config.yaml"))
+$names = @([regex]::Matches($text, '(?m)^  (qe-\S+):\r?$') | ForEach-Object { $_.Groups[1].Value })
+$bad = @($names | Where-Object { $text -notmatch ('(?m)^      - "QE_LOG_FILE=' + [regex]::Escape(($logs -replace '\\', '/') + "/$_.log") + '"\r?$') })
+Check ($names.Count -eq 16 -and $bad.Count -eq 0) ("QE_LOG_FILE=<data folder>/logs/<profile>.log in {0} of {1} profiles" -f ($names.Count - $bad.Count), $names.Count)
+Check (([regex]::Matches($text, '(?m)^      - "QE_LOG_MB=16"\r?$')).Count -eq 16) "QE_LOG_MB=16 in every profile"
+
+Write-Host "== launcher: the llama-swap logs of the last three runs stay"
+$tok = $null; $err = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $launcher).Path, [ref]$tok, [ref]$err)
+$fn = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq "Move-OldLogs" }, $true)
+Check ($null -ne $fn) "Move-OldLogs is defined"
+function Read-Log([string]$p) { if (Test-Path -LiteralPath $p) { return ([IO.File]::ReadAllText($p)).Trim() } else { return "-" } }
+if ($fn) {
+    . ([scriptblock]::Create($fn.Extent.Text))
+    $ld = Join-Path $Work "old [logs]"
+    New-Item -ItemType Directory -Force -Path $ld | Out-Null
+    $a = Join-Path $ld "llama-swap.log"
+    Move-OldLogs @($a, "$a.err")
+    Check (@(Get-ChildItem -LiteralPath $ld).Count -eq 0) "no log yet: nothing happens"
+    foreach ($i in 1..5) {
+        [IO.File]::WriteAllText($a, "run $i"); if ($i -ne 4) { [IO.File]::WriteAllText("$a.err", "err $i") }
+        Move-OldLogs @($a, "$a.err")
+    }
+    $got = @(1..4 | ForEach-Object { Read-Log "$a.$_" }) + @(1..4 | ForEach-Object { Read-Log "$a.err.$_" }) -join ","
+    Check ($got -eq "run 5,run 4,run 3,-,err 5,-,err 3,-") "five runs, three kept, out and err of a run under the same number: $got"
+    if ($onWin) {   # a reader that does not let go of the file (the panel): copied instead of moved
+        [IO.File]::WriteAllText($a, "run 6")
+        $h = [IO.File]::Open($a, "Open", "Read", "ReadWrite")
+        try { Move-OldLogs @($a, "$a.err") } finally { $h.Close() }
+        Check ((Read-Log "$a.1") -eq "run 6") "a log that is being read is kept too"
+    }
+}
+if (-not $onWin) {   # the start itself, with a llama-swap that says something and ends (Windows needs a real .exe)
+    $exe = Join-Path $inst "llama-swap/llama-swap.exe"
+    $env:QE_COMMIT_FREE_GB = "500"
+    foreach ($i in 1..3) {
+        [IO.File]::WriteAllText($exe, "#!/bin/sh`necho out $i`necho err $i >&2`nexit 1`n")
+        & chmod +x $exe
+        $out = (& pwsh -NoProfile -File $launcher2 start 2>&1 6>&1 | Out-String)
+    }
+    $l = Join-Path $logs "llama-swap.log"
+    $got = (Read-Log $l), (Read-Log "$l.1"), (Read-Log "$l.2"), (Read-Log "$l.err"), (Read-Log "$l.err.1"), (Read-Log "$l.err.2") -join ","
+    Check ($out -match "llama-swap exited" -and $got -eq "out 3,out 2,out 1,err 3,err 2,err 1") "three starts: $got"
+    Remove-Item Env:QE_COMMIT_FREE_GB
+}
+$user = Join-Path $env:LOCALAPPDATA "QEngine/config.user.yaml"
+[IO.File]::WriteAllText($user, "models: {}`n")
+$out = (& pwsh -NoProfile -File $launcher2 start 2>&1 6>&1 | Out-String)
+Check ((Read-Log $user) -eq "models: {}") "config.user.yaml stays as it is"
+$out = (& pwsh -NoProfile -File $launcher2 status 2>&1 6>&1 | Out-String)
+Check ($out -match "logs: .*QEngine.logs" -and $out -match "<profile>\.log") "qengine status names the logs"
+Remove-Item Env:QE_NVIDIA_SMI
+$env:LOCALAPPDATA = $oldData
 
 Write-Host "== launcher: RAM warning with 1.5 GB of slack"
 $tok = $null; $err = $null
@@ -150,6 +262,24 @@ if ($fn) {
         $w = Get-RamWarning $r.ram
         $ok = if ($r.want) { $w.StartsWith($r.want + " GB of RAM") } else { $w -eq "" }
         Check $ok ("RAM {0} GB -> {1}" -f $r.ram, $(if ($w) { $w } else { "no warning" }))
+    }
+}
+
+Write-Host "== launcher: how much commit is left (the engine's rule: tests/win_commit_unit.cpp)"
+foreach ($name in "Test-PagefileManaged", "Get-PagefileGrowthGB") {
+    $fn = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -eq $name }, $true)
+    Check ($null -ne $fn) "$name is defined"
+    if ($fn) { . ([scriptblock]::Create($fn.Extent.Text)) }
+}
+foreach ($line in Get-Content -LiteralPath (Join-Path $here "../../../tests/win_commit_cases.txt")) {
+    $f = @($line.Trim() -split '\s+')
+    if ($f[0] -eq "left" -and $f[8] -eq "-") {   # (a job's limit is the engine's alone: the launcher is not in the server's job)
+        $v = @($f[2], $f[3], $f[5], $f[6], $f[7], $f[9] | ForEach-Object { [double]::Parse($_, [Globalization.CultureInfo]::InvariantCulture) })
+        $left = $v[1] + $(if ($f[4] -eq "managed") { Get-PagefileGrowthGB $v[0] $v[2] $v[3] $v[4] } else { 0 })
+        Check ([math]::Abs($left - $v[5]) -lt 1e-6) ("{0}: {1} GB (want {2})" -f $f[1], $left, $f[9])
+    } elseif ($f[0] -eq "managed") {
+        $list = ($line.Trim() -split '\s+', 4)[3] -split ';'
+        Check ((Test-PagefileManaged $list $f[1]) -eq ($f[2] -eq "yes")) ("pagefile of {0} managed: {1} ({2})" -f $f[1], $f[2], ($list -join "; "))
     }
 }
 

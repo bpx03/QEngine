@@ -4,6 +4,7 @@ import array
 import asyncio
 import collections
 import contextlib
+import contextvars
 import faulthandler
 import hashlib
 import json
@@ -28,7 +29,7 @@ from core.runtime import (LOOP_PROF, LoopProf, STEP_PROF, _NoProf, _pc, diag, ha
 from core.detok import Detok
 from core.scheduler import AHEAD_NEAR, Admission, Ids, QaSplit, ReadRate, id_array
 from core.turns import WS, canon_turn, same_reply, turn_key
-from engine import Engine, EngineRefused, ImagesFailed, SequenceFault, StartRefused
+from engine import Engine, EngineRefused, ImagesDue, ImagesFailed, SequenceFault, StartRefused
 import engine_stats
 from features import loop_guard, tool_choice
 from features.grammar import Grammars
@@ -74,6 +75,8 @@ PROMPTS_KEPT = 24  # prompts kept whole (Generator.encode): the next turn of a c
 SEG_BYTES = 256 << 20  # chat segments kept (Generator.encode), text and ids: ten agents of 400K tokens are about 35 MB
 QUIET_S = read_ahead.IDLE_S  # 10 seconds without a request after which work behind the start may go on (Generator.quiet: the weights for images)
 LONG_TEXT = 16384  # characters of new text from which it is tokenized without seg_lock (Generator.read_ahead): about 5 ms
+LONG_THREADS = 8  # threads that tokenize the long texts of requests with images (Generator.read_ahead)
+LONG_POOL = contextvars.ContextVar("long_pool", default=None)  # their pool, in the thread of such a request
 KEPT_BYTES = 384 << 20  # prompts kept whole: text and ids (a list costs 8 bytes a token, its numbers up to 28, the array 4)
 
 
@@ -165,6 +168,7 @@ def lcp_len(a, b):
 
 # generated ids of recent assistant turns (Generator.remember_turn): 8M tokens = 32 MB
 GEN_TURNS_TOKENS = int(os.environ.get("QE_GEN_TURNS_TOKENS", 8_000_000))
+REPLY_TOKENS = 200  # what a kept reply (class Reply) takes beside its tokens, in tokens of 4 bytes: 850 bytes, of a short one more than its tokens
 REPLIES_KEPT = 16  # replies kept to one and the same prompt (Generator.replies): agents that start alike, a repeated request. Those that
 # went back into a prompt stay beyond it, up to four times as many: a conversation goes on behind each
 
@@ -201,6 +205,10 @@ class Generator:
             self.tmpl = pf.template(prof) or Template(args.template, pf)
         self.history = history.History() if history.KEEP else None  # the messages of the latest requests, with what was made of them
         self.readers = ThreadPoolExecutor(2, thread_name_prefix="prompt")  # prompt_async; more of them would only wait for the GIL
+        # Requests with images wait and decode in asyncio's pool of up to 32 threads. A thread that has tokenized a long text keeps up to 170 MB of it
+        # (glibc: an arena a thread; 500K tokens), so that part is done in a few threads of its own: +11.0 -> +6.0 GB behind 32 such requests at once. Nobody waits for memory or a
+        # download in those. (Fewer arenas for all threads, M_ARENA_MAX=4: 2.8 GB, but eight long texts took four times as long, and the scheduler's own allocations 26 times)
+        self.long_texts = ThreadPoolExecutor(LONG_THREADS, thread_name_prefix="tokens")
         # encode(): the prompt is tokenized segment by segment at this atomic special token
         self.seg_cut, self.seg_opens = prof.defaults.get("seg_cut"), prof.defaults.get("seg_opens")
         self.seg_mark = "<｜User｜>" if prof.defaults.get("renderer") == "dsv4" else prof.defaults.get("seg_mark", "<|im_start|>")
@@ -275,6 +283,7 @@ class Generator:
                 os.environ["DSV4_IMAGES"] = self.vision.path
             elif hasattr(self.vision, "most_bytes") and self.vision.cuda:  # Mistral 5 on four small cards keeps this free (state.cuh)
                 os.environ["M5_VISION_ROOM"] = f"{self.vision.dev.index or 0}:{self.vision.room_bytes()}"
+            self.vision.few_threads()
             floor_s = (f", floor {self.vision.min_pixels / 1e6:.2f} MPix"
                        if floor.get("min_pixels") is not None else "")
             print(f"vision encoder on {dev} in {time.time() - t0:.1f}s "
@@ -682,8 +691,11 @@ class Generator:
         if self.vision is not None and any(isinstance(m.get("content"), list) and
                                            any(isinstance(p, dict) and p.get("type") in ("image", "video") for p in m["content"])
                                            for m in messages):
+            def prompt():  # (to_thread takes the context along, a copy: what is set here stays here)
+                LONG_POOL.set(getattr(self, "long_texts", None))
+                return self.prompt(messages, *a, **k)
             if req is None:
-                return await asyncio.to_thread(self.prompt, messages, *a, **k)
+                return await asyncio.to_thread(prompt)
             # [gl15-video-cards] a client that leaves while its video is decoded (minutes for a long one): the thread sees it between two frames (features/video.py)
             from features import video
             left = threading.Event()
@@ -702,7 +714,7 @@ class Generator:
                     return
             token, only, w = video.LEFT.set(left), video.COUNTS.set(counts), asyncio.ensure_future(watch())
             try:
-                return await asyncio.to_thread(self.prompt, messages, *a, **k)  # (to_thread takes the context along)
+                return await asyncio.to_thread(prompt)
             finally:
                 self.decoding.discard(left)
                 video.LEFT.reset(token)
@@ -1181,11 +1193,16 @@ class Generator:
             new = [s for s in new if not s.startswith("<|im_start|>assistant") or turn_key(mk.restore(s) if mk is not None and SENT in s else s) not in self.gen_turns]
         if sum(map(len, new)) < LONG_TEXT:
             return
-        self.seg_lock.release()
-        try:
+
+        def tokens():
             text = [s for s in new if mk is None or SENT not in s]
             made = {s: array.array("i", e.ids) for s, e in zip(text, self.tok.encode_batch_fast(text, add_special_tokens=False))}
             made.update((s, array.array("i", mk.encode_segment(s))) for s in new if s not in made)
+            return made
+        pool = LONG_POOL.get()  # (a request with images)
+        self.seg_lock.release()
+        try:
+            made = pool.submit(tokens).result() if pool is not None else tokens()
         finally:
             self.seg_lock.acquire()
         for s, t in made.items():
@@ -1323,14 +1340,14 @@ class Generator:
                 made = self.replies.setdefault(at, [])
                 made.append(Reply(array.array("i", out)))
                 self.replies.move_to_end(at)
-                self.gen_turn_tokens += len(out)
+                self.gen_turn_tokens += len(out) + REPLY_TOKENS
                 while len(made) > REPLIES_KEPT:  # the oldest that never came back; no such one: the oldest of far too many
                     i = next((i for i, r in enumerate(made[:-1]) if not r.after), None if len(made) <= 4 * REPLIES_KEPT else 0)
                     if i is None:
                         break
-                    self.gen_turn_tokens -= len(made.pop(i).ids)
+                    self.gen_turn_tokens -= len(made.pop(i).ids) + REPLY_TOKENS
                 while self.gen_turn_tokens > GEN_TURNS_TOKENS and len(self.replies) > 1:
-                    self.gen_turn_tokens -= sum(len(r.ids) for r in self.replies.popitem(last=False)[1])
+                    self.gen_turn_tokens -= sum(len(r.ids) + REPLY_TOKENS for r in self.replies.popitem(last=False)[1])
             return
         if self.im_start not in prompt[-16:]:
             return
@@ -1454,6 +1471,33 @@ class Generator:
         if q:
             print(f"shutdown: {len(q)} queued requests ended", flush=True)
 
+    def bring_images(self, job):
+        """[gl15-img-again] In the request's own thread: its prompt was going to reuse the K/V of images that are neither decoded nor in the engine, and at its start
+        that K/V was not there. They are decoded now, and it goes back into the queue, with the time it has waited so far"""
+        from features import video
+        t0, left = time.time(), video.Left(job.cancelled)
+        self.decoding.add(left)
+        if self.stopping:
+            self.end_decoding()
+        token = video.LEFT.set(left)
+        try:
+            job.ids.mm[0].bring()
+            print(f"{job.ids.img[0]} image(s) needed again, decoded in {time.time() - t0:.2f}s", flush=True)
+        except Exception as ex:
+            job.fail(Cancelled("cancelled while its images were decoded") if job.cancelled() else ImagesFailed(f"image input: {ex}"))
+            return
+        finally:
+            self.decoding.discard(left)
+            video.LEFT.reset(token)
+        with self.cv:
+            if not self.stopping:
+                job.due, job.est = False, None
+                job.done.clear()
+                self.queue.append(job)
+                self.cv.notify()
+                return
+        job.fail(SequenceFault("server is shutting down"))
+
     def run(self, ids, p, on_text, cancelled, affinity=0):
         """Blocking generation; calls on_text(str) for new text. Returns stats dict."""
         if self.stopping:
@@ -1468,6 +1512,9 @@ class Generator:
             self.queue.append(job)
             self.cv.notify()
         job.done.wait()
+        while job.due and not job.finished:
+            self.bring_images(job)
+            job.done.wait()
         if job.error:
             raise job.error
         if getattr(job, "shut", False):
@@ -1848,7 +1895,7 @@ class Generator:
                                  admit.est > adm.join_cap()):  # a cut-in on the long prompt in progress (once per request)
                             if not any(j is not long_ for j in prefills):
                                 long_.round_tok = 0  # a new cut-in round
-                            long_.round_tok += admit.est
+                            long_.round_tok += adm.cut_tokens(admit)
                             long_.cut_at = max(0, e.prefill_pos(long_.slot))
                             print(f"[sched] {admit.est} tokens to prefill cut in on {len(long_.ids)} at {long_.cut_at}",
                                   flush=True)
@@ -1869,6 +1916,10 @@ class Generator:
                     self.cur_slot = -1
                     tr("begin_start", tb, len(admit.ids), 0, admit)
                     prefills.append(admit)
+                except ImagesDue:  # [gl15-img-again] back in the queue when its thread has decoded them (bring_images)
+                    self.cur_slot, self.starting = -1, None
+                    admit.slot, admit.due = -1, True
+                    admit.done.set()
                 except Exception as ex:
                     # a prompt refused after the engine's checks of its input may have switched the engine's current
                     # slot: the next single-sequence step must resume its own slot first

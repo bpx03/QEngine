@@ -63,6 +63,7 @@ __device__ __forceinline__ float block_max(float v, float* sh) {
 #include "kernels/exchange.cuh"
 #include "kernels/kv_stream.cuh"
 #include "kernels/attention_indexer.cuh"
+#include "kernels/attention_indexer_live.cuh"
 #include "kernels/exchange_h16.cuh"
 #include "kernels/attention_qsa_prefill.cuh"
 #include "kernels/attention_qsa_dec.cuh"

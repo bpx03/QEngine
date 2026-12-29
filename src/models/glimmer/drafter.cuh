@@ -61,7 +61,7 @@ void Engine::Impl::load_drafter(Card& c, Packer& pk) {
         const std::string s = "candidate_selector.";
         d.selh = pk.int8(st.get(s + "hidden_projection.weight"));
         d.books = {host_copy<bf16>(st.get(s + "predecessor_codebook")), host_copy<bf16>(st.get(s + "successor_codebook"))};
-        d.hp = dev_alloc<bf16>(R * D_RANK), d.out = pin_alloc<Choices>(cfg.slots + D_BLOCKS);
+        d.hp = dev_alloc<bf16>(R * D_RANK), d.out = pin_alloc<Choices>(cfg.slots + blocks);
     }
     uint64_t mark = 0, at = 0;
     for (const char* t : MARK_TENSORS) { const TensorInfo& i = st.get(t); mark = mark_add(mark, at, i.data, i.nbytes); }
@@ -311,7 +311,7 @@ void Engine::Impl::draft(const std::vector<Block>& bl, int first, int B) {
         for (int i = 1; i < B; i++) ids.push_back(MASK_TOKEN);
     }
     const int N = (int)br.size();
-    if (N > D_BLOCKS || N * B > D_ROWS) throw std::runtime_error("draft: too many blocks");
+    if (N > blocks || N * B > D_ROWS) throw std::runtime_error("draft: too many blocks");
     context_rows(x);
     if (!N) return;
     for (int i = 0; i < N; i++) c.d.out[first + i].places = B - 1;   // the rest of it is the card's to write
@@ -327,9 +327,10 @@ void Engine::Impl::draft_blocks(Card& c, std::vector<AttRun> br, const std::vect
     for (int i = 0; i < N; i++) br[i].win = (uint64_t)c.slots[slot[i]].drt;
     // their tables have a place and a layout of their own: the pass is a graph
     char* th = next_tables(c);
-    const StepTables H = tables(th, 64, segs_of(64, most_sms)), D = tables(c.block_tables, 64, segs_of(64, most_sms));
+    const int bound = pass_table(N);
+    const StepTables H = tables(th, bound, segs_of(64, most_sms)), D = tables(c.block_tables, bound, segs_of(64, most_sms));
     const AttPlan p = att_plan(br, dims, c.sms, false, !cards, MAX_PARTS);
-    if (p.seg.size() > (size_t)H.segs || p.split.size() > (size_t)2 * 64) throw std::runtime_error("draft: plan larger than its table");
+    if (p.seg.size() > (size_t)H.segs || p.split.size() > (size_t)2 * bound) throw std::runtime_error("draft: plan larger than its table");
     memcpy(H.off[0], p.off.data(), p.off.size() * sizeof(int)), memcpy(H.seg[0], p.seg.data(), p.seg.size() * sizeof(AttSeg)), memcpy(H.split[0], p.split.data(), p.split.size() * sizeof(AttSplit));
     const auto bt = att_tokens(br, dims, [](int, int, int) { return 0u; });
     memcpy(H.tok, bt.data(), bt.size() * sizeof(AttTok)), memcpy(H.ids, ids.data(), T * sizeof(int));

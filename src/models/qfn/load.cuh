@@ -1372,7 +1372,7 @@ void Worker::test_hog(long long keep_mb) {
 size_t Worker::free_bytes() const {
     CUDA_CHECK(cudaSetDevice(dev_));
     size_t f, t;
-    CUDA_CHECK(cudaMemGetInfo(&f, &t));
+    CUDA_CHECK(qe_mem_info(&f, &t));
     return f;
 }
 

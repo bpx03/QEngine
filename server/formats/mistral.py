@@ -605,6 +605,7 @@ class MistralFormat(ChatFormat):
     CALL_TOKEN = "[TOOL_CALLS]"
     CALL_ENDS = ()      # (stop strings match content only)
     REPLY_TAGS = (*TAGS, "</s>")
+    TURN_END = "</s>"
     VERBATIM = True     # the history is rendered as sent: the reply goes out as generated
     SIDE_EFFORT = True  # QE_SIDE_EFFORT applies (core/request.py)
 
@@ -675,6 +676,9 @@ class MistralFormat(ChatFormat):
                     s = s[:h[1]] + "{}"
             out.append(CALL + s)
         return "".join(out)
+
+    def unread(self, text):
+        return bool(text) and not self.parse_calls(self.mend(text, None), None)  # (no tools: none is emptied)
 
     def parse_calls(self, text, tools, ended=False):
         return [c for c in map(read_call, _segments(text)) if c is not None]

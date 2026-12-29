@@ -31,12 +31,21 @@ def cuda_failure(ex):
     return isinstance(ex, RuntimeError) and ("CUDA" in m or "CUBLAS" in m or "cuDNN" in m)
 
 
+CPU_THREADS = 4  # of PyTorch, for each thread that calls it: rows checked and joined on the host
+
+
 class VisionEncoder:
     # [i127-vision-oom] (class defaults: also for encoders built without __init__, the CPU tests)
     ondemand = False
     reclaim = None  # callable(bytes): the server's VRAM lending hook, used to recover from a device failure (both modes)
     broken_at = None  # time of the last failed recovery: the encoder is unavailable until a retry succeeds
     retry_s = 60.0  # QE_VISION_RETRY_S: a broken encoder is tried again at most this often (a request or the /health probe)
+
+    def few_threads(self):
+        """PyTorch starts a team as large as the cores for each worker thread that joins an image's rows, and keeps it: 769 threads. For an encoder on a card four
+        do that work as fast (one thread: 23 ms more for a large image); one on the CPU needs them all"""
+        if self.dev.type != "cpu":
+            torch.set_num_threads(min(CPU_THREADS, torch.get_num_threads()))
 
     def __init__(self, model_dir, device="cuda:0", max_pixels=4 * 1024 * 1024, res32=None, min_pixels=None):
         cfg = json.load(open(os.path.join(model_dir, "config.json")))

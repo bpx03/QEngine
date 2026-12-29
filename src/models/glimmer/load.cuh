@@ -111,6 +111,7 @@ static float* norm_weight(const SafeTensors& st, const std::string& n, int size,
     return d;
 }
 template <class T> static T* host_copy(const TensorInfo& t) { char* p = pin_alloc<char>(t.nbytes); memcpy(p, t.data, t.nbytes); return reinterpret_cast<T*>(p); }
+template <class T> static T* dev_copy(const TensorInfo& t) { char* p = dev_alloc<char>(t.nbytes); GL_CK(cudaMemcpy(p, t.data, t.nbytes, cudaMemcpyHostToDevice)); return reinterpret_cast<T*>(p); }
 
 // The constants the kernels are built with against the checkpoint's config.json: another model of the same shapes would run, and be wrong
 static void check_config(const std::string& file) {
@@ -158,7 +159,8 @@ void Engine::Impl::load(Card& c) {
     c.final_norm = norm_weight(st, P + "norm.weight", HID, 0.f);
     // the embedding stays in host memory: a step reads 3.4 KB per row of it
     int4_module(st, P + "embed_tokens", VOCAB, HID);
-    if (!c.rank) c.emb = {host_copy<uint8_t>(st.get(P + "embed_tokens.weight_packed")), host_copy<__half>(st.get(P + "embed_tokens.weight_scale")), host_copy<__half>(st.get(P + "embed_tokens.weight_offset")), nullptr, true};
+    if (embed_on_cards(ng)) c.emb = {dev_copy<uint8_t>(st.get(P + "embed_tokens.weight_packed")), dev_copy<__half>(st.get(P + "embed_tokens.weight_scale")), dev_copy<__half>(st.get(P + "embed_tokens.weight_offset")), nullptr, true};
+    else if (!c.rank) c.emb = {host_copy<uint8_t>(st.get(P + "embed_tokens.weight_packed")), host_copy<__half>(st.get(P + "embed_tokens.weight_scale")), host_copy<__half>(st.get(P + "embed_tokens.weight_offset")), nullptr, true};
     if (!c.rank) slabs = pin_alloc<const void* const*>(1), *slabs = nullptr, c.emb.slabs = slabs;
     const size_t target = pk.total;
     load_drafter(c, pk);

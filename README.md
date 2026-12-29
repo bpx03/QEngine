@@ -32,7 +32,8 @@ QEngine runs large language models on your own NVIDIA cards (RTX 3000, 4000 and 
 - **Three 24 GB cards:** [DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md) (also on [two](docs/models/deepseek-v4.1-flash.md#two-cards), experimental), [GLM-5.3-Flash](docs/models/glm-5.3-flash.md)
   and [gpt-oss-120B](docs/models/gpt-oss-120b.md)
 
-Speeds, memory and download sizes are under [Supported models](#supported-models).
+Speeds, memory and download sizes are under [Supported models](#supported-models), measured quality under [How close to the
+original](#how-close-to-the-original).
 
 **What you get:**
 
@@ -46,7 +47,7 @@ Speeds, memory and download sizes are under [Supported models](#supported-models
 - **Image input** on six models, **video input** on one (Muse Glimmer 1.5) and **steering vectors** on seven
 - **Windows installer** with a chat page and model downloads
 
-The [feature matrix](docs/features.md) lists what each model supports. The current release is 2.7.1
+The [feature matrix](docs/features.md) lists what each model supports. The current release is 2.7.2
 ([release notes](https://github.com/bpx03/QEngine/releases)).
 
 ## Quick start
@@ -64,7 +65,7 @@ Requirements:
 ### Windows
 
 1. Download and run the
-   [installer](https://github.com/bpx03/QEngine/releases/download/v2.7.1/QEngine-2.7.1-win-x64-setup.exe). It is not
+   [installer](https://github.com/bpx03/QEngine/releases/download/v2.7.2/QEngine-2.7.2-win-x64-setup.exe). It is not
    signed. If Windows shows a warning, select "More info", then "Run anyway".
 2. Open QEngine from the desktop and download the recommended model on the Models page.
 3. Open the Chat page and send a message. The first reply takes longer, because the model has to load.
@@ -162,12 +163,13 @@ QEngine/server/run.sh 8080 --model "$PWD/models/Qwen4-35B-A3B-KF4-DenseINT8-QEng
 | [gpt-oss-120B](docs/models/gpt-oss-120b.md) | 3 × 24 GB, RTX 3000 (4000 untested) | 65 GB | 301 / 301 |
 | [GLM-5.3-Flash](docs/models/glm-5.3-flash.md) | 3 × 24 GB, 192 GB RAM | 186 GB | 110 / 92 |
 | [DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md) | 3 × 24 GB, or [2](docs/models/deepseek-v4.1-flash.md#two-cards), experimental; 170 GB free RAM; RTX 5000 only run by users | 344 GB | 96 / 123 |
-| [Mistral 5 Nano](docs/models/mistral-5-nano.md) | 3 × 24 GB, or [2](docs/models/mistral-5-nano.md#two-cards) × 24 GB, or [1](docs/models/mistral-5-nano.md#one-card) × 24 GB with 64 GB RAM (Linux), or, experimental, [4](docs/models/mistral-5-nano.md#four-cards) × 16 GB; RTX 5000 only run by users (3 and 4 cards), RTX 4000 untested | 59 GB | 535 / 671 (2 cards: 333 / 379, 1 card: 151 / 151) |
+| [Mistral 5 Nano](docs/models/mistral-5-nano.md) | 3 × 24 GB, or [2](docs/models/mistral-5-nano.md#two-cards) × 24 GB with 48 GB RAM, or [1](docs/models/mistral-5-nano.md#one-card) × 24 GB with 64 GB RAM (Linux), or, experimental, [4](docs/models/mistral-5-nano.md#four-cards) × 16 GB; RTX 5000 only run by users (3 and 4 cards), RTX 4000 untested | 59 GB | 535 / 671 (2 cards: 381 / 458, 1 card: 151 / 151) |
 
 Decode speed of a single conversation, measured on RTX 3090 cards: one card for the first three models, three cards
 for the others. See [Benchmarks](docs/benchmarks.md) for prompt speed, quality and method.
 
-The rows of Mistral 5 Nano and Muse Glimmer 1.5 are from December 24, 2026 (2.7). On Mistral 5 Nano a short message in a
+The rows of Mistral 5 Nano and Muse Glimmer 1.5 are from December 24, 2026 (2.7.0), except for Mistral 5 Nano on two cards: that is 2.7.2
+(development build, December 29, 2026) with three texts of each kind, not the club-3090 benchmark of the other numbers. On Mistral 5 Nano a short message in a
 conversation of 200,000 tokens gets its first token after 0.07 seconds (3 cards; [more numbers](docs/models/mistral-5-nano.md#long-conversations)).
 
 Each model page has the download command, the limits and the settings of that model. Windows supports Qwen4-35B-A3B,
@@ -175,6 +177,26 @@ Qwen3.8-27B, Qwen3.8-Flash-Next, Mistral 5 Nano (two cards or more) and, as an e
 
 Results from other hardware are collected in
 [Discussions](https://github.com/bpx03/QEngine/discussions/categories/benchmarks). Contributions are welcome.
+
+### How close to the original
+
+I compare next-token probabilities with a reference computation of the model. KLD is the mean difference (0 = the same
+probabilities), "same top token" is how often both find the same token most likely. The texts and references differ, so the rows do
+not compare the models with each other.
+
+| Model | KLD | Same top token | Measured on | Reference |
+|---|---:|---:|---|---|
+| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md#checkpoints), recommended checkpoint | 0.072 | 90.0 % | 10 texts | BF16 model |
+| [Inkling-2-Mini](docs/models/inkling-2-mini.md#benchmarks) | 0.00539 | 97.6 % | 25K tokens | the model in fp32 |
+| [Muse Glimmer 1.5](docs/models/muse-glimmer-1.5.md#how-it-runs) | 0.036 | 93.4 % | 864 places in 9 texts | Meta's INT4 model, not the BF16 original |
+| [Qwen3.8-27B](docs/benchmarks.md#headline-numbers), INT4 | 0.0154 | 95.3 % | 320 places | BF16 model |
+| [Qwen3.8-Flash-Next](docs/benchmarks.md#quality) | 0.114 | 89.6 % | 32,359 places in 21 texts | BF16 model |
+| [gpt-oss-120B](docs/models/gpt-oss-120b.md#benchmarks) | 0.118 | 86.9 % | 11 items | the model in fp32 |
+| [GLM-5.3-Flash](docs/models/glm-5.3-flash.md#benchmarks) | 0.45 / 0.54 / 0.77 | 79.4 / 74.6 / 69.0 % | 3 prompts, one value each | official FP8 model |
+| [DeepSeek-V4.1-Flash](docs/models/deepseek-v4.1-flash.md#quality), only its quantized experts, computed outside the engine | 0.058 / 0.150 / 0.104 | 94.4 / 91.3 / 86.4 % | model replies (2,130 places) / WikiText-2 (6,138) / a long book text (3,071) | original weights |
+| [Mistral 5 Nano](docs/models/mistral-5-nano.md#how-it-runs), 3 cards | 0.0056 | 97.0 % | 768 places in 8 kinds of text | published weights in fp32 |
+
+Dates, builds and the results of the club-3090 8-pack (150 tasks) are under [Benchmarks](docs/benchmarks.md#quality).
 
 ## Configuration
 
@@ -271,7 +293,7 @@ See [Clients](docs/clients.md) for model names and for switching models with lla
 
 ### Monitoring
 
-The dashboard at `http://127.0.0.1:9393` shows speed, conversations and GPU use. Prometheus metrics are available at
+The dashboard at `http://127.0.0.1:9393` shows speed, conversations and GPU use; point at its chart to read the values of a second. Prometheus metrics are available at
 `/metrics` on the same port.
 
 ### Access from other computers
@@ -314,7 +336,7 @@ Muse Glimmer 1.5 also reads videos, without their sound: see [how to send one](d
 | Qwen3.8-Flash-Next | 2 or 3 × 24 GB and `FLASH_KV=ram` |
 | Muse Glimmer 1.5 | 1 × 24 GB |
 | DeepSeek-V4.1-Flash | 3 × 24 GB |
-| Mistral 5 Nano | 3 × 24 GB: about 750K with a desktop on one card, about 1.04M without, the full 1,048,576 with `M5_KV=ram`; 2 × 24 GB: 974,848; 1 × 24 GB: about 1,007,616 |
+| Mistral 5 Nano | 3 × 24 GB: about 750K with a desktop on one card, about 1.04M without, the full 1,048,576 with `M5_KV=ram`; 2 × 24 GB: 1,048,576; 1 × 24 GB: about 1,007,616 |
 
 The two Qwen3.8 models are extended beyond their trained length, which can lower quality on short prompts as well. For
 long documents with these models, start a separate server. See
@@ -408,13 +430,19 @@ I build QEngine on one home machine, but not alone. These people wrote code that
   </tr>
   <tr>
     <td align="center" valign="top" width="25%"><a href="https://github.com/wannagoxuf"><img src="https://github.com/wannagoxuf.png?size=144" width="72" height="72" alt="wannagoxuf" title="wannagoxuf"></a><br><a href="https://github.com/wannagoxuf"><b>wannagoxuf</b></a><br><sub>DeepSeek-V4.1-Flash on two cards (<a href="https://github.com/bpx03/QEngine/pull/172">#172</a>)</sub></td>
-    <td align="center" valign="top" width="25%"><a href="https://github.com/auggiesoft"><img src="https://github.com/auggiesoft.png?size=144" width="72" height="72" alt="auggiesoft" title="auggiesoft"></a><br><a href="https://github.com/auggiesoft"><b>auggiesoft</b></a><br><sub>long conversations stay in the archive (<a href="https://github.com/bpx03/QEngine/pull/167">#167</a>)</sub></td>
+    <td align="center" valign="top" width="25%"><a href="https://github.com/auggiesoft"><img src="https://github.com/auggiesoft.png?size=144" width="72" height="72" alt="auggiesoft" title="auggiesoft"></a><br><a href="https://github.com/auggiesoft"><b>auggiesoft</b></a><br><sub>long conversations stay in the archive (<a href="https://github.com/bpx03/QEngine/pull/167">#167</a>), experts that follow the text on two cards (<a href="https://github.com/bpx03/QEngine/pull/216">#216</a>)</sub></td>
     <td align="center" valign="top" width="25%"><a href="https://github.com/ben0112"><img src="https://github.com/ben0112.png?size=144" width="72" height="72" alt="ben0112" title="ben0112"></a><br><a href="https://github.com/ben0112"><b>ben0112</b></a><br><sub>DeepSeek's processor code for older Xeons (<a href="https://github.com/bpx03/QEngine/pull/168">#168</a>)</sub></td>
     <td align="center" valign="top" width="25%"><a href="https://github.com/s1arsky"><img src="https://github.com/s1arsky.png?size=144" width="72" height="72" alt="s1arsky" title="s1arsky"></a><br><a href="https://github.com/s1arsky"><b>s1arsky</b></a><br><sub>small screenshots enlarged before they are read (<a href="https://github.com/bpx03/QEngine/pull/144">#144</a>)</sub></td>
   </tr>
   <tr>
     <td align="center" valign="top" width="25%"><a href="https://github.com/tvhdc"><img src="https://github.com/tvhdc.png?size=144" width="72" height="72" alt="tvhdc" title="tvhdc"></a><br><a href="https://github.com/tvhdc"><b>tvhdc</b></a><br><sub>expert groups that the other cards map only when they read them (<a href="https://github.com/bpx03/QEngine/pull/97">#97</a>)</sub></td>
     <td align="center" valign="top" width="25%"><a href="https://github.com/hshamilt"><img src="https://github.com/hshamilt.png?size=144" width="72" height="72" alt="hshamilt" title="hshamilt"></a><br><a href="https://github.com/hshamilt"><b>hshamilt</b></a><br><sub>a larger K/V pool on one big card (<a href="https://github.com/bpx03/QEngine/pull/146">#146</a>)</sub></td>
+    <td align="center" valign="top" width="25%"><a href="https://github.com/pewu78"><img src="https://github.com/pewu78.png?size=144" width="72" height="72" alt="pewu78" title="pewu78"></a><br><a href="https://github.com/pewu78"><b>pewu78</b></a><br><sub>formulas (<a href="https://github.com/bpx03/QEngine/pull/221">#221</a>) and scrolling (<a href="https://github.com/bpx03/QEngine/pull/223">#223</a>) in the Windows panel's chat</sub></td>
+    <td align="center" valign="top" width="25%"><a href="https://github.com/lij768423-svg"><img src="https://github.com/lij768423-svg.png?size=144" width="72" height="72" alt="lij768423-svg" title="lij768423-svg"></a><br><a href="https://github.com/lij768423-svg"><b>lij768423-svg</b></a><br><sub>Muse Glimmer 1.5: several long documents side by side (<a href="https://github.com/bpx03/QEngine/issues/205">#205</a>), the drafter's last rows (<a href="https://github.com/bpx03/QEngine/pull/204">#204</a>)</sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="25%"><a href="https://github.com/masterjuggler"><img src="https://github.com/masterjuggler.png?size=144" width="72" height="72" alt="masterjuggler" title="masterjuggler"></a><br><a href="https://github.com/masterjuggler"><b>masterjuggler</b></a><br><sub>messages behind an old image that no longer wait (<a href="https://github.com/bpx03/QEngine/pull/225">#225</a>), broken tool calls of Mistral 5 Nano (<a href="https://github.com/bpx03/QEngine/pull/215">#215</a>)</sub></td>
+    <td align="center" valign="top" width="25%"><a href="https://github.com/NightKnight64"><img src="https://github.com/NightKnight64.png?size=144" width="72" height="72" alt="NightKnight64" title="NightKnight64"></a><br><a href="https://github.com/NightKnight64"><b>NightKnight64</b></a><br><sub>Mistral 5 Nano on one card on Windows (<a href="https://github.com/bpx03/QEngine/pull/220">#220</a>)</sub></td>
   </tr>
 </table>
 
@@ -442,11 +470,13 @@ And these people made it better with bug reports, ideas and tests, often on hard
 <a href="https://github.com/phuongncn"><img src="https://github.com/phuongncn.png?size=96" width="48" height="48" alt="phuongncn" title="phuongncn"></a>
 <a href="https://github.com/neilitalia"><img src="https://github.com/neilitalia.png?size=96" width="48" height="48" alt="neilitalia" title="neilitalia"></a>
 <a href="https://github.com/JanTren"><img src="https://github.com/JanTren.png?size=96" width="48" height="48" alt="JanTren" title="JanTren"></a>
-<a href="https://github.com/pewu78"><img src="https://github.com/pewu78.png?size=96" width="48" height="48" alt="pewu78" title="pewu78"></a>
 <a href="https://github.com/3dh-de"><img src="https://github.com/3dh-de.png?size=96" width="48" height="48" alt="3dh-de" title="3dh-de"></a>
 <a href="https://github.com/q8atnight"><img src="https://github.com/q8atnight.png?size=96" width="48" height="48" alt="q8atnight" title="q8atnight"></a>
 <a href="https://github.com/Vicovac"><img src="https://github.com/Vicovac.png?size=96" width="48" height="48" alt="Vicovac" title="Vicovac"></a>
 <a href="https://github.com/ppgsew"><img src="https://github.com/ppgsew.png?size=96" width="48" height="48" alt="ppgsew" title="ppgsew"></a>
+<a href="https://github.com/adamjen"><img src="https://github.com/adamjen.png?size=96" width="48" height="48" alt="adamjen" title="adamjen"></a>
+<a href="https://github.com/lbgos"><img src="https://github.com/lbgos.png?size=96" width="48" height="48" alt="lbgos" title="lbgos"></a>
+<a href="https://github.com/pajitosingh"><img src="https://github.com/pajitosingh.png?size=96" width="48" height="48" alt="pajitosingh" title="pajitosingh"></a>
 
 Thank you also to [club-3090](https://github.com/noonghunna/club-3090): around noonghunna's project a great community has grown,
 on GitHub and on Discord, and its benchmark and quality tests are part of my own release tests.

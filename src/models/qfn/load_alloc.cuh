@@ -1189,6 +1189,7 @@ void Worker::alloc_state() {
             CUDA_CHECK(cudaMemset(isdone_, 0, (size_t)MAXM * 4));
         }
     }
+    idx_live_init();  // [q4-idx-exact]
     {  // the local block keys in shared memory when they fit (3 cards at 262144: 87.5 KB), else in place of the scores
         int optin = 0;
         CUDA_CHECK(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev_));

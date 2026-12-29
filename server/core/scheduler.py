@@ -9,6 +9,7 @@ import time
 
 from engine import SequenceFault
 from features.steering import DEFAULT as STEER_DEFAULT
+from features.vision_input import IMG_TOKEN
 from qe_env import env_int
 
 
@@ -184,6 +185,12 @@ class Admission:
         # shared batches keep their own cut-in rules); an explicit --prefill-share-min applies to any such engine
         smin = getattr(a, "prefill_share_min", None)
         fam = getattr(getattr(gen, "profile", None), "family", None)
+        # [img-cutin] a request whose images are all in the caches cuts in like text: only where the profile has the key (every family
+        # with images), its value: the default. Flash-Next and Qwen4 compute such a prompt in a pass of its own when batch_order puts it
+        # first (reads_alone)
+        ci, own = getattr(a, "cutin_images", None), prof_d.get("cutin_images")
+        self.cutin_images = own is not None and bool(own if ci is None else ci)
+        self.alone_fam = self.multi and fam == "qwen38-flash-next"
         smax = getattr(a, "prefill_share", 0.5)
         if smin is None:
             smin = prof_d.get("prefill_share_min")
@@ -280,6 +287,28 @@ class Admission:
         # (cached behind its system part: several new subagents with one large system part are a burst)
         return any(len(j.ids) >= 4096 and 2 * j.est <= len(j.ids) and len(j.ids) - j.est > (getattr(j.ids, "hint", 0) or 0) + 64 for j in self.g.queue)
 
+    def img_waits(self, j):
+        """A request with images starts only when no other prompt is being read. With --cutin-images 1 that holds only while image
+        rows are among the tokens the caches do not hold (asked after the size: it goes over these tokens). The estimate may be 0.5 s old:
+        when the cached part is gone at the start, the engine reads the images with the prompt, Glimmer has them brought again (ImagesDue)"""
+        mm = getattr(j.ids, "mm", None)
+        if not mm or not self.cutin_images:
+            return bool(mm)
+        seen = getattr(j, "img_new", None)  # (est, answer): the queue is asked at every step of the loop, the answer changes with the estimate alone
+        if seen is None or seen[0] != j.est:
+            seen = j.img_new = (j.est, any(t >= IMG_TOKEN for t in j.ids[len(j.ids) - j.est:]))
+        return seen[1]
+
+    def reads_alone(self, j):
+        """Flash-Next, Qwen4: this prompt has no place in a shared batch (images, a mask from its first token on: qe_prefill_multi). When it is
+        first in batch_order it has the whole pass, whatever its row cap"""
+        return self.alone_fam and any(getattr(x, k, None) is not None for x, k in ((j.ids, "mm"), (j, "grammar"), (j, "lp")))
+
+    def cut_tokens(self, j):
+        """What a cut-in counts in the round of the long prompt (round_tok). A round is one batch of tokens because cut-ins share passes; a turn
+        behind an old image has a pass of its own there, so it counts an eighth of the round at least (30 tokens each made a round of 150 passes)"""
+        return max(j.est, self.join_cap() // MULTI_MAX) if self.alone_fam and getattr(j.ids, "mm", None) else j.est
+
     def pick_next(self, now, prefills):
         """The queued requests that may be prefilled next, best first (empty: keep waiting): the
         least left to compute, aged so that nothing starves (every second of waiting is worth
@@ -302,7 +331,9 @@ class Admission:
             # gains nothing from sharing and admitting it early only claims its KV region ahead); else the cut-in rule
             cap = self.join_cap()
             left = sum(len(j.ids) - max(0, self.e.prefill_pos(j.slot)) for j in prefills)
-            join = [i for i in order if not getattr(q[i].ids, "mm", None) and left + q[i].est <= cap]
+            if self.cutin_images and left <= cap and now - q[order[0]].t_enq > self.backfill_wait and self.img_waits(q[order[0]]):
+                return []  # nothing starves: a new image has waited long enough, the batch drains and it starts next
+            join = [i for i in order if left + q[i].est <= cap and not self.img_waits(q[i])]
             if join:
                 return join
         left_of = lambda j: len(j.ids) - max(0, self.e.prefill_pos(j.slot))
@@ -319,7 +350,7 @@ class Admission:
             cap = self.join_cap()
             left = sum(left_of(j) for j in prefills)
             # (by size and age only, no main-thread rule: user decision 2026-11-12, every conversation alike)
-            elig = lambda i: not getattr(q[i].ids, "mm", None) and (q[i].est <= self.pre_max or left + q[i].est <= cap)
+            elig = lambda i: (q[i].est <= self.pre_max or left + q[i].est <= cap) and not self.img_waits(q[i])
             # nothing starves: once the best queued request by the aged order cannot join (too large, images) and has
             # waited backfill_wait, nothing more joins, the prompts in flight drain and it starts next (before: shorts
             # arriving every few seconds kept the batch busy and a 20K prompt or an image turn waited without bound)
@@ -336,7 +367,7 @@ class Admission:
             left_long = len(long_.ids) - pos
             if long_.cut_at is not None and pos <= long_.cut_at:
                 return []
-            return [i for i in order if not getattr(q[i].ids, "mm", None) and q[i].est <= self.short and q[i].est < left_long]
+            return [i for i in order if q[i].est <= self.short and q[i].est < left_long and not self.img_waits(q[i])]
         if len(long_.ids) - pos < self.pre_min:
             return []
         cuts = [j for j in prefills if j is not long_]
@@ -348,13 +379,13 @@ class Admission:
             if len(prefills) >= MULTI_MAX:
                 return []
             room = self.join_cap() - long_.round_tok
-            return [i for i in order if not getattr(q[i].ids, "mm", None) and q[i].est <= min(self.pre_max, room)]
+            return [i for i in order if q[i].est <= min(self.pre_max, room) and not self.img_waits(q[i])]
         # fairness: between cut-in rounds the long prompt advances preempt_min tokens per join-cap batch of cut-in tokens
         # in the last round (a full round: preempt_min; a lone 600-token cut-in: ~1K), so cut-ins take at most
         # join_cap / (join_cap + preempt_min) of the prompt rows (~36 % with the defaults) and the long one finishes
         if long_.cut_at is not None and pos - long_.cut_at < min(self.pre_min, long_.round_tok * self.pre_min / self.join_cap()):
             return []
-        return [i for i in order if not getattr(q[i].ids, "mm", None) and q[i].est <= self.pre_max]
+        return [i for i in order if q[i].est <= self.pre_max and not self.img_waits(q[i])]
 
     def join_cap(self):  # prompt rows in flight that still share one prefill batch (the idle batch + a tail chunk)
         # (the idle batch only where prompts share batches: gpt-oss's idle chunk is one prompt's call, review pfidle M1)
@@ -373,11 +404,12 @@ class Admission:
         order = sorted(prefills, key=key)
         self.pos0 = None
         self.caps = {}
-        if self.long_share > 0 and self.fill and len(prefills) >= 2:
+        if self.long_share > 0 and self.fill and len(prefills) >= 2 and not any(self.reads_alone(j) for j in prefills):
             # full passes: the others by age (oldest first), the longest prompt last, so it
             # takes whatever rows they leave. When they want more than (1 - long_share) of the batch, it leads instead,
             # capped to long_share of the rows (whole 512-row chunks), and they share the rest: every pass is full and
-            # the long prompt gets at least its share of every pass (no pass of its own that the others wait out)
+            # the long prompt gets at least its share of every pass (no pass of its own that the others wait out). Not beside a prompt
+            # that is read alone: its cap would not hold, and it would lead every pass (the credit rule below shares by passes)
             long_ = max(prefills, key=lambda j: left[id(j)])
             others = sorted((j for j in prefills if j is not long_), key=lambda j: j.t_enq)
             T = min(int(budget), cap - 512) if budget else cap - 512  # (the engine's batch: min(budget, its batch rows))

@@ -119,8 +119,19 @@ constexpr StepPrice STEP_PRICE[] = {
 // Several replies keep the table above: with these prices four at once took 24.8 rows a step, not 28.6, and were 3.4 % slower, two were level (C99). The times are right for them too; what a
 // further row brings them is not measured
 constexpr StepPrice STEP_ALONE3 = {{6.8, 6.95, 7.2, 8.05, 8.4, 9.75, 10.2, 10.9, 11.5, 13.5, 13.9, 14.3, 14.7, 16.2, 16.7, 17.0, 17.4}, {0., 1.5, 1.85, 2.25, 2.7, 2.7, 2.4, 2.6, 2.8}, 0.0011, 0.00084, 6};
+// The drafter's pass: rows of a block by the conversations that draft. A pass has 64 rows, so from nine conversations on there are two with 8 rows a block. pack: nine to twelve in one, with
+// 7, 6, 5, 5 rows: the second pass costs more than the last places of a block bring beside so many others (9 / 10 / 12 at once: one card +6.6 / 3.2 / 3.0 %, three +8.1 / 6.2 / 5.3 %)
+constexpr int PASS_ROWS = 64, PACK_FROM = 9, PACK_TO = 12;
+inline int draft_pack = [] { const char* e = getenv("GLIMMER_DRAFT_PACK"); return !e || !*e || atoi(e) == 1; }();   // 0: nine to twelve conversations draft in two passes, as before; measurements change it between arms
+inline int pass_blocks = draft_pack ? PACK_TO : 8;            // blocks a pass has buffers for, read when an engine starts: without the switch no more than before. Measurements that turn it on later set it first
+inline bool packed(int n, int pack = draft_pack) { return pack && n >= PACK_FROM && n <= PACK_TO; }
+inline int block_rows(int n, int pack = draft_pack) { return n <= 4 ? DRAFTS + 1 : n == 5 ? 12 : packed(n, pack) ? PASS_ROWS / n : 8; }
+// rows its attention tables are laid out for: a block of 5 to 7 rows has two row tiles a K/V head, as one of 8 has, so more blocks need more room than 64 rows say
+inline int pass_table(int blocks) { return blocks > 8 ? 96 : PASS_ROWS; }
+// ms with the drafter's passes behind it; added one after the other, as before there was a switch: another order rounds otherwise, and the planner compares such sums
+inline double and_drafts(double ms, const StepPrice& p, int replies) { return packed(replies) ? ms + p.draft[8] : ms + replies / 8 * p.draft[8] + p.draft[replies % 8]; }
 inline double step_ms(int rows, int replies, double depth, const StepPrice& p = STEP_PRICE[0]) {
-    return p.verify[std::min(16, (rows + 3) / 4)] + replies / 8 * p.draft[8] + p.draft[replies % 8] + (deep_prices ? p.deep * std::max(rows, p.least * replies) : p.depth * rows) * depth;
+    return and_drafts(p.verify[std::min(16, (rows + 3) / 4)], p, replies) + (deep_prices ? p.deep * std::max(rows, p.least * replies) : p.depth * rows) * depth;
 }
 // Grows the trees of a step's replies together, the most probable node first, and keeps as many nodes as bring the most tokens per ms. rows: of the
 // step so far, the trees' last tokens included; replies: that draft behind the step
@@ -161,6 +172,7 @@ struct Together {
     int learn = 0;                                           // 1: the price of a step by rows follows the steps that run (Learned), not the table. Off: on the fourth common build
                                                              // it was behind alone in 4 of 4 runs (-0.9 %, m1b and m1c)
     int old = 0;                                             // measurements, also for the planner of today: one card: the table of before the round kernels (STEP_OLD); three: a lone reply by the table of several
+    int pack = -1;                                           // measurements: draft_pack of this arm, -1: as at the start
     int again = 0;                                           // measurements (--together-many): the learned prices start from the table once more
 };
 inline const bool round_off = [] { const char* e = getenv("GLIMMER_ROUND"); return e && !atoi(e); }();   // the kernels of before
@@ -177,6 +189,7 @@ inline Together together_of(const char* e) {                  // "1,deep=0.86,le
         else if (!strncmp(p, "learn=", 6)) t.learn = atoi(p + 6);
         else if (!strncmp(p, "old=", 4)) t.old = atoi(p + 4);
         else if (!strncmp(p, "again=", 6)) t.again = atoi(p + 6);
+        else if (!strncmp(p, "pack=", 5)) t.pack = atoi(p + 5);
     }
     return t;
 }
@@ -217,7 +230,7 @@ inline Planned grow_together(std::vector<TreeOf>& t, int most, Rate& rate, const
     int rows = 0;
     double att = 0, e = replies;
     for (const TreeOf& x : t) rows += x.rows, att += deep * x.depth * std::max(x.rows, least);
-    auto ms = [&] { return price.verify[std::min(16, (rows + 3) / 4)] + replies / 8 * price.draft[8] + price.draft[replies % 8] + att; };
+    auto ms = [&] { return and_drafts(price.verify[std::min(16, (rows + 3) / 4)], price, replies) + att; };
     auto value = [&] { return lam > 0 ? e - lam * ms() : e / ms(); };
     std::vector<TreeOf*> taken;
     double best = value(), best_e = e, best_ms = ms();

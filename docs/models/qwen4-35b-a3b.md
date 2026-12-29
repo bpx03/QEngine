@@ -396,6 +396,24 @@ drafts (`FLASH_LK_DFL`); they change how many tokens one step checks, so a greed
 tasks passed instead of 28. A 253,950-token prompt, short prompts, a 27K-token prompt and 4 conversations at once keep
 their speed (within 3 %, against the build before these changes).
 
+**Since 2.7.2** the engine picks the parts of the history that a token attends to with less work. The choice and the text
+are the same, bit for bit, and the longer the context, the more it brings. 1 x RTX 3090, checkpoint A-KF, engine without the server, default
+settings (context 262,144, for the longer case 524,288), development build of December 29, 2026 against 2.7.1, one run per number, one
+conversation with 9 later turns and replies of up to 384 tokens:
+
+| context | point | 2.7.1 | 2.7.2 |
+|---|---|---:|---:|
+| 150,000 tokens | writing (tok/s) | 322.4 | 342.1 (+6.1 %) |
+| 150,000 tokens | reading the later messages (tok/s) | 6,953 | 7,185 (+3.3 %) |
+| 150,000 tokens | reading all of it for the first time (s) | 15.75 | 15.62 |
+| 400,000 tokens | writing (tok/s) | 247.0 | 294.8 (+19.4 %) |
+| 400,000 tokens | reading the later messages (tok/s) | 4,081 | 4,679 (+14.7 %) |
+| 400,000 tokens | reading all of it for the first time (s) | 51.14 | 46.58 (-8.9 %) |
+
+Eight conversations at once with one draft each write 1,002.9 instead of 959.7 tok/s in total (short contexts, engine alone), four with
+50,000 tokens each 611.4 instead of 595.0. A single conversation with a short context is as fast as before (638.4 against 638.6).
+On two cards the gain is small: 758.3 instead of 745.5 tok/s at 128,000 tokens (one run).
+
 ## Images
 
 `--vision 1` turns on image input (off by default, like every model). The vision weights (0.93 GB) stay in pinned

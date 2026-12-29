@@ -135,6 +135,8 @@ struct Vision::Impl {
     // weights on the host
     std::thread loader;
     std::atomic<int> weights{0};                            // 0 not read, 1 being read, 2 there, -1 failed
+    Clock::time_point used = Clock::now();                  // the last image job's begin or end (rest)
+    bool rested = false;                                    // the weights went back once (rest): never again read ahead
     char *hw = nullptr, *hh = nullptr;                      // SEGS blocks; H_VEND
     // Read behind the start (read_ahead): a piece begins only while `go`; an image that waits sets `hurry`: the rest with all threads
     std::atomic<bool> go{true}, hurry{false}, stop{false};
@@ -344,6 +346,18 @@ struct Vision::Impl {
             weights = -1;
         }
     }
+    // (mu held) GLIMMER_TOWER_REST_S: the weights' pinned host memory back to the system after `after` seconds without an image job; the next fresh
+    // image reads them again (submit, start_loader). Their last copies to a card are waited for
+    bool rest(double after) {
+        if (weights != 2 || !jobs.empty() || !queue.empty() || !run.empty() || std::chrono::duration<double>(Clock::now() - used).count() < after) return false;
+        for (auto& c : card) if (c.ready) cudaSetDevice(c.dev), cudaStreamSynchronize(c.copy), cudaStreamSynchronize(c.pull);
+        if (loader.joinable()) loader.join();               // (it has ended: weights == 2)
+        free_weights();
+        weights = 0, rested = true;
+        fprintf(stderr, "glimmer: image tower: its %.2f GB of pinned host memory given back after %.0f s without images (GLIMMER_TOWER_REST_S); the next image reads them again\n",
+                (SEGS * SEG + H_VEND) / 1e9, after);
+        return true;
+    }
     static constexpr int RETRY_S = 60;
     std::chrono::steady_clock::time_point failed_at;
     bool start_loader(bool behind = false) {                // (mu held) false: it failed a moment ago
@@ -482,6 +496,7 @@ struct Vision::Impl {
         }
         if (weights < 0) for (auto& e : queue) e->st = Entry::Failed;
         if (weights < 0) queue.clear();
+        if (!queue.empty() && !weights) start_loader();     // (rest took them while this image was on its way here)
         if (queue.empty() || weights != 2) return false;
         if (queue[0]->pair) for (size_t i = 0; i < card.size(); i++) if (Clock::now() < card[i].shut) avail[i] = 0;
         if (queue[0]->pair) {                               // as many cards as have room for a pair, then as many pairs as fit, the same number a card:
@@ -842,9 +857,36 @@ int Vision::pair_tokens(int w, int h, int max_tokens) {
 
 bool Vision::read_ahead(bool quiet) {
     p->go = quiet;
-    if (p->weights == 2 || p->weights < 0) return true;     // (failed: an image tries again)
+    // GLIMMER_TOWER_REST_S: seconds without an image after which the weights' 1.7 GB of pinned host memory go back to the system, checked here while nobody
+    // asks for anything (quiet); the next fresh image waits for them again (0.3 s from the file cache). 0: never. Windows default: 120 below 48 GB of RAM, else 0.
+    // While it is on, the server keeps asking (false), and they are not read ahead again
+    static const double rest = [] {
+        const char* e = getenv("GLIMMER_TOWER_REST_S");       // seconds without an image until the tower's pinned weights (1.7 GB) go back; 0: never
+        if (e && *e) return std::max(0., atof(e));
+#ifdef _WIN32
+        return qe_hostmem::total() < (size_t)48e9 ? 120. : 0.;
+#else
+        return 0.;
+#endif
+    }();
+    if (rest > 0 && quiet) { std::lock_guard<std::mutex> g(p->mu); p->rest(rest); }
+    const bool done = rest <= 0;                            // nothing more to call for
+    if (p->weights == 2 || p->weights < 0) return done;     // (failed: an image tries again)
     if (p->weights == 1 || !quiet) return false;
-    if (qe_hostmem::headroom(true) < SEGS * SEG + H_VEND) return true;   // (its margin stays free: 8 GB or more) the first image reads them
+    if (p->rested) return done;
+    if (qe_hostmem::headroom(true) < SEGS * SEG + H_VEND) return done;   // (its margin stays free: 8 GB or more) the first image reads them
+    // GLIMMER_TOWER_AHEAD: 1 read behind the start, 0 at the first image. Windows default: behind the start only with 64 GB of RAM or more: its
+    // 1.7 GB are pinned there, which the system can never page out, also when no image ever comes (a 16-32 GB machine: the first image waits for them)
+    static const int ahead = [] {
+        const char* e = getenv("GLIMMER_TOWER_AHEAD");        // 1: the tower's weights are read behind the start, 0: by the first image
+        if (e && *e) return atoi(e) != 0 ? 1 : 0;
+#ifdef _WIN32
+        return qe_hostmem::total() >= (size_t)64e9 ? 1 : 0;
+#else
+        return 1;
+#endif
+    }();
+    if (!ahead) return done;
     std::lock_guard<std::mutex> g(p->mu);
     if (!p->weights) p->start_loader(true);
     return false;
@@ -859,6 +901,7 @@ int Vision::submit(const std::vector<Image>& images) {
     for (auto& i : images) keys.push_back(i.key == Key{} ? hash_pixels(i.rgb, (size_t)i.w * i.h * 3, i.w, i.h) : i.key);
     bool ok = true, reads = false;                          // reads: the weights are there or on their way (asked once: a failure from now on is the job's)
     std::unique_lock<std::mutex> g(v.mu);
+    v.used = Impl::Clock::now();                            // (rest: not while the lock is open below and these images stand in no queue yet)
     for (size_t i = 0; ok && i < images.size(); i++) {
         std::shared_ptr<Entry> e;
         do {                                                // (grow opens the lock: another submit may bring the image meanwhile)
@@ -899,14 +942,23 @@ int Vision::submit(const std::vector<Image>& images) {
     if (ok && !made) leave();
     if (!ok || !made) return NO_ROOM;
     v.jobs[v.next_job] = std::move(j);
+    v.used = Impl::Clock::now();
     return v.next_job++;
 }
-int Vision::submit_cached(const std::vector<Key>& keys) {
+int Vision::submit_cached(const std::vector<Key>& keys, bool absent) {
     std::lock_guard<std::mutex> g(p->mu);
     Job j;
-    for (auto& k : keys) { auto e = p->cache.find(k); if (!e || e->st == Entry::Failed) return GONE; j.im.push_back(e); }
+    for (auto& k : keys) {
+        auto e = p->cache.find(k);
+        if (!e || e->st == Entry::Failed) {
+            if (!absent) return GONE;
+            e = std::make_shared<Entry>(), e->st = Entry::Ready;   // (in no slab, no row: nothing waits for it)
+        }
+        j.im.push_back(e);
+    }
     for (auto& e : j.im) e->refs++;
     p->jobs[p->next_job] = std::move(j);
+    p->used = Impl::Clock::now();
     return p->next_job++;
 }
 int Vision::images(int job) const { std::lock_guard<std::mutex> g(p->mu); auto it = p->jobs.find(job); return it == p->jobs.end() ? -1 : (int)it->second.im.size(); }
@@ -937,6 +989,7 @@ void Vision::release(int job) {
             p->cache.drop(e);
         }
     p->jobs.erase(it);
+    p->used = Impl::Clock::now();
     p->shrink();
 }
 long Vision::made() const { std::lock_guard<std::mutex> g(p->mu); return p->made; }

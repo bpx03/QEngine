@@ -746,21 +746,38 @@ void PpEngine::srv_run(int s, long long g) {
             for (int r = 0; r < e.m; r++) mt.push_back(e.i + r + 1 < jb.n ? dids[e.i + r + 1] : -1);
         int o = -1, d = -2;
         std::atomic<bool> nf{false};
+        // [pp-pieces] does the batch still fit as it was cut? The pool top only moves in jobs of this thread, so the answer holds
+        // until the batch is done. Each stage decides alone: the next one starts after the whole batch, whatever its pieces here
+        std::vector<flash_pp::RankRoom> room;
+        for (Worker* w : G_[s])
+            room.push_back({w->pf_fits(e.m, (long long)jb.base * w->plan().period + e.i + e.m), w->pf_rows().second});
+        const std::vector<int> ends = flash_pp::batch_pieces(e.m, room, PFM);
+        if (ends.size() > 1 && jb.pieced.fetch_add(1) == 0)  // (one line per prompt)
+            fprintf(stderr, "[qflash] PP: slot %d: the K/V rows in use reached the big-batch tails while its prompt was queued: batches "
+                    "run in smaller pieces from row %d of %d on (stage %d: %d rows as %zu pieces)\n", jb.slot, e.i, jb.n, s, e.m, ends.size());
         each(s, [&](int r, Worker* w) {
             w->use_slot(jb.slot, jb.base);
             w->ws_ensure();  // (a batched decode step in between left the bound slot's state in its storage)
-            // image prompt: this micro-batch's M-RoPE rows (one table per worker, other prompts' micro-batches run in between)
-            if (!jb.r3.empty()) w->set_rope_chunk(jb.slot, e.i, e.m, jb.r3.data());
-            io(s, r, w, true, (int)(g & 1));
-            // (use_slot made the head constrained; every head rank masks its vocabulary slice)
-            if (last && e.final && jb.mask0) w->upload_mask(jb.mask0, 1);
             int o1 = -1, d1 = -2;
-            std::vector<int> mt1 = mt;
-            w->prefill_batch(dids + e.i, e.i, e.m, s == sple_ ? rows.data() : nullptr, &o1, last && jb.mtp ? mt1.data() : nullptr,
-                             e.final, last && jb.mtp ? &d1 : nullptr);
-            if (last && jb.mtp && d1 == -2) {
-                if (e.final) mt1[e.m - 1] = o1;
-                w->prefill_batch_mtp(mt1.data(), e.i, e.m, &d1);
+            for (int q = 0; const int end : ends) {
+                const int i = e.i + q, m = end - q;
+                const bool fin = e.final && end == e.m;
+                // image prompt: this micro-batch's M-RoPE rows (one table per worker, other prompts' micro-batches run in between)
+                if (!jb.r3.empty()) w->set_rope_chunk(jb.slot, i, m, jb.r3.data());
+                io(s, r, w, true, (int)(g & 1));
+                w->pp_piece(q);
+                // (use_slot made the head constrained; every head rank masks its vocabulary slice)
+                if (last && fin && jb.mask0) w->upload_mask(jb.mask0, 1);
+                std::vector<int> mt1;
+                if (last && jb.mtp) mt1.assign(mt.begin() + q, mt.begin() + q + m);
+                d1 = -2;
+                w->prefill_batch(dids + i, i, m, s == sple_ ? rows.data() + (size_t)q * H : nullptr, &o1, last && jb.mtp ? mt1.data() : nullptr,
+                                 fin, last && jb.mtp ? &d1 : nullptr);
+                if (last && jb.mtp && d1 == -2) {
+                    if (fin) mt1[m - 1] = o1;
+                    w->prefill_batch_mtp(mt1.data(), i, m, &d1);
+                }
+                q = end;
             }
             if (last && e.final) {
                 if (jb.mtp) w->rmin_save(jb.slot);

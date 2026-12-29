@@ -169,6 +169,7 @@ int main(int argc, char** argv) try {
     n = (int)ids.size();
     if ((n < 2 && mode != "--kl") || mode.empty()) { fprintf(stderr, "usage: glimmer_run --ids FILE [--tokens N] --nll | --bits | --gen N | --speed\n"); return 2; }
     double t0 = now();
+    if (tg_arms.find("pack=1") != std::string::npos) pass_blocks = PACK_TO;   // an arm packs the drafter's passes (GLIMMER_DRAFT_PACK): room for them
     Engine e(c);
     fprintf(stderr, "ready after %.1f s, %d tokens\n", (now() - t0) / 1e3, n);
     auto work = [&]() -> int {
@@ -715,7 +716,8 @@ int main(int argc, char** argv) try {
         if (behind > 0) { std::ifstream f(long_file); for (std::string l; std::getline(f, l) && (int)prefix.size() < behind;) for (int v : numbers(l)) prefix.push_back(v); if ((int)prefix.size() < behind) throw std::runtime_error("--long: fewer tokens than --behind"); prefix.resize(behind); }
         std::vector<std::string> arms;
         { std::istringstream f(tg_arms); for (std::string w; std::getline(f, w, ';');) arms.push_back(w); }
-        e.warmup();
+        const int usual = draft_pack;
+        draft_pack = pass_blocks > 8, e.warmup(), draft_pack = usual;   // the packed passes are recorded before the clock runs
         return together_many(e, c.slots, prompt, prefix, tg_convs, arms, gen, smp, rounds, each_prompt);
     } else if (mode == "--pairs") {
         std::vector<Arm> arms;

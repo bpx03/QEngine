@@ -136,7 +136,8 @@ async def fault_events(it):
 async def complete(gen, ids, params, aff, thinking, tools, tchoice=None, req=None):
     """A non-streamed reply: (parser, parts, stats, tool calls), or the SequenceFault of an engine error. A sampled
     reply that ends by itself (finish stop) with no text and no tool call -- reasoning only (EOS inside or right after
-    <think>, HF Qwen3.8-Flash-Next #50) or a tool call that does not parse -- is sampled again, up to --empty-retry
+    <think>, HF Qwen3.8-Flash-Next #50) or a tool call that does not parse (ChatFormat.unread: also one that mend()
+    could only send without arguments, which it is after the last try) -- is sampled again, up to --empty-retry
     times: agent harnesses (AutomationBench, verifiers, Claude Code) end the task on such a turn, so one bad sample
     costs the whole task. The prompt is cached, so a retry costs only its decode. Off for greedy (temperature 0) and
     seeded requests (a resample would repeat the output or break reproducibility), structured output (single-use
@@ -172,8 +173,11 @@ async def complete(gen, ids, params, aff, thinking, tools, tchoice=None, req=Non
         if first is None:
             first = st
         no_calls = tchoice is not None and tchoice["mode"] == tool_choice.NONE
-        calls, raw_tool = tool_calls_or_text(parser, tools, tchoice, no_calls, st.get("ended", False), st.get("cut", False))
-        empty = not calls and not parts["content"].strip() and reply_finish(parser, calls, st) == "stop"
+        bad = st.get("ended", False) and not parts["content"].strip() and formats.active().unread(parser.tool_text)
+        # (without the tools mend() empties no call: while a try is left it stays one that does not parse)
+        calls, raw_tool = tool_calls_or_text(parser, None if bad and attempt < tries else tools, tchoice, no_calls,
+                                             st.get("ended", False), st.get("cut", False))
+        empty = (bad or not calls) and not parts["content"].strip() and reply_finish(parser, [], st) == "stop"
         if st.get("cancelled"):  # [srv-disconnect] the client left: no retry
             break
         if not empty:

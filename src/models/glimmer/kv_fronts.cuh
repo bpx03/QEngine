@@ -9,7 +9,6 @@
 
 namespace gl {
 
-constexpr double FRONT_MARGIN = 600e6;                        // free bytes of card 1 that the copies leave to other programs
 constexpr size_t COPY_B = (size_t)GLOBAL_LAYERS * PAGE_TILES * T4_B;   // what a global page holds
 
 // GLIMMER_FRONT: not set: prompt chunks; 0: off; 1: steps of 17 to 64 rows too, which costs every step of so many rows another form of its launches and pays only for many long conversations at once;
@@ -32,9 +31,9 @@ void Engine::Impl::open_fronts() {
     Card& k = cards[1];
     on(k);
     size_t fr = 0, tot = 0;
-    GL_CK(cudaMemGetInfo(&fr, &tot));
+    GL_CK(qe_mem_info(&fr, &tot));
     const size_t R = cfg.max_rows, rows = KV_HEADS * R * RAW_H, out = KV_HEADS * 2 * R * FRONT_B;
-    if ((double)fr < rows * sizeof(bf16) + out + FRONT_MARGIN + POOL_CHUNK || !qe_vmm::supported(k.dev) || !front.vm.reserve(k.dev, fr, POOL_CHUNK, "copies of old pages")) {
+    if ((double)fr < rows * sizeof(bf16) + out + k.keep + POOL_CHUNK || !qe_vmm::supported(k.dev) || !front.vm.reserve(k.dev, fr, POOL_CHUNK, "copies of old pages")) {
         fprintf(stderr, "[glimmer] card %d: %.2f GB free, no copies of old keys there\n", k.dev, fr / 1e9);
         on(c);
         return;
@@ -49,7 +48,7 @@ void Engine::Impl::open_fronts() {
     for (int h = 0; h < KV_HEADS; h++) { on(key_card(h)); GL_CK(cudaEventCreateWithFlags(&front.sent[h], cudaEventDisableTiming)); }
     front.can = true;
     on(c);
-    fprintf(stderr, "[glimmer] card %d: copies of the oldest keys of long conversations, up to %.2f GB of what is free\n", k.dev, std::max(0., fr - rows * sizeof(bf16) - out - FRONT_MARGIN) / 1e9);
+    fprintf(stderr, "[glimmer] card %d: copies of the oldest keys of long conversations, up to %.2f GB of what is free\n", k.dev, std::max(0., fr - rows * sizeof(bf16) - out - k.keep) / 1e9);
 }
 
 // ---- memory of the copies: grows by chunks when copies need places, as long as card 1 has free memory
@@ -59,7 +58,7 @@ bool Engine::Impl::more_copies() {
     if (front.pause || tower.copies_bytes || had >= front.vm.total) return false;   // (the image tower has the end of it: vision_work.cuh)
     on(k);
     size_t f = 0, t = 0, added = 0;
-    if (cudaMemGetInfo(&f, &t) != cudaSuccess || (double)f < FRONT_MARGIN + front.vm.chunk) return false;
+    if (qe_mem_info(&f, &t) != cudaSuccess || (double)f < k.keep + front.vm.chunk || commit_left() < commit_margin(ng) + front.vm.chunk) return false;   // (Windows: commit too)
     front.vm.map_upto(had + front.vm.chunk, k.copies, &added, p2p);
     if (!added) return false;
     front.copies.resize((uint32_t)(front.vm.mapped_bytes() / PAGE_B));
@@ -73,13 +72,13 @@ void Engine::Impl::give_copies() {
     Card& k = cards[1];
     on(k);
     size_t f = 0, t = 0;
-    if (cudaMemGetInfo(&f, &t) != cudaSuccess) return;
+    if (qe_mem_info(&f, &t) != cudaSuccess) return;
     if (tower.copies_bytes) {                                // the image tower works there and gives its part back by itself: soon, if the memory is wanted
         if (f >= VRAM_LOW) return;
         for (int i = 0; i < tower.n; i++) if (tower.rank[i] == 1) tower_back(i);
         if (tower.copies_bytes) { tower.rest(); return; }    // (no start ends that rest)
         on(k);
-        if (cudaMemGetInfo(&f, &t) != cudaSuccess) return;
+        if (qe_mem_info(&f, &t) != cudaSuccess) return;
     }
     const double had = (double)front.vm.mapped_bytes();
     const long uses = front.chunks + front.steps;
@@ -90,7 +89,7 @@ void Engine::Impl::give_copies() {
     }
     if (f >= VRAM_LOW || had <= 0.) { if (front.pause) front.pause--; return; }
     sync_copies();
-    const size_t keep = pool_stays(0., had, FRONT_MARGIN - f, front.vm.chunk);
+    const size_t keep = pool_stays(0., had, k.keep - f, front.vm.chunk);
     front.copies.resize((uint32_t)(keep / PAGE_B));
     front.vm.release_above(keep);
     front.pause = VRAM_CALM;

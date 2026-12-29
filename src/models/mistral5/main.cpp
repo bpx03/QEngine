@@ -23,6 +23,7 @@ static const char* USAGE =
     "                    the K/V rows in host RAM and their index rows and a row cache on the cards\n"
     "  --kv-cache N      --kv ram: K/V rows per layer that each card keeps (32768)\n"
     "  --cold N          routed experts per MoE layer in host RAM, the least routed (moe_heat.h); default: none on 3 and 4 cards, on 2 cards what VRAM needs (M5_COLD_KEEP_GB)\n"
+    "  --promote         2 cards: experts in host RAM that the router picks often change places with rarely picked ones in VRAM (--no-promote; M5_PROMOTE)\n"
     "  --pf-exp int8|bf16   expert inputs in the prefill: rounded to INT8 (default with --gdp int8) or bf16 (default with --gdp bf16)\n"
     "  --pf-gdp int8|bf16   with --gdp int8: GDP inputs in the prefill, rounded to INT8 (default) or bf16\n"
     "  --pf-link 16|32   partial sums on the links of the prefill: int16 with block steps (default with --gdp int8) or fp32\n"
@@ -586,6 +587,8 @@ int main(int argc, char** argv) try {
         else if (a == "--pass-bits") pbits = true;
         else if (a == "--blocks") pblocks = atoi(val().c_str());
         else if (a == "--cold") cfg.warm = false;
+        else if (a == "--promote") cfg.promote = true;
+        else if (a == "--no-promote") cfg.promote = false;
         else if (a == "--watch-weights") watch = true;
         else if (a == "--iso") iso = true;
         else if (a == "--check-select") sel = true;

@@ -531,6 +531,7 @@ class StopMatch:
 def build_app(s):
     from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse, StreamingResponse
+    from core.request import json_body, request_shape_error
     app = FastAPI()
     name = s.a.served_name
 
@@ -545,7 +546,10 @@ def build_app(s):
 
     @app.post("/v1/chat/completions")
     async def chat(req: Request):
-        body = await req.json()
+        body = await json_body(req)
+        bad = None if isinstance(body, dict) else request_shape_error(body)  # (fields: as before, prepare() says)
+        if bad:
+            return JSONResponse({"error": {"message": bad[1], "type": "invalid_request_error", "param": bad[0]}}, status_code=400)
         try:
             ids, thinking, sampling, mx, stop, pfx = s.prepare(body)
         except (ValueError, KeyError, TypeError) as ex:

@@ -29,16 +29,24 @@ their code, ideas, reports and tests are in the engine. Both lists are in the or
 - [aarisr](https://github.com/aarisr): a fix in the NaN diagnostics
   ([#45](https://github.com/bpx03/QEngine/pull/45)), and four bug reports
   ([#40](https://github.com/bpx03/QEngine/issues/40), [#41](https://github.com/bpx03/QEngine/issues/41),
-  [#47](https://github.com/bpx03/QEngine/issues/47), [#175](https://github.com/bpx03/QEngine/issues/175))
+  [#47](https://github.com/bpx03/QEngine/issues/47), [#175](https://github.com/bpx03/QEngine/issues/175)), and the crash of a
+  pipeline whose K/V pool fills up, cause included ([#214](https://github.com/bpx03/QEngine/pull/214))
+- [pewu78](https://github.com/pewu78): formulas in the Windows panel's chat ([#221](https://github.com/bpx03/QEngine/pull/221)), and a chat
+  that can be scrolled while a reply is written ([#223](https://github.com/bpx03/QEngine/pull/223)); before that seven bugs in the panel and
+  the launcher, from [#112](https://github.com/bpx03/QEngine/issues/112) to [#134](https://github.com/bpx03/QEngine/issues/134),
+  cards of unequal size that waited for each other for ever ([#201](https://github.com/bpx03/QEngine/issues/201)), and the short context
+  of Mistral 5 Nano on two small cards ([#222](https://github.com/bpx03/QEngine/issues/222))
 - [liqlos](https://github.com/liqlos): lookup drafts on pipeline stages
-  ([#124](https://github.com/bpx03/QEngine/pull/124)), and the proposal behind drafts from earlier replies, now on by default ([#125](https://github.com/bpx03/QEngine/pull/125))
+  ([#124](https://github.com/bpx03/QEngine/pull/124)), the proposal behind drafts from earlier replies, now on by default ([#125](https://github.com/bpx03/QEngine/pull/125)),
+  and the idea of smaller expert kernels for several conversations on Qwen4-35B-A3B ([#226](https://github.com/bpx03/QEngine/issues/226))
 - [zhanmu-tw](https://github.com/zhanmu-tw): dashboard statistics that can be selected and copied
   ([#143](https://github.com/bpx03/QEngine/pull/143))
 - [wannagoxuf](https://github.com/wannagoxuf): DeepSeek-V4.1-Flash on two cards ([#172](https://github.com/bpx03/QEngine/pull/172),
   [#174](https://github.com/bpx03/QEngine/pull/174)) and with a smaller drafter ([#173](https://github.com/bpx03/QEngine/pull/173)), and before that on four, before the engine could do it
   ([#147](https://github.com/bpx03/QEngine/pull/147)); and a first version of its image input, whose way into the engine mine follows ([#176](https://github.com/bpx03/QEngine/pull/176))
 - [auggiesoft](https://github.com/auggiesoft): long conversations that stay in the archive beside many short requests
-  ([#167](https://github.com/bpx03/QEngine/pull/167), [#183](https://github.com/bpx03/QEngine/pull/183))
+  ([#167](https://github.com/bpx03/QEngine/pull/167), [#183](https://github.com/bpx03/QEngine/pull/183)), and experts of Mistral 5 Nano that
+  change places with the text on two cards ([#216](https://github.com/bpx03/QEngine/pull/216))
 - [ben0112](https://github.com/ben0112): DeepSeek's processor code for Xeons from Skylake-SP to Cooper Lake
   ([#168](https://github.com/bpx03/QEngine/pull/168)), and the first runs of DeepSeek-V4.1-Flash on four real cards
   ([#170](https://github.com/bpx03/QEngine/discussions/170))
@@ -50,6 +58,15 @@ their code, ideas, reports and tests are in the engine. Both lists are in the or
   without P2P ([#193](https://github.com/bpx03/QEngine/issues/193))
 - [hshamilt](https://github.com/hshamilt): a larger K/V pool on one big card ([#146](https://github.com/bpx03/QEngine/pull/146)), and a crash
   with host timing switched on ([#145](https://github.com/bpx03/QEngine/issues/145))
+- [lij768423-svg](https://github.com/lij768423-svg): Muse Glimmer 1.5 that keeps several long documents side by side
+  ([#205](https://github.com/bpx03/QEngine/issues/205)), and a drafter that knows the last rows of a reply
+  ([#204](https://github.com/bpx03/QEngine/pull/204))
+- [masterjuggler](https://github.com/masterjuggler): broken tool calls of Mistral 5 Nano that reach the client as calls again
+  ([#215](https://github.com/bpx03/QEngine/pull/215)), the values of a second in the dashboard's chart
+  ([#217](https://github.com/bpx03/QEngine/pull/217)), and messages behind an old image that no longer wait for another conversation's
+  long prompt ([#225](https://github.com/bpx03/QEngine/pull/225))
+- [NightKnight64](https://github.com/NightKnight64): Mistral 5 Nano on one card on Windows
+  ([#220](https://github.com/bpx03/QEngine/pull/220))
 
 **Reports, ideas and tests**
 
@@ -102,9 +119,6 @@ their code, ideas, reports and tests are in the engine. Both lists are in the or
   does now ([#98](https://github.com/bpx03/QEngine/issues/98))
 - [JanTren](https://github.com/JanTren): tool arguments written as Python's `True` and `False`
   ([#100](https://github.com/bpx03/QEngine/issues/100))
-- [pewu78](https://github.com/pewu78): seven bugs in the Windows panel and launcher, from
-  [#112](https://github.com/bpx03/QEngine/issues/112) to [#134](https://github.com/bpx03/QEngine/issues/134),
-  and cards of unequal size that waited for each other for ever ([#201](https://github.com/bpx03/QEngine/issues/201))
 - [3dh-de](https://github.com/3dh-de): broken and cut tool calls
   ([#160](https://github.com/bpx03/QEngine/issues/160)), and the request for a token ban for the whole server
   ([#162](https://github.com/bpx03/QEngine/issues/162))
@@ -113,7 +127,14 @@ their code, ideas, reports and tests are in the engine. Both lists are in the or
 - [Vicovac](https://github.com/Vicovac): Mistral 5 Nano on one card with a desktop processor, where it was too slow
   ([#164](https://github.com/bpx03/QEngine/discussions/164))
 - [ppgsew](https://github.com/ppgsew): the first numbers of Muse Glimmer 1.5 on an RTX 4090, and a steering vector that was
-  loaded twice ([#200](https://github.com/bpx03/QEngine/issues/200))
+  loaded twice ([#200](https://github.com/bpx03/QEngine/issues/200)), and the question about the date at midnight, which turned up a fault in
+  gpt-oss-120B ([#227](https://github.com/bpx03/QEngine/issues/227))
+- [adamjen](https://github.com/adamjen): the converter for compressed-tensors exports of Qwen4-35B-A3B, asked for with a way to do it
+  ([#208](https://github.com/bpx03/QEngine/issues/208))
+- [lbgos](https://github.com/lbgos): why broken tool calls of Mistral 5 Nano came as text, cause included
+  ([#211](https://github.com/bpx03/QEngine/issues/211))
+- [pajitosingh](https://github.com/pajitosingh): tool calls of Muse Glimmer 1.5 with a parameter too many, with a way to read them
+  ([#228](https://github.com/bpx03/QEngine/issues/228))
 
 And thank you, [club-3090](https://github.com/noonghunna/club-3090)! Around noonghunna's project a great community has
 grown, on GitHub and on Discord. Its members run QEngine on hardware I do not own and write down what they find, and

@@ -169,6 +169,7 @@ class PpEngine {
         std::atomic<bool> done{false}, cancel{false};
         long long g0 = 0;                  // [srv-disconnect] queue index of its first micro-batch (srv_submit)
         std::atomic<long long> cut_g{-1};  // [srv-disconnect] srv_cancel: micro-batches from this queue index on are skipped
+        std::atomic<int> pieced{0};    // [pp-pieces] stage batches that ran in smaller pieces (no room for them as cut)
         std::atomic<bool> nf{false};   // the prompt's last row had non-finite values (Worker::nf_check on the last stage)
     };
     // queue the job's micro-batches (in submission order after the jobs already queued); the job object must live until done

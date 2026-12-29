@@ -1,0 +1,28 @@
+# Commit that Windows can still give (GB = 2^30 bytes): read by tests/win_commit_unit.cpp (the engine's rule) and packaging/windows/panel_tests/launcher_check.ps1 (the launcher's).
+# left NAME RAM AVAIL PAGEFILE(managed fixed none) SIZE DISK_TOTAL DISK_FREE JOB(- : none) LEFT
+left 16GB_managed                16  10   managed  2    500   200  -   56
+left 32GB_managed                32  28   managed  4   1000   400  -  120
+left 64GB_managed_eighth_of_disk 64  60   managed  8    500   300  -  114.5
+left 16GB_fixed                  16  12   fixed    4    500   200  -   12
+left 32GB_fixed                  32  28   fixed    4   1000   400  -   28
+left 64GB_fixed                  64  88   fixed   32   1000   400  -   88
+left 16GB_none                   16   9   none     0    500   200  -    9
+left 32GB_none                   32  22   none     0   1000   400  -   22
+left 64GB_none                   64  54   none     0   1000   400  -   54
+left 32GB_managed_little_space   32  28   managed  4    250    18  -   36
+left 32GB_managed_disk_full      32  28   managed  4    250     6  -   28
+left 16GB_managed_small_disk     16  10   managed  4    128    60  -   22
+left managed_already_larger      16  45   managed 40    256   100  -   45
+left 32GB_managed_job            32  28   managed  4   1000   400  40  40
+left 32GB_fixed_job_above        32  28   fixed    4   1000   400  40  28
+left job_used_up                 32  28   managed  4   1000   400  0    0
+# managed DRIVE YES/NO ENTRIES of the registry's PagingFiles, separated by ;
+managed C yes ?:\pagefile.sys
+managed D yes ?:\pagefile.sys
+managed C yes C:\pagefile.sys 0 0
+managed c yes C:\pagefile.sys
+managed C no  C:\pagefile.sys 4096 4096
+managed C no  C:\pagefile.sys 4096 8192
+managed D no  C:\pagefile.sys 0 0
+managed D yes C:\pagefile.sys 4096 4096;D:\pagefile.sys 0 0
+managed C no  C:\pagefile.sys 4096 4096;D:\pagefile.sys 0 0

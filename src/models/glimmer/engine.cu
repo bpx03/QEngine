@@ -33,6 +33,7 @@ void Engine::Impl::start() {
     for (int r = 0; r < ng; r++) {
         Card& k = cards[r];
         k.rank = r, k.dev = cfg.devices[r], k.several = ng > 1;
+        k.keep = keep_of(keep_list(), cfg.named.empty() ? cfg.devices : cfg.named, k.dev);
         if (ng == 2) k.kv0 = r, k.nkv = 1;
         if (ng == 3) k.kv0 = r / 2, k.nkv = r != 1;
     }
@@ -44,6 +45,11 @@ void Engine::Impl::start() {
     if (const char* e = getenv("GLIMMER_HALVES")) halves = std::min(atoi(e), HALF_ROWS);
     if (const char* e = getenv("GLIMMER_ROWS")) rows_cols = std::min(atoi(e), ROWS_COLS);
     was.zero = ng == 1 || (gates && p2p) ? WZ_TOK : 0;       // two cards, three without P2P or with a card 1 that has not all weights: not measured
+#ifdef _WIN32
+    // without P2P (Windows has none): two cards, and three whose card 1 has all weights. RTX 3090, greedy, one reply, same bits: 2 cards +2.4 % text / +1.9 % code,
+    // 3 cards +0.8 to 1.3 % / +0.6 %. Linux without P2P: the same case, not measured there. With P2P nothing changes
+    if (!p2p && (ng == 2 || gates)) was.zero = WZ_TOK;
+#endif
     if (const char* e = getenv("GLIMMER_ZERO")) {            // rows[,row tiles a piece[,form in hex]]: the last two for measurements
         was.zero = std::clamp(atoi(e), 0, WZ_TOK);
         if (const char* q = strchr(e, ',')) { zero_rt = (atoi(q + 1) & WZ_SPLIT) | std::min(atoi(q + 1) & (WZ_SPLIT - 1), 4); if ((q = strchr(q + 1, ','))) { zero_ga = (int)strtol(q + 1, nullptr, 16); if ((q = strchr(q + 1, ','))) { zero_lo = atoi(q + 1); if ((q = strchr(q + 1, ','))) zero_hi = atoi(q + 1); } } }
@@ -65,7 +71,11 @@ void Engine::Impl::start() {
         GL_CK(cudaEventCreateWithFlags(&k.step_ev, cudaEventDisableTiming)), GL_CK(cudaEventCreateWithFlags(&k.copy_ev, cudaEventDisableTiming));
         load(k);
     });
-    for (int r = 0; r < ng; r++) least_sms = std::min(least_sms, cards[r].sms), most_sms = std::max(most_sms, cards[r].sms), cards[r].emb = c.emb;
+    for (int r = 0; r < ng; r++) least_sms = std::min(least_sms, cards[r].sms), most_sms = std::max(most_sms, cards[r].sms), cards[r].emb = embed_on_cards(ng) ? EmbedTable{cards[r].emb.q, cards[r].emb.s, cards[r].emb.o, c.emb.slabs, true} : c.emb;
+    if (draft_pack && ng == 1 && 2 * PACK_TO * D_KV > A_KEEP * c.sms) {   // the attention's last stage has no room for twelve blocks of two row tiles
+        draft_pack = 0;
+        if (getenv("GLIMMER_DRAFT_PACK")) fprintf(stderr, "[glimmer] GLIMMER_DRAFT_PACK: not on a card of %d SMs (48 at least), off\n", c.sms);
+    }
 #ifdef GL_CLOCKS
     each([&](Card& k) {
         const char* e = getenv("GLIMMER_CLOCKS");
@@ -85,6 +95,23 @@ void Engine::Impl::start() {
     if (att_set.segs != SEG_N || !att_set.shared) fprintf(stderr, "[glimmer] attention: %d key segments, branches %s\n", att_set.segs, att_set.shared ? "share their keys" : "apart");
     was.screen = c.d.screened, was.segs = att_set.segs, was.shared = att_set.shared, was.chunk = 1, was.ranges = RANGE_MIN, now = was;
     each([&](Card& k) { alloc(k); });
+#ifdef _WIN32
+    {   // the pools of the cards with K/V share what commit is left, beside the window rings of a card without K/V
+        int kv = 0;
+        double rings = 0;
+        for (int r = 0; r < ng; r++) {
+            const Card& k = cards[r];
+            if (k.nkv) kv++;
+            else rings += (double)cfg.slots * ((k.rings() ? WINDOW_LAYERS * KV_HEADS : 0) + (k.d.on ? D_LAYERS * k.d.nkv : 0)) * PAGE_B;
+        }
+        unsigned long long grows = 0;
+        commit_seen = (double)qe_win_commit_free(&grows);
+        fprintf(stderr, "[glimmer] RAM + pagefile: %.1f GB can still be used, %.1f GB of that by a pagefile that Windows makes larger\n", commit_seen / 1e9, grows / 1e9);
+        const double left = commit_seen - commit_margin(ng) - rings;
+        if (kv && left < 1e29) commit_cap = std::max((double)PAGE_B, left / kv);
+    }
+#endif
+    each([&](Card& k) { alloc_pool(k); });
     open_routes();
     if (ng > 1 && p2p && (streams || halves)) was.space = now.space = link_pace();
     open_fronts();
@@ -168,9 +195,10 @@ void Engine::Impl::choose_parts() {
         Card& k = cards[r];
         on(k);
         size_t fr, tot;
-        GL_CK(cudaMemGetInfo(&fr, &tot));
-        k.whole = e ? !strchr(e, '0' + r) : fits_whole(ng, r, (double)fr, cfg.slots);
-        if (!k.whole) fprintf(stderr, "[glimmer] card %d: %.1f GB free, %.1f needed for all weights: only its rows of the matrices\n", k.dev, fr / 1e9, (card_need(ng, r, true, cfg.slots) + (k.nkv ? PAGES_LEAST : 0.)) / 1e9);
+        GL_CK(qe_mem_info(&fr, &tot));
+        const double room = plan_free((double)fr, k.keep, embed_on_cards(ng));
+        k.whole = e ? !strchr(e, '0' + r) : fits_whole(ng, r, room, cfg.slots);
+        if (!k.whole) fprintf(stderr, "[glimmer] card %d: %.1f GB free, %.1f needed for all weights: only its rows of the matrices\n", k.dev, fr / 1e9, (card_need(ng, r, true, cfg.slots) + (k.nkv ? PAGES_LEAST : 0.) + fr - room) / 1e9);
     }
     if (!whole_cards()) cfg.max_rows = X_ROWS;               // prompts in gathered steps
     on(c);
@@ -290,7 +318,7 @@ void Engine::Impl::alloc(Card& c) {
     for (int i = 0; i < 64; i++) inv[i] = 1.f / powf(ROPE_THETA, 2.f * i / HD);
     GL_CK(cudaMemcpy(c.inv, inv, sizeof inv, cudaMemcpyHostToDevice));
     const size_t tb = tables(nullptr, cfg.max_rows, segs_of(cfg.max_rows, most_sms)).bytes;
-    c.tables = dev_alloc<char>(tb), c.block_tables = dev_alloc<char>(tables(nullptr, 64, segs_of(64, most_sms)).bytes);
+    c.tables = dev_alloc<char>(tb), c.block_tables = dev_alloc<char>(tables(nullptr, pass_table(blocks), segs_of(64, most_sms)).bytes);
     for (int i = 0; i < PLAN_SLOTS; i++) { c.tables_h[i] = pin_alloc<char>(tb); GL_CK(cudaEventCreateWithFlags(&c.tables_ev[i], cudaEventDisableTiming)); }
     c.logits = dev_alloc<float>((size_t)(GRAPH_ROWS + 1) * VOCAB);
     if (first) {
@@ -320,11 +348,19 @@ void Engine::Impl::alloc(Card& c) {
     a.tail = dev_alloc<char>((size_t)TREE_BRANCHES * c.nkv * TAIL_KV_B), a.twice = nullptr;
     c.slots.resize(cfg.slots);
     for (Slot& s : c.slots) s.pt = dev_alloc<uint32_t>((size_t)KV_HEADS * PT_N), s.rt = dev_alloc<uint32_t>(WINDOW_LAYERS * KV_HEADS), s.drt = dev_alloc<uint32_t>(D_LAYERS * D_KV);
+}
+void Engine::Impl::alloc_pool(Card& c) {
     size_t fr, tot;
-    GL_CK(cudaMemGetInfo(&fr, &tot));
+    GL_CK(qe_mem_info(&fr, &tot));
     const int rings = (c.rings() ? WINDOW_LAYERS * KV_HEADS : 0) + (c.d.on ? D_LAYERS * c.d.nkv : 0);
-    double want = cfg.pool_gb > 0 ? cfg.pool_gb * 1e9 : (double)fr - 6e8;
+    double want = cfg.pool_gb > 0 ? cfg.pool_gb * 1e9 : (double)fr - c.keep;   // (0.6 GB, or GLIMMER_KEEP_GB)
     if (!c.nkv) want = (double)cfg.slots * rings * PAGE_B;   // window rings only, of every slot
+    else if (commit_cap > 0 && commit_cap < std::min(want, (double)fr - 3e8)) {
+        fprintf(stderr, "[glimmer] card %d: the K/V pool is cut to %.2f GB of %.2f by the Windows commit limit (%.1f GB of RAM + pagefile left, %.1f GB of it kept for the server): "
+                        "a system-managed pagefile on a disk with free space, or a larger one, gives more context (docs/windows.md)\n", c.dev, commit_cap / 1e9, std::min(want, (double)fr - 3e8) / 1e9,
+                commit_seen / 1e9, commit_margin(ng) / 1e9);
+        want = commit_cap;
+    }
     const uint32_t pages = map_pool(c, (size_t)std::max((double)PAGE_B, std::min(want, (double)fr - 3e8)));
     c.pool.resize(pages);
     if (!c.nkv) fprintf(stderr, "[glimmer] card %d: %.2f GB, %u pages for %d window rings of %d pages\n", c.dev, pages * (double)PAGE_B / 1e9, pages, cfg.slots, rings);
@@ -337,18 +373,19 @@ std::vector<Gpu> gpus(const std::vector<int>& asked, int& present) {
     if (cudaGetDeviceCount(&present) != cudaSuccess) present = 0;
     std::vector<Gpu> v;
     for (int d : asked) {
-        Gpu g{d, false, 0, 0, 0.};
+        Gpu g{d, false, 0, 0, 0., keep_of(keep_list(), asked, d)};
         cudaDeviceProp pr;
         size_t fr = 0, tot = 0;
         if (d >= 0 && d < present && cudaGetDeviceProperties(&pr, d) == cudaSuccess) {
             g.arch = pr.major * 10 + pr.minor, g.sms = pr.multiProcessorCount;
-            g.ok = g.arch < 86 || (cudaSetDevice(d) == cudaSuccess && cudaMemGetInfo(&fr, &tot) == cudaSuccess);
+            g.ok = g.arch < 86 || (cudaSetDevice(d) == cudaSuccess && qe_mem_info(&fr, &tot) == cudaSuccess);   // (the figure that the pools go by)
             g.free = (double)fr;
         }
         v.push_back(g);
     }
     return v;
 }
+bool embedding_on_cards(int cards) { return embed_on_cards(cards); }
 void leave(const std::vector<int>& cards) { for (int d : cards) if (cudaSetDevice(d) == cudaSuccess) cudaDeviceReset(); }
 
 #ifdef GL_CLOCKS
@@ -433,22 +470,46 @@ Engine::~Engine() {
     }
     if (memory() == &p->mem) memory() = nullptr;
 }
-double Engine::warmup() {
-    const auto t0 = std::chrono::steady_clock::now();
-    if (!grow(0, GRAPH_ROWS + D_B)) return 0.;
+void Engine::record(const SteerRow& steer) {
     std::vector<int> ids(GRAPH_ROWS, 1);
     if (const int z = p->now.zero) {                         // rounds of several conversations have as few rows too, and a graph of their own
         sync(), p->now.zero = 0;
-        for (int n = 1; n <= std::min(z, 16); n++) forward({{0, 0, ids.data(), n, n}});
+        for (int n = 1; n <= std::min(z, 16); n++) forward({{0, 0, ids.data(), n, n, steer}});
         sync(), p->now.zero = z;
         std::vector<int> parent(WZ_TOK);                     // longer chains are not its rounds, trees are
         for (int i = 0; i < WZ_TOK; i++) parent[i] = i % 11 ? i - 1 : i ? 0 : -1;
-        for (int n = 17; n <= z; n++) forward({{0, 0, ids.data(), n, n, {}, parent.data()}});
+        for (int n = 17; n <= z; n++) forward({{0, 0, ids.data(), n, n, steer, parent.data()}});
     }
-    for (int n = 1; n <= GRAPH_ROWS; n++) forward({{0, 0, ids.data(), n, n}});   // the last of all: the drafter's warm-up takes the rows of the step before it
+    for (int n = 1; n <= GRAPH_ROWS; n++) forward({{0, 0, ids.data(), n, n, steer}});   // the last of all: the drafter's warm-up takes the rows of the step before it
+}
+double Engine::warmup() {
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!grow(0, GRAPH_ROWS + D_B)) return 0.;
+    auto free_now = [&] {                                    // bytes, of each card
+        std::vector<double> v;
+        for (int r = 0; r < p->ng; r++) { size_t f = 0, t = 0; p->on(p->cards[r]), v.push_back(qe_mem_info(&f, &t) == cudaSuccess ? (double)f : 1e18); }
+        p->on(p->c);
+        return v;
+    };
+    const std::vector<double> before = free_now();
+    record({});
+    const std::vector<double> behind = free_now();
     if (can_draft()) for (int n = 1; n <= GRAPH_ROWS; n++) for (int i = 0; i < (p->ng > 1 && p->p2p ? X_INST[0][X_CTX] : 1); i++) context({{0, GRAPH_ROWS, -1, 0, n}});
-    if (can_draft()) for (int n = 1; n <= D_BLOCKS; n++) draft(std::vector<Block>(n, Block{0, GRAPH_ROWS, 1, 0, 0}));   // the same place several times: only the graph matters
+    if (can_draft()) for (int n = 1; n <= (draft_pack ? std::clamp(p->cfg.slots, 8, p->blocks) : 8); n++) draft(std::vector<Block>(n, Block{0, GRAPH_ROWS, 1, 0, 0}));   // the same place several times: only the graph matters
     sync(), truncate(0, 0);
+    const char* e = getenv("GLIMMER_STEER_GRAPHS");          // 0: graphs of steps with a steering vector are recorded at first use, not at the start
+    if (p->c.vectors && !(e && !strcmp(e, "0"))) {           // those with a vector last: where the pool cannot give way for them, only they go short
+        const auto t1 = std::chrono::steady_clock::now();
+        p->pool_leaves(true);                                // (slot 0 has no page then: those that go are the last ones, which are taken first)
+        const std::vector<double> now = free_now();
+        bool fit = true;                                     // they are as large as those without
+        for (int r = 0; r < p->ng; r++) fit = fit && now[r] >= before[r] - behind[r] + 64e6;
+        if (fit && grow(0, GRAPH_ROWS + D_B)) {
+            record({0, 0, 0, LAYERS - 1, 1.f}), sync(), truncate(0, 0);
+            fprintf(stderr, "[glimmer] steering: the graphs of steps with a vector are recorded, %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count());
+        } else fprintf(stderr, "[glimmer] steering: no memory now for the graphs of steps with a vector, they are recorded at first use as far as there is room; without a graph such a step is a little slower\n");
+    }
+    p->pool_leaves(false);
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 // f on every card in turn, with that card as the current one
@@ -620,7 +681,7 @@ void Engine::save_page(int slot, int page, char* const* u) { p->page(slot, page,
 void Engine::load_page(int slot, int page, char* const* u) { p->page(slot, page, u, false); }
 void Engine::copies_done() { in_turn(*p, [&](Card& c) { GL_CK(cudaStreamSynchronize(c.copies)); p->joined(c.copies); }); }
 constexpr size_t HOST_SLAB = Engine::WIN_UNITS * Engine::UNIT_AT, HOST_PIECE = 3 * Engine::UNIT_AT;   // no copy crosses a unit
-char* Engine::host_slab(bool aside) { return slab_alloc(HOST_SLAB, HOST_PIECE, aside); }
+char* Engine::host_slab(bool aside) { return commit_short((double)HOST_SLAB) ? nullptr : slab_alloc(HOST_SLAB, HOST_PIECE, aside); }   // (Windows: none while RAM + pagefile are short)
 double Engine::host_most() const {
     double most = 1e18;
 #ifdef _WIN32

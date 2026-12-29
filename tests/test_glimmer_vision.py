@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Host parts of Glimmer's image tower (no GPU): the resize equals Pillow's byte for byte, token counts follow the processor's rule, weight
 layouts, the embedding cache; with nvcc (NVCC, or on the PATH) also jobs, memory and the order between streams of vision.cu on a stand-in for
-the CUDA runtime, and its memory beside the engine's other users.   python3 tests/test_glimmer_vision.py [room: only the last]"""
+the CUDA runtime, and its memory beside the engine's other users.   python3 tests/test_glimmer_vision.py [room [NAME]: only the last, or one check of it; rest: only the weights that go back]"""
 import json
 import math
 import os
@@ -78,22 +78,30 @@ def room(d, cxx, nvcc, vision_o):
     a = a if a >= 0 else state.index('struct Tower {')
     with open(os.path.join(d, 'gen_tower.inc'), 'w') as f:
         f.write(state[a:state.index('\n};', a) + 4])
+    with open(os.path.join(d, 'gen_margin.inc'), 'w') as f:   # what stays free on a card (GLIMMER_KEEP_GB, Windows: the commit); a tree from before: one number
+        a, m = state.find('inline double commit_left'), 'constexpr double FRONT_MARGIN = 600e6;\ninline bool commit_short(double) { return false; }\n'
+        if a >= 0:
+            b = state.index('inline bool commit_short', a)
+            f.write('#include "%s"\n' % os.path.abspath(os.path.join(src, 'common', 'vram_free.h')))
+            m = state[a:state.index('\n', b) + 1].replace('return 1e30;', 'return fake::commit;')   # (here the test says what is left)
+        f.write('namespace gl {\n' + m + '}\n')
     a = fronts.index('bool Engine::Impl::more_copies')
     with open(os.path.join(d, 'gen_fronts.inc'), 'w') as f:
         f.write('namespace gl {\n' + fronts[a:fronts.index('// ---- copies of a run', a)] + '}\n')
     if not os.path.exists(vision_o):
         subprocess.run([nvcc, '-O1', '-std=c++20', '-ccbin', cxx, '-gencode', 'arch=compute_86,code=compute_86', '--expt-relaxed-constexpr', '-c', os.path.join(g, 'vision.cu'), '-o', vision_o], check=True)
-    subprocess.run([nvcc, '-O1', '-std=c++20', '-ccbin', cxx, '-I', g, '-I', d, '-x', 'c++', '-c', os.path.join(HERE, 'glimmer_tower_room.cpp'), '-o', o[0]], check=True)
+    leaves = ['-DGL_LEAVES'] if 'pool_leaves' in open(os.path.join(g, 'memory_guard.cuh')).read() else []
+    subprocess.run([nvcc, '-O1', '-std=c++20', '-ccbin', cxx, *leaves, '-I', g, '-I', d, '-x', 'c++', '-c', os.path.join(HERE, 'glimmer_tower_room.cpp'), '-o', o[0]], check=True)
     subprocess.run([cxx, '-O1', '-std=c++20', '-c', os.path.join(g, 'capi_srv.cpp'), '-o', o[1]], check=True)
     subprocess.run([cxx, '-O1', '-std=c++20', os.path.join(src, 'common', 'load_safetensors.cpp'), o[0], o[1], vision_o, '-lpthread', '-o', o[2]], check=True)
-    r = subprocess.run([o[2], d], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
+    r = subprocess.run([o[2], d, *sys.argv[2:3]], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
     print(r.stdout, end='')
     if r.returncode not in (0, 1):
         print('FAIL  it ended with', r.returncode, r.stderr[-500:])
     return r.returncode != 0
 
 
-def tower(d, cxx):
+def tower(d, cxx, only=''):
     """vision.cu without a GPU: glimmer_vision_host.cpp, once more under the thread sanitizer"""
     nvcc = compiler()
     if not nvcc:
@@ -102,6 +110,8 @@ def tower(d, cxx):
     zeros(d)
     src, bad = os.path.join(HERE, '..', 'src'), 0
     for what, flags in (('all', []), ('race', ['-fsanitize=thread', '-g'])):
+        if only == 'rest' and what == 'race':
+            break
         o = [os.path.join(d, what + x) for x in ('.vision.o', '.host.o', '')]
         host = [y for x in flags for y in ('-Xcompiler', x)]
         cc = [nvcc, '-O1', '-std=c++20', '-ccbin', cxx, *host]
@@ -111,14 +121,21 @@ def tower(d, cxx):
             print('SKIP  the thread sanitizer: not installed' if flags else 'FAIL  link')
             bad += not flags
             continue
-        run = (['setarch', '-R'] if flags and shutil.which('setarch') else []) + [o[2], d, what]   # (the sanitizer wants a fixed address space)
-        r = subprocess.run(run, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=dict(os.environ, TMPDIR=d), timeout=300)
-        print(''.join(x + '\n' for x in r.stdout.splitlines() if x.startswith(('ok', 'FAIL', ' '*6)) or 'the process ends' in x), end='')
-        races = r.stdout.count('WARNING: ThreadSanitizer')
-        if flags:
-            print('ok  ' if not races else 'FAIL', f' {races} data races')
-        bad += r.returncode != 0 or races > 0
-    return bad + (room(d, cxx, nvcc, os.path.join(d, 'all.vision.o')) if not os.environ.get('GL_ROOM_SRC') else 0)
+        if only != 'rest':
+            bad += host_run(o[2], d, what, flags)
+        if not flags:                                        # the weights that go back: a process of its own, the switch is read once
+            bad += host_run(o[2], d, 'rest', flags, GLIMMER_TOWER_REST_S='0.2')
+    return bad + (room(d, cxx, nvcc, os.path.join(d, 'all.vision.o')) if not only and not os.environ.get('GL_ROOM_SRC') else 0)
+
+
+def host_run(exe, d, what, flags, **env):
+    run = (['setarch', '-R'] if flags and shutil.which('setarch') else []) + [exe, d, what]   # (the sanitizer wants a fixed address space)
+    r = subprocess.run(run, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=dict(os.environ, TMPDIR=d, **env), timeout=300)
+    print(''.join(x + '\n' for x in r.stdout.splitlines() if x.startswith(('ok', 'FAIL', ' '*6)) or 'the process ends' in x), end='')
+    races = r.stdout.count('WARNING: ThreadSanitizer')
+    if flags:
+        print('ok  ' if not races else 'FAIL', f' {races} data races')
+    return r.returncode != 0 or races > 0
 
 
 def main():
@@ -127,9 +144,13 @@ def main():
     exe, bad = os.path.join(d, 'unit'), 0
     try:
         cxx = shutil.which('g++-15') or shutil.which('g++')
-        if sys.argv[1:] == ['room']:
+        if sys.argv[1:2] == ['room']:
             zeros(d)
             bad = room(d, cxx, compiler(), os.path.join(d, 'vision.o'))
+            print('FAILED' if bad else 'all passed')
+            return bad
+        if sys.argv[1:] == ['rest']:
+            bad = tower(d, cxx, 'rest')
             print('FAILED' if bad else 'all passed')
             return bad
         subprocess.run([cxx, '-O2', '-std=c++20', '-Wall', '-fsanitize=address,undefined', os.path.join(HERE, 'glimmer_vision_unit.cpp'), '-lpthread', '-o', exe], check=True)

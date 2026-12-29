@@ -23,4 +23,19 @@ inline int first_gap(std::vector<std::pair<int, int>> used, int n) {
     return base;
 }
 
+// image rows among the first `n` ids of a prompt (ids >= first_id: common.h kImgToken)
+inline int image_rows(const int* ids, int n, int first_id) {
+    int c = 0;
+    for (int i = 0; i < n; i++) c += ids[i] >= first_id;
+    return c;
+}
+// the device ids of a prompt whose image rows start at table row `base`: image positions (>= first_id) in their order. The rows before
+// `from` are in the caches and never read: their images have no table row and become `pad`, a token of text, so that no id of a prompt
+// can name a row that is not its own
+inline void dev_ids(const int* ids, int n, int from, int base, int first_id, int pad, std::vector<int>& out) {
+    out.assign(ids, ids + n);
+    for (int i = 0, j = 0; i < n; i++)
+        if (ids[i] >= first_id) out[i] = i < from ? pad : first_id + base + j++;
+}
+
 }  // namespace qe_img

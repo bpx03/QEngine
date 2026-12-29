@@ -10,6 +10,8 @@
 #include <psapi.h>
 #include <dxgi1_4.h>
 #pragma comment(lib, "dxgi.lib")  // [win-pin-cap] qe_win_gpu_sysmem_budget
+#pragma comment(lib, "advapi32.lib")  // [glimmer-commit] RegGetValueA
+#include "qe_win_commit.h"
 #include <io.h>
 #include <stdarg.h>
 #include <sys/utime.h>
@@ -662,6 +664,77 @@ double qe_win_gpu_sysmem_budget(const char luid[8]) {
     }
     f->Release();
     return b;
+}
+
+long long qe_win_vram_free(const char* pci_bus_id) {
+    struct Mem { unsigned long long total, free, used; };   // nvmlMemory_t
+    static int (*by_bus)(const char*, void**) = nullptr;
+    static int (*mem)(void*, Mem*) = nullptr;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        void* h = dlopen("libnvidia-ml.so.1", 0);           // nvml.dll (System32, or the NVSMI folder of older drivers)
+        if (!h) return;
+        int (*init)() = (int (*)())dlsym(h, "nvmlInit_v2");
+        by_bus = (int (*)(const char*, void**))dlsym(h, "nvmlDeviceGetHandleByPciBusId_v2");
+        mem = (int (*)(void*, Mem*))dlsym(h, "nvmlDeviceGetMemoryInfo");
+        if (!init || !by_bus || !mem || init() != 0) by_bus = nullptr, mem = nullptr;
+    });
+    void* d = nullptr;
+    Mem m = {};
+    if (!pci_bus_id || !by_bus || !mem || by_bus(pci_bus_id, &d) != 0 || mem(d, &m) != 0) return -1;
+    return (long long)m.free;
+}
+
+// What the pagefile can still grow by, bytes: of the one that can grow most, if there are several (the careful side); 0: none, sizes set by hand, or not to be told
+struct QePageFiles {
+    double ram, page, most;
+    const char* set;   // PagingFiles of the registry
+};
+static BOOL CALLBACK qe_page_file(LPVOID ctx, PENUM_PAGE_FILE_INFORMATION i, LPCSTR name) {
+    QePageFiles* f = (QePageFiles*)ctx;
+    const char* c = strchr(name, ':');   // "C:\pagefile.sys", maybe behind "\??\"
+    if (!c || c == name || !strstr(c, "pagefile")) return TRUE;
+    const char root[4] = {c[-1], ':', '\\', 0};
+    ULARGE_INTEGER avail, total;
+    if (qe_pagefile_managed(f->set, root[0]) && GetDiskFreeSpaceExA(root, &avail, &total, nullptr))
+        f->most = std::max(f->most, qe_pagefile_growth(f->ram, i->TotalSize * f->page, (double)total.QuadPart, (double)avail.QuadPart));
+    return TRUE;
+}
+static double qe_page_files_growth(double ram) {
+    static char set[4096];   // (read once: a change of it is for the next start)
+    static std::once_flag once;
+    std::call_once(once, [] {
+        DWORD n = sizeof set - 2;
+        if (RegGetValueA(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management", "PagingFiles",
+                         RRF_RT_REG_MULTI_SZ, nullptr, set, &n) != ERROR_SUCCESS)
+            memset(set, 0, sizeof set);
+    });
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    QePageFiles f = {ram, (double)si.dwPageSize, 0., set};
+    if (set[0]) EnumPageFilesA(qe_page_file, &f);
+    return f.most;
+}
+
+unsigned long long qe_win_commit_free(unsigned long long* grows) {
+    if (grows) *grows = 0;
+    MEMORYSTATUSEX ms = {};
+    ms.dwLength = sizeof ms;
+    if (!GlobalMemoryStatusEx(&ms)) return ~0ull;
+    const double growth = qe_page_files_growth((double)ms.ullTotalPhys);
+    double job = -1.;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = {};
+    BOOL in_job = FALSE;
+    if (IsProcessInJob(GetCurrentProcess(), nullptr, &in_job) && in_job &&
+        QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &li, sizeof li, nullptr) &&
+        (li.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_PROCESS_MEMORY)) {
+        PROCESS_MEMORY_COUNTERS_EX pm = {};
+        pm.cb = sizeof pm;
+        GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof pm);
+        job = std::max(0., (double)li.ProcessMemoryLimit - (double)pm.PrivateUsage);
+    }
+    if (grows) *grows = (unsigned long long)growth;
+    return (unsigned long long)qe_commit_left((double)ms.ullAvailPageFile, growth, job);
 }
 
 void qe_win_mem_diag(char* buf, size_t n) {

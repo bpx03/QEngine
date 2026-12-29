@@ -250,7 +250,7 @@ endif()
 enable_testing()
 foreach(t comm_rule_unit drv_gate_unit xchg_seq_unit sample_rng_unit archive_order_unit pool_order_unit slot_policy_unit kv_disk_unit disk_eager_unit qfn_pp_plan_unit load_drop_unit host_pressure_unit w4_layout_unit
           env_unit graph_oom_unit guard_rule_unit host_budget_unit kv_evict_unit q8_layout_unit disk_tier_plan_unit disk_tier_ram_unit
-          ngram_rowcache_unit lk_budget_unit ring_fuzz_unit gemm_tune_key_unit ec_seed_unit qtypes_unit kv_place_unit smem_limit_unit
+          ngram_rowcache_unit lk_budget_unit ring_fuzz_unit gemm_tune_key_unit ec_seed_unit qtypes_unit kv_place_unit prefill_pick_unit smem_limit_unit
           dsv4_vguard_unit dsv4_plan_unit dsv4_vision_rows_unit mistral5_layout_unit lookup_host_unit mistral5_lookup_unit mistral5_jobs_summary_unit mistral5_pin_plan_unit mistral5_start_plan_unit mistral5_links_unit mistral5_own_plan_unit mtp_k_unit
           glimmer_pool_unit glimmer_order_unit glimmer_cards_unit glimmer_store_unit glimmer_vision_unit glimmer_basis_unit glimmer_exit_unit glimmer_together_unit glimmer_stream_unit)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.cpp)  # the Docker build stage has no tests/
@@ -393,6 +393,15 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_cold_unit.cpp)
     target_link_libraries(mistral5_cold_${ng}c_unit PRIVATE Threads::Threads)
     add_test(NAME mistral5_cold_${ng}c_unit COMMAND mistral5_cold_${ng}c_unit)
   endforeach()
+endif()
+# Mistral 5: opt-in online hot-expert promotion (router row replication offsets, swap selection, KeepL invalidation)
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/mistral5_promote_unit.cpp)
+  add_executable(mistral5_promote_unit tests/mistral5_promote_unit.cpp)
+  target_include_directories(mistral5_promote_unit PRIVATE src/models/mistral5)
+  target_compile_definitions(mistral5_promote_unit PRIVATE M5_NG=2)
+  find_package(Threads REQUIRED)
+  target_link_libraries(mistral5_promote_unit PRIVATE Threads::Threads)
+  add_test(NAME mistral5_promote_unit COMMAND mistral5_promote_unit)
 endif()
 # packed 4-bit K/V rows of DeepSeek (DSV4_KV_PACKED): the functions its kernels call, on the CPU; needs only the CUDA headers
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/dsv4_kvpack_unit.cpp AND NOT WIN32)

@@ -105,6 +105,7 @@ Engine::Impl::Impl(const Config& x) : Impl(x, nullptr) {
     if (cfg.mtp) par(NG, [&](int r) { c[r].use(), batch_init(r); });
     MCHECK(cfg.chunk >= 0 && cfg.chunk <= 65536, "chunk of 0..65536 rows");
     if (cfg.chunk) pf.reset(new Prefill(*this, cfg.chunk));
+    promo_init();
     ck.reset();
     pool_init();
     par(NG, [&](int r) { c[r].use(), preload_kernels(); });   // behind the pool: it keeps its size, the code goes into what is left free beside it, as before
@@ -210,7 +211,7 @@ void Engine::reset(const std::vector<std::vector<int>>& prompts) {
     e.pos = 0;
     e.spos.assign(e.cfg.seqs, 0), e.sbad.assign(e.cfg.seqs, 0), e.last = {}, e.batch.reset(), e.apart = false;
     e.samp.assign(e.cfg.seqs, {});
-    e.lk.clear();
+    e.lk.clear(), e.lk_rest.v.clear();
 }
 
 void Engine::begin(int seq, int pos) {
@@ -238,7 +239,7 @@ void Engine::begin(int seq, int pos) {
     }
     e.spos[seq] = pos, e.sbad[seq] = 0, e.apart = true;
     if (e.tab) e.samp[seq] = {};
-    if (LkSeq* l = e.lks(seq)) *l = LkSeq{};
+    if (e.lks(seq)) e.lk_rest.end(e.lk, seq);
 }
 
 double Engine::run(int steps) {
@@ -296,6 +297,7 @@ double Engine::run(int steps) {
     const int p0 = std::max(from, e.pos - AHEAD);
     for (int p = p0; p < e.pos; p++) for (int row = 0; row < R; row++) if (!e.sbad[row]) e.sbad[row] = bad(word(row, p));
     for (int p = p0; p < e.pos; p++) for (int row = 0; row < R; row++) check_bad(bad(word(row, p)), row, "position " + std::to_string(p));
+    e.promo_pass(done[0] * R);
     return t;
 }
 int Engine::token(int row, int p) const {
@@ -402,6 +404,15 @@ StartNeed start_need(const Config& c) {
     return n;
 }
 #endif
+bool rows_to_host(Config& c, int ctx, double image) {
+    bool all = true;
+    for (int g = 0; g < NG; g++) { size_t f = 0, t = 0; CU(use_rank(g)); CU(qe_mem_info(&f, &t)); all &= f / GIB - pool_spare(g) >= all2_gib(c.gdp8); }
+    if (all) return false;
+    const double tok = c.ram_tokens > 0 ? (double)c.ram_tokens : c.ram_gib * 1073741824. / (9. * 528);   // (bytes of the K/V rows of a position)
+    c.kv_ram = true, c.cold_keep = keep2_ram(ctx, rows_alloc(c), c.kv_cache, tok, image);
+    c.ram_most = (long long)(1.25 * pool2_ram(c.cold_keep, ctx, rows_alloc(c), c.kv_cache));   // what lies free beside all experts does not become a pool of many millions, whose rows the host would have to hold
+    return true;
+}
 // Bytes of a card that do not depend on the context (with the prefill's two windows of K/V rows), and bytes per token of context: 1,956 of the pool's pages and 197 that grow with Config::ctx
 // (grows_bytes, step_vram.cuh). The first measured with the server's 32 rows and the MTP layer ("Prompts
 // together"); steps of at most 8 rows need 0.35 GiB and 32 B per token less. The rest stays free. The context has to fit the pool once
@@ -410,7 +421,7 @@ int context_that_fits(const Config& c) {
     const double FIX[2][NG] = {{18.73, 18.72, 18.35}, {19.20, 19.19, 18.82}};
     const double ROWS = c.rows > 8 ? 0. : 0.35, TOK = (c.kv_ram ? 0.591 : c.kv_split ? 2.103 : 6.35) - (c.rows > 8 ? 0. : c.kv_split ? 0.031 : 0.094);   // GiB; KiB per token (K/V in host RAM: 197 + 396 index + 12 map, computed)
     if (c.cold == -2) {   // experts in host RAM as far as VRAM is short (capi.cpp's fallback): they leave M5_COLD_KEEP_GB free beside pool_spare, as on 2 cards (0.68 GiB of buffers measured there)
-        const double keep = env_double("M5_COLD_KEEP_GB", COLD_KEEP_GB);
+        const double keep = cold_keep_gb(c);
         return (int)std::max((keep - 0.68 + ROWS - (c.kv_ram ? 9. * c.kv_cache * 536 / 1073741824. : 0.)) * 1048576. / TOK - SPG * KVPG, 0.);
     }
 #elif M5_NG == 4
@@ -418,16 +429,16 @@ int context_that_fits(const Config& c) {
     const double f8 = beside_gib(true) + tensor_bytes(SHARE4, true, true) / GIB, fb = beside_gib(false) + tensor_bytes(SHARE4, false, true) / GIB, cold = c.cold > 0 ? 28. * c.cold * expert_bytes(ERM) / GIB : 0.;
     const double FIX[2][NG] = {{f8, f8, f8, f8}, {fb, fb, fb, fb}};
     const double ROWS = (MAXR - std::min(c.rows, (int)MAXR)) * ROWS_GIB + cold, TOK = (grows_bytes(NG, c.rows) + pool_bytes(NG, c.kv_ram)) / 1024.;
-    if (c.cold == -2) return (int)std::max((env_double("M5_COLD_KEEP_GB", COLD_KEEP_GB) - 0.68 + ROWS - (c.kv_ram ? 9. * c.kv_cache * 536 / 1073741824. : 0.)) * 1048576. / TOK - SPG * KVPG, 0.);
+    if (c.cold == -2) return (int)std::max((cold_keep_gb(c) - 0.68 + ROWS - (c.kv_ram ? 9. * c.kv_cache * 536 / 1073741824. : 0.)) * 1048576. / TOK - SPG * KVPG, 0.);
 #elif M5_NG == 2
     // 2 cards: the experts leave M5_COLD_KEEP_GB free beside pool_spare (load.cuh), whatever the card has; of that 0.68 GiB are buffers that do not depend on the context
     // (measured with the server's 32 rows and the MTP layer: a 655,360 context and a pool of 1,060,864 positions in 4 GiB). Per token 2,970 B of the pool's pages (1,024 rows of
-    // 9 layers per card in a page of 2,048 positions) and 196 that grow with Config::ctx; K/V in host RAM: 196 + 594 index + 12 map, computed. With M5_COLD set: a rough guess
-    const double keep = env_double("M5_COLD_KEEP_GB", COLD_KEEP_GB), FIX[2][NG] = {{21.0, 21.0}, {21.0, 21.0}};
-    const double ROWS = c.rows > 8 ? 0. : 0.35, TOK = (c.kv_ram ? 0.783 : 3.092) - (c.rows > 8 ? 0. : 0.047);
+    // 9 layers per card in a page of 2,048 positions) and 196 that grow with Config::ctx; K/V in host RAM: 196 + 594 index + 12 map, computed. With M5_COLD set: context2 (step_vram.cuh)
+    const int place = ahead_most(c.cold, ahead_want(), true);   // (whether the cards reach each other is not known yet)
+    const double keep = cold_keep_gb(c);
     // The real memory of the cards does not count here: what the experts leave free holds the largest context there is, so larger cards lose nothing by it; what is free beyond that goes to the pool (pool_init)
     static_assert((COLD_KEEP_GB - 0.68) * GIB / (grows_bytes(NG, MAXR) + pool_bytes(NG, false)) - SPG * KVPG >= SEL_NB * 4096., "two cards: M5_COLD_KEEP_GB's default is too small for the largest context");
-    if (c.cold < 0) return (int)std::clamp((keep - 0.68 + ROWS - (c.kv_ram ? 9. * c.kv_cache * 536 / 1073741824. : 0.)) * 1048576. / TOK - SPG * KVPG, 0., SEL_NB * 4096.);
+    if (c.cold < 0) return (int)std::clamp((keep - 0.68 + rows2_gib(c.rows) - cache2_gib(c.kv_ram, c.kv_cache)) * 1048576. / token2_kib(c.rows, c.kv_ram) - SPG * KVPG, 0., SEL_NB * 4096.);
 #elif M5_NG == 1
     // one card: the pool is made for the context first and the slots of the routed experts take what is left (the start plan: B4). The bound of this guess: everything but the routed experts, with no slot at all.
     // Nothing is measured yet: tensors by step_vram.cuh, the rest as three times a 3-card card's
@@ -441,8 +452,13 @@ int context_that_fits(const Config& c) {
     for (int g = 0; g < NG; g++) {
         size_t f = 0, t = 0;
         CU(use_rank(g));
-        CU(cudaMemGetInfo(&f, &t));
-        n = std::min(n, (f / 1073741824. - more - pool_spare(g) + ROWS - FIX[!c.gdp8][g] - (c.kv_ram ? 9. * c.kv_cache * 536 / 1073741824. : 0.)) * 1048576. / TOK);
+        CU(qe_mem_info(&f, &t));                             // (as pool_init)
+        const double room = f / 1073741824. - more - pool_spare(g);
+#if M5_NG == 2
+        n = std::min(n, context2(room, c.gdp8, c.rows, c.cold, place, c.kv_ram, c.kv_cache));
+#elif M5_NG == 1 || M5_NG == 3 || M5_NG == 4
+        n = std::min(n, (room + ROWS - FIX[!c.gdp8][g] - (c.kv_ram ? 9. * c.kv_cache * 536 / 1073741824. : 0.)) * 1048576. / TOK);
+#endif
     }
     return (int)std::max(n, 0.);
 }

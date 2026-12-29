@@ -1,6 +1,6 @@
 # Muse Glimmer 1.5 30B engine
 
-1 to 3 cards: `qe_create` takes those that help and logs which.
+1 to 3 cards: `qe_create` takes and logs those that help.
 
 ## Layout
 
@@ -11,9 +11,9 @@
 | `state.cuh` | a card |
 | `load.cuh`, `kernels/load_pack.cuh` | checkpoint to card, repacked there |
 | `step.cuh` | one step, all layers |
-| `drafter.cuh`, `kernels/drafter.cuh` | DFlash-2 drafter: loader, context rows, blocks of 16 |
+| `drafter.cuh`, `kernels/drafter.cuh` | DFlash-2 drafter: loader, context, blocks |
 | `kernels/drafter_*.cuh`, `drafter_basis.*` | its head behind a screen, and the basis of that |
-| `drafter_tree.h` | the drafts of a step's replies as trees, grown on the host |
+| `drafter_tree.h` | the drafts of a step's replies as trees; 9 to 12 share a pass |
 | `sample_rule.h`, `kernels/sample.cuh` | which token a row's logits, the seed and the position give |
 | `capi_srv.h`, `capi_srv.cpp` | conversations: reuse, branches, host copies, who gives way; rows of a step |
 | `capi.cpp`, `capi_exit.h` | C API (`server/qe_capi.h`) |
@@ -33,18 +33,18 @@
 | `kernels/step_quant.cuh`, `step_rows.cuh` | INT8 rows; one card: by columns |
 | `vision_work.cuh` | the tower between steps, in lent memory |
 | `memory_guard.cuh`, `memory_slab.h` | pool memory for others; host slabs |
-| `vision.h` | the image tower's interface and rules |
+| `vision.h` | the image tower's interface |
 | `vision.cu`, `vision_kernels.cuh`, `vision_video.cuh` | weights, batches, launches; kernels; video |
 | `vision_layout.h`, `vision_resize.h`, `vision_cache.h` | host only: layouts; resize; places of rows |
 
-From common: head, kv, memory, steer, lookup (`lookup_host.h`).
+From common: head, kv, memory, steer, lookup.
 
 Not used: moe, router, tier, hc.
 
 ## Build
 
 - `bash src/models/glimmer/build.sh` -> `build_glimmer/glimmer_run`, `build_glimmer/libqglimmer.so`. Windows: `CMakeLists.txt` -> `qglimmer.dll`.
-- Variables: `SWITCHES.md`; a user's own: `GLIMMER_SLOTS` (default `QE_MAX_SEQS`, else 16; at most 32), `GLIMMER_HOST_GB` (host copies; default 35 % of the RAM), `GLIMMER_POOL_GB` (default: what is free), `QE_VRAM_ADAPT=0` (the pool never gives way), `GLIMMER_DRAFTER` (directory, `off`), `GLIMMER_FRONT=0` (no copies of old keys on card 1), `GLIMMER_ROUTE=0` (three cards: each stores into both others, also where that is slow), `QE_VISION_CARDS=1` (videos on card 0), `QE_VISION_LOG=1` (its passes), `QE_EXIT_HOOK_S`.
+- Variables: `SWITCHES.md`; a user's own: `GLIMMER_SLOTS` (`QE_MAX_SEQS`, else 16; at most 32), `GLIMMER_HOST_GB`, `GLIMMER_POOL_GB`, `GLIMMER_KEEP_GB=a,b,c` (left free, as `--devices`), `QE_VRAM_ADAPT=0` (fixed pool), `GLIMMER_DRAFTER`, `GLIMMER_KEEP_DISTINCT=1` (near-copies go first), `GLIMMER_FRONT=0` (no copies on card 1), `GLIMMER_ROUTE=0` (each card stores into both others), `QE_VISION_CARDS=1`, `QE_VISION_LOG=1`, `QE_EXIT_HOOK_S`.
 - The image tower alone: `tools/glimmer/vision_test.sh build`; without `-use_fast_math`, with `--expt-relaxed-constexpr`.
 
 ## Without P2P
@@ -53,9 +53,8 @@ Not used: moe, router, tier, hc.
 
 ## Checks before a PR
 
-- No GPU: `tools/glimmer/win_check.sh` (MSVC refuses); `tests/glimmer_*_unit.cpp` (pages, order check, choice of cards, conversations); `tests/glimmer_close_unit.py`; `python3 tests/test_glimmer_vision.py` (resize, layouts, cache; with nvcc also `vision.cu` on a CUDA stand-in).
+- No GPU: `tools/glimmer/win_check.sh` (MSVC refuses); `tests/glimmer_*_unit.cpp` (pages, order, cards, conversations; `slab`: on a card); `tests/glimmer_close_unit.py`; `python3 tests/test_glimmer_vision.py` (resize, layouts, cache; with nvcc also `vision.cu` on a CUDA stand-in).
 - Benches in `tools/glimmer/`: `go_test.sh`, `pf_test.sh` (products; chunks), `round_test.sh`, `att_test.sh` (attention; `GL_BITS=1`: same bits).
-- Tuning: `glimmer_run --arms "-;kp4=0;pick=128;segs=24"`: settings in turn.
 - Engine: `tests/glimmer_start_test.py`; `glimmer_run --nll` (`tools/glimmer/gl_ref.py`), `--bits`, `--turns`, `--arms "A;B" --twin 2` (real rounds).
 - Several cards: `--devices 0,1,2 --bits --ref FILE` gives the bits of one card. After a change of an exchange or a launch also with `GLIMMER_STALL=N` (cards late at random) and `GLIMMER_ORDER=1`.
 - Server: `tests/glimmer_live_test.py`, `tests/glimmer_image_live_test.py`, `tests/glimmer_video_live_test.py`, `tests/glimmer_params_live_test.py` (start the server with its vector), `tests/glimmer_long_test.py` (long histories; also with `GLIMMER_POOL_GB=0.9`), `tests/glimmer_vram_test.py`.
@@ -69,19 +68,22 @@ Not used: moe, router, tier, hc.
 - fp32 rows of `HID` values lie in the order `f32_at`: use `ld16` / `st16`.
 - INT8 rows cannot show NaN: one that is not finite says so in its largest value (`int8_row`).
 - `AttP::q8` holds row tiles for `Card::qtiles` in all: a launch with more K/V heads divides them (`qcap`).
-- Pages hold any old data. What is read for a position not written yet must have no effect, not even by NaN: `--bits` overwrites all pages first.
-- The server asks for `qe_spec_io` and `qe_mask_buffer` once per slot and keeps the pointers.
+- Pages hold any old data. What is read for a position not written yet must have no effect, not even by NaN (`--bits`).
+- The server keeps the pointers of `qe_spec_io` and `qe_mask_buffer`.
 - Several cards: no sum may cross a card. A launch in `prefill_ranges.cuh` reports its memory (`note`) for the order check.
 - A gathered step writes the window rows of its K/V head only: `Impl::synced`.
 - Cards may have unequal numbers of SMs: a table's layout follows `most_sms` (test: `GLIMMER_TEST_SMS`).
 - The text must not depend on drafts: `glimmer_run --gen N`, `--drafts 0` and 15: same tokens.
-- Trees of drafts (`Run::parent`): a branch's K/V lies in private copies of the last tiles (`attention_plan.h`), its ancestors at their true positions, until `Engine::accept`, before the next step. That moves whole tiles: keys behind the accepted row are anybody's (`Conv::high`). Rows do not follow their ancestors: what looks at "the rows before" (penalties, masks) takes one chain.
-- A step brings up to 64 tokens (`qe_step_tokens`: the server holds the limit that long before a forced close).
+- Trees of drafts (`Run::parent`): a branch's K/V lies in private copies of the last tiles (`attention_plan.h`), its ancestors at their true positions, until `Engine::accept`, before the next step. That moves whole tiles: keys behind the accepted row are anybody's (`Conv::high`). Penalties and masks take one chain.
+- A step brings up to 64 tokens (`qe_step_tokens`: the server's limits count on it).
+- Not Meta's scheme: window K/V in INT8 (Meta: BF16), and Q, K, V and attention weights on 8 bits in all layers.
 - Attention: a row's keys are cut by its own position only (`seg_tiles`), never by the launch: else a batch has other bits.
 - Products: every kernel rounds a group's term by `term` (`kernels/format.cuh`) and adds it as int32: a row's bits do not depend on kernel, row count or grid.
 - Launches whose blocks wait row by row for other cards: never more blocks than fit on the card (`waiting_blocks`), else unequal cards stand.
 - Attention kernels wait for all their blocks: one block per SM, no second one on the card. `attention_zero.cuh` repeats the other's arithmetic: change both.
-- `Conv::ids` name an image's positions by its content (ids from `IMG_TOKEN` on, compared as tokens are); only the ids of a run name rows.
+- `Conv::ids` name an image's positions by its content (ids from `IMG_TOKEN` on); only the ids of a run name rows.
+- `qe_vision_job`: absent images need their K/V, `Sessions::begin` checks (`least`, else -7); such a prompt joins no other (`fresh`).
+- `qe_create` records the graphs, steered ones last; the pool gives way (`pool_leaves`), then the context is set.
 - Pages of the pool can move (`Engine::Impl::clear`): page numbers live in `Slot` and its device tables only.
 - Writers of a pool page call `KvPool::written`: card 1 may have a copy.
 - Image tower: q, k, v and the wide activations share one region of the work block: a writer waits for its last user.

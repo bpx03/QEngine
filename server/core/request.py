@@ -3,6 +3,8 @@ variables, structured output and tool_choice of a request, content parts and inp
 import json
 import re
 
+from starlette.requests import ClientDisconnect
+
 from features import tool_choice
 from features.grammar import GrammarError, schema_of
 import formats
@@ -387,10 +389,28 @@ def _parts_error(where, c, anthropic):
     return None
 
 
+class NotJson(str):
+    """Stands for a request body that is no JSON: why"""
+
+
+async def json_body(req):
+    """The JSON value of a request's body. One that is no JSON: NotJson, which request_shape_error answers with HTTP 400 in each API's own form"""
+    try:
+        return await req.json()
+    except ValueError as ex:  # (JSONDecodeError, UnicodeDecodeError: they name the place, never the text)
+        return NotJson(f"the request body is not valid JSON: {ex}")
+    except RecursionError:
+        return NotJson("the request body is not valid JSON: nested too deeply")
+    except ClientDisconnect:  # (nobody reads the answer: only no traceback in the log)
+        return NotJson("the client left while it sent the request body: no valid JSON")
+
+
 def request_shape_error(body, anthropic=False):
     """(param, message) for a request whose fields have the wrong JSON types (HTTP 400 invalid_request_error instead of
     an exception in the message conversion or the template: a 500), None: fine. Checks only what the conversion reads;
     values that worked before still do (review PR-500)."""
+    if isinstance(body, NotJson):
+        return None, str(body)
     if not isinstance(body, dict):
         return None, "the request body must be a JSON object"
     msgs = body.get("messages")

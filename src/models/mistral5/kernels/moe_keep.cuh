@@ -51,6 +51,8 @@ template <class K> DI void keep_pick(const K& p, int* v, int* lt, int* od, int n
     if (t == 0) k.now = now;
     __syncthreads();
 }
+// Expert e leaves its place (moe_promote.cuh: another expert has its number now); the place is the next one to be given out
+DI void keep_drop(KeepL& k, int e) { const int s = k.at[e]; if (s >= 0) k.at[e] = k.who[s] = k.last[s] = -1; }
 // Where w1 of a number is read; how far behind that it goes besides (0: nowhere). 32 bits: one register in the loops of the products, which are at the limit of blocks an SM
 DI const char* w1_from(const GemvP& p, int id) { return p.w + (u64)(KEEP ? id & 0xffff : id) * p.estride; }
 DI unsigned w1_to(const GemvP& p, int id) { return KEEP && id >> 16 > 0 ? (unsigned)(NEXP - 1 + (id >> 16) - (id & 0xffff)) * (unsigned)p.estride : 0u; }

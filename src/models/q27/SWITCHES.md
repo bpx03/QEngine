@@ -82,7 +82,7 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `QE_EARLY_FUSED` | user | 2 | `step.inc:161` | `true` |  |
 | `QE_EARLY_GEMV` | user | 1 | `step.inc:148` | `0` |  |
 | `QE_EARLY_RANKS` | internal | 1 | `step.inc:157` | `7` | GPUs using it |
-| `QE_END_CUT` | internal | 2 | `engine_setup.inc:177` | `end_cut_` | prompt-end state one token before the end when at least QE_END_CUT tokens are prefilled (an identical promp... |
+| `QE_END_CUT` | internal | 2 | `engine_setup.inc:177` | `end_cut_` | prompt-end state one token before the end when at least QE_END_CUT tokens or a new image are prefilled (an... |
 | `QE_GLU` | internal | 2 | `load.inc:251` | `glu_` |  |
 | `QE_GRAPHS_BATCH` | internal | 1 | `load.inc:233` | `24` |  |
 | `QE_GRAPHS_SPEC` | internal | 1 | `load.inc:232` | `64` | ~7 MB of VRAM per decode-step graph; GPU headroom after the slots is ~1 GB on a card that also drives a des... |
@@ -162,9 +162,9 @@ Generated from the code by the maintainer; do not edit by hand. Every environmen
 | `QE_POOL_TOKENS` | user | 1 | `kv_plan.inc:15` | `SIZE_MAX` |  |
 | `QE_PREFILL_INT8` | internal | 1 | `load.inc:398` | `1` |  |
 | `QE_PREFILL_OVERLAP` | internal | 1 | `prefill_chunk.inc:36` | `1` |  |
-| `QE_PREFILL_TAIL` | internal | 1 | `prefill_start.inc:674` | `32` | a chunk just past a multiple of 256 rows costs a whole extra block of the prefill GEMMs (1036 tokens: 309 m... |
+| `QE_PREFILL_TAIL` | internal | 1 | `prefill_start.inc:673` | `32` | a chunk just past a multiple of 256 rows costs a whole extra block of the prefill GEMMs (1036 tokens: 309 m... |
 | `QE_PREFIX_GB` | user | 4 | `engine_setup.inc:320` | `8.0` |  |
-| `QE_PROF_AT` | internal | 1 | `prefill_start.inc:677` | `-1` | debug: nsys --capture-range=cudaProfilerApi on one chunk |
+| `QE_PROF_AT` | internal | 1 | `prefill_start.inc:676` | `-1` | debug: nsys --capture-range=cudaProfilerApi on one chunk |
 | `QE_RAM_WAIT_S` | user | 1 | `engine_setup.inc:526` | `20.0` |  |
 | `QE_RESERVE_GB` | user | 3 | `drafter_dfl.inc:93` |  |  |
 | `QE_SHARE_PREFIX` | user | 2 | `engine_setup.inc:542` | `share_prefix_` |  |

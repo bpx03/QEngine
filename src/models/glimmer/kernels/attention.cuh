@@ -49,6 +49,7 @@ struct AttP {
     const WzP* zero;                                         // window layers: the plan of k_winzero (kernels/attention_zero.cuh) for this step, null: k_attention
 };
 constexpr int A_W = UTILES, A_LD = 4;                        // warps with rows; in global layers: warps that only load key tiles
+constexpr int A_KEEP = 4;                                    // DEC: row tiles of a block that wait for stage 3: a plan has at most so many splits a block
 template <bool GLOB> constexpr int A_TH = (A_W + (GLOB ? A_LD : 0)) * 32;   // threads of a block
 constexpr int A_S = 4, A_LA = 2, A_JG = 4, A_NAP = 200;   // slots, tiles a warp fills ahead, groups of 8 keys scored at once; ns between two questions of a loading warp (50 to 500: the same time)
 struct Yes { static constexpr bool value = true; };
@@ -645,7 +646,7 @@ template <bool GLOB, bool DEC, int GIN = 0, int KEYS = KEYS_ALL> __global__ void
     grid_barrier(a.sync, grid);
 
     // ---- stage 2: a block takes a row tile of a split unit, each of its first 8 warps 2 x 8 dims (n = 2 warp, + 1) of its 16 rows
-    constexpr int KEEP = 4;                                   // DEC: row tiles of a block that wait for stage 3
+    constexpr int KEEP = A_KEEP;
     uint32_t kept[KEEP][2][2];
     float* rowmax = reinterpret_cast<float*>(sm + A_SMEM<GLOB> - 1024);   // [warp][16]
 #pragma unroll 1

@@ -58,6 +58,7 @@ class Job:
     cut_think = (False, True)  # tool_choice none, no grammar tier, no ThinkControl: (inside <think>, no answer yet)
     bias = None  # [logit-bias] the reply's logit_bias.BiasMap (the request's on top of the server default), None: none
     lp = None  # OpenAI logprobs: top_logprobs of each token, None: off (no engine or token work at all)
+    due = False  # [gl15-img-again] out of the queue: its thread decodes images that the start needs after all (Generator.bring_images)
     lp_row = 0  # logprobs: the row of the token being fed
 
     def n_out(self):

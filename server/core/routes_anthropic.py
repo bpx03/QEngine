@@ -18,7 +18,7 @@ from core.detok import LpText
 from core.history import LATER
 from core.job import Cancelled
 from core.request import (InputError, OMITTED_NOTE, OMITTED_PARTS, UNSUPPORTED_PARTS, anthropic_kwargs, bad_param, content_parts,
-                          guard_budget, image_part, no_part, video_part, reply_thinking, request_shape_error, structured, template_kwargs,
+                          guard_budget, image_part, json_body, no_part, video_part, reply_thinking, request_shape_error, structured, template_kwargs,
                           tool_choice_of)
 from core.runtime import KEEPALIVE, keepalive_due, stamped
 from core.stats import log_stats, timings
@@ -331,7 +331,7 @@ def add_routes(app, gen, args, model_name):
     """POST /v1/messages/count_tokens and /v1/messages on the FastAPI app (build_app)."""
     @app.post("/v1/messages/count_tokens")
     async def count_tokens(req: Request):
-        body = await req.json()
+        body = await json_body(req)
         bad = request_shape_error(body, anthropic=True)
         if bad:
             return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": bad[1]}},
@@ -354,7 +354,7 @@ def add_routes(app, gen, args, model_name):
 
     @app.post("/v1/messages")
     async def messages(req: Request):
-        body = await req.json()
+        body = await json_body(req)
         bad = request_shape_error(body, anthropic=True)
         if bad:
             return JSONResponse({"type": "error", "error": {"type": "invalid_request_error", "message": bad[1]}},

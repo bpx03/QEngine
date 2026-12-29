@@ -990,7 +990,7 @@ static void pieces_of_rows() {
 }
 // step_vram.cuh against what was measured on 3 cards and on 2 (mistral5.md): experts 14.87 and 22.31 GiB a card, the original mode 0.47 GiB more than the fast one; 197 B a token of the context, 32 less with 8 rows (computed)
 static void vram() {
-    const Share two{2048, 8, 12, 384, 131072, 2};
+    const Share two = SHARE2;
     const double e3 = 28. * NEXP * expert_bytes(1365) / GIB, e2 = 28. * NEXP * expert_bytes(2048) / GIB;
     chk(fabs(e2 - 22.31) < 0.01 && fabs(e3 - 14.87) < 0.02, "experts of a card");
     const double t3 = tensor_bytes(SHARE3, true, true) / GIB, d = tensor_bytes(SHARE3, false, true) / GIB - t3;
@@ -998,6 +998,30 @@ static void vram() {
     chk(beside_gib(true) > 0.8 && beside_gib(true) < 2.5 && fabs(beside_gib(true) - beside_gib(false)) < 0.1, "what a card holds besides the tensors");
     chk(fabs(grows_bytes(3, 32) - 196.7) < 0.1 && fabs(grows_bytes(3, 32) - grows_bytes(3, 8) - 32) < 0.1, "bytes a token of the context");
     chk(fabs(pool_bytes(3, false) - 1980) < 1 && fabs(pool_bytes(3, true) - 408) < 1, "bytes a position of the pool");
+    // [m5-cold-context] issue #222: 2 cards of 16 and 12 GB with all experts in host RAM have the context that was asked for, not 4,096. Free before the load, less the reserve, 8 rows, K/V in VRAM
+    // or index rows and a row cache of 8,192. context2 is what the engine calls (context_that_fits, step.cuh)
+    auto ctx2 = [](double room, int cold, bool ram) { return context2(room, true, 8, cold, cold < 32 ? 0 : 80, ram, 8192); };
+    chk(fabs(token2_kib(32, false) * 1024 - grows_bytes(2, 32) - pool_bytes(2, false)) < 1 && fabs(token2_kib(32, true) * 1024 - grows_bytes(2, 32) - pool_bytes(2, true)) < 7 && fabs((token2_kib(32, false) - token2_kib(8, false)) * 1024 - 48) < 1, "bytes a token of the context, 2 cards");
+    chk(ctx2(10.5 - 0.47, 512, false) >= 262144 && ctx2(10.5 - 0.47, 512, true) >= 262144, "context of a 12 GB card, all experts in host RAM");
+    chk(ctx2(10.5 - 0.47, 480, false) >= 262144 && ctx2(14.4 - 0.93, 373, false) >= 262144, "context of 12 and 16 GB cards, some experts in VRAM");
+    chk(ctx2(10.5 - 0.47, 300, false) < 4096, "a card that is too small for the experts it is to hold");
+    chk(fabs(fixed2_gib(true, 512, 80) - 0.35 - 5.0) < 0.15, "fixed bytes of a card of two, all experts in host RAM: measured 5.0 GiB with 8 rows");
+    // [m5-2c-kvram] two cards, K/V rows in host RAM by default: what the experts leave free serves the context that is asked for by the reckoning of the start (context_that_fits), a pool with more room for 8
+    // conversations than the one on the cards had, and for 32 short ones (1,202,176 positions, a state 14,336), the largest image beside a whole conversation, and what M5_KV_RAM_TOKENS asks for, up to the 4 GiB of before. Measured on
+    // two 3090 with 2.07 GiB: 2,281,472 positions, 8.6 % more than reckoned (qengine Q50)
+    chk(fabs(pool2_ram(2.0705, 262144, 32, 32768) / 2281472 - 0.92) < 0.01, "two cards: the pool against the measured one");
+    if (NG == 2)                                           // (KVPG is that of the build)
+    for (int rows : {8, 32}) for (int cache : {8192, 32768}) for (int ctx = 8192; ctx <= 1 << 20; ctx += 8192) {
+        const double k = keep2_ram(ctx, rows, cache, 0, 0), i = keep2_ram(ctx, rows, cache, 0, 750e6), big = keep2_ram(ctx, rows, cache, 2e6, 0), huge = keep2_ram(ctx, rows, cache, 1e9, 0);
+        chk((k - 0.68 + rows2_gib(rows) - cache2_gib(true, cache)) * 1048576. / token2_kib(rows, true) - SPG * KVPG >= ctx * 0.998, "two cards: the context that is asked for");
+        chk(pool2_ram(k, ctx, rows, cache) - 8 * ST2 >= 1202176 - 8 * 14336, "two cards: 8 conversations have more room than with the rows on the cards");
+        chk(pool2_ram(k, ctx, rows, cache) >= 32 * (ST2 + 2 * KVPG) * (ctx <= 1 << 18), "two cards: 32 short conversations at once");
+        chk(pool2_ram(big, ctx, rows, cache) >= 2e6 - 1 && huge <= std::max(4., k), "two cards: the pool that is asked for, within 4 GiB");
+        chk(pool2_ram(i, ctx, rows, cache) * pool_bytes(2, true) - 750e6 >= ctx * pool_bytes(2, true) - 1, "two cards: an image beside a whole conversation");
+        chk(k < 2.2, "two cards: nearly half of the 4 GiB holds experts");
+    }
+    chk(all2_gib(true) > 30 && all2_gib(true) < 33 && all2_gib(false) < 34, "cards of 48 GB hold all experts: their rows stay there");
+    for (int cold = 0; cold <= 512; cold++) for (bool g : {true, false}) chk(fixed2_gib(g, cold, cold < 32 ? 0 : 80) <= 21.0 && fixed2_gib(g, cold + 1, 80) <= fixed2_gib(g, cold, 80), "never less context than before, never less for more experts in host RAM");
     printf("  tensors of a card, GiB, fast / original: 2 cards %.2f / %.2f, 3 cards %.2f / %.2f, 4 cards %.2f / %.2f; besides them %.2f / %.2f (32 rows)\n", tensor_bytes(two, true, true) / GIB, tensor_bytes(two, false, true) / GIB, t3, t3 + d,
            tensor_bytes(SHARE4, true, true) / GIB, tensor_bytes(SHARE4, false, true) / GIB, beside_gib(true), beside_gib(false));
     printf("  4 cards before the pool: 32 rows %.2f, 16 rows %.2f, 8 rows %.2f GiB; a position of the pool %.0f B, %.0f with K/V in host RAM; a token of the context %.0f B, %.0f with 8 rows; one cold expert a layer %.1f MB\n", beside_gib(true) + tensor_bytes(SHARE4, true, true) / GIB,

@@ -12,19 +12,16 @@ the parser may not see it). Strings and scalars are written as they are, lists a
 Only the real control tokens count (content_markers.mark): the same strings written as text are text.
 Thinking budget, tool_choice and structured output work on the headers: formats/glimmer_masks.py.
 """
-import collections
-import hashlib
 import html
 import json
 import re
-import threading
-from datetime import datetime
 
 from content_markers import OUT_MARK, mark, unmark
 from core.history import once
 from core.runtime import diag
 from features.think_budget import EffortRules
 from formats.base import ChatFormat
+from formats.dates import Dates
 from formats.glimmer_masks import GlimmerThinkIds, GlimmerTier, SchemaReply
 from formats.settled import Rule
 from formats.tools import _schema_types, _tool_props, coerce_tool_arg
@@ -40,6 +37,7 @@ _CALL_HEAD = re.compile(r"\s*(?:<atem:function_calls>\s*)?")
 _SECOND = re.compile(r"</atem:invoke>\s*<atem:invoke\s")
 _CALL = re.compile(r"to=(\S+?)" + re.escape(MESSAGE) + r"(.*?)" + re.escape(EOM), re.S)
 _NEXT = re.compile(r'</atem:parameter>\s*(?:<atem:parameter name="([^"]*)">|</atem:invoke>\s*(?:</atem:function_calls>\s*)?\Z)')
+_TAG = re.compile(r"</?atem:")
 END_PARAM, END_INVOKE, END_CALLS = "</atem:parameter>", "</atem:invoke>", "</atem:function_calls>"
 EFFORTS = {"none": "low", "minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "xhigh"}
 BOS = "<|begin_of_text|>"
@@ -84,32 +82,6 @@ def effort(kw):
     if e is not None:   # (an unknown level goes to the template, which refuses it: HTTP 400)
         kw["reasoning_effort"] = EFFORTS.get(e.strip().lower(), e) if isinstance(e, str) else e
     return kw
-
-
-class Dates:
-    """The date in a conversation's system message. The template writes today's: at midnight every conversation would differ from its
-    cached tokens at the first line. So a conversation keeps the date of its first request. Known by its system message, first user
-    message and first reply; at the first request with a reply by the two alone. One without a reply is new and gets today's."""
-
-    def __init__(self, keep=4096, today=lambda: datetime.now().strftime("%Y-%m-%d")):
-        self.d, self.keep, self.today, self.mu = collections.OrderedDict(), keep, today, threading.Lock()
-
-    def of(self, messages):
-        k = next((i for i, m in enumerate(messages) if m.get("role") == "user"), len(messages) - 1)
-        root = [[m.get("role"), m.get("content")] for m in messages[:k + 1]]
-        reply = next(([m.get("content"), m.get("tool_calls")] for m in messages if m.get("role") == "assistant"), None)
-        new, key = (hashlib.blake2b(json.dumps(x, sort_keys=True, default=str).encode("utf-8", "surrogatepass"), digest_size=16).digest()
-                    for x in (root, [root, reply]))
-        with self.mu:
-            if reply is None:
-                key, day = new, None
-            else:
-                day = self.d.pop(key, None) or self.d.get(new)
-            day = self.d[key] = day or self.today()
-            self.d.move_to_end(key)
-            while len(self.d) > self.keep:
-                self.d.popitem(last=False)
-        return day
 
 
 class GlimmerParser:
@@ -225,10 +197,26 @@ def json_call(to, body):
     return (html.unescape(m.group(1)) if m else to, a) if isinstance(a, dict) else None
 
 
+def _plain_from(body):
+    """Where the plain end of a call begins: the first closing tag of a parameter behind which nothing but whole parameters without a tag in their values comes, up to the
+    end of the call. One look at each tag, from the last one back"""
+    t = _tail(body)[0]
+    tags, plain, end = [m.start() for m in _TAG.finditer(t)], len(body), len(t)
+    for i in range(len(tags) - 1, -1, -2):
+        if not t.startswith(END_PARAM, tags[i]) or t[tags[i] + len(END_PARAM):end].strip():
+            break
+        plain = tags[i]
+        if not i or not _PARAM.match(t, tags[i - 1]):
+            break
+        end = tags[i - 1]
+    return plain
+
+
 def read_call(body, props, ended):
     """One message's call, or None. Nothing but its own tags may stand in front of it and of its first parameter. A value ends at a closing tag that the next parameter or the end of the call follows; where
     the schema is known, a parameter it does not have, or one that was already given, is text of the value (a file that quotes
-    this format)."""
+    this format), but behind a value that opens no tag, in the plain end of a call (_plain_from) or whole and right in front of one that the tool has and that is new: the
+    model writes parameters that a tool does not have (#228), also between a path and a text that quotes this format. Given twice: the last one."""
     m = _INVOKE.search(body)
     if not m or not _CALL_HEAD.fullmatch(body, 0, m.start()):
         return None
@@ -244,14 +232,28 @@ def read_call(body, props, ended):
     p = _PARAM.search(body, pos)
     if body[pos:p.start() if p else len(_tail(body)[0])].strip():   # (a broken parameter tag, or something else than parameters)
         return None
+    plain = None
+    new = lambda k: html.unescape(k) in known and html.unescape(k) not in args and html.unescape(k) != key  # noqa: E731
+
+    def whole_one(at):  # the value that begins at `at` has no tag in it, and a new parameter of the tool follows
+        t = _TAG.search(body, at)
+        n = _NEXT.match(body, t.start()) if t else None
+        return n is not None and n.group(1) is not None and new(n.group(1))
     while p:
         key, start, at = html.unescape(p.group(1)), p.end(), p.end()
+        opens = None  # the first tag that the value opens
         while True:
             e = _NEXT.search(body, at)
             if not e:
                 return None
             k = e.group(1)
-            if k is None or not known or (html.unescape(k) in known and html.unescape(k) not in args and html.unescape(k) != key):
+            if k is None or not known or new(k):
+                break
+            if plain is None:
+                plain = _plain_from(body)
+            if opens is None:
+                opens = body.find("<atem:", start)  # (the parameter found is one: never -1)
+            if e.start() < opens and (plain <= e.start() or whole_one(e.end())):
                 break
             at = e.start() + len(END_PARAM)
         sch = (known or {}).get(key)

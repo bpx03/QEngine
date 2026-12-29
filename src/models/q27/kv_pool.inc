@@ -119,7 +119,7 @@ size_t Worker::free_bytes() const {
     CUDA_CHECK(cudaSetDevice(device));
     gemv_workspace_init();
     size_t fr, tot;
-    CUDA_CHECK(cudaMemGetInfo(&fr, &tot));
+    CUDA_CHECK(qe_mem_info(&fr, &tot));
     return fr;
 }
 
@@ -281,7 +281,7 @@ void Worker::alloc_pool(size_t tokens) {
 size_t Worker::free_mem() const {
     size_t f = 0, t = 0;
     CUDA_CHECK(cudaSetDevice(device));
-    CUDA_CHECK(cudaMemGetInfo(&f, &t));
+    CUDA_CHECK(qe_mem_info(&f, &t));
     return f;
 }
 

@@ -158,6 +158,7 @@ void Engine::Impl::launch_block(Card& c, int b, int cap) {
         be = (double)TOPK * R;
         up = gemv(l.up, c.latn + LATR * r, LAT, c.pup, RS, c.ssl, LAT);
         gat = Gather<>{{ex(RB1), c.yrd, l.bias, c.lat, c.ids, c.ew, c.kmin, c.kscale}};
+        promo_of(gat.p, c, l);
         if (KEEP && l.keep.k && R == 1) {                                // w1 by its own numbers
             KeepP kp = l.keep;
             e1.ids = kp.to = c.ids + c.rows * ISS, gat.kp = keep_of(kp);

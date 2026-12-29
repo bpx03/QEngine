@@ -906,6 +906,8 @@ def images():
     r = chat(long + [{"role": "assistant", "content": r[1]}, {"role": "user", "content": [{"type": "text", "text": "And now?"}, {"type": "image_url", "image_url": {"url": u}}]}])
     check("images", "the url named again behind the reply: the old one stays, the new one is read", [t for t in ids() if t >= 1 << 30] == of(103) + of(104), len(ids()))
     web.shutdown()
+    known_images(serve, say, png)
+    cut_in(serve, say, png)
     # a prompt that is too long does not reach the tower
     k = len(lines("I"))
     r = chat(say(*[png(1000, 1000, (9, 9, 200))] * 170))
@@ -1002,6 +1004,163 @@ def images():
     r = chat(say("What is this?", red))
     check("images", "no tower: a note in the prompt", gen.vision is None and r[1] == "Warsaw." and "image omitted" in gen.tok.decode(ids()), r)
     del os.environ["QE_MOCK_NO_TOWER"]
+
+
+def known_images(serve, say, png):
+    """[gl15-img-again] images of earlier turns that have left the engine: not decoded while their K/V is reused, decoded when the start finds that it is not"""
+    import base64
+    import gc
+    import http.server
+    c, gen, lines, chat = serve([ANSWER], "-DMOCK_GRAMMAR", "-DMOCK_BAN", "-DMOCK_CUT", "-DMOCK_TOWER", "-DMOCK_KNOWN", args=("--max-image-pixels", str(100 * 784)))
+    forget, a, b, new = gen.engine.lib.mock_tower_forget, png(56, 84, (200, 0, 0)), png(56, 84, (7, 0, 200)), png(56, 84, (33, 0, 0))
+    q = lambda *p: say(*p)[0]  # noqa: E731
+    pixels = lambda k: [x[3] for x in lines("I")[k:] if x[2] == "pixels"]  # noqa: E731
+    msgs = [{"role": "system", "content": "s"}, q("1", a, "2", b)]
+    r, seen = chat(msgs), pixels(0)
+    msgs += [{"role": "assistant", "content": r[1]}, {"role": "user", "content": "And now?"}]
+    forget()
+    k = len(lines("I"))
+    r = chat(msgs)
+    check("images", "gone from the engine, reused as K/V: not decoded", seen == ["200", "7"] and r[1] == "Warsaw." and pixels(k) == [] and not lines("D"), (r, lines("I")[k:], lines("D")))
+    msgs += [{"role": "assistant", "content": r[1]}, q("one more", new)]
+    k = len(lines("I"))
+    r = chat(msgs)
+    check("images", "a new one beside them: it alone is decoded", r[1] == "Warsaw." and pixels(k) == ["33"] and not lines("D"), (r, lines("I")[k:]))
+    forget()
+    k, n = len(lines("I")), len(lines("P"))
+    r = chat([dict(msgs[0], content="another system message")] + msgs[1:])
+    check("images", "nothing to reuse: the start says so, all are decoded, one start", r[1] == "Warsaw." and pixels(k) == ["200", "7", "33"] and len(lines("D")) == 1 and len(lines("P")) == n + 1, (r, lines("I")[k:], lines("D")))
+    k = len(lines("I"))
+    forget()
+    os.environ["QE_MOCK_TOWER_FAIL"] = "submit"
+    r = chat([dict(msgs[0], content="a third one")] + msgs[1:])
+    del os.environ["QE_MOCK_TOWER_FAIL"]
+    check("images", "the tower fails then: 503, and the server goes on", r[0] == 503 and "image input" in r[1]["error"]["message"] and chat(MSGS)[1] == "Warsaw." and len(lines("D")) == 2, r)
+    forget()
+    k, gen.vision.skips = len(lines("I")), False
+    r = chat(msgs)
+    check("images", "QE_GL_IMAGE_SKIP=0: decoded at every turn, as before", r[1] == "Warsaw." and pixels(k) == ["200", "7", "33"], (r, lines("I")[k:]))
+    gen.vision.skips = True
+    # urls: never left out, they may show something else by then. /N.png shows shows[N], 0: it is gone
+    shows, fetched = [40, 41, 42, 43], []
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            i = int(self.path[1:-4])
+            fetched.append(i)
+            self.send_response(200 if shows[i] else 404), self.end_headers()
+            self.wfile.write(base64.b64decode(png(56, 84, (shows[i], 1, 1))) if shows[i] else b"")
+
+        def log_message(self, *a):
+            pass
+    web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    url = lambda i: {"type": "image_url", "image_url": {"url": f"http://127.0.0.1:{web.server_port}/{i}.png"}}  # noqa: E731
+    talk = lambda name, *parts: [{"role": "system", "content": name + " You watch. " * 1500}, {"role": "user", "content": [{"type": "text", "text": "?"}, *parts]}]  # noqa: E731
+    more = lambda m, r: m + [{"role": "assistant", "content": r[1]}, {"role": "user", "content": "And now?"}]  # noqa: E731
+
+    def turn(m):   # (the reply, the pixels that were sent, the urls that were fetched, starts that were refused)
+        k, f, d = len(lines("I")), len(fetched), len(lines("D"))
+        r = chat(m)
+        return r, pixels(k), fetched[f:], len(lines("D")) - d
+    m = talk("one", url(0))
+    m = more(m, chat(m))
+    forget()
+    shows[0] = 50
+    r, px, got, due = turn(m)
+    check("images", "a url whose rows are gone shows something else: read and answered, though the K/V is there", r[1] == "Warsaw." and (px, got, due) == (["50"], [0], 0), (r, px, got, due))
+    m = more(m, r)
+    chat(MSGS), forget()
+    shows[0] = 51
+    r, px, got, due = turn(m)
+    check("images", "K/V gone and the url changed: answered at the first try", r[1] == "Warsaw." and (px, got, due) == (["51"], [0], 0), (r, px, got, due))
+    r = chat(talk("new", url(0)))
+    forget()
+    r, px, got, due = turn(talk("another", url(0)))
+    check("images", "a new conversation names a known url: one fetch, no start refused", r[1] == "Warsaw." and (px, got, due) == (["51"], [0], 0), (r, px, got, due))
+    m = talk("four", *[url(i) for i in range(4)])
+    m = more(m, chat(m))
+    chat(MSGS), forget()
+    shows[:] = 60, 61, 62, 63
+    r, px, got, due = turn(m)
+    check("images", "K/V gone and four urls changed: answered at the first try, each fetched once", r[1] == "Warsaw." and (sorted(px), sorted(got), due) == (["60", "61", "62", "63"], [0, 1, 2, 3], 0), (r, px, got, due))
+    # a picture sent as data beside a url: it alone is left out, and brought when the start asks for it
+    m = talk("both", {"type": "image_url", "image_url": {"url": "data:image/png;base64," + a}}, url(1))
+    m = more(m, chat(m))
+    forget()
+    r, px, got, due = turn(m)
+    check("images", "data beside a url, K/V there: only the url is read", r[1] == "Warsaw." and (px, got, due) == (["61"], [1], 0), (r, px, got, due))
+    m = more(m, r)
+    chat(MSGS), forget()
+    r, px, got, due = turn(m)
+    check("images", "data beside a url, K/V gone: both, one fetch", r[1] == "Warsaw." and (px, got, due) == (["61", "200"], [1], 1), (r, px, got, due))
+    m = talk("dead", url(2))
+    m = more(m, chat(m))
+    chat(MSGS), forget()
+    shows[2] = 0
+    r, px, got, due = turn(m)
+    check("images", "K/V gone and the url is dead: 400, and the server goes on", r[0] == 400 and "404" in json.dumps(r[1]) and px == [] and chat(MSGS)[1] == "Warsaw.", (r, px, got, due))
+    web.shutdown()
+    t0 = time.time()
+    left = lambda: {x[0] for x in lines("I")} - {x[0] for x in lines("R")}  # noqa: E731
+    while left() and time.time() - t0 < 5:
+        gc.collect()
+        time.sleep(.05)
+    check("images", "every job is released, with absent images too", not left(), left())
+
+
+def cut_in(serve, say, png):
+    """[img-cutin] text behind an earlier image, sent while another conversation's prompt is read: it starts beside that one. When its K/V is gone at the start
+    after all, its images are decoded and it waits for the long prompt, which goes on"""
+    c, gen, lines, chat = serve([ANSWER], "-DMOCK_GRAMMAR", "-DMOCK_BAN", "-DMOCK_CUT", "-DMOCK_TOWER", "-DMOCK_MULTI", "-DMOCK_KNOWN", args=())
+    e, go = gen.engine, threading.Event()
+    more, begin, reading = e.prefill_more, e.start_begin, {}
+    text = lambda slot: not any(j >= 1 << 30 for j in reading.get(slot, ()))  # noqa: E731
+
+    def start(ids, *a, **k):
+        s = begin(ids, *a, **k)
+        reading[s] = list(ids)
+        return s
+
+    def slowly(budget, slot=None):   # the long prompt is not through before `go`
+        if text(slot) and len(reading[slot]) > 2000 and not go.is_set():
+            time.sleep(.002)
+            return False
+        return more(budget, slot)
+    e.start_begin, e.prefill_more = start, slowly
+    e.prefill_multi = lambda slots, budget, caps=None: None   # (one by one: the shared call is tested in tests/glimmer_store_unit.cpp)
+    e.probe_cached = lambda ids: len(ids) - 1 if any(t >= 1 << 30 for t in ids) and not lines("D") else 0   # (the conversation with the image is cached, until a start says no)
+    talk = [{"role": "system", "content": "s"}] + say("What is this?", png(56, 84, (200, 0, 0)))
+    r = chat(talk)
+    talk += [{"role": "assistant", "content": r[1]}, {"role": "user", "content": "And now?"}]
+    long_ = [{"role": "user", "content": "a long prompt without an image " * 500}]
+
+    def beside():   # (the turn's reply, whether it came before the long prompt was through, the long prompt's reply)
+        out = {}
+        ts = [threading.Thread(target=lambda k=k, m=m: out.update({k: chat(m)})) for k, m in (("long", long_), ("turn", talk))]
+        go.clear()
+        ts[0].start()
+        t0 = time.time()
+        while not e.num_prefills() and time.time() - t0 < 10:
+            time.sleep(.005)
+        ts[1].start()
+        ts[1].join(3)
+        first = "turn" in out
+        go.set()
+        [t.join(20) for t in ts]
+        return out.get("turn"), first, out.get("long")
+    r, first, other = beside()
+    check("images", "text behind an old image beside a long prompt: answered first", first and r[1] == "Warsaw." == other[1] and not lines("D"), (r, first, other, lines("D")))
+    chat(talk)
+    gen.engine.lib.mock_tower_forget()
+    k = len(lines("I"))
+    chat(MSGS)   # the mock keeps one sequence: the conversation's K/V is gone
+    r, first, other = beside()
+    check("images", "its K/V is gone at the start: the image is decoded, it waits for the long prompt, both are answered", not first and r[3:] == ("stop",) == other[3:] and len(lines("D")) == 1   # (both write at once: the mock's one sequence mixes the texts)
+          and [x[3] for x in lines("I")[k:] if x[2] == "pixels"] == ["200"] and e.num_prefills() == 0, (r, first, other, lines("D"), lines("I")[k:]))
+    # the switch by the real profile (the scheduler reads it when it starts)
+    from core.scheduler import Admission
+    check("images", "--cutin-images 0, unset, 1", [(setattr(gen.args, "cutin_images", v), getattr(Admission(gen), "cutin_images", None))[1] for v in (0, None, 1)] == [False, True, True])
 
 
 def bare():

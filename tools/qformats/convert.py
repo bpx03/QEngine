@@ -8,7 +8,7 @@ Modes:
   q27:int4 / q27:int8: GPTQ v1 / AutoRound / compressed-tensors 27B exports (families.import_27b, the code behind
   tools/import_checkpoint.py; same files byte for byte);
   qfn:d2 / qfn:int4: Intel-style AutoRound Flash-Next exports (tools/convert_flash_next.py with the target's recipe);
-  qwen4:w4a16: AutoRound / GPTQ W4A16 Qwen4-35B-A3B exports, quantized MTP layer included (the same backend; pull
+  qwen4:w4a16: AutoRound / GPTQ / compressed-tensors W4A16 Qwen4-35B-A3B exports, quantized MTP layer included (pull
   request #76). An FP8 n-gram table is converted first by tools/convert_ngram_fp8.py (per-row INT8).
 * fast (BF16 sources) with delta reuse (delta.py): Qwen4 targets qwen4:a-kf / a / a-int6 / b against the official
   checkpoint (--base) and its manifest; unchanged units keep the official bytes, changed quantized units are RTN'd
@@ -23,6 +23,7 @@ BF16 sources of the 27B / Flash-Next are refused by name (INPUT_PATHS).
 
 Every output is written into <out>.partial and renamed to <out> at the end, qengine_convert.json last inside it.
 """
+import base64
 import hashlib
 import importlib.util
 import json
@@ -37,7 +38,8 @@ import numpy as np
 
 from . import delta, lora, spec, srcview
 from .families import OUT_FILES, QwenFlashNext, Qwen38_27B, Qwen4_35B, import_27b, plan_27b
-from .sources import Refused, load_qconfig, method_of, read_gptq_v1
+from .sources import (NGRAM_SHARED, CtAsGptq, Refused, ct_group, flash_source, load_qconfig, method_of, packed_in_files,
+                      read_gptq_v1)
 from .st import FormatError, Source, read_header, tensor_files
 from .targets import convert_scales
 
@@ -358,10 +360,11 @@ def plan_flash(P, src, target, fam, qc, opts):
     if tc.get("vocab_size") != VOCAB_Q4:
         P.refuse(f"vocab_size {tc.get('vocab_size')}: the engine and its drafters fix the vocabulary at 248,320")
     kind, _ = method_of(qc)
-    if kind != "gptq_v1":
-        P.refuse(f"routed experts: the Flash exact path reads GPTQ v1 / AutoRound auto_gptq packing, the source is {kind}")
-        return
-    S = Source(src, files=files)
+    S = flash_source(Source(src, files=files), qc)
+    if kind == "ct_pack":  # (issue #208) compressed-tensors: the same words under the GPTQ names, every rule below holds
+        S.check_config(qc)
+        dt, sh = {k: S.dtype(k) for k in S.where}, {k: S.shape(k) for k in S.where}
+    grid_src = f"{kind} 4-bit sym g128, fp16 scales"
     pre = fam.P + "layers."
     SI = tc.get("shared_expert_intermediate_size", fam.I)
     # (review H1) every tensor that is neither a quantization artefact nor the n-gram table is read by the engine as
@@ -403,7 +406,7 @@ def plan_flash(P, src, target, fam, qc, opts):
     for b in bad:
         P.refuse(b)
     nv = 4 if opts.get("verify") is None else opts["verify"]
-    P.add("routed experts", n, "gptq_v1 4-bit sym g128, fp16 scales", "repack-exact",
+    P.add("routed experts", n, grid_src, "repack-exact",
           "I32 [E, N, K/8] + F16 [E, N, K/128]",
           f"words and scales as stored; {nv} sampled experts per layer checked bit for bit (a mismatch fails the run)",
           lossless=True)
@@ -519,8 +522,21 @@ def plan_flash(P, src, target, fam, qc, opts):
         if aq:
             P.add("MTP attention q / k / v / o (W4A16)", aq, "W4A16", "dequant-bf16", "mtp.safetensors (BF16, INT8 at "
                   "load in the engine)", "rounded once to bf16")
-        if mq:
-            P.add("MTP routed experts (W4A16)", mq, "gptq_v1 4-bit sym g128, fp16 scales", "repack-exact",
+        mg = {ct_group(S, k[:-len(".qweight")]) or 128 for k in dt if k.startswith(mp + "experts.") and k.endswith(".qweight")}
+        if mq and len(mg) > 1:
+            P.refuse(f"{mp}experts: group sizes {sorted(mg)}: one group size for all MTP experts expected")
+        elif mq and mg <= {32, 64}:  # (compressed-tensors only: tools/convert_flash_next.py MTP_REGRID)
+            g = mg.pop()
+            P.add("MTP routed experts (W4A16)", mq, f"{kind} 4-bit sym g{g}", "dequant+rtn-int4", "mtp-int4.safetensors",
+                  f"LOSSY: groups of {g} rounded again to groups of 128 (MTP drafts only, never the text)")
+            P.notes.append(f"the source's MTP experts are INT4 in groups of {g}; the engine reads groups of 128, so they are "
+                           "dequantized and rounded a second time. Only the MTP drafter reads them (small cards, or "
+                           "FLASH_DFLASH=0): the text stays the same, its drafts may be accepted less often; DFlash2 is "
+                           "not affected")
+        elif mq and mg != {128}:
+            P.refuse(f"{mp}experts.0.gate_proj: group size {mg.pop()}: MTP experts are read in groups of 128, 64 or 32")
+        elif mq:
+            P.add("MTP routed experts (W4A16)", mq, grid_src, "repack-exact",
                   "mtp-int4.safetensors", "words and scales as stored", lossless=True)
         P.add("MTP INT4 copy", 1, "BF16", "rtn-int4 (clip search)", "mtp-int4.safetensors",
               ("shared expert" if mq else "routed / shared experts") + ", attention, fc (drafts only; the engine runs "
@@ -544,6 +560,9 @@ def plan_flash(P, src, target, fam, qc, opts):
     elif ngd != ["BF16"]:
         P.refuse(f"n-gram table in {'/'.join(ngd)}: no reader (BF16 shards are linked, FP8 E4M3 ones converted)")
     else:
+        if isinstance(S, CtAsGptq):
+            for k in packed_in_files(S, {S.where[k] for k in ng})[:1]:
+                P.refuse(NGRAM_SHARED.format(k=k))
         P.add("n-gram table", len(ng), "BF16 shards", "linked (no copy)", "the source shard files", lossless=True)
     # anything quantized the plan has not placed (review M2: exactly the GDN bases, the routed / MTP experts)
     placed_q = set(gq) | {k[:-len(".qweight")] for k in qsa_q}
@@ -1072,6 +1091,77 @@ def _platform_refusal(P):
         P.refuse("the Flash-family exact backend (tools/convert_flash_next.py) needs torch (pip install torch)")
 
 
+def _tokenizer_mismatch(src, tok_json):
+    """(why the source's tokenizer (tiktoken.model / vocab.json and merges.txt, added_tokens_decoder / added_tokens.json) is not
+    the one of tok_json, or None when every part of the source that can be compared is equal; what was compared)"""
+    tj, same = _json(tok_json), ["vocabulary"]
+    vocab, added = tj["model"]["vocab"], {a["content"]: a["id"] for a in tj.get("added_tokens") or []}
+    own = None
+    tik = os.path.join(src, "tiktoken.model")
+    if os.path.isfile(tik):  # base64 token + rank per line; tokenizer.json spells bytes as GPT-2's printable characters
+        kept = [*range(33, 127), *range(161, 173), *range(174, 256)]
+        rest = [b for b in range(256) if b not in kept]
+        ch = {**{b: chr(b) for b in kept}, **{b: chr(256 + n) for n, b in enumerate(rest)}}
+        with open(tik, "rb") as f:
+            own = {"".join(ch[b] for b in base64.b64decode(t)): int(r) for t, r in (x.split() for x in f if x.strip())}
+    elif os.path.isfile(os.path.join(src, "vocab.json")):
+        own = _json(os.path.join(src, "vocab.json"))
+    if own is None:
+        return "the source has no tiktoken.model or vocab.json to compare with it", same
+    if own != vocab:
+        return "its vocabulary differs from the source's", same
+    mt = os.path.join(src, "merges.txt")
+    if not os.path.isfile(tik) and os.path.isfile(mt):  # (the same tokens joined in another order: other ids for the same text; the ranks of a tiktoken.model are its order)
+        with open(mt, encoding="utf-8") as f:
+            lines = [x.rstrip("\r\n") for x in f]
+        m = [x for i, x in enumerate(lines) if x and not (i == 0 and x.startswith("#version"))]
+        if m != [x if isinstance(x, str) else " ".join(x) for x in tj["model"].get("merges") or []]:
+            return "its merges differ from the source's", same
+        same.append("merges")
+    cfg = os.path.join(src, "tokenizer_config.json")
+    dec = _json(cfg).get("added_tokens_decoder") if os.path.isfile(cfg) else None
+    extra = os.path.join(src, "added_tokens.json")  # (the older form: not always all of them)
+    if dec is not None:
+        if {d["content"]: int(i) for i, d in dec.items()} != added:
+            return "its added tokens differ from the source's", same
+        same.append("added tokens")
+    elif os.path.isfile(extra):
+        if any(added.get(c) != i for c, i in _json(extra).items()):
+            return "its added tokens differ from the source's", same
+        same.append("added tokens")
+    return None, same
+
+
+def plan_flash_tokenizer(P, src, opts):
+    """the side files an exact Flash conversion takes from --base: a source with its tokenizer in another form only
+    (tiktoken.model and a Python class) has no tokenizer.json, and the server does not start without one"""
+    if any(os.path.isfile(os.path.join(d, "tokenizer.json")) for d in (src, os.path.join(src, "tokenizer-compat"))):
+        return {}
+    if not any(os.path.isfile(os.path.join(src, f)) for f in ("tiktoken.model", "vocab.json", "tokenizer_config.json")):
+        return {}  # (bare weights: nothing to check a tokenizer against)
+    base = opts.get("base")
+    if not base or not os.path.isfile(os.path.join(base, "tokenizer.json")):
+        P.refuse(f"the source has no tokenizer.json (the server reads no other form): pass --base DIR, a checkpoint of "
+                 f"the same model that has one" + (f" ({base} has none)" if base else ""))
+        return {}
+    why, same = _tokenizer_mismatch(src, os.path.join(base, "tokenizer.json"))
+    if why:
+        P.refuse(f"{os.path.join(base, 'tokenizer.json')}: {why}: refused")
+        return {}
+    got, ref, _ = plan_side(base, src)
+    for r in ref:
+        P.refuse(r)
+    side = {fn: o for fn, o in got.items() if fn in delta.TOKENIZER}
+    if os.path.isfile(os.path.join(src, "chat_template.jinja")):
+        side.pop("chat_template.jinja", None)  # (the backend copies the source's)
+    elif "chat_template.jinja" not in side:
+        P.refuse(f"no chat template: neither the source nor {base} has one")
+    P.notes.append("the source has no tokenizer.json: " + ", ".join(sorted(side)) + " come from --base (compared with the "
+                   f"source's and equal: {', '.join(same)}" + ("" if "added tokens" in same else "; NOT compared, the source does not list them: the "
+                                                               "added tokens") + ")")
+    return side
+
+
 def make_plan(src, target=None, mode="auto", opts=None):
     opts = dict(opts or {})
     src = os.path.abspath(src)  # (review H2: the backend links n-gram shards by this path)
@@ -1140,8 +1230,9 @@ def make_plan(src, target=None, mode="auto", opts=None):
         else:
             _platform_refusal(P)
             plan_flash(P, src, target, fam, qc, opts)
+            side = {} if P.refusals else plan_flash_tokenizer(P, src, opts)
             if not P.refusals:
-                P.backend = ("flash", {})
+                P.backend = ("flash", {"side": side})
     except PLAN_ERRORS as ex:
         P.refuse(f"{type(ex).__name__}: {ex}")
     if P.refusals:
@@ -1406,6 +1497,8 @@ def convert(P, out, opts=None, log=print):
                 r = subprocess.run(argv, env=dict(os.environ, **xenv))
                 if r.returncode != 0:
                     raise Failed(f"the Flash backend ({os.path.basename(argv[1])}) failed with exit code {r.returncode}")
+            if data["side"]:
+                P.borrowed["side_files"] = _copy_side(data["side"], part)
             bname = "convert_report.json"
             nv = 4 if opts.get("verify") is None else opts["verify"]
             extra["backend_checks"] = _report_checks(part, nv, log)

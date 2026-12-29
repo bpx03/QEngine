@@ -7,7 +7,9 @@ Implemented and checked on real packs:
   (every qzeros word 0x77777777, i.e. zero 8), group 128, g_idx absent or k // 128 (static groups).
 * compressed-tensors `pack-quantized` (`ct_pack`): weight_packed int32 [N, K * bits / 32] packed along K, stored value
   q + 2^(bits - 1); weight_scale [N, K/g]; optional weight_shape int64 [2]. Read: int4 or int8, symmetric (no
-  weight_zero_point), group 128, no weight_g_idx other than k // 128; single file or sharded (index.json).
+  weight_zero_point), group 128, no weight_g_idx other than k // 128; single file or sharded (index.json). The
+  Flash-family converter reads the same modules through `CtAsGptq` (issue #208): both packings store u = q + 8 along K,
+  LSB first, so one is the other transposed, word for word.
 
 Refused by name with the reason (the interface is ready for them; no implementation is guessed without a real pack):
 AWQ packing (AutoAWQ GEMM, packed along N with an interleaved order), GPTQ v2 (zero stored without the -1), act-order
@@ -26,7 +28,7 @@ import re
 
 import numpy as np
 
-from .st import FormatError, Source, bf16_to_f32, to_f32
+from .st import NP, FormatError, Source, bf16_to_f32, to_f32
 
 
 class Refused(Exception):
@@ -206,6 +208,11 @@ def method_of(qc):
     refuse("other", m=m)
 
 
+def is_ct(qc):
+    """True for a compressed-tensors quantization_config (whatever its format: method_of says whether it is read)"""
+    return str((qc or {}).get("quant_method", "")).lower().replace("_", "-") == "compressed-tensors"
+
+
 class Resolver:
     """per-module bits / group / sym from the config (AutoRound extra_config, GPTQModel dynamic, compressed-tensors
     config_groups + ignore). The tensors decide in the end (zero points, g_idx, shapes); this is the cross-check."""
@@ -243,9 +250,12 @@ class Resolver:
         for ig in q.get("ignore") or []:
             if (ig.startswith("re:") and re.match(ig[3:], name)) or ig == name:
                 return {"bits": 16}
-        for g in (q.get("config_groups") or {}).values():
-            for t in g.get("targets") or []:
-                if t == "Linear" or (t.startswith("re:") and re.match(t[3:], name)) or t == name:
+        groups = list((q.get("config_groups") or {}).values())
+        # the format's own precedence: the exact name, then a pattern, then the class (a pack may set "Linear" to group
+        # 128 and a later "re:^mtp.*experts.*" to group 32)
+        for hit in (lambda t: t == name, lambda t: t.startswith("re:") and re.match(t[3:], name), lambda t: t == "Linear"):
+            for g in groups:
+                if any(hit(t) for t in g.get("targets") or []):
                     w = g.get("weights") or {}
                     return {"bits": w.get("num_bits"), "group_size": w.get("group_size"), "sym": w.get("symmetric"),
                             "strategy": w.get("strategy"), "type": w.get("type"), "actorder": w.get("actorder"),
@@ -308,7 +318,7 @@ def read_gptq_v1(S, base, bits_cfg=4, dequant_only=False, desc_act=False):
             raise Refused(f"{base}: the config says desc_act / act-order but the export has no g_idx: the group of each "
                           "column is unknown")
         if g != 128:
-            refuse("group", g=g)
+            raise Refused(f"{base}: {REFUSED['group'].format(g=g)}")
         z = S.get(zn).view(np.uint32)
         if not (z == 0x77777777).all():
             if (z == 0x88888888).all():
@@ -344,8 +354,10 @@ def gi_missing(S, base):
     return base + ".g_idx" not in S
 
 
-def read_ct_pack(S, base, cfg=None):
-    """compressed-tensors pack-quantized module `base` -> QLinear; Refused with the reason"""
+def ct_layout(S, base, cfg=None, dequant_only=False):
+    """(N, K, bits, group) of the compressed-tensors pack-quantized module `base`, from the tensors' shapes, its
+    weight_shape and (when given) the config's entry; Refused with the reason. No weight or scale value is read.
+    dequant_only: any group size (a multiple of 8), for a caller that only dequantizes"""
     cfg = cfg or {}
     pn, sn, shn = base + ".weight_packed", base + ".weight_scale", base + ".weight_shape"
     if base + ".weight_zero_point" in S:
@@ -390,13 +402,27 @@ def read_ct_pack(S, base, cfg=None):
     if K % G:
         raise Refused(f"{base}: weight_scale {list(S.shape(sn))} does not divide K {K}")
     g = K // G
-    if g != 128 or cfg.get("group_size") not in (None, 128):
-        refuse("group", g=g if g != 128 else cfg.get("group_size"))
+    if dequant_only:
+        if g % 8:
+            raise Refused(f"{base}: group {g} is not a multiple of 8")
+        if cfg.get("group_size") not in (None, g):
+            raise Refused(f"{base}: config says group {cfg['group_size']}, weight_scale {list(S.shape(sn))} for K {K} is "
+                          f"group {g}")
+    elif g != 128 or cfg.get("group_size") not in (None, 128):
+        raise Refused(f"{base}: {REFUSED['group'].format(g=g if g != 128 else cfg.get('group_size'))}")
     gi = base + ".weight_g_idx"
     if gi in S:
         idx = S.get(gi).astype(np.int64).reshape(-1)
         if idx.shape[0] != K or not np.array_equal(idx, np.arange(K) // g):
             raise Refused(f"{base}: {REFUSED['act_order']}")
+    return N, K, b, g
+
+
+def read_ct_pack(S, base, cfg=None, dequant_only=False):
+    """compressed-tensors pack-quantized module `base` -> QLinear; Refused with the reason. dequant_only: any group size
+    (see ct_layout), for a caller that takes source_dequant() only"""
+    N, K, b, g = ct_layout(S, base, cfg, dequant_only)
+    pn, sn = base + ".weight_packed", base + ".weight_scale"
     sc, sd = _scales(S, sn)
 
     def words():
@@ -410,6 +436,103 @@ def read_ct_pack(S, base, cfg=None):
         return u.astype(np.float32) * np.repeat(to_f32(S.get(sn)[r0:r1], sd), g, axis=1)
 
     return QLinear(base, "ct_pack", b, g, N, K, sc, sd, words, ref)
+
+
+CT_PARTS = (".weight_packed", ".weight_scale", ".weight_shape", ".weight_g_idx")
+
+
+class CtAsGptq:
+    """a compressed-tensors pack-quantized Source under the auto_gptq v1 names, for the Flash-family converter: module m's
+    weight_packed [N, K/8] / weight_scale [N, K/g] / weight_shape are presented as m.qweight = weight_packed.T, m.scales =
+    weight_scale.T (dtype as stored) and m.qzeros = 0x77777777 (zero 8 stored minus 1: the packs are symmetric). Exact in
+    both directions: the two packings hold the same int32 words, only transposed. Every other tensor passes through.
+
+    `ct`: {module: (N, K, group)}. Every module's layout is checked here, by name, from its shapes and weight_shape
+    (`check_config` adds the quantization_config's word); the group size is the reader's business, as for a GPTQ
+    source. `reference(m)` is module m decoded from the source's own tensors, for the bit-exactness checks."""
+
+    def __init__(self, S):
+        self.S, self.d = S, S.d
+        self.ct, self.where, self._t = {}, {}, {}
+        for k in S.where:
+            if k.endswith(".weight_packed"):
+                b = k[:-len(".weight_packed")]
+                N, K, bits, g = ct_layout(S, b, dequant_only=True)
+                if bits != 4:
+                    raise Refused(f"{b}: {bits}-bit compressed-tensors weights: the Flash-family engines store INT4 grids only")
+                if N % 8:
+                    raise Refused(f"{b}: {N} rows, a multiple of 8 expected")
+                self.ct[b] = (N, K, g)
+        for k, fn in S.where.items():
+            b, _, part = k.rpartition(".")
+            if "." + part in CT_PARTS and b not in self.ct and b + ".weight" not in S.where and "ngram_embedding" not in b:
+                raise Refused(f"{k}: its .weight_packed is missing (a lost file or tensor of the source?)")   # (the n-gram table has one scale for all its shards)
+            if b in self.ct and "." + part in CT_PARTS:
+                if part != "weight_packed":
+                    continue
+                N, K, g = self.ct[b]
+                for suf, d, shp in ((".qweight", "I32", (K // 8, N)), (".qzeros", "I32", (K // g, N // 8)),
+                                    (".scales", S.dtype(b + ".weight_scale"), (K // g, N))):
+                    if b + suf in S.where:
+                        raise Refused(f"{b}: both {part} and {suf[1:]} in the source")
+                    self.where[b + suf], self._t[b + suf] = fn, (b, suf, d, shp)
+            else:
+                self.where[k] = fn
+
+    def check_config(self, qc):
+        """the config's entry of every module against its tensors (a config that calls a packed module 16-bit is
+        overruled, as in `read`); Refused by name"""
+        R = Resolver(qc, "ct_pack")
+        for b in self.ct:
+            c = R.module(b)
+            ct_layout(self.S, b, {} if c.get("bits") == 16 else c, dequant_only=True)
+
+    def reference(self, base):
+        return read_ct_pack(self.S, base, dequant_only=True).source_dequant()
+
+    def __contains__(self, k):
+        return k in self.where
+
+    def dtype(self, k):
+        return self._t[k][2] if k in self._t else self.S.dtype(k)
+
+    def shape(self, k):
+        return self._t[k][3] if k in self._t else self.S.shape(k)
+
+    def get(self, k):
+        if k not in self._t:
+            return self.S.get(k)
+        b, suf, d, shp = self._t[k]
+        if suf == ".qzeros":
+            return np.full(shp, 0x77777777, dtype=np.int32)
+        n = b + (".weight_packed" if suf == ".qweight" else ".weight_scale")
+        return np.ascontiguousarray(np.frombuffer(self.S.raw(n), dtype=NP[d]).reshape(self.S.shape(n)).T)
+
+    def close(self):
+        self.S.close()
+
+
+def flash_source(S, qc):
+    """the Source the Flash-family converter reads: S itself, or its CtAsGptq view for a compressed-tensors config"""
+    if not is_ct(qc):
+        return S
+    method_of(qc)  # Refused by name: float-quantized, nvfp4, ...
+    return CtAsGptq(S)
+
+
+NGRAM_SHARED = ("{k}: in the same file as BF16 n-gram shards: those files are linked into the output, and the engine would "
+                "find the packed tensors twice. Convert the table first (tools/convert_ngram_int8.py) and run "
+                "tools/convert_flash_next.py with QE_NGRAM_EXTERNAL=1")
+
+
+def packed_in_files(S, files):
+    """the packed modules' tensors of a CtAsGptq that lie in `files` (file names)"""
+    return sorted(b + ".weight_packed" for b in S.ct if S.where[b + ".qweight"] in files)
+
+
+def ct_group(S, base):
+    """the group size of a compressed-tensors module of a flash_source, None for any other source or module"""
+    return S.ct[base][2] if isinstance(S, CtAsGptq) and base in S.ct else None
 
 
 def quantized_modules(S):
@@ -460,4 +583,4 @@ def open_source(src_dir):
 
 __all__ = ["Refused", "QLinear", "gi_missing", "Resolver", "SUPPORTED", "REFUSED", "exact_check", "load_qconfig", "method_of",
            "open_source", "pack_rows", "unpack_rows", "quantized_modules", "foreign", "read", "read_gptq_v1",
-           "read_ct_pack", "bf16_to_f32"]
+           "read_ct_pack", "ct_layout", "CtAsGptq", "flash_source", "ct_group", "packed_in_files", "NGRAM_SHARED", "is_ct", "bf16_to_f32"]

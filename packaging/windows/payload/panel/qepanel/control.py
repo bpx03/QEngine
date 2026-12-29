@@ -103,7 +103,12 @@ def _dev_start(settings):
     cmd = os.environ.get("QE_PANEL_START_CMD")
     if not cmd:
         return 2, "Server control needs Windows (or QE_PANEL_START_CMD for development)."
-    log = open(os.path.join(log_dir(), "llama-swap.log"), "wb")   # one start per file, as the launcher does
+    name = os.path.join(log_dir(), "llama-swap.log")   # one start per file, the last three stay, as the launcher does
+    for i in (3, 2, 1):
+        src = name if i == 1 else "%s.%d" % (name, i - 1)
+        if os.path.isfile(src):
+            os.replace(src, "%s.%d" % (name, i))
+    log = open(name, "wb")
     p = subprocess.Popen(shlex.split(cmd), stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
     _dev_proc["p"] = p
     with open(os.path.join(data_dir(), "llama-swap.pid"), "w") as f:
@@ -293,13 +298,16 @@ def why(settings, text=""):
     return {"explain": explain_load((text or "") + "\n" + _swap_log(settings, keep=4000))}
 
 
+_OTHER_LOGS = ("llama-swap.log", "panel-server.log", "panel.log")     # what else lies in log_dir()
+
+
 def _server_log_files():
-    """The model server's own log files (server/logtee.py default_path: ~/.cache/qengine/logs/<profile>.log; they keep
-    the output of earlier runs and crashes). On Windows Python's ~ is %USERPROFILE% (HOME is ignored), on Linux the
-    profiles' HOME; both places are looked at."""
+    """The model server's own log files, newest first (server/logtee.py; they keep the output of earlier runs and crashes):
+    <profile>.log in the log folder (QE_LOG_FILE of the generated config), and the server's default place, where QEngine
+    2.7.1 and before wrote and a config.user.yaml without QE_LOG_FILE still does: ~/.cache/qengine/logs. On Windows
+    Python's ~ is %USERPROFILE% (HOME is ignored), on Linux the profiles' HOME; both are looked at."""
     files = {}
-    for home in (os.path.expanduser("~"), data_dir()):
-        d = os.path.join(home, ".cache", "qengine", "logs")
+    for d in [log_dir()] + [os.path.join(h, ".cache", "qengine", "logs") for h in (os.path.expanduser("~"), data_dir())]:
         try:
             names = os.listdir(d)
         except OSError:
@@ -307,7 +315,7 @@ def _server_log_files():
         for n in names:
             p = os.path.join(d, n)
             try:
-                if n.endswith(".log") and os.path.isfile(p):
+                if n.endswith(".log") and not (d == log_dir() and n in _OTHER_LOGS) and os.path.isfile(p):
                     files[os.path.normcase(os.path.abspath(p))] = (os.path.getmtime(p), p)
             except OSError:      # (rotated away meanwhile)
                 pass
@@ -335,7 +343,8 @@ def logs(settings):
         txt = _swap_log(settings, running[0] if running else None, secs=1.0, keep=60000)
         if txt.strip():
             parts.append(("model server (live%s)" % (": " + running[0] if running else ""), txt))
-    for p in _server_log_files()[:1]:
+    newest = _server_log_files()[:1]
+    for p in newest:
         try:
             with open(p, "rb") as f:
                 f.seek(max(0, os.path.getsize(p) - 30000))
@@ -348,4 +357,4 @@ def logs(settings):
             with open(p, "rb") as f:
                 f.seek(max(0, os.path.getsize(p) - 30000))
                 parts.append((p, f.read().decode("utf-8", "replace")))
-    return {"logDir": log_dir(), "parts": [{"name": n, "text": t} for n, t in parts]}
+    return {"logDir": log_dir(), "serverLog": newest[0] if newest else "", "parts": [{"name": n, "text": t} for n, t in parts]}

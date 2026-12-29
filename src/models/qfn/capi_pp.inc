@@ -136,7 +136,8 @@ static void ppb_finish(FE* e, FE::Pf& pf) {
     e->ppb_tok += pf.n - pf.i;
     e->ppb_ms += j.t_done - j.t_submit;
     if (e->log)
-        fprintf(stderr, "[qflash] PP: slot %d %d prompt tokens through the pipeline in %.0f ms\n", pf.slot, pf.n - pf.i, j.t_done - j.t_submit);
+        fprintf(stderr, "[qflash] PP: slot %d %d prompt tokens through the pipeline in %.0f ms (%d stage batches in pieces)\n", pf.slot, pf.n - pf.i,
+                j.t_done - j.t_submit, j.pieced.load());
     pf.i = pf.n;
     pf.pp_nf = j.nf.load();
     pf.nxt = j.next;

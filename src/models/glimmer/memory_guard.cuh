@@ -50,7 +50,35 @@ uint32_t Engine::Impl::map_pool(Card& c, size_t bytes) {
     return c.pages0 = (uint32_t)(bytes / PAGE_B);
 }
 
-static double free_bytes(const Card& c) { size_t f = 0, t = 0; return !c.vm.empty() && cudaMemGetInfo(&f, &t) == cudaSuccess ? (double)f : 1e18; }
+static double free_bytes(const Card& c) { size_t f = 0, t = 0; return !c.vm.empty() && qe_mem_info(&f, &t) == cudaSuccess ? (double)f : 1e18; }
+
+// Graphs lie in card memory that the pool has left free: 440 MB of its 600 on one card, which leaves the guard's limit or a few MB more. So once, behind the warm-up and before
+// anybody asks how large the pool is, a card with less than a chunk above that limit gives chunks until it has that (one, on one card of 24 GB), for good: else the guard takes the
+// engine's own graphs for another program in one start and not in the next. all: until Card::keep is free again. A size that the user has set stays. Never below the rings of
+// all slots and 32K positions. false: nothing given
+bool Engine::Impl::pool_leaves(bool all) {
+    bool any = false;
+    for (int r = 0; r < ng; r++) {
+        Card& k = cards[r];
+        on(k);
+        if (k.pool.free_pages() != k.pool.size() && k.nkv) throw std::runtime_error("pool_leaves: a page is in use");
+        const double f = free_bytes(k), aim = all ? k.keep : VRAM_LOW + POOL_CHUNK;   // (a pool in one block never gives: free_bytes)
+        if (!k.nkv || f >= aim) continue;
+        if (cfg.pool_gb > 0) {
+            if (!all && f < VRAM_LOW) fprintf(stderr, "[glimmer] card %d: GLIMMER_POOL_GB leaves %.2f GB free behind the graphs, less than the %.2f that the engine keeps for other programs: the pool will give some back\n", k.dev, f / 1e9, VRAM_LOW / 1e9);
+            continue;
+        }
+        const double had = (double)k.vm.mapped_bytes(), least = ((double)cfg.slots * (WINDOW_LAYERS * KV_HEADS + (k.d.on ? D_LAYERS * k.d.nkv : 0)) + 34000. / PAGE_POS * k.nkv) * PAGE_B;
+        const size_t stays = pool_stays(least, had, std::ceil((aim - f) / k.vm.chunk) * k.vm.chunk, k.vm.chunk);
+        if (stays >= had) continue;
+        k.pool.resize((uint32_t)(stays / PAGE_B));
+        k.vm.release_above(stays), any = true;
+        k.top = k.vm.mapped_bytes(), k.pages0 = (uint32_t)(k.top / PAGE_B);
+        fprintf(stderr, "[glimmer] card %d: K/V pool %.2f GB with room for the graphs%s, %u pages\n", k.dev, k.top / 1e9, all ? " of steps with a vector" : "", k.pages0);
+    }
+    on(c);
+    return any;
+}
 
 int Engine::memory_short() {
     int n = 0;
@@ -85,11 +113,11 @@ double Engine::memory_take() {
     double took = 0;
     in_turn(*p, [&](Card& c) {
         if (c.pool.size() >= c.pages0 || c.vm.empty()) return;
-        const double f = free_bytes(c), had = (double)c.vm.mapped_bytes(), room = f - std::min(VRAM_AIM, std::max(VRAM_LOW + c.vm.chunk, c.free0));   // what was free beside the whole pool may be less than the aim
+        const double f = free_bytes(c), had = (double)c.vm.mapped_bytes(), room = std::min(f - std::min(VRAM_AIM, std::max(VRAM_LOW + c.vm.chunk, c.free0)), commit_left() - COMMIT_LEAST);   // what was free beside the whole pool may be less than the aim. Windows: the commit left too
         if (room < c.vm.chunk) { c.calm = 0; return; }
         if (++c.calm < VRAM_CALM) return;
         size_t added = 0;
-        c.vm.map_upto((size_t)had + (size_t)(room / c.vm.chunk) * c.vm.chunk, c.s, &added, p->p2p);   // up to the range's end; what fails stays as it is
+        c.vm.map_upto(std::min((size_t)had + (size_t)(room / c.vm.chunk) * c.vm.chunk, c.top ? c.top : c.vm.total), c.s, &added, p->p2p);   // up to the range's end; what fails stays as it is
         c.calm = 0;
         if (!added) return;
         c.pool.resize(std::min(c.pages0, (uint32_t)(c.vm.mapped_bytes() / PAGE_B)));
