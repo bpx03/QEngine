@@ -3,30 +3,47 @@
 // A piece of kernels.cuh, included there inside namespace flash after kernels/kv_stream.cuh; not a standalone header.
 // scores[t][lb] = sum_h relu(iq_h . K_lb) / sqrt(128) of this card's complete visible blocks (when the row selects:
 // more than IDX_TOPB complete blocks visible). grid (ceil(lbmax / 256), m)
+template <int K8 = 0>
 __global__ void k_idx_score(const bf16* __restrict__ ikb, const float* __restrict__ iq, const int* __restrict__ pos0,
                             Plan p, int lbmax, float* __restrict__ scores, const int* __restrict__ rpos = nullptr,
                             const int* __restrict__ rbase = nullptr) { QE_IDLE_PROBE_SITE;
     __shared__ float qs[IDX_NH * IDX_HD];
     const int t = blockIdx.y;
     const int pos = rpos ? rpos[t] : *pos0 + t, nbg = (pos + 1) / IDX_R;
-    if (rbase) ikb += (size_t)(rbase[t] / IDX_R) * IDX_HD;
+    constexpr int KS = K8 ? IDX_K8S : IDX_HD;  // key stride (bf16 units)
+    if (rbase) ikb += (size_t)(rbase[t] / IDX_R) * KS;
     if (nbg <= IDX_TOPB) return;
     for (int i = threadIdx.x; i < IDX_NH * IDX_HD; i += blockDim.x) qs[i] = iq[(size_t)t * IDX_NH * IDX_HD + i];
     __syncthreads();
     const int nlb = owned_upto(p, IDX_R * nbg - 1) / IDX_R;
     const int lb = blockIdx.x * blockDim.x + threadIdx.x;
     if (lb >= nlb) return;
-    const uint4* kp = reinterpret_cast<const uint4*>(ikb + (size_t)lb * IDX_HD);
+    const uint4* kp = reinterpret_cast<const uint4*>(ikb + (size_t)lb * KS);
     float acc[IDX_NH] = {0.f, 0.f, 0.f, 0.f};
+    if (K8) {  // each value widened and scaled as it is read: the chain of k_idx_score_t's INT8 form, bit for bit
+        const float ksc = idx_key_scale(ikb + (size_t)lb * KS);
 #pragma unroll 4
-    for (int c = 0; c < IDX_HD / 8; c++) {
-        const uint4 v = kp[c];
-        const bf16* kb = reinterpret_cast<const bf16*>(&v);
+        for (int c = 0; c < IDX_HD / 16; c++) {
+            const uint4 v = kp[c];
+            const signed char* kb = reinterpret_cast<const signed char*>(&v);
 #pragma unroll
-        for (int e = 0; e < 8; e++) {
-            const float kf = __bfloat162float(kb[e]);
+            for (int e = 0; e < 16; e++) {
+                const float kf = (float)kb[e] * ksc;
 #pragma unroll
-            for (int h = 0; h < IDX_NH; h++) acc[h] += qs[h * IDX_HD + c * 8 + e] * kf;
+                for (int h = 0; h < IDX_NH; h++) acc[h] += qs[h * IDX_HD + c * 16 + e] * kf;
+            }
+        }
+    } else {
+#pragma unroll 4
+        for (int c = 0; c < IDX_HD / 8; c++) {
+            const uint4 v = kp[c];
+            const bf16* kb = reinterpret_cast<const bf16*>(&v);
+#pragma unroll
+            for (int e = 0; e < 8; e++) {
+                const float kf = __bfloat162float(kb[e]);
+#pragma unroll
+                for (int h = 0; h < IDX_NH; h++) acc[h] += qs[h * IDX_HD + c * 8 + e] * kf;
+            }
         }
     }
     float sc = 0.f;
@@ -41,12 +58,13 @@ constexpr int IS_ROWS = 16, IS_BLK = 64;
 constexpr size_t IS_SMEM = (size_t)(IS_ROWS * IDX_NH * IDX_HD + IDX_HD * (IS_BLK + 1)) * 4;
 // [e-idxtile] R rows per tile (16, or 8 / 4 for decode rows: 256 / R threads per row, IS_BLK * R / 256 blocks each);
 // every R gives each score the same chain (k ascending, fp32 FMA per head, heads summed in order)
-template <int R = IS_ROWS>
+template <int R = IS_ROWS, int K8 = 0>
 __global__ void __launch_bounds__(256) k_idx_score_t(const bf16* __restrict__ ikb, const float* __restrict__ iq,
                                                      const int* __restrict__ pos0, Plan p, int lbmax, int m,
                                                      float* __restrict__ scores, const int* __restrict__ kvb0 = nullptr) { QE_IDLE_PROBE_SITE;
     extern __shared__ float is_sm[];
-    if (kvb0) ikb += (size_t)(*kvb0 / IDX_R) * IDX_HD;  // slot region (rows, uniform)
+    constexpr int KS = K8 ? IDX_K8S : IDX_HD;  // key stride (bf16 units)
+    if (kvb0) ikb += (size_t)(*kvb0 / IDX_R) * KS;  // slot region (rows, uniform)
     constexpr int TPR = 256 / R, JB = IS_BLK / TPR;  // threads per row, blocks per thread (R 16: 16, 4)
     float* qs = is_sm;                                // [R rows][4 heads][128]
     float* ks = is_sm + R * IDX_NH * IDX_HD;          // [128][65] (transposed, padded)
@@ -60,6 +78,20 @@ __global__ void __launch_bounds__(256) k_idx_score_t(const bf16* __restrict__ ik
         const int r = i / (IDX_NH * IDX_HD);
         qs[i] = r0 + r < m ? iq[(size_t)(r0 + r) * IDX_NH * IDX_HD + i % (IDX_NH * IDX_HD)] : 0.f;
     }
+    if (K8) {  // INT8 keys: 16 values per piece, widened and scaled as they are staged (the fp32 chain below is unchanged)
+        for (int i = tid; i < IS_BLK * IDX_HD / 16; i += 256) {
+            const int b = i / (IDX_HD / 16), c = i % (IDX_HD / 16);
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            float ksc = 0.f;
+            if (b0 + b < nlbl) {  // (visible blocks only, as below)
+                v = *reinterpret_cast<const uint4*>(ikb + (size_t)(b0 + b) * KS + c * 8);
+                ksc = idx_key_scale(ikb + (size_t)(b0 + b) * KS);
+            }
+            const signed char* kb = reinterpret_cast<const signed char*>(&v);
+#pragma unroll
+            for (int e = 0; e < 16; e++) ks[(c * 16 + e) * (IS_BLK + 1) + b] = (float)kb[e] * ksc;
+        }
+    } else
     for (int i = tid; i < IS_BLK * IDX_HD / 8; i += 256) {
         const int b = i / (IDX_HD / 8), c = i % (IDX_HD / 8);
         uint4 v = make_uint4(0u, 0u, 0u, 0u);
@@ -112,22 +144,44 @@ __device__ __forceinline__ void ta_ldsm4(uint32_t r[4], const void* p);
 __device__ __forceinline__ void mma_bf(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1);
 constexpr int IT_BLK = 128, IT_ROWS = 32, IT_SROW = IDX_HD + 8;
 constexpr size_t IT_SMEM = (size_t)IT_BLK * IT_SROW * 2;
+constexpr size_t IT_SMEM8 = IT_SMEM + (size_t)IT_BLK * 4;  // + the staged keys' scales
 __device__ __forceinline__ uint32_t bf2_pack(float a, float b) {
     const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
     return *reinterpret_cast<const uint32_t*>(&h);
 }
+template <int K8 = 0>
 __global__ void __launch_bounds__(256) k_idx_score_mma(const bf16* __restrict__ ikb, const float* __restrict__ iq,
                                                        const int* __restrict__ pos0, Plan p, int lbmax, int m,
                                                        float* __restrict__ scores, const int* __restrict__ kvb0 = nullptr) { QE_IDLE_PROBE_SITE;
     extern __shared__ __align__(16) unsigned char it_sm[];
     bf16* Ks = reinterpret_cast<bf16*>(it_sm);  // [IT_BLK][IT_SROW]
-    if (kvb0) ikb += (size_t)(*kvb0 / IDX_R) * IDX_HD;
+    constexpr int KS = K8 ? IDX_K8S : IDX_HD;  // key stride (bf16 units)
+    float* Sc = reinterpret_cast<float*>(it_sm + IT_SMEM);  // [IT_BLK] key scales (K8 only: launched with IT_SMEM8)
+    if (kvb0) ikb += (size_t)(*kvb0 / IDX_R) * KS;
     const int r0 = blockIdx.y * IT_ROWS, b0 = blockIdx.x * IT_BLK, tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
     const int rl = min(m, r0 + IT_ROWS) - 1;
     const int posl = *pos0 + rl, nbgl = (posl + 1) / IDX_R;
     const int nlbl = nbgl > IDX_TOPB ? owned_upto(p, IDX_R * nbgl - 1) / IDX_R : 0;
     if (b0 >= nlbl) return;
+    // INT8 keys: 8 pieces of 16 values per key, widened to bf16 (exact: integers up to 127) as they are staged;
+    // the scale of each key multiplies its finished scores below. No cp.async here: the pieces are converted
+    if (K8) {
+        for (int i = tid; i < IT_BLK * (IDX_HD / 16); i += 256) {
+            const int b = i >> 3, c = i & 7;
+            uint4 v = make_uint4(0u, 0u, 0u, 0u);
+            if (b0 + b < min(lbmax, nlbl)) v = *reinterpret_cast<const uint4*>(ikb + (size_t)(b0 + b) * KS + c * 8);
+            const signed char* kb = reinterpret_cast<const signed char*>(&v);
+            uint4 lo, hi;
+            lo.x = bf2_pack((float)kb[0], (float)kb[1]);   lo.y = bf2_pack((float)kb[2], (float)kb[3]);
+            lo.z = bf2_pack((float)kb[4], (float)kb[5]);   lo.w = bf2_pack((float)kb[6], (float)kb[7]);
+            hi.x = bf2_pack((float)kb[8], (float)kb[9]);   hi.y = bf2_pack((float)kb[10], (float)kb[11]);
+            hi.z = bf2_pack((float)kb[12], (float)kb[13]); hi.w = bf2_pack((float)kb[14], (float)kb[15]);
+            *reinterpret_cast<uint4*>(Ks + b * IT_SROW + c * 16) = lo;
+            *reinterpret_cast<uint4*>(Ks + b * IT_SROW + c * 16 + 8) = hi;
+        }
+        for (int b = tid; b < IT_BLK; b += 256) Sc[b] = b0 + b < min(lbmax, nlbl) ? idx_key_scale(ikb + (size_t)(b0 + b) * KS) : 0.f;
+    } else
     // keys: IT_BLK x 128 bf16 (16 pieces of 16 B per key), zero past lbmax
     for (int i = tid; i < IT_BLK * (IDX_HD / 8); i += 256) {
         const int b = i >> 4, c = i & 15;
@@ -188,10 +242,11 @@ __global__ void __launch_bounds__(256) k_idx_score_mma(const bf16* __restrict__ 
 #pragma unroll
             for (int j = 0; j < 2; j++) {
                 const int lb = b0 + kg * 16 + 8 * j + 2 * t4;
-                if (lb < nlba) scores[(size_t)ra * lbmax + lb] = c[j][0] * rs;
-                if (lb + 1 < nlba) scores[(size_t)ra * lbmax + lb + 1] = c[j][1] * rs;
-                if (lb < nlbb) scores[(size_t)rb * lbmax + lb] = c[j][2] * rs;
-                if (lb + 1 < nlbb) scores[(size_t)rb * lbmax + lb + 1] = c[j][3] * rs;
+                const float s0 = K8 ? rs * Sc[lb - b0] : rs, s1 = K8 ? rs * Sc[lb - b0 + 1] : rs;  // the keys' scales
+                if (lb < nlba) scores[(size_t)ra * lbmax + lb] = c[j][0] * s0;
+                if (lb + 1 < nlba) scores[(size_t)ra * lbmax + lb + 1] = c[j][1] * s1;
+                if (lb < nlbb) scores[(size_t)rb * lbmax + lb] = c[j][2] * s0;
+                if (lb + 1 < nlbb) scores[(size_t)rb * lbmax + lb + 1] = c[j][3] * s1;
             }
         }
     }

@@ -33,6 +33,7 @@
 #include "../../common/kernels/ops.cuh"
 #include "format_ngram.h"  // also brings ../../common/qtypes.h (the expert / n-gram sizes below; [r5-qtypes])
 #include "kv_place.h"      // [q4-ondemand]
+#include "attention_key8.h"
 #include "../../common/sample.cuh"
 #include "../../common/head.cuh"
 #include "../../common/qe_ledger.h"  // [r3-ledger]
@@ -121,6 +122,15 @@ constexpr int LOWRANK = 320, HCD_ROWS = 336, HCU_K = 384;  // Wd + 4 inject rows
 #endif
 static_assert(HCD_ROWS == (LOWRANK + HC + 15) / 16 * 16 && HCU_K == (LOWRANK + 127) / 128 * 128, "HC dims");
 constexpr int IDX_NH = 4, IDX_HD = 128, IDX_BUDGET = 2048, IDX_R = 4, IDX_TOPB = IDX_BUDGET / IDX_R;
+// FLASH_IDX_BITS=8: the pooled indexer keys as INT8 with one scale per key (attention_key8.h), 144 instead of 256 bytes
+// per block of 4 positions and layer; 16 (default): bf16. The key arrays stay bf16*: IDX_K8S is the INT8 record's stride
+// in bf16 units, idx_ks() / idx_kb() the stride of the format in use (bf16 units / bytes)
+constexpr int IDX_K8S = qe_idx8::RECORD / 2;
+static_assert(qe_idx8::VALUES == IDX_HD && qe_idx8::RECORD % 16 == 0 && qe_idx8::RECORD >= IDX_HD + 4, "the INT8 key record");
+inline bool idx_key8() { static const bool v = env_int("FLASH_IDX_BITS", 16) == 8; return v; }
+inline int idx_ks() { return idx_key8() ? IDX_K8S : IDX_HD; }
+inline size_t idx_kb() { return (size_t)idx_ks() * 2; }
+void idx_key_setup();  // logs the key format once and gives the planner its bytes per token (before any plan)
 // raw indexer keys by position mod IDX_TAIL: a verify forward writes up to MAXP rows past the accepted end, so with a
 // ring of 4 the keys of a rejected row (pos + 4) overwrote the accepted ones (pos) its block still needed (the block's
 // pooled key went wrong for good); 32 >= 4 + MAXP keeps every key a pooling reads
@@ -564,7 +574,7 @@ struct Layer {
     bf16 *q_norm = nullptr, *k_norm = nullptr, *iq_norm = nullptr, *ik_norm = nullptr;
     uint8_t *kc = nullptr, *vc = nullptr;  // fp8 e4m3 [rows][2][256] (4-bit: [rows][2][128]), rows = owned positions
     float *ks = nullptr, *vs = nullptr;    // per (row, head) scales [rows][2]
-    bf16* ikb = nullptr;   // indexer block keys of owned complete blocks [rows / 4][128]
+    bf16* ikb = nullptr;   // indexer block keys of owned complete blocks [rows / 4][128] (FLASH_IDX_BITS=8: [rows / 4] records of idx_kb() bytes)
     float* ik_tail = nullptr;  // raw indexer keys of the last positions [IDX_TAIL][128] by position mod IDX_TAIL (all cards)
     KvPool kvp;                // KV streaming: block cache + host rows (kc / vc / ks / vs are then the cache's rows)
     // MoE

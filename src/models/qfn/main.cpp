@@ -157,6 +157,7 @@ int main(int argc, char** argv) {
     }
     if (prompt.empty()) { fprintf(stderr, "--ids required\n"); return 1; }
     (void)kv4_mode();  // the KV format (FLASH_KV_BITS) before any plan sizes the pool
+    idx_key_setup();   // and the indexer key format (FLASH_IDX_BITS)
     // FLASH_PAR (exchange_pp_plan.h): tp (default) | pp_prefill (mode A: pipelined prefill, TP decode on the first FLASH_PP_TP
     // cards, default min(cards, 3)) | pp (mode B: pipelined prefill and decode over every card)
     PpSetup pps;

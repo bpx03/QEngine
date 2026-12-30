@@ -216,7 +216,7 @@ void Worker::cp_table(std::vector<CpEnt>& t, std::vector<int>& cpoff_) const {
         t.push_back({(const char*)a.vc, (char*)b.vc, rk, 1, rows * rk});
         t.push_back({(const char*)a.ks, (char*)b.ks, rs, 1, rows * rs});
         t.push_back({(const char*)a.vs, (char*)b.vs, rs, 1, rows * rs});
-        t.push_back({(const char*)a.ikb, (char*)b.ikb, (long long)IDX_HD * 2, 2, rows / IDX_R * IDX_HD * 2});
+        t.push_back({(const char*)a.ikb, (char*)b.ikb, (long long)idx_kb(), 2, rows / IDX_R * (long long)idx_kb()});
         t.push_back({(const char*)a.ik_tail, (char*)b.ik_tail, (long long)IDX_TAIL * IDX_HD * 4, 0, (long long)IDX_TAIL * IDX_HD * 4});
     };
     for (int li = 0; li < LAYERS; li++) {
@@ -299,7 +299,7 @@ void Worker::cp_gather(const std::vector<Worker*>& tp, int n, int base) {
               "flash: cp_gather: TP layout not on index-block bounds / KV in RAM (period %d own0 %d own %d)", per, own0, own);
         const size_t rbase = (size_t)base * own;
         auto kv = [&](Layer& C, const Layer& T) {
-            const size_t rk = (size_t)NKV * kv_hb(), rs = (size_t)NKV * 4 * kv_sf(), rb = (size_t)IDX_HD * 2;
+            const size_t rk = (size_t)NKV * kv_hb(), rs = (size_t)NKV * 4 * kv_sf(), rb = idx_kb();
             cp2(C.kc + own0 * rk, per * rk, T.kc + rbase * rk, own * rk, own * rk, nper);
             cp2(C.vc + own0 * rk, per * rk, T.vc + rbase * rk, own * rk, own * rk, nper);
             cp2((char*)C.ks + own0 * rs, per * rs, (const char*)T.ks + rbase * rs, own * rs, own * rs, nper);
@@ -394,7 +394,7 @@ void Worker::cp_handover(const Worker* c, int np, int base, int from) {
         cp2(T.vc + rbase * rk, own * rk, S.vc + c0 * rk, per * rk, own * rk, nper);
         cp2((char*)T.ks + rbase * rs, own * rs, (const char*)S.ks + c0 * rs, per * rs, own * rs, nper);
         cp2((char*)T.vs + rbase * rs, own * rs, (const char*)S.vs + c0 * rs, per * rs, own * rs, nper);
-        const size_t rb = (size_t)IDX_HD * 2;
+        const size_t rb = idx_kb();
         cp2((char*)T.ikb + rbase / IDX_R * rb, own / IDX_R * rb, (const char*)S.ikb + c0 / IDX_R * rb, per / IDX_R * rb, own / IDX_R * rb, nper);
         cp1(T.ik_tail, S.ik_tail, IDX_TAIL * IDX_HD * 4);
     };

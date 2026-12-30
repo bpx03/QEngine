@@ -6,6 +6,7 @@ void* qe_create(const char* model_dir, const char* devices, int max_t, const cha
     if (env_str("FLASH_RTRACE") && env_int("FLASH_RTRACE_CAPI", 0)) rtrace_owner() = 1;
     qe_log::install();  // no blocking log write inside a step (issue #32; QE_LOG_ASYNC=0: off)
     (void)kv4_mode();  // the KV format (FLASH_KV_BITS) before any plan sizes the pool
+    idx_key_setup();   // and the indexer key format (FLASH_IDX_BITS)
     flash_pp::Par par = flash_pp::Par::AUTO;
     bool pptp = false;
     std::string par_note;  // why the mode differs from the request (refusals)
