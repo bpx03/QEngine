@@ -362,7 +362,7 @@ int main(int argc, char** argv) {
         t.fixed = (double)st.get("model.language_model.embed_tokens.weight").nbytes + (env_int("FLASH_HEAD4R", 16) > 0 ? (double)VOCAB * H * 2 : 0.0);
         const std::string pe = "model.language_model.layers.1.ple.ple_embedding.";
         for (int i = 0; i < 128; i++)
-            t.ngram += (double)(ng8 ? st.get(pe + "ngram_q8.shard_" + std::to_string(i)) : st.get(pe + "ngram_embedding.shard_" + std::to_string(i) + ".weight")).nbytes;
+            t.ngram += (double)st.get(pe + ngram_tensor(ngf, i)).nbytes;  // [q35-run-ngfmt] the negotiated table's own shards: the q8 hardcode aborted q6/q5/q4g32 directories at start-up
         t.ngram_pinned = kdraft > 0 && env_int("FLASH_NGRAM_PIN", 1) != 0;
         // [disk-tier-r45fix] (review M2) the disk tier's n-gram row cache (table not pinned), before the RAM tier is sized
         if (env_int("FLASH_NGRAM_ROWCACHE", 1) != 0)
