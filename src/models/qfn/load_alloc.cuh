@@ -337,7 +337,8 @@ void Worker::alloc_state() {
     if (kvs_) {
         // the pool (all conversations together) in host RAM: FLASH_KV_RAM_TOKENS (e.g. 10M) as the host-RAM plan fits it
         // (memory_budget.h: next to the experts and the n-gram table, within MemAvailable - margin at start), and as a last
-        // guard at most what the host can pin next to the margin now (memory_host.h; shared by the cards, 3/4 of the headroom)
+        // guard at most what the host can pin next to the margin now (memory_host.h; shared by the cards: 3/4 of the headroom,
+        // FLASH_KV_RAM_HEADROOM)
         const long long asked = std::max<long long>(max_ctx_, kv_ram_tokens());
         const long long want = g_kv_ram_plan >= 0 ? std::max<long long>(max_ctx_, std::min(asked, g_kv_ram_plan)) : asked;
         if (want < asked && p_.rank == 0)
@@ -345,16 +346,18 @@ void Worker::alloc_state() {
                     "n-gram table within MemAvailable - margin)\n", asked / 1e6, want / 1e6);
         const double per_tok = kv_ram_tok_bytes() * p_.own / p_.period;  // host bytes per position on a card
         // (less what the other load threads' pins in flight have not touched yet: MemAvailable does not lack it yet)
-        static const long long cap_tok = (long long)(0.75 * std::max(0.0, (double)qe_hostmem::headroom(true) -
-                                                                       (double)qe_hostmem::pin_untouched().load()) / p_.ngpu / per_tok);
+        static const long long cap_tok = (long long)(qe_hostmem::pool_cap(qe_hostmem::headroom(true), qe_hostmem::pin_untouched().load(),
+                                                                          qe_hostmem::pool_share()) / p_.ngpu / per_tok);
         long long pc = std::max<long long>(max_ctx_, std::min(want, cap_tok));
         // Room for one conversation of the whole context (srows_), at most 65536 blocks (3 GB a card, Qwen4). With less than a prompt needs its blocks are copied from the host again and again (issue #198,
         // Qwen4, 208,869 tokens: 2 cards 16384 / 32768 blocks 60.0 / 16.6 s; 1 card 16384 / 65536 over 420 / 25.8 s). Entries beyond the active contexts stay with the expert cache (set_kv_active), so the
         // size costs VRAM only while long contexts run
         kvs_P_ = std::min(srows_ / IDX_R, env_int("FLASH_KV_CACHE_BLOCKS", 65536));
+        char share_txt[96] = "";  // (the setting is named only when it is not the default)
+        if (qe_hostmem::pool_share() != 0.75) snprintf(share_txt, sizeof share_txt, "FLASH_KV_RAM_HEADROOM %.2f of what is free above the margin; ", qe_hostmem::pool_share());
         if (pc < want && p_.rank == 0)
-            plog_add(plog, "[flash] KV in RAM: %.2fM tokens (%.1f GB) requested, %.2fM tokens (%.1f GB) fit the host (MemAvailable %.1f GB, margin %.1f GB): pool capped\n",
-                    want / 1e6, want * kv_ram_tok_bytes() / 1e9, pc / 1e6, pc * kv_ram_tok_bytes() / 1e9, qe_hostmem::available() / 1e9, qe_hostmem::margin() / 1e9);
+            plog_add(plog, "[flash] KV in RAM: %.2fM tokens (%.1f GB) requested, %.2fM tokens (%.1f GB) fit the host (%sMemAvailable %.1f GB, margin %.1f GB): pool capped\n",
+                    want / 1e6, want * kv_ram_tok_bytes() / 1e9, pc / 1e6, pc * kv_ram_tok_bytes() / 1e9, share_txt, qe_hostmem::available() / 1e9, qe_hostmem::margin() / 1e9);
         if (p_.rank == 0)
             plog_add(plog, "[flash] KV in RAM: %.2fM tokens = ~%.1f GB pinned (all conversations together), max %d per conversation; "
                     "VRAM: %.0f MB indexer keys + %.0f MB block cache per card\n",

@@ -144,6 +144,7 @@ All of them:
 | `FLASH_SLOT_LOG` | `0` | `1` logs KV cache events on stderr: each request's start (tokens reused and from where), archive writes, slot moves, evictions, pauses and resumes. | Set it to see why a conversation left VRAM or was recomputed, or to attach to a bug report. |
 | `--burst-wait` (server) | `5` | ms: on an idle server the first request waits until none has arrived for this long (at most 30 ms), so a burst of requests shares one prefill batch. | `0` starts at once. |
 | `FLASH_KV_RAM_LAZY` | `0` | With `FLASH_KV=ram`: `0` pins the whole host-RAM pool at start; `1` pins it in 443 MB slabs per card as the conversations grow (only on GPUs that can use registered host memory directly; otherwise the pool is pinned at start). | `1` if the pinned RAM should grow only with use. With `1` one full conversation window is pinned from the start and never given back, so a conversation of the full `--max-ctx` always fits; more conversations get room while the host can still pin it (otherwise they wait, or idle ones leave the pool, as with a full pool). The server's "KV pool" (start-up `context:` line, the no-room error) then means what is pinned plus what the host can still pin. |
+| `FLASH_KV_RAM_HEADROOM` | `0.75` | With `FLASH_KV=ram`: the share (0.05 to 1) of the host RAM free above the margin (`MemAvailable` minus `QE_MEM_MARGIN_GB`, read once when the pool is sized) that the pool may take, with `FLASH_KV_RAM_LAZY=1` as well. A larger `FLASH_KV_RAM_TOKENS` is capped with a log line. | Towards `1` on a host with much RAM, where a quarter of the free memory is more than the archive, the pinned prefixes and the page cache need (on a 1 TB host the default keeps about 240 GB out of the pool). The `host RAM plan` line at start shows the archive and prefix budgets that still fit next to the pool; `1` takes the pool as set. |
 | `FLASH_MAX_PREFILLS` | `8` | Prompts that may be in the prefill at the same time. While several are waiting, they share prefill batches (the expert weights are read once for all of them). | Rarely; lower it to limit how many requests start prefilling together. |
 | `FLASH_PF_MULTI` | `1` | Several waiting prompts share one prefill batch. `0`: one prompt per prefill batch, as before 1.3.1. | `0` only to rule the feature out while debugging. |
 | `FLASH_PF_STAGE_SKIP` | `1` | A large prefill batch copies only the host-backed expert groups that have no live copy in the expert cache; the others are read from their cache slot (same weights: identical results). Such batches run without a CUDA graph. With the KV cache in RAM at 1M on 3 cards a 4096-row pass staged 5.6 instead of 11.2 GB: 620 -> 530 ms, a 31K prompt 5.3 -> 4.2 s; KV in VRAM 31K 4.6 -> 4.0 s. | `0` stages every host-backed group again (graph replays). |
@@ -349,8 +350,10 @@ VRAM pool. One conversation is still limited to 262,144 tokens unless you turn o
 
 Host RAM is 13,520 bytes per token for the whole machine, on 3 or 2 cards alike (about 74K tokens per GB), pinned at
 start (`FLASH_KV_RAM_LAZY=1` pins it as the conversations grow). The start-up log prints what the setting means
-(`KV in RAM: 1.00M tokens = ~13.5 GB pinned ...`); a size that does not fit under `MemAvailable` minus the safety
-margin is capped with a log line.
+(`KV in RAM: 1.00M tokens = ~13.5 GB pinned ...`). A size above 3/4 of the host RAM that is free above the safety
+margin when the pool is sized (`MemAvailable` minus `QE_MEM_MARGIN_GB`, then times 0.75) is capped with a log line
+(`... fit the host ...: pool capped`). The other quarter is left for the archive, the pinned prefixes and the page
+cache; `FLASH_KV_RAM_HEADROOM` sets the share (`1` = the pool as set, within the host RAM plan).
 
 | `FLASH_KV_RAM_TOKENS` | host RAM (all cards) | VRAM per card for indexer keys, 3 cards / 2 cards |
 |---:|---:|---:|
