@@ -457,6 +457,9 @@ struct PpHy {
 struct FE {
     std::vector<int> devs;
     int ng = 3, ctx = 0, kmax = 3;
+#if defined(QE_Q35) && defined(__linux__)
+    bool archive_prefault = false;
+#endif
     bool small = false;  // [small-vram] one small card (flash_pp::small_card): calibrated fit, slots before the context
     int small_retry = 0;  // [small-vram] (review M2) loads after a load-time out of memory ([small-fix] in this process)
     long long small_pool = 0;  // [small-fix] FLASH_KV=ram in small mode: the pool asked for (tokens; the fit caps it)

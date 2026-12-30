@@ -675,6 +675,20 @@
             pieces(r, ps);
             const size_t want = b.n[r] - (to_host || r ? 0 : b.tail), got = bytes_of(ps);  // (a read: the drafter's rows go their own way, load_state)
             CHECK(got == want, "flash archive: blob size mismatch (%zu vs %zu)", got, want);  // (before any copy)
+#if defined(QE_Q35) && defined(__linux__)
+            if (archive_prefault && to_host && !b.pinned[r] && want >= (size_t(16) << 20) && !ppb &&
+                W[r]->num_slots() == 1 && !W[r]->dfl_on() && !W[r]->cp_on() && !W[r]->views()) {
+                // Fault in fresh pageable destinations in parallel before the driver writes them serially.
+                const size_t span = (want < (size_t(256) << 20) ? size_t(2) : size_t(64)) << 20;
+                constexpr int nt = 6;
+                flash_ng::NgPool::get().run(nt, [&](int k) {
+                    for (size_t base = k * span; base < want; base += nt * span)
+                        for (size_t i = base; i < std::min(want, base + span); i += 4096)
+                            b.p[r][i] = 0;
+                });
+                b.p[r][want - 1] = 0;
+            }
+#endif
             size_t off = 0;
             const cudaStream_t s = W[r]->stream();
             for (auto& q : ps) {
