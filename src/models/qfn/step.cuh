@@ -492,12 +492,15 @@ bool Worker::start_ngram_stage(const HostTables* ht, bool soft) {
     std::shared_ptr<NgRows> nr;
     const bool ng_share = p_.ngpu == 2 && !p_.pp() && !views();
     std::unique_lock<std::mutex> ngl(g_ngrows_mu);
-    if (dt_ && ng_share) nr = g_ngrows.lock();
+    // FLASH_NGRAM_ROWCACHE=2: the row reader also without the disk tier, except on the soft path (tier_disk_ngram.h row_reader_on)
+    const bool rc_on = qe_ngram::row_reader_on(env_int("FLASH_NGRAM_ROWCACHE", 1), dt_ != nullptr, soft);
+    const char* rc_why = dt_ ? "disk tier" : "FLASH_NGRAM_ROWCACHE=2";
+    if (rc_on && ng_share) nr = g_ngrows.lock();
     if (nr && nr->path != ht->ngram8_path) nr.reset();  // (another engine's table: not shared)
     if (nr) {
         rr = nr->rr;
-        fprintf(stderr, "[flash] GPU%d n-gram rows (disk tier): the other card's row cache and readers (one per process)\n", dev_);
-    } else if (dt_ && env_int("FLASH_NGRAM_ROWCACHE", 1) != 0 && !ht->ngram8_path.empty() && ht->ngram8_off.size() == ht->ngram8.size()) {
+        fprintf(stderr, "[flash] GPU%d n-gram rows (%s): the other card's row cache and readers (one per process)\n", dev_, rc_why);
+    } else if (rc_on && !ht->ngram8_path.empty() && ht->ngram8_off.size() == ht->ngram8.size()) {
         bool dr = false;
         const int fd = dt_open(ht->ngram8_path, O_RDONLY, &dr), fdb = ::open(ht->ngram8_path.c_str(), O_RDONLY);
         struct stat fs_;
@@ -517,8 +520,8 @@ bool Worker::start_ngram_stage(const HostTables* ht, bool soft) {
             nr->rr = rr;
             nr->path = ht->ngram8_path;
             if (ng_share) g_ngrows = nr;
-            fprintf(stderr, "[flash] GPU%d n-gram rows (disk tier): row cache %.0f MB (%zu rows; in the host plan's n-gram share), %s page "
-                    "reads, %d threads, from %s%s\n", dev_, rr->cache().bytes() / 1048576.0, rr->cache().rows(), dr ? "O_DIRECT" : "buffered",
+            fprintf(stderr, "[flash] GPU%d n-gram rows (%s): row cache %.0f MB (%zu rows; in the host plan's n-gram share), %s page "
+                    "reads, %d threads, from %s%s\n", dev_, rc_why, rr->cache().bytes() / 1048576.0, rr->cache().rows(), dr ? "O_DIRECT" : "buffered",
                     std::clamp(env_int("FLASH_NGRAM_READ_THREADS", 16), 1, 64), ht->ngram8_path.c_str(),
                     ng_share ? " (shared by both cards)" : "");
         }

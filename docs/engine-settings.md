@@ -378,6 +378,9 @@ with the table on a PCIe 4.0 NVMe SSD, archive off, output tok/s (a development 
 | disk mode, table fully in the page cache (warm) | 250 | 389 | 793 |
 | disk mode, whole server limited to 12 GB of RAM incl. page cache (cold) | 127 | 356 | 493 |
 
+`FLASH_NGRAM_ROWCACHE=2` serves the rows through the row reader of the small-card disk tier (a RAM cache of rows plus parallel direct
+page reads) also when the disk tier is off, that is on cards that hold every expert.
+
 Cold, every n-gram row that is not in the page cache is a random 4 KB disk read (median time to first token 1.7 s in
 the cold run, 0.22 s pinned). With more free RAM the page cache keeps more of the table and the numbers move toward
 the warm row. Since 1.3.4.3 the engine drops the weight files' page cache after the load (`FLASH_WEIGHTS_COLD`), so the table is
@@ -492,7 +495,7 @@ row below or the [model page](models/qwen4-35b-a3b.md) says otherwise.
 | `FLASH_DISK_PFB` | 8192 | with the disk tier on: prefill batches of this many rows in their own memory, so a prompt of up to this size reads each layer's experts once; capped to what fits; 0 = the usual batch |
 | `FLASH_DISK_PF_AHEAD` / `FLASH_DISK_XSTAGE` | 1 / 1 | prefill: the next layer's experts are read while this layer computes; the experts a batch touches are copied once into the staging ring. 0 = off |
 | `FLASH_DISK_THREADS` | 8 | reader threads per card (`O_DIRECT` reads into the RAM tier) |
-| `FLASH_NGRAM_ROWCACHE` / `FLASH_NGRAM_ROWCACHE_MB` / `FLASH_NGRAM_READ_THREADS` | 1 / 512 / 16 | with the disk tier on and the n-gram table not pinned: rows are read from the file by parallel direct reads into a RAM cache of this size (one per process); 0 = the older single staging thread over the file mapping |
+| `FLASH_NGRAM_ROWCACHE` / `FLASH_NGRAM_ROWCACHE_MB` / `FLASH_NGRAM_READ_THREADS` | 1 / 512 / 16 | with the disk tier on and the n-gram table not pinned: rows are read from the file by parallel direct reads into a RAM cache of this size (one per process); 0 = the older single staging thread over the file mapping; 2 = the row reader whenever the table is not pinned, also without the disk tier (`FLASH_NGRAM_PIN=0` on cards that hold every expert) |
 | `FLASH_DISK_PREFETCH`, `FLASH_DISK_STAGE` | 0 | opt-in experiments: decode read-ahead from the next layer's router (most reads were wasted), predicted prefill staging (replaced by `FLASH_DISK_XSTAGE`). `FLASH_DISK_HINT_*`, `FLASH_DISK_STAGE*_*`, `FLASH_DISK_XSTAGE_*`, `FLASH_DISK_PF_*`, `FLASH_DISK_SPIN_MS`, `FLASH_RTRACE*` are their tuning and trace knobs (the routing trace file is written when the engine shuts down cleanly, so a server killed by a signal leaves none) |
 | `FLASH_CP_MAX_CTX` | 262144 | longest prompt D3 prefills on both cards; longer prompts prefill TP2 |
 | `FLASH_CP_AUTO_CTX` | 786432 | a `--max-ctx` above this runs plain TP2 instead of D3 on 2 cards (D3 costs ~4.5 GB per card of KV pool); `FLASH_PAR=pp_prefill` forces D3 |
