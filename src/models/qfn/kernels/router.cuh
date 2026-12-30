@@ -621,6 +621,7 @@ __global__ void __launch_bounds__(NE) k_jobs_p(int m, const int* __restrict__ gm
 // ties, as k_topk_rows) and builds the jobs (k_jobs).
 constexpr int RF_TILES = RROWS / 16, RF_SPLIT = H / 128 / 4;  // QFN 33 / 5, Qwen4-35B 17 / 4
 static_assert(RROWS % 16 == 0 && (H / 128) % 4 == 0 && NE <= 512, "k_route_f: tiles / K splits / one thread per expert");
+template<bool Merged = false, bool Packed = false>
 __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, const bf16* __restrict__ s,
                                                  const bf16* __restrict__ x, int m, float* __restrict__ part,
                                                  unsigned* __restrict__ cnt, float* __restrict__ lg,
@@ -628,7 +629,11 @@ __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, co
                                                  int* __restrict__ stats, const int* __restrict__ gmap,
                                                  const char* __restrict__ groups, ColdTab ct, int ndev,
                                                  MoeJob* __restrict__ jobs, float* __restrict__ jw,
-                                                 int* __restrict__ njobs, unsigned* __restrict__ coldcnt) { QE_IDLE_PROBE_SITE;
+                                                 int* __restrict__ njobs, unsigned* __restrict__ coldcnt,
+                                                 const uint4* __restrict__ packed) { QE_IDLE_PROBE_SITE;
+    static_assert(!Merged || (H == 2048 && NE == 256 && TOPK == 8 && NGRP == 4));
+    static_assert(!Packed || Merged);
+    if constexpr (Merged) m = 1;
     constexpr int K = H, groupsK = K >> 7;
     __shared__ float cs[16][32][4];
     __shared__ float sgs[16][32][2];
@@ -636,7 +641,8 @@ __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, co
     const int e = threadIdx.x, warp = e >> 5, lane = e & 31;
     const int g = lane >> 2, t = lane & 3;
     {
-        const int tile = blockIdx.x * 4 + (warp >> 2), gi = blockIdx.y * 4 + (warp & 3);
+        const int tile = Merged ? blockIdx.x : blockIdx.x * 4 + (warp >> 2);
+        const int gi = Merged ? warp : blockIdx.y * 4 + (warp & 3);
         if (tile < RF_TILES) {
             const uint4* qp = q + (size_t)tile * (K >> 5) * 32 + lane;
             const bf16* sp = s + (size_t)tile * groupsK * 16;
@@ -645,6 +651,11 @@ __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, co
             uint4 w[4];
 #pragma unroll
             for (int i = 0; i < 4; i++) w[i] = __ldg(qp + (size_t)(gi * 4 + i) * 32);
+            uint4 pb[4];
+            if constexpr (Packed) {
+#pragma unroll
+                for (int i = 0; i < 4; i++) pb[i] = __ldg(packed + (gi * 4 + i) * 32 + t);
+            }
             float c[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
             for (int i = 0; i < 4; i++) {
@@ -656,10 +667,15 @@ __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, co
                     a_from_w8(ws[h * 2], ws[h * 2 + 1], a);
                     // [q35-rfx] x loaded unconditionally (xr is clamped to row 0), the value selected after: the loads
                     // no longer sit behind a branch per k-step (same values)
-                    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(xr + k0));
-                    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(xr + k0 + 8));
-                    const uint32_t b0 = act ? f2h2(f0.x, f0.y) : 0u, b1 = act ? f2h2(f1.x, f1.y) : 0u;
-                    mma16(c, a, b0, b1);
+                    if constexpr (Packed) {
+                        const uint4 b = pb[i];
+                        mma16(c, a, h ? b.z : b.x, h ? b.w : b.y);
+                    } else {
+                        const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(xr + k0));
+                        const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(xr + k0 + 8));
+                        const uint32_t b0 = act ? f2h2(f0.x, f0.y) : 0u, b1 = act ? f2h2(f1.x, f1.y) : 0u;
+                        mma16(c, a, b0, b1);
+                    }
                 }
             }
 #pragma unroll
@@ -678,12 +694,35 @@ __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, co
                 acc[2] += cs[warp + j][lane][2] * sg8;
                 acc[3] += cs[warp + j][lane][3] * sg8;
             }
-            *reinterpret_cast<float4*>(part + (((size_t)blockIdx.y * RF_TILES + tile) * 32 + lane) * 4) =
-                make_float4(acc[0], acc[1], acc[2], acc[3]);
+            if constexpr (Merged) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) cs[warp][lane][i] = acc[i];
+            } else {
+                *reinterpret_cast<float4*>(part + (((size_t)blockIdx.y * RF_TILES + tile) * 32 + lane) * 4) =
+                    make_float4(acc[0], acc[1], acc[2], acc[3]);
+            }
         }
     }
     __syncthreads();
-    if (e == 0) {
+    if constexpr (Merged) {
+        if (warp == 0) {
+            float4 v = make_float4(cs[0][lane][0], cs[0][lane][1], cs[0][lane][2], cs[0][lane][3]);
+#pragma unroll
+            for (int sp = 1; sp < RF_SPLIT; ++sp) {
+                const float4 a = make_float4(cs[sp * 4][lane][0], cs[sp * 4][lane][1], cs[sp * 4][lane][2], cs[sp * 4][lane][3]);
+                v.x += a.x; v.y += a.y; v.z += a.z; v.w += a.w;
+            }
+            const int row = blockIdx.x * 16 + g, n0 = 2 * t, n1 = n0 + 1;
+            if (n0 < m) { lg[(size_t)n0 * RROWS + row] = v.x; lg[(size_t)n0 * RROWS + row + 8] = v.z; }
+            if (n1 < m) { lg[(size_t)n1 * RROWS + row] = v.y; lg[(size_t)n1 * RROWS + row + 8] = v.w; }
+        }
+        __syncthreads();
+        if (e == 0) {
+            // Each tile publishes its logits. Only the last tile consumes the other tiles' writes.
+            const unsigned n = __nv_atomic_fetch_add(cnt, 1u, __NV_ATOMIC_ACQ_REL, __NV_THREAD_SCOPE_DEVICE);
+            s_last = n == gridDim.x - 1;
+        }
+    } else if (e == 0) {
         __threadfence();
         s_last = atomicAdd(cnt, 1u) == gridDim.x * gridDim.y - 1;
     }
@@ -707,30 +746,36 @@ __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, co
         *reinterpret_cast<unsigned long long*>(ksel[e]) = ~0ull;
     }
     if (e >= 32 && e < 32 + NGRP) shg[e - 32] = gmap[NE * NGRP + e - 32];
-    constexpr int RF_IT = (RF_TILES * 32 + 511) / 512;
-    float4 pv[RF_IT][RF_SPLIT];  // all partial loads in flight at once
-#pragma unroll
-    for (int u = 0; u < RF_IT; u++) {
-        const int it = e + u * 512;
-        if (it < RF_TILES * 32)
-#pragma unroll
-            for (int ks = 0; ks < RF_SPLIT; ks++)
-                pv[u][ks] = __ldcg(reinterpret_cast<const float4*>(part + ((size_t)ks * RF_TILES * 32 + it) * 4));
-    }
-#pragma unroll
-    for (int u = 0; u < RF_IT; u++) {
-        const int it = e + u * 512;
-        if (it >= RF_TILES * 32) continue;
-        const int tile = it >> 5, ln = it & 31;
-        float4 a = pv[u][0];
-#pragma unroll
-        for (int ks = 1; ks < RF_SPLIT; ks++) {
-            const float4 b = pv[u][ks];
-            a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+    if constexpr (Merged) {
+        for (int row = 0; row < m; ++row)
+            for (int col = e; col < RROWS; col += 512)
+                lgs[row][col] = __ldcg(lg + (size_t)row * RROWS + col);
+    } else {
+        constexpr int RF_IT = (RF_TILES * 32 + 511) / 512;
+        float4 pv[RF_IT][RF_SPLIT];  // all partial loads in flight at once
+    #pragma unroll
+        for (int u = 0; u < RF_IT; u++) {
+            const int it = e + u * 512;
+            if (it < RF_TILES * 32)
+    #pragma unroll
+                for (int ks = 0; ks < RF_SPLIT; ks++)
+                    pv[u][ks] = __ldcg(reinterpret_cast<const float4*>(part + ((size_t)ks * RF_TILES * 32 + it) * 4));
         }
-        const int gg = ln >> 2, tt = ln & 3, n0 = 2 * tt, n1 = 2 * tt + 1, r0 = tile * 16 + gg;
-        if (n0 < m) { lgs[n0][r0] = a.x; lgs[n0][r0 + 8] = a.z; lg[(size_t)n0 * RROWS + r0] = a.x; lg[(size_t)n0 * RROWS + r0 + 8] = a.z; }
-        if (n1 < m) { lgs[n1][r0] = a.y; lgs[n1][r0 + 8] = a.w; lg[(size_t)n1 * RROWS + r0] = a.y; lg[(size_t)n1 * RROWS + r0 + 8] = a.w; }
+    #pragma unroll
+        for (int u = 0; u < RF_IT; u++) {
+            const int it = e + u * 512;
+            if (it >= RF_TILES * 32) continue;
+            const int tile = it >> 5, ln = it & 31;
+            float4 a = pv[u][0];
+    #pragma unroll
+            for (int ks = 1; ks < RF_SPLIT; ks++) {
+                const float4 b = pv[u][ks];
+                a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+            }
+            const int gg = ln >> 2, tt = ln & 3, n0 = 2 * tt, n1 = 2 * tt + 1, r0 = tile * 16 + gg;
+            if (n0 < m) { lgs[n0][r0] = a.x; lgs[n0][r0 + 8] = a.z; lg[(size_t)n0 * RROWS + r0] = a.x; lg[(size_t)n0 * RROWS + r0 + 8] = a.z; }
+            if (n1 < m) { lgs[n1][r0] = a.y; lgs[n1][r0 + 8] = a.w; lg[(size_t)n1 * RROWS + r0] = a.y; lg[(size_t)n1 * RROWS + r0 + 8] = a.w; }
+        }
     }
     __syncthreads();
     if (warp < m) {  // top-10 of row `warp`: lane holds experts lane + 32 i; 10 rounds of warp max + lowest index
@@ -738,23 +783,67 @@ __global__ void __launch_bounds__(512) k_route_f(const uint4* __restrict__ q, co
         unsigned key[NWE];
 #pragma unroll
         for (int i = 0; i < NWE; i++) key[i] = fkey(lgs[tr][lane + 32 * i]);
-        unsigned lm = key[0];
-        int li = 0;
-#pragma unroll
-        for (int i = 1; i < NWE; i++) if (key[i] > lm) { lm = key[i]; li = i; }
         float myv = 0.f, top = 0.f;
         int myi = 0;
-        for (int k = 0; k < TOPK; k++) {
-            const unsigned M = __reduce_max_sync(0xffffffffu, lm);
-            const unsigned I = __reduce_min_sync(0xffffffffu, lm == M ? (unsigned)(lane + 32 * li) : 0xffffffffu);
-            if (k == 0) top = kfloat(M);
-            if (lane == k) { myv = kfloat(M); myi = (int)I; }
-            if (lane == (int)(I & 31)) {
+        bool exact = false;
+        if constexpr (Packed) {
+            // Removing ties together picks eight distinct keys. A tie in that set
+            // puts more than eight experts at or above the final threshold.
+            unsigned ids0 = 0, ids1 = 0, selected = 0, peak = 0, threshold = 0;
+            unsigned orig[NWE];
 #pragma unroll
-                for (int i = 0; i < NWE; i++) if (i == li) key[i] = 0u;
-                lm = key[0]; li = 0;
+            for (int i = 0; i < NWE; ++i) orig[i] = key[i];
 #pragma unroll
-                for (int i = 1; i < NWE; i++) if (key[i] > lm) { lm = key[i]; li = i; }
+            for (int k = 0; k < TOPK; ++k) {
+                unsigned u = key[0];
+#pragma unroll
+                for (int i = 1; i < NWE; ++i) u = max(u, key[i]);
+                const unsigned mx = __reduce_max_sync(0xffffffffu, u);
+                unsigned ix = 0;
+#pragma unroll
+                for (int i = 0; i < NWE; ++i) {
+                    const bool hit = key[i] == mx;
+                    if (hit) ix = lane + 32 * i;
+                    if (hit) key[i] = 0u;
+                }
+                threshold = mx;
+                if (!k) peak = mx;
+                if (lane == k) selected = mx;
+                if (k < 4) ids0 |= ix << (8 * k);
+                else ids1 |= ix << (8 * (k - 4));
+            }
+            const unsigned lo = __reduce_or_sync(0xffffffffu, ids0);
+            const unsigned hi = __reduce_or_sync(0xffffffffu, ids1);
+            unsigned count = 0;
+#pragma unroll
+            for (int i = 0; i < NWE; ++i) count += orig[i] >= threshold;
+            exact = threshold && __reduce_add_sync(0xffffffffu, count) == TOPK;
+            if (exact) {
+                myi = ((lane < 4 ? lo : hi) >> (8 * (lane & 3))) & 255;
+                myv = kfloat(selected);
+                top = kfloat(peak);
+            } else {
+#pragma unroll
+                for (int i = 0; i < NWE; ++i) key[i] = orig[i];
+            }
+        }
+        if (!exact) {
+            unsigned lm = key[0];
+            int li = 0;
+#pragma unroll
+            for (int i = 1; i < NWE; i++) if (key[i] > lm) { lm = key[i]; li = i; }
+            for (int k = 0; k < TOPK; k++) {
+                const unsigned M = __reduce_max_sync(0xffffffffu, lm);
+                const unsigned I = __reduce_min_sync(0xffffffffu, lm == M ? (unsigned)(lane + 32 * li) : 0xffffffffu);
+                if (k == 0) top = kfloat(M);
+                if (lane == k) { myv = kfloat(M); myi = (int)I; }
+                if (lane == (int)(I & 31)) {
+#pragma unroll
+                    for (int i = 0; i < NWE; i++) if (i == li) key[i] = 0u;
+                    lm = key[0]; li = 0;
+#pragma unroll
+                    for (int i = 1; i < NWE; i++) if (key[i] > lm) { lm = key[i]; li = i; }
+                }
             }
         }
         const float v = lane < TOPK ? __expf(myv - top) : 0.f;

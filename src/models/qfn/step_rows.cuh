@@ -309,7 +309,8 @@ __global__ void __launch_bounds__(128) k_dn_rec_bq(const float* __restrict__ cv,
         if ((t & 15) == 0) o[((size_t)r * vl + hv) * 128 + col] = out;
     }
 }
-// k_idx_prep per segment (one block per segment, its rows in order): the slot's raw-key ring and pooled keys
+// A segment owns one raw-key ring. Split only the independent query heads across blocks.
+template<bool Split>
 __global__ void k_idx_prep_b(const float* __restrict__ ip, int ld, const bf16* __restrict__ qn, const bf16* __restrict__ kn,
                              const int* __restrict__ rpos, const int* __restrict__ rbase, const int* __restrict__ rslot,
                              float* __restrict__ iq, float* const* __restrict__ ttail, bf16* __restrict__ ikb0, Plan p,
@@ -339,7 +340,13 @@ __global__ void k_idx_prep_b(const float* __restrict__ ip, int ld, const bf16* _
         const int t = r0 + tt;
         const int pos = rpos[t];
         sl = rslot[t];
-        for (int h = 0; h < IDX_NH; h++) iq[((size_t)t * IDX_NH + h) * IDX_HD + d] = norm_rope(ip[(size_t)t * ld + h * IDX_HD + d], qn, pos);
+        if (Split && blockIdx.y < IDX_NH) {
+            const int h = blockIdx.y;
+            iq[((size_t)t * IDX_NH + h) * IDX_HD + d] = norm_rope(ip[(size_t)t * ld + h * IDX_HD + d], qn, pos);
+            continue;
+        }
+        if constexpr (!Split)
+            for (int h = 0; h < IDX_NH; h++) iq[((size_t)t * IDX_NH + h) * IDX_HD + d] = norm_rope(ip[(size_t)t * ld + h * IDX_HD + d], qn, pos);
         const float rk = __bfloat162float(__float2bfloat16(ip[(size_t)t * ld + IDX_NH * IDX_HD + d]));
         tail[(pos & (IDX_TAIL - 1)) * IDX_HD + d] = rk;
         __syncthreads();
@@ -572,30 +579,73 @@ void Worker::ple_b(Layer& L, int li, int m, const int* srow, int nsg) {
     KCHK("k_ple_conv_b");
 }
 
-void Worker::gdn_b(Layer& L, int li, int m, const int* srow, int nsg) {
+#ifdef QE_Q35
+#include "kernels/attention_dn_single.cuh"
+#endif
+
+void Worker::gdn_b(Layer& L, int li, int m, const int* srow, int nsg, bool packed) {
     const int vl = p_.v1 - p_.v0, kl = p_.k1 - p_.k0;
     const int ch = 2 * kl * DK + vl * DV, ld = ch + vl * DV;
-    if (L.dn_in8.q) gemv_w8_rows(L.dn_in8, x_, H, proj_, ld, m, st_);
-    else gemv_w4h(L.dn_in, xh_, H, proj_, ld, m, st_);
+#ifdef QE_Q35
+    if (!packed)
+#endif
+    {
+        if (L.dn_in8.q) gemv_w8_rows(L.dn_in8, x_, H, proj_, ld, m, st_);
+        else gemv_w4h(L.dn_in, xh_, H, proj_, ld, m, st_);
+    }
     static const int qkp = env_int("FLASH_DN_QK", 9);  // precomputed q / k norms from m rows (0: off)
     // [qfn-bdec-abks] the a / b GEMV (2 tiles = 2 blocks) with its K over FLASH_DNAB_KS blocks per tile, partials summed
     // by k_dn_qk (another fp32 sum order); 1: as before
     static const int abks = std::clamp(env_int("FLASH_DNAB_KS", 4), 1, 8);
     static const int ksmin = env_int("FLASH_KS_MIN_ROWS", 17);  // (as the router split: steps of 17..32 rows)
     const int abn = qkp > 0 && !dn_fx_ && bnseg_ >= 2 && m >= qkp && m >= ksmin && m <= MAXM ? abks : 1;  // (not in the batch-invariant mode: review M1)
-    gemv_w16(L.dn_ab, x_, H, proj2_, dn_ab_ld(vl), m, st_, abn, (size_t)MAXM * dn_ab_ld(vl));
-    float* cv = qbuf_;
-    k_dn_conv_b<<<dim3((ch + 255) / 256, nsg), 256, 0, st_>>>(proj_, ld, ch, L.conv_w, tab(TB_CH, li), tab(TB_CP, li), rslot_, bpn_,
-                                                              srow, cv);
-    float* o = gates_;
-    if (qkp > 0 && m >= qkp) {
-        k_dn_qk<<<dim3(m, kl + 1), 128, 0, st_>>>(cv, ch, kl, vl, p_.k0, p_.v0, proj2_, L.A, L.dtb, dnqk_, dngb_, abn,
-                                                 (size_t)MAXM * dn_ab_ld(vl));
-        (state16_mode() == 2 ? k_dn_rec_bq<2> : state16_mode() == 1 ? k_dn_rec_bq<1> : k_dn_rec_bq<0>)<<<dim3(vl, 16, nsg), 128, 0, st_>>>(cv, ch, kl, vl, p_.k0, p_.v0, dnqk_, dngb_, tab(TB_S, li), tab(TB_RP, li),
-                                                        rslot_, bpn_, stepcs_, o, srow);
+#ifdef QE_Q35
+    if (packed) {
+        CUDA_CHECK(cudaEventRecord(pfe0_, st_));
+        CUDA_CHECK(cudaStreamWaitEvent(pfs_, pfe0_, 0));
+        k_bf16_row_sm86<<<4, 256, 0, pfs_>>>(L.dn_ab.w, x_, proj2_);
+        CUDA_CHECK(cudaEventRecord(pfe1_, pfs_));
+        k_hc_proj_packed<3><<<512, 96, 0, st_>>>(L.dn_in8.q, L.dn_in8.s, sm86_pack_, proj_, 0);
+        CUDA_CHECK(cudaStreamWaitEvent(st_, pfe1_, 0));
+        CUDA_CHECK(cudaEventRecord(pfe0_, st_));
+        CUDA_CHECK(cudaStreamWaitEvent(pfs_, pfe0_, 0));
+        k_hc_proj_packed<3><<<256, 96, 0, pfs_>>>(L.dn_in8.q, L.dn_in8.s, sm86_pack_, proj_, 512);
+        CUDA_CHECK(cudaEventRecord(pfe1_, pfs_));
     } else
-    (state16_mode() == 2 ? k_dn_rec_b<2> : state16_mode() == 1 ? k_dn_rec_b<1> : k_dn_rec_b<0>)<<<dim3(vl, 16, nsg), 128, 0, st_>>>(cv, ch, kl, vl, p_.k0, p_.v0, proj2_, L.A, L.dtb, tab(TB_S, li), tab(TB_RP, li),
-                                                   rslot_, bpn_, stepcs_, o, srow);
+#endif
+        gemv_w16(L.dn_ab, x_, H, proj2_, dn_ab_ld(vl), m, st_, abn, (size_t)MAXM * dn_ab_ld(vl));
+    float* cv = qbuf_;
+    float* o = gates_;
+#ifdef QE_Q35
+    const bool single = sm86_row(m) && li >= 0 && li < LAYERS && nsg == 1 && qkp > 0;
+    if (single) {
+        k_gdn_conv_single_sm86<<<dim3(65, 1), 128, 0, st_>>>(proj_, L.conv_w, tab(TB_CH, li), tab(TB_CP, li),
+            rslot_, bpn_, cv, proj2_, L.A, L.dtb, dnqk_, dngb_);
+        k_gdn_rec_single_sm86<<<dim3(32, 16, 1), 128, 0, st_>>>(cv, dnqk_, dngb_, tab(TB_S, li),
+            tab(TB_RP, li), rslot_, bpn_, stepcs_, o);
+    } else
+#endif
+    {
+        k_dn_conv_b<<<dim3((ch + 255) / 256, nsg), 256, 0, st_>>>(proj_, ld, ch, L.conv_w, tab(TB_CH, li), tab(TB_CP, li), rslot_, bpn_,
+                                                                  srow, cv);
+        if (qkp > 0 && m >= qkp) {
+            k_dn_qk<<<dim3(m, kl + 1), 128, 0, st_>>>(cv, ch, kl, vl, p_.k0, p_.v0, proj2_, L.A, L.dtb, dnqk_, dngb_, abn,
+                                                     (size_t)MAXM * dn_ab_ld(vl));
+            (state16_mode() == 2 ? k_dn_rec_bq<2> : state16_mode() == 1 ? k_dn_rec_bq<1> : k_dn_rec_bq<0>)<<<dim3(vl, 16, nsg), 128, 0, st_>>>(cv, ch, kl, vl, p_.k0, p_.v0, dnqk_, dngb_, tab(TB_S, li), tab(TB_RP, li),
+                                                            rslot_, bpn_, stepcs_, o, srow);
+        } else
+        (state16_mode() == 2 ? k_dn_rec_b<2> : state16_mode() == 1 ? k_dn_rec_b<1> : k_dn_rec_b<0>)<<<dim3(vl, 16, nsg), 128, 0, st_>>>(cv, ch, kl, vl, p_.k0, p_.v0, proj2_, L.A, L.dtb, tab(TB_S, li), tab(TB_RP, li),
+                                                       rslot_, bpn_, stepcs_, o, srow);
+    }
+#ifdef QE_Q35
+    // The last projection on pfs_ must finish reading the packed HC input before reuse.
+    if (packed) CUDA_CHECK(cudaStreamWaitEvent(st_, pfe1_, 0));
+    if (sm86_row(m) && li >= 0 && li < LAYERS && nsg == 1) {
+        k_gdn_out_pack<<<dim3(vl, m), 128, 0, st_>>>(o, proj_ + ch, ld, L.dn_norm, ab_,
+                                                   reinterpret_cast<__half*>(sm86_pack_));
+        k_gdn_out_packed<<<128, 320, 0, st_>>>(L.dn_out8.q, L.dn_out8.s, sm86_pack_, part_);
+    } else
+#endif
     if (L.dn_out8.q) {
         k_dn_out<<<dim3(vl, m), 128, 0, st_>>>(o, proj_ + ch, ld, L.dn_norm, vl, nullptr, vl * DV, ab_);
         gemv_w8_rows(L.dn_out8, ab_, vl * DV, part_, H, m, st_);
@@ -607,18 +657,55 @@ void Worker::gdn_b(Layer& L, int li, int m, const int* srow, int nsg) {
 }
 
 // decode-path QSA (GQA-tile attention with block selection) over rows of several slots
-void Worker::qsa_b(Layer& L, int li, int m, const int* rp, const int* rb, const int* rs, const int* srow, int nsg) {
+void Worker::qsa_b(Layer& L, int li, int m, const int* rp, const int* rb, const int* rs, const int* srow, int nsg, bool packed) {
     const int ql = p_.q1 - p_.q0;
     const int ld = L.qkv.n;
     const KvBase& kb = kvb_.at(kvi_.at(li));
-    if (L.qkv4.q) gemv_w4h(L.qkv4, xh_, H, proj_, ld, m, st_);
-    else gemv_w8_rows(L.qkv, x_, H, proj_, ld, m, st_);
-    gemv_w16_rows(L.idx, x_, H, proj2_, (IDX_NH + 1) * IDX_HD, m, st_);
+    cudaStream_t qs = st_;
+    cudaStream_t is = st_;
+#ifdef QE_Q35
+    const bool fast_idx = sm86_row(m) && li >= 0 && li < LAYERS && nsg == 1 && !xstage_;
+    if (fast_idx && !packed) {
+        CUDA_CHECK(cudaEventRecord(pfe0_, st_));
+        CUDA_CHECK(cudaStreamWaitEvent(pfs_, pfe0_, 0));
+        is = pfs_;
+    }
+    if (packed) {
+        CUDA_CHECK(cudaEventRecord(pfe0_, st_));
+        CUDA_CHECK(cudaStreamWaitEvent(pfs_, pfe0_, 0));
+        qs = pfs_;
+        for (int first = 0; first < 576; first += 192)
+            k_hc_proj_packed<4><<<192, 128, 0, qs>>>(L.qkv.q, L.qkv.s, sm86_pack_, proj_, first);
+    } else
+#endif
+    {
+        if (L.qkv4.q) gemv_w4h(L.qkv4, xh_, H, proj_, ld, m, st_);
+        else gemv_w8_rows(L.qkv, x_, H, proj_, ld, m, st_);
+    }
+#ifdef QE_Q35
+    if (fast_idx) k_bf16_row_sm86<<<(IDX_NH + 1) * IDX_HD / 16, 256, 0, is>>>(L.idx.w, x_, proj2_);
+    else
+#endif
+    gemv_w16_rows(L.idx, x_, H, proj2_, (IDX_NH + 1) * IDX_HD, m, is);
     const int nqp = ql, qh0 = p_.q0;
-    (kv4_ ? k_qsa_prep<true> : k_qsa_prep<false>)<<<dim3(nqp + 4, m), 256, 0, st_>>>(proj_, ld, L.q_norm, L.k_norm, posd_, qbuf_, kb.kc, kb.vc, kb.ks, kb.vs, p_, nqp,
+    (kv4_ ? k_qsa_prep<true> : k_qsa_prep<false>)<<<dim3(nqp + 4, m), 256, 0, qs>>>(proj_, ld, L.q_norm, L.k_norm, posd_, qbuf_, kb.kc, kb.vc, kb.ks, kb.vs, p_, nqp,
                                                    qh0, mm_, rp, rb, rs, kvmap(L), QllSend());
-    k_idx_prep_b<<<nsg, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, rp, rb, rs, gates_, tab(TB_IT, li),
+#ifdef QE_Q35
+    if (packed) CUDA_CHECK(cudaEventRecord(pfe1_, pfs_));
+    const auto idx_prep = fast_idx ? k_idx_prep_b<true> : k_idx_prep_b<false>;
+    const int idx_heads = fast_idx ? IDX_NH + 1 : 1;
+#else
+    const auto idx_prep = k_idx_prep_b<false>;
+    const int idx_heads = 1;
+#endif
+    idx_prep<<<dim3(nsg, idx_heads), IDX_HD, 0, is>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, rp, rb, rs, gates_, tab(TB_IT, li),
                                           kb.ikb, p_, srow, mm_);
+#ifdef QE_Q35
+    if (is != st_) {
+        CUDA_CHECK(cudaEventRecord(pfe1_, is));
+        CUDA_CHECK(cudaStreamWaitEvent(st_, pfe1_, 0));
+    }
+#endif
     KCHK("qsa_b prep");
     const int lbmax = lbc_;
     Xchg xq;
@@ -669,17 +756,26 @@ void Worker::qsa_b(Layer& L, int li, int m, const int* rp, const int* rb, const 
                                       kvs_ && m <= MAXM ? psel_ : nullptr);
     }
     KCHK("qsa_b select");
-    if (qsd) CUDA_CHECK(cudaStreamWaitEvent(st_, pfe1_, 0));
+    // Packed QKV writes separate buffers. Only attention needs it, so index selection can overlap.
+    if (qsd || packed) CUDA_CHECK(cudaStreamWaitEvent(st_, pfe1_, 0));
     xpull(xq, 0, m, (size_t)qper(p_) * (qx16b ? 2 : 4), qper(p_));  // (no peer access: the peers' q rows into device memory)
     AttnDst d{};
     d.o[0] = attn_x_;
     for (int z = 1; z < dec_split_; z++) d.o[z] = attn_spl_ + (size_t)(z - 1) * XROWS * NQ * (HD + 2);
     qd_kv1_decide();  // (the first k_qsa_dec launch of the worker may be this one, review L1)
     const bool kv1 = qd_kv1_ == 1 && kv1_dec(m);  // [qfn-kv1-dec]
-    auto qdf = kv4_ ? (kv1 ? k_qsa_dec<true, 0, true> : k_qsa_dec<false, 0, true>) : kv1 ? k_qsa_dec<true> : k_qsa_dec<false>;
-    qdf<<<dim3(NKV, m, dec_split_), 128, kv1 ? QD_SMEM1 : QD_SMEM, st_>>>(qbuf_, kb.kc, kb.vc, kb.ks, kb.vs, posd_, d, p_, xq, isel_, insel_, lbmax,
-                                                               rp, rb, qx16b && p_.ngpu > 1, kvmap(L), kvs_ && m <= MAXM ? psel_ : nullptr, qd_mint(m, dec_split_), false);
-    if (dec_split_ > 1) k_attn_merge<<<dim3(NQ, m), HD, 0, st_>>>(d, dec_split_);
+    const int mint = qd_mint(m, dec_split_);
+#ifdef QE_Q35
+    const bool cohort = qsa_cohort_ok(li, m, kv1) && mint == 0;
+    if (cohort) sm86_qd_tiles<5><<<dim3(NKV, 4, 8), 160, 0, st_>>>(qbuf_, kb.kc, kb.vc, kb.ks, kb.vs, posd_, d, xq, isel_, insel_, rp, rb);
+    else
+#endif
+    {
+        auto qdf = kv4_ ? (kv1 ? k_qsa_dec<true, 0, true> : k_qsa_dec<false, 0, true>) : kv1 ? k_qsa_dec<true> : k_qsa_dec<false>;
+        qdf<<<dim3(NKV, m, dec_split_), 128, kv1 ? QD_SMEM1 : QD_SMEM, st_>>>(qbuf_, kb.kc, kb.vc, kb.ks, kb.vs, posd_, d, p_, xq, isel_, insel_, lbmax,
+                                                               rp, rb, qx16b && p_.ngpu > 1, kvmap(L), kvs_ && m <= MAXM ? psel_ : nullptr, mint, false);
+        if (dec_split_ > 1) k_attn_merge<<<dim3(NQ, m), HD, 0, st_>>>(d, dec_split_);
+    }
     KCHK("qsa_b attn");
     Xchg xc;
     for (int g = 0; g < p_.ngpu; g++) { xc.recv[g] = xpr_[g]; xc.flags[g] = xpf_[g]; }
@@ -688,6 +784,10 @@ void Worker::qsa_b(Layer& L, int li, int m, const int* rp, const int* rb, const 
     xc.scnt = xscnt_;
     if (p_.ngpu > 1) k_xsend<<<dim3(p_.ngpu - 1, std::min(16, (m + 3) / 4)), 256, 0, st_>>>(attn_x_, m, xc, p_);
     xpull(xc, 1, m, (size_t)xper(p_) * 4, xper(p_));
+#ifdef QE_Q35
+    if (cohort) sm86_qd_end<2><<<dim3(NQ, 4), 256, 0, st_>>>(d, proj_ + nqp * HD, ab_, xc);
+    else
+#endif
     k_qsa_comb2<<<dim3(ql, m), HD, 0, st_>>>(attn_x_, m, proj_, ld, ab_, ql * HD, xc, p_, nqp * HD, kv4_);
     KCHK("qsa_b comb");
     if (L.o4.q) {
@@ -721,7 +821,8 @@ void Worker::bdump(int li, int part, int m, int rps) {  // (rps: rows of segment
     }
 }
 
-void Worker::trunk_b(int m, const int* toks, int nseg, const int* srow) {
+void Worker::trunk_b(int m, const int* toks, int nseg, const int* srow, bool joined) {
+    float* const initial_r = R_;
     const int rps = bsrow_h_[1];  // (bdump: segment 0's rows)
     ll_idx_ = 0;
     curpos_ = posd_;
@@ -732,18 +833,20 @@ void Worker::trunk_b(int m, const int* toks, int nseg, const int* srow) {
         Layer& L = L_[li];
         nfs_li_ = li;  // [i73-sm120] FLASH_NF_SITES
         if (li == PLE_LAYER) { ple_b(L, li, m, srow, nseg); if (nfs_d_) { flush_y(m); nfs(R_, (size_t)m * RW, 0, 3); } }
-        hc_read(L.hca, m, true);
+        bool packed = false;
+        hc_read(L.hca, m, true, joined, reinterpret_cast<__half*>(sm86_pack_), &packed);
         nfs(x_, (size_t)m * H, 1, 4);
-        if (L.full) qsa_b(L, li, m, rpos_, rbase_, rslot_, srow, nseg);
-        else gdn_b(L, li, m, srow, nseg);
+        if (L.full) qsa_b(L, li, m, rpos_, rbase_, rslot_, srow, nseg, packed);
+        else gdn_b(L, li, m, srow, nseg, packed);
         nfs(part_, (size_t)m * H, 0, 5);
         next_hc_ = m > 8 ? &L.hcm : nullptr;  // (FLASH_HCL2B: its down weights into L2 during the all-reduce; review L2)
         hc_write(m);
         if (nfs_d_) { flush_y(m); nfs(R_, (size_t)m * RW, 0, 6); }
         bdump(li, 0, m, rps);
-        hc_read(L.hcm, m, true);
+        bool moe_packed = false;
+        hc_read(L.hcm, m, true, joined, sm86_row(m) && joined ? reinterpret_cast<__half*>(sm86_pack_) : nullptr, &moe_packed);
         nfs(x_, (size_t)m * H, 1, 7);
-        moe(L, m);
+        moe(L, m, moe_packed ? sm86_pack_ : nullptr);
         nfs(part_, (size_t)m * H, 0, 9);
         next_hc_ = m <= 8 ? nullptr : li + 1 < p_.l1 ? &L_[li + 1].hca : p_.last() ? &mixer_ : nullptr;
         hc_write(m);
@@ -753,6 +856,10 @@ void Worker::trunk_b(int m, const int* toks, int nseg, const int* srow) {
         bdump(li, 1, m, rps);
     }
     flush_y(m);
+    if (joined && R_ != initial_r) {
+        CUDA_CHECK(cudaMemcpyAsync(initial_r, R_, (size_t)m * RW * 4, cudaMemcpyDeviceToDevice, st_));
+        std::swap(R_, R2_);
+    }
     if (!p_.last()) {  // pipeline stage before the last: the rows go to the next stage
         CUDA_CHECK(cudaMemcpyAsync(pp_dout_, R_, (size_t)m * RW * 4, cudaMemcpyDeviceToDevice, st_));
         return;
@@ -819,7 +926,9 @@ void Worker::batch_body(int nseg, int k, int m) {
     } else
     k_ngram_b<<<m, 256, 0, st_>>>(bvt_, rslot_, rjb_, svh_, ngp_, pler_);
     KCHK("batch meta");
-    trunk_b(m, bvt_, nseg, srow);
+    static const bool bdump = env_str("FLASH_BDUMP") != nullptr;
+    const bool joined = sm86_row(m) && k == 0 && nseg == 1 && !steer_w_ && !nfl_d_ && !nfs_d_ && !cap_ && !dump_ && !bdump;
+    trunk_b(m, bvt_, nseg, srow, joined);
     // pipeline stages before the last: their layers only; the last stage accepts, drafts and advances the per-slot
     // speculative state, which the driver copies to the other stages before their next step (spec_state_get / _set)
     if (!p_.last()) { KCHK("batch step (stage)"); return; }

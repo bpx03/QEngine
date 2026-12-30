@@ -32,10 +32,14 @@ model dir `src/models/qwen4/`). Namespace `flash`.
 
 | File | Holds |
 |---|---|
+| `hc_proj.cuh` | packed single-row Qwen4 SM86 INT8 projections from joined HC |
 | `attention_dn.cuh` | Gated DeltaNet: conv, recurrence, out |
+| `attention_dn_single.cuh` | SM86 Qwen4 single-row DeltaNet projections, preparation and recurrence (included by `step_rows.cuh`) |
 | `attention_indexer.cuh`, `_live.cuh` | QSA block selection (score / select) |
+| `attention_index_sm86.cuh` | Qwen4 single-row SM86 BF16 projection shared by the indexer and DeltaNet A/B |
 | `attention_qsa.cuh` | QSA KV reads, q / k prep, first attention form |
 | `attention_qsa_dec.cuh` | QSA decode / verify form; transposed prefill forms (Qwen4) |
+| `attention_qsa_cohort.cuh` | Qwen4 SM86 opt-in single-row decode tiles and split merge |
 | `attention_qsa_prefill.cuh` | QSA prefill forms, split merge (block-selection form: `prefill_quant.cuh`) |
 | `attention_rope.cuh` | RoPE, M-RoPE, YaRN, image rows |
 | `drafter_lookup.cuh` | lookup drafts in the step graph; `k_nonfinite` (lm_head input guard) |
