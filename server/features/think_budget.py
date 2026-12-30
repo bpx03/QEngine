@@ -139,6 +139,27 @@ class CycleGuard:
                         return  # (checked again at the next token: a run longer than the prompt's fires)
                     self.hit, self.reps = cyc, c
                     return
+        # Extended guard for punctuation/code/digit loops (e.g. `drozer`, `drozer`, ... or `2+2+2+2+`):
+        # requires >= 8 consecutive copies (>= 16 for p=1) and >= 24 total tokens, and at least one
+        # alphanumeric character so markdown rules, brackets, and whitespace never trigger.
+        for p in range(1, 9):
+            reps_need = 16 if p == 1 else 8
+            k = reps_need * p
+            if k < 24:
+                k = ((24 + p - 1) // p) * p
+            if n < k:
+                continue
+            cyc = L[n - p:]
+            if p > 1 and cyc.count(cyc[0]) == p:
+                continue
+            if all(L[n - 1 - i] == L[n - 1 - i - p] for i in range(k - p)):
+                c = self._copies(cyc)
+                if self._echo(cyc, c):
+                    return
+                txt = self.tok.decode(list(cyc), skip_special_tokens=False)
+                if any(ch.isalnum() for ch in txt):
+                    self.hit, self.reps = cyc, c
+                    return
 
     def _copies(self, c):
         """Copies of the cycle c in a row at the end of the kept tokens."""
