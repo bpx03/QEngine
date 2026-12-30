@@ -1360,6 +1360,7 @@ own breaks that hand-over:
 | `FLASH_DISK_MIN_TOKENS` | `2048` | shorter conversations are not written |
 | `FLASH_DISK_MIN_S` | `60` | at most one file per conversation per this many seconds when it leaves VRAM |
 | `FLASH_DISK_LOAD_S` | `30` | how long a prompt waits for its file before it prefills |
+| `FLASH_DISK_QUEUE` | `0` | Flash-Next and Qwen4: `N` > 0: up to N saved conversations are read back at once, and a prompt that finds the readers busy waits for its turn, at most 20 s, instead of being prefilled from scratch; prompts that prefill faster than their turn comes do not wait. `0`: one is read at a time and the others prefill |
 | `FLASH_DISK_RESERVE_GB` | `1` | free room left on the disk |
 
 ## One name on every model, since 2.5.0
