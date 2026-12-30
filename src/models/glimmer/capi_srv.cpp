@@ -388,6 +388,9 @@ bool Sessions::disk_write(Conv& c) {
     std::error_code ec;
     std::filesystem::rename(tmp, path, ec);
     if (ec) { std::filesystem::remove(tmp, ec); return false; }
+#ifndef _WIN32
+    if (int dfd = open(disk_dir_.c_str(), O_RDONLY | O_DIRECTORY); dfd >= 0) { fdatasync(dfd); close(dfd); }  // the rename itself must be durable, not just the file
+#endif
     disk_written_.insert({hash, c.done});
     disk_prune_generations(path, hash_s);
     disk_room(path);
@@ -488,7 +491,9 @@ void Sessions::disk_restore() {
         disk_written_.insert({disk_fnv(conv->ids), done});
         convs_.push_back(std::move(conv)), loaded++;
     }
-    if (loaded) fprintf(stderr, "[glimmer] disk cache %s: %d conversations restored\n", disk_dir_.c_str(), loaded);
+    int pruned = 0;
+    for (const auto& p : superseded) if (std::filesystem::remove(p, ec)) pruned++;
+    if (loaded || pruned) fprintf(stderr, "[glimmer] disk cache %s: %d conversations restored, %d superseded pruned\n", disk_dir_.c_str(), loaded, pruned);
 }
 bool Sessions::branch(const Match& m, Conv& c) {
     Conv& from = *m.c;

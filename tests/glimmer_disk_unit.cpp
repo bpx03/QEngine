@@ -139,9 +139,9 @@ int main() {
         {
             Env v(4, 6000, 8);
             res("multiple generations deduped on restore", v.s.conversations() == 1, std::to_string(v.s.conversations()) + " restored");
+            res("restore pruned the superseded generation", bin_files(dir).size() == 1, std::to_string(bin_files(dir).size()) + " files");
             v.s.forget();
-            const auto files = bin_files(dir);
-            res("drop prunes older generation", files.size() == 1 && files[0] == orig, std::to_string(files.size()) + " files");
+            res("drop keeps one file per conversation", bin_files(dir).size() == 1, std::to_string(bin_files(dir).size()) + " files");
         }
     }
     {   // a torn/interrupted write is not restored, and no .tmp is left by a good write
