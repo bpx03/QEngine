@@ -394,6 +394,58 @@ for fam in ("glm53-flash", "gptoss", "inkling"):
 check("--fill-passes 1: it joins too", m5(None, [chat(19, 5000)], 700000, "qwen38-flash-next", True, fill_passes=1), [0])
 check("the same, text", m5(None, [chat(19)], 700000, "qwen38-flash-next", True, fill_passes=1), [0])
 
+print("[img-cutin] --cutin-images 2: Flash-Next, Qwen4: a request with new images cuts in too")
+QF = "qwen38-flash-next"
+
+
+def beside(queue, *others, on=2, family=QF, bound=True, **kw):  # as m5, beside the long text prompt and `others`; bound: two cards (--long-share 0.5)
+    e = FakeOne(10 ** 6) if family in ("qwen38-27b", "dsv4") else FakeM5(10 ** 6, bound=bound)
+    long_ = [] if kw.pop("alone", False) else [inflight(780000, 0, 0)]
+    e.pos = {0: 80000, **{j.slot: j.pf0 for j in others}}
+    g, _ = gen(e, queue)
+    g.args.cutin_images, g.args.long_share = on, None
+    g.args.prefill_chunk = g.args.prefill_chunk_idle = 4096
+    g.args.preempt_max, g.args.backfill_wait = None, 120.0
+    for k, v in kw.items():
+        setattr(g.args, k, v)
+    g.profile = types.SimpleNamespace(family=family, defaults=dict(FAMILIES[family]))
+    with contextlib.redirect_stdout(io.StringIO()) as f:
+        adm = app.Admission(g)
+    beside.said = f.getvalue()
+    return adm.pick_next(NOW, long_ + list(others))
+
+
+def shots(rows, text=19, old=0, slot=None, pf0=None):  # `text` new tokens behind `rows` new image rows, `old` cached ones in front; slot: in flight
+    n = 1000 + old + rows + text
+    j = job(n)
+    j.ids.held = 1000 + old
+    j.ids[1000:1000 + old + rows] = range(IMG_TOKEN, IMG_TOKEN + old + rows)
+    j.ids.mm = ("rows", None, 0)
+    if slot is not None:
+        j.slot, j.pf0, j.round_tok, j.cut_at = slot, j.ids.held if pf0 is None else pf0, 0, None
+    return j
+
+
+MOST = dict(preempt_max=131072)
+for name, kw in (("three cards", {"bound": False}), ("two cards", {}), ("--fill-passes 1", {"fill_passes": 1})):
+    check(f"{name}: a new image of 900 rows joins a long prompt", beside([shots(900)], **kw), [0])
+    check(f"{name}, flag 1 and none: it waits", [beside([shots(900)], on=on, **kw) for on in (1, None)], [[], []])
+    check(f"{name}, flag 0: an old image waits too", beside([shots(0, old=900)], on=0, **kw), [])
+beside([shots(900)])
+check("the start says so", "requests with new images cut in on long prompts" in beside.said, True)
+check("a small text goes first", beside([shots(900), chat(19)]), [1, 0])
+check("above --preempt-max (8192 here) it waits, as text does", [beside([shots(9000)]), beside([chat(9019)])], [[], []])
+check("32,768 new rows join, 32,769 do not", [beside([shots(n)], **MOST) for n in (32768, 32769)], [[0], []])
+check("one that waits too long is next: nothing else joins", (lambda j: (setattr(j, "t_enq", NOW - 121), beside([j, chat(19)], **MOST))[1])(shots(40000)), [])
+A, B3 = shots(20000, slot=1), shots(14000, slot=2)
+check("the new rows in flight count, but for the prompt with the most of them", [beside([shots(n)], A, B3, **MOST) for n in (18768, 18769)], [[0], []])
+check("a long prompt with 41,914 image rows of its own keeps no new image waiting", beside([shots(988, 196)], shots(41914, 594783, slot=0), alone=True), [0])
+check("cached rows in flight do not count", beside([shots(18768)], A, shots(14000, old=30000, slot=2), **MOST), [0])
+check("... but they do when the start found them gone", beside([shots(18768)], A, shots(14000, old=30000, slot=2, pf0=0), **MOST), [])
+check("eight prompts in flight: nothing joins", beside([shots(900)], *[shots(9, slot=k) for k in range(1, 8)]), [])
+for fam in ("mistral5", "glimmer", "qwen38-27b", "dsv4"):
+    check(f"{fam}, flag 2: as 1", ([beside([shots(900)], family=fam), beside([shots(0, old=900)], family=fam)], "used as 1" in beside.said), ([[], [0]], True))
+
 print("[img-cutin] Flash-Next, Qwen4: a prompt with images is read alone when batch_order puts it first (pfpick::own_pass)")
 
 
