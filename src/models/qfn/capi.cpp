@@ -65,6 +65,7 @@
 #include "kv_evict.h"
 #include "memory_slabs.h"
 #include "kv_disk.h"
+#include "kv_disk_turns.h"
 #include "../../common/memory_host.h"
 #include "../../common/memory_budget.h"
 [[noreturn]] void qe_wd_host_timeout(const char* what);  // kernels/watchdog.cu: report + exit 75

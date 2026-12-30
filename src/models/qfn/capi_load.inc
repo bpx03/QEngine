@@ -1809,10 +1809,8 @@ void qe_destroy(void* p) {
     if (env_str("FLASH_RTRACE") && env_int("FLASH_RTRACE_CAPI", 0))  // [qfn2-pf-p1]
         for (Worker* w : e->W) if (w) w->rtrace_dump(env_str("FLASH_RTRACE"));
     e->hpool.stop();  // [q35-exit-race] the archive pool's pinning thread ends before anything is torn down
-    if (e->dk_load) {  // (its blobs and fd belong to the read thread until it ends)
-        e->dk_load->th.join();
-        e->dk_load.reset();
-    }
+    for (auto& l : e->dk_loads) l->th.join();  // (its blobs and fd belong to the read thread until it ends)
+    e->dk_loads.clear();
     e->dk.reset();  // the queued files are written first
     e->ng_unpin_stop = true;
     if (e->ng_unpin_th.joinable()) e->ng_unpin_th.join();

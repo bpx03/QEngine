@@ -24,10 +24,12 @@
         std::thread th;
         std::atomic<bool> done{false};
         bool ok = false, damaged = false;
-        double t0 = 0;
+        double t0 = 0, ms = 0;
+        uint64_t bytes = 0;
     };
     std::unique_ptr<kvd::Writer> dk;
-    std::unique_ptr<DkLoad> dk_load;
+    std::list<std::unique_ptr<DkLoad>> dk_loads;  // (one at most without FLASH_DISK_QUEUE)
+    kvd::Turns dk_turns;
     std::string dk_dir, dk_fp;
     std::list<DkEnt> dk_idx;
     uint64_t dk_budget = 0, dk_reserve = 0, dk_used = 0, dk_inflight = 0;  // dk_used: files + what queued writes will take
@@ -162,7 +164,12 @@
     // finished writes into the index, a finished read into the archive
     void dk_reap() {
         if (!dk) return;
-        if (dk_load && dk_load->done.load()) dk_commit();
+        for (auto it = dk_loads.begin(); it != dk_loads.end();) {
+            if (!(*it)->done.load()) { ++it; continue; }
+            std::unique_ptr<DkLoad> l = std::move(*it);
+            it = dk_loads.erase(it);
+            dk_commit(std::move(l));
+        }
         for (kvd::Done& d : dk->take_done()) {
             dk_used -= std::min(dk_used, d.reserved);
             dk_inflight -= std::min(dk_inflight, d.reserved);
@@ -241,13 +248,14 @@
     }
     // Read a file (all of it when the conversation continues, else the rows below L and the state at L) in the background.
     // Its blobs take archive room now, in the one eviction order; what they push out may be on disk too. false: not possible
-    bool dk_begin(const DkPlan& pl) {
+    bool dk_begin(const DkPlan& pl, long long sk) {
         auto l = std::make_unique<DkLoad>();
         l->path = pl.e->path;
+        if (dk_turns.readers) pl.e->last_s = wall_s();  // (the least recently used file goes first when a write needs room: not this one now)
         l->m = pl.e->m;
         l->L = pl.L;
         l->whole = pl.whole;
-        l->steer = steer_key();
+        l->steer = sk;
         const kvd::Meta& m = l->m;
         std::vector<size_t> use;
         uint64_t tot = 0;
@@ -285,6 +293,7 @@
             l->items.emplace_back(i, std::move(h));
         }
         l->t0 = now_ms();
+        l->bytes = tot;
         DkLoad* p = l.get();
         try {
             p->th = std::thread([p] {
@@ -302,76 +311,41 @@
                 close(p->fd);
                 p->ok = ok;
                 p->damaged = damaged;
+                p->ms = now_ms() - p->t0;
                 p->done = true;
             });
         } catch (const std::exception& ex) {
             close(l->fd);
             return refuse(ex.what());
         }
-        dk_load = std::move(l);
+        dk_loads.push_back(std::move(l));
         return true;
     }
-    // the read is done: a conversation of the archive (slot -1), found by best() like any other, or the file refused
-    void dk_commit() {
-        std::unique_ptr<DkLoad> l = std::move(dk_load);
-        l->th.join();
-        const double ms = now_ms() - l->t0;
-        DkEnt* en = nullptr;
-        for (auto& x : dk_idx)
-            if (x.path == l->path) en = &x;
-        if (!l->ok) {
-            fprintf(stderr, "[qflash] disk cache: %s refused (%s): the prompt prefills\n", l->path.c_str(),
-                    l->damaged ? "checksum mismatch, file removed" : "read error");
-            if (l->damaged) dk_drop(l->path);
-            else if (en) en->fail_ms = now_ms();
-            dk_count();
-            return;
-        }
-        Conv d;
-        d.id = next_id++;
-        d.steer = l->steer;
-        d.used = ++tick;
-        const std::vector<int>& k = l->m.toks;
-        d.toks.assign(k.begin(), l->whole ? k.end() : k.begin() + l->L);
-        d.kv_n = l->whole ? l->m.kv_n : std::min(l->m.kv_n, l->L);
-        size_t bytes = 0;
-        for (auto& it : l->items) {
-            const kvd::BlobMeta& b = l->m.blobs[it.first];
-            bytes += it.second->bytes;
-            if (b.kind == kvd::KV_SEG) d.segs.push_back(std::static_pointer_cast<Seg>(it.second));
-            else if (b.kind == kvd::END_STATE) d.end = std::static_pointer_cast<State>(it.second);
-            else d.ck.push_back(std::static_pointer_cast<State>(it.second));
-        }
-        d.dk_no = !l->whole;
-        if (l->whole) {
-            d.dk_path = l->path;
-            d.dk_sig = dk_sig(d);
-        }
-        const int id = d.id;
-        convs.push_back(std::move(d));
-        utimensat(AT_FDCWD, l->path.c_str(), nullptr, 0);  // recently used
-        if (en) en->last_s = wall_s();
-        fprintf(stderr, "[qflash] disk cache: conversation %d read back, %d of %zu tokens, %.2f GB in %.2f s (%s)\n", id, l->whole ? (int)k.size() : l->L,
-                k.size(), bytes / 1e9, ms / 1000.0, l->path.c_str());
-    }
+#include "capi_kv_disk_turns.inc"
     // Before a start picks its source: a file that beats what memory offers by at least ckpt_min tokens comes into the archive
     // first. 0: go on (best() sees whatever is there now). 1: being read while other sequences run: the server tries again, they
     // keep generating. With nothing else running this waits here. Never longer than FLASH_DISK_LOAD_S, then the prompt prefills
     // and the read still ends in the archive.
     int dk_prepare(const int* ids, int n) {
+        if (dk_turns.readers > 0) return dk_wait_turn(ids, n);
         dk_reap();
         const DkPlan pl = dk_plan(ids, n);
         if (!pl.e || pl.L < best(ids, n, false).L + ckpt_min) return 0;
-        if (dk_load) {
-            if (dk_load->path != pl.e->path || dk_load->L != pl.L) return 0;  // one read at a time: this prompt does not wait for another's
-        } else if (!dk_begin(pl)) {
+        if (!dk_loads.empty()) {
+            if (dk_loads.front()->path != pl.e->path || dk_loads.front()->L != pl.L) return 0;  // one read at a time: this prompt does not wait for another's
+        } else if (!dk_begin(pl, steer_key())) {
             return 0;
         }
+        DkLoad* const dk_load = dk_loads.front().get();
         bool busy = !pfs.empty();
         for (auto& q : sl) busy |= q.active;
         if (busy && now_ms() - dk_load->t0 < dk_load_ms) return 1;
         while (!dk_load->done.load() && now_ms() - dk_load->t0 < dk_load_ms) usleep(1000);
-        if (dk_load->done.load()) dk_commit();
+        if (dk_load->done.load()) {
+            std::unique_ptr<DkLoad> l = std::move(dk_loads.front());
+            dk_loads.pop_front();
+            dk_commit(std::move(l));
+        }
         else fprintf(stderr, "[qflash] disk cache: %s still being read after %.0f s: the prompt prefills\n", dk_load->path.c_str(), dk_load_ms / 1000.0);
         return 0;
     }
@@ -471,6 +445,9 @@
         dk_eager = env_int("FLASH_DISK_EAGER", 0) != 0;
         if (dk_eager) fprintf(stderr, "[qflash] disk cache: eager (--disk-eager): every conversation is written after each reply once archived\n");
         dk_load_ms = env_double("FLASH_DISK_LOAD_S", dk_load_ms / 1000.0) * 1000.0;
+        dk_turns.readers = std::clamp(env_int("FLASH_DISK_QUEUE", 0), 0, 8);
+        if (dk_turns.readers) fprintf(stderr, "[qflash] disk cache: up to %d conversations are read back at once, others wait for their turn, at most %.0f s (FLASH_DISK_QUEUE)\n",
+                                      dk_turns.readers, dk_turns.limit / 1000.0);
         dk_fp = dk_fingerprint(model);
         int other = 0, bad = 0, unfit = 0;
         if (DIR* d = opendir(dk_dir.c_str())) {
