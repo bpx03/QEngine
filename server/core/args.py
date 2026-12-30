@@ -629,7 +629,8 @@ def parse_args(argv=None):
                          "many reasoning tokens, on top of the client's max_tokens (0 = off); env QE_LOOP_GUARD_THINK")
     ap.add_argument("--loop-guard-note", type=int, default=env_int("QE_LOOP_GUARD_NOTE", 1),
                     help="guarded turn: append a server note to the latest tool result (the same call returned the "
-                         "same result N times, change the approach); 0 = off; env QE_LOOP_GUARD_NOTE")
+                         "same result N times: change the approach, or end the turn when the work is done or only the "
+                         "user can go on); 0 = off; env QE_LOOP_GUARD_NOTE")
     ap.add_argument("--metrics-port", type=int, default=9393,
                     help="live monitoring (dashboard, qetop, /metrics) on this port; 0 = off")
     ap.add_argument("--metrics-host", default="127.0.0.1")
