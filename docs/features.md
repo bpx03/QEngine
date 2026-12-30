@@ -50,7 +50,7 @@ Back to the [README](../README.md).
 | Conversations that write at the same time, at most | 32 | 32 | 32 | 32 | 8 | 32 | 8 | 1 | 1 |
 | Formats of the K/V cache, in bits (`--kv-bits`) | 8, 4 | 8, 4, 16 | 8, 4, 16 | 8, 4, 16 | 8, 4, 16 | 8, 4 | 16, 12, 8 | 16, 4 | 16, 8, 4 |
 | Running conversations in RAM (`--kv-place ram`) | 🟡 | ❌ | ✅ | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ |
-| Idle conversations on disk (`--disk-cache`) | ✅ | ❌ | ❌ | ✅ | ❌ | ✅ | ❌ | ❌ | ❌ |
+| Idle conversations on disk (`--disk-cache`) | ✅ | ✅ | ❌ | ✅ | ❌ | ✅ | ❌ | ❌ | ❌ |
 
 ### Speed
 

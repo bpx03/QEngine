@@ -162,7 +162,9 @@ quickly: in a run of ten minutes before this version's queue settings it was 170
 time while more prompts wait than replies run, so the replies are written more slowly then (32 instead of 58 tok/s each in that test);
 `--prefill-share-min 0.5` turns that off. With a few conversations at once none of this matters.
 
-Not supported: audio (the sound of a video is ignored), the disk cache (`--disk-cache`), K/V in host RAM, and more than three cards.
+Not supported: audio (the sound of a video is ignored), K/V in host RAM, and more than three cards.
+
+`--disk-cache DIR` keeps complete host copies of idle conversations in `DIR` (one `.bin` file per conversation, up to `--disk-cache-gb`), so they survive a restart; a file is written when a conversation leaves host memory or at `--persist-idle` and shutdown, and refused after a change of what it was written for: the K/V format (`GLIMMER_KV`), the window, unit or page size, the model's shape or folder, or (not on Windows) the size or time of a weight file or `config.json`. **It wears out the SSD:** each write stores the whole conversation again.
 
 ## Context and memory
 
