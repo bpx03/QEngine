@@ -164,7 +164,7 @@ time while more prompts wait than replies run, so the replies are written more s
 
 Not supported: audio (the sound of a video is ignored), K/V in host RAM, and more than three cards.
 
-`--disk-cache DIR` keeps complete host copies of idle conversations in `DIR` (one `.bin` file per conversation, up to `--disk-cache-gb`), so they survive a restart; a file is written when a conversation leaves host memory or at `--persist-idle` and shutdown, and refused after a change of the K/V format (`GLIMMER_KV`). **It wears out the SSD:** each write stores the whole conversation again.
+`--disk-cache DIR` keeps complete host copies of idle conversations in `DIR` (one `.bin` file per conversation, up to `--disk-cache-gb`), so they survive a restart; a file is written when a conversation leaves host memory or at `--persist-idle` and shutdown, and refused after a change of what it was written for: the K/V format (`GLIMMER_KV`), the window, unit or page size, the model's shape or folder, or (not on Windows) the size or time of a weight file or `config.json`. **It wears out the SSD:** each write stores the whole conversation again.
 
 ## Context and memory
 
