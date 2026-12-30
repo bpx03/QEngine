@@ -576,7 +576,8 @@ def parse_args(argv=None):
     ap.add_argument("--cutin-images", type=int, default=None,
                     help="1 = a request whose images are all in the caches (a text message behind an earlier screenshot) counts as "
                          "text for --preempt-max and shared prefill batches; 0 = a request with an image anywhere in its "
-                         "conversation waits until no other prompt is being read (default 1 on every model with image input)")
+                         "conversation waits until no other prompt is being read (default 1 on every model with image input); "
+                         "2 (Flash-Next, Qwen4) = as 1, and a request with new images cuts in too")
     ap.add_argument("--long-share", type=float, default=None,
                     help="Flash-Next shared prefill batches: a request up to --preempt-max tokens joins the next batch "
                          "at once and the longest prompt in flight keeps this share of the batch rows (default 0.5 where "

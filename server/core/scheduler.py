@@ -46,6 +46,11 @@ def id_array(ids):
     return a
 
 
+def image_rows(ids, at):
+    """How many of the ids from `at` on are image rows"""
+    return sum(map(IMG_TOKEN.__le__, ids[at:]))
+
+
 class ReadRate:
     """Reading speed for the monitors: prompt tokens computed per second of prompt passes, over the last SPAN seconds of them.
     Time without a pass (decode steps, an idle server) does not count, so the number stands still when nothing is read. Passes
@@ -191,6 +196,15 @@ class Admission:
         ci, own = getattr(a, "cutin_images", None), prof_d.get("cutin_images")
         self.cutin_images = own is not None and bool(own if ci is None else ci)
         self.alone_fam = self.multi and fam == "qwen38-flash-next"
+        # --cutin-images 2 (opt-in): a request with new images cuts in too, where such a prompt has a pass of its own. Its rows have their
+        # own place in the engine's image table (qe_img::first_gap), its positions are set before each of its passes
+        self.cutin_new = self.alone_fam and self.cutin_images and ci == 2
+        self.new_rows = 0  # new image rows in flight beside the prompt with the most of them (pick_next)
+        if self.cutin_new:
+            print(f"[sched] --cutin-images 2: requests with new images cut in on long prompts, up to {CUTIN_ROWS} image rows beside the largest prompt",
+                  flush=True)
+        elif ci == 2 and self.cutin_images:
+            print("[sched] --cutin-images 2 is for Flash-Next and Qwen4 with shared prefill batches: used as 1", flush=True)
         smax = getattr(a, "prefill_share", 0.5)
         if smin is None:
             smin = prof_d.get("prefill_share_min")
@@ -290,14 +304,24 @@ class Admission:
     def img_waits(self, j):
         """A request with images starts only when no other prompt is being read. With --cutin-images 1 that holds only while image
         rows are among the tokens the caches do not hold (asked after the size: it goes over these tokens). The estimate may be 0.5 s old:
-        when the cached part is gone at the start, the engine reads the images with the prompt, Glimmer has them brought again (ImagesDue)"""
+        when the cached part is gone at the start, the engine reads the images with the prompt, Glimmer has them brought again (ImagesDue).
+        With --cutin-images 2 new image rows wait only while they do not fit beside the others in flight (CUTIN_ROWS)"""
         mm = getattr(j.ids, "mm", None)
         if not mm or not self.cutin_images:
             return bool(mm)
-        seen = getattr(j, "img_new", None)  # (est, answer): the queue is asked at every step of the loop, the answer changes with the estimate alone
+        seen = getattr(j, "img_new", None)  # (est, rows): the queue is asked at every step of the loop, the answer changes with the estimate alone
         if seen is None or seen[0] != j.est:
-            seen = j.img_new = (j.est, any(t >= IMG_TOKEN for t in j.ids[len(j.ids) - j.est:]))
-        return seen[1]
+            seen = j.img_new = (j.est, image_rows(j.ids, len(j.ids) - j.est))
+        return seen[1] > 0 and not (self.cutin_new and self.new_rows + seen[1] <= CUTIN_ROWS)
+
+    def rows_beside(self, prefills):
+        """The image rows that the prompts in flight have in the engine's table (those behind the place where each start went on), without
+        the prompt with the most of them: the table has to hold that one in any case"""
+        for j in prefills:
+            if getattr(j, "img_fly", None) is None:
+                j.img_fly = image_rows(j.ids, getattr(j, "pf0", 0)) if getattr(j.ids, "mm", None) else 0
+        rows = [j.img_fly for j in prefills]
+        return sum(rows) - max(rows, default=0)
 
     def reads_alone(self, j):
         """Flash-Next, Qwen4: this prompt has no place in a shared batch (images, a mask from its first token on: qe_prefill_multi). When it is
@@ -325,6 +349,8 @@ class Admission:
         order = sorted(range(len(q)), key=lambda i: q[i].est - (now - q[i].t_enq) * self.aging)
         if not prefills:
             return order
+        if self.cutin_new:
+            self.new_rows = self.rows_beside(prefills)
         join = []
         if self.multi and len(prefills) < MULTI_MAX and self.long_share <= 0:
             # text prompts join the shared batches of the ones in flight while all of them fit one batch (a long prompt
@@ -521,6 +547,7 @@ QA_SHARE_MIN_MULTI = 0.10  # Flash-Next (shared prefill batches): fixed 0.10 / 0
 PARK_RESERVE = 2  # --park-reserve default: seats kept for prompts while replies wait parked ([q27-park-c])
 PARK_RESERVE_MULTI = 4  # the same with shared prefill batches (Flash-Next, [qfn-ttft-park]: c32 / c64 p95 0.87 / 0.80 -> 0.64 / 0.65 s)
 QA_TAU = 2.0  # s: the window of the decoders' floor share (queue-aware split, --prefill-share-min)
+CUTIN_ROWS = 32768  # --cutin-images 2: four images of 8 megapixels. The engine's table of image rows (pinned host RAM, 4 KB a row on Qwen4) doubles when it is full and never shrinks
 MULTI_MAX = 8  # prompts in flight that share prefill batches (the engine's FLASH_MAX_PREFILLS default)
 PAUSE_WAIT = 3.0  # --pause-wait default (s): how long a request that does not fit waits before it pauses others
 LONG_SHARE = 0.5  # --long-share default where passes are copy-bound (the knee for short appends)
