@@ -321,6 +321,11 @@ public:
         std::unique_lock<std::mutex> l(mu_);
         return cv_.wait_for(l, std::chrono::duration<double>(seconds), [&] { return q_.empty() && !busy_; });
     }
+    // until one job has ended (take_done has it) or nothing is queued or running; false: the time ran out
+    bool wait_one(double seconds) {
+        std::unique_lock<std::mutex> l(mu_);
+        return cv_.wait_for(l, std::chrono::duration<double>(seconds), [&] { return !done_.empty() || (q_.empty() && !busy_); });
+    }
     void stop() {  // the queue is finished first
         {
             std::lock_guard<std::mutex> l(mu_);

@@ -770,7 +770,9 @@ void qe_persist(void* p) {
 // until the queued files are written, at most `seconds`; 1: all done (or no disk cache), 0: the time ran out. Any thread
 int qe_disk_flush(void* p, double seconds) {
     FE* e = (FE*)p;
-    return !e->dk || e->dk->wait(seconds) ? 1 : 0;
+    if (e->dk && !e->dk->wait(seconds)) return 0;
+    if (e->dk) e->dk_end_s = std::max(1.0, seconds);  // (only the server's end calls this: the save after it may wait for the writer)
+    return 1;
 }
 int qe_num_archives(void* p) {
     FE* e = (FE*)p;

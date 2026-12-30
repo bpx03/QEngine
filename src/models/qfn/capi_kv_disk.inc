@@ -33,6 +33,10 @@
     uint64_t dk_budget = 0, dk_reserve = 0, dk_used = 0, dk_inflight = 0;  // dk_used: files + what queued writes will take
     int dk_min = 2048, dk_lock = -1;
     bool dk_eager = false;  // [disk-eager] FLASH_DISK_EAGER=1 (server --disk-eager): a file after every reply, once archived
+    std::atomic<double> dk_end_s{0};      // > 0: the server ends (qe_disk_flush ran), the next save may wait so long for the writer
+    std::vector<std::string> dk_keep;     // the files of that save: dk_room leaves them alone
+    int dk_bad = 0;                       // writes that failed one after the other
+    bool dk_keeps(const std::string& path) const { return std::find(dk_keep.begin(), dk_keep.end(), path) != dk_keep.end(); }
     double dk_min_ms = 60000, dk_load_ms = 30000, dk_retry_at = 0, dk_backoff = 60000, dk_room_log = -1e18;
     std::atomic<int> dk_n{0};
     std::atomic<long long> dk_b{0};
@@ -64,12 +68,13 @@
             return (uint64_t)v.f_bavail * v.f_frsize + extra < need + dk_inflight + dk_reserve;
         };
         uint64_t files = 0;
-        for (auto& x : dk_idx) files += x.bytes;
-        if (disk_short(files)) return false;
+        for (auto& x : dk_idx)
+            if (!dk_keeps(x.path)) files += x.bytes;
+        if (disk_short(files) || dk_used + need > dk_budget + files) return false;
         while (dk_used + need > dk_budget || disk_short(0)) {
             auto lru = dk_idx.end();
             for (auto it = dk_idx.begin(); it != dk_idx.end(); ++it)
-                if (lru == dk_idx.end() || it->last_s < lru->last_s) lru = it;
+                if (!dk_keeps(it->path) && (lru == dk_idx.end() || it->last_s < lru->last_s)) lru = it;
             if (lru == dk_idx.end()) return false;
             fprintf(stderr, "[qflash] disk cache: removed %s (%.2f GB, least recently used)\n", lru->path.c_str(), lru->bytes / 1e9);
             const std::string p = lru->path;
@@ -87,6 +92,13 @@
     }
     // [park-lossless] a state's kind on disk, with the position its drafter rows reach above bit 4 (0: none; kinds are < 16)
     static int dk_kind(const State& s) { return s.kind | s.dctx << 4; }
+    std::string dk_file(const kvd::Meta& m) const {
+        char name[64];
+        // (the fingerprint in the name: the same text under another configuration is another file, never replaced by this one)
+        snprintf(name, sizeof name, "/%016llx_%d.qfk", (unsigned long long)(kvd::hash_bytes(m.toks.data(), m.toks.size() * 4) ^ kvd::hash_bytes(dk_fp.data(), dk_fp.size()) ^
+                                                                (m.steer.empty() ? 0 : kvd::hash_bytes(m.steer.data(), m.steer.size()))), (int)m.toks.size());
+        return dk_dir + name;
+    }
     // Queue a file of a conversation whose copy in host memory is whole: nothing is copied, the writer holds the blobs. Not a
     // short one. force: the idle save / shutdown; else (it left VRAM) at most one
     // file per conversation per FLASH_DISK_MIN_S, and not behind a slow disk: it stays in memory and the next save has it.
@@ -141,11 +153,7 @@
             }
             return;
         }
-        char name[64];
-        // (the fingerprint in the name: the same text under another configuration is another file, never replaced by this one)
-        snprintf(name, sizeof name, "/%016llx_%d.qfk", (unsigned long long)(kvd::hash_bytes(c.toks.data(), (size_t)n * 4) ^ kvd::hash_bytes(dk_fp.data(), dk_fp.size()) ^
-                                                                (j.m.steer.empty() ? 0 : kvd::hash_bytes(j.m.steer.data(), j.m.steer.size()))), n);
-        j.path = dk_dir + name;
+        j.path = dk_file(j.m);
         j.old_path = c.dk_path;
         // (disk review L1) eager: a write of this conversation still running finishes; this one replaces its file too, so
         // that file goes when this one is collected even if the conversation is gone by then (its own old_path is c.dk_path)
@@ -187,10 +195,12 @@
                 }
                 dk_backoff = 60000;
                 dk_retry_at = 0;
+                dk_bad = 0;
                 fprintf(stderr, "[qflash] disk cache: saved %zu tokens, %.2f GB in %.1f s (%s)\n", dk_idx.back().m.toks.size(),
                         dk_idx.back().bytes / 1e9, d.ms / 1000.0, d.path.c_str());
             } else if (!d.cancelled) {
                 if (c) c->dk_sig = 0;
+                dk_bad++;
                 dk_retry_at = now_ms() + dk_backoff;
                 fprintf(stderr, "[qflash] disk cache: write failed (%s): %s; no new writes for %.0f s, the conversation stays in memory only\n",
                         strerror(d.err), d.path.c_str(), dk_backoff / 1000.0);
@@ -378,6 +388,7 @@
     // the idle save and shutdown (nothing generates): every conversation with a whole copy. Idle ones that still lack a copy get
     // one now, evicting in the one order: what they push out has its file already (or a write in the queue)
     void dk_persist() {
+        if (dk_end_s > 0) return dk_persist_end();
         dk_reap();
         for (auto& c : convs)
             if (c.slot < 0 || (sl[c.slot].synced && !sl[c.slot].active && !sl[c.slot].fault)) dk_enqueue(c, true);
@@ -387,6 +398,67 @@
             drain();
             if (sync(s) && q.synced) dk_enqueue(*q.conv, true);
         }
+    }
+    // The server ends and has waited for the writer once: every conversation that has no file of what it is now. The writer holds the archive's memory until a
+    // file is written, so a full archive is no reason to give one up before the queue is empty. Which ones: by their last use, as many as --disk-cache-gb takes
+    void dk_persist_end() {
+        const double end = now_ms() + dk_end_s * 1000.0;
+        constexpr int kDead = 3;  // so many failed writes in a row: the disk is full or dead, the rest is given up
+        const auto left = [&] { return std::max(0.0, (end - now_ms()) / 1000.0); };
+        struct Chat { int id; size_t n; unsigned long long used; uint64_t bytes; std::string path; const char* why; };
+        std::vector<Chat> v;
+        dk_reap();
+        for (auto& c : convs) {
+            const Slot* q = c.slot >= 0 ? &sl[c.slot] : nullptr;
+            kvd::Meta m;
+            m.toks = q ? q->hist : c.toks;
+            if (c.dk_no || (q && q->fault) || (int)m.toks.size() < dk_min) continue;
+            m.steer = dk_steer_id(c.steer);
+            size_t need = 0, card = 0;
+            if (q && !q->synced) write_need(c.slot, need, card);
+            v.push_back({c.id, m.toks.size(), c.used, need + copy_have(c) + m.toks.size() * 4 + 65536, dk_file(m), nullptr});
+        }
+        std::sort(v.begin(), v.end(), [](const Chat& a, const Chat& b) { return a.used > b.used; });
+        uint64_t sum = 0;
+        for (auto& x : v)
+            if (sum + x.bytes <= dk_budget) sum += x.bytes, dk_keep.push_back(x.path);
+            else x.why = "conversations used later take all of --disk-cache-gb";
+        const auto on_disk = [&](const Chat& x) { return std::any_of(dk_idx.begin(), dk_idx.end(), [&](const DkEnt& f) { return f.own && f.path == x.path; }); };
+        dk_bad = 0;
+        for (const bool copy : {true, false})  // first those with a whole copy: making one for the others may push it out
+            for (auto& x : v) {
+                dk_reap();
+                Conv* c = nullptr;
+                for (auto& y : convs)
+                    if (y.id == x.id) c = &y;
+                if (!c || x.why || on_disk(x)) continue;
+                const int s = c->slot;
+                if (s >= 0 && sl[s].active) { x.why = "a reply is still running"; continue; }
+                if (copy != (s < 0 || sl[s].synced)) continue;
+                while (!copy && !sl[s].synced && !x.why && dk_bad < kDead) {
+                    const bool idle = !dk->queued();  // (before the try: a write that ends during it is worth another)
+                    drain();
+                    if (sync(s) && sl[s].synced) break;
+                    if (idle) x.why = "the host archive (FLASH_KV_ARCHIVE_GB) has no room for it";
+                    else if (!dk->wait_one(left())) x.why = "the disk took too long (QE_DISK_FLUSH_S)";
+                    dk_reap();
+                }
+                if (!x.why && dk_bad >= kDead) x.why = "the disk refuses writes";
+                if (x.why) continue;
+                dk_retry_at = 0;  // (the last chance: a write that failed costs its own conversation only)
+                c->dk_sig = 0;
+                dk_enqueue(*c, true);
+                x.why = "";  // (queued, or refused: the files tell)
+            }
+        dk->wait(left());
+        dk_reap();
+        size_t ok = 0;
+        for (auto& x : v) {
+            if (on_disk(x)) { ok++; continue; }
+            fprintf(stderr, "[qflash] disk cache: conversation %d (%zu tokens) is NOT saved: %s\n", x.id, x.n, x.why && *x.why ? x.why : "its file was not written");
+        }
+        fprintf(stderr, "[qflash] disk cache: persisted %zu of %zu conversations\n", ok, v.size());
+        dk_keep.clear();
     }
     // Everything that shapes a file's bytes: format, build (kernels and layouts change between builds), weights (path, every
     // safetensors file's size and date), card count and layout (TP / pipeline stages, bytes of a period and of a state per card),
