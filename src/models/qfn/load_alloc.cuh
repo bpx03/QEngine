@@ -727,6 +727,14 @@ void Worker::alloc_state() {
     // decode MoE down sums: exact fixed point with full batch invariance (FLASH_ATTN_CHUNK=1, or FLASH_MOE_DN_FX=1 alone;
     // c=8 k_moe_dn_g +4.5 % per launch, [qfn-boot-det]), else float (default)
     dn_fx_ = env_int("FLASH_MOE_DN_FX", env_int("FLASH_ATTN_CHUNK", 0));
+#ifdef QE_Q35
+    if (env_int("FLASH_MOE_DN_COMPACT", 0) && !env_int("FLASH_MOE_DN_1W", 0) &&
+        p_.ngpu == 1 && !p_.pp() && p_.first() && p_.last()) {
+        cudaDeviceProp pr{};
+        CUDA_CHECK(cudaGetDeviceProperties(&pr, dev_));
+        dn_compact_ = pr.major == 8 && pr.minor == 6;
+    }
+#endif
     // job lists: a job is one local group of a routed expert (+ the shared expert's), at most the card's local groups
     // (3 cards: 896, 2 cards: ~1283 -> 1312); prefill jobs add the 64-row chunks of the batch's experts
     maxjob_ = std::max(MAXJOB, (plan_groups(p_) + 8 + 31) / 32 * 32);

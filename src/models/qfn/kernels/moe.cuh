@@ -650,7 +650,7 @@ __global__ void __launch_bounds__(128) k_moe_gu_g(const MoeJob* __restrict__ job
 }
 // down: one block per 16 output rows, 8 warps split the job list (as k_moe_dn); each job's tiles cover only its rows,
 // the fp32 sums live in shared memory per (warp, batch row) and are added over the warps in order at the end
-template <bool FX = false, int WF = 0>  // FX: exact fixed-point sums (as k_moe_dn)
+template <bool FX = false, int WF = 0, bool Compact = false>  // FX: exact fixed-point sums (as k_moe_dn)
 __global__ void __launch_bounds__(256) k_moe_dn_g(const MoeJob* __restrict__ jobs, const int* __restrict__ njobs,
                                                   const int* __restrict__ jrow, const __half* __restrict__ acth,
                                                   float* __restrict__ part, int m) { QE_IDLE_PROBE_SITE;
@@ -670,8 +670,8 @@ __global__ void __launch_bounds__(256) k_moe_dn_g(const MoeJob* __restrict__ job
     const int nwj = g_moe_dn_1w ? 1 : nwarps;
     const int jb0 = warp < nwj ? warp * nj / nwj : 0, jb1 = warp < nwj ? (warp + 1) * nj / nwj : 0;
     Acc (*sa)[16] = sacc[warp];
-    // software pipeline: the next job's weights, scales, row count, first-tile rows and activations are loaded while
-    // this one computes (the activation slot g is read even past the count: those MMA columns are discarded)
+    // Software pipeline: load the next job while computing this one. Compact reuses the first activation for
+    // discarded MMA columns, as on later tiles.
     struct Pre { uint4 w0, w1, w2, w3, b[4]; uint2 h0, h1; float s0, s8; int cnt, r0, r1; bool q8; };  // h0 / h1: [q35-int6] WF 4
     auto load = [&](int jj, Pre& p) {
         const MoeJob jb = jobs[jj];
@@ -694,7 +694,8 @@ __global__ void __launch_bounds__(256) k_moe_dn_g(const MoeJob* __restrict__ job
         }
         const int* rl = jrow + jj * (MAXM + 1);
         p.cnt = rl[0]; p.r0 = rl[1 + 2 * t4]; p.r1 = rl[2 + 2 * t4];
-        const uint4* xr = reinterpret_cast<const uint4*>(acth + ((size_t)jj * MAXM + g) * GRP + t4 * 16);
+        const int sl = Compact && g >= p.cnt ? 0 : g;
+        const uint4* xr = reinterpret_cast<const uint4*>(acth + ((size_t)jj * MAXM + sl) * GRP + t4 * 16);
         p.b[0] = xr[0]; p.b[1] = xr[1]; p.b[2] = xr[8]; p.b[3] = xr[9];
     };
     auto tile = [&](const Pre& pw, float sg, float sg8, const uint4* bb4, int cnt, int t0, int row0, int row1) {

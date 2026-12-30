@@ -2494,6 +2494,9 @@ private:
     float* rfpart_ = nullptr;  // router v5: K-split partials
     unsigned* rfcnt_ = nullptr;  // router v5: arrival counter
     int* njobs_ = nullptr;    // device
+#ifdef QE_Q35
+    bool dn_compact_ = false;
+#endif
     int dn_fx_ = 0;           // decode MoE down in exact fixed point (full batch invariance)
     int maxjob_ = MAXJOB, maxjob_pf_ = MAXJOB_PF;  // job list capacities of this card (decode, prefill)
     MoeJob* jobs_ = nullptr;  // [maxjob_]
