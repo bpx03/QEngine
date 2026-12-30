@@ -158,7 +158,12 @@ class Grammars:
         with self._lock:
             if self._lt is None:
                 import llguidance
-                self._lt = llguidance.LLTokenizer(self.tokenizer_json, n_vocab=self.vocab, eos_token=self.eos)
+                try:
+                    self._lt = llguidance.LLTokenizer(self.tokenizer_json, n_vocab=self.vocab, eos_token=self.eos)
+                except TypeError:
+                    # Older llguidance (e.g. 1.3.0) accepts only a single int eos_token, not a list.
+                    eos_one = int(self.eos[0]) if isinstance(self.eos, (list, tuple)) and self.eos else None
+                    self._lt = llguidance.LLTokenizer(self.tokenizer_json, n_vocab=self.vocab, eos_token=eos_one)
             return self._lt
 
     def matcher(self, schema):
