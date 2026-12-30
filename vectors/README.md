@@ -51,3 +51,23 @@ output. A single request can switch it off with `"steering": false`.
 
 **Credit.** The direction was published by [peasantsmith on Hugging Face](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF).
 Only the sidecar is QEngine's.
+
+## Muse-Glimmer-1.5-30B refusal
+
+Only the sidecar `Muse-Glimmer-1.5-30B-refusal-direction.json` is here. The vector is 1,360,256 bytes from
+[alesha-pro's page on Hugging Face](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction); download it next to the sidecar under
+this name:
+
+```bash
+curl -L -o vectors/Muse-Glimmer-1.5-30B-refusal-direction.gguf https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction/resolve/main/Muse-Glimmer-1.5-30B-refusal-direction.gguf
+QE_STEER=vectors/Muse-Glimmer-1.5-30B-refusal-direction.gguf server/run.sh --port 8080 --model /path/to/Muse-Glimmer-1.5-30B-INT4
+```
+
+In Docker put both files into a folder and mount it at `/vectors`. The bytes are used as they are; the server checks the sha256 at start.
+The model then declines far fewer requests: in the publisher's evaluation on the Q4_K build, harmful-val refusals went from 64/64 to 0/64 and
+JailbreakBench from 73/82 to 0/82, with harmless-val at 0/64 in both. Removing refusals removes a safety behaviour; you are responsible for the
+output. A single request can switch it off with `"steering": false`. The vector was fitted on the Q4_K quantization; other quantizations
+were not tested by the publisher.
+
+**Credit.** The direction was published by [alesha-pro on Hugging Face](https://huggingface.co/alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction)
+(Apache-2.0). Only the sidecar is QEngine's.
