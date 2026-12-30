@@ -33,6 +33,15 @@ inline uint64_t rc_mix(uint64_t x) {
     return x ^ (x >> 31);
 }
 
+// which path serves the rows of a table that is not pinned. mode = FLASH_NGRAM_ROWCACHE: 0 = the staging thread copies them
+// from the file mapping; 1 (default) = the row reader below when the disk tier is on (a host short of RAM); 2 = the row reader
+// whenever the table is not pinned (cards that hold every expert, FLASH_NGRAM_PIN=0 to give the table's RAM to something
+// else). soft = the switch to the page cache under host-memory pressure: 2 behaves as 1 there, so the reader's cache is not
+// allocated at that moment. tests/ngram_rowcache_unit.cpp checks the table
+inline bool row_reader_on(int mode, bool disk_tier, bool soft = false) {
+    return (mode == 2 && !soft) || (mode != 0 && disk_tier);
+}
+
 // (its bytes: qe_disktier::ngram_rowcache_bytes in tier_disk.h, which the host plan counts: [disk-tier-r45fix] review M2)
 class RowCache {
 public:

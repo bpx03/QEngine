@@ -37,6 +37,15 @@ static ssize_t fake_pwrite(int fd, const void* b, size_t n, off_t o) { return ::
 
 int main() {
     const int rb = 130;
+    {  // which path serves an unpinned table's rows (FLASH_NGRAM_ROWCACHE: 0 mapping, 1 with the disk tier, 2 always)
+        EXPECT(!row_reader_on(0, true) && !row_reader_on(0, false));
+        EXPECT(row_reader_on(1, true) && !row_reader_on(1, false));
+        EXPECT(row_reader_on(2, true) && row_reader_on(2, false));
+        EXPECT(row_reader_on(3, true) && !row_reader_on(3, false));  // any other value: as 1
+        // the soft path (switch to the page cache under memory pressure): 2 behaves as 1, 0 and 1 as before
+        EXPECT(!row_reader_on(2, false, true) && row_reader_on(2, true, true));
+        EXPECT(row_reader_on(1, true, true) && !row_reader_on(1, false, true) && !row_reader_on(0, true, true));
+    }
     {  // the cache
         RowCache c(64 * (rb + 8), rb);
         EXPECT(c.rows() == 64);
