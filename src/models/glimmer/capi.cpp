@@ -359,9 +359,9 @@ API int qe_probe_cached(void* p, const int* ids, int n) { return n > 0 ? H(p)->s
 API void qe_set_prio(void* p, int i, int prio) { if (i >= 0 && i < H(p)->slots) H(p)->prio[i] = prio; }
 API int qe_num_pinned(void* p) { int n = 0; for (const auto& c : H(p)->s->all()) n += (int)c->kept.size(); return n; }
 API int qe_archive_more(void* p, long long budget) { return guard("archive", 1, [&] { return H(p)->s->save_some((int)std::max<long long>(1, budget / (Engine::PAGE_UNITS * (long long)Engine::UNIT_B))) ? 0 : 1; }); }
-API void qe_persist(void* p) { guard("persist", [&] { while (H(p)->s->save_some(64)) {} }); }
+API void qe_persist(void* p) { guard("persist", [&] { while (H(p)->s->save_some(64)) {} H(p)->s->spill(); }); }
 API int qe_num_archives(void* p) { int n = 0; for (const auto& c : H(p)->s->all()) n += c->slot < 0; return n; }
-API int qe_num_disk_archives(void*) { return 0; }
+API int qe_num_disk_archives(void* p) { size_t n, bytes; H(p)->s->disk_info(n, bytes); return (int)n; }
 API void qe_mem_guard(void* p) {                              // about once per second: the copies give host memory back when the system runs short, the pool gives card memory; both grow again later
     guard("host memory", [&] {
         Handle* h = H(p);
@@ -376,7 +376,8 @@ API void qe_slot_info(void* p, int i, long long* o) {         // {offset, capaci
 }
 API void qe_archive_info(void* p, double* o) {                // {ram n, ram bytes, disk n, disk bytes, pinned bytes, pinned used}
     std::fill(o, o + 6, 0.);
-    o[0] = qe_num_archives(p), o[1] = o[4] = o[5] = (double)H(p)->s->host_used();
+    size_t dn, db; H(p)->s->disk_info(dn, db);
+    o[0] = qe_num_archives(p), o[1] = o[4] = o[5] = (double)H(p)->s->host_used(), o[2] = (double)dn, o[3] = (double)db;
 }
 API void qe_pool_counters(void* p, long long* o) { std::copy(H(p)->s->counters, H(p)->s->counters + 3, o); }
 API void qe_draft_stats(void* p, int i, long long* o) {       // {verify steps, drafted, accepted, lookup drafted, lookup accepted}

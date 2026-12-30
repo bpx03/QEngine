@@ -21,6 +21,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <filesystem>
 #include "../../common/lookup_host.h"
 #include "../../common/memory_host.h"
 #include "drafter_tree.h"
@@ -162,6 +163,8 @@ public:
     int probe(const int* ids, int n, const SteerRow& steer) const;     // positions a prompt would reuse now
     // Host copies of idle conversations into free host memory, about so many pages; false: nothing left to do, or no memory for it
     bool save_some(int pages);
+    int spill();                                              // complete host copies to the disk cache (QE_DISK_CACHE); returns files written
+    void disk_info(size_t& n, size_t& bytes) const;           // .bin files in the disk cache, and their bytes
     void squeeze(size_t limit, size_t bytes);                 // host memory: a new limit, and at least so many bytes back to the system if possible
     double share_memory();                                    // of the cards with other programs, about once a second: bytes given (below 0) or taken again
     void forget();                                            // drops every conversation that is not running
@@ -188,6 +191,11 @@ private:
     void join(Conv& c);                                       // a prompt without rows so far: branches off if another one has got further meanwhile
     Conv* ahead(const Conv& c) const;                         // the prompt in flight that is computing a beginning c shares
     bool stow(Conv& c);                                       // to host memory as a whole; false: no room there
+    bool disk_write(Conv& c);                                 // one complete host copy to the disk cache; false: not complete, off, or no room
+    void disk_restore();                                      // conversations from the disk cache into host memory, at start-up
+    void disk_room(const std::filesystem::path& keep);        // the budget (QE_DISK_CACHE_GB): least recently used files go first, never `keep`
+    std::string disk_dir_, disk_fp_;                          // QE_DISK_CACHE; the signature of the K/V format a file may be read under
+    size_t disk_budget_ = 0;
     Reply& reply(int slot);
     SampleRow row_of(const Reply& r, int slot, int pos, int before) const;   // pos: of the token that is chosen
     void wait_copies();

@@ -136,7 +136,7 @@ All of these are [estimates](start.md#estimates); the engine fits the exact valu
 | `--max-seqs` (default, most) | ✅ 32, 32 | ✅ 16, 32 | ✅ 32, 32 | ✅ 16, 32 | ✅ 32 (16 on 2 or 4 cards), 32 | 🟡 8, 8; the older name takes 16 | 🟡 8, 8; the older name takes 16 | 🟡 8, 64, in turns | 🟡 8, 64, in turns |
 | `--idle-ram` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | `--free-ram` | ✅ | ✅ | 🟡 for the plan at the start | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ 12.9 GB at least |
-| `--disk-cache` | ✅ | ❌ | ❌ | ✅ | 🟡 experimental | ❌ | ❌ | ❌ | ❌ |
+| `--disk-cache` | ✅ | ✅ | ❌ | ✅ | 🟡 experimental | ❌ | ❌ | ❌ | ❌ |
 | `--split` | ✅ all ways | ❌ always side by side | ❌ always side by side | ❌ always side by side | ✅ `tp`, `pp` | ❌ always side by side | ❌ always side by side | ❌ always side by side | ❌ its own way |
 | `--links` | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ two cards need P2P | ✅ | ✅ |
 | `--cpu-threads` | ❌ | ❌ | 🟡 one card only | ❌ | ❌ | ❌ | ❌ | ✅ at most 64 | ✅ 24 by default |
