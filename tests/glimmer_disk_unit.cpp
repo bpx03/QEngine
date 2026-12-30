@@ -139,9 +139,20 @@ int main() {
         {
             Env v(4, 6000, 8);
             res("multiple generations deduped on restore", v.s.conversations() == 1, std::to_string(v.s.conversations()) + " restored");
-            res("restore pruned the superseded generation", bin_files(dir).size() == 1, std::to_string(bin_files(dir).size()) + " files");
+            res("restore pruned the superseded generation", bin_files(dir).size() == 1 && bin_files(dir)[0] == dup, std::to_string(bin_files(dir).size()) + " files: " + (bin_files(dir).empty() ? "none" : bin_files(dir)[0].filename().string()) + " want " + dup.filename().string());
             v.s.forget();
-            res("drop keeps one file per conversation", bin_files(dir).size() == 1, std::to_string(bin_files(dir).size()) + " files");
+            res("drop never deletes the restore-loaded file", bin_files(dir).size() == 1 && bin_files(dir)[0] == dup, std::to_string(bin_files(dir).size()) + " files");
+        }
+        {   // invalid newest must not win the generation contest (T008C): valid older loads, corrupt kept aside
+            std::filesystem::remove_all(dir, ec);
+            { Env v(4, 6000, 8); v.talk(cat(text(31, 3000), text(32, 300)), 3000, 10); v.archive_all(); v.s.forget(); }
+            const auto orig2 = bin_files(dir)[0];
+            const std::string stem2 = orig2.stem().string(); const size_t cut2 = stem2.rfind('_');
+            const auto bad = dir / (stem2.substr(0, cut2) + "_999999.bin");
+            std::ofstream bf(bad, std::ios::binary); bf << "GARBAGE-not-a-glimmer-file"; bf.close();
+            Env v(4, 6000, 8);
+            res("invalid newest does not lose the valid older", v.s.conversations() == 1, std::to_string(v.s.conversations()) + " restored");
+            res("invalid file kept aside, valid file kept", bin_files(dir).size() == 2, std::to_string(bin_files(dir).size()) + " files");
         }
     }
     {   // a torn/interrupted write is not restored, and no .tmp is left by a good write

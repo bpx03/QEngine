@@ -354,6 +354,7 @@ void Sessions::disk_prune_generations(const std::filesystem::path& keep, const s
     std::error_code ec;
     for (const auto& e : std::filesystem::directory_iterator(disk_dir_, ec)) {
         if (!e.is_regular_file(ec) || e.path().extension() != ".bin" || e.path() == keep) continue;
+        if (disk_loaded_.count(e.path())) continue;   // a file backing a live restored conversation is not prunable
         const std::string stem = e.path().stem().string();
         const size_t cut = stem.rfind('_');
         if (cut != std::string::npos && stem.compare(0, cut, hash) == 0) std::filesystem::remove(e.path(), ec);
@@ -369,7 +370,14 @@ bool Sessions::disk_write(Conv& c) {
     const uint64_t hash = disk_fnv(c.ids);
     const std::string hash_s = std::to_string(hash);
     std::filesystem::path path = std::filesystem::path(disk_dir_) / (hash_s + "_" + std::to_string(c.done) + ".bin");
-    if (disk_written_.count({hash, c.done}) && std::filesystem::exists(path)) { disk_prune_generations(path, hash_s); return true; }
+    if (disk_written_.count({hash, c.done})) {
+        for (const auto& loaded : disk_loaded_) {   // restored from a file whose stem generation != done: that file already backs this conv, do not rewrite a second one
+            const std::string stem = loaded.stem().string();
+            const size_t cut = stem.rfind('_');
+            if (cut != std::string::npos && stem.compare(0, cut, hash_s) == 0 && std::filesystem::exists(loaded)) { disk_prune_generations(loaded, hash_s); return true; }
+        }
+        if (std::filesystem::exists(path)) { disk_prune_generations(path, hash_s); return true; }
+    }
     const std::filesystem::path tmp = path.string() + ".tmp";
     FILE* f = fopen(tmp.c_str(), "wb");
     if (!f) return false;
@@ -389,7 +397,11 @@ bool Sessions::disk_write(Conv& c) {
     std::filesystem::rename(tmp, path, ec);
     if (ec) { std::filesystem::remove(tmp, ec); return false; }
 #ifndef _WIN32
-    if (int dfd = open(disk_dir_.c_str(), O_RDONLY | O_DIRECTORY); dfd >= 0) { fdatasync(dfd); close(dfd); }  // the rename itself must be durable, not just the file
+    if (int dfd = open(disk_dir_.c_str(), O_RDONLY | O_DIRECTORY); dfd >= 0) {
+        const int rc = fdatasync(dfd);
+        close(dfd);
+        if (rc != 0) fprintf(stderr, "[glimmer] disk cache: dir fsync failed (%d), the rename may not survive a crash\n", rc);
+    } else fprintf(stderr, "[glimmer] disk cache: dir open failed for fsync\n");
 #endif
     disk_written_.insert({hash, c.done});
     disk_prune_generations(path, hash_s);
@@ -432,26 +444,44 @@ void Sessions::disk_restore() {
     for (const auto& e : std::filesystem::directory_iterator(disk_dir_, ec))
         if (e.is_regular_file(ec) && e.path().extension() == ".bin") files.push_back({e.path(), e.last_write_time(ec)});
     std::sort(files.begin(), files.end(), [](const Entry& a, const Entry& b) { return a.t < b.t; });
-    std::set<std::filesystem::path> superseded;
-    {
-        std::map<std::string, std::pair<int, std::filesystem::path>> newest;
-        for (const auto& e : files) {
-            const std::string stem = e.p.stem().string();
-            const size_t cut = stem.rfind('_');
-            if (cut == std::string::npos || cut == 0 || cut + 1 >= stem.size()) continue;
-            int done = 0; char* end = nullptr;
-            if (const long v = strtol(stem.c_str() + cut + 1, &end, 10); end != stem.c_str() + cut + 1 && *end == '\0') {
-                done = (int)v;
-                auto& slot = newest[stem.substr(0, cut)];
-                if (slot.second.empty()) slot = {done, e.p};
-                else if (done > slot.first) superseded.insert(slot.second), slot = {done, e.p};
-                else superseded.insert(e.p);
-            }
+    int swept = 0;
+    for (const auto& e : std::filesystem::directory_iterator(disk_dir_, ec))
+        if (e.is_regular_file(ec) && e.path().extension() == ".tmp") {
+            if (std::filesystem::remove(e.path(), ec)) swept++;
+            else fprintf(stderr, "[glimmer] disk cache: stale temp kept, remove failed: %s\n", e.path().c_str());
         }
+    if (swept) fprintf(stderr, "[glimmer] disk cache: swept %d stale temp file(s)\n", swept);
+    // Validate headers FIRST so an invalid newest file can never win the generation contest and make a
+    // valid older conversation get pruned unread (T008C). Invalid files are kept aside, never pruned.
+    std::map<std::string, std::pair<int, std::filesystem::path>> best;   // hash prefix -> (done, path) among VALID files
+    std::set<std::filesystem::path> superseded, keep, invalid;
+    for (const auto& e : files) {
+        std::ifstream vf(e.p, std::ios::binary);
+        char mg[8]; uint32_t fl;
+        bool ok = vf.read(mg, 8) && !memcmp(mg, kDiskMagic, 8) && disk_get(vf, fl) && fl <= 4096;
+        std::string fp;
+        if (ok) { fp.assign(fl, '\0'); ok = vf.read(&fp[0], fl) && fp == disk_fp_; }
+        int done = 0, nids = 0, prompt = 0, system = 0, head = 0, start = 0; int64_t born = 0, line = 0, used = 0;
+        if (ok) ok = disk_get(vf, done) && disk_get(vf, nids) && disk_get(vf, prompt) && disk_get(vf, system)
+            && disk_get(vf, head) && disk_get(vf, start) && disk_get(vf, born) && disk_get(vf, line) && disk_get(vf, used)
+            && done > 0 && nids > 0 && nids <= (1 << 20) && done <= nids;
+        const std::string stem = e.p.stem().string();
+        const size_t cut = stem.rfind('_');
+        int sd = 0; char* end = nullptr;
+        const long v = strtol(stem.c_str() + cut + 1, &end, 10);
+        const bool sdok = (end != stem.c_str() + cut + 1 && *end == '\0' && v > 0);
+        if (!ok || cut == std::string::npos || cut == 0 || cut + 1 >= stem.size() || !sdok) { invalid.insert(e.p); continue; }
+        sd = (int)v;
+        auto& slot = best[stem.substr(0, cut)];
+        if (slot.second.empty()) slot = {sd, e.p};
+        else if (sd > slot.first) { superseded.insert(slot.second); slot = {sd, e.p}; }
+        else superseded.insert(e.p);
     }
+    for (const auto& kv : best) keep.insert(kv.second.second);
+    for (const auto& p : invalid) fprintf(stderr, "[glimmer] disk cache: invalid file kept aside: %s\n", p.c_str());
     int loaded = 0;
     for (const auto& e : files) {
-        if (superseded.count(e.p)) continue;
+        if (!keep.count(e.p)) continue;
         std::ifstream f(e.p, std::ios::binary);
         if (!f) continue;
         char mg[8]; uint32_t fl;
@@ -489,10 +519,14 @@ void Sessions::disk_restore() {
         utimensat(AT_FDCWD, e.p.c_str(), nullptr, 0);
 #endif
         disk_written_.insert({disk_fnv(conv->ids), done});
+        disk_loaded_.insert(e.p);
         convs_.push_back(std::move(conv)), loaded++;
     }
     int pruned = 0;
-    for (const auto& p : superseded) if (std::filesystem::remove(p, ec)) pruned++;
+    for (const auto& p : superseded) {
+        if (std::filesystem::remove(p, ec)) pruned++;
+        else fprintf(stderr, "[glimmer] disk cache: superseded file kept, remove failed: %s\n", p.c_str());
+    }
     if (loaded || pruned) fprintf(stderr, "[glimmer] disk cache %s: %d conversations restored, %d superseded pruned\n", disk_dir_.c_str(), loaded, pruned);
 }
 bool Sessions::branch(const Match& m, Conv& c) {

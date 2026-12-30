@@ -198,6 +198,7 @@ private:
     void disk_room(const std::filesystem::path& keep);        // the budget (QE_DISK_CACHE_GB): least recently used files go first, never `keep`
     void disk_prune_generations(const std::filesystem::path& keep, const std::string& hash);  // other files of this ids hash, at another done
     std::set<std::pair<uint64_t, int>> disk_written_;        // ids hash + done already on disk in this process
+    std::set<std::filesystem::path> disk_loaded_;             // files a conversation was restored from this process; prune never deletes these
     std::string disk_dir_, disk_fp_;                          // QE_DISK_CACHE; the signature of the K/V format a file may be read under
     size_t disk_budget_ = 0;
     Reply& reply(int slot);
