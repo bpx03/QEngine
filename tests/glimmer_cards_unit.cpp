@@ -14,16 +14,16 @@ static void res(const std::string& what, bool ok, const std::string& more = "") 
 static std::string str(const V& v) { std::string s; for (int x : v) s += (s.empty() ? "" : ",") + std::to_string(x); return s; }
 
 struct Machine { std::vector<double> free; std::vector<int> sms, arch; };   // GB; 82 SMs and arch 86 where nothing is said
-static Cards on(const Machine& m, const V& asked) {
+static Cards on(const Machine& m, const V& asked, int most = 3) {
     std::vector<Gpu> g;
     for (int d : asked) {
         const bool here = d >= 0 && d < (int)m.free.size();
         g.push_back({d, here && m.free[d] > 0, here && d < (int)m.arch.size() ? m.arch[d] : 86, here && d < (int)m.sms.size() ? m.sms[d] : 82, here ? m.free[d] * 1e9 : 0.});
     }
-    return choose_cards(g, (int)m.free.size(), 16);
+    return choose_cards(g, (int)m.free.size(), 16, most);
 }
-static void want(const char* what, const Machine& m, const V& asked, const V& use, size_t lines) {
-    const Cards c = on(m, asked);
+static void want(const char* what, const Machine& m, const V& asked, const V& use, size_t lines, int most = 3) {
+    const Cards c = on(m, asked, most);
     std::string log;
     for (const auto& l : c.log) log += " | " + l;
     res(std::string(what) + ": " + str(use), c.use == use && c.log.size() == lines, "got " + str(c.use) + log);
@@ -58,6 +58,15 @@ int main() {
     want("a small card beside a large one (28 of 82 SMs)", {{F, 11.6}, {82, 28}}, {0, 1}, {0}, 1);
     want("a card of an older generation", {{F, F}, {}, {86, 75}}, {0, 1}, {0}, 1);
     want("three cards, all nearly full: one, whose start says what is missing", {{2., 2., 2.}}, {0, 1, 2}, {0}, 2);
+    want("four cards, GLIMMER_CARDS=4", {{F, F, F, F}}, {0, 1, 2, 3}, {0, 1, 2, 3}, 0, 4);
+    want("GLIMMER_CARDS=4 with three cards", {{F, F, F}}, {0, 1, 2}, {0, 1, 2}, 0, 4);
+    want("five cards, GLIMMER_CARDS=4", {{F, F, F, F, F}}, {0, 1, 2, 3, 4}, {0, 1, 2, 3}, 1, 4);
+    want("four cards, 15 GB free on the first and the last one: they go to the middle", {{15., F, F, 15.}}, {0, 1, 2, 3}, {2, 3, 0, 1}, 0, 4);
+    {   // who has the K/V heads
+        bool ok = true;
+        for (int ng = 2; ng <= NG_MAX; ng++) { int n = 0; for (int r = 0; r < ng; r++) n += holds_kv(ng, r); ok &= n == 2 && holds_kv(ng, 0) && holds_kv(ng, ng - 1); }
+        res("two cards of any number hold the K/V heads: the first and the last one", ok);
+    }
     {   // no choice may shorten the longest conversation, and all of them name cards that exist, once
         int bad = 0;
         unsigned x = 1;
@@ -67,12 +76,13 @@ int main() {
             V asked;
             for (int i = 0, n = 1 + rnd(5); i < n; i++) m.free.push_back(rnd(5) ? rnd(250) / 10. : 0.), m.sms.push_back(rnd(4) ? 82 : 28 + rnd(100)), m.arch.push_back(rnd(9) ? 86 : 75);
             for (int i = 0, n = 1 + rnd(6); i < n; i++) asked.push_back(rnd(8) - 1);
-            const Cards c = on(m, asked);
+            const int most = 3 + rnd(2);
+            const Cards c = on(m, asked, most);
             const int ng = (int)c.use.size();
             double one = 0, all = 1e18;
             bool any = false;
             for (int d : asked) if (d >= 0 && d < (int)m.free.size() && m.free[d] > 0 && m.arch[d] >= 86) any = true, one = std::max(one, positions(1, 0, m.free[d] * 1e9, 16));
-            bool ok = ng >= 1 && ng <= 3;
+            bool ok = ng >= 1 && ng <= most;
             for (int r = 0; r < ng && any; r++) {
                 ok &= c.use[r] >= 0 && c.use[r] < (int)m.free.size() && m.free[c.use[r]] > 0 && std::count(c.use.begin(), c.use.end(), c.use[r]) == 1 && std::count(asked.begin(), asked.end(), c.use[r]);
                 all = std::min(all, positions(ng, r, m.free[c.use[r]] * 1e9, 16));
@@ -80,7 +90,7 @@ int main() {
             if (any) ok &= std::min(all, FULL_CONTEXT) >= std::min(one, FULL_CONTEXT);
             bad += !ok;
         }
-        res("20,000 random machines: cards that exist, each once, at most three, no shorter context than on the best one", !bad, std::to_string(bad) + " wrong");
+        res("20,000 random machines: cards that exist, each once, no more than allowed, no shorter context than on the best one", !bad, std::to_string(bad) + " wrong");
     }
     {   // GLIMMER_KEEP_GB: the value belongs to the card that was named in its place, wherever that card stands now
         const std::vector<double> list{1.5e9, 0.7e9, 0.8e9};
@@ -186,13 +196,13 @@ int main() {
     {   // the words of three cards: into both others, or into one that passes them on
         auto routes = [](const std::array<double, 3>& both, const std::array<double, 3>& one, bool ring = false) { return choose_routes(3, both.data(), one.data(), ring); };
         const std::array<double, 3> one{26., 26., 26.};
-        res("links that share their way, or are apart: every card stores into both others", routes({26., 26., 26.}, one) == Routes{-1, -1, -1} && routes({52., 52., 52.}, one) == Routes{-1, -1, -1});
-        res("half the rate into two cards is not slow yet", routes({13., 13., 13.}, one) == Routes{-1, -1, -1});
-        res("one slow card, in every place: the next one passes its words on, the others store into both", routes({2., 26., 26.}, one) == Routes{1, -1, -1} && routes({26., 2., 26.}, one) == Routes{-1, 2, -1} && routes({26., 26., 2.}, one) == Routes{-1, -1, 0});
-        res("two or three slow cards: a ring", routes({2., 2., 26.}, one) == Routes{1, 2, 0} && routes({2., 26., 2.}, one) == Routes{1, 2, 0} && routes({2., 2., 2.}, one) == Routes{1, 2, 0});
-        res("the ring asked for, links as they may be", routes({52., 52., 52.}, one, true) == Routes{1, 2, 0});
+        res("links that share their way, or are apart: every card stores into both others", routes({26., 26., 26.}, one) == Routes{-1, -1, -1, -1} && routes({52., 52., 52.}, one) == Routes{-1, -1, -1, -1});
+        res("half the rate into two cards is not slow yet", routes({13., 13., 13.}, one) == Routes{-1, -1, -1, -1});
+        res("one slow card, in every place: the next one passes its words on, the others store into both", routes({2., 26., 26.}, one) == Routes{1, -1, -1, -1} && routes({26., 2., 26.}, one) == Routes{-1, 2, -1, -1} && routes({26., 26., 2.}, one) == Routes{-1, -1, 0, -1});
+        res("two or three slow cards: a ring", routes({2., 2., 26.}, one) == Routes{1, 2, 0, -1} && routes({2., 26., 2.}, one) == Routes{1, 2, 0, -1} && routes({2., 2., 2.}, one) == Routes{1, 2, 0, -1});
+        res("the ring asked for, links as they may be", routes({52., 52., 52.}, one, true) == Routes{1, 2, 0, -1});
         const double slow[3] = {2., 2., 2.};
-        res("one or two cards: nothing to pass on", choose_routes(1, slow, one.data(), true) == Routes{-1, -1, -1} && choose_routes(2, slow, one.data(), true) == Routes{-1, -1, -1});
+        res("one or two cards: nothing to pass on", choose_routes(1, slow, one.data(), true) == Routes{-1, -1, -1, -1} && choose_routes(2, slow, one.data(), true) == Routes{-1, -1, -1, -1});
         int bad = 0;
         for (int m = 0; m < 8; m++) {                        // every set of slow cards: each word reaches both others once, and no slow card stores into two
             std::array<double, 3> both;

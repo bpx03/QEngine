@@ -105,7 +105,7 @@ bool Engine::images_init(int max_tokens) {
     std::vector<int> devs;
     for (int r = 0; r < p->ng && t.n < most; r++) {
         const Card& k = p->cards[r];
-        if (r && !k.nkv && !(p->ng == 3 && r == 1 && p->front.can)) continue;
+        if (r && !k.nkv && !(r == 1 && p->front.can)) continue;
         t.rank[t.n++] = r, devs.push_back(k.dev);
     }
     t.v = std::make_unique<glv::Vision>(p->cfg.model, devs, o);

@@ -109,7 +109,7 @@ void Engine::Impl::read_pace() {
 }
 // The rows of the chunk by card, in the order of their positions: the cut whose slowest card is done first. Ranges begin at multiples of 16 (the
 // kernels load sums of 4 rows at once), so only the last one may be uneven. Three cards: the card without global pages has
-// the first rows, so they never wait for window rows of the others; it does nothing while the other two attend for them
+// the first rows, so they never wait for window rows of the others; it does nothing while the other two attend for them. Four: the two cards without them share those rows
 // With fronts card 1 works beside the others and has the last rows, so that nobody waits for it in the window layers. In a global layer all meet once, before the folds
 // (the cards count as equal there: `pace` takes in the errors of rows_ms, because their rows differ, and then the shares of the keys swing from chunk to chunk)
 std::vector<Range> Engine::Impl::cut_ranges(const Step& st, const std::vector<int>* front, double* ms, bool even) const {
@@ -123,34 +123,44 @@ std::vector<Range> Engine::Impl::cut_ranges(const Step& st, const std::vector<in
     std::vector<double> head(T / step + 2), tail(T / step + 2);   // rows_ms of so many steps, of what they leave
     for (size_t i = 0; i < head.size(); i++) head[i] = rows_ms((int)i * step, now.chunk), tail[i] = rows_ms(std::max(0, T - (int)i * step), now.chunk);
     std::vector<Range> v;
+    std::vector<int> help;                                   // the cards without global pages that can take rows
+    for (int r = 1; r + 1 < ng; r++) if (cards[r].whole) help.push_back(r);
+    auto part = [&](int f, int i) { const int n = (int)help.size(); return i == n ? f : f / step * i / n * step; };   // of the first f rows help[i] has [part(i), part(i + 1))
+    auto helpers = [&](int f) { for (int i = 0; i < (int)help.size(); i++) if (part(f, i + 1) > part(f, i)) v.push_back({help[i], part(f, i), part(f, i + 1) - part(f, i)}); };
     auto two = [&](int first, int n, int c0, int c1, double before) {   // n rows behind `first` over the cards c0 and c1
         for (int a = 0; a <= n; a += step) {
             const double m = std::max(before, std::max((T * att + head[a / step]) * pace[c0], (T * att + tail[(first + a) / step]) * pace[c1]) + 1e-3 * abs(n - 2 * a));
             if (m >= best) continue;
             best = m, v.clear();
-            if (first) v.push_back({1, 0, first});
+            helpers(first);
             if (a) v.push_back({c0, first, a});
             if (n - a) v.push_back({c1, first + a, n - a});
         }
     };
-    const int a = 0, b = ng - 1;                             // the K/V cards; card 1 of three has no global pages
-    const bool wa = cards[a].whole, wb = cards[b].whole, free1 = ng == 3 && cards[1].whole;
+    const int a = 0, b = ng - 1;                             // the K/V cards; those between them have no global pages
+    const bool wa = cards[a].whole, wb = cards[b].whole, free1 = !help.empty();
     if (front) {
+        const int extra = ng == 4;                           // card 2 has rows in front of card 1's
         const double fa = 2 * T * per * old, ka = T * att;   // the fronts; the rest of one head
-        for (int s = 0; s <= T; s += step) for (int n = 0; n <= s; n += step) {   // rows of the two others together, of the first one; card 1 has the uneven end
-            const double p1 = tail[s / step], pa = head[n / step], pb = head[(s - n) / step], x = (double)s / T;
+        for (int s = 0; s <= T; s += step) for (int e = 0; e <= (extra ? s : 0); e += step) for (int n = extra ? (s - e) / step / 2 * step : 0; n <= (extra ? (s - e) / step / 2 * step : s); n += step) {   // rows of the two others together, of the first one; card 1 has the uneven end
+            const double p1 = tail[s / step], pa = head[n / step], pb = std::max(head[(s - e - n) / step], head[e / step]), x = (double)s / T;
             // the fronts begin when the others' q rows are there; a key card attends for the rows [0, s), then for card 1's, which are there when its products are done
-            const double rest = std::max(std::max(pa, pb) + ka * x, p1) + ka * (1. - x), m = std::max(std::max({p1, pa, pb}) + fa, rest) + 1e-3 * abs(s - 2 * n);
+            const double rest = std::max(std::max(pa, pb) + ka * x, p1) + ka * (1. - x), m = std::max(std::max({p1, pa, pb}) + fa, rest) + 1e-3 * abs(s - e - 2 * n);
             if (m >= best) continue;
             best = m, v.clear();
             if (n) v.push_back({a, 0, n});
-            if (s - n) v.push_back({b, n, s - n});
+            if (s - e - n) v.push_back({b, n, s - e - n});
+            if (e) v.push_back({2, s - e, e});
             if (T - s) v.push_back({1, s, T - s});
         }
-    } else if (wa && wb && free1) for (int f = 0; f <= T; f += step) two(f, T - f, a, b, rows_ms(f, now.chunk) * pace[1] + f * att);
+    } else if (wa && wb && free1) for (int f = 0; f <= T; f += step) {
+        double before = 0.;
+        for (int i = 0; i < (int)help.size(); i++) before = std::max(before, rows_ms(part(f, i + 1) - part(f, i), now.chunk) * pace[help[i]]);
+        two(f, T - f, a, b, before + f * att);
+    }
     else if (wa && wb) two(0, T, a, b, 0.);
-    else if ((wa || wb) && free1) { const int f = std::min(T, (int)lrint(T / 2. / step) * step); v.push_back({1, 0, f}); if (T > f) v.push_back({wa ? a : b, f, T - f}); }
-    else v.push_back({wa ? a : wb ? b : 1, 0, T});
+    else if ((wa || wb) && free1) { const int n = (int)help.size(), f = std::min(T, (int)lrint(T * n / (n + 1.) / step) * step); helpers(f); if (T > f) v.push_back({wa ? a : b, f, T - f}); }
+    else v.push_back({wa ? a : wb ? b : help.at(0), 0, T});
     if (ms) *ms = best;
     return v;
 }
@@ -199,11 +209,13 @@ void Engine::Impl::forward_ranges(const Step& st) {
     std::vector<FrontRun> fr;                                // by run; empty: no fronts
     const std::vector<Range> ranges = choose_fronts(st, fr);
     const bool fronts = !fr.empty(), halves = std::any_of(fr.begin(), fr.end(), [](const FrontRun& f) { return f.halves % 2; });
-    const int groups = !fronts && ng == 3 && ranges[0].card == 1 && ranges.size() > 1 ? 2 : 1;   // launches of a global layer: the first range alone (its card waits for it), then the others
+    int lead = 0;                                            // ranges of cards without global pages, in front
+    while (!fronts && lead < (int)ranges.size() && !cards[ranges[lead].card].nkv) lead++;
+    const int groups = lead && lead < (int)ranges.size() ? 2 : 1;   // launches of a global layer: those ranges alone (their cards wait for them), then the others
     const int own = fronts && ranges.back().card == 1 && ranges.size() > 1 ? ranges.back().t0 : T;   // with fronts: rows for which the key cards attend first
-    auto group_of = [&](int i) { return groups == 2 && i > 0 ? 1 : 0; };
+    auto group_of = [&](int i) { return groups == 2 && i >= lead ? 1 : 0; };
     int gt[3] = {0, T, T};                                   // rows of group i: gt[i] .. gt[i + 1]
-    if (groups == 2) gt[1] = ranges[0].n;
+    if (groups == 2) gt[1] = ranges[lead].t0;
 
     // ---- tables
     struct Tables { const int* ids; const AttTok* tok; const SteerRow *steer, *steer_sel; std::vector<PlanAt> window; PlanAt global[2], sel, front, folds; std::map<int, const int*> none; };   // window: by range; none: by row count, rows are only stored
@@ -258,7 +270,7 @@ void Engine::Impl::forward_ranges(const Step& st) {
             none(g.t0 - done), done = g.t0 + g.n;
         }
         none(T - done);
-        if (fronts && !c.nkv) {                              // card 1: the fronts of all rows
+        if (fronts && r == 1) {                              // card 1: the fronts of all rows
             std::vector<AttRun> v = whole;
             for (size_t i = 0; i < v.size(); i++) v[i].front = fr[i].halves, v[i].front_most = fr[i].most, v[i].pt = fr[i].at.empty() ? 0 : (uint64_t)b.put(fr[i].at);
             const AttPlan p = att_plan(v, both, c.sms, true, false, MAX_PARTS, KEYS_FRONT);

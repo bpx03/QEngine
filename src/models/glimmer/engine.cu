@@ -20,7 +20,7 @@
 namespace gl {
 
 // Who holds what. One card: everything. Several: every card has all weights; K/V head h of the global layers lies on one card (two cards: card h; three: cards
-// 0 and 2, card 1 computes only), so a conversation's pages never move. The window rings of both K/V heads have a place on every card, but a gathered step
+// 0 and 2, card 1 computes only; four: cards 0 and 3), so a conversation's pages never move. The window rings of both K/V heads have a place on every card, but a gathered step
 // writes a card's own head only: `synced` says up to where all of them are filled
 static_assert(DRAFT_RINGS == D_LAYERS * D_KV);
 Engine::Impl::Impl(const Config& g) : cfg(g) {
@@ -30,19 +30,21 @@ Engine::Impl::Impl(const Config& g) : cfg(g) {
 void Engine::Impl::start() {
     if (const std::string e = kv_switches(); !e.empty()) throw std::runtime_error(e);
     ng = (int)cfg.devices.size();
-    if (ng < 1 || ng > NG_MAX) throw std::runtime_error("this engine runs on 1 to 3 cards");
+    if (ng < 1 || ng > NG_MAX) throw std::runtime_error("this engine runs on 1 to 4 cards");
     for (int r = 0; r < ng; r++) {
         Card& k = cards[r];
         k.rank = r, k.dev = cfg.devices[r], k.several = ng > 1;
         k.keep = keep_of(keep_list(), cfg.named.empty() ? cfg.devices : cfg.named, k.dev);
         if (ng == 2) k.kv0 = r, k.nkv = 1;
-        if (ng == 3) k.kv0 = r / 2, k.nkv = r != 1;
+        if (ng > 2) k.kv0 = r == ng - 1, k.nkv = holds_kv(ng, r);
+        if (!k.nkv) k.g0 = r - 1, k.gn = ng == 3 ? KV_HEADS : 1;
     }
     if (getenv("GLIMMER_ORDER")) order = std::make_unique<Order>();
     team.start(ng, [this](int r) { on(cards[r]); });
     on(c);
     if (ng > 1) open_links(), choose_parts();                // the shares first: the drafter and cards without all weights are loaded by them
-    gates = ng == 3 && cards[1].whole;
+    gates = ng > 2;
+    for (int r = 0; r < ng; r++) gates &= cards[r].nkv || cards[r].whole;
     if (const char* e = getenv("GLIMMER_HALVES")) halves = std::min(atoi(e), HALF_ROWS);
     if (const char* e = getenv("GLIMMER_ROWS")) rows_cols = std::min(atoi(e), ROWS_COLS);
     was.zero = ng == 1 || (gates && p2p) ? WZ_TOK : 0;       // two cards, three without P2P or with a card 1 that has not all weights: not measured
@@ -60,15 +62,15 @@ void Engine::Impl::start() {
     was.kp4 = !(k4 && !strcmp(k4, "0")), was.pick = pick_of(ng);
     auto num = [](const char* e, int v) { return e ? atoi(e) : v; };
     was.dpick = num(getenv("GLIMMER_DRAFT_PICK"), 5), was.dexact = num(getenv("GLIMMER_DRAFT_EXACT"), 0);
-    was.one = ng != 3 || !p2p ? 0 : num(getenv("GLIMMER_ONE"), 32), was.from = 17, was.waves = 1, was.pace = 2, was.ahead = 6, was.far = 0, was.hold = 0, was.shape = 300, was.near = 1, was.wo = 1, was.wd = 1, was.space = 95, was.apart = num(getenv("GLIMMER_APART"), 1), was.gates = num(getenv("GLIMMER_GATES"), 1), was.help = num(getenv("GLIMMER_HELP"), 1);
+    was.one = ng < 3 || !p2p ? 0 : num(getenv("GLIMMER_ONE"), 32), was.from = 17, was.waves = 1, was.pace = 2, was.ahead = 6, was.far = 0, was.hold = 0, was.shape = 300, was.near = 1, was.wo = 1, was.wd = 1, was.space = 95, was.apart = num(getenv("GLIMMER_APART"), 1), was.gates = num(getenv("GLIMMER_GATES"), 1), was.help = num(getenv("GLIMMER_HELP"), 1);
     now = was;
-    if (ng != 3 || !p2p) halves = 0;                         // two cards: 208 tiles of a product instead of 139, more than fit beside the rows (measured: 2 % slower)
+    if (ng < 3 || !p2p) halves = 0;                         // two cards: 208 tiles of a product instead of 139, more than fit beside the rows (measured: 2 % slower)
     if (ng > 1 && p2p) streams = cfg.arms || was.one > 0;   // two cards: 5 to 6 % slower at 18 to 24 rows (down has more tiles than fit beside the warps that fetch h): only to measure (--arms, --by)
     each([&](Card& k) {
         cudaDeviceProp pr;
         GL_CK(cudaGetDeviceProperties(&pr, k.dev));
         k.sms = pr.multiProcessorCount;
-        if (const char* e = getenv("GLIMMER_TEST_SMS")) { int v[NG_MAX] = {}; sscanf(e, "%d,%d,%d", v, v + 1, v + 2); if (v[k.rank] > 0) k.sms = std::min(k.sms, v[k.rank]); }   // tests: smaller cards, unequal ones
+        if (const char* e = getenv("GLIMMER_TEST_SMS")) { int v[NG_MAX] = {}; sscanf(e, "%d,%d,%d,%d", v, v + 1, v + 2, v + 3); if (v[k.rank] > 0) k.sms = std::min(k.sms, v[k.rank]); }   // tests: smaller cards, unequal ones
         GL_CK(cudaStreamCreate(&k.s)), GL_CK(cudaStreamCreate(&k.copies));
         GL_CK(cudaEventCreateWithFlags(&k.step_ev, cudaEventDisableTiming)), GL_CK(cudaEventCreateWithFlags(&k.copy_ev, cudaEventDisableTiming));
         load(k);
@@ -126,10 +128,10 @@ void Engine::Impl::store_rates(bool first, const bool (&to)[NG_MAX][NG_MAX], dou
     for (int r = 0; r < ng; r++) {                           // (launched by one thread, one behind the other: they overlap, for each first does nothing for some ms)
         Card& k = cards[r];
         on(k);
-        char* at[2] = {};
+        char* at[NG_MAX - 1] = {};
         for (int g = 0; g < ng; g++) if (g != r && to[r][g]) at[n[r]++] = cards[g].words[X_FFN];
         GL_CK(cudaMemset(k.ctr, 0, 8));
-        k_link_rate<<<PACE_BLOCKS, 416, 0, k.s>>>(at[0], at[1], first ? 12000000ll : 3000000ll, reinterpret_cast<long long*>(k.ctr));
+        k_link_rate<<<PACE_BLOCKS, 416, 0, k.s>>>(at[0], at[1], at[2], first ? 12000000ll : 3000000ll, reinterpret_cast<long long*>(k.ctr));
     }
     for (int r = 0; r < ng; r++) {
         Card& k = cards[r];
@@ -230,10 +232,12 @@ void Engine::Impl::open_links() {
         for (int r = 0; r < ng; r++) at[r] = (int)lrint(units / whole * a / sum) * whole, a += w[r];
         at[ng] = units;
     };
-    double w[NG_MAX] = {1, 1, 1};
-    if (const char* s = getenv("GLIMMER_SHARES")) sscanf(s, "%lf,%lf,%lf", w, w + 1, w + 2);   // measurements
+    double w[NG_MAX] = {1, 1, 1, 1};
+    if (ng == 4) w[1] = w[2] = 1.05;                         // 1 to 2 % shorter steps up to 12 rows: these two have no attention, only half of the gates each
+    if (const char* s = getenv("GLIMMER_SHARES")) sscanf(s, "%lf,%lf,%lf,%lf", w, w + 1, w + 2, w + 3);   // measurements
     for (int r = 0; r < ng; r++) if (!(w[r] > 0.)) throw std::runtime_error("GLIMMER_SHARES: every card needs a share above 0");   // a product without rows is no launch
-    cut(shares.o, HID / 16, 1, w), cut(shares.glu, FFN / 16, 8, w), cut(shares.down, HID / 16, 1, w);
+    cut(shares.o, HID / 16, 1, w), cut(shares.glu, FFN / 16, ng == 4 ? GRP / 16 : 8, w), cut(shares.down, HID / 16, 1, w);
+    // (four: whole groups of 256 columns, without which h cannot come in parts: late_when)
     cut(shares.head, VOCAB / S_GRP, 4, w);                   // whole groups of 64 tokens
     for (int r = 0; r <= ng; r++) shares.head[r] *= S_GRP;
     const int half = HEADS * HD / 32;                        // units of a K/V head's output
@@ -276,8 +280,8 @@ Clear Engine::Impl::own_words(const Card& k, int layer, Whose w, Part part) cons
     int heads[NG_MAX + 1] = {};
     for (int r = 0; r < ng; r++) heads[r + 1] = heads[r] + cards[r].d.nkv * (HEADS / D_KV) * HD / 16;
     const int* at[X_KINDS] = {w == DRAFTER ? heads : att_at, shares.o, nullptr, shares.glu, shares.down, shares.o, nullptr};
-    if (w == TARGET && part != LATE && gates && k.rank == 1) for (int i = 0; i < X_INST[1][X_GATE]; i++)
-        if (layer < 0 || i == (layer + X_INST[1][X_GATE] / 2) % X_INST[1][X_GATE]) c.r[c.n++] = {host_words[X_GATE] + i * X_ROWS * X_ROW_B[X_GATE], X_ROW_B[X_GATE], (int)X_ROW_B[X_GATE], EMPTY16};
+    if (w == TARGET && part != LATE && gates && k.gn) for (int i = 0; i < X_INST[1][X_GATE]; i++)
+        if (layer < 0 || i == (layer + X_INST[1][X_GATE] / 2) % X_INST[1][X_GATE]) c.r[c.n++] = {host_words[X_GATE] + i * X_ROWS * X_ROW_B[X_GATE] + k.g0 * (X_ROW_B[X_GATE] / KV_HEADS), X_ROW_B[X_GATE], (int)(X_ROW_B[X_GATE] / KV_HEADS * k.gn), EMPTY16};
     for (int kind = w == CONTEXT ? X_CTX : 0; kind < (w == CONTEXT ? X_CTX + 1 : X_CTX); kind++) {
         if (part != ALL && (kind == X_ATT || kind == X_O) != (part == EARLY)) continue;
         const int n = X_INST[w == DRAFTER ? 2 : 1][kind];

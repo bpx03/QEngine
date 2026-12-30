@@ -231,8 +231,9 @@ static int variant(const Tune& t) {
 int Engine::Impl::stream_waves(const Card& c, int which, int rows, Wave* w) const {
     const int r = c.rank;
     if (which == 3) {
-        if (!c.nkv) {                                         // card 1: the gates of both heads, two stretches of the matrix
+        if (!c.nkv) {                                         // card 1: the gates of both heads, two stretches of the matrix; of four cards a card without K/V: of one
             if (!gated(rows)) return 0;
+            if (c.gn == 1) { w[0] = {c.g0 ? (RAW - GATE_H) / 16 : 0, GATE_H / 16, c.g0 * GATE_H / 16}; return 1; }   // (its place in the rows as with both)
             w[0] = {0, GATE_H / 16, 0}, w[1] = {(RAW - GATE_H) / 16, GATE_H / 16, GATE_H / 16};
             return 2;
         }
@@ -327,7 +328,7 @@ void Engine::Impl::stream_layer(Card& c, int l, const Rows& r, const float* next
     if (order) note(c.s, "gathered down input", {rect(c.ffn8, FFN, FFN, n, true), rect(c.ffn_s, n * 4, R * 4, FFN / GRP, true), rect(c.amax_f, n * 4, 0, 1, true)});
     note_product(c, pd, act_of(ffn, rows), E_BF, c.y + sh.down[k] * 16, HID, nullptr), res();
     if (after.N && c.nkv) note_product(c, rows_of(after, raw.row0, raw.n), act_of(c.x, rows), E_BF, c.raw, raw.n, nullptr);
-    if (after.N && !c.nkv) for (int h = 0; h < KV_HEADS; h++) note_product(c, rows_of(after, h ? RAW - GATE_H : 0, GATE_H), act_of(c.x, rows), E_BF, c.raw + h * GATE_H, 2 * GATE_H, nullptr);
+    if (after.N && !c.nkv) for (int h = c.g0; h < c.g0 + c.gn; h++) note_product(c, rows_of(after, h ? RAW - GATE_H : 0, GATE_H), act_of(c.x, rows), E_BF, c.raw + h * GATE_H, 2 * GATE_H, nullptr);
 }
 void Engine::Impl::block(Card& c, int l, const Rows& r, const float* next) {
     const Layer& y = c.layers[l];
@@ -360,12 +361,14 @@ void Engine::Impl::block(Card& c, int l, const Rows& r, const float* next) {
         if (r.front) a.keys = KEYS_REST, a.front_in = front.in[c.kv0], a.front_send = front.words, a.front_half = (size_t)GRAPH_ROWS * FRONT_B;
         attend(c, l, a, r.dec);
     } else if (r.gated && !tiles_now) {
-        if (!r.stream || !r.started) for (int h = 0; h < KV_HEADS; h++) product(c, rows_of(y.qkvg, h ? RAW - GATE_H : 0, GATE_H), act_of(c.x, rows), E_BF, c.raw + h * GATE_H, 2 * GATE_H, nullptr);
+        if (!r.stream || !r.started) for (int h = c.g0; h < c.g0 + c.gn; h++) product(c, rows_of(y.qkvg, h ? RAW - GATE_H : 0, GATE_H), act_of(c.x, rows), E_BF, c.raw + h * GATE_H, 2 * GATE_H, nullptr);
         maybe_late(c);
-        if (order) note(c.s, "gates", {{c.raw, (size_t)rows * GATE_H * 4, false}});
-        k_send_gates<<<rows, 512, 0, c.s>>>(c.raw, gate_words(this->cards[0], l), gate_words(this->cards[2], l), p2p ? nullptr : gate_words(c, l, true), rows, Warm{});
+        if (order) note(c.s, "gates", {rect(c.raw + c.g0 * GATE_H, c.gn * GATE_H * 2, GATE_H * 4, rows, false)});
+        auto to = [&](int h) { return h >= c.g0 && h < c.g0 + c.gn ? gate_words(key_card(h), l) : nullptr; };
+        k_send_gates<<<rows, 512, 0, c.s>>>(c.raw, to(0), to(1), p2p ? nullptr : gate_words(c, l, true), rows, Warm{});
     }
-    if (!c.nkv && r.front) front_launch(c, l, *r.front, nullptr, front.words, front.in, (size_t)GRAPH_ROWS * FRONT_B, rows, *r.fr);
+    if (c.rank == 1 && r.front) front_launch(c, l, *r.front, nullptr, front.words, front.in, (size_t)GRAPH_ROWS * FRONT_B, rows, *r.fr);
+    const Mat gate_rows = r.gated && c.gn ? rows_of(l + 1 < LAYERS ? c.layers[l + 1].qkvg : y.qkvg, c.g0 ? RAW - GATE_H : 0, GATE_H) : Mat{};   // of the next layer, the first ones this card needs
     if (r.stream) { stream_layer(c, l, r, next); return; }
     maybe_late(c);
     const size_t n = rows;
@@ -411,11 +414,11 @@ void Engine::Impl::block(Card& c, int l, const Rows& r, const float* next) {
         const Link lr = link(c, X_DOWN, l, sh.down);
         const RawForm raw = raw_form(c, r.gated);
         const Mat after = r.into && c.nkv ? rows_of(c.layers[l + 1].qkvg, raw.row0, raw.n) : Mat{};
-        const bool gates = tiles_next && !c.nkv;             // here: card 1, whose next launch is o's and waits for the attention anyway
-        const Mat then = l + 1 == LAYERS || after.N || gates ? Mat{} : c.nkv ? rows_of(c.layers[l + 1].qkvg, raw.row0, raw.n) : r.gated ? rows_of(c.layers[l + 1].qkvg, 0, GATE_H) : part(c.layers[l + 1].o, sh.o, 16);   // without a next product here
+        const bool gates = tiles_next && !c.nkv;             // here: a card without K/V, whose next launch is o's and waits for the attention anyway
+        const Mat then = l + 1 == LAYERS || after.N || gates ? Mat{} : c.nkv ? rows_of(c.layers[l + 1].qkvg, raw.row0, raw.n) : r.gated ? gate_rows : part(c.layers[l + 1].o, sh.o, 16);   // without a next product here
         const int per = early_tiles_of((rows + 7) / 8);
-        const Tiles td = tiles(pd), tn = gates ? Tiles{c.layers[l + 1].qkvg, (GATE_TILES + per - 1) / per, 2, late, now.help} : after.N ? tiles(after) : Tiles{};   // (2: L2 does not hold all of the gates' weights)
-        const Half p{rows, l, c.ffn, link(c, X_FFN, l, sh.glu), link(c, X_TOP, l, nullptr), c.ffn8, c.ffn_s, c.amax_f, R, td, lr, lr.in, r.h, r.src, y.post_ffn, next, c.x, sr, nullptr, tn, c.raw, c.scratch, Gate{c.ready + 2, (unsigned)rows}, Gate{c.ready + 3, (unsigned)rows}, c.ready, then.N ? behind(then, warm_d, c.nkv || r.gated ? 24 : 32, td.blocks) : Warm{}, {gates ? gate_words(this->cards[0], l + 1) : nullptr, gates ? gate_words(this->cards[2], l + 1) : nullptr}, apart, now.space};
+        const Tiles td = tiles(pd), tn = gates ? Tiles{c.layers[l + 1].qkvg, (GATE_TILES / KV_HEADS * c.gn + per - 1) / per, 2, late, now.help, GATE_TILES / KV_HEADS * c.g0, GATE_TILES / KV_HEADS * (c.g0 + c.gn)} : after.N ? tiles(after) : Tiles{};   // (2: L2 does not hold all of the gates' weights)
+        const Half p{rows, l, c.ffn, link(c, X_FFN, l, sh.glu), link(c, X_TOP, l, nullptr), c.ffn8, c.ffn_s, c.amax_f, R, td, lr, lr.in, r.h, r.src, y.post_ffn, next, c.x, sr, nullptr, tn, c.raw, c.scratch, Gate{c.ready + 2, (unsigned)rows}, Gate{c.ready + 3, (unsigned)rows}, c.ready, then.N ? behind(then, warm_d, c.nkv || r.gated ? 24 : 32, td.blocks) : Warm{}, {gates ? gate_words(key_card(0), l + 1) : nullptr, gates ? gate_words(key_card(1), l + 1) : nullptr}, apart, now.space};
         if (gates && order) note(c.s, "gates of the next layer", {rect(c.x.q, HID, HID, n, false), rect(c.x.xs, n * 4, (size_t)R * 4, HID / GRP, false), rect(c.x.amax, n * 4, 0, 1, false)});
         if (r.steer) { if (after.N) run_half<true, true, true>(c, p); else run_half<true, true, false>(c, p); }
         else if (gates) run_half<true, false, 2>(c, p);
@@ -433,7 +436,7 @@ void Engine::Impl::block(Card& c, int l, const Rows& r, const float* next) {
     if (cards) {
         const Link lk = link(c, X_DOWN, l, sh.down);
         // what this card reads next: its part of qkvg; without a K/V head its part of o
-        const Mat after = l + 1 == LAYERS ? Mat{} : c.nkv ? rows_of(c.layers[l + 1].qkvg, raw_form(c, r.gated).row0, raw_form(c, r.gated).n) : r.gated ? rows_of(c.layers[l + 1].qkvg, 0, GATE_H) : part(c.layers[l + 1].o, sh.o, 16);
+        const Mat after = l + 1 == LAYERS ? Mat{} : c.nkv ? rows_of(c.layers[l + 1].qkvg, raw_form(c, r.gated).row0, raw_form(c, r.gated).n) : r.gated ? gate_rows : part(c.layers[l + 1].o, sh.o, 16);
         const Warm wm = part_warm(after, c.nkv || r.gated ? 24 : 32);
         if (r.steer) k_residual<true, true, true><<<g + idle, N_TH, 0, c.s>>>(c.y, r.h, r.src, rows, y.post_ffn, next, c.x, sr, l, lk, wm);
         else k_residual<true, false, true><<<g + idle, N_TH, 0, c.s>>>(c.y, r.h, r.src, rows, y.post_ffn, next, c.x, sr, l, lk, wm);

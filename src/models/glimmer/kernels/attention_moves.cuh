@@ -6,16 +6,18 @@
 namespace gl {
 
 // Gates of both K/V heads, x [row][2 x GATE_H], to the cards that need them, in the order in which stage 2 reads them (nh = 16: a row tile is a token). out[h]: where
-// the card of head h reads; old: host memory, this card's words of the layer before (exchange_link.cuh). 512 threads
+// the card of head h reads, null: another card sends them; old: host memory, this card's words of the layer before (exchange_link.cuh). 512 threads
 __global__ void __launch_bounds__(512) k_send_gates(const bf16* __restrict__ x, char* const o0, char* const o1, char* old, int T, const __grid_constant__ Warm warm) {
     __shared__ uint32_t sm;
     if (blockIdx.x >= T) { warm_up(warm, blockIdx.x - T, gridDim.x - T, &sm); return; }
     clock_start();
     const int h = threadIdx.x >> 8, u = threadIdx.x & 255, w = u >> 5, g = (u & 31) >> 2, t = u & 3;
+    char* const to = h ? o1 : o0;
+    if (!to) return;
     const uint32_t* p = reinterpret_cast<const uint32_t*>(x + (size_t)blockIdx.x * 4096 + h * 2048 + g * HD + 16 * w + 2 * t);
     const uint4 v = make_uint4(filled(p[0]), filled(p[4]), filled(p[8 * HD / 2]), filled(p[8 * HD / 2 + 4]));
     const size_t at = ((size_t)blockIdx.x * 2 + h) * (HD * 32) + u * 16;
-    st4v((h ? o1 : o0) + at, v);
+    st4v(to + at, v);
     if (old) st4v(old + at, make_uint4(EMPTY16, EMPTY16, EMPTY16, EMPTY16));
     if (threadIdx.x == 0) clock_event(2, T);
 }

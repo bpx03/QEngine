@@ -12,7 +12,7 @@
 namespace gl {
 
 constexpr int SCREEN_RANK = 768, PICK = 256, PICK_MOST = 512;   // whole groups; tokens wanted per place on one card; most that a place's list holds
-constexpr int D_LISTS = 6;                                    // lists of 16 that k_choices merges: 4 of one card, 2 of each of several
+constexpr int D_LISTS = 8;                                    // lists of 16 that k_choices merges: 4 of one card, 2 of each of several
 static_assert(SCREEN_RANK % GRP == 0 && D_LISTS * CANDS * 2 <= D_RANK, "whole groups; a thread of k_choices per entry");
 static_assert(D_LISTS >= 2 * NG_MAX, "lists_of: two of each card");
 // Of every card's slice: nine of ten of a place's best 16 have ids in the first third of the vocabulary, so a third of one card's number is too few there

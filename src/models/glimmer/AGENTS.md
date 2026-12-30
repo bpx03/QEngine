@@ -1,6 +1,6 @@
 # Muse Glimmer 1.5 30B engine
 
-1 to 3 cards: `qe_create` takes and logs those that help.
+1 to 3 cards, 4 with `GLIMMER_CARDS=4`: `qe_create` takes those that help and logs which. Of four, cards 0 and 3 hold the K/V heads, cards 1 and 2 compute the gates of one head each (`Card::g0`, `gn`).
 
 ## Layout
 
