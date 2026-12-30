@@ -102,6 +102,8 @@ Earlier releases stay available under their version tags. Each tag below also ex
 
 ## Compose
 
+One ready-made Compose example per supported model, each with its own `.env.example` and the `hf download` commands for its weights, lives in [`examples/`](../examples/). Each folder uses the published `ghcr.io/bpx03/qengine` image; the root `docker-compose.yml` below builds from this checkout instead.
+
 `QE_MODELS_DIR=/path/to/models docker compose up -d` (see `docker-compose.yml`). It builds the image
 from this checkout (it does not pull `ghcr.io/bpx03/qengine`) and serves the 27B; for Flash-Next add
 `QE_MODEL: /app/models/Qwen3.8-Flash-Next-QE-INT4` under `environment:`. It passes `QE_GPUS` and `QE_DEVICES`
