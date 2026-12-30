@@ -74,5 +74,8 @@ __device__ __forceinline__ float block_max(float v, float* sh) {
 #include "kernels/drafter_lookup.cuh"
 #include "kernels/hc_prefill.cuh"
 #include "kernels/moe_prefill.cuh"
+#ifdef QE_Q35
+#include "kernels/attention_qsa_retain.cuh"
+#endif
 
 }  // namespace flash

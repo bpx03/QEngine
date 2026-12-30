@@ -309,10 +309,7 @@ __global__ void __launch_bounds__(256, WT == 2 ? 1 : 2) k_moe_gu_q(const PfJob* 
 // row -> XQ 128 bytes + {sx, -M sx} at byte 128: one scale per (token, group) = the down GEMM's 128-k group); then
 // k_moe_dn_q as k_moe_dn_slot (grid (H / 128, jobs), 4 warps x 2 16-row output tiles, the first job of an expert runs
 // all its local groups) with s8 MMA and one pass over the job's tokens (<= 64, body per 8-token tile count).
-__global__ void __launch_bounds__(256) k_act_to_q(__half* __restrict__ act, int rows) {
-    const int idx = blockIdx.x * 256 + threadIdx.x, r = idx >> 3, i = idx & 7;  // 8 threads per row
-    if (r >= rows) return;  // (rows of 8 threads: whole octets exit together)
-    unsigned char* row = reinterpret_cast<unsigned char*>(act + (size_t)r * GRP);
+__device__ __forceinline__ void act_row_to_q(const unsigned char* row, unsigned char* dst, int i, unsigned mask) {
     const uint4* src = reinterpret_cast<const uint4*>(row + 32 * i);
     const uint4 p0 = src[0], p1 = src[1];
     const uint32_t w[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
@@ -325,7 +322,7 @@ __global__ void __launch_bounds__(256) k_act_to_q(__half* __restrict__ act, int 
         mx = fmaxf(mx, fmaxf(fabsf(f.x), fabsf(f.y)));
     }
 #pragma unroll
-    for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(mask, mx, o));
     const float sc = q_scale(mx), inv = mx > 0.f ? __frcp_rn(sc) : 0.f;
     uint32_t o4[4];
 #pragma unroll
@@ -334,9 +331,15 @@ __global__ void __launch_bounds__(256) k_act_to_q(__half* __restrict__ act, int 
         const int q2 = __float2int_rn(v[4 * j + 1] * inv), q3 = __float2int_rn(v[4 * j + 3] * inv);
         o4[j] = (uint32_t)(q0 & 0xFF) | ((uint32_t)(q1 & 0xFF) << 8) | ((uint32_t)(q2 & 0xFF) << 16) | ((uint32_t)(q3 & 0xFF) << 24);
     }
-    __syncwarp();  // in place: the row's 8 threads (one warp) have read it
-    *reinterpret_cast<uint4*>(row + 16 * i) = make_uint4(o4[0], o4[1], o4[2], o4[3]);
-    if (i == 0) { const float sxv = sc * kXhScale; *reinterpret_cast<float2*>(row + GRP) = make_float2(sxv, -kQMagic * sxv); }
+    __syncwarp(mask);  // The in-place path must read the whole row before packing it.
+    *reinterpret_cast<uint4*>(dst + 16 * i) = make_uint4(o4[0], o4[1], o4[2], o4[3]);
+    if (i == 0) { const float sxv = sc * kXhScale; *reinterpret_cast<float2*>(dst + GRP) = make_float2(sxv, -kQMagic * sxv); }
+}
+__global__ void __launch_bounds__(256) k_act_to_q(__half* __restrict__ act, int rows) {
+    const int idx = blockIdx.x * 256 + threadIdx.x, r = idx >> 3, i = idx & 7;  // 8 threads per row
+    if (r >= rows) return;  // (rows of 8 threads: whole octets exit together)
+    unsigned char* row = reinterpret_cast<unsigned char*>(act + (size_t)r * GRP);
+    act_row_to_q(row, row, i, 0xffffffffu);
 }
 template <int NTT, int TT, bool PK = true>  // TT: 16-row output tiles per warp (block: 4 x TT tiles); PK: half2 slot stores
 __device__ __forceinline__ void dn_q_job(const PfJob* __restrict__ jobs, int job, int ngj, const __half* __restrict__ act,

@@ -18,6 +18,11 @@
 #include <cstring>
 #include "kernels.cuh"
 #include "kernels/prefill_quant.cuh"
+#ifdef QE_Q35
+namespace flash {
+#include "kernels/moe_prefill_rows.cuh"
+}
+#endif
 #include "../../common/kernels/watchdog.cuh"
 #include "../../common/gpu_diag.h"
 #include "../../common/memory_host.h"

@@ -1902,6 +1902,14 @@ private:
         return false;
 #endif
     }
+#ifdef QE_Q35
+    bool sm86_prefill_ = false;
+    bool prefill_gu_sm86_ = false;
+    bool rowp_retain_attr_ = false;
+    bool sm86_prompt() const {
+        return sm86_prefill_ && pf_ && !cp_on() && !views() && !gctx_ && !gpart_ && card_workers_ == 1;
+    }
+#endif
     bool rowp_attr_ = false;            // [q4pf-rowp] k_qsa_rowp attributes set
     bool rowt_attr_ = false;            // [q4pf-rowt] k_qsa_rowt attributes set
     bool pfdec_ = false;                // this prefill batch's QSA attention per row (k_qsa_dec), kPfselMax

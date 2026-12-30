@@ -995,8 +995,13 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
                             CUDA_CHECK(cudaFuncSetAttribute(k_qsa_rowp, cudaFuncAttributePreferredSharedMemoryCarveout, (int)cudaSharedmemCarveoutMaxShared));
                             rowp_attr_ = true;
                         }
-                        k_qsa_rowp<<<dim3(NKV, (mr + 1) / 2), 128, QD_SMEM1, st_>>>(qb, L.kc, L.vc, L.ks, L.vs, pp, d, p_, xq, sel_on_ ? isel_ : nullptr,
-                                                                                   insel_, lbmax, mr, rbcur_, kvmap(L), q16);
+                        const bool use_retain = sm86_prompt() && rowp_retain_attr_ && sel_on_ && lbmax > 0 && lbmax <= 131072;
+                        if (use_retain)
+                            k_qsa_rowp_retain<<<dim3((mr + 1) / 2, NKV), 128, QSA_RETAIN_SMEM, st_>>>(
+                                qb, L.kc, L.vc, L.ks, L.vs, pp, d, xq, isel_, insel_, lbmax, mr, rbcur_);
+                        else
+                            k_qsa_rowp<<<dim3(NKV, (mr + 1) / 2), 128, QD_SMEM1, st_>>>(qb, L.kc, L.vc, L.ks, L.vs, pp, d, p_, xq, sel_on_ ? isel_ : nullptr,
+                                                                                       insel_, lbmax, mr, rbcur_, kvmap(L), q16);
                     } else
                     k_qsa_rowt<0><<<dim3(NKV, mr), 128, QD_SMEM1, st_>>>(qb, L.kc, L.vc, L.ks, L.vs, pp, d, p_, xq, sel_on_ ? isel_ : nullptr, insel_,
                                                                      lbmax, rbcur_, kvmap(L), q16);
@@ -1587,6 +1592,7 @@ void Worker::moe(Layer& L, int m) {
         static const bool jobchk = env_int("FLASH_JOBCHK", 0);
         if (jobchk) { if (!jobchk_) { CUDA_CHECK(cudaHostAlloc((void**)&jobchk_, 32, cudaHostAllocMapped)); memset(jobchk_, 0, 32); }
                       k_jobchk<<<1, 1, 0, st_>>>(njobs_, mj, maxjob_pf_, 1, m, jobchk_); }
+        bool fused_gu = false;
         // W4A8 gate_up (prefill-r3): the part's XH rows are quantized in place (each row's XQ bytes + scales fit its
         // 2H bytes; the rows are dead after this MoE, the next layer's input is gathered into them later)
         {
@@ -1615,12 +1621,16 @@ void Worker::moe(Layer& L, int m) {
             }
             lend_use(pfact_, (size_t)m * (TOPK + 1) * NGRP * GRP * 2, "MoE activations (pfact_)");
 #ifdef QE_Q35
+            fused_gu = sm86_prompt() && prefill_gu_sm86_ &&
+                       !moe_pre_ && &L != &mtp_ && L.wf == 5 && L.shr && (slot || win) && !g128 && gu_wt2;
             auto gu_wf = [&]<int WF>() {  // [q35-nf4] NF4 routed experts + INT8 shared-expert records; [q35-int6] INT6 (WF 4); [q35-kf] kf (WF 5)
                 if (g128) k_moe_gu_q<128, 1, false, kGuL128, WF><<<2 * mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
                 else if (gu_wt2) k_moe_gu_q<64, 2, false, kGuL128, WF><<<mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
                 else k_moe_gu_q<64, 1, false, kGuL128, WF><<<2 * mj, 256, 0, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
             };
-            if (L.wf == 1) gu_wf.template operator()<1>();
+            if (fused_gu)
+                k_prefill_gu_sm86<<<mj, 512, kPfGuSm86Bytes, st_>>>(pfjobs_, njobs_, pftl_, pfwl_, xq, xqs, pfact_);
+            else if (L.wf == 1) gu_wf.template operator()<1>();
             else if (L.wf == 4) gu_wf.template operator()<4>();
             else if (L.wf == 5) gu_wf.template operator()<5>();  // [q35-kf] kf routed experts + INT8 shared-expert records
             else
@@ -1671,7 +1681,7 @@ void Worker::moe(Layer& L, int m) {
                     if (!maxloc_) maxloc_ = NGRP;
                 }
                 const int nact = m * (TOPK + 1) * maxloc_;  // bound of the act rows of this part
-                k_act_to_q<<<(nact * 8 + 255) / 256, 256, 0, st_>>>(pfact_, nact);
+                if (!fused_gu) k_act_to_q<<<(nact * 8 + 255) / 256, 256, 0, st_>>>(pfact_, nact);
             }
             static const int dtt = env_int("FLASH_MOE_DQT", 2);
             // [qfn-moe-ncu] half2 slot stores + 3 blocks per SM (168 registers; ncu: 16 % occupancy, long-scoreboard and

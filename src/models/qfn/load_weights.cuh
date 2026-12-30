@@ -434,6 +434,26 @@ void Worker::load(const SafeTensors& st, const HostTables& ht, const SafeTensors
             if (p_.rank == 0) fprintf(stderr, "[flash] dense INT4: prefill expands each matrix to INT8 (%.1f MB scratch; FLASH_W4PF8=0: INT4 GEMM)\n", mx / 1e6);
         }
     }
+#ifdef QE_Q35
+    if (env_int("FLASH_Q35_SM86_PREFILL", 0) && p_.ngpu == 1 && p_.rank == 0 && !p_.pp() &&
+        p_.first() && p_.last() && p_.own0 == 0 && p_.own == p_.period && p_.q0 == 0 && p_.q1 == NQ &&
+        card_workers_ == 1 && !views() && !gctx_ && !gpart_ && !kv4_ && !kv_ram_mode() &&
+        max_ctx_ > 0 && max_ctx_ <= 524288 && L_.size() == LAYERS) {
+        cudaDeviceProp prop{};
+        CUDA_CHECK(cudaGetDeviceProperties(&prop, dev_));
+        sm86_prefill_ = prop.major == 8 && prop.minor == 6;
+        // Deferred groups have no weight format in Layer until the expert budget is known.
+        for (const auto& d : ec_defer_l_) {
+            bool sh8 = false;
+            sm86_prefill_ &= nf4_layer_format(*d.st, d.pre, sh8) == 5 && sh8;
+        }
+        for (const Layer& l : L_) {
+            if (!sm86_prefill_) break;
+            sm86_prefill_ = l.here && (!ec_defer_l_.empty() || (l.wf == 5 && l.shr)) &&
+                            (l.full ? l.qkv.q && l.o.q : l.dn_in8.q && l.dn_out8.q);
+        }
+    }
+#endif
     if (mst && p_.last()) {  // MTP block: one QSA layer + MoE + hyper-connections, its own head mixer; embed / lm_head shared
         const SafeTensors& ms = *mst;
         load_layer(ms, mtp_, "mtp.layers.0.", -1);

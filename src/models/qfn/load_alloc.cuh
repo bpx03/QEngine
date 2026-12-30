@@ -247,6 +247,15 @@ static void plog_add(std::string& s, const char* fmt, ...) {
 void Worker::alloc_state() {
     const double mem_w0 = wbytes_ / 1e9;  // [q4cp] memory split (FLASH_MEM_SPLIT=1)
     CUDA_CHECK(cudaSetDevice(dev_));
+#ifdef QE_Q35
+    if (sm86_prefill_) {
+        prefill_gu_sm86_ = smem_raise(dev_, k_prefill_gu_sm86, kPfGuSm86Bytes) == cudaSuccess;
+        if (!prefill_gu_sm86_) (void)cudaGetLastError();
+        rowp_retain_attr_ = smem_raise(dev_, k_qsa_rowp_retain, (int)QSA_RETAIN_SMEM) == cudaSuccess;
+        if (!rowp_retain_attr_) (void)cudaGetLastError();
+        fprintf(stderr, "[flash] Qwen4 SM86 prefill: paired FP8 %d, fused gate quantization %d\n", rowp_retain_attr_, prefill_gu_sm86_);
+    }
+#endif
     small_abort_point();  // ([q4-two-small-r2fix] review L1)
     // [q4-d3off-kvgrow] the pool sizing below runs twice when the D3 gate (set_d3_gate, D3 starts only) turns D3 off
     // before the pool exists: the C workers' hold is freed then and the second pass sizes the pool with that memory
