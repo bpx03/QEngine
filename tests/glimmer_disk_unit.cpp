@@ -212,6 +212,29 @@ int main() {
         }
         setenv("QE_DISK_CACHE_GB", "200", 1);
     }
+    {   // ADVANCE-AFTER-RESTORE probe (T008D, not in shipped test): a restored conversation that
+        // grows must write a NEW generation on drop, not be swallowed by the disk_loaded_ early-return
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::path orig_adv;
+        {
+            Env v(4, 6000, 8);
+            v.talk(cat(text(91, 3000), text(92, 300)), 3000, 10), v.archive_all(), v.s.forget();
+            orig_adv = bin_files(dir)[0];
+        }
+        {
+            Env v(4, 6000, 8);
+            res("advance probe: restored first", v.s.conversations() == 1, std::to_string(v.s.conversations()) + " restored");
+            v.talk(cat(cat(text(91, 3000), text(92, 300)), text(93, 300)), 3000, 10);
+            v.archive_all(), v.s.forget();
+            const auto fs = bin_files(dir);
+            res("advance-after-restore writes a new generation", fs.size() == 2 && std::find(fs.begin(), fs.end(), orig_adv) != fs.end(),
+                std::to_string(fs.size()) + " files, orig kept=" + std::to_string(std::find(fs.begin(), fs.end(), orig_adv) != fs.end()));
+        }
+        {
+            Env v(4, 6000, 8);
+            res("advance probe: both generations restore", v.s.conversations() == 2, std::to_string(v.s.conversations()) + " restored");
+        }
+    }
     unsetenv("QE_DISK_CACHE"), unsetenv("QE_DISK_CACHE_GB");
     std::filesystem::remove_all(dir, ec);
     printf(failed ? "%d failed\n" : "all passed\n", failed);
