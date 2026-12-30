@@ -121,7 +121,7 @@ API void* qe_create(const char* model_dir, const char* devices, int max_t, const
         h->host_wish = (size_t)(env_double("GLIMMER_HOST_GB", 0.35 * qe_hostmem::total() / 1e9) * 1e9);   // host copies of idle conversations, GB
         h->host_wish = (size_t)std::min((double)h->host_wish, std::max(0., h->e->host_most() - 5e9));   // (Windows) beside the embedding, the image tower and its cache
         const size_t host = std::min(h->host_wish, qe_hostmem::headroom(true));   // not more than is there now
-        h->s = std::make_unique<Sessions>(*h->e, c.slots, host, true);
+        h->s = std::make_unique<Sessions>(*h->e, c.slots, host, true, c.model.c_str());
         h->slots = c.slots, h->prio.assign(c.slots, 1);
         h->max_context = (int)context();
         if (h->max_context < 4096) throw std::runtime_error(too_small("no room for a context of 4,096 tokens"));

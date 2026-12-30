@@ -1,10 +1,16 @@
 #include "capi_srv.h"
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include "attention_plan.h"
 #include "config.h"
 #include "drafter_tree.h"
@@ -74,14 +80,31 @@ size_t HostUnits::shrink() {
     return bytes;
 }
 
-Sessions::Sessions(Engine& e, int slots, size_t host_bytes, bool ahead) : e_(e), host_(e, host_bytes, ahead), slots_(slots, nullptr), replies_(slots), io_(slots), reused_(slots, 0) {
+Sessions::Sessions(Engine& e, int slots, size_t host_bytes, bool ahead, const char* model_dir) : e_(e), host_(e, host_bytes, ahead), slots_(slots, nullptr), replies_(slots), io_(slots), reused_(slots, 0) {
     const char* d = getenv("QE_DISK_CACHE");
     if (d && *d) {
         disk_dir_ = d;
         const double gb = getenv("QE_DISK_CACHE_GB") ? strtod(getenv("QE_DISK_CACHE_GB"), nullptr) : 200.0;
-        disk_budget_ = (size_t)std::max(0.0, gb) * (size_t)(1ull << 30);
+        disk_budget_ = (size_t)(std::max(0.0, gb) * (double)(1ull << 30));
         const char* kv = getenv("GLIMMER_KV");
-        disk_fp_ = "v1|kv=" + std::string(kv ? kv : "8") + "|win=" + std::to_string(Engine::win_units()) + "|unit=" + std::to_string(Engine::UNIT_B) + "|page=" + std::to_string(Engine::PAGE_UNITS);
+        disk_fp_ = "v2|kv=" + std::string(kv ? kv : "8") + "|win=" + std::to_string(Engine::win_units()) + "|unit=" + std::to_string(Engine::UNIT_B) + "|page=" + std::to_string(Engine::PAGE_UNITS)
+            + "|arch=" + std::to_string(HID) + "x" + std::to_string(LAYERS) + "x" + std::to_string(KV_HEADS);
+        if (model_dir && *model_dir) {
+            std::error_code ec;
+            const std::filesystem::path canon = std::filesystem::canonical(model_dir, ec);
+            disk_fp_ += "|model=" + (ec ? std::string(model_dir) : canon.string());
+            std::vector<std::string> weights;
+            for (const auto& e : std::filesystem::directory_iterator(model_dir, ec)) if (e.is_regular_file(ec) && e.path().extension() == ".safetensors") weights.push_back(e.path().filename().string());
+            std::sort(weights.begin(), weights.end());
+#ifndef _WIN32
+            auto stat_into = [&](const std::string& name) {
+                struct stat st;
+                if (stat((std::filesystem::path(model_dir) / name).c_str(), &st) == 0) disk_fp_ += "|w=" + name + ":" + std::to_string((long long)st.st_size) + ":" + std::to_string((long long)st.st_mtime);
+            };
+            for (const auto& w : weights) stat_into(w);
+            stat_into("config.json");
+#endif
+        } else disk_fp_ += "|model=";
         std::error_code ec;
         std::filesystem::create_directories(disk_dir_, ec);
         if (!ec) disk_restore();
@@ -314,36 +337,64 @@ bool Sessions::stow(Conv& c) {
 namespace {
 constexpr char kDiskMagic[8] = {'G', 'L', 'I', 'M', '0', '0', '0', '1'};
 uint64_t disk_fnv(const std::vector<int>& ids) { uint64_t h = 1469598103934665603ull; for (int t : ids) h ^= (uint64_t)(uint32_t)t, h *= 1099511628211ull; return h; }
-template <class T> bool disk_put(std::ofstream& f, T v) { return (bool)(f.write(reinterpret_cast<const char*>(&v), sizeof v)); }
 template <class T> bool disk_get(std::ifstream& f, T& v) { return (bool)(f.read(reinterpret_cast<char*>(&v), sizeof v)); }
-bool disk_units(std::ofstream& f, const std::vector<char*>& u) { for (char* p : u) if (!f.write(p, Engine::UNIT_AT)) return false; return true; }
+template <class T> bool disk_put(FILE* f, T v) { return fwrite(reinterpret_cast<const char*>(&v), sizeof v, 1, f) == 1; }
+bool disk_units(FILE* f, const std::vector<char*>& u) { for (char* p : u) if (fwrite(p, 1, Engine::UNIT_AT, f) != Engine::UNIT_AT) return false; return true; }
 bool disk_units(std::ifstream& f, const std::vector<char*>& u) { for (char* p : u) if (!f.read(p, Engine::UNIT_AT)) return false; return true; }
+bool disk_sync(FILE* f) {
+    if (fflush(f) != 0) return false;
+#ifndef _WIN32
+    return fdatasync(fileno(f)) == 0;
+#else
+    return true;
+#endif
+}
 }  // namespace
+void Sessions::disk_prune_generations(const std::filesystem::path& keep, const std::string& hash) {
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(disk_dir_, ec)) {
+        if (!e.is_regular_file(ec) || e.path().extension() != ".bin" || e.path() == keep) continue;
+        const std::string stem = e.path().stem().string();
+        const size_t cut = stem.rfind('_');
+        if (cut != std::string::npos && stem.compare(0, cut, hash) == 0) std::filesystem::remove(e.path(), ec);
+    }
+}
 bool Sessions::disk_write(Conv& c) {
-    if (disk_dir_.empty() || !c.done) return false;   // on the card or not: only the completeness below decides
+    wait_copies();
+    if (disk_dir_.empty() || !c.done) return false;
     bool complete = false;
     for (const Kept& k : c.kept) if (k.pos == c.done) complete = true;
     if (!complete) return false;
     for (int i = 0; i * PAGE < c.done; i++) { const auto q = c.pages.find(i); if (q == c.pages.end() || q->second.n < std::min(PAGE, c.done - i * PAGE)) return false; }
-    std::filesystem::path path = std::filesystem::path(disk_dir_) / (std::to_string(disk_fnv(c.ids)) + "_" + std::to_string(c.done) + ".bin");
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    const uint64_t hash = disk_fnv(c.ids);
+    const std::string hash_s = std::to_string(hash);
+    std::filesystem::path path = std::filesystem::path(disk_dir_) / (hash_s + "_" + std::to_string(c.done) + ".bin");
+    if (disk_written_.count({hash, c.done}) && std::filesystem::exists(path)) { disk_prune_generations(path, hash_s); return true; }
+    const std::filesystem::path tmp = path.string() + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
     if (!f) return false;
-    bool ok = f.write(kDiskMagic, 8) && disk_put(f, (uint32_t)disk_fp_.size()) && f.write(disk_fp_.data(), disk_fp_.size())
+    bool ok = fwrite(kDiskMagic, 1, 8, f) == 8 && disk_put(f, (uint32_t)disk_fp_.size()) && fwrite(disk_fp_.data(), 1, disk_fp_.size(), f) == disk_fp_.size()
         && disk_put(f, c.done) && disk_put(f, (int)c.ids.size()) && disk_put(f, c.prompt) && disk_put(f, c.system) && disk_put(f, c.head) && disk_put(f, c.start)
         && disk_put(f, c.born) && disk_put(f, c.line) && disk_put(f, c.used)
         && disk_put(f, c.steer.vec) && disk_put(f, c.steer.mode) && disk_put(f, c.steer.lo) && disk_put(f, c.steer.hi) && disk_put(f, c.steer.scale)
-        && f.write(reinterpret_cast<const char*>(c.ids.data()), (size_t)c.ids.size() * sizeof(int))
+        && fwrite(reinterpret_cast<const char*>(c.ids.data()), sizeof(int), c.ids.size(), f) == c.ids.size()
         && disk_put(f, (uint32_t)c.pages.size());
-    for (const auto& [i, p] : c.pages) ok &= disk_put(f, i) && disk_put(f, p.n) && disk_units(f, p.b->units);
+    for (const auto& [i, p] : c.pages) ok &= disk_put(f, i) && disk_put(f, std::min(PAGE, c.done - i * PAGE)) && disk_units(f, p.b->units);
     ok &= disk_put(f, (uint32_t)c.kept.size());
     for (const Kept& k : c.kept) ok &= disk_put(f, k.pos) && disk_units(f, k.b->units);
-    ok &= (bool)f;
-    f.close();
-    if (!ok) { std::error_code ec; std::filesystem::remove(path, ec); return false; }
+    const bool synced = ok && disk_sync(f);
+    const bool closed = fclose(f) == 0;
+    if (!synced || !closed) { std::error_code ec; std::filesystem::remove(tmp, ec); return false; }
+    std::error_code ec;
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) { std::filesystem::remove(tmp, ec); return false; }
+    disk_written_.insert({hash, c.done});
+    disk_prune_generations(path, hash_s);
     disk_room(path);
     return true;
 }
 int Sessions::spill() {
+    wait_copies();
     int written = 0;
     for (const auto& p : convs_) written += disk_write(*p) ? 1 : 0;
     return written;
@@ -362,7 +413,14 @@ void Sessions::disk_room(const std::filesystem::path& keep) {
     for (const auto& e : std::filesystem::directory_iterator(disk_dir_, ec))
         if (e.is_regular_file(ec) && e.path().extension() == ".bin") files.push_back({e.path(), e.last_write_time(ec)}), total += (size_t)e.file_size(ec);
     std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
-    for (const auto& [p, t] : files) if (total <= disk_budget_) break; else if (p != keep) { std::filesystem::remove(p, ec); total -= (size_t)std::filesystem::file_size(p, ec); }
+    for (const auto& file : files) {
+        const auto& p = file.first;
+        if (total <= disk_budget_) break;
+        if (p == keep) continue;
+        std::error_code ec2;
+        const size_t sz = (size_t)std::filesystem::file_size(p, ec2);
+        if (std::filesystem::remove(p, ec2) && !ec2) total -= sz;
+    }
 }
 void Sessions::disk_restore() {
     struct Entry { std::filesystem::path p; std::filesystem::file_time_type t; };
@@ -371,8 +429,26 @@ void Sessions::disk_restore() {
     for (const auto& e : std::filesystem::directory_iterator(disk_dir_, ec))
         if (e.is_regular_file(ec) && e.path().extension() == ".bin") files.push_back({e.path(), e.last_write_time(ec)});
     std::sort(files.begin(), files.end(), [](const Entry& a, const Entry& b) { return a.t < b.t; });
+    std::set<std::filesystem::path> superseded;
+    {
+        std::map<std::string, std::pair<int, std::filesystem::path>> newest;
+        for (const auto& e : files) {
+            const std::string stem = e.p.stem().string();
+            const size_t cut = stem.rfind('_');
+            if (cut == std::string::npos || cut == 0 || cut + 1 >= stem.size()) continue;
+            int done = 0; char* end = nullptr;
+            if (const long v = strtol(stem.c_str() + cut + 1, &end, 10); end != stem.c_str() + cut + 1 && *end == '\0') {
+                done = (int)v;
+                auto& slot = newest[stem.substr(0, cut)];
+                if (slot.second.empty()) slot = {done, e.p};
+                else if (done > slot.first) superseded.insert(slot.second), slot = {done, e.p};
+                else superseded.insert(e.p);
+            }
+        }
+    }
     int loaded = 0;
     for (const auto& e : files) {
+        if (superseded.count(e.p)) continue;
         std::ifstream f(e.p, std::ios::binary);
         if (!f) continue;
         char mg[8]; uint32_t fl;
@@ -391,21 +467,25 @@ void Sessions::disk_restore() {
         conv->ids = std::move(ids), conv->done = done, conv->prompt = prompt, conv->system = system, conv->head = head, conv->start = start;
         conv->born = born, conv->line = line, conv->used = ++clock_, conv->steer = steer;
         bool ok = true;
-        for (uint32_t i = 0; i < npages && ok; i++) {
-            int idx, n; if (!disk_get(f, idx) || !disk_get(f, n) || idx != (int)i || n != std::min(PAGE, done - (int)i * PAGE)) break;
-            std::vector<char*> u; if (!host_.take(Engine::PAGE_UNITS, u, true)) break;
-            PageCopy pc{Units(new HostBlock{host_, std::move(u)}), n}; if (!disk_units(f, pc.b->units)) break;
+        for (uint32_t i = 0; i < npages; i++) {
+            int idx, n; if (!ok || !disk_get(f, idx) || !disk_get(f, n) || idx != (int)i || n < std::min(PAGE, done - (int)i * PAGE)) { ok = false; break; }
+            std::vector<char*> u; if (!host_.take(Engine::PAGE_UNITS, u, true)) { ok = false; break; }
+            PageCopy pc{Units(new HostBlock{host_, std::move(u)}), std::min(PAGE, done - (int)i * PAGE)}; if (!disk_units(f, pc.b->units)) { ok = false; break; }
             conv->pages[i] = std::move(pc);
         }
         uint32_t nkept;
         if (!ok || !disk_get(f, nkept) || nkept > 16) continue;   // Units freed with conv
-        for (uint32_t i = 0; i < nkept && ok; i++) {
-            int pos; if (!disk_get(f, pos) || pos <= 0 || pos > done) break;
-            std::vector<char*> u; if (!host_.take(Engine::win_units(), u, true)) break;
-            Kept k{pos, Units(new HostBlock{host_, std::move(u)})}; if (!disk_units(f, k.b->units)) break;
+        for (uint32_t i = 0; i < nkept; i++) {
+            int pos; if (!ok || !disk_get(f, pos) || pos <= 0 || pos > done) { ok = false; break; }
+            std::vector<char*> u; if (!host_.take(Engine::win_units(), u, true)) { ok = false; break; }
+            Kept k{pos, Units(new HostBlock{host_, std::move(u)})}; if (!disk_units(f, k.b->units)) { ok = false; break; }
             conv->kept.push_back(std::move(k));
         }
-        if (!ok || conv->kept.empty() || conv->kept.back().pos != done) continue;
+        if (!ok || conv->pages.size() != npages || conv->kept.empty() || conv->kept.back().pos != done) continue;
+#ifndef _WIN32
+        utimensat(AT_FDCWD, e.p.c_str(), nullptr, 0);
+#endif
+        disk_written_.insert({disk_fnv(conv->ids), done});
         convs_.push_back(std::move(conv)), loaded++;
     }
     if (loaded) fprintf(stderr, "[glimmer] disk cache %s: %d conversations restored\n", disk_dir_.c_str(), loaded);

@@ -18,6 +18,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -135,7 +136,7 @@ struct Reply {                                                // a running promp
 
 class Sessions {
 public:
-    Sessions(Engine& e, int slots, size_t host_bytes, bool ahead = false);   // ahead: host memory is allocated by a thread of its own
+    Sessions(Engine& e, int slots, size_t host_bytes, bool ahead = false, const char* model_dir = nullptr);   // ahead: host memory is allocated by a thread of its own; model_dir: checkpoint identity for the disk fingerprint
     // A prompt: returns its slot, -1: no room now. reused(slot): positions taken from K/V
     // job: of its images; the i-th run of ids from IMG_TOKEN on is image i. Such ids name the content and are compared as tokens are. The prompt holds
     // the job until its rows are read; begin() refuses with -1 only for want of room. least: the images before this position may be absent, their K/V has to be reused.
@@ -164,6 +165,7 @@ public:
     // Host copies of idle conversations into free host memory, about so many pages; false: nothing left to do, or no memory for it
     bool save_some(int pages);
     int spill();                                              // complete host copies to the disk cache (QE_DISK_CACHE); returns files written
+    size_t disk_budget() const { return disk_budget_; }       // QE_DISK_CACHE_GB in bytes
     void disk_info(size_t& n, size_t& bytes) const;           // .bin files in the disk cache, and their bytes
     void squeeze(size_t limit, size_t bytes);                 // host memory: a new limit, and at least so many bytes back to the system if possible
     double share_memory();                                    // of the cards with other programs, about once a second: bytes given (below 0) or taken again
@@ -194,6 +196,8 @@ private:
     bool disk_write(Conv& c);                                 // one complete host copy to the disk cache; false: not complete, off, or no room
     void disk_restore();                                      // conversations from the disk cache into host memory, at start-up
     void disk_room(const std::filesystem::path& keep);        // the budget (QE_DISK_CACHE_GB): least recently used files go first, never `keep`
+    void disk_prune_generations(const std::filesystem::path& keep, const std::string& hash);  // other files of this ids hash, at another done
+    std::set<std::pair<uint64_t, int>> disk_written_;        // ids hash + done already on disk in this process
     std::string disk_dir_, disk_fp_;                          // QE_DISK_CACHE; the signature of the K/V format a file may be read under
     size_t disk_budget_ = 0;
     Reply& reply(int slot);
