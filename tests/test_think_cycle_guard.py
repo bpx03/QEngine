@@ -76,7 +76,7 @@ def rule_units(tok):
                 return len(g.hit), g.reps
         return None
     yes = [W * 8, "The file is the final version," + W * 8, " the" * 8, " foo bar" * 4, " alpha beta gamma" * 4,
-           "Wait" * 8]
+           "Wait" * 8, "`drozer`, " * 12, "2+" * 20]
     no = [W * 7, " the" * 7, "))))))))))))", "== == == == ==", "1111111111111111", "----------------",
           "%s%s%s%s%s%s", " X X X X X X X X", "哈哈 看看 哈哈哈哈", "\n\n\n\n\n\n\n\n", "    " * 8, " 1 2 1 2 1 2 1 2",
           "Step 1, step 2, step 3, step 4.", " a, b, a, b, a, b",
