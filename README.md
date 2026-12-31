@@ -425,6 +425,8 @@ without names, serial numbers or folders.
 - [Settings of single engines](docs/engine-settings.md): for tests and old setups
 - <a id="feature-matrix"></a>[Feature matrix](docs/features.md): support by model
 - [K/V cache](docs/kv-cache.md): its format on every model, and why some conversations can lie in RAM and others not
+- [K/V formats in numbers](docs/kv-speeds.md): exactness and speed of every K/V choice
+- [How-to guides](docs/howto/INDEX.md): focused guides for code changes
 - <a id="benchmarks"></a>[Benchmarks](docs/benchmarks.md): speed, quality and method
 - <a id="dflash2-block-drafter-27b-on-when-it-fits"></a>[DFlash2 drafter](docs/models/qwen3.8-27b.md#dflash2-block-drafter-27b-on-when-it-fits) for Qwen3.8-27B
 - [Bring your own model](docs/convert.md), [Checkpoint formats](docs/formats.md)

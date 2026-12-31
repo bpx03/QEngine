@@ -901,7 +901,8 @@ Server flags (the [common settings](advanced.md#common-settings) apply too; the 
 | `QE_MAX_SEQS` / `--max-active` | `8` | requests in service at once (time-sliced); more wait in the queue |
 | `--slice-passes` | `16` | decode passes of one request before the next one in service takes its turn |
 | `--prefill-chunk` | `10240` | a prompt is fed in chunks of this many tokens while other requests are in service (alone: in one call) |
-| `--prefill-turns` | `slices` | `slices`: every decoding request gets one slice between two prompt chunks; `time`: `--prefill-share` of the time |
+| `--prefill-turns` | `slices` | `slices`: every decoding request gets one slice between two prompt chunks; `time`: `--prefill-share` of the time; `rounds`: prompt first, then `--prompt-rounds` steps of all running replies between two chunks |
+| `--prompt-rounds` | `1` | with `--prefill-turns rounds`, the decoding steps of all running replies between two prompt chunks |
 | `--no-prefix-share` | off | off-switch: no shared system-prompt entries (also off with `--tier-reset`) |
 | `--serial` | off | off-switch: one request at a time to its end (also implied by `--tier-reset` and `--archive-gib 0`) |
 | `--tier-reset` | off | after each request the expert placement goes back to its post-load state (in the background): repeating a greedy request gives the same text; one request at a time, no prefix sharing |

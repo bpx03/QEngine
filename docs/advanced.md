@@ -394,6 +394,8 @@ attention](engine-settings.md#sparse-attention-for-long-prompts-opt-in).
 | `--prefill-share` | `0.5` | share of the GPU time running conversations keep while another prompt is prefilled (27B and Flash-Next on 3+ cards: the upper bound of the queue-aware split) |
 | `--prefill-share-min` | 27B and Mistral 5 Nano `0.10`, Muse Glimmer 1.5 on two and three cards `0.10`, Flash-Next `0.10` (TP mode on 3+ cards), else = `--prefill-share` | queue-aware split: the running conversations' floor share over the last 2 s, and the lower bound of their share by head count while a long prompt is prefilled; Flash-Next (shared prefill batches): while the prompts to prefill next are short, the running conversations get this share after every pass, and requests that arrive meanwhile join the next shared batch. Equal to `--prefill-share` = the fixed split of 1.3.6 and earlier (also Flash-Next on 2 cards and in mode B, not measured there) |
 | `--prefill-short` | `4096` | queue-aware split: a prompt with at most this many tokens to prefill counts as short (27B: its passes run back to back with one decode step between them, and it may start between the chunks of a longer one; Flash-Next: the fixed `--prefill-share-min` window after every pass) |
+| `--prefill-turns` | `auto` (the model profile: `time`; DeepSeek-V4.1-Flash `slices`) | how prompt chunks share the engine with decoding requests: `time` uses `--prefill-share`; `slices` gives each decoding request one `--slice-passes` slice between two prompt chunks; `rounds` reads the prompt first and gives all running replies `--prompt-rounds` steps between two chunks |
+| `--prompt-rounds` | `1` | with `--prefill-turns rounds`, the decoding steps of all running replies between two prompt chunks |
 | `--park` | 27B `1`; Flash-Next `1` on 3+ cards in `tp` mode; else `0` | when more requests are open than there are decode seats and the seats are full, a reply gets its first token from one of the `--park-reserve` seats kept for prompts and is then parked in host memory (its KV rows and recurrent state, plus the next step's drafts; it resumes bit-identical, greedy and sampled replies alike), resuming oldest first when a decode seat frees; `0`: such requests wait for a seat before their prefill, as in 1.3.6. Not for replies with structured output, logprobs, images or a tool-choice ban (27B: nor steering). Flash-Next: parked replies hold at most 3/4 of the host archive (`--idle-ram`); past that a reply waits for a seat as before |
 | `--park-reserve` | 27B `2`, Flash-Next `4` | seats kept for prompts while replies are parked (`--park`); Flash-Next's prompts on them share prefill passes |
 | `--prefill-aging` | `4000` | queue order: least prefill work first; every second of waiting counts as this many tokens |
@@ -873,7 +875,7 @@ docs/             start.md: the setup, question by question; advanced.md: common
 ```
 
 For code work start with [AGENTS.md](../AGENTS.md) (engines, build targets, layout rules); each engine and the server have
-their own `AGENTS.md`. What a pull request needs: [CONTRIBUTING.md](../CONTRIBUTING.md).
+their own `AGENTS.md`. What a pull request needs: [CONTRIBUTING.md](../CONTRIBUTING.md). Code-change guides: [howto/INDEX.md](howto/INDEX.md).
 
 The tests in `tests/` check invariants of the engines (cached, batched, speculative and archived paths reproduce a
 fresh computation; sampling keeps its distribution; kernels match torch). CPU-only examples:
