@@ -140,11 +140,10 @@ class CycleGuard:
                     self.hit, self.reps = cyc, c
                     return
         # Extended guard for punctuation/code/digit loops (e.g. `drozer`, `drozer`, ... or `2+2+2+2+`):
-        # requires >= 8 consecutive copies (>= 16 for p=1) and >= 24 total tokens, and at least one
-        # alphanumeric character so markdown rules, brackets, and whitespace never trigger.
+        # requires >= 8 consecutive copies and >= 24 total tokens (so p=1 needs 24, p=2 needs 12), and at
+        # least one alphanumeric character so markdown rules, brackets, and whitespace never trigger.
         for p in range(1, 9):
-            reps_need = 16 if p == 1 else 8
-            k = reps_need * p
+            k = 8 * p
             if k < 24:
                 k = ((24 + p - 1) // p) * p
             if n < k:
