@@ -94,6 +94,9 @@ def build_app(gen: Generator, args):
         dyn = {"slots_active": sd.get("active"), "slots_peak": sd.get("peak")} if sd else {}
         return {"model_alias": model_name, "total_slots": lim["max_num_seqs"], **dyn,
                 "default_generation_settings": {"n_ctx": lim["max_model_len"]},
+                # the template's reasoning_effort levels (llama.cpp's field name; probed at load: the
+                # template's own report of what it renders distinctly): pi-local-llm maps them 1:1
+                "chat_template_caps": {"reasoning_effort_levels": list(gen.effort_rules.levels)},
                 "modalities": {"vision": gen.vision is not None},
                 "metrics_port": args.metrics_port, **lim}   # live monitoring port (/api/stats), 0 = off
 
