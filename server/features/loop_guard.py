@@ -263,7 +263,9 @@ def last_reply_tokens(ids, im_start, assistant_ids, im_end, special_min, skip=()
 NOTE = ("[server note: your last {n} turns repeated earlier turns of this conversation ({k} different call(s) in a "
         "cycle) and every one got the same result as before. Repeating them will not change anything. Stop and "
         "think: re-read the outputs and check your own command or script for a bug, then change the approach (a "
-        "different command, tool or arguments), or tell the user what is blocking you.]")
+        "different command, tool or arguments), or tell the user what is blocking you. If all the work you were asked "
+        "for is done, or only the user can go on, end your turn now: a short text and no tool call. A command that "
+        "fails is no reason to end it.]")
 
 
 def add_note(messages, n, k=1):

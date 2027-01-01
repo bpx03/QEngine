@@ -386,6 +386,10 @@ def test_add_note():
     m = SYS + [call("x"), {"role": "tool", "content": [{"type": "image"}]}]
     out, ok = lg.add_note(m, 3, 1)
     assert ok and out[-1]["content"][0] == {"type": "image"} and "server note" in out[-1]["content"][1]["text"]
+    # it also lets the model stop when the work is done or only the user can go on, but not because a command fails
+    end = ("If all the work you were asked for is done, or only the user can go on, end your turn now: a short text and no tool "
+           "call. A command that fails is no reason to end it.]")
+    assert out[-1]["content"][1]["text"].endswith(end), out[-1]["content"][1]["text"][-200:]
     # no result to carry it
     assert lg.add_note(SYS + [call("x")], 3, 1) == (SYS + [call("x")], False)
     assert lg.add_note(SYS, 3, 1) == (SYS, False)
