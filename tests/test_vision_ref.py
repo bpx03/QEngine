@@ -1,5 +1,6 @@
 """Vision tower and preprocessing vs HF transformers (run with the reference venv):
   .venv-ref/bin/python tests/test_vision_ref.py <image> [model dir] [reference weights dir]
+QE_VISION_DEV=cpu: the encoder on host RAM (fp32, no pool warm-up) - the same gate with slow encodes
 Model: Qwen3.8-27B-INT4 (default) or Qwen3.8-Flash-Next-QE-INT4 (qwen4_exp: the HF tower gets the weights of the
 original checkpoint, default models/Qwen3.8-Flash-Next-W4A16-AutoRound, ours come from the converted dir)."""
 import os, sys

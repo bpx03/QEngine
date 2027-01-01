@@ -65,14 +65,15 @@ class VisionEncoder:
         # GEMM dtype: fp16 for Flash-Next (vs HF fp32 on test_screen.png: cos min 0.998 / mean 0.99998 / rel err 0.008,
         # bf16 0.88 / 0.9992 / 0.050 at the same speed; the largest GEMM output, MLP fc2, stays ~10.6K < 65504 on
         # screenshots, photos, flat / noise images up to 4 MPix; a non-finite output falls back to bf16), bf16 for
-        # the 27B (unchanged). QE_VISION_DTYPE=bf16|fp16 overrides.
-        dt_def = "fp16" if flashlike else "bf16"
-        dt = env_str("QE_VISION_DTYPE", dt_def).strip().lower()
-        if dt not in ("fp16", "bf16"):
-            print(f"[env] warning: QE_VISION_DTYPE={dt!r} is not fp16 or bf16, using the default", flush=True)
-            dt = dt_def
-        self.dt = {"fp16": torch.float16, "bf16": torch.bfloat16}[dt]
+        # the 27B (unchanged). QE_VISION_DTYPE=fp16|bf16|fp32 overrides.
         self.dev = torch.device(device)
+        # a CPU host has no fp16 / bf16 hardware on most desktop chips (no AVX512_BF16): fp32 AVX2 is the fast lane
+        dt_def = "fp16" if flashlike else ("fp32" if self.dev.type == "cpu" else "bf16")
+        dt = env_str("QE_VISION_DTYPE", dt_def).strip().lower()
+        if dt not in ("fp16", "bf16", "fp32"):
+            print(f"[env] warning: QE_VISION_DTYPE={dt!r} is not fp16, bf16 or fp32, using the default", flush=True)
+            dt = dt_def
+        self.dt = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}[dt]
         self.patch, self.merge, self.tps = v["patch_size"], v["spatial_merge_size"], v["temporal_patch_size"]
         self.dim, self.heads, self.depth = v["hidden_size"], v["num_heads"], v["depth"]
         self.side = int(v["num_position_embeddings"] ** 0.5)
@@ -146,12 +147,12 @@ class VisionEncoder:
         self.gate = contextlib.nullcontext
         self.cache_bytes, self.cache_limit = 0, env_int("QE_VISION_CACHE_MB", 2048) << 20
         # largest image once: PyTorch's pool then already holds the encoder's peak memory, so a
-        # KV cache planned afterwards (engine start) leaves room for it
-        if not self.ondemand:
+        # KV cache planned afterwards (engine start) leaves room for it. A CPU host has no pool to
+        # pre-heat, and the max-size encode takes minutes there - the first real image pays it once
+        if not self.ondemand and self.dev.type == "cuda":
             side = int(math.sqrt(self.max_pixels))
             self.encode(*self.preprocess(Image.new("RGB", (side, side))))
-            if self.dev.type == "cuda":
-                torch.cuda.synchronize(self.dev)
+            torch.cuda.synchronize(self.dev)
         else:  # [i71-vision-lend] one small encode before the engine plans: what torch keeps after its first encode (cuBLAS
             # handles, lazily loaded kernels, ~60 MB) is then part of the plan instead of taking that much of the experts
             # back from every later lend (host-backed for good, slower decode), and the first image is not slower
