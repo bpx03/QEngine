@@ -8,7 +8,7 @@ Back to the [README](../README.md).
 | Anthropic-compatible API | `http://127.0.0.1:8080` |
 | dashboard and metrics | `http://127.0.0.1:9393` |
 
-The server does not check API keys; clients that require one accept any value. On Windows the base URL is
+By default the server does not check API keys; clients that require one accept any value (to require a key, set [`QE_API_KEY`](advanced.md#common-settings)). On Windows the base URL is
 `http://127.0.0.1:9292/v1`, as shown on the "Connect other apps" page of the panel.
 
 Endpoints and request fields: [API](api.md#api).

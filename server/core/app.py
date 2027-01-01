@@ -14,6 +14,7 @@ import time
 from fastapi import FastAPI, Request
 import uvicorn
 
+from api_key import add_auth, api_key
 from core import routes_anthropic, routes_openai, start_file
 from core.args import Parser, parse_args, replica_layout
 from core.generator import Generator
@@ -31,6 +32,8 @@ def build_app(gen: Generator, args):
     app = FastAPI()
     model_name = args.served_name
     gen.steer = gen.engine.steer_info()  # activation steering vectors loaded by the engine (server/steering.py)
+
+    add_auth(app, log=not getattr(args, "uds", None))  # opt-in; a replica worker relies on the router's log
 
     @app.get("/")
     async def start(req: Request):
@@ -125,7 +128,7 @@ def start_log(args):
     import sys
     version, build = version_info(args.engine_lib or env_str("QE_LIB"))
     env = " ".join(f"{k}={v}" for k, v in sorted(os.environ.items())
-                   if k.startswith(("QE_", "FLASH_", "CUDA_VISIBLE", "CUDA_MODULE")))
+                   if k.startswith(("QE_", "FLASH_", "CUDA_VISIBLE", "CUDA_MODULE")) and k != "QE_API_KEY")
     header = (f"==== qengine server start: QEngine {version}, pid {os.getpid()}, build {build} ({os.path.realpath(ROOT)}), log {path}\n"
               f"argv: {' '.join(sys.argv)}\nenv: {env}")
     try:
@@ -225,6 +228,10 @@ def serve():
             import dsv4_app
             return dsv4_app.main(sys.argv[1:], version_info)   # (version + build for qetop's header: [dsv4-qetop])
     args = parse_args()
+    try:
+        api_key()
+    except ValueError as ex:
+        sys.exit(f"QEngine: {ex}")
     full = []
     if args.uds:  # [qwen4-replica] a worker ends with its router (no orphaned engine on a card)
         from core import replica

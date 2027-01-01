@@ -28,7 +28,7 @@ Per-model facts (library, defaults, switches): `model_profile.py`.
 | `formats/` | chat formats: `base.py` (the interface), `__init__.py` (registry), `qwen.py` (27B, Flash-Next, Qwen4), `glm.py`, `dsml.py` (DeepSeek), `harmony.py` (gpt-oss), `inkling.py`, `mistral.py`, `glimmer.py` with `glimmer_masks.py`, `template.py`, `tools.py`, `dates.py` |
 | `features/` | `think_budget`, `loop_guard`, `tool_choice`, `grammar`, `logit_bias`, `vision_input`, `vision`, `vision_{mistral*,deepseek}`, `vision_glimmer` (tower in the engine), `video`, `image_*`, `steering` |
 | `engine.py`, `qe_capi.h`, `engine_stats.py` | ctypes wrapper; the C API contract; statistics line |
-| `model_profile.py`, `qe_env.py` | per-model defaults and knob table; env helpers |
+| `model_profile.py`, `qe_env.py`, `api_key.py` | per-model defaults and knob table; env helpers; optional `QE_API_KEY` middleware shared by the main app, replica router and DSV4-legacy |
 | `dsv4_*.py` | DeepSeek GGUF detection, chat, engine wrapper (`dsv4_app.py`: older, `QE_DSV4_LEGACY=1`) |
 | `agents.py`, `content_markers.py`, `logtee.py` | agent threads; template markers in messages stay text; log, how it ended |
 | `assets.py`, `dflash_fetch.py`, `lsa_map.py` | 27B downloads: MTP head and draft ranking; DFlash2 drafter; LSA index map |
@@ -51,12 +51,12 @@ Common names: `QE_MAX_SEQS`, `QE_KV_ARCHIVE_GB`, `QE_KV_BITS`, `QE_COMM`, `QE_VI
 when set. `common_fit` lowers or drops what could cost the start (`common_seats`: the scheduler keeps it). A new engine: `COMMON`, `SEATS_MAX`, `WAYS`.
 
 `--help`, `docs/advanced.md`, `docs/api.md`. Env switches:
-`QE_LOGIT_BIAS_FILE` (default `logit_bias`), `QE_STOP_ROLLBACK`, `QE_SSE_KEEPALIVE`, `QE_NO_ROOM_S`, `QE_GEN_TURNS_TOKENS`, `QE_TURN_KEY_CANON`,
+`QE_API_KEY` (opt-in API key in `api_key.py`, checked on every API route except `GET /health`), `QE_LOGIT_BIAS_FILE` (default `logit_bias`), `QE_STOP_ROLLBACK`, `QE_SSE_KEEPALIVE`, `QE_NO_ROOM_S`, `QE_GEN_TURNS_TOKENS`, `QE_TURN_KEY_CANON`,
 `QE_PROMPT_KEEP`, `M5_MTP` (`--mtp-k`), `QE_PROMPT_THREAD`, `QE_GC_FREEZE` (0: off), `QE_READ_AHEAD` (0: off), `QE_SIDE_EFFORT` (Mistral 5, web pages; 0: off), `QE_EMPTY_RETRY`, `QE_DIAG_LOG`, `QE_DSV4_LEGACY`, `DSV4_NC` (2 to 4), `DSV4_VISION_DIR`, `DSV4_IMAGES` (set here), `QE_TOOL_GUIDE=0`, `QE_GL_DATE_MEMO=0`, `QE_GL_IMAGE_SKIP=0` (Glimmer), `GPTOSS_BG_REARM=0` / `INK_BG_REARM=0` / `GLIMMER_BG_REARM=0` (no host copy); profiling `QE_STEP_PROF`, `QE_REQ_PROF`, `QE_LOOP_PROF`. `M5_KV`, `M5_KV_RAM_TOKENS`, `QE_RESERVE_GB` (the engine's): pool warning, kept image weights. A profile may set `prefill_share_min`, `long_share`, `preempt_max`, `cutin_images`; flags win. Mistral 5: `QE_VISION_WAIT_S`, `QE_VISION_CARDS`, `QE_VISION_DTYPE`, `QE_VISION_KEEP_S`.
 
 ## Checks before a PR
 
-- No model (`tests/`): `test_toolcall_parse.py`, `test_parser_chunks.py`, `test_sched.py`,
+- No model (`tests/`): `test_api_key.py`, `test_toolcall_parse.py`, `test_parser_chunks.py`, `test_sched.py`,
   `test_turn_key.py`, `test_reply_ids.py`, `test_prompt_keep.py`, `test_read_ahead.py`, `test_side_effort.py`, `test_loop_guard.py`, `test_content_markers.py`, `test_bad_body.py`, `test_image_threads.py`, `test_logtee.py`, `test_common_options.py`, `test_capabilities.py`, `test_public_names.py`.
 - Mock engine (`QE_MOCK_MODEL`: tokenizer, template, config of a Flash-Next or 27B checkpoint):
   `test_server_mock.py`, `test_think_budget.py`, `test_tool_choice.py`, `test_logit_bias.py`,

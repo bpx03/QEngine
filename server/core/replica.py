@@ -58,6 +58,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
+from api_key import add_auth, auth_headers
 from core import start_file
 from core.options import shares
 from core.start_page import start_page
@@ -104,6 +105,7 @@ OWN = {"--replicas": True, "--devices": True, "--port": True, "--host": True, "-
 # any other long string (hex dumps, sequences, a base64 file sent as text) counts at its length
 DATA_STR = re.compile(r'"data:(?:image|video)/[^"]{64,}"|"data":"[A-Za-z0-9+/=]{512,}"')
 HOP = {"host", "content-length", "transfer-encoding", "connection", "keep-alive"}
+HOP_B = {h.encode() for h in HOP}
 # [i127-vision-oom] a request with an image part (OpenAI image_url / input_image, Anthropic image): routed only to replicas
 # whose vision encoder works (their /health "vision"), while at least one does
 IMAGE_PART = re.compile(rb'"type"\s*:\s*"(?:image_url|input_image|image|video_url|input_video|video)"')
@@ -833,7 +835,7 @@ class Router:
     async def read_limits(self, i):
         """[q4-mixrep] the worker's /v1/models limits (context, seats, KV pool): routing by prompt length and reports"""
         try:
-            m = (await self.clients[i].get("/v1/models", timeout=10.0)).json()["data"][0]
+            m = (await self.clients[i].get("/v1/models", headers=auth_headers(), timeout=10.0)).json()["data"][0]
         except Exception:
             return
         self.limits[i] = m
@@ -1318,6 +1320,7 @@ def build_router_app(rt: Router):
         task.cancel()
 
     app = FastAPI(lifespan=lifespan)
+    add_auth(app)
 
     @app.get("/health")
     async def health():
@@ -1351,7 +1354,7 @@ def build_router_app(rt: Router):
                 released = True
                 rt.load[r] -= 1
 
-        hdr = [(k, v) for k, v in req.headers.items() if k.lower() not in HOP]
+        hdr = [(k, v) for k, v in req.headers.raw if k.lower() not in HOP_B]
         url = path + (("?" + req.url.query) if req.url.query else "")
         send = asyncio.ensure_future(rt.clients[r].send(rt.clients[r].build_request(req.method, url, headers=hdr,
                                                                                      content=body), stream=True))
@@ -1481,7 +1484,7 @@ def build_router_app(rt: Router):
         outs = []
         for x in alive:
             try:
-                r = await rt.clients[x].get(path, timeout=10.0)
+                r = await rt.clients[x].get(path, headers=auth_headers(), timeout=10.0)
                 outs.append((x, r.json()))
             except Exception:
                 pass
