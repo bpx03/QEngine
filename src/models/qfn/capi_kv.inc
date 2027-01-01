@@ -259,6 +259,7 @@
     bool ensure_region(int s, int tokens, const std::vector<int>& protect = {}) {
         refresh_np();
         Slot& q = sl[s];
+        q.waits = false;
         if (tokens > np * period) return false;
         const int need = std::min(np, periods_for(tokens + reserve));
         if (q.cap >= need) return true;

@@ -371,6 +371,7 @@ struct Slot {
     // conversation's archive segments (held: a resident conversation is never evicted), its recurrent state, pending
     // rows, speculative state and lookup history stay in the slot's device storage (outside the pool)
     bool paused = false;
+    bool waits = false;       // its region is full and prompts being prefilled hold the room (FE::room_or_pause): no step until there is some, nothing else changes
     unsigned long long admit = 0, pause_t = 0;  // admission / pause order
     bool lk_stale = false;    // its lookup history on the devices is behind (batched steps ran)
     int bhist = -1;           // tokens of its batched-lookup history on the devices (-1: none / stale)

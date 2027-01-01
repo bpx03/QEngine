@@ -644,7 +644,7 @@ int qe_can_admit(void* p, int n) {
     if ((int)e->pfs.size() >= e->max_pf || n > e->ctx) return 0;
     int act = 0, used = 0;
     for (auto& q : e->sl)
-        if (q.active) { act++; used += q.paused ? e->floor_of(q) : q.cap; }
+        if (q.active) { act++; used += q.paused || q.waits ? std::max(q.cap, e->floor_of(q)) : q.cap; }  // (who waits for room comes before a new prompt)
     if (!e->batch_api) return act == 0;
     // a slot that is not generating, and room next to the generating ones (idle ones can be evicted)
     // the region a start gets (ensure_region): n + reserve, at most the whole pool. Uncapped, a prompt within
@@ -790,7 +790,7 @@ void qe_slot_info(void* p, int i, long long* out) {
     out[3] = q.active;
     out[4] = (long long)q.used;
     out[5] = q.conv ? q.conv->prio : 1;
-    out[6] = q.paused;
+    out[6] = q.paused || q.waits;  // (the server ends a reply without tokens that is neither)
 }
 // the known conversations, least recently used first (the order eviction and archive drops take them; /api/stats
 // "conversations"): per row id, tokens, slot (-1: archive only), seconds since the last use x 1000, LRU tick, generating
@@ -858,7 +858,7 @@ void qe_pool_counters(void* p, long long* out) {
     out[3] = e->n_pause;
     out[4] = e->n_resume;
     long long np2 = 0;
-    for (auto& q : e->sl) np2 += q.paused;
+    for (auto& q : e->sl) np2 += q.paused || q.waits;  // (while there is one the server asks qe_pause_for for nobody)
     out[5] = np2;
 }
 
