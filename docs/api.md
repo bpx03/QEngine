@@ -28,7 +28,8 @@ requests and the current state. With separate copies (`--split copies`), the rou
 `/v1/models` and `/props` report what a client needs to size its requests: `max_model_len` (prompt + reply tokens of
 one conversation), `max_num_seqs` (conversations served at once), `max_prompt_tokens`, `max_output_tokens` (`null`:
 no cap beyond the context), `kv_pool_tokens` and `kv_cache` (`vram` / `ram`); `/v1/models` adds `input_modalities`,
-`/props` adds `modalities.vision`, `total_slots` and `default_generation_settings.n_ctx`. With dynamic slots (Qwen4-35B-A3B,
+`/props` adds `modalities.vision`, `total_slots`, `default_generation_settings.n_ctx`, and, where the chat template
+maps thinking effort (Qwen3.8-27B), `chat_template_caps.reasoning_effort_levels` (the levels that render distinctly). With dynamic slots (Qwen4-35B-A3B,
 Flash-Next, since 2.1) `max_num_seqs` and `total_slots` are the max, and `/props` also reports `slots_active` (slots
 whose memory is claimed now: holding a conversation or ready for one, not the conversations generating) and
 `slots_peak` (its highest value since the start).
