@@ -31,6 +31,7 @@ struct Mock {
 inline Mock M;
 inline void (*TAKES)(int rows, int drafts) = nullptr;         // a step of so many rows, or a drafter's pass for so many conversations, takes its time (glimmer_fake_lib.cpp)
 inline bool LAZY = true;
+inline int CARD_KV_HEADS = 2;                                 // K/V heads of the mock's card: 2 like one card; 1 like a card of two or three (the images' room)
 inline int WINDOW_UNITS = Engine::SLAB_UNITS;                 // host units of a window: more than a slab has with GLIMMER_KV=16 (the mock writes into the first 118)
 inline u64 hstep(u64 h, int id) { return (mix64(h * 0x9E3779B97F4A7C15ull + (u64)id + 77) & ~0xffffull) | (id & 0xffff); }   // the last token in the low bits
 inline bool LOOP = false;                                     // a token follows from the one before it alone: the text soon repeats itself
@@ -190,6 +191,7 @@ void Engine::host_free(char* s) { free(s); }
 uint32_t* Engine::masks(int) { static std::vector<uint32_t> m(32 * 8 * (VOCAB / 32), ~0u); return m.data(); }
 void Engine::use() const {}
 int Engine::cards() const { return 1; }
+int Engine::kv_heads() const { return CARD_KV_HEADS; }
 int Engine::max_rows() const { return p->cfg.max_rows; }
 void Engine::sync() {}
 static void store(Engine::Impl* p, MSlot& s, int pos, u64 h) {

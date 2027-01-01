@@ -448,6 +448,24 @@ static void cases() {
       auto one = [&](int job, int n, int key) { const int a = v.begin(cat(image(key, n), text(key, 60)), 0, job); int r = 0; for (int k = 0; k < 50 && !r; k++) r = v.s.prefill(a, 4096); const bool g = r == 1 && v.s.first(a) >= 0; v.s.release(a); return g; };
       const bool small = one(5, 100, 1), large = one(6, 400, 2);
       res("a large image after a small one, whose block is in the way", small && large && !M.bad); }
+    // Two or three cards: a card with a pool holds one K/V head, so its pool page is half a global page and the largest image's block needs 2 * BLOCK
+    // of them. A pool where room for BLOCK pages leaves 186 free pages must not stop there: a block of 190 pages (above BLOCK) never fits, and the
+    // prompt waits until image_wait ends it
+    { LAZY = true; CARD_KV_HEADS = 1; Env v(4, 870, 2);
+      v.talk(text(1, 300), 0, 20);                            // the least recently used: 60 pages of the pool (rings and one page)
+      v.talk(text(2, 65000), 0, 20);                          // the next one: 186 pages
+      JOBS[21] = {{100}, 1, 1, false, 190};
+      v.s.image_wait = .2;
+      const auto p = cat(cat(text(3, 2048), image(21, 100)), text(4, 60));
+      const int a = v.begin(p, 0, 21);
+      const auto t0 = std::chrono::steady_clock::now();
+      int r = 0;
+      while (!r && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3)) { r = v.s.prefill(a, 4096); std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
+      const bool ok = r == 1 && v.s.first(a) >= 0;
+      v.s.release(a);
+      CARD_KV_HEADS = 2;
+      res("an image block above BLOCK pages on a card of one K/V head: room for 2 * BLOCK makes it fit", ok && !M.bad && JOBS[21].holds == 1,
+          std::to_string(r) + " after " + std::to_string(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count()) + " s, " + std::to_string(v.e.pages_free()) + " pool pages free"); }
     { LAZY = true; Env v(4, 6000, 2);
       JOBS[4] = {{100}, 2, 1, true};
       const int a = v.begin(cat(image(1, 100), text(2, 60)), 0, 4), b = v.begin(text(3, 500), 0);
