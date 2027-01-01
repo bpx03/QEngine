@@ -437,12 +437,17 @@ bool Sessions::image_rows(Reply& r, int& k) {
     return false;
 }
 void Sessions::image_slice(bool nap) {
-    constexpr int BLOCK = 180;                                // global pages: 392 MB, more than the largest image needs
+    constexpr int BLOCK = 180;                                // global pages of both K/V heads: 392 MB, more than the largest image needs
     // the replies keep some pages to grow into. In a pool so full that a prompt's images get none for 5 s they lend those too: who needs one then waits for the pass (step)
     bool starved = false;
     for (const auto& r : replies_) if (r && r->waits > 0) r->starved |= seconds() - std::max(r->waits, made_at_) > 5., starved |= r->starved;   // (it stays so: else a video gets a pass or two every 5 s)
     const int leave = starved ? promised(nullptr) : spared();
-    if (!e_.images_pages() && !e_.images_rests()) make_room(BLOCK + leave, nullptr);   // as far as possible: with less the batches are smaller
+    // the block lies on card 0 alone (vision_work.cuh) and has to fit its pool: a card of two or three holds one K/V head, so one of its pool's
+    // pages is half a global page, and the largest image's block needs 2 * BLOCK pages there (360: 392 MB on card 0). BLOCK pages alone (196 MB)
+    // leave images of ~1,600 tokens and more (190+ pages) unplanned: plan() never fits them, make_room is not asked again (pages_free is over
+    // the target), and the prompt waits until image_wait (180 s) ends it
+    const int room = 2 * BLOCK / std::max(1, e_.kv_heads());  // pool pages the block needs: 392 MB on card 0, in the units of pages_free()
+    if (!e_.images_pages() && !e_.images_rests()) make_room(room + leave, nullptr);   // as far as possible: with less the batches are smaller
     if (e_.pages_free() < leave) e_.images_pages_back();      // the replies have grown into them: between two passes, a smaller block
     // what is free beside the block it has. If nothing comes of it, that block may be too small: back with it, unless it is at work
     const bool more = e_.images_work(std::clamp(e_.pages_free() - leave, 0, 2 * BLOCK));

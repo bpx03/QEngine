@@ -94,6 +94,7 @@ public:
     ~Engine();
     void use() const;                                        // makes the engine's card the calling thread's: at the start of every call from outside
     int cards() const;                                       // it runs on
+    int kv_heads() const;                                    // K/V heads on the card that holds the images' block (0): 2 on one card, 1 on each of two or three cards
     bool alive() const;                                      // false: CUDA has a lasting error, nothing works any more
     // ---- K/V of a slot: global pages (512 positions of both K/V heads) and the window rings (last 4,096 positions). Positions [0, n) of a
     // slot have pages. A slot starts empty

@@ -529,6 +529,7 @@ template <class F> static void in_turn(Engine::Impl& e, F f) {
 namespace gl {
 void Engine::sync() { in_turn(*p, [&](Card& c) { GL_CK(cudaStreamSynchronize(c.s)); p->joined(c.s); }); p->team.rouse(); }
 int Engine::cards() const { return p->ng; }
+int Engine::kv_heads() const { return p->cards[0].nkv; }      // card 0 holds the images' block
 long long Engine::pool_positions() const {
     long long n = 1ll << 60;
     for (const Card& c : p->cards) if (c.rank < p->ng && c.nkv && c.pool.size()) n = std::min(n, (long long)c.pool.size() / c.nkv * PAGE_POS);
