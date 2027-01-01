@@ -255,12 +255,14 @@ With `--vision 1` (the Qwen models; the other models follow below):
 | variable | default | what it does |
 |---|---|---|
 | `QE_VISION_STREAM` | Qwen3.8-Flash-Next `1`, Qwen3.8-27B `0` | `1` keeps the encoder's block weights in pinned host RAM and copies them to the GPU during each encode; `0` keeps them on the GPU (same encode speed, ~0.77 GB more VRAM on that card, about 4 % lower Flash-Next agent throughput at 8 concurrent requests). |
-| `QE_VISION_DTYPE` | Flash-Next `fp16`, 27B `bf16` | Precision of the encoder's matrix products (`fp16` or `bf16`); on Flash-Next `bf16` is less accurate at the same speed. |
+| `QE_VISION_DTYPE` | Flash-Next `fp16`, 27B `bf16`, a CPU encoder `fp32` | Precision of the encoder's matrix products (`fp16`, `bf16` or `fp32`); on Flash-Next `bf16` is less accurate at the same speed. A CPU encoder defaults to `fp32`: most desktop chips have no fp16 / bf16 hardware. |
 | `QE_VISION_RES32` | Flash-Next `1`, 27B `0` | `1` keeps the encoder's residual stream in fp32. `0` only for comparison. |
 | `QE_VISION_CACHE_MB` | `2048` | Host-RAM cache of encoded images, so an image repeated in a conversation is encoded once. Raise it when conversations carry many distinct images. |
 | `QE_VISION_RETRY_S` | `60` | Seconds between retries of an encoder that failed on the GPU. A CUDA error or out-of-memory in the encoder first frees its memory, has the engine lend room and retries once (one `vision: encoder CUDA error` log line). Only if that fails too is the encoder marked unavailable: image requests get HTTP 503 while text is served as usual, `/health` says `degraded` with `vision: broken`, and the encoder is tried again at most this often. |
 
-`--vision-device` picks the GPU of the encoder (default: the last one; DeepSeek-V4.1-Flash: the first), `--max-image-pixels` the largest image
+`--vision-device` picks the card of the encoder (default: the last one; DeepSeek-V4.1-Flash: the first) or `cpu` - the encoder
+then runs entirely in host RAM: no vision VRAM at the cost of a slow encode (tens of seconds to a few minutes per large
+image), `--max-image-pixels` the largest image
 (default 4.2 MPix = 4,096 image tokens; larger images are downscaled). `--min-image-pixels` (Qwen models, since 2.7.1; default: the
 checkpoint's own minimum, 65,536) scales smaller images up to that area before they are encoded, for screenshots whose
 details are too small to be read: `--min-image-pixels 2359296` turns a 963 x 547 screenshot from 510 image tokens into
