@@ -125,6 +125,21 @@ check("the client's `write` is the same reply as the model's `write.write`: its 
 for other in ("ls.write", "write.ls", "x.write", "write.write.write"):
     r = run(marked(" to=write<|message|>" + CALL.replace('name="write"', f'name="{other}"')), tools=NEED)
     check(f"another name ({other}) stays unreadable", r[2] == EMPTY, r)
+ONCE = run(marked(" to=write<|message|>" + CALL), tools=NEED)
+for name, body in (("alone", CALL), ("and in the call", twice), ("with JSON", JSON)):
+    for step in (1, 7, 10**9):
+        r = run(marked(" to=write.write<|message|>" + body), step, tools=NEED)
+        check(f"the recipient written twice is that tool, {name}, pieces of {step}", r == (("", "", AS_JSON) if body is JSON else ONCE), r)
+r = run(marked(" to=write.write<|message|>I write the file now."), tools=NEED)
+check("the recipient written twice, unreadable: an empty call of that tool", r == ("", "", EMPTY), r)
+r = fmt.reply_content(marked(" to=self<|message|>r<|eom|><|start|>assistant to=write.write<|message|>" + twice + "<|eom|>"))
+check("the recipient written twice: its tokens are replayed for the client's `write`", r == same[1], r)
+for other in ("write.ls", "ls.write", "write.write.write", "writewrite", "write.Write", "other.other", "write.", ".write", "."):
+    r = run(marked(f" to={other}<|message|>" + CALL.replace('name="write"', f'name="{other}"')), tools=NEED)
+    check(f"another recipient ({other}) is not that tool", all(c["name"] == other for c in r[2]), r)
+DOUBLE = [*NEED, {"type": "function", "function": {"name": "write.write", "parameters": NEED[0]["function"]["parameters"]}}]
+r = run(marked(" to=write.write<|message|>" + twice), tools=DOUBLE)
+check("a tool of the request that has a doubled name keeps it", [c["name"] for c in r[2]] == ["write.write"], r)
 r = run(marked(" to=ls<|message|>text: " + EXAMPLE), tools=NEED)
 check("a tool without required arguments is never run on a guess", r[2] == [] and EXAMPLE in r[1], r)
 r = run(marked(" to=other<|message|>" + JSON), tools=NEED)

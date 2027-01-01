@@ -263,11 +263,18 @@ def read_call(body, props, ended):
     return {"name": name, "arguments": args}
 
 
+def _once(to, props, any_tool=False):
+    """The tool a message goes to: a recipient written twice (`to=Read.Read`) is that tool, unless the request has one of the doubled name"""
+    n = to[:len(to) // 2]
+    return n if n and to == f"{n}.{n}" and to not in props and (n in props or any_tool) else to
+
+
 def message_call(to, body, props, ended, any_tool=False):
     """The call of a message to `to`, None: none that can be read. A JSON object for the parameters has only one reading: taken when the model
     ended the message itself and the tool is one of the request (any_tool: the request is not known here).
     A message to one tool of the request that holds the call of another one is not that call: a file sent as it is, which begins with an example.
-    The recipient's own name written twice (`Bash.Bash`, 1 call of 183 in our agent runs) is that tool"""
+    The recipient's own name written twice (`Bash.Bash`, 1 call of 183 in our agent runs) is that tool, in the header too (_once)"""
+    to = _once(to, props, any_tool)
     m = _INVOKE.search(body)
     if m and (to in props or any_tool) and html.unescape(m.group(1)) == f"{to}.{to}" and m.group(1) not in props:
         body = body[:m.start(1)] + html.escape(to) + body[m.end(1):]
@@ -360,7 +367,7 @@ class GlimmerFormat(ChatFormat):
         props = _tool_props(tools)
 
         def one(m):
-            to, body = m.group(1), unmark(m.group(2))
+            to, body = _once(m.group(1), props), unmark(m.group(2))
             if message_call(to, body, props, True) is not None:
                 if _SECOND.search(body):   # (one message, one call: a second one behind it is text of the last value, as a quote would be)
                     diag("TOOL_CALL_SECOND", f"{to}: the message holds another call behind its first, taken as text of its last value")
