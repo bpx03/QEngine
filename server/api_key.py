@@ -1,6 +1,7 @@
 """Optional API key (QE_API_KEY), shared by the main app, the replica router and DSV4-legacy.
 
 Empty / whitespace-only QE_API_KEY = off: no middleware is registered, so the flag-off path is unchanged.
+GET /health stays public for liveness and readiness probes (e.g. llama-swap, containers, load balancers).
 """
 import hmac
 
@@ -57,10 +58,13 @@ class _ApiKeyMiddleware:
         self.want = want
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http" or _authorized(scope.get("headers") or (), self.want):
+        if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
         path = scope.get("path", "")
+        if (scope.get("method") == "GET" and path == "/health") or _authorized(scope.get("headers") or (), self.want):
+            await self.app(scope, receive, send)
+            return
         if path == "/v1/messages" or path.startswith("/v1/messages/"):
             body = {"type": "error", "error": {"type": "authentication_error", "message": "Invalid API key"}}
         else:
@@ -76,5 +80,6 @@ def add_auth(app, key=None, log=True):
         return ""
     app.add_middleware(_ApiKeyMiddleware, want=key.encode("utf-8"))
     if log:
-        print("[server] API key required (QE_API_KEY): Authorization: Bearer <key> or x-api-key", flush=True)
+        print("[server] API key required (QE_API_KEY): Authorization: Bearer <key> or x-api-key (GET /health public)",
+              flush=True)
     return key

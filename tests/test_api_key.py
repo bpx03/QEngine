@@ -51,9 +51,11 @@ class Gen:
 
 ARGS = types.SimpleNamespace(served_name="muse-glimmer-1.5", metrics_port=9393, metrics_host="127.0.0.1",
                              think=1, reasoning_effort=None, uds=None)
-ROUTES = [("/", None, 200), ("/health", None, 200), ("/v1/models", None, 200), ("/props", None, 200),
-          ("/v1/steering", None, 200), ("/v1/chat/completions", {}, 400),
-          ("/v1/messages", {}, 400), ("/v1/messages/count_tokens", {}, 400)]
+PUBLIC_ROUTES = [("/health", None, 200)]
+PROTECTED_ROUTES = [("/", None, 200), ("/v1/models", None, 200), ("/props", None, 200),
+                    ("/v1/steering", None, 200), ("/v1/chat/completions", {}, 400),
+                    ("/v1/messages", {}, 400), ("/v1/messages/count_tokens", {}, 400)]
+ROUTES = PUBLIC_ROUTES + PROTECTED_ROUTES
 
 
 def set_key(key):
@@ -161,9 +163,17 @@ def main():
             msg = str(ex)
             show("reject nul in explicit key (no leak)", "sec" not in msg and "ret" not in msg, msg)
 
-        # 4. Main app with QE_API_KEY set: reject missing/wrong key on every route, check shapes & WWW-Authenticate.
+        # 4. Main app with QE_API_KEY set: GET /health stays public; every other route requires a valid key.
         c = TestClient(make_app("s3cret"))
-        for path, body, _ in ROUTES:
+        for label, path, hdr in (("no key", "/health", {}),
+                                 ("query string", "/health?probe=1", {}),
+                                 ("wrong bearer", "/health", {"Authorization": "Bearer wrong"}),
+                                 ("wrong x-api-key", "/health", {"x-api-key": "wrong"})):
+            r = c.get(path, headers=hdr)
+            show(f"on, GET /health public ({label})", r.status_code == 200 and r.json().get("status") == "ok",
+                 f"{r.status_code} {r.text[:90]}")
+
+        for path, body, _ in PROTECTED_ROUTES:
             fn = c.get if body is None else c.post
             r = fn(path) if body is None else fn(path, json=body)
             is_ant = path == "/v1/messages" or path.startswith("/v1/messages/")
@@ -178,10 +188,18 @@ def main():
         show("on, /v1/messages_other -> OpenAI 401 shape",
              r.status_code == 401 and r.json().get("error", {}).get("code") == "invalid_api_key", r.text[:90])
 
-        # HEAD request without key -> 401.
-        r = c.head("/health")
-        show("on, HEAD /health without key -> 401",
-             r.status_code == 401 and r.headers.get("www-authenticate") == "Bearer", f"{r.status_code}")
+        # Non-GET methods on /health and similar paths are NOT exempted.
+        for method in ("HEAD", "POST", "OPTIONS"):
+            r = c.request(method, "/health")
+            show(f"on, {method} /health without key -> 401",
+                 r.status_code == 401 and r.headers.get("www-authenticate") == "Bearer", f"{r.status_code}")
+        for path in ("/health/", "/health/extra", "/healthz", "/health_other"):
+            r = c.get(path)
+            show(f"on, GET {path} without key -> 401",
+                 r.status_code == 401 and r.headers.get("www-authenticate") == "Bearer", f"{r.status_code}")
+        sent = raw_asgi(c.app, [], path="/health/../v1/models", method="GET")
+        code = next((m["status"] for m in sent if m["type"] == "http.response.start"), None)
+        show("on, raw GET /health/../v1/models without key -> 401", code == 401, f"{code}")
 
         # Wrong keys & bad schemes -> 401 with WWW-Authenticate: Bearer.
         for label, hdr in (("wrong bearer", {"Authorization": "Bearer wrong"}),
@@ -258,7 +276,7 @@ def main():
         show("start_log redacts key", bool(captured) and "s3cret" not in "\n".join(captured)
              and "QE_API_KEY=" not in "\n".join(captured))
 
-        # 9. DSV4-legacy app (server/dsv4_app.py): off and on.
+        # 9. DSV4-legacy app (server/dsv4_app.py): off and on (GET /health stays public).
         dsv4_stub = types.SimpleNamespace(a=types.SimpleNamespace(served_name="dsv4"),
                                           e=types.SimpleNamespace(max_ctx=32768))
         set_key(None)
@@ -266,7 +284,10 @@ def main():
         show("dsv4_app off: /health 200", dc_off.get("/health").status_code == 200)
         set_key("s3cret")
         dc_on = TestClient(dsv4_app.build_app(dsv4_stub))
-        show("dsv4_app on, no key: /health 401", dc_on.get("/health").status_code == 401)
+        show("dsv4_app on, no key: GET /health 200", dc_on.get("/health").status_code == 200)
+        show("dsv4_app on, wrong key: GET /health 200",
+             dc_on.get("/health", headers={"Authorization": "Bearer wrong"}).status_code == 200)
+        show("dsv4_app on, no key: POST /health 401", dc_on.post("/health").status_code == 401)
         show("dsv4_app on, no key: /v1/models 401", dc_on.get("/v1/models").status_code == 401)
         show("dsv4_app on, bearer: /health 200",
              dc_on.get("/health", headers={"Authorization": "Bearer s3cret"}).status_code == 200)
@@ -277,7 +298,14 @@ def main():
         worker_app = make_app("s3cret", uds="/tmp/r0.sock")
         rt = make_router(worker_app)
         rc = TestClient(build_router_app(rt))
-        for path, body, want in ROUTES + [("/replicas", None, 200)]:
+        show("router no key: GET /health 200", rc.get("/health").status_code == 200)
+        show("router wrong key: GET /health 200",
+             rc.get("/health", headers={"Authorization": "Bearer wrong"}).status_code == 200)
+        for method in ("HEAD", "POST", "OPTIONS"):
+            show(f"router no key: {method} /health 401 (never hits catch-all proxy)",
+                 rc.request(method, "/health").status_code == 401)
+        show("router no key: GET /health/ 401", rc.get("/health/").status_code == 401)
+        for path, body, want in PROTECTED_ROUTES + [("/replicas", None, 200)]:
             fn = rc.get if body is None else rc.post
             r_no = fn(path) if body is None else fn(path, json=body)
             r_ok = fn(path, headers=auth_headers()) if body is None else fn(path, json=body, headers=auth_headers())
@@ -286,16 +314,16 @@ def main():
         r_xapi = rc.post("/v1/messages", json={}, headers={"x-api-key": "s3cret"})
         show("router -> auth worker (x-api-key): /v1/messages", r_xapi.status_code == 400, f"{r_xapi.status_code}")
 
-        # Internal router calls (probe /health, read_limits /v1/models) carry key and fail without it.
+        # Internal router calls: /health probe works without auth; /v1/models requires key (read_limits carries it).
         async def check_internal():
-            no_auth = await rt.clients[0].get("/health")
-            ok_auth = await rt.clients[0].get("/health", headers=auth_headers())
+            h_no_auth = await rt.clients[0].get("/health")
+            m_no_auth = await rt.clients[0].get("/v1/models")
             await rt.read_limits(0)
-            return no_auth.status_code, ok_auth.status_code, rt.limits[0]
+            return h_no_auth.status_code, m_no_auth.status_code, rt.limits[0]
 
-        c_no, c_ok, lim = asyncio.run(check_internal())
-        show("worker rejects unauthenticated probe", c_no == 401, f"{c_no}")
-        show("worker accepts probe with auth_headers", c_ok == 200, f"{c_ok}")
+        ch_no, cm_no, lim = asyncio.run(check_internal())
+        show("worker GET /health probe works without auth", ch_no == 200, f"{ch_no}")
+        show("worker rejects unauthenticated /v1/models", cm_no == 401, f"{cm_no}")
         show("router read_limits populates limits with key",
              isinstance(lim, dict) and lim.get("id") == "muse-glimmer-1.5", repr(lim))
 
@@ -305,7 +333,7 @@ def main():
         r_app_u = build_router_app(rt_u)
 
         async def check_utf8_internal():
-            r_h = await rt_u.clients[0].get("/health", headers=auth_headers())
+            r_h = await rt_u.clients[0].get("/health")
             await rt_u.read_limits(0)
             return r_h.status_code, rt_u.limits[0]
 
@@ -320,7 +348,7 @@ def main():
         code = next((m["status"] for m in sent if m["type"] == "http.response.start"), None)
         show("non-ASCII router /v1/steering (proxy)", code == 200, f"{code}")
 
-        # Lifespan passes cleanly through pure ASGI middleware.
+        # Lifespan passes cleanly through pure ASGI middleware, and /health answers without a key.
         set_key("s3cret")
         started = []
         rt_life = make_router(worker_app)
@@ -332,7 +360,7 @@ def main():
         rt_life.supervise = fake_supervise
         with TestClient(build_router_app(rt_life)) as lc:
             show("router lifespan runs through ASGI middleware",
-                 bool(started) and lc.get("/health", headers=auth_headers()).status_code == 200)
+                 bool(started) and lc.get("/health").status_code == 200)
     finally:
         set_key(old)
 

@@ -51,7 +51,7 @@ Common names: `QE_MAX_SEQS`, `QE_KV_ARCHIVE_GB`, `QE_KV_BITS`, `QE_COMM`, `QE_VI
 when set. `common_fit` lowers or drops what could cost the start (`common_seats`: the scheduler keeps it). A new engine: `COMMON`, `SEATS_MAX`, `WAYS`.
 
 `--help`, `docs/advanced.md`, `docs/api.md`. Env switches:
-`QE_API_KEY` (opt-in API key in `api_key.py`, checked on every API route), `QE_LOGIT_BIAS_FILE` (default `logit_bias`), `QE_STOP_ROLLBACK`, `QE_SSE_KEEPALIVE`, `QE_NO_ROOM_S`, `QE_GEN_TURNS_TOKENS`, `QE_TURN_KEY_CANON`,
+`QE_API_KEY` (opt-in API key in `api_key.py`, checked on every API route except `GET /health`), `QE_LOGIT_BIAS_FILE` (default `logit_bias`), `QE_STOP_ROLLBACK`, `QE_SSE_KEEPALIVE`, `QE_NO_ROOM_S`, `QE_GEN_TURNS_TOKENS`, `QE_TURN_KEY_CANON`,
 `QE_PROMPT_KEEP`, `M5_MTP` (`--mtp-k`), `QE_PROMPT_THREAD`, `QE_GC_FREEZE` (0: off), `QE_READ_AHEAD` (0: off), `QE_SIDE_EFFORT` (Mistral 5, web pages; 0: off), `QE_EMPTY_RETRY`, `QE_DIAG_LOG`, `QE_DSV4_LEGACY`, `DSV4_NC` (2 to 4), `DSV4_VISION_DIR`, `DSV4_IMAGES` (set here), `QE_TOOL_GUIDE=0`, `QE_GL_DATE_MEMO=0`, `QE_GL_IMAGE_SKIP=0` (Glimmer), `GPTOSS_BG_REARM=0` / `INK_BG_REARM=0` / `GLIMMER_BG_REARM=0` (no host copy); profiling `QE_STEP_PROF`, `QE_REQ_PROF`, `QE_LOOP_PROF`. `M5_KV`, `M5_KV_RAM_TOKENS`, `QE_RESERVE_GB` (the engine's): pool warning, kept image weights. A profile may set `prefill_share_min`, `long_share`, `preempt_max`, `cutin_images`; flags win. Mistral 5: `QE_VISION_WAIT_S`, `QE_VISION_CARDS`, `QE_VISION_DTYPE`, `QE_VISION_KEEP_S`.
 
 ## Checks before a PR

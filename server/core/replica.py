@@ -772,7 +772,7 @@ class Router:
 
         async def probe(i):
             try:
-                r = await self.clients[i].get("/health", headers=auth_headers(), timeout=probe_s)
+                r = await self.clients[i].get("/health", timeout=probe_s)
                 if r.status_code != 200:
                     return False
                 try:
