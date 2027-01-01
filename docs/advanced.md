@@ -468,7 +468,7 @@ graphs keep the room); a fast-growing `budget_evictions` under steady traffic me
 | `QE_HANG_DIAG_S` | `30` | time the watchdog gives its diagnostics (stacks, `nvidia-smi`) before the exit |
 | `QE_HANG_PERSIST_S` | `3600` | watchdog limit while conversations are saved to `--disk-cache` |
 | `QE_HANG_PREFILL_TPS` | `250` | DeepSeek-V4.1-Flash: an engine call that may prefill gets `QE_HANG_S` plus its tokens at this rate before the watchdog acts (a 262K-token prompt: about 20 min) |
-| `QE_DISK_FLUSH_S` | `600` | Flash-Next `--disk-cache`: how long the exit waits for the files in the queue |
+| `QE_DISK_FLUSH_S` | `600` | Flash-Next `--disk-cache`: how long the exit waits for the files in the queue, and again for the conversations that found no room in the host archive before |
 | `QE_EXIT_HOOK_S` | `5` | on a fatal engine error, the time the server gets to send the open requests their error |
 | `QE_START_RETRY_S` | `60` | how long a start refused for lack of room waits for a running conversation to finish; then it ends with an error |
 | `QE_NO_ROOM_S` | `10` | how long a queued request that fits nowhere waits with nothing running (27B: the KV pool shrank because another process took VRAM); then it ends with an error, and the server keeps serving; `0` = no deadline |
@@ -563,7 +563,8 @@ writes wait in the queue; past that a conversation keeps its previous file and t
 save. The old file of a conversation is deleted only after its newer file is on the drive. The cost is disk wear: the whole conversation file is rewritten after every turn (several GB per turn for
 a long agent session), which is why it is off by default.
 
-Not covered: conversations that didn't fit the host archive are not written, a file is rewritten whole each time, and
+Not covered: in use, conversations that didn't fit the host archive are not written (when the server ends they are: it waits for
+the disk and names what it cannot save, e.g. a conversation larger than the whole archive), a file is rewritten whole each time, and
 one server per directory (a second one runs without the cache and says so).
 
 The limits of these writes are in [Settings of single engines](engine-settings.md#disk-cache-of-qwen4-35b-a3b-and-flash-next).
