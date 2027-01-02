@@ -50,7 +50,8 @@ static dim threadIdx, blockIdx, blockDim{256, 1}, gridDim;
 template <class T> T __ldg(const T* p) { return *p; }
 static float __uint_as_float(unsigned u) { float f; memcpy(&f, &u, 4); return f; }
 static float __bfloat162float(bf16 b) { return __uint_as_float((unsigned)b.v << 16); }
-static float rsqrtf(float x) { return 1.f / sqrtf(x); }
+static float host_rsqrtf(float x) { return 1.f / sqrtf(x); }
+#define rsqrtf host_rsqrtf  // (glibc 2.43 declares one of its own)
 constexpr int IDX_NH = 4, IDX_HD = 128, IDX_R = 4, IDX_TOPB = 512, IDX_K8S = qe_idx8::RECORD / 2;
 struct Plan { int rank = 0, ngpu = 2, period = 1024, own0 = 0, own = 512; };
 CODE
