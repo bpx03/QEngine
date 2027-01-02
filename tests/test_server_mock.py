@@ -109,6 +109,9 @@ def run(tier0):
                              else "vram"), m
     p = c.get("/props").json()
     assert p["total_slots"] == 1 and p["default_generation_settings"]["n_ctx"] == mt and p["max_num_seqs"] == 1, p
+    # the template's effort levels, probed at load (both mock models are qwen: low / medium / xhigh,
+    # anything else raises in the template): pi-local-llm maps them 1:1 into its thinkingLevelMap
+    assert p["chat_template_caps"] == {"reasoning_effort_levels": ["low", "medium", "xhigh"]}, p
     # [ready-line] the uniform line every server path prints once it listens (issue #99): the same numbers as /v1/models
     rl = app.ready_line_of(gen, args)
     assert rl == (f"[server] ready: model {name}, context {mt}, max seats 1, kv {m['kv_cache']}, "
