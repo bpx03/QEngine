@@ -14,7 +14,8 @@
 // Per score the chain of k_idx_score: k ascending, one fused multiply-add per value, heads summed in order.
 // grid (G, tiles of R rows), 256 threads. One sequence: rows t = R * blockIdx.y + r < m (kvb0: its region). Batched steps:
 // tile y = sequence y, rows srow[y] .. srow[y + 1] - 1 (at most R), positions rpos[t], region rbase[t]
-template <int R, int JB>
+// K8 (FLASH_IDX_BITS=8): INT8 keys, each value widened and scaled as it is read: the chain of k_idx_score<1>, bit for bit
+template <int R, int JB, int K8 = 0>
 __global__ void __launch_bounds__(256) k_idx_score_l(const bf16* __restrict__ ikb, const float* __restrict__ iq,
                                                      const int* __restrict__ pos0, Plan p, int lbmax, int m,
                                                      float* __restrict__ scores, const int* __restrict__ kvb0 = nullptr,
@@ -24,8 +25,9 @@ __global__ void __launch_bounds__(256) k_idx_score_l(const bf16* __restrict__ ik
     const int r0 = srow ? srow[blockIdx.y] : (int)blockIdx.y * R, tid = threadIdx.x;
     const int re = srow ? min(srow[blockIdx.y + 1], r0 + R) : min(m, r0 + R);  // the tile's rows: r0 .. re - 1
     if (r0 >= re) return;
-    if (rbase) ikb += (size_t)(rbase[r0] / IDX_R) * IDX_HD;
-    else if (kvb0) ikb += (size_t)(*kvb0 / IDX_R) * IDX_HD;
+    constexpr int KS = K8 ? IDX_K8S : IDX_HD;  // key stride (bf16 units)
+    if (rbase) ikb += (size_t)(rbase[r0] / IDX_R) * KS;
+    else if (kvb0) ikb += (size_t)(*kvb0 / IDX_R) * KS;
     const int p0 = rpos ? rpos[r0] : *pos0 + r0;                  // (a sequence's rows follow each other)
     const int nbgl = (p0 + re - r0) / IDX_R;                      // the tile's last row sees the most blocks
     const int nl = nbgl > IDX_TOPB ? min(lbmax, owned_upto(p, IDX_R * nbgl - 1) / IDX_R) : 0;
@@ -42,6 +44,68 @@ __global__ void __launch_bounds__(256) k_idx_score_l(const bf16* __restrict__ ik
         const int nbg = (p0 + r + 1) / IDX_R;
         nlb[r] = r0 + r < re && nbg > IDX_TOPB ? owned_upto(p, IDX_R * nbg - 1) / IDX_R : 0;
     }
+    if constexpr (K8 != 0) {
+        uint4 nx[JB][9];  // a key: 128 values, then its scale (attention_key8.h)
+        for (int b = lo + tid - 256 * JB; b < hi; b += 256 * JB) {  // (the first round only loads)
+            const bool run = b >= lo;
+            uint4 v[JB][9];
+#pragma unroll
+            for (int j = 0; j < JB; j++) {
+                const int bn = b + 256 * (JB + j);  // (past the range: any key of it, its sums are dropped)
+                const uint4* np = reinterpret_cast<const uint4*>(ikb + (size_t)(bn < hi ? bn : lo) * KS);
+#pragma unroll
+                for (int c = 0; c < 9; c++) { v[j][c] = nx[j][c]; nx[j][c] = __ldg(np + c); }
+            }
+            if (!run) continue;
+            float acc[R][IDX_NH][JB];
+#pragma unroll
+            for (int r = 0; r < R; r++)
+#pragma unroll
+                for (int h = 0; h < IDX_NH; h++)
+#pragma unroll
+                    for (int j = 0; j < JB; j++) acc[r][h][j] = 0.f;
+#pragma unroll
+            for (int c = 0; c < IDX_HD / 16; c++)
+#pragma unroll
+            for (int f = 0; f < 4; f++) {
+                float kk[JB][4];
+#pragma unroll
+                for (int j = 0; j < JB; j++) {
+                    const float ksc = __uint_as_float(v[j][8].x);
+                    const unsigned w = f == 0 ? v[j][c].x : f == 1 ? v[j][c].y : f == 2 ? v[j][c].z : v[j][c].w;
+#pragma unroll
+                    for (int e = 0; e < 4; e++) kk[j][e] = (float)((int)(w << (24 - 8 * e)) >> 24) * ksc;
+                }
+#pragma unroll
+                for (int r = 0; r < R; r++)
+#pragma unroll
+                    for (int h = 0; h < IDX_NH; h++) {
+                        const float4 q = *reinterpret_cast<const float4*>(qs + (r * IDX_NH + h) * IDX_HD + c * 16 + f * 4);
+#pragma unroll
+                        for (int j = 0; j < JB; j++) {
+                            float s = acc[r][h][j];
+                            s += q.x * kk[j][0];
+                            s += q.y * kk[j][1];
+                            s += q.z * kk[j][2];
+                            s += q.w * kk[j][3];
+                            acc[r][h][j] = s;
+                        }
+                    }
+            }
+#pragma unroll
+            for (int r = 0; r < R; r++)
+#pragma unroll
+                for (int j = 0; j < JB; j++) {
+                    const int lb = b + 256 * j;
+                    if (lb >= hi || lb >= nlb[r]) continue;
+                    float sc = 0.f;
+#pragma unroll
+                    for (int h = 0; h < IDX_NH; h++) sc += fmaxf(acc[r][h][j], 0.f);
+                    scores[(size_t)(r0 + r) * lbmax + lb] = sc * rsqrtf((float)IDX_HD);
+                }
+        }
+        return;
+    } else {
     uint4 nx[JB][8];
 #pragma unroll
     for (int j = 0; j < JB; j++) {
@@ -109,6 +173,7 @@ __global__ void __launch_bounds__(256) k_idx_score_l(const bf16* __restrict__ ik
                 for (int h = 0; h < IDX_NH; h++) sc += fmaxf(acc[r][h][j], 0.f);
                 scores[(size_t)(r0 + r) * lbmax + lb] = sc * rsqrtf((float)IDX_HD);
             }
+    }
     }
 }
 

@@ -788,6 +788,12 @@ int main(int argc, char** argv) {
         EXPECT(small_card_slots(small_need(4, 8192) + 0.01e9, 8192) == 4);  // a small context leaves room for slots
         // [small-fix] KV in host RAM: the pool's indexer keys past the context (704 B per token in Qwen4)
         EXPECT(kv_ram_idx_tok() == 704.0);
+        {  // FLASH_IDX_BITS=8: INT8 key records, 36 B per token and layer; the plans follow (then back to bf16)
+            const double tl = ModelBytes().kv_tok_layer;
+            idx_key_bytes() = 36.0;
+            EXPECT(kv_ram_idx_tok() == 396.0 && ModelBytes().kv_tok_layer == tl - 28.0);
+            idx_key_bytes() = 64.0;
+        }
         EXPECT(small_need(1, 65536, 1000448) > small_need(1, 65536) + 0.65e9 && small_need(1, 65536, 1000448) < small_need(1, 65536) + 0.66e9);
         EXPECT(small_kv_pool(4, 40960, 1000448) == 163840 && small_kv_pool(1, 65536, 1000448) == 65536 && small_kv_pool(4, 40960, 100000) == 100000);
         {  // [q4-two-small-r1] two cards in plain TP2: the smaller card below 14 GiB (2 x 8 / 2 x 12), the fit with n = 2

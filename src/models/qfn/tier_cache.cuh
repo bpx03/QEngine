@@ -475,7 +475,7 @@ void Worker::ec_init() {
         }
         // KV streaming: the indexer keys cover the whole (host-sized) pool; the tail above the contexts' blocks holds
         // expert-cache slots too (taken back as the contexts grow, like the K / V tails)
-        const size_t iasz = (size_t)(rows_ / IDX_R) * IDX_HD * 2;
+        const size_t iasz = (size_t)(rows_ / IDX_R) * idx_kb();
         if (kvs_)
             for (Layer* L : kvl) {
                 if (!L->full || !L->ikb) continue;
@@ -1077,7 +1077,7 @@ void Worker::ec_tick(int ctx_end, int kind, bool adm) {
         // KV in RAM: the block cache in use for these rows, as the tick below sets it, so the calibration times the
         // decode step serving runs (before, Pe stayed 0: every KV read from host rows; ec_freeze review 1)
         if (kvs_) kvs_set_pe((int)(std::min<long long>((long long)kvs_P_ * IDX_R, (r + IDX_R - 1) / IDX_R * IDX_R) / IDX_R));
-        const size_t kb = (size_t)r * NKV * kv_hb(), ib = (size_t)((r + IDX_R - 1) / IDX_R) * IDX_HD * 2;
+        const size_t kb = (size_t)r * NKV * kv_hb(), ib = (size_t)((r + IDX_R - 1) / IDX_R) * idx_kb();
         bool ch = false;
         for (auto& sl : ec_slots_)
             if (!sl.bt && sl.ss < 0 && !sl.fz && sl.ci >= 0 && sl.off < (sl.ik ? ib : kb)) {
@@ -1148,7 +1148,7 @@ void Worker::ec_tick(int ctx_end, int kind, bool adm) {
     long long rws = std::min<long long>(kvs_ ? rows_ : srows_, (c + p_.period - 1) / p_.period * p_.own + margin);
     size_t ibound = 0;
     if (kvs_) {  // streaming: the block cache grows with the contexts up to its P blocks, the expert cache keeps the rest
-        ibound = (size_t)((rws + IDX_R - 1) / IDX_R) * IDX_HD * 2;  // indexer keys of every row in use (by pool row: all regions)
+        ibound = (size_t)((rws + IDX_R - 1) / IDX_R) * idx_kb();  // indexer keys of every row in use (by pool row: all regions)
         // the block cache (fully associative) only needs entries for the active contexts (kv_act_): an idle region's
         // blocks need none
         if (kv_act_ >= 0) {
@@ -1899,7 +1899,7 @@ void Worker::dump_ikb(const char* path, int nb) {
     CUDA_CHECK(cudaStreamSynchronize(st_));
     nb = std::min(nb, rows_ / IDX_R);
     FILE* f = fopen(path, "wb");
-    std::vector<bf16> h((size_t)nb * IDX_HD);
+    std::vector<bf16> h((size_t)nb * idx_ks());  // (FLASH_IDX_BITS=8: the INT8 records as stored)
     for (int l = 0; l <= LAYERS; l++) {
         const Layer& L = l < LAYERS ? L_[l] : mtp_;
         if (!L.ikb) continue;

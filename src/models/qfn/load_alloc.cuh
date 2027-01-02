@@ -293,7 +293,7 @@ void Worker::alloc_state() {
         for (int k = 0; k < (NE + 1) * NGRP; k++) ng += p_.gcard[k] == p_.rank;
         const double exp_b = (double)ng * ec_defer_l_.size() * GRP_BYTES + (double)ec_defer_l_.size() * (2 << 20);
         const double resv = (env_double("FLASH_KV_AUTO_RESERVE_MB", flash_pp::pool_reserve_mb(p_.ngpu)) + load_margin().total_mb) * 1048576.0;
-        const double per = (kv_ram_tok_bytes() + (double)KV_LAYERS * IDX_HD * 2 / IDX_R) * p_.own;  // bytes per period
+        const double per = (kv_ram_tok_bytes() + (double)KV_LAYERS * idx_kb() / IDX_R) * p_.own;  // bytes per period
         const double avail = ((double)free_bytes() - exp_b - resv) * card_share_;
         int pa = (int)std::min(avail / per, (double)(1 << 20) / p_.period * 8);
         // [win-d3-pool] no peer access (Windows / WDDM keeps ~1 GB more per card): the pool comes out ~0.9 GB smaller than
@@ -358,7 +358,7 @@ void Worker::alloc_state() {
         if (p_.rank == 0)
             plog_add(plog, "[flash] KV in RAM: %.2fM tokens = ~%.1f GB pinned (all conversations together), max %d per conversation; "
                     "VRAM: %.0f MB indexer keys + %.0f MB block cache per card\n",
-                    pc / 1e6, pc * kv_ram_tok_bytes() / 1e9, max_ctx_, pc * (double)KV_LAYERS * IDX_HD * 2 / IDX_R * p_.own / p_.period / 1e6,
+                    pc / 1e6, pc * kv_ram_tok_bytes() / 1e9, max_ctx_, pc * (double)KV_LAYERS * idx_kb() / IDX_R * p_.own / p_.period / 1e6,
                     kvs_P_ * IDX_R * kv_ram_tok_bytes() / 1e6);
         if (pc > 2000000000LL / p_.own * p_.period / 4) pc = 2000000000LL / p_.own * p_.period / 4;  // int rows / blocks
         rows_ = (int)((pc + p_.period - 1) / p_.period) * p_.own;
@@ -823,7 +823,12 @@ void Worker::alloc_state() {
     CUDA_CHECK(cudaFuncSetAttribute(k_idx_score_t<>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)IS_SMEM));
     CUDA_CHECK(cudaFuncSetAttribute(k_idx_score_t<8>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)IS_SMEM));  // [e-idxtile]
     CUDA_CHECK(cudaFuncSetAttribute(k_idx_score_t<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)IS_SMEM));
-    CUDA_CHECK(cudaFuncSetAttribute(k_idx_score_mma, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)IT_SMEM));
+    // the INT8-key forms of the three tile kernels (FLASH_IDX_BITS=8)
+    CUDA_CHECK(cudaFuncSetAttribute(k_idx_score_t<IS_ROWS, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)IS_SMEM));
+    CUDA_CHECK(cudaFuncSetAttribute(k_idx_score_t<8, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)IS_SMEM));
+    CUDA_CHECK(cudaFuncSetAttribute(k_idx_score_t<4, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)IS_SMEM));
+    CUDA_CHECK(cudaFuncSetAttribute(k_idx_score_mma<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)IT_SMEM));
+    CUDA_CHECK(cudaFuncSetAttribute(k_idx_score_mma<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)IT_SMEM8));  // + the keys' scales
     if (env_int("FLASH_IDX_TC_DEC", 0) != 0) {  // [q4-idx-tc-dec] (as step_layer.cuh idx_tc_dec) decode tensor-core
         // scores: the fixed grid = the resident blocks of this card (the live keys are split over it on the device, so
         // one graph serves every context length)
@@ -1222,7 +1227,7 @@ void Worker::alloc_state() {
         fprintf(stderr, "[flash] GPU%d KV in RAM: pool %d rows (%lld positions, %.2f GB host%s), block cache %d x 4 rows per layer (%.0f MB), indexer keys %.0f MB\n",
                 dev_, rows_, (long long)rows_ / p_.own * p_.period, (double)rows_ * kv_ram_tok_bytes() / 1e9,
                 kvh_lazy_ ? ", pinned as used" : ", pinned at start", kvs_P_,
-                kvs_P_ * IDX_R * kv_ram_tok_bytes() / 1e6, (double)KV_LAYERS * rows_ / IDX_R * IDX_HD * 2 / 1e6);
+                kvs_P_ * IDX_R * kv_ram_tok_bytes() / 1e6, (double)KV_LAYERS * rows_ / IDX_R * idx_kb() / 1e6);
     }
 }
 

@@ -1081,6 +1081,21 @@ bool kv_ram_mode() {
     if (env_set("FLASH_KV_STREAM")) return env_int("FLASH_KV_STREAM", kKvRamDefault) != 0;
     return kKvRamDefault;
 }
+// FLASH_IDX_BITS (engine.h idx_key8): the format is logged once and the planner's bytes of a pooled key per token
+// and layer follow it (exchange_pp_plan.h idx_key_bytes), before any plan sizes a pool or a context
+void idx_key_setup() {
+    static const bool once = [] {
+        const int b = env_int("FLASH_IDX_BITS", 16);
+        if (b != 8 && b != 16) fprintf(stderr, "[flash] FLASH_IDX_BITS=%d: expected 8 or 16, the indexer keys stay bf16\n", b);
+        if (idx_key8()) {
+            flash_pp::idx_key_bytes() = (double)qe_idx8::RECORD / IDX_R;
+            fprintf(stderr, "[flash] FLASH_IDX_BITS=8: indexer keys INT8 with one scale per key (%d instead of %d B per block of %d "
+                    "positions and layer)\n", qe_idx8::RECORD, IDX_HD * 2, IDX_R);
+        }
+        return true;
+    }();
+    (void)once;
+}
 // FLASH_KV_BITS=4: the 4-bit K / V cache ([qfn-kv4-real], opt-in; 8 or unset: FP8; Qwen4 too, [q4-kv4]). Only the default
 // attention kernels read it (k_qsa_attn_tc2 dense prefill, k_qsa_dec decode / verify / prefill rows, k_qsa_pfsel; the
 // Qwen4-only prefill-row kernels k_qsa_rowt / k_qsa_rowp are FP8-only, so Qwen4 prefill rows take k_qsa_dec: 110K prompt
@@ -1150,7 +1165,7 @@ void Worker::alloc_full(Layer& L) {
         lend_own_.push_back({(uintptr_t)L.vc, 0});
         L.ks = (float*)dalloc((size_t)kvs_P_ * IDX_R * NKV * 4 * kv_sf());
         L.vs = (float*)dalloc((size_t)kvs_P_ * IDX_R * NKV * 4 * kv_sf());
-        L.ikb = (bf16*)dalloc((size_t)(rows_ / IDX_R) * IDX_HD * 2);
+        L.ikb = (bf16*)dalloc((size_t)(rows_ / IDX_R) * idx_kb());
         lend_own_.push_back({(uintptr_t)L.ikb, 0});
         L.ik_tail = (float*)dalloc(IDX_TAIL * IDX_HD * 4);
         KvPool& k = L.kvp;
@@ -1230,7 +1245,7 @@ void Worker::alloc_full(Layer& L) {
     }
     L.ks = (float*)dalloc((size_t)rows_ * NKV * 4 * kv_sf());
     L.vs = (float*)dalloc((size_t)rows_ * NKV * 4 * kv_sf());
-    L.ikb = (bf16*)dalloc((size_t)(rows_ / IDX_R) * IDX_HD * 2);
+    L.ikb = (bf16*)dalloc((size_t)(rows_ / IDX_R) * idx_kb());
     L.ik_tail = (float*)dalloc(IDX_TAIL * IDX_HD * 4);
 }
 

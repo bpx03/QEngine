@@ -74,7 +74,7 @@ void Worker::kv_pieces_at(int base, int t0, int t1, std::vector<Piece>& out) {
         out.push_back({(char*)vc + (rb + r0) * row, (size_t)(r1 - r0) * row});
         out.push_back({(char*)(ks + (rb + r0) * srow), (size_t)(r1 - r0) * srow * 4});
         out.push_back({(char*)(vs + (rb + r0) * srow), (size_t)(r1 - r0) * srow * 4});
-        out.push_back({(char*)(k.ikb + (rb / IDX_R + b0) * IDX_HD), (size_t)(b1 - b0) * IDX_HD * 2});
+        out.push_back({(char*)(k.ikb + (rb / IDX_R + b0) * idx_ks()), (size_t)(b1 - b0) * idx_kb()});
     }
 }
 
@@ -924,7 +924,7 @@ void Worker::kv_move(int from, int to, int ntok) {
             CUDA_CHECK(cudaMemcpyAsync(k.ks + (tb + r) * sr, k.ks + (fb + r) * sr, (size_t)n * sr * 4, cudaMemcpyDeviceToDevice, st_));
             CUDA_CHECK(cudaMemcpyAsync(k.vs + (tb + r) * sr, k.vs + (fb + r) * sr, (size_t)n * sr * 4, cudaMemcpyDeviceToDevice, st_));
             }
-            CUDA_CHECK(cudaMemcpyAsync(k.ikb + (tb / IDX_R + b0) * IDX_HD, k.ikb + (fb / IDX_R + b0) * IDX_HD, (size_t)(b1 - b0) * IDX_HD * 2,
+            CUDA_CHECK(cudaMemcpyAsync(k.ikb + (tb / IDX_R + b0) * idx_ks(), k.ikb + (fb / IDX_R + b0) * idx_ks(), (size_t)(b1 - b0) * idx_kb(),
                                        cudaMemcpyDeviceToDevice, st_));
         }
     }

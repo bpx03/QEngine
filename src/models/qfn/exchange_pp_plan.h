@@ -69,6 +69,9 @@ inline bool is_qsa(int li) { return li % kQsaEvery == kQsaEvery - 1; }
 // bytes of one QSA layer's K / V + scales per token: 1,040 (FP8) or 576 (4-bit, FLASH_KV_BITS=4); the engine sets it
 // when it resolves the KV format (engine.cu kv4_mode), before any plan (the unit tests keep FP8)
 inline double& kv_layer_bytes() { static double b = 1040.0; return b; }
+// bytes of one QSA layer's pooled indexer key per token: 64 (bf16, 256 B per block of 4) or 36 (FLASH_IDX_BITS=8: INT8
+// records of 144 B); the engine sets it with the key format (load_weights.cuh idx_key_setup), before any plan
+inline double& idx_key_bytes() { static double b = 64.0; return b; }
 // [q35-nf4 L3] the checkpoint is A-NF4 (layer 0 carries mlp.experts.nf4_levels; [q35-kf] or kf_levels, same bytes): the shared expert as 4 INT8 records of
 // 798,720 B per layer instead of 4 INT4 groups, PLE key / value INT8; set by the callers once the files are open
 // ([q35-nf4-lite]: NF4 shared expert in slots + INT4 PLE = A's bytes, false)
@@ -99,7 +102,7 @@ struct ModelBytes {
     double draft_head = 0.134e9;
     double mtp_dense = 0.05e9;
     double mtp_experts = 1028.0 * ckpt_grp_bytes();  // ([q35-int6] stored as INT6 codes in an INT6 checkpoint)
-    double kv_tok_layer = kv_layer_bytes() + 64.0;
+    double kv_tok_layer = kv_layer_bytes() + idx_key_bytes();
     double dn_state_layer = 32.0 * 128 * 128 * 4 + 3.0 * (2 * 16 * 128 + 32 * 128) * 4;
     double row_buf = 72.0 * 1024 * 2048 / 2560;
     double ctx_overhead = 0.9e9;
@@ -114,7 +117,7 @@ struct ModelBytes {
     double draft_head = 0.168e9;              // balanced draft head (65,536 rows)
     double mtp_dense = 0.07e9;                // MTP block: its QSA layer, fc_embedding / fc_hidden, HC, router
     double mtp_experts = 1.300e9;             // its expert groups
-    double kv_tok_layer = kv_layer_bytes() + 64.0;  // one QSA layer, one token: K / V + scales (1,040 B fp8, 576 B 4-bit) + pooled indexer key
+    double kv_tok_layer = kv_layer_bytes() + idx_key_bytes();  // one QSA layer, one token: K / V + scales (1,040 B fp8, 576 B 4-bit) + pooled indexer key
     double dn_state_layer = 48.0 * 128 * 128 * 4 + 3.0 * (2 * 16 * 128 + 48 * 128) * 4;  // DeltaNet S + conv history, one sequence
     double row_buf = 72.0 * 1024;             // prefill batch buffers per row (R, HC sums, x / xh, part, y, router, n-gram rows, MoE slots)
     double ctx_overhead = 0.9e9;              // CUDA context, cuBLAS / graph workspaces, small tables per card
@@ -637,7 +640,7 @@ inline double tp_fixed_need(int n, int S, long long c, bool s16 = false) {
 // included); QFN: tp_fixed_need itself (it is QFN's fit).
 inline double tp_fixed_real(int n, int S, long long c) {
 #ifdef QE_Q35
-    return 3.9e9 + 2.2e9 / n + (S - 1) * 0.117e9 / n + 1.1 * (kLayers / kQsaEvery) * (kv_layer_bytes() + 64.0) * (double)c / n + 0.5e9;
+    return 3.9e9 + 2.2e9 / n + (S - 1) * 0.117e9 / n + 1.1 * (kLayers / kQsaEvery) * (kv_layer_bytes() + idx_key_bytes()) * (double)c / n + 0.5e9;
 #else
     return tp_fixed_need(n, S, c);
 #endif
@@ -798,9 +801,9 @@ inline double small_os_margin() {
 // (n: the TP ranks, one per card; [q4-two-small-r1] n = 2 plans each card's share, tp_fixed_real's 2-card calibration)
 inline double small_fixed(int S, long long c, int n = 1) { return tp_fixed_real(n, S, c) + small_os_margin(); }
 // [small-fix] FLASH_KV=ram: the KV pool's indexer keys stay in VRAM, 64 B per token and KV layer (IDX_HD 128 x 2 B / IDX_R
-// 4; KV layers = the QSA layers + MTP: Qwen4 11 -> 704 B). The device K / V arrays of one conversation's context (block
+// 4; KV layers = the QSA layers + MTP: Qwen4 11 -> 704 B; FLASH_IDX_BITS=8: 36 B, 396 B, idx_key_bytes). The device K / V arrays of one conversation's context (block
 // cache + expert-cache tail) are the KV term of tp_fixed_real, as in VRAM mode; the pool's keys past that context are extra
-inline constexpr double kv_ram_idx_tok() { return (kLayers / kQsaEvery + 1) * 64.0; }
+inline double kv_ram_idx_tok() { return (kLayers / kQsaEvery + 1) * idx_key_bytes(); }
 // the small-mode plan of S slots at context c; kv_pool > 0 (KV in host RAM): that pool's keys beyond c on top
 // ([q4-two-small-r2] n cards: each card's share, 1 / n: a TP rank owns `own` = period / n rows of every period, so its
 // pool rows and their indexer keys are the pool's 1 / n (Worker::alloc_state: rows_ = ceil(pool / period) x own); the

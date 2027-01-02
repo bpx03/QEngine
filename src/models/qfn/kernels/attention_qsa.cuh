@@ -273,15 +273,31 @@ __global__ void k_qsa_prep(const float* __restrict__ proj, int ld, const bf16* _
         if (d == 0) (isk ? ks : vs)[row * NKV + kvh] = sc;
     }
 }
+// thread d of the 128 stores its value kr of the pooled key at kp: bf16, or (K8, FLASH_IDX_BITS=8) INT8 with the
+// key's scale behind the 128 values (attention_key8.h). Every thread of the block must call it (a block reduction)
+template <int K8>
+__device__ __forceinline__ void idx_key_put(bf16* kp, int d, float kr, float* red) {
+    if (!K8) {
+        kp[d] = __float2bfloat16(kr);
+        return;
+    }
+    const float sc = qe_idx8::scale_of(block_max<IDX_HD>(fabsf(kr), red));
+    reinterpret_cast<signed char*>(kp)[d] = (signed char)qe_idx8::quant(kr, sc);
+    if (d == 0) *reinterpret_cast<uint4*>(reinterpret_cast<char*>(kp) + qe_idx8::SCALE_OFF) = make_uint4(__float_as_uint(sc), 0u, 0u, 0u);
+}
+// a key record's scale (K8)
+__device__ __forceinline__ float idx_key_scale(const bf16* kp) { return *reinterpret_cast<const float*>(reinterpret_cast<const char*>(kp) + qe_idx8::SCALE_OFF); }
 // indexer: q heads (layernorm 1 + w, RoPE at pos), raw key into the tail ring; a completed block of 4 is pooled
 // (mean, layernorm, RoPE at the block start) and stored by its owner. Rows in order: one block, 128 threads.
+template <int K8 = 0>
 __global__ void k_idx_prep(const float* __restrict__ ip, int ld, const bf16* __restrict__ qn, const bf16* __restrict__ kn,
                            const int* __restrict__ pos0, float* __restrict__ iq, float* __restrict__ tail,
                            bf16* __restrict__ ikb, Plan p, int m, MmPos mm, const int* __restrict__ kvb0 = nullptr) { QE_IDLE_PROBE_SITE;
     __shared__ float red[32];
     __shared__ float xs[IDX_HD];
     const int d = threadIdx.x;
-    if (kvb0) ikb += (size_t)(*kvb0 / IDX_R) * IDX_HD;  // slot region (rows)
+    constexpr int KS = K8 ? IDX_K8S : IDX_HD;  // key stride (bf16 units)
+    if (kvb0) ikb += (size_t)(*kvb0 / IDX_R) * KS;  // slot region (rows)
     auto norm_rope = [&](float x, const bf16* w, int pos) {
         const float ss = block_sum<128>(x * x, red);
         x = x * rsqrtf(ss / IDX_HD + EPS) * (1.f + __bfloat162float(w[d]));
@@ -309,7 +325,7 @@ __global__ void k_idx_prep(const float* __restrict__ ip, int ld, const bf16* __r
             const float pooled = __bfloat162float(__float2bfloat16(s * 0.25f));
             const float kr = norm_rope(pooled, kn, pos - 3);
             const int row = own_row(p, pos - 3);
-            if (row >= 0) ikb[(size_t)(row >> 2) * IDX_HD + d] = __float2bfloat16(kr);
+            if (row >= 0) idx_key_put<K8>(ikb + (size_t)(row >> 2) * KS, d, kr, red);
         }
         __syncthreads();
     }
@@ -317,6 +333,7 @@ __global__ void k_idx_prep(const float* __restrict__ ip, int ld, const bf16* __r
 // Row-parallel k_idx_prep for prefill chunks: grid m, block t does the q heads of row t and, when pos_t closes a
 // block of 4, its pooled key (raw keys of earlier rows from ip or, before the chunk, from tail). The tail update
 // (last raw keys of the chunk) is k_idx_tail, launched after.
+template <int K8 = 0>
 __global__ void k_idx_prep_rows(const float* __restrict__ ip, int ld, const bf16* __restrict__ qn, const bf16* __restrict__ kn,
                                 const int* __restrict__ pos0, float* __restrict__ iq, const float* __restrict__ tail,
                                 bf16* __restrict__ ikb, Plan p, MmPos mm, const int* __restrict__ kvb0 = nullptr) { QE_IDLE_PROBE_SITE;
@@ -324,7 +341,8 @@ __global__ void k_idx_prep_rows(const float* __restrict__ ip, int ld, const bf16
     __shared__ float xs[IDX_HD];
     const int d = threadIdx.x, t = blockIdx.x;
     const int pos = *pos0 + t;
-    if (kvb0) ikb += (size_t)(*kvb0 / IDX_R) * IDX_HD;  // slot region (rows)
+    constexpr int KS = K8 ? IDX_K8S : IDX_HD;  // key stride (bf16 units)
+    if (kvb0) ikb += (size_t)(*kvb0 / IDX_R) * KS;  // slot region (rows)
     auto norm_rope = [&](float x, const bf16* w, int ps) {
         const float ss = block_sum<128>(x * x, red);
         x = x * rsqrtf(ss / IDX_HD + EPS) * (1.f + __bfloat162float(w[d]));
@@ -350,7 +368,7 @@ __global__ void k_idx_prep_rows(const float* __restrict__ ip, int ld, const bf16
         const float pooled = __bfloat162float(__float2bfloat16(s * 0.25f));
         const float kr = norm_rope(pooled, kn, pos - 3);
         const int row = own_row(p, pos - 3);
-        if (row >= 0) ikb[(size_t)(row >> 2) * IDX_HD + d] = __float2bfloat16(kr);
+        if (row >= 0) idx_key_put<K8>(ikb + (size_t)(row >> 2) * KS, d, kr, red);
     }
 }
 __global__ void k_idx_tail(const float* __restrict__ ip, int ld, const int* __restrict__ pos0, float* __restrict__ tail, int m) { QE_IDLE_PROBE_SITE;

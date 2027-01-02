@@ -412,6 +412,8 @@
         // the 4-bit format's version (rotation sign hash, groups of 32, half-offset levels, clip set, nibble order): FP8 and
         // 4-bit files never match (the FP8 string is unchanged)
         if (kv4_mode()) fp << "|kvfmt kv4.1 h2654435761 g32 l16h c1-.9-.8-.7 nlo";
+        // the INT8 indexer keys' format (values, scale rule, record bytes): files of the two key formats never match
+        if (idx_key8()) fp << "|ikfmt i8.1 s127 r" << qe_idx8::RECORD;
         char y[48];
         snprintf(y, sizeof y, "|yarn %.17g", yarn_factor());
         fp << y;

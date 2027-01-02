@@ -486,10 +486,10 @@ void Worker::qsa_kv(Layer& L, int m) {
                                                    nqp, qh0, mm_, nullptr, rbcur_, nullptr, kvmap(L), QllSend());
     KCHK("k_qsa_prep (kv only)");
     if (m > 8) {
-        k_idx_prep_rows<<<m, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, curpos_, gates_, L.ik_tail, L.ikb, p_, mm_, rbcur_);
+        (idx_key8() ? k_idx_prep_rows<1> : k_idx_prep_rows<0>)<<<m, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, curpos_, gates_, L.ik_tail, L.ikb, p_, mm_, rbcur_);
         k_idx_tail<<<1, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, curpos_, L.ik_tail, m);
     } else
-        k_idx_prep<<<1, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, curpos_, gates_, L.ik_tail, L.ikb, p_, m, mm_, rbcur_);
+        (idx_key8() ? k_idx_prep<1> : k_idx_prep<0>)<<<1, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, curpos_, gates_, L.ik_tail, L.ikb, p_, m, mm_, rbcur_);
     KCHK("k_idx_prep (kv only)");
 }
 
@@ -552,19 +552,23 @@ void Worker::idx_live_init() {
     }
     CUDA_CHECK(smem_raise(dev_, k_idx_sel1c, IC_SMEM));
 }
+template <int K8>
+static auto idx_score_l_form(int R, int JB) {
+    return JB == 2 ? (R <= 3 ? k_idx_score_l<3, 2, K8> : k_idx_score_l<4, 2, K8>)
+                   : R == 1 ? k_idx_score_l<1, 1, K8> : R == 2 ? k_idx_score_l<2, 1, K8> : R == 3 ? k_idx_score_l<3, 1, K8> : k_idx_score_l<4, 1, K8>;
+}
 bool Worker::idx_score_live(const bf16* ikb, const float* iq, const int* pos0, int m, int lbmax, const int* kvb0) {
     if (!idx_live_ || m < 1 || m > DECM) return false;
     // one block an SM; more than one tile of rows: two keys a thread (kernel bench, 150K and 410K tokens, 3 and 8 rows)
-    const int nt = (m + 3) / 4, R = nt > 1 && (m + nt - 1) / nt < 3 ? 3 : (m + nt - 1) / nt, g = std::max(1, idx_nsm_ / nt);
-    (nt > 1 ? (R <= 3 ? k_idx_score_l<3, 2> : k_idx_score_l<4, 2>)
-            : R == 1 ? k_idx_score_l<1, 1> : R == 2 ? k_idx_score_l<2, 1> : R == 3 ? k_idx_score_l<3, 1> : k_idx_score_l<4, 1>)
+    const int nt = (m + 3) / 4, R = nt > 1 && (m + nt - 1) / nt < 3 ? 3 : (m + nt - 1) / nt, g = std::max(1, idx_nsm_ / nt), JB = nt > 1 ? 2 : 1;
+    (idx_key8() ? idx_score_l_form<1>(R, JB) : idx_score_l_form<0>(R, JB))
         <<<dim3(g, nt), 256, 0, st_>>>(ikb, iq, pos0, p_, lbmax, m, iscore_, kvb0, nullptr, nullptr, nullptr);
     return true;
 }
 bool Worker::idx_score_live_b(const bf16* ikb, const float* iq, const int* rp, const int* rb, const int* srow, int m, int nsg, int lbmax) {
     if (!idx_live_ || (bragged_ && m != nsg) || nsg < 1 || m % nsg || m / nsg > 4) return false;  // (graphs of ragged steps: the rows per sequence change)
     const int R = m / nsg, g = std::max(1, idx_nsm_ / nsg);
-    (R == 1 ? k_idx_score_l<1, 1> : R == 2 ? k_idx_score_l<2, 1> : R == 3 ? k_idx_score_l<3, 1> : k_idx_score_l<4, 1>)
+    (idx_key8() ? idx_score_l_form<1>(R, 1) : idx_score_l_form<0>(R, 1))
         <<<dim3(g, nsg), 256, 0, st_>>>(ikb, iq, nullptr, p_, lbmax, m, iscore_, nullptr, rp, rb, srow);
     return true;
 }
@@ -609,7 +613,7 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
         CUDA_CHECK(cudaEventRecord(pfe0_, st_));
         CUDA_CHECK(cudaStreamWaitEvent(pfs_, pfe0_, 0));
         gemv_w16_rows(L.idx, x_, H, proj2_, (IDX_NH + 1) * IDX_HD, m, ist);
-        k_idx_prep<<<1, IDX_HD, 0, ist>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, curpos_, gates_, L.ik_tail, L.ikb, p_, m, mm_, rbcur_);
+        (idx_key8() ? k_idx_prep<1> : k_idx_prep<0>)<<<1, IDX_HD, 0, ist>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, curpos_, gates_, L.ik_tail, L.ikb, p_, m, mm_, rbcur_);
         CUDA_CHECK(cudaEventRecord(pfe1_, pfs_));
     }
     bool ijoined = !ip;
@@ -643,10 +647,10 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
     }
     if (ip) {
     } else if (m > 8) {
-        k_idx_prep_rows<<<m, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, curpos_, gates_, L.ik_tail, L.ikb, p_, mm_, rbcur_);
+        (idx_key8() ? k_idx_prep_rows<1> : k_idx_prep_rows<0>)<<<m, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, curpos_, gates_, L.ik_tail, L.ikb, p_, mm_, rbcur_);
         k_idx_tail<<<1, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, curpos_, L.ik_tail, m);
     } else
-        k_idx_prep<<<1, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, curpos_, gates_, L.ik_tail, L.ikb, p_, m, mm_, rbcur_);
+        (idx_key8() ? k_idx_prep<1> : k_idx_prep<0>)<<<1, IDX_HD, 0, st_>>>(proj2_, (IDX_NH + 1) * IDX_HD, L.iq_norm, L.ik_norm, curpos_, gates_, L.ik_tail, L.ikb, p_, m, mm_, rbcur_);
     KCHK("k_idx_prep");
     if (m > DECM) k_possub<<<1, 32, 0, st_>>>(possub_, curpos_, (m + DECM - 1) / DECM);
     // [xp2p-ignore] FLASH_XP2P=0 (an old internal A/B switch, never supported) took an unmaintained exchange path that
@@ -764,18 +768,20 @@ void Worker::qsa(Layer& L, int li, int pos, int m) {
                 // M2). FLASH_IDX_TC=0: master's fp32 path; FLASH_IDX_TILE=0 turns off both the tile and the tensor-core
                 // kernels (FLASH_IDX_TC / FLASH_IDX_TC_DEC then no-op)
                 static const bool itc = env_int("FLASH_IDX_TC", 1);
+                const bool k8 = idx_key8();  // INT8 keys: the same kernels' K8 forms
                 if (ist && !pf_ && !idx_tc_dec() && idx_score_live(L.ikb, iq, pp, mr, lbmax, rbcur_)) {  // [q4-idx-exact]
-                } else if (ist && !pf_ && mr <= 8 && idx_tc_dec())  // [q4-idx-tc-dec] decode rows: the live keys over the resident blocks
+                // (k_idx_score_tcb reads bf16 keys only: INT8 keys take k_idx_score_mma<1> below, the same arithmetic)
+                } else if (ist && !pf_ && mr <= 8 && idx_tc_dec() && !k8)  // [q4-idx-tc-dec] decode rows: the live keys over the resident blocks
                     (mr <= 4 ? k_idx_score_tcb<1> : k_idx_score_tcb<2>)<<<idx_tcb_g_[mr > 4], IT_DNW * 32, k_idx_tcb_smem(mr <= 4 ? 1 : 2), st_>>>(
                         L.ikb, iq, pp, p_, lbmax, mr, iscore_, rbcur_);
                 else if (ist && (pf_ ? itc : idx_tc_dec()))  // (and more than 8 decode rows under FLASH_IDX_TC_DEC)
-                    k_idx_score_mma<<<dim3((lbmax + IT_BLK - 1) / IT_BLK, (mr + IT_ROWS - 1) / IT_ROWS), 256, IT_SMEM, st_>>>(L.ikb, iq, pp, p_, lbmax, mr, iscore_, rbcur_);
+                    (k8 ? k_idx_score_mma<1> : k_idx_score_mma<0>)<<<dim3((lbmax + IT_BLK - 1) / IT_BLK, (mr + IT_ROWS - 1) / IT_ROWS), 256, k8 ? IT_SMEM8 : IT_SMEM, st_>>>(L.ikb, iq, pp, p_, lbmax, mr, iscore_, rbcur_);
                 else if (ist && mr > 8)  // rows x blocks tiles: keys read once per 16 rows
-                    k_idx_score_t<<<dim3((lbmax + IS_BLK - 1) / IS_BLK, (mr + IS_ROWS - 1) / IS_ROWS), 256, IS_SMEM, st_>>>(L.ikb, iq, pp, p_, lbmax, mr, iscore_, rbcur_);
+                    (k8 ? k_idx_score_t<IS_ROWS, 1> : k_idx_score_t<IS_ROWS, 0>)<<<dim3((lbmax + IS_BLK - 1) / IS_BLK, (mr + IS_ROWS - 1) / IS_ROWS), 256, IS_SMEM, st_>>>(L.ikb, iq, pp, p_, lbmax, mr, iscore_, rbcur_);
                 else if (ist && mr >= 2 && idx_tile_dec())  // [e-idxtile] decode rows: tiles of 4 / 8 rows, keys read once
-                    (mr <= 4 ? k_idx_score_t<4> : k_idx_score_t<8>)<<<dim3((lbmax + IS_BLK - 1) / IS_BLK, 1), 256, IS_SMEM, st_>>>(L.ikb, iq, pp, p_, lbmax, mr, iscore_, rbcur_);
+                    (mr <= 4 ? (k8 ? k_idx_score_t<4, 1> : k_idx_score_t<4, 0>) : (k8 ? k_idx_score_t<8, 1> : k_idx_score_t<8, 0>))<<<dim3((lbmax + IS_BLK - 1) / IS_BLK, 1), 256, IS_SMEM, st_>>>(L.ikb, iq, pp, p_, lbmax, mr, iscore_, rbcur_);
                 else
-                k_idx_score<<<dim3((lbmax + 255) / 256, mr), 256, 0, st_>>>(L.ikb, iq, pp, p_, lbmax, iscore_, nullptr, rbcur_);
+                (k8 ? k_idx_score<1> : k_idx_score<0>)<<<dim3((lbmax + 255) / 256, mr), 256, 0, st_>>>(L.ikb, iq, pp, p_, lbmax, iscore_, nullptr, rbcur_);
                 KCHK("k_idx_score");
                 // [q4pf-idxsel1] one rank, prefill rows: local top + selection in one kernel (bit-identical);
                 // FLASH_IDX_SEL1=0 off (default on in the Qwen4 build)

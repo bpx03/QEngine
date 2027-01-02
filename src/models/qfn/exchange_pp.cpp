@@ -1415,7 +1415,7 @@ void PpXfer::kv(int t0, int t1, bool mtp, int dir, int only) {
             what_ = "vc"; arr((char*)b.vc, (const char*)a.vc, (size_t)NKV * kv_hb(), 1);
             what_ = "ks"; arr((char*)b.ks, (const char*)a.ks, (size_t)NKV * 4 * kv_sf(), 1);
             what_ = "vs"; arr((char*)b.vs, (const char*)a.vs, (size_t)NKV * 4 * kv_sf(), 1);
-            what_ = "ikb"; arr((char*)b.ikb, (const char*)a.ikb, (size_t)IDX_HD * 2, IDX_R);
+            what_ = "ikb"; arr((char*)b.ikb, (const char*)a.ikb, idx_kb(), IDX_R);
         }
     }
 }
