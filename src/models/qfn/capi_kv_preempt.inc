@@ -70,9 +70,14 @@
     bool paused_forever(const Slot& q) const { return q.paused && (long long)q.hist.size() + MAXP + 2 > (long long)np * period; }
     // room for slot s's next step (tokens positions); when the active sequences do not all fit, the most recently admitted
     // one pauses, every conversation alike (user decision 2026-11-12: no prio order; never a prompt being prefilled). False: s has no
-    // room (paused itself: q.paused, else it is alone and does not fit the pool)
+    // room (paused itself: q.paused; prompts being prefilled hold it: q.waits; else it is alone and does not fit the pool)
     bool room_or_pause(int s, int tokens, const std::vector<int>& protect) {
         if (ensure_region(s, tokens, protect)) return true;
+        const auto held = [&] {  // prompts being prefilled (never paused) hold the room: it goes on in what is left of its reserve, then it waits
+            if (pfs.empty() || tokens > std::min(ctx, np * period)) return false;
+            if (tokens + MAXP <= sl[s].cap * period) return true;  // (MAXP: the draft layer's chain writes past the rows of the step)
+            return !(sl[s].waits = true);
+        };
         while (true) {
             int v = -1, others = 0;
             for (int j = 0; j < (int)sl.size(); j++) {
@@ -81,7 +86,7 @@
                 if (j != s) others++;
                 if (v < 0 || qe_pool::pauses_first(x.admit, sl[v].admit)) v = j;
             }
-            if (others == 0 || v < 0 || !pause_slot(v)) return false;
+            if (others == 0 || v < 0 || !pause_slot(v)) return held();
             if (v == s) return false;
             if (ensure_region(s, tokens, protect)) return true;
         }

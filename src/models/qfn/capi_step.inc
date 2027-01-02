@@ -120,6 +120,7 @@ int qe_spec_step(void* p, int* out) {
     CpHostHold cp_hold(e, -1, "a step");  // [win-d3-excl]
     e->pp_idle_polls = 0;
     if (e->bin) e->drain();  // [qfn-bdec4-ahead] a batched step launched ahead: dropped before a single step
+    e->S().waits = false;  // (asked anew in each step)
     if (e->S().fault) return 0;
     // idle conversations out of VRAM for the expert cache on the single-sequence path too (club-3090 #1928: after a
     // soak, c=1 decode at 8 slots ran with 2,158 of 9,022 cache slots, -21 %; only the batched step reclaimed)
@@ -909,6 +910,7 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
         if (q.remain > 0) l = std::min(l, q.remain - 1);
         return l;
     };
+    for (int i = 0; i < n; i++) e->sl.at(slots[i]).waits = false;  // (asked anew in each step)
     for (int i = 0; i < n; i++)  // grammar-constrained slots step alone (their masks / drafts are per step)
         if (e->sl.at(slots[i]).con && e->sl[slots[i]].pending >= 0 && !conb(e->sl[slots[i]])) {
             if (e->sl[slots[i]].paused) { cnt[i] = 0; continue; }  // waits like any paused slot (resume_paused below)
@@ -953,9 +955,7 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
         if (r0 > kb + 1 && !e->fits_now(slots[i], hn + r0 + 1)) q.blk = 0;
         const int need = hn + (q.blk || !q.fz.empty() ? r0 : kb + 1) + 1;
         if (need > e->ctx || !e->room_or_pause(slots[i], need, std::vector<int>(slots, slots + n))) {
-            if (q.paused) continue;  // paused for a sequence worth more: no tokens until it resumes
-            // the room is held by prompts being prefilled (never paused): wait for them (no tokens yet)
-            if (!e->pfs.empty() && hn + kb + 2 <= e->ctx && hn + kb + 2 <= e->np * e->period) continue;  // fits the pool alone (ensure_region caps the reserve)
+            if (q.paused || q.waits) continue;  // paused for a sequence worth more, or its room is on the way: no tokens until then
             out[i * 64] = EOS;  // no room even alone (longer than the pool / the context): the sequence ends
             cnt[i] = 1;
             continue;
@@ -964,7 +964,7 @@ void qe_step_batch(void* p, const int* slots, int n, int* out, int* cnt) {
     std::vector<int> rows;
     for (int i = 0; i < n; i++) {  // (a later slot may have paused an earlier one)
         Slot& q = e->sl.at(slots[i]);
-        if ((q.con && !conb(q)) || q.pending < 0 || q.paused || cnt[i]) continue;
+        if ((q.con && !conb(q)) || q.pending < 0 || q.paused || q.waits || cnt[i]) continue;
         run.push_back(slots[i]);
         int lim;
         rows.push_back(brows(e, q, kb, lim, n));
@@ -1203,6 +1203,7 @@ void qe_release(void* p, int slot) {
     q.idle_ms = FE::now_ms();
     if (e->W[0]->kv_stream()) e->update_top();  // KV in RAM: its block-cache entries back to the expert cache
     q.remain = -1;
+    q.waits = false;
     q.want_drafts = false;
     q.ppb_out.clear();
     q.fz.clear(), q.fi = 0;  // [forced-batch]

@@ -293,6 +293,13 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/glm_drafts_off_test.py AND NOT WIN32
     add_custom_target(glm_drafts_off)   # (nothing to build: every ctest name is a target)
   endif()
 endif()
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/qfn_step_room_test.py AND NOT WIN32)
+  find_package(Python3 COMPONENTS Interpreter)
+  if(Python3_FOUND)
+    add_test(NAME qfn_step_room COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/qfn_step_room_test.py --cxx ${CMAKE_CXX_COMPILER})
+    add_custom_target(qfn_step_room)   # (nothing to build: every ctest name is a target)
+  endif()
+endif()
 # the prompt products of Muse Glimmer, the kernel's own source as fibers on the CPU, with a race check (tests/cuda_host): g++ on x86-64 only
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/glimmer_chunk_host.cpp AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64" AND NOT WIN32)
   find_package(Threads REQUIRED)
