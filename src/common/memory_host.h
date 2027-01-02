@@ -231,6 +231,20 @@ inline size_t headroom(bool fresh = false) {
     return a > m ? a - m : 0;
 }
 
+// FLASH_KV_RAM_HEADROOM: the share of the headroom (MemAvailable - margin, read when the pool is sized) the KV pool in
+// host RAM may take, 0.05 to 1 (default 0.75). The rest is left for what is pinned after the pool (the archive, the
+// pinned prefixes) and for the page cache. A quarter of the free memory is far more than those need on a host with
+// much RAM: 1 lets FLASH_KV_RAM_TOKENS stand as the host-RAM plan fits it (memory_budget.h)
+inline double pool_share_of(double v) { return std::clamp(v, 0.05, 1.0); }
+inline double pool_share() {
+    static const double s = pool_share_of(env_double("FLASH_KV_RAM_HEADROOM", 0.75));
+    return s;
+}
+// bytes the pool may take: `share` of the headroom that pins in flight (`untouched`) have not claimed
+inline double pool_cap(size_t headroom_bytes, size_t untouched, double share) {
+    return headroom_bytes > untouched ? share * (double)(headroom_bytes - untouched) : 0.0;
+}
+
 // bytes the host is below the margin (the archive should give back)
 inline size_t deficit(bool fresh = false) {
     const size_t a = available(fresh), m = margin();

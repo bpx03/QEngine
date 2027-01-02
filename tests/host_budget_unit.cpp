@@ -169,9 +169,24 @@ static void arch_host() {
             }
 }
 
+// the last guard of the KV pool in host RAM: FLASH_KV_RAM_HEADROOM of the headroom the pins in flight have not claimed
+static void pool_cap_share() {
+    using qe_hostmem::pool_cap;
+    using qe_hostmem::pool_share_of;
+    EXPECT(pool_share_of(0.75) == 0.75 && pool_share_of(0.9) == 0.9 && pool_share_of(1.0) == 1.0);
+    EXPECT(pool_share_of(1.5) == 1.0 && pool_share_of(0.0) == 0.05 && pool_share_of(-1.0) == 0.05);  // out of range: the nearest end
+    EXPECT(pool_cap((size_t)100e9, 0, 0.75) == 75e9);
+    EXPECT(pool_cap((size_t)100e9, (size_t)20e9, 0.75) == 60e9);
+    EXPECT(pool_cap((size_t)100e9, (size_t)20e9, 1.0) == 80e9);  // 1: all of it
+    EXPECT(pool_cap((size_t)10e9, (size_t)20e9, 1.0) == 0.0);    // more claimed than free: nothing, not a wrap
+    // a 1 TB host with 960 GB above the margin: the default leaves 240 GB out of the pool, 1 leaves none
+    EXPECT(pool_cap((size_t)960e9, 0, 0.75) == 720e9 && pool_cap((size_t)960e9, 0, 1.0) == 960e9);
+}
+
 int main() {
     issue25();
     arch_host();
+    pool_cap_share();
     table = getenv("QE_HOST_BUDGET_TABLE") && !strcmp(getenv("QE_HOST_BUDGET_TABLE"), "1");
     if (table) {
         printf("| model | MemTotal GiB | cards | MemAvailable GB | reserve GB | experts GB (est.) | n-gram | page cache GB | archive GB | prefixes GB | reduced |\n");
